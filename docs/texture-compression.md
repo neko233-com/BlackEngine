@@ -62,6 +62,8 @@ pixel 15 -> (128,128,100) Wang -> (128,128,100)
 
 该校验器只存在于临时目录，不入库（仓库禁止 C/C++）。
 
+第二层校验走 GPU 硬件解码器：`draw_texture_probe_fmt(64, 48, 0, 145, data)` 把 Wang 编码的 BC7 块上传为 `VK_FORMAT_BC7_UNORM_BLOCK` 纹理并采样，四个象限回读与软件 `texture_sample` 逐位一致（`tests/graphics_backends.test.wang`）。硬件解码器与独立软件解码器同时一致，才算 BC7 编码可用。
+
 ## 7. ASTC / ETC2
 
 `planned`。ASTC 有 100+ 种 block 模式与双平面权重，ETC2 有差分/单色/透明等模式；两者都需要与 BC7 同样的「官方位布局 + 外部解码器交叉校验」流程，且本机暂无对应校验器。未实现，不写成支持。
@@ -82,7 +84,7 @@ pixel 15 -> (128,128,100) Wang -> (128,128,100)
 | 纹理 asset 路径缓存 / 引用计数 / 换图 | done | `tests/texture_asset.test.wang` 5/5 |
 | 解释器 + native AOT | done | 两个文件均 `--native` 通过 |
 | BC1 透明/alpha 编码 | partial | 解码支持索引 3 透明；编码器只出不透明模式 |
-| BC7 mode 6 编解码 | done | `tests/texture_bc7.test.wang` 6/6，解释器 + native；已知向量经 bc7decomp 外部解码器逐像素一致 |
+| BC7 mode 6 编解码 | done | `tests/texture_bc7.test.wang` 6/6，解释器 + native；已知向量经 bc7decomp 与 GPU 硬件 BC7 解码器双重校验 |
 | BC7 其余模式 / ASTC / ETC2 | planned | 需官方位布局 + 外部校验器；本轮未做 |
 | 软件光栅采样（UV 插值 + repeat，BC1/BC7） | done | `texture_sample` 3/3、`render_texture` 3/3（含 BC7 采样）、`texture_asset` 6/6，解释器 + native；`build/shots/texture-demo.png` 57788 B，PNG 签名有效 |
 | mipmap / 双线性 / GPU 采样器 | planned | 当前最近邻、每像素解码块 |

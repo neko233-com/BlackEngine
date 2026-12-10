@@ -411,6 +411,9 @@ pub fn texture_sample(t: Texture, u: float64, v: float64) -> int64   // nearest,
 
 // render/raster.wang - textured entry added (draw_triangle_shadow unchanged)
 pub fn draw_triangle_textured(img: Image, a: Vertex, b: Vertex, c: Vertex, flat: int64, stats: RasterStats, depth: List<float64>, size: int64, light_vp: Mat4, shadow_on: bool, ambient: float64, tex: Texture) -> void
+
+// graphics/vulkan.wang
+pub fn draw_texture_probe_fmt(width: int64, height: int64, tx_bits: int64, tex_format: int64, tex_data: List<int64>) -> UboProbe
 ```
 
 // core/texture_bc7.wang - BC7 mode 6
