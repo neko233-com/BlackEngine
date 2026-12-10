@@ -115,8 +115,17 @@ graphics: backend "metal" not available in this build
    **已做 C 参考对照**：用真实 Vulkan 头文件在 MSVC 下构造同一配置（颜色 LINEAR + 深度
    OPTIMAL、双附件 render pass、subpass 深度引用、双 clear value），颜色 clear 回读
    `nonzero=3072/3072`。因此配置本身合法，问题在 Wang FFI 调用侧（结构体字段或调用序列）。
-   下一步：逐字段 hex 对比 Wang 与 C 的结构体。Validation layer 本机可加载，但没有
-   debug callback，也未能通过 settings 输出日志。深度支持不写成已实现。
+   **hex 逐字段对比（2026-12-11）**：att/sub/rpb/fbci 与 C 参考逐字节 diff，唯一不一致
+   是 storeOp：颜色附件写成 DONT_CARE(1) 而不是 STORE(0)，深度 stencilStoreOp 写成 2
+   而不是 1。已修正颜色 storeOp（现为 STORE）。深度仍不出画，已收窄到：
+   - render pass + 深度引用 + 不 draw：颜色 clear 正常；
+   - depth-stencil state + draw（无深度引用）：正常；
+   - 深度引用 + draw：整条命令缓冲被丢弃（连 clear 都没有），即使 depthTest/Write 关闭；
+   - 去掉 depth-stencil state 也无效。
+   C 参考证明该 render pass 配置合法，所以问题在 Wang FFI 侧剩余结构体或调用序列。
+   下一步：带 draw 的 C 参考，或逐字段对比深度 image/view 与 pipeline 其余结构体。
+   Validation layer 本机可加载，但没有 debug callback，settings 也未能输出日志。
+   深度支持不写成已实现。
 4. 无 Vulkan 环境时必须报 `graphics: Vulkan loader not found (vulkan-1.dll). Install current GPU drivers.`，不崩、不静默退回 soft。
 5. SPIR-V 入模前校验：魔数 `03022307`、长度、sha256 三重比对；截断 / 损坏显式拒绝。已登记指纹：`unlit.spv` 1164 B / `0ba28ead…47823d0`，`pbr_lit.spv` 1316 B / `9d29b199…ab69ba`。
 
