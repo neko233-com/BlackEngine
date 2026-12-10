@@ -1,0 +1,300 @@
+// BlackEngine editor lane - YAML scene document (v1).
+//
+// Why YAML: user-facing data files read/edit by hand and by agents.
+//
+// IMPORTANT: both directions are pure Wang. The builtin yaml.parse is NOT used:
+// its AOT runtime is a minimal flat parser while the interpreter has full
+// serde_yaml, so relying on it would make the same file load differently (or
+// crash) on native. This module owns a small block-YAML subset reader that
+// matches exactly what the writer emits, so interpreter and AOT agree.
+//
+// Determinism: floats go through io.fmt_f (fixed 6 decimals), entity order is
+// the scene list order, keys are emitted in fixed order. Same Doc -> identical
+// bytes, and doc_to_yaml(doc_from_yaml(t)) == t for text this module produced.
+//
+// Schema:
+//   version: 1
+//   ambient: <f>
+//   light: { dir: [x,y,z], color: <i>, intensity: <f>, shadow: <bool> }
+//   camera: { position: [x,y,z], target: [x,y,z], up: [x,y,z], fov, near, far }
+//   entities:
+//     - id: <i>
+//       name: "<string>"
+//       kind: cube|plane|pyramid
+//       visible: <bool>
+//       position: [x,y,z]
+//       rotation: [x,y,z]
+//       scale: [x,y,z]
+//       albedo: <i>
+
+import "../core/scene.wang" as scene;
+import "../core/bmath.wang" as bmath;
+import "scene_io.wang" as io;
+import fs;
+
+@version("1")
+
+// ---------------------------------------------------------------------------
+// text helpers
+// ---------------------------------------------------------------------------
+
+fn i_text(v: int64) -> string {
+    var x = v;
+    var neg = false;
+    if x < 0 {
+        neg = true;
+        x = -x;
+    }
+    if x == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    var parts: List<int64> = list.new();
+    while x > 0 {
+        parts.push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    if neg {
+        out = "-";
+    }
+    var k = parts.len() - 1;
+    while k >= 0 {
+        out = out + digits.substr(parts.get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
+
+fn bool_text(v: bool) -> string {
+    if v {
+        return "true";
+    }
+    return "false";
+}
+
+fn vec_inline(v: bmath.Vec3) -> string {
+    return "[" + io.fmt_f(v.x) + ", " + io.fmt_f(v.y) + ", " + io.fmt_f(v.z) + "]";
+}
+
+// YAML double-quoted scalar. Backslash first, then quote, so escapes nest.
+fn quote(s: string) -> string {
+    var q = s.replace("\\", "\\\\");
+    q = q.replace("\"", "\\\"");
+    return "\"" + q + "\"";
+}
+
+// ---------------------------------------------------------------------------
+// subset reader helpers
+// ---------------------------------------------------------------------------
+
+// Value after a "key:" prefix on a trimmed line.
+fn after(line: string, key: string) -> string {
+    let n = key.len();
+    let rest = line.substr(n as int32, line.len() - n);
+    return rest.trim();
+}
+
+fn parse_vec(s: string) -> bmath.Vec3 {
+    var body = s.trim();
+    if body.starts_with("[") {
+        let n = body.len() - 2;
+        body = body.substr(1 as int32, n as int32);
+    }
+    let parts: [string] = body.split(",");
+    let x = parts[0].trim().to_f64();
+    let y = parts[1].trim().to_f64();
+    let z = parts[2].trim().to_f64();
+    return bmath.v3(x, y, z);
+}
+
+fn parse_bool(s: string) -> bool {
+    return s.trim() == "true";
+}
+
+// Quoted -> unescape \\ and \"; unquoted -> as-is.
+fn parse_name(s: string) -> string {
+    let t = s.trim();
+    if t.len() < 2 {
+        return t;
+    }
+    let first = t.substr(0 as int32, 1);
+    if first != "\"" {
+        return t;
+    }
+    let inner_len = t.len() - 2;
+    let body = t.substr(1 as int32, inner_len as int32);
+    var out = "";
+    var i: int64 = 0;
+    while i < body.len() {
+        let ch = body.substr(i as int32, 1);
+        if ch == "\\" && i + 1 < body.len() {
+            let j = i + 1;
+            let nx = body.substr(j as int32, 1);
+            out = out + nx;
+            i += 2;
+        } else {
+            out = out + ch;
+            i += 1;
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// serialize (pure Wang, AOT-safe)
+// ---------------------------------------------------------------------------
+
+pub fn doc_to_yaml(d: io.Doc) -> string {
+    var out = "version: 1\n";
+    out = out + "ambient: " + io.fmt_f(d.sc.ambient) + "\n";
+
+    let l = d.sc.light;
+    out = out + "light:\n";
+    out = out + "  dir: " + vec_inline(l.dir) + "\n";
+    out = out + "  color: " + i_text(l.color) + "\n";
+    out = out + "  intensity: " + io.fmt_f(l.intensity) + "\n";
+    out = out + "  shadow: " + bool_text(l.casts_shadow) + "\n";
+
+    let c = d.cam;
+    out = out + "camera:\n";
+    out = out + "  position: " + vec_inline(c.position) + "\n";
+    out = out + "  target: " + vec_inline(c.target) + "\n";
+    out = out + "  up: " + vec_inline(c.up) + "\n";
+    out = out + "  fov: " + io.fmt_f(c.fov_deg) + "\n";
+    out = out + "  near: " + io.fmt_f(c.near) + "\n";
+    out = out + "  far: " + io.fmt_f(c.far) + "\n";
+
+    let n = d.sc.entities.len();
+    if n == 0 {
+        out = out + "entities: []\n";
+        return out;
+    }
+    out = out + "entities:\n";
+    var i: int64 = 0;
+    while i < n {
+        let e = d.sc.entities.get(i as int32);
+        let t = e.transform;
+        out = out + "  - id: " + i_text(e.id) + "\n";
+        out = out + "    name: " + quote(e.name) + "\n";
+        out = out + "    kind: " + io.mesh_kind_of(e.mesh) + "\n";
+        out = out + "    visible: " + bool_text(e.visible) + "\n";
+        out = out + "    position: " + vec_inline(t.position) + "\n";
+        out = out + "    rotation: " + vec_inline(t.rotation) + "\n";
+        out = out + "    scale: " + vec_inline(t.scale) + "\n";
+        out = out + "    albedo: " + i_text(e.material.albedo) + "\n";
+        i += 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// deserialize (subset parser: same grammar the writer emits)
+// ---------------------------------------------------------------------------
+
+pub fn doc_from_yaml(text: string) -> io.Doc {
+    let d = io.doc_new();
+    let lines: [string] = text.split("\n");
+    var section = "root";
+    var ent_idx: int64 = -1;
+    var i: int64 = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        if line.len() == 0 {
+            i += 1;
+            continue;
+        }
+        if line.starts_with("- ") {
+            let rest = line.substr(2 as int32, line.len() - 2);
+            let id = after(rest, "id:").to_i64();
+            let ent = scene.entity_new(id, "entity", scene.mesh_cube(), scene.mat_solid(0));
+            scene.scene_add(d.sc, ent);
+            ent_idx = d.sc.entities.len() - 1;
+            section = "entity";
+            i += 1;
+            continue;
+        }
+        if line == "light:" {
+            section = "light";
+            i += 1;
+            continue;
+        }
+        if line == "camera:" {
+            section = "camera";
+            i += 1;
+            continue;
+        }
+        if line == "entities:" || line == "entities: []" {
+            section = "entities";
+            i += 1;
+            continue;
+        }
+
+        if line.starts_with("version:") {
+            i += 1;
+            continue;
+        }
+        if line.starts_with("ambient:") {
+            d.sc.ambient = after(line, "ambient:").to_f64();
+        } else if section == "light" {
+            let l = d.sc.light;
+            if line.starts_with("dir:") {
+                l.dir = parse_vec(after(line, "dir:"));
+            } else if line.starts_with("color:") {
+                l.color = after(line, "color:").to_i64();
+            } else if line.starts_with("intensity:") {
+                l.intensity = after(line, "intensity:").to_f64();
+            } else if line.starts_with("shadow:") {
+                l.casts_shadow = parse_bool(after(line, "shadow:"));
+            }
+        } else if section == "camera" {
+            let c = d.cam;
+            if line.starts_with("position:") {
+                c.position = parse_vec(after(line, "position:"));
+            } else if line.starts_with("target:") {
+                c.target = parse_vec(after(line, "target:"));
+            } else if line.starts_with("up:") {
+                c.up = parse_vec(after(line, "up:"));
+            } else if line.starts_with("fov:") {
+                c.fov_deg = after(line, "fov:").to_f64();
+            } else if line.starts_with("near:") {
+                c.near = after(line, "near:").to_f64();
+            } else if line.starts_with("far:") {
+                c.far = after(line, "far:").to_f64();
+            }
+        } else if section == "entity" && ent_idx >= 0 {
+            let e = d.sc.entities.get(ent_idx as int32);
+            if line.starts_with("name:") {
+                e.name = parse_name(after(line, "name:"));
+            } else if line.starts_with("kind:") {
+                e.mesh = io.entity_mesh(after(line, "kind:"));
+            } else if line.starts_with("visible:") {
+                e.visible = parse_bool(after(line, "visible:"));
+            } else if line.starts_with("position:") {
+                e.transform.position = parse_vec(after(line, "position:"));
+            } else if line.starts_with("rotation:") {
+                e.transform.rotation = parse_vec(after(line, "rotation:"));
+            } else if line.starts_with("scale:") {
+                e.transform.scale = parse_vec(after(line, "scale:"));
+            } else if line.starts_with("albedo:") {
+                e.material.albedo = after(line, "albedo:").to_i64();
+            }
+        }
+        i += 1;
+    }
+    return d;
+}
+
+// ---------------------------------------------------------------------------
+// file persistence
+// ---------------------------------------------------------------------------
+
+pub fn yaml_save(d: io.Doc, path: string) -> int64 {
+    let text = doc_to_yaml(d);
+    fs.write_text(path, text);
+    return text.len();
+}
+
+pub fn yaml_load(path: string) -> io.Doc {
+    return doc_from_yaml(fs.read_text(path));
+}

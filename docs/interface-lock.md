@@ -279,6 +279,17 @@ pub fn brain_blending(b: CameraBrain) -> bool
 pub fn brain_stats(b: CameraBrain) -> string
 ```
 
+### 4.6 `editor/scene_io_yaml.wang`
+
+```wang
+pub fn doc_to_yaml(d: Doc) -> string      // Doc from editor/scene_io.wang
+pub fn doc_from_yaml(text: string) -> Doc
+pub fn yaml_save(d: Doc, path: string) -> int64
+pub fn yaml_load(path: string) -> Doc
+```
+
+Pure Wang writer **and** subset reader; the builtin `yaml.parse` is deliberately not used (its AOT runtime is a minimal flat parser, the interpreter's is full serde_yaml). Interpreter and native AOT therefore produce identical results. `editor/scene_io.wang` exports `mesh_kind_of` for this module.
+
 ## 5. Build & verify commands (no CI, local only)
 
 ```powershell
