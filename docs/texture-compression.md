@@ -64,11 +64,22 @@ pixel 15 -> (128,128,100) Wang -> (128,128,100)
 
 第二层校验走 GPU 硬件解码器：`draw_texture_probe_fmt(64, 48, 0, 145, data)` 把 Wang 编码的 BC7 块上传为 `VK_FORMAT_BC7_UNORM_BLOCK` 纹理并采样，四个象限回读与软件 `texture_sample` 逐位一致（`tests/graphics_backends.test.wang`）。硬件解码器与独立软件解码器同时一致，才算 BC7 编码可用。
 
-## 7. ASTC / ETC2
+## 7. ETC2
+
+`src/core/texture_etc2.wang`，64-bit 块 / 4×4 像素，解码覆盖 ETC1 基（individual / differential）+ ETC2 扩展 T / H / planar 三种模式。
+
+- 位与像素顺序对齐参考实现 detex（bit i → x = i/4, y = i%4）。
+- 无位运算：掩码统一用 2 的幂除法/取模。
+- differential 溢出：参考实现判为无效；`etc2_block_valid` 镜像该判断，`etc2_decode_block` 做 clamp（已文档化的分歧）。
+- 交叉验证：用 detex 的参考解码器对 **64×64 官方测试纹理** 的全部 256 个块逐像素对比（模式分布 individual 132 / h 27 / planar 84 / t 13），最终 **0 mismatch**。过程中修出两个真实移植错误：T/H 低半字节基色应按 `v*17` 展开；H 模式的四个 paint 条目是 `base1±d, base2±d`（不是 T 模式的布局）。
+- 已知向量来自 detex 输出，写入 `tests/texture_etc2.test.wang`（4 模式各取一块，断言像素 0/5/9/15）。
+- 编码器 `planned`：当前只有解码。
+
+## 8. ASTC
 
 `planned`。ASTC 有 100+ 种 block 模式与双平面权重，ETC2 有差分/单色/透明等模式；两者都需要与 BC7 同样的「官方位布局 + 外部解码器交叉校验」流程，且本机暂无对应校验器。未实现，不写成支持。
 
-## 8. AssetManager 接线
+## 9. AssetManager 接线
 
 - `TextureStore` = `AssetManager` + 纹理表。
 - 同一路径两次加载：1 个纹理条目、refs=2、disk_reads=1（路径缓存）。
@@ -85,7 +96,9 @@ pixel 15 -> (128,128,100) Wang -> (128,128,100)
 | 解释器 + native AOT | done | 两个文件均 `--native` 通过 |
 | BC1 透明/alpha 编码 | partial | 解码支持索引 3 透明；编码器只出不透明模式 |
 | BC7 mode 6 编解码 | done | `tests/texture_bc7.test.wang` 6/6，解释器 + native；已知向量经 bc7decomp 与 GPU 硬件 BC7 解码器双重校验 |
-| BC7 其余模式 / ASTC / ETC2 | planned | 需官方位布局 + 外部校验器；本轮未做 |
+| BC7 其余模式 / ASTC | planned | 需官方位布局 + 外部校验器；本轮未做 |
+| ETC2 解码（全部 4 模式） | done | 与 detex 参考解码器 256 块逐像素一致；`texture_etc2` 4/4，解释器 + native |
+| ETC2 编码 | planned | 只有解码 |
 | 软件光栅采样（UV 插值 + repeat，BC1/BC7） | done | `texture_sample` 3/3、`render_texture` 3/3（含 BC7 采样）、`texture_asset` 6/6，解释器 + native；`build/shots/texture-demo.png` 57788 B，PNG 签名有效 |
 | mipmap / 双线性 / GPU 采样器 | planned | 当前最近邻、每像素解码块 |
 

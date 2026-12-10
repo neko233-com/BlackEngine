@@ -431,6 +431,13 @@ pub fn bc7_size(w: int64, h: int64) -> int64
 pub fn bc7_encode_image(img: Image) -> List<int64>
 pub fn bc7_decode_image(bytes: List<int64>, w: int64, h: int64) -> Image
 pub fn bc7_image_mae(a: Image, b: Image) -> float64
+
+// core/texture_etc2.wang
+pub fn etc2_mode(bytes: List<int64>) -> string        // individual|differential|t|h|planar
+pub fn etc2_block_valid(bytes: List<int64>) -> bool
+pub fn etc2_decode_block(bytes: List<int64>) -> List<int64>
+pub fn etc2_size(w: int64, h: int64) -> int64
+pub fn etc2_decode_image(bytes: List<int64>, w: int64, h: int64) -> Image
 ```
 
 ### 4.10 `tools/mcp_registry.wang` + `editor/editor_mcp.wang`
