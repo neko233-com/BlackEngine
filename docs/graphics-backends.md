@@ -131,8 +131,11 @@ graphics: backend "metal" not available in this build
    compareOp、tiling、usage、内存类型。
    下一步：需要可用的 validation layer 输出，或一个外部最小 Vulkan 深度示例对照。
    Validation layer 本机不可用：`VkLayer_khronos_validation.dll` 的 `LoadLibrary` 返回
-   127（各依赖 DLL 可单独加载，属导入符号缺失），而 debug messenger 本身已在 C 参考里
-   验证可用（loader 消息能进回调）。深度支持不写成已实现。
+   127（各依赖 DLL 可单独加载；根因是随附 `libstdc++-6.dll` 缺少该 layer 需要的 C++ 符号，
+   全机无匹配版本）；而 debug messenger 本身已在 C 参考里验证可用。
+   另已试：交换附件顺序（深度 0 / 颜色 1）同样失败。
+   结论：本机 Vulkan 的「深度附件 + draw」在标准 C 程序里就不可用，属环境/驱动层面；
+   Wang 引擎的可用渲染路径是软件光栅。深度支持不写成已实现。
 4. 无 Vulkan 环境时必须报 `graphics: Vulkan loader not found (vulkan-1.dll). Install current GPU drivers.`，不崩、不静默退回 soft。
 5. SPIR-V 入模前校验：魔数 `03022307`、长度、sha256 三重比对；截断 / 损坏显式拒绝。已登记指纹：`unlit.spv` 1164 B / `0ba28ead…47823d0`，`pbr_lit.spv` 1316 B / `9d29b199…ab69ba`。
 
