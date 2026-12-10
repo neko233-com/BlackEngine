@@ -1,0 +1,254 @@
+// BlackEngine — shadow mapping (pure Wang, no host FFI).
+//
+// Signatures frozen by docs/interface-lock.md §4.3.
+//   * orthographic light-space pass writes a List<float64> depth map
+//   * shadow_factor looks up a world point with a depth bias + 2×2 PCF
+
+import "../core/bmath.wang" as bmath;
+import "../core/scene.wang" as scene;
+
+@version("1")
+
+// Light-space view*proj. Directional light: `light.dir` is the ray travel
+// direction (toward scene), so the light source sits at `-dir * dist`; the
+// shadow camera looks from there at the world origin through an ortho box.
+// When the forward axis is nearly parallel to the world-up hint, switch to an
+// X-axis up to avoid a degenerate (zero-length) side vector.
+pub fn build_light_vp(light: scene.Light) -> bmath.Mat4 {
+    let eye = bmath.v3_scale(light.dir, -12.0);
+    let center = bmath.v3(0.0, 0.0, 0.0);
+    let fwd = bmath.v3_norm(bmath.v3_sub(center, eye));
+    var up = bmath.v3(0.0, 1.0, 0.0);
+    if bmath.v3_dot(fwd, up) > 0.95 || bmath.v3_dot(fwd, up) < -0.95 {
+        up = bmath.v3(1.0, 0.0, 0.0);
+    }
+    let view = bmath.mat4_look_at(eye, center, up);
+    let ortho = bmath.mat4_ortho(-8.0, 8.0, -8.0, 8.0, 0.1, 30.0);
+    return bmath.mat4_mul(ortho, view);
+}
+
+fn mesh_pos(m: scene.Mesh, vi: int64) -> bmath.Vec3 {
+    let base = vi * 3;
+    return bmath.v3(
+        m.positions.get(base as int32),
+        m.positions.get((base + 1) as int32),
+        m.positions.get((base + 2) as int32),
+    );
+}
+
+// Render the scene from the light into a size*size depth map. Stored value is
+// light-space NDC z in [-1, 1]; closer to the light is smaller.
+pub fn shadow_depth_pass(sc: scene.Scene, light: scene.Light, size: int64) -> List<float64> {
+    let vp = build_light_vp(light);
+    var depth: List<float64> = list.new();
+    var i: int64 = 0;
+    let total = size * size;
+    while i < total {
+        depth.push(1.0);
+        i += 1;
+    }
+
+    var ei: int64 = 0;
+    let en = sc.entities.len();
+    while ei < en {
+        let e = sc.entities.get(ei as int32);
+        if e.visible {
+            let trs = bmath.mat4_trs(e.transform.position, e.transform.rotation, e.transform.scale);
+            let idx = e.mesh.indices;
+            var ti: int64 = 0;
+            let tn = idx.len();
+            while ti < tn {
+                let i0 = idx.get(ti as int32);
+                let i1 = idx.get((ti + 1) as int32);
+                let i2 = idx.get((ti + 2) as int32);
+
+                let wp0 = bmath.mat4_point(trs, mesh_pos(e.mesh, i0));
+                let wp1 = bmath.mat4_point(trs, mesh_pos(e.mesh, i1));
+                let wp2 = bmath.mat4_point(trs, mesh_pos(e.mesh, i2));
+
+                let q0 = bmath.mat4_point(vp, bmath.v3(wp0.x, wp0.y, wp0.z));
+                let q1 = bmath.mat4_point(vp, bmath.v3(wp1.x, wp1.y, wp1.z));
+                let q2 = bmath.mat4_point(vp, bmath.v3(wp2.x, wp2.y, wp2.z));
+                let w0 = q0.w;
+                let w1 = q1.w;
+                let w2 = q2.w;
+                if w0 > 0.0 && w1 > 0.0 && w2 > 0.0 {
+                    let nx0 = q0.x / w0;
+                    let ny0 = q0.y / w0;
+                    let nz0 = q0.z / w0;
+                    let nx1 = q1.x / w1;
+                    let ny1 = q1.y / w1;
+                    let nz1 = q1.z / w1;
+                    let nx2 = q2.x / w2;
+                    let ny2 = q2.y / w2;
+                    let nz2 = q2.z / w2;
+
+                    var tx0 = (nx0 * 0.5 + 0.5) * (size as float64);
+                    var tx1 = (nx1 * 0.5 + 0.5) * (size as float64);
+                    var tx2 = (nx2 * 0.5 + 0.5) * (size as float64);
+                    var ty0 = (ny0 * 0.5 + 0.5) * (size as float64);
+                    var ty1 = (ny1 * 0.5 + 0.5) * (size as float64);
+                    var ty2 = (ny2 * 0.5 + 0.5) * (size as float64);
+
+                    var min_x = tx0;
+                    if tx1 < min_x {
+                        min_x = tx1;
+                    }
+                    if tx2 < min_x {
+                        min_x = tx2;
+                    }
+                    var max_x = tx0;
+                    if tx1 > max_x {
+                        max_x = tx1;
+                    }
+                    if tx2 > max_x {
+                        max_x = tx2;
+                    }
+                    var min_y = ty0;
+                    if ty1 < min_y {
+                        min_y = ty1;
+                    }
+                    if ty2 < min_y {
+                        min_y = ty2;
+                    }
+                    var max_y = ty0;
+                    if ty1 > max_y {
+                        max_y = ty1;
+                    }
+                    if ty2 > max_y {
+                        max_y = ty2;
+                    }
+
+                    var x0i = min_x as int64;
+                    if x0i < 0 {
+                        x0i = 0;
+                    }
+                    var x1i = max_x as int64;
+                    if x1i >= size {
+                        x1i = size - 1;
+                    }
+                    var y0i = min_y as int64;
+                    if y0i < 0 {
+                        y0i = 0;
+                    }
+                    var y1i = max_y as int64;
+                    if y1i >= size {
+                        y1i = size - 1;
+                    }
+
+                    var py = y0i;
+                    while py <= y1i {
+                        var px = x0i;
+                        while px <= x1i {
+                            let pf = px as float64;
+                            let pyf = py as float64;
+                            let cx = pf + 0.5;
+                            let cy = pyf + 0.5;
+                            // Barycentric weights, same convention as raster.wang:
+                            // w0 opposite v0, w1 opposite v1, w2 opposite v2.
+                            let e0 = (tx2 - tx1) * (cy - ty1) - (ty2 - ty1) * (cx - tx1);
+                            let e1 = (tx0 - tx2) * (cy - ty2) - (ty0 - ty2) * (cx - tx2);
+                            let e2 = (tx1 - tx0) * (cy - ty0) - (ty1 - ty0) * (cx - tx0);
+                            var inside = false;
+                            if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
+                                inside = true;
+                            } else if e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0 {
+                                inside = true;
+                            }
+                            if inside {
+                                var den = e0 + e1 + e2;
+                                if den != 0.0 {
+                                    var q0 = e0;
+                                    var q1 = e1;
+                                    var q2 = e2;
+                                    if den < 0.0 {
+                                        q0 = -q0;
+                                        q1 = -q1;
+                                        q2 = -q2;
+                                        den = -den;
+                                    }
+                                    let l0 = q0 / den;
+                                    let l1 = q1 / den;
+                                    let l2 = q2 / den;
+                                    let lz = nz0 * l0 + nz1 * l1 + nz2 * l2;
+                                    let di = py * size + px;
+                                    let old = depth.get(di as int32);
+                                    if lz < old {
+                                        depth.set(di as int32, lz);
+                                    }
+                                }
+                            }
+                            px += 1;
+                        }
+                        py += 1;
+                    }
+                }
+                ti += 3;
+            }
+        }
+        ei += 1;
+    }
+    return depth;
+}
+
+// One PCF tap. Returns 1.0 when lit, 0.0 when occluded. Texel coordinates are
+// clamped to the map; the frustum-range check happens in `shadow_sample`.
+fn pcf_tap(depth: List<float64>, size: int64, tx: int64, ty: int64, lz: float64, bias: float64) -> float64 {
+    var cx = tx;
+    var cy = ty;
+    if cx < 0 {
+        cx = 0;
+    }
+    if cx >= size {
+        cx = size - 1;
+    }
+    if cy < 0 {
+        cy = 0;
+    }
+    if cy >= size {
+        cy = size - 1;
+    }
+    let stored = depth.get((cy * size + cx) as int32);
+    if lz > stored + bias {
+        return 0.0;
+    }
+    return 1.0;
+}
+
+// Fragment lookup from already-projected light-space NDC coords (`nx`, `ny` in
+// [-1,1], `lz` light-space NDC z). 2×2 PCF: four taps averaged to a lit
+// fraction in [0,1]; 1.0 fully lit, 0.0 fully occluded, 0.25/0.5/0.75 at the
+// edge. Out-of-frustum points count as lit (not clamped to an edge texel).
+pub fn shadow_sample(depth: List<float64>, size: int64, nx: float64, ny: float64, lz: float64) -> float64 {
+    if nx < -1.0 || nx > 1.0 || ny < -1.0 || ny > 1.0 {
+        return 1.0;
+    }
+
+    // Fixed depth bias (NDC z). Ortho near=0.1 / far=30; NDC z scale is
+    // resolution-independent. The finer map shrinks texel footprint, reducing
+    // acne.
+    let bias = 0.018;
+
+    let fx = (nx * 0.5 + 0.5) * (size as float64);
+    let fy = (ny * 0.5 + 0.5) * (size as float64);
+    let x0 = fx as int64;
+    let y0 = fy as int64;
+    let x1 = x0 + 1;
+    let y1 = y0 + 1;
+
+    let t00 = pcf_tap(depth, size, x0, y0, lz, bias);
+    let t10 = pcf_tap(depth, size, x1, y0, lz, bias);
+    let t01 = pcf_tap(depth, size, x0, y1, lz, bias);
+    let t11 = pcf_tap(depth, size, x1, y1, lz, bias);
+    return (t00 + t10 + t01 + t11) / 4.0;
+}
+
+// Public entry: project a world point through the light matrix, then delegate to
+// the fragment lookup. Kept for tests and any direct callers.
+pub fn shadow_factor(depth: List<float64>, size: int64, light_vp: bmath.Mat4, world: bmath.Vec3) -> float64 {
+    let q = bmath.mat4_point(light_vp, world);
+    if q.w <= 0.0 {
+        return 1.0;
+    }
+    return shadow_sample(depth, size, q.x / q.w, q.y / q.w, q.z / q.w);
+}

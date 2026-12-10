@@ -1,0 +1,150 @@
+import "../src/core/bmath.wang" as bmath;
+import "../src/core/scene.wang" as scene;
+import "../src/core/image.wang" as image;
+import "../src/render/pipeline.wang" as pipeline;
+import "../src/render/backend.wang" as backend;
+import "../src/render/shadow.wang" as shadow;
+
+@version("1")
+
+fn one_cube_scene() -> scene.Scene {
+    let sc = scene.scene_new();
+    let cube = scene.entity_new(1, "cube", scene.mesh_cube(), scene.mat_solid(image.pack_rgb(180, 90, 70)));
+    cube.transform.position = bmath.v3(0.0, 0.0, 0.0);
+    scene.scene_add(sc, cube);
+    sc.light.dir = bmath.v3_norm(bmath.v3(-0.4, -1.0, -0.3));
+    sc.light.intensity = 1.0;
+    sc.light.casts_shadow = false;
+    sc.ambient = 0.25;
+    return sc;
+}
+
+@test
+fn render_scene_paints_pixels_and_counts_triangles() {
+    let sc = one_cube_scene();
+    let cam = scene.camera_default();
+    let img = image.image_new(64, 48);
+    image.clear(img, 0, 0, 0);
+    let st = pipeline.render_stats_new();
+    pipeline.render_scene(sc, cam, img, st);
+
+    assert_eq(st.triangles > 0, true);
+    assert_eq(st.pixels > 0, true);
+}
+
+@test
+fn two_renders_of_same_scene_match_hash() {
+    let sc = one_cube_scene();
+    let cam = scene.camera_default();
+
+    let img1 = image.image_new(64, 48);
+    image.clear(img1, 0, 0, 0);
+    let st1 = pipeline.render_stats_new();
+    pipeline.render_scene(sc, cam, img1, st1);
+    let h1 = image.frame_hash(img1);
+
+    let img2 = image.image_new(64, 48);
+    image.clear(img2, 0, 0, 0);
+    let st2 = pipeline.render_stats_new();
+    pipeline.render_scene(sc, cam, img2, st2);
+    let h2 = image.frame_hash(img2);
+
+    assert_eq(h1, h2);
+}
+
+@test
+fn backend_select_soft_succeeds_others_fail_loudly() {
+    let ok = backend.backend_select("soft");
+    assert_eq(ok, "");
+
+    let d3d12 = backend.backend_select("d3d12");
+    assert_eq(d3d12 == "", false);
+    let vulkan = backend.backend_select("vulkan");
+    assert_eq(vulkan == "", false);
+    let metal = backend.backend_select("metal");
+    assert_eq(metal == "", false);
+    let webgpu = backend.backend_select("webgpu");
+    assert_eq(webgpu == "", false);
+}
+
+@test
+fn shadow_factor_occludes_under_box_keeps_open_ground_lit() {
+    let sc = scene.scene_new();
+    let ground = scene.entity_new(0, "ground", scene.mesh_plane(1), scene.mat_solid(image.pack_rgb(128, 128, 128)));
+    ground.transform.scale = bmath.v3(6.0, 1.0, 6.0);
+    scene.scene_add(sc, ground);
+    let box = scene.entity_new(1, "box", scene.mesh_cube(), scene.mat_solid(image.pack_rgb(180, 90, 70)));
+    box.transform.position = bmath.v3(0.0, 0.5, 0.0);
+    scene.scene_add(sc, box);
+    sc.light.dir = bmath.v3_norm(bmath.v3(0.0, -1.0, 0.0));
+    sc.light.casts_shadow = true;
+
+    let size: int64 = 64;
+    let vp = shadow.build_light_vp(sc.light);
+    let depth = shadow.shadow_depth_pass(sc, sc.light, size);
+
+    let under = shadow.shadow_factor(depth, size, vp, bmath.v3(0.0, 0.0, 0.0));
+    let beside = shadow.shadow_factor(depth, size, vp, bmath.v3(2.0, 0.0, 0.0));
+
+    assert_eq(under < 0.8, true);
+    assert_eq(beside > 0.95, true);
+}
+
+// Per-fragment path: the ground is one mesh_plane(1) quad whose vertices are at
+// (±3,0,±3). Query interior points that are NOT mesh vertices; the per-fragment
+// interpolated world position must still resolve the shadow correctly.
+@test
+fn large_quad_interior_non_vertex_picks_up_shadow() {
+    let sc = scene.scene_new();
+    let ground = scene.entity_new(0, "ground", scene.mesh_plane(1), scene.mat_solid(image.pack_rgb(128, 128, 128)));
+    ground.transform.scale = bmath.v3(6.0, 1.0, 6.0);
+    scene.scene_add(sc, ground);
+    let box = scene.entity_new(1, "box", scene.mesh_cube(), scene.mat_solid(image.pack_rgb(180, 90, 70)));
+    box.transform.position = bmath.v3(0.0, 0.5, 0.0);
+    scene.scene_add(sc, box);
+    sc.light.dir = bmath.v3_norm(bmath.v3(0.0, -1.0, 0.0));
+    sc.light.casts_shadow = true;
+
+    let size: int64 = 64;
+    let vp = shadow.build_light_vp(sc.light);
+    let depth = shadow.shadow_depth_pass(sc, sc.light, size);
+
+    // Interior, non-vertex: box footprint x,z ∈ [-0.5,0.5]; (0.1,0,0.1) is inside.
+    let under = shadow.shadow_factor(depth, size, vp, bmath.v3(0.1, 0.0, 0.1));
+    let beside = shadow.shadow_factor(depth, size, vp, bmath.v3(2.0, 0.0, 1.0));
+
+    assert_eq(under < 0.5, true);
+    assert_eq(beside > 0.95, true);
+}
+
+// 2×2 PCF must produce an intermediate lit fraction at the shadow edge, not a
+// hard 0/1 step. Sample 16 points across the box's +x shadow edge; at least two
+// must land in (0.05, 0.95).
+@test
+fn shadow_edge_has_pcf_intermediate_values() {
+    let sc = scene.scene_new();
+    let ground = scene.entity_new(0, "ground", scene.mesh_plane(1), scene.mat_solid(image.pack_rgb(128, 128, 128)));
+    ground.transform.scale = bmath.v3(6.0, 1.0, 6.0);
+    scene.scene_add(sc, ground);
+    let box = scene.entity_new(1, "box", scene.mesh_cube(), scene.mat_solid(image.pack_rgb(180, 90, 70)));
+    box.transform.position = bmath.v3(0.0, 0.5, 0.0);
+    scene.scene_add(sc, box);
+    sc.light.dir = bmath.v3_norm(bmath.v3(0.0, -1.0, 0.0));
+    sc.light.casts_shadow = true;
+
+    let size: int64 = 128;
+    let vp = shadow.build_light_vp(sc.light);
+    let depth = shadow.shadow_depth_pass(sc, sc.light, size);
+
+    var mid: int64 = 0;
+    var i: int64 = 0;
+    while i < 16 {
+        let wx = -0.9 + (i as float64) * (1.8 / 15.0);
+        let f = shadow.shadow_factor(depth, size, vp, bmath.v3(wx, 0.0, 0.1));
+        if f > 0.05 && f < 0.95 {
+            mid += 1;
+        }
+        i += 1;
+    }
+    assert_eq(mid >= 2, true);
+}

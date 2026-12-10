@@ -1,0 +1,262 @@
+// BlackEngine — game lane: headless runner for the 3D platformer sample.
+//
+// Fixed dt = 1/60, scripted (hard-coded) input timeline, no random source.
+// Renders only key frames to PNG; prints per-frame cost, coin count, final
+// status, frame_hash, plus six 3D-pipeline verification probes.
+//
+// Run:
+//   wang build-bin src/game/run_mario.wang --backend native --no-plugins -o build\mario
+//   .\build\mario\blackengine.exe --frames 240
+
+import "../core/bmath.wang" as bmath;
+import "../core/scene.wang" as scene;
+import "../core/image.wang" as image;
+import "../core/image_io.wang" as image_io;
+import "../render/pipeline.wang" as pipeline;
+import "../render/raster.wang" as raster;
+import "../render/shade.wang" as shade;
+import "../render/shadow.wang" as shadow;
+import "level.wang" as level;
+import "mario.wang" as mario;
+import os;
+import fs;
+
+@version("1")
+
+let W: int64 = 480;
+let H: int64 = 270;
+let DT: float64 = 1.0 / 60.0;
+
+fn parse_int(s: string, def: int64) -> int64 {
+    if s.len() == 0 { return def; }
+    let digits = "0123456789";
+    var v: int64 = 0;
+    var neg = false;
+    var i: int64 = 0;
+    while i < s.len() {
+        let ch = s.substr(i as int32, 1);
+        if ch == "-" {
+            neg = true;
+        } else {
+            let d = digits.index_of(ch);
+            if d >= 0 { v = v * 10 + d; }
+        }
+        i += 1;
+    }
+    if neg { v = -v; }
+    return v;
+}
+
+fn arg_int(args: List<string>, flag: string, def: int64) -> int64 {
+    var i: int64 = 0;
+    while i < args.len() {
+        if args.get(i as int32) == flag && i + 1 < args.len() {
+            return parse_int(args.get((i + 1) as int32), def);
+        }
+        i += 1;
+    }
+    return def;
+}
+
+// Scripted timeline: run right from frame 0; jump edges at 55 / 110 / 150,
+// each held through the whole arc. Phases: cross pit A, run P1, jump up to the
+// P2 ledge, cross pit C to the flag platform.
+fn script_input(frame: int64) -> mario.InputState {
+    var left = false;
+    var right = false;
+    var jump = false;
+    var held = false;
+
+    let jump_a = frame >= 55 && frame <= 75;
+    let jump_b = frame >= 110 && frame <= 130;
+    let jump_c = frame >= 150 && frame <= 170;
+
+    right = true;
+    if jump_a || jump_b || jump_c { held = true; }
+    if frame == 55 || frame == 110 || frame == 150 { jump = true; }
+
+    return mario.input_new(left, right, jump, held);
+}
+
+fn render_frame(lv: level.Level, p: mario.PlayerState, cam: scene.Camera) -> image.Image {
+    let img = image.image_new(W, H);
+    image.clear(img, 135, 206, 235);
+    let sc = mario.compose_scene(lv, p);
+    let st = pipeline.render_stats_new();
+    pipeline.render_scene(sc, cam, img, st);
+    mario.draw_hud(img, p, lv.coin_total);
+    return img;
+}
+
+// --- probe 1: perspective projection, same-size objects at two depths -------
+fn probe_perspective() {
+    let cam = scene.camera_default();
+    cam.position = bmath.v3(0.0, 0.0, 6.0);
+    cam.target = bmath.v3(0.0, 0.0, 0.0);
+    cam.fov_deg = 55.0;
+    let aspect = (W as float64) / (H as float64);
+    let view = bmath.mat4_look_at(cam.position, cam.target, cam.up);
+    let proj = bmath.mat4_perspective(bmath.rad(cam.fov_deg), aspect, cam.near, cam.far);
+    let vp = bmath.mat4_mul(proj, view);
+
+    // Unit cubes centered on the view axis; distances from the eye are d1, d2.
+    let d1 = 3.0;
+    let d2 = 6.0;
+    let p1top = raster.project(cam, vp, bmath.v3(0.0, 0.5, 6.0 - d1), W, H);
+    let p1bot = raster.project(cam, vp, bmath.v3(0.0, -0.5, 6.0 - d1), W, H);
+    let p2top = raster.project(cam, vp, bmath.v3(0.0, 0.5, 6.0 - d2), W, H);
+    let p2bot = raster.project(cam, vp, bmath.v3(0.0, -0.5, 6.0 - d2), W, H);
+
+    let h1 = p1top.y - p1bot.y;
+    let h2 = p2top.y - p2bot.y;
+    var measured = 0.0;
+    if h2 != 0.0 { measured = h1 / h2; }
+    let theory = d2 / d1;
+    io.println("[probe-1 perspective] d1={d1} d2={d2} px_h1={h1} px_h2={h2} measured_ratio={measured} theory_1/z_ratio={theory}");
+}
+
+// --- probe 2: depth test, front cube occludes back cube --------------------
+fn probe_depth() {
+    let sc = scene.scene_new();
+    let front = scene.entity_new(0, "front", scene.mesh_cube(), scene.mat_solid(image.pack_rgb(200, 70, 70)));
+    front.transform.position = bmath.v3(0.0, 0.0, 4.5);
+    front.transform.scale = bmath.v3(0.8, 0.8, 0.8);
+    scene.scene_add(sc, front);
+    let back = scene.entity_new(1, "back", scene.mesh_cube(), scene.mat_solid(image.pack_rgb(70, 110, 200)));
+    back.transform.position = bmath.v3(0.0, 0.0, 2.5);
+    back.transform.scale = bmath.v3(0.8, 0.8, 0.8);
+    scene.scene_add(sc, back);
+    sc.light.casts_shadow = false;
+
+    let cam = scene.camera_default();
+    cam.position = bmath.v3(0.0, 0.0, 6.0);
+    cam.target = bmath.v3(0.0, 0.0, 0.0);
+    let img = image.image_new(240, 135);
+    image.clear(img, 20, 20, 24);
+    let st = pipeline.render_stats_new();
+    pipeline.render_scene(sc, cam, img, st);
+
+    let sx: int64 = 120;
+    let sy: int64 = 67;
+    let depth = img.depth.get((sy * 240 + sx) as int32);
+    let front_dist = 1.5;
+    let back_dist = 3.5;
+    let front_inv_w = 1.0 / front_dist;
+    let back_inv_w = 1.0 / back_dist;
+    var verdict = "back";
+    if depth > (front_inv_w + back_inv_w) / 2.0 { verdict = "front"; }
+    io.println("[probe-2 depth-test] pixel=({sx},{sy}) depth_inv_w={depth} expected_front={front_inv_w} expected_back={back_inv_w} winner={verdict}");
+}
+
+// --- probe 4: lighting, face toward light vs face away ----------------------
+fn probe_lighting() {
+    let light_dir = bmath.v3_norm(bmath.v3(-0.45, -1.0, -0.3));
+    let n_toward = bmath.v3_scale(light_dir, -1.0);
+    let n_back = light_dir;
+    let k_front = shade.lambert(n_toward, light_dir, 1.0, 0.25);
+    let k_back = shade.lambert(n_back, light_dir, 1.0, 0.25);
+    io.println("[probe-4 lighting] k_toward_light={k_front} k_back_light={k_back} delta={k_front - k_back}");
+}
+
+// --- probe 5: shadow, occluded texel vs open texel -------------------------
+fn probe_shadow(lv: level.Level) {
+    let sc = level.level_scene(lv);
+    let depth = shadow.shadow_depth_pass(sc, sc.light, 128);
+    // Ground under the floating brick row (occluded), and open ground (lit).
+    let shaded = bmath.v3(8.0, 0.51, 0.0);
+    let lit = bmath.v3(0.0, 0.51, 1.2);
+    let f_shaded = shadow.shadow_factor(depth, 128, shadow.build_light_vp(sc.light), shaded);
+    let f_lit = shadow.shadow_factor(depth, 128, shadow.build_light_vp(sc.light), lit);
+
+    let base = image.pack_rgb(86, 176, 84);
+    let c_shaded = shade.shade_color(base, 0.7 * f_shaded + 0.25);
+    let c_lit = shade.shade_color(base, 0.7 * f_lit + 0.25);
+    let sr = c_shaded / 65536 % 256;
+    let sg = c_shaded / 256 % 256;
+    let sb = c_shaded % 256;
+    let lr = c_lit / 65536 % 256;
+    let lg = c_lit / 256 % 256;
+    let lb = c_lit % 256;
+    io.println("[probe-5 shadow] shaded_factor={f_shaded} lit_factor={f_lit} shaded_rgb=({sr},{sg},{sb}) lit_rgb=({lr},{lg},{lb}) rgb_delta=({lr - sr},{lg - sg},{lb - sb})");
+}
+
+fn main() {
+    fs.mkdir_all("build/shots");
+    let args = os.args();
+    let frames = arg_int(args, "--frames", 240);
+
+    let lv = level.build_level();
+
+    // --- chain A: simulate, render key frames ------------------------------
+    var player = mario.new_player(lv.spawn);
+    let cam0 = scene.camera_default();
+    var cam = mario.update_camera(cam0, player, DT);
+
+    var st_tri: int64 = 0;
+    var st_drawn: int64 = 0;
+    var st_culled: int64 = 0;
+
+    var f: int64 = 0;
+    while f < frames {
+        let t0 = os.monotonic_ms();
+        let inp = script_input(f);
+        player = mario.step_player(player, inp, lv, DT);
+        cam = mario.update_camera(cam, player, DT);
+        var img: image.Image = image.image_new(1, 1);
+        var is_key = false;
+        if f == 8 { is_key = true; }
+        if f == 60 { is_key = true; }
+        if f == frames - 1 { is_key = true; }
+        if is_key {
+            img = render_frame(lv, player, cam);
+            let st = pipeline.render_stats_new();
+            // Re-render once to capture stats without touching the framebuffer hash.
+            let sc = mario.compose_scene(lv, player);
+            pipeline.render_scene(sc, cam, img, st);
+            st_tri = st.triangles;
+            st_drawn = st.drawn;
+            st_culled = st.culled;
+        }
+        let t1 = os.monotonic_ms();
+        io.println("frame={f} coins={player.coins} status={player.status} pos=({player.pos.x},{player.pos.y},{player.pos.z}) ms={t1 - t0}");
+        if f == 8 {
+            image_io.save_png(img, "build/shots/mario-1-prejump.png");
+        }
+        if f == 60 {
+            image_io.save_png(img, "build/shots/mario-2-airborne.png");
+        }
+        if f == frames - 1 {
+            image_io.save_png(img, "build/shots/mario-3-final.png");
+        }
+        f += 1;
+    }
+
+    let hash_a = image.frame_hash(render_frame(lv, player, cam));
+
+    // --- chain B: independent replay of the same timeline -------------------
+    var player_b = mario.new_player(lv.spawn);
+    var cam_b = mario.update_camera(cam0, player_b, DT);
+    var fb: int64 = 0;
+    while fb < frames {
+        let inp_b = script_input(fb);
+        player_b = mario.step_player(player_b, inp_b, lv, DT);
+        cam_b = mario.update_camera(cam_b, player_b, DT);
+        fb += 1;
+    }
+    let hash_b = image.frame_hash(render_frame(lv, player_b, cam_b));
+
+    io.println("--- summary ---");
+    io.println("final_status={player.status} coins={player.coins}/{lv.coin_total} frames={frames}");
+    io.println("hash_run_a={hash_a}");
+    io.println("hash_run_b={hash_b}");
+    var deterministic = false;
+    if hash_a == hash_b { deterministic = true; }
+    io.println("[probe-6 determinism] two runs bitwise identical={deterministic}");
+
+    // --- pipeline probes ----------------------------------------------------
+    probe_perspective();
+    probe_depth();
+    io.println("[probe-3 backface-cull] triangles={st_tri} drawn={st_drawn} culled={st_culled}");
+    probe_lighting();
+    probe_shadow(lv);
+}

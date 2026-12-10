@@ -1,34 +1,65 @@
 # AGENTS.md —— BlackEngine
 
-纯 Wang 游戏引擎，对标 Unity 7 URP 的能力面。本文件只写会改变行为的事实。
+纯 Wang 游戏引擎。core + editor 双模块。本文件只写会改变行为的事实。
 
-## 命令
+## 命令（全部本地 PowerShell，无 CI、无 GitHub Actions）
 
 ```powershell
-wang check .
-wang test . -j 4
-wang run src\main.wang
-wang build-bin src\main.wang --backend native --no-plugins -o build\be
+$be = ".\tools\be.ps1"
+
+& $be status                    # 环境/能力面自检
+& $be build                     # native AOT 构建 src\main.wang -> build\be
+& $be test                      # 解释器套件 + native 套件
+& $be render demo               # 跑产物（demo|editor|game|bench|shots）
+& $be shots                     # 渲染参考帧到 build\shots
+& $be pack                      # 出 dist\blackengine-<ver>-windows-x64.zip + SHA256SUMS
+```
+
+单文件调试：
+
+```powershell
+$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+& $w check src\main.wang
+& $w run src\demo_cube.wang
+& $w build-bin src\demo_cube.wang --backend native --no-plugins -o build\demo-cube
 ```
 
 ## 硬约束
 
-- 引擎代码 100% Wang。禁止引入 C/C++/C#/Rust 到仓库；宿主 API 只经 `extern` DLL import 调用。
-- 不复制 Unity 概念：没有 `GameObject`/`MonoBehaviour`/`Component` 式 ECS 反射容器；实体是扁平结构体集合。
-- 无 GC 假设：热路径禁止逐帧新建大对象；帧内分配走 arena，跨帧对象走显式池。
-- 确定性：模拟是 `(state, dt)` 的纯函数；禁止在 `step_*` 里读墙钟或随机源。
-- 渲染 pass 必须声明读写资源，禁止隐式全局状态机。
-- 本仓库是独立 Git 仓库，作为 Wang 的 git tag 依赖被消费，**不得**成为 wang 主仓库的 submodule。
+- 引擎代码 100% Wang（`*.wang`）。仓库内禁止 C/C++/C#/Rust/go.mod。
+- 接口冻结：`docs/interface-lock.md` 是并行车道的公共契约。改签名必须同一次改动里更新它。
+- 每帧不要新建大对象：帧内缓冲预分配，图像/场景对象跨帧复用。
+- 模拟是 `(state, dt)` 纯函数：禁止在 `step_*` 里读墙钟或随机源（确定性 `frame_hash` 是验收项）。
+- 后端不支持必须显式报错，禁止静默降级（`platform: backend "x" not available in this build: ...`）。
+- 本仓库是独立 Git 仓库，被 Wang 以 `git + tag` 依赖消费，**不得**做 wang 主仓库的 submodule。
+
+## Wang 语法雷区（实测，踩过的）
+
+- 无 `const` → 顶层 `let NAME: T = ...;`
+- 无位运算 `^ & | << >>` → 用 `%` `/` `*` 或 `core/png.wang` 的 `xor32`
+- 无 `match` / `enum` / `trait` / `null`
+- `(expr) as T` 不允许 → 先 `let n = ...; let i = n as int32;`
+- List 索引 `int32`：`list.get(i as int32)`；构造 `list.new()`；追加 `push`（无 `add`）
+- `string` 无 `byte_at`；字符串字面量内不能转义引号 → 先绑局部变量
+- 方法无接收者参数，`self` 隐式
+- `@version("1")` 必须在全部 `import` 之后
+- 相对导入按**当前文件目录**解析：`src/core/x.wang` 里写 `import "png.wang" as png;`
+- **AOT 不支持顶层 `var` 全局**；`let` 全局持有的可变对象/List 不跨调用持久化 → 状态用局部变量+参数传递，不要全局单例（踩过：全局 XOR 表 lazy 初始化在 native 下每次重建，640×360 PNG 直接挂死）
+
+## 性能事实（本机 debug 构建实测，2026-12-10）
+
+| 项目 | 数字 |
+|---|---|
+| native AOT 简单操作 | ~300 M ops/s |
+| 解释器 | ~0.33 M ops/s（约 900× 慢，测试必须小规模） |
+| `image.plot` | ~46 M px/s（640×360 一遍 5 ms） |
+| PNG 编码 640×360 | 561 ms（stored DEFLATE，无压缩） |
+| 3D 场景 640×360 | 39 ms/帧（32 三角、阴影 pass、53060 像素） |
+
+→ 静帧用 640×360，动画用 320×180。PNG 只给关键帧落盘。
 
 ## 验证纪律
 
-- 改 kernel 后必须跑 `wang test .`，并实跑 `wang run src\main.wang` 核对输出。
-- 任何"已支持"的说法都要有可执行命令佐证；未实现的能力写 `planned`。
-
-## Wang 语法要点（本项目踩过的坑）
-
-- `let`/`var` 绑定；`val` 等同 `let`。
-- 位运算符 `&`/`|` **不可用**（`&` 会被当成注释起手），掩码判断用取模或比较。
-- `List.get` 的索引类型是 `int32`，用 `int64` 会类型不匹配。
-- 没有 `match` 表达式，分支只用 `if`/`else if`。
-- 字符串插值 `"{expr}"`；类字段以 `;` 结尾。
+- 改任何模块后：`& $be test`（解释器 + native 双套件）。
+- 出图类改动必须落 PNG，并确认像素非全黑（`image.frame_hash` 或肉眼看图）。
+- 任何"已支持"都要有可执行命令佐证；没跑过的写 `未验证`，缺能力的写 `[blocked] 原因`。

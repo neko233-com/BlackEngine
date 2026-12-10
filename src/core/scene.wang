@@ -1,0 +1,264 @@
+// BlackEngine — scene data layer (pure Wang, no host FFI).
+//
+// Signatures are frozen by docs/interface-lock.md §4.2. Mesh storage:
+// positions/normals/uvs are flat float64 lists (3 or 2 floats per vertex),
+// indices are int64 into the vertex list. Triangle winding is CCW when
+// viewed from the outside, right-handed coordinate system.
+
+import "bmath.wang" as bmath;
+
+@version("1")
+
+pub class Transform { position: bmath.Vec3; rotation: bmath.Vec3; scale: bmath.Vec3; }
+pub class Mesh { positions: List<float64>; normals: List<float64>; uvs: List<float64>; indices: List<int64>; }
+pub class Material { albedo: int64; emissive: int64; roughness: float64; alpha: int64; }
+pub class Light { dir: bmath.Vec3; color: int64; intensity: float64; casts_shadow: bool; }
+pub class Camera { position: bmath.Vec3; target: bmath.Vec3; up: bmath.Vec3; fov_deg: float64; near: float64; far: float64; }
+pub class Entity { id: int64; name: string; transform: Transform; mesh: Mesh; material: Material; visible: bool; }
+pub class Scene { entities: List<Entity>; light: Light; ambient: float64; }
+
+// ---------------------------------------------------------------------------
+// defaults
+// ---------------------------------------------------------------------------
+
+pub fn transform_default() -> Transform {
+    return new Transform {
+        position: bmath.v3(0.0, 0.0, 0.0),
+        rotation: bmath.v3(0.0, 0.0, 0.0),
+        scale: bmath.v3(1.0, 1.0, 1.0),
+    };
+}
+
+pub fn camera_default() -> Camera {
+    return new Camera {
+        position: bmath.v3(0.0, 0.0, 5.0),
+        target: bmath.v3(0.0, 0.0, 0.0),
+        up: bmath.v3(0.0, 1.0, 0.0),
+        fov_deg: 60.0,
+        near: 0.1,
+        far: 1000.0,
+    };
+}
+
+pub fn light_default() -> Light {
+    let dir = bmath.v3_norm(bmath.v3(0.5, -1.0, 0.35));
+    return new Light {
+        dir: dir,
+        color: 16777215,
+        intensity: 1.0,
+        casts_shadow: true,
+    };
+}
+
+pub fn material_default() -> Material {
+    return new Material {
+        albedo: 16777215,
+        emissive: 0,
+        roughness: 0.8,
+        alpha: 255,
+    };
+}
+
+pub fn mat_solid(color: int64) -> Material {
+    return new Material {
+        albedo: color,
+        emissive: 0,
+        roughness: 0.8,
+        alpha: 255,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// mesh construction helpers
+// ---------------------------------------------------------------------------
+
+fn new_mesh() -> Mesh {
+    return new Mesh {
+        positions: list.new(),
+        normals: list.new(),
+        uvs: list.new(),
+        indices: list.new(),
+    };
+}
+
+// Append one CCW triangle; face normal is derived from the cross product of
+// (p1 - p0) and (p2 - p0) and unitized.
+fn push_tri(m: Mesh, p0: bmath.Vec3, p1: bmath.Vec3, p2: bmath.Vec3) {
+    let e1 = bmath.v3_sub(p1, p0);
+    let e2 = bmath.v3_sub(p2, p0);
+    let n = bmath.v3_norm(bmath.v3_cross(e1, e2));
+    let base = m.positions.len() / 3;
+    m.positions.push(p0.x); m.positions.push(p0.y); m.positions.push(p0.z);
+    m.positions.push(p1.x); m.positions.push(p1.y); m.positions.push(p1.z);
+    m.positions.push(p2.x); m.positions.push(p2.y); m.positions.push(p2.z);
+    m.normals.push(n.x); m.normals.push(n.y); m.normals.push(n.z);
+    m.normals.push(n.x); m.normals.push(n.y); m.normals.push(n.z);
+    m.normals.push(n.x); m.normals.push(n.y); m.normals.push(n.z);
+    m.uvs.push(0.0); m.uvs.push(0.0);
+    m.uvs.push(1.0); m.uvs.push(0.0);
+    m.uvs.push(0.5); m.uvs.push(1.0);
+    m.indices.push(base);
+    m.indices.push(base + 1);
+    m.indices.push(base + 2);
+}
+
+// Append a quad as two CCW triangles. Corners are ordered counter-clockwise
+// when viewed from the side the normal points to.
+fn push_quad(m: Mesh, p0: bmath.Vec3, p1: bmath.Vec3, p2: bmath.Vec3, p3: bmath.Vec3, n: bmath.Vec3) {
+    let base = m.positions.len() / 3;
+    m.positions.push(p0.x); m.positions.push(p0.y); m.positions.push(p0.z);
+    m.positions.push(p1.x); m.positions.push(p1.y); m.positions.push(p1.z);
+    m.positions.push(p2.x); m.positions.push(p2.y); m.positions.push(p2.z);
+    m.positions.push(p3.x); m.positions.push(p3.y); m.positions.push(p3.z);
+    var c: int64 = 0;
+    while c < 4 {
+        m.normals.push(n.x); m.normals.push(n.y); m.normals.push(n.z);
+        c += 1;
+    }
+    m.uvs.push(0.0); m.uvs.push(0.0);
+    m.uvs.push(1.0); m.uvs.push(0.0);
+    m.uvs.push(1.0); m.uvs.push(1.0);
+    m.uvs.push(0.0); m.uvs.push(1.0);
+    m.indices.push(base); m.indices.push(base + 1); m.indices.push(base + 2);
+    m.indices.push(base); m.indices.push(base + 2); m.indices.push(base + 3);
+}
+
+// ---------------------------------------------------------------------------
+// procedural meshes
+// ---------------------------------------------------------------------------
+
+// Unit cube, centered at the origin, side length 1.
+pub fn mesh_cube() -> Mesh {
+    let m = new_mesh();
+    let h = 0.5;
+
+    // +Z face, normal (0, 0, 1)
+    push_quad(
+        m,
+        bmath.v3(-h, -h, h), bmath.v3(h, -h, h), bmath.v3(h, h, h), bmath.v3(-h, h, h),
+        bmath.v3(0.0, 0.0, 1.0),
+    );
+    // -Z face, normal (0, 0, -1)
+    push_quad(
+        m,
+        bmath.v3(h, -h, -h), bmath.v3(-h, -h, -h), bmath.v3(-h, h, -h), bmath.v3(h, h, -h),
+        bmath.v3(0.0, 0.0, -1.0),
+    );
+    // +X face, normal (1, 0, 0)
+    push_quad(
+        m,
+        bmath.v3(h, -h, h), bmath.v3(h, -h, -h), bmath.v3(h, h, -h), bmath.v3(h, h, h),
+        bmath.v3(1.0, 0.0, 0.0),
+    );
+    // -X face, normal (-1, 0, 0)
+    push_quad(
+        m,
+        bmath.v3(-h, -h, -h), bmath.v3(-h, -h, h), bmath.v3(-h, h, h), bmath.v3(-h, h, -h),
+        bmath.v3(-1.0, 0.0, 0.0),
+    );
+    // +Y face, normal (0, 1, 0)
+    push_quad(
+        m,
+        bmath.v3(-h, h, h), bmath.v3(h, h, h), bmath.v3(h, h, -h), bmath.v3(-h, h, -h),
+        bmath.v3(0.0, 1.0, 0.0),
+    );
+    // -Y face, normal (0, -1, 0)
+    push_quad(
+        m,
+        bmath.v3(-h, -h, -h), bmath.v3(h, -h, -h), bmath.v3(h, -h, h), bmath.v3(-h, -h, h),
+        bmath.v3(0.0, -1.0, 0.0),
+    );
+    return m;
+}
+
+// Plane in the XZ plane, y = 0, facing +Y. `subdiv` is the number of
+// segments per side; subdiv < 1 is clamped to 1.
+pub fn mesh_plane(subdiv: int64) -> Mesh {
+    let m = new_mesh();
+    var n = subdiv;
+    if n < 1 {
+        n = 1;
+    }
+    let side = n + 1;
+    let nf = n as float64;
+
+    var iz: int64 = 0;
+    while iz < side {
+        var ix: int64 = 0;
+        while ix < side {
+            let x = -0.5 + (ix as float64) / nf;
+            let z = -0.5 + (iz as float64) / nf;
+            m.positions.push(x); m.positions.push(0.0); m.positions.push(z);
+            m.normals.push(0.0); m.normals.push(1.0); m.normals.push(0.0);
+            m.uvs.push((ix as float64) / nf);
+            m.uvs.push((iz as float64) / nf);
+            ix += 1;
+        }
+        iz += 1;
+    }
+
+    var jz: int64 = 0;
+    while jz < n {
+        var jx: int64 = 0;
+        while jx < n {
+            let v0 = jz * side + jx;
+            let v1 = v0 + 1;
+            let v3 = v0 + side;
+            let v2 = v3 + 1;
+            // CCW from +Y: (v0, v3, v2), (v0, v2, v1).
+            m.indices.push(v0); m.indices.push(v3); m.indices.push(v2);
+            m.indices.push(v0); m.indices.push(v2); m.indices.push(v1);
+            jx += 1;
+        }
+        jz += 1;
+    }
+    return m;
+}
+
+// Square pyramid, base y = -0.5, apex (0, 0.5, 0), base side length 1.
+pub fn mesh_pyramid() -> Mesh {
+    let m = new_mesh();
+    let b0 = bmath.v3(-0.5, -0.5, -0.5);
+    let b1 = bmath.v3(0.5, -0.5, -0.5);
+    let b2 = bmath.v3(0.5, -0.5, 0.5);
+    let b3 = bmath.v3(-0.5, -0.5, 0.5);
+    let apex = bmath.v3(0.0, 0.5, 0.0);
+
+    // Base, normal -Y.
+    push_tri(m, b0, b1, b2);
+    push_tri(m, b0, b2, b3);
+    // Side faces, CCW from outside.
+    push_tri(m, b3, b2, apex);
+    push_tri(m, b2, b1, apex);
+    push_tri(m, b1, b0, apex);
+    push_tri(m, b0, b3, apex);
+    return m;
+}
+
+// ---------------------------------------------------------------------------
+// entity / scene assembly
+// ---------------------------------------------------------------------------
+
+pub fn entity_new(id: int64, name: string, mesh: Mesh, material: Material) -> Entity {
+    return new Entity {
+        id: id,
+        name: name,
+        transform: transform_default(),
+        mesh: mesh,
+        material: material,
+        visible: true,
+    };
+}
+
+pub fn scene_new() -> Scene {
+    let entities: List<Entity> = list.new();
+    return new Scene {
+        entities: entities,
+        light: light_default(),
+        ambient: 0.2,
+    };
+}
+
+pub fn scene_add(scene: Scene, e: Entity) {
+    scene.entities.push(e);
+}

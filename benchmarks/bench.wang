@@ -1,0 +1,777 @@
+// BlackEngine — repeatable performance benchmark.
+//
+// Standalone entry point compiled with the Cranelift native AOT backend:
+//   wang build-bin benchmarks\bench.wang --backend native --no-plugins -o build\bench
+//   .\build\bench\blackengine.exe [--frames N] [--interp]
+//
+// Read-only w.r.t. engine sources: this file only calls the public functions
+// frozen in docs/interface-lock.md. No engine module is modified here.
+//
+// Timing: os.now_ms() (host monotonic-ish millisecond clock). One sample = one
+// full frame pass (clear + render / layout + draw). Each cell averages `frames`
+// repeats after one discarded warmup frame.
+
+import "../src/core/bmath.wang" as bmath;
+import "../src/core/image.wang" as image;
+import "../src/core/scene.wang" as scene;
+import "../src/core/png.wang" as png;
+import "../src/render/pipeline.wang" as pipeline;
+import "../src/ui/batch.wang" as batch;
+import "../src/ui/widgets.wang" as widgets;
+import "../src/ui/canvas.wang" as canvas;
+import "../src/ui/event.wang" as event;
+import "../src/ui/text.wang" as text;
+import os;
+import fs;
+
+@version("1")
+
+let BENCH_VERSION: string = "1.0.0";
+
+// ---------------------------------------------------------------------------
+// formatting helpers (fixed-width text; no terminal-width dependence)
+// ---------------------------------------------------------------------------
+
+fn pack(r: int64, g: int64, b: int64) -> int64 {
+    return image.pack_rgb(r, g, b);
+}
+
+fn mk_rect(x: float64, y: float64, w: float64, h: float64) -> bmath.Rect {
+    return new bmath.Rect { x: x, y: y, w: w, h: h };
+}
+
+fn i64_to_str(v: int64) -> string {
+    var x = v;
+    if x < 0 {
+        x = 0;
+    }
+    if x == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    var parts: List<int64> = list.new();
+    while x > 0 {
+        parts.push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    var k = parts.len() - 1;
+    while k >= 0 {
+        out = out + digits.substr(parts.get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
+
+fn parse_i64(s: string) -> int64 {
+    let digits = "0123456789";
+    var v: int64 = 0;
+    var i: int64 = 0;
+    while i < s.len() {
+        let ch = s.substr(i as int32, 1);
+        let d = digits.index_of(ch);
+        if d >= 0 {
+            v = v * 10 + d;
+        }
+        i += 1;
+    }
+    return v;
+}
+
+fn f2_frac(x: float64, scale: int64, digits: int64) -> string {
+    var v = x;
+    if v < 0.0 {
+        v = 0.0;
+    }
+    let whole = v as int64;
+    var frac = (v - whole as float64) * scale as float64;
+    var fi = frac as int64;
+    if fi < 0 {
+        fi = 0;
+    }
+    if fi > scale - 1 {
+        fi = scale - 1;
+    }
+    var fs = i64_to_str(fi);
+    while fs.len() < digits {
+        fs = "0" + fs;
+    }
+    return i64_to_str(whole) + "." + fs;
+}
+
+// Format a non-negative float with 1 decimal place.
+fn f1(v: float64) -> string {
+    return f2_frac(v, 10, 1);
+}
+
+// Format a non-negative float with 2 decimal places (sub-ms layout timings).
+fn f2(v: float64) -> string {
+    return f2_frac(v, 100, 2);
+}
+
+fn pad(s: string, w: int64) -> string {
+    var parts: List<string> = list.new();
+    parts.push(s);
+    var i: int64 = s.len();
+    while i < w {
+        parts.push(" ");
+        i += 1;
+    }
+    return parts.join("");
+}
+
+fn row(cells: List<string>, widths: List<int64>) -> string {
+    var out: List<string> = list.new();
+    var i: int64 = 0;
+    while i < cells.len() {
+        out.push(pad(cells.get(i as int32), widths.get(i as int32)));
+        i += 1;
+    }
+    return out.join(" | ");
+}
+
+// ---------------------------------------------------------------------------
+// deterministic scene (mirrors src/main.wang's demo scene)
+// ---------------------------------------------------------------------------
+
+fn shadow_on(interp: bool) -> bool {
+    if interp {
+        return false;
+    }
+    return true;
+}
+
+fn build_scene(casts_shadow: bool) -> scene.Scene {
+    let sc = scene.scene_new();
+    sc.light.dir = bmath.v3(-0.4, -1.0, -0.3);
+    sc.light.intensity = 1.0;
+    sc.light.casts_shadow = casts_shadow;
+    sc.ambient = 0.35;
+
+    let ground = scene.entity_new(1, "Ground", scene.mesh_plane(4), scene.mat_solid(pack(150, 150, 158)));
+    ground.transform.position = bmath.v3(0.0, 0.0, 0.0);
+    ground.transform.scale = bmath.v3(9.0, 9.0, 9.0);
+    scene.scene_add(sc, ground);
+
+    let red = scene.entity_new(2, "CubeRed", scene.mesh_cube(), scene.mat_solid(pack(214, 66, 52)));
+    red.transform.position = bmath.v3(-0.9, 0.5, 0.0);
+    scene.scene_add(sc, red);
+
+    let teal = scene.entity_new(3, "CubeTeal", scene.mesh_cube(), scene.mat_solid(pack(48, 120, 200)));
+    teal.transform.position = bmath.v3(0.7, 0.5, -0.6);
+    scene.scene_add(sc, teal);
+
+    let pyr = scene.entity_new(4, "Pyramid", scene.mesh_pyramid(), scene.mat_solid(pack(232, 178, 58)));
+    pyr.transform.position = bmath.v3(0.2, 0.9, 1.3);
+    pyr.transform.rotation = bmath.v3(0.0, 0.6, 0.0);
+    scene.scene_add(sc, pyr);
+    return sc;
+}
+
+fn build_camera() -> scene.Camera {
+    let cam = scene.camera_default();
+    cam.position = bmath.v3(0.0, 2.1, 4.6);
+    cam.target = bmath.v3(0.0, 0.5, 0.0);
+    cam.fov_deg = 60.0;
+    cam.near = 0.1;
+    cam.far = 100.0;
+    return cam;
+}
+
+// ---------------------------------------------------------------------------
+// UI widget factories
+// ---------------------------------------------------------------------------
+
+// Grid of alternating image/button cells over a full-screen background.
+fn build_ui_grid(w: int64, h: int64, n: int64) -> List<widgets.Widget> {
+    var ws: List<widgets.Widget> = list.new();
+    ws.push(widgets.widget_image(0, mk_rect(0.0, 0.0, w as float64, h as float64), pack(16, 17, 22)));
+
+    let cols: int64 = 10;
+    let cellw = (w as float64) / cols as float64;
+    let rows: int64 = n / cols + 1;
+    let cellh = (h as float64) / rows as float64;
+
+    var id: int64 = 1;
+    var i: int64 = 0;
+    while i < n {
+        let cx = (i % cols) as float64 * cellw;
+        let cy = (i / cols) as float64 * cellh;
+        var label = "btn ";
+        label = label + i64_to_str(i);
+        if i % 2 == 0 {
+            ws.push(widgets.widget_button(id, mk_rect(cx + 2.0, cy + 2.0, cellw - 4.0, cellh - 4.0), pack(46, 120, 60), label));
+        } else {
+            ws.push(widgets.widget_image(id, mk_rect(cx + 2.0, cy + 2.0, cellw - 4.0, cellh - 4.0), pack(40, 41, 50)));
+        }
+        id += 1;
+        i += 1;
+    }
+    return ws;
+}
+
+// Vertical list: one row per item, alternating image row + text label.
+fn build_ui_list(w: int64, h: int64, n: int64) -> List<widgets.Widget> {
+    var ws: List<widgets.Widget> = list.new();
+    ws.push(widgets.widget_image(0, mk_rect(0.0, 0.0, w as float64, h as float64), pack(16, 17, 22)));
+    var id: int64 = 1;
+    var y: float64 = 4.0;
+    var i: int64 = 0;
+    while i < n {
+        var label = "row ";
+        label = label + i64_to_str(i);
+        var body = pack(34, 35, 43);
+        if i % 2 == 0 {
+            body = pack(40, 41, 50);
+        }
+        ws.push(widgets.widget_image(id, mk_rect(4.0, y, (w - 8) as float64, 14.0), body));
+        id += 1;
+        ws.push(widgets.widget_text(id, mk_rect(12.0, y + 2.0, (w - 20) as float64, 10.0), pack(200, 202, 210), label));
+        id += 1;
+        y = y + 16.0;
+        i += 1;
+    }
+    return ws;
+}
+
+fn count_text(ws: List<widgets.Widget>) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while i < ws.len() {
+        if ws.get(i as int32).text.len() > 0 {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// invariant bookkeeping
+// ---------------------------------------------------------------------------
+
+fn record(inv: List<string>, id: string, name: string, ok: bool) {
+    var parts: List<string> = list.new();
+    parts.push(id);
+    parts.push(name);
+    if ok {
+        parts.push("PASS");
+    } else {
+        parts.push("FAIL");
+    }
+    inv.push(parts.join(" | "));
+}
+
+// ---------------------------------------------------------------------------
+// section A: 3D frame-time matrix
+// ---------------------------------------------------------------------------
+
+fn section_3d(frames: int64, interp: bool, inv: List<string>) {
+    io.println("");
+    io.println("[A] 3D frame-time matrix (native AOT, same scene, fresh framebuffer per sample)");
+
+    var res_w: List<int64> = list.new();
+    var res_h: List<int64> = list.new();
+    if interp {
+        res_w.push(80); res_h.push(48);
+    } else {
+        res_w.push(320); res_h.push(180);
+        res_w.push(640); res_h.push(360);
+        res_w.push(1280); res_h.push(720);
+    }
+
+    var hdr: List<string> = list.new();
+    hdr.push(pad("res", 12));
+    hdr.push(pad("frames", 7));
+    hdr.push(pad("avg_ms", 10));
+    hdr.push(pad("min_ms", 9));
+    hdr.push(pad("max_ms", 9));
+    hdr.push(pad("tris", 6));
+    hdr.push(pad("drawn", 6));
+    hdr.push(pad("pixels", 8));
+    hdr.push(pad("shadow_tex", 10));
+    io.println(hdr.join(" | "));
+
+    var ri: int64 = 0;
+    while ri < res_w.len() {
+        let w = res_w.get(ri as int32);
+        let h = res_h.get(ri as int32);
+
+        // discarded warmup frame
+        let warm_sc = build_scene(shadow_on(interp));
+        let warm_cam = build_camera();
+        let warm = image.image_new(w, h);
+        image.clear(warm, 96, 130, 168);
+        let warm_st = pipeline.render_stats_new();
+        pipeline.render_scene(warm_sc, warm_cam, warm, warm_st);
+
+        var total: int64 = 0;
+        var min_ms: int64 = 9223372036854775807;
+        var max_ms: int64 = 0;
+        var tris: int64 = 0;
+        var drawn: int64 = 0;
+        var pixels: int64 = 0;
+        var shadow: int64 = 0;
+
+        var f: int64 = 0;
+        while f < frames {
+            let sc = build_scene(shadow_on(interp));
+            let cam = build_camera();
+            let img = image.image_new(w, h);
+            image.clear(img, 96, 130, 168);
+            let st = pipeline.render_stats_new();
+            let t0 = os.now_ms();
+            pipeline.render_scene(sc, cam, img, st);
+            let t1 = os.now_ms();
+            let fm = t1 - t0;
+            total += fm;
+            if fm < min_ms {
+                min_ms = fm;
+            }
+            if fm > max_ms {
+                max_ms = fm;
+            }
+            tris = st.triangles;
+            drawn = st.drawn;
+            pixels = st.pixels;
+            shadow = st.shadow_texels;
+            f += 1;
+        }
+        let avg = total as float64 / frames as float64;
+
+        var cells: List<string> = list.new();
+        cells.push(pad(i64_to_str(w) + "x" + i64_to_str(h), 12));
+        cells.push(pad(i64_to_str(frames), 7));
+        cells.push(pad(f1(avg), 10));
+        cells.push(pad(i64_to_str(min_ms), 9));
+        cells.push(pad(i64_to_str(max_ms), 9));
+        cells.push(pad(i64_to_str(tris), 6));
+        cells.push(pad(i64_to_str(drawn), 6));
+        cells.push(pad(i64_to_str(pixels), 8));
+        cells.push(pad(i64_to_str(shadow), 10));
+        io.println(cells.join(" | "));
+        ri += 1;
+    }
+
+    // INV-3: same scene rendered twice on fresh buffers -> identical frame hash.
+    var hw: int64 = 640;
+    var hh: int64 = 360;
+    if interp {
+        hw = 80;
+        hh = 48;
+    }
+    let sc1 = build_scene(shadow_on(interp));
+    let cam = build_camera();
+    let a = image.image_new(hw, hh);
+    image.clear(a, 96, 130, 168);
+    let sa = pipeline.render_stats_new();
+    pipeline.render_scene(sc1, cam, a, sa);
+    let sc2 = build_scene(shadow_on(interp));
+    let b = image.image_new(hw, hh);
+    image.clear(b, 96, 130, 168);
+    let sb = pipeline.render_stats_new();
+    pipeline.render_scene(sc2, cam, b, sb);
+    record(inv, "INV-3", "same scene two renders frame_hash equal", image.frame_hash(a) == image.frame_hash(b));
+}
+
+// ---------------------------------------------------------------------------
+// section B: UI scale scan
+// ---------------------------------------------------------------------------
+
+fn section_ui(frames: int64, interp: bool, inv: List<string>) -> float64 {
+    io.println("");
+    io.println("[B] UI scale scan (native AOT, software batch + direct glyph raster)");
+
+    var counts: List<int64> = list.new();
+    if interp {
+        counts.push(20);
+    } else {
+        counts.push(50);
+        counts.push(200);
+        counts.push(500);
+        counts.push(1000);
+    }
+    var res_w: List<int64> = list.new();
+    var res_h: List<int64> = list.new();
+    if interp {
+        res_w.push(160); res_h.push(90);
+    } else {
+        res_w.push(320); res_h.push(180);
+        res_w.push(640); res_h.push(360);
+    }
+
+    var hdr: List<string> = list.new();
+    hdr.push(pad("res", 11));
+    hdr.push(pad("controls", 9));
+    hdr.push(pad("layout_ms", 10));
+    hdr.push(pad("draw_ms", 9));
+    hdr.push(pad("geom_calls", 11));
+    hdr.push(pad("text_raster", 11));
+    hdr.push(pad("total_calls", 11));
+    io.println(hdr.join(" | "));
+
+    var layout200_640: float64 = 0.0;
+
+    var ri: int64 = 0;
+    while ri < res_w.len() {
+        let w = res_w.get(ri as int32);
+        let h = res_h.get(ri as int32);
+        var ci: int64 = 0;
+        while ci < counts.len() {
+            let n = counts.get(ci as int32);
+            let ws = build_ui_grid(w, h, n);
+            let cv = canvas.canvas_new(w, h, 1.0);
+            let rt = canvas.rt_fill();
+            let parent = mk_rect(0.0, 0.0, w as float64, h as float64);
+
+            // layout: solve one RectTransform per widget. The clock is ms-resolution,
+            // so each sample repeats the pass kloop times and reports per-pass average.
+            let kloop: int64 = 300;
+            var ltot: int64 = 0;
+            var rep: int64 = 0;
+            while rep < frames {
+                let t0 = os.now_ms();
+                var inner: int64 = 0;
+                while inner < kloop {
+                    var k: int64 = 0;
+                    while k < ws.len() {
+                        let _r = canvas.rt_solve(cv, parent, rt);
+                        k += 1;
+                    }
+                    inner += 1;
+                }
+                let t1 = os.now_ms();
+                ltot += t1 - t0;
+                rep += 1;
+            }
+            let layout_avg = ltot as float64 / (frames * kloop) as float64;
+
+            // draw: clear, feed batch, flush, rasterize labels
+            var dtot: int64 = 0;
+            var geom: int64 = 0;
+            var total_calls: int64 = 0;
+            rep = 0;
+            while rep < frames {
+                let img = image.image_new(w, h);
+                image.clear(img, 16, 17, 22);
+                let b = batch.batch_new();
+                let ptr = event.pointer_new(0, 0, false, false, false);
+                let t0 = os.now_ms();
+                total_calls = widgets.widgets_draw(b, img, ws, ptr);
+                let t1 = os.now_ms();
+                dtot += t1 - t0;
+                geom = b.batches.len();
+                rep += 1;
+            }
+            let draw_ms = dtot / frames;
+            let text_raster = count_text(ws);
+
+            var cells: List<string> = list.new();
+            cells.push(pad(i64_to_str(w) + "x" + i64_to_str(h), 11));
+            cells.push(pad(i64_to_str(n), 9));
+            cells.push(pad(f2(layout_avg), 10));
+            cells.push(pad(i64_to_str(draw_ms), 9));
+            cells.push(pad(i64_to_str(geom), 11));
+            cells.push(pad(i64_to_str(text_raster), 11));
+            cells.push(pad(i64_to_str(total_calls), 11));
+            io.println(cells.join(" | "));
+
+            if w == 640 && n == 200 {
+                layout200_640 = layout_avg;
+            }
+            record(inv, "INV-1", "UI geometry batches == 1 (" + i64_to_str(n) + " @ " + i64_to_str(w) + "x" + i64_to_str(h) + ")", geom == 1);
+            ci += 1;
+        }
+        ri += 1;
+    }
+    return layout200_640;
+}
+
+// ---------------------------------------------------------------------------
+// section C: large list layout + draw (anti-O(n^2))
+// ---------------------------------------------------------------------------
+
+fn section_list(frames: int64, layout200: float64, interp: bool, inv: List<string>) {
+    io.println("");
+    io.println("[C] Large list layout+draw (anti-O(n^2) check, 640x360)");
+    var bw: int64 = 640;
+    var bh: int64 = 360;
+    if interp {
+        bw = 160;
+        bh = 90;
+    }
+
+    var sizes: List<int64> = list.new();
+    if interp {
+        sizes.push(50);
+        sizes.push(200);
+    } else {
+        sizes.push(1000);
+        sizes.push(5000);
+    }
+
+    var hdr: List<string> = list.new();
+    hdr.push(pad("items", 7));
+    hdr.push(pad("layout_ms", 10));
+    hdr.push(pad("draw_ms", 9));
+    hdr.push(pad("geom_calls", 11));
+    hdr.push(pad("text_raster", 11));
+    io.println(hdr.join(" | "));
+
+    var layout1000: float64 = 0.0;
+    var layout5000: float64 = 0.0;
+
+    var si: int64 = 0;
+    while si < sizes.len() {
+        let n = sizes.get(si as int32);
+        let ws = build_ui_list(bw, bh, n);
+        let parent = mk_rect(0.0, 0.0, bw as float64, bh as float64);
+        var heights: List<float64> = list.new();
+        var k: int64 = 0;
+        while k < n {
+            heights.push(16.0);
+            k += 1;
+        }
+
+        let kloop: int64 = 300;
+        var ltot: int64 = 0;
+        var rep: int64 = 0;
+        while rep < frames {
+            let t0 = os.now_ms();
+            var inner: int64 = 0;
+            while inner < kloop {
+                let rects = canvas.layout_vbox(parent, 4.0, 2.0, heights);
+                inner += 1;
+            }
+            let t1 = os.now_ms();
+            ltot += t1 - t0;
+            rep += 1;
+        }
+        let layout_avg = ltot as float64 / (frames * kloop) as float64;
+
+        var dtot: int64 = 0;
+        var geom: int64 = 0;
+        var calls: int64 = 0;
+        rep = 0;
+        while rep < frames {
+            let img = image.image_new(bw, bh);
+            image.clear(img, 16, 17, 22);
+            let b = batch.batch_new();
+            let ptr = event.pointer_new(0, 0, false, false, false);
+            let t0 = os.now_ms();
+            calls = widgets.widgets_draw(b, img, ws, ptr);
+            let t1 = os.now_ms();
+            dtot += t1 - t0;
+            geom = b.batches.len();
+            rep += 1;
+        }
+        let draw_ms = dtot / frames;
+        let text_raster = count_text(ws);
+
+        var cells: List<string> = list.new();
+        cells.push(pad(i64_to_str(n), 7));
+        cells.push(pad(f2(layout_avg), 10));
+        cells.push(pad(i64_to_str(draw_ms), 9));
+        cells.push(pad(i64_to_str(geom), 11));
+        cells.push(pad(i64_to_str(text_raster), 11));
+        io.println(cells.join(" | "));
+
+        if si == 0 {
+            layout1000 = layout_avg;
+        }
+        if si == 1 {
+            layout5000 = layout_avg;
+        }
+        si += 1;
+    }
+
+    if layout200 > 0.0 {
+        record(inv, "INV-2a", "1000-widget layout < 6x 200-widget layout (anti O(n^2))", layout1000 < 6.0 * layout200);
+    }
+    record(inv, "INV-2b", "5000-widget layout < 6x 1000-widget layout", layout5000 < 6.0 * layout1000);
+}
+
+// ---------------------------------------------------------------------------
+// section D: PNG encode 640x360
+// ---------------------------------------------------------------------------
+
+fn section_png(frames: int64, interp: bool) {
+    io.println("");
+    io.println("[D] PNG encode 640x360 (stored DEFLATE, pure Wang encoder)");
+
+    if interp {
+        io.println("  skipped under --interp (encoder is O(w*h); interpreter sample would hang)");
+        return;
+    }
+    let img = image.image_new(640, 360);
+    var y: int64 = 0;
+    while y < 360 {
+        var x: int64 = 0;
+        while x < 640 {
+            if (x / 16 + y / 16) % 2 == 0 {
+                image.plot(img, x, y, 120, 140, 160);
+            } else {
+                image.plot(img, x, y, 40, 42, 50);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+
+    var total: int64 = 0;
+    var bytes: int64 = 0;
+    var rep: int64 = 0;
+    while rep < frames {
+        let t0 = os.now_ms();
+        let out = png.encode(640, 360, img.rgb);
+        let t1 = os.now_ms();
+        total += t1 - t0;
+        bytes = out.len();
+        rep += 1;
+    }
+    let avg = total as float64 / frames as float64;
+    let mb = bytes as float64 / 1048576.0;
+
+    var hdr: List<string> = list.new();
+    hdr.push(pad("avg_ms", 10));
+    hdr.push(pad("bytes", 9));
+    hdr.push(pad("size_MB", 10));
+    io.println(hdr.join(" | "));
+    var cells: List<string> = list.new();
+    cells.push(pad(f1(avg), 10));
+    cells.push(pad(i64_to_str(bytes), 9));
+    cells.push(pad(f1(mb), 10));
+    io.println(cells.join(" | "));
+}
+
+// ---------------------------------------------------------------------------
+// section E: allocation vs reused framebuffer
+// ---------------------------------------------------------------------------
+
+fn section_alloc(frames: int64, interp: bool, inv: List<string>) {
+    io.println("");
+    io.println("[E] framebuffer allocation vs reuse (640x360, same 3D scene)");
+
+    var bw: int64 = 640;
+    var bh: int64 = 360;
+    if interp {
+        bw = 160;
+        bh = 90;
+    }
+
+    let sc = build_scene(shadow_on(interp));
+    let cam = build_camera();
+
+    // first frame: allocate buffer + clear + render
+    let t0 = os.now_ms();
+    let img = image.image_new(bw, bh);
+    image.clear(img, 96, 130, 168);
+    let st = pipeline.render_stats_new();
+    pipeline.render_scene(sc, cam, img, st);
+    let t1 = os.now_ms();
+    let first_ms = t1 - t0;
+    let h1 = image.frame_hash(img);
+
+    // reused frames: same buffer, clear + render each repeat
+    var total: int64 = 0;
+    var min_ms: int64 = 9223372036854775807;
+    var max_ms: int64 = 0;
+    var rep: int64 = 0;
+    var h2 = h1;
+    while rep < frames {
+        image.clear(img, 96, 130, 168);
+        let st2 = pipeline.render_stats_new();
+        let t2 = os.now_ms();
+        pipeline.render_scene(sc, cam, img, st2);
+        let t3 = os.now_ms();
+        let fm = t3 - t2;
+        total += fm;
+        if fm < min_ms {
+            min_ms = fm;
+        }
+        if fm > max_ms {
+            max_ms = fm;
+        }
+        h2 = image.frame_hash(img);
+        rep += 1;
+    }
+    let avg = total as float64 / frames as float64;
+
+    var hdr: List<string> = list.new();
+    hdr.push(pad("first_frame_ms", 14));
+    hdr.push(pad("reused_avg_ms", 13));
+    hdr.push(pad("reused_min_ms", 13));
+    hdr.push(pad("reused_max_ms", 13));
+    hdr.push(pad("hash_equal", 10));
+    io.println(hdr.join(" | "));
+    var cells: List<string> = list.new();
+    cells.push(pad(i64_to_str(first_ms), 14));
+    cells.push(pad(f1(avg), 13));
+    cells.push(pad(i64_to_str(min_ms), 13));
+    cells.push(pad(i64_to_str(max_ms), 13));
+    var heq = "no";
+    if h1 == h2 {
+        heq = "yes";
+    }
+    cells.push(pad(heq, 10));
+    io.println(cells.join(" | "));
+
+    record(inv, "INV-4", "reused-frame hash == first-frame hash", h1 == h2);
+}
+
+// ---------------------------------------------------------------------------
+// entry
+// ---------------------------------------------------------------------------
+
+fn main() {
+    let args = os.args();
+    var frames: int64 = 3;
+    var interp = false;
+    var i: int64 = 0;
+    while i < args.len() {
+        let a = args.get(i as int32);
+        if a == "--frames" && i + 1 < args.len() {
+            frames = parse_i64(args.get((i + 1) as int32));
+        }
+        if a == "--interp" {
+            interp = true;
+        }
+        i += 1;
+    }
+    if interp {
+        frames = 1;
+    }
+    if frames <= 0 {
+        frames = 1;
+    }
+
+    var inv: List<string> = list.new();
+
+    io.println("BlackEngine benchmark — native AOT");
+    io.println("bench version " + BENCH_VERSION + " | clock: os.now_ms() (ms) | samples per cell: " + i64_to_str(frames));
+
+    section_3d(frames, interp, inv);
+    let layout200 = section_ui(frames, interp, inv);
+    section_list(frames, layout200, interp, inv);
+    section_png(frames, interp);
+    section_alloc(frames, interp, inv);
+
+    io.println("");
+    io.println("[invariants]");
+    var failed: int64 = 0;
+    var k: int64 = 0;
+    while k < inv.len() {
+        let line = inv.get(k as int32);
+        io.println("  " + line);
+        if line.index_of("FAIL") >= 0 {
+            failed += 1;
+        }
+        k += 1;
+    }
+
+    if failed > 0 {
+        io.println("RESULT: FAIL (" + i64_to_str(failed) + " invariant(s) failed)");
+        os.exit(1);
+    }
+    io.println("RESULT: PASS");
+}

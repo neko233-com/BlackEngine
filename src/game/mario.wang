@@ -1,0 +1,310 @@
+// BlackEngine — game lane: player controller, camera follow, HUD.
+//
+// The simulation is a pure function of (state, input, level, dt): no wall
+// clock, no random source, no global singleton. All mutable state travels in
+// PlayerState; the AOT native backend does not persist mutated globals.
+
+import "../core/bmath.wang" as bmath;
+import "../core/scene.wang" as scene;
+import "../core/image.wang" as image;
+import "../ui/text.wang" as text;
+import "level.wang" as level;
+
+@version("1")
+
+pub class InputState {
+    left: bool;
+    right: bool;
+    jump: bool;
+    jump_held: bool;
+}
+
+pub class PlayerState {
+    pos: bmath.Vec3;
+    vel: bmath.Vec3;
+    on_ground: bool;
+    facing: float64;
+    coins: int64;
+    status: string;
+    collected: List<int64>;
+}
+
+fn phys_gravity() -> float64 { return 20.0; }
+fn phys_jump_vel() -> float64 { return 8.2; }
+fn phys_max_run() -> float64 { return 4.2; }
+pub fn half_x() -> float64 { return 0.30; }
+pub fn half_y() -> float64 { return 0.45; }
+pub fn half_z() -> float64 { return 0.30; }
+
+pub fn input_new(left: bool, right: bool, jump: bool, jump_held: bool) -> InputState {
+    return new InputState { left: left, right: right, jump: jump, jump_held: jump_held };
+}
+
+pub fn new_player(spawn: bmath.Vec3) -> PlayerState {
+    var collected: List<int64> = list.new();
+    return new PlayerState {
+        pos: spawn,
+        vel: bmath.v3(0.0, 0.0, 0.0),
+        on_ground: true,
+        facing: 1.0,
+        coins: 0,
+        status: "run",
+        collected: collected,
+    };
+}
+
+fn xz_overlap(s: level.AABB, px: float64, pz: float64) -> bool {
+    if px + half_x() < s.min.x || px - half_x() > s.max.x { return false; }
+    if pz + half_z() < s.min.z || pz - half_z() > s.max.z { return false; }
+    return true;
+}
+
+fn yz_overlap(s: level.AABB, py: float64, pz: float64) -> bool {
+    if py + half_y() < s.min.y || py - half_y() > s.max.y { return false; }
+    if pz + half_z() < s.min.z || pz - half_z() > s.max.z { return false; }
+    return true;
+}
+
+fn box_overlap_flag(p: PlayerState, fmin: bmath.Vec3, fmax: bmath.Vec3) -> bool {
+    if p.pos.x + half_x() < fmin.x || p.pos.x - half_x() > fmax.x { return false; }
+    if p.pos.y + half_y() < fmin.y || p.pos.y - half_y() > fmax.y { return false; }
+    if p.pos.z + half_z() < fmin.z || p.pos.z - half_z() > fmax.z { return false; }
+    return true;
+}
+
+// One fixed simulation step. Pure: returns the next PlayerState; the level and
+// inputs are not mutated.
+pub fn step_player(prev: PlayerState, inp: InputState, lv: level.Level, dt: float64) -> PlayerState {
+    var next = new_player(lv.spawn);
+    next.pos = bmath.v3(prev.pos.x, prev.pos.y, prev.pos.z);
+    next.vel = bmath.v3(prev.vel.x, prev.vel.y, prev.vel.z);
+    next.on_ground = prev.on_ground;
+    next.facing = prev.facing;
+    next.coins = prev.coins;
+    next.status = prev.status;
+    var k: int64 = 0;
+    while k < prev.collected.len() {
+        next.collected.push(prev.collected.get(k as int32));
+        k += 1;
+    }
+
+    // Frozen states stop simulating.
+    if next.status == "win" || next.status == "dead" {
+        return next;
+    }
+
+    // --- horizontal control -------------------------------------------------
+    var dir: float64 = 0.0;
+    if inp.right { dir = 1.0; }
+    if inp.left { dir = -1.0; }
+    var accel: float64 = 18.0;
+    var friction: float64 = 2.0;
+    if next.on_ground {
+        accel = 30.0;
+        friction = 26.0;
+    }
+    if dir != 0.0 {
+        next.vel.x = next.vel.x + dir * accel * dt;
+        if next.vel.x > phys_max_run() { next.vel.x = phys_max_run(); }
+        if next.vel.x < -phys_max_run() { next.vel.x = -phys_max_run(); }
+    } else {
+        if next.vel.x > 0.0 {
+            next.vel.x = next.vel.x - friction * dt;
+            if next.vel.x < 0.0 { next.vel.x = 0.0; }
+        } else {
+            next.vel.x = next.vel.x + friction * dt;
+            if next.vel.x > 0.0 { next.vel.x = 0.0; }
+        }
+    }
+
+    // --- gravity + variable jump height ------------------------------------
+    next.vel.y = next.vel.y - phys_gravity() * dt;
+    if next.vel.y < -12.0 { next.vel.y = -12.0; }
+
+    if inp.jump && next.on_ground {
+        next.vel.y = phys_jump_vel();
+        next.on_ground = false;
+    }
+    // Release cut: extra gravity while rising if the jump button is released.
+    if !inp.jump_held && next.vel.y > 0.0 {
+        next.vel.y = next.vel.y - phys_gravity() * 1.6 * dt;
+    }
+
+    // --- vertical integration + landing / head-bump ------------------------
+    let prev_y = next.pos.y;
+    next.pos.y = next.pos.y + next.vel.y * dt;
+    var si: int64 = 0;
+    let sn = lv.solids.len();
+    while si < sn {
+        let s = lv.solids.get(si as int32);
+        if xz_overlap(s, next.pos.x, next.pos.z) {
+            if next.vel.y <= 0.0 {
+                let top = s.max.y;
+                if prev_y - half_y() >= top - 0.001 && next.pos.y - half_y() <= top {
+                    next.pos.y = top + half_y();
+                    next.vel.y = 0.0;
+                    next.on_ground = true;
+                }
+            } else {
+                let bottom = s.min.y;
+                if prev_y + half_y() <= bottom + 0.001 && next.pos.y + half_y() >= bottom {
+                    next.pos.y = bottom - half_y();
+                    next.vel.y = 0.0;
+                }
+            }
+        }
+        si += 1;
+    }
+
+    // --- horizontal integration + wall push-back ----------------------------
+    // Side contact only when the body is vertically embedded in the solid;
+    // resting on a top surface must not count as a side penetration.
+    let prev_x = next.pos.x;
+    next.pos.x = next.pos.x + next.vel.x * dt;
+    si = 0;
+    while si < sn {
+        let s = lv.solids.get(si as int32);
+        let embedded = next.pos.y > s.min.y + 0.02 && next.pos.y < s.max.y - 0.02;
+        if embedded && yz_overlap(s, next.pos.y, next.pos.z) {
+            if next.pos.x + half_x() > s.min.x && next.pos.x - half_x() < s.max.x {
+                if next.vel.x > 0.0 {
+                    next.pos.x = s.min.x - half_x();
+                } else if next.vel.x < 0.0 {
+                    next.pos.x = s.max.x + half_x();
+                }
+                next.vel.x = 0.0;
+            }
+        }
+        si += 1;
+    }
+
+    // Lateral clamp (level corridor).
+    if next.pos.z < -1.5 { next.pos.z = -1.5; }
+    if next.pos.z > 1.5 { next.pos.z = 1.5; }
+
+    // --- coin pickup --------------------------------------------------------
+    var ci: int64 = 0;
+    let cn = lv.coins.len();
+    while ci < cn {
+        var already = false;
+        var cj: int64 = 0;
+        while cj < next.collected.len() {
+            if next.collected.get(cj as int32) == ci { already = true; }
+            cj += 1;
+        }
+        if !already {
+            let c = lv.coins.get(ci as int32);
+            let dx = next.pos.x - c.pos.x;
+            let dy = next.pos.y - c.pos.y;
+            let dz = next.pos.z - c.pos.z;
+            if dx > -0.55 && dx < 0.55 && dy > -0.65 && dy < 0.65 && dz > -0.55 && dz < 0.55 {
+                next.collected.push(ci);
+                next.coins += 1;
+            }
+        }
+        ci += 1;
+    }
+
+    // --- goal / fall --------------------------------------------------------
+    if box_overlap_flag(next, lv.flag_min, lv.flag_max) {
+        next.status = "win";
+    }
+    if next.pos.y < lv.kill_y {
+        next.status = "dead";
+    }
+
+    // Facing follows horizontal velocity.
+    if next.vel.x > 0.1 { next.facing = 1.0; }
+    if next.vel.x < -0.1 { next.facing = -1.0; }
+
+    return next;
+}
+
+// Third-person follow camera: smoothed position and target behind the player.
+pub fn update_camera(cam: scene.Camera, p: PlayerState, dt: float64) -> scene.Camera {
+    let desired_eye = bmath.v3(p.pos.x - 3.4, p.pos.y + 1.9, p.pos.z + 4.2);
+    let desired_target = bmath.v3(p.pos.x + 0.8, p.pos.y + 0.3, p.pos.z);
+    let t = bmath.clampf(4.5 * dt, 0.0, 1.0);
+    let eye = bmath.v3_lerp(cam.position, desired_eye, t);
+    let target = bmath.v3_lerp(cam.target, desired_target, t);
+    let out = scene.camera_default();
+    out.position = eye;
+    out.target = target;
+    out.up = bmath.v3(0.0, 1.0, 0.0);
+    out.fov_deg = 55.0;
+    out.near = 0.1;
+    out.far = 100.0;
+    return out;
+}
+
+// Assemble the render scene for one frame: platforms, live coins, flag, player.
+pub fn compose_scene(lv: level.Level, p: PlayerState) -> scene.Scene {
+    let sc = scene.scene_new();
+    var id: int64 = 0;
+
+    var si: int64 = 0;
+    let sn = lv.solids.len();
+    while si < sn {
+        let s = lv.solids.get(si as int32);
+        let e = scene.entity_new(id, "platform", scene.mesh_cube(), scene.mat_solid(s.color));
+        e.transform.position = bmath.v3((s.min.x + s.max.x) / 2.0, (s.min.y + s.max.y) / 2.0, (s.min.z + s.max.z) / 2.0);
+        e.transform.scale = bmath.v3(s.max.x - s.min.x, s.max.y - s.min.y, s.max.z - s.min.z);
+        scene.scene_add(sc, e);
+        id += 1;
+        si += 1;
+    }
+
+    var ci: int64 = 0;
+    let cn = lv.coins.len();
+    while ci < cn {
+        var taken = false;
+        var cj: int64 = 0;
+        while cj < p.collected.len() {
+            if p.collected.get(cj as int32) == ci { taken = true; }
+            cj += 1;
+        }
+        let c = lv.coins.get(ci as int32);
+        let ce = scene.entity_new(id, "coin", scene.mesh_cube(), scene.mat_solid(level.color_coin()));
+        ce.transform.position = c.pos;
+        ce.transform.scale = bmath.v3(0.34, 0.34, 0.34);
+        ce.visible = !taken;
+        scene.scene_add(sc, ce);
+        id += 1;
+        ci += 1;
+    }
+
+    let pole = scene.entity_new(id, "flag-pole", scene.mesh_cube(), scene.mat_solid(image.pack_rgb(220, 220, 220)));
+    pole.transform.position = lv.flag_pos;
+    pole.transform.scale = bmath.v3(0.12, 1.7, 0.12);
+    scene.scene_add(sc, pole);
+    id += 1;
+
+    let cloth = scene.entity_new(id, "flag-cloth", scene.mesh_cube(), scene.mat_solid(level.color_flag_cloth()));
+    cloth.transform.position = bmath.v3(lv.flag_pos.x + 0.35, lv.flag_pos.y + 1.35, lv.flag_pos.z);
+    cloth.transform.scale = bmath.v3(0.55, 0.35, 0.08);
+    scene.scene_add(sc, cloth);
+    id += 1;
+
+    let player = scene.entity_new(id, "player", scene.mesh_cube(), scene.mat_solid(level.color_player()));
+    player.transform.position = p.pos;
+    player.transform.scale = bmath.v3(half_x() * 2.0, half_y() * 2.0, half_z() * 2.0);
+    scene.scene_add(sc, player);
+
+    sc.light.dir = bmath.v3_norm(bmath.v3(-0.45, -1.0, -0.3));
+    sc.light.intensity = 1.0;
+    sc.light.casts_shadow = true;
+    sc.ambient = 0.25;
+    return sc;
+}
+
+// HUD: coin count, status label, control hints. Drawn in screen space.
+pub fn draw_hud(img: image.Image, p: PlayerState, total_coins: int64) {
+    var status_color = image.pack_rgb(235, 235, 235);
+    if p.status == "win" { status_color = image.pack_rgb(80, 230, 110); }
+    if p.status == "dead" { status_color = image.pack_rgb(235, 80, 90); }
+
+    let coin_line = "COINS: {p.coins}/{total_coins}";
+    text.draw_text(img, 10, 10, 1, image.pack_rgb(255, 205, 60), coin_line);
+    text.draw_text(img, 10, 22, 1, status_color, "STATUS: {p.status}");
+    text.draw_text(img, 10, img.h - 16, 1, image.pack_rgb(180, 190, 200), "A/D or arrows move  SPACE jump");
+}

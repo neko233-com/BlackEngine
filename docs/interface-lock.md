@@ -1,0 +1,242 @@
+# BlackEngine — interface lock & lane ownership
+
+Frozen contract for parallel lanes. **Do not change a signature here without editing this file in the same commit.**
+
+Status labels are mandatory on every capability claim:
+`[implemented]` (runs on this machine, command in the report) · `[partial]` (runs with a named limit) ·
+`[planned]` (designed, absent) · `[blocked]` (implemented up to a missing Wang/OS capability — always name it).
+
+## 1. Measured facts (2026-12-10, this machine)
+
+| Fact | Number | Consequence |
+|---|---|---|
+| Native AOT loop (`build-bin --backend native`) | ~300 M simple ops/s | simulation + rasterizer in Wang is viable |
+| Interpreter (`wang run`) | ~0.33 M ops/s | ~900× slower, tests must stay tiny |
+| `image.clear` 640×360 | 5 ms | full-clear every frame is fine |
+| `image.plot` 230 400 px | 5 ms (~46 M px/s) | 640×360 stills, 320×180 for animation |
+| PPM dump 640×360 | 394 ms | large text dumps are slow; PNG hex needs `List.join` in AOT |
+
+AOT gaps found while building this kernel (owned by the `wang` lane, not by engine lanes):
+`math.sqrt/sin/cos/...`, `List.join`, and quadratic string `+` on multi-KB strings.
+
+## 2. Language gotchas — every lane hits these
+
+- No `const`. Top-level `let NAME: T = ...;` is the global form.
+- No bitwise `^ & | << >>`. Masks go through `png.xor32` / arithmetic (`%`, `/\`, `*`, `/`).
+- No `match`, no `enum`, no `trait`, no `null`. `if` / `else if` only.
+- `(expr) as T` is rejected. Bind to a local, then cast: `let n = x + y; let i = n as int32;`
+- List index is `int32`: `list.get(i as int32)`; builder is `list.new()`; append is `push`.
+- List has no `add`; string has no `byte_at`.
+- Methods take no receiver parameter; `self` is implicit (`pub fn area() -> float64 { return self.w; }`).
+- `@version("1")` must come **after** all `import` lines.
+- String literals have no `\"` escape inside interpolation — bind first.
+- `import "relative/path.wang" as alias;` resolves **relative to the importing file**, so a file in
+  `src/core/` imports its sibling as `import "png.wang" as png;`.
+- Integer division truncates toward zero; keep depth/hash math non-negative.
+
+## 3. Module map & ownership (one writer per file)
+
+```
+src/core/png.wang        [LOCKED][done by integrator]  PNG encoder, xor32, write_png, encode
+src/core/image.wang      [LOCKED][done by integrator]  Image, pack_rgb, plot, blend, fill_rect, save_png, save_ppm, frame_hash
+src/core/bmath.wang      lane CORE     Vec2/Vec3/Vec4/Quat/Mat4 + scalar helpers
+src/core/scene.wang      lane CORE     Transform/Entity/Mesh/Material/Light/Camera/Scene
+src/render/raster.wang   lane RENDER   triangle raster, z-buffer, backface cull, line/quad helpers
+src/render/shade.wang    lane RENDER   directional + ambient + specular shading
+src/render/shadow.wang   lane RENDER   light-space depth pass + shadow lookup
+src/render/pipeline.wang lane RENDER   render_scene(scene, camera, image) -> RenderStats
+src/render/backend.wang  lane RENDER   backend registry: soft | d3d12 | vulkan | metal | webgpu
+src/ui/text.wang         lane UI       built-in 5x7 bitmap font, glyph coverage ASCII 32..126
+src/ui/atlas.wang        lane UI       atlas packing + uv rects + glyph lookup
+src/ui/batch.wang        lane UI       dirty-flag batch builder, draw-call merge, stats
+src/ui/event.wang        lane UI       hit testing, pointer dispatch, hover/press/click
+src/ui/canvas.wang       lane UI       Canvas + RectTransform anchors + layout groups
+src/ui/widgets.wang      lane UI       Image/Text/Button/Panel widgets over batch+canvas
+src/editor/editor.wang   lane EDITOR   editor shell loop, panels, selection, gizm-s free camera
+src/editor/scene_io.wang lane EDITOR   scene save/load through `import json;`
+src/game/mario.wang      lane GAME     3D platformer: physics, level, camera follow, goals
+src/main.wang            integrator    entry: modes `demo|editor|game|bench`
+tools/be.wang            lane TOOLING  CLI: run/render/pack/test/status
+scripts/*.ps1            lane TOOLING  build/test/render/pack, no CI
+```
+
+A lane may **read** any file, may **write** only its own files, and must not create files outside its list.
+If a lane needs a new shared symbol, it writes to `docs/lane-notes/<lane>.md` and integrates locally instead.
+
+## 4. Frozen API
+
+### 4.1 `core/bmath.wang`
+
+```wang
+pub class Vec2 { x: float64; y: float64; }
+pub class Vec3 { x: float64; y: float64; z: float64; }
+pub class Vec4 { x: float64; y: float64; z: float64; w: float64; }
+pub class Quat { x: float64; y: float64; z: float64; w: float64; }
+pub class Mat4 { m: List<float64>; }        // column-major, 16 entries
+pub class Rect { x: float64; y: float64; w: float64; h: float64; }
+
+pub fn v2(x: float64, y: float64) -> Vec2
+pub fn v3(x: float64, y: float64, z: float64) -> Vec3
+pub fn v4(x: float64, y: float64, z: float64, w: float64) -> Vec4
+pub fn v3_add(a: Vec3, b: Vec3) -> Vec3
+pub fn v3_sub(a: Vec3, b: Vec3) -> Vec3
+pub fn v3_scale(a: Vec3, k: float64) -> Vec3
+pub fn v3_mul(a: Vec3, b: Vec3) -> Vec3
+pub fn v3_dot(a: Vec3, b: Vec3) -> float64
+pub fn v3_cross(a: Vec3, b: Vec3) -> Vec3
+pub fn v3_len(a: Vec3) -> float64
+pub fn v3_norm(a: Vec3) -> Vec3
+pub fn v3_lerp(a: Vec3, b: Vec3, t: float64) -> Vec3
+pub fn clampf(v: float64, lo: float64, hi: float64) -> float64
+pub fn lerpf(a: float64, b: float64, t: float64) -> float64
+pub fn rad(deg: float64) -> float64
+
+pub fn mat4_identity() -> Mat4
+pub fn mat4_mul(a: Mat4, b: Mat4) -> Mat4
+pub fn mat4_translate(t: Vec3) -> Mat4
+pub fn mat4_scale(s: Vec3) -> Mat4
+pub fn mat4_rotate_x(a: float64) -> Mat4
+pub fn mat4_rotate_y(a: float64) -> Mat4
+pub fn mat4_rotate_z(a: float64) -> Mat4
+pub fn mat4_perspective(fov_rad: float64, aspect: float64, near: float64, far: float64) -> Mat4
+pub fn mat4_ortho(l: float64, r: float64, b: float64, t: float64, n: float64, f: float64) -> Mat4
+pub fn mat4_look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4
+pub fn mat4_trs(pos: Vec3, rot_euler: Vec3, scale: Vec3) -> Mat4
+pub fn mat4_point(m: Mat4, p: Vec3) -> Vec4      // transform, w kept for perspective divide
+pub fn mat4_dir(m: Mat4, p: Vec3) -> Vec3
+```
+
+`Mat4.m` is column-major so `mat4_mul(a, b)` matches `a * b` in the usual math sense.
+
+### 4.2 `core/scene.wang`
+
+```wang
+pub class Transform { position: Vec3; rotation: Vec3; scale: Vec3; }
+pub class Mesh { positions: List<float64>; normals: List<float64>; uvs: List<float64>; indices: List<int64>; }
+pub class Material { albedo: int64; emissive: int64; roughness: float64; alpha: int64; }
+pub class Light { dir: Vec3; color: int64; intensity: float64; casts_shadow: bool; }
+pub class Camera { position: Vec3; target: Vec3; up: Vec3; fov_deg: float64; near: float64; far: float64; }
+pub class Entity { id: int64; name: string; transform: Transform; mesh: Mesh; material: Material; visible: bool; }
+pub class Scene { entities: List<Entity>; light: Light; ambient: float64; }
+
+pub fn transform_default() -> Transform
+pub fn camera_default() -> Camera
+pub fn light_default() -> Light
+pub fn material_default() -> Material
+pub fn mesh_cube() -> Mesh
+pub fn mesh_plane(subdiv: int64) -> Mesh
+pub fn mesh_pyramid() -> Mesh
+pub fn entity_new(id: int64, name: string, mesh: Mesh, material: Material) -> Entity
+pub fn scene_new() -> Scene
+pub fn scene_add(scene: Scene, e: Entity)
+pub fn mat_solid(color: int64) -> Material
+```
+
+### 4.3 `render/*.wang`
+
+```wang
+// raster.wang
+pub class Vertex { x: float64; y: float64; z: float64; inv_w: float64; nx: float64; ny: float64; nz: float64; u: float64; v: float64; shade: float64; wx: float64; wy: float64; wz: float64; lx: float64; ly: float64; lz: float64; }
+pub class RasterStats { triangles: int64; drawn: int64; culled: int64; clipped: int64; pixels: int64; }
+pub fn raster_stats_new() -> RasterStats
+pub fn draw_triangle(img: Image, a: Vertex, b: Vertex, c: Vertex, flat: int64, stats: RasterStats) -> void
+pub fn draw_triangle_shadow(img: Image, a: Vertex, b: Vertex, c: Vertex, flat: int64, stats: RasterStats, depth: List<float64>, size: int64, light_vp: Mat4, shadow_on: bool, ambient: float64) -> void
+// wx/wy/wz = 世界坐标（供阴影用），lx/ly/lz = 光空间 NDC（顶点阶段算一次，片元阶段只插值+查表）。draw_triangle 保留旧签名，内部委托关闭阴影的 draw_triangle_shadow。
+pub fn draw_line(img: Image, x0: int64, y0: int64, x1: int64, y1: int64, color: int64) -> void
+pub fn project(cam: Camera, vp: Mat4, p: Vec3, w: int64, h: int64) -> Vec4
+
+// shade.wang
+pub fn lambert(n: Vec3, light_dir: Vec3, intensity: float64, ambient: float64) -> float64
+pub fn diffuse(n: Vec3, light_dir: Vec3, intensity: float64) -> float64   // 只算漫反射；ambient 由片元阶段在阴影相乘之后加
+pub fn shade_color(base: int64, k: float64) -> int64
+
+// shadow.wang
+pub fn build_light_vp(light: Light) -> Mat4
+pub fn shadow_depth_pass(scene: Scene, light: Light, size: int64) -> List<float64>
+pub fn shadow_sample(depth: List<float64>, size: int64, nx: float64, ny: float64, lz: float64) -> float64
+pub fn shadow_factor(depth: List<float64>, size: int64, light_vp: Mat4, world: Vec3) -> float64
+// shadow_sample 返回 PCF lit 分数 [0,1]（2x2 四点平均），不再是 0/1。uv 越界按 lit 处理。
+// shadow_factor 签名不变，内部委托 shadow_sample（保留给需要世界坐标的调用方）。
+
+// pipeline.wang
+pub class RenderStats { triangles: int64; drawn: int64; culled: int64; pixels: int64; shadow_texels: int64; ms_setup: int64; ms_raster: int64; }
+pub fn render_stats_new() -> RenderStats
+pub fn render_scene(scene: Scene, cam: Camera, img: Image, stats: RenderStats) -> void
+
+// backend.wang
+pub fn backend_names() -> List<string>          // ["soft","d3d12","vulkan","metal","webgpu"]
+pub fn backend_status(name: string) -> string   // "implemented" | "blocked: <reason>"
+pub fn backend_select(name: string) -> string   // "" on success, error text otherwise. Must never silently downgrade.
+```
+
+### 4.4 `ui/*.wang`
+
+```wang
+// text.wang
+pub fn glyph_rows(ch: string) -> List<int64>    // 7 rows, 5 bits each, ASCII 32..126, 0 otherwise
+pub fn text_width(size: int64, s: string) -> int64
+pub fn draw_text(img: Image, x: int64, y: int64, size: int64, color: int64, s: string) -> void
+
+// atlas.wang
+pub class AtlasEntry { id: int64; x: int64; y: int64; w: int64; h: int64; }
+pub class Atlas { size: int64; entries: List<AtlasEntry>; cursor_x: int64; cursor_y: int64; row_h: int64; }
+pub fn atlas_new(size: int64) -> Atlas
+pub fn atlas_add(atlas: Atlas, id: int64, w: int64, h: int64) -> AtlasEntry
+pub fn atlas_find(atlas: Atlas, id: int64) -> AtlasEntry
+
+// batch.wang
+pub class UiVertex { x: float64; y: float64; u: float64; v: float64; color: int64; }
+pub class DrawBatch { atlas_id: int64; start: int64; count: int64; }
+pub class BatchBuilder { verts: List<UiVertex>; batches: List<DrawBatch>; dirty: bool; rebuilds: int64; }
+pub fn batch_new() -> BatchBuilder
+pub fn batch_begin(b: BatchBuilder)                     // marks dirty, clears
+pub fn batch_quad(b: BatchBuilder, x: float64, y: float64, w: float64, h: float64, color: int64, atlas_id: int64)
+pub fn batch_flush(b: BatchBuilder, img: Image) -> int64  // returns draw calls issued; merges by atlas_id + color run
+pub fn batch_stats(b: BatchBuilder) -> string
+
+// event.wang
+pub class Pointer { x: int64; y: int64; down: bool; pressed: bool; released: bool; }
+pub class UiEvent { target_id: int64; kind: string; }   // kind: hover|press|release|click|drag
+pub fn hit_rect(px: int64, py: int64, x: float64, y: float64, w: float64, h: float64) -> bool
+pub fn dispatch(pointer: Pointer, ids: List<int64>, rects: List<Rect>) -> UiEvent
+
+// canvas.wang
+pub class RectTransform { anchor_min: Vec2; anchor_max: Vec2; offset_min: Vec2; offset_max: Vec2; pivot: Vec2; }
+pub class Canvas { w: int64; h: int64; scale: float64; }
+pub fn rt_fill() -> RectTransform                        // stretch anchors
+pub fn rt_anchored(min: Vec2, max: Vec2, off_min: Vec2, off_max: Vec2) -> RectTransform
+pub fn rt_solve(canvas: Canvas, parent: Rect, rt: RectTransform) -> Rect
+
+// widgets.wang
+pub class Widget { id: int64; kind: string; rect: Rect; color: int64; text: string; visible: bool; }
+pub fn widget_new(id: int64, kind: string, rect: Rect, color: int64, text: string) -> Widget
+pub fn widget_image(id: int64, rect: Rect, color: int64) -> Widget
+pub fn widget_button(id: int64, rect: Rect, color: int64, text: string) -> Widget
+pub fn widget_text(id: int64, rect: Rect, color: int64, text: string) -> Widget
+pub fn widgets_draw(b: BatchBuilder, img: Image, ws: List<Widget>, pointer: Pointer) -> int64
+```
+
+## 5. Build & verify commands (no CI, local only)
+
+```powershell
+$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+& $w check src\main.wang
+& $w test . -j 4
+& $w build-bin src\main.wang --backend native --no-plugins -o build\be
+.\build\be\blackengine.exe --mode game --frames 8 --out build\shots
+```
+
+Tests are `*.test.wang`, `@test fn name() { assert_eq(...); }`, and must stay small: the interpreter
+runs ~0.33 M ops/s, so a test that rasterizes 640×360 does not belong in the suite — use 64×48.
+
+## 6. Platform matrix (must match reality)
+
+| Target | Backend | State |
+|---|---|---|
+| Windows x64 | software rasterizer | `[implemented]` |
+| Windows x64 | D3D12 | `[blocked]` — needs Wang native FFI (`extern` is interpreter-only today; AOT codegen rejects it) |
+| Web (wasm32) | WebGPU | `[blocked]` — needs wasm host GPU bridge; `wang build --target wasm` ships the software path only |
+| Android | Vulkan | `[blocked]` — no NDK cross toolchain configured (`wang targets` reports missing compiler) |
+| iOS | Metal | `[blocked]` — no Xcode cross toolchain configured |
+
+No lane may report a blocked target as working.

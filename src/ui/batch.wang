@@ -1,0 +1,249 @@
+// BlackEngine UI — dirty-flag batch builder with draw-call merging.
+//
+// Frozen contract: docs/interface-lock.md section 4.4.
+//   batch_new / batch_begin / batch_quad / batch_flush / batch_stats
+//
+// Merging rule (UGUI-style, vertex tint): a draw call starts only when the
+// atlas id changes (or, later, a clip rect changes). Per-widget tint rides on
+// the vertex color (`UiVertex.color`) instead of splitting a batch per solid
+// color — one atlas can hold differently colored quads in a single call.
+// dirty=false skips the whole rebuild: no regrouping, no re-raster, cached
+// call count returned.
+
+import "../core/image.wang" as image;
+import "text.wang" as text;
+
+@version("1")
+
+pub class UiVertex {
+    x: float64;
+    y: float64;
+    u: float64;
+    v: float64;
+    color: int64;
+}
+
+pub class DrawBatch {
+    atlas_id: int64;
+    start: int64;
+    count: int64;
+}
+
+class _Quad {
+    x: float64;
+    y: float64;
+    w: float64;
+    h: float64;
+    color: int64;
+    atlas_id: int64;
+    glyph: int64; // -1 solid; >=0 glyph atlas index
+}
+
+pub class BatchBuilder {
+    verts: List<UiVertex>;
+    batches: List<DrawBatch>;
+    dirty: bool;
+    rebuilds: int64;
+    quads: List<_Quad>;
+    atlas: text.GlyphAtlas;
+    geom_calls: int64;
+    text_calls: int64;
+}
+
+pub fn batch_new() -> BatchBuilder {
+    return new BatchBuilder { verts: list.new(), batches: list.new(), dirty: false, rebuilds: 0, quads: list.new(), atlas: text.glyph_atlas_new(), geom_calls: 0, text_calls: 0 };
+}
+
+// Marks dirty and clears all accumulated geometry.
+pub fn batch_begin(b: BatchBuilder) {
+    b.verts.clear();
+    b.batches.clear();
+    b.quads.clear();
+    b.dirty = true;
+}
+
+fn push_vert(b: BatchBuilder, x: float64, y: float64, u: float64, v: float64, color: int64) {
+    b.verts.push(new UiVertex { x: x, y: y, u: u, v: v, color: color });
+}
+
+pub fn batch_quad(b: BatchBuilder, x: float64, y: float64, w: float64, h: float64, color: int64, atlas_id: int64) {
+    let x1 = x + w;
+    let y1 = y + h;
+    push_vert(b, x, y, 0.0, 0.0, color);
+    push_vert(b, x1, y, 1.0, 0.0, color);
+    push_vert(b, x1, y1, 1.0, 1.0, color);
+    push_vert(b, x, y1, 0.0, 1.0, color);
+    b.quads.push(new _Quad { x: x, y: y, w: w, h: h, color: color, atlas_id: atlas_id, glyph: -1 });
+}
+
+// A glyph quad: the source is the baked GlyphAtlas cell `glyph`; tint rides on
+// the vertex color. Same atlas_id (-1) as solid quads so the whole screen folds
+// into one merged batch.
+pub fn batch_glyph_quad(b: BatchBuilder, x: float64, y: float64, w: float64, h: float64, color: int64, glyph: int64) {
+    let x1 = x + w;
+    let y1 = y + h;
+    push_vert(b, x, y, 0.0, 0.0, color);
+    push_vert(b, x1, y, 1.0, 0.0, color);
+    push_vert(b, x1, y1, 1.0, 1.0, color);
+    push_vert(b, x, y1, 0.0, 1.0, color);
+    b.quads.push(new _Quad { x: x, y: y, w: w, h: h, color: color, atlas_id: -1, glyph: glyph });
+}
+
+fn unpack(color: int64) -> [int64] {
+    let r = color / 65536 % 256;
+    let g = color / 256 % 256;
+    let bl = color % 256;
+    return [r, g, bl];
+}
+
+// Opaque fast path: clip once, then write each row span straight into the RGB
+// buffer. No per-pixel boundary test, no alpha blend, no redundant index
+// recompute. Transparent / atlas-blit paths are [planned]; the software path
+// here fills the solid tint.
+fn raster_solid(img: image.Image, q: _Quad) {
+    let rgb = unpack(q.color);
+    let r = rgb[0];
+    let g = rgb[1];
+    let bl = rgb[2];
+
+    let x0f = q.x;
+    let y0f = q.y;
+    let x1f = q.x + q.w;
+    let y1f = q.y + q.h;
+
+    var x0: int64 = x0f as int64;
+    var y0: int64 = y0f as int64;
+    var x1: int64 = x1f as int64;
+    var y1: int64 = y1f as int64;
+    if x0 < 0 {
+        x0 = 0;
+    }
+    if y0 < 0 {
+        y0 = 0;
+    }
+    if x1 > img.w {
+        x1 = img.w;
+    }
+    if y1 > img.h {
+        y1 = img.h;
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+
+    let buf = img.rgb;
+    let w = img.w;
+    var y: int64 = y0;
+    while y < y1 {
+        var base = (y * w + x0) * 3;
+        var x: int64 = x0;
+        while x < x1 {
+            buf.set(base as int32, r);
+            buf.set((base + 1) as int32, g);
+            buf.set((base + 2) as int32, bl);
+            base += 3;
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+// Glyph blit: sample the baked atlas cell; ink pixels take the vertex tint,
+// transparent pixels keep the framebuffer. 5x7 source at size 1.
+fn raster_glyph(img: image.Image, b: BatchBuilder, q: _Quad) {
+    let rgb = unpack(q.color);
+    let r = rgb[0];
+    let g = rgb[1];
+    let bl = rgb[2];
+    let colp = [1, 2, 4, 8, 16];
+    let buf = img.rgb;
+    let w = img.w;
+    let h = img.h;
+
+    let ox: int64 = q.x as int64;
+    let oy: int64 = q.y as int64;
+    var rr: int64 = 0;
+    while rr < 7 {
+        let row = text.atlas_glyph_row(b.atlas, q.glyph, rr);
+        var c: int64 = 0;
+        while c < 5 {
+            let bit = (row / colp[(4 - c) as int32]) % 2;
+            if bit == 1 {
+                let px = ox + c;
+                let py = oy + rr;
+                if px >= 0 && px < w && py >= 0 && py < h {
+                    let pb = (py * w + px) * 3;
+                    buf.set(pb as int32, r);
+                    buf.set((pb + 1) as int32, g);
+                    buf.set((pb + 2) as int32, bl);
+                }
+            }
+            c += 1;
+        }
+        rr += 1;
+    }
+}
+
+fn raster_quad(img: image.Image, b: BatchBuilder, q: _Quad) {
+    if q.glyph >= 0 {
+        raster_glyph(img, b, q);
+    } else {
+        raster_solid(img, q);
+    }
+}
+
+// Returns draw calls issued. Cached (dirty=false) flushes rebuild nothing.
+// Unified stats: geom_calls = batches holding >=1 solid quad, text_calls =
+// batches holding >=1 glyph quad, total = batches.len(). Glyphs ride the same
+// atlas as solids, so on a single-atlas screen all three read 1.
+pub fn batch_flush(b: BatchBuilder, img: image.Image) -> int64 {
+    if !b.dirty {
+        return b.batches.len();
+    }
+    b.batches.clear();
+    b.geom_calls = 0;
+    b.text_calls = 0;
+    let n = b.quads.len();
+    var i: int64 = 0;
+    while i < n {
+        let q = b.quads.get(i as int32);
+        let atlas = q.atlas_id;
+        var has_solid: bool = false;
+        var has_glyph: bool = false;
+        var j: int64 = i;
+        // Merge the whole same-atlas run; tint stays per-vertex, no color split.
+        while j < n {
+            let next = b.quads.get(j as int32);
+            if next.atlas_id != atlas {
+                break;
+            }
+            if next.glyph >= 0 {
+                has_glyph = true;
+            } else {
+                has_solid = true;
+            }
+            j += 1;
+        }
+        let count = j - i;
+        b.batches.push(new DrawBatch { atlas_id: atlas, start: i, count: count * 4 });
+        if has_solid {
+            b.geom_calls += 1;
+        }
+        if has_glyph {
+            b.text_calls += 1;
+        }
+        var k: int64 = i;
+        while k < j {
+            raster_quad(img, b, b.quads.get(k as int32));
+            k += 1;
+        }
+        i = j;
+    }
+    b.dirty = false;
+    b.rebuilds += 1;
+    return b.batches.len();
+}
+
+pub fn batch_stats(b: BatchBuilder) -> string {
+    return "verts={b.verts.len()} batches={b.batches.len()} quads={b.quads.len()} rebuilds={b.rebuilds} dirty={b.dirty}";
+}

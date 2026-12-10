@@ -1,0 +1,297 @@
+// BlackEngine — PNG encoder, pure Wang, no host FFI, no filesystem access.
+//
+// `encode` emits the PNG byte stream in memory (stored/uncompressed DEFLATE
+// blocks: every PNG decoder accepts it; we only need a byte-exact frame buffer
+// for verification, not a compression ratio). Writing those bytes to disk lives
+// in core/image_io.wang.
+//
+// Language facts proven on this machine:
+//   * `const` does not exist -> top-level `let` is the global form.
+//   * bitwise `^ & |` do not exist. XOR is done with a 256x256 byte table built
+//     from arithmetic (`a + b - 2*and`, and decomposed bit by bit).
+//   * `(expr) as T` grouping is rejected -> bind to a local, then cast.
+//   * string has no `byte_at` -> chunk types are byte lists, not strings.
+//   * List index is int32: `list.set(i as int32, v)`; builder is `list.new()`.
+
+@version("1")
+
+
+fn bit_and8(a: int64, b: int64) -> int64 {
+    var out: int64 = 0;
+    var p: int64 = 1;
+    var i: int64 = 0;
+    while i < 8 {
+        let ab = a / p;
+        let bb = b / p;
+        if ab % 2 == 1 && bb % 2 == 1 {
+            out = out + p;
+        }
+        p = p * 2;
+        i += 1;
+    }
+    return out;
+}
+
+// No module-level mutable state anywhere in this file: the Cranelift AOT
+// backend does not currently keep a global `List` alive across module
+// boundaries (a lazy global XOR table made native`save_png` hang by rebuilding
+// 65536 entries on every call). Tables are built locally per encode and passed
+// down as parameters.
+fn xor8_raw(a: int64, b: int64) -> int64 {
+    var x = a % 256;
+    var y = b % 256;
+    if x < 0 {
+        x = x + 256;
+    }
+    if y < 0 {
+        y = y + 256;
+    }
+    return x + y - 2 * bit_and8(x, y);
+}
+
+pub fn build_xor_table() -> List<int64> {
+    var t: List<int64> = list.new();
+    var a: int64 = 0;
+    while a < 256 {
+        var b: int64 = 0;
+        while b < 256 {
+            t.push(a + b - 2 * bit_and8(a, b));
+            b += 1;
+        }
+        a += 1;
+    }
+    return t;
+}
+
+fn xor8_table(table: List<int64>, a: int64, b: int64) -> int64 {
+    var x = a % 256;
+    var y = b % 256;
+    if x < 0 {
+        x = x + 256;
+    }
+    if y < 0 {
+        y = y + 256;
+    }
+    return table.get((x * 256 + y) as int32);
+}
+
+// Self-contained variant for budgeting callers (frame hashing, colour maths):
+// 32 arithmetic steps per call, no shared table, safe under AOT.
+pub fn xor32(a: int64, b: int64) -> int64 {
+    let r0 = xor8_raw(a % 256, b % 256);
+    let a1 = a / 256 % 256;
+    let b1 = b / 256 % 256;
+    let r1 = xor8_raw(a1, b1);
+    let a2 = a / 65536 % 256;
+    let b2 = b / 65536 % 256;
+    let r2 = xor8_raw(a2, b2);
+    let a3 = a / 16777216 % 256;
+    let b3 = b / 16777216 % 256;
+    let r3 = xor8_raw(a3, b3);
+    var out = r3 * 16777216;
+    out = out + r2 * 65536;
+    out = out + r1 * 256;
+    out = out + r0;
+    return out;
+}
+
+fn xor32_table(table: List<int64>, a: int64, b: int64) -> int64 {
+    let r0 = xor8_table(table, a % 256, b % 256);
+    let r1 = xor8_table(table, a / 256 % 256, b / 256 % 256);
+    let r2 = xor8_table(table, a / 65536 % 256, b / 65536 % 256);
+    let r3 = xor8_table(table, a / 16777216 % 256, b / 16777216 % 256);
+    var out = r3 * 16777216;
+    out = out + r2 * 65536;
+    out = out + r1 * 256;
+    out = out + r0;
+    return out;
+}
+
+fn adler32(data: List<int64>) -> int64 {
+    var a: int64 = 1;
+    var b: int64 = 0;
+    var i: int64 = 0;
+    let n = data.len();
+    while i < n {
+        a = a + data.get(i as int32);
+        a = a % 65521;
+        b = b + a;
+        b = b % 65521;
+        i += 1;
+    }
+    return b * 65536 + a;
+}
+
+fn crc32_of(data: List<int64>, table: List<int64>) -> int64 {
+    var c: int64 = 4294967295;
+    var i: int64 = 0;
+    let n = data.len();
+    while i < n {
+        let byte = data.get(i as int32);
+        let idx = xor32_table(table, c, byte) % 256;
+        let entry = crc_entry(idx, table);
+        c = xor32_table(table, entry, c / 256);
+        i += 1;
+    }
+    return xor32_table(table, c, 4294967295);
+}
+
+// CRC-32 (IEEE) table entry, computed arithmetically (no bitwise ops).
+fn crc_entry(index: int64, table: List<int64>) -> int64 {
+    var c: int64 = index;
+    var k: int64 = 0;
+    while k < 8 {
+        let low = c % 2;
+        c = c / 2;
+        if low == 1 {
+            c = xor32_table(table, c, 3988292384);
+        }
+        k += 1;
+    }
+    return c;
+}
+
+fn u32_bytes(value: int64, out: List<int64>) {
+    var v = value % 4294967296;
+    if v < 0 {
+        v = v + 4294967296;
+    }
+    out.push(v / 16777216);
+    out.push(v / 65536 % 256);
+    out.push(v / 256 % 256);
+    out.push(v % 256);
+}
+
+fn chunk(kind: List<int64>, data: List<int64>, out: List<int64>, table: List<int64>) {
+    u32_bytes(data.len(), out);
+    var body: List<int64> = list.new();
+    var k: int64 = 0;
+    while k < 4 {
+        body.push(kind.get(k as int32));
+        k += 1;
+    }
+    var i: int64 = 0;
+    let n = data.len();
+    while i < n {
+        body.push(data.get(i as int32));
+        i += 1;
+    }
+    var j: int64 = 0;
+    let bn = body.len();
+    while j < bn {
+        out.push(body.get(j as int32));
+        j += 1;
+    }
+    u32_bytes(crc32_of(body, table), out);
+}
+
+// zlib stream, stored blocks: 0x78 0x01, 64 KiB blocks, adler32 tail.
+fn zlib_stored(raw: List<int64>) -> List<int64> {
+    var out: List<int64> = list.new();
+    out.push(120);
+    out.push(1);
+    let total = raw.len();
+    if total == 0 {
+        out.push(1);
+        out.push(0);
+        out.push(0);
+        out.push(255);
+        out.push(255);
+    }
+    var offset: int64 = 0;
+    while offset < total {
+        var len = total - offset;
+        if len > 65535 {
+            len = 65535;
+        }
+        if offset + len >= total {
+            out.push(1);
+        } else {
+            out.push(0);
+        }
+        out.push(len % 256);
+        out.push(len / 256);
+        let nlen = 65535 - len;
+        out.push(nlen % 256);
+        out.push(nlen / 256);
+        var i: int64 = 0;
+        while i < len {
+            out.push(raw.get((offset + i) as int32));
+            i += 1;
+        }
+        offset = offset + len;
+    }
+    u32_bytes(adler32(raw), out);
+    return out;
+}
+
+// rgb: width * height * 3 bytes, row-major, top row first.
+pub fn encode(width: int64, height: int64, rgb: List<int64>) -> List<int64> {
+    let table = build_xor_table();
+    var raw: List<int64> = list.new();
+    var y: int64 = 0;
+    while y < height {
+        raw.push(0);
+        var x: int64 = 0;
+        while x < width {
+            let base = (y * width + x) * 3;
+            raw.push(rgb.get(base as int32) % 256);
+            raw.push(rgb.get((base + 1) as int32) % 256);
+            raw.push(rgb.get((base + 2) as int32) % 256);
+            x += 1;
+        }
+        y += 1;
+    }
+
+    var ihdr: List<int64> = list.new();
+    u32_bytes(width, ihdr);
+    u32_bytes(height, ihdr);
+    ihdr.push(8);
+    ihdr.push(2);
+    ihdr.push(0);
+    ihdr.push(0);
+    ihdr.push(0);
+
+    var sig: List<int64> = list.new();
+    sig.push(137);
+    sig.push(80);
+    sig.push(78);
+    sig.push(71);
+    sig.push(13);
+    sig.push(10);
+    sig.push(26);
+    sig.push(10);
+
+    var out: List<int64> = list.new();
+    var s: int64 = 0;
+    while s < 8 {
+        out.push(sig.get(s as int32));
+        s += 1;
+    }
+
+    var t_ihdr: List<int64> = list.new();
+    t_ihdr.push(73);
+    t_ihdr.push(72);
+    t_ihdr.push(68);
+    t_ihdr.push(82);
+    chunk(t_ihdr, ihdr, out, table);
+
+    var t_idat: List<int64> = list.new();
+    t_idat.push(73);
+    t_idat.push(68);
+    t_idat.push(65);
+    t_idat.push(84);
+    chunk(t_idat, zlib_stored(raw), out, table);
+
+    var t_iend: List<int64> = list.new();
+    t_iend.push(73);
+    t_iend.push(69);
+    t_iend.push(78);
+    t_iend.push(68);
+    var empty: List<int64> = list.new();
+    chunk(t_iend, empty, out, table);
+    return out;
+}
+
+
+

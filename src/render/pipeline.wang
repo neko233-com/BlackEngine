@@ -1,0 +1,230 @@
+// BlackEngine — scene render pipeline (pure Wang, no host FFI).
+//
+// Signatures frozen by docs/interface-lock.md §4.3.
+// render_scene builds view*proj, runs the shadow pass, then rasterizes every
+// visible entity triangle with near/far clip, backface cull and a z-buffer.
+
+import "../core/bmath.wang" as bmath;
+import "../core/scene.wang" as scene;
+import "../core/image.wang" as image;
+import "raster.wang" as raster;
+import "shade.wang" as shade;
+import "shadow.wang" as shadow;
+import stopwatch;
+
+@version("1")
+
+pub class RenderStats {
+    triangles: int64;
+    drawn: int64;
+    culled: int64;
+    pixels: int64;
+    shadow_texels: int64;
+    ms_setup: int64;
+    ms_raster: int64;
+}
+
+pub fn render_stats_new() -> RenderStats {
+    return new RenderStats {
+        triangles: 0,
+        drawn: 0,
+        culled: 0,
+        pixels: 0,
+        shadow_texels: 0,
+        ms_setup: 0,
+        ms_raster: 0,
+    };
+}
+
+// Shadow map resolution: 512×512. Chosen over screen/2 so small occluders
+// still resolve; hard cap 1024. PCF is 2×2 (4 taps) in shadow_factor.
+let SHADOW_SIZE: int64 = 512;
+
+fn mesh_pos(m: scene.Mesh, vi: int64) -> bmath.Vec3 {
+    let base = vi * 3;
+    return bmath.v3(
+        m.positions.get(base as int32),
+        m.positions.get((base + 1) as int32),
+        m.positions.get((base + 2) as int32),
+    );
+}
+
+fn mesh_norm(m: scene.Mesh, vi: int64) -> bmath.Vec3 {
+    let base = vi * 3;
+    return bmath.v3(
+        m.normals.get(base as int32),
+        m.normals.get((base + 1) as int32),
+        m.normals.get((base + 2) as int32),
+    );
+}
+
+pub fn render_scene(sc: scene.Scene, cam: scene.Camera, img: image.Image, stats: RenderStats) -> void {
+    let watch_setup = stopwatch.start_new();
+
+    let aspect = (img.w as float64) / (img.h as float64);
+    let view = bmath.mat4_look_at(cam.position, cam.target, cam.up);
+    let proj = bmath.mat4_perspective(bmath.rad(cam.fov_deg), aspect, cam.near, cam.far);
+    let vp = bmath.mat4_mul(proj, view);
+
+    var depth: List<float64> = list.new();
+    var light_vp = bmath.mat4_identity();
+    if sc.light.casts_shadow {
+        light_vp = shadow.build_light_vp(sc.light);
+        depth = shadow.shadow_depth_pass(sc, sc.light, SHADOW_SIZE);
+        stats.shadow_texels = SHADOW_SIZE * SHADOW_SIZE;
+    }
+    watch_setup.stop();
+
+    let watch_raster = stopwatch.start_new();
+    let rs = raster.raster_stats_new();
+    var total: int64 = 0;
+    var culled: int64 = 0;
+
+    var ei: int64 = 0;
+    let en = sc.entities.len();
+    while ei < en {
+        let e = sc.entities.get(ei as int32);
+        if e.visible {
+            let trs = bmath.mat4_trs(e.transform.position, e.transform.rotation, e.transform.scale);
+            let m = e.mesh;
+            let idx = m.indices;
+            var ti: int64 = 0;
+            let tn = idx.len();
+            while ti < tn {
+                total += 1;
+                let i0 = idx.get(ti as int32);
+                let i1 = idx.get((ti + 1) as int32);
+                let i2 = idx.get((ti + 2) as int32);
+
+                let wp0 = bmath.mat4_point(trs, mesh_pos(m, i0));
+                let wp1 = bmath.mat4_point(trs, mesh_pos(m, i1));
+                let wp2 = bmath.mat4_point(trs, mesh_pos(m, i2));
+                let p0 = bmath.v3(wp0.x, wp0.y, wp0.z);
+                let p1 = bmath.v3(wp1.x, wp1.y, wp1.z);
+                let p2 = bmath.v3(wp2.x, wp2.y, wp2.z);
+
+                let n0 = bmath.v3_norm(bmath.mat4_dir(trs, mesh_norm(m, i0)));
+                let n1 = bmath.v3_norm(bmath.mat4_dir(trs, mesh_norm(m, i1)));
+                let n2 = bmath.v3_norm(bmath.mat4_dir(trs, mesh_norm(m, i2)));
+
+                // Project to light space once per vertex; the rasterizer
+                // interpolates these for the per-fragment shadow lookup.
+                let ql0 = bmath.mat4_point(light_vp, p0);
+                let ql1 = bmath.mat4_point(light_vp, p1);
+                let ql2 = bmath.mat4_point(light_vp, p2);
+                let lx0 = ql0.x / ql0.w;
+                let ly0 = ql0.y / ql0.w;
+                let lz0 = ql0.z / ql0.w;
+                let lx1 = ql1.x / ql1.w;
+                let ly1 = ql1.y / ql1.w;
+                let lz1 = ql1.z / ql1.w;
+                let lx2 = ql2.x / ql2.w;
+                let ly2 = ql2.y / ql2.w;
+                let lz2 = ql2.z / ql2.w;
+
+                // Near plane: clip w <= 0. Far plane: NDC z > 1.
+                var behind = false;
+                let q0 = bmath.mat4_point(vp, p0);
+                let q1 = bmath.mat4_point(vp, p1);
+                let q2 = bmath.mat4_point(vp, p2);
+                if q0.w <= 0.0 || q1.w <= 0.0 || q2.w <= 0.0 {
+                    behind = true;
+                }
+                if !behind {
+                    if q0.z / q0.w > 1.0 || q1.z / q1.w > 1.0 || q2.z / q2.w > 1.0 {
+                        behind = true;
+                    }
+                }
+
+                // View-space backface: N·(eye - P) < 0.
+                if !behind {
+                    let eye0 = bmath.v3_sub(cam.position, p0);
+                    if bmath.v3_dot(n0, eye0) < 0.0 {
+                        behind = true;
+                    }
+                }
+
+                if behind {
+                    culled += 1;
+                    ti += 3;
+                    continue;
+                }
+
+                let pr0 = raster.project(cam, vp, p0, img.w, img.h);
+                let pr1 = raster.project(cam, vp, p1, img.w, img.h);
+                let pr2 = raster.project(cam, vp, p2, img.w, img.h);
+
+                var k0 = shade.diffuse(n0, sc.light.dir, sc.light.intensity);
+                var k1 = shade.diffuse(n1, sc.light.dir, sc.light.intensity);
+                var k2 = shade.diffuse(n2, sc.light.dir, sc.light.intensity);
+
+                let v0 = new raster.Vertex {
+                    x: pr0.x,
+                    y: pr0.y,
+                    z: pr0.z,
+                    inv_w: pr0.w,
+                    nx: n0.x,
+                    ny: n0.y,
+                    nz: n0.z,
+                    u: 0.0,
+                    v: 0.0,
+                    shade: k0,
+                    wx: p0.x,
+                    wy: p0.y,
+                    wz: p0.z,
+                    lx: lx0,
+                    ly: ly0,
+                    lz: lz0,
+                };
+                let v1 = new raster.Vertex {
+                    x: pr1.x,
+                    y: pr1.y,
+                    z: pr1.z,
+                    inv_w: pr1.w,
+                    nx: n1.x,
+                    ny: n1.y,
+                    nz: n1.z,
+                    u: 0.0,
+                    v: 0.0,
+                    shade: k1,
+                    wx: p1.x,
+                    wy: p1.y,
+                    wz: p1.z,
+                    lx: lx1,
+                    ly: ly1,
+                    lz: lz1,
+                };
+                let v2 = new raster.Vertex {
+                    x: pr2.x,
+                    y: pr2.y,
+                    z: pr2.z,
+                    inv_w: pr2.w,
+                    nx: n2.x,
+                    ny: n2.y,
+                    nz: n2.z,
+                    u: 0.0,
+                    v: 0.0,
+                    shade: k2,
+                    wx: p2.x,
+                    wy: p2.y,
+                    wz: p2.z,
+                    lx: lx2,
+                    ly: ly2,
+                    lz: lz2,
+                };
+
+                raster.draw_triangle_shadow(img, v0, v1, v2, e.material.albedo, rs, depth, SHADOW_SIZE, light_vp, sc.light.casts_shadow, sc.ambient);
+                ti += 3;
+            }
+        }
+        ei += 1;
+    }
+    watch_raster.stop();
+
+    stats.triangles = total;
+    stats.drawn = rs.drawn;
+    stats.culled = culled;
+    stats.pixels = rs.pixels;
+    stats.ms_setup = watch_setup.elapsed_ms();
+    stats.ms_raster = watch_raster.elapsed_ms();
+}

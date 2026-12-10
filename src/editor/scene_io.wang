@@ -1,0 +1,310 @@
+// BlackEngine — editor lane: scene document serialization (pure Wang, no FFI).
+//
+// Stores a Scene + Camera as a strict line-based plain-text format. The format
+// is deterministic on purpose: save -> load -> save must be byte-identical,
+// which is what the editor round-trip test asserts.
+//
+// Why plain text instead of `import json`: the json builtin's Cranelift native
+// availability is unverified on this machine; a fixed line format avoids that
+// dependency and keeps the AOT runner self-contained. See
+// docs/lane-notes/editor.md for the trade-off.
+//
+// Format (`\n` separated, one record per line; `#` starts a comment):
+//
+//   # BlackEngine scene v1
+//   ambient <f>
+//   light <dx,dy,dz> <color> <intensity> <shadow>
+//   camera <px,py,pz> <tx,ty,tz> <ux,uy,uz> <fov> <near> <far>
+//   entity <id> <name> <kind> <visible> <px,py,pz> <rx,ry,rz> <sx,sy,sz> <albedo>
+//
+// Rules:
+//   * floats are fixed-point, 6 decimals; positions survive the snap grid.
+//   * name is a single whitespace token (no spaces) in this revision.
+//   * kind: cube | plane | pyramid; anything else falls back to cube.
+//   * albedo is the packed RGB int64 used by scene.Material.albedo.
+
+import "../core/scene.wang" as scene;
+import "../core/bmath.wang" as bmath;
+import fs;
+
+@version("1")
+
+pub class Doc {
+    sc: scene.Scene;
+    cam: scene.Camera;
+}
+
+// ---------------------------------------------------------------------------
+// color packing helpers
+// ---------------------------------------------------------------------------
+
+pub fn io_pack(r: int64, g: int64, b: int64) -> int64 {
+    var rr = r;
+    var gg = g;
+    var bb = b;
+    if rr < 0 { rr = 0; }
+    if gg < 0 { gg = 0; }
+    if bb < 0 { bb = 0; }
+    if rr > 255 { rr = 255; }
+    if gg > 255 { gg = 255; }
+    if bb > 255 { bb = 255; }
+    return rr * 65536 + gg * 256 + bb;
+}
+
+// Returns [r, g, b] for a packed albedo.
+pub fn io_unpack(c: int64) -> [int64] {
+    let r = c / 65536 % 256;
+    let g = c / 256 % 256;
+    let b = c % 256;
+    return [r, g, b];
+}
+
+// ---------------------------------------------------------------------------
+// mesh kind resolution
+// ---------------------------------------------------------------------------
+
+pub fn entity_mesh(kind: string) -> scene.Mesh {
+    if kind == "plane" {
+        return scene.mesh_plane(1);
+    }
+    if kind == "pyramid" {
+        return scene.mesh_pyramid();
+    }
+    return scene.mesh_cube();
+}
+
+fn mesh_kind_of(m: scene.Mesh) -> string {
+    // Cube: 24 verts; pyramid: 18 verts; plane(1): 4 verts.
+    let iv = m.positions.len() / 3;
+    if iv == 18 {
+        return "pyramid";
+    }
+    if iv == 4 {
+        return "plane";
+    }
+    return "cube";
+}
+
+// ---------------------------------------------------------------------------
+// numeric formatting / parsing
+// ---------------------------------------------------------------------------
+
+fn int_text(v: int64) -> string {
+    var x = v;
+    if x < 0 {
+        x = 0;
+    }
+    if x == 0 {
+        return "0";
+    }
+    var parts: List<int64> = list.new();
+    while x > 0 {
+        parts.push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    var k = parts.len() - 1;
+    while k >= 0 {
+        let d = parts.get(k as int32);
+        out = out + "0123456789".substr(d as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
+
+fn pad6(v: int64) -> string {
+    var x = v;
+    if x < 0 { x = 0; }
+    if x > 999999 { x = 999999; }
+    var s = int_text(x);
+    while s.len() < 6 {
+        s = "0" + s;
+    }
+    return s;
+}
+
+// Fixed 6-decimal formatting; the re-parsed value formats back to the same text.
+pub fn fmt_f(v: float64) -> string {
+    var neg = false;
+    var x = v;
+    if x < 0.0 {
+        neg = true;
+        x = -x;
+    }
+    var whole: int64 = x as int64;
+    var frac: int64 = ((x - (whole as float64)) * 1000000.0) as int64;
+    var s = "";
+    if neg {
+        s = "-";
+    }
+    s = s + int_text(whole) + "." + pad6(frac);
+    return s;
+}
+
+fn fmt_vec(v: bmath.Vec3) -> string {
+    return fmt_f(v.x) + "," + fmt_f(v.y) + "," + fmt_f(v.z);
+}
+
+// Split on sep, trim each token, drop empty strings -> List<string>.
+fn split_words(text: string, sep: string) -> List<string> {
+    let raw: [string] = text.split(sep);
+    let out: List<string> = list.new();
+    var i: int64 = 0;
+    while i < raw.len() {
+        let tok: string = raw[i].trim();
+        if tok.len() > 0 {
+            out.push(tok);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn parse_vec(s: string) -> bmath.Vec3 {
+    let parts = split_words(s, ",");
+    let x = parts.get(0 as int32).to_f64();
+    let y = parts.get(1 as int32).to_f64();
+    let z = parts.get(2 as int32).to_f64();
+    return bmath.v3(x, y, z);
+}
+
+fn parse_bool(s: string) -> bool {
+    return s == "true";
+}
+
+// ---------------------------------------------------------------------------
+// construction
+// ---------------------------------------------------------------------------
+
+pub fn doc_new() -> Doc {
+    let sc = scene.scene_new();
+    return new Doc { sc: sc, cam: scene.camera_default() };
+}
+
+// ---------------------------------------------------------------------------
+// serialize
+// ---------------------------------------------------------------------------
+
+pub fn doc_to_text(d: Doc) -> string {
+    var out = "# BlackEngine scene v1\n";
+    out = out + "ambient " + fmt_f(d.sc.ambient) + "\n";
+
+    let l = d.sc.light;
+    var shadow = "false";
+    if l.casts_shadow {
+        shadow = "true";
+    }
+    out = out + "light " + fmt_vec(l.dir) + " " + int_text(l.color) + " " + fmt_f(l.intensity) + " " + shadow + "\n";
+
+    let c = d.cam;
+    out = out + "camera " + fmt_vec(c.position) + " " + fmt_vec(c.target) + " " + fmt_vec(c.up) + " "
+        + fmt_f(c.fov_deg) + " " + fmt_f(c.near) + " " + fmt_f(c.far) + "\n";
+
+    var i: int64 = 0;
+    let n = d.sc.entities.len();
+    while i < n {
+        let e = d.sc.entities.get(i as int32);
+        let t = e.transform;
+        var vis = "false";
+        if e.visible {
+            vis = "true";
+        }
+        out = out + "entity " + int_text(e.id) + " " + e.name + " " + mesh_kind_of(e.mesh) + " " + vis + " "
+            + fmt_vec(t.position) + " " + fmt_vec(t.rotation) + " " + fmt_vec(t.scale) + " "
+            + int_text(e.material.albedo) + "\n";
+        i += 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// deserialize
+// ---------------------------------------------------------------------------
+
+fn parse_entity_line(toks: List<string>, d: Doc) {
+    let id = toks.get(1 as int32).to_i64();
+    let name = toks.get(2 as int32);
+    let kind = toks.get(3 as int32);
+    let vis = parse_bool(toks.get(4 as int32));
+    let pos = parse_vec(toks.get(5 as int32));
+    let rot = parse_vec(toks.get(6 as int32));
+    let scl = parse_vec(toks.get(7 as int32));
+    let albedo = toks.get(8 as int32).to_i64();
+
+    let mat = scene.mat_solid(albedo);
+    let e = scene.entity_new(id, name, entity_mesh(kind), mat);
+    e.transform.position = pos;
+    e.transform.rotation = rot;
+    e.transform.scale = scl;
+    e.visible = vis;
+    scene.scene_add(d.sc, e);
+}
+
+pub fn doc_from_text(text: string) -> Doc {
+    let d = doc_new();
+    let lines = split_words(text, "\n");
+    var i: int64 = 0;
+    let n = lines.len();
+    while i < n {
+        let line = lines.get(i as int32);
+        if line.starts_with("#") {
+            i += 1;
+            continue;
+        }
+        let toks = split_words(line, " ");
+        let head = toks.get(0 as int32);
+        if head == "ambient" {
+            d.sc.ambient = toks.get(1 as int32).to_f64();
+        } else if head == "light" {
+            let l = d.sc.light;
+            l.dir = parse_vec(toks.get(1 as int32));
+            l.color = toks.get(2 as int32).to_i64();
+            l.intensity = toks.get(3 as int32).to_f64();
+            l.casts_shadow = parse_bool(toks.get(4 as int32));
+        } else if head == "camera" {
+            let c = d.cam;
+            c.position = parse_vec(toks.get(1 as int32));
+            c.target = parse_vec(toks.get(2 as int32));
+            c.up = parse_vec(toks.get(3 as int32));
+            c.fov_deg = toks.get(4 as int32).to_f64();
+            c.near = toks.get(5 as int32).to_f64();
+            c.far = toks.get(6 as int32).to_f64();
+        } else if head == "entity" {
+            parse_entity_line(toks, d);
+        }
+        i += 1;
+    }
+    return d;
+}
+
+// ---------------------------------------------------------------------------
+// file persistence
+// ---------------------------------------------------------------------------
+
+pub fn doc_save(d: Doc, path: string) -> int64 {
+    let text = doc_to_text(d);
+    fs.write_text(path, text);
+    return text.len();
+}
+
+pub fn doc_load(path: string) -> Doc {
+    let text = fs.read_text(path);
+    return doc_from_text(text);
+}
+
+// ---------------------------------------------------------------------------
+// entity lookup (by id; returns index, -1 when absent)
+// ---------------------------------------------------------------------------
+
+pub fn doc_find(d: Doc, id: int64) -> int64 {
+    var i: int64 = 0;
+    let n = d.sc.entities.len();
+    while i < n {
+        let e = d.sc.entities.get(i as int32);
+        if e.id == id {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}

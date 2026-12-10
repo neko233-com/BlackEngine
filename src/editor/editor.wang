@@ -1,0 +1,752 @@
+// BlackEngine — editor lane: editor shell (pure Wang, headless-runnable).
+//
+// Unity-style layout: top toolbar (Play/Pause/Step/Save/Load + mode badge),
+// left Hierarchy (entity list, selected row highlighted), right Inspector
+// (position/rotation/scale, color, visibility), center Scene viewport (real
+// 3D render + axis gizmo + grid ground), bottom Console (log lines).
+//
+// State is passed around as a local struct (EditorState); the Cranelift native
+// AOT backend does not keep mutable globals alive across calls, so there is no
+// editor singleton. Panel quads go through the dirty-flag BatchBuilder:
+// dirty=false skips the whole rebuild and reuses the cached batches.
+//
+// Viewport clipping: the pipeline renders into an offscreen Image at the
+// viewport rect size, then pixels are copied into the main frame rectangle.
+// src/render/* is not modified.
+
+import "../core/bmath.wang" as bmath;
+import "../core/scene.wang" as scene;
+import "../core/image.wang" as image;
+import "../render/pipeline.wang" as pipeline;
+import "../render/raster.wang" as raster;
+import "../ui/batch.wang" as batch;
+import "../ui/event.wang" as event;
+import "../ui/text.wang" as text;
+import "scene_io.wang" as io;
+import stopwatch;
+
+@version("1")
+
+// ---------------------------------------------------------------------------
+// state
+// ---------------------------------------------------------------------------
+
+pub class EditorState {
+    doc: io.Doc;
+    selected: int64;
+    mode: string;
+    snap: bool;
+    snap_step: float64;
+    dirty: bool;
+    panel_dirty: bool;
+    active_panel: string;
+    logs: List<string>;
+    batch: batch.BatchBuilder;
+    frame_w: int64;
+    frame_h: int64;
+}
+
+pub class EditorStats {
+    frame_ms: int64;
+    panel_ms: int64;
+    viewport_ms: int64;
+    draw_calls: int64;
+    triangles: int64;
+    drawn: int64;
+    pixels: int64;
+    entities: int64;
+    viewport_w: int64;
+    viewport_h: int64;
+    rebuilt: bool;
+}
+
+// layout constants
+let TOOLBAR_H: int64 = 28;
+let HIER_W: int64 = 160;
+let INSP_W: int64 = 180;
+let CONSOLE_H: int64 = 56;
+
+// ---------------------------------------------------------------------------
+// colors
+// ---------------------------------------------------------------------------
+
+fn col_bg() -> int64 { return image.pack_rgb(24, 25, 31); }
+fn col_panel() -> int64 { return image.pack_rgb(38, 39, 48); }
+fn col_header() -> int64 { return image.pack_rgb(58, 60, 74); }
+fn col_text() -> int64 { return image.pack_rgb(220, 222, 230); }
+fn col_dim() -> int64 { return image.pack_rgb(150, 152, 162); }
+fn col_select() -> int64 { return image.pack_rgb(70, 110, 170); }
+fn col_green() -> int64 { return image.pack_rgb(46, 120, 60); }
+fn col_grid() -> int64 { return image.pack_rgb(70, 76, 88); }
+
+// ---------------------------------------------------------------------------
+// layout rects
+// ---------------------------------------------------------------------------
+
+pub fn viewport_rect(st: EditorState) -> bmath.Rect {
+    let vw = st.frame_w - HIER_W - INSP_W;
+    let vh = st.frame_h - TOOLBAR_H - CONSOLE_H;
+    return new bmath.Rect { x: HIER_W as float64, y: TOOLBAR_H as float64, w: vw as float64, h: vh as float64 };
+}
+
+fn toolbar_rect(st: EditorState) -> bmath.Rect {
+    return new bmath.Rect { x: 0.0, y: 0.0, w: st.frame_w as float64, h: TOOLBAR_H as float64 };
+}
+
+fn hier_rect(st: EditorState) -> bmath.Rect {
+    let v = viewport_rect(st);
+    return new bmath.Rect { x: 0.0, y: TOOLBAR_H as float64, w: HIER_W as float64, h: v.h };
+}
+
+fn insp_rect(st: EditorState) -> bmath.Rect {
+    let v = viewport_rect(st);
+    return new bmath.Rect { x: (st.frame_w - INSP_W) as float64, y: TOOLBAR_H as float64, w: INSP_W as float64, h: v.h };
+}
+
+fn console_rect(st: EditorState) -> bmath.Rect {
+    return new bmath.Rect { x: 0.0, y: (st.frame_h - CONSOLE_H) as float64, w: st.frame_w as float64, h: CONSOLE_H as float64 };
+}
+
+// ---------------------------------------------------------------------------
+// construction
+// ---------------------------------------------------------------------------
+
+pub fn editor_new(w: int64, h: int64) -> EditorState {
+    let d = io.doc_new();
+
+    let ground = scene.entity_new(0, "Ground", scene.mesh_plane(1), scene.mat_solid(image.pack_rgb(118, 118, 112)));
+    ground.transform.position = bmath.v3(0.0, 0.0, 0.0);
+    ground.transform.scale = bmath.v3(6.0, 1.0, 6.0);
+    scene.scene_add(d.sc, ground);
+
+    let cube = scene.entity_new(1, "Cube", scene.mesh_cube(), scene.mat_solid(image.pack_rgb(178, 66, 58)));
+    cube.transform.position = bmath.v3(-1.2, 0.5, 0.3);
+    scene.scene_add(d.sc, cube);
+
+    let cube2 = scene.entity_new(2, "Cube2", scene.mesh_cube(), scene.mat_solid(image.pack_rgb(62, 108, 168)));
+    cube2.transform.position = bmath.v3(1.2, 0.6, 0.0);
+    cube2.transform.rotation = bmath.v3(0.0, 0.4, 0.0);
+    scene.scene_add(d.sc, cube2);
+
+    let pyr = scene.entity_new(3, "Pyramid", scene.mesh_pyramid(), scene.mat_solid(image.pack_rgb(198, 166, 66)));
+    pyr.transform.position = bmath.v3(0.0, 0.5, -1.4);
+    scene.scene_add(d.sc, pyr);
+
+    d.cam.position = bmath.v3(3.4, 2.4, 5.2);
+    d.cam.target = bmath.v3(0.0, 0.3, 0.0);
+    d.cam.up = bmath.v3(0.0, 1.0, 0.0);
+    d.cam.fov_deg = 55.0;
+    d.cam.near = 0.1;
+    d.cam.far = 100.0;
+    d.sc.light.dir = bmath.v3_norm(bmath.v3(-0.45, -1.0, -0.3));
+    d.sc.light.intensity = 1.0;
+    d.sc.light.casts_shadow = true;
+    d.sc.ambient = 0.22;
+
+    var logs: List<string> = list.new();
+    logs.push("editor ready");
+
+    return new EditorState {
+        doc: d,
+        selected: -1,
+        mode: "edit",
+        snap: true,
+        snap_step: 0.5,
+        dirty: false,
+        panel_dirty: true,
+        active_panel: "viewport",
+        logs: logs,
+        batch: batch.batch_new(),
+        frame_w: w,
+        frame_h: h,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// logging / dirty bookkeeping
+// ---------------------------------------------------------------------------
+
+pub fn editor_log(st: EditorState, msg: string) {
+    st.logs.push(msg);
+    while st.logs.len() > 24 {
+        st.logs.remove(0 as int32);
+    }
+    st.panel_dirty = true;
+}
+
+fn mark_dirty(st: EditorState) {
+    st.dirty = true;
+    st.panel_dirty = true;
+}
+
+// ---------------------------------------------------------------------------
+// selection / mutation
+// ---------------------------------------------------------------------------
+
+pub fn selected_index(st: EditorState) -> int64 {
+    return io.doc_find(st.doc, st.selected);
+}
+
+pub fn editor_select(st: EditorState, id: int64) {
+    let idx = io.doc_find(st.doc, id);
+    if idx >= 0 {
+        st.selected = id;
+        mark_dirty(st);
+        let e = st.doc.sc.entities.get(idx as int32);
+        editor_log(st, "select " + e.name);
+    }
+}
+
+fn snap_one(v: float64, step: float64) -> float64 {
+    let q = math.round(v / step);
+    return q * step;
+}
+
+pub fn editor_move(st: EditorState, dx: float64, dy: float64, dz: float64) {
+    let idx = selected_index(st);
+    if idx < 0 {
+        editor_log(st, "move: nothing selected");
+        return;
+    }
+    let e = st.doc.sc.entities.get(idx as int32);
+    var nx = e.transform.position.x + dx;
+    var ny = e.transform.position.y + dy;
+    var nz = e.transform.position.z + dz;
+    if st.snap {
+        nx = snap_one(nx, st.snap_step);
+        ny = snap_one(ny, st.snap_step);
+        nz = snap_one(nz, st.snap_step);
+    }
+    e.transform.position = bmath.v3(nx, ny, nz);
+    mark_dirty(st);
+}
+
+pub fn editor_delete_selected(st: EditorState) {
+    let idx = selected_index(st);
+    if idx < 0 {
+        editor_log(st, "delete: nothing selected");
+        return;
+    }
+    let e = st.doc.sc.entities.get(idx as int32);
+    st.doc.sc.entities.remove(idx as int32);
+    st.selected = -1;
+    mark_dirty(st);
+    editor_log(st, "delete " + e.name);
+}
+
+pub fn editor_add_cube(st: EditorState) -> int64 {
+    var max_id: int64 = 0;
+    var i: int64 = 0;
+    let n = st.doc.sc.entities.len();
+    while i < n {
+        let e = st.doc.sc.entities.get(i as int32);
+        if e.id > max_id {
+            max_id = e.id;
+        }
+        i += 1;
+    }
+    let id = max_id + 1;
+    let mat = scene.mat_solid(image.pack_rgb(178, 66, 58));
+    let e = scene.entity_new(id, "Cube", scene.mesh_cube(), mat);
+    let idx = selected_index(st);
+    if idx >= 0 {
+        let cur = st.doc.sc.entities.get(idx as int32);
+        e.transform.position = bmath.v3(cur.transform.position.x + 0.5, 0.5, cur.transform.position.z);
+    } else {
+        e.transform.position = bmath.v3(0.0, 0.5, 0.0);
+    }
+    scene.scene_add(st.doc.sc, e);
+    st.selected = id;
+    mark_dirty(st);
+    editor_log(st, "add Cube id=" + int_text(id));
+    return id;
+}
+
+pub fn editor_set_color(st: EditorState, r: int64, g: int64, b: int64) {
+    let idx = selected_index(st);
+    if idx < 0 {
+        editor_log(st, "color: nothing selected");
+        return;
+    }
+    let e = st.doc.sc.entities.get(idx as int32);
+    e.material.albedo = io.io_pack(r, g, b);
+    mark_dirty(st);
+    editor_log(st, "color set " + e.name);
+}
+
+pub fn editor_toggle_play(st: EditorState) {
+    if st.mode == "play" {
+        st.mode = "edit";
+        editor_log(st, "mode -> edit");
+    } else {
+        st.mode = "play";
+        editor_log(st, "mode -> play");
+    }
+    mark_dirty(st);
+}
+
+pub fn editor_step(st: EditorState) {
+    if st.mode != "play" {
+        editor_log(st, "step: not in play mode");
+        return;
+    }
+    editor_log(st, "step once");
+    mark_dirty(st);
+}
+
+pub fn editor_toggle_snap(st: EditorState) {
+    st.snap = !st.snap;
+    mark_dirty(st);
+    if st.snap {
+        editor_log(st, "snap on 0.5");
+    } else {
+        editor_log(st, "snap off");
+    }
+}
+
+pub fn editor_save(st: EditorState, path: string) -> int64 {
+    let n = io.doc_save(st.doc, path);
+    st.dirty = false;
+    editor_log(st, "saved " + path + " (" + int_text(n) + " chars)");
+    return n;
+}
+
+pub fn editor_load(st: EditorState, path: string) {
+    st.doc = io.doc_load(path);
+    st.selected = -1;
+    mark_dirty(st);
+    editor_log(st, "loaded " + path);
+}
+
+pub fn editor_load_text(st: EditorState, text: string) {
+    st.doc = io.doc_from_text(text);
+    st.selected = -1;
+    mark_dirty(st);
+    editor_log(st, "scene text applied");
+}
+
+// ---------------------------------------------------------------------------
+// input dispatch
+// ---------------------------------------------------------------------------
+
+let ID_PLAY: int64 = 100;
+let ID_STEP: int64 = 101;
+let ID_SAVE: int64 = 102;
+let ID_LOAD: int64 = 103;
+let ID_SNAP: int64 = 104;
+
+fn toolbar_buttons(st: EditorState) -> List<bmath.Rect> {
+    var rs: List<bmath.Rect> = list.new();
+    var x: float64 = 8.0;
+    var i: int64 = 0;
+    while i < 5 {
+        rs.push(new bmath.Rect { x: x, y: 4.0, w: 72.0, h: 20.0 });
+        x = x + 76.0;
+        i += 1;
+    }
+    return rs;
+}
+
+// Pointer hit test over toolbar buttons + hierarchy rows. Row ids are entity ids.
+pub fn editor_pointer(st: EditorState, pointer: event.Pointer) -> event.UiEvent {
+    var ids: List<int64> = list.new();
+    var rects: List<bmath.Rect> = list.new();
+
+    let btns = toolbar_buttons(st);
+    ids.push(ID_PLAY); rects.push(btns.get(0 as int32));
+    ids.push(ID_STEP); rects.push(btns.get(1 as int32));
+    ids.push(ID_SAVE); rects.push(btns.get(2 as int32));
+    ids.push(ID_LOAD); rects.push(btns.get(3 as int32));
+    ids.push(ID_SNAP); rects.push(btns.get(4 as int32));
+
+    let hr = hier_rect(st);
+    var row_y = hr.y + 22.0;
+    var i: int64 = 0;
+    let n = st.doc.sc.entities.len();
+    while i < n {
+        let e = st.doc.sc.entities.get(i as int32);
+        ids.push(e.id);
+        rects.push(new bmath.Rect { x: hr.x + 4.0, y: row_y, w: hr.w - 8.0, h: 18.0 });
+        row_y = row_y + 18.0;
+        i += 1;
+    }
+
+    let ev = event.dispatch(pointer, ids, rects);
+    if ev.kind == "click" || ev.kind == "press" {
+        if ev.target_id == ID_PLAY {
+            editor_toggle_play(st);
+        } else if ev.target_id == ID_STEP {
+            editor_step(st);
+        } else if ev.target_id == ID_SAVE {
+            editor_save(st, "build/scene.wang");
+        } else if ev.target_id == ID_LOAD {
+            editor_load(st, "build/scene.wang");
+        } else if ev.target_id == ID_SNAP {
+            editor_toggle_snap(st);
+        } else if ev.target_id >= 0 {
+            editor_select(st, ev.target_id);
+        }
+    }
+    return ev;
+}
+
+// Keyboard action. Returns a short description for the console.
+pub fn editor_key(st: EditorState, key: string) -> string {
+    if key == "arrow_left" {
+        editor_move(st, -st.snap_step, 0.0, 0.0);
+        return "move left";
+    } else if key == "arrow_right" {
+        editor_move(st, st.snap_step, 0.0, 0.0);
+        return "move right";
+    } else if key == "arrow_up" {
+        editor_move(st, 0.0, 0.0, -st.snap_step);
+        return "move forward";
+    } else if key == "arrow_down" {
+        editor_move(st, 0.0, 0.0, st.snap_step);
+        return "move back";
+    } else if key == "delete" {
+        editor_delete_selected(st);
+        return "delete";
+    } else if key == "n" {
+        editor_add_cube(st);
+        return "new cube";
+    } else if key == "space" {
+        editor_toggle_play(st);
+        return "toggle play";
+    } else if key == "g" {
+        editor_toggle_snap(st);
+        return "toggle snap";
+    } else if key == "tab" {
+        // cycle panel focus: viewport -> hierarchy -> inspector -> console
+        if st.active_panel == "viewport" {
+            st.active_panel = "hierarchy";
+        } else if st.active_panel == "hierarchy" {
+            st.active_panel = "inspector";
+        } else if st.active_panel == "inspector" {
+            st.active_panel = "console";
+        } else {
+            st.active_panel = "viewport";
+        }
+        mark_dirty(st);
+        return "panel -> " + st.active_panel;
+    }
+    return "unknown key";
+}
+
+// ---------------------------------------------------------------------------
+// gizmo + grid overlay on the offscreen viewport
+// ---------------------------------------------------------------------------
+
+fn view_proj(st: EditorState, vw: int64, vh: int64) -> bmath.Mat4 {
+    let cam = st.doc.cam;
+    let view = bmath.mat4_look_at(cam.position, cam.target, cam.up);
+    let proj = bmath.mat4_perspective(bmath.rad(cam.fov_deg), (vw as float64) / (vh as float64), cam.near, cam.far);
+    return bmath.mat4_mul(proj, view);
+}
+
+fn project_point(st: EditorState, vp: bmath.Mat4, p: bmath.Vec3, vw: int64, vh: int64) -> bmath.Vec4 {
+    return raster.project(st.doc.cam, vp, p, vw, vh);
+}
+
+fn draw_grid(st: EditorState, img: image.Image, vp: bmath.Mat4, vw: int64, vh: int64) {
+    let c = col_grid();
+    var k: int64 = -3;
+    while k <= 3 {
+        // line along X at z = k
+        let a = project_point(st, vp, bmath.v3(-3.0, 0.0, k as float64), vw, vh);
+        let b = project_point(st, vp, bmath.v3(3.0, 0.0, k as float64), vw, vh);
+        if a.w > 0.0 && b.w > 0.0 {
+            raster.draw_line(img, a.x as int64, a.y as int64, b.x as int64, b.y as int64, c);
+        }
+        // line along Z at x = k
+        let c2 = project_point(st, vp, bmath.v3(k as float64, 0.0, -3.0), vw, vh);
+        let d = project_point(st, vp, bmath.v3(k as float64, 0.0, 3.0), vw, vh);
+        if c2.w > 0.0 && d.w > 0.0 {
+            raster.draw_line(img, c2.x as int64, c2.y as int64, d.x as int64, d.y as int64, c);
+        }
+        k += 1;
+    }
+}
+
+fn draw_gizmo(st: EditorState, img: image.Image, vp: bmath.Mat4, vw: int64, vh: int64) {
+    let idx = selected_index(st);
+    if idx < 0 {
+        return;
+    }
+    let e = st.doc.sc.entities.get(idx as int32);
+    let p = e.transform.position;
+    let origin = project_point(st, vp, p, vw, vh);
+    if origin.w <= 0.0 {
+        return;
+    }
+    let len = 0.6;
+    let ax = project_point(st, vp, bmath.v3(p.x + len, p.y, p.z), vw, vh);
+    let ay = project_point(st, vp, bmath.v3(p.x, p.y + len, p.z), vw, vh);
+    let az = project_point(st, vp, bmath.v3(p.x, p.y, p.z + len), vw, vh);
+    if ax.w > 0.0 {
+        raster.draw_line(img, origin.x as int64, origin.y as int64, ax.x as int64, ax.y as int64, image.pack_rgb(220, 70, 70));
+    }
+    if ay.w > 0.0 {
+        raster.draw_line(img, origin.x as int64, origin.y as int64, ay.x as int64, ay.y as int64, image.pack_rgb(70, 200, 110));
+    }
+    if az.w > 0.0 {
+        raster.draw_line(img, origin.x as int64, origin.y as int64, az.x as int64, az.y as int64, image.pack_rgb(80, 130, 230));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// panel drawing (batch合批 + dirty skip)
+// ---------------------------------------------------------------------------
+
+fn text_row(img: image.Image, x: int64, y: int64, color: int64, s: string) {
+    text.draw_text(img, x, y, 1, color, s);
+}
+
+fn feed_toolbar(st: EditorState, b: batch.BatchBuilder) {
+    let tr = toolbar_rect(st);
+    batch.batch_quad(b, tr.x, tr.y, tr.w, tr.h, col_header(), -1);
+    let labels: [string] = ["Play", "Step", "Save", "Load", "Snap"];
+    var x: float64 = 8.0;
+    var i: int64 = 0;
+    while i < 5 {
+        var body = col_panel();
+        if i == 0 && st.mode == "play" {
+            body = col_green();
+        }
+        batch.batch_quad(b, x, 4.0, 72.0, 20.0, body, -1);
+        x = x + 76.0;
+        i += 1;
+    }
+    // mode badge on the right
+    var badge = "EDIT";
+    if st.mode == "play" {
+        badge = "PLAY";
+    }
+    let bw = text.text_width(1, badge);
+    batch.batch_quad(b, (st.frame_w - bw - 16) as float64, 4.0, (bw + 8) as float64, 20.0, col_panel(), -1);
+}
+
+fn feed_hierarchy(st: EditorState, b: batch.BatchBuilder) {
+    let hr = hier_rect(st);
+    batch.batch_quad(b, hr.x, hr.y, hr.w, hr.h, col_panel(), -1);
+    batch.batch_quad(b, hr.x, hr.y, hr.w, 20.0, col_header(), -1);
+    var row_y = hr.y + 22.0;
+    var i: int64 = 0;
+    let n = st.doc.sc.entities.len();
+    while i < n {
+        let e = st.doc.sc.entities.get(i as int32);
+        var body = col_panel();
+        if e.id == st.selected {
+            body = col_select();
+        }
+        batch.batch_quad(b, hr.x + 4.0, row_y, hr.w - 8.0, 18.0, body, -1);
+        row_y = row_y + 18.0;
+        i += 1;
+    }
+}
+
+fn feed_inspector(st: EditorState, b: batch.BatchBuilder) {
+    let ir = insp_rect(st);
+    batch.batch_quad(b, ir.x, ir.y, ir.w, ir.h, col_panel(), -1);
+    batch.batch_quad(b, ir.x, ir.y, ir.w, 20.0, col_header(), -1);
+    let idx = selected_index(st);
+    if idx < 0 {
+        return;
+    }
+    let e = st.doc.sc.entities.get(idx as int32);
+    // color swatch
+    let rgb = io.io_unpack(e.material.albedo);
+    batch.batch_quad(b, ir.x + 8.0, ir.y + 30.0, 24.0, 16.0, e.material.albedo, -1);
+}
+
+fn feed_console(st: EditorState, b: batch.BatchBuilder) {
+    let cr = console_rect(st);
+    batch.batch_quad(b, cr.x, cr.y, cr.w, cr.h, col_panel(), -1);
+    batch.batch_quad(b, cr.x, cr.y, cr.w, 18.0, col_header(), -1);
+}
+
+fn draw_toolbar_labels(st: EditorState, img: image.Image) {
+    let labels: [string] = ["Play", "Step", "Save", "Load", "Snap"];
+    var x: int64 = 8;
+    var i: int64 = 0;
+    while i < 5 {
+        text_row(img, x + 6, 10, col_text(), labels[i]);
+        x = x + 76;
+        i += 1;
+    }
+    var badge = "EDIT";
+    if st.mode == "play" {
+        badge = "PLAY";
+    }
+    let bw = text.text_width(1, badge);
+    text_row(img, st.frame_w - bw - 12, 10, col_text(), badge);
+}
+
+fn draw_hierarchy_labels(st: EditorState, img: image.Image) {
+    let hr = hier_rect(st);
+    text_row(img, (hr.x + 6.0) as int64, (hr.y + 6.0) as int64, col_text(), "Hierarchy");
+    var row_y = hr.y + 22.0;
+    var i: int64 = 0;
+    let n = st.doc.sc.entities.len();
+    while i < n {
+        let e = st.doc.sc.entities.get(i as int32);
+        var c = col_text();
+        if !e.visible {
+            c = col_dim();
+        }
+        text_row(img, (hr.x + 10.0) as int64, (row_y + 5.0) as int64, c, e.name);
+        row_y = row_y + 18.0;
+        i += 1;
+    }
+}
+
+fn fmt_vec(v: bmath.Vec3) -> string {
+    return io.fmt_f(v.x) + " " + io.fmt_f(v.y) + " " + io.fmt_f(v.z);
+}
+
+fn draw_inspector_labels(st: EditorState, img: image.Image) {
+    let ir = insp_rect(st);
+    text_row(img, (ir.x + 6.0) as int64, (ir.y + 6.0) as int64, col_text(), "Inspector");
+    let idx = selected_index(st);
+    if idx < 0 {
+        text_row(img, (ir.x + 8.0) as int64, (ir.y + 30.0) as int64, col_dim(), "nothing selected");
+        return;
+    }
+    let e = st.doc.sc.entities.get(idx as int32);
+    let t = e.transform;
+    var y = ir.y + 30.0;
+    text_row(img, (ir.x + 40.0) as int64, y as int64, col_text(), "rgb");
+    y = y + 18.0;
+    text_row(img, (ir.x + 8.0) as int64, y as int64, col_text(), "Pos: " + fmt_vec(t.position));
+    y = y + 16.0;
+    text_row(img, (ir.x + 8.0) as int64, y as int64, col_text(), "Rot: " + fmt_vec(t.rotation));
+    y = y + 16.0;
+    text_row(img, (ir.x + 8.0) as int64, y as int64, col_text(), "Scl: " + fmt_vec(t.scale));
+    y = y + 16.0;
+    var vis = "false";
+    if e.visible {
+        vis = "true";
+    }
+    text_row(img, (ir.x + 8.0) as int64, y as int64, col_text(), "Visible: " + vis);
+}
+
+fn draw_console_labels(st: EditorState, img: image.Image) {
+    let cr = console_rect(st);
+    text_row(img, (cr.x + 6.0) as int64, (cr.y + 5.0) as int64, col_text(), "Console");
+    var y = cr.y + 24.0;
+    var start: int64 = st.logs.len() - 6;
+    if start < 0 {
+        start = 0;
+    }
+    var i = start;
+    while i < st.logs.len() {
+        text_row(img, (cr.x + 8.0) as int64, y as int64, col_dim(), st.logs.get(i as int32));
+        y = y + 10.0;
+        i += 1;
+    }
+}
+
+// Returns (draw_calls, rebuilt) for the panel pass.
+fn draw_panels(st: EditorState, img: image.Image) -> [int64] {
+    var calls: int64 = 0;
+    var rebuilt: int64 = 0;
+    if st.panel_dirty {
+        batch.batch_begin(st.batch);
+        feed_toolbar(st, st.batch);
+        feed_hierarchy(st, st.batch);
+        feed_inspector(st, st.batch);
+        feed_console(st, st.batch);
+        calls = batch.batch_flush(st.batch, img);
+        st.panel_dirty = false;
+        rebuilt = 1;
+    } else {
+        calls = batch.batch_flush(st.batch, img);
+    }
+    draw_toolbar_labels(st, img);
+    draw_hierarchy_labels(st, img);
+    draw_inspector_labels(st, img);
+    draw_console_labels(st, img);
+    return [calls, rebuilt];
+}
+
+// ---------------------------------------------------------------------------
+// main render entry
+// ---------------------------------------------------------------------------
+
+pub fn editor_render(st: EditorState, frame: image.Image) -> EditorStats {
+    let watch = stopwatch.start_new();
+    let vrect = viewport_rect(st);
+    let vw = vrect.w as int64;
+    let vh = vrect.h as int64;
+
+    // 1) offscreen 3D render
+    let vp_img = image.image_new(vw, vh);
+    image.clear(vp_img, 36, 42, 54);
+    let vwatch = stopwatch.start_new();
+    let rst = pipeline.render_stats_new();
+    pipeline.render_scene(st.doc.sc, st.doc.cam, vp_img, rst);
+    let vp = view_proj(st, vw, vh);
+    draw_grid(st, vp_img, vp, vw, vh);
+    draw_gizmo(st, vp_img, vp, vw, vh);
+    vwatch.stop();
+
+    // 2) composite viewport into the main frame rectangle
+    var y: int64 = 0;
+    while y < vh {
+        var x: int64 = 0;
+        while x < vw {
+            let c = image.get_pixel(vp_img, x, y);
+            let rgb = io.io_unpack(c);
+            image.plot(frame, ((vrect.x + (x as float64)) as int64), ((vrect.y + (y as float64)) as int64), rgb[0], rgb[1], rgb[2]);
+            x += 1;
+        }
+        y += 1;
+    }
+
+    // 3) panels (batch合批, dirty skip)
+    let pwatch = stopwatch.start_new();
+    let panel = draw_panels(st, frame);
+    pwatch.stop();
+
+    watch.stop();
+
+    return new EditorStats {
+        frame_ms: watch.elapsed_ms(),
+        panel_ms: pwatch.elapsed_ms(),
+        viewport_ms: vwatch.elapsed_ms(),
+        draw_calls: panel[0],
+        triangles: rst.triangles,
+        drawn: rst.drawn,
+        pixels: rst.pixels,
+        entities: st.doc.sc.entities.len(),
+        viewport_w: vw,
+        viewport_h: vh,
+        rebuilt: panel[1] == 1,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// small int helper (local, no import cycle)
+// ---------------------------------------------------------------------------
+
+fn int_text(v: int64) -> string {
+    var x = v;
+    if x < 0 {
+        x = 0;
+    }
+    if x == 0 {
+        return "0";
+    }
+    var parts: List<int64> = list.new();
+    while x > 0 {
+        parts.push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    var k = parts.len() - 1;
+    while k >= 0 {
+        out = out + "0123456789".substr(parts.get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}

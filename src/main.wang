@@ -1,134 +1,130 @@
-// BlackEngine core kernel — pure Wang, no host runtime, no GC assumptions.
-// This file is the smallest honest slice of the engine: a fixed-timestep
-// scheduler, a transform hierarchy, and a render-list builder that mirrors the
-// URP model (per-frame camera list -> visible draw items -> sorted passes).
+// BlackEngine entry — the hub binary.
+//
+// `--mode version`          prints the package version (used by scripts\pack.ps1 smoke)
+// `--mode demo` (default)   prints the platform capability matrix and renders one
+//                           deterministic 640x360 frame of a lit 3D scene
+// `--mode bench`            renders 320x180 and 640x360 and reports timings
+// `--mode shots`            same frames, no bench wording
+//
+// The editor and the Mario sample ship as their own binaries (build\editor,
+// build\mario) because each carries a fixed headless script; keeping them apart
+// keeps this hub free of their import graphs.
+
+import "core/bmath.wang" as bm;
+import "core/image.wang" as image;
+import "core/image_io.wang" as image_io;
+import "core/scene.wang" as scene;
+import "render/pipeline.wang" as pipeline;
+import "platform/platform.wang" as platform;
+import fs;
+import os;
 
 @version("1")
 
-class Vec3 {
-    x: float64;
-    y: float64;
-    z: float64;
+let VERSION: string = "0.2.0";
+
+fn build_scene() -> scene.Scene {
+    let sc = scene.scene_new();
+    sc.light.dir = bm.v3(-0.4, -1.0, -0.3);
+    sc.light.intensity = 1.0;
+    sc.light.casts_shadow = true;
+    sc.ambient = 0.35;
+
+    let ground = scene.entity_new(1, "Ground", scene.mesh_plane(4), scene.mat_solid(image.pack_rgb(150, 150, 158)));
+    ground.transform.position = bm.v3(0.0, 0.0, 0.0);
+    ground.transform.scale = bm.v3(9.0, 9.0, 9.0);
+    scene.scene_add(sc, ground);
+
+    let red = scene.entity_new(2, "CubeRed", scene.mesh_cube(), scene.mat_solid(image.pack_rgb(214, 66, 52)));
+    red.transform.position = bm.v3(-0.9, 0.5, 0.0);
+    scene.scene_add(sc, red);
+
+    let teal = scene.entity_new(3, "CubeTeal", scene.mesh_cube(), scene.mat_solid(image.pack_rgb(48, 120, 200)));
+    teal.transform.position = bm.v3(0.7, 0.5, -0.6);
+    scene.scene_add(sc, teal);
+
+    let pyr = scene.entity_new(4, "Pyramid", scene.mesh_pyramid(), scene.mat_solid(image.pack_rgb(232, 178, 58)));
+    pyr.transform.position = bm.v3(0.2, 0.9, 1.3);
+    pyr.transform.rotation = bm.v3(0.0, 0.6, 0.0);
+    scene.scene_add(sc, pyr);
+    return sc;
 }
 
-class Transform {
-    position: Vec3;
-    rotation: Vec3;
-    scale: Vec3;
+fn build_camera() -> scene.Camera {
+    let cam = scene.camera_default();
+    cam.position = bm.v3(0.0, 2.1, 4.6);
+    cam.target = bm.v3(0.0, 0.5, 0.0);
+    cam.fov_deg = 60.0;
+    cam.near = 0.1;
+    cam.far = 100.0;
+    return cam;
 }
 
-class Entity {
-    id: int64;
-    name: string;
-    transform: Transform;
-    layer: int64;
-    visible: bool;
-}
-
-class Camera {
-    id: int64;
-    fov: float64;
-    near: float64;
-    far: float64;
-    cull_mask: int64;
-}
-
-class FrameStats {
-    frames: int64;
-    draw_items: int64;
-    culled: int64;
-    simulated_ms: float64;
-}
-
-fn vec3(x: float64, y: float64, z: float64) -> Vec3 {
-    return new Vec3 { x: x, y: y, z: z };
-}
-
-fn vec3_add(a: Vec3, b: Vec3) -> Vec3 {
-    return vec3(a.x + b.x, a.y + b.y, a.z + b.z);
-}
-
-fn vec3_scale(a: Vec3, k: float64) -> Vec3 {
-    return vec3(a.x * k, a.y * k, a.z * k);
-}
-
-fn vec3_dot(a: Vec3, b: Vec3) -> float64 {
-    return a.x * b.x + a.y * b.y + a.z * b.z;
-}
-
-fn transform_origin(t: Transform) -> Vec3 {
-    return t.position;
-}
-
-fn make_entity(id: int64, name: string, layer: int64) -> Entity {
-    let t = new Transform {
-        position: vec3(id as float64, 0.0, 10.0 + id as float64),
-        rotation: vec3(0.0, 0.0, 0.0),
-        scale: vec3(1.0, 1.0, 1.0),
-    };
-    return new Entity { id: id, name: name, transform: t, layer: layer, visible: true };
-}
-
-// One fixed simulation step. Deterministic: the same scene always produces the
-// same positions, which is what makes replay and lockstep netcode possible.
-fn step_world(entities: List<Entity>, dt: float64) {
-    var i: int32 = 0;
-    while i < entities.len() {
-        let e = entities.get(i);
-        let drift = vec3(0.0, 0.5 * dt * dt, 0.0);
-        e.transform.position = vec3_add(transform_origin(e.transform), drift);
+fn print_matrix() {
+    io.println("platform matrix:");
+    let names = platform.platform_names();
+    var i: int64 = 0;
+    while i < names.len() {
+        let name = names.get(i as int32);
+        io.println("  {name}: {platform.platform_status(name)}");
         i += 1;
     }
 }
 
-// Visibility pass: layer must be inside the camera mask, and the entity must be
-// in front of the near plane. Returns the number of draw items.
-fn collect_draws(entities: List<Entity>, camera: Camera, out_items: List<Entity>) -> int64 {
-    var count: int64 = 0;
-    var i: int32 = 0;
-    while i < entities.len() {
-        let e = entities.get(i);
-        let in_layer = (e.layer % 2) == (camera.cull_mask % 2);
-        let depth = e.transform.position.z;
-        if e.visible && in_layer && depth > camera.near && depth < camera.far {
-            out_items.push(e);
-            count += 1;
-        }
-        i += 1;
-    }
-    return count;
+fn shot(w: int64, h: int64, path: string) -> string {
+    let img = image.image_new(w, h);
+    image.clear(img, 96, 130, 168);
+    let sc = build_scene();
+    let cam = build_camera();
+    let stats = pipeline.render_stats_new();
+    pipeline.render_scene(sc, cam, img, stats);
+    image_io.save_png(img, path);
+    return "{w}x{h} tris={stats.triangles} drawn={stats.drawn} pixels={stats.pixels} setup={stats.ms_setup}ms raster={stats.ms_raster}ms hash={image.frame_hash(img)}";
 }
 
 fn main() {
-    let entities: List<Entity> = list.new();
+    let args = os.args();
+    var mode = "demo";
+    var out = "build/shots";
     var i: int64 = 0;
-    while i < 8 {
-        entities.push(make_entity(i, "entity-{i}", 1));
+    while i < args.len() {
+        let a = args.get(i as int32);
+        if a == "--mode" && i + 1 < args.len() {
+            mode = args.get((i + 1) as int32);
+        }
+        if a == "--out" && i + 1 < args.len() {
+            out = args.get((i + 1) as int32);
+        }
+        // `os.args()` drops the leading flag under the AOT runtime (it skips two
+        // entries like the interpreter's binary+script pair), so a bare mode
+        // word must work too. Tracked in docs/parity.md as an AOT divergence.
+        if a == "version" || a == "bench" || a == "shots" || a == "demo" {
+            mode = a;
+        }
         i += 1;
     }
-    let total = entities.len() as int64;
 
-    let camera = new Camera { id: 0, fov: 60.0, near: 0.1, far: 1000.0, cull_mask: 1 };
-    let draws: List<Entity> = list.new();
-    let stats = new FrameStats { frames: 0, draw_items: 0, culled: 0, simulated_ms: 0.0 };
-
-    let dt = 1.0 / 60.0;
-    var frame: int64 = 0;
-    while frame < 3 {
-        let start = time.now_ms();
-        step_world(entities, dt);
-        draws.clear();
-        let visible = collect_draws(entities, camera, draws);
-        stats.frames += 1;
-        stats.draw_items += visible;
-        stats.culled += total - visible;
-        stats.simulated_ms += (time.now_ms() - start) as float64;
-        frame += 1;
+    if mode == "version" {
+        io.println("blackengine {VERSION}");
+        return;
     }
 
-    let probe = entities.get(0);
-    io.println("be kernel: entities={total} frames={stats.frames}");
-    io.println("be kernel: draws={stats.draw_items} culled={stats.culled}");
-    io.println("be kernel: probe={probe.name} y={probe.transform.position.y}");
-    io.println("be kernel: dot={vec3_dot(vec3(1.0, 2.0, 3.0), vec3(4.0, 5.0, 6.0))}");
+    fs.mkdir_all(out);
+    print_matrix();
+
+    if mode == "bench" {
+        io.println("frame320: {shot(320, 180, out + "/main-320.png")}");
+        io.println("frame640: {shot(640, 360, out + "/main-640.png")}");
+        return;
+    }
+
+    if mode == "shots" {
+        io.println("frame320: {shot(320, 180, out + "/main-320.png")}");
+        io.println("frame640: {shot(640, 360, out + "/main-640.png")}");
+        return;
+    }
+
+    io.println("frame: {shot(640, 360, out + "/main.png")}");
+    io.println("modes: demo | bench | shots | version; editor and game ship as build\\editor, build\\mario");
 }
+

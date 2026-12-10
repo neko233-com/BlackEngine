@@ -1,0 +1,205 @@
+// BlackEngine — be.platform cross-platform abstraction layer (frozen interface).
+//
+// One dispatch surface over one per-backend file. Wang has no trait/interface,
+// so "interface" means: every backend file exports the same function set
+// (backend_id / backend_status / backend_error / backend_caps / open / close /
+// present / poll_events) and this file maps it onto the public API.
+//
+// Reality lock (docs/interface-lock.md §6): every real GPU backend is
+// `[blocked]` or `[partial]` this round. open() MUST fail loudly with an
+// explicit error text; it must never silently fall back to `soft`.
+//
+// State note: native AOT does not yet persist mutable global state, so this
+// layer is stateless: open/close/present carry no cross-call session. The
+// caller keeps any per-frame surface (the framebuffer) as a local and hands it
+// to present(). Session state tracking is a 2.0 concern (see
+// docs/lane-notes/abi.md).
+//
+// Backend registry:
+//   soft     -> backend_soft.wang      [implemented] in-process software raster
+//   d3d12    -> backend_windows.wang   [blocked]    needs native FFI
+//   vulkan   -> backend_android.wang   [blocked]    no NDK toolchain + no FFI
+//   metal    -> backend_ios.wang       [blocked]    no Xcode toolchain + no FFI
+//   webgpu   -> backend_web.wang       [partial]    wasm software only; GPU bridge absent
+//   wechat   -> backend_wechat.wang    [planned]    wasm + mini-game adapter
+//   switch   -> backend_switch.wang    [blocked]    NDA SDK, skeleton only
+
+import "backend_soft.wang" as soft;
+import "backend_windows.wang" as windows;
+import "backend_android.wang" as android;
+import "backend_ios.wang" as ios;
+import "backend_web.wang" as web;
+import "backend_wechat.wang" as wechat;
+import "backend_switch.wang" as switch;
+import "../core/image.wang" as image;
+
+@version("1")
+
+// Capabilities advertised by a backend. Blocked/planned backends report zero GPU
+// caps and present_mode "unavailable"; the software path sets software=true.
+pub class Capabilities {
+    max_texture: int64;
+    compute: bool;
+    rt_shadow: bool;
+    present_mode: string;
+    software: bool;
+    has_gpu: bool;
+    has_window: bool;
+    has_input: bool;
+}
+
+// Open options. Title is advisory on headless/software builds.
+pub class PlatformOpts {
+    title: string;
+    w: int64;
+    h: int64;
+}
+
+// Structured result handed back by every platform call.
+// code: "ok" | "partial" | "planned" | "blocked" | "error".
+// error is "" on success, otherwise the explicit failure text.
+pub class PlatformResult {
+    ok: bool;
+    code: string;
+    error: string;
+    caps: Capabilities;
+}
+
+// One input/window event drained by poll_events().
+pub class PlatformEvent {
+    kind: string;
+    x: int64;
+    y: int64;
+}
+
+fn zero_caps() -> Capabilities {
+    return new Capabilities {
+        max_texture: 0,
+        compute: false,
+        rt_shadow: false,
+        present_mode: "unavailable",
+        software: false,
+        has_gpu: false,
+        has_window: false,
+        has_input: false,
+    };
+}
+
+fn err_result(code: string, error: string) -> PlatformResult {
+    return new PlatformResult { ok: false, code: code, error: error, caps: zero_caps() };
+}
+
+pub fn default_opts() -> PlatformOpts {
+    return new PlatformOpts { title: "BlackEngine", w: 640, h: 360 };
+}
+
+// Registered backend ids, in stable order.
+pub fn platform_names() -> List<string> {
+    var names: List<string> = list.new();
+    names.push("soft");
+    names.push("d3d12");
+    names.push("vulkan");
+    names.push("metal");
+    names.push("webgpu");
+    names.push("wechat");
+    names.push("switch");
+    return names;
+}
+
+// Status label for a backend: implemented | partial | planned | blocked: <reason>.
+pub fn platform_status(name: string) -> string {
+    if name == "soft" {
+        return soft.backend_status();
+    }
+    if name == "d3d12" {
+        return windows.backend_status();
+    }
+    if name == "vulkan" {
+        return android.backend_status();
+    }
+    if name == "metal" {
+        return ios.backend_status();
+    }
+    if name == "webgpu" {
+        return web.backend_status();
+    }
+    if name == "wechat" {
+        return wechat.backend_status();
+    }
+    if name == "switch" {
+        return switch.backend_status();
+    }
+    return "blocked: unknown backend: {name}";
+}
+
+// Capability table for a backend without opening it.
+pub fn caps(name: string) -> Capabilities {
+    if name == "soft" {
+        return soft.backend_caps();
+    }
+    if name == "d3d12" {
+        return windows.backend_caps();
+    }
+    if name == "vulkan" {
+        return android.backend_caps();
+    }
+    if name == "metal" {
+        return ios.backend_caps();
+    }
+    if name == "webgpu" {
+        return web.backend_caps();
+    }
+    if name == "wechat" {
+        return wechat.backend_caps();
+    }
+    if name == "switch" {
+        return switch.backend_caps();
+    }
+    return zero_caps();
+}
+
+// Open the named backend. Blocked/partial/planned backends return ok=false with
+// an explicit error text; the caller must not treat this as a soft fallback.
+// This layer keeps no session state: a successful open is advisory only.
+pub fn platform_open(name: string, opts: PlatformOpts) -> PlatformResult {
+    if name == "soft" {
+        return soft.open(opts);
+    }
+    if name == "d3d12" {
+        return windows.open(opts);
+    }
+    if name == "vulkan" {
+        return android.open(opts);
+    }
+    if name == "metal" {
+        return ios.open(opts);
+    }
+    if name == "webgpu" {
+        return web.open(opts);
+    }
+    if name == "wechat" {
+        return wechat.open(opts);
+    }
+    if name == "switch" {
+        return switch.open(opts);
+    }
+    return err_result("error", "unknown platform backend: {name}");
+}
+
+// Release the backend. Stateless this round: soft reports ok, any other
+// backend reports its explicit blocked error.
+pub fn platform_close() -> PlatformResult {
+    return soft.close();
+}
+
+// Hand a rendered framebuffer to the backend for presentation. The framebuffer
+// is supplied by the caller; this layer does not cache a surface.
+pub fn present(framebuffer: image.Image) -> PlatformResult {
+    return soft.present(framebuffer);
+}
+
+// Drain pending input/window events. Headless backends return an empty list.
+pub fn poll_events() -> List<PlatformEvent> {
+    var ev: List<PlatformEvent> = list.new();
+    return ev;
+}
