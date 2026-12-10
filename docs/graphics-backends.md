@@ -112,9 +112,11 @@ graphics: backend "metal" not available in this build
    全部返回 0。已试：正确的 depth-stencil 字段偏移（flags@16 → depthTest@20 /
    depthWrite@24 / compareOp@28）、loadOp CLEAR/LOAD、initialLayout UNDEFINED/ATTACHMENT、
    compareOp LESS/ALWAYS、显式 subpass dependency、usage 0x20、OPTIMAL tiling，均无效。
-   下一步：可用的 validation layer 输出（本机有 `VK_LAYER_KHRONOS_validation`，但尚未配置出
-   debug callback / 日志），或一份 C 参考 render pass 逐步对照。深度支持不写成已实现。
-
+   **已做 C 参考对照**：用真实 Vulkan 头文件在 MSVC 下构造同一配置（颜色 LINEAR + 深度
+   OPTIMAL、双附件 render pass、subpass 深度引用、双 clear value），颜色 clear 回读
+   `nonzero=3072/3072`。因此配置本身合法，问题在 Wang FFI 调用侧（结构体字段或调用序列）。
+   下一步：逐字段 hex 对比 Wang 与 C 的结构体。Validation layer 本机可加载，但没有
+   debug callback，也未能通过 settings 输出日志。深度支持不写成已实现。
 4. 无 Vulkan 环境时必须报 `graphics: Vulkan loader not found (vulkan-1.dll). Install current GPU drivers.`，不崩、不静默退回 soft。
 5. SPIR-V 入模前校验：魔数 `03022307`、长度、sha256 三重比对；截断 / 损坏显式拒绝。已登记指纹：`unlit.spv` 1164 B / `0ba28ead…47823d0`，`pbr_lit.spv` 1316 B / `9d29b199…ab69ba`。
 
