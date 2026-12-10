@@ -78,6 +78,18 @@ pixel 15 -> (128,128,100) Wang -> (128,128,100)
 
 ## 8. ASTC
 
+`src/core/texture_astc.wang`：128-bit 块。
+
+| 能力 | 状态 |
+|---|---|
+| void-extent（常量色）解码 / 编码 | done |
+| 2D 有效性（bit 9 = LDR、bit 10..11 保留位 = 1、坐标字段全 1） | done |
+| 16-bit 颜色字段直接按字节读写（避免有符号 int64 溢出） | done |
+| astcenc 双向交叉验证 | done：Wang 块被 astcenc 解码为 `(200,100,50)`；astcenc 压缩出的 void-extent 块被 Wang 解码为 `(200,100,50)` |
+| weight grid / partition / dual-plane 等其余模式 | planned：非 void-extent 块返回黑色（已文档化，不静默错） |
+| Texture / TextureStore 接线 | planned：只支持常量块，接线会误导 |
+
+
 `planned`。ASTC 有 100+ 种 block 模式与双平面权重，ETC2 有差分/单色/透明等模式；两者都需要与 BC7 同样的「官方位布局 + 外部解码器交叉校验」流程，且本机暂无对应校验器。未实现，不写成支持。
 
 ## 9. AssetManager 接线

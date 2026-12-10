@@ -1,0 +1,191 @@
+// BlackEngine - ASTC block codec (void-extent / constant-colour slice).
+//
+// Contract: docs/interface-lock.md section 4.9, docs/texture-compression.md.
+//
+// ASTC is 128-bit blocks with 100+ layouts. This module implements the
+// void-extent (constant colour) block first, verified against astcenc:
+//   bits 0..8   = 0x1FC
+//   bit 9       = 0 (LDR; 1 = F16)
+//   bits 10..11 = 1,1 for a valid 2D block   -> low 12 bits = 0xDFC
+//   high word   = 16-bit R,G,B,A (little endian)
+// Colours are unorm16; 8-bit output is (v16 * 255 + 32767) / 65535.
+//
+// Weight-grid modes are NOT implemented: astc_decode_image returns black for
+// any non-void-extent block (documented, not silently wrong).
+//
+// Wang has no bitwise operators: fields are extracted with division/modulo.
+
+import "image.wang" as image;
+
+@version("1")
+
+pub fn astc_block_bytes() -> int64 {
+    return 16;
+}
+
+pub fn astc_size(w: int64, h: int64) -> int64 {
+    let bw = (w + 3) / 4;
+    let bh = (h + 3) / 4;
+    return bw * bh * 16;
+}
+
+// Low 16 bits of the block header (bits 0..15 live in bytes 0..1).
+fn header16(bytes: List<int64>) -> int64 {
+    return bytes.get(0 as int32) + bytes.get(1 as int32) * 256;
+}
+
+// 16-bit colour component i (0=R 1=G 2=B 3=A) from the high word bytes.
+fn comp16(bytes: List<int64>, i: int64) -> int64 {
+    let base = 8 + i * 2;
+    return bytes.get(base as int32) + bytes.get((base + 1) as int32) * 256;
+}
+
+pub fn astc_is_void_extent(bytes: List<int64>) -> bool {
+    if bytes.len() < 16 {
+        return false;
+    }
+    let hdr = header16(bytes);
+    if hdr % 512 != 508 {
+        return false;
+    }
+    if (hdr / 512) % 2 != 0 {
+        return false; // F16 / reserved
+    }
+    // bits 10..11 must both be 1 for a valid 2D block
+    if (hdr / 1024) % 4 != 3 {
+        return false;
+    }
+    return true;
+}
+
+fn unorm16_to_8(v: int64) -> int64 {
+    return (v * 255 + 32767) / 65535;
+}
+
+// 16 constant pixels from a void-extent block; black for anything else.
+pub fn astc_decode_block(bytes: List<int64>) -> List<int64> {
+    var out: List<int64> = list.new();
+    var r: int64 = 0;
+    var g: int64 = 0;
+    var b: int64 = 0;
+    if astc_is_void_extent(bytes) {
+        r = unorm16_to_8(comp16(bytes, 0));
+        g = unorm16_to_8(comp16(bytes, 1));
+        b = unorm16_to_8(comp16(bytes, 2));
+    }
+    var i: int64 = 0;
+    while i < 16 {
+        out.push(r * 65536 + g * 256 + b);
+        i += 1;
+    }
+    return out;
+}
+
+// Encode one constant-colour block (8-bit RGBA). unorm16 = v * 257 is exact.
+pub fn astc_void_extent_encode(r: int64, g: int64, b: int64, a: int64) -> List<int64> {
+    // Header: 0x1FC mode, LDR (bit 9 = 0), reserved bits 10..11 = 1,
+    // and the void-extent coordinate fields (bits 12..63) all ones.
+    var out: List<int64> = list.new();
+    out.push(252);
+    out.push(253);
+    var i: int64 = 0;
+    while i < 6 {
+        out.push(255);
+        i += 1;
+    }
+    var comps: List<int64> = list.new();
+    comps.push(r * 257);
+    comps.push(g * 257);
+    comps.push(b * 257);
+    comps.push(a * 257);
+    i = 0;
+    while i < 4 {
+        let v = comps.get(i as int32);
+        out.push(v % 256);
+        out.push(v / 256);
+        i += 1;
+    }
+    return out;
+}
+
+// Whole-image encode: every 4x4 block becomes a void-extent block holding the
+// block average. Valid ASTC, but no detail is preserved (weight modes planned).
+pub fn astc_encode_image(img: image.Image) -> List<int64> {
+    let bw = (img.w + 3) / 4;
+    let bh = (img.h + 3) / 4;
+    var out: List<int64> = list.new();
+    var by: int64 = 0;
+    while by < bh {
+        var bx: int64 = 0;
+        while bx < bw {
+            var sr: int64 = 0;
+            var sg: int64 = 0;
+            var sb: int64 = 0;
+            var y: int64 = 0;
+            while y < 4 {
+                var x: int64 = 0;
+                while x < 4 {
+                    var sx = bx * 4 + x;
+                    var sy = by * 4 + y;
+                    if sx >= img.w { sx = img.w - 1; }
+                    if sy >= img.h { sy = img.h - 1; }
+                    let base = (sy * img.w + sx) * 3;
+                    sr += img.rgb.get(base as int32);
+                    sg += img.rgb.get((base + 1) as int32);
+                    sb += img.rgb.get((base + 2) as int32);
+                    x += 1;
+                }
+                y += 1;
+            }
+            let blk = astc_void_extent_encode(sr / 16, sg / 16, sb / 16, 255);
+            var k: int64 = 0;
+            while k < 16 {
+                out.push(blk.get(k as int32));
+                k += 1;
+            }
+            bx += 1;
+        }
+        by += 1;
+    }
+    return out;
+}
+
+pub fn astc_decode_image(bytes: List<int64>, w: int64, h: int64) -> image.Image {
+    let img = image.image_new(w, h);
+    let bw = (w + 3) / 4;
+    let bh = (h + 3) / 4;
+    var by: int64 = 0;
+    while by < bh {
+        var bx: int64 = 0;
+        while bx < bw {
+            let off = (by * bw + bx) * 16;
+            var blk: List<int64> = list.new();
+            var k: int64 = 0;
+            while k < 16 {
+                blk.push(bytes.get((off + k) as int32));
+                k += 1;
+            }
+            let cols = astc_decode_block(blk);
+            var y: int64 = 0;
+            while y < 4 {
+                var x: int64 = 0;
+                while x < 4 {
+                    let sx = bx * 4 + x;
+                    let sy = by * 4 + y;
+                    if sx < w && sy < h {
+                        let c = cols.get((y * 4 + x) as int32);
+                        let base = (sy * w + sx) * 3;
+                        img.rgb.set(base as int32, c / 65536);
+                        img.rgb.set((base + 1) as int32, (c / 256) % 256);
+                        img.rgb.set((base + 2) as int32, c % 256);
+                    }
+                    x += 1;
+                }
+                y += 1;
+            }
+            bx += 1;
+        }
+        by += 1;
+    }
+    return img;
+}
