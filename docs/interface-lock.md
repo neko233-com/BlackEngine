@@ -357,6 +357,42 @@ pub fn prefab_apply_all(p: Prefab, insts: List<PrefabInstance>, sc: Scene, mgr: 
 
 Asset rule: a non-empty template `asset` path is authoritative (changed path releases the old handle and loads the new one); an empty path means unmanaged, so the instance keeps its current asset.
 
+### 4.9 `core/texture_bc.wang` + `assets/texture.wang`
+
+```wang
+// core/texture_bc.wang - BC1 (DXT1)
+pub fn rgb565(r8: int64, g8: int64, b8: int64) -> int64
+pub fn rgb565_r(c: int64) -> int64
+pub fn rgb565_g(c: int64) -> int64
+pub fn rgb565_b(c: int64) -> int64
+pub fn block_palette(c0: int64, c1: int64) -> List<int64>
+pub fn encode_block(px: List<int64>) -> List<int64>        // 16 packed RGB -> 8 bytes
+pub fn decode_block(bytes: List<int64>) -> List<int64>     // 8 bytes -> 16 packed RGB
+pub fn block_mae(a: List<int64>, b: List<int64>) -> float64
+pub fn encode_image(img: Image) -> List<int64>
+pub fn decode_image(bytes: List<int64>, w: int64, h: int64) -> Image
+pub fn image_mae(a: Image, b: Image) -> float64
+pub fn bc1_size(w: int64, h: int64) -> int64
+pub fn raw_size(w: int64, h: int64) -> int64
+pub fn compression_ratio(w: int64, h: int64) -> float64
+
+// assets/texture.wang
+pub class TextureAsset { path: string; w: int64; h: int64; format: string; handle: int64; data: List<int64>; }
+pub class TextureStore { mgr: AssetManager; textures: List<TextureAsset>; }
+pub fn store_new() -> TextureStore
+pub fn tex_load(st: TextureStore, img: Image, path: string) -> int64   // cached by path
+pub fn tex_count(st: TextureStore) -> int64
+pub fn tex_path(st: TextureStore, i: int64) -> string
+pub fn tex_format(st: TextureStore, i: int64) -> string
+pub fn tex_refs(st: TextureStore, i: int64) -> int64
+pub fn tex_bytes(st: TextureStore, i: int64) -> int64
+pub fn tex_ratio(st: TextureStore, i: int64) -> float64
+pub fn tex_disk_reads(st: TextureStore) -> int64
+pub fn tex_decode(st: TextureStore, i: int64) -> Image
+pub fn tex_release(st: TextureStore, i: int64)
+pub fn tex_swap(st: TextureStore, i: int64, img: Image) -> int64     // keeps path/handle/refcount
+```
+
 ## 5. Build & verify commands (no CI, local only)
 
 ```powershell
