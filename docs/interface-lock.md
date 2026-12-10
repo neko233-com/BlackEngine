@@ -453,6 +453,10 @@ pub fn astc_decode_block(bytes: List<int64>) -> List<int64>
 pub fn astc_void_extent_encode(r: int64, g: int64, b: int64, a: int64) -> List<int64>
 pub fn astc_encode_image(img: Image) -> List<int64>
 pub fn astc_decode_image(bytes: List<int64>, w: int64, h: int64) -> Image
+
+// ASTC header parsing (foundation for weight-grid modes)
+pub class AstcHeader { valid: bool; is_constant: bool; weight_x: int64; weight_y: int64; dual_plane: bool; }
+pub fn astc_header(bytes: List<int64>) -> AstcHeader
 ```
 
 ### 4.10 `tools/mcp_registry.wang` + `editor/editor_mcp.wang`

@@ -86,6 +86,7 @@ pixel 15 -> (128,128,100) Wang -> (128,128,100)
 | 2D 有效性（bit 9 = LDR、bit 10..11 保留位 = 1、坐标字段全 1） | done |
 | 16-bit 颜色字段直接按字节读写（避免有符号 int64 溢出） | done |
 | astcenc 双向交叉验证 | done：Wang 块被 astcenc 解码为 `(200,100,50)`；astcenc 压缩出的 void-extent 块被 Wang 解码为 `(200,100,50)` |
+| block header 解析（权重网格维度 / dual-plane / 有效性） | done：与 `astcenc_get_block_info` 在 32×32 压缩渐变上 64/64 一致 |
 | weight grid / partition / dual-plane 等其余模式 | planned：非 void-extent 块返回黑色（已文档化，不静默错） |
 | Texture / TextureStore 接线 | planned：只支持常量块，接线会误导 |
 
