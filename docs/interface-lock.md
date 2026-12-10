@@ -422,6 +422,37 @@ pub fn bc7_decode_image(bytes: List<int64>, w: int64, h: int64) -> Image
 pub fn bc7_image_mae(a: Image, b: Image) -> float64
 ```
 
+### 4.10 `tools/mcp_registry.wang` + `editor/editor_mcp.wang`
+
+```wang
+pub interface ToolExecutor { fn execute(name: string, args: json) -> json; }
+pub class ToolDef { name: string; title: string; description: string; input_schema: json; }
+pub class ToolRegistry { tools: List<ToolDef>; calls: int64; rejected: int64; }
+pub fn registry_new() -> ToolRegistry
+pub fn tool_register(r: ToolRegistry, name: string, title: string, description: string, schema: json) -> bool
+pub fn tool_unregister(r: ToolRegistry, name: string) -> bool
+pub fn tool_find(r: ToolRegistry, name: string) -> int64
+pub fn tool_count(r: ToolRegistry) -> int64
+pub fn tool_names(r: ToolRegistry) -> List<string>
+pub fn prop_int(desc: string) -> json                     // also prop_num / prop_str / prop_bool
+pub fn schema_object(props: json, required: json) -> json
+pub fn schema_empty() -> json
+pub fn tool_ok() -> json
+pub fn tool_error(message: string) -> json
+pub fn rpc_result(id: json, result: json) -> json
+pub fn rpc_error(id: json, code: int64, message: string) -> json
+pub fn mcp_initialize(r: ToolRegistry, id: json) -> json
+pub fn mcp_tools_list(r: ToolRegistry, id: json) -> json
+pub fn mcp_handle(r: ToolRegistry, req: json, exec: ToolExecutor) -> json
+pub fn registry_stats(r: ToolRegistry) -> string
+
+// editor/editor_mcp.wang
+pub class EditorExecutor implements ToolExecutor { st: EditorState; }
+pub fn editor_mcp_tools() -> ToolRegistry
+pub fn editor_executor(st: EditorState) -> EditorExecutor
+```
+
+Handled methods: `initialize`, `ping`, `tools/list`, `tools/call`. Error codes: -32600 invalid request, -32601 method not found, -32602 invalid params / unknown tool.
 ## 5. Build & verify commands (no CI, local only)
 
 ```powershell

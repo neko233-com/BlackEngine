@@ -37,7 +37,8 @@
 
 ## 5. 软件光栅采样
 
-- `core/texture.wang`: `Texture { w, h, data }`（BC1 字节）+ 最近邻采样、repeat 环绕。
+- `core/texture.wang`: `Texture { w, h, format, data }` + 最近邻采样、repeat 环绕；`format` 为 `bc1`（8 B/块）或 `bc7`（16 B/块），采样按格式选解码器。
+- `assets/texture.wang`: `tex_load_as(..., "bc7")` 可把 BC7 块装进 TextureStore；`tex_decode`/`tex_swap` 跟随条目格式。
 - `scene.Material.texture`: 材质携带纹理；`mat_solid` 为 `texture_none()`，`mat_textured(color, tex)` 显式挂纹理。
 - `render/raster.wang`: 新增 `draw_triangle_textured`；u/v 从 `Mesh.uvs` 取、按 1/w 透视校正插值，片元阶段采样纹理替代 albedo，再乘光照亮度。原 `draw_triangle` / `draw_triangle_shadow` 签名不变（内部委托空纹理）。
 - 未做：mipmap、双线性、各向异性、GPU 采样器；每像素解码所在 BC1 块，正确优先。
@@ -83,7 +84,7 @@ pixel 15 -> (128,128,100) Wang -> (128,128,100)
 | BC1 透明/alpha 编码 | partial | 解码支持索引 3 透明；编码器只出不透明模式 |
 | BC7 mode 6 编解码 | done | `tests/texture_bc7.test.wang` 6/6，解释器 + native；已知向量经 bc7decomp 外部解码器逐像素一致 |
 | BC7 其余模式 / ASTC / ETC2 | planned | 需官方位布局 + 外部校验器；本轮未做 |
-| 软件光栅采样（UV 插值 + repeat） | done | `texture_sample` 3/3、`render_texture` 2/2，解释器 + native；`build/shots/texture-demo.png` 57788 B，PNG 签名有效 |
+| 软件光栅采样（UV 插值 + repeat，BC1/BC7） | done | `texture_sample` 3/3、`render_texture` 3/3（含 BC7 采样）、`texture_asset` 6/6，解释器 + native；`build/shots/texture-demo.png` 57788 B，PNG 签名有效 |
 | mipmap / 双线性 / GPU 采样器 | planned | 当前最近邻、每像素解码块 |
 
 ## 7. 边界

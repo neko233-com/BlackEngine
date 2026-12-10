@@ -1,0 +1,277 @@
+// BlackEngine - engine-native MCP tool registry (JSON-RPC 2.0 envelope).
+//
+// Contract: docs/interface-lock.md section 4.10, docs/agent-mcp.md.
+//
+// Why a registry and not a server: the transport (stdio / HTTP) belongs to the
+// host; the engine owns the tool surface. Tools are declared once with a JSON
+// schema and executed through a ToolExecutor interface - Wang has no function
+// pointers, but it has interfaces with dynamic dispatch, so the editor (or any
+// future system) implements execute() and keeps its own typed state.
+//
+// Handled methods: initialize, ping, tools/list, tools/call. Anything else is a
+// JSON-RPC -32601 error. Unknown tool names are -32602 and never reach the
+// executor.
+//
+// Determinism: json.stringify sorts object keys, tool order is registration
+// order, and no clock/random is read.
+
+@version("1")
+
+pub interface ToolExecutor {
+    fn execute(name: string, args: json) -> json;
+}
+
+pub class ToolDef {
+    name: string;
+    title: string;
+    description: string;
+    input_schema: json;
+}
+
+pub class ToolRegistry {
+    tools: List<ToolDef>;
+    calls: int64;
+    rejected: int64;
+}
+
+pub fn registry_new() -> ToolRegistry {
+    return new ToolRegistry { tools: list.new(), calls: 0, rejected: 0 };
+}
+
+pub fn tool_find(r: ToolRegistry, name: string) -> int64 {
+    var i: int64 = 0;
+    while i < r.tools.len() {
+        if r.tools.get(i as int32).name == name {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// false on duplicate name (first registration wins).
+pub fn tool_register(r: ToolRegistry, name: string, title: string, description: string, schema: json) -> bool {
+    if tool_find(r, name) >= 0 {
+        return false;
+    }
+    r.tools.push(new ToolDef {
+        name: name,
+        title: title,
+        description: description,
+        input_schema: schema,
+    });
+    return true;
+}
+
+pub fn tool_unregister(r: ToolRegistry, name: string) -> bool {
+    let i = tool_find(r, name);
+    if i < 0 {
+        return false;
+    }
+    r.tools.remove(i as int32);
+    return true;
+}
+
+pub fn tool_count(r: ToolRegistry) -> int64 {
+    return r.tools.len() as int64;
+}
+
+pub fn tool_names(r: ToolRegistry) -> List<string> {
+    var out: List<string> = list.new();
+    var i: int64 = 0;
+    while i < r.tools.len() {
+        out.push(r.tools.get(i as int32).name);
+        i += 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// schema helpers
+// ---------------------------------------------------------------------------
+
+pub fn prop_int(desc: string) -> json {
+    let p = json.object();
+    json.put(p, "type", json.from_string("integer"));
+    json.put(p, "description", json.from_string(desc));
+    return p;
+}
+
+pub fn prop_num(desc: string) -> json {
+    let p = json.object();
+    json.put(p, "type", json.from_string("number"));
+    json.put(p, "description", json.from_string(desc));
+    return p;
+}
+
+pub fn prop_str(desc: string) -> json {
+    let p = json.object();
+    json.put(p, "type", json.from_string("string"));
+    json.put(p, "description", json.from_string(desc));
+    return p;
+}
+
+pub fn prop_bool(desc: string) -> json {
+    let p = json.object();
+    json.put(p, "type", json.from_string("boolean"));
+    json.put(p, "description", json.from_string(desc));
+    return p;
+}
+
+pub fn schema_object(props: json, required: json) -> json {
+    let s = json.object();
+    json.put(s, "type", json.from_string("object"));
+    json.put(s, "properties", props);
+    json.put(s, "required", required);
+    return s;
+}
+
+pub fn schema_empty() -> json {
+    let props = json.object();
+    let req = json.array();
+    return schema_object(props, req);
+}
+
+// Executor result helpers.
+pub fn tool_ok() -> json {
+    let r = json.object();
+    json.put(r, "ok", json.from_bool(true));
+    return r;
+}
+
+pub fn tool_error(message: string) -> json {
+    let r = json.object();
+    json.put(r, "ok", json.from_bool(false));
+    json.put(r, "error", json.from_string(message));
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC envelope
+// ---------------------------------------------------------------------------
+
+fn id_of(req: json) -> json {
+    if json.has(req, "id") {
+        return json.get(req, "id");
+    }
+    return json.null();
+}
+
+pub fn rpc_result(id: json, result: json) -> json {
+    let r = json.object();
+    json.put(r, "jsonrpc", json.from_string("2.0"));
+    json.put(r, "id", id);
+    json.put(r, "result", result);
+    return r;
+}
+
+pub fn rpc_error(id: json, code: int64, message: string) -> json {
+    let e = json.object();
+    json.put(e, "code", json.from_i64(code));
+    json.put(e, "message", json.from_string(message));
+    let r = json.object();
+    json.put(r, "jsonrpc", json.from_string("2.0"));
+    json.put(r, "id", id);
+    json.put(r, "error", e);
+    return r;
+}
+
+pub fn mcp_initialize(r: ToolRegistry, id: json) -> json {
+    let caps = json.object();
+    let tools_cap = json.object();
+    json.put(caps, "tools", tools_cap);
+    let server = json.object();
+    json.put(server, "name", json.from_string("blackengine"));
+    json.put(server, "version", json.from_string("0.3.0"));
+    let result = json.object();
+    json.put(result, "protocolVersion", json.from_string("2025-06-18"));
+    json.put(result, "capabilities", caps);
+    json.put(result, "serverInfo", server);
+    return rpc_result(id, result);
+}
+
+pub fn mcp_tools_list(r: ToolRegistry, id: json) -> json {
+    let arr = json.array();
+    var i: int64 = 0;
+    while i < r.tools.len() {
+        let t = r.tools.get(i as int32);
+        let o = json.object();
+        json.put(o, "name", json.from_string(t.name));
+        json.put(o, "title", json.from_string(t.title));
+        json.put(o, "description", json.from_string(t.description));
+        json.put(o, "inputSchema", t.input_schema);
+        json.push(arr, o);
+        i += 1;
+    }
+    let result = json.object();
+    json.put(result, "tools", arr);
+    return rpc_result(id, result);
+}
+
+// Full JSON-RPC request -> response. The transport layer just moves strings.
+pub fn mcp_handle(r: ToolRegistry, req: json, exec: ToolExecutor) -> json {
+    let id = id_of(req);
+    if !json.has(req, "method") {
+        return rpc_error(id, -32600, "invalid request: missing method");
+    }
+    let method = json.as_string(json.get(req, "method"));
+    if method == "initialize" {
+        return mcp_initialize(r, id);
+    }
+    if method == "ping" {
+        return rpc_result(id, json.object());
+    }
+    if method == "tools/list" {
+        return mcp_tools_list(r, id);
+    }
+    if method == "tools/call" {
+        let params = json.get(req, "params");
+        if !json.has(params, "name") {
+            return rpc_error(id, -32602, "invalid params: missing tool name");
+        }
+        let name = json.as_string(json.get(params, "name"));
+        if tool_find(r, name) < 0 {
+            r.rejected += 1;
+            return rpc_error(id, -32602, "unknown tool: " + name);
+        }
+        var args = json.object();
+        if json.has(params, "arguments") {
+            args = json.get(params, "arguments");
+        }
+        r.calls += 1;
+        return rpc_result(id, exec.execute(name, args));
+    }
+    return rpc_error(id, -32601, "method not found: " + method);
+}
+
+pub fn registry_stats(r: ToolRegistry) -> string {
+    return "tools=" + i_text(tool_count(r)) + " calls=" + i_text(r.calls) + " rejected=" + i_text(r.rejected);
+}
+
+fn i_text(v: int64) -> string {
+    var x = v;
+    var neg = false;
+    if x < 0 {
+        neg = true;
+        x = -x;
+    }
+    if x == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    var parts: List<int64> = list.new();
+    while x > 0 {
+        parts.push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    if neg {
+        out = "-";
+    }
+    var k = parts.len() - 1;
+    while k >= 0 {
+        out = out + digits.substr(parts.get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
