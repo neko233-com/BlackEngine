@@ -1,0 +1,455 @@
+// BlackEngine UI framework — native virtual list.
+//
+// Contract: docs/interface-lock.md section 4.4 (appended).
+//   VirtualSource / VirtualRow / VirtualList + vl_* constructors and accessors.
+//
+// Memory model: the list keeps a fixed-size row reuse pool. Only rows in the
+// visible interval [first, last] are laid out and fed to the batch; rows that
+// leave the viewport are recycled and refilled on the next visit instead of
+// being deallocated. The data side is behind a VirtualSource accessor: content
+// is fetched by index on demand, no per-item control object is constructed.
+//
+// Two height modes:
+//   - fixed: every row uses `fixed_h`; no height cache.
+//   - variable: per-index heights come from the source; measured heights are
+//     cached, unmeasured indices fall back to `estimate_h` and are backfilled
+//     when the row is bound.
+//
+// Coordinates: y grows downward, matching canvas.wang. scroll is the content
+// offset in px from the viewport top.
+
+import "../core/bmath.wang" as bmath;
+import "../core/image.wang" as image;
+import "batch.wang" as batch;
+import "text.wang" as text;
+
+@version("1")
+
+// Data accessor contract. The list never stores a control per item; it calls
+// these methods by index when the row actually enters the viewport.
+pub interface VirtualSource {
+    fn count() -> int64;
+    fn label(i: int64) -> string;
+    fn row_height(i: int64) -> float64;
+}
+
+// One pooled row control. `index` == -1 means the slot is free (recycled).
+pub class VirtualRow {
+    index: int64;
+    rect: bmath.Rect;
+    label: string;
+    color: int64;
+}
+
+pub class VirtualList {
+    view: bmath.Rect;
+    source: VirtualSource;
+    variable: bool;
+    fixed_h: float64;
+    spacing: float64;
+    estimate_h: float64;
+    scroll: float64;
+    velocity: float64;
+    pool: List<VirtualRow>;
+    first: int64;
+    last: int64;
+    cache: List<float64>;
+    first_top: float64;
+    refilled: int64;
+}
+
+// ---------------------------------------------------------------------------
+// construction
+// ---------------------------------------------------------------------------
+
+pub fn vl_new(view: bmath.Rect, source: VirtualSource, variable: bool, fixed_h: float64, spacing: float64, estimate_h: float64) -> VirtualList {
+    let vl = new VirtualList {
+        view: view,
+        source: source,
+        variable: variable,
+        fixed_h: fixed_h,
+        spacing: spacing,
+        estimate_h: estimate_h,
+        scroll: 0.0,
+        velocity: 0.0,
+        pool: list.new(),
+        first: -1,
+        last: -1,
+        cache: list.new(),
+        first_top: 0.0,
+        refilled: 0,
+    };
+    rebuild(vl);
+    return vl;
+}
+
+// ---------------------------------------------------------------------------
+// height bookkeeping
+// ---------------------------------------------------------------------------
+
+fn height_at(vl: VirtualList, i: int64) -> float64 {
+    if !vl.variable {
+        return vl.fixed_h;
+    }
+    let n = vl.cache.len();
+    if i >= 0 && i < n {
+        return vl.cache.get(i as int32);
+    }
+    return vl.estimate_h;
+}
+
+// Measure row i through the source and backfill the cache (variable mode).
+fn measure(vl: VirtualList, i: int64) -> float64 {
+    let h = vl.source.row_height(i);
+    if !vl.variable {
+        return h;
+    }
+    while vl.cache.len() <= i {
+        vl.cache.push(vl.estimate_h);
+    }
+    vl.cache.set(i as int32, h);
+    return h;
+}
+
+fn total_height(vl: VirtualList) -> float64 {
+    let n = vl.source.count();
+    if n <= 0 {
+        return 0.0;
+    }
+    if !vl.variable {
+        if n <= 1 {
+            return vl.fixed_h;
+        }
+        return n as float64 * vl.fixed_h + (n - 1) as float64 * vl.spacing;
+    }
+    var measured: float64 = 0.0;
+    var k: int64 = 0;
+    let cn = vl.cache.len();
+    while k < cn {
+        measured += vl.cache.get(k as int32);
+        k += 1;
+    }
+    var missing: int64 = n - cn;
+    if missing < 0 {
+        missing = 0;
+    }
+    let gaps = n - 1;
+    var gapf: float64 = 0.0;
+    if gaps > 0 {
+        gapf = gaps as float64 * vl.spacing;
+    }
+    return measured + missing as float64 * vl.estimate_h + gapf;
+}
+
+fn max_offset(vl: VirtualList) -> float64 {
+    let t = total_height(vl) - vl.view.h;
+    if t < 0.0 {
+        return 0.0;
+    }
+    return t;
+}
+
+// Content y of row top `i`. Fixed mode is a direct product; variable mode walks
+// the cached/estimated prefix. Callers needing this on a hot path should keep
+// the persisted first/last state instead of re-walking.
+fn row_top(vl: VirtualList, i: int64) -> float64 {
+    if !vl.variable {
+        return i as float64 * (vl.fixed_h + vl.spacing);
+    }
+    var y: float64 = 0.0;
+    var k: int64 = 0;
+    while k < i {
+        y += height_at(vl, k) + vl.spacing;
+        k += 1;
+    }
+    return y;
+}
+
+// ---------------------------------------------------------------------------
+// visible interval + pool reconciliation
+// ---------------------------------------------------------------------------
+
+fn rebuild(vl: VirtualList) {
+    let n = vl.source.count();
+    if n <= 0 {
+        vl.first = -1;
+        vl.last = -1;
+        var p: int64 = 0;
+        while p < vl.pool.len() {
+            vl.pool.get(p as int32).index = -1;
+            p += 1;
+        }
+        return;
+    }
+
+    // Clamp the scroll offset to the valid range (edge snap lives here).
+    let mx = max_offset(vl);
+    if vl.scroll < 0.0 {
+        vl.scroll = 0.0;
+    }
+    if vl.scroll > mx {
+        vl.scroll = mx;
+    }
+
+    if vl.first < 0 {
+        vl.first = 0;
+        vl.first_top = 0.0;
+    }
+    if vl.first >= n {
+        vl.first = n - 1;
+        vl.first_top = row_top(vl, vl.first);
+    }
+
+    // Drift the anchor row forward while it sits fully above the viewport.
+    while vl.first < n - 1 && vl.first_top + height_at(vl, vl.first) <= vl.scroll {
+        vl.first_top += height_at(vl, vl.first) + vl.spacing;
+        vl.first += 1;
+    }
+    // Drift back while the anchor starts below the viewport top.
+    while vl.first > 0 && vl.first_top > vl.scroll {
+        vl.first -= 1;
+        vl.first_top -= height_at(vl, vl.first) + vl.spacing;
+    }
+
+    // Walk forward to the last row that still intersects the viewport.
+    var k: int64 = vl.first;
+    var y: float64 = vl.first_top;
+    vl.last = vl.first;
+    let bottom = vl.scroll + vl.view.h;
+    while k < n && y < bottom {
+        vl.last = k;
+        y += height_at(vl, k) + vl.spacing;
+        k += 1;
+    }
+
+    // Reconcile the pool: keep the slot already bound to the same index (no
+    // refill, no relayout), recycle a slot that left the viewport otherwise, and
+    // only allocate a new control when the pool is exhausted.
+    var idx: int64 = vl.first;
+    var py: float64 = vl.first_top - vl.scroll;
+    while idx <= vl.last {
+        measure(vl, idx);
+        let h = height_at(vl, idx);
+        let rect = new bmath.Rect { x: vl.view.x, y: vl.view.y + py, w: vl.view.w, h: h };
+        let hit = pool_find(vl, idx);
+        if hit >= 0 {
+            let slot = vl.pool.get(hit as int32);
+            slot.index = idx;
+            slot.rect = rect;
+        } else {
+            let slot = pool_take_recycled(vl, vl.first, vl.last);
+            slot.label = vl.source.label(idx);
+            slot.color = row_color(idx);
+            vl.refilled += 1;
+            slot.index = idx;
+            slot.rect = rect;
+        }
+        py += h + vl.spacing;
+        idx += 1;
+    }
+
+    // Release slots that no longer belong to the visible interval.
+    var p: int64 = 0;
+    while p < vl.pool.len() {
+        let r = vl.pool.get(p as int32);
+        if r.index >= 0 && (r.index < vl.first || r.index > vl.last) {
+            r.index = -1;
+        }
+        p += 1;
+    }
+}
+
+// Pool slot bound to `idx`, or -1 when none.
+fn pool_find(vl: VirtualList, idx: int64) -> int64 {
+    var p: int64 = 0;
+    while p < vl.pool.len() {
+        if vl.pool.get(p as int32).index == idx {
+            return p;
+        }
+        p += 1;
+    }
+    return -1;
+}
+
+// A slot whose old binding lies outside [lo, hi]; appends a new row when the
+// pool has no recyclable control.
+fn pool_take_recycled(vl: VirtualList, lo: int64, hi: int64) -> VirtualRow {
+    var p: int64 = 0;
+    while p < vl.pool.len() {
+        let r = vl.pool.get(p as int32);
+        if r.index < lo || r.index > hi {
+            return r;
+        }
+        p += 1;
+    }
+    let row = new VirtualRow { index: -1, rect: new bmath.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, label: "", color: 0 };
+    vl.pool.push(row);
+    return row;
+}
+
+fn row_color(i: int64) -> int64 {
+    if i % 2 == 0 {
+        return image.pack_rgb(34, 35, 43);
+    }
+    return image.pack_rgb(40, 41, 50);
+}
+
+// ---------------------------------------------------------------------------
+// public accessors
+// ---------------------------------------------------------------------------
+
+// Number of pooled control objects ever allocated (does not shrink on recycle).
+pub fn vl_pool_size(vl: VirtualList) -> int64 {
+    return vl.pool.len();
+}
+
+// Number of slots currently bound to a visible row.
+pub fn vl_bound_count(vl: VirtualList) -> int64 {
+    var n: int64 = 0;
+    var p: int64 = 0;
+    while p < vl.pool.len() {
+        if vl.pool.get(p as int32).index >= 0 {
+            n += 1;
+        }
+        p += 1;
+    }
+    return n;
+}
+
+pub fn vl_first(vl: VirtualList) -> int64 {
+    return vl.first;
+}
+
+pub fn vl_last(vl: VirtualList) -> int64 {
+    return vl.last;
+}
+
+pub fn vl_total_height(vl: VirtualList) -> float64 {
+    return total_height(vl);
+}
+
+pub fn vl_max_offset(vl: VirtualList) -> float64 {
+    return max_offset(vl);
+}
+
+// Scrollbar stays hidden while the content does not exceed the viewport.
+pub fn vl_scrollbar_visible(vl: VirtualList) -> bool {
+    return total_height(vl) > vl.view.h;
+}
+
+// Rect of the bound row for `index`; returns an empty rect when not bound.
+pub fn vl_row_rect(vl: VirtualList, index: int64) -> bmath.Rect {
+    var p: int64 = 0;
+    while p < vl.pool.len() {
+        let r = vl.pool.get(p as int32);
+        if r.index == index {
+            return r.rect;
+        }
+        p += 1;
+    }
+    return new bmath.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+}
+
+// Tracked retained bytes: pooled rows (fixed 64 B each) + label chars + measured
+// height cache (8 B per entry). No host RSS probe exists in the stdlib; this
+// accounting is the in-engine retained-size view, and the 100k-vs-1M delta is
+// judged against it.
+pub fn vl_retained_bytes(vl: VirtualList) -> int64 {
+    var bytes: int64 = vl.pool.len() * 64;
+    var p: int64 = 0;
+    while p < vl.pool.len() {
+        let r = vl.pool.get(p as int32);
+        bytes += r.label.len();
+        p += 1;
+    }
+    bytes += vl.cache.len() * 8;
+    return bytes;
+}
+
+pub fn vl_retained_mb(vl: VirtualList) -> float64 {
+    return vl_retained_bytes(vl) as float64 / 1048576.0;
+}
+
+// ---------------------------------------------------------------------------
+// scrolling
+// ---------------------------------------------------------------------------
+
+// align: "top" | "center" | "bottom". Offsets are clamped to the valid range.
+pub fn vl_scroll_to_index(vl: VirtualList, i: int64, align: string) {
+    let n = vl.source.count();
+    if n <= 0 {
+        return;
+    }
+    var idx = i;
+    if idx < 0 {
+        idx = 0;
+    }
+    if idx >= n {
+        idx = n - 1;
+    }
+    let top = row_top(vl, idx);
+    let h = height_at(vl, idx);
+    var target: float64 = top;
+    if align == "center" {
+        target = top + h / 2.0 - vl.view.h / 2.0;
+    } else if align == "bottom" {
+        target = top + h - vl.view.h;
+    }
+    vl.velocity = 0.0;
+    vl.scroll = target;
+    rebuild(vl);
+}
+
+// Inject an initial velocity (px per frame). Inertia decays in vl_step.
+pub fn vl_set_velocity(vl: VirtualList, v: float64) {
+    vl.velocity = v;
+}
+
+// Advance one frame: apply velocity, decay inertia toward rest, snap to edges,
+// then reconcile the visible pool.
+pub fn vl_step(vl: VirtualList) {
+    vl.scroll = vl.scroll + vl.velocity;
+    vl.velocity = vl.velocity * 0.90;
+    if vl.velocity > -1.0 && vl.velocity < 1.0 {
+        vl.velocity = 0.0;
+    }
+    rebuild(vl);
+}
+
+// ---------------------------------------------------------------------------
+// submission into the shared batch
+// ---------------------------------------------------------------------------
+
+fn feed_label(b: batch.BatchBuilder, x: float64, y: float64, s: string, color: int64) {
+    if s.len() == 0 {
+        return;
+    }
+    var cx = x;
+    var k: int64 = 0;
+    while k < s.len() {
+        let ch = s.substr(k as int32, 1);
+        let g = text.glyph_index_of(ch);
+        if g >= 0 {
+            batch.batch_glyph_quad(b, cx, y, 5.0, 7.0, color, g);
+        }
+        cx += 6.0;
+        k += 1;
+    }
+}
+
+// Feed every bound row into the shared batch. Does not flush: the caller flushes
+// once so the list folds into the same merged batch as the rest of the UI.
+pub fn vl_draw(vl: VirtualList, b: batch.BatchBuilder) {
+    var p: int64 = 0;
+    while p < vl.pool.len() {
+        let r = vl.pool.get(p as int32);
+        if r.index < 0 {
+            p += 1;
+            continue;
+        }
+        batch.batch_quad(b, r.rect.x, r.rect.y, r.rect.w, r.rect.h, r.color, -1);
+        let ty = r.rect.y + (r.rect.h - 7.0) / 2.0;
+        feed_label(b, r.rect.x + 6.0, ty, r.label, image.pack_rgb(200, 202, 210));
+        p += 1;
+    }
+}

@@ -1,0 +1,241 @@
+// Virtual list measurement probe (not a *.test.wang case; run with `wang run`).
+// Prints the acceptance numbers behind docs/ui.md section 2.3.
+//   wang run tests\virtual_list_probe.wang
+
+import os;
+import "../src/ui/virtual_list.wang" as virtual_list;
+import "../src/ui/batch.wang" as batch;
+import "../src/core/bmath.wang" as bmath;
+import "../src/core/image.wang" as image;
+
+@version("1")
+
+fn i64_to_str(v: int64) -> string {
+    var x = v;
+    if x < 0 {
+        x = 0;
+    }
+    if x == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    var parts: List<int64> = list.new();
+    while x > 0 {
+        parts.push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    var k = parts.len() - 1;
+    while k >= 0 {
+        out = out + digits.substr(parts.get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
+
+fn f2(v: float64) -> string {
+    var x = v;
+    if x < 0.0 {
+        x = 0.0;
+    }
+    let whole = x as int64;
+    var frac = (x - whole as float64) * 100.0;
+    var fi = frac as int64;
+    if fi < 0 {
+        fi = 0;
+    }
+    if fi > 99 {
+        fi = 99;
+    }
+    var fs = i64_to_str(fi);
+    while fs.len() < 2 {
+        fs = "0" + fs;
+    }
+    return i64_to_str(whole) + "." + fs;
+}
+
+class FixedSource implements virtual_list.VirtualSource {
+    n: int64;
+    h: float64;
+
+    fn count() -> int64 {
+        return self.n;
+    }
+
+    fn label(i: int64) -> string {
+        return "row " + i64_to_str(i);
+    }
+
+    fn row_height(i: int64) -> float64 {
+        return self.h;
+    }
+}
+
+class VarSource implements virtual_list.VirtualSource {
+    n: int64;
+
+    fn count() -> int64 {
+        return self.n;
+    }
+
+    fn label(i: int64) -> string {
+        return "row " + i64_to_str(i);
+    }
+
+    fn row_height(i: int64) -> float64 {
+        if i % 2 == 0 {
+            return 12.0;
+        }
+        return 20.0;
+    }
+}
+
+fn sort_int64(xs: List<int64>) {
+    var i: int64 = 1;
+    while i < xs.len() {
+        let key = xs.get(i as int32);
+        var j = i - 1;
+        while j >= 0 && xs.get(j as int32) > key {
+            xs.set((j + 1) as int32, xs.get(j as int32));
+            j -= 1;
+        }
+        xs.set((j + 1) as int32, key);
+        i += 1;
+    }
+}
+
+// Residency + retained-size probe at 640x360, `frames` scroll frames.
+fn residency(n: int64, frames: int64) {
+    let view = new bmath.Rect { x: 0.0, y: 0.0, w: 640.0, h: 360.0 };
+    let src = new FixedSource { n: n, h: 16.0 };
+    let vl = virtual_list.vl_new(view, src, false, 16.0, 2.0, 16.0);
+    var f: int64 = 0;
+    while f < frames {
+        virtual_list.vl_set_velocity(vl, 18.0);
+        virtual_list.vl_step(vl);
+        f += 1;
+    }
+    let bound = virtual_list.vl_bound_count(vl);
+    let pool = virtual_list.vl_pool_size(vl);
+    let bytes = virtual_list.vl_retained_bytes(vl);
+    let mb = bytes as float64 / 1048576.0;
+    io.println("residency items=" + i64_to_str(n) + " bound=" + i64_to_str(bound) + " pool=" + i64_to_str(pool) + " retained_bytes=" + i64_to_str(bytes) + " retained_MB=" + f2(mb));
+}
+
+// Per-frame scroll timing at 640x360: rebuild + feed batch + flush.
+fn timing(n: int64) {
+    let view = new bmath.Rect { x: 0.0, y: 0.0, w: 640.0, h: 360.0 };
+    let src = new FixedSource { n: n, h: 16.0 };
+    let vl = virtual_list.vl_new(view, src, false, 16.0, 2.0, 16.0);
+    let img = image.image_new(640, 360);
+    image.clear(img, 16, 17, 22);
+
+    // warmup
+    var w: int64 = 0;
+    while w < 5 {
+        virtual_list.vl_set_velocity(vl, 18.0);
+        virtual_list.vl_step(vl);
+        let b = batch.batch_new();
+        batch.batch_begin(b);
+        virtual_list.vl_draw(vl, b);
+        batch.batch_flush(b, img);
+        w += 1;
+    }
+
+    let kloop: int64 = 5;
+    let samples: List<int64> = list.new();
+    var s: int64 = 0;
+    while s < 10 {
+        let t0 = os.now_ms();
+        var k: int64 = 0;
+        while k < kloop {
+            virtual_list.vl_set_velocity(vl, 18.0);
+            virtual_list.vl_step(vl);
+            let b = batch.batch_new();
+            batch.batch_begin(b);
+            virtual_list.vl_draw(vl, b);
+            batch.batch_flush(b, img);
+            k += 1;
+        }
+        let t1 = os.now_ms();
+        // per-frame ms, kept as integer hundredths? clock is ms: store batch ms.
+        samples.push(t1 - t0);
+        s += 1;
+    }
+    sort_int64(samples);
+    let half = samples.len() / 2;
+    let p50_batch = samples.get(half as int32);
+    let p99_batch = samples.get((samples.len() - 1) as int32);
+    let p50 = p50_batch as float64 / kloop as float64;
+    let p99 = p99_batch as float64 / kloop as float64;
+    io.println("timing 640x360 items=" + i64_to_str(n) + " kloop=" + i64_to_str(kloop) + " P50_ms=" + f2(p50) + " P99_ms=" + f2(p99));
+}
+
+fn alignment() {
+    let view = new bmath.Rect { x: 10.0, y: 20.0, w: 300.0, h: 180.0 };
+    let src = new FixedSource { n: 200, h: 16.0 };
+    let vl = virtual_list.vl_new(view, src, false, 16.0, 2.0, 16.0);
+
+    virtual_list.vl_scroll_to_index(vl, 80, "top");
+    let rt = virtual_list.vl_row_rect(vl, 80);
+    let err_top = rt.y - view.y;
+
+    virtual_list.vl_scroll_to_index(vl, 80, "center");
+    let rc = virtual_list.vl_row_rect(vl, 80);
+    let err_center = (rc.y + rc.h / 2.0) - (view.y + view.h / 2.0);
+
+    virtual_list.vl_scroll_to_index(vl, 80, "bottom");
+    let rb = virtual_list.vl_row_rect(vl, 80);
+    let err_bottom = (rb.y + rb.h) - (view.y + view.h);
+
+    io.println("align errors px: top=" + f2(err_top) + " center=" + f2(err_center) + " bottom=" + f2(err_bottom));
+}
+
+fn batch_check() {
+    let img = image.image_new(640, 360);
+    image.clear(img, 16, 17, 22);
+    let b = batch.batch_new();
+    batch.batch_begin(b);
+    batch.batch_quad(b, 0.0, 0.0, 640.0, 24.0, image.pack_rgb(40, 41, 50), -1);
+    let view = new bmath.Rect { x: 0.0, y: 24.0, w: 640.0, h: 336.0 };
+    let src = new FixedSource { n: 1000, h: 16.0 };
+    let vl = virtual_list.vl_new(view, src, false, 16.0, 2.0, 16.0);
+    virtual_list.vl_step(vl);
+    virtual_list.vl_draw(vl, b);
+    let calls = batch.batch_flush(b, img);
+    io.println("batch draw calls (list + other UI) = " + i64_to_str(calls));
+}
+
+fn variable_monotonic() {
+    let view = new bmath.Rect { x: 0.0, y: 0.0, w: 640.0, h: 360.0 };
+    let src = new VarSource { n: 10000 };
+    let vl = virtual_list.vl_new(view, src, true, 16.0, 2.0, 16.0);
+    var prev: int64 = 0;
+    var ok = true;
+    var f: int64 = 0;
+    while f < 100 {
+        virtual_list.vl_set_velocity(vl, 14.0);
+        virtual_list.vl_step(vl);
+        let cur = virtual_list.vl_first(vl);
+        if cur < prev {
+            ok = false;
+        }
+        prev = cur;
+        f += 1;
+    }
+    var okstr = "yes";
+    if !ok {
+        okstr = "no";
+    }
+    io.println("variable 10k first-index last=" + i64_to_str(prev) + " monotonic=" + okstr);
+}
+
+fn main() {
+    residency(100000, 100);
+    residency(1000000, 100);
+    timing(100000);
+    timing(1000000);
+    alignment();
+    batch_check();
+    variable_monotonic();
+}

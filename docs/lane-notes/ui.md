@@ -1,6 +1,6 @@
 # UI lane notes — built-in 5x7 font, atlas, dirty-flag batching, events, canvas, widgets
 
-本车道交付 BlackEngine 官方 UI 系统（UGUI 级体验，纯 Wang，无宿主 FFI）。签名以
+本车道交付 BlackEngine 官方 **UI framework（UI 框架）**，纯 Wang，无宿主 FFI。命名规则：本项目 UI 系统一律称 UI framework / UI 框架，不称 UGUI（UGUI 仅作 Unity 侧对照）。签名以
 `docs/interface-lock.md` §4.4 为准；下列条目与冻结签名一一对应。
 
 ## 交付文件
