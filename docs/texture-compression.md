@@ -42,7 +42,30 @@
 - `render/raster.wang`: 新增 `draw_triangle_textured`；u/v 从 `Mesh.uvs` 取、按 1/w 透视校正插值，片元阶段采样纹理替代 albedo，再乘光照亮度。原 `draw_triangle` / `draw_triangle_shadow` 签名不变（内部委托空纹理）。
 - 未做：mipmap、双线性、各向异性、GPU 采样器；每像素解码所在 BC1 块，正确优先。
 
-## 6. AssetManager 接线
+## 6. BC7（mode 6）
+
+- 单 subset RGBA 模式：7-bit mode 前缀 + 8 个 7-bit 端点分量（R0 R1 G0 G1 B0 B1 A0 A1）+ 每端点 1 个 p-bit + 16 个 4-bit 索引（锚点 texel 0 省掉最高位）= **128 bit = 16 字节**。
+- 端点 8-bit 值 = 7-bit 值 × 2 + p-bit；4-bit 索引权重为官方 16 级表 `0,4,9,13,17,21,26,30,34,38,43,47,51,55,60,64`（分母 64），插值带 +32 舍入。
+- 锚点约束：texel 0 的索引最高位被省略；编码器在锚点最优索引 > 7 时交换端点并把全部索引取补（`interp(e0,e1,w) == interp(e1,e0,64-w)`，数学等价）。
+- 编码器：通道包围盒端点 → p-bit 按 4 通道总误差选 → 16 级最近索引。
+
+**外部校验**（不是自己验证自己）：用 MSVC 编译 bc7enc_rdo 的 `bc7decomp` 参考解码器为临时校验器，同一 block 两边解码逐像素比对：
+
+```text
+block: 40001e8097c9fe7f1042215442655486
+bc7decomp: mode6_ok=1
+pixel 0  -> (0,0,100)     Wang -> (0,0,100)
+pixel 7  -> (79,79,100)   Wang -> (79,79,100)
+pixel 15 -> (128,128,100) Wang -> (128,128,100)
+```
+
+该校验器只存在于临时目录，不入库（仓库禁止 C/C++）。
+
+## 7. ASTC / ETC2
+
+`planned`。ASTC 有 100+ 种 block 模式与双平面权重，ETC2 有差分/单色/透明等模式；两者都需要与 BC7 同样的「官方位布局 + 外部解码器交叉校验」流程，且本机暂无对应校验器。未实现，不写成支持。
+
+## 8. AssetManager 接线
 
 - `TextureStore` = `AssetManager` + 纹理表。
 - 同一路径两次加载：1 个纹理条目、refs=2、disk_reads=1（路径缓存）。
@@ -58,7 +81,8 @@
 | 纹理 asset 路径缓存 / 引用计数 / 换图 | done | `tests/texture_asset.test.wang` 5/5 |
 | 解释器 + native AOT | done | 两个文件均 `--native` 通过 |
 | BC1 透明/alpha 编码 | partial | 解码支持索引 3 透明；编码器只出不透明模式 |
-| BC7 / ASTC / ETC2 编码器 | planned | — |
+| BC7 mode 6 编解码 | done | `tests/texture_bc7.test.wang` 6/6，解释器 + native；已知向量经 bc7decomp 外部解码器逐像素一致 |
+| BC7 其余模式 / ASTC / ETC2 | planned | 需官方位布局 + 外部校验器；本轮未做 |
 | 软件光栅采样（UV 插值 + repeat） | done | `texture_sample` 3/3、`render_texture` 2/2，解释器 + native；`build/shots/texture-demo.png` 57788 B，PNG 签名有效 |
 | mipmap / 双线性 / GPU 采样器 | planned | 当前最近邻、每像素解码块 |
 

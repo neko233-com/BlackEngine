@@ -405,6 +405,23 @@ pub fn texture_sample(t: Texture, u: float64, v: float64) -> int64   // nearest,
 pub fn draw_triangle_textured(img: Image, a: Vertex, b: Vertex, c: Vertex, flat: int64, stats: RasterStats, depth: List<float64>, size: int64, light_vp: Mat4, shadow_on: bool, ambient: float64, tex: Texture) -> void
 ```
 
+// core/texture_bc7.wang - BC7 mode 6
+pub class BitWriter { bits: List<int64>; }
+pub class BitReader { bits: List<int64>; pos: int64; }
+pub fn bw_new() -> BitWriter
+pub fn bw_put(w: BitWriter, value: int64, count: int64)
+pub fn bw_bytes(w: BitWriter) -> List<int64>
+pub fn br_new(bytes: List<int64>) -> BitReader
+pub fn br_get(r: BitReader, count: int64) -> int64
+pub fn bc7_encode_block(px: List<int64>) -> List<int64>   // 16 packed RGB -> 16 bytes
+pub fn bc7_decode_block(bytes: List<int64>) -> List<int64>
+pub fn bc7_is_mode6(bytes: List<int64>) -> bool
+pub fn bc7_size(w: int64, h: int64) -> int64
+pub fn bc7_encode_image(img: Image) -> List<int64>
+pub fn bc7_decode_image(bytes: List<int64>, w: int64, h: int64) -> Image
+pub fn bc7_image_mae(a: Image, b: Image) -> float64
+```
+
 ## 5. Build & verify commands (no CI, local only)
 
 ```powershell

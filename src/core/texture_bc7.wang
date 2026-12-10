@@ -1,0 +1,445 @@
+// BlackEngine - BC7 mode 6 block codec, pure Wang.
+//
+// Contract: docs/interface-lock.md section 4.9, docs/texture-compression.md.
+//
+// Mode 6 is the single-subset RGBA mode: 7-bit mode prefix, eight 7-bit
+// endpoint components (R0 R1 G0 G1 B0 B1 A0 A1), one p-bit per endpoint,
+// then 16 four-bit indices with the anchor (texel 0) MSB omitted:
+//   7 + 8*7 + 2 + (3 + 15*4) = 128 bits = 16 bytes.
+// Endpoint 8-bit value = 7-bit value * 2 + p-bit.
+// Interpolation weights for 4-bit indices: 0, 21, 43, 64 over 64.
+//
+// Wang has no bitwise operators, so the codec works on an explicit bit list
+// (LSB first) and packs/unpacks bytes arithmetically. Correctness first; this
+// is not the per-pixel hot path yet.
+//
+// The public surface mirrors texture_bc.wang (packed RGB, opaque alpha): the
+// engine has no alpha pipeline, but mode 6 still carries an alpha endpoint
+// internally (fixed at 255 here).
+
+import "image.wang" as image;
+
+@version("1")
+
+pub class BitWriter {
+    bits: List<int64>;
+}
+
+pub class BitReader {
+    bits: List<int64>;
+    pos: int64;
+}
+
+pub fn bw_new() -> BitWriter {
+    return new BitWriter { bits: list.new() };
+}
+
+pub fn bw_put(w: BitWriter, value: int64, count: int64) {
+    var v = value;
+    var i: int64 = 0;
+    while i < count {
+        w.bits.push(v % 2);
+        v = v / 2;
+        i += 1;
+    }
+}
+
+pub fn bw_bytes(w: BitWriter) -> List<int64> {
+    var out: List<int64> = list.new();
+    var bi: int64 = 0;
+    let total = w.bits.len();
+    while bi * 8 < total {
+        var byte: int64 = 0;
+        var weight: int64 = 1;
+        var k: int64 = 0;
+        while k < 8 {
+            let idx = bi * 8 + k;
+            if idx < total {
+                byte += w.bits.get(idx as int32) * weight;
+            }
+            weight *= 2;
+            k += 1;
+        }
+        out.push(byte);
+        bi += 1;
+    }
+    return out;
+}
+
+pub fn br_new(bytes: List<int64>) -> BitReader {
+    var bits: List<int64> = list.new();
+    var i: int64 = 0;
+    while i < bytes.len() {
+        var b = bytes.get(i as int32);
+        var k: int64 = 0;
+        while k < 8 {
+            bits.push(b % 2);
+            b = b / 2;
+            k += 1;
+        }
+        i += 1;
+    }
+    return new BitReader { bits: bits, pos: 0 };
+}
+
+pub fn br_get(r: BitReader, count: int64) -> int64 {
+    var v: int64 = 0;
+    var weight: int64 = 1;
+    var i: int64 = 0;
+    while i < count {
+        v += r.bits.get(r.pos as int32) * weight;
+        r.pos += 1;
+        weight *= 2;
+        i += 1;
+    }
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+// mode 6 constants and small helpers
+// ---------------------------------------------------------------------------
+
+// Mode 6 prefix value: bits 0..6 = 0,0,0,0,0,0,1 -> 64.
+let BC7_MODE6: int64 = 64;
+
+// Official 4-bit interpolation weights (16 levels), matching the BC7 spec
+// table used by reference decoders: 0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43,
+// 47, 51, 55, 60, 64 over 64.
+fn weight16(index: int64) -> int64 {
+    if index == 1 { return 4; }
+    if index == 2 { return 9; }
+    if index == 3 { return 13; }
+    if index == 4 { return 17; }
+    if index == 5 { return 21; }
+    if index == 6 { return 26; }
+    if index == 7 { return 30; }
+    if index == 8 { return 34; }
+    if index == 9 { return 38; }
+    if index == 10 { return 43; }
+    if index == 11 { return 47; }
+    if index == 12 { return 51; }
+    if index == 13 { return 55; }
+    if index == 14 { return 60; }
+    if index == 15 { return 64; }
+    return 0;
+}
+
+fn interp(a: int64, b: int64, w: int64) -> int64 {
+    return (a * (64 - w) + b * w + 32) / 64;
+}
+
+fn pack3(r: int64, g: int64, b: int64) -> int64 {
+    return r * 65536 + g * 256 + b;
+}
+
+fn col_r(c: int64) -> int64 { return c / 65536; }
+fn col_g(c: int64) -> int64 { return (c / 256) % 256; }
+fn col_b(c: int64) -> int64 { return c % 256; }
+
+fn int_abs(v: int64) -> int64 {
+    if v < 0 {
+        return -v;
+    }
+    return v;
+}
+
+// Shared p-bit choice for one endpoint: minimise total channel error.
+fn pick_p(vals: List<int64>) -> int64 {
+    var err0: int64 = 0;
+    var err1: int64 = 0;
+    var i: int64 = 0;
+    while i < vals.len() {
+        let v = vals.get(i as int32);
+        let base = (v / 2) * 2;
+        err0 += int_abs(base - v);
+        err1 += int_abs(base + 1 - v);
+        i += 1;
+    }
+    if err1 < err0 {
+        return 1;
+    }
+    return 0;
+}
+
+fn expand_endpoint(vals: List<int64>, p: int64) -> List<int64> {
+    var out: List<int64> = list.new();
+    var i: int64 = 0;
+    while i < vals.len() {
+        out.push(vals.get(i as int32) * 2 + p);
+        i += 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// encode
+// ---------------------------------------------------------------------------
+
+pub fn bc7_encode_block(px: List<int64>) -> List<int64> {
+    var mnr: int64 = 255;
+    var mng: int64 = 255;
+    var mnb: int64 = 255;
+    var mxr: int64 = 0;
+    var mxg: int64 = 0;
+    var mxb: int64 = 0;
+    var i: int64 = 0;
+    while i < 16 {
+        let c = px.get(i as int32);
+        let r = col_r(c);
+        let g = col_g(c);
+        let b = col_b(c);
+        if r < mnr { mnr = r; }
+        if g < mng { mng = g; }
+        if b < mnb { mnb = b; }
+        if r > mxr { mxr = r; }
+        if g > mxg { mxg = g; }
+        if b > mxb { mxb = b; }
+        i += 1;
+    }
+
+    var hi: List<int64> = list.new();
+    hi.push(mxr); hi.push(mxg); hi.push(mxb); hi.push(255);
+    var lo: List<int64> = list.new();
+    lo.push(mnr); lo.push(mng); lo.push(mnb); lo.push(255);
+
+    let p0 = pick_p(hi);
+    let p1 = pick_p(lo);
+    let e0 = expand_endpoint(hi, p0);
+    let e1 = expand_endpoint(lo, p1);
+
+    var indices: List<int64> = list.new();
+    i = 0;
+    while i < 16 {
+        let c = px.get(i as int32);
+        let r = col_r(c);
+        let g = col_g(c);
+        let b = col_b(c);
+        var best: int64 = 0;
+        var best_d: int64 = 0 - 1;
+        var k: int64 = 0;
+        while k < 16 {
+            let w = weight16(k);
+            let rr = interp(e0.get(0 as int32), e1.get(0 as int32), w);
+            let gg = interp(e0.get(1 as int32), e1.get(1 as int32), w);
+            let bb = interp(e0.get(2 as int32), e1.get(2 as int32), w);
+            let dr = rr - r;
+            let dg = gg - g;
+            let db = bb - b;
+            let d = dr * dr + dg * dg + db * db;
+            if best_d < 0 || d < best_d {
+                best_d = d;
+                best = k;
+            }
+            k += 1;
+        }
+        indices.push(best);
+        i += 1;
+    }
+
+    // Anchor constraint: texel 0 drops its index MSB, so its 4-bit index must
+    // be <= 7. If it is not, swap the endpoints and complement every index:
+    // interp(e0, e1, w) == interp(e1, e0, 64 - w) exactly.
+    var first = hi;
+    var second = lo;
+    var pf = p0;
+    var ps = p1;
+    if indices.get(0 as int32) > 7 {
+        first = lo;
+        second = hi;
+        pf = p1;
+        ps = p0;
+        var q: int64 = 0;
+        while q < 16 {
+            indices.set(q as int32, 15 - indices.get(q as int32));
+            q += 1;
+        }
+    }
+
+    let w = bw_new();
+    bw_put(w, BC7_MODE6, 7);
+    // component order: R0 R1 G0 G1 B0 B1 A0 A1, each 7 bits
+    var ch: int64 = 0;
+    while ch < 4 {
+        bw_put(w, first.get(ch as int32) / 2, 7);
+        bw_put(w, second.get(ch as int32) / 2, 7);
+        ch += 1;
+    }
+    bw_put(w, pf, 1);
+    bw_put(w, ps, 1);
+    // anchor texel 0 drops its MSB: 3 bits, then 15 x 4 bits
+    bw_put(w, indices.get(0 as int32) % 8, 3);
+    i = 1;
+    while i < 16 {
+        bw_put(w, indices.get(i as int32), 4);
+        i += 1;
+    }
+    return bw_bytes(w);
+}
+
+// ---------------------------------------------------------------------------
+// decode
+// ---------------------------------------------------------------------------
+
+pub fn bc7_is_mode6(bytes: List<int64>) -> bool {
+    if bytes.len() < 16 {
+        return false;
+    }
+    let r = br_new(bytes);
+    return br_get(r, 7) == BC7_MODE6;
+}
+
+pub fn bc7_decode_block(bytes: List<int64>) -> List<int64> {
+    var out: List<int64> = list.new();
+    if bytes.len() < 16 {
+        var z: int64 = 0;
+        while z < 16 {
+            out.push(0);
+            z += 1;
+        }
+        return out;
+    }
+    let r = br_new(bytes);
+    let mode = br_get(r, 7);
+    if mode != BC7_MODE6 {
+        // Unsupported mode in this codec: transparent black per spec.
+        var z: int64 = 0;
+        while z < 16 {
+            out.push(0);
+            z += 1;
+        }
+        return out;
+    }
+    var comps: List<int64> = list.new();
+    var i: int64 = 0;
+    while i < 8 {
+        comps.push(br_get(r, 7));
+        i += 1;
+    }
+    let p0 = br_get(r, 1);
+    let p1 = br_get(r, 1);
+    var e0: List<int64> = list.new();
+    var e1: List<int64> = list.new();
+    var ch: int64 = 0;
+    while ch < 4 {
+        e0.push(comps.get((ch * 2) as int32) * 2 + p0);
+        e1.push(comps.get((ch * 2 + 1) as int32) * 2 + p1);
+        ch += 1;
+    }
+    var idx: List<int64> = list.new();
+    idx.push(br_get(r, 3)); // anchor MSB is implicit 0
+    i = 1;
+    while i < 16 {
+        idx.push(br_get(r, 4));
+        i += 1;
+    }
+    i = 0;
+    while i < 16 {
+        let w = weight16(idx.get(i as int32));
+        let rr = interp(e0.get(0 as int32), e1.get(0 as int32), w);
+        let gg = interp(e0.get(1 as int32), e1.get(1 as int32), w);
+        let bb = interp(e0.get(2 as int32), e1.get(2 as int32), w);
+        out.push(pack3(rr, gg, bb));
+        i += 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// image codec
+// ---------------------------------------------------------------------------
+
+pub fn bc7_size(w: int64, h: int64) -> int64 {
+    let bw = (w + 3) / 4;
+    let bh = (h + 3) / 4;
+    return bw * bh * 16;
+}
+
+pub fn bc7_encode_image(img: image.Image) -> List<int64> {
+    let bw = (img.w + 3) / 4;
+    let bh = (img.h + 3) / 4;
+    var out: List<int64> = list.new();
+    var by: int64 = 0;
+    while by < bh {
+        var bx: int64 = 0;
+        while bx < bw {
+            var block: List<int64> = list.new();
+            var y: int64 = 0;
+            while y < 4 {
+                var x: int64 = 0;
+                while x < 4 {
+                    var sx = bx * 4 + x;
+                    var sy = by * 4 + y;
+                    if sx >= img.w { sx = img.w - 1; }
+                    if sy >= img.h { sy = img.h - 1; }
+                    let base = (sy * img.w + sx) * 3;
+                    block.push(pack3(img.rgb.get(base as int32), img.rgb.get((base + 1) as int32), img.rgb.get((base + 2) as int32)));
+                    x += 1;
+                }
+                y += 1;
+            }
+            let bytes = bc7_encode_block(block);
+            var k: int64 = 0;
+            while k < 16 {
+                out.push(bytes.get(k as int32));
+                k += 1;
+            }
+            bx += 1;
+        }
+        by += 1;
+    }
+    return out;
+}
+
+pub fn bc7_decode_image(bytes: List<int64>, w: int64, h: int64) -> image.Image {
+    let img = image.image_new(w, h);
+    let bw = (w + 3) / 4;
+    let bh = (h + 3) / 4;
+    var by: int64 = 0;
+    while by < bh {
+        var bx: int64 = 0;
+        while bx < bw {
+            let off = (by * bw + bx) * 16;
+            var blk: List<int64> = list.new();
+            var k: int64 = 0;
+            while k < 16 {
+                blk.push(bytes.get((off + k) as int32));
+                k += 1;
+            }
+            let cols = bc7_decode_block(blk);
+            var y: int64 = 0;
+            while y < 4 {
+                var x: int64 = 0;
+                while x < 4 {
+                    let sx = bx * 4 + x;
+                    let sy = by * 4 + y;
+                    if sx < w && sy < h {
+                        let c = cols.get((y * 4 + x) as int32);
+                        let base = (sy * w + sx) * 3;
+                        img.rgb.set(base as int32, col_r(c));
+                        img.rgb.set((base + 1) as int32, col_g(c));
+                        img.rgb.set((base + 2) as int32, col_b(c));
+                    }
+                    x += 1;
+                }
+                y += 1;
+            }
+            bx += 1;
+        }
+        by += 1;
+    }
+    return img;
+}
+
+pub fn bc7_image_mae(a: image.Image, b: image.Image) -> float64 {
+    let n = a.w * a.h * 3;
+    if n == 0 {
+        return 0.0;
+    }
+    var sum: int64 = 0;
+    var i: int64 = 0;
+    while i < n {
+        sum += int_abs(a.rgb.get(i as int32) - b.rgb.get(i as int32));
+        i += 1;
+    }
+    return (sum as float64) / (n as float64);
+}
