@@ -37,7 +37,7 @@
 | 软件光栅渲染（透视/深度/剔除/方向光） | `done` | 640×360 39 ms / 320×180 13 ms，debug native |
 | 阴影 | `partial` | 逐片元 2×2 PCF，512 阴影图；无 PCF 大核、无 PCSS |
 | VirtualCamera / CameraBrain（对标 Cinemachine） | `partial` | 临界阻尼跟随、dead zone、优先级混合、impulse 已落地：`tests/virtual_camera.test.wang` 6/6（解释器 + native AOT，双跑逐位一致）；正交输出字段已带，编辑器/游戏接线 `planned` |
-| Component 挂载模型 | `planned` | 当前实体是显式结构体列表；挂载式组件是目标方向，尚未落地 |
+| Component 挂载模型 | `partial` | `core/component.wang`：接口 + 注册表 attach/replace/detach/query/tick；热重载快照可移植；编辑器 `c` 键挂载 camera 组件、移动同步、删除卸载。8 测试（解释器 + native）。缺 archetype 与强类型 getter |
 | Prefab / 运行时热更（新增、修改、换资源） | `planned` | 数据层已备：YAML 场景格式 v1（纯 Wang 读写，AOT 一致）；差量应用与资源替换未接 |
 | Texture compression (BC / ASTC / ETC) | `planned` | 渲染器当前为纯色材质，无纹理采样通道 |
 | UI framework（Canvas/锚点/图集/合批/事件/虚拟列表） | `done` | 基础控件 200 个 640×360 整屏批次 = 1；虚拟列表 native AOT 实测：10 万/100 万驻留同为 20 行，640×360 P50 1.60 / P99 2.39 ms，`scroll_to_index` 三对齐落点 0 px，整屏批次仍 = 1；宿主 RSS 未测（引擎记账留存口径） |

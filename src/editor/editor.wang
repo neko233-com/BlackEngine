@@ -26,6 +26,9 @@ import "scene_io.wang" as io;
 import "layout.wang" as layout;
 import "history.wang" as history;
 import "play_state.wang" as playback;
+import "../core/component.wang" as component;
+import "../camera/virtual_camera.wang" as vcam;
+import "../camera/camera_component.wang" as ccam;
 import stopwatch;
 
 @version("1")
@@ -51,6 +54,7 @@ pub class EditorState {
     history: history.History;
     playback: playback.Playback;
     gizmo_mode: string;
+    components: component.ComponentRegistry;
 }
 
 pub class EditorStats {
@@ -175,6 +179,7 @@ pub fn editor_new(w: int64, h: int64) -> EditorState {
         history: history.history_new(32),
         playback: playback.playback_new(),
         gizmo_mode: "translate",
+        components: component.reg_new(),
     };
 }
 
@@ -210,8 +215,62 @@ pub fn editor_select(st: EditorState, id: int64) {
         st.selected = id;
         mark_dirty(st);
         let e = st.doc.sc.entities.get(idx as int32);
+        sync_entity_camera(st, e);
         editor_log(st, "select " + e.name);
     }
+}
+
+// ---------------------------------------------------------------------------
+// component wiring
+// ---------------------------------------------------------------------------
+
+// Keep an attached camera component's follow target on its entity transform.
+fn sync_entity_camera(st: EditorState, e: scene.Entity) {
+    if !component.reg_has(st.components, e.id, "camera") {
+        return;
+    }
+    let c = component.reg_get(st.components, e.id, "camera");
+    c.set_prop_f64(0, e.transform.position.x);
+    c.set_prop_f64(1, e.transform.position.y);
+    c.set_prop_f64(2, e.transform.position.z);
+}
+
+pub fn editor_attach_camera(st: EditorState, id: int64) -> bool {
+    let idx = io.doc_find(st.doc, id);
+    if idx < 0 {
+        return false;
+    }
+    let e = st.doc.sc.entities.get(idx as int32);
+    let cam = vcam.vcam_new(id, e.name);
+    vcam.vcam_set_follow(cam, e.transform.position);
+    vcam.vcam_set_look_at(cam, e.transform.position);
+    vcam.vcam_set_damping(cam, 0.1, 0.1, 0.1);
+    vcam.vcam_snap(cam);
+    ccam.camera_attach(st.components, id, cam);
+    mark_dirty(st);
+    editor_log(st, "camera attached: " + e.name);
+    return true;
+}
+
+pub fn editor_detach_camera(st: EditorState, id: int64) -> bool {
+    let ok = component.reg_detach(st.components, id, "camera");
+    if ok {
+        mark_dirty(st);
+        editor_log(st, "camera detached");
+    }
+    return ok;
+}
+
+pub fn editor_has_camera(st: EditorState, id: int64) -> bool {
+    return component.reg_has(st.components, id, "camera");
+}
+
+pub fn editor_tick_components(st: EditorState, dt: float64) {
+    component.reg_tick(st.components, dt);
+}
+
+pub fn editor_component_stats(st: EditorState) -> string {
+    return component.reg_stats(st.components);
 }
 
 fn snap_one(v: float64, step: float64) -> float64 {
@@ -236,6 +295,7 @@ pub fn editor_move(st: EditorState, dx: float64, dy: float64, dz: float64) {
         nz = snap_one(nz, st.snap_step);
     }
     e.transform.position = bmath.v3(nx, ny, nz);
+    sync_entity_camera(st, e);
     mark_dirty(st);
 }
 
@@ -246,6 +306,7 @@ pub fn editor_delete_selected(st: EditorState) {
         return;
     }
     let e = st.doc.sc.entities.get(idx as int32);
+    component.reg_detach(st.components, e.id, "camera");
     st.doc.sc.entities.remove(idx as int32);
     st.selected = -1;
     mark_dirty(st);
@@ -534,6 +595,16 @@ pub fn editor_key(st: EditorState, key: string) -> string {
     } else if key == "g" {
         editor_toggle_snap(st);
         return "toggle snap";
+    } else if key == "c" {
+        if st.selected < 0 {
+            return "camera: nothing selected";
+        }
+        if editor_has_camera(st, st.selected) {
+            editor_detach_camera(st, st.selected);
+            return "camera detach";
+        }
+        editor_attach_camera(st, st.selected);
+        return "camera attach";
     } else if key == "w" {
         editor_set_gizmo_mode(st, "translate");
         return "gizmo translate";
@@ -831,6 +902,8 @@ fn draw_panels(st: EditorState, img: image.Image) -> [int64] {
 // ---------------------------------------------------------------------------
 
 pub fn editor_render(st: EditorState, frame: image.Image) -> EditorStats {
+    // fixed step: simulation stays a pure (state, dt) function
+    editor_tick_components(st, 1.0 / 60.0);
     let watch = stopwatch.start_new();
     let vrect = viewport_rect(st);
     let vw = vrect.w as int64;

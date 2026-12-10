@@ -64,6 +64,7 @@
 | `render/shadow` | 正交光空间深度 pass + 单纹素采样 | `[implemented]`；PCF/软阴影 `[planned]` |
 | `render/pipeline` | `render_scene` + RenderStats（三角/像素/ms） | `[implemented]` |
 | `ui/*` | 5x7 点阵字体 + 烘焙字形图集、脏标记合批、锚点布局、射线事件、控件集、虚拟列表 | `[implemented]`；整屏总批次 = 1（含文字）；虚拟列表 `virtual_list.wang`（行复用池 + 可见区裁剪）；clip 矩形 `[planned]` |
+| `core/component` | 可挂载 Component 模型（接口 + 注册表） | `[implemented]` 核心：attach/replace/detach/query/tick、热重载快照；编辑器已接线（8 测试，解释器 + native） |
 | `camera/*` | VirtualCamera + CameraBrain（对标 Cinemachine） | `[implemented]` 核心：阻尼跟随、dead zone、优先级混合、impulse（6 测试，解释器 + native）；正交输出字段已带 |
 | `editor/scene_io_yaml` | YAML 场景读写（纯 Wang 读写器） | `[implemented]`：4 测试，解释器 + native；不依赖 builtin yaml（AOT 版本是扁平最小解析器） |
 | `platform/*` | 单接口 + 7 后端注册表，未实现显式报错 | `soft` `[implemented]`，其余见矩阵 |

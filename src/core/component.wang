@@ -1,0 +1,277 @@
+// BlackEngine - mountable Component model.
+//
+// Contract: docs/interface-lock.md section 4.7 (appended), docs/components.md.
+//
+// Why an interface instead of a Unity-style base class: Wang has interfaces
+// with dynamic dispatch but no class downcasts and no user generics. A
+// Component therefore exposes its identity, lifecycle and a numeric property
+// bag through the interface; concrete modules (camera, future audio/physics)
+// implement it and keep their typed API on the concrete class.
+//
+// Hot-reload safety: the registry stores no function pointers and no closures.
+// Component state is exportable as deterministic text (to_data) and rebuilt by
+// the owning module's factory, so a module swap only needs snapshot/restore,
+// not object identity preservation.
+//
+// One component per (entity, kind): attaching the same pair replaces the
+// payload in place and bumps `replaced` (Unity-like semantics).
+//
+// No per-frame allocation: tick walks the existing list; only attach/detach
+// touch list storage.
+
+@version("1")
+
+pub interface Component {
+    fn kind() -> string;
+    fn entity() -> int64;
+    fn enabled() -> bool;
+    fn set_enabled(on: bool);
+    fn tick(dt: float64);
+    fn prop_count() -> int64;
+    fn prop_name(i: int64) -> string;
+    fn prop_f64(i: int64) -> float64;
+    fn set_prop_f64(i: int64, value: float64) -> bool;
+    fn to_data() -> string;
+}
+
+// Returned by reg_get when (entity, kind) is absent. No null in Wang.
+pub class NullComponent implements Component {
+    id: int64;
+
+    fn kind() -> string { return ""; }
+    fn entity() -> int64 { return -1; }
+    fn enabled() -> bool { return false; }
+    fn set_enabled(on: bool) { }
+    fn tick(dt: float64) { }
+    fn prop_count() -> int64 { return 0; }
+    fn prop_name(i: int64) -> string { return ""; }
+    fn prop_f64(i: int64) -> float64 { return 0.0; }
+    fn set_prop_f64(i: int64, value: float64) -> bool { return false; }
+    fn to_data() -> string { return ""; }
+}
+
+pub class ComponentRegistry {
+    items: List<Component>;
+    attached: int64;
+    detached: int64;
+    replaced: int64;
+    ticks: int64;
+}
+
+pub fn reg_new() -> ComponentRegistry {
+    return new ComponentRegistry {
+        items: list.new(),
+        attached: 0,
+        detached: 0,
+        replaced: 0,
+        ticks: 0,
+    };
+}
+
+// Attach or replace. Returns the list slot.
+pub fn reg_attach(r: ComponentRegistry, c: Component) -> int64 {
+    let i = reg_find(r, c.entity(), c.kind());
+    if i >= 0 {
+        r.items.set(i as int32, c);
+        r.replaced += 1;
+        return i;
+    }
+    r.items.push(c);
+    r.attached += 1;
+    let n = r.items.len();
+    return n as int64 - 1;
+}
+
+pub fn reg_detach(r: ComponentRegistry, entity: int64, kind: string) -> bool {
+    let i = reg_find(r, entity, kind);
+    if i < 0 {
+        return false;
+    }
+    r.items.remove(i as int32);
+    r.detached += 1;
+    return true;
+}
+
+pub fn reg_find(r: ComponentRegistry, entity: int64, kind: string) -> int64 {
+    var i: int32 = 0;
+    let n = r.items.len();
+    while i < n {
+        let c = r.items.get(i);
+        if c.entity() == entity && c.kind() == kind {
+            return i as int64;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn reg_has(r: ComponentRegistry, entity: int64, kind: string) -> bool {
+    return reg_find(r, entity, kind) >= 0;
+}
+
+pub fn reg_get(r: ComponentRegistry, entity: int64, kind: string) -> Component {
+    let i = reg_find(r, entity, kind);
+    if i < 0 {
+        return new NullComponent { id: -1 };
+    }
+    return r.items.get(i as int32);
+}
+
+pub fn reg_at(r: ComponentRegistry, i: int64) -> Component {
+    if i < 0 || i >= r.items.len() as int64 {
+        return new NullComponent { id: -1 };
+    }
+    return r.items.get(i as int32);
+}
+
+// Number of components attached to one entity.
+pub fn reg_count(r: ComponentRegistry, entity: int64) -> int64 {
+    var cnt: int64 = 0;
+    var i: int32 = 0;
+    let n = r.items.len();
+    while i < n {
+        if r.items.get(i).entity() == entity {
+            cnt += 1;
+        }
+        i += 1;
+    }
+    return cnt;
+}
+
+pub fn reg_count_kind(r: ComponentRegistry, kind: string) -> int64 {
+    var cnt: int64 = 0;
+    var i: int32 = 0;
+    let n = r.items.len();
+    while i < n {
+        if r.items.get(i).kind() == kind {
+            cnt += 1;
+        }
+        i += 1;
+    }
+    return cnt;
+}
+
+// Distinct entity ids in first-attached order.
+pub fn reg_entities(r: ComponentRegistry) -> List<int64> {
+    var out: List<int64> = list.new();
+    var i: int32 = 0;
+    let n = r.items.len();
+    while i < n {
+        let e = r.items.get(i).entity();
+        if !out.contains(e) {
+            out.push(e);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn reg_kinds(r: ComponentRegistry, entity: int64) -> List<string> {
+    var out: List<string> = list.new();
+    var i: int32 = 0;
+    let n = r.items.len();
+    while i < n {
+        let c = r.items.get(i);
+        if c.entity() == entity {
+            out.push(c.kind());
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// One deterministic frame over every enabled component, in attach order.
+pub fn reg_tick(r: ComponentRegistry, dt: float64) {
+    var i: int32 = 0;
+    let n = r.items.len();
+    while i < n {
+        let c = r.items.get(i);
+        if c.enabled() {
+            c.tick(dt);
+        }
+        i += 1;
+    }
+    r.ticks += 1;
+}
+
+// Portable snapshot for hot reload: one line per component, attach order.
+pub fn reg_snapshot(r: ComponentRegistry) -> List<string> {
+    var out: List<string> = list.new();
+    var i: int32 = 0;
+    let n = r.items.len();
+    while i < n {
+        out.push(r.items.get(i).to_data());
+        i += 1;
+    }
+    return out;
+}
+
+pub fn reg_clear(r: ComponentRegistry) {
+    r.items.clear();
+}
+
+pub fn reg_stats(r: ComponentRegistry) -> string {
+    let n = r.items.len();
+    return "components=" + i_text(n as int64) + " attached=" + i_text(r.attached)
+        + " detached=" + i_text(r.detached) + " replaced=" + i_text(r.replaced)
+        + " ticks=" + i_text(r.ticks);
+}
+
+// Shared deterministic fixed-6 float text (component snapshots).
+pub fn fmt6(v: float64) -> string {
+    var neg = false;
+    var x = v;
+    if x < 0.0 {
+        neg = true;
+        x = -x;
+    }
+    let whole = x as int64;
+    let frac_f = (x - (whole as float64)) * 1000000.0;
+    var frac = frac_f as int64;
+    // round-half-up on the sixth decimal
+    if (frac_f - (frac as float64)) >= 0.5 {
+        frac += 1;
+    }
+    var w = whole;
+    if frac >= 1000000 {
+        frac -= 1000000;
+        w += 1;
+    }
+    var fs = i_text(frac);
+    while fs.len() < 6 {
+        fs = "0" + fs;
+    }
+    var s = "";
+    if neg {
+        s = "-";
+    }
+    return s + i_text(w) + "." + fs;
+}
+
+pub fn i_text(v: int64) -> string {
+    var x = v;
+    var neg = false;
+    if x < 0 {
+        neg = true;
+        x = -x;
+    }
+    if x == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    var parts: List<int64> = list.new();
+    while x > 0 {
+        parts.push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    if neg {
+        out = "-";
+    }
+    var k = parts.len() - 1;
+    while k >= 0 {
+        out = out + digits.substr(parts.get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}

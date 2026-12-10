@@ -290,6 +290,46 @@ pub fn yaml_load(path: string) -> Doc
 
 Pure Wang writer **and** subset reader; the builtin `yaml.parse` is deliberately not used (its AOT runtime is a minimal flat parser, the interpreter's is full serde_yaml). Interpreter and native AOT therefore produce identical results. `editor/scene_io.wang` exports `mesh_kind_of` for this module.
 
+### 4.7 `core/component.wang` + `camera/camera_component.wang`
+
+```wang
+// core/component.wang
+pub interface Component {
+    fn kind() -> string; fn entity() -> int64; fn enabled() -> bool; fn set_enabled(on: bool);
+    fn tick(dt: float64);
+    fn prop_count() -> int64; fn prop_name(i: int64) -> string;
+    fn prop_f64(i: int64) -> float64; fn set_prop_f64(i: int64, value: float64) -> bool;
+    fn to_data() -> string;
+}
+pub class NullComponent implements Component { id: int64; }
+pub class ComponentRegistry { items: List<Component>; attached: int64; detached: int64; replaced: int64; ticks: int64; }
+pub fn reg_new() -> ComponentRegistry
+pub fn reg_attach(r: ComponentRegistry, c: Component) -> int64      // replace-in-place on same (entity, kind)
+pub fn reg_detach(r: ComponentRegistry, entity: int64, kind: string) -> bool
+pub fn reg_find(r: ComponentRegistry, entity: int64, kind: string) -> int64   // -1 when absent
+pub fn reg_has(r: ComponentRegistry, entity: int64, kind: string) -> bool
+pub fn reg_get(r: ComponentRegistry, entity: int64, kind: string) -> Component // NullComponent when absent
+pub fn reg_at(r: ComponentRegistry, i: int64) -> Component
+pub fn reg_count(r: ComponentRegistry, entity: int64) -> int64
+pub fn reg_count_kind(r: ComponentRegistry, kind: string) -> int64
+pub fn reg_entities(r: ComponentRegistry) -> List<int64>
+pub fn reg_kinds(r: ComponentRegistry, entity: int64) -> List<string>
+pub fn reg_tick(r: ComponentRegistry, dt: float64)
+pub fn reg_snapshot(r: ComponentRegistry) -> List<string>          // hot-reload portable text
+pub fn reg_clear(r: ComponentRegistry)
+pub fn reg_stats(r: ComponentRegistry) -> string
+pub fn fmt6(v: float64) -> string
+pub fn i_text(v: int64) -> string
+
+// camera/camera_component.wang
+pub class CameraComponent implements Component { ent: int64; on: bool; cam: VirtualCamera; }
+pub fn camera_component_new(entity: int64, cam: VirtualCamera) -> CameraComponent
+pub fn camera_attach(r: ComponentRegistry, entity: int64, cam: VirtualCamera) -> int64
+pub fn camera_component_restore(line: string) -> CameraComponent
+```
+
+CameraComponent props: 0-2 `follow_x/y/z` (writable), 3 `fov` (writable), 4 `priority` (writable), 5-7 `x/y/z` resolved position (read-only).
+
 ## 5. Build & verify commands (no CI, local only)
 
 ```powershell
