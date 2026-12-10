@@ -85,6 +85,19 @@ graphics: backend "metal" not available in this build
 
    仍未接线的部分（保持 `[partial]` 的后半）：描述符集 / UBO(`Scene`) / `albedo`
    采样器、深度附件、交换链与窗口。当前三角形是无描述符、无深度的离屏常量色。
+   深度附件调查（2026-12-11，`[blocked]`）：给上述管线加 `D32_SFLOAT` 深度附件后，
+   `vkCreateImage` 对**所有深度格式**返回 -11（`VK_ERROR_FORMAT_NOT_SUPPORTED`）：
+   `D16_UNORM`、`D32_SFLOAT`、`D24_UNORM_S8_UINT` 均如此；
+   `vkGetPhysicalDeviceImageFormatProperties` 同样返回 -11，而同参数的
+   `B8G8R8A8_UNORM + COLOR_ATTACHMENT` 返回 0。
+   对照实验：用 Vulkan-Headers 在 MSVC 下编译的等价 C 程序（同一 `vulkan-1.dll`、
+   同一 RTX 2080 SUPER、同一 apiVersion 1.4）对深度格式返回 0，且 `vkCreateImage` 成功。
+   已排除：格式枚举值（头文件实测 D32=126 / D16=124 / DEPTH_USAGE=0x20）、
+   结构体字段偏移（真实头文件 `offsetof` 对照）、物理设备选择（设备名确认为 RTX）、
+   可执行文件名（C 程序改名为 wang.exe 仍返回 0）。
+   结论：Wang FFI 进程里该驱动对深度格式的可见性与 C 进程不同，根因未定位。
+   查清前不写“深度已支持”；下一步查 loader/ICD 选择或驱动 profile。
+
 4. 无 Vulkan 环境时必须报 `graphics: Vulkan loader not found (vulkan-1.dll). Install current GPU drivers.`，不崩、不静默退回 soft。
 5. SPIR-V 入模前校验：魔数 `03022307`、长度、sha256 三重比对；截断 / 损坏显式拒绝。已登记指纹：`unlit.spv` 1164 B / `0ba28ead…47823d0`，`pbr_lit.spv` 1316 B / `9d29b199…ab69ba`。
 
