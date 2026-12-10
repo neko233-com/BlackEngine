@@ -83,8 +83,16 @@ graphics: backend "metal" not available in this build
    `COLOR_ATTACHMENT_BIT(0x80)`。此前“缺 COLOR_ATTACHMENT_BIT”的结论是把
    `0x10`（`STORAGE_TEXEL_BUFFER_BIT`）当成了颜色附件掩码。
 
-   仍未接线的部分（保持 `[partial]` 的后半）：描述符集 / UBO(`Scene`) / `albedo`
-   采样器、深度附件、交换链与窗口。当前三角形是无描述符、无深度的离屏常量色。
+   仍未接线的部分（保持 `[partial]` 的后半）：`albedo` 采样器、深度附件、交换链与窗口。
+   UBO + 描述符集 + 顶点缓冲已在 `draw_ubo_probe` 落地。
+   **UBO + 描述符集 + 顶点缓冲：`[implemented]`**（2026-12-11）。`draw_ubo_probe(w, h, tx, ty, tz)`
+   使用 wsc 生成的 SPIR-V（vertex/fragment 双入口，经官方 `spirv-val` 校验：220 words /
+   880 B，sha256 `351ae71b…`），三角形顶点来自 vertex buffer，MVP 来自
+   set 0 binding 0 的 uniform buffer。64×48 实测：identity 384 像素、中心
+   `BGRA=(25,204,25,204)`；x 平移 -0.75 后 336 像素、中心不再被覆盖；平移 +3.0 后 0 像素。
+   若描述符未写入/未绑定，UBO 读出全零矩阵，任何平移都不会产生像素，因此该对比同时证明
+   描述符写入与绑定生效。MVP 以原始 float32 位模式传入（Wang 无 float32 bitcast）。
+
    深度附件调查（2026-12-11，`[blocked]`）：给上述管线加 `D32_SFLOAT` 深度附件后，
    `vkCreateImage` 对**所有深度格式**返回 -11（`VK_ERROR_FORMAT_NOT_SUPPORTED`）：
    `D16_UNORM`、`D32_SFLOAT`、`D24_UNORM_S8_UINT` 均如此；

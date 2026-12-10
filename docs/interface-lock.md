@@ -471,7 +471,7 @@ runs ~0.33 M ops/s, so a test that rasterizes 640×360 does not belong in the su
 | Target | Backend | State |
 |---|---|---|
 | Windows x64 | software rasterizer | `[implemented]` |
-| Windows x64 | Vulkan | `[partial]` — FFI 探测、物理设备（NVIDIA GeForce RTX 2080 SUPER api=4211029 vram=7987.00 MB）、离屏 clear 回读、**图形管线 + 三角形回读已实测通过**（64×48 非清屏像素 384，中心 `BGRA=(25,204,25,204)`；`draw_triangle_probe`）。根因是 6 个叠加错误：SPIR-V 字内字节序、`basePipelineIndex=-1`、color-blend 字段偏移、`lineWidth=1.0`、image barrier 参数位、`VkBufferImageCopy` 布局。此前“缺 COLOR_ATTACHMENT_BIT”的结论有误：`0x1dd83` 含 `0x80`，旧代码拿 `0x10` 当掩码。描述符集 / UBO / sampler / 深度附件 / 交换链未接；Native AOT 回读同样通过（graphics 契约 15/15）。D3D12 `not-planned` |
+| Windows x64 | Vulkan | `[partial]` — FFI 探测、物理设备（NVIDIA GeForce RTX 2080 SUPER api=4211029 vram=7987.00 MB）、离屏 clear 回读、**图形管线 + 三角形回读已实测通过**（64×48 非清屏像素 384，中心 `BGRA=(25,204,25,204)`；`draw_triangle_probe`）。根因是 6 个叠加错误：SPIR-V 字内字节序、`basePipelineIndex=-1`、color-blend 字段偏移、`lineWidth=1.0`、image barrier 参数位、`VkBufferImageCopy` 布局。此前“缺 COLOR_ATTACHMENT_BIT”的结论有误：`0x1dd83` 含 `0x80`，旧代码拿 `0x10` 当掩码。UBO + 描述符集 + 顶点缓冲已实测（`draw_ubo_probe`；graphics 契约 16/16，解释器 + native）；sampler / 深度附件 / 交换链未接。D3D12 `not-planned` |
 | Web (wasm32) | WebGPU | `[blocked]` — needs wasm host GPU bridge; `wang build --target wasm` ships the software path only |
 | Android | Vulkan | `[blocked]` — no NDK cross toolchain configured (`wang targets` reports missing compiler) |
 | iOS | Metal | `[blocked]` — no Xcode cross toolchain configured |
