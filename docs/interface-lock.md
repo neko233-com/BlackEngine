@@ -434,6 +434,8 @@ pub fn bc7_image_mae(a: Image, b: Image) -> float64
 
 ```wang
 pub interface ToolExecutor { fn execute(name: string, args: json) -> json; }
+pub interface ResourceReader { fn read(uri: string) -> string; }
+pub class NullResourceReader implements ResourceReader { }
 pub class ToolDef { name: string; title: string; description: string; input_schema: json; }
 pub class ResourceDef { uri: string; name: string; description: string; mime_type: string; }
 pub class ToolRegistry { tools: List<ToolDef>; resources: List<ResourceDef>; calls: int64; rejected: int64; }
@@ -452,7 +454,9 @@ pub fn rpc_result(id: json, result: json) -> json
 pub fn rpc_error(id: json, code: int64, message: string) -> json
 pub fn mcp_initialize(r: ToolRegistry, id: json) -> json
 pub fn mcp_tools_list(r: ToolRegistry, id: json) -> json
-pub fn mcp_handle(r: ToolRegistry, req: json, exec: ToolExecutor) -> json
+pub fn mcp_handle(r: ToolRegistry, req: json, exec: ToolExecutor) -> json   // NullResourceReader
+pub fn mcp_handle_with(r: ToolRegistry, req: json, exec: ToolExecutor, reader: ResourceReader) -> json
+pub fn mcp_resources_read(r: ToolRegistry, id: json, uri: string, reader: ResourceReader) -> json
 pub fn registry_stats(r: ToolRegistry) -> string
 pub fn resource_register(r: ToolRegistry, uri: string, name: string, description: string, mime: string) -> bool
 pub fn resource_find(r: ToolRegistry, uri: string) -> int64
@@ -460,8 +464,9 @@ pub fn resource_count(r: ToolRegistry) -> int64
 pub fn mcp_resources_list(r: ToolRegistry, id: json) -> json
 
 // tools/mcp_transport.wang - NDJSON framing (transport-agnostic session)
-pub class McpSession { registry: ToolRegistry; executor: ToolExecutor; served: int64; notifications: int64; }
+pub class McpSession { registry: ToolRegistry; executor: ToolExecutor; reader: ResourceReader; served: int64; notifications: int64; }
 pub fn session_new(registry: ToolRegistry, executor: ToolExecutor) -> McpSession
+pub fn session_new_with_reader(registry: ToolRegistry, executor: ToolExecutor, reader: ResourceReader) -> McpSession
 pub fn session_handle(s: McpSession, line: string) -> string        // one request line -> one response line ("" for notifications)
 pub fn session_serve_all(s: McpSession, input: string) -> string     // whole NDJSON script -> NDJSON responses
 
@@ -471,7 +476,7 @@ pub fn editor_mcp_tools() -> ToolRegistry
 pub fn editor_executor(st: EditorState) -> EditorExecutor
 ```
 
-Handled methods: `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`. Error codes: -32600 invalid request, -32601 method not found, -32602 invalid params / unknown tool.
+Handled methods: `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`. Error codes: -32600 invalid request, -32601 method not found, -32602 invalid params / unknown tool.
 ## 5. Build & verify commands (no CI, local only)
 
 ```powershell

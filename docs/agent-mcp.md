@@ -19,6 +19,7 @@ JSON-RPC 2.0 信封，已实现方法：
 | `tools/list` | 按注册顺序返回 `name/title/description/inputSchema` |
 | `tools/call` | 校验工具存在后交给执行器；未知工具 -32602，不进执行器 |
 | `resources/list` | 注册的资源 uri/name/description/mimeType |
+| `resources/read` | 经 `ResourceReader` 读取实时内容；未知 uri -32602 |
 
 错误码：-32600 非法请求、-32601 方法不存在、-32602 参数/工具名错误。
 
@@ -91,7 +92,7 @@ stats -> tools=5 calls=0 rejected=0
 | 解释器 + native AOT | done | 两个测试文件均 `--native` 通过 |
 | NDJSON stdio transport（真实进程管道） | done | `mcp_transport` 3/3；`Get-Content ... | wang run src\mcp_server.wang` 四个请求四个响应 |
 | resources/list | done | 同上，2 个资源 |
-| resources/read | planned | 只做列表 |
+| resources/read（实时内容） | done | `mcp_registry` 6/6、`editor_mcp` 4/4、`mcp_transport` 4/4；编辑器 scene 资源返回实时 YAML |
 | MCP resources / prompts / sampling | planned | 本轮只做 tools |
 | 鉴权 / 沙箱授权 | planned | 由宿主与 `platform` 能力层负责 |
 
