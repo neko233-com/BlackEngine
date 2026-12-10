@@ -1,0 +1,181 @@
+// BlackEngine particle benchmark — 100k CPU particles, single frame P50/P99,
+// zero per-frame pool allocation, one draw call. Native AOT only; the interpreter
+// cannot hold 100k slots.
+//
+// Build / run:
+//   wang build-bin benchmarks\particles_bench.wang --backend native --no-plugins -o build\part-bench
+//   .\build\part-bench\blackengine.exe [--frames 30]
+
+import "../src/particles/pool.wang" as pool;
+import "../src/particles/sim.wang" as sim;
+import "../src/particles/emit.wang" as emit;
+import "../src/particles/render.wang" as render;
+import "../src/core/image.wang" as image;
+import os;
+
+@version("1")
+
+let COUNT: int64 = 100000;
+let W: int64 = 640;
+let H: int64 = 360;
+
+fn i64_to_str(v: int64) -> string {
+    var x = v;
+    if x < 0 {
+        x = 0;
+    }
+    if x == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    var parts: List<int64> = list.new();
+    while x > 0 {
+        parts.push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    var k = parts.len() - 1;
+    while k >= 0 {
+        out = out + digits.substr(parts.get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
+
+fn parse_i64(s: string) -> int64 {
+    let digits = "0123456789";
+    var v: int64 = 0;
+    var i: int64 = 0;
+    while i < s.len() {
+        let ch = s.substr(i as int32, 1);
+        let d = digits.index_of(ch);
+        if d >= 0 {
+            v = v * 10 + d;
+        }
+        i += 1;
+    }
+    return v;
+}
+
+fn f1(v: float64) -> string {
+    var whole = v as int64;
+    var frac = (v - whole as float64) * 10.0;
+    var fi = frac as int64;
+    if fi < 0 {
+        fi = 0;
+    }
+    if fi > 9 {
+        fi = 9;
+    }
+    return i64_to_str(whole) + "." + i64_to_str(fi);
+}
+
+fn f2(v: float64) -> string {
+    var whole = v as int64;
+    var frac = (v - whole as float64) * 100.0;
+    var fi = frac as int64;
+    if fi < 0 {
+        fi = 0;
+    }
+    if fi > 99 {
+        fi = 99;
+    }
+    var fs = i64_to_str(fi);
+    if fs.len() < 2 {
+        fs = "0" + fs;
+    }
+    return i64_to_str(whole) + "." + fs;
+}
+
+fn sort_asc(a: List<int64>) {
+    var i: int64 = 1;
+    let n = a.len();
+    while i < n {
+        let key = a.get(i as int32);
+        var j: int64 = i - 1;
+        while j >= 0 && a.get(j as int32) > key {
+            a.set((j + 1) as int32, a.get(j as int32));
+            j -= 1;
+        }
+        a.set((j + 1) as int32, key);
+        i += 1;
+    }
+}
+
+fn main() {
+    let args = os.args();
+    var frames: int64 = 30;
+    var k: int64 = 0;
+    while k < args.len() {
+        let a = args.get(k as int32);
+        if a == "--frames" && k + 1 < args.len() {
+            frames = parse_i64(args.get((k + 1) as int32));
+        }
+        k += 1;
+    }
+
+    let p = pool.pool_new(COUNT);
+    let e = emit.emitter_new(
+        320.0, 180.0, 0.0,
+        2000.0, 120.0, 0.8,
+        0.0, 1.0, 0.0,
+        1.5, 3.0,
+        3.0, 1.0,
+        255.0, 180.0, 80.0, 255.0,
+        80.0, 120.0, 255.0, 0.0,
+        1337,
+    );
+    let cfg = sim.sim_config_default();
+    cfg.gravity_y = -6.0;
+    cfg.drag = 0.1;
+    cfg.ground_y = 0.0;
+    cfg.bounce = 0.3;
+
+    // Fill the pool once (one-time setup, not counted in frame timing).
+    emit.emitter_burst(e, p, COUNT);
+
+    let img = image.image_new(W, H);
+    let before_px = p.px.len();
+
+    // Warmup frame.
+    image.clear(img, 16, 17, 22);
+    sim.sim_step(p, cfg, 0.016);
+    let warm_calls = render.render_draw(p, img);
+
+    var samples: List<int64> = list.new();
+    var last_calls: int64 = 0;
+    var f: int64 = 0;
+    while f < frames {
+        image.clear(img, 16, 17, 22);
+        let t0 = os.now_ms();
+        emit.emitter_update(e, p, 0.016);
+        sim.sim_step(p, cfg, 0.016);
+        last_calls = render.render_draw(p, img);
+        let t1 = os.now_ms();
+        samples.push(t1 - t0);
+        f += 1;
+    }
+
+    sort_asc(samples);
+    let n = samples.len();
+    let p50 = samples.get((n / 2) as int32);
+    let p99 = samples.get(((n * 99) / 100) as int32);
+    let after_px = p.px.len();
+    let allocations = after_px - before_px;
+
+    io.println("BlackEngine particle benchmark — native AOT");
+    io.println("particles=" + i64_to_str(COUNT) + " res=" + i64_to_str(W) + "x" + i64_to_str(H) + " frames=" + i64_to_str(frames));
+    io.println("active=" + i64_to_str(pool.pool_active(p)) + " draw_calls=" + i64_to_str(warm_calls) + " last_calls=" + i64_to_str(last_calls));
+    io.println("frame_ms P50=" + f1(p50 as float64) + " P99=" + f1(p99 as float64));
+    io.println("pool_allocations=" + i64_to_str(allocations) + " slots_per_particle=20 bytes_per_particle=160");
+
+    let bytes_per: float64 = 20.0 * 8.0;
+    let total_mb = bytes_per * COUNT as float64 / 1048576.0;
+    io.println("memory: " + i64_to_str(bytes_per as int64) + " B/particle, " + f2(total_mb) + " MB total");
+
+    if warm_calls != 1 || allocations != 0 {
+        io.println("RESULT: FAIL");
+        os.exit(1);
+    }
+    io.println("RESULT: PASS");
+}

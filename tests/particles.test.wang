@@ -1,0 +1,170 @@
+// BlackEngine particle system tests.
+// Pure interpreter check: keep particle counts and frame counts small.
+
+import "../src/particles/pool.wang" as pool;
+import "../src/particles/sim.wang" as sim;
+import "../src/particles/emit.wang" as emit;
+import "../src/particles/render.wang" as render;
+import "../src/core/image.wang" as image;
+
+@version("1")
+
+fn assert_close(a: float64, b: float64) {
+    let d = a - b;
+    assert(math.abs(d) < 1e-9);
+}
+
+fn mk_emitter(x: float64, seed: int64) -> emit.Emitter {
+    return emit.emitter_new(
+        x, 200.0, 0.0,
+        100.0, 60.0, 0.6,
+        0.0, 1.0, 0.0,
+        1.0, 2.0,
+        2.0, 6.0,
+        200.0, 120.0, 60.0, 255.0,
+        80.0, 80.0, 200.0, 0.0,
+        seed,
+    );
+}
+
+fn mk_cfg() -> sim.SimConfig {
+    let c = sim.sim_config_default();
+    c.gravity_y = -9.8;
+    c.drag = 0.2;
+    c.ground_y = 0.0;
+    c.bounce = 0.5;
+    return c;
+}
+
+@test
+fn same_seed_two_runs_are_bit_identical() {
+    let pa = pool.pool_new(500);
+    let pb = pool.pool_new(500);
+    let ea = mk_emitter(320.0, 4242);
+    let eb = mk_emitter(320.0, 4242);
+    let cfg = mk_cfg();
+
+    var frame: int64 = 0;
+    while frame < 30 {
+        emit.emitter_update(ea, pa, 0.016);
+        emit.emitter_update(eb, pb, 0.016);
+        sim.sim_step(pa, cfg, 0.016);
+        sim.sim_step(pb, cfg, 0.016);
+        frame += 1;
+    }
+
+    assert_eq(pool.pool_active(pa), pool.pool_active(pb));
+    let n = pool.pool_capacity(pa);
+    var i: int64 = 0;
+    while i < n {
+        assert_eq(pool.pool_alive(pa, i), pool.pool_alive(pb, i));
+        if pool.pool_alive(pa, i) {
+            assert_close(pa.px.get(i as int32), pb.px.get(i as int32));
+            assert_close(pa.py.get(i as int32), pb.py.get(i as int32));
+            assert_close(pa.pz.get(i as int32), pb.pz.get(i as int32));
+        }
+        i += 1;
+    }
+}
+
+@test
+fn pool_allocates_no_new_slots_over_1000_frames() {
+    let p = pool.pool_new(200);
+    let e = mk_emitter(320.0, 7);
+    let cfg = mk_cfg();
+    let px_len = p.px.len();
+    let py_len = p.py.len();
+    let vz_len = p.vz.len();
+    let ca_len = p.ca1.len();
+
+    var frame: int64 = 0;
+    while frame < 1000 {
+        emit.emitter_update(e, p, 0.016);
+        sim.sim_step(p, cfg, 0.016);
+        frame += 1;
+    }
+
+    assert_eq(p.px.len(), px_len);
+    assert_eq(p.py.len(), py_len);
+    assert_eq(p.vz.len(), vz_len);
+    assert_eq(p.ca1.len(), ca_len);
+    assert_eq(pool.pool_active(p) <= pool.pool_capacity(p), true);
+}
+
+@test
+fn overflow_recycles_slots_and_active_stays_within_capacity() {
+    let p = pool.pool_new(10);
+    let e = mk_emitter(320.0, 99);
+    emit.emitter_burst(e, p, 30);
+    assert_eq(pool.pool_active(p), 10);
+
+    // Kill every slot, then burst again: free slots are reused, no growth.
+    var i: int64 = 0;
+    while i < 10 {
+        pool.pool_kill(p, i);
+        i += 1;
+    }
+    assert_eq(pool.pool_active(p), 0);
+    emit.emitter_burst(e, p, 15);
+    assert_eq(pool.pool_active(p), 10);
+    assert_eq(p.capacity, 10);
+}
+
+@test
+fn ground_collision_clamps_height_and_reverses_velocity() {
+    let p = pool.pool_new(4);
+    let cfg = sim.sim_config_default();
+    cfg.gravity_y = 0.0;
+    cfg.ground_y = 0.0;
+    cfg.bounce = 0.5;
+    let slot = pool.pool_spawn(
+        p, 0.0, -1.0, 0.0,
+        0.0, -10.0, 0.0,
+        5.0, 5.0,
+        2.0, 2.0,
+        200.0, 200.0, 200.0, 255.0,
+        200.0, 200.0, 200.0, 255.0,
+    );
+    assert_eq(slot >= 0, true);
+    sim.sim_step(p, cfg, 0.1);
+    assert_close(p.py.get(slot as int32), 0.0);
+    assert_eq(p.vy.get(slot as int32) > 0.0, true);
+}
+
+@test
+fn dead_particles_are_recycled_and_curves_interpolate() {
+    let p = pool.pool_new(4);
+    let cfg = sim.sim_config_default();
+    cfg.gravity_y = 0.0;
+    let slot = pool.pool_spawn(
+        p, 0.0, 10.0, 0.0,
+        0.0, 0.0, 0.0,
+        1.0, 1.0,
+        2.0, 8.0,
+        100.0, 100.0, 100.0, 255.0,
+        200.0, 200.0, 200.0, 0.0,
+    );
+    // Half life: tnorm = 0.5, size lerps 2 -> 8 => 5.
+    sim.sim_step(p, cfg, 0.5);
+    assert_eq(pool.pool_alive(p, slot), true);
+    assert_close(sim.curve_size(p, slot), 5.0);
+    assert_close(sim.curve_a(p, slot), 127.5);
+
+    // Remaining life expires: recycled.
+    sim.sim_step(p, cfg, 0.5);
+    assert_eq(pool.pool_alive(p, slot), false);
+    assert_eq(pool.pool_active(p), 0);
+}
+
+@test
+fn flock_submits_to_a_single_batch() {
+    let p = pool.pool_new(2000);
+    let e = mk_emitter(320.0, 5);
+    let cfg = mk_cfg();
+    emit.emitter_burst(e, p, 2000);
+    sim.sim_step(p, cfg, 0.016);
+
+    let img = image.image_new(640, 360);
+    let calls = render.render_draw(p, img);
+    assert_eq(calls, 1);
+}
