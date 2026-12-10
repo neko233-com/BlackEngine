@@ -1,0 +1,266 @@
+// BlackEngine — CLI 入口：`be package ...` 与 `be build ...`。
+//
+// 构建逻辑全部在 `build_plan.wang`（共享实现），本文件只做参数解析与清单/落盘编排。
+// 包管理逻辑在 `package_manager.wang`；实际 git clone 在隐藏窗口的脚本层执行，
+// 本入口只写清单、锁文件与 clone 规格。
+//
+// 用法（经 tools/be.ps1 转发）：
+//   be package add <url> [--tag vX.Y.Z]
+//   be package remove <name>
+//   be package update <name> --tag vX.Y.Z
+//   be package list
+//   be package cache --clean
+//   be build --platform windows --scenes a.wang,b.wang --output dist\x [--compress] [--variants v1,v2]
+
+import fs;
+import os;
+import "package_manager.wang" as pm;
+import "package_clone.wang" as pc;
+import "../editor/build_panel.wang" as panel;
+
+@version("1")
+
+let MANIFEST: string = "Packages/manifest.json";
+let LOCK: string = "Packages/packages-lock.json";
+let PLUGINS_ROOT: string = "Assets/Plugins";
+let CACHE_ROOT: string = "Packages/.cache";
+
+fn toml_text() -> string {
+    if fs.exists("wang.toml") == false {
+        return "";
+    }
+    return fs.read_text("wang.toml");
+}
+
+fn arg_value(args: List<string>, flag: string) -> string {
+    var i: int64 = 0;
+    while i < args.len() {
+        if args.get(i as int32) == flag && i + 1 < args.len() {
+            return args.get((i + 1) as int32);
+        }
+        i += 1;
+    }
+    return "";
+}
+
+fn has_flag(args: List<string>, flag: string) -> bool {
+    var i: int64 = 0;
+    while i < args.len() {
+        if args.get(i as int32) == flag {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn positional(args: List<string>, skip: int64) -> string {
+    var seen: int64 = 0;
+    var i: int64 = 0;
+    while i < args.len() {
+        let a = args.get(i as int32);
+        if a.starts_with("--") {
+            i += 2;
+            continue;
+        }
+        if seen == skip {
+            return a;
+        }
+        seen += 1;
+        i += 1;
+    }
+    return "";
+}
+
+fn cmd_package(args: List<string>) {
+    let sub = positional(args, 0);
+
+    if sub == "list" {
+        let m = pm.load_manifest(MANIFEST);
+        let names = pm.list_packages(m);
+        var i: int64 = 0;
+        while i < names.len() {
+            let e = pm.manifest_entry(m, names.get(i as int32));
+            let url = json.as_string(json.get(e, "git"));
+            let tag = json.as_string(json.get(e, "tag"));
+            io.println("{names.get(i as int32)}  {url}  tag={tag}");
+            i += 1;
+        }
+        return;
+    }
+
+    if sub == "cache" {
+        if has_flag(args, "--clean") {
+            if fs.exists(CACHE_ROOT) {
+                fs.remove_all(CACHE_ROOT);
+            }
+            io.println("cache cleaned: {CACHE_ROOT}");
+        }
+        return;
+    }
+
+    if sub == "add" {
+        let url = positional(args, 1);
+        if url.len() == 0 {
+            io.println("package add: missing <url>");
+            os.exit(1);
+        }
+        let tag = arg_value(args, "--tag");
+        let name = pm.repo_name_from_url(url);
+
+        // 与 wang.toml 语言库同名必须报错。
+        var probe: List<string> = list.new();
+        probe.push(name);
+        let hits = pm.conflict_names(probe, toml_text());
+        var toml_hit = false;
+        var hit: string = "";
+        if hits.len() > 0 {
+            toml_hit = true;
+            hit = hits.get(0 as int32);
+        }
+        if toml_hit {
+            io.println("conflict: `{hit}` is both a wang.toml language dependency and an engine package; split the systems or rename one");
+            os.exit(1);
+        }
+
+        let m = pm.load_manifest(MANIFEST);
+        var idempotent = false;
+        let exists = json.has(m, "packages." + name);
+        if exists {
+            let existing = pm.manifest_entry(m, name);
+            let old_url = json.as_string(json.get(existing, "git"));
+            let old_tag = json.as_string(json.get(existing, "tag"));
+            if old_url == url && old_tag == tag {
+                idempotent = true;
+            } else {
+                io.println("package name conflict: `{name}` already exists in manifest; remove it first");
+                os.exit(1);
+            }
+        }
+
+        let clone_res = pc.ensure_clone(name, url, tag, CACHE_ROOT);
+        if json.as_bool(json.get(clone_res, "ok")) == false {
+            io.println("clone failed: " + json.as_string(json.get(clone_res, "error")));
+            os.exit(1);
+        }
+        let commit = json.as_string(json.get(clone_res, "commit"));
+
+        if idempotent == false {
+            let add_res = pm.add_package(m, name, url, tag);
+            if json.as_bool(json.get(add_res, "ok")) == false {
+                io.println(json.as_string(json.get(add_res, "error")));
+                os.exit(1);
+            }
+            pm.save_manifest(MANIFEST, m);
+        }
+
+        let l = pm.load_lock(LOCK);
+        pm.record_lock(l, name, url, tag, commit);
+        pm.save_lock(LOCK, l);
+
+        let reused = json.as_bool(json.get(clone_res, "reused"));
+        io.println("added {name} -> {pm.install_path(PLUGINS_ROOT, name)} (cache {pm.cache_path(CACHE_ROOT, name)}) reused={reused} commit={commit}");
+        return;
+    }
+
+    if sub == "remove" {
+        let name = positional(args, 1);
+        let m = pm.load_manifest(MANIFEST);
+        let res = pm.remove_package(m, name);
+        if json.as_bool(json.get(res, "ok")) == false {
+            io.println(json.as_string(json.get(res, "error")));
+            os.exit(1);
+        }
+        pm.save_manifest(MANIFEST, m);
+        let l = pm.load_lock(LOCK);
+        pm.remove_lock(l, name);
+        pm.save_lock(LOCK, l);
+        io.println("removed {name}");
+        return;
+    }
+
+    if sub == "update" {
+        let name = positional(args, 1);
+        let tag = arg_value(args, "--tag");
+        let m = pm.load_manifest(MANIFEST);
+        let res = pm.update_package(m, name, tag);
+        if json.as_bool(json.get(res, "ok")) == false {
+            io.println(json.as_string(json.get(res, "error")));
+            os.exit(1);
+        }
+        let e = pm.manifest_entry(m, name);
+        let url = json.as_string(json.get(e, "git"));
+        let cache_dir = pm.cache_path(CACHE_ROOT, name);
+        if fs.exists(cache_dir) {
+            fs.remove_all(cache_dir);
+        }
+        let clone_res = pc.ensure_clone(name, url, tag, CACHE_ROOT);
+        if json.as_bool(json.get(clone_res, "ok")) == false {
+            io.println("clone failed: " + json.as_string(json.get(clone_res, "error")));
+            os.exit(1);
+        }
+        pm.save_manifest(MANIFEST, m);
+        let l = pm.load_lock(LOCK);
+        pm.record_lock(l, name, url, tag, json.as_string(json.get(clone_res, "commit")));
+        pm.save_lock(LOCK, l);
+        io.println("updated {name} -> tag={tag} commit={json.as_string(json.get(clone_res, "commit"))}");
+        return;
+    }
+
+    io.println("usage: be package <add|remove|update|list|cache> ...");
+    os.exit(1);
+}
+
+fn cmd_build(args: List<string>) {
+    let platform = arg_value(args, "--platform");
+    if platform.len() == 0 {
+        io.println("build: missing --platform");
+        os.exit(1);
+    }
+    let scenes = arg_value(args, "--scenes");
+    let output = arg_value(args, "--output");
+    let variants = arg_value(args, "--variants");
+    let compress = has_flag(args, "--compress");
+
+    let opts = json.object();
+    json.put(opts, "platform", json.from_string(platform));
+    json.put(opts, "scenes", json.from_string(scenes));
+    json.put(opts, "variants", json.from_string(variants));
+    json.put(opts, "output", json.from_string(output));
+    json.put(opts, "compress", json.from_bool(compress));
+
+    let result = panel.build(opts);
+    io.println("platform={json.as_string(json.get(result, "platform"))}");
+    io.println("artifact={json.as_string(json.get(result, "artifact"))}");
+    io.println("sha256={json.as_string(json.get(result, "sha256"))}");
+    io.println("bytes={json.as_string(json.get(result, "bytes"))}");
+    io.println("note={json.as_string(json.get(result, "note"))}");
+    if json.as_bool(json.get(result, "planned")) {
+        io.println("status=planned (no artifact produced)");
+    }
+}
+
+fn main() {
+    let args = os.args();
+    if args.len() == 0 {
+        io.println("usage: be package ... | be build ...");
+        return;
+    }
+    let head = args.get(0 as int32);
+    var rest: List<string> = list.new();
+    var i: int64 = 1;
+    while i < args.len() {
+        rest.push(args.get(i as int32));
+        i += 1;
+    }
+    if head == "package" {
+        cmd_package(rest);
+        return;
+    }
+    if head == "build" {
+        cmd_build(rest);
+        return;
+    }
+    io.println("unknown command `{head}`; expected package|build");
+    os.exit(1);
+}

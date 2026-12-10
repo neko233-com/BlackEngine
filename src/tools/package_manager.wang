@@ -1,0 +1,290 @@
+// BlackEngine — PackageManager 纯逻辑层（引擎资源 / 插件，运行期 + 编辑器扩展）。
+//
+// 分工（硬口径，不允许两套依赖系统并存）：
+//   - wang.toml [dependencies] 管语言库（编译期 Wang 库）。
+//   - Packages/manifest.json    管引擎资源 / 插件（运行期 + 编辑器扩展）。
+//   - 两边同名依赖 MUST 报错（集合交集非空即失败）。
+//
+// 本模块只做清单 / 锁文件 / 冲突判定 / 路径与 clone 规格，不直接派生子进程。
+// 实际 `git clone --depth 1 --branch <tag>` 在隐藏控制台窗口的脚本层执行，
+// 安装到 `Assets/Plugins/<name>`，缓存复用 `Packages/.cache/<name>`。
+// 禁止 submodule：不写 `.gitmodules`，不调 `git submodule add`。
+
+import fs;
+
+@version("1")
+
+// ---- result envelope ---------------------------------------------------------
+
+fn result(ok: bool, error: string) -> json {
+    let r = json.object();
+    json.put(r, "ok", json.from_bool(ok));
+    json.put(r, "error", json.from_string(error));
+    return r;
+}
+
+// ---- manifest ---------------------------------------------------------------
+
+/// 空清单：`{ "packages": { ... } }`。
+pub fn default_manifest() -> json {
+    let m = json.object();
+    json.put(m, "packages", json.object());
+    return m;
+}
+
+/// 读清单；文件缺失时返回空清单，不报错。
+pub fn load_manifest(path: string) -> json {
+    if fs.exists(path) == false {
+        return default_manifest();
+    }
+    let text = fs.read_text(path);
+    if text.len() == 0 {
+        return default_manifest();
+    }
+    return json.parse(text);
+}
+
+/// 写清单（pretty JSON）。
+pub fn save_manifest(path: string, m: json) -> void {
+    fs.write_text(path, json.pretty(m));
+}
+
+fn pkg_path(name: string) -> string {
+    return "packages." + name;
+}
+
+/// 安装一个引擎包。重名直接报错，不静默覆盖。
+/// `tag` 为空串表示跟默认分支（锁文件里记 commit）。
+pub fn add_package(m: json, name: string, url: string, tag: string) -> json {
+    if json.has(m, pkg_path(name)) {
+        return result(false, "package name conflict: `{name}` already exists in manifest; remove it first");
+    }
+    if url.len() == 0 {
+        return result(false, "add requires a git url");
+    }
+    let entry = json.object();
+    json.put(entry, "git", json.from_string(url));
+    json.put(entry, "tag", json.from_string(tag));
+    json.set(m, pkg_path(name), entry);
+    return result(true, "");
+}
+
+/// 移除一个包；不存在则报错。
+pub fn remove_package(m: json, name: string) -> json {
+    if json.has(m, pkg_path(name)) == false {
+        return result(false, "package `{name}` not found in manifest");
+    }
+    json.remove(m, pkg_path(name));
+    return result(true, "");
+}
+
+/// 更新已有包的 tag；不存在则报错。
+pub fn update_package(m: json, name: string, tag: string) -> json {
+    if json.has(m, pkg_path(name)) == false {
+        return result(false, "package `{name}` not found in manifest");
+    }
+    let old = json.get(m, pkg_path(name));
+    let entry = json.object();
+    json.put(entry, "git", json.from_string(json.as_string(json.get(old, "git"))));
+    json.put(entry, "tag", json.from_string(tag));
+    json.set(m, pkg_path(name), entry);
+    return result(true, "");
+}
+
+/// 清单里的包名（按 keys 顺序）。
+pub fn list_packages(m: json) -> List<string> {
+    let pkgs = json.get(m, "packages");
+    let keys = json.keys(pkgs);
+    var out: List<string> = list.new();
+    var i: int64 = 0;
+    while i < keys.len() {
+        out.push(keys.get(i as int32));
+        i += 1;
+    }
+    return out;
+}
+
+/// 取清单条目（不存在返回 null）。
+pub fn manifest_entry(m: json, name: string) -> json {
+    return json.get(m, pkg_path(name));
+}
+
+// ---- lock file ---------------------------------------------------------------
+
+/// 空锁文件。
+pub fn default_lock() -> json {
+    let l = json.object();
+    json.put(l, "packages", json.object());
+    return l;
+}
+
+pub fn load_lock(path: string) -> json {
+    if fs.exists(path) == false {
+        return default_lock();
+    }
+    let text = fs.read_text(path);
+    if text.len() == 0 {
+        return default_lock();
+    }
+    return json.parse(text);
+}
+
+pub fn save_lock(path: string, l: json) -> void {
+    fs.write_text(path, json.pretty(l));
+}
+
+fn lock_path(name: string) -> string {
+    return "packages." + name;
+}
+
+/// 记录一条锁条目：`commit` 为短/全 hash；无 tag 跟默认分支时由 clone 后回写。
+pub fn record_lock(l: json, name: string, url: string, tag: string, commit: string) -> void {
+    let entry = json.object();
+    json.put(entry, "git", json.from_string(url));
+    json.put(entry, "tag", json.from_string(tag));
+    json.put(entry, "commit", json.from_string(commit));
+    json.set(l, lock_path(name), entry);
+}
+
+/// 锁里记录的 commit；未记录返回空串。
+pub fn lock_commit(l: json, name: string) -> string {
+    if json.has(l, lock_path(name)) == false {
+        return "";
+    }
+    let e = json.get(l, lock_path(name));
+    return json.as_string(json.get(e, "commit"));
+}
+
+/// 移除一条锁条目（remove 包时同步清锁）。
+pub fn remove_lock(l: json, name: string) -> void {
+    if json.has(l, lock_path(name)) {
+        json.remove(l, lock_path(name));
+    }
+}
+
+// ---- 跨系统冲突（manifest vs wang.toml） ------------------------------------
+
+/// 解析 wang.toml 文本，返回 `[dependencies]` 段下的依赖名。
+/// 只认 `name = "..."` 与 `name = { ... }` 两种写法；注释 `#` 跳过。
+pub fn toml_dependency_names(text: string) -> List<string> {
+    var out: List<string> = list.new();
+    let lines = text.split("\n");
+    var in_deps = false;
+    var i: int64 = 0;
+    while i < lines.len() {
+        let raw = lines.get(i as int32).trim();
+        if raw.len() == 0 || raw.starts_with("#") {
+            i += 1;
+            continue;
+        }
+        if raw.starts_with("[") {
+            in_deps = raw == "[dependencies]";
+            i += 1;
+            continue;
+        }
+        if in_deps == false {
+            i += 1;
+            continue;
+        }
+        let eq = raw.index_of("=");
+        if eq <= 0 {
+            i += 1;
+            continue;
+        }
+        let name = raw.substr(0, eq).trim();
+        if name.len() > 0 {
+            out.push(name);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+/// 交集：引擎包名与 wang.toml 语言库依赖同名的名单。
+pub fn conflict_names(pkg_names: List<string>, toml_text: string) -> List<string> {
+    let toml_names = toml_dependency_names(toml_text);
+    var conflicts: List<string> = list.new();
+    var i: int64 = 0;
+    while i < pkg_names.len() {
+        let name = pkg_names.get(i as int32);
+        var j: int64 = 0;
+        while j < toml_names.len() {
+            if toml_names.get(j as int32) == name {
+                conflicts.push(name);
+                break;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return conflicts;
+}
+
+/// 校验引擎包名与 wang.toml 语言库依赖是否同名。
+/// 返回 `{ ok, conflicts: List<string>, error }`；交集非空即 `ok=false`。
+pub fn cross_conflicts(pkg_names: List<string>, toml_text: string) -> json {
+    let conflicts = conflict_names(pkg_names, toml_text);
+    let r = result(conflicts.len() == 0, "");
+    var arr = json.array();
+    var k: int64 = 0;
+    while k < conflicts.len() {
+        json.push(arr, json.from_string(conflicts.get(k as int32)));
+        k += 1;
+    }
+    json.put(r, "conflicts", arr);
+    if conflicts.len() > 0 {
+        let first = conflicts.get(0 as int32);
+        json.put(r, "error", json.from_string("name `{first}` is declared both as a wang.toml language dependency and an engine package; split the two systems or rename one"));
+    }
+    return r;
+}
+
+// ---- 路径与 clone 规格 -------------------------------------------------------
+
+fn join_rel(a: string, b: string) -> string {
+    if a.ends_with("/") {
+        return a + b;
+    }
+    return a + "/" + b;
+}
+
+/// 由 git url 推导仓库名：去 `.git` 后缀、去尾斜杠、取最后一段。
+/// `https://github.com/x/y.git` -> `y`；`git@github.com:x/z.git` -> `z`。
+pub fn repo_name_from_url(url: string) -> string {
+    var u = url.trim();
+    if u.ends_with(".git") {
+        u = u.replace(".git", "");
+    }
+    while u.ends_with("/") {
+        u = u.substr(0, u.len() - 1);
+    }
+    let parts = u.split("/");
+    var last = parts.get(parts.len() - 1 as int32).trim();
+    return last;
+}
+
+/// 安装目录：`Assets/Plugins/<name>`（相对路径，不做 cwd 规范化）。
+pub fn install_path(plugins_root: string, name: string) -> string {
+    return join_rel(plugins_root, name);
+}
+
+/// 缓存目录：`Packages/.cache/<name>`，同名 repo 复用。
+pub fn cache_path(cache_root: string, name: string) -> string {
+    return join_rel(cache_root, name);
+}
+
+/// 生成交给脚本层执行的 clone 规格（隐藏窗口）。
+/// `branch` 为 tag；无 tag 时记 `"default"`，clone 后回写默认分支 HEAD commit。
+pub fn clone_spec(url: string, tag: string) -> json {
+    let name = repo_name_from_url(url);
+    let spec = json.object();
+    json.put(spec, "name", json.from_string(name));
+    json.put(spec, "url", json.from_string(url));
+    json.put(spec, "tag", json.from_string(tag));
+    var branch = tag;
+    if branch.len() == 0 {
+        branch = "default";
+    }
+    json.put(spec, "branch", json.from_string(branch));
+    return spec;
+}

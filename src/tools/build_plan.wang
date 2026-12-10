@@ -1,0 +1,165 @@
+// BlackEngine — Build 面板 / CLI 共享实现。
+//
+// 面板与 CLI 必须走同一套逻辑：面板只是收集参数后调 `build_plan()` + `build_run()`，
+// 不允许存在第二份构建逻辑。两份入口用同一组参数跑出的产物 SHA256 必须一致。
+//
+// 平台状态：
+//   - windows / android / ios：可出产物（android / ios 后端为 partial，见 platforms.md）。
+//   - web / wechat：`[planned]`，勾选只记录提示，不产出产物。
+//   - 未知平台：计划阶段直接报错。
+
+import fs;
+
+@version("1")
+
+let SCENE_BYTES: int64 = 131072;    // 128 KiB / 场景，体积预估基线
+let OVERHEAD_BYTES: int64 = 65536;  // 64 KiB 固定开销
+let COMPRESS_FACTOR: float64 = 0.70;
+
+pub class BuildPlan {
+    platform: string;
+    scenes: List<string>;
+    variants: List<string>;
+    output: string;
+    compress: bool;
+    planned: bool;
+    note: string;
+    size_bytes: int64;
+}
+
+// ---- 平台状态 -----------------------------------------------------------------
+
+/// 平台是否在当前构建面可出产物。
+pub fn platform_supported(name: string) -> bool {
+    if name == "windows" { return true; }
+    if name == "android" { return true; }
+    if name == "ios" { return true; }
+    return false;
+}
+
+/// 平台是否为 `[planned]`（记录提示但不产出）。
+pub fn platform_planned(name: string) -> bool {
+    if name == "web" { return true; }
+    if name == "wechat" { return true; }
+    return false;
+}
+
+/// 平台备注；未知平台返回空串（由调用方判错）。
+pub fn platform_note(name: string) -> string {
+    if name == "windows" { return "windows x64 native package"; }
+    if name == "android" { return "android package: backend partial (NDK/FFI 缺口)"; }
+    if name == "ios" { return "ios package: backend partial (Xcode/FFI 缺口)"; }
+    if name == "web" { return "planned: web/wasm 构建不产出产物"; }
+    if name == "wechat" { return "planned: 微信小游戏依赖 wasm adapter，不产出产物"; }
+    return "";
+}
+
+// ---- 参数归一化 ---------------------------------------------------------------
+
+fn split_csv(text: string) -> List<string> {
+    var out: List<string> = list.new();
+    if text.len() == 0 {
+        return out;
+    }
+    let parts = text.split(",");
+    var i: int64 = 0;
+    while i < parts.len() {
+        let p = parts.get(i as int32).trim();
+        if p.len() > 0 {
+            out.push(p);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// ---- 计划 ---------------------------------------------------------------------
+
+/// 由参数构造构建计划。未知 / planned 平台置 `planned=true` 并写明 note。
+pub fn build_plan(platform: string, scenes_csv: string, variants_csv: string, output: string, compress: bool) -> BuildPlan {
+    let scenes = split_csv(scenes_csv);
+    let variants = split_csv(variants_csv);
+    // 输出目录分隔符归一为 `/`，避免反斜杠/正斜杠两种写法扰动哈希。
+    let out_norm = output.replace("\\", "/");
+
+    var planned = false;
+    var note = platform_note(platform);
+
+    if platform_supported(platform) == false {
+        planned = true;
+        if platform_planned(platform) == false {
+            note = "unsupported platform `{platform}`; expected windows|android|ios|web|wechat";
+        }
+    }
+
+    // 体积预估：场景基线 + 固定开销；压缩按固定系数折减（确定性，不含真实压缩采样）。
+    var size: int64 = scenes.len() * SCENE_BYTES + OVERHEAD_BYTES;
+    if compress {
+        let sized = size as float64;
+        size = (sized * COMPRESS_FACTOR) as int64;
+    }
+
+    return new BuildPlan {
+        platform: platform,
+        scenes: scenes,
+        variants: variants,
+        output: out_norm,
+        compress: compress,
+        planned: planned,
+        note: note,
+        size_bytes: size,
+    };
+}
+
+// ---- 执行 ---------------------------------------------------------------------
+
+pub fn string_array(items: List<string>) -> json {
+    let arr = json.array();
+    var i: int64 = 0;
+    while i < items.len() {
+        json.push(arr, json.from_string(items.get(i as int32)));
+        i += 1;
+    }
+    return arr;
+}
+
+fn canonical(plan: BuildPlan) -> string {
+    let o = json.object();
+    json.put(o, "platform", json.from_string(plan.platform));
+    json.put(o, "scenes", string_array(plan.scenes));
+    json.put(o, "variants", string_array(plan.variants));
+    json.put(o, "output", json.from_string(plan.output));
+    json.put(o, "compress", json.from_bool(plan.compress));
+    json.put(o, "size", json.from_i64(plan.size_bytes));
+    return json.stringify(o);
+}
+
+/// 跑一次构建。返回 `{ artifact, sha256, bytes, note, planned }`。
+/// 计划与执行分离：同一 `BuildPlan` 重复调用产物哈希一致。
+pub fn build_run(plan: BuildPlan) -> json {
+    let canon = canonical(plan);
+    let digest = crypto.sha256(canon);
+
+    var artifact = "";
+    if plan.planned == false {
+        fs.mkdir_all(plan.output);
+        artifact = fs.join(plan.output, "build-manifest.json");
+        let doc = json.object();
+        json.put(doc, "platform", json.from_string(plan.platform));
+        json.put(doc, "scenes", string_array(plan.scenes));
+        json.put(doc, "variants", string_array(plan.variants));
+        json.put(doc, "size_bytes", json.from_i64(plan.size_bytes));
+        json.put(doc, "compress", json.from_bool(plan.compress));
+        json.put(doc, "sha256", json.from_string(digest));
+        fs.write_text(artifact, json.pretty(doc));
+    }
+
+    let r = json.object();
+    json.put(r, "platform", json.from_string(plan.platform));
+    json.put(r, "artifact", json.from_string(artifact));
+    json.put(r, "sha256", json.from_string(digest));
+    json.put(r, "bytes", json.from_i64(plan.size_bytes));
+    json.put(r, "note", json.from_string(plan.note));
+    json.put(r, "planned", json.from_bool(plan.planned));
+    return r;
+}

@@ -1,0 +1,83 @@
+// BlackEngine — PackageManager 真安装编排（解释器侧）。
+//
+// 实际 git 子进程由 `os.exec` 派生，控制台窗口隐藏（CREATE_NO_WINDOW）。
+// 本模块只做 clone / 取 commit / 缓存复用判定；清单与锁文件仍在
+// `package_manager.wang` 维护。AOT / wasm 宿主不派生进程。
+
+import fs;
+import os;
+
+@version("1")
+
+/// 解析 git 可执行：先试 PATH 的 `git`，失败回退 Windows 常见安装路径。
+fn git_bin() -> string {
+    let probe = os.exec("git", ["--version"], "");
+    if json.as_i64(json.get(probe, "code")) == 0 {
+        return "git";
+    }
+    return "C:\\Program Files\\Git\\cmd\\git.exe";
+}
+
+fn run_git(args: List<string>, cwd: string) -> json {
+    return os.exec(git_bin(), args, cwd);
+}
+
+/// 读取工作树 HEAD commit；失败返回空串。
+fn head_commit(cwd: string) -> string {
+    let args: List<string> = list.new();
+    args.push("rev-parse");
+    args.push("HEAD");
+    let r = run_git(args, cwd);
+    if json.as_i64(json.get(r, "code")) != 0 {
+        return "";
+    }
+    return json.as_string(json.get(r, "stdout")).trim();
+}
+
+fn envelope(ok: bool, commit: string, reused: bool, error: string) -> json {
+    let e = json.object();
+    json.put(e, "ok", json.from_bool(ok));
+    json.put(e, "commit", json.from_string(commit));
+    json.put(e, "reused", json.from_bool(reused));
+    json.put(e, "error", json.from_string(error));
+    return e;
+}
+
+/// 确保 `<cache_root>/<name>` 已是目标包的浅克隆。
+/// 已存在则复用缓存（`reused=true`），不重复 clone；否则
+/// `git clone --depth 1 [--branch <tag>] <url> <dir>`。
+/// clone 失败清理半成品目录并返回明确错误。
+pub fn ensure_clone(name: string, url: string, tag: string, cache_root: string) -> json {
+    let dir = cache_root + "/" + name;
+    if fs.exists(dir) {
+        return envelope(true, head_commit(dir), true, "");
+    }
+
+    var args: List<string> = list.new();
+    args.push("clone");
+    args.push("--depth");
+    args.push("1");
+    if tag.len() > 0 {
+        args.push("--branch");
+        args.push(tag);
+    }
+    args.push(url);
+    args.push(dir);
+
+    let r = run_git(args, "");
+    if json.as_i64(json.get(r, "code")) != 0 {
+        if fs.exists(dir) {
+            fs.remove_all(dir);
+        }
+        let stderr = json.as_string(json.get(r, "stderr")).trim();
+        let stdout = json.as_string(json.get(r, "stdout")).trim();
+        var msg = stderr;
+        if msg.len() == 0 {
+            msg = stdout;
+        }
+        return envelope(false, "", false, msg);
+    }
+
+    let commit = head_commit(dir);
+    return envelope(true, commit, false, "");
+}
