@@ -123,8 +123,9 @@ graphics: backend "metal" not available in this build
    - 深度引用 + draw：整条命令缓冲被丢弃（连 clear 都没有），即使 depthTest/Write 关闭；
    - 去掉 depth-stencil state 也无效。
    C 参考证明该 render pass 配置合法，所以问题在 Wang FFI 侧剩余结构体或调用序列。
-   下一步：带 draw 的 C 参考，或逐字段对比深度 image/view 与 pipeline 其余结构体。
-   Validation layer 本机可加载，但没有 debug callback，settings 也未能输出日志。
+   **结构体对比已穷尽（2026-12-11）**：att/sub/rpb/fbci/img/iv/dss 与 C 参考逐字节一致。
+   因此不是字段偏移或取值问题，而是调用序列/句柄层面。下一步需要带 draw 的 C 参考
+   （完整 pipeline + 深度附件 + 三角形），或者拿到可用的 validation layer 输出。
    深度支持不写成已实现。
 4. 无 Vulkan 环境时必须报 `graphics: Vulkan loader not found (vulkan-1.dll). Install current GPU drivers.`，不崩、不静默退回 soft。
 5. SPIR-V 入模前校验：魔数 `03022307`、长度、sha256 三重比对；截断 / 损坏显式拒绝。已登记指纹：`unlit.spv` 1164 B / `0ba28ead…47823d0`，`pbr_lit.spv` 1316 B / `9d29b199…ab69ba`。
