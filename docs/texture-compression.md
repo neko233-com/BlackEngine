@@ -35,7 +35,14 @@
 - 32×32 渐变往返 MAE 断言 < 8.0。
 - 非 4 倍数尺寸（5×3）边缘钳制，尺寸保持，MAE 断言 < 20.0。
 
-## 5. AssetManager 接线
+## 5. 软件光栅采样
+
+- `core/texture.wang`: `Texture { w, h, data }`（BC1 字节）+ 最近邻采样、repeat 环绕。
+- `scene.Material.texture`: 材质携带纹理；`mat_solid` 为 `texture_none()`，`mat_textured(color, tex)` 显式挂纹理。
+- `render/raster.wang`: 新增 `draw_triangle_textured`；u/v 从 `Mesh.uvs` 取、按 1/w 透视校正插值，片元阶段采样纹理替代 albedo，再乘光照亮度。原 `draw_triangle` / `draw_triangle_shadow` 签名不变（内部委托空纹理）。
+- 未做：mipmap、双线性、各向异性、GPU 采样器；每像素解码所在 BC1 块，正确优先。
+
+## 6. AssetManager 接线
 
 - `TextureStore` = `AssetManager` + 纹理表。
 - 同一路径两次加载：1 个纹理条目、refs=2、disk_reads=1（路径缓存）。
@@ -52,7 +59,8 @@
 | 解释器 + native AOT | done | 两个文件均 `--native` 通过 |
 | BC1 透明/alpha 编码 | partial | 解码支持索引 3 透明；编码器只出不透明模式 |
 | BC7 / ASTC / ETC2 编码器 | planned | — |
-| GPU 采样与 mipmap | planned | 渲染器仍无纹理采样通道 |
+| 软件光栅采样（UV 插值 + repeat） | done | `texture_sample` 3/3、`render_texture` 2/2，解释器 + native；`build/shots/texture-demo.png` 57788 B，PNG 签名有效 |
+| mipmap / 双线性 / GPU 采样器 | planned | 当前最近邻、每像素解码块 |
 
 ## 7. 边界
 

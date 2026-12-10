@@ -113,7 +113,7 @@ pub fn mat4_dir(m: Mat4, p: Vec3) -> Vec3
 ```wang
 pub class Transform { position: Vec3; rotation: Vec3; scale: Vec3; }
 pub class Mesh { positions: List<float64>; normals: List<float64>; uvs: List<float64>; indices: List<int64>; }
-pub class Material { albedo: int64; emissive: int64; roughness: float64; alpha: int64; }
+pub class Material { albedo: int64; emissive: int64; roughness: float64; alpha: int64; texture: Texture; }  // Texture from core/texture.wang
 pub class Light { dir: Vec3; color: int64; intensity: float64; casts_shadow: bool; }
 pub class Camera { position: Vec3; target: Vec3; up: Vec3; fov_deg: float64; near: float64; far: float64; }
 pub class Entity { id: int64; name: string; transform: Transform; mesh: Mesh; material: Material; visible: bool; }
@@ -391,6 +391,18 @@ pub fn tex_disk_reads(st: TextureStore) -> int64
 pub fn tex_decode(st: TextureStore, i: int64) -> Image
 pub fn tex_release(st: TextureStore, i: int64)
 pub fn tex_swap(st: TextureStore, i: int64, img: Image) -> int64     // keeps path/handle/refcount
+```
+
+// core/texture.wang - sampled BC1 texture
+```wang
+pub class Texture { w: int64; h: int64; data: List<int64>; }
+pub fn texture_none() -> Texture
+pub fn texture_from_bc1(w: int64, h: int64, data: List<int64>) -> Texture
+pub fn texture_is_empty(t: Texture) -> bool
+pub fn texture_sample(t: Texture, u: float64, v: float64) -> int64   // nearest, repeat wrap, packed RGB
+
+// render/raster.wang - textured entry added (draw_triangle_shadow unchanged)
+pub fn draw_triangle_textured(img: Image, a: Vertex, b: Vertex, c: Vertex, flat: int64, stats: RasterStats, depth: List<float64>, size: int64, light_vp: Mat4, shadow_on: bool, ambient: float64, tex: Texture) -> void
 ```
 
 ## 5. Build & verify commands (no CI, local only)
