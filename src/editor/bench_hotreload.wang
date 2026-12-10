@@ -1,0 +1,148 @@
+// BlackEngine — editor lane: dev-path hot-reload in-process contract benchmark.
+//
+// NOTE: Wang has no script-level reload / load-library builtin (verified
+// against the builtin registry), so this runner cannot install a new module
+// by itself. It measures the ENGINE contract layer in one foreground process:
+//   * 50 rounds of capture -> classify -> diff -> bitwise verify / accept
+//   * per-round latency, P50/P99/min/max, accept / reject counts
+//   * allocation-object proxy at rounds 10/20/30/40/50 (plus gc.collect() reclaim)
+//
+// The end-to-end real swap (recompile source -> .wanglib -> Vm::load) is driven
+// by the host CLI watcher (`wang run -w`); its P50/P99 and host RSS are sampled
+// separately, see docs/hot-reload.md. Release Cranelift native has no hot swap.
+//
+// Run:
+//   wang run src/editor/bench_hotreload.wang
+//   wang check src/editor/bench_hotreload.wang
+
+import "hot_reload.wang" as hr;
+import stopwatch;
+
+@version("1")
+
+fn int_text(v: int64) -> string {
+    var x = v;
+    if x < 0 {
+        x = 0;
+    }
+    if x == 0 {
+        return "0";
+    }
+    var parts: List<int64> = list.new();
+    while x > 0 {
+        parts.push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    var k = parts.len() - 1;
+    while k >= 0 {
+        out = out + "0123456789".substr(parts.get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
+
+fn sort_asc(v: List<int64>) -> List<int64> {
+    var n = v.len();
+    var i: int64 = 1;
+    while i < n {
+        let key = v.get(i as int32);
+        var j: int64 = i - 1;
+        while j >= 0 && v.get(j as int32) > key {
+            v.set((j + 1) as int32, v.get(j as int32));
+            j -= 1;
+        }
+        v.set((j + 1) as int32, key);
+        i += 1;
+    }
+    return v;
+}
+
+fn schema_base() -> List<hr.FieldSchema> {
+    var out: List<hr.FieldSchema> = list.new();
+    out.push(new hr.FieldSchema { name: "px", ty: "float64" });
+    out.push(new hr.FieldSchema { name: "score", ty: "int" });
+    out.push(new hr.FieldSchema { name: "entity_count", ty: "int" });
+    return out;
+}
+
+// Round r cycles through the three compatible shapes so the contract path
+// exercises body / add-field / drop-field branches, not an empty loop.
+fn schema_for(round: int64) -> List<hr.FieldSchema> {
+    let variant = round % 3;
+    if variant == 0 {
+        return schema_base();
+    }
+    if variant == 1 {
+        var out = schema_base();
+        out.push(new hr.FieldSchema { name: "lives", ty: "int" });
+        return out;
+    }
+    var dropped: List<hr.FieldSchema> = list.new();
+    dropped.push(new hr.FieldSchema { name: "score", ty: "int" });
+    dropped.push(new hr.FieldSchema { name: "entity_count", ty: "int" });
+    return dropped;
+}
+
+fn main() {
+    var rounds: int64 = 50;
+    var inner: int64 = 500;
+
+    let cfg = hr.hot_config_new(200, "build/bench.wang");
+    let pre0 = hr.hot_snapshot_new(-1.2, 0.5, 0.3, 10, 4);
+    let st = hr.hot_state_new(cfg, pre0, "v1");
+
+    var lats: List<int64> = list.new();
+    var snapshots: int64 = 0;
+    var proxies: List<string> = list.new();
+
+    io.println("== editor hot-reload in-process benchmark ==");
+    io.println("rounds=" + int_text(rounds) + " inner=" + int_text(inner));
+
+    var r: int64 = 1;
+    while r <= rounds {
+        let old = schema_base();
+        let nw = schema_for(r);
+        let sw = stopwatch.start_new();
+        var k: int64 = 0;
+        while k < inner {
+            let pre = hr.hot_snapshot_new(-1.2, 0.5, 0.3, 10, 4);
+            let after = hr.hot_snapshot_new(-1.2, 0.5, 0.3, 10, 4);
+            let c = hr.classify(old, nw);
+            let reasons = hr.schema_diff(old, nw);
+            let ok = hr.hot_verify(st, after, 0);
+            snapshots += 2;
+            k += 1;
+        }
+        sw.stop();
+        lats.push(sw.elapsed_ms());
+
+        if r % 10 == 0 {
+            let reclaimed = gc.collect();
+            proxies.push("r" + int_text(r) + " snapshots=" + int_text(snapshots)
+                + " reclaimed=" + int_text(reclaimed));
+        }
+        r += 1;
+    }
+
+    var sorted = sort_asc(lats);
+    let n = sorted.len();
+    let p50 = sorted.get(((n - 1) / 2) as int32);
+    let p99 = sorted.get(((n - 1) * 99 / 100) as int32);
+    let mn = sorted.get(0);
+    let mx = sorted.get((n - 1) as int32);
+
+    io.println("summary: rounds=" + int_text(n)
+        + " accept=" + int_text(st.reload_count)
+        + " reject=" + int_text(st.reject_count)
+        + " p50_ms=" + int_text(p50)
+        + " p99_ms=" + int_text(p99)
+        + " min_ms=" + int_text(mn)
+        + " max_ms=" + int_text(mx));
+    io.println("alloc-proxy:");
+    var q: int64 = 0;
+    while q < proxies.len() {
+        io.println("  " + proxies.get(q as int32));
+        q += 1;
+    }
+}

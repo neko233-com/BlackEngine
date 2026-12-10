@@ -23,6 +23,9 @@ import "../ui/batch.wang" as batch;
 import "../ui/event.wang" as event;
 import "../ui/text.wang" as text;
 import "scene_io.wang" as io;
+import "layout.wang" as layout;
+import "history.wang" as history;
+import "play_state.wang" as playback;
 import stopwatch;
 
 @version("1")
@@ -44,6 +47,10 @@ pub class EditorState {
     batch: batch.BatchBuilder;
     frame_w: int64;
     frame_h: int64;
+    layout: layout.PanelLayout;
+    history: history.History;
+    playback: playback.Playback;
+    gizmo_mode: string;
 }
 
 pub class EditorStats {
@@ -84,9 +91,8 @@ fn col_grid() -> int64 { return image.pack_rgb(70, 76, 88); }
 // ---------------------------------------------------------------------------
 
 pub fn viewport_rect(st: EditorState) -> bmath.Rect {
-    let vw = st.frame_w - HIER_W - INSP_W;
-    let vh = st.frame_h - TOOLBAR_H - CONSOLE_H;
-    return new bmath.Rect { x: HIER_W as float64, y: TOOLBAR_H as float64, w: vw as float64, h: vh as float64 };
+    let p = layout.layout_panel(st.layout, "Scene");
+    return new bmath.Rect { x: p.x, y: p.y, w: p.w, h: p.h };
 }
 
 fn toolbar_rect(st: EditorState) -> bmath.Rect {
@@ -94,17 +100,23 @@ fn toolbar_rect(st: EditorState) -> bmath.Rect {
 }
 
 fn hier_rect(st: EditorState) -> bmath.Rect {
-    let v = viewport_rect(st);
-    return new bmath.Rect { x: 0.0, y: TOOLBAR_H as float64, w: HIER_W as float64, h: v.h };
+    let p = layout.layout_panel(st.layout, "Hierarchy");
+    return new bmath.Rect { x: p.x, y: p.y, w: p.w, h: p.h };
 }
 
 fn insp_rect(st: EditorState) -> bmath.Rect {
-    let v = viewport_rect(st);
-    return new bmath.Rect { x: (st.frame_w - INSP_W) as float64, y: TOOLBAR_H as float64, w: INSP_W as float64, h: v.h };
+    let p = layout.layout_panel(st.layout, "Inspector");
+    return new bmath.Rect { x: p.x, y: p.y, w: p.w, h: p.h };
+}
+
+fn project_rect(st: EditorState) -> bmath.Rect {
+    let p = layout.layout_panel(st.layout, "Project");
+    return new bmath.Rect { x: p.x, y: p.y, w: p.w, h: p.h };
 }
 
 fn console_rect(st: EditorState) -> bmath.Rect {
-    return new bmath.Rect { x: 0.0, y: (st.frame_h - CONSOLE_H) as float64, w: st.frame_w as float64, h: CONSOLE_H as float64 };
+    let p = layout.layout_panel(st.layout, "Console");
+    return new bmath.Rect { x: p.x, y: p.y, w: p.w, h: p.h };
 }
 
 // ---------------------------------------------------------------------------
@@ -159,6 +171,10 @@ pub fn editor_new(w: int64, h: int64) -> EditorState {
         batch: batch.batch_new(),
         frame_w: w,
         frame_h: h,
+        layout: layout.layout_new(w, h),
+        history: history.history_new(32),
+        playback: playback.playback_new(),
+        gizmo_mode: "translate",
     };
 }
 
@@ -190,6 +206,7 @@ pub fn selected_index(st: EditorState) -> int64 {
 pub fn editor_select(st: EditorState, id: int64) {
     let idx = io.doc_find(st.doc, id);
     if idx >= 0 {
+        history.history_push(st.history, history.history_selection_entry(st.selected));
         st.selected = id;
         mark_dirty(st);
         let e = st.doc.sc.entities.get(idx as int32);
@@ -209,6 +226,7 @@ pub fn editor_move(st: EditorState, dx: float64, dy: float64, dz: float64) {
         return;
     }
     let e = st.doc.sc.entities.get(idx as int32);
+    history.history_push(st.history, history.history_entry(e.id, st.selected, e.transform));
     var nx = e.transform.position.x + dx;
     var ny = e.transform.position.y + dy;
     var nz = e.transform.position.z + dz;
@@ -276,11 +294,24 @@ pub fn editor_set_color(st: EditorState, r: int64, g: int64, b: int64) {
 
 pub fn editor_toggle_play(st: EditorState) {
     if st.mode == "play" {
+        // exiting Play: restore the captured baseline bitwise, report diffs
+        let diffs = playback.playback_diff(st.doc, st.playback);
+        playback.playback_restore(st.doc, st.playback);
         st.mode = "edit";
-        editor_log(st, "mode -> edit");
+        if diffs.len() > 0 {
+            editor_log(st, "exit Play: rolled back " + int_text(diffs.len()) + " change(s)");
+            var j: int64 = 0;
+            while j < diffs.len() {
+                editor_log(st, "  " + diffs.get(j as int32));
+                j += 1;
+            }
+        } else {
+            editor_log(st, "mode -> edit");
+        }
     } else {
+        st.playback = playback.playback_capture(st.doc);
         st.mode = "play";
-        editor_log(st, "mode -> play");
+        editor_log(st, "mode -> play (baseline captured)");
     }
     mark_dirty(st);
 }
@@ -302,6 +333,93 @@ pub fn editor_toggle_snap(st: EditorState) {
     } else {
         editor_log(st, "snap off");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Undo / Redo
+// ---------------------------------------------------------------------------
+
+fn apply_entry(st: EditorState, e: history.HistoryEntry) {
+    if e.id >= 0 {
+        let idx = io.doc_find(st.doc, e.id);
+        if idx >= 0 {
+            let ent = st.doc.sc.entities.get(idx as int32);
+            ent.transform.position = bmath.v3(e.px, e.py, e.pz);
+            ent.transform.rotation = bmath.v3(e.rx, e.ry, e.rz);
+            ent.transform.scale = bmath.v3(e.sx, e.sy, e.sz);
+        }
+    }
+    st.selected = e.selected;
+}
+
+pub fn editor_undo(st: EditorState) -> bool {
+    let e = history.history_undo(st.history);
+    if !e.has {
+        editor_log(st, "undo: empty stack");
+        return false;
+    }
+    apply_entry(st, e);
+    mark_dirty(st);
+    editor_log(st, "undo");
+    return true;
+}
+
+pub fn editor_redo(st: EditorState) -> bool {
+    let e = history.history_redo(st.history);
+    if !e.has {
+        editor_log(st, "redo: empty stack");
+        return false;
+    }
+    apply_entry(st, e);
+    mark_dirty(st);
+    editor_log(st, "redo");
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Gizmo mode (Translate / Rotate / Scale)
+// ---------------------------------------------------------------------------
+
+pub fn editor_gizmo_mode(st: EditorState) -> string {
+    return st.gizmo_mode;
+}
+
+pub fn editor_set_gizmo_mode(st: EditorState, mode: string) {
+    if mode == "translate" || mode == "rotate" || mode == "scale" {
+        st.gizmo_mode = mode;
+        mark_dirty(st);
+        editor_log(st, "gizmo -> " + mode);
+    }
+}
+
+// Apply a gizmo drag delta. Translate snaps to the 0.5 grid; Rotate adds euler
+// deltas (radians); Scale multiplies component-wise.
+pub fn editor_drag_gizmo(st: EditorState, dx: float64, dy: float64, dz: float64) {
+    let idx = selected_index(st);
+    if idx < 0 {
+        editor_log(st, "gizmo: nothing selected");
+        return;
+    }
+    let e = st.doc.sc.entities.get(idx as int32);
+
+    if st.gizmo_mode == "translate" {
+        editor_move(st, dx, dy, dz);
+        return;
+    }
+
+    history.history_push(st.history, history.history_entry(e.id, st.selected, e.transform));
+    if st.gizmo_mode == "rotate" {
+        e.transform.rotation = bmath.v3(
+            e.transform.rotation.x + dx,
+            e.transform.rotation.y + dy,
+            e.transform.rotation.z + dz);
+    } else {
+        e.transform.scale = bmath.v3(
+            e.transform.scale.x * (1.0 + dx),
+            e.transform.scale.y * (1.0 + dy),
+            e.transform.scale.z * (1.0 + dz));
+    }
+    mark_dirty(st);
 }
 
 pub fn editor_save(st: EditorState, path: string) -> int64 {
@@ -416,6 +534,23 @@ pub fn editor_key(st: EditorState, key: string) -> string {
     } else if key == "g" {
         editor_toggle_snap(st);
         return "toggle snap";
+    } else if key == "w" {
+        editor_set_gizmo_mode(st, "translate");
+        return "gizmo translate";
+    } else if key == "e" {
+        editor_set_gizmo_mode(st, "rotate");
+        return "gizmo rotate";
+    } else if key == "r" {
+        editor_set_gizmo_mode(st, "scale");
+        return "gizmo scale";
+    } else if key == "z" {
+        let ok = editor_undo(st);
+        if ok { return "undo"; }
+        return "undo empty";
+    } else if key == "y" {
+        let ok = editor_redo(st);
+        if ok { return "redo"; }
+        return "redo empty";
     } else if key == "tab" {
         // cycle panel focus: viewport -> hierarchy -> inspector -> console
         if st.active_panel == "viewport" {
@@ -565,6 +700,12 @@ fn feed_console(st: EditorState, b: batch.BatchBuilder) {
     batch.batch_quad(b, cr.x, cr.y, cr.w, 18.0, col_header(), -1);
 }
 
+fn feed_project(st: EditorState, b: batch.BatchBuilder) {
+    let pr = project_rect(st);
+    batch.batch_quad(b, pr.x, pr.y, pr.w, pr.h, col_panel(), -1);
+    batch.batch_quad(b, pr.x, pr.y, pr.w, 18.0, col_header(), -1);
+}
+
 fn draw_toolbar_labels(st: EditorState, img: image.Image) {
     let labels: [string] = ["Play", "Step", "Save", "Load", "Snap"];
     var x: int64 = 8;
@@ -615,13 +756,13 @@ fn draw_inspector_labels(st: EditorState, img: image.Image) {
     let e = st.doc.sc.entities.get(idx as int32);
     let t = e.transform;
     var y = ir.y + 30.0;
-    text_row(img, (ir.x + 40.0) as int64, y as int64, col_text(), "rgb");
+    text_row(img, (ir.x + 40.0) as int64, y as int64, col_text(), "Albedo");
     y = y + 18.0;
-    text_row(img, (ir.x + 8.0) as int64, y as int64, col_text(), "Pos: " + fmt_vec(t.position));
+    text_row(img, (ir.x + 8.0) as int64, y as int64, col_text(), "Position: " + fmt_vec(t.position));
     y = y + 16.0;
-    text_row(img, (ir.x + 8.0) as int64, y as int64, col_text(), "Rot: " + fmt_vec(t.rotation));
+    text_row(img, (ir.x + 8.0) as int64, y as int64, col_text(), "Rotation: " + fmt_vec(t.rotation));
     y = y + 16.0;
-    text_row(img, (ir.x + 8.0) as int64, y as int64, col_text(), "Scl: " + fmt_vec(t.scale));
+    text_row(img, (ir.x + 8.0) as int64, y as int64, col_text(), "Scale: " + fmt_vec(t.scale));
     y = y + 16.0;
     var vis = "false";
     if e.visible {
@@ -646,6 +787,20 @@ fn draw_console_labels(st: EditorState, img: image.Image) {
     }
 }
 
+fn draw_project_labels(st: EditorState, img: image.Image) {
+    let pr = project_rect(st);
+    text_row(img, (pr.x + 6.0) as int64, (pr.y + 5.0) as int64, col_text(), "Project");
+    var row_y = pr.y + 24.0;
+    var i: int64 = 0;
+    let n = st.doc.sc.entities.len();
+    while i < n {
+        let e = st.doc.sc.entities.get(i as int32);
+        text_row(img, (pr.x + 10.0) as int64, row_y as int64, col_dim(), e.name);
+        row_y = row_y + 12.0;
+        i += 1;
+    }
+}
+
 // Returns (draw_calls, rebuilt) for the panel pass.
 fn draw_panels(st: EditorState, img: image.Image) -> [int64] {
     var calls: int64 = 0;
@@ -655,6 +810,7 @@ fn draw_panels(st: EditorState, img: image.Image) -> [int64] {
         feed_toolbar(st, st.batch);
         feed_hierarchy(st, st.batch);
         feed_inspector(st, st.batch);
+        feed_project(st, st.batch);
         feed_console(st, st.batch);
         calls = batch.batch_flush(st.batch, img);
         st.panel_dirty = false;
@@ -665,6 +821,7 @@ fn draw_panels(st: EditorState, img: image.Image) -> [int64] {
     draw_toolbar_labels(st, img);
     draw_hierarchy_labels(st, img);
     draw_inspector_labels(st, img);
+    draw_project_labels(st, img);
     draw_console_labels(st, img);
     return [calls, rebuilt];
 }

@@ -1,0 +1,136 @@
+// Editor lane: dev-path hot-reload state contract tests. Tiny on purpose.
+
+import "../src/editor/hot_reload.wang" as hr;
+
+@version("1")
+
+fn schema(a: List<string>, t: List<string>) -> List<hr.FieldSchema> {
+    var out: List<hr.FieldSchema> = list.new();
+    var i: int64 = 0;
+    let n = a.len();
+    while i < n {
+        out.push(new hr.FieldSchema { name: a.get(i as int32), ty: t.get(i as int32) });
+        i += 1;
+    }
+    return out;
+}
+
+fn reasons_contain(reasons: List<string>, needle: string) -> bool {
+    var i: int64 = 0;
+    let n = reasons.len();
+    while i < n {
+        if reasons.get(i as int32) == needle {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+@test
+fn snapshot_equal_when_all_fields_match() {
+    let a = hr.hot_snapshot_new(1.5, 2.5, -3.5, 10, 4);
+    let b = hr.hot_snapshot_new(1.5, 2.5, -3.5, 10, 4);
+    assert(hr.hot_state_eq(a, b));
+}
+
+@test
+fn snapshot_differs_on_any_field() {
+    let base = hr.hot_snapshot_new(1.5, 2.5, -3.5, 10, 4);
+    assert(!hr.hot_state_eq(base, hr.hot_snapshot_new(9.5, 2.5, -3.5, 10, 4)));
+    assert(!hr.hot_state_eq(base, hr.hot_snapshot_new(1.5, 9.5, -3.5, 10, 4)));
+    assert(!hr.hot_state_eq(base, hr.hot_snapshot_new(1.5, 2.5, 9.5, 10, 4)));
+    assert(!hr.hot_state_eq(base, hr.hot_snapshot_new(1.5, 2.5, -3.5, 11, 4)));
+    assert(!hr.hot_state_eq(base, hr.hot_snapshot_new(1.5, 2.5, -3.5, 10, 5)));
+}
+
+@test
+fn verify_accept_increments_reload_count() {
+    let cfg = hr.hot_config_new(200, "build/scene.wang");
+    let snap = hr.hot_snapshot_new(-1.2, 0.5, 0.3, 10, 4);
+    let st = hr.hot_state_new(cfg, snap, "v1");
+    let after = hr.hot_snapshot_new(-1.2, 0.5, 0.3, 10, 4);
+    let ok = hr.hot_verify(st, after, 3);
+    assert(ok);
+    assert_eq(st.reload_count, 1);
+    assert_eq(st.reject_count, 0);
+    assert_eq(st.last_status, "ok");
+}
+
+@test
+fn verify_reject_keeps_old_snapshot() {
+    let cfg = hr.hot_config_new(200, "build/scene.wang");
+    let snap = hr.hot_snapshot_new(-1.2, 0.5, 0.3, 10, 4);
+    let st = hr.hot_state_new(cfg, snap, "v1");
+    let after = hr.hot_snapshot_new(0.0, 0.5, 0.3, 11, 5);
+    let ok = hr.hot_verify(st, after, 3);
+    assert(!ok);
+    assert_eq(st.reject_count, 1);
+    assert_eq(st.reload_count, 0);
+    assert_eq(st.last_status, "rejected");
+    // old snapshot and old version are retained
+    assert_eq(st.snap.score, 10);
+    assert_eq(st.snap.entity_count, 4);
+    assert_eq(st.active_version, "v1");
+}
+
+@test
+fn schema_diff_reports_added_field() {
+    let old = schema(["a"], ["int"]);
+    let nw = schema(["a", "b"], ["int", "f64"]);
+    let reasons = hr.schema_diff(old, nw);
+    assert(reasons_contain(reasons, "added field b (default)"));
+}
+
+@test
+fn schema_diff_reports_dropped_field() {
+    let old = schema(["a", "b"], ["int", "f64"]);
+    let nw = schema(["a"], ["int"]);
+    let reasons = hr.schema_diff(old, nw);
+    assert(reasons_contain(reasons, "dropped field b"));
+}
+
+@test
+fn schema_diff_flags_type_mismatch() {
+    let old = schema(["a"], ["int"]);
+    let nw = schema(["a"], ["string"]);
+    let reasons = hr.schema_diff(old, nw);
+    assert(reasons_contain(reasons, "type mismatch: a: expected int, found string"));
+    assert_eq(hr.classify(old, nw), "incompatible-type");
+    assert(!hr.schema_compatible(old, nw));
+}
+
+@test
+fn classify_body_add_drop_are_compatible() {
+    let body = schema(["a"], ["int"]);
+    assert_eq(hr.classify(body, body), "compatible-body");
+
+    let add = schema(["a", "b"], ["int", "f64"]);
+    assert_eq(hr.classify(body, add), "compatible-add-field");
+    assert(hr.schema_compatible(body, add));
+
+    let drop = schema(["a"], ["int"]);
+    assert_eq(hr.classify(add, drop), "compatible-drop-field");
+    assert(hr.schema_compatible(add, drop));
+}
+
+@test
+fn classify_rename_is_incompatible() {
+    let old = schema(["a"], ["int"]);
+    let nw = schema(["b"], ["int"]);
+    assert_eq(hr.classify(old, nw), "incompatible-rename");
+    assert(!hr.schema_compatible(old, nw));
+}
+
+@test
+fn reject_record_accumulates_reason_and_keeps_version() {
+    let cfg = hr.hot_config_new(200, "build/scene.wang");
+    let snap = hr.hot_snapshot_new(1.0, 2.0, 3.0, 7, 2);
+    let st = hr.hot_state_new(cfg, snap, "v1");
+    hr.hot_reject(st, "`score`: expected string, found int; old module kept serving");
+    hr.hot_reject(st, "ABI mismatch");
+    assert_eq(st.reject_count, 2);
+    assert_eq(st.active_version, "v1");
+    assert_eq(st.rejects.len(), 2);
+}
+

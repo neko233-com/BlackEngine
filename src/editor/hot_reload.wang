@@ -1,0 +1,313 @@
+// BlackEngine — editor lane: dev-path hot-reload state contract.
+//
+// Layer split (do not relitigate):
+//   * Editor / development: VM (interpreter) + `.wanglib` whole-package
+//     install/uninstall. Hot swap is this path's capability.
+//   * Release artifact: Cranelift native, no hot swap, performance first.
+//
+// The Wang layer has NO process-spawn and NO runtime load-library builtin
+// (verified against the builtin registry). The actual "recompile source to
+// `.wanglib` -> Vm::load(preserve_hot=true)" step is owned by the host / CLI
+// watcher (`wang run -w`, `wang run app.wanglib --watch`). This module owns:
+//   * the preserved-state triple (selected position x/y/z, score, entity count),
+//   * pre-swap capture and post-swap bitwise verification,
+//   * schema compatibility classification and rollback records,
+//   * the mtime poll hook over `io.watch_poll`.
+//
+// State lives in a local struct passed by reference. The Cranelift native AOT
+// backend does not keep mutable globals alive across calls, so there is no
+// hot-reload singleton.
+
+import io;
+import stopwatch;
+
+@version("1")
+
+// ---------------------------------------------------------------------------
+// config + preserved snapshot
+// ---------------------------------------------------------------------------
+
+pub class HotConfig {
+    poll_ms: int64;
+    enabled: bool;
+    watch_path: string;
+    max_rejects: int64;
+}
+
+// The state that must survive a swap bitwise.
+//   px, py, pz — selected entity position (three float64)
+//   score      — int64 score
+//   entity_count — int64 entity count
+pub class HotSnapshot {
+    px: float64;
+    py: float64;
+    pz: float64;
+    score: int64;
+    entity_count: int64;
+}
+
+pub class FieldSchema {
+    name: string;
+    ty: string;
+}
+
+pub class HotState {
+    config: HotConfig;
+    snap: HotSnapshot;
+    reload_count: int64;
+    reject_count: int64;
+    active_version: string;
+    last_status: string;
+    last_error: string;
+    latencies: List<int64>;
+    rejects: List<string>;
+}
+
+// ---------------------------------------------------------------------------
+// construction
+// ---------------------------------------------------------------------------
+
+pub fn hot_config_new(poll_ms: int64, watch_path: string) -> HotConfig {
+    return new HotConfig {
+        poll_ms: poll_ms,
+        enabled: true,
+        watch_path: watch_path,
+        max_rejects: 3,
+    };
+}
+
+pub fn hot_snapshot_new(px: float64, py: float64, pz: float64, score: int64, entity_count: int64) -> HotSnapshot {
+    return new HotSnapshot { px: px, py: py, pz: pz, score: score, entity_count: entity_count };
+}
+
+pub fn hot_state_new(config: HotConfig, snap: HotSnapshot, version: string) -> HotState {
+    var lats: List<int64> = list.new();
+    var rej: List<string> = list.new();
+    return new HotState {
+        config: config,
+        snap: snap,
+        reload_count: 0,
+        reject_count: 0,
+        active_version: version,
+        last_status: "idle",
+        last_error: "",
+        latencies: lats,
+        rejects: rej,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// snapshot capture + bitwise verification
+// ---------------------------------------------------------------------------
+
+// Capture the pre-swap snapshot into the state (host calls this before the
+// watcher installs the new package).
+pub fn hot_capture(st: HotState, px: float64, py: float64, pz: float64, score: int64, entity_count: int64) -> HotSnapshot {
+    st.snap = hot_snapshot_new(px, py, pz, score, entity_count);
+    return st.snap;
+}
+
+// Bitwise compare the preserved triple: three float64 plus two int64.
+pub fn hot_state_eq(a: HotSnapshot, b: HotSnapshot) -> bool {
+    if a.px != b.px {
+        return false;
+    }
+    if a.py != b.py {
+        return false;
+    }
+    if a.pz != b.pz {
+        return false;
+    }
+    if a.score != b.score {
+        return false;
+    }
+    if a.entity_count != b.entity_count {
+        return false;
+    }
+    return true;
+}
+
+// Verify the post-swap snapshot against the pre-swap one.
+//   * Equal -> accept: reload_count++, status ok, record latency.
+//   * Differ -> reject: reject_count++, keep the OLD snapshot and old version,
+//     record the reason; the host must keep serving the old module.
+// Returns true when the swap state matched.
+pub fn hot_verify(st: HotState, after: HotSnapshot, latency_ms: int64) -> bool {
+    if hot_state_eq(st.snap, after) {
+        st.reload_count += 1;
+        st.last_status = "ok";
+        st.last_error = "";
+        st.latencies.push(latency_ms);
+        return true;
+    }
+    st.reject_count += 1;
+    st.last_status = "rejected";
+    st.last_error = "state mismatch after swap: position/score/count diverged";
+    st.rejects.push(st.last_error);
+    // old snapshot and active_version are deliberately kept.
+    return false;
+}
+
+// Record a host-side rejected install (schema mismatch / ABI / capability).
+// The old module keeps serving; old snapshot and version are retained.
+pub fn hot_reject(st: HotState, reason: string) {
+    st.reject_count += 1;
+    st.last_status = "rejected";
+    st.last_error = reason;
+    st.rejects.push(reason);
+}
+
+// Record a successful host-side install.
+pub fn hot_accept(st: HotState, version: string, latency_ms: int64) {
+    st.reload_count += 1;
+    st.active_version = version;
+    st.last_status = "ok";
+    st.last_error = "";
+    st.latencies.push(latency_ms);
+}
+
+// ---------------------------------------------------------------------------
+// schema compatibility
+// ---------------------------------------------------------------------------
+
+fn schema_index(fields: List<FieldSchema>, name: string) -> int64 {
+    var i: int64 = 0;
+    let n = fields.len();
+    while i < n {
+        let f = fields.get(i as int32);
+        if f.name == name {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Human-readable diff reasons. Empty list means schema-compatible at the
+// field-type level.
+//   * common field, same type   -> ok
+//   * common field, other type  -> type mismatch reason
+//   * new field only            -> added field (zero / @default on migrate)
+//   * old field only            -> dropped field (dropped note on migrate)
+pub fn schema_diff(old: List<FieldSchema>, nw: List<FieldSchema>) -> List<string> {
+    var reasons: List<string> = list.new();
+    var i: int64 = 0;
+    let no = old.len();
+    while i < no {
+        let o = old.get(i as int32);
+        let j = schema_index(nw, o.name);
+        if j < 0 {
+            reasons.push("dropped field " + o.name);
+        } else {
+            let nf = nw.get(j as int32);
+            if o.ty != nf.ty {
+                reasons.push("type mismatch: " + o.name + ": expected " + o.ty + ", found " + nf.ty);
+            }
+        }
+        i += 1;
+    }
+    var k: int64 = 0;
+    let nn = nw.len();
+    while k < nn {
+        let nf = nw.get(k as int32);
+        if schema_index(old, nf.name) < 0 {
+            reasons.push("added field " + nf.name + " (default)");
+        }
+        k += 1;
+    }
+    return reasons;
+}
+
+// Change classification.
+//   * "compatible-body"        — same field set, body only changed
+//   * "compatible-add-field"   — only fields added
+//   * "compatible-drop-field"  — only fields dropped
+//   * "incompatible-type"      — a common field changed type
+//   * "incompatible-rename"    — names both added and dropped (rename), conservative reject
+pub fn classify(old: List<FieldSchema>, nw: List<FieldSchema>) -> string {
+    var added: int64 = 0;
+    var dropped: int64 = 0;
+    var i: int64 = 0;
+    let no = old.len();
+    while i < no {
+        let o = old.get(i as int32);
+        let j = schema_index(nw, o.name);
+        if j < 0 {
+            dropped += 1;
+        } else {
+            let nf = nw.get(j as int32);
+            if o.ty != nf.ty {
+                return "incompatible-type";
+            }
+        }
+        i += 1;
+    }
+    var k: int64 = 0;
+    let nn = nw.len();
+    while k < nn {
+        let nf = nw.get(k as int32);
+        if schema_index(old, nf.name) < 0 {
+            added += 1;
+        }
+        k += 1;
+    }
+    if added > 0 && dropped > 0 {
+        return "incompatible-rename";
+    }
+    if added > 0 {
+        return "compatible-add-field";
+    }
+    if dropped > 0 {
+        return "compatible-drop-field";
+    }
+    return "compatible-body";
+}
+
+// Compatible for swap: no type mismatch and no rename.
+pub fn schema_compatible(old: List<FieldSchema>, nw: List<FieldSchema>) -> bool {
+    let c = classify(old, nw);
+    return c == "compatible-body" || c == "compatible-add-field" || c == "compatible-drop-field";
+}
+
+// ---------------------------------------------------------------------------
+// mtime poll hook
+// ---------------------------------------------------------------------------
+
+// One poll against the configured watch path. Wraps `io.watch_poll`; the
+// caller keeps the previous snapshot json and passes it in. Returns the poll
+// result json `{changed: bool, current: <stat>}`.
+pub fn hot_poll(st: HotState, prev: json) -> json {
+    return io.watch_poll(st.config.watch_path, prev);
+}
+
+// One-line status summary for the Console.
+pub fn hot_status_text(st: HotState) -> string {
+    return "reload=" + int_text(st.reload_count) + " reject=" + int_text(st.reject_count)
+        + " version=" + st.active_version + " status=" + st.last_status;
+}
+
+// ---------------------------------------------------------------------------
+// small int helper (local, no import cycle)
+// ---------------------------------------------------------------------------
+
+fn int_text(v: int64) -> string {
+    var x = v;
+    if x < 0 {
+        x = 0;
+    }
+    if x == 0 {
+        return "0";
+    }
+    var parts: List<int64> = list.new();
+    while x > 0 {
+        parts.push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    var k = parts.len() - 1;
+    while k >= 0 {
+        out = out + "0123456789".substr(parts.get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}

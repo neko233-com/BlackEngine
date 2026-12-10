@@ -9,8 +9,13 @@
 - `src/editor/scene_io.wang` — `Scene` + `Camera` 行式序列化：保存 / 加载 / 按 id 查找；save→load→再 save 字节一致。
 - `src/editor/editor.wang` — 编辑器外壳：工具栏 / Hierarchy / Inspector / Scene 视口 / Console 五区布局，点选、键盘移动、删除、新建 cube、模式与吸附开关，脏标记合批。
 - `src/editor/run_editor.wang` — 无头运行器：脚本化输入序列，落关键帧 PNG，打印耗时、draw call、往返校验结果。
+- `src/editor/hot_reload.wang` — 开发期热更状态契约：保留三元组快照 / 逐位校验 / schema 兼容分类 / 回滚记录 / mtime 轮询钩子。
+- `src/editor/run_hotreload.wang` — 热更契约无头运行器：accept / reject 场景与 schema 分类表。
+- `src/editor/bench_hotreload.wang` — 热更性能基准运行器：单进程 50 轮契约层耗时与分配代理采样。
 - `tests/editor_io.test.wang` — 5 个序列化往返用例。
 - `tests/editor_layout.test.wang` — 7 个布局 / 交互状态用例。
+- `tests/editor_hot_reload.test.wang` — 10 个热更契约用例。
+- `docs/hot-reload.md` — 引擎侧热更分叉、职责边界、迁移语义与实测记录。
 
 ## 验证记录（本机实跑）
 
@@ -30,10 +35,10 @@ $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 套件原始汇总行：
 
 ```
-result: 76 passed, 0 skipped, 0 failed, 76 total
+result: 94 passed, 0 skipped, 0 failed, 94 total
 ```
 
-本车道 12 个用例（io 5 + layout 7）全部通过。
+本车道 22 个用例（io 5 + layout 7 + hot-reload 10）全部通过。
 
 ### Native AOT 构建与运行
 
@@ -194,6 +199,42 @@ json 内置包在 Cranelift native 下的可用性本机未验证；固定行式
 - Tab 循环面板焦点。
 - 视口矩形填满中间区域。
 
+## 开发期热重载（dev 路径）
+
+设计与 API 见 `docs/hot-reload.md`。要点：
+
+- **分叉**：编辑器 / 开发期走 VM + `.wanglib` 整包装载换装；发布 Cranelift native 不支持热更，性能优先。
+- **职责**：Wang 层无 spawn / 运行时装库内置入口（已核对内置表）；编译→装载由宿主 / CLI watcher（`wang run -w`）拥有，引擎 `hot_reload.wang` 只做状态快照、逐位校验、schema 兼容分类、回滚记录与轮询钩子。
+- **保留三元组**：`px/py/pz`（float64 三项都比）、`score`（int）、`entity_count`（int）。
+- **迁移**：同名同类型保留；新增字段零值 / `@default`；删除字段打 dropped 记；类型不兼容整包拒绝；改名保守拒绝。
+
+### 实测（本机 debug 构建）
+
+- 引擎契约单测 10 个通过；全量套件 `result: 94 passed, 0 skipped, 0 failed, 94 total`。
+- 单次真实换装：一次改动 → 一次 `published new program`，重建 + 发布约 **4–5 ms**；换装后三元组 `px=-1.2, py=0.5, pz=0.3, score=10, entity_count=4` 未被重置。
+- 不兼容换装（`score` int→string）拒绝文本：
+
+```
+[wang] hot-swap rejected: `score`: expected string, found int; old module kept serving
+```
+
+  拒绝后旧模块继续输出旧值，进程存活。
+
+### 批量循环复测（50 次实测，debug 构建）
+
+**端到端真实换装**（宿主 watcher，同一前台子进程，50 轮）：
+
+- 发布 **50 / 50**，拒绝 **0**，进程未崩。
+- 延迟（ms）：min 4 / P50 5 / P99 7 / max 7；分布 4×6、5×21、6×18、7×5。
+- RSS（MB）：WorkingSet r10 13.68 / r20 13.89 / r30 13.90 / r40 13.92 / r50 13.92；Private 3.34 / 3.62 / 3.62 / 3.64 / 3.64。末两点持平，未见单调增长。
+- 状态保留：末轮心跳 `score=10 entities=4`，未重置。
+
+**引擎契约层**（`bench_hotreload.wang` 单进程内）：50 轮 × 内层 500 次，accept=25000 reject=0；每轮内层块 P50 242 ms / P99 341 ms；累计快照对象 10000→50000，`gc.collect()` 回收 0（局部对象引用计数即时释放，无循环残留）。
+
+**复测踩坑**：首轮 harness 用 temp + `Move-Item`，文件改名瞬间缺失，watcher 轮询读到 `cannot open ... os error 2`，4 轮漏触发（46/50）；直写原文件后 50/50。漏触发判为 harness 文件写竞态，**非装载器缺陷**——旧模块持续服务、无拒绝、无崩溃。
+
+补充：`bench_hotreload.wang` 是性能基准运行器，不是 `*.test.wang`；契约断言仍由 `tests/editor_hot_reload.test.wang` 覆盖。
+
 ## 未做 / 受限项
 
 - **[planned] 可编辑 Inspector**：输入框、拖拽条、颜色拾取器；当前只读展示。
@@ -201,6 +242,8 @@ json 内置包在 Cranelift native 下的可用性本机未验证；固定行式
 - **[planned] 场景层级**：父子节点、嵌套缩进、世界矩阵。
 - **[planned] Play 模拟**：模式切换后驱动游戏逻辑 / 动画 / 物理步进。
 - **[planned] 资产与 Prefab**：预制体、资产库、多选与批量编辑。
+- **[planned] 编辑器内重装入口**：当前编译→装载由 CLI watcher 完成，编辑器 UI 未接"重新加载脚本"按钮；连续拒绝熔断记录已留位，宿主动作未接。
+- **[实测] 批量热更稳定性**：50 次换装不崩、RSS 不单调增长、P50/P99 已采（见上节）；样本为 debug 本机单进程，release / 多轮长跑未测。
 - **[partial] 真实窗口事件**：点选 / 键盘目前由脚本序列调用；宿主窗口 `platform_open` / 事件轮询在本车道未端到端接线（platform 车道状态为准）。
 - **[blocked] 宿主 FFI**：未使用任何 `extern` / DLL import，符合仓库硬约束。
 
