@@ -7,9 +7,8 @@
 - `[blocked] 原因`：被缺失的 Wang/OS 能力卡住，必须写出具体缺口。
 
 本机事实（2026-12-10，Windows x64）：`wang targets` 实测 android / iOS / macOS 均报
-`missing compiler (cross C compiler)`，只有 windows ready。Wang 的 `extern fn` 仅在解释器经
-`Host::call_extern` 可用；AOT 代码生成遇到 extern 显式报错，也没有通用 FFI / 动态加载原生
-DLL 的机制。
+`missing compiler (cross C compiler)`，只有 windows ready。Wang 已有原生 FFI：解释器经 `Host::call_extern`，AOT 经 `ptr.resolve` / `ptr.call`（DLL 名必须是字符串字面量）。
+本机已用它真实加载 `vulkan-1.dll`。
 
 **执行口径**：wasm 产物**只服务 web（浏览器）目标**，是实验性单帧校验路径，不可实时；
 Windows / Android / iOS / Switch / 微信等其他平台均为原生执行路径，不经 wasm。
@@ -20,7 +19,7 @@ Windows / Android / iOS / Switch / 微信等其他平台均为原生执行路径
 |---|---|---|---|---|---|
 | `soft` | Windows x64，软件光栅（纯 Wang） | 实测通过 | Wang 工具链（解释器或 Cranelift native AOT） | 无厂商运行时；帧缓冲为纯 Wang 列表，PNG 由内置编码器落盘 | 实测通过：`build-bin --backend native` 产物跑通，落 `build/shots/platform-soft.png` |
 
-| `vulkan` | Windows / Linux / Android，Vulkan（SPIR-V） | `[blocked]` 需 Wang 原生 FFI：`LoadLibrary("vulkan-1.dll")` + `vkGetInstanceProcAddr`。接口层 `src/graphics/{device,vulkan}.wang` 已落（十项契约测试通过），真实设备创建待接线 | Wang CLI（FFI 已通）+ 可选 Vulkan SDK；Android 另需 NDK | 系统 `vulkan-1.dll` / `libvulkan.so`（驱动提供） | `[blocked]` 本机：loader 存在性未验证，缺设备创建代码；缺失时报 `graphics: Vulkan loader not found (vulkan-1.dll). Install current GPU drivers.` |
+| `vulkan` | Windows / Linux / Android，Vulkan（SPIR-V） | `[partial]` FFI 真探测 + 物理设备 + 离屏 clear 回读 + **图形管线与三角形回读实测通过**（64×48，384 个非清屏像素）；描述符集 / UBO / sampler / 深度附件 / 交换链未接 | Wang CLI（FFI 已通）+ 可选 Vulkan SDK；Android 另需 NDK | 系统 `vulkan-1.dll` / `libvulkan.so`（驱动提供） | 实测通过（回读）：RTX 2080 SUPER；缺驱动时报 `graphics: Vulkan loader not found (vulkan-1.dll). Install current GPU drivers.` |
 | `metal` | iOS / iPadOS / macOS，Metal（MSL） | `[blocked]` 需 FFI + macOS 设备；MSL 源可全平台生成 | Xcode `metal`（仅 iOS 路线①预编译 `metallib`；默认运行时编译则不需要） | Metal 系统框架 | **未验证（缺 macOS 设备）**：仅 MSL 源生成 + 语法自检 |
 | `webgpu` | wasm32 浏览器 / 微信小游戏通道，WebGPU（WGSL） | `[blocked]` wasm 宿主 `has_gpu=false`，GPU 桥缺失 | wasm32 目标（实验性，仅 web）+ 宿主 GPU 桥 | 浏览器 WebGPU 设备 | 未验证：GPU 路径不通；软件帧缓冲单帧可跑（Node 冒烟） |
 | `wechat` | 微信小游戏 | `[planned]` 依赖 experimental wasm 构建 + 小游戏 adapter | wasm 工具链 + 小游戏 canvas/触摸适配层 | 微信小游戏运行环境与适配器 | `[blocked]` 本机不可实跑：adapter 与 wasm 构建均未落地 |
@@ -35,7 +34,7 @@ Windows / Android / iOS / Switch / 微信等其他平台均为原生执行路径
 |---|---|---|---|---|---|---|
 | `soft` | 实测通过 | `[blocked]` 无 GPU 设备 | `[blocked]` 无 compute 通道 | `[blocked]` 阴影为 CPU 深度通道，非 GPU RT | `[blocked]` 无头面，无原生窗口 | `[blocked]` 无输入会话，poll_events 恒空 |
 
-| `vulkan` | 未验证 | `[blocked]` 缺 FFI 设备创建 | `[blocked]` 缺 FFI 设备创建 | `[blocked]` 缺 FFI 设备创建 | `[blocked]` 缺 FFI + 窗口绑定 | `[blocked]` 缺 FFI + 输入绑定 |
+| `vulkan` | 未验证 | `[partial]` 离屏管线 + 三角形回读已通；描述符/UBO/交换链未接 | `[blocked]` 无 compute 管线 | `[blocked]` 深度附件未接 | `[blocked]` 缺窗口/交换链绑定 | `[blocked]` 缺输入事件绑定 |
 | `metal` | 未验证（缺 macOS 设备） | `[blocked]` 缺 FFI + macOS 设备 | `[blocked]` 缺 FFI + macOS 设备 | `[blocked]` 缺 FFI + macOS 设备 | `[blocked]` 缺 FFI + 窗口绑定 | `[blocked]` 缺 FFI + 输入绑定 |
 | `webgpu` | 实测通过（仅 web 目标单帧，不可实时） | `[blocked]` 缺 wasm 宿主 GPU 桥 | `[blocked]` 缺 wasm 宿主 GPU 桥 | `[blocked]` 缺 wasm 宿主 GPU 桥 | `[blocked]` 缺宿主窗口绑定 | `[blocked]` 缺宿主事件绑定 |
 | `wechat` | 未验证 | `[planned]` 依赖 adapter | `[planned]` 依赖 adapter | `[planned]` 依赖 adapter | `[planned]` 依赖 adapter | `[planned]` 依赖 adapter |
@@ -53,7 +52,7 @@ $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 ```
 
 - 检查：platform 层 7 个后端文件（`d3d12_bindings.wang` / `backend_windows.wang` 已随 D3D12 移除）+ demo 全部 `ok`（check 不展开 shell 通配符，需逐文件 check）。
-- 测试：platform 车道 `result: 10 passed, 0 skipped, 0 failed, 10 total`（d3d12 绑定契约 2 个用例随移除删除）；引擎全量 `result: 110 passed, 0 skipped, 0 failed, 110 total`。
+- 测试：platform 车道 `result: 10 passed, 0 skipped, 0 failed, 10 total`；graphics 契约 `result: 15 passed, 0 skipped, 0 failed, 15 total`（含三角形回读）；引擎全量 `result: 162 passed, 0 skipped, 0 failed, 162 total`。
 - native 产物：7 个后端逐一打印能力表或显式错误；`soft` 真渲染一帧并落 PNG
   （`build/shots/platform-soft.png`，PNG 签名 `137 80 78 71`）。
 - 打包（`scripts/pack.ps1`，0.3.0）：hub / editor / mario 三 exe + zip，hub smoke 出帧；

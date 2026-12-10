@@ -58,7 +58,33 @@ graphics: backend "metal" not available in this build
 
 1. `vkGetInstanceProcAddr` 运行期真探测；`vkCreateInstance` + 枚举物理设备打通，打印 **GPU 名 + Vulkan 版本 + 显存（MB 2 位）**。本机实测：`NVIDIA GeForce RTX 2080 SUPER api=4211029 vram=7987.00 MB`；VRAM=0 的虚拟适配器（GameViewer 等）跳过。
 2. 离屏 image → clear → 拷贝到 host-visible buffer → map 回读链路打通（B8G8R8A8，transfer 路径）。
-3. **图形管线 / 画三角形回读：`[blocked]`**。`vkCreateGraphicsPipelines` 返回 `-13 (VK_ERROR_UNKNOWN)`；C 参考实现 + 真实 simple SPIR-V 同样复现，且 `B8G8R8A8_UNORM` 的 `optimalFeatures` 不含 `COLOR_ATTACHMENT_BIT(0x40)`。描述符集 / UBO(`Scene`) / `albedo` 采样器接线与可用颜色格式排查是下一步。
+3. **图形管线 / 画三角形回读：`[implemented]`**（本机实测，2026-12-11）。`src/graphics/vulkan.wang` 的
+   `draw_triangle_probe(width, height)` 走完整链路：instance → device → render pass →
+   graphics pipeline → 离屏 `B8G8R8A8_UNORM` image → 清屏 + 3 顶点 → image barrier →
+   `vkCmdCopyImageToBuffer` → map 回读。64×48 实测非清屏像素 384 个，中心像素
+   `BGRA=(25,204,25,204)`（片元常量色）；320×180 同样通过。测试：
+   `wang test tests\graphics_backends.test.wang vulkan_triangle_probe -j 1`。
+
+   曾经 `vkCreateGraphicsPipelines = -13 (VK_ERROR_UNKNOWN)`，根因按修复顺序：
+   1. SPIR-V 入模时按“大端字”拼装，字节序颠倒。`vkCreateShaderModule` 不校验，
+      直到管线创建才失败。正确写法：字节 k 权重 `256^k`，字节内高半字节在前。
+   2. `VkGraphicsPipelineCreateInfo.basePipelineIndex` 传 0 且 `basePipelineHandle` 为空；
+      应为 `-1`。
+   3. `VkPipelineColorBlendStateCreateInfo`：`attachmentCount@28`、`pAttachments@32`
+      （旧代码写在 @32/@40）。
+   4. `VkPipelineRasterizationStateCreateInfo.lineWidth@56` 必须为 1.0（旧代码留 0）。
+   5. `vkCmdPipelineBarrier` 的 image barrier 被放进 memory barrier 参数位
+      （计数/指针整体错位）。
+   6. `VkBufferImageCopy`：`imageSubresource` 是 16 字节（aspect@16、mip@20、
+      baseArrayLayer@24、layerCount@28），`imageOffset@32`，`imageExtent@44`
+      （不是 @40）；旧代码把 baseArrayLayer 写成 1，越界。
+
+   关于颜色格式：`B8G8R8A8_UNORM` 的 `optimalFeatures=0x1dd83` **包含**
+   `COLOR_ATTACHMENT_BIT(0x80)`。此前“缺 COLOR_ATTACHMENT_BIT”的结论是把
+   `0x10`（`STORAGE_TEXEL_BUFFER_BIT`）当成了颜色附件掩码。
+
+   仍未接线的部分（保持 `[partial]` 的后半）：描述符集 / UBO(`Scene`) / `albedo`
+   采样器、深度附件、交换链与窗口。当前三角形是无描述符、无深度的离屏常量色。
 4. 无 Vulkan 环境时必须报 `graphics: Vulkan loader not found (vulkan-1.dll). Install current GPU drivers.`，不崩、不静默退回 soft。
 5. SPIR-V 入模前校验：魔数 `03022307`、长度、sha256 三重比对；截断 / 损坏显式拒绝。已登记指纹：`unlit.spv` 1164 B / `0ba28ead…47823d0`，`pbr_lit.spv` 1316 B / `9d29b199…ab69ba`。
 

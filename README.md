@@ -27,7 +27,7 @@
 | 平台 | 图形后端 | 状态 | 编译需要 | 运行需要 |
 |---|---|---|---|---|
 | Windows x64 | 软件光栅（`soft`） | **实测通过** | Wang CLI（Cranelift，无 MSVC） | 无外部运行时 |
-| Windows x64 | **Vulkan（唯一 GPU 后端）** | `[blocked]` 需 Wang 原生 FFI（`vkCreateInstance` 动态加载；AOT 拒 `extern fn`） | Wang CLI | 系统 `vulkan-1.dll` + 驱动 |
+| Windows x64 | **Vulkan（唯一 GPU 后端）** | `[partial]` 离屏管线 + 三角形回读实测通过（64×48，384 像素）；描述符/UBO/交换链未接 | Wang CLI | 系统 `vulkan-1.dll` + 驱动 |
 | Android | Vulkan | `[blocked]` 无 NDK 交叉工具链 + 无 FFI（`wang targets` 报 missing compiler） | Wang CLI + NDK | 系统 Vulkan 驱动 |
 | iOS | Metal | `[blocked]` 无 Xcode 交叉工具链 + 无 FFI；MSL 源可跨平台生成，`metallib` 必须 macOS + Xcode | `wsc` + Xcode `metal`（仅 macOS） | Metal 系统框架 |
 | Web (wasm32) | 软件帧缓冲 | 实测通过（**仅 web 目标单帧校验**；实验性、不可实时）：320×180 端到端 17.42 s，帧 hash 与 native 逐位一致 | wasm 目标（仅 web） | 浏览器 / Node |

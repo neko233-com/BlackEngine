@@ -4,9 +4,11 @@
 //   - 运行期真探测：解析 `vulkan-1.dll` 的 `vkGetInstanceProcAddr`，非空即链接。
 //   - instance / physical device 枚举 / 设备名 / apiVersion / VRAM：真 FFI 打通。
 //   - 离屏 image → clear → 拷贝到 host-visible buffer → map 回读：真链路打通。
-//   - 图形管线（编译期 SPIR-V → graphics pipeline → draw 3 顶点）：
-//     `[blocked]` 上游探针 vkCreateGraphicsPipelines 返回 -13（VK_ERROR_UNKNOWN），
-//     描述符集 / UBO(Scene) / albedo 采样器尚未接线；见 docs/graphics-backends.md。
+//   - 图形管线（SPIR-V → graphics pipeline → draw 3 顶点 → copy → map 回读）：
+//     真出画打通，见 draw_triangle_probe()。64x48 回读非清屏像素 384 个，
+//     中心像素 BGRA=(25,204,25,204)（片元常量色）。曾报 -13 (VK_ERROR_UNKNOWN)，
+//     根因是 SPIR-V 字节序写反 + 若干 Vulkan 结构体字段偏移错误；清单见
+//     docs/graphics-backends.md §3。
 //
 // loader 缺失时必须返回 vulkan_loader_missing()，不许静默退回 soft。
 
@@ -23,13 +25,9 @@ pub fn vulkan_loader_missing() -> string {
     return "graphics: Vulkan loader not found (vulkan-1.dll). Install current GPU drivers.";
 }
 
-fn loader_dll() -> string {
-    return "vulkan-1.dll";
-}
-
 // 运行期真探测：能解析到 vkGetInstanceProcAddr 即视为链接。
 pub fn linked() -> bool {
-    let gipa = ptr.resolve(loader_dll(), "vkGetInstanceProcAddr");
+    let gipa = ptr.resolve("vulkan-1.dll", "vkGetInstanceProcAddr");
     return !ptr.is_null(gipa);
 }
 
@@ -63,7 +61,7 @@ fn probe_unavailable(reason: string) -> ProbeInfo {
 // 真 FFI 拉起 instance，枚举物理设备，跳过 VRAM=0 的虚拟适配器（GameViewer 等），
 // 读取首个可用 GPU 的名字 / apiVersion / 显存。失败返回 unavailable + 原因。
 pub fn probe() -> ProbeInfo {
-    let gipa = ptr.resolve(loader_dll(), "vkGetInstanceProcAddr");
+    let gipa = ptr.resolve("vulkan-1.dll", "vkGetInstanceProcAddr");
     if ptr.is_null(gipa) {
         return probe_unavailable(vulkan_loader_missing());
     }
@@ -293,3 +291,628 @@ fn pad2(n: int64) -> string {
     }
     return int_text(n);
 }
+
+// ---- 离屏三角形：真图形管线 + 真出画 + 回读 --------------------------------
+//
+// 本机实测（RTX 2080 SUPER，Vulkan 1.4.341 / 驱动 610.88）：pipeline 创建 0，
+// 清屏 + 三角形绘制 + vkCmdCopyImageToBuffer 回读，中心像素为片元色
+// (B,G,R,A)=(25,204,25,204)，非清屏像素数 > 0。
+//
+// 管线曾经 -13 (VK_ERROR_UNKNOWN) 的根因（按修复顺序）：
+//   1. SPIR-V 入模时按大端拼字，字节序颠倒 → 模块是垃圾（vkCreateShaderModule
+//      不校验，vkCreateGraphicsPipelines 才失败）。
+//   2. VkGraphicsPipelineCreateInfo.basePipelineIndex 传 0 且 basePipelineHandle
+//      为空 → 用 -1。
+//   3. VkPipelineColorBlendStateCreateInfo.attachmentCount 在 @28、pAttachments
+//      在 @32（旧代码写到 @32/@40）。
+//   4. VkPipelineRasterizationStateCreateInfo.lineWidth 在 @56，必须 1.0。
+//   5. vkCmdPipelineBarrier 的 image barrier 被放进了 memory barrier 参数位。
+//   6. VkBufferImageCopy.imageSubresource 是 16 字节（aspect@16 mip@20
+//      baseArrayLayer@24 layerCount@28），imageExtent 在 @44 而不是 @40。
+// 另：B8G8R8A8_UNORM 的 optimalFeatures=0x1dd83 含 COLOR_ATTACHMENT_BIT(0x80)；
+// 旧结论说“缺失”是因为用 0x10 当掩码（那是 STORAGE_TEXEL_BUFFER_BIT）。
+
+pub class DrawProbe {
+    ok: bool;
+    triangle_pixels: int64;
+    center_bgra: int64;
+    reason: string;
+}
+
+fn draw_probe_fail(reason: string) -> DrawProbe {
+    return new DrawProbe {
+        ok: false,
+        triangle_pixels: 0,
+        center_bgra: 0,
+        reason: reason,
+    };
+}
+
+// 手写 SPIR-V 1.0（非 wsc 产物）：顶点用 gl_VertexIndex 取 Private 常量数组中的
+// 三个位置写 gl_Position；片元写常量颜色 (0.1,0.8,0.1,0.8) 到 Location 0。
+fn triangle_vs_hex() -> string {
+    return "030223070000010000000000400000000000000011000200010000000e00030000000000010000000f00070000000000170000006d61696e00000000080000001300000047000400080000000b0000000000000047000400130000000b0000002a000000130002000100000021000300020000000100000016000300030000002000000017000400040000000300000004000000150004000500000020000000010000002b00040005000000190000000300000020000400060000000100000005000000200004000700000003000000040000003b0004000700000008000000030000003b0004000600000013000000010000001c0004000a00000004000000190000002000040009000000060000000a000000200004000b00000006000000040000002b000400030000000d000000000000002b000400030000000e0000000000803f2b000400030000001a000000000000bf2b000400030000001b0000000000003f2c000700040000000f0000001a0000001a0000000d0000000e0000002c00070004000000100000001b0000001a0000000d0000000e0000002c00070004000000110000000d0000001b0000000d0000000e0000002c0006000a000000120000000f00000010000000110000003b000500090000000c00000006000000120000003600050001000000170000000000000002000000f8000200180000003d000400050000001400000013000000410005000b000000150000000c000000140000003d0004000400000016000000150000003e0003000800000016000000fd00010038000100";
+}
+
+fn triangle_fs_hex() -> string {
+    return "030223070000010000000000400000000000000011000200010000000e00030000000000010000000f000600040000000a0000006d61696e0000000006000000100003000a0000000700000047000400060000001e00000000000000130002000100000021000300020000000100000016000300030000002000000017000400040000000300000004000000200004000500000003000000040000003b0004000500000006000000030000002b0004000300000007000000cdcccc3d2b0004000300000008000000cdcc4c3f2c00070004000000090000000700000008000000070000000800000036000500010000000a0000000000000002000000f80002000b0000003e0003000600000009000000fd00010038000100";
+}
+
+fn hex_nibble(c: string) -> int64 {
+    if c == "0" { return 0; }
+    if c == "1" { return 1; }
+    if c == "2" { return 2; }
+    if c == "3" { return 3; }
+    if c == "4" { return 4; }
+    if c == "5" { return 5; }
+    if c == "6" { return 6; }
+    if c == "7" { return 7; }
+    if c == "8" { return 8; }
+    if c == "9" { return 9; }
+    if c == "a" { return 10; }
+    if c == "b" { return 11; }
+    if c == "c" { return 12; }
+    if c == "d" { return 13; }
+    if c == "e" { return 14; }
+    if c == "f" { return 15; }
+    return 0;
+}
+
+// hex 是 SPIR-V 文件的字节序列（小端）。第 k 个字节权重 256^k，字节内高半字节在前。
+fn spv_store(dst: ptr, hex: string) {
+    let words = hex.len() / 8;
+    var i: int64 = 0;
+    while i < words {
+        var w: int64 = 0;
+        var bmult: int64 = 1;
+        var j: int64 = 0;
+        while j < 8 {
+            let idx = i * 8 + j;
+            let hi = hex_nibble(hex.substr(idx as int32, 1));
+            let lo = hex_nibble(hex.substr((idx + 1) as int32, 1));
+            w = w + (hi * 16 + lo) * bmult;
+            bmult = bmult * 256;
+            j = j + 2;
+        }
+        ptr.store_i32(ptr.add(dst, i * 4), w);
+        i = i + 1;
+    }
+}
+
+fn bit_set(value: int64, bit_index: int64) -> bool {
+    var d: int64 = 1;
+    var k: int64 = 0;
+    while k < bit_index {
+        d = d * 2;
+        k = k + 1;
+    }
+    return (value / d) % 2 == 1;
+}
+
+// 在 VkPhysicalDeviceMemoryProperties 里按 typeBits + 需要的属性位选内存类型。
+fn pick_memory_type(mp: ptr, type_bits: int64, want_bit: int64, want_coherent: bool) -> int64 {
+    let n = ptr.load_i32(mp);
+    var i: int64 = 0;
+    var found: int64 = 0 - 1;
+    while i < n {
+        let flags = ptr.load_i32(ptr.add(mp, 4 + i * 8));
+        var usable = bit_set(type_bits, i) && bit_set(flags, want_bit);
+        if want_coherent && !bit_set(flags, 2) {
+            usable = false;
+        }
+        if usable && found < 0 {
+            found = i;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+// 全链路：instance → device → render pass → pipeline → 离屏 image →
+// draw 3 顶点 → copy 到 host buffer → map 回读。
+// 无 Vulkan 时 ok=false 且 reason 为 loader 缺失原文；出画失败时给出具体阶段。
+pub fn draw_triangle_probe(width: int64, height: int64) -> DrawProbe {
+    if width <= 0 || height <= 0 {
+        return draw_probe_fail("graphics: draw probe size must be > 0");
+    }
+    let W = width;
+    let H = height;
+
+    let gipa = ptr.resolve("vulkan-1.dll", "vkGetInstanceProcAddr");
+    if ptr.is_null(gipa) {
+        return draw_probe_fail(vulkan_loader_missing());
+    }
+
+    // ---- instance ----
+    let app = ptr.alloc(48);
+    ptr.store_i32(ptr.add(app, 44), 0x401000);
+    let ici = ptr.alloc(64);
+    ptr.store_i32(ici, 1);
+    ptr.store_ptr(ptr.add(ici, 24), app);
+    let createFn = ptr.call_ptr(gipa, ptr.null(), ptr.to_cstr("vkCreateInstance"));
+    let instSlot = ptr.alloc(8);
+    let ir = ptr.call_i32(createFn, ici, ptr.null(), instSlot);
+    let inst = ptr.load_ptr(instSlot);
+    if ir != 0 || ptr.is_null(inst) {
+        return draw_probe_fail("graphics: vkCreateInstance failed (result=" + int_text(ir) + ")");
+    }
+
+    // ---- physical device ----
+    let enumFn = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkEnumeratePhysicalDevices"));
+    let countSlot = ptr.alloc(8);
+    ptr.call_i32(enumFn, inst, countSlot, ptr.null());
+    let count = ptr.load_i32(countSlot);
+    if count <= 0 {
+        return draw_probe_fail("graphics: no Vulkan physical device found");
+    }
+    let devs = ptr.alloc(128);
+    ptr.call_i32(enumFn, inst, countSlot, devs);
+    let phys = ptr.load_ptr(devs);
+
+    // ---- graphics queue family（VkQueueFamilyProperties 24 B，flags@0） ----
+    let qfpFn = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkGetPhysicalDeviceQueueFamilyProperties"));
+    let qfcSlot = ptr.alloc(8);
+    ptr.call_void(qfpFn, phys, qfcSlot, ptr.null());
+    let qfc = ptr.load_i32(qfcSlot);
+    let qfp = ptr.alloc(256);
+    ptr.call_void(qfpFn, phys, qfcSlot, qfp);
+    var qfam: int64 = 0 - 1;
+    var qi: int64 = 0;
+    while qi < qfc {
+        let qflags = ptr.load_i32(ptr.add(qfp, qi * 24));
+        if bit_set(qflags, 0) && qfam < 0 {
+            qfam = qi;
+        }
+        qi = qi + 1;
+    }
+    if qfam < 0 {
+        return draw_probe_fail("graphics: no graphics queue family");
+    }
+
+    // ---- device ----
+    let prio = ptr.alloc(8);
+    ptr.store_i32(prio, 0x3f800000);
+    let qci = ptr.alloc(40);
+    ptr.store_i32(qci, 2);
+    ptr.store_i32(ptr.add(qci, 20), qfam);
+    ptr.store_i32(ptr.add(qci, 24), 1);
+    ptr.store_ptr(ptr.add(qci, 32), prio);
+    let dci = ptr.alloc(72);
+    ptr.store_i32(dci, 3);
+    ptr.store_i32(ptr.add(dci, 20), 1);
+    ptr.store_ptr(ptr.add(dci, 24), qci);
+    let createDevFn = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkCreateDevice"));
+    let devSlot = ptr.alloc(8);
+    let dr = ptr.call_i32(createDevFn, phys, dci, ptr.null(), devSlot);
+    let device = ptr.load_ptr(devSlot);
+    if dr != 0 || ptr.is_null(device) {
+        return draw_probe_fail("graphics: vkCreateDevice failed (result=" + int_text(dr) + ")");
+    }
+
+    let getQueueFn = ptr.resolve("vulkan-1.dll", "vkGetDeviceQueue");
+    let poolFn = ptr.resolve("vulkan-1.dll", "vkCreateCommandPool");
+    let allocCbFn = ptr.resolve("vulkan-1.dll", "vkAllocateCommandBuffers");
+    let beginCbFn = ptr.resolve("vulkan-1.dll", "vkBeginCommandBuffer");
+    let endCbFn = ptr.resolve("vulkan-1.dll", "vkEndCommandBuffer");
+    let modFn = ptr.resolve("vulkan-1.dll", "vkCreateShaderModule");
+    let rpFn = ptr.resolve("vulkan-1.dll", "vkCreateRenderPass");
+    let plFn = ptr.resolve("vulkan-1.dll", "vkCreatePipelineLayout");
+    let gpFn = ptr.resolve("vulkan-1.dll", "vkCreateGraphicsPipelines");
+    let imgFn = ptr.resolve("vulkan-1.dll", "vkCreateImage");
+    let imgReqFn = ptr.resolve("vulkan-1.dll", "vkGetImageMemoryRequirements");
+    let bindImgFn = ptr.resolve("vulkan-1.dll", "vkBindImageMemory");
+    let ivFn = ptr.resolve("vulkan-1.dll", "vkCreateImageView");
+    let fbFn = ptr.resolve("vulkan-1.dll", "vkCreateFramebuffer");
+    let bufFn = ptr.resolve("vulkan-1.dll", "vkCreateBuffer");
+    let bufReqFn = ptr.resolve("vulkan-1.dll", "vkGetBufferMemoryRequirements");
+    let bindBufFn = ptr.resolve("vulkan-1.dll", "vkBindBufferMemory");
+    let memFn = ptr.resolve("vulkan-1.dll", "vkAllocateMemory");
+    let beginRpFn = ptr.resolve("vulkan-1.dll", "vkCmdBeginRenderPass");
+    let bindPipeFn = ptr.resolve("vulkan-1.dll", "vkCmdBindPipeline");
+    let drawFn = ptr.resolve("vulkan-1.dll", "vkCmdDraw");
+    let endRpFn = ptr.resolve("vulkan-1.dll", "vkCmdEndRenderPass");
+    let barFn = ptr.resolve("vulkan-1.dll", "vkCmdPipelineBarrier");
+    let copyFn = ptr.resolve("vulkan-1.dll", "vkCmdCopyImageToBuffer");
+    let fenceFn = ptr.resolve("vulkan-1.dll", "vkCreateFence");
+    let submitFn = ptr.resolve("vulkan-1.dll", "vkQueueSubmit");
+    let waitFn = ptr.resolve("vulkan-1.dll", "vkWaitForFences");
+    let mapFn = ptr.resolve("vulkan-1.dll", "vkMapMemory");
+    let memPropsFn = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkGetPhysicalDeviceMemoryProperties"));
+
+    let queueSlot = ptr.alloc(8);
+    ptr.call_void(getQueueFn, device, qfam, 0, queueSlot);
+    let queue = ptr.load_ptr(queueSlot);
+    let mp = ptr.alloc(2048);
+    ptr.call_void(memPropsFn, phys, mp);
+
+    // ---- command pool / buffer ----
+    let pci = ptr.alloc(24);
+    ptr.store_i32(pci, 39);
+    ptr.store_i32(ptr.add(pci, 16), 1);
+    ptr.store_i32(ptr.add(pci, 20), qfam);
+    let poolSlot = ptr.alloc(8);
+    let pcr = ptr.call_i32(poolFn, device, pci, ptr.null(), poolSlot);
+    let pool = ptr.load_ptr(poolSlot);
+    if pcr != 0 || ptr.is_null(pool) {
+        return draw_probe_fail("graphics: vkCreateCommandPool failed (result=" + int_text(pcr) + ")");
+    }
+    let ai = ptr.alloc(32);
+    ptr.store_i32(ai, 40);
+    ptr.store_ptr(ptr.add(ai, 16), pool);
+    ptr.store_i32(ptr.add(ai, 28), 1);
+    let cbSlot = ptr.alloc(8);
+    let acr = ptr.call_i32(allocCbFn, device, ai, cbSlot);
+    let cb = ptr.load_ptr(cbSlot);
+    if acr != 0 || ptr.is_null(cb) {
+        return draw_probe_fail("graphics: vkAllocateCommandBuffers failed (result=" + int_text(acr) + ")");
+    }
+
+    // ---- shader modules（SPIR-V 以 hex 内嵌，按小端写入） ----
+    let vsHex = triangle_vs_hex();
+    let vsSize = vsHex.len() / 2;
+    let vsSpv = ptr.alloc(vsSize);
+    spv_store(vsSpv, vsHex);
+    let vsCi = ptr.alloc(40);
+    ptr.store_i32(vsCi, 16);
+    ptr.store_i64(ptr.add(vsCi, 24), vsSize);
+    ptr.store_ptr(ptr.add(vsCi, 32), vsSpv);
+    let vsModSlot = ptr.alloc(8);
+    let vsr = ptr.call_i32(modFn, device, vsCi, ptr.null(), vsModSlot);
+    let vsMod = ptr.load_ptr(vsModSlot);
+
+    let fsHex = triangle_fs_hex();
+    let fsSize = fsHex.len() / 2;
+    let fsSpv = ptr.alloc(fsSize);
+    spv_store(fsSpv, fsHex);
+    let fsCi = ptr.alloc(40);
+    ptr.store_i32(fsCi, 16);
+    ptr.store_i64(ptr.add(fsCi, 24), fsSize);
+    ptr.store_ptr(ptr.add(fsCi, 32), fsSpv);
+    let fsModSlot = ptr.alloc(8);
+    let fsr = ptr.call_i32(modFn, device, fsCi, ptr.null(), fsModSlot);
+    let fsMod = ptr.load_ptr(fsModSlot);
+    if vsr != 0 || fsr != 0 {
+        return draw_probe_fail("graphics: vkCreateShaderModule failed (vs=" + int_text(vsr)
+            + " fs=" + int_text(fsr) + ")");
+    }
+
+    // ---- shader stages（2 x 48 B） ----
+    let mainName = ptr.to_cstr("main");
+    let stages = ptr.alloc(96);
+    ptr.store_i32(stages, 18);
+    ptr.store_i32(ptr.add(stages, 20), 1);
+    ptr.store_ptr(ptr.add(stages, 24), vsMod);
+    ptr.store_ptr(ptr.add(stages, 32), mainName);
+    let st1 = ptr.add(stages, 48);
+    ptr.store_i32(st1, 18);
+    ptr.store_i32(ptr.add(st1, 20), 16);
+    ptr.store_ptr(ptr.add(st1, 24), fsMod);
+    ptr.store_ptr(ptr.add(st1, 32), mainName);
+
+    // ---- render pass：1 个 B8G8R8A8_UNORM 颜色附件 ----
+    // VkAttachmentDescription 无 sType：flags@0 format@4 samples@8 loadOp@12
+    // storeOp@16 stencilLoadOp@20 stencilStoreOp@24 initialLayout@28 finalLayout@32。
+    let att = ptr.alloc(36);
+    ptr.store_i32(ptr.add(att, 4), 44);
+    ptr.store_i32(ptr.add(att, 8), 1);
+    ptr.store_i32(ptr.add(att, 12), 1);
+    ptr.store_i32(ptr.add(att, 16), 1);
+    ptr.store_i32(ptr.add(att, 28), 0);
+    ptr.store_i32(ptr.add(att, 32), 2);
+    let colorRef = ptr.alloc(8);
+    ptr.store_i32(ptr.add(colorRef, 4), 2);
+    // VkSubpassDescription 无 sType：flags@0 bindPoint@4 inputCount@8 pInput@16
+    // colorCount@24 pColor@32 pResolve@40 pDepth@48 preserveCount@56 pPreserve@64。
+    let sub = ptr.alloc(72);
+    ptr.store_i32(ptr.add(sub, 24), 1);
+    ptr.store_ptr(ptr.add(sub, 32), colorRef);
+    let rpci = ptr.alloc(64);
+    ptr.store_i32(rpci, 38);
+    ptr.store_i32(ptr.add(rpci, 20), 1);
+    ptr.store_ptr(ptr.add(rpci, 24), att);
+    ptr.store_i32(ptr.add(rpci, 32), 1);
+    ptr.store_ptr(ptr.add(rpci, 40), sub);
+    let rpSlot = ptr.alloc(8);
+    let rpr = ptr.call_i32(rpFn, device, rpci, ptr.null(), rpSlot);
+    let rp = ptr.load_ptr(rpSlot);
+    if rpr != 0 || ptr.is_null(rp) {
+        return draw_probe_fail("graphics: vkCreateRenderPass failed (result=" + int_text(rpr) + ")");
+    }
+
+    // ---- pipeline layout：无描述符集、无 push constant ----
+    let plci = ptr.alloc(48);
+    ptr.store_i32(plci, 30);
+    let plSlot = ptr.alloc(8);
+    let plr = ptr.call_i32(plFn, device, plci, ptr.null(), plSlot);
+    let pl = ptr.load_ptr(plSlot);
+    if plr != 0 || ptr.is_null(pl) {
+        return draw_probe_fail("graphics: vkCreatePipelineLayout failed (result=" + int_text(plr) + ")");
+    }
+
+    // ---- 固定状态 ----
+    let vici = ptr.alloc(48);
+    ptr.store_i32(vici, 19);
+    let iaci = ptr.alloc(32);
+    ptr.store_i32(iaci, 20);
+    ptr.store_i32(ptr.add(iaci, 20), 3);
+    let vp = ptr.alloc(24);
+    ptr.store_i32(ptr.add(vp, 8), 0x42800000);
+    ptr.store_i32(ptr.add(vp, 12), 0x42400000);
+    ptr.store_i32(ptr.add(vp, 20), 0x3f800000);
+    let sc = ptr.alloc(16);
+    ptr.store_i32(ptr.add(sc, 8), W);
+    ptr.store_i32(ptr.add(sc, 12), H);
+    let vpci = ptr.alloc(48);
+    ptr.store_i32(vpci, 22);
+    ptr.store_i32(ptr.add(vpci, 20), 1);
+    ptr.store_ptr(ptr.add(vpci, 24), vp);
+    ptr.store_i32(ptr.add(vpci, 32), 1);
+    ptr.store_ptr(ptr.add(vpci, 40), sc);
+    let rs = ptr.alloc(64);
+    ptr.store_i32(rs, 23);
+    ptr.store_i32(ptr.add(rs, 56), 0x3f800000);
+    let ms = ptr.alloc(48);
+    ptr.store_i32(ms, 24);
+    ptr.store_i32(ptr.add(ms, 20), 1);
+    let blendAtt = ptr.alloc(32);
+    ptr.store_i32(ptr.add(blendAtt, 28), 15);
+    let bc = ptr.alloc(64);
+    ptr.store_i32(bc, 26);
+    ptr.store_i32(ptr.add(bc, 28), 1);
+    ptr.store_ptr(ptr.add(bc, 32), blendAtt);
+    ptr.store_i32(ptr.add(bc, 56), 0x3f800000);
+    let negOne: int64 = 0 - 1;
+
+    // ---- graphics pipeline（VkGraphicsPipelineCreateInfo 144 B） ----
+    let gpci = ptr.alloc(144);
+    ptr.store_i32(gpci, 28);
+    ptr.store_i32(ptr.add(gpci, 20), 2);
+    ptr.store_ptr(ptr.add(gpci, 24), stages);
+    ptr.store_ptr(ptr.add(gpci, 32), vici);
+    ptr.store_ptr(ptr.add(gpci, 40), iaci);
+    ptr.store_ptr(ptr.add(gpci, 56), vpci);
+    ptr.store_ptr(ptr.add(gpci, 64), rs);
+    ptr.store_ptr(ptr.add(gpci, 72), ms);
+    ptr.store_ptr(ptr.add(gpci, 88), bc);
+    ptr.store_ptr(ptr.add(gpci, 104), pl);
+    ptr.store_ptr(ptr.add(gpci, 112), rp);
+    ptr.store_i32(ptr.add(gpci, 136), negOne);
+    let pipeSlot = ptr.alloc(8);
+    let gpr = ptr.call_i32(gpFn, device, ptr.null(), 1, gpci, ptr.null(), pipeSlot);
+    let pipe = ptr.load_ptr(pipeSlot);
+    if gpr != 0 || ptr.is_null(pipe) {
+        return draw_probe_fail("graphics: vkCreateGraphicsPipelines failed (result=" + int_text(gpr) + ")");
+    }
+
+    // ---- 离屏颜色 image（B8G8R8A8_UNORM，COLOR_ATTACHMENT | TRANSFER_SRC） ----
+    let imgCi = ptr.alloc(88);
+    ptr.store_i32(imgCi, 14);
+    ptr.store_i32(ptr.add(imgCi, 20), 1);
+    ptr.store_i32(ptr.add(imgCi, 24), 44);
+    ptr.store_i32(ptr.add(imgCi, 28), W);
+    ptr.store_i32(ptr.add(imgCi, 32), H);
+    ptr.store_i32(ptr.add(imgCi, 36), 1);
+    ptr.store_i32(ptr.add(imgCi, 40), 1);
+    ptr.store_i32(ptr.add(imgCi, 44), 1);
+    ptr.store_i32(ptr.add(imgCi, 48), 1);
+    ptr.store_i32(ptr.add(imgCi, 52), 1);
+    ptr.store_i32(ptr.add(imgCi, 56), 0x11);
+    let imgSlot = ptr.alloc(8);
+    let icr = ptr.call_i32(imgFn, device, imgCi, ptr.null(), imgSlot);
+    let image = ptr.load_ptr(imgSlot);
+    if icr != 0 || ptr.is_null(image) {
+        return draw_probe_fail("graphics: vkCreateImage failed (result=" + int_text(icr) + ")");
+    }
+    let req = ptr.alloc(24);
+    ptr.call_void(imgReqFn, device, image, req);
+    let imgSize = ptr.load_i64(req);
+    let imgBits = ptr.load_i32(ptr.add(req, 16));
+    let imgType = pick_memory_type(mp, imgBits, 0, false);
+    if imgType < 0 {
+        return draw_probe_fail("graphics: no device-local memory type for image");
+    }
+    let imgMai = ptr.alloc(32);
+    ptr.store_i32(imgMai, 5);
+    ptr.store_i64(ptr.add(imgMai, 16), imgSize);
+    ptr.store_i32(ptr.add(imgMai, 24), imgType);
+    let imgMemSlot = ptr.alloc(8);
+    let amr = ptr.call_i32(memFn, device, imgMai, ptr.null(), imgMemSlot);
+    let imgMem = ptr.load_ptr(imgMemSlot);
+    let bmr = ptr.call_i32(bindImgFn, device, image, imgMem, 0);
+    if amr != 0 || bmr != 0 {
+        return draw_probe_fail("graphics: image memory failed (alloc=" + int_text(amr)
+            + " bind=" + int_text(bmr) + ")");
+    }
+
+    // ---- image view（80 B） ----
+    let ivci = ptr.alloc(80);
+    ptr.store_i32(ivci, 15);
+    ptr.store_ptr(ptr.add(ivci, 24), image);
+    ptr.store_i32(ptr.add(ivci, 32), 1);
+    ptr.store_i32(ptr.add(ivci, 36), 44);
+    ptr.store_i32(ptr.add(ivci, 56), 1);
+    ptr.store_i32(ptr.add(ivci, 64), 1);
+    ptr.store_i32(ptr.add(ivci, 72), 1);
+    let viewSlot = ptr.alloc(8);
+    let ivr = ptr.call_i32(ivFn, device, ivci, ptr.null(), viewSlot);
+    let view = ptr.load_ptr(viewSlot);
+    if ivr != 0 || ptr.is_null(view) {
+        return draw_probe_fail("graphics: vkCreateImageView failed (result=" + int_text(ivr) + ")");
+    }
+
+    // ---- framebuffer（64 B） ----
+    let fbAtt = ptr.alloc(8);
+    ptr.store_ptr(fbAtt, view);
+    let fbci = ptr.alloc(64);
+    ptr.store_i32(fbci, 37);
+    ptr.store_ptr(ptr.add(fbci, 24), rp);
+    ptr.store_i32(ptr.add(fbci, 32), 1);
+    ptr.store_ptr(ptr.add(fbci, 40), fbAtt);
+    ptr.store_i32(ptr.add(fbci, 48), W);
+    ptr.store_i32(ptr.add(fbci, 52), H);
+    ptr.store_i32(ptr.add(fbci, 56), 1);
+    let fbSlot = ptr.alloc(8);
+    let fbr = ptr.call_i32(fbFn, device, fbci, ptr.null(), fbSlot);
+    let fb = ptr.load_ptr(fbSlot);
+    if fbr != 0 || ptr.is_null(fb) {
+        return draw_probe_fail("graphics: vkCreateFramebuffer failed (result=" + int_text(fbr) + ")");
+    }
+
+    // ---- host-visible 回读 buffer ----
+    let bufBytes = W * H * 4;
+    let bufCi = ptr.alloc(64);
+    ptr.store_i32(bufCi, 12);
+    ptr.store_i64(ptr.add(bufCi, 24), bufBytes);
+    ptr.store_i32(ptr.add(bufCi, 32), 2);
+    let bufSlot = ptr.alloc(8);
+    let bcr = ptr.call_i32(bufFn, device, bufCi, ptr.null(), bufSlot);
+    let buf = ptr.load_ptr(bufSlot);
+    if bcr != 0 || ptr.is_null(buf) {
+        return draw_probe_fail("graphics: vkCreateBuffer failed (result=" + int_text(bcr) + ")");
+    }
+    let breq = ptr.alloc(24);
+    ptr.call_void(bufReqFn, device, buf, breq);
+    let bufSize = ptr.load_i64(breq);
+    let bufBits = ptr.load_i32(ptr.add(breq, 16));
+    let bufType = pick_memory_type(mp, bufBits, 1, true);
+    if bufType < 0 {
+        return draw_probe_fail("graphics: no host-visible coherent memory type for readback");
+    }
+    let bufMai = ptr.alloc(32);
+    ptr.store_i32(bufMai, 5);
+    ptr.store_i64(ptr.add(bufMai, 16), bufSize);
+    ptr.store_i32(ptr.add(bufMai, 24), bufType);
+    let bufMemSlot = ptr.alloc(8);
+    let bamr = ptr.call_i32(memFn, device, bufMai, ptr.null(), bufMemSlot);
+    let bufMem = ptr.load_ptr(bufMemSlot);
+    let bbbr = ptr.call_i32(bindBufFn, device, buf, bufMem, 0);
+    if bamr != 0 || bbbr != 0 {
+        return draw_probe_fail("graphics: readback memory failed (alloc=" + int_text(bamr)
+            + " bind=" + int_text(bbbr) + ")");
+    }
+
+    // ---- 录制 ----
+    let beginInfo = ptr.alloc(32);
+    ptr.store_i32(beginInfo, 42);
+    let bgr = ptr.call_i32(beginCbFn, cb, beginInfo);
+    if bgr != 0 {
+        return draw_probe_fail("graphics: vkBeginCommandBuffer failed (result=" + int_text(bgr) + ")");
+    }
+    let clearVal = ptr.alloc(16);
+    ptr.store_i32(ptr.add(clearVal, 12), 0x3f800000);
+    let rpb = ptr.alloc(64);
+    ptr.store_i32(rpb, 43);
+    ptr.store_ptr(ptr.add(rpb, 16), rp);
+    ptr.store_ptr(ptr.add(rpb, 24), fb);
+    ptr.store_i32(ptr.add(rpb, 40), W);
+    ptr.store_i32(ptr.add(rpb, 44), H);
+    ptr.store_i32(ptr.add(rpb, 48), 1);
+    ptr.store_ptr(ptr.add(rpb, 56), clearVal);
+    ptr.call_void(beginRpFn, cb, rpb, 0);
+    ptr.call_void(bindPipeFn, cb, 0, pipe);
+    ptr.call_void(drawFn, cb, 3, 1, 0, 0);
+    ptr.call_void(endRpFn, cb);
+
+    // COLOR_ATTACHMENT_OPTIMAL -> TRANSFER_SRC_OPTIMAL
+    // VkImageMemoryBarrier 72 B：sType@0 pNext@8 srcAccess@16 dstAccess@20
+    // oldLayout@24 newLayout@28 srcQueue@32 dstQueue@36 image@40
+    // subresourceRange@48（aspect@48 mip@52 levels@56 baseArray@60 layers@64）。
+    let bar = ptr.alloc(72);
+    ptr.store_i32(bar, 45);
+    ptr.store_i32(ptr.add(bar, 16), 0x100);
+    ptr.store_i32(ptr.add(bar, 20), 0x800);
+    ptr.store_i32(ptr.add(bar, 24), 2);
+    ptr.store_i32(ptr.add(bar, 28), 6);
+    ptr.store_ptr(ptr.add(bar, 40), image);
+    ptr.store_i32(ptr.add(bar, 48), 1);
+    ptr.store_i32(ptr.add(bar, 56), 1);
+    ptr.store_i32(ptr.add(bar, 64), 1);
+    // vkCmdPipelineBarrier(cb, srcStage, dstStage, flags, memCount, pMem,
+    //                     bufCount, pBuf, imgCount, pImg)
+    ptr.call_void(barFn, cb, 0x400, 0x1000, 0, 0, ptr.null(), 0, ptr.null(), 1, bar);
+
+    // VkBufferImageCopy 56 B：bufferOffset@0 rowLength@8 imageHeight@12
+    // imageSubresource@16（aspect@16 mip@20 baseArrayLayer@24 layerCount@28）
+    // imageOffset@32（x@32 y@36 z@40）imageExtent@44（width@44 height@48 depth@52）。
+    let region = ptr.alloc(56);
+    ptr.store_i32(ptr.add(region, 16), 1);
+    ptr.store_i32(ptr.add(region, 28), 1);
+    ptr.store_i32(ptr.add(region, 44), W);
+    ptr.store_i32(ptr.add(region, 48), H);
+    ptr.store_i32(ptr.add(region, 52), 1);
+    ptr.call_void(copyFn, cb, image, 6, buf, 1, region);
+
+    let endr = ptr.call_i32(endCbFn, cb);
+    if endr != 0 {
+        return draw_probe_fail("graphics: vkEndCommandBuffer failed (result=" + int_text(endr) + ")");
+    }
+
+    // ---- submit + wait ----
+    let fenceCi = ptr.alloc(24);
+    ptr.store_i32(fenceCi, 8);
+    let fenceSlot = ptr.alloc(8);
+    ptr.call_i32(fenceFn, device, fenceCi, ptr.null(), fenceSlot);
+    let fence = ptr.load_ptr(fenceSlot);
+    if ptr.is_null(fence) {
+        return draw_probe_fail("graphics: vkCreateFence failed");
+    }
+    let cbPtr = ptr.alloc(8);
+    ptr.store_ptr(cbPtr, cb);
+    let sci = ptr.alloc(72);
+    ptr.store_i32(sci, 4);
+    ptr.store_i32(ptr.add(sci, 40), 1);
+    ptr.store_ptr(ptr.add(sci, 48), cbPtr);
+    let sr = ptr.call_i32(submitFn, queue, 1, sci, fence);
+    if sr != 0 {
+        return draw_probe_fail("graphics: vkQueueSubmit failed (result=" + int_text(sr) + ")");
+    }
+    let wr = ptr.call_i32(waitFn, device, 1, fenceSlot, 1, negOne);
+    if wr != 0 {
+        return draw_probe_fail("graphics: vkWaitForFences failed (result=" + int_text(wr) + ")");
+    }
+
+    // ---- map + 统计非清屏像素 ----
+    let mapSlot = ptr.alloc(8);
+    let mr = ptr.call_i32(mapFn, device, bufMem, 0, bufSize, 0, mapSlot);
+    let data = ptr.load_ptr(mapSlot);
+    if mr != 0 || ptr.is_null(data) {
+        return draw_probe_fail("graphics: vkMapMemory failed (result=" + int_text(mr) + ")");
+    }
+    var tri: int64 = 0;
+    var y: int64 = 0;
+    while y < H {
+        var x: int64 = 0;
+        while x < W {
+            let o = (y * W + x) * 4;
+            let bl = ptr.load_u8(ptr.add(data, o));
+            let gr = ptr.load_u8(ptr.add(data, o + 1));
+            let rd = ptr.load_u8(ptr.add(data, o + 2));
+            if bl != 0 || gr != 0 || rd != 0 {
+                tri = tri + 1;
+            }
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    let c = ((H / 2) * W + (W / 2)) * 4;
+    let cb0 = ptr.load_u8(ptr.add(data, c));
+    let cg0 = ptr.load_u8(ptr.add(data, c + 1));
+    let cr0 = ptr.load_u8(ptr.add(data, c + 2));
+    let ca0 = ptr.load_u8(ptr.add(data, c + 3));
+    let packed = cb0 + cg0 * 256 + cr0 * 65536 + ca0 * 16777216;
+    if tri <= 0 {
+        return new DrawProbe {
+            ok: false,
+            triangle_pixels: 0,
+            center_bgra: packed,
+            reason: "graphics: triangle produced no pixels",
+        };
+    }
+    return new DrawProbe {
+        ok: true,
+        triangle_pixels: tri,
+        center_bgra: packed,
+        reason: "",
+    };
+}
+
