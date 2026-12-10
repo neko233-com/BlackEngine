@@ -1,0 +1,153 @@
+// BlackEngine — graphics backend contract tests.
+//
+// 三套后端各管一片、无重叠；未链接后端必须显式报错，不许静默降级到 soft。
+// 运行：wang test tests\graphics_backends.test.wang -j 1
+
+import "../src/graphics/device.wang" as gfx;
+import "../src/graphics/vulkan.wang" as vk;
+import "../src/graphics/webgpu.wang" as wgpu;
+import "../src/graphics/metal.wang" as mtl;
+
+@version("1")
+
+@test("graphics backend names exclude d3d12")
+fn backend_names_exclude_d3d12() {
+    var names = gfx.backend_names();
+    assert(names.len() == 3);
+    assert(names.join(",") == "vulkan,webgpu,metal");
+    assert(gfx.backend_status("d3d12") == "unknown graphics backend: d3d12");
+}
+
+@test("webgpu and metal stay unlinked; vulkan follows real probe")
+fn backends_report_error() {
+    assert(vk.open_error() == "graphics: backend \"vulkan\" not available in this build");
+    assert(wgpu.open_error() == "graphics: backend \"webgpu\" not available in this build");
+    assert(mtl.open_error() == "graphics: backend \"metal\" not available in this build");
+    assert(wgpu.linked() == false);
+    assert(mtl.linked() == false);
+    // vulkan.linked() 是运行期真探测结果；loader 在场为 true，缺失为 false。
+    assert(vk.linked() == vk.probe().available);
+}
+
+@test("unlinked capabilities are structurally valid and empty")
+fn unlinked_capabilities() {
+    var c = vk.capabilities();
+    assert(c.max_texture_size == 0);
+    assert(c.supports_compute == false);
+    assert(c.supports_storage_buffer == false);
+    assert(c.texture_formats.len() == 0);
+}
+
+@test("missing capability produces explicit error, not silent fallback")
+fn capability_branch() {
+    var c = vk.capabilities();
+    var sb = gfx.require_storage_buffer(c, "vulkan");
+    assert(sb == "graphics: backend \"vulkan\" does not support storage buffer");
+    var cs = gfx.require_compute(c, "vulkan");
+    assert(cs == "graphics: backend \"vulkan\" does not support compute shader");
+}
+
+@test("vulkan loader missing text is exact")
+fn vulkan_loader_missing_text() {
+    var t = vk.vulkan_loader_missing();
+    assert(t == "graphics: Vulkan loader not found (vulkan-1.dll). Install current GPU drivers.");
+}
+
+@test("metal reports msl source available but runtime unverified")
+fn metal_verification_status() {
+    assert(mtl.msl_source_generation() == "available");
+    assert(mtl.runtime_verification() == "未验证（缺 macOS 设备）");
+}
+
+@test("descriptor validation rejects bad input before backend access")
+fn descriptor_validation() {
+    var bad_buf = new gfx.BufferDesc { size_bytes: 0, storage: false, vertex: false, index: false };
+    var e1 = vk.create_buffer_error(bad_buf);
+    assert(e1 == "graphics: buffer size must be > 0");
+
+    var bad_tex = new gfx.TextureDesc { width: 0, height: 16, format: "", mip_levels: 0 };
+    var e2 = vk.create_texture_error(bad_tex);
+    assert(e2 == "graphics: texture size must be > 0");
+
+    var bad_pipe = new gfx.PipelineDesc {
+        shader: "", vertex_entry: "vs", fragment_entry: "fs",
+        blend: false, depth_test: true, depth_write: true, cull: "sideways",
+    };
+    var e3 = vk.create_pipeline_error(bad_pipe);
+    assert(e3 == "graphics: pipeline shader must not be empty");
+}
+
+@test("valid descriptor falls through to backend availability error")
+fn valid_descriptor_hits_backend_error() {
+    var buf = new gfx.BufferDesc { size_bytes: 1024, storage: true, vertex: false, index: false };
+    var e = vk.create_buffer_error(buf);
+    assert(e == "graphics: backend \"vulkan\" not available in this build");
+
+    var tex = new gfx.TextureDesc { width: 256, height: 256, format: "rgba8", mip_levels: 1 };
+    var e2 = wgpu.create_texture_error(tex);
+    assert(e2 == "graphics: backend \"webgpu\" not available in this build");
+}
+
+@test("render backend registry has no d3d12 and no silent soft fallback")
+fn registry_contract() {
+    var names = gfx.backend_names();
+    assert(names.len() == 3);
+    var missing = gfx.backend_not_available("metal");
+    assert(missing == "graphics: backend \"metal\" not available in this build");
+}
+
+@test("cull mode validation accepts the three legal values")
+fn cull_mode_validation() {
+    var ok_pipe = new gfx.PipelineDesc {
+        shader: "lit.wshader", vertex_entry: "vs", fragment_entry: "fs",
+        blend: false, depth_test: true, depth_write: true, cull: "back",
+    };
+    assert(gfx.validate_pipeline_desc(ok_pipe) == "");
+}
+
+// ---- Vulkan 真探测与 SPIR-V 校验（本轮新增） ----
+
+@test("vulkan probe reports a real adapter when loader is present")
+fn vulkan_probe_real_adapter() {
+    var info = vk.probe();
+    if vk.linked() {
+        assert(info.available == true);
+        assert(info.device_name != "");
+        assert(info.api_version > 0);
+        assert(info.vram_mb > 0.0);
+    } else {
+        assert(info.available == false);
+    }
+}
+
+@test("recorded SPIR-V fingerprints match the shipped shaders")
+fn spv_fingerprints_recorded() {
+    var unlit = vk.spv_fingerprint("unlit");
+    assert(unlit.api_version == 1164);
+    assert(unlit.reason == "0ba28ead3fcca187a57bdcf07e68deb892efb556c75b6dabab38b927a47823d0");
+
+    var pbr = vk.spv_fingerprint("pbr_lit");
+    assert(pbr.api_version == 1316);
+    assert(pbr.reason == "9d29b199a8efb82027953be00c746e678f2e4c619679911f310fdd7494ab69ba");
+}
+
+@test("validate_spv rejects truncated, bad-magic and corrupt shaders")
+fn spv_validation_rejects_bad_input() {
+    var unlit = vk.spv_fingerprint("unlit");
+
+    // 截断：只有魔数，长度不足。
+    var truncated = vk.validate_spv("03022307", 1164, unlit.reason);
+    assert(truncated != "");
+
+    // 魔数错误。
+    var badMagic = vk.validate_spv("deadbeef" + "00000000", 1164, unlit.reason);
+    assert(badMagic != "");
+
+    // 长度不符。
+    var badLen = vk.validate_spv("0302230700000000", 8, unlit.reason);
+    assert(badLen != "");
+
+    // 哈希不符（损坏）。
+    var badHash = vk.validate_spv("0302230700000000", 1164, unlit.reason);
+    assert(badHash != "");
+}

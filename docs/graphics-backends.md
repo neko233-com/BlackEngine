@@ -1,0 +1,96 @@
+# 图形后端：三套，各管一片，无重叠
+
+| 平台 | 后端 | shader 产物 | 状态 |
+|---|---|---|---|
+| Windows / Linux / Android | **Vulkan** | SPIR-V | 主战场，一套后端吃三平台 |
+| Web（含微信小游戏通道） | **WebGPU** | WGSL | wasm 只走这条 |
+| iOS / iPadOS / macOS | **Metal** | MSL | Apple 全家 |
+| 任意（仅校验） | `soft` 软件光栅 | — | 已验证；**参考实现与比对基准，不作发布后端** |
+
+`D3D12 is not planned; Vulkan is the single native graphics backend.`
+
+## 1. 代码结构（固定）
+
+```
+src/graphics/
+├── device.wang      # GraphicsDevice 接口 + capabilities 数据结构 + 注册表
+├── vulkan.wang      # Vulkan 实现（Windows / Linux / Android）
+├── webgpu.wang      # WebGPU 实现（wasm）
+└── metal.wang       # Metal 实现（Apple）
+```
+
+单一接口 `GraphicsDevice`，六个方法：
+
+```
+create_buffer(desc) -> Buffer
+create_texture(desc) -> Texture
+create_pipeline(desc) -> Pipeline
+begin_frame() -> void
+end_frame() -> void
+submit() -> void
+```
+
+能力查询 `capabilities() -> GraphicsCapabilities`，至少返回：
+- `texture_formats: string[]`（支持的颜色格式）
+- `max_texture_size: int`
+- `supports_compute: bool`
+- `supports_storage_buffer: bool`
+
+**上层必须按 capabilities 分支，不许假设三个后端一致。** 缺能力时给明确错误，不静默降级。
+
+未链接的后端被调用时：
+
+```
+graphics: backend "metal" not available in this build
+```
+
+## 2. shader 链（一份 IR，三个发射器）
+
+```
+.wshader ──wsc──> 自有 IR ──> SPIR-V（Vulkan）/ WGSL（WebGPU）/ MSL（Metal）
+```
+
+小品：MSL → `metallib` 默认走运行时 `newLibraryWithSource`，构建期可选 Xcode 预编译（需给启动耗时对比，两个数字都要实测）。
+
+## 3. 验收（三后端各算各的）
+
+### Vulkan（主战场）
+
+1. `vkGetInstanceProcAddr` 运行期真探测；`vkCreateInstance` + 枚举物理设备打通，打印 **GPU 名 + Vulkan 版本 + 显存（MB 2 位）**。本机实测：`NVIDIA GeForce RTX 2080 SUPER api=4211029 vram=7987.00 MB`；VRAM=0 的虚拟适配器（GameViewer 等）跳过。
+2. 离屏 image → clear → 拷贝到 host-visible buffer → map 回读链路打通（B8G8R8A8，transfer 路径）。
+3. **图形管线 / 画三角形回读：`[blocked]`**。`vkCreateGraphicsPipelines` 返回 `-13 (VK_ERROR_UNKNOWN)`；C 参考实现 + 真实 simple SPIR-V 同样复现，且 `B8G8R8A8_UNORM` 的 `optimalFeatures` 不含 `COLOR_ATTACHMENT_BIT(0x40)`。描述符集 / UBO(`Scene`) / `albedo` 采样器接线与可用颜色格式排查是下一步。
+4. 无 Vulkan 环境时必须报 `graphics: Vulkan loader not found (vulkan-1.dll). Install current GPU drivers.`，不崩、不静默退回 soft。
+5. SPIR-V 入模前校验：魔数 `03022307`、长度、sha256 三重比对；截断 / 损坏显式拒绝。已登记指纹：`unlit.spv` 1164 B / `0ba28ead…47823d0`，`pbr_lit.spv` 1316 B / `9d29b199…ab69ba`。
+
+### WebGPU
+
+1. wasm 产物在浏览器拿到 `GPUAdapter` 与 `GPUDevice`
+2. WGSL 管线出图
+3. 出不来就写 `[blocked]` + 原因（例如 wasm 宿主 `has_gpu=false`），**不许假装**
+
+### Metal
+
+1. **本机无 Apple 环境**：只能做到 MSL 源生成 + 语法/接口自检
+2. 实跑一律标 **`未验证（缺 macOS 设备）`**，不许写"已支持"
+
+### 跨后端
+
+1. 三后端各跑同一场景（Cube + 光照 + 阴影），三张图并列存档
+2. 亮度/色调差异必须解释来源：gamma、色彩空间、精度、纹理格式——不许无视
+3. 写一个"storage buffer 不可用"的分支用例，证明 capabilities 分支真被上层用到
+
+## 4. 平台矩阵同步
+
+- 补 macOS 一行（Metal，`未验证（缺 macOS 设备）`）
+- Web 与微信小游戏共用 WebGPU 通道；微信小游戏整体仍 `[planned]`（依赖 adapter）
+- Windows / Linux / Android 统一写 Vulkan
+
+## 5. 外部依赖
+
+| 依赖 | 阶段 | 能否去掉 |
+|---|---|---|
+| 系统 Vulkan loader（`vulkan-1.dll` / `libvulkan.so`） | 运行期 | 不能（驱动提供，系统级，属允许的系统依赖） |
+| NDK | Android 打包 | 不能 |
+| Xcode `metal` | iOS 路线 ① | 可选（默认运行时编译） |
+| MSVC 链接器 | Windows 原生编译 | `[blocked]` |
+| 第三方 shader 编译器 | — | **0 个** |

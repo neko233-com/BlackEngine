@@ -11,15 +11,18 @@
 `Host::call_extern` 可用；AOT 代码生成遇到 extern 显式报错，也没有通用 FFI / 动态加载原生
 DLL 的机制。
 
+**执行口径**：wasm 产物**只服务 web（浏览器）目标**，是实验性单帧校验路径，不可实时；
+Windows / Android / iOS / Switch / 微信等其他平台均为原生执行路径，不经 wasm。
+
 ## 1. 后端总览（三列证据）
 
 | 后端 | 目标 / GPU API | 状态 | 编译需要什么 | 运行需要什么 | 本机能否实跑 |
 |---|---|---|---|---|---|
 | `soft` | Windows x64，软件光栅（纯 Wang） | 实测通过 | Wang 工具链（解释器或 Cranelift native AOT） | 无厂商运行时；帧缓冲为纯 Wang 列表，PNG 由内置编码器落盘 | 实测通过：`build-bin --backend native` 产物跑通，落 `build/shots/platform-soft.png` |
-| `d3d12` | Windows x64，D3D12 + DXGI | `[blocked]` Wang AOT 拒绝 `extern fn`，且无原生 FFI；无法绑定 d3d12.dll / dxgi.dll | MSVC 工具链 + D3D12/DXGI 头文件与导入库；Wang 原生 FFI 落地 | D3D12 显卡驱动 / 运行时 | `[blocked]` 本机不可实跑：缺 Wang 原生 FFI，open 显式报错 |
-| `vulkan` | Android ARM64，Vulkan | `[blocked]` 无 NDK 交叉工具链 + 无原生 FFI | Android NDK 交叉编译器 + Vulkan 头；Wang 原生 FFI 落地 | Android 设备 / 模拟器 + Vulkan 驱动 | `[blocked]` 本机不可实跑：`wang targets` 缺 NDK 编译器 |
-| `metal` | iOS ARM64，Metal | `[blocked]` 无 Xcode 交叉工具链 + 无原生 FFI | Xcode / iOS SDK 交叉编译器；Wang 原生 FFI 落地 | iOS 设备 / 模拟器 + Metal 驱动 | `[blocked]` 本机不可实跑：`wang targets` 缺 Xcode 编译器 |
-| `webgpu` | wasm32 浏览器，WebGPU | `[partial]` 仅 wasm 软件帧缓冲路径可跑；GPU 桥缺失 | wasm32 目标（当前 experimental）；宿主 WebGPU 适配器绑定桩 | 浏览器 WebGPU 设备 / 交换链 | 未验证 GPU 路径：本机未跑 wasm 产物；软件路径只能随 wasm 产物运行 |
+
+| `vulkan` | Windows / Linux / Android，Vulkan（SPIR-V） | `[blocked]` 需 Wang 原生 FFI：`LoadLibrary("vulkan-1.dll")` + `vkGetInstanceProcAddr`。接口层 `src/graphics/{device,vulkan}.wang` 已落（十项契约测试通过），真实设备创建待接线 | Wang CLI（FFI 已通）+ 可选 Vulkan SDK；Android 另需 NDK | 系统 `vulkan-1.dll` / `libvulkan.so`（驱动提供） | `[blocked]` 本机：loader 存在性未验证，缺设备创建代码；缺失时报 `graphics: Vulkan loader not found (vulkan-1.dll). Install current GPU drivers.` |
+| `metal` | iOS / iPadOS / macOS，Metal（MSL） | `[blocked]` 需 FFI + macOS 设备；MSL 源可全平台生成 | Xcode `metal`（仅 iOS 路线①预编译 `metallib`；默认运行时编译则不需要） | Metal 系统框架 | **未验证（缺 macOS 设备）**：仅 MSL 源生成 + 语法自检 |
+| `webgpu` | wasm32 浏览器 / 微信小游戏通道，WebGPU（WGSL） | `[blocked]` wasm 宿主 `has_gpu=false`，GPU 桥缺失 | wasm32 目标（实验性，仅 web）+ 宿主 GPU 桥 | 浏览器 WebGPU 设备 | 未验证：GPU 路径不通；软件帧缓冲单帧可跑（Node 冒烟） |
 | `wechat` | 微信小游戏 | `[planned]` 依赖 experimental wasm 构建 + 小游戏 adapter | wasm 工具链 + 小游戏 canvas/触摸适配层 | 微信小游戏运行环境与适配器 | `[blocked]` 本机不可实跑：adapter 与 wasm 构建均未落地 |
 | `switch` | Nintendo Switch (NX)，NVN / GLES | `[blocked]` 需 Nintendo NDA SDK，公开仓库拿不到头文件与工具链 | NDA SDK 头文件、库与交叉编译器 | Switch 开发机 / 主机环境 | `[blocked]` 本机不可实跑：仅接口骨架，无任何可运行表述 |
 
@@ -31,10 +34,10 @@ DLL 的机制。
 | 后端 | 软件光栅 | GPU 渲染 | Compute | rt_shadow | 窗口 | 输入 |
 |---|---|---|---|---|---|---|
 | `soft` | 实测通过 | `[blocked]` 无 GPU 设备 | `[blocked]` 无 compute 通道 | `[blocked]` 阴影为 CPU 深度通道，非 GPU RT | `[blocked]` 无头面，无原生窗口 | `[blocked]` 无输入会话，poll_events 恒空 |
-| `d3d12` | 未验证 | `[blocked]` 缺 Wang 原生 FFI | `[blocked]` 缺 Wang 原生 FFI | `[blocked]` 缺 Wang 原生 FFI | `[blocked]` 缺 Wang 原生 FFI | `[blocked]` 缺 Wang 原生 FFI |
-| `vulkan` | 未验证 | `[blocked]` 缺 NDK 工具链 + FFI | `[blocked]` 缺 NDK 工具链 + FFI | `[blocked]` 缺 NDK 工具链 + FFI | `[blocked]` 缺 NDK 工具链 + FFI | `[blocked]` 缺 NDK 工具链 + FFI |
-| `metal` | 未验证 | `[blocked]` 缺 Xcode 工具链 + FFI | `[blocked]` 缺 Xcode 工具链 + FFI | `[blocked]` 缺 Xcode 工具链 + FFI | `[blocked]` 缺 Xcode 工具链 + FFI | `[blocked]` 缺 Xcode 工具链 + FFI |
-| `webgpu` | 未验证（仅 wasm 软件路径） | `[blocked]` 缺 wasm 宿主 GPU 桥 | `[blocked]` 缺 wasm 宿主 GPU 桥 | `[blocked]` 缺 wasm 宿主 GPU 桥 | `[blocked]` 缺宿主窗口绑定 | `[blocked]` 缺宿主事件绑定 |
+
+| `vulkan` | 未验证 | `[blocked]` 缺 FFI 设备创建 | `[blocked]` 缺 FFI 设备创建 | `[blocked]` 缺 FFI 设备创建 | `[blocked]` 缺 FFI + 窗口绑定 | `[blocked]` 缺 FFI + 输入绑定 |
+| `metal` | 未验证（缺 macOS 设备） | `[blocked]` 缺 FFI + macOS 设备 | `[blocked]` 缺 FFI + macOS 设备 | `[blocked]` 缺 FFI + macOS 设备 | `[blocked]` 缺 FFI + 窗口绑定 | `[blocked]` 缺 FFI + 输入绑定 |
+| `webgpu` | 实测通过（仅 web 目标单帧，不可实时） | `[blocked]` 缺 wasm 宿主 GPU 桥 | `[blocked]` 缺 wasm 宿主 GPU 桥 | `[blocked]` 缺 wasm 宿主 GPU 桥 | `[blocked]` 缺宿主窗口绑定 | `[blocked]` 缺宿主事件绑定 |
 | `wechat` | 未验证 | `[planned]` 依赖 adapter | `[planned]` 依赖 adapter | `[planned]` 依赖 adapter | `[planned]` 依赖 adapter | `[planned]` 依赖 adapter |
 | `switch` | 未验证 | `[blocked]` 缺 NDA SDK | `[blocked]` 缺 NDA SDK | `[blocked]` 缺 NDA SDK | `[blocked]` 缺 NDA SDK | `[blocked]` 缺 NDA SDK |
 
@@ -49,15 +52,17 @@ $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 .\build\demo-platform\blackengine.exe
 ```
 
-- 检查：platform 8 个文件 + demo 全部 `ok`。
-- 测试：`result: 49 passed, 0 skipped, 0 failed, 49 total`，其中本车道 11 个用例。
+- 检查：platform 层 7 个后端文件（`d3d12_bindings.wang` / `backend_windows.wang` 已随 D3D12 移除）+ demo 全部 `ok`（check 不展开 shell 通配符，需逐文件 check）。
+- 测试：platform 车道 `result: 10 passed, 0 skipped, 0 failed, 10 total`（d3d12 绑定契约 2 个用例随移除删除）；引擎全量 `result: 110 passed, 0 skipped, 0 failed, 110 total`。
 - native 产物：7 个后端逐一打印能力表或显式错误；`soft` 真渲染一帧并落 PNG
   （`build/shots/platform-soft.png`，PNG 签名 `137 80 78 71`）。
+- 打包（`scripts/pack.ps1`，0.2.0）：hub / editor / mario 三 exe + zip，hub smoke 出帧；
+  编辑器重建后 headless 跑通，落 `build/shots/editor.png`（三栏 / gizmo / Inspector / Console）。
 
 ## 4. 边界声明
 
 - 本层不复制 Unity 概念：没有后端对象反射容器；后端选择是注册表按名字分发。
 - 任何被 `[blocked]` / `[partial]` / `[planned]` 标注的后端，open 一律 `ok=false` 并带回显式错误
   文本；不存在静默降级到 `soft` 的路径。
-- 软件回退若将来实现，必须单独立名为 `soft`，不得冒充 d3d12 / vulkan / metal / webgpu。
+- 软件回退若将来实现，必须单独立名为 `soft`，不得冒充 vulkan / metal / webgpu。
 - 本层只读 `src/render/pipeline.wang`（软件光栅对接点），不修改 render / core / ui 任何文件。

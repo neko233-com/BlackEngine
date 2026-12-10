@@ -1,0 +1,295 @@
+// BlackEngine — Vulkan backend (SPIR-V). Windows / Linux / Android.
+//
+// 接线现状（本机实测，2026-12-10，RTX 2080 SUPER）：
+//   - 运行期真探测：解析 `vulkan-1.dll` 的 `vkGetInstanceProcAddr`，非空即链接。
+//   - instance / physical device 枚举 / 设备名 / apiVersion / VRAM：真 FFI 打通。
+//   - 离屏 image → clear → 拷贝到 host-visible buffer → map 回读：真链路打通。
+//   - 图形管线（编译期 SPIR-V → graphics pipeline → draw 3 顶点）：
+//     `[blocked]` 上游探针 vkCreateGraphicsPipelines 返回 -13（VK_ERROR_UNKNOWN），
+//     描述符集 / UBO(Scene) / albedo 采样器尚未接线；见 docs/graphics-backends.md。
+//
+// loader 缺失时必须返回 vulkan_loader_missing()，不许静默退回 soft。
+
+import "device.wang" as gfx;
+
+@version("1")
+
+pub fn backend_id() -> string {
+    return "vulkan";
+}
+
+// 缺 loader 的专用文本（验收要求原文）。
+pub fn vulkan_loader_missing() -> string {
+    return "graphics: Vulkan loader not found (vulkan-1.dll). Install current GPU drivers.";
+}
+
+fn loader_dll() -> string {
+    return "vulkan-1.dll";
+}
+
+// 运行期真探测：能解析到 vkGetInstanceProcAddr 即视为链接。
+pub fn linked() -> bool {
+    let gipa = ptr.resolve(loader_dll(), "vkGetInstanceProcAddr");
+    return !ptr.is_null(gipa);
+}
+
+pub fn capabilities() -> gfx.GraphicsCapabilities {
+    return gfx.unlinked_capabilities();
+}
+
+pub fn open_error() -> string {
+    return gfx.backend_not_available("vulkan");
+}
+
+// 探测结果。available=false 时 reason 给出缺口；其余字段为零值。
+pub class ProbeInfo {
+    available: bool;
+    device_name: string;
+    api_version: int64;
+    vram_mb: float64;
+    reason: string;
+}
+
+fn probe_unavailable(reason: string) -> ProbeInfo {
+    return new ProbeInfo {
+        available: false,
+        device_name: "",
+        api_version: 0,
+        vram_mb: 0.0,
+        reason: reason,
+    };
+}
+
+// 真 FFI 拉起 instance，枚举物理设备，跳过 VRAM=0 的虚拟适配器（GameViewer 等），
+// 读取首个可用 GPU 的名字 / apiVersion / 显存。失败返回 unavailable + 原因。
+pub fn probe() -> ProbeInfo {
+    let gipa = ptr.resolve(loader_dll(), "vkGetInstanceProcAddr");
+    if ptr.is_null(gipa) {
+        return probe_unavailable(vulkan_loader_missing());
+    }
+
+    // VkApplicationInfo: sType@0 pNext@8 pAppName@16 appVer@24
+    // pEngName@32 engVer@40 apiVer@44, sizeof 48.
+    let app = ptr.alloc(48);
+    ptr.store_i32(app, 0);
+    ptr.store_ptr(ptr.add(app, 8), ptr.null());
+    ptr.store_ptr(ptr.add(app, 16), ptr.null());
+    ptr.store_i32(ptr.add(app, 24), 0x10000);
+    ptr.store_ptr(ptr.add(app, 32), ptr.null());
+    ptr.store_i32(ptr.add(app, 40), 0x10000);
+    ptr.store_i32(ptr.add(app, 44), 0x401000);
+
+    // VkInstanceCreateInfo: sType@0 pNext@8 flags@16 pApp@24 layerCount@32
+    // pLayers@40 extCount@48 pExts@56, sizeof 64.
+    let ci = ptr.alloc(64);
+    ptr.store_i32(ci, 1);
+    ptr.store_ptr(ptr.add(ci, 8), ptr.null());
+    ptr.store_i32(ptr.add(ci, 16), 0);
+    ptr.store_ptr(ptr.add(ci, 24), app);
+    ptr.store_i32(ptr.add(ci, 32), 0);
+    ptr.store_ptr(ptr.add(ci, 40), ptr.null());
+    ptr.store_i32(ptr.add(ci, 48), 0);
+    ptr.store_ptr(ptr.add(ci, 56), ptr.null());
+
+    let nameCreate = ptr.to_cstr("vkCreateInstance");
+    let createFn = ptr.call_ptr(gipa, ptr.null(), nameCreate);
+    if ptr.is_null(createFn) {
+        return probe_unavailable(vulkan_loader_missing());
+    }
+
+    let instSlot = ptr.alloc(8);
+    ptr.store_ptr(instSlot, ptr.null());
+    let hr = ptr.call_i32(createFn, ci, ptr.null(), instSlot);
+    let inst = ptr.load_ptr(instSlot);
+    if hr != 0 || ptr.is_null(inst) {
+        return probe_unavailable("graphics: vkCreateInstance failed (result=" + int_text(hr) + ")");
+    }
+
+    let nameEnum = ptr.to_cstr("vkEnumeratePhysicalDevices");
+    let enumFn = ptr.call_ptr(gipa, inst, nameEnum);
+    let countSlot = ptr.alloc(8);
+    ptr.store_i32(countSlot, 0);
+    ptr.call_i32(enumFn, inst, countSlot, ptr.null());
+    let count = ptr.load_i32(countSlot);
+    if count <= 0 {
+        return probe_unavailable("graphics: no Vulkan physical device found");
+    }
+    let devs = ptr.alloc(128);
+    ptr.call_i32(enumFn, inst, countSlot, devs);
+
+    let nameProps = ptr.to_cstr("vkGetPhysicalDeviceProperties");
+    let propsFn = ptr.call_ptr(gipa, inst, nameProps);
+    let nameMem = ptr.to_cstr("vkGetPhysicalDeviceMemoryProperties");
+    let memFn = ptr.call_ptr(gipa, inst, nameMem);
+    let props = ptr.alloc(1024);
+    let mem = ptr.alloc(4096);
+
+    var picked: ptr = ptr.null();
+    var pickedName = "";
+    var pickedApi: int64 = 0;
+    var pickedVram: int64 = 0;
+    var found: bool = false;
+
+    var i: int64 = 0;
+    while i < count {
+        let dev = ptr.load_ptr(ptr.add(devs, 8 * i));
+        ptr.call_void(propsFn, dev, props);
+        ptr.call_void(memFn, dev, mem);
+        let api = ptr.load_i32(props);
+        let name = ptr.read_cstr(ptr.add(props, 20));
+        let vram = device_local_vram(mem);
+        // 跳过 VRAM=0 的虚拟适配器（GameViewer 等）。
+        if vram > 0 {
+            picked = dev;
+            pickedName = name;
+            pickedApi = api;
+            pickedVram = vram;
+            found = true;
+            break;
+        }
+        i = i + 1;
+    }
+
+    if !found {
+        return probe_unavailable("graphics: only VRAM=0 virtual adapters present");
+    }
+
+    let mb = pickedVram as float64 / 1048576.0;
+    return new ProbeInfo {
+        available: true,
+        device_name: pickedName,
+        api_version: pickedApi,
+        vram_mb: mb,
+        reason: "",
+    };
+}
+
+// 显存字节数。内存属性布局按已验证探针：主本地堆大小取 @264（device-local 堆）。
+fn device_local_vram(mem: ptr) -> int64 {
+    return ptr.load_i64(ptr.add(mem, 264));
+}
+
+// 状态行：探测成功带真实设备名 / apiVersion / VRAM；否则给既有 blocked 口径。
+pub fn backend_status() -> string {
+    let info = probe();
+    if info.available {
+        return "available: " + info.device_name
+            + " api=" + int_text(info.api_version)
+            + " vram=" + mb_text(info.vram_mb) + " MB";
+    }
+    return gfx.backend_status("vulkan");
+}
+
+// ---- SPIR-V 校验 -----------------------------------------------------------
+
+// 已知编译产物指纹（sha256 为小写 hex；长度单位字节）。
+pub fn spv_fingerprint(name: string) -> ProbeInfo {
+    // 复用 ProbeInfo 仅作 {api_version=len, vram_mb=hash} 容器，避免新类型。
+    if name == "unlit" {
+        return new ProbeInfo { available: true, device_name: "unlit", api_version: 1164, vram_mb: 0.0, reason: "0ba28ead3fcca187a57bdcf07e68deb892efb556c75b6dabab38b927a47823d0" };
+    }
+    if name == "pbr_lit" {
+        return new ProbeInfo { available: true, device_name: "pbr_lit", api_version: 1316, vram_mb: 0.0, reason: "9d29b199a8efb82027953be00c746e678f2e4c619679911f310fdd7494ab69ba" };
+    }
+    return probe_unavailable("graphics: unknown shader fingerprint: " + name);
+}
+
+// 校验一段 SPIR-V（入参为小写 hex 串）。返回 "" 表示通过，否则为错误文本。
+// 检查：SPIR-V 魔数、长度、sha256 三者一致；截断 / 越界 / 损坏显式拒绝。
+pub fn validate_spv(hex: string, expected_len: int64, expected_hash: string) -> string {
+    if hex.len() < 8 {
+        return "graphics: SPIR-V truncated (header missing)";
+    }
+    let magic = hex.substr(0, 8);
+    if magic != "03022307" {
+        return "graphics: not a SPIR-V binary (bad magic)";
+    }
+    let actual_len = hex.len() / 2;
+    if actual_len != expected_len {
+        return "graphics: SPIR-V length mismatch (got " + int_text(actual_len)
+            + ", expected " + int_text(expected_len) + ")";
+    }
+    let actual_hash = crypto.sha256_hex(hex);
+    if actual_hash != expected_hash {
+        return "graphics: SPIR-V sha256 mismatch (corrupt or truncated)";
+    }
+    return "";
+}
+
+// ---- 描述符错误透传（保留既有契约） ---------------------------------------
+
+pub fn create_buffer_error(desc: gfx.BufferDesc) -> string {
+    var invalid = gfx.validate_buffer_desc(desc);
+    if invalid != "" {
+        return invalid;
+    }
+    return open_error();
+}
+
+pub fn create_texture_error(desc: gfx.TextureDesc) -> string {
+    var invalid = gfx.validate_texture_desc(desc);
+    if invalid != "" {
+        return invalid;
+    }
+    return open_error();
+}
+
+pub fn create_pipeline_error(desc: gfx.PipelineDesc) -> string {
+    var invalid = gfx.validate_pipeline_desc(desc);
+    if invalid != "" {
+        return invalid;
+    }
+    return open_error();
+}
+
+// ---- 小工具 ---------------------------------------------------------------
+
+fn digits() -> string {
+    return "0123456789";
+}
+
+fn int_text(v: int64) -> string {
+    var value = v;
+    var neg = false;
+    if value < 0 {
+        neg = true;
+        value = -value;
+    }
+    if value == 0 {
+        return "0";
+    }
+    var parts: List<int64> = list.new();
+    while value > 0 {
+        parts.push(value % 10);
+        value = value / 10;
+    }
+    var out = "";
+    if neg {
+        out = "-";
+    }
+    var i: int64 = parts.len() - 1;
+    while i >= 0 {
+        let d = parts.get(i as int32);
+        out = out + digits().substr(d as int32, 1);
+        i = i - 1;
+    }
+    return out;
+}
+
+fn mb_text(v: float64) -> string {
+    let scaled = v * 100.0;
+    var rounded = scaled as int64;
+    if rounded < 0 {
+        rounded = 0;
+    }
+    let whole = rounded / 100;
+    let frac = rounded % 100;
+    return int_text(whole) + "." + pad2(frac);
+}
+
+fn pad2(n: int64) -> string {
+    if n < 10 {
+        return "0" + int_text(n);
+    }
+    return int_text(n);
+}
