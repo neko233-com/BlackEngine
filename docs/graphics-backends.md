@@ -101,18 +101,19 @@ graphics: backend "metal" not available in this build
    这同时验证了硬件 BC1 解码与软件解码（位复制展开）一致。wsc 的材质纹理 binding 从 0 改为
    接在 set 0 UBO 之后（此前与 UBO 撞 binding 0）。
 
-   深度附件调查（2026-12-11，`[blocked]`）：给上述管线加 `D32_SFLOAT` 深度附件后，
-   `vkCreateImage` 对**所有深度格式**返回 -11（`VK_ERROR_FORMAT_NOT_SUPPORTED`）：
-   `D16_UNORM`、`D32_SFLOAT`、`D24_UNORM_S8_UINT` 均如此；
-   `vkGetPhysicalDeviceImageFormatProperties` 同样返回 -11，而同参数的
-   `B8G8R8A8_UNORM + COLOR_ATTACHMENT` 返回 0。
-   对照实验：用 Vulkan-Headers 在 MSVC 下编译的等价 C 程序（同一 `vulkan-1.dll`、
-   同一 RTX 2080 SUPER、同一 apiVersion 1.4）对深度格式返回 0，且 `vkCreateImage` 成功。
-   已排除：格式枚举值（头文件实测 D32=126 / D16=124 / DEPTH_USAGE=0x20）、
-   结构体字段偏移（真实头文件 `offsetof` 对照）、物理设备选择（设备名确认为 RTX）、
-   可执行文件名（C 程序改名为 wang.exe 仍返回 0）。
-   结论：Wang FFI 进程里该驱动对深度格式的可见性与 C 进程不同，根因未定位。
-   查清前不写“深度已支持”；下一步查 loader/ICD 选择或驱动 profile。
+   深度附件（2026-12-11 更正）：此前 `[blocked] 驱动格式可见性异常` 的结论**错误**。
+   根因是自己把 `VK_IMAGE_TILING_LINEAR(1)` 当成 OPTIMAL 传了：深度格式不接受 LINEAR。
+   用 OPTIMAL(0) 重测，同一 Wang FFI 进程：
+   `vkGetPhysicalDeviceImageFormatProperties(D32, 2D, OPTIMAL, DEPTH_STENCIL)` 返回 0；
+   `vkGetPhysicalDeviceFormatProperties(D16/D32/D24S8)` 的 optimalTilingFeatures 含
+   `DEPTH_STENCIL_ATTACHMENT(0x400)`；`vkCreateImage` 成功。
+   **仍未解决**：一旦 subpass 真正引用深度附件，render pass 不产出任何输出（连颜色 clear
+   都没有），而 `vkCreateRenderPass` / `vkCreateFramebuffer` / `vkCreateGraphicsPipelines`
+   全部返回 0。已试：正确的 depth-stencil 字段偏移（flags@16 → depthTest@20 /
+   depthWrite@24 / compareOp@28）、loadOp CLEAR/LOAD、initialLayout UNDEFINED/ATTACHMENT、
+   compareOp LESS/ALWAYS、显式 subpass dependency、usage 0x20、OPTIMAL tiling，均无效。
+   下一步：可用的 validation layer 输出（本机有 `VK_LAYER_KHRONOS_validation`，但尚未配置出
+   debug callback / 日志），或一份 C 参考 render pass 逐步对照。深度支持不写成已实现。
 
 4. 无 Vulkan 环境时必须报 `graphics: Vulkan loader not found (vulkan-1.dll). Install current GPU drivers.`，不崩、不静默退回 soft。
 5. SPIR-V 入模前校验：魔数 `03022307`、长度、sha256 三重比对；截断 / 损坏显式拒绝。已登记指纹：`unlit.spv` 1164 B / `0ba28ead…47823d0`，`pbr_lit.spv` 1316 B / `9d29b199…ab69ba`。
