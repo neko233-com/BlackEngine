@@ -73,7 +73,8 @@ pixel 15 -> (128,128,100) Wang -> (128,128,100)
 - differential 溢出：参考实现判为无效；`etc2_block_valid` 镜像该判断，`etc2_decode_block` 做 clamp（已文档化的分歧）。
 - 交叉验证：用 detex 的参考解码器对 **64×64 官方测试纹理** 的全部 256 个块逐像素对比（模式分布 individual 132 / h 27 / planar 84 / t 13），最终 **0 mismatch**。过程中修出两个真实移植错误：T/H 低半字节基色应按 `v*17` 展开；H 模式的四个 paint 条目是 `base1±d, base2±d`（不是 T 模式的布局）。
 - 已知向量来自 detex 输出，写入 `tests/texture_etc2.test.wang`（4 模式各取一块，断言像素 0/5/9/15）。
-- 编码器 `planned`：当前只有解码。
+- 编码器已实现：每个 2×4 子块比较 individual（4-bit 基色 ×17）与 differential（5-bit 基色 + 3-bit 有符号差）两种基色，并对 8 张 modifier 表逐一搜索最优选择子；flip 两种布局按解码误差择优。
+- 编码验收：32×32 渐变 MAE = 6.62；编码块全部为合法 ETC2 块；64 个编码块交给 detex 解码与 Wang 解码逐像素一致（0 mismatch）；双跑字节一致。
 
 ## 8. ASTC
 
@@ -98,7 +99,7 @@ pixel 15 -> (128,128,100) Wang -> (128,128,100)
 | BC7 mode 6 编解码 | done | `tests/texture_bc7.test.wang` 6/6，解释器 + native；已知向量经 bc7decomp 与 GPU 硬件 BC7 解码器双重校验 |
 | BC7 其余模式 / ASTC | planned | 需官方位布局 + 外部校验器；本轮未做 |
 | ETC2 解码（全部 4 模式） | done | 与 detex 参考解码器 256 块逐像素一致；`texture_etc2` 4/4，解释器 + native |
-| ETC2 编码 | planned | 只有解码 |
+| ETC2 编码（individual/differential + 表搜索） | done | 渐变 MAE 6.62；编码块经 detex 解码 64/64 一致；`texture_etc2` 6/6，解释器 + native |
 | 软件光栅采样（UV 插值 + repeat，BC1/BC7） | done | `texture_sample` 3/3、`render_texture` 3/3（含 BC7 采样）、`texture_asset` 6/6，解释器 + native；`build/shots/texture-demo.png` 57788 B，PNG 签名有效 |
 | mipmap / 双线性 / GPU 采样器 | planned | 当前最近邻、每像素解码块 |
 

@@ -438,6 +438,12 @@ pub fn etc2_block_valid(bytes: List<int64>) -> bool
 pub fn etc2_decode_block(bytes: List<int64>) -> List<int64>
 pub fn etc2_size(w: int64, h: int64) -> int64
 pub fn etc2_decode_image(bytes: List<int64>, w: int64, h: int64) -> Image
+pub fn etc2_encode_block(px: List<int64>) -> List<int64>
+pub fn etc2_encode_image(img: Image) -> List<int64>
+pub fn etc2_image_mae(a: Image, b: Image) -> float64
+
+// core/texture.wang
+pub fn texture_from_etc2(w: int64, h: int64, data: List<int64>) -> Texture
 ```
 
 ### 4.10 `tools/mcp_registry.wang` + `editor/editor_mcp.wang`
