@@ -243,6 +243,42 @@ pub fn vl_step(vl: VirtualList)                               // 一帧：速度
 pub fn vl_draw(vl: VirtualList, b: BatchBuilder)               // 只喂批次，不 flush；与其余 UI 同批
 ```
 
+### 4.5 `camera/virtual_camera.wang`
+
+Cinemachine-style virtual cameras. Deterministic: `vcam_tick(v, dt)` reads no wall clock and no random source.
+
+```wang
+pub class Shot { position: Vec3; look: Vec3; up: Vec3; fov: float64; near: float64; far: float64; ortho: bool; ortho_size: float64; }
+pub class Damp1 { value: float64; velocity: float64; }
+pub class VirtualCamera { id: int64; name: string; active: bool; priority: int64; follow: Vec3; look_at: Vec3; has_follow: bool; has_look: bool; offset: Vec3; aim_offset: Vec3; pos: Vec3; look: Vec3; vel_pos: Vec3; vel_look: Vec3; damping: Vec3; dead_w: float64; dead_h: float64; fov: float64; near: float64; far: float64; ortho: bool; ortho_size: float64; impulse: Vec3; impulse_decay: float64; }
+pub class CameraBrain { vcams: List<VirtualCamera>; active_id: int64; out: Shot; prev: Shot; has_out: bool; has_prev: bool; blend_time: float64; blend_elapsed: float64; blend_style: string; switches: int64; }
+
+pub fn smooth_damp(current: float64, target: float64, velocity: float64, smooth_time: float64, dt: float64) -> Damp1
+pub fn vcam_new(id: int64, name: string) -> VirtualCamera
+pub fn vcam_set_follow(v: VirtualCamera, p: Vec3)
+pub fn vcam_set_look_at(v: VirtualCamera, p: Vec3)
+pub fn vcam_set_offset(v: VirtualCamera, p: Vec3)
+pub fn vcam_set_aim_offset(v: VirtualCamera, p: Vec3)
+pub fn vcam_set_damping(v: VirtualCamera, x: float64, y: float64, z: float64)
+pub fn vcam_set_dead_zone(v: VirtualCamera, w: float64, h: float64)
+pub fn vcam_set_priority(v: VirtualCamera, p: int64)
+pub fn vcam_set_active(v: VirtualCamera, on: bool)
+pub fn vcam_snap(v: VirtualCamera)                              // jump to targets, clear spring velocity
+pub fn vcam_add_impulse(v: VirtualCamera, x: float64, y: float64, z: float64)
+pub fn vcam_tick(v: VirtualCamera, dt: float64)                 // deterministic; no allocation
+pub fn vcam_shot(v: VirtualCamera) -> Shot
+pub fn shot_lerp(a: Shot, b: Shot, t: float64) -> Shot
+pub fn shot_to_camera(s: Shot) -> scene.Camera                 // bridge to the software renderer
+pub fn brain_new() -> CameraBrain
+pub fn brain_add(b: CameraBrain, v: VirtualCamera)
+pub fn brain_find(b: CameraBrain, id: int64) -> int64           // -1 when missing
+pub fn brain_get(b: CameraBrain, id: int64) -> VirtualCamera    // sentinel id=-1 when missing
+pub fn brain_set_active(b: CameraBrain, id: int64)
+pub fn brain_tick(b: CameraBrain, dt: float64) -> Shot          // select -> tick -> blend
+pub fn brain_blending(b: CameraBrain) -> bool
+pub fn brain_stats(b: CameraBrain) -> string
+```
+
 ## 5. Build & verify commands (no CI, local only)
 
 ```powershell
