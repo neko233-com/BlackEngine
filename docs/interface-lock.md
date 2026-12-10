@@ -334,14 +334,18 @@ CameraComponent props: 0-2 `follow_x/y/z` (writable), 3 `fov` (writable), 4 `pri
 
 ```wang
 pub class PrefabEntity { local_id: int64; name: string; mesh: Mesh; visible: bool; position: Vec3; rotation: Vec3; scale: Vec3; albedo: int64; asset: string; }
-pub class Prefab { name: string; entities: List<PrefabEntity>; }
+pub class NestedPrefab { local_id: int64; child: Prefab; offset: Vec3; }
+pub class Prefab { name: string; entities: List<PrefabEntity>; children: List<NestedPrefab>; }
 pub class InstanceEntity { local_id: int64; live_id: int64; asset_handle: int64; asset_path: string; }
-pub class PrefabInstance { prefab_name: string; entries: List<InstanceEntity>; next_id: int64; }
+pub class Override { local_id: int64; field: string; x: float64; y: float64; z: float64; v: int64; }
+pub class PrefabInstance { prefab_name: string; entries: List<InstanceEntity>; overrides: List<Override>; next_id: int64; }
 pub class PrefabDiff { added: int64; modified: int64; removed: int64; assets_swapped: int64; }
 
 pub fn prefab_new(name: string) -> Prefab
 pub fn prefab_from_scene(sc: Scene, name: string) -> Prefab          // local_id = entity id
 pub fn prefab_add(p: Prefab, local_id: int64, name: string, mesh: Mesh, pos: Vec3, albedo: int64) -> PrefabEntity
+pub fn prefab_add_nested(p: Prefab, local_id: int64, child: Prefab, offset: Vec3)
+pub fn prefab_flatten(p: Prefab) -> Prefab          // nested -> flat keys; top-level ids unchanged
 pub fn prefab_find(p: Prefab, local_id: int64) -> int64              // -1 when absent
 pub fn prefab_set_asset(p: Prefab, local_id: int64, path: string) -> bool
 pub fn prefab_asset(p: Prefab, local_id: int64) -> string
@@ -353,6 +357,10 @@ pub fn diff_add(acc: PrefabDiff, d: PrefabDiff)
 pub fn prefab_instantiate(p: Prefab, sc: Scene, mgr: AssetManager, first_id: int64) -> PrefabInstance
 pub fn prefab_apply(p: Prefab, inst: PrefabInstance, sc: Scene, mgr: AssetManager) -> PrefabDiff
 pub fn prefab_apply_all(p: Prefab, insts: List<PrefabInstance>, sc: Scene, mgr: AssetManager) -> PrefabDiff
+pub fn instance_override_count(inst: PrefabInstance) -> int64
+pub fn instance_set_vec(inst: PrefabInstance, local_id: int64, field: string, v: Vec3) -> bool   // field: position|rotation|scale
+pub fn instance_set_int(inst: PrefabInstance, local_id: int64, field: string, value: int64) -> bool // field: albedo|visible
+pub fn instance_clear_override(inst: PrefabInstance, local_id: int64, field: string) -> bool
 ```
 
 Asset rule: a non-empty template `asset` path is authoritative (changed path releases the old handle and loads the new one); an empty path means unmanaged, so the instance keeps its current asset.

@@ -41,9 +41,18 @@ pub class PrefabEntity {
     asset: string;
 }
 
+// A nested prefab slot inside a parent template. local_id namespaces the
+// child's flattened keys; offset is added to every child transform position.
+pub class NestedPrefab {
+    local_id: int64;
+    child: Prefab;
+    offset: bmath.Vec3;
+}
+
 pub class Prefab {
     name: string;
     entities: List<PrefabEntity>;
+    children: List<NestedPrefab>;
 }
 
 pub class InstanceEntity {
@@ -53,9 +62,21 @@ pub class InstanceEntity {
     asset_path: string;
 }
 
+// Per-instance override: wins over the template for one flattened entity.
+// field: position | rotation | scale | albedo | visible.
+pub class Override {
+    local_id: int64;
+    field: string;
+    x: float64;
+    y: float64;
+    z: float64;
+    v: int64;
+}
+
 pub class PrefabInstance {
     prefab_name: string;
     entries: List<InstanceEntity>;
+    overrides: List<Override>;
     next_id: int64;
 }
 
@@ -71,7 +92,153 @@ pub class PrefabDiff {
 // ---------------------------------------------------------------------------
 
 pub fn prefab_new(name: string) -> Prefab {
-    return new Prefab { name: name, entities: list.new() };
+    return new Prefab { name: name, entities: list.new(), children: list.new() };
+}
+
+pub fn prefab_add_nested(p: Prefab, local_id: int64, child: Prefab, offset: bmath.Vec3) {
+    p.children.push(new NestedPrefab { local_id: local_id, child: child, offset: offset });
+}
+
+// Composite key namespace. Top-level entity keys are unchanged; nested keys are
+// parent_ns * KEY_MULT + local_id (depth <= 3 stays inside int64). Entity ids
+// should stay below KEY_MULT to avoid collisions with top-level keys.
+let KEY_MULT: int64 = 1000003;
+
+fn flatten_into(p: Prefab, out: Prefab, parent_ns: int64, offset: bmath.Vec3) {
+    var i: int64 = 0;
+    while i < p.entities.len() {
+        let te = p.entities.get(i as int32);
+        var key = te.local_id;
+        if parent_ns >= 0 {
+            key = parent_ns * KEY_MULT + te.local_id;
+        }
+        out.entities.push(new PrefabEntity {
+            local_id: key,
+            name: te.name,
+            mesh: te.mesh,
+            visible: te.visible,
+            position: bmath.v3_add(te.position, offset),
+            rotation: te.rotation,
+            scale: te.scale,
+            albedo: te.albedo,
+            asset: te.asset,
+        });
+        i += 1;
+    }
+    var j: int64 = 0;
+    while j < p.children.len() {
+        let nc = p.children.get(j as int32);
+        var child_ns = nc.local_id;
+        if parent_ns >= 0 {
+            child_ns = parent_ns * KEY_MULT + nc.local_id;
+        }
+        flatten_into(nc.child, out, child_ns, bmath.v3_add(offset, nc.offset));
+        j += 1;
+    }
+}
+
+// Expand nested prefabs into one flat entity list (assets included).
+pub fn prefab_flatten(p: Prefab) -> Prefab {
+    let out = prefab_new(p.name);
+    flatten_into(p, out, -1, bmath.v3(0.0, 0.0, 0.0));
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// per-instance overrides
+// ---------------------------------------------------------------------------
+
+fn override_find(inst: PrefabInstance, local_id: int64, field: string) -> int64 {
+    var i: int64 = 0;
+    while i < inst.overrides.len() {
+        let o = inst.overrides.get(i as int32);
+        if o.local_id == local_id && o.field == field {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn instance_override_count(inst: PrefabInstance) -> int64 {
+    return inst.overrides.len() as int64;
+}
+
+pub fn instance_set_vec(inst: PrefabInstance, local_id: int64, field: string, v: bmath.Vec3) -> bool {
+    if instance_find(inst, local_id) < 0 {
+        return false;
+    }
+    let i = override_find(inst, local_id, field);
+    if i >= 0 {
+        let o = inst.overrides.get(i as int32);
+        o.x = v.x;
+        o.y = v.y;
+        o.z = v.z;
+    } else {
+        inst.overrides.push(new Override { local_id: local_id, field: field, x: v.x, y: v.y, z: v.z, v: 0 });
+    }
+    return true;
+}
+
+pub fn instance_set_int(inst: PrefabInstance, local_id: int64, field: string, value: int64) -> bool {
+    if instance_find(inst, local_id) < 0 {
+        return false;
+    }
+    let i = override_find(inst, local_id, field);
+    if i >= 0 {
+        inst.overrides.get(i as int32).v = value;
+    } else {
+        inst.overrides.push(new Override { local_id: local_id, field: field, x: 0.0, y: 0.0, z: 0.0, v: value });
+    }
+    return true;
+}
+
+pub fn instance_clear_override(inst: PrefabInstance, local_id: int64, field: string) -> bool {
+    let i = override_find(inst, local_id, field);
+    if i < 0 {
+        return false;
+    }
+    inst.overrides.remove(i as int32);
+    return true;
+}
+
+fn apply_overrides(e: scene.Entity, inst: PrefabInstance, local_id: int64) -> bool {
+    var changed = false;
+    var i: int64 = 0;
+    while i < inst.overrides.len() {
+        let o = inst.overrides.get(i as int32);
+        if o.local_id == local_id {
+            if o.field == "position" {
+                if e.transform.position.x != o.x || e.transform.position.y != o.y || e.transform.position.z != o.z {
+                    e.transform.position = bmath.v3(o.x, o.y, o.z);
+                    changed = true;
+                }
+            } else if o.field == "rotation" {
+                if e.transform.rotation.x != o.x || e.transform.rotation.y != o.y || e.transform.rotation.z != o.z {
+                    e.transform.rotation = bmath.v3(o.x, o.y, o.z);
+                    changed = true;
+                }
+            } else if o.field == "scale" {
+                if e.transform.scale.x != o.x || e.transform.scale.y != o.y || e.transform.scale.z != o.z {
+                    e.transform.scale = bmath.v3(o.x, o.y, o.z);
+                    changed = true;
+                }
+            } else if o.field == "albedo" {
+                if e.material.albedo != o.v {
+                    e.material.albedo = o.v;
+                    changed = true;
+                }
+            } else if o.field == "visible" {
+                let want = o.v != 0;
+                if e.visible != want {
+                    e.visible = want;
+                    changed = true;
+                }
+            }
+        }
+        i += 1;
+    }
+    return changed;
 }
 
 pub fn prefab_from_scene(sc: scene.Scene, name: string) -> Prefab {
@@ -210,15 +377,17 @@ fn spawn_one(te: PrefabEntity, sc: scene.Scene, mgr: assets.AssetManager, id: in
 }
 
 pub fn prefab_instantiate(p: Prefab, sc: scene.Scene, mgr: assets.AssetManager, first_id: int64) -> PrefabInstance {
+    let flat = prefab_flatten(p);
     var entries: List<InstanceEntity> = list.new();
+    var ov: List<Override> = list.new();
     var id = first_id;
     var i: int64 = 0;
-    while i < p.entities.len() {
-        entries.push(spawn_one(p.entities.get(i as int32), sc, mgr, id));
+    while i < flat.entities.len() {
+        entries.push(spawn_one(flat.entities.get(i as int32), sc, mgr, id));
         id += 1;
         i += 1;
     }
-    return new PrefabInstance { prefab_name: p.name, entries: entries, next_id: id };
+    return new PrefabInstance { prefab_name: p.name, entries: entries, overrides: ov, next_id: id };
 }
 
 // ---------------------------------------------------------------------------
@@ -262,23 +431,32 @@ fn sync_fields(e: scene.Entity, te: PrefabEntity) -> bool {
 
 // Reconcile one instance with the template. Mutates sc, inst and mgr.
 pub fn prefab_apply(p: Prefab, inst: PrefabInstance, sc: scene.Scene, mgr: assets.AssetManager) -> PrefabDiff {
+    let flat = prefab_flatten(p);
     let diff = diff_new();
 
     var i: int64 = 0;
-    while i < p.entities.len() {
-        let te = p.entities.get(i as int32);
+    while i < flat.entities.len() {
+        let te = flat.entities.get(i as int32);
         let idx = instance_find(inst, te.local_id);
         if idx < 0 {
             let ie = spawn_one(te, sc, mgr, inst.next_id);
             inst.next_id += 1;
             inst.entries.push(ie);
+            let nli = scene_find(sc, ie.live_id);
+            if nli >= 0 {
+                apply_overrides(sc.entities.get(nli as int32), inst, te.local_id);
+            }
             diff.added += 1;
         } else {
             let ie = inst.entries.get(idx as int32);
             let li = scene_find(sc, ie.live_id);
             if li >= 0 {
                 let e = sc.entities.get(li as int32);
-                if sync_fields(e, te) {
+                var changed = sync_fields(e, te);
+                if apply_overrides(e, inst, te.local_id) {
+                    changed = true;
+                }
+                if changed {
                     diff.modified += 1;
                 }
             }
@@ -298,7 +476,7 @@ pub fn prefab_apply(p: Prefab, inst: PrefabInstance, sc: scene.Scene, mgr: asset
     var j: int32 = 0;
     while j < inst.entries.len() {
         let ie = inst.entries.get(j);
-        if prefab_find(p, ie.local_id) < 0 {
+        if prefab_find(flat, ie.local_id) < 0 {
             let li = scene_find(sc, ie.live_id);
             if li >= 0 {
                 sc.entities.remove(li as int32);
@@ -310,6 +488,16 @@ pub fn prefab_apply(p: Prefab, inst: PrefabInstance, sc: scene.Scene, mgr: asset
             diff.removed += 1;
         } else {
             j += 1;
+        }
+    }
+
+    // drop overrides whose template entity no longer exists
+    var k: int32 = 0;
+    while k < inst.overrides.len() {
+        if prefab_find(flat, inst.overrides.get(k).local_id) < 0 {
+            inst.overrides.remove(k);
+        } else {
+            k += 1;
         }
     }
     return diff;

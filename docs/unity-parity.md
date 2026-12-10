@@ -38,7 +38,7 @@
 | 阴影 | `partial` | 逐片元 2×2 PCF，512 阴影图；无 PCF 大核、无 PCSS |
 | VirtualCamera / CameraBrain（对标 Cinemachine） | `partial` | 临界阻尼跟随、dead zone、优先级混合、impulse 已落地：`tests/virtual_camera.test.wang` 6/6（解释器 + native AOT，双跑逐位一致）；正交输出字段已带，编辑器/游戏接线 `planned` |
 | Component 挂载模型 | `partial` | `core/component.wang`：接口 + 注册表 attach/replace/detach/query/tick；热重载快照可移植；编辑器 `c` 键挂载 camera 组件、移动同步、删除卸载。8 测试（解释器 + native）。缺 archetype 与强类型 getter |
-| Prefab / 运行时热更（新增、修改、换资源） | `partial` | `scene/prefab.wang`：模板实例化 fresh id、diff add/modify/remove、asset 引用计数替换、YAML 编辑后对活实例热更。5 测试（解释器 + native）。嵌套 prefab / 单实例 override / 编辑器面板未做 |
+| Prefab / 运行时热更（新增、修改、换资源） | `partial` | `scene/prefab.wang`：模板实例化 fresh id、diff add/modify/remove、asset 引用计数替换、YAML 编辑后对活实例热更。11 测试（解释器 + native）。嵌套 Prefab 展开 + 单实例 override 已落地；编辑器面板未做 |
 | Texture compression (BC / ASTC / ETC) | `partial` | BC1 编解码 + 纹理 asset 路径缓存/引用计数/运行期换图 + 软件光栅 UV 采样已落地（17 测试，解释器 + native，PNG 实拍）；BC7 mode 6 编解码经外部参考解码器校验（6 测试）；BC7 其余模式/ASTC/ETC2 与 GPU 采样器 `planned` |
 | UI framework（Canvas/锚点/图集/合批/事件/虚拟列表） | `done` | 基础控件 200 个 640×360 整屏批次 = 1；虚拟列表 native AOT 实测：10 万/100 万驻留同为 20 行，640×360 P50 1.60 / P99 2.39 ms，`scroll_to_index` 三对齐落点 0 px，整屏批次仍 = 1；宿主 RSS 未测（引擎记账留存口径） |
 | Text / Text3D（点阵 + 排版） | `partial` | 内置 5×7 ASCII 32–126 点阵；`\n` 换行 / 最大宽度折行 / 左中右对齐 / 行距字距；Text3D billboard（面向相机）与固定朝向两模式，距离尺寸校正；同材质文本与其余 UI 合批，100 文本图元提交 1 次 draw call；SDF 矢量字形与真 GPU 实例化 `planned` |
