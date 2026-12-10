@@ -36,6 +36,10 @@
 |---|---|---|
 | 软件光栅渲染（透视/深度/剔除/方向光） | `done` | 640×360 39 ms / 320×180 13 ms，debug native |
 | 阴影 | `partial` | 逐片元 2×2 PCF，512 阴影图；无 PCF 大核、无 PCSS |
+| VirtualCamera / CameraBrain（对标 Cinemachine） | `partial` | 临界阻尼跟随、dead zone、优先级混合、impulse 已落地：`tests/virtual_camera.test.wang` 6/6（解释器 + native AOT，双跑逐位一致）；正交输出字段已带，编辑器/游戏接线 `planned` |
+| Component 挂载模型 | `planned` | 当前实体是显式结构体列表；挂载式组件是目标方向，尚未落地 |
+| Prefab / 运行时热更（新增、修改、换资源） | `planned` | 数据层已备：YAML 场景格式 v1（纯 Wang 读写，AOT 一致）；差量应用与资源替换未接 |
+| Texture compression (BC / ASTC / ETC) | `planned` | 渲染器当前为纯色材质，无纹理采样通道 |
 | UI framework（Canvas/锚点/图集/合批/事件/虚拟列表） | `done` | 基础控件 200 个 640×360 整屏批次 = 1；虚拟列表 native AOT 实测：10 万/100 万驻留同为 20 行，640×360 P50 1.60 / P99 2.39 ms，`scroll_to_index` 三对齐落点 0 px，整屏批次仍 = 1；宿主 RSS 未测（引擎记账留存口径） |
 | Text / Text3D（点阵 + 排版） | `partial` | 内置 5×7 ASCII 32–126 点阵；`\n` 换行 / 最大宽度折行 / 左中右对齐 / 行距字距；Text3D billboard（面向相机）与固定朝向两模式，距离尺寸校正；同材质文本与其余 UI 合批，100 文本图元提交 1 次 draw call；SDF 矢量字形与真 GPU 实例化 `planned` |
 | 骨骼动画 / 蒙皮 | `planned` | — |
@@ -56,6 +60,8 @@
 | Unity 功能面 | 状态 | 备注 / 证据 |
 |---|---|---|
 | Windows x64 原生打包 | `done` | 三产物 zip 0.23 MB + SHA256 |
+| 零托管运行时验收 | `done` | `scripts/verify_runtime.ps1` 解析 PE 导入表：产物仅 `kernel32` / `ws2_32` / `msvcrt`，managed=0；合成 `mscoree`/`coreclr` PE 必 FAIL |
+| 场景数据格式 | `done` | 行格式 v1 + YAML v1（`scene_io_yaml.wang`，读写纯 Wang，解释器与 AOT 一致，save→load→save 字节相同） |
 | D3D12 真 GPU | `not-planned` | D3D12 is not planned; Vulkan is the single native graphics backend |
 | Vulkan (Windows) | `partial` | instance / 物理设备枚举 / 设备名 / apiVersion / 显存探测打通（RTX 2080 SUPER，7987.00 MB）；离屏 clear 回读打通；图形管线 + 三角形绘制回读 `[blocked]`：`vkCreateGraphicsPipelines` 返回 -13，颜色附件格式位与描述符/UBO/采样器待排查 |
 | Vulkan (Android) | `partial` | 后端注册表 + 显式拒绝文本；缺 NDK 交叉工具链与 FFI |

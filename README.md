@@ -63,7 +63,9 @@
 | `render/shade` | Lambert + ambient、按亮度缩放 packed RGB | `[implemented]` |
 | `render/shadow` | 正交光空间深度 pass + 单纹素采样 | `[implemented]`；PCF/软阴影 `[planned]` |
 | `render/pipeline` | `render_scene` + RenderStats（三角/像素/ms） | `[implemented]` |
-| `ui/*` | 5x7 点阵字体 + 烘焙字形图集、脏标记合批、锚点布局、射线事件、控件集 | `[implemented]`；整屏总批次 = 1（含文字）；滚动列表、clip 矩形 `[planned]` |
+| `ui/*` | 5x7 点阵字体 + 烘焙字形图集、脏标记合批、锚点布局、射线事件、控件集、虚拟列表 | `[implemented]`；整屏总批次 = 1（含文字）；虚拟列表 `virtual_list.wang`（行复用池 + 可见区裁剪）；clip 矩形 `[planned]` |
+| `camera/*` | VirtualCamera + CameraBrain（对标 Cinemachine） | `[implemented]` 核心：阻尼跟随、dead zone、优先级混合、impulse（6 测试，解释器 + native）；正交输出字段已带 |
+| `editor/scene_io_yaml` | YAML 场景读写（纯 Wang 读写器） | `[implemented]`：4 测试，解释器 + native；不依赖 builtin yaml（AOT 版本是扁平最小解析器） |
 | `platform/*` | 单接口 + 7 后端注册表，未实现显式报错 | `soft` `[implemented]`，其余见矩阵 |
 | `editor/*` | Unity 式五区布局、Hierarchy/Inspector/视口/Console、场景存读 | `[implemented]`；Inspector 只读、gizmo 拖拽、Play 模拟 `[planned]` |
 | `game/*` | 3D 平台跳跃样例（物理、金币、胜负、跟随相机、HUD） | 见 `docs/lane-notes/game.md` |
@@ -95,6 +97,7 @@
 
 ```
 src/core/      数学、场景数据、帧缓冲、PNG
+src/camera/    虚拟相机 + CameraBrain（对标 Cinemachine）
 src/render/    光栅、着色、阴影、管线、后端注册表
 src/ui/        字体、图集、合批、事件、Canvas、控件
 src/platform/  跨平台抽象 + 7 个后端（1 个能跑，6 个显式拒绝）
