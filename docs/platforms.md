@@ -56,7 +56,7 @@ $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - 测试：platform 车道 `result: 10 passed, 0 skipped, 0 failed, 10 total`（d3d12 绑定契约 2 个用例随移除删除）；引擎全量 `result: 110 passed, 0 skipped, 0 failed, 110 total`。
 - native 产物：7 个后端逐一打印能力表或显式错误；`soft` 真渲染一帧并落 PNG
   （`build/shots/platform-soft.png`，PNG 签名 `137 80 78 71`）。
-- 打包（`scripts/pack.ps1`，0.2.0）：hub / editor / mario 三 exe + zip，hub smoke 出帧；
+- 打包（`scripts/pack.ps1`，0.3.0）：hub / editor / mario 三 exe + zip，hub smoke 出帧；
   编辑器重建后 headless 跑通，落 `build/shots/editor.png`（三栏 / gizmo / Inspector / Console）。
 
 ## 4. 边界声明

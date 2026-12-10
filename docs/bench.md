@@ -93,9 +93,9 @@
 
 实测线性度参考：列表布局 5000/1000 ≈ 5.4×，绘制 5000/1000 ≈ 4.8×，与 O(n) 相符，未观察到 O(n²) 放大。
 
-## 4. 与 UGUI 已知性能病的对照
+## 4. 与 Unity UGUI 已知性能病的对照（UGUI 是对照对象，本项目称 UI framework）
 
-| 关注点 | UGUI 常见行为 | BlackEngine 实测/现状 | 判定 |
+| 关注点 | Unity UGUI 常见行为（对照） | BlackEngine UI framework 实测/现状 | 判定 |
 |---|---|---|---|
 | 合批粒度 | 按图集/材质打断；不同图集或材质各自成批；顶点色可合批 | 同一 `atlas_id` 的四边形合并为一批；控件色差走顶点色，不因此拆批；50–1000 控件 `geom_calls` 恒为 1 | 几何侧已避开 |
 | per-widget draw call | 未合批时每个 Graphic 一个 call | 几何只有 1 个 call；但文字每控件一次栅格，`total_calls = 1 + text_raster` | 部分：几何已合批，文字未合批 |
@@ -106,7 +106,7 @@
 
 1. **文字未做图集合批**：每个带文字的控件在绘制 pass 里直接栅格字形，`total_calls` 随文字控件数线性增长（1000 控件 → 501 个 call）。字形图集缓存/跨控件复用为 `[planned]`（`ui/batch.wang` 注释：glyph atlas batching）。
 2. **几何图集是占位**：当前四边形 `atlas_id=-1`，走纯色填充快路径；真实纹理图集、UV 采样、裁切/Mask 打断合批尚未落地。
-3. **无 GPU 后端**：所有光栅在纯 Wang 软件路径；D3D12/Vulkan/Metal/WebGPU 均 `[blocked]`（见 `docs/interface-lock.md` §6）。表内 draw call 是软件批次计数，不等同 GPU 硬件 call。
+3. **无 GPU 后端**：所有光栅在纯 Wang 软件路径；Vulkan/Metal/WebGPU 均 `[blocked]`（D3D12 `not-planned`）（见 `docs/interface-lock.md` §6）。表内 draw call 是软件批次计数，不等同 GPU 硬件 call。
 4. **PNG 无压缩**：stored DEFLATE，640×360 编码 270.0ms、0.66 MB；压缩编码与增量写盘未实现。
 5. **3D 帧时间随像素增长明显**：1280×720 单帧 311.3ms；阴影为逐片元采样，像素填充是主要成本。
 6. **计时分辨率仅 ms**：sub-ms 布局/绘制靠内重复平均，小数值存在量化噪声；高精度（ns/rdtsc）计时为 `[planned]`。

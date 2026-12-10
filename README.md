@@ -3,9 +3,9 @@
 纯 Wang 写的 3D 游戏引擎。core + editor 双模块，Unity 式多模块划分，但**不是** Unity 兼容层：没有 `GameObject`/`MonoBehaviour`，没有 C# 运行时，没有场景图包袱。
 
 - 语言：100% Wang（`*.wang`），仓库内零 C++/C#/Rust。
-- 渲染：自带软件光栅器（透视投影、1/z 深度缓冲、背面剔除、方向光、阴影贴图）。真 GPU 后端（D3D12/Vulkan/Metal/WebGPU）是接口 + 显式报错，见下方矩阵。
-- UI：官方默认 UGUI 级系统——Canvas/锚点/布局组/图集/合批/射线检测/事件，脏标记驱动，几何层压到 **1 个 draw call**。
-- 平台：Windows x64 native 实测通过；其余平台按矩阵如实标注。
+- 渲染：自带软件光栅器（透视投影、1/z 深度缓冲、背面剔除、方向光、阴影贴图）。真 GPU 后端（Vulkan / Metal / WebGPU，三套各管一片）是接口 + 显式报错，D3D12 `not-planned`，见下方矩阵。
+- UI：官方默认 **UI framework（UI 框架）**——Canvas/锚点/布局组/图集/合批/射线检测/事件，脏标记驱动，几何层压到 **1 个 draw call**。
+- 平台：Windows x64 原生执行实测通过；wasm 产物**只服务 web（浏览器）目标**（实验性、只出单帧、不可实时）；其余平台按矩阵如实标注。
 - 热更：Wang 语言自带 `.wanglib` + `hot var` 字段级状态迁移（未在本轮引擎里接线，`[planned]`）。
 
 ## 快速开始（全本地，无 CI）
@@ -27,15 +27,29 @@
 | 平台 | 图形后端 | 状态 | 编译需要 | 运行需要 |
 |---|---|---|---|---|
 | Windows x64 | 软件光栅（`soft`） | **实测通过** | Wang CLI（Cranelift，无 MSVC） | 无外部运行时 |
-| Windows x64 | D3D12 | `[blocked]` 需 Wang 原生 FFI（AOT 拒 `extern fn`，无动态加载 DLL 机制） | — | — |
-| Android | Vulkan | `[blocked]` 无 NDK 交叉工具链 + 无 FFI（`wang targets` 报 missing compiler） | NDK | — |
-| iOS | Metal | `[blocked]` 无 Xcode 交叉工具链 + 无 FFI | Xcode | — |
-| Web (wasm32) | 软件帧缓冲 | **能出确定性帧**（320×180 帧 hash 与 native 逐位一致），但端到端 17.42 s/帧 → 只可做校验，不可实时 | wasm 目标 | 浏览器/Node |
-| Web (wasm32) | WebGPU | `[blocked]` wasm 宿主无 GPU 桥（`platform_open` 显式返回 `has_gpu=false`） | — | — |
+| Windows x64 | **Vulkan（唯一 GPU 后端）** | `[blocked]` 需 Wang 原生 FFI（`vkCreateInstance` 动态加载；AOT 拒 `extern fn`） | Wang CLI | 系统 `vulkan-1.dll` + 驱动 |
+| Android | Vulkan | `[blocked]` 无 NDK 交叉工具链 + 无 FFI（`wang targets` 报 missing compiler） | Wang CLI + NDK | 系统 Vulkan 驱动 |
+| iOS | Metal | `[blocked]` 无 Xcode 交叉工具链 + 无 FFI；MSL 源可跨平台生成，`metallib` 必须 macOS + Xcode | `wsc` + Xcode `metal`（仅 macOS） | Metal 系统框架 |
+| Web (wasm32) | 软件帧缓冲 | 实测通过（**仅 web 目标单帧校验**；实验性、不可实时）：320×180 端到端 17.42 s，帧 hash 与 native 逐位一致 | wasm 目标（仅 web） | 浏览器 / Node |
+| Web (wasm32) | WebGPU | `[blocked]` wasm 宿主无 GPU 桥（`platform_open` 显式返回 `has_gpu=false`） | `wsc`（产 WGSL，可离线） | 浏览器 WebGPU |
 | 微信小游戏 | 小游戏 adapter | `[planned]` 依赖 wasm + adapter，当前 wasm 实验性 | — | — |
 | Switch (NX) | NVN | `[blocked]` 需 Nintendo NDA SDK，公开仓库拿不到头文件与工具链 | — | — |
 
+> wasm 产物只服务 web（浏览器）目标；Windows / Android / iOS / Switch / 微信等其他平台均为原生执行路径，不经 wasm。
+
 "零依赖"口径：**运行时不依赖厂商运行时/SDK**（不是"不需要工具链"）。`soft` 后端产物是单个 exe，不依赖 MSVC 运行库、不依赖引擎源码目录。
+
+### 编译期需要什么 / 运行期需要什么
+
+| 环节 | 编译期（构建机） | 运行期（产物） |
+|---|---|---|
+| 引擎本体（`soft` 后端） | Wang CLI（Cranelift native AOT，**不需要 MSVC**） | **无**：单个 exe，不依赖 MSVC 运行库 / 引擎源码目录 / CLR / JVM / Node |
+| Shader 编译（主链） | `wsc` —— 自研 **Wang Shader**（`*.wshader`）编译器，纯 Wang 实现，独立仓库 `wang-shader-compiler`，**零外部 shader 编译器**；不是 HLSL 方言 | **无**：产物内嵌 SPIR-V / WGSL 文本 / MSL 源 |
+| Shader 编译（iOS `metallib`，可选） | Xcode `metal`（仅 macOS）；默认走运行时 `newLibraryWithSource`，则不需要 | **无**：产物内嵌 SPIR-V / WGSL 文本 / MSL 源 |
+| GPU 后端（Vulkan / Metal） | Wang CLI + 平台 SDK（可选 Vulkan SDK / NDK / Xcode） | 系统图形 DLL / 驱动（非托管运行时） |
+
+> 边界重复一次：**运行期零托管运行时依赖**这条不因 Shader 工具链而破例。Shader 工具只在构建机出现；产物里没有编译器、没有解释器、没有运行时。
+
 
 ## 能力状态（与代码一一对应）
 
@@ -64,12 +78,12 @@
 | cube 场景 640×360 | 24–27 ms（逐片元阴影 + 2×2 PCF） | `.\tools\be.ps1 render` |
 | cube 场景 320×180 | 12 ms | 同上 |
 | PNG 编码 640×360 | 270 ms（stored DEFLATE，为验证而生） | `.\scripts\bench.ps1` |
-| UGUI 整屏 200 控件 640×360 | **5 ms，总批次 = 1**（几何 + 字形同一批） | 同下 |
-| UGUI 整屏 200 控件 320×180 | **3 ms，总批次 = 1** | 同上 |
+| UI framework 整屏 200 控件 640×360 | **5 ms，总批次 = 1**（几何 + 字形同一批） | 同下 |
+| UI framework 整屏 200 控件 320×180 | **3 ms，总批次 = 1** | 同上 |
 | 1000 控件布局 | 0.09 ms（5000 控件 0.49 ms，线性无 O(n²)） | `.\scripts\bench.ps1` |
 | 编辑器整帧 | 59 ms 首帧 / 42 ms 复用帧 | `.\build\editor\blackengine.exe` |
 | 马里奥 240 帧 | 6/6 金币、`status=win`、双跑 hash 逐位相同 | `.\build\mario\blackengine.exe --frames 240` |
-| Web wasm 320×180 单帧 | 17.42 s（引擎内 setup 1849 ms + raster 3287 ms），hash 与 native 一致 | `node src\web\web_smoke.mjs build\wasm` |
+| Web 目标 wasm 320×180 单帧（实验性） | 17.42 s（引擎内 setup 1849 ms + raster 3287 ms），hash 与 native 一致 | `node src\web\web_smoke.mjs build\wasm` |
 | native AOT vs 解释器 | ~300 M ops/s vs ~0.33 M ops/s（约 900×） | — |
 
 不变式断言（`.\scripts\bench.ps1` 会打印 PASS/FAIL）：几何批次恒为 1、5000 控件布局 < 6×1000、同场景双渲染 hash 相等、复用帧 hash 相等。全 PASS。

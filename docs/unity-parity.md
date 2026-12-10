@@ -1,0 +1,86 @@
+# Unity 7 功能对齐矩阵
+
+本文是**状态账本**，不是路线图宣传。每一项只有四种取值：
+
+- `done` —— 本机实测通过，有可复跑命令与数字
+- `partial` —— 部分可用，边界写在备注
+- `planned` —— 未开始，不给时间承诺
+- `not-planned` —— 明确不做，附原因
+
+**"Unity 有的全都有"这句话不成立，也不写进本文。** 本轮（第六轮）只承诺 5 项落地：PackageManager、`be-simulator` 插件、CPU 粒子、Wang Shader（`*.wshader`）编译链、Build 面板。表中其余项一律 `planned`。
+
+---
+
+## A. 编辑器
+
+| Unity 功能面 | 状态 | 备注 / 证据 |
+|---|---|---|
+| Hierarchy 面板 | `done` | 实体树 + 选中高亮；层级嵌套 `planned` |
+| Scene 视口 | `done` | 离屏渲染 + 网格地面 + 选中描边；视角操作 `partial` |
+| Inspector 面板 | `partial` | 只读展示 rgb/Pos/Rot/Scl/Visible；本轮改全称命名；可编辑字段 `planned` |
+| Console 面板 | `done` | 日志行渲染；过滤/搜索 `planned` |
+| Project 面板 | `planned` | D1 本轮加目录+文件列表，缩略图 `planned` |
+| 面板拖拽停靠 / 浮动 / 布局保存 | `planned` | D1 承诺项 |
+| Play / Edit 模式分离 + 回滚 | `planned` | D1 承诺项 |
+| Undo / Redo 命令栈 | `planned` | D1 承诺项，覆盖 Transform 与选中 |
+| Gizmo 拖拽（Translate/Rotate/Scale） | `planned` | D1 承诺项；gizmo 已能画，拖拽未接 |
+| 拖拽赋引用 | `planned` | — |
+| 右键菜单 / 框选 / 多选 | `planned` | 多选数据结构已在（`selected` 列表），交互未接 |
+| Prefab / 变体 | `planned` | — |
+| 场景视图烘焙光照 | `not-planned` | 无 GPU compute 通道前无意义 |
+| 编辑器扩展 API（自定义窗口/Inspector） | `planned` | 依赖 `.asmdef` + 包管理 |
+
+## B. 运行时
+
+| Unity 功能面 | 状态 | 备注 / 证据 |
+|---|---|---|
+| 软件光栅渲染（透视/深度/剔除/方向光） | `done` | 640×360 39 ms / 320×180 13 ms，debug native |
+| 阴影 | `partial` | 逐片元 2×2 PCF，512 阴影图；无 PCF 大核、无 PCSS |
+| UI framework（Canvas/锚点/图集/合批/事件/虚拟列表） | `done` | 基础控件 200 个 640×360 整屏批次 = 1；虚拟列表 native AOT 实测：10 万/100 万驻留同为 20 行，640×360 P50 1.60 / P99 2.39 ms，`scroll_to_index` 三对齐落点 0 px，整屏批次仍 = 1；宿主 RSS 未测（引擎记账留存口径） |
+| Text / Text3D（点阵 + 排版） | `partial` | 内置 5×7 ASCII 32–126 点阵；`\n` 换行 / 最大宽度折行 / 左中右对齐 / 行距字距；Text3D billboard（面向相机）与固定朝向两模式，距离尺寸校正；同材质文本与其余 UI 合批，100 文本图元提交 1 次 draw call；SDF 矢量字形与真 GPU 实例化 `planned` |
+| 骨骼动画 / 蒙皮 | `planned` | — |
+| 粒子系统 | `partial` | CPU 模拟（重力/阻力/吸引子/平面碰撞/寿命与大小颜色曲线）+ SoA 零分配池 + 软件单批 billboard 提交；10 万粒子 640×360 native AOT P50 103.0 / P99 115.0 ms，池分配 0，draw call 1，160 B/粒子 ≈15.26 MB；GPU compute 模拟与 GPU 实例化渲染 `planned`，详见 `docs/particles.md` |
+| Shader（Wang Shader `*.wshader` → SPIR-V / WGSL / MSL） | `partial` | 口径定案：**不兼容 HLSL，重设计自有语言 Wang Shader**（替代品不是方言）；自研 `wsc`（纯 Wang，独立仓库 `wang-shader-compiler`），SPIR-V / WGSL / MSL 三发射器，**D3D12 已移出路线（`not-planned`，无 DXIL/DXC）**。W1 前端（词法/语法/AST/语义/注解/std140/format）在跑；W2 IR+反射 JSON / W3 SPIR-V / W4 WGSL+MSL / W5 真 GPU 联调全部 `planned`；内建 shader 预览图 `planned`。详见 `docs/shader.md` |
+| 后处理（Bloom/AA/色调映射） | `planned` | 依赖 GPU 通道 |
+| 物理（刚体/碰撞/关节） | `partial` | 只有 AABB 与平台跳跃用的简化碰撞，无刚体求解器 |
+| 音频 | `planned` | — |
+| 输入（键鼠/触摸/手柄） | `partial` | 内存事件队列可跑（马里奥脚本注入），未接宿主窗口 |
+| 资源管线 / AssetBundle | `partial` | 引用计数句柄（多处 acquire，计数归零才释放）+ 路径缓存（同路径不重复读盘）+ 缺失路径显式错误不 panic + 释放后可重载；`.assetbundle` 打包/序列化与真实 FS 读取 `planned`；见 `src/assets/manager.wang` |
+| 热重载（dev 路径） | `done` | 50/50 发布、**P50 5 ms / P99 7 ms**、状态逐位保留、类型不兼容拒绝并保留旧模块 |
+| 发布产物热更 | `not-planned` | AOT 原生二进制无法原地换代码；除未来做 DLL plugin 通道 |
+| ECS / DOTS | `not-planned` | 与"好好读的帧循环"目标冲突，先不引入第二套架构 |
+| 多线程渲染 | `not-planned` | 软件路径单线程；GPU 通道未通前无意义 |
+
+## C. 平台与工具链
+
+| Unity 功能面 | 状态 | 备注 / 证据 |
+|---|---|---|
+| Windows x64 原生打包 | `done` | 三产物 zip 0.23 MB + SHA256 |
+| D3D12 真 GPU | `not-planned` | D3D12 is not planned; Vulkan is the single native graphics backend |
+| Vulkan (Windows) | `partial` | instance / 物理设备枚举 / 设备名 / apiVersion / 显存探测打通（RTX 2080 SUPER，7987.00 MB）；离屏 clear 回读打通；图形管线 + 三角形绘制回读 `[blocked]`：`vkCreateGraphicsPipelines` 返回 -13，颜色附件格式位与描述符/UBO/采样器待排查 |
+| Vulkan (Android) | `partial` | 后端注册表 + 显式拒绝文本；缺 NDK 交叉工具链与 FFI |
+| Metal (iOS) | `partial` | 同上，缺 Xcode 交叉工具链与 FFI |
+| Web (wasm) | `partial` | 软件帧缓冲单帧 hash 与 native 逐位一致，**17.42 s/帧不可实时**；WebGPU 桥缺失 |
+| 微信小游戏 | `planned` | 依赖 wasm 构建 + adapter |
+| Switch | `not-planned` | 需 Nintendo NDA SDK，公开仓库拿不到头文件与工具链 |
+| 模块定义 `.asmdef` | `planned` | D2 承诺项；`prune_modules` 已可用（可达性 BFS + 符号证据） |
+| PackageManager | `partial` | 清单 / 锁 / 同名冲突 / 路径 / clone 规格在 Wang 层落地；`os.exec` 隐藏窗口真 clone（`--depth 1 --branch <tag>`）+ `rev-parse HEAD` 回写锁、缓存复用、幂等、失败清目录，本地临时仓端到端测试全绿（`tests/package_clone.test.wang` 2 用例）；禁 submodule；与 `wang.toml` 同名即报错。缺口：`sys.exec` 仅解释器宿主，AOT/wasm 未派生；native `json.remove` 点分嵌套删除未递归；缓存到 Plugins 落盘未做。见 `docs/package-manager.md` |
+| Build 面板 | `partial` | 面板与 CLI 共用 `build_plan()` / `build_run()`（`src/tools/build_plan.wang` + `src/editor/build_panel.wang`）；同参数两路径产物 SHA256 一致 `717d77c7865a331042c4cb28a3b29fd49b55cfb52b8a521bf291e6aba9c74f75`；web / wechat `planned` 不产产物，android / ios 后端 partial；真实 native 打包仍走既有 build-bin / build-cpp |
+| 设备模拟器 `be-simulator` | `planned` | 本轮承诺项，独立仓库，走 PackageManager 装 |
+| 分析器 / Profiler | `partial` | `benchmarks/bench.wang` + 4 条不变式断言；帧级火焰图 `planned` |
+| 热更 CDN / 差量更新 | `planned` | — |
+| 托管运行时（CLR/Mono/IL2CPP 等价物） | `not-planned` | 全链路无托管运行时是硬约束；脚本层就是 Wang 本身 |
+
+---
+
+## 已知的"看起来像 Unity、实际不一样"的地方（避免误读）
+
+1. **没有 `GameObject`/`Component` 组件模型**：实体是结构体 + 显式列表，不是挂载式组件容器。附挂组件的写法 `planned`（`Text` 作为独立控件而非组件）。
+2. **没有 C# / 没有 IL2CPP**：脚本就是 Wang，AOT 走 Cranelift。
+3. **没有 tracing GC**：内存是栈值 + 移动 + `rc/arc/weak` + 帧 arena。Unity 的托管堆语义不适用。
+4. **UI 不是 Unity UGUI 的 API**（本引擎称 UI framework）：能力对标（Canvas/锚点/合批/事件），API 形状不同，且批次数量级更好（整屏 1 批 vs UGUI 每控件一次 draw）。
+5. **编辑器不是 Unity 的扩展模型**：没有 `EditorWindow` 反射发现；扩展靠 `.asmdef` + 包。
+
+## 更新纪律
+
+每次交付后更新本表，状态必须与实机一致。出现"文档写 done、实跑不过"即为缺陷，按 bug 处理。

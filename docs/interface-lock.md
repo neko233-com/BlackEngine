@@ -45,7 +45,7 @@ src/render/raster.wang   lane RENDER   triangle raster, z-buffer, backface cull,
 src/render/shade.wang    lane RENDER   directional + ambient + specular shading
 src/render/shadow.wang   lane RENDER   light-space depth pass + shadow lookup
 src/render/pipeline.wang lane RENDER   render_scene(scene, camera, image) -> RenderStats
-src/render/backend.wang  lane RENDER   backend registry: soft | d3d12 | vulkan | metal | webgpu
+src/render/backend.wang  lane RENDER   backend registry: soft | vulkan | metal | webgpu（d3d12 已移除）
 src/ui/text.wang         lane UI       built-in 5x7 bitmap font, glyph coverage ASCII 32..126
 src/ui/atlas.wang        lane UI       atlas packing + uv rects + glyph lookup
 src/ui/batch.wang        lane UI       dirty-flag batch builder, draw-call merge, stats
@@ -164,9 +164,16 @@ pub fn render_stats_new() -> RenderStats
 pub fn render_scene(scene: Scene, cam: Camera, img: Image, stats: RenderStats) -> void
 
 // backend.wang
-pub fn backend_names() -> List<string>          // ["soft","d3d12","vulkan","metal","webgpu"]
+pub fn backend_names() -> List<string>          // ["soft","vulkan","metal","webgpu"]
 pub fn backend_status(name: string) -> string   // "implemented" | "blocked: <reason>"
 pub fn backend_select(name: string) -> string   // "" on success, error text otherwise. Must never silently downgrade.
+
+// graphics/vulkan.wang
+pub class ProbeInfo { available: bool; device_name: string; api_version: int64; vram_mb: float64; reason: string; }
+pub fn probe() -> ProbeInfo                     // real runtime probe: LoadLibraryW("vulkan-1.dll") + vkGetInstanceProcAddr
+pub fn spv_fingerprint(name: string) -> ProbeInfo
+pub fn validate_spv(hex: string, expected_len: int64, expected_hash: string) -> string
+// linked() 契约变更：由固定 false 改为运行期真探测（auto vk = vulkan.linked(); if (vk)）
 ```
 
 ### 4.4 `ui/*.wang`
@@ -214,6 +221,26 @@ pub fn widget_image(id: int64, rect: Rect, color: int64) -> Widget
 pub fn widget_button(id: int64, rect: Rect, color: int64, text: string) -> Widget
 pub fn widget_text(id: int64, rect: Rect, color: int64, text: string) -> Widget
 pub fn widgets_draw(b: BatchBuilder, img: Image, ws: List<Widget>, pointer: Pointer) -> int64
+
+// virtual_list.wang（native 虚拟化列表；行复用池 + 可见区裁剪 + 索引访问器）
+pub interface VirtualSource { fn count() -> int64; fn label(i: int64) -> string; fn row_height(i: int64) -> float64; }
+pub class VirtualRow { index: int64; rect: Rect; label: string; color: int64; }
+pub class VirtualList { view: Rect; source: VirtualSource; variable: bool; fixed_h: float64; spacing: float64; estimate_h: float64; scroll: float64; velocity: float64; pool: List<VirtualRow>; first: int64; last: int64; cache: List<float64>; first_top: float64; refilled: int64; }
+pub fn vl_new(view: Rect, source: VirtualSource, variable: bool, fixed_h: float64, spacing: float64, estimate_h: float64) -> VirtualList
+pub fn vl_pool_size(vl: VirtualList) -> int64                 // 池内 ever-allocated 控件数（回收不缩容）
+pub fn vl_bound_count(vl: VirtualList) -> int64               // 当前绑定到可见行的槽位数
+pub fn vl_first(vl: VirtualList) -> int64
+pub fn vl_last(vl: VirtualList) -> int64
+pub fn vl_total_height(vl: VirtualList) -> float64
+pub fn vl_max_offset(vl: VirtualList) -> float64
+pub fn vl_scrollbar_visible(vl: VirtualList) -> bool
+pub fn vl_row_rect(vl: VirtualList, index: int64) -> Rect
+pub fn vl_retained_bytes(vl: VirtualList) -> int64            // 引擎侧记账留存字节（非宿主 RSS）
+pub fn vl_retained_mb(vl: VirtualList) -> float64
+pub fn vl_scroll_to_index(vl: VirtualList, i: int64, align: string)  // align: top|center|bottom
+pub fn vl_set_velocity(vl: VirtualList, v: float64)
+pub fn vl_step(vl: VirtualList)                               // 一帧：速度推进 + 惯性衰减 + 边界吸附 + 复用池对账
+pub fn vl_draw(vl: VirtualList, b: BatchBuilder)               // 只喂批次，不 flush；与其余 UI 同批
 ```
 
 ## 5. Build & verify commands (no CI, local only)
@@ -234,7 +261,7 @@ runs ~0.33 M ops/s, so a test that rasterizes 640×360 does not belong in the su
 | Target | Backend | State |
 |---|---|---|
 | Windows x64 | software rasterizer | `[implemented]` |
-| Windows x64 | D3D12 | `[blocked]` — needs Wang native FFI (`extern` is interpreter-only today; AOT codegen rejects it) |
+| Windows x64 | Vulkan | `[partial]` — FFI 已通：`linked()` 运行期真探测 true、`vkCreateInstance result=0`、NVIDIA GeForce RTX 2080 SUPER api=4211029 vram=7987.00 MB、离屏 clear 回读 `B204 G102 R26 A255` mismatches=0。**图形管线 `[blocked]`**：`vkCreateGraphicsPipelines` 返回 -13 `VK_ERROR_UNKNOWN`（C 参考实现同样复现；`B8G8R8A8_UNORM` 的 `optimalFeatures=0x1dd83` 缺 `COLOR_ATTACHMENT_BIT`），三角像素数=0。D3D12 `not-planned` |
 | Web (wasm32) | WebGPU | `[blocked]` — needs wasm host GPU bridge; `wang build --target wasm` ships the software path only |
 | Android | Vulkan | `[blocked]` — no NDK cross toolchain configured (`wang targets` reports missing compiler) |
 | iOS | Metal | `[blocked]` — no Xcode cross toolchain configured |

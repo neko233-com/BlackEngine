@@ -1,5 +1,8 @@
 # Web（wasm）目标状态
 
+> **执行口径**：wasm 产物只服务 web（浏览器）目标，是实验性单帧校验路径，不可实时；
+> Windows / Android / iOS / Switch / 微信等其他平台均走原生执行，不经 wasm。
+
 **结论：软件帧缓冲已闭环 `[working]`；WebGPU / canvas present / 输入仍 `[blocked]`。** 本轮 wasm 运行时已经能把同一场景渲染成一帧并产出 `frame_hash`，且 **320×180 帧哈希与 native AOT 逐位一致**。下面三段为 2026-12-10 本机（Windows x64，wang 1.0.0 debug 构建）实跑原文。
 
 用户口径里的"web 直接原生是 WebGPU"本轮**仍未实现**：wasm 侧既没有宿主 GPU 适配器/交换链桥，也没有 canvas present 通道、没有输入事件绑定；本车道把 web 的真实边界测出来并写死。
