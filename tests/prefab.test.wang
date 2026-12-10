@@ -1,0 +1,129 @@
+// Prefab template / instance / runtime hot-reload tests.
+
+import "../src/scene/prefab.wang" as pref;
+import "../src/core/scene.wang" as scene;
+import "../src/core/bmath.wang" as bmath;
+import "../src/assets/manager.wang" as assets;
+import "../src/editor/scene_io.wang" as io;
+import "../src/editor/scene_io_yaml.wang" as sy;
+
+@version("1")
+
+fn sample_prefab() -> pref.Prefab {
+    let p = pref.prefab_new("hero");
+    pref.prefab_add(p, 1, "Body", scene.mesh_cube(), bmath.v3(1.0, 2.0, 3.0), 111);
+    pref.prefab_add(p, 2, "Hat", scene.mesh_pyramid(), bmath.v3(0.0, 1.0, 0.0), 222);
+    return p;
+}
+
+@test
+fn instantiate_uses_fresh_ids() {
+    let p = sample_prefab();
+    let sc = scene.scene_new();
+    let mgr = assets.manager_new();
+    let inst = pref.prefab_instantiate(p, sc, mgr, 100);
+    assert_eq(sc.entities.len(), 2);
+    assert_eq(inst.entries.len(), 2);
+    assert_eq(inst.entries.get(0 as int32).live_id, 100);
+    assert_eq(inst.entries.get(1 as int32).live_id, 101);
+    assert_eq(inst.next_id, 102);
+    assert_eq(sc.entities.get(0 as int32).name, "Body");
+    assert_eq(sc.entities.get(1 as int32).transform.position.y, 1.0);
+}
+
+@test
+fn apply_modifies_then_is_idempotent() {
+    let p = sample_prefab();
+    let sc = scene.scene_new();
+    let mgr = assets.manager_new();
+    let inst = pref.prefab_instantiate(p, sc, mgr, 10);
+
+    let te = p.entities.get(0 as int32);
+    te.position = bmath.v3(9.0, 9.0, 9.0);
+    te.albedo = 999;
+    let d = pref.prefab_apply(p, inst, sc, mgr);
+    assert_eq(d.modified, 1);
+    assert_eq(sc.entities.get(0 as int32).transform.position.x, 9.0);
+    assert_eq(sc.entities.get(0 as int32).material.albedo, 999);
+
+    let d2 = pref.prefab_apply(p, inst, sc, mgr);
+    assert_eq(d2.modified, 0);
+    assert_eq(d2.added, 0);
+    assert_eq(d2.removed, 0);
+}
+
+@test
+fn apply_adds_and_removes() {
+    let p = sample_prefab();
+    let sc = scene.scene_new();
+    let mgr = assets.manager_new();
+    let inst = pref.prefab_instantiate(p, sc, mgr, 0);
+
+    pref.prefab_add(p, 3, "Cape", scene.mesh_cube(), bmath.v3(0.0, 0.0, 1.0), 333);
+    let d = pref.prefab_apply(p, inst, sc, mgr);
+    assert_eq(d.added, 1);
+    assert_eq(sc.entities.len(), 3);
+    assert_eq(inst.entries.len(), 3);
+    assert_eq(inst.next_id, 3);
+
+    p.entities.remove(2 as int32);
+    let d2 = pref.prefab_apply(p, inst, sc, mgr);
+    assert_eq(d2.removed, 1);
+    assert_eq(sc.entities.len(), 2);
+    assert_eq(inst.entries.len(), 2);
+    assert_eq(pref.scene_find(sc, 2), -1);
+}
+
+@test
+fn asset_swap_goes_through_the_manager() {
+    let p = sample_prefab();
+    let sc = scene.scene_new();
+    let mgr = assets.manager_new();
+    let inst = pref.prefab_instantiate(p, sc, mgr, 0);
+
+    pref.prefab_set_asset(p, 1, "tex/hero.png");
+    let d = pref.prefab_apply(p, inst, sc, mgr);
+    assert_eq(d.assets_swapped, 1);
+    let h1 = inst.entries.get(0 as int32).asset_handle;
+    assert_eq(assets.manager_refs(mgr, h1), 1);
+    assert_eq(assets.manager_disk_reads(mgr), 1);
+
+    let d2 = pref.prefab_apply(p, inst, sc, mgr);
+    assert_eq(d2.assets_swapped, 0);
+    assert_eq(assets.manager_disk_reads(mgr), 1);
+
+    pref.prefab_set_asset(p, 1, "tex/hero2.png");
+    let d3 = pref.prefab_apply(p, inst, sc, mgr);
+    assert_eq(d3.assets_swapped, 1);
+    assert_eq(assets.manager_refs(mgr, h1), 0);
+    let h2 = inst.entries.get(0 as int32).asset_handle;
+    assert_eq(assets.manager_refs(mgr, h2), 1);
+    assert_eq(assets.manager_disk_reads(mgr), 2);
+}
+
+@test
+fn yaml_edit_hot_reloads_live_instances() {
+    let d = io.doc_new();
+    let e1 = scene.entity_new(1, "Hero", scene.mesh_cube(), scene.mat_solid(7));
+    e1.transform.position = bmath.v3(3.25, 0.0, 0.0);
+    scene.scene_add(d.sc, e1);
+    let e2 = scene.entity_new(2, "Prop", scene.mesh_pyramid(), scene.mat_solid(8));
+    e2.transform.position = bmath.v3(0.0, 2.0, 0.0);
+    scene.scene_add(d.sc, e2);
+
+    let t1 = sy.doc_to_yaml(d);
+    let p1 = pref.prefab_from_scene(sy.doc_from_yaml(t1).sc, "hero");
+    let sc = scene.scene_new();
+    let mgr = assets.manager_new();
+    var insts: List<pref.PrefabInstance> = list.new();
+    insts.push(pref.prefab_instantiate(p1, sc, mgr, 50));
+    assert_eq(sc.entities.len(), 2);
+
+    // edit the YAML source: move Hero, then hot reload
+    let t2 = t1.replace("3.250000", "4.750000");
+    let p2 = pref.prefab_from_scene(sy.doc_from_yaml(t2).sc, "hero");
+    let diff = pref.prefab_apply_all(p2, insts, sc, mgr);
+    assert_eq(diff.modified, 1);
+    assert_eq(pref.scene_find(sc, 50), 0);
+    assert_eq(sc.entities.get(0 as int32).transform.position.x, 4.75);
+}

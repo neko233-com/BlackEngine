@@ -330,6 +330,33 @@ pub fn camera_component_restore(line: string) -> CameraComponent
 
 CameraComponent props: 0-2 `follow_x/y/z` (writable), 3 `fov` (writable), 4 `priority` (writable), 5-7 `x/y/z` resolved position (read-only).
 
+### 4.8 `scene/prefab.wang`
+
+```wang
+pub class PrefabEntity { local_id: int64; name: string; mesh: Mesh; visible: bool; position: Vec3; rotation: Vec3; scale: Vec3; albedo: int64; asset: string; }
+pub class Prefab { name: string; entities: List<PrefabEntity>; }
+pub class InstanceEntity { local_id: int64; live_id: int64; asset_handle: int64; asset_path: string; }
+pub class PrefabInstance { prefab_name: string; entries: List<InstanceEntity>; next_id: int64; }
+pub class PrefabDiff { added: int64; modified: int64; removed: int64; assets_swapped: int64; }
+
+pub fn prefab_new(name: string) -> Prefab
+pub fn prefab_from_scene(sc: Scene, name: string) -> Prefab          // local_id = entity id
+pub fn prefab_add(p: Prefab, local_id: int64, name: string, mesh: Mesh, pos: Vec3, albedo: int64) -> PrefabEntity
+pub fn prefab_find(p: Prefab, local_id: int64) -> int64              // -1 when absent
+pub fn prefab_set_asset(p: Prefab, local_id: int64, path: string) -> bool
+pub fn prefab_asset(p: Prefab, local_id: int64) -> string
+pub fn prefab_next_id(sc: Scene) -> int64
+pub fn instance_find(inst: PrefabInstance, local_id: int64) -> int64
+pub fn scene_find(sc: Scene, id: int64) -> int64
+pub fn diff_new() -> PrefabDiff
+pub fn diff_add(acc: PrefabDiff, d: PrefabDiff)
+pub fn prefab_instantiate(p: Prefab, sc: Scene, mgr: AssetManager, first_id: int64) -> PrefabInstance
+pub fn prefab_apply(p: Prefab, inst: PrefabInstance, sc: Scene, mgr: AssetManager) -> PrefabDiff
+pub fn prefab_apply_all(p: Prefab, insts: List<PrefabInstance>, sc: Scene, mgr: AssetManager) -> PrefabDiff
+```
+
+Asset rule: a non-empty template `asset` path is authoritative (changed path releases the old handle and loads the new one); an empty path means unmanaged, so the instance keeps its current asset.
+
 ## 5. Build & verify commands (no CI, local only)
 
 ```powershell

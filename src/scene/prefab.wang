@@ -1,0 +1,328 @@
+// BlackEngine - prefab template + live instances + runtime hot reload.
+//
+// Contract: docs/interface-lock.md section 4.8, docs/prefab.md.
+//
+// Model:
+//   Prefab          template: entities keyed by a STABLE local id (from the
+//                   scene doc id when built from YAML), plus an optional image
+//                   asset path per entity.
+//   PrefabInstance  one spawned copy: local_id -> live entity id, plus the
+//                   acquired asset handle/path per entry.
+//   PrefabDiff      added / modified / removed / assets_swapped counters.
+//
+// Runtime hot reload: edit the prefab source (YAML -> Doc -> Prefab), then
+// prefab_apply() reconciles every live instance in place:
+//   * template entity with no instance entry   -> spawn with a fresh id
+//   * template entity with an instance entry   -> update transform/material
+//   * instance entry missing from the template -> despawn + release asset
+// Assets go through the refcounted AssetManager: a changed non-empty path
+// releases the old handle and loads the new one. An EMPTY template path means
+// "unmanaged": the instance keeps its asset (so YAML edits cannot silently
+// drop a texture reference).
+//
+// Determinism: template order drives spawn order; no wall clock, no random.
+// Allocation: apply is O(template + instances), no per-frame use expected.
+
+import "../core/scene.wang" as scene;
+import "../core/bmath.wang" as bmath;
+import "../assets/manager.wang" as assets;
+
+@version("1")
+
+pub class PrefabEntity {
+    local_id: int64;
+    name: string;
+    mesh: scene.Mesh;
+    visible: bool;
+    position: bmath.Vec3;
+    rotation: bmath.Vec3;
+    scale: bmath.Vec3;
+    albedo: int64;
+    asset: string;
+}
+
+pub class Prefab {
+    name: string;
+    entities: List<PrefabEntity>;
+}
+
+pub class InstanceEntity {
+    local_id: int64;
+    live_id: int64;
+    asset_handle: int64;
+    asset_path: string;
+}
+
+pub class PrefabInstance {
+    prefab_name: string;
+    entries: List<InstanceEntity>;
+    next_id: int64;
+}
+
+pub class PrefabDiff {
+    added: int64;
+    modified: int64;
+    removed: int64;
+    assets_swapped: int64;
+}
+
+// ---------------------------------------------------------------------------
+// construction
+// ---------------------------------------------------------------------------
+
+pub fn prefab_new(name: string) -> Prefab {
+    return new Prefab { name: name, entities: list.new() };
+}
+
+pub fn prefab_from_scene(sc: scene.Scene, name: string) -> Prefab {
+    let p = prefab_new(name);
+    var i: int64 = 0;
+    let n = sc.entities.len();
+    while i < n {
+        let e = sc.entities.get(i as int32);
+        p.entities.push(new PrefabEntity {
+            local_id: e.id,
+            name: e.name,
+            mesh: e.mesh,
+            visible: e.visible,
+            position: e.transform.position,
+            rotation: e.transform.rotation,
+            scale: e.transform.scale,
+            albedo: e.material.albedo,
+            asset: "",
+        });
+        i += 1;
+    }
+    return p;
+}
+
+pub fn prefab_add(p: Prefab, local_id: int64, name: string, mesh: scene.Mesh, pos: bmath.Vec3, albedo: int64) -> PrefabEntity {
+    let te = new PrefabEntity {
+        local_id: local_id,
+        name: name,
+        mesh: mesh,
+        visible: true,
+        position: pos,
+        rotation: bmath.v3(0.0, 0.0, 0.0),
+        scale: bmath.v3(1.0, 1.0, 1.0),
+        albedo: albedo,
+        asset: "",
+    };
+    p.entities.push(te);
+    return te;
+}
+
+pub fn prefab_find(p: Prefab, local_id: int64) -> int64 {
+    var i: int64 = 0;
+    while i < p.entities.len() {
+        if p.entities.get(i as int32).local_id == local_id {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn prefab_set_asset(p: Prefab, local_id: int64, path: string) -> bool {
+    let i = prefab_find(p, local_id);
+    if i < 0 {
+        return false;
+    }
+    p.entities.get(i as int32).asset = path;
+    return true;
+}
+
+pub fn prefab_asset(p: Prefab, local_id: int64) -> string {
+    let i = prefab_find(p, local_id);
+    if i < 0 {
+        return "";
+    }
+    return p.entities.get(i as int32).asset;
+}
+
+pub fn prefab_next_id(sc: scene.Scene) -> int64 {
+    var max_id: int64 = -1;
+    var i: int64 = 0;
+    while i < sc.entities.len() {
+        let id = sc.entities.get(i as int32).id;
+        if id > max_id {
+            max_id = id;
+        }
+        i += 1;
+    }
+    return max_id + 1;
+}
+
+pub fn instance_find(inst: PrefabInstance, local_id: int64) -> int64 {
+    var i: int64 = 0;
+    while i < inst.entries.len() {
+        if inst.entries.get(i as int32).local_id == local_id {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn scene_find(sc: scene.Scene, id: int64) -> int64 {
+    var i: int64 = 0;
+    while i < sc.entities.len() {
+        if sc.entities.get(i as int32).id == id {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn diff_new() -> PrefabDiff {
+    return new PrefabDiff { added: 0, modified: 0, removed: 0, assets_swapped: 0 };
+}
+
+pub fn diff_add(acc: PrefabDiff, d: PrefabDiff) {
+    acc.added += d.added;
+    acc.modified += d.modified;
+    acc.removed += d.removed;
+    acc.assets_swapped += d.assets_swapped;
+}
+
+// ---------------------------------------------------------------------------
+// instantiate
+// ---------------------------------------------------------------------------
+
+fn acquire(mgr: assets.AssetManager, path: string) -> int64 {
+    if path.len() == 0 {
+        return -1;
+    }
+    let bytes = path.len();
+    return assets.manager_load(mgr, path, true, bytes);
+}
+
+fn spawn_one(te: PrefabEntity, sc: scene.Scene, mgr: assets.AssetManager, id: int64) -> InstanceEntity {
+    let e = scene.entity_new(id, te.name, te.mesh, scene.mat_solid(te.albedo));
+    e.transform.position = te.position;
+    e.transform.rotation = te.rotation;
+    e.transform.scale = te.scale;
+    e.visible = te.visible;
+    scene.scene_add(sc, e);
+    let h = acquire(mgr, te.asset);
+    return new InstanceEntity { local_id: te.local_id, live_id: id, asset_handle: h, asset_path: te.asset };
+}
+
+pub fn prefab_instantiate(p: Prefab, sc: scene.Scene, mgr: assets.AssetManager, first_id: int64) -> PrefabInstance {
+    var entries: List<InstanceEntity> = list.new();
+    var id = first_id;
+    var i: int64 = 0;
+    while i < p.entities.len() {
+        entries.push(spawn_one(p.entities.get(i as int32), sc, mgr, id));
+        id += 1;
+        i += 1;
+    }
+    return new PrefabInstance { prefab_name: p.name, entries: entries, next_id: id };
+}
+
+// ---------------------------------------------------------------------------
+// apply / hot reload
+// ---------------------------------------------------------------------------
+
+fn sync_fields(e: scene.Entity, te: PrefabEntity) -> bool {
+    var changed = false;
+    if e.name != te.name {
+        e.name = te.name;
+        changed = true;
+    }
+    if e.visible != te.visible {
+        e.visible = te.visible;
+        changed = true;
+    }
+    if e.transform.position.x != te.position.x || e.transform.position.y != te.position.y || e.transform.position.z != te.position.z {
+        e.transform.position = te.position;
+        changed = true;
+    }
+    if e.transform.rotation.x != te.rotation.x || e.transform.rotation.y != te.rotation.y || e.transform.rotation.z != te.rotation.z {
+        e.transform.rotation = te.rotation;
+        changed = true;
+    }
+    if e.transform.scale.x != te.scale.x || e.transform.scale.y != te.scale.y || e.transform.scale.z != te.scale.z {
+        e.transform.scale = te.scale;
+        changed = true;
+    }
+    if e.material.albedo != te.albedo {
+        e.material.albedo = te.albedo;
+        changed = true;
+    }
+    let live_v = e.mesh.positions.len();
+    let tmpl_v = te.mesh.positions.len();
+    if live_v != tmpl_v {
+        e.mesh = te.mesh;
+        changed = true;
+    }
+    return changed;
+}
+
+// Reconcile one instance with the template. Mutates sc, inst and mgr.
+pub fn prefab_apply(p: Prefab, inst: PrefabInstance, sc: scene.Scene, mgr: assets.AssetManager) -> PrefabDiff {
+    let diff = diff_new();
+
+    var i: int64 = 0;
+    while i < p.entities.len() {
+        let te = p.entities.get(i as int32);
+        let idx = instance_find(inst, te.local_id);
+        if idx < 0 {
+            let ie = spawn_one(te, sc, mgr, inst.next_id);
+            inst.next_id += 1;
+            inst.entries.push(ie);
+            diff.added += 1;
+        } else {
+            let ie = inst.entries.get(idx as int32);
+            let li = scene_find(sc, ie.live_id);
+            if li >= 0 {
+                let e = sc.entities.get(li as int32);
+                if sync_fields(e, te) {
+                    diff.modified += 1;
+                }
+            }
+            if te.asset.len() > 0 && ie.asset_path != te.asset {
+                if ie.asset_handle >= 0 {
+                    assets.manager_release(mgr, ie.asset_handle);
+                }
+                ie.asset_handle = acquire(mgr, te.asset);
+                ie.asset_path = te.asset;
+                diff.assets_swapped += 1;
+            }
+        }
+        i += 1;
+    }
+
+    // remove entries no longer in the template (swap in place, release assets)
+    var j: int32 = 0;
+    while j < inst.entries.len() {
+        let ie = inst.entries.get(j);
+        if prefab_find(p, ie.local_id) < 0 {
+            let li = scene_find(sc, ie.live_id);
+            if li >= 0 {
+                sc.entities.remove(li as int32);
+            }
+            if ie.asset_handle >= 0 {
+                assets.manager_release(mgr, ie.asset_handle);
+            }
+            inst.entries.remove(j);
+            diff.removed += 1;
+        } else {
+            j += 1;
+        }
+    }
+    return diff;
+}
+
+// Hot reload every live instance of a prefab after its source changed.
+pub fn prefab_apply_all(p: Prefab, insts: List<PrefabInstance>, sc: scene.Scene, mgr: assets.AssetManager) -> PrefabDiff {
+    let total = diff_new();
+    var i: int64 = 0;
+    while i < insts.len() {
+        let d = prefab_apply(p, insts.get(i as int32), sc, mgr);
+        diff_add(total, d);
+        i += 1;
+    }
+    return total;
+}
