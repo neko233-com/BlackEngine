@@ -18,6 +18,7 @@ JSON-RPC 2.0 信封，已实现方法：
 | `ping` | 空 result |
 | `tools/list` | 按注册顺序返回 `name/title/description/inputSchema` |
 | `tools/call` | 校验工具存在后交给执行器；未知工具 -32602，不进执行器 |
+| `resources/list` | 注册的资源 uri/name/description/mimeType |
 
 错误码：-32600 非法请求、-32601 方法不存在、-32602 参数/工具名错误。
 
@@ -31,7 +32,30 @@ JSON-RPC 2.0 信封，已实现方法：
 | `editor.select` | `id:int` | 选中（真实修改编辑器状态） |
 | `editor.move` | `dx,dy,dz:number` | 移动选中实体（编辑器吸附生效） |
 
-## 4. CLI
+## 4. stdio transport
+
+`src/tools/mcp_transport.wang` + `src/mcp_server.wang`：
+
+- NDJSON：一行一个 JSON-RPC 请求，一行一个响应。
+- `McpSession` 与传输无关：`session_handle(line) -> line` 可直接接 stdin/stdout、socket 或测试字符串。
+- 通知（无 `id`，如 `notifications/initialized`）不产生响应；空行忽略。
+- 非 JSON 对象行返回 -32700；大括号内语法错误的 JSON 会直接报错（Wang 无 try/catch，已文档化）。
+- 资源：`resource_register` 注册元数据，`resources/list` 返回；`resources/read` 仍 planned。
+
+实跑（真实进程管道）：
+
+```powershell
+Get-Content .wang-tmp\mcp_in.ndjson | & $w run src\mcp_server.wang
+```
+
+```text
+{"id":1,...,"result":{"capabilities":{"resources":{},"tools":{}},"protocolVersion":"2025-06-18","serverInfo":{"name":"blackengine","version":"0.3.0"}}}
+{"id":2,...,"result":{"tools":[...5 tools...]}}
+{"id":3,...,"result":{"ok":true,"selected":1}}
+{"id":4,...,"result":{"resources":[{"uri":"blackengine://scene",...},{"uri":"blackengine://editor/stats",...}]}}
+```
+
+## 5. CLI
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
@@ -50,12 +74,12 @@ stats -> tools=5 calls=0 rejected=0
 
 输出是单行 `json.stringify`（键排序），因此可逐字节断言。
 
-## 5. Skills
+## 6. Skills
 
 - 项目级 OpenCode skills 在 `.opencode/skills/`（caveman 系列），配置在 `opencode.json`；见仓库根目录说明。
 - 引擎侧 skill 语义 = 工具 + 文档 + CLI 的组合，不引入第二套运行时。
 
-## 6. 验收
+## 7. 验收
 
 | 项 | 状态 | 证据 |
 |---|---|---|
@@ -65,11 +89,13 @@ stats -> tools=5 calls=0 rejected=0
 | 编辑器 5 工具 + 真实状态修改 | done | `tests/editor_mcp.test.wang` 3/3 |
 | CLI 适配器 | done | `tools` / `stats` / `call` 实跑输出 |
 | 解释器 + native AOT | done | 两个测试文件均 `--native` 通过 |
-| 引擎内 stdio server 循环 | planned | 传输归宿主 |
+| NDJSON stdio transport（真实进程管道） | done | `mcp_transport` 3/3；`Get-Content ... | wang run src\mcp_server.wang` 四个请求四个响应 |
+| resources/list | done | 同上，2 个资源 |
+| resources/read | planned | 只做列表 |
 | MCP resources / prompts / sampling | planned | 本轮只做 tools |
 | 鉴权 / 沙箱授权 | planned | 由宿主与 `platform` 能力层负责 |
 
-## 7. 边界
+## 8. 边界
 
 - 没有反射：工具表是显式注册，执行器是显式 if 链；新增工具必须同时加 schema、执行分支和测试。
 - `json` 在 Wang 里是内建动态值；注册表不引入第三方 schema 库。

@@ -1,0 +1,114 @@
+// MCP transport: NDJSON round-trip for initialize / tools/list / tools/call /
+// resources/list, notifications, and error codes.
+
+import "../src/tools/mcp_transport.wang" as transport;
+import "../src/tools/mcp_registry.wang" as mcp;
+
+@version("1")
+
+class EchoExecutor implements mcp.ToolExecutor {
+    n: int64;
+
+    fn execute(name: string, args: json) -> json {
+        let r = mcp.tool_ok();
+        json.put(r, "tool", json.from_string(name));
+        json.put(r, "a", json.get(args, "a"));
+        return r;
+    }
+}
+
+fn ex() -> EchoExecutor {
+    return new EchoExecutor { n: 0 };
+}
+
+fn setup() -> mcp.ToolRegistry {
+    let r = mcp.registry_new();
+    mcp.tool_register(r, "t.one", "One", "first", mcp.schema_empty());
+    mcp.resource_register(r, "blackengine://scene", "Scene", "scene", "application/yaml");
+    mcp.resource_register(r, "blackengine://stats", "Stats", "stats", "application/json");
+    return r;
+}
+
+fn req_line(id: int64, method: string) -> string {
+    let o = json.object();
+    json.put(o, "jsonrpc", json.from_string("2.0"));
+    json.put(o, "id", json.from_i64(id));
+    json.put(o, "method", json.from_string(method));
+    return json.stringify(o);
+}
+
+fn notif_line(method: string) -> string {
+    let o = json.object();
+    json.put(o, "jsonrpc", json.from_string("2.0"));
+    json.put(o, "method", json.from_string(method));
+    return json.stringify(o);
+}
+
+fn call_line(id: int64, name: string) -> string {
+    let o = json.object();
+    json.put(o, "jsonrpc", json.from_string("2.0"));
+    json.put(o, "id", json.from_i64(id));
+    json.put(o, "method", json.from_string("tools/call"));
+    let p = json.object();
+    json.put(p, "name", json.from_string(name));
+    let a = json.object();
+    json.put(a, "a", json.from_i64(5));
+    json.put(p, "arguments", a);
+    json.put(o, "params", p);
+    return json.stringify(o);
+}
+
+fn script() -> string {
+    return req_line(1, "initialize") + "\n"
+        + notif_line("notifications/initialized") + "\n"
+        + "\n"
+        + req_line(2, "tools/list") + "\n"
+        + call_line(3, "t.one") + "\n"
+        + req_line(4, "resources/list") + "\n";
+}
+
+@test
+fn round_trip_has_one_response_per_request() {
+    let s = transport.session_new(setup(), ex());
+    let out = transport.session_serve_all(s, script());
+    let lines: [string] = out.split("\n");
+    assert_eq(lines.len(), 4);
+    assert_eq(s.served, 5);
+    assert_eq(s.notifications, 1);
+
+    let init = json.parse(lines[0]);
+    assert_eq(json.as_i64(json.get(init, "id")), 1);
+    assert_eq(json.as_string(json.get(init, "result.serverInfo.name")), "blackengine");
+    assert_eq(json.has(json.get(init, "result.capabilities"), "resources"), true);
+
+    let tools = json.parse(lines[1]);
+    let tarr = json.get(tools, "result.tools");
+    assert_eq(json.len(tarr), 1);
+    assert_eq(json.as_string(json.get(tarr, "[0].name")), "t.one");
+
+    let call = json.parse(lines[2]);
+    assert_eq(json.as_i64(json.get(call, "result.a")), 5);
+    assert_eq(json.as_string(json.get(call, "result.tool")), "t.one");
+
+    let res = json.parse(lines[3]);
+    let rarr = json.get(res, "result.resources");
+    assert_eq(json.len(rarr), 2);
+    assert_eq(json.as_string(json.get(rarr, "[0].uri")), "blackengine://scene");
+    assert_eq(json.as_string(json.get(rarr, "[0].mimeType")), "application/yaml");
+}
+
+@test
+fn unknown_method_and_non_object_line_are_errors() {
+    let s = transport.session_new(setup(), ex());
+    let unknown = json.parse(transport.session_serve_all(s, req_line(5, "bogus")));
+    assert_eq(json.as_i64(json.get(unknown, "error.code")), -32601);
+    let bad = json.parse(transport.session_serve_all(s, "not json"));
+    assert_eq(json.as_i64(json.get(bad, "error.code")), -32700);
+}
+
+@test
+fn two_runs_are_byte_identical() {
+    let a = transport.session_serve_all(transport.session_new(setup(), ex()), script());
+    let b = transport.session_serve_all(transport.session_new(setup(), ex()), script());
+    assert_eq(a, b);
+}
