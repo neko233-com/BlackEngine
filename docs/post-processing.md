@@ -29,7 +29,7 @@
 | saturation 0/1 语义 | done | 同上 |
 | 全链路双跑 hash 一致 | done | 同上 |
 | 解释器 + native AOT | done | 均通过 |
-| 接入主渲染循环 / 编辑器视图 | planned | 目前是库 + 测试 |
+| 接入主渲染循环 / 编辑器视图 | done（默认关闭） | hub：`--post` 打开；编辑器：`p` 键切换。默认关闭保证既有 frame hash 不变 |
 | FXAA / 色彩分级 LUT / 景深 | planned | — |
 
 ## 3. 边界
