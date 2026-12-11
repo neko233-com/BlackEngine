@@ -10,12 +10,15 @@
 //   high word   = 16-bit R,G,B,A (little endian)
 // Colours are unorm16; 8-bit output is (v16 * 255 + 32767) / 65535.
 //
-// Weight-grid modes are NOT implemented: astc_decode_image returns black for
-// any non-void-extent block (documented, not silently wrong).
+// Weight-grid modes are partially implemented: block header, ISE weight
+// stream and weight unquantization are decoded by astc_decode_weights().
+// Colour endpoint decoding is NOT implemented yet: astc_decode_image returns
+// black for any non-void-extent block (documented, not silently wrong).
 //
 // Wang has no bitwise operators: fields are extracted with division/modulo.
 
 import "image.wang" as image;
+import "texture_astc_weights.wang" as weights;
 
 @version("1")
 
@@ -191,7 +194,7 @@ pub fn astc_decode_image(bytes: List<int64>, w: int64, h: int64) -> image.Image 
 }
 
 // ---------------------------------------------------------------------------
-// header parsing (foundation for weight-grid modes)
+// header parsing
 // ---------------------------------------------------------------------------
 
 pub class AstcHeader {
@@ -202,9 +205,19 @@ pub class AstcHeader {
     dual_plane: bool;
 }
 
-// Port of the reference 2D block-mode decode. Fields that only matter for
-// weight decoding (quant mode, partition index, endpoint modes) come later.
-pub fn astc_header(bytes: List<int64>) -> AstcHeader {
+// Full header fields used internally by the weight decoder.
+class AstcBlockHeader {
+    valid: bool;
+    is_constant: bool;
+    weight_x: int64;
+    weight_y: int64;
+    dual_plane: bool;
+    quant_mode: int64;
+    partition_count: int64;
+}
+
+// Port of the reference 2D block-mode decode (astcenc decode_block_mode_2d).
+fn block_header(bytes: List<int64>) -> AstcBlockHeader {
     let lo12 = header16(bytes);
     let bm = lo12 % 2048;
     if bm % 512 == 508 {
@@ -212,10 +225,10 @@ pub fn astc_header(bytes: List<int64>) -> AstcHeader {
         if (lo12 / 1024) % 4 == 3 {
             ok = true;
         }
-        return new AstcHeader { valid: ok, is_constant: true, weight_x: 0, weight_y: 0, dual_plane: false };
+        return new AstcBlockHeader { valid: ok, is_constant: true, weight_x: 0, weight_y: 0, dual_plane: false, quant_mode: 0, partition_count: 0 };
     }
     var base_qm = (bm / 16) % 2;
-    let hh = (bm / 512) % 2;
+    var hh = (bm / 512) % 2;
     var dd = (bm / 1024) % 2;
     let aa = (bm / 32) % 4;
     var wx: int64 = 0;
@@ -261,6 +274,7 @@ pub fn astc_header(bytes: List<int64>) -> AstcHeader {
                 wx = aa + 6;
                 wy = bb + 6;
                 dd = 0;
+                hh = 0;
             } else {
                 let dd2 = (bm / 32) % 4;
                 if dd2 == 0 {
@@ -275,11 +289,304 @@ pub fn astc_header(bytes: List<int64>) -> AstcHeader {
             }
         }
     }
-    // Reference also rejects modes whose weight count / bit count is out of
-    // range; for the 4x4 probe those bounds never trigger (see docs).
     var dual = false;
     if dd != 0 {
         dual = true;
     }
-    return new AstcHeader { valid: valid, is_constant: false, weight_x: wx, weight_y: wy, dual_plane: dual };
+    // astcenc: quant_mode = (base_quant_mode - 2) + 6 * H
+    return new AstcBlockHeader { valid: valid, is_constant: false, weight_x: wx, weight_y: wy, dual_plane: dual, quant_mode: (base_qm - 2) + 6 * hh, partition_count: (lo12 / 2048) % 4 + 1 };
+}
+
+pub fn astc_header(bytes: List<int64>) -> AstcHeader {
+    let h = block_header(bytes);
+    return new AstcHeader { valid: h.valid, is_constant: h.is_constant, weight_x: h.weight_x, weight_y: h.weight_y, dual_plane: h.dual_plane };
+}
+
+// ---------------------------------------------------------------------------
+// ISE (integer sequence encoding): astcenc's bounded-integer packing
+// ---------------------------------------------------------------------------
+
+// One hex-encoded table byte (table values are stored as two hex digits).
+fn table_digit(c: string) -> int64 {
+    return "0123456789abcdef".index_of(c);
+}
+
+fn table_byte(hex: string, index: int64) -> int64 {
+    let hi = table_digit(hex.substr((index * 2) as int32, 1));
+    let lo = table_digit(hex.substr((index * 2 + 1) as int32, 1));
+    return hi * 16 + lo;
+}
+
+fn pow2(n: int64) -> int64 {
+    var v: int64 = 1;
+    var i: int64 = 0;
+    while i < n {
+        v = v * 2;
+        i += 1;
+    }
+    return v;
+}
+
+// Up to 8 bits at an arbitrary bit offset, LSB-first within bytes, like
+// astcenc read_bits().
+fn read_bits(data: List<int64>, bitcount: int64, bitoffset: int64) -> int64 {
+    let byte_index = bitoffset / 8;
+    let shift = bitoffset % 8;
+    let b0 = data.get(byte_index as int32);
+    var b1: int64 = 0;
+    if byte_index + 1 < data.len() {
+        b1 = data.get((byte_index + 1) as int32);
+    }
+    let word = b0 + b1 * 256;
+    return (word / pow2(shift)) % pow2(bitcount);
+}
+
+// astcenc btq_counts[].bits for the 21 quantization levels (weights 0..11).
+fn ise_low_bits(method: int64) -> int64 {
+    let bits = "102013124235346457568";
+    return table_digit(bits.substr(method as int32, 1));
+}
+
+// Bit count of an ISE sequence: binary bits plus 8 bits per 5 trits or 7 bits
+// per 3 quints (astcenc get_ise_sequence_bitcount).
+pub fn astc_ise_bitcount(count: int64, method: int64) -> int64 {
+    if method < 0 || method > 20 {
+        return 1024;
+    }
+    var total = ise_low_bits(method) * count;
+    if method % 3 == 1 {
+        total += (8 * count + 4) / 5;
+    }
+    if method % 3 == 0 && method > 0 {
+        total += (7 * count + 2) / 3;
+    }
+    return total;
+}
+
+// Radix fragments are stored as 2,2,1,2,1 bits for trits and 3,2,2 for quints.
+fn trit_frag_bits(lc: int64) -> int64 {
+    if lc == 2 || lc == 4 { return 1; }
+    return 2;
+}
+
+fn trit_frag_shift(lc: int64) -> int64 {
+    if lc == 0 { return 0; }
+    if lc == 1 { return 2; }
+    if lc == 2 { return 4; }
+    if lc == 3 { return 5; }
+    return 7;
+}
+
+fn trit_next(lc: int64) -> int64 {
+    if lc == 4 { return 0; }
+    return lc + 1;
+}
+
+fn trit_block_incr(lc: int64) -> int64 {
+    if lc == 4 { return 1; }
+    return 0;
+}
+
+fn quint_frag_bits(lc: int64) -> int64 {
+    if lc == 0 { return 3; }
+    return 2;
+}
+
+fn quint_frag_shift(lc: int64) -> int64 {
+    if lc == 0 { return 0; }
+    if lc == 1 { return 3; }
+    return 5;
+}
+
+fn quint_next(lc: int64) -> int64 {
+    if lc == 2 { return 0; }
+    return lc + 1;
+}
+
+fn quint_block_incr(lc: int64) -> int64 {
+    if lc == 2 { return 1; }
+    return 0;
+}
+
+fn radix_digit(packed: int64, digit: int64, radix: int64) -> int64 {
+    var place: int64 = 1;
+    var i: int64 = 0;
+    while i < digit {
+        place = place * radix;
+        i += 1;
+    }
+    return (packed / place) % radix;
+}
+
+// Port of astcenc decode_ise(): low binary bits per value, then the shared
+// trit/quint fragments, then the radix expansion. The radix tables below are
+// the astcenc trits_of_integer / quints_of_integer rows, each row packed as a
+// base-3 / base-5 digit vector into one byte.
+pub fn astc_ise_decode(data: List<int64>, bit_offset: int64, count: int64, method: int64) -> List<int64> {
+    let bits = ise_low_bits(method);
+    let use_trit = method % 3 == 1;
+    let use_quint = method % 3 == 0 && method > 0;
+    var results: List<int64> = list.new();
+    var i: int64 = 0;
+    while i < count {
+        results.push(0);
+        i += 1;
+    }
+    var block_count = (count + 4) / 5;
+    if use_quint {
+        block_count = (count + 2) / 3;
+    }
+    var tq: List<int64> = list.new();
+    i = 0;
+    while i < block_count {
+        tq.push(0);
+        i += 1;
+    }
+    var lc: int64 = 0;
+    var hc: int64 = 0;
+    var off = bit_offset;
+    i = 0;
+    while i < count {
+        results.set(i as int32, read_bits(data, bits, off));
+        off += bits;
+        if use_trit {
+            let nb = trit_frag_bits(lc);
+            let frag = read_bits(data, nb, off);
+            off += nb;
+            tq.set(hc as int32, tq.get(hc as int32) + frag * pow2(trit_frag_shift(lc)));
+            hc += trit_block_incr(lc);
+            lc = trit_next(lc);
+        }
+        if use_quint {
+            let nb = quint_frag_bits(lc);
+            let frag = read_bits(data, nb, off);
+            off += nb;
+            tq.set(hc as int32, tq.get(hc as int32) + frag * pow2(quint_frag_shift(lc)));
+            hc += quint_block_incr(lc);
+            lc = quint_next(lc);
+        }
+        i += 1;
+    }
+    if use_trit {
+        let table = "00010212030405130607081418191a14090a0b150c0d0e160f101117d8d9daea1b1c1d2d1e1f202e2122232f3334352f24252630272829312a2b2c32dbdcddeb36373848393a3b493c3d3e4a4e4f504a3f40414b4243444c4546474ddedfe0eca2a3a4b4a5a6a7b5a8a9aab6babbbcb6abacadb7aeafb0b8b1b2b3b9f0f1f2ec515253635455566457585965696a6b655a5b5c665d5e5f6760616268e1e2e3ed6c6d6e7e6f70717f72737480848586807576778178797a827b7c7d83e4e5e6ee878889998a8b8c9a8d8e8f9b9fa0a19b9091929c9394959d9697989ee7e8e9efbdbebfcfc0c1c2d0c3c4c5d1d5d6d7d1c6c7c8d2c9cacbd3cccdced4f0f1f2ef";
+        var blk: int64 = 0;
+        while blk < (count + 4) / 5 {
+            let packed = table_byte(table, tq.get(blk as int32));
+            var j: int64 = 0;
+            while j < 5 && blk * 5 + j < count {
+                let at = blk * 5 + j;
+                results.set(at as int32, results.get(at as int32) + radix_digit(packed, j, 3) * pow2(bits));
+                j += 1;
+            }
+            blk += 1;
+        }
+    }
+    if use_quint {
+        let table = "000102030414187c050607080915317c0a0b0c0d0e164a7c0f1011121317637c191a1b1c1d2d68781e1f2021222e6d7923242526272f727a28292a2b2c30777b32333435364666673738393a3b476b6c3c3d3e3f4048707141424344454975764b4c4d4e4f5f6465505152535460696a5556575859616e6f5a5b5c5d5e627374";
+        var blk: int64 = 0;
+        while blk < (count + 2) / 3 {
+            let packed = table_byte(table, tq.get(blk as int32));
+            var j: int64 = 0;
+            while j < 3 && blk * 3 + j < count {
+                let at = blk * 3 + j;
+                results.set(at as int32, results.get(at as int32) + radix_digit(packed, j, 5) * pow2(bits));
+                j += 1;
+            }
+            blk += 1;
+        }
+    }
+    return results;
+}
+
+// ---------------------------------------------------------------------------
+// weight decode (single partition / single plane and beyond)
+// ---------------------------------------------------------------------------
+
+// astcenc BLOCK_MIN_WEIGHT_BITS / BLOCK_MAX_WEIGHT_BITS.
+let ASTC_MIN_WEIGHT_BITS: int64 = 24;
+let ASTC_MAX_WEIGHT_BITS: int64 = 96;
+
+fn bitrev8(p: int64) -> int64 {
+    var out: int64 = 0;
+    var x = p;
+    var i: int64 = 0;
+    while i < 8 {
+        out = out * 2 + x % 2;
+        x = x / 2;
+        i += 1;
+    }
+    return out;
+}
+
+// Offset of level q in the concatenated unscramble table: prefix sums of the
+// 2,3,4,5,6,8,10,12,16,20,24,32 weight level counts.
+fn unscramble_offset(q: int64) -> int64 {
+    var off: int64 = 0;
+    var i: int64 = 0;
+    while i < q {
+        off += weights.weight_levels(i);
+        i += 1;
+    }
+    return off;
+}
+
+// astcenc quant_and_xfer_tables[q].unscramble_and_unquant_map for valid
+// indices; astcenc's table is zero beyond the level count, so is this one.
+pub fn astc_weight_value(q: int64, v: int64) -> int64 {
+    if v < 0 || v >= weights.weight_levels(q) {
+        return 0;
+    }
+    let table = "004000204000152b40001020304000400c3419270009121b252e3740004007390e32152b1c240040112f053b17290b351c240004080c1115191d23272b2f34383c4000401030033d132d063a172909371a260d331d230040083810301828023e0b35132d1b25053b0d33162a1e2200020406080a0c0e10121416181a1c1e222426282a2c2e30323436383a3c3e40";
+    return table_byte(table, unscramble_offset(q) + v);
+}
+
+pub class AstcWeights {
+    valid: bool;
+    weight_x: int64;
+    weight_y: int64;
+    dual_plane: bool;
+    quant_mode: int64;
+    plane1: List<int64>;
+    plane2: List<int64>;
+}
+
+// Decode one block's weight grid in weight-grid order (before decimation
+// infill), unquantized to 0..64. plane2 stays empty for single-plane blocks.
+pub fn astc_decode_weights(bytes: List<int64>) -> AstcWeights {
+    let h = block_header(bytes);
+    var plane1: List<int64> = list.new();
+    var plane2: List<int64> = list.new();
+    if !h.valid || h.is_constant {
+        return new AstcWeights { valid: false, weight_x: 0, weight_y: 0, dual_plane: false, quant_mode: 0, plane1: plane1, plane2: plane2 };
+    }
+    let weight_count = h.weight_x * h.weight_y;
+    var real_count = weight_count;
+    if h.dual_plane {
+        real_count = weight_count * 2;
+    }
+    let weight_bits = astc_ise_bitcount(real_count, h.quant_mode);
+    if weight_count <= 0 || real_count > 64 || weight_bits < ASTC_MIN_WEIGHT_BITS || weight_bits > ASTC_MAX_WEIGHT_BITS {
+        return new AstcWeights { valid: false, weight_x: h.weight_x, weight_y: h.weight_y, dual_plane: h.dual_plane, quant_mode: h.quant_mode, plane1: plane1, plane2: plane2 };
+    }
+    if h.dual_plane && h.partition_count == 4 {
+        return new AstcWeights { valid: false, weight_x: h.weight_x, weight_y: h.weight_y, dual_plane: h.dual_plane, quant_mode: h.quant_mode, plane1: plane1, plane2: plane2 };
+    }
+    var bswapped: List<int64> = list.new();
+    var i: int64 = 0;
+    while i < 16 {
+        bswapped.push(bitrev8(bytes.get((15 - i) as int32)));
+        i += 1;
+    }
+    let indices = astc_ise_decode(bswapped, 0, real_count, h.quant_mode);
+    i = 0;
+    while i < weight_count {
+        if h.dual_plane {
+            plane1.push(astc_weight_value(h.quant_mode, indices.get((2 * i) as int32)));
+            plane2.push(astc_weight_value(h.quant_mode, indices.get((2 * i + 1) as int32)));
+        } else {
+            plane1.push(astc_weight_value(h.quant_mode, indices.get(i as int32)));
+        }
+        i += 1;
+    }
+    return new AstcWeights { valid: true, weight_x: h.weight_x, weight_y: h.weight_y, dual_plane: h.dual_plane, quant_mode: h.quant_mode, plane1: plane1, plane2: plane2 };
 }

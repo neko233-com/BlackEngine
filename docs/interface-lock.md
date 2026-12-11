@@ -457,6 +457,11 @@ pub fn astc_decode_image(bytes: List<int64>, w: int64, h: int64) -> Image
 // ASTC header parsing (foundation for weight-grid modes)
 pub class AstcHeader { valid: bool; is_constant: bool; weight_x: int64; weight_y: int64; dual_plane: bool; }
 pub fn astc_header(bytes: List<int64>) -> AstcHeader
+pub fn astc_ise_bitcount(count: int64, q: int64) -> int64
+pub fn astc_ise_decode(bytes: List<int64>, bit_offset: int64, count: int64, q: int64) -> List<int64>
+pub fn astc_weight_value(q: int64, index: int64) -> int64
+pub class AstcWeights { valid: bool; weight_x: int64; weight_y: int64; dual_plane: bool; quant_mode: int64; plane1: List<int64>; plane2: List<int64>; }
+pub fn astc_decode_weights(bytes: List<int64>) -> AstcWeights   // weight-grid order, 0..64, before infill
 
 // core/texture_astc_weights.wang
 pub fn weight_levels(q: int64) -> int64              // 2,3,4,5,6,8,10,12,16,20,24,32

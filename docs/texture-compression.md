@@ -88,7 +88,8 @@ pixel 15 -> (128,128,100) Wang -> (128,128,100)
 | astcenc 双向交叉验证 | done：Wang 块被 astcenc 解码为 `(200,100,50)`；astcenc 压缩出的 void-extent 块被 Wang 解码为 `(200,100,50)` |
 | block header 解析（权重网格维度 / dual-plane / 有效性） | done：与 `astcenc_get_block_info` 在 32×32 压缩渐变上 64/64 一致 |
 | 权重反量化表（12 档 / 142 项） | done：与 astcenc `quant_to_unquant` 全量一致（`tests/texture_astc_weights.test.wang`，解释器 + native） |
-| weight grid / partition / dual-plane 等其余模式 | planned：非 void-extent 块返回黑色（已文档化，不静默错） |
+| 权重 ISE + 单 partition 权重解码 | done：ISE 51/51 与 astcenc 一致；128/128 个 4×4 权重网格块与 oracle 一致；bitcount 192/192。`tests/texture_astc.test.wang` 11/11（解释器 + native） |
+| plane2 / decimation infill / 完整彩色解码 | planned：plane2 未验证；infill 未验证；非 void-extent 仍返回黑色 |
 | Texture / TextureStore 接线 | planned：只支持常量块，接线会误导 |
 
 
