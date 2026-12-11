@@ -585,6 +585,22 @@ pub fn scene_frame(sc: scene.Scene, cam: scene.Camera, w: int64, h: int64) -> Sc
 
 GPU scene pass (vertex buffer + UBO viewProj + albedo palette texture) and a full-screen tonemap pass, with a software raster / CPU post baseline for comparison. Depth attachment is `[blocked]` on this machine.
 
+### 4.15 GPU depth / post / UI probes
+
+```wang
+// graphics/gpu_depth.wang
+pub class DepthFrame { ok: bool; error: string; device_result: int64; rp_result: int64; pipe_result: int64; submit_result: int64; wait_result: int64; width: int64; height: int64; clear_a: int64; far_a: int64; near_a: int64; other_a: int64; clear_b: int64; far_b: int64; near_b: int64; other_b: int64; diff_pixels: int64; depth_clear: int64; }
+pub fn depth_probe(width: int64, height: int64) -> DepthFrame
+
+// graphics/gpu_post.wang
+pub class PostFrame { ok: bool; error: string; submit_result: int64; wait_result: int64; width: int64; height: int64; gpu_nonblack: int64; cpu_nonblack: int64; avg_diff: float64; max_diff: int64; gpu_img: Image; cpu_img: Image; }
+pub fn post_probe(width: int64, height: int64) -> PostFrame
+
+// graphics/gpu_ui.wang
+pub class UiFrame { ok: bool; error: string; submit_result: int64; wait_result: int64; width: int64; height: int64; quads: int64; batches: int64; gpu_pixels: int64; sw_pixels: int64; match_pixels: int64; mismatch_pixels: int64; gpu_img: Image; sw_img: Image; }
+pub fn ui_probe(width: int64, height: int64) -> UiFrame
+```
+
 ## 5. Build & verify commands (no CI, local only)
 
 ```powershell

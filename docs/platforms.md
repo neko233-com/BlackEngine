@@ -73,6 +73,10 @@ $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - `src\graphics\swapchain.wang`：`VK_KHR_win32_surface` + `vkCreateWin32SurfaceKHR` 实测 `result=0`；RTX 2080 SUPER 上 formats=5（首 B8G8R8A8_UNORM）、presentModes=5（FIFO、MAILBOX）、extent 1920x1080、minImageCount=2、max=8、5 个队列族、present 族=2、`vkGetPhysicalDeviceWin32PresentationSupportKHR`=true。
 - 交换链本身（image views / present）仍待自有窗口或扩展 FFI 后接线。
 
+### 深度附件（已修复，2026-12-11）
+
+用可用的 validation layer（临时目录，非仓库产物）定位并修正：depth 引用指向颜色附件、`stencilStoreOp=2`、D32_SFLOAT format 写成 52、depth image LINEAR tiling、vertex buffer usage、clear color 未按 float32 写入。64×48 回读：depth ON 时两个几何配置 A/B 均为 `clear=2045 far=400 near=627 other=0`、`diff=0`；depth OFF 时 B 变 `far=852 near=175`、`diff=452`，证明 LESS 测试真遮挡。
+
 ### GPU 三角形帧（swapchain 渲染管线）
 
 `frame_draw` 在 swapchain image 上跑完整 render pass + SPIR-V 三角形 + acquire/copy/present：GPU 覆盖 5396 px、软件光栅同三角形 5396 px、交集=并集=5396（100%），中心 BGRA `(25,204,25,204)`。修过两个真实字段错误：颜色附件 `storeOp` 必须是 `STORE(0)`，以及 `VkViewport.width/height` 是 float32（需写位型，不能写整数像素值）。
