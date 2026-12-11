@@ -1,0 +1,365 @@
+// BlackEngine UI framework — ScrollView with elastic bounds, inertia and clipping.
+//
+// Pure state: (state, event, dt) -> state. No wall clock, no random source.
+// Coordinates: y grows downward, matching canvas.wang / virtual_list.wang.
+//
+// Event model (all functions mutate the ScrollView in place):
+//   sv_pointer_down / sv_pointer_move / sv_pointer_up  drag scrolling
+//   sv_wheel                                           wheel scrolling
+//   sv_step(dt)                                        inertia + rubber-band settle
+//
+// Offsets are content offsets in px: offset 0 shows the content top-left.
+// While dragging past an edge the offset is rubber-banded (elasticity) and
+// capped at max_overscroll; releasing keeps the drag velocity and sv_step
+// springs the offset back to the valid range.
+//
+// Clip helpers: clip_rect / intersects, and emit_clipped which intersects a
+// quad with a clip rect and submits only the visible part through the shared
+// BatchBuilder (batch.wang is not modified).
+
+import "../core/bmath.wang" as bmath;
+import "batch.wang" as batch;
+
+@version("1")
+
+pub class ScrollView {
+    view: bmath.Rect;
+    content_w: float64;
+    content_h: float64;
+    offset_x: float64;
+    offset_y: float64;
+    vel_x: float64;
+    vel_y: float64;
+    dragging: bool;
+    drag_px: float64;
+    drag_py: float64;
+    drag_ox: float64;
+    drag_oy: float64;
+    elasticity: float64;
+    max_overscroll: float64;
+    decay: float64;
+    spring: float64;
+    bar_w: float64;
+    min_thumb: float64;
+}
+
+// ---------------------------------------------------------------------------
+// construction / valid range
+// ---------------------------------------------------------------------------
+
+pub fn sv_new(view: bmath.Rect, content_w: float64, content_h: float64) -> ScrollView {
+    return new ScrollView {
+        view: view,
+        content_w: content_w,
+        content_h: content_h,
+        offset_x: 0.0,
+        offset_y: 0.0,
+        vel_x: 0.0,
+        vel_y: 0.0,
+        dragging: false,
+        drag_px: 0.0,
+        drag_py: 0.0,
+        drag_ox: 0.0,
+        drag_oy: 0.0,
+        elasticity: 0.35,
+        max_overscroll: 48.0,
+        decay: 0.90,
+        spring: 18.0,
+        bar_w: 6.0,
+        min_thumb: 8.0,
+    };
+}
+
+pub fn sv_max_offset_x(sv: ScrollView) -> float64 {
+    let m = sv.content_w - sv.view.w;
+    if m < 0.0 {
+        return 0.0;
+    }
+    return m;
+}
+
+pub fn sv_max_offset_y(sv: ScrollView) -> float64 {
+    let m = sv.content_h - sv.view.h;
+    if m < 0.0 {
+        return 0.0;
+    }
+    return m;
+}
+
+// Rubber-band one axis: inside [lo, hi] unchanged, outside moves at
+// elasticity of the pointer distance, capped at cap.
+fn rubber_axis(pos: float64, lo: float64, hi: float64, elasticity: float64, cap: float64) -> float64 {
+    if pos < lo {
+        var d = (lo - pos) * elasticity;
+        if d > cap {
+            d = cap;
+        }
+        return lo - d;
+    }
+    if pos > hi {
+        var d = (pos - hi) * elasticity;
+        if d > cap {
+            d = cap;
+        }
+        return hi + d;
+    }
+    return pos;
+}
+
+// One axis of the spring settle. Returns (position, velocity) packed in Vec2.
+fn settle_axis(pos: float64, vel: float64, lo: float64, hi: float64, stiffness: float64, dt: float64) -> bmath.Vec2 {
+    var p = pos;
+    var v = vel;
+    let k = bmath.clampf(stiffness * dt, 0.0, 1.0);
+    if p < lo {
+        p = p + (lo - p) * k;
+        v = v * (1.0 - k);
+        if lo - p < 0.25 {
+            p = lo;
+            v = 0.0;
+        }
+    } else if p > hi {
+        p = p + (hi - p) * k;
+        v = v * (1.0 - k);
+        if p - hi < 0.25 {
+            p = hi;
+            v = 0.0;
+        }
+    }
+    return bmath.v2(p, v);
+}
+
+// ---------------------------------------------------------------------------
+// events
+// ---------------------------------------------------------------------------
+
+pub fn sv_pointer_down(sv: ScrollView, x: float64, y: float64) {
+    sv.dragging = true;
+    sv.drag_px = x;
+    sv.drag_py = y;
+    sv.drag_ox = sv.offset_x;
+    sv.drag_oy = sv.offset_y;
+    sv.vel_x = 0.0;
+    sv.vel_y = 0.0;
+}
+
+// Drag: content follows the pointer (offset = start - pointer delta), then
+// rubber-bands against the edges.
+pub fn sv_pointer_move(sv: ScrollView, x: float64, y: float64) {
+    if !sv.dragging {
+        return;
+    }
+    let raw_x = sv.drag_ox - (x - sv.drag_px);
+    let raw_y = sv.drag_oy - (y - sv.drag_py);
+    let nx = rubber_axis(raw_x, 0.0, sv_max_offset_x(sv), sv.elasticity, sv.max_overscroll);
+    let ny = rubber_axis(raw_y, 0.0, sv_max_offset_y(sv), sv.elasticity, sv.max_overscroll);
+    sv.vel_x = nx - sv.offset_x;
+    sv.vel_y = ny - sv.offset_y;
+    sv.offset_x = nx;
+    sv.offset_y = ny;
+}
+
+// Release: keep the last drag velocity, inertia continues in sv_step.
+pub fn sv_pointer_up(sv: ScrollView) {
+    sv.dragging = false;
+}
+
+pub fn sv_wheel(sv: ScrollView, dx: float64, dy: float64) {
+    let raw_x = sv.offset_x + dx;
+    let raw_y = sv.offset_y + dy;
+    sv.offset_x = rubber_axis(raw_x, 0.0, sv_max_offset_x(sv), sv.elasticity, sv.max_overscroll);
+    sv.offset_y = rubber_axis(raw_y, 0.0, sv_max_offset_y(sv), sv.elasticity, sv.max_overscroll);
+    sv.vel_x = 0.0;
+    sv.vel_y = 0.0;
+}
+
+// Advance one frame. While dragging the pointer owns the offset; otherwise
+// inertia decays and any overscroll springs back to the valid range.
+// Velocity is px per 60 Hz frame; dt is in seconds.
+pub fn sv_step(sv: ScrollView, dt: float64) {
+    if sv.dragging {
+        return;
+    }
+    let frames = dt * 60.0;
+    if frames <= 0.0 {
+        return;
+    }
+
+    sv.offset_x = sv.offset_x + sv.vel_x * frames;
+    sv.offset_y = sv.offset_y + sv.vel_y * frames;
+
+    var f = 1.0 - (1.0 - sv.decay) * frames;
+    if f < 0.0 {
+        f = 0.0;
+    }
+    sv.vel_x = sv.vel_x * f;
+    sv.vel_y = sv.vel_y * f;
+
+    let sx = settle_axis(sv.offset_x, sv.vel_x, 0.0, sv_max_offset_x(sv), sv.spring, dt);
+    let sy = settle_axis(sv.offset_y, sv.vel_y, 0.0, sv_max_offset_y(sv), sv.spring, dt);
+    sv.offset_x = sx.x;
+    sv.vel_x = sx.y;
+    sv.offset_y = sy.x;
+    sv.vel_y = sy.y;
+
+    // Hard cap on overscroll even under a large inertia kick.
+    let hip_x = sv_max_offset_x(sv) + sv.max_overscroll;
+    let hip_y = sv_max_offset_y(sv) + sv.max_overscroll;
+    if sv.offset_x < -sv.max_overscroll {
+        sv.offset_x = -sv.max_overscroll;
+        sv.vel_x = 0.0;
+    } else if sv.offset_x > hip_x {
+        sv.offset_x = hip_x;
+        sv.vel_x = 0.0;
+    }
+    if sv.offset_y < -sv.max_overscroll {
+        sv.offset_y = -sv.max_overscroll;
+        sv.vel_y = 0.0;
+    } else if sv.offset_y > hip_y {
+        sv.offset_y = hip_y;
+        sv.vel_y = 0.0;
+    }
+
+    if sv.vel_x > -0.5 && sv.vel_x < 0.5 {
+        sv.vel_x = 0.0;
+    }
+    if sv.vel_y > -0.5 && sv.vel_y < 0.5 {
+        sv.vel_y = 0.0;
+    }
+}
+
+// Programmatic jump, clamped to the valid range (no elastic overshoot).
+pub fn sv_scroll_to(sv: ScrollView, x: float64, y: float64) {
+    sv.offset_x = bmath.clampf(x, 0.0, sv_max_offset_x(sv));
+    sv.offset_y = bmath.clampf(y, 0.0, sv_max_offset_y(sv));
+    sv.vel_x = 0.0;
+    sv.vel_y = 0.0;
+}
+
+// ---------------------------------------------------------------------------
+// accessors / scrollbar
+// ---------------------------------------------------------------------------
+
+pub fn sv_offset(sv: ScrollView) -> bmath.Vec2 {
+    return bmath.v2(sv.offset_x, sv.offset_y);
+}
+
+pub fn sv_content_h(sv: ScrollView) -> float64 {
+    return sv.content_h;
+}
+
+// Vertical scrollbar is shown only when the content exceeds the viewport.
+pub fn sv_scrollbar_visible(sv: ScrollView) -> bool {
+    return sv.content_h > sv.view.h;
+}
+
+// Visible fraction of the content: viewport height / content height, in [0, 1].
+pub fn sv_scroll_ratio(sv: ScrollView) -> float64 {
+    if sv.content_h <= 0.0 {
+        return 1.0;
+    }
+    return bmath.clampf(sv.view.h / sv.content_h, 0.0, 1.0);
+}
+
+// Vertical scrollbar thumb rect. Returns a zero-size rect when not visible.
+pub fn sv_scrollbar_rect(sv: ScrollView) -> bmath.Rect {
+    let x = sv.view.x + sv.view.w - sv.bar_w;
+    if !sv_scrollbar_visible(sv) {
+        return new bmath.Rect { x: x, y: sv.view.y, w: 0.0, h: 0.0 };
+    }
+    var thumb = sv.view.h * sv_scroll_ratio(sv);
+    if thumb < sv.min_thumb {
+        thumb = sv.min_thumb;
+    }
+    if thumb > sv.view.h {
+        thumb = sv.view.h;
+    }
+    let mx = sv_max_offset_y(sv);
+    var t = 0.0;
+    if mx > 0.0 {
+        t = bmath.clampf(sv.offset_y / mx, 0.0, 1.0);
+    }
+    let y = sv.view.y + t * (sv.view.h - thumb);
+    return new bmath.Rect { x: x, y: y, w: sv.bar_w, h: thumb };
+}
+
+pub fn sv_hscrollbar_visible(sv: ScrollView) -> bool {
+    return sv.content_w > sv.view.w;
+}
+
+pub fn sv_hscroll_ratio(sv: ScrollView) -> float64 {
+    if sv.content_w <= 0.0 {
+        return 1.0;
+    }
+    return bmath.clampf(sv.view.w / sv.content_w, 0.0, 1.0);
+}
+
+pub fn sv_hscrollbar_rect(sv: ScrollView) -> bmath.Rect {
+    let y = sv.view.y + sv.view.h - sv.bar_w;
+    if !sv_hscrollbar_visible(sv) {
+        return new bmath.Rect { x: sv.view.x, y: y, w: 0.0, h: 0.0 };
+    }
+    var thumb = sv.view.w * sv_hscroll_ratio(sv);
+    if thumb < sv.min_thumb {
+        thumb = sv.min_thumb;
+    }
+    if thumb > sv.view.w {
+        thumb = sv.view.w;
+    }
+    let mx = sv_max_offset_x(sv);
+    var t = 0.0;
+    if mx > 0.0 {
+        t = bmath.clampf(sv.offset_x / mx, 0.0, 1.0);
+    }
+    let x = sv.view.x + t * (sv.view.w - thumb);
+    return new bmath.Rect { x: x, y: y, w: thumb, h: sv.bar_w };
+}
+
+// ---------------------------------------------------------------------------
+// clipping
+// ---------------------------------------------------------------------------
+
+// Intersection of two rects; a non-overlapping pair yields w/h = 0.
+pub fn clip_rect(r: bmath.Rect, clip: bmath.Rect) -> bmath.Rect {
+    var x0 = r.x;
+    if clip.x > x0 {
+        x0 = clip.x;
+    }
+    var y0 = r.y;
+    if clip.y > y0 {
+        y0 = clip.y;
+    }
+    var x1 = r.x + r.w;
+    if clip.x + clip.w < x1 {
+        x1 = clip.x + clip.w;
+    }
+    var y1 = r.y + r.h;
+    if clip.y + clip.h < y1 {
+        y1 = clip.y + clip.h;
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return new bmath.Rect { x: x0, y: y0, w: 0.0, h: 0.0 };
+    }
+    return new bmath.Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
+pub fn intersects(a: bmath.Rect, b: bmath.Rect) -> bool {
+    if a.x + a.w <= b.x || b.x + b.w <= a.x {
+        return false;
+    }
+    if a.y + a.h <= b.y || b.y + b.h <= a.y {
+        return false;
+    }
+    return true;
+}
+
+// Submit rect clipped to clip through the shared batch. Returns 1 when a quad
+// was emitted, 0 when fully clipped away. batch.wang itself is not modified.
+pub fn emit_clipped(b: batch.BatchBuilder, rect: bmath.Rect, clip: bmath.Rect, color: int64, atlas: int64) -> int64 {
+    let c = clip_rect(rect, clip);
+    if c.w <= 0.0 || c.h <= 0.0 {
+        return 0;
+    }
+    batch.batch_quad(b, c.x, c.y, c.w, c.h, color, atlas);
+    return 1;
+}

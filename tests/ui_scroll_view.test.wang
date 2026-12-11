@@ -1,0 +1,173 @@
+import "../src/ui/scroll_view.wang" as sv;
+import "../src/ui/batch.wang" as batch;
+import "../src/core/bmath.wang" as bmath;
+import "../src/core/image.wang" as image;
+
+@version("1")
+
+fn near(a: float64, b: float64) -> bool {
+    let d = a - b;
+    if d < 0.0 {
+        return -d < 0.001;
+    }
+    return d < 0.001;
+}
+
+fn view_100x50() -> bmath.Rect {
+    return new bmath.Rect { x: 0.0, y: 0.0, w: 100.0, h: 50.0 };
+}
+
+@test
+fn short_content_has_no_scrollbar() {
+    let s = sv.sv_new(view_100x50(), 100.0, 20.0);
+    assert_eq(sv.sv_scrollbar_visible(s), false);
+    assert_eq(sv.sv_scroll_ratio(s), 1.0);
+    assert_eq(sv.sv_max_offset_y(s), 0.0);
+    let bar = sv.sv_scrollbar_rect(s);
+    assert_eq(bar.w, 0.0);
+    assert_eq(bar.h, 0.0);
+}
+
+@test
+fn long_content_ratio_and_thumb() {
+    let s = sv.sv_new(view_100x50(), 100.0, 200.0);
+    assert_eq(sv.sv_scrollbar_visible(s), true);
+    assert_eq(sv.sv_scroll_ratio(s), 0.25);
+    assert_eq(sv.sv_max_offset_y(s), 150.0);
+    let bar = sv.sv_scrollbar_rect(s);
+    assert_eq(bar.w, 6.0);
+    assert_eq(bar.h, 12.5);
+    assert_eq(bar.x, 94.0);
+    assert_eq(bar.y, 0.0);
+    // Halfway down the track after scrolling half the range.
+    sv.sv_scroll_to(s, 0.0, 75.0);
+    let mid = sv.sv_scrollbar_rect(s);
+    assert_eq(near(mid.y, 18.75), true);
+    // Bottom of the range pins the thumb to the track bottom.
+    sv.sv_scroll_to(s, 0.0, 150.0);
+    let end = sv.sv_scrollbar_rect(s);
+    assert_eq(near(end.y + end.h, 50.0), true);
+}
+
+@test
+fn drag_updates_offset() {
+    let s = sv.sv_new(view_100x50(), 100.0, 200.0);
+    sv.sv_pointer_down(s, 10.0, 40.0);
+    sv.sv_pointer_move(s, 10.0, 20.0);
+    assert_eq(s.dragging, true);
+    assert_eq(sv.sv_offset(s).y, 20.0);
+    sv.sv_pointer_up(s);
+    assert_eq(s.dragging, false);
+    // Release keeps velocity: inertia keeps moving the offset next frame.
+    sv.sv_step(s, 1.0 / 60.0);
+    assert_eq(s.offset_y > 20.0, true);
+}
+
+@test
+fn overscroll_rubber_bands_then_springs_back() {
+    let s = sv.sv_new(view_100x50(), 100.0, 100.0);
+    // Drag down 40 px at the top edge: 40 * 0.35 = 14 px of overscroll.
+    sv.sv_pointer_down(s, 10.0, 10.0);
+    sv.sv_pointer_move(s, 10.0, 50.0);
+    assert_eq(near(s.offset_y, -14.0), true);
+    sv.sv_pointer_up(s);
+    var i: int64 = 0;
+    while i < 240 {
+        sv.sv_step(s, 1.0 / 60.0);
+        i += 1;
+    }
+    assert_eq(s.offset_y, 0.0);
+    assert_eq(s.vel_y, 0.0);
+}
+
+@test
+fn overscroll_is_capped() {
+    let s = sv.sv_new(view_100x50(), 100.0, 100.0);
+    sv.sv_pointer_down(s, 10.0, 10.0);
+    sv.sv_pointer_move(s, 10.0, 1000.0);
+    assert_eq(near(s.offset_y, -48.0), true);
+}
+
+@test
+fn wheel_scrolls_and_overscrolls_elastically() {
+    let s = sv.sv_new(view_100x50(), 100.0, 200.0);
+    sv.sv_wheel(s, 0.0, 30.0);
+    assert_eq(s.offset_y, 30.0);
+    // Past the 150 px end: 50 extra px * 0.35 = 17.5, capped at 48.
+    sv.sv_wheel(s, 0.0, 500.0);
+    assert_eq(near(s.offset_y, 150.0 + 48.0), true);
+    var i: int64 = 0;
+    while i < 240 {
+        sv.sv_step(s, 1.0 / 60.0);
+        i += 1;
+    }
+    assert_eq(near(s.offset_y, 150.0), true);
+}
+
+@test
+fn clip_intersection_and_quad_count() {
+    let rect = new bmath.Rect { x: 10.0, y: 10.0, w: 20.0, h: 20.0 };
+    let clip = new bmath.Rect { x: 0.0, y: 0.0, w: 15.0, h: 15.0 };
+    assert_eq(sv.intersects(rect, clip), true);
+    let c = sv.clip_rect(rect, clip);
+    assert_eq(c.x, 10.0);
+    assert_eq(c.y, 10.0);
+    assert_eq(c.w, 5.0);
+    assert_eq(c.h, 5.0);
+
+    let outside = new bmath.Rect { x: 100.0, y: 100.0, w: 10.0, h: 10.0 };
+    assert_eq(sv.intersects(rect, outside), false);
+    let none = sv.clip_rect(rect, outside);
+    assert_eq(none.w, 0.0);
+    assert_eq(none.h, 0.0);
+
+    let b = batch.batch_new();
+    batch.batch_begin(b);
+    let color = image.pack_rgb(200, 100, 50);
+    // Partially visible: one clipped quad, 5x5 at (10, 10).
+    assert_eq(sv.emit_clipped(b, rect, clip, color, -1), 1);
+    assert_eq(b.quads.len(), 1);
+    let v0 = b.verts.get(0 as int32);
+    let v2 = b.verts.get(2 as int32);
+    assert_eq(v0.x, 10.0);
+    assert_eq(v0.y, 10.0);
+    assert_eq(v2.x, 15.0);
+    assert_eq(v2.y, 15.0);
+    // Fully clipped: no quad emitted.
+    assert_eq(sv.emit_clipped(b, rect, outside, color, -1), 0);
+    assert_eq(b.quads.len(), 1);
+    // Fully visible: the whole rect is emitted.
+    let big = new bmath.Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 };
+    assert_eq(sv.emit_clipped(b, rect, big, color, -1), 1);
+    assert_eq(b.quads.len(), 2);
+    let w0 = b.verts.get(4 as int32);
+    let w2 = b.verts.get(6 as int32);
+    assert_eq(w2.x - w0.x, 20.0);
+    assert_eq(w2.y - w0.y, 20.0);
+}
+
+fn run_sequence() -> sv.ScrollView {
+    let s = sv.sv_new(view_100x50(), 100.0, 300.0);
+    sv.sv_pointer_down(s, 5.0, 200.0);
+    sv.sv_pointer_move(s, 5.0, 150.0);
+    sv.sv_pointer_move(s, 5.0, 120.0);
+    sv.sv_pointer_up(s);
+    var i: int64 = 0;
+    while i < 20 {
+        sv.sv_step(s, 1.0 / 60.0);
+        i += 1;
+    }
+    return s;
+}
+
+@test
+fn double_run_is_deterministic() {
+    let a = run_sequence();
+    let b = run_sequence();
+    assert_eq(a.offset_y, b.offset_y);
+    assert_eq(a.vel_y, b.vel_y);
+    let ba = sv.sv_scrollbar_rect(a);
+    let bb = sv.sv_scrollbar_rect(b);
+    assert_eq(ba.y, bb.y);
+    assert_eq(ba.h, bb.h);
+}
