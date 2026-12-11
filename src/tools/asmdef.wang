@@ -1,0 +1,500 @@
+// BlackEngine — .asmdef 模块定义与可达性裁剪（纯 Wang，无 builtin json）。
+//
+// 用途：Unity 风格模块定义 + 引用图 + BFS 可达性裁剪，减小首包。
+//   没被入口引用的库直接 excluded；disabled 列表优先于引用（手动关掉）。
+// 文本格式：key: value / [section] / 逗号列表 / # 注释。确定性子集。
+// 无全局可变状态（AOT 安全）：图与结果都是对象，经参数传递，不依赖跨调用全局。
+
+@version("1")
+
+// ---- data --------------------------------------------------------------------
+
+pub class AsmDef {
+    name: string;              // 模块名（唯一）
+    root: string;              // namespace / root
+    references: List<string>;  // 必需依赖名
+    optional_refs: List<string>; // 可选依赖名（缺失不报错）
+    define_constraints: List<string>; // 字符串条件；前缀 ! 表示"不得存在"
+    platforms: List<string>;   // include 平台；空 = 全部
+    exclude_platforms: List<string>; // exclude 平台；优先于 include
+    allow_unsafe: bool;        // 纯文档字段：本引擎无 unsafe，记录但不改行为
+    test_assembly: bool;       // 测试程序集标记；裁剪时无特殊语义
+}
+
+pub class AsmGraph {
+    defs: List<AsmDef>;        // 注册序；所有输出按此顺序，确定性
+}
+
+pub class ResolveResult {
+    ok: bool;
+    errors: List<string>;      // 缺失必需引用 + 循环依赖
+}
+
+pub class ValidateResult {
+    ok: bool;
+    errors: List<string>;      // resolve 错误 + 平台不匹配 + define 约束不满足
+}
+
+pub class PruneResult {
+    retained: List<string>;    // 注册序
+    excluded: List<string>;    // 注册序
+    disabled_hits: List<string>; // 命中且存在于图中的禁用名（按 disabled 顺序去重）
+}
+
+pub class AsmStats {
+    total: int64;
+    retained: int64;
+    excluded: int64;
+    disabled: int64;
+}
+
+// ---- small helpers -----------------------------------------------------------
+
+fn contains(xs: List<string>, s: string) -> bool {
+    var i: int64 = 0;
+    while i < xs.len() {
+        if xs.get(i as int32) == s { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn push_unique(xs: List<string>, s: string) {
+    if contains(xs, s) == false { xs.push(s); }
+}
+
+fn list_eq(a: List<string>, b: List<string>) -> bool {
+    if a.len() != b.len() { return false; }
+    var i: int64 = 0;
+    while i < a.len() {
+        if a.get(i as int32) != b.get(i as int32) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn split_csv(v: string) -> List<string> {
+    var out: List<string> = list.new();
+    let parts = v.split(",");
+    var i: int64 = 0;
+    while i < parts.len() {
+        let p = parts.get(i as int32).trim();
+        if p.len() > 0 { out.push(p); }
+        i += 1;
+    }
+    return out;
+}
+
+fn join_csv(xs: List<string>) -> string {
+    var out = "";
+    var i: int64 = 0;
+    while i < xs.len() {
+        if i > 0 { out = out + ","; }
+        out = out + xs.get(i as int32);
+        i += 1;
+    }
+    return out;
+}
+
+fn bool_of(v: string) -> bool {
+    let s = v.trim();
+    if s == "true" { return true; }
+    if s == "yes" { return true; }
+    if s == "1" { return true; }
+    return false;
+}
+
+fn bool_text(v: bool) -> string {
+    if v { return "true"; }
+    return "false";
+}
+
+pub fn int_text(v: int64) -> string {
+    var x = v;
+    var neg = false;
+    if x < 0 {
+        neg = true;
+        x = -x;
+    }
+    if x == 0 { return "0"; }
+    let digits = "0123456789";
+    var parts: List<int64> = list.new();
+    while x > 0 {
+        parts.push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    if neg { out = "-"; }
+    var k = parts.len() - 1;
+    while k >= 0 {
+        out = out + digits.substr(parts.get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
+// ---- AsmDef construction / equality -----------------------------------------
+
+pub fn def_new(name: string, root: string) -> AsmDef {
+    return new AsmDef {
+        name: name,
+        root: root,
+        references: list.new(),
+        optional_refs: list.new(),
+        define_constraints: list.new(),
+        platforms: list.new(),
+        exclude_platforms: list.new(),
+        allow_unsafe: false,
+        test_assembly: false,
+    };
+}
+
+pub fn def_eq(a: AsmDef, b: AsmDef) -> bool {
+    if a.name != b.name { return false; }
+    if a.root != b.root { return false; }
+    if list_eq(a.references, b.references) == false { return false; }
+    if list_eq(a.optional_refs, b.optional_refs) == false { return false; }
+    if list_eq(a.define_constraints, b.define_constraints) == false { return false; }
+    if list_eq(a.platforms, b.platforms) == false { return false; }
+    if list_eq(a.exclude_platforms, b.exclude_platforms) == false { return false; }
+    if a.allow_unsafe != b.allow_unsafe { return false; }
+    if a.test_assembly != b.test_assembly { return false; }
+    return true;
+}
+
+pub fn def_add_ref(d: AsmDef, name: string) {
+    push_unique(d.references, name);
+}
+
+pub fn def_add_optional_ref(d: AsmDef, name: string) {
+    push_unique(d.optional_refs, name);
+}
+
+pub fn def_add_constraint(d: AsmDef, expr: string) {
+    push_unique(d.define_constraints, expr);
+}
+
+// ---- parse / serialize --------------------------------------------------------
+
+fn apply_field(d: AsmDef, section: string, key: string, value: string) {
+    if section == "platforms" {
+        if key == "include" { d.platforms = split_csv(value); return; }
+        if key == "exclude" { d.exclude_platforms = split_csv(value); return; }
+        return;
+    }
+    if section.len() > 0 { return; } // 未知段：忽略，不静默改字段
+    if key == "name" { d.name = value; return; }
+    if key == "root" { d.root = value; return; }
+    if key == "references" { d.references = split_csv(value); return; }
+    if key == "optionalReferences" { d.optional_refs = split_csv(value); return; }
+    if key == "defineConstraints" { d.define_constraints = split_csv(value); return; }
+    if key == "allowUnsafe" { d.allow_unsafe = bool_of(value); return; }
+    if key == "testAssembly" { d.test_assembly = bool_of(value); return; }
+}
+
+/// 从确定性文本子集解析 .asmdef。整行/行内 # 为注释；空行跳过；
+/// [section] 切段；key: value；列表用逗号。未知键/段忽略。
+pub fn parse_asmdef(text: string) -> AsmDef {
+    let d = def_new("", "");
+    var section = "";
+    let lines = text.split("\n");
+    var i: int64 = 0;
+    while i < lines.len() {
+        var line = lines.get(i as int32).trim();
+        let hash = line.index_of("#");
+        if hash >= 0 { line = line.substr(0, hash).trim(); }
+        if line.len() == 0 { i += 1; continue; }
+        if line.starts_with("[") && line.ends_with("]") {
+            section = line.substr(1, line.len() - 2).trim();
+            i += 1;
+            continue;
+        }
+        let colon = line.index_of(":");
+        if colon <= 0 { i += 1; continue; }
+        let key = line.substr(0, colon).trim();
+        let value = line.substr(colon + 1, line.len() - colon - 1).trim();
+        apply_field(d, section, key, value);
+        i += 1;
+    }
+    return d;
+}
+
+/// 规范序列化：固定键序 + 固定段序，与 parse 往返一致。
+pub fn serialize_asmdef(d: AsmDef) -> string {
+    var out = "name: " + d.name + "\n";
+    out = out + "root: " + d.root + "\n";
+    out = out + "references: " + join_csv(d.references) + "\n";
+    out = out + "optionalReferences: " + join_csv(d.optional_refs) + "\n";
+    out = out + "defineConstraints: " + join_csv(d.define_constraints) + "\n";
+    out = out + "allowUnsafe: " + bool_text(d.allow_unsafe) + "\n";
+    out = out + "testAssembly: " + bool_text(d.test_assembly) + "\n";
+    out = out + "[platforms]\n";
+    out = out + "include: " + join_csv(d.platforms) + "\n";
+    out = out + "exclude: " + join_csv(d.exclude_platforms) + "\n";
+    return out;
+}
+// ---- graph: register / resolve / validate -----------------------------------
+
+pub fn graph_new() -> AsmGraph {
+    return new AsmGraph { defs: list.new() };
+}
+
+/// 注册序查找；不存在返回 -1。
+pub fn find(g: AsmGraph, name: string) -> int64 {
+    var i: int64 = 0;
+    while i < g.defs.len() {
+        if g.defs.get(i as int32).name == name { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+/// 重复名 / 空名直接拒绝，原图不变。返回 "" 表示成功。
+pub fn register(g: AsmGraph, d: AsmDef) -> string {
+    if d.name.len() == 0 { return "asmdef name must not be empty"; }
+    if find(g, d.name) >= 0 {
+        return "duplicate asmdef name: `" + d.name + "`";
+    }
+    g.defs.push(d);
+    return "";
+}
+
+/// 解析文本并注册；返回 register 的错误串（"" 成功）。
+pub fn register_text(g: AsmGraph, text: string) -> string {
+    return register(g, parse_asmdef(text));
+}
+
+pub fn def_count(g: AsmGraph) -> int64 {
+    return g.defs.len();
+}
+
+pub fn def_at(g: AsmGraph, i: int64) -> AsmDef {
+    return g.defs.get(i as int32);
+}
+
+pub fn def_names(g: AsmGraph) -> List<string> {
+    var out: List<string> = list.new();
+    var i: int64 = 0;
+    while i < g.defs.len() {
+        out.push(g.defs.get(i as int32).name);
+        i += 1;
+    }
+    return out;
+}
+
+fn child_count(d: AsmDef) -> int64 {
+    return d.references.len() + d.optional_refs.len();
+}
+
+fn child_at(d: AsmDef, i: int64) -> string {
+    if i < d.references.len() { return d.references.get(i as int32); }
+    return d.optional_refs.get((i - d.references.len()) as int32);
+}
+
+/// 迭代 DFS 找环（不递归，AOT 安全）。color: 0 未访问 / 1 在栈 / 2 完成。
+fn dfs_cycle(g: AsmGraph, start: int64, color: List<int64>, errs: List<string>) {
+    var nodes: List<int64> = list.new();
+    var cursors: List<int64> = list.new();
+    nodes.push(start);
+    cursors.push(0);
+    color.set(start as int32, 1);
+    while nodes.len() > 0 {
+        let top = nodes.len() - 1;
+        let node = nodes.get(top as int32);
+        let cur = cursors.get(top as int32);
+        let d = g.defs.get(node as int32);
+        if cur >= child_count(d) {
+            color.set(node as int32, 2);
+            nodes.pop();
+            cursors.pop();
+            continue;
+        }
+        cursors.set(top as int32, cur + 1);
+        let name = child_at(d, cur);
+        let ti = find(g, name);
+        if ti < 0 { continue; } // 缺失引用由 resolve 单独报，不在此重复
+        let tc = color.get(ti as int32);
+        if tc == 1 {
+            errs.push("cycle detected: `" + d.name + "` -> `" + name + "`");
+        } else if tc == 0 {
+            color.set(ti as int32, 1);
+            nodes.push(ti);
+            cursors.push(0);
+        }
+    }
+}
+
+/// 结构解析：缺失必需引用 + 循环依赖（含可选边，仅统计图中存在的边）。
+/// 可选引用缺失不报错；注册序确定。
+pub fn resolve(g: AsmGraph) -> ResolveResult {
+    var errs: List<string> = list.new();
+    var i: int64 = 0;
+    while i < g.defs.len() {
+        let d = g.defs.get(i as int32);
+        var j: int64 = 0;
+        while j < d.references.len() {
+            let r = d.references.get(j as int32);
+            if find(g, r) < 0 {
+                errs.push("missing reference: `" + d.name + "` -> `" + r + "`");
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    var color: List<int64> = list.new();
+    i = 0;
+    while i < g.defs.len() {
+        color.push(0);
+        i += 1;
+    }
+    i = 0;
+    while i < g.defs.len() {
+        if color.get(i as int32) == 0 { dfs_cycle(g, i, color, errs); }
+        i += 1;
+    }
+    return new ResolveResult { ok: errs.len() == 0, errors: errs };
+}
+
+/// 平台匹配：exclude 命中即拒绝；include 非空且未命中即拒绝；include 空 = 全部。
+pub fn platform_matches(d: AsmDef, platform: string) -> bool {
+    if platform.len() == 0 { return true; }
+    if contains(d.exclude_platforms, platform) { return false; }
+    if d.platforms.len() == 0 { return true; }
+    return contains(d.platforms, platform);
+}
+
+/// define 约束：每条必须满足。前缀 ! 表示 define 不得存在；否则必须存在。
+pub fn constraints_satisfied(d: AsmDef, defines: List<string>) -> bool {
+    var i: int64 = 0;
+    while i < d.define_constraints.len() {
+        let c = d.define_constraints.get(i as int32);
+        if c.starts_with("!") {
+            let need = c.substr(1, c.len() - 1);
+            if contains(defines, need) { return false; }
+        } else {
+            if contains(defines, c) == false { return false; }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// 一次性门禁。platform 传 "" 跳过平台检查。错误按注册序 + resolve 顺序确定。
+pub fn validate(g: AsmGraph, platform: string, defines: List<string>) -> ValidateResult {
+    var errs: List<string> = list.new();
+    let res = resolve(g);
+    var i: int64 = 0;
+    while i < res.errors.len() {
+        errs.push(res.errors.get(i as int32));
+        i += 1;
+    }
+    i = 0;
+    while i < g.defs.len() {
+        let d = g.defs.get(i as int32);
+        if platform_matches(d, platform) == false {
+            errs.push("platform mismatch: module `" + d.name + "` excludes target `" + platform + "`");
+        }
+        if constraints_satisfied(d, defines) == false {
+            errs.push("define constraint unsatisfied: module `" + d.name + "`");
+        }
+        i += 1;
+    }
+    return new ValidateResult { ok: errs.len() == 0, errors: errs };
+}
+// ---- reachability / pruning ---------------------------------------------------
+
+fn try_enqueue(g: AsmGraph, name: string, disabled: List<string>, mark: List<int64>, queue: List<int64>) {
+    if contains(disabled, name) { return; } // 手动禁用优先于引用
+    let idx = find(g, name);
+    if idx < 0 { return; } // 缺失引用由 validate 拒绝；这里跳过
+    if mark.get(idx as int32) != 0 { return; }
+    mark.set(idx as int32, 1);
+    queue.push(idx);
+}
+
+/// BFS 可达性：入口集合 -> retained；其余 excluded。
+/// disabled 命中即 excluded 且不展开其依赖；retained/excluded 按注册序输出。
+pub fn prune(g: AsmGraph, entries: List<string>, disabled: List<string>) -> PruneResult {
+    let n = g.defs.len();
+    var mark: List<int64> = list.new();
+    var queue: List<int64> = list.new();
+    var i: int64 = 0;
+    while i < n {
+        mark.push(0);
+        i += 1;
+    }
+    var hits: List<string> = list.new();
+    i = 0;
+    while i < disabled.len() {
+        let nm = disabled.get(i as int32);
+        if find(g, nm) >= 0 { push_unique(hits, nm); }
+        i += 1;
+    }
+    i = 0;
+    while i < entries.len() {
+        try_enqueue(g, entries.get(i as int32), disabled, mark, queue);
+        i += 1;
+    }
+    var head: int64 = 0;
+    while head < queue.len() {
+        let idx = queue.get(head as int32);
+        head += 1;
+        let d = g.defs.get(idx as int32);
+        var j: int64 = 0;
+        while j < d.references.len() {
+            try_enqueue(g, d.references.get(j as int32), disabled, mark, queue);
+            j += 1;
+        }
+        j = 0;
+        while j < d.optional_refs.len() {
+            try_enqueue(g, d.optional_refs.get(j as int32), disabled, mark, queue);
+            j += 1;
+        }
+    }
+    var retained: List<string> = list.new();
+    var excluded: List<string> = list.new();
+    i = 0;
+    while i < n {
+        let nm = g.defs.get(i as int32).name;
+        if mark.get(i as int32) == 1 {
+            retained.push(nm);
+        } else {
+            excluded.push(nm);
+        }
+        i += 1;
+    }
+    return new PruneResult {
+        retained: retained,
+        excluded: excluded,
+        disabled_hits: hits,
+    };
+}
+
+pub fn prune_stats(g: AsmGraph, res: PruneResult) -> AsmStats {
+    return new AsmStats {
+        total: g.defs.len(),
+        retained: res.retained.len(),
+        excluded: res.excluded.len(),
+        disabled: res.disabled_hits.len(),
+    };
+}
+
+pub fn stats_text(s: AsmStats) -> string {
+    var out = "modules=" + int_text(s.total);
+    out = out + " retained=" + int_text(s.retained);
+    out = out + " excluded=" + int_text(s.excluded);
+    out = out + " disabled=" + int_text(s.disabled);
+    return out;
+}
+
+fn names_text(xs: List<string>) -> string {
+    return join_csv(xs);
+}
+
+pub fn prune_summary(g: AsmGraph, res: PruneResult) -> string {
+    let s = prune_stats(g, res);
+    var out = stats_text(s);
+    out = out + " | retained: " + names_text(res.retained);
+    out = out + " | excluded: " + names_text(res.excluded);
+    out = out + " | disabled: " + names_text(res.disabled_hits);
+    return out;
+}

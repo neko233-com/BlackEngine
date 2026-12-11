@@ -601,6 +601,40 @@ pub class UiFrame { ok: bool; error: string; submit_result: int64; wait_result: 
 pub fn ui_probe(width: int64, height: int64) -> UiFrame
 ```
 
+### 4.16 `tools/asmdef.wang`
+
+```wang
+pub class AsmDef { name: string; root: string; references: List<string>; optional_refs: List<string>; define_constraints: List<string>; platforms: List<string>; exclude_platforms: List<string>; allow_unsafe: bool; test_assembly: bool; }
+pub class AsmGraph { defs: List<AsmDef>; }
+pub class ResolveResult { ok: bool; errors: List<string>; }
+pub class ValidateResult { ok: bool; errors: List<string>; }
+pub class PruneResult { retained: List<string>; excluded: List<string>; disabled_hits: List<string>; }
+pub class AsmStats { total: int64; retained: int64; excluded: int64; disabled: int64; }
+pub fn int_text(v: int64) -> string
+pub fn def_new(name: string, root: string) -> AsmDef
+pub fn def_eq(a: AsmDef, b: AsmDef) -> bool
+pub fn def_add_ref(d: AsmDef, name: string)
+pub fn def_add_optional_ref(d: AsmDef, name: string)
+pub fn def_add_constraint(d: AsmDef, expr: string)
+pub fn parse_asmdef(text: string) -> AsmDef
+pub fn serialize_asmdef(d: AsmDef) -> string
+pub fn graph_new() -> AsmGraph
+pub fn find(g: AsmGraph, name: string) -> int64          // -1 when absent
+pub fn register(g: AsmGraph, d: AsmDef) -> string        // "" ok
+pub fn register_text(g: AsmGraph, text: string) -> string
+pub fn def_count(g: AsmGraph) -> int64
+pub fn def_at(g: AsmGraph, i: int64) -> AsmDef
+pub fn def_names(g: AsmGraph) -> List<string>
+pub fn resolve(g: AsmGraph) -> ResolveResult
+pub fn platform_matches(d: AsmDef, platform: string) -> bool
+pub fn constraints_satisfied(d: AsmDef, defines: List<string>) -> bool
+pub fn validate(g: AsmGraph, platform: string, defines: List<string>) -> ValidateResult
+pub fn prune(g: AsmGraph, entries: List<string>, disabled: List<string>) -> PruneResult
+pub fn prune_stats(g: AsmGraph, res: PruneResult) -> AsmStats
+pub fn stats_text(s: AsmStats) -> string
+pub fn prune_summary(g: AsmGraph, res: PruneResult) -> string
+```
+
 ## 5. Build & verify commands (no CI, local only)
 
 ```powershell

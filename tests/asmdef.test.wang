@@ -1,0 +1,293 @@
+// .asmdef 模块定义 / 图校验 / 可达性裁剪测试。
+// 覆盖：解析往返、缺失引用、循环、平台过滤、BFS、禁用优先、双跑一致。
+
+import "../src/tools/asmdef.wang" as ad;
+
+@version("1")
+
+fn same_names(a: List<string>, b: List<string>) -> bool {
+    if a.len() != b.len() { return false; }
+    var i: int64 = 0;
+    while i < a.len() {
+        if a.get(i as int32) != b.get(i as int32) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn full_def() -> ad.AsmDef {
+    let d = ad.def_new("full", "Be.Full");
+    ad.def_add_ref(d, "a");
+    ad.def_add_ref(d, "b");
+    ad.def_add_optional_ref(d, "opt");
+    ad.def_add_constraint(d, "UNITY_EDITOR");
+    ad.def_add_constraint(d, "!UNITY_SERVER");
+    d.platforms.push("windows");
+    d.platforms.push("android");
+    d.exclude_platforms.push("web");
+    d.allow_unsafe = true;
+    d.test_assembly = true;
+    return d;
+}
+
+fn sample_graph() -> ad.AsmGraph {
+    let g = ad.graph_new();
+    ad.register_text(g, "name: be\nreferences: core\n");
+    ad.register_text(g, "name: core\nreferences: be_math\n");
+    ad.register_text(g, "name: be_math\n");
+    ad.register_text(g, "name: tilemap\n");
+    ad.register_text(g, "name: trail\n");
+    ad.register_text(g, "name: tween\n");
+    ad.register_text(g, "name: asmdef\n");
+    return g;
+}
+
+@test
+fn parse_roundtrip_preserves_all_fields() {
+    let d = full_def();
+    let text = ad.serialize_asmdef(d);
+    let back = ad.parse_asmdef(text);
+    assert(ad.def_eq(d, back));
+    assert_eq(back.name, "full");
+    assert_eq(back.root, "Be.Full");
+    assert_eq(back.references.len(), 2);
+    assert_eq(back.references.get(1 as int32), "b");
+    assert_eq(back.optional_refs.get(0 as int32), "opt");
+    assert_eq(back.define_constraints.get(1 as int32), "!UNITY_SERVER");
+    assert_eq(back.platforms.get(0 as int32), "windows");
+    assert_eq(back.exclude_platforms.get(0 as int32), "web");
+    assert_eq(back.allow_unsafe, true);
+    assert_eq(back.test_assembly, true);
+    // 二次序列化字节一致。
+    assert_eq(ad.serialize_asmdef(back), text);
+}
+
+@test
+fn parse_comments_sections_and_commas() {
+    let text = "# leading comment\nname: hotreload # inline note\nroot:  Be.Tools  \nreferences: core, be_math,\n\n[platforms]\ninclude: windows, android\nexclude: web\n";
+    let d = ad.parse_asmdef(text);
+    assert_eq(d.name, "hotreload");
+    assert_eq(d.root, "Be.Tools");
+    assert_eq(d.references.len(), 2);
+    assert_eq(d.references.get(0 as int32), "core");
+    assert_eq(d.references.get(1 as int32), "be_math");
+    assert_eq(d.platforms.len(), 2);
+    assert_eq(d.platforms.get(1 as int32), "android");
+    assert_eq(d.exclude_platforms.get(0 as int32), "web");
+}
+
+@test
+fn duplicate_name_register_rejected() {
+    let g = ad.graph_new();
+    assert_eq(ad.register_text(g, "name: core\nroot: A\n"), "");
+    let err = ad.register_text(g, "name: core\nroot: B\n");
+    assert(err.len() > 0);
+    assert(err.index_of("duplicate") >= 0);
+    assert_eq(ad.def_count(g), 1);
+    assert_eq(ad.def_at(g, 0 as int64).root, "A");
+    assert_eq(ad.register(g, ad.def_new("", "")).len() > 0, true);
+}
+@test
+fn missing_reference_rejected_by_resolve() {
+    let g = ad.graph_new();
+    ad.register_text(g, "name: core\n");
+    ad.register_text(g, "name: app\nreferences: core, gone\n");
+    let res = ad.resolve(g);
+    assert_eq(res.ok, false);
+    assert_eq(res.errors.len(), 1);
+    assert(res.errors.get(0 as int32).index_of("missing reference") >= 0);
+    assert(res.errors.get(0 as int32).index_of("gone") >= 0);
+}
+
+@test
+fn optional_reference_missing_is_allowed() {
+    let g = ad.graph_new();
+    ad.register_text(g, "name: app\noptionalReferences: plugin\n");
+    let res = ad.resolve(g);
+    assert_eq(res.ok, true);
+    assert_eq(res.errors.len(), 0);
+    var entries: List<string> = list.new();
+    entries.push("app");
+    var disabled: List<string> = list.new();
+    let p = ad.prune(g, entries, disabled);
+    assert_eq(p.retained.len(), 1);
+    assert_eq(p.excluded.len(), 0);
+}
+
+@test
+fn cycle_rejected_by_resolve() {
+    let g = ad.graph_new();
+    ad.register_text(g, "name: a\nreferences: b\n");
+    ad.register_text(g, "name: b\nreferences: c\n");
+    ad.register_text(g, "name: c\nreferences: a\n");
+    let res = ad.resolve(g);
+    assert_eq(res.ok, false);
+    assert_eq(res.errors.len(), 1);
+    assert(res.errors.get(0 as int32).index_of("cycle") >= 0);
+}
+
+@test
+fn self_cycle_rejected_by_resolve() {
+    let g = ad.graph_new();
+    ad.register_text(g, "name: solo\nreferences: solo\n");
+    let res = ad.resolve(g);
+    assert_eq(res.ok, false);
+    assert_eq(res.errors.len(), 1);
+}
+
+@test
+fn platform_filter_explicit_reject() {
+    let d = ad.parse_asmdef("name: winonly\n[platforms]\ninclude: windows\nexclude: web\n");
+    assert_eq(ad.platform_matches(d, "windows"), true);
+    assert_eq(ad.platform_matches(d, "android"), false);
+    assert_eq(ad.platform_matches(d, "web"), false);
+    let all = ad.parse_asmdef("name: all\n");
+    assert_eq(ad.platform_matches(all, "android"), true);
+    let g = ad.graph_new();
+    ad.register(g, d);
+    var defs: List<string> = list.new();
+    let v = ad.validate(g, "android", defs);
+    assert_eq(v.ok, false);
+    assert_eq(v.errors.len(), 1);
+    assert(v.errors.get(0 as int32).index_of("platform mismatch") >= 0);
+    let ok = ad.validate(g, "windows", defs);
+    assert_eq(ok.ok, true);
+}
+
+@test
+fn define_constraints_positive_and_negative() {
+    let d = ad.parse_asmdef("name: editor\ndefineConstraints: UNITY_EDITOR,!UNITY_SERVER\n");
+    var defs: List<string> = list.new();
+    assert_eq(ad.constraints_satisfied(d, defs), false);
+    defs.push("UNITY_EDITOR");
+    assert_eq(ad.constraints_satisfied(d, defs), true);
+    defs.push("UNITY_SERVER");
+    assert_eq(ad.constraints_satisfied(d, defs), false);
+}
+
+@test
+fn validate_reports_all_three_error_classes() {
+    let g = ad.graph_new();
+    ad.register_text(g, "name: app\nreferences: gone\ndefineConstraints: UNITY_EDITOR\n[platforms]\nexclude: web\n");
+    var defs: List<string> = list.new();
+    let v = ad.validate(g, "web", defs);
+    assert_eq(v.ok, false);
+    assert_eq(v.errors.len(), 3);
+    assert(v.errors.get(0 as int32).index_of("missing reference") >= 0);
+    assert(v.errors.get(1 as int32).index_of("platform mismatch") >= 0);
+    assert(v.errors.get(2 as int32).index_of("define constraint") >= 0);
+}
+@test
+fn bfs_retains_transitive_dependencies() {
+    let g = ad.graph_new();
+    ad.register_text(g, "name: app\nreferences: core\n");
+    ad.register_text(g, "name: core\nreferences: be_math\n");
+    ad.register_text(g, "name: be_math\n");
+    ad.register_text(g, "name: tilemap\n");
+    var entries: List<string> = list.new();
+    entries.push("app");
+    var disabled: List<string> = list.new();
+    let res = ad.prune(g, entries, disabled);
+    assert_eq(res.retained.len(), 3);
+    assert_eq(res.retained.get(0 as int32), "app");
+    assert_eq(res.retained.get(1 as int32), "core");
+    assert_eq(res.retained.get(2 as int32), "be_math");
+    assert_eq(res.excluded.len(), 1);
+    assert_eq(res.excluded.get(0 as int32), "tilemap");
+    let s = ad.prune_stats(g, res);
+    assert_eq(s.total, 4);
+    assert_eq(s.retained, 3);
+    assert_eq(s.excluded, 1);
+    assert_eq(s.disabled, 0);
+    assert_eq(ad.stats_text(s), "modules=4 retained=3 excluded=1 disabled=0");
+}
+
+@test
+fn disabled_overrides_reference_and_stops_transitive_pull() {
+    let g = ad.graph_new();
+    ad.register_text(g, "name: app\nreferences: tilemap, tween\n");
+    ad.register_text(g, "name: tilemap\nreferences: be_math\n");
+    ad.register_text(g, "name: tween\n");
+    ad.register_text(g, "name: be_math\n");
+    var entries: List<string> = list.new();
+    entries.push("app");
+    var disabled: List<string> = list.new();
+    disabled.push("tilemap");
+    let res = ad.prune(g, entries, disabled);
+    assert_eq(res.retained.len(), 2);
+    assert_eq(res.retained.get(0 as int32), "app");
+    assert_eq(res.retained.get(1 as int32), "tween");
+    assert_eq(res.excluded.len(), 2);
+    assert_eq(res.excluded.get(0 as int32), "tilemap");
+    assert_eq(res.excluded.get(1 as int32), "be_math");
+    assert_eq(res.disabled_hits.len(), 1);
+    assert_eq(res.disabled_hits.get(0 as int32), "tilemap");
+    let s = ad.prune_stats(g, res);
+    assert_eq(s.disabled, 1);
+}
+
+@test
+fn disabled_entry_is_excluded_too() {
+    let g = ad.graph_new();
+    ad.register_text(g, "name: app\nreferences: core\n");
+    ad.register_text(g, "name: core\n");
+    var entries: List<string> = list.new();
+    entries.push("app");
+    var disabled: List<string> = list.new();
+    disabled.push("app");
+    let res = ad.prune(g, entries, disabled);
+    assert_eq(res.retained.len(), 0);
+    assert_eq(res.excluded.len(), 2);
+    assert_eq(res.disabled_hits.get(0 as int32), "app");
+}
+
+@test
+fn unreferenced_leaf_modules_are_excluded() {
+    // 与现有库对照：tilemap / trail / tween / asmdef 四个叶子未被入口引用。
+    let g = ad.graph_new();
+    ad.register_text(g, "name: be\nreferences: core\n");
+    ad.register_text(g, "name: core\n");
+    ad.register_text(g, "name: tilemap\n");
+    ad.register_text(g, "name: trail\n");
+    ad.register_text(g, "name: tween\n");
+    ad.register_text(g, "name: asmdef\n");
+    var entries: List<string> = list.new();
+    entries.push("be");
+    var disabled: List<string> = list.new();
+    let res = ad.prune(g, entries, disabled);
+    assert_eq(res.retained.len(), 2);
+    assert_eq(res.retained.get(0 as int32), "be");
+    assert_eq(res.retained.get(1 as int32), "core");
+    assert_eq(res.excluded.len(), 4);
+    assert_eq(res.excluded.get(0 as int32), "tilemap");
+    assert_eq(res.excluded.get(1 as int32), "trail");
+    assert_eq(res.excluded.get(2 as int32), "tween");
+    assert_eq(res.excluded.get(3 as int32), "asmdef");
+    assert(ad.prune_summary(g, res).index_of("excluded=4") >= 0);
+}
+
+@test
+fn double_run_is_deterministic() {
+    var entries: List<string> = list.new();
+    entries.push("be");
+    var disabled: List<string> = list.new();
+    disabled.push("trail");
+    let a = ad.prune(sample_graph(), entries, disabled);
+    let b = ad.prune(sample_graph(), entries, disabled);
+    assert(same_names(a.retained, b.retained));
+    assert(same_names(a.excluded, b.excluded));
+    assert(same_names(a.disabled_hits, b.disabled_hits));
+    // 注册序即输出序。
+    assert_eq(a.retained.get(0 as int32), "be");
+    assert_eq(a.retained.get(1 as int32), "core");
+    assert_eq(a.retained.get(2 as int32), "be_math");
+    assert_eq(a.excluded.get(0 as int32), "tilemap");
+    assert_eq(a.disabled_hits.get(0 as int32), "trail");
+    // 解析/序列化两次同字节。
+    let d = full_def();
+    assert_eq(ad.serialize_asmdef(ad.parse_asmdef(ad.serialize_asmdef(d))), ad.serialize_asmdef(d));
+    // resolve 两次同错误列表。
+    let g1 = sample_graph();
+    let g2 = sample_graph();
+    assert(same_names(ad.resolve(g1).errors, ad.resolve(g2).errors));
+}
