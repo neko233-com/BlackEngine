@@ -635,6 +635,22 @@ pub fn stats_text(s: AsmStats) -> string
 pub fn prune_summary(g: AsmGraph, res: PruneResult) -> string
 ```
 
+### 4.17 `graphics/gpu_shadow.wang`
+
+```wang
+
+```
+
+### 4.17 `graphics/gpu_shadow.wang`
+
+```wang
+pub class ShadowFrame {
+
+}
+pub fn shadow_probe(size: int64) -> ShadowFrame
+pub fn describe(r: ShadowFrame) -> string
+```
+
 ## 5. Build & verify commands (no CI, local only)
 
 ```powershell

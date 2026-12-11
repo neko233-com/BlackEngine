@@ -35,7 +35,7 @@
 | Unity 功能面 | 状态 | 备注 / 证据 |
 |---|---|---|
 | 软件光栅渲染（透视/深度/剔除/方向光） | `done` | 640×360 39 ms / 320×180 13 ms，debug native |
-| 阴影 | `partial` | 逐片元 2×2 PCF，512 阴影图；无 PCF 大核、无 PCSS |
+| 阴影 | `partial` | CPU 软件路径逐片元 2×2 PCF（512 图）；GPU 深度 pass + 2×2 PCF 已与软件逐点零误差（64×64，`gpu_shadow` 4/4 双端）；大核/PCSS/真场景接线 `planned` |
 | VirtualCamera / CameraBrain（对标 Cinemachine） | `partial` | 临界阻尼跟随、dead zone、优先级混合、impulse 已落地：`tests/virtual_camera.test.wang` 6/6（解释器 + native AOT，双跑逐位一致）；正交输出字段已带，编辑器/游戏接线 `planned` |
 | Component 挂载模型 | `partial` | `core/component.wang`：接口 + 注册表 attach/replace/detach/query/tick；热重载快照可移植；编辑器 `c` 键挂载 camera 组件、移动同步、删除卸载。8 测试（解释器 + native）。缺 archetype 与强类型 getter |
 | Prefab / 运行时热更（新增、修改、换资源） | `partial` | `scene/prefab.wang`：模板实例化 fresh id、diff add/modify/remove、asset 引用计数替换、YAML 编辑后对活实例热更。11 测试（解释器 + native）。嵌套 Prefab 展开 + 单实例 override 已落地；编辑器面板未做 |

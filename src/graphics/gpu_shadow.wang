@@ -1,0 +1,951 @@
+// BlackEngine — GPU shadow map: light-space D32 depth pass + 2x2 PCF lookup.
+//
+// Minimal closed loop over the verified Vulkan FFI style of gpu_depth.wang /
+// gpu_scene.wang. No silent fallback: loader missing -> ok=false + exact reason.
+//
+// 1. Depth pass: three non-overlapping light-space NDC triangles are rendered
+//    into a D32_SFLOAT depth image with LESS test (clear depth = 1.0).
+// 2. Main pass: the SAME three triangles are rendered into an RGBA8 image with
+//    no depth test. Each fragment receives its light-space NDC as a uv varying
+//    and samples the depth texture at four taps (2x2 PCF) against a constant
+//    receiver depth REF_LZ; the lit fraction becomes a grayscale pixel.
+// 3. Host readback compares each covered pixel with render/shadow.wang's
+//    shadow_sample over a software depth map of the same triangles.
+//
+// All FFI DLL names are literals (native AOT requirement). Every GPU test
+// guards with `if !vk.linked() { return; }`.
+
+import "vulkan.wang" as vk;
+import "../core/image.wang" as image;
+import "../render/shadow.wang" as shadow;
+
+@version("1")
+
+let FMT_RGBA8: int64 = 37;
+let FMT_D32: int64 = 126;
+let USAGE_TRANSFER_SRC: int64 = 1;
+let USAGE_TRANSFER_DST: int64 = 2;
+let USAGE_SAMPLED: int64 = 4;
+let USAGE_COLOR_ATTACHMENT: int64 = 16;
+let USAGE_DEPTH_ATTACHMENT: int64 = 32;
+let USAGE_UNIFORM_BUFFER: int64 = 16;
+let USAGE_VERTEX_BUFFER: int64 = 128;
+let LAYOUT_UNDEFINED: int64 = 0;
+let LAYOUT_COLOR: int64 = 2;
+let LAYOUT_DEPTH: int64 = 3;
+let LAYOUT_SHADER_READ: int64 = 5;
+let LAYOUT_TRANSFER_SRC: int64 = 6;
+let ACCESS_SHADER_READ: int64 = 32;
+let ACCESS_TRANSFER_READ: int64 = 2048;
+let ACCESS_TRANSFER_WRITE: int64 = 4096;
+let ACCESS_COLOR_WRITE: int64 = 256;
+let ACCESS_DEPTH_WRITE: int64 = 512;
+let STAGE_TRANSFER: int64 = 4096;
+let STAGE_FRAGMENT: int64 = 128;
+let STAGE_COLOR_OUTPUT: int64 = 1024;
+let STAGE_LATE_FRAGMENT: int64 = 256;
+let COMPARE_LESS: int64 = 1;
+let NULL: int64 = 0;
+
+// Receiver depth in Vulkan NDC [0,1]: between tri0 (0.25) and tri1 (0.55),
+// so tri0 is in shadow, tri1/tri2 are lit, and PCF edges are fractional.
+let REF_LZ: float64 = 0.4;
+// GPU depth-space bias. Software shadow_sample uses 0.018 in [-1,1] NDC;
+// 0.018 / 2 == 0.009 here. Equivalent comparison.
+let GPU_BIAS: float64 = 0.009;
+
+pub class ShadowFrame {
+    ok: bool;
+    error: string;
+    device_result: int64;
+    depth_pipe_result: int64;
+    main_pipe_result: int64;
+    submit_result: int64;
+    wait_result: int64;
+    size: int64;
+    covered_pixels: int64;
+    lit_pixels: int64;
+    shadow_pixels: int64;
+    edge_pixels: int64;
+    pcf_levels: int64;
+    max_diff_byte: int64;
+    avg_diff: float64;
+    mismatch_pixels: int64;
+    depth_clear: int64;
+    depth_tri0: int64;
+    depth_tri1: int64;
+    depth_tri2: int64;
+    depth_other: int64;
+    img: image.Image;
+}
+
+class Tri { x0: float64; y0: float64; x1: float64; y1: float64; x2: float64; y2: float64; z: float64; }
+
+fn fail(msg: string) -> ShadowFrame {
+    let blank = image.image_new(1, 1);
+    return new ShadowFrame {
+        ok: false, error: msg,
+        device_result: 0, depth_pipe_result: 0, main_pipe_result: 0,
+        submit_result: 0, wait_result: 0,
+        size: 0, covered_pixels: 0, lit_pixels: 0, shadow_pixels: 0,
+        edge_pixels: 0, pcf_levels: 0, max_diff_byte: 0, avg_diff: 0.0,
+        mismatch_pixels: 0,
+        depth_clear: 0, depth_tri0: 0, depth_tri1: 0, depth_tri2: 0, depth_other: 0,
+        img: blank,
+    };
+}
+
+fn digits() -> string { return "0123456789"; }
+fn int_text(v: int64) -> string {
+    var value = v;
+    var neg = false;
+    if value < 0 { neg = true; value = -value; }
+    if value == 0 { return "0"; }
+    var parts: List<int64> = list.new();
+    while value > 0 { parts.push(value % 10); value = value / 10; }
+    var out = "";
+    if neg { out = "-"; }
+    var i = parts.len() - 1;
+    while i >= 0 { out = out + digits().substr(parts.get(i as int32) as int32, 1); i -= 1; }
+    return out;
+}
+
+fn f32_bits(v: float64) -> int64 {
+    if v == 0.0 { return 0; }
+    var sign: int64 = 0;
+    var x = v;
+    if x < 0.0 { sign = 2147483648; x = -x; }
+    var e: int64 = 0;
+    while x >= 2.0 { x = x / 2.0; e += 1; }
+    while x < 1.0 { x = x * 2.0; e -= 1; }
+    let mant = ((x - 1.0) * 8388608.0) as int64;
+    return sign + (e + 127) * 8388608 + mant;
+}
+
+fn hex_nibble(c: string) -> int64 {
+    if c == "0" { return 0; }
+    if c == "1" { return 1; }
+    if c == "2" { return 2; }
+    if c == "3" { return 3; }
+    if c == "4" { return 4; }
+    if c == "5" { return 5; }
+    if c == "6" { return 6; }
+    if c == "7" { return 7; }
+    if c == "8" { return 8; }
+    if c == "9" { return 9; }
+    if c == "a" { return 10; }
+    if c == "b" { return 11; }
+    if c == "c" { return 12; }
+    if c == "d" { return 13; }
+    if c == "e" { return 14; }
+    if c == "f" { return 15; }
+    return 0;
+}
+
+fn spv_store(dst: ptr, hex: string) {
+    let words = hex.len() / 8;
+    var i: int64 = 0;
+    while i < words {
+        var w: int64 = 0;
+        var mult: int64 = 1;
+        var j: int64 = 0;
+        while j < 8 {
+            let hi = hex_nibble(hex.substr((i * 8 + j) as int32, 1));
+            let lo = hex_nibble(hex.substr((i * 8 + j + 1) as int32, 1));
+            w = w + (hi * 16 + lo) * mult;
+            mult = mult * 256;
+            j += 2;
+        }
+        ptr.store_i32(ptr.add(dst, i * 4), w);
+        i += 1;
+    }
+}
+
+fn make_module(dev: ptr, hex: string) -> ptr {
+    let n = hex.len() / 2;
+    let spv = ptr.alloc(n);
+    spv_store(spv, hex);
+    let ci = ptr.alloc(40);
+    ptr.store_i32(ci, 16);
+    ptr.store_i64(ptr.add(ci, 24), n);
+    ptr.store_ptr(ptr.add(ci, 32), spv);
+    let slot = ptr.alloc(8);
+    ptr.store_ptr(slot, ptr.null());
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateShaderModule"), dev, ci, ptr.null(), slot);
+    return ptr.load_ptr(slot);
+}
+
+fn pcf_shader_hex() -> string {
+    return "0302230700000100000000006b0000000000000011000200010000000e00030000000000010000000f000900000000002200000076657274657800001a0000001b0000001c0000001d0000000f0008000400000024000000667261676d656e74000000001e0000001f000000100003002400000007000000470004001a0000001e00000000000000470004001b0000001e00000001000000470004001c0000000b00000000000000470004001d0000001e00000000000000470004001e0000001e00000000000000470004001f0000001e000000000000004700040020000000220000000000000047000400200000002100000000000000470004002100000022000000000000004700040021000000210000000100000047000300080000000200000048000500080000000000000023000000000000001600030001000000200000001500040010000000200000000100000014000200110000001700040002000000010000000200000017000400030000000100000003000000170004000400000001000000040000001900090005000000010000000100000000000000000000000000000001000000000000001b0003000600000005000000200004000700000000000000060000001e00030008000000040000002000040009000000020000000800000020000400120000000200000004000000200004000a0000000100000003000000200004000b0000000100000002000000200004000c0000000300000004000000200004000d0000000300000002000000130002000e000000210003000f0000000e0000002b0004000100000013000000000000002b00040001000000140000000000803f2b00040001000000150000000000803e2b0004000100000016000000bc74133c2b0004000100000017000000cdcccc3e2b0004001000000018000000000000002c000500020000001900000013000000130000003b0004000a0000001a000000010000003b0004000b0000001b000000010000003b0004000c0000001c000000030000003b0004000d0000001d000000030000003b0004000b0000001e000000010000003b0004000c0000001f000000030000003b0004000700000020000000000000003b000400090000002100000002000000360005000e00000022000000000000000f000000f8000200230000003d000400030000003c0000001a00000051000500010000003d0000003c0000000000000051000500010000003e0000003c0000000100000051000500010000003f0000003c000000020000005000070004000000400000003d0000003e0000003f000000140000003e0003001c000000400000003d00040002000000410000001b0000003e0003001d00000041000000fd00010038000100360005000e00000024000000000000000f000000f8000200250000003d00040002000000420000001e00000041000500120000004300000021000000180000003d00040004000000440000004300000051000500010000004500000044000000000000005100050001000000460000004400000001000000510005000100000047000000440000000200000051000500010000004800000044000000030000003d00040006000000490000002000000050000500020000004a000000130000001300000081000500020000004b000000420000004a00000057000500040000004c000000490000004b00000051000500010000004d0000004c0000000000000081000500010000004e0000004d00000048000000bc000500110000004f000000470000004e000000a900060001000000500000004f000000140000001300000050000500020000005100000045000000130000008100050002000000520000004200000051000000570005000400000053000000490000005200000051000500010000005400000053000000000000008100050001000000550000005400000048000000bc00050011000000560000004700000055000000a900060001000000570000005600000014000000130000005000050002000000580000001300000046000000810005000200000059000000420000005800000057000500040000005a000000490000005900000051000500010000005b0000005a0000000000000081000500010000005c0000005b00000048000000bc000500110000005d000000470000005c000000a9000600010000005e0000005d000000140000001300000050000500020000005f0000004500000046000000810005000200000060000000420000005f000000570005000400000061000000490000006000000051000500010000006200000061000000000000008100050001000000630000006200000048000000bc00050011000000640000004700000063000000a9000600010000006500000064000000140000001300000081000500010000006600000050000000570000008100050001000000670000005e000000650000008100050001000000680000006600000067000000850005000100000069000000680000001500000050000700040000006a000000690000006900000069000000140000003e0003001f0000006a000000fd00010038000100";
+}
+
+fn bit_set(value: int64, index: int64) -> bool {
+    var d: int64 = 1;
+    var k: int64 = 0;
+    while k < index { d = d * 2; k += 1; }
+    return (value / d) % 2 == 1;
+}
+
+fn pick_memory_type(mp: ptr, type_bits: int64, want_bit: int64, coherent: bool) -> int64 {
+    let n = ptr.load_i32(mp);
+    var i: int64 = 0;
+    var found: int64 = 0 - 1;
+    while i < n {
+        let flags = ptr.load_i32(ptr.add(mp, 4 + i * 8));
+        var usable = bit_set(type_bits, i) && bit_set(flags, want_bit);
+        if coherent && !bit_set(flags, 2) { usable = false; }
+        if usable && found < 0 { found = i; }
+        i += 1;
+    }
+    return found;
+}
+
+fn zero_mem(dst: ptr, bytes: int64) {
+    var i: int64 = 0;
+    while i < bytes { ptr.store_i32(ptr.add(dst, i), 0); i += 4; }
+}
+
+fn image_range(dst: ptr, aspect: int64) {
+    ptr.store_i32(dst, aspect);
+    ptr.store_i32(ptr.add(dst, 4), 0);
+    ptr.store_i32(ptr.add(dst, 8), 1);
+    ptr.store_i32(ptr.add(dst, 12), 0);
+    ptr.store_i32(ptr.add(dst, 16), 1);
+}
+
+fn barrier_image(dst: ptr, img: ptr, old_layout: int64, new_layout: int64, src_access: int64, dst_access: int64, aspect: int64) {
+    ptr.store_i32(dst, 45);
+    ptr.store_ptr(ptr.add(dst, 8), ptr.null());
+    ptr.store_i32(ptr.add(dst, 16), src_access);
+    ptr.store_i32(ptr.add(dst, 20), dst_access);
+    ptr.store_i32(ptr.add(dst, 24), old_layout);
+    ptr.store_i32(ptr.add(dst, 28), new_layout);
+    let negOne: int64 = 0 - 1;
+    ptr.store_i32(ptr.add(dst, 32), negOne);
+    ptr.store_i32(ptr.add(dst, 36), negOne);
+    ptr.store_ptr(ptr.add(dst, 40), img);
+    image_range(ptr.add(dst, 48), aspect);
+}
+
+class ImgRes { image: ptr; memory: ptr; view: ptr; }
+class BufRes { buffer: ptr; memory: ptr; bytes: int64; }
+
+fn make_image(dev: ptr, mp: ptr, w: int64, h: int64, fmt: int64, usage: int64, aspect: int64) -> ImgRes {
+    let none = new ImgRes { image: ptr.null(), memory: ptr.null(), view: ptr.null() };
+    let ci = ptr.alloc(88);
+    ptr.store_i32(ci, 14);
+    ptr.store_i32(ptr.add(ci, 20), 1);
+    ptr.store_i32(ptr.add(ci, 24), fmt);
+    ptr.store_i32(ptr.add(ci, 28), w);
+    ptr.store_i32(ptr.add(ci, 32), h);
+    ptr.store_i32(ptr.add(ci, 36), 1);
+    ptr.store_i32(ptr.add(ci, 40), 1);
+    ptr.store_i32(ptr.add(ci, 44), 1);
+    ptr.store_i32(ptr.add(ci, 48), 1);
+    ptr.store_i32(ptr.add(ci, 52), 0);
+    ptr.store_i32(ptr.add(ci, 56), usage);
+    let slot = ptr.alloc(8);
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateImage"), dev, ci, ptr.null(), slot) != 0 { return none; }
+    let img = ptr.load_ptr(slot);
+    if ptr.is_null(img) { return none; }
+    let req = ptr.alloc(24);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkGetImageMemoryRequirements"), dev, img, req);
+    let bytes = ptr.load_i64(req);
+    let bits = ptr.load_i32(ptr.add(req, 16));
+    let mt = pick_memory_type(mp, bits, 0, false);
+    if mt < 0 { return none; }
+    let mai = ptr.alloc(32);
+    ptr.store_i32(mai, 5);
+    ptr.store_i64(ptr.add(mai, 16), bytes);
+    ptr.store_i32(ptr.add(mai, 24), mt);
+    let mslot = ptr.alloc(8);
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkAllocateMemory"), dev, mai, ptr.null(), mslot) != 0 { return none; }
+    let mem = ptr.load_ptr(mslot);
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkBindImageMemory"), dev, img, mem, 0) != 0 { return none; }
+    let ivci = ptr.alloc(80);
+    ptr.store_i32(ivci, 15);
+    ptr.store_ptr(ptr.add(ivci, 24), img);
+    ptr.store_i32(ptr.add(ivci, 32), 1);
+    ptr.store_i32(ptr.add(ivci, 36), fmt);
+    ptr.store_i32(ptr.add(ivci, 56), aspect);
+    ptr.store_i32(ptr.add(ivci, 64), 1);
+    ptr.store_i32(ptr.add(ivci, 72), 1);
+    let vslot = ptr.alloc(8);
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateImageView"), dev, ivci, ptr.null(), vslot) != 0 { return none; }
+    let view = ptr.load_ptr(vslot);
+    if ptr.is_null(view) { return none; }
+    return new ImgRes { image: img, memory: mem, view: view };
+}
+
+fn make_buffer(dev: ptr, mp: ptr, size: int64, usage: int64, coherent: bool) -> BufRes {
+    let none = new BufRes { buffer: ptr.null(), memory: ptr.null(), bytes: 0 };
+    let ci = ptr.alloc(56);
+    ptr.store_i32(ci, 12);
+    ptr.store_i64(ptr.add(ci, 24), size);
+    ptr.store_i32(ptr.add(ci, 32), usage);
+    let slot = ptr.alloc(8);
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateBuffer"), dev, ci, ptr.null(), slot) != 0 { return none; }
+    let buf = ptr.load_ptr(slot);
+    if ptr.is_null(buf) { return none; }
+    let req = ptr.alloc(24);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkGetBufferMemoryRequirements"), dev, buf, req);
+    let bytes = ptr.load_i64(req);
+    let bits = ptr.load_i32(ptr.add(req, 16));
+    let mt = pick_memory_type(mp, bits, 1, coherent);
+    if mt < 0 { return none; }
+    let mai = ptr.alloc(32);
+    ptr.store_i32(mai, 5);
+    ptr.store_i64(ptr.add(mai, 16), bytes);
+    ptr.store_i32(ptr.add(mai, 24), mt);
+    let mslot = ptr.alloc(8);
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkAllocateMemory"), dev, mai, ptr.null(), mslot) != 0 { return none; }
+    let mem = ptr.load_ptr(mslot);
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkBindBufferMemory"), dev, buf, mem, 0) != 0 { return none; }
+    return new BufRes { buffer: buf, memory: mem, bytes: bytes };
+}
+
+fn map_mem(dev: ptr, res: BufRes, size: int64) -> ptr {
+    let slot = ptr.alloc(8);
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkMapMemory"), dev, res.memory, 0, size, 0, slot) != 0 { return ptr.null(); }
+    return ptr.load_ptr(slot);
+}
+
+fn write_tex_vertex(p: ptr, off: int64, x: int64, y: int64, z: int64, u: int64, v: int64) {
+    ptr.store_i32(ptr.add(p, off), x);
+    ptr.store_i32(ptr.add(p, off + 4), y);
+    ptr.store_i32(ptr.add(p, off + 8), z);
+    ptr.store_i32(ptr.add(p, off + 12), 0x3f800000);
+    ptr.store_i32(ptr.add(p, off + 16), u);
+    ptr.store_i32(ptr.add(p, off + 20), v);
+}
+
+// Depth-only render pass: one D32 attachment, no colour references.
+fn make_depth_rp(dev: ptr) -> ptr {
+    let att = ptr.alloc(36);
+    ptr.store_i32(ptr.add(att, 4), FMT_D32);
+    ptr.store_i32(ptr.add(att, 8), 1);
+    ptr.store_i32(ptr.add(att, 12), 1);
+    ptr.store_i32(ptr.add(att, 16), 0);
+    ptr.store_i32(ptr.add(att, 20), 1);
+    ptr.store_i32(ptr.add(att, 24), 1);
+    ptr.store_i32(ptr.add(att, 28), LAYOUT_UNDEFINED);
+    ptr.store_i32(ptr.add(att, 32), LAYOUT_DEPTH);
+    let refD = ptr.alloc(8);
+    ptr.store_i32(refD, 0);
+    ptr.store_i32(ptr.add(refD, 4), LAYOUT_DEPTH);
+    let sub = ptr.alloc(72);
+    ptr.store_ptr(ptr.add(sub, 48), refD);
+    let ci = ptr.alloc(64);
+    ptr.store_i32(ci, 38);
+    ptr.store_i32(ptr.add(ci, 20), 1);
+    ptr.store_ptr(ptr.add(ci, 24), att);
+    ptr.store_i32(ptr.add(ci, 32), 1);
+    ptr.store_ptr(ptr.add(ci, 40), sub);
+    let slot = ptr.alloc(8);
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateRenderPass"), dev, ci, ptr.null(), slot) != 0 { return ptr.null(); }
+    return ptr.load_ptr(slot);
+}
+
+// Colour-only render pass for the PCF main pass.
+fn make_color_rp(dev: ptr) -> ptr {
+    let att = ptr.alloc(36);
+    ptr.store_i32(ptr.add(att, 4), FMT_RGBA8);
+    ptr.store_i32(ptr.add(att, 8), 1);
+    ptr.store_i32(ptr.add(att, 12), 1);
+    ptr.store_i32(ptr.add(att, 16), 0);
+    ptr.store_i32(ptr.add(att, 20), 1);
+    ptr.store_i32(ptr.add(att, 24), 1);
+    ptr.store_i32(ptr.add(att, 28), LAYOUT_UNDEFINED);
+    ptr.store_i32(ptr.add(att, 32), LAYOUT_COLOR);
+    let refC = ptr.alloc(8);
+    ptr.store_i32(ptr.add(refC, 4), LAYOUT_COLOR);
+    let sub = ptr.alloc(72);
+    ptr.store_i32(ptr.add(sub, 24), 1);
+    ptr.store_ptr(ptr.add(sub, 32), refC);
+    let ci = ptr.alloc(64);
+    ptr.store_i32(ci, 38);
+    ptr.store_i32(ptr.add(ci, 20), 1);
+    ptr.store_ptr(ptr.add(ci, 24), att);
+    ptr.store_i32(ptr.add(ci, 32), 1);
+    ptr.store_ptr(ptr.add(ci, 40), sub);
+    let slot = ptr.alloc(8);
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateRenderPass"), dev, ci, ptr.null(), slot) != 0 { return ptr.null(); }
+    return ptr.load_ptr(slot);
+}
+
+fn make_fb(dev: ptr, rp: ptr, view: ptr, w: int64, h: int64) -> ptr {
+    let att = ptr.alloc(8);
+    ptr.store_ptr(att, view);
+    let ci = ptr.alloc(64);
+    ptr.store_i32(ci, 37);
+    ptr.store_ptr(ptr.add(ci, 24), rp);
+    ptr.store_i32(ptr.add(ci, 32), 1);
+    ptr.store_ptr(ptr.add(ci, 40), att);
+    ptr.store_i32(ptr.add(ci, 48), w);
+    ptr.store_i32(ptr.add(ci, 52), h);
+    ptr.store_i32(ptr.add(ci, 56), 1);
+    let slot = ptr.alloc(8);
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateFramebuffer"), dev, ci, ptr.null(), slot) != 0 { return ptr.null(); }
+    return ptr.load_ptr(slot);
+}
+
+fn make_pipe(dev: ptr, mod: ptr, rp: ptr, vici: ptr, iaci: ptr, vpci: ptr, rs: ptr, ms: ptr, bc: ptr, ds: ptr, pl: ptr, depth_only: bool) -> ptr {
+    let stages = ptr.alloc(96);
+    ptr.store_i32(stages, 18);
+    ptr.store_i32(ptr.add(stages, 20), 1);
+    ptr.store_ptr(ptr.add(stages, 24), mod);
+    ptr.store_ptr(ptr.add(stages, 32), ptr.to_cstr("vertex"));
+    if !depth_only {
+        let st1 = ptr.add(stages, 48);
+        ptr.store_i32(st1, 18);
+        ptr.store_i32(ptr.add(st1, 20), 16);
+        ptr.store_ptr(ptr.add(st1, 24), mod);
+        ptr.store_ptr(ptr.add(st1, 32), ptr.to_cstr("fragment"));
+    }
+    let ci = ptr.alloc(144);
+    ptr.store_i32(ci, 28);
+    if depth_only { ptr.store_i32(ptr.add(ci, 20), 1); } else { ptr.store_i32(ptr.add(ci, 20), 2); }
+    ptr.store_ptr(ptr.add(ci, 24), stages);
+    ptr.store_ptr(ptr.add(ci, 32), vici);
+    ptr.store_ptr(ptr.add(ci, 40), iaci);
+    ptr.store_ptr(ptr.add(ci, 56), vpci);
+    ptr.store_ptr(ptr.add(ci, 64), rs);
+    ptr.store_ptr(ptr.add(ci, 72), ms);
+    if depth_only { ptr.store_ptr(ptr.add(ci, 80), ds); }
+    if !depth_only { ptr.store_ptr(ptr.add(ci, 88), bc); }
+    ptr.store_ptr(ptr.add(ci, 104), pl);
+    ptr.store_ptr(ptr.add(ci, 112), rp);
+    let negOne: int64 = 0 - 1;
+    ptr.store_i32(ptr.add(ci, 136), negOne);
+    let slot = ptr.alloc(8);
+    ptr.store_ptr(slot, ptr.null());
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateGraphicsPipelines"), dev, ptr.null(), 1, ci, ptr.null(), slot) != 0 { return ptr.null(); }
+    return ptr.load_ptr(slot);
+}
+
+fn copy_region(dst: ptr, w: int64, h: int64, aspect: int64) {
+    ptr.store_i32(ptr.add(dst, 16), aspect);
+    ptr.store_i32(ptr.add(dst, 28), 1);
+    ptr.store_i32(ptr.add(dst, 44), w);
+    ptr.store_i32(ptr.add(dst, 48), h);
+    ptr.store_i32(ptr.add(dst, 52), 1);
+}
+
+// Software depth map of the exact three casters, same light-space NDC.
+fn soft_depth(n: int64, tris: List<Tri>) -> List<float64> {
+    var d: List<float64> = list.new();
+    var k: int64 = 0;
+    while k < n * n { d.push(1.0); k += 1; }
+    var py: int64 = 0;
+    while py < n {
+        var px: int64 = 0;
+        while px < n {
+            let cx = ((px as float64) + 0.5) / (n as float64) * 2.0 - 1.0;
+            let cy = ((py as float64) + 0.5) / (n as float64) * 2.0 - 1.0;
+            var t: int64 = 0;
+            while t < tris.len() {
+                let tr = tris.get(t as int32);
+                let e0 = (tr.x2 - tr.x1) * (cy - tr.y1) - (tr.y2 - tr.y1) * (cx - tr.x1);
+                let e1 = (tr.x0 - tr.x2) * (cy - tr.y2) - (tr.y0 - tr.y2) * (cx - tr.x2);
+                let e2 = (tr.x1 - tr.x0) * (cy - tr.y0) - (tr.y1 - tr.y0) * (cx - tr.x0);
+                var inside = false;
+                if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 { inside = true; }
+                if e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0 { inside = true; }
+                if inside { d.set((py * n + px) as int32, tr.z * 2.0 - 1.0); }
+                t += 1;
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+    return d;
+}
+
+// Full GPU shadow-map probe. size x size depth map and colour output.
+pub fn shadow_probe(size: int64) -> ShadowFrame {
+    if size <= 0 { return fail("graphics: gpu shadow size must be > 0"); }
+    let gipa = ptr.resolve("vulkan-1.dll", "vkGetInstanceProcAddr");
+    if ptr.is_null(gipa) { return fail(vk.vulkan_loader_missing()); }
+    let n = size;
+
+    // ---- three non-overlapping light-space NDC triangles ----
+    var tris: List<Tri> = list.new();
+    tris.push(new Tri { x0: -0.9, y0: -0.9, x1: 0.1, y1: -0.9, x2: -0.9, y2: 0.1, z: 0.25 });
+    tris.push(new Tri { x0: 0.1, y0: -0.9, x1: 0.9, y1: -0.9, x2: 0.9, y2: 0.1, z: 0.55 });
+    tris.push(new Tri { x0: -0.9, y0: 0.1, x1: 0.9, y1: 0.1, x2: 0.0, y2: 0.9, z: 0.85 });
+    let swDepth = soft_depth(n, tris);
+    let lz_sw = REF_LZ * 2.0 - 1.0;
+
+    // ---- instance / physical device / queue ----
+    let app = ptr.alloc(48);
+    ptr.store_i32(ptr.add(app, 44), 0x401000);
+    let ici = ptr.alloc(64);
+    ptr.store_i32(ici, 1);
+    ptr.store_ptr(ptr.add(ici, 24), app);
+    let createFn = ptr.call_ptr(gipa, ptr.null(), ptr.to_cstr("vkCreateInstance"));
+    let instSlot = ptr.alloc(8);
+    if ptr.call_i32(createFn, ici, ptr.null(), instSlot) != 0 { return fail("graphics: vkCreateInstance failed"); }
+    let inst = ptr.load_ptr(instSlot);
+    let enumFn = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkEnumeratePhysicalDevices"));
+    let cnt = ptr.alloc(8);
+    ptr.call_i32(enumFn, inst, cnt, ptr.null());
+    if ptr.load_i32(cnt) <= 0 { return fail("graphics: no Vulkan physical device"); }
+    let devs = ptr.alloc(128);
+    ptr.call_i32(enumFn, inst, cnt, devs);
+    let phys = ptr.load_ptr(devs);
+    let qfpFn = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkGetPhysicalDeviceQueueFamilyProperties"));
+    let qfcSlot = ptr.alloc(8);
+    ptr.call_void(qfpFn, phys, qfcSlot, ptr.null());
+    let qfc = ptr.load_i32(qfcSlot);
+    let qfp = ptr.alloc(256);
+    ptr.call_void(qfpFn, phys, qfcSlot, qfp);
+    var qfam: int64 = 0 - 1;
+    var qi: int64 = 0;
+    while qi < qfc {
+        if bit_set(ptr.load_i32(ptr.add(qfp, qi * 24)), 0) && qfam < 0 { qfam = qi; }
+        qi += 1;
+    }
+    if qfam < 0 { return fail("graphics: no graphics queue family"); }
+    let prio = ptr.alloc(8);
+    ptr.store_i32(prio, 0x3f800000);
+    let qci = ptr.alloc(40);
+    ptr.store_i32(qci, 2);
+    ptr.store_i32(ptr.add(qci, 20), qfam);
+    ptr.store_i32(ptr.add(qci, 24), 1);
+    ptr.store_ptr(ptr.add(qci, 32), prio);
+    let dci = ptr.alloc(72);
+    ptr.store_i32(dci, 3);
+    ptr.store_i32(ptr.add(dci, 20), 1);
+    ptr.store_ptr(ptr.add(dci, 24), qci);
+    let devFn = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkCreateDevice"));
+    let devSlot = ptr.alloc(8);
+    let dr = ptr.call_i32(devFn, phys, dci, ptr.null(), devSlot);
+    let dev = ptr.load_ptr(devSlot);
+    if dr != 0 || ptr.is_null(dev) {
+        let r = fail("graphics: vkCreateDevice failed");
+        r.device_result = dr;
+        return r;
+    }
+    let qSlot = ptr.alloc(8);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkGetDeviceQueue"), dev, qfam, 0, qSlot);
+    let queue = ptr.load_ptr(qSlot);
+    let mp = ptr.alloc(2048);
+    ptr.call_void(ptr.call_ptr(gipa, inst, ptr.to_cstr("vkGetPhysicalDeviceMemoryProperties")), phys, mp);
+
+    // ---- shader / render passes / descriptors ----
+    let mod = make_module(dev, pcf_shader_hex());
+    if ptr.is_null(mod) { return fail("graphics: shader module failed"); }
+    let rpDepth = make_depth_rp(dev);
+    let rpMain = make_color_rp(dev);
+    if ptr.is_null(rpDepth) || ptr.is_null(rpMain) { return fail("graphics: render pass failed"); }
+
+    let dsb = ptr.alloc(48);
+    // binding 0: combined image sampler (fragment)
+    ptr.store_i32(ptr.add(dsb, 0), 0);
+    ptr.store_i32(ptr.add(dsb, 4), 1);
+    ptr.store_i32(ptr.add(dsb, 8), 1);
+    ptr.store_i32(ptr.add(dsb, 12), 16);
+    // binding 1: uniform buffer (fragment)
+    let dsb1 = ptr.add(dsb, 24);
+    ptr.store_i32(ptr.add(dsb1, 0), 1);
+    ptr.store_i32(ptr.add(dsb1, 4), 6);
+    ptr.store_i32(ptr.add(dsb1, 8), 1);
+    ptr.store_i32(ptr.add(dsb1, 12), 16);
+    let dslci = ptr.alloc(32);
+    ptr.store_i32(dslci, 32);
+    ptr.store_i32(ptr.add(dslci, 20), 2);
+    ptr.store_ptr(ptr.add(dslci, 24), dsb);
+    let dslSlot = ptr.alloc(8);
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateDescriptorSetLayout"), dev, dslci, ptr.null(), dslSlot) != 0 { return fail("graphics: descriptor set layout failed"); }
+    let plci = ptr.alloc(48);
+    ptr.store_i32(plci, 30);
+    ptr.store_i32(ptr.add(plci, 20), 1);
+    ptr.store_ptr(ptr.add(plci, 24), dslSlot);
+    let plSlot = ptr.alloc(8);
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreatePipelineLayout"), dev, plci, ptr.null(), plSlot) != 0 { return fail("graphics: pipeline layout failed"); }
+    let pl = ptr.load_ptr(plSlot);
+
+    // ---- vertex input / fixed state ----
+    let vbind = ptr.alloc(12);
+    ptr.store_i32(ptr.add(vbind, 4), 24);
+    let vattr = ptr.alloc(32);
+    ptr.store_i32(ptr.add(vattr, 8), 109);
+    ptr.store_i32(ptr.add(vattr, 16), 1);
+    ptr.store_i32(ptr.add(vattr, 24), 103);
+    ptr.store_i32(ptr.add(vattr, 28), 16);
+    let vici = ptr.alloc(48);
+    ptr.store_i32(vici, 19);
+    ptr.store_i32(ptr.add(vici, 20), 1);
+    ptr.store_ptr(ptr.add(vici, 24), vbind);
+    ptr.store_i32(ptr.add(vici, 32), 2);
+    ptr.store_ptr(ptr.add(vici, 40), vattr);
+    let iaci = ptr.alloc(32);
+    ptr.store_i32(iaci, 20);
+    ptr.store_i32(ptr.add(iaci, 20), 3);
+    let vp2 = ptr.alloc(24);
+    ptr.store_i32(ptr.add(vp2, 8), f32_bits(n as float64));
+    ptr.store_i32(ptr.add(vp2, 12), f32_bits(n as float64));
+    ptr.store_i32(ptr.add(vp2, 20), 0x3f800000);
+    let scissor = ptr.alloc(16);
+    ptr.store_i32(ptr.add(scissor, 8), n);
+    ptr.store_i32(ptr.add(scissor, 12), n);
+    let vpci = ptr.alloc(48);
+    ptr.store_i32(vpci, 22);
+    ptr.store_i32(ptr.add(vpci, 20), 1);
+    ptr.store_ptr(ptr.add(vpci, 24), vp2);
+    ptr.store_i32(ptr.add(vpci, 32), 1);
+    ptr.store_ptr(ptr.add(vpci, 40), scissor);
+    let rs = ptr.alloc(64);
+    ptr.store_i32(rs, 23);
+    ptr.store_i32(ptr.add(rs, 56), 0x3f800000);
+    let ms = ptr.alloc(48);
+    ptr.store_i32(ms, 24);
+    ptr.store_i32(ptr.add(ms, 20), 1);
+    let blendAtt = ptr.alloc(32);
+    ptr.store_i32(ptr.add(blendAtt, 28), 15);
+    let bc = ptr.alloc(64);
+    ptr.store_i32(bc, 26);
+    ptr.store_i32(ptr.add(bc, 28), 1);
+    ptr.store_ptr(ptr.add(bc, 32), blendAtt);
+    ptr.store_i32(ptr.add(bc, 56), 0x3f800000);
+    let ds = ptr.alloc(88);
+    ptr.store_i32(ds, 25);
+    ptr.store_i32(ptr.add(ds, 20), 1);
+    ptr.store_i32(ptr.add(ds, 24), 1);
+    ptr.store_i32(ptr.add(ds, 28), COMPARE_LESS);
+
+    let pipeDepth = make_pipe(dev, mod, rpDepth, vici, iaci, vpci, rs, ms, bc, ds, pl, true);
+    let pipeMain = make_pipe(dev, mod, rpMain, vici, iaci, vpci, rs, ms, bc, ds, pl, false);
+    if ptr.is_null(pipeDepth) { return fail("graphics: depth pipeline creation failed"); }
+    if ptr.is_null(pipeMain) { return fail("graphics: main pipeline creation failed"); }
+
+    // ---- sampler: NEAREST + CLAMP_TO_EDGE matches software pcf_tap clamping ----
+    let sampCi = ptr.alloc(80);
+    zero_mem(sampCi, 80);
+    ptr.store_i32(sampCi, 31);
+    ptr.store_i32(ptr.add(sampCi, 16), 0);
+    ptr.store_i32(ptr.add(sampCi, 20), 0);
+    ptr.store_i32(ptr.add(sampCi, 24), 0);
+    ptr.store_i32(ptr.add(sampCi, 28), 1);
+    ptr.store_i32(ptr.add(sampCi, 32), 1);
+    ptr.store_i32(ptr.add(sampCi, 36), 1);
+    ptr.store_i32(ptr.add(sampCi, 64), 0);
+    let sampSlot = ptr.alloc(8);
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateSampler"), dev, sampCi, ptr.null(), sampSlot) != 0 { return fail("graphics: sampler failed"); }
+    let sampler = ptr.load_ptr(sampSlot);
+
+    // ---- images / framebuffers ----
+    let depthImg = make_image(dev, mp, n, n, FMT_D32, USAGE_DEPTH_ATTACHMENT + USAGE_SAMPLED + USAGE_TRANSFER_SRC, 2);
+    let colorImg = make_image(dev, mp, n, n, FMT_RGBA8, USAGE_COLOR_ATTACHMENT + USAGE_TRANSFER_SRC, 1);
+    if ptr.is_null(depthImg.image) || ptr.is_null(colorImg.image) { return fail("graphics: shadow image failed"); }
+    let fbDepth = make_fb(dev, rpDepth, depthImg.view, n, n);
+    let fbMain = make_fb(dev, rpMain, colorImg.view, n, n);
+    if ptr.is_null(fbDepth) || ptr.is_null(fbMain) { return fail("graphics: shadow framebuffer failed"); }
+
+    // ---- vertex buffer + params UBO ----
+    let verts = make_buffer(dev, mp, 9 * 24, USAGE_VERTEX_BUFFER, true);
+    let ubo = make_buffer(dev, mp, 16, USAGE_UNIFORM_BUFFER, true);
+    if ptr.is_null(verts.buffer) || ptr.is_null(ubo.buffer) { return fail("graphics: vertex/UBO buffer failed"); }
+    let vd = map_mem(dev, verts, 9 * 24);
+    if ptr.is_null(vd) { return fail("graphics: vertex map failed"); }
+    var ti: int64 = 0;
+    while ti < tris.len() {
+        let tr = tris.get(ti as int32);
+        let u0 = f32_bits(tr.x0 * 0.5 + 0.5);
+        let v0 = f32_bits(tr.y0 * 0.5 + 0.5);
+        let u1 = f32_bits(tr.x1 * 0.5 + 0.5);
+        let v1 = f32_bits(tr.y1 * 0.5 + 0.5);
+        let u2 = f32_bits(tr.x2 * 0.5 + 0.5);
+        let v2 = f32_bits(tr.y2 * 0.5 + 0.5);
+        let off = ti * 72;
+        write_tex_vertex(vd, off, f32_bits(tr.x0), f32_bits(tr.y0), f32_bits(tr.z), u0, v0);
+        write_tex_vertex(vd, off + 24, f32_bits(tr.x1), f32_bits(tr.y1), f32_bits(tr.z), u1, v1);
+        write_tex_vertex(vd, off + 48, f32_bits(tr.x2), f32_bits(tr.y2), f32_bits(tr.z), u2, v2);
+        ti += 1;
+    }
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkUnmapMemory"), dev, verts.memory);
+    let pd = map_mem(dev, ubo, 16);
+    if ptr.is_null(pd) { return fail("graphics: UBO map failed"); }
+    let inv = 1.0 / (n as float64);
+    ptr.store_i32(pd, f32_bits(inv));
+    ptr.store_i32(ptr.add(pd, 4), f32_bits(inv));
+    ptr.store_i32(ptr.add(pd, 8), f32_bits(REF_LZ));
+    ptr.store_i32(ptr.add(pd, 12), f32_bits(GPU_BIAS));
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkUnmapMemory"), dev, ubo.memory);
+
+    // ---- descriptors ----
+    let psz = ptr.alloc(16);
+    ptr.store_i32(psz, 1); ptr.store_i32(ptr.add(psz, 4), 1);
+    ptr.store_i32(ptr.add(psz, 8), 6); ptr.store_i32(ptr.add(psz, 12), 1);
+    let dpci = ptr.alloc(40);
+    ptr.store_i32(dpci, 33);
+    ptr.store_i32(ptr.add(dpci, 20), 1);
+    ptr.store_i32(ptr.add(dpci, 24), 2);
+    ptr.store_ptr(ptr.add(dpci, 32), psz);
+    let dpSlot = ptr.alloc(8);
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateDescriptorPool"), dev, dpci, ptr.null(), dpSlot) != 0 { return fail("graphics: descriptor pool failed"); }
+    let dp = ptr.load_ptr(dpSlot);
+    let setSlot = ptr.alloc(8);
+    let dsai = ptr.alloc(40);
+    ptr.store_i32(dsai, 34);
+    ptr.store_i32(ptr.add(dsai, 24), 1);
+    ptr.store_ptr(ptr.add(dsai, 32), dslSlot);
+    ptr.store_ptr(ptr.add(dsai, 16), dp);
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkAllocateDescriptorSets"), dev, dsai, setSlot) != 0 { return fail("graphics: descriptor alloc failed"); }
+    let set = ptr.load_ptr(setSlot);
+    let wr = ptr.alloc(128);
+    let bi0 = ptr.alloc(24);
+    ptr.store_ptr(bi0, ubo.buffer);
+    ptr.store_i64(ptr.add(bi0, 16), 16);
+    ptr.store_i32(wr, 35);
+    ptr.store_ptr(ptr.add(wr, 16), set);
+    ptr.store_i32(ptr.add(wr, 24), 1);
+    ptr.store_i32(ptr.add(wr, 32), 1);
+    ptr.store_i32(ptr.add(wr, 36), 6);
+    ptr.store_ptr(ptr.add(wr, 48), bi0);
+    let ii0 = ptr.alloc(24);
+    ptr.store_ptr(ii0, sampler);
+    ptr.store_ptr(ptr.add(ii0, 8), depthImg.view);
+    ptr.store_i32(ptr.add(ii0, 16), LAYOUT_SHADER_READ);
+    let w2 = ptr.add(wr, 64);
+    ptr.store_i32(w2, 35);
+    ptr.store_ptr(ptr.add(w2, 16), set);
+    ptr.store_i32(ptr.add(w2, 24), 0);
+    ptr.store_i32(ptr.add(w2, 32), 1);
+    ptr.store_i32(ptr.add(w2, 36), 1);
+    ptr.store_ptr(ptr.add(w2, 40), ii0);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkUpdateDescriptorSets"), dev, 2, wr, 0, ptr.null());
+
+    // ---- readback buffers ----
+    let rbColor = make_buffer(dev, mp, n * n * 4, USAGE_TRANSFER_DST, true);
+    let rbDepth = make_buffer(dev, mp, n * n * 4, USAGE_TRANSFER_DST, true);
+    if ptr.is_null(rbColor.buffer) || ptr.is_null(rbDepth.buffer) { return fail("graphics: readback buffer failed"); }
+
+    // ---- command pool / buffer / fence ----
+    let pci = ptr.alloc(24);
+    ptr.store_i32(pci, 39);
+    ptr.store_i32(ptr.add(pci, 20), qfam);
+    let poolSlot = ptr.alloc(8);
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateCommandPool"), dev, pci, ptr.null(), poolSlot) != 0 { return fail("graphics: command pool failed"); }
+    let pool = ptr.load_ptr(poolSlot);
+    let ai = ptr.alloc(32);
+    ptr.store_i32(ai, 40);
+    ptr.store_ptr(ptr.add(ai, 16), pool);
+    ptr.store_i32(ptr.add(ai, 28), 1);
+    let cbSlot = ptr.alloc(8);
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkAllocateCommandBuffers"), dev, ai, cbSlot) != 0 { return fail("graphics: command buffer failed"); }
+    let cb = ptr.load_ptr(cbSlot);
+    let fci = ptr.alloc(24);
+    ptr.store_i32(fci, 8);
+    let fSlot = ptr.alloc(8);
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateFence"), dev, fci, ptr.null(), fSlot) != 0 { return fail("graphics: fence failed"); }
+    let fence = ptr.load_ptr(fSlot);
+
+    // ---- record ----
+    let beginCi = ptr.alloc(32);
+    ptr.store_i32(beginCi, 42);
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkBeginCommandBuffer"), cb, beginCi) != 0 { return fail("graphics: begin command buffer failed"); }
+
+    let clearD = ptr.alloc(16);
+    ptr.store_i32(clearD, 0x3f800000);
+    let rpDepthBegin = ptr.alloc(64);
+    ptr.store_i32(rpDepthBegin, 43);
+    ptr.store_ptr(ptr.add(rpDepthBegin, 16), rpDepth);
+    ptr.store_ptr(ptr.add(rpDepthBegin, 24), fbDepth);
+    ptr.store_i32(ptr.add(rpDepthBegin, 40), n);
+    ptr.store_i32(ptr.add(rpDepthBegin, 44), n);
+    ptr.store_i32(ptr.add(rpDepthBegin, 48), 1);
+    ptr.store_ptr(ptr.add(rpDepthBegin, 56), clearD);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdBeginRenderPass"), cb, rpDepthBegin, 0);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdBindPipeline"), cb, 0, pipeDepth);
+    let voff = ptr.alloc(8);
+    let vbufSlot = ptr.alloc(8);
+    ptr.store_ptr(vbufSlot, verts.buffer);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdBindVertexBuffers"), cb, 0, 1, vbufSlot, voff);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdDraw"), cb, 9, 1, 0, 0);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdEndRenderPass"), cb);
+
+    // depth -> shader read
+    let barDS = ptr.alloc(72);
+    barrier_image(barDS, depthImg.image, LAYOUT_DEPTH, LAYOUT_SHADER_READ, ACCESS_DEPTH_WRITE, ACCESS_SHADER_READ, 2);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdPipelineBarrier"), cb, STAGE_LATE_FRAGMENT, STAGE_FRAGMENT, 0, 0, ptr.null(), 0, ptr.null(), 1, barDS);
+
+    let clearC = ptr.alloc(16);
+    ptr.store_i32(clearC, f32_bits(20.0 / 255.0));
+    ptr.store_i32(ptr.add(clearC, 4), f32_bits(30.0 / 255.0));
+    ptr.store_i32(ptr.add(clearC, 8), f32_bits(40.0 / 255.0));
+    ptr.store_i32(ptr.add(clearC, 12), 0x3f800000);
+    let rpMainBegin = ptr.alloc(64);
+    ptr.store_i32(rpMainBegin, 43);
+    ptr.store_ptr(ptr.add(rpMainBegin, 16), rpMain);
+    ptr.store_ptr(ptr.add(rpMainBegin, 24), fbMain);
+    ptr.store_i32(ptr.add(rpMainBegin, 40), n);
+    ptr.store_i32(ptr.add(rpMainBegin, 44), n);
+    ptr.store_i32(ptr.add(rpMainBegin, 48), 1);
+    ptr.store_ptr(ptr.add(rpMainBegin, 56), clearC);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdBeginRenderPass"), cb, rpMainBegin, 0);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdBindPipeline"), cb, 0, pipeMain);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdBindDescriptorSets"), cb, 0, pl, 0, 1, setSlot, 0, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdBindVertexBuffers"), cb, 0, 1, vbufSlot, voff);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdDraw"), cb, 9, 1, 0, 0);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdEndRenderPass"), cb);
+
+    // colour -> transfer src, depth -> transfer src
+    let barC = ptr.alloc(72);
+    barrier_image(barC, colorImg.image, LAYOUT_COLOR, LAYOUT_TRANSFER_SRC, ACCESS_COLOR_WRITE, ACCESS_TRANSFER_READ, 1);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdPipelineBarrier"), cb, STAGE_COLOR_OUTPUT, STAGE_TRANSFER, 0, 0, ptr.null(), 0, ptr.null(), 1, barC);
+    let barDT = ptr.alloc(72);
+    barrier_image(barDT, depthImg.image, LAYOUT_SHADER_READ, LAYOUT_TRANSFER_SRC, ACCESS_SHADER_READ, ACCESS_TRANSFER_READ, 2);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdPipelineBarrier"), cb, STAGE_FRAGMENT, STAGE_TRANSFER, 0, 0, ptr.null(), 0, ptr.null(), 1, barDT);
+
+    let regColor = ptr.alloc(56);
+    copy_region(regColor, n, n, 1);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdCopyImageToBuffer"), cb, colorImg.image, LAYOUT_TRANSFER_SRC, rbColor.buffer, 1, regColor);
+    let regDepth = ptr.alloc(56);
+    copy_region(regDepth, n, n, 2);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdCopyImageToBuffer"), cb, depthImg.image, LAYOUT_TRANSFER_SRC, rbDepth.buffer, 1, regDepth);
+
+    if ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkEndCommandBuffer"), cb) != 0 { return fail("graphics: end command buffer failed"); }
+
+    // ---- submit / wait / readback ----
+    let cbArr = ptr.alloc(8);
+    ptr.store_ptr(cbArr, cb);
+    let submit = ptr.alloc(72);
+    ptr.store_i32(submit, 4);
+    ptr.store_i32(ptr.add(submit, 40), 1);
+    ptr.store_ptr(ptr.add(submit, 48), cbArr);
+    let submitR = ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkQueueSubmit"), queue, 1, submit, fence);
+    let negOne: int64 = 0 - 1;
+    let waitR = ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkWaitForFences"), dev, 1, fSlot, 1, negOne);
+    let colorData = map_mem(dev, rbColor, n * n * 4);
+    let depthData = map_mem(dev, rbDepth, n * n * 4);
+    if ptr.is_null(colorData) || ptr.is_null(depthData) {
+        let r = fail("graphics: readback map failed");
+        r.submit_result = submitR; r.wait_result = waitR;
+        return r;
+    }
+
+    let out = image.image_new(n, n);
+    image.clear(out, 20, 30, 40);
+    var covered: int64 = 0;
+    var lit_px: int64 = 0;
+    var shadow_px: int64 = 0;
+    var edge_px: int64 = 0;
+    var dclear: int64 = 0;
+    var d0: int64 = 0;
+    var d1: int64 = 0;
+    var d2: int64 = 0;
+    var dother: int64 = 0;
+    var diff_sum: int64 = 0;
+    var max_diff: int64 = 0;
+    var mismatch: int64 = 0;
+    var levels: List<int64> = list.new();
+    let zBits0 = f32_bits(0.25);
+    let zBits1 = f32_bits(0.55);
+    let zBits2 = f32_bits(0.85);
+    let zClear = 0x3f800000;
+    var y: int64 = 0;
+    while y < n {
+        var x: int64 = 0;
+        while x < n {
+            let o = (y * n + x) * 4;
+            let r = ptr.load_u8(ptr.add(colorData, o));
+            let g = ptr.load_u8(ptr.add(colorData, o + 1));
+            let b = ptr.load_u8(ptr.add(colorData, o + 2));
+            image.plot(out, x, y, r, g, b);
+            let dz = ptr.load_i32(ptr.add(depthData, o));
+            if dz == zClear { dclear += 1; }
+            if dz == zBits0 { d0 += 1; }
+            if dz == zBits1 { d1 += 1; }
+            if dz == zBits2 { d2 += 1; }
+            if dz != zClear && dz != zBits0 && dz != zBits1 && dz != zBits2 { dother += 1; }
+            if !(r == 20 && g == 30 && b == 40) {
+                covered += 1;
+                if r == 0 { shadow_px += 1; }
+                if r == 255 { lit_px += 1; }
+                if r > 0 && r < 255 { edge_px += 1; }
+                var seen: bool = false;
+                var li: int64 = 0;
+                while li < levels.len() {
+                    if levels.get(li as int32) == r as int64 { seen = true; }
+                    li += 1;
+                }
+                if !seen { levels.push(r as int64); }
+                let nx = ((x as float64) + 0.5) / (n as float64) * 2.0 - 1.0;
+                let ny = ((y as float64) + 0.5) / (n as float64) * 2.0 - 1.0;
+                let swLit = shadow.shadow_sample(swDepth, n, nx, ny, lz_sw);
+                let swByte = ((swLit * 255.0) + 0.5) as int64;
+                var d = swByte - r as int64;
+                if d < 0 { d = -d; }
+                diff_sum += d;
+                if d > max_diff { max_diff = d; }
+                if d > 2 { mismatch += 1; }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkUnmapMemory"), dev, rbColor.memory);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkUnmapMemory"), dev, rbDepth.memory);
+
+    // ---- teardown ----
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyFence"), dev, fence, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyCommandPool"), dev, pool, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyDescriptorPool"), dev, dp, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyDescriptorSetLayout"), dev, ptr.load_ptr(dslSlot), ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyPipelineLayout"), dev, pl, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyPipeline"), dev, pipeDepth, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyPipeline"), dev, pipeMain, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyShaderModule"), dev, mod, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroySampler"), dev, sampler, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyFramebuffer"), dev, fbDepth, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyFramebuffer"), dev, fbMain, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyRenderPass"), dev, rpDepth, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyRenderPass"), dev, rpMain, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyImageView"), dev, depthImg.view, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyImageView"), dev, colorImg.view, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyImage"), dev, depthImg.image, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyImage"), dev, colorImg.image, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkFreeMemory"), dev, depthImg.memory, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkFreeMemory"), dev, colorImg.memory, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyBuffer"), dev, verts.buffer, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyBuffer"), dev, ubo.buffer, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyBuffer"), dev, rbColor.buffer, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyBuffer"), dev, rbDepth.buffer, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkFreeMemory"), dev, verts.memory, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkFreeMemory"), dev, ubo.memory, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkFreeMemory"), dev, rbColor.memory, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkFreeMemory"), dev, rbDepth.memory, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyDevice"), dev, ptr.null());
+    ptr.call_void(ptr.call_ptr(gipa, inst, ptr.to_cstr("vkDestroyInstance")), inst, ptr.null());
+
+    var denom: int64 = covered;
+    if denom <= 0 { denom = 1; }
+    return new ShadowFrame {
+        ok: true, error: "",
+        device_result: dr, depth_pipe_result: 0, main_pipe_result: 0,
+        submit_result: submitR, wait_result: waitR,
+        size: n, covered_pixels: covered,
+        lit_pixels: lit_px, shadow_pixels: shadow_px, edge_pixels: edge_px,
+        pcf_levels: levels.len(), max_diff_byte: max_diff,
+        avg_diff: (diff_sum as float64) / (denom as float64),
+        mismatch_pixels: mismatch,
+        depth_clear: dclear, depth_tri0: d0, depth_tri1: d1, depth_tri2: d2, depth_other: dother,
+        img: out,
+    };
+}
+
+pub fn describe(r: ShadowFrame) -> string {
+    if !r.ok { return r.error; }
+    return "gpu_shadow: " + int_text(r.size) + "x" + int_text(r.size)
+        + " submit=" + int_text(r.submit_result) + " wait=" + int_text(r.wait_result)
+        + " covered=" + int_text(r.covered_pixels)
+        + " lit=" + int_text(r.lit_pixels) + " shadow=" + int_text(r.shadow_pixels)
+        + " edge=" + int_text(r.edge_pixels) + " pcf_levels=" + int_text(r.pcf_levels)
+        + " depth[clear=" + int_text(r.depth_clear) + " t0=" + int_text(r.depth_tri0)
+        + " t1=" + int_text(r.depth_tri1) + " t2=" + int_text(r.depth_tri2)
+        + " other=" + int_text(r.depth_other) + "]"
+        + " max_diff_byte=" + int_text(r.max_diff_byte)
+        + " avg_diff=" + to_string(r.avg_diff)
+        + " mismatch=" + int_text(r.mismatch_pixels);
+}
