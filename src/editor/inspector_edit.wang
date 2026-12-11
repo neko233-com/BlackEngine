@@ -1,0 +1,665 @@
+// BlackEngine — editor lane: Inspector inline field editing (pure data).
+//
+// InspectorEdit keeps one edit gesture for one Inspector field: the field name
+// and kind, the editable text buffer and cursor, the focused field, the
+// accumulated drag delta and the last error message. Nothing here touches
+// pixels or the clock: callers feed characters / arrow keys / drag deltas and
+// render the returned text lines themselves.
+//
+// Kinds: float | int | bool | color | vec3.
+//   float  position.x / position.y / position.z / rotation.* / scale.*
+//   vec3   position / rotation / scale          ("x,y,z")
+//   bool   visible                             ("true" | "false" | 1 | 0)
+//   color  albedo                              ("r,g,b", each 0..255)
+//   int    albedo.r / albedo.g / albedo.b
+//
+// Commit parses the buffer, writes it back into the selected EditorState
+// entity and pushes the pre-change transform snapshot on the undo stack (the
+// entry shape history.wang already stores). Invalid text keeps the old value
+// and only sets an error message. Snap follows the editor convention: arrow
+// stepping and dragging land on st.snap_step (0.5 by default); typed text is
+// taken exactly as entered.
+
+import "editor.wang" as editor;
+import "history.wang" as history;
+import "scene_io.wang" as io;
+import "../core/scene.wang" as scene;
+import "../core/bmath.wang" as bmath;
+
+@version("1")
+
+// One drag notch: dragging 8 px applies one snap step.
+let DRAG_PX: float64 = 8.0;
+
+// ---------------------------------------------------------------------------
+// state + parse results
+// ---------------------------------------------------------------------------
+
+pub class InspectorEdit {
+    active: bool;
+    field: string;
+    kind: string;
+    buffer: string;
+    cursor: int64;
+    focused: string;
+    drag: float64;
+    error: string;
+    commits: int64;
+    cancels: int64;
+}
+
+pub class NumParse {
+    ok: bool;
+    value: float64;
+}
+
+pub class IntParse {
+    ok: bool;
+    value: int64;
+}
+
+pub class VecParse {
+    ok: bool;
+    x: float64;
+    y: float64;
+    z: float64;
+}
+
+pub class RgbParse {
+    ok: bool;
+    r: int64;
+    g: int64;
+    b: int64;
+}
+
+pub fn inspector_edit_new() -> InspectorEdit {
+    return new InspectorEdit {
+        active: false,
+        field: "",
+        kind: "",
+        buffer: "",
+        cursor: 0,
+        focused: "",
+        drag: 0.0,
+        error: "",
+        commits: 0,
+        cancels: 0,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// field registry
+// ---------------------------------------------------------------------------
+
+pub fn inspector_field_kind(name: string) -> string {
+    if name == "visible" { return "bool"; }
+    if name == "albedo" { return "color"; }
+    if name == "albedo.r" || name == "albedo.g" || name == "albedo.b" { return "int"; }
+    if name == "position" || name == "rotation" || name == "scale" { return "vec3"; }
+    if name == "position.x" || name == "position.y" || name == "position.z" { return "float"; }
+    if name == "rotation.x" || name == "rotation.y" || name == "rotation.z" { return "float"; }
+    if name == "scale.x" || name == "scale.y" || name == "scale.z" { return "float"; }
+    return "";
+}
+
+pub fn inspector_field_list() -> List<string> {
+    var fields: List<string> = list.new();
+    fields.push("position");
+    fields.push("position.x");
+    fields.push("position.y");
+    fields.push("position.z");
+    fields.push("rotation");
+    fields.push("rotation.x");
+    fields.push("rotation.y");
+    fields.push("rotation.z");
+    fields.push("scale");
+    fields.push("scale.x");
+    fields.push("scale.y");
+    fields.push("scale.z");
+    fields.push("visible");
+    fields.push("albedo");
+    fields.push("albedo.r");
+    fields.push("albedo.g");
+    fields.push("albedo.b");
+    return fields;
+}
+
+// ---------------------------------------------------------------------------
+// small text helpers
+// ---------------------------------------------------------------------------
+
+fn int_str(v: int64) -> string {
+    if v == 0 { return "0"; }
+    var neg = false;
+    var x = v;
+    if x < 0 {
+        neg = true;
+        x = -x;
+    }
+    var out = "";
+    while x > 0 {
+        let d = x % 10;
+        out = "0123456789".substr(d as int32, 1) + out;
+        x = x / 10;
+    }
+    if neg { out = "-" + out; }
+    return out;
+}
+
+fn is_digit(ch: string) -> bool {
+    return "0123456789".contains(ch);
+}
+
+fn clamp255(v: int64) -> int64 {
+    if v < 0 { return 0; }
+    if v > 255 { return 255; }
+    return v;
+}
+
+fn snap_one(v: float64, step: float64) -> float64 {
+    if step <= 0.0 { return v; }
+    let q = math.round(v / step);
+    return q * step;
+}
+
+// ---------------------------------------------------------------------------
+// strict parsers (to_f64/to_i64 silently yield 0 in the AOT runtime, so the
+// text is validated character by character first)
+// ---------------------------------------------------------------------------
+
+fn parse_num(text: string) -> NumParse {
+    let s = text.trim();
+    let n = s.len();
+    if n == 0 { return new NumParse { ok: false, value: 0.0 }; }
+    var i: int64 = 0;
+    let first = s.substr(0 as int32, 1);
+    if first == "-" || first == "+" { i = 1; }
+    var digits: int64 = 0;
+    var dots: int64 = 0;
+    while i < n {
+        let ch = s.substr(i as int32, 1);
+        if is_digit(ch) {
+            digits += 1;
+        } else if ch == "." {
+            dots += 1;
+            if dots > 1 { return new NumParse { ok: false, value: 0.0 }; }
+        } else {
+            return new NumParse { ok: false, value: 0.0 };
+        }
+        i += 1;
+    }
+    if digits == 0 { return new NumParse { ok: false, value: 0.0 }; }
+    return new NumParse { ok: true, value: s.to_f64() };
+}
+
+fn parse_int(text: string) -> IntParse {
+    let s = text.trim();
+    let n = s.len();
+    if n == 0 { return new IntParse { ok: false, value: 0 }; }
+    var i: int64 = 0;
+    let first = s.substr(0 as int32, 1);
+    if first == "-" || first == "+" { i = 1; }
+    var digits: int64 = 0;
+    while i < n {
+        let ch = s.substr(i as int32, 1);
+        if !is_digit(ch) { return new IntParse { ok: false, value: 0 }; }
+        digits += 1;
+        i += 1;
+    }
+    if digits == 0 { return new IntParse { ok: false, value: 0 }; }
+    return new IntParse { ok: true, value: s.to_i64() };
+}
+
+fn parse_vec(text: string) -> VecParse {
+    let raw: [string] = text.split(",");
+    if raw.len() != 3 {
+        return new VecParse { ok: false, x: 0.0, y: 0.0, z: 0.0 };
+    }
+    let a = parse_num(raw[0]);
+    let b = parse_num(raw[1]);
+    let c = parse_num(raw[2]);
+    if !a.ok || !b.ok || !c.ok {
+        return new VecParse { ok: false, x: 0.0, y: 0.0, z: 0.0 };
+    }
+    return new VecParse { ok: true, x: a.value, y: b.value, z: c.value };
+}
+
+fn parse_rgb(text: string) -> RgbParse {
+    let raw: [string] = text.split(",");
+    if raw.len() != 3 {
+        return new RgbParse { ok: false, r: 0, g: 0, b: 0 };
+    }
+    let a = parse_int(raw[0]);
+    let b = parse_int(raw[1]);
+    let c = parse_int(raw[2]);
+    if !a.ok || !b.ok || !c.ok {
+        return new RgbParse { ok: false, r: 0, g: 0, b: 0 };
+    }
+    if a.value < 0 || a.value > 255 || b.value < 0 || b.value > 255 || c.value < 0 || c.value > 255 {
+        return new RgbParse { ok: false, r: 0, g: 0, b: 0 };
+    }
+    return new RgbParse { ok: true, r: a.value, g: b.value, b: c.value };
+}
+
+// ---------------------------------------------------------------------------
+// entity reads / writes
+// ---------------------------------------------------------------------------
+
+fn get_float(e: scene.Entity, field: string) -> float64 {
+    let t = e.transform;
+    if field == "position.x" { return t.position.x; }
+    if field == "position.y" { return t.position.y; }
+    if field == "position.z" { return t.position.z; }
+    if field == "rotation.x" { return t.rotation.x; }
+    if field == "rotation.y" { return t.rotation.y; }
+    if field == "rotation.z" { return t.rotation.z; }
+    if field == "scale.x" { return t.scale.x; }
+    if field == "scale.y" { return t.scale.y; }
+    if field == "scale.z" { return t.scale.z; }
+    return 0.0;
+}
+
+fn set_float(e: scene.Entity, field: string, v: float64) {
+    let t = e.transform;
+    if field == "position.x" { t.position = bmath.v3(v, t.position.y, t.position.z); }
+    else if field == "position.y" { t.position = bmath.v3(t.position.x, v, t.position.z); }
+    else if field == "position.z" { t.position = bmath.v3(t.position.x, t.position.y, v); }
+    else if field == "rotation.x" { t.rotation = bmath.v3(v, t.rotation.y, t.rotation.z); }
+    else if field == "rotation.y" { t.rotation = bmath.v3(t.rotation.x, v, t.rotation.z); }
+    else if field == "rotation.z" { t.rotation = bmath.v3(t.rotation.x, t.rotation.y, v); }
+    else if field == "scale.x" { t.scale = bmath.v3(v, t.scale.y, t.scale.z); }
+    else if field == "scale.y" { t.scale = bmath.v3(t.scale.x, v, t.scale.z); }
+    else if field == "scale.z" { t.scale = bmath.v3(t.scale.x, t.scale.y, v); }
+}
+
+fn get_vec(e: scene.Entity, field: string) -> bmath.Vec3 {
+    if field == "position" { return e.transform.position; }
+    if field == "rotation" { return e.transform.rotation; }
+    return e.transform.scale;
+}
+
+fn set_vec(e: scene.Entity, field: string, v: bmath.Vec3) {
+    if field == "position" { e.transform.position = v; }
+    else if field == "rotation" { e.transform.rotation = v; }
+    else if field == "scale" { e.transform.scale = v; }
+}
+
+fn get_int(e: scene.Entity, field: string) -> int64 {
+    let rgb = io.io_unpack(e.material.albedo);
+    if field == "albedo.r" { return rgb[0]; }
+    if field == "albedo.g" { return rgb[1]; }
+    return rgb[2];
+}
+
+fn set_int(e: scene.Entity, field: string, v: int64) {
+    let rgb = io.io_unpack(e.material.albedo);
+    var r = rgb[0];
+    var g = rgb[1];
+    var b = rgb[2];
+    if field == "albedo.r" { r = v; }
+    else if field == "albedo.g" { g = v; }
+    else if field == "albedo.b" { b = v; }
+    e.material.albedo = io.io_pack(r, g, b);
+}
+
+// ---------------------------------------------------------------------------
+// focus / value text
+// ---------------------------------------------------------------------------
+
+pub fn inspector_value_text(st: editor.EditorState, field: string) -> string {
+    let idx = editor.selected_index(st);
+    if idx < 0 { return ""; }
+    let e = st.doc.sc.entities.get(idx as int32);
+    let kind = inspector_field_kind(field);
+    if kind == "float" { return io.fmt_f(get_float(e, field)); }
+    if kind == "int" { return int_str(get_int(e, field)); }
+    if kind == "bool" {
+        if e.visible { return "true"; }
+        return "false";
+    }
+    if kind == "color" {
+        let c = io.io_unpack(e.material.albedo);
+        return int_str(c[0]) + "," + int_str(c[1]) + "," + int_str(c[2]);
+    }
+    if kind == "vec3" {
+        let v = get_vec(e, field);
+        return io.fmt_f(v.x) + "," + io.fmt_f(v.y) + "," + io.fmt_f(v.z);
+    }
+    return "";
+}
+
+pub fn inspector_focus(st: editor.EditorState, ie: InspectorEdit, field: string) -> bool {
+    let kind = inspector_field_kind(field);
+    if kind == "" {
+        ie.error = "unknown field: " + field;
+        return false;
+    }
+    if editor.selected_index(st) < 0 {
+        ie.error = "no selection";
+        return false;
+    }
+    ie.field = field;
+    ie.kind = kind;
+    ie.focused = field;
+    ie.buffer = inspector_value_text(st, field);
+    ie.cursor = ie.buffer.len();
+    ie.drag = 0.0;
+    ie.error = "";
+    ie.active = true;
+    return true;
+}
+
+pub fn inspector_clear_buffer(ie: InspectorEdit) {
+    ie.buffer = "";
+    ie.cursor = 0;
+    ie.error = "";
+}
+
+// ---------------------------------------------------------------------------
+// text editing
+// ---------------------------------------------------------------------------
+
+pub fn inspector_type_char(ie: InspectorEdit, ch: string) -> bool {
+    if !ie.active {
+        ie.error = "not editing";
+        return false;
+    }
+    if ch.len() != 1 {
+        ie.error = "type_char expects one character";
+        return false;
+    }
+    let n = ie.buffer.len();
+    var p = ie.cursor;
+    if p < 0 { p = 0; }
+    if p > n { p = n; }
+    let head = ie.buffer.substr(0 as int32, p as int32);
+    let rest = n - p;
+    let tail = ie.buffer.substr(p as int32, rest as int32);
+    ie.buffer = head + ch + tail;
+    ie.cursor = p + 1;
+    ie.error = "";
+    return true;
+}
+
+pub fn inspector_backspace(ie: InspectorEdit) -> bool {
+    if !ie.active {
+        ie.error = "not editing";
+        return false;
+    }
+    let n = ie.buffer.len();
+    if ie.cursor <= 0 || n == 0 { return false; }
+    var p = ie.cursor;
+    if p > n { p = n; }
+    let hp = p - 1;
+    let head = ie.buffer.substr(0 as int32, hp as int32);
+    let rest = n - p;
+    let tail = ie.buffer.substr(p as int32, rest as int32);
+    ie.buffer = head + tail;
+    ie.cursor = hp;
+    ie.error = "";
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// stepping (arrow keys + drag)
+// ---------------------------------------------------------------------------
+
+fn float_step(st: editor.EditorState) -> float64 {
+    if st.snap { return st.snap_step; }
+    return 0.1;
+}
+
+fn step_float(st: editor.EditorState, v: float64, dir: int64) -> float64 {
+    let step = float_step(st);
+    let d = dir as float64;
+    var nv = v + step * d;
+    if st.snap { nv = snap_one(nv, st.snap_step); }
+    return nv;
+}
+
+fn buffer_float(ie: InspectorEdit, fallback: float64) -> float64 {
+    let p = parse_num(ie.buffer);
+    if p.ok { return p.value; }
+    return fallback;
+}
+
+fn buffer_int(ie: InspectorEdit, fallback: int64) -> int64 {
+    let p = parse_int(ie.buffer);
+    if p.ok { return p.value; }
+    return fallback;
+}
+
+fn inspector_step(st: editor.EditorState, ie: InspectorEdit, dir: int64) -> bool {
+    if !ie.active {
+        ie.error = "not editing";
+        return false;
+    }
+    let idx = editor.selected_index(st);
+    if idx < 0 {
+        ie.error = "no selection";
+        return false;
+    }
+    let e = st.doc.sc.entities.get(idx as int32);
+    if ie.kind == "bool" {
+        if ie.buffer == "true" || ie.buffer == "1" {
+            ie.buffer = "false";
+        } else {
+            ie.buffer = "true";
+        }
+        return true;
+    }
+    if ie.kind == "float" {
+        let cur = buffer_float(ie, get_float(e, ie.field));
+        ie.buffer = io.fmt_f(step_float(st, cur, dir));
+        return true;
+    }
+    if ie.kind == "int" {
+        let cur = buffer_int(ie, get_int(e, ie.field));
+        ie.buffer = int_str(clamp255(cur + dir));
+        return true;
+    }
+    if ie.kind == "vec3" {
+        let cur = get_vec(e, ie.field);
+        var x = cur.x;
+        var y = cur.y;
+        var z = cur.z;
+        let p = parse_vec(ie.buffer);
+        if p.ok {
+            x = p.x;
+            y = p.y;
+            z = p.z;
+        }
+        ie.buffer = io.fmt_f(step_float(st, x, dir)) + ","
+            + io.fmt_f(step_float(st, y, dir)) + ","
+            + io.fmt_f(step_float(st, z, dir));
+        return true;
+    }
+    // color
+    let c = io.io_unpack(e.material.albedo);
+    var r = c[0];
+    var g = c[1];
+    var b = c[2];
+    let p = parse_rgb(ie.buffer);
+    if p.ok {
+        r = p.r;
+        g = p.g;
+        b = p.b;
+    }
+    let d = dir * 8;
+    ie.buffer = int_str(clamp255(r + d)) + "," + int_str(clamp255(g + d)) + "," + int_str(clamp255(b + d));
+    return true;
+}
+
+pub fn inspector_inc(st: editor.EditorState, ie: InspectorEdit) -> bool {
+    return inspector_step(st, ie, 1);
+}
+
+pub fn inspector_dec(st: editor.EditorState, ie: InspectorEdit) -> bool {
+    return inspector_step(st, ie, -1);
+}
+
+pub fn inspector_begin_drag(ie: InspectorEdit) -> bool {
+    if !ie.active {
+        ie.error = "not editing";
+        return false;
+    }
+    ie.drag = 0.0;
+    return true;
+}
+
+// Accumulate dx; every 8 px applies one step in the drag direction.
+pub fn inspector_drag(st: editor.EditorState, ie: InspectorEdit, dx: float64) -> bool {
+    if !ie.active {
+        ie.error = "not editing";
+        return false;
+    }
+    ie.drag = ie.drag + dx;
+    var steps: int64 = 0;
+    while ie.drag >= DRAG_PX {
+        ie.drag = ie.drag - DRAG_PX;
+        steps += 1;
+    }
+    while ie.drag <= -DRAG_PX {
+        ie.drag = ie.drag + DRAG_PX;
+        steps -= 1;
+    }
+    if steps == 0 { return false; }
+    var applied = false;
+    var k: int64 = 0;
+    if steps > 0 {
+        while k < steps {
+            inspector_step(st, ie, 1);
+            k += 1;
+        }
+        applied = true;
+    } else {
+        while k > steps {
+            inspector_step(st, ie, -1);
+            k -= 1;
+        }
+        applied = true;
+    }
+    return applied;
+}
+
+// ---------------------------------------------------------------------------
+// commit / cancel
+// ---------------------------------------------------------------------------
+
+pub fn inspector_commit(st: editor.EditorState, ie: InspectorEdit) -> bool {
+    if !ie.active {
+        ie.error = "no active edit";
+        return false;
+    }
+    let idx = editor.selected_index(st);
+    if idx < 0 {
+        ie.error = "no selection";
+        return false;
+    }
+    let e = st.doc.sc.entities.get(idx as int32);
+
+    if ie.kind == "float" {
+        let p = parse_num(ie.buffer);
+        if !p.ok {
+            ie.error = "invalid float: " + ie.buffer;
+            return false;
+        }
+        history.history_push(st.history, history.history_entry(e.id, st.selected, e.transform));
+        set_float(e, ie.field, p.value);
+    } else if ie.kind == "int" {
+        let p = parse_int(ie.buffer);
+        if !p.ok {
+            ie.error = "invalid int: " + ie.buffer;
+            return false;
+        }
+        if p.value < 0 || p.value > 255 {
+            ie.error = "int out of range 0..255: " + ie.buffer;
+            return false;
+        }
+        history.history_push(st.history, history.history_entry(e.id, st.selected, e.transform));
+        set_int(e, ie.field, p.value);
+    } else if ie.kind == "bool" {
+        var bv = false;
+        var bok = false;
+        if ie.buffer == "true" || ie.buffer == "1" {
+            bv = true;
+            bok = true;
+        }
+        if ie.buffer == "false" || ie.buffer == "0" {
+            bv = false;
+            bok = true;
+        }
+        if !bok {
+            ie.error = "invalid bool: " + ie.buffer;
+            return false;
+        }
+        history.history_push(st.history, history.history_entry(e.id, st.selected, e.transform));
+        e.visible = bv;
+    } else if ie.kind == "color" {
+        let p = parse_rgb(ie.buffer);
+        if !p.ok {
+            ie.error = "invalid color: " + ie.buffer;
+            return false;
+        }
+        history.history_push(st.history, history.history_entry(e.id, st.selected, e.transform));
+        e.material.albedo = io.io_pack(p.r, p.g, p.b);
+    } else if ie.kind == "vec3" {
+        let p = parse_vec(ie.buffer);
+        if !p.ok {
+            ie.error = "invalid vec3: " + ie.buffer;
+            return false;
+        }
+        history.history_push(st.history, history.history_entry(e.id, st.selected, e.transform));
+        set_vec(e, ie.field, bmath.v3(p.x, p.y, p.z));
+    } else {
+        ie.error = "unknown kind: " + ie.kind;
+        return false;
+    }
+
+    ie.active = false;
+    ie.focused = "";
+    ie.drag = 0.0;
+    ie.error = "";
+    ie.commits += 1;
+    editor.editor_log(st, "inspector commit " + ie.field);
+    return true;
+}
+
+pub fn inspector_cancel(ie: InspectorEdit) -> bool {
+    if !ie.active {
+        ie.error = "no active edit";
+        return false;
+    }
+    ie.active = false;
+    ie.focused = "";
+    ie.buffer = "";
+    ie.cursor = 0;
+    ie.drag = 0.0;
+    ie.error = "";
+    ie.cancels += 1;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// text lines (strings only; the caller draws them)
+// ---------------------------------------------------------------------------
+
+pub fn inspector_edit_lines(st: editor.EditorState, ie: InspectorEdit) -> List<string> {
+    var lines: List<string> = list.new();
+    var title = "Inspector / -";
+    if ie.field != "" { title = "Inspector / " + ie.field; }
+    lines.push(title);
+    var kind = "-";
+    if ie.kind != "" { kind = ie.kind; }
+    lines.push("kind: " + kind);
+    var focus = "-";
+    if ie.focused != "" { focus = ie.focused; }
+    lines.push("focus: " + focus);
+    lines.push("value: " + ie.buffer);
+    lines.push("cursor: " + int_str(ie.cursor));
+    lines.push("drag: " + io.fmt_f(ie.drag));
+    if ie.error != "" {
+        lines.push("error: " + ie.error);
+    }
+    return lines;
+}
