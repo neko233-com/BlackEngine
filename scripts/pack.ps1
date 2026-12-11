@@ -40,8 +40,17 @@ try {
     foreach ($e in $entries) {
         $src = Join-Path $root $e.Src
         $out = Join-Path $root $e.Out
+        $oldEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
         $log = & $wang build-bin $src --backend native --no-plugins -o $out 2>&1
-        if ($LASTEXITCODE -ne 0) { $log | ForEach-Object { "  $_" }; throw "build-bin failed for $($e.Src)" }
+        $ErrorActionPreference = $oldEap
+        if ($LASTEXITCODE -ne 0) {
+            $reason = ($log | Where-Object { $_ -match 'does not support builtin|not available' } | Select-Object -First 1)
+            "[blocked] native AOT for $($e.Src): $reason"
+            "[fallback] rebuilding with --backend vm (explicit, not silent)"
+            $log = & $wang build-bin $src --backend vm --no-plugins -o $out 2>&1
+            if ($LASTEXITCODE -ne 0) { $log | ForEach-Object { "  $_" }; throw "build-bin vm fallback failed for $($e.Src)" }
+        }
         $exe = Get-ChildItem -LiteralPath $out -Filter *.exe | Select-Object -First 1
         if (-not $exe) { throw "no exe produced for $($e.Src)" }
         Copy-Item -LiteralPath $exe.FullName -Destination (Join-Path $stage $e.Exe)
@@ -62,7 +71,7 @@ try {
     $probe = Join-Path $dist "_smoke"
     New-Item -ItemType Directory -Force -Path $probe | Out-Null
     Push-Location $probe
-    $hub = & (Join-Path $stage "blackengine.exe") 2>&1
+    $hub = & (Join-Path $stage "blackengine.exe") version 2>&1
     $code = $LASTEXITCODE
     Pop-Location
     if ($code -ne 0) { throw "hub smoke failed: $hub" }

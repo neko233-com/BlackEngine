@@ -68,6 +68,13 @@ let EV_SLEEP: int64 = 3;
 let EV_WAKE: int64 = 4;
 let EV_CLAMP: int64 = 5;
 
+let TICKS_PER_SECOND: int64 = 60;
+let TICK_SECONDS_Q: int64 = 16666; // Q/TICKS_PER_SECOND, integer truncation is deterministic
+
+let TR_LOOPBACK: int64 = 1;
+let TR_LOCAL_DUAL: int64 = 2;
+let TR_SOCKET: int64 = 3;
+
 // ---------------------------------------------------------------------------
 // constants, ids, result envelope
 // ---------------------------------------------------------------------------
@@ -1458,4 +1465,163 @@ pub fn EditorDraw(w: PhysicsWorld, img: image.Image) -> DrawStats {
     }
     return new DrawStats { Width: img.w, Height: img.h, Bodies: drawn,
         NonBlack: nonblack, FrameHash: image.frame_hash(img) };
+}
+
+
+// ---------------------------------------------------------------------------
+// render decoupling: fixed physics tick, render-side accumulator + alpha
+// ---------------------------------------------------------------------------
+// Render code passes dtSecondsQ (Q seconds, int64) here. It NEVER feeds a
+// variable dt into Step; Step only takes dt_ticks. Alpha is a Q fraction for
+// Interpolate(prevSnapshotBody, nextSnapshotBody, alpha).
+
+pub fn TickSecondsQ() -> int64 { return TICK_SECONDS_Q; }
+pub fn TicksPerSecond() -> int64 { return TICKS_PER_SECOND; }
+pub fn TransportLoopback() -> int64 { return TR_LOOPBACK; }
+pub fn TransportLocalDual() -> int64 { return TR_LOCAL_DUAL; }
+pub fn TransportSocket() -> int64 { return TR_SOCKET; }
+
+pub fn TransportId(name: string) -> int64 {
+    if (name == "loopback") { return TR_LOOPBACK; }
+    if (name == "local_dual") { return TR_LOCAL_DUAL; }
+    if (name == "socket") { return TR_SOCKET; }
+    return -1;
+}
+
+pub fn TransportName(id: int64) -> string {
+    if (id == TR_LOOPBACK) { return "loopback"; }
+    if (id == TR_LOCAL_DUAL) { return "local_dual"; }
+    if (id == TR_SOCKET) { return "socket"; }
+    return "";
+}
+
+pub class RenderClock { AccQ: int64; MaxTicks: int64; }
+pub fn RenderClockNew(maxTicks: int64) -> RenderClock {
+    var m = maxTicks;
+    if (m < 1) { m = 1; }
+    if (m > 16) { m = 16; }
+    return new RenderClock { AccQ: 0, MaxTicks: m };
+}
+
+pub class RenderPlan { TicksToStep: int64; Alpha: int64; }
+pub fn RenderAdvanceSeconds(clock: RenderClock, dtSecondsQ: int64) -> RenderPlan {
+    if (dtSecondsQ < 0) {
+        return new RenderPlan { TicksToStep: 0, Alpha: clock.AccQ * Q / TICK_SECONDS_Q };
+    }
+    clock.AccQ += dtSecondsQ;
+    var ticks: int64 = 0;
+    while (clock.AccQ >= TICK_SECONDS_Q && ticks < clock.MaxTicks) {
+        clock.AccQ -= TICK_SECONDS_Q;
+        ticks += 1;
+    }
+    if (ticks >= clock.MaxTicks) {
+        while (clock.AccQ >= TICK_SECONDS_Q) {
+            clock.AccQ -= TICK_SECONDS_Q;
+        }
+    }
+    return new RenderPlan { TicksToStep: ticks, Alpha: clock.AccQ * Q / TICK_SECONDS_Q };
+}
+
+// ---------------------------------------------------------------------------
+// NetSync: transport-agnostic frame sync / state sync / single-player
+// ---------------------------------------------------------------------------
+// Business simulation depends only on tick, ordered InputCmd trace and
+// FrameHash. Transport is an integer id with if-chain dispatch; no gameplay
+// code changes when swapping loopback / local dual-instance / socket.
+
+pub class NetFrame { Tick: int64; InputHash: int64; FrameHash: int64; }
+pub fn NetFrameNew(tick: int64, inputHash: int64, frameHash: int64) -> NetFrame {
+    return new NetFrame { Tick: tick, InputHash: inputHash, FrameHash: frameHash };
+}
+pub fn NetFrameHash(f: NetFrame) -> int64 {
+    var h: int64 = 23;
+    h = hash_i64(h, f.Tick); h = hash_i64(h, f.InputHash); h = hash_i64(h, f.FrameHash);
+    return h;
+}
+pub fn NetFrameLess(a: NetFrame, b: NetFrame) -> bool {
+    if (a.Tick != b.Tick) { return a.Tick < b.Tick; }
+    if (a.InputHash != b.InputHash) { return a.InputHash < b.InputHash; }
+    if (a.FrameHash != b.FrameHash) { return a.FrameHash < b.FrameHash; }
+    return false;
+}
+pub fn NetFrameSort(items: List<NetFrame>) {
+    let n = items.Len();
+    var i: int64 = 1;
+    while (i < n) {
+        let key = items.Get(i as int32);
+        var j = i - 1;
+        while (j >= 0) {
+            if (!NetFrameLess(key, items.Get(j as int32))) { break; }
+            items.Set((j + 1) as int32, items.Get(j as int32));
+            j -= 1;
+        }
+        items.Set((j + 1) as int32, key);
+        i += 1;
+    }
+}
+
+pub fn InputTraceHash(trace: List<InputCmd>) -> int64 {
+    var h: int64 = 19;
+    var i: int64 = 0;
+    while (i < trace.Len()) {
+        let c = trace.Get(i as int32);
+        h = hash_i64(h, c.Sequence); h = hash_i64(h, c.Tick); h = hash_i64(h, c.BodyId);
+        h = hash_i64(h, c.Fx); h = hash_i64(h, c.Fy); h = hash_i64(h, c.Fz); h = hash_i64(h, c.Torque);
+        i += 1;
+    }
+    return h;
+}
+
+pub class SyncReport { Ok: bool; Compared: int64; FirstMismatch: int64; }
+pub fn SyncReportNew(ok: bool, compared: int64, firstMismatch: int64) -> SyncReport {
+    return new SyncReport { Ok: ok, Compared: compared, FirstMismatch: firstMismatch };
+}
+
+// Tick-by-tick comparison of two instances (editor dual-instance self-check).
+// Both lists are sorted first, never compared by hash-map iteration order.
+pub fn NetSyncCheck(local: List<NetFrame>, remote: List<NetFrame>) -> SyncReport {
+    NetFrameSort(local);
+    NetFrameSort(remote);
+    let n = local.Len();
+    if (n != remote.Len()) {
+        return SyncReportNew(false, n, n);
+    }
+    var i: int64 = 0;
+    while (i < n) {
+        let a = local.Get(i as int32);
+        let b = remote.Get(i as int32);
+        if (a.Tick != b.Tick || a.InputHash != b.InputHash || a.FrameHash != b.FrameHash) {
+            return SyncReportNew(false, i, i);
+        }
+        i += 1;
+    }
+    return SyncReportNew(true, n, -1);
+}
+
+pub fn DualInstanceCheck(local: List<NetFrame>, remote: List<NetFrame>) -> SyncReport {
+    return NetSyncCheck(local, remote);
+}
+
+pub class NetSyncConfig { TransportId: int64; Frames: List<NetFrame>; }
+pub fn NetSyncNew(transportId: int64) -> NetSyncConfig {
+    let frames: List<NetFrame> = List.New();
+    return new NetSyncConfig { TransportId: transportId, Frames: frames };
+}
+
+// if-chain transport dispatch. Loopback is [implemented]; local dual-instance
+// and socket are [planned] and fail explicitly (no silent fallback).
+pub fn TransportSend(cfg: NetSyncConfig, frame: NetFrame) -> OpResult {
+    if (cfg.TransportId == TR_LOOPBACK) {
+        cfg.Frames.Push(new NetFrame { Tick: frame.Tick, InputHash: frame.InputHash,
+            FrameHash: frame.FrameHash });
+        NetFrameSort(cfg.Frames);
+        return OpOk();
+    }
+    if (cfg.TransportId == TR_LOCAL_DUAL) {
+        return OpFail("physics: transport local_dual not available in this build: [planned]");
+    }
+    if (cfg.TransportId == TR_SOCKET) {
+        return OpFail("physics: transport socket not available in this build: [planned]");
+    }
+    return OpFail("physics: transport id not available in this build");
 }

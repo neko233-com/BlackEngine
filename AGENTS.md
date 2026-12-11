@@ -2,6 +2,12 @@
 
 纯 Wang 游戏引擎。core + editor 双模块。本文件只写会改变行为的事实。
 
+## Shell 规范（2026-12-11）
+
+- 所有命令、脚本、文档一律使用 **pwsh（PowerShell 7）**，不使用 Windows PowerShell 5.1 的 `powershell.exe`。
+- 本机已实测 `pwsh 7.7.1`；缺失时安装：`winget install --id Microsoft.PowerShell --source winget`。
+- 调用脚本统一用 `pwsh -NoProfile -File ./path/script.ps1`；内联命令用 `pwsh -NoProfile -Command "..."`。
+
 ## 命令（全部本地 PowerShell，无 CI、无 GitHub Actions）
 
 ```powershell
