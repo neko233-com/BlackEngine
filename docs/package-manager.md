@@ -1,6 +1,6 @@
 # PackageManager（引擎资源 / 插件）
 
-管理**运行期资源与编辑器扩展**的依赖。纯 Wang 实现；`git clone --depth 1 --branch <tag>` 经 `os.exec`（`sys.exec`）在**隐藏控制台窗口**派生（Windows `CREATE_NO_WINDOW`），clone 后 `git rev-parse HEAD` 取 commit 回写锁文件。Wang 模块同时维护清单、锁文件、同名冲突判定与路径 / clone 规格。
+管理**运行期资源与编辑器扩展**的依赖。纯 Wang 实现；`git clone --depth 1 --branch <tag>` 经 `os.exec`（`Sys.Exec`）在**隐藏控制台窗口**派生（Windows `CREATE_NO_WINDOW`），clone 后 `git rev-parse HEAD` 取 commit 回写锁文件。Wang 模块同时维护清单、锁文件、同名冲突判定与路径 / clone 规格。
 
 ## 两套依赖系统（硬口径，不允许并存）
 
@@ -110,8 +110,8 @@ name `shared-lib` is declared both as a wang.toml language dependency and an eng
 
 ## 边界（`[planned]` / 未完成）
 
-- **进程派生宿主**：`sys.exec` 目前只在解释器宿主实现；AOT native 与 wasm 宿主调用会显式报未实现（`AOT does not support builtin sys.exec yet`）。native 打包随附插件链路尚未接。
-- **native 锁文件删除**：AOT 侧 `json.remove` 只删顶层键，尚未递归处理 `"packages.<name>"` 这类点分嵌套路径；解释器下删除语义完整，native 套件对应用例暂记失败。
+- **进程派生宿主**：`Sys.Exec` 目前只在解释器宿主实现；AOT native 与 wasm 宿主调用会显式报未实现（`AOT does not support builtin Sys.Exec yet`）。native 打包随附插件链路尚未接。
+- **native 锁文件删除**：AOT 侧 `Json.Remove` 只删顶层键，尚未递归处理 `"packages.<name>"` 这类点分嵌套路径；解释器下删除语义完整，native 套件对应用例暂记失败。
 - 缓存到 `Assets/Plugins/<name>` 的实际拷贝（安装落盘）未做；当前清单记录安装路径，缓存工作树即来源。
 - 依赖解析（版本范围、依赖的依赖、冲突版本求解）未做。
 - 包签名 / 校验未做。

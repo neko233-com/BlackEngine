@@ -73,7 +73,7 @@ call editor.stats -> {"id":1,"jsonrpc":"2.0","result":{"entities":4,"gizmo":"tra
 stats -> tools=5 calls=0 rejected=0
 ```
 
-输出是单行 `json.stringify`（键排序），因此可逐字节断言。
+输出是单行 `Json.Stringify`（键排序），因此可逐字节断言。
 
 ## 6. Skills
 

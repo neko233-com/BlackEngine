@@ -22,11 +22,11 @@
 | 规则 | 依据 | 对本库的含义 |
 |---|---|---|
 | 库绑定块 `extern "kernel32.dll" { fn ...; }`，库名是源码字面量 | `ffi.md` §1 | 真绑定文件里 DLL 名必须写字面量 `"steam_api64.dll"` |
-| `ptr.to_cstr` 在 native AOT **只接受字面量** | `ffi.md` §4.1 | 函数名也只能写字面量，不拼字符串 |
+| `Ptr.ToCstr` 在 native AOT **只接受字面量** | `ffi.md` §4.1 | 函数名也只能写字面量，不拼字符串 |
 | native AOT 走 `wang_ffi_resolve`（Windows `LoadLibraryA`/`GetProcAddress`） | `ffi.md` §3 / §8 | 未绑定 extern 在 native 构建期显式报错，不静默返回 0 |
-| `lib.open/sym/close` 仅解释器分派，native AOT 尚未接线 | `ffi.md` §8 | 真能力探测在 native 下不能直接依赖 `lib.open` |
+| `Lib.Open/sym/close` 仅解释器分派，native AOT 尚未接线 | `ffi.md` §8 | 真能力探测在 native 下不能直接依赖 `Lib.Open` |
 | 标量参数总数 ≤ 14、浮点 ≤ 8；混参允许 | `ffi.md` §4 / §6 | Steamworks 平面导出参数少，上限不构成障碍 |
-| 结构体/枚举按值传参返回不支持；出参用 `ptr`；回调不支持 | `ffi.md` §6 | `bool *pbAchieved` / `int32 *pnStat` 一律用 `ptr.alloc` 出参 |
+| 结构体/枚举按值传参返回不支持；出参用 `ptr`；回调不支持 | `ffi.md` §6 | `bool *pbAchieved` / `int32 *pnStat` 一律用 `Ptr.Alloc` 出参 |
 | 缺库/缺符号显式报错（退出码 1），禁止静默降级 | `ffi.md` §5 | 离线模型所有远端调用返回 `blocked_error`，不返回假成功 |
 | Windows x64 解释器 + native 双侧实跑；Linux/macOS/ARM64 未实跑 | `ffi.md` 顶部/§8 | 真接入只在 Windows x64 有可复现路径；其他平台未验证 |
 
@@ -59,7 +59,7 @@
 - 排行榜按分数降序**稳定排序**（同分保持提交顺序），并列使用竞赛排名：`100,100,50 → 1,1,3`
   （样例实测 `alice(250)=1, bob(100)=2, carol(100)=2, dave(50)=4`，顺序 `alice,bob,carol,dave`）。
 - 序列化为 `|` 分隔的稳定文本；Map 键排序后输出，浮点按 6 位小数定点输出，避免后端
-  `to_string(float64)` 差异。id / name / key / value 不得含 `|` 或换行（离线模型约束）。
+  `ToString(float64)` 差异。id / name / key / value 不得含 `|` 或换行（离线模型约束）。
 - `SteamScenario()` 两次调用返回逐字节相同文本；`SteamSerialize(SteamDeserialize(text)) == text`。
 
 能力探测返回值（固定，反映本机事实）：
@@ -110,12 +110,12 @@ dll_found=0 sdk_path="" ffi_ready=0 status=blocked   // SteamCapabilityText 文�
    ```
 
    入口名/签名**必须对照已安装 SDK 的 `steam_api.h` / `isteamuserstats.h` / `isteamfriends.h`
-   复核**；本文件只是候选清单，未验证。`ptr` 出参用 `ptr.alloc` 分配并配对 `ptr.free`；
-   string 入参用字面量 `ptr.to_cstr`（native AOT 限制）。所有名字保持源码字面量。
+   复核**；本文件只是候选清单，未验证。`ptr` 出参用 `Ptr.Alloc` 分配并配对 `Ptr.Free`；
+   string 入参用字面量 `Ptr.ToCstr`（native AOT 限制）。所有名字保持源码字面量。
 4. **能力探测接真** `[planned]`：把 `SteamCapabilityProbe()` 换成真实探测
-   （`ptr.resolve("steam_api64.dll", "SteamAPI_Init")` 或宿主侧 DLL 存在性检查），
+   （`Ptr.Resolve("steam_api64.dll", "SteamAPI_Init")` 或宿主侧 DLL 存在性检查），
    成功才把 `ffi_ready` 置 true；失败保持 `status="blocked"`，不得假 true。
-   native 路径注意 `lib.open` 尚未接线（`ffi.md` §8）。
+   native 路径注意 `Lib.Open` 尚未接线（`ffi.md` §8）。
 5. **替换 facade 的远端调用** `[planned]`：`SteamRequestUserStats` / `SteamStoreUserStats` /
    `SteamFindLeaderboard` / `SteamUploadLeaderboardScore` / `SteamRequestLeaderboardEntries` /
    `OverlayOpenUrl` 从 `blocked_error` 改为走绑定层；离线模型保留为无 DLL 时的可测 fallback。

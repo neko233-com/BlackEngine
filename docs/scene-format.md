@@ -41,10 +41,10 @@ entities: []
 
 ### 为什么不直接用 builtin yaml
 
-Wang 的 `yaml.parse` 在解释器里是完整 serde_yaml，但 AOT 运行时只有一个“扁平一层对象”的最小解析器：
+Wang 的 `Yaml.Parse` 在解释器里是完整 serde_yaml，但 AOT 运行时只有一个“扁平一层对象”的最小解析器：
 同一份嵌套 YAML 在 native 下会崩溃（实测 `0xc0000005`）。所以本模块写侧、读侧都是纯 Wang：
 写侧固定 schema 直接拼文本；读侧只接受写侧产出的子集（缩进无关、按 section + key 分派）。
-不依赖 `yaml.stringify`（AOT 未暴露）。
+不依赖 `Yaml.Stringify`（AOT 未暴露）。
 
 ### 保证
 

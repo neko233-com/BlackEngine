@@ -34,5 +34,5 @@ Unity 常见模型格式中，OBJ 是纯文本、最容易无依赖实现的；F
 ## 3. 未做
 
 - 骨骼/蒙皮、材质（MTL）、多材质子网格：planned。
-- glTF 2.0 已落地基础网格导入：`scene/gltf_loader.wang`，内置 json 解析 JSON，BIN chunk 以 hex 传入；accessor 支持 FLOAT / UNSIGNED_SHORT / UNSIGNED_INT / UNSIGNED_BYTE 与 SCALAR / VEC2 / VEC3 / VEC4，bufferView 支持紧凑与 `byteStride`；读取第一个 mesh 的第一个 primitive 的 POSITION / NORMAL / TEXCOORD_0 / indices。f32 用算术解码（符号/指数/尾数 + `math.pow`）。材质、多个 primitive、稀疏 accessor、Draco 仍 planned。
+- glTF 2.0 已落地基础网格导入：`scene/gltf_loader.wang`，内置 json 解析 JSON，BIN chunk 以 hex 传入；accessor 支持 FLOAT / UNSIGNED_SHORT / UNSIGNED_INT / UNSIGNED_BYTE 与 SCALAR / VEC2 / VEC3 / VEC4，bufferView 支持紧凑与 `byteStride`；读取第一个 mesh 的第一个 primitive 的 POSITION / NORMAL / TEXCOORD_0 / indices。f32 用算术解码（符号/指数/尾数 + `Math.Pow`）。材质、多个 primitive、稀疏 accessor、Draco 仍 planned。
 - FBX：二进制私有格式，暂不计划在本机无 SDK 情况下实现。

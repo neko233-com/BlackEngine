@@ -1,0 +1,227 @@
+// BlackEngine — deterministic procedural skybox (software, pure Wang).
+//
+// Gradient sky + integer value-noise clouds + a fixed sun disc. All math is
+// int64 fixed point (Q8); no wall clock, no random source, no host FFI.
+// Cubemap sampling stays [blocked] until a real cubemap resource path exists.
+// Signatures are documented in docs/nature.md (integrator: mirror into
+// docs/interface-lock.md when merging this lane).
+
+import "../core/image.wang" as image;
+
+@version("1")
+
+pub class Skybox {
+    w: int64;
+    h: int64;
+    top: int64;          // packed RGB
+    horizon: int64;      // packed RGB
+    bottom: int64;       // packed RGB
+    sun_x: int64;        // Q8 direction
+    sun_y: int64;        // Q8 direction
+    sun_z: int64;        // Q8 direction (negative = in front of camera)
+    sun_color: int64;    // packed RGB
+    cloud_seed: int64;
+    mode: string;        // "gradient" | "cubemap"
+    ok: bool;
+    error: string;
+}
+
+fn pmod(v: int64, m: int64) -> int64 {
+    let r = v % m;
+    if r < 0 {
+        return r + m;
+    }
+    return r;
+}
+
+fn clampi(v: int64, lo: int64, hi: int64) -> int64 {
+    if v < lo {
+        return lo;
+    }
+    if v > hi {
+        return hi;
+    }
+    return v;
+}
+
+fn red(c: int64) -> int64 { return (c / 65536) % 256; }
+fn green(c: int64) -> int64 { return (c / 256) % 256; }
+fn blue(c: int64) -> int64 { return c % 256; }
+
+fn mixc(a: int64, b: int64, t: int64) -> int64 {
+    let k = clampi(t, 0, 256);
+    let inv = 256 - k;
+    let r = (red(a) * inv + red(b) * k) / 256;
+    let g = (green(a) * inv + green(b) * k) / 256;
+    let b2 = (blue(a) * inv + blue(b) * k) / 256;
+    return image.pack_rgb(r, g, b2);
+}
+
+fn hash2(x: int64, y: int64, seed: int64) -> int64 {
+    let ax = pmod(x, 1000003);
+    let ay = pmod(y, 1000003);
+    let sd = pmod(seed, 1000003);
+    let h1 = (ax * 374761393 + ay * 668265263 + sd * 1442695041) % 2147483647;
+    let h2 = (h1 * 1103515245 + 12345) % 2147483647;
+    return h2 % 256;
+}
+
+fn smooth(t: int64) -> int64 {
+    let k = clampi(t, 0, 256);
+    return (3 * k * k * 256 - 2 * k * k * k) / 65536;
+}
+
+// qx/qy: cell coordinates in Q8 (256 = one cell). Result 0..255.
+fn noise2(qx: int64, qy: int64, seed: int64) -> int64 {
+    let x0 = qx / 256;
+    let y0 = qy / 256;
+    let fx = pmod(qx, 256);
+    let fy = pmod(qy, 256);
+    let a = hash2(x0, y0, seed);
+    let b = hash2(x0 + 1, y0, seed);
+    let c = hash2(x0, y0 + 1, seed);
+    let d = hash2(x0 + 1, y0 + 1, seed);
+    let sx = smooth(fx);
+    let sy = smooth(fy);
+    let top = (a * (256 - sx) + b * sx) / 256;
+    let bot = (c * (256 - sx) + d * sx) / 256;
+    return (top * (256 - sy) + bot * sy) / 256;
+}
+
+// Default state is a deterministic blue-orange daylight gradient.
+pub fn SkyboxNew(w: int64, h: int64, top: int64, horizon: int64, bottom: int64) -> Skybox {
+    var ok = true;
+    var err = "";
+    if w <= 0 || h <= 0 {
+        ok = false;
+        err = "skybox: image size must be positive";
+    }
+    return new Skybox {
+        w: w, h: h, top: top, horizon: horizon, bottom: bottom,
+        sun_x: 64, sun_y: 92, sun_z: -180, sun_color: image.pack_rgb(255, 236, 180),
+        cloud_seed: 20261211, mode: "gradient", ok: ok, error: err,
+    };
+}
+
+// Direction components are Q8 (256 = 1.0). Zero vector is refused explicitly.
+pub fn SkyboxSetSun(s: Skybox, x: int64, y: int64, z: int64, color: int64) -> bool {
+    if x == 0 && y == 0 && z == 0 {
+        s.error = "skybox: sun direction must be non-zero";
+        return false;
+    }
+    s.sun_x = x;
+    s.sun_y = y;
+    s.sun_z = z;
+    s.sun_color = color;
+    return true;
+}
+
+pub fn SkyboxSetMode(s: Skybox, mode: string) -> bool {
+    if mode == "gradient" {
+        s.mode = mode;
+        s.error = "";
+        return true;
+    }
+    if mode == "cubemap" {
+        s.mode = mode;
+        s.error = "skybox: cubemap sampling [blocked]: no cubemap resource loader in this lane";
+        return false;
+    }
+    s.error = "skybox: unknown mode (expected gradient|cubemap)";
+    return false;
+}
+
+// Render into a caller-owned framebuffer. Returns pixels written (0 on refusal).
+// The time argument is Q8 seconds; it only shifts cloud cells, never reads a clock.
+pub fn SkyboxRenderTime(s: Skybox, img: image.Image, time: int64) -> int64 {
+    if !s.ok {
+        return 0;
+    }
+    if img.w <= 0 || img.h <= 0 {
+        s.error = "skybox: target image must be positive sized";
+        return 0;
+    }
+    if s.mode != "gradient" {
+        s.error = "skybox: renderer only supports gradient mode";
+        return 0;
+    }
+    var horizon_y = img.h * 55 / 100;
+    if horizon_y < 1 {
+        horizon_y = 1;
+    }
+    let sun_on = s.sun_z < -32;
+    let shift = pmod(time * 8, 4096);
+    var y: int64 = 0;
+    while y < img.h {
+        var base: int64 = 0;
+        if y < horizon_y {
+            base = mixc(s.top, s.horizon, y * 256 / horizon_y);
+        } else {
+            var den = img.h - horizon_y;
+            if den < 1 {
+                den = 1;
+            }
+            base = mixc(s.horizon, s.bottom, (y - horizon_y) * 256 / den);
+        }
+        var x: int64 = 0;
+        while x < img.w {
+            var r = red(base);
+            var g = green(base);
+            var b = blue(base);
+            if y < horizon_y {
+                let qx = x * 1536 / img.w + shift;
+                let qy = y * 768 / horizon_y + pmod(shift / 2, 4096);
+                let n = noise2(qx, qy, s.cloud_seed);
+                if n > 140 {
+                    let a = (n - 140) * 255 / 116;
+                    let inv = 255 - a;
+                    r = (r * inv + 244 * a) / 255;
+                    g = (g * inv + 246 * a) / 255;
+                    b = (b * inv + 252 * a) / 255;
+                }
+            }
+            if sun_on {
+                let den = -s.sun_z;
+                let ssx = 128 + s.sun_x * 128 / den;
+                let ssy = 128 - s.sun_y * 128 / den;
+                let ux = x * 256 / img.w;
+                let uy = y * 256 / img.h;
+                let dx = ux - ssx;
+                let dy = uy - ssy;
+                let d2 = dx * dx + dy * dy;
+                let halo2 = 80 * 80;
+                if d2 < halo2 {
+                    let a = (halo2 - d2) * 70 / halo2;
+                    let inv = 255 - a;
+                    r = (r * inv + red(s.sun_color) * a) / 255;
+                    g = (g * inv + green(s.sun_color) * a) / 255;
+                    b = (b * inv + blue(s.sun_color) * a) / 255;
+                }
+                let disc2 = 30 * 30;
+                if d2 < disc2 {
+                    let a = (disc2 - d2) * 255 / disc2;
+                    let inv = 255 - a;
+                    r = (r * inv + red(s.sun_color) * a) / 255;
+                    g = (g * inv + green(s.sun_color) * a) / 255;
+                    b = (b * inv + blue(s.sun_color) * a) / 255;
+                }
+            }
+            image.plot(img, x, y, r, g, b);
+            x += 1;
+        }
+        y += 1;
+    }
+    return img.w * img.h;
+}
+
+// Convenience: time = 0 (static sky). Prefer SkyboxRenderTime for animation.
+pub fn SkyboxRender(s: Skybox, img: image.Image) -> int64 {
+    return SkyboxRenderTime(s, img, 0);
+}
+
+// Allocates a fresh frame; the two-arg render above reuses an existing one.
+pub fn SkyboxImage(s: Skybox) -> image.Image {
+    let img = image.image_new(s.w, s.h);
+    SkyboxRender(s, img);
+    return img;
+}

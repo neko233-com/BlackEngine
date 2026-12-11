@@ -44,7 +44,7 @@ GPU 与软件用同一组 `(nx,ny,lz)` 做逐点对照。
   GPU bias `0.009`（[0,1]）与软件 bias `0.018`（[-1,1]）等价。
 
 失败显式：`ok=false` + `error` 写明阶段，不静默降级；loader 缺失时 error 为
-`vk.vulkan_loader_missing()` 原文。所有 `ptr.resolve` 的 DLL 名和导出名均为字面量
+`vk.vulkan_loader_missing()` 原文。所有 `Ptr.Resolve` 的 DLL 名和导出名均为字面量
 （native AOT 要求）。
 
 ## 2. 命令
@@ -96,7 +96,7 @@ gpu_shadow: 64x64 submit=0 wait=0 covered=1697 lit=1169 shadow=465 edge=63 pcf_l
 | 主 pass 同几何 + 光空间坐标 2×2 PCF + RGBA8 回读 | [implemented] | `lit=1169 shadow=465 edge=63 pcf_levels=4`，片元 SPIR-V 四点采样 |
 | 与软件 `shadow_sample` 逐点对照 | [implemented] | `max_diff_byte=0 avg_diff=0.0 mismatch=0` |
 | 双跑确定性 | [implemented] | `gpu_shadow_double_run_hash`，`frame_hash` 相等且非 0 |
-| FFI 名全部字面量 | [implemented] | 实现内全部 `ptr.resolve("vulkan-1.dll", "vkXxx")` |
+| FFI 名全部字面量 | [implemented] | 实现内全部 `Ptr.Resolve("vulkan-1.dll", "vkXxx")` |
 | Vulkan 测试保护 | [implemented] | 4 个 GPU 用例中 3 个以 `if !vk.linked() { return; }` 开头 |
 | 解释器 + native 双套件 | [implemented] | 4/4 与 4/4 |
 | validation layer | [implemented] | `VK_LAYER_KHRONOS_validation` 下 `vkCreateShaderModule` 无 spirv-val 错误，无 VUID 报错 |

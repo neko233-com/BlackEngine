@@ -1,0 +1,294 @@
+// BlackEngine — nature lane acceptance: skybox + terrain + wind.
+// Small frames by design: interpreter is ~900x slower than native AOT.
+// PNGs are the only artifacts written (build/shots/nature-*.png).
+
+import "../src/render/skybox.wang" as sky;
+import "../src/render/terrain.wang" as terrain;
+import "../src/render/wind.wang" as wind;
+import "../src/core/image.wang" as image;
+import "../src/core/png.wang" as png;
+import fs;
+
+@version("1")
+
+fn nonblack(img: image.Image) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while i < img.w * img.h {
+        let p = i * 3;
+        let r = img.rgb.Get(p as int32);
+        let g = img.rgb.Get((p + 1) as int32);
+        let b = img.rgb.Get((p + 2) as int32);
+        if r > 0 || g > 0 || b > 0 {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+// AOT has no List.Join; balanced concatenation is O(n log n) and stays fast.
+fn hex_pair(v: int64) -> string {
+    let digits = "0123456789abcdef";
+    var x = v % 256;
+    if x < 0 {
+        x = x + 256;
+    }
+    return digits.Substr((x / 16) as int32, 1) + digits.Substr((x % 16) as int32, 1);
+}
+
+fn join_range(parts: List<string>, lo: int64, hi: int64) -> string {
+    if hi - lo == 1 {
+        return parts.Get(lo as int32);
+    }
+    let mid = (lo + hi) / 2;
+    return join_range(parts, lo, mid) + join_range(parts, mid, hi);
+}
+
+fn save_png_lane(img: image.Image, path: string) {
+    let bytes = png.encode(img.w, img.h, img.rgb);
+    var parts: List<string> = List.New();
+    var i: int64 = 0;
+    while i < bytes.Len() {
+        parts.Push(hex_pair(bytes.Get(i as int32)));
+        i += 1;
+    }
+    fs.write_bytes(path, join_range(parts, 0, parts.Len()));
+}
+
+fn assert_png(path: string) -> int64 {
+    let bytes = fs.read_bytes(path);
+    Assert(bytes.StartsWith("89504e47"));
+    return bytes.Len();
+}
+
+fn sky_colors() -> sky.Skybox {
+    return sky.SkyboxNew(48, 36,
+        image.pack_rgb(38, 92, 184),
+        image.pack_rgb(178, 204, 232),
+        image.pack_rgb(18, 32, 58));
+}
+
+@test
+fn skybox_gradient_is_nonblack_and_frame_hash_is_stable() {
+    let s = sky_colors();
+    AssertEq(s.ok, true);
+    AssertEq(s.mode, "gradient");
+    let img = image.image_new(48, 36);
+    let painted = sky.SkyboxRender(s, img);
+    AssertEq(painted, 48 * 36);
+    let h1 = image.frame_hash(img);
+    Assert(h1 != 0);
+    let nb = nonblack(img);
+    AssertEq(nb, 48 * 36);
+    let twin = sky.SkyboxImage(s);
+    AssertEq(image.frame_hash(twin), h1);
+    Assert(image.get_pixel(img, 0, 0) != 0);
+    Assert(image.get_pixel(img, 30, 35) != 0);
+    fs.mkdir_all("build/shots");
+    let path = "build/shots/nature-skybox.png";
+    save_png_lane(img, path);
+    let bytes = assert_png(path);
+    Io.Println("skybox: painted=" + ToString(painted) + " nonblack=" + ToString(nb)
+        + " hash=" + ToString(h1) + " png_bytes=" + ToString(bytes));
+}
+
+@test
+fn skybox_sun_and_time_are_deterministic_inputs() {
+    let s = sky_colors();
+    let a = image.image_new(40, 30);
+    sky.SkyboxRender(s, a);
+    let b = image.image_new(40, 30);
+    sky.SkyboxRenderTime(s, b, 256);
+    Assert(image.frame_hash(a) != image.frame_hash(b)); // cloud drift by explicit time
+
+    let east = sky_colors();
+    sky.SkyboxSetSun(east, 120, 0, -180, image.pack_rgb(255, 220, 150));
+    let west = sky_colors();
+    sky.SkyboxSetSun(west, -120, 0, -180, image.pack_rgb(255, 220, 150));
+    let ea = image.image_new(40, 30);
+    let wa = image.image_new(40, 30);
+    sky.SkyboxRender(east, ea);
+    sky.SkyboxRender(west, wa);
+    Assert(image.frame_hash(ea) != image.frame_hash(wa));
+    let zero = sky_colors();
+    AssertEq(sky.SkyboxSetSun(zero, 0, 0, 0, 0), false);
+    Assert(zero.error.Contains("non-zero"));
+    let bad = sky.SkyboxNew(0, 0, 0, 0, 0);
+    AssertEq(bad.ok, false);
+    let blank = image.image_new(4, 4);
+    AssertEq(sky.SkyboxRender(bad, blank), 0);
+}
+
+@test
+fn skybox_cubemap_is_explicitly_blocked_not_silent_fallback() {
+    let s = sky_colors();
+    AssertEq(sky.SkyboxSetMode(s, "cubemap"), false);
+    Assert(s.error.Contains("[blocked]"));
+    let img = image.image_new(16, 12);
+    AssertEq(sky.SkyboxRender(s, img), 0);
+    AssertEq(sky.SkyboxSetMode(s, "nope"), false);
+    AssertEq(sky.SkyboxSetMode(s, "gradient"), true);
+    AssertEq(sky.SkyboxRender(s, img), 16 * 12);
+}
+
+@test
+fn terrain_bilinear_height_normal_and_bounds_are_exact() {
+    let t = terrain.TerrainNew(9, 7, 12345, 512, 1);
+    AssertEq(t.ok, true);
+    AssertEq(t.heights.Len(), 9 * 7);
+    let gx: int64 = 3;
+    let gz: int64 = 2;
+    let s = terrain.TerrainHeight(t, gx * 256, gz * 256);
+    AssertEq(s.ok, true);
+    AssertEq(s.height, t.heights.Get((gz * t.w + gx) as int32));
+    Assert(s.shade >= 40 && s.shade <= 255);
+    AssertEq(s.ny, 256);
+
+    let a = t.heights.Get((gz * t.w + gx) as int32);
+    let b = t.heights.Get((gz * t.w + gx + 1) as int32);
+    let c = t.heights.Get(((gz + 1) * t.w + gx) as int32);
+    let d = t.heights.Get(((gz + 1) * t.w + gx + 1) as int32);
+    let mid = terrain.TerrainHeightAt(t, gx * 256 + 128, gz * 256 + 128);
+    AssertEq(mid.ok, true);
+    let exp_top = (a + b) / 2;
+    let exp_bot = (c + d) / 2;
+    AssertEq(mid.height, (exp_top + exp_bot) / 2);
+
+    let quarter = terrain.TerrainHeight(t, gx * 256 + 64, gz * 256 + 64);
+    let qt = (a * 192 + b * 64) / 256;
+    let qb = (c * 192 + d * 64) / 256;
+    AssertEq(quarter.height, (qt * 192 + qb * 64) / 256);
+
+    let neg = terrain.TerrainHeight(t, -256, 0);
+    AssertEq(neg.ok, false);
+    Assert(neg.error.Contains("out of bounds"));
+    let hi = terrain.TerrainHeight(t, 9 * 256, 0);
+    AssertEq(hi.ok, false);
+    let edge = terrain.TerrainHeight(t, 8 * 256, 6 * 256);
+    AssertEq(edge.ok, false); // last valid cell starts at (7,5)
+    let last = terrain.TerrainHeight(t, 7 * 256, 5 * 256);
+    AssertEq(last.ok, true);
+
+    let bad = terrain.TerrainNew(1, 5, 1, 256, 1);
+    AssertEq(bad.ok, false);
+    let bad_lod = terrain.TerrainNew(5, 5, 1, 256, 9);
+    AssertEq(bad_lod.ok, false);
+    AssertEq(terrain.TerrainSetLod(t, 2), true);
+    AssertEq(terrain.TerrainSetLod(t, 0), false);
+}
+
+@test
+fn terrain_render_is_nonblack_and_double_run_hash_matches() {
+    let t = terrain.TerrainNew(17, 11, 777, 512, 1);
+    let img = image.image_new(48, 36);
+    let painted = terrain.TerrainRender(t, img, 0, 0, 48, 36);
+    AssertEq(painted, 48 * 36);
+    let nb = nonblack(img);
+    Assert(nb > 0);
+    let h = image.frame_hash(img);
+    Assert(h != 0);
+    let twin = image.image_new(48, 36);
+    terrain.TerrainRender(t, twin, 0, 0, 48, 36);
+    AssertEq(image.frame_hash(twin), h);
+    AssertEq(terrain.TerrainRender(t, img, 0, 0, 0, 8), 0);
+
+    fs.mkdir_all("build/shots");
+    let path = "build/shots/nature-terrain.png";
+    save_png_lane(img, path);
+    let bytes = assert_png(path);
+    Io.Println("terrain: cells=" + ToString(t.heights.Len()) + " painted=" + ToString(painted)
+        + " nonblack=" + ToString(nb) + " hash=" + ToString(h) + " png_bytes=" + ToString(bytes));
+}
+
+@test
+fn wind_sample_is_deterministic_time_varying_and_apply_is_pure() {
+    let w = wind.WindNew(4242, 200, 40, 256);
+    AssertEq(w.ok, true);
+    let a = wind.WindSample(w, 512, 768, 0);
+    let a2 = wind.WindSample(w, 512, 768, 0);
+    AssertEq(a.ok, true);
+    AssertEq(a.x, a2.x);
+    AssertEq(a.y, a2.y);
+    let later = wind.WindSample(w, 512, 768, 128);
+    Assert(a.x != later.x || a.y != later.y);
+    let other = wind.WindSample(wind.WindNew(777, 200, 40, 256), 512, 768, 0);
+    Assert(a.x != other.x || a.y != other.y);
+
+    var verts: List<float64> = List.New();
+    verts.Push(1.0);
+    verts.Push(2.0);
+    verts.Push(3.0);
+    verts.Push(4.0);
+    verts.Push(5.0);
+    verts.Push(6.0);
+    let before = verts.Get(0 as int32);
+    let r = wind.WindApply(verts, w, 256);
+    AssertEq(r.ok, true);
+    AssertEq(r.moved, 2);
+    AssertEq(r.vertices.Len(), 6);
+    AssertEq(verts.Get(0 as int32), before); // input untouched
+    AssertEq(r.vertices.Get(2 as int32), 3.0); // z preserved
+    AssertEq(r.vertices.Get(5 as int32), 6.0);
+    let r2 = wind.WindApply(verts, w, 256);
+    var i: int64 = 0;
+    while i < r.vertices.Len() {
+        AssertEq(r.vertices.Get(i as int32), r2.vertices.Get(i as int32));
+        i += 1;
+    }
+    var bad: List<float64> = List.New();
+    bad.Push(1.0);
+    bad.Push(2.0);
+    let rb = wind.WindApply(bad, w, 0);
+    AssertEq(rb.ok, false);
+    Assert(rb.error.Contains("multiple of 3"));
+    Io.Println("wind: t0=(" + ToString(a.x) + "," + ToString(a.y) + ") t128=("
+        + ToString(later.x) + "," + ToString(later.y) + ") moved=" + ToString(r.moved));
+}
+
+fn composed(time: int64) -> image.Image {
+    let img = image.image_new(96, 54);
+    let s = sky.SkyboxNew(96, 54,
+        image.pack_rgb(34, 86, 176),
+        image.pack_rgb(172, 200, 228),
+        image.pack_rgb(16, 30, 56));
+    sky.SkyboxRenderTime(s, img, time);
+    let t = terrain.TerrainNew(17, 9, 777, 512, 1);
+    terrain.TerrainRender(t, img, 0, 30, 96, 24);
+    let w = wind.WindNew(99, 220, 60, 180);
+    var i: int64 = 0;
+    while i < 32 {
+        let gx = i * 3 * 256;
+        let gy = 62 * 256;
+        let v = wind.WindSample(w, gx, gy, time);
+        let px = i * 3 + v.x / 256;
+        var k: int64 = 0;
+        while k < 3 {
+            image.plot(img, px, 51 - k, 58 + i % 24, 150, 72);
+            k += 1;
+        }
+        i += 1;
+    }
+    return img;
+}
+
+@test
+fn composed_nature_frame_has_valid_png_and_identical_double_run_hash() {
+    fs.mkdir_all("build/shots");
+    let a = composed(0);
+    let b = composed(0);
+    let ha = image.frame_hash(a);
+    let hb = image.frame_hash(b);
+    AssertEq(ha, hb);
+    Assert(ha != 0);
+    let nb = nonblack(a);
+    AssertEq(nb, 96 * 54);
+    let path = "build/shots/nature-frame.png";
+    save_png_lane(a, path);
+    let bytes = assert_png(path);
+    let animated = composed(256);
+    Assert(image.frame_hash(animated) != ha);
+    Io.Println("nature-frame: w=96 h=54 nonblack=" + ToString(nb)
+        + " hash=" + ToString(ha) + " animated_hash=" + ToString(image.frame_hash(animated))
+        + " png_bytes=" + ToString(bytes));
+}

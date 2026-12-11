@@ -90,7 +90,7 @@ frame640: 640x360 tris=62 drawn=46 pixels=140452 setup=5ms raster=39ms hash=-726
 | H `h_main.wang` + `h_lib.wang` | sibling 两本地文件 | 退出 0，`hello from lib` | 0.23 s |
 | F `f_fs.wang` | `import fs;` 未调用 fs 函数 | 退出 0（builtin 已注册，未触达桩） | 0.22 s |
 | K `k_main.wang` → `k_lib.wang` | 本地包装模块 `import fs`，未调用 | 退出 0，`lib` | 0.20 s |
-| G `g_call_fs.wang` | `import fs` 并调用 `fs.write_text` | 退出 1，`sys.fs_write_text is not available in the WebAssembly runtime`（运行期桩诊断，不挂起） | 0.22 s |
+| G `g_call_fs.wang` | `import fs` 并调用 `fs.write_text` | 退出 1，`Sys.FsWriteText is not available in the WebAssembly runtime`（运行期桩诊断，不挂起） | 0.22 s |
 | N `n_main.wang` | 导入未注册包 `nope` | build/checker 期退出 1，`package \`nope\` is not declared in wang.toml [dependencies]` | 0.10 s |
 | G3 `g_os.wang` | `import os;` 未调用 os 函数 | 退出 0（builtin 已注册，未触达桩） | 0.21 s |
 

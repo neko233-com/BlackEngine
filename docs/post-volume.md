@@ -39,7 +39,7 @@ $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 
 - `check`：模块 `ok: 4 module(s), 53 function(s), 6 struct(s)`；测试 `ok: 5 module(s), 66 function(s), 6 struct(s)`。
 - 解释器：`10 passed, 0 skipped, 0 failed, 10 total`。Native AOT：`native: 10 passed, 0 failed, 0 unsupported, 1 file(s)`。
-- 逐像素数字（测试 `io.println` 原文）：
+- 逐像素数字（测试 `Io.Println` 原文）：
   - `identity: nonblack=63 hash=-7955582032204045`（8×8 渐变有 1 个纯黑像素）
   - `brightness: out=3299970 src=2642040 hash=363723598798515`（40,80,120 +10 → 50,90,130）
   - `saturation: gray=7631988 full=13132840`

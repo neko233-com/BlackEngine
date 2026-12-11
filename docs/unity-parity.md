@@ -72,7 +72,7 @@
 | 微信小游戏 | `planned` | 依赖 wasm 构建 + adapter |
 | Switch | `not-planned` | 需 Nintendo NDA SDK，公开仓库拿不到头文件与工具链 |
 | 模块定义 `.asmdef` | `planned` | D2 承诺项；`prune_modules` 已可用（可达性 BFS + 符号证据） |
-| PackageManager | `partial` | 清单 / 锁 / 同名冲突 / 路径 / clone 规格在 Wang 层落地；`os.exec` 隐藏窗口真 clone（`--depth 1 --branch <tag>`）+ `rev-parse HEAD` 回写锁、缓存复用、幂等、失败清目录，本地临时仓端到端测试全绿（`tests/package_clone.test.wang` 2 用例）；禁 submodule；与 `wang.toml` 同名即报错。缺口：`sys.exec` 仅解释器宿主，AOT/wasm 未派生；native `json.remove` 点分嵌套删除未递归；缓存到 Plugins 落盘未做。见 `docs/package-manager.md` |
+| PackageManager | `partial` | 清单 / 锁 / 同名冲突 / 路径 / clone 规格在 Wang 层落地；`os.exec` 隐藏窗口真 clone（`--depth 1 --branch <tag>`）+ `rev-parse HEAD` 回写锁、缓存复用、幂等、失败清目录，本地临时仓端到端测试全绿（`tests/package_clone.test.wang` 2 用例）；禁 submodule；与 `wang.toml` 同名即报错。缺口：`Sys.Exec` 仅解释器宿主，AOT/wasm 未派生；native `Json.Remove` 点分嵌套删除未递归；缓存到 Plugins 落盘未做。见 `docs/package-manager.md` |
 | Build 面板 | `partial` | 面板与 CLI 共用 `build_plan()` / `build_run()`（`src/tools/build_plan.wang` + `src/editor/build_panel.wang`）；同参数两路径产物 SHA256 一致 `717d77c7865a331042c4cb28a3b29fd49b55cfb52b8a521bf291e6aba9c74f75`；web / wechat `planned` 不产产物，android / ios 后端 partial；真实 native 打包仍走既有 build-bin / build-cpp |
 | 设备模拟器 `be-simulator` | `planned` | 本轮承诺项，独立仓库，走 PackageManager 装 |
 | Agent 接口（MCP 工具面 / CLI / skills） | `partial` | MCP 形状 JSON-RPC 注册表 + 编辑器 5 工具 + `agent_cli` 适配器；8 测试（解释器 + native）；stdio/HTTP transport、resources/prompts/sampling `planned`。skills 走项目级 `.opencode/` |

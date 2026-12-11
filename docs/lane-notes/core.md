@@ -61,7 +61,7 @@ result: 37 passed, 0 skipped, 0 failed, 37 total
 - `v3_mul(a, b)` — 分量逐元素相乘。
 - `v3_dot(a, b)` — 点积。
 - `v3_cross(a, b)` — 右手叉积。
-- `v3_len(a)` — 欧氏长度（`math.sqrt`）。
+- `v3_len(a)` — 欧氏长度（`Math.Sqrt`）。
 - `v3_norm(a)` — 单位化；零向量返回零向量，不产生 NaN。
 - `v3_lerp(a, b, t)` — 线性插值。
 
@@ -130,7 +130,7 @@ result: 37 passed, 0 skipped, 0 failed, 37 total
 - **[planned] 网格扩展通道**：切线/副切线、骨骼权重与关节索引、形变目标（morph target）、LOD 与 16-bit 索引压缩，均未实现。
 - **[planned] 网格序列化**：Mesh 尚不支持存盘/读盘；JSON 装载由 editor 车道 `scene_io` 对接。
 - **[planned] 变换层级**：当前 `Transform` 为本地扁平变换，未实现父子层级与世界矩阵递推；世界矩阵组装留给 render 车道。
-- **[partial] 数学内置在各后端的可用性**：`math.sqrt/sin/cos/tan/atan2/pi` 在解释器可用；wang2cpp C++ 运行时已注册同名实现；Cranelift 原生 AOT 经运行时 extern 钩子（`wang_math_*`）接入，本车道未做 native 端到端渲染验证，native 实测结论以 render 车道为准。
+- **[partial] 数学内置在各后端的可用性**：`Math.Sqrt/sin/cos/tan/atan2/pi` 在解释器可用；wang2cpp C++ 运行时已注册同名实现；Cranelift 原生 AOT 经运行时 extern 钩子（`wang_math_*`）接入，本车道未做 native 端到端渲染验证，native 实测结论以 render 车道为准。
 - **[blocked] 宿主 FFI**：未使用任何 `extern` / DLL import；引擎数据层纯算术，符合仓库硬约束。
 
 ## 检查器修复记录（wang-core，非 BlackEngine Wang 文件）

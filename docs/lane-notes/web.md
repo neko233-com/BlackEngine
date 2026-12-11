@@ -5,7 +5,7 @@
 
 ## 交付文件
 
-- `src/web/demo_web.wang` — wasm 友好入口：与 `src/main.wang` 同场景（地面 + 红方块 + 蓝方块 + 黄棱锥 + 方向光阴影），不 `import fs` / `os`；`render_scene` 渲到内存 `image.Image`，`io.println` 打分辨率、三角数、绘制像素、raster 毫秒、`frame_hash`，并问 `platform.platform_status("webgpu")` 与 `platform_open("webgpu", …)`，证明 GPU 路径显式拒绝而非静默成功。
+- `src/web/demo_web.wang` — wasm 友好入口：与 `src/main.wang` 同场景（地面 + 红方块 + 蓝方块 + 黄棱锥 + 方向光阴影），不 `import fs` / `os`；`render_scene` 渲到内存 `image.Image`，`Io.Println` 打分辨率、三角数、绘制像素、raster 毫秒、`frame_hash`，并问 `platform.platform_status("webgpu")` 与 `platform_open("webgpu", …)`，证明 GPU 路径显式拒绝而非静默成功。
 - `src/web/web_smoke.mjs` — Node 冒烟，复用 wang 仓 `tests/wasm_harness.mjs` 协议：实例化内嵌 wasm 运行时、喂 bundle、转发 stdout/stderr、按退出码表达成败；附带 Windows 打包绝对路径名的归一化补丁（见下）。
 - `docs/web.md` — Web 目标状态、构建/跑法、真实输出、缺口与下一步。
 

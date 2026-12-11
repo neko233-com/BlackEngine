@@ -23,10 +23,10 @@
   `BridgeCapability` / `WebSocketUnsupportedReason`（结果类型 `WebSocketState`、
   `BridgeFrame`、`BridgePoll`）。
 
-**内置命名空间是精确小写 snake_case key**：`json.object()`、`list.new()`、`json.stringify()`
+**内置命名空间是精确小写 snake_case key**：`Json.Object()`、`List.New()`、`Json.Stringify()`
 等不能写成 `Json.Object()`；Wang 会把 `IO.Println` 之类的大小写改写报成 unknown variable。
-门面是 **Wang 侧包装**，不是重命名内置。真实 ws 内置 key 仍是 `ws.connect` / `ws.send` /
-`ws.recv` / `ws.close`，本模块**从不直接调用**它们。
+门面是 **Wang 侧包装**，不是重命名内置。真实 ws 内置 key 仍是 `WebsocketConnect` / `WebsocketSend` /
+`WebsocketRecv` / `WebsocketDisconnect`，本模块**从不直接调用**它们。
 
 ## 2. 设计边界
 
@@ -40,15 +40,15 @@
 - **能力标志显式传入**：`WebSocketNew(capability: bool)`。Wang 无 try/catch，无法“试着调用
   ws 内置再捕获错误”，所以不探测、不猜测。`BridgeCapability(false)` 返回明确错误串：
   ```
-  `ws.connect` is not available in the WebAssembly runtime (wasm32 build excludes net/ws); no real socket attempted
+  `WebsocketConnect` is not available in the WebAssembly runtime (wasm32 build excludes net/ws); no real socket attempted
   ```
   `WebSocketConnect` 在该标志下把状态置为 `unsupported`，绝不假装连上。
 - **协议**：NDJSON，帧信封 `{"v":1,"seq":<n>,"t":<kind>,"p":<text>}`，键序固定
   `v, seq, t, p`；存储行 `{"k":<key>,"v":<value>}` 按 key 排序输出。`web/bridge.mjs` 的
   `encodeFrame` / `encodeEntry` 用同一键序，`JSON.stringify` 保持插入顺序，两边字节一致。
-- **持久化文本由调用方搬运**：`LocalStorageToText` → 原生侧 `fs.write_string` / 浏览器侧
+- **持久化文本由调用方搬运**：`LocalStorageToText` → 原生侧 `Fs.WriteString` / 浏览器侧
   `localStorage.setItem`；反向用 `LocalStorageFromText`。本模块**不 import fs/os/net/ws**，
-  因此 wasm 安全。只接受 `LocalStorageToText` 产出的文本：深度畸形 JSON 在 `json.parse` 处是
+  因此 wasm 安全。只接受 `LocalStorageToText` 产出的文本：深度畸形 JSON 在 `Json.Parse` 处是
   fatal（Wang 无 try/catch），这是明确记录的边界。
 
 ## 3. 已验证（本机命令 + 数字）

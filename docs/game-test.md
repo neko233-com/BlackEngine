@@ -34,9 +34,9 @@ fn main() -> void {
     gt.suite_add(suite, "player_starts_alive");
     gt.suite_add(suite, "jump_apex");
     let result = gt.suite_run(suite, new MyDispatcher { });
-    io.println(gt.suite_summary(result));
+    Io.Println(gt.suite_summary(result));
     if !gt.suite_all_passed(result) {
-        io.println(gt.suite_failure_report(result));
+        Io.Println(gt.suite_failure_report(result));
     }
 }
 ```

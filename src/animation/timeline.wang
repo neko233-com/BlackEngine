@@ -1,0 +1,395 @@
+// BlackEngine — Timeline: deterministic fixed-point keyframe tracks.
+//
+// Leaf library: main.wang does not import it. Every time and value is an
+// int64 in 1/1000 units (ms for time), so two backends produce bit-identical
+// samples. A Track owns sorted keyframes; TimelineState owns the playhead,
+// loop flag and fixed-point speed. Sampling is a pure function of
+// (timeline, state): no clock, no randomness, no global mutable state.
+//
+// Multiple tracks are stacked with explicit integer weights (1/1000), and an
+// EventTrack stores integer event ids (no function pointers). Events crossed
+// by an advance are written into a preallocated scratch list on the state.
+
+@version("1")
+
+let FixedScale: int64 = 1000;
+
+// Round n/d to nearest, ties away from zero. Both backends truncate integer
+// division toward zero, so doing the sign split here keeps them identical.
+fn div_round(n: int64, d: int64) -> int64 {
+    if d <= 0 { return 0; }
+    if n >= 0 { return (n + d / 2) / d; }
+    return -((-n + d / 2) / d);
+}
+
+// Non-negative modulo without `%` (whose sign follows the numerator).
+fn mod_time(t: int64, dur: int64) -> int64 {
+    if dur <= 0 { return 0; }
+    let q = t / dur;
+    var r = t - q * dur;
+    if r < 0 { r += dur; }
+    return r;
+}
+
+fn abs_i64(v: int64) -> int64 {
+    if v < 0 { return -v; }
+    return v;
+}
+
+fn put_i64(list: List<int64>, i: int64, v: int64) {
+    if i < 0 { return; }
+    if i < list.Len() {
+        list.Set(i as int32, v);
+    } else {
+        list.Push(v);
+    }
+}
+
+pub fn FixedOne() -> int64 { return FixedScale; }
+pub fn ToFixed(x: float64) -> int64 {
+    var v = (x * (FixedScale as float64)) as int64;
+    return v;
+}
+pub fn FromFixed(v: int64) -> float64 { return v as float64 / (FixedScale as float64); }
+
+// ---------------------------------------------------------------------------
+// Tracks
+// ---------------------------------------------------------------------------
+
+pub class Keyframe {
+    time_ms: int64;
+    value: int64; // 1/1000 units
+}
+
+pub class Track {
+    ok: bool;
+    error: string;
+    name: string;
+    keys: List<Keyframe>; // strictly increasing time_ms
+    duration_ms: int64;
+    weight: int64; // 1/1000, clamped to [0, 1000]
+}
+
+fn track_fail(msg: string) -> Track {
+    return new Track {
+        ok: false, error: msg, name: "", keys: List.New(),
+        duration_ms: 0, weight: FixedScale,
+    };
+}
+
+// times and values are parallel lists of the same length. Times must be
+// non-negative and strictly increasing; at least one keyframe is required.
+pub fn TrackNew(name: string, times: List<int64>, values: List<int64>) -> Track {
+    let n = times.Len();
+    if n <= 0 { return track_fail("timeline: track needs at least one keyframe"); }
+    if values.Len() != n { return track_fail("timeline: keyframe time/value count mismatch"); }
+    var keys: List<Keyframe> = List.New();
+    var i: int64 = 0;
+    var last: int64 = -1;
+    while i < n {
+        let t = times.Get(i as int32);
+        let v = values.Get(i as int32);
+        if t < 0 { return track_fail("timeline: keyframe time must be >= 0"); }
+        if t <= last { return track_fail("timeline: keyframe times must be strictly increasing"); }
+        keys.Push(new Keyframe { time_ms: t, value: v });
+        last = t;
+        i += 1;
+    }
+    let first = keys.Get(0 as int32);
+    let li = i - 1;
+    let end = keys.Get(li as int32);
+    return new Track {
+        ok: true, error: "", name: name, keys: keys,
+        duration_ms: end.time_ms - first.time_ms,
+        weight: FixedScale,
+    };
+}
+
+// Weight is fixed-point 0..1000. Out-of-range values clamp instead of error.
+pub fn TrackSetWeight(track: Track, weight_fixed: int64) -> bool {
+    if !track.ok { return false; }
+    var w = weight_fixed;
+    if w < 0 { w = 0; }
+    if w > FixedScale { w = FixedScale; }
+    track.weight = w;
+    return true;
+}
+
+fn lerp_fixed(a: int64, b: int64, u: int64, span: int64) -> int64 {
+    if span <= 0 { return b; }
+    if u <= 0 { return a; }
+    if u >= span { return b; }
+    return a + div_round((b - a) * u, span);
+}
+
+// Linear interpolation, clamped outside the key range. Pure: no state read.
+pub fn TrackSample(track: Track, time_ms: int64) -> int64 {
+    if !track.ok || track.keys.Len() <= 0 { return 0; }
+    let keys = track.keys;
+    let first = keys.Get(0 as int32);
+    if time_ms <= first.time_ms { return first.value; }
+    let li = keys.Len() - 1;
+    let last = keys.Get(li as int32);
+    if time_ms >= last.time_ms { return last.value; }
+    var i: int64 = 0;
+    while i < li {
+        let k0 = keys.Get(i as int32);
+        let ni = i + 1;
+        let k1 = keys.Get(ni as int32);
+        if time_ms >= k0.time_ms && time_ms <= k1.time_ms {
+            let span = k1.time_ms - k0.time_ms;
+            return lerp_fixed(k0.value, k1.value, time_ms - k0.time_ms, span);
+        }
+        i += 1;
+    }
+    return last.value;
+}
+
+// ---------------------------------------------------------------------------
+// Event track: integer ids, step-sampled or collected on crossing.
+// ---------------------------------------------------------------------------
+
+pub class TimelineEvent {
+    time_ms: int64;
+    id: int64; // 0 means "no event"
+}
+
+pub class EventTrack {
+    ok: bool;
+    error: string;
+    keys: List<TimelineEvent>;
+}
+
+fn event_fail(msg: string) -> EventTrack {
+    return new EventTrack { ok: false, error: msg, keys: List.New() };
+}
+
+pub fn EventTrackNew(times: List<int64>, ids: List<int64>) -> EventTrack {
+    let n = times.Len();
+    if n <= 0 { return event_fail("timeline: event track needs at least one event"); }
+    if ids.Len() != n { return event_fail("timeline: event time/id count mismatch"); }
+    var keys: List<TimelineEvent> = List.New();
+    var i: int64 = 0;
+    var last: int64 = -1;
+    while i < n {
+        let t = times.Get(i as int32);
+        if t < 0 || t <= last {
+            return event_fail("timeline: event times must be non-negative and non-decreasing");
+        }
+        keys.Push(new TimelineEvent { time_ms: t, id: ids.Get(i as int32) });
+        last = t;
+        i += 1;
+    }
+    return new EventTrack { ok: true, error: "", keys: keys };
+}
+
+// Step sample: id of the last event at or before time_ms, 0 if none.
+pub fn EventSample(ev: EventTrack, time_ms: int64) -> int64 {
+    if !ev.ok { return 0; }
+    var found: int64 = 0;
+    var i: int64 = 0;
+    while i < ev.keys.Len() {
+        let k = ev.keys.Get(i as int32);
+        if k.time_ms > time_ms { return found; }
+        found = k.id;
+        i += 1;
+    }
+    return found;
+}
+
+// ---------------------------------------------------------------------------
+// Timeline state and container
+// ---------------------------------------------------------------------------
+
+pub class TimelineState {
+    ok: bool;
+    error: string;
+    time_ms: int64;
+    loop: bool;
+    speed: int64; // 1/1000 multiplier; 1000 = real time, negative = reverse
+    duration_ms: int64;
+    loops: int64; // completed wraps (either direction)
+    finished: bool; // non-looping playhead reached the end
+    events: List<int64>; // preallocated crossing-event scratch
+    event_count: int64;
+    events_dropped: int64;
+}
+
+pub fn TimelineStateNew(duration_ms: int64, loop: bool, speed_fixed: int64) -> TimelineState {
+    return TimelineStateWithEventCapacity(duration_ms, loop, speed_fixed, 32);
+}
+
+pub fn TimelineStateWithEventCapacity(duration_ms: int64, loop: bool, speed_fixed: int64, capacity: int64) -> TimelineState {
+    var events: List<int64> = List.New();
+    var cap = capacity;
+    if cap < 1 { cap = 1; }
+    var i: int64 = 0;
+    while i < cap {
+        events.Push(0);
+        i += 1;
+    }
+    return new TimelineState {
+        ok: duration_ms > 0,
+        error: "",
+        time_ms: 0,
+        loop: loop,
+        speed: speed_fixed,
+        duration_ms: duration_ms,
+        loops: 0,
+        finished: false,
+        events: events,
+        event_count: 0,
+        events_dropped: 0,
+    };
+}
+
+fn event_crossed(t: int64, prev: int64, now: int64, dur: int64, loop: bool, speed: int64, wraps: int64) -> bool {
+    if !loop {
+        if speed >= 0 { return t > prev && t <= now; }
+        return t >= now && t < prev;
+    }
+    if dur <= 0 { return false; }
+    if wraps <= 0 {
+        if speed >= 0 { return t > prev && t <= now; }
+        return t >= now && t < prev;
+    }
+    // More than one boundary crossed in a single step: coalesce to one fire.
+    if speed >= 0 { return t > prev || t <= now; }
+    return t < prev || t >= now;
+}
+
+// Advance the playhead by dt_ms (> 0). Returns the number of loop boundaries
+// crossed. When ev is valid, event ids crossed this step are written into
+// st.events; read them with TimelineEventAt.
+pub fn TimelineAdvanceWithEvents(st: TimelineState, ev: EventTrack, dt_ms: int64) -> int64 {
+    st.event_count = 0;
+    st.events_dropped = 0;
+    if !st.ok || dt_ms <= 0 { return 0; }
+    st.error = "";
+    let prev = st.time_ms;
+    let step = div_round(dt_ms * st.speed, FixedScale);
+    var wraps: int64 = 0;
+    if st.loop && st.duration_ms > 0 {
+        let total = prev + step;
+        let q = total / st.duration_ms;
+        wraps = abs_i64(q);
+        st.time_ms = mod_time(total, st.duration_ms);
+        st.loops += wraps;
+    } else {
+        var t = prev + step;
+        if t < 0 { t = 0; }
+        if t > st.duration_ms { t = st.duration_ms; }
+        if t >= st.duration_ms { st.finished = true; }
+        st.time_ms = t;
+    }
+    if !ev.ok { return wraps; }
+    var i: int64 = 0;
+    while i < ev.keys.Len() {
+        let k = ev.keys.Get(i as int32);
+        if event_crossed(k.time_ms, prev, st.time_ms, st.duration_ms, st.loop, st.speed, wraps) {
+            if st.event_count >= st.events.Len() {
+                st.events_dropped += 1;
+            } else {
+                put_i64(st.events, st.event_count, k.id);
+                st.event_count += 1;
+            }
+        }
+        i += 1;
+    }
+    return wraps;
+}
+
+pub fn TimelineAdvance(st: TimelineState, dt_ms: int64) -> int64 {
+    let none = event_fail("");
+    return TimelineAdvanceWithEvents(st, none, dt_ms);
+}
+
+pub fn TimelineRestart(st: TimelineState) {
+    st.time_ms = 0;
+    st.loops = 0;
+    st.finished = false;
+    st.event_count = 0;
+    st.events_dropped = 0;
+    st.error = "";
+}
+
+pub fn TimelineEventCount(st: TimelineState) -> int64 { return st.event_count; }
+pub fn TimelineEventsDropped(st: TimelineState) -> int64 { return st.events_dropped; }
+pub fn TimelineEventAt(st: TimelineState, i: int64) -> int64 {
+    if i < 0 || i >= st.event_count || i >= st.events.Len() { return -1; }
+    return st.events.Get(i as int32);
+}
+pub fn TimelineEventList(st: TimelineState) -> List<int64> { return st.events; }
+
+pub class Timeline {
+    ok: bool;
+    error: string;
+    duration_ms: int64;
+    tracks: List<Track>;
+    events: EventTrack;
+}
+
+pub fn TimelineNew(duration_ms: int64) -> Timeline {
+    if duration_ms <= 0 {
+        return new Timeline {
+            ok: false, error: "timeline: duration must be > 0", duration_ms: 0,
+            tracks: List.New(), events: event_fail(""),
+        };
+    }
+    return new Timeline {
+        ok: true, error: "", duration_ms: duration_ms, tracks: List.New(),
+        events: event_fail(""),
+    };
+}
+
+pub fn TimelineAdd(tl: Timeline, track: Track) -> bool {
+    if !tl.ok { return false; }
+    if !track.ok {
+        tl.error = "timeline: cannot add an invalid track";
+        return false;
+    }
+    tl.tracks.Push(track);
+    return true;
+}
+
+pub fn TimelineSetEvents(tl: Timeline, ev: EventTrack) -> bool {
+    if !tl.ok { return false; }
+    if !ev.ok {
+        tl.error = "timeline: cannot add an invalid event track";
+        return false;
+    }
+    tl.events = ev;
+    return true;
+}
+
+// Per-track values written into a caller-owned list (reused, never grown
+// once it has enough slots). Returns the number of tracks sampled.
+pub fn TimelineSample(tl: Timeline, st: TimelineState, out: List<int64>) -> int64 {
+    if !tl.ok || !st.ok { return 0; }
+    var i: int64 = 0;
+    while i < tl.tracks.Len() {
+        let tr = tl.tracks.Get(i as int32);
+        put_i64(out, i, TrackSample(tr, st.time_ms));
+        i += 1;
+    }
+    return tl.tracks.Len();
+}
+
+// Overlay (stack) all tracks with explicit weights: sum(value * weight/1000).
+pub fn TimelineSampleSum(tl: Timeline, st: TimelineState) -> int64 {
+    if !tl.ok || !st.ok { return 0; }
+    var sum: int64 = 0;
+    var i: int64 = 0;
+    while i < tl.tracks.Len() {
+        let tr = tl.tracks.Get(i as int32);
+        let v = TrackSample(tr, st.time_ms);
+        sum += div_round(v * tr.weight, FixedScale);
+        i += 1;
+    }
+    return sum;
+}
+
+pub fn TimelineSampleEvent(tl: Timeline, st: TimelineState) -> int64 {
+    if !tl.ok || !st.ok { return 0; }
+    return EventSample(tl.events, st.time_ms);
+}

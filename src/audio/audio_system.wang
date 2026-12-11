@@ -1,0 +1,632 @@
+// BlackEngine audio system — deterministic fixed-point PCM mixer built on mixer.wang.
+//
+// mixer.wang owns the voice pool (bus tree, slot allocation, play/stop state).
+// This module owns clips, per-source DSP parameters, the listener, byte output
+// and statistics. All mutable state lives in an AudioSystem instance: there are
+// no mutable globals. Module-level `let` bindings are immutable constants.
+//
+// Signal model (all integer / fixed point, no float in the DSP path):
+//   PCM sample : int64 holding an int16-range value [-32768, 32767] (Q15 audio).
+//   gain/volume/bus/pan : Q15, full scale = 32768 (PCM_ONE).
+//   pitch/playback position : Q16, 1.0 = 65536 (POS_ONE). Nearest-neighbour
+//                             resampling: sample index = position / POS_ONE.
+//   mix: acc += sample * pan_gain * gain / (PCM_ONE * PCM_ONE), then clamp to
+//        int16 and emit little-endian stereo bytes [L_lo,L_hi,R_lo,R_hi].
+// No wall clock, no random source, no device I/O, no codec. Same call sequence
+// on two systems yields bit-identical bytes and identical stats strings.
+
+import "mixer.wang" as mixer;
+
+@version("1")
+
+// ---- immutable constants ---------------------------------------------------
+let PCM_ONE: int64 = 32768;
+let PCM_NEG_ONE: int64 = -32768;
+let PCM_MIN: int64 = -32768;
+let PCM_MAX: int64 = 32767;
+let POS_ONE: int64 = 65536;
+let AUDIO_OK: int64 = 0;
+let AUDIO_ERR_BAD_CLIP: int64 = 1;
+let AUDIO_ERR_BAD_BUS: int64 = 2;
+let AUDIO_ERR_BAD_VOICE: int64 = 3;
+let AUDIO_ERR_FULL: int64 = 4;
+let AUDIO_ERR_DUP_CLIP: int64 = 5;
+let AUDIO_ERR_BAD_FRAMES: int64 = 6;
+
+// Error-code getters: module constants are not reachable through an import
+// alias in native AOT, so callers use these instead of the let bindings.
+pub fn AudioOkCode() -> int64 { return AUDIO_OK; }
+pub fn AudioErrBadClipCode() -> int64 { return AUDIO_ERR_BAD_CLIP; }
+pub fn AudioErrBadBusCode() -> int64 { return AUDIO_ERR_BAD_BUS; }
+pub fn AudioErrBadVoiceCode() -> int64 { return AUDIO_ERR_BAD_VOICE; }
+pub fn AudioErrFullCode() -> int64 { return AUDIO_ERR_FULL; }
+pub fn AudioErrDuplicateClipCode() -> int64 { return AUDIO_ERR_DUP_CLIP; }
+pub fn AudioErrBadFramesCode() -> int64 { return AUDIO_ERR_BAD_FRAMES; }
+
+pub fn AudioPcmOne() -> int64 { return PCM_ONE; }
+pub fn AudioPcmMin() -> int64 { return PCM_MIN; }
+pub fn AudioPcmMax() -> int64 { return PCM_MAX; }
+pub fn AudioPosOne() -> int64 { return POS_ONE; }
+
+// ---- data types ------------------------------------------------------------
+class Vec3i {
+    x: int64;
+    y: int64;
+    z: int64;
+}
+
+pub class AudioClip {
+    id: int64;
+    sample_rate: int64;
+    pcm: List<int64>; // owned copy, int16-range Q15 samples
+}
+
+pub class AudioSource {
+    id: int64;          // mixer voice id, reused by the mixer free stack
+    clip: int64;        // clip id
+    clip_index: int64;  // resolved index into AudioSystem.clips
+    looping: bool;
+    volume: int64;      // Q15 gain
+    pitch: int64;       // Q16 step
+    pan: int64;         // Q15, -PCM_ONE..PCM_ONE
+    position: int64;    // Q16 playback position
+    bus: int64;
+    spatial: bool;
+    x: int64;           // source world position (integer units)
+    y: int64;
+    z: int64;
+}
+
+pub class AudioListener {
+    x: int64;
+    y: int64;
+    z: int64;
+    fx: int64;          // forward unit vector, Q15
+    fy: int64;
+    fz: int64;
+    ux: int64;          // up unit vector, Q15
+    uy: int64;
+    uz: int64;
+}
+
+pub class AudioCap {
+    platform: string;
+    backend: string;
+    status: string;     // "[planned]" | "[blocked]"
+    detail: string;
+}
+
+pub class AudioSystem {
+    mixer: mixer.Mixer;
+    capacity: int64;
+    max_frames: int64;
+    clips: List<AudioClip>;
+    sources: List<AudioSource>;    // parallel to mixer voices, preallocated
+    bus_gain: List<int64>;         // Q15, one per mixer bus
+    listener: AudioListener;
+    out_bytes: List<int64>;        // preallocated interleaved stereo byte buffer
+    total_clips: int64;
+    total_played: int64;
+    total_stopped: int64;
+    mix_calls: int64;
+    samples_mixed: int64;
+    clamped_total: int64;
+    bytes_written: int64;
+    last_code: int64;
+    last_error: string;
+}
+
+fn sys_err(s: AudioSystem, code: int64, msg: string) {
+    s.last_code = code;
+    s.last_error = msg;
+}
+
+fn clamp16(v: int64) -> int64 {
+    if v < PCM_MIN { return PCM_MIN; }
+    if v > PCM_MAX { return PCM_MAX; }
+    return v;
+}
+
+fn clamp_pan(v: int64) -> int64 {
+    if v < PCM_NEG_ONE { return PCM_NEG_ONE; }
+    if v > PCM_ONE { return PCM_ONE; }
+    return v;
+}
+
+// Q15 * Q15 -> Q15. Gains are non-negative, truncation is deterministic.
+fn q15_mul(a: int64, b: int64) -> int64 {
+    return a * b / PCM_ONE;
+}
+
+// Integer square root by binary search; no float and no bit ops.
+fn isqrt(n: int64) -> int64 {
+    if n <= 0 { return 0; }
+    var lo: int64 = 0;
+    var hi: int64 = 1;
+    while hi * hi <= n {
+        hi = hi * 2;
+    }
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if mid * mid <= n {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+fn v3(x: int64, y: int64, z: int64) -> Vec3i {
+    return new Vec3i { x: x, y: y, z: z };
+}
+
+fn v3_norm(a: Vec3i) -> Vec3i {
+    let m2 = a.x * a.x + a.y * a.y + a.z * a.z;
+    let m = isqrt(m2);
+    if m == 0 { return v3(0, 0, 0); }
+    return v3(a.x * PCM_ONE / m, a.y * PCM_ONE / m, a.z * PCM_ONE / m);
+}
+
+// right = up x forward (right-handed: listener facing +Z, up +Y -> right +X).
+fn v3_cross(a: Vec3i, b: Vec3i) -> Vec3i {
+    return v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+}
+
+// Q15 dot of two Q15 unit vectors -> Q15.
+fn v3_dot(a: Vec3i, b: Vec3i) -> int64 {
+    return (a.x * b.x + a.y * b.y + a.z * b.z) / PCM_ONE;
+}
+
+fn find_clip(s: AudioSystem, id: int64) -> int64 {
+    var i: int64 = 0;
+    while i < s.clips.Len() {
+        if s.clips.Get(i as int32).id == id { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn source_in_range(s: AudioSystem, id: int64) -> bool {
+    return id >= 0 && id < s.capacity;
+}
+
+fn source_alive(s: AudioSystem, id: int64) -> bool {
+    if !source_in_range(s, id) { return false; }
+    return !mixer.voice_is_stopped(s.mixer, id);
+}
+
+fn spatial_pan(s: AudioSystem, src: AudioSource) -> int64 {
+    let f = v3_norm(v3(s.listener.fx, s.listener.fy, s.listener.fz));
+    let u = v3_norm(v3(s.listener.ux, s.listener.uy, s.listener.uz));
+    let r = v3_norm(v3_cross(u, f));
+    let d = v3_norm(v3(src.x - s.listener.x, src.y - s.listener.y, src.z - s.listener.z));
+    return clamp_pan(v3_dot(d, r));
+}
+
+fn effective_pan(s: AudioSystem, src: AudioSource) -> int64 {
+    var p = src.pan;
+    if src.spatial {
+        p = p + spatial_pan(s, src);
+    }
+    return clamp_pan(p);
+}
+
+fn push_i16(out: List<int64>, v: int64) {
+    var u = v;
+    if u < 0 { u = u + 65536; }
+    out.Push(u % 256);
+    out.Push(u / 256);
+}
+
+// ---- construction ----------------------------------------------------------
+pub fn AudioNew(capacity: int64, max_frames: int64) -> AudioSystem {
+    var cap = capacity;
+    if cap < 1 { cap = 1; }
+    var mf = max_frames;
+    if mf < 1 { mf = 1; }
+    let m = mixer.mixer_new(cap);
+
+    let sources: List<AudioSource> = List.New();
+    var i: int64 = 0;
+    while i < cap {
+        sources.Push(new AudioSource {
+            id: i, clip: -1, clip_index: -1, looping: false,
+            volume: PCM_ONE, pitch: POS_ONE, pan: 0, position: 0,
+            bus: 1, spatial: false, x: 0, y: 0, z: 0,
+        });
+        i += 1;
+    }
+
+    let bus_gain: List<int64> = List.New();
+    var b: int64 = 0;
+    while b < mixer.mixer_bus_count(m) {
+        bus_gain.Push(PCM_ONE);
+        b += 1;
+    }
+
+    let out: List<int64> = List.New();
+    var j: int64 = 0;
+    while j < mf * 4 {
+        out.Push(0);
+        j += 1;
+    }
+
+    return new AudioSystem {
+        mixer: m,
+        capacity: cap,
+        max_frames: mf,
+        clips: List.New(),
+        sources: sources,
+        bus_gain: bus_gain,
+        listener: new AudioListener {
+            x: 0, y: 0, z: 0,
+            fx: 0, fy: 0, fz: PCM_ONE,
+            ux: 0, uy: PCM_ONE, uz: 0,
+        },
+        out_bytes: out,
+        total_clips: 0,
+        total_played: 0,
+        total_stopped: 0,
+        mix_calls: 0,
+        samples_mixed: 0,
+        clamped_total: 0,
+        bytes_written: 0,
+        last_code: AUDIO_OK,
+        last_error: "",
+    };
+}
+
+// ---- clips -----------------------------------------------------------------
+pub fn AudioLoadClip(s: AudioSystem, id: int64, sample_rate: int64, pcm: List<int64>) -> int64 {
+    if id < 0 || sample_rate <= 0 {
+        sys_err(s, AUDIO_ERR_BAD_CLIP, "audio: invalid clip id or sample rate");
+        return -1;
+    }
+    if find_clip(s, id) >= 0 {
+        sys_err(s, AUDIO_ERR_DUP_CLIP, "audio: duplicate clip id");
+        return -1;
+    }
+    let data: List<int64> = List.New();
+    var i: int64 = 0;
+    while i < pcm.Len() {
+        data.Push(clamp16(pcm.Get(i as int32)));
+        i += 1;
+    }
+    if data.Len() == 0 {
+        sys_err(s, AUDIO_ERR_BAD_CLIP, "audio: empty PCM clip");
+        return -1;
+    }
+    s.clips.Push(new AudioClip { id: id, sample_rate: sample_rate, pcm: data });
+    s.total_clips += 1;
+    sys_err(s, AUDIO_OK, "");
+    return id;
+}
+
+// ---- sources ---------------------------------------------------------------
+pub fn AudioPlay(s: AudioSystem, clip_id: int64, bus: int64, looping: bool) -> int64 {
+    let ci = find_clip(s, clip_id);
+    if ci < 0 {
+        sys_err(s, AUDIO_ERR_BAD_CLIP, "audio: clip id out of range");
+        return -1;
+    }
+    if bus < 0 || bus >= mixer.mixer_bus_count(s.mixer) {
+        sys_err(s, AUDIO_ERR_BAD_BUS, "audio: bus id out of range");
+        return -1;
+    }
+    let id = mixer.mixer_play(s.mixer, bus, clip_id, looping);
+    if id < 0 {
+        sys_err(s, AUDIO_ERR_FULL, "audio: no free source slots");
+        return -1;
+    }
+    let src = s.sources.Get(id as int32);
+    src.id = id;
+    src.clip = clip_id;
+    src.clip_index = ci;
+    src.looping = looping;
+    src.volume = PCM_ONE;
+    src.pitch = POS_ONE;
+    src.pan = 0;
+    src.position = 0;
+    src.bus = bus;
+    src.spatial = false;
+    src.x = 0;
+    src.y = 0;
+    src.z = 0;
+    s.total_played += 1;
+    sys_err(s, AUDIO_OK, "");
+    return id;
+}
+
+pub fn AudioStop(s: AudioSystem, id: int64) -> bool {
+    if !source_alive(s, id) {
+        sys_err(s, AUDIO_ERR_BAD_VOICE, "audio: source id not active");
+        return false;
+    }
+    mixer.voice_stop(s.mixer, id);
+    s.total_stopped += 1;
+    sys_err(s, AUDIO_OK, "");
+    return true;
+}
+
+pub fn AudioSourceSetVolume(s: AudioSystem, id: int64, gain_q15: int64) -> bool {
+    if !source_alive(s, id) {
+        sys_err(s, AUDIO_ERR_BAD_VOICE, "audio: source id not active");
+        return false;
+    }
+    var g = gain_q15;
+    if g < 0 { g = 0; }
+    if g > PCM_ONE { g = PCM_ONE; }
+    s.sources.Get(id as int32).volume = g;
+    sys_err(s, AUDIO_OK, "");
+    return true;
+}
+
+pub fn AudioSourceSetPitch(s: AudioSystem, id: int64, step_q16: int64) -> bool {
+    if !source_alive(s, id) {
+        sys_err(s, AUDIO_ERR_BAD_VOICE, "audio: source id not active");
+        return false;
+    }
+    var p = step_q16;
+    if p < 0 { p = 0; }
+    if p > POS_ONE * 4 { p = POS_ONE * 4; }
+    s.sources.Get(id as int32).pitch = p;
+    sys_err(s, AUDIO_OK, "");
+    return true;
+}
+
+pub fn AudioSourceSetPan(s: AudioSystem, id: int64, pan_q15: int64) -> bool {
+    if !source_alive(s, id) {
+        sys_err(s, AUDIO_ERR_BAD_VOICE, "audio: source id not active");
+        return false;
+    }
+    s.sources.Get(id as int32).pan = clamp_pan(pan_q15);
+    sys_err(s, AUDIO_OK, "");
+    return true;
+}
+
+pub fn AudioSourceSetSpatial(s: AudioSystem, id: int64, on: bool) -> bool {
+    if !source_alive(s, id) {
+        sys_err(s, AUDIO_ERR_BAD_VOICE, "audio: source id not active");
+        return false;
+    }
+    s.sources.Get(id as int32).spatial = on;
+    sys_err(s, AUDIO_OK, "");
+    return true;
+}
+
+pub fn AudioSourceSetPosition(s: AudioSystem, id: int64, x: int64, y: int64, z: int64) -> bool {
+    if !source_alive(s, id) {
+        sys_err(s, AUDIO_ERR_BAD_VOICE, "audio: source id not active");
+        return false;
+    }
+    let src = s.sources.Get(id as int32);
+    src.x = x;
+    src.y = y;
+    src.z = z;
+    sys_err(s, AUDIO_OK, "");
+    return true;
+}
+
+pub fn AudioSetListener(s: AudioSystem, x: int64, y: int64, z: int64,
+                        fx: int64, fy: int64, fz: int64,
+                        ux: int64, uy: int64, uz: int64) {
+    let l = s.listener;
+    l.x = x; l.y = y; l.z = z;
+    l.fx = fx; l.fy = fy; l.fz = fz;
+    l.ux = ux; l.uy = uy; l.uz = uz;
+    sys_err(s, AUDIO_OK, "");
+}
+
+pub fn AudioSetBusGain(s: AudioSystem, bus: int64, gain_q15: int64) -> bool {
+    if bus < 0 || bus >= s.bus_gain.Len() {
+        sys_err(s, AUDIO_ERR_BAD_BUS, "audio: bus id out of range");
+        return false;
+    }
+    var g = gain_q15;
+    if g < 0 { g = 0; }
+    if g > PCM_ONE { g = PCM_ONE; }
+    s.bus_gain.Set(bus as int32, g);
+    sys_err(s, AUDIO_OK, "");
+    return true;
+}
+
+// ---- mixing ----------------------------------------------------------------
+pub fn AudioMix(s: AudioSystem, frames: int64) -> List<int64> {
+    var n = frames;
+    if n <= 0 {
+        sys_err(s, AUDIO_ERR_BAD_FRAMES, "audio: frame count must be positive");
+        s.out_bytes.Clear();
+        return s.out_bytes;
+    }
+    if n > s.max_frames {
+        n = s.max_frames;
+        sys_err(s, AUDIO_ERR_BAD_FRAMES, "audio: frame count clamped to max_frames");
+    } else {
+        sys_err(s, AUDIO_OK, "");
+    }
+    s.out_bytes.Clear();
+
+    var f: int64 = 0;
+    while f < n {
+        var acc_l: int64 = 0;
+        var acc_r: int64 = 0;
+        var v: int64 = 0;
+        while v < s.capacity {
+            if source_alive(s, v) {
+                let src = s.sources.Get(v as int32);
+                let ci = src.clip_index;
+                if ci >= 0 && ci < s.clips.Len() {
+                    let clip = s.clips.Get(ci as int32);
+                    let len_shift = clip.pcm.Len() * POS_ONE;
+                    var pos = src.position;
+                    if pos < 0 { pos = 0; }
+                    if pos >= len_shift {
+                        if src.looping {
+                            pos = pos % len_shift;
+                        } else {
+                            mixer.voice_stop(s.mixer, v);
+                            s.total_stopped += 1;
+                            pos = -1;
+                        }
+                    }
+                    if pos >= 0 {
+                        let idx = pos / POS_ONE;
+                        let sample = clip.pcm.Get(idx as int32);
+                        let pan = effective_pan(s, src);
+                        var pl: int64 = PCM_ONE;
+                        var pr: int64 = PCM_ONE;
+                        if pan > 0 {
+                            pl = PCM_ONE - pan;
+                        } else if pan < 0 {
+                            pr = PCM_ONE + pan;
+                        }
+                        let g = q15_mul(s.bus_gain.Get(src.bus as int32), src.volume);
+                        acc_l = acc_l + sample * pl * g / (PCM_ONE * PCM_ONE);
+                        acc_r = acc_r + sample * pr * g / (PCM_ONE * PCM_ONE);
+                        src.position = pos + src.pitch;
+                    }
+                }
+            }
+            v += 1;
+        }
+        if acc_l < PCM_MIN || acc_l > PCM_MAX { s.clamped_total += 1; }
+        if acc_r < PCM_MIN || acc_r > PCM_MAX { s.clamped_total += 1; }
+        push_i16(s.out_bytes, clamp16(acc_l));
+        push_i16(s.out_bytes, clamp16(acc_r));
+        f += 1;
+    }
+    s.mix_calls += 1;
+    s.samples_mixed += n;
+    s.bytes_written += n * 4;
+    return s.out_bytes;
+}
+
+// ---- capability table ------------------------------------------------------
+pub fn AudioPlatforms() -> List<string> {
+    let names: List<string> = List.New();
+    names.Push("windows");
+    names.Push("linux");
+    names.Push("android");
+    names.Push("ios");
+    names.Push("web");
+    return names;
+}
+
+fn cap_record(platform: string) -> AudioCap {
+    if platform == "windows" {
+        return new AudioCap {
+            platform: platform, backend: "WASAPI", status: "[planned]",
+            detail: "PCM fixed-point mix only; device output and mp3/ogg decode not implemented",
+        };
+    }
+    if platform == "linux" {
+        return new AudioCap {
+            platform: platform, backend: "PulseAudio/ALSA", status: "[planned]",
+            detail: "PCM fixed-point mix only; device output and mp3/ogg decode not implemented",
+        };
+    }
+    if platform == "android" {
+        return new AudioCap {
+            platform: platform, backend: "AAudio", status: "[planned]",
+            detail: "PCM fixed-point mix only; device output and mp3/ogg decode not implemented",
+        };
+    }
+    if platform == "ios" {
+        return new AudioCap {
+            platform: platform, backend: "AudioUnit", status: "[planned]",
+            detail: "PCM fixed-point mix only; device output and mp3/ogg decode not implemented",
+        };
+    }
+    if platform == "web" {
+        return new AudioCap {
+            platform: platform, backend: "WebAudio", status: "[blocked]",
+            detail: "PCM fixed-point mix only; no wasm AudioContext bridge; mp3/ogg decode not implemented",
+        };
+    }
+    return new AudioCap {
+        platform: platform, backend: "none", status: "[blocked]",
+        detail: "no entry in audio capability table",
+    };
+}
+
+pub fn AudioCapabilityRecord(platform: string) -> AudioCap {
+    return cap_record(platform);
+}
+
+pub fn AudioCapability(platform: string) -> string {
+    let c = cap_record(platform);
+    return c.platform + "|" + c.backend + "|" + c.status + "|" + c.detail;
+}
+
+// ---- introspection ---------------------------------------------------------
+pub fn AudioLastCode(s: AudioSystem) -> int64 { return s.last_code; }
+pub fn AudioLastError(s: AudioSystem) -> string { return s.last_error; }
+pub fn AudioCapacity(s: AudioSystem) -> int64 { return s.capacity; }
+pub fn AudioClipCount(s: AudioSystem) -> int64 { return s.clips.Len(); }
+pub fn AudioPlayed(s: AudioSystem) -> int64 { return s.total_played; }
+pub fn AudioStopped(s: AudioSystem) -> int64 { return s.total_stopped; }
+pub fn AudioMixCalls(s: AudioSystem) -> int64 { return s.mix_calls; }
+pub fn AudioSamplesMixed(s: AudioSystem) -> int64 { return s.samples_mixed; }
+pub fn AudioClamped(s: AudioSystem) -> int64 { return s.clamped_total; }
+pub fn AudioBytesWritten(s: AudioSystem) -> int64 { return s.bytes_written; }
+pub fn AudioBytes(s: AudioSystem) -> List<int64> { return s.out_bytes; }
+
+pub fn AudioClipSampleRate(s: AudioSystem, id: int64) -> int64 {
+    let i = find_clip(s, id);
+    if i < 0 { return 0; }
+    return s.clips.Get(i as int32).sample_rate;
+}
+
+pub fn AudioClipLength(s: AudioSystem, id: int64) -> int64 {
+    let i = find_clip(s, id);
+    if i < 0 { return 0; }
+    return s.clips.Get(i as int32).pcm.Len();
+}
+
+pub fn AudioClipSample(s: AudioSystem, id: int64, index: int64) -> int64 {
+    let i = find_clip(s, id);
+    if i < 0 { return 0; }
+    let clip = s.clips.Get(i as int32);
+    if index < 0 || index >= clip.pcm.Len() { return 0; }
+    return clip.pcm.Get(index as int32);
+}
+
+pub fn AudioSourceIsStopped(s: AudioSystem, id: int64) -> bool {
+    if !source_in_range(s, id) { return true; }
+    return mixer.voice_is_stopped(s.mixer, id);
+}
+
+pub fn AudioSourcePosition(s: AudioSystem, id: int64) -> int64 {
+    if !source_in_range(s, id) { return 0; }
+    return s.sources.Get(id as int32).position;
+}
+
+pub fn AudioSourceVolume(s: AudioSystem, id: int64) -> int64 {
+    if !source_in_range(s, id) { return 0; }
+    return s.sources.Get(id as int32).volume;
+}
+
+pub fn AudioSourcePan(s: AudioSystem, id: int64) -> int64 {
+    if !source_in_range(s, id) { return 0; }
+    return s.sources.Get(id as int32).pan;
+}
+
+pub fn AudioSourceEffectivePan(s: AudioSystem, id: int64) -> int64 {
+    if !source_in_range(s, id) { return 0; }
+    let src = s.sources.Get(id as int32);
+    if !source_alive(s, id) { return src.pan; }
+    return effective_pan(s, src);
+}
+
+pub fn AudioStats(s: AudioSystem) -> string {
+    return "clips=" + ToString(s.total_clips)
+        + " active=" + ToString(mixer.mixer_active(s.mixer))
+        + " cap=" + ToString(s.capacity)
+        + " played=" + ToString(s.total_played)
+        + " stopped=" + ToString(s.total_stopped)
+        + " mixes=" + ToString(s.mix_calls)
+        + " frames=" + ToString(s.samples_mixed)
+        + " clamped=" + ToString(s.clamped_total)
+        + " bytes=" + ToString(s.bytes_written);
+}

@@ -7,7 +7,7 @@
 
 - `src/ui/text.wang` — 内置 5×7 点阵字体，覆盖 ASCII 32..126；`glyph_rows` / `text_width` / `draw_text`，支持像素缩放与颜色；另提供烘焙字形图集 `glyph_atlas_new` / `atlas_glyph_row` / `glyph_index_of` / `glyph_row`（95 字形 ×7 行掩码，扁平 int64 表，供合批采样复用）。
 - `src/ui/atlas.wang` — 行式装箱图集：`atlas_new` / `atlas_add` / `atlas_find`，记录 uv / 像素矩形。
-- `src/ui/batch.wang` — 脏标记驱动的批构建器：`batch_begin` / `batch_quad` / `batch_glyph_quad` / `batch_flush` / `batch_stats`；合批键只按 atlas（+clip 矩形，规划中），颜色走顶点色；`dirty=false` 跳过重建；批次统计 `geom_calls` / `text_calls` / `batches.len()`。
+- `src/ui/batch.wang` — 脏标记驱动的批构建器：`batch_begin` / `batch_quad` / `batch_glyph_quad` / `batch_flush` / `batch_stats`；合批键只按 atlas（+clip 矩形，规划中），颜色走顶点色；`dirty=false` 跳过重建；批次统计 `geom_calls` / `text_calls` / `batches.Len()`。
 - `src/ui/event.wang` — 射线命中 + 指针事件分发（hover / press / release / click / drag），层级优先级（顶层优先）。
 - `src/ui/canvas.wang` — RectTransform 锚点求解（stretch / anchored / pivot / offset）、Canvas 缩放、水平/垂直布局组（padding + spacing）。
 - `src/ui/widgets.wang` — Image / Panel / Text / Button 控件；`widgets_draw` 把几何 quad 与标签字形 quad 喂进同一批构建器，单次 flush；按钮带 hover / press 视觉态。
@@ -133,7 +133,7 @@ frame_hash=8600383020589102   # 改造前基线
 - `[implemented]` 合批：同 `atlas_id` 连续段合并为一个 `DrawBatch`；颜色存顶点 `UiVertex.color`，不按颜色切批；`batch_flush` 返回发出的 draw call 数。
 - `[implemented]` 不透明矩形快路径：裁剪后行 span 直写 RGB。
 - `[implemented]` 字形 blit：glyph quad 采样烘焙图集格，墨像素取顶点色，透明像素保留帧缓冲。
-- `[implemented]` 统一批次统计：`geom_calls` / `text_calls`（批次内是否含几何 / 字形），`total = batches.len()`。
+- `[implemented]` 统一批次统计：`geom_calls` / `text_calls`（批次内是否含几何 / 字形），`total = batches.Len()`。
 - `[implemented]` 脏标记：`dirty=false` 时 flush 直接返回缓存批次，不重建。
 - `[implemented]` `batch_stats` 输出批数 / 顶点数 / 重建次数。
 - `[planned]` clip 矩形作为第二合批键；独立精灵图集纹理 uv 采样填充；透明混合快路径。

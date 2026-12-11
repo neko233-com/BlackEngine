@@ -77,7 +77,7 @@ pub fn dispatch_text(reg: ShortcutRegistry, text: string, ctx: DispatchContext) 
 
 - resolve 不到 → `{handled=false, command_id="none", error="", detail=""}`。
 - 其余命令 → `{handled=true, command_id=<id>, error="", detail=""}`；实际 UI 变更由编辑器层按 id 执行。
-- `build_pack` → 调 `build_panel.collect/build`，把 `json.stringify` 结果放进 `detail`。
+- `build_pack` → 调 `build_panel.collect/build`，把 `Json.Stringify` 结果放进 `detail`。
   `ctx.dry_run=true` 时强制 `platform="web"`，走 `planned=true` 路径，**不产出 artifact、不写文件**。
 
 ## 验证（本机，2026-12-11）

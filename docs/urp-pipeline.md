@@ -90,7 +90,7 @@ pipeline.render_scene / GPU probes）编排成一条可配置管线。模块内�
 
 ## 验证证据
 
-见 `tests/urp_pipeline.test.wang`（自带 `io.println` 数字证据）。命令：
+见 `tests/urp_pipeline.test.wang`（自带 `Io.Println` 数字证据）。命令：
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"

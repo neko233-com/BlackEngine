@@ -1,0 +1,119 @@
+# BlackEngine audio system (`src/audio/audio_system.wang`)
+
+Deterministic, fixed-point PCM mixer layered on `src/audio/mixer.wang`.
+Public API is PascalCase. Mutable state lives only in an `AudioSystem` instance:
+**zero mutable globals**. Module-level `let` bindings are immutable constants.
+
+Status labels follow `docs/interface-lock.md`.
+
+## What is implemented `[implemented]`
+
+- `AudioClip`: id, sample rate, owned int16-range PCM sample list.
+- `AudioSource`: clip reference, loop flag, volume, pitch, pan, Q16 playback
+  position, bus, optional 3D position. Voice slots come from the mixer pool.
+- `AudioListener`: position + forward/up orientation. Minimal 3D pan model:
+  right = up x forward; pan = dot(normalize(source - listener), right).
+- Deterministic DSP: integer / fixed-point only. No float in the mix path.
+- Output: interleaved stereo little-endian 16-bit byte stream (preallocated
+  list, cleared and refilled per mix) plus counters.
+- Platform capability table for windows / linux / android / ios / web.
+- Rejection of invalid clip / bus / voice ids with explicit code + message.
+
+## Fixed-point conventions
+
+| Quantity | Format | Full scale |
+|---|---|---|
+| PCM sample | int64 holding int16 range | `32767` / `-32768` |
+| Gain, volume, bus gain, pan | Q15 | `PCM_ONE = 32768` |
+| Pitch step, playback position | Q16 | `POS_ONE = 65536` (1.0) |
+
+Mix per source per frame:
+
+```
+pos      = source.position (Q16)
+idx      = pos / POS_ONE                     // nearest-neighbour resample
+sample   = clip.pcm[idx]
+pan_l    = 1.0 - max(pan, 0)                 // Q15
+pan_r    = 1.0 + min(pan, 0)                 // Q15
+gain     = bus_gain * volume                 // Q15
+acc_l   += sample * pan_l * gain / (PCM_ONE * PCM_ONE)
+acc_r   += sample * pan_r * gain / (PCM_ONE * PCM_ONE)
+```
+
+Accumulators clamp to `[-32768, 32767]`; bytes are emitted as
+`[L_lo, L_hi, R_lo, R_hi]` (two's complement, little-endian).
+Looping wraps `pos %= clip_frames * POS_ONE`; a non-looping source is stopped
+when its playback position reaches the end. No wall clock, no random source.
+
+## Public API
+
+```wang
+pub fn AudioNew(capacity: int64, max_frames: int64) -> AudioSystem
+pub fn AudioLoadClip(s: AudioSystem, id: int64, sample_rate: int64, pcm: List<int64>) -> int64
+pub fn AudioPlay(s: AudioSystem, clip_id: int64, bus: int64, looping: bool) -> int64
+pub fn AudioStop(s: AudioSystem, id: int64) -> bool
+pub fn AudioSetListener(s: AudioSystem, x: int64, y: int64, z: int64,
+                        fx: int64, fy: int64, fz: int64,
+                        ux: int64, uy: int64, uz: int64)
+pub fn AudioMix(s: AudioSystem, frames: int64) -> List<int64>
+pub fn AudioStats(s: AudioSystem) -> string
+pub fn AudioCapability(platform: string) -> string
+```
+
+Supporting PascalCase API: `AudioSourceSetVolume`, `AudioSourceSetPitch`,
+`AudioSourceSetPan`, `AudioSourceSetSpatial`, `AudioSourceSetPosition`,
+`AudioSetBusGain`, `AudioPlatforms`, `AudioCapabilityRecord`, `AudioBytes`,
+`AudioLastCode`, `AudioLastError`, `AudioClamped`, `AudioClipSampleRate`,
+`AudioClipLength`, `AudioClipSample`, `AudioSourceIsStopped`,
+`AudioSourcePosition`, `AudioSourceEffectivePan`, `AudioMixCalls`,
+`AudioSamplesMixed`, `AudioBytesWritten`, `AudioCapacity`, `AudioClipCount`,
+`AudioPlayed`, `AudioStopped`, constant getters (`AudioPcmOne`, `AudioPcmMin`,
+`AudioPcmMax`, `AudioPosOne`) and error-code getters.
+
+`AudioNew` preallocates the source table, bus gains and a byte buffer of
+`max_frames * 4` bytes. `AudioMix` never grows them; `frames > max_frames` is
+clamped and reported through `AudioLastCode`. `AudioLoadClip` copies PCM, so
+caller mutations cannot change a loaded clip.
+
+## Platform capability table
+
+| Platform | Backend | Status | Note |
+|---|---|---|---|
+| windows | WASAPI | `[planned]` | PCM fixed-point mix only; device output and mp3/ogg decode not implemented |
+| linux | PulseAudio/ALSA | `[planned]` | same |
+| android | AAudio | `[planned]` | same |
+| ios | AudioUnit | `[planned]` | same |
+| web | WebAudio | `[blocked]` | no wasm AudioContext bridge; PCM fixed-point mix only; mp3/ogg decode not implemented |
+| anything else | none | `[blocked]` | no entry in audio capability table |
+
+Backend names are a model only — no backend is opened, no device is queried.
+
+## Honest boundaries
+
+- Real audio device output: `[planned]` everywhere; not implemented, not verified.
+- mp3 / ogg / any compressed decode: `[planned]`; not implemented. Only caller
+  supplied PCM fragments are accepted.
+- Platform audio APIs (WASAPI / PulseAudio / ALSA / AAudio / AudioUnit /
+  WebAudio): `[planned]` or `[blocked]` as tabled above; no FFI, no SDK, no
+  wasm bridge in this build.
+- 3D model is deliberately minimal: pan from the right-vector dot product, no
+  distance attenuation, no HRTF, no reverb, no doppler.
+- Pitch uses nearest-neighbour resampling without interpolation or anti-aliasing.
+- AudioSystem does not chase mixer fades; fades stay a mixer.wang concern and
+  are exposed through the mixer object owned by the system.
+
+## Verification (this lane, single file only)
+
+```powershell
+$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+& $w test tests\audio_system.test.wang          # interpreter
+& $w test tests\audio_system.test.wang --native # native AOT
+```
+
+Test coverage: single/multi source addition, pan routing, pitch (2.0 and 0.5),
+loop wrap, positive and negative clamp, bus gain, 3D listener pan, two-run byte
+identity, platform matrix, invalid id / duplicate clip / full-pool rejection.
+
+This lane did not run the full `be test` suite and did not touch
+`docs/interface-lock.md` (read-only for this lane); integrator should add the
+`src/audio/audio_system.wang` entry to the frozen API section.

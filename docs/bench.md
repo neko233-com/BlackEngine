@@ -43,7 +43,7 @@
 | 640×360 | 1000 | 0.12 | 4 | 1 | 500 | 501 |
 
 口径：
-- `geom_calls`：几何合批后的 draw call 数（`BatchBuilder.batches.len()`）。
+- `geom_calls`：几何合批后的 draw call 数（`BatchBuilder.batches.Len()`）。
 - `text_raster`：带文字的控件数；每个文字控件在当前后端被直接栅格一次（见 §5 未解决清单）。
 - `total_calls`：`widgets_draw` 返回值 = `geom_calls + text_raster`。
 - 控件构造：背景 1 个 Image + 交替 Button/Image；Button 带标签，故文字控件约占一半。
@@ -111,7 +111,7 @@
 5. **3D 帧时间随像素增长明显**：1280×720 单帧 311.3ms；阴影为逐片元采样，像素填充是主要成本。
 6. **计时分辨率仅 ms**：sub-ms 布局/绘制靠内重复平均，小数值存在量化噪声；高精度（ns/rdtsc）计时为 `[planned]`。
 
-**观测接口缺口与最小改动建议**：`widgets_draw` 只返回合并后的总 call 数；本基准的 `geom_calls`/`text_raster` 是基准侧通过 `BatchBuilder.batches.len()` 与文字控件计数间接得到的。若要引擎侧直接暴露拆分统计，最小改动是在 `ui/widgets.wang` 把返回值扩成结构（如 `{ geom_calls, text_calls, total_calls }`），或在 `BatchBuilder` 增加只读文字计数字段；基准无需改判定逻辑即可直接取数。该改动属 UI 车道，本基准未代做。
+**观测接口缺口与最小改动建议**：`widgets_draw` 只返回合并后的总 call 数；本基准的 `geom_calls`/`text_raster` 是基准侧通过 `BatchBuilder.batches.Len()` 与文字控件计数间接得到的。若要引擎侧直接暴露拆分统计，最小改动是在 `ui/widgets.wang` 把返回值扩成结构（如 `{ geom_calls, text_calls, total_calls }`），或在 `BatchBuilder` 增加只读文字计数字段；基准无需改判定逻辑即可直接取数。该改动属 UI 车道，本基准未代做。
 
 ## 6. 解释器附注（非 native 数字，不可直接比）
 

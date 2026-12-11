@@ -39,7 +39,7 @@ $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - 无位运算 `^ & | << >>` → 用 `%` `/` `*` 或 `core/png.wang` 的 `xor32`
 - 无 `match` / `enum` / `trait` / `null`
 - `(expr) as T` 不允许 → 先 `let n = ...; let i = n as int32;`
-- List 索引 `int32`：`list.get(i as int32)`；构造 `list.new()`；追加 `push`（无 `add`）
+- List 索引 `int32`：`list.Get(i as int32)`；构造 `List.New()`；追加 `push`（无 `add`）
 - `string` 无 `byte_at`；字符串字面量内不能转义引号 → 先绑局部变量
 - 方法无接收者参数，`self` 隐式
 - `@version("1")` 必须在全部 `import` 之后

@@ -1,0 +1,227 @@
+// engine_log: level gate, routing, ring cap, redirection, JSON subset,
+// deterministic double-run SHA256, explicit rejection, capability matrix.
+// No wall clock: every logger is created with the same injected epoch ms.
+
+import "../src/core/engine_log.wang" as elog;
+
+@version("1")
+
+let Clock: int64 = 1765372800000;
+
+@test
+fn level_gate_and_fixed_clock() {
+    AssertEq(elog.LogClockText(Clock), "2025-12-10T13:20:00.000Z");
+    let l = elog.LogCreate("info", "text", Clock, 0);
+    AssertEq(elog.LogAddSink(l, 1, "memory", "ring", 0), true);
+    AssertEq(elog.LogWrite(l, "trace", "core", "hidden trace"), false);
+    AssertEq(elog.LogWrite(l, "debug", "core", "hidden debug"), false);
+    AssertEq(elog.LogWrite(l, "info", "core", "visible"), true);
+    AssertEq(elog.LogWrite(l, "warn", "audio", "disk"), true);
+    AssertEq(elog.LogWrite(l, "error", "gpu", "boom"), true);
+    let ts = "2025-12-10T13:20:00.000Z";
+    AssertEq(elog.LogSinkLines(l, 1),
+        ts + " INFO  [core] visible\n"
+        + ts + " WARN  [audio] disk\n"
+        + ts + " ERROR [gpu] boom\n");
+    AssertEq(elog.LogWritten(l), 3);
+    AssertEq(elog.LogGated(l), 2);
+    AssertEq(elog.LogEmitted(l), 3);
+    Io.Println("gate: wrote=" + ToString(elog.LogWritten(l))
+        + " gated=" + ToString(elog.LogGated(l)));
+}
+
+@test
+fn routes_match_level_module_substring_and_dedupe() {
+    let l = elog.LogCreate("trace", "text", Clock, 0);
+    AssertEq(elog.LogAddSink(l, 1, "memory", "default", 0), true);
+    AssertEq(elog.LogAddSink(l, 2, "file", "app.log", 0), true);
+    AssertEq(elog.LogRoute(l, 1, "error", "", "", 2), true);
+    AssertEq(elog.LogRoute(l, 2, "", "audio", "", 2), true);
+    AssertEq(elog.LogRoute(l, 3, "", "", "leak", 2), true);
+
+    AssertEq(elog.LogWrite(l, "info", "core", "plain"), true);  // unmatched
+    AssertEq(elog.LogWrite(l, "error", "gpu", "crash"), true);  // level
+    AssertEq(elog.LogWrite(l, "info", "audio", "sound"), true); // module
+    AssertEq(elog.LogWrite(l, "warn", "net", "memory leak"), true); // substring
+    AssertEq(elog.LogWrite(l, "error", "audio", "leak boom"), true); // all three
+
+    AssertEq(elog.LogSinkLines(l, 1), ""); // no fallback once routes exist
+    AssertEq(elog.LogSinkCount(l, 2), 4);  // triple match still one line
+    AssertEq(elog.LogEmitted(l), 4);
+    AssertEq(elog.LogUnrouted(l), 1);
+    Assert(elog.LogSinkLines(l, 2).Contains("[gpu] crash"));
+    Assert(elog.LogSinkLines(l, 2).Contains("[audio] sound"));
+    Assert(elog.LogSinkLines(l, 2).Contains("[net] memory leak"));
+    Io.Println("routes: emitted=" + ToString(elog.LogEmitted(l))
+        + " unrouted=" + ToString(elog.LogUnrouted(l)));
+}
+
+@test
+fn ring_buffer_keeps_newest_and_counts_drops() {
+    let l = elog.LogCreate("trace", "text", Clock, 2);
+    AssertEq(elog.LogAddSink(l, 1, "memory", "ring", 2), true);
+    var i: int64 = 0;
+    while i < 4 {
+        AssertEq(elog.LogWrite(l, "info", "core", "line " + ToString(i)), true);
+        i += 1;
+    }
+    let ts = "2025-12-10T13:20:00.000Z";
+    AssertEq(elog.LogSinkLines(l, 1),
+        ts + " INFO  [core] line 2\n" + ts + " INFO  [core] line 3\n");
+    AssertEq(elog.LogSinkCount(l, 1), 4);
+    AssertEq(elog.LogSinkDropped(l, 1), 2);
+    AssertEq(elog.LogDropped(l), 0); // logger-level drop counter stays separate
+    AssertEq(elog.LogSinkCallback(l, 1), elog.LogCallbackRingCode());
+}
+
+@test
+fn redirection_and_null_sink_suppression() {
+    let l = elog.LogCreate("trace", "text", Clock, 0);
+    AssertEq(elog.LogAddSink(l, 1, "memory", "main", 0), true);
+    AssertEq(elog.LogAddSink(l, 2, "memory", "alt", 0), true);
+    AssertEq(elog.LogAddSink(l, 3, "null", "drop", 0), true);
+    AssertEq(elog.LogRoute(l, 1, "", "net", "", 2), true);
+    AssertEq(elog.LogRoute(l, 2, "", "", "noise", 3), true);
+
+    AssertEq(elog.LogWrite(l, "info", "core", "start"), true);
+    AssertEq(elog.LogWrite(l, "info", "net", "packet"), true);
+    AssertEq(elog.LogWrite(l, "info", "core", "noise"), true);
+
+    AssertEq(elog.LogSinkLines(l, 1), "");
+    Assert(elog.LogSinkLines(l, 2).Contains("[net] packet"));
+    AssertEq(elog.LogSinkCount(l, 3), 1); // null sink counts but stores nothing
+    AssertEq(elog.LogSinkCallback(l, 3), elog.LogCallbackNullCode());
+    AssertEq(elog.LogSinkLines(l, 3), "");
+    AssertEq(elog.LogUnrouted(l), 1);
+    AssertEq(elog.LogDump(l), elog.LogSinkLines(l, 2));
+}
+
+@test
+fn json_subset_has_fixed_order_and_escapes() {
+    let l = elog.LogCreate("trace", "json", Clock, 0);
+    AssertEq(elog.LogAddSink(l, 1, "memory", "ring", 0), true);
+    AssertEq(elog.LogWrite(l, "warn", "audio", "disk pressure"), true);
+    let q = r#"""#;
+    let bs = r#"\"#;
+    let lb = r#"{"#;
+    let rb = r#"}"#;
+    let colon = ":";
+    let comma = ",";
+    let expect = lb + q + "timestamp" + q + colon + q
+        + "2025-12-10T13:20:00.000Z" + q + comma + q + "level" + q + colon
+        + q + "WARN" + q + comma + q + "module" + q + colon + q + "audio"
+        + q + comma + q + "message" + q + colon + q + "disk pressure"
+        + q + comma + q + "seq" + q + colon + "1" + rb + "\n";
+    AssertEq(elog.LogSinkLines(l, 1), expect);
+
+    let msg = "a" + q + "b" + bs + "c";
+    AssertEq(elog.LogWrite(l, "error", "net", msg), true);
+    let expect_frag = "a" + bs + q + "b" + bs + bs + "c";
+    Assert(elog.LogSinkLines(l, 1).Contains(expect_frag));
+    AssertEq(elog.LogSinkCount(l, 1), 2);
+}
+
+fn scenario() -> string {
+    let l = elog.LogCreate("debug", "json", Clock, 3);
+    elog.LogAddSink(l, 1, "memory", "ring", 3);
+    elog.LogAddSink(l, 2, "file", "app.log", 0);
+    elog.LogRoute(l, 1, "error", "", "", 2);
+    var i: int64 = 0;
+    while i < 8 {
+        if i % 2 == 0 {
+            elog.LogWrite(l, "info", "core", "line " + ToString(i));
+        } else {
+            elog.LogWrite(l, "error", "gpu", "line " + ToString(i));
+        }
+        i += 1;
+    }
+    return elog.LogDump(l) + "|" + elog.LogStats(l) + "|" + elog.LogFlush(l);
+}
+
+@test
+fn double_run_is_byte_identical_and_sha256_matches() {
+    let a = scenario();
+    let b = scenario();
+    AssertEq(a, b);
+    let ha = Crypto.Sha256(a);
+    let hb = Crypto.Sha256(b);
+    AssertEq(ha, hb);
+    AssertEq(ha.Len(), 64);
+    Io.Println("engine-log sha256=" + ha);
+}
+
+@test
+fn out_of_range_inputs_are_rejected_explicitly() {
+    let l = elog.LogCreate("info", "text", Clock, 0);
+    AssertEq(elog.LogWrite(l, "verbose", "core", "x"), false);
+    AssertEq(elog.LogLastCode(l), elog.LogErrLevelCode());
+    AssertEq(elog.LogLastError(l), "engine log: unknown level");
+
+    AssertEq(elog.LogAddSink(l, 0, "memory", "ring", 0), false);
+    AssertEq(elog.LogLastCode(l), elog.LogErrSinkRangeCode());
+    AssertEq(elog.LogAddSink(l, 1, "memory", "ring", -1), false);
+    AssertEq(elog.LogLastCode(l), elog.LogErrCapacityCode());
+    AssertEq(elog.LogAddSink(l, 2, "socket", "x", 0), false);
+    AssertEq(elog.LogLastCode(l), elog.LogErrSinkKindCode());
+    AssertEq(elog.LogAddSink(l, 1, "memory", "ring", 0), true);
+    AssertEq(elog.LogAddSink(l, 1, "file", "a.log", 0), false);
+    AssertEq(elog.LogLastCode(l), elog.LogErrSinkDupCode());
+    AssertEq(elog.LogAddSink(l, 3, "memory", "ring", 0), true);
+
+    AssertEq(elog.LogRoute(l, 1, "", "", "", 99), false);
+    AssertEq(elog.LogLastCode(l), elog.LogErrSinkRangeCode());
+    AssertEq(elog.LogRoute(l, 1, "nope", "", "", 1), false);
+    AssertEq(elog.LogLastCode(l), elog.LogErrLevelCode());
+    AssertEq(elog.LogRoute(l, 0, "", "", "", 1), false);
+    AssertEq(elog.LogLastCode(l), elog.LogErrRouteRangeCode());
+    AssertEq(elog.LogRoute(l, 1, "", "", "", 1), true);
+    AssertEq(elog.LogRoute(l, 1, "", "", "", 3), false);
+    AssertEq(elog.LogLastCode(l), elog.LogErrRouteDupCode());
+
+    AssertEq(elog.LogWrite(l, "off", "core", "x"), false); // cannot log OFF
+    AssertEq(elog.LogWritten(l), 0);
+    AssertEq(elog.LogWrite(l, "error", "core", "ok"), true);
+    AssertEq(elog.LogLastCode(l), elog.LogOkCode());
+    AssertEq(elog.LogLastError(l), "");
+}
+
+@test
+fn capability_matrix_and_default_sinks() {
+    let win = elog.LogCapability("windows");
+    Assert(win.Contains("platform=windows"));
+    Assert(win.Contains("sink=console:stderr"));
+    Assert(win.Contains("real=[planned]"));
+    Assert(win.Contains("capability=0"));
+    Assert(elog.LogCapability("linux").Contains("sink=console:stdout"));
+    Assert(elog.LogCapability("android").Contains("real=[blocked]"));
+    Assert(elog.LogCapability("ios").Contains("sink=console:nslog"));
+    Assert(elog.LogCapability("web").Contains("sink=console:browser"));
+    AssertEq(elog.LogCapabilityFlag("windows"), true);
+    AssertEq(elog.LogCapabilityFlag("unknown"), false);
+    AssertEq(elog.LogNativeOutputEnabled("windows"), false);
+
+    let l = elog.LogCreateForPlatform("android", "info", "text", Clock, 0);
+    AssertEq(elog.LogWrite(l, "info", "core", "via default sink"), true);
+    Assert(elog.LogSinkLines(l, 1).Contains("[core] via default sink"));
+    AssertEq(elog.LogSinkCallback(l, 1), elog.LogCallbackConsoleOutCode());
+    AssertEq(elog.LogDefaultSink("ios"), "console:nslog");
+}
+
+@test
+fn flush_framing_and_stats_are_deterministic() {
+    let l = elog.LogCreate("trace", "text", Clock, 0);
+    elog.LogAddSink(l, 1, "memory", "ring", 0);
+    elog.LogAddSink(l, 2, "console", "stderr", 0);
+    elog.LogWrite(l, "info", "core", "hello");
+    let f = elog.LogFlush(l);
+    Assert(f.Contains("sink=1 kind=memory target=ring callback=1 count=1 dropped=0"));
+    Assert(f.Contains("sink=2 kind=console target=stderr callback=4 count=1"));
+    AssertEq(elog.LogFlushes(l), 1);
+    let s = elog.LogStats(l);
+    Assert(s.Contains("fmt=text"));
+    Assert(s.Contains("wrote=1"));
+    Assert(s.Contains("sinks=2"));
+    Assert(s.Contains("clock=1765372800000"));
+    AssertEq(s, elog.LogStats(l)); // stable across calls
+    Io.Println("stats: " + s);
+}

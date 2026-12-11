@@ -1,0 +1,295 @@
+// srp.wang tests — tiny pipelines, deterministic, no PNG. Interpreter + native.
+
+import fs;
+import "../src/tools/srp.wang" as srp;
+
+@version("1")
+
+fn ctxAt(out: string, dry: bool) -> srp.BuildContext {
+    return srp.SrpContextNew("assets/input.bin", out, "windows", "shadows,editor", dry);
+}
+
+fn copyParams(src: string, dst: string) -> Map<string, string> {
+    let p = srp.SrpParamsNew();
+    srp.SrpParamSet(p, "src", src);
+    srp.SrpParamSet(p, "dst", dst);
+    return p;
+}
+
+fn paramPair(a: string, av: string, b: string, bv: string) -> Map<string, string> {
+    let p = srp.SrpParamsNew();
+    srp.SrpParamSet(p, a, av);
+    srp.SrpParamSet(p, b, bv);
+    return p;
+}
+
+fn basePipeline() -> srp.SrpPipeline {
+    let p = srp.SrpPipelineNew();
+    srp.SrpStepAdd(p, srp.SrpStepNew("copy_game", "copy", true, srp.SrpDepsNew(""), copyParams("assets/game.exe", "game.exe")));
+    srp.SrpStepAdd(p, srp.SrpStepNew("compress_game", "compress", true, srp.SrpDepsNew("copy_game"), srp.SrpParamsNew()));
+    return p;
+}
+
+fn hasArtifact(r: srp.BuildReport, name: string) -> bool {
+    var i: int64 = 0;
+    while i < r.artifacts.Len() {
+        if r.artifacts.Get(i as int32).name == name { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn hasText(xs: List<string>, needle: string) -> bool {
+    var i: int64 = 0;
+    while i < xs.Len() {
+        if xs.Get(i as int32).Contains(needle) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+@test
+fn text_roundtrip_is_deterministic() {
+    let script = new srp.SrpScript { context: ctxAt("dist/out", true), pipeline: basePipeline() };
+    let a = srp.SrpToText(script);
+    let back = srp.SrpFromText(a);
+    AssertEq(srp.SrpToText(back), a);
+    AssertEq(back.context.input, "assets/input.bin");
+    AssertEq(back.context.output, "dist/out");
+    AssertEq(back.context.platform, "windows");
+    AssertEq(back.context.features.Len(), 2);
+    AssertEq(back.context.dry_run, true);
+    AssertEq(back.pipeline.steps.Len(), 2);
+    AssertEq(back.pipeline.steps.Get(1 as int32).deps.Get(0 as int32), "copy_game");
+    AssertEq(back.pipeline.steps.Get(0 as int32).params.Get("dst"), "game.exe");
+    AssertEq(srp.SrpToText(srp.SrpFromText(srp.SrpToText(back))), a);
+
+    // hand-written subset: comments, blank lines, unsorted params -> canonical
+    let hand = "# my build\n[context]\ninput: assets/a.exe\noutput: dist\nplatform: linux\nfeatures: a,b\ndry_run: true\n\n[step]\nid: c\nkind: copy\nenabled: true\ndeps: \nparams: dst=b.exe,src=a.exe\nunknown_key: ignored\n";
+    let hs = srp.SrpFromText(hand);
+    AssertEq(hs.context.platform, "linux");
+    AssertEq(hs.context.dry_run, true);
+    AssertEq(hs.pipeline.steps.Len(), 1);
+    AssertEq(hs.pipeline.steps.Get(0 as int32).params.Get("src"), "a.exe");
+    let unknown = hs.pipeline.steps.Get(0 as int32).params.Has("unknown_key");
+    AssertEq(unknown, false);
+    Assert(srp.SrpToText(hs).Contains("params: dst=b.exe,src=a.exe"));
+
+    // map key order does not leak into the canonical text
+    let rev = srp.SrpParamsNew();
+    srp.SrpParamSet(rev, "z", "9");
+    srp.SrpParamSet(rev, "a", "1");
+    let p = srp.SrpPipelineNew();
+    srp.SrpStepAdd(p, srp.SrpStepNew("s", "dryrun", true, srp.SrpDepsNew(""), rev));
+    Assert(srp.SrpToText(new srp.SrpScript { context: ctxAt("x", true), pipeline: p }).Contains("params: a=1,z=9"));
+}
+
+@test
+fn dependency_order_is_topological_and_stable() {
+    let p = srp.SrpPipelineNew();
+    srp.SrpStepAdd(p, srp.SrpStepNew("manifest", "manifest", true, srp.SrpDepsNew("rename"), srp.SrpParamsNew()));
+    srp.SrpStepAdd(p, srp.SrpStepNew("rename", "rename", true, srp.SrpDepsNew("copy"), paramPair("from", "game.exe", "to", "be.exe")));
+    srp.SrpStepAdd(p, srp.SrpStepNew("copy", "copy", true, srp.SrpDepsNew(""), copyParams("a.exe", "game.exe")));
+    var order: List<string> = List.New();
+    var err: List<string> = List.New();
+    AssertEq(srp.SrpOrder(p, order, err), true);
+    AssertEq(err.Len(), 0);
+    AssertEq(order.Len(), 3);
+    AssertEq(order.Get(0 as int32), "copy");
+    AssertEq(order.Get(1 as int32), "rename");
+    AssertEq(order.Get(2 as int32), "manifest");
+
+    // independent steps keep declaration order
+    let q = srp.SrpPipelineNew();
+    srp.SrpStepAdd(q, srp.SrpStepNew("a", "dryrun", true, srp.SrpDepsNew(""), srp.SrpParamsNew()));
+    srp.SrpStepAdd(q, srp.SrpStepNew("b", "dryrun", true, srp.SrpDepsNew(""), srp.SrpParamsNew()));
+    srp.SrpOrder(q, order, err);
+    AssertEq(order.Get(0 as int32), "a");
+    AssertEq(order.Get(1 as int32), "b");
+
+    let r = srp.SrpExecute(p, ctxAt("dist", true));
+    AssertEq(r.ok, true);
+    AssertEq(r.step_results.Get(0 as int32).id, "copy");
+    Assert(hasArtifact(r, "be.exe"));
+}
+
+@test
+fn cycles_and_unknown_deps_are_rejected_explicitly() {
+    let p = srp.SrpPipelineNew();
+    srp.SrpStepAdd(p, srp.SrpStepNew("a", "dryrun", true, srp.SrpDepsNew("b"), srp.SrpParamsNew()));
+    srp.SrpStepAdd(p, srp.SrpStepNew("b", "dryrun", true, srp.SrpDepsNew("a"), srp.SrpParamsNew()));
+    var order: List<string> = List.New();
+    var err: List<string> = List.New();
+    AssertEq(srp.SrpOrder(p, order, err), false);
+    AssertEq(err.Len(), 1);
+    Assert(err.Get(0 as int32).Contains("cycle"));
+    Assert(err.Get(0 as int32).Contains("a"));
+    Assert(err.Get(0 as int32).Contains("b"));
+
+    let r = srp.SrpExecute(p, ctxAt("dist", true));
+    AssertEq(r.ok, false);
+    AssertEq(r.step_results.Len(), 0);
+    AssertEq(r.errors.Len(), 1);
+    Assert(r.errors.Get(0 as int32).Contains("cycle"));
+
+    let q = srp.SrpPipelineNew();
+    srp.SrpStepAdd(q, srp.SrpStepNew("solo", "dryrun", true, srp.SrpDepsNew("ghost"), srp.SrpParamsNew()));
+    AssertEq(srp.SrpOrder(q, order, err), false);
+    Assert(err.Get(0 as int32).Contains("unknown step"));
+    AssertEq(srp.SrpExecute(q, ctxAt("dist", true)).ok, false);
+}
+
+@test
+fn disabled_steps_are_skipped() {
+    let p = basePipeline();
+    p.steps.Get(1 as int32).enabled = false;
+    let r = srp.SrpExecute(p, ctxAt("dist", true));
+    AssertEq(r.ok, true);
+    AssertEq(r.step_results.Len(), 2);
+    AssertEq(r.step_results.Get(1 as int32).status, "skipped");
+    AssertEq(r.step_results.Get(1 as int32).id, "compress_game");
+    var i: int64 = 0;
+    while i < r.artifacts.Len() {
+        let hit = r.artifacts.Get(i as int32).note.Contains("compressed");
+        AssertEq(hit, false);
+        i += 1;
+    }
+}
+
+@test
+fn dry_run_never_writes_to_disk() {
+    let out = fs.temp_dir("srp_dry");
+    let target = fs.join(out, "build.srp-manifest.txt");
+    let r = srp.SrpExecute(basePipeline(), ctxAt(out, true));
+    AssertEq(r.ok, true);
+    AssertEq(r.dry_run, true);
+    AssertEq(r.wrote, false);
+    AssertEq(r.output_file, "");
+    Assert(r.artifacts.Len() > 0);
+    Assert(r.bytes_out > 0);
+    let exists = fs.exists(target);
+    AssertEq(exists, false);
+}
+
+@test
+fn failures_are_not_silent() {
+    let p = srp.SrpPipelineNew();
+    srp.SrpStepAdd(p, srp.SrpStepNew("bad_copy", "copy", true, srp.SrpDepsNew(""), srp.SrpParamsNew()));
+    let r = srp.SrpExecute(p, ctxAt("dist", true));
+    AssertEq(r.ok, false);
+    AssertEq(r.errors.Len(), 1);
+    Assert(r.errors.Get(0 as int32).Contains("src"));
+    AssertEq(r.step_results.Len(), 1);
+    AssertEq(r.step_results.Get(0 as int32).status, "failed");
+    AssertEq(r.wrote, false);
+
+    let q = srp.SrpPipelineNew();
+    srp.SrpStepAdd(q, srp.SrpStepNew("bad_kind", "warp", true, srp.SrpDepsNew(""), srp.SrpParamsNew()));
+    let r2 = srp.SrpExecute(q, ctxAt("dist", true));
+    AssertEq(r2.ok, false);
+    Assert(r2.errors.Get(0 as int32).Contains("unknown kind"));
+}
+
+@test
+fn same_context_twice_yields_identical_report_bytes() {
+    let ctx = ctxAt(fs.temp_dir("srp_twice"), true);
+    let p = basePipeline();
+    let a = srp.SrpExecute(p, ctx);
+    let b = srp.SrpExecute(p, ctx);
+    AssertEq(srp.SrpReportText(a), srp.SrpReportText(b));
+    AssertEq(srp.SrpManifestText(a), srp.SrpManifestText(b));
+    AssertEq(a.bytes_in, b.bytes_in);
+    AssertEq(a.bytes_out, b.bytes_out);
+    AssertEq(a.artifacts.Len(), b.artifacts.Len());
+    AssertEq(a.step_results.Len(), b.step_results.Len());
+    Assert(srp.SrpReportText(a).Contains("srp-report-v1"));
+}
+
+@test
+fn platform_capability_matrix_is_explicit() {
+    let w = srp.SrpCapability("windows");
+    AssertEq(w.known, true);
+    AssertEq(w.can_package, true);
+    AssertEq(w.can_copy, true);
+    AssertEq(w.can_sign, false);
+    let l = srp.SrpCapability("linux");
+    AssertEq(l.known, true);
+    AssertEq(l.can_package, true);
+    let a = srp.SrpCapability("android");
+    AssertEq(a.known, true);
+    AssertEq(a.can_package, false);
+    Assert(a.note.Contains("[blocked]"));
+    let i = srp.SrpCapability("ios");
+    AssertEq(i.known, true);
+    AssertEq(i.can_package, false);
+    let web = srp.SrpCapability("web");
+    AssertEq(web.known, true);
+    AssertEq(web.can_package, false);
+    Assert(web.note.Contains("[planned]"));
+    let u = srp.SrpCapability("dos");
+    AssertEq(u.known, false);
+    AssertEq(u.can_copy, false);
+
+    // live packaging on a non-capable platform fails loudly
+    let ctx = srp.SrpContextNew("assets/game.exe", fs.temp_dir("srp_web"), "web", "", false);
+    let r = srp.SrpExecute(basePipeline(), ctx);
+    AssertEq(r.ok, false);
+    AssertEq(r.wrote, false);
+    Assert(r.errors.Get(0 as int32).Contains("cannot materialize"));
+
+    let bad = srp.SrpExecute(basePipeline(), srp.SrpContextNew("assets/game.exe", "dist", "dos", "", true));
+    AssertEq(bad.ok, false);
+    Assert(bad.errors.Get(0 as int32).Contains("unsupported platform"));
+}
+
+@test
+fn processor_if_chain_covers_all_kinds() {
+    let p = srp.SrpPipelineNew();
+    srp.SrpStepAdd(p, srp.SrpStepNew("copy_game", "copy", true, srp.SrpDepsNew(""), copyParams("assets/game.exe", "game.exe")));
+    srp.SrpStepAdd(p, srp.SrpStepNew("copy_dbg", "copy", true, srp.SrpDepsNew("copy_game"), copyParams("assets/old.pdb", "old.pdb")));
+    srp.SrpStepAdd(p, srp.SrpStepNew("prune_dbg", "prune", true, srp.SrpDepsNew("copy_dbg"), srp.SrpParamsNew()));
+    p.steps.Get(2 as int32).params.Set("match", "old.pdb");
+    srp.SrpStepAdd(p, srp.SrpStepNew("strip_game", "strip", true, srp.SrpDepsNew("prune_dbg"), srp.SrpParamsNew()));
+    srp.SrpStepAdd(p, srp.SrpStepNew("compress_game", "compress", true, srp.SrpDepsNew("strip_game"), srp.SrpParamsNew()));
+    srp.SrpStepAdd(p, srp.SrpStepNew("rename_game", "rename", true, srp.SrpDepsNew("compress_game"), paramPair("from", "game.exe", "to", "be.exe")));
+    srp.SrpStepAdd(p, srp.SrpStepNew("manifest", "manifest", true, srp.SrpDepsNew("rename_game"), srp.SrpParamsNew()));
+    srp.SrpStepAdd(p, srp.SrpStepNew("dry", "dryrun", true, srp.SrpDepsNew("manifest"), srp.SrpParamsNew()));
+    srp.SrpStepAdd(p, srp.SrpStepNew("sign", "sign", true, srp.SrpDepsNew("dry"), srp.SrpParamsNew()));
+
+    let r = srp.SrpExecute(p, ctxAt("dist", true));
+    AssertEq(r.ok, true);
+    AssertEq(r.errors.Len(), 0);
+    AssertEq(r.step_results.Len(), 9);
+    var i: int64 = 0;
+    while i < r.step_results.Len() {
+        AssertEq(r.step_results.Get(i as int32).status, "ok");
+        i += 1;
+    }
+    Assert(hasArtifact(r, "be.exe"));
+    Assert(hasArtifact(r, "build.srp-manifest.txt"));
+    Assert(hasArtifact(r, "signature.srp"));
+    let old_main = hasArtifact(r, "game.exe");
+    let old_dbg = hasArtifact(r, "old.pdb");
+    AssertEq(old_main, false);
+    AssertEq(old_dbg, false);
+    Assert(r.bytes_out > 0);
+    AssertEq(r.wrote, false);
+}
+
+@test
+fn live_run_writes_manifest_and_sign_is_blocked() {
+    let out = fs.temp_dir("srp_live");
+    let r = srp.SrpExecute(basePipeline(), ctxAt(out, false));
+    AssertEq(r.ok, true);
+    AssertEq(r.wrote, true);
+    AssertEq(fs.exists(r.output_file), true);
+    Assert(fs.read_text(r.output_file).Contains("srp-manifest-v1"));
+    Assert(srp.SrpManifestText(r).Contains("platform: windows"));
+
+    let only_sign = srp.SrpPipelineNew();
+    srp.SrpStepAdd(only_sign, srp.SrpStepNew("sign", "sign", true, srp.SrpDepsNew(""), srp.SrpParamsNew()));
+    let blocked = srp.SrpExecute(only_sign, ctxAt(fs.temp_dir("srp_sign"), false));
+    AssertEq(blocked.ok, false);
+    Assert(blocked.errors.Get(0 as int32).Contains("[planned]"));
+    AssertEq(blocked.wrote, false);
+}

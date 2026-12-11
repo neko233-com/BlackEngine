@@ -24,7 +24,7 @@
 - 统计 getter：`ObjectCapacity` / `ObjectFreeCount` / `ObjectUsed` / `ObjectAcquisitions` / `ObjectReleases` / `ObjectReuseCount` / `ObjectLastCode` / `ObjectLastError`；`ObjectIntegrity` 校验空闲栈无重复、无越界、无活跃 id（测试用，O(n²)，不在帧内调）。
 - `reuse_count` 只统计"曾发放过的槽再次被发放"，首次发放不计。
 
-零 GC：构造后不再 `push` / `list.new()`；acquire/release/compact/peek 只 `get`/`set`。零全局可变状态；无墙钟、无随机；同操作序列双跑完全一致。
+零 GC：构造后不再 `push` / `List.New()`；acquire/release/compact/peek 只 `get`/`set`。零全局可变状态；无墙钟、无随机；同操作序列双跑完全一致。
 
 ## 2. frame_anim — 帧推进与出图
 

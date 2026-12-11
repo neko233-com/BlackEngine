@@ -1,0 +1,262 @@
+// BlackEngine — deterministic fixed-point heightfield terrain (software).
+//
+// Heights are int64 Q8 (256 = one world unit). Queries are bilinear with an
+// explicit out-of-range refusal. Rendering is a top-down lit heightmap; the
+// caller decides where it sits in the frame so sky/terrain/wind can compose.
+
+import "../core/image.wang" as image;
+
+@version("1")
+
+pub class Terrain {
+    w: int64;              // grid width in vertices (>= 2)
+    h: int64;              // grid height in vertices (>= 2)
+    heights: List<int64>;  // Q8, row-major, w*h entries
+    seed: int64;
+    amplitude: int64;      // Q8 vertical scale
+    lod: int64;            // render sampling stride, 1..8
+    ok: bool;
+    error: string;
+}
+
+pub class TerrainSample {
+    ok: bool;
+    height: int64;         // Q8 bilinear height
+    nx: int64;             // Q8, Chebyshev-normalized normal
+    ny: int64;
+    nz: int64;
+    shade: int64;          // 0..255, ambient + Lambert
+    error: string;
+}
+
+fn pmod(v: int64, m: int64) -> int64 {
+    let r = v % m;
+    if r < 0 {
+        return r + m;
+    }
+    return r;
+}
+
+fn iabs(v: int64) -> int64 {
+    if v < 0 {
+        return -v;
+    }
+    return v;
+}
+
+fn clampi(v: int64, lo: int64, hi: int64) -> int64 {
+    if v < lo {
+        return lo;
+    }
+    if v > hi {
+        return hi;
+    }
+    return v;
+}
+
+fn hash2(x: int64, y: int64, seed: int64) -> int64 {
+    let ax = pmod(x, 1000003);
+    let ay = pmod(y, 1000003);
+    let sd = pmod(seed, 1000003);
+    let h1 = (ax * 374761393 + ay * 668265263 + sd * 1442695041) % 2147483647;
+    let h2 = (h1 * 1103515245 + 12345) % 2147483647;
+    return h2 % 256;
+}
+
+fn smooth(t: int64) -> int64 {
+    let k = clampi(t, 0, 256);
+    return (3 * k * k * 256 - 2 * k * k * k) / 65536;
+}
+
+fn noise2(qx: int64, qy: int64, seed: int64) -> int64 {
+    let x0 = qx / 256;
+    let y0 = qy / 256;
+    let fx = pmod(qx, 256);
+    let fy = pmod(qy, 256);
+    let a = hash2(x0, y0, seed);
+    let b = hash2(x0 + 1, y0, seed);
+    let c = hash2(x0, y0 + 1, seed);
+    let d = hash2(x0 + 1, y0 + 1, seed);
+    let sx = smooth(fx);
+    let sy = smooth(fy);
+    let top = (a * (256 - sx) + b * sx) / 256;
+    let bot = (c * (256 - sx) + d * sx) / 256;
+    return (top * (256 - sy) + bot * sy) / 256;
+}
+
+fn grid_get(t: Terrain, gx: int64, gz: int64) -> int64 {
+    let idx = gz * t.w + gx;
+    return t.heights.Get(idx as int32);
+}
+
+pub fn TerrainNew(w: int64, h: int64, seed: int64, amplitude: int64, lod: int64) -> Terrain {
+    var t = new Terrain {
+        w: w, h: h, heights: List.New(), seed: seed, amplitude: amplitude,
+        lod: lod, ok: true, error: "",
+    };
+    if w < 2 || h < 2 {
+        t.ok = false;
+        t.error = "terrain: grid must be at least 2x2";
+        return t;
+    }
+    if lod < 1 || lod > 8 {
+        t.ok = false;
+        t.error = "terrain: lod must be in 1..8";
+        return t;
+    }
+    var amp = amplitude;
+    if amp < 0 {
+        amp = 0;
+        t.amplitude = 0;
+    }
+    var gz: int64 = 0;
+    while gz < h {
+        var gx: int64 = 0;
+        while gx < w {
+            let n0 = noise2(gx * 256, gz * 256, seed);
+            let n1 = noise2(gx * 512, gz * 512, seed + 71);
+            let n2 = noise2(gx * 1024, gz * 1024, seed + 131);
+            let v = (n0 * 128 + n1 * 96 + n2 * 32) / 256;
+            let height = (v - 128) * amp / 256;
+            t.heights.Push(height);
+            gx += 1;
+        }
+        gz += 1;
+    }
+    return t;
+}
+
+pub fn TerrainSetLod(t: Terrain, level: int64) -> bool {
+    if level < 1 || level > 8 {
+        t.error = "terrain: lod must be in 1..8";
+        return false;
+    }
+    t.lod = level;
+    return true;
+}
+
+// x/z are Q8 cell coordinates (256 = one cell). Out of range is a hard refusal.
+pub fn TerrainHeight(t: Terrain, x: int64, z: int64) -> TerrainSample {
+    if !t.ok {
+        return new TerrainSample { ok: false, height: 0, nx: 0, ny: 256, nz: 0, shade: 0, error: t.error };
+    }
+    let gx = x / 256;
+    let gz = z / 256;
+    if gx < 0 || gz < 0 || gx >= t.w - 1 || gz >= t.h - 1 {
+        let msg = "terrain: height query out of bounds: x=" + ToString(x) + ",z=" + ToString(z);
+        return new TerrainSample { ok: false, height: 0, nx: 0, ny: 256, nz: 0, shade: 0, error: msg };
+    }
+    let fx = pmod(x, 256);
+    let fz = pmod(z, 256);
+    let h00 = grid_get(t, gx, gz);
+    let h10 = grid_get(t, gx + 1, gz);
+    let h01 = grid_get(t, gx, gz + 1);
+    let h11 = grid_get(t, gx + 1, gz + 1);
+    let top = (h00 * (256 - fx) + h10 * fx) / 256;
+    let bot = (h01 * (256 - fx) + h11 * fx) / 256;
+    let height = (top * (256 - fz) + bot * fz) / 256;
+
+    var xl = gx - 1;
+    var xr = gx + 1;
+    var zd = gz - 1;
+    var zu = gz + 1;
+    if xl < 0 {
+        xl = 0;
+    }
+    if xr >= t.w {
+        xr = t.w - 1;
+    }
+    if zd < 0 {
+        zd = 0;
+    }
+    if zu >= t.h {
+        zu = t.h - 1;
+    }
+    let slope_x = (grid_get(t, xr, gz) - grid_get(t, xl, gz)) / 2;
+    let slope_z = (grid_get(t, gx, zu) - grid_get(t, gx, zd)) / 2;
+    // Chebyshev normalization, inlined: no sqrt, no per-pixel List allocation.
+    var nm = iabs(slope_x);
+    if nm < 256 {
+        nm = 256;
+    }
+    if iabs(slope_z) > nm {
+        nm = iabs(slope_z);
+    }
+    let nx = -slope_x * 256 / nm;
+    let ny = 256 * 256 / nm;
+    let nz = -slope_z * 256 / nm;
+    // Light (90,180,-120) Chebyshev-normalized to (128,256,-171).
+    var dot = (nx * 128 + ny * 256 - nz * 171) / 256;
+    if dot < 0 {
+        dot = 0;
+    }
+    if dot > 255 {
+        dot = 255;
+    }
+    let shade = 40 + 215 * dot / 255;
+    return new TerrainSample {
+        ok: true, height: height, nx: nx, ny: ny, nz: nz, shade: shade, error: "",
+    };
+}
+
+// Walking-height alias: identical contract to TerrainHeight.
+pub fn TerrainHeightAt(t: Terrain, x: int64, z: int64) -> TerrainSample {
+    return TerrainHeight(t, x, z);
+}
+
+// Top-down lit heightmap into a caller rect. Returns pixels written.
+pub fn TerrainRender(t: Terrain, img: image.Image, x0: int64, y0: int64, vw: int64, vh: int64) -> int64 {
+    if !t.ok {
+        return 0;
+    }
+    if vw <= 0 || vh <= 0 {
+        t.error = "terrain: render rect must be positive sized";
+        return 0;
+    }
+    var amp = t.amplitude;
+    if amp < 1 {
+        amp = 1;
+    }
+    var step_w = vw - 1;
+    var step_h = vh - 1;
+    if step_w < 1 {
+        step_w = 1;
+    }
+    if step_h < 1 {
+        step_h = 1;
+    }
+    var y: int64 = 0;
+    while y < vh {
+        var x: int64 = 0;
+        while x < vw {
+            var wx = x * (t.w - 2) * 256 / step_w;
+            var wz = y * (t.h - 2) * 256 / step_h;
+            if t.lod > 1 {
+                let cx = wx / 256 / t.lod * t.lod;
+                let cz = wz / 256 / t.lod * t.lod;
+                wx = cx * 256;
+                wz = cz * 256;
+            }
+            let s = TerrainHeight(t, wx, wz);
+            if s.ok {
+                let hn = s.height * 256 / amp;
+                var r: int64 = 50;
+                var g: int64 = 120;
+                var b: int64 = 60;
+                if hn < -40 {
+                    r = 28; g = 66; b = 112;
+                } else if hn < 20 {
+                    r = 48; g = 118; b = 58;
+                } else if hn < 70 {
+                    r = 122; g = 112; b = 96;
+                } else {
+                    r = 224; g = 230; b = 236;
+                }
+                image.plot(img, x0 + x, y0 + y, r * s.shade / 255, g * s.shade / 255, b * s.shade / 255);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    return vw * vh;
+}

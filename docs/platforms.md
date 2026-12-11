@@ -7,7 +7,7 @@
 - `[blocked] 原因`：被缺失的 Wang/OS 能力卡住，必须写出具体缺口。
 
 本机事实（2026-12-10，Windows x64）：`wang targets` 实测 android / iOS / macOS 均报
-`missing compiler (cross C compiler)`，只有 windows ready。Wang 已有原生 FFI：解释器经 `Host::call_extern`，AOT 经 `ptr.resolve` / `ptr.call`（DLL 名必须是字符串字面量）。
+`missing compiler (cross C compiler)`，只有 windows ready。Wang 已有原生 FFI：解释器经 `Host::call_extern`，AOT 经 `Ptr.Resolve` / `ptr.call`（DLL 名必须是字符串字面量）。
 本机已用它真实加载 `vulkan-1.dll`。
 
 **执行口径**：wasm 产物**只服务 web（浏览器）目标**，是实验性单帧校验路径，不可实时；

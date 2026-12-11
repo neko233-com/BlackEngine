@@ -6,9 +6,9 @@
 
 - BlackEngine 全仓（`src` / `docs` / `tests`，`*.wang` / `*.md`）：**无任何** ray tracing / DLSS / NVAPI / DXR / BLAS / TLAS / raygen 代码。搜索到的 `RTX 2080 SUPER` 只是既有 Vulkan 文档里的硬件型号描述。
 - Wang 运行时 FFI（只读 `wang/docs/ffi.md`、`wang/agent-rule/specs/ffi-dllimport/spec.md`）：
-  - `ptr.resolve(dll, fn)` 解析 DLL 导出；`ptr.call_i32/i64/ptr/f64/void(fn, ...)` 裸调用。
+  - `Ptr.Resolve(dll, fn)` 解析 DLL 导出；`Ptr.CallI32/i64/ptr/f64/void(fn, ...)` 裸调用。
   - 参数上限：**整型+浮点总数 ≤ 14，浮点 ≤ 8**（checker 校验 fn + 最多 15 个 token）。本探测每次调用最多 4 参，远低于上限。
-  - `ptr.to_cstr` 在 native AOT 下**只接受字面量**——本文件所有 DLL 名与函数名均为字面量。
+  - `Ptr.ToCstr` 在 native AOT 下**只接受字面量**——本文件所有 DLL 名与函数名均为字面量。
   - 缺库 / 缺符号须显式报错，禁止静默降级。
   - Win64 / Linux x64 / ARM64 三套 ABI 槽位模型有 Rust 单测；仅 Windows x64 双侧实跑通过，其余平台未实跑。
 - 可复用的 Vulkan 设备扩展查询：`src/graphics/swapchain.wang::has_device_extension` 已实测 `vkEnumerateDeviceExtensionProperties`，`VkExtensionProperties` 布局为 `extensionName[256]@0 + specVersion@256`，stride **260**。本探测直接复用该布局（不修改 swapchain.wang）。

@@ -65,7 +65,7 @@ Unity UGUI（对照对象）的经典性能病是 per-widget draw call、每帧�
 
 ## 与 Wang 工具链的关系
 
-BlackEngine 是 Wang 的第一个真实消费者，本轮反向推动了 8 处语言/工具链修复（AOT 浮点 math 族、`List.join`、大字符串拼接、`sys.fs_seek`、跨模块结构体两趟预注册、`os.args()` 在 AOT 丢参、watch 真实 mtime、逐片元阴影所需的插值量）。这些改动在 wang 仓，不在本仓。
+BlackEngine 是 Wang 的第一个真实消费者，本轮反向推动了 8 处语言/工具链修复（AOT 浮点 math 族、`List.join`、大字符串拼接、`Sys.FsSeek`、跨模块结构体两趟预注册、`Os.Args()` 在 AOT 丢参、watch 真实 mtime、逐片元阴影所需的插值量）。这些改动在 wang 仓，不在本仓。
 
 ## 路线
 

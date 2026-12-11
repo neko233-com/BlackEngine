@@ -1,0 +1,955 @@
+// BlackEngine — SRP-style programmable build pipeline (pure Wang).
+//
+// Scope: deterministic orchestration only. Processors record and estimate
+// artifacts in memory; real compression, signing and platform SDK calls are
+// NOT performed ([planned] / [blocked]). No wall clock, no random source,
+// no global mutable state: every result is passed through arguments/returns.
+// Public API PascalCase so a build script reads like Unity SRP script code.
+
+import fs;
+
+@version("1")
+
+let DIGITS: string = "0123456789";
+let HEX: string = "0123456789abcdef";
+let REPORT_TAG: string = "srp-report-v1";
+let MANIFEST_TAG: string = "srp-manifest-v1";
+
+// ---- data -------------------------------------------------------------------
+
+/// One declarative build step. params is an explicit Map<string,string>;
+/// no function pointers, no closures: processors are selected by `kind` string.
+pub class BuildStep {
+    id: string;
+    kind: string;
+    enabled: bool;
+    deps: List<string>;
+    params: Map<string, string>;
+}
+
+/// Build inputs. `dry_run` is the only switch that suppresses disk writes.
+pub class BuildContext {
+    input: string;
+    output: string;
+    platform: string;
+    features: List<string>;
+    dry_run: bool;
+}
+
+pub class StepResult {
+    id: string;
+    kind: string;
+    status: string; // ok | skipped | failed
+    note: string;
+    bytes_before: int64;
+    bytes_after: int64;
+}
+
+pub class Artifact {
+    name: string;
+    bytes: int64;
+    producer: string;
+    note: string;
+}
+
+pub class BuildReport {
+    ok: bool;
+    platform: string;
+    dry_run: bool;
+    step_results: List<StepResult>;
+    artifacts: List<Artifact>;
+    bytes_in: int64;
+    bytes_out: int64;
+    errors: List<string>;
+    wrote: bool;
+    output_file: string;
+}
+
+pub class SrpPipeline {
+    steps: List<BuildStep>; // declaration order; execution uses SrpOrder
+}
+
+pub class SrpScript {
+    context: BuildContext;
+    pipeline: SrpPipeline;
+}
+
+/// Explicit per-platform capability. false + note = [planned]/[blocked],
+/// never a silent fallback.
+pub class PlatformCapability {
+    platform: string;
+    known: bool;
+    can_copy: bool;
+    can_compress: bool;
+    can_strip: bool;
+    can_prune: bool;
+    can_rename: bool;
+    can_manifest: bool;
+    can_sign: bool;
+    can_package: bool;
+    note: string;
+}
+
+// ---- deterministic text helpers --------------------------------------------
+
+pub fn SrpIntText(v: int64) -> string {
+    var x = v;
+    var neg = false;
+    if x < 0 {
+        neg = true;
+        x = -x;
+    }
+    if x == 0 { return "0"; }
+    var parts: List<int64> = List.New();
+    while x > 0 {
+        parts.Push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    if neg { out = "-"; }
+    var k = parts.Len() - 1;
+    while k >= 0 {
+        out = out + DIGITS.Substr(parts.Get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
+
+fn SrpBoolText(v: bool) -> string {
+    if v { return "true"; }
+    return "false";
+}
+
+fn SrpBoolOf(v: string) -> bool {
+    let s = v.Trim();
+    if s == "true" { return true; }
+    if s == "yes" { return true; }
+    if s == "1" { return true; }
+    return false;
+}
+
+pub fn SrpSplitCsv(text: string) -> List<string> {
+    var out: List<string> = List.New();
+    let t = text.Trim();
+    if t.Len() == 0 { return out; }
+    let parts = t.Split(",");
+    var i: int64 = 0;
+    while i < parts.Len() {
+        let p = parts.Get(i as int32).Trim();
+        if p.Len() > 0 { out.Push(p); }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn SrpJoinCsv(xs: List<string>) -> string {
+    var out = "";
+    var i: int64 = 0;
+    while i < xs.Len() {
+        if i > 0 { out = out + ","; }
+        out = out + xs.Get(i as int32);
+        i += 1;
+    }
+    return out;
+}
+
+fn SrpContains(xs: List<string>, s: string) -> bool {
+    var i: int64 = 0;
+    while i < xs.Len() {
+        if xs.Get(i as int32) == s { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+/// Deterministic key order. Map.Keys() order is not contractual under AOT.
+fn SrpSortedKeys(m: Map<string, string>, out: List<string>) {
+    out.Clear();
+    let ks = m.Keys();
+    var i: int64 = 0;
+    while i < ks.Len() {
+        out.Push(ks.Get(i as int32));
+        i += 1;
+    }
+    // insertion sort, stable, no comparators/function pointers
+    i = 1;
+    while i < out.Len() {
+        let v = out.Get(i as int32);
+        var j = i - 1;
+        var moving = true;
+        while j >= 0 && moving {
+            if out.Get(j as int32) > v {
+                out.Set((j + 1) as int32, out.Get(j as int32));
+                j -= 1;
+            } else {
+                moving = false;
+            }
+        }
+        out.Set((j + 1) as int32, v);
+        i += 1;
+    }
+}
+
+fn SrpHexDigit(ch: string) -> int64 {
+    let i = HEX.IndexOf(ch);
+    if i < 0 { return 0; }
+    return i;
+}
+
+/// Stable bounded hash: first 8 nibbles of SHA256, no random/wall clock.
+fn SrpHash(s: string) -> int64 {
+    let h = Crypto.Sha256(s);
+    var v: int64 = 0;
+    var i: int64 = 0;
+    while i < 8 {
+        v = v * 16 + SrpHexDigit(h.Substr(i as int32, 1));
+        i += 1;
+    }
+    return v % 1000003;
+}
+
+/// Synthetic byte estimate. Real file sizes/codec output are [planned].
+fn SrpByteEstimate(name: string, platform: string) -> int64 {
+    let base = 4096 + name.Len() * 64;
+    return base + SrpHash(name + "|" + platform) % 4096;
+}
+
+fn SrpBaseName(path: string) -> string {
+    let s = path.Replace("\\", "/");
+    let parts = s.Split("/");
+    return parts.Get((parts.Len() - 1) as int32);
+}
+
+fn SrpTotalBytes(xs: List<Artifact>) -> int64 {
+    var total: int64 = 0;
+    var i: int64 = 0;
+    while i < xs.Len() {
+        total = total + xs.Get(i as int32).bytes;
+        i += 1;
+    }
+    return total;
+}
+
+// ---- construction -----------------------------------------------------------
+
+pub fn SrpParamsNew() -> Map<string, string> {
+    return Map.New();
+}
+
+pub fn SrpParamSet(params: Map<string, string>, key: string, value: string) {
+    params.Set(key, value);
+}
+
+pub fn SrpStepNew(id: string, kind: string, enabled: bool, deps: List<string>, params: Map<string, string>) -> BuildStep {
+    return new BuildStep {
+        id: id,
+        kind: kind,
+        enabled: enabled,
+        deps: deps,
+        params: params,
+    };
+}
+
+pub fn SrpStepParam(step: BuildStep, key: string, value: string) {
+    step.params.Set(key, value);
+}
+
+fn SrpParamGet(step: BuildStep, key: string) -> string {
+    if step.params.Has(key) { return step.params.Get(key); }
+    return "";
+}
+
+pub fn SrpDepsNew(csv: string) -> List<string> {
+    return SrpSplitCsv(csv);
+}
+
+pub fn SrpPipelineNew() -> SrpPipeline {
+    return new SrpPipeline { steps: List.New() };
+}
+
+/// Returns false on duplicate id (ids are the graph's only handles).
+pub fn SrpStepAdd(pipeline: SrpPipeline, step: BuildStep) -> bool {
+    if SrpFindStepIndex(pipeline, step.id) >= 0 { return false; }
+    pipeline.steps.Push(step);
+    return true;
+}
+
+pub fn SrpFindStepIndex(pipeline: SrpPipeline, id: string) -> int64 {
+    var i: int64 = 0;
+    while i < pipeline.steps.Len() {
+        if pipeline.steps.Get(i as int32).id == id { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn SrpContextNew(input: string, output: string, platform: string, features_csv: string, dry_run: bool) -> BuildContext {
+    return new BuildContext {
+        input: input,
+        output: output,
+        platform: platform,
+        features: SrpSplitCsv(features_csv),
+        dry_run: dry_run,
+    };
+}
+
+pub fn SrpContextFeature(ctx: BuildContext, feature: string) {
+    let f = feature.Trim();
+    if f.Len() > 0 && SrpContains(ctx.features, f) == false { ctx.features.Push(f); }
+}
+
+pub fn SrpKinds() -> List<string> {
+    var xs: List<string> = List.New();
+    xs.Push("copy");
+    xs.Push("compress");
+    xs.Push("strip");
+    xs.Push("prune");
+    xs.Push("rename");
+    xs.Push("manifest");
+    xs.Push("sign");
+    xs.Push("dryrun");
+    return xs;
+}
+
+// ---- platform capability matrix --------------------------------------------
+
+pub fn SrpCapability(platform: string) -> PlatformCapability {
+    var cap = new PlatformCapability {
+        platform: platform,
+        known: false,
+        can_copy: false,
+        can_compress: false,
+        can_strip: false,
+        can_prune: false,
+        can_rename: false,
+        can_manifest: false,
+        can_sign: false,
+        can_package: false,
+        note: "",
+    };
+    if platform == "windows" {
+        cap.known = true;
+        cap.can_copy = true;
+        cap.can_compress = true;
+        cap.can_strip = true;
+        cap.can_prune = true;
+        cap.can_rename = true;
+        cap.can_manifest = true;
+        cap.can_package = true;
+        cap.note = "windows x64 native package; real Authenticode signing [planned]";
+        return cap;
+    }
+    if platform == "linux" {
+        cap.known = true;
+        cap.can_copy = true;
+        cap.can_compress = true;
+        cap.can_strip = true;
+        cap.can_prune = true;
+        cap.can_rename = true;
+        cap.can_manifest = true;
+        cap.can_package = true;
+        cap.note = "linux x64 native package; real signing [planned]";
+        return cap;
+    }
+    if platform == "android" {
+        cap.known = true;
+        cap.can_copy = true;
+        cap.can_compress = true;
+        cap.can_strip = true;
+        cap.can_prune = true;
+        cap.can_rename = true;
+        cap.can_manifest = true;
+        cap.note = "[blocked] APK packaging/signing needs Android SDK + NDK; not wired in this lane";
+        return cap;
+    }
+    if platform == "ios" {
+        cap.known = true;
+        cap.can_copy = true;
+        cap.can_compress = true;
+        cap.can_strip = true;
+        cap.can_prune = true;
+        cap.can_rename = true;
+        cap.can_manifest = true;
+        cap.note = "[blocked] IPA packaging/codesign needs Xcode; not wired in this lane";
+        return cap;
+    }
+    if platform == "web" {
+        cap.known = true;
+        cap.can_copy = true;
+        cap.can_compress = true;
+        cap.can_strip = true;
+        cap.can_prune = true;
+        cap.can_rename = true;
+        cap.can_manifest = true;
+        cap.note = "[planned] wasm bundle packaging not wired in this lane";
+        return cap;
+    }
+    cap.note = "unsupported platform: expected windows|linux|android|ios|web";
+    return cap;
+}
+
+fn SrpKindKnown(kind: string) -> bool {
+    if kind == "copy" { return true; }
+    if kind == "compress" { return true; }
+    if kind == "strip" { return true; }
+    if kind == "prune" { return true; }
+    if kind == "rename" { return true; }
+    if kind == "manifest" { return true; }
+    if kind == "sign" { return true; }
+    if kind == "dryrun" { return true; }
+    return false;
+}
+
+fn SrpCapabilityAllows(cap: PlatformCapability, kind: string) -> bool {
+    if kind == "copy" { return cap.can_copy; }
+    if kind == "compress" { return cap.can_compress; }
+    if kind == "strip" { return cap.can_strip; }
+    if kind == "prune" { return cap.can_prune; }
+    if kind == "rename" { return cap.can_rename; }
+    if kind == "manifest" { return cap.can_manifest; }
+    if kind == "sign" { return cap.can_sign; }
+    if kind == "dryrun" { return true; }
+    return false;
+}
+
+// ---- step graph: deterministic topological order + cycle detection ---------
+
+pub fn SrpOrder(pipeline: SrpPipeline, out_order: List<string>, out_error: List<string>) -> bool {
+    out_order.Clear();
+    out_error.Clear();
+    let n = pipeline.steps.Len();
+    var indeg: List<int64> = List.New();
+    var i: int64 = 0;
+    while i < n {
+        indeg.Push(0);
+        i += 1;
+    }
+    // validate ids and deps, build in-degrees
+    i = 0;
+    while i < n {
+        let step = pipeline.steps.Get(i as int32);
+        var k: int64 = 0;
+        while k < i {
+            if pipeline.steps.Get(k as int32).id == step.id {
+                out_error.Push("srp: duplicate step id `" + step.id + "`");
+                return false;
+            }
+            k += 1;
+        }
+        k = 0;
+        while k < step.deps.Len() {
+            let dep = step.deps.Get(k as int32);
+            if SrpFindStepIndex(pipeline, dep) < 0 {
+                out_error.Push("srp: step `" + step.id + "` depends on unknown step `" + dep + "`");
+                return false;
+            }
+            indeg.Set(i as int32, indeg.Get(i as int32) + 1);
+            k += 1;
+        }
+        i += 1;
+    }
+    // Kahn, stable by declaration order
+    var q: List<int64> = List.New();
+    i = 0;
+    while i < n {
+        if indeg.Get(i as int32) == 0 { q.Push(i); }
+        i += 1;
+    }
+    var head: int64 = 0;
+    while head < q.Len() {
+        let idx = q.Get(head as int32);
+        head += 1;
+        let done_id = pipeline.steps.Get(idx as int32).id;
+        out_order.Push(done_id);
+        i = 0;
+        while i < n {
+            if indeg.Get(i as int32) > 0 {
+                let target = pipeline.steps.Get(i as int32);
+                var d: int64 = 0;
+                while d < target.deps.Len() {
+                    if target.deps.Get(d as int32) == done_id {
+                        let v = indeg.Get(i as int32) - 1;
+                        indeg.Set(i as int32, v);
+                        if v == 0 { q.Push(i); }
+                    }
+                    d += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+    if out_order.Len() != n {
+        var names = "";
+        i = 0;
+        while i < n {
+            let sid = pipeline.steps.Get(i as int32).id;
+            if SrpContains(out_order, sid) == false {
+                if names.Len() > 0 { names = names + ","; }
+                names = names + sid;
+            }
+            i += 1;
+        }
+        out_error.Push("srp: dependency cycle among steps: " + names);
+        return false;
+    }
+    return true;
+}
+
+// ---- processors: id + if-chain, no function pointers -----------------------
+
+fn SrpResultNew(step: BuildStep, before: int64) -> StepResult {
+    return new StepResult {
+        id: step.id,
+        kind: step.kind,
+        status: "ok",
+        note: "",
+        bytes_before: before,
+        bytes_after: before,
+    };
+}
+
+fn SrpProcCopy(step: BuildStep, ctx: BuildContext, artifacts: List<Artifact>, before: int64) -> StepResult {
+    var r = SrpResultNew(step, before);
+    let src = SrpParamGet(step, "src");
+    if src.Len() == 0 {
+        r.status = "failed";
+        r.note = "srp: step `" + step.id + "` (copy) missing required param `src`";
+        return r;
+    }
+    var name = SrpParamGet(step, "dst");
+    if name.Len() == 0 { name = SrpBaseName(src); }
+    artifacts.Push(new Artifact {
+        name: name,
+        bytes: SrpByteEstimate(name, ctx.platform),
+        producer: step.id,
+        note: "[planned] copy recorded in memory; no file read",
+    });
+    r.note = "copy " + src + " -> " + name + " (in memory)";
+    return r;
+}
+
+fn SrpProcCompress(step: BuildStep, artifacts: List<Artifact>, before: int64) -> StepResult {
+    var r = SrpResultNew(step, before);
+    if artifacts.Len() == 0 {
+        r.status = "failed";
+        r.note = "srp: step `" + step.id + "` (compress) has no artifacts";
+        return r;
+    }
+    var i: int64 = 0;
+    while i < artifacts.Len() {
+        let a = artifacts.Get(i as int32);
+        a.bytes = (a.bytes * 3) / 4;
+        a.note = a.note + ",[planned] compressed 3/4 (no real codec)";
+        i += 1;
+    }
+    r.note = "compression estimate applied to " + ToString(artifacts.Len()) + " artifact(s)";
+    return r;
+}
+
+fn SrpProcStrip(step: BuildStep, artifacts: List<Artifact>, before: int64) -> StepResult {
+    var r = SrpResultNew(step, before);
+    if artifacts.Len() == 0 {
+        r.status = "failed";
+        r.note = "srp: step `" + step.id + "` (strip) has no artifacts";
+        return r;
+    }
+    var i: int64 = 0;
+    while i < artifacts.Len() {
+        let a = artifacts.Get(i as int32);
+        a.bytes = (a.bytes * 9) / 10;
+        a.note = a.note + ",[planned] symbol strip 9/10";
+        i += 1;
+    }
+    r.note = "strip estimate applied to " + ToString(artifacts.Len()) + " artifact(s)";
+    return r;
+}
+
+fn SrpProcPrune(step: BuildStep, artifacts: List<Artifact>, before: int64) -> StepResult {
+    var r = SrpResultNew(step, before);
+    let match = SrpParamGet(step, "match");
+    if match.Len() == 0 {
+        r.status = "failed";
+        r.note = "srp: step `" + step.id + "` (prune) missing required param `match`";
+        return r;
+    }
+    var kept: List<Artifact> = List.New();
+    var removed: int64 = 0;
+    var i: int64 = 0;
+    while i < artifacts.Len() {
+        let a = artifacts.Get(i as int32);
+        if a.name.Contains(match) {
+            removed += 1;
+        } else {
+            kept.Push(a);
+        }
+        i += 1;
+    }
+    artifacts.Clear();
+    i = 0;
+    while i < kept.Len() {
+        artifacts.Push(kept.Get(i as int32));
+        i += 1;
+    }
+    r.note = "pruned " + ToString(removed) + " artifact(s) matching `" + match + "`";
+    return r;
+}
+
+fn SrpProcRename(step: BuildStep, artifacts: List<Artifact>, before: int64) -> StepResult {
+    var r = SrpResultNew(step, before);
+    let from = SrpParamGet(step, "from");
+    let to = SrpParamGet(step, "to");
+    if from.Len() == 0 || to.Len() == 0 {
+        r.status = "failed";
+        r.note = "srp: step `" + step.id + "` (rename) requires params `from` and `to`";
+        return r;
+    }
+    var found = false;
+    var i: int64 = 0;
+    while i < artifacts.Len() && found == false {
+        let a = artifacts.Get(i as int32);
+        if a.name == from {
+            a.name = to;
+            a.note = a.note + ",renamed";
+            found = true;
+        }
+        i += 1;
+    }
+    if found == false {
+        r.status = "failed";
+        r.note = "srp: step `" + step.id + "` (rename) no artifact named `" + from + "`";
+        return r;
+    }
+    r.note = "renamed " + from + " -> " + to;
+    return r;
+}
+
+fn SrpProcManifest(step: BuildStep, ctx: BuildContext, artifacts: List<Artifact>, before: int64) -> StepResult {
+    var r = SrpResultNew(step, before);
+    var name = SrpParamGet(step, "name");
+    if name.Len() == 0 { name = "build.srp-manifest.txt"; }
+    let text = SrpArtifactsText(ctx, artifacts);
+    artifacts.Push(new Artifact {
+        name: name,
+        bytes: text.Len(),
+        producer: step.id,
+        note: "[planned] manifest text generated in memory",
+    });
+    r.note = "manifest `" + name + "` generated (" + ToString(text.Len()) + " chars)";
+    return r;
+}
+
+fn SrpProcSign(step: BuildStep, ctx: BuildContext, cap: PlatformCapability, artifacts: List<Artifact>, before: int64) -> StepResult {
+    var r = SrpResultNew(step, before);
+    var name = SrpParamGet(step, "name");
+    if name.Len() == 0 { name = "signature.srp"; }
+    if ctx.dry_run == false && cap.can_sign == false {
+        r.status = "failed";
+        r.note = "srp: step `" + step.id + "` (sign) unavailable on `" + ctx.platform + "`: " + cap.note;
+        return r;
+    }
+    artifacts.Push(new Artifact {
+        name: name,
+        bytes: 256,
+        producer: step.id,
+        note: "[planned] signature marker only; no platform SDK call",
+    });
+    r.note = "signature marker `" + name + "` recorded (planned, no SDK call)";
+    return r;
+}
+
+fn SrpProcDryrun(step: BuildStep, ctx: BuildContext, artifacts: List<Artifact>, before: int64) -> StepResult {
+    var r = SrpResultNew(step, before);
+    r.note = "dry-run step: " + ToString(artifacts.Len()) + " artifact(s), 0 disk write(s)";
+    if ctx.dry_run == false { r.note = r.note + " (live context: no-op marker)"; }
+    return r;
+}
+
+fn SrpApplyStep(step: BuildStep, ctx: BuildContext, cap: PlatformCapability, artifacts: List<Artifact>, before: int64) -> StepResult {
+    var r: StepResult = SrpResultNew(step, before);
+    if step.kind == "copy" {
+        r = SrpProcCopy(step, ctx, artifacts, before);
+    } else if step.kind == "compress" {
+        r = SrpProcCompress(step, artifacts, before);
+    } else if step.kind == "strip" {
+        r = SrpProcStrip(step, artifacts, before);
+    } else if step.kind == "prune" {
+        r = SrpProcPrune(step, artifacts, before);
+    } else if step.kind == "rename" {
+        r = SrpProcRename(step, artifacts, before);
+    } else if step.kind == "manifest" {
+        r = SrpProcManifest(step, ctx, artifacts, before);
+    } else if step.kind == "sign" {
+        r = SrpProcSign(step, ctx, cap, artifacts, before);
+    } else if step.kind == "dryrun" {
+        r = SrpProcDryrun(step, ctx, artifacts, before);
+    } else {
+        r.status = "failed";
+        r.note = "srp: step `" + step.id + "` has unknown kind `" + step.kind + "`";
+    }
+    r.bytes_after = SrpTotalBytes(artifacts);
+    return r;
+}
+
+// ---- report serialization ---------------------------------------------------
+
+fn SrpArtifactsText(ctx: BuildContext, artifacts: List<Artifact>) -> string {
+    var s = MANIFEST_TAG + "\n";
+    s = s + "platform: " + ctx.platform + "\n";
+    s = s + "artifact_count: " + ToString(artifacts.Len()) + "\n";
+    var i: int64 = 0;
+    while i < artifacts.Len() {
+        let a = artifacts.Get(i as int32);
+        s = s + "artifact: " + a.name + "|" + SrpIntText(a.bytes) + "|" + a.producer + "|" + a.note + "\n";
+        i += 1;
+    }
+    return s;
+}
+
+/// Fixed-key-order report text. Same context + pipeline => same bytes.
+pub fn SrpReportText(report: BuildReport) -> string {
+    var s = REPORT_TAG + "\n";
+    s = s + "ok: " + SrpBoolText(report.ok) + "\n";
+    s = s + "platform: " + report.platform + "\n";
+    s = s + "dry_run: " + SrpBoolText(report.dry_run) + "\n";
+    s = s + "bytes_in: " + SrpIntText(report.bytes_in) + "\n";
+    s = s + "bytes_out: " + SrpIntText(report.bytes_out) + "\n";
+    s = s + "wrote: " + SrpBoolText(report.wrote) + "\n";
+    s = s + "output_file: " + report.output_file + "\n";
+    var i: int64 = 0;
+    while i < report.step_results.Len() {
+        let r = report.step_results.Get(i as int32);
+        s = s + "step: " + r.id + "|" + r.kind + "|" + r.status + "|" + SrpIntText(r.bytes_before) + "|" + SrpIntText(r.bytes_after) + "|" + r.note + "\n";
+        i += 1;
+    }
+    i = 0;
+    while i < report.artifacts.Len() {
+        let a = report.artifacts.Get(i as int32);
+        s = s + "artifact: " + a.name + "|" + SrpIntText(a.bytes) + "|" + a.producer + "|" + a.note + "\n";
+        i += 1;
+    }
+    i = 0;
+    while i < report.errors.Len() {
+        s = s + "error: " + report.errors.Get(i as int32) + "\n";
+        i += 1;
+    }
+    return s;
+}
+
+/// Manifest written to disk on a live, package-capable run.
+pub fn SrpManifestText(report: BuildReport) -> string {
+    var s = MANIFEST_TAG + "\n";
+    s = s + "ok: " + SrpBoolText(report.ok) + "\n";
+    s = s + "platform: " + report.platform + "\n";
+    s = s + "bytes_out: " + SrpIntText(report.bytes_out) + "\n";
+    s = s + "artifact_count: " + ToString(report.artifacts.Len()) + "\n";
+    var i: int64 = 0;
+    while i < report.artifacts.Len() {
+        let a = report.artifacts.Get(i as int32);
+        s = s + "artifact: " + a.name + "|" + SrpIntText(a.bytes) + "\n";
+        i += 1;
+    }
+    return s;
+}
+
+// ---- execution --------------------------------------------------------------
+
+pub fn SrpExecute(pipeline: SrpPipeline, ctx: BuildContext) -> BuildReport {
+    var report = new BuildReport {
+        ok: true,
+        platform: ctx.platform,
+        dry_run: ctx.dry_run,
+        step_results: List.New(),
+        artifacts: List.New(),
+        bytes_in: 0,
+        bytes_out: 0,
+        errors: List.New(),
+        wrote: false,
+        output_file: "",
+    };
+    let cap = SrpCapability(ctx.platform);
+    if cap.known == false {
+        report.ok = false;
+        report.errors.Push("srp: " + cap.note);
+        return report;
+    }
+    var order: List<string> = List.New();
+    var order_error: List<string> = List.New();
+    if SrpOrder(pipeline, order, order_error) == false {
+        report.ok = false;
+        var i: int64 = 0;
+        while i < order_error.Len() {
+            report.errors.Push(order_error.Get(i as int32));
+            i += 1;
+        }
+        return report;
+    }
+    // virtual input artifact: deterministic estimate, no file read
+    let seed_name = SrpBaseName(ctx.input);
+    report.artifacts.Push(new Artifact {
+        name: seed_name,
+        bytes: SrpByteEstimate(ctx.input, ctx.platform),
+        producer: "input",
+        note: "input stub; no file bytes read",
+    });
+    report.bytes_in = SrpTotalBytes(report.artifacts);
+
+    var oi: int64 = 0;
+    while oi < order.Len() && report.ok {
+        let id = order.Get(oi as int32);
+        let step = pipeline.steps.Get(SrpFindStepIndex(pipeline, id) as int32);
+        if step.enabled == false {
+            report.step_results.Push(new StepResult {
+                id: step.id,
+                kind: step.kind,
+                status: "skipped",
+                note: "disabled step",
+                bytes_before: SrpTotalBytes(report.artifacts),
+                bytes_after: SrpTotalBytes(report.artifacts),
+            });
+        } else {
+            let before = SrpTotalBytes(report.artifacts);
+            if SrpKindKnown(step.kind) && SrpCapabilityAllows(cap, step.kind) == false && step.kind != "sign" {
+                report.ok = false;
+                report.errors.Push("srp: step `" + step.id + "` kind `" + step.kind + "` unavailable on `" + ctx.platform + "`: " + cap.note);
+                report.step_results.Push(new StepResult {
+                    id: step.id,
+                    kind: step.kind,
+                    status: "failed",
+                    note: report.errors.Get((report.errors.Len() - 1) as int32),
+                    bytes_before: before,
+                    bytes_after: before,
+                });
+            } else {
+                let r = SrpApplyStep(step, ctx, cap, report.artifacts, before);
+                report.step_results.Push(r);
+                if r.status == "failed" {
+                    report.ok = false;
+                    report.errors.Push(r.note);
+                }
+            }
+        }
+        oi += 1;
+    }
+    report.bytes_out = SrpTotalBytes(report.artifacts);
+
+    // dry-run never touches disk. Live run writes only a manifest text file;
+    // real codec/signature/platform SDK calls remain [planned]/[blocked].
+    if report.ok && ctx.dry_run == false {
+        if cap.can_package == false {
+            report.ok = false;
+            report.errors.Push("srp: platform `" + ctx.platform + "` cannot materialize artifacts: " + cap.note);
+        } else {
+            fs.mkdir_all(ctx.output);
+            let path = fs.join(ctx.output, "build.srp-manifest.txt");
+            fs.write_text(path, SrpManifestText(report));
+            report.wrote = true;
+            report.output_file = path;
+        }
+    }
+    return report;
+}
+
+// ---- deterministic text subset: key: value + [section] + comma lists --------
+
+fn SrpIsSection(line: string) -> bool {
+    if line.Len() < 2 { return false; }
+    if line.Substr(0, 1) != "[" { return false; }
+    if line.Substr((line.Len() - 1) as int32, 1) != "]" { return false; }
+    return true;
+}
+
+fn SrpParamsFromCsv(text: string) -> Map<string, string> {
+    let m: Map<string, string> = Map.New();
+    let xs = SrpSplitCsv(text);
+    var i: int64 = 0;
+    while i < xs.Len() {
+        let item = xs.Get(i as int32);
+        let eq = item.IndexOf("=");
+        if eq > 0 {
+            let k = item.Substr(0, eq as int32).Trim();
+            let v = item.Substr((eq + 1) as int32, (item.Len() - eq - 1) as int32).Trim();
+            if k.Len() > 0 { m.Set(k, v); }
+        }
+        i += 1;
+    }
+    return m;
+}
+
+/// Parse the small build-script subset. Unknown keys ignored; # starts a comment.
+pub fn SrpFromText(text: string) -> SrpScript {
+    var ctx = SrpContextNew("", "", "", "", true);
+    var pipeline = SrpPipelineNew();
+    var cur: BuildStep = SrpStepNew("", "", true, List.New(), SrpParamsNew());
+    var have = false;
+    var section = "";
+    let lines = text.Split("\n");
+    var i: int64 = 0;
+    while i < lines.Len() {
+        var line = lines.Get(i as int32).Trim();
+        let hash = line.IndexOf("#");
+        if hash >= 0 { line = line.Substr(0, hash as int32).Trim(); }
+        if SrpIsSection(line) {
+            if section == "step" && have { SrpStepAdd(pipeline, cur); }
+            section = line.Substr(1 as int32, (line.Len() - 2) as int32).Trim();
+            have = false;
+            if section == "step" { cur = SrpStepNew("", "", true, List.New(), SrpParamsNew()); }
+            i += 1;
+            continue;
+        }
+        if line.Len() == 0 { i += 1; continue; }
+        let colon = line.IndexOf(":");
+        if colon <= 0 { i += 1; continue; }
+        let key = line.Substr(0, colon as int32).Trim();
+        let value = line.Substr((colon + 1) as int32, (line.Len() - colon - 1) as int32).Trim();
+        if section == "context" {
+            if key == "input" { ctx.input = value; }
+            if key == "output" { ctx.output = value; }
+            if key == "platform" { ctx.platform = value; }
+            if key == "features" { ctx.features = SrpSplitCsv(value); }
+            if key == "dry_run" { ctx.dry_run = SrpBoolOf(value); }
+        } else if section == "step" {
+            have = true;
+            if key == "id" { cur.id = value; }
+            if key == "kind" { cur.kind = value; }
+            if key == "enabled" { cur.enabled = SrpBoolOf(value); }
+            if key == "deps" { cur.deps = SrpSplitCsv(value); }
+            if key == "params" { cur.params = SrpParamsFromCsv(value); }
+        }
+        i += 1;
+    }
+    if section == "step" && have { SrpStepAdd(pipeline, cur); }
+    return new SrpScript { context: ctx, pipeline: pipeline };
+}
+
+/// Canonical serialization: fixed section/key order, params sorted by key.
+pub fn SrpToText(script: SrpScript) -> string {
+    let ctx = script.context;
+    var s = "[context]\n";
+    s = s + "input: " + ctx.input + "\n";
+    s = s + "output: " + ctx.output + "\n";
+    s = s + "platform: " + ctx.platform + "\n";
+    s = s + "features: " + SrpJoinCsv(ctx.features) + "\n";
+    s = s + "dry_run: " + SrpBoolText(ctx.dry_run) + "\n";
+    var i: int64 = 0;
+    while i < script.pipeline.steps.Len() {
+        let step = script.pipeline.steps.Get(i as int32);
+        s = s + "\n[step]\n";
+        s = s + "id: " + step.id + "\n";
+        s = s + "kind: " + step.kind + "\n";
+        s = s + "enabled: " + SrpBoolText(step.enabled) + "\n";
+        s = s + "deps: " + SrpJoinCsv(step.deps) + "\n";
+        var keys: List<string> = List.New();
+        SrpSortedKeys(step.params, keys);
+        var params_text = "";
+        var k: int64 = 0;
+        while k < keys.Len() {
+            if k > 0 { params_text = params_text + ","; }
+            let key = keys.Get(k as int32);
+            params_text = params_text + key + "=" + step.params.Get(key);
+            k += 1;
+        }
+        s = s + "params: " + params_text + "\n";
+        i += 1;
+    }
+    return s;
+}

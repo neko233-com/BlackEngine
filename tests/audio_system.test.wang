@@ -1,0 +1,316 @@
+// BlackEngine audio system tests — deterministic fixed-point DSP checks.
+// Small frame counts: interpreter suite is ~900x slower than native AOT.
+
+import "../src/audio/audio_system.wang" as audio;
+
+@version("1")
+
+fn bytes_text(b: List<int64>) -> string {
+    var t: string = "";
+    var i: int64 = 0;
+    while i < b.Len() {
+        t = t + ToString(b.Get(i as int32)) + ",";
+        i += 1;
+    }
+    return t;
+}
+
+@test
+fn single_source_mix_is_exact() {
+    let s = audio.AudioNew(4, 16);
+    let pcm: List<int64> = List.New();
+    pcm.Push(1000);
+    pcm.Push(-1000);
+    AssertEq(audio.AudioLoadClip(s, 7, 44100, pcm), 7);
+    AssertEq(audio.AudioClipSampleRate(s, 7), 44100);
+    AssertEq(audio.AudioClipLength(s, 7), 2);
+
+    let v = audio.AudioPlay(s, 7, 1, false);
+    AssertEq(v, 0);
+    AssertEq(audio.AudioSourcePosition(s, v), 0);
+
+    let bytes = audio.AudioMix(s, 2);
+    AssertEq(bytes.Len(), 8);
+    // 1000 = 0x03E8 -> E8 03; -1000 = 0xFC18 -> 18 FC, both channels.
+    AssertEq(bytes.Get(0), 232);
+    AssertEq(bytes.Get(1), 3);
+    AssertEq(bytes.Get(2), 232);
+    AssertEq(bytes.Get(3), 3);
+    AssertEq(bytes.Get(4), 24);
+    AssertEq(bytes.Get(5), 252);
+    AssertEq(bytes.Get(6), 24);
+    AssertEq(bytes.Get(7), 252);
+    AssertEq(audio.AudioBytesWritten(s), 8);
+    Assert(audio.AudioStats(s).Contains("mixes=1"));
+    // Position reaches the end after the last sample; the next mix stops it.
+    Assert(!audio.AudioSourceIsStopped(s, v));
+    let tail = audio.AudioMix(s, 1);
+    Assert(audio.AudioSourceIsStopped(s, v));
+    AssertEq(tail.Len(), 4);
+    AssertEq(tail.Get(0), 0);
+    AssertEq(tail.Get(3), 0);
+}
+
+@test
+fn two_sources_add_sample_by_sample() {
+    let s = audio.AudioNew(4, 4);
+    let a: List<int64> = List.New();
+    a.Push(1000);
+    let b: List<int64> = List.New();
+    b.Push(2000);
+    audio.AudioLoadClip(s, 1, 44100, a);
+    audio.AudioLoadClip(s, 2, 44100, b);
+    AssertEq(audio.AudioPlay(s, 1, 1, false), 0);
+    AssertEq(audio.AudioPlay(s, 2, 1, false), 1);
+    let bytes = audio.AudioMix(s, 1);
+    // 3000 = 0x0BB8 -> B8 0B.
+    AssertEq(bytes.Get(0), 184);
+    AssertEq(bytes.Get(1), 11);
+    AssertEq(bytes.Get(2), 184);
+    AssertEq(bytes.Get(3), 11);
+}
+
+@test
+fn pan_routes_to_one_channel() {
+    let s = audio.AudioNew(2, 4);
+    let pcm: List<int64> = List.New();
+    pcm.Push(10000);
+    audio.AudioLoadClip(s, 1, 44100, pcm);
+    let v = audio.AudioPlay(s, 1, 1, false);
+    Assert(audio.AudioSourceSetPan(s, v, audio.AudioPcmOne()));
+    let bytes = audio.AudioMix(s, 1);
+    AssertEq(bytes.Get(0), 0);
+    AssertEq(bytes.Get(1), 0);
+    // 10000 = 0x2710 -> 10 27 in the right channel.
+    AssertEq(bytes.Get(2), 16);
+    AssertEq(bytes.Get(3), 39);
+
+    let s2 = audio.AudioNew(2, 4);
+    let pcm2: List<int64> = List.New();
+    pcm2.Push(10000);
+    audio.AudioLoadClip(s2, 1, 44100, pcm2);
+    let v2 = audio.AudioPlay(s2, 1, 1, false);
+    audio.AudioSourceSetPan(s2, v2, 0 - audio.AudioPcmOne());
+    let bytes2 = audio.AudioMix(s2, 1);
+    AssertEq(bytes2.Get(0), 16);
+    AssertEq(bytes2.Get(1), 39);
+    AssertEq(bytes2.Get(2), 0);
+    AssertEq(bytes2.Get(3), 0);
+}
+
+@test
+fn pitch_resamples_by_integer_step() {
+    let s = audio.AudioNew(2, 4);
+    let pcm: List<int64> = List.New();
+    pcm.Push(1000);
+    pcm.Push(2000);
+    pcm.Push(3000);
+    pcm.Push(4000);
+    audio.AudioLoadClip(s, 1, 44100, pcm);
+    let v = audio.AudioPlay(s, 1, 1, false);
+    Assert(audio.AudioSourceSetPitch(s, v, audio.AudioPosOne() * 2));
+    let bytes = audio.AudioMix(s, 2);
+    // Step 2.0: frame 0 -> index 0 (1000), frame 1 -> index 2 (3000).
+    AssertEq(bytes.Get(0), 232);
+    AssertEq(bytes.Get(1), 3);
+    AssertEq(bytes.Get(4), 184);
+    AssertEq(bytes.Get(5), 11);
+
+    // Half speed: index 0,0,1,1.
+    let s2 = audio.AudioNew(2, 4);
+    let pcm2: List<int64> = List.New();
+    pcm2.Push(1000);
+    pcm2.Push(2000);
+    audio.AudioLoadClip(s2, 1, 44100, pcm2);
+    let v2 = audio.AudioPlay(s2, 1, 1, false);
+    audio.AudioSourceSetPitch(s2, v2, audio.AudioPosOne() / 2);
+    let bytes2 = audio.AudioMix(s2, 4);
+    AssertEq(bytes2.Get(0), 232);
+    AssertEq(bytes2.Get(4), 232);
+    AssertEq(bytes2.Get(8), 208);   // 2000 = 0x07D0 -> D0 07
+    AssertEq(bytes2.Get(9), 7);
+    AssertEq(bytes2.Get(12), 208);
+    AssertEq(bytes2.Get(13), 7);
+}
+
+@test
+fn looping_wraps_playback_position() {
+    let s = audio.AudioNew(2, 8);
+    let pcm: List<int64> = List.New();
+    pcm.Push(1000);
+    pcm.Push(-1000);
+    audio.AudioLoadClip(s, 1, 44100, pcm);
+    audio.AudioPlay(s, 1, 1, true);
+    let bytes = audio.AudioMix(s, 4);
+    AssertEq(bytes.Get(0), 232);
+    AssertEq(bytes.Get(1), 3);
+    AssertEq(bytes.Get(4), 24);
+    AssertEq(bytes.Get(5), 252);
+    AssertEq(bytes.Get(8), 232);
+    AssertEq(bytes.Get(9), 3);
+    AssertEq(bytes.Get(12), 24);
+    AssertEq(bytes.Get(13), 252);
+    Assert(!audio.AudioSourceIsStopped(s, 0));
+    // Two-frame clip wraps at 2 * POS_ONE; after 4 frames position is 2 * POS_ONE.
+    AssertEq(audio.AudioSourcePosition(s, 0), audio.AudioPosOne() * 2);
+}
+
+@test
+fn positive_addition_clamps_to_int16_max() {
+    let s = audio.AudioNew(2, 2);
+    let a: List<int64> = List.New();
+    a.Push(32767);
+    let b: List<int64> = List.New();
+    b.Push(32767);
+    audio.AudioLoadClip(s, 1, 44100, a);
+    audio.AudioLoadClip(s, 2, 44100, b);
+    audio.AudioPlay(s, 1, 1, false);
+    audio.AudioPlay(s, 2, 1, false);
+    let before = audio.AudioClamped(s);
+    let bytes = audio.AudioMix(s, 1);
+    AssertEq(bytes.Get(0), 255);
+    AssertEq(bytes.Get(1), 127);
+    AssertEq(bytes.Get(2), 255);
+    AssertEq(bytes.Get(3), 127);
+    AssertEq(audio.AudioClamped(s) - before, 2);
+}
+
+@test
+fn negative_addition_clamps_to_int16_min() {
+    let s = audio.AudioNew(2, 2);
+    let a: List<int64> = List.New();
+    a.Push(0 - 32768);
+    let b: List<int64> = List.New();
+    b.Push(0 - 32768);
+    audio.AudioLoadClip(s, 1, 44100, a);
+    audio.AudioLoadClip(s, 2, 44100, b);
+    audio.AudioPlay(s, 1, 1, false);
+    audio.AudioPlay(s, 2, 1, false);
+    let bytes = audio.AudioMix(s, 1);
+    AssertEq(bytes.Get(0), 0);
+    AssertEq(bytes.Get(1), 128);
+    AssertEq(bytes.Get(2), 0);
+    AssertEq(bytes.Get(3), 128);
+}
+
+@test
+fn bus_gain_scales_deterministically() {
+    let s = audio.AudioNew(2, 2);
+    let pcm: List<int64> = List.New();
+    pcm.Push(1000);
+    audio.AudioLoadClip(s, 1, 44100, pcm);
+    audio.AudioPlay(s, 1, 1, false);
+    Assert(audio.AudioSetBusGain(s, 1, audio.AudioPcmOne() / 2));
+    let bytes = audio.AudioMix(s, 1);
+    // 1000 * 0.5 = 500 = 0x01F4 -> F4 01.
+    AssertEq(bytes.Get(0), 244);
+    AssertEq(bytes.Get(1), 1);
+}
+
+@test
+fn listener_3d_pan_places_source_right_and_left() {
+    let s = audio.AudioNew(2, 2);
+    let pcm: List<int64> = List.New();
+    pcm.Push(1000);
+    audio.AudioLoadClip(s, 1, 44100, pcm);
+    audio.AudioSetListener(s, 0, 0, 0,
+        0, 0, audio.AudioPcmOne(),
+        0, audio.AudioPcmOne(), 0);
+
+    let r = audio.AudioPlay(s, 1, 1, true);
+    Assert(audio.AudioSourceSetSpatial(s, r, true));
+    Assert(audio.AudioSourceSetPosition(s, r, 1000, 0, 0));
+    Assert(audio.AudioSourceEffectivePan(s, r) >= audio.AudioPcmOne() - 32);
+
+    let l = audio.AudioPlay(s, 1, 1, true);
+    audio.AudioSourceSetSpatial(s, l, true);
+    audio.AudioSourceSetPosition(s, l, 0 - 1000, 0, 0);
+    Assert(audio.AudioSourceEffectivePan(s, l) <= 0 - audio.AudioPcmOne() + 32);
+}
+
+fn run_dsp() -> string {
+    let s = audio.AudioNew(4, 8);
+    let a: List<int64> = List.New();
+    a.Push(1000);
+    a.Push(0 - 2000);
+    a.Push(3000);
+    let b: List<int64> = List.New();
+    b.Push(500);
+    b.Push(0 - 500);
+    audio.AudioLoadClip(s, 1, 44100, a);
+    audio.AudioLoadClip(s, 2, 22050, b);
+    let v1 = audio.AudioPlay(s, 1, 1, true);
+    let v2 = audio.AudioPlay(s, 2, 2, false);
+    audio.AudioSourceSetVolume(s, v1, audio.AudioPcmOne() / 2);
+    audio.AudioSourceSetPan(s, v1, audio.AudioPcmOne() / 4);
+    audio.AudioSourceSetPitch(s, v2, audio.AudioPosOne() * 2);
+    audio.AudioSetListener(s, 0, 0, 0,
+        0, 0, audio.AudioPcmOne(),
+        0, audio.AudioPcmOne(), 0);
+    let bytes = audio.AudioMix(s, 4);
+    return bytes_text(bytes) + "|" + audio.AudioStats(s);
+}
+
+@test
+fn double_run_is_byte_identical() {
+    AssertEq(run_dsp(), run_dsp());
+}
+
+@test
+fn platform_matrix_reports_backend_and_status_label() {
+    let names = audio.AudioPlatforms();
+    AssertEq(names.Len(), 5);
+    var i: int64 = 0;
+    while i < names.Len() {
+        let name = names.Get(i as int32);
+        let c = audio.AudioCapability(name);
+        Assert(c.Contains(name));
+        Assert(c.Contains("[planned]") || c.Contains("[blocked]"));
+        Assert(c.Contains("PCM fixed-point mix only"));
+        i += 1;
+    }
+    Assert(audio.AudioCapability("windows").Contains("WASAPI"));
+    Assert(audio.AudioCapability("linux").Contains("PulseAudio/ALSA"));
+    Assert(audio.AudioCapability("android").Contains("AAudio"));
+    Assert(audio.AudioCapability("ios").Contains("AudioUnit"));
+    Assert(audio.AudioCapability("web").Contains("[blocked]"));
+    Assert(audio.AudioCapability("unknown").Contains("[blocked]"));
+    AssertEq(audio.AudioCapabilityRecord("windows").backend, "WASAPI");
+}
+
+@test
+fn invalid_ids_are_rejected_explicitly() {
+    let s = audio.AudioNew(2, 4);
+    let pcm: List<int64> = List.New();
+    pcm.Push(1000);
+    AssertEq(audio.AudioLoadClip(s, 0 - 1, 44100, pcm), 0 - 1);
+    AssertEq(audio.AudioLoadClip(s, 0, 0, pcm), 0 - 1);
+    AssertEq(audio.AudioLoadClip(s, 1, 44100, pcm), 1);
+    AssertEq(audio.AudioLoadClip(s, 1, 44100, pcm), 0 - 1);
+    AssertEq(audio.AudioLastCode(s), audio.AudioErrDuplicateClipCode());
+
+    AssertEq(audio.AudioPlay(s, 0 - 1, 1, false), 0 - 1);
+    AssertEq(audio.AudioLastCode(s), audio.AudioErrBadClipCode());
+    AssertEq(audio.AudioPlay(s, 99, 1, false), 0 - 1);
+    AssertEq(audio.AudioPlay(s, 1, 9, false), 0 - 1);
+    AssertEq(audio.AudioLastCode(s), audio.AudioErrBadBusCode());
+    Assert(!audio.AudioStop(s, 0 - 1));
+    Assert(!audio.AudioStop(s, 0));
+    AssertEq(audio.AudioLastCode(s), audio.AudioErrBadVoiceCode());
+    Assert(!audio.AudioSourceSetVolume(s, 99, audio.AudioPcmOne()));
+    Assert(!audio.AudioSourceSetPitch(s, 0, audio.AudioPosOne()));
+
+    let v = audio.AudioPlay(s, 1, 1, false);
+    AssertEq(v, 0);
+    AssertEq(audio.AudioPlay(s, 1, 1, false), 1);
+    AssertEq(audio.AudioPlay(s, 1, 1, false), 0 - 1);
+    AssertEq(audio.AudioLastCode(s), audio.AudioErrFullCode());
+    Assert(audio.AudioStop(s, v));
+    Assert(audio.AudioSourceIsStopped(s, v));
+    Assert(!audio.AudioStop(s, v));
+    AssertEq(audio.AudioLastCode(s), audio.AudioErrBadVoiceCode());
+
+    let empty = audio.AudioMix(s, 0);
+    AssertEq(empty.Len(), 0);
+    AssertEq(audio.AudioLastCode(s), audio.AudioErrBadFramesCode());
+}

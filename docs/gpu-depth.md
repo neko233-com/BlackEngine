@@ -27,7 +27,7 @@
 3. 验证 layer 真加载：`vulkaninfo.exe --summary`。修复前 `ERROR: [Loader Message] Code 0 : Failed to open dynamic library ... with error 127`；修复后该行消失，`VK_LAYER_KHRONOS_validation Khronos Validation Layer 1.4.363` 出现在 Instance Layers。
 4. 用 `wang.exe run <临时 runner>.wang` 调 `gd.depth_probe(64,48)` 复现，validation 输出直接到 stdout。
 
-没用调试 messenger 回调：Wang FFI 只暴露 `ptr.resolve/call_*`，不能把 Wang 函数作为 C 回调传给 `vkCreateDebugUtilsMessengerEXT`。改用 layer 的 `debug_action=LOG_MSG` 走 stdout，诊断文本等价。
+没用调试 messenger 回调：Wang FFI 只暴露 `Ptr.Resolve/call_*`，不能把 Wang 函数作为 C 回调传给 `vkCreateDebugUtilsMessengerEXT`。改用 layer 的 `debug_action=LOG_MSG` 走 stdout，诊断文本等价。
 
 ## validation 找到的真实错误（按修复顺序）
 
@@ -38,8 +38,8 @@
 | 3 | `VK_FORMAT_A8B8G8R8_SNORM_PACK32` 不支持深度 | 误把 D32_SFLOAT 当 format 52 | D32_SFLOAT = **126**（Vulkan-Headers 核实）；52 是 A8B8G8R8_SNORM_PACK32 |
 | 4 | `VK_ERROR_FORMAT_NOT_SUPPORTED` / tiling LINEAR | color image helper 把 tiling 设成 LINEAR(1)，D32 深度附件不支持 | depth image 用 OPTIMAL(0) |
 | 5 | `vkCmdBindVertexBuffers-pBuffers-00627` | vertex buffer usage 填 32（STORAGE_BUFFER） | VERTEX_BUFFER = **128** |
-| 6 | `VkDescriptorSetAllocateInfo-descriptorPool-parameter` | 传了 slot 指针而不是 pool handle | `dp = ptr.load_ptr(dpSlot)` |
-| 7 | `VkCommandBufferAllocateInfo-commandPool-parameter` | 同上，传了 poolSlot | `pool = ptr.load_ptr(poolSlot)` |
+| 6 | `VkDescriptorSetAllocateInfo-descriptorPool-parameter` | 传了 slot 指针而不是 pool handle | `dp = Ptr.LoadPtr(dpSlot)` |
+| 7 | `VkCommandBufferAllocateInfo-commandPool-parameter` | 同上，传了 poolSlot | `pool = Ptr.LoadPtr(poolSlot)` |
 | 8 | 无 VUID，但颜色全黑 | VkClearColorValue 是 4 个 float32，不是打包 UNORM 字节 | `f32_bits(20/255), f32_bits(30/255), f32_bits(40/255), 1.0` |
 | 9 | runtime `invalid arithmetic result type 'any'` | 纯字面量算术没绑定类型 | 先 `let v: int64 = ...;` 再 store |
 

@@ -66,8 +66,8 @@ $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 | 解释器测试 | 5/5（双跑用例约 11.6s，场景帧约 1.4s） |
 | native AOT 测试 | 5/5 |
 
-解释：`ptr.resolve` 在 native 下要求导出名是字符串字面量，因此实现里全部
-直接写 `ptr.resolve("vulkan-1.dll", "vkXxx")`，不经过字符串参数包装。
+解释：`Ptr.Resolve` 在 native 下要求导出名是字符串字面量，因此实现里全部
+直接写 `Ptr.Resolve("vulkan-1.dll", "vkXxx")`，不经过字符串参数包装。
 
 ## 4. 验收映射
 

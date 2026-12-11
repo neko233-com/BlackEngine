@@ -1,0 +1,133 @@
+// BlackEngine — deterministic wind field (software, pure Wang).
+//
+// Time and seed are explicit inputs; no wall clock and no random source.
+// WindApply is pure: it returns a new vertex buffer and mutates neither the
+// input nor the Wind state. Offsets are Q8 (256 = one world unit).
+
+@version("1")
+
+pub class Wind {
+    seed: int64;
+    dir_x: int64;          // Q8 direction
+    dir_y: int64;          // Q8 direction
+    strength: int64;       // Q8 amplitude (>= 0)
+    ok: bool;
+    error: string;
+}
+
+pub class WindValue {
+    ok: bool;
+    x: int64;              // Q8 displacement
+    y: int64;              // Q8 displacement
+    strength: int64;       // 0..256 relative gust strength
+    error: string;
+}
+
+pub class WindApplyResult {
+    ok: bool;
+    vertices: List<float64>;
+    moved: int64;
+    error: string;
+}
+
+fn pmod(v: int64, m: int64) -> int64 {
+    let r = v % m;
+    if r < 0 {
+        return r + m;
+    }
+    return r;
+}
+
+fn iabs(v: int64) -> int64 {
+    if v < 0 {
+        return -v;
+    }
+    return v;
+}
+
+fn hash2(x: int64, y: int64, seed: int64) -> int64 {
+    let ax = pmod(x, 1000003);
+    let ay = pmod(y, 1000003);
+    let sd = pmod(seed, 1000003);
+    let h1 = (ax * 374761393 + ay * 668265263 + sd * 1442695041) % 2147483647;
+    let h2 = (h1 * 1103515245 + 12345) % 2147483647;
+    return h2 % 1024;
+}
+
+// Integer triangle wave, phase in 0..1023 -> -256..256. No Math.Sin in AOT.
+fn wave(phase: int64) -> int64 {
+    let p = pmod(phase, 1024);
+    if p < 256 {
+        return p - 256;
+    }
+    if p < 512 {
+        return p - 256;
+    }
+    if p < 768 {
+        return 768 - p;
+    }
+    return p - 1024;
+}
+
+pub fn WindNew(seed: int64, dir_x: int64, dir_y: int64, strength: int64) -> Wind {
+    var w = new Wind { seed: seed, dir_x: dir_x, dir_y: dir_y, strength: strength, ok: true, error: "" };
+    if strength < 0 {
+        w.strength = 0;
+        w.error = "wind: negative strength clamped to 0";
+    }
+    if dir_x == 0 && dir_y == 0 {
+        w.dir_x = 256;
+        w.error = "wind: zero direction replaced with +x";
+    }
+    return w;
+}
+
+// x/y position and time are Q8 (time: 256 = one second).
+pub fn WindSample(w: Wind, x: int64, y: int64, time: int64) -> WindValue {
+    if !w.ok {
+        return new WindValue { ok: false, x: 0, y: 0, strength: 0, error: w.error };
+    }
+    let ix = pmod(x / 256, 65536);
+    let iy = pmod(y / 256, 65536);
+    let phase = pmod(time * 4 + hash2(ix, iy, w.seed) * 4, 1024);
+    let a = wave(phase);
+    let b = wave(phase + 341);
+    let amp = a * w.strength / 256;
+    let vx = w.dir_x * amp / 256;
+    let vy = w.dir_y * amp / 256 + b * w.strength / 1024;
+    let mag = iabs(a);
+    return new WindValue { ok: true, x: vx, y: vy, strength: mag, error: "" };
+}
+
+// Pure vertex offset. Input is triples (x,y,z) as float64; output is a new
+// List of float64 of the same length with x/y displaced, z preserved.
+pub fn WindApply(vertices: List<float64>, w: Wind, time: int64) -> WindApplyResult {
+    if !w.ok {
+        return new WindApplyResult { ok: false, vertices: List.New(), moved: 0, error: w.error };
+    }
+    let n = vertices.Len();
+    if n % 3 != 0 {
+        return new WindApplyResult { ok: false, vertices: List.New(), moved: 0, error: "wind: vertex count must be a multiple of 3" };
+    }
+    var out: List<float64> = List.New();
+    var i: int64 = 0;
+    var moved: int64 = 0;
+    while i < n {
+        let px = vertices.Get(i as int32);
+        let py = vertices.Get((i + 1) as int32);
+        let pz = vertices.Get((i + 2) as int32);
+        let fx = px * 256.0;
+        let fy = py * 256.0;
+        let qx = fx as int64;
+        let qy = fy as int64;
+        let v = WindSample(w, qx, qy, time);
+        let ox = v.x as float64;
+        let oy = v.y as float64;
+        out.Push(px + ox / 256.0);
+        out.Push(py + oy / 256.0);
+        out.Push(pz);
+        moved += 1;
+        i += 3;
+    }
+    return new WindApplyResult { ok: true, vertices: out, moved: moved, error: "" };
+}

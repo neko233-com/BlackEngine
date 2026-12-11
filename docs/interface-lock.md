@@ -17,7 +17,7 @@ Status labels are mandatory on every capability claim:
 | PPM dump 640×360 | 394 ms | large text dumps are slow; PNG hex needs `List.join` in AOT |
 
 AOT gaps found while building this kernel (owned by the `wang` lane, not by engine lanes):
-`math.sqrt/sin/cos/...`, `List.join`, and quadratic string `+` on multi-KB strings.
+`Math.Sqrt/sin/cos/...`, `List.join`, and quadratic string `+` on multi-KB strings.
 
 ## 2. Language gotchas — every lane hits these
 
@@ -25,7 +25,7 @@ AOT gaps found while building this kernel (owned by the `wang` lane, not by engi
 - No bitwise `^ & | << >>`. Masks go through `png.xor32` / arithmetic (`%`, `/\`, `*`, `/`).
 - No `match`, no `enum`, no `trait`, no `null`. `if` / `else if` only.
 - `(expr) as T` is rejected. Bind to a local, then cast: `let n = x + y; let i = n as int32;`
-- List index is `int32`: `list.get(i as int32)`; builder is `list.new()`; append is `push`.
+- List index is `int32`: `list.Get(i as int32)`; builder is `List.New()`; append is `push`.
 - List has no `add`; string has no `byte_at`.
 - Methods take no receiver parameter; `self` is implicit (`pub fn area() -> float64 { return self.w; }`).
 - `@version("1")` must come **after** all `import` lines.
@@ -288,7 +288,7 @@ pub fn yaml_save(d: Doc, path: string) -> int64
 pub fn yaml_load(path: string) -> Doc
 ```
 
-Pure Wang writer **and** subset reader; the builtin `yaml.parse` is deliberately not used (its AOT runtime is a minimal flat parser, the interpreter's is full serde_yaml). Interpreter and native AOT therefore produce identical results. `editor/scene_io.wang` exports `mesh_kind_of` for this module.
+Pure Wang writer **and** subset reader; the builtin `Yaml.Parse` is deliberately not used (its AOT runtime is a minimal flat parser, the interpreter's is full serde_yaml). Interpreter and native AOT therefore produce identical results. `editor/scene_io.wang` exports `mesh_kind_of` for this module.
 
 ### 4.7 `core/component.wang` + `camera/camera_component.wang`
 
@@ -777,31 +777,31 @@ pub fn FmtFixed(v: float64, decimals: int64) -> string {
 pub fn FmtFloat(v: float64) -> string {
 pub fn FmtPadLeft(s: string, width: int64, pad: string) -> string {
 pub fn FmtVec3(v: bmath.Vec3) -> string {
-pub fn SerObject() -> json { return json.object(); }
-pub fn SerArray() -> json { return json.array(); }
-pub fn SerPutI64(o: json, key: string, v: int64) { json.put(o, key, json.from_i64(v)); }
-pub fn SerPutF64(o: json, key: string, v: float64) { json.put(o, key, json.from_f64(v)); }
-pub fn SerPutBool(o: json, key: string, v: bool) { json.put(o, key, json.from_bool(v)); }
-pub fn SerPutStr(o: json, key: string, v: string) { json.put(o, key, json.from_string(v)); }
-pub fn SerPut(o: json, key: string, child: json) { json.put(o, key, child); }
-pub fn SerPushI64(a: json, v: int64) { json.push(a, json.from_i64(v)); }
-pub fn SerPushF64(a: json, v: float64) { json.push(a, json.from_f64(v)); }
-pub fn SerPushBool(a: json, v: bool) { json.push(a, json.from_bool(v)); }
-pub fn SerPushStr(a: json, v: string) { json.push(a, json.from_string(v)); }
-pub fn SerPush(a: json, child: json) { json.push(a, child); }
+pub fn SerObject() -> json { return Json.Object(); }
+pub fn SerArray() -> json { return Json.Array(); }
+pub fn SerPutI64(o: json, key: string, v: int64) { Json.Put(o, key, Json.FromI64(v)); }
+pub fn SerPutF64(o: json, key: string, v: float64) { Json.Put(o, key, Json.FromF64(v)); }
+pub fn SerPutBool(o: json, key: string, v: bool) { Json.Put(o, key, Json.FromBool(v)); }
+pub fn SerPutStr(o: json, key: string, v: string) { Json.Put(o, key, Json.FromString(v)); }
+pub fn SerPut(o: json, key: string, child: json) { Json.Put(o, key, child); }
+pub fn SerPushI64(a: json, v: int64) { Json.Push(a, Json.FromI64(v)); }
+pub fn SerPushF64(a: json, v: float64) { Json.Push(a, Json.FromF64(v)); }
+pub fn SerPushBool(a: json, v: bool) { Json.Push(a, Json.FromBool(v)); }
+pub fn SerPushStr(a: json, v: string) { Json.Push(a, Json.FromString(v)); }
+pub fn SerPush(a: json, child: json) { Json.Push(a, child); }
 pub class YLine { indent: int64; text: string; } {  }
 pub class YParsed { v: json; next: int64; } {  }
 pub fn SerParse(text: string) -> json {
-pub fn SerGetI64(j: json, path: string) -> int64 { return json.as_i64(json.get(j, path)); }
-pub fn SerGetF64(j: json, path: string) -> float64 { return json.as_f64(json.get(j, path)); }
-pub fn SerGetBool(j: json, path: string) -> bool { return json.as_bool(json.get(j, path)); }
-pub fn SerGetStr(j: json, path: string) -> string { return json.as_string(json.get(j, path)); }
-pub fn SerGet(j: json, path: string) -> json { return json.get(j, path); }
-pub fn SerLen(j: json) -> int64 { return json.len(j); }
-pub fn SerKeys(j: json) -> [string] { return json.keys(j); }
+pub fn SerGetI64(j: json, path: string) -> int64 { return Json.AsI64(Json.Get(j, path)); }
+pub fn SerGetF64(j: json, path: string) -> float64 { return Json.AsF64(Json.Get(j, path)); }
+pub fn SerGetBool(j: json, path: string) -> bool { return Json.AsBool(Json.Get(j, path)); }
+pub fn SerGetStr(j: json, path: string) -> string { return Json.AsString(Json.Get(j, path)); }
+pub fn SerGet(j: json, path: string) -> json { return Json.Get(j, path); }
+pub fn SerLen(j: json) -> int64 { return Json.Len(j); }
+pub fn SerKeys(j: json) -> [string] { return Json.Keys(j); }
 pub fn SerDump(j: json) -> string {
-pub fn SerToJson(j: json) -> string { return json.stringify(j); }
-pub fn SerFromJson(text: string) -> json { return json.parse(text); }
+pub fn SerToJson(j: json) -> string { return Json.Stringify(j); }
+pub fn SerFromJson(text: string) -> json { return Json.Parse(text); }
 pub class Rng { s: int64; } {  }
 pub fn RngNew(seed: int64) -> Rng {
 pub fn RngNext(r: Rng) -> int64 {
@@ -813,16 +813,16 @@ pub fn ClockNew(ms: int64) -> Clock {
 pub fn ClockNow(c: Clock) -> int64 {
 pub fn ClockAdvance(c: Clock, dt_ms: int64) {
 pub fn ClockNext(c: Clock, dt_ms: int64) -> Clock {
-pub fn LogTrace(msg: string) { log.trace("be \{}", msg); }
-pub fn LogDebug(msg: string) { log.debug("be \{}", msg); }
-pub fn LogInfo(msg: string) { log.info("be \{}", msg); }
-pub fn LogWarn(msg: string) { log.warn("be \{}", msg); }
-pub fn LogError(msg: string) { log.error("be \{}", msg); }
-pub fn LogSetAppender(kind: string) { log.set_appender(kind); }
-pub fn LogSetFormat(format: string) { log.set_format(format); }
-pub fn LogSetClock(ms: int64) { log.set_clock(ms); }
-pub fn LogLevel() -> string { return log.level(); }
-pub fn LogFields(msg: string, fields: json) { log.info_fields(msg, fields); }
+pub fn LogTrace(msg: string) { Log.Trace("be \{}", msg); }
+pub fn LogDebug(msg: string) { Log.Debug("be \{}", msg); }
+pub fn LogInfo(msg: string) { Log.Info("be \{}", msg); }
+pub fn LogWarn(msg: string) { Log.Warn("be \{}", msg); }
+pub fn LogError(msg: string) { Log.Error("be \{}", msg); }
+pub fn LogSetAppender(kind: string) { Log.SetAppender(kind); }
+pub fn LogSetFormat(format: string) { Log.SetFormat(format); }
+pub fn LogSetClock(ms: int64) { Log.SetClock(ms); }
+pub fn LogLevel() -> string { return Log.Level(); }
+pub fn LogFields(msg: string, fields: json) { Log.InfoFields(msg, fields); }
 pub fn PathJoin(a: string, b: string) -> string {
 pub fn PathBase(path: string) -> string {
 pub fn PathExt(path: string) -> string {
@@ -855,182 +855,287 @@ pub class DispatchContext { { platform: string; scenes: List<string>; variants: 
 ### 4.31 `web/local_storage + web/ws_bridge`
 
 ```wang
-pub class LocalStore { { keys: List<string>; values: List<string>; reads: int64; writes: int64; removes: int64; hits: int64; misses: int64; }
-pub class StorageGet { { found: bool; key: string; value: string; }
-pub fn LocalStorageNew() -> LocalStore {
-pub fn LocalStorageSet(s: LocalStore, key: string, value: string) -> bool {
-pub fn LocalStorageGet(s: LocalStore, key: string) -> StorageGet {
-pub fn LocalStorageRemove(s: LocalStore, key: string) -> bool {
-pub fn LocalStorageKeys(s: LocalStore) -> List<string> {
-pub fn LocalStorageClear(s: LocalStore) {
-pub fn LocalStorageSize(s: LocalStore) -> int64 {
-pub fn LocalStorageToText(s: LocalStore) -> string {
-pub fn LocalStorageFromText(text: string) -> LocalStore {
-pub class WebSocketState { { status: string; url: string; capability: bool; outbound: List<string>; inbound: List<string>; sent: int64; received: int64; connects: int64; disconnects: int64; reconnects: int64; errors: int64; last_error: string; next_seq: int64; attempts: int64; }
-pub class BridgeFrame { { ok: bool; seq: int64; t: string; p: string; error: string; }
-pub class BridgePoll { { frames: List<BridgeFrame>; text: string; count: int64; }
-pub fn WebSocketUnsupportedReason() -> string {
-pub fn BridgeCapability(capability: bool) -> string {
-pub fn BridgeEncode(seq: int64, t: string, p: string) -> string {
-pub fn BridgeDecode(line: string) -> BridgeFrame {
-pub fn WebSocketNew(capability: bool) -> WebSocketState {
-pub fn WebSocketConnect(s: WebSocketState, url: string) -> bool {
-pub fn WebsocketConnect(s: WebSocketState, url: string) -> bool {
-pub fn WebSocketDisconnect(s: WebSocketState) -> bool {
-pub fn WebSocketReconnect(s: WebSocketState) -> bool {
-pub fn WebSocketSend(s: WebSocketState, t: string, p: string) -> bool {
-pub fn WebSocketQueue(s: WebSocketState, line: string) -> bool {
-pub fn WebSocketPoll(s: WebSocketState) -> BridgePoll {
-pub fn WebSocketDrain(s: WebSocketState) -> string {
+```
+
+
+### 4.35 `ui/canvas_system`
+
+```wang
+pub class CanvasLayer { { id: int64; w: int64; h: int64; scale: float64; sorting_order: int64; mode: string; origin_x: float64; origin_y: float64; enabled: bool; }
+pub class CanvasElement { { id: int64; canvas_id: int64; parent_id: int64; rt: canvas.RectTransform; kind: string; color: int64; text: string; visible: bool; clip: bool; rect: bmath.Rect; clip_rect: bmath.Rect; draw_rect: bmath.Rect; eff_visible: bool; }
+pub class CanvasSystem { { canvases: List<CanvasLayer>; elements: List<CanvasElement>; order: List<int64>; batch: batch.BatchBuilder; layout_dirty: bool; last_calls: int64; last_drawn: int64; }
+pub fn CanvasNew(w: int64, h: int64, scale: float64, sorting_order: int64, mode: string) -> CanvasSystem {
+pub fn CanvasAddCanvas(sys: CanvasSystem, w: int64, h: int64, scale: float64, sorting_order: int64, mode: string) -> int64 {
+pub fn CanvasSetOrigin(sys: CanvasSystem, canvas_id: int64, x: float64, y: float64) {
+pub fn CanvasAddElement(
+pub fn CanvasSetVisible(sys: CanvasSystem, id: int64, visible: bool) {
+pub fn CanvasLayout(sys: CanvasSystem) {
+pub fn CanvasHitTest(sys: CanvasSystem, px: int64, py: int64) -> int64 {
+pub fn CanvasRoutePointer(sys: CanvasSystem, p: event.Pointer) -> event.UiEvent {
+pub fn CanvasRender(sys: CanvasSystem, img: image.Image) -> int64 {
+pub fn CanvasStats(sys: CanvasSystem) -> string {
 
 ```
 
-### 4.32 `lib/steam_sdk (optional)`
+### 4.36 `audio/audio_system`
 
 ```wang
-pub class SteamCapability { { dll_found: bool; sdk_path: string; ffi_ready: bool; status: string; }
-pub class SteamResult { { ok: bool; code: string; message: string; }
-pub class Achievement { { id: string; name: string; unlocked: bool; }
-pub class LeaderEntry { { name: string; score: int64; rank: int64; }
-pub class FloatStat { { key: string; value: float64; }
-pub class SteamState { { app_id: int64; user_handle: int64; initialized: bool; overlay_visible: bool; achievements: List<Achievement>; int_stats: Map<string, int64>; float_stats: List<FloatStat>; rich_presence: Map<string, string>; leaderboard: List<LeaderEntry>; }
-pub fn SteamCapabilityProbe() -> SteamCapability {
-pub fn SteamCapabilityText(c: SteamCapability) -> string {
-pub fn SteamInit(app_id: int64, user_handle: int64) -> SteamState {
-pub fn SteamShutdown(state: SteamState) -> SteamResult {
-pub fn SteamIsInitialized(state: SteamState) -> bool { return state.initialized; }
-pub fn SteamGetAppId(state: SteamState) -> int64 { return state.app_id; }
-pub fn SteamGetUserHandle(state: SteamState) -> int64 { return state.user_handle; }
-pub fn SteamSetAppId(state: SteamState, app_id: int64) -> SteamResult {
-pub fn SteamSetUserHandle(state: SteamState, user_handle: int64) -> SteamResult {
-pub fn SteamFmtI64(v: int64) -> string {
-pub fn AchievementDefine(state: SteamState, id: string, name: string) -> SteamResult {
-pub fn AchievementUnlock(state: SteamState, id: string) -> SteamResult {
-pub fn AchievementIsUnlocked(state: SteamState, id: string) -> bool {
-pub fn AchievementCount(state: SteamState) -> int64 { return state.achievements.len(); }
-pub fn AchievementUnlockedCount(state: SteamState) -> int64 {
-pub fn AchievementAt(state: SteamState, index: int64) -> Achievement {
-pub fn StatsSetInt(state: SteamState, key: string, value: int64) -> SteamResult {
-pub fn StatsGetInt(state: SteamState, key: string) -> int64 {
-pub fn StatsHasInt(state: SteamState, key: string) -> bool { return state.int_stats.has(key); }
-pub fn StatsAddInt(state: SteamState, key: string, delta: int64) -> SteamResult {
-pub fn StatsSetFloat(state: SteamState, key: string, value: float64) -> SteamResult {
-pub fn StatsGetFloat(state: SteamState, key: string) -> float64 {
-pub fn StatsHasFloat(state: SteamState, key: string) -> bool { return find_float_stat(state, key) >= 0; }
-pub fn StatsCountInt(state: SteamState) -> int64 { return state.int_stats.len(); }
-pub fn StatsCountFloat(state: SteamState) -> int64 { return state.float_stats.len(); }
-pub fn RichPresenceSet(state: SteamState, key: string, value: string) -> SteamResult {
-pub fn RichPresenceClear(state: SteamState, key: string) -> SteamResult {
-pub fn RichPresenceGet(state: SteamState, key: string) -> string {
-pub fn RichPresenceHas(state: SteamState, key: string) -> bool { return state.rich_presence.has(key); }
-pub fn RichPresenceCount(state: SteamState) -> int64 { return state.rich_presence.len(); }
-pub fn LeaderboardSubmit(state: SteamState, name: string, score: int64) -> SteamResult {
-pub fn LeaderboardCount(state: SteamState) -> int64 { return state.leaderboard.len(); }
-pub fn LeaderboardRefreshRanks(state: SteamState) -> SteamResult {
-pub fn LeaderboardAt(state: SteamState, index: int64) -> LeaderEntry {
-pub fn LeaderboardRankOf(state: SteamState, name: string) -> int64 {
-pub fn OverlaySet(state: SteamState, visible: bool) -> SteamResult {
-pub fn OverlayIsVisible(state: SteamState) -> bool { return state.overlay_visible; }
-pub fn OverlayOpenUrl(state: SteamState, url: string) -> SteamResult {
-pub fn SteamRequestUserStats(state: SteamState) -> SteamResult { return blocked("RequestCurrentStats"); }
-pub fn SteamStoreUserStats(state: SteamState) -> SteamResult { return blocked("StoreStats"); }
-pub fn SteamRequestLeaderboardEntries(state: SteamState) -> SteamResult { return blocked("DownloadLeaderboardEntries"); }
-pub fn SteamFindLeaderboard(state: SteamState, name: string) -> SteamResult {
-pub fn SteamUploadLeaderboardScore(state: SteamState, name: string) -> SteamResult {
-pub fn SteamCloudCall(state: SteamState, name: string) -> SteamResult { return blocked(name); }
-pub fn SteamSerialize(state: SteamState) -> string {
-pub fn SteamDeserialize(text: string) -> SteamState {
-pub fn SteamScenario() -> string {
+pub fn AudioOkCode() -> int64 { return AUDIO_OK; }
+pub fn AudioErrBadClipCode() -> int64 { return AUDIO_ERR_BAD_CLIP; }
+pub fn AudioErrBadBusCode() -> int64 { return AUDIO_ERR_BAD_BUS; }
+pub fn AudioErrBadVoiceCode() -> int64 { return AUDIO_ERR_BAD_VOICE; }
+pub fn AudioErrFullCode() -> int64 { return AUDIO_ERR_FULL; }
+pub fn AudioErrDuplicateClipCode() -> int64 { return AUDIO_ERR_DUP_CLIP; }
+pub fn AudioErrBadFramesCode() -> int64 { return AUDIO_ERR_BAD_FRAMES; }
+pub fn AudioPcmOne() -> int64 { return PCM_ONE; }
+pub fn AudioPcmMin() -> int64 { return PCM_MIN; }
+pub fn AudioPcmMax() -> int64 { return PCM_MAX; }
+pub fn AudioPosOne() -> int64 { return POS_ONE; }
+pub class AudioClip { { id: int64; sample_rate: int64; pcm: List<int64>; }
+pub class AudioSource { { id: int64; clip: int64; clip_index: int64; looping: bool; volume: int64; pitch: int64; pan: int64; position: int64; bus: int64; spatial: bool; x: int64; y: int64; z: int64; }
+pub class AudioListener { { x: int64; y: int64; z: int64; fx: int64; fy: int64; fz: int64; ux: int64; uy: int64; uz: int64; }
+pub class AudioCap { { platform: string; backend: string; status: string; detail: string; }
+pub class AudioSystem { { mixer: mixer.Mixer; capacity: int64; max_frames: int64; clips: List<AudioClip>; sources: List<AudioSource>; bus_gain: List<int64>; listener: AudioListener; out_bytes: List<int64>; total_clips: int64; total_played: int64; total_stopped: int64; mix_calls: int64; samples_mixed: int64; clamped_total: int64; bytes_written: int64; last_code: int64; last_error: string; }
+pub fn AudioNew(capacity: int64, max_frames: int64) -> AudioSystem {
+pub fn AudioLoadClip(s: AudioSystem, id: int64, sample_rate: int64, pcm: List<int64>) -> int64 {
+pub fn AudioPlay(s: AudioSystem, clip_id: int64, bus: int64, looping: bool) -> int64 {
+pub fn AudioStop(s: AudioSystem, id: int64) -> bool {
+pub fn AudioSourceSetVolume(s: AudioSystem, id: int64, gain_q15: int64) -> bool {
+pub fn AudioSourceSetPitch(s: AudioSystem, id: int64, step_q16: int64) -> bool {
+pub fn AudioSourceSetPan(s: AudioSystem, id: int64, pan_q15: int64) -> bool {
+pub fn AudioSourceSetSpatial(s: AudioSystem, id: int64, on: bool) -> bool {
+pub fn AudioSourceSetPosition(s: AudioSystem, id: int64, x: int64, y: int64, z: int64) -> bool {
+pub fn AudioSetListener(s: AudioSystem, x: int64, y: int64, z: int64,
+pub fn AudioSetBusGain(s: AudioSystem, bus: int64, gain_q15: int64) -> bool {
+pub fn AudioMix(s: AudioSystem, frames: int64) -> List<int64> {
+pub fn AudioPlatforms() -> List<string> {
+pub fn AudioCapabilityRecord(platform: string) -> AudioCap {
+pub fn AudioCapability(platform: string) -> string {
+pub fn AudioLastCode(s: AudioSystem) -> int64 { return s.last_code; }
+pub fn AudioLastError(s: AudioSystem) -> string { return s.last_error; }
+pub fn AudioCapacity(s: AudioSystem) -> int64 { return s.capacity; }
+pub fn AudioClipCount(s: AudioSystem) -> int64 { return s.clips.Len(); }
+pub fn AudioPlayed(s: AudioSystem) -> int64 { return s.total_played; }
+pub fn AudioStopped(s: AudioSystem) -> int64 { return s.total_stopped; }
+pub fn AudioMixCalls(s: AudioSystem) -> int64 { return s.mix_calls; }
+pub fn AudioSamplesMixed(s: AudioSystem) -> int64 { return s.samples_mixed; }
+pub fn AudioClamped(s: AudioSystem) -> int64 { return s.clamped_total; }
+pub fn AudioBytesWritten(s: AudioSystem) -> int64 { return s.bytes_written; }
+pub fn AudioBytes(s: AudioSystem) -> List<int64> { return s.out_bytes; }
+pub fn AudioClipSampleRate(s: AudioSystem, id: int64) -> int64 {
+pub fn AudioClipLength(s: AudioSystem, id: int64) -> int64 {
+pub fn AudioClipSample(s: AudioSystem, id: int64, index: int64) -> int64 {
+pub fn AudioSourceIsStopped(s: AudioSystem, id: int64) -> bool {
+pub fn AudioSourcePosition(s: AudioSystem, id: int64) -> int64 {
+pub fn AudioSourceVolume(s: AudioSystem, id: int64) -> int64 {
+pub fn AudioSourcePan(s: AudioSystem, id: int64) -> int64 {
+pub fn AudioSourceEffectivePan(s: AudioSystem, id: int64) -> int64 {
+pub fn AudioStats(s: AudioSystem) -> string {
 
 ```
 
-### 4.33 `core/object_pool + animation/frame_anim`
+### 4.37 `core/engine_log`
 
 ```wang
-pub fn PoolOkCode() -> int64 { return PoolOk; }
-pub fn PoolErrFullCode() -> int64 { return PoolErrFull; }
-pub fn PoolErrRangeCode() -> int64 { return PoolErrRange; }
-pub fn PoolErrDoubleCode() -> int64 { return PoolErrDouble; }
-pub class ObjectPool { { capacity: int64; free: List<int64>; active: List<int64>; used: List<int64>; free_top: int64; used_count: int64; acquisitions: int64; releases: int64; reuse_count: int64; last_code: int64; last_error: string; }
-pub fn ObjectPoolNew(capacity: int64) -> ObjectPool {
-pub fn ObjectAcquire(p: ObjectPool) -> int64 {
-pub fn ObjectRelease(p: ObjectPool, id: int64) -> bool {
-pub fn ObjectPeek(p: ObjectPool) -> int64 {
-pub fn ObjectIsActive(p: ObjectPool, id: int64) -> bool {
-pub fn ObjectCompact(p: ObjectPool) -> int64 {
-pub fn ObjectIntegrity(p: ObjectPool) -> bool {
-pub fn ObjectCapacity(p: ObjectPool) -> int64 {
-pub fn ObjectFreeCount(p: ObjectPool) -> int64 {
-pub fn ObjectUsed(p: ObjectPool) -> int64 {
-pub fn ObjectAcquisitions(p: ObjectPool) -> int64 {
-pub fn ObjectReleases(p: ObjectPool) -> int64 {
-pub fn ObjectReuseCount(p: ObjectPool) -> int64 {
-pub fn ObjectLastCode(p: ObjectPool) -> int64 {
-pub fn ObjectLastError(p: ObjectPool) -> string {
-pub class IntPool { { slots: ObjectPool; data: List<int64>; }
-pub fn IntPoolNew(capacity: int64) -> IntPool {
-pub fn IntPoolAcquire(p: IntPool) -> int64 {
-pub fn IntPoolSet(p: IntPool, id: int64, v: int64) -> bool {
-pub fn IntPoolGet(p: IntPool, id: int64) -> int64 {
-pub fn IntPoolRelease(p: IntPool, id: int64) -> bool {
-pub class ImagePool { { slots: ObjectPool; data: List<image.Image>; blank: image.Image; }
-pub fn ImagePoolNew(capacity: int64, w: int64, h: int64) -> ImagePool {
-pub fn ImagePoolAcquire(p: ImagePool) -> int64 {
-pub fn ImagePoolAt(p: ImagePool, id: int64) -> image.Image {
-pub fn ImagePoolRelease(p: ImagePool, id: int64) -> bool {
-pub fn ModeLoopCode() -> int64 { return ModeLoop; }
-pub fn ModePingpongCode() -> int64 { return ModePingpong; }
-pub fn ModeClampCode() -> int64 { return ModeClamp; }
-pub fn FrameErrNoneCode() -> int64 { return FrameErrNone; }
-pub fn FrameErrSheetCode() -> int64 { return FrameErrSheet; }
-pub class Rect { { x: int64; y: int64; w: int64; h: int64; }
-pub class SpriteSheet { { ok: bool; error: string; frame_count: int64; rects: List<Rect>; durations: List<int64>; events: List<int64>; mode: int64; total_ms: int64; }
-pub class FrameAnimState { { ok: bool; error: string; frame: int64; elapsed: int64; loops: int64; finished: bool; dir: int64; started: bool; events: List<int64>; event_count: int64; events_dropped: int64; }
-pub class FramePool { { slots: objpool.ObjectPool; states: List<FrameAnimState>; events: List<int64>; event_count: int64; events_dropped: int64; }
-pub fn FrameSheetNew(rects: List<Rect>, durations: List<int64>, events: List<int64>, mode: int64) -> SpriteSheet {
-pub fn FrameSheetPlain(rects: List<Rect>, durations: List<int64>, mode: int64) -> SpriteSheet {
-pub fn FrameStateNew(sheet: SpriteSheet) -> FrameAnimState {
-pub fn FrameUpdate(st: FrameAnimState, sheet: SpriteSheet, dt_ms: int64) -> int64 {
-pub fn FrameRestart(st: FrameAnimState, sheet: SpriteSheet) -> bool {
-pub fn FrameSetDir(st: FrameAnimState, dir: int64) -> bool {
-pub fn FrameIsValid(st: FrameAnimState) -> bool {
-pub fn FrameCurrent(st: FrameAnimState) -> int64 {
-pub fn FrameElapsed(st: FrameAnimState) -> int64 {
-pub fn FrameLoops(st: FrameAnimState) -> int64 {
-pub fn FrameFinished(st: FrameAnimState) -> bool {
-pub fn FrameDir(st: FrameAnimState) -> int64 {
-pub fn FrameEventCount(st: FrameAnimState) -> int64 {
-pub fn FrameEventAt(st: FrameAnimState, i: int64) -> int64 {
-pub fn FrameEventList(st: FrameAnimState) -> List<int64> {
-pub fn FrameEventsDropped(st: FrameAnimState) -> int64 {
-pub fn FrameRenderColor(img: image.Image, sheet: SpriteSheet, st: FrameAnimState, x: int64, y: int64, r: int64, g: int64, b: int64, alpha: int64) -> int64 {
-pub fn FrameRender(img: image.Image, sheet: SpriteSheet, st: FrameAnimState, x: int64, y: int64, alpha: int64) -> int64 {
-pub fn FramePoolNew(capacity: int64, event_cap: int64) -> FramePool {
-pub fn FramePoolSpawn(p: FramePool, sheet: SpriteSheet) -> int64 {
-pub fn FramePoolRelease(p: FramePool, id: int64) -> bool {
-pub fn FramePoolUpdate(p: FramePool, id: int64, sheet: SpriteSheet, dt_ms: int64) -> int64 {
-pub fn FramePoolSetDir(p: FramePool, id: int64, dir: int64) -> bool {
-pub fn FramePoolStateAt(p: FramePool, id: int64) -> FrameAnimState {
-pub fn FramePoolEventCount(p: FramePool) -> int64 {
-pub fn FramePoolEventAt(p: FramePool, i: int64) -> int64 {
-pub fn FramePoolEventList(p: FramePool) -> List<int64> {
-pub fn FramePoolEventsDropped(p: FramePool) -> int64 {
-pub fn FramePoolCapacity(p: FramePool) -> int64 {
-pub fn FramePoolUsed(p: FramePool) -> int64 {
+pub fn LogOkCode() -> int64 { return LogOk; }
+pub fn LogErrLevelCode() -> int64 { return LogErrLevel; }
+pub fn LogErrFormatCode() -> int64 { return LogErrFormat; }
+pub fn LogErrSinkRangeCode() -> int64 { return LogErrSinkRange; }
+pub fn LogErrSinkDupCode() -> int64 { return LogErrSinkDup; }
+pub fn LogErrSinkKindCode() -> int64 { return LogErrSinkKind; }
+pub fn LogErrCapacityCode() -> int64 { return LogErrCapacity; }
+pub fn LogErrRouteRangeCode() -> int64 { return LogErrRouteRange; }
+pub fn LogErrRouteDupCode() -> int64 { return LogErrRouteDup; }
+pub fn LogCallbackRingCode() -> int64 { return CbRing; }
+pub fn LogCallbackFileCode() -> int64 { return CbFile; }
+pub fn LogCallbackConsoleOutCode() -> int64 { return CbConsoleOut; }
+pub fn LogCallbackConsoleErrCode() -> int64 { return CbConsoleErr; }
+pub fn LogCallbackNullCode() -> int64 { return CbNull; }
+pub class LogSink { { id: int64; kind: string; target: string; callback: int64; enabled: bool; capacity: int64; lines: List<string>; head: int64; count: int64; dropped: int64; }
+pub class LogRoute { { id: int64; level: int64; module: string; substring: string; sink_id: int64; enabled: bool; }
+pub class EngineLog { { min_level: int64; fmt: string; clock_ms: int64; seq: int64; sinks: List<LogSink>; routes: List<LogRoute>; scratch: List<int64>; scratch_len: int64; wrote: int64; gated: int64; unrouted: int64; emitted: int64; dropped: int64; flushes: int64; last_code: int64; last_error: string; }
+pub fn LogLevelCode(level: string) -> int64 { return level_code(level); }
+pub fn LogLevelName(code: int64) -> string {
+pub fn LogClockText(ms: int64) -> string { return iso_utc(ms); }
+pub fn LogCreate(min_level: string, fmt: string, clock_ms: int64, ring_capacity: int64) -> EngineLog {
+pub fn LogAddSink(l: EngineLog, id: int64, kind: string, target: string, capacity: int64) -> bool {
+pub fn LogRoute(l: EngineLog, id: int64, level: string, module: string, substring: string, sink_id: int64) -> bool {
+pub fn LogWrite(l: EngineLog, level: string, module: string, message: string) -> bool {
+pub fn LogSinkLines(l: EngineLog, id: int64) -> string {
+pub fn LogSinkCount(l: EngineLog, id: int64) -> int64 {
+pub fn LogSinkDropped(l: EngineLog, id: int64) -> int64 {
+pub fn LogSinkCallback(l: EngineLog, id: int64) -> int64 {
+pub fn LogDump(l: EngineLog) -> string {
+pub fn LogFlush(l: EngineLog) -> string {
+pub fn LogStats(l: EngineLog) -> string {
+pub fn LogWritten(l: EngineLog) -> int64 { return l.wrote; }
+pub fn LogGated(l: EngineLog) -> int64 { return l.gated; }
+pub fn LogEmitted(l: EngineLog) -> int64 { return l.emitted; }
+pub fn LogDropped(l: EngineLog) -> int64 { return l.dropped; }
+pub fn LogUnrouted(l: EngineLog) -> int64 { return l.unrouted; }
+pub fn LogFlushes(l: EngineLog) -> int64 { return l.flushes; }
+pub fn LogLastCode(l: EngineLog) -> int64 { return l.last_code; }
+pub fn LogLastError(l: EngineLog) -> string { return l.last_error; }
+pub fn LogCapability(platform: string) -> string {
+pub fn LogCapabilityFlag(platform: string) -> bool {
+pub fn LogNativeOutputEnabled(platform: string) -> bool { return false; }
+pub fn LogDefaultSink(platform: string) -> string { return default_sink(platform); }
+pub fn LogCreateForPlatform(platform: string, min_level: string, fmt: string,
 
 ```
 
-### 4.34 `tools/visual_verify`
+### 4.38 `animation/timeline + animation/animator`
 
 ```wang
-pub class ShotSpec { { name: string; path: string; min_w: int64; min_h: int64; }
-pub class ItemReport { { name: string; path: string; ok: bool; error: string; w: int64; h: int64; bytes: int64; hash: int64; nonblack: int64; expect_hash: int64; min_w: int64; min_h: int64; }
-pub class VisualReport { { items: List<ItemReport>; pass: int64; fail: int64; all_ok: bool; }
-pub fn spec(name: string, path: string, min_w: int64, min_h: int64, expect_hash: int64) -> ShotSpec {
-pub fn default_manifest() -> List<ShotSpec> {
-pub fn verify_headers(specs: List<ShotSpec>) -> VisualReport {
-pub fn verify(specs: List<ShotSpec>) -> VisualReport {
-pub fn report_text(r: VisualReport) -> string {
-pub fn write_report(r: VisualReport, path: string) {
+pub fn FixedOne() -> int64 { return FixedScale; }
+pub fn ToFixed(x: float64) -> int64 {
+pub fn FromFixed(v: int64) -> float64 { return v as float64 / (FixedScale as float64); }
+pub class Keyframe { { time_ms: int64; value: int64; }
+pub class Track { { ok: bool; error: string; name: string; keys: List<Keyframe>; duration_ms: int64; weight: int64; }
+pub fn TrackNew(name: string, times: List<int64>, values: List<int64>) -> Track {
+pub fn TrackSetWeight(track: Track, weight_fixed: int64) -> bool {
+pub fn TrackSample(track: Track, time_ms: int64) -> int64 {
+pub class TimelineEvent { { time_ms: int64; id: int64; }
+pub class EventTrack { { ok: bool; error: string; keys: List<TimelineEvent>; }
+pub fn EventTrackNew(times: List<int64>, ids: List<int64>) -> EventTrack {
+pub fn EventSample(ev: EventTrack, time_ms: int64) -> int64 {
+pub class TimelineState { { ok: bool; error: string; time_ms: int64; loop: bool; speed: int64; duration_ms: int64; loops: int64; finished: bool; events: List<int64>; event_count: int64; events_dropped: int64; }
+pub fn TimelineStateNew(duration_ms: int64, loop: bool, speed_fixed: int64) -> TimelineState {
+pub fn TimelineStateWithEventCapacity(duration_ms: int64, loop: bool, speed_fixed: int64, capacity: int64) -> TimelineState {
+pub fn TimelineAdvanceWithEvents(st: TimelineState, ev: EventTrack, dt_ms: int64) -> int64 {
+pub fn TimelineAdvance(st: TimelineState, dt_ms: int64) -> int64 {
+pub fn TimelineRestart(st: TimelineState) {
+pub fn TimelineEventCount(st: TimelineState) -> int64 { return st.event_count; }
+pub fn TimelineEventsDropped(st: TimelineState) -> int64 { return st.events_dropped; }
+pub fn TimelineEventAt(st: TimelineState, i: int64) -> int64 {
+pub fn TimelineEventList(st: TimelineState) -> List<int64> { return st.events; }
+pub class Timeline { { ok: bool; error: string; duration_ms: int64; tracks: List<Track>; events: EventTrack; }
+pub fn TimelineNew(duration_ms: int64) -> Timeline {
+pub fn TimelineAdd(tl: Timeline, track: Track) -> bool {
+pub fn TimelineSetEvents(tl: Timeline, ev: EventTrack) -> bool {
+pub fn TimelineSample(tl: Timeline, st: TimelineState, out: List<int64>) -> int64 {
+pub fn TimelineSampleSum(tl: Timeline, st: TimelineState) -> int64 {
+pub fn TimelineSampleEvent(tl: Timeline, st: TimelineState) -> int64 {
+pub fn PredAlways() -> int64 { return PAlways; }
+pub fn PredParamEquals() -> int64 { return PParamEq; }
+pub fn PredParamGreater() -> int64 { return PParamGt; }
+pub fn PredParamLess() -> int64 { return PParamLt; }
+pub fn PredInputEquals() -> int64 { return PInputEq; }
+pub fn PredInputGreater() -> int64 { return PInputGt; }
+pub fn PredInputLess() -> int64 { return PInputLt; }
+pub fn PredParamTrue() -> int64 { return PParamTrue; }
+pub fn PredInputTrue() -> int64 { return PInputTrue; }
+pub fn PredParamFalse() -> int64 { return PParamFalse; }
+pub fn PredInputFalse() -> int64 { return PInputFalse; }
+pub fn PredNever() -> int64 { return PNever; }
+pub fn PredCount() -> int64 { return 12; }
+pub fn AngleDeltaFixed(a: int64, b: int64) -> int64 {
+pub fn AngleMixFixed(a: int64, b: int64, alpha: int64) -> int64 {
+pub class ChannelKey { { time_ms: int64; x: int64; y: int64; z: int64; angle: int64; }
+pub class AnimChannel { { bone: string; property: string; keys: List<ChannelKey>; }
+pub class AnimationClip { { ok: bool; error: string; name: string; duration_ms: int64; channels: List<AnimChannel>; }
+pub fn ClipNew(name: string) -> AnimationClip {
+pub fn ClipAddChannel(clip: AnimationClip, bone: string, property: string,
+pub class SampleValue { { x: int64; y: int64; z: int64; angle: int64; }
+pub class PoseChannel { { bone: string; property: string; x: int64; y: int64; z: int64; angle: int64; }
+pub class AnimPose { { entries: List<PoseChannel>; count: int64; }
+pub fn AnimPoseNew(capacity: int64) -> AnimPose {
+pub fn PoseCopy(src: AnimPose, dst: AnimPose) {
+pub fn PoseBlend(a: AnimPose, b: AnimPose, alpha: int64, out: AnimPose) {
+pub fn ClipSamplePose(clip: AnimationClip, time_ms: int64, pose: AnimPose) -> bool {
+pub fn AnimPoseCount(p: AnimPose) -> int64 { return p.count; }
+pub fn AnimPoseAt(p: AnimPose, i: int64) -> PoseChannel {
+pub class AnimNode { { id: int64; name: string; clip: AnimationClip; loop: bool; }
+pub class AnimTransition { { from: int64; to: int64; predicate: int64; arg_key: string; arg_value: int64; blend_ms: int64; phase_align: bool; interruptible: bool; }
+pub class AnimatorStateMachine { { ok: bool; error: string; nodes: List<AnimNode>; transitions: List<AnimTransition>; sentinel: AnimNode; }
+pub fn MachineNew() -> AnimatorStateMachine {
+pub fn MachineAddNode(m: AnimatorStateMachine, name: string, clip: AnimationClip, loop: bool) -> int64 {
+pub fn MachineFind(m: AnimatorStateMachine, name: string) -> int64 {
+pub fn MachineAddTransition(m: AnimatorStateMachine, from: int64, to: int64,
+pub fn MachineNodeCount(m: AnimatorStateMachine) -> int64 { return m.nodes.Len(); }
+pub fn MachineTransitionCount(m: AnimatorStateMachine) -> int64 { return m.transitions.Len(); }
+pub fn MachineNodeAt(m: AnimatorStateMachine, i: int64) -> AnimNode {
+pub fn NextState(ctrl: AnimatorController, input: Map<string, int64>) -> int64 {
+pub class AnimatorController { { ok: bool; error: string; machine: AnimatorStateMachine; params: Map<string, int64>; layer_names: List<string>; layer_weights: List<int64>; current: int64; previous: int64; crossfade_left_ms: int64; crossfade_total_ms: int64; transition_count: int64; rejected_count: int64; }
+pub class AnimatorState { { ok: bool; error: string; time_ms: int64; prev_time_ms: int64; pose: AnimPose; from_pose: AnimPose; to_pose: AnimPose; }
+pub fn ControllerNew(m: AnimatorStateMachine, initial: int64) -> AnimatorController {
+pub fn AnimatorStateNew(m: AnimatorStateMachine) -> AnimatorState {
+pub fn ControllerSetParam(ctrl: AnimatorController, key: string, value: int64) {
+pub fn ControllerGetParam(ctrl: AnimatorController, key: string) -> int64 {
+pub fn ControllerAddLayer(ctrl: AnimatorController, name: string, weight_fixed: int64) -> bool {
+pub fn ControllerSetLayerWeight(ctrl: AnimatorController, index: int64, weight_fixed: int64) -> bool {
+pub fn ControllerLayerCount(ctrl: AnimatorController) -> int64 { return ctrl.layer_weights.Len(); }
+pub fn ControllerLayerWeight(ctrl: AnimatorController, index: int64) -> int64 {
+pub fn AnimatorUpdate(st: AnimatorState, ctrl: AnimatorController, dt_ms: int64,
+pub fn AnimatorCurrent(ctrl: AnimatorController) -> int64 { return ctrl.current; }
+pub fn AnimatorPrevious(ctrl: AnimatorController) -> int64 { return ctrl.previous; }
+pub fn AnimatorCrossfadeLeft(ctrl: AnimatorController) -> int64 { return ctrl.crossfade_left_ms; }
+pub fn AnimatorBlending(ctrl: AnimatorController) -> bool { return ctrl.crossfade_left_ms > 0; }
+pub fn AnimatorTime(st: AnimatorState) -> int64 { return st.time_ms; }
+pub fn AnimatorPose(st: AnimatorState) -> AnimPose { return st.pose; }
+pub fn AnimatorStateName(ctrl: AnimatorController) -> string {
+pub fn AnimatorStats(ctrl: AnimatorController, st: AnimatorState) -> string {
+pub fn AnimatorBlendLayers(controllers: List<AnimatorController>,
+
+```
+
+### 4.39 `tools/srp`
+
+```wang
+pub class BuildStep { { id: string; kind: string; enabled: bool; deps: List<string>; params: Map<string, string>; }
+pub class BuildContext { { input: string; output: string; platform: string; features: List<string>; dry_run: bool; }
+pub class StepResult { { id: string; kind: string; status: string; note: string; bytes_before: int64; bytes_after: int64; }
+pub class Artifact { { name: string; bytes: int64; producer: string; note: string; }
+pub class BuildReport { { ok: bool; platform: string; dry_run: bool; step_results: List<StepResult>; artifacts: List<Artifact>; bytes_in: int64; bytes_out: int64; errors: List<string>; wrote: bool; output_file: string; }
+pub class SrpPipeline { { steps: List<BuildStep>; }
+pub class SrpScript { { context: BuildContext; pipeline: SrpPipeline; }
+pub class PlatformCapability { { platform: string; known: bool; can_copy: bool; can_compress: bool; can_strip: bool; can_prune: bool; can_rename: bool; can_manifest: bool; can_sign: bool; can_package: bool; note: string; }
+pub fn SrpIntText(v: int64) -> string {
+pub fn SrpSplitCsv(text: string) -> List<string> {
+pub fn SrpJoinCsv(xs: List<string>) -> string {
+pub fn SrpParamsNew() -> Map<string, string> {
+pub fn SrpParamSet(params: Map<string, string>, key: string, value: string) {
+pub fn SrpStepNew(id: string, kind: string, enabled: bool, deps: List<string>, params: Map<string, string>) -> BuildStep {
+pub fn SrpStepParam(step: BuildStep, key: string, value: string) {
+pub fn SrpDepsNew(csv: string) -> List<string> {
+pub fn SrpPipelineNew() -> SrpPipeline {
+pub fn SrpStepAdd(pipeline: SrpPipeline, step: BuildStep) -> bool {
+pub fn SrpFindStepIndex(pipeline: SrpPipeline, id: string) -> int64 {
+pub fn SrpContextNew(input: string, output: string, platform: string, features_csv: string, dry_run: bool) -> BuildContext {
+pub fn SrpContextFeature(ctx: BuildContext, feature: string) {
+pub fn SrpKinds() -> List<string> {
+pub fn SrpCapability(platform: string) -> PlatformCapability {
+pub fn SrpOrder(pipeline: SrpPipeline, out_order: List<string>, out_error: List<string>) -> bool {
+pub fn SrpReportText(report: BuildReport) -> string {
+pub fn SrpManifestText(report: BuildReport) -> string {
+pub fn SrpExecute(pipeline: SrpPipeline, ctx: BuildContext) -> BuildReport {
+pub fn SrpFromText(text: string) -> SrpScript {
+pub fn SrpToText(script: SrpScript) -> string {
+
+```
+
+### 4.40 `render/skybox + render/terrain + render/wind`
+
+```wang
+pub class Skybox { { w: int64; h: int64; top: int64; horizon: int64; bottom: int64; sun_x: int64; sun_y: int64; sun_z: int64; sun_color: int64; cloud_seed: int64; mode: string; ok: bool; error: string; }
+pub fn SkyboxNew(w: int64, h: int64, top: int64, horizon: int64, bottom: int64) -> Skybox {
+pub fn SkyboxSetSun(s: Skybox, x: int64, y: int64, z: int64, color: int64) -> bool {
+pub fn SkyboxSetMode(s: Skybox, mode: string) -> bool {
+pub fn SkyboxRenderTime(s: Skybox, img: image.Image, time: int64) -> int64 {
+pub fn SkyboxRender(s: Skybox, img: image.Image) -> int64 {
+pub fn SkyboxImage(s: Skybox) -> image.Image {
+pub class Terrain { { w: int64; h: int64; heights: List<int64>; seed: int64; amplitude: int64; lod: int64; ok: bool; error: string; }
+pub class TerrainSample { { ok: bool; height: int64; nx: int64; ny: int64; nz: int64; shade: int64; error: string; }
+pub fn TerrainNew(w: int64, h: int64, seed: int64, amplitude: int64, lod: int64) -> Terrain {
+pub fn TerrainSetLod(t: Terrain, level: int64) -> bool {
+pub fn TerrainHeight(t: Terrain, x: int64, z: int64) -> TerrainSample {
+pub fn TerrainHeightAt(t: Terrain, x: int64, z: int64) -> TerrainSample {
+pub fn TerrainRender(t: Terrain, img: image.Image, x0: int64, y0: int64, vw: int64, vh: int64) -> int64 {
+pub class Wind { { seed: int64; dir_x: int64; dir_y: int64; strength: int64; ok: bool; error: string; }
+pub class WindValue { { ok: bool; x: int64; y: int64; strength: int64; error: string; }
+pub class WindApplyResult { { ok: bool; vertices: List<float64>; moved: int64; error: string; }
+pub fn WindNew(seed: int64, dir_x: int64, dir_y: int64, strength: int64) -> Wind {
+pub fn WindSample(w: Wind, x: int64, y: int64, time: int64) -> WindValue {
+pub fn WindApply(vertices: List<float64>, w: Wind, time: int64) -> WindApplyResult {
 
 ```

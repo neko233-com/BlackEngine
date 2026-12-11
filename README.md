@@ -114,7 +114,7 @@ docs/          interface-lock（并行契约）、platforms、web、lane-notes
 
 BlackEngine 是独立 Git 仓库，被 Wang 以 `git + tag` 依赖消费，**不做** wang 主仓库的 submodule。需要 Wang 0.1.x 的 Cranelift native AOT。
 
-本轮为跑通引擎，向 Wang 提了 8 处真实修复（AOT math 浮点族、`List.join`、大字符串拼接、`sys.fs_seek`、跨模块结构体类型解析、`os.args()` 在 AOT 下丢参、watch 真实 mtime、AOT 全局状态不持久化），细节见各 `docs/lane-notes/*.md`。
+本轮为跑通引擎，向 Wang 提了 8 处真实修复（AOT math 浮点族、`List.join`、大字符串拼接、`Sys.FsSeek`、跨模块结构体类型解析、`Os.Args()` 在 AOT 下丢参、watch 真实 mtime、AOT 全局状态不持久化），细节见各 `docs/lane-notes/*.md`。
 
 ## 设计约束
 

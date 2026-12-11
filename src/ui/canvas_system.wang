@@ -1,0 +1,354 @@
+// BlackEngine UI — CanvasSystem: Unity-style Canvas hierarchy over canvas.wang + batch.wang.
+//
+// New compiler contract: PascalCase built-in keys only, no lowercase aliases.
+//   List.New / Push / Get / Set / Len / Clear / Pop, string.Len / Substr, AssertEq.
+//
+// Scope:
+//   - Multiple canvas layers with SortingOrder (stable) and a render mode.
+//     ScreenSpaceOverlay is fully implemented; WorldSpace is a MINIMAL model:
+//     the layer root is an origin-offset screen rect (CanvasSetOrigin). True 3D
+//     canvas / camera projection is [planned] — see docs/canvas-system.md.
+//   - Explicit parent id hierarchy. Layout solves each RectTransform against
+//     its parent's solved rect (pixels); one scale at the root only, so nested
+//     elements never double-scale. Offsets are pixels, anchors are fractions.
+//   - Visibility (parent hides subtree) + rectangular clip mask inherited down
+//     the hierarchy. Draw/hit use the clipped rect.
+//   - Point hit test (topmost by z) and pointer event routing through the
+//     read-only event.wang UiEvent / dispatch.
+//   - All elements feed ONE shared BatchBuilder (atlas id -1) -> one batch.
+
+import "../core/bmath.wang" as bmath;
+import "../core/image.wang" as image;
+import "canvas.wang" as canvas;
+import "batch.wang" as batch;
+import "event.wang" as event;
+import "text.wang" as text;
+
+@version("1")
+
+pub class CanvasLayer {
+    id: int64;
+    w: int64;
+    h: int64;
+    scale: float64;
+    sorting_order: int64;
+    mode: string;
+    origin_x: float64;
+    origin_y: float64;
+    enabled: bool;
+}
+
+pub class CanvasElement {
+    id: int64;
+    canvas_id: int64;
+    parent_id: int64;          // -1 = root of its canvas
+    rt: canvas.RectTransform;
+    kind: string;              // panel | image | button | text
+    color: int64;
+    text: string;
+    visible: bool;
+    clip: bool;                // mask self + subtree to solved rect
+    rect: bmath.Rect;          // solved rect, screen pixels
+    clip_rect: bmath.Rect;     // effective inherited clip
+    draw_rect: bmath.Rect;     // rect ∩ clip, used by render + hit test
+    eff_visible: bool;         // self && ancestors && canvas.enabled
+}
+
+pub class CanvasSystem {
+    canvases: List<CanvasLayer>;
+    elements: List<CanvasElement>;   // index == id
+    order: List<int64>;              // element indices, bottom-to-top z
+    batch: batch.BatchBuilder;       // reused across frames
+    layout_dirty: bool;
+    last_calls: int64;
+    last_drawn: int64;
+}
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+fn empty_rect() -> bmath.Rect {
+    return new bmath.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+}
+
+fn intersect(a: bmath.Rect, b: bmath.Rect) -> bmath.Rect {
+    var x0 = a.x;
+    if b.x > x0 { x0 = b.x; }
+    var y0 = a.y;
+    if b.y > y0 { y0 = b.y; }
+    var x1 = a.x + a.w;
+    let bx1 = b.x + b.w;
+    if bx1 < x1 { x1 = bx1; }
+    var y1 = a.y + a.h;
+    let by1 = b.y + b.h;
+    if by1 < y1 { y1 = by1; }
+    var w = x1 - x0;
+    if w < 0.0 { w = 0.0; }
+    var h = y1 - y0;
+    if h < 0.0 { h = 0.0; }
+    return new bmath.Rect { x: x0, y: y0, w: w, h: h };
+}
+
+// Text rides the same batch: glyph quads with atlas id -1. Glyphs wholly
+// outside the clipped draw rect are skipped (5x7 cell, 6px advance).
+fn feed_text(b: batch.BatchBuilder, e: CanvasElement, r: bmath.Rect) {
+    let n = e.text.Len();
+    if n == 0 { return; }
+    let twi = text.text_width(1, e.text);
+    let tw: float64 = twi as float64;
+    let tx = r.x + (r.w - tw) / 2.0;
+    let ty = r.y + (r.h - 7.0) / 2.0;
+    var k: int64 = 0;
+    var cx = tx;
+    while k < n {
+        let ch = e.text.Substr(k as int32, 1);
+        let idx = text.glyph_index_of(ch);
+        if idx >= 0 {
+            if cx >= r.x && cx + 5.0 <= r.x + r.w && ty >= r.y && ty + 7.0 <= r.y + r.h {
+                batch.batch_glyph_quad(b, cx, ty, 5.0, 7.0, e.color, idx);
+            }
+        }
+        cx += 6.0;
+        k += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// construction
+// ---------------------------------------------------------------------------
+
+// Creates a system with one canvas (id 0). mode: "ScreenSpaceOverlay" |
+// "WorldSpace" (minimal origin-offset model). Any other string is treated as
+// overlay but preserved in stats for diagnostics.
+pub fn CanvasNew(w: int64, h: int64, scale: float64, sorting_order: int64, mode: string) -> CanvasSystem {
+    let sys = new CanvasSystem {
+        canvases: List.New(), elements: List.New(), order: List.New(),
+        batch: batch.batch_new(), layout_dirty: true, last_calls: 0, last_drawn: 0,
+    };
+    CanvasAddCanvas(sys, w, h, scale, sorting_order, mode);
+    return sys;
+}
+
+pub fn CanvasAddCanvas(sys: CanvasSystem, w: int64, h: int64, scale: float64, sorting_order: int64, mode: string) -> int64 {
+    let id = sys.canvases.Len();
+    sys.canvases.Push(new CanvasLayer {
+        id: id, w: w, h: h, scale: scale, sorting_order: sorting_order, mode: mode,
+        origin_x: 0.0, origin_y: 0.0, enabled: true,
+    });
+    sys.layout_dirty = true;
+    return id;
+}
+
+// WorldSpace minimal model: shift the whole layer root in screen pixels.
+pub fn CanvasSetOrigin(sys: CanvasSystem, canvas_id: int64, x: float64, y: float64) {
+    if canvas_id >= 0 && canvas_id < sys.canvases.Len() {
+        let c = sys.canvases.Get(canvas_id as int32);
+        c.origin_x = x;
+        c.origin_y = y;
+        sys.layout_dirty = true;
+    }
+}
+
+// Adds an element to the explicit hierarchy. Returns its id (== slot index).
+// parent_id -1 attaches to the canvas root; a parent must be added first.
+pub fn CanvasAddElement(
+    sys: CanvasSystem, canvas_id: int64, parent_id: int64,
+    rt: canvas.RectTransform, kind: string, color: int64, text_value: string, clip: bool,
+) -> int64 {
+    let id = sys.elements.Len();
+    sys.elements.Push(new CanvasElement {
+        id: id, canvas_id: canvas_id, parent_id: parent_id, rt: rt,
+        kind: kind, color: color, text: text_value, visible: true, clip: clip,
+        rect: empty_rect(), clip_rect: empty_rect(), draw_rect: empty_rect(), eff_visible: true,
+    });
+    sys.layout_dirty = true;
+    return id;
+}
+
+// A hidden parent hides its whole subtree (Unity SetActive semantics).
+pub fn CanvasSetVisible(sys: CanvasSystem, id: int64, visible: bool) {
+    if id >= 0 && id < sys.elements.Len() {
+        sys.elements.Get(id as int32).visible = visible;
+        sys.layout_dirty = true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// layout: solve rects + clips + z order
+// ---------------------------------------------------------------------------
+
+pub fn CanvasLayout(sys: CanvasSystem) {
+    if !sys.layout_dirty { return; }
+    sys.order.Clear();
+
+    // Canvases ordered by SortingOrder, stable by insertion id.
+    let nc = sys.canvases.Len();
+    let cids: List<int64> = List.New();
+    var i: int64 = 0;
+    while i < nc {
+        cids.Push(i);
+        i += 1;
+    }
+    var pass: int64 = 0;
+    while pass < nc {
+        var best = pass;
+        var k = pass + 1;
+        while k < nc {
+            let ck = sys.canvases.Get(cids.Get(k as int32) as int32);
+            let cb = sys.canvases.Get(cids.Get(best as int32) as int32);
+            if ck.sorting_order < cb.sorting_order { best = k; }
+            k += 1;
+        }
+        let tmp = cids.Get(pass as int32);
+        cids.Set(pass as int32, cids.Get(best as int32));
+        cids.Set(best as int32, tmp);
+        pass += 1;
+    }
+
+    // unit canvas => parent rects stay in pixels; offsets are pixels, anchors
+    // are fractions. Only the root applies the layer scale.
+    let unit = canvas.canvas_new(0, 0, 1.0);
+    let ne = sys.elements.Len();
+
+    var ci: int64 = 0;
+    while ci < nc {
+        let cid = cids.Get(ci as int32);
+        let layer = sys.canvases.Get(cid as int32);
+        let wf: float64 = layer.w as float64;
+        let hf: float64 = layer.h as float64;
+        let root = new bmath.Rect {
+            x: layer.origin_x, y: layer.origin_y,
+            w: wf * layer.scale, h: hf * layer.scale,
+        };
+
+        // Iterative DFS preorder: roots first, children right after parent,
+        // siblings in insertion order. Pushes are reversed so LIFO restores
+        // insertion order. sys.order ends bottom-to-top.
+        let stack: List<int64> = List.New();
+        var e = ne - 1;
+        while e >= 0 {
+            let el = sys.elements.Get(e as int32);
+            if el.canvas_id == cid && el.parent_id == -1 { stack.Push(e); }
+            e -= 1;
+        }
+        while stack.Len() > 0 {
+            let top: int64 = stack.Len() - 1;
+            let idx = stack.Get(top as int32);
+            let popped = stack.Pop();
+            let el = sys.elements.Get(idx as int32);
+            sys.order.Push(idx);
+
+            var parent_rect = root;
+            var parent_clip = root;
+            var parent_vis = layer.enabled;
+            if el.parent_id >= 0 && el.parent_id < ne {
+                let pe = sys.elements.Get(el.parent_id as int32);
+                if pe.canvas_id == cid {
+                    parent_rect = pe.rect;
+                    parent_clip = pe.clip_rect;
+                    parent_vis = pe.eff_visible;
+                }
+            }
+
+            let solved = canvas.rt_solve(unit, parent_rect, el.rt);
+            var clip = parent_clip;
+            if el.clip { clip = intersect(parent_clip, solved); }
+            el.rect = solved;
+            el.clip_rect = clip;
+            el.draw_rect = intersect(solved, clip);
+            el.eff_visible = el.visible && parent_vis;
+
+            var c = ne - 1;
+            while c >= 0 {
+                let child = sys.elements.Get(c as int32);
+                if child.canvas_id == cid && child.parent_id == idx { stack.Push(c); }
+                c -= 1;
+            }
+        }
+        ci += 1;
+    }
+    sys.layout_dirty = false;
+}
+
+// ---------------------------------------------------------------------------
+// hit test + event routing
+// ---------------------------------------------------------------------------
+
+// Returns the topmost visible, clipped element id at (px,py), or -1.
+pub fn CanvasHitTest(sys: CanvasSystem, px: int64, py: int64) -> int64 {
+    CanvasLayout(sys);
+    var i = sys.order.Len() - 1;
+    while i >= 0 {
+        let idx = sys.order.Get(i as int32);
+        let el = sys.elements.Get(idx as int32);
+        if el.eff_visible {
+            let r = el.draw_rect;
+            if event.hit_rect(px, py, r.x, r.y, r.w, r.h) { return el.id; }
+        }
+        i -= 1;
+    }
+    return -1;
+}
+
+// Builds a bottom-to-top id/rect list of drawable elements and hands it to
+// event.wang dispatch (read-only). dispatch walks back-to-front, so the
+// topmost element receives press/click/drag/hover.
+pub fn CanvasRoutePointer(sys: CanvasSystem, p: event.Pointer) -> event.UiEvent {
+    CanvasLayout(sys);
+    let ids: List<int64> = List.New();
+    let rects: List<bmath.Rect> = List.New();
+    var i: int64 = 0;
+    while i < sys.order.Len() {
+        let idx = sys.order.Get(i as int32);
+        let el = sys.elements.Get(idx as int32);
+        if el.eff_visible && el.draw_rect.w > 0.0 && el.draw_rect.h > 0.0 {
+            ids.Push(el.id);
+            rects.Push(el.draw_rect);
+        }
+        i += 1;
+    }
+    return event.dispatch(p, ids, rects);
+}
+
+// ---------------------------------------------------------------------------
+// render + stats
+// ---------------------------------------------------------------------------
+
+// Feeds every drawable element into the one shared batch and flushes once.
+// Returns draw calls issued (target: 1). No wall clock, no random, fixed z
+// order => identical frames produce identical image.frame_hash.
+pub fn CanvasRender(sys: CanvasSystem, img: image.Image) -> int64 {
+    CanvasLayout(sys);
+    batch.batch_begin(sys.batch);
+    var drawn: int64 = 0;
+    var i: int64 = 0;
+    while i < sys.order.Len() {
+        let idx = sys.order.Get(i as int32);
+        let el = sys.elements.Get(idx as int32);
+        if el.eff_visible && el.draw_rect.w > 0.0 && el.draw_rect.h > 0.0 {
+            let r = el.draw_rect;
+            if el.kind == "text" {
+                feed_text(sys.batch, el, r);
+            } else {
+                batch.batch_quad(sys.batch, r.x, r.y, r.w, r.h, el.color, -1);
+            }
+            drawn += 1;
+        }
+        i += 1;
+    }
+    let calls = batch.batch_flush(sys.batch, img);
+    sys.last_calls = calls;
+    sys.last_drawn = drawn;
+    return calls;
+}
+
+pub fn CanvasStats(sys: CanvasSystem) -> string {
+    var visible: int64 = 0;
+    var i: int64 = 0;
+    while i < sys.elements.Len() {
+        if sys.elements.Get(i as int32).eff_visible { visible += 1; }
+        i += 1;
+    }
+    return "canvases={sys.canvases.Len()} elements={sys.elements.Len()} visible={visible} z={sys.order.Len()} batches={sys.last_calls} drawn={sys.last_drawn}";
+}
