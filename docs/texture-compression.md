@@ -92,7 +92,8 @@ pixel 15 -> (128,128,100) Wang -> (128,128,100)
 | plane2 权重 | done：8/8 dual 块与 `weight_values_plane2` 一致 |
 | decimation infill | done：265/265 texel 与 oracle 一致（4x3 / 3x4 / 3x3 / 4x4，含 dual） |
 | Texture / TextureStore 接线 | done：`texture_from_astc`、`tex_load_as(..., "astc")`、采样按 16 字节块 |
-| 完整彩色解码（端点/插值） | planned：权重块采样仍为黑色（代码已注明） |
+| 完整彩色解码（LDR 2D，含 partition / dual-plane） | done：13 张语料 × 64 块 = 832 块与 astcenc 解码逐像素一致（0 mismatch）；`texture_astc` 15/15，解释器 + native |
+| HDR / alpha 输出 / 错误块字节 | planned：仅 LDR profile；Image 只有 RGB；错误块输出黑色 |
 | Texture / TextureStore 接线 | planned：只支持常量块，接线会误导 |
 
 
