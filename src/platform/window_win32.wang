@@ -1,31 +1,27 @@
 // BlackEngine - Win32 window backend (Wang FFI).
 //
 // Reality lock (2026-12-11, Windows x64, wang target/debug):
-//   - ptr.resolve("user32.dll", ...) works: RegisterClassW, DefWindowProcW,
-//     ShowWindow, UpdateWindow, PeekMessageW, DispatchMessageW, DestroyWindow,
-//     GetClientRect, GetDesktopWindow, PostThreadMessageW (verified non-null).
-//   - CreateWindowExW CANNOT be called: it takes 12 parameters and the FFI
-//     surface caps one call at 10 arguments after the function pointer.
-//     Evidence (both reproduced locally):
-//       ptr.call_i64: "`ptr.call_i64` expects 1 to 11 arguments (fn ptr + up to 10), found 13"
-//       extern call : "FFI function `CreateWindowExW` has more than 10 parameters (unsupported)"
-//     CreateWindowW (11 params) and CreateMDIWindowW (needs an MDI client) do
-//     not give a usable owned window either, so Wang cannot create a Win32
-//     window today.
-//   - window_create therefore borrows an existing native window: the console
-//     window when the process has one (GetConsoleWindow), otherwise the desktop
-//     window (GetDesktopWindow). It never pretends the window was created:
-//     Win32Window.backend / .owns say exactly what was borrowed, and
-//     window_resize / window_show / window_update on a borrowed window return
-//     an explicit error instead of silently doing nothing.
-//
-// Real and exercised by tests/window_win32.test.wang: ASCII -> UTF-16
-// marshaling, RegisterClassW (with DefWindowProcW), PeekMessageW +
-// DispatchMessageW, GetClientRect, PostThreadMessageW.
+//   - Wang FFI now allows up to 14 parameters per call (ffi MAX_ARGS), so
+//     CreateWindowExW (12 parameters) is callable from ptr.call_* in both the
+//     interpreter and native AOT.
+//   - Owned windows are real: RegisterClassW + CreateWindowExW + ShowWindow +
+//     UpdateWindow + PeekMessageW/DispatchMessageW + DestroyWindow all go
+//     through ptr.resolve("user32.dll", ...) with literal DLL/symbol names.
+//   - The window class uses DefWindowProcW as its wndproc: Wang cannot turn a
+//     function into a C callback, but the default proc handles paint/close and
+//     input messages still land in this thread's queue for PeekMessageW.
+//   - Creation is hidden by default (no WS_VISIBLE) so tests are headless-safe;
+//     window_show(hwnd, cmd) calls ShowWindow + UpdateWindow on demand.
+//   - Failure is explicit: hwnd stays null, closed=true and error carries the
+//     Win32 error code. There is no silent fallback to a borrowed window.
 
 import "../input/actions.wang" as input;
 
 @version("1")
+
+let WINDOW_CLASS: string = "BlackEngineWindow";
+let WS_OVERLAPPEDWINDOW: int64 = 0x00CF0000;
+let ERROR_CLASS_ALREADY_EXISTS: int64 = 1410;
 
 let WM_DESTROY: int64 = 2;
 let WM_SIZE: int64 = 5;
@@ -54,7 +50,7 @@ pub class Win32Event {
     delta: int64;
 }
 
-// Borrowed native window plus the per-frame input state fed to actions.wang.
+// Owned Win32 window plus the per-frame input state fed to actions.wang.
 pub class Win32Window {
     hwnd: ptr;
     hinstance: ptr;
@@ -155,14 +151,10 @@ pub fn wide_at(p: ptr, i: int64) -> int64 {
 // user32.dll is reachable through ptr.resolve.
 pub fn win32_linked() -> bool {
     let a = ptr.resolve("user32.dll", "RegisterClassW");
-    let b = ptr.resolve("user32.dll", "PeekMessageW");
-    let c = ptr.resolve("user32.dll", "DefWindowProcW");
-    return !ptr.is_null(a) && !ptr.is_null(b) && !ptr.is_null(c);
-}
-
-// Why an owned window cannot be created. Kept as data so callers can report it.
-pub fn create_window_blocked_reason() -> string {
-    return "window: CreateWindowExW takes 12 parameters; the Wang FFI limit is 10 arguments after the function pointer";
+    let b = ptr.resolve("user32.dll", "CreateWindowExW");
+    let c = ptr.resolve("user32.dll", "PeekMessageW");
+    let d = ptr.resolve("user32.dll", "DefWindowProcW");
+    return !ptr.is_null(a) && !ptr.is_null(b) && !ptr.is_null(c) && !ptr.is_null(d);
 }
 
 pub fn get_last_error() -> int64 {
@@ -173,8 +165,8 @@ pub fn is_window(hwnd: ptr) -> bool {
     return ptr.call_i32(ptr.resolve("user32.dll", "IsWindow"), hwnd) != 0;
 }
 
-// Register a window class whose wndproc is DefWindowProcW. Returns the atom
-// (0 on failure; ERROR_CLASS_ALREADY_EXISTS == 1410 means it was registered).
+// Register the engine window class with DefWindowProcW as wndproc. Returns the
+// atom; 0 with ERROR_CLASS_ALREADY_EXISTS (1410) means it already existed.
 pub fn register_class(name: string) -> int64 {
     let wide_name = wide_from_ascii(name);
     let inst = ptr.call_ptr(ptr.resolve("kernel32.dll", "GetModuleHandleW"), ptr.null());
@@ -192,21 +184,27 @@ pub fn register_class(name: string) -> int64 {
     return ptr.call_i32(ptr.resolve("user32.dll", "RegisterClassW"), wc);
 }
 
-// Borrow an existing native window (console first, else desktop). No owned
-// window is created because CreateWindowExW is out of the FFI arity range.
+// Create a real owned top-level window (hidden until window_show). On failure
+// hwnd is null, closed is true and error has the Win32 error code.
 pub fn window_create(title: string, w: int64, h: int64) -> Win32Window {
     if !win32_linked() {
         return win_fail(title, "window: user32.dll not available");
     }
     let inst = ptr.call_ptr(ptr.resolve("kernel32.dll", "GetModuleHandleW"), ptr.null());
-    var hwnd = ptr.call_ptr(ptr.resolve("kernel32.dll", "GetConsoleWindow"));
-    var backend = "console";
-    if ptr.is_null(hwnd) {
-        hwnd = ptr.call_ptr(ptr.resolve("user32.dll", "GetDesktopWindow"));
-        backend = "desktop";
+    let atom = register_class(WINDOW_CLASS);
+    if atom == 0 {
+        let e = get_last_error();
+        if e != ERROR_CLASS_ALREADY_EXISTS {
+            return win_fail(title, "window: RegisterClassW failed (error " + int_text(e) + ")");
+        }
     }
+    let wide_name = wide_from_ascii(WINDOW_CLASS);
+    let wide_title = wide_from_ascii(title);
+    // CreateWindowExW(exStyle, class, title, style, x, y, w, h, parent, menu,
+    //                  hinstance, param) - 12 arguments, FFI limit is 14.
+    let hwnd = ptr.call_ptr(ptr.resolve("user32.dll", "CreateWindowExW"), 0, wide_name, wide_title, WS_OVERLAPPEDWINDOW, 100, 100, w, h, ptr.null(), ptr.null(), inst, ptr.null());
     if ptr.is_null(hwnd) {
-        return win_fail(title, "window: no native window handle (no console, no desktop)");
+        return win_fail(title, "window: CreateWindowExW failed (error " + int_text(get_last_error()) + ")");
     }
     let win = new Win32Window {
         hwnd: hwnd,
@@ -215,8 +213,8 @@ pub fn window_create(title: string, w: int64, h: int64) -> Win32Window {
         width: w,
         height: h,
         closed: false,
-        owns: false,
-        backend: backend,
+        owns: true,
+        backend: "win32",
         error: "",
         keys: empty_keys(),
         messages: 0,
@@ -225,7 +223,7 @@ pub fn window_create(title: string, w: int64, h: int64) -> Win32Window {
     return win;
 }
 
-// Refresh width/height from GetClientRect.
+// Refresh width/height from GetClientRect (client area, not the frame).
 pub fn window_client_size(win: Win32Window) {
     if ptr.is_null(win.hwnd) {
         return;
@@ -236,17 +234,16 @@ pub fn window_client_size(win: Win32Window) {
     win.height = ptr.load_i32(ptr.add(rect, 12));
 }
 
-// Resize an owned window. Borrowed windows refuse with an explicit error.
+// Resize the window (SetWindowPos with SWP_NOMOVE|SWP_NOZORDER).
 pub fn window_resize(win: Win32Window, w: int64, h: int64) -> bool {
     if win.closed {
         win.error = "window: closed";
         return false;
     }
     if !win.owns {
-        win.error = "window: cannot resize a borrowed window (" + create_window_blocked_reason() + ")";
+        win.error = "window: cannot resize an unowned window";
         return false;
     }
-    // SetWindowPos(hwnd, after, x, y, cx, cy, flags) with NOMOVE|NOZORDER.
     let r = ptr.call_i32(ptr.resolve("user32.dll", "SetWindowPos"), win.hwnd, ptr.null(), 0, 0, w, h, 6);
     if r == 0 {
         win.error = "window: SetWindowPos failed (error " + int_text(get_last_error()) + ")";
@@ -257,26 +254,22 @@ pub fn window_resize(win: Win32Window, w: int64, h: int64) -> bool {
     return true;
 }
 
+// ShowWindow + UpdateWindow. cmd is a Win32 SW_* value (0 = SW_HIDE).
 pub fn window_show(win: Win32Window, cmd: int64) -> bool {
+    if win.closed {
+        win.error = "window: closed";
+        return false;
+    }
     if !win.owns {
-        win.error = "window: cannot show a borrowed window (" + create_window_blocked_reason() + ")";
+        win.error = "window: cannot show an unowned window";
         return false;
     }
     ptr.call_i32(ptr.resolve("user32.dll", "ShowWindow"), win.hwnd, cmd);
-    return true;
-}
-
-pub fn window_update(win: Win32Window) -> bool {
-    if !win.owns {
-        win.error = "window: cannot update a borrowed window (" + create_window_blocked_reason() + ")";
-        return false;
-    }
     ptr.call_i32(ptr.resolve("user32.dll", "UpdateWindow"), win.hwnd);
     return true;
 }
 
-// Release the window. Only an owned window is destroyed; a borrowed handle is
-// just dropped (we never call DestroyWindow on someone else's window).
+// Destroy the owned window and mark the wrapper closed.
 pub fn window_close(win: Win32Window) {
     if win.closed {
         return;

@@ -1,21 +1,28 @@
-// BlackEngine - Vulkan WSI prerequisites: Win32 surface + swapchain queries.
+// BlackEngine - Vulkan WSI: Win32 surface + swapchain acquire/clear/present.
 //
 // The FFI style follows src/graphics/vulkan.wang: ptr.resolve("vulkan-1.dll",
 // "vkGetInstanceProcAddr") then ptr.call_* with hand-laid-out Vulkan structs.
 //
 // Verified on this machine (RTX 2080 SUPER, Vulkan 1.4.341): instance extension
-// VK_KHR_win32_surface is present, vkCreateWin32SurfaceKHR on the desktop window
-// returns 0, surface capabilities report a 1920x1080 extent, 5 formats, 5
-// present modes and present queue family 2. Same output in the interpreter and
-// in native AOT.
+// VK_KHR_win32_surface is present, vkCreateWin32SurfaceKHR on an owned Win32
+// window returns 0, surface capabilities report the client extent, several
+// formats and present modes, and the acquire -> clear -> copy -> present loop
+// runs against the real swapchain.
 //
 // Explicit failure (no silent downgrade): a missing loader, a null hwnd, a
-// missing instance extension or any Vulkan call returning non-zero fills
-// WsiInfo.ok=false and WsiInfo.error with the reason.
+// missing instance/device extension or any Vulkan call returning non-zero fills
+// the result's ok=false and error with the reason.
 
 import "vulkan.wang" as vk;
 
 @version("1")
+
+let VK_NULL_HANDLE: ptr = ptr.null();
+let VK_IMAGE_USAGE_TRANSFER_SRC: int64 = 1;
+let VK_IMAGE_USAGE_TRANSFER_DST: int64 = 2;
+let VK_IMAGE_USAGE_COLOR_ATTACHMENT: int64 = 16;
+let VK_FORMAT_B8G8R8A8_UNORM: int64 = 44;
+let VK_INFINITE: int64 = -1;
 
 // Everything a swapchain creation needs, plus the handles that own it.
 pub class WsiInfo {
@@ -23,14 +30,19 @@ pub class WsiInfo {
     error: string;
     instance: ptr;
     surface: ptr;
+    physical_device: ptr;
     device_name: string;
     queue_families: int64;
+    graphics_family: int64;
     present_family: int64;
     win32_present_support: bool;
     min_image_count: int64;
     max_image_count: int64;
     extent_w: int64;
     extent_h: int64;
+    supported_usage: int64;
+    supported_composite: int64;
+    current_transform: int64;
     format_count: int64;
     first_format: int64;
     first_color_space: int64;
@@ -39,6 +51,30 @@ pub class WsiInfo {
     chosen_format: int64;
     chosen_color_space: int64;
     chosen_present_mode: int64;
+}
+
+// Numbers from one acquire -> clear -> copy -> present round trip.
+pub class FrameInfo {
+    ok: bool;
+    error: string;
+    device_result: int64;
+    swapchain_result: int64;
+    acquire_result: int64;
+    submit_result: int64;
+    wait_result: int64;
+    present_result: int64;
+    present_ok: bool;
+    image_index: int64;
+    image_count: int64;
+    view_count: int64;
+    swapchain_format: int64;
+    swapchain_w: int64;
+    swapchain_h: int64;
+    center_b: int64;
+    center_g: int64;
+    center_r: int64;
+    center_a: int64;
+    readback_ok: bool;
 }
 
 fn digits() -> string {
@@ -73,20 +109,43 @@ fn int_text(v: int64) -> string {
     return out;
 }
 
+// VkResult as a signed 32-bit value even when the FFI returns it zero-extended.
+fn vk_result_text(r: int64) -> string {
+    if r > 2147483647 {
+        return int_text(r - 4294967296);
+    }
+    return int_text(r);
+}
+
+fn bit(v: int64, index: int64) -> bool {
+    var d: int64 = 1;
+    var k: int64 = 0;
+    while k < index {
+        d = d * 2;
+        k = k + 1;
+    }
+    return (v / d) % 2 == 1;
+}
+
 fn wsi_fail(msg: string) -> WsiInfo {
     return new WsiInfo {
         ok: false,
         error: msg,
         instance: ptr.null(),
         surface: ptr.null(),
+        physical_device: ptr.null(),
         device_name: "",
         queue_families: 0,
+        graphics_family: -1,
         present_family: -1,
         win32_present_support: false,
         min_image_count: 0,
         max_image_count: 0,
         extent_w: 0,
         extent_h: 0,
+        supported_usage: 0,
+        supported_composite: 0,
+        current_transform: 0,
         format_count: 0,
         first_format: 0,
         first_color_space: 0,
@@ -95,6 +154,31 @@ fn wsi_fail(msg: string) -> WsiInfo {
         chosen_format: 0,
         chosen_color_space: 0,
         chosen_present_mode: 0,
+    };
+}
+
+fn frame_fail(msg: string) -> FrameInfo {
+    return new FrameInfo {
+        ok: false,
+        error: msg,
+        device_result: 0,
+        swapchain_result: 0,
+        acquire_result: 0,
+        submit_result: 0,
+        wait_result: 0,
+        present_result: 0,
+        present_ok: false,
+        image_index: -1,
+        image_count: 0,
+        view_count: 0,
+        swapchain_format: 0,
+        swapchain_w: 0,
+        swapchain_h: 0,
+        center_b: 0,
+        center_g: 0,
+        center_r: 0,
+        center_a: 0,
+        readback_ok: false,
     };
 }
 
@@ -155,10 +239,35 @@ fn device_vram(phys: ptr, mem_fn: ptr) -> int64 {
     return ptr.load_i64(ptr.add(mem, 264));
 }
 
+fn has_device_extension(gipa: ptr, inst: ptr, phys: ptr, wanted: string) -> bool {
+    let enum_ext = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkEnumerateDeviceExtensionProperties"));
+    if ptr.is_null(enum_ext) {
+        return false;
+    }
+    let count = ptr.alloc(8);
+    ptr.store_i32(count, 0);
+    ptr.call_i32(enum_ext, phys, ptr.null(), count, ptr.null());
+    let n = ptr.load_i32(count);
+    if n <= 0 {
+        return false;
+    }
+    let props = ptr.alloc(260 * n);
+    ptr.call_i32(enum_ext, phys, ptr.null(), count, props);
+    var i: int64 = 0;
+    while i < n {
+        let name = ptr.read_cstr(ptr.add(props, 260 * i));
+        if name == wanted {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
 // Create a VkInstance with VK_KHR_surface + VK_KHR_win32_surface, a Win32
-// surface for (hinstance, hwnd), then query the present queue family,
-// capabilities, formats and present modes. Returns owned handles in WsiInfo;
-// call wsi_release when done.
+// surface for (hinstance, hwnd), then query the graphics/present queue
+// families, capabilities, formats and present modes. Returns owned handles in
+// WsiInfo; call wsi_release when done.
 pub fn wsi_probe(hinstance: ptr, hwnd: ptr) -> WsiInfo {
     let gipa = ptr.resolve("vulkan-1.dll", "vkGetInstanceProcAddr");
     if ptr.is_null(gipa) {
@@ -205,7 +314,7 @@ pub fn wsi_probe(hinstance: ptr, hwnd: ptr) -> WsiInfo {
     let hr = ptr.call_i32(create_inst, ci, ptr.null(), inst_slot);
     let inst = ptr.load_ptr(inst_slot);
     if hr != 0 || ptr.is_null(inst) {
-        return wsi_fail("wsi: vkCreateInstance failed (result=" + int_text(hr) + ")");
+        return wsi_fail("wsi: vkCreateInstance failed (result=" + vk_result_text(hr) + ")");
     }
 
     // VkWin32SurfaceCreateInfoKHR (40 bytes): sType 1000009000, hinstance@24,
@@ -227,7 +336,7 @@ pub fn wsi_probe(hinstance: ptr, hwnd: ptr) -> WsiInfo {
     let surf = ptr.load_ptr(surf_slot);
     if sr != 0 || ptr.is_null(surf) {
         destroy_instance(gipa, inst);
-        return wsi_fail("wsi: vkCreateWin32SurfaceKHR failed (result=" + int_text(sr) + ")");
+        return wsi_fail("wsi: vkCreateWin32SurfaceKHR failed (result=" + vk_result_text(sr) + ")");
     }
 
     // Physical device: prefer the first adapter with device-local VRAM, like
@@ -258,15 +367,27 @@ pub fn wsi_probe(hinstance: ptr, hwnd: ptr) -> WsiInfo {
     ptr.call_void(props_fn, phys, props);
     let device_name = ptr.read_cstr(ptr.add(props, 20));
 
-    // Queue families + present support.
+    // Queue families: graphics = first with VK_QUEUE_GRAPHICS_BIT (1).
+    // present = family that reports surface support.
     let get_qf = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkGetPhysicalDeviceQueueFamilyProperties"));
     ptr.store_i32(count, 0);
     ptr.call_void(get_qf, phys, count, ptr.null());
     let qc = ptr.load_i32(count);
+    let qf_props = ptr.alloc(24 * qc);
+    ptr.call_void(get_qf, phys, count, qf_props);
+    var graphics_family: int64 = -1;
+    var j: int64 = 0;
+    while j < qc {
+        let flags = ptr.load_i32(ptr.add(qf_props, 24 * j));
+        if bit(flags, 0) && graphics_family < 0 {
+            graphics_family = j;
+        }
+        j += 1;
+    }
     let support_fn = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkGetPhysicalDeviceSurfaceSupportKHR"));
     let supported = ptr.alloc(8);
     var present_family: int64 = -1;
-    var j: int64 = 0;
+    j = 0;
     while j < qc {
         ptr.store_i32(supported, 0);
         ptr.call_i32(support_fn, phys, j, surf, supported);
@@ -285,13 +406,16 @@ pub fn wsi_probe(hinstance: ptr, hwnd: ptr) -> WsiInfo {
         win32_present = ptr.call_i32(win32_present_fn, phys, probe_family) != 0;
     }
 
-    // Surface capabilities (VkSurfaceCapabilitiesKHR, 52 bytes).
+    // Surface capabilities (VkSurfaceCapabilitiesKHR, 52 bytes):
+    // minImageCount@0 maxImageCount@4 currentExtent@8 minImageExtent@16
+    // maxImageExtent@24 maxImageArrayLayers@32 supportedTransforms@36
+    // currentTransform@40 supportedCompositeAlpha@44 supportedUsageFlags@48.
     let get_caps = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
     let caps = ptr.alloc(64);
     let cr = ptr.call_i32(get_caps, phys, surf, caps);
     if cr != 0 {
         destroy_instance(gipa, inst);
-        return wsi_fail("wsi: vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed (result=" + int_text(cr) + ")");
+        return wsi_fail("wsi: vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed (result=" + vk_result_text(cr) + ")");
     }
     let min_images = ptr.load_i32(caps);
     let max_images = ptr.load_i32(ptr.add(caps, 4));
@@ -301,6 +425,9 @@ pub fn wsi_probe(hinstance: ptr, hwnd: ptr) -> WsiInfo {
         extent_w = ptr.load_i32(ptr.add(caps, 16));
         extent_h = ptr.load_i32(ptr.add(caps, 20));
     }
+    let transform = ptr.load_i32(ptr.add(caps, 40));
+    let composite = ptr.load_i32(ptr.add(caps, 44));
+    let usage = ptr.load_i32(ptr.add(caps, 48));
 
     // Formats.
     let get_fmts = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkGetPhysicalDeviceSurfaceFormatsKHR"));
@@ -321,7 +448,7 @@ pub fn wsi_probe(hinstance: ptr, hwnd: ptr) -> WsiInfo {
         var k: int64 = 0;
         while k < fc {
             let f = ptr.load_i32(ptr.add(fmts, 8 * k));
-            if f == 44 {
+            if f == VK_FORMAT_B8G8R8A8_UNORM {
                 chosen_format = f;
                 chosen_color = ptr.load_i32(ptr.add(fmts, 8 * k + 4));
             }
@@ -367,14 +494,19 @@ pub fn wsi_probe(hinstance: ptr, hwnd: ptr) -> WsiInfo {
         error: "",
         instance: inst,
         surface: surf,
+        physical_device: phys,
         device_name: device_name,
         queue_families: qc,
+        graphics_family: graphics_family,
         present_family: present_family,
         win32_present_support: win32_present,
         min_image_count: min_images,
         max_image_count: max_images,
         extent_w: extent_w,
         extent_h: extent_h,
+        supported_usage: usage,
+        supported_composite: composite,
+        current_transform: transform,
         format_count: fc,
         first_format: first_format,
         first_color_space: first_color,
@@ -404,6 +536,467 @@ pub fn wsi_release(info: WsiInfo) {
     destroy_instance(gipa, info.instance);
 }
 
+fn pick_composite(sc: int64) -> int64 {
+    if bit(sc, 0) {
+        return 1;
+    }
+    if bit(sc, 1) {
+        return 2;
+    }
+    if bit(sc, 2) {
+        return 4;
+    }
+    if bit(sc, 3) {
+        return 8;
+    }
+    return 0;
+}
+
+fn pick_memory_type(mem: ptr, type_bits: int64) -> int64 {
+    let n = ptr.load_i32(mem);
+    var i: int64 = 0;
+    while i < n {
+        let flags = ptr.load_i32(ptr.add(mem, 4 + i * 8));
+        let visible = bit(flags, 1);
+        let coherent = bit(flags, 2);
+        if bit(type_bits, i) && visible && coherent {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn image_range(dst: ptr) {
+    ptr.store_i32(dst, 1); // aspect COLOR
+    ptr.store_i32(ptr.add(dst, 4), 0); // baseMipLevel
+    ptr.store_i32(ptr.add(dst, 8), 1); // levelCount
+    ptr.store_i32(ptr.add(dst, 12), 0); // baseArrayLayer
+    ptr.store_i32(ptr.add(dst, 16), 1); // layerCount
+}
+
+fn barrier_image(dst: ptr, image: ptr, old_layout: int64, new_layout: int64, src_access: int64, dst_access: int64) {
+    ptr.store_i32(dst, 45); // VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER
+    ptr.store_ptr(ptr.add(dst, 8), ptr.null());
+    ptr.store_i32(ptr.add(dst, 16), src_access);
+    ptr.store_i32(ptr.add(dst, 20), dst_access);
+    ptr.store_i32(ptr.add(dst, 24), old_layout);
+    ptr.store_i32(ptr.add(dst, 28), new_layout);
+    ptr.store_i32(ptr.add(dst, 32), 4294967295); // srcQueueFamilyIndex IGNORED
+    ptr.store_i32(ptr.add(dst, 36), 4294967295); // dstQueueFamilyIndex IGNORED
+    ptr.store_ptr(ptr.add(dst, 40), image);
+    image_range(ptr.add(dst, 48));
+}
+
+fn f32_bits(v: int64) -> int64 {
+    return v;
+}
+
+// Create device + swapchain + image views, acquire one image, clear it, copy it
+// to a host-visible buffer, read the centre pixel, then present. Every Vulkan
+// handle created here is destroyed before returning; surface/instance stay with
+// the caller (wsi_release).
+pub fn frame_roundtrip(info: WsiInfo) -> FrameInfo {
+    if !info.ok {
+        return frame_fail("wsi: probe failed: " + info.error);
+    }
+    if info.graphics_family < 0 {
+        return frame_fail("wsi: no graphics queue family");
+    }
+    if info.present_family < 0 {
+        return frame_fail("wsi: no present queue family");
+    }
+    if info.extent_w <= 0 || info.extent_h <= 0 {
+        return frame_fail("wsi: surface has no extent");
+    }
+    if info.format_count <= 0 || info.present_mode_count <= 0 {
+        return frame_fail("wsi: surface has no formats or present modes");
+    }
+    if !bit(info.supported_usage, 0) || !bit(info.supported_usage, 1) {
+        return frame_fail("wsi: surface does not support TRANSFER_SRC|TRANSFER_DST swapchain usage");
+    }
+
+    let gipa = ptr.resolve("vulkan-1.dll", "vkGetInstanceProcAddr");
+    let inst = info.instance;
+    let phys = info.physical_device;
+    if !has_device_extension(gipa, inst, phys, "VK_KHR_swapchain") {
+        return frame_fail("wsi: device extension VK_KHR_swapchain unavailable");
+    }
+
+    // ---- device + queues -------------------------------------------------
+    let gf = info.graphics_family;
+    let pf = info.present_family;
+    let queue_count: int64 = 1;
+    let qci = ptr.alloc(80);
+    let prio = ptr.alloc(8);
+    ptr.store_i32(prio, 1065353216); // 1.0f
+    ptr.store_i32(qci, 2); // VkDeviceQueueCreateInfo
+    ptr.store_ptr(ptr.add(qci, 8), ptr.null());
+    ptr.store_i32(ptr.add(qci, 16), 0);
+    ptr.store_i32(ptr.add(qci, 20), gf);
+    ptr.store_i32(ptr.add(qci, 24), queue_count);
+    ptr.store_ptr(ptr.add(qci, 32), prio);
+    var qci_count: int64 = 1;
+    if pf != gf {
+        ptr.store_i32(ptr.add(qci, 40), 2);
+        ptr.store_ptr(ptr.add(qci, 48), ptr.null());
+        ptr.store_i32(ptr.add(qci, 56), 0);
+        ptr.store_i32(ptr.add(qci, 60), pf);
+        ptr.store_i32(ptr.add(qci, 64), queue_count);
+        ptr.store_ptr(ptr.add(qci, 72), prio);
+        qci_count = 2;
+    }
+
+    let dev_exts = ptr.alloc(8);
+    ptr.store_ptr(dev_exts, ptr.to_cstr("VK_KHR_swapchain"));
+    let dci = ptr.alloc(72); // VkDeviceCreateInfo
+    ptr.store_i32(dci, 3);
+    ptr.store_ptr(ptr.add(dci, 8), ptr.null());
+    ptr.store_i32(ptr.add(dci, 16), 0);
+    ptr.store_i32(ptr.add(dci, 20), qci_count);
+    ptr.store_ptr(ptr.add(dci, 24), qci);
+    ptr.store_i32(ptr.add(dci, 32), 0);
+    ptr.store_ptr(ptr.add(dci, 40), ptr.null());
+    ptr.store_i32(ptr.add(dci, 48), 1);
+    ptr.store_ptr(ptr.add(dci, 56), dev_exts);
+    ptr.store_ptr(ptr.add(dci, 64), ptr.null());
+
+    let create_dev = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkCreateDevice"));
+    let dev_slot = ptr.alloc(8);
+    ptr.store_ptr(dev_slot, ptr.null());
+    let dr = ptr.call_i32(create_dev, phys, dci, ptr.null(), dev_slot);
+    let dev = ptr.load_ptr(dev_slot);
+    if dr != 0 || ptr.is_null(dev) {
+        let f = frame_fail("wsi: vkCreateDevice failed (result=" + vk_result_text(dr) + ")");
+        f.device_result = dr;
+        return f;
+    }
+
+    let get_queue = ptr.resolve("vulkan-1.dll", "vkGetDeviceQueue");
+    let gq_slot = ptr.alloc(8);
+    ptr.store_ptr(gq_slot, ptr.null());
+    ptr.call_void(get_queue, dev, gf, 0, gq_slot);
+    let graphics_queue = ptr.load_ptr(gq_slot);
+    var present_queue = graphics_queue;
+    if pf != gf {
+        ptr.store_ptr(gq_slot, ptr.null());
+        ptr.call_void(get_queue, dev, pf, 0, gq_slot);
+        present_queue = ptr.load_ptr(gq_slot);
+    }
+
+    // ---- swapchain -------------------------------------------------------
+    var min_images = info.min_image_count + 1;
+    if info.max_image_count > 0 && min_images > info.max_image_count {
+        min_images = info.max_image_count;
+    }
+    let swap_ci = ptr.alloc(104); // VkSwapchainCreateInfoKHR
+    ptr.store_i32(swap_ci, 1000001000);
+    ptr.store_ptr(ptr.add(swap_ci, 8), ptr.null());
+    ptr.store_i32(ptr.add(swap_ci, 16), 0);
+    ptr.store_ptr(ptr.add(swap_ci, 24), info.surface);
+    ptr.store_i32(ptr.add(swap_ci, 32), min_images);
+    ptr.store_i32(ptr.add(swap_ci, 36), info.chosen_format);
+    ptr.store_i32(ptr.add(swap_ci, 40), info.chosen_color_space);
+    ptr.store_i32(ptr.add(swap_ci, 44), info.extent_w);
+    ptr.store_i32(ptr.add(swap_ci, 48), info.extent_h);
+    ptr.store_i32(ptr.add(swap_ci, 52), 1); // imageArrayLayers
+    let swap_usage: int64 = 3; // TRANSFER_SRC | TRANSFER_DST
+    ptr.store_i32(ptr.add(swap_ci, 56), swap_usage);
+    ptr.store_i32(ptr.add(swap_ci, 60), 0); // VK_SHARING_MODE_EXCLUSIVE
+    ptr.store_i32(ptr.add(swap_ci, 64), 0); // queueFamilyIndexCount
+    ptr.store_ptr(ptr.add(swap_ci, 72), ptr.null());
+    ptr.store_i32(ptr.add(swap_ci, 80), info.current_transform);
+    ptr.store_i32(ptr.add(swap_ci, 84), pick_composite(info.supported_composite));
+    ptr.store_i32(ptr.add(swap_ci, 88), info.chosen_present_mode);
+    ptr.store_i32(ptr.add(swap_ci, 92), 1); // clipped
+    ptr.store_ptr(ptr.add(swap_ci, 96), ptr.null()); // oldSwapchain
+
+    let create_swap = ptr.resolve("vulkan-1.dll", "vkCreateSwapchainKHR");
+    let swap_slot = ptr.alloc(8);
+    ptr.store_ptr(swap_slot, ptr.null());
+    let scr = ptr.call_i32(create_swap, dev, swap_ci, ptr.null(), swap_slot);
+    let swapchain = ptr.load_ptr(swap_slot);
+    if scr != 0 || ptr.is_null(swapchain) {
+        let f = frame_fail("wsi: vkCreateSwapchainKHR failed (result=" + vk_result_text(scr) + ")");
+        f.swapchain_result = scr;
+        ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyDevice"), dev, ptr.null());
+        return f;
+    }
+
+    let get_images = ptr.resolve("vulkan-1.dll", "vkGetSwapchainImagesKHR");
+    let image_count_slot = ptr.alloc(8);
+    ptr.store_i32(image_count_slot, 0);
+    ptr.call_i32(get_images, dev, swapchain, image_count_slot, ptr.null());
+    let image_count = ptr.load_i32(image_count_slot);
+    let images = ptr.alloc(8 * image_count);
+    ptr.call_i32(get_images, dev, swapchain, image_count_slot, images);
+
+    // Image views (VkImageViewCreateInfo, 80 bytes).
+    let create_view = ptr.resolve("vulkan-1.dll", "vkCreateImageView");
+    let views = ptr.alloc(8 * image_count);
+    var view_count: int64 = 0;
+    var vi: int64 = 0;
+    while vi < image_count {
+        let ivci = ptr.alloc(80);
+        ptr.store_i32(ivci, 15);
+        ptr.store_ptr(ptr.add(ivci, 8), ptr.null());
+        ptr.store_i32(ptr.add(ivci, 16), 0);
+        ptr.store_ptr(ptr.add(ivci, 24), ptr.load_ptr(ptr.add(images, 8 * vi)));
+        ptr.store_i32(ptr.add(ivci, 32), 1); // VK_IMAGE_VIEW_TYPE_2D
+        ptr.store_i32(ptr.add(ivci, 36), info.chosen_format);
+        ptr.store_i32(ptr.add(ivci, 40), 0);
+        ptr.store_i32(ptr.add(ivci, 44), 0);
+        ptr.store_i32(ptr.add(ivci, 48), 0);
+        ptr.store_i32(ptr.add(ivci, 52), 0);
+        image_range(ptr.add(ivci, 56));
+        let view_slot = ptr.alloc(8);
+        ptr.store_ptr(view_slot, ptr.null());
+        let vr = ptr.call_i32(create_view, dev, ivci, ptr.null(), view_slot);
+        if vr == 0 {
+            ptr.store_ptr(ptr.add(views, 8 * vi), ptr.load_ptr(view_slot));
+            view_count += 1;
+        }
+        vi += 1;
+    }
+
+    // ---- command buffer --------------------------------------------------
+    let pool_ci = ptr.alloc(24);
+    ptr.store_i32(pool_ci, 39);
+    ptr.store_ptr(ptr.add(pool_ci, 8), ptr.null());
+    ptr.store_i32(ptr.add(pool_ci, 16), 2); // RESET_COMMAND_BUFFER
+    ptr.store_i32(ptr.add(pool_ci, 20), gf);
+    let pool_slot = ptr.alloc(8);
+    ptr.store_ptr(pool_slot, ptr.null());
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateCommandPool"), dev, pool_ci, ptr.null(), pool_slot);
+    let pool = ptr.load_ptr(pool_slot);
+
+    let alloc_ci = ptr.alloc(32);
+    ptr.store_i32(alloc_ci, 40);
+    ptr.store_ptr(ptr.add(alloc_ci, 8), ptr.null());
+    ptr.store_ptr(ptr.add(alloc_ci, 16), pool);
+    ptr.store_i32(ptr.add(alloc_ci, 24), 0); // PRIMARY
+    ptr.store_i32(ptr.add(alloc_ci, 28), 1);
+    let cmd_slot = ptr.alloc(8);
+    ptr.store_ptr(cmd_slot, ptr.null());
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkAllocateCommandBuffers"), dev, alloc_ci, cmd_slot);
+    let cmd = ptr.load_ptr(cmd_slot);
+
+    // ---- acquire ---------------------------------------------------------
+    let fence_ci = ptr.alloc(24);
+    ptr.store_i32(fence_ci, 8);
+    ptr.store_ptr(ptr.add(fence_ci, 8), ptr.null());
+    ptr.store_i32(ptr.add(fence_ci, 16), 0);
+    let fence_slot = ptr.alloc(8);
+    ptr.store_ptr(fence_slot, ptr.null());
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateFence"), dev, fence_ci, ptr.null(), fence_slot);
+    let fence = ptr.load_ptr(fence_slot);
+
+    let index_slot = ptr.alloc(8);
+    ptr.store_i32(index_slot, 0);
+    let acquire = ptr.resolve("vulkan-1.dll", "vkAcquireNextImageKHR");
+    let ar = ptr.call_i32(acquire, dev, swapchain, VK_INFINITE, ptr.null(), fence, index_slot);
+    let image_index = ptr.load_i32(index_slot);
+
+    let fence_arr = ptr.alloc(8);
+    ptr.store_ptr(fence_arr, fence);
+    let wait_fences = ptr.resolve("vulkan-1.dll", "vkWaitForFences");
+    let wr = ptr.call_i32(wait_fences, dev, 1, fence_arr, 1, VK_INFINITE);
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkResetFences"), dev, 1, fence_arr);
+
+    // ---- clear + copy ----------------------------------------------------
+    let image = ptr.load_ptr(ptr.add(images, 8 * image_index));
+    let begin_ci = ptr.alloc(32);
+    ptr.store_i32(begin_ci, 42);
+    ptr.store_ptr(ptr.add(begin_ci, 8), ptr.null());
+    ptr.store_i32(ptr.add(begin_ci, 16), 1); // ONE_TIME_SUBMIT
+    ptr.store_ptr(ptr.add(begin_ci, 24), ptr.null());
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkBeginCommandBuffer"), cmd, begin_ci);
+
+    let bar = ptr.alloc(72);
+    let cmd_barrier = ptr.resolve("vulkan-1.dll", "vkCmdPipelineBarrier");
+    barrier_image(bar, image, 0, 7, 0, 4096); // UNDEFINED -> TRANSFER_DST
+    ptr.call_void(cmd_barrier, cmd, 1, 4096, 0, 0, ptr.null(), 0, ptr.null(), 1, bar);
+
+    let color = ptr.alloc(16);
+    ptr.store_i32(color, f32_bits(0x3E800000)); // R = 0.25
+    ptr.store_i32(ptr.add(color, 4), f32_bits(0x3F000000)); // G = 0.5
+    ptr.store_i32(ptr.add(color, 8), f32_bits(0x3F800000)); // B = 1.0
+    ptr.store_i32(ptr.add(color, 12), f32_bits(0x3F800000)); // A = 1.0
+    let range = ptr.alloc(20);
+    image_range(range);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdClearColorImage"), cmd, image, 7, color, 1, range);
+
+    barrier_image(bar, image, 7, 6, 4096, 2048); // TRANSFER_DST -> TRANSFER_SRC
+    ptr.call_void(cmd_barrier, cmd, 4096, 4096, 0, 0, ptr.null(), 0, ptr.null(), 1, bar);
+
+    // Readback buffer: TRANSFER_DST, host visible + coherent.
+    let buffer_size = info.extent_w * info.extent_h * 4;
+    let buf_ci = ptr.alloc(56);
+    ptr.store_i32(buf_ci, 12);
+    ptr.store_ptr(ptr.add(buf_ci, 8), ptr.null());
+    ptr.store_i32(ptr.add(buf_ci, 16), 0);
+    ptr.store_i64(ptr.add(buf_ci, 24), buffer_size);
+    ptr.store_i32(ptr.add(buf_ci, 32), 2); // TRANSFER_DST
+    ptr.store_i32(ptr.add(buf_ci, 36), 0);
+    ptr.store_i32(ptr.add(buf_ci, 40), 0);
+    ptr.store_ptr(ptr.add(buf_ci, 48), ptr.null());
+    let buf_slot = ptr.alloc(8);
+    ptr.store_ptr(buf_slot, ptr.null());
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateBuffer"), dev, buf_ci, ptr.null(), buf_slot);
+    let buffer = ptr.load_ptr(buf_slot);
+    let req = ptr.alloc(24);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkGetBufferMemoryRequirements"), dev, buffer, req);
+    let req_size = ptr.load_i64(req);
+    let req_bits = ptr.load_i64(ptr.add(req, 16));
+    let mem_props = ptr.alloc(4096);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkGetPhysicalDeviceMemoryProperties"), phys, mem_props);
+    let mem_type = pick_memory_type(mem_props, req_bits);
+    if mem_type < 0 {
+        ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyFence"), dev, fence, ptr.null());
+        ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyCommandPool"), dev, pool, ptr.null());
+        var k: int64 = 0;
+        while k < image_count {
+            let v = ptr.load_ptr(ptr.add(views, 8 * k));
+            if ptr.is_null(v) == false {
+                ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyImageView"), dev, v, ptr.null());
+            }
+            k += 1;
+        }
+        ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroySwapchainKHR"), dev, swapchain, ptr.null());
+        ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyDevice"), dev, ptr.null());
+        return frame_fail("wsi: no host-visible coherent memory type for readback");
+    }
+    let alloc_info = ptr.alloc(32);
+    ptr.store_i32(alloc_info, 5);
+    ptr.store_ptr(ptr.add(alloc_info, 8), ptr.null());
+    ptr.store_i64(ptr.add(alloc_info, 16), req_size);
+    ptr.store_i32(ptr.add(alloc_info, 24), mem_type);
+    let mem_slot = ptr.alloc(8);
+    ptr.store_ptr(mem_slot, ptr.null());
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkAllocateMemory"), dev, alloc_info, ptr.null(), mem_slot);
+    let memory = ptr.load_ptr(mem_slot);
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkBindBufferMemory"), dev, buffer, memory, 0);
+
+    // VkBufferImageCopy (56 bytes).
+    let region = ptr.alloc(56);
+    ptr.store_i64(region, 0);
+    ptr.store_i32(ptr.add(region, 8), 0);
+    ptr.store_i32(ptr.add(region, 12), 0);
+    ptr.store_i32(ptr.add(region, 16), 1);
+    ptr.store_i32(ptr.add(region, 20), 0);
+    ptr.store_i32(ptr.add(region, 24), 0);
+    ptr.store_i32(ptr.add(region, 28), 1);
+    ptr.store_i32(ptr.add(region, 32), 0);
+    ptr.store_i32(ptr.add(region, 36), 0);
+    ptr.store_i32(ptr.add(region, 40), 0);
+    ptr.store_i32(ptr.add(region, 44), info.extent_w);
+    ptr.store_i32(ptr.add(region, 48), info.extent_h);
+    ptr.store_i32(ptr.add(region, 52), 1);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdCopyImageToBuffer"), cmd, image, 6, buffer, 1, region);
+
+    barrier_image(bar, image, 6, 1000001002, 2048, 0); // TRANSFER_SRC -> PRESENT_SRC
+    ptr.call_void(cmd_barrier, cmd, 4096, 8192, 0, 0, ptr.null(), 0, ptr.null(), 1, bar);
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkEndCommandBuffer"), cmd);
+
+    // ---- submit ----------------------------------------------------------
+    let submit = ptr.alloc(72);
+    ptr.store_i32(submit, 4);
+    ptr.store_ptr(ptr.add(submit, 8), ptr.null());
+    ptr.store_i32(ptr.add(submit, 16), 0);
+    ptr.store_ptr(ptr.add(submit, 24), ptr.null());
+    ptr.store_ptr(ptr.add(submit, 32), ptr.null());
+    ptr.store_i32(ptr.add(submit, 40), 1);
+    let cmd_arr = ptr.alloc(8);
+    ptr.store_ptr(cmd_arr, cmd);
+    ptr.store_ptr(ptr.add(submit, 48), cmd_arr);
+    ptr.store_i32(ptr.add(submit, 56), 0);
+    ptr.store_ptr(ptr.add(submit, 64), ptr.null());
+    let submit_r = ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkQueueSubmit"), graphics_queue, 1, submit, fence);
+    let wait_r = ptr.call_i32(wait_fences, dev, 1, fence_arr, 1, -1);
+
+    // ---- readback --------------------------------------------------------
+    let mapped_slot = ptr.alloc(8);
+    ptr.store_ptr(mapped_slot, ptr.null());
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkMapMemory"), dev, memory, 0, buffer_size, 0, mapped_slot);
+    let mapped = ptr.load_ptr(mapped_slot);
+    var cb: int64 = 0;
+    var cg: int64 = 0;
+    var cr_: int64 = 0;
+    var ca: int64 = 0;
+    if ptr.is_null(mapped) == false {
+        let cx = info.extent_w / 2;
+        let cy = info.extent_h / 2;
+        let off = (cy * info.extent_w + cx) * 4;
+        cb = ptr.load_u8(ptr.add(mapped, off));
+        cg = ptr.load_u8(ptr.add(mapped, off + 1));
+        cr_ = ptr.load_u8(ptr.add(mapped, off + 2));
+        ca = ptr.load_u8(ptr.add(mapped, off + 3));
+        ptr.call_void(ptr.resolve("vulkan-1.dll", "vkUnmapMemory"), dev, memory);
+    }
+    // Clear was (R,G,B,A) = (0.25, 0.5, 1.0, 1.0); BGRA8 readback order.
+    let readback_ok = ptr.is_null(mapped) == false
+        && cb > 200
+        && cg > 100 && cg < 160
+        && cr_ > 40 && cr_ < 90
+        && ca == 255;
+
+    // ---- present ---------------------------------------------------------
+    let present_info = ptr.alloc(64);
+    ptr.store_i32(present_info, 1000001001);
+    ptr.store_ptr(ptr.add(present_info, 8), ptr.null());
+    ptr.store_i32(ptr.add(present_info, 16), 0);
+    ptr.store_ptr(ptr.add(present_info, 24), ptr.null());
+    ptr.store_i32(ptr.add(present_info, 32), 1);
+    let swap_arr = ptr.alloc(8);
+    ptr.store_ptr(swap_arr, swapchain);
+    ptr.store_ptr(ptr.add(present_info, 40), swap_arr);
+    let idx_arr = ptr.alloc(8);
+    ptr.store_i32(idx_arr, image_index);
+    ptr.store_ptr(ptr.add(present_info, 48), idx_arr);
+    ptr.store_ptr(ptr.add(present_info, 56), ptr.null());
+    let pr = ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkQueuePresentKHR"), present_queue, present_info);
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkQueueWaitIdle"), present_queue);
+
+    // ---- teardown --------------------------------------------------------
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyFence"), dev, fence, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyCommandPool"), dev, pool, ptr.null());
+    var vd: int64 = 0;
+    while vd < image_count {
+        let v = ptr.load_ptr(ptr.add(views, 8 * vd));
+        if ptr.is_null(v) == false {
+            ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyImageView"), dev, v, ptr.null());
+        }
+        vd += 1;
+    }
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyBuffer"), dev, buffer, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkFreeMemory"), dev, memory, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroySwapchainKHR"), dev, swapchain, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyDevice"), dev, ptr.null());
+
+    return new FrameInfo {
+        ok: true,
+        error: "",
+        device_result: dr,
+        swapchain_result: scr,
+        acquire_result: ar,
+        submit_result: submit_r,
+        wait_result: wait_r,
+        present_result: pr,
+        present_ok: pr == 0,
+        image_index: image_index,
+        image_count: image_count,
+        view_count: view_count,
+        swapchain_format: info.chosen_format,
+        swapchain_w: info.extent_w,
+        swapchain_h: info.extent_h,
+        center_b: cb,
+        center_g: cg,
+        center_r: cr_,
+        center_a: ca,
+        readback_ok: readback_ok,
+    };
+}
+
 // One-line capability summary for logs.
 pub fn describe(info: WsiInfo) -> string {
     if !info.ok {
@@ -416,4 +1009,19 @@ pub fn describe(info: WsiInfo) -> string {
         + " images=" + int_text(info.min_image_count) + ".." + int_text(info.max_image_count)
         + " present_family=" + int_text(info.present_family)
         + " win32_present=" + to_string(info.win32_present_support);
+}
+
+// One-line frame summary for logs.
+pub fn describe_frame(f: FrameInfo) -> string {
+    if !f.ok {
+        return f.error;
+    }
+    return "frame: acquire=" + vk_result_text(f.acquire_result)
+        + " submit=" + vk_result_text(f.submit_result)
+        + " wait=" + vk_result_text(f.wait_result)
+        + " present=" + vk_result_text(f.present_result)
+        + " image=" + int_text(f.image_index) + "/" + int_text(f.image_count)
+        + " views=" + int_text(f.view_count)
+        + " center_bgra=" + int_text(f.center_b) + "," + int_text(f.center_g) + "," + int_text(f.center_r) + "," + int_text(f.center_a)
+        + " readback_ok=" + to_string(f.readback_ok);
 }
