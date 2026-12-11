@@ -75,6 +75,12 @@ pub class FrameInfo {
     center_r: int64;
     center_a: int64;
     readback_ok: bool;
+    gpu_pixels: int64;
+    sw_pixels: int64;
+    overlap_pixels: int64;
+    union_pixels: int64;
+    bind_result: int64;
+    map_result: int64;
 }
 
 fn digits() -> string {
@@ -179,6 +185,12 @@ fn frame_fail(msg: string) -> FrameInfo {
         center_r: 0,
         center_a: 0,
         readback_ok: false,
+        gpu_pixels: 0,
+        sw_pixels: 0,
+        overlap_pixels: 0,
+        union_pixels: 0,
+        bind_result: 0,
+        map_result: 0,
     };
 }
 
@@ -588,8 +600,28 @@ fn barrier_image(dst: ptr, image: ptr, old_layout: int64, new_layout: int64, src
     image_range(ptr.add(dst, 48));
 }
 
-fn f32_bits(v: int64) -> int64 {
-    return v;
+// IEEE-754 binary32 bit pattern from a float64 value (finite, |v| < 2^100).
+fn f32_bits(v: float64) -> int64 {
+    if v == 0.0 {
+        return 0;
+    }
+    var sign: int64 = 0;
+    var x = v;
+    if x < 0.0 {
+        sign = 2147483648;
+        x = -x;
+    }
+    var e: int64 = 0;
+    while x >= 2.0 {
+        x = x / 2.0;
+        e += 1;
+    }
+    while x < 1.0 {
+        x = x * 2.0;
+        e -= 1;
+    }
+    let mant = ((x - 1.0) * 8388608.0) as int64;
+    return sign + (e + 127) * 8388608 + mant;
 }
 
 // Create device + swapchain + image views, acquire one image, clear it, copy it
@@ -818,10 +850,10 @@ pub fn frame_roundtrip(info: WsiInfo) -> FrameInfo {
     ptr.call_void(cmd_barrier, cmd, 1, 4096, 0, 0, ptr.null(), 0, ptr.null(), 1, bar);
 
     let color = ptr.alloc(16);
-    ptr.store_i32(color, f32_bits(0x3E800000)); // R = 0.25
-    ptr.store_i32(ptr.add(color, 4), f32_bits(0x3F000000)); // G = 0.5
-    ptr.store_i32(ptr.add(color, 8), f32_bits(0x3F800000)); // B = 1.0
-    ptr.store_i32(ptr.add(color, 12), f32_bits(0x3F800000)); // A = 1.0
+    ptr.store_i32(color, f32_bits(0.25)); // R
+    ptr.store_i32(ptr.add(color, 4), f32_bits(0.5)); // G
+    ptr.store_i32(ptr.add(color, 8), f32_bits(1.0)); // B
+    ptr.store_i32(ptr.add(color, 12), f32_bits(1.0)); // A
     let range = ptr.alloc(20);
     image_range(range);
     ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdClearColorImage"), cmd, image, 7, color, 1, range);
@@ -994,7 +1026,674 @@ pub fn frame_roundtrip(info: WsiInfo) -> FrameInfo {
         center_r: cr_,
         center_a: ca,
         readback_ok: readback_ok,
+        gpu_pixels: 0,
+        sw_pixels: 0,
+        overlap_pixels: 0,
+        union_pixels: 0,
+        bind_result: 0,
+        map_result: 0,
     };
+}
+
+// ---- GPU triangle frame (render pass on the swapchain image) ---------------
+
+fn hex_nibble(c: string) -> int64 {
+    if c == "0" { return 0; }
+    if c == "1" { return 1; }
+    if c == "2" { return 2; }
+    if c == "3" { return 3; }
+    if c == "4" { return 4; }
+    if c == "5" { return 5; }
+    if c == "6" { return 6; }
+    if c == "7" { return 7; }
+    if c == "8" { return 8; }
+    if c == "9" { return 9; }
+    if c == "a" { return 10; }
+    if c == "b" { return 11; }
+    if c == "c" { return 12; }
+    if c == "d" { return 13; }
+    if c == "e" { return 14; }
+    if c == "f" { return 15; }
+    return 0;
+}
+
+// hex is the SPIR-V byte sequence (little endian). Word k has byte k at weight
+// 256^k, high nibble first inside a byte.
+fn spv_store(dst: ptr, hex: string) {
+    let words = hex.len() / 8;
+    var i: int64 = 0;
+    while i < words {
+        var w: int64 = 0;
+        var bmult: int64 = 1;
+        var j: int64 = 0;
+        while j < 8 {
+            let idx = i * 8 + j;
+            let hi = hex_nibble(hex.substr(idx as int32, 1));
+            let lo = hex_nibble(hex.substr((idx + 1) as int32, 1));
+            w = w + (hi * 16 + lo) * bmult;
+            bmult = bmult * 256;
+            j = j + 2;
+        }
+        ptr.store_i32(ptr.add(dst, i * 4), w);
+        i = i + 1;
+    }
+}
+
+// Hand-written SPIR-V 1.0, same shaders as vulkan.wang's draw_triangle_probe:
+// vertex positions in NDC (-0.5,-0.5) (0.5,-0.5) (0,0.5); fragment constant
+// (0.1, 0.8, 0.1, 0.8).
+fn triangle_vs_hex() -> string {
+    return "030223070000010000000000400000000000000011000200010000000e00030000000000010000000f00070000000000170000006d61696e00000000080000001300000047000400080000000b0000000000000047000400130000000b0000002a000000130002000100000021000300020000000100000016000300030000002000000017000400040000000300000004000000150004000500000020000000010000002b00040005000000190000000300000020000400060000000100000005000000200004000700000003000000040000003b0004000700000008000000030000003b0004000600000013000000010000001c0004000a00000004000000190000002000040009000000060000000a000000200004000b00000006000000040000002b000400030000000d000000000000002b000400030000000e0000000000803f2b000400030000001a000000000000bf2b000400030000001b0000000000003f2c000700040000000f0000001a0000001a0000000d0000000e0000002c00070004000000100000001b0000001a0000000d0000000e0000002c00070004000000110000000d0000001b0000000d0000000e0000002c0006000a000000120000000f00000010000000110000003b000500090000000c00000006000000120000003600050001000000170000000000000002000000f8000200180000003d000400050000001400000013000000410005000b000000150000000c000000140000003d0004000400000016000000150000003e0003000800000016000000fd00010038000100";
+}
+
+fn triangle_fs_hex() -> string {
+    return "030223070000010000000000400000000000000011000200010000000e00030000000000010000000f000600040000000a0000006d61696e0000000006000000100003000a0000000700000047000400060000001e00000000000000130002000100000021000300020000000100000016000300030000002000000017000400040000000300000004000000200004000500000003000000040000003b0004000500000006000000030000002b0004000300000007000000cdcccc3d2b0004000300000008000000cdcc4c3f2c00070004000000090000000700000008000000070000000800000036000500010000000a0000000000000002000000f80002000b0000003e0003000600000009000000fd00010038000100";
+}
+
+fn make_shader_module(dev: ptr, hex: string) -> ptr {
+    let size = hex.len() / 2;
+    let spv = ptr.alloc(size);
+    spv_store(spv, hex);
+    let ci = ptr.alloc(40); // VkShaderModuleCreateInfo
+    ptr.store_i32(ci, 16);
+    ptr.store_ptr(ptr.add(ci, 8), ptr.null());
+    ptr.store_i32(ptr.add(ci, 16), 0);
+    ptr.store_i64(ptr.add(ci, 24), size);
+    ptr.store_ptr(ptr.add(ci, 32), spv);
+    let slot = ptr.alloc(8);
+    ptr.store_ptr(slot, ptr.null());
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateShaderModule"), dev, ci, ptr.null(), slot);
+    return ptr.load_ptr(slot);
+}
+
+fn edge(ax: float64, ay: float64, bx: float64, by: float64, px: float64, py: float64) -> float64 {
+    return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+}
+
+// Software raster of the same NDC triangle, pixel-center sampling:
+// NDC (-0.5,-0.5) (0.5,-0.5) (0,0.5) with the Vulkan y-down viewport.
+fn inside_triangle(px: float64, py: float64, w: int64, h: int64) -> bool {
+    let wf = w as float64;
+    let hf = h as float64;
+    let x0 = 0.25 * wf;
+    let y0 = 0.25 * hf;
+    let x1 = 0.75 * wf;
+    let y1 = 0.25 * hf;
+    let x2 = 0.5 * wf;
+    let y2 = 0.75 * hf;
+    let area = edge(x0, y0, x1, y1, x2, y2);
+    let e0 = edge(x1, y1, x2, y2, px, py);
+    let e1 = edge(x2, y2, x0, y0, px, py);
+    let e2 = edge(x0, y0, x1, y1, px, py);
+    if area >= 0.0 {
+        return e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0;
+    }
+    return e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0;
+}
+
+// Draw one triangle into the swapchain image (render pass, clear, draw), copy
+// the result to host memory, count covered pixels and compare with the software
+// raster of the same triangle, then present. Returns explicit error text on any
+// failed step.
+pub fn frame_draw(info: WsiInfo) -> FrameInfo {
+    if !info.ok {
+        return frame_fail("wsi: probe failed: " + info.error);
+    }
+    if info.graphics_family < 0 {
+        return frame_fail("wsi: no graphics queue family");
+    }
+    if info.present_family < 0 {
+        return frame_fail("wsi: no present queue family");
+    }
+    if info.extent_w <= 0 || info.extent_h <= 0 {
+        return frame_fail("wsi: surface has no extent");
+    }
+    if info.format_count <= 0 || info.present_mode_count <= 0 {
+        return frame_fail("wsi: surface has no formats or present modes");
+    }
+    if !bit(info.supported_usage, 0) || !bit(info.supported_usage, 4) {
+        return frame_fail("wsi: surface does not support TRANSFER_SRC|COLOR_ATTACHMENT swapchain usage");
+    }
+
+    let gipa = ptr.resolve("vulkan-1.dll", "vkGetInstanceProcAddr");
+    let inst = info.instance;
+    let phys = info.physical_device;
+    if !has_device_extension(gipa, inst, phys, "VK_KHR_swapchain") {
+        return frame_fail("wsi: device extension VK_KHR_swapchain unavailable");
+    }
+
+    // ---- device + queues (same shape as frame_roundtrip) -----------------
+    let gf = info.graphics_family;
+    let pf = info.present_family;
+    let qci = ptr.alloc(80);
+    let prio = ptr.alloc(8);
+    ptr.store_i32(prio, 1065353216); // 1.0f
+    ptr.store_i32(qci, 2);
+    ptr.store_ptr(ptr.add(qci, 8), ptr.null());
+    ptr.store_i32(ptr.add(qci, 16), 0);
+    ptr.store_i32(ptr.add(qci, 20), gf);
+    ptr.store_i32(ptr.add(qci, 24), 1);
+    ptr.store_ptr(ptr.add(qci, 32), prio);
+    var qci_count: int64 = 1;
+    if pf != gf {
+        ptr.store_i32(ptr.add(qci, 40), 2);
+        ptr.store_ptr(ptr.add(qci, 48), ptr.null());
+        ptr.store_i32(ptr.add(qci, 56), 0);
+        ptr.store_i32(ptr.add(qci, 60), pf);
+        ptr.store_i32(ptr.add(qci, 64), 1);
+        ptr.store_ptr(ptr.add(qci, 72), prio);
+        qci_count = 2;
+    }
+    let dev_exts = ptr.alloc(8);
+    ptr.store_ptr(dev_exts, ptr.to_cstr("VK_KHR_swapchain"));
+    let dci = ptr.alloc(72);
+    ptr.store_i32(dci, 3);
+    ptr.store_ptr(ptr.add(dci, 8), ptr.null());
+    ptr.store_i32(ptr.add(dci, 16), 0);
+    ptr.store_i32(ptr.add(dci, 20), qci_count);
+    ptr.store_ptr(ptr.add(dci, 24), qci);
+    ptr.store_i32(ptr.add(dci, 32), 0);
+    ptr.store_ptr(ptr.add(dci, 40), ptr.null());
+    ptr.store_i32(ptr.add(dci, 48), 1);
+    ptr.store_ptr(ptr.add(dci, 56), dev_exts);
+    ptr.store_ptr(ptr.add(dci, 64), ptr.null());
+    let create_dev = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkCreateDevice"));
+    let dev_slot = ptr.alloc(8);
+    ptr.store_ptr(dev_slot, ptr.null());
+    let dr = ptr.call_i32(create_dev, phys, dci, ptr.null(), dev_slot);
+    let dev = ptr.load_ptr(dev_slot);
+    if dr != 0 || ptr.is_null(dev) {
+        let f = frame_fail("wsi: vkCreateDevice failed (result=" + vk_result_text(dr) + ")");
+        f.device_result = dr;
+        return f;
+    }
+
+    let get_queue = ptr.resolve("vulkan-1.dll", "vkGetDeviceQueue");
+    let gq_slot = ptr.alloc(8);
+    ptr.store_ptr(gq_slot, ptr.null());
+    ptr.call_void(get_queue, dev, gf, 0, gq_slot);
+    let graphics_queue = ptr.load_ptr(gq_slot);
+    var present_queue = graphics_queue;
+    if pf != gf {
+        ptr.store_ptr(gq_slot, ptr.null());
+        ptr.call_void(get_queue, dev, pf, 0, gq_slot);
+        present_queue = ptr.load_ptr(gq_slot);
+    }
+
+    // ---- swapchain (COLOR_ATTACHMENT | TRANSFER_SRC) ----------------------
+    var min_images = info.min_image_count + 1;
+    if info.max_image_count > 0 && min_images > info.max_image_count {
+        min_images = info.max_image_count;
+    }
+    let swap_ci = ptr.alloc(104);
+    ptr.store_i32(swap_ci, 1000001000);
+    ptr.store_ptr(ptr.add(swap_ci, 8), ptr.null());
+    ptr.store_i32(ptr.add(swap_ci, 16), 0);
+    ptr.store_ptr(ptr.add(swap_ci, 24), info.surface);
+    ptr.store_i32(ptr.add(swap_ci, 32), min_images);
+    ptr.store_i32(ptr.add(swap_ci, 36), info.chosen_format);
+    ptr.store_i32(ptr.add(swap_ci, 40), info.chosen_color_space);
+    ptr.store_i32(ptr.add(swap_ci, 44), info.extent_w);
+    ptr.store_i32(ptr.add(swap_ci, 48), info.extent_h);
+    ptr.store_i32(ptr.add(swap_ci, 52), 1);
+    ptr.store_i32(ptr.add(swap_ci, 56), 19); // diagnostic: SRC | DST | COLOR_ATTACHMENT
+    ptr.store_i32(ptr.add(swap_ci, 60), 0);
+    ptr.store_i32(ptr.add(swap_ci, 64), 0);
+    ptr.store_ptr(ptr.add(swap_ci, 72), ptr.null());
+    ptr.store_i32(ptr.add(swap_ci, 80), info.current_transform);
+    ptr.store_i32(ptr.add(swap_ci, 84), pick_composite(info.supported_composite));
+    ptr.store_i32(ptr.add(swap_ci, 88), info.chosen_present_mode);
+    ptr.store_i32(ptr.add(swap_ci, 92), 1);
+    ptr.store_ptr(ptr.add(swap_ci, 96), ptr.null());
+    let swap_slot = ptr.alloc(8);
+    ptr.store_ptr(swap_slot, ptr.null());
+    let scr = ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateSwapchainKHR"), dev, swap_ci, ptr.null(), swap_slot);
+    let swapchain = ptr.load_ptr(swap_slot);
+    if scr != 0 || ptr.is_null(swapchain) {
+        let f = frame_fail("wsi: vkCreateSwapchainKHR failed (result=" + vk_result_text(scr) + ")");
+        f.swapchain_result = scr;
+        ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyDevice"), dev, ptr.null());
+        return f;
+    }
+
+    let get_images = ptr.resolve("vulkan-1.dll", "vkGetSwapchainImagesKHR");
+    let image_count_slot = ptr.alloc(8);
+    ptr.store_i32(image_count_slot, 0);
+    ptr.call_i32(get_images, dev, swapchain, image_count_slot, ptr.null());
+    let image_count = ptr.load_i32(image_count_slot);
+    let images = ptr.alloc(8 * image_count);
+    ptr.call_i32(get_images, dev, swapchain, image_count_slot, images);
+
+    let create_view = ptr.resolve("vulkan-1.dll", "vkCreateImageView");
+    let views = ptr.alloc(8 * image_count);
+    var view_count: int64 = 0;
+    var vi: int64 = 0;
+    while vi < image_count {
+        let ivci = ptr.alloc(80);
+        ptr.store_i32(ivci, 15);
+        ptr.store_ptr(ptr.add(ivci, 8), ptr.null());
+        ptr.store_i32(ptr.add(ivci, 16), 0);
+        ptr.store_ptr(ptr.add(ivci, 24), ptr.load_ptr(ptr.add(images, 8 * vi)));
+        ptr.store_i32(ptr.add(ivci, 32), 1);
+        ptr.store_i32(ptr.add(ivci, 36), info.chosen_format);
+        image_range(ptr.add(ivci, 56));
+        let view_slot = ptr.alloc(8);
+        ptr.store_ptr(view_slot, ptr.null());
+        let vr = ptr.call_i32(create_view, dev, ivci, ptr.null(), view_slot);
+        if vr == 0 {
+            ptr.store_ptr(ptr.add(views, 8 * vi), ptr.load_ptr(view_slot));
+            view_count += 1;
+        }
+        vi += 1;
+    }
+    if view_count != image_count {
+        ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroySwapchainKHR"), dev, swapchain, ptr.null());
+        ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyDevice"), dev, ptr.null());
+        return frame_fail("wsi: vkCreateImageView failed for a swapchain image");
+    }
+
+    // ---- render pass: swapchain image, clear, final layout TRANSFER_SRC ---
+    let att = ptr.alloc(36);
+    ptr.store_i32(ptr.add(att, 4), info.chosen_format);
+    ptr.store_i32(ptr.add(att, 8), 1);
+    ptr.store_i32(ptr.add(att, 12), 1); // loadOp CLEAR
+    ptr.store_i32(ptr.add(att, 16), 0); // storeOp STORE (0), not DONT_CARE (1)
+    ptr.store_i32(ptr.add(att, 28), 0); // initialLayout UNDEFINED
+    ptr.store_i32(ptr.add(att, 32), 2); // finalLayout COLOR_ATTACHMENT_OPTIMAL
+    let color_ref = ptr.alloc(8);
+    ptr.store_i32(ptr.add(color_ref, 4), 2); // COLOR_ATTACHMENT_OPTIMAL
+    let sub = ptr.alloc(72);
+    ptr.store_i32(ptr.add(sub, 24), 1);
+    ptr.store_ptr(ptr.add(sub, 32), color_ref);
+    let rpci = ptr.alloc(64);
+    ptr.store_i32(rpci, 38);
+    ptr.store_i32(ptr.add(rpci, 20), 1);
+    ptr.store_ptr(ptr.add(rpci, 24), att);
+    ptr.store_i32(ptr.add(rpci, 32), 1);
+    ptr.store_ptr(ptr.add(rpci, 40), sub);
+    let rp_slot = ptr.alloc(8);
+    ptr.store_ptr(rp_slot, ptr.null());
+    let rpr = ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateRenderPass"), dev, rpci, ptr.null(), rp_slot);
+    let render_pass = ptr.load_ptr(rp_slot);
+    if rpr != 0 || ptr.is_null(render_pass) {
+        ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyDevice"), dev, ptr.null());
+        return frame_fail("wsi: vkCreateRenderPass failed (result=" + vk_result_text(rpr) + ")");
+    }
+
+    // ---- shaders + pipeline ----------------------------------------------
+    let vs_mod = make_shader_module(dev, triangle_vs_hex());
+    let fs_mod = make_shader_module(dev, triangle_fs_hex());
+    if ptr.is_null(vs_mod) || ptr.is_null(fs_mod) {
+        ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyRenderPass"), dev, render_pass, ptr.null());
+        ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyDevice"), dev, ptr.null());
+        return frame_fail("wsi: vkCreateShaderModule failed");
+    }
+    let stages = ptr.alloc(96);
+    ptr.store_i32(stages, 18);
+    ptr.store_i32(ptr.add(stages, 20), 1); // VERTEX
+    ptr.store_ptr(ptr.add(stages, 24), vs_mod);
+    ptr.store_ptr(ptr.add(stages, 32), ptr.to_cstr("main"));
+    let st1 = ptr.add(stages, 48);
+    ptr.store_i32(st1, 18);
+    ptr.store_i32(ptr.add(st1, 20), 16); // FRAGMENT
+    ptr.store_ptr(ptr.add(st1, 24), fs_mod);
+    ptr.store_ptr(ptr.add(st1, 32), ptr.to_cstr("main"));
+
+    let vici = ptr.alloc(48);
+    ptr.store_i32(vici, 19);
+    let iaci = ptr.alloc(32);
+    ptr.store_i32(iaci, 20);
+    ptr.store_i32(ptr.add(iaci, 20), 3); // TRIANGLE_LIST
+    let vp = ptr.alloc(24);
+    ptr.store_i32(ptr.add(vp, 8), f32_bits(info.extent_w as float64)); // VkViewport.width is float32
+    ptr.store_i32(ptr.add(vp, 12), f32_bits(info.extent_h as float64)); // VkViewport.height is float32
+    ptr.store_i32(ptr.add(vp, 20), 0x3f800000); // maxDepth 1.0
+    let sci2 = ptr.alloc(16);
+    ptr.store_i32(ptr.add(sci2, 8), info.extent_w);
+    ptr.store_i32(ptr.add(sci2, 12), info.extent_h);
+    let vpci = ptr.alloc(48);
+    ptr.store_i32(vpci, 22);
+    ptr.store_i32(ptr.add(vpci, 20), 1);
+    ptr.store_ptr(ptr.add(vpci, 24), vp);
+    ptr.store_i32(ptr.add(vpci, 32), 1);
+    ptr.store_ptr(ptr.add(vpci, 40), sci2);
+    let rs = ptr.alloc(64);
+    ptr.store_i32(rs, 23);
+    ptr.store_i32(ptr.add(rs, 56), 0x3f800000); // lineWidth 1.0
+    let ms = ptr.alloc(48);
+    ptr.store_i32(ms, 24);
+    ptr.store_i32(ptr.add(ms, 20), 1);
+    let blend_att = ptr.alloc(32);
+    ptr.store_i32(ptr.add(blend_att, 28), 15); // RGBA write mask
+    let bc = ptr.alloc(64);
+    ptr.store_i32(bc, 26);
+    ptr.store_i32(ptr.add(bc, 28), 1);
+    ptr.store_ptr(ptr.add(bc, 32), blend_att);
+    ptr.store_i32(ptr.add(bc, 56), 0x3f800000);
+
+    let plci = ptr.alloc(48);
+    ptr.store_i32(plci, 30);
+    let pl_slot = ptr.alloc(8);
+    ptr.store_ptr(pl_slot, ptr.null());
+    let plr = ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreatePipelineLayout"), dev, plci, ptr.null(), pl_slot);
+    let pipe_layout = ptr.load_ptr(pl_slot);
+    if plr != 0 || ptr.is_null(pipe_layout) {
+        ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyRenderPass"), dev, render_pass, ptr.null());
+        ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyDevice"), dev, ptr.null());
+        return frame_fail("wsi: vkCreatePipelineLayout failed (result=" + vk_result_text(plr) + ")");
+    }
+
+    let gpci = ptr.alloc(144);
+    ptr.store_i32(gpci, 28);
+    ptr.store_i32(ptr.add(gpci, 20), 2);
+    ptr.store_ptr(ptr.add(gpci, 24), stages);
+    ptr.store_ptr(ptr.add(gpci, 32), vici);
+    ptr.store_ptr(ptr.add(gpci, 40), iaci);
+    ptr.store_ptr(ptr.add(gpci, 56), vpci);
+    ptr.store_ptr(ptr.add(gpci, 64), rs);
+    ptr.store_ptr(ptr.add(gpci, 72), ms);
+    ptr.store_ptr(ptr.add(gpci, 88), bc);
+    ptr.store_ptr(ptr.add(gpci, 104), pipe_layout);
+    ptr.store_ptr(ptr.add(gpci, 112), render_pass);
+    ptr.store_i32(ptr.add(gpci, 136), VK_INFINITE);
+    let pipe_slot = ptr.alloc(8);
+    ptr.store_ptr(pipe_slot, ptr.null());
+    let gpr = ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateGraphicsPipelines"), dev, ptr.null(), 1, gpci, ptr.null(), pipe_slot);
+    let pipeline = ptr.load_ptr(pipe_slot);
+    if gpr != 0 || ptr.is_null(pipeline) {
+        ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyPipelineLayout"), dev, pipe_layout, ptr.null());
+        ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyRenderPass"), dev, render_pass, ptr.null());
+        ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyDevice"), dev, ptr.null());
+        return frame_fail("wsi: vkCreateGraphicsPipelines failed (result=" + vk_result_text(gpr) + ")");
+    }
+
+    // ---- command pool / buffer / fence -----------------------------------
+    let pool_ci = ptr.alloc(24);
+    ptr.store_i32(pool_ci, 39);
+    ptr.store_ptr(ptr.add(pool_ci, 8), ptr.null());
+    ptr.store_i32(ptr.add(pool_ci, 16), 2);
+    ptr.store_i32(ptr.add(pool_ci, 20), gf);
+    let pool_slot = ptr.alloc(8);
+    ptr.store_ptr(pool_slot, ptr.null());
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateCommandPool"), dev, pool_ci, ptr.null(), pool_slot);
+    let pool = ptr.load_ptr(pool_slot);
+    let alloc_ci = ptr.alloc(32);
+    ptr.store_i32(alloc_ci, 40);
+    ptr.store_ptr(ptr.add(alloc_ci, 8), ptr.null());
+    ptr.store_ptr(ptr.add(alloc_ci, 16), pool);
+    ptr.store_i32(ptr.add(alloc_ci, 24), 0);
+    ptr.store_i32(ptr.add(alloc_ci, 28), 1);
+    let cmd_slot = ptr.alloc(8);
+    ptr.store_ptr(cmd_slot, ptr.null());
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkAllocateCommandBuffers"), dev, alloc_ci, cmd_slot);
+    let cmd = ptr.load_ptr(cmd_slot);
+    let fence_ci = ptr.alloc(24);
+    ptr.store_i32(fence_ci, 8);
+    ptr.store_ptr(ptr.add(fence_ci, 8), ptr.null());
+    ptr.store_i32(ptr.add(fence_ci, 16), 0);
+    let fence_slot = ptr.alloc(8);
+    ptr.store_ptr(fence_slot, ptr.null());
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateFence"), dev, fence_ci, ptr.null(), fence_slot);
+    let fence = ptr.load_ptr(fence_slot);
+    let fence_arr = ptr.alloc(8);
+    ptr.store_ptr(fence_arr, fence);
+
+    // ---- acquire ---------------------------------------------------------
+    let index_slot = ptr.alloc(8);
+    ptr.store_i32(index_slot, 0);
+    let ar = ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkAcquireNextImageKHR"), dev, swapchain, VK_INFINITE, ptr.null(), fence, index_slot);
+    let image_index = ptr.load_i32(index_slot);
+    let wait_fences = ptr.resolve("vulkan-1.dll", "vkWaitForFences");
+    let wr = ptr.call_i32(wait_fences, dev, 1, fence_arr, 1, VK_INFINITE);
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkResetFences"), dev, 1, fence_arr);
+
+    // ---- framebuffer for the acquired image -------------------------------
+    let view = ptr.load_ptr(ptr.add(views, 8 * image_index));
+    let fb_att = ptr.alloc(8);
+    ptr.store_ptr(fb_att, view);
+    let fbci = ptr.alloc(64);
+    ptr.store_i32(fbci, 37);
+    ptr.store_ptr(ptr.add(fbci, 24), render_pass);
+    ptr.store_i32(ptr.add(fbci, 32), 1);
+    ptr.store_ptr(ptr.add(fbci, 40), fb_att);
+    ptr.store_i32(ptr.add(fbci, 48), info.extent_w);
+    ptr.store_i32(ptr.add(fbci, 52), info.extent_h);
+    ptr.store_i32(ptr.add(fbci, 56), 1);
+    let fb_slot = ptr.alloc(8);
+    ptr.store_ptr(fb_slot, ptr.null());
+    let fbr = ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateFramebuffer"), dev, fbci, ptr.null(), fb_slot);
+    let fb = ptr.load_ptr(fb_slot);
+    if fbr != 0 || ptr.is_null(fb) {
+        return frame_fail("wsi: vkCreateFramebuffer failed (result=" + vk_result_text(fbr) + ")");
+    }
+
+    // ---- record: render pass + draw + copy + present barrier -------------
+    let begin_ci = ptr.alloc(32);
+    ptr.store_i32(begin_ci, 42);
+    ptr.store_ptr(ptr.add(begin_ci, 8), ptr.null());
+    ptr.store_i32(ptr.add(begin_ci, 16), 1);
+    ptr.store_ptr(ptr.add(begin_ci, 24), ptr.null());
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkBeginCommandBuffer"), cmd, begin_ci);
+
+    let clear_val = ptr.alloc(16);
+    ptr.store_i32(clear_val, 0x3E800000); // 0.25
+    ptr.store_i32(ptr.add(clear_val, 4), 0x3E800000);
+    ptr.store_i32(ptr.add(clear_val, 8), 0x3E800000);
+    ptr.store_i32(ptr.add(clear_val, 12), 0x3F800000); // 1.0
+    let rpb = ptr.alloc(64);
+    ptr.store_i32(rpb, 43);
+    ptr.store_ptr(ptr.add(rpb, 16), render_pass);
+    ptr.store_ptr(ptr.add(rpb, 24), fb);
+    ptr.store_i32(ptr.add(rpb, 40), info.extent_w);
+    ptr.store_i32(ptr.add(rpb, 44), info.extent_h);
+    ptr.store_i32(ptr.add(rpb, 48), 1);
+    ptr.store_ptr(ptr.add(rpb, 56), clear_val);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdBeginRenderPass"), cmd, rpb, 0);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdBindPipeline"), cmd, 0, pipeline);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdDraw"), cmd, 3, 1, 0, 0);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdEndRenderPass"), cmd);
+
+    // Render pass writes -> transfer read (COLOR_ATTACHMENT_OPTIMAL -> TRANSFER_SRC).
+    let post_bar = ptr.alloc(72);
+    barrier_image(post_bar, image_at(images, image_index), 2, 6, 256, 2048);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdPipelineBarrier"), cmd, 1024, 4096, 0, 0, ptr.null(), 0, ptr.null(), 1, post_bar);
+
+    // ---- readback buffer (image is already TRANSFER_SRC_OPTIMAL) ----------
+    let buffer_size = info.extent_w * info.extent_h * 4;
+    let buf_ci = ptr.alloc(56);
+    ptr.store_i32(buf_ci, 12);
+    ptr.store_ptr(ptr.add(buf_ci, 8), ptr.null());
+    ptr.store_i32(ptr.add(buf_ci, 16), 0);
+    ptr.store_i64(ptr.add(buf_ci, 24), buffer_size);
+    ptr.store_i32(ptr.add(buf_ci, 32), 2); // TRANSFER_DST
+    ptr.store_i32(ptr.add(buf_ci, 36), 0);
+    ptr.store_i32(ptr.add(buf_ci, 40), 0);
+    ptr.store_ptr(ptr.add(buf_ci, 48), ptr.null());
+    let buf_slot = ptr.alloc(8);
+    ptr.store_ptr(buf_slot, ptr.null());
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkCreateBuffer"), dev, buf_ci, ptr.null(), buf_slot);
+    let buffer = ptr.load_ptr(buf_slot);
+    let req = ptr.alloc(24);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkGetBufferMemoryRequirements"), dev, buffer, req);
+    let req_size = ptr.load_i64(req);
+    let req_bits = ptr.load_i64(ptr.add(req, 16));
+    let mem_props = ptr.alloc(4096);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkGetPhysicalDeviceMemoryProperties"), phys, mem_props);
+    let mem_type = pick_memory_type(mem_props, req_bits);
+    if mem_type < 0 {
+        return frame_fail("wsi: no host-visible coherent memory type for readback");
+    }
+    let alloc_info = ptr.alloc(32);
+    ptr.store_i32(alloc_info, 5);
+    ptr.store_ptr(ptr.add(alloc_info, 8), ptr.null());
+    ptr.store_i64(ptr.add(alloc_info, 16), req_size);
+    ptr.store_i32(ptr.add(alloc_info, 24), mem_type);
+    let mem_slot = ptr.alloc(8);
+    ptr.store_ptr(mem_slot, ptr.null());
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkAllocateMemory"), dev, alloc_info, ptr.null(), mem_slot);
+    let memory = ptr.load_ptr(mem_slot);
+    let bind_r = ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkBindBufferMemory"), dev, buffer, memory, 0);
+
+    let region = ptr.alloc(56);
+    ptr.store_i64(region, 0);
+    ptr.store_i32(ptr.add(region, 16), 1);
+    ptr.store_i32(ptr.add(region, 20), 0);
+    ptr.store_i32(ptr.add(region, 24), 0);
+    ptr.store_i32(ptr.add(region, 28), 1);
+    ptr.store_i32(ptr.add(region, 44), info.extent_w);
+    ptr.store_i32(ptr.add(region, 48), info.extent_h);
+    ptr.store_i32(ptr.add(region, 52), 1);
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdCopyImageToBuffer"), cmd, image_at(images, image_index), 6, buffer, 1, region);
+
+    let bar = ptr.alloc(72);
+    barrier_image(bar, image_at(images, image_index), 6, 1000001002, 2048, 0); // TRANSFER_SRC -> PRESENT_SRC
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkCmdPipelineBarrier"), cmd, 4096, 8192, 0, 0, ptr.null(), 0, ptr.null(), 1, bar);
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkEndCommandBuffer"), cmd);
+
+    // ---- submit / wait / readback ---------------------------------------
+    let submit = ptr.alloc(72);
+    ptr.store_i32(submit, 4);
+    ptr.store_ptr(ptr.add(submit, 8), ptr.null());
+    ptr.store_i32(ptr.add(submit, 16), 0);
+    ptr.store_ptr(ptr.add(submit, 24), ptr.null());
+    ptr.store_ptr(ptr.add(submit, 32), ptr.null());
+    ptr.store_i32(ptr.add(submit, 40), 1);
+    let cmd_arr = ptr.alloc(8);
+    ptr.store_ptr(cmd_arr, cmd);
+    ptr.store_ptr(ptr.add(submit, 48), cmd_arr);
+    ptr.store_i32(ptr.add(submit, 56), 0);
+    ptr.store_ptr(ptr.add(submit, 64), ptr.null());
+    let submit_r = ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkQueueSubmit"), graphics_queue, 1, submit, fence);
+    let wait_r = ptr.call_i32(wait_fences, dev, 1, fence_arr, 1, VK_INFINITE);
+
+    let mapped_slot = ptr.alloc(8);
+    ptr.store_ptr(mapped_slot, ptr.null());
+    let map_r = ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkMapMemory"), dev, memory, 0, buffer_size, 0, mapped_slot);
+    let mapped = ptr.load_ptr(mapped_slot);
+
+    // Count covered pixels in the triangle bounding box and compare with the
+    // software raster of the same triangle.
+    let x0 = info.extent_w / 4;
+    let x1 = info.extent_w * 3 / 4 + 2;
+    let y0 = info.extent_h / 4;
+    let y1 = info.extent_h * 3 / 4 + 2;
+    var gpu_pixels: int64 = 0;
+    var sw_pixels: int64 = 0;
+    var overlap: int64 = 0;
+    var union: int64 = 0;
+    var cb: int64 = 0;
+    var cg: int64 = 0;
+    var cr_: int64 = 0;
+    var ca: int64 = 0;
+    if ptr.is_null(mapped) == false {
+        var y: int64 = y0;
+        while y < y1 {
+            var x: int64 = x0;
+            while x < x1 {
+                let off = (y * info.extent_w + x) * 4;
+                let g = ptr.load_u8(ptr.add(mapped, off + 1));
+                let gpu = g > 150;
+                let px: float64 = (x as float64) + 0.5;
+                let py: float64 = (y as float64) + 0.5;
+                let sw = inside_triangle(px, py, info.extent_w, info.extent_h);
+                if gpu {
+                    gpu_pixels += 1;
+                }
+                if sw {
+                    sw_pixels += 1;
+                }
+                if gpu && sw {
+                    overlap += 1;
+                }
+                if gpu || sw {
+                    union += 1;
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        let cx = info.extent_w / 2;
+        let cy = info.extent_h / 2;
+        let coff = (cy * info.extent_w + cx) * 4;
+        cb = ptr.load_u8(ptr.add(mapped, coff));
+        cg = ptr.load_u8(ptr.add(mapped, coff + 1));
+        cr_ = ptr.load_u8(ptr.add(mapped, coff + 2));
+        ca = ptr.load_u8(ptr.add(mapped, coff + 3));
+        ptr.call_void(ptr.resolve("vulkan-1.dll", "vkUnmapMemory"), dev, memory);
+    }
+    let readback_ok = ptr.is_null(mapped) == false && gpu_pixels > 0;
+
+    // ---- present ---------------------------------------------------------
+    let present_info = ptr.alloc(64);
+    ptr.store_i32(present_info, 1000001001);
+    ptr.store_ptr(ptr.add(present_info, 8), ptr.null());
+    ptr.store_i32(ptr.add(present_info, 16), 0);
+    ptr.store_ptr(ptr.add(present_info, 24), ptr.null());
+    ptr.store_i32(ptr.add(present_info, 32), 1);
+    let swap_arr = ptr.alloc(8);
+    ptr.store_ptr(swap_arr, swapchain);
+    ptr.store_ptr(ptr.add(present_info, 40), swap_arr);
+    let idx_arr = ptr.alloc(8);
+    ptr.store_i32(idx_arr, image_index);
+    ptr.store_ptr(ptr.add(present_info, 48), idx_arr);
+    ptr.store_ptr(ptr.add(present_info, 56), ptr.null());
+    let pr = ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkQueuePresentKHR"), present_queue, present_info);
+    ptr.call_i32(ptr.resolve("vulkan-1.dll", "vkQueueWaitIdle"), present_queue);
+
+    // ---- teardown --------------------------------------------------------
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyFramebuffer"), dev, fb, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyPipeline"), dev, pipeline, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyPipelineLayout"), dev, pipe_layout, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyShaderModule"), dev, vs_mod, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyShaderModule"), dev, fs_mod, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyRenderPass"), dev, render_pass, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyFence"), dev, fence, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyCommandPool"), dev, pool, ptr.null());
+    var vd: int64 = 0;
+    while vd < image_count {
+        let v = ptr.load_ptr(ptr.add(views, 8 * vd));
+        if ptr.is_null(v) == false {
+            ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyImageView"), dev, v, ptr.null());
+        }
+        vd += 1;
+    }
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyBuffer"), dev, buffer, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkFreeMemory"), dev, memory, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroySwapchainKHR"), dev, swapchain, ptr.null());
+    ptr.call_void(ptr.resolve("vulkan-1.dll", "vkDestroyDevice"), dev, ptr.null());
+
+    return new FrameInfo {
+        ok: true,
+        error: "",
+        device_result: dr,
+        swapchain_result: scr,
+        acquire_result: ar,
+        submit_result: submit_r,
+        wait_result: wait_r,
+        present_result: pr,
+        present_ok: pr == 0,
+        image_index: image_index,
+        image_count: image_count,
+        view_count: view_count,
+        swapchain_format: info.chosen_format,
+        swapchain_w: info.extent_w,
+        swapchain_h: info.extent_h,
+        center_b: cb,
+        center_g: cg,
+        center_r: cr_,
+        center_a: ca,
+        readback_ok: readback_ok,
+        gpu_pixels: gpu_pixels,
+        sw_pixels: sw_pixels,
+        overlap_pixels: overlap,
+        union_pixels: union,
+        bind_result: bind_r,
+        map_result: map_r,
+    };
+}
+
+fn image_at(images: ptr, index: int64) -> ptr {
+    return ptr.load_ptr(ptr.add(images, 8 * index));
 }
 
 // One-line capability summary for logs.
@@ -1023,5 +1722,8 @@ pub fn describe_frame(f: FrameInfo) -> string {
         + " image=" + int_text(f.image_index) + "/" + int_text(f.image_count)
         + " views=" + int_text(f.view_count)
         + " center_bgra=" + int_text(f.center_b) + "," + int_text(f.center_g) + "," + int_text(f.center_r) + "," + int_text(f.center_a)
-        + " readback_ok=" + to_string(f.readback_ok);
+        + " readback_ok=" + to_string(f.readback_ok)
+        + " gpu_px=" + int_text(f.gpu_pixels) + " sw_px=" + int_text(f.sw_pixels)
+        + " overlap=" + int_text(f.overlap_pixels) + " union=" + int_text(f.union_pixels)
+        + " bind=" + vk_result_text(f.bind_result) + " map=" + vk_result_text(f.map_result);
 }

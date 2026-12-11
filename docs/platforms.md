@@ -72,3 +72,7 @@ $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - **Wang FFI 上限**：`CreateWindowExW` 有 12 个参数，FFI 只支持函数指针后最多 10 个 → 无法调用（实测两条错误文本见测试注释）。因此不伪造自有窗口：优先借控制台窗口，否则借桌面窗口（`owns=false`，绝不 `DestroyWindow` 别人的窗口）。这是 `wang` 侧可修的限制（扩展 FFI 参数上限），不是引擎设计问题。
 - `src\graphics\swapchain.wang`：`VK_KHR_win32_surface` + `vkCreateWin32SurfaceKHR` 实测 `result=0`；RTX 2080 SUPER 上 formats=5（首 B8G8R8A8_UNORM）、presentModes=5（FIFO、MAILBOX）、extent 1920x1080、minImageCount=2、max=8、5 个队列族、present 族=2、`vkGetPhysicalDeviceWin32PresentationSupportKHR`=true。
 - 交换链本身（image views / present）仍待自有窗口或扩展 FFI 后接线。
+
+### GPU 三角形帧（swapchain 渲染管线）
+
+`frame_draw` 在 swapchain image 上跑完整 render pass + SPIR-V 三角形 + acquire/copy/present：GPU 覆盖 5396 px、软件光栅同三角形 5396 px、交集=并集=5396（100%），中心 BGRA `(25,204,25,204)`。修过两个真实字段错误：颜色附件 `storeOp` 必须是 `STORE(0)`，以及 `VkViewport.width/height` 是 float32（需写位型，不能写整数像素值）。
