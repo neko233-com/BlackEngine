@@ -1,0 +1,142 @@
+// DataAsset + AssetDatabase: dedupe, deterministic YAML, hot reload.
+
+import "../src/scene/data_asset.wang" as da;
+
+@version("1")
+
+fn hero(hp: float64, title: string) -> da.DataAsset {
+    let a = da.data_asset_new("hero", "Character");
+    da.data_asset_set_num(a, "hp", "float", hp);
+    da.data_asset_set_num(a, "level", "int", 3.0);
+    da.data_asset_set_text(a, "title", "string", title);
+    return a;
+}
+
+@test
+fn register_find_and_dedupe() {
+    let db = da.db_new();
+    let h1 = da.db_register(db, "data/hero.yaml", hero(10.0, "A"), true);
+    let h2 = da.db_register(db, "data/hero.yaml", hero(99.0, "B"), true);
+    assert_eq(h1, h2);
+    assert_eq(da.db_count(db), 1);
+    assert_eq(da.db_refs(db, h1), 2);
+    assert_eq(da.db_find(db, "data/hero.yaml"), h1);
+    assert_eq(da.db_find(db, "data/none.yaml"), -1);
+    assert_eq(da.db_path(db, h1), "data/hero.yaml");
+    // Dedupe keeps the first document.
+    assert(math.abs(da.data_asset_num(da.db_asset(db, h1), "hp") - 10.0) < 1e-9);
+    assert_eq(da.db_loads(db), 1);
+}
+
+@test
+fn serialize_roundtrip_is_byte_identical() {
+    let a = hero(12.5, "Knight: the Brave");
+    da.data_asset_set_num(a, "crit", "float", 0.125);
+    da.data_asset_set_text(a, "notes", "string", "path\\to\\node");
+    let y1 = da.data_asset_to_yaml(a);
+    let b = da.data_asset_from_yaml(y1);
+    assert_eq(b.id, "hero");
+    assert_eq(b.type_name, "Character");
+    assert_eq(da.data_asset_field_count(b), 5);
+    assert_eq(da.data_asset_text(b, "title"), "Knight: the Brave");
+    assert_eq(da.data_asset_text(b, "notes"), "path\\to\\node");
+    assert_eq(da.data_asset_kind(b, "hp"), "float");
+    assert_eq(da.data_asset_has(b, "crit"), true);
+    assert(math.abs(da.data_asset_num(b, "crit") - 0.125) < 1e-9);
+    let y2 = da.data_asset_to_yaml(b);
+    assert_eq(y1, y2);
+    let y3 = da.data_asset_to_yaml(da.data_asset_from_yaml(y2));
+    assert_eq(y2, y3);
+}
+
+@test
+fn empty_field_table_roundtrips() {
+    let a = da.data_asset_new("empty", "Marker");
+    let y = da.data_asset_to_yaml(a);
+    let b = da.data_asset_from_yaml(y);
+    assert_eq(da.data_asset_field_count(b), 0);
+    assert_eq(b.id, "empty");
+    assert_eq(b.type_name, "Marker");
+    assert_eq(da.data_asset_to_yaml(b), y);
+}
+
+@test
+fn reload_updates_live_reference_and_version() {
+    let db = da.db_new();
+    let h = da.db_register(db, "data/hero.yaml", hero(100.0, "Squire"), true);
+    let held = da.db_asset(db, h);
+    assert_eq(da.db_version(db, h), 1);
+    assert_eq(held.version, 1);
+
+    let next = hero(250.0, "Knight");
+    let v = da.db_reload_asset(db, h, next);
+    assert_eq(v, 2);
+    assert_eq(da.db_version(db, h), 2);
+    assert_eq(held.version, 2);
+    assert(math.abs(da.data_asset_num(held, "hp") - 250.0) < 1e-9);
+    assert_eq(da.data_asset_text(held, "title"), "Knight");
+
+    let text = da.data_asset_to_yaml(hero(7.0, "Page"));
+    let v2 = da.db_reload(db, "data/hero.yaml", text);
+    assert_eq(v2, 3);
+    assert_eq(held.version, 3);
+    assert(math.abs(da.data_asset_num(held, "hp") - 7.0) < 1e-9);
+    assert_eq(da.data_asset_text(held, "title"), "Page");
+    assert_eq(da.db_reloads(db), 2);
+}
+
+@test
+fn missing_path_reports_error_without_panic() {
+    let db = da.db_new();
+    let h = da.db_register(db, "data/ghost.yaml", da.data_asset_new("", ""), false);
+    assert_eq(da.db_loaded(db, h), false);
+    assert_eq(da.db_error(db, h).starts_with("missing:"), true);
+    assert_eq(da.db_refs(db, h), 0);
+    assert_eq(da.db_version(db, h), 0);
+
+    assert_eq(da.db_reload(db, "data/never.yaml", "id: x\n"), -1);
+    assert_eq(da.db_find(db, "data/never.yaml"), -1);
+    assert_eq(da.db_asset(db, -1).id, "");
+
+    let h2 = da.db_register(db, "data/ghost.yaml", hero(1.0, "Found"), true);
+    assert_eq(h2, h);
+    assert_eq(da.db_loaded(db, h2), true);
+    assert_eq(da.db_error(db, h2), "");
+    assert_eq(da.db_version(db, h2), 1);
+}
+
+@test
+fn release_drops_loaded_but_keeps_record() {
+    let db = da.db_new();
+    let h = da.db_register(db, "data/item.yaml", hero(5.0, "Potion"), true);
+    assert_eq(da.db_refs(db, h), 1);
+    da.db_acquire(db, h);
+    assert_eq(da.db_refs(db, h), 2);
+    da.db_release(db, h);
+    assert_eq(da.db_refs(db, h), 1);
+    assert_eq(da.db_loaded(db, h), true);
+    da.db_release(db, h);
+    assert_eq(da.db_refs(db, h), 0);
+    assert_eq(da.db_loaded(db, h), false);
+    assert_eq(da.db_count(db), 1);
+    let h2 = da.db_register(db, "data/item.yaml", hero(6.0, "Elixir"), true);
+    assert_eq(h2, h);
+    assert_eq(da.db_version(db, h), 2);
+    assert_eq(da.db_loads(db), 2);
+}
+
+@test
+fn two_runs_produce_identical_bytes() {
+    let a = hero(3.25, "Runner");
+    let first = da.data_asset_to_yaml(a);
+    let second = da.data_asset_to_yaml(a);
+    assert_eq(first, second);
+    let p1 = da.data_asset_from_yaml(first);
+    let p2 = da.data_asset_from_yaml(first);
+    assert_eq(da.data_asset_to_yaml(p1), da.data_asset_to_yaml(p2));
+    // 6 decimals, fixed key order
+    assert_eq(da.fmt6(1.0), "1.000000");
+    assert_eq(da.fmt6(-1.5), "-1.500000");
+    assert_eq(da.fmt6(0.0000004), "0.000000");
+    assert_eq(da.fmt6(1.9999996), "2.000000");
+}
