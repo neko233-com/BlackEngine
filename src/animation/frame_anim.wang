@@ -1,0 +1,560 @@
+// BlackEngine — deterministic frame animation (sprite sheets) + frame pool.
+//
+// A SpriteSheet owns frame rects, per-frame durations (int64 ms) and an event
+// id per frame (0 = none). FrameUpdate is a pure (state, sheet, dt) step: no
+// clock, no randomness, no globals. Events are integer ids written into a
+// preallocated scratch list, never function pointers.
+//
+// Modes: ModeLoop wraps at either end; ModePingpong flips direction at the
+// ends; ModeClamp stops at the end in the current direction (last frame going
+// forward, first frame going backward). FrameRender blits the current rect as
+// a solid placeholder swatch via image.blend (no texture import needed).
+
+import "../core/image.wang" as image;
+import "../core/object_pool.wang" as objpool;
+
+@version("1")
+
+let ModeLoop: int64 = 0;
+let ModePingpong: int64 = 1;
+let ModeClamp: int64 = 2;
+
+let FrameErrNone: int64 = 0;
+let FrameErrSheet: int64 = 1;
+
+// Mode / error getters: native AOT cannot resolve module constants through
+// an import alias, so callers use these PascalCase functions.
+pub fn ModeLoopCode() -> int64 { return ModeLoop; }
+pub fn ModePingpongCode() -> int64 { return ModePingpong; }
+pub fn ModeClampCode() -> int64 { return ModeClamp; }
+pub fn FrameErrNoneCode() -> int64 { return FrameErrNone; }
+pub fn FrameErrSheetCode() -> int64 { return FrameErrSheet; }
+
+pub class Rect {
+    x: int64;
+    y: int64;
+    w: int64;
+    h: int64;
+}
+
+pub class SpriteSheet {
+    ok: bool;
+    error: string;
+    frame_count: int64;
+    rects: List<Rect>;
+    durations: List<int64>;
+    events: List<int64>;
+    mode: int64;
+    total_ms: int64;
+}
+
+pub class FrameAnimState {
+    ok: bool;
+    error: string;
+    frame: int64;
+    elapsed: int64;       // ms into the current frame
+    loops: int64;         // completed plays
+    finished: bool;
+    dir: int64;           // +1 forward, -1 backward
+    started: bool;        // first update emits the entry event
+    events: List<int64>;  // preallocated event scratch
+    event_count: int64;
+    events_dropped: int64;
+}
+
+pub class FramePool {
+    slots: objpool.ObjectPool;
+    states: List<FrameAnimState>; // one preallocated state per slot
+    events: List<int64>;          // shared scratch for one FramePoolUpdate
+    event_count: int64;
+    events_dropped: int64;
+}
+
+fn sheet_fail(msg: string) -> SpriteSheet {
+    var rects: List<Rect> = list.new();
+    var durations: List<int64> = list.new();
+    var events: List<int64> = list.new();
+    return new SpriteSheet {
+        ok: false,
+        error: msg,
+        frame_count: 0,
+        rects: rects,
+        durations: durations,
+        events: events,
+        mode: ModeLoop,
+        total_ms: 0,
+    };
+}
+
+// events is optional: when its length differs from frame_count every frame
+// gets event id 0. Rejects empty sheets, mismatched/zero durations, non-positive
+// rects and unknown modes with explicit error text.
+pub fn FrameSheetNew(rects: List<Rect>, durations: List<int64>, events: List<int64>, mode: int64) -> SpriteSheet {
+    if rects.len() <= 0 {
+        return sheet_fail("frame animation: sheet needs at least one frame");
+    }
+    if durations.len() != rects.len() {
+        return sheet_fail("frame animation: duration count must match frame count");
+    }
+    if mode < ModeLoop || mode > ModeClamp {
+        return sheet_fail("frame animation: unknown play mode (expected loop/pingpong/clamp)");
+    }
+    var bad = false;
+    var msg = "";
+    var i: int64 = 0;
+    while i < rects.len() {
+        if !bad {
+            let r = rects.get(i as int32);
+            if r.w <= 0 || r.h <= 0 {
+                bad = true;
+                msg = "frame animation: frame rect must have positive size";
+            }
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < durations.len() {
+        if !bad {
+            if durations.get(i as int32) <= 0 {
+                bad = true;
+                msg = "frame animation: frame duration must be > 0";
+            }
+        }
+        i += 1;
+    }
+    if bad {
+        return sheet_fail(msg);
+    }
+
+    var rs: List<Rect> = list.new();
+    var ds: List<int64> = list.new();
+    var es: List<int64> = list.new();
+    var total: int64 = 0;
+    let has_events = events.len() == rects.len();
+    i = 0;
+    while i < rects.len() {
+        let r = rects.get(i as int32);
+        rs.push(new Rect { x: r.x, y: r.y, w: r.w, h: r.h });
+        let d = durations.get(i as int32);
+        ds.push(d);
+        total += d;
+        var ev: int64 = 0;
+        if has_events {
+            ev = events.get(i as int32);
+        }
+        es.push(ev);
+        i += 1;
+    }
+    return new SpriteSheet {
+        ok: true,
+        error: "",
+        frame_count: rects.len(),
+        rects: rs,
+        durations: ds,
+        events: es,
+        mode: mode,
+        total_ms: total,
+    };
+}
+
+// Sheet with no frame events.
+pub fn FrameSheetPlain(rects: List<Rect>, durations: List<int64>, mode: int64) -> SpriteSheet {
+    var events: List<int64> = list.new();
+    return FrameSheetNew(rects, durations, events, mode);
+}
+
+pub fn FrameStateNew(sheet: SpriteSheet) -> FrameAnimState {
+    if !sheet.ok {
+        var none: List<int64> = list.new();
+        return new FrameAnimState {
+            ok: false,
+            error: "frame animation: cannot build state from invalid sheet",
+            frame: 0,
+            elapsed: 0,
+            loops: 0,
+            finished: false,
+            dir: 1,
+            started: false,
+            events: none,
+            event_count: 0,
+            events_dropped: 0,
+        };
+    }
+    var evs: List<int64> = list.new();
+    let cap = sheet.frame_count * 2 + 8;
+    var i: int64 = 0;
+    while i < cap {
+        evs.push(0);
+        i += 1;
+    }
+    return new FrameAnimState {
+        ok: true,
+        error: "",
+        frame: 0,
+        elapsed: 0,
+        loops: 0,
+        finished: false,
+        dir: 1,
+        started: false,
+        events: evs,
+        event_count: 0,
+        events_dropped: 0,
+    };
+}
+
+fn emit_enter(st: FrameAnimState, sheet: SpriteSheet) {
+    if sheet.frame_count <= 0 || st.frame < 0 || st.frame >= sheet.frame_count {
+        return;
+    }
+    let ev = sheet.events.get(st.frame as int32);
+    if ev <= 0 {
+        return;
+    }
+    if st.event_count >= st.events.len() {
+        st.events_dropped += 1;
+        return;
+    }
+    st.events.set(st.event_count as int32, ev);
+    st.event_count += 1;
+}
+
+fn advance(st: FrameAnimState, sheet: SpriteSheet) {
+    let n = sheet.frame_count;
+    let mode = sheet.mode;
+    if mode == ModeLoop {
+        if st.dir > 0 {
+            st.frame += 1;
+            if st.frame >= n {
+                st.frame = 0;
+                st.loops += 1;
+            }
+        } else {
+            st.frame -= 1;
+            if st.frame < 0 {
+                st.frame = n - 1;
+                st.loops += 1;
+            }
+        }
+    } else if mode == ModePingpong {
+        if st.dir > 0 {
+            if st.frame + 1 >= n {
+                st.dir = -1;
+                st.loops += 1;
+            } else {
+                st.frame += 1;
+            }
+        } else {
+            if st.frame - 1 < 0 {
+                st.dir = 1;
+                st.loops += 1;
+            } else {
+                st.frame -= 1;
+            }
+        }
+    } else {
+        if st.dir > 0 {
+            if st.frame + 1 >= n {
+                st.finished = true;
+                st.loops += 1;
+            } else {
+                st.frame += 1;
+            }
+        } else {
+            if st.frame - 1 < 0 {
+                st.finished = true;
+                st.loops += 1;
+            } else {
+                st.frame -= 1;
+            }
+        }
+    }
+    if !st.finished {
+        emit_enter(st, sheet);
+    }
+}
+
+// Advance by dt_ms (>= 0). Returns the number of frame events emitted this
+// step; read them with FrameEventAt / FrameEventList. dt_ms <= 0 is a no-op.
+pub fn FrameUpdate(st: FrameAnimState, sheet: SpriteSheet, dt_ms: int64) -> int64 {
+    st.event_count = 0;
+    st.events_dropped = 0;
+    if dt_ms <= 0 {
+        return 0;
+    }
+    if !st.ok || !sheet.ok {
+        st.error = "frame animation: invalid sheet or state";
+        return 0;
+    }
+    st.error = "";
+    if st.frame < 0 {
+        st.frame = 0;
+    }
+    if st.frame >= sheet.frame_count {
+        st.frame = sheet.frame_count - 1;
+    }
+    if st.finished {
+        return 0;
+    }
+    if !st.started {
+        st.started = true;
+        emit_enter(st, sheet);
+    }
+    var remaining = dt_ms;
+    var guard: int64 = 0;
+    while remaining > 0 && !st.finished && guard < 1000000 {
+        guard += 1;
+        let dur = sheet.durations.get(st.frame as int32);
+        let need = dur - st.elapsed; // elapsed is always < dur
+        if remaining < need {
+            st.elapsed += remaining;
+            remaining = 0;
+        } else {
+            remaining -= need;
+            st.elapsed = 0;
+            advance(st, sheet);
+        }
+    }
+    if guard >= 1000000 && !st.finished {
+        st.error = "frame animation: step guard exceeded";
+    }
+    return st.event_count;
+}
+
+pub fn FrameRestart(st: FrameAnimState, sheet: SpriteSheet) -> bool {
+    if !st.ok || !sheet.ok {
+        return false;
+    }
+    st.frame = 0;
+    if st.dir < 0 {
+        st.frame = sheet.frame_count - 1;
+    }
+    st.elapsed = 0;
+    st.loops = 0;
+    st.finished = false;
+    st.started = false;
+    st.event_count = 0;
+    st.events_dropped = 0;
+    st.error = "";
+    return true;
+}
+
+// dir < 0 selects backward playback, anything else forward.
+pub fn FrameSetDir(st: FrameAnimState, dir: int64) -> bool {
+    if !st.ok {
+        return false;
+    }
+    if dir < 0 {
+        st.dir = -1;
+    } else {
+        st.dir = 1;
+    }
+    return true;
+}
+
+pub fn FrameIsValid(st: FrameAnimState) -> bool {
+    return st.ok;
+}
+
+pub fn FrameCurrent(st: FrameAnimState) -> int64 {
+    return st.frame;
+}
+
+pub fn FrameElapsed(st: FrameAnimState) -> int64 {
+    return st.elapsed;
+}
+
+pub fn FrameLoops(st: FrameAnimState) -> int64 {
+    return st.loops;
+}
+
+pub fn FrameFinished(st: FrameAnimState) -> bool {
+    return st.finished;
+}
+
+pub fn FrameDir(st: FrameAnimState) -> int64 {
+    return st.dir;
+}
+
+pub fn FrameEventCount(st: FrameAnimState) -> int64 {
+    return st.event_count;
+}
+
+// -1 for an out-of-range index.
+pub fn FrameEventAt(st: FrameAnimState, i: int64) -> int64 {
+    if i < 0 || i >= st.event_count || i >= st.events.len() {
+        return -1;
+    }
+    return st.events.get(i as int32);
+}
+
+// Preallocated scratch list; only the first FrameEventCount entries are valid.
+pub fn FrameEventList(st: FrameAnimState) -> List<int64> {
+    return st.events;
+}
+
+pub fn FrameEventsDropped(st: FrameAnimState) -> int64 {
+    return st.events_dropped;
+}
+
+// Blit the current frame rect as a solid placeholder swatch. Rect x/y pick
+// the colour, rect w/h the blit size; returns the number of blend attempts.
+pub fn FrameRenderColor(img: image.Image, sheet: SpriteSheet, st: FrameAnimState, x: int64, y: int64, r: int64, g: int64, b: int64, alpha: int64) -> int64 {
+    if !sheet.ok || !st.ok || st.frame < 0 || st.frame >= sheet.frame_count {
+        return 0;
+    }
+    let rc = sheet.rects.get(st.frame as int32);
+    var painted: int64 = 0;
+    var dy: int64 = 0;
+    while dy < rc.h {
+        var dx: int64 = 0;
+        while dx < rc.w {
+            image.blend(img, x + dx, y + dy, r, g, b, alpha);
+            painted += 1;
+            dx += 1;
+        }
+        dy += 1;
+    }
+    return painted;
+}
+
+pub fn FrameRender(img: image.Image, sheet: SpriteSheet, st: FrameAnimState, x: int64, y: int64, alpha: int64) -> int64 {
+    if !sheet.ok || !st.ok || st.frame < 0 || st.frame >= sheet.frame_count {
+        return 0;
+    }
+    let rc = sheet.rects.get(st.frame as int32);
+    let r = 30 + rc.x % 200;
+    let g = 30 + rc.y % 200;
+    let b = 90 + (rc.x + rc.y) % 120;
+    return FrameRenderColor(img, sheet, st, x, y, r, g, b, alpha);
+}
+
+// ---------------------------------------------------------------------------
+// FramePool: SoA instance states, slots recycled through core/object_pool
+// ---------------------------------------------------------------------------
+
+pub fn FramePoolNew(capacity: int64, event_cap: int64) -> FramePool {
+    let slots = objpool.ObjectPoolNew(capacity);
+    var ec = event_cap;
+    if ec < 8 {
+        ec = 8;
+    }
+    var states: List<FrameAnimState> = list.new();
+    var i: int64 = 0;
+    while i < slots.capacity {
+        var evs: List<int64> = list.new();
+        var k: int64 = 0;
+        while k < ec {
+            evs.push(0);
+            k += 1;
+        }
+        states.push(new FrameAnimState {
+            ok: true,
+            error: "",
+            frame: 0,
+            elapsed: 0,
+            loops: 0,
+            finished: false,
+            dir: 1,
+            started: false,
+            events: evs,
+            event_count: 0,
+            events_dropped: 0,
+        });
+        i += 1;
+    }
+    var shared: List<int64> = list.new();
+    var k2: int64 = 0;
+    while k2 < ec {
+        shared.push(0);
+        k2 += 1;
+    }
+    return new FramePool {
+        slots: slots,
+        states: states,
+        events: shared,
+        event_count: 0,
+        events_dropped: 0,
+    };
+}
+
+pub fn FramePoolSpawn(p: FramePool, sheet: SpriteSheet) -> int64 {
+    let id = objpool.ObjectAcquire(p.slots);
+    if id < 0 {
+        return -1;
+    }
+    if !sheet.ok {
+        objpool.ObjectRelease(p.slots, id);
+        return -1;
+    }
+    let st = p.states.get(id as int32);
+    FrameRestart(st, sheet);
+    return id;
+}
+
+pub fn FramePoolRelease(p: FramePool, id: int64) -> bool {
+    return objpool.ObjectRelease(p.slots, id);
+}
+
+// Updates one pooled instance; returns events copied into the shared scratch.
+pub fn FramePoolUpdate(p: FramePool, id: int64, sheet: SpriteSheet, dt_ms: int64) -> int64 {
+    p.event_count = 0;
+    p.events_dropped = 0;
+    if !objpool.ObjectIsActive(p.slots, id) {
+        return 0;
+    }
+    let st = p.states.get(id as int32);
+    let n = FrameUpdate(st, sheet, dt_ms);
+    var i: int64 = 0;
+    while i < n {
+        if p.event_count >= p.events.len() {
+            p.events_dropped += 1;
+        } else {
+            p.events.set(p.event_count as int32, FrameEventAt(st, i));
+            p.event_count += 1;
+        }
+        i += 1;
+    }
+    return p.event_count;
+}
+
+pub fn FramePoolSetDir(p: FramePool, id: int64, dir: int64) -> bool {
+    if !objpool.ObjectIsActive(p.slots, id) {
+        return false;
+    }
+    return FrameSetDir(p.states.get(id as int32), dir);
+}
+
+// Preallocated state for a slot; invalid ids resolve to slot 0 (never null).
+pub fn FramePoolStateAt(p: FramePool, id: int64) -> FrameAnimState {
+    if !objpool.ObjectIsActive(p.slots, id) {
+        return p.states.get(0 as int32);
+    }
+    return p.states.get(id as int32);
+}
+
+pub fn FramePoolEventCount(p: FramePool) -> int64 {
+    return p.event_count;
+}
+
+pub fn FramePoolEventAt(p: FramePool, i: int64) -> int64 {
+    if i < 0 || i >= p.event_count || i >= p.events.len() {
+        return -1;
+    }
+    return p.events.get(i as int32);
+}
+
+pub fn FramePoolEventList(p: FramePool) -> List<int64> {
+    return p.events;
+}
+
+pub fn FramePoolEventsDropped(p: FramePool) -> int64 {
+    return p.events_dropped;
+}
+
+pub fn FramePoolCapacity(p: FramePool) -> int64 {
+    return objpool.ObjectCapacity(p.slots);
+}
+
+pub fn FramePoolUsed(p: FramePool) -> int64 {
+    return objpool.ObjectUsed(p.slots);
+}

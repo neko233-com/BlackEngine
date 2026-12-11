@@ -849,176 +849,188 @@ pub class ShortcutBinding { { chord: string; command_id: string; source: string;
 pub class ShortcutRegistry { { bindings: List<ShortcutBinding>; builtin_count: int64; custom_count: int64; conflicts: int64; }
 pub class ShortcutStats { { total: int64; builtin: int64; custom: int64; conflicts: int64; }
 pub class DispatchContext { { platform: string; scenes: List<string>; variants: List<string>; output: string; compress: bool; dry_run: bool; }
-pub class CommandResult { { handled: bool; command_id: string; error: string; detail: string; }
-pub fn parse(text: string) -> KeyChord {
-pub fn to_text(c: KeyChord) -> string {
-pub fn chord_new(mods: int64, key: string) -> KeyChord {
-pub fn registry_new() -> ShortcutRegistry {
-pub fn register(reg: ShortcutRegistry, chord: KeyChord, command_id: string, source: string) -> string {
-pub fn register_text(reg: ShortcutRegistry, text: string, command_id: string, source: string) -> string {
-pub fn resolve(reg: ShortcutRegistry, chord: KeyChord) -> string {
-pub fn resolve_text(reg: ShortcutRegistry, text: string) -> string {
-pub fn install_builtins(reg: ShortcutRegistry) -> int64 {
-pub fn registry_defaults() -> ShortcutRegistry {
-pub fn stats(reg: ShortcutRegistry) -> ShortcutStats {
-pub fn stats_text(reg: ShortcutRegistry) -> string {
-pub fn serialize(reg: ShortcutRegistry) -> string {
-pub fn deserialize(text: string) -> ShortcutRegistry {
-pub fn context_new(platform: string, scenes: List<string>, variants: List<string>,
-pub fn dispatch(reg: ShortcutRegistry, chord: KeyChord, ctx: DispatchContext) -> CommandResult {
-pub fn dispatch_text(reg: ShortcutRegistry, text: string, ctx: DispatchContext) -> CommandResult {
 ```
 
-### 4.26 `editor/editor_ui`
+
+### 4.31 `web/local_storage + web/ws_bridge`
 
 ```wang
-pub class EditorWindow { { id: int64; title: string; rect: bmath.Rect; panel: string; floating: bool; visible: bool; focused: bool; z: int64; cur_x: float64; cur_y: float64; }
-pub class WindowSet { { windows: List<EditorWindow>; next_z: int64; rejected: int64; last_error: string; }
-pub class EditorUI { { frame_w: int64; frame_h: int64; batch: batch.BatchBuilder; layout: layout.PanelLayout; rect_ids: List<int64>; rects: List<bmath.Rect>; declared: List<int64>; order: List<int64>; ev_id: int64; ev_kind: string; pending_char: string; pending_backspace: bool; focused_id: int64; active_id: int64; pointer_x: int64; pointer_y: int64; frame_index: int64; rebuilds: int64; clicks: int64; controls: int64; events: int64; rejected: int64; last_error: string; visible_windows: int64; hash_enabled: bool; last_draw_calls: int64; last_hash: int64; dt: float64; }
-pub class UiFrameStats { { frame_index: int64; visible_windows: int64; controls: int64; events: int64; clicks: int64; rejected: int64; rebuilds: int64; draw_calls: int64; focused_id: int64; frame_hash: int64; }
-pub class BoolState { value: bool; } {  }
-pub class IntState { value: int64; } {  }
-pub class FloatState { value: float64; } {  }
-pub class TextState { text: string; } {  }
-pub class SelectState { index: int64; } {  }
-pub class DemoState { { ui: EditorUI; wins: WindowSet; frame: image.Image; toggle: BoolState; amount: FloatState; count: IntState; text: TextState; selection: SelectState; hash_a: int64; hash_b: int64; draw_calls: int64; controls: int64; }
-pub class DemoStats { { hash_a: int64; hash_b: int64; deterministic: bool; draw_calls: int64; controls: int64; windows: int64; rejected: int64; }
-pub fn ui_new(w: int64, h: int64) -> EditorUI {
-pub fn windows_new() -> WindowSet {
-pub fn window_new(id: int64, title: string) -> EditorWindow {
-pub fn window_new_panel(id: int64, title: string, panel: string) -> EditorWindow {
-pub fn windows_find(wins: WindowSet, id: int64) -> int64 {
-pub fn windows_register(wins: WindowSet, win: EditorWindow) -> bool {
-pub fn windows_show(wins: WindowSet, id: int64) -> bool {
-pub fn windows_hide(wins: WindowSet, id: int64) -> bool {
-pub fn windows_focus(wins: WindowSet, id: int64) -> bool {
-pub fn windows_close(wins: WindowSet, id: int64) -> bool {
-pub fn windows_count(wins: WindowSet) -> int64 { return wins.windows.len(); }
-pub fn windows_at(wins: WindowSet, i: int64) -> EditorWindow {
-pub fn ui_bind_panel(ui: EditorUI, wins: WindowSet, id: int64, panel: string) -> bool {
-pub fn ui_set_window_rect(ui: EditorUI, wins: WindowSet, id: int64, rect: bmath.Rect) -> bool {
-pub fn window_slot(wins: WindowSet, wid: int64, w: float64, h: float64) -> bmath.Rect {
-pub fn window_slot_row(wins: WindowSet, wid: int64, w: float64, h: float64) -> bmath.Rect {
-pub fn ui_id(wid: int64, local: int64) -> int64 { return wid * 1000 + local; }
-pub fn ui_input_pointer(ui: EditorUI, p: event.Pointer) {
-pub fn ui_input_event(ui: EditorUI, ev: event.UiEvent) { apply_ev(ui, ev); }
-pub fn ui_input_key(ui: EditorUI, key: string) {
-pub fn ui_set_hash(ui: EditorUI, on: bool) { ui.hash_enabled = on; }
-pub fn ui_event_kind(ui: EditorUI, id: int64) -> string {
-pub fn ui_focused(ui: EditorUI) -> int64 { return ui.focused_id; }
-pub fn begin_frame(ui: EditorUI, wins: WindowSet, frame: image.Image, dt: float64) -> UiFrameStats {
-pub fn end_frame(ui: EditorUI, frame: image.Image) -> UiFrameStats {
-pub fn ui_label(ui: EditorUI, wins: WindowSet, wid: int64, id: int64, label: string, rect: bmath.Rect) {
-pub fn ui_separator(ui: EditorUI, wins: WindowSet, wid: int64, id: int64, rect: bmath.Rect) {
-pub fn ui_button(ui: EditorUI, wins: WindowSet, wid: int64, id: int64, label: string, rect: bmath.Rect) -> bool {
-pub fn ui_toggle(ui: EditorUI, wins: WindowSet, wid: int64, id: int64, label: string, rect: bmath.Rect, st: BoolState) -> bool {
-pub fn ui_foldout(ui: EditorUI, wins: WindowSet, wid: int64, id: int64, label: string, rect: bmath.Rect, st: BoolState) -> bool {
-pub fn ui_int_slider(ui: EditorUI, wins: WindowSet, wid: int64, id: int64, lo: int64, hi: int64, rect: bmath.Rect, st: IntState) -> bool {
-pub fn ui_float_slider(ui: EditorUI, wins: WindowSet, wid: int64, id: int64, lo: float64, hi: float64, rect: bmath.Rect, st: FloatState) -> bool {
-pub fn ui_text_field(ui: EditorUI, wins: WindowSet, wid: int64, id: int64, max_len: int64, rect: bmath.Rect, st: TextState) -> bool {
-pub fn ui_list(ui: EditorUI, wins: WindowSet, wid: int64, id: int64, items: List<string>, rect: bmath.Rect, st: SelectState) -> bool {
-pub fn ui_progress(ui: EditorUI, wins: WindowSet, wid: int64, id: int64, value: float64, rect: bmath.Rect) {
-pub fn easiest_demo() -> DemoState {
-pub fn easiest_demo_sized(sw: int64, sh: int64) -> DemoState {
-pub fn demo_declare(ds: DemoState) {
-pub fn run_demo(path: string) -> DemoStats {
-pub fn run_demo_sized(path: string, w: int64, h: int64) -> DemoStats {
+pub class LocalStore { { keys: List<string>; values: List<string>; reads: int64; writes: int64; removes: int64; hits: int64; misses: int64; }
+pub class StorageGet { { found: bool; key: string; value: string; }
+pub fn LocalStorageNew() -> LocalStore {
+pub fn LocalStorageSet(s: LocalStore, key: string, value: string) -> bool {
+pub fn LocalStorageGet(s: LocalStore, key: string) -> StorageGet {
+pub fn LocalStorageRemove(s: LocalStore, key: string) -> bool {
+pub fn LocalStorageKeys(s: LocalStore) -> List<string> {
+pub fn LocalStorageClear(s: LocalStore) {
+pub fn LocalStorageSize(s: LocalStore) -> int64 {
+pub fn LocalStorageToText(s: LocalStore) -> string {
+pub fn LocalStorageFromText(text: string) -> LocalStore {
+pub class WebSocketState { { status: string; url: string; capability: bool; outbound: List<string>; inbound: List<string>; sent: int64; received: int64; connects: int64; disconnects: int64; reconnects: int64; errors: int64; last_error: string; next_seq: int64; attempts: int64; }
+pub class BridgeFrame { { ok: bool; seq: int64; t: string; p: string; error: string; }
+pub class BridgePoll { { frames: List<BridgeFrame>; text: string; count: int64; }
+pub fn WebSocketUnsupportedReason() -> string {
+pub fn BridgeCapability(capability: bool) -> string {
+pub fn BridgeEncode(seq: int64, t: string, p: string) -> string {
+pub fn BridgeDecode(line: string) -> BridgeFrame {
+pub fn WebSocketNew(capability: bool) -> WebSocketState {
+pub fn WebSocketConnect(s: WebSocketState, url: string) -> bool {
+pub fn WebsocketConnect(s: WebSocketState, url: string) -> bool {
+pub fn WebSocketDisconnect(s: WebSocketState) -> bool {
+pub fn WebSocketReconnect(s: WebSocketState) -> bool {
+pub fn WebSocketSend(s: WebSocketState, t: string, p: string) -> bool {
+pub fn WebSocketQueue(s: WebSocketState, line: string) -> bool {
+pub fn WebSocketPoll(s: WebSocketState) -> BridgePoll {
+pub fn WebSocketDrain(s: WebSocketState) -> string {
+
 ```
 
-### 4.27 `webgpu/webgpu_probe`
+### 4.32 `lib/steam_sdk (optional)`
 
 ```wang
-pub class WebGpuProbeConfig { { bundle_path: string; canvas_width: int64; canvas_height: int64; expected_features: List<string>; }
-pub fn default_config() -> WebGpuProbeConfig {
-pub fn make_config(path: string, width: int64, height: int64, features: List<string>) -> WebGpuProbeConfig {
-pub fn checklist(cfg: WebGpuProbeConfig) -> string {
+pub class SteamCapability { { dll_found: bool; sdk_path: string; ffi_ready: bool; status: string; }
+pub class SteamResult { { ok: bool; code: string; message: string; }
+pub class Achievement { { id: string; name: string; unlocked: bool; }
+pub class LeaderEntry { { name: string; score: int64; rank: int64; }
+pub class FloatStat { { key: string; value: float64; }
+pub class SteamState { { app_id: int64; user_handle: int64; initialized: bool; overlay_visible: bool; achievements: List<Achievement>; int_stats: Map<string, int64>; float_stats: List<FloatStat>; rich_presence: Map<string, string>; leaderboard: List<LeaderEntry>; }
+pub fn SteamCapabilityProbe() -> SteamCapability {
+pub fn SteamCapabilityText(c: SteamCapability) -> string {
+pub fn SteamInit(app_id: int64, user_handle: int64) -> SteamState {
+pub fn SteamShutdown(state: SteamState) -> SteamResult {
+pub fn SteamIsInitialized(state: SteamState) -> bool { return state.initialized; }
+pub fn SteamGetAppId(state: SteamState) -> int64 { return state.app_id; }
+pub fn SteamGetUserHandle(state: SteamState) -> int64 { return state.user_handle; }
+pub fn SteamSetAppId(state: SteamState, app_id: int64) -> SteamResult {
+pub fn SteamSetUserHandle(state: SteamState, user_handle: int64) -> SteamResult {
+pub fn SteamFmtI64(v: int64) -> string {
+pub fn AchievementDefine(state: SteamState, id: string, name: string) -> SteamResult {
+pub fn AchievementUnlock(state: SteamState, id: string) -> SteamResult {
+pub fn AchievementIsUnlocked(state: SteamState, id: string) -> bool {
+pub fn AchievementCount(state: SteamState) -> int64 { return state.achievements.len(); }
+pub fn AchievementUnlockedCount(state: SteamState) -> int64 {
+pub fn AchievementAt(state: SteamState, index: int64) -> Achievement {
+pub fn StatsSetInt(state: SteamState, key: string, value: int64) -> SteamResult {
+pub fn StatsGetInt(state: SteamState, key: string) -> int64 {
+pub fn StatsHasInt(state: SteamState, key: string) -> bool { return state.int_stats.has(key); }
+pub fn StatsAddInt(state: SteamState, key: string, delta: int64) -> SteamResult {
+pub fn StatsSetFloat(state: SteamState, key: string, value: float64) -> SteamResult {
+pub fn StatsGetFloat(state: SteamState, key: string) -> float64 {
+pub fn StatsHasFloat(state: SteamState, key: string) -> bool { return find_float_stat(state, key) >= 0; }
+pub fn StatsCountInt(state: SteamState) -> int64 { return state.int_stats.len(); }
+pub fn StatsCountFloat(state: SteamState) -> int64 { return state.float_stats.len(); }
+pub fn RichPresenceSet(state: SteamState, key: string, value: string) -> SteamResult {
+pub fn RichPresenceClear(state: SteamState, key: string) -> SteamResult {
+pub fn RichPresenceGet(state: SteamState, key: string) -> string {
+pub fn RichPresenceHas(state: SteamState, key: string) -> bool { return state.rich_presence.has(key); }
+pub fn RichPresenceCount(state: SteamState) -> int64 { return state.rich_presence.len(); }
+pub fn LeaderboardSubmit(state: SteamState, name: string, score: int64) -> SteamResult {
+pub fn LeaderboardCount(state: SteamState) -> int64 { return state.leaderboard.len(); }
+pub fn LeaderboardRefreshRanks(state: SteamState) -> SteamResult {
+pub fn LeaderboardAt(state: SteamState, index: int64) -> LeaderEntry {
+pub fn LeaderboardRankOf(state: SteamState, name: string) -> int64 {
+pub fn OverlaySet(state: SteamState, visible: bool) -> SteamResult {
+pub fn OverlayIsVisible(state: SteamState) -> bool { return state.overlay_visible; }
+pub fn OverlayOpenUrl(state: SteamState, url: string) -> SteamResult {
+pub fn SteamRequestUserStats(state: SteamState) -> SteamResult { return blocked("RequestCurrentStats"); }
+pub fn SteamStoreUserStats(state: SteamState) -> SteamResult { return blocked("StoreStats"); }
+pub fn SteamRequestLeaderboardEntries(state: SteamState) -> SteamResult { return blocked("DownloadLeaderboardEntries"); }
+pub fn SteamFindLeaderboard(state: SteamState, name: string) -> SteamResult {
+pub fn SteamUploadLeaderboardScore(state: SteamState, name: string) -> SteamResult {
+pub fn SteamCloudCall(state: SteamState, name: string) -> SteamResult { return blocked(name); }
+pub fn SteamSerialize(state: SteamState) -> string {
+pub fn SteamDeserialize(text: string) -> SteamState {
+pub fn SteamScenario() -> string {
+
 ```
 
-### 4.28 `tools/distribution`
+### 4.33 `core/object_pool + animation/frame_anim`
 
 ```wang
-pub class DistributionConfig { { version: string; width: int64; height: int64; target_fps: int64; profile: string; platforms: List<string>; exe: bool; zip: bool; msi: bool; features: List<string>; }
-pub class ValidationResult { { ok: bool; errors: List<string>; warnings: List<string>; msi_blocked: bool; }
-pub class Payload { { artifacts: List<string>; count: int64; sums_file: string; wxs_file: string; }
-pub fn int_text(v: int64) -> string {
-pub fn parse_i64(s: string, fallback: int64) -> int64 {
-pub fn config_new(version: string, width: int64, height: int64, fps: int64, profile: string) -> DistributionConfig {
-pub fn set_formats(cfg: DistributionConfig, formats_csv: string) {
-pub fn add_platform(cfg: DistributionConfig, p: string) {
-pub fn add_feature(cfg: DistributionConfig, f: string) {
-pub fn parse_config(text: string) -> DistributionConfig {
-pub fn validate(cfg: DistributionConfig, wix_available: bool) -> ValidationResult {
-pub fn artifact_exe(cfg: DistributionConfig) -> string {
-pub fn artifact_zip(cfg: DistributionConfig) -> string {
-pub fn artifact_msi(cfg: DistributionConfig) -> string {
-pub fn sha256_file() -> string {
-pub fn wxs_file(cfg: DistributionConfig) -> string {
-pub fn format_csv(cfg: DistributionConfig) -> string {
-pub fn estimate_payload(cfg: DistributionConfig) -> Payload {
-pub fn manifest_text(cfg: DistributionConfig, wix_available: bool) -> string {
-pub fn wxs_text(cfg: DistributionConfig) -> string {
+pub fn PoolOkCode() -> int64 { return PoolOk; }
+pub fn PoolErrFullCode() -> int64 { return PoolErrFull; }
+pub fn PoolErrRangeCode() -> int64 { return PoolErrRange; }
+pub fn PoolErrDoubleCode() -> int64 { return PoolErrDouble; }
+pub class ObjectPool { { capacity: int64; free: List<int64>; active: List<int64>; used: List<int64>; free_top: int64; used_count: int64; acquisitions: int64; releases: int64; reuse_count: int64; last_code: int64; last_error: string; }
+pub fn ObjectPoolNew(capacity: int64) -> ObjectPool {
+pub fn ObjectAcquire(p: ObjectPool) -> int64 {
+pub fn ObjectRelease(p: ObjectPool, id: int64) -> bool {
+pub fn ObjectPeek(p: ObjectPool) -> int64 {
+pub fn ObjectIsActive(p: ObjectPool, id: int64) -> bool {
+pub fn ObjectCompact(p: ObjectPool) -> int64 {
+pub fn ObjectIntegrity(p: ObjectPool) -> bool {
+pub fn ObjectCapacity(p: ObjectPool) -> int64 {
+pub fn ObjectFreeCount(p: ObjectPool) -> int64 {
+pub fn ObjectUsed(p: ObjectPool) -> int64 {
+pub fn ObjectAcquisitions(p: ObjectPool) -> int64 {
+pub fn ObjectReleases(p: ObjectPool) -> int64 {
+pub fn ObjectReuseCount(p: ObjectPool) -> int64 {
+pub fn ObjectLastCode(p: ObjectPool) -> int64 {
+pub fn ObjectLastError(p: ObjectPool) -> string {
+pub class IntPool { { slots: ObjectPool; data: List<int64>; }
+pub fn IntPoolNew(capacity: int64) -> IntPool {
+pub fn IntPoolAcquire(p: IntPool) -> int64 {
+pub fn IntPoolSet(p: IntPool, id: int64, v: int64) -> bool {
+pub fn IntPoolGet(p: IntPool, id: int64) -> int64 {
+pub fn IntPoolRelease(p: IntPool, id: int64) -> bool {
+pub class ImagePool { { slots: ObjectPool; data: List<image.Image>; blank: image.Image; }
+pub fn ImagePoolNew(capacity: int64, w: int64, h: int64) -> ImagePool {
+pub fn ImagePoolAcquire(p: ImagePool) -> int64 {
+pub fn ImagePoolAt(p: ImagePool, id: int64) -> image.Image {
+pub fn ImagePoolRelease(p: ImagePool, id: int64) -> bool {
+pub fn ModeLoopCode() -> int64 { return ModeLoop; }
+pub fn ModePingpongCode() -> int64 { return ModePingpong; }
+pub fn ModeClampCode() -> int64 { return ModeClamp; }
+pub fn FrameErrNoneCode() -> int64 { return FrameErrNone; }
+pub fn FrameErrSheetCode() -> int64 { return FrameErrSheet; }
+pub class Rect { { x: int64; y: int64; w: int64; h: int64; }
+pub class SpriteSheet { { ok: bool; error: string; frame_count: int64; rects: List<Rect>; durations: List<int64>; events: List<int64>; mode: int64; total_ms: int64; }
+pub class FrameAnimState { { ok: bool; error: string; frame: int64; elapsed: int64; loops: int64; finished: bool; dir: int64; started: bool; events: List<int64>; event_count: int64; events_dropped: int64; }
+pub class FramePool { { slots: objpool.ObjectPool; states: List<FrameAnimState>; events: List<int64>; event_count: int64; events_dropped: int64; }
+pub fn FrameSheetNew(rects: List<Rect>, durations: List<int64>, events: List<int64>, mode: int64) -> SpriteSheet {
+pub fn FrameSheetPlain(rects: List<Rect>, durations: List<int64>, mode: int64) -> SpriteSheet {
+pub fn FrameStateNew(sheet: SpriteSheet) -> FrameAnimState {
+pub fn FrameUpdate(st: FrameAnimState, sheet: SpriteSheet, dt_ms: int64) -> int64 {
+pub fn FrameRestart(st: FrameAnimState, sheet: SpriteSheet) -> bool {
+pub fn FrameSetDir(st: FrameAnimState, dir: int64) -> bool {
+pub fn FrameIsValid(st: FrameAnimState) -> bool {
+pub fn FrameCurrent(st: FrameAnimState) -> int64 {
+pub fn FrameElapsed(st: FrameAnimState) -> int64 {
+pub fn FrameLoops(st: FrameAnimState) -> int64 {
+pub fn FrameFinished(st: FrameAnimState) -> bool {
+pub fn FrameDir(st: FrameAnimState) -> int64 {
+pub fn FrameEventCount(st: FrameAnimState) -> int64 {
+pub fn FrameEventAt(st: FrameAnimState, i: int64) -> int64 {
+pub fn FrameEventList(st: FrameAnimState) -> List<int64> {
+pub fn FrameEventsDropped(st: FrameAnimState) -> int64 {
+pub fn FrameRenderColor(img: image.Image, sheet: SpriteSheet, st: FrameAnimState, x: int64, y: int64, r: int64, g: int64, b: int64, alpha: int64) -> int64 {
+pub fn FrameRender(img: image.Image, sheet: SpriteSheet, st: FrameAnimState, x: int64, y: int64, alpha: int64) -> int64 {
+pub fn FramePoolNew(capacity: int64, event_cap: int64) -> FramePool {
+pub fn FramePoolSpawn(p: FramePool, sheet: SpriteSheet) -> int64 {
+pub fn FramePoolRelease(p: FramePool, id: int64) -> bool {
+pub fn FramePoolUpdate(p: FramePool, id: int64, sheet: SpriteSheet, dt_ms: int64) -> int64 {
+pub fn FramePoolSetDir(p: FramePool, id: int64, dir: int64) -> bool {
+pub fn FramePoolStateAt(p: FramePool, id: int64) -> FrameAnimState {
+pub fn FramePoolEventCount(p: FramePool) -> int64 {
+pub fn FramePoolEventAt(p: FramePool, i: int64) -> int64 {
+pub fn FramePoolEventList(p: FramePool) -> List<int64> {
+pub fn FramePoolEventsDropped(p: FramePool) -> int64 {
+pub fn FramePoolCapacity(p: FramePool) -> int64 {
+pub fn FramePoolUsed(p: FramePool) -> int64 {
+
 ```
 
-### 4.29 `lib/spine43`
+### 4.34 `tools/visual_verify`
 
 ```wang
-pub class JParser { { text: string; pos: int64; error: string; }
-pub class BoneDef { { name: string; parent: int64; x: float64; y: float64; rotation: float64; scale_x: float64; scale_y: float64; shear_x: float64; shear_y: float64; }
-pub class SlotDef { { name: string; bone: int64; attachment_name: string; color: int64; blend: string; }
-pub class Attachment { { found: bool; name: string; slot_name: string; kind: string; path: string; x: float64; y: float64; width: float64; height: float64; rotation: float64; }
-pub class SkinDef { { name: string; attachments: List<Attachment>; }
-pub class Key { { time: float64; a: float64; b: float64; }
-pub class Channel { { name: string; keys: List<Key>; }
-pub class AnimBone { { bone: int64; channels: List<Channel>; }
-pub class Animation { { name: string; bones: List<AnimBone>; duration: float64; }
-pub class Skeleton { { spine: string; width: float64; height: float64; bones: List<BoneDef>; slots: List<SlotDef>; skins: List<SkinDef>; draw_order: List<int64>; animations: List<Animation>; }
-pub class LoadResult { { ok: bool; skel: Skeleton; error: string; }
-pub fn bone_index(skel: Skeleton, name: string) -> int64 {
-pub fn slot_index(skel: Skeleton, name: string) -> int64 {
-pub fn animation_index(skel: Skeleton, name: string) -> int64 {
-pub fn attachment_at(skel: Skeleton, slot: int64, name: string) -> Attachment {
-pub fn skeleton_load(text: string) -> LoadResult {
-pub fn skeleton_to_json(skel: Skeleton) -> string {
-pub fn skeleton_summary(skel: Skeleton) -> string {
-pub class LocalPose { { x: float64; y: float64; rotation: float64; scale_x: float64; scale_y: float64; shear_x: float64; shear_y: float64; }
-pub class Pose { { local: List<LocalPose>; world: List<bmath.Mat4>; local_m: bmath.Mat4; error: string; }
-pub class Track { { index: int64; anim: int64; time: float64; loop: bool; alpha: float64; active: bool; }
-pub class State { { tracks: List<Track>; pose: Pose; scratch: Pose; error: string; }
-pub fn pose_new(skel: Skeleton) -> Pose {
-pub fn pose_reset(pose: Pose, skel: Skeleton) {
-pub fn pose_update_world(pose: Pose, skel: Skeleton) {
-pub fn world_matrix(pose: Pose, skel: Skeleton, bone: int64) -> bmath.Mat4 {
-pub fn alpha_to_fixed(alpha: float64) -> int64 {
-pub fn state_new(skel: Skeleton) -> State {
-pub fn state_set_track(st: State, skel: Skeleton, index: int64, name: string, time: float64, loop: bool, alpha: float64) -> bool {
-pub fn state_clear_track(st: State, index: int64) {
-pub fn state_sample(st: State, skel: Skeleton) -> bool {
-pub class Atlas { { w: int64; h: int64; rgb: List<int64>; }
-pub fn atlas_new(w: int64, h: int64) -> Atlas {
-pub class RenderStats { { triangles: int64; pixels: int64; hash: int64; vertices: int64; }
-pub fn render(skel: Skeleton, pose: Pose, img: image.Image, atlas: Atlas) -> RenderStats {
-```
+pub class ShotSpec { { name: string; path: string; min_w: int64; min_h: int64; }
+pub class ItemReport { { name: string; path: string; ok: bool; error: string; w: int64; h: int64; bytes: int64; hash: int64; nonblack: int64; expect_hash: int64; min_w: int64; min_h: int64; }
+pub class VisualReport { { items: List<ItemReport>; pass: int64; fail: int64; all_ok: bool; }
+pub fn spec(name: string, path: string, min_w: int64, min_h: int64, expect_hash: int64) -> ShotSpec {
+pub fn default_manifest() -> List<ShotSpec> {
+pub fn verify_headers(specs: List<ShotSpec>) -> VisualReport {
+pub fn verify(specs: List<ShotSpec>) -> VisualReport {
+pub fn report_text(r: VisualReport) -> string {
+pub fn write_report(r: VisualReport, path: string) {
 
-### 4.30 `tools/platform_targets`
-
-```wang
-pub class Target { { name: string; build_cmd: string; verify_cmd: string; status: string; prereqs: List<string>; block_reason: string; note: string; }
-pub class ShaderBackend { { id: string; status: string; note: string; }
-pub class CapabilityMatrix { { targets: List<Target>; backends: List<ShaderBackend>; note: string; }
-pub class ValidationResult { { ok: bool; errors: List<string>; }
-pub class Summary { { total: int64; verified: int64; planned: int64; blocked: int64; shader_total: int64; shader_verified: int64; shader_blocked: int64; }
-pub fn int_text(v: int64) -> string {
-pub fn target_new(name: string, build_cmd: string, verify_cmd: string, status: string, block_reason: string, note: string) -> Target {
-pub fn target_add_prereq(t: Target, p: string) {
-pub fn backend_new(id: string, status: string, note: string) -> ShaderBackend {
-pub fn default_matrix() -> CapabilityMatrix {
-pub fn validate(m: CapabilityMatrix) -> ValidationResult {
-pub fn parse(text: string) -> CapabilityMatrix {
-pub fn serialize(m: CapabilityMatrix) -> string {
-pub fn query_target(m: CapabilityMatrix, name: string) -> Target {
-pub fn has_target(m: CapabilityMatrix, name: string) -> bool {
-pub fn query_backend(m: CapabilityMatrix, id: string) -> ShaderBackend {
-pub fn summary(m: CapabilityMatrix) -> Summary {
-pub fn summary_text(s: Summary) -> string {
-pub fn report_text(m: CapabilityMatrix) -> string {
 ```

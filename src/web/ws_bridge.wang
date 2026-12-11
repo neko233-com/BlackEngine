@@ -1,0 +1,223 @@
+// BlackEngine - WebSocket message layer (pure Wang, deterministic).
+//
+// Wang-side state machine and text protocol only. This module NEVER calls the
+// `ws_*` builtins directly: those are exact lowercase keys (`ws.connect`,
+// `ws.send`, `ws.recv`) and the wasm32 runtime excludes net/ws entirely. Wang
+// has no try/catch, so runtime probing is impossible; capability is passed in
+// explicitly at construction. `BridgeCapability(false)` returns the documented
+// explicit error text and every wire operation refuses to pretend a socket
+// exists. The real browser socket lives in web/bridge.mjs.
+//
+// No wall clock, no random source: every transition depends only on
+// (state, input). Public API is PascalCase; internal helpers stay snake_case;
+// builtin names (`json.*`, `list.*`) are exact lowercase keys.
+
+@version("1")
+
+pub class WebSocketState {
+    status: string;        // idle | connecting | open | closing | closed | unsupported
+    url: string;           // retained across disconnect so reconnect is explicit
+    capability: bool;      // caller-supplied: true only where a real socket exists
+    outbound: List<string>;
+    inbound: List<string>;
+    sent: int64;
+    received: int64;
+    connects: int64;
+    disconnects: int64;
+    reconnects: int64;
+    errors: int64;
+    last_error: string;
+    next_seq: int64;
+    attempts: int64;
+}
+
+pub class BridgeFrame {
+    ok: bool;
+    seq: int64;
+    t: string;
+    p: string;
+    error: string;
+}
+
+pub class BridgePoll {
+    frames: List<BridgeFrame>;
+    text: string;
+    count: int64;
+}
+
+pub fn WebSocketUnsupportedReason() -> string {
+    return "`ws.connect` is not available in the WebAssembly runtime (wasm32 build excludes net/ws); no real socket attempted";
+}
+
+// "" when a real socket provider is available, otherwise an explicit error.
+pub fn BridgeCapability(capability: bool) -> string {
+    if capability {
+        return "";
+    }
+    return WebSocketUnsupportedReason();
+}
+
+// NDJSON envelope: {"v":1,"seq":<n>,"t":<kind>,"p":<text>}.
+// json.stringify preserves insertion order, so bytes are identical on
+// interpreter and native AOT. web/bridge.mjs mirrors this exact key order.
+pub fn BridgeEncode(seq: int64, t: string, p: string) -> string {
+    let o = json.object();
+    json.put(o, "v", json.from_i64(1));
+    json.put(o, "seq", json.from_i64(seq));
+    json.put(o, "t", json.from_string(t));
+    json.put(o, "p", json.from_string(p));
+    return json.stringify(o);
+}
+
+pub fn BridgeDecode(line: string) -> BridgeFrame {
+    let trimmed = line.trim();
+    if trimmed.len() == 0 || !trimmed.starts_with("\{") {
+        return new BridgeFrame { ok: false, seq: -1, t: "", p: "", error: "frame: expected a JSON object" };
+    }
+    let o = json.parse(trimmed);
+    if !json.has(o, "v") || json.as_i64(json.get(o, "v")) != 1 {
+        return new BridgeFrame { ok: false, seq: -1, t: "", p: "", error: "frame: unsupported version" };
+    }
+    if !json.has(o, "seq") || !json.has(o, "t") || !json.has(o, "p") {
+        return new BridgeFrame { ok: false, seq: -1, t: "", p: "", error: "frame: missing field" };
+    }
+    let seq = json.as_i64(json.get(o, "seq"));
+    let kind = json.as_string(json.get(o, "t"));
+    let payload = json.as_string(json.get(o, "p"));
+    return new BridgeFrame { ok: true, seq: seq, t: kind, p: payload, error: "" };
+}
+
+pub fn WebSocketNew(capability: bool) -> WebSocketState {
+    return new WebSocketState {
+        status: "idle",
+        url: "",
+        capability: capability,
+        outbound: list.new(),
+        inbound: list.new(),
+        sent: 0,
+        received: 0,
+        connects: 0,
+        disconnects: 0,
+        reconnects: 0,
+        errors: 0,
+        last_error: "",
+        next_seq: 0,
+        attempts: 0,
+    };
+}
+
+// Explicit connect. The handshake itself is synchronous here by design:
+// no wall clock, no async wait. Real socket setup belongs to web/bridge.mjs.
+pub fn WebSocketConnect(s: WebSocketState, url: string) -> bool {
+    let reason = BridgeCapability(s.capability);
+    if reason.len() > 0 {
+        s.status = "unsupported";
+        s.last_error = reason;
+        s.errors += 1;
+        return false;
+    }
+    if s.status == "open" || s.status == "connecting" {
+        s.last_error = "ws: already open or connecting";
+        s.errors += 1;
+        return false;
+    }
+    s.status = "connecting";
+    s.url = url;
+    s.connects += 1;
+    s.status = "open";
+    s.attempts = 0;
+    s.last_error = "";
+    return true;
+}
+
+// Exact synonym requested by callers that spell the name WebsocketConnect.
+pub fn WebsocketConnect(s: WebSocketState, url: string) -> bool {
+    return WebSocketConnect(s, url);
+}
+
+pub fn WebSocketDisconnect(s: WebSocketState) -> bool {
+    if s.status == "idle" || s.status == "closed" || s.status == "unsupported" {
+        s.last_error = "ws: disconnect requires an active connection (current '" + s.status + "')";
+        s.errors += 1;
+        return false;
+    }
+    s.status = "closing";
+    s.status = "closed";
+    s.disconnects += 1;
+    s.last_error = "";
+    return true;
+}
+
+// Explicit reconnect step. No automatic timer/backoff: the caller decides
+// when to call; `attempts` counts explicit tries for deterministic reporting.
+pub fn WebSocketReconnect(s: WebSocketState) -> bool {
+    if s.status == "open" || s.status == "connecting" {
+        s.last_error = "ws: reconnect requires a closed or error state";
+        s.errors += 1;
+        return false;
+    }
+    let reason = BridgeCapability(s.capability);
+    if reason.len() > 0 {
+        s.status = "unsupported";
+        s.last_error = reason;
+        s.errors += 1;
+        return false;
+    }
+    s.attempts += 1;
+    s.connects += 1;
+    s.reconnects += 1;
+    s.status = "connecting";
+    s.status = "open";
+    s.last_error = "";
+    return true;
+}
+
+// Encode + queue one outbound frame. Refuses when not open: no silent drop.
+pub fn WebSocketSend(s: WebSocketState, t: string, p: string) -> bool {
+    if s.status != "open" {
+        s.last_error = "ws: send requires status 'open' (current '" + s.status + "')";
+        s.errors += 1;
+        return false;
+    }
+    s.outbound.push(BridgeEncode(s.next_seq, t, p));
+    s.next_seq += 1;
+    s.sent += 1;
+    return true;
+}
+
+// Wire ingress: accept a raw frame from the host, validate, then buffer it.
+// Decoding is a documented boundary; malformed input is rejected, not queued.
+pub fn WebSocketQueue(s: WebSocketState, line: string) -> bool {
+    let f = BridgeDecode(line);
+    if !f.ok {
+        s.last_error = "ws: queue rejected frame: " + f.error;
+        s.errors += 1;
+        return false;
+    }
+    s.inbound.push(line);
+    s.received += 1;
+    return true;
+}
+
+// Drain ALL buffered inbound frames, FIFO, as decoded frames + raw NDJSON.
+pub fn WebSocketPoll(s: WebSocketState) -> BridgePoll {
+    let frames: List<BridgeFrame> = list.new();
+    let texts: List<string> = list.new();
+    var i: int64 = 0;
+    while i < s.inbound.len() {
+        let line = s.inbound.get(i as int32);
+        frames.push(BridgeDecode(line));
+        texts.push(line);
+        i += 1;
+    }
+    s.inbound.clear();
+    let n = frames.len();
+    return new BridgePoll { frames: frames, text: texts.join("\n"), count: n };
+}
+
+// Drain outbound frames for the host to write to the real socket.
+pub fn WebSocketDrain(s: WebSocketState) -> string {
+    let out = s.outbound.join("\n");
+    s.outbound.clear();
+    return out;
+}

@@ -1,0 +1,189 @@
+// BlackEngine - LocalStorage facade (pure Wang, deterministic).
+//
+// This is a Wang-side key/value abstraction, NOT the browser's localStorage.
+// No `fs`, `os`, `net`, `ws`, `time` or `random` import: the whole module is a
+// pure (state, input) -> state transition, identical on interpreter and native
+// AOT. State is passed explicitly; there is no global singleton.
+//
+// Missing keys are an explicit result (`StorageGet.found == false`), never a
+// silent empty string. Callers MUST check `.found`.
+//
+// Text persistence is caller-driven: LocalStorageToText -> caller writes it
+// (native `fs.write_string`, or web/bridge.mjs localStorage.setItem);
+// LocalStorageFromText rebuilds a store. Malformed JSON inside braces is a
+// documented limit (Wang has no try/catch; json.parse errors are fatal), so
+// only feed back text produced by LocalStorageToText.
+//
+// Public API is PascalCase. Internal helpers stay snake_case; builtin names
+// (`json.*`, `list.*`) are exact lowercase keys and are not renamed.
+
+@version("1")
+
+pub class LocalStore {
+    keys: List<string>;
+    values: List<string>;
+    reads: int64;
+    writes: int64;
+    removes: int64;
+    hits: int64;
+    misses: int64;
+}
+
+pub class StorageGet {
+    found: bool;
+    key: string;
+    value: string;
+}
+
+fn index_of(s: LocalStore, key: string) -> int64 {
+    var i: int64 = 0;
+    while i < s.keys.len() {
+        if s.keys.get(i as int32) == key {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn value_of(s: LocalStore, key: string) -> string {
+    let i = index_of(s, key);
+    if i < 0 {
+        return "";
+    }
+    return s.values.get(i as int32);
+}
+
+fn put_raw(s: LocalStore, key: string, value: string) {
+    let i = index_of(s, key);
+    if i >= 0 {
+        s.values.set(i as int32, value);
+        return;
+    }
+    s.keys.push(key);
+    s.values.push(value);
+}
+
+fn selection_sort(a: List<string>) {
+    let n = a.len();
+    var i: int64 = 0;
+    while i < n - 1 {
+        var best: int64 = i;
+        var j: int64 = i + 1;
+        while j < n {
+            if a.get(j as int32) < a.get(best as int32) {
+                best = j;
+            }
+            j += 1;
+        }
+        if best != i {
+            let tmp = a.get(i as int32);
+            a.set(i as int32, a.get(best as int32));
+            a.set(best as int32, tmp);
+        }
+        i += 1;
+    }
+}
+
+pub fn LocalStorageNew() -> LocalStore {
+    return new LocalStore {
+        keys: list.new(),
+        values: list.new(),
+        reads: 0,
+        writes: 0,
+        removes: 0,
+        hits: 0,
+        misses: 0,
+    };
+}
+
+pub fn LocalStorageSet(s: LocalStore, key: string, value: string) -> bool {
+    put_raw(s, key, value);
+    s.writes += 1;
+    return true;
+}
+
+pub fn LocalStorageGet(s: LocalStore, key: string) -> StorageGet {
+    s.reads += 1;
+    let i = index_of(s, key);
+    if i < 0 {
+        s.misses += 1;
+        return new StorageGet { found: false, key: key, value: "" };
+    }
+    s.hits += 1;
+    return new StorageGet { found: true, key: key, value: s.values.get(i as int32) };
+}
+
+pub fn LocalStorageRemove(s: LocalStore, key: string) -> bool {
+    let i = index_of(s, key);
+    if i < 0 {
+        return false;
+    }
+    s.keys.remove(i as int32);
+    s.values.remove(i as int32);
+    s.removes += 1;
+    return true;
+}
+
+// Sorted copy. Insertion order inside the store is untouched.
+pub fn LocalStorageKeys(s: LocalStore) -> List<string> {
+    let out: List<string> = list.new();
+    var i: int64 = 0;
+    while i < s.keys.len() {
+        out.push(s.keys.get(i as int32));
+        i += 1;
+    }
+    selection_sort(out);
+    return out;
+}
+
+pub fn LocalStorageClear(s: LocalStore) {
+    s.keys.clear();
+    s.values.clear();
+}
+
+pub fn LocalStorageSize(s: LocalStore) -> int64 {
+    return s.keys.len();
+}
+
+// Deterministic NDJSON: one {"k":<key>,"v":<value>} line per entry,
+// sorted by key. Newlines/quotes inside values are escaped by json.stringify,
+// so splitting the result on "\n" is unambiguous.
+pub fn LocalStorageToText(s: LocalStore) -> string {
+    let ks = LocalStorageKeys(s);
+    var out = "";
+    var i: int64 = 0;
+    while i < ks.len() {
+        let k = ks.get(i as int32);
+        let o = json.object();
+        json.put(o, "k", json.from_string(k));
+        json.put(o, "v", json.from_string(value_of(s, k)));
+        if out.len() > 0 {
+            out = out + "\n";
+        }
+        out = out + json.stringify(o);
+        i += 1;
+    }
+    return out;
+}
+
+// Expects output of LocalStorageToText. Blank/non-object lines are skipped;
+// deeply malformed JSON inside braces is a documented fatal limit.
+pub fn LocalStorageFromText(text: string) -> LocalStore {
+    let s = LocalStorageNew();
+    let lines: [string] = text.split("\n");
+    var i: int64 = 0;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        if line.len() > 0 && line.starts_with("\{") {
+            let o = json.parse(line);
+            if json.has(o, "k") && json.has(o, "v") {
+                let k = json.as_string(json.get(o, "k"));
+                let v = json.as_string(json.get(o, "v"));
+                put_raw(s, k, v);
+            }
+        }
+        i += 1;
+    }
+    return s;
+}

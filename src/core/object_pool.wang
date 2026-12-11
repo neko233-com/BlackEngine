@@ -1,0 +1,308 @@
+// BlackEngine — generic object pool: explicit free-slot stack + active flags.
+//
+// Wang has no generics. The core ObjectPool is a data-agnostic slot manager:
+// slot ids are int64 indices and the payload lives in caller-owned parallel
+// Lists (see IntPool / ImagePool below). Nothing is allocated after new():
+// acquire / release / peek / compact only SET preallocated entries.
+//
+// Ordering: strict LIFO free stack. acquire pops the top, release pushes back
+// on top, so a released id is the next one handed out. compact() rebuilds the
+// stack from the active flags in descending id order, restoring the canonical
+// state (peek == lowest free id) without allocating.
+//
+// Rejection: out-of-range ids and double release return false / -1 and record
+// a code + message on the pool. No wall clock, no randomness, no globals:
+// two pools fed the same operation sequence end bit-identical.
+
+import "../core/image.wang" as image;
+
+@version("1")
+
+let PoolOk: int64 = 0;
+let PoolErrFull: int64 = 1;
+let PoolErrRange: int64 = 2;
+let PoolErrDouble: int64 = 3;
+
+// Error-code getters (module constants are not reachable through an import
+// alias in native AOT, so callers use these instead of the let bindings).
+pub fn PoolOkCode() -> int64 { return PoolOk; }
+pub fn PoolErrFullCode() -> int64 { return PoolErrFull; }
+pub fn PoolErrRangeCode() -> int64 { return PoolErrRange; }
+pub fn PoolErrDoubleCode() -> int64 { return PoolErrDouble; }
+
+pub class ObjectPool {
+    capacity: int64;
+    free: List<int64>;      // LIFO stack of free slot ids, length == capacity
+    active: List<int64>;    // 1 = handed out, 0 = free
+    used: List<int64>;      // 1 = ever acquired (drives reuse_count)
+    free_top: int64;        // number of valid entries in free
+    used_count: int64;      // active slots
+    acquisitions: int64;
+    releases: int64;
+    reuse_count: int64;     // acquires that reused a previously released slot
+    last_code: int64;
+    last_error: string;
+}
+
+fn pool_set_error(p: ObjectPool, code: int64, msg: string) {
+    p.last_code = code;
+    p.last_error = msg;
+}
+
+pub fn ObjectPoolNew(capacity: int64) -> ObjectPool {
+    var cap = capacity;
+    if cap < 1 {
+        cap = 1;
+    }
+    var free: List<int64> = list.new();
+    var active: List<int64> = list.new();
+    var used: List<int64> = list.new();
+    var i: int64 = cap - 1;
+    while i >= 0 {
+        free.push(i);       // free[cap-1] == 0 => first acquire returns id 0
+        active.push(0);
+        used.push(0);
+        i -= 1;
+    }
+    return new ObjectPool {
+        capacity: cap,
+        free: free,
+        active: active,
+        used: used,
+        free_top: cap,
+        used_count: 0,
+        acquisitions: 0,
+        releases: 0,
+        reuse_count: 0,
+        last_code: PoolOk,
+        last_error: "",
+    };
+}
+
+// Pop a free slot (LIFO). Returns -1 and sets last_error on an empty pool.
+pub fn ObjectAcquire(p: ObjectPool) -> int64 {
+    if p.free_top <= 0 {
+        pool_set_error(p, PoolErrFull, "object pool: no free slots");
+        return -1;
+    }
+    p.free_top -= 1;
+    let id = p.free.get(p.free_top as int32);
+    p.active.set(id as int32, 1);
+    p.used_count += 1;
+    p.acquisitions += 1;
+    if p.used.get(id as int32) == 1 {
+        p.reuse_count += 1;
+    } else {
+        p.used.set(id as int32, 1);
+    }
+    pool_set_error(p, PoolOk, "");
+    return id;
+}
+
+// Push a slot back (LIFO). Explicitly rejects out-of-range and double release.
+pub fn ObjectRelease(p: ObjectPool, id: int64) -> bool {
+    if id < 0 || id >= p.capacity {
+        pool_set_error(p, PoolErrRange, "object pool: release id out of range");
+        return false;
+    }
+    if p.active.get(id as int32) == 0 {
+        pool_set_error(p, PoolErrDouble, "object pool: double release or slot not active");
+        return false;
+    }
+    p.active.set(id as int32, 0);
+    p.free.set(p.free_top as int32, id);
+    p.free_top += 1;
+    p.used_count -= 1;
+    p.releases += 1;
+    pool_set_error(p, PoolOk, "");
+    return true;
+}
+
+// Next id acquire() would return, without consuming it. -1 when full.
+pub fn ObjectPeek(p: ObjectPool) -> int64 {
+    if p.free_top <= 0 {
+        return -1;
+    }
+    return p.free.get((p.free_top - 1) as int32);
+}
+
+pub fn ObjectIsActive(p: ObjectPool, id: int64) -> bool {
+    if id < 0 || id >= p.capacity {
+        return false;
+    }
+    return p.active.get(id as int32) == 1;
+}
+
+// Canonicalise the free stack from active flags: descending id order, so the
+// next acquire again takes the lowest free id. Returns the free count.
+pub fn ObjectCompact(p: ObjectPool) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = p.capacity - 1;
+    while i >= 0 {
+        if p.active.get(i as int32) == 0 {
+            p.free.set(n as int32, i);
+            n += 1;
+        }
+        i -= 1;
+    }
+    p.free_top = n;
+    pool_set_error(p, PoolOk, "");
+    return n;
+}
+
+// Structural check: active count matches used_count and the free stack holds
+// distinct, inactive, in-range ids. O(capacity^2); tests only, never per frame.
+pub fn ObjectIntegrity(p: ObjectPool) -> bool {
+    if p.free_top < 0 || p.free_top > p.capacity {
+        return false;
+    }
+    if p.used_count < 0 || p.used_count > p.capacity {
+        return false;
+    }
+    var active_n: int64 = 0;
+    var i: int64 = 0;
+    while i < p.capacity {
+        if p.active.get(i as int32) != 0 {
+            active_n += 1;
+        }
+        i += 1;
+    }
+    if active_n != p.used_count {
+        return false;
+    }
+    var f: int64 = 0;
+    while f < p.free_top {
+        let id = p.free.get(f as int32);
+        if id < 0 || id >= p.capacity {
+            return false;
+        }
+        if p.active.get(id as int32) != 0 {
+            return false;
+        }
+        var g: int64 = f + 1;
+        while g < p.free_top {
+            if p.free.get(g as int32) == id {
+                return false;
+            }
+            g += 1;
+        }
+        f += 1;
+    }
+    return true;
+}
+
+pub fn ObjectCapacity(p: ObjectPool) -> int64 {
+    return p.capacity;
+}
+
+pub fn ObjectFreeCount(p: ObjectPool) -> int64 {
+    return p.free_top;
+}
+
+pub fn ObjectUsed(p: ObjectPool) -> int64 {
+    return p.used_count;
+}
+
+pub fn ObjectAcquisitions(p: ObjectPool) -> int64 {
+    return p.acquisitions;
+}
+
+pub fn ObjectReleases(p: ObjectPool) -> int64 {
+    return p.releases;
+}
+
+pub fn ObjectReuseCount(p: ObjectPool) -> int64 {
+    return p.reuse_count;
+}
+
+pub fn ObjectLastCode(p: ObjectPool) -> int64 {
+    return p.last_code;
+}
+
+pub fn ObjectLastError(p: ObjectPool) -> string {
+    return p.last_error;
+}
+
+// ---------------------------------------------------------------------------
+// Concrete payload wrappers (SoA: one parallel List per payload type)
+// ---------------------------------------------------------------------------
+
+pub class IntPool {
+    slots: ObjectPool;
+    data: List<int64>;
+}
+
+pub fn IntPoolNew(capacity: int64) -> IntPool {
+    let slots = ObjectPoolNew(capacity);
+    var data: List<int64> = list.new();
+    var i: int64 = 0;
+    while i < slots.capacity {
+        data.push(0);
+        i += 1;
+    }
+    return new IntPool { slots: slots, data: data };
+}
+
+pub fn IntPoolAcquire(p: IntPool) -> int64 {
+    let id = ObjectAcquire(p.slots);
+    if id >= 0 {
+        p.data.set(id as int32, 0);
+    }
+    return id;
+}
+
+pub fn IntPoolSet(p: IntPool, id: int64, v: int64) -> bool {
+    if !ObjectIsActive(p.slots, id) {
+        pool_set_error(p.slots, PoolErrRange, "int pool: slot not active");
+        return false;
+    }
+    p.data.set(id as int32, v);
+    return true;
+}
+
+pub fn IntPoolGet(p: IntPool, id: int64) -> int64 {
+    if id < 0 || id >= p.slots.capacity {
+        return 0;
+    }
+    return p.data.get(id as int32);
+}
+
+pub fn IntPoolRelease(p: IntPool, id: int64) -> bool {
+    return ObjectRelease(p.slots, id);
+}
+
+pub class ImagePool {
+    slots: ObjectPool;
+    data: List<image.Image>;
+    blank: image.Image; // returned for invalid ids instead of indexing OOB
+}
+
+pub fn ImagePoolNew(capacity: int64, w: int64, h: int64) -> ImagePool {
+    let slots = ObjectPoolNew(capacity);
+    var data: List<image.Image> = list.new();
+    var i: int64 = 0;
+    while i < slots.capacity {
+        data.push(image.image_new(w, h));
+        i += 1;
+    }
+    return new ImagePool {
+        slots: slots,
+        data: data,
+        blank: image.image_new(1, 1),
+    };
+}
+
+pub fn ImagePoolAcquire(p: ImagePool) -> int64 {
+    return ObjectAcquire(p.slots);
+}
+
+pub fn ImagePoolAt(p: ImagePool, id: int64) -> image.Image {
+    if !ObjectIsActive(p.slots, id) {
+        return p.blank;
+    }
+    return p.data.get(id as int32);
+}
+
+pub fn ImagePoolRelease(p: ImagePool, id: int64) -> bool {
+    return ObjectRelease(p.slots, id);
+}

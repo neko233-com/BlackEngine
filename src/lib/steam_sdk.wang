@@ -1,0 +1,620 @@
+// BlackEngine - optional Steam-style SDK facade.
+//
+// HONEST BOUNDARY: this is a deterministic OFFLINE API MODEL / placeholder
+// library. It does NOT link, load, or call Steamworks. No DLL, no FFI, no
+// network, no cloud, no wall clock, no random source, no global mutable state.
+// Every mutating call takes `state` explicitly; every remote/cloud call returns
+// an explicit `blocked_error` result instead of faking success.
+//
+// See docs/steam-sdk.md for the real-integration path (currently [blocked]:
+// Steamworks SDK + steam_api64.dll absent and unverified on this machine).
+//
+// Style: AOT-safe subset. Top-level `let` only (no `var` globals), no bitwise
+// ops, no `(expr) as T` casts, List/Map index uses int32.
+// Public API is PascalCase; internal helpers stay snake_case.
+
+@version("1")
+
+// ---------------------------------------------------------------------------
+// Public data types
+// ---------------------------------------------------------------------------
+
+pub class SteamCapability {
+    dll_found: bool;
+    sdk_path: string;
+    ffi_ready: bool;
+    status: string;
+}
+
+pub class SteamResult {
+    ok: bool;
+    code: string;
+    message: string;
+}
+
+pub class Achievement {
+    id: string;
+    name: string;
+    unlocked: bool;
+}
+
+pub class LeaderEntry {
+    name: string;
+    score: int64;
+    rank: int64;
+}
+
+pub class FloatStat {
+    key: string;
+    value: float64;
+}
+
+pub class SteamState {
+    app_id: int64;
+    user_handle: int64;
+    initialized: bool;
+    overlay_visible: bool;
+    achievements: List<Achievement>;
+    int_stats: Map<string, int64>;
+    float_stats: List<FloatStat>;
+    rich_presence: Map<string, string>;
+    leaderboard: List<LeaderEntry>;
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers (snake_case)
+// ---------------------------------------------------------------------------
+
+fn make_result(ok: bool, code: string, message: string) -> SteamResult {
+    return new SteamResult { ok: ok, code: code, message: message };
+}
+
+fn ok_result(message: string) -> SteamResult {
+    return make_result(true, "ok", message);
+}
+
+fn blocked(name: string) -> SteamResult {
+    return make_result(false, "blocked_error", name + ": offline model, Steamworks SDK/DLL unavailable");
+}
+
+fn bool_digit(v: bool) -> string {
+    if v { return "1"; }
+    return "0";
+}
+
+fn fmt_u64(v: int64) -> string {
+    if v == 0 { return "0"; }
+    let digits = "0123456789";
+    var n = v;
+    var s = "";
+    while n > 0 {
+        let d = n % 10;
+        s = digits.substr(d as int32, 1 as int32) + s;
+        n = n / 10;
+    }
+    return s;
+}
+
+fn fmt_float(v: float64) -> string {
+    let neg = v < 0.0;
+    let a = math.abs(v);
+    let scaled_f = math.floor(a * 1000000.0 + 0.5);
+    let scaled = scaled_f as int64;
+    let whole = scaled / 1000000;
+    var frac = fmt_u64(scaled % 1000000);
+    while frac.len() < 6 {
+        frac = "0" + frac;
+    }
+    var s = SteamFmtI64(whole) + "." + frac;
+    if neg {
+        s = "-" + s;
+    }
+    return s;
+}
+
+fn parse_float(s: string) -> float64 {
+    var i: int64 = 0;
+    var neg = false;
+    if s.len() > 0 && s.substr(0 as int32, 1 as int32) == "-" {
+        neg = true;
+        i = 1;
+    }
+    var whole: int64 = 0;
+    var frac: int64 = 0;
+    var scale: int64 = 1;
+    var seen_dot = false;
+    while i < s.len() {
+        let ch = s.substr(i as int32, 1 as int32);
+        if ch == "." {
+            seen_dot = true;
+        } else {
+            let d = parse_i64(ch);
+            if seen_dot {
+                frac = frac * 10 + d;
+                scale = scale * 10;
+            } else {
+                whole = whole * 10 + d;
+            }
+        }
+        i += 1;
+    }
+    let v = (whole as float64) + (frac as float64) / (scale as float64);
+    if neg { return -v; }
+    return v;
+}
+
+fn sort_string_list(xs: List<string>) {
+    let n = xs.len();
+    var i: int64 = 1;
+    while i < n {
+        let v = xs.get(i as int32);
+        var j = i - 1;
+        var moving = true;
+        while j >= 0 && moving {
+            let prev = xs.get(j as int32);
+            if prev > v {
+                xs.set((j + 1) as int32, prev);
+                j -= 1;
+            } else {
+                moving = false;
+            }
+        }
+        xs.set((j + 1) as int32, v);
+        i += 1;
+    }
+}
+
+fn sorted_i64_keys(m: Map<string, int64>, out: List<string>) {
+    out.clear();
+    let ks = m.keys();
+    var i: int64 = 0;
+    while i < ks.len() {
+        out.push(ks[i as int32]);
+        i += 1;
+    }
+    sort_string_list(out);
+}
+
+fn sorted_str_keys(m: Map<string, string>, out: List<string>) {
+    out.clear();
+    let ks = m.keys();
+    var i: int64 = 0;
+    while i < ks.len() {
+        out.push(ks[i as int32]);
+        i += 1;
+    }
+    sort_string_list(out);
+}
+
+// ---------------------------------------------------------------------------
+// 1. Capability probe + lifecycle (explicit state)
+// ---------------------------------------------------------------------------
+
+// Constant offline result. No filesystem probe, no lib.open, no FFI.
+// Fields are exactly the documented blocked capability shape.
+pub fn SteamCapabilityProbe() -> SteamCapability {
+    return new SteamCapability {
+        dll_found: false,
+        sdk_path: "",
+        ffi_ready: false,
+        status: "blocked"
+    };
+}
+
+pub fn SteamCapabilityText(c: SteamCapability) -> string {
+    return "dll_found=" + bool_digit(c.dll_found) + " sdk_path=\"" + c.sdk_path
+        + "\" ffi_ready=" + bool_digit(c.ffi_ready) + " status=" + c.status;
+}
+
+pub fn SteamInit(app_id: int64, user_handle: int64) -> SteamState {
+    return new SteamState {
+        app_id: app_id,
+        user_handle: user_handle,
+        initialized: true,
+        overlay_visible: false,
+        achievements: list.new(),
+        int_stats: map.new(),
+        float_stats: list.new(),
+        rich_presence: map.new(),
+        leaderboard: list.new()
+    };
+}
+
+pub fn SteamShutdown(state: SteamState) -> SteamResult {
+    state.initialized = false;
+    return ok_result("offline shutdown");
+}
+
+pub fn SteamIsInitialized(state: SteamState) -> bool { return state.initialized; }
+pub fn SteamGetAppId(state: SteamState) -> int64 { return state.app_id; }
+pub fn SteamGetUserHandle(state: SteamState) -> int64 { return state.user_handle; }
+
+pub fn SteamSetAppId(state: SteamState, app_id: int64) -> SteamResult {
+    state.app_id = app_id;
+    return ok_result("app id set");
+}
+
+pub fn SteamSetUserHandle(state: SteamState, user_handle: int64) -> SteamResult {
+    state.user_handle = user_handle;
+    return ok_result("user handle set");
+}
+
+// Stable integer text; avoids backend differences in to_string.
+pub fn SteamFmtI64(v: int64) -> string {
+    if v < 0 {
+        return "-" + fmt_u64(math.iabs(v));
+    }
+    return fmt_u64(v);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Achievements (duplicate ids rejected, no silent overwrite)
+// ---------------------------------------------------------------------------
+
+fn find_achievement(state: SteamState, id: string) -> int64 {
+    var i: int64 = 0;
+    while i < state.achievements.len() {
+        var a = state.achievements.get(i as int32);
+        if a.id == id { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn AchievementDefine(state: SteamState, id: string, name: string) -> SteamResult {
+    if id.len() == 0 {
+        return make_result(false, "invalid", "empty achievement id");
+    }
+    if find_achievement(state, id) >= 0 {
+        return make_result(false, "duplicate", "achievement already defined: " + id);
+    }
+    state.achievements.push(new Achievement { id: id, name: name, unlocked: false });
+    return ok_result("achievement defined: " + id);
+}
+
+pub fn AchievementUnlock(state: SteamState, id: string) -> SteamResult {
+    let idx = find_achievement(state, id);
+    if idx < 0 {
+        return make_result(false, "not_found", "achievement not defined: " + id);
+    }
+    var a = state.achievements.get(idx as int32);
+    if a.unlocked {
+        return make_result(true, "already_unlocked", "achievement already unlocked: " + id);
+    }
+    a.unlocked = true;
+    return ok_result("achievement unlocked: " + id);
+}
+
+pub fn AchievementIsUnlocked(state: SteamState, id: string) -> bool {
+    let idx = find_achievement(state, id);
+    if idx < 0 { return false; }
+    var a = state.achievements.get(idx as int32);
+    return a.unlocked;
+}
+
+pub fn AchievementCount(state: SteamState) -> int64 { return state.achievements.len(); }
+
+pub fn AchievementUnlockedCount(state: SteamState) -> int64 {
+    var count: int64 = 0;
+    var i: int64 = 0;
+    while i < state.achievements.len() {
+        var a = state.achievements.get(i as int32);
+        if a.unlocked { count += 1; }
+        i += 1;
+    }
+    return count;
+}
+
+pub fn AchievementAt(state: SteamState, index: int64) -> Achievement {
+    return state.achievements.get(index as int32);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Stats (int / float key-value, explicit state)
+// ---------------------------------------------------------------------------
+
+pub fn StatsSetInt(state: SteamState, key: string, value: int64) -> SteamResult {
+    if key.len() == 0 { return make_result(false, "invalid", "empty stat key"); }
+    state.int_stats.set(key, value);
+    return ok_result("int stat set: " + key);
+}
+
+pub fn StatsGetInt(state: SteamState, key: string) -> int64 {
+    return state.int_stats.get_or(key, 0);
+}
+
+pub fn StatsHasInt(state: SteamState, key: string) -> bool { return state.int_stats.has(key); }
+
+pub fn StatsAddInt(state: SteamState, key: string, delta: int64) -> SteamResult {
+    if !state.int_stats.has(key) {
+        return make_result(false, "not_found", "int stat not set: " + key);
+    }
+    state.int_stats.set(key, state.int_stats.get_or(key, 0) + delta);
+    return ok_result("int stat changed: " + key);
+}
+
+fn find_float_stat(state: SteamState, key: string) -> int64 {
+    var i: int64 = 0;
+    while i < state.float_stats.len() {
+        var f = state.float_stats.get(i as int32);
+        if f.key == key { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn StatsSetFloat(state: SteamState, key: string, value: float64) -> SteamResult {
+    if key.len() == 0 { return make_result(false, "invalid", "empty stat key"); }
+    let idx = find_float_stat(state, key);
+    if idx >= 0 {
+        var f = state.float_stats.get(idx as int32);
+        f.value = value;
+    } else {
+        state.float_stats.push(new FloatStat { key: key, value: value });
+    }
+    return ok_result("float stat set: " + key);
+}
+
+pub fn StatsGetFloat(state: SteamState, key: string) -> float64 {
+    let idx = find_float_stat(state, key);
+    if idx >= 0 {
+        var f = state.float_stats.get(idx as int32);
+        return f.value;
+    }
+    return 0.0;
+}
+
+pub fn StatsHasFloat(state: SteamState, key: string) -> bool { return find_float_stat(state, key) >= 0; }
+
+pub fn StatsCountInt(state: SteamState) -> int64 { return state.int_stats.len(); }
+pub fn StatsCountFloat(state: SteamState) -> int64 { return state.float_stats.len(); }
+
+// ---------------------------------------------------------------------------
+// 4. Rich presence (local mirrored key/value only)
+// ---------------------------------------------------------------------------
+
+pub fn RichPresenceSet(state: SteamState, key: string, value: string) -> SteamResult {
+    if key.len() == 0 { return make_result(false, "invalid", "empty presence key"); }
+    state.rich_presence.set(key, value);
+    return ok_result("presence set: " + key);
+}
+
+pub fn RichPresenceClear(state: SteamState, key: string) -> SteamResult {
+    if !state.rich_presence.has(key) {
+        return make_result(false, "not_found", "presence key not set: " + key);
+    }
+    state.rich_presence.remove(key);
+    return ok_result("presence cleared: " + key);
+}
+
+pub fn RichPresenceGet(state: SteamState, key: string) -> string {
+    return state.rich_presence.get_or(key, "");
+}
+
+pub fn RichPresenceHas(state: SteamState, key: string) -> bool { return state.rich_presence.has(key); }
+pub fn RichPresenceCount(state: SteamState) -> int64 { return state.rich_presence.len(); }
+
+// ---------------------------------------------------------------------------
+// 5. Leaderboard (stable score-desc ordering + competition ranks)
+// ---------------------------------------------------------------------------
+
+pub fn LeaderboardSubmit(state: SteamState, name: string, score: int64) -> SteamResult {
+    if name.len() == 0 { return make_result(false, "invalid", "empty leaderboard name"); }
+    state.leaderboard.push(new LeaderEntry { name: name, score: score, rank: 0 });
+    return ok_result("leaderboard entry submitted: " + name);
+}
+
+pub fn LeaderboardCount(state: SteamState) -> int64 { return state.leaderboard.len(); }
+
+// Stable insertion sort: equal scores keep submission order. Ranks are
+// competition ranks: 100,100,50 -> 1,1,3.
+pub fn LeaderboardRefreshRanks(state: SteamState) -> SteamResult {
+    let n = state.leaderboard.len();
+    var i: int64 = 1;
+    while i < n {
+        let v = state.leaderboard.get(i as int32);
+        var j = i - 1;
+        var moving = true;
+        while j >= 0 && moving {
+            let prev = state.leaderboard.get(j as int32);
+            if prev.score < v.score {
+                state.leaderboard.set((j + 1) as int32, prev);
+                j -= 1;
+            } else {
+                moving = false;
+            }
+        }
+        state.leaderboard.set((j + 1) as int32, v);
+        i += 1;
+    }
+    var rank: int64 = 1;
+    var pos: int64 = 0;
+    while pos < n {
+        var head = state.leaderboard.get(pos as int32);
+        var group: int64 = 1;
+        var next = pos + 1;
+        while next < n {
+            var nx = state.leaderboard.get(next as int32);
+            if nx.score != head.score { break; }
+            nx.rank = rank;
+            group += 1;
+            next += 1;
+        }
+        head.rank = rank;
+        rank = rank + group;
+        pos = next;
+    }
+    return ok_result("leaderboard ranks refreshed");
+}
+
+pub fn LeaderboardAt(state: SteamState, index: int64) -> LeaderEntry {
+    return state.leaderboard.get(index as int32);
+}
+
+pub fn LeaderboardRankOf(state: SteamState, name: string) -> int64 {
+    var i: int64 = 0;
+    while i < state.leaderboard.len() {
+        var e = state.leaderboard.get(i as int32);
+        if e.name == name { return e.rank; }
+        i += 1;
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Overlay (local flag) + explicit blocked network/cloud operations
+// ---------------------------------------------------------------------------
+
+pub fn OverlaySet(state: SteamState, visible: bool) -> SteamResult {
+    state.overlay_visible = visible;
+    return ok_result("overlay state set");
+}
+
+pub fn OverlayIsVisible(state: SteamState) -> bool { return state.overlay_visible; }
+
+// Remote operations: never pretend success in offline mode.
+pub fn OverlayOpenUrl(state: SteamState, url: string) -> SteamResult {
+    return blocked("ActivateGameOverlayToWebPage(" + url + ")");
+}
+
+pub fn SteamRequestUserStats(state: SteamState) -> SteamResult { return blocked("RequestCurrentStats"); }
+pub fn SteamStoreUserStats(state: SteamState) -> SteamResult { return blocked("StoreStats"); }
+pub fn SteamRequestLeaderboardEntries(state: SteamState) -> SteamResult { return blocked("DownloadLeaderboardEntries"); }
+pub fn SteamFindLeaderboard(state: SteamState, name: string) -> SteamResult {
+    return blocked("FindLeaderboard(" + name + ")");
+}
+pub fn SteamUploadLeaderboardScore(state: SteamState, name: string) -> SteamResult {
+    return blocked("UploadLeaderboardScore(" + name + ")");
+}
+pub fn SteamCloudCall(state: SteamState, name: string) -> SteamResult { return blocked(name); }
+
+// ---------------------------------------------------------------------------
+// 7. Deterministic serialization (line format, sorted map keys)
+// ---------------------------------------------------------------------------
+// Keys/ids/names/values must not contain '|' or newline in the offline model.
+
+pub fn SteamSerialize(state: SteamState) -> string {
+    var lines: List<string> = list.new();
+    lines.push("STEAM1");
+    lines.push("APP|" + SteamFmtI64(state.app_id));
+    lines.push("USER|" + SteamFmtI64(state.user_handle));
+    lines.push("INIT|" + bool_digit(state.initialized));
+    lines.push("OVERLAY|" + bool_digit(state.overlay_visible));
+
+    lines.push("ACH|" + SteamFmtI64(state.achievements.len()));
+    var i: int64 = 0;
+    while i < state.achievements.len() {
+        var a = state.achievements.get(i as int32);
+        lines.push("A|" + a.id + "|" + a.name + "|" + bool_digit(a.unlocked));
+        i += 1;
+    }
+
+    var keys: List<string> = list.new();
+    sorted_i64_keys(state.int_stats, keys);
+    lines.push("ISTAT|" + SteamFmtI64(state.int_stats.len()));
+    i = 0;
+    while i < keys.len() {
+        let k = keys.get(i as int32);
+        lines.push("I|" + k + "|" + SteamFmtI64(state.int_stats.get_or(k, 0)));
+        i += 1;
+    }
+
+    var fkeys: List<string> = list.new();
+    i = 0;
+    while i < state.float_stats.len() {
+        var fs = state.float_stats.get(i as int32);
+        fkeys.push(fs.key);
+        i += 1;
+    }
+    sort_string_list(fkeys);
+    lines.push("FSTAT|" + SteamFmtI64(state.float_stats.len()));
+    i = 0;
+    while i < fkeys.len() {
+        let k = fkeys.get(i as int32);
+        var fs = state.float_stats.get(find_float_stat(state, k) as int32);
+        lines.push("F|" + k + "|" + fmt_float(fs.value));
+        i += 1;
+    }
+
+    sorted_str_keys(state.rich_presence, keys);
+    lines.push("PRES|" + SteamFmtI64(state.rich_presence.len()));
+    i = 0;
+    while i < keys.len() {
+        let k = keys.get(i as int32);
+        lines.push("P|" + k + "|" + state.rich_presence.get_or(k, ""));
+        i += 1;
+    }
+
+    lines.push("LB|" + SteamFmtI64(state.leaderboard.len()));
+    i = 0;
+    while i < state.leaderboard.len() {
+        var e = state.leaderboard.get(i as int32);
+        lines.push("L|" + e.name + "|" + SteamFmtI64(e.score) + "|" + SteamFmtI64(e.rank));
+        i += 1;
+    }
+    lines.push("END");
+    return lines.join("\n");
+}
+
+pub fn SteamDeserialize(text: string) -> SteamState {
+    let state = SteamInit(0, 0);
+    state.initialized = false;
+    let lines = text.split("\n");
+    var i: int64 = 0;
+    while i < lines.len() {
+        let line = lines[i as int32].trim();
+        if line.len() > 0 {
+            let p = line.split("|");
+            let tag = p[0 as int32];
+            if tag == "APP" && p.len() >= 2 {
+                state.app_id = parse_i64(p[1 as int32]);
+            } else if tag == "USER" && p.len() >= 2 {
+                state.user_handle = parse_i64(p[1 as int32]);
+            } else if tag == "INIT" && p.len() >= 2 {
+                state.initialized = parse_i64(p[1 as int32]) != 0;
+            } else if tag == "OVERLAY" && p.len() >= 2 {
+                state.overlay_visible = parse_i64(p[1 as int32]) != 0;
+            } else if tag == "A" && p.len() >= 4 {
+                state.achievements.push(new Achievement {
+                    id: p[1 as int32],
+                    name: p[2 as int32],
+                    unlocked: parse_i64(p[3 as int32]) != 0
+                });
+            } else if tag == "I" && p.len() >= 3 {
+                state.int_stats.set(p[1 as int32], parse_i64(p[2 as int32]));
+            } else if tag == "F" && p.len() >= 3 {
+                state.float_stats.push(new FloatStat { key: p[1 as int32], value: parse_float(p[2 as int32]) });
+            } else if tag == "P" && p.len() >= 3 {
+                state.rich_presence.set(p[1 as int32], p[2 as int32]);
+            } else if tag == "L" && p.len() >= 4 {
+                state.leaderboard.push(new LeaderEntry {
+                    name: p[1 as int32],
+                    score: parse_i64(p[2 as int32]),
+                    rank: parse_i64(p[3 as int32])
+                });
+            }
+        }
+        i += 1;
+    }
+    return state;
+}
+
+// Pure deterministic scenario: no clock, no random, no global state.
+// Two calls must return byte-identical text under both backends.
+pub fn SteamScenario() -> string {
+    let state = SteamInit(480, 9001);
+    AchievementDefine(state, "first", "First Blood");
+    AchievementDefine(state, "clear", "Stage Clear");
+    AchievementUnlock(state, "first");
+    StatsSetInt(state, "kills", 12);
+    StatsAddInt(state, "kills", 3);
+    StatsSetFloat(state, "rating", 9.25);
+    RichPresenceSet(state, "status", "playing");
+    RichPresenceSet(state, "mode", "demo");
+    LeaderboardSubmit(state, "bob", 100);
+    LeaderboardSubmit(state, "alice", 250);
+    LeaderboardSubmit(state, "carol", 100);
+    LeaderboardRefreshRanks(state);
+    OverlaySet(state, true);
+    return SteamSerialize(state);
+}

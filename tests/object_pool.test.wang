@@ -1,0 +1,157 @@
+// object_pool: LIFO reuse, explicit rejection, compaction, stats, no growth,
+// payload wrappers, and double-run determinism.
+
+import "../src/core/object_pool.wang" as objpool;
+
+@version("1")
+
+fn stats(p: objpool.ObjectPool) -> string {
+    return "cap=" + to_string(objpool.ObjectCapacity(p))
+        + " free=" + to_string(objpool.ObjectFreeCount(p))
+        + " used=" + to_string(objpool.ObjectUsed(p))
+        + " acq=" + to_string(objpool.ObjectAcquisitions(p))
+        + " rel=" + to_string(objpool.ObjectReleases(p))
+        + " reuse=" + to_string(objpool.ObjectReuseCount(p));
+}
+
+@test
+fn lifo_order_release_reuse_and_stats() {
+    let p = objpool.ObjectPoolNew(4);
+    assert_eq(objpool.ObjectCapacity(p), 4);
+    assert_eq(objpool.ObjectPeek(p), 0);
+    assert_eq(objpool.ObjectAcquire(p), 0);
+    assert_eq(objpool.ObjectAcquire(p), 1);
+    assert_eq(objpool.ObjectAcquire(p), 2);
+    assert_eq(objpool.ObjectAcquire(p), 3);
+    assert_eq(objpool.ObjectPeek(p), -1);
+    assert_eq(objpool.ObjectAcquire(p), -1);
+    assert_eq(objpool.ObjectLastCode(p), objpool.PoolErrFullCode());
+    assert_eq(objpool.ObjectLastError(p), "object pool: no free slots");
+
+    assert_eq(objpool.ObjectRelease(p, 1), true);
+    assert_eq(objpool.ObjectPeek(p), 1);
+    assert_eq(objpool.ObjectAcquire(p), 1); // LIFO: last released is next out
+    assert_eq(objpool.ObjectReuseCount(p), 1);
+    assert_eq(objpool.ObjectUsed(p), 4);
+    assert_eq(objpool.ObjectAcquisitions(p), 5);
+    assert_eq(objpool.ObjectReleases(p), 1);
+    assert_eq(objpool.ObjectIntegrity(p), true);
+    io.println("lifo: " + stats(p));
+}
+
+@test
+fn double_release_and_out_of_range_explicitly_rejected() {
+    let p = objpool.ObjectPoolNew(2);
+    assert_eq(objpool.ObjectRelease(p, -1), false);
+    assert_eq(objpool.ObjectLastError(p), "object pool: release id out of range");
+    assert_eq(objpool.ObjectRelease(p, 99), false);
+    assert_eq(objpool.ObjectLastCode(p), objpool.PoolErrRangeCode());
+    let id = objpool.ObjectAcquire(p);
+    assert_eq(id, 0);
+    assert_eq(objpool.ObjectRelease(p, id), true);
+    assert_eq(objpool.ObjectRelease(p, id), false);
+    assert_eq(objpool.ObjectLastCode(p), objpool.PoolErrDoubleCode());
+    assert_eq(objpool.ObjectLastError(p), "object pool: double release or slot not active");
+    assert_eq(objpool.ObjectReleases(p), 1);
+    assert_eq(objpool.ObjectIntegrity(p), true);
+    io.println("reject: " + stats(p) + " last=" + objpool.ObjectLastError(p));
+}
+
+@test
+fn compact_restores_canonical_free_order() {
+    let p = objpool.ObjectPoolNew(4);
+    objpool.ObjectAcquire(p); // 0
+    objpool.ObjectAcquire(p); // 1
+    objpool.ObjectAcquire(p); // 2
+    let a = objpool.ObjectAcquire(p); // 3
+    objpool.ObjectRelease(p, 0);
+    objpool.ObjectRelease(p, 2);
+    assert_eq(objpool.ObjectFreeCount(p), 2);
+    assert_eq(objpool.ObjectPeek(p), 2); // LIFO without compact
+    assert_eq(objpool.ObjectCompact(p), 2);
+    assert_eq(objpool.ObjectPeek(p), 0); // canonical: lowest free id on top
+    assert_eq(objpool.ObjectAcquire(p), 0);
+    assert_eq(objpool.ObjectIntegrity(p), true);
+    assert_eq(objpool.ObjectLastCode(p), objpool.PoolOkCode());
+    io.println("compact: a=" + to_string(a) + " " + stats(p));
+}
+
+fn churn() -> string {
+    let p = objpool.ObjectPoolNew(8);
+    var snap = "";
+    var step: int64 = 0;
+    while step < 500 {
+        let id = objpool.ObjectAcquire(p);
+        if id >= 0 {
+            objpool.ObjectRelease(p, id);
+        } else {
+            objpool.ObjectRelease(p, 0);
+        }
+        if step % 64 == 0 {
+            assert_eq(objpool.ObjectIntegrity(p), true);
+            assert_eq(p.free.len(), 8);
+            assert_eq(p.active.len(), 8);
+            snap = snap + stats(p) + "|";
+        }
+        step += 1;
+    }
+    return snap;
+}
+
+@test
+fn no_growth_and_double_run_identical() {
+    let a = churn();
+    let b = churn();
+    assert_eq(a, b);
+    let p = objpool.ObjectPoolNew(3);
+    var i: int64 = 0;
+    while i < 1000 {
+        let id = objpool.ObjectAcquire(p);
+        if id >= 0 {
+            objpool.ObjectRelease(p, id);
+        }
+        assert_eq(p.free.len(), 3);
+        assert_eq(p.active.len(), 3);
+        assert_eq(p.used.len(), 3);
+        i += 1;
+    }
+    assert_eq(objpool.ObjectUsed(p), 0);
+    assert_eq(objpool.ObjectReuseCount(p), 999); // LIFO hands back the same slot every time
+    io.println("churn: acq=" + to_string(objpool.ObjectAcquisitions(p))
+        + " rel=" + to_string(objpool.ObjectReleases(p))
+        + " reuse=" + to_string(objpool.ObjectReuseCount(p))
+        + " snapshot_equal=" + to_string(a == b));
+}
+
+@test
+fn int_pool_payload_roundtrip() {
+    let p = objpool.IntPoolNew(3);
+    assert_eq(objpool.IntPoolAcquire(p), 0);
+    assert_eq(objpool.IntPoolAcquire(p), 1);
+    assert_eq(objpool.IntPoolSet(p, 1, 77), true);
+    assert_eq(objpool.IntPoolGet(p, 1), 77);
+    assert_eq(objpool.IntPoolGet(p, 0), 0);
+    assert_eq(objpool.IntPoolSet(p, 9, 5), false);
+    assert_eq(objpool.IntPoolRelease(p, 1), true);
+    assert_eq(objpool.IntPoolSet(p, 1, 5), false); // not active any more
+    assert_eq(objpool.IntPoolAcquire(p), 1);
+    assert_eq(objpool.IntPoolGet(p, 1), 0); // acquire clears payload, no stale data
+    assert_eq(p.data.len(), 3);
+    io.println("int pool: " + stats(p.slots) + " v=" + to_string(objpool.IntPoolGet(p, 1)));
+}
+
+@test
+fn image_pool_is_preallocated_and_guards_invalid_id() {
+    let p = objpool.ImagePoolNew(2, 4, 4);
+    assert_eq(p.data.len(), 2);
+    assert_eq(objpool.ImagePoolAcquire(p), 0);
+    let img = objpool.ImagePoolAt(p, 0);
+    assert_eq(img.w, 4);
+    assert_eq(img.h, 4);
+    let blank = objpool.ImagePoolAt(p, 99);
+    assert_eq(blank.w, 1);
+    assert_eq(objpool.ImagePoolRelease(p, 0), true);
+    assert_eq(objpool.ImagePoolAcquire(p), 0);
+    assert_eq(p.data.len(), 2);
+    io.println("image pool: " + stats(p.slots) + " w=" + to_string(objpool.ImagePoolAt(p, 0).w));
+}
