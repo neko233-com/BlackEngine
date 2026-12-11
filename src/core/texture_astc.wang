@@ -15,7 +15,9 @@
 // Weight-grid modes are decoded for the LDR 2D profile: block header, ISE
 // weight stream, weight unquantization and infill, partition assignment,
 // colour endpoints and per-texel interpolation (astc_decode_block). Invalid
-// blocks decode to black (documented, not silently wrong).
+// blocks decode to astcenc's opaque-magenta error colour (astcenc additionally
+// reports ASTCENC_ERR_BAD_BLOCK; this module is lenient and returns pixels).
+// HDR profiles are not implemented.
 //
 // Wang has no bitwise operators: fields are extracted with division/modulo.
 
@@ -65,21 +67,35 @@ pub fn astc_is_void_extent(bytes: List<int64>) -> bool {
 }
 
 // 16 packed RGB pixels for one block: full LDR decode (void-extent, weight
-// grids, partitions and dual plane). Invalid blocks decode to black.
+// grids, partitions and dual plane). Invalid blocks decode to magenta.
 pub fn astc_decode_block(bytes: List<int64>) -> List<int64> {
+    let rgba = astc_decode_block_rgba(bytes);
+    var out: List<int64> = list.new();
+    var i: int64 = 0;
+    while i < 16 {
+        out.push(rgba.get(i as int32) / 256);
+        i += 1;
+    }
+    return out;
+}
+
+// Packed RGBA (r * 2^24 + g * 2^16 + b * 2^8 + a); the RGB part is identical to
+// astc_decode_block. Invalid blocks decode to astcenc's error colour (opaque
+// magenta); astcenc additionally reports ASTCENC_ERR_BAD_BLOCK.
+pub fn astc_decode_block_rgba(bytes: List<int64>) -> List<int64> {
     var out: List<int64> = list.new();
     let b = astc_symbolic(bytes);
     var i: int64 = 0;
     if b.is_constant {
         while i < 16 {
-            out.push(b.constant);
+            out.push(b.constant_rgba);
             i += 1;
         }
         return out;
     }
     if !b.valid {
         while i < 16 {
-            out.push(0);
+            out.push(4278255615);
             i += 1;
         }
         return out;
@@ -653,7 +669,7 @@ pub fn astc_decode_weights(bytes: List<int64>) -> AstcWeights {
 class AstcBlockSym {
     valid: bool;
     is_constant: bool;
-    constant: int64;
+    constant_rgba: int64;
     weight_x: int64;
     weight_y: int64;
     dual_plane: bool;
@@ -998,7 +1014,7 @@ fn sym_invalid() -> AstcBlockSym {
     return new AstcBlockSym {
         valid: false,
         is_constant: false,
-        constant: 0,
+        constant_rgba: 4278255615,
         weight_x: 0,
         weight_y: 0,
         dual_plane: false,
@@ -1019,16 +1035,28 @@ fn astc_symbolic(bytes: List<int64>) -> AstcBlockSym {
         var r: int64 = 0;
         var g: int64 = 0;
         var b: int64 = 0;
-        if h.valid {
+        var a: int64 = 255;
+        var is_f16 = false;
+        if (header16(bytes) / 512) % 2 == 1 {
+            is_f16 = true;
+        }
+        if h.valid && !is_f16 {
             // astcenc's UNORM8 decode keeps the top 8 bits of the 16-bit value.
             r = comp16(bytes, 0) / 256;
             g = comp16(bytes, 1) / 256;
             b = comp16(bytes, 2) / 256;
+            a = comp16(bytes, 3) / 256;
+        } else {
+            // F16 constant blocks and malformed void extents are errors in the
+            // LDR profile: astcenc decodes them to magenta.
+            r = 255;
+            g = 0;
+            b = 255;
         }
         return new AstcBlockSym {
             valid: h.valid,
             is_constant: true,
-            constant: r * 65536 + g * 256 + b,
+            constant_rgba: r * 16777216 + g * 65536 + b * 256 + a,
             weight_x: 0,
             weight_y: 0,
             dual_plane: false,
@@ -1165,7 +1193,7 @@ fn astc_symbolic(bytes: List<int64>) -> AstcBlockSym {
     return new AstcBlockSym {
         valid: true,
         is_constant: false,
-        constant: 0,
+        constant_rgba: 0,
         weight_x: h.weight_x,
         weight_y: h.weight_y,
         dual_plane: h.dual_plane,
@@ -1229,10 +1257,13 @@ fn astc_decode_weight_block(b: AstcBlockSym) -> List<int64> {
             if b.dual_plane && b.plane2_component == 1 { c1w = w2; }
             var c2w = w1;
             if b.dual_plane && b.plane2_component == 2 { c2w = w2; }
+            var c3w = w1;
+            if b.dual_plane && b.plane2_component == 3 { c3w = w2; }
             let r = lerp_unorm8(ep.get((part * 8) as int32), ep.get((part * 8 + 4) as int32), c0w);
             let g = lerp_unorm8(ep.get((part * 8 + 1) as int32), ep.get((part * 8 + 5) as int32), c1w);
             let bl = lerp_unorm8(ep.get((part * 8 + 2) as int32), ep.get((part * 8 + 6) as int32), c2w);
-            out.push(r * 65536 + g * 256 + bl);
+            let al = lerp_unorm8(ep.get((part * 8 + 3) as int32), ep.get((part * 8 + 7) as int32), c3w);
+            out.push(r * 16777216 + g * 65536 + bl * 256 + al);
             x += 1;
         }
         y += 1;

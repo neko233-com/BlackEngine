@@ -93,7 +93,9 @@ pixel 15 -> (128,128,100) Wang -> (128,128,100)
 | decimation infill | done：265/265 texel 与 oracle 一致（4x3 / 3x4 / 3x3 / 4x4，含 dual） |
 | Texture / TextureStore 接线 | done：`texture_from_astc`、`tex_load_as(..., "astc")`、采样按 16 字节块 |
 | 完整彩色解码（LDR 2D，含 partition / dual-plane） | done：13 张语料 × 64 块 = 832 块与 astcenc 解码逐像素一致（0 mismatch）；`texture_astc` 15/15，解释器 + native |
-| HDR / alpha 输出 / 错误块字节 | planned：仅 LDR profile；Image 只有 RGB；错误块输出黑色 |
+| alpha 输出（RGBA） | done：`astc_decode_block_rgba`；alpha32 语料 0 mismatch |
+| 错误块 | done：与 astcenc 实测错误色一致（不透明品红）；astcenc 另报 API 错误，Wang 宽松 |
+| HDR profile | planned：需 HDR 端点、LNS、浮点输出；Image 只有 RGB8 |
 | Texture / TextureStore 接线 | planned：只支持常量块，接线会误导 |
 
 
