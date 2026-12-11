@@ -1,0 +1,250 @@
+// BlackEngine - trail library (fading ribbon of stamped quad segments).
+//
+// A leaf library: main.wang does not import it, so it is not part of the
+// shipped hub binary (module gating by reachability). Projects that use it
+// import it; projects that do not get zero bytes of it.
+//
+// Storage: a fixed-capacity ring of preallocated TrailPoint objects. update()
+// only mutates existing slots; nothing is pushed or allocated after
+// construction, so a long-lived trail never grows.
+//
+// Rendering feeds the UI batch (batch_quad), so a trail merges into the same
+// single draw call as the rest of the UI. Each live point stamps one quad
+// centred on the point: with min_dist <= width the stamps overlap into a
+// continuous ribbon. The batch has no rotated quads, so the ribbon is a chain
+// of axis-aligned segments rather than extruded triangles.
+//
+// Determinism: no clock, no randomness, no globals. update(dt, pos) is a pure
+// (state, dt) function of the trail; two trails fed the same sequence end
+// bit-identical.
+
+import "../ui/batch.wang" as batch;
+
+@version("1")
+
+pub class TrailPoint {
+    x: float64;
+    y: float64;
+    age: float64;
+    life: float64;
+    width: float64;
+    color: int64;
+}
+
+pub class Trail {
+    capacity: int64;
+    head: int64; // ring index of the newest point
+    count: int64; // live points, newest-first logical range ends at head
+    max_points: int64; // logical cap, <= capacity
+    min_dist: float64; // decimation radius
+    life: float64; // default lifetime of a spawned point
+    width: float64; // default stamp width
+    color: int64; // default stamp color (packed RGB)
+    points: List<TrailPoint>; // fixed capacity, reused every frame
+}
+
+pub fn trail_new(capacity: int64) -> Trail {
+    var cap = capacity;
+    if cap < 1 {
+        cap = 1;
+    }
+    var pts: List<TrailPoint> = list.new();
+    var i: int64 = 0;
+    while i < cap {
+        pts.push(new TrailPoint { x: 0.0, y: 0.0, age: 0.0, life: 1.0, width: 1.0, color: 0 });
+        i += 1;
+    }
+    return new Trail {
+        capacity: cap,
+        head: cap - 1,
+        count: 0,
+        max_points: cap,
+        min_dist: 1.0,
+        life: 1.0,
+        width: 2.0,
+        color: 16777215,
+        points: pts,
+    };
+}
+
+pub fn trail_capacity(t: Trail) -> int64 {
+    return t.capacity;
+}
+
+pub fn trail_count(t: Trail) -> int64 {
+    return t.count;
+}
+
+pub fn trail_set_min_dist(t: Trail, d: float64) {
+    t.min_dist = d;
+}
+
+pub fn trail_set_life(t: Trail, life: float64) {
+    t.life = life;
+}
+
+pub fn trail_set_style(t: Trail, width: float64, color: int64) {
+    t.width = width;
+    t.color = color;
+}
+
+// Clamp the logical cap to [0, capacity].
+pub fn trail_set_max_points(t: Trail, n: int64) {
+    var m = n;
+    if m < 0 {
+        m = 0;
+    }
+    if m > t.capacity {
+        m = t.capacity;
+    }
+    t.max_points = m;
+    if t.count > m {
+        t.count = m;
+    }
+}
+
+pub fn trail_clear(t: Trail) {
+    t.count = 0;
+    t.head = t.capacity - 1;
+}
+
+// Oldest-first access over the logical range: i = 0 is the oldest live point,
+// i = count - 1 the newest. i is clamped into range.
+pub fn trail_point_at(t: Trail, i: int64) -> TrailPoint {
+    var k = i;
+    if k < 0 {
+        k = 0;
+    }
+    if k > t.count - 1 {
+        k = t.count - 1;
+    }
+    let cap = t.capacity;
+    let base = (t.head - t.count + 1 + cap) % cap;
+    return t.points.get(((base + k) % cap) as int32);
+}
+
+// 1 at birth, 0 at end of life (linear fade).
+pub fn trail_point_fade(p: TrailPoint) -> float64 {
+    if p.life <= 0.0 {
+        return 0.0;
+    }
+    let f = 1.0 - p.age / p.life;
+    if f < 0.0 {
+        return 0.0;
+    }
+    if f > 1.0 {
+        return 1.0;
+    }
+    return f;
+}
+
+// Scale packed RGB toward black by fade in [0, 1]. Integer math keeps it
+// identical on the interpreter and native AOT backends.
+pub fn trail_color_fade(color: int64, fade: float64) -> int64 {
+    let fv = fade * 255.0;
+    var k = fv as int64;
+    if k < 0 {
+        k = 0;
+    }
+    if k > 255 {
+        k = 255;
+    }
+    let r = (color / 65536 % 256) * k / 255;
+    let g = (color / 256 % 256) * k / 255;
+    let b = (color % 256) * k / 255;
+    return r * 65536 + g * 256 + b;
+}
+
+// Age every point by dt and compact out the expired ones. Survivors keep
+// their ring order (oldest -> newest); expired middle points are dropped, not
+// just the tail. O(count), in place, no allocation.
+pub fn trail_advance(t: Trail, dt: float64) -> int64 {
+    if t.count <= 0 {
+        return 0;
+    }
+    let cap = t.capacity;
+    let base = (t.head - t.count + 1 + cap) % cap;
+    var w: int64 = 0;
+    var j: int64 = 0;
+    while j < t.count {
+        let ri = (base + j) % cap;
+        let p = t.points.get(ri as int32);
+        p.age = p.age + dt;
+        if p.age < p.life {
+            if w != j {
+                let dst = t.points.get(((base + w) % cap) as int32);
+                dst.x = p.x;
+                dst.y = p.y;
+                dst.age = p.age;
+                dst.life = p.life;
+                dst.width = p.width;
+                dst.color = p.color;
+            }
+            w += 1;
+        }
+        j += 1;
+    }
+    t.count = w;
+    if w > 0 {
+        t.head = (base + w - 1) % cap;
+    } else {
+        t.head = (base + cap - 1) % cap;
+    }
+    return w;
+}
+
+// Advance time, then append (x, y) unless it is within min_dist of the newest
+// point. Returns the live point count.
+pub fn trail_update(t: Trail, dt: float64, x: float64, y: float64) -> int64 {
+    return trail_update_styled(t, dt, x, y, t.width, t.color);
+}
+
+// Same as trail_update, but the spawned point carries explicit width/color.
+pub fn trail_update_styled(t: Trail, dt: float64, x: float64, y: float64, width: float64, color: int64) -> int64 {
+    trail_advance(t, dt);
+    if t.count > 0 && t.min_dist > 0.0 {
+        let newest = t.points.get(t.head as int32);
+        let dx = x - newest.x;
+        let dy = y - newest.y;
+        let d2 = dx * dx + dy * dy;
+        let md = t.min_dist;
+        if d2 < md * md {
+            return t.count;
+        }
+    }
+    let idx = (t.head + 1) % t.capacity;
+    let p = t.points.get(idx as int32);
+    p.x = x;
+    p.y = y;
+    p.age = 0.0;
+    p.life = t.life;
+    p.width = width;
+    p.color = color;
+    t.head = idx;
+    if t.count < t.capacity {
+        t.count += 1;
+    }
+    if t.count > t.max_points {
+        t.count = t.max_points;
+    }
+    return t.count;
+}
+
+// Stamp every live point into the batch as one quad (4 verts). Draws oldest
+// first so newer stamps sit on top. Returns the quad count.
+pub fn trail_draw_into(t: Trail, b: batch.BatchBuilder) -> int64 {
+    var drawn: int64 = 0;
+    var i: int64 = 0;
+    while i < t.count {
+        let p = trail_point_at(t, i);
+        let f = trail_point_fade(p);
+        let w = p.width * f;
+        if w > 0.0 {
+            let c = trail_color_fade(p.color, f);
+            batch.batch_quad(b, p.x - w * 0.5, p.y - w * 0.5, w, w, c, -1);
+            drawn += 1;
+        }
+        i += 1;
+    }
+    return drawn;
+}

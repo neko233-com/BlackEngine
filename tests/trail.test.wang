@@ -1,0 +1,150 @@
+// Trail: ring reuse, decimation, lifetime culling, determinism, batch size.
+
+import "../src/game/trail.wang" as trail;
+import "../src/ui/batch.wang" as batch;
+
+@version("1")
+
+fn assert_close(a: float64, b: float64) {
+    let d = a - b;
+    assert(math.abs(d) < 1e-9);
+}
+
+@test
+fn capacity_is_reused_without_growth() {
+    let t = trail.trail_new(8);
+    trail.trail_set_life(t, 100.0);
+    trail.trail_set_min_dist(t, 0.0);
+    let cap = trail.trail_capacity(t);
+    assert_eq(cap, 8);
+    assert_eq(t.points.len(), cap);
+    var i: int64 = 0;
+    while i < 1000 {
+        trail.trail_update(t, 0.016, i as float64, 0.0);
+        i += 1;
+    }
+    // 1000 pushes later: same backing list, ring saturated at capacity.
+    assert_eq(t.points.len(), cap);
+    assert_eq(trail.trail_count(t), cap);
+}
+
+@test
+fn max_points_trims_the_oldest() {
+    let t = trail.trail_new(8);
+    trail.trail_set_life(t, 100.0);
+    trail.trail_set_min_dist(t, 0.0);
+    trail.trail_set_max_points(t, 3);
+    var i: int64 = 0;
+    while i < 10 {
+        trail.trail_update(t, 0.0, i as float64, 0.0);
+        i += 1;
+    }
+    assert_eq(trail.trail_count(t), 3);
+    // Newest is x=9, oldest kept is x=7.
+    assert_close(trail.trail_point_at(t, 2).x, 9.0);
+    assert_close(trail.trail_point_at(t, 0).x, 7.0);
+}
+
+@test
+fn points_are_decimated_by_min_distance() {
+    let t = trail.trail_new(16);
+    trail.trail_set_life(t, 100.0);
+    trail.trail_set_min_dist(t, 5.0);
+    trail.trail_update(t, 0.0, 0.0, 0.0); // first point always accepted
+    trail.trail_update(t, 0.0, 3.0, 0.0); // too close
+    trail.trail_update(t, 0.0, 4.9, 0.0); // too close
+    trail.trail_update(t, 0.0, 5.0, 0.0); // exactly min_dist: accepted
+    trail.trail_update(t, 0.0, 8.0, 0.0); // too close to newest
+    assert_eq(trail.trail_count(t), 2);
+    assert_close(trail.trail_point_at(t, 0).x, 0.0);
+    assert_close(trail.trail_point_at(t, 1).x, 5.0);
+}
+
+@test
+fn points_expire_after_lifetime() {
+    let t = trail.trail_new(16);
+    trail.trail_set_life(t, 1.0);
+    trail.trail_set_min_dist(t, 0.0);
+    trail.trail_update(t, 0.0, 0.0, 0.0);
+    trail.trail_advance(t, 0.6);
+    trail.trail_update(t, 0.0, 1.0, 0.0);
+    trail.trail_advance(t, 0.6); // first point is now 1.2 old: expires
+    trail.trail_update(t, 0.0, 2.0, 0.0);
+    assert_eq(trail.trail_count(t), 2);
+    trail.trail_advance(t, 0.5); // second point 1.1 old: expires
+    assert_eq(trail.trail_count(t), 1);
+    trail.trail_advance(t, 0.6);
+    assert_eq(trail.trail_count(t), 0);
+    assert_eq(t.points.len(), 16);
+}
+
+@test
+fn fade_runs_from_one_to_zero() {
+    let t = trail.trail_new(4);
+    trail.trail_set_life(t, 1.0);
+    trail.trail_set_min_dist(t, 0.0);
+    trail.trail_set_style(t, 4.0, 16711680);
+    trail.trail_update(t, 0.0, 0.0, 0.0);
+    let p = trail.trail_point_at(t, 0);
+    assert_close(trail.trail_point_fade(p), 1.0);
+    assert_eq(trail.trail_color_fade(p.color, 1.0), 16711680);
+    trail.trail_advance(t, 0.5);
+    assert_close(trail.trail_point_fade(p), 0.5);
+    assert_eq(trail.trail_color_fade(p.color, 0.5), 8323072);
+}
+
+fn make_run() -> trail.Trail {
+    let t = trail.trail_new(6);
+    trail.trail_set_min_dist(t, 1.5);
+    trail.trail_set_life(t, 2.0);
+    trail.trail_set_style(t, 3.0, 123456);
+    var i: int64 = 0;
+    while i < 60 {
+        let x = (i as float64) * 0.7;
+        let y = (i as float64) * (i as float64) * 0.01;
+        trail.trail_update(t, 0.05, x, y);
+        i += 1;
+    }
+    return t;
+}
+
+@test
+fn two_runs_are_identical() {
+    let a = make_run();
+    let b = make_run();
+    assert_eq(trail.trail_count(a), trail.trail_count(b));
+    var i: int64 = 0;
+    while i < trail.trail_count(a) {
+        let pa = trail.trail_point_at(a, i);
+        let pb = trail.trail_point_at(b, i);
+        assert_close(pa.x, pb.x);
+        assert_close(pa.y, pb.y);
+        assert_close(pa.age, pb.age);
+        assert_close(pa.width, pb.width);
+        assert_eq(pa.color, pb.color);
+        i += 1;
+    }
+    let ba = batch.batch_new();
+    let bb = batch.batch_new();
+    let na = trail.trail_draw_into(a, ba);
+    let nb = trail.trail_draw_into(b, bb);
+    assert_eq(na, nb);
+    assert_eq(ba.verts.len(), bb.verts.len());
+    assert_eq(ba.quads.len(), bb.quads.len());
+}
+
+@test
+fn draw_emits_four_vertices_per_point() {
+    let t = trail.trail_new(10);
+    trail.trail_set_life(t, 10.0);
+    trail.trail_set_min_dist(t, 0.0);
+    trail.trail_set_style(t, 4.0, 255);
+    trail.trail_update(t, 0.0, 0.0, 0.0);
+    trail.trail_update(t, 0.0, 1.0, 0.0);
+    trail.trail_update(t, 0.0, 2.0, 0.0);
+    let b = batch.batch_new();
+    let n = trail.trail_draw_into(t, b);
+    assert_eq(n, 3);
+    assert_eq(b.quads.len(), 3);
+    assert_eq(b.verts.len(), 12);
+}
