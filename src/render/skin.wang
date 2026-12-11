@@ -1,0 +1,495 @@
+// BlackEngine - software skinning (pure Wang, no host FFI).
+//
+// Skeleton: a flat bone list. Each bone stores its parent index (-1 = root),
+// its bind-pose local TRS and the current local TRS the caller animates. The
+// bind pose is converted once into a global matrix and its inverse; a bone's
+// skinning matrix is therefore global(animated) * inverse(global(bind)).
+//
+// Skin: exactly 4 influences per vertex (bone index + weight). Weights are
+// clamped to >= 0 and normalized on insert; a zero-weight vertex falls back to
+// influence 0 with weight 1.
+//
+// SkinnedMesh: source Mesh + Skin + Skeleton. update(dt) walks the parent chain
+// in bone order (a bone's parent always has a smaller index) and deform()
+// writes the deformed positions / normals into a new Mesh. Normals use the
+// cofactor (inverse-transpose direction) matrix and are unitized afterwards.
+//
+// Determinism: no wall clock and no random source are read. update(dt) ignores
+// dt today; it is accepted so callers can drive animated TRS from their own
+// fixed-step state and keep the same API if dynamics are added later.
+
+import "../core/bmath.wang" as bmath;
+import "../core/scene.wang" as scene;
+
+@version("1")
+
+// One joint. bind_* is the rest pose; pos/rot/scale is the animated local TRS.
+pub class Bone {
+    parent: int64;
+    bind_pos: bmath.Vec3;
+    bind_rot: bmath.Vec3;
+    bind_scale: bmath.Vec3;
+    pos: bmath.Vec3;
+    rot: bmath.Vec3;
+    scale: bmath.Vec3;
+}
+
+// Cached matrices are flat lists parallel to bones.
+//   bind_global  global matrix of the rest pose
+//   inv_bind     inverse of bind_global
+//   global       global matrix of the animated pose
+//   skinning     global * inv_bind
+pub class Skeleton {
+    bones: List<Bone>;
+    bind_global: List<bmath.Mat4>;
+    inv_bind: List<bmath.Mat4>;
+    global: List<bmath.Mat4>;
+    skinning: List<bmath.Mat4>;
+}
+
+// 4 influences per vertex, stored flat: vertex v owns slots v*4 .. v*4+3.
+pub class Skin {
+    bone_indices: List<int64>;
+    weights: List<float64>;
+}
+
+pub class SkinnedMesh {
+    source: scene.Mesh;
+    skin: Skin;
+    skeleton: Skeleton;
+
+    // Recompute bone globals and skinning matrices. dt is reserved.
+    pub fn update(dt: float64) {
+        skeleton_update(self.skeleton, dt);
+    }
+
+    // Deformed copy of source (same topology, positions/normals transformed).
+    pub fn deform() -> scene.Mesh {
+        return skinned_mesh_deform(self);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// small helpers
+// ---------------------------------------------------------------------------
+
+fn zero3() -> bmath.Vec3 {
+    return bmath.v3(0.0, 0.0, 0.0);
+}
+
+fn one3() -> bmath.Vec3 {
+    return bmath.v3(1.0, 1.0, 1.0);
+}
+
+fn mat4_from_list(m: List<float64>) -> bmath.Mat4 {
+    return new bmath.Mat4 { m: m };
+}
+
+// Inverse of an affine matrix (upper 3x3 + translation). A singular matrix
+// returns identity instead of NaN, deterministically.
+fn mat4_affine_inverse(m: bmath.Mat4) -> bmath.Mat4 {
+    let a00 = m.m.get(0 as int32);
+    let a10 = m.m.get(1 as int32);
+    let a20 = m.m.get(2 as int32);
+    let a01 = m.m.get(4 as int32);
+    let a11 = m.m.get(5 as int32);
+    let a21 = m.m.get(6 as int32);
+    let a02 = m.m.get(8 as int32);
+    let a12 = m.m.get(9 as int32);
+    let a22 = m.m.get(10 as int32);
+    let tx = m.m.get(12 as int32);
+    let ty = m.m.get(13 as int32);
+    let tz = m.m.get(14 as int32);
+
+    let det = a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) + a02 * (a10 * a21 - a11 * a20);
+    if det == 0.0 {
+        return bmath.mat4_identity();
+    }
+    let inv_det = 1.0 / det;
+
+    let i00 = (a11 * a22 - a12 * a21) * inv_det;
+    let i01 = (a02 * a21 - a01 * a22) * inv_det;
+    let i02 = (a01 * a12 - a02 * a11) * inv_det;
+    let i10 = (a12 * a20 - a10 * a22) * inv_det;
+    let i11 = (a00 * a22 - a02 * a20) * inv_det;
+    let i12 = (a02 * a10 - a00 * a12) * inv_det;
+    let i20 = (a10 * a21 - a11 * a20) * inv_det;
+    let i21 = (a01 * a20 - a00 * a21) * inv_det;
+    let i22 = (a00 * a11 - a01 * a10) * inv_det;
+
+    let nx = -(i00 * tx + i01 * ty + i02 * tz);
+    let ny = -(i10 * tx + i11 * ty + i12 * tz);
+    let nz = -(i20 * tx + i21 * ty + i22 * tz);
+
+    var out: List<float64> = list.new();
+    out.push(i00); out.push(i10); out.push(i20); out.push(0.0);
+    out.push(i01); out.push(i11); out.push(i21); out.push(0.0);
+    out.push(i02); out.push(i12); out.push(i22); out.push(0.0);
+    out.push(nx); out.push(ny); out.push(nz); out.push(1.0);
+    return mat4_from_list(out);
+}
+
+fn bone_local(b: Bone, bind: bool) -> bmath.Mat4 {
+    if bind {
+        return bmath.mat4_trs(b.bind_pos, b.bind_rot, b.bind_scale);
+    }
+    return bmath.mat4_trs(b.pos, b.rot, b.scale);
+}
+
+// Forward pass: parent index is always smaller than the child index because
+// skeleton_add_bone only accepts an existing bone as parent.
+fn skeleton_compute(sk: Skeleton, bind: bool) -> List<bmath.Mat4> {
+    var out: List<bmath.Mat4> = list.new();
+    var i: int64 = 0;
+    let n = sk.bones.len();
+    while i < n {
+        let b = sk.bones.get(i as int32);
+        let local = bone_local(b, bind);
+        var g = local;
+        if b.parent >= 0 {
+            g = bmath.mat4_mul(out.get(b.parent as int32), local);
+        }
+        out.push(g);
+        i += 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Skeleton
+// ---------------------------------------------------------------------------
+
+pub fn skeleton_new() -> Skeleton {
+    var bones: List<Bone> = list.new();
+    var bg: List<bmath.Mat4> = list.new();
+    var ib: List<bmath.Mat4> = list.new();
+    var g: List<bmath.Mat4> = list.new();
+    var sm: List<bmath.Mat4> = list.new();
+    return new Skeleton {
+        bones: bones,
+        bind_global: bg,
+        inv_bind: ib,
+        global: g,
+        skinning: sm,
+    };
+}
+
+// Append a bone. parent must be -1 or an existing bone index. The bind pose
+// and the animated local TRS both start at the given TRS.
+pub fn skeleton_add_bone(sk: Skeleton, parent: int64, pos: bmath.Vec3, rot: bmath.Vec3, scl: bmath.Vec3) -> int64 {
+    let count = sk.bones.len() as int64;
+    var p = parent;
+    if p < -1 {
+        p = -1;
+    }
+    if p >= count {
+        p = -1;
+    }
+    let b = new Bone {
+        parent: p,
+        bind_pos: pos,
+        bind_rot: rot,
+        bind_scale: scl,
+        pos: pos,
+        rot: rot,
+        scale: scl,
+    };
+    sk.bones.push(b);
+    skeleton_rebuild_bind(sk);
+    return count;
+}
+
+// Recompute the rest-pose globals and their inverses. Called after every add
+// so the bind pose stays correct even when bones are appended out of order
+// (children before their parents are not possible, but parents can be moved).
+pub fn skeleton_rebuild_bind(sk: Skeleton) {
+    let bg = skeleton_compute(sk, true);
+    var ib: List<bmath.Mat4> = list.new();
+    var i: int64 = 0;
+    while i < bg.len() {
+        ib.push(mat4_affine_inverse(bg.get(i as int32)));
+        i += 1;
+    }
+    sk.bind_global = bg;
+    sk.inv_bind = ib;
+    skeleton_update(sk, 0.0);
+}
+
+// Evaluate global(bone) = parent_global * local for every bone and cache the
+// skinning matrix global * inv_bind.
+pub fn skeleton_update(sk: Skeleton, dt: float64) {
+    let g = skeleton_compute(sk, false);
+    var sm: List<bmath.Mat4> = list.new();
+    var i: int64 = 0;
+    while i < g.len() {
+        sm.push(bmath.mat4_mul(g.get(i as int32), sk.inv_bind.get(i as int32)));
+        i += 1;
+    }
+    sk.global = g;
+    sk.skinning = sm;
+}
+
+pub fn skeleton_bone_count(sk: Skeleton) -> int64 {
+    return sk.bones.len() as int64;
+}
+
+// Set one bone's local TRS (the joint animation input).
+pub fn skeleton_set_bone_trs(sk: Skeleton, i: int64, pos: bmath.Vec3, rot: bmath.Vec3, scl: bmath.Vec3) {
+    if i < 0 || i >= (sk.bones.len() as int64) {
+        return;
+    }
+    let b = sk.bones.get(i as int32);
+    b.pos = pos;
+    b.rot = rot;
+    b.scale = scl;
+}
+
+// Restore every bone to its bind pose.
+pub fn skeleton_reset_to_bind(sk: Skeleton) {
+    var i: int64 = 0;
+    let n = sk.bones.len();
+    while i < n {
+        let b = sk.bones.get(i as int32);
+        b.pos = b.bind_pos;
+        b.rot = b.bind_rot;
+        b.scale = b.bind_scale;
+        i += 1;
+    }
+}
+
+pub fn skeleton_global(sk: Skeleton, i: int64) -> bmath.Mat4 {
+    if i < 0 || i >= (sk.global.len() as int64) {
+        return bmath.mat4_identity();
+    }
+    return sk.global.get(i as int32);
+}
+
+pub fn skeleton_bind_global(sk: Skeleton, i: int64) -> bmath.Mat4 {
+    if i < 0 || i >= (sk.bind_global.len() as int64) {
+        return bmath.mat4_identity();
+    }
+    return sk.bind_global.get(i as int32);
+}
+
+pub fn skeleton_skinning_matrix(sk: Skeleton, i: int64) -> bmath.Mat4 {
+    if i < 0 || i >= (sk.skinning.len() as int64) {
+        return bmath.mat4_identity();
+    }
+    return sk.skinning.get(i as int32);
+}
+
+// ---------------------------------------------------------------------------
+// Skin
+// ---------------------------------------------------------------------------
+
+pub fn skin_new() -> Skin {
+    var bi: List<int64> = list.new();
+    var w: List<float64> = list.new();
+    return new Skin { bone_indices: bi, weights: w };
+}
+
+fn nonneg(v: float64) -> float64 {
+    if v < 0.0 {
+        return 0.0;
+    }
+    return v;
+}
+
+// Append one vertex with exactly 4 influences. Negative weights become 0; the
+// remaining weights are normalized to sum 1. If all are zero, influence 0 gets
+// weight 1 so a vertex always has a defined transform.
+pub fn skin_add_vertex(
+    sk: Skin,
+    b0: int64, w0: float64,
+    b1: int64, w1: float64,
+    b2: int64, w2: float64,
+    b3: int64, w3: float64,
+) {
+    let a0 = nonneg(w0);
+    let a1 = nonneg(w1);
+    let a2 = nonneg(w2);
+    let a3 = nonneg(w3);
+    let sum = a0 + a1 + a2 + a3;
+
+    var n0 = 0.0;
+    var n1 = 0.0;
+    var n2 = 0.0;
+    var n3 = 0.0;
+    if sum > 0.0 {
+        n0 = a0 / sum;
+        n1 = a1 / sum;
+        n2 = a2 / sum;
+        n3 = a3 / sum;
+    } else {
+        n0 = 1.0;
+    }
+
+    sk.bone_indices.push(b0);
+    sk.bone_indices.push(b1);
+    sk.bone_indices.push(b2);
+    sk.bone_indices.push(b3);
+    sk.weights.push(n0);
+    sk.weights.push(n1);
+    sk.weights.push(n2);
+    sk.weights.push(n3);
+}
+
+pub fn skin_vertex_count(sk: Skin) -> int64 {
+    return sk.weights.len() / 4;
+}
+
+// ---------------------------------------------------------------------------
+// SkinnedMesh
+// ---------------------------------------------------------------------------
+
+pub fn skinned_mesh_new(source: scene.Mesh, sk: Skin, skeleton: Skeleton) -> SkinnedMesh {
+    return new SkinnedMesh { source: source, skin: sk, skeleton: skeleton };
+}
+
+fn mat4_accumulate(acc: List<float64>, m: bmath.Mat4, w: float64) {
+    var i: int64 = 0;
+    while i < 16 {
+        acc.set(i as int32, acc.get(i as int32) + m.m.get(i as int32) * w);
+        i += 1;
+    }
+}
+
+// Blend the 4 influences of vertex v into acc (16 floats, column-major).
+// Weights are re-normalized after dropping invalid bone indices.
+fn vertex_skinning(sm: SkinnedMesh, v: int64, acc: List<float64>) {
+    var i: int64 = 0;
+    while i < 16 {
+        acc.set(i as int32, 0.0);
+        i += 1;
+    }
+
+    let base = v * 4;
+    let s = sm.skin;
+    let nb = sm.skeleton.skinning.len() as int64;
+    var wsum: float64 = 0.0;
+    if base + 4 <= (s.weights.len() as int64) {
+        var j: int64 = 0;
+        while j < 4 {
+            let idx = s.bone_indices.get((base + j) as int32);
+            let w = s.weights.get((base + j) as int32);
+            if idx >= 0 && idx < nb && w != 0.0 {
+                mat4_accumulate(acc, sm.skeleton.skinning.get(idx as int32), w);
+                wsum = wsum + w;
+            }
+            j += 1;
+        }
+    }
+
+    if wsum <= 0.0 {
+        acc.set(0 as int32, 1.0);
+        acc.set(5 as int32, 1.0);
+        acc.set(10 as int32, 1.0);
+        acc.set(15 as int32, 1.0);
+        return;
+    }
+    i = 0;
+    while i < 16 {
+        acc.set(i as int32, acc.get(i as int32) / wsum);
+        i += 1;
+    }
+}
+
+// Affine point transform from 16 column-major floats.
+fn acc_point(m: List<float64>, p: bmath.Vec3) -> bmath.Vec3 {
+    let x = m.get(0 as int32) * p.x + m.get(4 as int32) * p.y + m.get(8 as int32) * p.z + m.get(12 as int32);
+    let y = m.get(1 as int32) * p.x + m.get(5 as int32) * p.y + m.get(9 as int32) * p.z + m.get(13 as int32);
+    let z = m.get(2 as int32) * p.x + m.get(6 as int32) * p.y + m.get(10 as int32) * p.z + m.get(14 as int32);
+    return bmath.v3(x, y, z);
+}
+
+// Normal direction: cofactor of the upper 3x3 (= det * inverse-transpose),
+// then unitized. Correct under non-uniform scale, unlike the plain linear part.
+fn acc_normal(m: List<float64>, n: bmath.Vec3) -> bmath.Vec3 {
+    let c0 = bmath.v3(m.get(0 as int32), m.get(1 as int32), m.get(2 as int32));
+    let c1 = bmath.v3(m.get(4 as int32), m.get(5 as int32), m.get(6 as int32));
+    let c2 = bmath.v3(m.get(8 as int32), m.get(9 as int32), m.get(10 as int32));
+    let r0 = bmath.v3_cross(c1, c2);
+    let r1 = bmath.v3_cross(c2, c0);
+    let r2 = bmath.v3_cross(c0, c1);
+    let x = r0.x * n.x + r1.x * n.y + r2.x * n.z;
+    let y = r0.y * n.x + r1.y * n.y + r2.y * n.z;
+    let z = r0.z * n.x + r1.z * n.y + r2.z * n.z;
+    return bmath.v3_norm(bmath.v3(x, y, z));
+}
+
+fn mesh_empty_like(src: scene.Mesh) -> scene.Mesh {
+    var positions: List<float64> = list.new();
+    var normals: List<float64> = list.new();
+    var i: int64 = 0;
+    while i < src.positions.len() {
+        positions.push(0.0);
+        i += 1;
+    }
+    i = 0;
+    while i < src.normals.len() {
+        normals.push(0.0);
+        i += 1;
+    }
+    var uvs: List<float64> = list.new();
+    i = 0;
+    while i < src.uvs.len() {
+        uvs.push(src.uvs.get(i as int32));
+        i += 1;
+    }
+    var indices: List<int64> = list.new();
+    i = 0;
+    while i < src.indices.len() {
+        indices.push(src.indices.get(i as int32));
+        i += 1;
+    }
+    return new scene.Mesh { positions: positions, normals: normals, uvs: uvs, indices: indices };
+}
+
+// Fill a pre-sized output mesh (same lengths as source): positions and normals
+// are overwritten, uvs/indices are left as the caller set them. Reuses all
+// lists, so a per-frame caller allocates nothing.
+pub fn skinned_mesh_deform_into(sm: SkinnedMesh, out: scene.Mesh) {
+    let src = sm.source;
+    let vc = src.positions.len() / 3;
+    var acc: List<float64> = list.new();
+    var k: int64 = 0;
+    while k < 16 {
+        acc.push(0.0);
+        k += 1;
+    }
+
+    var v: int64 = 0;
+    while v < vc {
+        vertex_skinning(sm, v, acc);
+        let base = v * 3;
+        let p = bmath.v3(
+            src.positions.get(base as int32),
+            src.positions.get((base + 1) as int32),
+            src.positions.get((base + 2) as int32),
+        );
+        let q = acc_point(acc, p);
+        out.positions.set(base as int32, q.x);
+        out.positions.set((base + 1) as int32, q.y);
+        out.positions.set((base + 2) as int32, q.z);
+
+        if base + 3 <= (src.normals.len() as int64) && base + 3 <= (out.normals.len() as int64) {
+            let n = bmath.v3(
+                src.normals.get(base as int32),
+                src.normals.get((base + 1) as int32),
+                src.normals.get((base + 2) as int32),
+            );
+            let r = acc_normal(acc, n);
+            out.normals.set(base as int32, r.x);
+            out.normals.set((base + 1) as int32, r.y);
+            out.normals.set((base + 2) as int32, r.z);
+        }
+        v += 1;
+    }
+}
+
+// Allocating variant: new Mesh, same topology, deformed positions/normals.
+pub fn skinned_mesh_deform(sm: SkinnedMesh) -> scene.Mesh {
+    let out = mesh_empty_like(sm.source);
+    skinned_mesh_deform_into(sm, out);
+    return out;
+}
