@@ -1,0 +1,241 @@
+// BlackEngine audio mixer core tests.
+// Pure interpreter check: small capacities and frame counts.
+
+import "../src/audio/mixer.wang" as mixer;
+
+@version("1")
+
+fn assert_close(a: float64, b: float64) {
+    let d = a - b;
+    assert(math.abs(d) < 1e-9);
+}
+
+@test
+fn bus_parent_chain_multiplies_gain() {
+    let m = mixer.mixer_new(4);
+    mixer.bus_set_volume(m, 0, 0.5);
+    mixer.bus_set_volume(m, 1, 0.5);
+    let g = mixer.mixer_snapshot(m);
+    assert_close(g.get(1 as int32), 0.25);
+    assert_close(g.get(2 as int32), 0.5);
+    assert_close(g.get(3 as int32), 0.5);
+}
+
+@test
+fn deeper_bus_chain_compounds() {
+    let m = mixer.mixer_new(2);
+    let sub = mixer.bus_add(m, "voice", 1);
+    mixer.bus_set_volume(m, 0, 0.5);
+    mixer.bus_set_volume(m, 1, 0.5);
+    mixer.bus_set_volume(m, sub, 0.5);
+    assert_close(mixer.mixer_gain(m, sub), 0.125);
+}
+
+@test
+fn mute_zeroes_bus_and_descendants() {
+    let m = mixer.mixer_new(4);
+    mixer.bus_set_volume(m, 0, 0.5);
+    mixer.bus_set_mute(m, 0, true);
+    let g = mixer.mixer_snapshot(m);
+    assert_close(g.get(1 as int32), 0.0);
+    assert_close(g.get(2 as int32), 0.0);
+
+    // Child mute only silences that subtree.
+    mixer.bus_set_mute(m, 0, false);
+    mixer.bus_set_mute(m, 1, true);
+    mixer.mixer_snapshot(m);
+    assert_close(g.get(1 as int32), 0.0);
+    assert_close(g.get(2 as int32), 0.5);
+}
+
+@test
+fn solo_rule_keeps_soloed_chain_audible() {
+    let m = mixer.mixer_new(4);
+    mixer.bus_set_solo(m, 2, true);
+    let g = mixer.mixer_snapshot(m);
+    assert_close(g.get(0 as int32), 1.0); // ancestor of the soloed bus
+    assert_close(g.get(1 as int32), 0.0);
+    assert_close(g.get(2 as int32), 1.0);
+    assert_close(g.get(3 as int32), 0.0);
+
+    // Solo a leaf: its whole parent chain stays audible.
+    let sub = mixer.bus_add(m, "voice", 1);
+    mixer.bus_set_solo(m, 2, false);
+    mixer.bus_set_solo(m, sub, true);
+    mixer.mixer_snapshot(m);
+    assert_close(g.get(0 as int32), 1.0);
+    assert_close(g.get(1 as int32), 1.0);
+    assert_close(g.get(sub as int32), 1.0);
+    assert_close(g.get(3 as int32), 0.0);
+}
+
+@test
+fn mute_wins_over_solo() {
+    let m = mixer.mixer_new(2);
+    mixer.bus_set_solo(m, 1, true);
+    mixer.bus_set_mute(m, 1, true);
+    assert_close(mixer.mixer_gain(m, 1), 0.0);
+}
+
+@test
+fn fade_in_curve_is_linear() {
+    let m = mixer.mixer_new(2);
+    let id = mixer.mixer_play(m, 1, 7, false);
+    mixer.voice_fade_in(m, id, 1.0);
+    assert_close(mixer.voice_gain(m, id), 0.0);
+    mixer.mixer_update(m, 0.25);
+    assert_close(mixer.voice_gain(m, id), 0.25);
+    mixer.mixer_update(m, 0.5);
+    assert_close(mixer.voice_gain(m, id), 0.75);
+    mixer.mixer_update(m, 0.5);
+    assert_close(mixer.voice_gain(m, id), 1.0);
+    assert_eq(mixer.voice_is_playing(m, id), true);
+}
+
+@test
+fn fade_out_recycles_non_loop_voice() {
+    let m = mixer.mixer_new(2);
+    let id = mixer.mixer_play(m, 1, 3, false);
+    mixer.voice_fade_out(m, id, 1.0);
+    mixer.mixer_update(m, 0.5);
+    assert_close(mixer.voice_gain(m, id), 0.5);
+    assert_eq(mixer.mixer_active(m), 1);
+    mixer.mixer_update(m, 0.5);
+    assert_eq(mixer.voice_is_stopped(m, id), true);
+    assert_eq(mixer.mixer_active(m), 0);
+    assert_eq(mixer.mixer_total_stopped(m), 1);
+}
+
+@test
+fn looping_voice_never_ends_on_fade() {
+    let m = mixer.mixer_new(2);
+    let id = mixer.mixer_play(m, 2, 9, true);
+    mixer.voice_fade_out(m, id, 1.0);
+    mixer.mixer_update(m, 2.0);
+    assert_eq(mixer.voice_loop(m, id), true);
+    assert_eq(mixer.voice_is_stopped(m, id), false);
+    assert_close(mixer.voice_gain(m, id), 0.0);
+    assert_eq(mixer.mixer_active(m), 1);
+}
+
+@test
+fn voice_pool_reuses_ids_without_growth() {
+    let m = mixer.mixer_new(2);
+    let voices_len = m.voices.len();
+    let free_len = m.free.len();
+    let a = mixer.mixer_play(m, 1, 1, false);
+    let b = mixer.mixer_play(m, 1, 2, false);
+    assert_eq(a, 0);
+    assert_eq(b, 1);
+    assert_eq(mixer.mixer_play(m, 1, 3, false), -1);
+    assert_eq(mixer.mixer_active(m), 2);
+    assert_eq(mixer.mixer_peak(m), 2);
+
+    mixer.voice_stop(m, a);
+    let c = mixer.mixer_play(m, 1, 4, false);
+    assert_eq(c, a); // freed slot reused, id recycled
+    assert_eq(mixer.mixer_active(m), 2);
+    assert_eq(mixer.mixer_peak(m), 2);
+    assert_eq(m.voices.len(), voices_len);
+    assert_eq(m.free.len(), free_len);
+    assert_eq(mixer.mixer_total_started(m), 3);
+    assert_eq(mixer.mixer_total_stopped(m), 1);
+}
+
+@test
+fn update_never_grows_pool() {
+    let m = mixer.mixer_new(3);
+    let id = mixer.mixer_play(m, 1, 1, false);
+    let voices_len = m.voices.len();
+    let free_len = m.free.len();
+    mixer.voice_fade_in(m, id, 0.5);
+    var i: int64 = 0;
+    while i < 100 {
+        mixer.mixer_update(m, 0.016);
+        i += 1;
+    }
+    assert_eq(m.voices.len(), voices_len);
+    assert_eq(m.free.len(), free_len);
+    assert_eq(mixer.mixer_active(m) <= mixer.mixer_capacity(m), true);
+}
+
+@test
+fn pause_freezes_fade_until_resume() {
+    let m = mixer.mixer_new(1);
+    let id = mixer.mixer_play(m, 1, 1, false);
+    mixer.voice_fade_in(m, id, 1.0);
+    mixer.mixer_update(m, 0.25);
+    mixer.voice_pause(m, id);
+    assert_eq(mixer.voice_is_paused(m, id), true);
+    mixer.mixer_update(m, 0.5);
+    assert_close(mixer.voice_gain(m, id), 0.25);
+    mixer.voice_resume(m, id);
+    assert_eq(mixer.voice_is_fading(m, id), true);
+    mixer.mixer_update(m, 0.25);
+    assert_close(mixer.voice_gain(m, id), 0.5);
+}
+
+@test
+fn voice_effective_gain_combines_bus_and_voice() {
+    let m = mixer.mixer_new(1);
+    mixer.bus_set_volume(m, 0, 0.5);
+    mixer.bus_set_volume(m, 1, 0.5);
+    let id = mixer.mixer_play(m, 1, 1, false);
+    mixer.voice_set_volume(m, id, 0.5);
+    assert_close(mixer.voice_effective_gain(m, id), 0.125);
+}
+
+@test
+fn pan_splits_left_and_right() {
+    let m = mixer.mixer_new(1);
+    let id = mixer.mixer_play(m, 1, 1, false);
+    mixer.voice_set_pan(m, id, 0.5);
+    assert_close(mixer.voice_pan_left(m, id), 0.5);
+    assert_close(mixer.voice_pan_right(m, id), 1.0);
+    mixer.voice_set_pan(m, id, -0.5);
+    assert_close(mixer.voice_pan_left(m, id), 1.0);
+    assert_close(mixer.voice_pan_right(m, id), 0.5);
+}
+
+fn run_script(m: mixer.Mixer) -> int64 {
+    let a = mixer.mixer_play(m, 1, 10, false);
+    let b = mixer.mixer_play(m, 2, 11, true);
+    mixer.voice_set_volume(m, a, 0.5);
+    mixer.voice_set_pan(m, b, -0.25);
+    mixer.voice_fade_in(m, a, 1.0);
+    mixer.voice_fade_out(m, b, 2.0);
+    var i: int64 = 0;
+    while i < 8 {
+        mixer.mixer_update(m, 0.125);
+        i += 1;
+    }
+    mixer.bus_set_volume(m, 1, 0.75);
+    mixer.bus_set_solo(m, 2, true);
+    mixer.mixer_snapshot(m);
+    return a;
+}
+
+@test
+fn two_runs_are_identical() {
+    let ma = mixer.mixer_new(4);
+    let mb = mixer.mixer_new(4);
+    let ia = run_script(ma);
+    let ib = run_script(mb);
+    assert_eq(ia, ib);
+    assert_eq(mixer.mixer_stats(ma), mixer.mixer_stats(mb));
+    let ga = mixer.mixer_snapshot(ma);
+    let gb = mixer.mixer_snapshot(mb);
+    assert_eq(ga.len(), gb.len());
+    var i: int64 = 0;
+    while i < ga.len() {
+        assert_close(ga.get(i as int32), gb.get(i as int32));
+        i += 1;
+    }
+    var v: int64 = 0;
+    while v < mixer.mixer_capacity(ma) {
+        assert_eq(mixer.voice_state(ma, v), mixer.voice_state(mb, v));
+        assert_close(mixer.voice_gain(ma, v), mixer.voice_gain(mb, v));
+        assert_close(mixer.voice_pan_left(ma, v), mixer.voice_pan_left(mb, v));
+        v += 1;
+    }
+}

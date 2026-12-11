@@ -1,0 +1,564 @@
+// BlackEngine audio mixer core — pure data / state machine, no platform audio.
+//
+// Bus tree: master (0) -> sfx / music / ui, each bus with a volume multiplier,
+// mute and solo. Effective gain of a bus is the product of the volumes along
+// its parent chain, zeroed by mute (self or any ancestor) and by the solo rule:
+// when any bus is soloed, only buses that are soloed, ancestors of a soloed
+// bus, or descendants of a soloed bus stay audible. Mute always wins.
+//
+// Voice pool: fixed capacity, preallocated Voice objects, slot ids reused
+// through a free stack. A voice carries bus, clip id, loop flag, volume, pan,
+// pitch, state (playing / paused / stopped / fading) and its fade envelope.
+//
+// update(dt) advances fades and recycles finished voices; it never allocates
+// or grows the pool. No clock, no random source: the same call sequence on the
+// same input always produces the same state.
+
+@version("1")
+
+let BUS_MASTER: int64 = 0;
+
+let VOICE_STOPPED: int64 = 0;
+let VOICE_PLAYING: int64 = 1;
+let VOICE_PAUSED: int64 = 2;
+let VOICE_FADING: int64 = 3;
+
+let FADE_NONE: int64 = 0;
+let FADE_IN: int64 = 1;
+let FADE_OUT: int64 = 2;
+
+pub class Bus {
+    name: string;
+    parent: int64; // -1 for the root (master)
+    volume: float64;
+    mute: bool;
+    solo: bool;
+}
+
+pub class Voice {
+    id: int64;
+    bus: int64;
+    clip_id: int64;
+    looping: bool;
+    state: int64;
+    volume: float64;
+    pan: float64;
+    pitch: float64;
+    fade_kind: int64;
+    fade_t: float64;
+    fade_dur: float64;
+    fade_from: float64;
+    fade_to: float64;
+    gain: float64;
+    paused_fading: bool;
+}
+
+pub class Mixer {
+    buses: List<Bus>;
+    voices: List<Voice>;
+    capacity: int64;
+    free: List<int64>;
+    free_top: int64;
+    active: int64;
+    peak: int64;
+    total_started: int64;
+    total_stopped: int64;
+    gains: List<float64>; // preallocated snapshot, one entry per bus
+}
+
+fn new_bus(name: string, parent: int64) -> Bus {
+    return new Bus { name: name, parent: parent, volume: 1.0, mute: false, solo: false };
+}
+
+fn new_voice(id: int64) -> Voice {
+    return new Voice {
+        id: id,
+        bus: 0,
+        clip_id: -1,
+        looping: false,
+        state: VOICE_STOPPED,
+        volume: 1.0,
+        pan: 0.0,
+        pitch: 1.0,
+        fade_kind: FADE_NONE,
+        fade_t: 0.0,
+        fade_dur: 0.0,
+        fade_from: 1.0,
+        fade_to: 1.0,
+        gain: 1.0,
+        paused_fading: false,
+    };
+}
+
+pub fn mixer_new(capacity: int64) -> Mixer {
+    var buses: List<Bus> = list.new();
+    buses.push(new_bus("master", -1));
+    buses.push(new_bus("sfx", BUS_MASTER));
+    buses.push(new_bus("music", BUS_MASTER));
+    buses.push(new_bus("ui", BUS_MASTER));
+
+    var voices: List<Voice> = list.new();
+    var free: List<int64> = list.new();
+    // Fill descending so the free stack hands out id 0 first.
+    var i: int64 = capacity - 1;
+    while i >= 0 {
+        voices.push(new_voice(i));
+        free.push(i);
+        i -= 1;
+    }
+    var gains: List<float64> = list.new();
+    var b: int64 = 0;
+    while b < buses.len() {
+        gains.push(1.0);
+        b += 1;
+    }
+    return new Mixer {
+        buses: buses,
+        voices: voices,
+        capacity: capacity,
+        free: free,
+        free_top: capacity,
+        active: 0,
+        peak: 0,
+        total_started: 0,
+        total_stopped: 0,
+        gains: gains,
+    };
+}
+
+pub fn mixer_capacity(m: Mixer) -> int64 {
+    return m.capacity;
+}
+
+pub fn mixer_bus_count(m: Mixer) -> int64 {
+    return m.buses.len();
+}
+
+pub fn mixer_bus_name(m: Mixer, bus: int64) -> string {
+    if bus < 0 || bus >= m.buses.len() {
+        return "";
+    }
+    return m.buses.get(bus as int32).name;
+}
+
+// Adds a child bus under an existing parent. Returns the new bus index or -1.
+pub fn bus_add(m: Mixer, name: string, parent: int64) -> int64 {
+    if parent < 0 || parent >= m.buses.len() {
+        return -1;
+    }
+    m.buses.push(new_bus(name, parent));
+    m.gains.push(1.0);
+    return m.buses.len() - 1;
+}
+
+pub fn bus_set_volume(m: Mixer, bus: int64, volume: float64) {
+    if bus < 0 || bus >= m.buses.len() {
+        return;
+    }
+    m.buses.get(bus as int32).volume = volume;
+}
+
+pub fn bus_set_mute(m: Mixer, bus: int64, mute: bool) {
+    if bus < 0 || bus >= m.buses.len() {
+        return;
+    }
+    m.buses.get(bus as int32).mute = mute;
+}
+
+pub fn bus_set_solo(m: Mixer, bus: int64, solo: bool) {
+    if bus < 0 || bus >= m.buses.len() {
+        return;
+    }
+    m.buses.get(bus as int32).solo = solo;
+}
+
+fn bus_any_solo(m: Mixer) -> bool {
+    let n = m.buses.len();
+    var i: int64 = 0;
+    while i < n {
+        if m.buses.get(i as int32).solo {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// True when a is an ancestor of b (strict walk up from b).
+fn bus_is_ancestor(m: Mixer, a: int64, b: int64) -> bool {
+    var j: int64 = b;
+    while j >= 0 {
+        if j == a {
+            return true;
+        }
+        j = m.buses.get(j as int32).parent;
+    }
+    return false;
+}
+
+fn bus_in_solo_set(m: Mixer, i: int64) -> bool {
+    let n = m.buses.len();
+    var j: int64 = 0;
+    while j < n {
+        if m.buses.get(j as int32).solo {
+            if j == i || bus_is_ancestor(m, i, j) || bus_is_ancestor(m, j, i) {
+                return true;
+            }
+        }
+        j += 1;
+    }
+    return false;
+}
+
+// Recomputes every bus's effective gain in place and returns the same list
+// (no allocation, safe to call every frame).
+pub fn mixer_snapshot(m: Mixer) -> List<float64> {
+    let solo_active = bus_any_solo(m);
+    let n = m.buses.len();
+    var i: int64 = 0;
+    while i < n {
+        var g: float64 = 1.0;
+        var j: int64 = i;
+        while j >= 0 {
+            let b = m.buses.get(j as int32);
+            if b.mute {
+                g = 0.0;
+            }
+            g = g * b.volume;
+            j = b.parent;
+        }
+        if solo_active {
+            if !bus_in_solo_set(m, i) {
+                g = 0.0;
+            }
+        }
+        m.gains.set(i as int32, g);
+        i += 1;
+    }
+    return m.gains;
+}
+
+pub fn mixer_gain(m: Mixer, bus: int64) -> float64 {
+    if bus < 0 || bus >= m.buses.len() {
+        return 0.0;
+    }
+    let g = mixer_snapshot(m);
+    return g.get(bus as int32);
+}
+
+fn voice_valid(m: Mixer, id: int64) -> bool {
+    return id >= 0 && id < m.capacity;
+}
+
+fn voice_alive_at(m: Mixer, id: int64) -> bool {
+    if !voice_valid(m, id) {
+        return false;
+    }
+    return m.voices.get(id as int32).state != VOICE_STOPPED;
+}
+
+pub fn mixer_play(m: Mixer, bus: int64, clip_id: int64, looping: bool) -> int64 {
+    if bus < 0 || bus >= m.buses.len() {
+        return -1;
+    }
+    if m.free_top == 0 {
+        return -1;
+    }
+    m.free_top -= 1;
+    let id = m.free.get(m.free_top as int32);
+    let v = m.voices.get(id as int32);
+    v.id = id;
+    v.bus = bus;
+    v.clip_id = clip_id;
+    v.looping = looping;
+    v.state = VOICE_PLAYING;
+    v.volume = 1.0;
+    v.pan = 0.0;
+    v.pitch = 1.0;
+    v.fade_kind = FADE_NONE;
+    v.fade_t = 0.0;
+    v.fade_dur = 0.0;
+    v.fade_from = 1.0;
+    v.fade_to = 1.0;
+    v.gain = 1.0;
+    v.paused_fading = false;
+    m.active += 1;
+    m.total_started += 1;
+    if m.active > m.peak {
+        m.peak = m.active;
+    }
+    return id;
+}
+
+fn voice_release(m: Mixer, id: int64) {
+    let v = m.voices.get(id as int32);
+    if v.state == VOICE_STOPPED {
+        return;
+    }
+    v.state = VOICE_STOPPED;
+    v.fade_kind = FADE_NONE;
+    v.paused_fading = false;
+    m.free.set(m.free_top as int32, id);
+    m.free_top += 1;
+    m.active -= 1;
+    m.total_stopped += 1;
+}
+
+pub fn voice_stop(m: Mixer, id: int64) {
+    if !voice_alive_at(m, id) {
+        return;
+    }
+    voice_release(m, id);
+}
+
+pub fn voice_pause(m: Mixer, id: int64) {
+    if !voice_alive_at(m, id) {
+        return;
+    }
+    let v = m.voices.get(id as int32);
+    if v.state == VOICE_PLAYING {
+        v.state = VOICE_PAUSED;
+        v.paused_fading = false;
+    } else if v.state == VOICE_FADING {
+        v.state = VOICE_PAUSED;
+        v.paused_fading = true;
+    }
+}
+
+pub fn voice_resume(m: Mixer, id: int64) {
+    if !voice_alive_at(m, id) {
+        return;
+    }
+    let v = m.voices.get(id as int32);
+    if v.state == VOICE_PAUSED {
+        if v.paused_fading {
+            v.state = VOICE_FADING;
+        } else {
+            v.state = VOICE_PLAYING;
+        }
+        v.paused_fading = false;
+    }
+}
+
+pub fn voice_set_volume(m: Mixer, id: int64, volume: float64) {
+    if !voice_alive_at(m, id) {
+        return;
+    }
+    m.voices.get(id as int32).volume = volume;
+}
+
+pub fn voice_set_pan(m: Mixer, id: int64, pan: float64) {
+    if !voice_alive_at(m, id) {
+        return;
+    }
+    m.voices.get(id as int32).pan = pan;
+}
+
+pub fn voice_set_pitch(m: Mixer, id: int64, pitch: float64) {
+    if !voice_alive_at(m, id) {
+        return;
+    }
+    m.voices.get(id as int32).pitch = pitch;
+}
+
+// Ramps gain 0 -> 1 over duration.
+pub fn voice_fade_in(m: Mixer, id: int64, duration: float64) {
+    if !voice_alive_at(m, id) {
+        return;
+    }
+    let v = m.voices.get(id as int32);
+    v.fade_kind = FADE_IN;
+    v.fade_t = 0.0;
+    v.fade_dur = duration;
+    v.fade_from = 0.0;
+    v.fade_to = 1.0;
+    v.gain = 0.0;
+    if duration <= 0.0 {
+        v.gain = 1.0;
+        v.fade_kind = FADE_NONE;
+        if v.state != VOICE_PAUSED {
+            v.state = VOICE_PLAYING;
+        }
+        return;
+    }
+    if v.state == VOICE_PAUSED {
+        v.paused_fading = true;
+    } else {
+        v.state = VOICE_FADING;
+        v.paused_fading = false;
+    }
+}
+
+// Ramps the current gain -> 0 over duration. A non-looping voice is recycled
+// when the fade completes; a looping voice keeps running at gain 0.
+pub fn voice_fade_out(m: Mixer, id: int64, duration: float64) {
+    if !voice_alive_at(m, id) {
+        return;
+    }
+    let v = m.voices.get(id as int32);
+    v.fade_kind = FADE_OUT;
+    v.fade_t = 0.0;
+    v.fade_dur = duration;
+    v.fade_from = v.gain;
+    v.fade_to = 0.0;
+    if duration <= 0.0 {
+        v.gain = 0.0;
+        v.fade_kind = FADE_NONE;
+        if v.looping {
+            if v.state != VOICE_PAUSED {
+                v.state = VOICE_PLAYING;
+            }
+        } else {
+            voice_release(m, id);
+        }
+        return;
+    }
+    if v.state == VOICE_PAUSED {
+        v.paused_fading = true;
+    } else {
+        v.state = VOICE_FADING;
+        v.paused_fading = false;
+    }
+}
+
+// Advances fades, recycles finished voices. Fixed pool: no push, no new object.
+pub fn mixer_update(m: Mixer, dt: float64) {
+    var i: int64 = 0;
+    while i < m.capacity {
+        let v = m.voices.get(i as int32);
+        if v.state == VOICE_FADING {
+            v.fade_t += dt;
+            var k: float64 = 1.0;
+            if v.fade_dur > 0.0 {
+                k = v.fade_t / v.fade_dur;
+            }
+            if k > 1.0 {
+                k = 1.0;
+            }
+            v.gain = v.fade_from + (v.fade_to - v.fade_from) * k;
+            if k >= 1.0 {
+                if v.fade_kind == FADE_OUT {
+                    if v.looping {
+                        v.gain = 0.0;
+                        v.fade_kind = FADE_NONE;
+                        v.state = VOICE_PLAYING;
+                    } else {
+                        voice_release(m, i);
+                    }
+                } else {
+                    v.gain = 1.0;
+                    v.fade_kind = FADE_NONE;
+                    v.state = VOICE_PLAYING;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+pub fn mixer_active(m: Mixer) -> int64 {
+    return m.active;
+}
+
+pub fn mixer_peak(m: Mixer) -> int64 {
+    return m.peak;
+}
+
+pub fn mixer_total_started(m: Mixer) -> int64 {
+    return m.total_started;
+}
+
+pub fn mixer_total_stopped(m: Mixer) -> int64 {
+    return m.total_stopped;
+}
+
+pub fn mixer_free_count(m: Mixer) -> int64 {
+    return m.free_top;
+}
+
+pub fn mixer_stats(m: Mixer) -> string {
+    return "active={m.active} capacity={m.capacity} started={m.total_started} stopped={m.total_stopped} peak={m.peak}";
+}
+
+pub fn voice_state(m: Mixer, id: int64) -> int64 {
+    if !voice_valid(m, id) {
+        return VOICE_STOPPED;
+    }
+    return m.voices.get(id as int32).state;
+}
+
+pub fn voice_is_playing(m: Mixer, id: int64) -> bool {
+    return voice_state(m, id) == VOICE_PLAYING;
+}
+
+pub fn voice_is_paused(m: Mixer, id: int64) -> bool {
+    return voice_state(m, id) == VOICE_PAUSED;
+}
+
+pub fn voice_is_fading(m: Mixer, id: int64) -> bool {
+    return voice_state(m, id) == VOICE_FADING;
+}
+
+pub fn voice_is_stopped(m: Mixer, id: int64) -> bool {
+    return voice_state(m, id) == VOICE_STOPPED;
+}
+
+pub fn voice_bus(m: Mixer, id: int64) -> int64 {
+    if !voice_valid(m, id) {
+        return -1;
+    }
+    return m.voices.get(id as int32).bus;
+}
+
+pub fn voice_clip(m: Mixer, id: int64) -> int64 {
+    if !voice_valid(m, id) {
+        return -1;
+    }
+    return m.voices.get(id as int32).clip_id;
+}
+
+pub fn voice_loop(m: Mixer, id: int64) -> bool {
+    if !voice_valid(m, id) {
+        return false;
+    }
+    return m.voices.get(id as int32).looping;
+}
+
+pub fn voice_gain(m: Mixer, id: int64) -> float64 {
+    if !voice_valid(m, id) {
+        return 0.0;
+    }
+    return m.voices.get(id as int32).gain;
+}
+
+// Bus gain * voice volume * fade gain. 0 for a stopped or invalid voice.
+pub fn voice_effective_gain(m: Mixer, id: int64) -> float64 {
+    if !voice_alive_at(m, id) {
+        return 0.0;
+    }
+    let v = m.voices.get(id as int32);
+    let g = mixer_snapshot(m);
+    return g.get(v.bus as int32) * v.volume * v.gain;
+}
+
+pub fn voice_pan_left(m: Mixer, id: int64) -> float64 {
+    if !voice_valid(m, id) {
+        return 0.0;
+    }
+    let pan = m.voices.get(id as int32).pan;
+    if pan > 0.0 {
+        return 1.0 - pan;
+    }
+    return 1.0;
+}
+
+pub fn voice_pan_right(m: Mixer, id: int64) -> float64 {
+    if !voice_valid(m, id) {
+        return 0.0;
+    }
+    let pan = m.voices.get(id as int32).pan;
+    if pan < 0.0 {
+        return 1.0 + pan;
+    }
+    return 1.0;
+}
