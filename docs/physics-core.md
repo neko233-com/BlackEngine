@@ -144,3 +144,11 @@ $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 ```
 
 （双端跑完后在本节填：用例数、固定 `FrameHash`、`EditorDraw` 的 `image.frame_hash`、双端一致的原始输出。）
+
+## 6. 最终验收（2026-12-12）
+
+- `wang check src/physics/physics_core.wang` → ok: 3 module(s), 159 function(s), 33 struct(s)
+- `wang test tests/physics_core.test.wang -j 1` → 15 passed, 0 failed
+- 同上 `--native` → 15 passed, 0 failed, 0 unsupported
+- FrameHash 双端一致 `1234919892`；EditorDraw frame_hash 双端一致 `-2040261809886066`
+- 修复记录：`Integrate` while 循环补 `i += 1`（此前死循环）；`MAX_BODY_ID` 与 `MAX_ID` 拆分；broadphase 排除 static/static；材质组合使用第二材质的 combine 模式；四元数构造不再钳制越界分量。
