@@ -457,6 +457,10 @@ pub fn astc_decode_image(bytes: List<int64>, w: int64, h: int64) -> Image
 // ASTC header parsing (foundation for weight-grid modes)
 pub class AstcHeader { valid: bool; is_constant: bool; weight_x: int64; weight_y: int64; dual_plane: bool; }
 pub fn astc_header(bytes: List<int64>) -> AstcHeader
+
+// core/texture_astc_weights.wang
+pub fn weight_levels(q: int64) -> int64              // 2,3,4,5,6,8,10,12,16,20,24,32
+pub fn weight_unquant(q: int64, v: int64) -> int64   // 0..64, exact ASTC table
 ```
 
 ### 4.10 `tools/mcp_registry.wang` + `editor/editor_mcp.wang`
