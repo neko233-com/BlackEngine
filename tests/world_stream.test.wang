@@ -1,0 +1,221 @@
+// World chunk streaming tests: radius sets, budgets, eviction, reuse,
+// hot reload and determinism.
+
+import "../src/scene/world_stream.wang" as stream;
+import "../src/scene/prefab.wang" as pref;
+import "../src/core/scene.wang" as scene;
+import "../src/core/bmath.wang" as bmath;
+import "../src/assets/manager.wang" as assets;
+
+@version("1")
+
+fn at(x: float64, z: float64) -> bmath.Vec3 {
+    return bmath.v3(x, 0.0, z);
+}
+
+fn cfg(radius: int64) -> stream.StreamConfig {
+    let c = stream.stream_config_new(10.0, radius);
+    c.max_queue = 64;
+    c.max_loads = 4;
+    c.max_unloads = 4;
+    c.max_applies = 4;
+    c.evict_delay = 1;
+    return c;
+}
+
+fn rig(radius: int64) -> stream.WorldStream {
+    return stream.stream_new(cfg(radius), scene.scene_new(), assets.manager_new());
+}
+
+fn one_entity_prefab(x: float64) -> pref.Prefab {
+    let p = pref.prefab_new("chunk");
+    pref.prefab_add(p, 1, "A", scene.mesh_cube(), bmath.v3(x, 0.0, 0.0), 10);
+    return p;
+}
+
+// ---------------------------------------------------------------------------
+// selection
+// ---------------------------------------------------------------------------
+
+@test
+fn rect_radius_set_is_square_and_sorted() {
+    let c = stream.stream_config_new(16.0, 2);
+    let ids = stream.stream_needed_ids(c, at(0.0, 0.0));
+    assert_eq(ids.len(), 25);
+    // distance first, then cx, then cy
+    assert_eq(ids.get(0 as int32).cx, 0);
+    assert_eq(ids.get(0 as int32).cy, 0);
+    assert_eq(ids.get(1 as int32).cx, -1);
+    assert_eq(ids.get(1 as int32).cy, 0);
+    assert_eq(ids.get(2 as int32).cx, 0);
+    assert_eq(ids.get(2 as int32).cy, -1);
+    assert_eq(ids.get(4 as int32).cx, 1);
+    assert_eq(ids.get(4 as int32).cy, 0);
+    // same input -> identical order
+    let again = stream.stream_needed_ids(c, at(0.0, 0.0));
+    assert_eq(again.get(4 as int32).cx, ids.get(4 as int32).cx);
+}
+
+@test
+fn chunk_coord_floors_negative_world_positions() {
+    let c = stream.stream_config_new(16.0, 1);
+    let ids = stream.stream_needed_ids(c, at(35.0, -5.0));
+    assert_eq(ids.get(0 as int32).cx, 2);
+    assert_eq(ids.get(0 as int32).cy, -1);
+}
+
+@test
+fn ring_radius_set_excludes_the_center() {
+    let c = stream.stream_config_new(16.0, 2);
+    stream.stream_config_ring(c, 1);
+    let ids = stream.stream_needed_ids(c, at(0.0, 0.0));
+    assert_eq(ids.len(), 12);
+    var i: int64 = 0;
+    while i < ids.len() {
+        let id = ids.get(i as int32);
+        assert(id.cx != 0 || id.cy != 0);
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// budgets and queue
+// ---------------------------------------------------------------------------
+
+@test
+fn load_budget_limits_per_tick() {
+    let ws = rig(2);
+    ws.cfg.max_loads = 3;
+    let t1 = stream.stream_tick(ws, at(0.0, 0.0), 0.016);
+    assert_eq(t1.loads, 3);
+    assert_eq(stream.stream_loaded_count(ws), 3);
+    assert_eq(stream.stream_loading_count(ws), 22);
+    let t2 = stream.stream_tick(ws, at(0.0, 0.0), 0.016);
+    assert_eq(t2.loads, 3);
+    assert_eq(stream.stream_total_loads(ws), 6);
+}
+
+@test
+fn queue_is_bounded() {
+    let ws = rig(2);
+    ws.cfg.max_queue = 5;
+    ws.cfg.max_loads = 0;
+    let t = stream.stream_tick(ws, at(0.0, 0.0), 0.016);
+    assert_eq(t.queued, 5);
+    assert_eq(t.dropped, 20);
+    assert_eq(stream.stream_loading_count(ws), 5);
+    assert_eq(stream.stream_loaded_count(ws), 0);
+}
+
+@test
+fn loaded_chunk_is_not_loaded_twice() {
+    let ws = rig(0);
+    let id = stream.chunk_id(0, 0);
+    stream.stream_tick(ws, at(0.0, 0.0), 0.1);
+    assert_eq(stream.stream_chunk_state(ws, id), "loaded");
+    assert_eq(stream.stream_chunk_refs(ws, id), 1);
+    let t = stream.stream_tick(ws, at(0.0, 0.0), 0.1);
+    assert_eq(t.loads, 0);
+    assert_eq(stream.stream_total_loads(ws), 1);
+    assert_eq(stream.stream_chunk_count(ws), 1);
+}
+
+// ---------------------------------------------------------------------------
+// eviction and reuse
+// ---------------------------------------------------------------------------
+
+@test
+fn leaving_radius_evicts_after_delay_then_reloads() {
+    let ws = rig(0);
+    let id = stream.chunk_id(0, 0);
+    stream.stream_tick(ws, at(0.0, 0.0), 0.1);
+    assert_eq(stream.stream_chunk_state(ws, id), "loaded");
+
+    // evict_delay = 1: the first frame out of range is deferred
+    let t1 = stream.stream_tick(ws, at(1000.0, 0.0), 0.1);
+    assert_eq(t1.unloads, 0);
+    assert_eq(stream.stream_chunk_state(ws, id), "loaded");
+
+    let t2 = stream.stream_tick(ws, at(1000.0, 0.0), 0.1);
+    assert_eq(t2.unloads, 1);
+    assert_eq(stream.stream_chunk_state(ws, id), "evicted");
+    assert_eq(stream.stream_total_unloads(ws), 1);
+
+    let t3 = stream.stream_tick(ws, at(0.0, 0.0), 0.1);
+    assert_eq(t3.loads, 1);
+    assert_eq(stream.stream_chunk_state(ws, id), "loaded");
+}
+
+@test
+fn unload_budget_limits_per_tick() {
+    let ws = rig(1);
+    ws.cfg.max_loads = 32;
+    ws.cfg.max_unloads = 2;
+    ws.cfg.evict_delay = 0;
+    stream.stream_tick(ws, at(0.0, 0.0), 0.1);
+    assert_eq(stream.stream_loaded_count(ws), 9);
+
+    ws.cfg.max_loads = 0;
+    let t = stream.stream_tick(ws, at(1000.0, 0.0), 0.1);
+    assert_eq(t.unloads, 2);
+    assert_eq(stream.stream_loaded_count(ws), 7);
+    assert_eq(stream.stream_total_unloads(ws), 2);
+}
+
+// ---------------------------------------------------------------------------
+// hot reload
+// ---------------------------------------------------------------------------
+
+@test
+fn same_path_change_marks_dirty_and_applies() {
+    let ws = rig(0);
+    let id = stream.chunk_id(0, 0);
+    stream.stream_source_set(ws, "chunks/a.yaml", one_entity_prefab(0.0));
+    stream.stream_bind(ws, id, "chunks/a.yaml");
+    stream.stream_tick(ws, at(0.0, 0.0), 0.1);
+    assert_eq(ws.sc.entities.len(), 1);
+    assert_eq(ws.sc.entities.get(0 as int32).transform.position.x, 0.0);
+
+    stream.stream_source_set(ws, "chunks/a.yaml", one_entity_prefab(5.0));
+    assert_eq(stream.stream_dirty_count(ws), 1);
+    assert_eq(stream.stream_chunk_dirty(ws, id), true);
+    let dirty = stream.stream_dirty_ids(ws);
+    assert_eq(dirty.len(), 1);
+    assert_eq(dirty.get(0 as int32).cx, 0);
+
+    let t = stream.stream_tick(ws, at(0.0, 0.0), 0.1);
+    assert_eq(t.applies, 1);
+    assert_eq(t.modified, 1);
+    assert_eq(stream.stream_dirty_count(ws), 0);
+    assert_eq(stream.stream_total_applies(ws), 1);
+    assert_eq(ws.sc.entities.get(0 as int32).transform.position.x, 5.0);
+}
+
+// ---------------------------------------------------------------------------
+// determinism
+// ---------------------------------------------------------------------------
+
+fn scenario() -> string {
+    let ws = rig(2);
+    ws.cfg.max_loads = 3;
+    ws.cfg.max_unloads = 2;
+    stream.stream_source_set(ws, "a", one_entity_prefab(0.0));
+    stream.stream_bind(ws, stream.chunk_id(0, 0), "a");
+    stream.stream_bind(ws, stream.chunk_id(1, 0), "a");
+    var i: int64 = 0;
+    while i < 6 {
+        stream.stream_tick(ws, at(5.0, 5.0), 0.016);
+        i += 1;
+    }
+    i = 0;
+    while i < 3 {
+        stream.stream_tick(ws, at(500.0, 500.0), 0.016);
+        i += 1;
+    }
+    return stream.stream_stats(ws);
+}
+
+@test
+fn two_runs_are_identical() {
+    assert_eq(scenario(), scenario());
+}

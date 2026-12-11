@@ -1,0 +1,656 @@
+// BlackEngine - large-world chunk streaming.
+//
+// Model:
+//   ChunkId    integer grid coordinate (cx, cy) on the XZ plane.
+//   Chunk      one local Prefab (built from a Doc/YAML chunk through
+//              prefab_from_scene) plus its state:
+//              "unloaded" -> "loading" -> "loaded" -> "evicted" -> ...
+//              A loaded chunk owns one PrefabInstance and a refcount.
+//   ChunkSource path -> Prefab + version. Replacing the content of a path
+//              bumps the version and marks every loaded chunk bound to that
+//              path dirty (hot reload).
+//   WorldStream the registry, the bounded load queue, the per-tick budgets
+//              and the statistics.
+//
+// Frame semantics (stream_tick is a pure (state, view, dt) transition):
+//   1. refs are reset, then every chunk inside the view radius gets refs = 1.
+//      A chunk that was loaded and is needed again before eviction is reused
+//      (no reload).
+//   2. needed chunks in state unloaded/evicted are appended to the bounded
+//      queue while it has room; the queue is sorted by (distance, then id).
+//   3. up to max_loads chunks are instantiated from the queue front.
+//   4. dirty loaded chunks are reconciled with prefab_apply, up to
+//      max_applies per tick.
+//   5. chunks with refs = 0 that stayed out of the view for more than
+//      evict_delay frames are despawned, up to max_unloads per tick, also
+//      sorted by (distance, then id).
+//
+// No wall clock, no random source: the only inputs are the stream state, the
+// view center and dt (accepted for signature parity, never read).
+
+import "../core/scene.wang" as scene;
+import "../core/bmath.wang" as bmath;
+import "../assets/manager.wang" as assets;
+import "prefab.wang" as prefab;
+
+@version("1")
+
+// ---------------------------------------------------------------------------
+// ids
+// ---------------------------------------------------------------------------
+
+pub class ChunkId {
+    cx: int64;
+    cy: int64;
+}
+
+pub fn chunk_id(cx: int64, cy: int64) -> ChunkId {
+    return new ChunkId { cx: cx, cy: cy };
+}
+
+pub fn chunk_eq(a: ChunkId, b: ChunkId) -> bool {
+    return a.cx == b.cx && a.cy == b.cy;
+}
+
+fn dist2(a: ChunkId, vx: int64, vy: int64) -> int64 {
+    let dx = a.cx - vx;
+    let dy = a.cy - vy;
+    return dx * dx + dy * dy;
+}
+
+// Deterministic order: nearest first, ties broken by cx then cy.
+fn id_less(a: ChunkId, b: ChunkId, vx: int64, vy: int64) -> bool {
+    let da = dist2(a, vx, vy);
+    let db = dist2(b, vx, vy);
+    if da != db {
+        return da < db;
+    }
+    if a.cx != b.cx {
+        return a.cx < b.cx;
+    }
+    return a.cy < b.cy;
+}
+
+// Insertion sort (List has no sort builtin). Stable and allocation-free.
+fn id_sort(v: List<ChunkId>, vx: int64, vy: int64) {
+    var n = v.len();
+    var i: int64 = 1;
+    while i < n {
+        let key = v.get(i as int32);
+        var j = i - 1;
+        while j >= 0 && id_less(key, v.get(j as int32), vx, vy) {
+            let k = j + 1;
+            v.set(k as int32, v.get(j as int32));
+            j -= 1;
+        }
+        let k2 = j + 1;
+        v.set(k2 as int32, key);
+        i += 1;
+    }
+}
+
+// Floor division of a world coordinate into a chunk coordinate. Integer
+// division truncates toward zero, so negative coordinates need one step down.
+fn chunk_coord(v: float64, size: float64) -> int64 {
+    let q = v / size;
+    var i = q as int64;
+    if q < 0.0 {
+        let f = i as float64;
+        if f != q {
+            i -= 1;
+        }
+    }
+    return i;
+}
+
+// ---------------------------------------------------------------------------
+// config
+// ---------------------------------------------------------------------------
+
+pub class StreamConfig {
+    chunk_size: float64;
+    radius: int64;      // outer radius in chunks
+    inner: int64;       // ring mode: skip chunks closer than this
+    mode: string;       // "rect" | "ring"
+    max_queue: int64;   // bounded load queue
+    max_loads: int64;   // per tick
+    max_unloads: int64; // per tick
+    max_applies: int64; // hot-reload applies per tick
+    evict_delay: int64; // extra frames a chunk stays after leaving the view
+}
+
+pub fn stream_config_new(chunk_size: float64, radius: int64) -> StreamConfig {
+    return new StreamConfig {
+        chunk_size: chunk_size,
+        radius: radius,
+        inner: 0,
+        mode: "rect",
+        max_queue: 32,
+        max_loads: 4,
+        max_unloads: 4,
+        max_applies: 4,
+        evict_delay: 1
+    };
+}
+
+// Switch the selection to a ring: inner <= distance <= radius.
+pub fn stream_config_ring(cfg: StreamConfig, inner: int64) -> StreamConfig {
+    cfg.mode = "ring";
+    cfg.inner = inner;
+    return cfg;
+}
+
+// The needed chunk set for a view center, in (distance, id) order.
+pub fn stream_needed_ids(cfg: StreamConfig, center: bmath.Vec3) -> List<ChunkId> {
+    let vx = chunk_coord(center.x, cfg.chunk_size);
+    let vy = chunk_coord(center.z, cfg.chunk_size);
+    var out: List<ChunkId> = list.new();
+    var dx: int64 = -cfg.radius;
+    while dx <= cfg.radius {
+        var dy: int64 = -cfg.radius;
+        while dy <= cfg.radius {
+            var keep = true;
+            if cfg.mode == "ring" {
+                let d2 = dx * dx + dy * dy;
+                if d2 < cfg.inner * cfg.inner || d2 > cfg.radius * cfg.radius {
+                    keep = false;
+                }
+            }
+            if keep {
+                out.push(new ChunkId { cx: vx + dx, cy: vy + dy });
+            }
+            dy += 1;
+        }
+        dx += 1;
+    }
+    id_sort(out, vx, vy);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// chunk / source / stream
+// ---------------------------------------------------------------------------
+
+pub class Chunk {
+    id: ChunkId;
+    path: string;
+    state: string;   // unloaded | loading | loaded | evicted
+    prefab: prefab.Prefab;
+    inst: prefab.PrefabInstance;
+    refs: int64;
+    version: int64;
+    dirty: bool;
+    last_needed: int64;
+}
+
+pub class ChunkSource {
+    path: string;
+    prefab: prefab.Prefab;
+    version: int64;
+}
+
+pub class StreamTick {
+    frame: int64;
+    loads: int64;
+    unloads: int64;
+    applies: int64;
+    queued: int64;
+    dropped: int64;
+    added: int64;
+    modified: int64;
+    removed: int64;
+    assets_swapped: int64;
+}
+
+pub class WorldStream {
+    cfg: StreamConfig;
+    chunks: List<Chunk>;
+    queue: List<ChunkId>;
+    sources: List<ChunkSource>;
+    sc: scene.Scene;
+    mgr: assets.AssetManager;
+    next_id: int64;
+    frame: int64;
+    total_loads: int64;
+    total_unloads: int64;
+    total_applies: int64;
+    dropped: int64;
+}
+
+pub fn stream_new(cfg: StreamConfig, sc: scene.Scene, mgr: assets.AssetManager) -> WorldStream {
+    return new WorldStream {
+        cfg: cfg,
+        chunks: list.new(),
+        queue: list.new(),
+        sources: list.new(),
+        sc: sc,
+        mgr: mgr,
+        next_id: 1,
+        frame: 0,
+        total_loads: 0,
+        total_unloads: 0,
+        total_applies: 0,
+        dropped: 0
+    };
+}
+
+fn empty_instance() -> prefab.PrefabInstance {
+    return new prefab.PrefabInstance {
+        prefab_name: "",
+        entries: list.new(),
+        overrides: list.new(),
+        next_id: 0
+    };
+}
+
+pub fn stream_chunk_index(ws: WorldStream, id: ChunkId) -> int64 {
+    var i: int64 = 0;
+    while i < ws.chunks.len() {
+        if chunk_eq(ws.chunks.get(i as int32).id, id) {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn stream_ensure(ws: WorldStream, id: ChunkId) -> int64 {
+    let found = stream_chunk_index(ws, id);
+    if found >= 0 {
+        return found;
+    }
+    ws.chunks.push(new Chunk {
+        id: id,
+        path: "",
+        state: "unloaded",
+        prefab: prefab.prefab_new(""),
+        inst: empty_instance(),
+        refs: 0,
+        version: 0,
+        dirty: false,
+        last_needed: 0
+    });
+    return ws.chunks.len() - 1;
+}
+
+fn stream_queue_index(ws: WorldStream, id: ChunkId) -> int64 {
+    var i: int64 = 0;
+    while i < ws.queue.len() {
+        if chunk_eq(ws.queue.get(i as int32), id) {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn stream_source_index(ws: WorldStream, path: string) -> int64 {
+    var i: int64 = 0;
+    while i < ws.sources.len() {
+        if ws.sources.get(i as int32).path == path {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn stream_source_prefab(ws: WorldStream, path: string) -> prefab.Prefab {
+    let i = stream_source_index(ws, path);
+    if i < 0 {
+        return prefab.prefab_new("");
+    }
+    return ws.sources.get(i as int32).prefab;
+}
+
+pub fn stream_source_version(ws: WorldStream, path: string) -> int64 {
+    let i = stream_source_index(ws, path);
+    if i < 0 {
+        return 0;
+    }
+    return ws.sources.get(i as int32).version;
+}
+
+// Publish (or replace) the content of a path. Every loaded chunk bound to it
+// is marked dirty; the next stream_tick reconciles it with prefab_apply.
+// Returns the new version (first publish is 1).
+pub fn stream_source_set(ws: WorldStream, path: string, p: prefab.Prefab) -> int64 {
+    let i = stream_source_index(ws, path);
+    var ver: int64 = 1;
+    if i >= 0 {
+        let s = ws.sources.get(i as int32);
+        s.prefab = p;
+        s.version += 1;
+        ver = s.version;
+    } else {
+        ws.sources.push(new ChunkSource { path: path, prefab: p, version: 1 });
+    }
+    var k: int64 = 0;
+    while k < ws.chunks.len() {
+        let ch = ws.chunks.get(k as int32);
+        if ch.path == path && ch.state == "loaded" {
+            ch.prefab = p;
+            ch.dirty = true;
+        }
+        k += 1;
+    }
+    return ver;
+}
+
+// Point a chunk at a content path. Rebinding a loaded chunk hot-swaps it.
+pub fn stream_bind(ws: WorldStream, id: ChunkId, path: string) -> bool {
+    let ci = stream_ensure(ws, id);
+    let ch = ws.chunks.get(ci as int32);
+    if ch.path == path {
+        return false;
+    }
+    ch.path = path;
+    if ch.state == "loaded" {
+        ch.prefab = stream_source_prefab(ws, path);
+        ch.dirty = true;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// state accessors
+// ---------------------------------------------------------------------------
+
+pub fn stream_chunk_state(ws: WorldStream, id: ChunkId) -> string {
+    let i = stream_chunk_index(ws, id);
+    if i < 0 {
+        return "";
+    }
+    return ws.chunks.get(i as int32).state;
+}
+
+pub fn stream_chunk_refs(ws: WorldStream, id: ChunkId) -> int64 {
+    let i = stream_chunk_index(ws, id);
+    if i < 0 {
+        return 0;
+    }
+    return ws.chunks.get(i as int32).refs;
+}
+
+pub fn stream_chunk_dirty(ws: WorldStream, id: ChunkId) -> bool {
+    let i = stream_chunk_index(ws, id);
+    if i < 0 {
+        return false;
+    }
+    return ws.chunks.get(i as int32).dirty;
+}
+
+pub fn stream_chunk_count(ws: WorldStream) -> int64 {
+    return ws.chunks.len();
+}
+
+pub fn stream_loaded_count(ws: WorldStream) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while i < ws.chunks.len() {
+        if ws.chunks.get(i as int32).state == "loaded" {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+pub fn stream_loading_count(ws: WorldStream) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while i < ws.chunks.len() {
+        if ws.chunks.get(i as int32).state == "loading" {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+pub fn stream_evicted_count(ws: WorldStream) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while i < ws.chunks.len() {
+        if ws.chunks.get(i as int32).state == "evicted" {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+pub fn stream_dirty_count(ws: WorldStream) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while i < ws.chunks.len() {
+        if ws.chunks.get(i as int32).dirty {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+pub fn stream_dirty_ids(ws: WorldStream) -> List<ChunkId> {
+    var out: List<ChunkId> = list.new();
+    var i: int64 = 0;
+    while i < ws.chunks.len() {
+        let ch = ws.chunks.get(i as int32);
+        if ch.dirty {
+            out.push(ch.id);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn stream_total_loads(ws: WorldStream) -> int64 {
+    return ws.total_loads;
+}
+
+pub fn stream_total_unloads(ws: WorldStream) -> int64 {
+    return ws.total_unloads;
+}
+
+pub fn stream_total_applies(ws: WorldStream) -> int64 {
+    return ws.total_applies;
+}
+
+fn i_text(v: int64) -> string {
+    var x = v;
+    var neg = false;
+    if x < 0 {
+        neg = true;
+        x = -x;
+    }
+    if x == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    var parts: List<int64> = list.new();
+    while x > 0 {
+        parts.push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    if neg {
+        out = "-";
+    }
+    var k = parts.len() - 1;
+    while k >= 0 {
+        out = out + digits.substr(parts.get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
+
+pub fn stream_stats(ws: WorldStream) -> string {
+    return "loaded=" + i_text(stream_loaded_count(ws))
+        + " loading=" + i_text(stream_loading_count(ws))
+        + " evicted=" + i_text(stream_evicted_count(ws))
+        + " loads=" + i_text(ws.total_loads)
+        + " unloads=" + i_text(ws.total_unloads)
+        + " applies=" + i_text(ws.total_applies)
+        + " dirty=" + i_text(stream_dirty_count(ws));
+}
+
+// ---------------------------------------------------------------------------
+// per-tick transitions
+// ---------------------------------------------------------------------------
+
+fn stream_load(ws: WorldStream, ch: Chunk) {
+    let p = stream_source_prefab(ws, ch.path);
+    ch.prefab = p;
+    ch.inst = prefab.prefab_instantiate(p, ws.sc, ws.mgr, ws.next_id);
+    ws.next_id = ch.inst.next_id;
+    ch.version = stream_source_version(ws, ch.path);
+    ch.state = "loaded";
+    ch.dirty = false;
+    ws.total_loads += 1;
+}
+
+fn stream_unload(ws: WorldStream, ch: Chunk) {
+    // Reconcile against an empty template: prefab_apply despawns every entry
+    // and releases its asset handle through the manager.
+    let empty = prefab.prefab_new("");
+    prefab.prefab_apply(empty, ch.inst, ws.sc, ws.mgr);
+    ch.state = "evicted";
+    ch.dirty = false;
+    ws.total_unloads += 1;
+}
+
+// One frame for one view. dt is part of the signature for callers that drive
+// this from a fixed-step loop; it is intentionally not read.
+pub fn stream_tick(ws: WorldStream, center: bmath.Vec3, dt: float64) -> StreamTick {
+    ws.frame += 1;
+    let vx = chunk_coord(center.x, ws.cfg.chunk_size);
+    let vy = chunk_coord(center.z, ws.cfg.chunk_size);
+    let needed = stream_needed_ids(ws.cfg, center);
+    let tk = new StreamTick {
+        frame: ws.frame,
+        loads: 0,
+        unloads: 0,
+        applies: 0,
+        queued: 0,
+        dropped: 0,
+        added: 0,
+        modified: 0,
+        removed: 0,
+        assets_swapped: 0
+    };
+
+    // 1. refcounts: every chunk loses its reference, needed ones take one.
+    var i: int64 = 0;
+    while i < ws.chunks.len() {
+        ws.chunks.get(i as int32).refs = 0;
+        i += 1;
+    }
+    i = 0;
+    while i < needed.len() {
+        let id = needed.get(i as int32);
+        let ci = stream_ensure(ws, id);
+        let ch = ws.chunks.get(ci as int32);
+        ch.refs = 1;
+        ch.last_needed = ws.frame;
+        i += 1;
+    }
+
+    // 2. fill the bounded queue in deterministic order.
+    i = 0;
+    while i < needed.len() {
+        let id = needed.get(i as int32);
+        let ch = ws.chunks.get(stream_chunk_index(ws, id) as int32);
+        if ch.state == "unloaded" || ch.state == "evicted" {
+            if stream_queue_index(ws, id) < 0 {
+                if ws.queue.len() < ws.cfg.max_queue {
+                    ws.queue.push(id);
+                    ch.state = "loading";
+                } else {
+                    ws.dropped += 1;
+                    tk.dropped += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // Drop queued chunks that left the view before they were loaded.
+    var q: int64 = 0;
+    while q < ws.queue.len() {
+        let ch = ws.chunks.get(stream_chunk_index(ws, ws.queue.get(q as int32)) as int32);
+        if ch.refs == 0 {
+            ch.state = "unloaded";
+            ws.queue.remove(q as int32);
+        } else {
+            q += 1;
+        }
+    }
+    id_sort(ws.queue, vx, vy);
+
+    // 3. load budget.
+    i = 0;
+    while ws.queue.len() > 0 && i < ws.cfg.max_loads {
+        let id = ws.queue.get(0 as int32);
+        ws.queue.remove(0 as int32);
+        let ch = ws.chunks.get(stream_chunk_index(ws, id) as int32);
+        if ch.refs > 0 {
+            stream_load(ws, ch);
+            tk.loads += 1;
+            i += 1;
+        } else {
+            ch.state = "unloaded";
+        }
+    }
+
+    // 4. hot reload: reconcile dirty chunks, bounded and deterministic.
+    var dirty_ids: List<ChunkId> = list.new();
+    i = 0;
+    while i < ws.chunks.len() {
+        let ch = ws.chunks.get(i as int32);
+        if ch.state == "loaded" && ch.dirty {
+            dirty_ids.push(ch.id);
+        }
+        i += 1;
+    }
+    id_sort(dirty_ids, vx, vy);
+    i = 0;
+    while i < dirty_ids.len() && i < ws.cfg.max_applies {
+        let ch = ws.chunks.get(stream_chunk_index(ws, dirty_ids.get(i as int32)) as int32);
+        if ch.state == "loaded" && ch.dirty {
+            let d = prefab.prefab_apply(ch.prefab, ch.inst, ws.sc, ws.mgr);
+            ch.dirty = false;
+            ws.total_applies += 1;
+            tk.applies += 1;
+            tk.added += d.added;
+            tk.modified += d.modified;
+            tk.removed += d.removed;
+            tk.assets_swapped += d.assets_swapped;
+        }
+        i += 1;
+    }
+
+    // 5. unload budget: out of view, refcount 0, past the eviction delay.
+    var victims: List<ChunkId> = list.new();
+    i = 0;
+    while i < ws.chunks.len() {
+        let ch = ws.chunks.get(i as int32);
+        if ch.state == "loaded" && ch.refs == 0 && ws.frame - ch.last_needed > ws.cfg.evict_delay {
+            victims.push(ch.id);
+        }
+        i += 1;
+    }
+    id_sort(victims, vx, vy);
+    i = 0;
+    while i < victims.len() && i < ws.cfg.max_unloads {
+        let ch = ws.chunks.get(stream_chunk_index(ws, victims.get(i as int32)) as int32);
+        if ch.state == "loaded" && ch.refs == 0 {
+            stream_unload(ws, ch);
+            tk.unloads += 1;
+        }
+        i += 1;
+    }
+
+    tk.queued = ws.queue.len() as int64;
+    return tk;
+}
