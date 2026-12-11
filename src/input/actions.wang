@@ -1,0 +1,678 @@
+// BlackEngine input abstraction - Action Map + bindings.
+//
+// Pure Wang: no host window, no wall clock, no random source. The caller feeds
+// the currently down key/button tokens into map_update (or router_update) once
+// per frame and reads held / pressed / released / value / x / y from the
+// resulting action state. Analog sources (gamepad sticks, mouse axes) are fed
+// through map_set_axis / map_set_mouse before the update.
+//
+// Binding kinds:
+//   key | button  digital token, active while the token is in down_keys
+//   axis          analog source by name, value in [-1, 1]
+//   mouse_x/_y    analog source named mouse_x / mouse_y
+//
+// A binding also has a channel (scalar | x | y) and a scale. An action with any
+// x/y binding is a vector action (WASD -> 2D axis): the vector is normalized to
+// length <= 1 and its magnitude is exposed as value. Otherwise value is the
+// scalar sum clamped to [-1, 1]. Dead zone is applied after normalization.
+//
+// Edge semantics: an action is active when its filtered output is non-zero.
+// pressed is the rising edge and released the falling edge, so a key held
+// across frames never re-triggers pressed (key-repeat filtering). Duplicate
+// tokens in down_keys are ignored.
+//
+// Determinism: bindings are summed in insertion order; there are no hash maps,
+// no clock reads and no random source.
+
+@version("1")
+
+let KIND_KEY: string = "key";
+let KIND_BUTTON: string = "button";
+let KIND_AXIS: string = "axis";
+let KIND_MOUSE_X: string = "mouse_x";
+let KIND_MOUSE_Y: string = "mouse_y";
+
+let CH_SCALAR: string = "scalar";
+let CH_X: string = "x";
+let CH_Y: string = "y";
+
+let AXIS_MOUSE_X: string = "mouse_x";
+let AXIS_MOUSE_Y: string = "mouse_y";
+
+// One source -> action contribution.
+pub class Binding {
+    kind: string;
+    source: string;
+    channel: string;
+    scale: float64;
+}
+
+// Named analog source value (gamepad stick, mouse delta, trigger, ...).
+pub class AxisState {
+    name: string;
+    value: float64;
+}
+
+// Computed state of one action for the current frame.
+pub class ActionState {
+    name: string;
+    bindings: List<Binding>;
+    held: bool;
+    pressed: bool;
+    released: bool;
+    prev_active: bool;
+    value: float64;
+    x: float64;
+    y: float64;
+    dead_zone: float64;
+}
+
+// A named set of actions plus its analog sources.
+pub class ActionMap {
+    name: string;
+    actions: List<ActionState>;
+    axes: List<AxisState>;
+    enabled: bool;
+    blocking: bool;
+    updates: int64;
+}
+
+// 2D action output.
+pub class ActionAxis {
+    x: float64;
+    y: float64;
+}
+
+// Priority stack of maps: later entries are on top. Blocking maps consume the
+// key tokens they reference so lower maps never see them.
+pub class ActionRouter {
+    maps: List<ActionMap>;
+}
+
+// ---------------------------------------------------------------------------
+// scalar helpers
+// ---------------------------------------------------------------------------
+
+fn clampf(v: float64, lo: float64, hi: float64) -> float64 {
+    if v < lo {
+        return lo;
+    }
+    if v > hi {
+        return hi;
+    }
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+// bindings
+// ---------------------------------------------------------------------------
+
+pub fn bind_key(key: string) -> Binding {
+    return new Binding { kind: KIND_KEY, source: key, channel: CH_SCALAR, scale: 1.0 };
+}
+
+pub fn bind_button(button: string) -> Binding {
+    return new Binding { kind: KIND_BUTTON, source: button, channel: CH_SCALAR, scale: 1.0 };
+}
+
+pub fn bind_axis(axis: string) -> Binding {
+    return new Binding { kind: KIND_AXIS, source: axis, channel: CH_SCALAR, scale: 1.0 };
+}
+
+pub fn bind_mouse_x() -> Binding {
+    return new Binding { kind: KIND_MOUSE_X, source: "x", channel: CH_SCALAR, scale: 1.0 };
+}
+
+pub fn bind_mouse_y() -> Binding {
+    return new Binding { kind: KIND_MOUSE_Y, source: "y", channel: CH_SCALAR, scale: 1.0 };
+}
+
+// Key contribution to one channel of a vector action (WASD composite).
+pub fn bind_key_channel(key: string, channel: string, scale: float64) -> Binding {
+    return new Binding { kind: KIND_KEY, source: key, channel: channel, scale: scale };
+}
+
+// Analog contribution to one channel of a vector action.
+pub fn bind_axis_channel(axis: string, channel: string, scale: float64) -> Binding {
+    return new Binding { kind: KIND_AXIS, source: axis, channel: channel, scale: scale };
+}
+
+// ---------------------------------------------------------------------------
+// ActionMap construction
+// ---------------------------------------------------------------------------
+
+pub fn map_new(name: string) -> ActionMap {
+    return new ActionMap {
+        name: name,
+        actions: list.new(),
+        axes: list.new(),
+        enabled: true,
+        blocking: false,
+        updates: 0,
+    };
+}
+
+pub fn map_action_index(m: ActionMap, name: string) -> int64 {
+    var i: int32 = 0;
+    let n = m.actions.len();
+    while i < n {
+        if m.actions.get(i).name == name {
+            return i as int64;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// Add an action if absent; returns its index.
+pub fn map_add_action(m: ActionMap, name: string) -> int64 {
+    let existing = map_action_index(m, name);
+    if existing >= 0 {
+        return existing;
+    }
+    let a = new ActionState {
+        name: name,
+        bindings: list.new(),
+        held: false,
+        pressed: false,
+        released: false,
+        prev_active: false,
+        value: 0.0,
+        x: 0.0,
+        y: 0.0,
+        dead_zone: 0.0,
+    };
+    m.actions.push(a);
+    let n = m.actions.len();
+    return n as int64 - 1;
+}
+
+pub fn map_action_count(m: ActionMap) -> int64 {
+    let n = m.actions.len();
+    return n as int64;
+}
+
+// Attach a binding to an action (creates the action when needed).
+pub fn map_bind(m: ActionMap, action: string, b: Binding) -> void {
+    let idx = map_add_action(m, action);
+    let a = m.actions.get(idx as int32);
+    a.bindings.push(b);
+}
+
+pub fn map_bind_key(m: ActionMap, action: string, key: string) -> void {
+    map_bind(m, action, bind_key(key));
+}
+
+pub fn map_bind_button(m: ActionMap, action: string, button: string) -> void {
+    map_bind(m, action, bind_button(button));
+}
+
+pub fn map_bind_axis(m: ActionMap, action: string, axis: string) -> void {
+    map_bind(m, action, bind_axis(axis));
+}
+
+pub fn map_bind_axis_channel(m: ActionMap, action: string, axis: string, channel: string, scale: float64) -> void {
+    map_bind(m, action, bind_axis_channel(axis, channel, scale));
+}
+
+pub fn map_bind_key_channel(m: ActionMap, action: string, key: string, channel: string, scale: float64) -> void {
+    map_bind(m, action, bind_key_channel(key, channel, scale));
+}
+
+pub fn map_bind_mouse_x(m: ActionMap, action: string) -> void {
+    map_bind(m, action, bind_mouse_x());
+}
+
+pub fn map_bind_mouse_y(m: ActionMap, action: string) -> void {
+    map_bind(m, action, bind_mouse_y());
+}
+
+// Combined mouse vector: mouse x -> x channel, mouse y -> y channel.
+pub fn map_bind_mouse_xy(m: ActionMap, action: string) -> void {
+    map_bind(m, action, new Binding { kind: KIND_MOUSE_X, source: "x", channel: CH_X, scale: 1.0 });
+    map_bind(m, action, new Binding { kind: KIND_MOUSE_Y, source: "y", channel: CH_Y, scale: 1.0 });
+}
+
+// Composite 2D axis: up is +y, down is -y, left is -x, right is +x.
+pub fn map_bind_key2d(m: ActionMap, action: string, up: string, down: string, left: string, right: string) -> void {
+    map_bind(m, action, bind_key_channel(up, CH_Y, 1.0));
+    map_bind(m, action, bind_key_channel(down, CH_Y, -1.0));
+    map_bind(m, action, bind_key_channel(left, CH_X, -1.0));
+    map_bind(m, action, bind_key_channel(right, CH_X, 1.0));
+}
+
+pub fn map_set_dead_zone(m: ActionMap, action: string, dead_zone: float64) -> void {
+    let idx = map_add_action(m, action);
+    let a = m.actions.get(idx as int32);
+    a.dead_zone = dead_zone;
+}
+
+// ---------------------------------------------------------------------------
+// analog sources
+// ---------------------------------------------------------------------------
+
+pub fn map_axis_index(m: ActionMap, name: string) -> int64 {
+    var i: int32 = 0;
+    let n = m.axes.len();
+    while i < n {
+        if m.axes.get(i).name == name {
+            return i as int64;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn map_set_axis(m: ActionMap, name: string, value: float64) -> void {
+    let idx = map_axis_index(m, name);
+    if idx >= 0 {
+        m.axes.get(idx as int32).value = value;
+        return;
+    }
+    m.axes.push(new AxisState { name: name, value: value });
+}
+
+pub fn map_get_axis(m: ActionMap, name: string) -> float64 {
+    let idx = map_axis_index(m, name);
+    if idx < 0 {
+        return 0.0;
+    }
+    return m.axes.get(idx as int32).value;
+}
+
+pub fn map_set_mouse(m: ActionMap, x: float64, y: float64) -> void {
+    map_set_axis(m, AXIS_MOUSE_X, x);
+    map_set_axis(m, AXIS_MOUSE_Y, y);
+}
+
+pub fn map_clear_axes(m: ActionMap) -> void {
+    m.axes.clear();
+}
+
+// ---------------------------------------------------------------------------
+// per-frame evaluation
+// ---------------------------------------------------------------------------
+
+// Drop duplicate tokens, preserving first-seen order.
+pub fn normalize_keys(keys: List<string>) -> List<string> {
+    var out: List<string> = list.new();
+    var i: int32 = 0;
+    let n = keys.len();
+    while i < n {
+        let k = keys.get(i);
+        if out.contains(k) == false {
+            out.push(k);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn binding_value(m: ActionMap, b: Binding, keys: List<string>) -> float64 {
+    if b.kind == KIND_KEY || b.kind == KIND_BUTTON {
+        if keys.contains(b.source) {
+            return b.scale;
+        }
+        return 0.0;
+    }
+    if b.kind == KIND_AXIS {
+        return map_get_axis(m, b.source) * b.scale;
+    }
+    if b.kind == KIND_MOUSE_X {
+        return map_get_axis(m, AXIS_MOUSE_X) * b.scale;
+    }
+    if b.kind == KIND_MOUSE_Y {
+        return map_get_axis(m, AXIS_MOUSE_Y) * b.scale;
+    }
+    return 0.0;
+}
+
+// Recompute every action for this frame from the down tokens.
+pub fn map_update(m: ActionMap, down_keys: List<string>) -> void {
+    let keys = normalize_keys(down_keys);
+    var i: int32 = 0;
+    let n = m.actions.len();
+    while i < n {
+        let a = m.actions.get(i);
+        var scalar: float64 = 0.0;
+        var vx: float64 = 0.0;
+        var vy: float64 = 0.0;
+        var has_vec: bool = false;
+        var j: int32 = 0;
+        let bn = a.bindings.len();
+        while j < bn {
+            let b = a.bindings.get(j);
+            let raw = binding_value(m, b, keys);
+            if b.channel == CH_X {
+                vx += raw;
+                has_vec = true;
+            } else if b.channel == CH_Y {
+                vy += raw;
+                has_vec = true;
+            } else {
+                scalar += raw;
+            }
+            j += 1;
+        }
+        var out_scalar = clampf(scalar, -1.0, 1.0);
+        var out_x = vx;
+        var out_y = vy;
+        var magnitude: float64 = 0.0;
+        if has_vec {
+            magnitude = math.sqrt(vx * vx + vy * vy);
+            if magnitude > 1.0 {
+                out_x = vx / magnitude;
+                out_y = vy / magnitude;
+                magnitude = 1.0;
+            }
+            if magnitude < a.dead_zone {
+                out_x = 0.0;
+                out_y = 0.0;
+                magnitude = 0.0;
+            }
+        } else {
+            magnitude = math.abs(out_scalar);
+            if magnitude < a.dead_zone {
+                magnitude = 0.0;
+                out_scalar = 0.0;
+            }
+        }
+        var active = magnitude > 0.0;
+        if out_scalar != 0.0 {
+            active = true;
+        }
+        a.pressed = active && a.prev_active == false;
+        a.released = active == false && a.prev_active;
+        a.held = active;
+        a.prev_active = active;
+        a.x = out_x;
+        a.y = out_y;
+        if has_vec {
+            a.value = magnitude;
+        } else if magnitude > 0.0 {
+            a.value = out_scalar;
+        } else {
+            a.value = 0.0;
+        }
+        i += 1;
+    }
+    m.updates += 1;
+}
+
+// Clear edges and values but keep bindings and analog sources.
+pub fn map_reset(m: ActionMap) -> void {
+    var i: int32 = 0;
+    let n = m.actions.len();
+    while i < n {
+        let a = m.actions.get(i);
+        a.held = false;
+        a.pressed = false;
+        a.released = false;
+        a.prev_active = false;
+        a.value = 0.0;
+        a.x = 0.0;
+        a.y = 0.0;
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// queries
+// ---------------------------------------------------------------------------
+
+pub fn map_held(m: ActionMap, name: string) -> bool {
+    let idx = map_action_index(m, name);
+    if idx < 0 {
+        return false;
+    }
+    return m.actions.get(idx as int32).held;
+}
+
+pub fn map_pressed(m: ActionMap, name: string) -> bool {
+    let idx = map_action_index(m, name);
+    if idx < 0 {
+        return false;
+    }
+    return m.actions.get(idx as int32).pressed;
+}
+
+pub fn map_released(m: ActionMap, name: string) -> bool {
+    let idx = map_action_index(m, name);
+    if idx < 0 {
+        return false;
+    }
+    return m.actions.get(idx as int32).released;
+}
+
+pub fn map_value(m: ActionMap, name: string) -> float64 {
+    let idx = map_action_index(m, name);
+    if idx < 0 {
+        return 0.0;
+    }
+    return m.actions.get(idx as int32).value;
+}
+
+pub fn map_x(m: ActionMap, name: string) -> float64 {
+    let idx = map_action_index(m, name);
+    if idx < 0 {
+        return 0.0;
+    }
+    return m.actions.get(idx as int32).x;
+}
+
+pub fn map_y(m: ActionMap, name: string) -> float64 {
+    let idx = map_action_index(m, name);
+    if idx < 0 {
+        return 0.0;
+    }
+    return m.actions.get(idx as int32).y;
+}
+
+pub fn map_vec(m: ActionMap, name: string) -> ActionAxis {
+    let idx = map_action_index(m, name);
+    if idx < 0 {
+        return new ActionAxis { x: 0.0, y: 0.0 };
+    }
+    let a = m.actions.get(idx as int32);
+    return new ActionAxis { x: a.x, y: a.y };
+}
+
+// Does this map reference the token in a key/button binding? Used for routing.
+pub fn map_references_key(m: ActionMap, key: string) -> bool {
+    var i: int32 = 0;
+    let n = m.actions.len();
+    while i < n {
+        let a = m.actions.get(i);
+        var j: int32 = 0;
+        let bn = a.bindings.len();
+        while j < bn {
+            let b = a.bindings.get(j);
+            if (b.kind == KIND_KEY || b.kind == KIND_BUTTON) && b.source == key {
+                return true;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// ActionRouter - priority stack, switching and interception
+// ---------------------------------------------------------------------------
+
+pub fn router_new() -> ActionRouter {
+    return new ActionRouter { maps: list.new() };
+}
+
+// Push a map on top of the stack (highest priority).
+pub fn router_push(r: ActionRouter, m: ActionMap) -> void {
+    r.maps.push(m);
+}
+
+pub fn router_count(r: ActionRouter) -> int64 {
+    let n = r.maps.len();
+    return n as int64;
+}
+
+pub fn router_map_index(r: ActionRouter, name: string) -> int64 {
+    var i: int32 = 0;
+    let n = r.maps.len();
+    while i < n {
+        if r.maps.get(i).name == name {
+            return i as int64;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn router_set_enabled(r: ActionRouter, name: string, on: bool) -> void {
+    let idx = router_map_index(r, name);
+    if idx >= 0 {
+        r.maps.get(idx as int32).enabled = on;
+    }
+}
+
+pub fn router_set_blocking(r: ActionRouter, name: string, on: bool) -> void {
+    let idx = router_map_index(r, name);
+    if idx >= 0 {
+        r.maps.get(idx as int32).blocking = on;
+    }
+}
+
+// Exclusive switch: enable only the named map.
+pub fn router_switch(r: ActionRouter, name: string) -> void {
+    var i: int32 = 0;
+    let n = r.maps.len();
+    while i < n {
+        let m = r.maps.get(i);
+        m.enabled = m.name == name;
+        i += 1;
+    }
+}
+
+// Remove tokens a blocking map has consumed.
+pub fn router_consume(m: ActionMap, keys: List<string>) -> List<string> {
+    var out: List<string> = list.new();
+    var i: int32 = 0;
+    let n = keys.len();
+    while i < n {
+        let k = keys.get(i);
+        if map_references_key(m, k) == false {
+            out.push(k);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Update every enabled map from the same frame tokens. Walking top-down, a
+// blocking map removes the keys it references before lower maps are updated.
+pub fn router_update(r: ActionRouter, down_keys: List<string>) -> void {
+    var remaining = normalize_keys(down_keys);
+    var i: int32 = r.maps.len() - 1;
+    while i >= 0 {
+        let m = r.maps.get(i);
+        if m.enabled {
+            map_update(m, remaining);
+            if m.blocking {
+                remaining = router_consume(m, remaining);
+            }
+        } else {
+            map_reset(m);
+        }
+        i -= 1;
+    }
+}
+
+// Queries resolve top-down: the highest enabled map that defines the action.
+pub fn router_held(r: ActionRouter, name: string) -> bool {
+    var i: int32 = r.maps.len() - 1;
+    while i >= 0 {
+        let m = r.maps.get(i);
+        if m.enabled {
+            let idx = map_action_index(m, name);
+            if idx >= 0 {
+                return m.actions.get(idx as int32).held;
+            }
+        }
+        i -= 1;
+    }
+    return false;
+}
+
+pub fn router_pressed(r: ActionRouter, name: string) -> bool {
+    var i: int32 = r.maps.len() - 1;
+    while i >= 0 {
+        let m = r.maps.get(i);
+        if m.enabled {
+            let idx = map_action_index(m, name);
+            if idx >= 0 {
+                return m.actions.get(idx as int32).pressed;
+            }
+        }
+        i -= 1;
+    }
+    return false;
+}
+
+pub fn router_released(r: ActionRouter, name: string) -> bool {
+    var i: int32 = r.maps.len() - 1;
+    while i >= 0 {
+        let m = r.maps.get(i);
+        if m.enabled {
+            let idx = map_action_index(m, name);
+            if idx >= 0 {
+                return m.actions.get(idx as int32).released;
+            }
+        }
+        i -= 1;
+    }
+    return false;
+}
+
+pub fn router_value(r: ActionRouter, name: string) -> float64 {
+    var i: int32 = r.maps.len() - 1;
+    while i >= 0 {
+        let m = r.maps.get(i);
+        if m.enabled {
+            let idx = map_action_index(m, name);
+            if idx >= 0 {
+                return m.actions.get(idx as int32).value;
+            }
+        }
+        i -= 1;
+    }
+    return 0.0;
+}
+
+pub fn router_x(r: ActionRouter, name: string) -> float64 {
+    var i: int32 = r.maps.len() - 1;
+    while i >= 0 {
+        let m = r.maps.get(i);
+        if m.enabled {
+            let idx = map_action_index(m, name);
+            if idx >= 0 {
+                return m.actions.get(idx as int32).x;
+            }
+        }
+        i -= 1;
+    }
+    return 0.0;
+}
+
+pub fn router_y(r: ActionRouter, name: string) -> float64 {
+    var i: int32 = r.maps.len() - 1;
+    while i >= 0 {
+        let m = r.maps.get(i);
+        if m.enabled {
+            let idx = map_action_index(m, name);
+            if idx >= 0 {
+                return m.actions.get(idx as int32).y;
+            }
+        }
+        i -= 1;
+    }
+    return 0.0;
+}
