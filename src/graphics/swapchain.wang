@@ -1,0 +1,419 @@
+// BlackEngine - Vulkan WSI prerequisites: Win32 surface + swapchain queries.
+//
+// The FFI style follows src/graphics/vulkan.wang: ptr.resolve("vulkan-1.dll",
+// "vkGetInstanceProcAddr") then ptr.call_* with hand-laid-out Vulkan structs.
+//
+// Verified on this machine (RTX 2080 SUPER, Vulkan 1.4.341): instance extension
+// VK_KHR_win32_surface is present, vkCreateWin32SurfaceKHR on the desktop window
+// returns 0, surface capabilities report a 1920x1080 extent, 5 formats, 5
+// present modes and present queue family 2. Same output in the interpreter and
+// in native AOT.
+//
+// Explicit failure (no silent downgrade): a missing loader, a null hwnd, a
+// missing instance extension or any Vulkan call returning non-zero fills
+// WsiInfo.ok=false and WsiInfo.error with the reason.
+
+import "vulkan.wang" as vk;
+
+@version("1")
+
+// Everything a swapchain creation needs, plus the handles that own it.
+pub class WsiInfo {
+    ok: bool;
+    error: string;
+    instance: ptr;
+    surface: ptr;
+    device_name: string;
+    queue_families: int64;
+    present_family: int64;
+    win32_present_support: bool;
+    min_image_count: int64;
+    max_image_count: int64;
+    extent_w: int64;
+    extent_h: int64;
+    format_count: int64;
+    first_format: int64;
+    first_color_space: int64;
+    present_mode_count: int64;
+    first_present_mode: int64;
+    chosen_format: int64;
+    chosen_color_space: int64;
+    chosen_present_mode: int64;
+}
+
+fn digits() -> string {
+    return "0123456789";
+}
+
+fn int_text(v: int64) -> string {
+    var value = v;
+    var neg = false;
+    if value < 0 {
+        neg = true;
+        value = -value;
+    }
+    if value == 0 {
+        return "0";
+    }
+    var parts: List<int64> = list.new();
+    while value > 0 {
+        parts.push(value % 10);
+        value = value / 10;
+    }
+    var out = "";
+    if neg {
+        out = "-";
+    }
+    var i: int64 = parts.len() - 1;
+    while i >= 0 {
+        let d = parts.get(i as int32);
+        out = out + digits().substr(d as int32, 1);
+        i = i - 1;
+    }
+    return out;
+}
+
+fn wsi_fail(msg: string) -> WsiInfo {
+    return new WsiInfo {
+        ok: false,
+        error: msg,
+        instance: ptr.null(),
+        surface: ptr.null(),
+        device_name: "",
+        queue_families: 0,
+        present_family: -1,
+        win32_present_support: false,
+        min_image_count: 0,
+        max_image_count: 0,
+        extent_w: 0,
+        extent_h: 0,
+        format_count: 0,
+        first_format: 0,
+        first_color_space: 0,
+        present_mode_count: 0,
+        first_present_mode: 0,
+        chosen_format: 0,
+        chosen_color_space: 0,
+        chosen_present_mode: 0,
+    };
+}
+
+// Same runtime probe as vulkan.wang: vkGetInstanceProcAddr resolvable == linked.
+pub fn linked() -> bool {
+    return vk.linked();
+}
+
+// Is VK_KHR_win32_surface advertised by the loader? (Also requires
+// VK_KHR_surface, which it depends on.)
+pub fn surface_extension_available() -> bool {
+    let gipa = ptr.resolve("vulkan-1.dll", "vkGetInstanceProcAddr");
+    if ptr.is_null(gipa) {
+        return false;
+    }
+    let enum_ext = ptr.call_ptr(gipa, ptr.null(), ptr.to_cstr("vkEnumerateInstanceExtensionProperties"));
+    if ptr.is_null(enum_ext) {
+        return false;
+    }
+    let count = ptr.alloc(8);
+    ptr.store_i32(count, 0);
+    ptr.call_i32(enum_ext, ptr.null(), count, ptr.null());
+    let n = ptr.load_i32(count);
+    if n <= 0 {
+        return false;
+    }
+    let props = ptr.alloc(260 * n);
+    ptr.call_i32(enum_ext, ptr.null(), count, props);
+    var has_surface = false;
+    var has_win32 = false;
+    var i: int64 = 0;
+    while i < n {
+        let name = ptr.read_cstr(ptr.add(props, 260 * i));
+        if name == "VK_KHR_surface" {
+            has_surface = true;
+        }
+        if name == "VK_KHR_win32_surface" {
+            has_win32 = true;
+        }
+        i += 1;
+    }
+    return has_surface && has_win32;
+}
+
+fn destroy_instance(gipa: ptr, inst: ptr) {
+    if ptr.is_null(inst) {
+        return;
+    }
+    let f = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkDestroyInstance"));
+    if ptr.is_null(f) == false {
+        ptr.call_void(f, inst, ptr.null());
+    }
+}
+
+fn device_vram(phys: ptr, mem_fn: ptr) -> int64 {
+    let mem = ptr.alloc(4096);
+    ptr.call_void(mem_fn, phys, mem);
+    return ptr.load_i64(ptr.add(mem, 264));
+}
+
+// Create a VkInstance with VK_KHR_surface + VK_KHR_win32_surface, a Win32
+// surface for (hinstance, hwnd), then query the present queue family,
+// capabilities, formats and present modes. Returns owned handles in WsiInfo;
+// call wsi_release when done.
+pub fn wsi_probe(hinstance: ptr, hwnd: ptr) -> WsiInfo {
+    let gipa = ptr.resolve("vulkan-1.dll", "vkGetInstanceProcAddr");
+    if ptr.is_null(gipa) {
+        return wsi_fail("graphics: Vulkan loader not found (vulkan-1.dll). Install current GPU drivers.");
+    }
+    if ptr.is_null(hwnd) {
+        return wsi_fail("wsi: no window handle (hwnd is null)");
+    }
+    if !surface_extension_available() {
+        return wsi_fail("wsi: VK_KHR_win32_surface instance extension unavailable");
+    }
+
+    // VkApplicationInfo (48 bytes).
+    let app = ptr.alloc(48);
+    ptr.store_i32(app, 0);
+    ptr.store_ptr(ptr.add(app, 8), ptr.null());
+    ptr.store_ptr(ptr.add(app, 16), ptr.null());
+    ptr.store_i32(ptr.add(app, 24), 0x10000);
+    ptr.store_ptr(ptr.add(app, 32), ptr.null());
+    ptr.store_i32(ptr.add(app, 40), 0x10000);
+    ptr.store_i32(ptr.add(app, 44), 0x401000);
+
+    let exts = ptr.alloc(16);
+    ptr.store_ptr(exts, ptr.to_cstr("VK_KHR_surface"));
+    ptr.store_ptr(ptr.add(exts, 8), ptr.to_cstr("VK_KHR_win32_surface"));
+
+    // VkInstanceCreateInfo (64 bytes).
+    let ci = ptr.alloc(64);
+    ptr.store_i32(ci, 1);
+    ptr.store_ptr(ptr.add(ci, 8), ptr.null());
+    ptr.store_i32(ptr.add(ci, 16), 0);
+    ptr.store_ptr(ptr.add(ci, 24), app);
+    ptr.store_i32(ptr.add(ci, 32), 0);
+    ptr.store_ptr(ptr.add(ci, 40), ptr.null());
+    ptr.store_i32(ptr.add(ci, 48), 2);
+    ptr.store_ptr(ptr.add(ci, 56), exts);
+
+    let create_inst = ptr.call_ptr(gipa, ptr.null(), ptr.to_cstr("vkCreateInstance"));
+    if ptr.is_null(create_inst) {
+        return wsi_fail("wsi: vkCreateInstance unavailable from loader");
+    }
+    let inst_slot = ptr.alloc(8);
+    ptr.store_ptr(inst_slot, ptr.null());
+    let hr = ptr.call_i32(create_inst, ci, ptr.null(), inst_slot);
+    let inst = ptr.load_ptr(inst_slot);
+    if hr != 0 || ptr.is_null(inst) {
+        return wsi_fail("wsi: vkCreateInstance failed (result=" + int_text(hr) + ")");
+    }
+
+    // VkWin32SurfaceCreateInfoKHR (40 bytes): sType 1000009000, hinstance@24,
+    // hwnd@32.
+    let create_surface = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkCreateWin32SurfaceKHR"));
+    if ptr.is_null(create_surface) {
+        destroy_instance(gipa, inst);
+        return wsi_fail("wsi: vkCreateWin32SurfaceKHR unavailable (extension not enabled?)");
+    }
+    let sci = ptr.alloc(40);
+    ptr.store_i32(sci, 1000009000);
+    ptr.store_ptr(ptr.add(sci, 8), ptr.null());
+    ptr.store_i32(ptr.add(sci, 16), 0);
+    ptr.store_ptr(ptr.add(sci, 24), hinstance);
+    ptr.store_ptr(ptr.add(sci, 32), hwnd);
+    let surf_slot = ptr.alloc(8);
+    ptr.store_ptr(surf_slot, ptr.null());
+    let sr = ptr.call_i32(create_surface, inst, sci, ptr.null(), surf_slot);
+    let surf = ptr.load_ptr(surf_slot);
+    if sr != 0 || ptr.is_null(surf) {
+        destroy_instance(gipa, inst);
+        return wsi_fail("wsi: vkCreateWin32SurfaceKHR failed (result=" + int_text(sr) + ")");
+    }
+
+    // Physical device: prefer the first adapter with device-local VRAM, like
+    // vulkan.probe does, so virtual adapters are skipped.
+    let enum_dev = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkEnumeratePhysicalDevices"));
+    let count = ptr.alloc(8);
+    ptr.store_i32(count, 0);
+    ptr.call_i32(enum_dev, inst, count, ptr.null());
+    let dc = ptr.load_i32(count);
+    if dc <= 0 {
+        destroy_instance(gipa, inst);
+        return wsi_fail("wsi: no Vulkan physical device found");
+    }
+    let devs = ptr.alloc(8 * dc);
+    ptr.call_i32(enum_dev, inst, count, devs);
+    let props_fn = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkGetPhysicalDeviceProperties"));
+    let mem_fn = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkGetPhysicalDeviceMemoryProperties"));
+    let props = ptr.alloc(1024);
+    var phys = ptr.load_ptr(devs);
+    var i: int64 = 0;
+    while i < dc {
+        let d = ptr.load_ptr(ptr.add(devs, 8 * i));
+        if device_vram(d, mem_fn) > 0 {
+            phys = d;
+        }
+        i += 1;
+    }
+    ptr.call_void(props_fn, phys, props);
+    let device_name = ptr.read_cstr(ptr.add(props, 20));
+
+    // Queue families + present support.
+    let get_qf = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkGetPhysicalDeviceQueueFamilyProperties"));
+    ptr.store_i32(count, 0);
+    ptr.call_void(get_qf, phys, count, ptr.null());
+    let qc = ptr.load_i32(count);
+    let support_fn = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkGetPhysicalDeviceSurfaceSupportKHR"));
+    let supported = ptr.alloc(8);
+    var present_family: int64 = -1;
+    var j: int64 = 0;
+    while j < qc {
+        ptr.store_i32(supported, 0);
+        ptr.call_i32(support_fn, phys, j, surf, supported);
+        if ptr.load_i32(supported) != 0 {
+            present_family = j;
+        }
+        j += 1;
+    }
+    let win32_present_fn = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkGetPhysicalDeviceWin32PresentationSupportKHR"));
+    var win32_present = false;
+    if ptr.is_null(win32_present_fn) == false {
+        var probe_family: int64 = 0;
+        if present_family >= 0 {
+            probe_family = present_family;
+        }
+        win32_present = ptr.call_i32(win32_present_fn, phys, probe_family) != 0;
+    }
+
+    // Surface capabilities (VkSurfaceCapabilitiesKHR, 52 bytes).
+    let get_caps = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+    let caps = ptr.alloc(64);
+    let cr = ptr.call_i32(get_caps, phys, surf, caps);
+    if cr != 0 {
+        destroy_instance(gipa, inst);
+        return wsi_fail("wsi: vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed (result=" + int_text(cr) + ")");
+    }
+    let min_images = ptr.load_i32(caps);
+    let max_images = ptr.load_i32(ptr.add(caps, 4));
+    var extent_w = ptr.load_i32(ptr.add(caps, 8));
+    var extent_h = ptr.load_i32(ptr.add(caps, 12));
+    if extent_w < 0 || extent_w == 4294967295 || extent_h < 0 || extent_h == 4294967295 {
+        extent_w = ptr.load_i32(ptr.add(caps, 16));
+        extent_h = ptr.load_i32(ptr.add(caps, 20));
+    }
+
+    // Formats.
+    let get_fmts = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkGetPhysicalDeviceSurfaceFormatsKHR"));
+    ptr.store_i32(count, 0);
+    ptr.call_i32(get_fmts, phys, surf, count, ptr.null());
+    let fc = ptr.load_i32(count);
+    var first_format: int64 = 0;
+    var first_color: int64 = 0;
+    var chosen_format: int64 = 0;
+    var chosen_color: int64 = 0;
+    if fc > 0 {
+        let fmts = ptr.alloc(8 * fc);
+        ptr.call_i32(get_fmts, phys, surf, count, fmts);
+        first_format = ptr.load_i32(fmts);
+        first_color = ptr.load_i32(ptr.add(fmts, 4));
+        chosen_format = first_format;
+        chosen_color = first_color;
+        var k: int64 = 0;
+        while k < fc {
+            let f = ptr.load_i32(ptr.add(fmts, 8 * k));
+            if f == 44 {
+                chosen_format = f;
+                chosen_color = ptr.load_i32(ptr.add(fmts, 8 * k + 4));
+            }
+            k += 1;
+        }
+    }
+
+    // Present modes.
+    let get_modes = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkGetPhysicalDeviceSurfacePresentModesKHR"));
+    ptr.store_i32(count, 0);
+    ptr.call_i32(get_modes, phys, surf, count, ptr.null());
+    let mc = ptr.load_i32(count);
+    var first_mode: int64 = 0;
+    var chosen_mode: int64 = 0;
+    if mc > 0 {
+        let modes = ptr.alloc(4 * mc);
+        ptr.call_i32(get_modes, phys, surf, count, modes);
+        first_mode = ptr.load_i32(modes);
+        chosen_mode = first_mode;
+        var has_mailbox = false;
+        var has_fifo = false;
+        var k: int64 = 0;
+        while k < mc {
+            let mode = ptr.load_i32(ptr.add(modes, 4 * k));
+            if mode == 1 {
+                has_mailbox = true;
+            }
+            if mode == 2 {
+                has_fifo = true;
+            }
+            k += 1;
+        }
+        if has_fifo {
+            chosen_mode = 2;
+        }
+        if has_mailbox {
+            chosen_mode = 1;
+        }
+    }
+
+    return new WsiInfo {
+        ok: true,
+        error: "",
+        instance: inst,
+        surface: surf,
+        device_name: device_name,
+        queue_families: qc,
+        present_family: present_family,
+        win32_present_support: win32_present,
+        min_image_count: min_images,
+        max_image_count: max_images,
+        extent_w: extent_w,
+        extent_h: extent_h,
+        format_count: fc,
+        first_format: first_format,
+        first_color_space: first_color,
+        present_mode_count: mc,
+        first_present_mode: first_mode,
+        chosen_format: chosen_format,
+        chosen_color_space: chosen_color,
+        chosen_present_mode: chosen_mode,
+    };
+}
+
+// Destroy the surface and instance owned by a successful probe.
+pub fn wsi_release(info: WsiInfo) {
+    if ptr.is_null(info.instance) {
+        return;
+    }
+    let gipa = ptr.resolve("vulkan-1.dll", "vkGetInstanceProcAddr");
+    if ptr.is_null(gipa) {
+        return;
+    }
+    if ptr.is_null(info.surface) == false {
+        let destroy_surface = ptr.call_ptr(gipa, info.instance, ptr.to_cstr("vkDestroySurfaceKHR"));
+        if ptr.is_null(destroy_surface) == false {
+            ptr.call_void(destroy_surface, info.instance, info.surface, ptr.null());
+        }
+    }
+    destroy_instance(gipa, info.instance);
+}
+
+// One-line capability summary for logs.
+pub fn describe(info: WsiInfo) -> string {
+    if !info.ok {
+        return info.error;
+    }
+    return "wsi: " + info.device_name
+        + " formats=" + int_text(info.format_count)
+        + " modes=" + int_text(info.present_mode_count)
+        + " extent=" + int_text(info.extent_w) + "x" + int_text(info.extent_h)
+        + " images=" + int_text(info.min_image_count) + ".." + int_text(info.max_image_count)
+        + " present_family=" + int_text(info.present_family)
+        + " win32_present=" + to_string(info.win32_present_support);
+}

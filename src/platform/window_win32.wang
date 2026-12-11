@@ -1,0 +1,481 @@
+// BlackEngine - Win32 window backend (Wang FFI).
+//
+// Reality lock (2026-12-11, Windows x64, wang target/debug):
+//   - ptr.resolve("user32.dll", ...) works: RegisterClassW, DefWindowProcW,
+//     ShowWindow, UpdateWindow, PeekMessageW, DispatchMessageW, DestroyWindow,
+//     GetClientRect, GetDesktopWindow, PostThreadMessageW (verified non-null).
+//   - CreateWindowExW CANNOT be called: it takes 12 parameters and the FFI
+//     surface caps one call at 10 arguments after the function pointer.
+//     Evidence (both reproduced locally):
+//       ptr.call_i64: "`ptr.call_i64` expects 1 to 11 arguments (fn ptr + up to 10), found 13"
+//       extern call : "FFI function `CreateWindowExW` has more than 10 parameters (unsupported)"
+//     CreateWindowW (11 params) and CreateMDIWindowW (needs an MDI client) do
+//     not give a usable owned window either, so Wang cannot create a Win32
+//     window today.
+//   - window_create therefore borrows an existing native window: the console
+//     window when the process has one (GetConsoleWindow), otherwise the desktop
+//     window (GetDesktopWindow). It never pretends the window was created:
+//     Win32Window.backend / .owns say exactly what was borrowed, and
+//     window_resize / window_show / window_update on a borrowed window return
+//     an explicit error instead of silently doing nothing.
+//
+// Real and exercised by tests/window_win32.test.wang: ASCII -> UTF-16
+// marshaling, RegisterClassW (with DefWindowProcW), PeekMessageW +
+// DispatchMessageW, GetClientRect, PostThreadMessageW.
+
+import "../input/actions.wang" as input;
+
+@version("1")
+
+let WM_DESTROY: int64 = 2;
+let WM_SIZE: int64 = 5;
+let WM_KILLFOCUS: int64 = 8;
+let WM_CLOSE: int64 = 16;
+let WM_QUIT: int64 = 18;
+let WM_KEYDOWN: int64 = 256;
+let WM_KEYUP: int64 = 257;
+let WM_SYSKEYDOWN: int64 = 260;
+let WM_SYSKEYUP: int64 = 261;
+let WM_MOUSEMOVE: int64 = 512;
+let WM_LBUTTONDOWN: int64 = 513;
+let WM_LBUTTONUP: int64 = 514;
+let WM_RBUTTONDOWN: int64 = 516;
+let WM_RBUTTONUP: int64 = 517;
+let WM_MBUTTONDOWN: int64 = 519;
+let WM_MBUTTONUP: int64 = 520;
+let WM_MOUSEWHEEL: int64 = 522;
+
+// One translated input/window event.
+pub class Win32Event {
+    kind: string;
+    key: string;
+    x: int64;
+    y: int64;
+    delta: int64;
+}
+
+// Borrowed native window plus the per-frame input state fed to actions.wang.
+pub class Win32Window {
+    hwnd: ptr;
+    hinstance: ptr;
+    title: string;
+    width: int64;
+    height: int64;
+    closed: bool;
+    owns: bool;
+    backend: string;
+    error: string;
+    keys: List<string>;
+    messages: int64;
+}
+
+fn empty_keys() -> List<string> {
+    let l: List<string> = list.new();
+    return l;
+}
+
+fn win_fail(title: string, msg: string) -> Win32Window {
+    return new Win32Window {
+        hwnd: ptr.null(),
+        hinstance: ptr.null(),
+        title: title,
+        width: 0,
+        height: 0,
+        closed: true,
+        owns: false,
+        backend: "none",
+        error: msg,
+        keys: empty_keys(),
+        messages: 0,
+    };
+}
+
+fn int_text(v: int64) -> string {
+    var value = v;
+    var neg = false;
+    if value < 0 {
+        neg = true;
+        value = -value;
+    }
+    if value == 0 {
+        return "0";
+    }
+    var parts: List<int64> = list.new();
+    while value > 0 {
+        parts.push(value % 10);
+        value = value / 10;
+    }
+    var out = "";
+    if neg {
+        out = "-";
+    }
+    var i: int64 = parts.len() - 1;
+    while i >= 0 {
+        let d = parts.get(i as int32);
+        out = out + "0123456789".substr(d as int32, 1);
+        i = i - 1;
+    }
+    return out;
+}
+
+// Printable ASCII, index 0 == code 32. Used to turn a string into UTF-16.
+pub fn ascii_table() -> string {
+    return " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz\{|\}~";
+}
+
+pub fn ascii_code(c: string) -> int64 {
+    let i = ascii_table().index_of(c);
+    if i < 0 {
+        return 63; // '?'
+    }
+    return i + 32;
+}
+
+// UTF-16 (NUL terminated) copy of an ASCII string. The caller owns the buffer.
+// Two code units share one 32-bit store, so the high half written by unit i is
+// overwritten by unit i+1; the final store writes the terminator.
+pub fn wide_from_ascii(s: string) -> ptr {
+    let n = s.len();
+    let p = ptr.alloc(2 * (n + 2));
+    var i: int32 = 0;
+    while i < n {
+        let c = s.substr(i, 1);
+        ptr.store_i32(ptr.add(p, 2 * (i as int64)), ascii_code(c));
+        i += 1;
+    }
+    ptr.store_i32(ptr.add(p, 2 * n), 0);
+    return p;
+}
+
+// Read code unit i of a UTF-16 buffer as an int64 (low 16 bits of the load).
+pub fn wide_at(p: ptr, i: int64) -> int64 {
+    return ptr.load_i32(ptr.add(p, 2 * i)) % 65536;
+}
+
+// user32.dll is reachable through ptr.resolve.
+pub fn win32_linked() -> bool {
+    let a = ptr.resolve("user32.dll", "RegisterClassW");
+    let b = ptr.resolve("user32.dll", "PeekMessageW");
+    let c = ptr.resolve("user32.dll", "DefWindowProcW");
+    return !ptr.is_null(a) && !ptr.is_null(b) && !ptr.is_null(c);
+}
+
+// Why an owned window cannot be created. Kept as data so callers can report it.
+pub fn create_window_blocked_reason() -> string {
+    return "window: CreateWindowExW takes 12 parameters; the Wang FFI limit is 10 arguments after the function pointer";
+}
+
+pub fn get_last_error() -> int64 {
+    return ptr.call_i32(ptr.resolve("kernel32.dll", "GetLastError"));
+}
+
+pub fn is_window(hwnd: ptr) -> bool {
+    return ptr.call_i32(ptr.resolve("user32.dll", "IsWindow"), hwnd) != 0;
+}
+
+// Register a window class whose wndproc is DefWindowProcW. Returns the atom
+// (0 on failure; ERROR_CLASS_ALREADY_EXISTS == 1410 means it was registered).
+pub fn register_class(name: string) -> int64 {
+    let wide_name = wide_from_ascii(name);
+    let inst = ptr.call_ptr(ptr.resolve("kernel32.dll", "GetModuleHandleW"), ptr.null());
+    let wc = ptr.alloc(72); // WNDCLASSW
+    ptr.store_i32(wc, 0); // style
+    ptr.store_ptr(ptr.add(wc, 8), ptr.resolve("user32.dll", "DefWindowProcW")); // lpfnWndProc
+    ptr.store_i32(ptr.add(wc, 16), 0); // cbClsExtra
+    ptr.store_i32(ptr.add(wc, 20), 0); // cbWndExtra
+    ptr.store_ptr(ptr.add(wc, 24), inst); // hInstance
+    ptr.store_ptr(ptr.add(wc, 32), ptr.null()); // hIcon
+    ptr.store_ptr(ptr.add(wc, 40), ptr.null()); // hCursor
+    ptr.store_ptr(ptr.add(wc, 48), ptr.null()); // hbrBackground
+    ptr.store_ptr(ptr.add(wc, 56), ptr.null()); // lpszMenuName
+    ptr.store_ptr(ptr.add(wc, 64), wide_name); // lpszClassName
+    return ptr.call_i32(ptr.resolve("user32.dll", "RegisterClassW"), wc);
+}
+
+// Borrow an existing native window (console first, else desktop). No owned
+// window is created because CreateWindowExW is out of the FFI arity range.
+pub fn window_create(title: string, w: int64, h: int64) -> Win32Window {
+    if !win32_linked() {
+        return win_fail(title, "window: user32.dll not available");
+    }
+    let inst = ptr.call_ptr(ptr.resolve("kernel32.dll", "GetModuleHandleW"), ptr.null());
+    var hwnd = ptr.call_ptr(ptr.resolve("kernel32.dll", "GetConsoleWindow"));
+    var backend = "console";
+    if ptr.is_null(hwnd) {
+        hwnd = ptr.call_ptr(ptr.resolve("user32.dll", "GetDesktopWindow"));
+        backend = "desktop";
+    }
+    if ptr.is_null(hwnd) {
+        return win_fail(title, "window: no native window handle (no console, no desktop)");
+    }
+    let win = new Win32Window {
+        hwnd: hwnd,
+        hinstance: inst,
+        title: title,
+        width: w,
+        height: h,
+        closed: false,
+        owns: false,
+        backend: backend,
+        error: "",
+        keys: empty_keys(),
+        messages: 0,
+    };
+    window_client_size(win);
+    return win;
+}
+
+// Refresh width/height from GetClientRect.
+pub fn window_client_size(win: Win32Window) {
+    if ptr.is_null(win.hwnd) {
+        return;
+    }
+    let rect = ptr.alloc(16); // RECT
+    ptr.call_i32(ptr.resolve("user32.dll", "GetClientRect"), win.hwnd, rect);
+    win.width = ptr.load_i32(ptr.add(rect, 8));
+    win.height = ptr.load_i32(ptr.add(rect, 12));
+}
+
+// Resize an owned window. Borrowed windows refuse with an explicit error.
+pub fn window_resize(win: Win32Window, w: int64, h: int64) -> bool {
+    if win.closed {
+        win.error = "window: closed";
+        return false;
+    }
+    if !win.owns {
+        win.error = "window: cannot resize a borrowed window (" + create_window_blocked_reason() + ")";
+        return false;
+    }
+    // SetWindowPos(hwnd, after, x, y, cx, cy, flags) with NOMOVE|NOZORDER.
+    let r = ptr.call_i32(ptr.resolve("user32.dll", "SetWindowPos"), win.hwnd, ptr.null(), 0, 0, w, h, 6);
+    if r == 0 {
+        win.error = "window: SetWindowPos failed (error " + int_text(get_last_error()) + ")";
+        return false;
+    }
+    win.error = "";
+    window_client_size(win);
+    return true;
+}
+
+pub fn window_show(win: Win32Window, cmd: int64) -> bool {
+    if !win.owns {
+        win.error = "window: cannot show a borrowed window (" + create_window_blocked_reason() + ")";
+        return false;
+    }
+    ptr.call_i32(ptr.resolve("user32.dll", "ShowWindow"), win.hwnd, cmd);
+    return true;
+}
+
+pub fn window_update(win: Win32Window) -> bool {
+    if !win.owns {
+        win.error = "window: cannot update a borrowed window (" + create_window_blocked_reason() + ")";
+        return false;
+    }
+    ptr.call_i32(ptr.resolve("user32.dll", "UpdateWindow"), win.hwnd);
+    return true;
+}
+
+// Release the window. Only an owned window is destroyed; a borrowed handle is
+// just dropped (we never call DestroyWindow on someone else's window).
+pub fn window_close(win: Win32Window) {
+    if win.closed {
+        return;
+    }
+    if win.owns {
+        ptr.call_i32(ptr.resolve("user32.dll", "DestroyWindow"), win.hwnd);
+    }
+    win.closed = true;
+}
+
+// Post WM_NULL to this thread's queue so the pump has something to dispatch.
+pub fn post_null_message() -> bool {
+    let msg = ptr.alloc(48);
+    // PM_NOREMOVE: make sure the thread message queue exists before posting.
+    ptr.call_i32(ptr.resolve("user32.dll", "PeekMessageW"), msg, ptr.null(), 0, 0, 0);
+    let tid = ptr.call_i32(ptr.resolve("kernel32.dll", "GetCurrentThreadId"));
+    let r = ptr.call_i32(ptr.resolve("user32.dll", "PostThreadMessageW"), tid, 0, 0, 0);
+    return r != 0;
+}
+
+fn u32(v: int64) -> int64 {
+    var r = v % 4294967296;
+    if r < 0 {
+        r += 4294967296;
+    }
+    return r;
+}
+
+fn loword(v: int64) -> int64 {
+    return u32(v) % 65536;
+}
+
+fn hiword(v: int64) -> int64 {
+    return u32(v) / 65536;
+}
+
+fn hiword_signed(v: int64) -> int64 {
+    let u = hiword(v);
+    if u >= 32768 {
+        return u - 65536;
+    }
+    return u;
+}
+
+// Virtual key code -> action token (matches actions.wang key names).
+pub fn vk_name(vk: int64) -> string {
+    if vk == 32 {
+        return "Space";
+    }
+    if vk == 27 {
+        return "Escape";
+    }
+    if vk == 13 {
+        return "Enter";
+    }
+    if vk == 9 {
+        return "Tab";
+    }
+    if vk == 8 {
+        return "Backspace";
+    }
+    if vk == 16 {
+        return "Shift";
+    }
+    if vk == 17 {
+        return "Control";
+    }
+    if vk == 18 {
+        return "Alt";
+    }
+    if vk == 37 {
+        return "Left";
+    }
+    if vk == 38 {
+        return "Up";
+    }
+    if vk == 39 {
+        return "Right";
+    }
+    if vk == 40 {
+        return "Down";
+    }
+    if vk >= 65 && vk <= 90 {
+        // 'A' is at table index 33 (table starts at code 32).
+        return ascii_table().substr((vk - 32) as int32, 1);
+    }
+    if vk >= 48 && vk <= 57 {
+        return ascii_table().substr((vk - 48 + 16) as int32, 1);
+    }
+    if vk >= 112 && vk <= 123 {
+        return "F" + int_text(vk - 111);
+    }
+    return "VK" + int_text(vk);
+}
+
+fn key_index(keys: List<string>, key: string) -> int64 {
+    var i: int32 = 0;
+    let n = keys.len();
+    while i < n {
+        if keys.get(i) == key {
+            return i as int64;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn push_event(events: List<Win32Event>, kind: string, key: string, x: int64, y: int64, delta: int64) {
+    events.push(new Win32Event { kind: kind, key: key, x: x, y: y, delta: delta });
+}
+
+fn translate_message(win: Win32Window, actions: input.ActionMap, m: int64, wp: int64, lp: int64, events: List<Win32Event>) {
+    if m == WM_KEYDOWN || m == WM_SYSKEYDOWN {
+        let key = vk_name(loword(wp));
+        if !win.keys.contains(key) {
+            win.keys.push(key);
+        }
+        push_event(events, "key_down", key, 0, 0, 0);
+    } else if m == WM_KEYUP || m == WM_SYSKEYUP {
+        let key = vk_name(loword(wp));
+        let idx = key_index(win.keys, key);
+        if idx >= 0 {
+            win.keys.remove(idx as int32);
+        }
+        push_event(events, "key_up", key, 0, 0, 0);
+    } else if m == WM_MOUSEMOVE {
+        let x = loword(lp);
+        let y = hiword(lp);
+        input.map_set_mouse(actions, x as float64, y as float64);
+        push_event(events, "mouse_move", "", x, y, 0);
+    } else if m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN {
+        let key = mouse_button(m);
+        if !win.keys.contains(key) {
+            win.keys.push(key);
+        }
+        push_event(events, "mouse_down", key, loword(lp), hiword(lp), 0);
+    } else if m == WM_LBUTTONUP || m == WM_RBUTTONUP || m == WM_MBUTTONUP {
+        let key = mouse_button(m);
+        let idx = key_index(win.keys, key);
+        if idx >= 0 {
+            win.keys.remove(idx as int32);
+        }
+        push_event(events, "mouse_up", key, loword(lp), hiword(lp), 0);
+    } else if m == WM_MOUSEWHEEL {
+        let delta = hiword_signed(wp);
+        input.map_set_axis(actions, "mouse_wheel", delta as float64 / 120.0);
+        push_event(events, "wheel", "", loword(lp), hiword(lp), delta);
+    } else if m == WM_SIZE {
+        win.width = loword(lp);
+        win.height = hiword(lp);
+        push_event(events, "resize", "", win.width, win.height, 0);
+    } else if m == WM_CLOSE || m == WM_DESTROY {
+        win.closed = true;
+        push_event(events, "close", "", 0, 0, 0);
+    } else if m == WM_KILLFOCUS {
+        win.keys.clear();
+    }
+}
+
+fn mouse_button(m: int64) -> string {
+    if m == WM_LBUTTONDOWN || m == WM_LBUTTONUP {
+        return "MouseLeft";
+    }
+    if m == WM_RBUTTONDOWN || m == WM_RBUTTONUP {
+        return "MouseRight";
+    }
+    return "MouseMiddle";
+}
+
+// Drain the thread message queue, dispatch every message, translate input into
+// Win32Event records and feed the down-key set into the action map.
+pub fn window_poll(win: Win32Window, actions: input.ActionMap) -> List<Win32Event> {
+    var events: List<Win32Event> = list.new();
+    if ptr.is_null(win.hwnd) {
+        input.map_update(actions, win.keys);
+        return events;
+    }
+    let msg = ptr.alloc(48); // MSG
+    var running = true;
+    while running {
+        // PeekMessageW(msg, hwnd, min, max, PM_REMOVE); hwnd NULL also sees
+        // thread messages such as WM_QUIT.
+        let got = ptr.call_i32(ptr.resolve("user32.dll", "PeekMessageW"), msg, ptr.null(), 0, 0, 1);
+        if got == 0 {
+            running = false;
+        } else {
+            let m = ptr.load_i32(ptr.add(msg, 8));
+            let wp = ptr.load_i64(ptr.add(msg, 16));
+            let lp = ptr.load_i64(ptr.add(msg, 24));
+            win.messages += 1;
+            if m == WM_QUIT {
+                win.closed = true;
+                running = false;
+            } else {
+                translate_message(win, actions, m, wp, lp, events);
+                ptr.call_i32(ptr.resolve("user32.dll", "DispatchMessageW"), msg);
+            }
+        }
+    }
+    input.map_update(actions, win.keys);
+    return events;
+}
