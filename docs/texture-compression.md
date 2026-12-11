@@ -93,6 +93,7 @@ pixel 15 -> (128,128,100) Wang -> (128,128,100)
 | decimation infill | done：265/265 texel 与 oracle 一致（4x3 / 3x4 / 3x3 / 4x4，含 dual） |
 | Texture / TextureStore 接线 | done：`texture_from_astc`、`tex_load_as(..., "astc")`、采样按 16 字节块 |
 | 完整彩色解码（LDR 2D，含 partition / dual-plane） | done：13 张语料 × 64 块 = 832 块与 astcenc 解码逐像素一致（0 mismatch）；`texture_astc` 15/15，解释器 + native |
+| 简单编码器 | done：单 partition/单 plane/4x4/RGBA 端点、min/max 端点、表反查；渐变 MAE 4.47（astcenc 0.042）；编码块 astcenc 全部合法且与 Wang 解码 0 mismatch |
 | alpha 输出（RGBA） | done：`astc_decode_block_rgba`；alpha32 语料 0 mismatch |
 | 错误块 | done：与 astcenc 实测错误色一致（不透明品红）；astcenc 另报 API 错误，Wang 宽松 |
 | HDR profile（端点模式 2/3/7/11/14/15、LNS、FP16） | done：261 块 / 16704 words 与 astcenc 0 mismatch；`astc_decode_block_hdr16` / `_hdr`。`PRF_HDR_RGB_LDR_A` 与 HDR profile 内 LDR 端点模式仍 planned |
