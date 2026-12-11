@@ -651,6 +651,14 @@ pub fn shadow_probe(size: int64) -> ShadowFrame
 pub fn describe(r: ShadowFrame) -> string
 ```
 
+### 4.18 `render/engine_frame.wang`
+
+```wang
+pub class EngineFrame { ok: bool; error: string; width: int64; height: int64; scene_ok: bool; depth_ok: bool; shadow_ok: bool; post_ok: bool; ui_ok: bool; gpu_pixels: int64; sw_pixels: int64; color_match: int64; depth_diff_pixels: int64; shadow_lit: int64; shadow_occluded: int64; shadow_max_diff: int64; ui_quads: int64; ui_mismatch: int64; final_nonblack: int64; final_hash: int64; final_img: Image; }
+pub fn engine_frame(sc: Scene, cam: Camera, w: int64, h: int64, out_path: string) -> EngineFrame
+pub fn describe(f: EngineFrame) -> string
+```
+
 ## 5. Build & verify commands (no CI, local only)
 
 ```powershell

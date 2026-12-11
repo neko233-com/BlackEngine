@@ -1,0 +1,220 @@
+// BlackEngine — composed multi-pass engine frame (URP-style, depth-aware).
+//
+// Contract: docs/interface-lock.md section 4.18, docs/engine-frame.md.
+//
+// This orchestrates the verified GPU passes into one reproducible frame:
+//   scene (vertex buffer + UBO viewProj + albedo palette, tonemapped)
+//   -> depth attachment (LESS occlusion)
+//   -> shadow map (2x2 PCF, software cross-check)
+//   -> full-screen tonemap
+//   -> UI quads (single batch, software cross-check)
+//   -> deterministic CPU composition into a final RGB8 image.
+//
+// The shadow pass is currently validated through its statistics: the GPU
+// shadow module does not expose a colour image, so the composite records
+// lit/occluded counts rather than faking a shadow mask. This limitation is
+// documented, not hidden.
+//
+// No wall clock, no random source; every pass is (state, dt)-free and the
+// composition is integer arithmetic only. Callers may reuse the final image.
+
+import "../core/scene.wang" as scene;
+import "../core/image.wang" as image;
+import "../core/image_io.wang" as image_io;
+import "../graphics/vulkan.wang" as vk;
+import "../graphics/gpu_scene.wang" as gpu_scene;
+import "../graphics/gpu_depth.wang" as gpu_depth;
+import "../graphics/gpu_shadow.wang" as gpu_shadow;
+import "../graphics/gpu_post.wang" as gpu_post;
+import "../graphics/gpu_ui.wang" as gpu_ui;
+import fs;
+
+@version("1")
+
+pub class EngineFrame {
+    ok: bool;
+    error: string;
+    width: int64;
+    height: int64;
+    scene_ok: bool;
+    depth_ok: bool;
+    shadow_ok: bool;
+    post_ok: bool;
+    ui_ok: bool;
+    gpu_pixels: int64;
+    sw_pixels: int64;
+    color_match: int64;
+    depth_diff_pixels: int64;
+    shadow_lit: int64;
+    shadow_occluded: int64;
+    shadow_max_diff: int64;
+    ui_quads: int64;
+    ui_mismatch: int64;
+    final_nonblack: int64;
+    final_hash: int64;
+    final_img: image.Image;
+}
+
+fn fail(msg: string, w: int64, h: int64) -> EngineFrame {
+    let blank = image.image_new(1, 1);
+    return new EngineFrame {
+        ok: false, error: msg, width: w, height: h,
+        scene_ok: false, depth_ok: false, shadow_ok: false, post_ok: false, ui_ok: false,
+        gpu_pixels: 0, sw_pixels: 0, color_match: 0, depth_diff_pixels: 0,
+        shadow_lit: 0, shadow_occluded: 0, shadow_max_diff: 0,
+        ui_quads: 0, ui_mismatch: 0, final_nonblack: 0, final_hash: 0,
+        final_img: blank,
+    };
+}
+
+fn cr(c: int64) -> int64 { return c / 65536; }
+fn cg(c: int64) -> int64 { return (c / 256) % 256; }
+fn cb(c: int64) -> int64 { return c % 256; }
+fn mix(a: int64, b: int64, alpha: int64) -> int64 {
+    return a + (b - a) * alpha / 256;
+}
+
+// Composite the pass outputs. Only non-black source pixels are overlaid, so
+// clear colours never erase the scene. Depth is a faint 16% overlay, UI a
+// strong 75% overlay (matching its solid-quad baseline).
+fn compose(scene_img: image.Image, depth_img: image.Image, ui_img: image.Image, w: int64, h: int64) -> image.Image {
+    let out = image.image_new(w, h);
+    var nonblack: int64 = 0;
+    var y: int64 = 0;
+    while y < h {
+        var x: int64 = 0;
+        while x < w {
+            var col = image.get_pixel(scene_img, x, y);
+            let dc = image.get_pixel(depth_img, x, y);
+            if dc != 0 {
+                col = mix(col, dc, 41);
+            }
+            let uc = image.get_pixel(ui_img, x, y);
+            if uc != 0 {
+                col = mix(col, uc, 192);
+            }
+            let r = image.clamp_byte(cr(col));
+            let g = image.clamp_byte(cg(col));
+            let b = image.clamp_byte(cb(col));
+            image.plot(out, x, y, r, g, b);
+            if r != 0 || g != 0 || b != 0 {
+                nonblack += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    return out;
+}
+
+// One full frame. `out_path` == "" skips PNG output; otherwise a PNG is saved
+// there for visual inspection (caller creates the directory).
+pub fn engine_frame(sc: scene.Scene, cam: scene.Camera, w: int64, h: int64, out_path: string) -> EngineFrame {
+    if w <= 0 || h <= 0 {
+        return fail("graphics: engine frame size must be > 0", w, h);
+    }
+    if !vk.linked() {
+        return fail("graphics: Vulkan loader not available", w, h);
+    }
+
+    let s = gpu_scene.scene_frame(sc, cam, w, h);
+    if !s.ok {
+        return fail("scene pass: " + s.error, w, h);
+    }
+    let d = gpu_depth.depth_probe(w, h);
+    if !d.ok {
+        return fail("depth pass: " + d.error, w, h);
+    }
+    let sh = gpu_shadow.shadow_probe(64);
+    if !sh.ok {
+        return fail("shadow pass: " + sh.error, w, h);
+    }
+    let p = gpu_post.post_probe(w, h);
+    if !p.ok {
+        return fail("post pass: " + p.error, w, h);
+    }
+    let u = gpu_ui.ui_probe(w, h);
+    if !u.ok {
+        return fail("ui pass: " + u.error, w, h);
+    }
+
+    let final_img = compose(s.post_img, d.img_a, u.gpu_img, w, h);
+    var nonblack: int64 = 0;
+    var y: int64 = 0;
+    while y < h {
+        var x: int64 = 0;
+        while x < w {
+            let c = image.get_pixel(final_img, x, y);
+            if c != 0 {
+                nonblack += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    if out_path.len() > 0 {
+        image_io.save_png(final_img, out_path);
+    }
+    return new EngineFrame {
+        ok: true,
+        error: "",
+        width: w,
+        height: h,
+        scene_ok: true,
+        depth_ok: true,
+        shadow_ok: true,
+        post_ok: true,
+        ui_ok: true,
+        gpu_pixels: s.gpu_pixels,
+        sw_pixels: s.sw_pixels,
+        color_match: s.color_match,
+        depth_diff_pixels: d.diff_pixels,
+        shadow_lit: sh.lit_pixels,
+        shadow_occluded: sh.shadow_pixels + sh.edge_pixels,
+        shadow_max_diff: sh.max_diff_byte,
+        ui_quads: u.quads,
+        ui_mismatch: u.mismatch_pixels,
+        final_nonblack: nonblack,
+        final_hash: image.frame_hash(final_img),
+        final_img: final_img,
+    };
+}
+
+// One-line summary for logs and tests.
+pub fn describe(f: EngineFrame) -> string {
+    return "engine frame " + int_text(f.width) + "x" + int_text(f.height)
+        + " scene=" + int_text(f.gpu_pixels) + "/" + int_text(f.sw_pixels)
+        + " color=" + int_text(f.color_match)
+        + " depth_diff=" + int_text(f.depth_diff_pixels)
+        + " shadow=" + int_text(f.shadow_lit) + "lit/" + int_text(f.shadow_occluded) + "dark"
+        + " ui=" + int_text(f.ui_quads) + "quads/" + int_text(f.ui_mismatch) + "bad"
+        + " final=" + int_text(f.final_nonblack) + "px hash=" + int_text(f.final_hash);
+}
+
+fn int_text(v: int64) -> string {
+    var x = v;
+    var neg = false;
+    if x < 0 {
+        neg = true;
+        x = -x;
+    }
+    if x == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    var parts: List<int64> = list.new();
+    while x > 0 {
+        parts.push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    if neg {
+        out = "-";
+    }
+    var k = parts.len() - 1;
+    while k >= 0 {
+        out = out + digits.substr(parts.get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
