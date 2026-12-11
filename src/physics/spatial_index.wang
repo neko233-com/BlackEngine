@@ -1,0 +1,1417 @@
+// BlackEngine — physics broadphase spatial index.
+//
+// Pure Wang, AOT-safe. Three deterministic backends behind one facade:
+//   * QuadTree / Octree  - uniform AABB tree with capacity/depth limits,
+//                          auto split + merge, strict boundary handling.
+//   * SapIndex           - Sweep-and-Prune over sorted AABB intervals, with
+//                          explicit update => remove + reinsert (dynamic AABB).
+//   * BroadphaseIndex    - facade with mode + Stats + Reset/scratch reuse.
+// BVH is [planned]: selecting the mode returns an explicit error, never a
+// silent fallback.
+//
+// Hard rules honoured:
+//   - no top-level var, no wall clock, no randomness, no globals;
+//   - ALL coordinates are int64 Q16.16 (1.0 == 65536); no float64 input;
+//   - pairs are encoded as lo * stride + hi (lo < hi), so one int64 is a
+//     unique pair identity AND a stable sort key (ascending by registration);
+//   - all buffers are allocated in New() and reused by Reset()/Clear();
+//   - touching AABBs (max == min) are NOT overlapping (strict boundaries);
+//   - ids are dense int64 in [0, limit); id encodes registration order;
+//   - snapshot/restore + SpFrameHash give tick-level replay and rollback.
+//
+// Error codes are exposed through getter functions: module let constants
+// are not reachable through an import alias under native AOT.
+
+@version("1")
+
+// ---------------------------------------------------------------------------
+// error codes + modes (top-level let is AOT-safe; getters for callers)
+// ---------------------------------------------------------------------------
+
+let SpOk: int64 = 0;
+let SpErrIdRange: int64 = 1;
+let SpErrDuplicateId: int64 = 2;
+let SpErrEmptyAabb: int64 = 3;
+let SpErrBounds: int64 = 4;
+let SpErrNotFound: int64 = 5;
+let SpErrCapacity: int64 = 6;
+let SpErrMode: int64 = 7;
+let SpErrSnapshot: int64 = 8;
+
+pub fn SpOkCode() -> int64 { return SpOk; }
+pub fn SpErrIdRangeCode() -> int64 { return SpErrIdRange; }
+pub fn SpErrDuplicateIdCode() -> int64 { return SpErrDuplicateId; }
+pub fn SpErrEmptyAabbCode() -> int64 { return SpErrEmptyAabb; }
+pub fn SpErrBoundsCode() -> int64 { return SpErrBounds; }
+pub fn SpErrNotFoundCode() -> int64 { return SpErrNotFound; }
+pub fn SpErrCapacityCode() -> int64 { return SpErrCapacity; }
+pub fn SpErrModeCode() -> int64 { return SpErrMode; }
+pub fn SpErrSnapshotCode() -> int64 { return SpErrSnapshot; }
+
+let SpModeTree2D: int64 = 0;
+let SpModeTree3D: int64 = 1;
+let SpModeSap: int64 = 2;
+let SpModeBvhPlanned: int64 = 3;
+
+pub fn SpModeTree2DCode() -> int64 { return SpModeTree2D; }
+pub fn SpModeTree3DCode() -> int64 { return SpModeTree3D; }
+pub fn SpModeSapCode() -> int64 { return SpModeSap; }
+pub fn SpModeBvhPlannedCode() -> int64 { return SpModeBvhPlanned; }
+
+// ---------------------------------------------------------------------------
+// Fixed point: Q16.16. 1.0 == 65536. All authoritative coordinates are int64;
+// no float64 enters the simulation or the broadphase decisions.
+// ---------------------------------------------------------------------------
+
+let SpQOneRaw: int64 = 65536;
+pub fn SpQOne() -> int64 { return SpQOneRaw; }
+
+// ---------------------------------------------------------------------------
+// AABB (one type for 2D and 3D: 2D ignores z, which is pinned to 0..0)
+// ---------------------------------------------------------------------------
+
+pub class Aabb {
+    min_x: int64;
+    min_y: int64;
+    min_z: int64;
+    max_x: int64;
+    max_y: int64;
+    max_z: int64;
+}
+
+pub fn Aabb2Q(min_x: int64, min_y: int64, max_x: int64, max_y: int64) -> Aabb {
+    return new Aabb {
+        min_x: min_x, min_y: min_y, min_z: 0,
+        max_x: max_x, max_y: max_y, max_z: 0,
+    };
+}
+
+pub fn Aabb3Q(min_x: int64, min_y: int64, min_z: int64,
+               max_x: int64, max_y: int64, max_z: int64) -> Aabb {
+    return new Aabb {
+        min_x: min_x, min_y: min_y, min_z: min_z,
+        max_x: max_x, max_y: max_y, max_z: max_z,
+    };
+}
+
+pub fn AabbClone(b: Aabb) -> Aabb {
+    return new Aabb {
+        min_x: b.min_x, min_y: b.min_y, min_z: b.min_z,
+        max_x: b.max_x, max_y: b.max_y, max_z: b.max_z,
+    };
+}
+
+fn aabb_set(out: Aabb, b: Aabb) {
+    out.min_x = b.min_x;
+    out.min_y = b.min_y;
+    out.min_z = b.min_z;
+    out.max_x = b.max_x;
+    out.max_y = b.max_y;
+    out.max_z = b.max_z;
+}
+
+// Strictly positive extent on every active axis: min >= max is "empty".
+fn aabb_ok(b: Aabb, dims: int64) -> bool {
+    if b.min_x >= b.max_x { return false; }
+    if b.min_y >= b.max_y { return false; }
+    if dims >= 3 && b.min_z >= b.max_z { return false; }
+    return true;
+}
+
+// Strict overlap: touching faces (max == min) do not overlap.
+fn aabb_overlap(a: Aabb, b: Aabb, dims: int64) -> bool {
+    if a.max_x <= b.min_x || b.max_x <= a.min_x { return false; }
+    if a.max_y <= b.min_y || b.max_y <= a.min_y { return false; }
+    if dims >= 3 {
+        if a.max_z <= b.min_z || b.max_z <= a.min_z { return false; }
+    }
+    return true;
+}
+
+pub fn SpAabbOverlap(a: Aabb, b: Aabb, dims: int64) -> bool {
+    return aabb_overlap(a, b, dims);
+}
+
+// `inner` fully inside `outer` (inclusive outer faces). Used both for world
+// bounds validation and for assigning an AABB to a single child node.
+fn aabb_fits(outer: Aabb, inner: Aabb, dims: int64) -> bool {
+    if inner.min_x < outer.min_x || inner.max_x > outer.max_x { return false; }
+    if inner.min_y < outer.min_y || inner.max_y > outer.max_y { return false; }
+    if dims >= 3 {
+        if inner.min_z < outer.min_z || inner.max_z > outer.max_z { return false; }
+    }
+    return true;
+}
+
+fn aabb_min_axis(b: Aabb, axis: int64) -> int64 {
+    if axis == 0 { return b.min_x; }
+    if axis == 1 { return b.min_y; }
+    return b.min_z;
+}
+
+fn aabb_max_axis(b: Aabb, axis: int64) -> int64 {
+    if axis == 0 { return b.max_x; }
+    if axis == 1 { return b.max_y; }
+    return b.max_z;
+}
+
+// ---------------------------------------------------------------------------
+// pair key helpers + canonicalisation (stable sort, dedup, zero allocation)
+// ---------------------------------------------------------------------------
+
+fn pair_make(lo: int64, hi: int64, stride: int64) -> int64 {
+    var a = lo;
+    var b = hi;
+    if lo > hi { a = hi; b = lo; }
+    return a * stride + b;
+}
+
+pub fn SpPairLo(key: int64, stride: int64) -> int64 { return key / stride; }
+pub fn SpPairHi(key: int64, stride: int64) -> int64 { return key % stride; }
+
+// In-place heapsort of `raw`, then collapse adjacent duplicates into `out`.
+// Pair keys are unique for genuine pairs (lo < hi), so an unstable O(n log n)
+// sort still yields a canonical, deterministic order; no scratch list is
+// allocated. Ties are impossible unless a caller feeds duplicate keys, which
+// are collapsed below.
+fn pairs_sift_down(a: List<int64>, root: int64, end: int64) {
+    var r = root;
+    var go = true;
+    while go {
+        let c = r * 2 + 1;
+        if c > end { return; }
+        var big = c;
+        let c2 = c + 1;
+        if c2 <= end {
+            let v1 = a.Get(c as int32);
+            let v2 = a.Get(c2 as int32);
+            if v2 > v1 { big = c2; }
+        }
+        let vr = a.Get(r as int32);
+        let vb = a.Get(big as int32);
+        if vr >= vb { return; }
+        a.Set(r as int32, vb);
+        a.Set(big as int32, vr);
+        r = big;
+    }
+}
+
+fn pairs_normalize(raw: List<int64>, out: List<int64>) {
+    let n = raw.Len();
+    var start = n / 2 - 1;
+    while start >= 0 {
+        pairs_sift_down(raw, start, n - 1);
+        start -= 1;
+    }
+    var end = n - 1;
+    while end > 0 {
+        let v0 = raw.Get(0);
+        let ve = raw.Get(end as int32);
+        raw.Set(0, ve);
+        raw.Set(end as int32, v0);
+        pairs_sift_down(raw, 0, end - 1);
+        end -= 1;
+    }
+    out.Clear();
+    var i: int64 = 0;
+    while i < n {
+        let v = raw.Get(i as int32);
+        if out.Len() == 0 || out.Get((out.Len() - 1) as int32) != v {
+            out.Push(v);
+        }
+        i += 1;
+    }
+}
+
+fn list_index_i64(xs: List<int64>, v: int64) -> int64 {
+    var i: int64 = 0;
+    while i < xs.Len() {
+        if xs.Get(i as int32) == v { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
+// QuadTree / Octree (one implementation, dims = 2 | 3)
+// ---------------------------------------------------------------------------
+
+pub class SpatialNode {
+    bounds: Aabb;
+    parent: int64;          // -1 for root
+    depth: int64;
+    children: List<int64>;  // child node indices (0..3 for quad, 0..7 for oct)
+    items: List<int64>;     // ids: leaf items, or straddling items at internal nodes
+}
+
+pub class SpatialTree {
+    dims: int64;
+    cap: int64;             // leaf capacity before split
+    max_depth: int64;
+    max_nodes: int64;
+    limit: int64;           // dense id space [0, limit)
+    stride: int64;          // pair-key stride == limit + 1
+    bounds: Aabb;           // world bounds (root region)
+    nodes: List<SpatialNode>;
+    free_nodes: List<int64>;
+    node_used: List<int64>;
+    node_count: int64;
+    boxes: List<Aabb>;
+    active: List<int64>;
+    count: int64;
+    hit_scratch: List<int64>;
+    raw_scratch: List<int64>;
+    queries: int64;
+    inserts: int64;
+    removals: int64;
+    splits: int64;
+    merges: int64;
+    comparisons: int64;
+    pair_count: int64;
+    last_code: int64;
+    last_error: string;
+}
+
+fn tree_error(t: SpatialTree, code: int64, msg: string) {
+    t.last_code = code;
+    t.last_error = msg;
+}
+
+pub fn TreeNew(dims: int64, bounds: Aabb, limit: int64, cap: int64,
+               max_depth: int64, max_nodes: int64) -> SpatialTree {
+    var d = dims;
+    if d != 2 && d != 3 { d = 2; }
+    var lim = limit;
+    if lim < 1 { lim = 1; }
+    var c = cap;
+    if c < 1 { c = 1; }
+    var md = max_depth;
+    if md < 0 { md = 0; }
+    var mn = max_nodes;
+    if mn < 1 { mn = 1; }
+
+    var nodes: List<SpatialNode> = List.New();
+    var free_nodes: List<int64> = List.New();
+    var node_used: List<int64> = List.New();
+    var i: int64 = 0;
+    while i < mn {
+        nodes.Push(new SpatialNode {
+            bounds: AabbClone(bounds), parent: -1, depth: 0,
+            children: List.New(), items: List.New(),
+        });
+        node_used.Push(0);
+        i += 1;
+    }
+    i = mn - 1;
+    while i >= 0 {
+        free_nodes.Push(i);
+        i -= 1;
+    }
+
+    var boxes: List<Aabb> = List.New();
+    var active: List<int64> = List.New();
+    i = 0;
+    while i < lim {
+        boxes.Push(Aabb2Q(0, 0, 0, 0));
+        active.Push(0);
+        i += 1;
+    }
+
+    let t = new SpatialTree {
+        dims: d, cap: c, max_depth: md, max_nodes: mn, limit: lim,
+        stride: lim + 1, bounds: AabbClone(bounds),
+        nodes: nodes, free_nodes: free_nodes, node_used: node_used, node_count: 0,
+        boxes: boxes, active: active, count: 0,
+        hit_scratch: List.New(), raw_scratch: List.New(),
+        queries: 0, inserts: 0, removals: 0, splits: 0, merges: 0,
+        comparisons: 0, pair_count: 0,
+        last_code: SpOk, last_error: "",
+    };
+    let r = tree_node_alloc(t);
+    let root = t.nodes.Get(r as int32);
+    root.parent = -1;
+    root.depth = 0;
+    aabb_set(root.bounds, t.bounds);
+    return t;
+}
+
+fn tree_node_alloc(t: SpatialTree) -> int64 {
+    if t.free_nodes.Len() == 0 { return -1; }
+    let top = t.free_nodes.Len() - 1;
+    let idx = t.free_nodes.Remove(top as int32);
+    t.node_used.Set(idx as int32, 1);
+    t.node_count += 1;
+    let n = t.nodes.Get(idx as int32);
+    n.parent = -1;
+    n.depth = 0;
+    n.children.Clear();
+    n.items.Clear();
+    return idx;
+}
+
+fn tree_node_free(t: SpatialTree, idx: int64) {
+    let n = t.nodes.Get(idx as int32);
+    n.children.Clear();
+    n.items.Clear();
+    t.node_used.Set(idx as int32, 0);
+    t.free_nodes.Push(idx);
+    t.node_count -= 1;
+}
+
+fn tree_free_subtree(t: SpatialTree, idx: int64) {
+    let n = t.nodes.Get(idx as int32);
+    var i: int64 = n.children.Len() - 1;
+    while i >= 0 {
+        tree_free_subtree(t, n.children.Get(i as int32));
+        i -= 1;
+    }
+    tree_node_free(t, idx);
+}
+
+fn tree_child_count(t: SpatialTree) -> int64 {
+    if t.dims == 2 { return 4; }
+    return 8;
+}
+
+// Compute child region. Child index bit weights: x=1, y=2, z=4.
+fn tree_child_bounds(t: SpatialTree, parent: Aabb, index: int64, out: Aabb) {
+    let hx = (parent.max_x - parent.min_x) / 2;
+    let hy = (parent.max_y - parent.min_y) / 2;
+    let hz = (parent.max_z - parent.min_z) / 2;
+    let mx = parent.min_x + hx;
+    let my = parent.min_y + hy;
+    let mz = parent.min_z + hz;
+
+    let bx = (index % 2) == 1;
+    let by = ((index / 2) % 2) == 1;
+    let bz = ((index / 4) % 2) == 1;
+
+    if bx { out.min_x = mx; out.max_x = parent.max_x; }
+    else { out.min_x = parent.min_x; out.max_x = mx; }
+    if by { out.min_y = my; out.max_y = parent.max_y; }
+    else { out.min_y = parent.min_y; out.max_y = my; }
+    if t.dims == 2 {
+        out.min_z = 0;
+        out.max_z = 0;
+    } else {
+        if bz { out.min_z = mz; out.max_z = parent.max_z; }
+        else { out.min_z = parent.min_z; out.max_z = mz; }
+    }
+}
+
+// Returns child index whose region fully contains `b`, or -1 when the box
+// straddles a splitting plane (kept at the parent as a straddling item).
+fn tree_child_index(t: SpatialTree, parent: Aabb, b: Aabb) -> int64 {
+    let hx = (parent.max_x - parent.min_x) / 2;
+    let hy = (parent.max_y - parent.min_y) / 2;
+    let mx = parent.min_x + hx;
+    let my = parent.min_y + hy;
+    var idx: int64 = 0;
+    if b.min_x >= mx {
+        if b.max_x > parent.max_x { return -1; }
+        idx += 1;
+    } else {
+        if b.max_x > mx { return -1; }
+    }
+    if b.min_y >= my {
+        if b.max_y > parent.max_y { return -1; }
+        idx += 2;
+    } else {
+        if b.max_y > my { return -1; }
+    }
+    if t.dims == 3 {
+        let hz = (parent.max_z - parent.min_z) / 2;
+        let mz = parent.min_z + hz;
+        if b.min_z >= mz {
+            if b.max_z > parent.max_z { return -1; }
+            idx += 4;
+        } else {
+            if b.max_z > mz { return -1; }
+        }
+    }
+    return idx;
+}
+
+fn tree_split(t: SpatialTree, ni: int64) -> bool {
+    let n = t.nodes.Get(ni as int32);
+    let cc = tree_child_count(t);
+    var i: int64 = 0;
+    while i < cc {
+        let ci = tree_node_alloc(t);
+        if ci < 0 {
+            var j: int64 = n.children.Len() - 1;
+            while j >= 0 {
+                tree_node_free(t, n.children.Get(j as int32));
+                j -= 1;
+            }
+            n.children.Clear();
+            tree_error(t, SpErrCapacity, "spatial index: node pool exhausted; no split");
+            return false;
+        }
+        n.children.Push(ci);
+        let c = t.nodes.Get(ci as int32);
+        c.parent = ni;
+        c.depth = n.depth + 1;
+        tree_child_bounds(t, n.bounds, i, c.bounds);
+        i += 1;
+    }
+    t.splits += 1;
+    tree_error(t, SpOk, "");
+    return true;
+}
+
+fn tree_redistribute(t: SpatialTree, ni: int64) {
+    let n = t.nodes.Get(ni as int32);
+    var i: int64 = n.items.Len() - 1;
+    while i >= 0 {
+        let id = n.items.Get(i as int32);
+        let ci = tree_child_index(t, n.bounds, t.boxes.Get(id as int32));
+        if ci >= 0 {
+            n.items.Remove(i as int32);
+            let cidx = n.children.Get(ci as int32);
+            let c = t.nodes.Get(cidx as int32);
+            c.items.Push(id);
+        }
+        i -= 1;
+    }
+}
+
+pub fn TreeInsert(t: SpatialTree, id: int64, box: Aabb) -> bool {
+    tree_error(t, SpOk, "");
+    if id < 0 || id >= t.limit {
+        tree_error(t, SpErrIdRange, "spatial index: id out of range");
+        return false;
+    }
+    if t.active.Get(id as int32) == 1 {
+        tree_error(t, SpErrDuplicateId, "spatial index: duplicate id");
+        return false;
+    }
+    if !aabb_ok(box, t.dims) {
+        tree_error(t, SpErrEmptyAabb, "spatial index: empty or inverted AABB");
+        return false;
+    }
+    if !aabb_fits(t.bounds, box, t.dims) {
+        tree_error(t, SpErrBounds, "spatial index: AABB outside world bounds");
+        return false;
+    }
+    t.active.Set(id as int32, 1);
+    aabb_set(t.boxes.Get(id as int32), box);
+    t.count += 1;
+    t.inserts += 1;
+
+    var ni: int64 = 0;
+    var guard: int64 = 0;
+    while guard <= t.max_depth + 2 {
+        let n = t.nodes.Get(ni as int32);
+        if n.children.Len() == 0 {
+            n.items.Push(id);
+            if n.items.Len() > t.cap && n.depth < t.max_depth {
+                if tree_split(t, ni) {
+                    tree_redistribute(t, ni);
+                }
+            }
+            return true;
+        }
+        let ci = tree_child_index(t, n.bounds, box);
+        if ci >= 0 {
+            ni = n.children.Get(ci as int32);
+        } else {
+            n.items.Push(id);
+            return true;
+        }
+        guard += 1;
+    }
+    let n = t.nodes.Get(ni as int32);
+    n.items.Push(id);
+    return true;
+}
+
+fn tree_find_node(t: SpatialTree, id: int64) -> int64 {
+    let target = t.boxes.Get(id as int32);
+    var ni: int64 = 0;
+    var guard: int64 = 0;
+    while guard <= t.max_depth + 2 {
+        let n = t.nodes.Get(ni as int32);
+        if list_index_i64(n.items, id) >= 0 { return ni; }
+        if n.children.Len() == 0 { return -1; }
+        let ci = tree_child_index(t, n.bounds, target);
+        if ci < 0 { return -1; }
+        ni = n.children.Get(ci as int32);
+        guard += 1;
+    }
+    return -1;
+}
+
+fn tree_try_merge(t: SpatialTree, ni: int64) {
+    var cur = ni;
+    var guard: int64 = 0;
+    while cur > 0 && guard <= t.max_depth + 2 {
+        let n = t.nodes.Get(cur as int32);
+        if n.children.Len() == 0 { return; }
+        var all_leaf = true;
+        var total: int64 = n.items.Len();
+        var i: int64 = 0;
+        while i < n.children.Len() {
+            let cidx = n.children.Get(i as int32);
+            let c = t.nodes.Get(cidx as int32);
+            if c.children.Len() != 0 { all_leaf = false; }
+            total += c.items.Len();
+            i += 1;
+        }
+        if !all_leaf || total > t.cap { return; }
+
+        i = 0;
+        while i < n.children.Len() {
+            let cidx = n.children.Get(i as int32);
+            let c = t.nodes.Get(cidx as int32);
+            var j: int64 = 0;
+            while j < c.items.Len() {
+                n.items.Push(c.items.Get(j as int32));
+                j += 1;
+            }
+            i += 1;
+        }
+        i = n.children.Len() - 1;
+        while i >= 0 {
+            tree_node_free(t, n.children.Get(i as int32));
+            i -= 1;
+        }
+        n.children.Clear();
+        t.merges += 1;
+        cur = n.parent;
+        guard += 1;
+    }
+}
+
+pub fn TreeRemove(t: SpatialTree, id: int64) -> bool {
+    tree_error(t, SpOk, "");
+    if id < 0 || id >= t.limit {
+        tree_error(t, SpErrIdRange, "spatial index: id out of range");
+        return false;
+    }
+    if t.active.Get(id as int32) == 0 {
+        tree_error(t, SpErrNotFound, "spatial index: id not registered");
+        return false;
+    }
+    let ni = tree_find_node(t, id);
+    if ni < 0 {
+        tree_error(t, SpErrNotFound, "spatial index: id not found in tree");
+        return false;
+    }
+    let n = t.nodes.Get(ni as int32);
+    let pos = list_index_i64(n.items, id);
+    n.items.Remove(pos as int32);
+    t.active.Set(id as int32, 0);
+    t.count -= 1;
+    t.removals += 1;
+    tree_try_merge(t, ni);
+    return true;
+}
+
+pub fn TreeUpdate(t: SpatialTree, id: int64, box: Aabb) -> bool {
+    tree_error(t, SpOk, "");
+    if id < 0 || id >= t.limit {
+        tree_error(t, SpErrIdRange, "spatial index: id out of range");
+        return false;
+    }
+    if t.active.Get(id as int32) == 0 {
+        tree_error(t, SpErrNotFound, "spatial index: id not registered");
+        return false;
+    }
+    if !aabb_ok(box, t.dims) {
+        tree_error(t, SpErrEmptyAabb, "spatial index: empty or inverted AABB");
+        return false;
+    }
+    if !aabb_fits(t.bounds, box, t.dims) {
+        tree_error(t, SpErrBounds, "spatial index: AABB outside world bounds");
+        return false;
+    }
+    let old = t.boxes.Get(id as int32);
+    if old.min_x == box.min_x && old.min_y == box.min_y && old.min_z == box.min_z
+        && old.max_x == box.max_x && old.max_y == box.max_y && old.max_z == box.max_z {
+        return true; // no-op: identical box, no reinsert
+    }
+    if !TreeRemove(t, id) { return false; }
+    let ok = TreeInsert(t, id, box);
+    return ok;
+}
+
+fn tree_collect(t: SpatialTree, ni: int64, query: Aabb, hits: List<int64>) {
+    let n = t.nodes.Get(ni as int32);
+    if !aabb_overlap(n.bounds, query, t.dims) { return; }
+    var i: int64 = 0;
+    while i < n.items.Len() {
+        let id = n.items.Get(i as int32);
+        if aabb_overlap(t.boxes.Get(id as int32), query, t.dims) {
+            if !hits.Contains(id) { hits.Push(id); }
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < n.children.Len() {
+        tree_collect(t, n.children.Get(i as int32), query, hits);
+        i += 1;
+    }
+}
+
+fn emit_pairs_from_hits(t: SpatialTree, hits: List<int64>, out: List<int64>) {
+    let raw = t.raw_scratch;
+    raw.Clear();
+    var i: int64 = 0;
+    while i < hits.Len() {
+        let a = hits.Get(i as int32);
+        var j: int64 = i + 1;
+        while j < hits.Len() {
+            let b = hits.Get(j as int32);
+            t.comparisons += 1;
+            if aabb_overlap(t.boxes.Get(a as int32), t.boxes.Get(b as int32), t.dims) {
+                raw.Push(pair_make(a, b, t.stride));
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    pairs_normalize(raw, out);
+    t.pair_count = out.Len();
+}
+
+pub fn TreeQuery(t: SpatialTree, query: Aabb, out: List<int64>) {
+    t.queries += 1;
+    let hits = t.hit_scratch;
+    hits.Clear();
+    tree_collect(t, 0, query, hits);
+    emit_pairs_from_hits(t, hits, out);
+}
+
+pub fn TreeFindPairs(t: SpatialTree, out: List<int64>) {
+    t.queries += 1;
+    let raw = t.raw_scratch;
+    raw.Clear();
+    var id: int64 = 0;
+    while id < t.limit {
+        if t.active.Get(id as int32) == 1 {
+            let hits = t.hit_scratch;
+            hits.Clear();
+            tree_collect(t, 0, t.boxes.Get(id as int32), hits);
+            var i: int64 = 0;
+            while i < hits.Len() {
+                let other = hits.Get(i as int32);
+                if other > id {
+                    t.comparisons += 1;
+                    if aabb_overlap(t.boxes.Get(id as int32), t.boxes.Get(other as int32), t.dims) {
+                        raw.Push(pair_make(id, other, t.stride));
+                    }
+                }
+                i += 1;
+            }
+        }
+        id += 1;
+    }
+    pairs_normalize(raw, out);
+    t.pair_count = out.Len();
+}
+
+pub fn TreeReset(t: SpatialTree) {
+    // Free every active node (highest index first) then rebuild the free
+    // stack deterministically. No node/list is recreated.
+    var i: int64 = t.max_nodes - 1;
+    while i >= 0 {
+        if t.node_used.Get(i as int32) == 1 { tree_node_free(t, i); }
+        i -= 1;
+    }
+    t.free_nodes.Clear();
+    i = t.max_nodes - 1;
+    while i >= 0 {
+        t.free_nodes.Push(i);
+        i -= 1;
+    }
+    i = 0;
+    while i < t.limit {
+        t.active.Set(i as int32, 0);
+        i += 1;
+    }
+    t.count = 0;
+    t.queries = 0;
+    t.inserts = 0;
+    t.removals = 0;
+    t.splits = 0;
+    t.merges = 0;
+    t.comparisons = 0;
+    t.pair_count = 0;
+    t.hit_scratch.Clear();
+    t.raw_scratch.Clear();
+    tree_error(t, SpOk, "");
+    let r = tree_node_alloc(t);
+    let root = t.nodes.Get(r as int32);
+    root.parent = -1;
+    root.depth = 0;
+    aabb_set(root.bounds, t.bounds);
+}
+
+pub fn TreeLastCode(t: SpatialTree) -> int64 { return t.last_code; }
+pub fn TreeLastError(t: SpatialTree) -> string { return t.last_error; }
+pub fn TreeCount(t: SpatialTree) -> int64 { return t.count; }
+pub fn TreeNodeCount(t: SpatialTree) -> int64 { return t.node_count; }
+pub fn TreeQueries(t: SpatialTree) -> int64 { return t.queries; }
+pub fn TreeSplits(t: SpatialTree) -> int64 { return t.splits; }
+pub fn TreeMerges(t: SpatialTree) -> int64 { return t.merges; }
+pub fn TreeComparisons(t: SpatialTree) -> int64 { return t.comparisons; }
+pub fn TreePairCount(t: SpatialTree) -> int64 { return t.pair_count; }
+pub fn TreeDepth(t: SpatialTree) -> int64 { return t.max_depth; }
+pub fn TreeDims(t: SpatialTree) -> int64 { return t.dims; }
+pub fn TreeIsActive(t: SpatialTree, id: int64) -> bool {
+    if id < 0 || id >= t.limit { return false; }
+    return t.active.Get(id as int32) == 1;
+}
+
+pub fn QuadTreeNew(bounds: Aabb, limit: int64, cap: int64,
+                   max_depth: int64, max_nodes: int64) -> SpatialTree {
+    return TreeNew(2, bounds, limit, cap, max_depth, max_nodes);
+}
+
+pub fn OctreeNew(bounds: Aabb, limit: int64, cap: int64,
+                 max_depth: int64, max_nodes: int64) -> SpatialTree {
+    return TreeNew(3, bounds, limit, cap, max_depth, max_nodes);
+}
+
+// ---------------------------------------------------------------------------
+// Sweep-and-Prune (dynamic AABB => explicit remove + reinsert)
+// ---------------------------------------------------------------------------
+
+pub class SapIndex {
+    dims: int64;
+    axis: int64;            // 0=x, 1=y, 2=z (default x)
+    limit: int64;
+    stride: int64;
+    bounds: Aabb;
+    boxes: List<Aabb>;
+    active: List<int64>;
+    sorted: List<int64>;    // ids sorted by (axis-min, id), stable
+    raw_scratch: List<int64>;
+    hit_scratch: List<int64>;
+    count: int64;
+    queries: int64;
+    inserts: int64;
+    removals: int64;
+    updates: int64;
+    reinserts: int64;
+    comparisons: int64;
+    pair_count: int64;
+    last_code: int64;
+    last_error: string;
+}
+
+fn sap_error(s: SapIndex, code: int64, msg: string) {
+    s.last_code = code;
+    s.last_error = msg;
+}
+
+pub fn SapNew(dims: int64, axis: int64, bounds: Aabb, limit: int64) -> SapIndex {
+    var d = dims;
+    if d != 2 && d != 3 { d = 2; }
+    var ax = axis;
+    if ax < 0 || ax >= d { ax = 0; }
+    var lim = limit;
+    if lim < 1 { lim = 1; }
+    var boxes: List<Aabb> = List.New();
+    var active: List<int64> = List.New();
+    var i: int64 = 0;
+    while i < lim {
+        boxes.Push(Aabb2Q(0, 0, 0, 0));
+        active.Push(0);
+        i += 1;
+    }
+    return new SapIndex {
+        dims: d, axis: ax, limit: lim, stride: lim + 1, bounds: AabbClone(bounds),
+        boxes: boxes, active: active, sorted: List.New(),
+        raw_scratch: List.New(), hit_scratch: List.New(),
+        count: 0, queries: 0, inserts: 0, removals: 0, updates: 0,
+        reinserts: 0, comparisons: 0, pair_count: 0,
+        last_code: SpOk, last_error: "",
+    };
+}
+
+fn sap_less(s: SapIndex, a: int64, b: int64) -> bool {
+    let va = aabb_min_axis(s.boxes.Get(a as int32), s.axis);
+    let vb = aabb_min_axis(s.boxes.Get(b as int32), s.axis);
+    if va < vb { return true; }
+    if va > vb { return false; }
+    return a < b; // deterministic tie-break by id (= registration order)
+}
+
+// Stable: append then bubble left while strictly out of order.
+fn sap_link(s: SapIndex, id: int64) {
+    s.sorted.Push(id);
+    var j: int64 = s.sorted.Len() - 1;
+    while j > 0 {
+        let a = s.sorted.Get((j - 1) as int32);
+        let b = s.sorted.Get(j as int32);
+        if sap_less(s, a, b) { return; }
+        s.sorted.Set((j - 1) as int32, b);
+        s.sorted.Set(j as int32, a);
+        j -= 1;
+    }
+}
+
+fn sap_unlink(s: SapIndex, id: int64) -> bool {
+    let idx = list_index_i64(s.sorted, id);
+    if idx < 0 { return false; }
+    s.sorted.Remove(idx as int32);
+    return true;
+}
+
+pub fn SapInsert(s: SapIndex, id: int64, box: Aabb) -> bool {
+    sap_error(s, SpOk, "");
+    if id < 0 || id >= s.limit {
+        sap_error(s, SpErrIdRange, "spatial index: id out of range");
+        return false;
+    }
+    if s.active.Get(id as int32) == 1 {
+        sap_error(s, SpErrDuplicateId, "spatial index: duplicate id");
+        return false;
+    }
+    if !aabb_ok(box, s.dims) {
+        sap_error(s, SpErrEmptyAabb, "spatial index: empty or inverted AABB");
+        return false;
+    }
+    if !aabb_fits(s.bounds, box, s.dims) {
+        sap_error(s, SpErrBounds, "spatial index: AABB outside world bounds");
+        return false;
+    }
+    s.active.Set(id as int32, 1);
+    aabb_set(s.boxes.Get(id as int32), box);
+    s.count += 1;
+    s.inserts += 1;
+    sap_link(s, id);
+    return true;
+}
+
+pub fn SapRemove(s: SapIndex, id: int64) -> bool {
+    sap_error(s, SpOk, "");
+    if id < 0 || id >= s.limit {
+        sap_error(s, SpErrIdRange, "spatial index: id out of range");
+        return false;
+    }
+    if s.active.Get(id as int32) == 0 {
+        sap_error(s, SpErrNotFound, "spatial index: id not registered");
+        return false;
+    }
+    sap_unlink(s, id);
+    s.active.Set(id as int32, 0);
+    s.count -= 1;
+    s.removals += 1;
+    return true;
+}
+
+pub fn SapUpdate(s: SapIndex, id: int64, box: Aabb) -> bool {
+    sap_error(s, SpOk, "");
+    if id < 0 || id >= s.limit {
+        sap_error(s, SpErrIdRange, "spatial index: id out of range");
+        return false;
+    }
+    if s.active.Get(id as int32) == 0 {
+        sap_error(s, SpErrNotFound, "spatial index: id not registered");
+        return false;
+    }
+    if !aabb_ok(box, s.dims) {
+        sap_error(s, SpErrEmptyAabb, "spatial index: empty or inverted AABB");
+        return false;
+    }
+    if !aabb_fits(s.bounds, box, s.dims) {
+        sap_error(s, SpErrBounds, "spatial index: AABB outside world bounds");
+        return false;
+    }
+    let old = s.boxes.Get(id as int32);
+    if old.min_x == box.min_x && old.min_y == box.min_y && old.min_z == box.min_z
+        && old.max_x == box.max_x && old.max_y == box.max_y && old.max_z == box.max_z {
+        return true;
+    }
+    sap_unlink(s, id);
+    aabb_set(s.boxes.Get(id as int32), box);
+    sap_link(s, id);
+    s.updates += 1;
+    s.reinserts += 1;
+    return true;
+}
+
+fn sap_emit_hits(s: SapIndex, hits: List<int64>, out: List<int64>) {
+    let raw = s.raw_scratch;
+    raw.Clear();
+    var i: int64 = 0;
+    while i < hits.Len() {
+        let a = hits.Get(i as int32);
+        var j: int64 = i + 1;
+        while j < hits.Len() {
+            let b = hits.Get(j as int32);
+            s.comparisons += 1;
+            if aabb_overlap(s.boxes.Get(a as int32), s.boxes.Get(b as int32), s.dims) {
+                raw.Push(pair_make(a, b, s.stride));
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    pairs_normalize(raw, out);
+    s.pair_count = out.Len();
+}
+
+pub fn SapFindPairs(s: SapIndex, out: List<int64>) {
+    s.queries += 1;
+    let raw = s.raw_scratch;
+    raw.Clear();
+    var i: int64 = 0;
+    while i < s.sorted.Len() {
+        let a = s.sorted.Get(i as int32);
+        let amax = aabb_max_axis(s.boxes.Get(a as int32), s.axis);
+        var j: int64 = i + 1;
+        while j < s.sorted.Len() {
+            let b = s.sorted.Get(j as int32);
+            if aabb_min_axis(s.boxes.Get(b as int32), s.axis) >= amax { break; }
+            s.comparisons += 1;
+            if aabb_overlap(s.boxes.Get(a as int32), s.boxes.Get(b as int32), s.dims) {
+                raw.Push(pair_make(a, b, s.stride));
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    pairs_normalize(raw, out);
+    s.pair_count = out.Len();
+}
+
+pub fn SapQuery(s: SapIndex, query: Aabb, out: List<int64>) {
+    s.queries += 1;
+    let hits = s.hit_scratch;
+    hits.Clear();
+    let qmax = aabb_max_axis(query, s.axis);
+    var i: int64 = 0;
+    while i < s.sorted.Len() {
+        let id = s.sorted.Get(i as int32);
+        if aabb_min_axis(s.boxes.Get(id as int32), s.axis) >= qmax { break; }
+        if aabb_overlap(s.boxes.Get(id as int32), query, s.dims) { hits.Push(id); }
+        i += 1;
+    }
+    sap_emit_hits(s, hits, out);
+}
+
+pub fn SapReset(s: SapIndex) {
+    var i: int64 = 0;
+    while i < s.limit {
+        s.active.Set(i as int32, 0);
+        i += 1;
+    }
+    s.sorted.Clear();
+    s.raw_scratch.Clear();
+    s.hit_scratch.Clear();
+    s.count = 0;
+    s.queries = 0;
+    s.inserts = 0;
+    s.removals = 0;
+    s.updates = 0;
+    s.reinserts = 0;
+    s.comparisons = 0;
+    s.pair_count = 0;
+    sap_error(s, SpOk, "");
+}
+
+pub fn SapLastCode(s: SapIndex) -> int64 { return s.last_code; }
+pub fn SapLastError(s: SapIndex) -> string { return s.last_error; }
+pub fn SapCount(s: SapIndex) -> int64 { return s.count; }
+pub fn SapAxis(s: SapIndex) -> int64 { return s.axis; }
+pub fn SapQueries(s: SapIndex) -> int64 { return s.queries; }
+pub fn SapReinserts(s: SapIndex) -> int64 { return s.reinserts; }
+pub fn SapUpdates(s: SapIndex) -> int64 { return s.updates; }
+pub fn SapComparisons(s: SapIndex) -> int64 { return s.comparisons; }
+pub fn SapPairCount(s: SapIndex) -> int64 { return s.pair_count; }
+pub fn SapIsActive(s: SapIndex, id: int64) -> bool {
+    if id < 0 || id >= s.limit { return false; }
+    return s.active.Get(id as int32) == 1;
+}
+
+// ---------------------------------------------------------------------------
+// BroadphaseIndex facade: mode + Stats + Reset/scratch reuse
+// ---------------------------------------------------------------------------
+
+pub class BroadphaseStats {
+    mode: int64;
+    dims: int64;
+    objects: int64;
+    nodes: int64;
+    pairs: int64;
+    queries: int64;
+    reinserts: int64;
+    inserts: int64;
+    removals: int64;
+    updates: int64;
+    comparisons: int64;
+}
+
+pub class BroadphaseIndex {
+    mode: int64;
+    dims: int64;
+    limit: int64;
+    stride: int64;
+    tree: SpatialTree;
+    sap: SapIndex;
+    queries: int64;
+    reinserts: int64;
+    inserts: int64;
+    removals: int64;
+    updates: int64;
+    comparisons: int64;
+    pair_count: int64;
+    last_code: int64;
+    last_error: string;
+}
+
+pub fn BroadphaseNew(mode: int64, dims: int64, bounds: Aabb, limit: int64,
+                     cap: int64, max_depth: int64, max_nodes: int64,
+                     sap_axis: int64) -> BroadphaseIndex {
+    var d = dims;
+    if d != 2 && d != 3 { d = 2; }
+    var lim = limit;
+    if lim < 1 { lim = 1; }
+    var c = cap;
+    if c < 1 { c = 1; }
+    var md = max_depth;
+    if md < 0 { md = 0; }
+    var mn = max_nodes;
+    if mn < 1 { mn = 1; }
+    let tree = TreeNew(d, bounds, lim, c, md, mn);
+    let sap = SapNew(d, sap_axis, bounds, lim);
+    return new BroadphaseIndex {
+        mode: mode, dims: d, limit: lim, stride: lim + 1,
+        tree: tree, sap: sap,
+        queries: 0, reinserts: 0, inserts: 0, removals: 0, updates: 0,
+        comparisons: 0, pair_count: 0,
+        last_code: SpOk, last_error: "",
+    };
+}
+
+fn bp_error(bp: BroadphaseIndex, code: int64, msg: string) {
+    bp.last_code = code;
+    bp.last_error = msg;
+}
+
+fn bp_mode_ok(bp: BroadphaseIndex) -> bool {
+    if bp.mode == SpModeBvhPlanned {
+        bp_error(bp, SpErrMode, "spatial index: BVH mode planned, not implemented");
+        return false;
+    }
+    if bp.mode != SpModeTree2D && bp.mode != SpModeTree3D && bp.mode != SpModeSap {
+        bp_error(bp, SpErrMode, "spatial index: unknown mode");
+        return false;
+    }
+    bp_error(bp, SpOk, "");
+    return true;
+}
+
+pub fn BroadphaseInsert(bp: BroadphaseIndex, id: int64, box: Aabb) -> bool {
+    if !bp_mode_ok(bp) { return false; }
+    if bp.mode == SpModeSap {
+        let ok = SapInsert(bp.sap, id, box);
+        if ok { bp.inserts += 1; bp_error(bp, SpOk, ""); }
+        else { bp_error(bp, SapLastCode(bp.sap), SapLastError(bp.sap)); }
+        return ok;
+    }
+    let ok = TreeInsert(bp.tree, id, box);
+    if ok { bp.inserts += 1; bp_error(bp, SpOk, ""); }
+    else { bp_error(bp, TreeLastCode(bp.tree), TreeLastError(bp.tree)); }
+    return ok;
+}
+
+pub fn BroadphaseRemove(bp: BroadphaseIndex, id: int64) -> bool {
+    if !bp_mode_ok(bp) { return false; }
+    if bp.mode == SpModeSap {
+        let ok = SapRemove(bp.sap, id);
+        if ok { bp.removals += 1; bp_error(bp, SpOk, ""); }
+        else { bp_error(bp, SapLastCode(bp.sap), SapLastError(bp.sap)); }
+        return ok;
+    }
+    let ok = TreeRemove(bp.tree, id);
+    if ok { bp.removals += 1; bp_error(bp, SpOk, ""); }
+    else { bp_error(bp, TreeLastCode(bp.tree), TreeLastError(bp.tree)); }
+    return ok;
+}
+
+pub fn BroadphaseUpdate(bp: BroadphaseIndex, id: int64, box: Aabb) -> bool {
+    if !bp_mode_ok(bp) { return false; }
+    if bp.mode == SpModeSap {
+        let before = SapReinserts(bp.sap);
+        let ok = SapUpdate(bp.sap, id, box);
+        if ok {
+            bp.updates += 1;
+            bp.reinserts += SapReinserts(bp.sap) - before;
+            bp_error(bp, SpOk, "");
+        } else { bp_error(bp, SapLastCode(bp.sap), SapLastError(bp.sap)); }
+        return ok;
+    }
+    let ok = TreeUpdate(bp.tree, id, box);
+    if ok {
+        bp.updates += 1;
+        bp.reinserts += 1;
+        bp_error(bp, SpOk, "");
+    } else { bp_error(bp, TreeLastCode(bp.tree), TreeLastError(bp.tree)); }
+    return ok;
+}
+
+pub fn BroadphaseFindPairs(bp: BroadphaseIndex, out: List<int64>) -> bool {
+    if !bp_mode_ok(bp) { return false; }
+    bp.queries += 1;
+    if bp.mode == SpModeSap {
+        SapFindPairs(bp.sap, out);
+        bp.pair_count = out.Len();
+        bp.comparisons = SapComparisons(bp.sap);
+    } else {
+        TreeFindPairs(bp.tree, out);
+        bp.pair_count = out.Len();
+        bp.comparisons = TreeComparisons(bp.tree);
+    }
+    bp_error(bp, SpOk, "");
+    return true;
+}
+
+pub fn BroadphaseQuery(bp: BroadphaseIndex, query: Aabb, out: List<int64>) -> bool {
+    if !bp_mode_ok(bp) { return false; }
+    bp.queries += 1;
+    if bp.mode == SpModeSap {
+        SapQuery(bp.sap, query, out);
+        bp.pair_count = out.Len();
+        bp.comparisons = SapComparisons(bp.sap);
+    } else {
+        TreeQuery(bp.tree, query, out);
+        bp.pair_count = out.Len();
+        bp.comparisons = TreeComparisons(bp.tree);
+    }
+    bp_error(bp, SpOk, "");
+    return true;
+}
+
+// Reset keeps every preallocated List and node; only lengths/flags/counters
+// are cleared, so a per-frame Reset + refill performs zero large allocations.
+pub fn BroadphaseReset(bp: BroadphaseIndex) {
+    TreeReset(bp.tree);
+    SapReset(bp.sap);
+    bp.queries = 0;
+    bp.reinserts = 0;
+    bp.inserts = 0;
+    bp.removals = 0;
+    bp.updates = 0;
+    bp.comparisons = 0;
+    bp.pair_count = 0;
+    bp_error(bp, SpOk, "");
+}
+
+pub fn BroadphaseStatsGet(bp: BroadphaseIndex, out: BroadphaseStats) {
+    out.mode = bp.mode;
+    out.dims = bp.dims;
+    out.objects = SapCount(bp.sap);
+    out.nodes = TreeNodeCount(bp.tree);
+    if bp.mode != SpModeSap { out.objects = TreeCount(bp.tree); }
+    out.pairs = bp.pair_count;
+    out.queries = bp.queries;
+    out.reinserts = bp.reinserts;
+    out.inserts = bp.inserts;
+    out.removals = bp.removals;
+    out.updates = bp.updates;
+    out.comparisons = bp.comparisons;
+}
+
+pub fn BroadphaseStatsString(bp: BroadphaseIndex) -> string {
+    let st = new BroadphaseStats {
+        mode: 0, dims: 0, objects: 0, nodes: 0, pairs: 0, queries: 0,
+        reinserts: 0, inserts: 0, removals: 0, updates: 0, comparisons: 0,
+    };
+    BroadphaseStatsGet(bp, st);
+    return "mode=" + ToString(st.mode)
+        + " dims=" + ToString(st.dims)
+        + " objects=" + ToString(st.objects)
+        + " nodes=" + ToString(st.nodes)
+        + " pairs=" + ToString(st.pairs)
+        + " queries=" + ToString(st.queries)
+        + " reinserts=" + ToString(st.reinserts)
+        + " cmp=" + ToString(st.comparisons);
+}
+
+pub fn BroadphaseLastCode(bp: BroadphaseIndex) -> int64 { return bp.last_code; }
+pub fn BroadphaseLastError(bp: BroadphaseIndex) -> string { return bp.last_error; }
+pub fn BroadphaseIsActive(bp: BroadphaseIndex, id: int64) -> bool {
+    if bp.mode == SpModeSap { return SapIsActive(bp.sap, id); }
+    return TreeIsActive(bp.tree, id);
+}
+
+
+// ---------------------------------------------------------------------------
+// deterministic snapshot / rollback / frame_hash (int64 only)
+// ---------------------------------------------------------------------------
+
+// FNV-style mix over int64 words. Wrapped with modulo instead of overflow:
+// identical on interpreter and native AOT. Intended for snapshots + pair
+// lists, never for cryptographic use.
+pub fn SpFrameHash(data: List<int64>) -> int64 {
+    var h: int64 = 2166136261;
+    var i: int64 = 0;
+    while i < data.Len() {
+        let v = data.Get(i as int32);
+        h = (h + v) % 2147483647;
+        h = (h * 16777619) % 2147483647;
+        i += 1;
+    }
+    return h;
+}
+
+// Snapshot words:
+//   [0] magic = 1970220081, [1] version = 1,
+//   [2] mode, [3] dims, [4] limit, [5] cap, [6] max_depth, [7] max_nodes,
+//   [8] axis, [9] count, [10] queries, [11] reinserts, [12] inserts,
+//   [13] removals, [14] updates, [15] comparisons, [16] pair_count,
+//   [17..22] bounds (min_x,min_y,min_z,max_x,max_y,max_z),
+//   then per id in ascending order: active + 6 box words.
+// No maps, no iteration order: layout is fixed by id and tick counter values.
+pub fn SpSnapshotLen(limit: int64) -> int64 { return 23 + limit * 7; }
+
+pub fn BroadphaseSerialize(bp: BroadphaseIndex, out: List<int64>) {
+    out.Clear();
+    out.Push(1970220081);
+    out.Push(1);
+    out.Push(bp.mode);
+    out.Push(bp.dims);
+    out.Push(bp.limit);
+    out.Push(bp.tree.cap);
+    out.Push(bp.tree.max_depth);
+    out.Push(bp.tree.max_nodes);
+    out.Push(bp.sap.axis);
+    var object_count: int64 = TreeCount(bp.tree);
+    if bp.mode == SpModeSap { object_count = SapCount(bp.sap); }
+    out.Push(object_count);
+    out.Push(bp.queries);
+    out.Push(bp.reinserts);
+    out.Push(bp.inserts);
+    out.Push(bp.removals);
+    out.Push(bp.updates);
+    out.Push(bp.comparisons);
+    out.Push(bp.pair_count);
+    out.Push(bp.tree.bounds.min_x);
+    out.Push(bp.tree.bounds.min_y);
+    out.Push(bp.tree.bounds.min_z);
+    out.Push(bp.tree.bounds.max_x);
+    out.Push(bp.tree.bounds.max_y);
+    out.Push(bp.tree.bounds.max_z);
+    var boxes = bp.tree.boxes;
+    if bp.mode == SpModeSap { boxes = bp.sap.boxes; }
+    var id: int64 = 0;
+    while id < bp.limit {
+        var is_active: int64 = 0;
+        if bp.mode == SpModeSap {
+            if SapIsActive(bp.sap, id) { is_active = 1; }
+        } else {
+            if TreeIsActive(bp.tree, id) { is_active = 1; }
+        }
+        out.Push(is_active);
+        let b = boxes.Get(id as int32);
+        out.Push(b.min_x);
+        out.Push(b.min_y);
+        out.Push(b.min_z);
+        out.Push(b.max_x);
+        out.Push(b.max_y);
+        out.Push(b.max_z);
+        id += 1;
+    }
+}
+
+pub fn BroadphaseSnapshotHash(bp: BroadphaseIndex, scratch: List<int64>) -> int64 {
+    BroadphaseSerialize(bp, scratch);
+    return SpFrameHash(scratch);
+}
+
+// Rebuild both backends from a snapshot. All insertions run in ascending id
+// order, so tree shape and SAP sorted order are functions of the snapshot
+// alone. Frame sync / state sync / Editor replay therefore cannot diverge.
+pub fn BroadphaseRestore(bp: BroadphaseIndex, data: List<int64>) -> bool {
+    bp_error(bp, SpOk, "");
+    let expected = SpSnapshotLen(bp.limit);
+    if data.Len() != expected || data.Get(0) != 1970220081 || data.Get(1) != 1 {
+        bp_error(bp, SpErrSnapshot, "spatial index: invalid snapshot header");
+        return false;
+    }
+    if data.Get(3) != bp.dims || data.Get(4) != bp.limit
+        || data.Get(7) != bp.tree.max_nodes || data.Get(8) != bp.sap.axis {
+        bp_error(bp, SpErrSnapshot, "spatial index: snapshot layout mismatch");
+        return false;
+    }
+    let queries = data.Get(10);
+    let reinserts = data.Get(11);
+    let inserts = data.Get(12);
+    let removals = data.Get(13);
+    let updates = data.Get(14);
+    let comparisons = data.Get(15);
+    let pair_count = data.Get(16);
+
+    TreeReset(bp.tree);
+    SapReset(bp.sap);
+    var id: int64 = 0;
+    while id < bp.limit {
+        let p = 23 + id * 7;
+        if data.Get(p as int32) == 1 {
+            let b = new Aabb {
+                min_x: data.Get((p + 1) as int32),
+                min_y: data.Get((p + 2) as int32),
+                min_z: data.Get((p + 3) as int32),
+                max_x: data.Get((p + 4) as int32),
+                max_y: data.Get((p + 5) as int32),
+                max_z: data.Get((p + 6) as int32),
+            };
+            TreeInsert(bp.tree, id, b);
+            SapInsert(bp.sap, id, b);
+        }
+        id += 1;
+    }
+    bp.queries = queries;
+    bp.reinserts = reinserts;
+    bp.inserts = inserts;
+    bp.removals = removals;
+    bp.updates = updates;
+    bp.comparisons = comparisons;
+    bp.pair_count = pair_count;
+    bp.tree.queries = queries;
+    bp.tree.inserts = inserts;
+    bp.tree.removals = removals;
+    bp.tree.comparisons = comparisons;
+    bp.tree.pair_count = pair_count;
+    bp.sap.queries = queries;
+    bp.sap.inserts = inserts;
+    bp.sap.removals = removals;
+    bp.sap.updates = updates;
+    bp.sap.reinserts = reinserts;
+    bp.sap.comparisons = comparisons;
+    bp.sap.pair_count = pair_count;
+    bp_error(bp, SpOk, "");
+    return true;
+}
+// ---------------------------------------------------------------------------
+// brute-force baseline (tests / offline verification only, O(n^2))
+// ---------------------------------------------------------------------------
+
+pub fn BruteForcePairs(boxes: List<Aabb>, active: List<int64>, limit: int64,
+                       dims: int64, stride: int64, out: List<int64>) -> int64 {
+    let raw: List<int64> = List.New();
+    var comparisons: int64 = 0;
+    var i: int64 = 0;
+    while i < limit {
+        if active.Get(i as int32) == 1 {
+            var j: int64 = i + 1;
+            while j < limit {
+                if active.Get(j as int32) == 1 {
+                    comparisons += 1;
+                    if aabb_overlap(boxes.Get(i as int32), boxes.Get(j as int32), dims) {
+                        raw.Push(pair_make(i, j, stride));
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    pairs_normalize(raw, out);
+    return comparisons;
+}

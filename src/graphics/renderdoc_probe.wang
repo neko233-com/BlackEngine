@@ -1,0 +1,175 @@
+// BlackEngine — RenderDoc in-app API capability probe + explicit facade.
+//
+// 本模块 **不调用任何 RenderDoc FFI**，也不声称已接入真实 GPU 捕获。
+// 本机实测 renderdoc.dll / renderdoccmd.exe / qrenderdoc.exe 全部 MISSING，
+// 且无 RenderDoc 安装目录。两条常规探测路径都不可用：
+//   - Ptr.Resolve("renderdoc.dll", ...) 缺库时 hard fail (exit 1)，
+//     实测错误: ffi: cannot open library "renderdoc.dll": 找不到指定的模块。 (os error 126)
+//   - Fs.Exists 在 native AOT 下不支持: AOT does not support builtin Fs.Exists yet.
+// 因此探测 = 注入事实（RenderDocEvidence）+ 纯判定（RenderDocDetect），
+// 默认值取自本机实测事实；绝不静默成功、绝不假装已接线。
+//
+// FFI 规则只读参考 src/graphics/vulkan.wang / gpu_*.wang：DLL 名必须字面量；
+// native 裸调用参数上限 14（浮点 ≤ 8）；无结构体按值传参、无 Wang→C 回调。
+// 详见 docs/renderdoc-integration.md。
+
+@version("1")
+
+// 外部事实的显式注入容器。全部为 false = 本机实测状态。
+pub class RenderDocEvidence {
+    DllFound: bool;
+    SymbolFound: bool;
+    ApiTableBound: bool;
+    CallbackBridgeReady: bool;
+}
+
+// 能力快照。ApiReady 在本模块中恒为 false：没有任何实际 FFI 调用路径。
+pub class RenderDocCapability {
+    DllFound: bool;
+    ApiReady: bool;
+    Status: string;
+    Error: string;
+}
+
+// 每次门面调用的结果。Ok=false 表示未执行任何真实 RenderDoc 操作。
+// Command 只是"预期调用序列"文本，可用于将来接线与测试，不是已发出的调用。
+pub class RenderDocCallResult {
+    Ok: bool;
+    Status: string;
+    Error: string;
+    Command: string;
+}
+
+pub class RenderDocSequenceOptions {
+    SetTemplate: bool;
+    MarkFrame: bool;
+    CaptureFrame: bool;
+}
+
+// 本机实测事实：DLL 与工具全缺，未安装 RenderDoc。
+pub fn RenderDocMissingEvidence() -> RenderDocEvidence {
+    return new RenderDocEvidence {
+        DllFound: false,
+        SymbolFound: false,
+        ApiTableBound: false,
+        CallbackBridgeReady: false,
+    };
+}
+
+// 稳定的阻塞原因文本（错误边界的一部分，测试按全等校验）。
+pub fn RenderDocBlockedError() -> string {
+    return "graphics: RenderDoc unavailable: renderdoc.dll missing; true GPU capture [blocked] (no FFI vtable binding, no C callback bridge). Install RenderDoc and wire RENDERDOC_GetAPI + API vtable first.";
+}
+
+// 纯判定：事实不足或 FFI 路径未落地一律 blocked；ApiReady 恒为 false。
+// 有 DLL 但缺符号 / 缺 vtable 绑定时给出不同的明确错误，不混为一谈。
+pub fn RenderDocDetect(evidence: RenderDocEvidence) -> RenderDocCapability {
+    if !evidence.DllFound {
+        return new RenderDocCapability {
+            DllFound: false, ApiReady: false, Status: "blocked", Error: RenderDocBlockedError(),
+        };
+    }
+    if !evidence.SymbolFound {
+        return new RenderDocCapability {
+            DllFound: true, ApiReady: false, Status: "blocked",
+            Error: "graphics: RenderDoc DLL found but RENDERDOC_GetAPI symbol missing; capture [blocked].",
+        };
+    }
+    if !evidence.ApiTableBound || !evidence.CallbackBridgeReady {
+        return new RenderDocCapability {
+            DllFound: true, ApiReady: false, Status: "blocked",
+            Error: "graphics: RenderDoc FFI vtable binding / C callback bridge absent in this build; capture [blocked].",
+        };
+    }
+    return new RenderDocCapability {
+        DllFound: true, ApiReady: false, Status: "blocked",
+        Error: "graphics: RenderDoc preconditions modeled but no real FFI call path implemented; facade stays blocked.",
+    };
+}
+
+// 本机能力探测：零 I/O、零 FFI、零墙钟、零随机，双端一致返回 blocked。
+pub fn RenderDocProbe() -> RenderDocCapability {
+    return RenderDocDetect(RenderDocMissingEvidence());
+}
+
+// 所有门面共享的闸门：当前构建没有任何成功路径。
+fn RenderDocGate(cap: RenderDocCapability, command: string) -> RenderDocCallResult {
+    var reason = cap.Error;
+    if reason == "" {
+        reason = RenderDocBlockedError();
+    }
+    return new RenderDocCallResult { Ok: false, Status: "blocked", Error: reason, Command: command };
+}
+
+pub fn RenderDocMarkFrame(cap: RenderDocCapability, label: string) -> RenderDocCallResult {
+    // RenderDoc in-app API 没有 MarkFrame 符号；这里只是引擎侧确定性标记。
+    return RenderDocGate(cap, "MarkFrame(" + label + ") [engine-side marker; no RenderDoc symbol]");
+}
+
+pub fn RenderDocStartCapture(cap: RenderDocCapability, device: int64, window: int64) -> RenderDocCallResult {
+    return RenderDocGate(cap, "StartFrameCapture(" + ToString(device) + ", " + ToString(window) + ")");
+}
+
+pub fn RenderDocEndCapture(cap: RenderDocCapability, device: int64, window: int64) -> RenderDocCallResult {
+    return RenderDocGate(cap, "EndFrameCapture(" + ToString(device) + ", " + ToString(window) + ") -> uint32_t");
+}
+
+pub fn RenderDocSetTemplate(cap: RenderDocCapability, path: string) -> RenderDocCallResult {
+    return RenderDocGate(cap, "SetCaptureFilePathTemplate(" + path + ")");
+}
+
+pub fn RenderDocSequenceOptionsDefault() -> RenderDocSequenceOptions {
+    return new RenderDocSequenceOptions { SetTemplate: true, MarkFrame: true, CaptureFrame: true };
+}
+
+// 纯 Wang 侧的预期调用序列。固定顺序，双跑一致；不含任何真实调用。
+// 注意版本枚举必须以本机安装的 renderdoc_app.h 为准；1_6_0/10600 是已查到的
+// 公开版本，所谓 "v2023+" 不是官方枚举名，未验证。
+pub fn RenderDocExpectedSequence(opt: RenderDocSequenceOptions) -> List<string> {
+    var steps: List<string> = List.New();
+    steps.Push("Ptr.Resolve('renderdoc.dll', 'RENDERDOC_GetAPI')");
+    steps.Push("RENDERDOC_GetAPI(eRENDERDOC_API_Version_1_6_0, &api_table)");
+    if opt.SetTemplate {
+        steps.Push("SetCaptureFilePathTemplate(path)");
+    }
+    if opt.MarkFrame {
+        steps.Push("MarkFrame(label) [engine-side marker; no RenderDoc symbol]");
+    }
+    if opt.CaptureFrame {
+        steps.Push("StartFrameCapture(device, window)");
+    }
+    steps.Push("draw_frame() [engine render]");
+    if opt.CaptureFrame {
+        steps.Push("EndFrameCapture(device, window) -> uint32_t");
+    }
+    return steps;
+}
+
+// 自己拼接，不用 List.Join（AOT 不支持）。
+pub fn RenderDocSequenceText(steps: List<string>) -> string {
+    var out = "";
+    var i: int64 = 0;
+    while i < steps.Len() {
+        if i > 0 {
+            out = out + " -> ";
+        }
+        out = out + steps.Get(i as int32);
+        i += 1;
+    }
+    return out;
+}
+
+// 越界显式拒绝，不返回空串、不抛异常。Status="ok-text" 仅表示纯文本可取，
+// 与 RenderDoc 真实调用无关。
+pub fn RenderDocSequenceLookup(steps: List<string>, index: int64) -> RenderDocCallResult {
+    if index < 0 || index >= steps.Len() {
+        return new RenderDocCallResult {
+            Ok: false, Status: "rejected",
+            Error: "graphics: RenderDoc sequence index out of range: " + ToString(index) + " (len=" + ToString(steps.Len()) + ")",
+            Command: "",
+        };
+    }
+    return new RenderDocCallResult {
+        Ok: true, Status: "ok-text", Error: "", Command: steps.Get(index as int32),
+    };
+}

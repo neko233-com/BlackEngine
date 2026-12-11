@@ -1,0 +1,291 @@
+// PerfDebugger tests: nested scopes, ring overflow, stable aggregate ordering,
+// merge, injected wall-clock display, double-run determinism, explicit rejects.
+// Pure Wang. Interpreter + native AOT; tiny workloads only.
+
+import "../src/tools/perf_debugger.wang" as pd;
+
+@version("1")
+
+fn scenario() -> pd.PerfProfiler {
+    let p = pd.ProfilerNew(4);
+    pd.BeginFrame(p, 0);
+    pd.BeginScope(p, "Frame", 0);
+    pd.Record(p, 6, 24, 1, 1);
+    pd.BeginScope(p, "Physics", 0);
+    pd.Record(p, 3, 12, 1, 1);
+    pd.EndScope(p);
+    pd.BeginScope(p, "Render", 0);
+    pd.Record(p, 2, 8, 1, 1);
+    pd.EndScope(p);
+    pd.EndScope(p);
+    pd.EndFrame(p);
+    pd.BeginFrame(p, 1);
+    pd.BeginScope(p, "Frame", 1);
+    pd.Record(p, 5, 20, 1, 1);
+    pd.EndScope(p);
+    pd.EndFrame(p);
+    return p;
+}
+
+@test
+fn nested_scopes_track_self_and_total() {
+    let p = pd.ProfilerNew(4);
+    AssertEq(pd.BeginScope(p, "Main", 7), true);
+    AssertEq(pd.Record(p, 10, 40, 2, 3), true);
+    AssertEq(pd.BeginScope(p, "Physics", 7), true);
+    AssertEq(pd.Record(p, 4, 8, 1, 2), true);
+    AssertEq(pd.EndScope(p), true);
+    AssertEq(pd.BeginScope(p, "Render", 7), true);
+    AssertEq(pd.Record(p, 3, 12, 1, 1), true);
+    AssertEq(pd.EndScope(p), true);
+    AssertEq(pd.EndScope(p), true);
+    AssertEq(pd.EndFrame(p), true);
+
+    AssertEq(pd.ProfilerFrameCount(p), 1);
+    AssertEq(pd.ProfilerFrameTick(p, 0), 7);
+    AssertEq(pd.ProfilerFrameSealed(p, 0), true);
+    AssertEq(pd.ProfilerCurrentTick(p), 7);
+    let root = pd.ProfilerFrameAt(p, 0);
+    AssertEq(pd.SampleScopeId(root), "");
+    AssertEq(pd.SampleChildCount(root), 1);
+    let main = pd.SampleChildAt(root, 0);
+    AssertEq(pd.SampleScopeId(main), "Main");
+    AssertEq(pd.SampleTick(main), 7);
+    AssertEq(pd.SampleOps(main), 10);
+    AssertEq(pd.SampleBytes(main), 40);
+    AssertEq(pd.SampleTotalOps(main), 17);
+    AssertEq(pd.SampleTotalBytes(main), 60);
+    AssertEq(pd.SampleChildCount(main), 2);
+    AssertEq(pd.SampleScopeId(pd.SampleChildAt(main, 0)), "Physics");
+    AssertEq(pd.SampleScopeId(pd.SampleChildAt(main, 1)), "Render");
+    AssertEq(pd.SampleOps(pd.SampleChildAt(main, 0)), 4);
+    AssertEq(pd.SampleTotalOps(pd.SampleChildAt(main, 0)), 4);
+    Io.Println("nested: self_ops=10 total_ops=17 total_bytes=60 children=2");
+}
+
+@test
+fn ring_overflow_keeps_newest_and_counts_drops() {
+    let p = pd.ProfilerNew(2);
+    var t: int64 = 0;
+    while t < 3 {
+        AssertEq(pd.BeginScope(p, "S", t), true);
+        AssertEq(pd.Record(p, t + 1, t, 1, 1), true);
+        AssertEq(pd.EndScope(p), true);
+        AssertEq(pd.EndFrame(p), true);
+        t += 1;
+    }
+    AssertEq(pd.ProfilerFrameCount(p), 2);
+    AssertEq(pd.ProfilerDropped(p), 1);
+    AssertEq(pd.ProfilerFrameTick(p, 0), 1);
+    AssertEq(pd.ProfilerFrameTick(p, 1), 2);
+    let a = pd.SampleChildAt(pd.ProfilerFrameAt(p, 0), 0);
+    let b = pd.SampleChildAt(pd.ProfilerFrameAt(p, 1), 0);
+    AssertEq(pd.SampleOps(a), 2);
+    AssertEq(pd.SampleOps(b), 3);
+    AssertEq(pd.SampleScopeId(a), "S"); // reused slot, not a stale scope name
+    AssertEq(pd.SampleChildCount(a), 0);
+   Io.Println("ring: capacity=2 retained=2 dropped=1 ticks=1,2 ops=2,3");
+}
+
+@test
+fn aggregation_sorts_by_self_ops_then_registration_and_uses_fixed_point_pct() {
+    let p = pd.ProfilerNew(4);
+    pd.BeginFrame(p, 0);
+    pd.BeginScope(p, "A", 0);
+    pd.Record(p, 5, 10, 1, 1);
+    pd.EndScope(p);
+    pd.BeginScope(p, "B", 0);
+    pd.Record(p, 2, 4, 1, 1);
+    pd.EndScope(p);
+    pd.BeginScope(p, "C", 0);
+    pd.Record(p, 5, 20, 2, 2);
+    pd.EndScope(p);
+    pd.EndFrame(p);
+    pd.BeginFrame(p, 1);
+    pd.BeginScope(p, "A", 1);
+    pd.Record(p, 4, 8, 1, 1);
+    pd.BeginScope(p, "D", 1);
+    pd.Record(p, 5, 30, 3, 3);
+    pd.EndScope(p);
+    pd.EndScope(p);
+    pd.EndFrame(p);
+
+    let r = pd.ReportBuild(p);
+    AssertEq(pd.ReportTotalSelfOps(r), 21);
+    AssertEq(pd.ReportEntryCount(r), 4);
+    let e0 = pd.ReportEntryAt(r, 0);
+    let e1 = pd.ReportEntryAt(r, 1);
+    let e2 = pd.ReportEntryAt(r, 2);
+    let e3 = pd.ReportEntryAt(r, 3);
+    AssertEq(e0.ScopeId, "A");
+    AssertEq(e1.ScopeId, "C"); // C before D: same ops, earlier registration
+    AssertEq(e2.ScopeId, "D");
+    AssertEq(e3.ScopeId, "B");
+    AssertEq(e0.SelfOps, 9);
+    AssertEq(e0.TotalOps, 14);
+    AssertEq(e0.Instances, 2);
+    AssertEq(e0.MaxOps, 9);
+    AssertEq(e0.AvgOps, 7);
+    AssertEq(e0.PctBps, 4285);
+    AssertEq(e1.PctBps, 2380);
+    AssertEq(e2.PctBps, 2380);
+    AssertEq(e3.PctBps, 952);
+    let text = pd.ReportText(r);
+    Assert(text.Contains("summary sort=self_ops_desc,reg_asc:"));
+    Assert(text.Contains("1 A self_ops=9 total_ops=14"));
+    Assert(text.Contains("2 C self_ops=5"));
+    Assert(text.Contains("3 D self_ops=5"));
+    Assert(text.Contains("pct=42.85%"));
+    Io.Println("sort: A=9 C=5 D=5 B=2 pct_bps=4285,2380,2380,952 max=9 avg=7");
+}
+
+@test
+fn merge_combines_frames_scope_registry_and_counts_overflow() {
+    let a = pd.ProfilerNew(3);
+    pd.BeginFrame(a, 0);
+    pd.BeginScope(a, "A", 0);
+    pd.Record(a, 2, 0, 0, 1);
+    pd.EndScope(a);
+    pd.EndFrame(a);
+    pd.BeginFrame(a, 1);
+    pd.BeginScope(a, "A", 1);
+    pd.Record(a, 3, 0, 0, 1);
+    pd.EndScope(a);
+    pd.EndFrame(a);
+
+    let b = pd.ProfilerNew(2);
+    pd.BeginFrame(b, 2);
+    pd.BeginScope(b, "B", 2);
+    pd.Record(b, 5, 0, 0, 1);
+    pd.EndScope(b);
+    pd.EndFrame(b);
+
+    AssertEq(pd.Merge(a, b), true);
+    AssertEq(pd.ProfilerFrameCount(a), 3);
+    AssertEq(pd.ProfilerDropped(a), 0);
+    AssertEq(pd.ProfilerRegCount(a), 2);
+    AssertEq(pd.ProfilerRegAt(a, 0), "A");
+    AssertEq(pd.ProfilerRegAt(a, 1), "B");
+    AssertEq(pd.ProfilerFrameTick(a, 2), 2);
+    let ra = pd.ReportBuild(a);
+    AssertEq(pd.ReportEntryCount(ra), 2);
+    AssertEq(pd.ReportEntryAt(ra, 0).ScopeId, "A"); // tie broken by reg order
+    AssertEq(pd.ReportEntryAt(ra, 0).SelfOps, 5);
+    AssertEq(pd.ReportEntryAt(ra, 0).Instances, 2);
+    AssertEq(pd.ReportEntryAt(ra, 1).ScopeId, "B");
+
+    let tight = pd.ProfilerNew(1);
+    pd.BeginFrame(tight, 9);
+    pd.BeginScope(tight, "X", 9);
+    pd.Record(tight, 1, 0, 0, 1);
+    pd.EndScope(tight);
+    pd.EndFrame(tight);
+    AssertEq(pd.Merge(tight, a), true);
+    AssertEq(pd.ProfilerFrameCount(tight), 1);
+    AssertEq(pd.ProfilerDropped(tight), 3);
+    Io.Println("merge: frames=3 dropped=0 scopes=A,B then tight dropped=3");
+}
+
+@test
+fn injected_wall_ms_is_display_only_and_excluded_from_hash() {
+    let p = scenario();
+    let r = pd.ReportBuild(p);
+    let h0 = pd.ReportFrameHash(r);
+    AssertEq(pd.ReportHasInjectedWall(r), false);
+    Assert(pd.ReportText(r).Contains("wall-ms=none"));
+    pd.ReportSetWallMs(r, 12);
+    AssertEq(pd.ReportHasInjectedWall(r), true);
+    AssertEq(pd.ReportInjectedWallMs(r), 12);
+    Assert(pd.ReportText(r).Contains("wall-ms=12 (injected; display-only)"));
+    AssertEq(pd.ReportFrameHash(r), h0);
+    AssertEq(pd.ReportHash(r), h0);
+    AssertEq(pd.ProfilerFrameCount(p), 2); // injection did not touch simulation
+    AssertEq(pd.SampleOps(pd.SampleChildAt(pd.ProfilerFrameAt(p, 0), 0)), 6);
+    Assert(pd.ReportText(r) != pd.ReportCanonical(r));
+    Io.Println("wall: injected=12 hash=" + pd.int_text(h0) + " unchanged simulation_frames=2");
+}
+
+@test
+fn double_run_reports_are_byte_identical() {
+    let a = pd.ReportBuild(scenario());
+    let b = pd.ReportBuild(scenario());
+    AssertEq(pd.ReportText(a), pd.ReportText(b));
+    AssertEq(pd.ReportFrameHash(a), pd.ReportFrameHash(b));
+    AssertEq(Crypto.Sha256(pd.ReportExport(a)), Crypto.Sha256(pd.ReportExport(b)));
+    let c = pd.ReportBuild(scenario());
+    pd.ReportSetWallMs(c, 12);
+    let d = pd.ReportBuild(scenario());
+    pd.ReportSetWallMs(d, 12);
+    AssertEq(pd.ReportText(c), pd.ReportText(d));
+    Io.Println("determinism: hash=" + pd.int_text(pd.ReportFrameHash(a))
+        + " sha256=" + Crypto.Sha256(pd.ReportExport(a)));
+}
+
+@test
+fn out_of_range_inputs_are_rejected_explicitly() {
+    let bad = pd.ProfilerNew(0);
+    AssertEq(pd.ProfilerOk(bad), false);
+    AssertEq(pd.ProfilerLastCode(bad), pd.PerfErrCapacityCode());
+    Assert(pd.ProfilerLastError(bad).Contains("capacity"));
+
+    let p = pd.ProfilerNew(2);
+    AssertEq(pd.BeginScope(p, "", 0), false);
+    AssertEq(pd.ProfilerLastCode(p), pd.PerfErrScopeCode());
+    AssertEq(pd.BeginScope(p, "S", -1), false);
+    AssertEq(pd.ProfilerLastCode(p), pd.PerfErrTickCode());
+    AssertEq(pd.Record(p, 1, 0, 0, 0), false);
+    AssertEq(pd.ProfilerLastCode(p), pd.PerfErrStackCode());
+    AssertEq(pd.EndScope(p), false);
+    AssertEq(pd.ProfilerLastCode(p), pd.PerfErrStackCode());
+
+    AssertEq(pd.BeginFrame(p, 0), true);
+    AssertEq(pd.BeginFrame(p, 1), false);
+    AssertEq(pd.ProfilerLastCode(p), pd.PerfErrFrameCode());
+    AssertEq(pd.BeginScope(p, "S", 0), true);
+    AssertEq(pd.BeginFrame(p, 0), false);
+    AssertEq(pd.ProfilerLastCode(p), pd.PerfErrFrameCode());
+    AssertEq(pd.BeginScope(p, "T", 1), false);
+    AssertEq(pd.ProfilerLastCode(p), pd.PerfErrTickMismatchCode());
+    AssertEq(pd.Record(p, -1, 0, 0, 0), false);
+    AssertEq(pd.ProfilerLastCode(p), pd.PerfErrCounterCode());
+    AssertEq(pd.Record(p, 0, -1, 0, 0), false);
+    AssertEq(pd.ProfilerLastCode(p), pd.PerfErrCounterCode());
+    AssertEq(pd.Record(p, 0, 0, -1, 0), false);
+    AssertEq(pd.ProfilerLastCode(p), pd.PerfErrCounterCode());
+    AssertEq(pd.Record(p, 0, 0, 0, -1), false);
+    AssertEq(pd.ProfilerLastCode(p), pd.PerfErrCounterCode());
+    AssertEq(pd.EndScope(p), true);
+    AssertEq(pd.ProfilerLastCode(p), pd.PerfOkCode());
+    AssertEq(pd.ProfilerLastError(p), "");
+    AssertEq(pd.Record(p, 1, 0, 0, 0), false);
+    AssertEq(pd.ProfilerLastCode(p), pd.PerfErrStackCode());
+    Assert(pd.ProfilerLastError(p).Contains("open scope"));
+
+    AssertEq(pd.Merge(p, bad), false);
+    AssertEq(pd.ProfilerLastCode(p), pd.PerfErrStateCode());
+    pd.Reset(p);
+    AssertEq(pd.ProfilerFrameCount(p), 0);
+    AssertEq(pd.ProfilerDepth(p), 0);
+    AssertEq(pd.ProfilerRegCount(p), 0);
+    AssertEq(pd.ProfilerDropped(p), 0);
+    AssertEq(pd.ProfilerLastCode(p), pd.PerfOkCode());
+    Io.Println("reject: capacity/tick/scope/frame/stack/counter/state codes all hit");
+}
+
+@test
+fn capability_and_export_surface_are_explicit() {
+    let cap = pd.PerfCapability();
+    Assert(cap.Contains("model=operation-counts"));
+    Assert(cap.Contains("cpu-timer=[planned]"));
+    Assert(cap.Contains("gpu-timer=[planned]"));
+    Assert(cap.Contains("sampling-stack=[planned]"));
+    Assert(cap.Contains("hardware-counters=[blocked: no Wang FFI]"));
+    let r = pd.ReportBuild(pd.ProfilerNew(2));
+    AssertEq(pd.ReportFrames(r), 0);
+    AssertEq(pd.ReportDropped(r), 0);
+    AssertEq(pd.ReportEntryCount(r), 0);
+    Assert(pd.ReportExport(r).Contains("perf-report v1"));
+    AssertEq(pd.ReportExport(r), pd.ReportText(r));
+    Assert(pd.ReportCanonical(r).Contains("(empty)"));
+    Io.Println("capability: " + cap);
+}

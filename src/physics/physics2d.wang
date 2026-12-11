@@ -1,0 +1,1838 @@
+// BlackEngine - deterministic 2D physics, fixed-point Q16.16 (pure Wang).
+// Authoritative state is int64 only; no wall clock, no random, no global var.
+// float64 appears solely in QFromFloat/QToFloat setup + diagnostic helpers.
+// Public API is PascalCase. All state lives in PhysicsWorld passed explicitly.
+//
+// physics_core.wang and spatial_index.wang did not exist when this was
+// authored: the minimal AABB grid broadphase lives here (see docs/physics2d.md).
+
+import "../core/image.wang" as image;
+
+@version("1")
+
+// Q16.16: one world unit = 65536 raw units.
+let Q: int64 = 65536;
+let QHalf: int64 = 32768;
+let PiQ: int64 = 205887;
+let TwoPiQ: int64 = 411775;
+let HalfPiQ: int64 = 102944;
+let TickHz: int64 = 60;
+
+let BodyStatic: int64 = 0;
+let BodyKinematic: int64 = 1;
+let BodyDynamic: int64 = 2;
+let ShapeCircle: int64 = 0;
+let ShapeBox: int64 = 1;
+let ShapePolygon: int64 = 2;
+let ShapeCapsule: int64 = 3;
+let JointRevolute: int64 = 0;
+let JointDistance: int64 = 1;
+let JointPrismatic: int64 = 2;
+let EventBegin: int64 = 1;
+let EventEnd: int64 = 2;
+let EventTriggerBegin: int64 = 3;
+let EventTriggerEnd: int64 = 4;
+
+pub fn BodyTypeStatic() -> int64 { return BodyStatic; }
+pub fn BodyTypeKinematic() -> int64 { return BodyKinematic; }
+pub fn BodyTypeDynamic() -> int64 { return BodyDynamic; }
+pub fn ShapeKindCircle() -> int64 { return ShapeCircle; }
+pub fn ShapeKindBox() -> int64 { return ShapeBox; }
+pub fn ShapeKindPolygon() -> int64 { return ShapePolygon; }
+pub fn ShapeKindCapsule() -> int64 { return ShapeCapsule; }
+pub fn JointKindRevolute() -> int64 { return JointRevolute; }
+pub fn JointKindDistance() -> int64 { return JointDistance; }
+pub fn JointKindPrismatic() -> int64 { return JointPrismatic; }
+pub fn EventKindBegin() -> int64 { return EventBegin; }
+pub fn EventKindEnd() -> int64 { return EventEnd; }
+pub fn EventKindTriggerBegin() -> int64 { return EventTriggerBegin; }
+pub fn EventKindTriggerEnd() -> int64 { return EventTriggerEnd; }
+pub fn FixedScale() -> int64 { return Q; }
+
+// ---------------------------------------------------------------------------
+// fixed-point primitives (diagnostic conversions are the only float use)
+// ---------------------------------------------------------------------------
+
+pub fn QFromFloat(x: float64) -> int64 { let s = x * 65536.0; return s as int64; }
+pub fn QToFloat(x: int64) -> float64 { let f = x as float64; return f / 65536.0; }
+pub fn QAbs(x: int64) -> int64 { if x < 0 { return -x; } return x; }
+pub fn QMin(a: int64, b: int64) -> int64 { if a < b { return a; } return b; }
+pub fn QMax(a: int64, b: int64) -> int64 { if a > b { return a; } return b; }
+pub fn QMul(a: int64, b: int64) -> int64 { return (a * b) / Q; }
+pub fn QDiv(a: int64, b: int64) -> int64 { if b == 0 { return 0; } return (a * Q) / b; }
+
+fn isqrt(n: int64) -> int64 {
+    if n <= 0 { return 0; }
+    var x = n;
+    var y = (x + 1) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    return x;
+}
+
+pub fn QSqrt(x: int64) -> int64 {
+    if x <= 0 { return 0; }
+    return isqrt(x * Q);
+}
+
+pub fn QSin(x: int64) -> int64 {
+    var v = x % TwoPiQ;
+    if v > PiQ { v -= TwoPiQ; }
+    if v < -PiQ { v += TwoPiQ; }
+    let v2 = QMul(v, v);
+    var term = v;
+    var sum = v;
+    var i: int64 = 1;
+    while i < 9 {
+        let den = ((2 * i) * (2 * i + 1)) * Q;
+        term = QDiv(QMul(term, -v2), den);
+        sum += term;
+        i += 1;
+    }
+    return sum;
+}
+
+pub fn QCos(x: int64) -> int64 {
+    var v = x % TwoPiQ;
+    if v > PiQ { v -= TwoPiQ; }
+    if v < -PiQ { v += TwoPiQ; }
+    let v2 = QMul(v, v);
+    var term = Q;
+    var sum = Q;
+    var i: int64 = 1;
+    while i < 9 {
+        let den = ((2 * i - 1) * (2 * i)) * Q;
+        term = QDiv(QMul(term, -v2), den);
+        sum += term;
+        i += 1;
+    }
+    return sum;
+}
+
+pub fn QAtan(x: int64) -> int64 {
+    if x < 0 { return -QAtan(-x); }
+    if x > Q { return HalfPiQ - QAtan(QDiv(Q, x)); }
+    let x2 = QMul(x, x);
+    var term = x;
+    var sum = x;
+    var i: int64 = 1;
+    while i < 28 {
+        term = QMul(term, -x2);
+        sum += QDiv(term, ((2 * i + 1) * Q));
+        i += 1;
+    }
+    return sum;
+}
+
+pub fn QAtan2(y: int64, x: int64) -> int64 {
+    if x > 0 { return QAtan(QDiv(y, x)); }
+    if x < 0 {
+        if y >= 0 { return QAtan(QDiv(y, x)) + PiQ; }
+        return QAtan(QDiv(y, x)) - PiQ;
+    }
+    if y > 0 { return HalfPiQ; }
+    if y < 0 { return -HalfPiQ; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// vectors / AABB
+// ---------------------------------------------------------------------------
+
+pub class P2 { x: int64; y: int64; }
+pub class AABB { min_x: int64; min_y: int64; max_x: int64; max_y: int64; }
+
+pub fn P2New(x: int64, y: int64) -> P2 { return new P2 { x: x, y: y }; }
+pub fn P2Add(a: P2, b: P2) -> P2 { return P2New(a.x + b.x, a.y + b.y); }
+pub fn P2Sub(a: P2, b: P2) -> P2 { return P2New(a.x - b.x, a.y - b.y); }
+pub fn P2Scale(a: P2, k: int64) -> P2 { return P2New(QMul(a.x, k), QMul(a.y, k)); }
+pub fn P2Neg(a: P2) -> P2 { return P2New(-a.x, -a.y); }
+pub fn P2Dot(a: P2, b: P2) -> int64 { return QMul(a.x, b.x) + QMul(a.y, b.y); }
+pub fn P2Cross(a: P2, b: P2) -> int64 { return QMul(a.x, b.y) - QMul(a.y, b.x); }
+pub fn P2LenSq(a: P2) -> int64 { return QMul(a.x, a.x) + QMul(a.y, a.y); }
+pub fn P2Len(a: P2) -> int64 { return QSqrt(P2LenSq(a)); }
+
+pub fn P2Norm(a: P2) -> P2 {
+    let l = P2Len(a);
+    if l < 16 { return P2New(0, 0); }
+    return P2New(QDiv(a.x, l), QDiv(a.y, l));
+}
+
+pub fn P2Rot(a: P2, angle: int64) -> P2 {
+    let c = QCos(angle);
+    let s = QSin(angle);
+    return P2New(QMul(a.x, c) - QMul(a.y, s), QMul(a.x, s) + QMul(a.y, c));
+}
+
+pub fn P2Right(a: P2) -> P2 { return P2New(a.y, -a.x); }
+
+pub fn AABBNew(min_x: int64, min_y: int64, max_x: int64, max_y: int64) -> AABB {
+    return new AABB { min_x: min_x, min_y: min_y, max_x: max_x, max_y: max_y };
+}
+
+pub fn AABBOverlap(a: AABB, b: AABB) -> bool {
+    if a.max_x < b.min_x { return false; }
+    if b.max_x < a.min_x { return false; }
+    if a.max_y < b.min_y { return false; }
+    if b.max_y < a.min_y { return false; }
+    return true;
+}
+
+pub fn AABBAddPoint(a: AABB, p: P2, pad: int64) {
+    if p.x - pad < a.min_x { a.min_x = p.x - pad; }
+    if p.y - pad < a.min_y { a.min_y = p.y - pad; }
+    if p.x + pad > a.max_x { a.max_x = p.x + pad; }
+    if p.y + pad > a.max_y { a.max_y = p.y + pad; }
+}
+
+fn list_set_p2(l: List<P2>, i: int64, v: P2) {
+    if i < l.Len() { l.Set(i as int32, v); } else { l.Push(v); }
+}
+fn list_set_i64(l: List<int64>, i: int64, v: int64) {
+    if i < l.Len() { l.Set(i as int32, v); } else { l.Push(v); }
+}
+
+// ---------------------------------------------------------------------------
+// Shape2D
+// ---------------------------------------------------------------------------
+
+pub class Shape2D {
+    kind: int64;
+    radius: int64;
+    half_height: int64;
+    vertices: List<P2>;
+    normals: List<P2>;
+    count: int64;
+    ok: bool;
+    error: string;
+}
+
+fn shape_failed(msg: string) -> Shape2D {
+    return new Shape2D {
+        kind: ShapeCircle, radius: 0, half_height: 0,
+        vertices: List.New(), normals: List.New(), count: 0,
+        ok: false, error: msg,
+    };
+}
+
+fn shape_new(kind: int64) -> Shape2D {
+    return new Shape2D {
+        kind: kind, radius: 0, half_height: 0,
+        vertices: List.New(), normals: List.New(), count: 0,
+        ok: true, error: "",
+    };
+}
+
+pub fn ShapeCircleNew(radius: int64) -> Shape2D {
+    if !(radius > 0) { return shape_failed("physics2d: circle radius must be positive"); }
+    let s = shape_new(ShapeCircle);
+    s.radius = radius;
+    return s;
+}
+
+pub fn ShapeBoxNew(half_width: int64, half_height: int64) -> Shape2D {
+    if !(half_width > 0) { return shape_failed("physics2d: box half-width must be positive"); }
+    if !(half_height > 0) { return shape_failed("physics2d: box half-height must be positive"); }
+    let s = shape_new(ShapeBox);
+    s.vertices.Push(P2New(-half_width, -half_height));
+    s.vertices.Push(P2New(half_width, -half_height));
+    s.vertices.Push(P2New(half_width, half_height));
+    s.vertices.Push(P2New(-half_width, half_height));
+    s.normals.Push(P2New(0, -Q));
+    s.normals.Push(P2New(Q, 0));
+    s.normals.Push(P2New(0, Q));
+    s.normals.Push(P2New(-Q, 0));
+    s.count = 4;
+    return s;
+}
+
+pub fn ShapePolygonNew(points: List<P2>) -> Shape2D {
+    let n = points.Len();
+    if n < 3 { return shape_failed("physics2d: polygon needs at least 3 vertices"); }
+    var area2: int64 = 0;
+    var i: int64 = 0;
+    while i < n {
+        let p = points.Get(i as int32);
+        let q = points.Get(((i + 1) % n) as int32);
+        area2 += P2Cross(p, q);
+        i += 1;
+    }
+    if QAbs(area2) < 2 { return shape_failed("physics2d: polygon has zero area"); }
+    let s = shape_new(ShapePolygon);
+    i = 0;
+    while i < n {
+        if area2 > 0 { s.vertices.Push(points.Get(i as int32)); }
+        else { s.vertices.Push(points.Get((n - 1 - i) as int32)); }
+        i += 1;
+    }
+    i = 0;
+    while i < n {
+        let p = s.vertices.Get(i as int32);
+        let q = s.vertices.Get(((i + 1) % n) as int32);
+        let e = P2Sub(q, p);
+        if P2LenSq(e) < 2 { return shape_failed("physics2d: polygon has duplicate vertices"); }
+        s.normals.Push(P2Norm(P2Right(e)));
+        i += 1;
+    }
+    i = 0;
+    while i < n {
+        let a = s.vertices.Get(i as int32);
+        let b = s.vertices.Get(((i + 1) % n) as int32);
+        let c = s.vertices.Get(((i + 2) % n) as int32);
+        if P2Cross(P2Sub(b, a), P2Sub(c, b)) <= 0 {
+            return shape_failed("physics2d: polygon must be strictly convex");
+        }
+        i += 1;
+    }
+    s.count = n;
+    return s;
+}
+
+pub fn ShapeCapsuleNew(radius: int64, half_height: int64) -> Shape2D {
+    if !(radius > 0) { return shape_failed("physics2d: capsule radius must be positive"); }
+    if half_height < 0 { return shape_failed("physics2d: capsule half-height must be negative"); }
+    let s = shape_new(ShapeCapsule);
+    s.radius = radius;
+    s.half_height = half_height;
+    return s;
+}
+
+pub fn ShapeWorld(shape: Shape2D, pos: P2, angle: int64, verts: List<P2>, normals: List<P2>) -> int64 {
+    if shape.kind == ShapeCircle || shape.kind == ShapeCapsule { return 0; }
+    var i: int64 = 0;
+    while i < shape.count {
+        list_set_p2(verts, i, P2Add(pos, P2Rot(shape.vertices.Get(i as int32), angle)));
+        list_set_p2(normals, i, P2Rot(shape.normals.Get(i as int32), angle));
+        i += 1;
+    }
+    return shape.count;
+}
+
+pub fn ShapeAABB(shape: Shape2D, pos: P2, angle: int64, out: AABB) {
+    let big: int64 = 2000000000000000000;
+    out.min_x = big; out.min_y = big; out.max_x = -big; out.max_y = -big;
+    if shape.kind == ShapeCircle {
+        AABBAddPoint(out, pos, shape.radius);
+        return;
+    }
+    if shape.kind == ShapeCapsule {
+        AABBAddPoint(out, P2Add(pos, P2Rot(P2New(0, -shape.half_height), angle)), shape.radius);
+        AABBAddPoint(out, P2Add(pos, P2Rot(P2New(0, shape.half_height), angle)), shape.radius);
+        return;
+    }
+    var i: int64 = 0;
+    while i < shape.count {
+        AABBAddPoint(out, P2Add(pos, P2Rot(shape.vertices.Get(i as int32), angle)), 0);
+        i += 1;
+    }
+}
+
+// mass + inertia in Q; density given as Q (1.0 => Q).
+fn shape_mass_props(shape: Shape2D, density: int64, out: List<int64>) {
+    var area: int64 = 0;
+    var inertia: int64 = 0;
+    if shape.kind == ShapeCircle {
+        area = QMul(PiQ, QMul(shape.radius, shape.radius));
+        inertia = QMul(QMul(QMul(area, shape.radius), shape.radius), QHalf);
+    } else if shape.kind == ShapeCapsule {
+        let rect = 4 * QMul(shape.radius, shape.half_height);
+        let disks = QMul(PiQ, QMul(shape.radius, shape.radius));
+        area = rect + disks;
+        let hh = shape.half_height;
+        let r2 = QMul(shape.radius, shape.radius);
+        inertia = QMul(rect, QMul(hh, hh) / 3 + r2 / 3)
+            + QMul(disks, r2 / 2 + QMul(hh, hh));
+    } else {
+        var i: int64 = 0;
+        while i < shape.count {
+            let p = shape.vertices.Get(i as int32);
+            let q = shape.vertices.Get(((i + 1) % shape.count) as int32);
+            let cr = P2Cross(p, q);
+            area += cr;
+            inertia += QMul(cr, P2Dot(p, p) + P2Dot(p, q) + P2Dot(q, q));
+            i += 1;
+        }
+        area /= 2;
+        inertia /= 12;
+    }
+    if out.Len() < 2 {
+        out.Push(QMul(QAbs(area), density));
+        out.Push(QMul(QAbs(inertia), density));
+    } else {
+        out.Set(0 as int32, QMul(QAbs(area), density));
+        out.Set(1 as int32, QMul(QAbs(inertia), density));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RigidBody2D
+// ---------------------------------------------------------------------------
+
+pub class RigidBody2D {
+    id: int64;
+    body_type: int64;
+    shape: Shape2D;
+    pos: P2;
+    angle: int64;
+    lin_vel: P2;
+    ang_vel: int64;
+    force: P2;
+    torque: int64;
+    mass: int64;
+    inv_mass: int64;
+    inertia: int64;
+    inv_inertia: int64;
+    restitution: int64;
+    friction: int64;
+    linear_damping: int64;
+    angular_damping: int64;
+    ccd: bool;
+    awake: bool;
+    sleep_timer: int64;
+    sensor: bool;
+    user_id: int64;
+    aabb: AABB;
+    ok: bool;
+    error: string;
+}
+
+pub fn BodyNew(id: int64, body_type: int64, shape: Shape2D,
+               x: int64, y: int64, angle: int64, density: int64) -> RigidBody2D {
+    let bad = new RigidBody2D {
+        id: id, body_type: body_type, shape: shape, pos: P2New(x, y), angle: angle,
+        lin_vel: P2New(0, 0), ang_vel: 0, force: P2New(0, 0), torque: 0,
+        mass: 0, inv_mass: 0, inertia: 0, inv_inertia: 0,
+        restitution: 0, friction: QHalf * 3 / 2, linear_damping: 0, angular_damping: 0,
+        ccd: false, awake: true, sleep_timer: 0, sensor: false, user_id: id,
+        aabb: AABBNew(0, 0, 0, 0), ok: false, error: "",
+    };
+    if !shape.ok { bad.error = shape.error; return bad; }
+    if !(body_type == BodyStatic || body_type == BodyKinematic || body_type == BodyDynamic) {
+        bad.error = "physics2d: unknown body type";
+        return bad;
+    }
+    if density <= 0 && body_type == BodyDynamic {
+        bad.error = "physics2d: dynamic body needs positive density";
+        return bad;
+    }
+    bad.ok = true;
+    if body_type == BodyDynamic {
+        let props: List<int64> = List.New();
+        shape_mass_props(shape, density, props);
+        bad.mass = props.Get(0 as int32);
+        bad.inertia = props.Get(1 as int32);
+        if bad.mass > 0 { bad.inv_mass = QDiv(Q, bad.mass); }
+        if bad.inertia > 0 { bad.inv_inertia = QDiv(Q, bad.inertia); }
+    }
+    ShapeAABB(shape, bad.pos, bad.angle, bad.aabb);
+    return bad;
+}
+
+pub fn BodyApplyForce(b: RigidBody2D, fx: int64, fy: int64) {
+    if b.body_type != BodyDynamic { return; }
+    b.force.x += fx; b.force.y += fy;
+    b.awake = true; b.sleep_timer = 0;
+}
+pub fn BodyApplyTorque(b: RigidBody2D, torque: int64) {
+    if b.body_type != BodyDynamic { return; }
+    b.torque += torque;
+    b.awake = true; b.sleep_timer = 0;
+}
+pub fn BodyApplyImpulse(b: RigidBody2D, ix: int64, iy: int64, px: int64, py: int64) {
+    if b.body_type != BodyDynamic { return; }
+    b.lin_vel.x += QMul(ix, b.inv_mass);
+    b.lin_vel.y += QMul(iy, b.inv_mass);
+    b.ang_vel += QMul(P2Cross(P2New(px - b.pos.x, py - b.pos.y), P2New(ix, iy)), b.inv_inertia);
+    b.awake = true; b.sleep_timer = 0;
+}
+pub fn BodySetVelocity(b: RigidBody2D, vx: int64, vy: int64, omega: int64) {
+    b.lin_vel.x = vx; b.lin_vel.y = vy; b.ang_vel = omega;
+    BodyWake(b);
+}
+pub fn BodyWake(b: RigidBody2D) {
+    if b.body_type == BodyStatic { return; }
+    b.awake = true; b.sleep_timer = 0;
+}
+pub fn BodyWorldAnchor(b: RigidBody2D, local: P2) -> P2 {
+    return P2Add(b.pos, P2Rot(local, b.angle));
+}
+pub fn BodyIslandId(b: RigidBody2D) -> int64 { return b.id; }
+
+// ---------------------------------------------------------------------------
+// broadphase: AABB uniform grid, pair list sorted + deduped
+// ---------------------------------------------------------------------------
+
+pub class Pair { a: int64; b: int64; }
+pub class GridBucket { cx: int64; cy: int64; ids: List<int64>; }
+pub class Broadphase { cell_size: int64; buckets: List<GridBucket>; pairs: List<Pair>; }
+
+pub fn BroadphaseNew(cell_size: int64) -> Broadphase {
+    var cs = cell_size;
+    if cs <= 0 { cs = Q * 4; }
+    return new Broadphase { cell_size: cs, buckets: List.New(), pairs: List.New() };
+}
+
+fn bucket_at(bp: Broadphase, cx: int64, cy: int64) -> GridBucket {
+    var i: int64 = 0;
+    while i < bp.buckets.Len() {
+        let b = bp.buckets.Get(i as int32);
+        if b.cx == cx && b.cy == cy { return b; }
+        i += 1;
+    }
+    let nb = new GridBucket { cx: cx, cy: cy, ids: List.New() };
+    bp.buckets.Push(nb);
+    return nb;
+}
+
+pub fn BroadphaseBuild(bp: Broadphase, bodies: List<RigidBody2D>) {
+    bp.buckets.Clear();
+    bp.pairs.Clear();
+    var i: int64 = 0;
+    while i < bodies.Len() {
+        let b = bodies.Get(i as int32);
+        ShapeAABB(b.shape, b.pos, b.angle, b.aabb);
+        let x0 = b.aabb.min_x / bp.cell_size;
+        let y0 = b.aabb.min_y / bp.cell_size;
+        let x1 = b.aabb.max_x / bp.cell_size;
+        let y1 = b.aabb.max_y / bp.cell_size;
+        var cx = x0;
+        while cx <= x1 {
+            var cy = y0;
+            while cy <= y1 {
+                bucket_at(bp, cx, cy).ids.Push(b.id);
+                cy += 1;
+            }
+            cx += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < bp.buckets.Len() {
+        let bucket = bp.buckets.Get(i as int32);
+        var m: int64 = 0;
+        while m < bucket.ids.Len() {
+            var n: int64 = m + 1;
+            while n < bucket.ids.Len() {
+                var a = bucket.ids.Get(m as int32);
+                var b = bucket.ids.Get(n as int32);
+                if a > b { let t = a; a = b; b = t; }
+                bp.pairs.Push(new Pair { a: a, b: b });
+                n += 1;
+            }
+            m += 1;
+        }
+        i += 1;
+    }
+    pairs_sort_unique(bp.pairs);
+}
+
+fn pairs_sort_unique(ps: List<Pair>) {
+    var i: int64 = 1;
+    while i < ps.Len() {
+        var j: int64 = i;
+        while j > 0 {
+            let x = ps.Get(j as int32);
+            let y = ps.Get((j - 1) as int32);
+            if x.a < y.a || (x.a == y.a && x.b < y.b) {
+                ps.Set(j as int32, y);
+                ps.Set((j - 1) as int32, x);
+                j -= 1;
+            } else { j = 0; }
+        }
+        i += 1;
+    }
+    if ps.Len() < 2 { return; }
+    var w: int64 = 1;
+    i = 1;
+    while i < ps.Len() {
+        let cur = ps.Get(i as int32);
+        let prev = ps.Get((w - 1) as int32);
+        if cur.a != prev.a || cur.b != prev.b {
+            ps.Set(w as int32, cur);
+            w += 1;
+        }
+        i += 1;
+    }
+    i = ps.Len() - 1;
+    while i >= w {
+        ps.Remove(i as int32);
+        i -= 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// contacts + narrowphase
+// ---------------------------------------------------------------------------
+
+pub class ContactPoint {
+    point: P2;
+    normal: P2;
+    separation: int64;
+    normal_impulse: int64;
+    tangent_impulse: int64;
+    velocity_bias: int64;
+    r_a: P2;
+    r_b: P2;
+    tangent: P2;
+    angle_a: int64;
+    angle_b: int64;
+}
+pub class Manifold {
+    a: int64; b: int64; count: int64;
+    normal: P2; points: List<ContactPoint>; sensor: bool;
+}
+
+fn contact_new() -> ContactPoint {
+    return new ContactPoint {
+        point: P2New(0, 0), normal: P2New(0, 0), separation: 0,
+        normal_impulse: 0, tangent_impulse: 0, velocity_bias: 0,
+        r_a: P2New(0, 0), r_b: P2New(0, 0), tangent: P2New(Q, 0),
+        angle_a: 0, angle_b: 0,
+    };
+}
+fn manifold_new(a: int64, b: int64) -> Manifold {
+    let pts: List<ContactPoint> = List.New();
+    pts.Push(contact_new()); pts.Push(contact_new());
+    return new Manifold { a: a, b: b, count: 0, normal: P2New(0, 0), points: pts, sensor: false };
+}
+fn manifold_push(m: Manifold, p: P2, n: P2, sep: int64) {
+    if m.count >= m.points.Len() { return; }
+    let c = m.points.Get(m.count as int32);
+    c.point.x = p.x; c.point.y = p.y;
+    c.normal.x = n.x; c.normal.y = n.y;
+    c.separation = sep;
+    c.normal_impulse = 0; c.tangent_impulse = 0; c.velocity_bias = 0;
+    c.tangent.x = -n.y; c.tangent.y = n.x;
+    m.count += 1;
+}
+fn manifold_sort(m: Manifold) {
+    var i: int64 = 1;
+    while i < m.count {
+        var j = i;
+        while j > 0 {
+            let x = m.points.Get(j as int32);
+            let y = m.points.Get((j - 1) as int32);
+            let swap = x.separation < y.separation
+                || (x.separation == y.separation && (x.point.x < y.point.x
+                || (x.point.x == y.point.x && x.point.y < y.point.y)));
+            if swap {
+                m.points.Set(j as int32, y);
+                m.points.Set((j - 1) as int32, x);
+                j -= 1;
+            } else { j = 0; }
+        }
+        i += 1;
+    }
+}
+fn manifold_cache(m: Manifold, a: RigidBody2D, b: RigidBody2D) {
+    var i: int64 = 0;
+    while i < m.count {
+        let c = m.points.Get(i as int32);
+        c.r_a.x = c.point.x - a.pos.x; c.r_a.y = c.point.y - a.pos.y;
+        c.r_b.x = c.point.x - b.pos.x; c.r_b.y = c.point.y - b.pos.y;
+        c.angle_a = a.angle; c.angle_b = b.angle;
+        i += 1;
+    }
+}
+
+fn closest_on_segment(p: P2, a: P2, b: P2) -> P2 {
+    let e = P2Sub(b, a);
+    let l2 = P2LenSq(e);
+    if l2 < 2 { return a; }
+    var t = QDiv(P2Dot(P2Sub(p, a), e), l2);
+    t = QMax(0, QMin(Q, t));
+    return P2Add(a, P2Scale(e, t));
+}
+
+pub class PairSegment { p1: P2; p2: P2; }
+fn capsule_segment(b: RigidBody2D) -> PairSegment {
+    return new PairSegment {
+        p1: P2Add(b.pos, P2Rot(P2New(0, -b.shape.half_height), b.angle)),
+        p2: P2Add(b.pos, P2Rot(P2New(0, b.shape.half_height), b.angle)),
+    };
+}
+
+fn closest_seg_seg(p1: P2, p2: P2, q1: P2, q2: P2, out_a: P2, out_b: P2) {
+    let d1 = P2Sub(p2, p1);
+    let d2 = P2Sub(q2, q1);
+    let r = P2Sub(p1, q1);
+    let a = P2LenSq(d1);
+    let e = P2LenSq(d2);
+    let f = P2Dot(d2, r);
+    var s: int64 = 0;
+    var t: int64 = 0;
+    if a <= 2 && e <= 2 {
+        out_a.x = p1.x; out_a.y = p1.y; out_b.x = q1.x; out_b.y = q1.y; return;
+    }
+    if a <= 2 {
+        s = 0; t = QMax(0, QMin(Q, QDiv(f, e)));
+    } else {
+        let c = P2Dot(d1, r);
+        if e <= 2 {
+            t = 0; s = QMax(0, QMin(Q, QDiv(-c, a)));
+        } else {
+            let bb = P2Dot(d1, d2);
+            let denom = QMul(a, e) - QMul(bb, bb);
+            if denom > 2 { s = QMax(0, QMin(Q, QDiv(QMul(bb, f) - QMul(c, e), denom))); }
+            else { s = 0; }
+            t = QDiv(QMul(bb, s) + f, e);
+            if t < 0 {
+                t = 0; s = QMax(0, QMin(Q, QDiv(-c, a)));
+            } else if t > Q {
+                t = Q; s = QMax(0, QMin(Q, QDiv(bb - c, a)));
+            }
+        }
+    }
+    out_a.x = p1.x + QMul(d1.x, s); out_a.y = p1.y + QMul(d1.y, s);
+    out_b.x = q1.x + QMul(d2.x, t); out_b.y = q1.y + QMul(d2.y, t);
+}
+
+fn nc_circle_circle(a: RigidBody2D, b: RigidBody2D, m: Manifold) {
+    let d = P2Sub(b.pos, a.pos);
+    let dist = P2Len(d);
+    let rsum = a.shape.radius + b.shape.radius;
+    if dist > rsum { return; }
+    var n = P2Norm(d);
+    if dist < 16 { n = P2New(Q, 0); }
+    let pen = dist - rsum;
+    let cp = P2Add(a.pos, P2Scale(n, a.shape.radius + pen / 2));
+    m.normal.x = n.x; m.normal.y = n.y;
+    manifold_push(m, cp, n, pen);
+}
+
+fn circle_poly(c: P2, radius: int64, verts: List<P2>, normals: List<P2>,
+               nvert: int64, m: Manifold, flip: bool) {
+    var best_sep: int64 = -4000000000000000000;
+    var best_i: int64 = 0;
+    var i: int64 = 0;
+    while i < nvert {
+        let v = verts.Get(i as int32);
+        let nn = normals.Get(i as int32);
+        let sep = P2Dot(nn, P2Sub(c, v));
+        if sep > radius { return; }
+        if sep > best_sep { best_sep = sep; best_i = i; }
+        i += 1;
+    }
+    let v1 = verts.Get(best_i as int32);
+    let v2 = verts.Get(((best_i + 1) % nvert) as int32);
+    let nn = normals.Get(best_i as int32);
+    let cp = closest_on_segment(c, v1, v2);
+    let d = P2Sub(c, cp);
+    let dist = P2Len(d);
+    var n = nn;
+    var sep = best_sep - radius;
+    if dist > 16 && best_sep > 0 { n = P2Norm(P2Sub(cp, c)); sep = dist - radius; }
+    if best_sep <= 0 { n = nn; sep = best_sep - radius; }
+    if flip { n = P2Neg(n); }
+    m.normal.x = n.x; m.normal.y = n.y;
+    manifold_push(m, cp, n, sep);
+}
+
+fn nc_circle_capsule(circle: RigidBody2D, cap: RigidBody2D, m: Manifold, flip: bool) {
+    let seg = capsule_segment(cap);
+    let cp = closest_on_segment(circle.pos, seg.p1, seg.p2);
+    let d = P2Sub(cp, circle.pos);
+    let dist = P2Len(d);
+    let rsum = circle.shape.radius + cap.shape.radius;
+    if dist > rsum { return; }
+    var n = P2Norm(d);
+    if dist < 16 { n = P2New(Q, 0); }
+    if flip { n = P2Neg(n); }
+    m.normal.x = n.x; m.normal.y = n.y;
+    manifold_push(m, P2Add(circle.pos, P2Scale(n, circle.shape.radius + (dist - rsum) / 2)), n, dist - rsum);
+}
+
+fn nc_capsule_capsule(a: RigidBody2D, b: RigidBody2D, m: Manifold) {
+    let sa = capsule_segment(a);
+    let sb = capsule_segment(b);
+    let ca = P2New(0, 0);
+    let cb = P2New(0, 0);
+    closest_seg_seg(sa.p1, sa.p2, sb.p1, sb.p2, ca, cb);
+    let d = P2Sub(cb, ca);
+    let dist = P2Len(d);
+    let rsum = a.shape.radius + b.shape.radius;
+    if dist > rsum { return; }
+    var n = P2Norm(d);
+    if dist < 16 { n = P2New(Q, 0); }
+    m.normal.x = n.x; m.normal.y = n.y;
+    manifold_push(m, P2Add(ca, P2Scale(n, a.shape.radius + (dist - rsum) / 2)), n, dist - rsum);
+}
+
+fn nc_capsule_poly(cap: RigidBody2D, verts: List<P2>, normals: List<P2>,
+                   nvert: int64, m: Manifold, flip: bool) {
+    let seg = capsule_segment(cap);
+    var best_sep: int64 = -4000000000000000000;
+    var best_i: int64 = 0;
+    var i: int64 = 0;
+    while i < nvert {
+        let v = verts.Get(i as int32);
+        let nn = normals.Get(i as int32);
+        let s1 = P2Dot(nn, P2Sub(seg.p1, v));
+        let s2 = P2Dot(nn, P2Sub(seg.p2, v));
+        let ss = QMin(s1, s2);
+        if ss > cap.shape.radius { return; }
+        if ss > best_sep { best_sep = ss; best_i = i; }
+        i += 1;
+    }
+    let v = verts.Get(best_i as int32);
+    let nn = normals.Get(best_i as int32);
+    var c = seg.p1;
+    if P2Dot(nn, P2Sub(seg.p2, v)) < P2Dot(nn, P2Sub(seg.p1, v)) { c = seg.p2; }
+    let v1 = verts.Get(best_i as int32);
+    let v2 = verts.Get(((best_i + 1) % nvert) as int32);
+    let cp = closest_on_segment(c, v1, v2);
+    let d = P2Sub(c, cp);
+    let dist = P2Len(d);
+    var n = nn;
+    var sep = best_sep - cap.shape.radius;
+    if dist > 16 && best_sep > 0 { n = P2Norm(P2Sub(cp, c)); sep = dist - cap.shape.radius; }
+    if flip { n = P2Neg(n); }
+    m.normal.x = n.x; m.normal.y = n.y;
+    manifold_push(m, cp, n, sep);
+}
+
+fn support(verts: List<P2>, nvert: int64, dir: P2) -> P2 {
+    var best = verts.Get(0 as int32);
+    var bd = P2Dot(best, dir);
+    var i: int64 = 1;
+    while i < nvert {
+        let v = verts.Get(i as int32);
+        let d = P2Dot(v, dir);
+        if d > bd { bd = d; best = v; }
+        i += 1;
+    }
+    return best;
+}
+
+pub class ClipResult { count: int64; p1: P2; p2: P2; }
+
+fn clip_segment(p1: P2, p2: P2, n: P2, offset: int64, out: ClipResult) {
+    let d1 = P2Dot(n, p1) - offset;
+    let d2 = P2Dot(n, p2) - offset;
+    out.count = 0; out.p1 = p1; out.p2 = p2;
+    if d1 >= 0 && d2 >= 0 { out.count = 2; return; }
+    if d1 < 0 && d2 < 0 { return; }
+    let t = QDiv(d1, d1 - d2);
+    let x = P2Add(p1, P2Scale(P2Sub(p2, p1), t));
+    out.count = 2;
+    if d1 >= 0 { out.p2 = x; }
+    else { out.p1 = x; out.p2 = p2; }
+}
+
+fn nc_poly_poly(va: List<P2>, na: List<P2>, ca: int64,
+                vb: List<P2>, nb: List<P2>, cb: int64, m: Manifold) {
+    var best_sep: int64 = -4000000000000000000;
+    var ref_is_a = true;
+    var ref_i: int64 = 0;
+    var i: int64 = 0;
+    while i < ca {
+        let v = va.Get(i as int32);
+        let nn = na.Get(i as int32);
+        let sp = support(vb, cb, P2Neg(nn));
+        let sep = P2Dot(nn, P2Sub(sp, v));
+        if sep > 0 { return; }
+        if sep > best_sep { best_sep = sep; ref_is_a = true; ref_i = i; }
+        i += 1;
+    }
+    i = 0;
+    while i < cb {
+        let v = vb.Get(i as int32);
+        let nn = nb.Get(i as int32);
+        let sp = support(va, ca, P2Neg(nn));
+        let sep = P2Dot(nn, P2Sub(sp, v));
+        if sep > 0 { return; }
+        if sep > best_sep { best_sep = sep; ref_is_a = false; ref_i = i; }
+        i += 1;
+    }
+    var rv = va; var rn = na; var rc = ca;
+    var iv = vb; var ino = nb; var ic = cb;
+    if !ref_is_a { rv = vb; rn = nb; rc = cb; iv = va; ino = na; ic = ca; }
+    let r1 = rv.Get(ref_i as int32);
+    let r2 = rv.Get(((ref_i + 1) % rc) as int32);
+    let rnorm = rn.Get(ref_i as int32);
+    var inc_i: int64 = 0;
+    var min_dot: int64 = 2 * Q;
+    i = 0;
+    while i < ic {
+        let d = P2Dot(ino.Get(i as int32), rnorm);
+        if d < min_dot { min_dot = d; inc_i = i; }
+        i += 1;
+    }
+    let i1 = iv.Get(inc_i as int32);
+    let i2 = iv.Get(((inc_i + 1) % ic) as int32);
+    let tangent = P2Norm(P2Sub(r2, r1));
+    let clip1 = new ClipResult { count: 0, p1: P2New(0, 0), p2: P2New(0, 0) };
+    clip_segment(i1, i2, tangent, P2Dot(tangent, r1), clip1);
+    if clip1.count < 2 { return; }
+    let clip2 = new ClipResult { count: 0, p1: P2New(0, 0), p2: P2New(0, 0) };
+    clip_segment(clip1.p1, clip1.p2, P2Neg(tangent), P2Dot(P2Neg(tangent), r2), clip2);
+    if clip2.count < 2 { return; }
+    var n = rnorm;
+    if !ref_is_a { n = P2Neg(n); }
+    i = 0;
+    while i < 2 {
+        var p = clip2.p1;
+        if i == 1 { p = clip2.p2; }
+        let sep = P2Dot(rnorm, P2Sub(p, r1));
+        if sep <= 0 { manifold_push(m, p, n, sep); }
+        i += 1;
+    }
+    m.normal.x = n.x; m.normal.y = n.y;
+}
+
+pub fn Narrowphase(a: RigidBody2D, b: RigidBody2D, w: PhysicsWorld) -> Manifold {
+    let m = manifold_new(a.id, b.id);
+    m.sensor = a.sensor || b.sensor;
+    let ka = a.shape.kind;
+    let kb = b.shape.kind;
+    if ka == ShapeCircle && kb == ShapeCircle {
+        nc_circle_circle(a, b, m);
+    } else if ka == ShapeCircle && kb == ShapeCapsule {
+        nc_circle_capsule(a, b, m, false);
+    } else if ka == ShapeCapsule && kb == ShapeCircle {
+        nc_circle_capsule(b, a, m, true);
+    } else if ka == ShapeCapsule && kb == ShapeCapsule {
+        nc_capsule_capsule(a, b, m);
+    } else if ka == ShapeCircle && (kb == ShapeBox || kb == ShapePolygon) {
+        let n = ShapeWorld(b.shape, b.pos, b.angle, w.scratch_vb, w.scratch_nb);
+        circle_poly(a.pos, a.shape.radius, w.scratch_vb, w.scratch_nb, n, m, false);
+    } else if (ka == ShapeBox || ka == ShapePolygon) && kb == ShapeCircle {
+        let n = ShapeWorld(a.shape, a.pos, a.angle, w.scratch_va, w.scratch_na);
+        circle_poly(b.pos, b.shape.radius, w.scratch_va, w.scratch_na, n, m, true);
+    } else if ka == ShapeCapsule && (kb == ShapeBox || kb == ShapePolygon) {
+        let n = ShapeWorld(b.shape, b.pos, b.angle, w.scratch_vb, w.scratch_nb);
+        nc_capsule_poly(a, w.scratch_vb, w.scratch_nb, n, m, false);
+    } else if (ka == ShapeBox || ka == ShapePolygon) && kb == ShapeCapsule {
+        let n = ShapeWorld(a.shape, a.pos, a.angle, w.scratch_va, w.scratch_na);
+        nc_capsule_poly(b, w.scratch_va, w.scratch_na, n, m, true);
+    } else if (ka == ShapeBox || ka == ShapePolygon) && (kb == ShapeBox || kb == ShapePolygon) {
+        let na = ShapeWorld(a.shape, a.pos, a.angle, w.scratch_va, w.scratch_na);
+        let nb = ShapeWorld(b.shape, b.pos, b.angle, w.scratch_vb, w.scratch_nb);
+        nc_poly_poly(w.scratch_va, w.scratch_na, na, w.scratch_vb, w.scratch_nb, nb, m);
+    }
+    if m.count > 0 { manifold_sort(m); manifold_cache(m, a, b); }
+    return m;
+}
+
+// ---------------------------------------------------------------------------
+// joints
+// ---------------------------------------------------------------------------
+
+pub class Joint {
+    kind: int64; a: int64; b: int64;
+    anchor_a: P2; anchor_b: P2;
+    target_len: int64; axis: P2;
+    impulse_x: int64; impulse_y: int64; angular_impulse: int64;
+    ok: bool; error: string;
+}
+
+fn joint_new(kind: int64, a: int64, b: int64) -> Joint {
+    return new Joint {
+        kind: kind, a: a, b: b, anchor_a: P2New(0, 0), anchor_b: P2New(0, 0),
+        target_len: 0, axis: P2New(Q, 0), impulse_x: 0, impulse_y: 0,
+        angular_impulse: 0, ok: true, error: "",
+    };
+}
+
+pub fn JointNewRevolute(a: RigidBody2D, b: RigidBody2D, world_x: int64, world_y: int64) -> Joint {
+    let j = joint_new(JointRevolute, a.id, b.id);
+    let wp = P2New(world_x, world_y);
+    j.anchor_a = P2Rot(P2Sub(wp, a.pos), -a.angle);
+    j.anchor_b = P2Rot(P2Sub(wp, b.pos), -b.angle);
+    return j;
+}
+pub fn JointNewDistance(a: RigidBody2D, b: RigidBody2D, local_a: P2, local_b: P2) -> Joint {
+    let j = joint_new(JointDistance, a.id, b.id);
+    j.anchor_a = local_a; j.anchor_b = local_b;
+    let wa = P2Add(a.pos, P2Rot(local_a, a.angle));
+    let wb = P2Add(b.pos, P2Rot(local_b, b.angle));
+    j.target_len = P2Len(P2Sub(wb, wa));
+    return j;
+}
+pub fn JointNewPrismatic(a: RigidBody2D, b: RigidBody2D, axis_x: int64, axis_y: int64,
+                         world_x: int64, world_y: int64) -> Joint {
+    let j = joint_new(JointPrismatic, a.id, b.id);
+    let wp = P2New(world_x, world_y);
+    j.anchor_a = P2Rot(P2Sub(wp, a.pos), -a.angle);
+    j.anchor_b = P2Rot(P2Sub(wp, b.pos), -b.angle);
+    j.axis = P2Norm(P2Rot(P2New(axis_x, axis_y), -a.angle));
+    return j;
+}
+
+fn blank_body(id: int64) -> RigidBody2D {
+    return new RigidBody2D {
+        id: id, body_type: BodyStatic, shape: ShapeCircleNew(Q), pos: P2New(0, 0), angle: 0,
+        lin_vel: P2New(0, 0), ang_vel: 0, force: P2New(0, 0), torque: 0,
+        mass: 0, inv_mass: 0, inertia: 0, inv_inertia: 0,
+        restitution: 0, friction: 0, linear_damping: 0, angular_damping: 0,
+        ccd: false, awake: true, sleep_timer: 0, sensor: false, user_id: id,
+        aabb: AABBNew(0, 0, 0, 0), ok: true, error: "",
+    };
+}
+
+fn joint_load(w: PhysicsWorld, j: Joint, ra: RigidBody2D, rb: RigidBody2D) -> bool {
+    let a = WorldFindBody(w, j.a);
+    let b = WorldFindBody(w, j.b);
+    if !a.ok || !b.ok { return false; }
+    ra.body_type = a.body_type; ra.pos.x = a.pos.x; ra.pos.y = a.pos.y; ra.angle = a.angle;
+    ra.lin_vel.x = a.lin_vel.x; ra.lin_vel.y = a.lin_vel.y; ra.ang_vel = a.ang_vel;
+    ra.inv_mass = a.inv_mass; ra.inv_inertia = a.inv_inertia; ra.awake = a.awake;
+    rb.body_type = b.body_type; rb.pos.x = b.pos.x; rb.pos.y = b.pos.y; rb.angle = b.angle;
+    rb.lin_vel.x = b.lin_vel.x; rb.lin_vel.y = b.lin_vel.y; rb.ang_vel = b.ang_vel;
+    rb.inv_mass = b.inv_mass; rb.inv_inertia = b.inv_inertia; rb.awake = b.awake;
+    return true;
+}
+
+fn joint_store(w: PhysicsWorld, j: Joint, ra: RigidBody2D, rb: RigidBody2D) {
+    var i: int64 = 0;
+    while i < w.bodies.Len() {
+        let b = w.bodies.Get(i as int32);
+        if b.id == j.a {
+            b.lin_vel.x = ra.lin_vel.x; b.lin_vel.y = ra.lin_vel.y; b.ang_vel = ra.ang_vel;
+            b.awake = ra.awake;
+        }
+        if b.id == j.b {
+            b.lin_vel.x = rb.lin_vel.x; b.lin_vel.y = rb.lin_vel.y; b.ang_vel = rb.ang_vel;
+            b.awake = rb.awake;
+        }
+        i += 1;
+    }
+}
+
+fn solve_joint(w: PhysicsWorld, j: Joint, dt: int64) {
+    let ra = blank_body(j.a);
+    let rb = blank_body(j.b);
+    if !joint_load(w, j, ra, rb) { return; }
+    if ra.inv_mass + rb.inv_mass <= 0 { return; }
+    if j.kind == JointRevolute {
+        let paw = BodyWorldAnchor(ra, j.anchor_a);
+        let pbw = BodyWorldAnchor(rb, j.anchor_b);
+        let r1 = P2Sub(paw, ra.pos);
+        let r2 = P2Sub(pbw, rb.pos);
+        let m00 = ra.inv_mass + rb.inv_mass + QMul(ra.inv_inertia, QMul(r1.y, r1.y))
+            + QMul(rb.inv_inertia, QMul(r2.y, r2.y));
+        let m01 = -QMul(ra.inv_inertia, QMul(r1.x, r1.y)) - QMul(rb.inv_inertia, QMul(r2.x, r2.y));
+        let m11 = ra.inv_mass + rb.inv_mass + QMul(ra.inv_inertia, QMul(r1.x, r1.x))
+            + QMul(rb.inv_inertia, QMul(r2.x, r2.x));
+        let det = QMul(m00, m11) - QMul(m01, m01);
+        if QAbs(det) < 2 { return; }
+        let bias_x = -QDiv(QMul(Q / 5, pbw.x - paw.x), dt);
+        let bias_y = -QDiv(QMul(Q / 5, pbw.y - paw.y), dt);
+        let vx = (rb.lin_vel.x - QMul(rb.ang_vel, r2.y)) - (ra.lin_vel.x - QMul(ra.ang_vel, r1.y)) + bias_x;
+        let vy = (rb.lin_vel.y + QMul(rb.ang_vel, r2.x)) - (ra.lin_vel.y + QMul(ra.ang_vel, r1.x)) + bias_y;
+        // raw: inverse entries carry 1/Q, multiply result by Q.
+        let d_ix = -(m11 * vx - m01 * vy) / det;
+        let d_iy = -(m00 * vy - m01 * vx) / det;
+        var new_ix = j.impulse_x + d_ix;
+        var new_iy = j.impulse_y + d_iy;
+        new_ix = QMax(-Q * 1000, QMin(Q * 1000, new_ix));
+        new_iy = QMax(-Q * 1000, QMin(Q * 1000, new_iy));
+        let ix = new_ix - j.impulse_x;
+        let iy = new_iy - j.impulse_y;
+        j.impulse_x = new_ix; j.impulse_y = new_iy;
+        ra.lin_vel.x -= QMul(ix, ra.inv_mass); ra.lin_vel.y -= QMul(iy, ra.inv_mass);
+        ra.ang_vel -= QMul(P2Cross(r1, P2New(ix, iy)), ra.inv_inertia);
+        rb.lin_vel.x += QMul(ix, rb.inv_mass); rb.lin_vel.y += QMul(iy, rb.inv_mass);
+        rb.ang_vel += QMul(P2Cross(r2, P2New(ix, iy)), rb.inv_inertia);
+        ra.awake = true; rb.awake = true;
+    } else if j.kind == JointDistance {
+        let paw = BodyWorldAnchor(ra, j.anchor_a);
+        let pbw = BodyWorldAnchor(rb, j.anchor_b);
+        let d = P2Sub(pbw, paw);
+        let dist = P2Len(d);
+        if dist < 16 { return; }
+        let n = P2Scale(d, QDiv(Q, dist));
+        let r1 = P2Sub(paw, ra.pos);
+        let r2 = P2Sub(pbw, rb.pos);
+        let cr1 = P2Cross(r1, n);
+        let cr2 = P2Cross(r2, n);
+        let k = ra.inv_mass + rb.inv_mass + QMul(ra.inv_inertia, QMul(cr1, cr1))
+            + QMul(rb.inv_inertia, QMul(cr2, cr2));
+        if k <= 2 { return; }
+        let vx = (rb.lin_vel.x - QMul(rb.ang_vel, r2.y)) - (ra.lin_vel.x - QMul(ra.ang_vel, r1.y));
+        let vy = (rb.lin_vel.y + QMul(rb.ang_vel, r2.x)) - (ra.lin_vel.y + QMul(ra.ang_vel, r1.x));
+        let vr = P2Dot(P2New(vx, vy), n);
+        let err = dist - j.target_len;
+        let impulse = QDiv(-vr - QDiv(QMul(Q / 5, err), dt), k);
+        let ix = QMul(n.x, impulse);
+        let iy = QMul(n.y, impulse);
+        ra.lin_vel.x -= QMul(ix, ra.inv_mass); ra.lin_vel.y -= QMul(iy, ra.inv_mass);
+        ra.ang_vel -= QMul(P2Cross(r1, P2New(ix, iy)), ra.inv_inertia);
+        rb.lin_vel.x += QMul(ix, rb.inv_mass); rb.lin_vel.y += QMul(iy, rb.inv_mass);
+        rb.ang_vel += QMul(P2Cross(r2, P2New(ix, iy)), rb.inv_inertia);
+        ra.awake = true; rb.awake = true;
+    } else if j.kind == JointPrismatic {
+        let axis = P2Rot(j.axis, ra.angle);
+        let perp = P2Right(axis);
+        let paw = BodyWorldAnchor(ra, j.anchor_a);
+        let pbw = BodyWorldAnchor(rb, j.anchor_b);
+        let r1 = P2Sub(paw, ra.pos);
+        let r2 = P2Sub(pbw, rb.pos);
+        let cr1 = P2Cross(r1, perp);
+        let cr2 = P2Cross(r2, perp);
+        let k = ra.inv_mass + rb.inv_mass + QMul(ra.inv_inertia, QMul(cr1, cr1))
+            + QMul(rb.inv_inertia, QMul(cr2, cr2));
+        if k > 2 {
+            let vx = (rb.lin_vel.x - QMul(rb.ang_vel, r2.y)) - (ra.lin_vel.x - QMul(ra.ang_vel, r1.y));
+            let vy = (rb.lin_vel.y + QMul(rb.ang_vel, r2.x)) - (ra.lin_vel.y + QMul(ra.ang_vel, r1.x));
+            let vr = P2Dot(P2New(vx, vy), perp);
+            let err = P2Dot(P2Sub(pbw, paw), perp);
+            let impulse = QDiv(-vr - QDiv(QMul(Q / 5, err), dt), k);
+            let ix = QMul(perp.x, impulse);
+            let iy = QMul(perp.y, impulse);
+            ra.lin_vel.x -= QMul(ix, ra.inv_mass); ra.lin_vel.y -= QMul(iy, ra.inv_mass);
+            ra.ang_vel -= QMul(P2Cross(r1, P2New(ix, iy)), ra.inv_inertia);
+            rb.lin_vel.x += QMul(ix, rb.inv_mass); rb.lin_vel.y += QMul(iy, rb.inv_mass);
+            rb.ang_vel += QMul(P2Cross(r2, P2New(ix, iy)), rb.inv_inertia);
+        }
+        let ak = ra.inv_inertia + rb.inv_inertia;
+        if ak > 2 {
+            let angle_err = rb.angle - ra.angle;
+            let av = rb.ang_vel - ra.ang_vel;
+            let ai = QDiv(-av - QDiv(QMul(Q / 5, angle_err), dt), ak);
+            ra.ang_vel -= QMul(ai, ra.inv_inertia);
+            rb.ang_vel += QMul(ai, rb.inv_inertia);
+        }
+        ra.awake = true; rb.awake = true;
+    }
+    joint_store(w, j, ra, rb);
+}
+
+// ---------------------------------------------------------------------------
+// Raycast2D
+// ---------------------------------------------------------------------------
+
+pub class RayHit {
+    hit: bool; fraction: int64; point: P2; normal: P2; body_id: int64;
+}
+fn ray_hit_new() -> RayHit {
+    return new RayHit { hit: false, fraction: 2 * Q, point: P2New(0, 0), normal: P2New(0, 0), body_id: -1 };
+}
+fn ray_copy(src: RayHit, out: RayHit) {
+    out.hit = src.hit; out.fraction = src.fraction;
+    out.point.x = src.point.x; out.point.y = src.point.y;
+    out.normal.x = src.normal.x; out.normal.y = src.normal.y;
+}
+
+fn ray_circle(origin: P2, dir: P2, max_dist: int64, centre: P2, radius: int64, out: RayHit) {
+    let m = P2Sub(origin, centre);
+    let b = P2Dot(m, dir);
+    let c = P2Dot(m, m) - QMul(radius, radius);
+    if c > 0 && b > 0 { return; }
+    let disc = QMul(b, b) - c;
+    if disc < 0 { return; }
+    var t = -b - QSqrt(disc);
+    if t < 0 { t = 0; }
+    if t > max_dist { return; }
+    let p = P2Add(origin, P2Scale(dir, t));
+    let n = P2Norm(P2Sub(p, centre));
+    let f = QDiv(t, max_dist);
+    if f < out.fraction {
+        out.hit = true; out.fraction = f;
+        out.point.x = p.x; out.point.y = p.y;
+        out.normal.x = n.x; out.normal.y = n.y;
+    }
+}
+
+fn ray_segment_hit(origin: P2, dir: P2, max_dist: int64, a: P2, b: P2, out: RayHit) {
+    let e = P2Sub(b, a);
+    let den = P2Cross(dir, e);
+    if QAbs(den) < 2 { return; }
+    let ao = P2Sub(a, origin);
+    let t = QDiv(P2Cross(ao, e), den);
+    let u = QDiv(P2Cross(ao, dir), den);
+    if t < 0 || t > max_dist || u < 0 || u > Q { return; }
+    let p = P2Add(origin, P2Scale(dir, t));
+    var n = P2Right(P2Norm(e));
+    if P2Dot(n, dir) > 0 { n = P2Neg(n); }
+    let f = QDiv(t, max_dist);
+    if f < out.fraction {
+        out.hit = true; out.fraction = f;
+        out.point.x = p.x; out.point.y = p.y;
+        out.normal.x = n.x; out.normal.y = n.y;
+    }
+}
+
+fn ray_capsule(origin: P2, dir: P2, max_dist: int64, cap: RigidBody2D, out: RayHit) {
+    let seg = capsule_segment(cap);
+    let best = ray_hit_new();
+    best.fraction = out.fraction;
+    var o1 = ray_hit_new(); o1.fraction = out.fraction;
+    ray_circle(origin, dir, max_dist, seg.p1, cap.shape.radius, o1);
+    var o2 = ray_hit_new(); o2.fraction = out.fraction;
+    ray_circle(origin, dir, max_dist, seg.p2, cap.shape.radius, o2);
+    var i: int64 = 0;
+    while i <= 3 {
+        let c = P2Add(seg.p1, P2Scale(P2Sub(seg.p2, seg.p1), i * Q / 3));
+        var o3 = ray_hit_new(); o3.fraction = out.fraction;
+        ray_circle(origin, dir, max_dist, c, cap.shape.radius, o3);
+        if o3.fraction < best.fraction { ray_copy(o3, best); }
+        i += 1;
+    }
+    if o1.fraction < best.fraction { ray_copy(o1, best); }
+    if o2.fraction < best.fraction { ray_copy(o2, best); }
+    if best.hit { ray_copy(best, out); }
+}
+
+pub fn RaycastBody(body: RigidBody2D, origin_x: int64, origin_y: int64,
+                   dir_x: int64, dir_y: int64, max_dist: int64, out: RayHit) -> bool {
+    let dir = P2Norm(P2New(dir_x, dir_y));
+    let origin = P2New(origin_x, origin_y);
+    out.hit = false; out.fraction = 2 * Q; out.body_id = -1;
+    if max_dist <= 0 || P2LenSq(P2New(dir_x, dir_y)) < 2 { return false; }
+    var verts: List<P2> = List.New();
+    var norms: List<P2> = List.New();
+    if body.shape.kind == ShapeCircle {
+        ray_circle(origin, dir, max_dist, body.pos, body.shape.radius, out);
+    } else if body.shape.kind == ShapeCapsule {
+        ray_capsule(origin, dir, max_dist, body, out);
+    } else {
+        let n = ShapeWorld(body.shape, body.pos, body.angle, verts, norms);
+        var i: int64 = 0;
+        while i < n {
+            ray_segment_hit(origin, dir, max_dist, verts.Get(i as int32), verts.Get(((i + 1) % n) as int32), out);
+            i += 1;
+        }
+        if out.hit {
+            var inside = true;
+            i = 0;
+            while i < n {
+                if P2Dot(norms.Get(i as int32), P2Sub(origin, verts.Get(i as int32))) > 0 { inside = false; }
+                i += 1;
+            }
+            if inside { out.normal = P2Neg(out.normal); }
+        }
+    }
+    if out.hit { out.body_id = body.id; }
+    return out.hit;
+}
+
+pub fn Raycast(world: PhysicsWorld, origin_x: int64, origin_y: int64,
+               dir_x: int64, dir_y: int64, max_dist: int64, out: RayHit) -> bool {
+    out.hit = false; out.fraction = 2 * Q; out.body_id = -1;
+    if max_dist <= 0 { return false; }
+    let best = ray_hit_new();
+    var i: int64 = 0;
+    while i < world.bodies.Len() {
+        let b = world.bodies.Get(i as int32);
+        var h = ray_hit_new();
+        if RaycastBody(b, origin_x, origin_y, dir_x, dir_y, max_dist, h) && h.fraction < best.fraction {
+            ray_copy(h, best);
+            best.body_id = b.id;
+        }
+        i += 1;
+    }
+    if best.hit { ray_copy(best, out); out.body_id = best.body_id; }
+    return out.hit;
+}
+
+// ---------------------------------------------------------------------------
+// world / events / step
+// ---------------------------------------------------------------------------
+
+pub class EventQueue {
+    count: int64; types: List<int64>; body_a: List<int64>; body_b: List<int64>;
+}
+pub class PhysicsWorld {
+    bodies: List<RigidBody2D>;
+    joints: List<Joint>;
+    manifolds: List<Manifold>;
+    prev_manifolds: List<Manifold>;
+    touching: List<Pair>;
+    prev_touching: List<Pair>;
+    events: EventQueue;
+    grid: Broadphase;
+    gravity: P2;
+    velocity_iterations: int64;
+    position_iterations: int64;
+    time_ticks: int64;
+    ccd_enabled: bool;
+    ok: bool;
+    error: string;
+    scratch_va: List<P2>; scratch_na: List<P2>;
+    scratch_vb: List<P2>; scratch_nb: List<P2>;
+}
+
+pub fn WorldNew(gravity_x: int64, gravity_y: int64, cell_size: int64) -> PhysicsWorld {
+    return new PhysicsWorld {
+        bodies: List.New(), joints: List.New(), manifolds: List.New(),
+        prev_manifolds: List.New(), touching: List.New(), prev_touching: List.New(),
+        events: new EventQueue { count: 0, types: List.New(), body_a: List.New(), body_b: List.New() },
+        grid: BroadphaseNew(cell_size), gravity: P2New(gravity_x, gravity_y),
+        velocity_iterations: 10, position_iterations: 8, time_ticks: 0,
+        ccd_enabled: true, ok: true, error: "",
+        scratch_va: List.New(), scratch_na: List.New(),
+        scratch_vb: List.New(), scratch_nb: List.New(),
+    };
+}
+
+pub fn WorldAddBody(w: PhysicsWorld, b: RigidBody2D) -> bool {
+    if !b.ok { w.ok = false; w.error = b.error; return false; }
+    var i: int64 = 0;
+    while i < w.bodies.Len() {
+        if w.bodies.Get(i as int32).id == b.id {
+            w.ok = false; w.error = "physics2d: duplicate body id"; return false;
+        }
+        i += 1;
+    }
+    w.bodies.Push(b);
+    return true;
+}
+
+pub fn WorldAddJoint(w: PhysicsWorld, j: Joint) -> bool {
+    if !j.ok { w.ok = false; w.error = j.error; return false; }
+    if WorldFindBody(w, j.a).id != j.a || WorldFindBody(w, j.b).id != j.b {
+        w.ok = false; w.error = "physics2d: joint references unknown body"; return false;
+    }
+    w.joints.Push(j);
+    return true;
+}
+
+pub fn WorldFindBody(w: PhysicsWorld, id: int64) -> RigidBody2D {
+    var i: int64 = 0;
+    while i < w.bodies.Len() {
+        let b = w.bodies.Get(i as int32);
+        if b.id == id { return b; }
+        i += 1;
+    }
+    let b = blank_body(-1);
+    b.ok = false; b.error = "physics2d: body not found"; b.awake = false;
+    return b;
+}
+
+pub fn EventPush(w: PhysicsWorld, event_type: int64, a: int64, b: int64) {
+    list_set_i64(w.events.types, w.events.count, event_type);
+    list_set_i64(w.events.body_a, w.events.count, a);
+    list_set_i64(w.events.body_b, w.events.count, b);
+    w.events.count += 1;
+}
+pub fn EventCount(w: PhysicsWorld) -> int64 { return w.events.count; }
+pub fn EventTypeAt(w: PhysicsWorld, i: int64) -> int64 { return w.events.types.Get(i as int32); }
+pub fn EventBodyAAt(w: PhysicsWorld, i: int64) -> int64 { return w.events.body_a.Get(i as int32); }
+pub fn EventBodyBAt(w: PhysicsWorld, i: int64) -> int64 { return w.events.body_b.Get(i as int32); }
+pub fn EventClear(w: PhysicsWorld) { w.events.count = 0; }
+
+fn pair_in_list(ps: List<Pair>, a: int64, b: int64) -> bool {
+    var i: int64 = 0;
+    while i < ps.Len() {
+        let p = ps.Get(i as int32);
+        if p.a == a && p.b == b { return true; }
+        i += 1;
+    }
+    return false;
+}
+fn find_old_manifold(w: PhysicsWorld, a: int64, b: int64) -> Manifold {
+    var i: int64 = 0;
+    while i < w.prev_manifolds.Len() {
+        let m = w.prev_manifolds.Get(i as int32);
+        if m.a == a && m.b == b { return m; }
+        i += 1;
+    }
+    let empty = manifold_new(-1, -1);
+    return empty;
+}
+fn copy_warm_impulses(m: Manifold, old: Manifold) {
+    var i: int64 = 0;
+    while i < m.count {
+        let c = m.points.Get(i as int32);
+        var best: int64 = -1;
+        var best_d: int64 = Q * Q / 16;
+        var j: int64 = 0;
+        while j < old.count {
+            let oc = old.points.Get(j as int32);
+            let d = P2LenSq(P2Sub(c.point, oc.point));
+            if d < best_d { best_d = d; best = j; }
+            j += 1;
+        }
+        if best >= 0 {
+            let oc = old.points.Get(best as int32);
+            c.normal_impulse = oc.normal_impulse;
+            c.tangent_impulse = oc.tangent_impulse;
+            c.tangent.x = oc.tangent.x; c.tangent.y = oc.tangent.y;
+        }
+        i += 1;
+    }
+}
+fn prepare_restitution(w: PhysicsWorld, m: Manifold) {
+    if m.sensor { return; }
+    let a = WorldFindBody(w, m.a);
+    let b = WorldFindBody(w, m.b);
+    if !a.ok || !b.ok { return; }
+    let e = QMax(a.restitution, b.restitution);
+    var i: int64 = 0;
+    while i < m.count {
+        let c = m.points.Get(i as int32);
+        let r1 = P2Rot(c.r_a, a.angle - c.angle_a);
+        let r2 = P2Rot(c.r_b, b.angle - c.angle_b);
+        let vx = (b.lin_vel.x - QMul(b.ang_vel, r2.y)) - (a.lin_vel.x - QMul(a.ang_vel, r1.y));
+        let vy = (b.lin_vel.y + QMul(b.ang_vel, r2.x)) - (a.lin_vel.y + QMul(a.ang_vel, r1.x));
+        let vn = P2Dot(P2New(vx, vy), c.normal);
+        c.velocity_bias = 0;
+        if vn < -Q { c.velocity_bias = QMul(e, -vn); }
+        i += 1;
+    }
+}
+fn warm_start(w: PhysicsWorld, m: Manifold) {
+    if m.sensor { return; }
+    let a = WorldFindBody(w, m.a);
+    let b = WorldFindBody(w, m.b);
+    if !a.ok || !b.ok { return; }
+    var i: int64 = 0;
+    while i < m.count {
+        let c = m.points.Get(i as int32);
+        let r1 = P2Rot(c.r_a, a.angle - c.angle_a);
+        let r2 = P2Rot(c.r_b, b.angle - c.angle_b);
+        let ix = QMul(c.normal.x, c.normal_impulse) + QMul(c.tangent.x, c.tangent_impulse);
+        let iy = QMul(c.normal.y, c.normal_impulse) + QMul(c.tangent.y, c.tangent_impulse);
+        a.lin_vel.x -= QMul(ix, a.inv_mass); a.lin_vel.y -= QMul(iy, a.inv_mass);
+        a.ang_vel -= QMul(P2Cross(r1, P2New(ix, iy)), a.inv_inertia);
+        b.lin_vel.x += QMul(ix, b.inv_mass); b.lin_vel.y += QMul(iy, b.inv_mass);
+        b.ang_vel += QMul(P2Cross(r2, P2New(ix, iy)), b.inv_inertia);
+        i += 1;
+    }
+}
+
+fn solve_velocity(w: PhysicsWorld, m: Manifold) {
+    let a = WorldFindBody(w, m.a);
+    let b = WorldFindBody(w, m.b);
+    if !a.ok || !b.ok { return; }
+    let inv_mass_sum = a.inv_mass + b.inv_mass;
+    if inv_mass_sum <= 0 { return; }
+    let friction = QSqrt(QMul(a.friction, b.friction));
+    var i: int64 = 0;
+    while i < m.count {
+        let c = m.points.Get(i as int32);
+        let r1 = P2Rot(c.r_a, a.angle - c.angle_a);
+        let r2 = P2Rot(c.r_b, b.angle - c.angle_b);
+        let vx = (b.lin_vel.x - QMul(b.ang_vel, r2.y)) - (a.lin_vel.x - QMul(a.ang_vel, r1.y));
+        let vy = (b.lin_vel.y + QMul(b.ang_vel, r2.x)) - (a.lin_vel.y + QMul(a.ang_vel, r1.x));
+        let vn = P2Dot(P2New(vx, vy), c.normal);
+        let cr1 = P2Cross(r1, c.normal);
+        let cr2 = P2Cross(r2, c.normal);
+        let kn = inv_mass_sum + QMul(a.inv_inertia, QMul(cr1, cr1))
+            + QMul(b.inv_inertia, QMul(cr2, cr2));
+        if kn <= 0 { i += 1; continue; }
+        var jn = QDiv(-(vn - c.velocity_bias), kn);
+        let old_jn = c.normal_impulse;
+        c.normal_impulse = QMax(0, old_jn + jn);
+        jn = c.normal_impulse - old_jn;
+        let ix = QMul(c.normal.x, jn);
+        let iy = QMul(c.normal.y, jn);
+        a.lin_vel.x -= QMul(ix, a.inv_mass); a.lin_vel.y -= QMul(iy, a.inv_mass);
+        a.ang_vel -= QMul(P2Cross(r1, P2New(ix, iy)), a.inv_inertia);
+        b.lin_vel.x += QMul(ix, b.inv_mass); b.lin_vel.y += QMul(iy, b.inv_mass);
+        b.ang_vel += QMul(P2Cross(r2, P2New(ix, iy)), b.inv_inertia);
+        // friction
+        let tx = (b.lin_vel.x - QMul(b.ang_vel, r2.y)) - (a.lin_vel.x - QMul(a.ang_vel, r1.y));
+        let ty = (b.lin_vel.y + QMul(b.ang_vel, r2.x)) - (a.lin_vel.y + QMul(a.ang_vel, r1.x));
+        let d = P2Dot(P2New(tx, ty), c.normal);
+        let tv = P2Sub(P2New(tx, ty), P2Scale(c.normal, d));
+        if P2LenSq(tv) > Q / 10000 {
+            let tangent = P2Norm(tv);
+            c.tangent.x = tangent.x; c.tangent.y = tangent.y;
+            let crt1 = P2Cross(r1, tangent);
+            let crt2 = P2Cross(r2, tangent);
+            let kt = inv_mass_sum + QMul(a.inv_inertia, QMul(crt1, crt1))
+                + QMul(b.inv_inertia, QMul(crt2, crt2));
+            if kt > 2 {
+                let vt = P2Dot(P2New(tx, ty), tangent);
+                var jt = QDiv(-vt, kt);
+                let old_jt = c.tangent_impulse;
+                let max_f = QMul(friction, c.normal_impulse);
+                c.tangent_impulse = QMax(-max_f, QMin(max_f, old_jt + jt));
+                jt = c.tangent_impulse - old_jt;
+                let fx = QMul(tangent.x, jt);
+                let fy = QMul(tangent.y, jt);
+                a.lin_vel.x -= QMul(fx, a.inv_mass); a.lin_vel.y -= QMul(fy, a.inv_mass);
+                a.ang_vel -= QMul(P2Cross(r1, P2New(fx, fy)), a.inv_inertia);
+                b.lin_vel.x += QMul(fx, b.inv_mass); b.lin_vel.y += QMul(fy, b.inv_mass);
+                b.ang_vel += QMul(P2Cross(r2, P2New(fx, fy)), b.inv_inertia);
+            }
+        }
+        if a.body_type == BodyDynamic && P2LenSq(a.lin_vel) + QMul(a.ang_vel, a.ang_vel) > Q / 100 {
+            a.awake = true; a.sleep_timer = 0;
+        }
+        if b.body_type == BodyDynamic && P2LenSq(b.lin_vel) + QMul(b.ang_vel, b.ang_vel) > Q / 100 {
+            b.awake = true; b.sleep_timer = 0;
+        }
+        i += 1;
+    }
+}
+
+fn solve_position(w: PhysicsWorld, m: Manifold) {
+    let a = WorldFindBody(w, m.a);
+    let b = WorldFindBody(w, m.b);
+    if !a.ok || !b.ok { return; }
+    let inv_mass_sum = a.inv_mass + b.inv_mass;
+    if inv_mass_sum <= 0 { return; }
+    var i: int64 = 0;
+    while i < m.count {
+        let c = m.points.Get(i as int32);
+        let pa = P2Add(a.pos, P2Rot(c.r_a, a.angle - c.angle_a));
+        let pb = P2Add(b.pos, P2Rot(c.r_b, b.angle - c.angle_b));
+        let sep = P2Dot(c.normal, P2Sub(pb, pa));
+        let pen = -sep - Q / 1000;
+        if pen > 0 {
+            let corr = QDiv(QMul(pen, Q * 3 / 4), inv_mass_sum);
+            let ix = QMul(c.normal.x, corr);
+            let iy = QMul(c.normal.y, corr);
+            a.pos.x -= QMul(ix, a.inv_mass); a.pos.y -= QMul(iy, a.inv_mass);
+            b.pos.x += QMul(ix, b.inv_mass); b.pos.y += QMul(iy, b.inv_mass);
+        }
+        i += 1;
+    }
+}
+
+fn ccd_fraction(w: PhysicsWorld, dt: int64) -> int64 {
+    if !w.ccd_enabled { return Q; }
+    var earliest = Q;
+    var i: int64 = 0;
+    while i < w.bodies.Len() {
+        let b = w.bodies.Get(i as int32);
+        if b.body_type != BodyDynamic || !b.ccd { i += 1; continue; }
+        let speed = P2Len(b.lin_vel);
+        if speed < 1024 { i += 1; continue; }
+        let reach = QMul(speed, dt);
+        if reach < 1024 { i += 1; continue; }
+        let dir = P2Scale(b.lin_vel, QDiv(Q, speed));
+        var j: int64 = 0;
+        while j < w.bodies.Len() {
+            if j == i { j += 1; continue; }
+            let other = w.bodies.Get(j as int32);
+            if other.id == b.id { j += 1; continue; }
+            var h = ray_hit_new();
+            if RaycastBody(other, b.pos.x, b.pos.y, dir.x, dir.y, reach, h) && h.fraction < earliest {
+                earliest = h.fraction;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return QMax(0, QMin(Q, earliest));
+}
+
+pub fn Step(w: PhysicsWorld, dt_ticks: int64) -> bool {
+    if dt_ticks <= 0 || dt_ticks > TickHz {
+        w.ok = false;
+        w.error = "physics2d: dt_ticks must be in [1, 60]";
+        return false;
+    }
+    w.ok = true;
+    w.error = "";
+    EventClear(w);
+    w.prev_manifolds.Clear();
+    var mi: int64 = 0;
+    while mi < w.manifolds.Len() {
+        w.prev_manifolds.Push(w.manifolds.Get(mi as int32));
+        mi += 1;
+    }
+    w.manifolds.Clear();
+    w.touching.Clear();
+    let dt = (dt_ticks * Q) / TickHz;
+    let step_dt = QMul(dt, ccd_fraction(w, dt));
+    var i: int64 = 0;
+    while i < w.bodies.Len() {
+        let b = w.bodies.Get(i as int32);
+        if b.body_type == BodyDynamic {
+            if b.awake {
+                b.lin_vel.x += QMul(QMul(b.force.x, b.inv_mass) + w.gravity.x, step_dt);
+                b.lin_vel.y += QMul(QMul(b.force.y, b.inv_mass) + w.gravity.y, step_dt);
+                b.ang_vel += QMul(QMul(b.torque, b.inv_inertia), step_dt);
+                let ld = QMax(0, Q - QMul(b.linear_damping, step_dt));
+                let ad = QMax(0, Q - QMul(b.angular_damping, step_dt));
+                b.lin_vel.x = QMul(b.lin_vel.x, ld);
+                b.lin_vel.y = QMul(b.lin_vel.y, ld);
+                b.ang_vel = QMul(b.ang_vel, ad);
+            }
+            b.force.x = 0; b.force.y = 0; b.torque = 0;
+        }
+        i += 1;
+    }
+    BroadphaseBuild(w.grid, w.bodies);
+    i = 0;
+    while i < w.grid.pairs.Len() {
+        let p = w.grid.pairs.Get(i as int32);
+        let a = WorldFindBody(w, p.a);
+        let b = WorldFindBody(w, p.b);
+        if !a.ok || !b.ok { i += 1; continue; }
+        if a.body_type == BodyStatic && b.body_type == BodyStatic { i += 1; continue; }
+        let m = Narrowphase(a, b, w);
+        if m.count <= 0 { i += 1; continue; }
+        let old = find_old_manifold(w, m.a, m.b);
+        if old.a == m.a && old.b == m.b { copy_warm_impulses(m, old); }
+        prepare_restitution(w, m);
+        warm_start(w, m);
+        w.manifolds.Push(m);
+        w.touching.Push(new Pair { a: m.a, b: m.b });
+        i += 1;
+    }
+    var it: int64 = 0;
+    while it < w.velocity_iterations {
+        i = 0;
+        while i < w.manifolds.Len() {
+            let m = w.manifolds.Get(i as int32);
+            if !m.sensor { solve_velocity(w, m); }
+            i += 1;
+        }
+        i = 0;
+        while i < w.joints.Len() {
+            solve_joint(w, w.joints.Get(i as int32), step_dt);
+            i += 1;
+        }
+        it += 1;
+    }
+    i = 0;
+    while i < w.bodies.Len() {
+        let b = w.bodies.Get(i as int32);
+        if b.body_type == BodyDynamic && b.awake {
+            b.pos.x += QMul(b.lin_vel.x, step_dt);
+            b.pos.y += QMul(b.lin_vel.y, step_dt);
+            b.angle = b.angle + QMul(b.ang_vel, step_dt);
+            b.angle = b.angle % TwoPiQ;
+        } else if b.body_type == BodyKinematic {
+            b.pos.x += QMul(b.lin_vel.x, step_dt);
+            b.pos.y += QMul(b.lin_vel.y, step_dt);
+            b.angle += QMul(b.ang_vel, step_dt);
+        }
+        ShapeAABB(b.shape, b.pos, b.angle, b.aabb);
+        i += 1;
+    }
+    it = 0;
+    while it < w.position_iterations {
+        i = 0;
+        while i < w.manifolds.Len() {
+            let m = w.manifolds.Get(i as int32);
+            if !m.sensor { solve_position(w, m); }
+            i += 1;
+        }
+        it += 1;
+    }
+    i = 0;
+    while i < w.bodies.Len() {
+        let b = w.bodies.Get(i as int32);
+        if b.body_type == BodyDynamic {
+            let motion = P2LenSq(b.lin_vel) + QMul(b.ang_vel, b.ang_vel);
+            if motion < Q / 100 {
+                b.sleep_timer += dt_ticks;
+                if b.sleep_timer > 30 {
+                    b.awake = false; b.lin_vel.x = 0; b.lin_vel.y = 0; b.ang_vel = 0;
+                }
+            } else { b.sleep_timer = 0; }
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < w.manifolds.Len() {
+        let m = w.manifolds.Get(i as int32);
+        if !pair_in_list(w.prev_touching, m.a, m.b) {
+            if m.sensor { EventPush(w, EventTriggerBegin, m.a, m.b); }
+            else { EventPush(w, EventBegin, m.a, m.b); }
+        }
+        i += 1;
+    }
+    w.prev_touching.Clear();
+    i = 0;
+    while i < w.touching.Len() {
+        let p = w.touching.Get(i as int32);
+        w.prev_touching.Push(new Pair { a: p.a, b: p.b });
+        i += 1;
+    }
+    i = 0;
+    while i < w.prev_manifolds.Len() {
+        let m = w.prev_manifolds.Get(i as int32);
+        if !pair_in_list(w.touching, m.a, m.b) {
+            if m.sensor { EventPush(w, EventTriggerEnd, m.a, m.b); }
+            else { EventPush(w, EventEnd, m.a, m.b); }
+        }
+        i += 1;
+    }
+    w.time_ticks += dt_ticks;
+    return true;
+}
+
+// Exact integer fingerprint of authoritative state (no quantisation needed).
+pub fn WorldHash(w: PhysicsWorld) -> int64 {
+    let modulus: int64 = 2147483647;
+    var h: int64 = 7;
+    var i: int64 = 0;
+    while i < w.bodies.Len() {
+        let b = w.bodies.Get(i as int32);
+        let raws: List<int64> = List.New();
+        raws.Push(b.pos.x); raws.Push(b.pos.y); raws.Push(b.angle);
+        raws.Push(b.lin_vel.x); raws.Push(b.lin_vel.y); raws.Push(b.ang_vel);
+        var k: int64 = 0;
+        while k < raws.Len() {
+            h = (h * 33 + raws.Get(k as int32)) % modulus;
+            if h < 0 { h += modulus; }
+            k += 1;
+        }
+        i += 1;
+    }
+    return h;
+}
+
+
+// ---------------------------------------------------------------------------
+// snapshot / interpolation / tick replay / editor preview
+// ---------------------------------------------------------------------------
+
+pub class BodySnapshot {
+    id: int64; body_type: int64; pos: P2; angle: int64;
+    lin_vel: P2; ang_vel: int64; awake: bool; sleep_timer: int64;
+}
+pub class WorldSnapshot {
+    tick: int64; bodies: List<BodySnapshot>; hash: int64;
+}
+
+pub fn WorldSnapshotTake(w: PhysicsWorld) -> WorldSnapshot {
+    let s = new WorldSnapshot { tick: w.time_ticks, bodies: List.New(), hash: WorldHash(w) };
+    var i: int64 = 0;
+    while i < w.bodies.Len() {
+        let b = w.bodies.Get(i as int32);
+        s.bodies.Push(new BodySnapshot {
+            id: b.id, body_type: b.body_type, pos: P2New(b.pos.x, b.pos.y), angle: b.angle,
+            lin_vel: P2New(b.lin_vel.x, b.lin_vel.y), ang_vel: b.ang_vel,
+            awake: b.awake, sleep_timer: b.sleep_timer,
+        });
+        i += 1;
+    }
+    return s;
+}
+
+pub fn WorldSnapshotRestore(w: PhysicsWorld, s: WorldSnapshot) -> bool {
+    var i: int64 = 0;
+    while i < s.bodies.Len() {
+        let sb = s.bodies.Get(i as int32);
+        let b = WorldFindBody(w, sb.id);
+        if !b.ok { return false; }
+        b.body_type = sb.body_type;
+        b.pos.x = sb.pos.x; b.pos.y = sb.pos.y; b.angle = sb.angle;
+        b.lin_vel.x = sb.lin_vel.x; b.lin_vel.y = sb.lin_vel.y; b.ang_vel = sb.ang_vel;
+        b.awake = sb.awake; b.sleep_timer = sb.sleep_timer;
+        ShapeAABB(b.shape, b.pos, b.angle, b.aabb);
+        i += 1;
+    }
+    w.time_ticks = s.tick;
+    w.manifolds.Clear();
+    w.prev_manifolds.Clear();
+    w.touching.Clear();
+    w.prev_touching.Clear();
+    EventClear(w);
+    return true;
+}
+
+pub fn WorldSnapshotInterpolate(a: WorldSnapshot, b: WorldSnapshot, alpha: int64, out: WorldSnapshot) {
+    let t = QMax(0, QMin(Q, alpha));
+    out.bodies.Clear();
+    out.tick = a.tick + QMul(b.tick - a.tick, t);
+    out.hash = -1;
+    var i: int64 = 0;
+    while i < a.bodies.Len() && i < b.bodies.Len() {
+        let x = a.bodies.Get(i as int32);
+        let y = b.bodies.Get(i as int32);
+        out.bodies.Push(new BodySnapshot {
+            id: x.id, body_type: x.body_type,
+            pos: P2New(x.pos.x + QMul(y.pos.x - x.pos.x, t), x.pos.y + QMul(y.pos.y - x.pos.y, t)),
+            angle: x.angle + QMul(y.angle - x.angle, t),
+            lin_vel: P2New(x.lin_vel.x + QMul(y.lin_vel.x - x.lin_vel.x, t),
+                           x.lin_vel.y + QMul(y.lin_vel.y - x.lin_vel.y, t)),
+            ang_vel: x.ang_vel + QMul(y.ang_vel - x.ang_vel, t),
+            awake: y.awake, sleep_timer: y.sleep_timer,
+        });
+        i += 1;
+    }
+}
+
+pub fn FrameHash(w: PhysicsWorld) -> int64 { return WorldHash(w); }
+pub fn SnapshotHash(s: WorldSnapshot) -> int64 { return s.hash; }
+
+fn q_to_px(v: int64, origin: int64, ppu: int64) -> int64 {
+    return QMul(v - origin, ppu);
+}
+fn draw_line(img: image.Image, x1: int64, y1: int64, x2: int64, y2: int64,
+             r: int64, g: int64, b: int64) -> int64 {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let steps = QMax(QAbs(dx), QAbs(dy));
+    var n: int64 = 0;
+    while n <= steps {
+        var x = x1;
+        var y = y1;
+        if steps > 0 {
+            x = x1 + dx * n / steps;
+            y = y1 + dy * n / steps;
+        }
+        image.plot(img, x, y, r, g, b);
+        n += 1;
+    }
+    return steps + 1;
+}
+
+// Editor preview: draw current authoritative state without launching the game.
+// Returns the number of pixels touched. World positions are Q; origin is Q;
+// pixels_per_unit is integer pixels per world unit.
+pub fn WorldDraw(w: PhysicsWorld, img: image.Image, origin_x: int64, origin_y: int64,
+                 pixels_per_unit: int64) -> int64 {
+    if pixels_per_unit <= 0 { return 0; }
+    var drawn: int64 = 0;
+    var i: int64 = 0;
+    while i < w.bodies.Len() {
+        let body = w.bodies.Get(i as int32);
+        var r: int64 = 210; var g: int64 = 210; var b: int64 = 210;
+        if body.body_type == BodyDynamic { r = 90; g = 160; b = 240; }
+        else if body.body_type == BodyKinematic { r = 240; g = 180; b = 80; }
+        if body.sensor { r = 90; g = 220; b = 120; }
+        let cx = q_to_px(body.pos.x, origin_x, pixels_per_unit);
+        let cy = q_to_px(body.pos.y, origin_y, pixels_per_unit);
+        if body.shape.kind == ShapeCircle {
+            let rad = QMul(body.shape.radius, pixels_per_unit);
+            let rad2 = QMul(rad, rad);
+            var yy = cy - rad - 1;
+            while yy <= cy + rad + 1 {
+                var xx = cx - rad - 1;
+                while xx <= cx + rad + 1 {
+                    let ddx = (xx - cx) * Q / pixels_per_unit;
+                    let ddy = (yy - cy) * Q / pixels_per_unit;
+                    if QMul(ddx, ddx) + QMul(ddy, ddy) <= rad2 {
+                        image.plot(img, xx, yy, r, g, b);
+                        drawn += 1;
+                    }
+                    xx += 1;
+                }
+                yy += 1;
+            }
+        } else if body.shape.kind == ShapeCapsule {
+            let seg = capsule_segment(body);
+            let ax = q_to_px(seg.p1.x, origin_x, pixels_per_unit);
+            let ay = q_to_px(seg.p1.y, origin_y, pixels_per_unit);
+            let bx = q_to_px(seg.p2.x, origin_x, pixels_per_unit);
+            let by = q_to_px(seg.p2.y, origin_y, pixels_per_unit);
+            drawn += draw_line(img, ax, ay, bx, by, r, g, b);
+        } else {
+            var verts: List<P2> = List.New();
+            var norms: List<P2> = List.New();
+            let n = ShapeWorld(body.shape, body.pos, body.angle, verts, norms);
+            var k: int64 = 0;
+            while k < n {
+                let p = verts.Get(k as int32);
+                let q = verts.Get(((k + 1) % n) as int32);
+                drawn += draw_line(img, q_to_px(p.x, origin_x, pixels_per_unit),
+                    q_to_px(p.y, origin_y, pixels_per_unit),
+                    q_to_px(q.x, origin_x, pixels_per_unit),
+                    q_to_px(q.y, origin_y, pixels_per_unit), r, g, b);
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    return drawn;
+}
+
+// Editor one-shot: step then draw into a caller-owned framebuffer.
+pub fn WorldPreviewStep(w: PhysicsWorld, dt_ticks: int64, img: image.Image,
+                        origin_x: int64, origin_y: int64, pixels_per_unit: int64) -> int64 {
+    Step(w, dt_ticks);
+    return WorldDraw(w, img, origin_x, origin_y, pixels_per_unit);
+}

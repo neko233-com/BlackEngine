@@ -1,0 +1,495 @@
+// spatial_index tests: tree vs SAP vs O(n^2) brute force, dynamic AABB
+// reinsert, explicit rejection, Reset/scratch reuse, double-run hash,
+// and 1000-object numeric evidence. Deterministic: no wall clock/random.
+
+import "../src/physics/spatial_index.wang" as spatial;
+
+@version("1")
+
+class TestSet {
+    bounds: spatial.Aabb;
+    boxes: List<spatial.Aabb>;
+    active: List<int64>;
+    limit: int64;
+    stride: int64;
+    dims: int64;
+}
+
+fn make_bounds(dims: int64, side: int64) -> spatial.Aabb {
+    if dims == 2 { return spatial.Aabb2Q(0, 0, side, side); }
+    return spatial.Aabb3Q(0, 0, 0, side, side, side);
+}
+
+fn set_new(n: int64, dims: int64, seed: int64) -> TestSet {
+    let boxes: List<spatial.Aabb> = List.New();
+    let active: List<int64> = List.New();
+    // Small suites are dense (guaranteed non-empty pair sets); the 1000-object
+    // scale suite is sparse so the interpreter gate stays fast.
+    var side: int64 = 100 * spatial.SpQOne();
+    var coord_mod: int64 = 70;
+    var size_base: int64 = 5;
+    var size_mod: int64 = 25;
+    if n > 64 {
+        side = 240 * spatial.SpQOne();
+        coord_mod = 200;
+        size_base = 3;
+        size_mod = 16;
+    }
+    var state = seed % 2147483647;
+    if state <= 0 { state = 12345; }
+    var i: int64 = 0;
+    while i < n {
+        state = (state * 48271) % 2147483647;
+        let x = (state % coord_mod) * spatial.SpQOne();
+        state = (state * 48271) % 2147483647;
+        let y = (state % coord_mod) * spatial.SpQOne();
+        state = (state * 48271) % 2147483647;
+        let w = (size_base + (state % size_mod)) * spatial.SpQOne();
+        state = (state * 48271) % 2147483647;
+        let h = (size_base + (state % size_mod)) * spatial.SpQOne();
+        if dims == 2 {
+            boxes.Push(spatial.Aabb2Q(x, y, x + w, y + h));
+        } else {
+            state = (state * 48271) % 2147483647;
+            let z = (state % coord_mod) * spatial.SpQOne();
+            state = (state * 48271) % 2147483647;
+            let d = (size_base + (state % size_mod)) * spatial.SpQOne();
+            boxes.Push(spatial.Aabb3Q(x, y, z, x + w, y + h, z + d));
+        }
+        active.Push(1);
+        i += 1;
+    }
+    return new TestSet {
+        bounds: make_bounds(dims, side), boxes: boxes, active: active,
+        limit: n, stride: n + 1, dims: dims,
+    };
+}
+fn load_tree(t: spatial.SpatialTree, set: TestSet) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while i < set.limit {
+        if set.active.Get(i as int32) == 1 {
+            if spatial.TreeInsert(t, i, set.boxes.Get(i as int32)) { n += 1; }
+        }
+        i += 1;
+    }
+    return n;
+}
+
+fn load_sap(s: spatial.SapIndex, set: TestSet) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while i < set.limit {
+        if set.active.Get(i as int32) == 1 {
+            if spatial.SapInsert(s, i, set.boxes.Get(i as int32)) { n += 1; }
+        }
+        i += 1;
+    }
+    return n;
+}
+
+fn pairs_equal(a: List<int64>, b: List<int64>) -> bool {
+    if a.Len() != b.Len() { return false; }
+    var i: int64 = 0;
+    while i < a.Len() {
+        if a.Get(i as int32) != b.Get(i as int32) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn pair_hash(pairs: List<int64>) -> int64 {
+    var h: int64 = 2166136261;
+    var i: int64 = 0;
+    while i < pairs.Len() {
+        h = (h * 31 + pairs.Get(i as int32) % 1000003) % 2147483647;
+        i += 1;
+    }
+    return h;
+}
+
+fn brute_query(set: TestSet, q: spatial.Aabb, out: List<int64>) {
+    let raw: List<int64> = List.New();
+    var i: int64 = 0;
+    while i < set.limit {
+        if set.active.Get(i as int32) == 1 {
+            var j: int64 = i + 1;
+            while j < set.limit {
+                if set.active.Get(j as int32) == 1 {
+                    let a = set.boxes.Get(i as int32);
+                    let b = set.boxes.Get(j as int32);
+                    if spatial.SpAabbOverlap(a, q, set.dims)
+                        && spatial.SpAabbOverlap(b, q, set.dims)
+                        && spatial.SpAabbOverlap(a, b, set.dims) {
+                        var lo = i;
+                        var hi = j;
+                        if i > j { lo = j; hi = i; }
+                        raw.Push(lo * set.stride + hi);
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    out.Clear();
+    var k: int64 = 0;
+    while k < raw.Len() { out.Push(raw.Get(k as int32)); k += 1; }
+}
+
+@test
+fn quadtree_pairs_and_query_match_brute_force() {
+    let Q = spatial.SpQOne();
+    let set = set_new(28, 2, 7);
+    let t = spatial.QuadTreeNew(set.bounds, set.limit, 3, 8, 256);
+    AssertEq(load_tree(t, set), 28);
+    let pairs: List<int64> = List.New();
+    spatial.TreeFindPairs(t, pairs);
+    let bf: List<int64> = List.New();
+    let cmp = spatial.BruteForcePairs(set.boxes, set.active, set.limit, 2, set.stride, bf);
+    AssertEq(pairs_equal(pairs, bf), true);
+    Assert(pairs.Len() > 0);
+    AssertEq(spatial.TreePairCount(t), pairs.Len());
+
+    let q = spatial.Aabb2Q(10 * Q, 10 * Q, 70 * Q, 70 * Q);
+    let qp: List<int64> = List.New();
+    spatial.TreeQuery(t, q, qp);
+    let qbf: List<int64> = List.New();
+    brute_query(set, q, qbf);
+    AssertEq(pairs_equal(qp, qbf), true);
+    Io.Println("quad2d: objects=28 pairs=" + ToString(pairs.Len())
+        + " query_pairs=" + ToString(qp.Len())
+        + " nodes=" + ToString(spatial.TreeNodeCount(t))
+        + " splits=" + ToString(spatial.TreeSplits(t))
+        + " tree_cmp=" + ToString(spatial.TreeComparisons(t))
+        + " brute_cmp=" + ToString(cmp));
+}
+
+@test
+fn octree_pairs_match_brute_force_3d() {
+    let set = set_new(26, 3, 13);
+    let t = spatial.OctreeNew(set.bounds, set.limit, 3, 6, 1024);
+    AssertEq(load_tree(t, set), 26);
+    AssertEq(spatial.TreeDims(t), 3);
+    let pairs: List<int64> = List.New();
+    spatial.TreeFindPairs(t, pairs);
+    let bf: List<int64> = List.New();
+    let cmp = spatial.BruteForcePairs(set.boxes, set.active, set.limit, 3, set.stride, bf);
+    AssertEq(pairs_equal(pairs, bf), true);
+    Assert(pairs.Len() > 0);
+    Io.Println("octree3d: objects=26 pairs=" + ToString(pairs.Len())
+        + " nodes=" + ToString(spatial.TreeNodeCount(t))
+        + " splits=" + ToString(spatial.TreeSplits(t))
+        + " tree_cmp=" + ToString(spatial.TreeComparisons(t))
+        + " brute_cmp=" + ToString(cmp));
+}
+
+@test
+fn sap_matches_brute_force_and_ties_break_by_id() {
+    let Q = spatial.SpQOne();
+    let set = set_new(30, 2, 21);
+    let s = spatial.SapNew(2, 0, set.bounds, set.limit);
+    AssertEq(load_sap(s, set), 30);
+    AssertEq(spatial.SapAxis(s), 0);
+    let pairs: List<int64> = List.New();
+    spatial.SapFindPairs(s, pairs);
+    let bf: List<int64> = List.New();
+    let cmp = spatial.BruteForcePairs(set.boxes, set.active, set.limit, 2, set.stride, bf);
+    AssertEq(pairs_equal(pairs, bf), true);
+
+    // Identical sweep-axis minima: stable order must be ascending id.
+    let tie = spatial.SapNew(2, 0, spatial.Aabb2Q(0, 0, 100 * Q, 100 * Q), 4);
+    spatial.SapInsert(tie, 3, spatial.Aabb2Q(10 * Q, 10 * Q, 20 * Q, 20 * Q));
+    spatial.SapInsert(tie, 1, spatial.Aabb2Q(10 * Q, 30 * Q, 20 * Q, 40 * Q));
+    spatial.SapInsert(tie, 2, spatial.Aabb2Q(10 * Q, 50 * Q, 20 * Q, 60 * Q));
+    spatial.SapInsert(tie, 0, spatial.Aabb2Q(10 * Q, 70 * Q, 20 * Q, 80 * Q));
+    AssertEq(tie.sorted.Len(), 4);
+    var i: int64 = 0;
+    while i < 4 {
+        AssertEq(tie.sorted.Get(i as int32), i);
+        i += 1;
+    }
+    Io.Println("sap2d: objects=30 pairs=" + ToString(pairs.Len())
+        + " sap_cmp=" + ToString(spatial.SapComparisons(s))
+        + " brute_cmp=" + ToString(cmp) + " tie_order=0,1,2,3");
+}
+
+@test
+fn quadtree_and_sap_pair_sets_are_identical() {
+    let set = set_new(44, 2, 99);
+    let t = spatial.QuadTreeNew(set.bounds, set.limit, 4, 8, 512);
+    load_tree(t, set);
+    let s = spatial.SapNew(2, 0, set.bounds, set.limit);
+    load_sap(s, set);
+    let tp: List<int64> = List.New();
+    let sp: List<int64> = List.New();
+    spatial.TreeFindPairs(t, tp);
+    spatial.SapFindPairs(s, sp);
+    AssertEq(pairs_equal(tp, sp), true);
+    Assert(tp.Len() > 0);
+    AssertEq(pair_hash(tp), pair_hash(sp));
+
+    // A fresh run with the same AABBs must be byte-identical (hash equal).
+    let t2 = spatial.QuadTreeNew(set.bounds, set.limit, 4, 8, 512);
+    load_tree(t2, set);
+    let s2 = spatial.SapNew(2, 0, set.bounds, set.limit);
+    load_sap(s2, set);
+    let tp2: List<int64> = List.New();
+    let sp2: List<int64> = List.New();
+    spatial.TreeFindPairs(t2, tp2);
+    spatial.SapFindPairs(s2, sp2);
+    AssertEq(pair_hash(tp), pair_hash(tp2));
+    AssertEq(pair_hash(sp), pair_hash(sp2));
+    Io.Println("cross: pairs=" + ToString(tp.Len())
+        + " tree_hash=" + ToString(pair_hash(tp))
+        + " sap_hash=" + ToString(pair_hash(sp))
+        + " double_run_equal=true");
+}
+
+fn churn(mode: int64, seed: int64) -> string {
+    let Q = spatial.SpQOne();
+    let set = set_new(24, 2, seed);
+    let bp = spatial.BroadphaseNew(mode, 2, set.bounds, set.limit, 3, 8, 512, 0);
+    var i: int64 = 0;
+    while i < set.limit {
+        spatial.BroadphaseInsert(bp, i, set.boxes.Get(i as int32));
+        i += 1;
+    }
+    // Dynamic AABB moves: remove + reinsert under the hood.
+    i = 0;
+    while i < 6 {
+        let b = set.boxes.Get(i as int32);
+        let moved = spatial.Aabb2Q(b.min_x + 7 * Q, b.min_y + 5 * Q, b.max_x + 7 * Q, b.max_y + 5 * Q);
+        spatial.BroadphaseUpdate(bp, i, moved);
+        i += 1;
+    }
+    i = 0;
+    while i < 4 {
+        spatial.BroadphaseRemove(bp, i);
+        i += 1;
+    }
+    let pairs: List<int64> = List.New();
+    spatial.BroadphaseFindPairs(bp, pairs);
+    return "hash=" + ToString(pair_hash(pairs))
+        + " " + spatial.BroadphaseStatsString(bp)
+        + " last=" + spatial.BroadphaseLastError(bp);
+}
+
+@test
+fn dynamic_aabb_update_reinsert_is_deterministic() {
+    let Q = spatial.SpQOne();
+    let a = churn(spatial.SpModeTree2DCode(), 31);
+    let b = churn(spatial.SpModeTree2DCode(), 31);
+    AssertEq(a, b);
+    let c = churn(spatial.SpModeSapCode(), 31);
+    let d = churn(spatial.SpModeSapCode(), 31);
+    AssertEq(c, d);
+    let s = spatial.SapNew(2, 0, spatial.Aabb2Q(0, 0, 100 * Q, 100 * Q), 2);
+    spatial.SapInsert(s, 0, spatial.Aabb2Q(1 * Q, 1 * Q, 10 * Q, 10 * Q));
+    spatial.SapUpdate(s, 0, spatial.Aabb2Q(2 * Q, 2 * Q, 11 * Q, 11 * Q));
+    spatial.SapUpdate(s, 0, spatial.Aabb2Q(2 * Q, 2 * Q, 11 * Q, 11 * Q));
+    AssertEq(spatial.SapReinserts(s), 1); // identical box is a no-op
+    Io.Println("churn tree: " + a);
+    Io.Println("churn sap : " + c);
+}
+
+@test
+fn invalid_inputs_are_explicitly_rejected() {
+    let Q = spatial.SpQOne();
+    let bounds = spatial.Aabb2Q(0, 0, 100 * Q, 100 * Q);
+    let good = spatial.Aabb2Q(10 * Q, 10 * Q, 20 * Q, 20 * Q);
+
+    let t = spatial.QuadTreeNew(bounds, 4, 2, 4, 16);
+    AssertEq(spatial.TreeInsert(t, -1, good), false);
+    AssertEq(spatial.TreeLastCode(t), spatial.SpErrIdRangeCode());
+    AssertEq(spatial.TreeInsert(t, 9, good), false);
+    AssertEq(spatial.TreeInsert(t, 0, good), true);
+    AssertEq(spatial.TreeInsert(t, 0, good), false);
+    AssertEq(spatial.TreeLastCode(t), spatial.SpErrDuplicateIdCode());
+    Assert(spatial.TreeLastError(t).Contains("duplicate id"));
+    AssertEq(spatial.TreeInsert(t, 1, spatial.Aabb2Q(2 * Q, 2 * Q, 2 * Q, 2 * Q)), false);
+    AssertEq(spatial.TreeLastCode(t), spatial.SpErrEmptyAabbCode());
+    AssertEq(spatial.TreeInsert(t, 1, spatial.Aabb2Q(9 * Q, 9 * Q, 1 * Q, 1 * Q)), false);
+    AssertEq(spatial.TreeLastCode(t), spatial.SpErrEmptyAabbCode());
+    AssertEq(spatial.TreeInsert(t, 1, spatial.Aabb2Q(-1 * Q, 1 * Q, 2 * Q, 2 * Q)), false);
+    AssertEq(spatial.TreeLastCode(t), spatial.SpErrBoundsCode());
+    AssertEq(spatial.TreeRemove(t, 1), false);
+    AssertEq(spatial.TreeLastCode(t), spatial.SpErrNotFoundCode());
+
+    let s = spatial.SapNew(2, 0, bounds, 4);
+    AssertEq(spatial.SapInsert(s, -1, good), false);
+    AssertEq(spatial.SapLastCode(s), spatial.SpErrIdRangeCode());
+    AssertEq(spatial.SapInsert(s, 0, good), true);
+    AssertEq(spatial.SapInsert(s, 0, good), false);
+    AssertEq(spatial.SapLastCode(s), spatial.SpErrDuplicateIdCode());
+    AssertEq(spatial.SapInsert(s, 1, spatial.Aabb2Q(1 * Q, 1 * Q, 1 * Q, 1 * Q)), false);
+    AssertEq(spatial.SapLastCode(s), spatial.SpErrEmptyAabbCode());
+    AssertEq(spatial.SapInsert(s, 1, spatial.Aabb2Q(103 * Q, 1 * Q, 105 * Q, 2 * Q)), false);
+    AssertEq(spatial.SapLastCode(s), spatial.SpErrBoundsCode());
+    AssertEq(spatial.SapRemove(s, 3), false);
+    AssertEq(spatial.SapLastCode(s), spatial.SpErrNotFoundCode());
+
+    let bp = spatial.BroadphaseNew(spatial.SpModeBvhPlannedCode(), 2, bounds, 4, 2, 4, 16, 0);
+    AssertEq(spatial.BroadphaseInsert(bp, 0, good), false);
+    AssertEq(spatial.BroadphaseLastCode(bp), spatial.SpErrModeCode());
+    Assert(spatial.BroadphaseLastError(bp).Contains("BVH mode planned"));
+    Io.Println("reject: tree=" + spatial.TreeLastError(t)
+        + " sap=" + spatial.SapLastError(s)
+        + " facade=" + spatial.BroadphaseLastError(bp));
+}
+
+@test
+fn reset_reuses_scratch_and_is_deterministic() {
+    let set = set_new(64, 2, 177);
+    let bp = spatial.BroadphaseNew(spatial.SpModeSapCode(), 2, set.bounds, set.limit, 4, 8, 512, 0);
+    var i: int64 = 0;
+    while i < set.limit {
+        spatial.BroadphaseInsert(bp, i, set.boxes.Get(i as int32));
+        i += 1;
+    }
+    let p1: List<int64> = List.New();
+    spatial.BroadphaseFindPairs(bp, p1);
+    let h1 = pair_hash(p1);
+    let nodes_cap = bp.tree.nodes.Len();
+    spatial.BroadphaseReset(bp);
+    AssertEq(spatial.TreeCount(bp.tree), 0);
+    AssertEq(spatial.TreeNodeCount(bp.tree), 1);
+    AssertEq(spatial.SapCount(bp.sap), 0);
+    AssertEq(bp.sap.sorted.Len(), 0);
+    AssertEq(bp.tree.nodes.Len(), nodes_cap); // reused, not reallocated
+    i = 0;
+    while i < set.limit {
+        spatial.BroadphaseInsert(bp, i, set.boxes.Get(i as int32));
+        i += 1;
+    }
+    let p2: List<int64> = List.New();
+    spatial.BroadphaseFindPairs(bp, p2);
+    AssertEq(pair_hash(p2), h1);
+    AssertEq(pairs_equal(p1, p2), true);
+    Io.Println("reset: pairs=" + ToString(p2.Len())
+        + " nodes_before=" + ToString(nodes_cap)
+        + " nodes_after=" + ToString(spatial.TreeNodeCount(bp.tree))
+        + " hash=" + ToString(h1) + " reused=true");
+}
+
+@test
+fn scale_1000_objects_numbers_2d() {
+    let set = set_new(1000, 2, 2026);
+    let t = spatial.QuadTreeNew(set.bounds, set.limit, 8, 12, 8192);
+    load_tree(t, set);
+    let tp: List<int64> = List.New();
+    spatial.TreeFindPairs(t, tp);
+
+    let s = spatial.SapNew(2, 0, set.bounds, set.limit);
+    load_sap(s, set);
+    let sp: List<int64> = List.New();
+    spatial.SapFindPairs(s, sp);
+
+    let bf: List<int64> = List.New();
+    let bcmp = spatial.BruteForcePairs(set.boxes, set.active, set.limit, 2, set.stride, bf);
+    AssertEq(pairs_equal(tp, bf), true);
+    AssertEq(pairs_equal(sp, bf), true);
+    AssertEq(spatial.SapPairCount(s), bf.Len());
+    Io.Println("SCALE2D n=1000 pairs=" + ToString(bf.Len())
+        + " tree_cmp=" + ToString(spatial.TreeComparisons(t))
+        + " sap_cmp=" + ToString(spatial.SapComparisons(s))
+        + " brute_cmp=" + ToString(bcmp)
+        + " nodes=" + ToString(spatial.TreeNodeCount(t))
+        + " splits=" + ToString(spatial.TreeSplits(t))
+        + " hash=" + ToString(pair_hash(bf)));
+}
+
+@test
+fn scale_1000_objects_numbers_3d() {
+    let set = set_new(1000, 3, 2026);
+    let t = spatial.OctreeNew(set.bounds, set.limit, 8, 10, 16384);
+    load_tree(t, set);
+    let tp: List<int64> = List.New();
+    spatial.TreeFindPairs(t, tp);
+    let bf: List<int64> = List.New();
+    let bcmp = spatial.BruteForcePairs(set.boxes, set.active, set.limit, 3, set.stride, bf);
+    AssertEq(pairs_equal(tp, bf), true);
+    Io.Println("SCALE3D n=1000 pairs=" + ToString(bf.Len())
+        + " octree_cmp=" + ToString(spatial.TreeComparisons(t))
+        + " brute_cmp=" + ToString(bcmp)
+        + " nodes=" + ToString(spatial.TreeNodeCount(t))
+        + " splits=" + ToString(spatial.TreeSplits(t))
+        + " hash=" + ToString(pair_hash(bf)));
+}
+
+@test
+fn snapshot_restore_and_frame_hash_roundtrip() {
+    let Q = spatial.SpQOne();
+    let set = set_new(32, 2, 55);
+    let bp = spatial.BroadphaseNew(spatial.SpModeSapCode(), 2, set.bounds, set.limit, 4, 8, 512, 0);
+    var i: int64 = 0;
+    while i < set.limit {
+        spatial.BroadphaseInsert(bp, i, set.boxes.Get(i as int32));
+        i += 1;
+    }
+    let first: List<int64> = List.New();
+    spatial.BroadphaseFindPairs(bp, first);
+    let snap: List<int64> = List.New();
+    spatial.BroadphaseSerialize(bp, snap);
+    let fh = spatial.SpFrameHash(snap);
+
+    // Mutate authoritative state, then roll back from the snapshot.
+    spatial.BroadphaseRemove(bp, 0);
+    spatial.BroadphaseUpdate(bp, 1, spatial.Aabb2Q(4 * Q, 4 * Q, 9 * Q, 9 * Q));
+    spatial.BroadphaseInsert(bp, 0, spatial.Aabb2Q(50 * Q, 50 * Q, 60 * Q, 60 * Q));
+    AssertEq(spatial.BroadphaseRestore(bp, snap), true);
+    let snap2: List<int64> = List.New();
+    spatial.BroadphaseSerialize(bp, snap2);
+    AssertEq(pairs_equal(snap, snap2), true);
+    AssertEq(spatial.SpFrameHash(snap2), fh);
+    let again: List<int64> = List.New();
+    spatial.BroadphaseFindPairs(bp, again);
+    AssertEq(pairs_equal(first, again), true);
+
+    let bad: List<int64> = List.New();
+    bad.Push(1);
+    AssertEq(spatial.BroadphaseRestore(bp, bad), false);
+    AssertEq(spatial.BroadphaseLastCode(bp), spatial.SpErrSnapshotCode());
+    Io.Println("snapshot: words=" + ToString(snap.Len())
+        + " frame_hash=" + ToString(fh)
+        + " pairs=" + ToString(first.Len())
+        + " restore_equal=true bad_rejected=true");
+}
+
+fn replay_ticks(seed: int64) -> string {
+    let Q = spatial.SpQOne();
+    let bp = spatial.BroadphaseNew(spatial.SpModeSapCode(), 2,
+        spatial.Aabb2Q(0, 0, 100 * Q, 100 * Q), 12, 3, 8, 256, 0);
+    var i: int64 = 0;
+    while i < 12 {
+        let x = (10 + i * 6) * Q;
+        let y = (10 + i * 4) * Q;
+        spatial.BroadphaseInsert(bp, i, spatial.Aabb2Q(x, y, x + 8 * Q, y + 8 * Q));
+        i += 1;
+    }
+    var snap = "";
+    var tick: int64 = 0;
+    while tick < 8 {
+        let id = tick % 12;
+        let b = bp.sap.boxes.Get(id as int32);
+        let d = ((tick % 5) - 2) * Q;
+        spatial.BroadphaseUpdate(bp, id,
+            spatial.Aabb2Q(b.min_x + d, b.min_y, b.max_x + d, b.max_y));
+        let pairs: List<int64> = List.New();
+        spatial.BroadphaseFindPairs(bp, pairs);
+        let scratch: List<int64> = List.New();
+        let frame_hash = spatial.BroadphaseSnapshotHash(bp, scratch);
+        snap = snap + ToString(tick) + ":" + ToString(frame_hash)
+            + ":" + ToString(spatial.SpFrameHash(pairs)) + "|";
+        tick += 1;
+    }
+    return snap;
+}
+
+@test
+fn tick_replay_frame_hash_double_run_identical() {
+    let a = replay_ticks(7);
+    let b = replay_ticks(7);
+    AssertEq(a, b);
+    Io.Println("replay ticks: " + a + " double_run_equal=true");
+}
