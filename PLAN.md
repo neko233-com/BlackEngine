@@ -54,3 +54,10 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - **微信小游戏**：`BlackEngine-demo-MiniGame-WX`，appId `wx5af590192c62a31a`，纯 Wang 核心 + 确定性 WX 配置生成 + 控制面；真机 `[blocked]`。
 - **打包验证矩阵**：BE zip ✅（28,009,551 B / SHA256 3C51C008…）、两 demo wasm bundle + Node host ✅（exit 0、hash 与 native 一致）、两 demo APK + MuMu install/launch/Run 截图 ✅、WX `[blocked]`、MSI `[blocked]`（WiX -arch）、iOS `[blocked]`。
 - **AOT 兼容**：内置 key 无别名，但后端对 `Os.Args` 等 PascalCase key 补 lowering；`Math.Sin/Cos/Tan/Round/Sqrt` 仍显式 unsupported，pack 对此显式报告并降级 vm（不静默）。
+
+## 最终全量验收（2026-12-12）
+
+- BlackEngine 解释器：`wang test . -j 8` → **763 passed, 0 skipped, 0 failed, 763 total**（104 个测试文件）。
+- BlackEngine native AOT：`wang test . -j 8 --native` → **371 passed, 0 failed, 0 unsupported→57 unsupported, 104 file(s)**；0 failed。unsupported 为 AOT 尚未实现的 PascalCase builtin/类型（如 `Math.Sqrt`、`ptr`、`byte[]`），均显式报错非静默降级。
+- wang 编译器：解释器 `313 passed/1 skipped`，native `239 passed/0 failed/14 unsupported`。
+- native 编译提速：`--fast-compile` 的 `opt_level=none` + verifier off 实测 codegen 176→143 ms，总构建 ~16% 提速，输出逐字节一致。
