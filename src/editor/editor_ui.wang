@@ -1,0 +1,1003 @@
+// BlackEngine — EditorUI: declarative editor-window UI framework.
+//
+// Unity-style custom EditorWindow, built from declarative control calls. No
+// function pointers / closures in Wang, so every control carries a stable id
+// and hit tests against a cached layout rect. The context (EditorUI) is passed
+// explicitly: no global singleton, no top-level mutable state (native AOT
+// does not persist 'let' globals holding objects across calls).
+//
+// Frame loop:
+//   ui_input_pointer(ui, pointer);        // optional; uses last frame's rect cache
+//   ui_input_key(ui, key);                // optional; tab / enter / arrows / ASCII
+//   let s = begin_frame(ui, wins, frame, dt);
+//   ui_button(ui, wins, wid, id, "Play", window_slot(wins, wid, 80.0, 20.0));
+//   ... more controls ...
+//   let e = end_frame(ui, frame);         // one batch flush -> frame
+//
+// Hidden windows skip controls (not an error). Unknown window ids, duplicate
+// registrations, bad event kinds and non-ASCII text input are rejected
+// explicitly via ui.rejected / ui.last_error — never silently downgraded.
+//
+// layout.wang is read-only here: a window bound to a panel name copies its
+// rect from PanelLayout; begin_frame rebinds on resize. layout.wang is never
+// written by this module.
+
+import "../core/bmath.wang" as bmath;
+import "../core/image.wang" as image;
+import "../core/image_io.wang" as image_io;
+import "../ui/batch.wang" as batch;
+import "../ui/event.wang" as event;
+import "../ui/text.wang" as text;
+import "layout.wang" as layout;
+
+@version("1")
+
+// ---------------------------------------------------------------------------
+// state types
+// ---------------------------------------------------------------------------
+
+pub class EditorWindow {
+    id: int64;
+    title: string;
+    rect: bmath.Rect;
+    panel: string;       // "" = floating; else read-only layout.wang panel name
+    floating: bool;
+    visible: bool;
+    focused: bool;
+    z: int64;            // higher = nearer the viewer
+    cur_x: float64;      // declarative cursor, reset every frame
+    cur_y: float64;
+}
+
+pub class WindowSet {
+    windows: List<EditorWindow>;
+    next_z: int64;
+    rejected: int64;
+    last_error: string;
+}
+
+// Cross-frame scratch. All lists are cleared/reused; no large per-frame alloc.
+pub class EditorUI {
+    frame_w: int64;
+    frame_h: int64;
+    batch: batch.BatchBuilder;
+    layout: layout.PanelLayout;
+    rect_ids: List<int64>;        // stable control ids, declaration order
+    rects: List<bmath.Rect>;      // cached layout (used for hit test next frame)
+    declared: List<int64>;        // ids declared this frame
+    order: List<int64>;           // visible window indices, sorted by z (back->front)
+    ev_id: int64;
+    ev_kind: string;
+    pending_char: string;
+    pending_backspace: bool;
+    focused_id: int64;
+    active_id: int64;
+    pointer_x: int64;
+    pointer_y: int64;
+    frame_index: int64;
+    rebuilds: int64;
+    clicks: int64;
+    controls: int64;
+    events: int64;
+    rejected: int64;
+    last_error: string;
+    visible_windows: int64;
+    hash_enabled: bool;
+    last_draw_calls: int64;
+    last_hash: int64;
+    dt: float64;
+}
+
+pub class UiFrameStats {
+    frame_index: int64;
+    visible_windows: int64;
+    controls: int64;
+    events: int64;
+    clicks: int64;
+    rejected: int64;
+    rebuilds: int64;
+    draw_calls: int64;
+    focused_id: int64;
+    frame_hash: int64;
+}
+
+// Explicit state holders: control functions write results back here.
+pub class BoolState { value: bool; }
+pub class IntState { value: int64; }
+pub class FloatState { value: float64; }
+pub class TextState { text: string; }
+pub class SelectState { index: int64; }
+
+pub class DemoState {
+    ui: EditorUI;
+    wins: WindowSet;
+    frame: image.Image;
+    toggle: BoolState;
+    amount: FloatState;
+    count: IntState;
+    text: TextState;
+    selection: SelectState;
+    hash_a: int64;
+    hash_b: int64;
+    draw_calls: int64;
+    controls: int64;
+}
+
+pub class DemoStats {
+    hash_a: int64;
+    hash_b: int64;
+    deterministic: bool;
+    draw_calls: int64;
+    controls: int64;
+    windows: int64;
+    rejected: int64;
+}
+
+// ---------------------------------------------------------------------------
+// colors + small helpers (no top-level object globals)
+// ---------------------------------------------------------------------------
+
+fn col_window() -> int64 { return image.pack_rgb(38, 39, 48); }
+fn col_header() -> int64 { return image.pack_rgb(58, 60, 74); }
+fn col_text() -> int64 { return image.pack_rgb(220, 222, 230); }
+fn col_dim() -> int64 { return image.pack_rgb(150, 152, 162); }
+fn col_btn() -> int64 { return image.pack_rgb(70, 74, 90); }
+fn col_hover() -> int64 { return image.pack_rgb(92, 98, 118); }
+fn col_down() -> int64 { return image.pack_rgb(46, 100, 160); }
+fn col_track() -> int64 { return image.pack_rgb(22, 24, 30); }
+fn col_fill() -> int64 { return image.pack_rgb(60, 130, 90); }
+fn col_select() -> int64 { return image.pack_rgb(70, 110, 170); }
+fn col_border() -> int64 { return image.pack_rgb(110, 140, 190); }
+
+fn int_text(v: int64) -> string {
+    var x = v;
+    if x < 0 { x = 0; }
+    if x == 0 { return "0"; }
+    var parts: List<int64> = list.new();
+    while x > 0 {
+        parts.push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    var k = parts.len() - 1;
+    while k >= 0 {
+        let d = parts.get(k as int32);
+        out = out + "0123456789".substr(d as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
+
+fn zero_rect() -> bmath.Rect {
+    return new bmath.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+}
+
+// Left/center feed one glyph quad per ASCII char into the shared batch.
+fn feed_label(b: batch.BatchBuilder, x: float64, y: float64, w: float64, h: float64, color: int64, s: string, center: bool) {
+    if s.len() == 0 { return; }
+    let twi = text.text_width(1, s);
+    let tw = twi as float64;
+    var tx = x + 2.0;
+    if center { tx = x + (w - tw) / 2.0; }
+    let ty = y + (h - 7.0) / 2.0;
+    var k: int64 = 0;
+    while k < s.len() {
+        let ch = s.substr(k as int32, 1);
+        let gi = text.glyph_index_of(ch);
+        if gi >= 0 {
+            batch.batch_glyph_quad(b, tx, ty, 5.0, 7.0, color, gi);
+        }
+        tx += 6.0;
+        k += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// construction
+// ---------------------------------------------------------------------------
+
+pub fn ui_new(w: int64, h: int64) -> EditorUI {
+    return new EditorUI {
+        frame_w: w,
+        frame_h: h,
+        batch: batch.batch_new(),
+        layout: layout.layout_new(w, h),
+        rect_ids: list.new(),
+        rects: list.new(),
+        declared: list.new(),
+        order: list.new(),
+        ev_id: -1,
+        ev_kind: "none",
+        pending_char: "",
+        pending_backspace: false,
+        focused_id: -1,
+        active_id: -1,
+        pointer_x: 0,
+        pointer_y: 0,
+        frame_index: 0,
+        rebuilds: 0,
+        clicks: 0,
+        controls: 0,
+        events: 0,
+        rejected: 0,
+        last_error: "",
+        visible_windows: 0,
+        hash_enabled: false,
+        last_draw_calls: 0,
+        last_hash: -1,
+        dt: 0.0,
+    };
+}
+
+pub fn windows_new() -> WindowSet {
+    return new WindowSet { windows: list.new(), next_z: 1, rejected: 0, last_error: "" };
+}
+
+pub fn window_new(id: int64, title: string) -> EditorWindow {
+    return new EditorWindow {
+        id: id, title: title, rect: zero_rect(), panel: "",
+        floating: true, visible: false, focused: false, z: 0,
+        cur_x: 0.0, cur_y: 0.0,
+    };
+}
+
+// A window bound to a layout.wang panel name reads its rect from PanelLayout.
+pub fn window_new_panel(id: int64, title: string, panel: string) -> EditorWindow {
+    let w = window_new(id, title);
+    w.panel = panel;
+    w.floating = false;
+    return w;
+}
+
+fn panel_rect(ui: EditorUI, name: string) -> bmath.Rect {
+    let p = layout.layout_panel(ui.layout, name);
+    return new bmath.Rect { x: p.x, y: p.y, w: p.w, h: p.h };
+}
+
+pub fn windows_find(wins: WindowSet, id: int64) -> int64 {
+    var i: int64 = 0;
+    while i < wins.windows.len() {
+        if wins.windows.get(i as int32).id == id { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn windows_register(wins: WindowSet, win: EditorWindow) -> bool {
+    if win.id < 0 || win.title.len() == 0 {
+        wins.rejected += 1;
+        wins.last_error = "invalid window id or title";
+        return false;
+    }
+    if windows_find(wins, win.id) >= 0 {
+        wins.rejected += 1;
+        wins.last_error = "duplicate window id " + int_text(win.id);
+        return false;
+    }
+    win.z = wins.next_z;
+    wins.next_z += 1;
+    wins.windows.push(win);
+    return true;
+}
+
+fn window_op(wins: WindowSet, id: int64, op: string) -> bool {
+    let idx = windows_find(wins, id);
+    if idx < 0 {
+        wins.rejected += 1;
+        wins.last_error = op + ": unknown window " + int_text(id);
+        return false;
+    }
+    return true;
+}
+
+pub fn windows_show(wins: WindowSet, id: int64) -> bool {
+    if !window_op(wins, id, "show") { return false; }
+    wins.windows.get(windows_find(wins, id) as int32).visible = true;
+    return true;
+}
+
+pub fn windows_hide(wins: WindowSet, id: int64) -> bool {
+    if !window_op(wins, id, "hide") { return false; }
+    let w = wins.windows.get(windows_find(wins, id) as int32);
+    w.visible = false;
+    w.focused = false;
+    return true;
+}
+
+pub fn windows_focus(wins: WindowSet, id: int64) -> bool {
+    if !window_op(wins, id, "focus") { return false; }
+    var i: int64 = 0;
+    while i < wins.windows.len() {
+        wins.windows.get(i as int32).focused = false;
+        i += 1;
+    }
+    let w = wins.windows.get(windows_find(wins, id) as int32);
+    w.focused = true;
+    w.visible = true;
+    w.z = wins.next_z;
+    wins.next_z += 1;
+    return true;
+}
+
+pub fn windows_close(wins: WindowSet, id: int64) -> bool {
+    let idx = windows_find(wins, id);
+    if idx < 0 {
+        wins.rejected += 1;
+        wins.last_error = "close: unknown window " + int_text(id);
+        return false;
+    }
+    wins.windows.remove(idx as int32);
+    return true;
+}
+
+pub fn windows_count(wins: WindowSet) -> int64 { return wins.windows.len(); }
+
+pub fn windows_at(wins: WindowSet, i: int64) -> EditorWindow {
+    if i < 0 || i >= wins.windows.len() { return window_new(-1, ""); }
+    return wins.windows.get(i as int32);
+}
+
+// Bind / rebind a window rect to a read-only layout.wang panel.
+pub fn ui_bind_panel(ui: EditorUI, wins: WindowSet, id: int64, panel: string) -> bool {
+    let idx = windows_find(wins, id);
+    if idx < 0 {
+        ui.rejected += 1;
+        ui.last_error = "bind_panel: unknown window " + int_text(id);
+        return false;
+    }
+    let w = wins.windows.get(idx as int32);
+    w.panel = panel;
+    w.floating = false;
+    w.rect = panel_rect(ui, panel);
+    wins.windows.set(idx as int32, w);
+    return true;
+}
+
+pub fn ui_set_window_rect(ui: EditorUI, wins: WindowSet, id: int64, rect: bmath.Rect) -> bool {
+    let idx = windows_find(wins, id);
+    if idx < 0 {
+        ui.rejected += 1;
+        ui.last_error = "set_window_rect: unknown window " + int_text(id);
+        return false;
+    }
+    let w = wins.windows.get(idx as int32);
+    w.panel = "";
+    w.floating = true;
+    w.rect = rect;
+    wins.windows.set(idx as int32, w);
+    return true;
+}
+
+fn ui_rebind_panels(ui: EditorUI, wins: WindowSet) {
+    var i: int64 = 0;
+    while i < wins.windows.len() {
+        let w = wins.windows.get(i as int32);
+        if w.panel.len() > 0 {
+            w.rect = panel_rect(ui, w.panel);
+            wins.windows.set(i as int32, w);
+        }
+        i += 1;
+    }
+}
+
+// Declarative cursor: vertical stack inside the window; wraps to a new column.
+pub fn window_slot(wins: WindowSet, wid: int64, w: float64, h: float64) -> bmath.Rect {
+    let idx = windows_find(wins, wid);
+    if idx < 0 { return zero_rect(); }
+    let win = wins.windows.get(idx as int32);
+    var r = new bmath.Rect { x: win.cur_x, y: win.cur_y, w: w, h: h };
+    if r.y + h > win.rect.y + win.rect.h {
+        win.cur_x = win.cur_x + w + 8.0;
+        win.cur_y = win.rect.y + 26.0;
+        r = new bmath.Rect { x: win.cur_x, y: win.cur_y, w: w, h: h };
+    }
+    win.cur_y = win.cur_y + h + 4.0;
+    wins.windows.set(idx as int32, win);
+    return r;
+}
+
+// Horizontal variant: buttons side by side on one row.
+pub fn window_slot_row(wins: WindowSet, wid: int64, w: float64, h: float64) -> bmath.Rect {
+    let idx = windows_find(wins, wid);
+    if idx < 0 { return zero_rect(); }
+    let win = wins.windows.get(idx as int32);
+    let r = new bmath.Rect { x: win.cur_x, y: win.cur_y, w: w, h: h };
+    win.cur_x = win.cur_x + w + 6.0;
+    wins.windows.set(idx as int32, win);
+    return r;
+}
+
+pub fn ui_id(wid: int64, local: int64) -> int64 { return wid * 1000 + local; }
+
+// ---------------------------------------------------------------------------
+// input (explicit, read-only event.wang module)
+// ---------------------------------------------------------------------------
+
+fn valid_ev_kind(k: string) -> bool {
+    if k == "hover" || k == "press" || k == "release" || k == "click" { return true; }
+    if k == "drag" || k == "none" { return true; }
+    return false;
+}
+
+fn apply_ev(ui: EditorUI, ev: event.UiEvent) {
+    if !valid_ev_kind(ev.kind) {
+        ui.rejected += 1;
+        ui.last_error = "unsupported event kind: " + ev.kind;
+        ui.ev_id = -1;
+        ui.ev_kind = "none";
+        return;
+    }
+    ui.ev_id = ev.target_id;
+    ui.ev_kind = ev.kind;
+}
+
+// Pointer -> event.dispatch over last frame's cached rects (topmost wins).
+pub fn ui_input_pointer(ui: EditorUI, p: event.Pointer) {
+    ui.pointer_x = p.x;
+    ui.pointer_y = p.y;
+    apply_ev(ui, event.dispatch(p, ui.rect_ids, ui.rects));
+}
+
+// Accept an externally produced event.UiEvent verbatim.
+pub fn ui_input_event(ui: EditorUI, ev: event.UiEvent) { apply_ev(ui, ev); }
+
+fn focus_next(ui: EditorUI) {
+    let n = ui.rect_ids.len();
+    if n == 0 {
+        ui.rejected += 1;
+        ui.last_error = "tab: no controls declared";
+        return;
+    }
+    var i: int64 = 0;
+    while i < n {
+        if ui.rect_ids.get(i as int32) == ui.focused_id {
+            let ni = (i + 1) % n;
+            ui.focused_id = ui.rect_ids.get(ni as int32);
+            return;
+        }
+        i += 1;
+    }
+    ui.focused_id = ui.rect_ids.get(0 as int32);
+}
+
+// Supported keys: tab, enter, space, backspace, up/down/left/right,
+// arrow_* aliases, and single printable ASCII (32..126). Others rejected.
+pub fn ui_input_key(ui: EditorUI, key: string) {
+    ui.pending_char = "";
+    ui.pending_backspace = false;
+    if key == "tab" {
+        focus_next(ui);
+    } else if key == "enter" || key == "space" {
+        if ui.focused_id >= 0 {
+            ui.ev_id = ui.focused_id;
+            ui.ev_kind = "click";
+        }
+    } else if key == "up" || key == "arrow_up" {
+        ui.ev_id = ui.focused_id;
+        ui.ev_kind = "nudge_up";
+    } else if key == "down" || key == "arrow_down" {
+        ui.ev_id = ui.focused_id;
+        ui.ev_kind = "nudge_down";
+    } else if key == "left" || key == "arrow_left" {
+        ui.ev_id = ui.focused_id;
+        ui.ev_kind = "nudge_left";
+    } else if key == "right" || key == "arrow_right" {
+        ui.ev_id = ui.focused_id;
+        ui.ev_kind = "nudge_right";
+    } else if key == "backspace" {
+        ui.pending_backspace = true;
+    } else if key.len() == 1 {
+        let gi = text.glyph_index_of(key);
+        if gi >= 0 {
+            ui.pending_char = key;
+        } else {
+            ui.rejected += 1;
+            ui.last_error = "non-ascii key rejected: " + key;
+        }
+    } else {
+        ui.rejected += 1;
+        ui.last_error = "unsupported key: " + key;
+    }
+}
+
+pub fn ui_set_hash(ui: EditorUI, on: bool) { ui.hash_enabled = on; }
+pub fn ui_event_kind(ui: EditorUI, id: int64) -> string {
+    if ui.ev_id == id { return ui.ev_kind; }
+    return "none";
+}
+pub fn ui_focused(ui: EditorUI) -> int64 { return ui.focused_id; }
+
+// ---------------------------------------------------------------------------
+// frame lifecycle
+// ---------------------------------------------------------------------------
+
+fn feed_window_base(ui: EditorUI, wins: WindowSet, idx: int64) {
+    let w = wins.windows.get(idx as int32);
+    let r = w.rect;
+    batch.batch_quad(ui.batch, r.x, r.y, r.w, r.h, col_window(), -1);
+    batch.batch_quad(ui.batch, r.x, r.y, r.w, 20.0, col_header(), -1);
+    feed_label(ui.batch, r.x + 4.0, r.y + 6.0, 10.0, 7.0, col_text(), ">", false);
+    feed_label(ui.batch, r.x + 16.0, r.y + 6.0, r.w - 20.0, 7.0, col_text(), w.title, false);
+    if w.focused {
+        batch.batch_quad(ui.batch, r.x, r.y, r.w, 1.0, col_border(), -1);
+        batch.batch_quad(ui.batch, r.x, r.y + r.h - 1.0, r.w, 1.0, col_border(), -1);
+        batch.batch_quad(ui.batch, r.x, r.y, 1.0, r.h, col_border(), -1);
+        batch.batch_quad(ui.batch, r.x + r.w - 1.0, r.y, 1.0, r.h, col_border(), -1);
+    }
+}
+
+fn make_stats(ui: EditorUI) -> UiFrameStats {
+    return new UiFrameStats {
+        frame_index: ui.frame_index,
+        visible_windows: ui.visible_windows,
+        controls: ui.controls,
+        events: ui.events,
+        clicks: ui.clicks,
+        rejected: ui.rejected,
+        rebuilds: ui.rebuilds,
+        draw_calls: ui.last_draw_calls,
+        focused_id: ui.focused_id,
+        frame_hash: ui.last_hash,
+    };
+}
+
+pub fn begin_frame(ui: EditorUI, wins: WindowSet, frame: image.Image, dt: float64) -> UiFrameStats {
+    ui.dt = dt;
+    ui.frame_index += 1;
+    ui.declared.clear();
+    ui.clicks = 0;
+    ui.controls = 0;
+    ui.events = 0;
+    if ui.ev_kind != "none" && ui.ev_kind != "hover" { ui.events += 1; }
+    batch.batch_begin(ui.batch);
+
+    // Resize: rebuild layout + clear the hit-test cache. This is the only
+    // allocation-heavy path and happens on resize, never per steady frame.
+    if frame.w != ui.frame_w || frame.h != ui.frame_h {
+        ui.frame_w = frame.w;
+        ui.frame_h = frame.h;
+        ui.layout = layout.layout_new(frame.w, frame.h);
+        ui.rect_ids.clear();
+        ui.rects.clear();
+        ui.focused_id = -1;
+        ui.ev_id = -1;
+        ui.ev_kind = "none";
+        ui.rebuilds += 1;
+        ui_rebind_panels(ui, wins);
+    }
+
+    // Deterministic z order: selection sort by z ascending (back -> front).
+    ui.order.clear();
+    var pass: int64 = 0;
+    let total = wins.windows.len();
+    while pass < total {
+        var best: int64 = -1;
+        var i: int64 = 0;
+        while i < total {
+            var placed = false;
+            var j: int64 = 0;
+            while j < ui.order.len() {
+                if ui.order.get(j as int32) == i { placed = true; }
+                j += 1;
+            }
+            if !placed && wins.windows.get(i as int32).visible {
+                if best < 0 || wins.windows.get(i as int32).z < wins.windows.get(best as int32).z {
+                    best = i;
+                }
+            }
+            i += 1;
+        }
+        if best < 0 {
+            pass = total;
+        } else {
+            ui.order.push(best);
+            pass += 1;
+        }
+    }
+    ui.visible_windows = ui.order.len();
+
+    var k: int64 = 0;
+    while k < ui.order.len() {
+        let wi = ui.order.get(k as int32);
+        let w = wins.windows.get(wi as int32);
+        w.cur_x = w.rect.x + 6.0;
+        w.cur_y = w.rect.y + 26.0;
+        wins.windows.set(wi as int32, w);
+        feed_window_base(ui, wins, wi);
+        k += 1;
+    }
+
+    return make_stats(ui);
+}
+
+pub fn end_frame(ui: EditorUI, frame: image.Image) -> UiFrameStats {
+    ui.last_draw_calls = batch.batch_flush(ui.batch, frame);
+    if ui.hash_enabled {
+        ui.last_hash = image.frame_hash(frame);
+    }
+    return make_stats(ui);
+}
+
+// Cache a control rect for this frame; on later frames the same id overwrites
+// the slot, so hit-testing stays stable and allocation-free.
+fn ui_rect_set(ui: EditorUI, id: int64, rect: bmath.Rect) {
+    var i: int64 = 0;
+    var found = false;
+    while i < ui.rect_ids.len() {
+        if ui.rect_ids.get(i as int32) == id {
+            ui.rects.set(i as int32, rect);
+            found = true;
+            i = ui.rect_ids.len();
+        } else {
+            i += 1;
+        }
+    }
+    if !found {
+        ui.rect_ids.push(id);
+        ui.rects.push(rect);
+    }
+    var j: int64 = 0;
+    var declared = false;
+    while j < ui.declared.len() {
+        if ui.declared.get(j as int32) == id { declared = true; }
+        j += 1;
+    }
+    if !declared {
+        ui.declared.push(id);
+        ui.controls += 1;
+    }
+}
+
+fn ui_check_window(ui: EditorUI, wins: WindowSet, wid: int64) -> bool {
+    let idx = windows_find(wins, wid);
+    if idx < 0 {
+        ui.rejected += 1;
+        ui.last_error = "control: unknown window " + int_text(wid);
+        return false;
+    }
+    return wins.windows.get(idx as int32).visible;
+}
+
+// ---------------------------------------------------------------------------
+// controls
+// ---------------------------------------------------------------------------
+
+pub fn ui_label(ui: EditorUI, wins: WindowSet, wid: int64, id: int64, label: string, rect: bmath.Rect) {
+    if !ui_check_window(ui, wins, wid) { return; }
+    ui_rect_set(ui, id, rect);
+    feed_label(ui.batch, rect.x, rect.y, rect.w, rect.h, col_text(), label, false);
+}
+
+pub fn ui_separator(ui: EditorUI, wins: WindowSet, wid: int64, id: int64, rect: bmath.Rect) {
+    if !ui_check_window(ui, wins, wid) { return; }
+    ui_rect_set(ui, id, rect);
+    batch.batch_quad(ui.batch, rect.x, rect.y, rect.w, 1.0, col_header(), -1);
+}
+
+pub fn ui_button(ui: EditorUI, wins: WindowSet, wid: int64, id: int64, label: string, rect: bmath.Rect) -> bool {
+    if !ui_check_window(ui, wins, wid) { return false; }
+    ui_rect_set(ui, id, rect);
+    let k = ui_event_kind(ui, id);
+    var body = col_btn();
+    if k == "hover" { body = col_hover(); }
+    if k == "press" || k == "drag" { body = col_down(); }
+    batch.batch_quad(ui.batch, rect.x, rect.y, rect.w, rect.h, body, -1);
+    feed_label(ui.batch, rect.x, rect.y, rect.w, rect.h, col_text(), label, true);
+    if k == "click" || k == "release" {
+        ui.clicks += 1;
+        return true;
+    }
+    return false;
+}
+
+pub fn ui_toggle(ui: EditorUI, wins: WindowSet, wid: int64, id: int64, label: string, rect: bmath.Rect, st: BoolState) -> bool {
+    if !ui_check_window(ui, wins, wid) { return false; }
+    ui_rect_set(ui, id, rect);
+    let k = ui_event_kind(ui, id);
+    var changed = false;
+    if k == "click" || k == "release" || k == "nudge_up" || k == "nudge_right" {
+        st.value = !st.value;
+        changed = true;
+    } else if k == "nudge_down" || k == "nudge_left" {
+        st.value = false;
+        changed = true;
+    }
+    batch.batch_quad(ui.batch, rect.x, rect.y, 14.0, 14.0, col_track(), -1);
+    if st.value {
+        batch.batch_quad(ui.batch, rect.x + 2.0, rect.y + 2.0, 10.0, 10.0, col_fill(), -1);
+    }
+    feed_label(ui.batch, rect.x + 18.0, rect.y, rect.w - 18.0, 14.0, col_text(), label, false);
+    return changed;
+}
+
+pub fn ui_foldout(ui: EditorUI, wins: WindowSet, wid: int64, id: int64, label: string, rect: bmath.Rect, st: BoolState) -> bool {
+    if !ui_check_window(ui, wins, wid) { return false; }
+    ui_rect_set(ui, id, rect);
+    let k = ui_event_kind(ui, id);
+    var changed = false;
+    if k == "click" || k == "release" || k == "nudge_up" || k == "nudge_down" {
+        st.value = !st.value;
+        changed = true;
+    }
+    var arrow = ">";
+    if st.value { arrow = "v"; }
+    feed_label(ui.batch, rect.x, rect.y, 12.0, 14.0, col_dim(), arrow, true);
+    feed_label(ui.batch, rect.x + 14.0, rect.y, rect.w - 14.0, 14.0, col_text(), label, false);
+    return changed;
+}
+
+pub fn ui_int_slider(ui: EditorUI, wins: WindowSet, wid: int64, id: int64, lo: int64, hi: int64, rect: bmath.Rect, st: IntState) -> bool {
+    if !ui_check_window(ui, wins, wid) { return false; }
+    ui_rect_set(ui, id, rect);
+    var low = lo;
+    var high = hi;
+    if low > high {
+        let t = low;
+        low = high;
+        high = t;
+        ui.rejected += 1;
+        ui.last_error = "int slider range lo>hi swapped";
+    }
+    var v = st.value;
+    if v < low { v = low; }
+    if v > high { v = high; }
+    let k = ui_event_kind(ui, id);
+    var changed = false;
+    if k == "press" || k == "drag" {
+        let span = high - low;
+        let pxf = ui.pointer_x as float64;
+        var t = (pxf - rect.x) / rect.w;
+        t = bmath.clampf(t, 0.0, 1.0);
+        let raw = (low as float64) + t * (span as float64) + 0.5;
+        let nv = raw as int64;
+        if nv != v { v = nv; changed = true; }
+    } else if k == "nudge_left" || k == "nudge_down" {
+        if v > low { v -= 1; changed = true; }
+    } else if k == "nudge_right" || k == "nudge_up" {
+        if v < high { v += 1; changed = true; }
+    }
+    st.value = v;
+    var t: float64 = 0.0;
+    if high > low {
+        let vf = (v - low) as float64;
+        let sf = (high - low) as float64;
+        t = bmath.clampf(vf / sf, 0.0, 1.0);
+    }
+    batch.batch_quad(ui.batch, rect.x, rect.y + 4.0, rect.w, 6.0, col_track(), -1);
+    batch.batch_quad(ui.batch, rect.x, rect.y + 4.0, rect.w * t, 6.0, col_fill(), -1);
+    batch.batch_quad(ui.batch, rect.x + rect.w * t - 1.0, rect.y + 2.0, 3.0, 10.0, col_border(), -1);
+    feed_label(ui.batch, rect.x + rect.w + 4.0, rect.y, 40.0, 14.0, col_dim(), int_text(v), false);
+    return changed;
+}
+
+pub fn ui_float_slider(ui: EditorUI, wins: WindowSet, wid: int64, id: int64, lo: float64, hi: float64, rect: bmath.Rect, st: FloatState) -> bool {
+    if !ui_check_window(ui, wins, wid) { return false; }
+    ui_rect_set(ui, id, rect);
+    var low = lo;
+    var high = hi;
+    if low > high {
+        let t = low;
+        low = high;
+        high = t;
+        ui.rejected += 1;
+        ui.last_error = "float slider range lo>hi swapped";
+    }
+    var v = st.value;
+    if v < low { v = low; }
+    if v > high { v = high; }
+    let k = ui_event_kind(ui, id);
+    var changed = false;
+    if k == "press" || k == "drag" {
+        let pxf = ui.pointer_x as float64;
+        var t = (pxf - rect.x) / rect.w;
+        t = bmath.clampf(t, 0.0, 1.0);
+        v = low + t * (high - low);
+        changed = true;
+    } else if k == "nudge_left" || k == "nudge_down" {
+        v = bmath.clampf(v - (high - low) / 20.0, low, high);
+        changed = true;
+    } else if k == "nudge_right" || k == "nudge_up" {
+        v = bmath.clampf(v + (high - low) / 20.0, low, high);
+        changed = true;
+    }
+    st.value = v;
+    var t: float64 = 0.0;
+    if high > low { t = bmath.clampf((v - low) / (high - low), 0.0, 1.0); }
+    batch.batch_quad(ui.batch, rect.x, rect.y + 4.0, rect.w, 6.0, col_track(), -1);
+    batch.batch_quad(ui.batch, rect.x, rect.y + 4.0, rect.w * t, 6.0, col_fill(), -1);
+    batch.batch_quad(ui.batch, rect.x + rect.w * t - 1.0, rect.y + 2.0, 3.0, 10.0, col_border(), -1);
+    let whole = v as int64;
+    let frac = ((v - (whole as float64)) * 100.0) as int64;
+    let shown = int_text(whole) + "." + int_text(frac);
+    feed_label(ui.batch, rect.x + rect.w + 4.0, rect.y, 44.0, 14.0, col_dim(), shown, false);
+    return changed;
+}
+
+// Simple ASCII subset: printable 32..126, capped to max_len, backspace.
+pub fn ui_text_field(ui: EditorUI, wins: WindowSet, wid: int64, id: int64, max_len: int64, rect: bmath.Rect, st: TextState) -> bool {
+    if !ui_check_window(ui, wins, wid) { return false; }
+    ui_rect_set(ui, id, rect);
+    let k = ui_event_kind(ui, id);
+    if k == "click" || k == "press" {
+        ui.focused_id = id;
+    }
+    let focused = ui.focused_id == id;
+    var s = st.text;
+    var changed = false;
+    if focused {
+        if ui.pending_backspace {
+            if s.len() > 0 {
+                let cut = s.len() - 1;
+                s = s.substr(0 as int32, cut as int32);
+                changed = true;
+            }
+            ui.pending_backspace = false;
+        }
+        if ui.pending_char.len() == 1 {
+            let ch = ui.pending_char;
+            let gi = text.glyph_index_of(ch);
+            if gi >= 0 {
+                if max_len > 0 && s.len() < max_len {
+                    s = s + ch;
+                    changed = true;
+                } else {
+                    ui.rejected += 1;
+                    ui.last_error = "text field at max_len";
+                }
+            } else {
+                ui.rejected += 1;
+                ui.last_error = "non-ascii char rejected";
+            }
+            ui.pending_char = "";
+        }
+    }
+    st.text = s;
+    batch.batch_quad(ui.batch, rect.x, rect.y, rect.w, rect.h, col_track(), -1);
+    feed_label(ui.batch, rect.x, rect.y, rect.w - 4.0, rect.h, col_text(), s, false);
+    if focused {
+        let cwx = (s.len() as float64) * 6.0;
+        batch.batch_quad(ui.batch, rect.x + 2.0 + cwx, rect.y + 2.0, 1.0, rect.h - 4.0, col_border(), -1);
+    }
+    return changed;
+}
+
+// Read-only item list; writes the selected index to st. Rows are 18 px.
+pub fn ui_list(ui: EditorUI, wins: WindowSet, wid: int64, id: int64, items: List<string>, rect: bmath.Rect, st: SelectState) -> bool {
+    if !ui_check_window(ui, wins, wid) { return false; }
+    ui_rect_set(ui, id, rect);
+    let k = ui_event_kind(ui, id);
+    var sel = st.index;
+    if sel < 0 { sel = 0; }
+    if sel >= items.len() { sel = items.len() - 1; }
+    if sel < 0 { sel = 0; }
+    var changed = false;
+    if k == "press" || k == "click" || k == "drag" {
+        let py = ui.pointer_y as float64;
+        let rh = 18.0;
+        if py >= rect.y && py < rect.y + rect.h {
+            let off = py - rect.y;
+            let rowf = off / rh;
+            let row = rowf as int64;
+            if row >= 0 && row < items.len() && row != sel {
+                sel = row;
+                changed = true;
+            }
+        }
+    } else if k == "nudge_up" {
+        if sel > 0 { sel -= 1; changed = true; }
+    } else if k == "nudge_down" {
+        if sel < items.len() - 1 { sel += 1; changed = true; }
+    }
+    st.index = sel;
+    let rhf = rect.h as int64;
+    let maxrows = rhf / 18;
+    var i: int64 = 0;
+    while i < maxrows && i < items.len() {
+        let ry = rect.y + (i as float64) * 18.0;
+        var body = col_track();
+        if i == sel { body = col_select(); }
+        batch.batch_quad(ui.batch, rect.x, ry, rect.w, 17.0, body, -1);
+        feed_label(ui.batch, rect.x, ry, rect.w - 4.0, 14.0, col_text(), items.get(i as int32), false);
+        i += 1;
+    }
+    return changed;
+}
+
+pub fn ui_progress(ui: EditorUI, wins: WindowSet, wid: int64, id: int64, value: float64, rect: bmath.Rect) {
+    if !ui_check_window(ui, wins, wid) { return; }
+    ui_rect_set(ui, id, rect);
+    let v = bmath.clampf(value, 0.0, 1.0);
+    batch.batch_quad(ui.batch, rect.x, rect.y, rect.w, 14.0, col_track(), -1);
+    batch.batch_quad(ui.batch, rect.x, rect.y, rect.w * v, 14.0, col_fill(), -1);
+    let pct = (v * 100.0) as int64;
+    feed_label(ui.batch, rect.x, rect.y, rect.w, 14.0, col_text(), int_text(pct) + "%", true);
+}
+
+// ---------------------------------------------------------------------------
+// demo: "10 lines declare a custom EditorWindow"
+// ---------------------------------------------------------------------------
+
+pub fn easiest_demo() -> DemoState {
+    return easiest_demo_sized(320, 180);
+}
+
+// Same declaration at an arbitrary frame size; tests use a tiny frame so the
+// interpreter does not spend minutes inside image.frame_hash.
+pub fn easiest_demo_sized(sw: int64, sh: int64) -> DemoState {
+    // --- the 10 lines ----------------------------------------------------
+    let ui = ui_new(sw, sh);
+    var wins = windows_new();
+    let frame = image.image_new(sw, sh);
+    let w = window_new_panel(1, "My EditorWindow", "Inspector");
+    windows_register(wins, w);
+    windows_show(wins, 1);
+    windows_focus(wins, 1);
+    ui_bind_panel(ui, wins, 1, "Inspector");
+    let fw = sw as float64;
+    let fh = sh as float64;
+    ui_set_window_rect(ui, wins, 1, new bmath.Rect { x: fw / 16.0, y: fh / 4.5, w: fw * 0.5625, h: fh * 0.6667 });
+    ui_set_hash(ui, true);
+    // --------------------------------------------------------------------
+    return new DemoState {
+        ui: ui, wins: wins, frame: frame,
+        toggle: new BoolState { value: false },
+        amount: new FloatState { value: 0.5 },
+        count: new IntState { value: 5 },
+        text: new TextState { text: "abc" },
+        selection: new SelectState { index: 0 },
+        hash_a: -1, hash_b: -1, draw_calls: 0, controls: 0,
+    };
+}
+
+// Declare controls for one demo frame (the declaration body is ~10 lines).
+pub fn demo_declare(ds: DemoState) {
+    let wid: int64 = 1;
+    ui_label(ds.ui, ds.wins, wid, ui_id(wid, 1), "Custom EditorWindow", window_slot(ds.wins, wid, 160.0, 16.0));
+    ui_button(ds.ui, ds.wins, wid, ui_id(wid, 2), "Play", window_slot(ds.wins, wid, 70.0, 18.0));
+    ui_toggle(ds.ui, ds.wins, wid, ui_id(wid, 3), "Grid", window_slot(ds.wins, wid, 120.0, 16.0), ds.toggle);
+    ui_int_slider(ds.ui, ds.wins, wid, ui_id(wid, 4), 0, 10, window_slot(ds.wins, wid, 100.0, 16.0), ds.count);
+    ui_float_slider(ds.ui, ds.wins, wid, ui_id(wid, 5), 0.0, 1.0, window_slot(ds.wins, wid, 100.0, 16.0), ds.amount);
+    ui_text_field(ds.ui, ds.wins, wid, ui_id(wid, 6), 12, window_slot(ds.wins, wid, 100.0, 16.0), ds.text);
+    var items: List<string> = list.new();
+    items.push("Cube"); items.push("Sphere"); items.push("Pyramid");
+    ui_list(ds.ui, ds.wins, wid, ui_id(wid, 7), items, window_slot(ds.wins, wid, 100.0, 40.0), ds.selection);
+    ui_progress(ds.ui, ds.wins, wid, ui_id(wid, 8), ds.amount.value, window_slot(ds.wins, wid, 100.0, 14.0));
+}
+
+// Runs the declaration twice from fresh state; proves the frame hash matches.
+pub fn run_demo(path: string) -> DemoStats {
+    return run_demo_sized(path, 320, 180);
+}
+
+// Determinism proof at a caller-chosen frame size.
+pub fn run_demo_sized(path: string, w: int64, h: int64) -> DemoStats {
+    let ds = easiest_demo_sized(w, h);
+    ui_input_pointer(ds.ui, event.pointer_new(0, 0, false, false, false));
+    begin_frame(ds.ui, ds.wins, ds.frame, 1.0 / 60.0);
+    demo_declare(ds);
+    let e = end_frame(ds.ui, ds.frame);
+    let h1 = image.frame_hash(ds.frame);
+    ds.hash_a = h1;
+    ds.draw_calls = e.draw_calls;
+    ds.controls = e.controls;
+    if path.len() > 0 {
+        image_io.save_png(ds.frame, path);
+    }
+
+    let ds2 = easiest_demo_sized(w, h);
+    ui_input_pointer(ds2.ui, event.pointer_new(0, 0, false, false, false));
+    begin_frame(ds2.ui, ds2.wins, ds2.frame, 1.0 / 60.0);
+    demo_declare(ds2);
+    end_frame(ds2.ui, ds2.frame);
+    let h2 = image.frame_hash(ds2.frame);
+    ds.hash_b = h2;
+    return new DemoStats {
+        hash_a: h1,
+        hash_b: h2,
+        deterministic: h1 == h2,
+        draw_calls: ds.draw_calls,
+        controls: ds.controls,
+        windows: windows_count(ds.wins),
+        rejected: ds.ui.rejected + ds2.ui.rejected,
+    };
+}

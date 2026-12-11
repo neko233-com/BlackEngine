@@ -1,0 +1,353 @@
+// URP pipeline: preset validation, explicit rejects, depth/shadow independence,
+// minimum software path vs reference, deterministic double runs, full GPU path
+// vs engine_frame baseline, camera-stack entry, PNG output. Vulkan guarded.
+
+import "../src/render/urp_pipeline.wang" as urp;
+import "../src/render/engine_frame.wang" as ef;
+import "../src/render/camera_stack.wang" as camera_stack;
+import "../src/graphics/vulkan.wang" as vk;
+import "../src/core/scene.wang" as scene;
+import "../src/core/bmath.wang" as bmath;
+import "../src/core/image.wang" as image;
+import fs;
+
+@version("1")
+
+fn cube_scene() -> scene.Scene {
+    let sc = scene.scene_new();
+    let red = scene.entity_new(1, "cube_red", scene.mesh_cube(), scene.mat_solid(image.pack_rgb(220, 48, 48)));
+    red.transform.position = bmath.v3(-0.8, 0.0, 0.0);
+    red.transform.scale = bmath.v3(0.6, 0.6, 0.6);
+    let blue = scene.entity_new(2, "cube_blue", scene.mesh_cube(), scene.mat_solid(image.pack_rgb(48, 48, 220)));
+    blue.transform.position = bmath.v3(0.8, 0.0, 0.0);
+    blue.transform.scale = bmath.v3(0.6, 0.6, 0.6);
+    scene.scene_add(sc, red);
+    scene.scene_add(sc, blue);
+    sc.light.dir = bmath.v3_norm(bmath.v3(-0.4, -1.0, -0.2));
+    sc.light.intensity = 1.0;
+    sc.light.casts_shadow = false;
+    sc.ambient = 0.25;
+    return sc;
+}
+
+fn same_pixels(a: image.Image, b: image.Image) -> bool {
+    if a.w != b.w || a.h != b.h {
+        return false;
+    }
+    var i: int64 = 0;
+    while i < a.w * a.h * 3 {
+        if a.rgb.get(i as int32) != b.rgb.get(i as int32) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+@test("presets validate; only default takes the engine_frame path")
+fn presets_validate() {
+    let m = urp.minimum_asset();
+    assert_eq(urp.urp_validate(m), "");
+    assert_eq(urp.urp_full_path(m), false);
+    assert_eq(m.width, 64);
+    assert_eq(m.height, 48);
+    assert_eq(m.tonemap, true);
+    assert_eq(m.post_volume, false);
+    let d = urp.default_asset();
+    assert_eq(urp.urp_validate(d), "");
+    assert_eq(urp.urp_full_path(d), true);
+    assert_eq(d.post_volume, true);
+    assert_eq(d.volume.tonemap, true);
+    assert_eq(d.stack.entries.len(), 1);
+    io.println("presets: min=" + to_string(m.width) + "x" + to_string(m.height)
+        + " tonemap=" + to_string(m.tonemap) + " full_path=" + to_string(urp.urp_full_path(d)));
+}
+
+@test("unsupported combinations and bad parameters are rejected explicitly")
+fn rejects() {
+    let a = urp.minimum_asset();
+    a.post_volume = true; // tonemap flag still true -> conflict
+    let e1 = urp.urp_validate(a);
+    assert_eq(e1, "urp_pipeline: post_volume owns tonemap/bloom/vignette; standalone flags must be false");
+    let f1 = urp.render_urp(a, cube_scene(), scene.camera_default(), urp.urp_scratch_new(a), "");
+    assert_eq(f1.ok, false);
+    assert_eq(f1.error, e1);
+
+    let b = urp.minimum_asset();
+    b.tonemap = false;
+    b.bloom = true;
+    let e2 = urp.urp_validate(b);
+    assert_eq(e2, "urp_pipeline: bloom/vignette require post_volume=true");
+    io.println("bloom_solo: " + e2);
+
+    let c = urp.minimum_asset();
+    c.width = 0;
+    let e3 = urp.urp_validate(c);
+    assert_eq(e3, "urp_pipeline: render size must be > 0");
+    io.println("bad_size: " + e3);
+
+    let d = urp.default_asset();
+    d.volume.brightness = 999;
+    let e4 = urp.urp_validate(d);
+    assert(e4 != "");
+    io.println("bad_volume: " + e4);
+
+    let g = urp.minimum_asset();
+    g.stack = camera_stack.stack_new("empty");
+    let e5 = urp.urp_validate(g);
+    assert_eq(e5, "camera_stack: camera stack supports 1..4 entries, got 0");
+    io.println("empty_stack: " + e5);
+
+    let h = urp.minimum_asset();
+    let wrong = urp.minimum_asset();
+    wrong.width = 32;
+    let f2 = urp.render_urp(h, cube_scene(), scene.camera_default(), urp.urp_scratch_new(wrong), "");
+    assert_eq(f2.ok, false);
+    assert_eq(f2.error, "urp_pipeline: scratch dimensions do not match asset render scale");
+    io.println("scratch_mismatch: " + f2.error);
+
+    io.println("volume_conflict: " + e1);
+}
+
+@test("depth and shadow are independent legal combinations")
+fn depth_shadow_independent() {
+    let depth_only = urp.default_asset();
+    depth_only.shadow = false;
+    assert_eq(urp.urp_validate(depth_only), "");
+    assert_eq(urp.urp_full_path(depth_only), false);
+    let shadow_only = urp.default_asset();
+    shadow_only.depth = false;
+    assert_eq(urp.urp_validate(shadow_only), "");
+    assert_eq(urp.urp_full_path(shadow_only), false);
+    let neither = urp.default_asset();
+    neither.depth = false;
+    neither.shadow = false;
+    assert_eq(urp.urp_validate(neither), "");
+    io.println("legal: depth_only/shadow_only/neither all validate; full="
+        + to_string(urp.urp_full_path(urp.default_asset())));
+
+    if !vk.linked() {
+        return;
+    }
+    let sc = cube_scene();
+    let cam = scene.camera_default();
+    let s1 = urp.urp_scratch_new(depth_only);
+    let f1 = urp.render_urp(depth_only, sc, cam, s1, "");
+    assert(f1.ok);
+    assert_eq(f1.path, "software");
+    assert_eq(f1.depth, true);
+    assert_eq(f1.shadow, false);
+    assert(f1.depth_diff_pixels >= 0);
+    assert_eq(f1.shadow_lit, 0);
+    let s2 = urp.urp_scratch_new(shadow_only);
+    let f2 = urp.render_urp(shadow_only, sc, cam, s2, "");
+    assert(f2.ok);
+    assert_eq(f2.path, "software");
+    assert_eq(f2.depth, false);
+    assert_eq(f2.shadow, true);
+    assert_eq(f2.depth_diff_pixels, 0);
+    assert(f2.shadow_lit > 0);
+    io.println("independent: depth_diff=" + to_string(f1.depth_diff_pixels)
+        + " shadow_lit=" + to_string(f2.shadow_lit)
+        + " shadow_dark=" + to_string(f2.shadow_occluded));
+}
+
+@test("minimum path scene+tonemap matches raw scene Reinhard exactly")
+fn minimum_matches_tonemap() {
+    let raw_asset = urp.minimum_asset();
+    raw_asset.tonemap = false;
+    let tm_asset = urp.minimum_asset();
+    let sc = cube_scene();
+    let cam = scene.camera_default();
+    let raw = urp.render_urp(raw_asset, sc, cam, urp.urp_scratch_new(raw_asset), "");
+    let tm = urp.render_urp(tm_asset, sc, cam, urp.urp_scratch_new(tm_asset), "");
+    assert(raw.ok);
+    assert(tm.ok);
+    assert(raw.scene_pixels > 0);
+    assert_eq(raw.scene_pixels, tm.scene_pixels);
+    assert(tm.post_nonblack > 0);
+    assert(tm.final_nonblack > 0);
+    assert(tm.final_hash != 0);
+    assert(tm.final_hash != raw.final_hash);
+    assert_eq(tm.stack_drawn, 1);
+    assert_eq(tm.stack_blit_pixels, 64 * 48);
+    assert_eq(tm.depth, false);
+    assert_eq(tm.shadow, false);
+    assert_eq(tm.ui, false);
+    var i: int64 = 0;
+    while i < 64 * 48 * 3 {
+        let v = raw.final_img.rgb.get(i as int32);
+        let t = tm.final_img.rgb.get(i as int32);
+        assert_eq(t, (v * 255) / (v + 255));
+        i += 1;
+    }
+    io.println("minimum: scene=" + to_string(tm.scene_pixels)
+        + " post_nb=" + to_string(tm.post_nonblack)
+        + " final_nb=" + to_string(tm.final_nonblack)
+        + " raw_hash=" + to_string(raw.final_hash)
+        + " tonemap_hash=" + to_string(tm.final_hash));
+}
+@test("minimum path double run is bit identical")
+fn minimum_deterministic() {
+    let a = urp.minimum_asset();
+    let b = urp.minimum_asset();
+    let sc = cube_scene();
+    let cam = scene.camera_default();
+    let f1 = urp.render_urp(a, sc, cam, urp.urp_scratch_new(a), "");
+    let f2 = urp.render_urp(b, sc, cam, urp.urp_scratch_new(b), "");
+    assert(f1.ok);
+    assert(f2.ok);
+    assert_eq(f1.final_hash, f2.final_hash);
+    assert_eq(f1.final_nonblack, f2.final_nonblack);
+    assert_eq(f1.scene_pixels, f2.scene_pixels);
+    assert_eq(f1.post_nonblack, f2.post_nonblack);
+    assert(same_pixels(f1.final_img, f2.final_img));
+    io.println("minimum determinism: hash1=" + to_string(f1.final_hash)
+        + " hash2=" + to_string(f2.final_hash)
+        + " nonblack=" + to_string(f1.final_nonblack));
+}
+
+@test("minimum path writes a PNG with valid signature")
+fn minimum_png() {
+    fs.mkdir_all("build/shots");
+    let path = "build/shots/urp-minimum.png";
+    let asset = urp.minimum_asset();
+    let f = urp.render_urp(asset, cube_scene(), scene.camera_default(), urp.urp_scratch_new(asset), path);
+    assert(f.ok);
+    assert(f.final_nonblack > 0);
+    assert_eq(fs.exists(path), true);
+    let bytes = fs.read_bytes(path);
+    assert(bytes.starts_with("89504e47"));
+    io.println("minimum png: path=" + path + " bytes=" + to_string(bytes.len())
+        + " nonblack=" + to_string(f.final_nonblack) + " hash=" + to_string(f.final_hash));
+}
+
+@test("camera stack entry viewport clips the composited frame")
+fn stack_entry_viewport() {
+    let asset = urp.minimum_asset();
+    let e = asset.stack.entries.get(0 as int32);
+    e.viewport = camera_stack.viewport_quad(0.0, 0.0, 0.5, 0.5);
+    let f = urp.render_urp(asset, cube_scene(), scene.camera_default(), urp.urp_scratch_new(asset), "");
+    assert(f.ok);
+    assert_eq(f.stack_drawn, 1);
+    assert_eq(f.stack_blit_pixels, 32 * 24);
+    assert_eq(image.get_pixel(f.final_img, 63, 0), 0); // outside viewport stays black
+    assert_eq(image.get_pixel(f.final_img, 63, 47), 0);
+    assert(f.final_nonblack > 0);
+    assert(f.final_nonblack <= 32 * 24);
+    io.println("stack entry: blit_px=" + to_string(f.stack_blit_pixels)
+        + " nonblack=" + to_string(f.final_nonblack)
+        + " outside=" + to_string(image.get_pixel(f.final_img, 63, 0))
+        + " hash=" + to_string(f.final_hash));
+}
+
+@test("scratch reused across two assets with different tonemap settings")
+fn scratch_reuse() {
+    let a = urp.minimum_asset();
+    let b = urp.minimum_asset();
+    b.tonemap = false;
+    let scratch = urp.urp_scratch_new(a);
+    let sc = cube_scene();
+    let cam = scene.camera_default();
+    let f1 = urp.render_urp(a, sc, cam, scratch, "");
+    let f2 = urp.render_urp(b, sc, cam, scratch, "");
+    assert(f1.ok);
+    assert(f2.ok);
+    assert(f1.final_hash != f2.final_hash);
+    assert(f1.final_nonblack > 0);
+    assert(f2.final_nonblack > 0);
+    io.println("scratch reuse: tonemap_hash=" + to_string(f1.final_hash)
+        + " raw_hash=" + to_string(f2.final_hash)
+        + " nb=" + to_string(f1.final_nonblack) + "/" + to_string(f2.final_nonblack));
+}
+
+@test("full feature path runs every pass and records statistics")
+fn full_feature_path() {
+    if !vk.linked() {
+        return;
+    }
+    let asset = urp.default_asset();
+    let scratch = urp.urp_scratch_new(asset);
+    let f = urp.render_urp(asset, cube_scene(), scene.camera_default(), scratch, "");
+    assert(f.ok);
+    assert_eq(f.error, "");
+    assert_eq(f.path, "full");
+    assert(f.scene_pixels > 0);
+    assert_eq(f.depth_diff_pixels, 0);
+    assert(f.shadow_lit > 0);
+    assert(f.shadow_occluded > 0);
+    assert_eq(f.shadow_max_diff, 0);
+    assert(f.bloom_bright_px > 0);
+    assert(f.ui_quads > 0);
+    assert_eq(f.ui_mismatch, 0);
+    assert_eq(f.stack_drawn, 1);
+    assert(f.final_nonblack > 0);
+    assert(f.final_hash != 0);
+    assert_eq(f.tonemap, true);
+    io.println(urp.urp_describe(f));
+}
+
+@test("full feature path double run is bit identical")
+fn full_deterministic() {
+    if !vk.linked() {
+        return;
+    }
+    let a = urp.default_asset();
+    let b = urp.default_asset();
+    let sc = cube_scene();
+    let cam = scene.camera_default();
+    let f1 = urp.render_urp(a, sc, cam, urp.urp_scratch_new(a), "");
+    let f2 = urp.render_urp(b, sc, cam, urp.urp_scratch_new(b), "");
+    assert(f1.ok);
+    assert(f2.ok);
+    assert_eq(f1.final_hash, f2.final_hash);
+    assert_eq(f1.final_nonblack, f2.final_nonblack);
+    assert_eq(f1.scene_pixels, f2.scene_pixels);
+    assert_eq(f1.bloom_bright_px, f2.bloom_bright_px);
+    assert(same_pixels(f1.final_img, f2.final_img));
+    io.println("full determinism: hash1=" + to_string(f1.final_hash)
+        + " hash2=" + to_string(f2.final_hash)
+        + " nonblack=" + to_string(f1.final_nonblack)
+        + " bright_px=" + to_string(f1.bloom_bright_px));
+}
+
+@test("full path equals engine_frame baseline when volume post is identity")
+fn full_matches_engine_frame() {
+    if !vk.linked() {
+        return;
+    }
+    let asset = urp.default_asset();
+    asset.volume.bloom_strength = 0;
+    asset.volume.vignette_strength = 0;
+    assert(urp.urp_full_path(asset));
+    let sc = cube_scene();
+    let cam = scene.camera_default();
+    let f = urp.render_urp(asset, sc, cam, urp.urp_scratch_new(asset), "");
+    let base = ef.engine_frame(sc, cam, 64, 48, "");
+    assert(f.ok);
+    assert(base.ok);
+    assert_eq(f.final_hash, base.final_hash);
+    assert_eq(f.final_nonblack, base.final_nonblack);
+    assert(same_pixels(f.final_img, base.final_img));
+    io.println("full baseline: urp_hash=" + to_string(f.final_hash)
+        + " ef_hash=" + to_string(base.final_hash)
+        + " nonblack=" + to_string(f.final_nonblack));
+}
+
+@test("full feature path writes a PNG with valid signature")
+fn full_png() {
+    if !vk.linked() {
+        return;
+    }
+    fs.mkdir_all("build/shots");
+    let path = "build/shots/urp-full.png";
+    let asset = urp.default_asset();
+    let f = urp.render_urp(asset, cube_scene(), scene.camera_default(), urp.urp_scratch_new(asset), path);
+    assert(f.ok);
+    assert(f.final_nonblack > 0);
+    assert_eq(fs.exists(path), true);
+    let bytes = fs.read_bytes(path);
+    assert(bytes.starts_with("89504e47"));
+    io.println("full png: path=" + path + " bytes=" + to_string(bytes.len())
+        + " nonblack=" + to_string(f.final_nonblack) + " hash=" + to_string(f.final_hash));
+}

@@ -1,0 +1,561 @@
+// BlackEngine — Unity-URP-style pipeline asset + single-frame render entry.
+//
+// Pure Wang, deterministic, zero mutable module globals. The asset is a plain
+// Wang class (no SRP asset serialisation — documented in docs/urp-pipeline.md).
+// A frame is either the verified all-pass engine_frame path ("full") or a
+// configurable software path ("software") that enables only the requested
+// slices. Every pass result is recorded in UrpFrame; no wall clock, no random
+// source, no silent fallback.
+//
+// Explicit rules (also in docs/urp-pipeline.md):
+//   * depth and shadow are INDEPENDENT. depth adds a faint 16% colour overlay
+//     from the D32 attachment; shadow records PCF statistics only (no colour
+//     mask). depth=true/shadow=false and depth=false/shadow=true are legal.
+//   * post_volume owns tonemap/bloom/vignette. When post_volume=true the
+//     standalone tonemap/bloom/vignette flags MUST be false (explicit error),
+//     and the effect comes from asset.volume (VolumeParams).
+//   * bloom/vignette are exposed only through the fixed-point post_volume
+//     pass; standalone post path supports tonemap only.
+//   * the engine_frame shortcut requires volume.tonemap=true because its GPU
+//     scene pass always tonemaps; to disable tonemap use the software path.
+//   * depth/shadow/ui readbacks need Vulkan; without the loader the frame
+//     carries ok=false and an explicit error (never a silently empty pass).
+
+import "../core/image.wang" as image;
+import "../core/image_io.wang" as image_io;
+import "../core/scene.wang" as scene;
+import "../graphics/gpu_depth.wang" as gpu_depth;
+import "../graphics/gpu_shadow.wang" as gpu_shadow;
+import "../graphics/gpu_ui.wang" as gpu_ui;
+import "../graphics/vulkan.wang" as vk;
+import "../render/camera_stack.wang" as camera_stack;
+import "../render/engine_frame.wang" as engine_frame;
+import "../core/bmath.wang" as bmath;
+import "../render/post.wang" as post;
+import "../render/post_volume.wang" as post_volume;
+
+@version("1")
+
+pub class UrpAsset {
+    depth: bool;
+    shadow: bool;
+    tonemap: bool;
+    bloom: bool;
+    vignette: bool;
+    ui: bool;
+    post_volume: bool;
+    width: int64;
+    height: int64;
+    stack: camera_stack.CameraStack;  // camera stack entry point; 1..4 entries
+    volume: post_volume.VolumeParams; // post-processing parameters
+}
+
+pub class UrpScratch {
+    scene_img: image.Image;
+    composed_img: image.Image;
+    post_img: image.Image;
+    final_img: image.Image;
+    volume_scratch: post_volume.VolumeScratch;
+    stack_scratch: camera_stack.StackScratch;
+    scene_pixels: int64;
+}
+
+pub class UrpFrame {
+    ok: bool;
+    error: string;
+    width: int64;
+    height: int64;
+    path: string;      // "full" | "software"
+    passes: string;    // enabled pass names, e.g. "scene+depth+shadow+post+ui+stack"
+    depth: bool;
+    shadow: bool;
+    tonemap: bool;
+    bloom: bool;
+    vignette: bool;
+    ui: bool;
+    post_volume: bool;
+    scene_pixels: int64;
+    depth_diff_pixels: int64;
+    shadow_lit: int64;
+    shadow_occluded: int64;
+    shadow_max_diff: int64;
+    bloom_bright_px: int64;
+    ui_quads: int64;
+    ui_mismatch: int64;
+    stack_drawn: int64;
+    stack_blit_pixels: int64;
+    post_nonblack: int64;
+    final_nonblack: int64;
+    final_hash: int64;
+    final_img: image.Image;
+}
+
+fn fail(msg: string, w: int64, h: int64) -> UrpFrame {
+    return new UrpFrame {
+        ok: false, error: msg, width: w, height: h,
+        path: "", passes: "",
+        depth: false, shadow: false, tonemap: false, bloom: false,
+        vignette: false, ui: false, post_volume: false,
+        scene_pixels: 0, depth_diff_pixels: 0,
+        shadow_lit: 0, shadow_occluded: 0, shadow_max_diff: 0,
+        bloom_bright_px: 0, ui_quads: 0, ui_mismatch: 0,
+        stack_drawn: 0, stack_blit_pixels: 0,
+        post_nonblack: 0, final_nonblack: 0, final_hash: 0,
+        final_img: image.image_new(1, 1),
+    };
+}
+
+fn new_stack() -> camera_stack.CameraStack {
+    let st = camera_stack.stack_new("urp-main");
+    // 1x1 placeholder source; render_urp rebinds every entry to the post
+    // result image each frame, so no per-frame CameraStack is allocated.
+    let e = camera_stack.entry_new(0, "main", 0, image.image_new(1, 1),
+        camera_stack.viewport_full(), "none", 0);
+    camera_stack.stack_add(st, e);
+    return st;
+}
+
+// Minimum preset: scene + Reinhard tonemap only. No depth/shadow/ui probes,
+// therefore no Vulkan requirement and no per-frame GPU resource churn.
+pub fn minimum_asset() -> UrpAsset {
+    return new UrpAsset {
+        depth: false, shadow: false, tonemap: true, bloom: false,
+        vignette: false, ui: false, post_volume: false,
+        width: 64, height: 48,
+        stack: new_stack(),
+        volume: post_volume.volume_default(),
+    };
+}
+
+// Full preset: depth + shadow + tonemap + bloom + vignette + ui + post_volume.
+// Tonemap/bloom/vignette are configured through `volume`, so the standalone
+// flags stay false (see explicit rule above).
+pub fn default_asset() -> UrpAsset {
+    let v = post_volume.volume_default();
+    v.tonemap = true;
+    v.bloom_threshold = 190;
+    v.bloom_strength = 96;
+    v.vignette_strength = 64;
+    v.vignette_radius = 180;
+    return new UrpAsset {
+        depth: true, shadow: true, tonemap: false, bloom: false,
+        vignette: false, ui: true, post_volume: true,
+        width: 64, height: 48,
+        stack: new_stack(),
+        volume: v,
+    };
+}
+
+// Explicit validation. Unsupported combinations are rejected here, never
+// silently downgraded inside a pass.
+pub fn urp_validate(asset: UrpAsset) -> string {
+    if asset.width <= 0 || asset.height <= 0 {
+        return "urp_pipeline: render size must be > 0";
+    }
+    if asset.post_volume && (asset.tonemap || asset.bloom || asset.vignette) {
+        return "urp_pipeline: post_volume owns tonemap/bloom/vignette; standalone flags must be false";
+    }
+    if !asset.post_volume && (asset.bloom || asset.vignette) {
+        return "urp_pipeline: bloom/vignette require post_volume=true";
+    }
+    let se = camera_stack.stack_validate(asset.stack);
+    if se != "" {
+        return se;
+    }
+    if asset.post_volume {
+        let ve = post_volume.volume_validate(asset.volume);
+        if ve != "" {
+            return ve;
+        }
+    }
+    return "";
+}
+
+// The verified all-pass shortcut is only valid when the GPU scene pass' build
+// tonemap matches the asset's tonemap intent (volume.tonemap == true).
+pub fn urp_full_path(asset: UrpAsset) -> bool {
+    return asset.depth && asset.shadow && asset.ui && asset.post_volume && asset.volume.tonemap;
+}
+
+pub fn urp_scratch_new(asset: UrpAsset) -> UrpScratch {
+    var w = asset.width;
+    var h = asset.height;
+    if w < 1 { w = 1; }
+    if h < 1 { h = 1; }
+    return new UrpScratch {
+        scene_img: image.image_new(w, h),
+        composed_img: image.image_new(w, h),
+        post_img: image.image_new(w, h),
+        final_img: image.image_new(w, h),
+        volume_scratch: post_volume.volume_scratch_new(w, h),
+        stack_scratch: camera_stack.stack_scratch_new(),
+        scene_pixels: 0,
+    };
+}
+
+pub fn urp_scratch_ready(scratch: UrpScratch, asset: UrpAsset) -> string {
+    if scratch.scene_img.w != asset.width || scratch.scene_img.h != asset.height
+        || scratch.composed_img.w != asset.width || scratch.composed_img.h != asset.height
+        || scratch.post_img.w != asset.width || scratch.post_img.h != asset.height
+        || scratch.final_img.w != asset.width || scratch.final_img.h != asset.height {
+        return "urp_pipeline: scratch dimensions do not match asset render scale";
+    }
+    return "";
+}
+
+fn cr(c: int64) -> int64 { return c / 65536; }
+fn cg(c: int64) -> int64 { return (c / 256) % 256; }
+fn cb(c: int64) -> int64 { return c % 256; }
+fn mix(a: int64, b: int64, alpha: int64) -> int64 {
+    return a + (b - a) * alpha / 256;
+}
+
+// Same fixed-point overlay rule as engine_frame.compose: only non-black source
+// pixels are drawn, so a clear colour never erases the scene.
+fn overlay(dst: image.Image, src: image.Image, alpha: int64) {
+    var y: int64 = 0;
+    while y < dst.h {
+        var x: int64 = 0;
+        while x < dst.w {
+            let oc = image.get_pixel(src, x, y);
+            if oc != 0 {
+                let dc = image.get_pixel(dst, x, y);
+                let r = image.clamp_byte(mix(cr(dc), cr(oc), alpha));
+                let g = image.clamp_byte(mix(cg(dc), cg(oc), alpha));
+                let b = image.clamp_byte(mix(cb(dc), cb(oc), alpha));
+                image.plot(dst, x, y, r, g, b);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+fn count_post_nonblack(img: image.Image) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while i < img.w * img.h {
+        let base = (i * 3) as int32;
+        if img.rgb.get(base) != 0 || img.rgb.get((base + 1) as int32) != 0 || img.rgb.get((base + 2) as int32) != 0 {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+fn count_final_nonblack(img: image.Image) -> int64 {
+    var n: int64 = 0;
+    var y: int64 = 0;
+    while y < img.h {
+        var x: int64 = 0;
+        while x < img.w {
+            if image.get_pixel(img, x, y) != 0 {
+                n += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    return n;
+}
+
+fn edge2(ax: float64, ay: float64, bx: float64, by: float64, sx: float64, sy: float64) -> float64 {
+    return (bx - ax) * (sy - ay) - (by - ay) * (sx - ax);
+}
+
+fn mesh_v3(m: scene.Mesh, base: int64) -> bmath.Vec3 {
+    return bmath.v3(m.positions.get(base as int32), m.positions.get((base + 1) as int32), m.positions.get((base + 2) as int32));
+}
+
+fn lit_factor(n: bmath.Vec3, light: scene.Light, ambient: float64) -> float64 {
+    var k = ambient;
+    let d = bmath.v3_dot(n, light.dir) * light.intensity;
+    if d > 0.0 { k = k + d; }
+    if k < 0.0 { k = 0.0; }
+    return k;
+}
+
+// Lightweight deterministic flat-shaded software raster for the minimum path.
+// No imported raster/shade/stopwatch graph, no texture sampling, no wall clock:
+// integer pixel writes only. Deliberately smaller and simpler than
+// pipeline.render_scene; a documented limitation of this slice.
+fn soft_scene(sc: scene.Scene, cam: scene.Camera, img: image.Image) -> int64 {
+    image.clear(img, 0, 0, 0);
+    let aspect = (img.w as float64) / (img.h as float64);
+    let view = bmath.mat4_look_at(cam.position, cam.target, cam.up);
+    let proj = bmath.mat4_perspective(bmath.rad(cam.fov_deg), aspect, cam.near, cam.far);
+    let vp = bmath.mat4_mul(proj, view);
+    var painted: int64 = 0;
+    var ei: int64 = 0;
+    while ei < sc.entities.len() {
+        let ent = sc.entities.get(ei as int32);
+        if ent.visible {
+            let m = ent.mesh;
+            let trs = bmath.mat4_trs(ent.transform.position, ent.transform.rotation, ent.transform.scale);
+            var ti: int64 = 0;
+            while ti + 2 < m.indices.len() {
+                let i0 = m.indices.get(ti as int32);
+                let i1 = m.indices.get((ti + 1) as int32);
+                let i2 = m.indices.get((ti + 2) as int32);
+                if m.positions.len() >= i0 * 3 + 3 && m.positions.len() >= i1 * 3 + 3 && m.positions.len() >= i2 * 3 + 3 {
+                    let w0 = bmath.mat4_point(trs, mesh_v3(m, i0 * 3));
+                    let w1 = bmath.mat4_point(trs, mesh_v3(m, i1 * 3));
+                    let w2 = bmath.mat4_point(trs, mesh_v3(m, i2 * 3));
+                    let q0 = bmath.mat4_point(vp, bmath.v3(w0.x, w0.y, w0.z));
+                    let q1 = bmath.mat4_point(vp, bmath.v3(w1.x, w1.y, w1.z));
+                    let q2 = bmath.mat4_point(vp, bmath.v3(w2.x, w2.y, w2.z));
+                    if q0.w > 0.0 && q1.w > 0.0 && q2.w > 0.0 {
+                        let v0x = ((q0.x / q0.w) * 0.5 + 0.5) * (img.w as float64);
+                        let v0y = ((q0.y / q0.w) * 0.5 + 0.5) * (img.h as float64);
+                        let v1x = ((q1.x / q1.w) * 0.5 + 0.5) * (img.w as float64);
+                        let v1y = ((q1.y / q1.w) * 0.5 + 0.5) * (img.h as float64);
+                        let v2x = ((q2.x / q2.w) * 0.5 + 0.5) * (img.w as float64);
+                        let v2y = ((q2.y / q2.w) * 0.5 + 0.5) * (img.h as float64);
+                        var minx = v0x;
+                        if v1x < minx { minx = v1x; }
+                        if v2x < minx { minx = v2x; }
+                        var maxx = v0x;
+                        if v1x > maxx { maxx = v1x; }
+                        if v2x > maxx { maxx = v2x; }
+                        var miny = v0y;
+                        if v1y < miny { miny = v1y; }
+                        if v2y < miny { miny = v2y; }
+                        var maxy = v0y;
+                        if v1y > maxy { maxy = v1y; }
+                        if v2y > maxy { maxy = v2y; }
+                        var x0 = minx as int64;
+                        if x0 < 0 { x0 = 0; }
+                        var x1 = maxx as int64;
+                        if x1 >= img.w { x1 = img.w - 1; }
+                        var y0 = miny as int64;
+                        if y0 < 0 { y0 = 0; }
+                        var y1 = maxy as int64;
+                        if y1 >= img.h { y1 = img.h - 1; }
+                        var k0 = sc.ambient;
+                        var k1 = sc.ambient;
+                        var k2 = sc.ambient;
+                        if m.normals.len() >= i0 * 3 + 3 {
+                            k0 = lit_factor(bmath.v3_norm(bmath.mat4_dir(trs, mesh_v3(m, i0 * 3))), sc.light, sc.ambient);
+                        }
+                        if m.normals.len() >= i1 * 3 + 3 {
+                            k1 = lit_factor(bmath.v3_norm(bmath.mat4_dir(trs, mesh_v3(m, i1 * 3))), sc.light, sc.ambient);
+                        }
+                        if m.normals.len() >= i2 * 3 + 3 {
+                            k2 = lit_factor(bmath.v3_norm(bmath.mat4_dir(trs, mesh_v3(m, i2 * 3))), sc.light, sc.ambient);
+                        }
+                        let k = (k0 + k1 + k2) / 3.0;
+                        let albedo = ent.material.albedo;
+                        let ar = albedo / 65536;
+                        let ag = (albedo / 256) % 256;
+                        let ab = albedo % 256;
+                        var py = y0;
+                        while py <= y1 {
+                            var px = x0;
+                            while px <= x1 {
+                                let sx = (px as float64) + 0.5;
+                                let sy = (py as float64) + 0.5;
+                                let e0 = edge2(v1x, v1y, v2x, v2y, sx, sy);
+                                let e1 = edge2(v2x, v2y, v0x, v0y, sx, sy);
+                                let e2 = edge2(v0x, v0y, v1x, v1y, sx, sy);
+                                var inside = false;
+                                if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 { inside = true; }
+                                if e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0 { inside = true; }
+                                if inside {
+                                    image.plot(img, px, py,
+                                        image.clamp_byte(((ar as float64) * k) as int64),
+                                        image.clamp_byte(((ag as float64) * k) as int64),
+                                        image.clamp_byte(((ab as float64) * k) as int64));
+                                    painted += 1;
+                                }
+                                px += 1;
+                            }
+                            py += 1;
+                        }
+                    }
+                }
+                ti += 3;
+            }
+        }
+        ei += 1;
+    }
+    return painted;
+}
+fn pass_text(asset: UrpAsset) -> string {
+    var s = "scene";
+    if asset.depth { s = s + "+depth"; }
+    if asset.shadow { s = s + "+shadow"; }
+    if asset.post_volume {
+        s = s + "+volume";
+        if asset.volume.tonemap { s = s + "(tonemap)"; }
+        if asset.volume.bloom_strength > 0 { s = s + "(bloom)"; }
+        if asset.volume.vignette_strength > 0 && asset.volume.vignette_radius < 256 { s = s + "(vignette)"; }
+    } else if asset.tonemap {
+        s = s + "+tonemap";
+    }
+    if asset.ui { s = s + "+ui"; }
+    return s + "+stack";
+}
+
+// One URP frame. out_path == "" skips PNG; otherwise the final image is
+// saved there (caller creates the directory). Scratch is reused across calls.
+pub fn render_urp(asset: UrpAsset, sc: scene.Scene, cam: scene.Camera, scratch: UrpScratch, out_path: string) -> UrpFrame {
+    let err = urp_validate(asset);
+    if err != "" {
+        return fail(err, asset.width, asset.height);
+    }
+    let serr = urp_scratch_ready(scratch, asset);
+    if serr != "" {
+        return fail(serr, asset.width, asset.height);
+    }
+    let w = asset.width;
+    let h = asset.height;
+    var f = new UrpFrame {
+        ok: false, error: "", width: w, height: h,
+        path: "", passes: pass_text(asset),
+        depth: asset.depth, shadow: asset.shadow,
+        tonemap: asset.tonemap, bloom: asset.bloom, vignette: asset.vignette,
+        ui: asset.ui, post_volume: asset.post_volume,
+        scene_pixels: 0, depth_diff_pixels: 0,
+        shadow_lit: 0, shadow_occluded: 0, shadow_max_diff: 0,
+        bloom_bright_px: 0, ui_quads: 0, ui_mismatch: 0,
+        stack_drawn: 0, stack_blit_pixels: 0,
+        post_nonblack: 0, final_nonblack: 0, final_hash: 0,
+        final_img: scratch.final_img,
+    };
+    let full = urp_full_path(asset);
+    if full && !vk.linked() {
+        f.error = "urp_pipeline: Vulkan loader not available for full path";
+        return f;
+    }
+
+    if full {
+        f.path = "full";
+        let ef = engine_frame.engine_frame(sc, cam, w, h, "");
+        if !ef.ok {
+            f.error = "urp_pipeline full path: " + ef.error;
+            return f;
+        }
+        f.scene_pixels = ef.gpu_pixels;
+        f.depth_diff_pixels = ef.depth_diff_pixels;
+        f.shadow_lit = ef.shadow_lit;
+        f.shadow_occluded = ef.shadow_occluded;
+        f.shadow_max_diff = ef.shadow_max_diff;
+        f.ui_quads = ef.ui_quads;
+        f.ui_mismatch = ef.ui_mismatch;
+        post_volume.volume_copy(scratch.composed_img, ef.final_img);
+        // engine_frame's GPU scene pass already applied Reinhard tonemap.
+        // Build an explicit copy so asset.volume is never mutated.
+        let vp = new post_volume.VolumeParams {
+            brightness: asset.volume.brightness,
+            contrast: asset.volume.contrast,
+            saturation: asset.volume.saturation,
+            vignette_strength: asset.volume.vignette_strength,
+            vignette_radius: asset.volume.vignette_radius,
+            bloom_threshold: asset.volume.bloom_threshold,
+            bloom_strength: asset.volume.bloom_strength,
+            tonemap: false,
+        };
+        let vs = post_volume.volume_render(scratch.composed_img, scratch.volume_scratch, scratch.post_img, vp);
+        if !vs.ok {
+            f.error = "urp_pipeline full path post volume: " + vs.error;
+            return f;
+        }
+        f.bloom_bright_px = vs.bright_px;
+        f.post_nonblack = vs.nonblack;
+        f.tonemap = true; // actually applied, by the GPU scene pass
+    } else {
+        f.path = "software";
+        scratch.scene_pixels = soft_scene(sc, cam, scratch.scene_img);
+        f.scene_pixels = scratch.scene_pixels;
+        post_volume.volume_copy(scratch.composed_img, scratch.scene_img);
+
+        if asset.depth || asset.shadow || asset.ui {
+            if !vk.linked() {
+                f.error = "urp_pipeline: Vulkan loader not available for depth/shadow/ui pass";
+                return f;
+            }
+        }
+        if asset.depth {
+            let d = gpu_depth.depth_probe(w, h);
+            if !d.ok {
+                f.error = "urp_pipeline depth pass: " + d.error;
+                return f;
+            }
+            f.depth_diff_pixels = d.diff_pixels;
+            overlay(scratch.composed_img, d.img_a, 41);
+        }
+        if asset.shadow {
+            let sh = gpu_shadow.shadow_probe(64);
+            if !sh.ok {
+                f.error = "urp_pipeline shadow pass: " + sh.error;
+                return f;
+            }
+            f.shadow_lit = sh.lit_pixels;
+            f.shadow_occluded = sh.shadow_pixels + sh.edge_pixels;
+            f.shadow_max_diff = sh.max_diff_byte;
+        }
+        if asset.ui {
+            let u = gpu_ui.ui_probe(w, h);
+            if !u.ok {
+                f.error = "urp_pipeline ui pass: " + u.error;
+                return f;
+            }
+            f.ui_quads = u.quads;
+            f.ui_mismatch = u.mismatch_pixels;
+            overlay(scratch.composed_img, u.gpu_img, 192);
+        }
+        if asset.post_volume {
+            let vs = post_volume.volume_render(scratch.composed_img, scratch.volume_scratch, scratch.post_img, asset.volume);
+            if !vs.ok {
+                f.error = "urp_pipeline post volume: " + vs.error;
+                return f;
+            }
+            f.bloom_bright_px = vs.bright_px;
+            f.post_nonblack = vs.nonblack;
+            f.tonemap = asset.volume.tonemap;
+        } else {
+            post_volume.volume_copy(scratch.post_img, scratch.composed_img);
+            if asset.tonemap {
+                post.tonemap(scratch.post_img);
+            }
+            f.post_nonblack = count_post_nonblack(scratch.post_img);
+        }
+    }
+
+    // Camera stack resolve: every entry takes the post result as its source.
+    // The stack and its order list live in the asset/scratch, not in globals.
+    var i: int64 = 0;
+    while i < asset.stack.entries.len() {
+        let e = asset.stack.entries.get(i as int32);
+        e.source = scratch.post_img;
+        i += 1;
+    }
+    image.clear(scratch.final_img, 0, 0, 0);
+    let rs = camera_stack.stack_resolve(scratch.stack_scratch, asset.stack, scratch.final_img);
+    if !rs.ok {
+        f.error = "urp_pipeline camera stack: " + rs.error;
+        return f;
+    }
+    f.stack_drawn = rs.drawn;
+    f.stack_blit_pixels = rs.blit_pixels;
+    f.final_nonblack = count_final_nonblack(scratch.final_img);
+    f.final_hash = image.frame_hash(scratch.final_img);
+    if out_path.len() > 0 {
+        image_io.save_png(scratch.final_img, out_path);
+    }
+    f.ok = true;
+    return f;
+}
+
+pub fn urp_describe(f: UrpFrame) -> string {
+    return "urp " + f.path + " " + to_string(f.width) + "x" + to_string(f.height)
+        + " passes=" + f.passes
+        + " scene=" + to_string(f.scene_pixels)
+        + " depth_diff=" + to_string(f.depth_diff_pixels)
+        + " shadow=" + to_string(f.shadow_lit) + "lit/" + to_string(f.shadow_occluded) + "dark"
+        + " bloom=" + to_string(f.bloom_bright_px)
+        + " ui=" + to_string(f.ui_quads) + "quads/" + to_string(f.ui_mismatch) + "bad"
+        + " stack=" + to_string(f.stack_drawn) + "cam/" + to_string(f.stack_blit_pixels) + "px"
+        + " final=" + to_string(f.final_nonblack) + "px hash=" + to_string(f.final_hash);
+}

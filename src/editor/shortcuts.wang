@@ -1,0 +1,389 @@
+// BlackEngine — Unity-style editor shortcuts (pure Wang, headless-runnable).
+//
+// No function pointers in Wang: a chord resolves to a command *id* string and
+// the editor layer owns the if/else chain that applies it to EditorState.
+// The registry is passed explicitly — no global mutable singleton (native AOT
+// does not keep mutable globals alive across calls).
+//
+// No wall clock, no random source, no file writes inside this module.
+
+import "build_panel.wang" as panel;
+
+@version("1")
+
+// mods is a bit-flag integer: 1 = ctrl, 2 = shift, 4 = alt.
+// No bitwise ops in Wang: has_mod uses modulo arithmetic.
+let MOD_CTRL: int64 = 1;
+let MOD_SHIFT: int64 = 2;
+let MOD_ALT: int64 = 4;
+let SOURCE_BUILTIN: string = "builtin";
+let SOURCE_CUSTOM: string = "custom";
+let SERIES: string = "BE-SHORTCUTS-1";
+
+pub class KeyChord {
+    mods: int64;
+    key: string;       // normalized lowercase token; "" means no key
+    valid: bool;
+    error: string;
+}
+
+pub class ShortcutBinding {
+    chord: string;     // canonical chord text
+    command_id: string;
+    source: string;    // "builtin" | "custom"
+}
+
+pub class ShortcutRegistry {
+    bindings: List<ShortcutBinding>;
+    builtin_count: int64;
+    custom_count: int64;
+    conflicts: int64;  // rejected duplicate registrations
+}
+
+pub class ShortcutStats {
+    total: int64;
+    builtin: int64;
+    custom: int64;
+    conflicts: int64;
+}
+
+pub class DispatchContext {
+    platform: string;
+    scenes: List<string>;
+    variants: List<string>;
+    output: string;
+    compress: bool;
+    dry_run: bool;     // true => build_pack runs through the planned (no artifact) path
+}
+
+pub class CommandResult {
+    handled: bool;
+    command_id: string;
+    error: string;
+    detail: string;    // build_pack: json.stringify(build_panel.build result)
+}
+
+// ---------------------------------------------------------------------------
+// chord parse / canonical text
+// ---------------------------------------------------------------------------
+
+fn has_mod(mods: int64, bit: int64) -> bool {
+    return mods % (bit * 2) >= bit;
+}
+
+fn invalid_chord(msg: string) -> KeyChord {
+    return new KeyChord { mods: 0, key: "", valid: false, error: msg };
+}
+
+// Wang has no byte_at/to_lower: ASCII lowering is a fixed replace chain.
+fn ascii_lower(s: string) -> string {
+    var o = s;
+    o = o.replace("A", "a");
+    o = o.replace("B", "b");
+    o = o.replace("C", "c");
+    o = o.replace("D", "d");
+    o = o.replace("E", "e");
+    o = o.replace("F", "f");
+    o = o.replace("G", "g");
+    o = o.replace("H", "h");
+    o = o.replace("I", "i");
+    o = o.replace("J", "j");
+    o = o.replace("K", "k");
+    o = o.replace("L", "l");
+    o = o.replace("M", "m");
+    o = o.replace("N", "n");
+    o = o.replace("O", "o");
+    o = o.replace("P", "p");
+    o = o.replace("Q", "q");
+    o = o.replace("R", "r");
+    o = o.replace("S", "s");
+    o = o.replace("T", "t");
+    o = o.replace("U", "u");
+    o = o.replace("V", "v");
+    o = o.replace("W", "w");
+    o = o.replace("X", "x");
+    o = o.replace("Y", "y");
+    o = o.replace("Z", "z");
+    return o;
+}
+
+// Explicit key vocabulary — anything outside it is rejected.
+fn known_key(tok: string) -> string {
+    let table = "|a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q|r|s|t|u|v|w|x|y|z" +
+        "|0|1|2|3|4|5|6|7|8|9" +
+        "|f1|f2|f3|f4|f5|f6|f7|f8|f9|f10|f11|f12" +
+        "|escape|enter|tab|space|backspace|delete|insert|home|end" +
+        "|page_up|page_down|arrow_up|arrow_down|arrow_left|arrow_right|";
+    let needle = "|" + tok + "|";
+    if table.contains(needle) { return tok; }
+    return "";
+}
+
+fn mod_bit(tok: string) -> int64 {
+    if tok == "ctrl" || tok == "control" { return MOD_CTRL; }
+    if tok == "shift" { return MOD_SHIFT; }
+    if tok == "alt" { return MOD_ALT; }
+    return 0;
+}
+
+/// Deterministic parse: order-insensitive modifiers, ASCII case-insensitive.
+/// "ctrl+k" / "CTRL+K" / "Shift+Ctrl+B" all normalize to one chord.
+pub fn parse(text: string) -> KeyChord {
+    let raw = text.trim();
+    if raw.len() == 0 { return invalid_chord("empty chord"); }
+    let parts = raw.split("+");
+    var mods: int64 = 0;
+    var key: string = "";
+    var i: int32 = 0;
+    while i < parts.len() {
+        let tok = ascii_lower(parts.get(i).trim());
+        if tok.len() == 0 { return invalid_chord("empty token"); }
+        let bit = mod_bit(tok);
+        if bit > 0 {
+            if has_mod(mods, bit) { return invalid_chord("duplicate modifier"); }
+            mods = mods + bit;
+        } else {
+            if key.len() > 0 { return invalid_chord("multiple keys"); }
+            let k = known_key(tok);
+            if k.len() == 0 { return invalid_chord("unknown key"); }
+            key = k;
+        }
+        i += 1;
+    }
+    if key.len() == 0 { return invalid_chord("missing key"); }
+    return new KeyChord { mods: mods, key: key, valid: true, error: "" };
+}
+
+/// Canonical lowercase chord text: modifiers in ctrl/shift/alt order.
+pub fn to_text(c: KeyChord) -> string {
+    var s: string = "";
+    if has_mod(c.mods, MOD_CTRL) { s = "ctrl"; }
+    if has_mod(c.mods, MOD_SHIFT) {
+        if s.len() > 0 { s = s + "+"; }
+        s = s + "shift";
+    }
+    if has_mod(c.mods, MOD_ALT) {
+        if s.len() > 0 { s = s + "+"; }
+        s = s + "alt";
+    }
+    if c.key.len() > 0 {
+        if s.len() > 0 { s = s + "+"; }
+        s = s + c.key;
+    }
+    return s;
+}
+
+pub fn chord_new(mods: int64, key: string) -> KeyChord {
+    let c = new KeyChord { mods: mods, key: ascii_lower(key), valid: false, error: "" };
+    if mods < 0 || mods > 7 { c.error = "invalid mods"; return c; }
+    let k = known_key(c.key);
+    if k.len() == 0 { c.error = "unknown key"; return c; }
+    c.key = k;
+    c.valid = true;
+    return c;
+}
+
+// ---------------------------------------------------------------------------
+// registry
+// ---------------------------------------------------------------------------
+
+pub fn registry_new() -> ShortcutRegistry {
+    return new ShortcutRegistry {
+        bindings: list.new(),
+        builtin_count: 0,
+        custom_count: 0,
+        conflicts: 0,
+    };
+}
+
+fn binding_index(reg: ShortcutRegistry, text: string) -> int64 {
+    var i: int32 = 0;
+    while i < reg.bindings.len() {
+        if reg.bindings.get(i).chord == text { return i as int64; }
+        i += 1;
+    }
+    return -1;
+}
+
+/// Register a binding. Rules:
+///   custom over builtin  -> explicit override, replaces in place (allowed)
+///   builtin over custom  -> rejected (custom always wins)
+///   duplicate of same source -> rejected
+/// Rejected attempts increment `conflicts`.
+pub fn register(reg: ShortcutRegistry, chord: KeyChord, command_id: string, source: string) -> string {
+    if chord.valid == false { return chord.error; }
+    if command_id.len() == 0 { return "empty command id"; }
+    if source != SOURCE_BUILTIN && source != SOURCE_CUSTOM { return "invalid source"; }
+    let text = to_text(chord);
+    let idx = binding_index(reg, text);
+    if idx >= 0 {
+        let old = reg.bindings.get(idx as int32);
+        if source == SOURCE_CUSTOM && old.source == SOURCE_BUILTIN {
+            reg.bindings.set(idx as int32, new ShortcutBinding {
+                chord: text, command_id: command_id, source: SOURCE_CUSTOM,
+            });
+            reg.builtin_count -= 1;
+            reg.custom_count += 1;
+            return "";
+        }
+        reg.conflicts += 1;
+        return "conflict: chord already bound: " + text;
+    }
+    reg.bindings.push(new ShortcutBinding {
+        chord: text, command_id: command_id, source: source,
+    });
+    if source == SOURCE_BUILTIN {
+        reg.builtin_count += 1;
+    } else {
+        reg.custom_count += 1;
+    }
+    return "";
+}
+
+/// Register from text; convenience wrapper over parse + register.
+pub fn register_text(reg: ShortcutRegistry, text: string, command_id: string, source: string) -> string {
+    return register(reg, parse(text), command_id, source);
+}
+
+pub fn resolve(reg: ShortcutRegistry, chord: KeyChord) -> string {
+    if chord.valid == false { return "none"; }
+    let idx = binding_index(reg, to_text(chord));
+    if idx < 0 { return "none"; }
+    return reg.bindings.get(idx as int32).command_id;
+}
+
+pub fn resolve_text(reg: ShortcutRegistry, text: string) -> string {
+    return resolve(reg, parse(text));
+}
+
+/// Unity-style defaults. Each id is consumed by the editor layer's if/else.
+pub fn install_builtins(reg: ShortcutRegistry) -> int64 {
+    let chords: List<string> = list.new();
+    chords.push("ctrl+k");
+    chords.push("ctrl+shift+b");
+    chords.push("ctrl+s");
+    chords.push("ctrl+z");
+    chords.push("ctrl+shift+z");
+    chords.push("f5");
+    chords.push("delete");
+    chords.push("w");
+    chords.push("e");
+    chords.push("r");
+    let ids: List<string> = list.new();
+    ids.push("command_palette");
+    ids.push("build_pack");
+    ids.push("save");
+    ids.push("undo");
+    ids.push("redo");
+    ids.push("play_toggle");
+    ids.push("delete_selected");
+    ids.push("gizmo_translate");
+    ids.push("gizmo_rotate");
+    ids.push("gizmo_scale");
+    var n: int64 = 0;
+    var i: int32 = 0;
+    while i < chords.len() {
+        let err = register(reg, parse(chords.get(i)), ids.get(i), SOURCE_BUILTIN);
+        if err.len() == 0 { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+pub fn registry_defaults() -> ShortcutRegistry {
+    let reg = registry_new();
+    install_builtins(reg);
+    return reg;
+}
+
+pub fn stats(reg: ShortcutRegistry) -> ShortcutStats {
+    return new ShortcutStats {
+        total: reg.bindings.len() as int64,
+        builtin: reg.builtin_count,
+        custom: reg.custom_count,
+        conflicts: reg.conflicts,
+    };
+}
+
+pub fn stats_text(reg: ShortcutRegistry) -> string {
+    let s = stats(reg);
+    return "total={s.total} builtin={s.builtin} custom={s.custom} conflicts={s.conflicts}";
+}
+
+// ---------------------------------------------------------------------------
+// deterministic text serialization: SERIES;chord|id|source;...
+// ---------------------------------------------------------------------------
+
+pub fn serialize(reg: ShortcutRegistry) -> string {
+    var s: string = SERIES;
+    var i: int32 = 0;
+    while i < reg.bindings.len() {
+        let b = reg.bindings.get(i);
+        s = s + ";" + b.chord + "|" + b.command_id + "|" + b.source;
+        i += 1;
+    }
+    return s;
+}
+
+pub fn deserialize(text: string) -> ShortcutRegistry {
+    let reg = registry_new();
+    let parts = text.split(";");
+    if parts.len() == 0 || parts.get(0) != SERIES { return reg; }
+    var i: int32 = 1;
+    while i < parts.len() {
+        let rec = parts.get(i).trim();
+        if rec.len() > 0 {
+            let f = rec.split("|");
+            if f.len() == 3 {
+                let err = register(reg, parse(f.get(0)), f.get(1), f.get(2));
+                // Deterministic subset: malformed records are counted but not bound.
+                if err.len() > 0 && err.starts_with("conflict") == false {
+                    reg.conflicts += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    return reg;
+}
+
+// ---------------------------------------------------------------------------
+// command dispatch
+// ---------------------------------------------------------------------------
+
+pub fn context_new(platform: string, scenes: List<string>, variants: List<string>,
+                   output: string, compress: bool, dry_run: bool) -> DispatchContext {
+    return new DispatchContext {
+        platform: platform,
+        scenes: scenes,
+        variants: variants,
+        output: output,
+        compress: compress,
+        dry_run: dry_run,
+    };
+}
+
+/// Resolve a chord to a command id and execute the one command this module can
+/// run itself (build_pack). Every other id is returned for the editor layer.
+/// dry_run forces platform "web" so build_panel.build returns planned=true and
+/// writes no artifact.
+pub fn dispatch(reg: ShortcutRegistry, chord: KeyChord, ctx: DispatchContext) -> CommandResult {
+    let id = resolve(reg, chord);
+    if id == "none" {
+        return new CommandResult { handled: false, command_id: "none", error: "", detail: "" };
+    }
+    if id == "build_pack" {
+        var platform = ctx.platform;
+        if ctx.dry_run { platform = "web"; }
+        let opts = panel.collect(platform, ctx.scenes, ctx.variants, ctx.output, ctx.compress);
+        let r = panel.build(opts);
+        return new CommandResult {
+            handled: true, command_id: id, error: "", detail: json.stringify(r),
+        };
+    }
+    return new CommandResult { handled: true, command_id: id, error: "", detail: "" };
+}
+
+pub fn dispatch_text(reg: ShortcutRegistry, text: string, ctx: DispatchContext) -> CommandResult {
+    return dispatch(reg, parse(text), ctx);
+}

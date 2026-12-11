@@ -729,27 +729,122 @@ pub fn demo_store() -> HotReloadStore
 pub fn run_scenario(verbose: bool) -> ScenarioReport
 ```
 
-## 5. Build & verify commands (no CI, local only)
+### 4.22 `graphics/rt_probe.wang`
 
-```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\main.wang
-& $w test . -j 4
-& $w build-bin src\main.wang --backend native --no-plugins -o build\be
-.\build\be\blackengine.exe --mode game --frames 8 --out build\shots
+```wang
+pub class RtProbeResult { { linked: bool; device_count: int64; extension_found: List<string>; error: string; }
+pub fn make_result(linked: bool, device_count: int64, extension_found: List<string>, error: string) -> RtProbeResult {
+pub fn no_loader_result() -> RtProbeResult {
+pub fn rt_extension_names() -> List<string> {
+pub fn project_names(advertised: List<string>) -> List<string> {
+pub fn has_extension(result: RtProbeResult, name: string) -> bool {
+pub fn probe() -> RtProbeResult {
 ```
 
-Tests are `*.test.wang`, `@test fn name() { assert_eq(...); }`, and must stay small: the interpreter
-runs ~0.33 M ops/s, so a test that rasterizes 640×360 does not belong in the suite — use 64×48.
+### 4.23 `lib/be_stdlib.wang` (engine facade)
 
-## 6. Platform matrix (must match reality)
+```wang
+pub fn MathV3(x: float64, y: float64, z: float64) -> bmath.Vec3 {
+pub fn MathV3Add(a: bmath.Vec3, b: bmath.Vec3) -> bmath.Vec3 {
+pub fn MathV3Sub(a: bmath.Vec3, b: bmath.Vec3) -> bmath.Vec3 {
+pub fn MathV3Scale(a: bmath.Vec3, k: float64) -> bmath.Vec3 {
+pub fn MathV3Dot(a: bmath.Vec3, b: bmath.Vec3) -> float64 {
+pub fn MathV3Cross(a: bmath.Vec3, b: bmath.Vec3) -> bmath.Vec3 {
+pub fn MathV3Len(a: bmath.Vec3) -> float64 {
+pub fn MathV3Norm(a: bmath.Vec3) -> bmath.Vec3 {
+pub fn MathV3Lerp(a: bmath.Vec3, b: bmath.Vec3, t: float64) -> bmath.Vec3 {
+pub fn MathClamp(v: float64, lo: float64, hi: float64) -> float64 {
+pub fn MathLerp(a: float64, b: float64, t: float64) -> float64 {
+pub fn MathRad(deg: float64) -> float64 {
+pub fn MathMat4Identity() -> bmath.Mat4 {
+pub fn MathMat4Mul(a: bmath.Mat4, b: bmath.Mat4) -> bmath.Mat4 {
+pub fn MathMat4Translate(t: bmath.Vec3) -> bmath.Mat4 {
+pub fn MathMat4Scale(s: bmath.Vec3) -> bmath.Mat4 {
+pub fn MathMat4Trs(p: bmath.Vec3, r: bmath.Vec3, s: bmath.Vec3) -> bmath.Mat4 {
+pub fn MathMat4Perspective(fov: float64, aspect: float64, near: float64, far: float64) -> bmath.Mat4 {
+pub fn MathMat4Ortho(l: float64, r: float64, b: float64, t: float64, n: float64, f: float64) -> bmath.Mat4 {
+pub fn MathMat4LookAt(eye: bmath.Vec3, target: bmath.Vec3, up: bmath.Vec3) -> bmath.Mat4 {
+pub fn MathMat4Point(m: bmath.Mat4, p: bmath.Vec3) -> bmath.Vec4 {
+pub fn MathMat4Dir(m: bmath.Mat4, p: bmath.Vec3) -> bmath.Vec3 {
+pub fn MathSaturate(v: float64) -> float64 {
+pub fn MathSmoothstep(a: float64, b: float64, x: float64) -> float64 {
+pub fn MathIClamp(v: int64, lo: int64, hi: int64) -> int64 {
+pub fn MathIAbs(v: int64) -> int64 {
+pub fn MathIMin(a: int64, b: int64) -> int64 {
+pub fn MathIMax(a: int64, b: int64) -> int64 {
+pub fn CollSortI64(xs: List<int64>) {
+pub fn CollSortString(xs: List<string>) {
+pub fn CollUniqueSortedI64(xs: List<int64>, out: List<int64>) {
+pub fn CollMapKeysSortedI64(m: Map<int64, int64>, out: List<int64>) {
+pub fn CollMapKeysSortedString(m: Map<string, int64>, out: List<string>) {
+pub fn CollScaleI64(xs: List<int64>, k: int64, out: List<int64>) {
+pub fn CollClampF64(xs: List<float64>, lo: float64, hi: float64, out: List<float64>) {
+pub fn CollMapI64ToString(xs: List<int64>, out: List<string>) {
+pub fn CollCountAboveI64(xs: List<int64>, threshold: int64) -> int64 {
+pub fn FmtI64(v: int64, width: int64, pad: string) -> string {
+pub fn FmtHexI64(v: int64, width: int64, pad: string) -> string {
+pub fn FmtFixed(v: float64, decimals: int64) -> string {
+pub fn FmtFloat(v: float64) -> string {
+pub fn FmtPadLeft(s: string, width: int64, pad: string) -> string {
+pub fn FmtVec3(v: bmath.Vec3) -> string {
+pub fn SerObject() -> json { return json.object(); }
+pub fn SerArray() -> json { return json.array(); }
+pub fn SerPutI64(o: json, key: string, v: int64) { json.put(o, key, json.from_i64(v)); }
+pub fn SerPutF64(o: json, key: string, v: float64) { json.put(o, key, json.from_f64(v)); }
+pub fn SerPutBool(o: json, key: string, v: bool) { json.put(o, key, json.from_bool(v)); }
+pub fn SerPutStr(o: json, key: string, v: string) { json.put(o, key, json.from_string(v)); }
+pub fn SerPut(o: json, key: string, child: json) { json.put(o, key, child); }
+pub fn SerPushI64(a: json, v: int64) { json.push(a, json.from_i64(v)); }
+pub fn SerPushF64(a: json, v: float64) { json.push(a, json.from_f64(v)); }
+pub fn SerPushBool(a: json, v: bool) { json.push(a, json.from_bool(v)); }
+pub fn SerPushStr(a: json, v: string) { json.push(a, json.from_string(v)); }
+pub fn SerPush(a: json, child: json) { json.push(a, child); }
+pub class YLine { indent: int64; text: string; } {  }
+pub class YParsed { v: json; next: int64; } {  }
+pub fn SerParse(text: string) -> json {
+pub fn SerGetI64(j: json, path: string) -> int64 { return json.as_i64(json.get(j, path)); }
+pub fn SerGetF64(j: json, path: string) -> float64 { return json.as_f64(json.get(j, path)); }
+pub fn SerGetBool(j: json, path: string) -> bool { return json.as_bool(json.get(j, path)); }
+pub fn SerGetStr(j: json, path: string) -> string { return json.as_string(json.get(j, path)); }
+pub fn SerGet(j: json, path: string) -> json { return json.get(j, path); }
+pub fn SerLen(j: json) -> int64 { return json.len(j); }
+pub fn SerKeys(j: json) -> [string] { return json.keys(j); }
+pub fn SerDump(j: json) -> string {
+pub fn SerToJson(j: json) -> string { return json.stringify(j); }
+pub fn SerFromJson(text: string) -> json { return json.parse(text); }
+pub class Rng { s: int64; } {  }
+pub fn RngNew(seed: int64) -> Rng {
+pub fn RngNext(r: Rng) -> int64 {
+pub fn RngNextFast(r: Rng) -> int64 {
+pub fn RngInt(r: Rng, lo: int64, hi: int64) -> int64 {
+pub fn RngFloat(r: Rng) -> float64 {
+pub class Clock { t: int64; } {  }
+pub fn ClockNew(ms: int64) -> Clock {
+pub fn ClockNow(c: Clock) -> int64 {
+pub fn ClockAdvance(c: Clock, dt_ms: int64) {
+pub fn ClockNext(c: Clock, dt_ms: int64) -> Clock {
+pub fn LogTrace(msg: string) { log.trace("be \{}", msg); }
+pub fn LogDebug(msg: string) { log.debug("be \{}", msg); }
+pub fn LogInfo(msg: string) { log.info("be \{}", msg); }
+pub fn LogWarn(msg: string) { log.warn("be \{}", msg); }
+pub fn LogError(msg: string) { log.error("be \{}", msg); }
+pub fn LogSetAppender(kind: string) { log.set_appender(kind); }
+pub fn LogSetFormat(format: string) { log.set_format(format); }
+pub fn LogSetClock(ms: int64) { log.set_clock(ms); }
+pub fn LogLevel() -> string { return log.level(); }
+pub fn LogFields(msg: string, fields: json) { log.info_fields(msg, fields); }
+pub fn PathJoin(a: string, b: string) -> string {
+pub fn PathBase(path: string) -> string {
+pub fn PathExt(path: string) -> string {
+pub class IdGen { prefix: string; next: int64; } {  }
+pub fn IdNew(prefix: string, start: int64) -> IdGen {
+pub fn IdNext(g: IdGen) -> string {
+pub fn BenchMathOps(n: int64) -> int64 {
+pub fn BenchRngOps(r: Rng, n: int64) -> int64 {
+```
 
-| Target | Backend | State |
-|---|---|---|
-| Windows x64 | software rasterizer | `[implemented]` |
-| Windows x64 | Vulkan | `[partial]` — FFI 探测、物理设备（NVIDIA GeForce RTX 2080 SUPER api=4211029 vram=7987.00 MB）、离屏 clear 回读、**图形管线 + 三角形回读已实测通过**（64×48 非清屏像素 384，中心 `BGRA=(25,204,25,204)`；`draw_triangle_probe`）。根因是 6 个叠加错误：SPIR-V 字内字节序、`basePipelineIndex=-1`、color-blend 字段偏移、`lineWidth=1.0`、image barrier 参数位、`VkBufferImageCopy` 布局。此前“缺 COLOR_ATTACHMENT_BIT”的结论有误：`0x1dd83` 含 `0x80`，旧代码拿 `0x10` 当掩码。UBO + 描述符集 + 顶点缓冲（`draw_ubo_probe`）与 BC1 纹理采样器（`draw_texture_probe`，GPU 与软件采样逐位一致）已实测；graphics 契约 17/17，解释器 + native。深度附件 / 交换链未接。D3D12 `not-planned` |
-| Web (wasm32) | WebGPU | `[blocked]` — needs wasm host GPU bridge; `wang build --target wasm` ships the software path only |
-| Android | Vulkan | `[blocked]` — no NDK cross toolchain configured (`wang targets` reports missing compiler) |
-| iOS | Metal | `[blocked]` — no Xcode cross toolchain configured |
+### 4.24 `render/urp_pipeline`
 
-No lane may report a blocked target as working.
+```wang
+pub class UrpAsset { { depth: bool; shadow: bool; tonemap: bool; bloom: bool; vignette: bool; ui: bool; post_volume: bool; width: int64; height: int64; stack: camera_stack.CameraStack; volume: post_volume.VolumeParams; }
+pub class UrpScratch { { scene_img: image.Image; composed_img: image.Image; post_img: image.Image; final_img: image.Image; volume_scratch: post_volume.VolumeScratch; stack_scratch: camera_stack.StackScratch; scene_pixels: int64; }

@@ -1,0 +1,1564 @@
+// BlackEngine - Spine 4.3 JSON subset (pure Wang, deterministic).
+//
+// Leaf library: not imported by main.wang, so it adds zero bytes to the shipped
+// binary unless a project imports it. No official Spine runtime is used: the
+// proprietary C/C++/C# SDK cannot live in this repository. This implements a
+// verifiable subset only; see docs/spine43.md for the support matrix.
+//
+// Why a hand-written JSON reader: native AOT's builtin json.parse() truncates
+// decimal numbers (verified: 1.5 -> 1, -2.25 -> -2), while json.from_f64 /
+// json.as_f64 / json.stringify on values WE build are faithful. So this module
+// decodes scalars itself and uses builtin json only as a tree container.
+// No json.type / json.as_string on non-strings (native divergence).
+//
+// Hard rules: no wall clock, no random source, no top-level mutable state,
+// no bitwise ops. All per-frame buffers are allocated once in Pose/State.
+
+import "../core/bmath.wang" as bmath;
+import "../core/image.wang" as image;
+
+@version("1")
+
+let S43_QUOTE: string = r#"""#;
+let S43_BS: string = r##"\"##;
+let S43_OPEN_OBJ: string = r#"{"#;
+let S43_OPEN_ARR: string = "[";
+let S43_NULL: string = "null";
+let S43_ALPHA_ONE: int64 = 1000;
+let S43_PAGE: float64 = 64.0;   // logical atlas page; real .atlas files are [blocked]
+let S43_SCALE: float64 = 2.0;   // world units -> pixels
+
+// ---------------------------------------------------------------------------
+// Minimal JSON reader (decoded into builtin json values; never json.parse)
+// ---------------------------------------------------------------------------
+
+pub class JParser {
+    text: string;
+    pos: int64;
+    error: string;
+}
+
+fn p_fail(p: JParser, msg: string) {
+    if p.error.len() == 0 {
+        p.error = msg;
+    }
+}
+
+fn p_ws(p: JParser) {
+    while p.pos < p.text.len() {
+        let ch = p.text.substr(p.pos as int32, 1 as int32);
+        if ch == " " || ch == "\n" || ch == "\r" || ch == "\t" {
+            p.pos += 1;
+        } else {
+            return;
+        }
+    }
+}
+
+fn p_at(p: JParser, n: int64) -> string {
+    if p.pos + n > p.text.len() {
+        return "";
+    }
+    return p.text.substr(p.pos as int32, n as int32);
+}
+
+fn p_is_digit(ch: string) -> bool {
+    return ch >= "0" && ch <= "9";
+}
+
+fn p_hex_digit(ch: string) -> int64 {
+    if ch >= "0" && ch <= "9" { return parse_i64(ch); }
+    if ch == "a" || ch == "A" { return 10; }
+    if ch == "b" || ch == "B" { return 11; }
+    if ch == "c" || ch == "C" { return 12; }
+    if ch == "d" || ch == "D" { return 13; }
+    if ch == "e" || ch == "E" { return 14; }
+    if ch == "f" || ch == "F" { return 15; }
+    return -1;
+}
+
+// Decimal text -> float64, hand-decoded so native AOT matches the interpreter.
+fn p_decimal(p: JParser, raw: string) -> float64 {
+    var i: int64 = 0;
+    var neg = false;
+    if raw.len() > 0 && raw.substr(0 as int32, 1 as int32) == "-" {
+        neg = true;
+        i = 1;
+    }
+    var whole: int64 = 0;
+    var frac: int64 = 0;
+    var scale: int64 = 1;
+    var dot = false;
+    var digits: int64 = 0;
+    var exp10: int64 = 0;
+    while i < raw.len() {
+        let ch = raw.substr(i as int32, 1 as int32);
+        if ch == "." {
+            if dot {
+                p_fail(p, "spine43: malformed number '" + raw + "'");
+                return 0.0;
+            }
+            dot = true;
+        } else if ch == "e" || ch == "E" {
+            i += 1;
+            var eneg = false;
+            if i < raw.len() {
+                let ec = raw.substr(i as int32, 1 as int32);
+                if ec == "-" {
+                    eneg = true;
+                    i += 1;
+                } else if ec == "+" {
+                    i += 1;
+                }
+            }
+            var edigits: int64 = 0;
+            while i < raw.len() {
+                let ed = raw.substr(i as int32, 1 as int32);
+                if !p_is_digit(ed) {
+                    p_fail(p, "spine43: malformed exponent in '" + raw + "'");
+                    return 0.0;
+                }
+                if edigits < 6 {
+                    exp10 = exp10 * 10 + parse_i64(ed);
+                }
+                edigits += 1;
+                i += 1;
+            }
+            if edigits == 0 {
+                p_fail(p, "spine43: empty exponent in '" + raw + "'");
+                return 0.0;
+            }
+            if eneg { exp10 = -exp10; }
+            return (whole as float64 + (frac as float64) / (scale as float64)) * math.pow(10.0, exp10 as float64);
+        } else if p_is_digit(ch) {
+            let d = parse_i64(ch);
+            digits += 1;
+            if dot {
+                if scale < 1000000000000 {
+                    frac = frac * 10 + d;
+                    scale = scale * 10;
+                }
+            } else {
+                whole = whole * 10 + d;
+            }
+        } else {
+            p_fail(p, "spine43: malformed number '" + raw + "'");
+            return 0.0;
+        }
+        i += 1;
+    }
+    if digits == 0 {
+        p_fail(p, "spine43: empty number");
+        return 0.0;
+    }
+    let v = whole as float64 + (frac as float64) / (scale as float64);
+    if neg { return -v; }
+    return v;
+}
+
+fn p_string(p: JParser) -> json {
+    p.pos += 1;
+    var out = "";
+    while p.pos < p.text.len() && p.error.len() == 0 {
+        let ch = p.text.substr(p.pos as int32, 1 as int32);
+        p.pos += 1;
+        if ch == S43_QUOTE {
+            return json.from_string(out);
+        }
+        if ch == S43_BS {
+            if p.pos >= p.text.len() {
+                break;
+            }
+            let esc = p.text.substr(p.pos as int32, 1 as int32);
+            p.pos += 1;
+            if esc == "n" { out = out + "\n"; }
+            else if esc == "r" { out = out + "\r"; }
+            else if esc == "t" { out = out + "\t"; }
+            else if esc == "b" { p_fail(p, "spine43: JSON \\b escape unsupported"); }
+            else if esc == "f" { p_fail(p, "spine43: JSON \\f escape unsupported"); }
+            else if esc == "u" {
+                p_fail(p, "spine43: Unicode \\u escapes unsupported");
+            } else {
+                out = out + esc;
+            }
+        } else {
+            out = out + ch;
+        }
+    }
+    p_fail(p, "spine43: unterminated string at byte " + to_string(p.pos));
+    return json.from_string(out);
+}
+
+fn p_number(p: JParser) -> json {
+    let start = p.pos;
+    while p.pos < p.text.len() {
+        let ch = p.text.substr(p.pos as int32, 1 as int32);
+        if p_is_digit(ch) || ch == "-" || ch == "+" || ch == "." || ch == "e" || ch == "E" {
+            p.pos += 1;
+        } else {
+            break;
+        }
+    }
+    let raw = p.text.substr(start as int32, (p.pos - start) as int32);
+    return json.from_f64(p_decimal(p, raw));
+}
+
+fn p_value(p: JParser) -> json {
+    p_ws(p);
+    if p.error.len() > 0 { return json.null(); }
+    if p.pos >= p.text.len() {
+        p_fail(p, "spine43: unexpected end of JSON");
+        return json.null();
+    }
+    let ch = p.text.substr(p.pos as int32, 1 as int32);
+    if ch == S43_OPEN_OBJ { return p_object(p); }
+    if ch == S43_OPEN_ARR { return p_array(p); }
+    if ch == S43_QUOTE { return p_string(p); }
+    if ch == "-" || p_is_digit(ch) { return p_number(p); }
+    if p_at(p, 4) == "true" { p.pos += 4; return json.from_bool(true); }
+    if p_at(p, 5) == "false" { p.pos += 5; return json.from_bool(false); }
+    if p_at(p, 4) == S43_NULL { p.pos += 4; return json.null(); }
+    p_fail(p, "spine43: unexpected character '" + ch + "' at byte " + to_string(p.pos));
+    return json.null();
+}
+
+fn p_object(p: JParser) -> json {
+    let o = json.object();
+    p.pos += 1;
+    p_ws(p);
+    if p.error.len() > 0 { return o; }
+    if p_at(p, 1) == "}" {
+        p.pos += 1;
+        return o;
+    }
+    while p.error.len() == 0 {
+        p_ws(p);
+        if p_at(p, 1) != S43_QUOTE {
+            p_fail(p, "spine43: expected object key at byte " + to_string(p.pos));
+            return o;
+        }
+        let keyv = p_string(p);
+        if p.error.len() > 0 { return o; }
+        let key = json.as_string(keyv);
+        p_ws(p);
+        if p_at(p, 1) != ":" {
+            p_fail(p, "spine43: expected ':' after key '" + key + "'");
+            return o;
+        }
+        p.pos += 1;
+        let v = p_value(p);
+        if p.error.len() > 0 { return o; }
+        json.put(o, key, v);
+        p_ws(p);
+        if p_at(p, 1) == "," {
+            p.pos += 1;
+        } else if p_at(p, 1) == "}" {
+            p.pos += 1;
+            return o;
+        } else {
+            p_fail(p, "spine43: expected ',' or '}' at byte " + to_string(p.pos));
+            return o;
+        }
+    }
+    return o;
+}
+
+fn p_array(p: JParser) -> json {
+    let a = json.array();
+    p.pos += 1;
+    p_ws(p);
+    if p.error.len() > 0 { return a; }
+    if p_at(p, 1) == "]" {
+        p.pos += 1;
+        return a;
+    }
+    var n: int64 = 0;
+    while p.error.len() == 0 {
+        let v = p_value(p);
+        if p.error.len() > 0 { return a; }
+        json.push(a, v);
+        n += 1;
+        p_ws(p);
+        if p_at(p, 1) == "," {
+            p.pos += 1;
+        } else if p_at(p, 1) == "]" {
+            p.pos += 1;
+            return a;
+        } else {
+            p_fail(p, "spine43: expected ',' or ']' at byte " + to_string(p.pos));
+            return a;
+        }
+    }
+    return a;
+}
+
+// ---------------------------------------------------------------------------
+// json tree helpers (portable across interpreter / native AOT)
+// ---------------------------------------------------------------------------
+
+fn jkind(j: json) -> int64 {
+    let s = json.stringify(j);
+    if s.len() == 0 { return 0; }
+    let h = s.substr(0 as int32, 1 as int32);
+    if h == S43_OPEN_OBJ { return 5; }
+    if h == S43_OPEN_ARR { return 4; }
+    if h == S43_QUOTE { return 3; }
+    if s == "true" || s == "false" { return 1; }
+    if s == S43_NULL { return 0; }
+    return 2;
+}
+
+fn jhas(j: json, key: string) -> bool {
+    if jkind(j) != 5 { return false; }
+    return json.has(j, key);
+}
+
+fn jf(p: JParser, j: json, key: string, dflt: float64) -> float64 {
+    if !jhas(j, key) { return dflt; }
+    let v = json.get(j, key);
+    if jkind(v) != 2 {
+        p_fail(p, "spine43: field '" + key + "' must be a number");
+        return dflt;
+    }
+    return json.as_f64(v);
+}
+
+fn ji(p: JParser, j: json, key: string, dflt: int64) -> int64 {
+    return jf(p, j, key, dflt as float64) as int64;
+}
+
+fn js(p: JParser, j: json, key: string, dflt: string) -> string {
+    if !jhas(j, key) { return dflt; }
+    let v = json.get(j, key);
+    if jkind(v) != 3 {
+        p_fail(p, "spine43: field '" + key + "' must be a string");
+        return dflt;
+    }
+    return json.as_string(v);
+}
+
+fn jb(p: JParser, j: json, key: string, dflt: bool) -> bool {
+    if !jhas(j, key) { return dflt; }
+    let v = json.get(j, key);
+    if jkind(v) != 1 {
+        p_fail(p, "spine43: field '" + key + "' must be a bool");
+        return dflt;
+    }
+    return json.as_bool(v);
+}
+
+fn jat(j: json, i: int64) -> json {
+    return json.get(j, "[" + to_string(i) + "]");
+}
+
+fn sorted_keys(j: json) -> List<string> {
+    let raw = json.keys(j);
+    let out: List<string> = list.new();
+    var i: int64 = 0;
+    while i < raw.len() {
+        out.push(raw[i as int32]);
+        i += 1;
+    }
+    i = 1;
+    while i < out.len() {
+        let k = out.get(i as int32);
+        var j = i - 1;
+        while j >= 0 && out.get(j as int32) > k {
+            out.set((j + 1) as int32, out.get(j as int32));
+            j -= 1;
+        }
+        out.set((j + 1) as int32, k);
+        i += 1;
+    }
+    return out;
+}
+
+fn reject_feature(p: JParser, j: json, key: string, label: string) {
+    if jhas(j, key) {
+        p_fail(p, "spine43: " + label + " unsupported [planned]: " + key);
+    }
+}
+
+fn parse_color(p: JParser, hex: string) -> int64 {
+    if hex.len() != 8 {
+        p_fail(p, "spine43: color must be 8 hex digits (rrggbbaa), got '" + hex + "'");
+        return -1;
+    }
+    var v: int64 = 0;
+    var i: int64 = 0;
+    while i < 8 {
+        let d = p_hex_digit(hex.substr(i as int32, 1 as int32));
+        if d < 0 {
+            p_fail(p, "spine43: invalid hex color '" + hex + "'");
+            return -1;
+        }
+        v = v * 16 + d;
+        i += 1;
+    }
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic data model
+// ---------------------------------------------------------------------------
+
+pub class BoneDef {
+    name: string;
+    parent: int64;
+    x: float64;
+    y: float64;
+    rotation: float64;
+    scale_x: float64;
+    scale_y: float64;
+    shear_x: float64;
+    shear_y: float64;
+}
+
+pub class SlotDef {
+    name: string;
+    bone: int64;
+    attachment_name: string;
+    color: int64;
+    blend: string;
+}
+
+pub class Attachment {
+    found: bool;
+    name: string;
+    slot_name: string;
+    kind: string;
+    path: string;
+    x: float64;
+    y: float64;
+    width: float64;
+    height: float64;
+    rotation: float64;
+    u0: float64;
+    v0: float64;
+    u1: float64;
+    v1: float64;
+    color: int64;
+    vertices: List<float64>;
+    weights: List<float64>;
+    indices: List<int64>;
+}
+
+fn blank_attachment() -> Attachment {
+    return new Attachment {
+        found: false, name: "", slot_name: "", kind: "", path: "",
+        x: 0.0, y: 0.0, width: 0.0, height: 0.0, rotation: 0.0,
+        u0: 0.0, v0: 0.0, u1: 0.0, v1: 0.0, color: -1,
+        vertices: list.new(), weights: list.new(), indices: list.new(),
+    };
+}
+
+pub class SkinDef {
+    name: string;
+    attachments: List<Attachment>;
+}
+
+pub class Key {
+    time: float64;
+    a: float64;
+    b: float64;
+}
+
+pub class Channel {
+    name: string;
+    keys: List<Key>;
+}
+
+pub class AnimBone {
+    bone: int64;
+    channels: List<Channel>;
+}
+
+pub class Animation {
+    name: string;
+    bones: List<AnimBone>;
+    duration: float64;
+}
+
+pub class Skeleton {
+    spine: string;
+    width: float64;
+    height: float64;
+    bones: List<BoneDef>;
+    slots: List<SlotDef>;
+    skins: List<SkinDef>;
+    draw_order: List<int64>;
+    animations: List<Animation>;
+}
+
+pub class LoadResult {
+    ok: bool;
+    skel: Skeleton;
+    error: string;
+}
+
+fn load_fail(msg: string) -> LoadResult {
+    return new LoadResult { ok: false, skel: new Skeleton {
+        spine: "", width: 0.0, height: 0.0, bones: list.new(), slots: list.new(),
+        skins: list.new(), draw_order: list.new(), animations: list.new(),
+    }, error: msg };
+}
+
+pub fn bone_index(skel: Skeleton, name: string) -> int64 {
+    var i: int64 = 0;
+    while i < skel.bones.len() {
+        if skel.bones.get(i as int32).name == name { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn slot_index(skel: Skeleton, name: string) -> int64 {
+    var i: int64 = 0;
+    while i < skel.slots.len() {
+        if skel.slots.get(i as int32).name == name { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn animation_index(skel: Skeleton, name: string) -> int64 {
+    var i: int64 = 0;
+    while i < skel.animations.len() {
+        if skel.animations.get(i as int32).name == name { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn attachment_at(skel: Skeleton, slot: int64, name: string) -> Attachment {
+    var s: int64 = 0;
+    while s < skel.skins.len() {
+        let skin = skel.skins.get(s as int32);
+        var i: int64 = 0;
+        while i < skin.attachments.len() {
+            let a = skin.attachments.get(i as int32);
+            if a.name == name && a.slot_name == skel.slots.get(slot as int32).name {
+                return a;
+            }
+            i += 1;
+        }
+        s += 1;
+    }
+    return blank_attachment();
+}
+
+// ---------------------------------------------------------------------------
+// Spine 4.3 JSON subset loader. Every unsupported feature fails loudly.
+// ---------------------------------------------------------------------------
+
+fn parse_attachment(p: JParser, a: json, slot_name: string) -> Attachment {
+    let out = blank_attachment();
+    out.slot_name = slot_name;
+    out.name = js(p, a, "name", "");
+    out.kind = js(p, a, "type", "region");
+    reject_feature(p, a, "sequence", "sequence attachments");
+    reject_feature(p, a, "vertices", "mesh vertices / weights");
+    reject_feature(p, a, "triangles", "mesh triangle indices");
+    reject_feature(p, a, "weights", "mesh weights");
+    if p.error.len() > 0 { return out; }
+    if out.kind == "mesh" || out.kind == "weightedmesh" {
+        p_fail(p, "spine43: mesh / weightedmesh attachments unsupported [planned]");
+        return out;
+    }
+    if out.kind == "path" {
+        p_fail(p, "spine43: path attachments unsupported [planned]");
+        return out;
+    }
+    if out.kind != "region" {
+        p_fail(p, "spine43: attachment type '" + out.kind + "' unsupported (only region)");
+        return out;
+    }
+    out.path = js(p, a, "path", "");
+    out.x = jf(p, a, "x", 0.0);
+    out.y = jf(p, a, "y", 0.0);
+    out.width = jf(p, a, "width", 0.0);
+    out.height = jf(p, a, "height", 0.0);
+    out.rotation = jf(p, a, "rotation", 0.0);
+    let ch = parse_color(p, js(p, a, "color", "ffffffff"));
+    if p.error.len() > 0 { return out; }
+    out.color = ch;
+    out.u0 = 0.0;
+    out.v0 = 0.0;
+    out.u1 = out.width / S43_PAGE;
+    out.v1 = out.height / S43_PAGE;
+    out.found = true;
+    return out;
+}
+
+fn parse_channels(p: JParser, bd: json, out: AnimBone) {
+    let names = sorted_keys(bd);
+    var i: int64 = 0;
+    while i < names.len() && p.error.len() == 0 {
+        let name = names.get(i as int32);
+        if name != "translate" && name != "rotate" && name != "scale" && name != "shear" {
+            p_fail(p, "spine43: bone timeline '" + name + "' unsupported [planned]");
+            return;
+        }
+        let frames = json.get(bd, name);
+        if jkind(frames) != 4 {
+            p_fail(p, "spine43: '" + name + "' timeline must be an array");
+            return;
+        }
+        let ch = new Channel { name: name, keys: list.new() };
+        var k: int64 = 0;
+        var last: float64 = -1.0;
+        while k < json.len(frames) && p.error.len() == 0 {
+            let f = jat(frames, k);
+            if jkind(f) != 5 {
+                p_fail(p, "spine43: '" + name + "' keyframe must be an object");
+                return;
+            }
+            let curve = js(p, f, "curve", "linear");
+            if curve != "linear" {
+                p_fail(p, "spine43: '" + name + "' curve '" + curve + "' unsupported [planned]");
+                return;
+            }
+            let t = jf(p, f, "time", -1.0);
+            if t < 0.0 {
+                p_fail(p, "spine43: keyframe missing non-negative 'time'");
+                return;
+            }
+            if t < last {
+                p_fail(p, "spine43: keyframes must be sorted by time");
+                return;
+            }
+            last = t;
+            var av = 0.0;
+            var bv = 0.0;
+            if name == "rotate" {
+                av = jf(p, f, "angle", 0.0);
+            } else {
+                av = jf(p, f, "x", 0.0);
+                bv = jf(p, f, "y", 0.0);
+            }
+            ch.keys.push(new Key { time: t, a: av, b: bv });
+            k += 1;
+        }
+        out.channels.push(ch);
+        i += 1;
+    }
+}
+
+fn parse_animation(p: JParser, name: string, a: json) -> Animation {
+    let out = new Animation { name: name, bones: list.new(), duration: 0.0 };
+    reject_feature(p, a, "events", "animation events");
+    reject_feature(p, a, "drawOrder", "draw order timelines");
+    reject_feature(p, a, "attachments", "attachment timelines");
+    reject_feature(p, a, "deform", "mesh deformation timelines");
+    reject_feature(p, a, "slots", "slot timelines");
+    reject_feature(p, a, "boneConstraints", "constraint timelines");
+    if p.error.len() > 0 { return out; }
+    if jhas(a, "bones") {
+        let bs = json.get(a, "bones");
+        if jkind(bs) != 5 {
+            p_fail(p, "spine43: animation 'bones' must be an object");
+            return out;
+        }
+        let names = sorted_keys(bs);
+        var i: int64 = 0;
+        while i < names.len() && p.error.len() == 0 {
+            let bn = names.get(i as int32);
+            let anim_bone = new AnimBone { bone: -1, channels: list.new() };
+            // Placeholder resolved in skeleton_load() after all bones exist.
+            anim_bone.channels.push(new Channel { name: "@bone:" + bn, keys: list.new() });
+            let bd = json.get(bs, bn);
+            if jkind(bd) != 5 {
+                p_fail(p, "spine43: bone timeline '" + bn + "' must be an object");
+                return out;
+            }
+            parse_channels(p, bd, anim_bone);
+            out.bones.push(anim_bone);
+            i += 1;
+        }
+    }
+    return out;
+}
+
+pub fn skeleton_load(text: string) -> LoadResult {
+    var p = new JParser { text: text, pos: 0, error: "" };
+    let root = p_value(p);
+    if p.error.len() > 0 { return load_fail(p.error); }
+    p_ws(p);
+    if p.pos != p.text.len() {
+        return load_fail("spine43: trailing data at byte " + to_string(p.pos));
+    }
+    if jkind(root) != 5 {
+        return load_fail("spine43: document root must be an object");
+    }
+    reject_feature(p, root, "ik", "IK constraints");
+    reject_feature(p, root, "transform", "transform constraints");
+    reject_feature(p, root, "path", "path constraints");
+    reject_feature(p, root, "physics", "physics constraints");
+    reject_feature(p, root, "sequences", "sequence attachments");
+    reject_feature(p, root, "drawOrder", "draw order timelines");
+    if p.error.len() > 0 { return load_fail(p.error); }
+
+    let skel = new Skeleton {
+        spine: "", width: 0.0, height: 0.0, bones: list.new(), slots: list.new(),
+        skins: list.new(), draw_order: list.new(), animations: list.new(),
+    };
+    if !jhas(root, "skeleton") || jkind(json.get(root, "skeleton")) != 5 {
+        return load_fail("spine43: missing 'skeleton' object");
+    }
+    let meta = json.get(root, "skeleton");
+    skel.spine = js(p, meta, "spine", "");
+    if skel.spine.len() < 3 || skel.spine.substr(0 as int32, 3 as int32) != "4.3" {
+        return load_fail("spine43: only Spine 4.3.x JSON is supported, got '" + skel.spine + "'");
+    }
+    skel.width = jf(p, meta, "width", 0.0);
+    skel.height = jf(p, meta, "height", 0.0);
+
+    if !jhas(root, "bones") || jkind(json.get(root, "bones")) != 4 {
+        return load_fail("spine43: missing 'bones' array");
+    }
+    let bones = json.get(root, "bones");
+    var i: int64 = 0;
+    while i < json.len(bones) && p.error.len() == 0 {
+        let b = jat(bones, i);
+        if jkind(b) != 5 {
+            p_fail(p, "spine43: bone entry must be an object");
+            break;
+        }
+        reject_feature(p, b, "constraints", "bone constraints");
+        let name = js(p, b, "name", "");
+        if name.len() == 0 {
+            p_fail(p, "spine43: bone missing 'name'");
+            break;
+        }
+        if bone_index(skel, name) >= 0 {
+            p_fail(p, "spine43: duplicate bone name '" + name + "'");
+            break;
+        }
+        let parent_name = js(p, b, "parent", "");
+        var parent: int64 = -1;
+        if parent_name.len() > 0 {
+            parent = bone_index(skel, parent_name);
+            if parent < 0 {
+                p_fail(p, "spine43: bone '" + name + "' references unknown parent '" + parent_name + "'");
+                break;
+            }
+        }
+        let mode = js(p, b, "transform", "normal");
+        if mode != "normal" {
+            p_fail(p, "spine43: bone transform mode '" + mode + "' unsupported [planned]");
+            break;
+        }
+        let bone = new BoneDef {
+            name: name, parent: parent,
+            x: jf(p, b, "x", 0.0), y: jf(p, b, "y", 0.0),
+            rotation: jf(p, b, "rotation", 0.0),
+            scale_x: jf(p, b, "scaleX", 1.0), scale_y: jf(p, b, "scaleY", 1.0),
+            shear_x: jf(p, b, "shearX", 0.0), shear_y: jf(p, b, "shearY", 0.0),
+        };
+        skel.bones.push(bone);
+        i += 1;
+    }
+    if p.error.len() > 0 { return load_fail(p.error); }
+
+    if jhas(root, "slots") {
+        let slots = json.get(root, "slots");
+        if jkind(slots) != 4 {
+            return load_fail("spine43: 'slots' must be an array");
+        }
+        i = 0;
+        while i < json.len(slots) && p.error.len() == 0 {
+            let s = jat(slots, i);
+            if jkind(s) != 5 {
+                p_fail(p, "spine43: slot entry must be an object");
+                break;
+            }
+            let name = js(p, s, "name", "");
+            if name.len() == 0 { p_fail(p, "spine43: slot missing 'name'"); break; }
+            if slot_index(skel, name) >= 0 {
+                p_fail(p, "spine43: duplicate slot name '" + name + "'");
+                break;
+            }
+            let bone_name = js(p, s, "bone", "");
+            let bi = bone_index(skel, bone_name);
+            if bi < 0 {
+                p_fail(p, "spine43: slot '" + name + "' references unknown bone '" + bone_name + "'");
+                break;
+            }
+            let blend = js(p, s, "blend", "normal");
+            if blend != "normal" {
+                p_fail(p, "spine43: slot blend mode '" + blend + "' unsupported [planned]");
+                break;
+            }
+            if jhas(s, "visible") && !jb(p, s, "visible", true) {
+                p_fail(p, "spine43: hidden slots unsupported [planned]");
+                break;
+            }
+            let col = parse_color(p, js(p, s, "color", "ffffffff"));
+            skel.slots.push(new SlotDef {
+                name: name, bone: bi, attachment_name: js(p, s, "attachment", ""),
+                color: col, blend: blend,
+            });
+            skel.draw_order.push(skel.slots.len() - 1);
+            i += 1;
+        }
+        if p.error.len() > 0 { return load_fail(p.error); }
+    }
+
+    if jhas(root, "skins") {
+        let skins = json.get(root, "skins");
+        if jkind(skins) != 4 && jkind(skins) != 5 {
+            return load_fail("spine43: 'skins' must be an array (Spine 4.x)");
+        }
+        let skin_list: List<json> = list.new();
+        if jkind(skins) == 4 {
+            i = 0;
+            while i < json.len(skins) {
+                skin_list.push(jat(skins, i));
+                i += 1;
+            }
+        } else {
+            skin_list.push(skins);
+        }
+        i = 0;
+        while i < skin_list.len() && p.error.len() == 0 {
+            let sk = skin_list.get(i as int32);
+            if jkind(sk) != 5 {
+                p_fail(p, "spine43: skin entry must be an object");
+                break;
+            }
+            let skin = new SkinDef { name: js(p, sk, "name", "default"), attachments: list.new() };
+            reject_feature(p, sk, "sequences", "sequence attachments");
+            if jhas(sk, "attachments") {
+                let atts = json.get(sk, "attachments");
+                if jkind(atts) != 5 {
+                    p_fail(p, "spine43: skin 'attachments' must be an object");
+                    break;
+                }
+                let slot_names = sorted_keys(atts);
+                var si: int64 = 0;
+                while si < slot_names.len() && p.error.len() == 0 {
+                    let sn = slot_names.get(si as int32);
+                    let by_name = json.get(atts, sn);
+                    if jkind(by_name) != 5 {
+                        p_fail(p, "spine43: attachments of slot '" + sn + "' must be an object");
+                        break;
+                    }
+                    let att_names = sorted_keys(by_name);
+                    var ai: int64 = 0;
+                    while ai < att_names.len() && p.error.len() == 0 {
+                        let an = att_names.get(ai as int32);
+                        let obj = json.get(by_name, an);
+                        if jkind(obj) != 5 {
+                            p_fail(p, "spine43: attachment '" + an + "' must be an object");
+                            break;
+                        }
+                        let att = parse_attachment(p, obj, sn);
+                        att.name = an;
+                        skin.attachments.push(att);
+                        ai += 1;
+                    }
+                    si += 1;
+                }
+            }
+            skel.skins.push(skin);
+            i += 1;
+        }
+        if p.error.len() > 0 { return load_fail(p.error); }
+    }
+
+    if jhas(root, "animations") {
+        let anims = json.get(root, "animations");
+        if jkind(anims) != 5 {
+            return load_fail("spine43: 'animations' must be an object");
+        }
+        let names = sorted_keys(anims);
+        i = 0;
+        while i < names.len() && p.error.len() == 0 {
+            let an = names.get(i as int32);
+            let aj = json.get(anims, an);
+            if jkind(aj) != 5 {
+                p_fail(p, "spine43: animation '" + an + "' must be an object");
+                break;
+            }
+            let anim = parse_animation(p, an, aj);
+            var bi: int64 = 0;
+            while bi < anim.bones.len() {
+                let ab = anim.bones.get(bi as int32);
+                let marker = ab.channels.get(0 as int32);
+                let bn = marker.name.substr(6 as int32, (marker.name.len() - 6) as int32);
+                let resolved = bone_index(skel, bn);
+                if resolved < 0 {
+                    p_fail(p, "spine43: animation '" + an + "' references unknown bone '" + bn + "'");
+                    break;
+                }
+                ab.bone = resolved;
+                ab.channels.remove(0 as int32);
+                var ci: int64 = 0;
+                while ci < ab.channels.len() {
+                    let ch = ab.channels.get(ci as int32);
+                    var ki: int64 = 0;
+                    while ki < ch.keys.len() {
+                        let k = ch.keys.get(ki as int32);
+                        if k.time > anim.duration { anim.duration = k.time; }
+                        ki += 1;
+                    }
+                    ci += 1;
+                }
+                bi += 1;
+            }
+            skel.animations.push(anim);
+            i += 1;
+        }
+        if p.error.len() > 0 { return load_fail(p.error); }
+    }
+    return new LoadResult { ok: true, skel: skel, error: "" };
+}
+
+// ---------------------------------------------------------------------------
+// Normalized JSON output (pure serialization; used for parse round-trips)
+// ---------------------------------------------------------------------------
+
+fn key_num(o: json, k: string, v: float64) { json.put(o, k, json.from_f64(v)); }
+fn key_str(o: json, k: string, v: string) { json.put(o, k, json.from_string(v)); }
+
+pub fn skeleton_to_json(skel: Skeleton) -> string {
+    let root = json.object();
+    let meta = json.object();
+    key_str(meta, "spine", skel.spine);
+    key_num(meta, "width", skel.width);
+    key_num(meta, "height", skel.height);
+    json.put(root, "skeleton", meta);
+
+    let bones = json.array();
+    var i: int64 = 0;
+    while i < skel.bones.len() {
+        let b = skel.bones.get(i as int32);
+        let o = json.object();
+        key_str(o, "name", b.name);
+        if b.parent >= 0 { key_str(o, "parent", skel.bones.get(b.parent as int32).name); }
+        key_num(o, "x", b.x);
+        key_num(o, "y", b.y);
+        key_num(o, "rotation", b.rotation);
+        key_num(o, "scaleX", b.scale_x);
+        key_num(o, "scaleY", b.scale_y);
+        key_num(o, "shearX", b.shear_x);
+        key_num(o, "shearY", b.shear_y);
+        json.push(bones, o);
+        i += 1;
+    }
+    json.put(root, "bones", bones);
+
+    let slots = json.array();
+    i = 0;
+    while i < skel.slots.len() {
+        let s = skel.slots.get(i as int32);
+        let o = json.object();
+        key_str(o, "name", s.name);
+        key_str(o, "bone", skel.bones.get(s.bone as int32).name);
+        key_str(o, "attachment", s.attachment_name);
+        key_str(o, "color", color_hex(s.color));
+        json.push(slots, o);
+        i += 1;
+    }
+    json.put(root, "slots", slots);
+
+    let skins = json.array();
+    i = 0;
+    while i < skel.skins.len() {
+        let skin = skel.skins.get(i as int32);
+        let so = json.object();
+        key_str(so, "name", skin.name);
+        // Interpreter json.put copies nested values, native AOT keeps them by
+        // reference. Re-put after each nested edit so both backends agree.
+        let atts = json.object();
+        var j: int64 = 0;
+        while j < skin.attachments.len() {
+            let a = skin.attachments.get(j as int32);
+            var slot_o = json.get(atts, a.slot_name);
+            if jkind(slot_o) != 5 {
+                slot_o = json.object();
+            }
+            let ao = json.object();
+            key_str(ao, "type", a.kind);
+            key_str(ao, "path", a.path);
+            key_num(ao, "x", a.x);
+            key_num(ao, "y", a.y);
+            key_num(ao, "width", a.width);
+            key_num(ao, "height", a.height);
+            key_num(ao, "rotation", a.rotation);
+            key_str(ao, "color", color_hex(a.color));
+            json.put(slot_o, a.name, ao);
+            json.put(atts, a.slot_name, slot_o);
+            j += 1;
+        }
+        json.put(so, "attachments", atts);
+        json.push(skins, so);
+        i += 1;
+    }
+    json.put(root, "skins", skins);
+
+    let anims = json.object();
+    i = 0;
+    while i < skel.animations.len() {
+        let anim = skel.animations.get(i as int32);
+        let ao = json.object();
+        let bs = json.object();
+        var bi: int64 = 0;
+        while bi < anim.bones.len() {
+            let ab = anim.bones.get(bi as int32);
+            let bo = json.object();
+            var ci: int64 = 0;
+            while ci < ab.channels.len() {
+                let ch = ab.channels.get(ci as int32);
+                let ks = json.array();
+                var ki: int64 = 0;
+                while ki < ch.keys.len() {
+                    let k = ch.keys.get(ki as int32);
+                    let ko = json.object();
+                    key_num(ko, "time", k.time);
+                    if ch.name == "rotate" {
+                        key_num(ko, "angle", k.a);
+                    } else {
+                        key_num(ko, "x", k.a);
+                        key_num(ko, "y", k.b);
+                    }
+                    json.push(ks, ko);
+                    ki += 1;
+                }
+                json.put(bo, ch.name, ks);
+                ci += 1;
+            }
+            json.put(bs, skel.bones.get(ab.bone as int32).name, bo);
+            bi += 1;
+        }
+        json.put(ao, "bones", bs);
+        json.put(anims, anim.name, ao);
+        i += 1;
+    }
+    json.put(root, "animations", anims);
+    return json.stringify(root);
+}
+
+fn hex_char(d: int64) -> string {
+    if d < 10 { return to_string(d); }
+    if d == 10 { return "a"; }
+    if d == 11 { return "b"; }
+    if d == 12 { return "c"; }
+    if d == 13 { return "d"; }
+    if d == 14 { return "e"; }
+    return "f";
+}
+
+fn color_hex(color: int64) -> string {
+    var v = color;
+    if v < 0 { return "ffffffff"; }
+    var out = "";
+    var div: int64 = 268435456; // 16^7, highest nibble of an 8-digit RGBA hex
+    while div > 0 {
+        let d = v / div % 16;
+        out = out + hex_char(d);
+        div = div / 16;
+    }
+    return out;
+}
+
+pub fn skeleton_summary(skel: Skeleton) -> string {
+    return "spine=" + skel.spine
+        + " bones=" + to_string(skel.bones.len())
+        + " slots=" + to_string(skel.slots.len())
+        + " skins=" + to_string(skel.skins.len())
+        + " attachments=" + to_string(attachment_count(skel))
+        + " anims=" + to_string(skel.animations.len())
+        + " draw_order=" + to_string(skel.draw_order.len());
+}
+
+fn attachment_count(skel: Skeleton) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while i < skel.skins.len() {
+        n += skel.skins.get(i as int32).attachments.len();
+        i += 1;
+    }
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// Pose, animation sampling, multi-track fixed-point blending
+// ---------------------------------------------------------------------------
+
+pub class LocalPose {
+    x: float64;
+    y: float64;
+    rotation: float64;
+    scale_x: float64;
+    scale_y: float64;
+    shear_x: float64;
+    shear_y: float64;
+}
+
+pub class Pose {
+    local: List<LocalPose>;
+    world: List<bmath.Mat4>;
+    local_m: bmath.Mat4;
+    error: string;
+}
+
+pub class Track {
+    index: int64;
+    anim: int64;
+    time: float64;
+    loop: bool;
+    alpha: float64;
+    active: bool;
+}
+
+pub class State {
+    tracks: List<Track>;
+    pose: Pose;
+    scratch: Pose;
+    error: string;
+}
+
+fn blank_mat() -> bmath.Mat4 {
+    let m: List<float64> = list.new();
+    var i: int64 = 0;
+    while i < 16 {
+        m.push(0.0);
+        i += 1;
+    }
+    return new bmath.Mat4 { m: m };
+}
+
+fn mat_copy(dst: bmath.Mat4, src: bmath.Mat4) {
+    var i: int64 = 0;
+    while i < 16 {
+        dst.m.set(i as int32, src.m.get(i as int32));
+        i += 1;
+    }
+}
+
+pub fn pose_new(skel: Skeleton) -> Pose {
+    let locals: List<LocalPose> = list.new();
+    let worlds: List<bmath.Mat4> = list.new();
+    var i: int64 = 0;
+    while i < skel.bones.len() {
+        locals.push(new LocalPose { x: 0.0, y: 0.0, rotation: 0.0, scale_x: 1.0, scale_y: 1.0, shear_x: 0.0, shear_y: 0.0 });
+        worlds.push(blank_mat());
+        i += 1;
+    }
+    return new Pose { local: locals, world: worlds, local_m: blank_mat(), error: "" };
+}
+
+pub fn pose_reset(pose: Pose, skel: Skeleton) {
+    var i: int64 = 0;
+    while i < skel.bones.len() {
+        let b = skel.bones.get(i as int32);
+        let l = pose.local.get(i as int32);
+        l.x = b.x; l.y = b.y; l.rotation = b.rotation;
+        l.scale_x = b.scale_x; l.scale_y = b.scale_y;
+        l.shear_x = b.shear_x; l.shear_y = b.shear_y;
+        i += 1;
+    }
+    pose.error = "";
+}
+
+fn local_matrix(pose: Pose, l: LocalPose) -> bmath.Mat4 {
+    let r = bmath.rad(l.rotation);
+    let c = math.cos(r);
+    let s = math.sin(r);
+    let m = pose.local_m;
+    m.m.set(0, c * l.scale_x - s * l.shear_y);
+    m.m.set(1, s * l.scale_x + c * l.shear_y);
+    m.m.set(2, 0.0);
+    m.m.set(3, 0.0);
+    m.m.set(4, c * l.shear_x - s * l.scale_y);
+    m.m.set(5, s * l.shear_x + c * l.scale_y);
+    m.m.set(6, 0.0);
+    m.m.set(7, 0.0);
+    m.m.set(8, 0.0);
+    m.m.set(9, 0.0);
+    m.m.set(10, 1.0);
+    m.m.set(11, 0.0);
+    m.m.set(12, l.x);
+    m.m.set(13, l.y);
+    m.m.set(14, 0.0);
+    m.m.set(15, 1.0);
+    return m;
+}
+
+pub fn pose_update_world(pose: Pose, skel: Skeleton) {
+    var i: int64 = 0;
+    while i < skel.bones.len() {
+        let lm = local_matrix(pose, pose.local.get(i as int32));
+        let parent = skel.bones.get(i as int32).parent;
+        if parent < 0 {
+            mat_copy(pose.world.get(i as int32), lm);
+        } else {
+            let prod = bmath.mat4_mul(pose.world.get(parent as int32), lm);
+            mat_copy(pose.world.get(i as int32), prod);
+        }
+        i += 1;
+    }
+}
+
+pub fn world_matrix(pose: Pose, skel: Skeleton, bone: int64) -> bmath.Mat4 {
+    pose_update_world(pose, skel);
+    return pose.world.get(bone as int32);
+}
+
+fn angle_delta(from: float64, to: float64) -> float64 {
+    var d = to - from;
+    while d > 180.0 { d -= 360.0; }
+    while d < -180.0 { d += 360.0; }
+    return d;
+}
+
+fn mix_fixed(a: float64, b: float64, alpha1000: int64) -> float64 {
+    if alpha1000 <= 0 { return a; }
+    if alpha1000 >= S43_ALPHA_ONE { return b; }
+    let ai = (a * (S43_ALPHA_ONE as float64) + 0.5) as int64;
+    let bi = (b * (S43_ALPHA_ONE as float64) + 0.5) as int64;
+    let v = (ai * (S43_ALPHA_ONE - alpha1000) + bi * alpha1000 + S43_ALPHA_ONE / 2) / S43_ALPHA_ONE;
+    return v as float64 / (S43_ALPHA_ONE as float64);
+}
+
+fn mix_angle_fixed(a: float64, b: float64, alpha1000: int64) -> float64 {
+    if alpha1000 <= 0 { return a; }
+    if alpha1000 >= S43_ALPHA_ONE { return b; }
+    let di = (angle_delta(a, b) * (S43_ALPHA_ONE as float64) + 0.5) as int64;
+    let v = (di * alpha1000 + S43_ALPHA_ONE / 2) / S43_ALPHA_ONE;
+    return a + v as float64 / (S43_ALPHA_ONE as float64);
+}
+
+pub fn alpha_to_fixed(alpha: float64) -> int64 {
+    var a = (alpha * (S43_ALPHA_ONE as float64)) as int64;
+    if a < 0 { a = 0; }
+    if a > S43_ALPHA_ONE { a = S43_ALPHA_ONE; }
+    return a;
+}
+
+fn sample_channel(ch: Channel, time: float64) -> [float64] {
+    let n = ch.keys.len();
+    if n == 0 { return [0.0, 0.0]; }
+    let first = ch.keys.get(0 as int32);
+    if time <= first.time { return [first.a, first.b]; }
+    let last = ch.keys.get((n - 1) as int32);
+    if time >= last.time { return [last.a, last.b]; }
+    var i: int64 = 0;
+    while i < n - 1 {
+        let k0 = ch.keys.get(i as int32);
+        let k1 = ch.keys.get((i + 1) as int32);
+        if time >= k0.time && time <= k1.time {
+            let u = (time - k0.time) / (k1.time - k0.time);
+            return [k0.a + (k1.a - k0.a) * u, k0.b + (k1.b - k0.b) * u];
+        }
+        i += 1;
+    }
+    return [last.a, last.b];
+}
+
+fn sample_animation(skel: Skeleton, anim: Animation, time: float64, out: Pose) {
+    pose_reset(out, skel);
+    var i: int64 = 0;
+    while i < anim.bones.len() {
+        let ab = anim.bones.get(i as int32);
+        let l = out.local.get(ab.bone as int32);
+        var ci: int64 = 0;
+        while ci < ab.channels.len() {
+            let ch = ab.channels.get(ci as int32);
+            let v = sample_channel(ch, time);
+            if ch.name == "translate" {
+                l.x = v[0]; l.y = v[1];
+            } else if ch.name == "rotate" {
+                l.rotation = v[0];
+            } else if ch.name == "scale" {
+                l.scale_x = v[0]; l.scale_y = v[1];
+            } else if ch.name == "shear" {
+                l.shear_x = v[0]; l.shear_y = v[1];
+            }
+            ci += 1;
+        }
+        i += 1;
+    }
+}
+
+fn pose_blend(base: Pose, other: Pose, alpha1000: int64) {
+    var i: int64 = 0;
+    while i < base.local.len() {
+        let x = base.local.get(i as int32);
+        let y = other.local.get(i as int32);
+        x.x = mix_fixed(x.x, y.x, alpha1000);
+        x.y = mix_fixed(x.y, y.y, alpha1000);
+        x.rotation = mix_angle_fixed(x.rotation, y.rotation, alpha1000);
+        x.scale_x = mix_fixed(x.scale_x, y.scale_x, alpha1000);
+        x.scale_y = mix_fixed(x.scale_y, y.scale_y, alpha1000);
+        x.shear_x = mix_fixed(x.shear_x, y.shear_x, alpha1000);
+        x.shear_y = mix_fixed(x.shear_y, y.shear_y, alpha1000);
+        i += 1;
+    }
+}
+
+pub fn state_new(skel: Skeleton) -> State {
+    let tracks: List<Track> = list.new();
+    var i: int64 = 0;
+    while i < 8 {
+        tracks.push(new Track { index: i, anim: -1, time: 0.0, loop: false, alpha: 1.0, active: false });
+        i += 1;
+    }
+    return new State { tracks: tracks, pose: pose_new(skel), scratch: pose_new(skel), error: "" };
+}
+
+pub fn state_set_track(st: State, skel: Skeleton, index: int64, name: string, time: float64, loop: bool, alpha: float64) -> bool {
+    if index < 0 || index >= st.tracks.len() {
+        st.error = "spine43: track index out of range";
+        return false;
+    }
+    let ai = animation_index(skel, name);
+    if ai < 0 {
+        st.error = "spine43: unknown animation '" + name + "'";
+        return false;
+    }
+    let t = st.tracks.get(index as int32);
+    t.anim = ai;
+    t.time = time;
+    t.loop = loop;
+    t.alpha = alpha;
+    t.active = true;
+    st.error = "";
+    return true;
+}
+
+pub fn state_clear_track(st: State, index: int64) {
+    if index < 0 || index >= st.tracks.len() { return; }
+    let t = st.tracks.get(index as int32);
+    t.active = false;
+    t.anim = -1;
+}
+
+pub fn state_sample(st: State, skel: Skeleton) -> bool {
+    st.error = "";
+    pose_reset(st.pose, skel);
+    var i: int64 = 0;
+    while i < st.tracks.len() {
+        let t = st.tracks.get(i as int32);
+        if t.active {
+            if t.anim < 0 || t.anim >= skel.animations.len() {
+                st.error = "spine43: stale track animation index";
+                return false;
+            }
+            let anim = skel.animations.get(t.anim as int32);
+            var time = t.time;
+            if time < 0.0 { time = 0.0; }
+            if t.loop {
+                if anim.duration > 0.0 {
+                    time = time - math.floor(time / anim.duration) * anim.duration;
+                } else {
+                    time = 0.0;
+                }
+            } else if time > anim.duration {
+                time = anim.duration;
+            }
+            sample_animation(skel, anim, time, st.scratch);
+            pose_blend(st.pose, st.scratch, alpha_to_fixed(t.alpha));
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Minimal software triangle rasterizer (UI batch only handles quads/glyphs)
+// ---------------------------------------------------------------------------
+
+pub class Atlas {
+    w: int64;
+    h: int64;
+    rgb: List<int64>;
+}
+
+pub fn atlas_new(w: int64, h: int64) -> Atlas {
+    let rgb: List<int64> = list.new();
+    let pal: List<int64> = list.new();
+    pal.push(200 * 65536 + 70 * 256 + 40);
+    pal.push(50 * 65536 + 180 * 256 + 110);
+    pal.push(70 * 65536 + 110 * 256 + 220);
+    pal.push(220 * 65536 + 190 * 256 + 60);
+    var y: int64 = 0;
+    while y < h {
+        var x: int64 = 0;
+        while x < w {
+            let tile = ((x / 8) + (y / 8)) % 4;
+            let g = (x % 8) * 3 + (y % 8) * 2;
+            let base = pal.get(tile as int32);
+            let r = (base / 65536) % 256 + g;
+            let gg = (base / 256) % 256 + g;
+            let b = base % 256 + g;
+            rgb.push(image.pack_rgb(r, gg, b));
+            x += 1;
+        }
+        y += 1;
+    }
+    return new Atlas { w: w, h: h, rgb: rgb };
+}
+
+pub class RenderStats {
+    triangles: int64;
+    pixels: int64;
+    hash: int64;
+    vertices: int64;
+}
+
+fn edge(ax: float64, ay: float64, bx: float64, by: float64, px: float64, py: float64) -> float64 {
+    return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+}
+
+fn rgba_part(c: int64, shift: float64) -> int64 {
+    return c / (math.pow(2.0, shift) as int64) % 256;
+}
+
+fn raster_tri(img: image.Image, atlas: Atlas, st: RenderStats,
+              ax: float64, ay: float64, ua: float64, va: float64,
+              bx: float64, by: float64, ub: float64, vb: float64,
+              cx: float64, cy: float64, uc: float64, vc: float64,
+              r: int64, g: int64, b: int64, alpha: int64) {
+    let area0 = edge(ax, ay, bx, by, cx, cy);
+    if math.abs(area0) < 0.000001 { return; }
+    st.triangles += 1;
+    var area = area0;
+    var x0f = ax;
+    var x1f = ax;
+    var y0f = ay;
+    var y1f = ay;
+    if bx < x0f { x0f = bx; }
+    if cx < x0f { x0f = cx; }
+    if bx > x1f { x1f = bx; }
+    if cx > x1f { x1f = cx; }
+    if by < y0f { y0f = by; }
+    if cy < y0f { y0f = cy; }
+    if by > y1f { y1f = by; }
+    if cy > y1f { y1f = cy; }
+    var x0: int64 = x0f as int64;
+    var y0: int64 = y0f as int64;
+    var x1: int64 = x1f as int64;
+    var y1: int64 = y1f as int64;
+    if x0 < 0 { x0 = 0; }
+    if y0 < 0 { y0 = 0; }
+    if x1 >= img.w { x1 = img.w - 1; }
+    if y1 >= img.h { y1 = img.h - 1; }
+    if x1 < x0 || y1 < y0 { return; }
+    if area < 0.0 { area = -area; }
+    var py: int64 = y0;
+    while py <= y1 {
+        let sy = py as float64 + 0.5;
+        var px: int64 = x0;
+        while px <= x1 {
+            let sx = px as float64 + 0.5;
+            var w0 = edge(bx, by, cx, cy, sx, sy);
+            var w1 = edge(cx, cy, ax, ay, sx, sy);
+            var w2 = edge(ax, ay, bx, by, sx, sy);
+            if area0 < 0.0 {
+                w0 = -w0; w1 = -w1; w2 = -w2;
+            }
+            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                let wa = w0 / area;
+                let wb = w1 / area;
+                let wc = w2 / area;
+                let u = ua * wa + ub * wb + uc * wc;
+                let v = va * wa + vb * wb + vc * wc;
+                var tx = (u * (atlas.w - 1) as float64) as int64;
+                var ty = (v * (atlas.h - 1) as float64) as int64;
+                if tx < 0 { tx = 0; }
+                if ty < 0 { ty = 0; }
+                if tx >= atlas.w { tx = atlas.w - 1; }
+                if ty >= atlas.h { ty = atlas.h - 1; }
+                let tex = atlas.rgb.get((ty * atlas.w + tx) as int32);
+                let tr = rgba_part(tex, 16.0) * r / 255;
+                let tg = rgba_part(tex, 8.0) * g / 255;
+                let tb = rgba_part(tex, 0.0) * b / 255;
+                image.blend(img, px, py, tr, tg, tb, alpha);
+                st.pixels += 1;
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
+pub fn render(skel: Skeleton, pose: Pose, img: image.Image, atlas: Atlas) -> RenderStats {
+    image.clear(img, 6, 8, 14);
+    let st = new RenderStats { triangles: 0, pixels: 0, hash: 0, vertices: 0 };
+    pose_update_world(pose, skel);
+    var d: int64 = 0;
+    while d < skel.draw_order.len() {
+        let si = skel.draw_order.get(d as int32);
+        let slot = skel.slots.get(si as int32);
+        if slot.attachment_name.len() == 0 {
+            d += 1;
+            continue;
+        }
+        let att = attachment_at(skel, si, slot.attachment_name);
+        if !att.found || att.width <= 0.0 || att.height <= 0.0 {
+            d += 1;
+            continue;
+        }
+        let m = pose.world.get(slot.bone as int32);
+        let half_w = att.width / 2.0;
+        let half_h = att.height / 2.0;
+        let ar = bmath.rad(att.rotation);
+        let ca = math.cos(ar);
+        let sa = math.sin(ar);
+        let pts: List<bmath.Vec4> = list.new();
+        let uvs: List<bmath.Vec2> = list.new();
+        let corners: List<bmath.Vec2> = list.new();
+        corners.push(bmath.v2(-half_w, -half_h));
+        corners.push(bmath.v2(half_w, -half_h));
+        corners.push(bmath.v2(half_w, half_h));
+        corners.push(bmath.v2(-half_w, half_h));
+        var i: int64 = 0;
+        while i < 4 {
+            let c = corners.get(i as int32);
+            let lx = c.x * ca - c.y * sa + att.x;
+            let ly = c.x * sa + c.y * ca + att.y;
+            pts.push(bmath.mat4_point(m, bmath.v3(lx, ly, 0.0)));
+            uvs.push(bmath.v2(att.u0 + (c.x + half_w) / att.width * (att.u1 - att.u0),
+                               att.v0 + (c.y + half_h) / att.height * (att.v1 - att.v0)));
+            st.vertices += 1;
+            i += 1;
+        }
+        let ar8 = rgba_part(att.color, 24.0);
+        let ag8 = rgba_part(att.color, 16.0);
+        let ab8 = rgba_part(att.color, 8.0);
+        let aa8 = rgba_part(att.color, 0.0);
+        let sr8 = rgba_part(slot.color, 24.0);
+        let sg8 = rgba_part(slot.color, 16.0);
+        let sb8 = rgba_part(slot.color, 8.0);
+        let sa8 = rgba_part(slot.color, 0.0);
+        let r = ar8 * sr8 / 255;
+        let g = ag8 * sg8 / 255;
+        let b = ab8 * sb8 / 255;
+        let a = aa8 * sa8 / 255;
+        let cx = img.w as float64 / 2.0;
+        let cy = img.h as float64 / 2.0;
+        let p0 = pts.get(0 as int32);
+        let p1 = pts.get(1 as int32);
+        let p2 = pts.get(2 as int32);
+        let p3 = pts.get(3 as int32);
+        let t0 = uvs.get(0 as int32);
+        let t1 = uvs.get(1 as int32);
+        let t2 = uvs.get(2 as int32);
+        let t3 = uvs.get(3 as int32);
+        raster_tri(img, atlas, st,
+            cx + p0.x * S43_SCALE, cy - p0.y * S43_SCALE, t0.x, t0.y,
+            cx + p1.x * S43_SCALE, cy - p1.y * S43_SCALE, t1.x, t1.y,
+            cx + p2.x * S43_SCALE, cy - p2.y * S43_SCALE, t2.x, t2.y,
+            r, g, b, a);
+        raster_tri(img, atlas, st,
+            cx + p0.x * S43_SCALE, cy - p0.y * S43_SCALE, t0.x, t0.y,
+            cx + p2.x * S43_SCALE, cy - p2.y * S43_SCALE, t2.x, t2.y,
+            cx + p3.x * S43_SCALE, cy - p3.y * S43_SCALE, t3.x, t3.y,
+            r, g, b, a);
+        d += 1;
+    }
+    st.hash = image.frame_hash(img);
+    return st;
+}

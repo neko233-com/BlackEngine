@@ -1,0 +1,489 @@
+// BlackEngine — 分发配置 / 清单 / WiX v3 源码模板（纯 Wang）。
+//
+// 职责边界：
+//   - 本文件只做「确定性文本生成 + 配置校验」，不编译 .msi、不读墙钟、不用随机源。
+//   - 零全局可变状态：顶层 let 均为不可变字面量；一切结果经参数/返回值传递（AOT 安全）。
+//   - PowerShell 包装器 tools/msi.ps1 负责探测 WiX 工具链、把可用性以
+//     --wix-available true|false 传入，并消费 manifest.txt / .wxs。
+//
+// 能力面事实（本机实测 2026-12-11）：candle.exe / light.exe / wix.exe / dotnet.exe 均 MISSING；
+// 只有 C:\WINDOWS\system32\msiexec.exe（安装运行时，不是打包编译器）。
+// 因此 .wxs 是源码模板，未在本机编译成 .msi；msi 选中且工具链缺失时清单里显式写 [blocked]。
+
+import fs;
+import os;
+
+@version("1")
+
+let DIGITS: string = "0123456789";
+let Q: string = "\"";
+let MSI_BLOCK_TEXT: string = "[blocked] MSI authoring toolchain missing: candle.exe, light.exe, wix.exe, dotnet.exe";
+let WXS_NOTE: string = "WXS SOURCE TEMPLATE ONLY: not compiled into .msi on this machine";
+
+// ---- data --------------------------------------------------------------------
+
+pub class DistributionConfig {
+    version: string;
+    width: int64;
+    height: int64;
+    target_fps: int64;
+    profile: string;          // debug | release
+    platforms: List<string>;  // 顺序即输出顺序
+    exe: bool;
+    zip: bool;
+    msi: bool;
+    features: List<string>;   // feature flags，顺序即输出顺序
+}
+
+pub class ValidationResult {
+    ok: bool;                 // 配置本身是否合法（与工具链可用性无关）
+    errors: List<string>;
+    warnings: List<string>;
+    msi_blocked: bool;        // msi 选中但 WiX 不可用
+}
+
+pub class Payload {
+    artifacts: List<string>;  // 固定顺序 exe, zip, msi（只含选中项）
+    count: int64;
+    sums_file: string;
+    wxs_file: string;
+}
+
+// ---- small helpers -----------------------------------------------------------
+
+pub fn int_text(v: int64) -> string {
+    var x = v;
+    var neg = false;
+    if x < 0 {
+        neg = true;
+        x = -x;
+    }
+    if x == 0 { return "0"; }
+    var parts: List<int64> = list.new();
+    while x > 0 {
+        parts.push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    if neg { out = "-"; }
+    var k = parts.len() - 1;
+    while k >= 0 {
+        out = out + DIGITS.substr(parts.get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
+
+fn bool_text(v: bool) -> string {
+    if v { return "true"; }
+    return "false";
+}
+
+fn bool_of(v: string) -> bool {
+    let s = v.trim();
+    if s == "true" { return true; }
+    if s == "yes" { return true; }
+    if s == "1" { return true; }
+    return false;
+}
+
+fn split_csv(text: string) -> List<string> {
+    var out: List<string> = list.new();
+    if text.len() == 0 { return out; }
+    let parts = text.split(",");
+    var i: int64 = 0;
+    while i < parts.len() {
+        let p = parts.get(i as int32).trim();
+        if p.len() > 0 { out.push(p); }
+        i += 1;
+    }
+    return out;
+}
+
+fn join_csv(xs: List<string>) -> string {
+    var out = "";
+    var i: int64 = 0;
+    while i < xs.len() {
+        if i > 0 { out = out + ","; }
+        out = out + xs.get(i as int32);
+        i += 1;
+    }
+    return out;
+}
+
+fn contains(xs: List<string>, s: string) -> bool {
+    var i: int64 = 0;
+    while i < xs.len() {
+        if xs.get(i as int32) == s { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn parse_i64(s: string, fallback: int64) -> int64 {
+    let t = s.trim();
+    if t.len() == 0 { return fallback; }
+    var i: int64 = 0;
+    var neg = false;
+    if t.starts_with("-") {
+        neg = true;
+        i = 1;
+    }
+    var value: int64 = 0;
+    while i < t.len() {
+        let ch = t.substr(i as int32, 1);
+        let d = DIGITS.index_of(ch);
+        if d < 0 { return fallback; }
+        value = value * 10 + d;
+        i += 1;
+    }
+    if neg { return -value; }
+    return value;
+}
+
+// ---- construction / parsing --------------------------------------------------
+
+/// 新建配置：默认 formats 全关，调用方必须显式 set_formats / parse_config。
+pub fn config_new(version: string, width: int64, height: int64, fps: int64, profile: string) -> DistributionConfig {
+    return new DistributionConfig {
+        version: version,
+        width: width,
+        height: height,
+        target_fps: fps,
+        profile: profile,
+        platforms: list.new(),
+        exe: false,
+        zip: false,
+        msi: false,
+        features: list.new(),
+    };
+}
+
+/// 幂等：先清三个格式位，再按 csv 置位。顺序固定 exe->zip->msi 输出。
+pub fn set_formats(cfg: DistributionConfig, formats_csv: string) {
+    cfg.exe = false;
+    cfg.zip = false;
+    cfg.msi = false;
+    let xs = split_csv(formats_csv);
+    var i: int64 = 0;
+    while i < xs.len() {
+        let f = xs.get(i as int32);
+        if f == "exe" { cfg.exe = true; }
+        if f == "zip" { cfg.zip = true; }
+        if f == "msi" { cfg.msi = true; }
+        i += 1;
+    }
+}
+
+pub fn add_platform(cfg: DistributionConfig, p: string) {
+    let t = p.trim();
+    if t.len() > 0 && contains(cfg.platforms, t) == false { cfg.platforms.push(t); }
+}
+
+pub fn add_feature(cfg: DistributionConfig, f: string) {
+    let t = f.trim();
+    if t.len() > 0 && contains(cfg.features, t) == false { cfg.features.push(t); }
+}
+
+/// 确定性文本子集：key: value，# 整行注释，空行跳过，未知键忽略。
+/// 支持 version/width/height/fps/target_fps/profile/platforms/formats/features。
+pub fn parse_config(text: string) -> DistributionConfig {
+    let cfg = config_new("", 0, 0, 0, "");
+    let lines = text.split("\n");
+    var i: int64 = 0;
+    while i < lines.len() {
+        var line = lines.get(i as int32).trim();
+        let hash = line.index_of("#");
+        if hash >= 0 { line = line.substr(0, hash).trim(); }
+        if line.len() == 0 { i += 1; continue; }
+        let colon = line.index_of(":");
+        if colon <= 0 { i += 1; continue; }
+        let key = line.substr(0, colon).trim();
+        let value = line.substr(colon + 1, line.len() - colon - 1).trim();
+        if key == "version" { cfg.version = value; }
+        if key == "width" { cfg.width = parse_i64(value, 0); }
+        if key == "height" { cfg.height = parse_i64(value, 0); }
+        if key == "fps" { cfg.target_fps = parse_i64(value, 0); }
+        if key == "target_fps" { cfg.target_fps = parse_i64(value, 0); }
+        if key == "profile" { cfg.profile = value; }
+        if key == "platforms" {
+            cfg.platforms = list.new();
+            let ps = split_csv(value);
+            var j: int64 = 0;
+            while j < ps.len() { add_platform(cfg, ps.get(j as int32)); j += 1; }
+        }
+        if key == "features" || key == "feature_flags" {
+            cfg.features = list.new();
+            let fs = split_csv(value);
+            var j: int64 = 0;
+            while j < fs.len() { add_feature(cfg, fs.get(j as int32)); j += 1; }
+        }
+        if key == "formats" { set_formats(cfg, value); }
+        if key == "exe" { cfg.exe = bool_of(value); }
+        if key == "zip" { cfg.zip = bool_of(value); }
+        if key == "msi" { cfg.msi = bool_of(value); }
+        i += 1;
+    }
+    return cfg;
+}
+
+// ---- validation --------------------------------------------------------------
+
+/// 校验配置。wix_available 由 PowerShell 传入；msi+不可用只置 msi_blocked/warning，
+/// 不把配置判为非法（清单仍可生成，包装器据此 exit 非 0）。
+pub fn validate(cfg: DistributionConfig, wix_available: bool) -> ValidationResult {
+    var errors: List<string> = list.new();
+    var warnings: List<string> = list.new();
+    if cfg.version.len() == 0 {
+        errors.push("distribution: version must not be empty");
+    }
+    if cfg.width <= 0 { errors.push("distribution: width must be > 0"); }
+    if cfg.height <= 0 { errors.push("distribution: height must be > 0"); }
+    if cfg.target_fps <= 0 { errors.push("distribution: target_fps must be > 0"); }
+    if cfg.profile != "debug" && cfg.profile != "release" {
+        errors.push("distribution: profile must be debug|release");
+    }
+    if cfg.exe == false && cfg.zip == false && cfg.msi == false {
+        errors.push("distribution: at least one format required (exe|zip|msi)");
+    }
+    if cfg.platforms.len() == 0 {
+        errors.push("distribution: at least one platform required");
+    }
+    var i: int64 = 0;
+    while i < cfg.platforms.len() {
+        let p = cfg.platforms.get(i as int32);
+        if p != "windows" {
+            warnings.push("[planned] platform " + p + " has no pack.ps1 path on this machine; only windows is wired");
+        }
+        i += 1;
+    }
+    var blocked = false;
+    if cfg.msi {
+        if wix_available == false {
+            blocked = true;
+            warnings.push(MSI_BLOCK_TEXT);
+        } else {
+            warnings.push("[unverified] MSI compile path not executed on this machine");
+        }
+    }
+    return new ValidationResult {
+        ok: errors.len() == 0,
+        errors: errors,
+        warnings: warnings,
+        msi_blocked: blocked,
+    };
+}
+
+// ---- artifact names / payload ------------------------------------------------
+
+fn platform_tag(cfg: DistributionConfig) -> string {
+    if cfg.platforms.len() == 0 { return "windows"; }
+    return cfg.platforms.get(0 as int32);
+}
+
+pub fn artifact_exe(cfg: DistributionConfig) -> string {
+    return "blackengine.exe";
+}
+
+pub fn artifact_zip(cfg: DistributionConfig) -> string {
+    return "blackengine-" + cfg.version + "-" + platform_tag(cfg) + "-x64.zip";
+}
+
+pub fn artifact_msi(cfg: DistributionConfig) -> string {
+    return "blackengine-" + cfg.version + "-" + platform_tag(cfg) + "-x64.msi";
+}
+
+pub fn sha256_file() -> string {
+    return "SHA256SUMS.txt";
+}
+
+pub fn wxs_file(cfg: DistributionConfig) -> string {
+    return "blackengine-" + cfg.version + ".wxs";
+}
+
+pub fn format_csv(cfg: DistributionConfig) -> string {
+    var out = "";
+    if cfg.exe { out = "exe"; }
+    if cfg.zip {
+        if out.len() > 0 { out = out + ","; }
+        out = out + "zip";
+    }
+    if cfg.msi {
+        if out.len() > 0 { out = out + ","; }
+        out = out + "msi";
+    }
+    return out;
+}
+
+pub fn estimate_payload(cfg: DistributionConfig) -> Payload {
+    var artifacts: List<string> = list.new();
+    if cfg.exe { artifacts.push(artifact_exe(cfg)); }
+    if cfg.zip { artifacts.push(artifact_zip(cfg)); }
+    if cfg.msi { artifacts.push(artifact_msi(cfg)); }
+    return new Payload {
+        artifacts: artifacts,
+        count: artifacts.len(),
+        sums_file: sha256_file(),
+        wxs_file: wxs_file(cfg),
+    };
+}
+
+// ---- manifest text -----------------------------------------------------------
+
+/// 固定键序的 key: value 文本；同一配置两次生成同字节。PowerShell 直接逐行读。
+pub fn manifest_text(cfg: DistributionConfig, wix_available: bool) -> string {
+    let res = validate(cfg, wix_available);
+    var s = "# BlackEngine distribution manifest v1\n";
+    s = s + "version: " + cfg.version + "\n";
+    s = s + "resolution: " + int_text(cfg.width) + "x" + int_text(cfg.height) + "\n";
+    s = s + "width: " + int_text(cfg.width) + "\n";
+    s = s + "height: " + int_text(cfg.height) + "\n";
+    s = s + "target_fps: " + int_text(cfg.target_fps) + "\n";
+    s = s + "profile: " + cfg.profile + "\n";
+    s = s + "platforms: " + join_csv(cfg.platforms) + "\n";
+    s = s + "formats: " + format_csv(cfg) + "\n";
+    s = s + "format.exe: " + bool_text(cfg.exe) + "\n";
+    s = s + "format.zip: " + bool_text(cfg.zip) + "\n";
+    s = s + "format.msi: " + bool_text(cfg.msi) + "\n";
+    s = s + "feature_flags: " + join_csv(cfg.features) + "\n";
+    s = s + "artifact.exe: " + artifact_exe(cfg) + "\n";
+    s = s + "artifact.zip: " + artifact_zip(cfg) + "\n";
+    s = s + "artifact.msi: " + artifact_msi(cfg) + "\n";
+    s = s + "payload_count: " + int_text(estimate_payload(cfg).count) + "\n";
+    s = s + "sha256sums: " + sha256_file() + "\n";
+    s = s + "wxs_source: " + wxs_file(cfg) + "\n";
+    s = s + "wix_available: " + bool_text(wix_available) + "\n";
+    s = s + "msi_blocked: " + bool_text(res.msi_blocked) + "\n";
+    if res.msi_blocked {
+        s = s + "wix_status: " + MSI_BLOCK_TEXT + "\n";
+    } else {
+        s = s + "wix_status: available\n";
+    }
+    s = s + "wxs_note: " + WXS_NOTE + "\n";
+    s = s + "config_ok: " + bool_text(res.ok) + "\n";
+    return s;
+}
+
+// ---- WiX v3 source template --------------------------------------------------
+
+fn wix_version(v: string) -> string {
+    let parts = v.split(".");
+    var out = "";
+    var i: int64 = 0;
+    while i < 4 {
+        if i > 0 { out = out + "."; }
+        if i < parts.len() {
+            out = out + parts.get(i as int32).trim();
+        } else {
+            out = out + "0";
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn attr(name: string, value: string) -> string {
+    return " " + name + "=" + Q + value + Q;
+}
+
+/// WiX v3 (.wxs) 源码模板。含主 exe、4 段版本号、分辨率/帧率属性 + 注册表占位。
+/// 明确不是本机编译产物：WiX 作者工具缺失，编译路径未验证。
+pub fn wxs_text(cfg: DistributionConfig) -> string {
+    var s = "<?xml version=" + Q + "1.0" + Q + " encoding=" + Q + "UTF-8" + Q + "?>\n";
+    s = s + "<!-- " + WXS_NOTE + ". Replace PUT-STABLE-GUID-HERE with a fixed UpgradeCode/GUID before compiling. -->\n";
+    s = s + "<Wix xmlns=" + Q + "http://schemas.microsoft.com/wix/2006/wi" + Q + ">\n";
+    s = s + "  <Product" + attr("Id", "*") + attr("Name", "BlackEngine " + cfg.version) + attr("Language", "1033");
+    s = s + attr("Version", wix_version(cfg.version)) + attr("Manufacturer", "BlackEngine");
+    s = s + attr("UpgradeCode", "PUT-STABLE-GUID-HERE") + ">\n";
+    s = s + "    <Package" + attr("InstallerVersion", "200") + attr("Compressed", "yes") + attr("InstallScope", "perMachine") + "/>\n";
+    s = s + "    <MajorUpgrade" + attr("DowngradeErrorMessage", "A newer version is already installed.") + "/>\n";
+    s = s + "    <MediaTemplate" + attr("EmbedCab", "yes") + "/>\n";
+    s = s + "    <Property" + attr("Id", "BE_VERSION") + attr("Value", cfg.version) + "/>\n";
+    s = s + "    <Property" + attr("Id", "BE_WIDTH") + attr("Value", int_text(cfg.width)) + "/>\n";
+    s = s + "    <Property" + attr("Id", "BE_HEIGHT") + attr("Value", int_text(cfg.height)) + "/>\n";
+    s = s + "    <Property" + attr("Id", "BE_RESOLUTION") + attr("Value", int_text(cfg.width) + "x" + int_text(cfg.height)) + "/>\n";
+    s = s + "    <Property" + attr("Id", "BE_TARGET_FPS") + attr("Value", int_text(cfg.target_fps)) + "/>\n";
+    s = s + "    <Property" + attr("Id", "BE_PROFILE") + attr("Value", cfg.profile) + "/>\n";
+    s = s + "    <Property" + attr("Id", "BE_PLATFORMS") + attr("Value", join_csv(cfg.platforms)) + "/>\n";
+    s = s + "    <Property" + attr("Id", "BE_FEATURES") + attr("Value", join_csv(cfg.features)) + "/>\n";
+    s = s + "    <Directory" + attr("Id", "TARGETDIR") + attr("Name", "SourceDir") + ">\n";
+    s = s + "      <Directory" + attr("Id", "ProgramFilesFolder") + ">\n";
+    s = s + "        <Directory" + attr("Id", "INSTALLFOLDER") + attr("Name", "BlackEngine") + ">\n";
+    s = s + "          <Component" + attr("Id", "MainExe") + attr("Guid", "PUT-STABLE-GUID-HERE") + ">\n";
+    s = s + "            <File" + attr("Id", "MainExeFile") + attr("Source", artifact_exe(cfg)) + attr("KeyPath", "yes") + "/>\n";
+    s = s + "          </Component>\n";
+    s = s + "          <Component" + attr("Id", "BeSettings") + attr("Guid", "PUT-STABLE-GUID-HERE") + ">\n";
+    s = s + "            <RegistryKey" + attr("Root", "HKCU") + attr("Key", "Software\\BlackEngine") + ">\n";
+    s = s + "              <RegistryValue" + attr("Name", "Width") + attr("Type", "integer") + attr("Value", int_text(cfg.width)) + "/>\n";
+    s = s + "              <RegistryValue" + attr("Name", "Height") + attr("Type", "integer") + attr("Value", int_text(cfg.height)) + "/>\n";
+    s = s + "              <RegistryValue" + attr("Name", "TargetFps") + attr("Type", "integer") + attr("Value", int_text(cfg.target_fps)) + "/>\n";
+    s = s + "              <RegistryValue" + attr("Name", "Profile") + attr("Type", "string") + attr("Value", cfg.profile) + "/>\n";
+    s = s + "            </RegistryKey>\n";
+    s = s + "          </Component>\n";
+    s = s + "        </Directory>\n";
+    s = s + "      </Directory>\n";
+    s = s + "    </Directory>\n";
+    s = s + "    <Feature" + attr("Id", "Main") + attr("Title", "BlackEngine") + attr("Level", "1") + ">\n";
+    s = s + "      <ComponentRef" + attr("Id", "MainExe") + "/>\n";
+    s = s + "      <ComponentRef" + attr("Id", "BeSettings") + "/>\n";
+    s = s + "    </Feature>\n";
+    s = s + "  </Product>\n";
+    s = s + "</Wix>\n";
+    return s;
+}
+
+// ---- CLI adapter (PowerShell wrapper calls `wang run ... -- ...`) -----------
+
+fn arg_value(args: List<string>, flag: string) -> string {
+    var i: int64 = 0;
+    while i < args.len() {
+        if args.get(i as int32) == flag && i + 1 < args.len() {
+            return args.get((i + 1) as int32);
+        }
+        i += 1;
+    }
+    return "";
+}
+
+fn main() {
+    let args = os.args();
+    if args.len() == 0 { return; } // imported by tests: no side effects
+    let out_dir = arg_value(args, "--out");
+    if out_dir.len() == 0 {
+        io.println("distribution: --out <dir> required");
+        os.exit(2);
+    }
+    let version = arg_value(args, "--version");
+    let width = parse_i64(arg_value(args, "--width"), 0);
+    let height = parse_i64(arg_value(args, "--height"), 0);
+    let fps = parse_i64(arg_value(args, "--fps"), 0);
+    let profile = arg_value(args, "--profile");
+    let cfg = config_new(version, width, height, fps, profile);
+    set_formats(cfg, arg_value(args, "--formats"));
+    let platforms = split_csv(arg_value(args, "--platforms"));
+    var i: int64 = 0;
+    while i < platforms.len() { add_platform(cfg, platforms.get(i as int32)); i += 1; }
+    let feats = split_csv(arg_value(args, "--features"));
+    i = 0;
+    while i < feats.len() { add_feature(cfg, feats.get(i as int32)); i += 1; }
+    let wix_available = arg_value(args, "--wix-available") == "true";
+    let res = validate(cfg, wix_available);
+    if res.ok == false {
+        i = 0;
+        while i < res.errors.len() {
+            io.println(res.errors.get(i as int32));
+            i += 1;
+        }
+        os.exit(2);
+    }
+    fs.mkdir_all(out_dir);
+    let mpath = fs.join(out_dir, "manifest.txt");
+    let wpath = fs.join(out_dir, wxs_file(cfg));
+    fs.write_text(mpath, manifest_text(cfg, wix_available));
+    fs.write_text(wpath, wxs_text(cfg));
+    io.println("manifest: " + mpath);
+    io.println("wxs: " + wpath);
+    io.println("formats: " + format_csv(cfg));
+    io.println("payload_count: " + int_text(estimate_payload(cfg).count));
+    io.println("msi_blocked: " + bool_text(res.msi_blocked));
+}

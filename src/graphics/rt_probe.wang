@@ -1,0 +1,231 @@
+// BlackEngine — ray tracing capability probe (discovery only, no RT pipeline).
+//
+// 只做能力面探测：通过 FFI 问 Vulkan loader 物理设备是否暴露三条 RT 扩展。
+// 不创建 BLAS/TLAS、不创建 raygen shader、不调用任何 DLSS/NVAPI 接口。
+// 本文件不实现"低开销光线追踪"，也不暗示已实现。详见
+// docs/rt-dlss-capability.md。
+//
+// FFI 样式沿用 src/graphics/vulkan.wang：ptr.resolve("vulkan-1.dll",
+// "vkGetInstanceProcAddr") + ptr.call_* + 手工布局的 Vulkan 结构体。
+// 每个 Vulkan 调用都在入口用 vk.linked() 保护；loader 缺失返回结构化
+// graceful fail，不静默降级。
+//
+// 本机实测输出见 docs/rt-dlss-capability.md（RTX 2080 SUPER）。
+
+import "vulkan.wang" as vk;
+
+@version("1")
+
+// 探测结果。linked=false 时 device_count=0 / extension_found 为空 / error 给原因。
+pub class RtProbeResult {
+    linked: bool;
+    device_count: int64;
+    extension_found: List<string>;
+    error: string;
+}
+
+// 纯打包函数：不触碰 FFI，供 graceful-fail 与纯逻辑测试使用。
+pub fn make_result(linked: bool, device_count: int64, extension_found: List<string>, error: string) -> RtProbeResult {
+    return new RtProbeResult {
+        linked: linked,
+        device_count: device_count,
+        extension_found: extension_found,
+        error: error,
+    };
+}
+
+// loader 缺失时的规范结果（既有原文错误串）。
+pub fn no_loader_result() -> RtProbeResult {
+    return make_result(false, 0, list.new(), vk.vulkan_loader_missing());
+}
+
+// 关心的三条扩展名，固定顺序（结果列表按此顺序投影，保证二次调用一致）。
+pub fn rt_extension_names() -> List<string> {
+    var names: List<string> = list.new();
+    names.push("VK_KHR_ray_tracing_pipeline");
+    names.push("VK_KHR_acceleration_structure");
+    names.push("VK_KHR_ray_query");
+    return names;
+}
+
+fn contains(items: List<string>, needle: string) -> bool {
+    var i: int64 = 0;
+    while i < items.len() {
+        if items.get(i as int32) == needle {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// 纯逻辑：从设备宣告的名字集合中按固定顺序挑出 RT 扩展。
+pub fn project_names(advertised: List<string>) -> List<string> {
+    var out: List<string> = list.new();
+    var wanted = rt_extension_names();
+    var i: int64 = 0;
+    while i < wanted.len() {
+        let name = wanted.get(i as int32);
+        if contains(advertised, name) {
+            out.push(name);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// 结果里是否含有某条 RT 扩展。
+pub fn has_extension(result: RtProbeResult, name: string) -> bool {
+    return contains(result.extension_found, name);
+}
+
+// VkResult 转有符号文本（FFI 可能零扩展成大于 2^31）。
+fn vk_result_text(r: int64) -> string {
+    if r > 2147483647 {
+        return to_string(r - 4294967296);
+    }
+    return to_string(r);
+}
+
+// 最小 VkInstance（无 layer / 无扩展），布局与 vulkan.wang::probe 一致。
+// 失败返回空指针，由调用方填 error。
+fn create_instance(gipa: ptr) -> ptr {
+    // VkApplicationInfo: sType@0 pNext@8 pAppName@16 appVer@24
+    // pEngName@32 engVer@40 apiVer@44, sizeof 48.
+    let app = ptr.alloc(48);
+    ptr.store_i32(app, 0);
+    ptr.store_ptr(ptr.add(app, 8), ptr.null());
+    ptr.store_ptr(ptr.add(app, 16), ptr.null());
+    ptr.store_i32(ptr.add(app, 24), 0x10000);
+    ptr.store_ptr(ptr.add(app, 32), ptr.null());
+    ptr.store_i32(ptr.add(app, 40), 0x10000);
+    ptr.store_i32(ptr.add(app, 44), 0x401000);
+
+    // VkInstanceCreateInfo sizeof 64.
+    let ci = ptr.alloc(64);
+    ptr.store_i32(ci, 1);
+    ptr.store_ptr(ptr.add(ci, 8), ptr.null());
+    ptr.store_i32(ptr.add(ci, 16), 0);
+    ptr.store_ptr(ptr.add(ci, 24), app);
+    ptr.store_i32(ptr.add(ci, 32), 0);
+    ptr.store_ptr(ptr.add(ci, 40), ptr.null());
+    ptr.store_i32(ptr.add(ci, 48), 0);
+    ptr.store_ptr(ptr.add(ci, 56), ptr.null());
+
+    let createFn = ptr.call_ptr(gipa, ptr.null(), ptr.to_cstr("vkCreateInstance"));
+    if ptr.is_null(createFn) {
+        return ptr.null();
+    }
+    let slot = ptr.alloc(8);
+    ptr.store_ptr(slot, ptr.null());
+    let hr = ptr.call_i32(createFn, ci, ptr.null(), slot);
+    if hr != 0 {
+        return ptr.null();
+    }
+    return ptr.load_ptr(slot);
+}
+
+fn destroy_instance(gipa: ptr, inst: ptr) {
+    if ptr.is_null(inst) {
+        return;
+    }
+    let f = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkDestroyInstance"));
+    if !ptr.is_null(f) {
+        ptr.call_void(f, inst, ptr.null());
+    }
+}
+
+// 把一台物理设备的全部扩展名去重后追加到 advertised。
+// VkExtensionProperties: extensionName[256]@0 specVersion@256，stride 260
+// （与 src/graphics/swapchain.wang::has_device_extension 已验证布局一致）。
+// 实际 Vulkan 入口名是 vkEnumerateDeviceExtensionProperties（4 参，≤14）。
+fn collect_device_extensions(gipa: ptr, inst: ptr, phys: ptr, advertised: List<string>) -> string {
+    let enumExt = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkEnumerateDeviceExtensionProperties"));
+    if ptr.is_null(enumExt) {
+        return "graphics: vkEnumerateDeviceExtensionProperties unavailable";
+    }
+    let count = ptr.alloc(8);
+    ptr.store_i32(count, 0);
+    let r1 = ptr.call_i32(enumExt, phys, ptr.null(), count, ptr.null());
+    if r1 != 0 {
+        return "graphics: vkEnumerateDeviceExtensionProperties count failed (result=" + vk_result_text(r1) + ")";
+    }
+    let n = ptr.load_i32(count);
+    if n <= 0 {
+        return "";
+    }
+    let props = ptr.alloc(260 * n);
+    let r2 = ptr.call_i32(enumExt, phys, ptr.null(), count, props);
+    if r2 != 0 {
+        return "graphics: vkEnumerateDeviceExtensionProperties read failed (result=" + vk_result_text(r2) + ")";
+    }
+    var i: int64 = 0;
+    while i < n {
+        let name = ptr.read_cstr(ptr.add(props, 260 * i));
+        if !contains(advertised, name) {
+            advertised.push(name);
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// 真探测。loader 缺失 / 无物理设备 / 枚举失败均返回结构化结果，不抛异常。
+// 无窗口、无 present、无 draw -> headless-safe。
+pub fn probe() -> RtProbeResult {
+    // 所有 Vulkan 调用前的显式保护。
+    if !vk.linked() {
+        return no_loader_result();
+    }
+    let gipa = ptr.resolve("vulkan-1.dll", "vkGetInstanceProcAddr");
+    if ptr.is_null(gipa) {
+        return no_loader_result();
+    }
+
+    let inst = create_instance(gipa);
+    if ptr.is_null(inst) {
+        return make_result(true, 0, list.new(), "graphics: vkCreateInstance failed");
+    }
+
+    let enumFn = ptr.call_ptr(gipa, inst, ptr.to_cstr("vkEnumeratePhysicalDevices"));
+    if ptr.is_null(enumFn) {
+        destroy_instance(gipa, inst);
+        return make_result(true, 0, list.new(), "graphics: vkEnumeratePhysicalDevices unavailable");
+    }
+    let countSlot = ptr.alloc(8);
+    ptr.store_i32(countSlot, 0);
+    let r1 = ptr.call_i32(enumFn, inst, countSlot, ptr.null());
+    if r1 != 0 {
+        destroy_instance(gipa, inst);
+        return make_result(true, 0, list.new(), "graphics: vkEnumeratePhysicalDevices count failed (result=" + vk_result_text(r1) + ")");
+    }
+    let deviceCount = ptr.load_i32(countSlot);
+    if deviceCount <= 0 {
+        destroy_instance(gipa, inst);
+        return make_result(true, 0, list.new(), "graphics: no Vulkan physical device found");
+    }
+    let devs = ptr.alloc(8 * deviceCount);
+    let r2 = ptr.call_i32(enumFn, inst, countSlot, devs);
+    if r2 != 0 {
+        destroy_instance(gipa, inst);
+        return make_result(true, 0, list.new(), "graphics: vkEnumeratePhysicalDevices read failed (result=" + vk_result_text(r2) + ")");
+    }
+
+    // 在所有枚举到的物理设备上取并集：虚拟适配器（VRAM=0）可能不暴露 RT 扩展，
+    // 只看第一台会漏掉真 GPU。结果按固定顺序投影，二次调用一致。
+    var advertised: List<string> = list.new();
+    var error = "";
+    var i: int64 = 0;
+    while i < deviceCount {
+        let dev = ptr.load_ptr(ptr.add(devs, 8 * i));
+        if !ptr.is_null(dev) {
+            let e = collect_device_extensions(gipa, inst, dev, advertised);
+            if e != "" && error == "" {
+                error = e;
+            }
+        }
+        i = i + 1;
+    }
+    destroy_instance(gipa, inst);
+    return make_result(true, deviceCount, project_names(advertised), error);
+}
