@@ -1,0 +1,597 @@
+// BlackEngine - dual-instance NetSync verification harness (dual editor instances on one PC).
+//
+// Scope (see docs/editor-dual-instance.md):
+//   * Config: explicit DualInstanceConfig, deterministic parse/validate, no globals.
+//   * Harness: launch-command text (relative/absolute paths), in-memory transport
+//     that records the configured input/snapshot FILE paths, step/collect/compare.
+//     The cross-process file bridge is PROTOCOL + COMMAND TEXT ONLY: no process
+//     is started here. Real sockets / two live editor processes are [planned].
+//   * VisualProof: side-by-side image.Image + tick/hash text -> PNG for humans.
+//
+// No wall clock, no random source, no module-level mutable state. Every dt is
+// dt_ticks (fixed step); nothing here reads a variable frame delta.
+
+import "../core/image.wang" as image;
+import "../core/png.wang" as png;
+import "../ui/text.wang" as text;
+
+@version("1")
+
+// ---------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------
+
+pub class DualInstanceConfig {
+    role: string;         // Server | ClientA | ClientB | Solo
+    session: string;      // shared session id
+    input_path: string;   // explicit input-sequence file path
+    snapshot_path: string;// explicit snapshot file path
+    tick_rate: int64;     // ticks per second (fixed step)
+    capture_path: string; // explicit PNG capture path
+    error: string;        // "" when valid
+}
+
+pub class LaunchPair {
+    a: string;
+    b: string;
+}
+
+pub fn RoleCode(role: string) -> int64 {
+    if role == "Server" { return 1; }
+    if role == "ClientA" { return 2; }
+    if role == "ClientB" { return 3; }
+    if role == "Solo" { return 4; }
+    return 0;
+}
+
+pub fn ConfigNew(role: string, session: string, input_path: string, snapshot_path: string, tick_rate: int64, capture_path: string) -> DualInstanceConfig {
+    let c = new DualInstanceConfig {
+        role: role, session: session,
+        input_path: input_path, snapshot_path: snapshot_path,
+        tick_rate: tick_rate, capture_path: capture_path, error: ""
+    };
+    c.error = ConfigValidate(c);
+    return c;
+}
+
+pub fn ConfigValidate(c: DualInstanceConfig) -> string {
+    if RoleCode(c.role) == 0 {
+        return "net_test_harness: invalid role " + c.role;
+    }
+    if c.session.Len() == 0 {
+        return "net_test_harness: session id required";
+    }
+    if c.input_path.Len() == 0 {
+        return "net_test_harness: input path required";
+    }
+    if c.snapshot_path.Len() == 0 {
+        return "net_test_harness: snapshot path required";
+    }
+    if c.capture_path.Len() == 0 {
+        return "net_test_harness: capture path required";
+    }
+    if c.tick_rate <= 0 || c.tick_rate > 240 {
+        return "net_test_harness: tick_rate must be in 1..240";
+    }
+    return "";
+}
+
+// Split on LF; each line is trimmed (CR removed). Deterministic, no allocation
+// beyond the returned list.
+fn SplitLines(text: string) -> List<string> {
+    var out: List<string> = List.New();
+    var start: int64 = 0;
+    var i: int64 = 0;
+    let n = text.Len();
+    while i < n {
+        if text.Substr(i as int32, 1) == "
+" {
+            out.Push(text.Substr(start as int32, (i - start) as int32).Trim());
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.Push(text.Substr(start as int32, (n - start) as int32).Trim());
+    return out;
+}
+
+// key=value text, one field per line. Unknown/duplicate/missing keys are hard
+// errors, never silently defaulted. Keys: role, session, input, snapshot,
+// tick_rate, capture.
+pub fn ConfigParse(text: string) -> DualInstanceConfig {
+    var role = "";
+    var session = "";
+    var input = "";
+    var snapshot = "";
+    var capture = "";
+    var rate: int64 = 0;
+    var err = "";
+    var seen_role = false;
+    var seen_session = false;
+    var seen_input = false;
+    var seen_snapshot = false;
+    var seen_rate = false;
+    var seen_capture = false;
+    let lines = SplitLines(text);
+    var i: int64 = 0;
+    while i < lines.Len() {
+        let line = lines.Get(i as int32);
+        if line.Len() > 0 {
+            let p = line.IndexOf("=");
+            if p < 1 {
+                err = "net_test_harness: malformed config line";
+            } else {
+                let key = line.Substr(0, p as int32).Trim();
+                let value = line.Substr((p + 1) as int32, (line.Len() - p - 1) as int32).Trim();
+                if key == "role" {
+                    if seen_role { err = "net_test_harness: duplicate key role"; }
+                    role = value;
+                    seen_role = true;
+                } else if key == "session" {
+                    if seen_session { err = "net_test_harness: duplicate key session"; }
+                    session = value;
+                    seen_session = true;
+                } else if key == "input" {
+                    if seen_input { err = "net_test_harness: duplicate key input"; }
+                    input = value;
+                    seen_input = true;
+                } else if key == "snapshot" {
+                    if seen_snapshot { err = "net_test_harness: duplicate key snapshot"; }
+                    snapshot = value;
+                    seen_snapshot = true;
+                } else if key == "tick_rate" {
+                    if seen_rate { err = "net_test_harness: duplicate key tick_rate"; }
+                    rate = ParseI64(value);
+                    seen_rate = true;
+                } else if key == "capture" {
+                    if seen_capture { err = "net_test_harness: duplicate key capture"; }
+                    capture = value;
+                    seen_capture = true;
+                } else {
+                    err = "net_test_harness: unknown key " + key;
+                }
+            }
+        }
+        i += 1;
+    }
+    if seen_role == false || seen_session == false || seen_input == false || seen_snapshot == false || seen_rate == false || seen_capture == false {
+        err = "net_test_harness: missing config key";
+    }
+    let c = ConfigNew(role, session, input, snapshot, rate, capture);
+    if err != "" {
+        c.error = err;
+    }
+    return c;
+}
+
+pub fn ConfigSerialize(c: DualInstanceConfig) -> string {
+    var out = "";
+    out = out + "role=" + c.role + "
+";
+    out = out + "session=" + c.session + "
+";
+    out = out + "input=" + c.input_path + "
+";
+    out = out + "snapshot=" + c.snapshot_path + "
+";
+    out = out + "tick_rate=" + ToString(c.tick_rate) + "
+";
+    out = out + "capture=" + c.capture_path + "
+";
+    return out;
+}
+
+pub fn ConfigDescribe(c: DualInstanceConfig) -> string {
+    return "DUAL-CFG role=" + c.role + " session=" + c.session
+        + " input=" + c.input_path + " snapshot=" + c.snapshot_path
+        + " tick_rate=" + ToString(c.tick_rate) + " capture=" + c.capture_path
+        + " error=" + c.error;
+}
+
+// Two roles may share one PC only in these combinations. Solo is exclusive;
+// duplicate roles are always rejected (deterministic, no set/hash iteration).
+pub fn RolesConflict(a: string, b: string) -> string {
+    if RoleCode(a) == 0 || RoleCode(b) == 0 {
+        return "net_test_harness: invalid role in pair";
+    }
+    if a == b {
+        return "net_test_harness: duplicate role " + a;
+    }
+    if a == "Solo" || b == "Solo" {
+        return "net_test_harness: Solo cannot pair with another instance";
+    }
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// Launch-command generation (command text only; no process is started)
+// ---------------------------------------------------------------------------
+
+fn IsAbsolutePath(path: string) -> bool {
+    if path.Len() >= 2 && path.Substr(1, 1) == ":" { return true; }
+    if path.Len() >= 1 && path.Substr(0, 1) == "/" { return true; }
+    return false;
+}
+
+// Explicit path policy: absolute paths pass through; relative paths are
+// resolved against the given project root. No cwd, no global path state.
+pub fn JoinExplicit(root: string, path: string) -> string {
+    if path.Len() == 0 { return root; }
+    if IsAbsolutePath(path) { return path; }
+    var rest = path;
+    while rest.StartsWith("./") {
+        rest = rest.Substr(2, rest.Len() - 2);
+    }
+    if root.Len() == 0 { return rest; }
+    if root.EndsWith("/") { return root + rest; }
+    return root + "/" + rest;
+}
+
+fn QuoteArg(s: string) -> string {
+    let q = "\"";
+    if s.Len() == 0 { return q + q; }
+    if s.Contains(" ") { return q + s + q; }
+    return s;
+}
+
+pub fn LaunchCommand(c: DualInstanceConfig, editor_exe: string, project_root: string) -> string {
+    var cmd = QuoteArg(JoinExplicit(project_root, editor_exe)) + " run "
+        + QuoteArg(JoinExplicit(project_root, "src/editor/run_editor.wang"));
+    cmd = cmd + " --net-role " + c.role;
+    cmd = cmd + " --net-session " + QuoteArg(c.session);
+    cmd = cmd + " --net-input " + QuoteArg(JoinExplicit(project_root, c.input_path));
+    cmd = cmd + " --net-snapshot " + QuoteArg(JoinExplicit(project_root, c.snapshot_path));
+    cmd = cmd + " --net-tick-rate " + ToString(c.tick_rate);
+    cmd = cmd + " --net-capture " + QuoteArg(JoinExplicit(project_root, c.capture_path));
+    return cmd;
+}
+
+pub fn LaunchCommands(a: DualInstanceConfig, b: DualInstanceConfig, editor_exe: string, project_root: string) -> LaunchPair {
+    return new LaunchPair { a: LaunchCommand(a, editor_exe, project_root), b: LaunchCommand(b, editor_exe, project_root) };
+}
+
+pub fn LaunchDescribe(p: LaunchPair) -> string {
+    return "A: " + p.a + "
+B: " + p.b;
+}
+
+// ---------------------------------------------------------------------------
+// In-memory transport: records the configured FILE paths, exchanges messages
+// in submission order. This is a single-process stand-in for the file bridge.
+// ---------------------------------------------------------------------------
+
+pub class InputMessage {
+    tick: int64;
+    seq: int64;
+    payload: int64;
+    source: string;
+    path: string;
+}
+
+pub class SnapshotMessage {
+    tick: int64;
+    seq: int64;
+    frame_hash: int64;
+    version: int64;
+    source: string;
+    path: string;
+}
+
+pub class MemTransport {
+    inputs: List<InputMessage>;
+    snapshots: List<SnapshotMessage>;
+    transcript: List<string>;
+    submissions: int64;
+    publishes: int64;
+}
+
+pub fn TransportNew() -> MemTransport {
+    return new MemTransport {
+        inputs: List.New(), snapshots: List.New(), transcript: List.New(),
+        submissions: 0, publishes: 0
+    };
+}
+
+pub fn TransportSubmitInput(tr: MemTransport, c: DualInstanceConfig, tick: int64, seq: int64, payload: int64) -> string {
+    if c.error != "" { return c.error; }
+    if tick < 0 || seq < 0 { return "net_test_harness: input tick/seq must be >= 0"; }
+    tr.inputs.Push(new InputMessage { tick: tick, seq: seq, payload: payload, source: c.role, path: c.input_path });
+    tr.submissions += 1;
+    tr.transcript.Push("INPUT path=" + c.input_path + " role=" + c.role
+        + " tick=" + ToString(tick) + " seq=" + ToString(seq) + " payload=" + ToString(payload));
+    return "";
+}
+
+pub fn TransportPublishSnapshot(tr: MemTransport, c: DualInstanceConfig, st: InstanceState) -> string {
+    if c.error != "" { return c.error; }
+    tr.snapshots.Push(new SnapshotMessage {
+        tick: st.tick, seq: st.input_seq, frame_hash: st.frame_hash, version: st.snapshot_version,
+        source: c.role, path: c.snapshot_path
+    });
+    tr.publishes += 1;
+    tr.transcript.Push("SNAPSHOT path=" + c.snapshot_path + " role=" + c.role
+        + " tick=" + ToString(st.tick) + " seq=" + ToString(st.input_seq)
+        + " hash=" + ToString(st.frame_hash) + " version=" + ToString(st.snapshot_version));
+    return "";
+}
+
+// Every role replays all inputs in submission order (frame-sync semantics).
+pub fn TransportInputsFor(tr: MemTransport, role: string) -> List<InputMessage> {
+    var out: List<InputMessage> = List.New();
+    if RoleCode(role) == 0 { return out; }
+    var i: int64 = 0;
+    while i < tr.inputs.Len() {
+        out.Push(tr.inputs.Get(i as int32));
+        i += 1;
+    }
+    return out;
+}
+
+pub fn TransportSnapshotsFor(tr: MemTransport, role: string) -> List<SnapshotMessage> {
+    var out: List<SnapshotMessage> = List.New();
+    if RoleCode(role) == 0 { return out; }
+    var i: int64 = 0;
+    while i < tr.snapshots.Len() {
+        out.Push(tr.snapshots.Get(i as int32));
+        i += 1;
+    }
+    return out;
+}
+
+fn JoinParts(parts: List<string>, lo: int64, hi: int64) -> string {
+    if hi - lo == 1 { return parts.Get(lo as int32); }
+    let mid = (lo + hi) / 2;
+    return JoinParts(parts, lo, mid) + JoinParts(parts, mid, hi);
+}
+
+pub fn JoinLines(lines: List<string>) -> string {
+    if lines.Len() == 0 { return ""; }
+    return JoinParts(lines, 0, lines.Len());
+}
+
+// Deterministic text for the whole exchange: the exact file paths plus the
+// ordered messages. Used by tests and by the docs protocol description.
+pub fn TransportExchangeText(tr: MemTransport) -> string {
+    return JoinLines(tr.transcript);
+}
+
+// ---------------------------------------------------------------------------
+// Instance state, fixed-tick step, collect, compare
+// ---------------------------------------------------------------------------
+
+pub class InstanceState {
+    role: string;
+    session: string;
+    input_path: string;
+    snapshot_path: string;
+    tick: int64;
+    input_seq: int64;
+    frame_hash: int64;
+    snapshot_version: int64;
+    accumulator: int64;
+    error: string;
+}
+
+pub class CompareResult {
+    ok: bool;
+    reasons: List<string>;
+    a_hash: int64;
+    b_hash: int64;
+    ticks: int64;  // last compared tick of side A (== B when ok)
+}
+
+// Seed is derived from shared session/rate ONLY, never from role: two instances
+// with the same session and the same input sequence must hash identically.
+pub fn InstanceNew(c: DualInstanceConfig) -> InstanceState {
+    var seed = 17 + c.session.Len() * 3 + c.tick_rate * 7;
+    if seed < 1 { seed = 1; }
+    return new InstanceState {
+        role: c.role, session: c.session,
+        input_path: c.input_path, snapshot_path: c.snapshot_path,
+        tick: 0, input_seq: 0, frame_hash: seed, snapshot_version: 0,
+        accumulator: 0, error: c.error
+    };
+}
+
+fn hash_mix(h: int64, v: int64) -> int64 {
+    var x = h % 9007199254740881;
+    var y = v % 9007199254740881;
+    if x < 0 { x = x + 9007199254740881; }
+    if y < 0 { y = y + 9007199254740881; }
+    let z = png.xor32(x % 1000000007, y % 1000000007);
+    return (z * 1000003 + x * 97 + 11) % 9007199254740881;
+}
+
+// Fixed dt_ticks step: consumes all not-yet-seen inputs, advances the tick,
+// mixes the hash deterministically, increments snapshot version. No wall clock.
+pub fn StepInstance(st: InstanceState, tr: MemTransport, dt_ticks: int64) -> string {
+    if dt_ticks <= 0 { return "net_test_harness: dt_ticks must be > 0"; }
+    if st.error != "" { return st.error; }
+    var payload_sum: int64 = 0;
+    var i: int64 = 0;
+    while i < tr.inputs.Len() {
+        let m = tr.inputs.Get(i as int32);
+        if m.seq > st.input_seq {
+            payload_sum = payload_sum + m.payload;
+            st.input_seq = m.seq;
+        }
+        i += 1;
+    }
+    st.tick += dt_ticks;
+    st.accumulator += payload_sum;
+    st.frame_hash = hash_mix(st.frame_hash, st.tick * 13 + st.input_seq * 7 + st.accumulator + payload_sum);
+    st.snapshot_version += 1;
+    return "";
+}
+
+// Collect the LATEST published snapshot for a role from the transport. The
+// sentinel tick=-1 means "no snapshot"; Compare still reports the mismatch.
+pub fn Collect(tr: MemTransport, role: string) -> InstanceState {
+    var out = new InstanceState {
+        role: role, session: "", input_path: "", snapshot_path: "",
+        tick: -1, input_seq: -1, frame_hash: -1, snapshot_version: -1,
+        accumulator: 0, error: "net_test_harness: no snapshot for role " + role
+    };
+    var i: int64 = 0;
+    while i < tr.snapshots.Len() {
+        let m = tr.snapshots.Get(i as int32);
+        if m.source == role {
+            out.tick = m.tick;
+            out.input_seq = m.seq;
+            out.frame_hash = m.frame_hash;
+            out.snapshot_version = m.version;
+            out.session = role;
+            out.error = "";
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn Compare(a: InstanceState, b: InstanceState) -> CompareResult {
+    var reasons: List<string> = List.New();
+    if a.tick != b.tick {
+        reasons.Push("tick mismatch a=" + ToString(a.tick) + " b=" + ToString(b.tick));
+    }
+    if a.input_seq != b.input_seq {
+        reasons.Push("input seq mismatch a=" + ToString(a.input_seq) + " b=" + ToString(b.input_seq));
+    }
+    if a.frame_hash != b.frame_hash {
+        reasons.Push("frame_hash mismatch a=" + ToString(a.frame_hash) + " b=" + ToString(b.frame_hash));
+    }
+    if a.snapshot_version != b.snapshot_version {
+        reasons.Push("snapshot version mismatch a=" + ToString(a.snapshot_version) + " b=" + ToString(b.snapshot_version));
+    }
+    return new CompareResult {
+        ok: reasons.Len() == 0, reasons: reasons,
+        a_hash: a.frame_hash, b_hash: b.frame_hash, ticks: a.tick
+    };
+}
+
+pub fn CompareDescribe(r: CompareResult) -> string {
+    var status = "FAIL";
+    if r.ok { status = "OK"; }
+    var lines: List<string> = List.New();
+    lines.Push("COMPARE status=" + status + " ticks=" + ToString(r.ticks)
+        + " a_hash=" + ToString(r.a_hash) + " b_hash=" + ToString(r.b_hash));
+    var i: int64 = 0;
+    while i < r.reasons.Len() {
+        lines.Push("REASON " + r.reasons.Get(i as int32));
+        i += 1;
+    }
+    return JoinLines(lines);
+}
+
+// ---------------------------------------------------------------------------
+// VisualProof: split screen + tick/hash text -> PNG for non-programmers
+// ---------------------------------------------------------------------------
+
+pub class ProofResult {
+    ok: bool;
+    error: string;
+    path: string;
+    w: int64;
+    h: int64;
+    nonblack: int64;
+    hash: int64;
+    png_hex: string;   // hex of the written PNG, for byte-level double-run proof
+}
+
+fn CountNonBlack(img: image.Image) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while i < img.w * img.h {
+        let p = i * 3;
+        let r = img.rgb.Get(p as int32);
+        let g = img.rgb.Get((p + 1) as int32);
+        let b = img.rgb.Get((p + 2) as int32);
+        if r > 0 || g > 0 || b > 0 { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+fn SideText(img: image.Image, x: int64, st: InstanceState, color: int64) {
+    text.draw_text(img, x, 16, 1, color, "ROLE " + st.role);
+    text.draw_text(img, x, 26, 1, color, "SESSION " + st.session);
+    text.draw_text(img, x, 36, 1, color, "TICK " + ToString(st.tick));
+    text.draw_text(img, x, 46, 1, color, "SEQ " + ToString(st.input_seq));
+    text.draw_text(img, x, 56, 1, color, "HASH " + ToString(st.frame_hash));
+    text.draw_text(img, x, 66, 1, color, "SNAP " + ToString(st.snapshot_version));
+}
+
+pub fn RenderProof(a: InstanceState, b: InstanceState, cmp: CompareResult, img: image.Image) -> string {
+    if img.w < 160 || img.h < 96 {
+        return "net_test_harness: proof image must be >= 160x96";
+    }
+    image.clear(img, 8, 10, 18);
+    let mid = img.w / 2;
+    image.fill_rect(img, 0, 0, mid, img.h, 16, 32, 64);
+    image.fill_rect(img, mid, 0, img.w - mid, img.h, 16, 64, 32);
+    image.fill_rect(img, mid - 1, 0, 2, img.h, 220, 220, 220);
+    let white = image.pack_rgb(245, 245, 235);
+    text.draw_text(img, 6, 4, 1, white, "DUAL INSTANCE PROOF");
+    SideText(img, 6, a, white);
+    SideText(img, mid + 6, b, white);
+    var status = "COMPARE FAIL";
+    if cmp.ok { status = "COMPARE OK"; }
+    text.draw_text(img, mid - 33, img.h - 12, 1, image.pack_rgb(255, 230, 90), status);
+    var ha = a.frame_hash;
+    var hb = b.frame_hash;
+    if ha < 0 { ha = 0 - ha; }
+    if hb < 0 { hb = 0 - hb; }
+    var ba = ha % 48 + 8;
+    var bb = hb % 48 + 8;
+    if ba > img.h - 84 { ba = img.h - 84; }
+    if bb > img.h - 84 { bb = img.h - 84; }
+    image.fill_rect(img, 8, img.h - 16 - ba, mid - 16, ba, 90, 160, 255);
+    image.fill_rect(img, mid + 8, img.h - 16 - bb, mid - 16, bb, 110, 220, 130);
+    return "";
+}
+
+fn HexPair(v: int64) -> string {
+    let digits = "0123456789abcdef";
+    var x = v % 256;
+    if x < 0 { x = x + 256; }
+    return digits.Substr((x / 16) as int32, 1) + digits.Substr((x % 16) as int32, 1);
+}
+
+// AOT-safe: no List.Join, no giant quadratic string concatenation. Balanced
+// concatenation keeps 320x180 PNG hex linear-ish (O(n log n)).
+pub fn PngHexOf(img: image.Image) -> string {
+    let bytes = png.encode(img.w, img.h, img.rgb);
+    var parts: List<string> = List.New();
+    var i: int64 = 0;
+    while i < bytes.Len() {
+        parts.Push(HexPair(bytes.Get(i as int32)));
+        i += 1;
+    }
+    return JoinParts(parts, 0, parts.Len());
+}
+
+fn ReadHex(path: string) -> string {
+    let env = Sys.FsReadBytes(path);
+    return Json.AsString(Json.Get(env, "value"));
+}
+
+// Render both sides, write the PNG at the explicit capture path, read it back
+// (signature + bytes) and compute the in-memory frame_hash for double-run proof.
+pub fn ProveDual(a: InstanceState, b: InstanceState, cmp: CompareResult, path: string) -> ProofResult {
+    let img = image.image_new(320, 180);
+    let err = RenderProof(a, b, cmp, img);
+    if err != "" {
+        return new ProofResult { ok: false, error: err, path: path, w: 0, h: 0, nonblack: 0, hash: 0, png_hex: "" };
+    }
+    let nonblack = CountNonBlack(img);
+    let hash = image.frame_hash(img);
+    Sys.FsWriteBytes(path, PngHexOf(img));
+    let hex = ReadHex(path);
+    var ok = hex.StartsWith("89504e470d0a1a0a");
+    var emsg = "";
+    if ok == false { emsg = "net_test_harness: PNG signature missing at " + path; }
+    if nonblack <= 0 { ok = false; emsg = "net_test_harness: proof frame is all black"; }
+    return new ProofResult {
+        ok: ok, error: emsg, path: path,
+        w: img.w, h: img.h, nonblack: nonblack, hash: hash, png_hex: hex
+    };
+}

@@ -1,0 +1,523 @@
+// BlackEngine — fixed physics tick / variable render frame decoupling.
+//
+// Contract: docs/fixed-tick.md. Public API is PascalCase (new wang builtin keys).
+//
+// Time units
+//   MS_Q = 720 units per millisecond => 1 second = 720000 units.
+//   This scale makes 60/120/144/240 Hz frame times exact integers:
+//     60 Hz = 12000, 120 Hz = 6000, 144 Hz = 5000, 240 Hz = 3000.
+//   A physics tick is one fixed integer step of tickMs units (dt_ticks = 1).
+//   alpha is TICK_Q fixed point in [0, TICK_Q) and is render-only.
+//
+// Hard rules enforced here
+//   - physics/server/replay/single-player consume dt_ticks only;
+//   - animation/UI/narrative/tween/camera/script consume dt_seconds only;
+//   - particles/cloth/fluid/soft-body may substep by measured error;
+//   - no wall clock, no random source, no top-level var, no float math;
+//   - renderer never writes a snapshot back into the simulation.
+
+@version("1")
+
+let MS_Q: int64 = 720;
+let MS_PER_SEC: int64 = 720000;
+let TICK_Q: int64 = 1000000;
+let HASH_MOD: int64 = 2147483647;
+let HASH_MUL: int64 = 1000003;
+let MAX_FIELD_Q: int64 = 1000000000000;
+let MAX_SUBSTEPS: int64 = 8;
+let MIN_SCALE_PERCENT: int64 = 25;
+let MAX_SCALE_PERCENT: int64 = 100;
+
+let MODE_CLAMP: int64 = 0;
+let MODE_EXTRAPOLATE: int64 = 1;
+
+let POLICY_TICKS: int64 = 1;
+let POLICY_SECONDS: int64 = 2;
+let POLICY_ADAPTIVE: int64 = 3;
+
+let USE_PHYSICS: int64 = 1;
+let USE_SERVER: int64 = 2;
+let USE_REPLAY: int64 = 3;
+let USE_SINGLEPLAYER: int64 = 4;
+let USE_ANIMATION: int64 = 5;
+let USE_UI: int64 = 6;
+let USE_NARRATIVE: int64 = 7;
+let USE_TWEEN: int64 = 8;
+let USE_CAMERA: int64 = 9;
+let USE_SCRIPT: int64 = 10;
+let USE_PARTICLES: int64 = 11;
+let USE_CLOTH: int64 = 12;
+let USE_FLUID: int64 = 13;
+let USE_SOFTBODY: int64 = 14;
+
+// ---------------------------------------------------------------------------
+// constants and small helpers
+// ---------------------------------------------------------------------------
+
+pub fn MsScale() -> int64 { return MS_Q; }
+pub fn MsPerSecond() -> int64 { return MS_PER_SEC; }
+pub fn AlphaScale() -> int64 { return TICK_Q; }
+pub fn MaxSubsteps() -> int64 { return MAX_SUBSTEPS; }
+pub fn ModeClamp() -> int64 { return MODE_CLAMP; }
+pub fn ModeExtrapolate() -> int64 { return MODE_EXTRAPOLATE; }
+
+pub fn PolicyTicksId() -> int64 { return POLICY_TICKS; }
+pub fn PolicySecondsId() -> int64 { return POLICY_SECONDS; }
+pub fn PolicyAdaptiveId() -> int64 { return POLICY_ADAPTIVE; }
+
+pub fn UsePhysicsId() -> int64 { return USE_PHYSICS; }
+pub fn UseServerId() -> int64 { return USE_SERVER; }
+pub fn UseReplayId() -> int64 { return USE_REPLAY; }
+pub fn UseSinglePlayerId() -> int64 { return USE_SINGLEPLAYER; }
+pub fn UseAnimationId() -> int64 { return USE_ANIMATION; }
+pub fn UseUiId() -> int64 { return USE_UI; }
+pub fn UseNarrativeId() -> int64 { return USE_NARRATIVE; }
+pub fn UseTweenId() -> int64 { return USE_TWEEN; }
+pub fn UseCameraId() -> int64 { return USE_CAMERA; }
+pub fn UseScriptId() -> int64 { return USE_SCRIPT; }
+pub fn UseParticlesId() -> int64 { return USE_PARTICLES; }
+pub fn UseClothId() -> int64 { return USE_CLOTH; }
+pub fn UseFluidId() -> int64 { return USE_FLUID; }
+pub fn UseSoftBodyId() -> int64 { return USE_SOFTBODY; }
+
+// Exact for 30/50/60/72/75/90/100/120/144/180/240 Hz. Other rates truncate;
+// pass an exact precomputed value when the caller needs bit-exact replay.
+pub fn DtFromFps(fps: int64) -> int64 {
+    if (fps <= 0) { return 0; }
+    return MS_PER_SEC / fps;
+}
+
+pub fn RefreshSupported(hz: int64) -> bool {
+    if (hz == 60) { return true; }
+    if (hz == 120) { return true; }
+    if (hz == 144) { return true; }
+    if (hz == 240) { return true; }
+    return false;
+}
+
+pub fn UseName(usage: int64) -> string {
+    if (usage == USE_PHYSICS) { return "physics"; }
+    if (usage == USE_SERVER) { return "server"; }
+    if (usage == USE_REPLAY) { return "replay"; }
+    if (usage == USE_SINGLEPLAYER) { return "single_player"; }
+    if (usage == USE_ANIMATION) { return "animation"; }
+    if (usage == USE_UI) { return "ui"; }
+    if (usage == USE_NARRATIVE) { return "narrative"; }
+    if (usage == USE_TWEEN) { return "tween"; }
+    if (usage == USE_CAMERA) { return "camera"; }
+    if (usage == USE_SCRIPT) { return "script"; }
+    if (usage == USE_PARTICLES) { return "particles"; }
+    if (usage == USE_CLOTH) { return "cloth"; }
+    if (usage == USE_FLUID) { return "fluid"; }
+    if (usage == USE_SOFTBODY) { return "soft_body"; }
+    return "unknown";
+}
+
+fn hash_add(h: int64, v: int64) -> int64 {
+    var m = v % HASH_MOD;
+    if (m < 0) { m += HASH_MOD; }
+    let out = (h * HASH_MUL + m) % HASH_MOD;
+    return out;
+}
+
+pub fn HashStart() -> int64 { return 7; }
+
+// ---------------------------------------------------------------------------
+// FixedStepper — explicit state, no globals, no clock
+// ---------------------------------------------------------------------------
+
+pub class FixedStepper {
+    Ok: bool;
+    Error: string;
+    Accumulator: int64;  // residual time in MS_Q units, always [0, TickMs)
+    Tick: int64;         // authoritative simulation tick
+    AlphaQ: int64;       // [0, TICK_Q), interpolation fraction toward Tick+1
+    TickMs: int64;       // fixed physics step duration in MS_Q units
+    MaxSteps: int64;     // spiral-of-death cap per Advance call
+    Dropped: int64;      // total MS_Q units discarded by overflow clamping
+    Overflows: int64;    // number of calls that hit the cap
+
+    // Advance one rendered frame: dtSecondsMs is the frame delta in MS_Q
+    // units, tickMs is the fixed physics step. Invalid calls are no-ops.
+    pub fn Advance(dtSecondsMs: int64, tickMs: int64) -> StepResult {
+        return StepperAdvance(self, dtSecondsMs, tickMs);
+    }
+}
+
+pub class StepResult {
+    Ok: bool;
+    Error: string;
+    TickDelta: int64;   // call Step(world, TickDelta) — dt_ticks
+    Alpha: int64;       // call Render(Alpha) — fixed point [0, TICK_Q)
+    Steps: int64;       // alias of TickDelta for callers that prefer "steps"
+    Overflow: bool;     // true when MaxSteps clamped this call
+}
+
+pub fn StepperNew(tickMs: int64, maxSteps: int64) -> FixedStepper {
+    if (tickMs <= 0) {
+        return new FixedStepper { Ok: false, Error: "fixed_tick: tick duration must be positive",
+            Accumulator: 0, Tick: 0, AlphaQ: 0, TickMs: 0, MaxSteps: 0, Dropped: 0, Overflows: 0 };
+    }
+    if (maxSteps <= 0) {
+        return new FixedStepper { Ok: false, Error: "fixed_tick: maxSteps must be positive",
+            Accumulator: 0, Tick: 0, AlphaQ: 0, TickMs: tickMs, MaxSteps: 0, Dropped: 0, Overflows: 0 };
+    }
+    return new FixedStepper { Ok: true, Error: "", Accumulator: 0, Tick: 0, AlphaQ: 0,
+        TickMs: tickMs, MaxSteps: maxSteps, Dropped: 0, Overflows: 0 };
+}
+
+pub fn StepperValidate(s: FixedStepper) -> string {
+    if (!s.Ok) { return s.Error; }
+    if (s.TickMs <= 0 || s.MaxSteps <= 0) { return "fixed_tick: invalid stepper configuration"; }
+    if (s.Tick < 0 || s.Accumulator < 0 || s.Accumulator >= s.TickMs) {
+        return "fixed_tick: accumulator out of range";
+    }
+    if (s.AlphaQ < 0 || s.AlphaQ >= TICK_Q) { return "fixed_tick: alpha out of range"; }
+    if (s.Dropped < 0 || s.Overflows < 0) { return "fixed_tick: overflow counters out of range"; }
+    return "";
+}
+
+fn step_fail(msg: string) -> StepResult {
+    return new StepResult { Ok: false, Error: msg, TickDelta: 0, Alpha: 0, Steps: 0, Overflow: false };
+}
+
+// Explicit-state core behind FixedStepper.Advance. tickMs must equal the
+// stepper's fixed tick duration. State is mutated only after validation.
+pub fn StepperAdvance(s: FixedStepper, dtSecondsMs: int64, tickMs: int64) -> StepResult {
+    let err = StepperValidate(s);
+    if (err != "") { return step_fail(err); }
+    if (dtSecondsMs < 0) { return step_fail("fixed_tick: frame dt must be non-negative"); }
+    if (tickMs != s.TickMs) { return step_fail("fixed_tick: tick duration changed mid-stream"); }
+
+    var acc = s.Accumulator + dtSecondsMs;
+    var overflow = false;
+    let cap = s.TickMs * s.MaxSteps;
+    if (acc > cap) {
+        s.Dropped += acc - cap;
+        s.Overflows += 1;
+        acc = cap;
+        overflow = true;
+    }
+    let steps = acc / s.TickMs;
+    acc -= steps * s.TickMs;
+    let alpha = acc * TICK_Q / s.TickMs;
+
+    s.Accumulator = acc;
+    s.Tick += steps;
+    s.AlphaQ = alpha;
+    return new StepResult { Ok: true, Error: "", TickDelta: steps, Alpha: alpha,
+        Steps: steps, Overflow: overflow };
+}
+
+pub fn StepperHash(s: FixedStepper) -> int64 {
+    var h = HashStart();
+    h = hash_add(h, s.Tick);
+    h = hash_add(h, s.Accumulator);
+    h = hash_add(h, s.AlphaQ);
+    h = hash_add(h, s.Dropped);
+    h = hash_add(h, s.Overflows);
+    return h;
+}
+
+// ---------------------------------------------------------------------------
+// SnapshotInterpolator — two fixed-point snapshots, render-only output
+// ---------------------------------------------------------------------------
+
+pub class Snapshot {
+    Ok: bool;
+    Error: string;
+    Id: int64;
+    Tick: int64;
+    XQ: int64; YQ: int64; ZQ: int64;      // position, Q units
+    AngleQ: int64;                        // 2D rotation, Q units
+    RotXQ: int64; RotYQ: int64; RotZQ: int64; RotWQ: int64;  // 3D quaternion, Q units
+    Extra0Q: int64; Extra1Q: int64; Extra2Q: int64;          // custom fixed-point fields
+}
+
+pub class InterpolatedState {
+    Ok: bool;
+    Error: string;
+    XQ: int64; YQ: int64; ZQ: int64;
+    AngleQ: int64;
+    RotXQ: int64; RotYQ: int64; RotZQ: int64; RotWQ: int64;
+    Extra0Q: int64; Extra1Q: int64; Extra2Q: int64;
+}
+
+pub class Interpolator {
+    Ok: bool;
+    Error: string;
+    From: Snapshot;
+    To: Snapshot;
+    Mode: int64;
+}
+
+pub fn SnapshotNew(id: int64, tick: int64, xQ: int64, yQ: int64, zQ: int64, angleQ: int64) -> Snapshot {
+    return new Snapshot { Ok: true, Error: "", Id: id, Tick: tick, XQ: xQ, YQ: yQ, ZQ: zQ,
+        AngleQ: angleQ, RotXQ: 0, RotYQ: 0, RotZQ: 0, RotWQ: TICK_Q,
+        Extra0Q: 0, Extra1Q: 0, Extra2Q: 0 };
+}
+
+pub fn SnapshotValidate(s: Snapshot) -> string {
+    if (!s.Ok) { return s.Error; }
+    if (s.Tick < 0) { return "fixed_tick: snapshot tick out of range"; }
+    if (abs_field(s.XQ) > MAX_FIELD_Q || abs_field(s.YQ) > MAX_FIELD_Q || abs_field(s.ZQ) > MAX_FIELD_Q
+        || abs_field(s.AngleQ) > MAX_FIELD_Q || abs_field(s.RotXQ) > MAX_FIELD_Q
+        || abs_field(s.RotYQ) > MAX_FIELD_Q || abs_field(s.RotZQ) > MAX_FIELD_Q
+        || abs_field(s.RotWQ) > MAX_FIELD_Q || abs_field(s.Extra0Q) > MAX_FIELD_Q
+        || abs_field(s.Extra1Q) > MAX_FIELD_Q || abs_field(s.Extra2Q) > MAX_FIELD_Q) {
+        return "fixed_tick: snapshot field out of range";
+    }
+    return "";
+}
+
+fn abs_field(v: int64) -> int64 {
+    if (v < 0) { return 0 - v; }
+    return v;
+}
+
+pub fn InterpolatorNew(from: Snapshot, to: Snapshot, mode: int64) -> Interpolator {
+    if (mode != MODE_CLAMP && mode != MODE_EXTRAPOLATE) {
+        return new Interpolator { Ok: false, Error: "fixed_tick: unknown interpolation mode",
+            From: from, To: to, Mode: mode };
+    }
+    let a = SnapshotValidate(from);
+    if (a != "") {
+        return new Interpolator { Ok: false, Error: a, From: from, To: to, Mode: mode };
+    }
+    let b = SnapshotValidate(to);
+    if (b != "") {
+        return new Interpolator { Ok: false, Error: b, From: from, To: to, Mode: mode };
+    }
+    if (from.Tick >= to.Tick) {
+        return new Interpolator { Ok: false, Error: "fixed_tick: snapshot ticks must increase",
+            From: from, To: to, Mode: mode };
+    }
+    return new Interpolator { Ok: true, Error: "", From: from, To: to, Mode: mode };
+}
+
+// Raw integer lerp; alphaQ is NOT clamped here so extrapolate mode can lead
+// or trail a snapshot. Truncation toward zero is intentional and identical on
+// interpreter and native AOT; no float64 enters the interpolation path.
+pub fn LerpQ(a: int64, b: int64, alphaQ: int64) -> int64 {
+    return a + (b - a) * alphaQ / TICK_Q;
+}
+
+fn interp_fail(msg: string) -> InterpolatedState {
+    return new InterpolatedState { Ok: false, Error: msg, XQ: 0, YQ: 0, ZQ: 0, AngleQ: 0,
+        RotXQ: 0, RotYQ: 0, RotZQ: 0, RotWQ: 0, Extra0Q: 0, Extra1Q: 0, Extra2Q: 0 };
+}
+
+// clamp: alpha is restricted to [0, Q].
+// extrapolate: alpha is restricted to [-Q, 2Q] so a late frame can lead the
+// newest snapshot by at most one tick without runaway extrapolation.
+// The returned state is a fresh value: callers must not feed it into Step.
+pub fn InterpolateSnap(it: Interpolator, alphaQ: int64) -> InterpolatedState {
+    if (!it.Ok) { return interp_fail(it.Error); }
+    var t = alphaQ;
+    if (it.Mode == MODE_CLAMP) {
+        if (t < 0) { t = 0; }
+        if (t > TICK_Q) { t = TICK_Q; }
+    } else {
+        if (t < (0 - TICK_Q)) { t = 0 - TICK_Q; }
+        if (t > TICK_Q * 2) { t = TICK_Q * 2; }
+    }
+    let a = it.From;
+    let b = it.To;
+    return new InterpolatedState {
+        Ok: true, Error: "",
+        XQ: LerpQ(a.XQ, b.XQ, t), YQ: LerpQ(a.YQ, b.YQ, t), ZQ: LerpQ(a.ZQ, b.ZQ, t),
+        AngleQ: LerpQ(a.AngleQ, b.AngleQ, t),
+        RotXQ: LerpQ(a.RotXQ, b.RotXQ, t), RotYQ: LerpQ(a.RotYQ, b.RotYQ, t),
+        RotZQ: LerpQ(a.RotZQ, b.RotZQ, t), RotWQ: LerpQ(a.RotWQ, b.RotWQ, t),
+        Extra0Q: LerpQ(a.Extra0Q, b.Extra0Q, t), Extra1Q: LerpQ(a.Extra1Q, b.Extra1Q, t),
+        Extra2Q: LerpQ(a.Extra2Q, b.Extra2Q, t),
+    };
+}
+
+pub fn InterpHash(st: InterpolatedState) -> int64 {
+    var h = HashStart();
+    h = hash_add(h, st.XQ); h = hash_add(h, st.YQ); h = hash_add(h, st.ZQ);
+    h = hash_add(h, st.AngleQ);
+    h = hash_add(h, st.RotXQ); h = hash_add(h, st.RotYQ);
+    h = hash_add(h, st.RotZQ); h = hash_add(h, st.RotWQ);
+    h = hash_add(h, st.Extra0Q); h = hash_add(h, st.Extra1Q); h = hash_add(h, st.Extra2Q);
+    return h;
+}
+
+// ---------------------------------------------------------------------------
+// DtPolicy — explicit dt kind, mixed use is a hard error
+// ---------------------------------------------------------------------------
+
+pub class DtPolicy {
+    Ok: bool;
+    Error: string;
+    Kind: int64;
+    Name: string;
+}
+
+pub class DtResult {
+    Ok: bool;
+    Error: string;
+}
+
+pub class AdaptiveResult {
+    Ok: bool;
+    Error: string;
+    Substeps: int64;
+    StepTicksQ: int64;
+}
+
+pub fn PolicyTicks() -> DtPolicy {
+    return new DtPolicy { Ok: true, Error: "", Kind: POLICY_TICKS, Name: "dt_ticks" };
+}
+pub fn PolicySeconds() -> DtPolicy {
+    return new DtPolicy { Ok: true, Error: "", Kind: POLICY_SECONDS, Name: "dt_seconds" };
+}
+pub fn PolicyAdaptive() -> DtPolicy {
+    return new DtPolicy { Ok: true, Error: "", Kind: POLICY_ADAPTIVE, Name: "adaptive" };
+}
+
+pub fn PolicyParse(name: string) -> DtPolicy {
+    if (name == "dt_ticks") { return PolicyTicks(); }
+    if (name == "dt_seconds") { return PolicySeconds(); }
+    if (name == "adaptive") { return PolicyAdaptive(); }
+    return new DtPolicy { Ok: false, Error: "fixed_tick: unknown dt policy", Kind: 0, Name: "" };
+}
+
+fn dt_fail(msg: string) -> DtResult {
+    return new DtResult { Ok: false, Error: msg };
+}
+
+fn adaptive_fail(msg: string) -> AdaptiveResult {
+    return new AdaptiveResult { Ok: false, Error: msg, Substeps: 0, StepTicksQ: 0 };
+}
+
+fn is_tick_use(usage: int64) -> bool {
+    if (usage == USE_PHYSICS) { return true; }
+    if (usage == USE_SERVER) { return true; }
+    if (usage == USE_REPLAY) { return true; }
+    if (usage == USE_SINGLEPLAYER) { return true; }
+    return false;
+}
+
+fn is_seconds_use(usage: int64) -> bool {
+    if (usage == USE_ANIMATION) { return true; }
+    if (usage == USE_UI) { return true; }
+    if (usage == USE_NARRATIVE) { return true; }
+    if (usage == USE_TWEEN) { return true; }
+    if (usage == USE_CAMERA) { return true; }
+    if (usage == USE_SCRIPT) { return true; }
+    return false;
+}
+
+fn is_adaptive_use(usage: int64) -> bool {
+    if (usage == USE_PARTICLES) { return true; }
+    if (usage == USE_CLOTH) { return true; }
+    if (usage == USE_FLUID) { return true; }
+    if (usage == USE_SOFTBODY) { return true; }
+    return false;
+}
+
+// Guard before feeding a dt to any subsystem. dt is interpreted in the
+// policy's own unit: integer tick count for dt_ticks, non-negative elapsed
+// time for dt_seconds, base tick count for adaptive.
+pub fn PolicyGuard(p: DtPolicy, usage: int64, dt: int64) -> DtResult {
+    if (!p.Ok) { return dt_fail(p.Error); }
+    if (p.Kind == POLICY_TICKS) {
+        if (!is_tick_use(usage)) {
+            return dt_fail("fixed_tick: dt_ticks policy cannot drive " + UseName(usage));
+        }
+        if (dt <= 0) { return dt_fail("fixed_tick: dt_ticks must be a positive integer"); }
+        return new DtResult { Ok: true, Error: "" };
+    }
+    if (p.Kind == POLICY_SECONDS) {
+        if (is_tick_use(usage)) {
+            return dt_fail("fixed_tick: variable dt_seconds fed to " + UseName(usage) + " Step is forbidden");
+        }
+        if (!is_seconds_use(usage)) {
+            return dt_fail("fixed_tick: dt_seconds policy cannot drive " + UseName(usage));
+        }
+        if (dt < 0) { return dt_fail("fixed_tick: dt_seconds must be non-negative"); }
+        return new DtResult { Ok: true, Error: "" };
+    }
+    if (p.Kind == POLICY_ADAPTIVE) {
+        if (!is_adaptive_use(usage)) {
+            return dt_fail("fixed_tick: adaptive policy cannot drive " + UseName(usage));
+        }
+        if (dt <= 0) { return dt_fail("fixed_tick: adaptive base dt_ticks must be positive"); }
+        return new DtResult { Ok: true, Error: "" };
+    }
+    return dt_fail("fixed_tick: unknown dt policy");
+}
+
+// Error-driven substepping for particles/cloth/fluid/soft-body. errorQ and
+// thresholdQ are fixed-point estimates supplied by the caller; no clock is
+// read and the result is a pure function of its arguments.
+pub fn AdaptiveSubsteps(p: DtPolicy, usage: int64, dtTicksQ: int64, errorQ: int64,
+    thresholdQ: int64) -> AdaptiveResult {
+    let guard = PolicyGuard(p, usage, dtTicksQ);
+    if (!guard.Ok) { return adaptive_fail(guard.Error); }
+    if (thresholdQ <= 0) { return adaptive_fail("fixed_tick: adaptive threshold must be positive"); }
+    if (errorQ < 0) { return adaptive_fail("fixed_tick: adaptive error must be non-negative"); }
+    var n: int64 = 1;
+    if (errorQ > thresholdQ) {
+        n = errorQ / thresholdQ;
+        if (errorQ % thresholdQ != 0) { n += 1; }
+        if (n > MAX_SUBSTEPS) { n = MAX_SUBSTEPS; }
+    }
+    return new AdaptiveResult { Ok: true, Error: "", Substeps: n, StepTicksQ: dtTicksQ / n };
+}
+
+// ---------------------------------------------------------------------------
+// Presentation bookkeeping — real VSync / GPU present sync is [planned]
+// ---------------------------------------------------------------------------
+
+pub class Resolution {
+    Width: int64;
+    Height: int64;
+}
+
+pub class PresentConfig {
+    Ok: bool;
+    Error: string;
+    RefreshHz: int64;   // 60/120/144/240, or 0 for variable refresh
+    Vsync: bool;        // host hint only; no real sync in this module
+    ScalePercent: int64;
+    FrameDtMsQ: int64;  // exact for supported Hz, 0 when variable
+    Full: Resolution;
+    Output: Resolution;
+}
+
+pub fn ScaledResolution(w: int64, h: int64, scalePercent: int64) -> Resolution {
+    var ow = w * scalePercent / 100;
+    var oh = h * scalePercent / 100;
+    if (ow < 1) { ow = 1; }
+    if (oh < 1) { oh = 1; }
+    return new Resolution { Width: ow, Height: oh };
+}
+
+// vsync=true means the host should present on the configured refresh cadence;
+// vsync=false means unlocked/variable dt supplied per frame via Advance.
+pub fn PresentConfigNew(refreshHz: int64, vsync: bool, scalePercent: int64,
+    width: int64, height: int64) -> PresentConfig {
+    let blank = new Resolution { Width: 0, Height: 0 };
+    if (refreshHz != 0 && !RefreshSupported(refreshHz)) {
+        return new PresentConfig { Ok: false, Error: "fixed_tick: unsupported refresh rate",
+            RefreshHz: refreshHz, Vsync: vsync, ScalePercent: scalePercent,
+            FrameDtMsQ: 0, Full: blank, Output: blank };
+    }
+    if (scalePercent < MIN_SCALE_PERCENT || scalePercent > MAX_SCALE_PERCENT) {
+        return new PresentConfig { Ok: false, Error: "fixed_tick: scale percent out of range",
+            RefreshHz: refreshHz, Vsync: vsync, ScalePercent: scalePercent,
+            FrameDtMsQ: 0, Full: blank, Output: blank };
+    }
+    if (width <= 0 || height <= 0) {
+        return new PresentConfig { Ok: false, Error: "fixed_tick: resolution must be positive",
+            RefreshHz: refreshHz, Vsync: vsync, ScalePercent: scalePercent,
+            FrameDtMsQ: 0, Full: blank, Output: blank };
+    }
+    let full = new Resolution { Width: width, Height: height };
+    let out = ScaledResolution(width, height, scalePercent);
+    return new PresentConfig { Ok: true, Error: "", RefreshHz: refreshHz, Vsync: vsync,
+        ScalePercent: scalePercent, FrameDtMsQ: DtFromFps(refreshHz), Full: full, Output: out };
+}

@@ -1,0 +1,1982 @@
+// BlackEngine — deterministic 3D rigid-body physics. Pure Wang, int64 Q20
+// fixed point for ALL authoritative state (position, velocity, mass, inertia,
+// manifolds, impulses, events). float64 appears nowhere in the simulation.
+// Step(World, dtTicks) is a pure function: no wall clock, no random, no
+// top-level mutable global. dtTicks is the only time source (60 ticks/s).
+// Public API PascalCase. Contact normal points from body A toward body B.
+// Invalid dt / mass / shape / non-convex hull set World.Error; no fallback.
+// Simplified GJK+EPA numeric limits documented in docs/physics3d.md.
+// Continuous TOI, soft bodies, cloth, destruction, multi-threaded solving:
+// [planned]. Real model assets: [blocked].
+
+import "../core/bmath.wang" as bmath;
+import "../core/image.wang" as image;
+
+@version("1")
+
+// ---------------------------------------------------------------------------
+// Q20 fixed-point arithmetic. Multiplication/division use integer / (no
+// floating ops and no bitwise shifts, which AOT does not support).
+// ---------------------------------------------------------------------------
+
+fn Q() -> int64 { return 1048576; }
+fn HalfQ() -> int64 { return 524288; }
+fn ZeroQ() -> int64 { return 0; }
+fn OneQ() -> int64 { return 1048576; }
+fn EpsQ() -> int64 { return 1; }
+
+pub class Vec3Q { x: int64; y: int64; z: int64; }
+pub class Vec4Q { x: int64; y: int64; z: int64; w: int64; }
+
+fn V(x: int64, y: int64, z: int64) -> Vec3Q { return new Vec3Q { x: x, y: y, z: z }; }
+fn V4(x: int64, y: int64, z: int64, w: int64) -> Vec4Q { return new Vec4Q { x: x, y: y, z: z, w: w }; }
+fn Zero3() -> Vec3Q { return V(0, 0, 0); }
+fn UnitX() -> Vec3Q { return V(Q(), 0, 0); }
+fn UnitY() -> Vec3Q { return V(0, Q(), 0); }
+fn UnitZ() -> Vec3Q { return V(0, 0, Q()); }
+fn Neg3(a: Vec3Q) -> Vec3Q { return V(-a.x, -a.y, -a.z); }
+fn Add3(a: Vec3Q, b: Vec3Q) -> Vec3Q { return V(a.x + b.x, a.y + b.y, a.z + b.z); }
+fn Sub3(a: Vec3Q, b: Vec3Q) -> Vec3Q { return V(a.x - b.x, a.y - b.y, a.z - b.z); }
+fn Mul(a: int64, b: int64) -> int64 { return (a * b) / Q(); }
+fn Div(a: int64, b: int64) -> int64 { if b == 0 { return 0; } return (a * Q()) / b; }
+fn Scale3(a: Vec3Q, k: int64) -> Vec3Q { return V(Mul(a.x, k), Mul(a.y, k), Mul(a.z, k)); }
+fn Scale3Raw(a: Vec3Q, k: int64) -> Vec3Q { return V(a.x * k, a.y * k, a.z * k); }
+fn Mul3(a: Vec3Q, b: Vec3Q) -> Vec3Q { return V(Mul(a.x, b.x), Mul(a.y, b.y), Mul(a.z, b.z)); }
+fn Dot3(a: Vec3Q, b: Vec3Q) -> int64 { return (a.x * b.x + a.y * b.y + a.z * b.z) / Q(); }
+fn Cross3(a: Vec3Q, b: Vec3Q) -> Vec3Q {
+    return V((a.y * b.z - a.z * b.y) / Q(), (a.z * b.x - a.x * b.z) / Q(), (a.x * b.y - a.y * b.x) / Q());
+}
+fn LenSq(a: Vec3Q) -> int64 { return Dot3(a, a); }
+fn ISqrt(v: int64) -> int64 {
+    if v <= 0 { return 0; }
+    var x = v;
+    var y = (x + v / x) / 2;
+    var guard: int64 = 0;
+    while y < x && guard < 64 {
+        x = y;
+        y = (x + v / x) / 2;
+        guard += 1;
+    }
+    return x;
+}
+fn LenQ(a: Vec3Q) -> int64 { return ISqrt(LenSq(a) * Q()); }
+fn Norm3(a: Vec3Q) -> Vec3Q {
+    let l = LenQ(a);
+    if l < EpsQ() { return Zero3(); }
+    return V(a.x * Q() / l, a.y * Q() / l, a.z * Q() / l);
+}
+fn SignQ(v: int64) -> int64 { if v < 0 { return -Q(); } return Q(); }
+fn ClampQ(v: int64, lo: int64, hi: int64) -> int64 { if v < lo { return lo; } if v > hi { return hi; } return v; }
+fn AbsQ(v: int64) -> int64 { if v < 0 { return -v; } return v; }
+fn MinQ(a: int64, b: int64) -> int64 { if a < b { return a; } return b; }
+fn MaxQ(a: int64, b: int64) -> int64 { if a > b { return a; } return b; }
+fn InvQ(a: int64) -> int64 { if a == 0 { return 0; } return (Q() * Q()) / a; }
+
+// ---------------------------------------------------------------------------
+// Quaternion (Vec4Q, Q20). No trig: integration is first order + normalize.
+// ---------------------------------------------------------------------------
+
+pub fn QuatIdentity() -> Vec4Q { return V4(0, 0, 0, Q()); }
+
+pub fn QuatNormalize(q: Vec4Q) -> Vec4Q {
+    let n2 = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w) / Q();
+    let n = ISqrt(n2 * Q());
+    if n < EpsQ() { return QuatIdentity(); }
+    return V4(q.x * Q() / n, q.y * Q() / n, q.z * Q() / n, q.w * Q() / n);
+}
+
+pub fn QuatConjugate(q: Vec4Q) -> Vec4Q { return V4(-q.x, -q.y, -q.z, q.w); }
+
+pub fn QuatMul(a: Vec4Q, b: Vec4Q) -> Vec4Q {
+    let x = Mul(a.w, b.x) + Mul(a.x, b.w) + Mul(a.y, b.z) - Mul(a.z, b.y);
+    let y = Mul(a.w, b.y) - Mul(a.x, b.z) + Mul(a.y, b.w) + Mul(a.z, b.x);
+    let z = Mul(a.w, b.z) + Mul(a.x, b.y) - Mul(a.y, b.x) + Mul(a.z, b.w);
+    let w = Mul(a.w, b.w) - Mul(a.x, b.x) - Mul(a.y, b.y) - Mul(a.z, b.z);
+    return QuatNormalize(V4(x, y, z, w));
+}
+
+pub fn QuatRotate(q: Vec4Q, v: Vec3Q) -> Vec3Q {
+    let qv = V(q.x, q.y, q.z);
+    let t = Scale3(Cross3(qv, v), Q() * 2);
+    return Add3(Add3(v, Scale3(t, q.w)), Cross3(qv, t));
+}
+
+pub fn QuatIntegrate(q: Vec4Q, omega: Vec3Q, dtQ: int64) -> Vec4Q {
+    let wq = V4(omega.x, omega.y, omega.z, 0);
+    let dq = QuatMul(wq, q);
+    let h = dtQ / 2;
+    return QuatNormalize(V4(q.x + Mul(dq.x, h), q.y + Mul(dq.y, h), q.z + Mul(dq.z, h), q.w + Mul(dq.w, h)));
+}
+
+// ---------------------------------------------------------------------------
+// Tunables
+// ---------------------------------------------------------------------------
+
+pub fn TicksPerSecond() -> int64 { return 60; }
+pub fn Q20() -> int64 { return Q(); }
+pub fn TickQ() -> int64 { return Q() / TicksPerSecond(); }
+pub fn SolveIterationsDefault() -> int64 { return 12; }
+pub fn SleepTicksDefault() -> int64 { return 36; }
+pub fn SleepLinearDefault() -> int64 { return 41943; }
+pub fn SleepAngularDefault() -> int64 { return 52429; }
+pub fn CcdSubstepsDefault() -> int64 { return 8; }
+pub fn GravityDefault() -> Vec3Q { return V(0, -10289971, 0); }
+pub fn FrictionDefault() -> int64 { return 524288; }
+pub fn RestitutionThresholdQ() -> int64 { return Q(); }
+pub fn MeshThicknessQ() -> int64 { return 20972; }
+pub fn CapsuleSamples() -> int64 { return 9; }
+fn BetaQ() -> int64 { return 209715; }
+fn SlopQ() -> int64 { return 5243; }
+fn GjkTolQ() -> int64 { return 1; }
+fn BoneEpsQ() -> int64 { return 1; }
+
+// ---------------------------------------------------------------------------
+// Shapes
+// ---------------------------------------------------------------------------
+
+pub class Shape {
+    Kind: string;
+    Radius: int64;
+    HalfX: int64;
+    HalfY: int64;
+    HalfZ: int64;
+    SegA: Vec3Q;
+    SegB: Vec3Q;
+    Vertices: List<Vec3Q>;
+    FaceStarts: List<int64>;
+    FaceIndices: List<int64>;
+    Triangles: List<Vec3Q>;
+    Valid: bool;
+    Error: string;
+}
+
+fn ShapeBlank() -> Shape {
+    return new Shape {
+        Kind: "", Radius: 0, HalfX: 0, HalfY: 0, HalfZ: 0,
+        SegA: Zero3(), SegB: Zero3(),
+        Vertices: List.New(), FaceStarts: List.New(), FaceIndices: List.New(),
+        Triangles: List.New(), Valid: false, Error: "",
+    };
+}
+
+pub fn ShapeSphere(radiusQ: int64) -> Shape {
+    let s = ShapeBlank();
+    s.Kind = "Sphere";
+    s.Radius = radiusQ;
+    if radiusQ <= 0 { s.Error = "physics: sphere radius must be > 0"; return s; }
+    s.Valid = true;
+    return s;
+}
+
+pub fn ShapeBox(hx: int64, hy: int64, hz: int64) -> Shape {
+    let s = ShapeBlank();
+    s.Kind = "Box";
+    s.HalfX = hx; s.HalfY = hy; s.HalfZ = hz;
+    if hx <= 0 || hy <= 0 || hz <= 0 { s.Error = "physics: box half-extents must be > 0"; return s; }
+    s.Valid = true;
+    return s;
+}
+
+pub fn ShapeCapsule(a: Vec3Q, b: Vec3Q, radiusQ: int64) -> Shape {
+    let s = ShapeBlank();
+    s.Kind = "Capsule";
+    s.SegA = V(a.x, a.y, a.z); s.SegB = V(b.x, b.y, b.z);
+    s.Radius = radiusQ;
+    if radiusQ <= 0 { s.Error = "physics: capsule radius must be > 0"; return s; }
+    if LenQ(Sub3(b, a)) < EpsQ() { s.Error = "physics: capsule endpoints must differ"; return s; }
+    s.Valid = true;
+    return s;
+}
+
+// Every face plane must keep all vertices on its inner side; outward,
+// consistent winding; no degenerate faces. Explicitly rejects concave hulls.
+pub fn ValidateHull(vertices: List<Vec3Q>, starts: List<int64>, indices: List<int64>) -> string {
+    let nv = vertices.Len();
+    let nf = starts.Len();
+    if nv < 4 || nf < 5 { return "physics: hull needs >= 4 vertices and >= 4 faces"; }
+    var fi: int64 = 0;
+    while fi + 1 < nf {
+        let start = starts.Get(fi as int32);
+        let end = starts.Get((fi + 1) as int32);
+        if end - start < 3 { return "physics: hull face " + i_text(fi) + " has < 3 vertices"; }
+        let i0 = indices.Get(start as int32);
+        let i1 = indices.Get((start + 1) as int32);
+        let i2 = indices.Get((start + 2) as int32);
+        if i0 < 0 || i1 < 0 || i2 < 0 || i0 >= nv || i1 >= nv || i2 >= nv {
+            return "physics: hull face " + i_text(fi) + " has out-of-range index";
+        }
+        let v0 = vertices.Get(i0 as int32);
+        let n = Cross3(Sub3(vertices.Get(i1 as int32), v0), Sub3(vertices.Get(i2 as int32), v0));
+        if LenQ(n) < GjkTolQ() { return "physics: hull face " + i_text(fi) + " is degenerate"; }
+        var vi: int64 = 0;
+        while vi < nv {
+            if Dot3(n, Sub3(vertices.Get(vi as int32), v0)) > 100 {
+                return "physics: non-convex hull rejected at face " + i_text(fi) + " vertex " + i_text(vi);
+            }
+            vi += 1;
+        }
+        fi += 1;
+    }
+    return "";
+}
+
+pub fn ShapeConvexHull(vertices: List<Vec3Q>, starts: List<int64>, indices: List<int64>) -> Shape {
+    let s = ShapeBlank();
+    s.Kind = "ConvexHull";
+    var i: int64 = 0;
+    while i < vertices.Len() {
+        let p = vertices.Get(i as int32);
+        s.Vertices.Push(V(p.x, p.y, p.z));
+        i += 1;
+    }
+    i = 0;
+    while i < starts.Len() { s.FaceStarts.Push(starts.Get(i as int32)); i += 1; }
+    i = 0;
+    while i < indices.Len() { s.FaceIndices.Push(indices.Get(i as int32)); i += 1; }
+    let err = ValidateHull(s.Vertices, s.FaceStarts, s.FaceIndices);
+    if err != "" { s.Error = err; return s; }
+    s.Valid = true;
+    return s;
+}
+
+// Static triangles: a thin convex prism per triangle for contact generation;
+// raycasts use the zero-thickness Triangles list.
+pub fn ShapeMesh(triangles: List<Vec3Q>) -> Shape {
+    let s = ShapeBlank();
+    s.Kind = "Mesh";
+    if triangles.Len() % 3 != 0 { s.Error = "physics: mesh vertex count must be a multiple of 3"; return s; }
+    var t: int64 = 0;
+    while t < triangles.Len() {
+        let p = triangles.Get(t as int32);
+        s.Triangles.Push(V(p.x, p.y, p.z));
+        t += 1;
+    }
+    t = 0;
+    while t + 2 < s.Triangles.Len() {
+        let a = s.Triangles.Get(t as int32);
+        let b = s.Triangles.Get((t + 1) as int32);
+        let c = s.Triangles.Get((t + 2) as int32);
+        let n = Norm3(Cross3(Sub3(b, a), Sub3(c, a)));
+        let off = Scale3(n, MeshThicknessQ() / 2);
+        let base = s.Vertices.Len();
+        s.Vertices.Push(Add3(a, off)); s.Vertices.Push(Add3(b, off)); s.Vertices.Push(Add3(c, off));
+        s.Vertices.Push(Sub3(a, off)); s.Vertices.Push(Sub3(b, off)); s.Vertices.Push(Sub3(c, off));
+        s.FaceStarts.Push(s.FaceIndices.Len());
+        s.FaceIndices.Push(base + 0); s.FaceIndices.Push(base + 1); s.FaceIndices.Push(base + 2);
+        s.FaceStarts.Push(s.FaceIndices.Len());
+        s.FaceIndices.Push(base + 3); s.FaceIndices.Push(base + 5); s.FaceIndices.Push(base + 4);
+        s.FaceStarts.Push(s.FaceIndices.Len());
+        s.FaceIndices.Push(base + 0); s.FaceIndices.Push(base + 3); s.FaceIndices.Push(base + 4); s.FaceIndices.Push(base + 1);
+        s.FaceStarts.Push(s.FaceIndices.Len());
+        s.FaceIndices.Push(base + 1); s.FaceIndices.Push(base + 4); s.FaceIndices.Push(base + 5); s.FaceIndices.Push(base + 2);
+        s.FaceStarts.Push(s.FaceIndices.Len());
+        s.FaceIndices.Push(base + 2); s.FaceIndices.Push(base + 5); s.FaceIndices.Push(base + 3); s.FaceIndices.Push(base + 0);
+        t += 3;
+    }
+    if s.Vertices.Len() == 0 { s.Error = "physics: mesh has no triangles"; return s; }
+    s.FaceStarts.Push(s.FaceIndices.Len());
+    s.Valid = true;
+    return s;
+}
+
+// ---------------------------------------------------------------------------
+// Rigid bodies / contacts / joints / world
+// ---------------------------------------------------------------------------
+
+pub class RigidBody3D {
+    Id: int64;
+    Kind: string;
+    Mass: int64;
+    InvMass: int64;
+    InvInertiaLocal: Vec3Q;
+    Position: Vec3Q;
+    Orientation: Vec4Q;
+    LinearVelocity: Vec3Q;
+    AngularVelocity: Vec3Q;
+    Force: Vec3Q;
+    Torque: Vec3Q;
+    Sleeping: bool;
+    SleepTimer: int64;
+    CcdEnabled: bool;
+    Shape: Shape;
+    Friction: int64;
+    Restitution: int64;
+    LinearDamping: int64;
+    AngularDamping: int64;
+    GravityScale: int64;
+    Valid: bool;
+    Error: string;
+}
+
+fn BodyBlank() -> RigidBody3D {
+    return new RigidBody3D {
+        Id: -1, Kind: "Dynamic", Mass: 0, InvMass: 0,
+        InvInertiaLocal: Zero3(), Position: Zero3(), Orientation: QuatIdentity(),
+        LinearVelocity: Zero3(), AngularVelocity: Zero3(), Force: Zero3(), Torque: Zero3(),
+        Sleeping: false, SleepTimer: 0, CcdEnabled: false,
+        Shape: ShapeBlank(), Friction: FrictionDefault(), Restitution: 0,
+        LinearDamping: 0, AngularDamping: 0, GravityScale: Q(),
+        Valid: false, Error: "",
+    };
+}
+
+fn ShapeAabbLocal(s: Shape) -> Aabb { return ShapeAabb(s, Zero3(), QuatIdentity()); }
+
+fn ShapeInertia(mass: int64, s: Shape) -> Vec3Q {
+    if s.Kind == "Sphere" {
+        let i = Mul(Mul(Mul(mass, s.Radius), s.Radius), 409090); // 2/5
+        return V(InvQ(i), InvQ(i), InvQ(i));
+    }
+    if s.Kind == "Box" {
+        let ix = Mul(Mul(mass, Mul(s.HalfY, s.HalfY) + Mul(s.HalfZ, s.HalfZ)), 409090); // /3
+        let iy = Mul(Mul(mass, Mul(s.HalfX, s.HalfX) + Mul(s.HalfZ, s.HalfZ)), 409090);
+        let iz = Mul(Mul(mass, Mul(s.HalfX, s.HalfX) + Mul(s.HalfY, s.HalfY)), 409090);
+        return V(InvQ(ix), InvQ(iy), InvQ(iz));
+    }
+    let a = ShapeAabbLocal(s);
+    let ex = a.Max.x - a.Min.x;
+    let ey = a.Max.y - a.Min.y;
+    let ez = a.Max.z - a.Min.z;
+    let ix = Mul(mass, Mul(ey, ey) + Mul(ez, ez)) / 12;
+    let iy = Mul(mass, Mul(ex, ex) + Mul(ez, ez)) / 12;
+    let iz = Mul(mass, Mul(ex, ex) + Mul(ey, ey)) / 12;
+    if ix <= 0 || iy <= 0 || iz <= 0 {
+        let r = ShapeBoundRadius(s);
+        let i = Mul(Mul(Mul(mass, r), r), 409090);
+        return V(InvQ(i), InvQ(i), InvQ(i));
+    }
+    return V(InvQ(ix), InvQ(iy), InvQ(iz));
+}
+
+pub fn BodyNew(id: int64, kind: string, massQ: int64, shape: Shape, position: Vec3Q, orientation: Vec4Q) -> RigidBody3D {
+    let b = BodyBlank();
+    b.Id = id;
+    b.Kind = kind;
+    b.Mass = massQ;
+    b.Position = V(position.x, position.y, position.z);
+    b.Orientation = QuatNormalize(orientation);
+    b.Shape = shape;
+    if kind != "Static" && kind != "Kinematic" && kind != "Dynamic" {
+        b.Error = "physics: body kind must be Static|Kinematic|Dynamic"; return b;
+    }
+    if !shape.Valid { b.Error = shape.Error; return b; }
+    if kind == "Dynamic" {
+        if massQ <= 0 { b.Error = "physics: dynamic body mass must be > 0"; return b; }
+        b.InvMass = InvQ(massQ);
+        b.InvInertiaLocal = ShapeInertia(massQ, shape);
+    }
+    b.Valid = true;
+    return b;
+}
+
+pub fn CloneBody(b: RigidBody3D) -> RigidBody3D {
+    let c = BodyBlank();
+    c.Id = b.Id; c.Kind = b.Kind; c.Mass = b.Mass; c.InvMass = b.InvMass;
+    c.InvInertiaLocal = V(b.InvInertiaLocal.x, b.InvInertiaLocal.y, b.InvInertiaLocal.z);
+    c.Position = V(b.Position.x, b.Position.y, b.Position.z);
+    c.Orientation = V4(b.Orientation.x, b.Orientation.y, b.Orientation.z, b.Orientation.w);
+    c.LinearVelocity = V(b.LinearVelocity.x, b.LinearVelocity.y, b.LinearVelocity.z);
+    c.AngularVelocity = V(b.AngularVelocity.x, b.AngularVelocity.y, b.AngularVelocity.z);
+    c.Force = V(b.Force.x, b.Force.y, b.Force.z);
+    c.Torque = V(b.Torque.x, b.Torque.y, b.Torque.z);
+    c.Sleeping = b.Sleeping; c.SleepTimer = b.SleepTimer; c.CcdEnabled = b.CcdEnabled;
+    c.Shape = b.Shape;
+    c.Friction = b.Friction; c.Restitution = b.Restitution;
+    c.LinearDamping = b.LinearDamping; c.AngularDamping = b.AngularDamping;
+    c.GravityScale = b.GravityScale; c.Valid = b.Valid; c.Error = b.Error;
+    return c;
+}
+
+pub class Contact {
+    AId: int64; BId: int64;
+    Point: Vec3Q; Normal: Vec3Q;
+    Penetration: int64; FeatureId: int64;
+    NormalImpulse: int64; FrictionA: int64; FrictionB: int64; RestBias: int64;
+}
+
+fn ContactBlank() -> Contact {
+    return new Contact {
+        AId: -1, BId: -1, Point: Zero3(), Normal: Zero3(), Penetration: 0,
+        FeatureId: 0, NormalImpulse: 0, FrictionA: 0, FrictionB: 0, RestBias: 0,
+    };
+}
+
+fn CloneContact(c: Contact) -> Contact {
+    let o = ContactBlank();
+    o.AId = c.AId; o.BId = c.BId;
+    o.Point = V(c.Point.x, c.Point.y, c.Point.z);
+    o.Normal = V(c.Normal.x, c.Normal.y, c.Normal.z);
+    o.Penetration = c.Penetration; o.FeatureId = c.FeatureId;
+    o.NormalImpulse = c.NormalImpulse; o.FrictionA = c.FrictionA; o.FrictionB = c.FrictionB;
+    o.RestBias = c.RestBias;
+    return o;
+}
+
+pub class Joint {
+    Kind: string; AId: int64; BId: int64;
+    AnchorA: Vec3Q; AnchorB: Vec3Q; AxisA: Vec3Q; AxisB: Vec3Q;
+    Valid: bool; Error: string;
+}
+
+fn JointBlank() -> Joint {
+    return new Joint {
+        Kind: "", AId: -1, BId: -1, AnchorA: Zero3(), AnchorB: Zero3(),
+        AxisA: Zero3(), AxisB: Zero3(), Valid: false, Error: "",
+    };
+}
+
+fn MakeJoint(kind: string, a: int64, b: int64, pa: Vec3Q, pb: Vec3Q, xa: Vec3Q, xb: Vec3Q) -> Joint {
+    let j = JointBlank();
+    j.Kind = kind; j.AId = a; j.BId = b;
+    j.AnchorA = V(pa.x, pa.y, pa.z); j.AnchorB = V(pb.x, pb.y, pb.z);
+    j.AxisA = Norm3(xa); j.AxisB = Norm3(xb);
+    if LenQ(j.AxisA) < EpsQ() || LenQ(j.AxisB) < EpsQ() { j.Error = "physics: joint axis must be non-zero"; return j; }
+    j.Valid = true;
+    return j;
+}
+
+pub fn JointBallSocket(a: int64, b: int64, pa: Vec3Q, pb: Vec3Q) -> Joint { return MakeJoint("BallSocket", a, b, pa, pb, UnitX(), UnitX()); }
+pub fn JointHinge(a: int64, b: int64, pa: Vec3Q, pb: Vec3Q, xa: Vec3Q, xb: Vec3Q) -> Joint { return MakeJoint("Hinge", a, b, pa, pb, xa, xb); }
+pub fn JointFixed(a: int64, b: int64, pa: Vec3Q, pb: Vec3Q) -> Joint { return MakeJoint("Fixed", a, b, pa, pb, UnitX(), UnitX()); }
+
+pub class PhysicsWorld {
+    Bodies: List<RigidBody3D>;
+    Joints: List<Joint>;
+    Contacts: List<Contact>;
+    Events: List<int64>;
+    Gravity: Vec3Q;
+    Iterations: int64;
+    SleepTicks: int64;
+    SleepLinear: int64;
+    SleepAngular: int64;
+    CcdSubsteps: int64;
+    Frame: int64;
+    Error: string;
+}
+
+pub fn WorldNew() -> PhysicsWorld {
+    return new PhysicsWorld {
+        Bodies: List.New(), Joints: List.New(), Contacts: List.New(), Events: List.New(),
+        Gravity: GravityDefault(), Iterations: SolveIterationsDefault(),
+        SleepTicks: SleepTicksDefault(), SleepLinear: SleepLinearDefault(),
+        SleepAngular: SleepAngularDefault(), CcdSubsteps: CcdSubstepsDefault(),
+        Frame: 0, Error: "",
+    };
+}
+
+pub fn WorldAddBody(world: PhysicsWorld, body: RigidBody3D) -> PhysicsWorld {
+    let w = CloneWorld(world);
+    w.Bodies.Push(CloneBody(body));
+    return w;
+}
+
+pub fn WorldAddJoint(world: PhysicsWorld, joint: Joint) -> PhysicsWorld {
+    let w = CloneWorld(world);
+    w.Joints.Push(joint);
+    return w;
+}
+
+pub fn CloneWorld(w: PhysicsWorld) -> PhysicsWorld {
+    let o = WorldNew();
+    var i: int64 = 0;
+    while i < w.Bodies.Len() { o.Bodies.Push(CloneBody(w.Bodies.Get(i as int32))); i += 1; }
+    i = 0;
+    while i < w.Joints.Len() { o.Joints.Push(w.Joints.Get(i as int32)); i += 1; }
+    i = 0;
+    while i < w.Contacts.Len() { o.Contacts.Push(CloneContact(w.Contacts.Get(i as int32))); i += 1; }
+    i = 0;
+    while i < w.Events.Len() { o.Events.Push(w.Events.Get(i as int32)); i += 1; }
+    o.Gravity = V(w.Gravity.x, w.Gravity.y, w.Gravity.z);
+    o.Iterations = w.Iterations; o.SleepTicks = w.SleepTicks;
+    o.SleepLinear = w.SleepLinear; o.SleepAngular = w.SleepAngular;
+    o.CcdSubsteps = w.CcdSubsteps; o.Frame = w.Frame; o.Error = w.Error;
+    return o;
+}
+
+fn CloneBodies(src: List<RigidBody3D>) -> List<RigidBody3D> {
+    var out: List<RigidBody3D> = List.New();
+    var i: int64 = 0;
+    while i < src.Len() { out.Push(CloneBody(src.Get(i as int32))); i += 1; }
+    return out;
+}
+
+fn FindBody(bodies: List<RigidBody3D>, id: int64) -> int64 {
+    var i: int64 = 0;
+    while i < bodies.Len() { if bodies.Get(i as int32).Id == id { return i; } i += 1; }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
+// AABB broadphase
+// ---------------------------------------------------------------------------
+
+pub class Aabb { Min: Vec3Q; Max: Vec3Q; }
+fn AabbBlank() -> Aabb { return new Aabb { Min: Zero3(), Max: Zero3() }; }
+
+pub fn ShapeAabb(s: Shape, pos: Vec3Q, ori: Vec4Q) -> Aabb {
+    if s.Kind == "Sphere" {
+        return new Aabb {
+            Min: V(pos.x - s.Radius, pos.y - s.Radius, pos.z - s.Radius),
+            Max: V(pos.x + s.Radius, pos.y + s.Radius, pos.z + s.Radius),
+        };
+    }
+    if s.Kind == "Box" {
+        let cx = QuatRotate(ori, UnitX()); let cy = QuatRotate(ori, UnitY()); let cz = QuatRotate(ori, UnitZ());
+        let ex = AbsQ(cx.x) * s.HalfX / Q() + AbsQ(cy.x) * s.HalfY / Q() + AbsQ(cz.x) * s.HalfZ / Q();
+        let ey = AbsQ(cx.y) * s.HalfX / Q() + AbsQ(cy.y) * s.HalfY / Q() + AbsQ(cz.y) * s.HalfZ / Q();
+        let ez = AbsQ(cx.z) * s.HalfX / Q() + AbsQ(cy.z) * s.HalfY / Q() + AbsQ(cz.z) * s.HalfZ / Q();
+        return new Aabb { Min: V(pos.x - ex, pos.y - ey, pos.z - ez), Max: V(pos.x + ex, pos.y + ey, pos.z + ez) };
+    }
+    if s.Kind == "Capsule" {
+        let a = Add3(pos, QuatRotate(ori, s.SegA));
+        let b = Add3(pos, QuatRotate(ori, s.SegB));
+        return new Aabb {
+            Min: V(MinQ(a.x, b.x) - s.Radius, MinQ(a.y, b.y) - s.Radius, MinQ(a.z, b.z) - s.Radius),
+            Max: V(MaxQ(a.x, b.x) + s.Radius, MaxQ(a.y, b.y) + s.Radius, MaxQ(a.z, b.z) + s.Radius),
+        };
+    }
+    let a = AabbBlank();
+    var init = false;
+    var i: int64 = 0;
+    while i < s.Vertices.Len() {
+        let p = Add3(pos, QuatRotate(ori, s.Vertices.Get(i as int32)));
+        if !init { a.Min = V(p.x, p.y, p.z); a.Max = V(p.x, p.y, p.z); init = true; }
+        else {
+            a.Min.x = MinQ(a.Min.x, p.x); a.Min.y = MinQ(a.Min.y, p.y); a.Min.z = MinQ(a.Min.z, p.z);
+            a.Max.x = MaxQ(a.Max.x, p.x); a.Max.y = MaxQ(a.Max.y, p.y); a.Max.z = MaxQ(a.Max.z, p.z);
+        }
+        i += 1;
+    }
+    if s.Kind == "Mesh" {
+        i = 0;
+        while i < s.Triangles.Len() {
+            let p = s.Triangles.Get(i as int32);
+            a.Min.x = MinQ(a.Min.x, p.x); a.Min.y = MinQ(a.Min.y, p.y); a.Min.z = MinQ(a.Min.z, p.z);
+            a.Max.x = MaxQ(a.Max.x, p.x); a.Max.y = MaxQ(a.Max.y, p.y); a.Max.z = MaxQ(a.Max.z, p.z);
+            i += 1;
+        }
+    }
+    return a;
+}
+
+fn BodyAabb(b: RigidBody3D) -> Aabb { return ShapeAabb(b.Shape, b.Position, b.Orientation); }
+
+fn AabbOverlap(a: Aabb, b: Aabb) -> bool {
+    if a.Max.x < b.Min.x || b.Max.x < a.Min.x { return false; }
+    if a.Max.y < b.Min.y || b.Max.y < a.Min.y { return false; }
+    if a.Max.z < b.Min.z || b.Max.z < a.Min.z { return false; }
+    return true;
+}
+
+pub fn ShapeBoundRadius(s: Shape) -> int64 {
+    if s.Kind == "Sphere" { return s.Radius; }
+    if s.Kind == "Box" { return ISqrt((s.HalfX * s.HalfX + s.HalfY * s.HalfY + s.HalfZ * s.HalfZ) / Q() * Q()); }
+    if s.Kind == "Capsule" { return LenQ(Sub3(s.SegB, s.SegA)) / 2 + s.Radius; }
+    var r: int64 = 0;
+    var i: int64 = 0;
+    while i < s.Vertices.Len() { let d = LenQ(s.Vertices.Get(i as int32)); if d > r { r = d; } i += 1; }
+    i = 0;
+    while i < s.Triangles.Len() { let d = LenQ(s.Triangles.Get(i as int32)); if d > r { r = d; } i += 1; }
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// Support mapping
+// ---------------------------------------------------------------------------
+
+pub fn SupportWorld(b: RigidBody3D, dirRaw: Vec3Q) -> Vec3Q {
+    let dir = Norm3(dirRaw);
+    let s = b.Shape;
+    if s.Kind == "Sphere" { return Add3(b.Position, Scale3(dir, s.Radius)); }
+    if s.Kind == "Box" {
+        let ld = QuatRotate(QuatConjugate(b.Orientation), dir);
+        let lp = V(SignQ(ld.x) * s.HalfX / Q(), SignQ(ld.y) * s.HalfY / Q(), SignQ(ld.z) * s.HalfZ / Q());
+        return Add3(b.Position, QuatRotate(b.Orientation, lp));
+    }
+    if s.Kind == "Capsule" {
+        let a = Add3(b.Position, QuatRotate(b.Orientation, s.SegA));
+        let c = Add3(b.Position, QuatRotate(b.Orientation, s.SegB));
+        var base = a;
+        if Dot3(c, dir) > Dot3(a, dir) { base = c; }
+        return Add3(base, Scale3(dir, s.Radius));
+    }
+    var best = Zero3();
+    var bestDot = -1000000000000000000;
+    var i: int64 = 0;
+    while i < s.Vertices.Len() {
+        let p = Add3(b.Position, QuatRotate(b.Orientation, s.Vertices.Get(i as int32)));
+        let d = Dot3(p, dir);
+        if d > bestDot { bestDot = d; best = p; }
+        i += 1;
+    }
+    i = 0;
+    while i < s.Triangles.Len() {
+        let p = s.Triangles.Get(i as int32);
+        let d = Dot3(p, dir);
+        if d > bestDot { bestDot = d; best = p; }
+        i += 1;
+    }
+    return best;
+}
+
+// ---------------------------------------------------------------------------
+// Narrowphase (all integer Q20)
+// ---------------------------------------------------------------------------
+
+fn MakeContact(aId: int64, bId: int64, point: Vec3Q, normal: Vec3Q, pen: int64, feature: int64) -> Contact {
+    let c = ContactBlank();
+    c.AId = aId; c.BId = bId;
+    c.Point = V(point.x, point.y, point.z);
+    var n = Norm3(normal);
+    if LenQ(n) < EpsQ() { n = UnitX(); }
+    c.Normal = n;
+    c.Penetration = pen;
+    c.FeatureId = feature;
+    return c;
+}
+
+fn SphereSphere(a: RigidBody3D, b: RigidBody3D) -> List<Contact> {
+    let out: List<Contact> = List.New();
+    let d = Sub3(b.Position, a.Position);
+    let dist = LenQ(d);
+    let rsum = a.Shape.Radius + b.Shape.Radius;
+    if dist >= rsum { return out; }
+    var n = UnitX();
+    if dist > EpsQ() { n = Scale3(d, Div(Q(), dist)); }
+    let pen = rsum - dist;
+    let point = Add3(a.Position, Scale3(n, a.Shape.Radius - pen / 2));
+    out.Push(MakeContact(a.Id, b.Id, point, n, pen, 1));
+    return out;
+}
+
+fn SphereBox(sphere: RigidBody3D, box: RigidBody3D, feature: int64) -> List<Contact> {
+    let out: List<Contact> = List.New();
+    let lc = QuatRotate(QuatConjugate(box.Orientation), Sub3(sphere.Position, box.Position));
+    let hx = box.Shape.HalfX; let hy = box.Shape.HalfY; let hz = box.Shape.HalfZ;
+    var closest = V(ClampQ(lc.x, -hx, hx), ClampQ(lc.y, -hy, hy), ClampQ(lc.z, -hz, hz));
+    let delta = Sub3(lc, closest);
+    let dist = LenQ(delta);
+    var nl = Zero3();
+    var pen: int64 = 0;
+    if dist > EpsQ() {
+        if dist >= sphere.Shape.Radius { return out; }
+        pen = sphere.Shape.Radius - dist;
+        nl = Scale3(delta, Div(Q(), dist));
+    } else {
+        let dx = hx - AbsQ(lc.x);
+        let dy = hy - AbsQ(lc.y);
+        let dz = hz - AbsQ(lc.z);
+        if dx <= dy && dx <= dz {
+            nl = V(SignQ(lc.x), 0, 0);
+            closest = V(SignQ(lc.x) * hx / Q(), lc.y, lc.z);
+            pen = sphere.Shape.Radius + dx;
+        } else if dy <= dz {
+            nl = V(0, SignQ(lc.y), 0);
+            closest = V(lc.x, SignQ(lc.y) * hy / Q(), lc.z);
+            pen = sphere.Shape.Radius + dy;
+        } else {
+            nl = V(0, 0, SignQ(lc.z));
+            closest = V(lc.x, lc.y, SignQ(lc.z) * hz / Q());
+            pen = sphere.Shape.Radius + dz;
+        }
+    }
+    nl = Neg3(nl);
+    let n = QuatRotate(box.Orientation, nl);
+    let surface = Add3(box.Position, QuatRotate(box.Orientation, closest));
+    let sphereSurface = Add3(sphere.Position, Scale3(n, sphere.Shape.Radius));
+    let point = Scale3(Add3(surface, sphereSurface), HalfQ());
+    out.Push(MakeContact(sphere.Id, box.Id, point, n, pen, feature));
+    return out;
+}
+
+fn CapsuleSphere(cap: RigidBody3D, sph: RigidBody3D) -> List<Contact> {
+    let out: List<Contact> = List.New();
+    let a = Add3(cap.Position, QuatRotate(cap.Orientation, cap.Shape.SegA));
+    let b = Add3(cap.Position, QuatRotate(cap.Orientation, cap.Shape.SegB));
+    let u = Sub3(b, a);
+    let uu = Dot3(u, u);
+    var t: int64 = 0;
+    if uu > EpsQ() { t = ClampQ(Div(Dot3(Sub3(sph.Position, a), u), uu), 0, Q()); }
+    let closest = Add3(a, Scale3(u, t));
+    let d = Sub3(sph.Position, closest);
+    let dist = LenQ(d);
+    let rsum = cap.Shape.Radius + sph.Shape.Radius;
+    if dist >= rsum { return out; }
+    var n = UnitX();
+    if dist > EpsQ() { n = Scale3(d, Div(Q(), dist)); }
+    let pen = rsum - dist;
+    let point = Add3(closest, Scale3(n, cap.Shape.Radius - pen / 2));
+    out.Push(MakeContact(cap.Id, sph.Id, point, n, pen, 400));
+    return out;
+}
+
+fn CapsuleBox(cap: RigidBody3D, box: RigidBody3D) -> List<Contact> {
+    let out: List<Contact> = List.New();
+    let a = Add3(cap.Position, QuatRotate(cap.Orientation, cap.Shape.SegA));
+    let b = Add3(cap.Position, QuatRotate(cap.Orientation, cap.Shape.SegB));
+    var best = ContactBlank();
+    var found = false;
+    var i: int64 = 0;
+    while i < CapsuleSamples() {
+        let t = i * Q() / (CapsuleSamples() - 1);
+        let p = Add3(a, Scale3(Sub3(b, a), t));
+        let tmp = BodyNew(cap.Id, "Static", 0, ShapeSphere(cap.Shape.Radius), p, QuatIdentity());
+        let cs = SphereBox(tmp, box, 300 + i);
+        if cs.Len() > 0 {
+            let c = cs.Get(0 as int32);
+            if !found || c.Penetration > best.Penetration { best = c; found = true; }
+        }
+        i += 1;
+    }
+    if found { out.Push(best); }
+    return out;
+}
+
+fn BoxCorners(b: RigidBody3D) -> List<Vec3Q> {
+    let out: List<Vec3Q> = List.New();
+    let ax = QuatRotate(b.Orientation, UnitX());
+    let ay = QuatRotate(b.Orientation, UnitY());
+    let az = QuatRotate(b.Orientation, UnitZ());
+    var i: int64 = 0;
+    while i < 8 {
+        var sx = -Q(); var sy = -Q(); var sz = -Q();
+        if (i % 2) != 0 { sx = Q(); }
+        if ((i / 2) % 2) != 0 { sy = Q(); }
+        if ((i / 4) % 2) != 0 { sz = Q(); }
+        let p = Add3(Add3(Add3(b.Position, Scale3(ax, sx * b.Shape.HalfX / Q())), Scale3(ay, sy * b.Shape.HalfY / Q())), Scale3(az, sz * b.Shape.HalfZ / Q()));
+        out.Push(p);
+        i += 1;
+    }
+    return out;
+}
+
+fn PointInBox(p: Vec3Q, b: RigidBody3D) -> bool {
+    let lc = QuatRotate(QuatConjugate(b.Orientation), Sub3(p, b.Position));
+    if AbsQ(lc.x) > b.Shape.HalfX + 10 { return false; }
+    if AbsQ(lc.y) > b.Shape.HalfY + 10 { return false; }
+    if AbsQ(lc.z) > b.Shape.HalfZ + 10 { return false; }
+    return true;
+}
+
+// Box-box SAT, 15 axes: 3 from A, 3 from B, 9 cross products.
+fn BoxBoxSat(a: RigidBody3D, b: RigidBody3D) -> List<Contact> {
+    let out: List<Contact> = List.New();
+    let ax = QuatRotate(a.Orientation, UnitX()); let ay = QuatRotate(a.Orientation, UnitY()); let az = QuatRotate(a.Orientation, UnitZ());
+    let bx = QuatRotate(b.Orientation, UnitX()); let by = QuatRotate(b.Orientation, UnitY()); let bz = QuatRotate(b.Orientation, UnitZ());
+    var axes: List<Vec3Q> = List.New();
+    axes.Push(ax); axes.Push(ay); axes.Push(az);
+    axes.Push(bx); axes.Push(by); axes.Push(bz);
+    axes.Push(Cross3(ax, bx)); axes.Push(Cross3(ax, by)); axes.Push(Cross3(ax, bz));
+    axes.Push(Cross3(ay, bx)); axes.Push(Cross3(ay, by)); axes.Push(Cross3(ay, bz));
+    axes.Push(Cross3(az, bx)); axes.Push(Cross3(az, by)); axes.Push(Cross3(az, bz));
+    let d = Sub3(b.Position, a.Position);
+    var minPen = 1000000000000000000;
+    var bestAxis = UnitX();
+    var bestIdx: int64 = 0;
+    var i: int64 = 0;
+    while i < axes.Len() {
+        let raw = axes.Get(i as int32);
+        let l = LenQ(raw);
+        if l < 100 {
+            i += 1;
+        } else {
+            var n = Scale3(raw, Div(Q(), l));
+            let ra = a.Shape.HalfX * AbsQ(Dot3(n, ax)) / Q() + a.Shape.HalfY * AbsQ(Dot3(n, ay)) / Q() + a.Shape.HalfZ * AbsQ(Dot3(n, az)) / Q();
+            let rb = b.Shape.HalfX * AbsQ(Dot3(n, bx)) / Q() + b.Shape.HalfY * AbsQ(Dot3(n, by)) / Q() + b.Shape.HalfZ * AbsQ(Dot3(n, bz)) / Q();
+            let pen = ra + rb - AbsQ(Dot3(d, n));
+            if pen <= 0 { return out; }
+            if Dot3(d, n) < 0 { n = Neg3(n); }
+            if pen < minPen { minPen = pen; bestAxis = n; bestIdx = i; }
+            i += 1;
+        }
+    }
+    var points: List<Vec3Q> = List.New();
+    let ai = BodyAabb(a);
+    let bi = BodyAabb(b);
+    let lo = V(MaxQ(ai.Min.x, bi.Min.x), MaxQ(ai.Min.y, bi.Min.y), MaxQ(ai.Min.z, bi.Min.z));
+    let hi = V(MinQ(ai.Max.x, bi.Max.x), MinQ(ai.Max.y, bi.Max.y), MinQ(ai.Max.z, bi.Max.z));
+    if lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z {
+        points.Push(Scale3(Add3(lo, hi), HalfQ()));
+    } else {
+        let pa = SupportWorld(a, bestAxis);
+        let pb = SupportWorld(b, Neg3(bestAxis));
+        points.Push(Scale3(Add3(pa, pb), HalfQ()));
+    }
+    var j: int64 = 0;
+    while j < points.Len() {
+        out.Push(MakeContact(a.Id, b.Id, points.Get(j as int32), bestAxis, minPen, 100 + bestIdx * 8 + j));
+        j += 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Simplified GJK+EPA, integer Q20. Boundaries:
+//   * 6 fixed support probes (+/- separation axis, two perpendiculars); true
+//     distance GJK is [planned].
+//   * origin containment over all 15 tetrahedra; |volume| <= 100 skipped.
+//   * EPA takes minimum-depth face of enclosing tetra only; sliver contacts
+//     lose accuracy. Tolerance 1 Q unit. Fixed work -> deterministic.
+//   * Non-convex hulls rejected by ValidateHull before use.
+// ---------------------------------------------------------------------------
+
+fn TetraVolume(a: Vec3Q, b: Vec3Q, c: Vec3Q, d: Vec3Q) -> int64 {
+    return Dot3(Cross3(Sub3(b, a), Sub3(c, a)), Sub3(d, a));
+}
+
+fn OriginInTetra(a: Vec3Q, b: Vec3Q, c: Vec3Q, d: Vec3Q) -> bool {
+    let total = TetraVolume(a, b, c, d);
+    if AbsQ(total) <= 100 { return false; }
+    let o = Zero3();
+    let v0 = TetraVolume(o, b, c, d);
+    let v1 = TetraVolume(a, o, c, d);
+    let v2 = TetraVolume(a, b, o, d);
+    let v3 = TetraVolume(a, b, c, o);
+    if total > 0 {
+        return v0 >= -GjkTolQ() && v1 >= -GjkTolQ() && v2 >= -GjkTolQ() && v3 >= -GjkTolQ();
+    }
+    return v0 <= GjkTolQ() && v1 <= GjkTolQ() && v2 <= GjkTolQ() && v3 <= GjkTolQ();
+}
+
+fn FaceDepth(i0: int64, i1: int64, i2: int64, i3: int64, pts: List<Vec3Q>) -> Vec4Q {
+    let p0 = pts.Get(i0 as int32);
+    let p1 = pts.Get(i1 as int32);
+    let p2 = pts.Get(i2 as int32);
+    let p3 = pts.Get(i3 as int32);
+    var n = Norm3(Cross3(Sub3(p1, p0), Sub3(p2, p0)));
+    if Dot3(n, Sub3(p3, p0)) > 0 { n = Neg3(n); }
+    return V4(n.x, n.y, n.z, Dot3(n, p0));
+}
+
+fn GjkContacts(a: RigidBody3D, b: RigidBody3D) -> List<Contact> {
+    let out: List<Contact> = List.New();
+    var dirs: List<Vec3Q> = List.New();
+    var d0 = Sub3(b.Position, a.Position);
+    if LenQ(d0) < EpsQ() { d0 = UnitX(); }
+    d0 = Norm3(d0);
+    var d1 = Cross3(d0, UnitY());
+    if LenQ(d1) < EpsQ() { d1 = Cross3(d0, UnitX()); }
+    d1 = Norm3(d1);
+    let d2 = Norm3(Cross3(d0, d1));
+    dirs.Push(d0); dirs.Push(Neg3(d0)); dirs.Push(d1); dirs.Push(Neg3(d1)); dirs.Push(d2); dirs.Push(Neg3(d2));
+    var mink: List<Vec3Q> = List.New();
+    var paList: List<Vec3Q> = List.New();
+    var pbList: List<Vec3Q> = List.New();
+    var i: int64 = 0;
+    while i < dirs.Len() {
+        let d = dirs.Get(i as int32);
+        let pa = SupportWorld(a, d);
+        let pb = SupportWorld(b, Neg3(d));
+        paList.Push(pa); pbList.Push(pb); mink.Push(Sub3(pa, pb));
+        i += 1;
+    }
+    var bestDepth = 1000000000000000000;
+    var bestN = UnitX();
+    var bi0: int64 = 0; var bi1: int64 = 0; var bi2: int64 = 0;
+    var found = false;
+    var ii: int64 = 0;
+    while ii < 3 {
+        var jj: int64 = ii + 1;
+        while jj < 4 {
+            var kk: int64 = jj + 1;
+            while kk < 5 {
+                var ll: int64 = kk + 1;
+                while ll < 6 {
+                    if OriginInTetra(mink.Get(ii as int32), mink.Get(jj as int32), mink.Get(kk as int32), mink.Get(ll as int32)) {
+                        var faces: List<Vec4Q> = List.New();
+                        faces.Push(FaceDepth(ii, jj, kk, ll, mink));
+                        faces.Push(FaceDepth(ii, jj, ll, kk, mink));
+                        faces.Push(FaceDepth(ii, kk, ll, jj, mink));
+                        faces.Push(FaceDepth(jj, kk, ll, ii, mink));
+                        var fi: int64 = 0;
+                        while fi < faces.Len() {
+                            let f = faces.Get(fi as int32);
+                            if f.w > GjkTolQ() && f.w < bestDepth {
+                                bestDepth = f.w;
+                                bestN = V(f.x, f.y, f.z);
+                                if fi == 0 { bi0 = ii; bi1 = jj; bi2 = kk; }
+                                else if fi == 1 { bi0 = ii; bi1 = jj; bi2 = ll; }
+                                else if fi == 2 { bi0 = ii; bi1 = kk; bi2 = ll; }
+                                else { bi0 = jj; bi1 = kk; bi2 = ll; }
+                                found = true;
+                            }
+                            fi += 1;
+                        }
+                    }
+                    ll += 1;
+                }
+                kk += 1;
+            }
+            jj += 1;
+        }
+        ii += 1;
+    }
+    if !found { return out; }
+    let ca = Scale3(Add3(Add3(paList.Get(bi0 as int32), paList.Get(bi1 as int32)), paList.Get(bi2 as int32)), 337909); // /3
+    let cb = Scale3(Add3(Add3(pbList.Get(bi0 as int32), pbList.Get(bi1 as int32)), pbList.Get(bi2 as int32)), 337909);
+    let point = Scale3(Add3(ca, cb), HalfQ());
+    out.Push(MakeContact(a.Id, b.Id, point, bestN, bestDepth, 200));
+    return out;
+}
+
+fn FlipContacts(cs: List<Contact>) -> List<Contact> {
+    var out: List<Contact> = List.New();
+    var i: int64 = 0;
+    while i < cs.Len() {
+        let c = CloneContact(cs.Get(i as int32));
+        let aid = c.AId; c.AId = c.BId; c.BId = aid;
+        c.Normal = Neg3(c.Normal);
+        out.Push(c);
+        i += 1;
+    }
+    return out;
+}
+
+fn AppendContacts(dst: List<Contact>, src: List<Contact>) {
+    var i: int64 = 0;
+    while i < src.Len() { dst.Push(src.Get(i as int32)); i += 1; }
+}
+
+fn MeshContacts(mesh: RigidBody3D, other: RigidBody3D, meshIsA: bool) -> List<Contact> {
+    var out: List<Contact> = List.New();
+    let tris = mesh.Shape.Triangles;
+    var t: int64 = 0;
+    while t + 2 < tris.Len() {
+        let a = tris.Get(t as int32); let b = tris.Get((t + 1) as int32); let c = tris.Get((t + 2) as int32);
+        let n = Norm3(Cross3(Sub3(b, a), Sub3(c, a)));
+        let off = Scale3(n, MeshThicknessQ() / 2);
+        var pv: List<Vec3Q> = List.New();
+        pv.Push(Add3(a, off)); pv.Push(Add3(b, off)); pv.Push(Add3(c, off));
+        pv.Push(Sub3(a, off)); pv.Push(Sub3(b, off)); pv.Push(Sub3(c, off));
+        var starts: List<int64> = List.New();
+        var indices: List<int64> = List.New();
+        starts.Push(0); indices.Push(0); indices.Push(1); indices.Push(2);
+        starts.Push(3); indices.Push(3); indices.Push(5); indices.Push(4);
+        starts.Push(6); indices.Push(0); indices.Push(3); indices.Push(4); indices.Push(1);
+        starts.Push(10); indices.Push(1); indices.Push(4); indices.Push(5); indices.Push(2);
+        starts.Push(14); indices.Push(2); indices.Push(5); indices.Push(3); indices.Push(0);
+        starts.Push(18);
+        let hull = ShapeConvexHull(pv, starts, indices);
+        if hull.Valid {
+            let tmp = BodyNew(-900, "Static", 0, hull, Zero3(), QuatIdentity());
+            let cs = GjkContacts(tmp, other);
+            if meshIsA { AppendContacts(out, cs); } else { AppendContacts(out, FlipContacts(cs)); }
+        }
+        t += 3;
+    }
+    return out;
+}
+
+fn NarrowPair(a: RigidBody3D, b: RigidBody3D) -> List<Contact> {
+    let ka = a.Shape.Kind; let kb = b.Shape.Kind;
+    if ka == "Sphere" && kb == "Sphere" { return SphereSphere(a, b); }
+    if ka == "Sphere" && kb == "Box" { return SphereBox(a, b, 2); }
+    if ka == "Box" && kb == "Sphere" { return FlipContacts(SphereBox(b, a, 2)); }
+    if ka == "Box" && kb == "Box" { return BoxBoxSat(a, b); }
+    if ka == "Capsule" && kb == "Sphere" { return CapsuleSphere(a, b); }
+    if ka == "Sphere" && kb == "Capsule" { return FlipContacts(CapsuleSphere(b, a)); }
+    if ka == "Capsule" && kb == "Box" { return CapsuleBox(a, b); }
+    if ka == "Box" && kb == "Capsule" { return FlipContacts(CapsuleBox(b, a)); }
+    if ka == "Mesh" { return MeshContacts(a, b, true); }
+    if kb == "Mesh" { return MeshContacts(b, a, false); }
+    return GjkContacts(a, b);
+}
+
+pub fn Narrowphase(a: RigidBody3D, b: RigidBody3D) -> List<Contact> {
+    if !AabbOverlap(BodyAabb(a), BodyAabb(b)) { return List.New(); }
+    return NarrowPair(a, b);
+}
+
+// Stable ordering: insertion sort by body id pair then feature id. Registration
+// order is preserved for equal keys, so no hash/map traversal is involved.
+fn SortContacts(cs: List<Contact>) {
+    var i: int64 = 1;
+    while i < cs.Len() {
+        let key = cs.Get(i as int32);
+        var j = i - 1;
+        while j >= 0 {
+            let prev = cs.Get(j as int32);
+            let ap = prev.AId * 65536 + prev.BId;
+            let ac = key.AId * 65536 + key.BId;
+            if ap < ac || (ap == ac && prev.FeatureId <= key.FeatureId) { break; }
+            cs.Set((j + 1) as int32, prev);
+            j -= 1;
+        }
+        cs.Set((j + 1) as int32, key);
+        i += 1;
+    }
+}
+
+fn SortPairs(pairs: List<int64>, bodies: List<RigidBody3D>) {
+    var i: int64 = 2;
+    while i < pairs.Len() {
+        let ka = pairs.Get((i - 2) as int32);
+        let kb = pairs.Get((i - 1) as int32);
+        var j = i - 2;
+        while j >= 2 {
+            let pa = bodies.Get(pairs.Get((j - 2) as int32) as int32).Id * 65536 + bodies.Get(pairs.Get((j - 1) as int32) as int32).Id;
+            let pb = ka * 65536 + kb;
+            if pa <= pb { break; }
+            pairs.Set(j as int32, pairs.Get((j - 2) as int32));
+            pairs.Set((j + 1) as int32, pairs.Get((j - 1) as int32));
+            j -= 2;
+        }
+        pairs.Set(j as int32, ka);
+        pairs.Set((j + 1) as int32, kb);
+        i += 2;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sequential impulse solver (integer)
+// ---------------------------------------------------------------------------
+
+fn MulInvInertia(b: RigidBody3D, v: Vec3Q) -> Vec3Q {
+    if b.InvMass == 0 { return Zero3(); }
+    let l = QuatRotate(QuatConjugate(b.Orientation), v);
+    let li = V(Mul(l.x, b.InvInertiaLocal.x), Mul(l.y, b.InvInertiaLocal.y), Mul(l.z, b.InvInertiaLocal.z));
+    return QuatRotate(b.Orientation, li);
+}
+
+fn PointVelocity(b: RigidBody3D, r: Vec3Q) -> Vec3Q { return Add3(b.LinearVelocity, Cross3(b.AngularVelocity, r)); }
+
+fn EffMass(a: RigidBody3D, b: RigidBody3D, ra: Vec3Q, rb: Vec3Q, n: Vec3Q) -> int64 {
+    let k = a.InvMass + b.InvMass
+        + Dot3(n, Cross3(MulInvInertia(a, Cross3(ra, n)), ra))
+        + Dot3(n, Cross3(MulInvInertia(b, Cross3(rb, n)), rb));
+    if k < 100 { return 100; }
+    return k;
+}
+
+fn ApplyImpulse(b: RigidBody3D, impulse: Vec3Q, r: Vec3Q) -> RigidBody3D {
+    if b.InvMass == 0 { return b; }
+    b.LinearVelocity = Add3(b.LinearVelocity, Scale3(impulse, b.InvMass));
+    b.AngularVelocity = Add3(b.AngularVelocity, MulInvInertia(b, Cross3(r, impulse)));
+    return b;
+}
+
+fn ApplyAngularImpulse(b: RigidBody3D, impulse: Vec3Q) -> RigidBody3D {
+    if b.InvMass == 0 { return b; }
+    b.AngularVelocity = Add3(b.AngularVelocity, MulInvInertia(b, impulse));
+    return b;
+}
+
+fn AnyTangent(n: Vec3Q) -> Vec3Q {
+    if AbsQ(n.x) < 943718 { return Norm3(Cross3(n, UnitX())); }
+    return Norm3(Cross3(n, UnitY()));
+}
+
+fn SolveContacts(bodies: List<RigidBody3D>, contacts: List<Contact>, invDt: int64, mu: int64) {
+    var ci: int64 = 0;
+    while ci < contacts.Len() {
+        let c = contacts.Get(ci as int32);
+        let ia = FindBody(bodies, c.AId);
+        let ib = FindBody(bodies, c.BId);
+        if ia >= 0 && ib >= 0 {
+            var a = bodies.Get(ia as int32);
+            var b = bodies.Get(ib as int32);
+            let ra = Sub3(c.Point, a.Position);
+            let rb = Sub3(c.Point, b.Position);
+            let n = c.Normal;
+            let vn = Dot3(Sub3(PointVelocity(b, rb), PointVelocity(a, ra)), n);
+            let k = EffMass(a, b, ra, rb, n);
+            let excess = MaxQ(c.Penetration - SlopQ(), 0);
+            let positional = Mul(BetaQ(), excess) * invDt;
+            var lambda = Div(c.RestBias - vn, k) + Div(positional, k);
+            let oldJ = c.NormalImpulse;
+            var newJ = oldJ + lambda;
+            if newJ < 0 { newJ = 0; }
+            lambda = newJ - oldJ;
+            c.NormalImpulse = newJ;
+            let imp = Scale3(n, lambda);
+            a = ApplyImpulse(a, Neg3(imp), ra);
+            b = ApplyImpulse(b, imp, rb);
+            bodies.Set(ia as int32, a);
+            bodies.Set(ib as int32, b);
+
+            let rel = Sub3(PointVelocity(b, rb), PointVelocity(a, ra));
+            var t1 = Sub3(rel, Scale3(n, Dot3(rel, n)));
+            if LenQ(t1) < 10 { t1 = AnyTangent(n); }
+            t1 = Norm3(t1);
+            let t2 = Norm3(Cross3(n, t1));
+            var ti: int64 = 0;
+            while ti < 2 {
+                var t = t1;
+                var acc = c.FrictionA;
+                if ti == 1 { t = t2; acc = c.FrictionB; }
+                let vt = Dot3(Sub3(PointVelocity(b, rb), PointVelocity(a, ra)), t);
+                let kt = EffMass(a, b, ra, rb, t);
+                var lf = Div(-vt, kt);
+                var nf = acc + lf;
+                let limit = Mul(mu, c.NormalImpulse);
+                if nf > limit { nf = limit; }
+                if nf < -limit { nf = -limit; }
+                lf = nf - acc;
+                if ti == 0 { c.FrictionA = nf; } else { c.FrictionB = nf; }
+                let fimp = Scale3(t, lf);
+                a = ApplyImpulse(a, Neg3(fimp), ra);
+                b = ApplyImpulse(b, fimp, rb);
+                bodies.Set(ia as int32, a);
+                bodies.Set(ib as int32, b);
+                ti += 1;
+            }
+        }
+        ci += 1;
+    }
+}
+
+fn EffectiveAngular(a: RigidBody3D, b: RigidBody3D, axis: Vec3Q) -> int64 {
+    let k = Dot3(axis, MulInvInertia(a, axis)) + Dot3(axis, MulInvInertia(b, axis));
+    if k < 100 { return 100; }
+    return k;
+}
+
+fn Perpendicular(axis: Vec3Q) -> Vec3Q {
+    let d = Norm3(axis);
+    if AbsQ(d.x) < 943718 { return Norm3(Cross3(d, UnitX())); }
+    return Norm3(Cross3(d, UnitY()));
+}
+
+fn SolveJoint(joint: Joint, bodies: List<RigidBody3D>, invDt: int64) {
+    let ia = FindBody(bodies, joint.AId);
+    let ib = FindBody(bodies, joint.BId);
+    if ia < 0 || ib < 0 { return; }
+    var a = bodies.Get(ia as int32);
+    var b = bodies.Get(ib as int32);
+    let pa = Add3(a.Position, QuatRotate(a.Orientation, joint.AnchorA));
+    let pb = Add3(b.Position, QuatRotate(b.Orientation, joint.AnchorB));
+    let ra = Sub3(pa, a.Position);
+    let rb = Sub3(pb, b.Position);
+    var dirs: List<Vec3Q> = List.New();
+    dirs.Push(UnitX()); dirs.Push(UnitY()); dirs.Push(UnitZ());
+    var i: int64 = 0;
+    while i < 3 {
+        let dir = dirs.Get(i as int32);
+        let vn = Dot3(Sub3(PointVelocity(b, rb), PointVelocity(a, ra)), dir);
+        let k = EffMass(a, b, ra, rb, dir);
+        let err = Dot3(Sub3(pb, pa), dir);
+        let bias = ClampQ(Mul(BetaQ(), err) * invDt, -Q() * 20, Q() * 20);
+        let imp = Scale3(dir, Div(-(vn + bias), k));
+        a = ApplyImpulse(a, Neg3(imp), ra);
+        b = ApplyImpulse(b, imp, rb);
+        i += 1;
+    }
+    if joint.Kind == "Hinge" || joint.Kind == "Fixed" {
+        let wa = QuatRotate(a.Orientation, joint.AxisA);
+        let wb = QuatRotate(b.Orientation, joint.AxisB);
+        var rot: List<Vec3Q> = List.New();
+        let u = Perpendicular(wa);
+        if joint.Kind == "Hinge" { rot.Push(u); rot.Push(Norm3(Cross3(wa, u))); }
+        else { rot.Push(wa); rot.Push(u); rot.Push(Norm3(Cross3(wa, u))); }
+        i = 0;
+        while i < rot.Len() {
+            let axis = rot.Get(i as int32);
+            let vrel = Dot3(Sub3(b.AngularVelocity, a.AngularVelocity), axis);
+            let k = EffectiveAngular(a, b, axis);
+            let imp = Scale3(axis, Div(-vrel, k));
+            a = ApplyAngularImpulse(a, Neg3(imp));
+            b = ApplyAngularImpulse(b, imp);
+            i += 1;
+        }
+        if joint.Kind == "Hinge" {
+            let align = Cross3(wa, wb);
+            var axis = align;
+            if LenQ(axis) < 10 { axis = Perpendicular(wa); }
+            axis = Norm3(axis);
+            let k = EffectiveAngular(a, b, axis);
+            let target = ClampQ(Mul(BetaQ(), Dot3(align, axis)) * invDt, -Q() * 20, Q() * 20);
+            let imp = Scale3(axis, Div(-target, k));
+            a = ApplyAngularImpulse(a, Neg3(imp));
+            b = ApplyAngularImpulse(b, imp);
+        }
+    }
+    bodies.Set(ia as int32, a);
+    bodies.Set(ib as int32, b);
+}
+
+// ---------------------------------------------------------------------------
+// Validation, tick stepping, CCD, events
+// ---------------------------------------------------------------------------
+
+pub fn ValidateWorld(world: PhysicsWorld, dtTicks: int64) -> string {
+    if dtTicks <= 0 { return "physics: dt_ticks must be > 0"; }
+    if world.Iterations < 1 || world.Iterations > 128 { return "physics: solver iterations out of range"; }
+    if world.CcdSubsteps < 1 || world.CcdSubsteps > 64 { return "physics: CCD substeps out of range"; }
+    var i: int64 = 0;
+    while i < world.Bodies.Len() {
+        let b = world.Bodies.Get(i as int32);
+        if !b.Valid || b.Error != "" { return "physics: body " + i_text(b.Id) + ": " + b.Error; }
+        if b.Kind == "Dynamic" && b.Mass <= 0 { return "physics: body " + i_text(b.Id) + ": mass must be > 0"; }
+        if !b.Shape.Valid { return "physics: body " + i_text(b.Id) + ": " + b.Shape.Error; }
+        var j: int64 = i + 1;
+        while j < world.Bodies.Len() {
+            if world.Bodies.Get(j as int32).Id == b.Id { return "physics: duplicate body id " + i_text(b.Id); }
+            j += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < world.Joints.Len() {
+        let j = world.Joints.Get(i as int32);
+        if !j.Valid || j.Error != "" { return "physics: joint " + i_text(i) + ": " + j.Error; }
+        if FindBody(world.Bodies, j.AId) < 0 || FindBody(world.Bodies, j.BId) < 0 {
+            return "physics: joint " + i_text(i) + ": unknown body id";
+        }
+        i += 1;
+    }
+    return "";
+}
+
+fn CcdSubstepCount(world: PhysicsWorld, dtQ: int64) -> int64 {
+    var steps: int64 = 1;
+    if world.CcdSubsteps < 2 { return steps; }
+    var i: int64 = 0;
+    while i < world.Bodies.Len() {
+        let b = world.Bodies.Get(i as int32);
+        if b.CcdEnabled && b.Kind == "Dynamic" {
+            let disp = Mul(LenQ(b.LinearVelocity), dtQ) + Mul(Mul(LenQ(b.AngularVelocity), dtQ), ShapeBoundRadius(b.Shape));
+            let safe = ShapeBoundRadius(b.Shape) / 2;
+            if safe > EpsQ() && disp > safe {
+                let need = disp / safe + 1;
+                if need > steps { steps = need; }
+            }
+        }
+        i += 1;
+    }
+    if steps > world.CcdSubsteps { steps = world.CcdSubsteps; }
+    return steps;
+}
+
+fn CanCollide(a: RigidBody3D, b: RigidBody3D) -> bool {
+    if a.Kind == "Static" && b.Kind == "Static" { return false; }
+    if a.Kind != "Dynamic" && b.Kind != "Dynamic" { return false; }
+    if a.Sleeping && b.Sleeping { return false; }
+    return true;
+}
+
+pub fn EventKey(aId: int64, bId: int64) -> int64 {
+    var lo = aId; var hi = bId;
+    if lo > hi { lo = bId; hi = aId; }
+    return lo * 65536 + hi;
+}
+pub fn EventA(key: int64) -> int64 { return key / 65536; }
+pub fn EventB(key: int64) -> int64 { return key % 65536; }
+
+fn HasEvent(events: List<int64>, key: int64) -> bool {
+    var i: int64 = 0;
+    while i < events.Len() { if events.Get(i as int32) == key { return true; } i += 1; }
+    return false;
+}
+
+fn StepSub(prev: PhysicsWorld, dtQ: int64, invDt: int64) -> PhysicsWorld {
+    let w = CloneWorld(prev);
+    var bodies = CloneBodies(prev.Bodies);
+    let n = bodies.Len();
+    var i: int64 = 0;
+    while i < n {
+        let b = bodies.Get(i as int32);
+        if b.Kind == "Dynamic" && !b.Sleeping {
+            let g = Scale3(w.Gravity, b.GravityScale);
+            var accel = Add3(g, Scale3(b.Force, b.InvMass));
+            var lv = Add3(b.LinearVelocity, Scale3(accel, dtQ));
+            let ld = Div(Q(), Q() + Mul(b.LinearDamping, dtQ));
+            lv = Scale3(lv, ld);
+            var av = Add3(b.AngularVelocity, Scale3(MulInvInertia(b, b.Torque), dtQ));
+            let ad = Div(Q(), Q() + Mul(b.AngularDamping, dtQ));
+            av = Scale3(av, ad);
+            b.LinearVelocity = lv;
+            b.AngularVelocity = av;
+        }
+        b.Force = Zero3(); b.Torque = Zero3();
+        bodies.Set(i as int32, b);
+        i += 1;
+    }
+
+    var pairs: List<int64> = List.New();
+    i = 0;
+    while i < n {
+        var j: int64 = i + 1;
+        while j < n {
+            let a = bodies.Get(i as int32);
+            let b = bodies.Get(j as int32);
+            if CanCollide(a, b) && AabbOverlap(BodyAabb(a), BodyAabb(b)) {
+                if a.Sleeping && !b.Sleeping && b.Kind == "Dynamic" && LenQ(b.LinearVelocity) > w.SleepLinear {
+                    a.Sleeping = false; a.SleepTimer = 0; bodies.Set(i as int32, a);
+                }
+                if b.Sleeping && !a.Sleeping && a.Kind == "Dynamic" && LenQ(a.LinearVelocity) > w.SleepLinear {
+                    b.Sleeping = false; b.SleepTimer = 0; bodies.Set(j as int32, b);
+                }
+                pairs.Push(i); pairs.Push(j);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    SortPairs(pairs, bodies);
+
+    var contacts: List<Contact> = List.New();
+    var p: int64 = 0;
+    while p + 1 < pairs.Len() {
+        let a = bodies.Get(pairs.Get(p as int32) as int32);
+        let b = bodies.Get(pairs.Get((p + 1) as int32) as int32);
+        let cs = NarrowPair(a, b);
+        var ci: int64 = 0;
+        while ci < cs.Len() {
+            let c = cs.Get(ci as int32);
+            let vn0 = Dot3(Sub3(PointVelocity(b, Sub3(c.Point, b.Position)), PointVelocity(a, Sub3(c.Point, a.Position))), c.Normal);
+            let e = MinQ(a.Restitution, b.Restitution);
+            if vn0 < -RestitutionThresholdQ() { c.RestBias = Mul(e, -vn0); }
+            var wi: int64 = 0;
+            while wi < prev.Contacts.Len() {
+                let old = prev.Contacts.Get(wi as int32);
+                if old.AId == c.AId && old.BId == c.BId && old.FeatureId == c.FeatureId {
+                    c.NormalImpulse = old.NormalImpulse;
+                    // Friction is re-solved every tick: carrying an already
+                    // saturated friction impulse forward makes delta zero.
+                }
+                wi += 1;
+            }
+            contacts.Push(c);
+            let key = EventKey(c.AId, c.BId);
+            if !HasEvent(w.Events, key) { w.Events.Push(key); }
+            ci += 1;
+        }
+        p += 2;
+    }
+    SortContacts(contacts);
+
+    var ci: int64 = 0;
+    while ci < contacts.Len() {
+        let c = contacts.Get(ci as int32);
+        let ia = FindBody(bodies, c.AId);
+        let ib = FindBody(bodies, c.BId);
+        if ia >= 0 && ib >= 0 {
+            var a = bodies.Get(ia as int32);
+            var b = bodies.Get(ib as int32);
+            let imp = Scale3(c.Normal, c.NormalImpulse);
+            a = ApplyImpulse(a, Neg3(imp), Sub3(c.Point, a.Position));
+            b = ApplyImpulse(b, imp, Sub3(c.Point, b.Position));
+            bodies.Set(ia as int32, a);
+            bodies.Set(ib as int32, b);
+        }
+        ci += 1;
+    }
+
+    var mu = FrictionDefault();
+    if contacts.Len() > 0 {
+        let c0 = contacts.Get(0 as int32);
+        let ia0 = FindBody(bodies, c0.AId);
+        let ib0 = FindBody(bodies, c0.BId);
+        if ia0 >= 0 && ib0 >= 0 { mu = ISqrt(Mul(bodies.Get(ia0 as int32).Friction, bodies.Get(ib0 as int32).Friction) * Q()); }
+    }
+    var it: int64 = 0;
+    while it < w.Iterations {
+        SolveContacts(bodies, contacts, invDt, mu);
+        var ji: int64 = 0;
+        while ji < w.Joints.Len() { SolveJoint(w.Joints.Get(ji as int32), bodies, invDt); ji += 1; }
+        it += 1;
+    }
+
+    i = 0;
+    while i < n {
+        let b = bodies.Get(i as int32);
+        if (b.Kind == "Dynamic" || b.Kind == "Kinematic") && !b.Sleeping {
+            b.Position = Add3(b.Position, Scale3(b.LinearVelocity, dtQ));
+            b.Orientation = QuatIntegrate(b.Orientation, b.AngularVelocity, dtQ);
+        }
+        bodies.Set(i as int32, b);
+        i += 1;
+    }
+    ci = 0;
+    while ci < contacts.Len() {
+        let c = contacts.Get(ci as int32);
+        let ia = FindBody(bodies, c.AId);
+        let ib = FindBody(bodies, c.BId);
+        if ia >= 0 && ib >= 0 {
+            var a = bodies.Get(ia as int32);
+            var b = bodies.Get(ib as int32);
+            let corr = ClampQ(c.Penetration - SlopQ() * 2, 0, Q() / 2) / 10;
+            let ws = a.InvMass + b.InvMass;
+            if ws > EpsQ() {
+                a.Position = Add3(a.Position, Scale3(c.Normal, -corr * a.InvMass / ws));
+                b.Position = Add3(b.Position, Scale3(c.Normal, corr * b.InvMass / ws));
+                bodies.Set(ia as int32, a);
+                bodies.Set(ib as int32, b);
+            }
+        }
+        ci += 1;
+    }
+
+    let tickAdd = MaxQ(1, dtQ * TicksPerSecond() / Q());
+    i = 0;
+    while i < n {
+        let b = bodies.Get(i as int32);
+        if b.Kind == "Dynamic" && !b.Sleeping {
+            if LenQ(b.LinearVelocity) < w.SleepLinear && LenQ(b.AngularVelocity) < w.SleepAngular { b.SleepTimer += tickAdd; }
+            else { b.SleepTimer = 0; }
+            if b.SleepTimer >= w.SleepTicks {
+                b.Sleeping = true;
+                b.LinearVelocity = Zero3();
+                b.AngularVelocity = Zero3();
+            }
+            bodies.Set(i as int32, b);
+        }
+        i += 1;
+    }
+    w.Bodies = bodies;
+    w.Contacts = contacts;
+    return w;
+}
+
+// Tick is the only time source. dtTicks is an integer count at
+// TicksPerSecond() (60). Same initial state + same tick sequence -> same
+// FrameHash, byte for byte, interpreter and native AOT.
+pub fn Step(world: PhysicsWorld, dtTicks: int64) -> PhysicsWorld {
+    let err = ValidateWorld(world, dtTicks);
+    if err != "" {
+        let bad = CloneWorld(world);
+        bad.Error = err;
+        return bad;
+    }
+    let dtQ = dtTicks * Q() / TicksPerSecond();
+    let invDt = Q() / dtQ;
+    let steps = CcdSubstepCount(world, dtQ);
+    var w = CloneWorld(world);
+    w.Error = "";
+    var s: int64 = 0;
+    while s < steps {
+        w = StepSub(w, dtQ / steps, invDt);
+        s += 1;
+    }
+    w.Frame += dtTicks;
+    return w;
+}
+
+// ---------------------------------------------------------------------------
+// Raycast3D (integer Q20): sphere / box / capsule / triangle / hull / mesh.
+// ---------------------------------------------------------------------------
+
+pub class RayHit {
+    Hit: bool;
+    Distance: int64;
+    Point: Vec3Q;
+    Normal: Vec3Q;
+    BodyId: int64;
+    ShapeKind: string;
+}
+
+fn RayHitBlank() -> RayHit {
+    return new RayHit {
+        Hit: false, Distance: 1000000000000000000, Point: Zero3(), Normal: Zero3(),
+        BodyId: -1, ShapeKind: "",
+    };
+}
+
+fn RayTriangle(ro: Vec3Q, rd: Vec3Q, a: Vec3Q, b: Vec3Q, c: Vec3Q, maxDist: int64) -> RayHit {
+    let hit = RayHitBlank();
+    let e1 = Sub3(b, a);
+    let e2 = Sub3(c, a);
+    let pp = Cross3(rd, e2);
+    let det = Dot3(e1, pp);
+    if AbsQ(det) < 100 { return hit; }
+    let tv = Sub3(ro, a);
+    let u = Div(Dot3(tv, pp), det);
+    if u < 0 || u > Q() { return hit; }
+    let qq = Cross3(tv, e1);
+    let v = Div(Dot3(rd, qq), det);
+    if v < 0 || u + v > Q() { return hit; }
+    let t = Div(Dot3(e2, qq), det);
+    if t <= 10 || t > maxDist { return hit; }
+    var n = Norm3(Cross3(e1, e2));
+    if Dot3(n, rd) > 0 { n = Neg3(n); }
+    hit.Hit = true; hit.Distance = t;
+    hit.Point = Add3(ro, Scale3(rd, t)); hit.Normal = n;
+    return hit;
+}
+
+fn RaySphereLocal(ro: Vec3Q, rd: Vec3Q, radius: int64, maxDist: int64) -> RayHit {
+    let hit = RayHitBlank();
+    let b = Dot3(ro, rd);
+    let c = Dot3(ro, ro) - radius * radius / Q();
+    let disc = Mul(b, b) - c;
+    if disc < 0 { return hit; }
+    let sq = ISqrt(disc * Q());
+    var t = -b - sq;
+    if t <= 10 { t = -b + sq; }
+    if t <= 10 || t > maxDist { return hit; }
+    let p = Add3(ro, Scale3(rd, t));
+    hit.Hit = true; hit.Distance = t; hit.Point = p; hit.Normal = Norm3(p);
+    return hit;
+}
+
+fn RayBoxLocal(ro: Vec3Q, rd: Vec3Q, h: Vec3Q, maxDist: int64) -> RayHit {
+    let hit = RayHitBlank();
+    var tmin = -1000000000000000000;
+    var tmax = 1000000000000000000;
+    var axis: int64 = 0;
+    var sign: int64 = Q();
+    var i: int64 = 0;
+    while i < 3 {
+        var o = ro.x; var d = rd.x; var e = h.x;
+        if i == 1 { o = ro.y; d = rd.y; e = h.y; }
+        if i == 2 { o = ro.z; d = rd.z; e = h.z; }
+        if AbsQ(d) < 100 {
+            if o < -e || o > e { return hit; }
+        } else {
+            var t1 = Div(-e - o, d);
+            var t2 = Div(e - o, d);
+            var s = -Q();
+            if t1 > t2 { let tmp = t1; t1 = t2; t2 = tmp; s = Q(); }
+            if t1 > tmin { tmin = t1; axis = i; sign = s; }
+            if t2 < tmax { tmax = t2; }
+            if tmin > tmax { return hit; }
+        }
+        i += 1;
+    }
+    var t = tmin;
+    if t <= 10 { t = tmax; }
+    if t <= 10 || t > maxDist { return hit; }
+    var n = Zero3();
+    if axis == 0 { n = V(sign, 0, 0); }
+    else if axis == 1 { n = V(0, sign, 0); }
+    else { n = V(0, 0, sign); }
+    hit.Hit = true; hit.Distance = t; hit.Point = Add3(ro, Scale3(rd, t)); hit.Normal = n;
+    return hit;
+}
+
+fn RayCapsuleLocal(ro: Vec3Q, rd: Vec3Q, a: Vec3Q, b: Vec3Q, radius: int64, maxDist: int64) -> RayHit {
+    var best = RayHitBlank();
+    let sa = RaySphereLocal(Sub3(ro, a), rd, radius, maxDist);
+    if sa.Hit && sa.Distance < best.Distance { best = sa; }
+    let sb = RaySphereLocal(Sub3(ro, b), rd, radius, maxDist);
+    if sb.Hit && sb.Distance < best.Distance { best = sb; }
+    let u = Sub3(b, a);
+    let w = Sub3(ro, a);
+    let a11 = Dot3(rd, rd);
+    let a12 = Dot3(rd, u);
+    let a22 = Dot3(u, u);
+    let b1 = -Dot3(rd, w);
+    let b2 = Dot3(u, w);
+    let det = Mul(a11, a22) - Mul(a12, a12);
+    if AbsQ(det) > 100 && a11 > 0 {
+        var t = Div(AddQ(Mul(b1, a22), Mul(a12, b2)), det);
+        var s = Div(AddQ(Mul(a11, b2), Mul(a12, b1)), det);
+        s = ClampQ(s, 0, Q());
+        let c = Add3(a, Scale3(u, s));
+        t = Div(Dot3(Sub3(c, ro), rd), a11);
+        if t > 0 && t <= maxDist {
+            let cp = Add3(ro, Scale3(rd, t));
+            let d = Sub3(cp, c);
+            let dd = Dot3(d, d);
+            let r2 = radius * radius / Q();
+            if dd <= r2 {
+                let back = ISqrt(MaxQ(r2 - dd, 0) * Q()) * Q() / MaxQ(LenQ(rd), 1);
+                var tt = t - back;
+                if tt <= 10 { tt = t + back; }
+                if tt > 10 && tt <= maxDist {
+                    let p = Add3(ro, Scale3(rd, tt));
+                    var n = Norm3(Sub3(p, c));
+                    if LenQ(n) < Q() / 2 { n = AnyTangent(rd); }
+                    if tt < best.Distance {
+                        best.Hit = true; best.Distance = tt; best.Point = p; best.Normal = n;
+                    }
+                }
+            }
+        }
+    }
+    return best;
+}
+
+fn AddQ(a: int64, b: int64) -> int64 { return a + b; }
+
+fn RayBody(body: RigidBody3D, roWorld: Vec3Q, rdWorld: Vec3Q, maxDist: int64) -> RayHit {
+    let s = body.Shape;
+    if s.Kind == "Sphere" {
+        let raw = RaySphereLocal(Sub3(roWorld, body.Position), rdWorld, s.Radius, maxDist);
+        if !raw.Hit { return raw; }
+        let out = RayHitBlank();
+        out.Hit = true; out.Distance = raw.Distance; out.Point = raw.Point; out.Normal = raw.Normal;
+        out.BodyId = body.Id; out.ShapeKind = s.Kind;
+        return out;
+    }
+    let inv = QuatConjugate(body.Orientation);
+    let ro = QuatRotate(inv, Sub3(roWorld, body.Position));
+    let rd = QuatRotate(inv, rdWorld);
+    var local = RayHitBlank();
+    if s.Kind == "Box" { local = RayBoxLocal(ro, rd, V(s.HalfX, s.HalfY, s.HalfZ), maxDist); }
+    else if s.Kind == "Capsule" { local = RayCapsuleLocal(ro, rd, s.SegA, s.SegB, s.Radius, maxDist); }
+    else if s.Kind == "ConvexHull" {
+        var fi: int64 = 0;
+        while fi + 1 < s.FaceStarts.Len() {
+            let start = s.FaceStarts.Get(fi as int32);
+            let end = s.FaceStarts.Get((fi + 1) as int32);
+            var k: int64 = start + 1;
+            while k + 1 < end {
+                let a = s.Vertices.Get(s.FaceIndices.Get(start as int32) as int32);
+                let b = s.Vertices.Get(s.FaceIndices.Get(k as int32) as int32);
+                let c = s.Vertices.Get(s.FaceIndices.Get((k + 1) as int32) as int32);
+                let h = RayTriangle(ro, rd, a, b, c, maxDist);
+                if h.Hit && h.Distance < local.Distance { local = h; }
+                k += 1;
+            }
+            fi += 1;
+        }
+    } else if s.Kind == "Mesh" {
+        var t: int64 = 0;
+        while t + 2 < s.Triangles.Len() {
+            let h = RayTriangle(ro, rd, s.Triangles.Get(t as int32), s.Triangles.Get((t + 1) as int32), s.Triangles.Get((t + 2) as int32), maxDist);
+            if h.Hit && h.Distance < local.Distance { local = h; }
+            t += 3;
+        }
+    }
+    if !local.Hit { return local; }
+    let out = RayHitBlank();
+    out.Hit = true; out.Distance = local.Distance;
+    out.Point = Add3(body.Position, QuatRotate(body.Orientation, local.Point));
+    out.Normal = QuatRotate(body.Orientation, local.Normal);
+    out.BodyId = body.Id; out.ShapeKind = s.Kind;
+    return out;
+}
+
+pub fn Raycast(world: PhysicsWorld, origin: Vec3Q, dirRaw: Vec3Q, maxDist: int64) -> RayHit {
+    var best = RayHitBlank();
+    if maxDist <= 0 || LenQ(dirRaw) < EpsQ() { return best; }
+    let rd = Norm3(dirRaw);
+    var i: int64 = 0;
+    while i < world.Bodies.Len() {
+        let h = RayBody(world.Bodies.Get(i as int32), origin, rd, maxDist);
+        if h.Hit && h.Distance < best.Distance { best = h; }
+        i += 1;
+    }
+    return best;
+}
+
+// ---------------------------------------------------------------------------
+// frame_hash: deterministic fingerprint over authoritative Q state only.
+// ---------------------------------------------------------------------------
+
+fn Mix(h: int64, q: int64) -> int64 {
+    let m: int64 = 2147483647;
+    var a = q % m;
+    if a < 0 { a = a + m; }
+    if a == 0 { a = m - 1; }
+    return (h * a) % m;
+}
+
+fn HashVecQ(h: int64, v: Vec3Q) -> int64 {
+    var x = Mix(h, v.x);
+    x = Mix(x, v.y);
+    x = Mix(x, v.z);
+    return x;
+}
+
+pub fn WorldHash(world: PhysicsWorld) -> int64 {
+    var h: int64 = 7;
+    h = Mix(h, world.Frame);
+    h = Mix(h, world.Contacts.Len());
+    h = Mix(h, world.Events.Len());
+    var i: int64 = 0;
+    while i < world.Bodies.Len() {
+        let b = world.Bodies.Get(i as int32);
+        h = Mix(h, b.Id);
+        h = Mix(h, b.Mass);
+        if b.Sleeping { h = Mix(h, 1); } else { h = Mix(h, 0); }
+        h = HashVecQ(h, b.Position);
+        h = HashVecQ(h, b.LinearVelocity);
+        h = HashVecQ(h, b.AngularVelocity);
+        h = Mix(h, b.Orientation.x); h = Mix(h, b.Orientation.y);
+        h = Mix(h, b.Orientation.z); h = Mix(h, b.Orientation.w);
+        i += 1;
+    }
+    i = 0;
+    while i < world.Events.Len() { h = Mix(h, world.Events.Get(i as int32)); i += 1; }
+    return h;
+}
+
+pub fn FrameHash(world: PhysicsWorld) -> int64 { return WorldHash(world); }
+
+// ---------------------------------------------------------------------------
+// Snapshot / rollback / interpolation (state sync) and tick replay (frame sync)
+// ---------------------------------------------------------------------------
+
+pub class BodySnapshot {
+    Id: int64;
+    Position: Vec3Q;
+    Orientation: Vec4Q;
+    LinearVelocity: Vec3Q;
+    AngularVelocity: Vec3Q;
+    Sleeping: bool;
+    SleepTimer: int64;
+}
+
+pub class Snapshot {
+    Frame: int64;
+    Bodies: List<BodySnapshot>;
+    Contacts: List<Contact>;
+    Events: List<int64>;
+    Error: string;
+}
+
+pub fn SnapshotWorld(world: PhysicsWorld) -> Snapshot {
+    let s = new Snapshot {
+        Frame: world.Frame, Bodies: List.New(), Contacts: List.New(), Events: List.New(), Error: world.Error,
+    };
+    var i: int64 = 0;
+    while i < world.Bodies.Len() {
+        let b = world.Bodies.Get(i as int32);
+        s.Bodies.Push(new BodySnapshot {
+            Id: b.Id, Position: V(b.Position.x, b.Position.y, b.Position.z),
+            Orientation: V4(b.Orientation.x, b.Orientation.y, b.Orientation.z, b.Orientation.w),
+            LinearVelocity: V(b.LinearVelocity.x, b.LinearVelocity.y, b.LinearVelocity.z),
+            AngularVelocity: V(b.AngularVelocity.x, b.AngularVelocity.y, b.AngularVelocity.z),
+            Sleeping: b.Sleeping, SleepTimer: b.SleepTimer,
+        });
+        i += 1;
+    }
+    i = 0;
+    while i < world.Contacts.Len() { s.Contacts.Push(CloneContact(world.Contacts.Get(i as int32))); i += 1; }
+    i = 0;
+    while i < world.Events.Len() { s.Events.Push(world.Events.Get(i as int32)); i += 1; }
+    return s;
+}
+
+// Roll back a world to a snapshot in place of time travel: returns a new world
+// with authoritative state restored (including warm-start contacts).
+pub fn Rollback(world: PhysicsWorld, snap: Snapshot) -> PhysicsWorld {
+    let w = CloneWorld(world);
+    w.Frame = snap.Frame;
+    w.Error = snap.Error;
+    w.Contacts = List.New();
+    w.Events = List.New();
+    var i: int64 = 0;
+    while i < snap.Contacts.Len() { w.Contacts.Push(CloneContact(snap.Contacts.Get(i as int32))); i += 1; }
+    i = 0;
+    while i < snap.Events.Len() { w.Events.Push(snap.Events.Get(i as int32)); i += 1; }
+    i = 0;
+    while i < snap.Bodies.Len() {
+        let bs = snap.Bodies.Get(i as int32);
+        let bi = FindBody(w.Bodies, bs.Id);
+        if bi >= 0 {
+            var b = w.Bodies.Get(bi as int32);
+            b.Position = V(bs.Position.x, bs.Position.y, bs.Position.z);
+            b.Orientation = V4(bs.Orientation.x, bs.Orientation.y, bs.Orientation.z, bs.Orientation.w);
+            b.LinearVelocity = V(bs.LinearVelocity.x, bs.LinearVelocity.y, bs.LinearVelocity.z);
+            b.AngularVelocity = V(bs.AngularVelocity.x, bs.AngularVelocity.y, bs.AngularVelocity.z);
+            b.Sleeping = bs.Sleeping; b.SleepTimer = bs.SleepTimer;
+            w.Bodies.Set(bi as int32, b);
+        }
+        i += 1;
+    }
+    return w;
+}
+
+// State-sync interpolation. alphaQ in [0,Q]. Quaternion uses normalized lerp
+// (slerp alternative); all arithmetic is integer.
+pub fn Interpolate(a: Snapshot, b: Snapshot, alphaQ: int64) -> Snapshot {
+    let out = new Snapshot { Frame: a.Frame, Bodies: List.New(), Contacts: List.New(), Events: List.New(), Error: "" };
+    let t = ClampQ(alphaQ, 0, Q());
+    var i: int64 = 0;
+    while i < a.Bodies.Len() && i < b.Bodies.Len() {
+        let x = a.Bodies.Get(i as int32);
+        let y = b.Bodies.Get(i as int32);
+        out.Bodies.Push(new BodySnapshot {
+            Id: x.Id,
+            Position: V(x.Position.x + Mul(y.Position.x - x.Position.x, t),
+                        x.Position.y + Mul(y.Position.y - x.Position.y, t),
+                        x.Position.z + Mul(y.Position.z - x.Position.z, t)),
+            Orientation: QuatNormalize(V4(
+                x.Orientation.x + Mul(y.Orientation.x - x.Orientation.x, t),
+                x.Orientation.y + Mul(y.Orientation.y - x.Orientation.y, t),
+                x.Orientation.z + Mul(y.Orientation.z - x.Orientation.z, t),
+                x.Orientation.w + Mul(y.Orientation.w - x.Orientation.w, t))),
+            LinearVelocity: V(x.LinearVelocity.x + Mul(y.LinearVelocity.x - x.LinearVelocity.x, t),
+                              x.LinearVelocity.y + Mul(y.LinearVelocity.y - x.LinearVelocity.y, t),
+                              x.LinearVelocity.z + Mul(y.LinearVelocity.z - x.LinearVelocity.z, t)),
+            AngularVelocity: V(x.AngularVelocity.x + Mul(y.AngularVelocity.x - x.AngularVelocity.x, t),
+                               x.AngularVelocity.y + Mul(y.AngularVelocity.y - x.AngularVelocity.y, t),
+                               x.AngularVelocity.z + Mul(y.AngularVelocity.z - x.AngularVelocity.z, t)),
+            Sleeping: x.Sleeping, SleepTimer: x.SleepTimer,
+        });
+        i += 1;
+    }
+    return out;
+}
+
+// Frame sync: replay an explicit tick sequence from the same initial world.
+pub fn ReplayTicks(initial: PhysicsWorld, ticks: List<int64>) -> PhysicsWorld {
+    var w = CloneWorld(initial);
+    var i: int64 = 0;
+    while i < ticks.Len() { w = Step(w, ticks.Get(i as int32)); i += 1; }
+    return w;
+}
+
+// Pure input setters: replay harness applies recorded input per tick through
+// these, keeping the frame-sync path deterministic.
+pub fn SetForce(world: PhysicsWorld, id: int64, force: Vec3Q) -> PhysicsWorld {
+    let w = CloneWorld(world);
+    let i = FindBody(w.Bodies, id);
+    if i >= 0 { var b = w.Bodies.Get(i as int32); b.Force = V(force.x, force.y, force.z); w.Bodies.Set(i as int32, b); }
+    return w;
+}
+
+pub fn SetTorque(world: PhysicsWorld, id: int64, torque: Vec3Q) -> PhysicsWorld {
+    let w = CloneWorld(world);
+    let i = FindBody(w.Bodies, id);
+    if i >= 0 { var b = w.Bodies.Get(i as int32); b.Torque = V(torque.x, torque.y, torque.z); w.Bodies.Set(i as int32, b); }
+    return w;
+}
+
+// ---------------------------------------------------------------------------
+// Editor headless preview: no game start, no host, just step + image.
+// ---------------------------------------------------------------------------
+
+// Plot each body as a filled pixel box. pixelsPerUnitQ is a Q20 scale, ox/oy
+// are pixel offsets. Uses image.fill_rect; no window, no game loop.
+pub fn PreviewDraw(world: PhysicsWorld, img: image.Image, pixelsPerUnitQ: int64, ox: int64, oy: int64) {
+    var i: int64 = 0;
+    while i < world.Bodies.Len() {
+        let b = world.Bodies.Get(i as int32);
+        let px = ox + Mul(b.Position.x, pixelsPerUnitQ);
+        let py = oy - Mul(b.Position.y, pixelsPerUnitQ);
+        var r: int64 = 220; var g: int64 = 220; var col: int64 = 60;
+        if b.Kind == "Static" { r = 70; g = 130; col = 190; }
+        else if b.Kind == "Kinematic" { r = 190; g = 130; col = 70; }
+        else if b.Sleeping { r = 110; g = 110; col = 120; }
+        var halfPx = Mul(ShapeBoundRadius(b.Shape), pixelsPerUnitQ) / 2;
+        if halfPx < 1 { halfPx = 1; }
+        image.fill_rect(img, px - halfPx, py - halfPx, halfPx * 2, halfPx * 2, r, g, col);
+        i += 1;
+    }
+}
+
+pub fn PreviewHash(img: image.Image) -> int64 { return image.frame_hash(img); }
+
+// ---------------------------------------------------------------------------
+// Frame-rate decoupling + NetSync (tick only; variable dt stays in rendering)
+// ---------------------------------------------------------------------------
+
+// dt_seconds is accepted ONLY here, in Q20 seconds, for render pacing.
+// Physics Step() takes dt_ticks; there is no seconds overload (no implicit
+// conversion). A render frame may consume 0, 1 or N physics ticks.
+pub class RenderClock {
+    AccumulatorQ: int64;
+    TickQ: int64;
+}
+
+pub fn RenderClockNew() -> RenderClock {
+    return new RenderClock { AccumulatorQ: 0, TickQ: Q() / TicksPerSecond() };
+}
+
+pub class RenderTickPlan {
+    Clock: RenderClock;
+    Ticks: int64;
+    AlphaQ: int64;
+}
+
+pub fn PlanRenderTicks(clock: RenderClock, dtSecondsQ: int64) -> RenderTickPlan {
+    let c = new RenderClock { AccumulatorQ: clock.AccumulatorQ, TickQ: clock.TickQ };
+    c.AccumulatorQ += dtSecondsQ;
+    var ticks: int64 = 0;
+    while c.AccumulatorQ >= c.TickQ {
+        c.AccumulatorQ -= c.TickQ;
+        ticks += 1;
+    }
+    let alpha = ClampQ(Div(c.AccumulatorQ, c.TickQ), 0, Q());
+    return new RenderTickPlan { Clock: c, Ticks: ticks, AlphaQ: alpha };
+}
+
+pub fn AdvancePlanned(world: PhysicsWorld, plan: RenderTickPlan) -> PhysicsWorld {
+    var w = CloneWorld(world);
+    var i: int64 = 0;
+    while i < plan.Ticks { w = Step(w, 1); i += 1; }
+    return w;
+}
+
+pub fn SnapshotHash(s: Snapshot) -> int64 {
+    var h: int64 = 7;
+    h = Mix(h, s.Frame);
+    h = Mix(h, s.Contacts.Len());
+    h = Mix(h, s.Events.Len());
+    var i: int64 = 0;
+    while i < s.Bodies.Len() {
+        let b = s.Bodies.Get(i as int32);
+        h = Mix(h, b.Id);
+        if b.Sleeping { h = Mix(h, 1); } else { h = Mix(h, 0); }
+        h = HashVecQ(h, b.Position);
+        h = HashVecQ(h, b.LinearVelocity);
+        h = HashVecQ(h, b.AngularVelocity);
+        h = Mix(h, b.Orientation.x); h = Mix(h, b.Orientation.y);
+        h = Mix(h, b.Orientation.z); h = Mix(h, b.Orientation.w);
+        i += 1;
+    }
+    i = 0;
+    while i < s.Events.Len() { h = Mix(h, s.Events.Get(i as int32)); i += 1; }
+    return h;
+}
+
+// Replaceable transport: business code only sees tick, input sequence and
+// frame_hash. Loopback is the local two-instance implementation.
+// Method parameters stay primitive so the interface is AOT-safe. Snapshot
+// payloads travel as (tick, frame_hash) plus the caller's encoded state blob.
+pub interface NetTransport {
+    fn kind() -> string;
+    fn push(tick: int64, frameHash: int64);
+    fn frame_hash() -> int64;
+}
+
+pub class LoopbackTransport implements NetTransport {
+    HashValue: int64;
+    Tick: int64;
+
+    pub fn kind() -> string { return "loopback"; }
+    pub fn push(tick: int64, frameHash: int64) { self.Tick = tick; self.HashValue = frameHash; }
+    pub fn frame_hash() -> int64 { return self.HashValue; }
+}
+
+pub class DualCheck {
+    Match: bool;
+    HashA: int64;
+    HashB: int64;
+    PreviewA: int64;
+    PreviewB: int64;
+    Ticks: int64;
+}
+
+// Two editor instances on one machine: same initial state + same tick/input
+// replay -> identical frame_hash and identical preview pixels.
+pub fn DualInstanceCheck(initial: PhysicsWorld, ticks: List<int64>, imgA: image.Image, imgB: image.Image) -> DualCheck {
+    let a = ReplayTicks(initial, ticks);
+    let b = ReplayTicks(initial, ticks);
+    p_clear(imgA);
+    p_clear(imgB);
+    PreviewDraw(a, imgA, 32 * Q(), 48, 32);
+    PreviewDraw(b, imgB, 32 * Q(), 48, 32);
+    let ha = FrameHash(a);
+    let hb = FrameHash(b);
+    let pa = PreviewHash(imgA);
+    let pb = PreviewHash(imgB);
+    return new DualCheck {
+        Match: ha == hb && pa == pb, HashA: ha, HashB: hb,
+        PreviewA: pa, PreviewB: pb, Ticks: ticks.Len(),
+    };
+}
+
+fn p_clear(img: image.Image) { image.clear(img, 0, 0, 0); }
+// ---------------------------------------------------------------------------
+// Small deterministic integer text helper
+// ---------------------------------------------------------------------------
+
+pub fn i_text(v: int64) -> string {
+    var x = v;
+    var neg = false;
+    if x < 0 { neg = true; x = -x; }
+    if x == 0 { return "0"; }
+    let digits = "0123456789";
+    var parts: List<int64> = List.New();
+    while x > 0 { parts.Push(x % 10); x = x / 10; }
+    var out = "";
+    if neg { out = "-"; }
+    var k = parts.Len() - 1;
+    while k >= 0 { out = out + digits.Substr(parts.Get(k as int32) as int32, 1); k -= 1; }
+    return out;
+}

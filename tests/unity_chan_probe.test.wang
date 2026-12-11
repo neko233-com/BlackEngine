@@ -1,0 +1,202 @@
+// BlackEngine - Unity-chan equivalent validation tests.
+// Procedural fixture only: no real Unity-chan asset is present or vendored.
+// Run (interpreter + native AOT, no Vulkan needed):
+//   wang test tests\unity_chan_probe.test.wang -j 1 -v
+//   wang test tests\unity_chan_probe.test.wang -j 1 -v --native
+
+import "../src/graphics/unity_chan_probe.wang" as uc;
+import "../src/core/image.wang" as image;
+import "../src/core/bmath.wang" as bmath;
+
+@version("1")
+
+fn bone_index(ch: uc.UcCharacter, name: string) -> int64 {
+    var i: int64 = 0;
+    while i < ch.bones.Len() {
+        if ch.bones.Get(i as int32).name == name {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn count_color(img: image.Image, r: int64, g: int64, b: int64) -> int64 {
+    var n: int64 = 0;
+    var y: int64 = 0;
+    while y < img.h {
+        var x: int64 = 0;
+        while x < img.w {
+            let p = image.get_pixel(img, x, y);
+            if p / 65536 % 256 == r && p / 256 % 256 == g && p % 256 == b {
+                n += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    return n;
+}
+
+fn count_warm(img: image.Image) -> int64 {
+    var n: int64 = 0;
+    var y: int64 = 0;
+    while y < img.h {
+        var x: int64 = 0;
+        while x < img.w {
+            let p = image.get_pixel(img, x, y);
+            let r = p / 65536 % 256;
+            let g = p / 256 % 256;
+            let b = p % 256;
+            if r > 60 && r > g && g > b {
+                n += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    return n;
+}
+
+fn probe_input(poses: List<string>, save_png: bool, w: int64, h: int64) -> uc.UcProbeInput {
+    return new uc.UcProbeInput {
+        poses: poses, camera: uc.UcCameraDefault(),
+        width: w, height: h, save_png: save_png,
+    };
+}
+
+@test("skeleton is explicit, parent-ordered and poses change joint transforms")
+fn skeleton_and_poses() {
+    let ch = uc.UcCharacterNew();
+    AssertEq(ch.bones.Len(), 15);
+    var required: List<string> = List.New();
+    required.Push("root");
+    required.Push("head");
+    required.Push("torso");
+    required.Push("upperArmL");
+    required.Push("lowerArmL");
+    required.Push("upperLegL");
+    required.Push("lowerLegL");
+    required.Push("hair0");
+    var i: int64 = 0;
+    while i < required.Len() {
+        Assert(bone_index(ch, required.Get(i as int32)) >= 0);
+        i += 1;
+    }
+    // Parent index always precedes the child, so the forward matrix pass is valid.
+    i = 1;
+    while i < ch.bones.Len() {
+        Assert(ch.bones.Get(i as int32).parent >= 0);
+        Assert(ch.bones.Get(i as int32).parent < i);
+        i += 1;
+    }
+    let ids = uc.UcPoseIds();
+    AssertEq(ids.Len(), 4);
+    i = 0;
+    while i < ids.Len() {
+        Assert(uc.UcPoseExists(ids.Get(i as int32)));
+        i += 1;
+    }
+    Assert(!uc.UcPoseExists("nope"));
+
+    let idle = uc.UcCharacterGlobals(ch, "idle");
+    let walk = uc.UcCharacterGlobals(ch, "walk");
+    AssertEq(idle.Len(), ch.bones.Len());
+    let leg = bone_index(ch, "upperLegL");
+    let head = bone_index(ch, "head");
+    Assert(idle.Get(leg as int32).m.Get(0 as int32) != walk.Get(leg as int32).m.Get(0 as int32));
+    // Child joint is above its parent: parent chain really accumulated.
+    Assert(idle.Get(head as int32).m.Get(13 as int32) > idle.Get(1 as int32).m.Get(13 as int32));
+    Io.Println("bones=" + ToString(ch.bones.Len())
+        + " poses=" + ToString(ids.Len())
+        + " head_y=" + ToString(idle.Get(head as int32).m.Get(13 as int32))
+        + " walk_leg_m0=" + ToString(walk.Get(leg as int32).m.Get(0 as int32)));
+}
+
+@test("renderer draws toon + outline, non-black frame and stable hash at 96x96")
+fn renderer_toon_outline_hash() {
+    let ch = uc.UcCharacterNew();
+    let cam = uc.UcCameraDefault();
+    let a = image.image_new(96, 96);
+    let b = image.image_new(96, 96);
+    let st1 = uc.UcRender(a, ch, "idle", cam);
+    let h1 = image.frame_hash(a);
+    uc.UcRender(b, ch, "idle", cam);
+    let h2 = image.frame_hash(b);
+    let nb = uc.UcNonBlack(a);
+    let rim = count_color(a, 20, 18, 30);
+    let warm = count_warm(a);
+    Assert(st1.triangles > 0);
+    Assert(st1.drawn > 0);
+    Assert(nb > 0);
+    Assert(rim > 0);
+    Assert(warm > 0);
+    AssertEq(h1, h2);
+    Io.Println("96x96 triangles=" + ToString(st1.triangles)
+        + " drawn=" + ToString(st1.drawn)
+        + " pixels=" + ToString(st1.pixels)
+        + " nonblack=" + ToString(nb)
+        + " outline_px=" + ToString(rim)
+        + " warm_px=" + ToString(warm)
+        + " hash1=" + ToString(h1) + " hash2=" + ToString(h2));
+}
+
+@test("probe renders idle/walk/victory, writes PNGs and verifies signature + hash")
+fn probe_three_poses_pngs() {
+    var poses: List<string> = List.New();
+    poses.Push("idle");
+    poses.Push("walk");
+    poses.Push("victory");
+    let r = uc.UcProbe(probe_input(poses, true, 96, 96));
+    AssertEq(r.frames, 3);
+    Assert(r.triangles > 0);
+    Assert(r.nonblack > 0);
+    AssertEq(r.hashes.Len(), 3);
+    AssertEq(r.hashes_run2.Len(), 3);
+    Assert(r.pose_ok);
+    Assert(r.hash_stable);
+    Assert(r.png_ok);
+    Assert(r.hashes.Get(0 as int32) != r.hashes.Get(1 as int32));
+    Assert(r.hashes.Get(1 as int32) != r.hashes.Get(2 as int32));
+    Assert(r.hashes.Get(0 as int32) != r.hashes.Get(2 as int32));
+    Io.Println(uc.UcReportText(r));
+    Io.Println(r.detail);
+}
+
+@test("jump pose and alternate camera stay deterministic and distinct")
+fn jump_and_camera() {
+    var poses: List<string> = List.New();
+    poses.Push("jump");
+    let r = uc.UcProbe(probe_input(poses, false, 96, 96));
+    AssertEq(r.frames, 1);
+    Assert(r.pose_ok);
+    Assert(r.hash_stable);
+    Assert(r.png_ok);
+    Assert(r.nonblack > 0);
+    Io.Println("jump " + uc.UcReportText(r));
+
+    let ch = uc.UcCharacterNew();
+    let cam = uc.UcCameraDefault();
+    let a = image.image_new(96, 96);
+    let b = image.image_new(96, 96);
+    uc.UcRender(a, ch, "idle", cam);
+    let other = uc.UcCameraDefault();
+    other.eye = bmath.v3(1.1, 1.3, 3.0);
+    uc.UcRender(b, ch, "idle", other);
+    let h1 = image.frame_hash(a);
+    let h2 = image.frame_hash(b);
+    Assert(h1 != h2);
+    Io.Println("camera_default_hash=" + ToString(h1) + " camera_moved_hash=" + ToString(h2));
+}
+
+@test("128x128 resolution is supported with identical double-run hashes")
+fn resolution_128() {
+    var poses: List<string> = List.New();
+    poses.Push("idle");
+    let r = uc.UcProbe(probe_input(poses, false, 128, 128));
+    AssertEq(r.frames, 1);
+    Assert(r.pose_ok);
+    Assert(r.hash_stable);
+    Assert(r.nonblack > 0);
+    Io.Println("128x128 " + uc.UcReportText(r));
+}

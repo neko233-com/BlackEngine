@@ -862,271 +862,45 @@ pub class DispatchContext { { platform: string; scenes: List<string>; variants: 
 ```
 
 
-### 4.41 `physics/spatial_index`
+### 4.45 `graphics/virtual_geometry`
 
 ```wang
-pub fn SpOkCode() -> int64 { return SpOk; }
-pub fn SpErrIdRangeCode() -> int64 { return SpErrIdRange; }
-pub fn SpErrDuplicateIdCode() -> int64 { return SpErrDuplicateId; }
-pub fn SpErrEmptyAabbCode() -> int64 { return SpErrEmptyAabb; }
-pub fn SpErrBoundsCode() -> int64 { return SpErrBounds; }
-pub fn SpErrNotFoundCode() -> int64 { return SpErrNotFound; }
-pub fn SpErrCapacityCode() -> int64 { return SpErrCapacity; }
-pub fn SpErrModeCode() -> int64 { return SpErrMode; }
-pub fn SpErrSnapshotCode() -> int64 { return SpErrSnapshot; }
-pub fn SpModeTree2DCode() -> int64 { return SpModeTree2D; }
-pub fn SpModeTree3DCode() -> int64 { return SpModeTree3D; }
-pub fn SpModeSapCode() -> int64 { return SpModeSap; }
-pub fn SpModeBvhPlannedCode() -> int64 { return SpModeBvhPlanned; }
-pub fn SpQOne() -> int64 { return SpQOneRaw; }
-pub class Aabb { { min_x: int64; min_y: int64; min_z: int64; max_x: int64; max_y: int64; max_z: int64; }
-pub fn Aabb2Q(min_x: int64, min_y: int64, max_x: int64, max_y: int64) -> Aabb {
-pub fn Aabb3Q(min_x: int64, min_y: int64, min_z: int64,
-pub fn AabbClone(b: Aabb) -> Aabb {
-pub fn SpAabbOverlap(a: Aabb, b: Aabb, dims: int64) -> bool {
-pub fn SpPairLo(key: int64, stride: int64) -> int64 { return key / stride; }
-pub fn SpPairHi(key: int64, stride: int64) -> int64 { return key % stride; }
-pub class SpatialNode { { bounds: Aabb; parent: int64; depth: int64; children: List<int64>; items: List<int64>; }
-pub class SpatialTree { { dims: int64; cap: int64; max_depth: int64; max_nodes: int64; limit: int64; stride: int64; bounds: Aabb; nodes: List<SpatialNode>; free_nodes: List<int64>; node_used: List<int64>; node_count: int64; boxes: List<Aabb>; active: List<int64>; count: int64; hit_scratch: List<int64>; raw_scratch: List<int64>; queries: int64; inserts: int64; removals: int64; splits: int64; merges: int64; comparisons: int64; pair_count: int64; last_code: int64; last_error: string; }
-pub fn TreeNew(dims: int64, bounds: Aabb, limit: int64, cap: int64,
-pub fn TreeInsert(t: SpatialTree, id: int64, box: Aabb) -> bool {
-pub fn TreeRemove(t: SpatialTree, id: int64) -> bool {
-pub fn TreeUpdate(t: SpatialTree, id: int64, box: Aabb) -> bool {
-pub fn TreeQuery(t: SpatialTree, query: Aabb, out: List<int64>) {
-pub fn TreeFindPairs(t: SpatialTree, out: List<int64>) {
-pub fn TreeReset(t: SpatialTree) {
-pub fn TreeLastCode(t: SpatialTree) -> int64 { return t.last_code; }
-pub fn TreeLastError(t: SpatialTree) -> string { return t.last_error; }
-pub fn TreeCount(t: SpatialTree) -> int64 { return t.count; }
-pub fn TreeNodeCount(t: SpatialTree) -> int64 { return t.node_count; }
-pub fn TreeQueries(t: SpatialTree) -> int64 { return t.queries; }
-pub fn TreeSplits(t: SpatialTree) -> int64 { return t.splits; }
-pub fn TreeMerges(t: SpatialTree) -> int64 { return t.merges; }
-pub fn TreeComparisons(t: SpatialTree) -> int64 { return t.comparisons; }
-pub fn TreePairCount(t: SpatialTree) -> int64 { return t.pair_count; }
-pub fn TreeDepth(t: SpatialTree) -> int64 { return t.max_depth; }
-pub fn TreeDims(t: SpatialTree) -> int64 { return t.dims; }
-pub fn TreeIsActive(t: SpatialTree, id: int64) -> bool {
-pub fn QuadTreeNew(bounds: Aabb, limit: int64, cap: int64,
-pub fn OctreeNew(bounds: Aabb, limit: int64, cap: int64,
-pub class SapIndex { { dims: int64; axis: int64; limit: int64; stride: int64; bounds: Aabb; boxes: List<Aabb>; active: List<int64>; sorted: List<int64>; raw_scratch: List<int64>; hit_scratch: List<int64>; count: int64; queries: int64; inserts: int64; removals: int64; updates: int64; reinserts: int64; comparisons: int64; pair_count: int64; last_code: int64; last_error: string; }
-pub fn SapNew(dims: int64, axis: int64, bounds: Aabb, limit: int64) -> SapIndex {
-pub fn SapInsert(s: SapIndex, id: int64, box: Aabb) -> bool {
-pub fn SapRemove(s: SapIndex, id: int64) -> bool {
-pub fn SapUpdate(s: SapIndex, id: int64, box: Aabb) -> bool {
-pub fn SapFindPairs(s: SapIndex, out: List<int64>) {
-pub fn SapQuery(s: SapIndex, query: Aabb, out: List<int64>) {
-pub fn SapReset(s: SapIndex) {
-pub fn SapLastCode(s: SapIndex) -> int64 { return s.last_code; }
-pub fn SapLastError(s: SapIndex) -> string { return s.last_error; }
-pub fn SapCount(s: SapIndex) -> int64 { return s.count; }
-pub fn SapAxis(s: SapIndex) -> int64 { return s.axis; }
-pub fn SapQueries(s: SapIndex) -> int64 { return s.queries; }
-pub fn SapReinserts(s: SapIndex) -> int64 { return s.reinserts; }
-pub fn SapUpdates(s: SapIndex) -> int64 { return s.updates; }
-pub fn SapComparisons(s: SapIndex) -> int64 { return s.comparisons; }
-pub fn SapPairCount(s: SapIndex) -> int64 { return s.pair_count; }
-pub fn SapIsActive(s: SapIndex, id: int64) -> bool {
-pub class BroadphaseStats { { mode: int64; dims: int64; objects: int64; nodes: int64; pairs: int64; queries: int64; reinserts: int64; inserts: int64; removals: int64; updates: int64; comparisons: int64; }
-pub class BroadphaseIndex { { mode: int64; dims: int64; limit: int64; stride: int64; tree: SpatialTree; sap: SapIndex; queries: int64; reinserts: int64; inserts: int64; removals: int64; updates: int64; comparisons: int64; pair_count: int64; last_code: int64; last_error: string; }
-pub fn BroadphaseNew(mode: int64, dims: int64, bounds: Aabb, limit: int64,
-pub fn BroadphaseInsert(bp: BroadphaseIndex, id: int64, box: Aabb) -> bool {
-pub fn BroadphaseRemove(bp: BroadphaseIndex, id: int64) -> bool {
-pub fn BroadphaseUpdate(bp: BroadphaseIndex, id: int64, box: Aabb) -> bool {
-pub fn BroadphaseFindPairs(bp: BroadphaseIndex, out: List<int64>) -> bool {
-pub fn BroadphaseQuery(bp: BroadphaseIndex, query: Aabb, out: List<int64>) -> bool {
-pub fn BroadphaseReset(bp: BroadphaseIndex) {
-pub fn BroadphaseStatsGet(bp: BroadphaseIndex, out: BroadphaseStats) {
-pub fn BroadphaseStatsString(bp: BroadphaseIndex) -> string {
-pub fn BroadphaseLastCode(bp: BroadphaseIndex) -> int64 { return bp.last_code; }
-pub fn BroadphaseLastError(bp: BroadphaseIndex) -> string { return bp.last_error; }
-pub fn BroadphaseIsActive(bp: BroadphaseIndex, id: int64) -> bool {
-pub fn SpFrameHash(data: List<int64>) -> int64 {
-pub fn SpSnapshotLen(limit: int64) -> int64 { return 23 + limit * 7; }
-pub fn BroadphaseSerialize(bp: BroadphaseIndex, out: List<int64>) {
-pub fn BroadphaseSnapshotHash(bp: BroadphaseIndex, scratch: List<int64>) -> int64 {
-pub fn BroadphaseRestore(bp: BroadphaseIndex, data: List<int64>) -> bool {
-pub fn BruteForcePairs(boxes: List<Aabb>, active: List<int64>, limit: int64,
+pub class Cluster { { id: int64; tri_start: int64; tri_count: int64; min_x: int64; min_y: int64; min_z: int64; max_x: int64; max_y: int64; max_z: int64; error: int64; parent: int64; }
+pub class VgMesh { { clusters: List<Cluster>; tris: List<int64>; }
+pub class VgCamera { { x: int64; y: int64; z: int64; dir_x: int64; dir_y: int64; dir_z: int64; fov: int64; }
+pub class VgResult { { ok: bool; error: string; selected: List<int64>; count: int64; tris: int64; hash: int64; }
+pub fn QOne() -> int64 { return 65536; }
+pub fn MeshNew() -> VgMesh {
+pub fn CameraNew(x: int64, y: int64, z: int64, dx: int64, dy: int64, dz: int64) -> VgCamera {
+pub fn ClusterAdd(m: VgMesh, id: int64, tri_start: int64, tri_count: int64,
+pub fn TriAdd(m: VgMesh, x0: int64, y0: int64, x1: int64, y1: int64, x2: int64, y2: int64) {
+pub fn Select(m: VgMesh, cam: VgCamera, error_limit: int64) -> VgResult {
+pub fn Render(m: VgMesh, r: VgResult, img: image.Image) -> int64 {
 ```
 
-### 4.42 `physics/physics2d`
+### 4.46 `render/dynamic_gi`
 
 ```wang
-pub fn BodyTypeStatic() -> int64 { return BodyStatic; }
-pub fn BodyTypeKinematic() -> int64 { return BodyKinematic; }
-pub fn BodyTypeDynamic() -> int64 { return BodyDynamic; }
-pub fn ShapeKindCircle() -> int64 { return ShapeCircle; }
-pub fn ShapeKindBox() -> int64 { return ShapeBox; }
-pub fn ShapeKindPolygon() -> int64 { return ShapePolygon; }
-pub fn ShapeKindCapsule() -> int64 { return ShapeCapsule; }
-pub fn JointKindRevolute() -> int64 { return JointRevolute; }
-pub fn JointKindDistance() -> int64 { return JointDistance; }
-pub fn JointKindPrismatic() -> int64 { return JointPrismatic; }
-pub fn EventKindBegin() -> int64 { return EventBegin; }
-pub fn EventKindEnd() -> int64 { return EventEnd; }
-pub fn EventKindTriggerBegin() -> int64 { return EventTriggerBegin; }
-pub fn EventKindTriggerEnd() -> int64 { return EventTriggerEnd; }
-pub fn FixedScale() -> int64 { return Q; }
-pub fn QFromFloat(x: float64) -> int64 { let s = x * 65536.0; return s as int64; }
-pub fn QToFloat(x: int64) -> float64 { let f = x as float64; return f / 65536.0; }
-pub fn QAbs(x: int64) -> int64 { if x < 0 { return -x; } return x; }
-pub fn QMin(a: int64, b: int64) -> int64 { if a < b { return a; } return b; }
-pub fn QMax(a: int64, b: int64) -> int64 { if a > b { return a; } return b; }
-pub fn QMul(a: int64, b: int64) -> int64 { return (a * b) / Q; }
-pub fn QDiv(a: int64, b: int64) -> int64 { if b == 0 { return 0; } return (a * Q) / b; }
-pub fn QSqrt(x: int64) -> int64 {
-pub fn QSin(x: int64) -> int64 {
-pub fn QCos(x: int64) -> int64 {
-pub fn QAtan(x: int64) -> int64 {
-pub fn QAtan2(y: int64, x: int64) -> int64 {
-pub class P2 { x: int64; y: int64; } {  }
-pub class AABB { min_x: int64; min_y: int64; max_x: int64; max_y: int64; } {  }
-pub fn P2New(x: int64, y: int64) -> P2 { return new P2 { x: x, y: y }; }
-pub fn P2Add(a: P2, b: P2) -> P2 { return P2New(a.x + b.x, a.y + b.y); }
-pub fn P2Sub(a: P2, b: P2) -> P2 { return P2New(a.x - b.x, a.y - b.y); }
-pub fn P2Scale(a: P2, k: int64) -> P2 { return P2New(QMul(a.x, k), QMul(a.y, k)); }
-pub fn P2Neg(a: P2) -> P2 { return P2New(-a.x, -a.y); }
-pub fn P2Dot(a: P2, b: P2) -> int64 { return QMul(a.x, b.x) + QMul(a.y, b.y); }
-pub fn P2Cross(a: P2, b: P2) -> int64 { return QMul(a.x, b.y) - QMul(a.y, b.x); }
-pub fn P2LenSq(a: P2) -> int64 { return QMul(a.x, a.x) + QMul(a.y, a.y); }
-pub fn P2Len(a: P2) -> int64 { return QSqrt(P2LenSq(a)); }
-pub fn P2Norm(a: P2) -> P2 {
-pub fn P2Rot(a: P2, angle: int64) -> P2 {
-pub fn P2Right(a: P2) -> P2 { return P2New(a.y, -a.x); }
-pub fn AABBNew(min_x: int64, min_y: int64, max_x: int64, max_y: int64) -> AABB {
-pub fn AABBOverlap(a: AABB, b: AABB) -> bool {
-pub fn AABBAddPoint(a: AABB, p: P2, pad: int64) {
-pub class Shape2D { { kind: int64; radius: int64; half_height: int64; vertices: List<P2>; normals: List<P2>; count: int64; ok: bool; error: string; }
-pub fn ShapeCircleNew(radius: int64) -> Shape2D {
-pub fn ShapeBoxNew(half_width: int64, half_height: int64) -> Shape2D {
-pub fn ShapePolygonNew(points: List<P2>) -> Shape2D {
-pub fn ShapeCapsuleNew(radius: int64, half_height: int64) -> Shape2D {
-pub fn ShapeWorld(shape: Shape2D, pos: P2, angle: int64, verts: List<P2>, normals: List<P2>) -> int64 {
-pub fn ShapeAABB(shape: Shape2D, pos: P2, angle: int64, out: AABB) {
-pub class RigidBody2D { { id: int64; body_type: int64; shape: Shape2D; pos: P2; angle: int64; lin_vel: P2; ang_vel: int64; force: P2; torque: int64; mass: int64; inv_mass: int64; inertia: int64; inv_inertia: int64; restitution: int64; friction: int64; linear_damping: int64; angular_damping: int64; ccd: bool; awake: bool; sleep_timer: int64; sensor: bool; user_id: int64; aabb: AABB; ok: bool; error: string; }
-pub fn BodyNew(id: int64, body_type: int64, shape: Shape2D,
-pub fn BodyApplyForce(b: RigidBody2D, fx: int64, fy: int64) {
-pub fn BodyApplyTorque(b: RigidBody2D, torque: int64) {
-pub fn BodyApplyImpulse(b: RigidBody2D, ix: int64, iy: int64, px: int64, py: int64) {
-pub fn BodySetVelocity(b: RigidBody2D, vx: int64, vy: int64, omega: int64) {
-pub fn BodyWake(b: RigidBody2D) {
-pub fn BodyWorldAnchor(b: RigidBody2D, local: P2) -> P2 {
-pub fn BodyIslandId(b: RigidBody2D) -> int64 { return b.id; }
-pub class Pair { a: int64; b: int64; } {  }
-pub class GridBucket { cx: int64; cy: int64; ids: List<int64>; } {  }
-pub class Broadphase { cell_size: int64; buckets: List<GridBucket>; pairs: List<Pair>; } {  }
-pub fn BroadphaseNew(cell_size: int64) -> Broadphase {
-pub fn BroadphaseBuild(bp: Broadphase, bodies: List<RigidBody2D>) {
-pub class ContactPoint { { point: P2; normal: P2; separation: int64; normal_impulse: int64; tangent_impulse: int64; velocity_bias: int64; r_a: P2; r_b: P2; tangent: P2; angle_a: int64; angle_b: int64; }
-pub class Manifold { { a: int64; b: int64; count: int64; normal: P2; points: List<ContactPoint>; sensor: bool; }
-pub class PairSegment { p1: P2; p2: P2; } {  }
-pub class ClipResult { count: int64; p1: P2; p2: P2; } {  }
-pub fn Narrowphase(a: RigidBody2D, b: RigidBody2D, w: PhysicsWorld) -> Manifold {
-pub class Joint { { kind: int64; a: int64; b: int64; anchor_a: P2; anchor_b: P2; target_len: int64; axis: P2; impulse_x: int64; impulse_y: int64; angular_impulse: int64; ok: bool; error: string; }
-pub fn JointNewRevolute(a: RigidBody2D, b: RigidBody2D, world_x: int64, world_y: int64) -> Joint {
-pub fn JointNewDistance(a: RigidBody2D, b: RigidBody2D, local_a: P2, local_b: P2) -> Joint {
-pub fn JointNewPrismatic(a: RigidBody2D, b: RigidBody2D, axis_x: int64, axis_y: int64,
-pub class RayHit { { hit: bool; fraction: int64; point: P2; normal: P2; body_id: int64; }
-pub fn RaycastBody(body: RigidBody2D, origin_x: int64, origin_y: int64,
-pub fn Raycast(world: PhysicsWorld, origin_x: int64, origin_y: int64,
-pub class EventQueue { { count: int64; types: List<int64>; body_a: List<int64>; body_b: List<int64>; }
-pub class PhysicsWorld { { bodies: List<RigidBody2D>; joints: List<Joint>; manifolds: List<Manifold>; prev_manifolds: List<Manifold>; touching: List<Pair>; prev_touching: List<Pair>; events: EventQueue; grid: Broadphase; gravity: P2; velocity_iterations: int64; position_iterations: int64; time_ticks: int64; ccd_enabled: bool; ok: bool; error: string; scratch_va: List<P2>; scratch_na: List<P2>; scratch_vb: List<P2>; scratch_nb: List<P2>; }
-pub fn WorldNew(gravity_x: int64, gravity_y: int64, cell_size: int64) -> PhysicsWorld {
-pub fn WorldAddBody(w: PhysicsWorld, b: RigidBody2D) -> bool {
-pub fn WorldAddJoint(w: PhysicsWorld, j: Joint) -> bool {
-pub fn WorldFindBody(w: PhysicsWorld, id: int64) -> RigidBody2D {
-pub fn EventPush(w: PhysicsWorld, event_type: int64, a: int64, b: int64) {
-pub fn EventCount(w: PhysicsWorld) -> int64 { return w.events.count; }
-pub fn EventTypeAt(w: PhysicsWorld, i: int64) -> int64 { return w.events.types.Get(i as int32); }
-pub fn EventBodyAAt(w: PhysicsWorld, i: int64) -> int64 { return w.events.body_a.Get(i as int32); }
-pub fn EventBodyBAt(w: PhysicsWorld, i: int64) -> int64 { return w.events.body_b.Get(i as int32); }
-pub fn EventClear(w: PhysicsWorld) { w.events.count = 0; }
+pub class GiProbe { { x: int64; y: int64; r: int64; g: int64; b: int64; source: int64; }
+pub class GiWorld { { w: int64; h: int64; bounces: int64; probes: List<GiProbe>; }
+pub class GiStats { { ok: bool; error: string; probes: int64; bounces: int64; lit: int64; hash: int64; }
+pub fn GiNew(w: int64, h: int64, bounces: int64) -> GiWorld {
+pub fn GiSetSource(world: GiWorld, x: int64, y: int64, r: int64, g: int64, b: int64) -> string {
+pub fn GiBake(world: GiWorld) -> GiStats {
+pub fn GiSample(world: GiWorld, x: int64, y: int64) -> int64 {
+pub fn GiApply(img: image.Image, world: GiWorld) -> int64 {
 ```
 
-### 4.43 `tools/perf_debugger`
+### 4.47 `render/sprite_lighting`
 
 ```wang
-pub fn PerfOkCode() -> int64 { return PerfOk; }
-pub fn PerfErrCapacityCode() -> int64 { return PerfErrCapacity; }
-pub fn PerfErrTickCode() -> int64 { return PerfErrTick; }
-pub fn PerfErrTickMismatchCode() -> int64 { return PerfErrTickMismatch; }
-pub fn PerfErrScopeCode() -> int64 { return PerfErrScope; }
-pub fn PerfErrFrameCode() -> int64 { return PerfErrFrame; }
-pub fn PerfErrStackCode() -> int64 { return PerfErrStack; }
-pub fn PerfErrCounterCode() -> int64 { return PerfErrCounter; }
-pub fn PerfErrStateCode() -> int64 { return PerfErrState; }
-pub class PerfSample { {  }
-pub class PerfFrame { {  }
-pub class PerfAgg { {  }
-pub class PerfProfiler { {  }
-pub class PerfReport { {  }
-pub fn int_text(v: int64) -> string {
-pub fn pct_text(bps: int64) -> string {
-pub fn PerfCapability() -> string {
-pub fn SampleScopeId(s: PerfSample) -> string { return s.ScopeId; }
-pub fn SampleTick(s: PerfSample) -> int64 { return s.Tick; }
-pub fn SampleOps(s: PerfSample) -> int64 { return s.Ops; }
-pub fn SampleBytes(s: PerfSample) -> int64 { return s.Bytes; }
-pub fn SampleAllocs(s: PerfSample) -> int64 { return s.Allocs; }
-pub fn SampleCalls(s: PerfSample) -> int64 { return s.Calls; }
-pub fn SampleChildCount(s: PerfSample) -> int64 { return s.ChildCount; }
-pub fn SampleChildAt(s: PerfSample, i: int64) -> PerfSample { return sample_at(s, i); }
-pub fn SampleTotalOps(s: PerfSample) -> int64 { return subtree_sum(s, 0); }
-pub fn SampleTotalBytes(s: PerfSample) -> int64 { return subtree_sum(s, 1); }
-pub fn ProfilerNew(capacity: int64) -> PerfProfiler {
-pub fn BeginFrame(p: PerfProfiler, tick: int64) -> bool {
-pub fn EndFrame(p: PerfProfiler) -> bool {
-pub fn BeginScope(p: PerfProfiler, id: string, tick: int64) -> bool {
-pub fn EndScope(p: PerfProfiler) -> bool {
-pub fn Record(p: PerfProfiler, ops: int64, bytes: int64, allocs: int64, calls: int64) -> bool {
-pub fn Merge(dst: PerfProfiler, src: PerfProfiler) -> bool {
-pub fn Reset(p: PerfProfiler) {
-pub fn ProfilerOk(p: PerfProfiler) -> bool { return p.Ok; }
-pub fn ProfilerLastCode(p: PerfProfiler) -> int64 { return p.LastCode; }
-pub fn ProfilerLastError(p: PerfProfiler) -> string { return p.LastError; }
-pub fn ProfilerCapacity(p: PerfProfiler) -> int64 { return p.Capacity; }
-pub fn ProfilerFrameCount(p: PerfProfiler) -> int64 { return p.FrameCount; }
-pub fn ProfilerDropped(p: PerfProfiler) -> int64 { return p.Dropped; }
-pub fn ProfilerCurrentTick(p: PerfProfiler) -> int64 { return p.CurrentTick; }
-pub fn ProfilerDepth(p: PerfProfiler) -> int64 { return p.StackCount; }
-pub fn ProfilerRegCount(p: PerfProfiler) -> int64 { return p.RegCount; }
-pub fn ProfilerRegAt(p: PerfProfiler, i: int64) -> string { return p.RegOrder.Get(i as int32); }
-pub fn ProfilerFrameAt(p: PerfProfiler, i: int64) -> PerfSample { return frame_at(p, i).Root; }
-pub fn ProfilerFrameTick(p: PerfProfiler, i: int64) -> int64 { return frame_at(p, i).Tick; }
-pub fn ProfilerFrameSealed(p: PerfProfiler, i: int64) -> bool { return frame_at(p, i).Sealed; }
-pub fn ReportBuild(p: PerfProfiler) -> PerfReport {
-pub fn ReportSetWallMs(r: PerfReport, ms: int64) {
-pub fn ReportText(r: PerfReport) -> string { return r.Text; }
-pub fn ReportExport(r: PerfReport) -> string { return r.Text; }
-pub fn ReportCanonical(r: PerfReport) -> string { return r.Canonical; }
-pub fn ReportFrameHash(r: PerfReport) -> int64 { return r.FrameHash; }
-pub fn ReportHash(r: PerfReport) -> int64 { return r.FrameHash; }
-pub fn ReportEntryCount(r: PerfReport) -> int64 { return r.Entries.Len(); }
-pub fn ReportEntryAt(r: PerfReport, i: int64) -> PerfAgg { return r.Entries.Get(i as int32); }
-pub fn ReportInjectedWallMs(r: PerfReport) -> int64 { return r.InjectedWallMs; }
-pub fn ReportHasInjectedWall(r: PerfReport) -> bool { return r.HasInjectedWall; }
-pub fn ReportFrames(r: PerfReport) -> int64 { return r.Frames; }
-pub fn ReportDropped(r: PerfReport) -> int64 { return r.Dropped; }
-pub fn ReportTotalSelfOps(r: PerfReport) -> int64 { return r.TotalSelfOps; }
-```
-
-### 4.44 `graphics/renderdoc_probe`
-
-```wang
-pub class RenderDocEvidence { {  }
-pub class RenderDocCapability { {  }
-pub class RenderDocCallResult { {  }
-pub class RenderDocSequenceOptions { {  }
-pub fn RenderDocMissingEvidence() -> RenderDocEvidence {
-pub fn RenderDocBlockedError() -> string {
-pub fn RenderDocDetect(evidence: RenderDocEvidence) -> RenderDocCapability {
-pub fn RenderDocProbe() -> RenderDocCapability {
-pub fn RenderDocMarkFrame(cap: RenderDocCapability, label: string) -> RenderDocCallResult {
-pub fn RenderDocStartCapture(cap: RenderDocCapability, device: int64, window: int64) -> RenderDocCallResult {
-pub fn RenderDocEndCapture(cap: RenderDocCapability, device: int64, window: int64) -> RenderDocCallResult {
-pub fn RenderDocSetTemplate(cap: RenderDocCapability, path: string) -> RenderDocCallResult {
-pub fn RenderDocSequenceOptionsDefault() -> RenderDocSequenceOptions {
-pub fn RenderDocExpectedSequence(opt: RenderDocSequenceOptions) -> List<string> {
-pub fn RenderDocSequenceText(steps: List<string>) -> string {
-pub fn RenderDocSequenceLookup(steps: List<string>, index: int64) -> RenderDocCallResult {
+pub class SlSprite { id: int64; x: int64; y: int64; w: int64; h: int64; r: int64; g: int64; b: int64; order: int64; nx: int64; ny: int64; } {  }
+pub class SlLight { kind: int64; x: int64; y: int64; dx: int64; dy: int64; range: int64; intensity: int64; r: int64; g: int64; b: int64; } {  }
+pub class SlScene { sprites: List<SlSprite>; lights: List<SlLight>; ambient: int64; } {  }
+pub class SlStats { ok: bool; error: string; sprites: int64; lights: int64; pixels: int64; lit: int64; hash: int64; } {  }
+pub fn SceneNew(ambient: int64) -> SlScene { return new SlScene { sprites: List.New(), lights: List.New(), ambient: ambient }; }
+pub fn AddSprite(scene: SlScene, id: int64, x: int64, y: int64, w: int64, h: int64, r: int64, g: int64, b: int64, nx: int64, ny: int64) -> string {
+pub fn AddPointLight(scene: SlScene, x: int64, y: int64, range: int64, intensity: int64, r: int64, g: int64, b: int64) -> string {
+pub fn AddDirectional(scene: SlScene, dx: int64, dy: int64, intensity: int64, r: int64, g: int64, b: int64) -> string {
+pub fn Render(scene: SlScene, img: image.Image) -> SlStats {
 ```

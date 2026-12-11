@@ -1,0 +1,263 @@
+// BlackEngine — fixed-tick / render-decoupling tests.
+// Single file, both ends (the new PascalCase-key compiler):
+//   wang test tests\fixed_tick.test.wang -j 1 -v
+//   wang test tests\fixed_tick.test.wang -j 1 -v --native
+// No imports outside this lane; no wall clock, no random source.
+
+import "../src/render/fixed_tick.wang" as ft;
+
+@version("1")
+
+// Cross-end proof: measured on interpreter and native AOT, then pinned.
+let EXPECTED_TRACE_HASH: int64 = 1836825504;
+let EXPECTED_INTERP_HASH: int64 = 729289364;
+
+fn run_hz(hz: int64, tickMs: int64) -> int64 {
+    let s = ft.StepperNew(tickMs, 8);
+    AssertEq(s.Ok, true);
+    let dt = ft.DtFromFps(hz);
+    var i: int64 = 0;
+    var total: int64 = 0;
+    var alphaMin: int64 = ft.AlphaScale();
+    var alphaMax: int64 = 0;
+    while (i < hz) {
+        let r = s.Advance(dt, tickMs);
+        AssertEq(r.Ok, true);
+        AssertEq(r.TickDelta, r.Steps);
+        AssertEq(r.Alpha >= 0, true);
+        AssertEq(r.Alpha < ft.AlphaScale(), true);
+        if (r.Alpha < alphaMin) { alphaMin = r.Alpha; }
+        if (r.Alpha > alphaMax) { alphaMax = r.Alpha; }
+        total += r.TickDelta;
+        i += 1;
+    }
+    AssertEq(ft.StepperValidate(s), "");
+    AssertEq(s.Tick, total);
+    AssertEq(alphaMin, 0);
+    AssertEq(alphaMax < ft.AlphaScale(), true);
+    Io.Println("hz=" + ToString(hz) + " dt=" + ToString(dt) + " ticks=" + ToString(total)
+        + " tick=" + ToString(s.Tick) + " alpha=[" + ToString(alphaMin) + ","
+        + ToString(alphaMax) + "]");
+    return total;
+}
+
+@test
+fn tick_counts_match_across_refresh_rates() {
+    let tickMs = ft.DtFromFps(60);
+    AssertEq(ft.MsPerSecond(), 720000);
+    AssertEq(tickMs, 12000);
+    let a = run_hz(60, tickMs);
+    let b = run_hz(120, tickMs);
+    let c = run_hz(144, tickMs);
+    let d = run_hz(240, tickMs);
+    AssertEq(a, 60);
+    AssertEq(a, b);
+    AssertEq(a, c);
+    AssertEq(a, d);
+    Io.Println("one_second_ticks=" + ToString(a) + "/" + ToString(b) + "/"
+        + ToString(c) + "/" + ToString(d));
+}
+
+@test
+fn alpha_stays_between_snapshots_and_tick_is_monotonic() {
+    let tickMs = ft.DtFromFps(60);
+    let s = ft.StepperNew(tickMs, 4);
+    var prev: int64 = 0;
+    var lastAlpha: int64 = 0;
+    var steps: int64 = 0;
+    var i: int64 = 0;
+    while (i < 37) {
+        let r = s.Advance(ft.DtFromFps(144), tickMs);
+        AssertEq(r.Ok, true);
+        AssertEq(s.Tick >= prev, true);
+        AssertEq(r.Alpha >= 0 && r.Alpha < ft.AlphaScale(), true);
+        steps += r.TickDelta;
+        prev = s.Tick;
+        lastAlpha = r.Alpha;
+        i += 1;
+    }
+    AssertEq(ft.StepperValidate(s), "");
+    AssertEq(steps, s.Tick);
+    Io.Println("frames=37 steps=" + ToString(steps) + " final_tick=" + ToString(s.Tick)
+        + " alphaQ=" + ToString(lastAlpha) + " / " + ToString(ft.AlphaScale()));
+}
+
+@test
+fn dropped_frames_catch_up_then_overflow_is_discarded() {
+    let tickMs = ft.DtFromFps(60);
+    let s = ft.StepperNew(tickMs, 2);
+    let big = ft.MsPerSecond();
+    let first = s.Advance(big, tickMs);
+    AssertEq(first.Ok, true);
+    AssertEq(first.Steps, 2);
+    AssertEq(first.TickDelta, 2);
+    AssertEq(first.Overflow, true);
+    AssertEq(s.Dropped, big - 2 * tickMs);
+    AssertEq(s.Overflows, 1);
+    AssertEq(ft.StepperValidate(s), "");
+
+    let second = s.Advance(tickMs, tickMs);
+    AssertEq(second.Ok, true);
+    AssertEq(second.Steps, 1);
+    AssertEq(second.Overflow, false);
+    AssertEq(s.Dropped, big - 2 * tickMs);
+    AssertEq(s.Overflows, 1);
+    AssertEq(3 * tickMs + s.Accumulator + s.Dropped, big + tickMs);
+
+    let before = s.Tick;
+    let neg = s.Advance(0 - 1, tickMs);
+    AssertEq(neg.Ok, false);
+    AssertEq(neg.Error, "fixed_tick: frame dt must be non-negative");
+    let mismatch = s.Advance(tickMs, tickMs + 1);
+    AssertEq(mismatch.Ok, false);
+    AssertEq(mismatch.Error, "fixed_tick: tick duration changed mid-stream");
+    AssertEq(s.Tick, before);
+
+    let bad = ft.StepperNew(0, 4);
+    AssertEq(bad.Ok, false);
+    AssertEq(bad.Error, "fixed_tick: tick duration must be positive");
+    Io.Println("fed=" + ToString(big + tickMs) + " consumed=" + ToString(3 * tickMs)
+        + " dropped=" + ToString(s.Dropped) + " overflows=" + ToString(s.Overflows));
+}
+
+@test
+fn snapshot_interpolation_deterministic_clamp_and_extrapolate() {
+    let a = ft.SnapshotNew(7, 10, 0, 0, 0, 0);
+    a.Extra0Q = 1000000;
+    let b = ft.SnapshotNew(7, 11, 2000000, 1000000, -500000, 500000);
+    b.Extra0Q = 3000000;
+    b.Extra1Q = 400000;
+    let clampIt = ft.InterpolatorNew(a, b, ft.ModeClamp());
+    AssertEq(clampIt.Ok, true);
+
+    let q = ft.AlphaScale();
+    let mid = ft.InterpolateSnap(clampIt, q / 2);
+    AssertEq(mid.Ok, true);
+    AssertEq(mid.XQ, 1000000);
+    AssertEq(mid.YQ, 500000);
+    AssertEq(mid.ZQ, -250000);
+    AssertEq(mid.AngleQ, 250000);
+    AssertEq(mid.RotWQ, q);
+    AssertEq(mid.Extra0Q, 2000000);
+    AssertEq(mid.Extra1Q, 200000);
+    AssertEq(ft.InterpolateSnap(clampIt, q * 3).XQ, b.XQ);
+    AssertEq(ft.InterpolateSnap(clampIt, -q).XQ, a.XQ);
+
+    let ext = ft.InterpolatorNew(a, b, ft.ModeExtrapolate());
+    AssertEq(ext.Ok, true);
+    AssertEq(ft.InterpolateSnap(ext, q * 2).XQ, 4000000);
+    AssertEq(ft.InterpolateSnap(ext, 0 - q).XQ, -2000000);
+    AssertEq(ft.InterpolateSnap(ext, q * 5).XQ, 4000000);
+    AssertEq(ft.InterpolateSnap(ext, 0 - q * 5).XQ, -2000000);
+    AssertEq(ft.LerpQ(1000000, 3000000, q / 4), 1500000);
+
+    AssertEq(ft.InterpolatorNew(a, b, 99).Ok, false);
+    AssertEq(ft.InterpolatorNew(a, b, 99).Error, "fixed_tick: unknown interpolation mode");
+    AssertEq(ft.InterpolatorNew(b, a, ft.ModeClamp()).Ok, false);
+    AssertEq(ft.InterpolatorNew(b, a, ft.ModeClamp()).Error,
+        "fixed_tick: snapshot ticks must increase");
+    AssertEq(ft.InterpolateSnap(ft.InterpolatorNew(a, b, 99), q).Ok, false);
+
+    let h1 = ft.InterpHash(ft.InterpolateSnap(clampIt, q / 3));
+    let h2 = ft.InterpHash(ft.InterpolateSnap(clampIt, q / 3));
+    AssertEq(h1, h2);
+    AssertEq(h1, EXPECTED_INTERP_HASH);
+    AssertEq(h1 > 0, true);
+    Io.Println("midX=" + ToString(mid.XQ) + " midExtra=" + ToString(mid.Extra0Q)
+        + " extrapolateX=" + ToString(ft.InterpolateSnap(ext, q * 2).XQ)
+        + " interpHash=" + ToString(h1));
+}
+
+@test
+fn dt_policy_rejects_mixed_use() {
+    AssertEq(ft.PolicyTicks().Name, "dt_ticks");
+    AssertEq(ft.PolicySeconds().Name, "dt_seconds");
+    AssertEq(ft.PolicyAdaptive().Name, "adaptive");
+    AssertEq(ft.PolicyGuard(ft.PolicyTicks(), ft.UsePhysicsId(), 1).Ok, true);
+    AssertEq(ft.PolicyGuard(ft.PolicyTicks(), ft.UseReplayId(), 1).Ok, true);
+    AssertEq(ft.PolicyGuard(ft.PolicyTicks(), ft.UseCameraId(), 1).Ok, false);
+    AssertEq(ft.PolicyGuard(ft.PolicyTicks(), ft.UseAnimationId(), 1).Error,
+        "fixed_tick: dt_ticks policy cannot drive animation");
+    let bad = ft.PolicyGuard(ft.PolicySeconds(), ft.UsePhysicsId(), 16);
+    AssertEq(bad.Ok, false);
+    AssertEq(bad.Error, "fixed_tick: variable dt_seconds fed to physics Step is forbidden");
+    AssertEq(ft.PolicyGuard(ft.PolicySeconds(), ft.UseUiId(), 16).Ok, true);
+    AssertEq(ft.PolicyGuard(ft.PolicySeconds(), ft.UseTweenId(), 0).Ok, true);
+    AssertEq(ft.PolicyGuard(ft.PolicySeconds(), ft.UsePhysicsId(), 16).Ok, false);
+    AssertEq(ft.PolicyGuard(ft.PolicyAdaptive(), ft.UsePhysicsId(), 1).Ok, false);
+    AssertEq(ft.PolicyGuard(ft.PolicyTicks(), ft.UsePhysicsId(), 0).Ok, false);
+    AssertEq(ft.PolicyParse("nope").Ok, false);
+    AssertEq(ft.PolicyParse("dt_seconds").Ok, true);
+
+    let ar = ft.AdaptiveSubsteps(ft.PolicyAdaptive(), ft.UseParticlesId(), 1000000, 500000, 100000);
+    AssertEq(ar.Ok, true);
+    AssertEq(ar.Substeps, 5);
+    AssertEq(ar.StepTicksQ, 200000);
+    let capped = ft.AdaptiveSubsteps(ft.PolicyAdaptive(), ft.UseFluidId(), 1000000, 1000000, 1);
+    AssertEq(capped.Ok, true);
+    AssertEq(capped.Substeps, ft.MaxSubsteps());
+    AssertEq(ft.AdaptiveSubsteps(ft.PolicyTicks(), ft.UseFluidId(), 1000000, 1, 1).Ok, false);
+    AssertEq(ft.AdaptiveSubsteps(ft.PolicyAdaptive(), ft.UseClothId(), 1000000, 1, 0).Ok, false);
+    Io.Println("adaptive_substeps=" + ToString(ar.Substeps) + " stepTicksQ="
+        + ToString(ar.StepTicksQ) + " capped=" + ToString(capped.Substeps));
+}
+
+fn trace_hash() -> int64 {
+    let tickMs = ft.DtFromFps(60);
+    let s = ft.StepperNew(tickMs, 4);
+    let dts: List<int64> = List.New();
+    dts.Push(ft.DtFromFps(60));
+    dts.Push(ft.DtFromFps(120));
+    dts.Push(ft.DtFromFps(144));
+    dts.Push(ft.DtFromFps(240));
+    dts.Push(ft.MsPerSecond());
+    dts.Push(ft.DtFromFps(144));
+    var h = ft.HashStart();
+    var i: int64 = 0;
+    while (i < dts.Len()) {
+        let r = s.Advance(dts.Get(i as int32), tickMs);
+        h = (h * 1000003 + ft.StepperHash(s)) % 2147483647;
+        h = (h * 1000003 + r.Alpha) % 2147483647;
+        i += 1;
+    }
+    return h;
+}
+
+@test
+fn double_run_hash_identical() {
+    let a = trace_hash();
+    let b = trace_hash();
+    AssertEq(a, b);
+    AssertEq(a, EXPECTED_TRACE_HASH);
+    AssertEq(a > 0, true);
+    Io.Println("trace_hash_run1=" + ToString(a) + " run2=" + ToString(b));
+}
+
+@test
+fn present_config_and_downscale_bookkeeping() {
+    AssertEq(ft.DtFromFps(60), 12000);
+    AssertEq(ft.DtFromFps(120), 6000);
+    AssertEq(ft.DtFromFps(144), 5000);
+    AssertEq(ft.DtFromFps(240), 3000);
+    AssertEq(ft.RefreshSupported(60), true);
+    AssertEq(ft.RefreshSupported(240), true);
+    AssertEq(ft.RefreshSupported(75), false);
+    let p = ft.PresentConfigNew(120, true, 50, 640, 360);
+    AssertEq(p.Ok, true);
+    AssertEq(p.FrameDtMsQ, 6000);
+    AssertEq(p.Vsync, true);
+    AssertEq(p.Full.Width, 640);
+    AssertEq(p.Output.Width, 320);
+    AssertEq(p.Output.Height, 180);
+    let v = ft.PresentConfigNew(0, false, 100, 320, 180);
+    AssertEq(v.Ok, true);
+    AssertEq(v.FrameDtMsQ, 0);
+    AssertEq(v.Vsync, false);
+    AssertEq(v.Output.Width, 320);
+    AssertEq(ft.PresentConfigNew(75, true, 100, 640, 360).Ok, false);
+    AssertEq(ft.PresentConfigNew(60, true, 10, 640, 360).Ok, false);
+    AssertEq(ft.PresentConfigNew(60, true, 100, 0, 360).Ok, false);
+    Io.Println("refresh=120 vsync=true frameDt=" + ToString(p.FrameDtMsQ)
+        + " scale=" + ToString(p.ScalePercent) + "% out=" + ToString(p.Output.Width)
+        + "x" + ToString(p.Output.Height));
+}

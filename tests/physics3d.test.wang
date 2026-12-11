@@ -1,0 +1,357 @@
+// BlackEngine physics3d tests — int64 Q20 fixed point, tick-only stepping.
+// Small tick counts only (interpreter is ~900x slower than native AOT).
+// Every case prints numeric evidence; all evidence is integer Q20 or mm.
+
+import "../src/physics/physics3d.wang" as p;
+import "../src/core/image.wang" as image;
+
+@version("1")
+
+fn q(v: int64) -> int64 { return v * 1048576; }
+fn q100(v: int64) -> int64 { return v * 1048576 / 100; }
+fn v(x: int64, y: int64, z: int64) -> p.Vec3Q { return new p.Vec3Q { x: x, y: y, z: z }; }
+fn iabs(v: int64) -> int64 { if v < 0 { return -v; } return v; }
+fn close(a: int64, b: int64) -> bool { return iabs(a - b) < 2000; }
+fn close_mm(a: int64, b: int64) -> bool { return iabs(a - b) < 120000; }
+fn assert_close(a: int64, b: int64) { Assert(close(a, b)); }
+fn mm(x: int64) -> int64 { return x * 1000 / 1048576; }
+fn i(v: int64) -> string { return p.i_text(v); }
+
+fn floor_world() -> p.PhysicsWorld {
+    let w = p.WorldNew();
+    let f = p.BodyNew(0, "Static", 0, p.ShapeBox(q(10), q100(50), q(10)), v(0, -q100(50), 0), p.QuatIdentity());
+    f.Friction = q(1) * 9 / 10;
+    return p.WorldAddBody(w, f);
+}
+
+fn run(world: p.PhysicsWorld, ticks: int64) -> p.PhysicsWorld {
+    var w = world;
+    var k: int64 = 0;
+    while k < ticks { w = p.Step(w, 1); k += 1; }
+    return w;
+}
+
+fn cube_hull(center: p.Vec3Q, broken: bool) -> p.Shape {
+    var verts: List<p.Vec3Q> = List.New();
+    let c = center;
+    verts.Push(v(-q(1) + c.x, -q(1) + c.y, -q(1) + c.z));
+    verts.Push(v( q(1) + c.x, -q(1) + c.y, -q(1) + c.z));
+    verts.Push(v( q(1) + c.x,  q(1) + c.y, -q(1) + c.z));
+    verts.Push(v(-q(1) + c.x,  q(1) + c.y, -q(1) + c.z));
+    verts.Push(v(-q(1) + c.x, -q(1) + c.y,  q(1) + c.z));
+    verts.Push(v( q(1) + c.x, -q(1) + c.y,  q(1) + c.z));
+    verts.Push(v( q(1) + c.x,  q(1) + c.y,  q(1) + c.z));
+    verts.Push(v(-q(1) + c.x,  q(1) + c.y,  q(1) + c.z));
+    var starts: List<int64> = List.New();
+    var idx: List<int64> = List.New();
+    starts.Push(idx.Len()); idx.Push(0); idx.Push(3); idx.Push(2); idx.Push(1);
+    starts.Push(idx.Len());
+    if broken { idx.Push(7); idx.Push(6); idx.Push(5); idx.Push(4); }
+    else { idx.Push(4); idx.Push(5); idx.Push(6); idx.Push(7); }
+    starts.Push(idx.Len()); idx.Push(0); idx.Push(1); idx.Push(5); idx.Push(4);
+    starts.Push(idx.Len()); idx.Push(2); idx.Push(3); idx.Push(7); idx.Push(6);
+    starts.Push(idx.Len()); idx.Push(0); idx.Push(4); idx.Push(7); idx.Push(3);
+    starts.Push(idx.Len()); idx.Push(1); idx.Push(2); idx.Push(6); idx.Push(5);
+    starts.Push(idx.Len());
+    return p.ShapeConvexHull(verts, starts, idx);
+}
+
+// 1. Free fall onto a static box (tick replay of 65 unit ticks).
+@test
+fn free_fall_lands_on_floor() {
+    let ball = p.BodyNew(1, "Dynamic", q(1), p.ShapeSphere(q100(25)), v(0, q(3), 0), p.QuatIdentity());
+    let w = p.WorldAddBody(floor_world(), ball);
+    let ticks: List<int64> = List.New();
+    var k: int64 = 0;
+    while k < 65 { ticks.Push(1); k += 1; }
+    let r = p.ReplayTicks(w, ticks);
+    let b = r.Bodies.Get(1 as int32);
+    Io.Println("fall_replay: y_mm=" + i(mm(b.Position.y)) + " vy_mm=" + i(mm(b.LinearVelocity.y)) + " frame=" + i(r.Frame) + " hash=" + i(p.FrameHash(r)) + " err=[" + r.Error + "]");
+    Assert(r.Error == "");
+    Assert(close_mm(b.Position.y, q100(25)));
+    Assert(iabs(b.LinearVelocity.y) < 100000);
+}
+
+// 2. Restitution rebound.
+@test
+fn bounce_restores_height() {
+    let ball = p.BodyNew(1, "Dynamic", q(1), p.ShapeSphere(q100(25)), v(0, q(2), 0), p.QuatIdentity());
+    ball.Restitution = q(1) * 8 / 10;
+    let w = p.WorldAddBody(floor_world(), ball);
+    var cur = w;
+    var bounced = false;
+    var peak: int64 = 0;
+    var k: int64 = 0;
+    while k < 100 {
+        cur = p.Step(cur, 1);
+        let b = cur.Bodies.Get(1 as int32);
+        if b.LinearVelocity.y > 104857 { bounced = true; }
+        if bounced && b.Position.y > peak { peak = b.Position.y; }
+        k += 1;
+    }
+    Io.Println("bounce: bounced=" + ToString(bounced) + " peak_mm=" + i(mm(peak)));
+    Assert(bounced);
+    Assert(peak > q(1) / 5);
+}
+
+// 3. Two-box stack stays up.
+@test
+fn stack_two_boxes_stays_stable() {
+    let lower = p.BodyNew(1, "Dynamic", q(1), p.ShapeBox(q100(50), q100(50), q100(50)), v(0, q100(50), 0), p.QuatIdentity());
+    let upper = p.BodyNew(2, "Dynamic", q(1), p.ShapeBox(q100(50), q100(50), q100(50)), v(0, q(1) + q100(50), 0), p.QuatIdentity());
+    var w = p.WorldAddBody(floor_world(), lower);
+    w = p.WorldAddBody(w, upper);
+    let r = run(w, 90);
+    let lo = r.Bodies.Get(1 as int32);
+    let hi = r.Bodies.Get(2 as int32);
+    Io.Println("stack: lower_mm=" + i(mm(lo.Position.y)) + " upper_mm=" + i(mm(hi.Position.y)) + " contacts=" + i(r.Contacts.Len()));
+    Assert(close_mm(lo.Position.y, q100(50)));
+    Assert(close_mm(hi.Position.y, q(1) + q100(50)));
+}
+
+// 4. Coulomb friction slows a sliding box.
+@test
+fn friction_slows_sliding_box() {
+    let box = p.BodyNew(1, "Dynamic", q(1), p.ShapeBox(q100(50), q100(50), q100(50)), v(0, q100(50), 0), p.QuatIdentity());
+    box.Friction = q(1) * 9 / 10;
+    box.AngularDamping = q(5);
+    box.LinearVelocity = v(q(2), 0, 0);
+    let w = p.WorldAddBody(floor_world(), box);
+    let r = run(w, 50);
+    let b = r.Bodies.Get(1 as int32);
+    Io.Println("friction: vx_mm=" + i(mm(b.LinearVelocity.x)) + " x_mm=" + i(mm(b.Position.x)) + " frictionQ=" + i(box.Friction));
+    Assert(b.LinearVelocity.x >= -100000);
+    Assert(b.LinearVelocity.x < q(1) / 2);
+    Assert(b.Position.x > 100000);
+}
+
+// 5. Ball/socket joint.
+@test
+fn ball_socket_joint_holds_anchor() {
+    let anchor = p.BodyNew(1, "Static", 0, p.ShapeSphere(q100(10)), v(0, 0, 0), p.QuatIdentity());
+    let bob = p.BodyNew(2, "Dynamic", q(1), p.ShapeSphere(q100(20)), v(0, q100(50), 0), p.QuatIdentity());
+    var w = p.WorldAddBody(p.WorldNew(), anchor);
+    w = p.WorldAddBody(w, bob);
+    w = p.WorldAddJoint(w, p.JointBallSocket(1, 2, v(0, q(1), 0), v(0, 0, 0)));
+    let r = run(w, 70);
+    let b = r.Bodies.Get(1 as int32);
+    let dy = b.Position.y - q(1);
+    let d2 = (b.Position.x * b.Position.x + dy * dy + b.Position.z * b.Position.z) / 1048576;
+    Io.Println("ballsocket: dist2_Q=" + i(d2) + " y_mm=" + i(mm(b.Position.y)));
+    Assert(d2 < 65536);
+}
+
+// 6. Hinge joint.
+@test
+fn hinge_joint_holds_pivot_and_swings() {
+    let anchor = p.BodyNew(1, "Static", 0, p.ShapeSphere(q100(5)), v(0, q(1), 0), p.QuatIdentity());
+    let arm = p.BodyNew(2, "Dynamic", q(1), p.ShapeBox(q100(8), q100(50), q100(8)), v(0, q100(50), 0), p.QuatIdentity());
+    arm.LinearVelocity = v(0, 0, q100(50) / 2);
+    var w = p.WorldAddBody(p.WorldNew(), anchor);
+    w = p.WorldAddBody(w, arm);
+    w.Iterations = 24;
+    w = p.WorldAddJoint(w, p.JointHinge(1, 2, v(0, 0, 0), v(0, q100(50), 0), v(q(1), 0, 0), v(q(1), 0, 0)));
+    let r = run(w, 20);
+    let b = r.Bodies.Get(1 as int32);
+    let off = p.QuatRotate(b.Orientation, v(0, q100(50), 0));
+    let dx = b.Position.x + off.x; let dy = b.Position.y + off.y - q(1); let dz = b.Position.z + off.z;
+    let d2 = (dx * dx + dy * dy + dz * dz) / 1048576;
+    Io.Println("hinge: pivot2_Q=" + i(d2) + " z_mm=" + i(mm(b.Position.z)));
+    Assert(d2 < 200000);
+    Assert(iabs(b.Position.z) > q100(2));
+}
+
+// 7. Substep CCD stops a fast sphere before a thin wall; no CCD tunnels.
+@test
+fn ccd_prevents_tunnelling_through_thin_wall() {
+    let wall = p.BodyNew(1, "Static", 0, p.ShapeBox(q(2), q(1), q100(5)), v(0, 0, q(3)), p.QuatIdentity());
+    var w = p.WorldNew();
+    w.Gravity = v(0, 0, 0);
+    w = p.WorldAddBody(w, wall);
+    let fast = p.BodyNew(2, "Dynamic", q(1), p.ShapeSphere(q100(20)), v(0, 0, 0), p.QuatIdentity());
+    fast.LinearVelocity = v(0, 0, q(200));
+    fast.CcdEnabled = true;
+    let rCcd = run(p.WorldAddBody(w, fast), 10);
+    let naive = fast;
+    naive.CcdEnabled = false;
+    let rNaive = run(p.WorldAddBody(w, naive), 10);
+    let a = rCcd.Bodies.Get(1 as int32);
+    let b = rNaive.Bodies.Get(1 as int32);
+    Io.Println("ccd: z_ccd_mm=" + i(mm(a.Position.z)) + " z_naive_mm=" + i(mm(b.Position.z)) + " substeps_max=" + i(p.CcdSubstepsDefault()));
+    Assert(a.Position.z < q(3) - q100(10));
+    Assert(b.Position.z > q(3) + q100(10));
+}
+
+// 8. Raycast sphere / box / capsule / mesh triangle (integer Q20 distances).
+@test
+fn raycast_hits_all_shape_types() {
+    var w = p.WorldNew();
+    w = p.WorldAddBody(w, p.BodyNew(1, "Static", 0, p.ShapeSphere(q(1)), v(0, 0, q(5)), p.QuatIdentity()));
+    w = p.WorldAddBody(w, p.BodyNew(2, "Static", 0, p.ShapeBox(q100(50), q100(50), q100(50)), v(q(3), 0, q(5)), p.QuatIdentity()));
+    w = p.WorldAddBody(w, p.BodyNew(3, "Static", 0, p.ShapeCapsule(v(0, -q100(50), 0), v(0, q100(50), 0), q(3) / 10), v(-q(3), 0, q(5)), p.QuatIdentity()));
+    var tri: List<p.Vec3Q> = List.New();
+    tri.Push(v(q(2), q(3), q(4))); tri.Push(v(q(5), q(3), q(4))); tri.Push(v(q(2), q(3), q(7)));
+    w = p.WorldAddBody(w, p.BodyNew(4, "Static", 0, p.ShapeMesh(tri), v(0, 0, 0), p.QuatIdentity()));
+    let hs = p.Raycast(w, v(0, 0, 0), v(0, 0, q(1)), q(20));
+    let hb = p.Raycast(w, v(q(3), 0, 0), v(0, 0, q(1)), q(20));
+    let hc = p.Raycast(w, v(-q(3), 0, 0), v(0, 0, q(1)), q(20));
+    let ht = p.Raycast(w, v(q(3), q(1), q(5)), v(0, q(1), 0), q(20));
+    Io.Println("ray: sphere=" + hs.ShapeKind + "@" + i(mm(hs.Distance)) + " box=" + hb.ShapeKind + "@" + i(mm(hb.Distance)) + " cap=" + hc.ShapeKind + "@" + i(mm(hc.Distance)) + " tri=" + ht.ShapeKind + "@" + i(mm(ht.Distance)));
+    Assert(hs.Hit && hs.BodyId == 1 && close(hs.Distance, q(4)) && close(hs.Normal.z, -q(1)));
+    Assert(hb.Hit && hb.BodyId == 2 && close(hb.Distance, q(4) + q100(50)) && close(hb.Normal.z, -q(1)));
+    Assert(hc.Hit && hc.BodyId == 3 && close_mm(hc.Distance, q(5) - q(3) / 10));
+    Assert(ht.Hit && ht.BodyId == 4 && close(ht.Distance, q(2)) && ht.Normal.y < -q(1) / 2);
+}
+
+// 9. GJK+EPA known overlap / separation (integer).
+@test
+fn gjk_known_overlap_and_separation() {
+    let a = p.BodyNew(1, "Static", 0, cube_hull(v(0, 0, 0), false), v(0, 0, 0), p.QuatIdentity());
+    let b = p.BodyNew(2, "Static", 0, cube_hull(v(q(1) * 4 / 5, 0, 0), false), v(0, 0, 0), p.QuatIdentity());
+    let far = p.BodyNew(3, "Static", 0, cube_hull(v(q(6), 0, 0), false), v(0, 0, 0), p.QuatIdentity());
+    let hit = p.Narrowphase(a, b);
+    let miss = p.Narrowphase(a, far);
+    var pen: int64 = 0; var nx: int64 = 0;
+    if hit.Len() > 0 { pen = hit.Get(0 as int32).Penetration; nx = hit.Get(0 as int32).Normal.x; }
+    Io.Println("gjk: overlapping=" + i(hit.Len()) + " separated=" + i(miss.Len()) + " pen_mm=" + i(mm(pen)) + " nxQ=" + i(nx));
+    Assert(hit.Len() > 0);
+    Assert(pen > 0);
+    Assert(nx > q(1) / 5);
+    Assert(miss.Len() == 0);
+}
+
+// 10. Explicit rejection of non-convex hull / bad ticks / bad mass.
+@test
+fn invalid_inputs_are_rejected() {
+    let bad = cube_hull(v(0, 0, 0), true);
+    Assert(!bad.Valid && bad.Error != "");
+    var w = p.WorldAddBody(floor_world(), p.BodyNew(1, "Dynamic", q(1), bad, v(0, q(2), 0), p.QuatIdentity()));
+    let rh = p.Step(w, 1);
+    Assert(rh.Error != "" && rh.Frame == 0);
+    let rt = p.Step(floor_world(), 0);
+    Assert(rt.Error != "");
+    w = p.WorldAddBody(floor_world(), p.BodyNew(2, "Dynamic", -q(1), p.ShapeSphere(q100(20)), v(0, q(2), 0), p.QuatIdentity()));
+    let rm = p.Step(w, 1);
+    Assert(rm.Error != "");
+    Io.Println("reject: hull=[" + bad.Error + "] ticks=[" + rt.Error + "] mass=[" + rm.Error + "]");
+}
+
+// 11. Double run: same initial state + same tick sequence -> same frame_hash.
+@test
+fn double_run_frame_hash_identical() {
+    var w = p.WorldAddBody(floor_world(), p.BodyNew(1, "Dynamic", q(1), p.ShapeBox(q100(50), q100(50), q100(50)), v(0, q100(50), 0), p.QuatIdentity()));
+    w = p.WorldAddBody(w, p.BodyNew(2, "Dynamic", q(1), p.ShapeSphere(q(3) / 10), v(0, q(1) + q100(40), 0), p.QuatIdentity()));
+    let ticks: List<int64> = List.New();
+    var k: int64 = 0;
+    while k < 40 { ticks.Push(1); k += 1; }
+    let a = p.ReplayTicks(w, ticks);
+    let b = p.ReplayTicks(w, ticks);
+    let ha = p.FrameHash(a);
+    let hb = p.FrameHash(b);
+    let ba = a.Bodies.Get(2 as int32);
+    let bb = b.Bodies.Get(2 as int32);
+    Io.Println("frame_hash: a=" + i(ha) + " b=" + i(hb) + " y_mm_a=" + i(mm(ba.Position.y)) + " y_mm_b=" + i(mm(bb.Position.y)));
+    Assert(ha == hb);
+    Assert(ba.Position.x == bb.Position.x && ba.Position.y == bb.Position.y && ba.Position.z == bb.Position.z);
+    Assert(ba.Orientation.w == bb.Orientation.w);
+}
+
+// 12. Rollback + replay from snapshot is bitwise identical (state sync).
+@test
+fn rollback_and_replay_from_snapshot() {
+    var w = p.WorldAddBody(floor_world(), p.BodyNew(1, "Dynamic", q(1), p.ShapeSphere(q100(25)), v(0, q(3), 0), p.QuatIdentity()));
+    let early = run(w, 12);
+    let snap = p.SnapshotWorld(early);
+    let full = run(w, 24);
+    let restored = p.Rollback(full, snap);
+    Io.Println("rollback: snap=" + i(p.FrameHash(early)) + " restored=" + i(p.FrameHash(restored)) + " snap_frame=" + i(early.Frame) + " restored_frame=" + i(restored.Frame));
+    Assert(p.FrameHash(early) == p.FrameHash(restored));
+    Assert(restored.Frame == early.Frame);
+    let replayed = run(restored, 12);
+    Io.Println("replay: full=" + i(p.FrameHash(full)) + " replayed=" + i(p.FrameHash(replayed)) + " full_frame=" + i(full.Frame) + " replay_frame=" + i(replayed.Frame));
+    Assert(p.FrameHash(full) == p.FrameHash(replayed));
+}
+
+// 13. Snapshot interpolation stays inside the two endpoints.
+@test
+fn snapshot_interpolation_is_bounded() {
+    var w = p.WorldAddBody(p.WorldNew(), p.BodyNew(1, "Dynamic", q(1), p.ShapeSphere(q100(20)), v(0, 0, 0), p.QuatIdentity()));
+    let a = p.SnapshotWorld(w);
+    let b = p.SnapshotWorld(run(w, 10));
+    let mid = p.Interpolate(a, b, q(1) / 2);
+    let ay = a.Bodies.Get(0 as int32).Position.y;
+    let by = b.Bodies.Get(0 as int32).Position.y;
+    let my = mid.Bodies.Get(0 as int32).Position.y;
+    Io.Println("interp: y_a_mm=" + i(mm(ay)) + " y_mid_mm=" + i(mm(my)) + " y_b_mm=" + i(mm(by)));
+    Assert(my <= ay && my >= by);
+    Assert(iabs(my - (ay + by) / 2) < 5000);
+}
+
+// 14. Editor headless preview: step + image draw without starting a game.
+@test
+fn editor_headless_preview_draws_and_hashes() {
+    var w = p.WorldAddBody(floor_world(), p.BodyNew(1, "Dynamic", q(1), p.ShapeSphere(q100(25)), v(0, q(2), 0), p.QuatIdentity()));
+    w = run(w, 20);
+    let img = image.image_new(96, 64);
+    image.clear(img, 0, 0, 0);
+    p.PreviewDraw(w, img, 32, 48, 32);
+    let h = p.PreviewHash(img);
+    Io.Println("preview: image_hash=" + i(h) + " world_hash=" + i(p.FrameHash(w)) + " bodies=" + i(w.Bodies.Len()));
+    Assert(h != 0);
+    Assert(w.Frame == 20);
+}
+// 15. Canonical frame_hash vector: print one hash per 10 ticks so interpreter
+// and native AOT output can be diffed byte for byte (dual-end acceptance).
+@test
+fn frame_hash_vector_dual_end() {
+    let floor = p.BodyNew(0, "Static", 0, p.ShapeBox(q(10), q100(50), q(10)), v(0, -q100(50), 0), p.QuatIdentity());
+    floor.Friction = q(1) * 9 / 10;
+    var w = p.WorldAddBody(p.WorldNew(), floor);
+    w = p.WorldAddBody(w, p.BodyNew(1, "Dynamic", q(1), p.ShapeSphere(q100(25)), v(0, q(3), 0), p.QuatIdentity()));
+    w = p.WorldAddBody(w, p.BodyNew(2, "Dynamic", q(1), p.ShapeBox(q100(50), q100(50), q100(50)), v(q100(80), q(1) + q100(50), 0), p.QuatIdentity()));
+    var line = "frame_hash_vector:";
+    var k: int64 = 0;
+    while k < 40 {
+        w = p.Step(w, 1);
+        if (k + 1) % 10 == 0 { line = line + " " + i(p.FrameHash(w)); }
+        k += 1;
+    }
+    Io.Println(line);
+    Assert(w.Frame == 40);
+}
+
+// 16. Render pacing: variable dt_seconds only feeds the accumulator, never Step.
+@test
+fn render_accumulator_emits_fixed_ticks_and_alpha() {
+    var clock = p.RenderClockNew();
+    let frameDt = p.Q20() / 120; // 120 Hz render, 60 Hz physics
+    let first = p.PlanRenderTicks(clock, frameDt);
+    clock = first.Clock;
+    let second = p.PlanRenderTicks(clock, frameDt);
+    Io.Println("render_pacing: first_ticks=" + i(first.Ticks) + " alpha=" + i(first.AlphaQ) + " second_ticks=" + i(second.Ticks) + " alpha=" + i(second.AlphaQ) + " tickQ=" + i(p.TickQ()));
+    Assert(first.Ticks == 0 && second.Ticks == 1);
+    Assert(iabs(first.AlphaQ - p.Q20() / 2) < 100);
+    Assert(second.AlphaQ < 100);
+    var w = p.WorldAddBody(p.WorldNew(), p.BodyNew(1, "Dynamic", q(1), p.ShapeSphere(q100(25)), v(0, q(2), 0), p.QuatIdentity()));
+    let stepped = p.AdvancePlanned(w, second);
+    let direct = p.Step(w, 1);
+    Assert(p.FrameHash(stepped) == p.FrameHash(direct));
+}
+
+// 17. Replaceable transport + local two-instance check.
+@test
+fn dual_instance_check_matches_hash_and_preview() {
+    var w = p.WorldAddBody(p.WorldNew(), p.BodyNew(1, "Dynamic", q(1), p.ShapeSphere(q100(25)), v(0, q(2), 0), p.QuatIdentity()));
+    let ticks: List<int64> = List.New();
+    var k: int64 = 0;
+    while k < 20 { ticks.Push(1); k += 1; }
+    let ia = image.image_new(96, 64);
+    let ib = image.image_new(96, 64);
+    let d = p.DualInstanceCheck(w, ticks, ia, ib);
+    Io.Println("dual_instance: match=" + ToString(d.Match) + " hashA=" + i(d.HashA) + " hashB=" + i(d.HashB) + " previewA=" + i(d.PreviewA) + " previewB=" + i(d.PreviewB) + " ticks=" + i(d.Ticks));
+    Assert(d.Match && d.HashA == d.HashB && d.PreviewA == d.PreviewB);
+    let tr = new p.LoopbackTransport { HashValue: 0, Tick: 0 };
+    tr.push(20, d.HashA);
+    Io.Println("transport: kind=" + tr.kind() + " tick=" + i(tr.Tick) + " hash=" + i(tr.frame_hash()));
+    Assert(tr.kind() == "loopback" && tr.frame_hash() == d.HashA && tr.Tick == 20);
+}

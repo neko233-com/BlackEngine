@@ -1,0 +1,732 @@
+// BlackEngine — deterministic 2D "virtual streamer girl" probe (pure Wang).
+//
+// Public API is PascalCase. This is a *programmatic fixture*: no official
+// Spine art or runtime SDK is vendored (both are copyrighted and absent local).
+// Real Spine resource import / SDK certification is [blocked]; see
+// docs/spine-streamer-validation.md.
+//
+// The skeleton, track and fixed-point keyframe model reuse the pure-Wang
+// spine43 subset (read-only import). Events and toon rasterization are added
+// here because spine43 rejects animation "events" and only does textured quad
+// rasterization (mesh/IK remain [planned] there).
+//
+// Hard rules: no wall clock, no random source, no top-level mutable state;
+// simulation is (motion, tick) -> pose, renderer is pure (pose, image).
+
+import "spine43.wang" as spine;
+import "../core/image.wang" as image;
+import "../core/bmath.wang" as bmath;
+
+@version("1")
+
+let MotionIdle: int64 = 0;
+let MotionTalk: int64 = 1;
+let MotionWave: int64 = 2;
+
+let ExpressionNeutral: int64 = 0;
+let ExpressionBlink: int64 = 1;
+let ExpressionSmile: int64 = 2;
+let ExpressionTalk: int64 = 3;
+let ExpressionSurprise: int64 = 4;
+
+let EventBlink: int64 = 1;
+let EventTalk: int64 = 2;
+let EventWave: int64 = 3;
+
+// AOT cannot read another module's `let` globals through an import alias, so
+// expose every public id through one callable accessor (order is frozen here).
+pub fn StreamerConstants() -> [int64] {
+    return [MotionIdle, MotionTalk, MotionWave,
+        ExpressionNeutral, ExpressionBlink, ExpressionSmile, ExpressionTalk, ExpressionSurprise,
+        EventBlink, EventTalk, EventWave];
+}
+
+let StreamerPI: float64 = 3.141592653589793;
+let StreamerScale: float64 = 2.0;
+let StreamerBgR: int64 = 18;
+let StreamerBgG: int64 = 16;
+let StreamerBgB: int64 = 28;
+let StreamerInkR: int64 = 26;
+let StreamerInkG: int64 = 22;
+let StreamerInkB: int64 = 38;
+
+// Hand-built Spine 4.3 JSON. Bone/slot names are explicit; every keyframe time
+// is an integer multiple of 0.05 s so (ms/1000) sampling is stable on both
+// interpreter and native AOT backends.
+pub fn RigFixtureText() -> string {
+    return r##"{
+  "skeleton": {"hash": "spine-streamer-probe", "spine": "4.3.35", "width": 128, "height": 128, "images": "./images"},
+  "bones": [
+    {"name": "root",  "x": 0,  "y": 0},
+    {"name": "body",  "parent": "root", "x": 0,  "y": 0},
+    {"name": "head",  "parent": "body", "x": 0,  "y": 14},
+    {"name": "hairL", "parent": "head", "x": -9, "y": 2},
+    {"name": "hairR", "parent": "head", "x": 9,  "y": 2},
+    {"name": "eyeL",  "parent": "head", "x": -5, "y": 3},
+    {"name": "eyeR",  "parent": "head", "x": 5,  "y": 3},
+    {"name": "mouth", "parent": "head", "x": 0,  "y": -4},
+    {"name": "armL",  "parent": "body", "x": -11, "y": 5},
+    {"name": "armR",  "parent": "body", "x": 11,  "y": 5}
+  ],
+  "slots": [
+    {"name": "body",  "bone": "body",  "attachment": "torso",        "color": "ffffffff", "blend": "normal"},
+    {"name": "hairL", "bone": "hairL", "attachment": "hair_strand",  "color": "ffffffff", "blend": "normal"},
+    {"name": "hairR", "bone": "hairR", "attachment": "hair_strand",  "color": "ffffffff", "blend": "normal"},
+    {"name": "face",  "bone": "head",  "attachment": "face",         "color": "ffffffff", "blend": "normal"},
+    {"name": "eyeL",  "bone": "eyeL",  "attachment": "eye",          "color": "ffffffff", "blend": "normal"},
+    {"name": "eyeR",  "bone": "eyeR",  "attachment": "eye",          "color": "ffffffff", "blend": "normal"},
+    {"name": "mouth", "bone": "mouth", "attachment": "mouth_neutral","color": "ffffffff", "blend": "normal"},
+    {"name": "armL",  "bone": "armL",  "attachment": "arm",          "color": "ffffffff", "blend": "normal"},
+    {"name": "armR",  "bone": "armR",  "attachment": "arm",          "color": "ffffffff", "blend": "normal"}
+  ],
+  "skins": [
+    {"name": "default", "attachments": {
+      "body":  {"torso": {"type": "region", "path": "torso.png", "x": 0, "y": -5, "width": 18, "height": 22, "rotation": 0, "color": "4aa3e8ff"}},
+      "hairL": {"hair_strand": {"type": "region", "path": "hair.png", "x": 0, "y": -2, "width": 8, "height": 18, "rotation": -8, "color": "8a4a34ff"}},
+      "hairR": {"hair_strand": {"type": "region", "path": "hair.png", "x": 0, "y": -2, "width": 8, "height": 18, "rotation": 8, "color": "8a4a34ff"}},
+      "face":  {"face": {"type": "region", "path": "face.png", "x": 0, "y": 1, "width": 20, "height": 20, "rotation": 0, "color": "f7cba9ff"}},
+      "eyeL":  {"eye": {"type": "region", "path": "eye.png", "x": 0, "y": 0, "width": 4.5, "height": 5, "rotation": 0, "color": "2d2a44ff"}},
+      "eyeR":  {"eye": {"type": "region", "path": "eye.png", "x": 0, "y": 0, "width": 4.5, "height": 5, "rotation": 0, "color": "2d2a44ff"}},
+      "mouth": {"mouth_neutral": {"type": "region", "path": "mouth.png", "x": 0, "y": 0, "width": 5, "height": 2.5, "rotation": 0, "color": "c25268ff"}},
+      "armL":  {"arm": {"type": "region", "path": "arm.png", "x": 0, "y": -7, "width": 6, "height": 14, "rotation": 8, "color": "f7cba9ff"}},
+      "armR":  {"arm": {"type": "region", "path": "arm.png", "x": 0, "y": -7, "width": 6, "height": 14, "rotation": -8, "color": "f7cba9ff"}}
+    }}
+  ],
+  "animations": {
+    "idle": {"bones": {
+      "root": {"translate": [{"time": 0, "x": 0, "y": 0}, {"time": 1, "x": 0, "y": 0.6}, {"time": 2, "x": 0, "y": 0}]},
+      "head": {"rotate": [{"time": 0, "angle": -2}, {"time": 1, "angle": 2}, {"time": 2, "angle": -2}]},
+      "armL": {"rotate": [{"time": 0, "angle": 6}, {"time": 1, "angle": -6}, {"time": 2, "angle": 6}]},
+      "armR": {"rotate": [{"time": 0, "angle": -6}, {"time": 1, "angle": 6}, {"time": 2, "angle": -6}]}
+    }},
+    "talk": {"bones": {
+      "head":  {"rotate": [{"time": 0, "angle": 0}, {"time": 0.5, "angle": 3}, {"time": 1, "angle": 0}]},
+      "mouth": {"scale": [{"time": 0, "x": 1, "y": 1}, {"time": 0.25, "x": 1, "y": 1.8}, {"time": 0.5, "x": 1, "y": 0.8}, {"time": 0.75, "x": 1, "y": 1.8}, {"time": 1, "x": 1, "y": 1}]},
+      "armR":  {"rotate": [{"time": 0, "angle": -10}, {"time": 0.5, "angle": -25}, {"time": 1, "angle": -10}]}
+    }},
+    "wave": {"bones": {
+      "root": {"translate": [{"time": 0, "x": 0, "y": 0}, {"time": 0.6, "x": 1, "y": 0.4}, {"time": 1.2, "x": 0, "y": 0}]},
+      "head": {"rotate": [{"time": 0, "angle": 0}, {"time": 0.4, "angle": -6}, {"time": 0.8, "angle": 4}, {"time": 1.2, "angle": 0}]},
+      "armR": {"rotate": [{"time": 0, "angle": 0}, {"time": 0.4, "angle": 150}, {"time": 0.8, "angle": 110}, {"time": 1.2, "angle": 150}]}
+    }}
+  }
+}"##;
+}
+
+// ---------------------------------------------------------------------------
+// Public data model
+// ---------------------------------------------------------------------------
+
+pub class StreamerRig {
+    skel: spine.Skeleton;
+    error: string;
+    bone_root: int64;
+    bone_body: int64;
+    bone_head: int64;
+    bone_hair_l: int64;
+    bone_hair_r: int64;
+    bone_eye_l: int64;
+    bone_eye_r: int64;
+    bone_mouth: int64;
+    bone_arm_l: int64;
+    bone_arm_r: int64;
+}
+
+pub class StreamerEvent {
+    id: int64;
+    tick: int64;
+}
+
+pub class StreamerPose {
+    spine_pose: spine.Pose;
+    motion: int64;
+    expression: int64;
+    tick: int64;
+    events: List<StreamerEvent>;
+}
+
+pub class StreamerAnimator {
+    ready: bool;
+}
+
+pub class StreamerRenderStats {
+    quads: int64;
+    fill_px: int64;
+    outline_px: int64;
+    highlight_px: int64;
+    nonbg: int64;
+    hash: int64;
+}
+
+// ---------------------------------------------------------------------------
+// Rig
+// ---------------------------------------------------------------------------
+
+fn empty_rig(err: string) -> StreamerRig {
+    let empty = spine.skeleton_load(r#"{}"#);
+    return new StreamerRig {
+        skel: empty.skel, error: err,
+        bone_root: -1, bone_body: -1, bone_head: -1,
+        bone_hair_l: -1, bone_hair_r: -1, bone_eye_l: -1, bone_eye_r: -1,
+        bone_mouth: -1, bone_arm_l: -1, bone_arm_r: -1,
+    };
+}
+
+pub fn RigNew() -> StreamerRig {
+    let r = spine.skeleton_load(RigFixtureText());
+    if !r.ok {
+        return empty_rig(r.error);
+    }
+    let skel = r.skel;
+    let rig = new StreamerRig {
+        skel: skel, error: "",
+        bone_root: spine.bone_index(skel, "root"),
+        bone_body: spine.bone_index(skel, "body"),
+        bone_head: spine.bone_index(skel, "head"),
+        bone_hair_l: spine.bone_index(skel, "hairL"),
+        bone_hair_r: spine.bone_index(skel, "hairR"),
+        bone_eye_l: spine.bone_index(skel, "eyeL"),
+        bone_eye_r: spine.bone_index(skel, "eyeR"),
+        bone_mouth: spine.bone_index(skel, "mouth"),
+        bone_arm_l: spine.bone_index(skel, "armL"),
+        bone_arm_r: spine.bone_index(skel, "armR"),
+    };
+    if rig.bone_root < 0 || rig.bone_body < 0 || rig.bone_head < 0
+        || rig.bone_hair_l < 0 || rig.bone_hair_r < 0
+        || rig.bone_eye_l < 0 || rig.bone_eye_r < 0
+        || rig.bone_mouth < 0 || rig.bone_arm_l < 0 || rig.bone_arm_r < 0 {
+        rig.error = "streamer: fixture bone missing";
+    }
+    return rig;
+}
+
+pub fn RigBoneIndex(rig: StreamerRig, name: string) -> int64 {
+    return spine.bone_index(rig.skel, name);
+}
+
+pub fn RigSummary(rig: StreamerRig) -> string {
+    return "streamer: " + spine.skeleton_summary(rig.skel)
+        + " bones=10 slots=9 motions=3 expressions=5";
+}
+
+// ---------------------------------------------------------------------------
+// Animator: pure (motion, tick) -> pose + event queue
+// ---------------------------------------------------------------------------
+
+pub fn MotionName(motion: int64) -> string {
+    if motion == MotionWave { return "wave"; }
+    if motion == MotionTalk { return "talk"; }
+    return "idle";
+}
+
+pub fn ExpressionName(expr: int64) -> string {
+    if expr == ExpressionBlink { return "blink"; }
+    if expr == ExpressionSmile { return "smile"; }
+    if expr == ExpressionTalk { return "talk"; }
+    if expr == ExpressionSurprise { return "surprise"; }
+    return "neutral";
+}
+
+pub fn EventName(id: int64) -> string {
+    if id == EventBlink { return "blink"; }
+    if id == EventTalk { return "talk"; }
+    if id == EventWave { return "wave"; }
+    return "unknown";
+}
+
+fn in_window(t: int64, period: int64, width: int64) -> bool {
+    return t % period < width;
+}
+
+fn expression_of(motion: int64, tick: int64) -> int64 {
+    if in_window(tick, 2400, 120) { return ExpressionBlink; }
+    if motion == MotionTalk { return ExpressionTalk; }
+    if motion == MotionWave {
+        if tick < 300 { return ExpressionSurprise; }
+        return ExpressionSmile;
+    }
+    return ExpressionNeutral;
+}
+
+fn events_of(motion: int64, tick: int64) -> List<StreamerEvent> {
+    let out: List<StreamerEvent> = List.New();
+    if in_window(tick, 2400, 40) {
+        out.Push(new StreamerEvent { id: EventBlink, tick: tick });
+    }
+    if motion == MotionTalk && in_window(tick, 200, 40) {
+        out.Push(new StreamerEvent { id: EventTalk, tick: tick });
+    }
+    if motion == MotionWave && in_window(tick, 400, 40) {
+        out.Push(new StreamerEvent { id: EventWave, tick: tick });
+    }
+    return out;
+}
+
+pub fn AnimatorNew(rig: StreamerRig) -> StreamerAnimator {
+    return new StreamerAnimator { ready: rig.skel.bones.Len() > 0 };
+}
+
+// Tick-domain sampling over spine43's parsed keyframes. spine43's state_sample
+// uses Math.Floor (unsupported by current AOT) and float time modulo, so this
+// module samples the SAME Animation/Channel/Key data with integer ticks.
+fn key_ticks(t: float64) -> int64 {
+    return (t * 1000.0 + 0.5) as int64;
+}
+
+fn sample_channel_ticks(ch: spine.Channel, tick: int64) -> [float64] {
+    let n = ch.keys.Len();
+    if n == 0 { return [0.0, 0.0]; }
+    let first = ch.keys.Get(0 as int32);
+    let t0 = key_ticks(first.time);
+    if tick <= t0 { return [first.a, first.b]; }
+    let last = ch.keys.Get((n - 1) as int32);
+    let tl = key_ticks(last.time);
+    if tick >= tl { return [last.a, last.b]; }
+    var i: int64 = 0;
+    while i < n - 1 {
+        let k0 = ch.keys.Get(i as int32);
+        let k1 = ch.keys.Get((i + 1) as int32);
+        let ta = key_ticks(k0.time);
+        let tb = key_ticks(k1.time);
+        if tick >= ta && tick <= tb {
+            let u = (tick - ta) as float64 / (tb - ta) as float64;
+            return [k0.a + (k1.a - k0.a) * u, k0.b + (k1.b - k0.b) * u];
+        }
+        i += 1;
+    }
+    return [last.a, last.b];
+}
+
+fn animation_period_ticks(anim: spine.Animation) -> int64 {
+    var period: int64 = 1;
+    var bi: int64 = 0;
+    while bi < anim.bones.Len() {
+        let ab = anim.bones.Get(bi as int32);
+        var ci: int64 = 0;
+        while ci < ab.channels.Len() {
+            let ch = ab.channels.Get(ci as int32);
+            var ki: int64 = 0;
+            while ki < ch.keys.Len() {
+                let t = key_ticks(ch.keys.Get(ki as int32).time);
+                if t > period { period = t; }
+                ki += 1;
+            }
+            ci += 1;
+        }
+        bi += 1;
+    }
+    return period;
+}
+
+fn pose_from_ticks(skel: spine.Skeleton, anim_idx: int64, tick: int64) -> spine.Pose {
+    let out = spine.pose_new(skel);
+    var i: int64 = 0;
+    while i < skel.bones.Len() {
+        let bone = skel.bones.Get(i as int32);
+        let l = out.local.Get(i as int32);
+        l.x = bone.x; l.y = bone.y; l.rotation = bone.rotation;
+        l.scale_x = bone.scale_x; l.scale_y = bone.scale_y;
+        l.shear_x = bone.shear_x; l.shear_y = bone.shear_y;
+        i += 1;
+    }
+    let anim = skel.animations.Get(anim_idx as int32);
+    let period = animation_period_ticks(anim);
+    var t = tick;
+    if t < 0 { t = 0; }
+    if t > period { t = t % period; }
+    i = 0;
+    while i < anim.bones.Len() {
+        let ab = anim.bones.Get(i as int32);
+        let l = out.local.Get(ab.bone as int32);
+        var ci: int64 = 0;
+        while ci < ab.channels.Len() {
+            let ch = ab.channels.Get(ci as int32);
+            let v = sample_channel_ticks(ch, t);
+            if ch.name == "translate" {
+                l.x = v[0]; l.y = v[1];
+            } else if ch.name == "rotate" {
+                l.rotation = v[0];
+            } else if ch.name == "scale" {
+                l.scale_x = v[0]; l.scale_y = v[1];
+            } else if ch.name == "shear" {
+                l.shear_x = v[0]; l.shear_y = v[1];
+            }
+            ci += 1;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn AnimatorSample(anim: StreamerAnimator, rig: StreamerRig, motion: int64, tick: int64) -> StreamerPose {
+    Assert(anim.ready);
+    let idx = spine.animation_index(rig.skel, MotionName(motion));
+    Assert(idx >= 0);
+    return new StreamerPose {
+        spine_pose: pose_from_ticks(rig.skel, idx, tick),
+        motion: motion,
+        expression: expression_of(motion, tick),
+        tick: tick,
+        events: events_of(motion, tick),
+    };
+}
+
+pub fn AnimatorEvents(pose: StreamerPose) -> List<StreamerEvent> {
+    return pose.events;
+}
+
+pub fn PoseEventIds(pose: StreamerPose) -> string {
+    var out = "";
+    var i: int64 = 0;
+    while i < pose.events.Len() {
+        if i > 0 { out = out + ","; }
+        out = out + EventName(pose.events.Get(i as int32).id);
+        i += 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Toon software rasterizer
+// ---------------------------------------------------------------------------
+
+// AOT has no Math.Cos/Math.Sin builtin. Taylor series on a reduced angle
+// keeps both backends bit-identical using only +, -, *, /.
+fn reduce_angle(deg: float64) -> float64 {
+    var d = deg;
+    while d > 180.0 { d -= 360.0; }
+    while d < -180.0 { d += 360.0; }
+    return d * StreamerPI / 180.0;
+}
+
+fn fcos(x: float64) -> float64 {
+    var term = 1.0;
+    var sum = 1.0;
+    let x2 = x * x;
+    var n: int64 = 1;
+    while n <= 16 {
+        term = -term * x2 / ((2 * n - 1) as float64 * (2 * n) as float64);
+        sum = sum + term;
+        n += 1;
+    }
+    return sum;
+}
+
+fn fsin(x: float64) -> float64 {
+    var term = x;
+    var sum = x;
+    let x2 = x * x;
+    var n: int64 = 1;
+    while n <= 16 {
+        term = -term * x2 / ((2 * n) as float64 * (2 * n + 1) as float64);
+        sum = sum + term;
+        n += 1;
+    }
+    return sum;
+}
+
+class StreamerAffine {
+    a: float64;
+    b: float64;
+    c: float64;
+    d: float64;
+    tx: float64;
+    ty: float64;
+}
+
+fn affine_local(l: spine.LocalPose) -> StreamerAffine {
+    let co = fcos(reduce_angle(l.rotation));
+    let si = fsin(reduce_angle(l.rotation));
+    return new StreamerAffine {
+        a: co * l.scale_x, b: si * l.scale_x,
+        c: -si * l.scale_y, d: co * l.scale_y,
+        tx: l.x, ty: l.y,
+    };
+}
+
+// parent composed with child: world = parent o child
+fn affine_mul(p: StreamerAffine, q: StreamerAffine) -> StreamerAffine {
+    return new StreamerAffine {
+        a: p.a * q.a + p.c * q.b,
+        b: p.b * q.a + p.d * q.b,
+        c: p.a * q.c + p.c * q.d,
+        d: p.b * q.c + p.d * q.d,
+        tx: p.a * q.tx + p.c * q.ty + p.tx,
+        ty: p.b * q.tx + p.d * q.ty + p.ty,
+    };
+}
+
+fn affine_point(m: StreamerAffine, x: float64, y: float64) -> [float64] {
+    return [m.a * x + m.c * y + m.tx, m.b * x + m.d * y + m.ty];
+}
+
+fn rgb_of(color: int64) -> [int64] {
+    var c = color;
+    if c < 0 { c = -1; }
+    let r = c / 16777216 % 256;
+    let g = c / 65536 % 256;
+    let b = c / 256 % 256;
+    return [r, g, b];
+}
+
+fn toon_level(rig: StreamerRig, pose: StreamerPose, slot: spine.SlotDef) -> int64 {
+    let bone = rig.skel.bones.Get(slot.bone as int32);
+    let local = pose.spine_pose.local.Get(slot.bone as int32);
+    let rot = bone.rotation + local.rotation;
+    var k = (rot / 45.0) as int64 % 3;
+    if k < 0 { k += 3; }
+    return k;
+}
+
+fn shade(r: int64, g: int64, b: int64, level: int64) -> [int64] {
+    var mul: int64 = 100;
+    if level == 0 { mul = 74; }
+    else if level == 2 { mul = 116; }
+    return [r * mul / 100, g * mul / 100, b * mul / 100];
+}
+
+// Convex quad scanline fill. No per-pixel UV, no allocation inside scanline:
+// the interpreter stays usable at 128x128 and native AOT is milliseconds.
+fn fill_quad(img: image.Image, pts: List<bmath.Vec2>, r: int64, g: int64, b: int64) -> int64 {
+    let n = pts.Len();
+    if n < 3 { return 0; }
+    var y0f = pts.Get(0 as int32).y;
+    var y1f = pts.Get(0 as int32).y;
+    var i: int64 = 1;
+    while i < n {
+        let y = pts.Get(i as int32).y;
+        if y < y0f { y0f = y; }
+        if y > y1f { y1f = y; }
+        i += 1;
+    }
+    var y0 = y0f as int64;
+    var y1 = y1f as int64;
+    if y0 < 0 { y0 = 0; }
+    if y1 >= img.h { y1 = img.h - 1; }
+    var drawn: int64 = 0;
+    var py = y0;
+    while py <= y1 {
+        let sy = py as float64 + 0.5;
+        var xmin = 1e30;
+        var xmax = -1e30;
+        var count: int64 = 0;
+        i = 0;
+        while i < n {
+            let a = pts.Get(i as int32);
+            let c = pts.Get(((i + 1) % n) as int32);
+            if (a.y <= sy && sy < c.y) || (c.y <= sy && sy < a.y) {
+                let x = a.x + (c.x - a.x) * (sy - a.y) / (c.y - a.y);
+                if x < xmin { xmin = x; }
+                if x > xmax { xmax = x; }
+                count += 1;
+            }
+            i += 1;
+        }
+        if count >= 2 {
+            var px = xmin as int64;
+            let xe = xmax as int64;
+            while px <= xe {
+                image.plot(img, px, py, r, g, b);
+                drawn += 1;
+                px += 1;
+            }
+        }
+        py += 1;
+    }
+    return drawn;
+}
+
+fn quad_corners(att: spine.Attachment, m: StreamerAffine, cx: float64, cy: float64,
+                scale: float64, w: float64, h: float64) -> List<bmath.Vec2> {
+    let out: List<bmath.Vec2> = List.New();
+    let hw = w / 2.0;
+    let hh = h / 2.0;
+    let ar = reduce_angle(att.rotation);
+    let ca = fcos(ar);
+    let sa = fsin(ar);
+    var i: int64 = 0;
+    while i < 4 {
+        var lx = 0.0;
+        var ly = 0.0;
+        if i == 0 { lx = -hw; ly = -hh; }
+        else if i == 1 { lx = hw; ly = -hh; }
+        else if i == 2 { lx = hw; ly = hh; }
+        else { lx = -hw; ly = hh; }
+        let px = lx * ca - ly * sa + att.x;
+        let py = lx * sa + ly * ca + att.y;
+        let wp = affine_point(m, px, py);
+        out.Push(bmath.v2(cx + wp[0] * scale, cy - wp[1] * scale));
+        i += 1;
+    }
+    return out;
+}
+
+fn expand_quad(pts: List<bmath.Vec2>, amount: float64) -> List<bmath.Vec2> {
+    var mx = 0.0;
+    var my = 0.0;
+    var i: int64 = 0;
+    while i < pts.Len() {
+        mx += pts.Get(i as int32).x;
+        my += pts.Get(i as int32).y;
+        i += 1;
+    }
+    mx = mx / (pts.Len() as float64);
+    my = my / (pts.Len() as float64);
+    let out: List<bmath.Vec2> = List.New();
+    i = 0;
+    while i < pts.Len() {
+        let p = pts.Get(i as int32);
+        out.Push(bmath.v2(mx + (p.x - mx) * amount, my + (p.y - my) * amount));
+        i += 1;
+    }
+    return out;
+}
+
+fn effective_size(slot_name: string, expr: int64, tick: int64, w: float64, h: float64) -> [float64] {
+    var ew = w;
+    var eh = h;
+    if slot_name == "eyeL" || slot_name == "eyeR" {
+        if expr == ExpressionBlink { eh = h * 0.12; }
+        else if expr == ExpressionSurprise { eh = h * 1.35; ew = w * 1.15; }
+        else if expr == ExpressionSmile { eh = h * 0.85; }
+    } else if slot_name == "mouth" {
+        if expr == ExpressionTalk {
+            if (tick / 120) % 2 == 0 { eh = h * 2.2; } else { eh = h * 0.7; }
+        } else if expr == ExpressionSmile {
+            eh = h * 0.6; ew = w * 1.25;
+        } else if expr == ExpressionSurprise {
+            eh = h * 1.8; ew = w * 0.9;
+        }
+    } else if slot_name == "face" && expr == ExpressionSmile {
+        ew = w * 1.05;
+    }
+    return [ew, eh];
+}
+
+fn inside_quad(pts: List<bmath.Vec2>, x: float64, y: float64) -> bool {
+    let a = pts.Get(0 as int32);
+    let b = pts.Get(1 as int32);
+    let c = pts.Get(2 as int32);
+    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    var pos = 0;
+    var neg = 0;
+    var i: int64 = 0;
+    while i < pts.Len() {
+        let p = pts.Get(i as int32);
+        let q = pts.Get(((i + 1) % pts.Len()) as int32);
+        let e = (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x);
+        if e > 0.0 { pos += 1; }
+        if e < 0.0 { neg += 1; }
+        i += 1;
+    }
+    if area >= 0.0 { return neg == 0; }
+    return pos == 0;
+}
+
+// Axis-aligned shine, clipped to the quad. Counts only pixels actually blended.
+fn fill_highlight(img: image.Image, pts: List<bmath.Vec2>) -> int64 {
+    var x0f = pts.Get(0 as int32).x;
+    var x1f = pts.Get(0 as int32).x;
+    var y0f = pts.Get(0 as int32).y;
+    var y1f = pts.Get(0 as int32).y;
+    var i: int64 = 1;
+    while i < pts.Len() {
+        let p = pts.Get(i as int32);
+        if p.x < x0f { x0f = p.x; }
+        if p.x > x1f { x1f = p.x; }
+        if p.y < y0f { y0f = p.y; }
+        if p.y > y1f { y1f = p.y; }
+        i += 1;
+    }
+    let bw = x1f - x0f;
+    let bh = y1f - y0f;
+    let hx = x0f + bw * 0.12;
+    let hy = y0f + bh * 0.10;
+    let hw = bw * 0.34;
+    let hh = bh * 0.22;
+    var x0 = hx as int64;
+    var y0 = hy as int64;
+    var x1 = (hx + hw) as int64;
+    var y1 = (hy + hh) as int64;
+    if x0 < 0 { x0 = 0; }
+    if y0 < 0 { y0 = 0; }
+    if x1 >= img.w { x1 = img.w - 1; }
+    if y1 >= img.h { y1 = img.h - 1; }
+    var drawn: int64 = 0;
+    var py = y0;
+    while py <= y1 {
+        var px = x0;
+        while px <= x1 {
+            if inside_quad(pts, px as float64 + 0.5, py as float64 + 0.5) {
+                image.blend(img, px, py, 255, 246, 224, 150);
+                drawn += 1;
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+    return drawn;
+}
+
+pub fn RendererDraw(pose: StreamerPose, rig: StreamerRig, img: image.Image) -> StreamerRenderStats {
+    image.clear(img, StreamerBgR, StreamerBgG, StreamerBgB);
+    let st = new StreamerRenderStats { quads: 0, fill_px: 0, outline_px: 0, highlight_px: 0, nonbg: 0, hash: 0 };
+    let cx = img.w as float64 / 2.0;
+    let cy = img.h as float64 / 2.0;
+    let worlds: List<StreamerAffine> = List.New();
+    var bi: int64 = 0;
+    while bi < rig.skel.bones.Len() {
+        let lm = affine_local(pose.spine_pose.local.Get(bi as int32));
+        let parent = rig.skel.bones.Get(bi as int32).parent;
+        if parent < 0 {
+            worlds.Push(lm);
+        } else {
+            worlds.Push(affine_mul(worlds.Get(parent as int32), lm));
+        }
+        bi += 1;
+    }
+    var d: int64 = 0;
+    while d < rig.skel.draw_order.Len() {
+        let si = rig.skel.draw_order.Get(d as int32);
+        let slot = rig.skel.slots.Get(si as int32);
+        if slot.attachment_name.Len() > 0 {
+            let att = spine.attachment_at(rig.skel, si, slot.attachment_name);
+            if att.found && att.width > 0.0 && att.height > 0.0 {
+                let m = worlds.Get(slot.bone as int32);
+                let size = effective_size(slot.name, pose.expression, pose.tick, att.width, att.height);
+                let pts = quad_corners(att, m, cx, cy, StreamerScale, size[0], size[1]);
+                let rgb = rgb_of(att.color);
+                let level = toon_level(rig, pose, slot);
+                let shaded = shade(rgb[0], rgb[1], rgb[2], level);
+                st.outline_px += fill_quad(img, expand_quad(pts, 1.12),
+                    StreamerInkR, StreamerInkG, StreamerInkB);
+                st.fill_px += fill_quad(img, pts, shaded[0], shaded[1], shaded[2]);
+                if slot.name == "face" || slot.name == "hairL" || slot.name == "hairR" || slot.name == "eyeL" {
+                    st.highlight_px += fill_highlight(img, pts);
+                }
+                st.quads += 1;
+            }
+        }
+        d += 1;
+    }
+    var y: int64 = 0;
+    while y < img.h {
+        var x: int64 = 0;
+        while x < img.w {
+            let px = image.get_pixel(img, x, y);
+            if px != image.pack_rgb(StreamerBgR, StreamerBgG, StreamerBgB) {
+                st.nonbg += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    st.hash = image.frame_hash(img);
+    return st;
+}
+
+pub fn RendererFrame(pose: StreamerPose, rig: StreamerRig) -> image.Image {
+    let img = image.image_new(128, 128);
+    RendererDraw(pose, rig, img);
+    return img;
+}

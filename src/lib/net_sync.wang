@@ -1,0 +1,975 @@
+// BlackEngine — NetSync: first-class optional networking library (pure Wang).
+//
+// Game code only (1) submits fixed-point input frames and (2) applies a tick.
+// Everything else (mode, delay, explicit reorder buffer + retransmit ids,
+// snapshots + interpolation, version gating, frame_hash verification,
+// replaceable transport) lives here. Gameplay simulation code is untouched.
+//
+// HARD RULES (AGENTS.md 2026-12-11):
+//   - no top-level `var`; no wall clock; no random source; no float in state.
+//   - Step(tick, inputs) is a pure function of explicit state only.
+//   - public API PascalCase; capability labels live in docs/net-sync.md.
+//   - no silent downgrade: unknown mode / transport / packet kind -> error.
+//
+// Single player is frame sync with one client. Real socket I/O is intentionally
+// absent: SocketStub reports [blocked] instead of pretending to work.
+
+@version("1")
+
+let MODE_FRAME_SYNC: int64 = 1;
+let MODE_STATE_SYNC: int64 = 2;
+let MODE_SINGLE_PLAYER: int64 = 3;
+
+let TRANSPORT_LOOPBACK: int64 = 1;
+let TRANSPORT_LOCAL_DUPLEX: int64 = 2;
+let TRANSPORT_SOCKET_STUB: int64 = 3;
+
+let PACKET_INPUT: int64 = 1;
+let PACKET_SNAPSHOT: int64 = 2;
+let PACKET_RETRANSMIT: int64 = 3;
+
+let EVENT_INPUT_APPLIED: int64 = 1;
+let EVENT_RETRANSMIT: int64 = 2;
+let EVENT_VERSION_REJECTED: int64 = 3;
+let EVENT_HASH_MISMATCH: int64 = 4;
+let EVENT_SNAPSHOT_APPLIED: int64 = 5;
+let EVENT_INTERPOLATED: int64 = 6;
+
+let Q: int64 = 1000000;
+let MAX_TICK_RATE: int64 = 240;
+let MAX_CLIENTS: int64 = 64;
+let DIGITS: string = "0123456789";
+let HASH_PRIME: int64 = 2147483647;
+let HASH_MUL: int64 = 16777619;
+let QUEUE_LIMIT: int64 = 4096;
+
+pub fn ModeFrameSync() -> int64 { return MODE_FRAME_SYNC; }
+pub fn ModeStateSync() -> int64 { return MODE_STATE_SYNC; }
+pub fn ModeSinglePlayer() -> int64 { return MODE_SINGLE_PLAYER; }
+pub fn TransportLoopback() -> int64 { return TRANSPORT_LOOPBACK; }
+pub fn TransportLocalDuplex() -> int64 { return TRANSPORT_LOCAL_DUPLEX; }
+pub fn TransportSocketStub() -> int64 { return TRANSPORT_SOCKET_STUB; }
+pub fn PacketInput() -> int64 { return PACKET_INPUT; }
+pub fn PacketSnapshot() -> int64 { return PACKET_SNAPSHOT; }
+pub fn PacketRetransmit() -> int64 { return PACKET_RETRANSMIT; }
+pub fn EventKindInputApplied() -> int64 { return EVENT_INPUT_APPLIED; }
+pub fn EventKindRetransmit() -> int64 { return EVENT_RETRANSMIT; }
+pub fn EventKindVersionRejected() -> int64 { return EVENT_VERSION_REJECTED; }
+pub fn EventKindHashMismatch() -> int64 { return EVENT_HASH_MISMATCH; }
+pub fn EventKindSnapshotApplied() -> int64 { return EVENT_SNAPSHOT_APPLIED; }
+pub fn EventKindInterpolated() -> int64 { return EVENT_INTERPOLATED; }
+pub fn FixedScale() -> int64 { return Q; }
+
+pub fn ModeName(id: int64) -> string {
+    if (id == MODE_FRAME_SYNC) { return "FrameSync"; }
+    if (id == MODE_STATE_SYNC) { return "StateSync"; }
+    if (id == MODE_SINGLE_PLAYER) { return "SinglePlayer"; }
+    return "";
+}
+
+pub fn TransportName(id: int64) -> string {
+    if (id == TRANSPORT_LOOPBACK) { return "Loopback"; }
+    if (id == TRANSPORT_LOCAL_DUPLEX) { return "LocalDuplex"; }
+    if (id == TRANSPORT_SOCKET_STUB) { return "SocketStub"; }
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// result envelope + integer-only deterministic text/hash helpers
+// ---------------------------------------------------------------------------
+
+pub class SyncResult { Ok: bool; Error: string; Hash: int64; }
+
+pub fn SyncOk() -> SyncResult { return new SyncResult { Ok: true, Error: "", Hash: 0 }; }
+pub fn SyncOkWithHash(hash: int64) -> SyncResult {
+    return new SyncResult { Ok: true, Error: "", Hash: hash };
+}
+pub fn SyncFail(message: string) -> SyncResult {
+    return new SyncResult { Ok: false, Error: message, Hash: 0 };
+}
+
+fn abs_i64(v: int64) -> int64 {
+    if (v < 0) { return -v; }
+    return v;
+}
+
+fn unsigned_text(value: int64, digits: string) -> string {
+    if (value == 0) { return "0"; }
+    var v = value;
+    var parts: List<int64> = List.New();
+    while (v > 0) {
+        parts.Push(v % 10);
+        v = v / 10;
+    }
+    var out = "";
+    var i = parts.Len() - 1;
+    while (i >= 0) {
+        out = out + digits.Substr(parts.Get(i as int32) as int32, 1);
+        i -= 1;
+    }
+    return out;
+}
+
+fn int_text(value: int64, digits: string) -> string {
+    if (value < 0) { return "-" + unsigned_text(-value, digits); }
+    return unsigned_text(value, digits);
+}
+
+pub fn IntText(value: int64) -> string { return int_text(value, DIGITS); }
+
+fn hash_i64(h: int64, v: int64) -> int64 {
+    var x = v % HASH_PRIME;
+    if (x < 0) { x += HASH_PRIME; }
+    return (h * HASH_MUL + x) % HASH_PRIME;
+}
+
+// ---------------------------------------------------------------------------
+// NetSyncConfig — explicit validation, no defaulting or silent downgrade
+// ---------------------------------------------------------------------------
+
+pub class NetSyncConfig {
+    Mode: int64;
+    TickRate: int64;
+    InputDelay: int64;
+    SnapshotInterval: int64;
+    InterpDelay: int64;
+    TransportId: int64;
+}
+
+pub fn ConfigNew(mode: int64, tick_rate: int64, input_delay: int64,
+                 snapshot_interval: int64, interp_delay: int64,
+                 transport_id: int64) -> NetSyncConfig {
+    return new NetSyncConfig {
+        Mode: mode, TickRate: tick_rate, InputDelay: input_delay,
+        SnapshotInterval: snapshot_interval, InterpDelay: interp_delay,
+        TransportId: transport_id,
+    };
+}
+
+pub fn ConfigValidate(c: NetSyncConfig) -> string {
+    if (ModeName(c.Mode) == "") { return "net_sync: unknown sync mode"; }
+    if (c.TickRate <= 0 || c.TickRate > MAX_TICK_RATE) { return "net_sync: tick_rate out of range"; }
+    if (c.InputDelay < 0 || c.InputDelay > c.TickRate) { return "net_sync: input_delay out of range"; }
+    if (c.SnapshotInterval < 0 || c.SnapshotInterval > c.TickRate * 4) {
+        return "net_sync: snapshot_interval out of range";
+    }
+    if (c.InterpDelay < 0 || c.InterpDelay > c.TickRate) { return "net_sync: interp_delay out of range"; }
+    if (TransportName(c.TransportId) == "") { return "net_sync: unknown transport id"; }
+    if (c.Mode == MODE_STATE_SYNC) {
+        if (c.SnapshotInterval <= 0) { return "net_sync: state sync needs snapshot_interval > 0"; }
+        if (c.InterpDelay <= 0) { return "net_sync: state sync needs interp_delay > 0"; }
+    } else {
+        if (c.SnapshotInterval != 0) { return "net_sync: snapshot_interval only valid in StateSync"; }
+        if (c.InterpDelay != 0) { return "net_sync: interp_delay only valid in StateSync"; }
+    }
+    return "";
+}
+
+pub fn ConfigEncode(c: NetSyncConfig) -> string {
+    return "cfg:" + int_text(c.Mode, DIGITS)
+        + ":" + int_text(c.TickRate, DIGITS)
+        + ":" + int_text(c.InputDelay, DIGITS)
+        + ":" + int_text(c.SnapshotInterval, DIGITS)
+        + ":" + int_text(c.InterpDelay, DIGITS)
+        + ":" + int_text(c.TransportId, DIGITS);
+}
+
+// ---------------------------------------------------------------------------
+// InputFrame — deterministic serialization + sequence, frame sync primitive
+// ---------------------------------------------------------------------------
+
+pub class InputFrame {
+    ClientId: int64;
+    Sequence: int64;
+    Tick: int64;
+    Version: int64;
+    Bits: int64;
+    AxisX: int64;
+    AxisY: int64;
+}
+
+pub fn InputNew(client_id: int64, sequence: int64, tick: int64,
+                version: int64, bits: int64, axis_x: int64, axis_y: int64) -> InputFrame {
+    return new InputFrame {
+        ClientId: client_id, Sequence: sequence, Tick: tick, Version: version,
+        Bits: bits, AxisX: axis_x, AxisY: axis_y,
+    };
+}
+
+pub fn InputValidate(f: InputFrame, version: int64, client_count: int64) -> string {
+    if (f.ClientId < 0 || f.ClientId >= client_count) { return "net_sync: input client id out of range"; }
+    if (f.Sequence <= 0) { return "net_sync: input sequence out of range"; }
+    if (f.Tick < 0) { return "net_sync: input tick out of range"; }
+    if (f.Version != version) { return "net_sync: input version mismatch"; }
+    return "";
+}
+
+// Field order is fixed. Signed decimal uses explicit '-' so serialization never
+// clamps negatives (image.int_text does clamp, so it is not used here).
+pub fn InputEncode(f: InputFrame) -> string {
+    return "i:" + int_text(f.ClientId, DIGITS)
+        + ":" + int_text(f.Sequence, DIGITS)
+        + ":" + int_text(f.Tick, DIGITS)
+        + ":" + int_text(f.Version, DIGITS)
+        + ":" + int_text(f.Bits, DIGITS)
+        + ":" + int_text(f.AxisX, DIGITS)
+        + ":" + int_text(f.AxisY, DIGITS);
+}
+
+pub fn InputHash(f: InputFrame) -> int64 {
+    var h: int64 = 19;
+    h = hash_i64(h, f.ClientId);
+    h = hash_i64(h, f.Sequence);
+    h = hash_i64(h, f.Tick);
+    h = hash_i64(h, f.Version);
+    h = hash_i64(h, f.Bits);
+    h = hash_i64(h, f.AxisX);
+    h = hash_i64(h, f.AxisY);
+    return h;
+}
+
+pub fn InputLess(a: InputFrame, b: InputFrame) -> bool {
+    if (a.Tick != b.Tick) { return a.Tick < b.Tick; }
+    if (a.ClientId != b.ClientId) { return a.ClientId < b.ClientId; }
+    if (a.Sequence != b.Sequence) { return a.Sequence < b.Sequence; }
+    if (a.Version != b.Version) { return a.Version < b.Version; }
+    if (a.Bits != b.Bits) { return a.Bits < b.Bits; }
+    if (a.AxisX != b.AxisX) { return a.AxisX < b.AxisX; }
+    return a.AxisY < b.AxisY;
+}
+
+pub fn InputSort(items: List<InputFrame>) {
+    let n = items.Len();
+    var i: int64 = 1;
+    while (i < n) {
+        let key = items.Get(i as int32);
+        var j = i - 1;
+        while (j >= 0) {
+            if (!InputLess(key, items.Get(j as int32))) { break; }
+            items.Set((j + 1) as int32, items.Get(j as int32));
+            j -= 1;
+        }
+        items.Set((j + 1) as int32, key);
+        i += 1;
+    }
+}
+
+pub fn InputDigest(items: List<InputFrame>) -> string {
+    var out = "inputs=" + int_text(items.Len(), DIGITS);
+    var i: int64 = 0;
+    while (i < items.Len()) {
+        out = out + "|" + InputEncode(items.Get(i as int32));
+        i += 1;
+    }
+    return out;
+}
+
+// Hash of the ordered input set for one tick: the frame sync authority value.
+pub fn FrameHashOf(tick: int64, frames: List<InputFrame>) -> int64 {
+    var h: int64 = 17;
+    h = hash_i64(h, tick);
+    h = hash_i64(h, frames.Len());
+    var i: int64 = 0;
+    while (i < frames.Len()) {
+        h = hash_i64(h, InputHash(frames.Get(i as int32)));
+        i += 1;
+    }
+    return h;
+}
+
+// ---------------------------------------------------------------------------
+// Explicit reorder buffer + retransmit request ids (pure model, no real I/O)
+// ---------------------------------------------------------------------------
+
+pub class RetransmitRequest {
+    ClientId: int64;
+    FromSequence: int64;
+    ToSequence: int64;
+    Tick: int64;
+}
+
+pub fn RequestNew(client_id: int64, from_sequence: int64,
+                  to_sequence: int64, tick: int64) -> RetransmitRequest {
+    return new RetransmitRequest {
+        ClientId: client_id, FromSequence: from_sequence,
+        ToSequence: to_sequence, Tick: tick,
+    };
+}
+
+pub fn RequestEncode(r: RetransmitRequest) -> string {
+    return "r:" + int_text(r.ClientId, DIGITS)
+        + ":" + int_text(r.FromSequence, DIGITS)
+        + ":" + int_text(r.ToSequence, DIGITS)
+        + ":" + int_text(r.Tick, DIGITS);
+}
+
+pub fn RequestLess(a: RetransmitRequest, b: RetransmitRequest) -> bool {
+    if (a.Tick != b.Tick) { return a.Tick < b.Tick; }
+    if (a.ClientId != b.ClientId) { return a.ClientId < b.ClientId; }
+    return a.FromSequence < b.FromSequence;
+}
+
+pub fn RequestSort(items: List<RetransmitRequest>) {
+    let n = items.Len();
+    var i: int64 = 1;
+    while (i < n) {
+        let key = items.Get(i as int32);
+        var j = i - 1;
+        while (j >= 0) {
+            if (!RequestLess(key, items.Get(j as int32))) { break; }
+            items.Set((j + 1) as int32, items.Get(j as int32));
+            j -= 1;
+        }
+        items.Set((j + 1) as int32, key);
+        i += 1;
+    }
+}
+
+pub class FrameSyncStream {
+    ClientCount: int64;
+    NextSequence: List<int64>;
+    Pending: List<InputFrame>;
+    Requests: List<RetransmitRequest>;
+    AppliedTick: int64;
+}
+
+pub fn FrameSyncNew(client_count: int64) -> FrameSyncStream {
+    let expected: List<int64> = List.New();
+    var i: int64 = 0;
+    while (i < client_count) {
+        expected.Push(1); // first legal sequence is 1
+        i += 1;
+    }
+    return new FrameSyncStream {
+        ClientCount: client_count, NextSequence: expected,
+        Pending: List.New(), Requests: List.New(), AppliedTick: 0,
+    };
+}
+
+pub fn FrameSyncSubmit(s: FrameSyncStream, frame: InputFrame) -> SyncResult {
+    if (s.ClientCount <= 0) { return SyncFail("net_sync: frame sync has no clients"); }
+    let err = InputValidate(frame, frame.Version, s.ClientCount);
+    if (err == "net_sync: input client id out of range") { return SyncFail(err); }
+    if (frame.Sequence <= 0) { return SyncFail("net_sync: input sequence out of range"); }
+    if (frame.Tick < 0) { return SyncFail("net_sync: input tick out of range"); }
+    let expected = s.NextSequence.Get(frame.ClientId as int32);
+    if (frame.Sequence < expected) { return SyncFail("net_sync: duplicate input"); }
+    s.Pending.Push(frame);
+    InputSort(s.Pending);
+    return SyncOkWithHash(InputHash(frame));
+}
+
+pub class CollectResult {
+    Ok: bool;
+    Error: string;
+    Frames: List<InputFrame>;
+    Missing: List<RetransmitRequest>;
+}
+
+fn collect_empty() -> CollectResult {
+    return new CollectResult {
+        Ok: true, Error: "", Frames: List.New(), Missing: List.New(),
+    };
+}
+
+// Pull the frames whose tick equals (tick - delay) for each expected client.
+// Out-of-order frames stay in Pending; gaps become explicit retransmit ids.
+pub fn FrameSyncCollect(s: FrameSyncStream, tick: int64, delay: int64,
+                        clients: List<int64>) -> CollectResult {
+    let out = collect_empty();
+    let target = tick - delay;
+    if (target < 0) {
+        out.Ok = false;
+        out.Error = "net_sync: collect target tick out of range";
+        return out;
+    }
+    var ci: int64 = 0;
+    while (ci < clients.Len()) {
+        let cid = clients.Get(ci as int32);
+        if (cid < 0 || cid >= s.ClientCount) {
+            out.Ok = false;
+            out.Error = "net_sync: collect client id out of range";
+        } else {
+            let want = s.NextSequence.Get(cid as int32);
+            var found: int64 = -1;
+            var i: int64 = 0;
+            while (i < s.Pending.Len()) {
+                let f = s.Pending.Get(i as int32);
+                if (f.ClientId == cid && f.Tick == target && f.Sequence == want) {
+                    found = i;
+                    break;
+                }
+                i += 1;
+            }
+            if (found >= 0) {
+                let f = s.Pending.Remove(found as int32);
+                out.Frames.Push(f);
+                s.NextSequence.Set(cid as int32, want + 1);
+            } else {
+                let r = RequestNew(cid, want, want, target);
+                out.Missing.Push(r);
+                s.Requests.Push(r);
+                RequestSort(s.Requests);
+                out.Ok = false;
+                out.Error = "net_sync: missing client input";
+            }
+        }
+        ci += 1;
+    }
+    InputSort(out.Frames);
+    if (out.Frames.Len() > 0) { s.AppliedTick = target; }
+    return out;
+}
+
+pub fn FrameSyncDigest(s: FrameSyncStream) -> string {
+    var out = "fs:clients=" + int_text(s.ClientCount, DIGITS)
+        + " applied=" + int_text(s.AppliedTick, DIGITS);
+    var i: int64 = 0;
+    while (i < s.NextSequence.Len()) {
+        out = out + "|next=" + int_text(i, DIGITS) + ":" + int_text(s.NextSequence.Get(i as int32), DIGITS);
+        i += 1;
+    }
+    i = 0;
+    while (i < s.Pending.Len()) {
+        out = out + "|pending=" + InputEncode(s.Pending.Get(i as int32));
+        i += 1;
+    }
+    i = 0;
+    while (i < s.Requests.Len()) {
+        out = out + "|req=" + RequestEncode(s.Requests.Get(i as int32));
+        i += 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// StateSync — fixed-point state blob, checksum, buffer + interpolation
+// ---------------------------------------------------------------------------
+
+pub class StateSnapshot {
+    Version: int64;
+    Tick: int64;
+    Values: List<int64>;
+}
+
+pub fn SnapshotNew(version: int64, tick: int64, values: List<int64>) -> StateSnapshot {
+    return new StateSnapshot { Version: version, Tick: tick, Values: values };
+}
+
+pub fn SnapshotEmpty() -> StateSnapshot {
+    return new StateSnapshot { Version: -1, Tick: -1, Values: List.New() };
+}
+
+pub fn SnapshotValidate(s: StateSnapshot) -> string {
+    if (s.Version <= 0) { return "net_sync: snapshot version out of range"; }
+    if (s.Tick < 0) { return "net_sync: snapshot tick out of range"; }
+    return "";
+}
+
+pub fn SnapshotHash(s: StateSnapshot) -> int64 {
+    var h: int64 = 23;
+    h = hash_i64(h, s.Version);
+    h = hash_i64(h, s.Tick);
+    h = hash_i64(h, s.Values.Len());
+    var i: int64 = 0;
+    while (i < s.Values.Len()) {
+        h = hash_i64(h, s.Values.Get(i as int32));
+        i += 1;
+    }
+    return h;
+}
+
+pub fn SnapshotEncode(s: StateSnapshot) -> string {
+    var out = "s:" + int_text(s.Version, DIGITS) + ":" + int_text(s.Tick, DIGITS);
+    var i: int64 = 0;
+    while (i < s.Values.Len()) {
+        out = out + ":" + int_text(s.Values.Get(i as int32), DIGITS);
+        i += 1;
+    }
+    return out;
+}
+
+// Integer-only lerp over fixed-point values. Invalid pairs return sentinel.
+pub fn SnapshotInterpolate(a: StateSnapshot, b: StateSnapshot, alpha: int64) -> StateSnapshot {
+    if (a.Version != b.Version) { return SnapshotEmpty(); }
+    if (a.Values.Len() != b.Values.Len()) { return SnapshotEmpty(); }
+    if (alpha < 0 || alpha > Q) { return SnapshotEmpty(); }
+    let values: List<int64> = List.New();
+    var i: int64 = 0;
+    while (i < a.Values.Len()) {
+        let x = a.Values.Get(i as int32);
+        let y = b.Values.Get(i as int32);
+        values.Push(x + ((y - x) * alpha) / Q);
+        i += 1;
+    }
+    let out = SnapshotNew(a.Version, a.Tick, values);
+    out.Tick = a.Tick + ((b.Tick - a.Tick) * alpha) / Q;
+    return out;
+}
+
+pub class SnapshotBuffer {
+    Version: int64;
+    Snapshots: List<StateSnapshot>;
+    LastError: string;
+}
+
+pub fn SnapshotBufferNew(version: int64) -> SnapshotBuffer {
+    return new SnapshotBuffer { Version: version, Snapshots: List.New(), LastError: "" };
+}
+
+pub fn SnapshotBufferPush(buf: SnapshotBuffer, snap: StateSnapshot) -> SyncResult {
+    if (buf.Version <= 0) { return SyncFail("net_sync: snapshot buffer version out of range"); }
+    if (snap.Version != buf.Version) {
+        buf.LastError = "net_sync: snapshot version mismatch";
+        return SyncFail(buf.LastError);
+    }
+    let err = SnapshotValidate(snap);
+    if (err != "") {
+        buf.LastError = err;
+        return SyncFail(err);
+    }
+    var i: int64 = 0;
+    while (i < buf.Snapshots.Len()) {
+        let existing = buf.Snapshots.Get(i as int32);
+        if (existing.Tick == snap.Tick) {
+            buf.Snapshots.Set(i as int32, snap);
+            return SyncOkWithHash(SnapshotHash(snap));
+        }
+        if (existing.Tick > snap.Tick) { break; }
+        i += 1;
+    }
+    let ordered: List<StateSnapshot> = List.New();
+    var inserted = false;
+    i = 0;
+    while (i < buf.Snapshots.Len()) {
+        let existing = buf.Snapshots.Get(i as int32);
+        if (!inserted && snap.Tick < existing.Tick) {
+            ordered.Push(snap);
+            inserted = true;
+        }
+        ordered.Push(existing);
+        i += 1;
+    }
+    if (!inserted) { ordered.Push(snap); }
+    buf.Snapshots.Clear();
+    i = 0;
+    while (i < ordered.Len()) {
+        buf.Snapshots.Push(ordered.Get(i as int32));
+        i += 1;
+    }
+    return SyncOkWithHash(SnapshotHash(snap));
+}
+
+// Latest snapshot with tick <= target. Sentinel when none.
+pub fn SnapshotBufferRollback(buf: SnapshotBuffer, tick: int64) -> StateSnapshot {
+    var best = SnapshotEmpty();
+    var i: int64 = 0;
+    while (i < buf.Snapshots.Len()) {
+        let s = buf.Snapshots.Get(i as int32);
+        if (s.Tick > tick) { break; }
+        best = s;
+        i += 1;
+    }
+    return best;
+}
+
+// Earliest snapshot with tick >= target. Sentinel when none.
+pub fn SnapshotBufferFastForward(buf: SnapshotBuffer, tick: int64) -> StateSnapshot {
+    var i: int64 = 0;
+    while (i < buf.Snapshots.Len()) {
+        let s = buf.Snapshots.Get(i as int32);
+        if (s.Tick >= tick) { return s; }
+        i += 1;
+    }
+    return SnapshotEmpty();
+}
+
+pub fn SnapshotBufferInterpolate(buf: SnapshotBuffer, tick: int64) -> StateSnapshot {
+    let a = SnapshotBufferRollback(buf, tick);
+    let b = SnapshotBufferFastForward(buf, tick);
+    if (a.Tick < 0 || b.Tick < 0) { return SnapshotEmpty(); }
+    if (a.Tick == b.Tick) { return a; }
+    let span = b.Tick - a.Tick;
+    let alpha = ((tick - a.Tick) * Q) / span;
+    return SnapshotInterpolate(a, b, alpha);
+}
+
+pub fn SnapshotBufferDigest(buf: SnapshotBuffer) -> string {
+    var out = "snaps=" + int_text(buf.Snapshots.Len(), DIGITS);
+    var i: int64 = 0;
+    while (i < buf.Snapshots.Len()) {
+        let s = buf.Snapshots.Get(i as int32);
+        out = out + "|" + SnapshotEncode(s) + "#" + int_text(SnapshotHash(s), DIGITS);
+        i += 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Transport abstraction: Loopback / LocalDuplex / SocketStub
+// ---------------------------------------------------------------------------
+
+pub class TransportPacket {
+    Sequence: int64;
+    Src: int64;
+    Dst: int64;
+    Kind: int64;
+    Payload: string;
+}
+
+pub fn PacketEncode(p: TransportPacket) -> string {
+    return "p:" + int_text(p.Sequence, DIGITS)
+        + ":" + int_text(p.Src, DIGITS)
+        + ":" + int_text(p.Dst, DIGITS)
+        + ":" + int_text(p.Kind, DIGITS)
+        + ":" + p.Payload;
+}
+
+pub fn PacketEmpty() -> TransportPacket {
+    return new TransportPacket { Sequence: -1, Src: -1, Dst: -1, Kind: -1, Payload: "" };
+}
+
+pub class Transport {
+    Kind: int64;
+    LocalId: int64;
+    PeerId: int64;
+    NextSequence: int64;
+    Outbox: List<TransportPacket>;
+    Inbox: List<TransportPacket>;
+    Status: string;
+}
+
+pub fn TransportNew(kind: int64, local_id: int64, peer_id: int64) -> Transport {
+    var status = "";
+    var peer = peer_id;
+    if (kind == TRANSPORT_LOOPBACK) {
+        peer = local_id; // in-process, same endpoint: send lands in own inbox
+    } else if (kind == TRANSPORT_LOCAL_DUPLEX) {
+        if (local_id == peer_id) { status = "net_sync: local duplex needs distinct endpoint ids"; }
+    } else if (kind == TRANSPORT_SOCKET_STUB) {
+        status = "[blocked] net_sync: real socket transport unavailable (no socket builtin in Wang; wasm excluded)";
+    } else {
+        status = "net_sync: unknown transport kind";
+    }
+    return new Transport {
+        Kind: kind, LocalId: local_id, PeerId: peer, NextSequence: 1,
+        Outbox: List.New(), Inbox: List.New(), Status: status,
+    };
+}
+
+pub fn TransportStatus(t: Transport) -> string { return t.Status; }
+
+pub fn TransportSend(t: Transport, dst: int64, kind: int64, payload: string) -> SyncResult {
+    if (t.Status != "") { return SyncFail(t.Status); }
+    if (kind != PACKET_INPUT && kind != PACKET_SNAPSHOT && kind != PACKET_RETRANSMIT) {
+        return SyncFail("net_sync: unknown packet kind");
+    }
+    if (dst != t.PeerId) { return SyncFail("net_sync: transport destination out of range"); }
+    if (t.Outbox.Len() >= QUEUE_LIMIT || t.Inbox.Len() >= QUEUE_LIMIT) {
+        return SyncFail("net_sync: transport queue full");
+    }
+    let p = new TransportPacket {
+        Sequence: t.NextSequence, Src: t.LocalId, Dst: dst, Kind: kind, Payload: payload,
+    };
+    t.NextSequence += 1;
+    if (t.Kind == TRANSPORT_LOOPBACK) {
+        t.Inbox.Push(p);
+    } else {
+        t.Outbox.Push(p);
+    }
+    return SyncOkWithHash(p.Sequence);
+}
+
+pub fn TransportRecv(t: Transport) -> TransportPacket {
+    if (t.Inbox.Len() == 0) { return PacketEmpty(); }
+    return t.Inbox.Remove(0 as int32);
+}
+
+// Deliver both outboxes in a fixed order: a -> b, then b -> a. No wall clock.
+pub fn TransportPump(a: Transport, b: Transport) -> int64 {
+    var moved: int64 = 0;
+    var guard: int64 = 0;
+    while (a.Outbox.Len() > 0 && guard < QUEUE_LIMIT) {
+        let p = a.Outbox.Remove(0 as int32);
+        b.Inbox.Push(p);
+        moved += 1;
+        guard += 1;
+    }
+    guard = 0;
+    while (b.Outbox.Len() > 0 && guard < QUEUE_LIMIT) {
+        let p = b.Outbox.Remove(0 as int32);
+        a.Inbox.Push(p);
+        moved += 1;
+        guard += 1;
+    }
+    return moved;
+}
+
+pub fn TransportDrain(t: Transport) -> int64 {
+    let n = t.Inbox.Len() + t.Outbox.Len();
+    t.Inbox.Clear();
+    t.Outbox.Clear();
+    return n;
+}
+
+pub fn TransportDigest(t: Transport) -> string {
+    var out = "t:" + TransportName(t.Kind) + ":" + int_text(t.LocalId, DIGITS)
+        + ":" + int_text(t.PeerId, DIGITS) + ":" + int_text(t.NextSequence, DIGITS);
+    var i: int64 = 0;
+    while (i < t.Inbox.Len()) {
+        out = out + "|in=" + PacketEncode(t.Inbox.Get(i as int32));
+        i += 1;
+    }
+    i = 0;
+    while (i < t.Outbox.Len()) {
+        out = out + "|out=" + PacketEncode(t.Outbox.Get(i as int32));
+        i += 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// NetSyncHost — explicit state, pure Step, ordered versioned event queue
+// ---------------------------------------------------------------------------
+
+pub class SyncEvent {
+    Sequence: int64;
+    Tick: int64;
+    Kind: int64;
+    ClientId: int64;
+    Payload: string;
+}
+
+pub fn EventEncode(e: SyncEvent) -> string {
+    return "e:" + int_text(e.Sequence, DIGITS)
+        + ":" + int_text(e.Tick, DIGITS)
+        + ":" + int_text(e.Kind, DIGITS)
+        + ":" + int_text(e.ClientId, DIGITS)
+        + ":" + e.Payload;
+}
+
+pub fn EventLess(a: SyncEvent, b: SyncEvent) -> bool { return a.Sequence < b.Sequence; }
+
+pub fn EventSort(items: List<SyncEvent>) {
+    let n = items.Len();
+    var i: int64 = 1;
+    while (i < n) {
+        let key = items.Get(i as int32);
+        var j = i - 1;
+        while (j >= 0) {
+            if (!EventLess(key, items.Get(j as int32))) { break; }
+            items.Set((j + 1) as int32, items.Get(j as int32));
+            j -= 1;
+        }
+        items.Set((j + 1) as int32, key);
+        i += 1;
+    }
+}
+
+pub class HashRecord { Tick: int64; Hash: int64; }
+
+pub class NetSyncHost {
+    Config: NetSyncConfig;
+    Version: int64;
+    ClientCount: int64;
+    Tick: int64;
+    Frames: FrameSyncStream;
+    Snapshots: SnapshotBuffer;
+    Events: List<SyncEvent>;
+    EventSeq: int64;
+    Hashes: List<HashRecord>;
+    LastFrameHash: int64;
+    LastError: string;
+}
+
+fn host_empty() -> NetSyncHost {
+    let cfg = ConfigNew(0, 0, 0, 0, 0, 0);
+    return new NetSyncHost {
+        Config: cfg, Version: 0, ClientCount: 0, Tick: 0,
+        Frames: FrameSyncNew(1), Snapshots: SnapshotBufferNew(0),
+        Events: List.New(), EventSeq: 0, Hashes: List.New(),
+        LastFrameHash: 0, LastError: "",
+    };
+}
+
+pub class HostInit {
+    Ok: bool;
+    Error: string;
+    Host: NetSyncHost;
+}
+
+pub fn HostInitNew(config: NetSyncConfig, version: int64, client_count: int64) -> HostInit {
+    let empty = host_empty();
+    if (version <= 0) {
+        return new HostInit { Ok: false, Error: "net_sync: protocol version out of range", Host: empty };
+    }
+    let err = ConfigValidate(config);
+    if (err != "") { return new HostInit { Ok: false, Error: err, Host: empty }; }
+    if (client_count <= 0 || client_count > MAX_CLIENTS) {
+        return new HostInit { Ok: false, Error: "net_sync: client_count out of range", Host: empty };
+    }
+    let host = new NetSyncHost {
+        Config: config, Version: version, ClientCount: client_count, Tick: 0,
+        Frames: FrameSyncNew(client_count), Snapshots: SnapshotBufferNew(version),
+        Events: List.New(), EventSeq: 0, Hashes: List.New(),
+        LastFrameHash: 0, LastError: "",
+    };
+    return new HostInit { Ok: true, Error: "", Host: host };
+}
+
+pub fn HostNew(config: NetSyncConfig, version: int64, client_count: int64) -> NetSyncHost {
+    return HostInitNew(config, version, client_count).Host;
+}
+
+fn host_emit(host: NetSyncHost, tick: int64, kind: int64, client_id: int64, payload: string) {
+    let e = new SyncEvent {
+        Sequence: host.EventSeq, Tick: tick, Kind: kind,
+        ClientId: client_id, Payload: payload,
+    };
+    host.EventSeq += 1;
+    host.Events.Push(e);
+    EventSort(host.Events);
+}
+
+pub fn HostEvents(host: NetSyncHost) -> List<SyncEvent> {
+    let out: List<SyncEvent> = List.New();
+    var i: int64 = 0;
+    while (i < host.Events.Len()) {
+        out.Push(host.Events.Get(i as int32));
+        i += 1;
+    }
+    return out;
+}
+
+// Game code step 1: submit a fixed-point input. Version and id are gated here.
+pub fn HostSubmitInput(host: NetSyncHost, frame: InputFrame) -> SyncResult {
+    if (frame.Version != host.Version) {
+        host.LastError = "net_sync: input version mismatch";
+        host_emit(host, frame.Tick, EVENT_VERSION_REJECTED, frame.ClientId,
+            int_text(frame.Version, DIGITS));
+        return SyncFail(host.LastError);
+    }
+    let err = InputValidate(frame, host.Version, host.ClientCount);
+    if (err != "") { host.LastError = err; return SyncFail(err); }
+    let r = FrameSyncSubmit(host.Frames, frame);
+    if (!r.Ok) { host.LastError = r.Error; }
+    return r;
+}
+
+// Game code step 2: apply one authoritative tick. Deterministic over explicit
+// host state + inputs; reads no clock, no random, no global mutable state.
+pub fn HostStep(host: NetSyncHost, tick: int64, inputs: List<InputFrame>) -> SyncResult {
+    if (tick <= host.Tick) { return SyncFail("net_sync: tick must advance"); }
+    var i: int64 = 0;
+    while (i < inputs.Len()) {
+        let f = inputs.Get(i as int32);
+        if (f.Version != host.Version) {
+            host.LastError = "net_sync: input version mismatch";
+            host_emit(host, tick, EVENT_VERSION_REJECTED, f.ClientId,
+                int_text(f.Version, DIGITS));
+            return SyncFail(host.LastError);
+        }
+        let err = InputValidate(f, host.Version, host.ClientCount);
+        if (err != "") { host.LastError = err; return SyncFail(err); }
+        // Input.Tick is the submission tick. With InputDelay the apply tick
+        // supplied to Step is later, so only future-dated inputs are invalid.
+        if (f.Tick > tick) {
+            host.LastError = "net_sync: input tick ahead of apply tick";
+            return SyncFail(host.LastError);
+        }
+        i += 1;
+    }
+    let ordered: List<InputFrame> = List.New();
+    i = 0;
+    while (i < inputs.Len()) {
+        ordered.Push(inputs.Get(i as int32));
+        i += 1;
+    }
+    InputSort(ordered);
+    let hash = FrameHashOf(tick, ordered);
+    host.Hashes.Push(new HashRecord { Tick: tick, Hash: hash });
+    host.Tick = tick;
+    host.LastFrameHash = hash;
+    host_emit(host, tick, EVENT_INPUT_APPLIED, -1, int_text(hash, DIGITS));
+    return SyncOkWithHash(hash);
+}
+
+pub fn HostFrameHashAt(host: NetSyncHost, tick: int64) -> int64 {
+    var i: int64 = 0;
+    while (i < host.Hashes.Len()) {
+        let r = host.Hashes.Get(i as int32);
+        if (r.Tick == tick) { return r.Hash; }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn HostCheckFrameHash(host: NetSyncHost, tick: int64, remote_hash: int64) -> SyncResult {
+    let local = HostFrameHashAt(host, tick);
+    if (local < 0) { return SyncFail("net_sync: no frame hash for tick"); }
+    if (local != remote_hash) {
+        host.LastError = "net_sync: frame_hash mismatch";
+        host_emit(host, tick, EVENT_HASH_MISMATCH, -1,
+            int_text(local, DIGITS) + "/" + int_text(remote_hash, DIGITS));
+        return SyncFail(host.LastError);
+    }
+    return SyncOkWithHash(local);
+}
+
+pub fn HostNoteRetransmits(host: NetSyncHost, tick: int64,
+                           missing: List<RetransmitRequest>) -> int64 {
+    var i: int64 = 0;
+    while (i < missing.Len()) {
+        let r = missing.Get(i as int32);
+        host_emit(host, tick, EVENT_RETRANSMIT, r.ClientId, RequestEncode(r));
+        i += 1;
+    }
+    return missing.Len();
+}
+
+pub fn HostSnapshotPush(host: NetSyncHost, snap: StateSnapshot) -> SyncResult {
+    if (snap.Version != host.Version) {
+        host.LastError = "net_sync: snapshot version mismatch";
+        host_emit(host, snap.Tick, EVENT_VERSION_REJECTED, -1, SnapshotEncode(snap));
+        return SyncFail(host.LastError);
+    }
+    let r = SnapshotBufferPush(host.Snapshots, snap);
+    if (r.Ok) {
+        host_emit(host, snap.Tick, EVENT_SNAPSHOT_APPLIED, -1, SnapshotEncode(snap));
+    } else {
+        host.LastError = r.Error;
+        host_emit(host, snap.Tick, EVENT_VERSION_REJECTED, -1, r.Error);
+    }
+    return r;
+}
+
+pub fn HostStateAt(host: NetSyncHost, tick: int64) -> StateSnapshot {
+    let s = SnapshotBufferInterpolate(host.Snapshots, tick);
+    if (s.Tick >= 0) {
+        host_emit(host, tick, EVENT_INTERPOLATED, -1, SnapshotEncode(s));
+    }
+    return s;
+}
+
+// Byte-identical for two runs with the same config + input/snapshot sequence.
+pub fn HostDigest(host: NetSyncHost) -> string {
+    var out = ConfigEncode(host.Config)
+        + "|v=" + int_text(host.Version, DIGITS)
+        + "|c=" + int_text(host.ClientCount, DIGITS)
+        + "|t=" + int_text(host.Tick, DIGITS)
+        + "|h=" + int_text(host.LastFrameHash, DIGITS)
+        + "|" + FrameSyncDigest(host.Frames)
+        + "|" + SnapshotBufferDigest(host.Snapshots);
+    var i: int64 = 0;
+    while (i < host.Hashes.Len()) {
+        let r = host.Hashes.Get(i as int32);
+        out = out + "|fh=" + int_text(r.Tick, DIGITS) + ":" + int_text(r.Hash, DIGITS);
+        i += 1;
+    }
+    i = 0;
+    while (i < host.Events.Len()) {
+        out = out + "|ev=" + EventEncode(host.Events.Get(i as int32));
+        i += 1;
+    }
+    return out;
+}

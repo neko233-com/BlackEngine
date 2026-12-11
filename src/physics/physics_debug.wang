@@ -1,0 +1,1700 @@
+// BlackEngine - physics debug visualization, replay and bridges.
+// Pure Wang. No dependency on the parallel physics2d / physics3d lanes: inputs
+// are abstract int64 fixed-point snapshots the integrator fills.
+//
+// Hard rules honored here (AGENTS.md):
+//   * Q16.16 fixed point is the only authoritative data. No float64 in world /
+//     step / snapshot / stats / projection. float64 appears only at the
+//     Component prop-bag boundary (existing Component contract) and is converted
+//     once into fixed point.
+//   * Step(world, dt_ticks) is the only time source: no wall clock, no random.
+//   * No top-level `var`; no global mutable object; no gc.collect.
+//   * Stable id / registration order everywhere: scene lists insert sorted,
+//     events insert sorted by (tick, id, kind), diff compares by index.
+//   * Editor preview without running the game: record -> Step/Rollback -> draw
+//     to image.Image -> PNG + frame_hash for non-programmer acceptance.
+//
+// AOT notes: no List.Join, no Math.Sin/Cos/Sqrt, no Fs.Exists. Projection is
+// integer-only; PNG uses png.encode + balanced concat + fs.write_bytes.
+
+import "../core/image.wang" as image;
+import "../core/png.wang" as png;
+import "../core/component.wang" as component;
+import "../scene/prefab.wang" as prefab;
+import "../animation/animator.wang" as anim;
+import fs;
+
+@version("1")
+
+// ---------------------------------------------------------------------------
+// fixed point: Q16.16 for positions/velocities/dimensions and angles (degrees)
+// ---------------------------------------------------------------------------
+
+let FixedScale: int64 = 65536;
+let AnimScale: int64 = 1000; // animator output unit (1/1000)
+
+pub fn FixedScaleOf() -> int64 { return FixedScale; }
+pub fn FixedFromUnits(v: int64) -> int64 { return v * FixedScale; }
+pub fn FixedToUnits(v: int64) -> int64 { return v / FixedScale; }
+
+// Only at the Component prop-bag boundary. Round half away from zero.
+pub fn FixedFromF64(v: float64) -> int64 {
+    let s = v * (FixedScale as float64);
+    var q = s as int64;
+    if s >= 0.0 {
+        if s - (q as float64) >= 0.5 { q += 1; }
+    } else {
+        if (q as float64) - s >= 0.5 { q -= 1; }
+    }
+    return q;
+}
+
+// ---------------------------------------------------------------------------
+// abstract snapshots (int64 fixed point, stable-id ordered)
+// ---------------------------------------------------------------------------
+
+pub class BodySnapshot {
+    id: int64;
+    x: int64;
+    y: int64;
+    z: int64;
+    vx: int64;
+    vy: int64;
+    vz: int64;
+    angle: int64;       // Q16.16 degrees
+    is_static: bool;
+    is_kinematic: bool;
+    is_sleeping: bool;
+    is_trigger: bool;
+}
+
+pub class ShapeSnapshot {
+    body: int64;
+    kind: int64;        // 0 circle, 1 box, 2 capsule
+    x: int64;
+    y: int64;
+    z: int64;
+    r: int64;
+    hw: int64;
+    hh: int64;
+    depth: int64;
+    angle: int64;
+}
+
+pub class ContactSnapshot {
+    a: int64;
+    b: int64;
+    tick: int64;
+    x: int64;
+    y: int64;
+    z: int64;
+    nx: int64;
+    ny: int64;
+    depth: int64;
+}
+
+pub class ManifoldSnapshot {
+    a: int64;
+    b: int64;
+    tick: int64;
+    contact_from: int64;
+    contact_count: int64;
+}
+
+pub class RaySnapshot {
+    id: int64;
+    tick: int64;
+    hit: bool;
+    x0: int64;
+    y0: int64;
+    z0: int64;
+    x1: int64;
+    y1: int64;
+    z1: int64;
+    hx: int64;
+    hy: int64;
+    hz: int64;
+    body: int64;
+}
+
+pub class DebugScene {
+    bodies: List<BodySnapshot>;
+    shapes: List<ShapeSnapshot>;
+    contacts: List<ContactSnapshot>;
+    manifolds: List<ManifoldSnapshot>;
+    rays: List<RaySnapshot>;
+}
+
+pub fn SceneNew() -> DebugScene {
+    return new DebugScene {
+        bodies: List.New(),
+        shapes: List.New(),
+        contacts: List.New(),
+        manifolds: List.New(),
+        rays: List.New(),
+    };
+}
+
+fn le_body(a: BodySnapshot, b: BodySnapshot) -> bool { return a.id <= b.id; }
+fn le_shape(a: ShapeSnapshot, b: ShapeSnapshot) -> bool {
+    if a.body != b.body { return a.body < b.body; }
+    if a.kind != b.kind { return a.kind < b.kind; }
+    if a.x != b.x { return a.x < b.x; }
+    if a.y != b.y { return a.y < b.y; }
+    return a.z <= b.z;
+}
+fn le_contact(a: ContactSnapshot, b: ContactSnapshot) -> bool {
+    if a.a != b.a { return a.a < b.a; }
+    if a.b != b.b { return a.b < b.b; }
+    if a.tick != b.tick { return a.tick < b.tick; }
+    if a.x != b.x { return a.x < b.x; }
+    return a.y <= b.y;
+}
+fn le_manifold(a: ManifoldSnapshot, b: ManifoldSnapshot) -> bool {
+    if a.a != b.a { return a.a < b.a; }
+    if a.b != b.b { return a.b < b.b; }
+    if a.tick != b.tick { return a.tick < b.tick; }
+    return a.contact_from <= b.contact_from;
+}
+fn le_ray(a: RaySnapshot, b: RaySnapshot) -> bool {
+    if a.tick != b.tick { return a.tick < b.tick; }
+    return a.id <= b.id;
+}
+
+// Stable insertion: equal keys keep registration order.
+pub fn SceneAddBody(sc: DebugScene, item: BodySnapshot) -> int64 {
+    var i: int64 = 0;
+    while i < sc.bodies.Len() && le_body(sc.bodies.Get(i as int32), item) { i += 1; }
+    sc.bodies.Push(item);
+    var j = sc.bodies.Len() - 1;
+    while j > i {
+        sc.bodies.Set(j as int32, sc.bodies.Get((j - 1) as int32));
+        j -= 1;
+    }
+    sc.bodies.Set(i as int32, item);
+    return i;
+}
+
+pub fn SceneAddShape(sc: DebugScene, item: ShapeSnapshot) -> int64 {
+    var i: int64 = 0;
+    while i < sc.shapes.Len() && le_shape(sc.shapes.Get(i as int32), item) { i += 1; }
+    sc.shapes.Push(item);
+    var j = sc.shapes.Len() - 1;
+    while j > i {
+        sc.shapes.Set(j as int32, sc.shapes.Get((j - 1) as int32));
+        j -= 1;
+    }
+    sc.shapes.Set(i as int32, item);
+    return i;
+}
+
+pub fn SceneAddContact(sc: DebugScene, item: ContactSnapshot) -> int64 {
+    var i: int64 = 0;
+    while i < sc.contacts.Len() && le_contact(sc.contacts.Get(i as int32), item) { i += 1; }
+    sc.contacts.Push(item);
+    var j = sc.contacts.Len() - 1;
+    while j > i {
+        sc.contacts.Set(j as int32, sc.contacts.Get((j - 1) as int32));
+        j -= 1;
+    }
+    sc.contacts.Set(i as int32, item);
+    return i;
+}
+
+pub fn SceneAddManifold(sc: DebugScene, item: ManifoldSnapshot) -> int64 {
+    var i: int64 = 0;
+    while i < sc.manifolds.Len() && le_manifold(sc.manifolds.Get(i as int32), item) { i += 1; }
+    sc.manifolds.Push(item);
+    var j = sc.manifolds.Len() - 1;
+    while j > i {
+        sc.manifolds.Set(j as int32, sc.manifolds.Get((j - 1) as int32));
+        j -= 1;
+    }
+    sc.manifolds.Set(i as int32, item);
+    return i;
+}
+
+pub fn SceneAddRay(sc: DebugScene, item: RaySnapshot) -> int64 {
+    var i: int64 = 0;
+    while i < sc.rays.Len() && le_ray(sc.rays.Get(i as int32), item) { i += 1; }
+    sc.rays.Push(item);
+    var j = sc.rays.Len() - 1;
+    while j > i {
+        sc.rays.Set(j as int32, sc.rays.Get((j - 1) as int32));
+        j -= 1;
+    }
+    sc.rays.Set(i as int32, item);
+    return i;
+}
+
+pub fn BodyNew(id: int64, x: int64, y: int64, z: int64) -> BodySnapshot {
+    return new BodySnapshot {
+        id: id, x: x, y: y, z: z,
+        vx: 0, vy: 0, vz: 0, angle: 0,
+        is_static: false, is_kinematic: false, is_sleeping: false, is_trigger: false,
+    };
+}
+
+pub fn ShapeNew(body: int64, kind: int64, x: int64, y: int64, z: int64,
+                r: int64, hw: int64, hh: int64, depth: int64) -> ShapeSnapshot {
+    return new ShapeSnapshot { body: body, kind: kind, x: x, y: y, z: z,
+        r: r, hw: hw, hh: hh, depth: depth, angle: 0 };
+}
+
+pub fn ContactNew(a: int64, b: int64, tick: int64, x: int64, y: int64, z: int64,
+                  depth: int64) -> ContactSnapshot {
+    return new ContactSnapshot { a: a, b: b, tick: tick, x: x, y: y, z: z,
+        nx: 0, ny: 0, depth: depth };
+}
+
+pub fn ManifoldNew(a: int64, b: int64, tick: int64, first: int64, count: int64) -> ManifoldSnapshot {
+    return new ManifoldSnapshot { a: a, b: b, tick: tick, contact_from: first, contact_count: count };
+}
+
+pub fn RayNew(id: int64, tick: int64, hit: bool,
+              x0: int64, y0: int64, z0: int64, x1: int64, y1: int64, z1: int64,
+              hx: int64, hy: int64, hz: int64, body: int64) -> RaySnapshot {
+    return new RaySnapshot {
+        id: id, tick: tick, hit: hit,
+        x0: x0, y0: y0, z0: z0, x1: x1, y1: y1, z1: z1,
+        hx: hx, hy: hy, hz: hz, body: body,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// view / integer camera / reusable scratch / stats
+// ---------------------------------------------------------------------------
+
+pub class DebugView {
+    min_x: int64;
+    min_y: int64;
+    max_x: int64;
+    max_y: int64;
+    solver_steps: int64;
+}
+
+pub class DebugCam3D {
+    scale_percent: int64;  // e.g. 800 = 8x
+    tilt_percent: int64;   // e.g. 80 = 0.8
+}
+
+pub class DebugScratch {
+    pts: List<int64>;
+}
+
+pub class PhysicsDebugStats {
+    tick: int64;
+    bodies: int64;
+    shapes: int64;
+    contacts: int64;
+    manifolds: int64;
+    pairs: int64;
+    solver_steps: int64;
+    raycasts: int64;
+    drawn: int64;
+    rejected: int64;
+}
+
+pub fn ViewNew(min_x: int64, min_y: int64, max_x: int64, max_y: int64) -> DebugView {
+    return new DebugView { min_x: min_x, min_y: min_y, max_x: max_x, max_y: max_y, solver_steps: 1 };
+}
+
+pub fn Cam3DNew(scale_percent: int64, tilt_percent: int64) -> DebugCam3D {
+    return new DebugCam3D { scale_percent: scale_percent, tilt_percent: tilt_percent };
+}
+
+pub fn ScratchNew(capacity: int64) -> DebugScratch {
+    var pts: List<int64> = List.New();
+    var i: int64 = 0;
+    while i < capacity * 2 {
+        pts.Push(0);
+        i += 1;
+    }
+    return new DebugScratch { pts: pts };
+}
+
+pub fn StatsNew() -> PhysicsDebugStats {
+    return new PhysicsDebugStats {
+        tick: 0, bodies: 0, shapes: 0, contacts: 0, manifolds: 0,
+        pairs: 0, solver_steps: 0, raycasts: 0, drawn: 0, rejected: 0,
+    };
+}
+
+pub fn StatsReset(s: PhysicsDebugStats) {
+    s.tick = 0;
+    s.bodies = 0;
+    s.shapes = 0;
+    s.contacts = 0;
+    s.manifolds = 0;
+    s.pairs = 0;
+    s.solver_steps = 0;
+    s.raycasts = 0;
+    s.drawn = 0;
+    s.rejected = 0;
+}
+
+pub fn StatsText(s: PhysicsDebugStats) -> string {
+    return "tick=" + ToString(s.tick)
+        + " bodies=" + ToString(s.bodies)
+        + " shapes=" + ToString(s.shapes)
+        + " contacts=" + ToString(s.contacts)
+        + " manifolds=" + ToString(s.manifolds)
+        + " pairs=" + ToString(s.pairs)
+        + " solver_steps=" + ToString(s.solver_steps)
+        + " raycasts=" + ToString(s.raycasts)
+        + " drawn=" + ToString(s.drawn)
+        + " rejected=" + ToString(s.rejected);
+}
+
+pub fn StatsEqual(a: PhysicsDebugStats, b: PhysicsDebugStats) -> bool {
+    if a.tick != b.tick { return false; }
+    if a.bodies != b.bodies { return false; }
+    if a.shapes != b.shapes { return false; }
+    if a.contacts != b.contacts { return false; }
+    if a.manifolds != b.manifolds { return false; }
+    if a.pairs != b.pairs { return false; }
+    if a.solver_steps != b.solver_steps { return false; }
+    if a.raycasts != b.raycasts { return false; }
+    if a.drawn != b.drawn { return false; }
+    if a.rejected != b.rejected { return false; }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// color code
+// ---------------------------------------------------------------------------
+
+let ColBgR: int64 = 12;
+let ColBgG: int64 = 14;
+let ColBgB: int64 = 20;
+let ColStaticR: int64 = 48;
+let ColStaticG: int64 = 96;
+let ColStaticB: int64 = 208;
+let ColDynamicR: int64 = 64;
+let ColDynamicG: int64 = 216;
+let ColDynamicB: int64 = 128;
+let ColKinematicR: int64 = 72;
+let ColKinematicG: int64 = 216;
+let ColKinematicB: int64 = 224;
+let ColSleepR: int64 = 96;
+let ColSleepG: int64 = 112;
+let ColSleepB: int64 = 132;
+let ColTriggerR: int64 = 224;
+let ColTriggerG: int64 = 80;
+let ColTriggerB: int64 = 224;
+let ColContactR: int64 = 255;
+let ColContactG: int64 = 220;
+let ColContactB: int64 = 64;
+let ColManifoldR: int64 = 255;
+let ColManifoldG: int64 = 152;
+let ColManifoldB: int64 = 48;
+let ColRayHitR: int64 = 240;
+let ColRayHitG: int64 = 72;
+let ColRayHitB: int64 = 72;
+let ColRayMissR: int64 = 128;
+let ColRayMissG: int64 = 56;
+let ColRayMissB: int64 = 56;
+
+let ShapeCircle: int64 = 0;
+let ShapeBox: int64 = 1;
+let ShapeCapsule: int64 = 2;
+
+// Accessor functions: native AOT cannot resolve a module-level `let` through
+// an import alias, so callers must use these instead of the constants.
+pub fn ShapeKindCircle() -> int64 { return ShapeCircle; }
+pub fn ShapeKindBox() -> int64 { return ShapeBox; }
+pub fn ShapeKindCapsule() -> int64 { return ShapeCapsule; }
+
+fn blank_body() -> BodySnapshot {
+    return new BodySnapshot {
+        id: -1, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, angle: 0,
+        is_static: false, is_kinematic: false, is_sleeping: false, is_trigger: false,
+    };
+}
+
+fn body_of(sc: DebugScene, id: int64) -> BodySnapshot {
+    var i: int64 = 0;
+    while i < sc.bodies.Len() {
+        let b = sc.bodies.Get(i as int32);
+        if b.id == id { return b; }
+        i += 1;
+    }
+    return blank_body();
+}
+
+fn color_key(b: BodySnapshot) -> int64 {
+    if b.is_trigger { return 4; }
+    if b.is_sleeping { return 3; }
+    if b.is_kinematic { return 2; }
+    if b.is_static { return 0; }
+    return 1;
+}
+
+fn color_of(key: int64, which: int64) -> int64 {
+    if which == 0 {
+        if key == 0 { return ColStaticR; }
+        if key == 1 { return ColDynamicR; }
+        if key == 2 { return ColKinematicR; }
+        if key == 3 { return ColSleepR; }
+        return ColTriggerR;
+    }
+    if which == 1 {
+        if key == 0 { return ColStaticG; }
+        if key == 1 { return ColDynamicG; }
+        if key == 2 { return ColKinematicG; }
+        if key == 3 { return ColSleepG; }
+        return ColTriggerG;
+    }
+    if key == 0 { return ColStaticB; }
+    if key == 1 { return ColDynamicB; }
+    if key == 2 { return ColKinematicB; }
+    if key == 3 { return ColSleepB; }
+    return ColTriggerB;
+}
+
+// ---------------------------------------------------------------------------
+// integer-only projection and drawing
+// ---------------------------------------------------------------------------
+
+fn span_of(lo: int64, hi: int64) -> int64 {
+    let s = hi - lo;
+    if s <= 0 { return 1; }
+    return s;
+}
+
+fn map_axis(v: int64, lo: int64, span: int64, span_px: int64, off: int64) -> int64 {
+    var t = v - lo;
+    if t < 0 { t = 0; }
+    if t > span { t = span; }
+    return off + t * span_px / span;
+}
+
+fn map2x(v: DebugView, x: int64, x_off: int64, w: int64) -> int64 {
+    return map_axis(x, v.min_x, span_of(v.min_x, v.max_x), w - 1, x_off);
+}
+
+fn map2y(v: DebugView, y: int64, h: int64) -> int64 {
+    let span = span_of(v.min_y, v.max_y);
+    return map_axis(v.max_y - y, 0, span, h - 1, 0);
+}
+
+fn fixed_to_px_x(v: DebugView, amount: int64, w: int64) -> int64 {
+    return amount * (w - 1) / span_of(v.min_x, v.max_x);
+}
+
+fn fixed_to_px_y(v: DebugView, amount: int64, h: int64) -> int64 {
+    return amount * (h - 1) / span_of(v.min_y, v.max_y);
+}
+
+fn proj3x(x: int64, z: int64) -> int64 { return (x * 82 + z * 57) / 100; }
+fn proj3y(c: DebugCam3D, y: int64, z: int64) -> int64 {
+    return (-y * c.tilt_percent + z * 23) / 100;
+}
+
+fn map3x(c: DebugCam3D, x: int64, y: int64, z: int64, x_off: int64, w: int64) -> int64 {
+    return x_off + w / 2 + proj3x(x, z) * c.scale_percent / 100 / FixedScale;
+}
+
+fn map3y(c: DebugCam3D, x: int64, y: int64, z: int64, h: int64) -> int64 {
+    return h / 2 + proj3y(c, y, z) * c.scale_percent / 100 / FixedScale;
+}
+
+fn plot_region(img: image.Image, x: int64, y: int64, x_off: int64, w: int64,
+               r: int64, g: int64, b: int64) {
+    if x < x_off || x >= x_off + w || y < 0 || y >= img.h { return; }
+    image.plot(img, x, y, r, g, b);
+}
+
+fn line_region(img: image.Image, x0: int64, y0: int64, x1: int64, y1: int64,
+               x_off: int64, w: int64, r: int64, g: int64, b: int64) {
+    var x = x0;
+    var y = y0;
+    var dx = x1 - x0;
+    if dx < 0 { dx = -dx; }
+    var dy = y1 - y0;
+    if dy < 0 { dy = -dy; }
+    var sx = 1;
+    if x0 > x1 { sx = -1; }
+    var sy = 1;
+    if y0 > y1 { sy = -1; }
+    var err = dx - dy;
+    var guard: int64 = 0;
+    let limit = dx + dy + 4;
+    while guard < limit {
+        plot_region(img, x, y, x_off, w, r, g, b);
+        if x == x1 && y == y1 { return; }
+        let e2 = err * 2;
+        if e2 > -dy { err -= dy; x += sx; }
+        if e2 < dx { err += dx; y += sy; }
+        guard += 1;
+    }
+}
+
+// Hexagon by integer offsets: no trig, no float.
+fn hex_region(img: image.Image, cx: int64, cy: int64, radius: int64,
+              x_off: int64, w: int64, r: int64, g: int64, b: int64,
+              scratch: DebugScratch) {
+    if radius <= 0 { return; }
+    let h = radius * 866 / 1000;
+    let hr = radius / 2;
+    scratch.pts.Clear();
+    scratch.pts.Push(cx + radius); scratch.pts.Push(cy);
+    scratch.pts.Push(cx + hr); scratch.pts.Push(cy + h);
+    scratch.pts.Push(cx - hr); scratch.pts.Push(cy + h);
+    scratch.pts.Push(cx - radius); scratch.pts.Push(cy);
+    scratch.pts.Push(cx - hr); scratch.pts.Push(cy - h);
+    scratch.pts.Push(cx + hr); scratch.pts.Push(cy - h);
+    var k: int64 = 0;
+    while k < 6 {
+        let j = (k + 1) % 6;
+        line_region(img,
+            scratch.pts.Get((k * 2) as int32), scratch.pts.Get((k * 2 + 1) as int32),
+            scratch.pts.Get((j * 2) as int32), scratch.pts.Get((j * 2 + 1) as int32),
+            x_off, w, r, g, b);
+        k += 1;
+    }
+}
+
+fn cross_region(img: image.Image, cx: int64, cy: int64, x_off: int64, w: int64,
+                r: int64, g: int64, b: int64) {
+    line_region(img, cx - 2, cy, cx + 2, cy, x_off, w, r, g, b);
+    line_region(img, cx, cy - 2, cx, cy + 2, x_off, w, r, g, b);
+}
+
+// ---------------------------------------------------------------------------
+// render: left half 2D top-down, right half simplified 3D wireframe
+// ---------------------------------------------------------------------------
+
+fn draw_2d(img: image.Image, sc: DebugScene, v: DebugView, x_off: int64, w: int64,
+           scratch: DebugScratch) {
+    var i: int64 = 0;
+    while i < sc.shapes.Len() {
+        let sh = sc.shapes.Get(i as int32);
+        let key = color_key(body_of(sc, sh.body));
+        let r = color_of(key, 0);
+        let g = color_of(key, 1);
+        let b = color_of(key, 2);
+        let cx = map2x(v, sh.x, x_off, w);
+        let cy = map2y(v, sh.y, img.h);
+        if sh.kind == ShapeBox || sh.kind == ShapeCapsule {
+            let hw = fixed_to_px_x(v, sh.hw, w);
+            let hh = fixed_to_px_y(v, sh.hh, img.h);
+            line_region(img, cx - hw, cy - hh, cx + hw, cy - hh, x_off, w, r, g, b);
+            line_region(img, cx + hw, cy - hh, cx + hw, cy + hh, x_off, w, r, g, b);
+            line_region(img, cx + hw, cy + hh, cx - hw, cy + hh, x_off, w, r, g, b);
+            line_region(img, cx - hw, cy + hh, cx - hw, cy - hh, x_off, w, r, g, b);
+            if sh.kind == ShapeCapsule {
+                hex_region(img, cx, cy, fixed_to_px_x(v, sh.r, w), x_off, w, r, g, b, scratch);
+            }
+        } else {
+            hex_region(img, cx, cy, fixed_to_px_x(v, sh.r, w), x_off, w, r, g, b, scratch);
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < sc.manifolds.Len() {
+        let m = sc.manifolds.Get(i as int32);
+        let a = body_of(sc, m.a);
+        let b = body_of(sc, m.b);
+        // Pair midpoint marker never hides the individual contact crosses.
+        let mx = (a.x + b.x) / 2;
+        let my = (a.y + b.y) / 2;
+        cross_region(img, map2x(v, mx, x_off, w), map2y(v, my, img.h),
+            x_off, w, ColManifoldR, ColManifoldG, ColManifoldB);
+        line_region(img, map2x(v, a.x, x_off, w), map2y(v, a.y, img.h),
+            map2x(v, b.x, x_off, w), map2y(v, b.y, img.h),
+            x_off, w, ColManifoldR, ColManifoldG, ColManifoldB);
+        i += 1;
+    }
+    i = 0;
+    while i < sc.contacts.Len() {
+        let ct = sc.contacts.Get(i as int32);
+        cross_region(img, map2x(v, ct.x, x_off, w), map2y(v, ct.y, img.h),
+            x_off, w, ColContactR, ColContactG, ColContactB);
+        i += 1;
+    }
+    i = 0;
+    while i < sc.rays.Len() {
+        let ray = sc.rays.Get(i as int32);
+        var cr = ColRayMissR;
+        var cg = ColRayMissG;
+        var cb = ColRayMissB;
+        if ray.hit {
+            cross_region(img, map2x(v, ray.hx, x_off, w), map2y(v, ray.hy, img.h),
+                x_off, w, ColRayHitR, ColRayHitG, ColRayHitB);
+            cr = ColRayHitR;
+            cg = ColRayHitG;
+            cb = ColRayHitB;
+        }
+        line_region(img, map2x(v, ray.x0, x_off, w), map2y(v, ray.y0, img.h),
+            map2x(v, ray.x1, x_off, w), map2y(v, ray.y1, img.h),
+            x_off, w, cr, cg, cb);
+        i += 1;
+    }
+}
+
+fn draw_3d_box(img: image.Image, sh: ShapeSnapshot, c: DebugCam3D,
+               x_off: int64, w: int64, r: int64, g: int64, b: int64,
+               scratch: DebugScratch) {
+    scratch.pts.Clear();
+    var k: int64 = 0;
+    while k < 8 {
+        var ox = -sh.hw;
+        var oy = -sh.hh;
+        var oz = -sh.depth;
+        if k % 2 == 1 { ox = sh.hw; }
+        if (k / 2) % 2 == 1 { oy = sh.hh; }
+        if k / 4 == 1 { oz = sh.depth; }
+        scratch.pts.Push(map3x(c, sh.x + ox, sh.y + oy, sh.z + oz, x_off, w));
+        scratch.pts.Push(map3y(c, sh.x + ox, sh.y + oy, sh.z + oz, img.h));
+        k += 1;
+    }
+    var e: int64 = 0;
+    while e < 4 {
+        let a = (e * 2) as int32;
+        let dest = ((e - e % 2 + 1) * 2) as int32;
+        line_region(img, scratch.pts.Get(a), scratch.pts.Get(a + 1),
+            scratch.pts.Get(dest), scratch.pts.Get(dest + 1), x_off, w, r, g, b);
+        e += 1;
+    }
+    var e2: int64 = 0;
+    while e2 < 4 {
+        let a = (e2 * 2 + 1) as int32;
+        let dest = ((e2 / 2) * 4 + 3) as int32;
+        line_region(img, scratch.pts.Get(a), scratch.pts.Get(a + 1),
+            scratch.pts.Get(dest), scratch.pts.Get(dest + 1), x_off, w, r, g, b);
+        e2 += 1;
+    }
+    var e3: int64 = 0;
+    while e3 < 4 {
+        let a = (e3 * 2 + 4) as int32;
+        let dest = (e3 % 2 + (e3 / 2) * 2 + 4) as int32;
+        line_region(img, scratch.pts.Get(a), scratch.pts.Get(a + 1),
+            scratch.pts.Get(dest), scratch.pts.Get(dest + 1), x_off, w, r, g, b);
+        e3 += 1;
+    }
+}
+
+fn draw_3d(img: image.Image, sc: DebugScene, c: DebugCam3D, x_off: int64, w: int64,
+           scratch: DebugScratch) {
+    var i: int64 = 0;
+    while i < sc.shapes.Len() {
+        let sh = sc.shapes.Get(i as int32);
+        let key = color_key(body_of(sc, sh.body));
+        let r = color_of(key, 0);
+        let g = color_of(key, 1);
+        let b = color_of(key, 2);
+        let cx = map3x(c, sh.x, sh.y, sh.z, x_off, w);
+        let cy = map3y(c, sh.x, sh.y, sh.z, img.h);
+        if sh.kind == ShapeBox {
+            draw_3d_box(img, sh, c, x_off, w, r, g, b, scratch);
+        } else {
+            let radius = sh.r * c.scale_percent / 100 / FixedScale;
+            hex_region(img, cx, cy, radius, x_off, w, r, g, b, scratch);
+            if sh.kind == ShapeCapsule {
+                let lift = sh.hh * c.tilt_percent / 100 * c.scale_percent / 100 / FixedScale;
+                hex_region(img, cx, cy - lift, radius, x_off, w, r, g, b, scratch);
+            }
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < sc.contacts.Len() {
+        let ct = sc.contacts.Get(i as int32);
+        cross_region(img, map3x(c, ct.x, ct.y, ct.z, x_off, w),
+            map3y(c, ct.x, ct.y, ct.z, img.h), x_off, w,
+            ColContactR, ColContactG, ColContactB);
+        i += 1;
+    }
+    i = 0;
+    while i < sc.rays.Len() {
+        let ray = sc.rays.Get(i as int32);
+        line_region(img, map3x(c, ray.x0, ray.y0, ray.z0, x_off, w),
+            map3y(c, ray.x0, ray.y0, ray.z0, img.h),
+            map3x(c, ray.x1, ray.y1, ray.z1, x_off, w),
+            map3y(c, ray.x1, ray.y1, ray.z1, img.h),
+            x_off, w, ColRayMissR, ColRayMissG, ColRayMissB);
+        if ray.hit {
+            cross_region(img, map3x(c, ray.hx, ray.hy, ray.hz, x_off, w),
+                map3y(c, ray.hx, ray.hy, ray.hz, img.h), x_off, w,
+                ColRayHitR, ColRayHitG, ColRayHitB);
+        }
+        i += 1;
+    }
+}
+
+// Editor entry point: draw a fixed-point scene into an image.Image. No game
+// runner, no wall clock. stats.tick is supplied by the caller (world tick).
+pub fn PhysicsDebugRender(img: image.Image, sc: DebugScene, v: DebugView,
+                          c: DebugCam3D, scratch: DebugScratch,
+                          stats: PhysicsDebugStats) -> int64 {
+    image.clear(img, ColBgR, ColBgG, ColBgB);
+    StatsReset(stats);
+    stats.bodies = sc.bodies.Len() as int64;
+    stats.shapes = sc.shapes.Len() as int64;
+    stats.contacts = sc.contacts.Len() as int64;
+    stats.manifolds = sc.manifolds.Len() as int64;
+    stats.pairs = sc.manifolds.Len() as int64;
+    stats.solver_steps = v.solver_steps;
+    stats.raycasts = sc.rays.Len() as int64;
+
+    var half = img.w / 2;
+    if half < 2 { half = img.w; }
+    draw_2d(img, sc, v, 0, half, scratch);
+    draw_3d(img, sc, c, half, img.w - half, scratch);
+
+    var painted: int64 = 0;
+    var i: int64 = 0;
+    while i < img.w * img.h {
+        let p = (i * 3) as int32;
+        if img.rgb.Get(p) != ColBgR || img.rgb.Get(p + 1) != ColBgG
+                || img.rgb.Get(p + 2) != ColBgB {
+            painted += 1;
+        }
+        i += 1;
+    }
+    stats.drawn = painted;
+    return painted;
+}
+
+fn hex_pair(value: int64) -> string {
+    let digits = "0123456789abcdef";
+    var x = value % 256;
+    if x < 0 { x += 256; }
+    return digits.Substr((x / 16) as int32, 1) + digits.Substr((x % 16) as int32, 1);
+}
+
+fn join_range(parts: List<string>, lo: int64, hi: int64) -> string {
+    if hi - lo == 1 { return parts.Get(lo as int32); }
+    let mid = (lo + hi) / 2;
+    return join_range(parts, lo, mid) + join_range(parts, mid, hi);
+}
+
+// Non-programmer acceptance artifact: PNG + image.frame_hash.
+pub fn PhysicsDebugSavePng(img: image.Image, path: string) {
+    let bytes = png.encode(img.w, img.h, img.rgb);
+    var parts: List<string> = List.New();
+    var i: int64 = 0;
+    while i < bytes.Len() {
+        parts.Push(hex_pair(bytes.Get(i as int32)));
+        i += 1;
+    }
+    fs.write_bytes(path, join_range(parts, 0, parts.Len()));
+}
+
+// ---------------------------------------------------------------------------
+// tick replay: record -> Step -> Rollback -> snapshot diff -> draw
+// ---------------------------------------------------------------------------
+
+pub class PhysicsDebugFrame {
+    tick: int64;
+    scene: DebugScene;
+}
+
+pub class DebugEvent {
+    tick: int64;
+    id: int64;
+    kind: string;
+    a: int64;
+    b: int64;
+}
+
+pub class PhysicsDebugWorld {
+    current: DebugScene;
+    frames: List<PhysicsDebugFrame>;
+    events: List<DebugEvent>;
+    tick: int64;
+    cursor: int64;
+    max_frames: int64;
+    rejected: int64;
+}
+
+pub class PhysicsDebugDiff {
+    tick: int64;
+    bodies: int64;
+    shapes: int64;
+    contacts: int64;
+    manifolds: int64;
+    rays: int64;
+}
+
+fn clone_body(b: BodySnapshot) -> BodySnapshot {
+    return new BodySnapshot {
+        id: b.id, x: b.x, y: b.y, z: b.z,
+        vx: b.vx, vy: b.vy, vz: b.vz, angle: b.angle,
+        is_static: b.is_static, is_kinematic: b.is_kinematic,
+        is_sleeping: b.is_sleeping, is_trigger: b.is_trigger,
+    };
+}
+
+fn clone_shape(s: ShapeSnapshot) -> ShapeSnapshot {
+    return new ShapeSnapshot { body: s.body, kind: s.kind, x: s.x, y: s.y, z: s.z,
+        r: s.r, hw: s.hw, hh: s.hh, depth: s.depth, angle: s.angle };
+}
+
+fn clone_contact(c: ContactSnapshot) -> ContactSnapshot {
+    return new ContactSnapshot { a: c.a, b: c.b, tick: c.tick, x: c.x, y: c.y, z: c.z,
+        nx: c.nx, ny: c.ny, depth: c.depth };
+}
+
+fn clone_manifold(m: ManifoldSnapshot) -> ManifoldSnapshot {
+    return new ManifoldSnapshot { a: m.a, b: m.b, tick: m.tick,
+        contact_from: m.contact_from, contact_count: m.contact_count };
+}
+
+fn clone_ray(r: RaySnapshot) -> RaySnapshot {
+    return new RaySnapshot { id: r.id, tick: r.tick, hit: r.hit,
+        x0: r.x0, y0: r.y0, z0: r.z0, x1: r.x1, y1: r.y1, z1: r.z1,
+        hx: r.hx, hy: r.hy, hz: r.hz, body: r.body };
+}
+
+fn clone_scene(src: DebugScene) -> DebugScene {
+    let dst = SceneNew();
+    var i: int64 = 0;
+    while i < src.bodies.Len() { SceneAddBody(dst, clone_body(src.bodies.Get(i as int32))); i += 1; }
+    i = 0;
+    while i < src.shapes.Len() { SceneAddShape(dst, clone_shape(src.shapes.Get(i as int32))); i += 1; }
+    i = 0;
+    while i < src.contacts.Len() { SceneAddContact(dst, clone_contact(src.contacts.Get(i as int32))); i += 1; }
+    i = 0;
+    while i < src.manifolds.Len() { SceneAddManifold(dst, clone_manifold(src.manifolds.Get(i as int32))); i += 1; }
+    i = 0;
+    while i < src.rays.Len() { SceneAddRay(dst, clone_ray(src.rays.Get(i as int32))); i += 1; }
+    return dst;
+}
+
+// Reuse the frame's snapshot objects, no per-step allocation.
+fn copy_scene_into(src: DebugScene, dst: DebugScene) {
+    dst.bodies.Clear();
+    dst.shapes.Clear();
+    dst.contacts.Clear();
+    dst.manifolds.Clear();
+    dst.rays.Clear();
+    var i: int64 = 0;
+    while i < src.bodies.Len() { dst.bodies.Push(src.bodies.Get(i as int32)); i += 1; }
+    i = 0;
+    while i < src.shapes.Len() { dst.shapes.Push(src.shapes.Get(i as int32)); i += 1; }
+    i = 0;
+    while i < src.contacts.Len() { dst.contacts.Push(src.contacts.Get(i as int32)); i += 1; }
+    i = 0;
+    while i < src.manifolds.Len() { dst.manifolds.Push(src.manifolds.Get(i as int32)); i += 1; }
+    i = 0;
+    while i < src.rays.Len() { dst.rays.Push(src.rays.Get(i as int32)); i += 1; }
+}
+
+pub fn WorldNew(max_frames: int64) -> PhysicsDebugWorld {
+    var cap = max_frames;
+    if cap < 1 { cap = 1; }
+    return new PhysicsDebugWorld {
+        current: SceneNew(), frames: List.New(), events: List.New(),
+        tick: 0, cursor: 0, max_frames: cap, rejected: 0,
+    };
+}
+
+// Record the current authoritative fixed-point state at world.tick.
+pub fn WorldRecord(w: PhysicsDebugWorld, sc: DebugScene) -> int64 {
+    w.tick = w.cursor;
+    let f = new PhysicsDebugFrame { tick: w.cursor, scene: clone_scene(sc) };
+    w.frames.Push(f);
+    if w.frames.Len() > w.max_frames {
+        w.frames.Remove(0 as int32);
+        w.rejected += 1;
+    }
+    copy_scene_into(f.scene, w.current);
+    return w.tick;
+}
+
+fn frame_at_or_before(w: PhysicsDebugWorld, target: int64) -> int64 {
+    var found: int64 = -1;
+    var i: int64 = 0;
+    while i < w.frames.Len() {
+        let f = w.frames.Get(i as int32);
+        if f.tick <= target { found = i; }
+        i += 1;
+    }
+    return found;
+}
+
+// The only time source. dt_ticks is an integer tick delta; the recorded frame
+// at or before the resulting cursor becomes current. No wall clock, no random.
+pub fn Step(w: PhysicsDebugWorld, dt_ticks: int64) -> bool {
+    if dt_ticks <= 0 || w.frames.Len() == 0 {
+        w.rejected += 1;
+        return false;
+    }
+    w.cursor += dt_ticks;
+    let i = frame_at_or_before(w, w.cursor);
+    if i < 0 {
+        w.rejected += 1;
+        return false;
+    }
+    let f = w.frames.Get(i as int32);
+    w.tick = f.tick;
+    copy_scene_into(f.scene, w.current);
+    return true;
+}
+
+// State-sync style rollback: jump to the last recorded frame at or before tick.
+pub fn Rollback(w: PhysicsDebugWorld, to_tick: int64) -> bool {
+    if to_tick < 0 || w.frames.Len() == 0 {
+        w.rejected += 1;
+        return false;
+    }
+    let i = frame_at_or_before(w, to_tick);
+    if i < 0 {
+        w.rejected += 1;
+        return false;
+    }
+    let f = w.frames.Get(i as int32);
+    w.cursor = to_tick;
+    w.tick = f.tick;
+    copy_scene_into(f.scene, w.current);
+    return true;
+}
+
+fn body_equal(a: BodySnapshot, b: BodySnapshot) -> bool {
+    if a.id != b.id || a.x != b.x || a.y != b.y || a.z != b.z { return false; }
+    if a.vx != b.vx || a.vy != b.vy || a.vz != b.vz || a.angle != b.angle { return false; }
+    if a.is_static != b.is_static || a.is_kinematic != b.is_kinematic { return false; }
+    if a.is_sleeping != b.is_sleeping || a.is_trigger != b.is_trigger { return false; }
+    return true;
+}
+
+fn shape_equal(a: ShapeSnapshot, b: ShapeSnapshot) -> bool {
+    if a.body != b.body || a.kind != b.kind || a.x != b.x || a.y != b.y || a.z != b.z { return false; }
+    if a.r != b.r || a.hw != b.hw || a.hh != b.hh || a.depth != b.depth || a.angle != b.angle { return false; }
+    return true;
+}
+
+fn contact_equal(a: ContactSnapshot, b: ContactSnapshot) -> bool {
+    if a.a != b.a || a.b != b.b || a.tick != b.tick { return false; }
+    if a.x != b.x || a.y != b.y || a.z != b.z { return false; }
+    if a.nx != b.nx || a.ny != b.ny || a.depth != b.depth { return false; }
+    return true;
+}
+
+fn manifold_equal(a: ManifoldSnapshot, b: ManifoldSnapshot) -> bool {
+    if a.a != b.a || a.b != b.b || a.tick != b.tick { return false; }
+    if a.contact_from != b.contact_from || a.contact_count != b.contact_count { return false; }
+    return true;
+}
+
+fn ray_equal(a: RaySnapshot, b: RaySnapshot) -> bool {
+    if a.id != b.id || a.tick != b.tick || a.hit != b.hit || a.body != b.body { return false; }
+    if a.x0 != b.x0 || a.y0 != b.y0 || a.z0 != b.z0 { return false; }
+    if a.x1 != b.x1 || a.y1 != b.y1 || a.z1 != b.z1 { return false; }
+    if a.hx != b.hx || a.hy != b.hy || a.hz != b.hz { return false; }
+    return true;
+}
+
+// Bit-exact fixed-point comparison of two recorded snapshots.
+pub fn SnapshotCompare(a: DebugScene, b: DebugScene) -> PhysicsDebugDiff {
+    let d = new PhysicsDebugDiff { tick: 0, bodies: 0, shapes: 0, contacts: 0, manifolds: 0, rays: 0 };
+    if a.bodies.Len() > b.bodies.Len() { d.bodies += a.bodies.Len() - b.bodies.Len(); }
+    if b.bodies.Len() > a.bodies.Len() { d.bodies += b.bodies.Len() - a.bodies.Len(); }
+    var n = a.bodies.Len();
+    if b.bodies.Len() < n { n = b.bodies.Len(); }
+    var i: int64 = 0;
+    while i < n {
+        if !body_equal(a.bodies.Get(i as int32), b.bodies.Get(i as int32)) { d.bodies += 1; }
+        i += 1;
+    }
+    if a.shapes.Len() > b.shapes.Len() { d.shapes += a.shapes.Len() - b.shapes.Len(); }
+    if b.shapes.Len() > a.shapes.Len() { d.shapes += b.shapes.Len() - a.shapes.Len(); }
+    n = a.shapes.Len();
+    if b.shapes.Len() < n { n = b.shapes.Len(); }
+    i = 0;
+    while i < n {
+        if !shape_equal(a.shapes.Get(i as int32), b.shapes.Get(i as int32)) { d.shapes += 1; }
+        i += 1;
+    }
+    if a.contacts.Len() > b.contacts.Len() { d.contacts += a.contacts.Len() - b.contacts.Len(); }
+    if b.contacts.Len() > a.contacts.Len() { d.contacts += b.contacts.Len() - a.contacts.Len(); }
+    n = a.contacts.Len();
+    if b.contacts.Len() < n { n = b.contacts.Len(); }
+    i = 0;
+    while i < n {
+        if !contact_equal(a.contacts.Get(i as int32), b.contacts.Get(i as int32)) { d.contacts += 1; }
+        i += 1;
+    }
+    if a.manifolds.Len() > b.manifolds.Len() { d.manifolds += a.manifolds.Len() - b.manifolds.Len(); }
+    if b.manifolds.Len() > a.manifolds.Len() { d.manifolds += b.manifolds.Len() - a.manifolds.Len(); }
+    n = a.manifolds.Len();
+    if b.manifolds.Len() < n { n = b.manifolds.Len(); }
+    i = 0;
+    while i < n {
+        if !manifold_equal(a.manifolds.Get(i as int32), b.manifolds.Get(i as int32)) { d.manifolds += 1; }
+        i += 1;
+    }
+    if a.rays.Len() > b.rays.Len() { d.rays += a.rays.Len() - b.rays.Len(); }
+    if b.rays.Len() > a.rays.Len() { d.rays += b.rays.Len() - a.rays.Len(); }
+    n = a.rays.Len();
+    if b.rays.Len() < n { n = b.rays.Len(); }
+    i = 0;
+    while i < n {
+        if !ray_equal(a.rays.Get(i as int32), b.rays.Get(i as int32)) { d.rays += 1; }
+        i += 1;
+    }
+    return d;
+}
+
+pub fn DiffText(d: PhysicsDebugDiff) -> string {
+    return "bodies=" + ToString(d.bodies)
+        + " shapes=" + ToString(d.shapes)
+        + " contacts=" + ToString(d.contacts)
+        + " manifolds=" + ToString(d.manifolds)
+        + " rays=" + ToString(d.rays);
+}
+
+pub fn DiffEqualZero(d: PhysicsDebugDiff) -> bool {
+    if d.bodies != 0 || d.shapes != 0 || d.contacts != 0 { return false; }
+    if d.manifolds != 0 || d.rays != 0 { return false; }
+    return true;
+}
+
+// Events are ordered by (tick, id, kind) at insert time: stable across backends.
+pub fn WorldEventAdd(w: PhysicsDebugWorld, tick: int64, id: int64,
+                     kind: string, a: int64, b: int64) -> bool {
+    if tick < 0 || id < 0 {
+        w.rejected += 1;
+        return false;
+    }
+    let ev = new DebugEvent { tick: tick, id: id, kind: kind, a: a, b: b };
+    var i: int64 = 0;
+    while i < w.events.Len() {
+        let e = w.events.Get(i as int32);
+        if e.tick > tick || (e.tick == tick && e.id > id)
+                || (e.tick == tick && e.id == id && e.kind > kind) {
+            break;
+        }
+        i += 1;
+    }
+    w.events.Push(ev);
+    var j = w.events.Len() - 1;
+    while j > i {
+        w.events.Set(j as int32, w.events.Get((j - 1) as int32));
+        j -= 1;
+    }
+    w.events.Set(i as int32, ev);
+    return true;
+}
+
+pub fn WorldEventsText(w: PhysicsDebugWorld) -> string {
+    var s = "";
+    var i: int64 = 0;
+    while i < w.events.Len() {
+        let e = w.events.Get(i as int32);
+        s += ToString(e.tick) + ":" + ToString(e.id) + ":" + e.kind
+            + ":" + ToString(e.a) + ":" + ToString(e.b) + "|";
+        i += 1;
+    }
+    return s;
+}
+
+pub fn WorldDraw(w: PhysicsDebugWorld, img: image.Image, v: DebugView,
+                 c: DebugCam3D, scratch: DebugScratch,
+                 stats: PhysicsDebugStats) -> int64 {
+    let painted = PhysicsDebugRender(img, w.current, v, c, scratch, stats);
+    stats.tick = w.tick;
+    return painted;
+}
+
+pub fn WorldText(w: PhysicsDebugWorld) -> string {
+    return "tick=" + ToString(w.tick)
+        + " cursor=" + ToString(w.cursor)
+        + " frames=" + ToString(w.frames.Len() as int64)
+        + " events=" + ToString(w.events.Len() as int64)
+        + " bodies=" + ToString(w.current.bodies.Len() as int64)
+        + " rejected=" + ToString(w.rejected);
+}
+
+// ---------------------------------------------------------------------------
+// PhysicsComponentBridge: explicit entity -> body mapping, read-only Component
+// ---------------------------------------------------------------------------
+
+pub class BridgeEntry {
+    entity: int64;
+    local_id: int64;
+    body: int64;
+    kind: string;
+}
+
+pub class BodyTransform {
+    body: int64;
+    x: int64;
+    y: int64;
+    z: int64;
+}
+
+pub class PhysicsComponentBridge {
+    entries: List<BridgeEntry>;
+    transforms: List<BodyTransform>;
+    attached: int64;
+    detached: int64;
+    synced: int64;
+    rejected: int64;
+}
+
+pub fn BridgeNew() -> PhysicsComponentBridge {
+    return new PhysicsComponentBridge {
+        entries: List.New(), transforms: List.New(),
+        attached: 0, detached: 0, synced: 0, rejected: 0,
+    };
+}
+
+fn bridge_entity_index(b: PhysicsComponentBridge, entity: int64) -> int64 {
+    var i: int64 = 0;
+    while i < b.entries.Len() {
+        if b.entries.Get(i as int32).entity == entity { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn bridge_body_index(b: PhysicsComponentBridge, body: int64) -> int64 {
+    var i: int64 = 0;
+    while i < b.entries.Len() {
+        if b.entries.Get(i as int32).body == body { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn transform_index(b: PhysicsComponentBridge, body: int64) -> int64 {
+    var i: int64 = 0;
+    while i < b.transforms.Len() {
+        if b.transforms.Get(i as int32).body == body { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn BridgeAttach(b: PhysicsComponentBridge, entity: int64, body: int64, kind: string) -> bool {
+    if entity < 0 || body < 0 {
+        b.rejected += 1;
+        return false;
+    }
+    if bridge_entity_index(b, entity) >= 0 || bridge_body_index(b, body) >= 0 {
+        b.rejected += 1;
+        return false;
+    }
+    b.entries.Push(new BridgeEntry { entity: entity, local_id: -1, body: body, kind: kind });
+    b.transforms.Push(new BodyTransform { body: body, x: 0, y: 0, z: 0 });
+    b.attached += 1;
+    return true;
+}
+
+pub fn BridgeAttachPrefab(b: PhysicsComponentBridge, inst: prefab.PrefabInstance,
+                          local_id: int64, body: int64, kind: string) -> bool {
+    if local_id < 0 || body < 0 {
+        b.rejected += 1;
+        return false;
+    }
+    let j = prefab.instance_find(inst, local_id);
+    if j < 0 {
+        b.rejected += 1;
+        return false;
+    }
+    let entity = inst.entries.Get(j as int32).live_id;
+    if !BridgeAttach(b, entity, body, kind) { return false; }
+    b.entries.Get((b.entries.Len() - 1) as int32).local_id = local_id;
+    return true;
+}
+
+pub fn BridgeDetach(b: PhysicsComponentBridge, entity: int64) -> bool {
+    let i = bridge_entity_index(b, entity);
+    if i < 0 {
+        b.rejected += 1;
+        return false;
+    }
+    let body = b.entries.Get(i as int32).body;
+    b.entries.Remove(i as int32);
+    let t = transform_index(b, body);
+    if t >= 0 { b.transforms.Remove(t as int32); }
+    b.detached += 1;
+    return true;
+}
+
+pub fn BridgeBodyOf(b: PhysicsComponentBridge, entity: int64) -> int64 {
+    let i = bridge_entity_index(b, entity);
+    if i < 0 { return -1; }
+    return b.entries.Get(i as int32).body;
+}
+
+pub fn BridgeEntityOf(b: PhysicsComponentBridge, body: int64) -> int64 {
+    let i = bridge_body_index(b, body);
+    if i < 0 { return -1; }
+    return b.entries.Get(i as int32).entity;
+}
+
+pub fn BridgeCount(b: PhysicsComponentBridge) -> int64 { return b.entries.Len() as int64; }
+
+pub fn BridgeTransformOf(b: PhysicsComponentBridge, body: int64) -> BodyTransform {
+    let i = transform_index(b, body);
+    if i < 0 { return new BodyTransform { body: -1, x: 0, y: 0, z: 0 }; }
+    return b.transforms.Get(i as int32);
+}
+
+pub fn BridgeCloneForInstance(base: PhysicsComponentBridge,
+                              inst: prefab.PrefabInstance) -> PhysicsComponentBridge {
+    let out = BridgeNew();
+    var i: int64 = 0;
+    while i < base.entries.Len() {
+        let e = base.entries.Get(i as int32);
+        var entity = e.entity;
+        if e.local_id >= 0 {
+            let j = prefab.instance_find(inst, e.local_id);
+            if j < 0 {
+                out.rejected += 1;
+                i += 1;
+            } else {
+                entity = inst.entries.Get(j as int32).live_id;
+                BridgeAttach(out, entity, e.body, e.kind);
+                out.entries.Get((out.entries.Len() - 1) as int32).local_id = e.local_id;
+                i += 1;
+            }
+        } else {
+            BridgeAttach(out, entity, e.body, e.kind);
+            i += 1;
+        }
+    }
+    return out;
+}
+
+// Read-only Component API. The float64 prop bag is converted to Q16.16 at this
+// boundary only; no physics decision ever sees a float.
+pub fn BridgeSyncFromRegistry(b: PhysicsComponentBridge, r: component.ComponentRegistry,
+                              kind: string, xn: string, yn: string, zn: string) -> int64 {
+    var done: int64 = 0;
+    var i: int64 = 0;
+    while i < b.entries.Len() {
+        let e = b.entries.Get(i as int32);
+        let c = component.reg_get(r, e.entity, kind);
+        if c.entity() != e.entity || c.kind() != kind {
+            b.rejected += 1;
+            i += 1;
+        } else {
+            let n = c.prop_count();
+            var ix: int64 = -1;
+            var iy: int64 = -1;
+            var iz: int64 = -1;
+            var p: int64 = 0;
+            while p < n {
+                let nm = c.prop_name(p);
+                if nm == xn { ix = p; }
+                if nm == yn { iy = p; }
+                if nm == zn { iz = p; }
+                p += 1;
+            }
+            let t = transform_index(b, e.body);
+            if t < 0 || ix < 0 || iy < 0 || iz < 0 {
+                b.rejected += 1;
+            } else {
+                let tr = b.transforms.Get(t as int32);
+                tr.x = FixedFromF64(c.prop_f64(ix));
+                tr.y = FixedFromF64(c.prop_f64(iy));
+                tr.z = FixedFromF64(c.prop_f64(iz));
+                done += 1;
+            }
+            i += 1;
+        }
+    }
+    b.synced += done;
+    return done;
+}
+
+pub fn BridgeText(b: PhysicsComponentBridge) -> string {
+    return "entries=" + ToString(b.entries.Len() as int64)
+        + " attached=" + ToString(b.attached)
+        + " detached=" + ToString(b.detached)
+        + " synced=" + ToString(b.synced)
+        + " rejected=" + ToString(b.rejected);
+}
+
+// ---------------------------------------------------------------------------
+// AnimatorBridge: read-only Animator -> fixed-point kinematic input
+// ---------------------------------------------------------------------------
+
+pub class KinematicTarget {
+    body: int64;
+    valid: bool;
+    x_fixed: int64;
+    y_fixed: int64;
+    z_fixed: int64;
+    yaw_fixed: int64;      // Q16.16 degrees
+    radius_fixed: int64;
+    height_fixed: int64;
+}
+
+pub fn KinematicTargetNew(body: int64) -> KinematicTarget {
+    return new KinematicTarget {
+        body: body, valid: false,
+        x_fixed: 0, y_fixed: 0, z_fixed: 0, yaw_fixed: 0,
+        radius_fixed: 0, height_fixed: 0,
+    };
+}
+
+// Animator emits 1/1000 units; convert once into Q16.16 for the physics side.
+fn anim_q(v: int64) -> int64 { return v * FixedScale / AnimScale; }
+
+pub fn AnimatorBridgeSample(st: anim.AnimatorState, body: int64,
+                            root_bone: string, root_prop: string,
+                            out: KinematicTarget) -> bool {
+    out.valid = false;
+    out.body = body;
+    let pose = anim.AnimatorPose(st);
+    let n = anim.AnimPoseCount(pose);
+    var i: int64 = 0;
+    while i < n {
+        let e = anim.AnimPoseAt(pose, i);
+        if e.bone == root_bone && e.property == root_prop {
+            out.x_fixed = anim_q(e.x);
+            out.y_fixed = anim_q(e.y);
+            out.z_fixed = anim_q(e.z);
+            out.yaw_fixed = anim_q(e.angle);
+            out.valid = true;
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn AnimatorBridgeSetCapsule(out: KinematicTarget, radius_anim: int64,
+                                height_anim: int64) {
+    out.radius_fixed = anim_q(radius_anim);
+    out.height_fixed = anim_q(height_anim);
+}
+
+pub fn AnimatorBridgeText(t: KinematicTarget) -> string {
+    return "body=" + ToString(t.body)
+        + " valid=" + ToString(t.valid)
+        + " x=" + ToString(t.x_fixed)
+        + " y=" + ToString(t.y_fixed)
+        + " z=" + ToString(t.z_fixed)
+        + " yaw=" + ToString(t.yaw_fixed)
+        + " radius=" + ToString(t.radius_fixed)
+        + " height=" + ToString(t.height_fixed);
+}
+// ---------------------------------------------------------------------------
+// render / physics decoupling: fixed tick in, interpolated alpha out
+// ---------------------------------------------------------------------------
+
+// Accumulator lives in the caller (render loop). alpha is Q16.16 in [0, 1].
+// RenderSample is caller-owned and reused: sampling never steps physics and
+// never allocates after the first warm-up pass.
+pub class RenderSample {
+    scene: DebugScene;
+    alpha: int64;
+}
+
+pub fn RenderSampleNew() -> RenderSample {
+    return new RenderSample { scene: SceneNew(), alpha: 0 };
+}
+
+fn clamp_alpha(a: int64) -> int64 {
+    var x = a;
+    if x < 0 { x = 0; }
+    if x > FixedScale { x = FixedScale; }
+    return x;
+}
+
+fn lerpq(a: int64, b: int64, alpha: int64) -> int64 {
+    return a + (b - a) * alpha / FixedScale;
+}
+
+fn blank_shape() -> ShapeSnapshot {
+    return new ShapeSnapshot { body: -1, kind: 0, x: 0, y: 0, z: 0,
+        r: 0, hw: 0, hh: 0, depth: 0, angle: 0 };
+}
+
+fn blank_contact() -> ContactSnapshot {
+    return new ContactSnapshot { a: -1, b: -1, tick: 0, x: 0, y: 0, z: 0,
+        nx: 0, ny: 0, depth: 0 };
+}
+
+fn blank_manifold() -> ManifoldSnapshot {
+    return new ManifoldSnapshot { a: -1, b: -1, tick: 0, contact_from: 0, contact_count: 0 };
+}
+
+fn blank_ray() -> RaySnapshot {
+    return new RaySnapshot { id: -1, tick: 0, hit: false,
+        x0: 0, y0: 0, z0: 0, x1: 0, y1: 0, z1: 0,
+        hx: 0, hy: 0, hz: 0, body: -1 };
+}
+
+fn body_at(sc: DebugScene, i: int64) -> BodySnapshot {
+    while sc.bodies.Len() <= i { sc.bodies.Push(blank_body()); }
+    return sc.bodies.Get(i as int32);
+}
+
+fn shape_at(sc: DebugScene, i: int64) -> ShapeSnapshot {
+    while sc.shapes.Len() <= i { sc.shapes.Push(blank_shape()); }
+    return sc.shapes.Get(i as int32);
+}
+
+fn contact_at(sc: DebugScene, i: int64) -> ContactSnapshot {
+    while sc.contacts.Len() <= i { sc.contacts.Push(blank_contact()); }
+    return sc.contacts.Get(i as int32);
+}
+
+fn manifold_at(sc: DebugScene, i: int64) -> ManifoldSnapshot {
+    while sc.manifolds.Len() <= i { sc.manifolds.Push(blank_manifold()); }
+    return sc.manifolds.Get(i as int32);
+}
+
+fn ray_at(sc: DebugScene, i: int64) -> RaySnapshot {
+    while sc.rays.Len() <= i { sc.rays.Push(blank_ray()); }
+    return sc.rays.Get(i as int32);
+}
+
+fn copy_body(a: BodySnapshot, o: BodySnapshot) {
+    o.id = a.id; o.x = a.x; o.y = a.y; o.z = a.z;
+    o.vx = a.vx; o.vy = a.vy; o.vz = a.vz; o.angle = a.angle;
+    o.is_static = a.is_static; o.is_kinematic = a.is_kinematic;
+    o.is_sleeping = a.is_sleeping; o.is_trigger = a.is_trigger;
+}
+
+fn copy_shape(a: ShapeSnapshot, o: ShapeSnapshot) {
+    o.body = a.body; o.kind = a.kind; o.x = a.x; o.y = a.y; o.z = a.z;
+    o.r = a.r; o.hw = a.hw; o.hh = a.hh; o.depth = a.depth; o.angle = a.angle;
+}
+
+fn copy_contact(a: ContactSnapshot, o: ContactSnapshot) {
+    o.a = a.a; o.b = a.b; o.tick = a.tick; o.x = a.x; o.y = a.y; o.z = a.z;
+    o.nx = a.nx; o.ny = a.ny; o.depth = a.depth;
+}
+
+fn copy_manifold(a: ManifoldSnapshot, o: ManifoldSnapshot) {
+    o.a = a.a; o.b = a.b; o.tick = a.tick;
+    o.contact_from = a.contact_from; o.contact_count = a.contact_count;
+}
+
+fn copy_ray(a: RaySnapshot, o: RaySnapshot) {
+    o.id = a.id; o.tick = a.tick; o.hit = a.hit; o.body = a.body;
+    o.x0 = a.x0; o.y0 = a.y0; o.z0 = a.z0;
+    o.x1 = a.x1; o.y1 = a.y1; o.z1 = a.z1;
+    o.hx = a.hx; o.hy = a.hy; o.hz = a.hz;
+}
+
+fn mix_hash(h: int64, v: int64) -> int64 {
+    var x = v % 9007199254740881;
+    if x < 0 { x += 9007199254740881; }
+    let t = png.xor32(h, x);
+    return t * 1099511628211 % 9007199254740881;
+}
+
+fn bool_i(v: bool) -> int64 {
+    if v { return 1; }
+    return 0;
+}
+
+// Fill the caller-owned sample with interpolated fixed-point snapshots between
+// the two adjacent recorded physics frames. Never calls Step, never reads time.
+pub fn WorldSampleInto(w: PhysicsDebugWorld, alpha: int64, sample: RenderSample) {
+    sample.alpha = clamp_alpha(alpha);
+    let out = sample.scene;
+    if w.frames.Len() == 0 {
+        out.bodies.Clear(); out.shapes.Clear(); out.contacts.Clear();
+        out.manifolds.Clear(); out.rays.Clear();
+        return;
+    }
+    let i = frame_at_or_before(w, w.cursor);
+    var idx = i;
+    if idx < 0 { idx = 0; }
+    // Render interpolates between the previous physics snapshot and the one
+    // at the current cursor. Accumulator alpha is the fraction between them.
+    let b = w.frames.Get(idx as int32).scene;
+    var a = b;
+    if idx > 0 {
+        a = w.frames.Get((idx - 1) as int32).scene;
+    }
+    let al = sample.alpha;
+
+    var n = a.bodies.Len();
+    if b.bodies.Len() > n { n = b.bodies.Len(); }
+    var k: int64 = 0;
+    while k < n {
+        let o = body_at(out, k);
+        if k < a.bodies.Len() && k < b.bodies.Len() {
+            let x = a.bodies.Get(k as int32);
+            let y = b.bodies.Get(k as int32);
+            o.id = x.id;
+            o.x = lerpq(x.x, y.x, al);
+            o.y = lerpq(x.y, y.y, al);
+            o.z = lerpq(x.z, y.z, al);
+            o.vx = lerpq(x.vx, y.vx, al);
+            o.vy = lerpq(x.vy, y.vy, al);
+            o.vz = lerpq(x.vz, y.vz, al);
+            o.angle = lerpq(x.angle, y.angle, al);
+            o.is_static = x.is_static;
+            o.is_kinematic = x.is_kinematic;
+            o.is_sleeping = x.is_sleeping;
+            o.is_trigger = x.is_trigger;
+        } else if k < a.bodies.Len() {
+            copy_body(a.bodies.Get(k as int32), o);
+        } else {
+            copy_body(b.bodies.Get(k as int32), o);
+        }
+        k += 1;
+    }
+    while out.bodies.Len() > n { out.bodies.Remove(out.bodies.Len() - 1); }
+
+    n = a.shapes.Len();
+    if b.shapes.Len() > n { n = b.shapes.Len(); }
+    k = 0;
+    while k < n {
+        let o = shape_at(out, k);
+        if k < a.shapes.Len() && k < b.shapes.Len() {
+            let x = a.shapes.Get(k as int32);
+            let y = b.shapes.Get(k as int32);
+            o.body = x.body; o.kind = x.kind;
+            o.x = lerpq(x.x, y.x, al);
+            o.y = lerpq(x.y, y.y, al);
+            o.z = lerpq(x.z, y.z, al);
+            o.r = lerpq(x.r, y.r, al);
+            o.hw = lerpq(x.hw, y.hw, al);
+            o.hh = lerpq(x.hh, y.hh, al);
+            o.depth = lerpq(x.depth, y.depth, al);
+            o.angle = lerpq(x.angle, y.angle, al);
+        } else if k < a.shapes.Len() {
+            copy_shape(a.shapes.Get(k as int32), o);
+        } else {
+            copy_shape(b.shapes.Get(k as int32), o);
+        }
+        k += 1;
+    }
+    while out.shapes.Len() > n { out.shapes.Remove(out.shapes.Len() - 1); }
+
+    n = a.contacts.Len();
+    if b.contacts.Len() > n { n = b.contacts.Len(); }
+    k = 0;
+    while k < n {
+        let o = contact_at(out, k);
+        if k < a.contacts.Len() && k < b.contacts.Len() {
+            let x = a.contacts.Get(k as int32);
+            let y = b.contacts.Get(k as int32);
+            o.a = x.a; o.b = x.b; o.tick = x.tick;
+            o.x = lerpq(x.x, y.x, al);
+            o.y = lerpq(x.y, y.y, al);
+            o.z = lerpq(x.z, y.z, al);
+            o.nx = lerpq(x.nx, y.nx, al);
+            o.ny = lerpq(x.ny, y.ny, al);
+            o.depth = lerpq(x.depth, y.depth, al);
+        } else if k < a.contacts.Len() {
+            copy_contact(a.contacts.Get(k as int32), o);
+        } else {
+            copy_contact(b.contacts.Get(k as int32), o);
+        }
+        k += 1;
+    }
+    while out.contacts.Len() > n { out.contacts.Remove(out.contacts.Len() - 1); }
+
+    n = a.manifolds.Len();
+    if b.manifolds.Len() > n { n = b.manifolds.Len(); }
+    k = 0;
+    while k < n {
+        let o = manifold_at(out, k);
+        if k < a.manifolds.Len() && k < b.manifolds.Len() {
+            let x = a.manifolds.Get(k as int32);
+            let y = b.manifolds.Get(k as int32);
+            o.a = x.a; o.b = x.b;
+            o.tick = x.tick;
+            o.contact_from = x.contact_from;
+            o.contact_count = x.contact_count;
+        } else if k < a.manifolds.Len() {
+            copy_manifold(a.manifolds.Get(k as int32), o);
+        } else {
+            copy_manifold(b.manifolds.Get(k as int32), o);
+        }
+        k += 1;
+    }
+    while out.manifolds.Len() > n { out.manifolds.Remove(out.manifolds.Len() - 1); }
+
+    n = a.rays.Len();
+    if b.rays.Len() > n { n = b.rays.Len(); }
+    k = 0;
+    while k < n {
+        let o = ray_at(out, k);
+        if k < a.rays.Len() && k < b.rays.Len() {
+            let x = a.rays.Get(k as int32);
+            let y = b.rays.Get(k as int32);
+            o.id = x.id; o.tick = x.tick; o.hit = x.hit; o.body = x.body;
+            o.x0 = lerpq(x.x0, y.x0, al);
+            o.y0 = lerpq(x.y0, y.y0, al);
+            o.z0 = lerpq(x.z0, y.z0, al);
+            o.x1 = lerpq(x.x1, y.x1, al);
+            o.y1 = lerpq(x.y1, y.y1, al);
+            o.z1 = lerpq(x.z1, y.z1, al);
+            o.hx = lerpq(x.hx, y.hx, al);
+            o.hy = lerpq(x.hy, y.hy, al);
+            o.hz = lerpq(x.hz, y.hz, al);
+        } else if k < a.rays.Len() {
+            copy_ray(a.rays.Get(k as int32), o);
+        } else {
+            copy_ray(b.rays.Get(k as int32), o);
+        }
+        k += 1;
+    }
+    while out.rays.Len() > n { out.rays.Remove(out.rays.Len() - 1); }
+}
+
+// Render-loop entry: alpha comes from accumulator / fixed_tick, never from a
+// physics dt_seconds. Physics tick/cursor remain untouched.
+pub fn WorldDrawInterp(w: PhysicsDebugWorld, img: image.Image, alpha: int64,
+                       v: DebugView, c: DebugCam3D, scratch: DebugScratch,
+                       stats: PhysicsDebugStats, sample: RenderSample) -> int64 {
+    WorldSampleInto(w, alpha, sample);
+    let painted = PhysicsDebugRender(img, sample.scene, v, c, scratch, stats);
+    stats.tick = w.tick;
+    return painted;
+}
+
+// NetSync proof number: deterministic FNV over tick, cursor, all fixed-point
+// snapshots and events. Two editor instances compare this value + PNG hash.
+pub fn WorldHash(w: PhysicsDebugWorld) -> int64 {
+    var h: int64 = 1469598103934665603;
+    h = mix_hash(h, w.tick);
+    h = mix_hash(h, w.cursor);
+    h = mix_hash(h, w.frames.Len() as int64);
+    h = mix_hash(h, w.events.Len() as int64);
+    h = mix_hash(h, bool_i(w.current.bodies.Len() >= 0));
+    var i: int64 = 0;
+    while i < w.frames.Len() {
+        let f = w.frames.Get(i as int32);
+        h = mix_hash(h, f.tick);
+        h = mix_hash(h, f.scene.bodies.Len() as int64);
+        h = mix_hash(h, f.scene.shapes.Len() as int64);
+        h = mix_hash(h, f.scene.contacts.Len() as int64);
+        h = mix_hash(h, f.scene.manifolds.Len() as int64);
+        h = mix_hash(h, f.scene.rays.Len() as int64);
+        var j: int64 = 0;
+        while j < f.scene.bodies.Len() {
+            let b = f.scene.bodies.Get(j as int32);
+            h = mix_hash(h, b.id); h = mix_hash(h, b.x);
+            h = mix_hash(h, b.y); h = mix_hash(h, b.z);
+            h = mix_hash(h, b.vx); h = mix_hash(h, b.vy); h = mix_hash(h, b.vz);
+            h = mix_hash(h, b.angle);
+            h = mix_hash(h, bool_i(b.is_static)); h = mix_hash(h, bool_i(b.is_kinematic));
+            h = mix_hash(h, bool_i(b.is_sleeping)); h = mix_hash(h, bool_i(b.is_trigger));
+            j += 1;
+        }
+        j = 0;
+        while j < f.scene.contacts.Len() {
+            let ct = f.scene.contacts.Get(j as int32);
+            h = mix_hash(h, ct.a); h = mix_hash(h, ct.b); h = mix_hash(h, ct.tick);
+            h = mix_hash(h, ct.x); h = mix_hash(h, ct.y); h = mix_hash(h, ct.z);
+            h = mix_hash(h, ct.nx); h = mix_hash(h, ct.ny); h = mix_hash(h, ct.depth);
+            j += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < w.events.Len() {
+        let e = w.events.Get(i as int32);
+        h = mix_hash(h, e.tick); h = mix_hash(h, e.id);
+        h = mix_hash(h, e.a); h = mix_hash(h, e.b);
+        i += 1;
+    }
+    return h;
+}

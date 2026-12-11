@@ -1,0 +1,311 @@
+// BlackEngine - frame debugger tests. Small 64x48 snapshot, no game, no GPU.
+// Run single file only (never the whole suite):
+//   wang test tests\frame_debugger.test.wang -j 1
+//   wang test tests\frame_debugger.test.wang -j 1 --native
+
+import "../src/tools/frame_debugger.wang" as fd;
+import "../src/core/image.wang" as image;
+import "../src/core/png.wang" as png;
+import fs;
+
+@version("1")
+
+fn isolate_path() -> string {
+    return "build/shots/frame-debugger-isolate.png";
+}
+
+
+// AOT has neither List.Join nor byte[]; a 9 KB hex string built by repeated
+// concatenation is small enough to stay linear in practice (see docs).
+fn hex_pair(v: int64) -> string {
+    let digits = "0123456789abcdef";
+    var x = v % 256;
+    if x < 0 { x = x + 256; }
+    return digits.Substr((x / 16) as int32, 1) + digits.Substr((x % 16) as int32, 1);
+}
+
+fn write_png_linear(img: image.Image, path: string) {
+    let bytes = png.encode(img.w, img.h, img.rgb);
+    var hex = "";
+    var i: int64 = 0;
+    while i < bytes.Len() {
+        hex = hex + hex_pair(bytes.Get(i as int32));
+        i += 1;
+    }
+    fs.write_bytes(path, hex);
+}
+
+@test("capture records explicit draw state")
+fn capture_records_draw_state() {
+    let cap = fd.DemoCapture();
+    AssertEq(fd.CaptureValidate(cap), "");
+    AssertEq(fd.CaptureCount(cap), 4);
+    AssertEq(cap.added, 4);
+    AssertEq(cap.rejected, 0);
+    AssertEq(cap.frame, 7);
+    AssertEq(cap.width, 64);
+    AssertEq(cap.height, 48);
+
+    let e0 = fd.CaptureDrawAt(cap, 0);
+    AssertEq(e0.found, true);
+    AssertEq(e0.pass, "shadow");
+    AssertEq(e0.draw_id, 1);
+    AssertEq(e0.verts, 3);
+    AssertEq(e0.indices, 3);
+    AssertEq(e0.pipeline_id, "shadow-depth");
+    AssertEq(e0.shader_id, "depth-only");
+    AssertEq(e0.target_name, "shadow-map");
+    AssertEq(e0.viewport.w, 64);
+    AssertEq(e0.scissor.h, 48);
+    AssertEq(e0.blend, "off");
+    AssertEq(e0.depth, "less-write");
+    AssertEq(e0.geometry.Len(), 3);
+    AssertEq(e0.index_data.Len(), 3);
+
+    let e3 = fd.CaptureDrawAt(cap, 3);
+    AssertEq(e3.pass, "ui");
+    AssertEq(e3.blend, "alpha");
+    AssertEq(e3.depth, "always");
+    AssertEq(e3.cull, "none");
+    AssertEq(e3.scissor.x, 6);
+    AssertEq(e3.scissor.y, 6);
+    AssertEq(e3.scissor.w, 40);
+    AssertEq(e3.scissor.h, 28);
+}
+
+@test("invalid draws are rejected explicitly")
+fn invalid_draws_rejected() {
+    let cap = fd.CaptureNew(1, 64, 48);
+    let img = image.image_new(64, 48);
+    let geom = fd.DemoTriangle(8.0, 8.0, 48.0, 48.0, 88.0, 8.0);
+    let idx: List<int64> = List.New();
+    idx.Push(0);
+    idx.Push(1);
+    idx.Push(2);
+
+    let bad_id = fd.DrawDescNew("scene", -1, img, "main", 1, geom, idx);
+    Assert(fd.CaptureAdd(cap, bad_id).Contains("draw id"));
+    let bad_count = fd.DrawDescNew("scene", 1, img, "main", 1, geom, idx);
+    bad_count.verts = -3;
+    Assert(fd.CaptureAdd(cap, bad_count).Contains("counts"));
+    let bad_sc = fd.DrawDescNew("scene", 1, img, "main", 1, geom, idx);
+    bad_sc.scissor = fd.Rect(50, 40, 40, 40);
+    Assert(fd.CaptureAdd(cap, bad_sc).Contains("scissor outside"));
+    let bad_size = fd.DrawDescNew("scene", 1, img, "main", 1, geom, idx);
+    bad_size.viewport = fd.Rect(0, 0, 0, 10);
+    Assert(fd.CaptureAdd(cap, bad_size).Contains("positive size"));
+    AssertEq(fd.CaptureCount(cap), 0);
+    AssertEq(cap.rejected, 4);
+
+    let good = fd.DrawDescNew("scene", 1, img, "main", 1, geom, idx);
+    AssertEq(fd.CaptureAdd(cap, good), "");
+    let dup = fd.DrawDescNew("scene", 1, img, "main", 1, geom, idx);
+    Assert(fd.CaptureAdd(cap, dup).Contains("duplicate"));
+    AssertEq(fd.CaptureCount(cap), 1);
+    AssertEq(cap.rejected, 5);
+}
+
+@test("step next and step prev return new cursor state")
+fn step_navigation_is_pure() {
+    let cap = fd.DemoCapture();
+    let start = fd.DebuggerNew();
+    AssertEq(start.ok, true);
+    AssertEq(start.index, -1);
+
+    let s0 = fd.StepNext(cap, start);
+    AssertEq(s0.index, 0);
+    AssertEq(start.index, -1); // original untouched
+    let s1 = fd.StepNext(cap, s0);
+    let s2 = fd.StepNext(cap, s1);
+    let s3 = fd.StepNext(cap, s2);
+    AssertEq(s3.index, 3);
+    let s4 = fd.StepNext(cap, s3);
+    AssertEq(s4.index, 3); // clamp at end, no wrap
+    AssertEq(s3.index, 3);
+
+    let p0 = fd.StepPrev(cap, s4);
+    AssertEq(p0.index, 2);
+    let p1 = fd.StepPrev(cap, p0);
+    let p2 = fd.StepPrev(cap, p1);
+    let p3 = fd.StepPrev(cap, p2);
+    AssertEq(p3.index, -1);
+    let p4 = fd.StepPrev(cap, p3);
+    AssertEq(p4.index, -1); // clamp before first
+    AssertEq(s4.index, 3);
+
+    let ev = fd.DebuggerDraw(cap, s2);
+    AssertEq(ev.found, true);
+    AssertEq(ev.draw_id, 3);
+    Assert(fd.DebuggerDescribe(cap, s2).Contains("draw=3"));
+    Io.Println(fd.DebuggerDescribe(cap, s2));
+}
+
+@test("goto draw, pass filter and toggle stay pure")
+fn goto_filter_toggle() {
+    let cap = fd.DemoCapture();
+    let start = fd.DebuggerNew();
+    let g = fd.GotoDraw(cap, start, 3);
+    AssertEq(g.ok, true);
+    AssertEq(g.index, 2);
+    AssertEq(fd.DebuggerDraw(cap, g).draw_id, 3);
+    AssertEq(start.index, -1);
+
+    let filtered = fd.FilterByPass(cap, g, "scene");
+    AssertEq(filtered.ok, true);
+    AssertEq(fd.DebuggerDraw(cap, filtered).draw_id, 2);
+    AssertEq(fd.VisibleCount(cap, filtered), 2);
+    let f1 = fd.StepNext(cap, filtered);
+    AssertEq(fd.DebuggerDraw(cap, f1).draw_id, 3);
+    let f2 = fd.StepNext(cap, f1);
+    AssertEq(f2.index, f1.index); // filtered clamp
+    AssertEq(g.pass_filter, ""); // original untouched
+
+    let hidden = fd.ToggleDraw(cap, filtered, 2);
+    AssertEq(fd.VisibleCount(cap, hidden), 1);
+    AssertEq(fd.DebuggerDraw(cap, hidden).draw_id, 3);
+    let restored = fd.ToggleDraw(cap, hidden, 2);
+    AssertEq(fd.VisibleCount(cap, restored), 2);
+    AssertEq(filtered.hidden.Len(), 0); // original untouched
+
+    let iso = fd.ToggleIsolate(restored);
+    AssertEq(iso.isolated, true);
+    AssertEq(restored.isolated, false);
+}
+
+@test("isolate draws a non-black deterministic image")
+fn isolate_nonblack_hash() {
+    let cap = fd.DemoCapture();
+    let scratch = fd.ScratchNew(64, 48);
+    let a = fd.Isolate(cap, 2, scratch);
+    AssertEq(a.ok, true);
+    AssertEq(a.error, "");
+    AssertEq(a.draw_id, 2);
+    AssertEq(a.pass, "scene");
+    AssertEq(a.w, 64);
+    AssertEq(a.h, 48);
+    Assert(a.nonblack > 0);
+    Assert(a.hash != 0);
+    Assert(a.triangles >= 1);
+
+    let b = fd.Isolate(cap, 2, scratch);
+    AssertEq(b.nonblack, a.nonblack);
+    AssertEq(b.hash, a.hash);
+    Io.Println("isolate draw=2 nonblack=" + image.int_text(a.nonblack, "0123456789")
+        + " hash=" + ToString(a.hash));
+}
+
+@test("isolate proof compares nonblack and hash")
+fn isolate_proof() {
+    let cap = fd.DemoCapture();
+    let scratch = fd.ScratchNew(64, 48);
+    let first = fd.Isolate(cap, 2, scratch);
+    // Exact values measured on both interpreter and native (2026-12-11).
+    AssertEq(first.nonblack, 900);
+    AssertEq(first.hash, -7431175640292025);
+    let p = fd.ProveIsolate(cap, 2, scratch, 900, -7431175640292025);
+    AssertEq(p.ok, true);
+    AssertEq(p.error, "");
+    AssertEq(p.nonblack, first.nonblack);
+    AssertEq(p.hash, first.hash);
+    AssertEq(p.expect_nonblack, first.nonblack);
+    AssertEq(p.expect_hash, first.hash);
+
+    let bad = fd.ProveIsolate(cap, 2, scratch, 1, 1);
+    AssertEq(bad.ok, false);
+    Assert(bad.error.Contains("nonblack mismatch"));
+    Assert(bad.error.Contains("hash mismatch"));
+}
+
+@test("missing draw is rejected by isolate and goto")
+fn out_of_range_rejected() {
+    let cap = fd.DemoCapture();
+    let scratch = fd.ScratchNew(64, 48);
+    let r = fd.Isolate(cap, 999, scratch);
+    AssertEq(r.ok, false);
+    Assert(r.error.Contains("not found"));
+    AssertEq(r.nonblack, 0);
+
+    let g = fd.GotoDraw(cap, fd.DebuggerNew(), 999);
+    AssertEq(g.ok, false);
+    Assert(g.error.Contains("not found"));
+    AssertEq(g.index, -1);
+    AssertEq(fd.DebuggerDraw(cap, g).found, false);
+    AssertEq(fd.CaptureDrawAt(cap, 99).found, false);
+    AssertEq(fd.CaptureDrawAt(cap, -1).found, false);
+
+    let scene = fd.FilterByPass(cap, fd.DebuggerNew(), "scene");
+    let ghost = fd.GotoDraw(cap, scene, 1); // shadow draw while filtering scene
+    AssertEq(ghost.ok, false);
+    Assert(ghost.error.Contains("not found"));
+}
+
+@test("report text is deterministic with summary stats")
+fn report_deterministic() {
+    let cap = fd.DemoCapture();
+    let t1 = fd.ReportText(cap);
+    let t2 = fd.ReportText(cap);
+    AssertEq(t1, t2);
+    let r = fd.BuildReport(cap);
+    AssertEq(r.draws, 4);
+    AssertEq(r.verts, 12);
+    AssertEq(r.indices, 12);
+    AssertEq(r.tris, 4);
+    AssertEq(r.passes, 3);
+    AssertEq(r.bytes, t1.Len());
+    Assert(t1.StartsWith("FRAME-DEBUGGER v1"));
+    Assert(t1.Contains("pass=shadow"));
+    Assert(t1.Contains("pass=scene"));
+    Assert(t1.Contains("pass=ui"));
+    Assert(t1.Contains("SUMMARY frame=7"));
+    Assert(t1.Contains("bytes=" + image.int_text(t1.Len(), "0123456789")));
+    Io.Println(t1);
+}
+
+@test("PNG isolate has signature and non-black pixels")
+fn png_signature_nonblack() {
+    fs.mkdir_all("build/shots");
+    let cap = fd.DemoCapture();
+    let scratch = fd.ScratchNew(64, 48);
+    let a = fd.Isolate(cap, 2, scratch);
+    AssertEq(a.ok, true);
+    write_png_linear(a.img, isolate_path());
+    // Fs.Exists is unsupported by AOT; the read-back below proves presence.
+    let hex = fs.read_bytes(isolate_path());
+    Assert(hex.StartsWith("89504e47"));
+    Assert(hex.Len() > 114);
+
+    // Explicit PNG header proof; Fs.Exists (used by visual_verify) is not
+    // available in AOT, so read-back bytes are checked directly. Signature,
+    // IHDR, 64x48 size and 8-bit RGB are all asserted, never silently skipped.
+    AssertEq(hex.Substr(24, 8), "49484452");
+    AssertEq(hex.Substr(32, 8), "00000040");
+    AssertEq(hex.Substr(40, 8), "00000030");
+    AssertEq(hex.Substr(48, 2), "08");
+    AssertEq(hex.Substr(50, 2), "02");
+    Assert(a.nonblack > 0);
+    Io.Println("png bytes=" + image.int_text(hex.Len() / 2, "0123456789")
+        + " nonblack=" + image.int_text(a.nonblack, "0123456789")
+        + " hash=" + ToString(a.hash));
+}
+
+
+@test("preview snapshot without running the game")
+fn preview_snapshot_walkthrough() {
+    let cap = fd.DemoCapture();
+    Io.Println(fd.ReportText(cap));
+    var d = fd.DebuggerNew();
+    var i: int64 = 0;
+    while i < 4 {
+        d = fd.StepNext(cap, d);
+        Io.Println(fd.DebuggerDescribe(cap, d));
+        let scratch = fd.ScratchNew(64, 48);
+        let r = fd.Isolate(cap, fd.DebuggerDraw(cap, d).draw_id, scratch);
+        Io.Println("ISOLATE draw=" + image.int_text(r.draw_id, "0123456789")
+            + " nonblack=" + image.int_text(r.nonblack, "0123456789")
+            + " hash=" + ToString(r.hash));
+        i += 1;
+    }
+    let scene = fd.FilterByPass(cap, d, "scene");
+    Io.Println(fd.DebuggerDescribe(cap, scene));
+    AssertEq(fd.VisibleCount(cap, scene), 2);
+}

@@ -1,0 +1,349 @@
+// NetSync tests — frame sync, state sync, transports, host determinism.
+// Both ends:
+//   wang test tests\net_sync.test.wang -j 1
+//   wang test tests\net_sync.test.wang -j 1 --native
+
+import "../src/lib/net_sync.wang" as net;
+
+@version("1")
+
+fn clients_one() -> List<int64> {
+    let ids: List<int64> = List.New();
+    ids.Push(0);
+    return ids;
+}
+
+fn clients_two() -> List<int64> {
+    let ids: List<int64> = List.New();
+    ids.Push(0);
+    ids.Push(1);
+    return ids;
+}
+
+@test
+fn config_validation_and_public_ids() {
+    AssertEq(net.ModeName(net.ModeFrameSync()), "FrameSync");
+    AssertEq(net.ModeName(net.ModeStateSync()), "StateSync");
+    AssertEq(net.ModeName(net.ModeSinglePlayer()), "SinglePlayer");
+    AssertEq(net.ModeName(99), "");
+    AssertEq(net.TransportName(net.TransportLoopback()), "Loopback");
+    AssertEq(net.TransportName(net.TransportLocalDuplex()), "LocalDuplex");
+    AssertEq(net.TransportName(net.TransportSocketStub()), "SocketStub");
+    AssertEq(net.FixedScale(), 1000000);
+
+    let fs = net.ConfigNew(net.ModeFrameSync(), 60, 2, 0, 0, net.TransportLoopback());
+    AssertEq(net.ConfigValidate(fs), "");
+    let sp = net.ConfigNew(net.ModeSinglePlayer(), 60, 0, 0, 0, net.TransportLoopback());
+    AssertEq(net.ConfigValidate(sp), "");
+    let ss = net.ConfigNew(net.ModeStateSync(), 60, 0, 5, 2, net.TransportLocalDuplex());
+    AssertEq(net.ConfigValidate(ss), "");
+
+    AssertEq(net.ConfigValidate(net.ConfigNew(0, 60, 0, 0, 0, net.TransportLoopback())),
+        "net_sync: unknown sync mode");
+    AssertEq(net.ConfigValidate(net.ConfigNew(net.ModeFrameSync(), 0, 0, 0, 0, net.TransportLoopback())),
+        "net_sync: tick_rate out of range");
+    AssertEq(net.ConfigValidate(net.ConfigNew(net.ModeFrameSync(), 241, 0, 0, 0, net.TransportLoopback())),
+        "net_sync: tick_rate out of range");
+    AssertEq(net.ConfigValidate(net.ConfigNew(net.ModeFrameSync(), 60, 61, 0, 0, net.TransportLoopback())),
+        "net_sync: input_delay out of range");
+    AssertEq(net.ConfigValidate(net.ConfigNew(net.ModeFrameSync(), 60, 0, 0, 61, net.TransportLoopback())),
+        "net_sync: interp_delay out of range");
+    AssertEq(net.ConfigValidate(net.ConfigNew(net.ModeFrameSync(), 60, 0, 0, 0, 99)),
+        "net_sync: unknown transport id");
+    AssertEq(net.ConfigValidate(net.ConfigNew(net.ModeStateSync(), 60, 0, 0, 2, net.TransportLoopback())),
+        "net_sync: state sync needs snapshot_interval > 0");
+    AssertEq(net.ConfigValidate(net.ConfigNew(net.ModeFrameSync(), 60, 0, 5, 0, net.TransportLoopback())),
+        "net_sync: snapshot_interval only valid in StateSync");
+    AssertEq(net.ConfigEncode(fs), "cfg:1:60:2:0:0:1");
+}
+
+@test
+fn frame_sync_two_input_sequences_match() {
+    let cfg = net.ConfigNew(net.ModeFrameSync(), 60, 0, 0, 0, net.TransportLoopback());
+    let ia = net.HostInitNew(cfg, 7, 2);
+    let ib = net.HostInitNew(cfg, 7, 2);
+    AssertEq(ia.Ok, true);
+    AssertEq(ib.Ok, true);
+    let a = ia.Host;
+    let b = ib.Host;
+    var t: int64 = 1;
+    while (t <= 3) {
+        let f0 = net.InputNew(0, t, t, 7, t * 11, 100 + t, -200 - t);
+        let f1 = net.InputNew(1, t, t, 7, t * 13, -50 - t, 300 + t);
+        AssertEq(net.HostSubmitInput(a, f0).Ok, true);
+        AssertEq(net.HostSubmitInput(b, f0).Ok, true);
+        AssertEq(net.HostSubmitInput(a, f1).Ok, true);
+        AssertEq(net.HostSubmitInput(b, f1).Ok, true);
+        let inputs: List<net.InputFrame> = List.New();
+        inputs.Push(f1);
+        inputs.Push(f0);
+        let ra = net.HostStep(a, t, inputs);
+        let rb = net.HostStep(b, t, inputs);
+        AssertEq(ra.Ok, true);
+        AssertEq(rb.Ok, true);
+        AssertEq(ra.Hash, rb.Hash);
+        t += 1;
+    }
+    AssertEq(net.HostFrameHashAt(a, 3), net.HostFrameHashAt(b, 3));
+    AssertEq(net.HostFrameHashAt(a, 3) > 0, true);
+    AssertEq(net.HostDigest(a), net.HostDigest(b));
+    AssertEq(net.HostEvents(a).Len(), net.HostEvents(b).Len());
+    AssertEq(net.HostEvents(a).Get(0 as int32).Sequence, 0);
+    AssertEq(net.HostEvents(a).Get(2 as int32).Sequence, 2);
+}
+
+@test
+fn frame_sync_out_of_order_fill_and_retransmit_id() {
+    let s = net.FrameSyncNew(1);
+    let ids = clients_one();
+    AssertEq(net.FrameSyncSubmit(s, net.InputNew(0, 2, 2, 1, 20, 0, 0)).Ok, true);
+    AssertEq(s.Pending.Len(), 1);
+    let first = net.FrameSyncCollect(s, 1, 0, ids);
+    AssertEq(first.Ok, false);
+    AssertEq(first.Error, "net_sync: missing client input");
+    AssertEq(first.Frames.Len(), 0);
+    AssertEq(first.Missing.Len(), 1);
+    AssertEq(net.RequestEncode(first.Missing.Get(0 as int32)), "r:0:1:1:1");
+    AssertEq(s.Requests.Len(), 1);
+
+    AssertEq(net.FrameSyncSubmit(s, net.InputNew(0, 1, 1, 1, 10, 0, 0)).Ok, true);
+    let filled = net.FrameSyncCollect(s, 1, 0, ids);
+    AssertEq(filled.Ok, true);
+    AssertEq(filled.Frames.Len(), 1);
+    AssertEq(filled.Frames.Get(0 as int32).Sequence, 1);
+    AssertEq(filled.Frames.Get(0 as int32).Bits, 10);
+    let next = net.FrameSyncCollect(s, 2, 0, ids);
+    AssertEq(next.Ok, true);
+    AssertEq(next.Frames.Get(0 as int32).Sequence, 2);
+    AssertEq(net.FrameSyncSubmit(s, net.InputNew(0, 1, 1, 1, 10, 0, 0)).Ok, false);
+    AssertEq(s.Pending.Len(), 0);
+    Assert(net.FrameSyncDigest(s).Contains("req=r:0:1:1:1"));
+}
+
+@test
+fn frame_sync_input_delay_collects_older_tick() {
+    let s = net.FrameSyncNew(1);
+    let ids = clients_one();
+    AssertEq(net.FrameSyncSubmit(s, net.InputNew(0, 1, 1, 1, 10, 0, 0)).Ok, true);
+    AssertEq(net.FrameSyncSubmit(s, net.InputNew(0, 2, 2, 1, 20, 0, 0)).Ok, true);
+    // No delay: tick 2 wants sequence 1, which lives at tick 1 -> gap.
+    let too_early = net.FrameSyncCollect(s, 2, 0, ids);
+    AssertEq(too_early.Ok, false);
+    AssertEq(too_early.Missing.Get(0 as int32).FromSequence, 1);
+    // One tick of delay: tick 2 applies submission tick 1, sequence 1.
+    let delayed = net.FrameSyncCollect(s, 2, 1, ids);
+    AssertEq(delayed.Ok, true);
+    AssertEq(delayed.Frames.Get(0 as int32).Tick, 1);
+    AssertEq(s.AppliedTick, 1);
+    let later = net.FrameSyncCollect(s, 3, 1, ids);
+    AssertEq(later.Ok, true);
+    AssertEq(later.Frames.Get(0 as int32).Sequence, 2);
+}
+
+@test
+fn version_mismatch_is_rejected_with_event() {
+    let cfg = net.ConfigNew(net.ModeFrameSync(), 60, 0, 0, 0, net.TransportLoopback());
+    let init = net.HostInitNew(cfg, 7, 1);
+    let h = init.Host;
+    AssertEq(net.HostSubmitInput(h, net.InputNew(0, 1, 1, 6, 1, 0, 0)).Ok, false);
+    AssertEq(net.HostSubmitInput(h, net.InputNew(0, 1, 1, 7, 1, 0, 0)).Ok, true);
+    AssertEq(net.HostEvents(h).Len(), 1);
+    AssertEq(net.HostEvents(h).Get(0 as int32).Kind, net.EventKindVersionRejected());
+
+    let vals: List<int64> = List.New();
+    vals.Push(1);
+    let snap = net.SnapshotNew(6, 1, vals);
+    let buf = net.SnapshotBufferNew(7);
+    AssertEq(net.SnapshotBufferPush(buf, snap).Ok, false);
+    AssertEq(net.HostSnapshotPush(h, snap).Ok, false);
+    AssertEq(net.HostEvents(h).Len(), 2);
+    AssertEq(net.HostEvents(h).Get(1 as int32).Kind, net.EventKindVersionRejected());
+    AssertEq(net.HostInitNew(cfg, 0, 1).Ok, false);
+    AssertEq(net.HostInitNew(cfg, 7, 0).Ok, false);
+}
+
+@test
+fn state_sync_snapshot_interpolation_and_checksum() {
+    let av: List<int64> = List.New();
+    av.Push(0);
+    av.Push(1000000);
+    let bv: List<int64> = List.New();
+    bv.Push(1000000);
+    bv.Push(3000000);
+    let a = net.SnapshotNew(7, 0, av);
+    let b = net.SnapshotNew(7, 10, bv);
+    AssertEq(net.SnapshotValidate(a), "");
+    AssertEq(net.SnapshotValidate(net.SnapshotNew(0, 0, av)), "net_sync: snapshot version out of range");
+    AssertEq(net.SnapshotHash(a) == net.SnapshotHash(b), false);
+    let mid = net.SnapshotInterpolate(a, b, net.FixedScale() / 2);
+    AssertEq(mid.Tick, 5);
+    AssertEq(mid.Values.Get(0 as int32), 500000);
+    AssertEq(mid.Values.Get(1 as int32), 2000000);
+    AssertEq(net.SnapshotInterpolate(a, b, 0).Tick, 0);
+    AssertEq(net.SnapshotInterpolate(a, b, net.FixedScale()).Tick, 10);
+    AssertEq(net.SnapshotInterpolate(a, net.SnapshotNew(8, 10, bv), net.FixedScale() / 2).Tick, -1);
+
+    let buf = net.SnapshotBufferNew(7);
+    AssertEq(net.SnapshotBufferPush(buf, b).Ok, true);
+    AssertEq(net.SnapshotBufferPush(buf, a).Ok, true);
+    AssertEq(buf.Snapshots.Get(0 as int32).Tick, 0);
+    AssertEq(buf.Snapshots.Get(1 as int32).Tick, 10);
+    let at5 = net.SnapshotBufferInterpolate(buf, 5);
+    AssertEq(at5.Values.Get(0 as int32), 500000);
+    AssertEq(net.SnapshotBufferRollback(buf, 4).Tick, 0);
+    AssertEq(net.SnapshotBufferFastForward(buf, 4).Tick, 10);
+    AssertEq(net.SnapshotBufferInterpolate(buf, 20).Tick, -1);
+    let overwritten = net.SnapshotNew(7, 0, bv);
+    AssertEq(net.SnapshotBufferPush(buf, overwritten).Ok, true);
+    AssertEq(buf.Snapshots.Len(), 2);
+    AssertEq(net.SnapshotBufferRollback(buf, 4).Values.Get(0 as int32), 1000000);
+    Assert(net.SnapshotBufferDigest(buf).Contains("snaps=2"));
+}
+
+@test
+fn state_sync_host_buffers_and_interpolates() {
+    let cfg = net.ConfigNew(net.ModeStateSync(), 60, 0, 5, 2, net.TransportLocalDuplex());
+    let init = net.HostInitNew(cfg, 7, 1);
+    AssertEq(init.Ok, true);
+    let h = init.Host;
+    let a: List<int64> = List.New();
+    a.Push(0);
+    a.Push(1000000);
+    let b: List<int64> = List.New();
+    b.Push(4000000);
+    b.Push(5000000);
+    AssertEq(net.HostSnapshotPush(h, net.SnapshotNew(7, 0, a)).Ok, true);
+    AssertEq(net.HostSnapshotPush(h, net.SnapshotNew(7, 10, b)).Ok, true);
+    let at = net.HostStateAt(h, 5);
+    AssertEq(at.Tick, 5);
+    AssertEq(at.Values.Get(0 as int32), 2000000);
+    AssertEq(net.HostEvents(h).Len(), 3);
+    AssertEq(net.HostEvents(h).Get(2 as int32).Kind, net.EventKindInterpolated());
+    AssertEq(net.SnapshotEncode(at), "s:7:5:2000000:3000000");
+}
+
+@test
+fn loopback_sends_and_receives_in_one_process() {
+    let t = net.TransportNew(net.TransportLoopback(), 1, 1);
+    AssertEq(net.TransportStatus(t), "");
+    AssertEq(net.TransportName(t.Kind), "Loopback");
+    AssertEq(net.TransportSend(t, 1, net.PacketInput(), "a").Ok, true);
+    AssertEq(net.TransportSend(t, 1, net.PacketSnapshot(), "b").Ok, true);
+    let p1 = net.TransportRecv(t);
+    let p2 = net.TransportRecv(t);
+    AssertEq(p1.Sequence, 1);
+    AssertEq(p1.Kind, net.PacketInput());
+    AssertEq(p1.Payload, "a");
+    AssertEq(p2.Sequence, 2);
+    AssertEq(p2.Kind, net.PacketSnapshot());
+    AssertEq(net.TransportRecv(t).Sequence, -1);
+    AssertEq(net.TransportSend(t, 2, net.PacketInput(), "x").Ok, false);
+    AssertEq(net.TransportSend(t, 1, 99, "x").Ok, false);
+    AssertEq(net.TransportDrain(t), 0);
+}
+
+@test
+fn local_duplex_delivers_both_directions() {
+    let a = net.TransportNew(net.TransportLocalDuplex(), 1, 2);
+    let b = net.TransportNew(net.TransportLocalDuplex(), 2, 1);
+    AssertEq(net.TransportStatus(a), "");
+    AssertEq(net.TransportStatus(b), "");
+    AssertEq(net.TransportSend(a, 2, net.PacketInput(), "a1").Ok, true);
+    AssertEq(net.TransportRecv(b).Sequence, -1);
+    AssertEq(net.TransportPump(a, b), 1);
+    let pa = net.TransportRecv(b);
+    AssertEq(pa.Src, 1);
+    AssertEq(pa.Dst, 2);
+    AssertEq(pa.Payload, "a1");
+    AssertEq(net.TransportSend(b, 1, net.PacketSnapshot(), "b1").Ok, true);
+    AssertEq(net.TransportPump(a, b), 1);
+    let pb = net.TransportRecv(a);
+    AssertEq(pb.Src, 2);
+    AssertEq(pb.Dst, 1);
+    AssertEq(pb.Payload, "b1");
+    Assert(net.TransportDigest(a).Contains("LocalDuplex"));
+    Assert(net.TransportNew(net.TransportLocalDuplex(), 1, 1).Status != "");
+    Assert(net.TransportNew(99, 1, 2).Status != "");
+}
+
+@test
+fn socket_stub_reports_blocked_instead_of_pretending() {
+    let t = net.TransportNew(net.TransportSocketStub(), 1, 2);
+    Assert(net.TransportStatus(t).StartsWith("[blocked]"));
+    Assert(net.TransportStatus(t).Contains("wasm excluded"));
+    let r = net.TransportSend(t, 2, net.PacketInput(), "x");
+    AssertEq(r.Ok, false);
+    AssertEq(r.Error, net.TransportStatus(t));
+    AssertEq(net.TransportRecv(t).Sequence, -1);
+    AssertEq(net.TransportPump(t, t), 0);
+}
+
+@test
+fn both_modes_produce_same_frame_hash() {
+    let fs = net.ConfigNew(net.ModeFrameSync(), 60, 0, 0, 0, net.TransportLoopback());
+    let sp = net.ConfigNew(net.ModeSinglePlayer(), 60, 0, 0, 0, net.TransportLoopback());
+    let a = net.HostNew(fs, 7, 1);
+    let b = net.HostNew(sp, 7, 1);
+    var t: int64 = 1;
+    while (t <= 4) {
+        let f = net.InputNew(0, t, t, 7, t * 17, 10 - t, t * 3);
+        let inputs: List<net.InputFrame> = List.New();
+        inputs.Push(f);
+        AssertEq(net.HostStep(a, t, inputs).Ok, true);
+        AssertEq(net.HostStep(b, t, inputs).Ok, true);
+        AssertEq(net.HostFrameHashAt(a, t), net.HostFrameHashAt(b, t));
+        t += 1;
+    }
+    AssertEq(net.HostFrameHashAt(a, 4) > 0, true);
+    AssertEq(net.HostDigest(a) == net.HostDigest(b), false); // config differs
+    AssertEq(net.HostEvents(a).Len(), net.HostEvents(b).Len());
+}
+
+@test
+fn frame_hash_mismatch_is_detected() {
+    let cfg = net.ConfigNew(net.ModeFrameSync(), 60, 0, 0, 0, net.TransportLoopback());
+    let h = net.HostNew(cfg, 7, 1);
+    let one: List<net.InputFrame> = List.New();
+    one.Push(net.InputNew(0, 1, 1, 7, 9, 0, 0));
+    let r = net.HostStep(h, 1, one);
+    AssertEq(r.Ok, true);
+    AssertEq(net.HostCheckFrameHash(h, 1, r.Hash).Ok, true);
+    AssertEq(net.HostCheckFrameHash(h, 1, r.Hash + 1).Ok, false);
+    AssertEq(net.HostCheckFrameHash(h, 2, r.Hash).Ok, false);
+    AssertEq(net.HostEvents(h).Len(), 2);
+    AssertEq(net.HostEvents(h).Get(1 as int32).Kind, net.EventKindHashMismatch());
+    AssertEq(net.HostStep(h, 1, one).Ok, false);
+}
+
+fn full_run() -> string {
+    let cfg = net.ConfigNew(net.ModeFrameSync(), 60, 1, 0, 0, net.TransportLocalDuplex());
+    let init = net.HostInitNew(cfg, 7, 1);
+    let h = init.Host;
+    let tx = net.TransportNew(net.TransportLocalDuplex(), 1, 2);
+    let rx = net.TransportNew(net.TransportLocalDuplex(), 2, 1);
+    let ids = clients_one();
+    var t: int64 = 1;
+    while (t <= 3) {
+        let f = net.InputNew(0, t, t - 1, 7, t * 7, t, -t);
+        AssertEq(net.HostSubmitInput(h, f).Ok, true);
+        let sent = net.TransportSend(tx, 2, net.PacketInput(), net.InputEncode(f));
+        AssertEq(sent.Ok, true);
+        AssertEq(net.TransportPump(tx, rx), 1);
+        let wire = net.TransportRecv(rx);
+        AssertEq(wire.Payload, net.InputEncode(f));
+        let c = net.FrameSyncCollect(h.Frames, t, 1, ids);
+        AssertEq(c.Ok, true);
+        net.HostNoteRetransmits(h, t, c.Missing);
+        let step = net.HostStep(h, t, c.Frames);
+        AssertEq(step.Ok, true);
+        t += 1;
+    }
+    return net.HostDigest(h) + "|" + net.TransportDigest(tx) + "|" + net.TransportDigest(rx);
+}
+
+@test
+fn double_run_is_byte_identical() {
+    let a = full_run();
+    let b = full_run();
+    AssertEq(a, b);
+}

@@ -1,0 +1,660 @@
+// BlackEngine UI 2D validation probe (standalone, no CanvasSystem wiring).
+//
+// Scope: ChatProbe (100k deterministic rows, VirtualList visible-window only)
+//        + RpgBattleProbe (Button / Image / List / VirtualList, fixed state deltas)
+//        + UiValidationProbe (in-memory frames, PNG dump, signature/nonblack/double-run).
+//
+// Rules honoured here:
+//   - no mutable globals, no wall clock, no random source: every value comes
+//     from explicit arguments or the per-scene state object;
+//   - image.Image and BatchBuilder are allocated by the caller once and reused
+//     across frames; the VirtualList keeps its own row reuse pool;
+//   - out-of-range indices / unknown widget ids are rejected explicitly;
+//   - only batch atlas -1 is used, so a whole frame flushes in one draw call;
+//   - public API is PascalCase (new compiler: PascalCase builtin keys only).
+//
+// Status: [implemented] in-memory frames + hashes (interpreter and native AOT)
+//         [implemented] PNG dump + header check (interpreter: wang run)
+//         [blocked] native AOT PNG dump: image_io.save_png uses List.Join,
+//                   which AOT does not support yet (AOT does not support
+//                   `List.Join` yet). In-memory validation is native-clean.
+// Integration with the engine UI framework (CanvasSystem / real input) is
+// intentionally left to the integrator; see docs/ui-validation.md.
+
+import "../core/bmath.wang" as bmath;
+import "../core/image.wang" as image;
+import "../core/image_io.wang" as image_io;
+import "batch.wang" as batch;
+import "text.wang" as text;
+import "virtual_list.wang" as virtual_list;
+import "event.wang" as event;
+import fs;
+
+@version("1")
+
+// ---------------------------------------------------------------------------
+// shared helpers (all deterministic, no globals)
+// ---------------------------------------------------------------------------
+
+fn RectScaled(s: float64, x: float64, y: float64, w: float64, h: float64) -> bmath.Rect {
+    return new bmath.Rect { x: x * s, y: y * s, w: w * s, h: h * s };
+}
+
+// Eight lowercase hex digits for a non-negative int64 (PNG IHDR word).
+fn Hex32(v0: int64) -> string {
+    let digits = "0123456789abcdef";
+    var v = v0;
+    if v < 0 { v = 0; }
+    var out = "";
+    var k: int64 = 0;
+    while k < 8 {
+        let n = v % 16;
+        out = digits.Substr(n as int32, 1) + out;
+        v = v / 16;
+        k += 1;
+    }
+    return out;
+}
+
+// PNG signature + IHDR word check on the bytes actually written to disk.
+// fs.read_bytes returns a lowercase hex string; no load_png API is assumed.
+pub fn PngVerify(path: string, w: int64, h: int64) -> bool {
+    let hex = fs.read_bytes(path);
+    if hex.Len() < 64 { return false; }
+    if hex.Substr(0, 16) != "89504e470d0a1a0a" { return false; }
+    if hex.Substr(24, 8) != "49484452" { return false; }
+    if hex.Substr(32, 8) != Hex32(w) { return false; }
+    if hex.Substr(40, 8) != Hex32(h) { return false; }
+    return true;
+}
+
+// Small LCG. Product stays below 2^31 * 2^31 so no int64 wrap is involved.
+fn Mix(x0: int64) -> int64 {
+    var x = x0 % 2147483647;
+    if x < 0 { x = 0 - x; }
+    x = (x * 1103515245 + 12345) % 2147483647;
+    if x < 0 { x = 0 - x; }
+    return x;
+}
+
+// Deterministic fingerprint of the rendered frame. Sampling every 8th pixel
+// keeps an interpreter 640x360 hash from taking minutes (frame_hash spends ~32
+// arithmetic steps per byte); the sampled image still covers the whole frame.
+fn DownsampleHash(img: image.Image) -> int64 {
+    let sw = img.w / 8;
+    let sh = img.h / 8;
+    if sw < 1 || sh < 1 { return image.frame_hash(img); }
+    let small = image.image_new(sw, sh);
+    var y: int64 = 0;
+    while y < sh {
+        var x: int64 = 0;
+        while x < sw {
+            let sb = (y * 8 * img.w + x * 8) * 3;
+            let db = (y * sw + x) * 3;
+            small.rgb.Set(db as int32, img.rgb.Get(sb as int32));
+            small.rgb.Set((db + 1) as int32, img.rgb.Get((sb + 1) as int32));
+            small.rgb.Set((db + 2) as int32, img.rgb.Get((sb + 2) as int32));
+            x += 1;
+        }
+        y += 1;
+    }
+    return image.frame_hash(small);
+}
+
+pub fn NonBlack(img: image.Image, br: int64, bg: int64, bb: int64) -> int64 {
+    var n: int64 = 0;
+    let buf = img.rgb;
+    var i: int64 = 0;
+    while i < buf.Len() {
+        if buf.Get(i as int32) != br || buf.Get((i + 1) as int32) != bg || buf.Get((i + 2) as int32) != bb {
+            n += 1;
+        }
+        i += 3;
+    }
+    return n;
+}
+
+// Same glyph path as the batch widget layer: one glyph quad per visible char.
+fn FeedText(b: batch.BatchBuilder, x: float64, y: float64, s: string, color: int64, size: float64) {
+    var cx = x;
+    var k: int64 = 0;
+    while k < s.Len() {
+        let ch = s.Substr(k as int32, 1);
+        let g = text.glyph_index_of(ch);
+        if g >= 0 {
+            batch.batch_glyph_quad(b, cx, y, 5.0 * size, 7.0 * size, color, g);
+        }
+        cx += 6.0 * size;
+        k += 1;
+    }
+}
+
+fn CenterOf(r: bmath.Rect) -> int64 {
+    let cxf = r.x + r.w / 2.0;
+    let cyf = r.y + r.h / 2.0;
+    let cx = cxf as int64;
+    let cy = cyf as int64;
+    return cx * 100000 + cy;
+}
+
+fn XOf(code: int64) -> int64 {
+    return code / 100000;
+}
+
+fn YOf(code: int64) -> int64 {
+    return code % 100000;
+}
+
+// ---------------------------------------------------------------------------
+// ChatProbe: 100k deterministic messages, 20 resident rows
+// ---------------------------------------------------------------------------
+
+pub class ChatSource implements virtual_list.VirtualSource {
+    seed: int64;
+    total: int64;
+
+    fn count() -> int64 { return self.total; }
+    fn row_height(i: int64) -> float64 { return -1.0; } // fixed mode: unused
+    fn label(i: int64) -> string { return ChatLabelAt(self, i); }
+}
+
+// Explicit rejection: invalid index -> empty label, never a fabricated row.
+pub fn ChatLabelAt(src: ChatSource, i: int64) -> string {
+    if i < 0 || i >= src.total { return ""; }
+    let h = Mix(src.seed + i * 7919);
+    var who = "Ann";
+    let w = h % 4;
+    if w == 1 { who = "Bob"; }
+    if w == 2 { who = "Cid"; }
+    if w == 3 { who = "Dee"; }
+    var body = "online";
+    let m = (h / 4) % 6;
+    if m == 1 { body = "pull"; }
+    if m == 2 { body = "push"; }
+    if m == 3 { body = "build"; }
+    if m == 4 { body = "review"; }
+    if m == 5 { body = "ship"; }
+    return "[" + who + "] " + body + " #" + ToString(i);
+}
+
+pub class ChatScene {
+    src: ChatSource;
+    list: virtual_list.VirtualList;
+    scale: float64;
+    end_error: float64;
+}
+
+pub fn ChatNew(seed: int64, count: int64, scale: float64) -> ChatScene {
+    let src = new ChatSource { seed: seed, total: count };
+    let view = RectScaled(scale, 0.0, 24.0, 640.0, 336.0);
+    let vl = virtual_list.vl_new(view, src, false, 15.0 * scale, 2.0 * scale, 15.0 * scale);
+    return new ChatScene { src: src, list: vl, scale: scale, end_error: -1.0 };
+}
+
+pub fn ChatStep(scene: ChatScene) {
+    virtual_list.vl_set_velocity(scene.list, 18.0 * scene.scale);
+    virtual_list.vl_step(scene.list);
+}
+
+// Explicit rejection: out-of-range index changes nothing and returns false.
+pub fn ChatScrollToIndex(scene: ChatScene, i: int64, align: string) -> bool {
+    if i < 0 || i >= scene.src.total { return false; }
+    virtual_list.vl_scroll_to_index(scene.list, i, align);
+    return true;
+}
+
+// End anchor error in pixels; 0 means the last row sits exactly on the bottom.
+pub fn ChatScrollToEnd(scene: ChatScene) -> float64 {
+    if scene.src.total <= 0 {
+        scene.end_error = 0.0;
+        return 0.0;
+    }
+    let ok = ChatScrollToIndex(scene, scene.src.total - 1, "bottom");
+    if !ok {
+        scene.end_error = -1.0;
+        return -1.0;
+    }
+    let r = virtual_list.vl_row_rect(scene.list, scene.src.total - 1);
+    let view = scene.list.view;
+    let err = (r.y + r.h) - (view.y + view.h);
+    scene.end_error = err;
+    return err;
+}
+
+pub class ChatStats {
+    count: int64;
+    bound: int64;
+    pool: int64;
+    first: int64;
+    last: int64;
+    calls: int64;
+    geom_calls: int64;
+    text_calls: int64;
+    nonblack: int64;
+    hash: int64;
+    end_error: float64;
+    retained_bytes: int64;
+}
+
+pub fn ChatRender(scene: ChatScene, img: image.Image, b: batch.BatchBuilder) -> ChatStats {
+    let s = scene.scale;
+    image.clear(img, 16, 17, 22);
+    batch.batch_begin(b);
+    batch.batch_quad(b, 0.0, 0.0, 640.0 * s, 24.0 * s, image.pack_rgb(30, 32, 42), -1);
+    FeedText(b, 6.0 * s, 8.0 * s, "CHAT 100K VIRTUAL LIST", image.pack_rgb(220, 222, 230), s);
+    batch.batch_quad(b, 0.0, 356.0 * s, 640.0 * s, 4.0 * s, image.pack_rgb(22, 24, 30), -1);
+    virtual_list.vl_draw(scene.list, b);
+    let calls = batch.batch_flush(b, img);
+    return new ChatStats {
+        count: scene.src.total,
+        bound: virtual_list.vl_bound_count(scene.list),
+        pool: virtual_list.vl_pool_size(scene.list),
+        first: virtual_list.vl_first(scene.list),
+        last: virtual_list.vl_last(scene.list),
+        calls: calls,
+        geom_calls: b.geom_calls,
+        text_calls: b.text_calls,
+        nonblack: NonBlack(img, 16, 17, 22),
+        hash: DownsampleHash(img),
+        end_error: scene.end_error,
+        retained_bytes: virtual_list.vl_retained_bytes(scene.list),
+    };
+}
+
+// ---------------------------------------------------------------------------
+// RpgBattleProbe: Button / Image / List / VirtualList
+// ---------------------------------------------------------------------------
+
+pub class UiButton {
+    id: int64;
+    rect: bmath.Rect;
+    color: int64;
+    label: string;
+}
+
+pub class UiImage {
+    id: int64;
+    rect: bmath.Rect;
+    color: int64;
+}
+
+pub class RpgLogSource implements virtual_list.VirtualSource {
+    seed: int64;
+    total: int64;
+    h: float64;
+
+    fn count() -> int64 { return self.total; }
+    fn row_height(i: int64) -> float64 { return self.h; }
+    fn label(i: int64) -> string { return RpgLogLabelAt(self, i); }
+}
+
+pub fn RpgLogLabelAt(src: RpgLogSource, i: int64) -> string {
+    if i < 0 || i >= src.total { return ""; }
+    let h = Mix(src.seed + i * 104729);
+    var act = "slash";
+    let a = h % 3;
+    if a == 1 { act = "guard"; }
+    if a == 2 { act = "heal"; }
+    return "T" + ToString(i) + " " + act;
+}
+
+pub class RpgState {
+    seed: int64;
+    turn: int64;
+    hp: int64;
+    mp: int64;
+    cooldown: int64;
+    guard: bool;
+    hits: int64;
+    rejected: int64;
+    frame: int64;
+}
+
+pub class RpgScene {
+    state: RpgState;
+    log: virtual_list.VirtualList;
+    buttons: List<UiButton>;
+    images: List<UiImage>;
+    party: List<string>;
+    loot: List<string>;
+    hp_fill: UiImage;
+    mp_fill: UiImage;
+    hit_ids: List<int64>;
+    hit_rects: List<bmath.Rect>;
+    scale: float64;
+}
+
+pub fn RpgNew(seed: int64, log_count: int64, scale: float64) -> RpgScene {
+    let s = scale;
+    let st = new RpgState {
+        seed: seed, turn: 0, hp: 100, mp: 40,
+        cooldown: 0, guard: false, hits: 0, rejected: 0, frame: 0,
+    };
+    let src = new RpgLogSource { seed: seed, total: log_count, h: 12.0 * s };
+    let vl = virtual_list.vl_new(RectScaled(s, 300.0, 40.0, 330.0, 260.0), src, false, 12.0 * s, 2.0 * s, 12.0 * s);
+
+    var buttons: List<UiButton> = List.New();
+    buttons.Push(new UiButton { id: 0, rect: RectScaled(s, 12.0, 316.0, 90.0, 30.0), color: image.pack_rgb(46, 120, 60), label: "ATK" });
+    buttons.Push(new UiButton { id: 1, rect: RectScaled(s, 110.0, 316.0, 90.0, 30.0), color: image.pack_rgb(70, 72, 110), label: "SKILL" });
+    buttons.Push(new UiButton { id: 2, rect: RectScaled(s, 208.0, 316.0, 90.0, 30.0), color: image.pack_rgb(120, 84, 48), label: "GUARD" });
+
+    var images: List<UiImage> = List.New();
+    images.Push(new UiImage { id: 10, rect: RectScaled(s, 12.0, 36.0, 26.0, 26.0), color: image.pack_rgb(180, 140, 96) });
+    images.Push(new UiImage { id: 11, rect: RectScaled(s, 200.0, 36.0, 180.0, 14.0), color: image.pack_rgb(28, 29, 36) });
+    images.Push(new UiImage { id: 12, rect: RectScaled(s, 200.0, 56.0, 180.0, 14.0), color: image.pack_rgb(28, 29, 36) });
+
+    var party: List<string> = List.New();
+    party.Push("Ann Lv12");
+    party.Push("Bob Lv11");
+    party.Push("Cid Lv10");
+    party.Push("Dee Lv9");
+
+    var loot: List<string> = List.New();
+    loot.Push("Potion x2");
+    loot.Push("Gem x1");
+    loot.Push("Key x1");
+
+    return new RpgScene {
+        state: st,
+        log: vl,
+        buttons: buttons,
+        images: images,
+        party: party,
+        loot: loot,
+        hp_fill: new UiImage { id: 13, rect: RectScaled(s, 200.0, 36.0, 180.0, 14.0), color: image.pack_rgb(190, 60, 60) },
+        mp_fill: new UiImage { id: 14, rect: RectScaled(s, 200.0, 56.0, 180.0, 14.0), color: image.pack_rgb(60, 100, 200) },
+        hit_ids: List.New(),
+        hit_rects: List.New(),
+        scale: s,
+    };
+}
+
+// Unknown id -> false, no state change (explicit rejection).
+pub fn RpgAction(scene: RpgScene, id: int64) -> bool {
+    let st = scene.state;
+    if id == 0 {
+        st.hp = st.hp - 12;
+        st.mp = st.mp + 4;
+        st.turn = st.turn + 1;
+        st.hits = st.hits + 1;
+    } else if id == 1 {
+        if st.cooldown > 0 || st.mp < 10 {
+            st.rejected = st.rejected + 1;
+            return false;
+        }
+        st.hp = st.hp - 25;
+        st.mp = st.mp - 10;
+        st.cooldown = 3;
+        st.turn = st.turn + 1;
+        st.hits = st.hits + 1;
+    } else if id == 2 {
+        st.hp = st.hp + 5;
+        st.mp = st.mp + 3;
+        st.guard = true;
+        st.turn = st.turn + 1;
+        st.hits = st.hits + 1;
+    } else {
+        st.rejected = st.rejected + 1;
+        return false;
+    }
+    if st.hp < 0 { st.hp = 0; }
+    if st.hp > 999 { st.hp = 999; }
+    if st.mp < 0 { st.mp = 0; }
+    if st.mp > 99 { st.mp = 99; }
+    return true;
+}
+
+// Hit-test through the read-only event router. No hit -> -1,
+// hit but action rejected -> -2, accepted -> button id.
+pub fn RpgClick(scene: RpgScene, x: int64, y: int64) -> int64 {
+    scene.hit_ids.Clear();
+    scene.hit_rects.Clear();
+    var i: int64 = 0;
+    while i < scene.buttons.Len() {
+        let btn = scene.buttons.Get(i as int32);
+        scene.hit_ids.Push(btn.id);
+        scene.hit_rects.Push(btn.rect);
+        i += 1;
+    }
+    let ptr = event.pointer_new(x, y, false, false, true);
+    let ev = event.dispatch(ptr, scene.hit_ids, scene.hit_rects);
+    if ev.kind != "click" || ev.target_id < 0 { return -1; }
+    if RpgAction(scene, ev.target_id) { return ev.target_id; }
+    return -2;
+}
+
+pub fn RpgTick(scene: RpgScene) {
+    scene.state.frame = scene.state.frame + 1;
+    if scene.state.cooldown > 0 {
+        scene.state.cooldown = scene.state.cooldown - 1;
+    }
+}
+
+pub fn RpgLogStep(scene: RpgScene) {
+    virtual_list.vl_set_velocity(scene.log, 14.0 * scene.scale);
+    virtual_list.vl_step(scene.log);
+}
+
+// Fixed scripted turn sequence used by both the probe and the tests.
+pub fn RpgScript(scene: RpgScene) {
+    let a = CenterOf(scene.buttons.Get(0 as int32).rect);
+    let k = CenterOf(scene.buttons.Get(1 as int32).rect);
+    RpgClick(scene, XOf(a), YOf(a));
+    RpgClick(scene, XOf(k), YOf(k));
+    RpgTick(scene);
+    RpgTick(scene);
+    RpgTick(scene);
+    RpgClick(scene, XOf(k), YOf(k));
+    RpgLogStep(scene);
+}
+
+pub class RpgStats {
+    hp: int64;
+    mp: int64;
+    turn: int64;
+    cooldown: int64;
+    guard: bool;
+    hits: int64;
+    rejected: int64;
+    log_count: int64;
+    log_bound: int64;
+    log_pool: int64;
+    party_count: int64;
+    loot_count: int64;
+    calls: int64;
+    geom_calls: int64;
+    text_calls: int64;
+    nonblack: int64;
+    hash: int64;
+}
+
+pub fn RpgRender(scene: RpgScene, img: image.Image, b: batch.BatchBuilder) -> RpgStats {
+    let s = scene.scale;
+    let st = scene.state;
+    image.clear(img, 12, 14, 20);
+    batch.batch_begin(b);
+
+    // Panel + avatar (Image).
+    batch.batch_quad(b, 0.0, 0.0, 640.0 * s, 26.0 * s, image.pack_rgb(24, 26, 34), -1);
+    FeedText(b, 8.0 * s, 8.0 * s, "BATTLE", image.pack_rgb(235, 235, 235), s);
+    var i: int64 = 0;
+    while i < scene.images.Len() {
+        let im = scene.images.Get(i as int32);
+        batch.batch_quad(b, im.rect.x, im.rect.y, im.rect.w, im.rect.h, im.color, -1);
+        i += 1;
+    }
+
+    // Dynamic HP / MP fill rectangles, reused across frames.
+    let hpf = 180.0 * s * (st.hp as float64) / 100.0;
+    let mpf = 180.0 * s * (st.mp as float64) / 40.0;
+    scene.hp_fill.rect.w = hpf;
+    scene.mp_fill.rect.w = mpf;
+    batch.batch_quad(b, scene.hp_fill.rect.x, scene.hp_fill.rect.y, scene.hp_fill.rect.w, scene.hp_fill.rect.h, scene.hp_fill.color, -1);
+    batch.batch_quad(b, scene.mp_fill.rect.x, scene.mp_fill.rect.y, scene.mp_fill.rect.w, scene.mp_fill.rect.h, scene.mp_fill.color, -1);
+
+    // Buttons (Button): one quad + one glyph run each.
+    i = 0;
+    while i < scene.buttons.Len() {
+        let btn = scene.buttons.Get(i as int32);
+        batch.batch_quad(b, btn.rect.x, btn.rect.y, btn.rect.w, btn.rect.h, btn.color, -1);
+        let tx = btn.rect.x + (btn.rect.w - 30.0 * s) / 2.0;
+        FeedText(b, tx, btn.rect.y + 10.0 * s, btn.label, image.pack_rgb(235, 235, 235), s);
+        i += 1;
+    }
+
+    // List: party members + loot (ordered, explicitly stored).
+    var y: float64 = 74.0 * s;
+    i = 0;
+    while i < scene.party.Len() {
+        batch.batch_quad(b, 12.0 * s, y, 180.0 * s, 14.0 * s, image.pack_rgb(34, 35, 43), -1);
+        FeedText(b, 18.0 * s, y + 3.0 * s, scene.party.Get(i as int32), image.pack_rgb(200, 202, 210), s);
+        y += 18.0 * s;
+        i += 1;
+    }
+    y = 180.0 * s;
+    i = 0;
+    while i < scene.loot.Len() {
+        batch.batch_quad(b, 12.0 * s, y, 180.0 * s, 14.0 * s, image.pack_rgb(40, 41, 50), -1);
+        FeedText(b, 18.0 * s, y + 3.0 * s, scene.loot.Get(i as int32), image.pack_rgb(170, 190, 170), s);
+        y += 18.0 * s;
+        i += 1;
+    }
+
+    // VirtualList: battle log, only the visible window is instanced.
+    virtual_list.vl_draw(scene.log, b);
+
+    let calls = batch.batch_flush(b, img);
+    return new RpgStats {
+        hp: st.hp,
+        mp: st.mp,
+        turn: st.turn,
+        cooldown: st.cooldown,
+        guard: st.guard,
+        hits: st.hits,
+        rejected: st.rejected,
+        log_count: scene.log.source.count(),
+        log_bound: virtual_list.vl_bound_count(scene.log),
+        log_pool: virtual_list.vl_pool_size(scene.log),
+        party_count: scene.party.Len(),
+        loot_count: scene.loot.Len(),
+        calls: calls,
+        geom_calls: b.geom_calls,
+        text_calls: b.text_calls,
+        nonblack: NonBlack(img, 12, 14, 20),
+        hash: DownsampleHash(img),
+    };
+}
+
+// ---------------------------------------------------------------------------
+// UiValidationProbe: both scenes, deterministic frames, optional PNG dump
+// ---------------------------------------------------------------------------
+
+pub class ValidationFrame {
+    chat_img: image.Image;
+    battle_img: image.Image;
+    chat: ChatStats;
+    battle: RpgStats;
+}
+
+pub fn UiValidationFrame(seed: int64, chat_count: int64, log_count: int64, scale: float64) -> ValidationFrame {
+    let wf = 640.0 * scale;
+    let hf = 360.0 * scale;
+    let w = wf as int64;
+    let h = hf as int64;
+    let chat_img = image.image_new(w, h);
+    let battle_img = image.image_new(w, h);
+    let b = batch.batch_new();
+
+    let chat = ChatNew(seed, chat_count, scale);
+    ChatScrollToEnd(chat);
+    let cs = ChatRender(chat, chat_img, b);
+
+    let battle = RpgNew(seed, log_count, scale);
+    RpgScript(battle);
+    let bs = RpgRender(battle, battle_img, b);
+
+    return new ValidationFrame { chat_img: chat_img, battle_img: battle_img, chat: cs, battle: bs };
+}
+
+pub class ValidationReport {
+    chat_hash: int64;
+    battle_hash: int64;
+    chat_hash2: int64;
+    battle_hash2: int64;
+    chat_stable: bool;
+    battle_stable: bool;
+    chat_sig_ok: bool;
+    battle_sig_ok: bool;
+}
+
+// Pure (no filesystem): two independent runs of the same inputs must produce
+// identical frame hashes. Called by tests on both interpreter and native AOT.
+pub fn UiValidationHashes(seed: int64, chat_count: int64, log_count: int64, scale: float64) -> ValidationReport {
+    let a = UiValidationFrame(seed, chat_count, log_count, scale);
+    let b = UiValidationFrame(seed, chat_count, log_count, scale);
+    return new ValidationReport {
+        chat_hash: a.chat.hash,
+        battle_hash: a.battle.hash,
+        chat_hash2: b.chat.hash,
+        battle_hash2: b.battle.hash,
+        chat_stable: a.chat.hash == b.chat.hash,
+        battle_stable: a.battle.hash == b.battle.hash,
+        chat_sig_ok: true,
+        battle_sig_ok: true,
+    };
+}
+
+// Filesystem step. Interpreter-only: image_io.save_png uses List.Join, which
+// native AOT does not support. Signature check reads back the real PNG bytes.
+pub fn UiValidationDump(seed: int64, chat_count: int64, log_count: int64, w: int64, h: int64) -> ValidationReport {
+    fs.mkdir_all("build/shots");
+    let chat_path = "build/shots/ui-validation-chat.png";
+    let battle_path = "build/shots/ui-validation-battle.png";
+    let frame = UiValidationFrame(seed, chat_count, log_count, 1.0);
+    image_io.save_png(frame.chat_img, chat_path);
+    image_io.save_png(frame.battle_img, battle_path);
+    let again = UiValidationFrame(seed, chat_count, log_count, 1.0);
+    return new ValidationReport {
+        chat_hash: frame.chat.hash,
+        battle_hash: frame.battle.hash,
+        chat_hash2: again.chat.hash,
+        battle_hash2: again.battle.hash,
+        chat_stable: frame.chat.hash == again.chat.hash,
+        battle_stable: frame.battle.hash == again.battle.hash,
+        chat_sig_ok: PngVerify(chat_path, w, h),
+        battle_sig_ok: PngVerify(battle_path, w, h),
+    };
+}
+
+fn absf(v: float64) -> float64 {
+    if v < 0.0 { return 0.0 - v; }
+    return v;
+}
+
+fn main() {
+    let seed: int64 = 20261211;
+    let chat_count: int64 = 100000;
+    let log_count: int64 = 10000;
+    let w: int64 = 640;
+    let h: int64 = 360;
+    let r = UiValidationDump(seed, chat_count, log_count, w, h);
+    let f = UiValidationFrame(seed, chat_count, log_count, 1.0);
+
+    var chat_ok = "FAIL";
+    if r.chat_stable && r.chat_sig_ok && f.chat.nonblack > 0 && f.chat.calls == 1 {
+        chat_ok = "PASS";
+    }
+    var battle_ok = "FAIL";
+    if r.battle_stable && r.battle_sig_ok && f.battle.nonblack > 0 && f.battle.calls == 1 {
+        battle_ok = "PASS";
+    }
+    var end_ok = "FAIL";
+    if absf(f.chat.end_error) < 0.000001 { end_ok = "PASS"; }
+
+    Io.Println("chat: records={ToString(f.chat.count)} resident={ToString(f.chat.bound)} pool={ToString(f.chat.pool)} batches={ToString(f.chat.calls)} geom={ToString(f.chat.geom_calls)} text={ToString(f.chat.text_calls)} nonblack={ToString(f.chat.nonblack)} hash={ToString(f.chat.hash)} hash2={ToString(r.chat_hash2)} stable=" + ToString(r.chat_stable));
+    Io.Println("chat: end_error_px=" + ToString(f.chat.end_error) + " end_ok=" + end_ok + " png_sig=" + ToString(r.chat_sig_ok) + " verdict=" + chat_ok);
+    Io.Println("rpg : hp={ToString(f.battle.hp)} mp={ToString(f.battle.mp)} turn={ToString(f.battle.turn)} cooldown={ToString(f.battle.cooldown)} hits={ToString(f.battle.hits)} rejected={ToString(f.battle.rejected)}");
+    Io.Println("rpg : party={ToString(f.battle.party_count)} loot={ToString(f.battle.loot_count)} log_records={ToString(f.battle.log_count)} log_resident={ToString(f.battle.log_bound)} batches={ToString(f.battle.calls)} geom={ToString(f.battle.geom_calls)} text={ToString(f.battle.text_calls)} nonblack={ToString(f.battle.nonblack)} hash={ToString(f.battle.hash)} hash2={ToString(r.battle_hash2)} stable=" + ToString(r.battle_stable));
+    Io.Println("rpg : png_sig=" + ToString(r.battle_sig_ok) + " verdict=" + battle_ok);
+    Io.Println("png : build/shots/ui-validation-chat.png build/shots/ui-validation-battle.png");
+}

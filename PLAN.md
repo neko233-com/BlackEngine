@@ -1,0 +1,48 @@
+# BlackEngine PLAN（2026-12-11）
+
+## 定位
+
+纯 Wang 游戏引擎；对标 Unity 7 URP，但摒弃 Unity 历史包袱：
+0 GC（无 `gc.collect`）、PascalCase 内置 key（无别名）、定点模拟、组件化、热重载、agent CLI/MCP/skills、多平台分发。
+
+## 已落地（均有命令/数字证据）
+
+- **wang 语言/工具链**：`4a8ac09` 硬重命名 415 条 PascalCase key（无别名，旧写法失败）；`90543f1` 重建内嵌 wasm 运行时 + wasm 虚拟 FS。解释器 `313/314`（1 skipped），native `239 passed/0 failed/14 unsupported`。自举：解析层固定点（`82ee3e8`，native 解析自身四个核心文件），真编译自举 `[blocked]`。
+- **渲染**：GPU scene/depth/shadow PCF/tonemap/UI/camera stack/post volume/URP 编排；多 pass 引擎帧 `engine_frame`；软件视觉验收 `visual_verify`。Vulkan 深度已修通；真机 shader validator `[blocked]`（无 glslang/spirv-val）。
+- **编辑器**：EditorUI/快捷键（ctrl+k、ctrl+shift+b 等）/inspector/hot reload/双实例 harness。
+- **官方库**：`be_stdlib`（YAML 优先）、Spine 4.3 子集、Steam 离线模型、net_sync、fixed_tick 等。
+- **物理**：定点 Q16/Q20 的 2D/3D 引擎、四叉/八叉/SAP broadphase、Frame/Performance Debugger、RenderDoc 探测（真捕获 `[blocked]`）。
+- **分发**：exe/zip + SHA256SUMS；MSI 模板（WiX v7 需修 `-arch`，本机未通）；Android APK 已实出并验签；MuMu adb 管线已打通。
+- **BlackEngine 主仓**：解释器 `629/629`，native `237 passed/0 failed/57 unsupported`（unsupported 为 AOT 未实现的 PascalCase builtin）。
+- **Demo 仓库**：Demo2D（`f60e390` 吸血鬼幸存者 roguelike + Q 版赛璐璐，6/6 双端）、Demo3D（二次元 toon/描边，10/10 解释器中止）、NetSync/MiniGame-WX 待建。
+
+## 硬约束（AGENTS.md）
+
+- 物理定点、tick 唯一时间源；渲染 accumulator + alpha 插值，禁止可变 dt 进物理。
+- 帧同步/状态同步/单机三态；稳定排序；Editor 无运行预览 + PNG/frame_hash 验收。
+- 0 GC、无顶层 `var`、显式状态；禁止 C/C++ 依赖（AOT 纯 Rust）。
+- 后端不支持显式拒绝；未跑过写“未验证”，缺能力写 `[blocked] 原因`。
+
+## 硬阻塞 / 未验证
+
+- 真编译器自举（子集无法解析自身全 Wang 源码）。
+- 真机 shader / WebGPU / Metal / DLSS 5 / Steam 真接入 / 官方 Unity-chan/Spine 美术资源（许可或 SDK 缺失）。
+- iOS app（Windows 无 Xcode）、MSI 成功编译（WiX `-arch` 不兼容）、RenderDoc 真捕获（DLL 缺失）。
+- 网络 socket（Wang 无内置，wasm 排除）；跨进程双 editor 真联机仅模型。
+
+## 下一步（优先级）
+
+1. 微信小游戏平台：新仓库 `BlackEngine-demo-MiniGame-WX`，appId `wx5af590192c62a31a`，打包 + Vercel agent desktop 控制验证。
+2. Nanite 参考实现：参考 https://github.com/VictorZakharov/threejs-nanites 做纯 Wang 可验证的虚拟几何子集（cluster LOD / 可见性），明确与 UE5 Nanite 的差距。
+3. NetSync 3D FPS demo 仓库 + 双 editor 本机联机截图验收。
+4. 完成残留车道（fixed_tick / physics_debug / editor dual instance 的网络中断恢复），登记接口并提交。
+5. 用修复后的 wasm 运行时重打两个 demo APK，MuMu 点 Run 取渲染帧与 hash。
+6. 持续补齐官方库面、URP 多相机/SRP 资产、平台纹理压缩与热更资产管线。
+
+## 验证入口
+
+```powershell
+$w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+& $w test C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine -j 1
+& $w test C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine -j 1 --native
+```

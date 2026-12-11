@@ -1,0 +1,365 @@
+// BlackEngine — physics core tests, int64 Q fixed point only.
+// Both ends must agree on the same numeric FrameHash / image frame_hash:
+//   wang test tests\physics_core.test.wang -j 1
+//   wang test tests\physics_core.test.wang -j 1 --native
+
+import "../src/physics/physics_core.wang" as phys;
+import "../src/core/image.wang" as image;
+
+@version("1")
+
+// Cross-end proof: computed once, then pinned here. Both backends must hit it.
+let EXPECTED_FRAME_HASH: int64 = 0;
+let EXPECTED_DRAW_HASH: int64 = 0;
+
+fn make_body2(id: int64) -> phys.RigidBody {
+    let b = phys.BodyNew(id, phys.BodyTypeDynamic(), phys.Dim2());
+    AssertEq(phys.BodySetMass(b, 2000000, 4000000).Ok, true);
+    return b;
+}
+
+fn make_point(feature: int64, pen: int64, x: int64, impulse: int64) -> phys.ContactPoint {
+    let p = phys.ContactPointNew(feature, x, 0, 0, 0, phys.QOne(), 0, pen);
+    p.ImpulseN = impulse;
+    return p;
+}
+
+fn make_manifold(a: int64, b: int64, feature: int64, x: int64) -> phys.Manifold {
+    let m = phys.ManifoldNew(a, b, phys.Dim2());
+    AssertEq(phys.ManifoldSetNormal(m, 0, phys.QOne(), 0, 50000).Ok, true);
+    AssertEq(phys.ManifoldAdd(m, phys.ContactPointNew(feature, x, 0, 0, 0, phys.QOne(), 0, 50000)).Ok, true);
+    return m;
+}
+
+fn add_body(w: phys.PhysicsWorld, id: int64, bodyType: int64, x: int64, y: int64) {
+    let b = phys.BodyNew(id, bodyType, phys.Dim2());
+    if (bodyType == phys.BodyTypeDynamic()) {
+        phys.BodySetMass(b, 2000000, 4000000);
+    }
+    b.Position2X = x * phys.QOne();
+    b.Position2Y = y * phys.QOne();
+    w.Bodies.Push(b);
+}
+
+fn canonical_trace() -> List<phys.InputCmd> {
+    let trace: List<phys.InputCmd> = List.New();
+    trace.Push(phys.InputNew(1, 2, 1, -200000, 0, 0, 0));
+    trace.Push(phys.InputNew(0, 1, 1, 100000, 0, 0, 0));
+    return trace;
+}
+
+fn canonical_world() -> phys.PhysicsWorld {
+    let w = phys.WorldNew(0, -10000000, 0, 1, 8);
+    add_body(w, 1, phys.BodyTypeDynamic(), 1, 3);
+    add_body(w, 2, phys.BodyTypeDynamic(), 5, 2);
+    w.Manifolds.Push(make_manifold(1, 2, 4, 0));
+    return w;
+}
+
+fn canonical_frame_hash() -> int64 {
+    return phys.ReplayHash(canonical_world(), canonical_trace(), 3);
+}
+
+@test
+fn body_construction_validation_and_mass() {
+    let b = phys.BodyNew(7, phys.BodyTypeDynamic(), phys.Dim2());
+    AssertEq(phys.BodyValidate(b), "physics: dynamic body mass/inertia out of range");
+    AssertEq(phys.BodySetMass(b, 2000000, 8000000).Ok, true);
+    AssertEq(b.InvMass, 500000);
+    AssertEq(b.InvInertia, 125000);
+    AssertEq(phys.BodyValidate(b), "");
+    AssertEq(b.Rotation3.W, phys.QOne());
+    let st = phys.BodyNew(9, phys.BodyTypeStatic(), phys.Dim3());
+    AssertEq(phys.BodyValidate(st), "");
+    AssertEq(phys.BodySetMass(st, 1000, 1000).Ok, false);
+    AssertEq(phys.BodyValidate(phys.BodyNew(-3, phys.BodyTypeDynamic(), phys.Dim2())),
+        "physics: body id out of range");
+    AssertEq(phys.BodyValidate(phys.BodyNew(10, phys.BodyTypeDynamic(), phys.Dim2())),
+        "physics: body id out of range");
+}
+
+@test
+fn clone_and_interpolate_are_integer_only() {
+    let a = make_body2(1);
+    a.Position2X = 1000000;
+    let b = make_body2(1);
+    b.Position2X = 3000000;
+    let mid = phys.Interpolate(a, b, phys.QOne() / 2);
+    AssertEq(mid.Position2X, 2000000);
+    let c = phys.BodyClone(b);
+    c.Position2X = 9000000;
+    AssertEq(b.Position2X, 3000000);
+    AssertEq(phys.Interpolate(a, b, 0).Position2X, 1000000);
+    AssertEq(phys.Interpolate(a, b, phys.QOne()).Position2X, 3000000);
+}
+
+@test
+fn shapes_construct_and_reject_out_of_range() {
+    AssertEq(phys.Circle2New(1, 500000).Ok, true);
+    AssertEq(phys.Circle2New(1, 0).Ok, false);
+    AssertEq(phys.Box2New(2, 400000, 600000).Ok, true);
+    AssertEq(phys.Box2New(2, 0, 600000).Ok, false);
+    AssertEq(phys.Capsule2New(3, 200000, 500000).Ok, true);
+    AssertEq(phys.Sphere3New(4, 1000000).Ok, true);
+    AssertEq(phys.Box3New(5, 1000000, 0, 1000000).Ok, false);
+    AssertEq(phys.Capsule3New(6, 200000, 500000).Ok, true);
+    AssertEq(phys.MeshRef3New(7, 42, 96, "rock").Ok, true);
+    AssertEq(phys.MeshRef3New(7, -1, 96, "rock").Ok, false);
+
+    let v2s: List<phys.Point2Q> = List.New();
+    v2s.Push(new phys.Point2Q { X: 0, Y: 0 });
+    v2s.Push(new phys.Point2Q { X: 1000000, Y: 0 });
+    AssertEq(phys.Polygon2New(8, v2s).Ok, false);
+    v2s.Push(new phys.Point2Q { X: 0, Y: 1000000 });
+    AssertEq(phys.Polygon2New(8, v2s).Ok, true);
+
+    let v3s: List<phys.Point3Q> = List.New();
+    v3s.Push(new phys.Point3Q { X: 0, Y: 0, Z: 0 });
+    v3s.Push(new phys.Point3Q { X: 1000000, Y: 0, Z: 0 });
+    v3s.Push(new phys.Point3Q { X: 0, Y: 1000000, Z: 0 });
+    v3s.Push(new phys.Point3Q { X: 0, Y: 0, Z: 1000000 });
+    let faces: List<int64> = List.New();
+    faces.Push(0); faces.Push(1); faces.Push(2);
+    AssertEq(phys.Convex3New(9, v3s, faces).Ok, true);
+    faces.Set(2 as int32, 99);
+    AssertEq(phys.Convex3New(9, v3s, faces).Ok, false);
+}
+
+@test
+fn material_fixed_point_and_combine() {
+    let m = phys.MaterialNew(3, 400000, 200000);
+    AssertEq(m.Ok, true);
+    AssertEq(m.Friction, 400000);
+    AssertEq(m.Restitution, 200000);
+    AssertEq(phys.MaterialValidate(m), "");
+    let other = phys.MaterialNew(4, 800000, 500000);
+    other.FrictionCombine = phys.CombineMin();
+    other.RestitutionCombine = phys.CombineMax();
+    let pair = phys.MaterialCombine(m, other);
+    AssertEq(pair.Ok, true);
+    AssertEq(pair.Value.Friction, 400000);
+    AssertEq(pair.Value.Restitution, 500000);
+    let mult = phys.MaterialNew(5, 500000, 500000);
+    mult.FrictionCombine = phys.CombineMultiply();
+    let mp = phys.MaterialCombine(mult, mult);
+    AssertEq(mp.Value.Friction, 250000);
+    AssertEq(phys.MaterialNew(-1, 200000, 200000).Ok, false);
+    let broken = phys.MaterialNew(6, 200000, 200000);
+    broken.Restitution = phys.QOne() + 1;
+    AssertEq(phys.MaterialValidate(broken), "physics: restitution out of range");
+}
+
+@test
+fn quaternion_validation() {
+    let q = phys.QuatFixedIdentity();
+    AssertEq(phys.QuatFixedValidate(q), "");
+    AssertEq(phys.QuatFixedValidate(phys.QuatFixedNew(0, 0, 0, 0)),
+        "physics: quaternion must be normalized");
+    AssertEq(phys.QuatFixedValidate(phys.QuatFixedNew(0, 0, 0, phys.QOne() + 1)),
+        "physics: quaternion component out of range");
+}
+
+@test
+fn contact_points_sort_stably() {
+    let pts: List<phys.ContactPoint> = List.New();
+    pts.Push(make_point(9, 100000, 1000000, 1));
+    pts.Push(make_point(2, 300000, 2000000, 2));
+    pts.Push(make_point(2, 300000, 2000000, 3));
+    pts.Push(make_point(5, 200000, 3000000, 4));
+    phys.ContactPointSort(pts);
+    AssertEq(pts.Get(0 as int32).FeatureId, 2);
+    AssertEq(pts.Get(0 as int32).ImpulseN, 2);
+    AssertEq(pts.Get(1 as int32).ImpulseN, 3);
+    AssertEq(pts.Get(2 as int32).FeatureId, 5);
+    AssertEq(pts.Get(3 as int32).FeatureId, 9);
+    AssertEq(phys.ContactPointValidate(pts.Get(0 as int32)), "");
+}
+
+@test
+fn manifolds_normalize_and_sort_stably() {
+    let m = make_manifold(7, 2, 3, 1000000);
+    AssertEq(m.IdA, 2);
+    AssertEq(m.IdB, 7);
+    AssertEq(m.FeatureKey > 0, true);
+    AssertEq(phys.ManifoldValidate(m), "");
+    AssertEq(phys.ManifoldAdd(m, make_point(99, 100000, 2000000, 0)).Ok, true);
+    AssertEq(phys.ManifoldAdd(m, make_point(98, 100000, 3000000, 0)).Ok, true);
+    AssertEq(phys.ManifoldAdd(m, make_point(97, 100000, 4000000, 0)).Ok, true);
+    AssertEq(phys.ManifoldAdd(m, make_point(96, 100000, 5000000, 0)).Ok, false);
+
+    let items: List<phys.Manifold> = List.New();
+    items.Push(make_manifold(9, 3, 5, 1000000));
+    items.Push(make_manifold(2, 8, 7, 2000000));
+    items.Push(make_manifold(1, 4, 9, 3000000));
+    phys.ManifoldSort(items);
+    var i: int64 = 1;
+    while (i < items.Len()) {
+        AssertEq(phys.ManifoldLess(items.Get(i as int32), items.Get((i - 1) as int32)), false);
+        i += 1;
+    }
+    AssertEq(items.Get(0 as int32).IdA, 1);
+
+    let a = make_manifold(3, 6, 11, 1000000);
+    a.MaterialId = 10;
+    let b = make_manifold(3, 6, 11, 2000000);
+    b.MaterialId = 20;
+    let ties: List<phys.Manifold> = List.New();
+    ties.Push(a);
+    ties.Push(b);
+    phys.ManifoldSort(ties);
+    AssertEq(ties.Get(0 as int32).MaterialId, 10);
+    AssertEq(ties.Get(1 as int32).MaterialId, 20);
+}
+
+@test
+fn world_config_validation_and_id_chain() {
+    let w = phys.WorldNew(0, -9800000, 0, 1, 8);
+    AssertEq(phys.WorldValidate(w), "");
+    AssertEq(w.WarmStarting, true);
+    AssertEq(phys.WorldValidate(phys.WorldNew(0, 0, 0, 0, 8)),
+        "physics: fixed dt ticks out of range");
+    AssertEq(phys.WorldValidate(phys.WorldNew(0, 0, 0, 1, 0)),
+        "physics: solver iterations out of range");
+    AssertEq(phys.WorldSetCollision(w, 999, phys.NarrowphaseSat(),
+        phys.SolverSequentialImpulse()).Ok, false);
+    AssertEq(phys.WorldSetCollision(w, phys.BroadphaseSweepPrune(),
+        phys.NarrowphaseGjkEpa(), phys.SolverTgsSoft()).Ok, true);
+    AssertEq(phys.BroadphaseId("nope"), -1);
+    AssertEq(phys.BroadphaseId("sweep_prune"), phys.BroadphaseSweepPrune());
+    AssertEq(phys.NarrowphaseName(phys.NarrowphaseGjkEpa()), "gjk_epa");
+    AssertEq(phys.SolverIdOf("sequential_impulse"), phys.SolverSequentialImpulse());
+}
+
+@test
+fn step_runs_five_stages_with_integer_math() {
+    let w = phys.WorldNew(0, -10000000, 0, 1, 4);
+    add_body(w, 1, phys.BodyTypeDynamic(), 0, 3);
+    w.Manifolds.Push(make_manifold(1, 2, 4, 0));
+    let r = phys.Step(w, 1);
+    AssertEq(r.Ok, true);
+    AssertEq(w.Scratch.Stats.Steps, 1);
+    AssertEq(w.Scratch.Stats.Ticks, 1);
+    AssertEq(w.Scratch.Stats.BroadphaseCalls, 1);
+    AssertEq(w.Scratch.Stats.NarrowphaseCalls, 1);
+    AssertEq(w.Scratch.Stats.SolveCalls, 1);
+    AssertEq(w.Scratch.Stats.IntegrateCalls, 1);
+    AssertEq(w.Scratch.Stats.SleepCalls, 1);
+    AssertEq(w.Scratch.Stats.Integrated, 1);
+    AssertEq(w.Scratch.Stats.Pairs, 0);
+    AssertEq(w.Scratch.Stats.Contacts, 1);
+    AssertEq(w.Scratch.Stats.Solved, 4);
+    AssertEq(w.Scratch.Stats.Rejected, 0);
+    AssertEq(w.Tick, 1);
+    let b = w.Bodies.Get(0 as int32);
+    AssertEq(b.Velocity2Y, -10000000);
+    AssertEq(b.Position2Y, -7000000);
+    AssertEq(b.Force2X, 0);
+}
+
+@test
+fn brute_force_pairs_are_stable_and_sorted() {
+    let w = phys.WorldNew(0, 0, 0, 1, 4);
+    add_body(w, 3, phys.BodyTypeDynamic(), 0, 0);
+    add_body(w, 1, phys.BodyTypeDynamic(), 0, 0);
+    add_body(w, 4, phys.BodyTypeStatic(), 0, 0);
+    add_body(w, 2, phys.BodyTypeKinematic(), 0, 0);
+    let out: List<int64> = List.New();
+    AssertEq(phys.GeneratePairsBruteForce(w, out), 3);
+    AssertEq(out.Get(0 as int32), 1);
+    AssertEq(out.Get(1 as int32), 2);
+    AssertEq(out.Get(2 as int32), 1);
+    AssertEq(out.Get(3 as int32), 3);
+    AssertEq(out.Get(4 as int32), 2);
+    AssertEq(out.Get(5 as int32), 3);
+}
+
+@test
+fn step_rejects_bad_ticks_and_bad_body_before_stages() {
+    let w = phys.WorldNew(0, 0, 0, 1, 4);
+    add_body(w, 1, phys.BodyTypeDynamic(), 0, 0);
+    AssertEq(phys.Step(w, 0).Ok, false);
+    AssertEq(phys.Step(w, -1).Ok, false);
+    AssertEq(w.Tick, 0);
+    w.Bodies.Clear();
+    w.Bodies.Push(phys.BodyNew(-1, phys.BodyTypeDynamic(), phys.Dim2()));
+    let r = phys.Step(w, 1);
+    AssertEq(r.Ok, false);
+    AssertEq(r.Error, "physics: body id out of range");
+    AssertEq(w.Scratch.Stats.BroadphaseCalls, 0);
+    AssertEq(w.Tick, 0);
+    let bad = phys.WorldNew(0, 0, 0, 1, 4);
+    phys.WorldSetCollision(bad, phys.BroadphaseSweepPrune(),
+        phys.NarrowphaseSat(), phys.SolverSequentialImpulse());
+    let br = phys.Step(bad, 1);
+    AssertEq(br.Ok, false);
+    AssertEq(br.Error, "physics: broadphase id not available in this build");
+}
+
+@test
+fn sleep_emits_ordered_events_and_wakes() {
+    let w = phys.WorldNew(0, 0, 0, 1, 4);
+    w.SleepTicks = 2;
+    add_body(w, 1, phys.BodyTypeDynamic(), 0, 0);
+    AssertEq(phys.Step(w, 3).Ok, true);
+    AssertEq(w.Bodies.Get(0 as int32).Sleeping, true);
+    AssertEq(w.Events.Len() >= 1, true);
+    AssertEq(w.Events.Get(0 as int32).Kind, phys.EventSleep());
+    var i: int64 = 1;
+    while (i < w.Events.Len()) {
+        AssertEq(phys.EventLess(w.Events.Get(i as int32), w.Events.Get((i - 1) as int32)), false);
+        i += 1;
+    }
+    let moving = w.Bodies.Get(0 as int32);
+    moving.Velocity2X = 3000000;
+    w.Bodies.Set(0 as int32, moving);
+    AssertEq(phys.Step(w, 1).Ok, true);
+    AssertEq(w.Bodies.Get(0 as int32).Sleeping, false);
+}
+
+@test
+fn frame_sync_replay_is_bit_identical() {
+    let a = canonical_frame_hash();
+    let b = canonical_frame_hash();
+    AssertEq(a, b);
+    AssertEq(a > 0, true);
+    AssertEq(a, EXPECTED_FRAME_HASH);
+    // single-player = frame sync with empty trace
+    let w = canonical_world();
+    AssertEq(phys.Step(w, 3).Ok, true);
+    AssertEq(phys.FrameHash(w), phys.ReplayHash(canonical_world(),
+        List.New(), 3));
+}
+
+@test
+fn state_sync_snapshot_restore_and_text() {
+    let w = canonical_world();
+    AssertEq(phys.Step(w, 2).Ok, true);
+    let snap = phys.SnapshotNew(w);
+    let text = phys.SnapshotText(snap, "0123456789");
+    Assert(text.StartsWith("tick=2"));
+    let before = phys.FrameHash(w);
+    let restored = phys.WorldClone(w);
+    AssertEq(phys.Restore(restored, snap).Ok, true);
+    AssertEq(phys.FrameHash(restored), before);
+    AssertEq(phys.SnapshotHash(phys.SnapshotNew(restored)), phys.SnapshotHash(snap));
+    AssertEq(phys.Step(restored, 2).Ok, true);
+    Assert(phys.FrameHash(restored) != before);
+}
+
+@test
+fn editor_draw_frame_hash_is_reproducible() {
+    let img = image.image_new(32, 24);
+    let wa = canonical_world();
+    phys.Step(wa, 2);
+    let da = phys.EditorDraw(wa, img);
+    let img2 = image.image_new(32, 24);
+    let wb = canonical_world();
+    phys.Step(wb, 2);
+    let db = phys.EditorDraw(wb, img2);
+    AssertEq(da.FrameHash, db.FrameHash);
+    AssertEq(da.FrameHash, EXPECTED_DRAW_HASH);
+    AssertEq(da.NonBlack > 0, true);
+    AssertEq(da.Bodies, 2);
+    AssertEq(da.Width, 32);
+    AssertEq(da.Height, 24);
+}

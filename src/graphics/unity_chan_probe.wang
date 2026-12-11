@@ -1,0 +1,952 @@
+// BlackEngine - Unity-chan equivalent 3D validation probe (pure Wang).
+//
+// The real Unity-chan model (mesh / FBX / textures / license) is NOT present in
+// this repository and is copyright-protected, so nothing is vendored here.
+// This module builds a deterministic procedural fixture (skeleton + boxes +
+// hair strips + a 4x4 BC1 expression placeholder) and proves the engine's
+// character rendering chain: parent-chain bone matrices, toon ramp, outline,
+// camera projection, pose switching and deterministic frame hashes.
+// See docs/unity-chan-validation.md for the exact [blocked] boundary.
+
+import "../core/bmath.wang" as bmath;
+import "../core/image.wang" as image;
+import "../core/png.wang" as png;
+import "../core/texture.wang" as texture;
+import "../core/texture_bc.wang" as bc;
+import "../render/raster.wang" as raster;
+import fs;
+
+@version("1")
+
+// ---------------------------------------------------------------------------
+// Public data (all public identifiers are PascalCase)
+// ---------------------------------------------------------------------------
+
+pub class UcBone {
+    name: string;
+    parent: int64;      // -1 = root
+    pos: bmath.Vec3;    // local translation relative to parent joint
+    rot: bmath.Vec3;    // rest local Euler rotation (radians)
+    length: float64;    // segment extends along local +Y
+    half_x: float64;
+    half_z: float64;
+    albedo: int64;
+    kind: string;       // "none" | "box" | "face"
+}
+
+pub class UcCharacter {
+    bones: List<UcBone>;
+}
+
+pub class UcCamera {
+    eye: bmath.Vec3;
+    target: bmath.Vec3;
+    fov_deg: float64;
+    near: float64;
+    far: float64;
+}
+
+pub class UcProbeInput {
+    poses: List<string>;
+    camera: UcCamera;
+    width: int64;
+    height: int64;
+    save_png: bool;
+}
+
+pub class UcRenderStats {
+    triangles: int64;
+    drawn: int64;
+    pixels: int64;
+}
+
+pub class UcReport {
+    frames: int64;
+    triangles: int64;
+    nonblack: int64;
+    hashes: List<int64>;
+    hashes_run2: List<int64>;
+    pose_ok: bool;
+    hash_stable: bool;
+    png_ok: bool;
+    detail: string;
+}
+
+// ---------------------------------------------------------------------------
+// Skeleton and poses
+// ---------------------------------------------------------------------------
+
+// Native AOT rejects the Math trig builtins, so use a fixed-order Taylor
+// approximation with range reduction. Deterministic in interpreter and AOT.
+let UC_TWO_PI: float64 = 6.283185307179586;
+let UC_HALF_PI: float64 = 1.5707963267948966;
+
+fn uc_reduce(x: float64) -> float64 {
+    var v = x;
+    while v > UC_PI {
+        v -= UC_TWO_PI;
+    }
+    while v < -UC_PI {
+        v += UC_TWO_PI;
+    }
+    return v;
+}
+
+fn uc_sin(x: float64) -> float64 {
+    let v = uc_reduce(x);
+    let v2 = v * v;
+    return v * (1.0 + v2 * (-1.0 / 6.0 + v2 * (1.0 / 120.0
+        + v2 * (-1.0 / 5040.0 + v2 * (1.0 / 362880.0 + v2 * (-1.0 / 39916800.0))))));
+}
+
+fn uc_cos(x: float64) -> float64 {
+    let v = uc_reduce(x);
+    let v2 = v * v;
+    return 1.0 + v2 * (-0.5 + v2 * (1.0 / 24.0 + v2 * (-1.0 / 720.0
+        + v2 * (1.0 / 40320.0 + v2 * (-1.0 / 3628800.0 + v2 * (1.0 / 479001600.0))))));
+}
+
+fn uc_mat4_cols(a: float64, b: float64, c: float64, d: float64,
+                e: float64, f: float64, g: float64, h: float64,
+                i: float64, j: float64, k: float64, l: float64,
+                m: float64, n: float64, o: float64, p: float64) -> bmath.Mat4 {
+    var out: List<float64> = List.New();
+    out.Push(a); out.Push(b); out.Push(c); out.Push(d);
+    out.Push(e); out.Push(f); out.Push(g); out.Push(h);
+    out.Push(i); out.Push(j); out.Push(k); out.Push(l);
+    out.Push(m); out.Push(n); out.Push(o); out.Push(p);
+    return new bmath.Mat4 { m: out };
+}
+
+fn uc_rot_x(a: float64) -> bmath.Mat4 {
+    let c = uc_cos(a);
+    let s = uc_sin(a);
+    return uc_mat4_cols(1.0, 0.0, 0.0, 0.0, 0.0, c, s, 0.0, 0.0, -s, c, 0.0, 0.0, 0.0, 0.0, 1.0);
+}
+
+fn uc_rot_y(a: float64) -> bmath.Mat4 {
+    let c = uc_cos(a);
+    let s = uc_sin(a);
+    return uc_mat4_cols(c, 0.0, -s, 0.0, 0.0, 1.0, 0.0, 0.0, s, 0.0, c, 0.0, 0.0, 0.0, 0.0, 1.0);
+}
+
+fn uc_rot_z(a: float64) -> bmath.Mat4 {
+    let c = uc_cos(a);
+    let s = uc_sin(a);
+    return uc_mat4_cols(c, s, 0.0, 0.0, -s, c, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+}
+
+fn uc_scale(s: bmath.Vec3) -> bmath.Mat4 {
+    return uc_mat4_cols(s.x, 0.0, 0.0, 0.0, 0.0, s.y, 0.0, 0.0,
+                        0.0, 0.0, s.z, 0.0, 0.0, 0.0, 0.0, 1.0);
+}
+
+fn uc_trs(pos: bmath.Vec3, rot: bmath.Vec3, scl: bmath.Vec3) -> bmath.Mat4 {
+    let r = bmath.mat4_mul(uc_rot_z(rot.z), bmath.mat4_mul(uc_rot_y(rot.y), uc_rot_x(rot.x)));
+    let t = uc_mat4_cols(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                         0.0, 0.0, 1.0, 0.0, pos.x, pos.y, pos.z, 1.0);
+    return bmath.mat4_mul(t, bmath.mat4_mul(r, uc_scale(scl)));
+}
+
+// Native AOT also rejects Math.Sqrt; Newton iteration on float64 is enough
+// for unit-length normals and view basis vectors.
+fn uc_sqrt(x: float64) -> float64 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    var g = x;
+    var i: int64 = 0;
+    while i < 32 {
+        g = (g + x / g) * 0.5;
+        i += 1;
+    }
+    return g;
+}
+
+fn uc_dot(a: bmath.Vec3, b: bmath.Vec3) -> float64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+fn uc_cross(a: bmath.Vec3, b: bmath.Vec3) -> bmath.Vec3 {
+    return bmath.v3(a.y * b.z - a.z * b.y,
+                    a.z * b.x - a.x * b.z,
+                    a.x * b.y - a.y * b.x);
+}
+
+fn uc_norm(a: bmath.Vec3) -> bmath.Vec3 {
+    let len = uc_sqrt(uc_dot(a, a));
+    if len == 0.0 {
+        return bmath.v3(0.0, 0.0, 0.0);
+    }
+    return bmath.v3(a.x / len, a.y / len, a.z / len);
+}
+
+fn uc_look_at(eye: bmath.Vec3, target: bmath.Vec3, up: bmath.Vec3) -> bmath.Mat4 {
+    let f = uc_norm(bmath.v3(target.x - eye.x, target.y - eye.y, target.z - eye.z));
+    let s = uc_norm(uc_cross(f, up));
+    let u = uc_cross(s, f);
+    return uc_mat4_cols(
+        s.x, u.x, -f.x, 0.0,
+        s.y, u.y, -f.y, 0.0,
+        s.z, u.z, -f.z, 0.0,
+        -uc_dot(s, eye), -uc_dot(u, eye), uc_dot(f, eye), 1.0,
+    );
+}
+
+fn uc_lambert(n: bmath.Vec3, light_dir: bmath.Vec3) -> float64 {
+    let nn = uc_norm(n);
+    let toward = bmath.v3(-light_dir.x, -light_dir.y, -light_dir.z);
+    let ld = uc_norm(toward);
+    var d = uc_dot(nn, ld);
+    if d < 0.0 {
+        d = 0.0;
+    }
+    if d > 1.0 {
+        d = 1.0;
+    }
+    return d;
+}
+
+fn uc_rad(deg: float64) -> float64 {
+    return deg * UC_PI / 180.0;
+}
+
+pub fn UcPoseIds() -> List<string> {
+    var out: List<string> = List.New();
+    out.Push("idle");
+    out.Push("walk");
+    out.Push("jump");
+    out.Push("victory");
+    return out;
+}
+
+pub fn UcPoseExists(pose: string) -> bool {
+    let ids = UcPoseIds();
+    var i: int64 = 0;
+    while i < ids.Len() {
+        if ids.Get(i as int32) == pose {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn UcCameraDefault() -> UcCamera {
+    return new UcCamera {
+        eye: bmath.v3(0.0, 1.02, 3.35),
+        target: bmath.v3(0.0, 0.92, 0.0),
+        fov_deg: 48.0,
+        near: 0.1,
+        far: 40.0,
+    };
+}
+
+fn uc_add_bone(ch: UcCharacter, name: string, parent: int64, pos: bmath.Vec3, rot: bmath.Vec3,
+               length: float64, half_x: float64, half_z: float64, albedo: int64, kind: string) -> int64 {
+    let idx = ch.bones.Len();
+    ch.bones.Push(new UcBone {
+        name: name, parent: parent, pos: pos, rot: rot,
+        length: length, half_x: half_x, half_z: half_z,
+        albedo: albedo, kind: kind,
+    });
+    return idx;
+}
+
+pub fn UcCharacterNew() -> UcCharacter {
+    let ch = new UcCharacter { bones: List.New() };
+    let skin = image.pack_rgb(246, 210, 188);
+    let jacket = image.pack_rgb(56, 104, 176);
+    let sleeve = image.pack_rgb(48, 92, 160);
+    let skirt = image.pack_rgb(196, 64, 72);
+    let tights = image.pack_rgb(48, 42, 58);
+    let hair = image.pack_rgb(42, 34, 54);
+
+    // Parent index is always smaller than the child, so one forward pass is
+    // enough to accumulate the parent chain with the read-only bmath.Mat4 API.
+    uc_add_bone(ch, "root", -1, bmath.v3(0.0, 0.0, 0.0), bmath.v3(0.0, 0.0, 0.0),
+                0.0, 0.0, 0.0, skin, "none");
+    uc_add_bone(ch, "torso", 0, bmath.v3(0.0, 0.78, 0.0), bmath.v3(0.0, 0.0, 0.0),
+                0.72, 0.26, 0.16, jacket, "box");
+    uc_add_bone(ch, "head", 1, bmath.v3(0.0, 0.72, 0.0), bmath.v3(0.0, 0.0, 0.0),
+                0.50, 0.24, 0.22, skin, "box");
+    uc_add_bone(ch, "upperArmL", 1, bmath.v3(-0.28, 0.62, 0.0), bmath.v3(0.0, 0.0, UC_PI - 0.22),
+                0.40, 0.09, 0.09, jacket, "box");
+    uc_add_bone(ch, "lowerArmL", 3, bmath.v3(0.0, 0.40, 0.0), bmath.v3(0.0, 0.0, 0.0),
+                0.36, 0.075, 0.075, skin, "box");
+    uc_add_bone(ch, "upperArmR", 1, bmath.v3(0.28, 0.62, 0.0), bmath.v3(0.0, 0.0, UC_PI + 0.22),
+                0.40, 0.09, 0.09, sleeve, "box");
+    uc_add_bone(ch, "lowerArmR", 5, bmath.v3(0.0, 0.40, 0.0), bmath.v3(0.0, 0.0, 0.0),
+                0.36, 0.075, 0.075, skin, "box");
+    uc_add_bone(ch, "upperLegL", 1, bmath.v3(-0.13, 0.02, 0.0), bmath.v3(0.0, 0.0, UC_PI - 0.04),
+                0.42, 0.105, 0.105, skirt, "box");
+    uc_add_bone(ch, "lowerLegL", 7, bmath.v3(0.0, 0.42, 0.0), bmath.v3(0.0, 0.0, 0.0),
+                0.42, 0.085, 0.085, tights, "box");
+    uc_add_bone(ch, "upperLegR", 1, bmath.v3(0.13, 0.02, 0.0), bmath.v3(0.0, 0.0, UC_PI + 0.04),
+                0.42, 0.105, 0.105, skirt, "box");
+    uc_add_bone(ch, "lowerLegR", 9, bmath.v3(0.0, 0.42, 0.0), bmath.v3(0.0, 0.0, 0.0),
+                0.42, 0.085, 0.085, tights, "box");
+    uc_add_bone(ch, "hair0", 2, bmath.v3(-0.18, 0.44, 0.02), bmath.v3(0.0, 0.0, UC_PI - 0.10),
+                0.34, 0.05, 0.05, hair, "box");
+    uc_add_bone(ch, "hair1", 2, bmath.v3(0.18, 0.44, 0.02), bmath.v3(0.0, 0.0, UC_PI + 0.10),
+                0.34, 0.05, 0.05, hair, "box");
+    uc_add_bone(ch, "hair2", 2, bmath.v3(0.0, 0.50, -0.22), bmath.v3(0.0, 0.0, UC_PI),
+                0.40, 0.06, 0.05, hair, "box");
+    // Expression placeholder: a 4x4 BC1 texture on a quad in front of the head.
+    // This is procedural geometry, not a copyrighted Unity-chan face texture.
+    uc_add_bone(ch, "face", 2, bmath.v3(0.0, 0.24, 0.235), bmath.v3(0.0, 0.0, 0.0),
+                0.0, 0.20, 0.0, skin, "face");
+    return ch;
+}
+
+fn uc_pose_delta(pose: string, name: string) -> bmath.Vec3 {
+    if pose == "idle" {
+        if name == "upperArmL" { return bmath.v3(0.0, 0.0, uc_rad(6.0)); }
+        if name == "upperArmR" { return bmath.v3(0.0, 0.0, uc_rad(-6.0)); }
+        if name == "hair0" { return bmath.v3(0.0, 0.0, uc_rad(4.0)); }
+        if name == "hair1" { return bmath.v3(0.0, 0.0, uc_rad(-4.0)); }
+    }
+    if pose == "walk" {
+        if name == "upperLegL" { return bmath.v3(0.0, 0.0, uc_rad(28.0)); }
+        if name == "lowerLegL" { return bmath.v3(0.0, 0.0, uc_rad(-35.0)); }
+        if name == "upperLegR" { return bmath.v3(0.0, 0.0, uc_rad(-28.0)); }
+        if name == "lowerLegR" { return bmath.v3(0.0, 0.0, uc_rad(-12.0)); }
+        if name == "upperArmL" { return bmath.v3(0.0, 0.0, uc_rad(-22.0)); }
+        if name == "upperArmR" { return bmath.v3(0.0, 0.0, uc_rad(22.0)); }
+        if name == "hair0" { return bmath.v3(0.0, 0.0, uc_rad(8.0)); }
+        if name == "hair1" { return bmath.v3(0.0, 0.0, uc_rad(-8.0)); }
+    }
+    if pose == "jump" {
+        if name == "upperLegL" { return bmath.v3(0.0, 0.0, uc_rad(40.0)); }
+        if name == "lowerLegL" { return bmath.v3(0.0, 0.0, uc_rad(-70.0)); }
+        if name == "upperLegR" { return bmath.v3(0.0, 0.0, uc_rad(-40.0)); }
+        if name == "lowerLegR" { return bmath.v3(0.0, 0.0, uc_rad(-70.0)); }
+        if name == "upperArmL" { return bmath.v3(0.0, 0.0, uc_rad(-160.0)); }
+        if name == "upperArmR" { return bmath.v3(0.0, 0.0, uc_rad(160.0)); }
+        if name == "hair0" { return bmath.v3(0.0, 0.0, uc_rad(14.0)); }
+        if name == "hair1" { return bmath.v3(0.0, 0.0, uc_rad(-14.0)); }
+    }
+    if pose == "victory" {
+        if name == "upperArmL" { return bmath.v3(0.0, 0.0, uc_rad(-150.0)); }
+        if name == "upperArmR" { return bmath.v3(0.0, 0.0, uc_rad(150.0)); }
+        if name == "lowerArmL" { return bmath.v3(0.0, 0.0, uc_rad(-20.0)); }
+        if name == "lowerArmR" { return bmath.v3(0.0, 0.0, uc_rad(20.0)); }
+        if name == "hair0" { return bmath.v3(0.0, 0.0, uc_rad(10.0)); }
+        if name == "hair1" { return bmath.v3(0.0, 0.0, uc_rad(-10.0)); }
+    }
+    return bmath.v3(0.0, 0.0, 0.0);
+}
+
+fn uc_pose_offset(pose: string, name: string) -> bmath.Vec3 {
+    if pose == "jump" && name == "root" {
+        return bmath.v3(0.0, 0.18, 0.0);
+    }
+    return bmath.v3(0.0, 0.0, 0.0);
+}
+
+// Explicit local TRS -> parent chain accumulation. No global mutable state:
+// the returned list is rebuilt from the character argument every call, which
+// is also what makes native AOT and interpreter agree.
+pub fn UcCharacterGlobals(ch: UcCharacter, pose: string) -> List<bmath.Mat4> {
+    var out: List<bmath.Mat4> = List.New();
+    var i: int64 = 0;
+    while i < ch.bones.Len() {
+        let b = ch.bones.Get(i as int32);
+        let local = uc_trs(
+            bmath.v3_add(b.pos, uc_pose_offset(pose, b.name)),
+            bmath.v3_add(b.rot, uc_pose_delta(pose, b.name)),
+            bmath.v3(1.0, 1.0, 1.0),
+        );
+        var world = local;
+        if b.parent >= 0 {
+            world = bmath.mat4_mul(out.Get(b.parent as int32), local);
+        }
+        out.Push(world);
+        i += 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Toon raster path
+// ---------------------------------------------------------------------------
+
+let UC_AMBIENT: float64 = 0.2;
+// math constants: Math.Pi is not available in native AOT, keep a literal.
+let UC_PI: float64 = 3.141592653589793;
+
+fn uc_outline_color() -> int64 {
+    return image.pack_rgb(20, 18, 30);
+}
+
+fn uc_plot_packed(img: image.Image, x: int64, y: int64, color: int64) {
+    image.plot(img, x, y, color / 65536 % 256, color / 256 % 256, color % 256);
+}
+
+fn uc_expression_texture() -> texture.Texture {
+    let img = image.image_new(4, 4);
+    let skin = image.pack_rgb(246, 210, 188);
+    let ink = image.pack_rgb(38, 30, 46);
+    let mouth = image.pack_rgb(172, 70, 82);
+    var x: int64 = 0;
+    while x < 4 {
+        uc_plot_packed(img, x, 0, skin);
+        uc_plot_packed(img, x, 1, skin);
+        uc_plot_packed(img, x, 2, skin);
+        uc_plot_packed(img, x, 3, skin);
+        x += 1;
+    }
+    uc_plot_packed(img, 1, 0, ink);
+    uc_plot_packed(img, 2, 0, ink);
+    uc_plot_packed(img, 1, 2, mouth);
+    uc_plot_packed(img, 2, 2, mouth);
+    return texture.texture_from_bc1(4, 4, bc.encode_image(img));
+}
+
+fn uc_toon(lambert_value: float64) -> float64 {
+    if lambert_value < 0.30 {
+        return 0.38;
+    }
+    if lambert_value < 0.62 {
+        return 0.70;
+    }
+    return 1.0;
+}
+
+fn uc_point(m: bmath.Mat4, p: bmath.Vec3) -> bmath.Vec3 {
+    let q = bmath.mat4_point(m, p);
+    return bmath.v3(q.x, q.y, q.z);
+}
+
+// bmath.mat4_perspective calls Math.Tan, which native AOT rejects. Same
+// OpenGL-style projection written with sin/cos only.
+fn uc_perspective(fov_rad: float64, aspect: float64, near: float64, far: float64) -> bmath.Mat4 {
+    let half = fov_rad * 0.5;
+    let f = uc_cos(half) / uc_sin(half);
+    let inv = 1.0 / (near - far);
+    var m: List<float64> = List.New();
+    m.Push(f / aspect); m.Push(0.0); m.Push(0.0); m.Push(0.0);
+    m.Push(0.0); m.Push(f); m.Push(0.0); m.Push(0.0);
+    m.Push(0.0); m.Push(0.0); m.Push((far + near) * inv); m.Push(-1.0);
+    m.Push(0.0); m.Push(0.0); m.Push(2.0 * far * near * inv); m.Push(0.0);
+    return new bmath.Mat4 { m: m };
+}
+
+fn uc_project(vp: bmath.Mat4, p: bmath.Vec3, w: int64, h: int64) -> bmath.Vec4 {
+    let q = bmath.mat4_point(vp, p);
+    if q.w <= 0.0 {
+        return bmath.v4(0.0, 0.0, -1.0, 0.0);
+    }
+    let iw = 1.0 / q.w;
+    let sx = (q.x * iw * 0.5 + 0.5) * (w as float64);
+    let sy = (1.0 - (q.y * iw * 0.5 + 0.5)) * (h as float64);
+    return bmath.v4(sx, sy, q.z * iw, iw);
+}
+
+fn uc_vertex(p: bmath.Vec3, n: bmath.Vec3, vp: bmath.Mat4, img: image.Image,
+             shade_k: float64, inv_scale: float64, u: float64, v: float64) -> raster.Vertex {
+    let q = uc_project(vp, p, img.w, img.h);
+    return new raster.Vertex {
+        x: q.x, y: q.y, z: q.z, inv_w: q.w * inv_scale,
+        nx: n.x, ny: n.y, nz: n.z,
+        u: u, v: v, shade: shade_k,
+        wx: p.x, wy: p.y, wz: p.z,
+        lx: 0.0, ly: 0.0, lz: 0.0,
+    };
+}
+
+fn uc_pi(v: float64) -> int64 {
+    return v as int64;
+}
+
+fn uc_draw_outline(img: image.Image, m: bmath.Mat4, bone: UcBone, vp: bmath.Mat4) {
+    let xx = bone.half_x + 0.035;
+    let zz = bone.half_z + 0.035;
+    let y0: float64 = -0.035;
+    let y1 = bone.length + 0.035;
+    let c0 = uc_project(vp, uc_point(m, bmath.v3(-xx, y0, -zz)), img.w, img.h);
+    let c1 = uc_project(vp, uc_point(m, bmath.v3(xx, y0, -zz)), img.w, img.h);
+    let c2 = uc_project(vp, uc_point(m, bmath.v3(xx, y1, -zz)), img.w, img.h);
+    let c3 = uc_project(vp, uc_point(m, bmath.v3(-xx, y1, -zz)), img.w, img.h);
+    let c4 = uc_project(vp, uc_point(m, bmath.v3(-xx, y0, zz)), img.w, img.h);
+    let c5 = uc_project(vp, uc_point(m, bmath.v3(xx, y0, zz)), img.w, img.h);
+    let c6 = uc_project(vp, uc_point(m, bmath.v3(xx, y1, zz)), img.w, img.h);
+    let c7 = uc_project(vp, uc_point(m, bmath.v3(-xx, y1, zz)), img.w, img.h);
+    let col = uc_outline_color();
+    // 12 box edges; drawn before the lit pass, so only the silhouette rim survives.
+    raster.draw_line(img, uc_pi(c0.x), uc_pi(c0.y), uc_pi(c1.x), uc_pi(c1.y), col);
+    raster.draw_line(img, uc_pi(c1.x), uc_pi(c1.y), uc_pi(c5.x), uc_pi(c5.y), col);
+    raster.draw_line(img, uc_pi(c5.x), uc_pi(c5.y), uc_pi(c4.x), uc_pi(c4.y), col);
+    raster.draw_line(img, uc_pi(c4.x), uc_pi(c4.y), uc_pi(c0.x), uc_pi(c0.y), col);
+    raster.draw_line(img, uc_pi(c3.x), uc_pi(c3.y), uc_pi(c2.x), uc_pi(c2.y), col);
+    raster.draw_line(img, uc_pi(c2.x), uc_pi(c2.y), uc_pi(c6.x), uc_pi(c6.y), col);
+    raster.draw_line(img, uc_pi(c6.x), uc_pi(c6.y), uc_pi(c7.x), uc_pi(c7.y), col);
+    raster.draw_line(img, uc_pi(c7.x), uc_pi(c7.y), uc_pi(c3.x), uc_pi(c3.y), col);
+    raster.draw_line(img, uc_pi(c0.x), uc_pi(c0.y), uc_pi(c3.x), uc_pi(c3.y), col);
+    raster.draw_line(img, uc_pi(c1.x), uc_pi(c1.y), uc_pi(c2.x), uc_pi(c2.y), col);
+    raster.draw_line(img, uc_pi(c4.x), uc_pi(c4.y), uc_pi(c7.x), uc_pi(c7.y), col);
+    raster.draw_line(img, uc_pi(c5.x), uc_pi(c5.y), uc_pi(c6.x), uc_pi(c6.y), col);
+}
+
+fn uc_quad(img: image.Image, a: bmath.Vec3, b: bmath.Vec3, c: bmath.Vec3, d: bmath.Vec3,
+           n: bmath.Vec3, albedo: int64, vp: bmath.Mat4, light_dir: bmath.Vec3,
+           stats: raster.RasterStats, kfix: float64, inv_scale: float64,
+           tex: texture.Texture, textured: bool) {
+    var k = kfix;
+    if k < 0.0 {
+        k = uc_toon(uc_lambert(n, light_dir));
+    }
+    let sk = k - UC_AMBIENT; // raster adds ambient back after the toon band
+    let va = uc_vertex(a, n, vp, img, sk, inv_scale, 0.0, 1.0);
+    let vb = uc_vertex(b, n, vp, img, sk, inv_scale, 1.0, 1.0);
+    let vc = uc_vertex(c, n, vp, img, sk, inv_scale, 1.0, 0.0);
+    let vd = uc_vertex(d, n, vp, img, sk, inv_scale, 0.0, 0.0);
+    if textured {
+        raster.draw_triangle_textured(img, va, vb, vc, albedo, stats, List.New(), 0,
+                                      bmath.mat4_identity(), false, UC_AMBIENT, tex);
+        raster.draw_triangle_textured(img, va, vc, vd, albedo, stats, List.New(), 0,
+                                      bmath.mat4_identity(), false, UC_AMBIENT, tex);
+    } else {
+        raster.draw_triangle(img, va, vb, vc, albedo, stats);
+        raster.draw_triangle(img, va, vc, vd, albedo, stats);
+    }
+}
+
+fn uc_face_visible(a: bmath.Vec3, b: bmath.Vec3, c: bmath.Vec3, d: bmath.Vec3,
+                   n: bmath.Vec3, eye: bmath.Vec3) -> bool {
+    let cx = (a.x + b.x + c.x + d.x) * 0.25;
+    let cy = (a.y + b.y + c.y + d.y) * 0.25;
+    let cz = (a.z + b.z + c.z + d.z) * 0.25;
+    return bmath.v3_dot(n, bmath.v3(eye.x - cx, eye.y - cy, eye.z - cz)) > 0.0;
+}
+
+fn uc_draw_box(img: image.Image, m: bmath.Mat4, bone: UcBone, vp: bmath.Mat4,
+               light_dir: bmath.Vec3, stats: raster.RasterStats, eye: bmath.Vec3) {
+    let xx = bone.half_x;
+    let zz = bone.half_z;
+    let y0: float64 = 0.0;
+    let y1 = bone.length;
+    let p000 = uc_point(m, bmath.v3(-xx, y0, -zz));
+    let p100 = uc_point(m, bmath.v3(xx, y0, -zz));
+    let p110 = uc_point(m, bmath.v3(xx, y1, -zz));
+    let p010 = uc_point(m, bmath.v3(-xx, y1, -zz));
+    let p001 = uc_point(m, bmath.v3(-xx, y0, zz));
+    let p101 = uc_point(m, bmath.v3(xx, y0, zz));
+    let p111 = uc_point(m, bmath.v3(xx, y1, zz));
+    let p011 = uc_point(m, bmath.v3(-xx, y1, zz));
+    let empty = texture.texture_none();
+    let col = bone.albedo;
+
+    let nz = bmath.mat4_dir(m, bmath.v3(0.0, 0.0, 1.0));
+    if uc_face_visible(p001, p101, p111, p011, nz, eye) {
+        uc_quad(img, p001, p101, p111, p011, nz, col, vp, light_dir, stats, -1.0, 1.0, empty, false);
+    }
+    let nzn = bmath.mat4_dir(m, bmath.v3(0.0, 0.0, -1.0));
+    if uc_face_visible(p100, p000, p010, p110, nzn, eye) {
+        uc_quad(img, p100, p000, p010, p110, nzn, col, vp, light_dir, stats, -1.0, 1.0, empty, false);
+    }
+    let nx = bmath.mat4_dir(m, bmath.v3(1.0, 0.0, 0.0));
+    if uc_face_visible(p101, p100, p110, p111, nx, eye) {
+        uc_quad(img, p101, p100, p110, p111, nx, col, vp, light_dir, stats, -1.0, 1.0, empty, false);
+    }
+    let nxn = bmath.mat4_dir(m, bmath.v3(-1.0, 0.0, 0.0));
+    if uc_face_visible(p000, p001, p011, p010, nxn, eye) {
+        uc_quad(img, p000, p001, p011, p010, nxn, col, vp, light_dir, stats, -1.0, 1.0, empty, false);
+    }
+    let ny = bmath.mat4_dir(m, bmath.v3(0.0, 1.0, 0.0));
+    if uc_face_visible(p011, p111, p110, p010, ny, eye) {
+        uc_quad(img, p011, p111, p110, p010, ny, col, vp, light_dir, stats, -1.0, 1.0, empty, false);
+    }
+    let nyn = bmath.mat4_dir(m, bmath.v3(0.0, -1.0, 0.0));
+    if uc_face_visible(p000, p100, p101, p001, nyn, eye) {
+        uc_quad(img, p000, p100, p101, p001, nyn, col, vp, light_dir, stats, -1.0, 1.0, empty, false);
+    }
+}
+
+fn uc_draw_face(img: image.Image, m: bmath.Mat4, bone: UcBone, vp: bmath.Mat4,
+                light_dir: bmath.Vec3, stats: raster.RasterStats, tex: texture.Texture) {
+    let lo = bone.pos.y - 0.16;
+    let hi = bone.pos.y + 0.16;
+    let a = uc_point(m, bmath.v3(-bone.half_x, lo, 0.0));
+    let b = uc_point(m, bmath.v3(bone.half_x, lo, 0.0));
+    let c = uc_point(m, bmath.v3(bone.half_x, hi, 0.0));
+    let d = uc_point(m, bmath.v3(-bone.half_x, hi, 0.0));
+    let n = bmath.mat4_dir(m, bmath.v3(0.0, 0.0, 1.0));
+    uc_quad(img, a, b, c, d, n, bone.albedo, vp, light_dir, stats, 1.0, 1.0, tex, true);
+}
+
+pub fn UcRender(img: image.Image, ch: UcCharacter, pose: string, cam: UcCamera) -> UcRenderStats {
+    image.clear(img, 0, 0, 0);
+    let st = raster.raster_stats_new();
+    let view = uc_look_at(cam.eye, cam.target, bmath.v3(0.0, 1.0, 0.0));
+    let proj = uc_perspective(uc_rad(cam.fov_deg),
+                                      (img.w as float64) / (img.h as float64),
+                                      cam.near, cam.far);
+    let vp = bmath.mat4_mul(proj, view);
+    let light_dir = uc_norm(bmath.v3(-0.45, -1.0, -0.55));
+    let globals = UcCharacterGlobals(ch, pose);
+    let tex = uc_expression_texture();
+
+    // Wireframe outline first: only the rim survives the lit pass overwrite.
+    var i: int64 = 0;
+    while i < ch.bones.Len() {
+        let b = ch.bones.Get(i as int32);
+        if b.kind == "box" {
+            uc_draw_outline(img, globals.Get(i as int32), b, vp);
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < ch.bones.Len() {
+        let b = ch.bones.Get(i as int32);
+        if b.kind == "box" {
+            uc_draw_box(img, globals.Get(i as int32), b, vp, light_dir, st, cam.eye);
+        } else if b.kind == "face" {
+            uc_draw_face(img, globals.Get(i as int32), b, vp, light_dir, st, tex);
+        }
+        i += 1;
+    }
+    return new UcRenderStats { triangles: st.triangles, drawn: st.drawn, pixels: st.pixels };
+}
+
+pub fn UcNonBlack(img: image.Image) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = 0;
+    let total = img.w * img.h * 3;
+    while i < total {
+        if img.rgb.Get(i as int32) != 0 || img.rgb.Get((i + 1) as int32) != 0
+            || img.rgb.Get((i + 2) as int32) != 0 {
+            n += 1;
+        }
+        i += 3;
+    }
+    return n;
+}
+
+// image_io.save_png uses List.Join on every byte, which native AOT rejects.
+// Use a balanced concat of hex pairs (proven AOT-safe in physics_debug.wang).
+fn uc_hex_pair(v: int64) -> string {
+    let digits = "0123456789abcdef";
+    var x = v % 256;
+    if x < 0 {
+        x += 256;
+    }
+    return digits.Substr((x / 16) as int32, 1) + digits.Substr((x % 16) as int32, 1);
+}
+
+fn uc_join_range(parts: List<string>, lo: int64, hi: int64) -> string {
+    if hi - lo == 1 {
+        return parts.Get(lo as int32);
+    }
+    let mid = (lo + hi) / 2;
+    return uc_join_range(parts, lo, mid) + uc_join_range(parts, mid, hi);
+}
+
+fn uc_save_png(img: image.Image, path: string) {
+    let bytes = png.encode(img.w, img.h, img.rgb);
+    var parts: List<string> = List.New();
+    var i: int64 = 0;
+    while i < bytes.Len() {
+        parts.Push(uc_hex_pair(bytes.Get(i as int32)));
+        i += 1;
+    }
+    fs.write_bytes(path, uc_join_range(parts, 0, parts.Len()));
+}
+
+// On-disk PNG verification. visual_verify.wang uses Fs.Exists, which native
+// AOT does not support; this reader only uses fs.read_bytes so the same probe
+// is green in the interpreter and in AOT. Format is exactly what png.wang
+// emits: 8-bit RGB, IHDR + stored-DEFLATE IDAT, filter 0 scanlines.
+class UcPngCheck {
+    ok: bool;
+    error: string;
+    w: int64;
+    h: int64;
+    bytes: int64;
+    hash: int64;
+    nonblack: int64;
+}
+
+class UcIdat {
+    ok: bool;
+    error: string;
+    data: List<int64>;
+}
+
+fn uc_hex_nibble(c: string) -> int64 {
+    if c == "0" { return 0; }
+    if c == "1" { return 1; }
+    if c == "2" { return 2; }
+    if c == "3" { return 3; }
+    if c == "4" { return 4; }
+    if c == "5" { return 5; }
+    if c == "6" { return 6; }
+    if c == "7" { return 7; }
+    if c == "8" { return 8; }
+    if c == "9" { return 9; }
+    if c == "a" { return 10; }
+    if c == "b" { return 11; }
+    if c == "c" { return 12; }
+    if c == "d" { return 13; }
+    if c == "e" { return 14; }
+    if c == "f" { return 15; }
+    return -1;
+}
+
+fn uc_hex_u32(s: string) -> int64 {
+    var v: int64 = 0;
+    var i: int64 = 0;
+    while i < s.Len() {
+        let d = uc_hex_nibble(s.Substr(i as int32, 1));
+        if d < 0 {
+            return -1;
+        }
+        v = v * 16 + d;
+        i += 1;
+    }
+    return v;
+}
+
+fn uc_hex_bytes(hex: string) -> List<int64> {
+    var out: List<int64> = List.New();
+    var i: int64 = 0;
+    while i + 1 < hex.Len() {
+        let hi = uc_hex_nibble(hex.Substr(i as int32, 1));
+        let lo = uc_hex_nibble(hex.Substr((i + 1) as int32, 1));
+        out.Push(hi * 16 + lo);
+        i += 2;
+    }
+    return out;
+}
+
+fn uc_chunk_len(bytes: List<int64>, p: int64) -> int64 {
+    return bytes.Get(p as int32) * 16777216 + bytes.Get((p + 1) as int32) * 65536
+        + bytes.Get((p + 2) as int32) * 256 + bytes.Get((p + 3) as int32);
+}
+
+fn uc_collect_idat(bytes: List<int64>) -> UcIdat {
+    var data: List<int64> = List.New();
+    var saw_iend = false;
+    var p: int64 = 8;
+    let n = bytes.Len();
+    while p + 12 <= n {
+        let len = uc_chunk_len(bytes, p);
+        if len < 0 || p + 12 + len > n {
+            return new UcIdat { ok: false, error: "malformed PNG chunk", data: data };
+        }
+        let id = hex_u32_tag(bytes, p);
+        if id == 0x49454e44 {
+            saw_iend = true;
+            break;
+        }
+        if id == 0x49444154 {
+            var j: int64 = 0;
+            while j < len {
+                data.Push(bytes.Get((p + 8 + j) as int32));
+                j += 1;
+            }
+        }
+        p = p + 12 + len;
+    }
+    if !saw_iend {
+        return new UcIdat { ok: false, error: "missing IEND", data: data };
+    }
+    if data.Len() == 0 {
+        return new UcIdat { ok: false, error: "no IDAT payload", data: data };
+    }
+    return new UcIdat { ok: true, error: "", data: data };
+}
+
+fn hex_u32_tag(bytes: List<int64>, p: int64) -> int64 {
+    return bytes.Get((p + 4) as int32) * 16777216 + bytes.Get((p + 5) as int32) * 65536
+        + bytes.Get((p + 6) as int32) * 256 + bytes.Get((p + 7) as int32);
+}
+
+fn uc_zlib_stored(z: List<int64>) -> List<int64> {
+    var raw: List<int64> = List.New();
+    var p: int64 = 2;
+    var last: int64 = 0;
+    while last == 0 && p + 5 <= z.Len() {
+        let hdr = z.Get(p as int32);
+        last = hdr % 2;
+        let len = z.Get((p + 1) as int32) + z.Get((p + 2) as int32) * 256;
+        let nlen = z.Get((p + 3) as int32) + z.Get((p + 4) as int32) * 256;
+        if len + nlen != 65535 {
+            return List.New();
+        }
+        p += 5;
+        if p + len > z.Len() {
+            return List.New();
+        }
+        var j: int64 = 0;
+        while j < len {
+            raw.Push(z.Get((p + j) as int32));
+            j += 1;
+        }
+        p += len;
+    }
+    if last != 1 {
+        return List.New();
+    }
+    return raw;
+}
+
+fn uc_check_png(path: string, expect_hash: int64, expect_w: int64, expect_h: int64) -> UcPngCheck {
+    let hex = fs.read_bytes(path);
+    let nbytes = hex.Len() / 2;
+    if hex.Len() < 114 || hex.Substr(0, 16) != "89504e470d0a1a0a" {
+        return new UcPngCheck { ok: false, error: "bad PNG signature", w: 0, h: 0,
+            bytes: nbytes, hash: 0, nonblack: 0 };
+    }
+    if hex.Substr(24, 8) != "49484452" {
+        return new UcPngCheck { ok: false, error: "missing IHDR", w: 0, h: 0,
+            bytes: nbytes, hash: 0, nonblack: 0 };
+    }
+    let w = uc_hex_u32(hex.Substr(32, 8));
+    let h = uc_hex_u32(hex.Substr(40, 8));
+    if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
+        return new UcPngCheck { ok: false, error: "bad IHDR size", w: w, h: h,
+            bytes: nbytes, hash: 0, nonblack: 0 };
+    }
+    if hex.Substr(48, 2) != "08" || hex.Substr(50, 2) != "02" {
+        return new UcPngCheck { ok: false, error: "expected 8-bit RGB PNG", w: w, h: h,
+            bytes: nbytes, hash: 0, nonblack: 0 };
+    }
+    let bytes = uc_hex_bytes(hex);
+    let chunks = uc_collect_idat(bytes);
+    if !chunks.ok {
+        return new UcPngCheck { ok: false, error: chunks.error, w: w, h: h,
+            bytes: nbytes, hash: 0, nonblack: 0 };
+    }
+    if chunks.data.Len() < 2 || chunks.data.Get(0 as int32) != 120 || chunks.data.Get(1 as int32) != 1 {
+        return new UcPngCheck { ok: false, error: "unsupported zlib header", w: w, h: h,
+            bytes: nbytes, hash: 0, nonblack: 0 };
+    }
+    let raw = uc_zlib_stored(chunks.data);
+    let stride = 1 + w * 3;
+    if raw.Len() < h * stride {
+        return new UcPngCheck { ok: false, error: "short zlib payload", w: w, h: h,
+            bytes: nbytes, hash: 0, nonblack: 0 };
+    }
+    var rgb: List<int64> = List.New();
+    var y: int64 = 0;
+    while y < h {
+        let row = y * stride;
+        if raw.Get(row as int32) != 0 {
+            return new UcPngCheck { ok: false, error: "unsupported PNG row filter", w: w, h: h,
+                bytes: nbytes, hash: 0, nonblack: 0 };
+        }
+        var x: int64 = 0;
+        while x < w * 3 {
+            rgb.Push(raw.Get((row + 1 + x) as int32));
+            x += 1;
+        }
+        y += 1;
+    }
+    let img = new image.Image { w: w, h: h, rgb: rgb, depth: List.New() };
+    let hash = image.frame_hash(img);
+    let nonblack = UcNonBlack(img);
+    var err = "";
+    if w != expect_w || h != expect_h {
+        err = "size mismatch";
+    }
+    if nonblack == 0 {
+        err = "all-black frame";
+    }
+    if expect_hash != 0 && hash != expect_hash {
+        err = "frame_hash mismatch";
+    }
+    return new UcPngCheck { ok: err == "", error: err, w: w, h: h,
+        bytes: nbytes, hash: hash, nonblack: nonblack };
+}
+
+// ---------------------------------------------------------------------------
+// Probe: pose sequence + camera -> report (+ optional PNG dumps)
+// ---------------------------------------------------------------------------
+
+pub fn UcProbe(input: UcProbeInput) -> UcReport {
+    let ch = UcCharacterNew();
+    var hashes: List<int64> = List.New();
+    var hashes2: List<int64> = List.New();
+    var frames: int64 = 0;
+    var triangles: int64 = 0;
+    var nonblack: int64 = 0;
+    var pose_ok = true;
+    var png_ok = true;
+    var hash_stable = true;
+    var detail = "";
+
+    var i: int64 = 0;
+    while i < input.poses.Len() {
+        let pose = input.poses.Get(i as int32);
+        if !UcPoseExists(pose) {
+            pose_ok = false;
+            detail = detail + pose + ":unknown ";
+            i += 1;
+            continue;
+        }
+        let first = image.image_new(input.width, input.height);
+        let st1 = UcRender(first, ch, pose, input.camera);
+        let h1 = image.frame_hash(first);
+
+        let second = image.image_new(input.width, input.height);
+        UcRender(second, ch, pose, input.camera);
+        let h2 = image.frame_hash(second);
+
+        hashes.Push(h1);
+        hashes2.Push(h2);
+        if h1 != h2 {
+            hash_stable = false;
+        }
+        frames += 1;
+        triangles += st1.triangles;
+        nonblack += UcNonBlack(first);
+
+        if input.save_png {
+            let path = "build/shots/unitychan-" + pose + ".png";
+            uc_save_png(first, path);
+            let ck = uc_check_png(path, h1, input.width, input.height);
+            if !ck.ok {
+                png_ok = false;
+            }
+            if ck.hash != h1 {
+                hash_stable = false;
+            }
+            detail = detail + pose + ":png ok=" + ToString(ck.ok) + " error=" + ck.error
+                + " bytes=" + ToString(ck.bytes) + " hash=" + ToString(ck.hash)
+                + " nonblack=" + ToString(ck.nonblack) + "; ";
+        }
+        i += 1;
+    }
+
+    // png_ok / hash_stable are updated per saved frame above.
+    return new UcReport {
+        frames: frames, triangles: triangles, nonblack: nonblack,
+        hashes: hashes, hashes_run2: hashes2,
+        pose_ok: pose_ok, hash_stable: hash_stable, png_ok: png_ok,
+        detail: detail,
+    };
+}
+
+fn uc_int_list_text(xs: List<int64>) -> string {
+    var out = "";
+    var i: int64 = 0;
+    while i < xs.Len() {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + ToString(xs.Get(i as int32));
+        i += 1;
+    }
+    return out;
+}
+
+pub fn UcReportText(r: UcReport) -> string {
+    return "frames=" + ToString(r.frames)
+        + " triangles=" + ToString(r.triangles)
+        + " nonblack=" + ToString(r.nonblack)
+        + " pose_ok=" + ToString(r.pose_ok)
+        + " hash_stable=" + ToString(r.hash_stable)
+        + " png_ok=" + ToString(r.png_ok)
+        + " hashes=" + uc_int_list_text(r.hashes);
+}

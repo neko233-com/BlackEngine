@@ -1,0 +1,798 @@
+// BlackEngine - Unity-style frame debugger, engine-side explicit recording.
+//
+// Scope: a FrameCapture is a deterministic, explicit list of draw events
+// recorded by engine code when it issues a draw. FrameDebugger is a pure
+// cursor over that list (every navigation function returns a NEW state).
+// Isolate/ReplayVisible are software replay through the frozen raster module
+// into a caller-owned scratch image. FrameReport renders deterministic text.
+//
+// No wall clock, no random source, no mutable module global. Real GPU queue
+// interception is NOT implemented here (docs/frame-debugger.md).
+
+import "../core/image.wang" as image;
+import "../render/raster.wang" as raster;
+
+@version("1")
+
+pub class PixelRect {
+    x: int64;
+    y: int64;
+    w: int64;
+    h: int64;
+}
+
+// One recorded draw. geometry + index_data carry the exact primitives used by
+// software replay; the counters and state strings are what the report shows.
+pub class DrawEvent {
+    found: bool;
+    pass: string;
+    draw_id: int64;
+    verts: int64;
+    indices: int64;
+    pipeline_id: string;
+    shader_id: string;
+    target: image.Image;
+    target_name: string;
+    viewport: PixelRect;
+    scissor: PixelRect;
+    blend: string;
+    depth: string;
+    cull: string;
+    color: int64;
+    geometry: List<raster.Vertex>;
+    index_data: List<int64>;
+}
+
+// Input record for CaptureAdd. Defaults are filled by DrawDescNew; callers may
+// override any field before adding it to a capture.
+pub class DrawDesc {
+    pass: string;
+    draw_id: int64;
+    verts: int64;
+    indices: int64;
+    pipeline_id: string;
+    shader_id: string;
+    target: image.Image;
+    target_name: string;
+    viewport: PixelRect;
+    scissor: PixelRect;
+    blend: string;
+    depth: string;
+    cull: string;
+    color: int64;
+    geometry: List<raster.Vertex>;
+    index_data: List<int64>;
+}
+
+pub class FrameCapture {
+    error: string;
+    frame: int64;
+    width: int64;
+    height: int64;
+    events: List<DrawEvent>;
+    added: int64;
+    rejected: int64;
+}
+
+// Pure cursor state. index is an index into FrameCapture.events (-1 = none).
+pub class FrameDebugger {
+    ok: bool;
+    error: string;
+    index: int64;
+    pass_filter: string;
+    isolated: bool;
+    hidden: List<int64>;
+}
+
+pub class FrameReport {
+    frame: int64;
+    draws: int64;
+    verts: int64;
+    indices: int64;
+    tris: int64;
+    passes: int64;
+    bytes: int64;
+    text: string;
+}
+
+pub class ReplayScratch {
+    img: image.Image;
+    stats: raster.RasterStats;
+}
+
+pub class IsolateResult {
+    ok: bool;
+    error: string;
+    draw_id: int64;
+    pass: string;
+    w: int64;
+    h: int64;
+    nonblack: int64;
+    hash: int64;
+    triangles: int64;
+    culled: int64;
+    clipped: int64;
+    pixels: int64;
+    img: image.Image;
+}
+
+pub class IsolateProof {
+    ok: bool;
+    error: string;
+    draw_id: int64;
+    nonblack: int64;
+    expect_nonblack: int64;
+    hash: int64;
+    expect_hash: int64;
+}
+
+fn fd_int(v: int64) -> string {
+    var x = v;
+    var negative = false;
+    if x < 0 {
+        negative = true;
+        x = 0 - x;
+    }
+    let digits = "0123456789";
+    var parts: List<int64> = List.New();
+    while x > 0 {
+        parts.Push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    if negative {
+        out = "-";
+    }
+    if parts.Len() == 0 {
+        return "0";
+    }
+    var i = parts.Len() - 1;
+    while i >= 0 {
+        out = out + digits.Substr(parts.Get(i as int32) as int32, 1);
+        i -= 1;
+    }
+    return out;
+}
+
+pub fn Rect(x: int64, y: int64, w: int64, h: int64) -> PixelRect {
+    return new PixelRect { x: x, y: y, w: w, h: h };
+}
+
+pub fn FullRect(img: image.Image) -> PixelRect {
+    return new PixelRect { x: 0, y: 0, w: img.w, h: img.h };
+}
+
+pub fn CaptureNew(frame: int64, width: int64, height: int64) -> FrameCapture {
+    var err = "";
+    if width <= 0 || height <= 0 {
+        err = "frame_debugger: capture size must be > 0";
+    }
+    return new FrameCapture {
+        error: err, frame: frame, width: width, height: height,
+        events: List.New(), added: 0, rejected: 0
+    };
+}
+
+// Full descriptor with safe defaults. Geometry and index_data are the actual
+// replay payload; verts/indices are initialised from their lengths.
+pub fn DrawDescNew(
+    pass: string,
+    draw_id: int64,
+    target: image.Image,
+    target_name: string,
+    color: int64,
+    geometry: List<raster.Vertex>,
+    index_data: List<int64>
+) -> DrawDesc {
+    return new DrawDesc {
+        pass: pass, draw_id: draw_id,
+        verts: geometry.Len(), indices: index_data.Len(),
+        pipeline_id: "pipe-default", shader_id: "shader-default",
+        target: target, target_name: target_name,
+        viewport: FullRect(target), scissor: FullRect(target),
+        blend: "off", depth: "less-write", cull: "back",
+        color: color, geometry: geometry, index_data: index_data
+    };
+}
+
+pub fn CaptureAdd(cap: FrameCapture, d: DrawDesc) -> string {
+    if cap.error != "" {
+        cap.rejected += 1;
+        return cap.error;
+    }
+    if d.draw_id < 0 {
+        cap.rejected += 1;
+        return "frame_debugger: draw id must be >= 0";
+    }
+    if d.pass.Len() == 0 || d.target_name.Len() == 0 {
+        cap.rejected += 1;
+        return "frame_debugger: pass and target name are required";
+    }
+    if d.verts < 0 || d.indices < 0 {
+        cap.rejected += 1;
+        return "frame_debugger: vertex/index counts must be >= 0";
+    }
+    if d.geometry.Len() != d.verts || d.index_data.Len() != d.indices {
+        cap.rejected += 1;
+        return "frame_debugger: geometry/index payload length mismatch";
+    }
+    let vp = d.viewport;
+    let sc = d.scissor;
+    if vp.w <= 0 || vp.h <= 0 || sc.w <= 0 || sc.h <= 0 {
+        cap.rejected += 1;
+        return "frame_debugger: viewport/scissor must have positive size";
+    }
+    if sc.x < vp.x || sc.y < vp.y || sc.x + sc.w > vp.x + vp.w || sc.y + sc.h > vp.y + vp.h {
+        cap.rejected += 1;
+        return "frame_debugger: scissor outside viewport";
+    }
+    if d.target.w <= 0 || d.target.h <= 0 {
+        cap.rejected += 1;
+        return "frame_debugger: target image must be non-empty";
+    }
+    var i: int64 = 0;
+    while i < cap.events.Len() {
+        if cap.events.Get(i as int32).draw_id == d.draw_id {
+            cap.rejected += 1;
+            return "frame_debugger: duplicate draw id";
+        }
+        i += 1;
+    }
+    cap.events.Push(new DrawEvent {
+        found: true, pass: d.pass, draw_id: d.draw_id,
+        verts: d.verts, indices: d.indices,
+        pipeline_id: d.pipeline_id, shader_id: d.shader_id,
+        target: d.target, target_name: d.target_name,
+        viewport: vp, scissor: sc,
+        blend: d.blend, depth: d.depth, cull: d.cull,
+        color: d.color, geometry: d.geometry, index_data: d.index_data
+    });
+    cap.added += 1;
+    return "";
+}
+
+pub fn CaptureCount(cap: FrameCapture) -> int64 {
+    return cap.events.Len();
+}
+
+fn invalid_event() -> DrawEvent {
+    let empty = image.image_new(1, 1);
+    return new DrawEvent {
+        found: false, pass: "", draw_id: -1, verts: 0, indices: 0,
+        pipeline_id: "", shader_id: "", target: empty, target_name: "",
+        viewport: Rect(0, 0, 1, 1), scissor: Rect(0, 0, 1, 1),
+        blend: "", depth: "", cull: "", color: 0,
+        geometry: List.New(), index_data: List.New()
+    };
+}
+
+pub fn CaptureDrawAt(cap: FrameCapture, index: int64) -> DrawEvent {
+    if index < 0 || index >= cap.events.Len() {
+        return invalid_event();
+    }
+    return cap.events.Get(index as int32);
+}
+
+pub fn CaptureFind(cap: FrameCapture, draw_id: int64) -> int64 {
+    var i: int64 = 0;
+    while i < cap.events.Len() {
+        if cap.events.Get(i as int32).draw_id == draw_id {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn CaptureValidate(cap: FrameCapture) -> string {
+    if cap.error != "" {
+        return cap.error;
+    }
+    var i: int64 = 0;
+    while i < cap.events.Len() {
+        let e = cap.events.Get(i as int32);
+        if !e.found {
+            return "frame_debugger: capture contains an invalid draw event";
+        }
+        if e.verts < 0 || e.indices < 0 || e.geometry.Len() != e.verts || e.index_data.Len() != e.indices {
+            return "frame_debugger: draw " + fd_int(e.draw_id) + " payload mismatch";
+        }
+        i += 1;
+    }
+    return "";
+}
+
+fn copy_debugger(d: FrameDebugger) -> FrameDebugger {
+    var hidden: List<int64> = List.New();
+    var i: int64 = 0;
+    while i < d.hidden.Len() {
+        hidden.Push(d.hidden.Get(i as int32));
+        i += 1;
+    }
+    return new FrameDebugger {
+        ok: d.ok, error: d.error, index: d.index,
+        pass_filter: d.pass_filter, isolated: d.isolated, hidden: hidden
+    };
+}
+
+pub fn DebuggerNew() -> FrameDebugger {
+    return new FrameDebugger {
+        ok: true, error: "", index: -1,
+        pass_filter: "", isolated: false, hidden: List.New()
+    };
+}
+
+fn is_visible(cap: FrameCapture, d: FrameDebugger, event_index: int64) -> bool {
+    if event_index < 0 || event_index >= cap.events.Len() {
+        return false;
+    }
+    let e = cap.events.Get(event_index as int32);
+    if d.pass_filter != "" && e.pass != d.pass_filter {
+        return false;
+    }
+    var i: int64 = 0;
+    while i < d.hidden.Len() {
+        if d.hidden.Get(i as int32) == e.draw_id {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn visible_indices(cap: FrameCapture, d: FrameDebugger) -> List<int64> {
+    var out: List<int64> = List.New();
+    var i: int64 = 0;
+    while i < cap.events.Len() {
+        if is_visible(cap, d, i) {
+            out.Push(i);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn position_of(vis: List<int64>, event_index: int64) -> int64 {
+    var i: int64 = 0;
+    while i < vis.Len() {
+        if vis.Get(i as int32) == event_index {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn VisibleCount(cap: FrameCapture, d: FrameDebugger) -> int64 {
+    return visible_indices(cap, d).Len();
+}
+
+pub fn StepNext(cap: FrameCapture, d: FrameDebugger) -> FrameDebugger {
+    let next = copy_debugger(d);
+    next.ok = true;
+    next.error = "";
+    let vis = visible_indices(cap, next);
+    if vis.Len() == 0 {
+        next.index = -1;
+        return next;
+    }
+    let pos = position_of(vis, d.index);
+    if pos < 0 {
+        next.index = vis.Get(0 as int32);
+    } else if pos + 1 < vis.Len() {
+        next.index = vis.Get((pos + 1) as int32);
+    } else {
+        next.index = vis.Get((vis.Len() - 1) as int32);
+    }
+    return next;
+}
+
+pub fn StepPrev(cap: FrameCapture, d: FrameDebugger) -> FrameDebugger {
+    let next = copy_debugger(d);
+    next.ok = true;
+    next.error = "";
+    let vis = visible_indices(cap, next);
+    if vis.Len() == 0 {
+        next.index = -1;
+        return next;
+    }
+    let pos = position_of(vis, d.index);
+    if pos <= 0 {
+        next.index = -1;
+    } else {
+        next.index = vis.Get((pos - 1) as int32);
+    }
+    return next;
+}
+
+pub fn GotoDraw(cap: FrameCapture, d: FrameDebugger, draw_id: int64) -> FrameDebugger {
+    let next = copy_debugger(d);
+    let at = CaptureFind(cap, draw_id);
+    if at < 0 || !is_visible(cap, next, at) {
+        next.ok = false;
+        next.index = -1;
+        next.error = "frame_debugger: draw id not found: " + fd_int(draw_id);
+        return next;
+    }
+    let vis = visible_indices(cap, next);
+    next.ok = true;
+    next.error = "";
+    next.index = vis.Get(position_of(vis, at) as int32);
+    return next;
+}
+
+pub fn FilterByPass(cap: FrameCapture, d: FrameDebugger, pass: string) -> FrameDebugger {
+    let next = copy_debugger(d);
+    next.ok = true;
+    next.error = "";
+    next.pass_filter = pass;
+    let vis = visible_indices(cap, next);
+    if vis.Len() == 0 {
+        next.index = -1;
+    } else {
+        next.index = vis.Get(0 as int32);
+    }
+    return next;
+}
+
+pub fn ToggleIsolate(d: FrameDebugger) -> FrameDebugger {
+    let next = copy_debugger(d);
+    next.isolated = !next.isolated;
+    return next;
+}
+
+pub fn ToggleDraw(cap: FrameCapture, d: FrameDebugger, draw_id: int64) -> FrameDebugger {
+    let next = copy_debugger(d);
+    var found = false;
+    var i: int64 = 0;
+    while i < next.hidden.Len() {
+        if next.hidden.Get(i as int32) == draw_id {
+            found = true;
+        }
+        i += 1;
+    }
+    var keep: List<int64> = List.New();
+    i = 0;
+    while i < next.hidden.Len() {
+        let id = next.hidden.Get(i as int32);
+        if !(found && id == draw_id) {
+            keep.Push(id);
+        }
+        i += 1;
+    }
+    next.hidden = keep;
+    if !found {
+        next.hidden.Push(draw_id);
+    }
+    if !is_visible(cap, next, next.index) {
+        let vis = visible_indices(cap, next);
+        if vis.Len() == 0 {
+            next.index = -1;
+        } else {
+            next.index = vis.Get(0 as int32);
+        }
+    }
+    return next;
+}
+
+pub fn DebuggerDraw(cap: FrameCapture, d: FrameDebugger) -> DrawEvent {
+    if !d.ok || d.index < 0 || d.index >= cap.events.Len() {
+        return invalid_event();
+    }
+    return cap.events.Get(d.index as int32);
+}
+
+pub fn DebuggerDescribe(cap: FrameCapture, d: FrameDebugger) -> string {
+    if !d.ok {
+        return "DEBUG error=" + d.error;
+    }
+    let ev = DebuggerDraw(cap, d);
+    if !ev.found {
+        return "DEBUG index=-1/" + fd_int(CaptureCount(cap)) + " draw=none filter=" + d.pass_filter;
+    }
+    return "DEBUG index=" + fd_int(d.index) + "/" + fd_int(CaptureCount(cap))
+        + " draw=" + fd_int(ev.draw_id) + " pass=" + ev.pass
+        + " target=" + ev.target_name + " verts=" + fd_int(ev.verts)
+        + " idx=" + fd_int(ev.indices) + " filter=" + d.pass_filter
+        + " isolate=" + IsolateText(d.isolated);
+}
+
+fn IsolateText(on: bool) -> string {
+    if on {
+        return "true";
+    }
+    return "false";
+}
+
+pub fn ScratchNew(width: int64, height: int64) -> ReplayScratch {
+    var w = width;
+    var h = height;
+    if w <= 0 { w = 1; }
+    if h <= 0 { h = 1; }
+    return new ReplayScratch { img: image.image_new(w, h), stats: raster.raster_stats_new() };
+}
+
+fn reset_stats(stats: raster.RasterStats) {
+    stats.triangles = 0;
+    stats.drawn = 0;
+    stats.culled = 0;
+    stats.clipped = 0;
+    stats.pixels = 0;
+}
+
+fn mask_scissor(img: image.Image, r: PixelRect) {
+    var x: int64 = 0;
+    while x < img.w {
+        if x < r.x || x >= r.x + r.w {
+            image.fill_rect(img, x, 0, 1, img.h, 0, 0, 0);
+        }
+        x += 1;
+    }
+    var y: int64 = 0;
+    while y < img.h {
+        if y < r.y || y >= r.y + r.h {
+            image.fill_rect(img, 0, y, img.w, 1, 0, 0, 0);
+        }
+        y += 1;
+    }
+}
+
+// Replay one draw through the frozen raster entry. Indexed geometry wins when
+// present; otherwise vertices are consumed directly in triples.
+fn replay_event(ev: DrawEvent, scratch: ReplayScratch) {
+    var i: int64 = 0;
+    var a: raster.Vertex = invalid_vertex();
+    var b: raster.Vertex = invalid_vertex();
+    var c: raster.Vertex = invalid_vertex();
+    if ev.index_data.Len() > 0 {
+        while i + 2 < ev.index_data.Len() {
+            let ia = ev.index_data.Get(i as int32);
+            let ib = ev.index_data.Get((i + 1) as int32);
+            let ic = ev.index_data.Get((i + 2) as int32);
+            if ia >= 0 && ib >= 0 && ic >= 0 && ia < ev.geometry.Len()
+                && ib < ev.geometry.Len() && ic < ev.geometry.Len() {
+                a = ev.geometry.Get(ia as int32);
+                b = ev.geometry.Get(ib as int32);
+                c = ev.geometry.Get(ic as int32);
+                raster.draw_triangle(scratch.img, a, b, c, ev.color, scratch.stats);
+            }
+            i += 3;
+        }
+    } else {
+        while i + 2 < ev.geometry.Len() {
+            a = ev.geometry.Get(i as int32);
+            b = ev.geometry.Get((i + 1) as int32);
+            c = ev.geometry.Get((i + 2) as int32);
+            raster.draw_triangle(scratch.img, a, b, c, ev.color, scratch.stats);
+            i += 3;
+        }
+    }
+    mask_scissor(scratch.img, ev.scissor);
+}
+
+fn invalid_vertex() -> raster.Vertex {
+    return new raster.Vertex {
+        x: 0.0, y: 0.0, z: 0.0, inv_w: 0.0,
+        nx: 0.0, ny: 0.0, nz: 0.0, u: 0.0, v: 0.0, shade: 0.0,
+        wx: 0.0, wy: 0.0, wz: 0.0, lx: 0.0, ly: 0.0, lz: 0.0
+    };
+}
+
+fn count_nonblack(img: image.Image) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while i < img.w * img.h {
+        let base = (i * 3) as int32;
+        if img.rgb.Get(base) != 0 || img.rgb.Get((base + 1) as int32) != 0 || img.rgb.Get((base + 2) as int32) != 0 {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+fn finish_result(cap: FrameCapture, ev: DrawEvent, scratch: ReplayScratch, ok: bool, error: string) -> IsolateResult {
+    return new IsolateResult {
+        ok: ok, error: error,
+        draw_id: ev.draw_id, pass: ev.pass,
+        w: scratch.img.w, h: scratch.img.h,
+        nonblack: count_nonblack(scratch.img),
+        hash: image.frame_hash(scratch.img),
+        triangles: scratch.stats.triangles, culled: scratch.stats.culled,
+        clipped: scratch.stats.clipped, pixels: scratch.stats.pixels,
+        img: scratch.img
+    };
+}
+
+pub fn Isolate(cap: FrameCapture, draw_id: int64, scratch: ReplayScratch) -> IsolateResult {
+    image.clear(scratch.img, 0, 0, 0);
+    reset_stats(scratch.stats);
+    let at = CaptureFind(cap, draw_id);
+    if at < 0 {
+        let miss = invalid_event();
+        return finish_result(cap, miss, scratch, false,
+            "frame_debugger: draw id not found: " + fd_int(draw_id));
+    }
+    let ev = cap.events.Get(at as int32);
+    replay_event(ev, scratch);
+    return finish_result(cap, ev, scratch, true, "");
+}
+
+// Replay all visible draws up to (and including) the cursor, in record order.
+// With no draw selected the scratch image stays black.
+pub fn ReplayVisible(cap: FrameCapture, d: FrameDebugger, scratch: ReplayScratch) -> IsolateResult {
+    image.clear(scratch.img, 0, 0, 0);
+    reset_stats(scratch.stats);
+    var replayed: int64 = 0;
+    var i: int64 = 0;
+    while i < cap.events.Len() && i <= d.index {
+        if is_visible(cap, d, i) {
+            replay_event(cap.events.Get(i as int32), scratch);
+            replayed += 1;
+        }
+        i += 1;
+    }
+    let ev = DebuggerDraw(cap, d);
+    if !ev.found {
+        return finish_result(cap, invalid_event(), scratch, true, "");
+    }
+    return finish_result(cap, ev, scratch, true, "");
+}
+
+pub fn ProveIsolate(cap: FrameCapture, draw_id: int64, scratch: ReplayScratch, expect_nonblack: int64, expect_hash: int64) -> IsolateProof {
+    let r = Isolate(cap, draw_id, scratch);
+    var err = r.error;
+    if r.ok && r.nonblack != expect_nonblack {
+        err = "nonblack mismatch: got " + fd_int(r.nonblack) + " expected " + fd_int(expect_nonblack);
+    }
+    if r.ok && r.hash != expect_hash {
+        err = err + "; hash mismatch: got " + fd_int(r.hash) + " expected " + fd_int(expect_hash);
+    }
+    return new IsolateProof {
+        ok: err == "", error: err, draw_id: draw_id,
+        nonblack: r.nonblack, expect_nonblack: expect_nonblack,
+        hash: r.hash, expect_hash: expect_hash
+    };
+}
+
+fn summary_line(f: int64, draws: int64, verts: int64, indices: int64, tris: int64, passes: int64, bytes: int64) -> string {
+    return "SUMMARY frame=" + fd_int(f)
+        + " draws=" + fd_int(draws) + " verts=" + fd_int(verts)
+        + " idx=" + fd_int(indices) + " tris=" + fd_int(tris)
+        + " passes=" + fd_int(passes) + " bytes=" + fd_int(bytes);
+}
+
+pub fn BuildReport(cap: FrameCapture) -> FrameReport {
+    var lines: List<string> = List.New();
+    var verts: int64 = 0;
+    var indices: int64 = 0;
+    var tris: int64 = 0;
+    var passes: int64 = 0;
+    var i: int64 = 0;
+    while i < cap.events.Len() {
+        let e = cap.events.Get(i as int32);
+        verts += e.verts;
+        indices += e.indices;
+        tris += e.indices / 3;
+        var seen = false;
+        var j: int64 = 0;
+        while j < i {
+            if cap.events.Get(j as int32).pass == e.pass {
+                seen = true;
+            }
+            j += 1;
+        }
+        if !seen {
+            passes += 1;
+        }
+        let vp = e.viewport;
+        let sc = e.scissor;
+        lines.Push("DRAW draw=" + fd_int(e.draw_id) + " pass=" + e.pass
+            + " verts=" + fd_int(e.verts) + " idx=" + fd_int(e.indices)
+            + " pipe=" + e.pipeline_id + " shader=" + e.shader_id
+            + " target=" + e.target_name
+            + " vp=" + fd_int(vp.x) + "," + fd_int(vp.y) + "," + fd_int(vp.w) + "," + fd_int(vp.h)
+            + " sc=" + fd_int(sc.x) + "," + fd_int(sc.y) + "," + fd_int(sc.w) + "," + fd_int(sc.h)
+            + " blend=" + e.blend + " depth=" + e.depth + " cull=" + e.cull);
+        i += 1;
+    }
+    var body = "FRAME-DEBUGGER v1 frame=" + fd_int(cap.frame)
+        + " size=" + fd_int(cap.width) + "x" + fd_int(cap.height)
+        + " rejected=" + fd_int(cap.rejected) + "
+";
+    i = 0;
+    while i < lines.Len() {
+        body = body + lines.Get(i as int32) + "
+";
+        i += 1;
+    }
+    // Fixed point: the summary contains its own byte count. Converges in a
+    // couple of iterations because only the digit count can change.
+    var bytes: int64 = 0;
+    var guard: int64 = 0;
+    while guard < 32 {
+        let sum = summary_line(cap.frame, cap.events.Len(), verts, indices, tris, passes, bytes);
+        let total = body.Len() + sum.Len() + 1;
+        if total == bytes {
+            break;
+        }
+        bytes = total;
+        guard += 1;
+    }
+    let summary = summary_line(cap.frame, cap.events.Len(), verts, indices, tris, passes, bytes);
+    return new FrameReport {
+        frame: cap.frame, draws: cap.events.Len(), verts: verts,
+        indices: indices, tris: tris, passes: passes,
+        bytes: body.Len() + summary.Len() + 1, text: body + summary + "
+"
+    };
+}
+
+pub fn ReportText(cap: FrameCapture) -> string {
+    return BuildReport(cap).text;
+}
+
+fn vertex_at(x: float64, y: float64) -> raster.Vertex {
+    return new raster.Vertex {
+        x: x, y: y, z: 0.5, inv_w: 1.0,
+        nx: 0.0, ny: 1.0, nz: 0.0, u: 0.0, v: 0.0, shade: 1.0,
+        wx: 0.0, wy: 0.0, wz: 0.0, lx: 0.0, ly: 0.0, lz: 0.0
+    };
+}
+
+// Front-facing winding (screen area < 0 under the rasteriser's y-flip rule).
+pub fn DemoTriangle(ax: float64, ay: float64, bx: float64, by: float64, cx: float64, cy: float64) -> List<raster.Vertex> {
+    var out: List<raster.Vertex> = List.New();
+    out.Push(vertex_at(ax, ay));
+    out.Push(vertex_at(bx, by));
+    out.Push(vertex_at(cx, cy));
+    return out;
+}
+
+fn demo_index() -> List<int64> {
+    var out: List<int64> = List.New();
+    out.Push(0);
+    out.Push(1);
+    out.Push(2);
+    return out;
+}
+
+// Deterministic synthetic snapshot. Four draws across three passes; no game
+// and no GPU needed, so a non-programmer can replay it from the test command.
+pub fn DemoCapture() -> FrameCapture {
+    let cap = CaptureNew(7, 64, 48);
+    let main = image.image_new(64, 48);
+    let shadow = image.image_new(64, 48);
+    image.clear(main, 0, 0, 0);
+    image.clear(shadow, 0, 0, 0);
+
+    let d1 = DrawDescNew("shadow", 1, shadow, "shadow-map",
+        image.pack_rgb(96, 96, 96), DemoTriangle(6.0, 5.0, 32.0, 36.0, 58.0, 5.0), demo_index());
+    d1.pipeline_id = "shadow-depth";
+    d1.shader_id = "depth-only";
+    d1.depth = "less-write";
+    CaptureAdd(cap, d1);
+
+    let d2 = DrawDescNew("scene", 2, main, "main",
+        image.pack_rgb(220, 48, 48), DemoTriangle(3.0, 4.0, 28.0, 40.0, 53.0, 4.0), demo_index());
+    d2.pipeline_id = "scene-opaque";
+    d2.shader_id = "lit-forward";
+    CaptureAdd(cap, d2);
+
+    let d3 = DrawDescNew("scene", 3, main, "main",
+        image.pack_rgb(48, 48, 220), DemoTriangle(8.0, 10.0, 26.0, 32.0, 44.0, 10.0), demo_index());
+    d3.pipeline_id = "scene-opaque";
+    d3.shader_id = "lit-forward";
+    CaptureAdd(cap, d3);
+
+    let d4 = DrawDescNew("ui", 4, main, "main",
+        image.pack_rgb(240, 240, 240), DemoTriangle(14.0, 14.0, 32.0, 42.0, 50.0, 14.0), demo_index());
+    d4.pipeline_id = "ui-batch";
+    d4.shader_id = "ui-unlit";
+    d4.blend = "alpha";
+    d4.depth = "always";
+    d4.cull = "none";
+    d4.scissor = Rect(6, 6, 40, 28);
+    CaptureAdd(cap, d4);
+    return cap;
+}

@@ -1,0 +1,471 @@
+// BlackEngine - physics debug acceptance: Q16.16 fixed-point snapshots,
+// tick replay / rollback / snapshot diff, sorted events, image.Image preview,
+// PNG + frame_hash for editor acceptance. Interpreter and native AOT.
+
+import "../src/physics/physics_debug.wang" as pdbg;
+import "../src/core/image.wang" as image;
+import "../src/core/component.wang" as component;
+import "../src/scene/prefab.wang" as pref;
+import "../src/core/scene.wang" as scene;
+import "../src/core/bmath.wang" as bmath;
+import "../src/assets/manager.wang" as assets;
+import "../src/animation/animator.wang" as anim;
+import fs;
+
+@version("1")
+
+fn Q(v: int64) -> int64 { return pdbg.FixedFromUnits(v); }
+
+class TransformComponent implements component.Component {
+    ent: int64;
+    x: float64;
+    y: float64;
+    z: float64;
+
+    fn kind() -> string { return "transform"; }
+    fn entity() -> int64 { return self.ent; }
+    fn enabled() -> bool { return true; }
+    fn set_enabled(on: bool) { }
+    fn tick(dt: float64) { }
+    fn prop_count() -> int64 { return 3; }
+    fn prop_name(i: int64) -> string {
+        if i == 0 { return "x"; }
+        if i == 1 { return "y"; }
+        if i == 2 { return "z"; }
+        return "";
+    }
+    fn prop_f64(i: int64) -> float64 {
+        if i == 0 { return self.x; }
+        if i == 1 { return self.y; }
+        if i == 2 { return self.z; }
+        return 0.0;
+    }
+    fn set_prop_f64(i: int64, value: float64) -> bool { return false; }
+    fn to_data() -> string {
+        return "transform|" + component.i_text(self.ent) + "|"
+            + component.fmt6(self.x) + "|" + component.fmt6(self.y)
+            + "|" + component.fmt6(self.z);
+    }
+}
+
+fn i2(a: int64, b: int64) -> List<int64> {
+    var l: List<int64> = List.New();
+    l.Push(a);
+    l.Push(b);
+    return l;
+}
+
+fn z2() -> List<int64> { return i2(0, 0); }
+
+fn count_color(img: image.Image, cr: int64, cg: int64, cb: int64) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while i < img.w * img.h {
+        let p = (i * 3) as int32;
+        if img.rgb.Get(p) == cr && img.rgb.Get(p + 1) == cg && img.rgb.Get(p + 2) == cb {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+fn sample_scene() -> pdbg.DebugScene {
+    let sc = pdbg.SceneNew();
+
+    var st = pdbg.BodyNew(0, Q(-2), Q(-1), 0);
+    st.is_static = true;
+    pdbg.SceneAddBody(sc, st);
+    let dyn = pdbg.BodyNew(1, 0, 0, 0);
+    pdbg.SceneAddBody(sc, dyn);
+    var trig = pdbg.BodyNew(2, Q(2), Q(1), 0);
+    trig.is_trigger = true;
+    trig.is_kinematic = true;
+    pdbg.SceneAddBody(sc, trig);
+    var slp = pdbg.BodyNew(3, Q(1), Q(-1), 0);
+    slp.is_sleeping = true;
+    pdbg.SceneAddBody(sc, slp);
+    var kin = pdbg.BodyNew(4, Q(-1), Q(1), 0);
+    kin.is_kinematic = true;
+    pdbg.SceneAddBody(sc, kin);
+
+    pdbg.SceneAddShape(sc, pdbg.ShapeNew(0, pdbg.ShapeKindBox(), Q(-2), Q(-1), 0, 0, Q(1), Q(1), Q(1)));
+    pdbg.SceneAddShape(sc, pdbg.ShapeNew(1, pdbg.ShapeKindCircle(), 0, 0, 0, Q(1), 0, 0, 0));
+    pdbg.SceneAddShape(sc, pdbg.ShapeNew(2, pdbg.ShapeKindCircle(), Q(2), Q(1), 0, Q(1), 0, 0, 0));
+    pdbg.SceneAddShape(sc, pdbg.ShapeNew(3, pdbg.ShapeKindBox(), Q(1), Q(-1), 0, 0, Q(1), Q(1), Q(1)));
+    pdbg.SceneAddShape(sc, pdbg.ShapeNew(4, pdbg.ShapeKindCapsule(), Q(-1), Q(1), 0, Q(1), 0, Q(1), 0));
+
+    pdbg.SceneAddContact(sc, pdbg.ContactNew(0, 1, 0, Q(-1), 0, 0, Q(0)));
+    pdbg.SceneAddManifold(sc, pdbg.ManifoldNew(0, 1, 0, 0, 1));
+    pdbg.SceneAddRay(sc, pdbg.RayNew(1, 0, true, Q(-3), Q(-2), 0, 0, 0, 0,
+        Q(-1), Q(1), 0, 1));
+    pdbg.SceneAddRay(sc, pdbg.RayNew(2, 0, false, Q(3), Q(-2), 0, Q(3), Q(2), 0,
+        0, 0, 0, -1));
+    return sc;
+}
+
+fn view() -> pdbg.DebugView {
+    let v = pdbg.ViewNew(Q(-4), Q(-3), Q(4), Q(3));
+    v.solver_steps = 2;
+    return v;
+}
+
+fn cam() -> pdbg.DebugCam3D { return pdbg.Cam3DNew(800, 80); }
+
+@test("render is non-black, color coded and hash stable; PNG on disk")
+fn render_nonblack_hash_and_png() {
+    let img = image.image_new(96, 72);
+    let stats = pdbg.StatsNew();
+    let painted = pdbg.PhysicsDebugRender(img, sample_scene(), view(),
+        cam(), pdbg.ScratchNew(16), stats);
+    Assert(painted > 0);
+    AssertEq(stats.drawn, painted);
+    Assert(image.frame_hash(img) != 0);
+    Assert(count_color(img, 48, 96, 208) > 0);   // static
+    Assert(count_color(img, 64, 216, 128) > 0);  // dynamic
+    Assert(count_color(img, 72, 216, 224) > 0);  // kinematic
+    Assert(count_color(img, 96, 112, 132) > 0);  // sleeping
+    Assert(count_color(img, 224, 80, 224) > 0);  // trigger
+    Assert(count_color(img, 255, 220, 64) > 0);  // contact
+    Assert(count_color(img, 255, 152, 48) > 0);  // manifold
+    Assert(count_color(img, 240, 72, 72) > 0);   // ray hit
+
+    fs.mkdir_all("build/shots");
+    let path = "build/shots/physics-debug.png";
+    pdbg.PhysicsDebugSavePng(img, path);
+    let bytes = fs.read_bytes(path);
+    Assert(bytes.StartsWith("89504e47"));
+    Assert(bytes.Len() > 57);
+    Io.Println("physics-debug: painted=" + ToString(painted)
+        + " hash=" + ToString(image.frame_hash(img))
+        + " png_bytes=" + ToString(bytes.Len()));
+}
+
+@test("component attach/detach and read-only fixed-point sync")
+fn component_attach_detach_sync() {
+    let r = component.reg_new();
+    component.reg_attach(r, new TransformComponent { ent: 5, x: 1.5, y: 2.5, z: 3.5 });
+    let b = pdbg.BridgeNew();
+
+    AssertEq(pdbg.BridgeAttach(b, 5, 10, "transform"), true);
+    AssertEq(pdbg.BridgeCount(b), 1);
+    AssertEq(pdbg.BridgeBodyOf(b, 5), 10);
+    AssertEq(pdbg.BridgeEntityOf(b, 10), 5);
+    AssertEq(pdbg.BridgeSyncFromRegistry(b, r, "transform", "x", "y", "z"), 1);
+    let t = pdbg.BridgeTransformOf(b, 10);
+    AssertEq(t.x, Q(1) + Q(1) / 2);
+    AssertEq(t.y, Q(2) + Q(1) / 2);
+    AssertEq(t.z, Q(3) + Q(1) / 2);
+    AssertEq(r.ticks, 0); // bridge never ticks the component
+
+    component.reg_detach(r, 5, "transform");
+    AssertEq(pdbg.BridgeSyncFromRegistry(b, r, "transform", "x", "y", "z"), 0);
+    AssertEq(b.rejected, 1);
+    AssertEq(pdbg.BridgeDetach(b, 5), true);
+    AssertEq(pdbg.BridgeCount(b), 0);
+    AssertEq(pdbg.BridgeBodyOf(b, 5), -1);
+    AssertEq(pdbg.BridgeTransformOf(b, 10).body, -1);
+    AssertEq(pdbg.BridgeText(b), "entries=0 attached=1 detached=1 synced=1 rejected=1");
+}
+
+fn hero_prefab() -> pref.Prefab {
+    let p = pref.prefab_new("hero");
+    pref.prefab_add(p, 1, "Body", scene.mesh_cube(), bmath.v3(0.0, 0.0, 0.0), 11);
+    pref.prefab_add(p, 2, "Hat", scene.mesh_cube(), bmath.v3(0.0, 1.0, 0.0), 22);
+    return p;
+}
+
+// Build an instance directly: prefab_instantiate calls scene.entity_new, whose
+// mesh path uses Math.Sqrt (unsupported in native AOT). The bridge only needs
+// the instance's public local_id -> live_id table.
+fn make_instance(first: int64) -> pref.PrefabInstance {
+    let inst = new pref.PrefabInstance {
+        prefab_name: "hero", entries: List.New(), overrides: List.New(), next_id: first + 2,
+    };
+    inst.entries.Push(new pref.InstanceEntity {
+        local_id: 1, live_id: first, asset_handle: -1, asset_path: "",
+    });
+    inst.entries.Push(new pref.InstanceEntity {
+        local_id: 2, live_id: first + 1, asset_handle: -1, asset_path: "",
+    });
+    return inst;
+}
+
+@test("prefab instances reuse the same fixed-point body mapping")
+fn prefab_mapping_reuse() {
+    let p = hero_prefab();
+    let inst1 = make_instance(100);
+    let inst2 = make_instance(200);
+
+    let base = pdbg.BridgeNew();
+    AssertEq(pdbg.BridgeAttachPrefab(base, inst1, 1, 1000, "transform"), true);
+    AssertEq(pdbg.BridgeAttachPrefab(base, inst1, 2, 1001, "transform"), true);
+    AssertEq(pdbg.BridgeBodyOf(base, 100), 1000);
+    AssertEq(pdbg.BridgeBodyOf(base, 101), 1001);
+
+    let clone = pdbg.BridgeCloneForInstance(base, inst2);
+    AssertEq(pdbg.BridgeCount(clone), 2);
+    AssertEq(pdbg.BridgeBodyOf(clone, 200), 1000);
+    AssertEq(pdbg.BridgeBodyOf(clone, 201), 1001);
+    AssertEq(pdbg.BridgeEntityOf(clone, 1000), 200);
+    AssertEq(pdbg.BridgeBodyOf(base, 100), 1000);
+
+    let r = component.reg_new();
+    component.reg_attach(r, new TransformComponent { ent: 200, x: 7.0, y: 8.0, z: 9.0 });
+    component.reg_attach(r, new TransformComponent { ent: 201, x: -1.0, y: -2.0, z: -3.0 });
+    AssertEq(pdbg.BridgeSyncFromRegistry(clone, r, "transform", "x", "y", "z"), 2);
+    let t = pdbg.BridgeTransformOf(clone, 1001);
+    AssertEq(t.x, -Q(1));
+    AssertEq(t.y, -Q(2));
+    AssertEq(clone.synced, 2);
+    AssertEq(clone.rejected, 0);
+}
+
+@test("animator root feeds Q16.16 kinematic input without mutation")
+fn animator_feeds_kinematic() {
+    let clip = anim.ClipNew("root-move");
+    AssertEq(anim.ClipAddChannel(clip, "root", "position",
+        i2(0, 1000), i2(0, 1000), i2(0, 2000), z2(), i2(0, 90000)), true);
+    let m = anim.MachineNew();
+    let sid = anim.MachineAddNode(m, "run", clip, true);
+    let ctrl = anim.ControllerNew(m, sid);
+    let st = anim.AnimatorStateNew(m);
+    let input: Map<string, int64> = Map.New();
+    anim.AnimatorUpdate(st, ctrl, 500, input);
+
+    let target = pdbg.KinematicTargetNew(42);
+    AssertEq(pdbg.AnimatorBridgeSample(st, 42, "root", "position", target), true);
+    AssertEq(target.x_fixed, Q(1) / 2);
+    AssertEq(target.y_fixed, Q(1));
+    AssertEq(target.z_fixed, 0);
+    AssertEq(target.yaw_fixed, Q(45));
+    pdbg.AnimatorBridgeSetCapsule(target, 300, 1800);
+    AssertEq(target.radius_fixed, 300 * pdbg.FixedScaleOf() / 1000);
+    AssertEq(target.height_fixed, 1800 * pdbg.FixedScaleOf() / 1000);
+    let text = pdbg.AnimatorBridgeText(target);
+    Assert(text.Contains("body=42"));
+    Assert(text.Contains("x=32768"));
+    Assert(text.Contains("yaw=2949120"));
+    Assert(text.Contains("height=117964"));
+
+    AssertEq(st.time_ms, 500);
+    AssertEq(st.prev_time_ms, 0);
+    AssertEq(ctrl.transition_count, 0);
+    AssertEq(anim.AnimPoseCount(anim.AnimatorPose(st)), 1);
+
+    let clip2 = anim.ClipNew("hand-only");
+    anim.ClipAddChannel(clip2, "hand", "position", i2(0, 1000), i2(0, 100),
+        z2(), z2(), z2());
+    let m2 = anim.MachineNew();
+    let s2 = anim.MachineAddNode(m2, "wave", clip2, true);
+    let st2 = anim.AnimatorStateNew(m2);
+    anim.AnimatorUpdate(st2, anim.ControllerNew(m2, s2), 500, input);
+    let out = pdbg.KinematicTargetNew(7);
+    AssertEq(pdbg.AnimatorBridgeSample(st2, 7, "root", "position", out), false);
+    AssertEq(out.valid, false);
+    AssertEq(out.body, 7);
+}
+
+@test("two runs are bit identical: frame hash, stats text and PNG bytes")
+fn two_runs_bit_identical() {
+    let a = image.image_new(96, 72);
+    let b = image.image_new(96, 72);
+    let s1 = pdbg.StatsNew();
+    let s2 = pdbg.StatsNew();
+    pdbg.PhysicsDebugRender(a, sample_scene(), view(), cam(), pdbg.ScratchNew(16), s1);
+    pdbg.PhysicsDebugRender(b, sample_scene(), view(), cam(), pdbg.ScratchNew(16), s2);
+    AssertEq(image.frame_hash(a), image.frame_hash(b));
+    AssertEq(pdbg.StatsText(s1), pdbg.StatsText(s2));
+    AssertEq(pdbg.StatsEqual(s1, s2), true);
+    Assert(pdbg.StatsText(s1).Contains("bodies=5"));
+    AssertEq(s1.bodies, 5);
+    AssertEq(s1.shapes, 5);
+    AssertEq(s1.contacts, 1);
+    AssertEq(s1.manifolds, 1);
+    AssertEq(s1.pairs, 1);
+    AssertEq(s1.solver_steps, 2);
+    AssertEq(s1.raycasts, 2);
+
+    let small1 = image.image_new(48, 36);
+    let small2 = image.image_new(48, 36);
+    pdbg.PhysicsDebugRender(small1, sample_scene(), view(), cam(), pdbg.ScratchNew(16), pdbg.StatsNew());
+    pdbg.PhysicsDebugRender(small2, sample_scene(), view(), cam(), pdbg.ScratchNew(16), pdbg.StatsNew());
+    fs.mkdir_all("build/shots");
+    let path = "build/shots/physics-debug.png";
+    pdbg.PhysicsDebugSavePng(small1, path);
+    let d1 = fs.read_bytes(path);
+    pdbg.PhysicsDebugSavePng(small2, path);
+    let d2 = fs.read_bytes(path);
+    AssertEq(d1, d2);
+    Io.Println("physics-debug determinism: " + pdbg.StatsText(s1));
+}
+
+fn scene_at(x: int64) -> pdbg.DebugScene {
+    let sc = pdbg.SceneNew();
+    pdbg.SceneAddBody(sc, pdbg.BodyNew(1, x, 0, 0));
+    pdbg.SceneAddShape(sc, pdbg.ShapeNew(1, pdbg.ShapeKindCircle(), x, 0, 0, Q(1), 0, 0, 0));
+    return sc;
+}
+
+@test("tick replay, rollback, snapshot diff and stable event order")
+fn replay_rollback_diff_events() {
+    let w = pdbg.WorldNew(4);
+    pdbg.WorldRecord(w, scene_at(Q(0)));
+    pdbg.Step(w, 1);
+    pdbg.WorldRecord(w, scene_at(Q(2)));
+    pdbg.Step(w, 1);
+    pdbg.WorldRecord(w, scene_at(Q(4)));
+    AssertEq(w.frames.Len(), 3);
+
+    AssertEq(pdbg.Step(w, 2), true);
+    AssertEq(w.tick, 2);
+    AssertEq(w.current.bodies.Get(0 as int32).x, Q(4));
+    AssertEq(pdbg.Rollback(w, 0), true);
+    AssertEq(w.tick, 0);
+    AssertEq(w.current.bodies.Get(0 as int32).x, Q(0));
+    AssertEq(pdbg.Rollback(w, 1), true);
+    AssertEq(w.current.bodies.Get(0 as int32).x, Q(2));
+
+    let f0 = w.frames.Get(0 as int32);
+    let f2 = w.frames.Get(2 as int32);
+    let d = pdbg.SnapshotCompare(f0.scene, f2.scene);
+    AssertEq(d.bodies, 1);
+    AssertEq(d.shapes, 1);
+    AssertEq(pdbg.DiffEqualZero(pdbg.SnapshotCompare(f0.scene, f0.scene)), true);
+    Assert(pdbg.DiffText(d).Contains("bodies=1"));
+
+    AssertEq(pdbg.WorldEventAdd(w, 2, 7, "contact", 1, 2), true);
+    AssertEq(pdbg.WorldEventAdd(w, 0, 3, "spawn", 1, -1), true);
+    AssertEq(pdbg.WorldEventAdd(w, 0, 1, "spawn", 2, -1), true);
+    AssertEq(w.events.Get(0 as int32).id, 1);
+    AssertEq(w.events.Get(1 as int32).id, 3);
+    AssertEq(w.events.Get(2 as int32).tick, 2);
+    AssertEq(pdbg.WorldEventsText(w), "0:1:spawn:2:-1|0:3:spawn:1:-1|2:7:contact:1:2|");
+
+    let t = pdbg.WorldText(w);
+    Assert(t.Contains("tick=1"));
+    Assert(t.Contains("frames=3"));
+    Assert(t.Contains("events=3"));
+}
+
+@test("editor previews tick by tick with no game running")
+fn editor_preview_without_game() {
+    let w = pdbg.WorldNew(8);
+    var k: int64 = 0;
+    while k < 4 {
+        pdbg.WorldRecord(w, scene_at(Q(k * 2)));
+        pdbg.Step(w, 1);
+        k += 1;
+    }
+    AssertEq(w.frames.Len(), 4);
+    AssertEq(pdbg.Rollback(w, 1), true);
+
+    let img = image.image_new(48, 36);
+    let stats = pdbg.StatsNew();
+    let painted = pdbg.WorldDraw(w, img, view(), cam(), pdbg.ScratchNew(16), stats);
+    Assert(painted > 0);
+    AssertEq(stats.tick, 1);
+    let h1 = image.frame_hash(img);
+    Assert(h1 != 0);
+
+    pdbg.WorldDraw(w, img, view(), cam(), pdbg.ScratchNew(16), stats);
+    AssertEq(image.frame_hash(img), h1);
+    AssertEq(pdbg.StatsText(stats), "tick=1 bodies=1 shapes=1 contacts=0 manifolds=0 pairs=0"
+        + " solver_steps=2 raycasts=0 drawn=" + ToString(painted) + " rejected=0");
+
+    fs.mkdir_all("build/shots");
+    pdbg.PhysicsDebugSavePng(img, "build/shots/physics-debug.png");
+    let bytes = fs.read_bytes("build/shots/physics-debug.png");
+    Assert(bytes.StartsWith("89504e47"));
+    Io.Println("editor preview (no game): tick=" + ToString(stats.tick)
+        + " hash=" + ToString(h1) + " png_bytes=" + ToString(bytes.Len()));
+}
+
+@test("out-of-range input is rejected and projection stays clipped")
+fn out_of_range_rejected() {
+    let b = pdbg.BridgeNew();
+    AssertEq(pdbg.BridgeAttach(b, -1, 1, "transform"), false);
+    AssertEq(pdbg.BridgeAttach(b, 1, -1, "transform"), false);
+    AssertEq(pdbg.BridgeAttach(b, 1, 1, "transform"), true);
+    AssertEq(pdbg.BridgeAttach(b, 1, 2, "transform"), false);
+    AssertEq(pdbg.BridgeAttach(b, 2, 1, "transform"), false);
+    AssertEq(pdbg.BridgeDetach(b, 99), false);
+
+    let inst = make_instance(0);
+    AssertEq(pdbg.BridgeAttachPrefab(b, inst, -1, 9, "transform"), false);
+    AssertEq(pdbg.BridgeAttachPrefab(b, inst, 9999, 9, "transform"), false);
+    AssertEq(b.rejected, 7);
+    AssertEq(pdbg.BridgeCount(b), 1);
+
+    let w = pdbg.WorldNew(2);
+    AssertEq(pdbg.Step(w, 1), false);       // empty world
+    AssertEq(pdbg.Rollback(w, 0), false);
+    pdbg.WorldRecord(w, scene_at(0));
+    AssertEq(pdbg.Step(w, 0), false);       // non-positive tick delta
+    AssertEq(pdbg.Step(w, -1), false);
+    AssertEq(pdbg.WorldEventAdd(w, -1, 1, "bad", 0, 0), false);
+    AssertEq(pdbg.WorldEventAdd(w, 0, -1, "bad", 0, 0), false);
+    AssertEq(w.rejected, 6);
+
+    // Far-away shapes and a degenerate view clip instead of crashing/bleeding.
+    let weird = pdbg.SceneNew();
+    pdbg.SceneAddBody(weird, pdbg.BodyNew(0, 1000000000, -1000000000, 0));
+    pdbg.SceneAddShape(weird, pdbg.ShapeNew(0, pdbg.ShapeKindBox(),
+        1000000000, -1000000000, 0, 0, Q(1), Q(1), Q(1)));
+    let img = image.image_new(32, 24);
+    let st = pdbg.StatsNew();
+    pdbg.PhysicsDebugRender(img, weird, pdbg.ViewNew(Q(5), Q(5), Q(5), Q(5)),
+        pdbg.Cam3DNew(100, 100), pdbg.ScratchNew(8), st);
+    AssertEq(st.bodies, 1);
+    AssertEq(st.shapes, 1);
+    Assert(st.drawn >= 0);
+
+    let empty_img = image.image_new(32, 24);
+    let empty_stats = pdbg.StatsNew();
+    pdbg.PhysicsDebugRender(empty_img, pdbg.SceneNew(), view(), cam(),
+        pdbg.ScratchNew(8), empty_stats);
+    AssertEq(empty_stats.drawn, 0);
+    Assert(pdbg.StatsText(empty_stats).Contains("bodies=0"));
+}
+@test("render interpolation decouples alpha from fixed tick; NetSync hash stable")
+fn render_interpolation_and_nethash() {
+    let w = pdbg.WorldNew(4);
+    pdbg.WorldRecord(w, scene_at(Q(0)));
+    pdbg.Step(w, 1);
+    pdbg.WorldRecord(w, scene_at(Q(4)));
+
+    let sample = pdbg.RenderSampleNew();
+    pdbg.WorldSampleInto(w, pdbg.FixedScaleOf() / 2, sample);
+    AssertEq(sample.scene.bodies.Get(0 as int32).x, Q(2));
+
+    let tick_before = w.tick;
+    let cursor_before = w.cursor;
+    let img = image.image_new(48, 36);
+    let st = pdbg.StatsNew();
+    let painted = pdbg.WorldDrawInterp(w, img, pdbg.FixedScaleOf() / 2,
+        view(), cam(), pdbg.ScratchNew(16), st, sample);
+    Assert(painted > 0);
+    AssertEq(w.tick, tick_before);     // interpolation never steps physics
+    AssertEq(w.cursor, cursor_before);
+    let h1 = image.frame_hash(img);
+    pdbg.WorldDrawInterp(w, img, pdbg.FixedScaleOf() / 2,
+        view(), cam(), pdbg.ScratchNew(16), st, sample);
+    AssertEq(image.frame_hash(img), h1);
+
+    pdbg.WorldSampleInto(w, 0, sample);
+    AssertEq(sample.scene.bodies.Get(0 as int32).x, Q(0));
+    pdbg.WorldSampleInto(w, pdbg.FixedScaleOf(), sample);
+    AssertEq(sample.scene.bodies.Get(0 as int32).x, Q(4));
+
+    // Same tick/input sequence on two editor instances -> identical NetSync hash.
+    let w2 = pdbg.WorldNew(4);
+    pdbg.WorldRecord(w2, scene_at(Q(0)));
+    pdbg.Step(w2, 1);
+    pdbg.WorldRecord(w2, scene_at(Q(4)));
+    AssertEq(pdbg.WorldHash(w), pdbg.WorldHash(w2));
+    let nh = pdbg.WorldHash(w);
+    pdbg.WorldSampleInto(w, pdbg.FixedScaleOf() / 2, sample);
+    AssertEq(pdbg.WorldHash(w), nh);   // render sampling is read-only
+    Io.Println("physics-debug netsync: world_hash=" + ToString(nh)
+        + " frame_hash=" + ToString(h1));
+}
