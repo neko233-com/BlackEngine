@@ -576,6 +576,15 @@ pub fn world_to_cell_y(layer: TilemapLayer, ts: Tileset, wy: float64) -> int64
 pub fn tilemap_draw_view(tm: Tilemap, b: BatchBuilder, view: Rect) -> int64
 ```
 
+### 4.14 `graphics/gpu_scene.wang`
+
+```wang
+pub class SceneFrame { ... }      // ok, gpu_px, sw_px, overlap, union, color_match, post_diff, hashes
+pub fn scene_frame(sc: scene.Scene, cam: scene.Camera, w: int64, h: int64) -> SceneFrame
+```
+
+GPU scene pass (vertex buffer + UBO viewProj + albedo palette texture) and a full-screen tonemap pass, with a software raster / CPU post baseline for comparison. Depth attachment is `[blocked]` on this machine.
+
 ## 5. Build & verify commands (no CI, local only)
 
 ```powershell

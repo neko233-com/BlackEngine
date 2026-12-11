@@ -1,0 +1,122 @@
+// BlackEngine - GPU scene / post-processing end-to-end tests.
+//
+// Headless-safe: Vulkan tests return early when the loader is absent.
+// Run: wang test tests\gpu_scene.test.wang -j 1  (also --native)
+
+import "../src/graphics/gpu_scene.wang" as gs;
+import "../src/graphics/vulkan.wang" as vk;
+import "../src/graphics/swapchain.wang" as swap;
+import "../src/platform/window_win32.wang" as win32;
+import "../src/core/scene.wang" as scene;
+import "../src/core/image.wang" as image;
+
+@version("1")
+
+fn tri_mesh(x0: float64, y0: float64, x1: float64, y1: float64, x2: float64, y2: float64) -> scene.Mesh {
+    var pos: List<float64> = list.new();
+    pos.push(x0); pos.push(y0); pos.push(0.0);
+    pos.push(x1); pos.push(y1); pos.push(0.0);
+    pos.push(x2); pos.push(y2); pos.push(0.0);
+    var nor: List<float64> = list.new();
+    var k: int64 = 0;
+    while k < 9 { nor.push(0.0); k += 1; }
+    var uv: List<float64> = list.new();
+    k = 0;
+    while k < 6 { uv.push(0.0); k += 1; }
+    var idx: List<int64> = list.new();
+    idx.push(0); idx.push(1); idx.push(2);
+    return new scene.Mesh { positions: pos, normals: nor, uvs: uv, indices: idx };
+}
+
+fn make_scene() -> scene.Scene {
+    let sc = scene.scene_new();
+    let red = scene.entity_new(1, "tri_red", tri_mesh(-0.5, -0.5, -0.1, -0.5, -0.3, -0.1), scene.mat_solid(image.pack_rgb(220, 48, 48)));
+    let blue = scene.entity_new(2, "tri_blue", tri_mesh(0.1, -0.5, 0.5, -0.5, 0.3, -0.1), scene.mat_solid(image.pack_rgb(48, 48, 220)));
+    let hidden = scene.entity_new(3, "tri_hidden", tri_mesh(-0.9, 0.1, -0.5, 0.1, -0.7, 0.5), scene.mat_solid(image.pack_rgb(0, 220, 0)));
+    hidden.visible = false;
+    scene.scene_add(sc, red);
+    scene.scene_add(sc, blue);
+    scene.scene_add(sc, hidden);
+    return sc;
+}
+
+@test("bad size is rejected before any Vulkan access")
+fn gpu_scene_bad_size() {
+    let r = gs.scene_frame(make_scene(), scene.camera_default(), 0, 48);
+    assert_eq(r.ok, false);
+    assert_eq(r.error, "graphics: gpu scene size must be > 0");
+}
+
+@test("window and swapchain creation succeed")
+fn gpu_scene_swapchain_ready() {
+    if !vk.linked() {
+        return;
+    }
+    if !win32.win32_linked() {
+        return;
+    }
+    let w = win32.window_create("BlackEngine gpu scene", 64, 48);
+    assert_eq(w.error, "");
+    assert_eq(w.owns, true);
+    assert_eq(ptr.is_null(w.hwnd), false);
+    let info = swap.wsi_probe(w.hinstance, w.hwnd);
+    assert_eq(info.ok, true);
+    assert(info.extent_w > 0);
+    assert(info.extent_h > 0);
+    swap.wsi_release(info);
+    win32.window_close(w);
+}
+
+@test("GPU scene frame: each pass returns 0, readback non-black, coverage agrees with software raster")
+fn gpu_scene_frame_valid() {
+    if !vk.linked() {
+        return;
+    }
+    let r = gs.scene_frame(make_scene(), scene.camera_default(), 64, 48);
+    assert(r.ok);
+    assert_eq(r.error, "");
+    assert_eq(r.device_result, 0);
+    assert_eq(r.submit_result, 0);
+    assert_eq(r.wait_result, 0);
+    assert_eq(r.width, 64);
+    assert_eq(r.height, 48);
+    assert(r.gpu_pixels > 0);
+    assert(r.sw_pixels > 0);
+    assert(r.union_pixels > 0);
+    assert(r.overlap_pixels * 100 / r.union_pixels >= 90);
+    assert(r.color_match > 0);
+    assert(r.post_nonblack > 0);
+    assert(r.cpu_nonblack > 0);
+    io.println(gs.describe(r));
+}
+
+@test("GPU post tonemap matches the CPU post baseline within tolerance")
+fn gpu_post_matches_cpu() {
+    if !vk.linked() {
+        return;
+    }
+    let r = gs.scene_frame(make_scene(), scene.camera_default(), 64, 48);
+    assert(r.ok);
+    assert(r.avg_diff < 4.0);
+    assert(r.max_diff <= 16);
+    io.println("gpu_post: avg_diff=" + to_string(r.avg_diff) + " max_diff=" + to_string(r.max_diff)
+        + " gpu=" + to_string(r.post_nonblack) + " cpu=" + to_string(r.cpu_nonblack));
+}
+
+@test("GPU scene and post frames are deterministic across two runs")
+fn gpu_scene_double_run_hash() {
+    if !vk.linked() {
+        return;
+    }
+    let a = gs.scene_frame(make_scene(), scene.camera_default(), 64, 48);
+    let b = gs.scene_frame(make_scene(), scene.camera_default(), 64, 48);
+    assert(a.ok);
+    assert(b.ok);
+    let hs = image.frame_hash(a.scene_img);
+    let hp = image.frame_hash(a.post_img);
+    assert(hs != 0);
+    assert(hp != 0);
+    assert_eq(hs, image.frame_hash(b.scene_img));
+    assert_eq(hp, image.frame_hash(b.post_img));
+    io.println("gpu_scene hashes: scene=" + to_string(hs) + " post=" + to_string(hp));
+}
