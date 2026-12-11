@@ -1,0 +1,465 @@
+// BlackEngine — 平台目标矩阵 + GPU/shader 能力面（纯 Wang，确定性文本）。
+//
+// 职责边界：本文件只做「矩阵定义 + 解析/序列化 + 校验 + 报告生成」，不启动构建、
+// 不探测 FFI、不读墙钟、不用随机源。build/verify 字段是只读命令引用，指向仓库里
+// 已验证的脚本或上游路径；状态只表达本机已实测事实，未跑过的一律 planned/blocked。
+//
+// 零全局可变状态：顶层 let 均为不可变字面量；每次 default_matrix()/parse() 都新建
+// 自己的 Target / ShaderBackend / List，AOT 下不依赖跨调用全局。
+//
+// 本机能力面（实测 2026-12-11，Windows x64）：
+//   - java/javac/gradle/keytool/apksigner、xcodebuild/swiftc/ipa 全 MISSING；
+//     JAVA_HOME / ANDROID_HOME / ANDROID_SDK_ROOT 空。
+//   - glslangValidator / spirv-val / naga / dxc / glslc 全 MISSING。
+//   - WiX v7 在 C:\Program Files\WiX Toolset v7.0\bin\wix.exe（不在 PATH）。
+//   - 上游 wang 仓库 scripts\build-apk.ps1 要求 JDK17 + Android SDK platform 35
+//     + build-tools 35.0.0；本机未满足，未产出 APK。
+//   - iOS 只能 macOS + Xcode；本机未产出 IPA。
+
+import os;
+
+@version("1")
+
+let STATUS_VERIFIED: string = "verified";
+let STATUS_PLANNED: string = "planned";
+let STATUS_BLOCKED: string = "blocked";
+let MATRIX_HEADER: string = "# BlackEngine platform targets v1";
+let SHADER_GATE_NOTE: string = "shader source generation is NOT validator verification; wsc emits WGSL/MSL/SPIR-V bytes; only an offline validator or a real GPU device verifies semantics";
+
+// ---- data --------------------------------------------------------------------
+
+pub class Target {
+    name: string;          // 唯一，稳定顺序即注册顺序
+    build_cmd: string;     // 只读命令引用（已验证脚本/能力路径）
+    verify_cmd: string;    // 只读校验命令引用；空串表示未验证
+    status: string;        // verified | planned | blocked
+    prereqs: List<string>; // 前置工具，顺序即输出顺序
+    block_reason: string;  // status=blocked 时必填
+    note: string;          // 状态说明
+}
+
+pub class ShaderBackend {
+    id: string;            // 唯一
+    status: string;        // verified | planned | blocked
+    note: string;          // 状态说明；blocked 时必填原因
+}
+
+pub class CapabilityMatrix {
+    targets: List<Target>;
+    backends: List<ShaderBackend>;
+    note: string;          // shader 源生成 != validator 验证
+}
+
+pub class ValidationResult {
+    ok: bool;
+    errors: List<string>;
+}
+
+pub class Summary {
+    total: int64;
+    verified: int64;
+    planned: int64;
+    blocked: int64;
+    shader_total: int64;
+    shader_verified: int64;
+    shader_blocked: int64;
+}
+
+// ---- small helpers -----------------------------------------------------------
+
+pub fn int_text(v: int64) -> string {
+    var x = v;
+    var neg = false;
+    if x < 0 {
+        neg = true;
+        x = -x;
+    }
+    if x == 0 { return "0"; }
+    var parts: List<int64> = list.new();
+    while x > 0 {
+        parts.push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    if neg { out = "-"; }
+    var k = parts.len() - 1;
+    while k >= 0 {
+        out = out + "0123456789".substr(parts.get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
+
+fn contains(xs: List<string>, s: string) -> bool {
+    var i: int64 = 0;
+    while i < xs.len() {
+        if xs.get(i as int32) == s { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn push_unique(xs: List<string>, s: string) {
+    if s.len() > 0 && contains(xs, s) == false { xs.push(s); }
+}
+
+fn split_csv(text: string) -> List<string> {
+    var out: List<string> = list.new();
+    if text.len() == 0 { return out; }
+    let parts = text.split(",");
+    var i: int64 = 0;
+    while i < parts.len() {
+        let p = parts.get(i as int32).trim();
+        push_unique(out, p);
+        i += 1;
+    }
+    return out;
+}
+
+fn join_csv(xs: List<string>) -> string {
+    var out = "";
+    var i: int64 = 0;
+    while i < xs.len() {
+        if i > 0 { out = out + ","; }
+        out = out + xs.get(i as int32);
+        i += 1;
+    }
+    return out;
+}
+
+// ---- construction ------------------------------------------------------------
+
+pub fn target_new(name: string, build_cmd: string, verify_cmd: string, status: string, block_reason: string, note: string) -> Target {
+    return new Target {
+        name: name,
+        build_cmd: build_cmd,
+        verify_cmd: verify_cmd,
+        status: status,
+        prereqs: list.new(),
+        block_reason: block_reason,
+        note: note,
+    };
+}
+
+pub fn target_add_prereq(t: Target, p: string) {
+    push_unique(t.prereqs, p.trim());
+}
+
+pub fn backend_new(id: string, status: string, note: string) -> ShaderBackend {
+    return new ShaderBackend { id: id, status: status, note: note };
+}
+
+/// 每次调用都新建全套列表：两个矩阵之间无共享可变状态。
+pub fn default_matrix() -> CapabilityMatrix {
+    var targets: List<Target> = list.new();
+
+    let win = target_new("windows-x64", "& .\\tools\\be.ps1 build", "& .\\tools\\be.ps1 test",
+        STATUS_VERIFIED, "", "native AOT build and test verified locally");
+    target_add_prereq(win, "wang-cli");
+    target_add_prereq(win, "native-aot");
+    targets.push(win);
+
+    let lin = target_new("linux-x64", "wang build-bin src\\main.wang --backend native --no-plugins -o build\\be-linux", "",
+        STATUS_PLANNED, "", "未验证; 本机仅 windows-x64 ready; linux 需构建机或交叉 C 编译器");
+    target_add_prereq(lin, "wang-cli");
+    target_add_prereq(lin, "linux-cross-c-compiler");
+    targets.push(lin);
+
+    let and = target_new("android-arm64", "powershell -File ..\\wang\\scripts\\build-apk.ps1 -Jdk <JDK17> -AndroidSdk <SDK35>",
+        "apksigner verify --verbose dist\\wang-playground.apk", STATUS_BLOCKED,
+        "JAVA_HOME/ANDROID_HOME/ANDROID_SDK_ROOT empty; java, javac, keytool, apksigner MISSING; SDK platform 35 and build-tools 35.0.0 absent",
+        "上游脚本产出 wang playground APK, 不是 BlackEngine 产物; 本机未产出 APK");
+    target_add_prereq(and, "JDK17");
+    target_add_prereq(and, "Android SDK platform 35");
+    target_add_prereq(and, "Android SDK build-tools 35.0.0");
+    target_add_prereq(and, "Android NDK");
+    targets.push(and);
+
+    let ios = target_new("ios-arm64", "macOS Xcode: xcodebuild (命令未验证)", "", STATUS_BLOCKED,
+        "xcodebuild, swiftc, ipa MISSING; Windows x64 host has no Apple SDK",
+        "macOS + Xcode required; 本机未产出 IPA");
+    target_add_prereq(ios, "macOS");
+    target_add_prereq(ios, "Xcode + xcodebuild");
+    target_add_prereq(ios, "iOS device or simulator");
+    targets.push(ios);
+
+    let web = target_new("web-wasm", "wang build src\\web\\demo_web.wang --target wasm -o build\\wasm",
+        "node web\\validate.mjs build\\wasm", STATUS_PLANNED, "",
+        "wasm bundle and offline checklist verified on wang hello example; BlackEngine web path 未验证; GPU path blocked");
+    target_add_prereq(web, "wang-cli with wasm target");
+    target_add_prereq(web, "node");
+    targets.push(web);
+
+    var backends: List<ShaderBackend> = list.new();
+    backends.push(backend_new("vulkan", STATUS_VERIFIED,
+        "Vulkan loader and offscreen triangle/UBO/texture readback verified; SPIR-V inlined into GPU pass; offline validator missing"));
+    backends.push(backend_new("webgpu", STATUS_BLOCKED,
+        "wasm host has_gpu=false; no GPU bridge; WGSL source generation only"));
+    backends.push(backend_new("metal", STATUS_BLOCKED,
+        "no macOS or Xcode device; MSL source generation and syntax self-check only"));
+    backends.push(backend_new("dxr", STATUS_VERIFIED,
+        "read-only probe of VK_KHR_ray_tracing_pipeline, VK_KHR_acceleration_structure, VK_KHR_ray_query; no RT pipeline; not D3D12 DXR"));
+    backends.push(backend_new("dlss", STATUS_BLOCKED,
+        "proprietary SDK not installed or authorized; no FFI binding; Turing GPU below DLSS 5 feature bar"));
+    backends.push(backend_new("spirv-validator", STATUS_BLOCKED,
+        "glslangValidator, spirv-val, naga, dxc, glslc MISSING; magic plus length plus sha256 fingerprint check is not offline validation"));
+
+    return new CapabilityMatrix {
+        targets: targets,
+        backends: backends,
+        note: SHADER_GATE_NOTE,
+    };
+}
+
+// ---- validation --------------------------------------------------------------
+
+fn valid_status(s: string) -> bool {
+    if s == STATUS_VERIFIED { return true; }
+    if s == STATUS_PLANNED { return true; }
+    if s == STATUS_BLOCKED { return true; }
+    return false;
+}
+
+/// 目标名唯一、状态取值合法、blocked 必须有原因；后端同理。稳定顺序 = 注册序。
+pub fn validate(m: CapabilityMatrix) -> ValidationResult {
+    var errors: List<string> = list.new();
+    var i: int64 = 0;
+    while i < m.targets.len() {
+        let t = m.targets.get(i as int32);
+        if t.name.len() == 0 {
+            errors.push("target name must not be empty");
+        }
+        if valid_status(t.status) == false {
+            errors.push("target has invalid status: " + t.name + " -> " + t.status);
+        }
+        if t.status == STATUS_BLOCKED && t.block_reason.trim().len() == 0 {
+            errors.push("target is blocked but has no reason: " + t.name);
+        }
+        var j: int64 = i + 1;
+        while j < m.targets.len() {
+            if m.targets.get(j as int32).name == t.name {
+                errors.push("duplicate target name: " + t.name);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < m.backends.len() {
+        let b = m.backends.get(i as int32);
+        if b.id.len() == 0 {
+            errors.push("shader backend id must not be empty");
+        }
+        if valid_status(b.status) == false {
+            errors.push("shader backend has invalid status: " + b.id + " -> " + b.status);
+        }
+        if b.status == STATUS_BLOCKED && b.note.trim().len() == 0 {
+            errors.push("shader backend is blocked but has no reason: " + b.id);
+        }
+        var j: int64 = i + 1;
+        while j < m.backends.len() {
+            if m.backends.get(j as int32).id == b.id {
+                errors.push("duplicate shader backend id: " + b.id);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return new ValidationResult { ok: errors.len() == 0, errors: errors };
+}
+
+// ---- parse / serialize -------------------------------------------------------
+
+/// 确定性文本子集：# 整行/行尾注释，空行跳过，[target]/[shader]/[note] 分段，
+/// key: value；未知键/段忽略。解析顺序即注册顺序。
+pub fn parse(text: string) -> CapabilityMatrix {
+    let m = new CapabilityMatrix {
+        targets: list.new(),
+        backends: list.new(),
+        note: "",
+    };
+    var cur_t = target_new("", "", "", "", "", "");
+    var cur_b = backend_new("", "", "");
+    var section = "";
+    let lines = text.split("\n");
+    var i: int64 = 0;
+    while i < lines.len() {
+        var line = lines.get(i as int32).trim();
+        let hash = line.index_of("#");
+        if hash >= 0 { line = line.substr(0, hash).trim(); }
+        if line.len() == 0 { i += 1; continue; }
+        if line.starts_with("[") && line.ends_with("]") {
+            section = line.substr(1, line.len() - 2).trim();
+            if section == "target" {
+                cur_t = target_new("", "", "", "", "", "");
+                m.targets.push(cur_t);
+            }
+            if section == "shader" {
+                cur_b = backend_new("", "", "");
+                m.backends.push(cur_b);
+            }
+            i += 1;
+            continue;
+        }
+        let colon = line.index_of(":");
+        if colon <= 0 { i += 1; continue; }
+        let key = line.substr(0, colon).trim();
+        let value = line.substr(colon + 1, line.len() - colon - 1).trim();
+        if section == "target" {
+            if key == "name" { cur_t.name = value; }
+            if key == "build" { cur_t.build_cmd = value; }
+            if key == "verify" { cur_t.verify_cmd = value; }
+            if key == "status" { cur_t.status = value; }
+            if key == "prereq" { target_add_prereq(cur_t, value); }
+            if key == "block" { cur_t.block_reason = value; }
+            if key == "note" { cur_t.note = value; }
+        }
+        if section == "shader" {
+            if key == "id" { cur_b.id = value; }
+            if key == "status" { cur_b.status = value; }
+            if key == "note" { cur_b.note = value; }
+        }
+        if section == "note" && key == "gate" { m.note = value; }
+        i += 1;
+    }
+    return m;
+}
+
+/// 规范序列化：固定段序与键序；blocked 才写 block 行。与 parse 往返一致。
+pub fn serialize(m: CapabilityMatrix) -> string {
+    var s = MATRIX_HEADER + "\n";
+    var i: int64 = 0;
+    while i < m.targets.len() {
+        let t = m.targets.get(i as int32);
+        s = s + "\n[target]\n";
+        s = s + "name: " + t.name + "\n";
+        s = s + "build: " + t.build_cmd + "\n";
+        s = s + "verify: " + t.verify_cmd + "\n";
+        s = s + "status: " + t.status + "\n";
+        var k: int64 = 0;
+        while k < t.prereqs.len() {
+            s = s + "prereq: " + t.prereqs.get(k as int32) + "\n";
+            k += 1;
+        }
+        if t.status == STATUS_BLOCKED {
+            s = s + "block: " + t.block_reason + "\n";
+        }
+        s = s + "note: " + t.note + "\n";
+        i += 1;
+    }
+    i = 0;
+    while i < m.backends.len() {
+        let b = m.backends.get(i as int32);
+        s = s + "\n[shader]\n";
+        s = s + "id: " + b.id + "\n";
+        s = s + "status: " + b.status + "\n";
+        s = s + "note: " + b.note + "\n";
+        i += 1;
+    }
+    s = s + "\n[note]\n";
+    s = s + "gate: " + m.note + "\n";
+    return s;
+}
+
+// ---- query / summary / report -----------------------------------------------
+
+/// 未命中返回 name 为空的哨兵对象（Wang 无 null）。
+pub fn query_target(m: CapabilityMatrix, name: string) -> Target {
+    var i: int64 = 0;
+    while i < m.targets.len() {
+        let t = m.targets.get(i as int32);
+        if t.name == name { return t; }
+        i += 1;
+    }
+    return target_new("", "", "", "", "", "");
+}
+
+pub fn has_target(m: CapabilityMatrix, name: string) -> bool {
+    return query_target(m, name).name.len() > 0;
+}
+
+pub fn query_backend(m: CapabilityMatrix, id: string) -> ShaderBackend {
+    var i: int64 = 0;
+    while i < m.backends.len() {
+        let b = m.backends.get(i as int32);
+        if b.id == id { return b; }
+        i += 1;
+    }
+    return backend_new("", "", "");
+}
+
+pub fn summary(m: CapabilityMatrix) -> Summary {
+    var s = new Summary {
+        total: m.targets.len(),
+        verified: 0,
+        planned: 0,
+        blocked: 0,
+        shader_total: m.backends.len(),
+        shader_verified: 0,
+        shader_blocked: 0,
+    };
+    var i: int64 = 0;
+    while i < m.targets.len() {
+        let st = m.targets.get(i as int32).status;
+        if st == STATUS_VERIFIED { s.verified += 1; }
+        if st == STATUS_PLANNED { s.planned += 1; }
+        if st == STATUS_BLOCKED { s.blocked += 1; }
+        i += 1;
+    }
+    i = 0;
+    while i < m.backends.len() {
+        let st = m.backends.get(i as int32).status;
+        if st == STATUS_VERIFIED { s.shader_verified += 1; }
+        if st == STATUS_BLOCKED { s.shader_blocked += 1; }
+        i += 1;
+    }
+    return s;
+}
+
+pub fn summary_text(s: Summary) -> string {
+    var out = "targets=" + int_text(s.total);
+    out = out + " verified=" + int_text(s.verified);
+    out = out + " planned=" + int_text(s.planned);
+    out = out + " blocked=" + int_text(s.blocked);
+    out = out + " shaders=" + int_text(s.shader_total);
+    out = out + " shader_verified=" + int_text(s.shader_verified);
+    out = out + " shader_blocked=" + int_text(s.shader_blocked);
+    return out;
+}
+
+/// 目标能力报告：命令 + 状态 + 阻塞原因 + shader 面 + gate 声明。同输入同字节。
+pub fn report_text(m: CapabilityMatrix) -> string {
+    var lines: List<string> = list.new();
+    lines.push("BE-PLATFORM-TARGETS=1");
+    lines.push("summary: " + summary_text(summary(m)));
+    var i: int64 = 0;
+    while i < m.targets.len() {
+        let t = m.targets.get(i as int32);
+        lines.push("target: " + t.name);
+        lines.push("  build: " + t.build_cmd);
+        lines.push("  verify: " + t.verify_cmd);
+        lines.push("  status: " + t.status);
+        lines.push("  prereq: " + join_csv(t.prereqs));
+        if t.status == STATUS_BLOCKED {
+            lines.push("  block: " + t.block_reason);
+        }
+        lines.push("  note: " + t.note);
+        i += 1;
+    }
+    lines.push("shader-backends:");
+    i = 0;
+    while i < m.backends.len() {
+        let b = m.backends.get(i as int32);
+        lines.push("  " + b.id + ": " + b.status + " | " + b.note);
+        i += 1;
+    }
+    lines.push("gate: " + m.note);
+    return lines.join("\n");
+}
+
+fn main() {
+    let args = os.args();
+    if args.len() == 0 { return; }            // 被测试 import 时无副作用
+    if args.get(0 as int32) != "report" { return; }
+    io.println(report_text(default_matrix()));
+}

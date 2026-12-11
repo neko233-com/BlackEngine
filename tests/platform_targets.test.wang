@@ -1,0 +1,234 @@
+// BlackEngine — platform_targets.wang contract tests.
+//   wang test tests\platform_targets.test.wang -j 1
+//   wang test tests\platform_targets.test.wang --native -j 1
+
+import "../src/tools/platform_targets.wang" as pt;
+
+@version("1")
+
+fn target_names(m: pt.CapabilityMatrix) -> string {
+    var out = "";
+    var i: int64 = 0;
+    while i < m.targets.len() {
+        if i > 0 { out = out + ","; }
+        out = out + m.targets.get(i as int32).name;
+        i += 1;
+    }
+    return out;
+}
+
+fn backend_ids(m: pt.CapabilityMatrix) -> string {
+    var out = "";
+    var i: int64 = 0;
+    while i < m.backends.len() {
+        if i > 0 { out = out + ","; }
+        out = out + m.backends.get(i as int32).id;
+        i += 1;
+    }
+    return out;
+}
+
+fn errors_contain(v: pt.ValidationResult, needle: string) -> bool {
+    var i: int64 = 0;
+    while i < v.errors.len() {
+        if v.errors.get(i as int32).contains(needle) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+@test
+fn default_matrix_has_stable_target_order() {
+    let m = pt.default_matrix();
+    assert_eq(target_names(m), "windows-x64,linux-x64,android-arm64,ios-arm64,web-wasm");
+    assert_eq(target_names(pt.default_matrix()), target_names(m));
+}
+
+@test
+fn statuses_commands_and_prereqs_reflect_machine_facts() {
+    let m = pt.default_matrix();
+    let win = pt.query_target(m, "windows-x64");
+    assert_eq(win.status, "verified");
+    assert(win.build_cmd.contains("be.ps1 build"));
+    assert(win.verify_cmd.contains("be.ps1 test"));
+    assert_eq(win.prereqs.len(), 2);
+
+    let lin = pt.query_target(m, "linux-x64");
+    assert_eq(lin.status, "planned");
+    assert(lin.build_cmd.contains("build-bin"));
+    assert(lin.note.contains("未验证"));
+
+    let and = pt.query_target(m, "android-arm64");
+    assert_eq(and.status, "blocked");
+    assert(and.build_cmd.contains("build-apk.ps1"));
+    assert(and.verify_cmd.contains("apksigner verify"));
+    assert_eq(and.prereqs.len(), 4);
+    assert(and.block_reason.contains("JAVA_HOME/ANDROID_HOME/ANDROID_SDK_ROOT empty"));
+    assert(and.block_reason.contains("apksigner MISSING"));
+
+    let ios = pt.query_target(m, "ios-arm64");
+    assert_eq(ios.status, "blocked");
+    assert(ios.block_reason.contains("xcodebuild"));
+    assert(ios.block_reason.contains("Apple SDK"));
+
+    let web = pt.query_target(m, "web-wasm");
+    assert_eq(web.status, "planned");
+    assert(web.build_cmd.contains("--target wasm"));
+    assert(web.verify_cmd.contains("validate.mjs"));
+}
+
+@test
+fn default_matrix_validates_clean() {
+    let v = pt.validate(pt.default_matrix());
+    assert(v.ok);
+    assert_eq(v.errors.len(), 0);
+}
+
+@test
+fn serialize_parse_roundtrip_is_byte_identical() {
+    let m = pt.default_matrix();
+    let a = pt.serialize(m);
+    let parsed = pt.parse(a);
+    let b = pt.serialize(parsed);
+    assert_eq(a, b);
+    assert(pt.validate(parsed).ok);
+    assert_eq(parsed.targets.len(), 5);
+    assert_eq(parsed.backends.len(), 6);
+    assert(parsed.note.contains("NOT validator verification"));
+    assert(a.contains("# BlackEngine platform targets v1"));
+    assert(a.contains("[target]"));
+    assert(a.contains("[shader]"));
+    assert(a.contains("[note]"));
+}
+
+@test
+fn report_is_deterministic_and_carries_command_status_block() {
+    let m = pt.default_matrix();
+    let a = pt.report_text(m);
+    let b = pt.report_text(pt.default_matrix());
+    assert_eq(a, b);
+    assert(a.contains("BE-PLATFORM-TARGETS=1"));
+    assert(a.contains("summary: targets=5 verified=1 planned=2 blocked=2 shaders=6 shader_verified=2 shader_blocked=4"));
+    assert(a.contains("target: windows-x64"));
+    assert(a.contains("build: & .\\tools\\be.ps1 build"));
+    assert(a.contains("status: verified"));
+    assert(a.contains("target: android-arm64"));
+    assert(a.contains("build: powershell -File ..\\wang\\scripts\\build-apk.ps1"));
+    assert(a.contains("status: blocked"));
+    assert(a.contains("block: JAVA_HOME/ANDROID_HOME/ANDROID_SDK_ROOT empty"));
+    assert(a.contains("shader-backends:"));
+    assert(a.contains("  vulkan: verified |"));
+    assert(a.contains("gate: shader source generation is NOT validator verification"));
+}
+
+@test
+fn summary_counts_and_text_are_stable() {
+    let m = pt.default_matrix();
+    let s = pt.summary(m);
+    assert_eq(s.total, 5);
+    assert_eq(s.verified, 1);
+    assert_eq(s.planned, 2);
+    assert_eq(s.blocked, 2);
+    assert_eq(s.shader_total, 6);
+    assert_eq(s.shader_verified, 2);
+    assert_eq(s.shader_blocked, 4);
+    assert_eq(pt.summary_text(s), pt.summary_text(pt.summary(pt.default_matrix())));
+    assert(pt.summary_text(s).contains("targets=5"));
+    assert(pt.summary_text(s).contains("shader_blocked=4"));
+}
+
+@test
+fn query_hits_and_empty_sentinels() {
+    let m = pt.default_matrix();
+    let hit = pt.query_target(m, "ios-arm64");
+    assert_eq(hit.status, "blocked");
+    assert(hit.block_reason.contains("xcodebuild"));
+    assert_eq(pt.query_target(m, "dos").name, "");
+    assert_eq(pt.has_target(m, "dos"), false);
+    assert_eq(pt.has_target(m, "windows-x64"), true);
+    let b = pt.query_backend(m, "spirv-validator");
+    assert_eq(b.status, "blocked");
+    assert(b.note.contains("spirv-val"));
+    assert_eq(pt.query_backend(m, "nope").id, "");
+}
+
+@test
+fn shader_backends_cover_required_surface() {
+    let m = pt.default_matrix();
+    assert_eq(backend_ids(m), "vulkan,webgpu,metal,dxr,dlss,spirv-validator");
+    assert_eq(pt.query_backend(m, "vulkan").status, "verified");
+    assert(pt.query_backend(m, "vulkan").note.contains("SPIR-V inlined into GPU pass"));
+    let wgpu = pt.query_backend(m, "webgpu");
+    assert_eq(wgpu.status, "blocked");
+    assert(wgpu.note.contains("has_gpu=false"));
+    let mtl = pt.query_backend(m, "metal");
+    assert_eq(mtl.status, "blocked");
+    assert(mtl.note.contains("MSL source generation"));
+    assert(pt.query_backend(m, "dxr").note.contains("VK_KHR_ray_tracing_pipeline"));
+    assert_eq(pt.query_backend(m, "dlss").status, "blocked");
+    assert(m.note.contains("NOT validator verification"));
+    assert(m.note.contains("offline validator or a real GPU device"));
+}
+
+@test
+fn validation_rejects_duplicates_bad_status_and_missing_block_reason() {
+    let dup = pt.default_matrix();
+    dup.targets.push(pt.target_new("windows-x64", "", "", "planned", "", "dupe"));
+    let v1 = pt.validate(dup);
+    assert_eq(v1.ok, false);
+    assert(errors_contain(v1, "duplicate target name"));
+
+    let empty = pt.default_matrix();
+    empty.targets.push(pt.target_new("", "", "", "planned", "", "x"));
+    let v2 = pt.validate(empty);
+    assert_eq(v2.ok, false);
+    assert(errors_contain(v2, "target name must not be empty"));
+
+    let bad_status = pt.default_matrix();
+    bad_status.targets.push(pt.target_new("x", "", "", "shipping", "", "x"));
+    let v3 = pt.validate(bad_status);
+    assert_eq(v3.ok, false);
+    assert(errors_contain(v3, "invalid status"));
+
+    let no_reason = pt.default_matrix();
+    no_reason.targets.push(pt.target_new("x", "", "", "blocked", "", "x"));
+    let v4 = pt.validate(no_reason);
+    assert_eq(v4.ok, false);
+    assert(errors_contain(v4, "blocked but has no reason"));
+
+    let dup_backend = pt.default_matrix();
+    dup_backend.backends.push(pt.backend_new("vulkan", "planned", "dupe"));
+    let v5 = pt.validate(dup_backend);
+    assert_eq(v5.ok, false);
+    assert(errors_contain(v5, "duplicate shader backend id"));
+
+    let no_backend_reason = pt.default_matrix();
+    no_backend_reason.backends.push(pt.backend_new("x", "blocked", ""));
+    let v6 = pt.validate(no_backend_reason);
+    assert_eq(v6.ok, false);
+    assert(errors_contain(v6, "shader backend is blocked but has no reason"));
+}
+
+@test
+fn parse_ignores_comments_unknown_keys_and_keeps_order() {
+    let text = "# header comment\n[unknown]\nkey: ignored\n\n[target]\nname: windows-x64 # inline comment\nbuild: cmd\nstatus: verified\nunknown_key: ignored\n[target]\nname: android-arm64\nstatus: blocked\nblock: reason here\n[note]\ngate: gate text\n";
+    let m = pt.parse(text);
+    assert_eq(m.targets.len(), 2);
+    assert_eq(m.targets.get(0 as int32).name, "windows-x64");
+    assert_eq(m.targets.get(0 as int32).build_cmd, "cmd");
+    assert_eq(m.targets.get(1 as int32).name, "android-arm64");
+    assert_eq(m.targets.get(1 as int32).block_reason, "reason here");
+    assert_eq(m.note, "gate text");
+}
+
+@test
+fn no_global_mutable_state_between_matrices() {
+    let a = pt.default_matrix();
+    a.targets.get(0 as int32).name = "mutated";
+    a.targets.get(0 as int32).prereqs.push("bogus");
+    let b = pt.default_matrix();
+    assert_eq(pt.query_target(b, "windows-x64").name, "windows-x64");
+    assert_eq(b.targets.get(0 as int32).prereqs.len(), 2);
+    assert_eq(pt.has_target(b, "mutated"), false);
+    assert(!pt.report_text(b).contains("bogus"));
+}
