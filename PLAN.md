@@ -46,3 +46,11 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 & $w test C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine -j 1
 & $w test C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine -j 1 --native
 ```
+## 2026-12-11 追加落地
+
+- **Shell/CLI**：全仓切 pwsh 7（AGENTS.md），`tools/be-cli.ps1` 提供 Unity-CLI 风格命令与 `.be/commands/<name>.ps1` 项目级扩展；`be-cli doctor` 实测 pwsh=7.7.1 / wang / jdk27 / adb 全部可用。
+- **可选官方模块**：`VirtualGeometry`（Nanite 思路子集）、`DynamicGI`、`SpriteLighting`（2D 精灵光照，显式顺序/光源、无历史包袱）；2D 游戏可不开这些模块。
+- **网络**：`net_sync` 帧同步/状态同步/单机 + Loopback，`fixed_tick` accumulator/alpha，双 editor 实例 harness；`BlackEngine-demo-NetSync` 3D FPS demo（本机 server + 双 client）。
+- **微信小游戏**：`BlackEngine-demo-MiniGame-WX`，appId `wx5af590192c62a31a`，纯 Wang 核心 + 确定性 WX 配置生成 + 控制面；真机 `[blocked]`。
+- **打包验证矩阵**：BE zip ✅（28,009,551 B / SHA256 3C51C008…）、两 demo wasm bundle + Node host ✅（exit 0、hash 与 native 一致）、两 demo APK + MuMu install/launch/Run 截图 ✅、WX `[blocked]`、MSI `[blocked]`（WiX -arch）、iOS `[blocked]`。
+- **AOT 兼容**：内置 key 无别名，但后端对 `Os.Args` 等 PascalCase key 补 lowering；`Math.Sin/Cos/Tan/Round/Sqrt` 仍显式 unsupported，pack 对此显式报告并降级 vm（不静默）。
