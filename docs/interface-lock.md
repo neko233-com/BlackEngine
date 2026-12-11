@@ -541,6 +541,27 @@ pub fn gltf_load(json_text: string, bin_hex: string) -> scene.Mesh   // first me
 
 `v/vn/vt`, `f` with `v`, `v/vt`, `v//vn`, `v/vt/vn`, negative indices, polygon fan triangulation, merged objects, `(v,vt,vn)` vertex dedup.
 
+### 4.13 `game/tilemap.wang`
+
+```wang
+pub class Tileset { tile_w: int64; tile_h: int64; colors: List<int64>; }
+pub class TilemapLayer { name: string; w: int64; h: int64; cells: List<int64>; origin_x: float64; origin_y: float64; visible: bool; }
+pub class Tilemap { tileset: Tileset; layers: List<TilemapLayer>; }
+pub fn tileset_new(tile_w: int64, tile_h: int64) -> Tileset
+pub fn tileset_add(ts: Tileset, color: int64) -> int64
+pub fn tileset_color(ts: Tileset, id: int64) -> int64
+pub fn layer_new(name: string, w: int64, h: int64) -> TilemapLayer
+pub fn tilemap_new(ts: Tileset) -> Tilemap
+pub fn tilemap_add_layer(tm: Tilemap, layer: TilemapLayer) -> int64
+pub fn layer_in_bounds(layer: TilemapLayer, x: int64, y: int64) -> bool
+pub fn layer_set(layer: TilemapLayer, x: int64, y: int64, id: int64) -> bool
+pub fn layer_get(layer: TilemapLayer, x: int64, y: int64) -> int64
+pub fn layer_fill(layer: TilemapLayer, id: int64)
+pub fn world_to_cell_x(layer: TilemapLayer, ts: Tileset, wx: float64) -> int64
+pub fn world_to_cell_y(layer: TilemapLayer, ts: Tileset, wy: float64) -> int64
+pub fn tilemap_draw_view(tm: Tilemap, b: BatchBuilder, view: Rect) -> int64
+```
+
 ## 5. Build & verify commands (no CI, local only)
 
 ```powershell

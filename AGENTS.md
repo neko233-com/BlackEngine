@@ -63,3 +63,11 @@ $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - 改任何模块后：`& $be test`（解释器 + native 双套件）。
 - 出图类改动必须落 PNG，并确认像素非全黑（`image.frame_hash` 或肉眼看图）。
 - 任何"已支持"都要有可执行命令佐证；没跑过的写 `未验证`，缺能力的写 `[blocked] 原因`。
+
+## 并行多 agent 开发
+
+- 默认按并行车道推进：能拆成互相独立的任务就拆，尽量同时开多个子 agent（默认上限 30 个，以当前 harness 实际可开的数量为准）。
+- 每个车道遵守“一文件一写者”：子 agent 只写自己车道拥有的文件；docs/interface-lock.md 是公共契约，改签名必须同一次改动里更新它。
+- 子 agent 不提交、不 checkout/reset/clean；由整合者（主 agent）验证、合并、分阶段 commit/tag/push，并做远端回读确认。
+- 每条车道必须自带验证证据（命令输出、测试数字或落盘 PNG）；没有证据的“已完成”不算完成。
+- 车道之间如有依赖，先按依赖顺序排队，其余车道继续并行，不允许空等。
