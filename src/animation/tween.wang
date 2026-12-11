@@ -1,0 +1,779 @@
+// BlackEngine - tween library (DOTween-style property animation).
+//
+// A leaf library: main.wang does not import it, so it is not part of the
+// shipped hub binary (module gating by reachability). Projects that use it
+// import it; projects that do not get zero bytes of it.
+//
+// Storage: a fixed-capacity, preallocated pool of Tween slots. spawn() hands
+// out a slot id, kill() returns it to the free list, and the next spawn reuses
+// it. update() only mutates existing slots and writes into a preallocated
+// event buffer, so a long-lived pool never grows.
+//
+// Lifecycle: delay -> duration * loops. loops is the total number of plays
+// (1 = once, n = n plays, -1 = infinite); ping_pong flips direction after each
+// play. on_complete is a caller case id (there are no function pointers), so
+// update() reports finished tweens through an event list the caller
+// dispatches.
+//
+// Determinism: no clock, no randomness, no globals. update(dt) is a pure
+// (state, dt) function of the pool; two pools fed the same dt sequence end
+// bit-identical.
+
+import "../core/bmath.wang" as bmath;
+
+@version("1")
+
+// Easing codes. ease_kind(name) maps the public string names to these.
+let EASE_LINEAR: int64 = 0;
+let EASE_IN_QUAD: int64 = 1;
+let EASE_OUT_QUAD: int64 = 2;
+let EASE_IN_OUT_QUAD: int64 = 3;
+let EASE_IN_CUBIC: int64 = 4;
+let EASE_OUT_CUBIC: int64 = 5;
+let EASE_IN_OUT_CUBIC: int64 = 6;
+let EASE_IN_SINE: int64 = 7;
+let EASE_OUT_SINE: int64 = 8;
+let EASE_IN_OUT_SINE: int64 = 9;
+let EASE_IN_EXPO: int64 = 10;
+let EASE_OUT_EXPO: int64 = 11;
+let EASE_IN_OUT_EXPO: int64 = 12;
+let EASE_IN_BACK: int64 = 13;
+let EASE_OUT_BACK: int64 = 14;
+let EASE_IN_OUT_BACK: int64 = 15;
+let EASE_IN_ELASTIC: int64 = 16;
+let EASE_OUT_ELASTIC: int64 = 17;
+let EASE_IN_OUT_ELASTIC: int64 = 18;
+let EASE_IN_BOUNCE: int64 = 19;
+let EASE_OUT_BOUNCE: int64 = 20;
+let EASE_IN_OUT_BOUNCE: int64 = 21;
+let EASE_COUNT: int64 = 22;
+
+// Event kinds reported by update(). Only completion is emitted today.
+let EVENT_COMPLETE: int64 = 0;
+let EVENT_LOOP: int64 = 1;
+
+pub class Tween {
+    id: int64;
+    active: bool; // slot is in use
+    playing: bool; // advancing on update
+    done: bool; // finished (finite loops) or killed
+    kind: int64; // 0 = scalar float64, 1 = Vec3
+    ease: int64;
+    from: bmath.Vec3;
+    to: bmath.Vec3;
+    value: bmath.Vec3; // scalar lives in x
+    elapsed: float64; // seconds into the current play
+    duration: float64;
+    delay: float64;
+    delay_left: float64;
+    loops: int64; // total plays: -1 infinite
+    played: int64; // completed plays
+    ping_pong: bool;
+    dir: int64; // +1 forward, -1 backward
+    on_complete: int64; // caller case id, -1 = none
+}
+
+pub class TweenEvent {
+    id: int64;
+    case_id: int64;
+    kind: int64;
+}
+
+pub class TweenPool {
+    capacity: int64;
+    tweens: List<Tween>; // fixed capacity, preallocated
+    free: List<int64>; // reusable slot ids
+    events: List<TweenEvent>; // fixed capacity scratch, written by update
+    event_count: int64;
+    live: int64;
+    sentinel: Tween; // returned for invalid ids, never active
+}
+
+fn blank_tween(id: int64) -> Tween {
+    return new Tween {
+        id: id,
+        active: false,
+        playing: false,
+        done: false,
+        kind: 0,
+        ease: 0,
+        from: bmath.v3(0.0, 0.0, 0.0),
+        to: bmath.v3(0.0, 0.0, 0.0),
+        value: bmath.v3(0.0, 0.0, 0.0),
+        elapsed: 0.0,
+        duration: 1.0,
+        delay: 0.0,
+        delay_left: 0.0,
+        loops: 1,
+        played: 0,
+        ping_pong: false,
+        dir: 1,
+        on_complete: -1,
+    };
+}
+
+pub fn tween_pool_new(capacity: int64) -> TweenPool {
+    var cap = capacity;
+    if cap < 1 {
+        cap = 1;
+    }
+    var ts: List<Tween> = list.new();
+    var fs: List<int64> = list.new();
+    var evs: List<TweenEvent> = list.new();
+    var i: int64 = 0;
+    while i < cap {
+        ts.push(blank_tween(i));
+        fs.push(cap - 1 - i); // last entry is 0, so the first spawn gets id 0
+        evs.push(new TweenEvent { id: -1, case_id: -1, kind: 0 });
+        i += 1;
+    }
+    return new TweenPool {
+        capacity: cap,
+        tweens: ts,
+        free: fs,
+        events: evs,
+        event_count: 0,
+        live: 0,
+        sentinel: blank_tween(-1),
+    };
+}
+
+pub fn tween_capacity(pool: TweenPool) -> int64 {
+    return pool.capacity;
+}
+
+pub fn tween_live(pool: TweenPool) -> int64 {
+    return pool.live;
+}
+
+pub fn tween_free_count(pool: TweenPool) -> int64 {
+    return pool.free.len();
+}
+
+pub fn tween_alive(pool: TweenPool, id: int64) -> bool {
+    if id < 0 || id >= pool.capacity {
+        return false;
+    }
+    return pool.tweens.get(id as int32).active;
+}
+
+// Take a free slot, or -1 when the pool is full. The id is a slot index and is
+// reused after kill().
+pub fn tween_spawn(pool: TweenPool) -> int64 {
+    let n = pool.free.len();
+    if n <= 0 {
+        return -1;
+    }
+    let id = pool.free.remove((n - 1) as int32);
+    let t = pool.tweens.get(id as int32);
+    t.active = true;
+    t.playing = false;
+    t.done = false;
+    t.kind = 0;
+    t.ease = 0;
+    t.from.x = 0.0;
+    t.from.y = 0.0;
+    t.from.z = 0.0;
+    t.to.x = 0.0;
+    t.to.y = 0.0;
+    t.to.z = 0.0;
+    t.value.x = 0.0;
+    t.value.y = 0.0;
+    t.value.z = 0.0;
+    t.elapsed = 0.0;
+    t.duration = 1.0;
+    t.delay = 0.0;
+    t.delay_left = 0.0;
+    t.loops = 1;
+    t.played = 0;
+    t.ping_pong = false;
+    t.dir = 1;
+    t.on_complete = -1;
+    pool.live += 1;
+    return id;
+}
+
+// Release a slot back to the pool. Stale ids can be reused, so callers should
+// not keep using an id after kill().
+pub fn tween_kill(pool: TweenPool, id: int64) -> bool {
+    if id < 0 || id >= pool.capacity {
+        return false;
+    }
+    let t = pool.tweens.get(id as int32);
+    if !t.active {
+        return false;
+    }
+    t.active = false;
+    t.playing = false;
+    t.done = true;
+    pool.free.push(id);
+    pool.live -= 1;
+    return true;
+}
+
+fn tween_arm(t: Tween, duration: float64, ease: int64) {
+    var d = duration;
+    if d < 0.0 {
+        d = 0.0;
+    }
+    t.duration = d;
+    t.ease = ease;
+    t.elapsed = 0.0;
+    t.played = 0;
+    t.dir = 1;
+    t.done = false;
+    t.delay_left = t.delay;
+    tween_apply(t);
+}
+
+pub fn tween_to_f64(pool: TweenPool, id: int64, from: float64, to: float64, duration: float64, ease: int64) -> bool {
+    if !tween_alive(pool, id) {
+        return false;
+    }
+    let t = pool.tweens.get(id as int32);
+    t.kind = 0;
+    t.from.x = from;
+    t.from.y = 0.0;
+    t.from.z = 0.0;
+    t.to.x = to;
+    t.to.y = 0.0;
+    t.to.z = 0.0;
+    t.value.x = from;
+    t.value.y = 0.0;
+    t.value.z = 0.0;
+    tween_arm(t, duration, ease);
+    return true;
+}
+
+// Each Vec3 component interpolates between its own from/to with the same
+// eased factor.
+pub fn tween_to_vec3(pool: TweenPool, id: int64, from: bmath.Vec3, to: bmath.Vec3, duration: float64, ease: int64) -> bool {
+    if !tween_alive(pool, id) {
+        return false;
+    }
+    let t = pool.tweens.get(id as int32);
+    t.kind = 1;
+    t.from.x = from.x;
+    t.from.y = from.y;
+    t.from.z = from.z;
+    t.to.x = to.x;
+    t.to.y = to.y;
+    t.to.z = to.z;
+    t.value.x = from.x;
+    t.value.y = from.y;
+    t.value.z = from.z;
+    tween_arm(t, duration, ease);
+    return true;
+}
+
+// Setup setters: call before play (they reset the pending delay).
+pub fn tween_set_delay(pool: TweenPool, id: int64, delay: float64) -> bool {
+    if !tween_alive(pool, id) {
+        return false;
+    }
+    let t = pool.tweens.get(id as int32);
+    var d = delay;
+    if d < 0.0 {
+        d = 0.0;
+    }
+    t.delay = d;
+    t.delay_left = d;
+    return true;
+}
+
+// loops: -1 infinite, n >= 1 total plays, 0 is treated as 1.
+pub fn tween_set_loops(pool: TweenPool, id: int64, loops: int64) -> bool {
+    if !tween_alive(pool, id) {
+        return false;
+    }
+    var n = loops;
+    if n < 0 {
+        n = -1;
+    } else if n == 0 {
+        n = 1;
+    }
+    pool.tweens.get(id as int32).loops = n;
+    return true;
+}
+
+pub fn tween_set_ping_pong(pool: TweenPool, id: int64, on: bool) -> bool {
+    if !tween_alive(pool, id) {
+        return false;
+    }
+    pool.tweens.get(id as int32).ping_pong = on;
+    return true;
+}
+
+pub fn tween_set_on_complete(pool: TweenPool, id: int64, case_id: int64) -> bool {
+    if !tween_alive(pool, id) {
+        return false;
+    }
+    pool.tweens.get(id as int32).on_complete = case_id;
+    return true;
+}
+
+pub fn tween_play(pool: TweenPool, id: int64) -> bool {
+    if !tween_alive(pool, id) {
+        return false;
+    }
+    let t = pool.tweens.get(id as int32);
+    if t.done {
+        return false;
+    }
+    t.playing = true;
+    return true;
+}
+
+pub fn tween_pause(pool: TweenPool, id: int64) -> bool {
+    if !tween_alive(pool, id) {
+        return false;
+    }
+    pool.tweens.get(id as int32).playing = false;
+    return true;
+}
+
+pub fn tween_restart(pool: TweenPool, id: int64) -> bool {
+    if !tween_alive(pool, id) {
+        return false;
+    }
+    let t = pool.tweens.get(id as int32);
+    tween_arm(t, t.duration, t.ease);
+    t.playing = true;
+    return true;
+}
+
+// Seek inside the current play, in seconds (clamped to [0, duration]).
+pub fn tween_seek(pool: TweenPool, id: int64, seconds: float64) -> bool {
+    if !tween_alive(pool, id) {
+        return false;
+    }
+    let t = pool.tweens.get(id as int32);
+    var s = seconds;
+    if s < 0.0 {
+        s = 0.0;
+    }
+    if s > t.duration {
+        s = t.duration;
+    }
+    t.elapsed = s;
+    tween_apply(t);
+    return true;
+}
+
+// Seek normalized to [0, 1] of the current play.
+pub fn tween_seek_norm(pool: TweenPool, id: int64, t01: float64) -> bool {
+    if !tween_alive(pool, id) {
+        return false;
+    }
+    var x = t01;
+    if x < 0.0 {
+        x = 0.0;
+    }
+    if x > 1.0 {
+        x = 1.0;
+    }
+    let dur = pool.tweens.get(id as int32).duration;
+    return tween_seek(pool, id, x * dur);
+}
+
+fn tween_emit(pool: TweenPool, t: Tween, kind: int64) {
+    if t.on_complete < 0 {
+        return;
+    }
+    if pool.event_count >= pool.capacity {
+        return;
+    }
+    let e = pool.events.get(pool.event_count as int32);
+    e.id = t.id;
+    e.case_id = t.on_complete;
+    e.kind = kind;
+    pool.event_count += 1;
+}
+
+fn tween_apply(t: Tween) {
+    if t.duration <= 0.0 {
+        if t.dir < 0 {
+            t.value.x = t.from.x;
+            t.value.y = t.from.y;
+            t.value.z = t.from.z;
+        } else {
+            t.value.x = t.to.x;
+            t.value.y = t.to.y;
+            t.value.z = t.to.z;
+        }
+        return;
+    }
+    var p = t.elapsed / t.duration;
+    if p < 0.0 {
+        p = 0.0;
+    }
+    if p > 1.0 {
+        p = 1.0;
+    }
+    if t.ping_pong && t.dir < 0 {
+        p = 1.0 - p;
+    }
+    let e = ease_apply(t.ease, p);
+    t.value.x = t.from.x + (t.to.x - t.from.x) * e;
+    t.value.y = t.from.y + (t.to.y - t.from.y) * e;
+    t.value.z = t.from.z + (t.to.z - t.from.z) * e;
+}
+
+fn tween_step(t: Tween, pool: TweenPool, dt: float64) {
+    var time = dt;
+    if t.delay_left > 0.0 {
+        if time < t.delay_left {
+            t.delay_left -= time;
+            return;
+        }
+        time -= t.delay_left;
+        t.delay_left = 0.0;
+    }
+    if t.duration <= 0.0 {
+        t.elapsed = 0.0;
+        t.played += 1;
+        t.done = true;
+        t.playing = false;
+        t.value.x = t.to.x;
+        t.value.y = t.to.y;
+        t.value.z = t.to.z;
+        tween_emit(pool, t, EVENT_COMPLETE);
+        return;
+    }
+    var guard: int64 = 0;
+    while time > 0.0 && !t.done && guard < 1000000 {
+        guard += 1;
+        let remaining = t.duration - t.elapsed;
+        if time < remaining {
+            t.elapsed += time;
+            time = 0.0;
+        } else {
+            time -= remaining;
+            t.elapsed = t.duration;
+            t.played += 1;
+            if t.loops >= 0 && t.played >= t.loops {
+                t.done = true;
+                t.playing = false;
+                tween_apply(t);
+                tween_emit(pool, t, EVENT_COMPLETE);
+            } else {
+                if t.ping_pong {
+                    t.dir = -t.dir;
+                }
+                t.elapsed = 0.0;
+                tween_apply(t);
+            }
+        }
+    }
+    if !t.done {
+        tween_apply(t);
+    }
+}
+
+// Advance every playing tween by dt (dt <= 0 is a no-op). Returns the number of
+// events written; read them with tween_event_at. The event buffer is cleared
+// at the start of every update.
+pub fn tween_update(pool: TweenPool, dt: float64) -> int64 {
+    pool.event_count = 0;
+    if dt <= 0.0 {
+        return 0;
+    }
+    var i: int64 = 0;
+    while i < pool.capacity {
+        let t = pool.tweens.get(i as int32);
+        if t.active && t.playing && !t.done {
+            tween_step(t, pool, dt);
+        }
+        i += 1;
+    }
+    return pool.event_count;
+}
+
+pub fn tween_event_count(pool: TweenPool) -> int64 {
+    return pool.event_count;
+}
+
+pub fn tween_event_at(pool: TweenPool, i: int64) -> TweenEvent {
+    if pool.event_count <= 0 {
+        return pool.events.get(0 as int32);
+    }
+    var k = i;
+    if k < 0 {
+        k = 0;
+    }
+    if k > pool.event_count - 1 {
+        k = pool.event_count - 1;
+    }
+    return pool.events.get(k as int32);
+}
+
+pub fn tween_value(pool: TweenPool, id: int64) -> float64 {
+    if !tween_alive(pool, id) {
+        return 0.0;
+    }
+    return pool.tweens.get(id as int32).value.x;
+}
+
+pub fn tween_vec3(pool: TweenPool, id: int64) -> bmath.Vec3 {
+    if !tween_alive(pool, id) {
+        return pool.sentinel.value;
+    }
+    return pool.tweens.get(id as int32).value;
+}
+
+// Raw progress inside the current play, [0, 1].
+pub fn tween_progress(pool: TweenPool, id: int64) -> float64 {
+    if !tween_alive(pool, id) {
+        return 0.0;
+    }
+    let t = pool.tweens.get(id as int32);
+    if t.duration <= 0.0 {
+        return 1.0;
+    }
+    return t.elapsed / t.duration;
+}
+
+pub fn tween_loops_done(pool: TweenPool, id: int64) -> int64 {
+    if !tween_alive(pool, id) {
+        return 0;
+    }
+    return pool.tweens.get(id as int32).played;
+}
+
+pub fn tween_is_done(pool: TweenPool, id: int64) -> bool {
+    if !tween_alive(pool, id) {
+        return true;
+    }
+    return pool.tweens.get(id as int32).done;
+}
+
+pub fn tween_is_playing(pool: TweenPool, id: int64) -> bool {
+    if !tween_alive(pool, id) {
+        return false;
+    }
+    return pool.tweens.get(id as int32).playing;
+}
+
+// ---------------------------------------------------------------------------
+// easing
+// ---------------------------------------------------------------------------
+
+fn bounce_out(x: float64) -> float64 {
+    let n1 = 7.5625;
+    let d1 = 2.75;
+    if x < 1.0 / d1 {
+        return n1 * x * x;
+    } else if x < 2.0 / d1 {
+        let y = x - 1.5 / d1;
+        return n1 * y * y + 0.75;
+    } else if x < 2.5 / d1 {
+        let y = x - 2.25 / d1;
+        return n1 * y * y + 0.9375;
+    }
+    let y = x - 2.625 / d1;
+    return n1 * y * y + 0.984375;
+}
+
+// Ease t in [0, 1] with the given code; t is clamped first. Every curve hits
+// exactly 0 at 0 and 1 at 1.
+pub fn ease_apply(kind: int64, t: float64) -> float64 {
+    var x = t;
+    if x < 0.0 {
+        x = 0.0;
+    }
+    if x > 1.0 {
+        x = 1.0;
+    }
+    if kind == EASE_IN_QUAD {
+        return x * x;
+    }
+    if kind == EASE_OUT_QUAD {
+        return 1.0 - (1.0 - x) * (1.0 - x);
+    }
+    if kind == EASE_IN_OUT_QUAD {
+        if x < 0.5 {
+            return 2.0 * x * x;
+        }
+        let y = -2.0 * x + 2.0;
+        return 1.0 - y * y / 2.0;
+    }
+    if kind == EASE_IN_CUBIC {
+        return x * x * x;
+    }
+    if kind == EASE_OUT_CUBIC {
+        let y = 1.0 - x;
+        return 1.0 - y * y * y;
+    }
+    if kind == EASE_IN_OUT_CUBIC {
+        if x < 0.5 {
+            return 4.0 * x * x * x;
+        }
+        let y = -2.0 * x + 2.0;
+        return 1.0 - y * y * y / 2.0;
+    }
+    if kind == EASE_IN_SINE {
+        return 1.0 - math.cos(x * math.pi() / 2.0);
+    }
+    if kind == EASE_OUT_SINE {
+        return math.sin(x * math.pi() / 2.0);
+    }
+    if kind == EASE_IN_OUT_SINE {
+        return -(math.cos(math.pi() * x) - 1.0) / 2.0;
+    }
+    if kind == EASE_IN_EXPO {
+        if x == 0.0 {
+            return 0.0;
+        }
+        return math.pow(2.0, 10.0 * x - 10.0);
+    }
+    if kind == EASE_OUT_EXPO {
+        if x == 1.0 {
+            return 1.0;
+        }
+        return 1.0 - math.pow(2.0, -10.0 * x);
+    }
+    if kind == EASE_IN_OUT_EXPO {
+        if x == 0.0 {
+            return 0.0;
+        }
+        if x == 1.0 {
+            return 1.0;
+        }
+        if x < 0.5 {
+            return math.pow(2.0, 20.0 * x - 10.0) / 2.0;
+        }
+        return (2.0 - math.pow(2.0, -20.0 * x + 10.0)) / 2.0;
+    }
+    if kind == EASE_IN_BACK {
+        return 2.70158 * x * x * x - 1.70158 * x * x;
+    }
+    if kind == EASE_OUT_BACK {
+        let y = x - 1.0;
+        return 1.0 + 2.70158 * y * y * y + 1.70158 * y * y;
+    }
+    if kind == EASE_IN_OUT_BACK {
+        if x < 0.5 {
+            let y = 2.0 * x;
+            return (y * y * (3.5949095 * y - 2.5949095)) / 2.0;
+        }
+        let y = 2.0 * x - 2.0;
+        return (y * y * (3.5949095 * y + 2.5949095) + 2.0) / 2.0;
+    }
+    if kind == EASE_IN_ELASTIC {
+        if x == 0.0 {
+            return 0.0;
+        }
+        if x == 1.0 {
+            return 1.0;
+        }
+        let c4 = 2.0 * math.pi() / 3.0;
+        return -math.pow(2.0, 10.0 * x - 10.0) * math.sin((x * 10.0 - 10.75) * c4);
+    }
+    if kind == EASE_OUT_ELASTIC {
+        if x == 0.0 {
+            return 0.0;
+        }
+        if x == 1.0 {
+            return 1.0;
+        }
+        let c4b = 2.0 * math.pi() / 3.0;
+        return math.pow(2.0, -10.0 * x) * math.sin((x * 10.0 - 0.75) * c4b) + 1.0;
+    }
+    if kind == EASE_IN_OUT_ELASTIC {
+        if x == 0.0 {
+            return 0.0;
+        }
+        if x == 1.0 {
+            return 1.0;
+        }
+        let c5 = 2.0 * math.pi() / 4.5;
+        if x < 0.5 {
+            return -(math.pow(2.0, 20.0 * x - 10.0) * math.sin((20.0 * x - 11.125) * c5)) / 2.0;
+        }
+        return (math.pow(2.0, -20.0 * x + 10.0) * math.sin((20.0 * x - 11.125) * c5)) / 2.0 + 1.0;
+    }
+    if kind == EASE_IN_BOUNCE {
+        return 1.0 - bounce_out(1.0 - x);
+    }
+    if kind == EASE_OUT_BOUNCE {
+        return bounce_out(x);
+    }
+    if kind == EASE_IN_OUT_BOUNCE {
+        if x < 0.5 {
+            return (1.0 - bounce_out(1.0 - 2.0 * x)) / 2.0;
+        }
+        return (1.0 + bounce_out(2.0 * x - 1.0)) / 2.0;
+    }
+    return x; // EASE_LINEAR and unknown codes
+}
+
+pub fn ease_count() -> int64 {
+    return EASE_COUNT;
+}
+
+pub fn ease_kind(name: string) -> int64 {
+    if name == "in_quad" {
+        return EASE_IN_QUAD;
+    }
+    if name == "out_quad" {
+        return EASE_OUT_QUAD;
+    }
+    if name == "in_out_quad" {
+        return EASE_IN_OUT_QUAD;
+    }
+    if name == "in_cubic" {
+        return EASE_IN_CUBIC;
+    }
+    if name == "out_cubic" {
+        return EASE_OUT_CUBIC;
+    }
+    if name == "in_out_cubic" {
+        return EASE_IN_OUT_CUBIC;
+    }
+    if name == "in_sine" {
+        return EASE_IN_SINE;
+    }
+    if name == "out_sine" {
+        return EASE_OUT_SINE;
+    }
+    if name == "in_out_sine" {
+        return EASE_IN_OUT_SINE;
+    }
+    if name == "in_expo" {
+        return EASE_IN_EXPO;
+    }
+    if name == "out_expo" {
+        return EASE_OUT_EXPO;
+    }
+    if name == "in_out_expo" {
+        return EASE_IN_OUT_EXPO;
+    }
+    if name == "in_back" {
+        return EASE_IN_BACK;
+    }
+    if name == "out_back" {
+        return EASE_OUT_BACK;
+    }
+    if name == "in_out_back" {
+        return EASE_IN_OUT_BACK;
+    }
+    if name == "in_elastic" {
+        return EASE_IN_ELASTIC;
+    }
+    if name == "out_elastic" {
+        return EASE_OUT_ELASTIC;
+    }
+    if name == "in_out_elastic" {
+        return EASE_IN_OUT_ELASTIC;
+    }
+    if name == "in_bounce" {
+        return EASE_IN_BOUNCE;
+    }
+    if name == "out_bounce" {
+        return EASE_OUT_BOUNCE;
+    }
+    if name == "in_out_bounce" {
+        return EASE_IN_OUT_BOUNCE;
+    }
+    return EASE_LINEAR;
+}
