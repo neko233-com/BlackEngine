@@ -521,6 +521,15 @@ pub fn box_blur(img: Image, radius: int64)
 pub fn post_apply(img: Image, scratch: Image, s: PostSettings)   // bloom -> tonemap -> vignette -> saturation -> gamma
 ```
 
+### 4.12 `scene/obj_loader.wang`
+
+```wang
+pub fn obj_load_text(text: string) -> scene.Mesh
+pub fn obj_load(path: string) -> scene.Mesh
+```
+
+`v/vn/vt`, `f` with `v`, `v/vt`, `v//vn`, `v/vt/vn`, negative indices, polygon fan triangulation, merged objects, `(v,vt,vn)` vertex dedup.
+
 ## 5. Build & verify commands (no CI, local only)
 
 ```powershell
