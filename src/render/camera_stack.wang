@@ -1,0 +1,350 @@
+// BlackEngine — URP-style camera stack over the software framebuffer.
+//
+// Pure Wang, deterministic, zero mutable globals. One CameraStack owns 1..4
+// StackEntry nodes. Each entry has a priority, an enabled flag, a normalized
+// viewport (Unity Camera.rect convention: y=0 at bottom), a clear mode, an
+// input `source` image and an optional offscreen `target` image (when absent,
+// the entry composites into the stack's main image).
+//
+// stack_resolve() stable-sorts enabled entries by priority ascending, then by
+// registration order. All pixel math is int64; normalized coords are converted
+// to fixed point with scale 10000 (round-half-up) before any pixel arithmetic.
+// Later (higher-priority) entries overwrite earlier ones in overlap regions.
+
+import "../core/bmath.wang" as bmath;
+import "../core/image.wang" as image;
+import "../core/scene.wang" as scene;
+import "../camera/virtual_camera.wang" as vcam;
+
+@version("1")
+
+pub class StackEntry {
+    id: int64;
+    name: string;
+    priority: int64;
+    enabled: bool;
+    viewport: bmath.Rect;   // normalized 0..1, y up from bottom
+    clear: string;          // "solid" | "none"; "skybox" is explicitly rejected
+    clear_color: int64;     // packed 0xRRGGBB
+    order: int64;           // registration index, assigned by stack_add
+    source: image.Image;    // camera-rendered input, never modified
+    has_target: bool;
+    target: image.Image;    // offscreen target; main image when has_target=false
+    scale: bool;            // true: fit source into viewport (int nearest); false: 1:1 crop
+    shot: vcam.Shot;        // optional VirtualCamera wiring
+    has_shot: bool;
+}
+
+pub class CameraStack {
+    name: string;
+    entries: List<StackEntry>;
+}
+
+pub class StackScratch {
+    order: List<int64>;     // reused across frames, max 4 entries
+}
+
+pub class PixelRect {
+    x: int64;
+    y: int64;
+    w: int64;
+    h: int64;
+}
+
+pub class ResolveStats {
+    ok: bool;
+    error: string;
+    total: int64;
+    enabled: int64;
+    drawn: int64;
+    skipped: int64;
+    screen: int64;
+    offscreen: int64;
+    clear_pixels: int64;
+    blit_pixels: int64;
+    frame_hash: int64;
+    order_text: string;
+}
+
+// ---------------------------------------------------------------------------
+// constructors / wiring
+// ---------------------------------------------------------------------------
+
+pub fn stack_new(name: string) -> CameraStack {
+    return new CameraStack { name: name, entries: list.new() };
+}
+
+pub fn stack_scratch_new() -> StackScratch {
+    return new StackScratch { order: list.new() };
+}
+
+pub fn viewport_full() -> bmath.Rect {
+    return new bmath.Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
+}
+
+pub fn viewport_quad(x: float64, y: float64, w: float64, h: float64) -> bmath.Rect {
+    return new bmath.Rect { x: x, y: y, w: w, h: h };
+}
+
+pub fn entry_new(id: int64, name: string, priority: int64, source: image.Image, vp: bmath.Rect, clear: string, clear_color: int64) -> StackEntry {
+    return new StackEntry {
+        id: id,
+        name: name,
+        priority: priority,
+        enabled: true,
+        viewport: vp,
+        clear: clear,
+        clear_color: clear_color,
+        order: -1,
+        source: source,
+        has_target: false,
+        target: source,
+        scale: true,
+        shot: vcam.vcam_shot(vcam.vcam_new(-1, "none")),
+        has_shot: false,
+    };
+}
+
+pub fn entry_set_target(e: StackEntry, target: image.Image) {
+    e.target = target;
+    e.has_target = true;
+}
+
+pub fn entry_clear_target(e: StackEntry) {
+    e.has_target = false;
+}
+
+// Minimal bridge: take identity/enabled/priority/shot from an existing
+// VirtualCamera. The camera module is read-only and untouched.
+pub fn entry_from_vcam(v: vcam.VirtualCamera, source: image.Image, vp: bmath.Rect, clear: string, clear_color: int64) -> StackEntry {
+    let e = entry_new(v.id, v.name, v.priority, source, vp, clear, clear_color);
+    e.enabled = v.active;
+    e.shot = vcam.vcam_shot(v);
+    e.has_shot = true;
+    return e;
+}
+
+pub fn entry_camera(e: StackEntry) -> scene.Camera {
+    if e.has_shot {
+        return vcam.shot_to_camera(e.shot);
+    }
+    return scene.camera_default();
+}
+
+pub fn stack_add(s: CameraStack, e: StackEntry) -> string {
+    if s.entries.len() >= 4 {
+        return "camera_stack: camera stack supports 1..4 entries, got " + to_string(s.entries.len() + 1);
+    }
+    e.order = s.entries.len();
+    s.entries.push(e);
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// validation / integer viewport conversion
+// ---------------------------------------------------------------------------
+
+fn vp_fixed(v: float64) -> int64 {
+    let x = v * 10000.0;
+    let n = x as int64;
+    let rest = x - (n as float64);
+    if rest >= 0.5 {
+        return n + 1;
+    }
+    return n;
+}
+
+pub fn viewport_pixels(r: bmath.Rect, w: int64, h: int64) -> PixelRect {
+    let x0 = vp_fixed(r.x) * w / 10000;
+    let x1 = vp_fixed(r.x + r.w) * w / 10000;
+    let yb0 = vp_fixed(r.y) * h / 10000;
+    let yb1 = vp_fixed(r.y + r.h) * h / 10000;
+    return new PixelRect { x: x0, y: h - yb1, w: x1 - x0, h: yb1 - yb0 };
+}
+
+pub fn stack_validate(s: CameraStack) -> string {
+    let n = s.entries.len();
+    if n < 1 || n > 4 {
+        return "camera_stack: camera stack supports 1..4 entries, got " + to_string(n);
+    }
+    var i: int64 = 0;
+    while i < n {
+        let e = s.entries.get(i as int32);
+        if e.clear != "solid" && e.clear != "none" {
+            return "camera_stack: clear mode '" + e.clear + "' not supported (only solid|none)";
+        }
+        let x = vp_fixed(e.viewport.x);
+        let y = vp_fixed(e.viewport.y);
+        let vw = vp_fixed(e.viewport.w);
+        let vh = vp_fixed(e.viewport.h);
+        if x < 0 || y < 0 || x > 10000 || y > 10000 || vw <= 0 || vh <= 0 || x + vw > 10000 || y + vh > 10000 {
+            return "camera_stack: entry " + to_string(i) + " viewport out of range";
+        }
+        if e.source.w <= 0 || e.source.h <= 0 {
+            return "camera_stack: entry " + to_string(i) + " source image is empty";
+        }
+        if e.has_target && (e.target.w <= 0 || e.target.h <= 0) {
+            return "camera_stack: entry " + to_string(i) + " target image is empty";
+        }
+        i += 1;
+    }
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// compositing
+// ---------------------------------------------------------------------------
+
+fn clear_region(dst: image.Image, r: PixelRect, packed: int64) -> int64 {
+    let cr = packed / 65536;
+    let cg = (packed / 256) % 256;
+    let cb = packed % 256;
+    image.fill_rect(dst, r.x, r.y, r.w, r.h, cr, cg, cb);
+    return r.w * r.h;
+}
+
+fn blit(dst: image.Image, src: image.Image, r: PixelRect, scale: bool) -> int64 {
+    if r.w <= 0 || r.h <= 0 {
+        return 0;
+    }
+    var bw = r.w;
+    var bh = r.h;
+    if !scale {
+        if bw > src.w { bw = src.w; }
+        if bh > src.h { bh = src.h; }
+    }
+    var dy: int64 = 0;
+    while dy < bh {
+        var sy: int64 = 0;
+        if scale {
+            sy = dy * src.h / r.h;
+        } else {
+            sy = dy;
+        }
+        var dx: int64 = 0;
+        while dx < bw {
+            var sx: int64 = 0;
+            if scale {
+                sx = dx * src.w / bw;
+            } else {
+                sx = dx;
+            }
+            let px = image.get_pixel(src, sx, sy);
+            image.plot(dst, r.x + dx, r.y + dy, px / 65536, (px / 256) % 256, px % 256);
+            dx += 1;
+        }
+        dy += 1;
+    }
+    return bw * bh;
+}
+
+// Resolve stack into `main`. Offscreen-target entries write to their own
+// target; entries without a target write to `main`. Scratch order list is
+// reused; no per-frame image allocation happens here.
+pub fn stack_resolve(scratch: StackScratch, s: CameraStack, main: image.Image) -> ResolveStats {
+    var st = new ResolveStats {
+        ok: false,
+        error: "",
+        total: s.entries.len(),
+        enabled: 0,
+        drawn: 0,
+        skipped: 0,
+        screen: 0,
+        offscreen: 0,
+        clear_pixels: 0,
+        blit_pixels: 0,
+        frame_hash: 0,
+        order_text: "",
+    };
+    let err = stack_validate(s);
+    if err != "" {
+        st.error = err;
+        return st;
+    }
+    if main.w <= 0 || main.h <= 0 {
+        st.error = "camera_stack: main image is empty";
+        return st;
+    }
+
+    let sc = scratch.order;
+    while sc.len() > 0 {
+        sc.remove(sc.len() - 1);
+    }
+    var i: int64 = 0;
+    while i < s.entries.len() {
+        let e = s.entries.get(i as int32);
+        if e.enabled {
+            sc.push(i);
+            st.enabled += 1;
+        }
+        i += 1;
+    }
+
+    // Stable insertion sort: priority ascending, registration order breaks ties.
+    i = 1;
+    while i < sc.len() {
+        let idx = sc.get(i as int32);
+        let cur = s.entries.get(idx as int32);
+        var j = i - 1;
+        var moved = true;
+        while j >= 0 && moved {
+            let other = s.entries.get(sc.get(j as int32) as int32);
+            if other.priority > cur.priority || (other.priority == cur.priority && other.order > cur.order) {
+                sc.set((j + 1) as int32, sc.get(j as int32));
+                j -= 1;
+            } else {
+                moved = false;
+            }
+        }
+        sc.set((j + 1) as int32, idx);
+        i += 1;
+    }
+
+    i = 0;
+    while i < sc.len() {
+        let e = s.entries.get(sc.get(i as int32) as int32);
+        var dst = main;
+        if e.has_target {
+            dst = e.target;
+            st.offscreen += 1;
+        } else {
+            st.screen += 1;
+        }
+        let r = viewport_pixels(e.viewport, dst.w, dst.h);
+        if r.w <= 0 || r.h <= 0 {
+            st.skipped += 1;
+            i += 1;
+            continue;
+        }
+        if e.clear == "solid" {
+            st.clear_pixels += clear_region(dst, r, e.clear_color);
+        }
+        st.blit_pixels += blit(dst, e.source, r, e.scale);
+        st.drawn += 1;
+        i += 1;
+    }
+
+    var text = "";
+    i = 0;
+    while i < sc.len() {
+        if i > 0 { text = text + ","; }
+        text = text + to_string(sc.get(i as int32));
+        i += 1;
+    }
+    st.order_text = text;
+    st.frame_hash = image.frame_hash(main);
+    st.ok = true;
+    return st;
+}
+
+pub fn stack_describe(st: ResolveStats) -> string {
+    return "order=" + st.order_text
+        + " enabled=" + to_string(st.enabled)
+        + " drawn=" + to_string(st.drawn)
+        + " skipped=" + to_string(st.skipped)
+        + " screen=" + to_string(st.screen)
+        + " offscreen=" + to_string(st.offscreen)
+        + " clear_px=" + to_string(st.clear_pixels)
+        + " blit_px=" + to_string(st.blit_pixels)
+        + " frame_hash=" + to_string(st.frame_hash);
+}

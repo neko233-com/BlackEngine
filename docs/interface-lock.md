@@ -659,6 +659,76 @@ pub fn engine_frame(sc: Scene, cam: Camera, w: int64, h: int64, out_path: string
 pub fn describe(f: EngineFrame) -> string
 ```
 
+### 4.19 `render/camera_stack.wang`
+
+```wang
+pub class StackEntry { id: int64; name: string; priority: int64; enabled: bool; viewport: Rect; clear: string; clear_color: int64; order: int64; source: Image; has_target: bool; target: Image; scale: bool; shot: Shot; has_shot: bool; }
+pub class CameraStack { name: string; entries: List<StackEntry>; }
+pub class StackScratch { order: List<int64>; }
+pub class PixelRect { x: int64; y: int64; w: int64; h: int64; }
+pub class ResolveStats { ok: bool; error: string; total: int64; enabled: int64; drawn: int64; skipped: int64; screen: int64; offscreen: int64; clear_pixels: int64; blit_pixels: int64; frame_hash: int64; order_text: string; }
+pub fn stack_new(name: string) -> CameraStack
+pub fn stack_scratch_new() -> StackScratch
+pub fn viewport_full() -> Rect
+pub fn viewport_quad(x: float64, y: float64, w: float64, h: float64) -> Rect
+pub fn entry_new(id: int64, name: string, priority: int64, source: Image, vp: Rect, clear: string, clear_color: int64) -> StackEntry
+pub fn entry_set_target(e: StackEntry, target: Image)
+pub fn entry_clear_target(e: StackEntry)
+pub fn entry_from_vcam(v: VirtualCamera, source: Image, vp: Rect, clear: string, clear_color: int64) -> StackEntry
+pub fn entry_camera(e: StackEntry) -> Camera
+pub fn stack_add(s: CameraStack, e: StackEntry) -> string
+pub fn viewport_pixels(r: Rect, w: int64, h: int64) -> PixelRect
+pub fn stack_validate(s: CameraStack) -> string
+pub fn stack_resolve(scratch: StackScratch, s: CameraStack, main: Image) -> ResolveStats
+pub fn stack_describe(st: ResolveStats) -> string
+```
+
+### 4.20 `render/post_volume.wang`
+
+```wang
+pub class VolumeParams { brightness: int64; contrast: int64; saturation: int64; vignette_strength: int64; vignette_radius: int64; bloom_threshold: int64; bloom_strength: int64; tonemap: bool; }
+pub class VolumeScratch { bright: Image; tmp: Image; }
+pub class VolumeStats { ok: bool; error: string; width: int64; height: int64; pixels: int64; nonblack: int64; bright_px: int64; frame_hash: int64; }
+pub class CompareStats { pixels: int64; diff_pixels: int64; avg_diff: float64; max_diff: int64; }
+pub fn volume_default() -> VolumeParams
+pub fn volume_scratch_new(w: int64, h: int64) -> VolumeScratch
+pub fn volume_copy(dst: Image, src: Image)
+pub fn volume_validate(p: VolumeParams) -> string
+pub fn volume_render(src: Image, scratch: VolumeScratch, dst: Image, p: VolumeParams) -> VolumeStats
+pub fn volume_to_post(p: VolumeParams) -> PostSettings
+pub fn volume_compare(a: Image, b: Image) -> CompareStats
+pub fn volume_describe(st: VolumeStats) -> string
+```
+
+### 4.21 `runtime/hot_reload.wang`
+
+```wang
+pub class Sprite { local_id: int64; name: string; x: int64; y: int64; w: int64; h: int64; color: int64; asset: string; visible: bool; }
+pub class Prefab { name: string; sprites: List<Sprite>; }
+pub class Instance { prefab_name: string; sprites: List<Sprite>; }
+pub class AssetEntry { name: string; img: Image; }
+pub class StoreSnapshot { version: int64; label: string; prefabs: List<Prefab>; instances: List<Instance>; assets: List<AssetEntry>; }
+pub class HotReloadStore { prefabs: List<Prefab>; instances: List<Instance>; assets: List<AssetEntry>; snapshots: List<StoreSnapshot>; version: int64; changes: int64; last_op: string; last_error: string; }
+pub class ChangeResult { ok: bool; count: int64; version: int64; error: string; }
+pub class RollbackResult { ok: bool; restored_version: int64; restored_label: string; count: int64; error: string; }
+pub class RenderStats { pixels: int64; coverage_sum: int64; ops: int64; sprites: int64; }
+pub class FrameProof { pixels: int64; coverage: int64; ops: int64; hash: int64; }
+pub class ScenarioReport { base: FrameProof; added: FrameProof; edited: FrameProof; swapped: FrameProof; rolled: FrameProof; reg: ChangeResult; ovr: ChangeResult; swp: ChangeResult; rb: RollbackResult; deterministic: bool; }
+pub fn store_new() -> HotReloadStore
+pub fn prefab_new(name: string) -> Prefab
+pub fn prefab_add_solid(p: Prefab, local_id: int64, name: string, x: int64, y: int64, w: int64, h: int64, color: int64)
+pub fn prefab_add_textured(p: Prefab, local_id: int64, name: string, x: int64, y: int64, asset: string)
+pub fn put_asset(store: HotReloadStore, name: string, img: Image) -> ChangeResult
+pub fn register_prefab(store: HotReloadStore, def: Prefab) -> ChangeResult
+pub fn apply_override(store: HotReloadStore, inst_index: int64, local_id: int64, field: string, vx: int64, vy: int64, vc: int64) -> ChangeResult
+pub fn swap_texture(store: HotReloadStore, name: string, img: Image) -> ChangeResult
+pub fn snapshot(store: HotReloadStore, label: string) -> ChangeResult
+pub fn rollback(store: HotReloadStore) -> RollbackResult
+pub fn render(store: HotReloadStore, img: Image) -> RenderStats
+pub fn demo_store() -> HotReloadStore
+pub fn run_scenario(verbose: bool) -> ScenarioReport
+```
+
 ## 5. Build & verify commands (no CI, local only)
 
 ```powershell

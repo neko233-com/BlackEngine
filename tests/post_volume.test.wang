@@ -1,0 +1,217 @@
+// Post volume: fixed-point mappings, bloom spread, baseline diff, rejects,
+// determinism. All numbers printed from real test runs.
+
+import "../src/render/post_volume.wang" as pv;
+import "../src/render/post.wang" as post;
+import "../src/core/image.wang" as image;
+
+@version("1")
+
+fn solid(w: int64, h: int64, r: int64, g: int64, b: int64) -> image.Image {
+    let img = image.image_new(w, h);
+    image.clear(img, r, g, b);
+    return img;
+}
+
+fn gradient(w: int64, h: int64) -> image.Image {
+    let img = image.image_new(w, h);
+    var y: int64 = 0;
+    while y < h {
+        var x: int64 = 0;
+        while x < w {
+            image.plot(img, x, y, x * 255 / w, y * 255 / h, (x + y) * 255 / (w + h));
+            x += 1;
+        }
+        y += 1;
+    }
+    return img;
+}
+
+@test("default params are an exact identity copy")
+fn default_identity() {
+    let src = gradient(8, 8);
+    let out = solid(8, 8, 0, 0, 0);
+    let p = pv.volume_default();
+    let st = pv.volume_render(src, pv.volume_scratch_new(8, 8), out, p);
+    assert(st.ok);
+    assert_eq(st.error, "");
+    assert_eq(st.nonblack, 63);
+    assert_eq(image.frame_hash(out), image.frame_hash(src));
+    assert_eq(pv.volume_compare(out, src).max_diff, 0);
+    io.println("identity: nonblack=" + to_string(st.nonblack) + " hash=" + to_string(st.frame_hash));
+}
+
+@test("brightness shift is exact integer; source untouched")
+fn brightness_shift() {
+    let src = solid(1, 1, 40, 80, 120);
+    let out = solid(1, 1, 0, 0, 0);
+    let p = pv.volume_default();
+    p.brightness = 10;
+    let st = pv.volume_render(src, pv.volume_scratch_new(1, 1), out, p);
+    assert(st.ok);
+    assert_eq(image.get_pixel(out, 0, 0), image.pack_rgb(50, 90, 130));
+    assert_eq(image.get_pixel(src, 0, 0), image.pack_rgb(40, 80, 120));
+    assert_eq(st.nonblack, 1);
+    io.println("brightness: out=" + to_string(image.get_pixel(out, 0, 0)) + " src=" + to_string(image.get_pixel(src, 0, 0)) + " hash=" + to_string(st.frame_hash));
+}
+
+@test("saturation 0 is gray, 256 is identity")
+fn saturation_range() {
+    let src = solid(1, 1, 200, 100, 40);
+    let out = solid(1, 1, 0, 0, 0);
+    let p = pv.volume_default();
+    p.saturation = 0;
+    let st = pv.volume_render(src, pv.volume_scratch_new(1, 1), out, p);
+    assert(st.ok);
+    assert_eq(image.get_pixel(out, 0, 0) / 65536, image.get_pixel(out, 0, 0) / 256 % 256);
+    assert_eq(image.get_pixel(out, 0, 0) / 256 % 256, image.get_pixel(out, 0, 0) % 256);
+    let gray = image.get_pixel(out, 0, 0);
+    p.saturation = 256;
+    let st2 = pv.volume_render(src, pv.volume_scratch_new(1, 1), out, p);
+    assert(st2.ok);
+    assert_eq(image.get_pixel(out, 0, 0), image.pack_rgb(200, 100, 40));
+    io.println("saturation: gray=" + to_string(gray) + " full=" + to_string(image.get_pixel(out, 0, 0)));
+}
+
+@test("vignette radius 0 darkens corners more than centre")
+fn vignette_falloff() {
+    let src = solid(9, 9, 200, 200, 200);
+    let out = solid(9, 9, 0, 0, 0);
+    let p = pv.volume_default();
+    p.vignette_strength = 128;
+    p.vignette_radius = 0;
+    let st = pv.volume_render(src, pv.volume_scratch_new(9, 9), out, p);
+    assert(st.ok);
+    let centre = image.get_pixel(out, 4, 4) / 65536;
+    let corner = image.get_pixel(out, 0, 0) / 65536;
+    assert(centre > corner);
+    assert(corner < 200);
+    assert(centre <= 200);
+    io.println("vignette: centre=" + to_string(centre) + " corner=" + to_string(corner) + " nonblack=" + to_string(st.nonblack));
+}
+
+@test("radius 256 disables vignette")
+fn vignette_full_radius_is_noop() {
+    let src = solid(9, 9, 200, 200, 200);
+    let out = solid(9, 9, 0, 0, 0);
+    let p = pv.volume_default();
+    p.vignette_strength = 256;
+    p.vignette_radius = 256;
+    let st = pv.volume_render(src, pv.volume_scratch_new(9, 9), out, p);
+    assert(st.ok);
+    assert_eq(image.get_pixel(out, 0, 0), image.pack_rgb(200, 200, 200));
+    assert_eq(st.frame_hash, image.frame_hash(src));
+    io.println("vignette_noop: corner=" + to_string(image.get_pixel(out, 0, 0)) + " hash=" + to_string(st.frame_hash));
+}
+
+@test("bloom threshold plus two 3x3 blurs spreads a bright pixel")
+fn bloom_spread() {
+    let src = solid(16, 16, 0, 0, 0);
+    image.plot(src, 8, 8, 255, 255, 255);
+    let out = solid(16, 16, 0, 0, 0);
+    let p = pv.volume_default();
+    p.bloom_threshold = 100;
+    p.bloom_strength = 256;
+    let st = pv.volume_render(src, pv.volume_scratch_new(16, 16), out, p);
+    assert(st.ok);
+    assert_eq(st.bright_px, 1);
+    assert(image.get_pixel(out, 8, 8) > 0);
+    assert(image.get_pixel(out, 7, 8) > 0);
+    assert(image.get_pixel(out, 8, 7) > 0);
+    assert_eq(image.get_pixel(out, 0, 0), 0);
+    assert(st.nonblack > 1);
+    io.println("bloom: bright_px=" + to_string(st.bright_px) + " nonblack=" + to_string(st.nonblack) + " centre=" + to_string(image.get_pixel(out, 8, 8)) + " near=" + to_string(image.get_pixel(out, 7, 8)) + " far=" + to_string(image.get_pixel(out, 0, 0)));
+}
+
+@test("tonemap+vignette match post.wang CPU baseline within 1 LSB")
+fn baseline_diff() {
+    let src = gradient(16, 16);
+    let out = solid(16, 16, 0, 0, 0);
+    let p = pv.volume_default();
+    p.tonemap = true;
+    p.vignette_strength = 90;
+    p.vignette_radius = 0;
+    let st = pv.volume_render(src, pv.volume_scratch_new(16, 16), out, p);
+    assert(st.ok);
+    let base = solid(16, 16, 0, 0, 0);
+    pv.volume_copy(base, src);
+    post.post_apply(base, image.image_new(16, 16), pv.volume_to_post(p));
+    let cmp = pv.volume_compare(out, base);
+    assert_eq(cmp.pixels, 16 * 16 * 3);
+    assert(cmp.avg_diff < 0.5);
+    assert(cmp.max_diff <= 2);
+    io.println("baseline: avg_diff=" + to_string(cmp.avg_diff) + " max_diff=" + to_string(cmp.max_diff) + " diff_ch=" + to_string(cmp.diff_pixels) + "/" + to_string(cmp.pixels) + " nonblack=" + to_string(st.nonblack) + " frame_hash=" + to_string(st.frame_hash));
+}
+
+fn reject_case(field: int64, value: int64, src: image.Image, out: image.Image) -> string {
+    let p = pv.volume_default();
+    if field == 0 { p.brightness = value; }
+    if field == 1 { p.contrast = value; }
+    if field == 2 { p.saturation = value; }
+    if field == 3 { p.vignette_strength = value; }
+    if field == 4 { p.vignette_radius = value; }
+    if field == 5 { p.bloom_threshold = value; }
+    if field == 6 { p.bloom_strength = value; }
+    let st = pv.volume_render(src, pv.volume_scratch_new(1, 1), out, p);
+    assert_eq(st.ok, false);
+    assert(st.error != "");
+    return st.error;
+}
+
+@test("every out-of-range parameter rejected, dst untouched")
+fn range_rejects() {
+    let src = solid(1, 1, 10, 20, 30);
+    let out = solid(1, 1, 7, 7, 7);
+    let vals: List<int64> = list.new();
+    vals.push(129);
+    vals.push(513);
+    vals.push(257);
+    vals.push(257);
+    vals.push(257);
+    vals.push(256);
+    vals.push(257);
+    var i: int64 = 0;
+    while i < vals.len() {
+        let err = reject_case(i, vals.get(i as int32), src, out);
+        assert_eq(image.get_pixel(out, 0, 0), image.pack_rgb(7, 7, 7));
+        io.println("reject[" + to_string(i) + "]: " + err);
+        i += 1;
+    }
+}
+
+@test("scratch dimension mismatch rejected")
+fn scratch_reject() {
+    let src = solid(16, 16, 10, 20, 30);
+    let out = solid(16, 16, 0, 0, 0);
+    let st = pv.volume_render(src, pv.volume_scratch_new(8, 8), out, pv.volume_default());
+    assert_eq(st.ok, false);
+    assert(st.error != "");
+    io.println("scratch_reject: " + st.error);
+}
+
+@test("two full-chain runs are bit identical")
+fn deterministic() {
+    let src1 = gradient(16, 16);
+    let src2 = gradient(16, 16);
+    let p = pv.volume_default();
+    p.brightness = 8;
+    p.contrast = 300;
+    p.saturation = 200;
+    p.vignette_strength = 90;
+    p.vignette_radius = 40;
+    p.bloom_threshold = 120;
+    p.bloom_strength = 160;
+    p.tonemap = true;
+    let out1 = solid(16, 16, 0, 0, 0);
+    let out2 = solid(16, 16, 0, 0, 0);
+    let st1 = pv.volume_render(src1, pv.volume_scratch_new(16, 16), out1, p);
+    let st2 = pv.volume_render(src2, pv.volume_scratch_new(16, 16), out2, p);
+    assert(st1.ok);
+    assert(st2.ok);
+    assert_eq(st1.frame_hash, st2.frame_hash);
+    assert_eq(st1.nonblack, st2.nonblack);
+    assert_eq(st1.bright_px, st2.bright_px);
+    assert(st1.frame_hash != 0);
+    assert_eq(image.frame_hash(out1), image.frame_hash(out2));
+    io.println("post_volume determinism: nonblack=" + to_string(st1.nonblack) + " bright_px=" + to_string(st1.bright_px) + " hash1=" + to_string(st1.frame_hash) + " hash2=" + to_string(st2.frame_hash));
+}

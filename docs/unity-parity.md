@@ -38,7 +38,7 @@
 | 阴影 | `partial` | CPU 软件路径逐片元 2×2 PCF（512 图）；GPU 深度 pass + 2×2 PCF 已与软件逐点零误差（64×64，`gpu_shadow` 4/4 双端）；大核/PCSS/真场景接线 `planned` |
 | VirtualCamera / CameraBrain（对标 Cinemachine） | `partial` | 临界阻尼跟随、dead zone、优先级混合、impulse 已落地：`tests/virtual_camera.test.wang` 6/6（解释器 + native AOT，双跑逐位一致）；正交输出字段已带，编辑器/游戏接线 `planned` |
 | Component 挂载模型 | `partial` | `core/component.wang`：接口 + 注册表 attach/replace/detach/query/tick；热重载快照可移植；编辑器 `c` 键挂载 camera 组件、移动同步、删除卸载。8 测试（解释器 + native）。缺 archetype 与强类型 getter |
-| Prefab / 运行时热更（新增、修改、换资源） | `partial` | `scene/prefab.wang`：模板实例化 fresh id、diff add/modify/remove、asset 引用计数替换、YAML 编辑后对活实例热更。11 测试（解释器 + native）。嵌套 Prefab 展开 + 单实例 override 已落地；编辑器面板未做 |
+| Prefab / 运行时热更（新增、修改、换资源） | `partial` | `scene/prefab.wang`：模板实例化 fresh id、diff add/modify/remove、asset 引用计数替换、YAML 编辑后对活实例热更（11 测试双端）。`runtime/hot_reload.wang` 另加显式 store 的运行时新增 Prefab / override / 换贴图 / 版本快照回滚 + 离屏重渲染 hash 证明（13 测试双端）：base hash=3546452412691752，rollback 逐位回到 base；PNG 落盘、YAML 文件监听、AssetManager 句柄桥接 `planned`/`[blocked]` |
 | Texture compression (BC / ASTC / ETC) | `partial` | BC1 编解码 + 纹理 asset 路径缓存/引用计数/运行期换图 + 软件光栅 UV 采样已落地（17 测试，解释器 + native，PNG 实拍）；BC7 mode 6 编解码经外部参考解码器 + GPU 硬件解码器双校验；BC7 其余模式/ASTC 与 GPU 采样器 `planned`；ETC2 解码与 detex 参考 256 块对齐、编码器已落地并经 detex 交叉解码；ASTC 目前只到 void-extent 常量块（与 astcenc 双向验证） |
 | UI framework（Canvas/锚点/图集/合批/事件/虚拟列表） | `done` | 基础控件 200 个 640×360 整屏批次 = 1；虚拟列表 native AOT 实测：10 万/100 万驻留同为 20 行，640×360 P50 1.60 / P99 2.39 ms，`scroll_to_index` 三对齐落点 0 px，整屏批次仍 = 1；宿主 RSS 未测（引擎记账留存口径） |
 | Text / Text3D（点阵 + 排版） | `partial` | 内置 5×7 ASCII 32–126 点阵；`\n` 换行 / 最大宽度折行 / 左中右对齐 / 行距字距；Text3D billboard（面向相机）与固定朝向两模式，距离尺寸校正；同材质文本与其余 UI 合批，100 文本图元提交 1 次 draw call；SDF 矢量字形与真 GPU 实例化 `planned` |
@@ -46,7 +46,8 @@
 | 骨骼动画 / 蒙皮 | `planned` | — |
 | 粒子系统 | `partial` | CPU 模拟（重力/阻力/吸引子/平面碰撞/寿命与大小颜色曲线）+ SoA 零分配池 + 软件单批 billboard 提交；10 万粒子 640×360 native AOT P50 103.0 / P99 115.0 ms，池分配 0，draw call 1，160 B/粒子 ≈15.26 MB；GPU compute 模拟与 GPU 实例化渲染 `planned`，详见 `docs/particles.md` |
 | Shader（Wang Shader `*.wshader` → SPIR-V / WGSL / MSL） | `partial` | 口径定案：**不兼容 HLSL，重设计自有语言 Wang Shader**（替代品不是方言）；自研 `wsc`（纯 Wang，独立仓库 `wang-shader-compiler`），SPIR-V / WGSL / MSL 三发射器，**D3D12 已移出路线（`not-planned`，无 DXIL/DXC）**。W1 前端（词法/语法/AST/语义/注解/std140/format）在跑；W2 IR+反射 JSON / W3 SPIR-V / W4 WGSL+MSL / W5 真 GPU 联调全部 `planned`；内建 shader 预览图 `planned`。详见 `docs/shader.md` |
-| 后处理（Bloom/AA/色调映射） | `partial` | CPU 软件链路：Reinhard tonemap、bloom、vignette、saturation、gamma（6 测试，解释器 + native）；FXAA/LUT/景深与 GPU 通道 `planned` |
+| 后处理（Bloom/AA/色调映射） | `partial` | CPU 软件链路：Reinhard tonemap、bloom、vignette、saturation、gamma（6 测试，解释器 + native）；`render/post_volume.wang` 加整数定点 brightness/contrast/saturation/vignette/bloom + tonemap，7 项越界拒绝、scratch 复用、双跑 hash 稳定（10 测试双端），与 CPU 基线 avg_diff=0.1393/max_diff=1；FXAA/LUT/景深与 GPU volume 通道 `planned` |
+| 相机栈 / 多相机合成 | `partial` | `render/camera_stack.wang`：1~4 条目、priority 稳定排序、视口 10000 定点、solid/none clear、离屏 target、VirtualCamera 接线、零分配 resolve（9 测试双端，双跑 hash 一致）；skybox 无采样源 `[blocked]` |
 | 物理（刚体/碰撞/关节） | `partial` | 只有 AABB 与平台跳跃用的简化碰撞，无刚体求解器 |
 | 音频 | `planned` | — |
 | 输入（键鼠/触摸/手柄） | `partial` | 内存事件队列可跑（马里奥脚本注入），未接宿主窗口 |

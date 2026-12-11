@@ -150,3 +150,106 @@ status: reload=1 reject=1 version=v1 status=rejected
 - **[planned] 嵌套 struct 字段零值 / `@hot_migrate` 版本钩子**：依赖语言侧，引擎未单独实现。
 - **[blocked] native 热更**：Cranelift 原生产物不支持，符合分叉约定。
 - 批量 50 次 RSS / P50/P99 已实测（见上节）；样本为 debug 构建、本机单进程，release 与多轮长跑未测。
+---
+
+## 9. 运行时热更车道（`src/runtime/hot_reload.wang`）
+
+编辑器 dev-path（第 1–8 节）换的是**代码包**；本节换的是**运行中的游戏数据**：启动后新增 prefab、修改实例字段/变换、替换图片资源。两者互不依赖，可同时存在。
+
+### 9.1 状态模型与硬约束
+
+`HotReloadStore` 不是全局单例，而是每次调用显式传入的参数对象。仓库内**没有顶层 `var`**，也没有持有可变对象的顶层 `let`——native AOT 不跨调用保留可变全局，因此所有状态随参数流入流出。
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `prefabs` | `List<Prefab>` | 名字 -> prefab 定义（模板：`sprites` 列表） |
+| `instances` | `List<Instance>` | 活实例列表；每实例持有模板 sprite 的副本 |
+| `assets` | `List<AssetEntry>` | 名字 -> `image.Image` |
+| `snapshots` | `List<StoreSnapshot>` | 版本化快照栈（LIFO） |
+| `version` | `int64` | 每次**被接受**的操作 +1（回滚恢复为快照记录值） |
+| `changes` | `int64` | 累计实际字段/对象变更数 |
+| `last_op` / `last_error` | `string` | 最近操作名 / 错误文本 |
+
+Sprite 几何为**整数像素网格**，`color` 为打包 RGB（`image.pack_rgb`）。渲染与 `frame_hash` 全程整数；没有浮点、没有墙钟、没有随机源。热操作是事件驱动的 O(注册表 + 实例)，不在每帧调用；渲染复用调用方传入的 `image.Image`，帧内不分配。
+
+### 9.2 API（纯新增，未改任何冻结签名）
+
+```wang
+store_new() -> HotReloadStore
+prefab_new(name) -> Prefab
+prefab_add_solid(p, local_id, name, x, y, w, h, color)
+prefab_add_textured(p, local_id, name, x, y, asset)
+
+put_asset(store, name, img) -> ChangeResult        // 资产表登记/替换
+register_prefab(store, def) -> ChangeResult        // 启动后新增 prefab + 生成一个实例
+apply_override(store, inst_index, local_id, field, vx, vy, vc) -> ChangeResult
+swap_texture(store, name, img) -> ChangeResult     // 资产表换图
+snapshot(store, label) -> ChangeResult
+rollback(store) -> RollbackResult
+render(store, img) -> RenderStats
+run_scenario(verbose) -> ScenarioReport
+```
+
+`ChangeResult { ok, count, version, error }`；`RollbackResult { ok, restored_version, restored_label, count, error }`。
+
+- `register_prefab` 复制模板进注册表，再复制一份到新实例；重名返回 `ok=false` + `error="prefab already registered: <name>"`，不覆盖。
+- `apply_override` 只改**实例**里的 sprite，`field ∈ {position, size, color, visible}`；模板定义永不写入。目标实例/local_id/字段非法时 `ok=false` 且 `version` 不变。重复同值返回 `ok=true, count=0`（幂等）。
+- `swap_texture` 只重指向已有资产名；名字不存在时 `ok=false` + `error="asset not found: <name>"`，不隐式创建。
+- `snapshot` 深拷贝 prefab / 实例 / 图片（含 `rgb` 与 `depth`），记录当前 `version`。
+- `rollback` 弹出最近快照，**完整替换** prefab / 实例 / 资产表，把 `version` 恢复为快照记录值；空栈返回 `ok=false` + `error="no snapshot to roll back to"`，状态不变。没有静默失败。
+
+### 9.3 重渲染证明（base / new / rollback 三帧）
+
+`run_scenario` 在 24×12 离屏帧上跑完整闭环，另用第二张帧缓冲把每个阶段再渲染一次比对 hash：
+
+1. base：一个 solid prefab（7×5）+ 一个 textured prefab（6×4）。
+2. `register_prefab("extra")` 新增 6×5 sprite → 像素数增加。
+3. `apply_override(...,"position",2,2,...)` 移动实例 sprite → 覆盖区域签名变化。
+4. `swap_texture("tex", blue)` → 帧颜色/hash 变化（同区域由红变蓝）。
+5. `rollback` → `frame_hash` 与 base **逐位相同**。
+
+实测证据（`-v` 捕获，`wang test ... -j 1 -v render_reports_positive_op_count_with_no_wall_clock`）：
+
+```
+[hot-reload] stage=base     pixels=59 ops=59 cover=4400 hash=3546452412691752
+[hot-reload] stage=added    pixels=89 ops=89 cover=7145 hash=-981573574758866
+[hot-reload] stage=override pixels=89 ops=89 cover=8020 hash=-7770946342585624
+[hot-reload] stage=swap     pixels=89 ops=89 cover=8020 hash=7487890745079686
+[hot-reload] stage=rollback pixels=59 ops=59 cover=4400 hash=3546452412691752
+[hot-reload] version base=2 reg=3 ovr=4 swap=5 restored=2 deterministic=true
+```
+
+`cover` = 覆盖像素线性下标之和（面积签名），`ops` = 整数像素访问计数。新增后像素 59→89；override 后 `cover` 4400→8020（阶段 2 为 7145）；swap 后 `hash` 改变；rollback 后 `hash=3546452412691752` 与 base 相同。`double_run_hashes_identical` 独立跑两遍场景，五个阶段的 hash 全部相等。
+
+### 9.4 性能口径
+
+- 断言只用整数计数（`pixels`、`ops`、`cover`、`hash`、版本号），**不用墙钟**；打印的耗时来自测试 harness，仅供观察。
+- 解释器单测实测（本机 debug，1 线程）：完整场景约 2.1–2.3 s/次，双跑用例约 4.3 s；耗时主要来自 `image.frame_hash` 对 24×12 RGB 缓冲的 FNV-1a（`png.xor32`，每字节 32 步整数运算），不是热操作本身。
+- native（`-j 1 --native`）：13/13 通过，0 unsupported。
+- 热操作复杂度：`register_prefab` O(模板 sprite 数)，`apply_override` O(实例 sprite 数)，`swap_texture` O(资产数)，`snapshot`/`rollback` O(全部对象 + 图片字节)；均为事件驱动，不进入帧循环。`render` 为 O(可见 sprite 覆盖像素)，复用帧缓冲、零分配。
+
+### 9.5 验证记录
+
+```powershell
+$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+$be = "C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine"
+
+& $w check "$be\src\runtime\hot_reload.wang"
+# ok: 3 module(s), 54 function(s), 12 struct(s)
+
+& $w test "$be\tests\hot_reload.test.wang" -j 1
+# result: 13 passed, 0 skipped, 0 failed, 13 total
+
+& $w test "$be\tests\hot_reload.test.wang" -j 1 --native
+# native: 13 passed, 0 failed, 0 unsupported, 1 file(s)
+```
+
+13 个用例覆盖：增 prefab 增像素、override 改覆盖区、换图改色、rollback 还原 base hash、双跑 hash 一致、定义不被 override 改写、幂等 override、重名拒绝、非法 override 目标拒绝、未知资产拒绝、空栈 rollback 拒绝、快照 LIFO + 版本、ops/pixels 正数证据。
+
+### 9.6 边界与未做
+
+- **[planned] PNG 落盘**：本车道只产出离屏 `image.Image` 并用 `frame_hash` 验证，未写 PNG。需要肉眼图时由宿主/调用方调 `core/image_io.wang` 导出；当前无新增出图功能。
+- **[planned] 与 `editor/scene_io_yaml.wang` 的 YAML 双向绑定**：本车道接受内存中的 `Prefab`/`image.Image`，未接文件监听或 YAML 解析；YAML 序列化模块只读复用，未修改。
+- **[planned] `docs/interface-lock.md` 登记**：本车道纯新增模块，没有改动任何已冻结签名；接口锁文件不属于本车道可写范围，未更新。若整合者决定冻结本节 API，需在同一次改动里补记。
+- **[blocked] 与 `src/scene/prefab.wang` 的 AssetManager 句柄打通**：现有 prefab 模块走 refcount 句柄 + 磁盘读取；本车道资产表直接持有 `image.Image`。两者尚未桥接（本车道不修改既有模块）。
+- **[未验证] release AOT 构建产物**：当前只验证 debug 解释器与 `--native` 测试通道，未打 release 包实测长跑。

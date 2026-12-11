@@ -1,0 +1,636 @@
+// BlackEngine — runtime lane: deterministic, global-free hot reload of
+// prefabs, instance overrides and image assets after the game has started.
+//
+// Contract with the user goal:
+//   * register_prefab  - add a prefab (and its live instance) after startup.
+//   * apply_override   - change an existing INSTANCE's fields/transform; the
+//                        prefab DEFINITION in the registry is never touched.
+//   * swap_texture     - point an asset-table name at a different image.Image.
+//   * snapshot/rollback - explicit versioned LIFO snapshots; failure is a
+//                        result with ok=false + error text, never silent.
+//
+// Discipline:
+//   * ZERO global mutable state. No top-level var; the store is always an
+//     explicit argument (native AOT does not keep mutable globals alive).
+//   * Integer-only geometry/hash: pixel grid, packed RGB, no float in render.
+//   * Hot ops are event-driven O(registry + instances), not per-frame. The
+//     renderer reuses one caller-provided framebuffer and allocates nothing.
+//   * Every failure is explicit; callers must read result.ok / result.error.
+
+import "../core/image.wang" as image;
+
+@version("1")
+
+// ---------------------------------------------------------------------------
+// data structures (all state lives inside the explicitly passed store)
+// ---------------------------------------------------------------------------
+
+pub class Sprite {
+    local_id: int64;
+    name: string;
+    x: int64;          // integer pixel grid (left)
+    y: int64;          // integer pixel grid (top)
+    w: int64;          // width in pixels (solid sprites)
+    h: int64;          // height in pixels (solid sprites)
+    color: int64;      // packed RGB, used when asset == ""
+    asset: string;     // asset-table key; "" means solid colour
+    visible: bool;
+}
+
+pub class Prefab {
+    name: string;
+    sprites: List<Sprite>;   // template definition
+}
+
+pub class Instance {
+    prefab_name: string;
+    sprites: List<Sprite>;   // live copies; overrides apply here only
+}
+
+pub class AssetEntry {
+    name: string;
+    img: image.Image;
+}
+
+pub class StoreSnapshot {
+    version: int64;
+    label: string;
+    prefabs: List<Prefab>;
+    instances: List<Instance>;
+    assets: List<AssetEntry>;
+}
+
+pub class HotReloadStore {
+    prefabs: List<Prefab>;
+    instances: List<Instance>;
+    assets: List<AssetEntry>;
+    snapshots: List<StoreSnapshot>;
+    version: int64;   // increments once per accepted operation
+    changes: int64;   // cumulative field/object mutation count
+    last_op: string;
+    last_error: string;
+}
+
+pub class ChangeResult {
+    ok: bool;
+    count: int64;     // actual mutations performed (0 for an idempotent no-op)
+    version: int64;   // store version AFTER the operation
+    error: string;    // "" when ok
+}
+
+pub class RollbackResult {
+    ok: bool;
+    restored_version: int64;
+    restored_label: string;
+    count: int64;
+    error: string;
+}
+
+pub class RenderStats {
+    pixels: int64;       // non-background pixels written this frame
+    coverage_sum: int64; // sum of covered pixel indices (area signature)
+    ops: int64;          // integer pixel-visit count (perf proxy, no wall clock)
+    sprites: int64;      // visible sprites drawn
+}
+
+pub class FrameProof {
+    pixels: int64;
+    coverage: int64;
+    ops: int64;
+    hash: int64;
+}
+
+pub class ScenarioReport {
+    base: FrameProof;
+    added: FrameProof;
+    edited: FrameProof;
+    swapped: FrameProof;
+    rolled: FrameProof;
+    reg: ChangeResult;
+    ovr: ChangeResult;
+    swp: ChangeResult;
+    rb: RollbackResult;
+    deterministic: bool;
+}
+
+// ---------------------------------------------------------------------------
+// construction (pure; no store mutation)
+// ---------------------------------------------------------------------------
+
+pub fn store_new() -> HotReloadStore {
+    return new HotReloadStore {
+        prefabs: list.new(),
+        instances: list.new(),
+        assets: list.new(),
+        snapshots: list.new(),
+        version: 0,
+        changes: 0,
+        last_op: "init",
+        last_error: "",
+    };
+}
+
+pub fn prefab_new(name: string) -> Prefab {
+    return new Prefab { name: name, sprites: list.new() };
+}
+
+pub fn prefab_add_solid(p: Prefab, local_id: int64, name: string, x: int64, y: int64, w: int64, h: int64, color: int64) {
+    p.sprites.push(new Sprite {
+        local_id: local_id, name: name, x: x, y: y, w: w, h: h,
+        color: color, asset: "", visible: true,
+    });
+}
+
+pub fn prefab_add_textured(p: Prefab, local_id: int64, name: string, x: int64, y: int64, asset: string) {
+    p.sprites.push(new Sprite {
+        local_id: local_id, name: name, x: x, y: y, w: 0, h: 0,
+        color: 0, asset: asset, visible: true,
+    });
+}
+
+fn copy_sprite(s: Sprite) -> Sprite {
+    return new Sprite {
+        local_id: s.local_id, name: s.name, x: s.x, y: s.y, w: s.w, h: s.h,
+        color: s.color, asset: s.asset, visible: s.visible,
+    };
+}
+
+fn copy_prefab(p: Prefab) -> Prefab {
+    let out = prefab_new(p.name);
+    var i: int64 = 0;
+    while i < p.sprites.len() {
+        out.sprites.push(copy_sprite(p.sprites.get(i as int32)));
+        i += 1;
+    }
+    return out;
+}
+
+fn copy_instance(inst: Instance) -> Instance {
+    let out = new Instance { prefab_name: inst.prefab_name, sprites: list.new() };
+    var i: int64 = 0;
+    while i < inst.sprites.len() {
+        out.sprites.push(copy_sprite(inst.sprites.get(i as int32)));
+        i += 1;
+    }
+    return out;
+}
+
+fn copy_image(src: image.Image) -> image.Image {
+    let out = image.image_new(src.w, src.h);
+    var i: int64 = 0;
+    let n = src.w * src.h;
+    while i < n {
+        let b = i * 3;
+        let b1 = b + 1;
+        let b2 = b + 2;
+        out.rgb.set(b as int32, src.rgb.get(b as int32));
+        out.rgb.set(b1 as int32, src.rgb.get(b1 as int32));
+        out.rgb.set(b2 as int32, src.rgb.get(b2 as int32));
+        out.depth.set(i as int32, src.depth.get(i as int32));
+        i += 1;
+    }
+    return out;
+}
+
+fn copy_asset(a: AssetEntry) -> AssetEntry {
+    return new AssetEntry { name: a.name, img: copy_image(a.img) };
+}
+
+fn ok_result(count: int64, version: int64) -> ChangeResult {
+    return new ChangeResult { ok: true, count: count, version: version, error: "" };
+}
+
+fn fail_result(version: int64, reason: string) -> ChangeResult {
+    return new ChangeResult { ok: false, count: 0, version: version, error: reason };
+}
+
+fn prefab_index(store: HotReloadStore, name: string) -> int64 {
+    var i: int64 = 0;
+    while i < store.prefabs.len() {
+        if store.prefabs.get(i as int32).name == name {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn asset_index(store: HotReloadStore, name: string) -> int64 {
+    var i: int64 = 0;
+    while i < store.assets.len() {
+        if store.assets.get(i as int32).name == name {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn sprite_index(inst: Instance, local_id: int64) -> int64 {
+    var i: int64 = 0;
+    while i < inst.sprites.len() {
+        if inst.sprites.get(i as int32).local_id == local_id {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
+// three core hot operations + asset setup (all (store, ...) -> result)
+// ---------------------------------------------------------------------------
+
+// Add/replace an image in the asset table. Setting up an asset is a normal
+// hot operation, so it is versioned like the rest.
+pub fn put_asset(store: HotReloadStore, name: string, img: image.Image) -> ChangeResult {
+    let idx = asset_index(store, name);
+    if idx >= 0 {
+        store.assets.get(idx as int32).img = img;
+    } else {
+        store.assets.push(new AssetEntry { name: name, img: img });
+    }
+    store.version += 1;
+    store.changes += 1;
+    store.last_op = "put_asset";
+    store.last_error = "";
+    return ok_result(1, store.version);
+}
+
+// Register a NEW prefab after startup and spawn one live instance from it.
+// Duplicate names are rejected explicitly - no overwrite by accident.
+pub fn register_prefab(store: HotReloadStore, def: Prefab) -> ChangeResult {
+    if prefab_index(store, def.name) >= 0 {
+        let reason = "prefab already registered: " + def.name;
+        store.last_error = reason;
+        return fail_result(store.version, reason);
+    }
+    if def.name.len() == 0 {
+        store.last_error = "prefab name is empty";
+        return fail_result(store.version, "prefab name is empty");
+    }
+    let copy = copy_prefab(def);
+    store.prefabs.push(copy);
+    let inst = new Instance { prefab_name: copy.name, sprites: list.new() };
+    var i: int64 = 0;
+    while i < copy.sprites.len() {
+        inst.sprites.push(copy_sprite(copy.sprites.get(i as int32)));
+        i += 1;
+    }
+    store.instances.push(inst);
+    store.version += 1;
+    store.changes += inst.sprites.len();
+    store.last_op = "register_prefab";
+    store.last_error = "";
+    return ok_result(inst.sprites.len(), store.version);
+}
+
+// Change one field of one LIVE instance sprite. The registry definition is
+// never written. field: position | size | color | visible.
+//   position -> x = vx, y = vy
+//   size     -> w = vx, h = vy
+//   color    -> color = vc (packed RGB)
+//   visible  -> visible = (vc != 0)
+// Idempotent calls return count=0 but still ok=true and bump version.
+pub fn apply_override(store: HotReloadStore, inst_index: int64, local_id: int64, field: string, vx: int64, vy: int64, vc: int64) -> ChangeResult {
+    if inst_index < 0 || inst_index >= store.instances.len() {
+        store.last_error = "instance index out of range";
+        return fail_result(store.version, "instance index out of range");
+    }
+    let inst = store.instances.get(inst_index as int32);
+    let si = sprite_index(inst, local_id);
+    if si < 0 {
+        store.last_error = "sprite not found in instance";
+        return fail_result(store.version, "sprite not found in instance");
+    }
+    let s = inst.sprites.get(si as int32);
+    var count: int64 = 0;
+    if field == "position" {
+        if s.x != vx || s.y != vy {
+            s.x = vx;
+            s.y = vy;
+            count = 1;
+        }
+    } else if field == "size" {
+        if s.w != vx || s.h != vy {
+            s.w = vx;
+            s.h = vy;
+            count = 1;
+        }
+    } else if field == "color" {
+        if s.color != vc {
+            s.color = vc;
+            count = 1;
+        }
+    } else if field == "visible" {
+        let want = vc != 0;
+        if s.visible != want {
+            s.visible = want;
+            count = 1;
+        }
+    } else {
+        store.last_error = "unknown override field: " + field;
+        return fail_result(store.version, store.last_error);
+    }
+    store.version += 1;
+    store.changes += count;
+    store.last_op = "apply_override";
+    store.last_error = "";
+    return ok_result(count, store.version);
+}
+
+// Repoint an existing asset name at a different image.Image. Unknown names
+// are an explicit error (no implicit asset creation here).
+pub fn swap_texture(store: HotReloadStore, name: string, img: image.Image) -> ChangeResult {
+    let idx = asset_index(store, name);
+    if idx < 0 {
+        store.last_error = "asset not found: " + name;
+        return fail_result(store.version, store.last_error);
+    }
+    store.assets.get(idx as int32).img = img;
+    store.version += 1;
+    store.changes += 1;
+    store.last_op = "swap_texture";
+    store.last_error = "";
+    return ok_result(1, store.version);
+}
+
+// ---------------------------------------------------------------------------
+// snapshot / rollback (explicit versioned LIFO)
+// ---------------------------------------------------------------------------
+
+pub fn snapshot(store: HotReloadStore, label: string) -> ChangeResult {
+    let snap = new StoreSnapshot {
+        version: store.version,
+        label: label,
+        prefabs: list.new(),
+        instances: list.new(),
+        assets: list.new(),
+    };
+    var i: int64 = 0;
+    while i < store.prefabs.len() {
+        snap.prefabs.push(copy_prefab(store.prefabs.get(i as int32)));
+        i += 1;
+    }
+    var j: int64 = 0;
+    while j < store.instances.len() {
+        snap.instances.push(copy_instance(store.instances.get(j as int32)));
+        j += 1;
+    }
+    var k: int64 = 0;
+    while k < store.assets.len() {
+        snap.assets.push(copy_asset(store.assets.get(k as int32)));
+        k += 1;
+    }
+    store.snapshots.push(snap);
+    store.last_op = "snapshot";
+    store.last_error = "";
+    return ok_result(1, store.version);
+}
+
+// Restore the most recent snapshot. Fully replaces prefabs, instances AND
+// asset images, so a rendered frame returns bit-for-bit to the snapshot's
+// frame_hash. With no snapshot this fails explicitly and changes nothing.
+pub fn rollback(store: HotReloadStore) -> RollbackResult {
+    if store.snapshots.len() == 0 {
+        store.last_error = "no snapshot to roll back to";
+        return new RollbackResult {
+            ok: false, restored_version: store.version, restored_label: "",
+            count: 0, error: "no snapshot to roll back to",
+        };
+    }
+    let idx = store.snapshots.len() - 1;
+    let snap = store.snapshots.get(idx as int32);
+    let rv = snap.version;
+    let rl = snap.label;
+    store.prefabs = list.new();
+    store.instances = list.new();
+    store.assets = list.new();
+    var i: int64 = 0;
+    while i < snap.prefabs.len() {
+        store.prefabs.push(copy_prefab(snap.prefabs.get(i as int32)));
+        i += 1;
+    }
+    var j: int64 = 0;
+    while j < snap.instances.len() {
+        store.instances.push(copy_instance(snap.instances.get(j as int32)));
+        j += 1;
+    }
+    var k: int64 = 0;
+    while k < snap.assets.len() {
+        store.assets.push(copy_asset(snap.assets.get(k as int32)));
+        k += 1;
+    }
+    store.snapshots.remove(idx as int32);
+    store.version = rv;
+    store.changes += 1;
+    store.last_op = "rollback";
+    store.last_error = "";
+    return new RollbackResult { ok: true, restored_version: rv, restored_label: rl, count: 1, error: "" };
+}
+
+// ---------------------------------------------------------------------------
+// minimal integer software renderer (offscreen, allocation-free)
+// ---------------------------------------------------------------------------
+
+fn fill_rect(img: image.Image, x0: int64, y0: int64, w: int64, h: int64, color: int64, st: RenderStats) {
+    let r = color / 65536 % 256;
+    let g = color / 256 % 256;
+    let b = color % 256;
+    var y = y0;
+    let ye = y0 + h;
+    while y < ye {
+        var x = x0;
+        let xe = x0 + w;
+        while x < xe {
+            st.ops += 1;
+            if x >= 0 && y >= 0 && x < img.w && y < img.h {
+                image.plot(img, x, y, r, g, b);
+                if r != 0 || g != 0 || b != 0 {
+                    st.pixels += 1;
+                    st.coverage_sum += y * img.w + x;
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+fn blit_image(img: image.Image, src: image.Image, x0: int64, y0: int64, st: RenderStats) {
+    var sy: int64 = 0;
+    while sy < src.h {
+        var sx: int64 = 0;
+        while sx < src.w {
+            st.ops += 1;
+            let base = (sy * src.w + sx) * 3;
+            let b1 = base + 1;
+            let b2 = base + 2;
+            let r = src.rgb.get(base as int32);
+            let g = src.rgb.get(b1 as int32);
+            let b = src.rgb.get(b2 as int32);
+            let dx = x0 + sx;
+            let dy = y0 + sy;
+            if dx >= 0 && dy >= 0 && dx < img.w && dy < img.h {
+                image.plot(img, dx, dy, r, g, b);
+                if r != 0 || g != 0 || b != 0 {
+                    st.pixels += 1;
+                    st.coverage_sum += dy * img.w + dx;
+                }
+            }
+            sx += 1;
+        }
+        sy += 1;
+    }
+}
+
+// Render every visible sprite of every live instance into img (cleared
+// first). img is caller-owned and reused between frames: no allocation.
+pub fn render(store: HotReloadStore, img: image.Image) -> RenderStats {
+    let st = new RenderStats { pixels: 0, coverage_sum: 0, ops: 0, sprites: 0 };
+    image.clear(img, 0, 0, 0);
+    var ii: int64 = 0;
+    while ii < store.instances.len() {
+        let inst = store.instances.get(ii as int32);
+        var si: int64 = 0;
+        while si < inst.sprites.len() {
+            let s = inst.sprites.get(si as int32);
+            if s.visible {
+                st.sprites += 1;
+                if s.asset.len() > 0 {
+                    let ai = asset_index(store, s.asset);
+                    if ai >= 0 {
+                        blit_image(img, store.assets.get(ai as int32).img, s.x, s.y, st);
+                    }
+                } else {
+                    fill_rect(img, s.x, s.y, s.w, s.h, s.color, st);
+                }
+            }
+            si += 1;
+        }
+        ii += 1;
+    }
+    return st;
+}
+
+fn proof(store: HotReloadStore, img: image.Image) -> FrameProof {
+    let st = render(store, img);
+    return new FrameProof {
+        pixels: st.pixels, coverage: st.coverage_sum, ops: st.ops,
+        hash: image.frame_hash(img),
+    };
+}
+
+// ---------------------------------------------------------------------------
+// reproducible scenario + evidence
+// ---------------------------------------------------------------------------
+
+// Fresh store: one solid prefab + one textured prefab, 24x12 offscreen.
+pub fn demo_store() -> HotReloadStore {
+    let st = store_new();
+    let tex = image.image_new(6, 4);
+    image.clear(tex, 200, 40, 40);
+    put_asset(st, "tex", tex);
+    let p = prefab_new("base");
+    prefab_add_solid(p, 1, "block", 1, 1, 7, 5, image.pack_rgb(220, 60, 60));
+    prefab_add_textured(p, 2, "texblock", 10, 1, "tex");
+    register_prefab(st, p);
+    return st;
+}
+
+pub fn run_scenario(verbose: bool) -> ScenarioReport {
+    let st = demo_store();
+    let img = image.image_new(24, 12);
+    let img2 = image.image_new(24, 12);
+
+    // base frame (rendered twice to prove byte-identical output)
+    let base = proof(st, img);
+    let base2 = proof(st, img2);
+    var deterministic = base.hash == base2.hash && base.pixels == base2.pixels;
+
+    let snap = snapshot(st, "base");
+
+    // 1. new prefab AFTER startup
+    let extra = prefab_new("extra");
+    prefab_add_solid(extra, 1, "newblock", 17, 1, 6, 5, image.pack_rgb(60, 210, 90));
+    let reg = register_prefab(st, extra);
+    let added = proof(st, img);
+    let added2 = proof(st, img2);
+    if added.hash != added2.hash {
+        deterministic = false;
+    }
+
+    // 2. override an existing instance (definition untouched)
+    let ovr = apply_override(st, 0, 1, "position", 2, 2, 0);
+    let edited = proof(st, img);
+    let edited2 = proof(st, img2);
+    if edited.hash != edited2.hash {
+        deterministic = false;
+    }
+
+    // 3. replace the image behind asset name "tex"
+    let blue = image.image_new(6, 4);
+    image.clear(blue, 40, 60, 220);
+    let swp = swap_texture(st, "tex", blue);
+    let swapped = proof(st, img);
+    let swapped2 = proof(st, img2);
+    if swapped.hash != swapped2.hash {
+        deterministic = false;
+    }
+
+    // 4. roll back to the base snapshot
+    let rb = rollback(st);
+    let rolled = proof(st, img);
+    let rolled2 = proof(st, img2);
+    if rolled.hash != rolled2.hash {
+        deterministic = false;
+    }
+
+    if verbose {
+        io.println("[hot-reload] stage=base     pixels=" + int_text(base.pixels) + " ops=" + int_text(base.ops) + " cover=" + int_text(base.coverage) + " hash=" + int_text(base.hash));
+        io.println("[hot-reload] stage=added    pixels=" + int_text(added.pixels) + " ops=" + int_text(added.ops) + " cover=" + int_text(added.coverage) + " hash=" + int_text(added.hash));
+        io.println("[hot-reload] stage=override pixels=" + int_text(edited.pixels) + " ops=" + int_text(edited.ops) + " cover=" + int_text(edited.coverage) + " hash=" + int_text(edited.hash));
+        io.println("[hot-reload] stage=swap     pixels=" + int_text(swapped.pixels) + " ops=" + int_text(swapped.ops) + " cover=" + int_text(swapped.coverage) + " hash=" + int_text(swapped.hash));
+        io.println("[hot-reload] stage=rollback pixels=" + int_text(rolled.pixels) + " ops=" + int_text(rolled.ops) + " cover=" + int_text(rolled.coverage) + " hash=" + int_text(rolled.hash));
+        io.println("[hot-reload] version base=" + int_text(snap.version) + " reg=" + int_text(reg.version) + " ovr=" + int_text(ovr.version) + " swap=" + int_text(swp.version) + " restored=" + int_text(rb.restored_version) + " deterministic=" + bool_text(deterministic));
+    }
+
+    return new ScenarioReport {
+        base: base, added: added, edited: edited, swapped: swapped, rolled: rolled,
+        reg: reg, ovr: ovr, swp: swp, rb: rb, deterministic: deterministic,
+    };
+}
+
+fn bool_text(v: bool) -> string {
+    if v {
+        return "true";
+    }
+    return "false";
+}
+
+fn int_text(v: int64) -> string {
+    var x = v;
+    var neg = false;
+    if x < 0 {
+        neg = true;
+        x = -x;
+    }
+    if x == 0 {
+        return "0";
+    }
+    var parts: List<int64> = list.new();
+    while x > 0 {
+        parts.push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    if neg {
+        out = "-";
+    }
+    var k = parts.len() - 1;
+    while k >= 0 {
+        out = out + "0123456789".substr(parts.get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}

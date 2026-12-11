@@ -1,0 +1,365 @@
+// BlackEngine — URP-style post-processing volume over the software framebuffer.
+//
+// Pure Wang, deterministic, zero mutable globals. Every pass is integer
+// fixed-point over RGB8; no wall clock, no random source, no silent clamps on
+// parameters (out-of-range values are rejected with an explicit error).
+//
+// Fixed conventions:
+//   brightness       -128..128        additive 8-bit offset
+//   contrast          0..512          256 = 1.0
+//   saturation        0..256          256 = identity, 0 = grayscale
+//   vignette_strength 0..256          256 = full black at outer radius
+//   vignette_radius   0..256          256 = no darkening (fixed half-diagonal)
+//   bloom_threshold   0..255          luma cut (54/183/19 over 256)
+//   bloom_strength    0..256          256 = full add; 0 = bloom disabled
+//
+// Pass order: bloom (threshold + 3x3 box blur twice) -> tonemap (post.wang)
+// -> brightness/contrast -> saturation -> vignette.
+
+import "../core/image.wang" as image;
+import "../render/post.wang" as post;
+
+@version("1")
+
+pub class VolumeParams {
+    brightness: int64;
+    contrast: int64;
+    saturation: int64;
+    vignette_strength: int64;
+    vignette_radius: int64;
+    bloom_threshold: int64;
+    bloom_strength: int64;
+    tonemap: bool;
+}
+
+pub class VolumeScratch {
+    bright: image.Image;
+    tmp: image.Image;
+}
+
+pub class VolumeStats {
+    ok: bool;
+    error: string;
+    width: int64;
+    height: int64;
+    pixels: int64;
+    nonblack: int64;
+    bright_px: int64;
+    frame_hash: int64;
+}
+
+pub class CompareStats {
+    pixels: int64;
+    diff_pixels: int64;
+    avg_diff: float64;
+    max_diff: int64;
+}
+
+pub fn volume_default() -> VolumeParams {
+    return new VolumeParams {
+        brightness: 0,
+        contrast: 256,
+        saturation: 256,
+        vignette_strength: 0,
+        vignette_radius: 256,
+        bloom_threshold: 190,
+        bloom_strength: 0,
+        tonemap: false,
+    };
+}
+
+pub fn volume_scratch_new(w: int64, h: int64) -> VolumeScratch {
+    return new VolumeScratch {
+        bright: image.image_new(w, h),
+        tmp: image.image_new(w, h),
+    };
+}
+
+pub fn volume_copy(dst: image.Image, src: image.Image) {
+    let n = src.w * src.h * 3;
+    var i: int64 = 0;
+    while i < n {
+        dst.rgb.set(i as int32, src.rgb.get(i as int32));
+        i += 1;
+    }
+    let m = src.w * src.h;
+    i = 0;
+    while i < m {
+        dst.depth.set(i as int32, src.depth.get(i as int32));
+        i += 1;
+    }
+}
+
+fn range_error(name: string, v: int64, lo: int64, hi: int64) -> string {
+    if v < lo || v > hi {
+        return "post_volume: " + name + " out of range [" + to_string(lo) + "," + to_string(hi) + "]: " + to_string(v);
+    }
+    return "";
+}
+
+pub fn volume_validate(p: VolumeParams) -> string {
+    var err = range_error("brightness", p.brightness, -128, 128);
+    if err != "" { return err; }
+    err = range_error("contrast", p.contrast, 0, 512);
+    if err != "" { return err; }
+    err = range_error("saturation", p.saturation, 0, 256);
+    if err != "" { return err; }
+    err = range_error("vignette_strength", p.vignette_strength, 0, 256);
+    if err != "" { return err; }
+    err = range_error("vignette_radius", p.vignette_radius, 0, 256);
+    if err != "" { return err; }
+    err = range_error("bloom_threshold", p.bloom_threshold, 0, 255);
+    if err != "" { return err; }
+    err = range_error("bloom_strength", p.bloom_strength, 0, 256);
+    return err;
+}
+
+fn luma8(r: int64, g: int64, b: int64) -> int64 {
+    return (r * 54 + g * 183 + b * 19) / 256;
+}
+
+// Separable 3x3 box blur: horizontal into tmp, vertical back into img.
+// Integer division truncates; identical in interpreter and native AOT.
+fn box_blur3(img: image.Image, tmp: image.Image) {
+    var y: int64 = 0;
+    while y < img.h {
+        var x: int64 = 0;
+        while x < img.w {
+            var sr: int64 = 0;
+            var sg: int64 = 0;
+            var sb: int64 = 0;
+            var cnt: int64 = 0;
+            var k: int64 = -1;
+            while k <= 1 {
+                let sx = x + k;
+                if sx >= 0 && sx < img.w {
+                    let base = (y * img.w + sx) * 3;
+                    sr += img.rgb.get(base as int32);
+                    sg += img.rgb.get((base + 1) as int32);
+                    sb += img.rgb.get((base + 2) as int32);
+                    cnt += 1;
+                }
+                k += 1;
+            }
+            let dst = (y * img.w + x) * 3;
+            tmp.rgb.set(dst as int32, sr / cnt);
+            tmp.rgb.set((dst + 1) as int32, sg / cnt);
+            tmp.rgb.set((dst + 2) as int32, sb / cnt);
+            x += 1;
+        }
+        y += 1;
+    }
+    y = 0;
+    while y < img.h {
+        var x: int64 = 0;
+        while x < img.w {
+            var sr: int64 = 0;
+            var sg: int64 = 0;
+            var sb: int64 = 0;
+            var cnt: int64 = 0;
+            var k: int64 = -1;
+            while k <= 1 {
+                let sy = y + k;
+                if sy >= 0 && sy < img.h {
+                    let base = (sy * img.w + x) * 3;
+                    sr += tmp.rgb.get(base as int32);
+                    sg += tmp.rgb.get((base + 1) as int32);
+                    sb += tmp.rgb.get((base + 2) as int32);
+                    cnt += 1;
+                }
+                k += 1;
+            }
+            let dst = (y * img.w + x) * 3;
+            img.rgb.set(dst as int32, sr / cnt);
+            img.rgb.set((dst + 1) as int32, sg / cnt);
+            img.rgb.set((dst + 2) as int32, sb / cnt);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+fn bloom_pass(dst: image.Image, scratch: VolumeScratch, p: VolumeParams) -> int64 {
+    image.clear(scratch.bright, 0, 0, 0);
+    var bright_px: int64 = 0;
+    var i: int64 = 0;
+    while i < dst.w * dst.h {
+        let base = (i * 3) as int32;
+        let r = dst.rgb.get(base);
+        let g = dst.rgb.get((base + 1) as int32);
+        let b = dst.rgb.get((base + 2) as int32);
+        if luma8(r, g, b) > p.bloom_threshold {
+            scratch.bright.rgb.set(base, r);
+            scratch.bright.rgb.set((base + 1) as int32, g);
+            scratch.bright.rgb.set((base + 2) as int32, b);
+            bright_px += 1;
+        }
+        i += 1;
+    }
+    box_blur3(scratch.bright, scratch.tmp);
+    box_blur3(scratch.bright, scratch.tmp);
+    i = 0;
+    while i < dst.w * dst.h * 3 {
+        let add = scratch.bright.rgb.get(i as int32) * p.bloom_strength / 256;
+        dst.rgb.set(i as int32, image.clamp_byte(dst.rgb.get(i as int32) + add));
+        i += 1;
+    }
+    return bright_px;
+}
+
+fn brightness_contrast_pass(dst: image.Image, p: VolumeParams) {
+    var i: int64 = 0;
+    while i < dst.w * dst.h * 3 {
+        let v = dst.rgb.get(i as int32);
+        let scaled = (v - 128) * p.contrast / 256;
+        dst.rgb.set(i as int32, image.clamp_byte(scaled + 128 + p.brightness));
+        i += 1;
+    }
+}
+
+fn saturation_pass(dst: image.Image, amount: int64) {
+    var i: int64 = 0;
+    while i < dst.w * dst.h * 3 {
+        let r = dst.rgb.get(i as int32);
+        let g = dst.rgb.get((i + 1) as int32);
+        let b = dst.rgb.get((i + 2) as int32);
+        let l = luma8(r, g, b);
+        let nr = l + (r - l) * amount / 256;
+        let ng = l + (g - l) * amount / 256;
+        let nb = l + (b - l) * amount / 256;
+        dst.rgb.set(i as int32, image.clamp_byte(nr));
+        dst.rgb.set((i + 1) as int32, image.clamp_byte(ng));
+        dst.rgb.set((i + 2) as int32, image.clamp_byte(nb));
+        i += 3;
+    }
+}
+
+fn vignette_pass(dst: image.Image, strength: int64, radius: int64) {
+    if strength == 0 || radius == 256 {
+        return;
+    }
+    let cx2 = dst.w * 128;
+    let cy2 = dst.h * 128;
+    let maxd = cx2 * cx2 + cy2 * cy2;
+    if maxd <= 0 {
+        return;
+    }
+    let r2 = radius * radius;
+    var y: int64 = 0;
+    while y < dst.h {
+        let dy = y * 256 - cy2;
+        var x: int64 = 0;
+        while x < dst.w {
+            let dx = x * 256 - cx2;
+            let dn = (dx * dx + dy * dy) * 65536 / maxd;
+            var factor: int64 = 256;
+            if dn > r2 && r2 < 65536 {
+                factor = 256 - strength * (dn - r2) / (65536 - r2);
+            }
+            if factor < 0 { factor = 0; }
+            let base = (y * dst.w + x) * 3 as int32;
+            var k: int64 = 0;
+            while k < 3 {
+                dst.rgb.set((base + k as int32) as int32, dst.rgb.get((base + k as int32) as int32) * factor / 256);
+                k += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+// Pure (src, params) -> dst form: src and scratch are never modified in a way
+// that survives the call (scratch is overwritten, dst is the returned result).
+pub fn volume_render(src: image.Image, scratch: VolumeScratch, dst: image.Image, p: VolumeParams) -> VolumeStats {
+    var st = new VolumeStats {
+        ok: false,
+        error: "",
+        width: src.w,
+        height: src.h,
+        pixels: src.w * src.h,
+        nonblack: 0,
+        bright_px: 0,
+        frame_hash: 0,
+    };
+    let err = volume_validate(p);
+    if err != "" {
+        st.error = err;
+        return st;
+    }
+    if src.w <= 0 || src.h <= 0 || dst.w != src.w || dst.h != src.h {
+        st.error = "post_volume: source and destination dimensions must match and be non-empty";
+        return st;
+    }
+    if scratch.bright.w != src.w || scratch.bright.h != src.h || scratch.tmp.w != src.w || scratch.tmp.h != src.h {
+        st.error = "post_volume: scratch dimensions must match source";
+        return st;
+    }
+
+    volume_copy(dst, src);
+    if p.bloom_strength > 0 {
+        st.bright_px = bloom_pass(dst, scratch, p);
+    }
+    if p.tonemap {
+        post.tonemap(dst);
+    }
+    brightness_contrast_pass(dst, p);
+    saturation_pass(dst, p.saturation);
+    vignette_pass(dst, p.vignette_strength, p.vignette_radius);
+
+    var i: int64 = 0;
+    while i < src.w * src.h {
+        let base = (i * 3) as int32;
+        if dst.rgb.get(base) != 0 || dst.rgb.get((base + 1) as int32) != 0 || dst.rgb.get((base + 2) as int32) != 0 {
+            st.nonblack += 1;
+        }
+        i += 1;
+    }
+    st.frame_hash = image.frame_hash(dst);
+    st.ok = true;
+    return st;
+}
+
+// Map a volume to the frozen post.wang baseline. Exact for bloom-off,
+// tonemap, brightness=0, contrast=256, saturation=256, radius=256; vignette
+// strength matches to <=1 LSB (fixed 256 vs float). post.wang's single
+// radius-N blur only approximates this module's two 3x3 passes, so bloom-on
+// comparisons are reported, not asserted equal.
+pub fn volume_to_post(p: VolumeParams) -> post.PostSettings {
+    return new post.PostSettings {
+        bloom_threshold: p.bloom_threshold,
+        bloom_strength: (p.bloom_strength as float64) / 256.0,
+        bloom_radius: 2,
+        tonemap: p.tonemap,
+        vignette: (p.vignette_strength as float64) / 256.0,
+        saturation: (p.saturation as float64) / 256.0,
+        gamma: 1.0,
+    };
+}
+
+pub fn volume_compare(a: image.Image, b: image.Image) -> CompareStats {
+    var cs = new CompareStats { pixels: 0, diff_pixels: 0, avg_diff: 0.0, max_diff: 0 };
+    if a.w != b.w || a.h != b.h {
+        return cs;
+    }
+    let n = a.w * a.h * 3;
+    var total: int64 = 0;
+    var i: int64 = 0;
+    while i < n {
+        var d = a.rgb.get(i as int32) - b.rgb.get(i as int32);
+        if d < 0 { d = -d; }
+        total += d;
+        if d > 0 { cs.diff_pixels += 1; }
+        if d > cs.max_diff { cs.max_diff = d; }
+        i += 1;
+    }
+    cs.pixels = n;
+    cs.avg_diff = (total as float64) / (n as float64);
+    return cs;
+}
+
+pub fn volume_describe(st: VolumeStats) -> string {
+    return "nonblack=" + to_string(st.nonblack)
+        + " bright_px=" + to_string(st.bright_px)
+        + " frame_hash=" + to_string(st.frame_hash);
+}
