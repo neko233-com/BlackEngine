@@ -506,6 +506,21 @@ pub fn editor_executor(st: EditorState) -> EditorExecutor
 ```
 
 Handled methods: `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`. Error codes: -32600 invalid request, -32601 method not found, -32602 invalid params / unknown tool.
+### 4.11 `render/post.wang`
+
+```wang
+pub class PostSettings { bloom_threshold: int64; bloom_strength: float64; bloom_radius: int64; tonemap: bool; vignette: float64; saturation: float64; gamma: float64; }
+pub fn post_default() -> PostSettings
+pub fn tonemap(img: Image)
+pub fn brightness_contrast(img: Image, brightness: int64, contrast: float64)
+pub fn saturate(img: Image, amount: float64)
+pub fn vignette(img: Image, strength: float64)
+pub fn gamma(img: Image, g: float64)
+pub fn bloom(img: Image, scratch: Image, threshold: int64, radius: int64, strength: float64)
+pub fn box_blur(img: Image, radius: int64)
+pub fn post_apply(img: Image, scratch: Image, s: PostSettings)   // bloom -> tonemap -> vignette -> saturation -> gamma
+```
+
 ## 5. Build & verify commands (no CI, local only)
 
 ```powershell

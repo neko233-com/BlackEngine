@@ -45,7 +45,7 @@
 | 骨骼动画 / 蒙皮 | `planned` | — |
 | 粒子系统 | `partial` | CPU 模拟（重力/阻力/吸引子/平面碰撞/寿命与大小颜色曲线）+ SoA 零分配池 + 软件单批 billboard 提交；10 万粒子 640×360 native AOT P50 103.0 / P99 115.0 ms，池分配 0，draw call 1，160 B/粒子 ≈15.26 MB；GPU compute 模拟与 GPU 实例化渲染 `planned`，详见 `docs/particles.md` |
 | Shader（Wang Shader `*.wshader` → SPIR-V / WGSL / MSL） | `partial` | 口径定案：**不兼容 HLSL，重设计自有语言 Wang Shader**（替代品不是方言）；自研 `wsc`（纯 Wang，独立仓库 `wang-shader-compiler`），SPIR-V / WGSL / MSL 三发射器，**D3D12 已移出路线（`not-planned`，无 DXIL/DXC）**。W1 前端（词法/语法/AST/语义/注解/std140/format）在跑；W2 IR+反射 JSON / W3 SPIR-V / W4 WGSL+MSL / W5 真 GPU 联调全部 `planned`；内建 shader 预览图 `planned`。详见 `docs/shader.md` |
-| 后处理（Bloom/AA/色调映射） | `planned` | 依赖 GPU 通道 |
+| 后处理（Bloom/AA/色调映射） | `partial` | CPU 软件链路：Reinhard tonemap、bloom、vignette、saturation、gamma（6 测试，解释器 + native）；FXAA/LUT/景深与 GPU 通道 `planned` |
 | 物理（刚体/碰撞/关节） | `partial` | 只有 AABB 与平台跳跃用的简化碰撞，无刚体求解器 |
 | 音频 | `planned` | — |
 | 输入（键鼠/触摸/手柄） | `partial` | 内存事件队列可跑（马里奥脚本注入），未接宿主窗口 |

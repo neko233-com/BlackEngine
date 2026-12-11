@@ -1,0 +1,247 @@
+// BlackEngine - post-processing chain over the software framebuffer.
+//
+// Contract: docs/interface-lock.md section 4.11, docs/post-processing.md.
+//
+// Everything is CPU-side Wang over image.Image, so results are deterministic
+// and testable with frame hashes. Bloom uses a threshold + separable box blur
+// on a scratch image (caller can reuse it across frames); tonemap, vignette,
+// saturation and gamma are in-place per-pixel passes.
+//
+// Order used by post_apply: bloom -> tonemap -> vignette -> saturation -> gamma.
+
+import "../core/image.wang" as image;
+
+@version("1")
+
+pub class PostSettings {
+    bloom_threshold: int64;
+    bloom_strength: float64;
+    bloom_radius: int64;
+    tonemap: bool;
+    vignette: float64;
+    saturation: float64;
+    gamma: float64;
+}
+
+pub fn post_default() -> PostSettings {
+    return new PostSettings {
+        bloom_threshold: 190,
+        bloom_strength: 0.6,
+        bloom_radius: 3,
+        tonemap: true,
+        vignette: 0.35,
+        saturation: 1.0,
+        gamma: 1.0,
+    };
+}
+
+fn clamp8(v: int64) -> int64 {
+    return image.clamp_byte(v);
+}
+
+// Reinhard on 8-bit: c/(1+c) with c in [0,1] -> out = c * 255 / (c + 255).
+fn reinhard8(v: int64) -> int64 {
+    let x = clamp8(v);
+    return (x * 255) / (x + 255);
+}
+
+// In-place Reinhard tonemap (per channel).
+pub fn tonemap(img: image.Image) {
+    let n = img.w * img.h * 3;
+    var i: int64 = 0;
+    while i < n {
+        img.rgb.set(i as int32, reinhard8(img.rgb.get(i as int32)));
+        i += 1;
+    }
+}
+
+// In-place brightness/contrast: v' = clamp((v - 128) * k + 128 + b).
+pub fn brightness_contrast(img: image.Image, brightness: int64, contrast: float64) {
+    let n = img.w * img.h * 3;
+    var i: int64 = 0;
+    while i < n {
+        let v = img.rgb.get(i as int32);
+        let centred = (v - 128) as float64;
+        let scaled = centred * contrast + 128.0 + (brightness as float64);
+        img.rgb.set(i as int32, clamp8(scaled as int64));
+        i += 1;
+    }
+}
+
+fn pack3(r: int64, g: int64, b: int64) -> int64 {
+    return clamp8(r) * 65536 + clamp8(g) * 256 + clamp8(b);
+}
+
+// In-place saturation around luma (integer weights 54/183/19 over 256).
+pub fn saturate(img: image.Image, amount: float64) {
+    let n = img.w * img.h * 3;
+    var i: int64 = 0;
+    while i < n {
+        let r = img.rgb.get(i as int32);
+        let g = img.rgb.get((i + 1) as int32);
+        let b = img.rgb.get((i + 2) as int32);
+        let luma = (r * 54 + g * 183 + b * 19) / 256;
+        let nr = (luma as float64) + ((r - luma) as float64) * amount;
+        let ng = (luma as float64) + ((g - luma) as float64) * amount;
+        let nb = (luma as float64) + ((b - luma) as float64) * amount;
+        let p = pack3(nr as int64, ng as int64, nb as int64);
+        img.rgb.set(i as int32, p / 65536);
+        img.rgb.set((i + 1) as int32, (p / 256) % 256);
+        img.rgb.set((i + 2) as int32, p % 256);
+        i += 3;
+    }
+}
+
+// Darkens by distance from the centre: factor = 1 - s * d^2 (d normalized).
+pub fn vignette(img: image.Image, strength: float64) {
+    if strength <= 0.0 {
+        return;
+    }
+    let cx = (img.w as float64) * 0.5;
+    let cy = (img.h as float64) * 0.5;
+    let maxd = cx * cx + cy * cy;
+    var y: int64 = 0;
+    while y < img.h {
+        var x: int64 = 0;
+        while x < img.w {
+            let dx = (x as float64) - cx;
+            let dy = (y as float64) - cy;
+            let d2 = (dx * dx + dy * dy) / maxd;
+            var factor = 1.0 - strength * d2;
+            if factor < 0.0 {
+                factor = 0.0;
+            }
+            let base = (y * img.w + x) * 3;
+            var k: int64 = 0;
+            while k < 3 {
+                let v = img.rgb.get((base + k) as int32);
+                img.rgb.set((base + k) as int32, clamp8((v as float64 * factor) as int64));
+                k += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+// Gamma: v' = 255 * (v/255)^(1/g). g == 1 is identity.
+pub fn gamma(img: image.Image, g: float64) {
+    if g == 1.0 {
+        return;
+    }
+    let n = img.w * img.h * 3;
+    var i: int64 = 0;
+    while i < n {
+        let v = img.rgb.get(i as int32);
+        let x = (v as float64) / 255.0;
+        let y = math.pow(x, 1.0 / g);
+        img.rgb.set(i as int32, clamp8((y * 255.0) as int64));
+        i += 1;
+    }
+}
+
+// Extract bright pixels into scratch, blur, add back.
+pub fn bloom(img: image.Image, scratch: image.Image, threshold: int64, radius: int64, strength: float64) {
+    if strength <= 0.0 || radius <= 0 {
+        return;
+    }
+    image.clear(scratch, 0, 0, 0);
+    var y: int64 = 0;
+    while y < img.h {
+        var x: int64 = 0;
+        while x < img.w {
+            let base = (y * img.w + x) * 3;
+            let r = img.rgb.get(base as int32);
+            let g = img.rgb.get((base + 1) as int32);
+            let b = img.rgb.get((base + 2) as int32);
+            let lum = (r * 54 + g * 183 + b * 19) / 256;
+            if lum > threshold {
+                scratch.rgb.set(base as int32, r);
+                scratch.rgb.set((base + 1) as int32, g);
+                scratch.rgb.set((base + 2) as int32, b);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    box_blur(scratch, radius);
+    let n = img.w * img.h * 3;
+    var i: int64 = 0;
+    while i < n {
+        let add = (scratch.rgb.get(i as int32) as float64) * strength;
+        img.rgb.set(i as int32, clamp8(img.rgb.get(i as int32) + (add as int64)));
+        i += 1;
+    }
+}
+
+// Separable box blur, in place (horizontal into a temp, then vertical).
+pub fn box_blur(img: image.Image, radius: int64) {
+    let tmp = image.image_new(img.w, img.h);
+    var y: int64 = 0;
+    while y < img.h {
+        var x: int64 = 0;
+        while x < img.w {
+            var sr: int64 = 0;
+            var sg: int64 = 0;
+            var sb: int64 = 0;
+            var cnt: int64 = 0;
+            var k: int64 = 0 - radius;
+            while k <= radius {
+                let sx = x + k;
+                if sx >= 0 && sx < img.w {
+                    let base = (y * img.w + sx) * 3;
+                    sr += img.rgb.get(base as int32);
+                    sg += img.rgb.get((base + 1) as int32);
+                    sb += img.rgb.get((base + 2) as int32);
+                    cnt += 1;
+                }
+                k += 1;
+            }
+            let dst = (y * img.w + x) * 3;
+            tmp.rgb.set(dst as int32, sr / cnt);
+            tmp.rgb.set((dst + 1) as int32, sg / cnt);
+            tmp.rgb.set((dst + 2) as int32, sb / cnt);
+            x += 1;
+        }
+        y += 1;
+    }
+    y = 0;
+    while y < img.h {
+        var x: int64 = 0;
+        while x < img.w {
+            var sr: int64 = 0;
+            var sg: int64 = 0;
+            var sb: int64 = 0;
+            var cnt: int64 = 0;
+            var k: int64 = 0 - radius;
+            while k <= radius {
+                let sy = y + k;
+                if sy >= 0 && sy < img.h {
+                    let base = (sy * img.w + x) * 3;
+                    sr += tmp.rgb.get(base as int32);
+                    sg += tmp.rgb.get((base + 1) as int32);
+                    sb += tmp.rgb.get((base + 2) as int32);
+                    cnt += 1;
+                }
+                k += 1;
+            }
+            let dst = (y * img.w + x) * 3;
+            img.rgb.set(dst as int32, sr / cnt);
+            img.rgb.set((dst + 1) as int32, sg / cnt);
+            img.rgb.set((dst + 2) as int32, sb / cnt);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+// Full chain. scratch must match img dimensions; pass a reusable image.
+pub fn post_apply(img: image.Image, scratch: image.Image, s: PostSettings) {
+    bloom(img, scratch, s.bloom_threshold, s.bloom_radius, s.bloom_strength);
+    if s.tonemap {
+        tonemap(img);
+    }
+    vignette(img, s.vignette);
+    saturate(img, s.saturation);
+    gamma(img, s.gamma);
+}
