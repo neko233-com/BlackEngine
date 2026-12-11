@@ -1,4 +1,4 @@
-// BlackEngine - ASTC block codec (2D LDR decode).
+// BlackEngine - ASTC block codec (2D LDR and HDR decode).
 //
 // Contract: docs/interface-lock.md section 4.9, docs/texture-compression.md.
 //
@@ -17,7 +17,10 @@
 // colour endpoints and per-texel interpolation (astc_decode_block). Invalid
 // blocks decode to astcenc's opaque-magenta error colour (astcenc additionally
 // reports ASTCENC_ERR_BAD_BLOCK; this module is lenient and returns pixels).
-// HDR profiles are not implemented.
+//
+// The HDR profile (ASTCENC_PRF_HDR) is decoded by astc_decode_block_hdr16()
+// (raw FP16 lanes) and astc_decode_block_hdr() (float64). The HDR_RGB_LDR_A
+// profile is NOT implemented: it differs in the default alpha treatment.
 //
 // Wang has no bitwise operators: fields are extracted with division/modulo.
 
@@ -1267,6 +1270,557 @@ fn astc_decode_weight_block(b: AstcBlockSym) -> List<int64> {
             x += 1;
         }
         y += 1;
+    }
+    return out;
+}// ---------------------------------------------------------------------------
+// HDR profile decode (2D block layout, HDR endpoint modes)
+// ---------------------------------------------------------------------------
+
+fn bits_of(v: int64, start: int64, count: int64) -> int64 {
+    return (v / pow2(start)) % pow2(count);
+}
+
+fn mask_hit(v: int64, mask: int64) -> bool {
+    var bit: int64 = 0;
+    while bit < 16 {
+        if (mask / pow2(bit)) % 2 == 1 && (v / pow2(bit)) % 2 == 1 {
+            return true;
+        }
+        bit += 1;
+    }
+    return false;
+}
+
+// 32-bit wrapping left shift, keeping the int32 bit pattern.
+fn lsh32(v: int64, s: int64) -> int64 {
+    var x = (v * pow2(s)) % 4294967296;
+    if x < 0 {
+        x += 4294967296;
+    }
+    if x >= 2147483648 {
+        x -= 4294967296;
+    }
+    return x;
+}
+
+// Truncating UNORM16 -> FP16 (astcenc unorm16_to_sf16).
+fn unorm16_to_sf16(p: int64) -> int64 {
+    if p == 65535 {
+        return 15360; // 0x3C00
+    }
+    if p < 4 {
+        return (p * 256) % 65536;
+    }
+    var e: int64 = 0;
+    while pow2(e + 1) <= p {
+        e += 1;
+    }
+    let exponent = e - 1;
+    var mant: int64 = 0;
+    if e <= 10 {
+        mant = (p - pow2(e)) * pow2(10 - e);
+    } else {
+        mant = (p - pow2(e)) / pow2(e - 10);
+    }
+    return exponent * 1024 + mant;
+}
+
+// 16-bit LNS -> FP16 (astcenc lns_to_sf16).
+fn lns_to_sf16(p: int64) -> int64 {
+    let mc = p % 2048;
+    let ec = p / 2048;
+    var mt: int64 = 0;
+    if mc < 512 {
+        mt = mc * 3;
+    } else if mc < 1536 {
+        mt = mc * 4 - 512;
+    } else {
+        mt = mc * 5 - 2048;
+    }
+    var res = ec * 1024 + mt / 8;
+    if res > 31743 {
+        res = 31743; // 0x7BFF
+    }
+    return res;
+}
+
+// Set one bit of a packed field (C's |=, without double-adding an already set bit).
+fn or_bit(v: int64, bitpos: int64, bitval: int64) -> int64 {
+    if bitval == 0 {
+        return v;
+    }
+    let p = pow2(bitpos);
+    if (v / p) % 2 == 1 {
+        return v;
+    }
+    return v + p;
+}
+
+fn hdr_pair(y0: int64, y1: int64) -> List<int64> {
+    return quad8(y0 * 16, y0 * 16, y0 * 16, 30720, y1 * 16, y1 * 16, y1 * 16, 30720);
+}
+
+fn hdr_lum_small(v0: int64, v1: int64) -> List<int64> {
+    var y0: int64 = 0;
+    var y1: int64 = 0;
+    if v0 >= 128 {
+        y0 = (v1 / 32) * 512 + (v0 % 128) * 4;
+        y1 = (v1 % 32) * 4;
+    } else {
+        y0 = (v1 / 16) * 256 + (v0 % 128) * 2;
+        y1 = (v1 % 16) * 2;
+    }
+    y1 += y0;
+    if y1 > 4095 {
+        y1 = 4095;
+    }
+    return hdr_pair(y0, y1);
+}
+
+fn hdr_lum_large(v0: int64, v1: int64) -> List<int64> {
+    var y0: int64 = 0;
+    var y1: int64 = 0;
+    if v1 >= v0 {
+        y0 = v0 * 16;
+        y1 = v1 * 16;
+    } else {
+        y0 = v1 * 16 + 8;
+        y1 = v0 * 16 - 8;
+    }
+    return hdr_pair(y0, y1);
+}
+
+fn hdr_shamt(mode: int64) -> int64 {
+    if mode == 0 { return 1; }
+    if mode == 1 { return 1; }
+    if mode == 2 { return 2; }
+    if mode == 3 { return 3; }
+    if mode == 4 { return 4; }
+    return 5;
+}
+
+fn hdr_rgbo(v0: int64, v1: int64, v2: int64, v3: int64) -> List<int64> {
+    let modeval = (v0 / 64) % 4 + ((v1 / 128) % 2) * 4 + ((v2 / 128) % 2) * 8;
+    var majcomp: int64 = 0;
+    var mode: int64 = 0;
+    if modeval % 16 < 12 {
+        majcomp = modeval / 4;
+        mode = modeval % 4;
+    } else if modeval != 15 {
+        majcomp = modeval % 4;
+        mode = 4;
+    } else {
+        majcomp = 0;
+        mode = 5;
+    }
+    var red = v0 % 64;
+    var green = v1 % 32;
+    var blue = v2 % 32;
+    var scale = v3 % 32;
+    let bit0 = (v1 / 64) % 2;
+    let bit1 = (v1 / 32) % 2;
+    let bit2 = (v2 / 64) % 2;
+    let bit3 = (v2 / 32) % 2;
+    let bit4 = (v3 / 128) % 2;
+    let bit5 = (v3 / 64) % 2;
+    let bit6 = (v3 / 32) % 2;
+    let oh = pow2(mode);
+    if mask_hit(oh, 48) { green = or_bit(green, 6, bit0); }
+    if mask_hit(oh, 58) { green = or_bit(green, 5, bit1); }
+    if mask_hit(oh, 48) { blue = or_bit(blue, 6, bit2); }
+    if mask_hit(oh, 58) { blue = or_bit(blue, 5, bit3); }
+    if mask_hit(oh, 61) { scale = or_bit(scale, 5, bit6); }
+    if mask_hit(oh, 45) { scale = or_bit(scale, 6, bit5); }
+    if mask_hit(oh, 4) { scale = or_bit(scale, 7, bit4); }
+    if mask_hit(oh, 59) { red = or_bit(red, 6, bit4); }
+    if mask_hit(oh, 4) { red = or_bit(red, 6, bit3); }
+    if mask_hit(oh, 16) { red = or_bit(red, 7, bit5); }
+    if mask_hit(oh, 15) { red = or_bit(red, 7, bit2); }
+    if mask_hit(oh, 5) { red = or_bit(red, 8, bit1); }
+    if mask_hit(oh, 10) { red = or_bit(red, 8, bit0); }
+    if mask_hit(oh, 5) { red = or_bit(red, 9, bit0); }
+    if mask_hit(oh, 2) { red = or_bit(red, 9, bit6); }
+    if mask_hit(oh, 1) { red = or_bit(red, 10, bit3); }
+    if mask_hit(oh, 2) { red = or_bit(red, 10, bit5); }
+    let shamt = hdr_shamt(mode);
+    red = red * pow2(shamt);
+    green = green * pow2(shamt);
+    blue = blue * pow2(shamt);
+    scale = scale * pow2(shamt);
+    if mode != 5 {
+        green = red - green;
+        blue = red - blue;
+    }
+    if majcomp == 1 {
+        let tmp = red;
+        red = green;
+        green = tmp;
+    } else if majcomp == 2 {
+        let tmp = red;
+        red = blue;
+        blue = tmp;
+    }
+    var red0 = red - scale;
+    var green0 = green - scale;
+    var blue0 = blue - scale;
+    if red < 0 { red = 0; }
+    if green < 0 { green = 0; }
+    if blue < 0 { blue = 0; }
+    if red0 < 0 { red0 = 0; }
+    if green0 < 0 { green0 = 0; }
+    if blue0 < 0 { blue0 = 0; }
+    return quad8(red0 * 16, green0 * 16, blue0 * 16, 30720, red * 16, green * 16, blue * 16, 30720);
+}
+
+fn hdr_dbits(modeval: int64) -> int64 {
+    if modeval == 0 { return 7; }
+    if modeval == 1 { return 6; }
+    if modeval == 2 { return 7; }
+    if modeval == 3 { return 6; }
+    if modeval == 4 { return 5; }
+    if modeval == 5 { return 6; }
+    if modeval == 6 { return 5; }
+    return 6;
+}
+
+fn hdr_rgb(v0: int64, v1: int64, v2: int64, v3: int64, v4: int64, v5: int64) -> List<int64> {
+    let modeval = (v1 / 128) % 2 + ((v2 / 128) % 2) * 2 + ((v3 / 128) % 2) * 4;
+    let majcomp = (v4 / 128) % 2 + ((v5 / 128) % 2) * 2;
+    if majcomp == 3 {
+        return quad8(v0 * 256, v2 * 256, (v4 % 128) * 512, 30720, v1 * 256, v3 * 256, (v5 % 128) * 512, 30720);
+    }
+    var a = v0 + (v1 / 64) % 2 * 256;
+    var b0 = v2 % 64;
+    var b1 = v3 % 64;
+    var c = v1 % 64;
+    var d0 = v4 % 128;
+    var d1 = v5 % 128;
+    let dbits = hdr_dbits(modeval);
+    let bit0 = (v2 / 64) % 2;
+    let bit1 = (v3 / 64) % 2;
+    let bit2 = (v4 / 64) % 2;
+    let bit3 = (v5 / 64) % 2;
+    let bit4 = (v4 / 32) % 2;
+    let bit5 = (v5 / 32) % 2;
+    let oh = pow2(modeval);
+    if mask_hit(oh, 164) { a = or_bit(a, 9, bit0); }
+    if mask_hit(oh, 8) { a = or_bit(a, 9, bit2); }
+    if mask_hit(oh, 80) { a = or_bit(a, 9, bit4); }
+    if mask_hit(oh, 80) { a = or_bit(a, 10, bit5); }
+    if mask_hit(oh, 160) { a = or_bit(a, 10, bit1); }
+    if mask_hit(oh, 192) { a = or_bit(a, 11, bit2); }
+    if mask_hit(oh, 4) { c = or_bit(c, 6, bit1); }
+    if mask_hit(oh, 232) { c = or_bit(c, 6, bit3); }
+    if mask_hit(oh, 32) { c = or_bit(c, 7, bit2); }
+    if mask_hit(oh, 91) { b0 = or_bit(b0, 6, bit0); b1 = or_bit(b1, 6, bit1); }
+    if mask_hit(oh, 18) { b0 = or_bit(b0, 7, bit2); b1 = or_bit(b1, 7, bit3); }
+    if mask_hit(oh, 175) { d0 = or_bit(d0, 5, bit4); d1 = or_bit(d1, 5, bit5); }
+    if mask_hit(oh, 5) { d0 = or_bit(d0, 6, bit2); d1 = or_bit(d1, 6, bit3); }
+    let sx = 32 - dbits;
+    var d0x = asr64(lsh32(d0, sx), sx);
+    var d1x = asr64(lsh32(d1, sx), sx);
+    let vs = 3 - modeval / 2;
+    a = a * pow2(vs);
+    b0 = b0 * pow2(vs);
+    b1 = b1 * pow2(vs);
+    c = c * pow2(vs);
+    d0 = d0x * pow2(vs);
+    d1 = d1x * pow2(vs);
+    var red1 = a;
+    var green1 = a - b0;
+    var blue1 = a - b1;
+    var red0 = a - c;
+    var green0 = a - b0 - c - d0;
+    var blue0 = a - b1 - c - d1;
+    red0 = clamp4095(red0);
+    green0 = clamp4095(green0);
+    blue0 = clamp4095(blue0);
+    red1 = clamp4095(red1);
+    green1 = clamp4095(green1);
+    blue1 = clamp4095(blue1);
+    if majcomp == 1 {
+        var tmp = red0; red0 = green0; green0 = tmp;
+        tmp = red1; red1 = green1; green1 = tmp;
+    } else if majcomp == 2 {
+        var tmp = red0; red0 = blue0; blue0 = tmp;
+        tmp = red1; red1 = blue1; blue1 = tmp;
+    }
+    return quad8(red0 * 16, green0 * 16, blue0 * 16, 30720, red1 * 16, green1 * 16, blue1 * 16, 30720);
+}
+
+fn clamp4095(v: int64) -> int64 {
+    if v < 0 { return 0; }
+    if v > 4095 { return 4095; }
+    return v;
+}
+
+// astcenc hdr_alpha_unpack(); returns the two 12-bit values expanded to 16.
+fn hdr_alpha(v6in: int64, v7in: int64) -> List<int64> {
+    let modeval = (v6in / 128) % 2 + ((v7in / 128) % 2) * 2;
+    var v6 = v6in % 128;
+    var v7 = v7in % 128;
+    var o0: int64 = 0;
+    var o1: int64 = 0;
+    if modeval == 3 {
+        o0 = v6 * 32;
+        o1 = v7 * 32;
+    } else {
+        let shifted = (v7 * pow2(modeval + 1)) % 2048;
+        v6 += (shifted / 128) % 16 * 128;
+        v7 = v7 % pow2(6 - modeval);
+        let p = pow2(5 - modeval);
+        if (v7 / p) % 2 == 1 {
+            v7 -= p;
+        } else {
+            v7 += p;
+        }
+        v7 -= p;
+        v6 = v6 * pow2(4 - modeval);
+        v7 = lsh32(v7, 4 - modeval);
+        v7 = clamp4095(v6 + v7);
+        o0 = v6;
+        o1 = v7;
+    }
+    var out: List<int64> = list.new();
+    out.push(o0 * 16);
+    out.push(o1 * 16);
+    return out;
+}
+
+// astcenc unpack_color_endpoints() for the HDR profiles: HDR modes keep their
+// 16-bit values, LDR modes are expanded by 257. flags receives rgb_lns and
+// alpha_lns (1/0).
+fn color_unpack_hdr(format: int64, values: List<int64>, base: int64, flags: List<int64>) -> List<int64> {
+    let v0 = values.get(base as int32);
+    let v1 = values.get((base + 1) as int32);
+    let v2 = values.get((base + 2) as int32);
+    let v3 = values.get((base + 3) as int32);
+    let v4 = values.get((base + 4) as int32);
+    let v5 = values.get((base + 5) as int32);
+    let v6 = values.get((base + 6) as int32);
+    let v7 = values.get((base + 7) as int32);
+    var rgb_lns = false;
+    var alpha_lns = false;
+    var alpha_default = false;
+    var e: List<int64> = list.new();
+    if format == 2 {
+        rgb_lns = true;
+        alpha_default = true;
+        e = hdr_lum_large(v0, v1);
+    } else if format == 3 {
+        rgb_lns = true;
+        alpha_default = true;
+        e = hdr_lum_small(v0, v1);
+    } else if format == 7 {
+        rgb_lns = true;
+        alpha_default = true;
+        e = hdr_rgbo(v0, v1, v2, v3);
+    } else if format == 11 {
+        rgb_lns = true;
+        alpha_default = true;
+        e = hdr_rgb(v0, v1, v2, v3, v4, v5);
+    } else if format == 14 {
+        rgb_lns = true;
+        e = hdr_rgb(v0, v1, v2, v3, v4, v5);
+        e.set(3 as int32, v6);
+        e.set(7 as int32, v7);
+    } else if format == 15 {
+        rgb_lns = true;
+        alpha_lns = true;
+        e = hdr_rgb(v0, v1, v2, v3, v4, v5);
+        let al = hdr_alpha(v6, v7);
+        e.set(3 as int32, al.get(0 as int32));
+        e.set(7 as int32, al.get(1 as int32));
+    } else {
+        // LDR endpoint mode (or HDR error colour): same unpack as the LDR path.
+        flags.push(0);
+        flags.push(0);
+        return color_unpack(format, values, base);
+    }
+    if alpha_default {
+        e.set(3 as int32, 30720); // 0x7800
+        e.set(7 as int32, 30720);
+        alpha_lns = true;
+    }
+    if format == 14 {
+        e.set(3 as int32, e.get(3 as int32) * 257);
+        e.set(7 as int32, e.get(7 as int32) * 257);
+    }
+    if rgb_lns {
+        flags.push(1);
+    } else {
+        flags.push(0);
+    }
+    if alpha_lns {
+        flags.push(1);
+    } else {
+        flags.push(0);
+    }
+    return e;
+}
+
+fn astc_decode_weight_block_hdr16(b: AstcBlockSym) -> List<int64> {
+    let tex1 = astc_infill_weights(b.grid1, b.weight_x, b.weight_y, 4, 4);
+    var tex2: List<int64> = list.new();
+    if b.dual_plane {
+        tex2 = astc_infill_weights(b.grid2, b.weight_x, b.weight_y, 4, 4);
+    }
+    let seeds = partition_seeds(b.partition_index, b.partition_count);
+    var ep: List<int64> = list.new();
+    var rgb_lns: List<int64> = list.new();
+    var alpha_lns: List<int64> = list.new();
+    var p: int64 = 0;
+    while p < b.partition_count {
+        var flags: List<int64> = list.new();
+        let e = color_unpack_hdr(b.color_formats.get(p as int32), b.color_values, p * 8, flags);
+        var j: int64 = 0;
+        while j < 8 {
+            ep.push(e.get(j as int32));
+            j += 1;
+        }
+        rgb_lns.push(flags.get(0 as int32));
+        alpha_lns.push(flags.get(1 as int32));
+        p += 1;
+    }
+    var out: List<int64> = list.new();
+    var y: int64 = 0;
+    while y < 4 {
+        var x: int64 = 0;
+        while x < 4 {
+            let t = y * 4 + x;
+            let part = partition_of_texel(seeds, x, y, b.partition_count);
+            let w1 = tex1.get(t as int32);
+            var w2: int64 = 0;
+            if b.dual_plane {
+                w2 = tex2.get(t as int32);
+            }
+            var c: int64 = 0;
+            while c < 4 {
+                var w = w1;
+                if b.dual_plane && b.plane2_component == c {
+                    w = w2;
+                }
+                let e0 = ep.get((part * 8 + c) as int32);
+                let e1 = ep.get((part * 8 + 4 + c) as int32);
+                let v = e0 + asr64((e1 - e0) * w + 32, 6);
+                var sf: int64 = 0;
+                if c == 3 {
+                    if alpha_lns.get(part as int32) == 1 {
+                        sf = lns_to_sf16(v);
+                    } else {
+                        sf = unorm16_to_sf16(v);
+                    }
+                } else {
+                    if rgb_lns.get(part as int32) == 1 {
+                        sf = lns_to_sf16(v);
+                    } else {
+                        sf = unorm16_to_sf16(v);
+                    }
+                }
+                out.push(sf);
+                c += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    return out;
+}
+
+// 64 FP16 bit patterns (16 texels, RGBA per texel) for one HDR-profile block.
+pub fn astc_decode_block_hdr16(bytes: List<int64>) -> List<int64> {
+    let h = header16(bytes);
+    if (h % 512 == 508) {
+        var words: List<int64> = list.new();
+        if (h / 512) % 2 == 1 {
+            // F16 constant colour: the stored half floats pass through.
+            var c: int64 = 0;
+            while c < 4 {
+                words.push(comp16(bytes, c));
+                c += 1;
+            }
+        } else if (h / 1024) % 4 == 3 {
+            var c: int64 = 0;
+            while c < 4 {
+                words.push(unorm16_to_sf16(comp16(bytes, c)));
+                c += 1;
+            }
+        } else {
+            var c: int64 = 0;
+            while c < 4 {
+                words.push(65535); // astcenc error colour
+                c += 1;
+            }
+        }
+        var out: List<int64> = list.new();
+        var t: int64 = 0;
+        while t < 16 {
+            var c: int64 = 0;
+            while c < 4 {
+                out.push(words.get(c as int32));
+                c += 1;
+            }
+            t += 1;
+        }
+        return out;
+    }
+    let b = astc_symbolic(bytes);
+    if !b.valid {
+        var out: List<int64> = list.new();
+        var t: int64 = 0;
+        while t < 64 {
+            out.push(65535);
+            t += 1;
+        }
+        return out;
+    }
+    return astc_decode_weight_block_hdr16(b);
+}
+
+fn fpow2(n: int64) -> float64 {
+    var v: float64 = 1.0;
+    var i: int64 = 0;
+    if n >= 0 {
+        while i < n {
+            v = v * 2.0;
+            i += 1;
+        }
+    } else {
+        while i < -n {
+            v = v / 2.0;
+            i += 1;
+        }
+    }
+    return v;
+}
+
+// IEEE half -> float64. Inf/NaN halves map to 0.0 (use hdr16 for raw bits).
+fn fp16_to_float(h: int64) -> float64 {
+    let sign = h / 32768;
+    let exp = (h / 1024) % 32;
+    let mant = h % 1024;
+    var v: float64 = 0.0;
+    if exp == 0 {
+        v = (mant as float64) / 16777216.0;
+    } else if exp < 31 {
+        v = (1.0 + (mant as float64) / 1024.0) * fpow2(exp - 15);
+    }
+    if sign == 1 {
+        v = -v;
+    }
+    return v;
+}
+
+// 64 float64 values (16 texels, RGBA per texel) for one HDR-profile block.
+// Values are exactly the half floats of astc_decode_block_hdr16; non-finite
+// halves map to 0.0 (use astc_decode_block_hdr16 for the raw bit patterns).
+pub fn astc_decode_block_hdr(bytes: List<int64>) -> List<float64> {
+    let words = astc_decode_block_hdr16(bytes);
+    var out: List<float64> = list.new();
+    var i: int64 = 0;
+    while i < words.len() {
+        out.push(fp16_to_float(words.get(i as int32)));
+        i += 1;
     }
     return out;
 }

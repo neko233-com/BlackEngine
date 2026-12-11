@@ -451,6 +451,8 @@ pub fn astc_size(w: int64, h: int64) -> int64
 pub fn astc_is_void_extent(bytes: List<int64>) -> bool
 pub fn astc_decode_block(bytes: List<int64>) -> List<int64>          // packed RGB
 pub fn astc_decode_block_rgba(bytes: List<int64>) -> List<int64>     // packed r<<24|g<<16|b<<8|a
+pub fn astc_decode_block_hdr16(bytes: List<int64>) -> List<int64>    // 64 FP16 bit patterns (16 texels x RGBA)
+pub fn astc_decode_block_hdr(bytes: List<int64>) -> List<float64>    // 64 float64; non-finite halves map to 0.0
 pub fn astc_void_extent_encode(r: int64, g: int64, b: int64, a: int64) -> List<int64>
 pub fn astc_encode_image(img: Image) -> List<int64>
 pub fn astc_decode_image(bytes: List<int64>, w: int64, h: int64) -> Image

@@ -95,7 +95,7 @@ pixel 15 -> (128,128,100) Wang -> (128,128,100)
 | 完整彩色解码（LDR 2D，含 partition / dual-plane） | done：13 张语料 × 64 块 = 832 块与 astcenc 解码逐像素一致（0 mismatch）；`texture_astc` 15/15，解释器 + native |
 | alpha 输出（RGBA） | done：`astc_decode_block_rgba`；alpha32 语料 0 mismatch |
 | 错误块 | done：与 astcenc 实测错误色一致（不透明品红）；astcenc 另报 API 错误，Wang 宽松 |
-| HDR profile | planned：需 HDR 端点、LNS、浮点输出；Image 只有 RGB8 |
+| HDR profile（端点模式 2/3/7/11/14/15、LNS、FP16） | done：261 块 / 16704 words 与 astcenc 0 mismatch；`astc_decode_block_hdr16` / `_hdr`。`PRF_HDR_RGB_LDR_A` 与 HDR profile 内 LDR 端点模式仍 planned |
 | Texture / TextureStore 接线 | planned：只支持常量块，接线会误导 |
 
 
