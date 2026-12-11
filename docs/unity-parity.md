@@ -42,7 +42,7 @@
 | Texture compression (BC / ASTC / ETC) | `partial` | BC1 编解码 + 纹理 asset 路径缓存/引用计数/运行期换图 + 软件光栅 UV 采样已落地（17 测试，解释器 + native，PNG 实拍）；BC7 mode 6 编解码经外部参考解码器 + GPU 硬件解码器双校验；BC7 其余模式/ASTC 与 GPU 采样器 `planned`；ETC2 解码与 detex 参考 256 块对齐、编码器已落地并经 detex 交叉解码；ASTC 目前只到 void-extent 常量块（与 astcenc 双向验证） |
 | UI framework（Canvas/锚点/图集/合批/事件/虚拟列表） | `done` | 基础控件 200 个 640×360 整屏批次 = 1；虚拟列表 native AOT 实测：10 万/100 万驻留同为 20 行，640×360 P50 1.60 / P99 2.39 ms，`scroll_to_index` 三对齐落点 0 px，整屏批次仍 = 1；宿主 RSS 未测（引擎记账留存口径） |
 | Text / Text3D（点阵 + 排版） | `partial` | 内置 5×7 ASCII 32–126 点阵；`\n` 换行 / 最大宽度折行 / 左中右对齐 / 行距字距；Text3D billboard（面向相机）与固定朝向两模式，距离尺寸校正；同材质文本与其余 UI 合批，100 文本图元提交 1 次 draw call；SDF 矢量字形与真 GPU 实例化 `planned` |
-| 3D 模型导入（OBJ） | `partial` | `scene/obj_load_text`：v/vn/vt、四种 f 索引写法、负索引、扇形三角化、顶点去重；6 测试（解释器 + native）。glTF/FBX/骨骼 `planned` |
+| 3D 模型导入（OBJ） | `partial` | `scene/obj_load_text`：v/vn/vt、四种 f 索引写法、负索引、扇形三角化、顶点去重；6 测试（解释器 + native）。glTF 基础网格已落地；FBX/骨骼 `planned` |
 | 骨骼动画 / 蒙皮 | `planned` | — |
 | 粒子系统 | `partial` | CPU 模拟（重力/阻力/吸引子/平面碰撞/寿命与大小颜色曲线）+ SoA 零分配池 + 软件单批 billboard 提交；10 万粒子 640×360 native AOT P50 103.0 / P99 115.0 ms，池分配 0，draw call 1，160 B/粒子 ≈15.26 MB；GPU compute 模拟与 GPU 实例化渲染 `planned`，详见 `docs/particles.md` |
 | Shader（Wang Shader `*.wshader` → SPIR-V / WGSL / MSL） | `partial` | 口径定案：**不兼容 HLSL，重设计自有语言 Wang Shader**（替代品不是方言）；自研 `wsc`（纯 Wang，独立仓库 `wang-shader-compiler`），SPIR-V / WGSL / MSL 三发射器，**D3D12 已移出路线（`not-planned`，无 DXIL/DXC）**。W1 前端（词法/语法/AST/语义/注解/std140/format）在跑；W2 IR+反射 JSON / W3 SPIR-V / W4 WGSL+MSL / W5 真 GPU 联调全部 `planned`；内建 shader 预览图 `planned`。详见 `docs/shader.md` |

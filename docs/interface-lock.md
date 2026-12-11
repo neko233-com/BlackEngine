@@ -526,6 +526,13 @@ pub fn post_apply(img: Image, scratch: Image, s: PostSettings)   // bloom -> ton
 ```wang
 pub fn obj_load_text(text: string) -> scene.Mesh
 pub fn obj_load(path: string) -> scene.Mesh
+
+// scene/gltf_loader.wang
+pub fn hex_to_bytes(hex: string) -> List<int64>
+pub fn f32_at(bytes: List<int64>, off: int64) -> float64
+pub fn u16_at(bytes: List<int64>, off: int64) -> int64
+pub fn u32_at(bytes: List<int64>, off: int64) -> int64
+pub fn gltf_load(json_text: string, bin_hex: string) -> scene.Mesh   // first mesh, first primitive
 ```
 
 `v/vn/vt`, `f` with `v`, `v/vt`, `v//vn`, `v/vt/vn`, negative indices, polygon fan triangulation, merged objects, `(v,vt,vn)` vertex dedup.

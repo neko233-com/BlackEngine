@@ -1,0 +1,213 @@
+// BlackEngine - glTF 2.0 mesh importer (JSON + BIN chunk), pure Wang.
+//
+// Contract: docs/interface-lock.md section 4.12, docs/model-import.md.
+//
+// Scope: first mesh, first primitive. The BIN chunk is passed as a hex string
+// because Wang strings carry text (fs.read_bytes yields hex). Accessors
+// support FLOAT / UNSIGNED_SHORT / UNSIGNED_INT / UNSIGNED_BYTE and
+// SCALAR / VEC2 / VEC3 / VEC4, with tight or strided bufferViews.
+//
+// f32 decoding is arithmetic (Wang has no float32 bitcast): sign, exponent and
+// mantissa are extracted and reassembled with math.pow(2, e). Denormals and
+// NaN/Inf collapse to 0, which mesh data never uses.
+
+import "../core/scene.wang" as scene;
+
+@version("1")
+
+fn i_text(v: int64) -> string {
+    var x = v;
+    var neg = false;
+    if x < 0 { neg = true; x = -x; }
+    if x == 0 { return "0"; }
+    let digits = "0123456789";
+    var parts: List<int64> = list.new();
+    while x > 0 { parts.push(x % 10); x = x / 10; }
+    var out = "";
+    if neg { out = "-"; }
+    var k = parts.len() - 1;
+    while k >= 0 { out = out + digits.substr(parts.get(k as int32) as int32, 1); k -= 1; }
+    return out;
+}
+
+fn hex_nibble(c: string) -> int64 {
+    let i = "0123456789abcdef".index_of(c);
+    if i < 0 { return 0; }
+    return i;
+}
+
+pub fn hex_to_bytes(hex: string) -> List<int64> {
+    var out: List<int64> = list.new();
+    var k: int64 = 0;
+    while k + 1 < hex.len() {
+        out.push(hex_nibble(hex.substr(k as int32, 1)) * 16 + hex_nibble(hex.substr((k + 1) as int32, 1)));
+        k += 2;
+    }
+    return out;
+}
+
+fn byte_at(bytes: List<int64>, i: int64) -> int64 {
+    if i < 0 || i >= bytes.len() {
+        return 0;
+    }
+    return bytes.get(i as int32);
+}
+
+// little-endian IEEE-754 binary32 -> float64
+pub fn f32_at(bytes: List<int64>, off: int64) -> float64 {
+    let b0 = byte_at(bytes, off);
+    let b1 = byte_at(bytes, off + 1);
+    let b2 = byte_at(bytes, off + 2);
+    let b3 = byte_at(bytes, off + 3);
+    let exp = (b3 % 128) * 2 + b2 / 128;
+    let mant = (b2 % 128) * 65536 + b1 * 256 + b0;
+    if exp == 0 {
+        return 0.0;
+    }
+    if exp == 255 {
+        return 0.0;
+    }
+    var v = (1.0 + (mant as float64) / 8388608.0) * math.pow(2.0, ((exp - 127) as float64));
+    if b3 / 128 == 1 {
+        v = -v;
+    }
+    return v;
+}
+
+pub fn u16_at(bytes: List<int64>, off: int64) -> int64 {
+    return byte_at(bytes, off) + byte_at(bytes, off + 1) * 256;
+}
+
+pub fn u32_at(bytes: List<int64>, off: int64) -> int64 {
+    return byte_at(bytes, off) + byte_at(bytes, off + 1) * 256 + byte_at(bytes, off + 2) * 65536 + byte_at(bytes, off + 3) * 16777216;
+}
+
+// ---------------------------------------------------------------------------
+// glTF accessors
+// ---------------------------------------------------------------------------
+
+fn i64_or(a: json, key: string, dflt: int64) -> int64 {
+    if json.has(a, key) {
+        return json.as_i64(json.get(a, key));
+    }
+    return dflt;
+}
+
+fn accessor(root: json, i: int64) -> json {
+    return json.get(root, "accessors[" + i_text(i) + "]");
+}
+
+fn buffer_view(root: json, i: int64) -> json {
+    return json.get(root, "bufferViews[" + i_text(i) + "]");
+}
+
+fn comp_size(component: int64) -> int64 {
+    if component == 5126 { return 4; } // FLOAT
+    if component == 5125 { return 4; } // UNSIGNED_INT
+    if component == 5123 { return 2; } // UNSIGNED_SHORT
+    return 1;                          // UNSIGNED_BYTE
+}
+
+fn type_size(ty: string) -> int64 {
+    if ty == "VEC2" { return 2; }
+    if ty == "VEC3" { return 3; }
+    if ty == "VEC4" { return 4; }
+    return 1;
+}
+
+fn base_offset(root: json, a: json) -> int64 {
+    let bv_i = i64_or(a, "bufferView", -1);
+    if bv_i < 0 {
+        return -1;
+    }
+    let bv = buffer_view(root, bv_i);
+    return i64_or(bv, "byteOffset", 0) + i64_or(a, "byteOffset", 0);
+}
+
+fn elem_stride(root: json, a: json) -> int64 {
+    let comp = i64_or(a, "componentType", 5126);
+    let ty = json.as_string(json.get(a, "type"));
+    let packed = comp_size(comp) * type_size(ty);
+    let bv_i = i64_or(a, "bufferView", -1);
+    if bv_i < 0 {
+        return packed;
+    }
+    let bv = buffer_view(root, bv_i);
+    if json.has(bv, "byteStride") {
+        return json.as_i64(json.get(bv, "byteStride"));
+    }
+    return packed;
+}
+
+// Reads a VECn of floats into out (n = 2 or 3).
+fn read_floats(root: json, bin: List<int64>, acc_i: int64, n: int64, out: List<float64>) {
+    let a = accessor(root, acc_i);
+    let base = base_offset(root, a);
+    if base < 0 {
+        return;
+    }
+    let stride = elem_stride(root, a);
+    let count = i64_or(a, "count", 0);
+    var i: int64 = 0;
+    while i < count {
+        var off = base + i * stride;
+        var k: int64 = 0;
+        while k < n {
+            out.push(f32_at(bin, off));
+            off += 4;
+            k += 1;
+        }
+        i += 1;
+    }
+}
+
+fn read_indices(root: json, bin: List<int64>, acc_i: int64, out: List<int64>) {
+    let a = accessor(root, acc_i);
+    let base = base_offset(root, a);
+    if base < 0 {
+        return;
+    }
+    let comp = i64_or(a, "componentType", 5123);
+    let stride = elem_stride(root, a);
+    let count = i64_or(a, "count", 0);
+    var i: int64 = 0;
+    while i < count {
+        let off = base + i * stride;
+        if comp == 5125 {
+            out.push(u32_at(bin, off));
+        } else if comp == 5123 {
+            out.push(u16_at(bin, off));
+        } else {
+            out.push(byte_at(bin, off));
+        }
+        i += 1;
+    }
+}
+
+// First mesh, first primitive. bin_hex is the BIN chunk as hex ("" allowed).
+pub fn gltf_load(json_text: string, bin_hex: string) -> scene.Mesh {
+    let root = json.parse(json_text);
+    let bin = hex_to_bytes(bin_hex);
+    let m = new scene.Mesh { positions: list.new(), normals: list.new(), uvs: list.new(), indices: list.new() };
+    let prim = json.get(root, "meshes[0].primitives[0]");
+    let attrs = json.get(prim, "attributes");
+    if json.has(attrs, "POSITION") {
+        read_floats(root, bin, json.as_i64(json.get(attrs, "POSITION")), 3, m.positions);
+    }
+    if json.has(attrs, "NORMAL") {
+        read_floats(root, bin, json.as_i64(json.get(attrs, "NORMAL")), 3, m.normals);
+    }
+    if json.has(attrs, "TEXCOORD_0") {
+        read_floats(root, bin, json.as_i64(json.get(attrs, "TEXCOORD_0")), 2, m.uvs);
+    }
+    if json.has(prim, "indices") {
+        read_indices(root, bin, json.as_i64(json.get(prim, "indices")), m.indices);
+    } else {
+        var v: int64 = 0;
+        while v < m.positions.len() / 3 {
+            m.indices.push(v);
+            v += 1;
+        }
+    }
+    return m;
+}
