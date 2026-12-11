@@ -89,7 +89,10 @@ pixel 15 -> (128,128,100) Wang -> (128,128,100)
 | block header 解析（权重网格维度 / dual-plane / 有效性） | done：与 `astcenc_get_block_info` 在 32×32 压缩渐变上 64/64 一致 |
 | 权重反量化表（12 档 / 142 项） | done：与 astcenc `quant_to_unquant` 全量一致（`tests/texture_astc_weights.test.wang`，解释器 + native） |
 | 权重 ISE + 单 partition 权重解码 | done：ISE 51/51 与 astcenc 一致；128/128 个 4×4 权重网格块与 oracle 一致；bitcount 192/192。`tests/texture_astc.test.wang` 11/11（解释器 + native） |
-| plane2 / decimation infill / 完整彩色解码 | planned：plane2 未验证；infill 未验证；非 void-extent 仍返回黑色 |
+| plane2 权重 | done：8/8 dual 块与 `weight_values_plane2` 一致 |
+| decimation infill | done：265/265 texel 与 oracle 一致（4x3 / 3x4 / 3x3 / 4x4，含 dual） |
+| Texture / TextureStore 接线 | done：`texture_from_astc`、`tex_load_as(..., "astc")`、采样按 16 字节块 |
+| 完整彩色解码（端点/插值） | planned：权重块采样仍为黑色（代码已注明） |
 | Texture / TextureStore 接线 | planned：只支持常量块，接线会误导 |
 
 

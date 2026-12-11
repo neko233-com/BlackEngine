@@ -453,6 +453,10 @@ pub fn astc_decode_block(bytes: List<int64>) -> List<int64>
 pub fn astc_void_extent_encode(r: int64, g: int64, b: int64, a: int64) -> List<int64>
 pub fn astc_encode_image(img: Image) -> List<int64>
 pub fn astc_decode_image(bytes: List<int64>, w: int64, h: int64) -> Image
+pub fn astc_infill_weights(wx: int64, wy: int64, plane: List<int64>) -> List<int64>   // weight grid -> 4x4 texel weights
+
+// core/texture.wang
+pub fn texture_from_astc(w: int64, h: int64, data: List<int64>) -> Texture        // 16-byte blocks
 
 // ASTC header parsing (foundation for weight-grid modes)
 pub class AstcHeader { valid: bool; is_constant: bool; weight_x: int64; weight_y: int64; dual_plane: bool; }
