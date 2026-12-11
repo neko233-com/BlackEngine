@@ -1,0 +1,332 @@
+// BlackEngine - lightweight game-logic test harness (pure Wang).
+//
+// Game code registers named cases, implements a CaseDispatcher with an
+// explicit if-chain (Wang has no function pointers), and runs the suite.
+// Assertions never throw: they append a message to the case context and the
+// suite aggregates pass / fail / skip afterwards.
+//
+// Determinism: no clock or random source is read for decisions. The only
+// clock use is stopwatch, for per-case and suite durations.
+//
+// Contract and usage: docs/game-test.md.
+
+import stopwatch;
+import "../core/bmath.wang" as bmath;
+
+@version("1")
+
+// ---------------------------------------------------------------------------
+// case context - one instance per running case
+// ---------------------------------------------------------------------------
+
+// The interface is the contract handed to a dispatcher. Interface method
+// signatures may only name primitive / interface types (not classes), which is
+// why the mutable state lives behind this interface instead of being passed
+// as a class.
+pub interface CaseCtx {
+    fn fail(msg: string) -> void;
+    fn skip(reason: string) -> void;
+    fn failed() -> bool;
+}
+
+pub class CaseState implements CaseCtx {
+    name: string;
+    failures: List<string>;
+    skipped: bool;
+    skip_reason: string;
+
+    pub fn fail(msg: string) -> void {
+        self.failures.push(msg);
+    }
+
+    // A skipped case still runs its assertions; a failure wins over the skip
+    // in the final status, so a skip cannot hide a real regression.
+    pub fn skip(reason: string) -> void {
+        self.skipped = true;
+        self.skip_reason = reason;
+    }
+
+    pub fn failed() -> bool {
+        return self.failures.len() > 0;
+    }
+}
+
+pub fn ctx_new(name: string) -> CaseState {
+    return new CaseState {
+        name: name,
+        failures: list.new(),
+        skipped: false,
+        skip_reason: "",
+    };
+}
+
+pub fn ctx_fail(ctx: CaseCtx, msg: string) -> void {
+    ctx.fail(msg);
+}
+
+pub fn ctx_skip(ctx: CaseCtx, reason: string) -> void {
+    ctx.skip(reason);
+}
+
+pub fn ctx_failed(ctx: CaseCtx) -> bool {
+    return ctx.failed();
+}
+
+// ---------------------------------------------------------------------------
+// assertions - all return bool so a case can early-return on failure
+// ---------------------------------------------------------------------------
+
+pub fn assert_true(ctx: CaseCtx, cond: bool, msg: string) -> bool {
+    if !cond {
+        ctx.fail("assert_true failed: " + msg);
+        return false;
+    }
+    return true;
+}
+
+pub fn assert_eq_i64(ctx: CaseCtx, actual: int64, expected: int64, msg: string) -> bool {
+    if actual != expected {
+        let detail = "assert_eq_i64 failed: {msg} expected={expected} actual={actual}";
+        ctx.fail(detail);
+        return false;
+    }
+    return true;
+}
+
+pub fn assert_eq_f64(ctx: CaseCtx, actual: float64, expected: float64, epsilon: float64, msg: string) -> bool {
+    let diff = math.abs(actual - expected);
+    if diff > epsilon {
+        let detail = "assert_eq_f64 failed: {msg} expected={expected} actual={actual} diff={diff} epsilon={epsilon}";
+        ctx.fail(detail);
+        return false;
+    }
+    return true;
+}
+
+pub fn assert_close_vec3(
+    ctx: CaseCtx,
+    actual: bmath.Vec3,
+    expected: bmath.Vec3,
+    epsilon: float64,
+    msg: string,
+) -> bool {
+    let dx = math.abs(actual.x - expected.x);
+    let dy = math.abs(actual.y - expected.y);
+    let dz = math.abs(actual.z - expected.z);
+    if dx > epsilon || dy > epsilon || dz > epsilon {
+        let detail = "assert_close_vec3 failed: {msg} expected=({expected.x},{expected.y},{expected.z}) actual=({actual.x},{actual.y},{actual.z}) epsilon={epsilon}";
+        ctx.fail(detail);
+        return false;
+    }
+    return true;
+}
+
+// Deterministic frame-hash regression helper. The caller owns rendering and
+// hashing; this only compares and reports the actual value on mismatch.
+pub fn assert_frame_hash(
+    ctx: CaseCtx,
+    scene: string,
+    frame: int64,
+    expected: int64,
+    actual: int64,
+) -> bool {
+    if actual != expected {
+        let detail = "frame-hash mismatch: scene={scene} frame={frame} expected={expected} actual={actual}";
+        ctx.fail(detail);
+        return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// suite registration
+// ---------------------------------------------------------------------------
+
+pub class TestCase {
+    name: string;
+}
+
+pub class CaseResult {
+    name: string;
+    passed: bool;
+    skipped: bool;
+    messages: List<string>;
+    duration_ms: int64;
+}
+
+pub class SuiteResult {
+    total: int64;
+    passed: int64;
+    failed: int64;
+    skipped: int64;
+    duration_ms: int64;
+    cases: List<CaseResult>;
+}
+
+pub class TestSuite {
+    cases: List<TestCase>;
+    results: List<CaseResult>;
+}
+
+pub fn suite_new() -> TestSuite {
+    return new TestSuite { cases: list.new(), results: list.new() };
+}
+
+pub fn suite_find(s: TestSuite, name: string) -> int64 {
+    var i: int64 = 0;
+    while i < s.cases.len() {
+        if s.cases.get(i as int32).name == name {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+// false on duplicate name (first registration wins).
+pub fn suite_add(s: TestSuite, name: string) -> bool {
+    if suite_find(s, name) >= 0 {
+        return false;
+    }
+    s.cases.push(new TestCase { name: name });
+    return true;
+}
+
+pub fn suite_count(s: TestSuite) -> int64 {
+    return s.cases.len() as int64;
+}
+
+// ---------------------------------------------------------------------------
+// dispatch - the game supplies the bodies
+// ---------------------------------------------------------------------------
+
+// One method, explicit name dispatch. Implementations are expected to be an
+// if-chain over name (see docs/game-test.md for the shape).
+pub interface CaseDispatcher {
+    fn dispatch(name: string, ctx: CaseCtx) -> void;
+}
+
+pub class NullDispatcher implements CaseDispatcher {
+    fn dispatch(name: string, ctx: CaseCtx) -> void {
+        ctx_skip(ctx, "no dispatcher for case: " + name);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// running and aggregation
+// ---------------------------------------------------------------------------
+
+pub fn suite_run_case(d: CaseDispatcher, name: string) -> CaseResult {
+    let ctx = ctx_new(name);
+    let watch = stopwatch.start_new();
+    d.dispatch(name, ctx);
+    let ms = watch.elapsed_ms();
+    if ctx.failures.len() > 0 {
+        return new CaseResult {
+            name: name,
+            passed: false,
+            skipped: false,
+            messages: ctx.failures,
+            duration_ms: ms,
+        };
+    }
+    if ctx.skipped {
+        var msgs: List<string> = list.new();
+        msgs.push("skipped: " + ctx.skip_reason);
+        return new CaseResult {
+            name: name,
+            passed: false,
+            skipped: true,
+            messages: msgs,
+            duration_ms: ms,
+        };
+    }
+    return new CaseResult {
+        name: name,
+        passed: true,
+        skipped: false,
+        messages: list.new(),
+        duration_ms: ms,
+    };
+}
+
+pub fn suite_run(s: TestSuite, d: CaseDispatcher) -> SuiteResult {
+    let watch = stopwatch.start_new();
+    let fresh: List<CaseResult> = list.new();
+    s.results = fresh;
+
+    var passed: int64 = 0;
+    var failed: int64 = 0;
+    var skipped: int64 = 0;
+    var i: int64 = 0;
+    while i < s.cases.len() {
+        let name = s.cases.get(i as int32).name;
+        let r = suite_run_case(d, name);
+        s.results.push(r);
+        if r.skipped {
+            skipped += 1;
+        } else if r.passed {
+            passed += 1;
+        } else {
+            failed += 1;
+        }
+        i += 1;
+    }
+
+    return new SuiteResult {
+        total: s.cases.len() as int64,
+        passed: passed,
+        failed: failed,
+        skipped: skipped,
+        duration_ms: watch.elapsed_ms(),
+        cases: s.results,
+    };
+}
+
+pub fn result_find(r: SuiteResult, name: string) -> int64 {
+    var i: int64 = 0;
+    while i < r.cases.len() {
+        if r.cases.get(i as int32).name == name {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn result_status(r: CaseResult) -> string {
+    if r.skipped {
+        return "skip";
+    }
+    if r.passed {
+        return "pass";
+    }
+    return "fail";
+}
+
+pub fn suite_all_passed(r: SuiteResult) -> bool {
+    return r.failed == 0;
+}
+
+pub fn suite_summary(r: SuiteResult) -> string {
+    return "total={r.total} passed={r.passed} failed={r.failed} skipped={r.skipped} ms={r.duration_ms}";
+}
+
+// Multi-line report for failing cases only; empty when everything passed.
+pub fn suite_failure_report(r: SuiteResult) -> string {
+    var out = "";
+    var i: int64 = 0;
+    while i < r.cases.len() {
+        let c = r.cases.get(i as int32);
+        if !c.passed && !c.skipped {
+            out = out + c.name + ":\n";
+            var k: int64 = 0;
+            while k < c.messages.len() {
+                out = out + "  " + c.messages.get(k as int32) + "\n";
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
