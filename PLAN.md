@@ -61,3 +61,8 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - BlackEngine native AOT：`wang test . -j 8 --native` → **371 passed, 0 failed, 0 unsupported→57 unsupported, 104 file(s)**；0 failed。unsupported 为 AOT 尚未实现的 PascalCase builtin/类型（如 `Math.Sqrt`、`ptr`、`byte[]`），均显式报错非静默降级。
 - wang 编译器：解释器 `313 passed/1 skipped`，native `239 passed/0 failed/14 unsupported`。
 - native 编译提速：`--fast-compile` 的 `opt_level=none` + verifier off 实测 codegen 176→143 ms，总构建 ~16% 提速，输出逐字节一致。
+
+## Android 打包路线修正（2026-12-12）
+
+- 当前 `tools/pack-apk.wang.ps1` 产出的是 WebView 承载 wasm bundle 的可安装 APK（BE 自有包名/标签、启动自动运行），已真机验证；但这**不是**用户期望的“Unity 式原生游戏 APK”。
+- 目标路线：wang AOT 交叉编译 `aarch64-linux-android` 原生产物 + Android NDK 链接，BE 生成原生 Activity 壳直接加载 native library，不走 wasm/WebView。当前缺 NDK 交叉工具链 → `[blocked]`，待安装 Android NDK 后实做。
