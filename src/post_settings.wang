@@ -1,0 +1,340 @@
+// Project Settings / Windows Post Processing. Only Save writes this asset.
+// The revision covers the original bytes; undo compares canonical values.
+import gui;
+import "host.wang" as host;
+import "source.wang" as src;
+@version("1")
+
+let PATH:string="assets/post.json";
+let KEYS:string="brightness contrast saturation vignette_strength vignette_radius bloom_threshold bloom_strength tonemap enabled";
+pub fn field(i:int32)->string{return KEYS.Split(" ").Get(i);}
+pub fn minimum(i:int32)->int64{
+    if(i==0){return -128;}
+    return 0;
+}
+pub fn maximum(i:int32)->int64{
+    if(i==0){return 128;}
+    if(i==1){return 512;}
+    if(i==5){return 255;}
+    return 256;
+}
+pub fn acceptable(i:int32,value:string)->bool{
+    if(i==7 || i==8){return value=="true" || value=="false";}
+    if(i<0 || i>6 || value.Len()>4 || value.Contains(".") || !src.decimal(value)){return false;}
+    let n=ParseI64(value);
+    return n>=minimum(i) && n<=maximum(i);
+}
+pub fn defaults()->List<string>{
+    let a:List<string> = List.New();
+    a.Push("0");a.Push("256");a.Push("256");a.Push("0");
+    a.Push("256");a.Push("190");a.Push("0");a.Push("false");a.Push("false");
+    return a;
+}
+pub fn decode(text:string)->List<string>{
+    let bad:List<string> = List.New();
+    if(text.Len()>4096 || !src.valid(text)){return bad;}
+    let f=src.fields(text);
+    if(f.names.Len()!=10 || src.field(f,"format")!="\"be.post/1\""){return bad;}
+    let a:List<string> = List.New();
+    var i:int32=0;
+    while(i<9){
+        let value=src.field(f,field(i));
+        if(!acceptable(i,value)){return bad;}
+        a.Push(value);
+        i+=1;
+    }
+    return a;
+}
+pub fn encode(a:List<string>)->string{
+    if(a.Len()!=9 || !acceptable(8,a.Get(8))){return "";}
+    var s="\{\n  \"format\": \"be.post/1\",\n  \"enabled\": "+a.Get(8);
+    var i:int32=0;
+    while(i<8){
+        if(!acceptable(i,a.Get(i))){return "";}
+        s+=",\n  \""+field(i)+"\": "+a.Get(i);
+        i+=1;
+    }
+    return s+"\n\}\n";
+}
+
+pub class View {
+    root:string; valid:bool; revision:string; baseline:string;
+    values:List<string>; history:List<string>; index:int32;
+    edit:int32; draft:string; selected:bool; caret:int32;
+    slide:int32; prior:string; left:int64; width:int64; height:int64;
+    conflict:bool; confirm:bool; message:string;
+}
+pub fn view()->View{
+    let history:List<string> = List.New();
+    return new View{root:"",valid:false,revision:"",baseline:"",values:defaults(),history:history,index:0,
+        edit:-1,draft:"",selected:false,caret:0,slide:-1,prior:"",left:0,width:0,height:0,
+        conflict:false,confirm:false,message:""};
+}
+pub fn dirty(m:View)->bool{
+    return m.valid && (m.slide>=0 || m.history.Get(m.index)!=m.baseline || (m.edit>=0 && m.draft!=m.values.Get(m.edit)));
+}
+pub fn begin(m:View,root:string,text:string){
+    m.root=root;m.revision="";m.values=defaults();
+    if(text!=""){m.revision=Crypto.Sha256(text);m.values=decode(text);}
+    m.valid=m.values.Len()==9;
+    m.conflict=!m.valid;m.confirm=false;m.message="";m.edit=-1;m.slide=-1;
+    m.baseline=encode(m.values);m.history.Clear();m.history.Push(m.baseline);m.index=0;
+}
+
+fn k(name:string)->ptr{return Ptr.Resolve("kernel32.dll",name);}
+// Only a genuine missing leaf under a safe directory permits creation.
+// An empty, linked, inaccessible or non-ASCII file is invalid, not absent.
+fn read(root:string)->string{
+    let path=root+"/"+PATH;
+    if(root.Len()<=3 || !host.safe(root+"/assets")){return "!";}
+    if(host.absent(path)){return "";}
+    let blob=host.bounded_snapshot(path,4096,true,1);
+    if(Ptr.IsNull(blob.data)){return "!";}
+    let text=host.ascii(blob.data,blob.size);
+    Ptr.Free(blob.data);
+    if(text==""){return "!";}
+    return text;
+}
+pub fn open(m:View,root:string){
+    var dir=root.Replace("/","\\");
+    while(dir.Len()>3 && dir.EndsWith("\\")){dir=dir.Substr(0,dir.Len()-1);}
+    begin(m,dir,read(dir));
+}
+fn matches(m:View)->bool{
+    let current=read(m.root);
+    if(current=="!"){return false;}
+    if(current==""){return m.revision=="";}
+    return Crypto.Sha256(current)==m.revision;
+}
+// Pin the assets directory against replacement for the entire transaction.
+fn pin(root:string)->ptr{
+    let path=(root+"/assets").Replace("/","\\");
+    if(!host.safe(path)){return Ptr.Null();}
+    let name=gui.to_utf16(path);
+    let h=Ptr.CallPtr(k("CreateFileW"),name,128,3,0,3,35651584,0);
+    Ptr.Free(name);
+    if(Ptr.CallI32(k("GetFileType"),h)!=1){return Ptr.Null();}
+    let buf=Ptr.Alloc(8192);
+    let n=Ptr.CallI32(k("GetFinalPathNameByHandleW"),h,buf,4096,0);
+    let ok=n>0 && n<4096 && gui.from_utf16(buf).ToLower()=="\\\\?\\"+path.ToLower() &&
+        Ptr.CallI32(k("GetFileInformationByHandle"),h,buf)!=0 && Ptr.LoadI32(buf)/1024%2==0 && Ptr.LoadI32(buf)/16%2==1;
+    Ptr.Free(buf);
+    if(ok){return h;}
+    Ptr.CallI32(k("CloseHandle"),h);
+    return Ptr.Null();
+}
+// FILE_RENAME_INFO (Windows x64). Rename our handle, not a reopened path.
+// When creating, refuse to overwrite a file created after the final check.
+fn rename(h:ptr,path:string,replace:bool)->bool{
+    let name=gui.to_utf16(path.Replace("/","\\"));
+    let n=Ptr.CallI32(k("lstrlenW"),name)*2;
+    let info=Ptr.Alloc(24+n);
+    Ptr.StoreI64(info,0);
+    if(replace){Ptr.StoreI32(info,1);}
+    Ptr.StoreI64(Ptr.Add(info,8),0);
+    Ptr.StoreI32(Ptr.Add(info,16),n);
+    Ptr.CallPtr(k("lstrcpyW"),Ptr.Add(info,20),name);
+    let ok=Ptr.CallI32(k("SetFileInformationByHandle"),h,3,info,24+n)!=0;
+    Ptr.Free(info);Ptr.Free(name);
+    return ok;
+}
+fn publish(m:View,next:string)->bool{
+    let id=host.new_room();
+    if(id==""){return false;}
+    let path=m.root+"/"+PATH;
+    let tmp=gui.to_utf16(path+"."+id+".tmp");
+    // GENERIC_WRITE | DELETE, no sharing, CREATE_NEW, OPEN_REPARSE_POINT.
+    let h=Ptr.CallPtr(k("CreateFileW"),tmp,1073807360,0,0,1,2097280,0);
+    Ptr.Free(tmp);
+    if(Ptr.CallI32(k("GetFileType"),h)!=1){return false;}
+    let bytes=Ptr.ToCstr(next);
+    let stat=Ptr.Alloc(56);
+    let ok=Ptr.CallI32(k("WriteFile"),h,bytes,next.Len(),stat,0)!=0 && Ptr.LoadI32(stat)==next.Len() &&
+        Ptr.CallI32(k("FlushFileBuffers"),h)!=0 && Ptr.CallI32(k("GetFileInformationByHandle"),h,stat)!=0 &&
+        Ptr.LoadI32(Ptr.Add(stat,40))==1 && matches(m) && rename(h,path,m.revision!="");
+    if(!ok){
+        Ptr.StoreI32(stat,1);
+        Ptr.CallI32(k("SetFileInformationByHandle"),h,4,stat,1);
+    }
+    Ptr.CallI32(k("CloseHandle"),h);
+    Ptr.Free(bytes);Ptr.Free(stat);
+    return ok && read(m.root)==next;
+}
+fn save(m:View){
+    if(!m.valid || m.conflict || !dirty(m)){return;}
+    let next=encode(m.values);
+    if(next=="" || next!=m.history.Get(m.index)){return;}
+    m.message="failed";
+    let gate=host.lock(m.root+"/"+PATH);
+    if(Ptr.IsNull(gate)){return;}
+    let dir=pin(m.root);
+    if(!Ptr.IsNull(dir)){
+        if(matches(m) && publish(m,next)){
+            m.revision=Crypto.Sha256(next);m.baseline=next;m.message="saved";
+        }else if(!matches(m)){m.conflict=true;}
+        Ptr.CallI32(k("CloseHandle"),dir);
+    }else{m.conflict=true;}
+    host.release(gate);
+}
+
+fn record(m:View){
+    let next=encode(m.values);
+    if(next==m.history.Get(m.index)){return;}
+    let history:List<string> = List.New();
+    var i:int32=0;
+    if(m.index>=48){i=m.index-47;}
+    while(i<=m.index){history.Push(m.history.Get(i));i+=1;}
+    history.Push(next);m.history=history;m.index=history.Len()-1;
+}
+fn focus(m:View,i:int32){
+    m.edit=i;m.draft=m.values.Get(i);m.caret=m.draft.Len();m.selected=true;
+}
+fn apply(m:View)->bool{
+    if(m.edit<0){return true;}
+    if(!acceptable(m.edit,m.draft)){m.message="range";return false;}
+    m.values.Set(m.edit,m.draft);m.edit=-1;record(m);
+    return true;
+}
+// The 112-pixel hit area includes both endpoints. Offset 56 is the
+// midpoint (zero brightness). Clamp signed captured coordinates first.
+pub fn track()->int64{return 112;}
+pub fn thumb(i:int32,n:int64)->int64{
+    let span=maximum(i)-minimum(i);
+    return Math.Imin(track()-1,((n-minimum(i))*track()+span/2)/span);
+}
+pub fn sample(m:View,x:int64,release:bool,cancel:bool){
+    let i=m.slide;
+    if(i<0){return;}
+    if(cancel){m.values.Set(i,m.prior);m.slide=-1;return;}
+    let low=minimum(i);let high=maximum(i);
+    let dx=Math.Imax(0,Math.Imin(track()-1,x-m.left));
+    var n=low+(dx*(high-low)+track()/2)/track();
+    if(dx==track()-1){n=high;}
+    m.values.Set(i,ToString(n));
+    if(release){m.slide=-1;record(m);}
+}
+pub fn start(m:View,i:int32,left:int64,x:int64)->bool{
+    if(!m.valid || m.slide>=0 || i<0 || i>=7){return false;}
+    m.confirm=false;m.message="";
+    if(!apply(m)){return false;}
+    m.slide=i;m.prior=m.values.Get(i);m.left=left;
+    sample(m,x,false,false);
+    return true;
+}
+fn user(name:string)->ptr{return Ptr.Resolve("user32.dll",name);}
+pub fn capture(m:View,v:gui.Ui,hit:gui.Hit){
+    if(v.host.drag_samples || !Ptr.IsNull(Ptr.CallPtr(user("GetCapture")))){return;}
+    var i:int32=0;
+    while(i<7 && hit.id!="prefs:slider:"+field(i)){i+=1;}
+    if(i>=7){return;}
+    Ptr.CallPtr(user("SetCapture"),v.host.hwnd);
+    if(Ptr.CallPtr(user("GetCapture"))!=v.host.hwnd){return;}
+    if(!start(m,i,hit.x,v.host.x)){Ptr.CallI32(user("ReleaseCapture"));return;}
+    m.width=v.width;m.height=v.height;
+    gui.drag_samples(v,true);v.dirty=true;
+}
+pub fn drag(m:View,v:gui.Ui){
+    let owner=Ptr.CallPtr(user("GetCapture"))==v.host.hwnd;
+    let key=Ptr.CallI32(user("GetKeyState"),1);
+    let cancel=!owner || v.key==27 || v.key==516 || v.close || v.width!=m.width || v.height!=m.height ||
+        Ptr.CallPtr(user("GetForegroundWindow"))!=v.host.hwnd || (v.key==0 && key>=0 && key%65536<32768);
+    if(cancel || v.key==512 || v.key==514){
+        sample(m,v.host.x,v.key==514,cancel);
+        v.dirty=true;
+    }
+    if(m.slide<0){
+        gui.drag_samples(v,false);
+        if(owner){Ptr.CallI32(user("ReleaseCapture"));}
+    }
+}
+pub fn can_leave(m:View)->bool{
+    m.confirm=false;
+    if(dirty(m)){m.message="pending";return false;}
+    m.edit=-1;return true;
+}
+pub fn click(m:View,id:string){
+    if(m.slide>=0){return;}
+    if(id=="reload"){
+        if(dirty(m) && !m.confirm){m.confirm=true;return;}
+        open(m,m.root);return;
+    }
+    m.confirm=false;m.message="";
+    if(!m.valid){return;}
+    if(id=="undo" || id=="redo"){
+        if(m.edit>=0 && m.draft!=m.values.Get(m.edit)){m.edit=-1;return;}
+        m.edit=-1;
+        var pos=m.index-1;
+        if(id=="redo"){pos=m.index+1;}
+        if(pos>=0 && pos<m.history.Len()){m.index=pos;m.values=decode(m.history.Get(pos));}
+        return;
+    }
+    if(!apply(m)){return;}
+    if(id=="save"){save(m);return;}
+    if(id=="reset" || id=="mono" || id=="cinema"){
+        m.values=defaults();
+        if(id=="mono"){m.values.Set(8,"true");m.values.Set(2,"0");}
+        if(id=="cinema"){
+            m.values.Set(8,"true");m.values.Set(7,"true");
+            m.values.Set(0,"12");m.values.Set(1,"300");m.values.Set(2,"208");
+            m.values.Set(3,"112");m.values.Set(4,"120");
+            m.values.Set(5,"164");m.values.Set(6,"96");
+        }
+        record(m);return;
+    }
+    var i:int32=0;
+    while(i<9){
+        if(id==field(i)){
+            if(i<7){focus(m,i);return;}
+            if(m.values.Get(i)=="true"){m.values.Set(i,"false");}else{m.values.Set(i,"true");}
+            record(m);return;
+        }
+        i+=1;
+    }
+}
+fn input(m:View,key:int64,text:string){
+    let n=m.draft.Len();
+    if(key==35 || key==36 || key==37 || key==39){
+        if(key==36 || (key==37 && m.selected)){m.caret=0;}
+        else if(key==35 || (key==39 && m.selected)){m.caret=n;}
+        else if(key==37 && m.caret>0){m.caret-=1;}
+        else if(key==39 && m.caret<n){m.caret+=1;}
+        m.selected=false;return;
+    }
+    var lo=m.caret;var hi=m.caret;var added="";
+    if(m.selected){lo=0;hi=n;}
+    if(key==8){if(lo==hi && lo>0){lo-=1;}}
+    else if(key==46){if(lo==hi && hi<n){hi+=1;}}
+    else if(key==258 && text!=""){added=text;}
+    else{return;}
+    if(n+added.Len()-hi+lo>8 || added.Contains("\n") || added.Contains("\r") || added.Contains("\t")){return;}
+    m.draft=m.draft.Substr(0,lo)+added+m.draft.Substr(hi,n-hi);
+    m.caret=lo+added.Len();m.selected=false;m.message="";
+}
+// Return false only for Esc with no pending changes. Focus, button presses
+// and history here can never dispatch a Player document action.
+pub fn keyboard(m:View,key:int64,ctrl:bool,text:string)->bool{
+    if(key==27){
+        if(m.confirm){m.confirm=false;return true;}
+        if(m.edit>=0){m.edit=-1;m.message="";return true;}
+        return !can_leave(m);
+    }
+    if(!m.valid || key==0 || key==16 || key==17 || key==18 || key==257 || key>258){return true;}
+    m.confirm=false;
+    if(ctrl && key!=258){
+        if(key==83){click(m,"save");}
+        if(key==90){click(m,"undo");}
+        if(key==89){click(m,"redo");}
+        if(m.edit>=0){
+            if(key==65){m.selected=true;}
+            if(key==67 && m.selected){gui.copy(m.draft);}
+            if(key==86){input(m,258,gui.paste().Trim());}
+        }
+        return true;
+    }
+    if(key==9 || key==13){
+        let next=(m.edit+1)%7;
+        m.message="";
+        if(apply(m) && key==9){focus(m,next);}
+    }else if(m.edit>=0){input(m,key,text);}
+    return true;
+}

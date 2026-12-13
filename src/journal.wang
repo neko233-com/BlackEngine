@@ -1,0 +1,199 @@
+// Fixed diagnostic events only. Never pass console text, paths, project data
+// or command lines through to WriteFile. This does not own the UI ring.
+import gui;
+import "host.wang" as host;
+@version("1")
+
+fn k(name:string)->ptr{return Ptr.Resolve("kernel32.dll",name);}
+
+pub fn known(event:string)->bool {
+    return event=="open" || event=="close" || event=="save" || event=="build" ||
+        event=="play" || event=="live" || event=="stop" || event=="reload" ||
+        event=="duo" || event=="toolbar" || event=="import" || event=="info" ||
+        event=="warning" || event=="error";
+}
+
+fn close(h:ptr) {
+    if(!Ptr.IsNull(h)){Ptr.CallI32(k("CloseHandle"),h);}
+}
+
+// Handles prevent parent-directory replacement during a log or preference I/O.
+// Compare actual directory identities: case, 8.3 aliases and alternate drive
+// names must never allow a redirected LOCALAPPDATA inside the current game.
+pub class WriteSet {
+    pins:List<ptr>;
+    game:ptr;
+    stat:ptr;
+    folder:string;
+}
+fn same(a:ptr,b:ptr)->bool {
+    return Ptr.LoadI32(Ptr.Add(a,28))==Ptr.LoadI32(Ptr.Add(b,28)) &&
+        Ptr.LoadI64(Ptr.Add(a,44))==Ptr.LoadI64(Ptr.Add(b,44));
+}
+fn inspect(h:ptr,stat:ptr,folder:bool)->bool {
+    if(Ptr.CallI32(k("GetFileInformationByHandle"),h,stat)==0){return false;}
+    let attrs=Ptr.LoadI32(stat);
+    if(attrs/1024%2!=0 || (attrs/16%2!=0)!=folder){return false;}
+    return folder || Ptr.LoadI32(Ptr.Add(stat,40))==1;
+}
+fn pin(w:WriteSet,path:string,create:bool,game:bool)->bool {
+    let name=gui.to_utf16(path);
+    if(create){Ptr.CallI32(k("CreateDirectoryW"),name,0);}
+    // BACKUP_SEMANTICS | OPEN_REPARSE_POINT, no FILE_SHARE_DELETE.
+    let h=Ptr.CallPtr(k("CreateFileW"),name,128,3,0,3,35651584,0);
+    Ptr.Free(name);
+    if(Ptr.CallI32(k("GetFileType"),h)!=1){return false;}
+    w.pins.Push(h);
+    if(game){return inspect(h,w.game,true);}
+    return inspect(h,w.stat,true) && !same(w.game,w.stat);
+}
+fn prepare(w:WriteSet,project:string,leaf:string,create:bool)->bool {
+    let base=host.getenv("LOCALAPPDATA").Replace("/","\\");
+    let root=project.Replace("/","\\");
+    if(base.Len()<4 || root.Len()<4 || !host.safe(base) || !host.safe(root)){return false;}
+    let drive=gui.to_utf16(base.Substr(0,3));
+    let fixed=Ptr.CallI32(k("GetDriveTypeW"),drive)==3;
+    Ptr.Free(drive);
+    if(!fixed || !pin(w,root,false,true)){return false;}
+    var i:int32=3;
+    while(i<base.Len()){
+        if(base.Substr(i,1)=="\\" && !pin(w,base.Substr(0,i),false,false)){return false;}
+        i+=1;
+    }
+    if(!pin(w,base,false,false)){return false;}
+    let parent=base+"\\BlackEngine";
+    let editor=parent+"\\Editor";
+    w.folder=editor+"\\"+leaf;
+    return pin(w,parent,create,false) && pin(w,editor,create,false) && pin(w,w.folder,create,false);
+}
+// Scope must always be released, even on failure (empty folder).
+fn directory_scope(project:string,leaf:string,create:bool)->WriteSet {
+    let w=new WriteSet{pins:List.New(),game:Ptr.Alloc(56),stat:Ptr.Alloc(56),folder:""};
+    if(!prepare(w,project,leaf,create)){w.folder="";}
+    return w;
+}
+pub fn scope(project:string,logs:bool,create:bool)->WriteSet {
+    if(logs){return directory_scope(project,"logs",create);}
+    return directory_scope(project,"visibility",create);
+}
+pub fn layout_scope(project:string,create:bool)->WriteSet {
+    return directory_scope(project,"layouts",create);
+}
+pub fn release(w:WriteSet) {
+    while(w.pins.Len()>0){close(w.pins.Pop());}
+    Ptr.Free(w.game);Ptr.Free(w.stat);
+}
+
+fn file(path:string,access:int64,share:int64,mode:int64,stat:ptr)->ptr {
+    let name=gui.to_utf16(path);
+    let h=Ptr.CallPtr(k("CreateFileW"),name,access,share,0,mode,2097280,0);
+    Ptr.Free(name);
+    if(Ptr.CallI32(k("GetFileType"),h)!=1){return Ptr.Null();}
+    if(!inspect(h,stat,false)){close(h);return Ptr.Null();}
+    return h;
+}
+pub fn single_file(path:string,stat:ptr)->bool {
+    let h=file(path,128,7,3,stat);
+    if(Ptr.IsNull(h)){return false;}
+    close(h);
+    return true;
+}
+// Require real read access and a single, non-reparse file even for a zero
+// byte or oversized preference. Size alone cannot distinguish denied access.
+pub fn readable_size(path:string,stat:ptr)->int64 {
+    let h=file(path,-2147483648,1,3,stat);
+    if(Ptr.IsNull(h)){return -1;}
+    let ok=Ptr.CallI32(k("GetFileSizeEx"),h,stat)!=0;
+    close(h);
+    if(!ok){return -1;}
+    return Ptr.LoadI64(stat);
+}
+fn volume(w:WriteSet,n:int64)->string {
+    if(n==0){return w.folder+"\\editor.log";}
+    return w.folder+"\\editor."+ToString(n)+".log";
+}
+fn attributes(path:string)->int64 {
+    let name=gui.to_utf16(path);
+    let a=Ptr.CallI32(k("GetFileAttributesW"),name);
+    Ptr.Free(name);
+    return a;
+}
+fn rotate(w:WriteSet)->bool {
+    // Reject linked volumes before moving any file. Newest archive is 1.
+    var i:int64=7;
+    while(i>0){
+        let path=volume(w,i);
+        if(attributes(path)>=0){
+            let h=file(path,128,7,3,w.stat);
+            if(Ptr.IsNull(h)){return false;}
+            close(h);
+        }
+        i-=1;
+    }
+    i=7;
+    while(i>0){
+        let old=volume(w,i-1);
+        if(i==1 || attributes(old)>=0){
+            let src=gui.to_utf16(old);
+            let dst=gui.to_utf16(volume(w,i));
+            let ok=Ptr.CallI32(k("MoveFileExW"),src,dst,1)!=0;
+            Ptr.Free(src);Ptr.Free(dst);
+            if(!ok){return false;}
+        }
+        i-=1;
+    }
+    return true;
+}
+
+fn word(data:ptr,offset:int64)->int64 {
+    return Ptr.LoadU8(Ptr.Add(data,offset))+256*Ptr.LoadU8(Ptr.Add(data,offset+1));
+}
+fn two(value:int64)->string {
+    if(value<10){return "0"+ToString(value);}
+    return ToString(value);
+}
+fn date(time:ptr)->string {
+    return ToString(word(time,0))+"-"+two(word(time,2))+"-"+two(word(time,6));
+}
+fn append(w:WriteSet,event:string,now:ptr,utc:ptr,local:ptr)->bool {
+    let path=volume(w,0);
+    // FILE_APPEND_DATA | FILE_READ_ATTRIBUTES, readers allowed.
+    var h=file(path,132,1,4,w.stat);
+    if(Ptr.IsNull(h)){return false;}
+    Ptr.CallVoid(k("GetLocalTime"),now);
+    let today=date(now);
+    let stamp=today+" "+two(word(now,8))+":"+two(word(now,10))+":"+two(word(now,12));
+    let line=stamp+" pid="+ToString(Ptr.CallI32(k("GetCurrentProcessId")))+" event="+event+"\r\n";
+    let size=Ptr.LoadI32(Ptr.Add(w.stat,36));
+    if(Ptr.CallI32(k("FileTimeToSystemTime"),Ptr.Add(w.stat,20),utc)==0 ||
+       Ptr.CallI32(k("SystemTimeToTzSpecificLocalTime"),0,utc,local)==0){close(h);return false;}
+    if(Ptr.LoadI32(Ptr.Add(w.stat,32))!=0 || size<0 || size+line.Len()>5242880 ||
+       (size>0 && date(local)!=today)){
+        close(h);
+        if(!rotate(w)){return false;}
+        h=file(path,132,1,1,w.stat);
+        if(Ptr.IsNull(h)){return false;}
+    }
+    let bytes=Ptr.ToCstr(line);
+    let ok=Ptr.CallI32(k("WriteFile"),h,bytes,line.Len(),w.stat,0)!=0 && Ptr.LoadI32(w.stat)==line.Len();
+    Ptr.Free(bytes);
+    close(h);
+    return ok;
+}
+
+pub fn record(projectRoot:string,event:string)->bool {
+    if(!known(event)){return false;}
+    let w=scope(projectRoot,true,true);
+    var ok=false;
+    if(w.folder!=""){
+        let lock=file(w.folder+"\\writer.lock",132,0,4,w.stat);
+        if(!Ptr.IsNull(lock)){
+            let buf=Ptr.Alloc(48);
+            ok=append(w,event,buf,Ptr.Add(buf,16),Ptr.Add(buf,32));
+            Ptr.Free(buf);
+            close(lock);
+        }
+    }
+    release(w);
+    return ok;
+}

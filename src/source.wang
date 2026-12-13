@@ -1,0 +1,1458 @@
+// Editable JSON spans. Do not stringify the scene through a lossy numeric
+// backend: preserve unedited tokens, formatting and fractional transforms.
+@version("1")
+// Only complete task lines describe a signed preview. The editor must not
+// infer a new version from the current draft or a partially received pipe.
+fn digits(text:string)->bool{
+    if(text.Len()<1 || text.Len()>10){return false;}
+    var i:int32=0;
+    while(i<text.Len()){
+        if("0123456789".IndexOf(text.Substr(i,1))<0){return false;}
+        i+=1;
+    }
+    return true;
+}
+pub fn live_summary(log:string)->string{
+    let lines=log.Split("\n");
+    var i=lines.Len()-2;
+    while(i>=0){
+        let line=lines.Get(i).Trim();
+        if(line.StartsWith("committed=")){
+            let parts=line.Split(" ");
+            if((parts.Len()!=4 && parts.Len()!=6) || !parts.Get(1).StartsWith("elapsedMs=") ||
+            !parts.Get(2).StartsWith("speed=") || !parts.Get(3).StartsWith("group=")){return "";}
+            let version=parts.Get(0).Replace("committed=","");
+            let elapsed=parts.Get(1).Replace("elapsedMs=","");
+            let speed=parts.Get(2).Replace("speed=","");
+            let group=parts.Get(3).Replace("group=","");
+            if(!digits(version) || version.StartsWith("0") || !digits(elapsed) ||
+            speed.Len()!=1 || "1234".IndexOf(speed)<0 || group.Len()<1 || group.Len()>32){return "";}
+            var expected="committed="+version+" elapsedMs="+elapsed+" speed="+speed+" group="+group;
+            var suffix="";
+            if(parts.Len()==6){
+                let raw=lines.Get(i);
+                if((raw!=line && raw!=line+"\r") || ParseI64(version)>2147483647 ||
+                (elapsed.Len()>1 && elapsed.StartsWith("0"))){return "";}
+                let enabled=parts.Get(4);
+                let canvas=parts.Get(5);
+                if((enabled!="particles=0" && enabled!="particles=1") ||
+                (canvas!="canvas=0" && canvas!="canvas=1")){return "";}
+                expected=expected+" "+enabled+" "+canvas;
+                suffix="    /    FX:Off";
+                if(enabled=="particles=1"){
+                    suffix="    /    FX:World";
+                    if(canvas=="canvas=1"){suffix="    /    FX:Canvas";}
+                }
+            }
+            if(line!=expected){return "";}
+            let letters="abcdefghijklmnopqrstuvwxyz";
+            if(letters.IndexOf(group.Substr(0,1))<0){return "";}
+            var j:int32=1;
+            while(j<group.Len()){
+                if((letters+"0123456789_-").IndexOf(group.Substr(j,1))<0){return "";}
+                j+=1;
+            }
+            return "v"+version+"    /    "+speed+"×    /    "+group+suffix;
+        }
+        i-=1;
+    }
+    return "";
+}
+pub class Span { lo:int32; hi:int32; }
+pub class Cursor { s:string; chars:[string]; size:int32; start:int32; pos:int32; ok:bool; }
+pub fn cursor(s:string)->Cursor{
+    let chars=s.Split("");
+    let size=s.Len();
+    var start:int32=0;
+    if(chars.Len()==size+2){start=1;}
+    return new Cursor{s:s,chars:chars,size:size,start:start,pos:0,ok:chars.Len()>=size};
+}
+fn ch(c:Cursor)->string{
+    if(c.pos>=c.size || !c.ok){return "";}
+    return c.chars.Get(c.start+c.pos);
+}
+fn space(c:Cursor) {
+    while(c.ok && c.pos<c.size && " \t\n\r".IndexOf(ch(c))>=0){c.pos+=1;}
+}
+fn eat(c:Cursor,s:string)->bool{
+    space(c);
+    if(ch(c)!=s){return false;}
+    c.pos+=1;
+    return true;
+}
+fn quoted(c:Cursor)->string{
+    space(c);
+    let start=c.pos;
+    if(!eat(c,"\"")){c.ok=false;return "";}
+    while(c.pos<c.size){
+        let x=ch(c);
+        c.pos+=1;
+        if(x=="\""){return c.s.Substr(start,c.pos-start);}
+        if(x=="\\"){c.pos+=1;}
+        if(x=="\r" || x=="\n"){break;}
+    }
+    c.ok=false;
+    return "";
+}
+pub fn decimal(text:string)->bool{
+    if(text=="" || text.Len()>32){return false;}
+    var i:int32=0;
+    var point=false;
+    if(text.Substr(0,1)=="-"){i+=1;}
+    let start=i;
+    while(i<text.Len()){
+        let c=text.Substr(i,1);
+        if(c=="."){
+            if(point || i==start || i+1==text.Len()){return false;}
+            point=true;
+        }else{
+            if("0123456789".IndexOf(c)<0){return false;}
+            if(i==start+1 && text.Substr(start,1)=="0"){return false;}
+        }
+        i+=1;
+    }
+    return i>start;
+}
+fn skip(c:Cursor,depth:int64) {
+    space(c);
+    if(!c.ok || depth>12 || c.pos>=c.size){c.ok=false;return;}
+    let begin=ch(c);
+    if(begin=="\""){quoted(c);return;}
+    if(begin=="[" || begin=="\{"){
+        c.pos+=1;
+        var end="]";
+        if(begin=="\{"){end="\}";}
+        if(eat(c,end)){return;}
+        let keys:List<string> = List.New();
+        while(c.ok){
+            if(begin=="\{"){
+                let name=quoted(c);
+                if(name.IndexOf("\\")>=0 || keys.Len()>96){c.ok=false;return;}
+                var i:int32=0;
+                while(i<keys.Len()){
+                    if(keys.Get(i)==name){c.ok=false;return;}
+                    i+=1;
+                }
+                keys.Push(name);
+                if(!eat(c,":")){c.ok=false;return;}
+            }
+            skip(c,depth+1);
+            if(eat(c,end)){return;}
+            if(!eat(c,",")){c.ok=false;return;}
+        }
+        return;
+    }
+    let start=c.pos;
+    while(c.pos<c.size && ",]\}\n\r \t".IndexOf(ch(c))<0){c.pos+=1;}
+    let token=c.s.Substr(start,c.pos-start);
+    if(token!="true" && token!="false" && token!="null" && !decimal(token)){c.ok=false;}
+}
+pub fn valid(s:string)->bool{
+    let c=cursor(s);
+    skip(c,0);
+    space(c);
+    return c.ok && c.pos==s.Len();
+}
+fn locate(s:string,key:string)->Span{
+    let span=new Span{lo:-1,hi:-1};
+    let c=cursor(s);
+    if(!eat(c,"\{")){return span;}
+    while(c.ok){
+        let name=quoted(c);
+        if(!eat(c,":")){break;}
+        space(c);
+        let start=c.pos;
+        skip(c,0);
+        if(name=="\""+key+"\"" && c.ok){
+            if(span.lo>=0){span.lo=-1;return span;}
+            span.lo=start;
+            span.hi=c.pos;
+        }
+        if(!eat(c,",")){break;}
+    }
+    return span;
+}
+pub fn raw(s:string,key:string)->string{
+    let f=locate(s,key);
+    if(f.lo<0){return "";}
+    return s.Substr(f.lo,f.hi-f.lo);
+}
+// Index fields of one already validated object once. Repeatedly locating
+// root fields in GLB metadata would rescan all accessors on each lookup.
+pub class Fields { names:List<string>; values:List<string>; }
+pub fn fields(s:string)->Fields{
+    let names:List<string> = List.New();
+    let values:List<string> = List.New();
+    let result=new Fields{names:names,values:values};
+    let c=cursor(s);
+    if(!eat(c,"\{")){return result;}
+    while(c.ok && !eat(c,"\}")){
+        let name=quoted(c);
+        if(!eat(c,":")){break;}
+        space(c);
+        let start=c.pos;
+        skip(c,1);
+        if(!c.ok){break;}
+        names.Push(name);
+        values.Push(s.Substr(start,c.pos-start));
+        if(!eat(c,",")){break;}
+    }
+    return result;
+}
+pub fn field(f:Fields,key:string)->string{
+    let name="\""+key+"\"";
+    var i:int32=0;
+    while(i<f.names.Len()){
+        if(f.names.Get(i)==name){return f.values.Get(i);}
+        i+=1;
+    }
+    return "";
+}
+pub fn str(s:string,key:string)->string{
+    return string_value(raw(s,key));
+}
+pub fn string_value(tokenValue:string)->string{
+    if(tokenValue.Len()<2 || tokenValue.Substr(0,1)!="\""){return "";}
+    return Json.AsString(Json.Get(Json.Parse("\{\"s\":"+tokenValue+"\}"),"s"));
+}
+pub fn quote(s:string)->string{return Json.Stringify(Json.FromString(s));}
+fn replace(s:string,f:Span,text:string)->string{
+    return s.Substr(0,f.lo)+text+s.Substr(f.hi,s.Len()-f.hi);
+}
+pub fn set(s:string,key:string,tokenValue:string)->string{
+    let f=locate(s,key);
+    if(f.lo>=0){return replace(s,f,tokenValue);}
+    let n=s.Trim().Len()-1;
+    return s.Trim().Substr(0,n)+",\""+key+"\":"+tokenValue+"\}\n";
+}
+// One validated mesh row, not the scene transaction. Splice only top-level
+// members so extension data (including nested renderer keys) and untouched
+// scalar spelling, whitespace and source order survive a component change.
+pub fn material_row(item:string,present:bool)->string{
+    let c=cursor(item);
+    if(!eat(c,"\{")){return "";}
+    let tokens:List<string> = List.New();
+    var changed=false;
+    while(c.ok){
+        let start=c.pos;
+        space(c);
+        let key=c.pos;
+        let name=quoted(c);
+        if(!eat(c,":")){return "";}
+        skip(c,1);
+        if(!c.ok){return "";}
+        let end=c.pos;
+        space(c);
+        let suffix=item.Substr(end,c.pos-end);
+        if(present && name=="\"material\""){
+            tokens.Push(item.Substr(start,key-start)+"\"rgb\":\"FFFFFF\",\"layer\":0,\"spin\":false,\"tint\":false"+suffix);
+            changed=true;
+        }else if(!present && name=="\"rgb\""){
+            tokens.Push(item.Substr(start,key-start)+"\"material\":false"+suffix);
+            changed=true;
+        }else if(present || (name!="\"layer\"" && name!="\"spin\"" && name!="\"tint\"")){
+            tokens.Push(item.Substr(start,c.pos-start));
+        }
+        if(eat(c,"\}")){
+            if(!changed){return "";}
+            return "\{"+tokens.Join(",")+"\}";
+        }
+        if(!eat(c,",")){return "";}
+    }
+    return "";
+}
+pub fn parts(array:string)->List<string>{
+    let list:List<string> = List.New();
+    let c=cursor(array);
+    if(!eat(c,"[")){return list;}
+    while(c.ok && !eat(c,"]")){
+        space(c);
+        let start=c.pos;
+        skip(c,1);
+        if(c.ok){list.Push(array.Substr(start,c.pos-start));}
+        if(!eat(c,",")){break;}
+    }
+    return list;
+}
+pub fn rows(scene:string)->List<string>{return parts(raw(scene,"nodes"));}
+pub fn row(scene:string,id:string)->string{
+    let nodes=rows(scene);
+    var i:int32=0;
+    while(i<nodes.Len()){
+        let node=nodes.Get(i);
+        if(raw(node,"id")==id){return node;}
+        i+=1;
+    }
+    return "";
+}
+pub fn color(rgb:string)->int64{
+    if(rgb.Len()!=6){return -1;}
+    var result:int64=0;
+    var i:int32=0;
+    let hex=rgb.ToLower();
+    while(i<6){
+        let digit="0123456789abcdef".IndexOf(hex.Substr(i,1));
+        if(digit<0){return -1;}
+        result=result*16+digit;
+        i+=1;
+    }
+    return result;
+}
+fn scalar(text:string,min:float64)->bool {
+    if(!decimal(text)){return false;}
+    let n=ParseF64(text);
+    return n>=min && n<=10000.0;
+}
+fn vector(text:string,min:float64)->bool{
+    if(!valid(text)){return false;}
+    let xyz=parts(text);
+    return xyz.Len()==3 && scalar(xyz.Get(0),min) && scalar(xyz.Get(1),min) && scalar(xyz.Get(2),min);
+}
+pub fn glb_path(s:string)->bool{
+    if(s.Len()<5 || s.Len()>240 || s.Substr(s.Len()-4,4)!=".glb" || s.IndexOf("..")>=0){return false;}
+    let names=s.ToLower().Split("/");
+    var i:int32=0;
+    while(i<names.Len()){
+        let part=names.Get(i);
+        if(part=="" || part.Trim()!=part || part.StartsWith(".") || part.Substr(part.Len()-1,1)=="."){return false;}
+        let stem=part.Split(".").Get(0);
+        if(stem=="con" || stem=="prn" || stem=="aux" || stem=="nul"){return false;}
+        if(stem.Len()==4 && (stem.StartsWith("lpt") || stem.StartsWith("com")) && "123456789".IndexOf(stem.Substr(3,1))>=0){return false;}
+        var j:int32=0;
+        while(j<part.Len()){
+            if("abcdefghijklmnopqrstuvwxyz0123456789_-. ".IndexOf(part.Substr(j,1))<0){return false;}
+            j+=1;
+        }
+        i+=1;
+    }
+    return !s.StartsWith("/") && s.IndexOf("//")<0;
+}
+pub fn mesh_index(node:string)->int64{
+    return index_value(raw(node,"meshIndex"));
+}
+pub fn index_value(index:string)->int64{
+    if(index==""){return 0;}
+    if(!uint(index,0,4095)){return -1;}
+    return ParseI64(index);
+}
+pub fn node_id(id:string)->bool{
+    if(id.Len()>19 || !decimal(id) || id.Contains(".") || id.Contains("-")){return false;}
+    if(id.Len()<19){return true;}
+    let upper="9223372036854775807";
+    var i:int32=0;
+    while(i<19){
+        let a="0123456789".IndexOf(id.Substr(i,1));
+        let b="0123456789".IndexOf(upper.Substr(i,1));
+        if(a!=b){return a<b;}
+        i+=1;
+    }
+    return true;
+}
+// Authored poses never include the editor's actor-slot display offsets.
+// A preorder path, not an arbitrary ID lookup, rejects forward references,
+// cycles, and attempts to reopen a subtree after leaving it.
+pub class World {
+    id:string; parent:string; depth:int64;
+    activeSelf:bool; activeInHierarchy:bool;
+    px:float64; py:float64; pz:float64;
+    sx:float64; sy:float64; sz:float64; yaw:float64;
+}
+class Ancestor { pose:World; actor:string; fixed:bool; horizontal:bool; }
+
+fn within(value:float64,min:float64)->bool{
+    return value>=min && value<=10000.0;
+}
+fn legal_pose(w:World)->bool{
+    return within(w.px,-10000.0) && within(w.py,-10000.0) && within(w.pz,-10000.0) &&
+        within(w.sx,0.0001) && within(w.sy,0.0001) && within(w.sz,0.0001) && within(w.yaw,-10000.0);
+}
+fn parent_id(item:Fields)->string{
+    let id=field(item,"parent");
+    if(id=="null"){return "";}
+    return id;
+}
+fn resolve(path:List<Ancestor>,item:Fields,id:string)->bool{
+    let parent=parent_id(item);
+    while(path.Len()>0 && path.Get(path.Len()-1).pose.id!=parent){path.Pop();}
+    if(path.Len()>32 || (parent!="" && path.Len()==0)){return false;}
+
+    let position=parts(field(item,"position"));
+    let scale=parts(field(item,"scale"));
+    if(position.Len()!=3 || scale.Len()!=3){return false;}
+    var yaw=field(item,"yaw");
+    if(yaw==""){yaw="0";}
+    var actor=field(item,"actor");
+    if(actor==""){actor="0";}
+    let spin=field(item,"spin");
+    let fixed=spin=="false" || (spin=="" && (id!="1" || field(item,"material")=="false" || string_value(field(item,"mesh"))=="empty"));
+    let active=field(item,"active")!="false";
+    let w=new World{id:id,parent:parent,depth:path.Len() as int64,
+        activeSelf:active,activeInHierarchy:active,
+        px:ParseF64(position.Get(0)),py:ParseF64(position.Get(1)),pz:ParseF64(position.Get(2)),
+        sx:ParseF64(scale.Get(0)),sy:ParseF64(scale.Get(1)),sz:ParseF64(scale.Get(2)),yaw:ParseF64(yaw)};
+    let horizontal=w.sx==w.sz;
+    if(parent!=""){
+        let frame=path.Get(path.Len()-1);
+        let p=frame.pose;
+        if(!fixed || !frame.fixed || actor!=frame.actor || !frame.horizontal){return false;}
+        w.activeInHierarchy=active && p.activeInHierarchy;
+        let c=Math.Cos(p.yaw);let sin=Math.Sin(p.yaw);
+        let x=p.sx*w.px;let z=p.sz*w.pz;
+        w.px=p.px+c*x+sin*z;
+        w.py=p.py+p.sy*w.py;
+        w.pz=p.pz-sin*x+c*z;
+        w.sx*=p.sx;w.sy*=p.sy;w.sz*=p.sz;w.yaw+=p.yaw;
+        if(!legal_pose(w)){return false;}
+    }
+    path.Push(new Ancestor{pose:w,actor:actor,fixed:fixed,horizontal:horizontal});
+    return true;
+}
+
+// Input: rows from the checked source, in document order.
+pub fn worlds(rows:List<string>)->List<World>{
+    let out:List<World> = List.New();
+    let path:List<Ancestor> = List.New();
+    var i:int32=0;
+    while(i<rows.Len()){
+        let item=fields(rows.Get(i));
+        if(!resolve(path,item,field(item,"id"))){out.Clear();return out;}
+        out.Push(path.Get(path.Len()-1).pose);
+        i+=1;
+    }
+    return out;
+}
+
+// Converting world-space edits to a small local coordinate can amplify
+// serialization error by up to 10000. Keep 14 fractional places, avoiding
+// both scientific notation and conversion of the whole scene through JSON.
+fn pose_decimal(value:float64)->string{
+    var whole=Math.Floor(Math.Abs(value)) as int64;
+    let fractional=Math.Abs(value)-(whole as float64);
+    var remainder=Math.Round(fractional*100000000000000.0) as int64;
+    if(remainder==100000000000000){whole+=1;remainder=0;}
+    var sign="";
+    if(value<0.0 && (whole!=0 || remainder!=0)){sign="-";}
+    let integral=sign+ToString(whole);
+    if(remainder==0){return integral;}
+    let digits=ToString(100000000000000+remainder);
+    var end:int32=14;
+    while(digits.Substr(end,1)=="0"){end-=1;}
+    return integral+"."+digits.Substr(1,end);
+}
+fn pose_vector(x:float64,y:float64,z:float64,min:float64)->string{
+    if(!within(x,min) || !within(y,min) || !within(z,min)){return "";}
+    return "["+pose_decimal(x)+","+pose_decimal(y)+","+pose_decimal(z)+"]";
+}
+pub fn world_value(w:World,field:string)->string{
+    if(field=="position"){return pose_vector(w.px,w.py,w.pz,-10000.0);}
+    if(field=="scale"){return pose_vector(w.sx,w.sy,w.sz,0.0001);}
+    if(field=="yaw" && within(w.yaw,-10000.0)){return pose_decimal(w.yaw);}
+    return "";
+}
+fn inverse_position(p:World,x:float64,y:float64,z:float64)->string{
+    let c=Math.Cos(p.yaw);let sin=Math.Sin(p.yaw);
+    let dx=x-p.px;let dz=z-p.pz;
+    return pose_vector((c*dx-sin*dz)/p.sx,(y-p.py)/p.sy,(sin*dx+c*dz)/p.sz,-10000.0);
+}
+fn inverse_yaw(p:World,yaw:float64)->string{
+    let local=yaw-p.yaw;
+    if(!within(local,-10000.0)){return "";}
+    return pose_decimal(local);
+}
+pub fn local_value(parent:World,field:string,worldValue:string)->string{
+    if(!legal_pose(parent) || parent.sx!=parent.sz){return "";}
+    if(field=="yaw"){
+        if(!scalar(worldValue,-10000.0)){return "";}
+        return inverse_yaw(parent,ParseF64(worldValue));
+    }
+    var min=-10000.0;
+    if(field=="scale"){min=0.0001;}else if(field!="position"){return "";}
+    if(!vector(worldValue,min)){return "";}
+    let words=parts(worldValue);
+    let x=ParseF64(words.Get(0));let y=ParseF64(words.Get(1));let z=ParseF64(words.Get(2));
+    if(field=="scale"){return pose_vector(x/parent.sx,y/parent.sy,z/parent.sz,min);}
+    return inverse_position(parent,x,y,z);
+}
+
+// Validate while recording exact source boundaries. Batch operations walk the
+// root and the node array once, then work only on the indexed object tokens.
+pub class SceneNode {id:string; lo:int32; hi:int32; text:string; pose:World; mesh:string; meshIndex:int64;}
+// Omission is the original mesh schema. An explicit absence is exclusive:
+// even false, zero and null are renderer overrides, not omitted properties.
+fn detached(item:Fields)->bool{
+    return field(item,"material")=="false" && string_value(field(item,"mesh"))!="empty" &&
+    field(item,"rgb")=="" && field(item,"layer")=="" && field(item,"tint")=="" && field(item,"spin")=="";
+}
+fn valid_item(item:Fields,id:string)->bool{
+    let yaw=field(item,"yaw");
+    let actor=field(item,"actor");
+    // The effective value is derived from the checked hierarchy. Never
+    // trust a cached flag supplied by a scene or a clipboard snapshot.
+    let active=field(item,"active");
+    if(field(item,"activeInHierarchy")!="" || (active!="" && active!="true" && active!="false")){return false;}
+    if(actor!="" && !uint(actor,0,16)){return false;}
+    if(!node_id(id) || string_value(field(item,"name"))==""){return false;}
+    let mesh=string_value(field(item,"mesh"));
+    let marker=field(item,"material");
+    if(marker!="" && !detached(item)){return false;}
+    if(mesh=="empty"){
+        // Transform-only rows never own material flags, including false
+        // and null overrides. The special renderer defaults for ID 1 do
+        // not apply, so an empty object at ID 1 can be a static parent.
+        // Keys are unique. The only permitted fields besides id, name,
+        // mesh, position and scale are the optional object keys below.
+        var allowed:int32=5;
+        if(field(item,"parent")!=""){allowed+=1;}
+        if(yaw!=""){allowed+=1;}
+        if(actor!=""){allowed+=1;}
+        if(active!=""){allowed+=1;}
+        if(item.names.Len()!=allowed){return false;}
+    }else if(marker=="" && color(string_value(field(item,"rgb")))<0){return false;}
+    else if(mesh=="cube" || mesh=="plane" || mesh=="pyramid"){
+        if(field(item,"meshIndex")!=""){return false;}
+    }else if(!glb_path(mesh) || field(item,"mesh")!=quote(mesh) || index_value(field(item,"meshIndex"))<0){return false;}
+    return vector(field(item,"position"),-10000.0) && vector(field(item,"scale"),0.0001) &&
+    (yaw=="" || scalar(yaw,-10000.0));
+}
+fn index_nodes(c:Cursor,nodes:List<SceneNode>)->bool{
+    if(!eat(c,"[")){return false;}
+    let ids:Map<string,int32> = Map.New();
+    let path:List<Ancestor> = List.New();
+    while(c.ok){
+        space(c);
+        if(nodes.Len()>=4096 || ch(c)!="\{"){return false;}
+        let lo=c.pos;
+        skip(c,2);
+        if(!c.ok){return false;}
+        let text=c.s.Substr(lo,c.pos-lo);
+        let item=fields(text);
+        let id=field(item,"id");
+        if(!valid_item(item,id) || ids.Has(id) || !resolve(path,item,id)){return false;}
+        ids.Set(id,1);
+        nodes.Push(new SceneNode{id:id,lo:lo,hi:c.pos,text:text,pose:path.Get(path.Len()-1).pose,
+            mesh:string_value(field(item,"mesh")),meshIndex:index_value(field(item,"meshIndex"))});
+        if(eat(c,"]")){return true;}
+        if(!eat(c,",")){return false;}
+    }
+    return false;
+}
+pub fn index_scene(scene:string,nodes:List<SceneNode>)->bool{
+    let c=cursor(scene);
+    if(!eat(c,"\{")){return false;}
+    let keys:Map<string,int32> = Map.New();
+    var count:int32=0;
+    var format=false;
+    while(c.ok){
+        let key=quoted(c);
+        if(!c.ok || count>96 || key.Contains("\\") || keys.Has(key) || !eat(c,":")){return false;}
+        keys.Set(key,1);count+=1;
+        if(key=="\"nodes\""){
+            if(!index_nodes(c,nodes)){return false;}
+        }else{
+            space(c);
+            let start=c.pos;
+            skip(c,1);
+            if(!c.ok){return false;}
+            if(key=="\"format\""){format=string_value(scene.Substr(start,c.pos-start))=="be.scene/1";}
+        }
+        if(eat(c,"\}")){
+            space(c);
+            return format && nodes.Len()>0 && c.pos==c.size;
+        }
+        if(!eat(c,",")){return false;}
+    }
+    return false;
+}
+pub fn scene_ok(scene:string)->bool{
+    let nodes:List<SceneNode> = List.New();
+    return index_scene(scene,nodes);
+}
+// A valid field edit can still violate a child constraint. Flat documents
+// use the existing fast path: escaped keys aren't allowed by index_scene.
+fn hierarchy_checked(text:string)->string{
+    if(text.Contains("\"parent\"") && !scene_ok(text)){return "";}
+    return text;
+}
+fn uint(s:string,lo:int64,hi:int64)->bool{
+    if(s.Len()>5 || !decimal(s) || s.IndexOf(".")>=0 || s.IndexOf("-")>=0){return false;}
+    let n=ParseI64(s);
+    return n>=lo && n<=hi;
+}
+pub fn game_ok(s:string)->bool{
+    if(!valid(s) || str(s,"format")!="be.game/1"){return false;}
+    let name=str(s,"title");
+    if(name.Trim()=="" || name.Len()>80 || name.IndexOf("\r")>=0 || name.IndexOf("\n")>=0 || name.IndexOf("\t")>=0){return false;}
+    let w=raw(s,"width");
+    let h=raw(s,"height");
+    return uint(raw(s,"speed"),1,4) && uint(raw(s,"palette"),0,1) && (w=="" || uint(w,240,8192)) && (h=="" || uint(h,240,8192));
+}
+pub fn game_edit(s:string,key:string,text:string)->string {
+    if(key=="title"){return set(s,key,quote(text));}
+    if(key=="speed" && uint(text,1,4)){return set(s,key,text);}
+    if(key=="palette" && uint(text,0,1)){return set(s,key,text);}
+    if((key=="width" || key=="height") && uint(text,240,8192)){return set(s,key,text);}
+    return "";
+}
+fn edit_token(key:string,text:string)->string{
+    var tokenValue=text;
+    if(key=="name"){
+        if(text.Trim()=="" || text.Len()>80 || text.Contains("\n") || text.Contains("\r") || text.Contains("\t")){return "";}
+        tokenValue=quote(text.Trim());
+    }else if(key=="rgb"){
+        if(color(text)<0){return "";}
+        tokenValue=quote(text);
+    }else if(key=="yaw"){
+        if(!scalar(text,-10000.0)){return "";}
+    }else if(key=="actor"){
+        if(!uint(text,0,16)){return "";}
+    }else if(key=="position" || key=="scale"){
+        tokenValue="["+text+"]";
+        var min=-10000.0;
+        if(key=="scale"){min=0.0001;}
+        if(!vector(tokenValue,min)){return "";}
+    }else{return "";}
+    return tokenValue;
+}
+pub fn scene_edit(s:string,id:string,key:string,text:string)->string{
+    let tokenValue=edit_token(key,text);
+    if(tokenValue==""){return "";}
+    let nodes=locate(s,"nodes");
+    if(nodes.lo<0){return "";}
+    let c=cursor(s);
+    c.pos=nodes.lo;
+    if(!eat(c,"[")){return "";}
+    var result="";
+    while(c.ok && !eat(c,"]")){
+        space(c);
+        let start=c.pos;
+        skip(c,1);
+        let obj=s.Substr(start,c.pos-start);
+        if(raw(obj,"id")==id){
+            if(result!="" || (key=="rgb" && (str(obj,"mesh")=="empty" || raw(obj,"material")!=""))){return "";}
+            result=replace(s,new Span{lo:start,hi:c.pos},set(obj,key,tokenValue).Trim());
+        }
+        if(!eat(c,",")){break;}
+    }
+    return hierarchy_checked(result);
+}
+
+// Preserve formatting, other axes and extension properties. Never stringify
+// a vector through a float conversion just to update one scalar.
+fn splice_axis(array:string,key:string,axis:int32,text:string)->string{
+    if(axis<0 || axis>2 || (key!="scale" && key!="position") || !decimal(text)){return "";}
+    if(!vector(array,-10000.0)){return "";}
+    let c=cursor(array);
+    eat(c,"[");
+    var i:int32=0;
+    while(i<=axis){
+        space(c);
+        let start=c.pos;
+        skip(c,1);
+        if(i==axis){
+            return replace(array,new Span{lo:start,hi:c.pos},text);
+        }
+        if(!eat(c,",")){return "";}
+        i+=1;
+    }
+    return "";
+}
+pub fn axis_edit(s:string,id:string,key:string,axis:int32,text:string)->string{
+    let updated=splice_axis(raw(row(s,id),key),key,axis,text);
+    if(updated==""){return "";}
+    return scene_edit(s,id,key,updated.Substr(1,updated.Len()-2));
+}
+
+pub fn next_id(nodes:List<string>)->string{
+    var highest:int64=0;
+    var i:int32=0;
+    while(i<nodes.Len()){
+        let id=raw(nodes.Get(i),"id");
+        if(!digits(id)){return "";}
+        highest=Math.Imax(highest,ParseI64(id));i+=1;
+    }
+    if(highest>=2147483647){return "";}
+    return ToString(highest+1);
+}
+
+pub fn copy_identity(item:string,id:string,next:string)->string{
+    var added=set(item,"id",next);
+    // The scene cooker has legacy material defaults keyed to ID 1.
+    if((id=="1" || next=="1") && str(item,"mesh")!="empty" && raw(item,"material")==""){
+        var layer="0";var flag="false";
+        if(id=="1"){layer="1";flag="true";}
+        if(raw(item,"layer")==""){added=set(added,"layer",layer).Trim();}
+        if(raw(item,"spin")==""){added=set(added,"spin",flag).Trim();}
+        if(raw(item,"tint")==""){added=set(added,"tint",flag).Trim();}
+    }
+    return added;
+}
+fn copy_node(item:string,id:string,next:string)->string{
+    var name=str(item,"name");
+    if(name.Len()>76){name=name.Substr(0,76);}
+    return set(copy_identity(item,id,next),"name",quote(name+" (1)"));
+}
+
+// Whitelist the creation commands, never arbitrary model paths or menu text.
+pub fn primitive(op:string)->bool{
+    return op=="Cube" || op=="Plane" || op=="Pyramid";
+}
+
+// A one-row command and a multi-selection share the same validation,
+// subtree expansion, duplicate names and undo candidate.
+pub fn structure(s:string,id:string,op:string)->string{
+    let ids:List<string> = List.New();
+    ids.Push(id);
+    if(!primitive(op)){return batch_structure(s,ids,op).text;}
+    let nodes:List<SceneNode> = List.New();
+    let chosen:Map<string,int32> = Map.New();
+    if(!selected_rows(s,ids,nodes,chosen) || nodes.Len()>=4096){return "";}
+    var anchor:int32=0;
+    var high:int64=0;
+    var i:int32=0;
+    while(i<nodes.Len()){
+        let key=nodes.Get(i).id;
+        if(key==id){anchor=i;}
+        high=Math.Imax(high,ParseI64(key));i+=1;
+    }
+    if(high>=2147483647){return "";}
+    let offset=nodes.Get(root_tail(nodes,anchor)).hi;
+    // Keep new primitives static even if next is legacy actor ID 1.
+    let added="\{\"id\":"+ToString(high+1)+",\"name\":\""+op+"\",\"mesh\":\""+op.ToLower()+"\",\"position\":[0,0,0],\"scale\":[1,1,1],\"rgb\":\"CCCCCC\",\"layer\":0,\"spin\":false,\"tint\":false\}";
+    var sep=",\n    ";
+    if(s.Contains("\r\n")){sep=",\r\n    ";}
+    if(s.Len()+sep.Len()+added.Len()>65536){return "";}
+    return replace(s,new Span{lo:offset,hi:offset},sep+added);
+}
+
+pub class Batch { text:string; ids:List<string>; }
+fn rejected_batch()->Batch{
+    let none:List<string> = List.New();
+    return new Batch{text:"",ids:none};
+}
+
+// Property edits affect just the explicit IDs, never inherited descendants.
+fn patch_scene(s:string,ids:List<string>,key:string,axis:int32,token:string,values:List<string>)->string{
+    let selected:Map<string,int32> = Map.New();
+    let nodes:List<SceneNode> = List.New();
+    if(!selected_rows(s,ids,nodes,selected)){return "";}
+    let out:List<string> = List.New();
+    var start:int32=0;
+    var i:int32=0;
+    while(i<nodes.Len()){
+        let n=nodes.Get(i);
+        if(selected.Has(n.id)){
+            if(key=="rgb" && (n.mesh=="empty" || raw(n.text,"material")!="")){return "";}
+            if(key=="active"){
+                let old=raw(n.text,key);
+                // Omission means true. Leave such rows byte-identical even
+                // in a mixed selection with other rows that need editing.
+                if(old==token || (old=="" && token=="true")){i+=1;continue;}
+            }
+            var value=token;
+            if(values.Len()>0){value=values.Get(selected.Get(n.id));}
+            if(axis>=0){
+                value=splice_axis(raw(n.text,key),key,axis,token);
+                if(value==""){return "";}
+            }
+            let changed=set(n.text,key,value).Trim();
+            if(!valid(changed)){return "";}
+            out.Push(s.Substr(start,n.lo-start));
+            out.Push(changed);
+            start=n.hi;
+        }
+        i+=1;
+    }
+    if(start==0){return s;}
+    out.Push(s.Substr(start,s.Len()-start));
+    let text=out.Join("");
+    if(text.Len()>65536){return "";}
+    return hierarchy_checked(text);
+}
+
+// Use the explicit IDs, not subtree_ids: toggling a group must retain
+// every descendant's own active flag, including explicitly false ones.
+pub fn set_active(s:string,ids:List<string>,enabled:bool)->string{
+    var token="false";
+    if(enabled){token="true";}
+    let none:List<string> = List.New();
+    return patch_scene(s,ids,"active",-1,token,none);
+}
+
+pub fn batch_edit(s:string,ids:List<string>,field:string,value:string)->string{
+    let none:List<string> = List.New();
+    if(field=="name" || field=="rgb" || field=="actor" || field=="yaw"){
+        let token=edit_token(field,value);
+        if(token==""){return "";}
+        return patch_scene(s,ids,field,-1,token,none);
+    }
+    if(field.Len()!=9 && field.Len()!=6){return "";}
+    let key=field.Substr(0,field.Len()-1);
+    if(key!="position" && key!="scale"){return "";}
+    let axis="XYZ".IndexOf(field.Substr(field.Len()-1,1)) as int32;
+    var minimum=-10000.0;
+    if(key=="scale"){minimum=0.0001;}
+    if(axis<0 || !scalar(value.Trim(),minimum)){return "";}
+    return patch_scene(s,ids,key,axis,value.Trim(),none);
+}
+
+fn remove_branches(s:string,nodes:List<SceneNode>,spans:List<Span>)->Batch{
+    let out:List<string> = List.New();
+    let focus:List<string> = List.New();
+    var last="";
+    var i:int32=0;
+    var k:int32=0;
+    out.Push(s.Substr(0,nodes.Get(0).lo));
+    while(i<nodes.Len()){
+        if(k<spans.Len() && spans.Get(k).lo==i){
+            i=spans.Get(k).hi;
+            k+=1;
+        }else{
+            // Retain the separator immediately preceding each survivor.
+            let n=nodes.Get(i);
+            if(last!=""){
+                let prev=nodes.Get(i-1).hi;
+                out.Push(s.Substr(prev,n.lo-prev));
+            }
+            out.Push(n.text);
+            if(k>0 && focus.Len()==0){focus.Push(n.id);}
+            last=n.id;
+            i+=1;
+        }
+    }
+    if(last==""){return rejected_batch();}
+    if(focus.Len()==0){focus.Push(last);}
+    let end=nodes.Get(nodes.Len()-1).hi;
+    out.Push(s.Substr(end,s.Len()-end));
+    let text=out.Join("");
+    if(hierarchy_checked(text)==""){return rejected_batch();}
+    return new Batch{text:text,ids:focus};
+}
+
+fn duplicate_branches(s:string,nodes:List<SceneNode>,spans:List<Span>)->Batch{
+    var count:int32=0;
+    var k:int32=0;
+    while(k<spans.Len()){
+        let span=spans.Get(k);
+        count+=span.hi-span.lo;
+        k+=1;
+    }
+    if(nodes.Len()+count>4096){return rejected_batch();}
+    let used:Map<string,int32> = Map.New();
+    let counters:Map<string,int32> = Map.New();
+    var high:int64=0;
+    var i:int32=0;
+    while(i<nodes.Len()){
+        let n=nodes.Get(i);
+        high=Math.Imax(high,ParseI64(n.id));
+        used.Set(n.pose.parent+"/"+str(n.text,"name"),1);
+        i+=1;
+    }
+    if(high>2147483647-(count as int64)){return rejected_batch();}
+    var sep=",\n    ";
+    if(s.Contains("\r\n")){sep=",\r\n    ";}
+    let out:List<string> = List.New();
+    let focus:List<string> = List.New();
+    let remap:Map<string,int32> = Map.New();
+    var start:int32=0;
+    var budget=65536-s.Len();
+    k=0;
+    while(k<spans.Len()){
+        let span=spans.Get(k);
+        let end=nodes.Get(span.hi-1).hi;
+        out.Push(s.Substr(start,end-start));
+        start=end;
+        i=span.lo;
+        while(i<span.hi){
+            let n=nodes.Get(i);
+            if(!paste_material_ok(fields(n.text))){return rejected_batch();}
+            high+=1;
+            let next=ToString(high);
+            var copy=copy_identity(n.text,n.id,next);
+            var before=sep;
+            if(i==span.lo){
+                // The leading row stays under its original parent.
+                let name=unique_name(n.pose.parent+"/",str(n.text,"name"),used,counters);
+                if(name==""){return rejected_batch();}
+                copy=set(copy,"name",quote(name));
+                focus.Push(next);
+            }else{
+                // Each internal parent was visited earlier in this branch.
+                // Only the two ID tokens change; keep descendant names,
+                // local transforms, extension fields and separators literal.
+                if(!remap.Has(n.pose.parent)){return rejected_batch();}
+                copy=set(copy,"parent",ToString(remap.Get(n.pose.parent)));
+                let prev=nodes.Get(i-1).hi;
+                before=s.Substr(prev,n.lo-prev);
+            }
+            budget-=before.Len()+copy.Len();
+            if(budget<0){return rejected_batch();}
+            remap.Set(n.id,high as int32);
+            out.Push(before);out.Push(copy);
+            i+=1;
+        }
+        k+=1;
+    }
+    out.Push(s.Substr(start,s.Len()-start));
+    let text=out.Join("");
+    if(!scene_ok(text)){return rejected_batch();}
+    return new Batch{text:text,ids:focus};
+}
+
+pub fn batch_structure(s:string,ids:List<string>,op:string)->Batch{
+    if(op!="Duplicate" && op!="Delete"){return rejected_batch();}
+    let nodes:List<SceneNode> = List.New();
+    let chosen:Map<string,int32> = Map.New();
+    if(!selected_rows(s,ids,nodes,chosen)){return rejected_batch();}
+    let spans=branches(nodes,chosen);
+    if(op=="Delete"){return remove_branches(s,nodes,spans);}
+    return duplicate_branches(s,nodes,spans);
+}
+
+// A group handle supplies one final transform per selected ID, in selection
+// order, not document order. Keep the original decimal spelling and validate
+// the entire input before constructing a single document candidate.
+pub fn batch_values(s:string,ids:List<string>,field:string,values:List<string>)->string{
+    if(field!="position" && field!="scale" && field!="yaw"){return "";}
+    if(ids.Len()<1 || ids.Len()>4096 || values.Len()!=ids.Len()){return "";}
+    let tokens:List<string> = List.New();
+    var available:int32=65536;
+    var i:int32=0;
+    while(i<values.Len()){
+        let value=values.Get(i);
+        if(value.Len()>available){return "";}
+        let token=edit_token(field,value);
+        if(token==""){return "";}
+        tokens.Push(token);
+        available-=token.Len();
+        i+=1;
+    }
+    return patch_scene(s,ids,field,-1,"",tokens);
+}
+
+// A row command never trusts a filtered row index or a stale selection.
+// Resolve the entire set against the same immutable source before editing.
+fn selected_rows(s:string,ids:List<string>,nodes:List<SceneNode>,chosen:Map<string,int32>)->bool{
+    if(s.Len()>65536 || ids.Len()<1 || ids.Len()>4096){return false;}
+    var i:int32=0;
+    while(i<ids.Len()){
+        let id=ids.Get(i);
+        if(!node_id(id) || chosen.Has(id)){return false;}
+        chosen.Set(id,i);
+        i+=1;
+    }
+    if(!index_scene(s,nodes) || ids.Len()>nodes.Len()){return false;}
+    var matches:int32=0;
+    i=0;
+    while(i<nodes.Len()){
+        if(chosen.Has(nodes.Get(i).id)){matches+=1;}
+        i+=1;
+    }
+    return matches==ids.Len();
+}
+
+// Separators belong to array slots, not objects. Keep every other byte of
+// the document in place, even for mixed single-line / multiline formatting.
+fn permute_rows(s:string,nodes:List<SceneNode>,order:List<int32>,changed:int32)->string{
+    let out:List<string> = List.New();
+    var start:int32=0;
+    var i:int32=0;
+    while(i<nodes.Len()){
+        if(order.Get(i)!=i || i==changed){
+            let slot=nodes.Get(i);
+            out.Push(s.Substr(start,slot.lo-start));
+            out.Push(nodes.Get(order.Get(i)).text);
+            start=slot.hi;
+        }
+        i+=1;
+    }
+    if(start==0){return "";}
+    out.Push(s.Substr(start,s.Len()-start));
+    let candidate=out.Join("");
+    if(candidate.Len()>65536){return "";}
+    return hierarchy_checked(candidate);
+}
+
+fn linked(nodes:List<SceneNode>,index:int32)->bool{
+    return nodes.Get(index).pose.depth!=0 || (index+1<nodes.Len() && nodes.Get(index+1).pose.depth!=0);
+}
+// New primitives and clipboard snapshots are roots. Insert them after
+// the selected root's entire subtree, never in the middle of its children.
+fn root_tail(nodes:List<SceneNode>,index:int32)->int32{
+    var i=index;
+    while(i+1<nodes.Len() && nodes.Get(i+1).pose.depth>0){i+=1;}
+    return i;
+}
+fn subtree_end(nodes:List<SceneNode>,index:int32)->int32{
+    let depth=nodes.Get(index).pose.depth;
+    var end=index+1;
+    while(end<nodes.Len() && nodes.Get(end).pose.depth>depth){end+=1;}
+    return end;
+}
+
+// Each span is a half-open interval of document row indices. Jumping over
+// the whole branch naturally coalesces nested selections without sorting.
+fn branches(nodes:List<SceneNode>,chosen:Map<string,int32>)->List<Span>{
+    let spans:List<Span> = List.New();
+    var i:int32=0;
+    while(i<nodes.Len()){
+        if(chosen.Has(nodes.Get(i).id)){
+            let end=subtree_end(nodes,i);
+            spans.Push(new Span{lo:i,hi:end});
+            i=end;
+        }else{i+=1;}
+    }
+    return spans;
+}
+fn actor_token(n:SceneNode)->string{
+    let actor=raw(n.text,"actor");
+    if(actor==""){return "0";}
+    return actor;
+}
+fn empty_name(nodes:List<SceneNode>,parent:string)->string{
+    let names:Map<string,int32> = Map.New();
+    var i:int32=0;
+    while(i<nodes.Len()){
+        let n=nodes.Get(i);
+        if(n.pose.parent==parent){names.Set(str(n.text,"name"),1);}
+        i+=1;
+    }
+    if(!names.Has("GameObject")){return "GameObject";}
+    let counters:Map<string,int32> = Map.New();
+    return paste_name("GameObject",names,counters);
+}
+
+// New group axes coincide with the old parent frame: subtracting the
+// pivot locally is the entire inverse. Never decompose a world matrix or
+// round-trip source yaw, scale, or any descendant fields.
+fn relative_position(position:string,pivot:List<string>)->string{
+    let components=parts(position);
+    var i:int32=0;
+    while(i<3){
+        let origin=ParseF64(pivot.Get(i));
+        if(origin!=0.0){
+            let value=ParseF64(components.Get(i))-origin;
+            if(!within(value,-10000.0)){return "";}
+            components.Set(i,pose_decimal(value));
+        }
+        i+=1;
+    }
+    return "["+components.Join(",")+"]";
+}
+
+// Insert at the first selected row. Preserve each selected subtree as a
+// single run and collect interleaved unselected siblings after the group.
+fn group_branches(s:string,nodes:List<SceneNode>,spans:List<Span>,added:string,id:string,origin:string,sep:string)->string{
+    let pivot=parts(origin);
+    let body:List<string> = List.New();
+    let rest:List<string> = List.New();
+    body.Push(s.Substr(0,nodes.Get(spans.Get(0).lo).lo));
+    body.Push(added);body.Push(sep);
+    var end:int32=0;
+    var k:int32=0;
+    while(k<spans.Len()){
+        let span=spans.Get(k);
+        let n=nodes.Get(span.lo);
+        if(k>0){
+            let prev=nodes.Get(span.lo-1).hi;
+            rest.Push(s.Substr(end,prev-end));
+            body.Push(s.Substr(prev,n.lo-prev));
+        }
+        let position=relative_position(raw(n.text,"position"),pivot);
+        if(position==""){return "";}
+        body.Push(set(set(n.text,"position",position),"parent",id).Trim());
+        end=nodes.Get(span.hi-1).hi;
+        body.Push(s.Substr(n.hi,end-n.hi));
+        k+=1;
+    }
+    rest.Push(s.Substr(end,s.Len()-end));
+    return body.Join("")+rest.Join("");
+}
+
+pub fn create_empty(s:string,ids:List<string>,active:string,op:string)->Batch{
+    if(s.Len()>65536 || (op!="Empty" && op!="EmptyChild" && op!="EmptyParent")){return rejected_batch();}
+    let nodes:List<SceneNode> = List.New();
+    let chosen:Map<string,int32> = Map.New();
+    if(ids.Len()==0){
+        if(op!="Empty" || active!="" || !index_scene(s,nodes)){return rejected_batch();}
+    }else if(!selected_rows(s,ids,nodes,chosen) || !chosen.Has(active)){return rejected_batch();}
+    if(nodes.Len()>=4096){return rejected_batch();}
+    var high:int64=0;
+    var anchor=nodes.Len()-1;
+    var i:int32=0;
+    while(i<nodes.Len()){
+        let key=nodes.Get(i).id;
+        if(key==active){anchor=i;}
+        high=Math.Imax(high,ParseI64(key));i+=1;
+    }
+    if(high>=2147483647){return rejected_batch();}
+    let id=ToString(high+1);
+    var parent="";
+    var actor="0";
+    var position="[0,0,0]";
+    var spans:List<Span> = List.New();
+    if(op=="EmptyChild"){
+        parent=active;
+        actor=actor_token(nodes.Get(anchor));
+    }else if(op=="EmptyParent"){
+        spans=branches(nodes,chosen);
+        let first=nodes.Get(spans.Get(0).lo);
+        parent=first.pose.parent;
+        actor=actor_token(first);
+        i=0;
+        while(i<spans.Len()){
+            let span=spans.Get(i);
+            let n=nodes.Get(span.lo);
+            if(n.pose.parent!=parent || actor_token(n)!=actor){return rejected_batch();}
+            if(span.lo<=anchor && anchor<span.hi){position=raw(n.text,"position");}
+            i+=1;
+        }
+    }
+    let name=empty_name(nodes,parent);
+    if(name==""){return rejected_batch();}
+    var link="";
+    if(parent!=""){link=",\"parent\":"+parent;}
+    let added="\{\"id\":"+id+",\"name\":"+quote(name)+",\"mesh\":\"empty\",\"position\":"+position+
+        ",\"scale\":[1,1,1],\"actor\":"+actor+link+"\}";
+    var sep=",\n    ";
+    if(s.Contains("\r\n")){sep=",\r\n    ";}
+    var text="";
+    if(op=="EmptyParent"){
+        text=group_branches(s,nodes,spans,added,id,position,sep);
+    }else{
+        var at=root_tail(nodes,anchor);
+        if(op=="EmptyChild"){at=subtree_end(nodes,anchor)-1;}
+        let offset=nodes.Get(at).hi;
+        text=replace(s,new Span{lo:offset,hi:offset},sep+added);
+    }
+    // Validate every inherited pose, including formerly legal descendants
+    // that could exceed the depth limit, before exposing any selected ID.
+    if(text=="" || text.Len()>65536 || !scene_ok(text)){return rejected_batch();}
+    let focus:List<string> = List.New();
+    focus.Push(id);
+    return new Batch{text:text,ids:focus};
+}
+
+pub fn subtree_rows(s:string,ids:List<string>)->List<SceneNode>{
+    let result:List<SceneNode> = List.New();
+    let chosen:Map<string,int32> = Map.New();
+    let nodes:List<SceneNode> = List.New();
+    if(!selected_rows(s,ids,nodes,chosen)){return result;}
+    let spans=branches(nodes,chosen);
+    var k:int32=0;
+    while(k<spans.Len()){
+        let span=spans.Get(k);
+        var i=span.lo;
+        while(i<span.hi){result.Push(nodes.Get(i));i+=1;}
+        k+=1;
+    }
+    return result;
+}
+pub fn subtree_ids(s:string,ids:List<string>)->List<string>{
+    let result:List<string> = List.New();
+    let nodes=subtree_rows(s,ids);
+    var i:int32=0;
+    while(i<nodes.Len()){result.Push(nodes.Get(i).id);i+=1;}
+    return result;
+}
+
+// Shared by drag, copy and cut. Use the unrounded captured pose directly;
+// serializing world coordinates before inversion magnifies rounding on
+// small parents. Equal parent IDs alone do not prove an unchanged frame.
+pub fn attach_pose(item:string,w:World,nodes:List<SceneNode>,target:int32,local:bool)->string{
+    if(target< -1 || target>=nodes.Len()){return "";}
+    if(target<0 && w.parent==""){return item;}
+    var key="null";
+    if(target>=0){key=nodes.Get(target).id;}
+    var text=item;
+    if(w.parent!=key){text=set(text,"parent",key).Trim();}
+    if(local){return text;}
+    var position="";
+    var scale="";
+    var yaw="";
+    if(target>=0){
+        let p=nodes.Get(target).pose;
+        if(p.sx!=p.sz){return "";}
+        position=inverse_position(p,w.px,w.py,w.pz);
+        scale=pose_vector(w.sx/p.sx,w.sy/p.sy,w.sz/p.sz,0.0001);
+        yaw=inverse_yaw(p,w.yaw);
+    }else{
+        position=world_value(w,"position");
+        scale=world_value(w,"scale");
+        yaw=world_value(w,"yaw");
+    }
+    if(position=="" || scale=="" || yaw==""){return "";}
+    text=set(text,"position",position);
+    text=set(text,"scale",scale);
+    if(yaw!="0" || raw(text,"yaw")!=""){text=set(text,"yaw",yaw).Trim();}
+    return text;
+}
+
+// Only the leading row changes its local pose. Descendants retain every
+// token. Evaluate the complete candidate, including bounds on descendants,
+// before exposing it to the undo stack.
+pub fn reparent(s:string,id:string,parent:string)->string{
+    if(s.Len()>65536 || id==parent || !node_id(id) || (parent!="" && !node_id(parent))){return "";}
+    let nodes:List<SceneNode> = List.New();
+    if(!index_scene(s,nodes)){return "";}
+    var at:int32=-1;
+    var target:int32=-1;
+    var i:int32=0;
+    while(i<nodes.Len()){
+        if(nodes.Get(i).id==id){at=i;}
+        if(nodes.Get(i).id==parent){target=i;}
+        i+=1;
+    }
+    if(at<0 || (parent!="" && target<0)){return "";}
+    let n=nodes.Get(at);
+    let w=n.pose;
+    let end=subtree_end(nodes,at);
+    if(w.parent==parent || (target>=at && target<end)){return "";}
+    var gap=nodes.Len();
+    if(target>=0){gap=subtree_end(nodes,target);}
+    n.text=attach_pose(n.text,w,nodes,target,false);
+    if(n.text==""){return "";}
+    let order:List<int32> = List.New();
+    i=0;
+    while(i<=nodes.Len()){
+        if(i==gap){
+            var j=at;
+            while(j<end){order.Push(j);j+=1;}
+        }
+        if(i<nodes.Len() && (i<at || i>=end)){order.Push(i);}
+        i+=1;
+    }
+    return permute_rows(s,nodes,order,at);
+}
+
+// Find the common parent of the highest selected nodes. Skipping entire
+// selected branches ignores selected descendants without mutating the
+// selection; an unrelated selection in another branch invalidates the move.
+fn sibling_head(nodes:List<SceneNode>,chosen:Map<string,int32>)->int32{
+    var head:int32=-1;
+    var i:int32=0;
+    while(i<nodes.Len()){
+        let n=nodes.Get(i);
+        if(chosen.Has(n.id)){
+            if(head<0){head=i;}
+            else if(n.pose.parent!=nodes.Get(head).pose.parent){return -1;}
+            i=subtree_end(nodes,i);
+        }else{i+=1;}
+    }
+    return head;
+}
+
+// Keep source indices (not row text) in the permutation. A sibling is a
+// whole preorder interval; neither a drop nor a key may split that interval.
+fn move_siblings(s:string,ids:List<string>,op:string,value:int64)->string{
+    let nodes:List<SceneNode> = List.New();
+    let chosen:Map<string,int32> = Map.New();
+    if(!selected_rows(s,ids,nodes,chosen)){return "";}
+    let head=sibling_head(nodes,chosen);
+    if(head<0){return "";}
+    let depth=nodes.Get(head).pose.depth;
+    var first=head;
+    while(first>0 && nodes.Get(first-1).pose.depth>=depth){first-=1;}
+    let roots:List<int32> = List.New();
+    var end=first;
+    while(end<nodes.Len() && nodes.Get(end).pose.depth>=depth){
+        roots.Push(end);
+        end=subtree_end(nodes,end);
+    }
+    if(roots.Len()<2){return "";}
+    var sorted:List<int32> = List.New();
+    var i:int32=0;
+    if(op=="nudge"){
+        // Bubble each unselected neighbour past one selected run. Processing
+        // from the destination edge prevents wrapping or merging runs early.
+        sorted=roots;
+        let step=value as int32;
+        i=1;
+        if(step==1){i=roots.Len()-2;}
+        while(i>=0 && i<roots.Len()){
+            let here=sorted.Get(i);
+            let other=sorted.Get(i+step);
+            if(chosen.Has(nodes.Get(here).id) && !chosen.Has(nodes.Get(other).id)){
+                sorted.Set(i+step,here);
+                sorted.Set(i,other);
+            }
+            i-=step;
+        }
+    }else{
+        var gap=value;
+        if(op=="first"){gap=first as int64;}
+        if(op=="last"){gap=end as int64;}
+        // Only an original sibling boundary is a valid drop. The boundary
+        // after the last child may also precede a shallower unrelated node.
+        while(i<=roots.Len()){
+            var at=end;
+            if(i<roots.Len()){at=roots.Get(i);}
+            if(at==gap){
+                var j:int32=0;
+                while(j<roots.Len()){
+                    let row=roots.Get(j);
+                    if(chosen.Has(nodes.Get(row).id)){sorted.Push(row);}
+                    j+=1;
+                }
+            }
+            if(i<roots.Len() && !chosen.Has(nodes.Get(at).id)){sorted.Push(at);}
+            i+=1;
+        }
+        if(sorted.Len()!=roots.Len()){return "";}
+    }
+    let order:List<int32> = List.New();
+    i=0;
+    while(i<first){order.Push(i);i+=1;}
+    i=0;
+    while(i<sorted.Len()){
+        var j=sorted.Get(i);
+        let limit=subtree_end(nodes,j);
+        while(j<limit){order.Push(j);j+=1;}
+        i+=1;
+    }
+    i=end;
+    while(i<nodes.Len()){order.Push(i);i+=1;}
+    return permute_rows(s,nodes,order,-1);
+}
+
+pub fn reorder(s:string,ids:List<string>,gap:int64)->string{
+    if(gap<0 || gap>4096){return "";}
+    return move_siblings(s,ids,"gap",gap);
+}
+pub fn nudge(s:string,ids:List<string>,direction:int64)->string{
+    if(direction!=-1 && direction!=1){return "";}
+    return move_siblings(s,ids,"nudge",direction);
+}
+pub fn sibling_edge(s:string,ids:List<string>,last:bool)->string{
+    if(last){return move_siblings(s,ids,"last",0);}
+    return move_siblings(s,ids,"first",0);
+}
+
+pub fn copy_rows(s:string,ids:List<string>)->List<string>{
+    let items:List<string> = List.New();
+    let nodes:List<SceneNode> = List.New();
+    let chosen:Map<string,int32> = Map.New();
+    if(!selected_rows(s,ids,nodes,chosen)){return items;}
+    var i:int32=0;
+    while(i<nodes.Len()){
+        let n=nodes.Get(i);
+        if(chosen.Has(n.id)){
+            if(linked(nodes,i)){items.Clear();return items;}
+            items.Push(n.text);
+        }
+        i+=1;
+    }
+    return items;
+}
+
+pub fn paste_name(name:string,used:Map<string,int32>,counters:Map<string,int32>)->string{
+    return unique_name("",name,used,counters);
+}
+fn unique_name(scope:string,name:string,used:Map<string,int32>,counters:Map<string,int32>)->string{
+    // Pasting a copy of "Cube (1)" should yield "Cube (2)", not a chain
+    // of suffixes. Include digits and the delimiter within the 80-char cap.
+    var base=name;
+    if(name.EndsWith(")")){
+        var j=name.Len()-2;
+        while(j>0 && "0123456789".Contains(name.Substr(j,1))){j-=1;}
+        if(j>1 && j<name.Len()-2 && name.Substr(j-1,2)==" ("){base=name.Substr(0,j-1);}
+    }
+    if(base.Len()>76){base=base.Substr(0,76);}
+    var number:int32=1;
+    if(counters.Has(scope+base)){number=counters.Get(scope+base);}
+    while(number<=4096){
+        let suffix=" ("+ToString(number)+")";
+        var prefix=base;
+        if(base.Len()+suffix.Len()>80){prefix=base.Substr(0,80-suffix.Len());}
+        let candidate=prefix+suffix;
+        if(!used.Has(scope+candidate)){
+            used.Set(scope+candidate,1);
+            counters.Set(scope+base,number+1);
+            return candidate;
+        }
+        number+=1;
+    }
+    return "";
+}
+
+// Require cookable material overrides only for incoming rows. Opening a
+// legacy document must still work so the author can repair it in place.
+pub fn paste_material_ok(item:Fields)->bool{
+    if(field(item,"material")!=""){return detached(item);}
+    let layer=field(item,"layer");
+    let spin=field(item,"spin");
+    let tint=field(item,"tint");
+    // read-scene accepts JSON integer -0 as Int64 zero, but not 0.0.
+    return (layer=="" || layer=="-0" || uint(layer,0,64)) &&
+    (spin=="" || spin=="true" || spin=="false") &&
+    (tint=="" || tint=="true" || tint=="false");
+}
+
+pub fn paste_rows(s:string,items:List<string>,anchor:string)->Batch{
+    if(s.Len()>65536 || items.Len()==0 || items.Len()>=4096){return rejected_batch();}
+    let nodes:List<SceneNode> = List.New();
+    if(!index_scene(s,nodes) || nodes.Len()+items.Len()>4096){return rejected_batch();}
+    let used:Map<string,int32> = Map.New();
+    let counters:Map<string,int32> = Map.New();
+    var highest:int64=0;
+    var at:int32=-1;
+    if(anchor==""){at=nodes.Len()-1;}
+    var i:int32=0;
+    while(i<nodes.Len()){
+        let n=nodes.Get(i);
+        if(n.id==anchor){at=i;}
+        highest=Math.Imax(highest,ParseI64(n.id));
+        used.Set(str(n.text,"name"),1);
+        i+=1;
+    }
+    if(at<0){return rejected_batch();}
+    at=root_tail(nodes,at);
+
+    // The snapshot can outlive its source rows. Reserve their IDs too so
+    // pasting a deleted node cannot reattach its old per-ID visibility.
+    let seen:Map<string,int32> = Map.New();
+    let oldIds:List<string> = List.New();
+    var budget:int32=65536;
+    i=0;
+    while(i<items.Len()){
+        let item=items.Get(i);
+        if(item.Len()>budget || !valid(item)){return rejected_batch();}
+        budget-=item.Len();
+        let f=fields(item);
+        let id=field(f,"id");
+        if(!valid_item(f,id) || parent_id(f)!="" || !paste_material_ok(f) || seen.Has(id)){return rejected_batch();}
+        seen.Set(id,1);
+        oldIds.Push(id);
+        highest=Math.Imax(highest,ParseI64(id));
+        i+=1;
+    }
+    if(highest>2147483647-(items.Len() as int64)){return rejected_batch();}
+    let end=nodes.Get(at).hi;
+    var sep=",\n    ";
+    if(s.Contains("\r\n")){sep=",\r\n    ";}
+    if(at+1<nodes.Len()){sep=s.Substr(end,nodes.Get(at+1).lo-end);}
+    else if(at>0){
+        let prev=nodes.Get(at-1).hi;
+        sep=s.Substr(prev,nodes.Get(at).lo-prev);
+    }
+    let inserted:List<string> = List.New();
+    let ids:List<string> = List.New();
+    budget=65536-s.Len();
+    i=0;
+    while(i<items.Len()){
+        let original=items.Get(i);
+        let name=paste_name(str(original,"name"),used,counters);
+        if(name==""){return rejected_batch();}
+        highest+=1;
+        let next=ToString(highest);
+        let added=set(copy_node(original,oldIds.Get(i),next),"name",quote(name));
+        budget-=sep.Len()+added.Len();
+        if(budget<0){return rejected_batch();}
+        inserted.Push(sep);
+        inserted.Push(added);
+        ids.Push(next);
+        i+=1;
+    }
+    let text=replace(s,new Span{lo:end,hi:end},inserted.Join(""));
+    if(!scene_ok(text)){return rejected_batch();}
+    return new Batch{text:text,ids:ids};
+}

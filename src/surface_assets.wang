@@ -1,0 +1,117 @@
+// One read-only texture set shared by the two edit-mode views. prepare and
+// dispose run on the UI thread with a current GL context, outside draw batches.
+import gui;
+import "browser.wang" as browser;
+import "material_catalog.wang" as maps;
+import "source.wang" as src;
+@version("1")
+
+pub class Surfaces {
+    tint:int64; sunX:float64; sunY:float64; sunZ:float64; intensity:float64; ambient:float64;
+    error:string;
+    files:maps.Watch; layers:List<gui.Texture>; off:gui.Texture;
+}
+pub fn empty()->Surfaces{
+    return new Surfaces{tint:-1,sunX:0.0,sunY:-1.0,sunZ:0.0,intensity:0.0,ambient:1.0,error:"",
+        files:maps.watch(""),layers:List.New(),off:gui.blank()};
+}
+// Layer 0 is Off, not a fallback to the first image. Off and unknown IDs
+// return a shared zero handle so draws never allocate or touch the filesystem.
+pub fn valid(a:Surfaces,layer:int64)->bool{
+    return layer>0 && layer<=a.layers.Len() && a.layers.Get((layer-1) as int32).image.id!=0;
+}
+pub fn texture(a:Surfaces,layer:int64)->gui.Texture{
+    if(!valid(a,layer)){return a.off;}
+    return a.layers.Get((layer-1) as int32);
+}
+pub fn changed(a:Surfaces)->bool{return maps.changed(a.files);}
+
+fn clear(a:Surfaces,message:string){
+    while(a.layers.Len()>0){gui.release_texture(a.layers.Pop());}
+    a.tint=-1;a.error=message;
+    a.sunX=0.0;a.sunY=-1.0;a.sunZ=0.0;a.intensity=0.0;a.ambient=1.0;
+}
+pub fn dispose(a:Surfaces){
+    clear(a,"");
+    a.files=maps.watch("");
+}
+
+fn between(text:string,lo:float64,hi:float64)->bool{
+    if(!src.decimal(text)){return false;}
+    let n=ParseF64(text);
+    return n>=lo && n<=hi;
+}
+// Same vector bounds and nonzero direction as read-scene.ps1. Keep the
+// authored sign: the shader evaluates dot(normal, -sun.direction).
+pub fn lighting(a:Surfaces,source:string)->bool{
+    if(source.Len()>65536 || !src.valid(source)){return false;}
+    let sun=src.fields(src.raw(source,"sun"));
+    let direction=src.parts(src.field(sun,"direction"));
+    let power=src.field(sun,"intensity");
+    let ambient=src.field(sun,"ambient");
+    if(sun.names.Len()!=3 || direction.Len()!=3 ||
+       !between(power,0.0,8.0) || !between(ambient,0.0,1.0)){return false;}
+    var i:int32=0;
+    while(i<3){
+        if(!between(direction.Get(i),-10000.0,10000.0)){return false;}
+        i+=1;
+    }
+    let x=ParseF64(direction.Get(0));
+    let y=ParseF64(direction.Get(1));
+    let z=ParseF64(direction.Get(2));
+    let length=Math.Sqrt(x*x+y*y+z*z);
+    if(length==0.0){return false;}
+    a.sunX=x/length;a.sunY=y/length;a.sunZ=z/length;
+    a.intensity=ParseF64(power);a.ambient=ParseF64(ambient);
+    return true;
+}
+
+fn uploaded(t:gui.Texture,w:int64,h:int64)->bool{
+    if(t.image.id==0 || t.width!=w || t.height!=h){return false;}
+    // texdecode leaves the new image bound. A name alone does not prove
+    // glTexImage2D allocated storage (notably on low-memory adapters).
+    let size=Ptr.Alloc(8);
+    let query=Ptr.Resolve("opengl32.dll","glGetTexLevelParameteriv");
+    Ptr.CallVoid(query,3553,0,4096,size);
+    Ptr.CallVoid(query,3553,0,4097,Ptr.Add(size,4));
+    let ok=Ptr.LoadI32(size)==w && Ptr.LoadI32(Ptr.Add(size,4))==h;
+    Ptr.Free(size);
+    return ok;
+}
+fn upload(a:Surfaces,c:maps.Catalog)->string{
+    let reader=browser.view();
+    reader.root=a.files.root;
+    var i:int32=1;
+    while(i<c.paths.Len()){
+        // Pin every ancestor for the decode. The catalog has already checked
+        // equal dimensions, <=2048 per axis and <=4M texels for the entire set.
+        // texdecode's "RGB" requests unmodified straight BGRA -> RGBA, not a
+        // single-channel visualization. This is not the Inspector thumbnail.
+        let image=browser.load_picture(reader,c.paths.Get(i),2048,"RGB");
+        a.layers.Push(image.tex);
+        if(image.width!=c.width || image.height!=c.height || !uploaded(image.tex,c.width,c.height)){
+            return "Cannot preview texture "+ToString(i);
+        }
+        i+=1;
+    }
+    if(changed(a)){return "Material files changed";}
+    a.tint=c.tint;
+    return "";
+}
+pub fn prepare(a:Surfaces,root:string,source:string,force:bool){
+    // Scene edits and undo can change the lighting without invalidating the
+    // project textures. Cache failures too, until a watched input changes.
+    let refresh=force || a.files.root!=root || a.files.paths.Len()==0;
+    if(refresh){clear(a,"");a.files=maps.watch(root);}
+    if(!lighting(a,source)){
+        dispose(a);a.error="Check scene sun";return;
+    }
+    if(!refresh){
+        if(a.error!=""){clear(a,a.error);}
+        return;
+    }
+    let c=maps.preview(a.files);
+    if(!c.valid){clear(a,c.error);return;}
+    let message=upload(a,c);
+    if(message!=""){clear(a,message);}
+}
