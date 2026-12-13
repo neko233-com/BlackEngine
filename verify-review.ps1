@@ -1,0 +1,43 @@
+#requires -Version 7.5
+param([string]$Engine="$PSScriptRoot/../BlackEngine",[string]$Wang="$PSScriptRoot/../wang/target/release/wang.exe")
+$ErrorActionPreference='Stop'
+$Engine=(Get-Item $Engine).FullName
+$old=$env:WANG_EXE
+Push-Location $PSScriptRoot
+try {
+    $env:WANG_EXE=(Get-Item $Wang).FullName
+    $out=[IO.Directory]::CreateDirectory("$PSScriptRoot/build/review-$([guid]::NewGuid().ToString('N'))").FullName
+    $project="$out/Demo"
+    & "$Engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $project
+    if ($LASTEXITCODE){throw 'Create failed'}
+    [IO.File]::WriteAllText("$project/.editor-disposable",'yes')
+    Copy-Item -Recurse examples/Editor $project
+    [void][IO.Directory]::CreateDirectory("$project/build/feed")
+    Add-Type -AssemblyName System.Drawing
+    $png="$project/assets/0-panel.png"
+    $bmp=[Drawing.Bitmap]::new(32,32)
+    $g=[Drawing.Graphics]::FromImage($bmp)
+    try {
+        $g.Clear([Drawing.Color]::FromArgb(38,59,88))
+        $g.DrawRectangle([Drawing.Pens]::Cyan,0,0,31,31)
+        $g.DrawRectangle([Drawing.Pens]::LightSteelBlue,3,3,25,25)
+        $g.FillRectangle([Drawing.Brushes]::Orange,1,1,4,4)
+        $g.FillEllipse([Drawing.Brushes]::SteelBlue,13,13,6,6)
+        $bmp.Save($png,[Drawing.Imaging.ImageFormat]::Png)
+    } finally {$g.Dispose();$bmp.Dispose()}
+    $hash=(Get-FileHash $png).Hash
+    if ((Get-FileHash "$Engine/src/ui/slice.wang").Hash -ne (Get-FileHash src/slice.wang).Hash) {throw 'Runtime and editor geometry drift'}
+    & $Wang build-bin tests/review.wang --backend native --no-plugins -o "$out/bin"
+    if ($LASTEXITCODE){throw 'Compile failed'}
+    Copy-Item -Recurse ../wang-gui/fonts/private "$out/bin/fonts"
+    & "$out/bin/BlackEngine-Editor.exe" $project $Engine $out |Tee-Object -FilePath "$out/report.log"
+    if ($LASTEXITCODE -or !(Select-String -LiteralPath "$out/report.log" -SimpleMatch 'Review PASS')){throw 'UI validation failed'}
+    if ((Get-FileHash $png).Hash -ne $hash) {throw 'Unexpected PNG edit'}
+    foreach ($file in Get-ChildItem "$out/*.bmp"){
+        $pic=[Drawing.Bitmap]::new($file.FullName)
+        try {$pic.Save("$out/$($file.BaseName).png",[Drawing.Imaging.ImageFormat]::Png)}
+        finally {$pic.Dispose()}
+    }
+    if ((Get-FileHash "$out/sliced.png").Hash -eq (Get-FileHash "$out/tiled.png").Hash) {throw 'Identical views'}
+    "Review evidence $out"
+} finally {$env:WANG_EXE=$old;Pop-Location}

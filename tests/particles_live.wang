@@ -1,0 +1,91 @@
+// Capture only the live child of this disposable Editor task. Keeping its
+// process handle open guards against restart and reuse of the displayed PID.
+import gui;
+import "../src/host.wang" as host;
+@version("1")
+
+fn user(name:string)->ptr{return Ptr.Resolve("user32.dll",name);}
+fn gdi(name:string)->ptr{return Ptr.Resolve("gdi32.dll",name);}
+fn kernel(name:string)->ptr{return Ptr.Resolve("kernel32.dll",name);}
+pub class Player { window:ptr; pid:int64; process:ptr; }
+pub fn player()->Player{return new Player{window:Ptr.Null(),pid:0,process:Ptr.Null()};}
+pub fn find(p:Player,t:host.TaskHandle)->bool{
+    let cls=gui.to_utf16("BlackEnginePlayer");
+    let info=Ptr.Alloc(8);
+    var win=Ptr.Null();
+    while(p.pid==0){
+        win=Ptr.CallPtr(user("FindWindowExW"),0,win,cls,0);
+        if(Ptr.IsNull(win)){break;}
+        if(Ptr.CallI32(user("GetWindowThreadProcessId"),win,info)!=0 &&
+           Ptr.CallI32(user("IsWindowVisible"),win)!=0){
+            let id=Ptr.LoadI32(info);
+            let child=Ptr.CallPtr(kernel("OpenProcess"),1052672,0,id);
+            if(!Ptr.IsNull(child)){
+                if(Ptr.CallI32(kernel("IsProcessInJob"),child,t.job,info)!=0 && Ptr.LoadI32(info)!=0){
+                    p.window=win;p.pid=id;p.process=child;
+                }else{Ptr.CallI32(kernel("CloseHandle"),child);}
+            }
+        }
+    }
+    Ptr.Free(cls);Ptr.Free(info);
+    return p.pid!=0;
+}
+pub fn verify(p:Player,t:host.TaskHandle){
+    let info=Ptr.Alloc(4);
+    Assert(host.running(t) && p.pid>0 && Ptr.CallI32(kernel("WaitForSingleObject"),p.process,0)==258);
+    Assert(Ptr.CallI32(kernel("IsProcessInJob"),p.process,t.job,info)!=0 && Ptr.LoadI32(info)!=0);
+    Assert(Ptr.CallI32(user("GetWindowThreadProcessId"),p.window,info)!=0 && Ptr.LoadI32(info)==p.pid);
+    Ptr.Free(info);
+}
+pub fn activate(p:Player,t:host.TaskHandle){
+    verify(p,t);
+    // Private message, as in the native --verify focus probe. No desktop
+    // input, foreground-window change or physical keyboard state mutation.
+    Assert(Ptr.CallI32(user("PostMessageW"),p.window,7,0,0)!=0);
+}
+pub fn stopped(p:Player){
+    Assert(Ptr.CallI32(kernel("WaitForSingleObject"),p.process,10000)==0);
+    Assert(Ptr.CallI32(kernel("CloseHandle"),p.process)!=0);
+}
+pub fn capture(p:Player,t:host.TaskHandle,path:string){
+    verify(p,t);
+    let rect=Ptr.Alloc(16);
+    Assert(Ptr.CallI32(user("GetClientRect"),p.window,rect)!=0);
+    let w=Ptr.LoadI32(Ptr.Add(rect,8));
+    let h=Ptr.LoadI32(Ptr.Add(rect,12));
+    Assert(w>=250 && h>=240 && w<=4096 && h<=4096);
+    let size=w*h*4;
+    let buf=Ptr.Alloc(size+54);
+    Ptr.StoreI32(buf,19778);
+    Ptr.StoreI32(Ptr.Add(buf,2),size+54);
+    Ptr.StoreI32(Ptr.Add(buf,10),54);
+    Ptr.StoreI32(Ptr.Add(buf,14),40);
+    Ptr.StoreI32(Ptr.Add(buf,18),w);
+    Ptr.StoreI32(Ptr.Add(buf,22),h);
+    Ptr.StoreI32(Ptr.Add(buf,26),2097153);
+    Ptr.StoreI32(Ptr.Add(buf,34),size);
+    let source=Ptr.CallPtr(user("GetDC"),p.window);
+    Assert(!Ptr.IsNull(source));
+    let dc=Ptr.CallPtr(gdi("CreateCompatibleDC"),source);
+    let bitmap=Ptr.CallPtr(gdi("CreateCompatibleBitmap"),source,w,h);
+    Assert(!Ptr.IsNull(dc) && !Ptr.IsNull(bitmap));
+    let old=Ptr.CallPtr(gdi("SelectObject"),dc,bitmap);
+    // Redirected WM_PAINT may expose the previous print surface on its
+    // first call. Prime the private target, then validate the next capture.
+    Assert(Ptr.CallI32(user("PrintWindow"),p.window,dc,3)!=0);
+    Time.SleepMs(120);
+    verify(p,t);
+    Assert(Ptr.CallI32(user("PrintWindow"),p.window,dc,3)!=0);
+    Ptr.CallPtr(gdi("SelectObject"),dc,old);
+    Assert(Ptr.CallI32(gdi("GetDIBits"),dc,bitmap,0,h,Ptr.Add(buf,54),Ptr.Add(buf,14),0)==h);
+    Ptr.CallI32(gdi("DeleteObject"),bitmap);
+    Ptr.CallI32(gdi("DeleteDC"),dc);
+    Ptr.CallI32(user("ReleaseDC"),p.window,source);
+    let dest=gui.to_utf16(path);
+    let file=Ptr.CallPtr(kernel("CreateFileW"),dest,1073741824,0,0,1,128,0);
+    Ptr.Free(dest);
+    Assert(Ptr.CallI32(kernel("WriteFile"),file,buf,size+54,rect,0)!=0 && Ptr.LoadI32(rect)==size+54);
+    Ptr.CallI32(kernel("CloseHandle"),file);
+    Ptr.Free(buf);Ptr.Free(rect);
+    Io.Println("GPU child="+ToString(p.pid)+" "+ToString(w)+"x"+ToString(h)+" "+path);
+}

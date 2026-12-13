@@ -1,0 +1,768 @@
+// Native disposable-project integration test, deliberately separate from the product.
+import "../src/host.wang" as host;
+import "../src/project.wang" as project;
+import "../src/workspace.wang" as editor;
+import "../src/layouts.wang" as sizes;
+import "../src/duo.wang" as duo;
+import gui;
+@version("1")
+fn pump(d:duo.Pair,s:editor.State,v:gui.Ui){
+    gui.poll(v);
+    Assert(!v.close);
+    editor.event(s,v);
+    editor.tick(s,v,false);
+    duo.tick(d,s,v);
+    if(v.dirty){editor.draw(s,v);}
+    Time.SleepMs(10);
+}
+fn action(d:duo.Pair,s:editor.State,v:gui.Ui,name:string){
+    if(name=="Duo"){
+        // This optional workflow is invoked by F6, not a permanent toolbar button.
+        Assert(Ptr.CallI32(Ptr.Resolve("user32.dll","PostMessageW"),v.host.hwnd,256,117,1)!=0);
+        var wait:int64=0;
+        while(wait<100){
+            pump(d,s,v);
+            if(v.key==117){return;}
+            wait+=1;
+        }
+        Panic("F6 not delivered");
+    }
+    var i:int32=0;
+    while(i<v.hits.Len()){
+        let h=v.hits.Get(i);
+        if(h.id==name){
+            Assert(Ptr.CallI32(Ptr.Resolve("user32.dll","PostMessageW"),v.host.hwnd,513,1,h.x+7+(h.y+8)*65536)!=0);
+            var n:int64=0;
+            while(n<100){
+                pump(d,s,v);
+                if(v.key==513){Assert(v.target==name);return;}
+                n+=1;
+            }
+        }
+        i+=1;
+    }
+    Panic("No button: "+name);
+}
+fn ready(a:duo.Slot)->bool{
+    return host.running(a.task) && a.shown && Ptr.CallI32(Ptr.Resolve("user32.dll","IsWindowVisible"),a.hwnd)!=0;
+}
+fn wait_pair(d:duo.Pair,s:editor.State,v:gui.Ui){
+    let deadline=Time.NowMs()+210000;
+    var launched:int64=0;
+    while(!ready(d.first) || !ready(d.second)){
+        if(d.phase=="play" && launched==0){launched=Time.NowMs();}
+        if(launched!=0 && Time.NowMs()-launched>12000){
+            Io.Println("Game tab="+ToString(s.game)+" mask="+ToString(s.duo_mask)+" shown="+ToString(d.first.shown)+"/"+ToString(d.second.shown)+" visible="+ToString(ready(d.first))+"/"+ToString(ready(d.second)));
+            duo.shutdown(d,s,v);
+            Panic("Player startup timeout");
+        }
+        pump(d,s,v);
+        if(Time.NowMs()>deadline || !s.duo_running || (d.phase=="play" && s.duo_mask!=3)){
+            Io.Println(s.status);Io.Println(s.log);Io.Println(d.build.lines);Panic("Dock failed: "+d.phase);
+        }
+    }
+    Assert(d.first.pid!=d.second.pid);
+    Assert(Ptr.CallI32(Ptr.Resolve("user32.dll","IsChild"),v.host.hwnd,d.first.hwnd)!=0);
+    Assert(Ptr.CallI32(Ptr.Resolve("user32.dll","IsChild"),v.host.hwnd,d.second.hwnd)!=0);
+    Io.Println("Docked "+ToString(d.first.pid)+" "+ToString(d.second.pid));
+}
+fn settle(d:duo.Pair,s:editor.State,v:gui.Ui,ms:int64){
+    let until=Time.NowMs()+ms;
+    while(Time.NowMs()<until){pump(d,s,v);}
+}
+// Capture only a verified test-owned client HWND. No desktop DC, screen bounds,
+// foreground-window lookups or compositing of independently taken screenshots.
+fn user(name:string)->ptr{return Ptr.Resolve("user32.dll",name);}
+fn gdi(name:string)->ptr{return Ptr.Resolve("gdi32.dll",name);}
+fn kernel(name:string)->ptr{return Ptr.Resolve("kernel32.dll",name);}
+fn capture(win:ptr,pid:int64,path:string,direct:bool,compact:bool){
+    let rect=Ptr.Alloc(16);
+    Assert(!Ptr.IsNull(win));
+    Assert(Ptr.CallI32(user("GetWindowThreadProcessId"),win,rect)!=0 && Ptr.LoadI32(rect)==pid);
+    Assert(Ptr.CallI32(user("GetClientRect"),win,rect)!=0);
+    let w=Ptr.LoadI32(Ptr.Add(rect,8));
+    let h=Ptr.LoadI32(Ptr.Add(rect,12));
+    // A fitted portrait or stacked pane may be smaller than the free-pane floor.
+    // viewport() separately verifies the exact size and center of each seat.
+    Assert(w<=4096 && h<=4096);
+    if(compact){Assert(w>=128 && h>=128);}else{Assert(w>=250 && h>=240);}
+    let size=w*h*4;
+    let buf=Ptr.Alloc(size+54);
+    Ptr.StoreI32(buf,19778);
+    Ptr.StoreI32(Ptr.Add(buf,2),size+54);
+    Ptr.StoreI32(Ptr.Add(buf,10),54);
+    Ptr.StoreI32(Ptr.Add(buf,14),40);
+    Ptr.StoreI32(Ptr.Add(buf,18),w);
+    Ptr.StoreI32(Ptr.Add(buf,22),h);
+    Ptr.StoreI32(Ptr.Add(buf,26),2097153);
+    Ptr.StoreI32(Ptr.Add(buf,34),size);
+    let source=Ptr.CallPtr(user("GetDC"),win);
+    Assert(!Ptr.IsNull(source));
+    let dc=Ptr.CallPtr(gdi("CreateCompatibleDC"),source);
+    let bitmap=Ptr.CallPtr(gdi("CreateCompatibleBitmap"),source,w,h);
+    Assert(!Ptr.IsNull(dc) && !Ptr.IsNull(bitmap));
+    let old=Ptr.CallPtr(gdi("SelectObject"),dc,bitmap);
+    // WGL children need PW_CLIENTONLY without a stale redirected DWM frame.
+    // Keep the whole capture on one path; only DXGI needs the compositor.
+    var flags:int64=3;
+    if(direct){flags=1;}
+    Assert(Ptr.CallI32(user("PrintWindow"),win,dc,flags)!=0);
+    Ptr.CallPtr(gdi("SelectObject"),dc,old);
+    Assert(Ptr.CallI32(gdi("GetDIBits"),dc,bitmap,0,h,Ptr.Add(buf,54),Ptr.Add(buf,14),0)==h);
+    Ptr.CallI32(gdi("DeleteObject"),bitmap);
+    Ptr.CallI32(gdi("DeleteDC"),dc);
+    Ptr.CallI32(user("ReleaseDC"),win,source);
+    let dest=gui.to_utf16(path);
+    let file=Ptr.CallPtr(kernel("CreateFileW"),dest,1073741824,0,0,1,128,0);
+    Ptr.Free(dest);
+    Assert(Ptr.CallI32(kernel("WriteFile"),file,buf,size+54,rect,0)!=0 && Ptr.LoadI32(rect)==size+54);
+    Ptr.CallI32(kernel("CloseHandle"),file);
+    Ptr.Free(buf);Ptr.Free(rect);
+    Io.Println("Client "+ToString(pid)+" "+ToString(w)+"x"+ToString(h)+" "+path);
+}
+fn aspect_ratio(label:string,seat:string)->int64{
+    if(label=="tall"){return 2;}
+    if(seat=="p1"){
+        if(label=="landscape" || label=="mixed" || label=="kept"){return 1;}
+        if(label=="swapped"){return 2;}
+    }else{
+        if(label=="mixed" || label=="kept"){return 2;}
+        if(label=="swapped" || label=="singlewide"){return 1;}
+    }
+    return 0;
+}
+fn percentage(label:string,seat:string)->int64{
+    if(label=="scaled" || label=="scaledpair" || label=="stats" || label=="isolated" || label=="resumed"){
+        if(seat=="p1"){return 75;}
+        if(label=="scaledpair" || label=="stats" || label=="isolated"){return 50;}
+    }
+    return 100;
+}
+fn viewport(a:duo.Slot,s:editor.State,v:gui.Ui,label:string){
+    let rect=Ptr.Alloc(16);
+    Assert(Ptr.CallI32(user("GetClientRect"),a.hwnd,rect)!=0);
+    let w=Ptr.LoadI32(Ptr.Add(rect,8));
+    let h=Ptr.LoadI32(Ptr.Add(rect,12));
+    Ptr.CallI32(user("MapWindowPoints"),a.hwnd,v.host.hwnd,rect,1);
+    let x=Ptr.LoadI32(rect);
+    let y=Ptr.LoadI32(Ptr.Add(rect,4));
+    Ptr.Free(rect);
+    var left=editor.left_side(v);
+    var right=Math.Imax(320,(v.width*900+1920)/3840);
+    var dock=editor.dock_height(s,v);
+    if(label=="inspect"){
+        // Independent oracle for the Inspect preset at this client size.
+        left=(v.width*16+50)/100;
+        right=(v.width*32+50)/100;
+        dock=(v.height*27+50)/100;
+    }else if(label=="restored" || label=="free" || label=="stacked" || label=="sidebyside" || aspect_ratio(label,"p1")+aspect_ratio(label,"p2")>0){
+        dock=Math.Imax(208,Math.Imin(v.height-425,(v.height*790+1044)/2088));
+    }
+    let pane=(v.width-left-right-32)/2;
+    var available=v.height-dock-144;
+    if(label=="stats"){available-=56;}
+    var expected=left+12;
+    if(a.name=="p2"){expected+=pane+8;}
+    let ratio=aspect_ratio(label,a.name);
+    let percent=percentage(label,a.name);
+    if(label=="split" || label=="splitScene"){
+        Assert(sizes.split(s.layout.book));
+        let seatWidth=(editor.scene_width(s,v)-24)/2;
+        var start:int64=8;
+        if(a.name=="p2"){start+=seatWidth+8;}
+        Assert(x==start && y==v.height-dock+4+78);
+        Assert(w==seatWidth && h==dock-120);
+        // OS hit-testing must still reach the live child, not a painted proxy.
+        let center=x+w/2+(y+h/2)*4294967296;
+        Assert(Ptr.CallPtr(user("ChildWindowFromPointEx"),v.host.hwnd,center,1)==a.hwnd);
+    }else if(percent<100){
+        Assert(w==(pane*percent+50)/100 && h==(available*percent+50)/100);
+        Assert(x==expected+(pane-w)/2 && y==134+(available-h)/2);
+    }else if(label=="stacked"){
+        let height=(available-8)/2;
+        var top:int64=134;
+        if(a.name=="p2"){top+=height+8;}
+        Assert(x==left+12 && y==top);
+        Assert(w==v.width-left-right-24 && h==height);
+    }else if(ratio>0){
+        var rw:int64=16;var rh:int64=9;
+        if(ratio==2){rw=9;rh=16;}
+        Assert(w<=pane && h<=available);
+        // Full width or height, closest integral complementary dimension,
+        // and gutters on either side differing by no more than one pixel.
+        if(pane*rh<=available*rw){Assert(w==pane && h==(pane*rh+rw/2)/rw);}
+        else{Assert(h==available && w==(available*rw+rh/2)/rh);}
+        Assert(Math.Iabs(2*(x-expected)+w-pane)<=1 && Math.Iabs(2*(y-134)+h-available)<=1);
+    }else{
+        Assert(x==expected && y==134);
+        Assert(w==pane && h==available);
+    }
+    Io.Println("Viewport "+label+" "+a.name+" "+ToString(x)+" "+ToString(y)+" "+ToString(w)+" "+ToString(h));
+}
+fn evidence(d:duo.Pair,s:editor.State,v:gui.Ui,out:string,label:string){
+    Assert(ready(d.first) && ready(d.second));
+    viewport(d.first,s,v,label);
+    viewport(d.second,s,v,label);
+    // Keep the editor backbuffer separate. PrintWindow can omit WGL layers
+    // even when it captures both DXGI children. Never synthesize a composite.
+    v.capture_path=out+"/"+label+"-workspace.bmp";
+    editor.draw(s,v);
+    capture(d.first.hwnd,d.first.pid,out+"/"+label+"-p1.bmp",d.graphics=="wgl",label=="stacked" || aspect_ratio(label,"p1")>0 || percentage(label,"p1")<100);
+    capture(d.second.hwnd,d.second.pid,out+"/"+label+"-p2.bmp",d.graphics=="wgl",label=="stacked" || aspect_ratio(label,"p2")>0 || percentage(label,"p2")<100);
+    capture(v.host.hwnd,Ptr.CallI32(kernel("GetCurrentProcessId")),out+"/"+label+"-editor.bmp",d.graphics=="wgl",false);
+}
+fn hidden(d:duo.Pair,s:editor.State,v:gui.Ui){
+    let a=d.first.hwnd;let b=d.second.hwnd;
+    // ShowWindowAsync can lag a frame; examine actual HWND visibility and
+    // the OS hit-test, not just whether the editor marked the slots hidden.
+    let visible=user("IsWindowVisible");
+    let until=Time.NowMs()+2500;
+    while((Ptr.CallI32(visible,a)!=0 || Ptr.CallI32(visible,b)!=0) && Time.NowMs()<until){pump(d,s,v);}
+    Assert(Ptr.CallI32(visible,a)==0 && Ptr.CallI32(visible,b)==0);
+    Assert(s.readyMask==3 && host.running(d.first.task) && host.running(d.second.task));
+}
+fn layout(d:duo.Pair,s:editor.State,v:gui.Ui,out:string,label:string,row:string){
+    Assert(d.mode=="" && s.game && !s.wide && !s.solo);
+    let p1=d.first.pid;let p2=d.second.pid;
+    let a=d.first.hwnd;let b=d.second.hwnd;
+    linked_click(d,s,v,"Layout");
+    Assert(s.kind=="Layout" && s.picker.index.Len()==11);
+    hidden(d,s,v);
+    if(label=="inspect"){
+        var i:int32=0;
+        while(i<v.hits.Len() && v.hits.Get(i).id!=row){i+=1;}
+        Assert(i<v.hits.Len());
+        let r=v.hits.Get(i);
+        let point=r.x+7+(r.y+8)*4294967296;
+        Assert(Ptr.CallPtr(user("ChildWindowFromPointEx"),v.host.hwnd,point,0)==b);
+        Assert(Ptr.CallPtr(user("ChildWindowFromPointEx"),v.host.hwnd,point,1)==v.host.hwnd);
+        Io.Println("Layout row "+ToString(r.x)+" "+ToString(r.y)+" "+ToString(r.w)+" "+ToString(r.h));
+        v.capture_path=out+"/layout-menu.bmp";editor.draw(s,v);
+    }
+    linked_click(d,s,v,row);Assert(s.kind=="");
+    wait_pair(d,s,v);settle(d,s,v,500);
+    Assert(d.first.pid==p1 && d.second.pid==p2 && d.first.hwnd==a && d.second.hwnd==b);
+    Assert(s.readyMask==3 && s.duo_mask==3 && s.game);
+    evidence(d,s,v,out,label);
+    Io.Println("Layout "+label+" PASS "+ToString(p1)+" "+ToString(p2));
+}
+// Post only to this editor. Real WM_CHAR filtering, menu choice and
+// cancellation must work even with two player queues behind the picker.
+fn input(d:duo.Pair,s:editor.State,v:gui.Ui,msg:int64,code:int64){
+    Assert(Ptr.CallI32(user("PostMessageW"),v.host.hwnd,msg,code,1)!=0);
+    var i:int32=0;
+    while(i<80){
+        pump(d,s,v);
+        if((msg==258 && v.key==258) || (msg==256 && v.key==code)){return;}
+        i+=1;
+    }
+    Panic("Missing aspect input "+ToString(code));
+}
+fn aspect_menu(d:duo.Pair,s:editor.State,v:gui.Ui,out:string){
+    // The first picker replaces a free-pane pair. A child must not steal
+    // clicks at a visible row while the native popup is on top.
+    var i:int32=0;
+    while(i<v.hits.Len() && v.hits.Get(i).id!="pick2"){i+=1;}
+    Assert(i<v.hits.Len());
+    let r=v.hits.Get(i);
+    let point=r.x+7+(r.y+8)*4294967296;
+    Assert(Ptr.CallPtr(user("ChildWindowFromPointEx"),v.host.hwnd,point,1)==v.host.hwnd);
+    Io.Println("Aspect row "+ToString(r.x)+" "+ToString(r.y)+" "+ToString(r.w)+" "+ToString(r.h));
+    v.capture_path=out+"/aspect-menu.bmp";editor.draw(s,v);
+}
+fn aspect(d:duo.Pair,s:editor.State,v:gui.Ui,out:string,label:string,button:string,query:string,row:int64){
+    Assert(d.mode=="" && s.game && !s.wide && !s.solo && s.kind=="");
+    let p1=d.first.pid;let p2=d.second.pid;
+    let a=d.first.hwnd;let b=d.second.hwnd;
+    action(d,s,v,button);
+    if(button=="Scale1" || button=="Scale2"){
+        AssertEq(s.kind,button);
+        hidden(d,s,v);
+        action(d,s,v,"pick"+ToString(row));
+    }else if(query!=""){
+        AssertEq(s.kind,button);
+        hidden(d,s,v);
+        if(label=="landscape"){aspect_menu(d,s,v,out);}
+        let text=gui.to_utf16(query);
+        var i:int64=0;
+        while(i<query.Len()){
+            input(d,s,v,258,Ptr.LoadU8(Ptr.Add(text,2*i)));
+            i+=1;
+        }
+        Ptr.Free(text);
+        AssertEq(s.picker.query,query);
+        AssertEq(s.picker.index.Len(),1);
+        AssertEq(s.picker.index.Get(0),row);
+        hidden(d,s,v);
+        if(label=="kept"){input(d,s,v,256,27);}
+        else if(button=="Aspect1"){input(d,s,v,256,13);}
+        else{action(d,s,v,"pick"+ToString(row));}
+    }
+    AssertEq(s.kind,"");
+    wait_pair(d,s,v);settle(d,s,v,500);
+    Assert(d.first.pid==p1 && d.second.pid==p2 && d.first.hwnd==a && d.second.hwnd==b);
+    Assert(s.readyMask==3 && s.duo_mask==3 && s.game);
+    evidence(d,s,v,out,label);
+    Io.Println("Aspect "+label+" PASS "+ToString(p1)+" "+ToString(p2));
+}
+fn aspects(d:duo.Pair,s:editor.State,v:gui.Ui,out:string){
+    aspect(d,s,v,out,"landscape","Aspect1","16:9",1);
+    aspect(d,s,v,out,"mixed","Aspect2","9:16",2);
+    aspect(d,s,v,out,"kept","Aspect2","Free Aspect",0);
+    aspect(d,s,v,out,"tall","Rotate1","",0);
+    aspect(d,s,v,out,"swapped","Rotate2","",0);
+    aspect(d,s,v,out,"singlewide","Aspect1","Free Aspect",0);
+    aspect(d,s,v,out,"free","Aspect2","Free Aspect",0);
+    aspect(d,s,v,out,"stacked","GameStack","",0);
+    aspect(d,s,v,out,"sidebyside","GameStack","",0);
+    aspect(d,s,v,out,"scaled","Scale1","",1);
+    aspect(d,s,v,out,"scaledpair","Scale2","",2);
+    session_controls(d,s,v,out);
+    aspect(d,s,v,out,"resumed","Scale2","",0);
+    aspect(d,s,v,out,"fit","Scale1","",0);
+    split_views(d,s,v,out);
+}
+fn split_views(d:duo.Pair,s:editor.State,v:gui.Ui,out:string){
+    let p1=d.first.pid;let p2=d.second.pid;
+    let a=d.first.hwnd;let b=d.second.hwnd;
+    layout(d,s,v,out,"split","pick10");
+    let first=command(d.first,16);let second=command(d.second,16);
+    linked_click(d,s,v,"Scene");
+    Assert(!s.game && !s.wide && sizes.split(s.layout.book));
+    // Unlike the classic tabs, switching focus must not hide either HWND
+    // even for one editor poll. Do not call wait_pair to mask a hide/show.
+    let until=Time.NowMs()+650;
+    while(Time.NowMs()<until){
+        Assert(ready(d.first) && ready(d.second));
+        Assert(d.first.hwnd==a && d.second.hwnd==b);
+        pump(d,s,v);
+    }
+    Assert(!s.game && s.duo_mask==3 && s.readyMask==3);
+    Assert(first>0 && second>0 && command(d.first,16)>first && command(d.second,16)>second);
+    evidence(d,s,v,out,"splitScene");
+    linked_click(d,s,v,"Game");
+    Assert(s.game && ready(d.first) && ready(d.second));
+    layout(d,s,v,out,"classic","pick0");
+    Assert(!sizes.split(s.layout.book));
+    Assert(d.first.pid==p1 && d.second.pid==p2 && d.first.hwnd==a && d.second.hwnd==b);
+    Io.Println("Split focus PASS "+ToString(p1)+" "+ToString(p2));
+}
+fn proof(s:editor.State,backend:string,accept:bool){
+    // Exercise the same profile checker as the docked launch. A different
+    // backend has the same application ID and output path, but is not valid.
+    Assert(host.launch(s.task,s.p.engine,s.p.root,"Profiles",backend));
+    let until=Time.NowMs()+15000;
+    while(host.running(s.task) && Time.NowMs()<until){host.update(s.task);Time.SleepMs(10);}
+    Assert(!host.running(s.task));
+    if(accept){Assert(s.task.status==0 && s.task.lines.Trim()==s.p.player.application_id);}
+    else{Assert(s.task.status!=0 && s.task.lines.IndexOf("Preview graphics backend mismatch")>=0);}
+}
+fn ordinary_build(d:duo.Pair,s:editor.State,v:gui.Ui){
+    action(d,s,v,"prefs:Build");
+    Assert(host.running(s.task) && s.action=="Build");
+    let until=Time.NowMs()+210000;
+    while(host.running(s.task) && Time.NowMs()<until){pump(d,s,v);}
+    if(host.running(s.task) || s.task.status!=0){Io.Println(s.log);Panic("Build failed");}
+    proof(s,s.settings.graphics,true);
+    var other="d3d12";
+    if(s.settings.graphics=="d3d12"){other="wgl";}
+    proof(s,other,false);
+    Io.Println("Build "+s.settings.graphics+" PASS; "+other+" rejected");
+}
+fn tool_index(s:editor.State,id:string)->int32{
+    var i:int32=0;
+    while(i<s.tools.actions.Len()){
+        if(s.tools.actions.Get(i)==id){return i;}
+        i+=1;
+    }
+    return -1;
+}
+fn tools(d:duo.Pair,s:editor.State,v:gui.Ui,id:string){
+    action(d,s,v,"menu:Tools");
+    let index=tool_index(s,id);
+    Assert(index>=0);
+    action(d,s,v,"pick"+ToString(index));
+    Assert(s.kind=="");
+}
+fn controls(d:duo.Pair,s:editor.State,v:gui.Ui,a:duo.Slot,key:int64){
+    Assert(ready(a));
+    let post=user("PostMessageW");
+    Assert(Ptr.CallI32(post,a.hwnd,513,1,92+120*65536)!=0);
+    Assert(Ptr.CallI32(post,a.hwnd,514,0,92+120*65536)!=0);
+    Assert(Ptr.CallI32(post,a.hwnd,256,key,0)!=0);
+    settle(d,s,v,650);
+    Assert(Ptr.CallI32(post,a.hwnd,257,key,0)!=0);
+    settle(d,s,v,220);
+}
+fn drained(d:duo.Pair,s:editor.State,v:gui.Ui){
+    let until=Time.NowMs()+10000;
+    while(s.duo_running && Time.NowMs()<until){pump(d,s,v);}
+    Assert(!s.duo_running && !s.duo_request && s.duo_mask==0 && s.readyMask==0 && d.room=="");
+    Assert(!host.running(d.first.task) && !host.running(d.second.task) && Ptr.IsNull(d.file));
+}
+// Ask each owned window directly, rather than relying on the editor's last
+// poll as the oracle. A held reply is tick+2, not the gameplay animation phase.
+fn command(a:duo.Slot,code:int64)->int64{
+    Assert(ready(a));
+    let result=Ptr.Alloc(8);
+    Assert(Ptr.CallI32(user("GetWindowThreadProcessId"),a.hwnd,result)!=0 && Ptr.LoadI32(result)==a.pid);
+    let ok=Ptr.CallI64(user("SendMessageTimeoutW"),a.hwnd,32799,code,0,3,1000,result);
+    let reply=Ptr.LoadI64(result);
+    Ptr.Free(result);
+    Assert(ok!=0);
+    return reply;
+}
+// Query both player HWNDs after each UI toggle. The transport's low bit
+// signals support, bit 1 locks keyboard gameplay and bit 2 mutes the player.
+fn flags(d:duo.Pair,s:editor.State,v:gui.Ui,button:string,first:int64,second:int64){
+    if(button!="initial"){action(d,s,v,button);}
+    settle(d,s,v,200);
+    Assert(s.kind=="" && s.game && s.readyMask==3 && s.duo_mask==3);
+    let a=command(d.first,14);let b=command(d.second,14);
+    Io.Println("Flags "+button+" "+ToString(a)+" "+ToString(b));
+    AssertEq(a,first);AssertEq(b,second);
+}
+fn metrics(a:duo.Slot,start:int64,fps:int64,frames:int64){
+    // Zero is reserved for unsupported requests. The editor and probe poll
+    // at different instants, so compare their order, not frame equality.
+    let rate=command(a,15)-1;let now=command(a,16)-1;
+    Io.Println("Stats "+a.name+" "+ToString(a.pid)+" "+ToString(start)+" "+ToString(frames)+" "+ToString(now)+" "+ToString(fps)+" "+ToString(rate));
+    Assert(start>0 && frames>start && now>=frames && fps>0 && rate>0);
+}
+fn session_controls(d:duo.Pair,s:editor.State,v:gui.Ui,out:string){
+    let p1=d.first.pid;let p2=d.second.pid;
+    let a=d.first.hwnd;let b=d.second.hwnd;
+    let left=s.screens.first;let right=s.screens.second;
+    Assert(!left.stats && !right.stats);
+    flags(d,s,v,"initial",1,1);
+    let start1=command(d.first,16)-1;let start2=command(d.second,16)-1;
+    action(d,s,v,"Stats1");Assert(left.stats && !right.stats);
+    action(d,s,v,"Stats2");Assert(left.stats && right.stats);
+    settle(d,s,v,1250);
+    let until=Time.NowMs()+4000;
+    while((left.fps<=0 || right.fps<=0 || left.frames<=start1 || right.frames<=start2) && Time.NowMs()<until){pump(d,s,v);}
+    metrics(d.first,start1,left.fps,left.frames);
+    metrics(d.second,start2,right.fps,right.frames);
+    evidence(d,s,v,out,"stats");
+    action(d,s,v,"Stats1");Assert(!left.stats && right.stats);
+    action(d,s,v,"Stats2");Assert(!left.stats && !right.stats);
+    flags(d,s,v,"Keyboard1",3,1);
+    flags(d,s,v,"Audio2",3,5);
+    evidence(d,s,v,out,"isolated");
+    flags(d,s,v,"Audio1",7,5);
+    flags(d,s,v,"Keyboard2",7,7);
+    flags(d,s,v,"Keyboard1",5,7);
+    flags(d,s,v,"Audio2",5,3);
+    flags(d,s,v,"Keyboard2",5,1);
+    flags(d,s,v,"Audio1",1,1);
+    Assert(d.first.pid==p1 && d.second.pid==p2 && d.first.hwnd==a && d.second.hwnd==b);
+    Assert(command(d.first,16)-1>left.frames && command(d.second,16)-1>right.frames);
+    Io.Println("Session controls PASS "+ToString(p1)+" "+ToString(p2));
+}
+fn confirmed(d:duo.Pair,s:editor.State,paused:bool)->int64{
+    let tick=s.link.heldTick;
+    Assert(s.readyMask==3 && s.transport<0 && s.link.request<0 && s.paused==paused);
+    var expected:int64=1;
+    if(paused){Assert(tick>=0);expected=tick+2;}else{Assert(tick<0);}
+    AssertEq(command(d.first,4),expected);
+    AssertEq(command(d.second,4),expected);
+    Assert(!s.link.diverged);
+    let pose1=command(d.first,8);let pose2=command(d.second,8);
+    let fx1=command(d.first,9);let fx2=command(d.second,9);
+    if(paused){
+        Assert(pose1>0 && pose1<=4294967296 && pose1==pose2);
+        Assert(fx1>0 && fx1==fx2);
+        AssertEq(pose1,s.link.pose1);AssertEq(pose2,s.link.pose2);
+        AssertEq(fx1,s.link.fx1);AssertEq(fx2,s.link.fx2);
+        // Keep the wire values; verify-network-duo independently checks the
+        // biases and the journal's actual unsigned pose and particle hashes.
+        Io.Println("Digest "+d.room+" "+ToString(tick)+" "+ToString(pose1)+" "+ToString(fx1));
+    }else{
+        Assert(pose1==0 && pose2==0 && fx1==0 && fx2==0);
+    }
+    return tick;
+}
+fn wait_transport(d:duo.Pair,s:editor.State,v:gui.Ui,paused:bool,minimum:int64)->int64{
+    let until=Time.NowMs()+10000;
+    while(Time.NowMs()<until && s.duo_running){
+        pump(d,s,v);
+        if(s.link.request<0 && s.paused==paused && s.link.heldTick>=minimum){
+            return confirmed(d,s,paused);
+        }
+    }
+    Io.Println(s.status);
+    Panic("Network transport timeout: request="+ToString(s.link.request)+" tick="+ToString(s.link.heldTick));
+    return -1;
+}
+// Only modify this QA thread's key state. Never post to the user's editor.
+fn shortcut(d:duo.Pair,s:editor.State,v:gui.Ui,step:bool){
+    let old=Ptr.Alloc(256);
+    let keys=Ptr.Alloc(256);
+    Assert(Ptr.CallI32(user("GetKeyboardState"),old)!=0);
+    var kind:int64=256;
+    var mods:int64=32896;
+    if(step){kind=260;mods=8421376;}
+    Ptr.StoreI32(Ptr.Add(keys,16),mods);
+    Assert(Ptr.CallI32(user("PostMessageW"),v.host.hwnd,kind,80,1)!=0);
+    var seen=false;
+    var i:int64=0;
+    while(i<50 && !seen){
+        Assert(Ptr.CallI32(user("SetKeyboardState"),keys)!=0);
+        pump(d,s,v);
+        Assert(Ptr.CallI32(user("SetKeyboardState"),old)!=0);
+        seen=v.key==80;
+        i+=1;
+    }
+    Ptr.Free(keys);Ptr.Free(old);
+    Assert(seen);
+}
+fn linked_click(d:duo.Pair,s:editor.State,v:gui.Ui,name:string){
+    action(d,s,v,name);
+    Assert(Ptr.CallI32(user("PostMessageW"),v.host.hwnd,514,0,v.host.x+v.host.y*65536)!=0);
+}
+// Keep resize operations inside the real network barrier. Query both HWNDs
+// again after every menu/rotation rather than just trusting the editor state.
+fn linked_resize(d:duo.Pair,s:editor.State,v:gui.Ui,button:string,row:string,label:string){
+    let tick=confirmed(d,s,true);
+    let pose=s.link.pose1;let fx=s.link.fx1;
+    let p1=d.first.pid;let p2=d.second.pid;
+    let a=d.first.hwnd;let b=d.second.hwnd;
+    let room=d.room;
+    Assert(room!="" && s.game && !s.wide && !s.solo && s.kind=="");
+    linked_click(d,s,v,button);
+    if(row!=""){
+        AssertEq(s.kind,button);
+        hidden(d,s,v);
+        linked_click(d,s,v,row);
+    }
+    AssertEq(s.kind,"");
+    wait_pair(d,s,v);settle(d,s,v,400);
+    Assert(d.room==room && d.first.pid==p1 && d.second.pid==p2);
+    Assert(d.first.hwnd==a && d.second.hwnd==b && s.duo_mask==3);
+    AssertEq(confirmed(d,s,true),tick);
+    Assert(s.link.pose1==pose && s.link.fx1==fx && s.link.queued==0);
+    viewport(d.first,s,v,label);
+    viewport(d.second,s,v,label);
+    Io.Println("AspectHold "+room+" "+label+" "+ToString(tick)+" "+ToString(p1)+" "+ToString(p2));
+}
+fn linked_picture(d:duo.Pair,s:editor.State,v:gui.Ui,path:string,tick:int64){
+    AssertEq(confirmed(d,s,true),tick);
+    viewport(d.first,s,v,"mixed");
+    viewport(d.second,s,v,"mixed");
+    v.capture_path=path+"-workspace.bmp";editor.draw(s,v);
+    capture(d.first.hwnd,d.first.pid,path+"-p1.bmp",d.graphics=="wgl",true);
+    capture(d.second.hwnd,d.second.pid,path+"-p2.bmp",d.graphics=="wgl",true);
+    AssertEq(confirmed(d,s,true),tick);
+}
+fn debugger_test(d:duo.Pair,s:editor.State,v:gui.Ui,out:string,prefix:string,duration:int64,resize:bool){
+    confirmed(d,s,false);
+    // Single-player transport must not bypass the relay. Nor may the
+    // observer independently control its own clock or command the pair.
+    Assert(command(d.first,1)==0 && command(d.second,2)==0);
+    Assert(command(d.second,5)==0 && command(d.second,6)==0 && command(d.second,7)==0);
+    action(d,s,v,"Pause");
+    let tick=wait_transport(d,s,v,true,1);
+    settle(d,s,v,220);
+    evidence(d,s,v,out,prefix+"-paused");
+    let start=Time.NowMs();
+    settle(d,s,v,duration);
+    let held=Time.NowMs()-start;
+    AssertEq(confirmed(d,s,true),tick);
+    evidence(d,s,v,out,prefix+"-held");
+    let post=user("PostMessageW");
+    if(resize){
+        linked_resize(d,s,v,"Aspect1","pick1","landscape");
+        linked_resize(d,s,v,"Aspect2","pick2","mixed");
+        linked_picture(d,s,v,out+"/"+prefix+"-mixed",tick);
+        // Opening a picker hides both children and suspends input. Restore
+        // focus via an actual click on P1 before sending its held key.
+        Assert(Ptr.CallI32(post,d.first.hwnd,513,1,64+64*65536)!=0);
+        Assert(Ptr.CallI32(post,d.first.hwnd,514,0,64+64*65536)!=0);
+        settle(d,s,v,120);
+        AssertEq(confirmed(d,s,true),tick);
+    }
+    // Keep a movement key down through the first step; neither client can
+    // consume it until that step is accepted.
+    Assert(Ptr.CallI32(post,d.first.hwnd,256,83,1)!=0);
+    settle(d,s,v,120);
+    AssertEq(confirmed(d,s,true),tick);
+    action(d,s,v,"Step");
+    AssertEq(wait_transport(d,s,v,true,tick+1),tick+1);
+    Assert(Ptr.CallI32(post,d.first.hwnd,257,83,1)!=0);
+    settle(d,s,v,220);
+    if(resize){
+        linked_picture(d,s,v,out+"/"+prefix+"-mixed-step",tick+1);
+        linked_resize(d,s,v,"Rotate1","","tall");
+        linked_resize(d,s,v,"Rotate2","","swapped");
+        linked_resize(d,s,v,"Aspect1","pick0","singlewide");
+        linked_resize(d,s,v,"Aspect2","pick0","free");
+        linked_resize(d,s,v,"GameStack","","stacked");
+        linked_resize(d,s,v,"GameStack","","sidebyside");
+        AssertEq(confirmed(d,s,true),tick+1);
+    }
+    evidence(d,s,v,out,prefix+"-step");
+    settle(d,s,v,250);
+    AssertEq(confirmed(d,s,true),tick+1);
+    evidence(d,s,v,out,prefix+"-step-held");
+    // The game-to-editor shortcut path uses WM_APP+32 and a child HWND.
+    // Three queued presses must not collapse to a single command.
+    var i:int32=0;
+    while(i<3){
+        Assert(Ptr.CallI32(post,v.host.hwnd,32800,2,d.second.hwnd)!=0);
+        i+=1;
+    }
+    AssertEq(wait_transport(d,s,v,true,tick+4),tick+4);
+    shortcut(d,s,v,false);
+    wait_transport(d,s,v,false,-1);
+    settle(d,s,v,600);
+    shortcut(d,s,v,true);
+    let fromPlay=wait_transport(d,s,v,true,tick+6);
+    Assert(Ptr.CallI32(post,v.host.hwnd,32800,1,d.first.hwnd)!=0);
+    wait_transport(d,s,v,false,-1);
+    settle(d,s,v,600);
+    shortcut(d,s,v,false);
+    let finalTick=wait_transport(d,s,v,true,fromPlay+1);
+    Io.Println("Held "+d.room+" "+ToString(tick)+" "+ToString(fromPlay)+" "+ToString(finalTick)+" "+ToString(held));
+    // Leave both clients paused for the peer/service loss tests.
+}
+fn network(d:duo.Pair,s:editor.State,v:gui.Ui,out:string,mode:string,restart:bool,longHold:bool,resize:bool){
+    Assert(s.tools.duo_mode=="" && !host.running(s.tools.sync));
+    let token=host.new_room();
+    Assert(token.Len()==32 && token!=host.new_room() && host.sync_args_ok("frame",token));
+    s.zh=false;
+    action(d,s,v,"menu:Tools");
+    Assert((tool_index(s,"DuoState")>=0)==(s.p.demo=="demo3d"));
+    v.capture_path=out+"/network-menu.bmp";editor.draw(s,v);
+    var id="DuoFrame";
+    if(mode=="state"){id="DuoState";}
+    action(d,s,v,"pick"+ToString(tool_index(s,id)));
+    Assert(!host.running(s.tools.sync) && !host.running(d.build));
+    action(d,s,v,"Duo");
+    Assert(!s.duo_confirm && !s.duo_running && !host.running(d.build) && s.status.IndexOf("17841")>=0);
+    tools(d,s,v,"DuoLocal");
+    Assert(s.tools.duo_mode=="");
+    s.zh=true;
+    tools(d,s,v,id);
+    if(mode=="ui"){return;}
+    Assert(s.tools.duo_mode==mode);
+    tools(d,s,v,"Sync");
+    let deadline=Time.NowMs()+10000;
+    while(!host.sync_ready(s.tools.sync) && host.running(s.tools.sync) && Time.NowMs()<deadline){pump(d,s,v);}
+    if(!host.sync_ready(s.tools.sync)){Io.Println(s.tools.sync.lines);Panic("Local sync service not ready");}
+    var previous="";
+    var round:int32=0;
+    while(round==0 || (restart && round==1)){
+        action(d,s,v,"Duo");
+        Assert(s.duo_confirm && !s.duo_running && !host.running(d.build));
+        if(round==0){v.capture_path=out+"/network-confirm.bmp";editor.draw(s,v);}
+        action(d,s,v,"TrustDuo");
+        wait_pair(d,s,v);
+        Assert(d.mode==mode && d.room.Len()==32 && d.room!=previous);
+        previous=d.room;
+        Io.Println("Network "+mode+" "+d.room+" "+ToString(d.first.pid)+" "+ToString(d.second.pid));
+        settle(d,s,v,1200);
+        tools(d,s,v,"DuoLocal");
+        Assert(s.tools.duo_mode==mode);
+        Assert(Ptr.CallI32(user("PostMessageW"),v.host.hwnd,32801,0,0)!=0);
+        Assert(Ptr.CallI32(user("PostMessageW"),v.host.hwnd,32802,0,0)!=0);
+        settle(d,s,v,250);Assert(!s.paused && s.transport<0);
+        let prefix="r"+ToString(round);
+        evidence(d,s,v,out,prefix+"-start");
+        controls(d,s,v,d.second,68);
+        controls(d,s,v,d.first,87);
+        settle(d,s,v,450);
+        evidence(d,s,v,out,prefix+"-moved");
+        var duration:int64=350;
+        if(round==0 && longHold){duration=32000;}
+        debugger_test(d,s,v,out,prefix,duration,resize);
+        if((round==0 && restart) || mode=="state"){
+            Assert(Ptr.CallI32(user("PostMessageW"),d.second.hwnd,16,0,0)!=0);
+            drained(d,s,v);
+            Assert(host.sync_ready(s.tools.sync));
+        }else{
+            tools(d,s,v,"Sync");drained(d,s,v);Assert(!host.running(s.tools.sync));
+        }
+        Assert(!s.paused && s.link.heldTick<0 && s.link.request<0);
+        round+=1;
+    }
+    if(host.running(s.tools.sync)){tools(d,s,v,"Sync");}
+    Assert(!host.running(s.tools.sync));
+    tools(d,s,v,"DuoLocal");
+    Assert(s.tools.duo_mode=="");
+    action(d,s,v,"Duo");
+    Assert(s.duo_confirm && !s.duo_running && !host.running(d.build));
+    action(d,s,v,"Duo");
+    Assert(!s.duo_confirm && !s.duo_running);
+    tools(d,s,v,"DuoFrame");
+    action(d,s,v,"Duo");
+    Assert(!s.duo_confirm && !host.running(d.build) && s.status.IndexOf("17841")>=0);
+    Io.Println("Mode changes after disconnect PASS");
+}
+fn main(){
+    let args=host.args();
+    Assert((args.Len()==5 || args.Len()==6) && host.safe(args.Get(0)+"/.editor-disposable"));
+    let s=editor.model(project.open(args.Get(0),args.Get(1)));
+    editor.classic(s);
+    let v=gui.window("BlackEngine Editor — dual Game QA",1470,940);
+    let d=duo.pair();
+    settle(d,s,v,200);
+    let backend=args.Get(3);
+    Assert(s.settings.graphics=="wgl");
+    Assert(!host.launch(s.task,s.p.engine,s.p.root,"Build","d3d12 -Other"));
+    action(d,s,v,"BuildSettings");
+    if(backend=="d3d12"){action(d,s,v,"prefs:D3D12");}
+    Assert(s.settings.graphics==backend && !host.running(s.task));
+    if(args.Get(4)=="build"){ordinary_build(d,s,v);}
+    else{action(d,s,v,"prefs:Close");}
+    if(args.Get(4)=="frame" || args.Get(4)=="state" || args.Get(4)=="ui"){
+        var option="";
+        if(args.Len()==6){option=args.Get(5);}
+        network(d,s,v,args.Get(2),args.Get(4),option.StartsWith("restart")==true,option.IndexOf("long")>=0,option.IndexOf("aspects")>=0);
+        duo.shutdown(d,s,v);editor.shutdown(s);gui.shutdown(v);
+        Io.Println("Network Duo PASS");return;
+    }
+    action(d,s,v,"Duo");
+    Assert(s.duo_confirm && !s.duo_running && !host.running(d.build));
+    action(d,s,v,"TrustDuo");
+    wait_pair(d,s,v);
+    Assert(d.graphics==backend);
+    Io.Println("Embedded API "+d.graphics);
+    Assert(command(d.first,8)==0 && command(d.first,9)==0);
+    Assert(command(d.second,8)==0 && command(d.second,9)==0);
+    let p1=d.first.pid;
+    let p2=d.second.pid;
+    settle(d,s,v,1200);
+    evidence(d,s,v,args.Get(2),"initial");
+    action(d,s,v,"Scene");
+    settle(d,s,v,180);
+    Assert(!ready(d.first) && !ready(d.second) && s.duo_mask==3);
+    action(d,s,v,"Game");
+    wait_pair(d,s,v);
+    Ptr.CallI32(Ptr.Resolve("user32.dll","PostMessageW"),d.first.hwnd,513,1,120+94*65536);
+    Ptr.CallI32(Ptr.Resolve("user32.dll","PostMessageW"),d.first.hwnd,514,0,120+94*65536);
+    Ptr.CallI32(Ptr.Resolve("user32.dll","PostMessageW"),d.first.hwnd,256,68,0);
+    settle(d,s,v,600);
+    Ptr.CallI32(Ptr.Resolve("user32.dll","PostMessageW"),d.first.hwnd,257,68,0);
+    Io.Println("Review "+ToString(v.width)+" "+ToString(v.height));
+    settle(d,s,v,1800);
+    evidence(d,s,v,args.Get(2),"moved");
+    action(d,s,v,"Player1");
+    let until=Time.NowMs()+7000;
+    while(s.duo_mask==3 && Time.NowMs()<until){pump(d,s,v);}
+    Assert(s.duo_mask==2 && p2==d.second.pid && ready(d.second));
+    Assert(host.safe(d.root+"/"+d.app+"/p1/state.bin"));
+    action(d,s,v,"Player1");
+    wait_pair(d,s,v);
+    Assert(d.first.pid!=p1 && d.second.pid==p2);
+    settle(d,s,v,750);
+    evidence(d,s,v,args.Get(2),"reopened");
+    // Keep all existing movement and restart evidence on the original
+    // timeline. Resizing must not require either player to be relaunched.
+    layout(d,s,v,args.Get(2),"inspect","pick3");
+    layout(d,s,v,args.Get(2),"restored","pick0");
+    if(args.Len()==6 && args.Get(5)=="aspects"){aspects(d,s,v,args.Get(2));}
+    duo.shutdown(d,s,v);
+    Assert(!s.duo_running && !host.running(d.first.task) && !host.running(d.second.task));
+    editor.shutdown(s);gui.shutdown(v);
+    Io.Println("Dual Game PASS");
+}
