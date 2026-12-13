@@ -80,20 +80,23 @@ pipeline.render_scene / GPU probes）编排成一条可配置管线。模块内�
 - **每帧大对象分配**：本模块的四张图 + volume/stack/render scratch 全部预分配复用；
   但下游 `pipeline.render_scene()` 内部自建 z-buffer List，`gpu_*` probe / `engine_frame`
   内部每次调用都创建并销毁 Vulkan 资源——这些是已验证切片的既有行为，本模块未改动。
-- full 路径的 scene 是 GPU 正交投影 + 调色板（engine_frame），software 路径是模块内轻量透视
+- full 路径的 scene 是 GPU 相机透视投影 + 调色板（engine_frame），software 路径是模块内轻量透视
   平面光栅；两条路径的像素不同是预期，测试只断言各自路径内的性质与双跑一致性。
 - software 路径的 `soft_scene()` 是**平面着色、flat 平均法线光照、不采样纹理**的简化光栅；
-  没有 z-buffer 遮挡精度、没有 backface cull 的阴影 pass。选择它是因为直接接入
-  `pipeline.render_scene()` 会让 native AOT self-link 的 `.reloc/.idata` 段重叠（实测），
-  同时它也使最小路径无需 Vulkan、无需 stopwatch。需要完整软件渲染baseline请直接用
+  没有 z-buffer 遮挡精度、没有 backface cull 的阴影 pass。最小路径无需 Vulkan、无需 stopwatch。
+  Wang 自链接器已将 `.reloc` 放在末尾按实际大小布局，避免原先与 `.idata` 重叠。需要完整软件渲染 baseline 请直接用
   `pipeline.render_scene()`，本管线不重复那条已验证路径。
 
-## 验证证据
+## 透视路径验证（2026-12-12）
+
+两端各 12 项通过。64×48 full 双跑 hash 均为 `-4619564467206959`，亮像素 376；关闭可选效果时与 engine_frame 同为 `-612296470631220`。minimum 未变。另有不跳过设备检查的 [160×96 验证](visual-verification.md)。
+
+## 旧正交路径历史证据
 
 见 `tests/urp_pipeline.test.wang`（自带 `Io.Println` 数字证据）。命令：
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+$w = (Resolve-Path ../wang/target/release/wang.exe).Path
 & $w check src\render\urp_pipeline.wang
 & $w test tests\urp_pipeline.test.wang -j 1
 & $w test tests\urp_pipeline.test.wang --native

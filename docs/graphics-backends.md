@@ -1,13 +1,15 @@
-# 图形后端：三套，各管一片，无重叠
+# 引擎图形设备规划与实际出货后端
+
+以下三套是设备抽象的目标，不是已发布 Player 矩阵。Windows Player 默认 WGL、可显式使用 D3D12，Android 使用 GLES 3，Web 使用 WebGPU，iOS 导出 Metal 工程。
 
 | 平台 | 后端 | shader 产物 | 状态 |
 |---|---|---|---|
 | Windows / Linux / Android | **Vulkan** | SPIR-V | 主战场，一套后端吃三平台 |
-| Web（含微信小游戏通道） | **WebGPU** | WGSL | wasm 只走这条 |
+| 浏览器 Web | **WebGPU** | WGSL | wasm 只走这条 |
 | iOS / iPadOS / macOS | **Metal** | MSL | Apple 全家 |
 | 任意（仅校验） | `soft` 软件光栅 | — | 已验证；**参考实现与比对基准，不作发布后端** |
 
-`D3D12 is not planned; Vulkan is the single native graphics backend.`
+[Windows D3D12](windows-graphics.md) 已支持独立 EXE/MSI 与静态回读，构建期选择，不是跨平台 Wang 运行时设备注册项。
 
 ## 1. 代码结构（固定）
 
@@ -159,8 +161,8 @@ graphics: backend "metal" not available in this build
 ## 4. 平台矩阵同步
 
 - 补 macOS 一行（Metal，`未验证（缺 macOS 设备）`）
-- Web 与微信小游戏共用 WebGPU 通道；微信小游戏整体仍 `[planned]`（依赖 adapter）
-- Windows / Linux / Android 统一写 Vulkan
+- [微信与抖音小游戏](mini-games.md)单独导出平台 Canvas WebGPU 工程，不使用 HTML 或 WebGL。仅支持宿主暴露可用 WebGPU 接口的设备。
+- 区分 Vulkan 设备路线、可安装 Player 与 D3D12 静态回读
 
 ## 5. 外部依赖
 

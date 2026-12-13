@@ -1,5 +1,11 @@
 # AGENTS.md —— BlackEngine
 
+- 联机暂停见 OpenSpec `linked-tick-debugger`、接口 §4.66、docs/player-transport.md。只让 P1 控制放行；不能向两个窗口分别发送独立暂停。服务改动跑 `pwsh -NoProfile -File tools/test-sync.ps1 -HoldSoak`，玩家改动跑 test-sync-protocol、test-player-transport、test-sync-players（加 -Particles / -CustomDuo，2D 用 -Sprites）；与相邻 Editor 的 verify-network-duo.ps1 联调确认同 tick 及两席读回。
+
+- 移动端后处理与导出见 OpenSpec native-mobile-post、[本地验收](docs/mobile-post-volume.md)及接口 §4.77。不得将测试探针或用户凭据打入常规包。iOS 源码交付、编译、签名、真机分开记。
+- WebGPU 后处理见 OpenSpec webgpu-post-volume 和 [复验](docs/webgpu-web-validation.md#工程后处理)。浏览器与小游戏共享 minigame/runtime/post.js，请勿复制分叉。改动后另跑 tools/test-mini-game.ps1，再用 node minigame/tests/verify-post.mjs <本次 results.json> 对照两个平台、两条图集路径的 GPU 像素。
+- 微信 / 抖音小游戏仅允许宿主原生 WebGPU，禁止降级 WebGL、WebView 或 HTML。见 docs/mini-games.md 与 OpenSpec native-minigame-webgpu。分别记录导出、模拟宿主、硬件读回、官方工具、真机结果。AppID 不是令牌，认证信息不得写入项目或导出包。
+
 纯 Wang 游戏引擎。core + editor 双模块。本文件只写会改变行为的事实。
 
 ## Shell 规范（2026-12-11）
@@ -7,6 +13,36 @@
 - 所有命令、脚本、文档一律使用 **pwsh（PowerShell 7）**，不使用 Windows PowerShell 5.1 的 `powershell.exe`。
 - 本机已实测 `pwsh 7.7.1`；缺失时安装：`winget install --id Microsoft.PowerShell --source winget`。
 - 调用脚本统一用 `pwsh -NoProfile -File ./path/script.ps1`；内联命令用 `pwsh -NoProfile -Command "..."`。
+
+## OpenSpec
+
+- [技能训练场](docs/skill-game.md)：只用 tools/new-skill-game.ps1 创建新工程，不改默认模板。玩法改动先跑 tools/test-skill-project.ps1，再分平台验证；131072 是同一套输入向量，不是装机次数。导出 ABI 在 Windows 运行不能记成 Apple 实机。
+
+- [框架代码热更](docs/native-gameplay-reload.md)：读取项目与隔离副本的 reload-schema.ps1 时都传 -PackageRoot，禁止只比较 src/ 或跳过 stage-framework.ps1 校验。按文档运行监听、Windows GPU、编译竞态与 WebGPU 测试。仅可信本地预览，不向发布包添加代码加载器。
+- [可选项目框架](docs/project-framework.md)：打包只转发显式安装的项目内 fw 源码；不要把业务扩展加进系统、默认模板或引擎清单。改暂存规则跑 tools/test-stage-framework.ps1 和 tools/test-framework-project.ps1，改代码预览边界跑 tools/test-reload-schema.ps1。
+- 规格和变更统一使用 OpenSpec。先读 `openspec/config.yaml` 和对应变更的 `tasks.md`、`specs/<capability>/spec.md`。玩家分发：`openspec status --change native-players`。
+- 新能力先用 `openspec new change <id>`，明确需求、设计、文件归属和验收；交付前执行 `openspec validate --all --strict --no-interactive` 和实际回归。未验证项不勾选，不提前归档。
+- 只改参考场景时，按稳定 ID 编辑 `assets/player.scene.json` 的目标行，不读写生成代码或二进制；构建与热重载见 `docs/players.md`。
+- [独立应用身份](docs/project-identity.md)：用 `pwsh -NoProfile -File tools/templates.ps1 -Action Info -Project <工程>` 读一行 JSON。player.settings.json 中的 applicationId 只在新建独立产品时确定，禁止猜测、按标题重算或在普通升级中更换。打包输出 dist/projects/<id>/<target>/。不要用版本相同来代替验证实际产品和资源。
+- [Windows 联机双开](docs/test-sync.md)：只显式启用回环测试；独立模式默认不联网。脚本 tools/windows/test-sync-players.ps1 验证实际双进程；-CustomDuo 使用 examples/duo/duo.wang（复制型工程代码，不是系统业务或独立入口），-Sprites 测 2D。协议拒绝路径跑 test-sync-protocol.ps1。
+- [Windows 图形策略](docs/windows-graphics.md)：默认 WGL；`tools/player.ps1 windows -GraphicsBackend d3d12` 生成原生 EXE/MSI，`-ReadbackOnly` 另走静态诊断。呈现变更跑 `pwsh -NoProfile -File tools/windows/test-d3d12-player.ps1` 及 WGL 对照。设备恢复跑 tools/windows/test-d3d12-recovery.ps1；[输入到 GPU 回放](docs/windows-replay-matrix.md)按唯一输入统计，跨后端不重复计数。改后端选路跑 `pwsh -NoProfile -File tools/windows/test-graphics.ps1 -Hardware`，不允许把 `-ReadbackOnly` 当作安装验证或性能结论。
+- [Android 离线 A/B](docs/android-code-preview.md)：先跑 `pwsh -NoProfile -File tools/android/test-code-preview.ps1 -Build`，再串行跑 verify-mumu-comparison.ps1 的 2D/3D 正反例。预览包名和输出目录专用，禁止覆盖正式项目；不把 APK 内预编译切换称为远程代码热更。
+- [Android 分包](docs/android-app-bundle.md)：`tools/player.ps1 android -Project P -AppBundle` 导出 AAB，默认仍出 APK；`-Bundle` 只选择 BE4 资源更新。分包实装 `pwsh -NoProfile -File tools/android/test-app-bundle.ps1 -MuMu` 用临时项目 ID，不替换已装游戏。先读 summary.json。禁止把合成的 ARM64 设备描述说成真机。
+- [项目签名](docs/project-signed-updates.md)：整组发布用 publish-bundle.ps1 -Project，单通道用 -ApplicationId。不要从远端清单选 ID 或回退无域验签。改动后跑 tools/test-project-signatures.ps1 和各端同密钥错投验证。
+- [Live 设置](docs/live-game-settings.md)：GPU 工程的 game.settings.json 仅 speed、palette 参与整组热更。用 Editor --inspect game 的 revision 配合 --patch game --expect；只读摘要见 templates.ps1 -Action Info。改动后跑 tools/test-live-game-settings.ps1 -AppleExport。
+- [BPK4 粒子热更](docs/live-particle-settings.md)：`publish-bundle.ps1 -Project` 对显式粒子配置（含停用）签发 BPK4，缺失才发 BPK3 并恢复烘焙值。无模块不得远程启用；2D 仅 Canvas。改动后按文档复验保留时钟、关闭与恢复、损坏候选和各端读回。别把磁盘提交当作 GPU 确认。
+- 2D 受击见 OpenSpec demo-hit-flash，飘字见 damage-tween、battle-number-helper 与 [组件说明](docs/damage-game.md)。只在模板导出副本注入普通版状态。Arcade 读取经过哈希审查的独立 demo 源，禁止跳过哈希检查。图集 80–84 保留。修改后集中跑 test-hit-flash、test-sprites、test-stage-damage-prefab，以及 test-damage-game 的 -WindowsPlayer、-Arcade -WindowsPlayer、-TweenMatrix 和 -BattleMatrix；后两者只向临时测试工程注入展示，不是发行包。
+- [GPU 游戏项目](docs/project-gameplay.md)：先看工程 blackengine.project.json 的 gameplay 与 src/gameplay.wang。demo2d 的 [GPU 精灵](docs/sprite-gameplay.md) 改 src/main.wang 和 src/gameplay.wang，定位夜间图集影响用 `pwsh -NoProfile -File tools/read-graph.ps1 -Graph <graph> -Impact dusk`。demo3d 定位绑定用 `pwsh -NoProfile -File tools/read-scene.ps1 <scene> -InspectActors`。运行项目传 `-Project`，不要用只含数据的 `-Graph` 代替。只执行可信源码；普通 Live 资源更改不重启，改代码要重新启动；另有显式受信任的代码预览。
+- 模型示例先查 `pwsh -NoProfile -File tools/read-scene.ps1 assets/models.scene.json -InspectModels`。只改目标节点或引用的 GLB，不编辑生成的 BE2；模板、热重载和验收见 [静态模型](docs/static-models.md)。
+- 行为示例先查 `pwsh -NoProfile -File tools/read-graph.ps1 assets/behavior.graph.json -Inspect`，再用 `pwsh -NoProfile -File tools/read-scene.ps1 assets/behavior.scene.json -StateId 20` 查看单个状态和入边。只改命中的行，复验见 `docs/player-behavior.md`。
+- 多层材质示例先查 `pwsh -NoProfile -File tools/read-graph.ps1 assets/layers.graph.json -Inspect -AssetGroup main`。只编辑命中的节点、层表或调色板，复验见 `docs/material-layers.md`。
+- 单图示例改资源先查 `pwsh -NoProfile -File tools/read-graph.ps1 assets/player.graph.json -Inspect -AssetGroup main`；反查影响用 `-Impact <id>`。只读、改命中的源文件。协议见 `openspec/changes/asset-graph/`，增量烘焙与预览见 `docs/asset-graph.md`。
+
+## 关联工程
+
+- 先读 [工程边界](docs/projects.md)。同级 wang 是编译器；BlackEngine-Hub 创建和打开项目；BlackEngine-Editor 以 wang.toml 消费同级 **wang-gui**，两者实现全部为 Wang，含系统窗口/GPU 绑定。禁止手写其他语言 GUI 桥及 WebView。各自维护 AGENTS、OpenSpec、测试；不要从引擎仓提交兄弟项目。验证：`pwsh -NoProfile -File tools/test-wang-gui.ps1`。
+- 仅 demos/BlackEngine-Demo2D 与 demos/BlackEngine-Demo3D 是独立一级 gitlink，禁止递归拉取和回写。模板从 templates/catalog.json 固定提交创建；维护预览、pin 和适配脚本后执行 tools/test-templates.ps1。不要把 demo 源码或旧 build 拷贝进引擎。新工程可移动，不依赖子模块。
+- [图标与尺寸](docs/creator.md)：源图 assets/branding/app.svg 或项目 assets/icon.svg。编辑源 SVG，不编辑 PNG / ICO。设备清单 templates/devices.json，非系统模拟器。PSD 先看 docs/psd.md；扩展字段先看 docs/inspector-library.md。
 
 ## 命令（全部本地 PowerShell，无 CI、无 GitHub Actions）
 
@@ -24,7 +60,8 @@ $be = ".\tools\be.ps1"
 单文件调试：
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src\main.wang
 & $w run src\demo_cube.wang
 & $w build-bin src\demo_cube.wang --backend native --no-plugins -o build\demo-cube
@@ -93,3 +130,25 @@ $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - 子 agent 不提交、不 checkout/reset/clean；由整合者（主 agent）验证、合并、分阶段 commit/tag/push，并做远端回读确认。
 - 每条车道必须自带验证证据（命令输出、测试数字或落盘 PNG）；没有证据的“已完成”不算完成。
 - 车道之间如有依赖，先按依赖顺序排队，其余车道继续并行，不允许空等。
+
+- 测量玩法时读 docs/frame-budget.md。只对受信的 build/garden-v2 和 build/islands 显式运行 pwsh -NoProfile -File tools/measure-players.ps1 -MuMu（会安装并卸载独立测量包）；优先读 build/frame-runs/<id>/summary.json，不向 Agent 粘贴几千条逐帧数据。Windows、Android 和 Web 的时钟及内存口径不同，不排名比较。
+- 修改 Wang 玩法热替换前先读 openspec/changes/native-gameplay-reload 和 docs/native-gameplay-reload.md。只在受信本地工程显式 -WatchCode；默认 Live、发行包和 BE4 均不分发或执行新代码。验证 tools/test-reload-schema.ps1、tools/test-game-snapshot.ps1 -Web、tools/test-code-watch.ps1 和平台 GPU 探针。Editor 独立仓的纯 Wang 入口用 verify-gameplay.ps1 -CodeLive（2D 加 -Sprites）。
+
+## Agent 协作与交付
+
+可独立任务必须并行派发子 Agent，先明确独占路径、输入输出与验收证据，公共接口先协商。每次获授权 push **之前**，主 Agent 汇总本仓及关联仓的 AGENTS.md、OpenSpec、README、测试入口与未验证边界；核对相对路径、版本、依赖方向、失败恢复和运行证据，清除失效指令、重复上下文与敏感信息。仅描述实测能力；没有授权不执行提交、打标签或推送。
+
+编辑器从同级 BlackEngine-Editor 启动，双账号协议见两个项目各自 OpenSpec；独立 Framework233-BlackEngine 是可复制的项目层代码，非内置。BlackEngine-demo-25D 消费框架、wang-gui 和引擎 Spine 包。
+
+## 项目入口、编辑器边界和验证
+- 新模板工程清单 scene 必须是 assets/main.scene，资产图默认 main 组须绑定此文件。用 tools/project-graph.ps1 在工程模式检查；不要将独立 -Graph 构建当作工程验收。旧工程不自动改写。主场景打包与变体、逐平台回读命令见 docs/projects.md。
+- 父子关系见 OpenSpec scene-parent-transforms、接口 §4.71 与 [玩家文档](docs/players.md#父子变换)。源文件按连续先序保留局部变换，禁止把 `read-scene.ps1 -WorldSpace` 的烘焙结果写回。执行 `pwsh -NoProfile -File tools/test-scene-parents.ps1 -WebExport` 及 test-models、test-behavior、test-materials；独立 Web 资源回读不代表 GPU 或手机验证。
+- 空物体见 OpenSpec scene-empty-transforms、接口 §4.72 与 [玩家文档](docs/players.md#空物体)。先解析整树世界位姿，再过滤 `mesh:"empty"`，不得补占位三角形或 ID 1 渲染默认值。跑 `pwsh -NoProfile -File tools/test-empty-transforms.ps1 -WebExport`、test-gameplay 和上述父子回归。
+- 节点启用见 OpenSpec scene-active-state、接口 §4.73 与 [玩家文档](docs/players.md#层级启用状态)。源仅存布尔 `active`；统一在 read-scene 计算 `activeInHierarchy`。禁用不能跳过元数据校验或模型依赖追踪。跑 `pwsh -NoProfile -File tools/test-scene-active.ps1 -WebExport`、`node --test tools/model-import.test.mjs` 和上述回归。验证硬件浏览器须追加 [`-WebGPU`](docs/webgpu-web-validation.md#层级启用状态首帧对照)。
+- ExtraUnityPlayBar 风格的业务命令是工程 Editor 扩展，不是系统功能。默认模板不复制演示命令。扩展源码与玩家 src/ 分离。变更 BEUI1 注册协议先核对 docs/interface-lock.md §4.70 与相邻 BlackEngine-Editor/docs/toolbar.md；引擎侧跑 `pwsh -NoProfile -File tools/test-editor-tool.ps1`，窗口交互由 Editor 另验。
+- 几何与序列化参数样本看 docs/scene-matrix.md，设备启动、渲染和热更分别留证，不按参数次数统计端到端用例。
+- [工程键盘映射](docs/player-keyboard.md) 对应 OpenSpec player-keyboard-bindings。键位顺序由 tools/keyboard-map.ps1 -Names 定义，变更时同步 Editor、Windows、Android 与 Web；先检查稀疏覆盖、同动作别名、失焦和重新构建校验，再按文档区分窗口输入、浏览器、模拟器与实体设备验证。
+- [工程手柄映射](docs/player-gamepads.md) 对应 OpenSpec `project-gamepad-bindings`、接口 §4.65。先跑 `pwsh -NoProfile -File tools/test-gamepad-map.ps1 -Projects`，再跑所改平台默认与自定义两条路径。只将验证后的整数表传给宿主；手柄映射变化需重建预览，不改键盘或触控。不得把模拟输入、导出 ZIP 当作实体手柄、Apple 设备验证。
+- Windows gameplay 粒子见 docs/player-particles.md：先跑 tools/test-particle-settings.ps1 和 tools/windows/test-player-particles.ps1；改动时钟、联机、重载或恢复要加跑各自的 -Particles 场景。DLL 与纯模拟预算编译只传 -GameplayOnly，勿把发射器状态写进存档。
+- 粒子跨端：共享 Wang 包 packages/player-emitter 供同级 Editor 编译，移动端和 Web 的批次契约见 docs/interface-lock.md §4.68。改动后按 docs/player-particles.md 分开跑正式包检查、MuMu 读回、WebGPU 浏览器、iOS 导出与 Editor 预览/源码复建。不得把导出包当成 iOS 真机。
+- Spine 4.3 见 docs/interface-lock.md §4.78 和 docs/spine43.md。修改 packages/spine43 或骨架采样后跑五组 Spine 解释器与 native 测试（含 spine_mesh_load、spine_mesh）、独立 25D 的 tests/rig.test.wang，以及同级 Editor 的 tests/rig_ui.ps1（默认与 -Mesh）与 MSI 源码复建。明确区分历史绝对关键帧与编辑器的相对初始姿态，不能静默切换。

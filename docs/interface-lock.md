@@ -116,7 +116,7 @@ pub class Mesh { positions: List<float64>; normals: List<float64>; uvs: List<flo
 pub class Material { albedo: int64; emissive: int64; roughness: float64; alpha: int64; texture: Texture; }  // Texture from core/texture.wang
 pub class Light { dir: Vec3; color: int64; intensity: float64; casts_shadow: bool; }
 pub class Camera { position: Vec3; target: Vec3; up: Vec3; fov_deg: float64; near: float64; far: float64; }
-pub class Entity { id: int64; name: string; transform: Transform; mesh: Mesh; material: Material; visible: bool; }
+pub class Entity { id: int64; name: string; transform: Transform; mesh: Mesh; material: Material; visible: bool; detail_layer: int64; spin: bool; tint: bool; }
 pub class Scene { entities: List<Entity>; light: Light; ambient: float64; }
 
 pub fn transform_default() -> Transform
@@ -583,7 +583,7 @@ pub class SceneFrame { ... }      // ok, gpu_px, sw_px, overlap, union, color_ma
 pub fn scene_frame(sc: scene.Scene, cam: scene.Camera, w: int64, h: int64) -> SceneFrame
 ```
 
-GPU scene pass (vertex buffer + UBO viewProj + albedo palette texture) and a full-screen tonemap pass, with a software raster / CPU post baseline for comparison. Depth attachment is `[blocked]` on this machine.
+GPU scene pass (world XYZ + UBO perspective viewProj + albedo palette) and a full-screen tonemap pass, with a clipped software raster / CPU post baseline for comparison. The camera supplies eye, target, up, vertical FOV and near/far; invalid cameras fail explicitly. Vulkan depth range is [0, 1]. The separate depth probe does not provide scene occlusion.
 
 ### 4.15 GPU depth / post / UI probes
 
@@ -904,3 +904,225 @@ pub fn AddPointLight(scene: SlScene, x: int64, y: int64, range: int64, intensity
 pub fn AddDirectional(scene: SlScene, dx: int64, dy: int64, intensity: int64, r: int64, g: int64, b: int64) -> string {
 pub fn Render(scene: SlScene, img: image.Image) -> SlStats {
 ```
+
+### 4.48 玩家场景、参考帧与 GPU 数据（player_scene / player / player_geometry）
+
+```wang
+// src/player_scene.wang
+pub fn build_behavior() -> List<float64>
+pub fn build_scene() -> scene.Scene
+pub fn build_camera() -> scene.Camera
+pub fn render_frame(sc: scene.Scene, cam: scene.Camera, img: image.Image, tick: int64, color: int64) -> void
+
+// src/player.wang
+pub class Surface { world: scene.Scene; camera: scene.Camera; frame: image.Image; }
+pub fn player_open() -> Surface
+pub fn player_draw(surface: Surface, tick: int64, color: int64) -> List<int64>
+pub fn player_frame(tick: int64, color: int64) -> List<int64>
+
+// src/player_geometry.wang
+pub fn material_code(layer: int64, spin: bool, tint: bool) -> int64
+pub fn player_geometry() -> List<float64>
+pub fn scene_geometry(sc: scene.Scene, cam: scene.Camera) -> List<float64>
+pub fn scene_stream(sc: scene.Scene, cam: scene.Camera, behavior: List<float64>) -> List<float64>
+pub fn player_step(cursor: int64, ticks: int64, event: int64, after: int64, next: int64, primary: int64, secondary: int64, speed: int64) -> int64
+pub fn player_yaw(ms: int64) -> float64
+```
+
+- 软件参考：`player_open` 预分配场景、相机和 320×180 帧；`player_draw` 返回同一块 RGB（320×180×3），下帧覆盖。仅单帧参考用 `player_frame`。
+- `be.scene/1` 几何节点[移除材质](material-layers.md#移除材质)时显式写 `"material":false`，不得含 rgb、layer、spin、tint。此时 ID 1 也按白色、0 层、不自转、不染色烘焙；无标记时沿用原规则。标记不进入 BE2。
+- GPU：`player_geometry` 为默认场景入口；`scene_geometry` 展开可见三角形。宿主上传时收窄到 float32。前 21 个值为列主序、单位宽高比 GL VP 矩阵（16），归一化入射方向（3）、强度和环境光。顶点步长 11：世界坐标 xyz、世界法线 xyz、RGB 整数值（0xRRGGBB，不是位转换）、旋转中心 xyz、材质码。材质码 0 表示无图不旋转不染色，1 表示第 1 层、旋转、可染色；其余组合由 `256 + 4*layer + (spin?1:0) + (tint?2:0)` 编码。静态节点仅接受 0、1、256..515 中的整数，同一三角形必须一致。非零 actor 见 §4.55。
+- BE2 资源为小端 float32，共 21 + B + 33 × N 个值，B 为 0 或 99，实际三角形数 N 为 1..(65536 − B/33)，总长不超过 8650836 字节。零基下标 21 为 `-16777216` 时，21..119 为[行为表](../openspec/changes/player-behavior/design.md)，VBO 从第 480 字节开始；无表则从第 84 字节开始。除标记外各值有限且绝对值不超过 16777215。签名、通道、版本与哈希见 [发布契约](players.md)。
+- `scene_geometry` 不附行为表；`scene_stream` 只接受经验证的 0 或 99 个表值。游标 `((id * 65536) + age) * 360 + phase`。`player_step` 在首个到期点停止，返回 `新游标 * 256 + 剩余 tick`。事件 1/2 不同时推进时钟，纯计时以 0..240 tick、事件 0 传入。接收方重新查行直至余量为零。迁移与参数界限见[行为契约](player-behavior.md)。
+- 无行为表时，`player_yaw` 按 60 Hz 每 tick 1°、6000 ms 周期返回弧度，仅用于显示；替换场景不重置时钟。
+
+### 4.49 BE3 细节贴图（BTX1 / BTX2）
+
+`texture.txt` 按 BE3 独立验签，指向 `<sha256>.betex`。二进制从偏移 0 起为四字节 ASCII `BTX1`、小端 uint32 宽高各一个、从上到下紧密排列的 RGBA8 UNORM（直通 Alpha）。宽和高各 1..2048；严格等于 12 + 4×宽×高 字节，不接受填充或尾随内容。
+
+数组头为 `BTX2` + 小端 uint16 宽、uint16 高、uint32 层数（2..64）。宽高各 1..2048，合计不超过 4194304 个像素，随后为各层顺序紧密排列的 RGBA8；不接受填充或尾随字节。BE2 要求的最高层不能超过数组深度；高于 1 时走 BE4 整组热更。详见[材质层](material-layers.md)。
+
+仅在 `layer > 0` 时采样 GPU 数组的 `layer-1`。用旋转前的世界坐标减去旋转中心；按旋转前法线绝对值最大分量选 X→zy、Y→xz、Z→xy，并列优先 X 再 Y。每世界单位平铺一次，线性过滤，首行 v=0。最终 RGB 为受光颜色乘以 `mix(白色, 采样RGB, 采样Alpha)`。无内置图时用白色，签名热更覆盖内置图，不能修改 BE1、BE2、动画时钟或未绑定贴图的节点。上传在初始化与资源切换时发生。
+
+### 4.50 BE4 整组更新
+
+具名目录 BPK2 使用 [asset-graph 协议](../openspec/changes/asset-graph/design.md)。共用 BE4 根签名，覆盖所有节点，最多 512 个节点、目录 256 KiB；BPK1 上限仍为 8192 字节。客户端校验整图，只组装所选包，传给渲染器的顺序仍是 BE1/BE2/BE3/可选 BE5，BEP2 没有改变。`tools/player.ps1 -Graph <json> [-AssetGroup <id>]` 选择内置组；Android、Web、iOS 加 `-Bundle` 时同一显式选择器传入更新器。Windows 更新选择器在 `update-bundle.ps1` 指定。空选择器跟随签名默认组，显式选择不回退。
+
+BE4 发布端和各宿主共用 [签名索引、目录、分块 ABI](../openspec/changes/native-players/design.md)；用法与复验见 [整组热更](bundles.md)。`bundle.txt` 是唯一可变的远程入口。签名绑定目录摘要，目录绑定 BE1/2/3 依赖顺序、精确字节数和分块摘要。每种资源单独按 262144 字节切块。只有同一代全部资源验证成功才切换显示；原生和 Web 均不从下载内容装载代码。
+
+Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长度/贴图长度/音频长度四个小端 uint32、RGB 三字节和一个零字节、场景、贴图、音频，最后附前面所有字节的 SHA256 原始 32 字节。目录第 5 行可选 BE5；缺省时音频长度为 0，使用内置音频。校验摘要不替代对网络签名的验证；该派生文件只在本机可信缓存中使用。
+
+### 4.51 BE5 提示音及 Wang DSP 换片
+
+播放器 `audio.txt` 指向 `<sha256>.beaudio`。BAK1 为 48 kHz 双声道 PCM16LE，见 [布局及限制](../openspec/changes/native-players/design.md)。独立 Wang DSP 的 `pub fn AudioReplaceClip(s: AudioSystem, id: int64, sample_rate: int64, pcm: List<int64>) -> int64` 与 AudioLoadClip 同样拷贝并钳位单声道样本，仅能在混音调用之间替换已注册 ID；成功返回 ID，不存在/空样本/非法采样率返回 -1，不变更旧片。AudioSource.pcm 引用播放时的样本，停止时归还为 AudioSystem.silence 空列表。采样率元数据不触发重采样。
+
+### 4.52 PSD 图层预制体（src/editor/psd_prefab.wang）
+
+`Layer` 包含 id/parent/x/y/width/height/opacity:int64、name/asset:string、group/visible/effective_visible:bool。`Document` 包含 width/height:int64、layers:List<Layer>、prefab:pref.Prefab、error:string。公开 `parse(text:string, asset_root:string) -> Document`、`load(folder:string) -> Document`；先检查 error。构建期 `tools/import-psd.ps1 -Psd <file> -OutDir <dir>` 生成 prefab.bepsd 与 layers/<sha256>.png。详见 [PSD](psd.md)。
+
+### 4.53 Inspector 扩展（src/editor/inspector_library.wang）
+
+`ValueRule.validate(value:string) -> string` 以空串表示通过。公开类型 Field、Inspector、Picker；以下 i:Inspector，p:Picker，未注类型的输入均为 string。
+
+- `inspector_new() -> Inspector`；`field_new(id,label,kind,initial)`、`number_field(id,label,kind,initial,minimum:float64,maximum:float64)`、`button_field(id,label,action)` 返回 Field。
+- `inspector_allow(i,action)`、`inspector_add(i,f:Field)`、`inspector_visible(i,id)`、`inspector_enabled(i,id)`、`inspector_write(i,id,value)` 返回 bool。读取、动作和校验 `inspector_read(i,id)`、`inspector_action(i,id)`、`inspector_validate(i,id,value)` 返回 string。
+- `picker_new(x,y,w,h,row_height:float64) -> Picker`（参数均 float64）；`picker_add(p,id,label,keywords)`、`picker_select(p,id)` 返回 bool。`picker_filter(p,query)`、`picker_count(p)` 返回 int64；`picker_scroll(p,offset:float64)` 不返回值。`picker_id(p,index:int64)`、`picker_label(p,index:int64)` 返回 string。p.selected:string，p.list:virtual_list.VirtualList。详见 [扩展用法](inspector-library.md)。
+
+### 4.54 静态 GLB 与 Player 内置几何
+
+- `be.scene/1` 节点的 `mesh` 除原图元外可给相对场景目录的本地 .glb，`meshIndex` 仅限模型，整数 0..4095，省略为 0。选取局部网格所有三角图元，不应用源节点层级、蒙皮或 PBR。具体布局和上限见[导入契约](static-models.md)。
+- `tools/read-scene.ps1 -InspectModels` 输出 JSON 数组，每项仅 id、name、mesh、meshIndex。该脚本和 `tools/cook-scene.ps1` 接受 `-Dependencies ([ref]$deps)` 返回本地模型路径列表；后者 `-Tint RRGGBB` 仅覆盖启用 tint 的节点。图缓存键包含模型内容摘要。`tools/templates.ps1 -Action Create -ScenePreset behavior|models` 默认 behavior。
+- `tools/player.ps1` 对含模型场景自动烘焙。底层 `tools/windows/build.ps1`、`tools/pack-apk.wang.ps1`、`tools/pack-web.ps1`、`tools/pack-ios.ps1` 可传 `-BaseScene <BE2 文件>`，分别写入 PE RCDATA 303、assets/base.bemesh、base.bemesh、Player/default.bemesh。显式指定时不能用图元静默兜底。iOS 新增 `int32_t BEPrepare(void)` 初始化 Wang AOT（1 成功、0 失败）；模型路径不调用旧的 BEGeometry 生成几何。不更改 BE2 顶点格式、行为表、BE4 签名或更新顺序。
+
+### 4.55 项目游戏 / BE2 actor
+
+- 对外入口 `tools/templates.ps1 -Action Create -Id demo3d -ScenePreset gameplay -Project <新目录>`。新工程元数据额外记录 `gameplay: "src/gameplay.wang"`。脚本 `tools/player.ps1 <target> -Project <工程>` 不与 Graph、Scene、Audio、Texture 合用。底层四个打包器的 `-Game` 要求预烘焙 BaseScene 和临时项目入口。Live 用 `tools/live-graph.ps1 -Project <工程> -Launch`，与 Graph 和 Player 互斥。Windows 内部 PreviewOnly 仅在新会话 native/ 下生成 LivePlayer.exe，不能安装。
+- 节点及 scene.Entity 新增 `actor: int64`（源 JSON 省略为 0），整数范围 0..16。新函数 `player_geometry.actor_code(actor:int64, layer:int64, spin:bool, tint:bool) -> int64`。原始码为 actor × 1024 + 材质码；actor=0 保留旧编码，非零只允许余数 256..515，不得用 0/1 的旧捷径。三角形的完整原始码须一致。层数取余数解码。顶点步长、BE2/BE4 签名不变。旧版严格读取器拒绝含 actor 的新资源，不能给旧二进制投放。只读查询 `tools/read-scene.ps1 <scene> -InspectActors` 返回非静态 id/name/actor。
+- 项目提供 `pub class Session`、`pub fn start(speed:int64) -> Session`、`pub fn frame(session:Session, ticks:int64, keys:int64) -> List<float64>`，返回 68 个有限值，绝对值 ≤16,777,215。每个引擎实例持一个状态，0 步只读，1..8 步，每步 1/60 秒，速度为内部步数倍率。输入位掩码：1/2 左右、4/8 前后、16/32 Q/E、64 拾取、128 重开。游戏沿用原始 Demo3D 的浮点 step，不是引擎定点物理。
+- 临时 AOT 桥：初始化 Wang 后调用 `void* BEGameCreate(void)`；`int32_t BEGameFrame(void*, int32_t ticks, int32_t buttons, float* out68)`，1 成功，0 失败；销毁 `void BEGameDestroy(void*)`。iOS 另有 `int32_t BEGameEnabled(void)`。第 0 个 vec4 是镜头偏航（弧度）、得分、闪光、目标数；第 1..16 个 vec4 是世界偏移 XYZ、局部偏航（弧度，100 为隐藏）。先绕节点中心旋转再位移，镜头绕原点旋转，不旋转光源。无项目逻辑时各槽零变换。热更不销毁状态。详见[项目实战](project-gameplay.md)。
+
+### 4.56 项目游戏 / GPU 精灵
+
+- 对外入口 `tools/templates.ps1 -Action Create -Id demo2d -ScenePreset gameplay -Project <新目录>`。与 4.55 同样的元数据和 -Project 操作。默认输出按 4.57 分项目隔离；底层四个打包器传 `-Game -Sprites`，不通过场景内容猜测渲染模式。图中的 BE2 必须通过校验，但不绘制。
+- 项目除 4.55 的 start 和 frame 外另提供 `pub fn sprites(session: Session, width: int64, height: int64) -> List<float64>`。在 AOT 的游戏翻译单元中定义 BE_PROJECT_SPRITES 和 `int32_t BEGameSprites(void*, int32_t width, int32_t height, float* out8192)`，iOS 通过 BESpritesEnabled() 查询。尺寸 1..65536。成功返回实例数 1..1024，失败 -1 且不写入。每实例为中心 x/y、宽、高、图块编号、RGB24、透明度、顺时针弧度共八个 float。位置尺寸以绘制目标宽高分别归一化，左上原点，宽为负时翻转 U，高必须正，中心旋转在像素空间进行。整数编号 0..255，RGB 0..16777215，透明度 0..1。按提交顺序混合，非预乘透明度。
+- 输入位 1/2/4/8 左右上下，16/32/64 三项升级，128 重开。2D 的 BEGameFrame 输出 68 floats，下标 0..18 是步数、分数、状态（0 游戏、1 选卡、2 结束）、等级、x、HP、y、最大 HP、击杀、经验、升级阈值、敌人数、弹数、掉落数、护盾、选项数和三个升级 ID。模板其余值为零。
+- 纹理必须是 512×512 单层 BTX1，按每行 16 格划分 32×32 像素图块。更新器 `tools/update-bundle.ps1 -Sprites` 和 `tools/update-player.ps1 -Texture -Sprites` 在提交前验证；2D Windows 分发副本默认开启。详见[实战和复验](sprite-gameplay.md)。
+
+### 4.57 独立游戏身份与交付核对
+
+- `tools/templates.ps1 -Action Create` 新增可选 `-ApplicationId`，未指定则生成随机 ID，写入新工程根目录的 player.settings.json。既有工程只通过 `tools/player-identity.ps1 -Project <目录> -Initialize [-ApplicationId <id>]` 初始化；无覆盖、无静默补值。文件格式 be.player/1，字段、边界和实例见[项目身份](project-identity.md)。同一应用在不同路径构建仍使用同一身份。
+- `tools/player-identity.ps1 -Project <目录>` 返回 applicationId、version、build 和来自 game.settings.json 的 title；传 `-Identity <字典>` 复核四字段。统一入口对项目传递 -Identity 给 Windows/iOS/Web，对 Android 传递 Package、VersionName、VersionCode、Label。项目默认输出 dist/projects/<applicationId>/<target>/，显式 -OutDir 不变。独立场景不使用项目身份。Live 仍由会话隔离。
+- `tools/templates.ps1 -Action Info -Project <目录>` 返回单行 be.project-info/1：template、presentation、player、resolution、speed、palette、group、assets、output。只读项目元数据与图，不编译。be-cli 的 project 子命令透传 templates 参数。
+- `tools/verify-project-build.ps1 -Project <目录> [-AssetGroup <组>] [-Installed] [-MuMu]`（be-cli verify-project）核对四份平台交付物，成功输出 be.project-verification/1。-Installed 核对 Windows 安装，-MuMu 冷启已安装 APK。单项资源核对用 verify-player-texture.ps1 的 -Project 与 -Summary。iOS 归档脚本还须核对已签名 Info.plist；导出包附 player-identity.json 在 Player/ 外，不作为游戏资源。
+
+### 4.58 按应用签名的热更新
+
+- 项目 BE1..BE5 签名输入为 ASCII `BEP1:<applicationId>:BE<n>:<version>:<sha256>`，无 BOM、空格或换行。P-256 / SHA-256，64 字节 P1363 转标准带填充 Base64。线格式仍为 `BE<n>:<version>:<sha256>:<signature>`（≤192 字节），版本为 1..2147483647 无前导零，哈希为 64 个小写十六进制字符。项目禁止回退无域；仅独立引擎示例省去 BEP1:<applicationId>:。旧版未绑定记录不进入项目缓存。
+- publish-bundle.ps1 的 -Project 自动取本地 ID 和图，不能同时传 -Graph 或 -ApplicationId。其余发布模式及 publish-player.ps1、update-player.ps1、update-bundle.ps1 新增 -ApplicationId；可信输入校验使用 player-identity.ps1 -ApplicationId。Windows 项目安装副本固化 ID，拒绝不同覆盖。Live 的签发、验收使用同一项目 ID。应用 ID 不影响目录、块或资源的内容摘要。见[签发、迁移、验证](project-signed-updates.md)。
+
+### 4.59 GPU 工程热更设置 / BPK3
+
+- 仅在工程缺少 `assets/particles.json` 时，项目发布器选择本节的 BPK3。显式配置（包括停用）使用 4.69 的 BPK4，仍遵循本节速度、选组和签名约定。
+- publish-bundle.ps1 -Project 读取 game.settings.json；palette=0 选图默认组，1 选 night。目录首行 ASCII `BPK3:<rollout>:<defaultGroup>:<speed>`，速度只允许单字节 1..4。仅接受绑定项目身份的签名，其他行、容量、拓扑、选择器和分块沿用 BPK2。测试最终 .dev 包名可传 -Graph -ApplicationId <id> -GameSpeed <n>，默认 -Graph 无速度仍产出 BPK2。-AssetGroup 显式指定时优先；启动包内置配色不隐式固定远端组。
+- Windows 派生包 BEP3 沿用 BEP2 的长度、摘要和偏移；魔数改为 BEP3，字节 23 存 1..4 的整数。BPK1/BPK2 对应 BEP2，字节 23 必须为 0。不能把缺省倍率当作维持上版的动态值。
+- 工程 gameplay.Session 须有 `speed: int64;`。新 C ABI `int32_t BEGameSpeed(void* game, int32_t speed)`：同渲染线程提交，1..4 覆盖、0 恢复编译值，返回 1 成功；空句柄、非法值、失败返回 0。不推进帧、不重建游戏。Live 项目本地验证且提交后输出 `committed=<资源版本> elapsedMs=<耗时> speed=<倍率> group=<有效组>`；不代表已呈现。详见[操作和证据](live-game-settings.md)。
+
+### 4.60 可信开发会话 / BES1
+
+- [Android 离线对照](android-code-preview.md)限定 `android -PreviewOnly -Project A -CompareProject B`。固定链接第二份原生玩法，GL 线程 JNI 切换返回 0（A）、1（B）、-1（拒绝，原模块继续）；不跨库释放对象。仅预览生成 be.android-comparison/1，字段 package、project、template、schema、sourceA、sourceB、sha256。正常玩家不暴露该 JNI 或备用库。
+
+- [implemented] 依赖摘要：`tools/reload-schema.ps1 -Source <src> -PackageRoot <工程根>`；隔离副本改传 `<stage>/src/project`、`<stage>`。两处及发布前的 `-DigestOnly` 使用同一个 `stage-framework.ps1 -Project <根> -Snapshot` 只读校验。项目与框架分别解析相对导入，只有项目可以通过别名 fw 引用已安装副本。未声明则保留原摘要；已声明则追加包版本及按序排列的框架文件。方法内容参与 digest，版本、文件集合、类与导入参与 schema。开发者仍须保证状态不含外部句柄。见[复验](native-gameplay-reload.md)。
+- 仅 Windows `live-graph.ps1 -Project P -Launch -WatchCode` 自动监听。普通 Live 和安装包无加载器。Windows 私有目录下 `source.json` 锁定初始 schema、digest、applicationId、sprites、speed。每代只写 game-N.dll，再原子发布 ASCII `code.ready`：`BEC1:N:<DLL小写SHA256>`，回执 `code.status` 为 `accepted:N` 或 `rejected:N`。正向代号，单写者。同一帧线程迁移、试帧、切换；对象只能由所属模块释放。DLL 另导出 int32_t BEGameInit(void)，初始化成功返回 1。
+- 上述组合专用的 `-EditorPlay` 由 Editor 在信任确认后调用。会话追加 `editorPlay:true`；隐藏启动 LivePlayer.exe 后独占一行 `editor-play-pid=<十进制PID>`，不是窗口就绪或可信身份证明。Editor 复核作业、PID 和窗口归属后停靠并显示；暂停、步进、性能沿用单人 P1 接口。只在此模式下，候选额外导出与 BEGameSnapshot 同签名的 BEGameProfileSnapshot，由当前模块按 §4.63 源码摘要写存档，不得用布局摘要替代。
+- 仅开发版 ABI：`int32_t BEGameSnapshot(void* game, unsigned char* out, int32_t capacity)`，空缓冲和 0 查询长度，写入返回实际字节数，失败 0；`void* BEGameRestore(const unsigned char* bytes, int32_t size)` 成功返回新句柄，失败 nullptr。BES1 + 2/3 模式字节 + 64 字节布局摘要 ASCII + 有界对象图 + 小端 FNV-1a32，最大 4 MiB。仅本次开发会话使用，不是存档或安全认证。
+- Web 手选本地候选，不用 BEC1 文件监听。与 BEP1 资源签名无关。完整边界及复验见[本地代码热更](native-gameplay-reload.md)。
+
+### 4.61 开发帧采样 / be.frame/1
+
+- 测量文件只在 build 下生成，不进入安装包或 BE4。每游戏记录 platform、template、applicationId、renderer、width、height、warmup、frames、durationMs、timing、samplesMs、memoryKind、memoryBytes、evidence；format 固定 be.frame/1。时间为毫秒，帧数等于去预热后正有限采样数，内存是字节数而非 MiB。evidence 必须是同目录单个非空画面 PNG，尺寸与可绘制区相符。
+- `node tools/frame-budget.mjs [--matrix] [--hz 60] [--max-p95-ms N] [--max-growth-mib N] [--max-long-frames N] <报告...>` 输出 be.frame-summary/1。退出 0 表示成功测量或满足明确给定的限制，1 无效证据，2 超过指定门槛。--matrix 必须是 Windows、Android、Web 各两游戏，校验编译器一致、项目活动、Android 安装包摘要与独立截图。详见[帧预算](frame-budget.md)。
+
+### 4.62 Android App Bundle
+
+- `tools/player.ps1 android -AppBundle [-Bundletool <jar>]` 与底层 pack-apk.wang.ps1 同名参数选择 AAB，独立于 BE4 的 -Bundle，默认 APK 不变。拒绝 -VerifyInstall、帧探针与离线开发源。输出 blackengine-game.aab；签名、身份、原生 ABI、对齐配置和内容验证均通过后才替换目标。
+- `tools/verify-project-build.ps1 -Project P -AppBundle [-SignerSha256 <hex>]` 扩展 be.project-verification/1，附加 sha256.aab 与 aabSignerSha256；verify-player-texture.ps1 -AppBundle 增加一份 base/assets 对照。MuMu 常规 APK 核对与 AAB 安装测试分离。verify-mumu.ps1 -Installed -Apk <base> -SplitApks <配置包路径数组> 校验全部设备端摘要并返回 installedSplitSha256；完整流程见[Android 分包](android-app-bundle.md)。
+
+### 4.63 可选本地账号与 BEPF1
+
+- 普通 Windows 原生工程 Player：`--player-id p1|p2 --profile-root <existing-local-dir>`。同根按应用 ID、账号分区。Game.profiles = ASCII `BEPROFILES1:<SHA256小写>:<applicationId>`，无 BOM/换行。档案含 state.bin、player.json 和独立缓存；锁定期间同账号不能重复写。详见[Windows Player](windows-player.md)。
+- BEPF1 持久化外层绑定应用、账号、修订、相位和 SHA256；内部复用 4.60 的有界对象编码，但只接受完全相同的项目源码摘要，不接受开发期迁移数据，也不启用 DLL 加载器。非安全认证。
+- Editor Play 使用原用户目录下 BlackEngine/EditorPlayers 的 P1 账号锁与 BEPF1，存档仍要求源码完全一致。仅该预览保留进程级 LOCALAPPDATA 指向随机会话，资源只轮询私有 BlackEngine/Player，不使用账号的 BEP1。禁止 P2 和联机参数。
+
+### 4.64 确定性粒子 VFX1
+
+- `src/particles/vfx.wang` 与包 `packages/vfx`：`VfxNew(capacity,seed)`、`VfxSubmit(h,tick,seq,x,y,z,count,life,rgb)`、`VfxStep(h,ticks)`、`VfxHash(h)`、`VfxSnapshot(h)`、`VfxRestore(h,data)`、`VfxCanvas(h,enabled)`、`VfxDraw(h,alpha)`。整数步进，坐标与插值比例千分之一；默认 3D，Canvas 不进入模拟。VFX1 快照为有界 List<int64>，绘制为每粒子 7 × float64，详见[协议与边界](vfx.md)。
+
+### 4.65 GPU 工程手柄输入
+
+键盘另用 [be.keyboard/1](player-keyboard.md)，在项目根读取 keyboard.settings.json。Windows、Android、WebGPU 编译 50 个整数，不更改 Wang frame 或手柄协议。R 与 2D 升级只在按下沿生效；Windows 与 Web 代码重载必须匹配本次构建的有效按键表。
+
+- 工程根可选 `gamepad.settings.json`，格式 `be.gamepad/1`。18 个槽按 [映射表](player-gamepads.md#按工程改键) 顺序编码为 0…127 的动作掩码，重置仍为 128 组合键。仅在构建阶段生成宿主常量，不能把它当作可热更资产或存档偏好。默认表与校验入口为 `tools/gamepad-map.ps1`。
+
+- 沿用 `frame(session, ticks, keys)` 的 8 位掩码，不增加设备 ABI。手柄和已有输入按位或，已释放的短按只交给下一批的第一步。位值、摇杆阈值、边沿及各平台实测范围见[手柄输入](player-gamepads.md)。
+
+### 4.66 Windows 本机联机双开 [partial]
+
+- 联机调试使用配套的 Editor、原生玩家和手动开启的回环服务。P1 可在当前已确认 tick（含 0）发 `{"op":"hold","tick":N}`，服务将同一确认发给两席；不推进 tick、不清除已投递的 P2 输入。拒绝非 P1、错序、P1 已投票、额外字段或重复键。只有成功送达双方的 hold 才同时续期；无效请求不续期。
+- 嵌入窗口调试命令与回执见 [player-transport](player-transport.md)。只有两边都确认同一 tick 才可标记为共同暂停。诊断比较该时刻的 68 项姿态字节及可选粒子哈希；不能据此推断全世界状态、图像或网络预测一致。
+
+- 在 4.63 的普通账号参数后显式追加 `--sync frame|state --room NAME [--port N]`，才启用本机 WebSocket。两席必须同版本、同构建、同房间。新局不恢复/写入 BEPF1，不应用各自缓存，不允许单侧暂停、步进或恢复会话。见[原生回放与协议](test-sync.md)。
+- `frame` 每席传 8 位输入。默认按位或；项目可选实现 `src/duo.wang` 的 `pub fn frame(session: gameplay.Session, tick: int64, p1: int64, p2: int64) -> List<float64>`，每组已确认输入各调用一次，tick 从 1 递增。返回约束同 project_frame。无隐式本地席位、网络对象或序列化的内存地址。3D `state` 用 69 个 int32 传阶段和姿态，不传完整模拟世界。
+
+### 4.67 Windows gameplay 周期发射器 [partial]
+
+- 可选 `assets/particles.json`，格式 `blackengine.particles/1`，全字段约束见 [打包与验证](player-particles.md)。默认 3D 世界 / 显式 Canvas；2D 必须 Canvas。仅有效且启用时将参数和 Wang 模拟编入 Player，D3D12 增加 shader 资源 307/308。游戏 DLL、存档和网络状态不包含发射器。
+- 单实例容量 4096，每次 0–32 逻辑步。新局或存档续玩时表现时钟从零开始；暂停、重绘、设备恢复和代码替换不推进时钟。VFX1 哈希不含投影空间。联机诊断 `sync-vfx` 在原姿态日志之外记录表现时钟与哈希，不改变网络包格式。
+
+### 4.68 原生移动端与 WebGPU 的粒子批次 [partial]
+
+- 引擎 `packages/player-emitter` 使用 `src/particles/player_emitter.wang`。Windows、Android、iOS 导出和 WebGPU gameplay 从同一份 `assets/particles.json` 编译；未启用时不引入模拟和实例资源。Web 专用 Emscripten 模块与移动端的原生库不混用。协议测试见 [各端粒子验收](player-particles.md)。
+- 移动端及 Web 共用生成的 C ABI：`BEParticlesMode` 返回 1 世界、2 Canvas；`Create/Destroy` 的句柄归单个游戏实例，非 GPU 上下文。`BEParticlesAdvance(fx,ticks,buttons,speed,frame)` 仅在玩法采样成功后调用；ticks=0..8，speed=0 恢复编译值，1..4 为倍率，frame=poses[0]（2D 取实际消费帧差）。返回 1 成功，0 失败。
+- `BEParticlesDraw(fx,vp16,width,height,yaw,out32768)` 读取列主序矩阵，输出 0..4096 个实例，失败 −1；实例为 8 个 float：[clip X,Y,Z,W，裁剪空间半宽、半高，RGB24，alpha]。Z 范围为 −W..W，Metal 与 WebGPU 转到 0..W。`BEParticlesTick/Hash` 仅作诊断，不用于反推模拟。iOS 目前仅完成源码和宿主桥接验证。
+
+### 4.69 项目粒子设置 / BPK4 [partial]
+
+- 仅限 BEP1 项目域。BE4 目录首行为 `BPK4:<rollout>:<defaultGroup>:<speed>:<enabled>:<canvas>:<seed>:<count>:<life>:<interval>:<x>:<y>:<z>:<rgb>`。末十项为规范十进制 int32，布尔值 0/1，RGB24 为 0..16777215；其余边界与[源文件](player-particles.md)一致，拒绝前导零、`+`、`-0`、漏项和越界。2D 必须 Canvas。无编译支持时只可接受停用设置。Live 提交日志在 4.59 后追加 `particles=<0|1> canvas=<0|1>`。收到旧目录按二进制内置值恢复，不沿用上次粒子覆盖。
+- Windows `active.bepack` 魔数 BEP4；字节 4..23 同 BEP3，24..63 顺序存十个小端 int32，载荷从偏移 64 开始，末尾为此前全部字节的 SHA-256。仅为本地派生文件，不能替代网络验签。
+- 编入粒子的移动端 / Web gameplay C ABI：`void *BEParticlesCandidate(void *fx, const int32_t *ten)` 借用有效句柄，`ten` 指向上述十项，传 NULL 表示烘焙值。失败返回 NULL；配置等效返回原指针；变化返回新句柄，时钟清零，继承 2D 上次消费帧。`int32_t BEParticlesSpace(void *fx)` 返回 −1 失败、0 停用、1 世界、2 Canvas；`BEParticlesMode()` 仍为编译时默认空间。停用时合法 Advance 成功、Draw 返回 0。
+- 提交由渲染线程串行完成。仅当候选非空且不同于原句柄时，失败释放候选，成功接管候选并释放旧值。若 2D 异步提交期间原会话继续推进，须在每次采样后以 0 步同步候选的消费帧号。签发、缓存与屏幕呈现的边界见 [BPK4](live-particle-settings.md)。
+
+### 4.70 项目工具栏 BEUI1 注册 [implemented]
+
+- 仅显式调用 `tools/editor-tool.ps1 -Project <绝对路径> -Command Register` 时执行项目 `Editor/toolbar.wang`。输出为 `BEUI1` 首行及 1–128 行声明，UTF-8 无 BOM、LF 换行，字段用制表符分隔：`id / tint / action / en / zh / zone`。全局 ID 不能重复，匹配 `[a-z][a-z0-9_]{0,31}`。旧五列普通按钮等价于 `top`。普通区域还允许 `left`、`right`、`scene`、`game`、`inspector`、`menu`、`hidden`。小写 `scene`、`game` 是视图标题栏位置，`inspector` 是单选对象属性下方的项目按钮位置，不改变动作白名单或执行授权。
+- 父行为 `action=Dropdown`，必须显式指定 `top`、`left`、`right`、`scene`、`game` 或 `inspector`。子行以 `zone=group:<父id>` 指向此前声明的父行，允许穿插其他行，保留输出顺序。子项允许动作与普通按钮相同，不能再作父项。父项和子项均计入总行数。空组、前向引用、嵌套、非法项或超限时拒绝整批，校验完成前不替换已有清单。
+- 注册脚本仅发布 `Editor/toolbar.beui`，不自动调度 `Run`。执行另需明确指定 `-Command <id>`，入口固定为 `Editor/Commands/<id>.wang`。用户必须先审查源码；这不是沙箱。引擎侧复验及项目示例见[工程工具](projects.md#可信工程的编辑器工具)，窗口交互由相邻 Editor 仓维护。
+
+### 4.71 be.scene/1 父子变换（构建期）
+
+- `parent` 缺省或 null 表示根；其他值必须是 0..9223372036854775807 的整数 ID。同一子树必须连续，按先序排列，根深度 0，最大深度 32。父节点的局部 scale.x 与 scale.z 必须相等。边的两端均不得 spin，且 actor 槽相同（省略等于 0）；其他属性不继承。
+- 世界位置 = 父世界位置 + 父世界 Ry × (父世界缩放逐轴乘局部位置)，正 yaw 令 +X 转向 −Z。世界 yaw 相加、scale 逐轴相乘；局部与世界位置及 yaw 均为有限数且绝对值不超过 10000，scale 每轴为 [0.0001,10000]。不绕回 yaw，不近似剪切。
+- `tools/read-scene.ps1` 默认验证并保留局部字段；显式 `-WorldSpace` 返回展平副本，省去 parent，仅作构建输入。混合图元与 GLB 在拆批前统一展平；独立含父子关系的图元场景同样走预烘焙 BE2。文件与运行时顶点布局不变，不提供运行时动态改父级 API。示例与验证见[玩家文档](players.md#父子变换)。
+
+### 4.72 be.scene/1 空物体
+
+- `mesh:"empty"` 是仅有变换的节点。必填 id、name、position、scale，可选 yaw、parent、actor、active；禁止出现 material、rgb、layer、tint、spin、meshIndex（含 null）。ID 1 也不生成渲染默认值。与几何节点一样计入 4096 个节点和 32 层连接限制，遵循 §4.71；actor 仅限制允许连接的父子关系。
+- 普通及 `-WorldSpace` 读取均保留空物体。`-InspectActors` 和 `-InspectModels` 只列真实网格绑定。整树计算世界位姿后、拆批前排除空物体；不占 BE2 顶点、材质层或运行时角色槽。只含空物体的文档允许读取，烘焙与玩家构建拒绝并提示 `Scene requires at least one renderable node`。见[用例](players.md#空物体)。
+
+### 4.73 be.scene/1 层级启用状态
+
+- 所有节点可选 `active`，省略为 true，显式值只能是 JSON 布尔。源不得写 `activeInHierarchy`。普通和 `-WorldSpace` 读取均保留全树并返回本地与有效两值；根有效值即本地值，子有效值等于父有效值与本地值的逻辑与。
+- 校验父子、世界变换、节点字段和 GLB 依赖时不跳过禁用行。烘焙中禁用 GLB 仍校验文件结构、meshIndex 和所选布局，顶点数值与索引数据在启用并生成三角形时校验。禁用行占用源文件预算，不占 BE2 三角形、材质层或 actor 槽位。
+- 查询角色/模型绑定、Live、独立玩家、工程主场景与签名包均只输出有效网格。全部无有效网格时与 §4.72 同样拒绝，保留上次成功产物。激活是创作期筛选，不向 BE2 增加运行时开关。见[用例](players.md#层级启用状态)。
+
+### 4.74 Windows 嵌入式 Game 控制 [partial]
+
+- 仅已挂载并完成命令 3 握手的档案玩家响应 `WM_APP + 31`，`lParam=0` 下的新命令 10–16。各席独立，包括联机观察席。64 位结果为 0 表示失败或不支持。
+- 10/11 禁用/恢复游戏键盘，12/13 静音/恢复本席输出，成功返回 1。14 返回 1 加上禁键盘位 2、静音位 4。15/16 返回最近一秒/本次挂载累计成功提交的帧数加 1。详见[玩家协议及复验](player-transport.md)。
+
+### 4.75 Windows 单人 Play 性能流 [partial]
+
+- 仅限 Windows x64、已与直接父窗完成命令 3 握手的独立档案子窗。玩家单写页文件映射 `Local\BlackEngine.Perf.1.<十进制 PID>`；同名对象已存在或创建失败则本次挂载停用，不尝试接管。Editor 只读，按实际子进程生命周期关闭，不跨 PID 或会话复用。
+- 全部为小端、8 字节对齐的有符号 int64。共 32832 字节。头 64 字节依次为 `0x42455031, pid, 256, 128, latest, 0, 0, 0`；初始化最后发布魔数，latest 初始 0。解除挂载或正常退出时魔数清零。槽 n 从 1 开始，字节偏移 `64 + ((n-1) % 256) * 128`。
+- 槽依次为 `seq, intervalUs, hostUs, simUs, prepareUs, drawUs, presentUs, privateKiB, width, height, flags, mainVertices, particleInstances, tick, sourceSeq, gpuNs`。flags 位权 1 = D3D12（否则 WGL），2 = 精灵（否则三角网格），4 = 本帧非空 Canvas 粒子批（粒子数为正且位未置时是世界空间），8 = Windows 全屏后处理。挂载首帧和回放后首个正常帧间隔为 0；内存 0、tick −1 表示不可用。单位和范围见[采样口径](player-transport.md#单人-play-性能与绘制事件)。
+- 末两项（从 0 计第 14、15 项，槽内偏移 112、120）是可选的延迟 GPU 结果，不改变映射版本和槽宽。`0, 0` 表示本槽无回传（包括旧玩家），不表示 GPU 用时为零。槽 n 只能携带 `1 ≤ sourceSeq < n`、`n − sourceSeq ≤ 255` 且 `0 < gpuNs ≤ 60000000000` 的一对值；纳秒耗时归属同一次挂载中的 `sourceSeq`，不归属 n。丢弃无效组合和已被覆盖的源帧，不用主线程数据补齐。
+- 写者用 `InterlockedExchange64` 依次发布 seq = −n、写入负载、seq = n、latest = n。读者校验头、实际 PID 与记录范围，两次读取 seq 包围负载读取，只有均为目标正序号才采用；落后超过 256 帧时跳过已覆盖帧，不能插值补帧。命名映射不是身份认证或控制信道。
+- [批次回放](player-transport.md#原玩家批次回放)另走 `WM_APP + 33`（32801），限上述已握手的单机子窗。`(wParam, lParam) = (阶段, seq)`：1 清屏，2 加主批，3 再加粒子批（空批拒绝），6 应用全屏后处理（未编入则拒绝），4 完整呈现。返回 1 仅指接受；`(5, 0)` 的有符号 64 位结果为已呈现的 `seq × 8 + 阶段`、0 未应用或 −1 失效；`(0, 0)` 取消。帧号不是逻辑 tick、槽下标或 Stats 计数。玩家本地最多保留 256 帧绘制输入；回放时成功呈现计入 Stats，但不推进模拟或性能流。过期、资源改变或尺寸不匹配时不能复用旧帧。
+
+### 4.76 WebGPU 导出与后处理 [partial]
+
+- 可信工程由 Editor 明确触发。浏览器调用 tools/export-web.ps1 -Project，小游戏调用 tools/mini-game.ps1 -Project … -Platform wechat|douyin -GraphicsBackend webgpu。浏览器为 WebGPU + HTML / Wasm；小游戏为宿主原生 WebGPU + 本地 JS，不使用 WebView、WebGL 或网页入口。
+- Editor 使用成功报告中的 platform（web / wechat / douyin）、backend（webgpu）及 output（工程内 build/<平台>-<32 位小写十六进制> 的绝对路径）。应用标识 applicationId 和平台 AppID 不混用。post 为 null 或完整 be.post/1。失败不能替换上次成功导出。
+- [后处理](webgpu-web-validation.md#工程后处理)只读取工程 assets/post.json，启用时对合成结果增加一次渲染。小游戏实际绘制区域由整数 left/top/vw/vh（物理像素）定义。统计 gpu.postDraws 是已提交的后处理批次数。后处理参数不进入更新包、存档或代码候选。
+- 证据层级：[小游戏](mini-games.md)在模拟平台服务与 Edge 硬件上校验包内渲染；不是官方工具或真机运行证明。
+
+### 4.77 移动端本地导出 [partial]
+
+- 仅对可信 gameplay 工程调用 tools/export-mobile.ps1 -Project … -Format apk|aab|ios。返回单行 JSON：platform 与格式相同；backend 为 gles3 或 metal；entry 为 blackengine-game.apk、blackengine-game.aab 或 BlackEngine-iOS.zip。output 为工程内 build/<格式>-<32 位小写十六进制> 的绝对路径，sha256 为单文件摘要，localOnly 为 true；applicationId 是工程应用标识，post 为 null 或完整 be.post/1。
+- [后处理](mobile-post-volume.md)采用构建时配置，Android 原生包与 iOS 源码包分别验收。不能把开发签名或源码包标记为可发布。
+
+### 4.78 编辑器 Spine 预览 [partial]
+
+- 同级 Editor 从 packages/spine43 引用 [Spine 4.3 region / mesh 子集](spine43.md)。显式预览使用 bounded_load（相对初始姿态）和 atlas_load（单页 PNG 图集描述）；历史 25D 数据沿用 skeleton_load（绝对局部关键帧）。加载模式不写入 JSON，不得用历史入口重试解析失败的文件。
+- regions 输出 slot 顺序的四边形、源矩形、颜色及透明度。regions_into 会覆盖传入批次和其中的四边形；需要历史帧时自行复制。失败返回 false、清空列表并设置错误。图集图片解码、世界透视、画布正交及纹理释放由消费方负责。
+- surfaces / surfaces_into 接受混合批次，indices 非空则按三角形绘制 points，influence 查询顶点对单根骨骼的权重。仅 bounded_load 支持 mesh。
+- 编辑器预览不代表各平台 Player 自动导入组件，也不包含官方 Runtime、二进制骨架、linkedmesh、deform 时间轴或 IK。

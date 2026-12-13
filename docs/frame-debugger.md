@@ -1,6 +1,8 @@
-# Frame Debugger — tools/frame_debugger.wang
+# Frame Debugger — 纯 Wang 软件快照
 
-Unity Frame Debugger 的引擎侧等价物：**显式记录一帧的 draw 事件 → 纯函数游标逐步定位 → 软件回放单 draw → 确定性文本/PNG 证据**。纯 Wang，无墙钟、无随机、无顶层可变全局。不启动游戏即可用捕获快照验收，适合非程序人员按命令逐 draw 看图。
+要在 Windows 嵌入式 Play 中查看实际游戏帧，请用[原玩家批次回放](player-transport.md#原玩家批次回放)。它在 WGL 或 D3D12 上按清屏、主批、可选粒子批、可选后处理、完整呈现的顺序重绘，不拦截任意 GPU 命令。
+
+本页介绍独立的 `src/tools/frame_debugger.wang`：显式记录一帧的 draw 事件，以纯函数游标逐步定位，软件回放单 draw 并生成确定性文本和 PNG。无需启动游戏，不读墙钟或随机源，不依赖顶层可变全局。
 
 ## 边界（先读）
 
@@ -11,7 +13,7 @@ Unity Frame Debugger 的引擎侧等价物：**显式记录一帧的 draw 事件
 | 单 draw 软件回放（复用 `render/raster.wang` 的 `draw_triangle`）+ nonblack / frame_hash 对比 | [implemented] `Isolate` / `ProveIsolate` |
 | 确定性报告（逐 draw 一行 + SUMMARY draws/verts/idx/tris/passes/bytes），双跑字节一致 | [implemented] `BuildReport` |
 | 落盘 PNG `build/shots/frame-debugger-isolate.png`，签名 + 非黑 + hash 复核 | [implemented]，见命令 |
-| 真 GPU draw call 拦截（Vulkan queue 录制 / 渲染通道回调注入） | [planned] / [blocked]：当前引擎只向软件 framebuffer 提交；`graphics/vulkan.wang` 无 queue-submit 回调注册点，Wang 侧无法枚举已录制命令。本车道**只做引擎侧显式记录 + 软件回放**，不伪造 GPU trace。 |
+| 真 GPU draw call 拦截（Vulkan queue 录制 / 渲染通道回调注入） | [planned] / [blocked]：本模块只向软件 framebuffer 提交；`graphics/vulkan.wang` 无 queue-submit 回调注册点，Wang 侧无法枚举已录制命令。 |
 | scissor 在回放中的逐像素裁剪 | [partial]：recorded 且回放后按矩形遮黑；viewport 用 target image 尺寸表达，不做透视投影重算。 |
 
 ## 数据模型
@@ -25,12 +27,11 @@ Unity Frame Debugger 的引擎侧等价物：**显式记录一帧的 draw 事件
 
 ## 命令（单文件，不跑全量）
 
-设编译器路径：
+从引擎根目录解析编译器：
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-$be = "C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine"
-Set-Location $be
+. ./tools/wang.ps1
+$w = Get-Wang
 ```
 
 自检与双端测试：

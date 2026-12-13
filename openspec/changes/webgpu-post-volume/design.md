@@ -1,0 +1,4 @@
+## Decisions
+Share minigame/runtime/post.js (CommonJS, converted to ESM at Web packaging). Export validatePost(volume) returning the validated object and async createPost(device,format,volume), only called for enabled volumes. target(width,height) returns an offscreen view; draw(encoder,canvasView,rect) emits the final pass (optional integer rect {left,top,vw,vh} for letterboxing); destroy() releases the target. Dynamic viewport uniform, no pixel transfer. Use read-post-settings.ps1 and check the file digest before publishing. Keep disabled/missing projects on their original GPU path.
+## Ownership
+Integration owns shared pass, docs, specs and QA. Browser owns web/player.mjs and Web packaging. Mini owns mini-game packaging/runtime except post.js. Hardware QA owns new browser readback tests.

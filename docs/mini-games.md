@@ -1,0 +1,58 @@
+# 微信、抖音小游戏：导出本地工程
+
+选择 **demo2d / gameplay** 工程，不是只含场景数据的示例。准备 pwsh 7.5+、Node 22+、Wang CLI 和 Emscripten（可用已有 `web/setup-emsdk.ps1` 安装的 4.0.23，也可将 `BE_EMXX` 指向可信的 em++）。只构建自己信任的 Wang 源码。
+
+```powershell
+pwsh -NoProfile -File tools/templates.ps1 -Action Create -Id demo2d -ScenePreset gameplay -Project "$pwd/build/island"
+pwsh -NoProfile -File tools/mini-game.ps1 -Project "$pwd/build/island" -Platform wechat
+pwsh -NoProfile -File tools/mini-game.ps1 -Project "$pwd/build/island" -Platform douyin
+```
+
+每次在项目的 `build/<平台>-<唯一标识>` 下生成新目录。也可传 `-OutDir` 指定全新的输出目录，父目录需存在；项目内只允许输出到 `build/` 下。返回 JSON 的 `output` 是要导入的目录，`bytes` 为文件总字节数，`sha256` 是按检查器顺序计算的路径、长度和文件内容摘要，不是签名。构建失败不会替换原有导出。
+
+- 微信开发者工具：选择小游戏导入，指向含 `project.config.json` 的输出根目录。使用 [微信官方小游戏示例的工程类型](https://github.com/wechat-miniprogram/minigame-demo/blob/master/project.config.json) 和 [game.json 布局](https://github.com/wechat-miniprogram/minigame-demo/blob/master/miniprogram/game.json)。
+- 抖音开发者工具：选择小游戏导入，同样选择输出根目录。文件与启动约定见[抖音小游戏开发指南](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/guide/dev-guide/bytedance-mini-game)，方向见[小游戏配置](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/framework/mini-game-configuration)。
+- 需要绑定真实账号时，导出时传对应平台的 `-AppId`，或在工程根目录创建 `minigame.settings.json`，用 `wechat`、`douyin` 两个可选键分别存放自己的 AppID 字符串。不要填密钥。重复键、未知键、格式不符或命令行与文件冲突会拒绝。只校验格式，不代表平台授权。BlackEngine 的反向域名 `applicationId` 不是 AppID。未配置时省略 `appid`，返回 `localOnly:true`，仅供本地开发；若 IDE 要求登录或选择 AppID，请用本人的平台账号完成。工具不登录、不上传、不提审。
+
+## 微信开发者工具：检查与打开
+
+`mini-game.ps1` 仍然只导出。只对自己刚构建的可信包使用下面的独立命令。默认仅检查，不调用 IDE；`-Open` 仅在 Windows 可用。示例中的 `$project` 是你的工程路径，`$appId` 是当前账号有权限的小游戏 AppID。已配置 `minigame.settings.json` 时可删除 `-AppId $appId`。
+
+```powershell
+$pkg = pwsh -NoProfile -File tools/mini-game.ps1 -Project $project -Platform wechat -AppId $appId | ConvertFrom-Json
+if ($LASTEXITCODE) { throw 'Export failed' }
+pwsh -NoProfile -File tools/wechat-ide.ps1 -Export $pkg.output -Sha256 $pkg.sha256
+if ($LASTEXITCODE) { throw 'Preflight failed' }
+pwsh -NoProfile -File tools/wechat-ide.ps1 -Export $pkg.output -Sha256 $pkg.sha256 -Open -Cli 'C:\IDE\微信web开发者工具\cli.bat'
+```
+
+- CLI 必须指向本机可信安装目录。先在 IDE 手动登录。不要传 MCP 令牌或上传密钥。脚本只调用 `islogin` 和 `open`，不登录、不上传、不改开发者工具的安全设置。
+- `local-only` 没有 AppID，不能自动打开；`configured` 只说明配置格式正确。实测本机 CLI 即使返回退出码 0，也可能打印 AppID 错误（code 10）。脚本按输出分类，失败时不回显原始信息。若报 `appid-rejected`，核对小游戏类型、账号权限和 AppID，重新导出。
+- `open-requested` 仅代表 CLI 确认请求，不代表设备成功渲染。仍需检查 IDE、真机首帧和交互。SHA256 比对只防导出后文件变化，不认证来源；不要从陌生包重新计算摘要来放行。IDE 添加私有配置后请重新导出，不删用户配置。
+- 离线回归：对未绑定 AppID 的全新微信包运行 `pwsh -NoProfile -File tools/test-wechat-ide.ps1 -Export $pkg.output`。
+
+## 打包内容与限制
+
+编译采用与项目 Player 相同的 `stage-game.ps1` 和 `emit-game.ps1`，先用 Wang 生成项目 C++，再由 [Emscripten 的 WASM=0](https://emscripten.org/docs/tools_reference/settings_reference.html#wasm) 在构建机转成 JS。输出不含 HTML、WebView、独立 Wasm 文件或浏览器加载器。入口 `game.js` 按平台使用 wx 或 tt，图形只走小游戏首个 Canvas 的 `getContext('webgpu')`。游戏逻辑是本地 JS，不是平台原生二进制；渲染直接使用宿主 WebGPU 设备，不嵌套网页。构建报告必须包含 `backend: "webgpu"`。
+
+启动时检查平台对象的 `getGPU()`、`gpu` 或宿主提供的 `navigator.gpu`，再申请适配器、设备和 WGSL 管线。以上是能力探测顺序，不代表两个平台的所有版本都开放这些入口。[抖音 WebGPU 指引](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/guide/performance-optimization-both/unity/running/webgpu-render-mode)介绍团结引擎方案，不作为此独立工程的真机证据。缺少图形能力会中止，绝不退回 WebGL。启动失败查 `GameGlobal.BlackEngineError`；成功后在开发者工具控制台查看 `GameGlobal.BlackEngine.stats()` 的 `gpu.source`、`gpu.draws`、`gpu.uploads` 和 `failure`。设备丢失后重新启动游戏。
+
+- 可选 [后处理](windows-post-volume.md)从 `assets/post.json` 读取，构建时固定。仅作用于实际画面；旋屏重新计算暗角中心，辉光采样不越过黑边。关闭时不分配中间纹理。查看 `GameGlobal.BlackEngine.stats().gpu.postDraws` 核对累计提交；它不是 GPU 完成时间。
+- 读取 `game.settings.json` 中的分辨率、速度与日夜调色板。两个资源组都必须绑定 `assets/main.scene` 才能切换。校验后的场景随包写成 `assets/main.scene.json`；画面由 Wang 项目的精灵批次生成，并不把场景里的 3D 网格转换成精灵。
+- 只带选中组的 512×512 图集和可选的本地音效。BTX1 同时写出 RGBA8 原始数据（1 MiB，直接上传）和 PNG（仅供没有文件系统接口的宿主）；检查器逐字节比对像素。二进制读取失败不静默换图。BAK1 的每个 cue 保留编号，写为 48 kHz 立体声 PCM16 WAV。音频格式能否在特定客户端播放需实测。
+- 仅支持符合引擎受信任 gameplay 源码扫描约束的项目，使用固定本地导入和可选的项目内 Framework233 副本。不支持 3D、GLB、启用的粒子发射器、分包、远程更新或平台支付。原始导出总量不得超过 4 MiB，这是本工具的保守预算，不等同于平台压缩后限额。
+- 只发布固定目录和文件，拒绝链接、非法路径与意外加载器。导出工程中包含生成代码和场景数据，不要把私钥、口令等写入游戏逻辑和场景。
+
+## 验证
+
+```powershell
+pwsh -NoProfile -File tools/test-mini-game.ps1
+# $results 为上一条生成的 build/mini-games/<id>/results.json
+node minigame/tests/verify-post.mjs $results
+node minigame/package.mjs --inspect <输出目录> wechat
+node minigame/tests/verify-package.mjs <输出目录> wechat --webgpu
+```
+
+运行带 `--webgpu` 的硬件读回需安装 Edge 和 playwright-core；依赖在独立目录时，将本次 pwsh 进程的 `$env:NODE_PATH` 指向包含 playwright-core 的 node_modules。将占位路径换成实际目录；抖音将最后的平台参数换成 douyin。静态检查用于刚导出的工程，IDE 添加的个人配置也会被视为额外文件。离线运行时探针与平台 IDE、真机验证是三类证据。导入后应实际检查启动、触摸、横竖屏、暂停恢复、音效与控制台错误；不能以导出成功或模拟 API 运行通过代替实机结果。
+
+对于使用 `tools/new-damage-game.ps1 -Arcade` 导出的新工程，还可以用 `node minigame/tests/verify-package.mjs <导出目录> wechat --arcade` 验证玩法；抖音改为 `douyin`。探针从重开开始，通过触摸分别选中三张护符卡，检查升级暂停、恢复和绘制批次差异。默认速度的 CharmArena 在两个模拟宿主中均于第 2057 tick 暂停，选择不同卡牌后批次不同，同一张卡牌跨平台的批次哈希一致。

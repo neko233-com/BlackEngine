@@ -26,7 +26,7 @@
 | UI 零不匹配 | done | `ui_mismatch == 0` |
 | 双跑 hash 一致 | done | `engine_frame_is_deterministic` |
 | PNG 落盘 | done | `build/shots/engine-frame.png`，9332 B，签名 `89504e47` |
-| 解释器 + native AOT | done | 4/4 双端；全量 421/421 |
+| 解释器 + native AOT | done | 4/4 双端；透视路径精确指纹见 [视觉验收](visual-verification.md) |
 
 ## 3. 未做
 

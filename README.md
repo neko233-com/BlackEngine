@@ -2,13 +2,41 @@
 
 纯 Wang 写的 3D 游戏引擎。core + editor 双模块，Unity 式多模块划分，但**不是** Unity 兼容层：没有 `GameObject`/`MonoBehaviour`，没有 C# 运行时，没有场景图包袱。
 
-- 语言：100% Wang（`*.wang`），仓库内零 C++/C#/Rust。
-- 渲染：自带软件光栅器（透视投影、1/z 深度缓冲、背面剔除、方向光、阴影贴图）。真 GPU 后端（Vulkan / Metal / WebGPU，三套各管一片）是接口 + 显式报错，D3D12 `not-planned`，见下方矩阵。
+- [Hub、Editor 与官方 2D/3D 模板](docs/projects.md)：独立纯 Wang GPU 库 `wang-gui`、Windows 原生 Editor 和工程 CLI。两个 Demo 是非递归一级子模块。
+- [Windows 原生联机双开](docs/test-sync.md)：按需启动回环 WebSocket 服务，支持 2D/3D 帧同步、项目自定义双人控制和 3D 姿态镜像，不写入独立玩家存档。
+- [可信工程的 Wang 代码热更](docs/native-gameplay-reload.md)：Windows 开发预览可监听保存并在当前局替换玩法；WebGPU 开发页手动选择本地模块。发行包不带此入口。
+- [粒子检查器与各端打包](docs/player-particles.md)：按逻辑帧发射，3D 使用场景深度，也可切换 Canvas；2D 固定 Canvas。
+- [2D/3D 帧预算](docs/frame-budget.md)：一条命令在 Windows、MuMu 与 Edge 顺序采样，查看尾延迟、内存和 GPU 证据。
+- [项目身份与独立安装](docs/project-identity.md)：两个游戏可在 Windows、MuMu 并存。升级一款保留另一款的安装和缓存；Web 支持同源缓存分离。
+- [按应用签名热更](docs/project-signed-updates.md)：五种更新签名绑定应用 ID，即使误用同一把密钥也会拒绝其他游戏的资源。
+- [运行中调整倍率与配色](docs/live-game-settings.md)：在 Game 检查器保存或用 Agent 做局部修改；同一游戏进程保留进度。只改倍率无需重新下载资源块。
+- [GPU 实战：从项目源码到安装包](docs/project-gameplay.md)：Hub 新建 [2D 生存竞技场](docs/sprite-gameplay.md) 或 3D 浮空遗迹，Wang 驱动移动、拾取与得分，能在游戏运行中替换关卡资源。Windows、MuMu、Edge 已验证；iOS 仅导出源码。
+- [项目手柄改键](docs/player-gamepads.md)：可选 `gamepad.settings.json` 为 18 个输入槽指定动作、组合或禁用。不改键盘和触控，重新构建后生效。
+- [静态 GLB 模型](docs/static-models.md)：从模板创建模型工程，预览并热换网格；玩家直接上传烘焙后的三角形，不在运行时解析 GLB。
+- [图标与分辨率](docs/creator.md) · [PSD 转预制体](docs/psd.md) · [Wang Inspector 扩展](docs/inspector-library.md)
+- 引擎逻辑与场景使用 Wang；平台宿主单独负责窗口、图形 API、输入、资源验证和签名。原生构建在临时目录生成 AOT 翻译单元。
+- 渲染：可安装 Player 使用桌面 OpenGL 3.3、Android GLES 3 或浏览器 WebGPU，iOS 导出 Metal 工程源包。另有软件光栅、Vulkan 实验路径与 [Windows D3D12 原生打包与静态场景回读](docs/windows-graphics.md)。
 - UI：官方默认 **UI framework（UI 框架）**——Canvas/锚点/布局组/图集/合批/射线检测/事件，脏标记驱动，几何层压到 **1 个 draw call**。
-- 平台：Windows x64 原生执行实测通过；wasm 产物**只服务 web（浏览器）目标**（实验性、只出单帧、不可实时）；其余平台按矩阵如实标注。
-- 热更：Wang 语言自带 `.wanglib` + `hot var` 字段级状态迁移（未在本轮引擎里接线，`[planned]`）。
+- 平台：Windows x64 MSI、MuMu Android 15 独立 APK / [AAB 分包](docs/android-app-bundle.md)与本机 Edge 实测；iOS 已导出源码，C 接口仅在 Windows 测过，不等于可安装 IPA。
+- 热更：[具名资源组](docs/asset-graph.md)支持共享依赖、增量烘焙、按组选块和整组预览。[BE4 签名发布](docs/bundles.md)支持断点恢复、灰度和高版本回滚。[行为表](docs/player-behavior.md)支持输入、定时切换和热更时保留活动状态。还可独立更新颜色、场景、贴图与音效库；不热替换任意代码。
 
-## 快速开始（全本地，无 CI）
+## Player 构建（pwsh 7.5+）
+
+默认场景 [assets/player.scene.json](assets/player.scene.json)。改一个节点只需编辑一行；顶点缓冲不入库。可选 `-Texture` 接受[文本调色板](assets/player.texture.json)、RGB/RGBA PNG 或[分层材质表](docs/material-layers.md)；`-Audio` 接受[音效清单](assets/player.audio.json)或 PCM16 WAV。仅素材导入需要 Node 22.15+。[构建、热更和验证](docs/players.md) 包含工具链、原生边界与复验命令。
+
+```powershell
+pwsh -NoProfile -File tools/read-graph.ps1 assets/behavior.graph.json -Inspect
+pwsh -NoProfile -File tools/read-scene.ps1 assets/behavior.scene.json -StateId 20
+pwsh -NoProfile -File tools/player.ps1 windows -Graph assets/behavior.graph.json -VerifyInstall
+pwsh -NoProfile -File tools/player.ps1 android -Graph assets/behavior.graph.json -VerifyInstall
+pwsh -NoProfile -File tools/player.ps1 web -Graph assets/behavior.graph.json
+pwsh -NoProfile -File tools/player.ps1 ios -Graph assets/behavior.graph.json
+pwsh -NoProfile -File tools/live-graph.ps1 -Graph assets/behavior.graph.json -Launch
+```
+
+在预览窗口按空格使方块停转并抬高。修改 `assets/behavior.scene.json` 中状态 20 的 `lift`，保存即可看到变化；按 `2` 让它反转两秒。只想换贴图时看[双层示例](docs/material-layers.md)。
+
+## 旧版离屏工具入口（全本地，无 CI）
 
 ```powershell
 .\tools\be.ps1 status        # 环境与能力自检
@@ -18,24 +46,25 @@
 .\tools\be.ps1 pack          # dist\blackengine-<ver>-windows-x64.zip + SHA256SUMS
 ```
 
-需要同机的 Wang 编译器：`C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe`（`cargo build` 产出）。
+通过 `WANG_EXE` 指定 Wang CLI，或从相邻 `../wang/target/debug`、`release` 和 PATH 发现。
 
-## 平台 × 能力矩阵
+## 引擎内部后端矩阵（不等于上方独立 Player 宿主）
 
 每格只有三种取值：`实测通过` / `未验证` / `[blocked] 原因`。
 
 | 平台 | 图形后端 | 状态 | 编译需要 | 运行需要 |
 |---|---|---|---|---|
 | Windows x64 | 软件光栅（`soft`） | **实测通过** | Wang CLI（Cranelift，无 MSVC） | 无外部运行时 |
-| Windows x64 | **Vulkan（唯一 GPU 后端）** | `[partial]` 离屏管线、三角形、UBO + 描述符集 + 顶点缓冲、BC1 纹理采样回读实测通过；深度/交换链未接 | Wang CLI | 系统 `vulkan-1.dll` + 驱动 |
-| Android | Vulkan | `[blocked]` 无 NDK 交叉工具链 + 无 FFI（`wang targets` 报 missing compiler） | Wang CLI + NDK | 系统 Vulkan 驱动 |
+| Windows x64 | [D3D12 可选](docs/windows-graphics.md) | `[partial]` 原生 EXE/MSI、DXGI 窗口、2D/3D、资源热更及离屏回读；运行中设备移除可限次重建，未测系统级驱动重置 | Wang CLI、MSVC、Windows SDK FXC、WiX 5 | D3D12 硬件 FL 12_0 |
+| Windows x64 | Vulkan 离屏验证 | `[partial]` 透视场景、UBO、纹理、独立深度与 UI 探针回读通过；场景深度遮挡和 Vulkan 窗口呈现未接。安装版 Player 默认使用 WGL | Wang CLI | 系统 `vulkan-1.dll` + 驱动 |
+| Android | Vulkan | `[blocked]` 该后端未集成 NDK Vulkan 呈现；原生 APK 使用 GLES 3 | Wang CLI + NDK | 系统 Vulkan 驱动 |
 | iOS | Metal | `[blocked]` 无 Xcode 交叉工具链 + 无 FFI；MSL 源可跨平台生成，`metallib` 必须 macOS + Xcode | `wsc` + Xcode `metal`（仅 macOS） | Metal 系统框架 |
 | Web (wasm32) | 软件帧缓冲 | 实测通过（**仅 web 目标单帧校验**；实验性、不可实时）：320×180 端到端 17.42 s，帧 hash 与 native 逐位一致 | wasm 目标（仅 web） | 浏览器 / Node |
 | Web (wasm32) | WebGPU | `[blocked]` wasm 宿主无 GPU 桥（`platform_open` 显式返回 `has_gpu=false`） | `wsc`（产 WGSL，可离线） | 浏览器 WebGPU |
-| 微信小游戏 | 小游戏 adapter | `[planned]` 依赖 wasm + adapter，当前 wasm 实验性 | — | — |
+| 微信 / 抖音小游戏 | Canvas WebGPU（必需） | [导出 demo2d 工程](docs/mini-games.md)；本地宿主探针通过，IDE 和真机另验 | Wang、Emscripten、Node 22+ | 对应平台小游戏 VM |
 | Switch (NX) | NVN | `[blocked]` 需 Nintendo NDA SDK，公开仓库拿不到头文件与工具链 | — | — |
 
-> wasm 产物只服务 web（浏览器）目标；Windows / Android / iOS / Switch / 微信等其他平台均为原生执行路径，不经 wasm。
+> Windows / Android / iOS 玩家不走 Wasm。浏览器 WebGPU 玩家与小游戏使用不同宿主；小游戏在构建机生成 JavaScript，发布目录不带 Wasm 模块。
 
 "零依赖"口径：**运行时不依赖厂商运行时/SDK**（不是"不需要工具链"）。`soft` 后端产物是单个 exe，不依赖 MSVC 运行库、不依赖引擎源码目录。
 
