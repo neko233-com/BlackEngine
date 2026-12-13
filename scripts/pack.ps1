@@ -16,8 +16,8 @@ if (-not $Version) {
     $Version = $m.Groups[1].Value
 }
 
-$wang = Join-Path $env:USERPROFILE "Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-if (-not (Test-Path -LiteralPath $wang)) { throw "wang.exe not found at $wang" }
+. (Join-Path $root 'tools/wang.ps1')
+$wang = Get-Wang
 
 $dist = Join-Path $root "dist"
 $pkgName = "blackengine-$Version-windows-x64"
@@ -33,8 +33,12 @@ if (Test-Path -LiteralPath $mario) {
 Push-Location $root
 try {
     "pack: $pkgName"
-    if (Test-Path -LiteralPath $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
-    $stage = Join-Path $dist $pkgName
+    if ($Version -notmatch '\A[0-9]+(\.[0-9]+){2}(-[a-zA-Z0-9.-]+)?\z') { throw "Invalid version" }
+    # Each invocation packages only freshly produced files, never an older stage.
+    if ((Get-Item -LiteralPath $dist -ErrorAction SilentlyContinue).LinkType) { throw "Unsafe dist directory" }
+    $stage = Join-Path $root ("build/zip-" + [guid]::NewGuid().ToString("N") + "/" + $pkgName)
+    New-Item -ItemType Directory -Force -Path $dist | Out-Null
+    if ((Get-Item -LiteralPath (Join-Path $root "build") -ErrorAction SilentlyContinue).LinkType) { throw "Unsafe build directory" }
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
     foreach ($e in $entries) {
@@ -45,11 +49,8 @@ try {
         $log = & $wang build-bin $src --backend native --no-plugins -o $out 2>&1
         $ErrorActionPreference = $oldEap
         if ($LASTEXITCODE -ne 0) {
-            $reason = ($log | Where-Object { $_ -match 'does not support builtin|not available' } | Select-Object -First 1)
-            "[blocked] native AOT for $($e.Src): $reason"
-            "[fallback] rebuilding with --backend vm (explicit, not silent)"
-            $log = & $wang build-bin $src --backend vm --no-plugins -o $out 2>&1
-            if ($LASTEXITCODE -ne 0) { $log | ForEach-Object { "  $_" }; throw "build-bin vm fallback failed for $($e.Src)" }
+            $log | ForEach-Object { "  $_" }
+            throw "Native AOT failed for $($e.Src); refusing to package a VM fallback"
         }
         $exe = Get-ChildItem -LiteralPath $out -Filter *.exe | Select-Object -First 1
         if (-not $exe) { throw "no exe produced for $($e.Src)" }
@@ -75,8 +76,8 @@ try {
     $code = $LASTEXITCODE
     Pop-Location
     if ($code -ne 0) { throw "hub smoke failed: $hub" }
-    $frame = $hub | Where-Object { $_ -like "frame:*" } | Select-Object -First 1
-    "  smoke  $frame"
+    if ("$hub".Trim() -cne "blackengine $Version") { throw "Version mismatch: expected $Version, got $hub" }
+    "  smoke  $hub"
 
     $zip = Join-Path $dist "$pkgName.zip"
     Compress-Archive -Path $stage -DestinationPath $zip -Force

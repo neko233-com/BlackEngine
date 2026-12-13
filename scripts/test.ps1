@@ -6,25 +6,29 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$wang = Join-Path $env:USERPROFILE "Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-if (-not (Test-Path -LiteralPath $wang)) { throw "wang.exe not found at $wang" }
+. (Join-Path $root 'tools/wang.ps1')
+$wang = Get-Wang
 
 Push-Location $root
 try {
     $failed = 0
+    if ($IsWindows -and !$SkipNative) { & "$PSScriptRoot/prepare-shots.ps1" }
 
+    # demos/ contains independent repositories. Run their gates on template
+    # copies, never from the engine's working directory or inside a gitlink.
     "== interpreter suite =="
-    $out = & $wang test . -j $Jobs 2>&1
-    $code = $LASTEXITCODE
-    $out | ForEach-Object { "  $_" }
-    if ($code -ne 0) { $failed += 1 }
+    & $wang test tests -j $Jobs 2>&1 | ForEach-Object { "  $_" }
+    if ($LASTEXITCODE -ne 0) { $failed += 1 }
 
     if (-not $SkipNative) {
         "== native aot suite =="
-        $out = & $wang test . -j $Jobs --native 2>&1
-        $code = $LASTEXITCODE
-        $out | ForEach-Object { "  $_" }
-        if ($code -ne 0) { $failed += 1 }
+        $unsupported = 0
+        & $wang test tests -j $Jobs --native 2>&1 | ForEach-Object {
+            if ($_ -match "native: .* unsupported:") { $unsupported++ }
+            "  $_"
+        }
+        if ($unsupported) { Write-Warning "$unsupported file(s) unsupported; native coverage incomplete" }
+        if ($LASTEXITCODE -ne 0 -or $unsupported) { $failed += 1 }
     }
 
     if ($failed -ne 0) { throw "$failed gate(s) failed" }

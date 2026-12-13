@@ -1,8 +1,7 @@
 # BlackEngine MSI / distribution wrapper (non-engine code, PowerShell only).
 #
-#   powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\msi.ps1 -Formats exe,zip,msi
-#   powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\msi.ps1 -Formats exe,zip
-#   powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\msi.ps1 -Formats msi -OutDir .\dist\manual
+#   pwsh -NoProfile -File .\tools\msi.ps1 -Player -VerifyInstall
+#   pwsh -NoProfile -File .\tools\msi.ps1 -Formats exe,zip
 #
 # Reads the deterministic manifest + WiX v3 .wxs emitted by src/tools/distribution.wang.
 # exe/zip reuse scripts\pack.ps1 unchanged (read-only call). MSI authoring tools are
@@ -17,12 +16,23 @@ param(
     [string]$Platforms = "windows",
     [string]$Features = "",
     [string]$OutDir = "",
-    [switch]$SkipPack
+    [switch]$SkipPack,
+    [switch]$Player,
+    [switch]$VerifyInstall
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$wang = Join-Path $env:USERPROFILE "Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+if ($Player) {
+    foreach ($key in $PSBoundParameters.Keys) {
+        if ($key -notin 'Player','Version','OutDir','VerifyInstall') { throw "Unsupported player option: $key" }
+    }
+    & "$PSScriptRoot/windows/build.ps1" -Version $Version -OutDir $OutDir -VerifyInstall:$VerifyInstall
+    return
+}
+if ($VerifyInstall) { throw "-VerifyInstall requires -Player" }
+. "$PSScriptRoot/wang.ps1"
+$wang = Get-Wang
 $distWang = Join-Path $root "src\tools\distribution.wang"
 $pack = Join-Path $root "scripts\pack.ps1"
 

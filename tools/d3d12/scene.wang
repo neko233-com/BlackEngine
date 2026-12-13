@@ -1,0 +1,67 @@
+// Isolated AOT desktop readback. Input is only the local cooker's BE2 output.
+import "probe.wang" as dx;
+import "../../src/graphics/clip_stream.wang" as clip;
+import "../../src/core/image_io.wang" as output;
+@version("1")
+
+fn kernel(name: string) -> ptr { return Ptr.Resolve("kernel32.dll", name); }
+
+fn mesh() -> List<float64> {
+    let file = Ptr.ToCstr("scene.bemesh");
+    let h = Ptr.CallPtr(kernel("CreateFileA"), file, -2147483648, 1, 0, 3, 2097280, 0);
+    Ptr.Free(file);
+    let count = Ptr.Alloc(8);
+    Assert(Ptr.CallI32(kernel("GetFileSizeEx"), h, count) != 0);
+    let size = Ptr.LoadI64(count);
+    Assert(size >= 54*4 && size <= (21+65536*33)*4 && size%4 == 0);
+    let buf = Ptr.Alloc(size);
+    Assert(!Ptr.IsNull(buf));
+    let ok = Ptr.CallI32(kernel("ReadFile"), h, buf, size, count, 0);
+    Ptr.CallI32(kernel("CloseHandle"), h);
+    Assert(ok != 0 && Ptr.LoadI32(count) == size);
+    Ptr.Free(count);
+
+    // Ptr has no binary32 load. Rebuild mantissa * 2^(exponent-150)
+    // exactly, including denormals. Reject nonfinite cooker output.
+    var scale = 1.0;
+    var i: int64 = 0;
+    while (i < 149) { scale *= 0.5; i += 1; }
+    let powers: List<float64> = List.New();
+    powers.Push(scale);
+    i = 1;
+    while (i < 255) { powers.Push(scale); scale *= 2.0; i += 1; }
+    let words: List<float64> = List.New();
+    i = 0;
+    while (i < size) {
+        var raw: int64 = Ptr.LoadI32(Ptr.Add(buf, i)) as int64;
+        var sign = 1.0;
+        if (raw < 0) { sign = -1.0; raw += 2147483648; }
+        let exp = raw / 8388608;
+        Assert(exp < 255);
+        var mantissa = raw % 8388608;
+        if (exp != 0) { mantissa += 8388608; }
+        words.Push(sign * (mantissa as float64) * powers.Get(exp as int32));
+        i += 4;
+    }
+    Ptr.Free(buf);
+    return words;
+}
+
+fn main() {
+    Assert(Ptr.CallI32(kernel("SetDefaultDllDirectories"), 2048) != 0);
+    let stream = mesh();
+    let vertices = clip.project(stream, 240, 180);
+    Io.Println("words=" + ToString(stream.Len()));
+    Io.Println("triangles=" + ToString(vertices.Len() / 18));
+    let img = dx.render(vertices);
+    var i: int32 = 0;
+    var covered: int64 = 0;
+    while (i < img.rgb.Len()) {
+        if (img.rgb.Get(i) + img.rgb.Get(i+1) + img.rgb.Get(i+2) > 0) { covered += 1; }
+        i += 3;
+    }
+    Assert(covered > 0);
+    output.save_png(img, "scene.png");
+    Io.Println("nonblack={covered}");
+    Io.Println("status=pass");
+}

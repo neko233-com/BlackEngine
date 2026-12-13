@@ -14,11 +14,7 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $scripts = Join-Path $root "scripts"
 
-function Get-Wang {
-    $p = Join-Path $env:USERPROFILE "Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-    if (Test-Path -LiteralPath $p) { return $p }
-    throw "wang.exe not found at $p"
-}
+. (Join-Path $PSScriptRoot "wang.ps1")
 
 switch ($Command.ToLower()) {
     "build" { & (Join-Path $scripts "build.ps1") }

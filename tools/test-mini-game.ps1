@@ -1,0 +1,122 @@
+#requires -Version 7.5
+# Disposable project. No IDE login, uploads, existing exports or user projects.
+param()
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+$root=[IO.Directory]::CreateDirectory("$PSScriptRoot/../build/mini-games/$([guid]::NewGuid().ToString('N'))").FullName
+$project=Join-Path $root '小岛 Game'
+$builder="$PSScriptRoot/mini-game.ps1"
+$report="$root/rejected"
+$rejections=0
+function Refuse([scriptblock]$Action,[string]$Pattern) {
+    try { $null=& $Action } catch {
+        if ($_.Exception.Message -notmatch $Pattern) { throw }
+        if ([IO.Path]::Exists($report)) { throw 'Partial project published on error' }
+        $script:rejections++
+        return
+    }
+    throw "Accepted unexpected mini-game configuration: $Pattern"
+}
+function Reject([string]$Pattern) {
+    Refuse { & $builder -Platform wechat -Project $project -OutDir $report } $Pattern
+}
+function Check-Export([string]$Platform,[string]$Orientation) {
+    $volume=& "$PSScriptRoot/read-post-settings.ps1" -Project $project
+    $info=(& $builder -Platform $Platform -Project $project) | ConvertFrom-Json
+    if ($info.backend -cne 'webgpu' -or !$info.localOnly -or $info.platform -cne $Platform -or $info.bytes -gt 4MB -or
+        [IO.Path]::GetDirectoryName($info.output) -ne [IO.Path]::Combine($project,'build')) { throw 'Invalid export report' }
+    $dir=$info.output
+    if ((ConvertTo-Json -InputObject $volume -Compress) -cne (ConvertTo-Json -InputObject $info.post -Compress)) {
+        throw 'Exported post settings do not match the project'
+    }
+    if (!(Test-Path -LiteralPath "$dir/webgpu.js" -PathType Leaf) -or
+        (Get-Item -LiteralPath "$dir/assets/sprites.bin").Length -ne 1MB) { throw 'Missing WebGPU assets' }
+    $config=Get-Content -LiteralPath "$dir/project.config.json" -Raw | ConvertFrom-Json -AsHashtable
+    $game=Get-Content -LiteralPath "$dir/game.json" -Raw | ConvertFrom-Json
+    if ($config.Contains('appid') -or $config.projectname -cne '小岛 Game' -or $game.deviceOrientation -cne $Orientation -or
+        ($Platform -eq 'wechat' -and $config.compileType -cne 'game')) { throw 'Wrong platform configuration' }
+    $checked=& node "$PSScriptRoot/../minigame/package.mjs" --inspect $dir $Platform
+    if ($LASTEXITCODE -or ($checked | ConvertFrom-Json).sha256 -cne $info.sha256) { throw 'Changed export digest' }
+    if ((Get-FileHash -LiteralPath "$project/assets/main.scene").Hash -cne (Get-FileHash -LiteralPath "$dir/assets/main.scene.json").Hash) {
+        throw 'Missing project scene'
+    }
+    $null=& "$PSScriptRoot/cook-texture.ps1" -Texture "$dir/assets/sprites.png" -OutFile "$root/$Platform.betex"
+    $source=if ($Orientation -eq 'portrait') {'sprites-night.png'} else {'sprites.png'}
+    $null=& "$PSScriptRoot/cook-texture.ps1" -Texture "$project/assets/$source" -OutFile "$root/base.betex"
+    if ((Get-FileHash -LiteralPath "$root/$Platform.betex").Hash -cne (Get-FileHash -LiteralPath "$root/base.betex").Hash) {
+        throw 'Wrong sprite palette'
+    }
+    & node "$PSScriptRoot/../minigame/tests/inspect-export.mjs" $dir $Platform "$project/assets/player.audio.json"
+    if ($LASTEXITCODE) { throw 'Mini-game package verification failed' }
+    $simulation=& node "$PSScriptRoot/../minigame/tests/verify-package.mjs" $dir $Platform
+    if ($LASTEXITCODE) { throw 'Mini-game simulated host failed' }
+    $expected=$simulation | ConvertFrom-Json
+    if ($expected.postDraws -ne (($volume -and $volume.enabled) ? $expected.draws : 0)) { throw 'Unexpected post draw count' }
+    $info | Add-Member -NotePropertyName expected -NotePropertyValue $expected
+    $info
+}
+$null=& "$PSScriptRoot/templates.ps1" -Action Create -Id demo2d -ScenePreset gameplay -Project $project
+$sourceHash=(Get-FileHash -LiteralPath "$project/src/gameplay.wang").Hash
+$ids="$project/minigame.settings.json"
+foreach ($inputText in '{"wechat":"wrong"}','{"douyin":"wrong"}','{"unknown":"other"}','{"wechat":false}') {
+    [IO.File]::WriteAllText($ids,$inputText)
+    Reject 'AppId|unexpected|GetString'
+}
+[IO.File]::WriteAllText($ids,('{}').PadRight(1025))
+Reject 'Oversize'
+[IO.File]::Delete($ids)
+Refuse { & $builder -Platform douyin -Project $project -AppId 'other' } 'AppId'
+Refuse { & $builder -Platform wechat -Project $project -OutDir "$project/assets/new" } 'under build'
+Refuse { & $builder -Platform wechat -Project $project -OutDir $project } 'new mini-game output'
+[IO.File]::WriteAllText("$project/assets/particles.json",'{"format":"blackengine.particles/1","enabled":true,"canvas":true,"seed":233,"count":48,"life":48,"interval":24,"x":0,"y":1000,"z":0,"rgb":"FFB84D"}')
+Reject 'enabled particle'
+[IO.File]::Delete("$project/assets/particles.json")
+$other="$root/3D"
+$null=& "$PSScriptRoot/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $other
+Refuse { & $builder -Platform wechat -Project $other -OutDir $report } 'demo2d'
+if ($IsWindows) {
+    foreach ($file in 'src/gameplay.wang','assets/main.scene','assets/sprites.png','assets/player.audio.json') {
+        $null=New-Item -ItemType HardLink -Path "$root/alias" -Target "$project/$file"
+        try { Reject 'Linked' } finally { [IO.File]::Delete("$root/alias") }
+    }
+}
+$wx=Check-Export wechat landscape
+Refuse { & $builder -Platform wechat -Project $project -OutDir $wx.output } 'new mini-game output'
+$asset="$project/assets/post.json"
+$volume=[ordered]@{
+    format='be.post/1'; enabled=$true; brightness=13; contrast=272; saturation=181
+    vignette_strength=144; vignette_radius=83; bloom_threshold=122; bloom_strength=117; tonemap=$true
+}
+$json=$volume | ConvertTo-Json -Compress
+[IO.File]::WriteAllText($asset,$json.Replace('"brightness":13','"brightness":13,"brightness":13'))
+Reject 'Invalid assets/post.json'
+[IO.File]::WriteAllText($asset,$json.Replace('true','false').Replace('"contrast":272','"contrast":513'))
+Refuse { & $builder -Platform douyin -Project $project -OutDir $report } 'contrast out of range'
+[IO.File]::WriteAllText($asset,$json)
+$wxPost=Check-Export wechat landscape
+$settings=Get-Content -LiteralPath "$project/game.settings.json" -Raw | ConvertFrom-Json
+$settings.palette=1
+$settings.width=1080
+$settings.height=1920
+$settings.speed=2
+[IO.File]::WriteAllText("$project/game.settings.json",($settings | ConvertTo-Json))
+$ttPost=Check-Export douyin portrait
+$volume.enabled=$false
+[IO.File]::WriteAllText($asset,($volume | ConvertTo-Json -Compress))
+$tt=Check-Export douyin portrait
+# Intercept only this disposable build's assembly step to simulate a save
+# between assembly and publish. A whitespace-only edit changes the digest.
+Refuse {
+    $nodeExe=(Get-Command node -CommandType Application | Select-Object -First 1).Source
+    function node {
+        & $nodeExe @args
+        if ($args[0] -like '*/minigame/package.mjs') { [IO.File]::AppendAllText($asset,' ') }
+    }
+    & $builder -Platform douyin -Project $project -OutDir $report
+} 'assets/post.json changed during mini-game export'
+if (Get-ChildItem -LiteralPath $root -Filter 'be-mini-*') { throw 'Leaked mini-game staging directory' }
+if ($wx.output -ceq $tt.output -or $wx.sha256 -ceq $tt.sha256 -or
+    $sourceHash -cne (Get-FileHash -LiteralPath "$project/src/gameplay.wang").Hash) { throw 'Unexpected output alias or source edit' }
+$result=[ordered]@{wechat=$wx;douyin=$tt;wechatPost=$wxPost;douyinPost=$ttPost;rejected=$rejections} | ConvertTo-Json -Depth 4
+[IO.File]::WriteAllText("$root/results.json",$result)
+$result

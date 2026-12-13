@@ -1,0 +1,246 @@
+#requires -Version 7.5
+param([Parameter(Mandatory,Position=0)][string]$Scene,[ValidateRange(1,65535)][int]$StateId,
+      [ref]$Dependencies, [switch]$InspectModels, [switch]$InspectActors, [switch]$WorldSpace)
+$ErrorActionPreference = 'Stop'
+function Check-Number($n, $min, $max) {
+    if ($n -isnot [long] -and $n -isnot [double] -or ![double]::IsFinite($n) -or $n -lt $min -or $n -gt $max) {
+        throw "Expected number in [$min,$max]"
+    }
+}
+function Check-Vector($v, $min = -10000) {
+    if ($v -isnot [array] -or $v.Length -ne 3) { throw 'Expected a 3D vector' }
+    foreach ($n in $v) { Check-Number $n $min 10000 }
+}
+function Check-Fields($obj, $allowed) {
+    if ($obj -isnot [Collections.IDictionary]) { throw 'Expected object' }
+    foreach ($k in $obj.psbase.Keys) { if ($k -cnotin $allowed) { throw "Unknown field: $k" } }
+}
+function Resolve-SceneParents($nodes) {
+    # Only the current branch can own the next row. Popping once per edge
+    # also rejects forward references, cycles and noncontiguous subtrees.
+    $path = [object[]]::new(33)
+    $depth = -1
+    foreach ($node in $nodes) {
+        $parent = $node['parent']
+        $world = $node
+        $canParent = [double]$node.scale[0] -eq [double]$node.scale[2]
+        if ($null -eq $parent) {
+            $depth = 0
+        } else {
+            if ($parent -isnot [long] -or $parent -lt 0) { throw "Invalid parent for node $($node.id)" }
+            while ($depth -ge 0 -and $path[$depth].world.id -ne $parent) { $depth-- }
+            if ($depth -lt 0) { throw "Parent $parent is not an open ancestor of node $($node.id)" }
+            if ($depth -ge 32) { throw "Scene depth exceeds 32 at node $($node.id)" }
+            if (!$path[$depth].canParent) { throw "Parent $parent requires equal X and Z scale" }
+            $p = $path[$depth].world
+            $node.activeInHierarchy = $p.activeInHierarchy -and $node.active
+            if ($p['spin'] -or $node['spin']) { throw "Cannot parent spinning node: $parent -> $($node.id)" }
+            if (($node['actor'] ?? 0L) -ne ($p['actor'] ?? 0L)) { throw "Parent actor mismatch for node $($node.id)" }
+
+            # Ry * S: positive yaw turns +X toward -Z. Keep source rows local
+            # for inspection; only the cooker's private parsed copy is flattened.
+            if (!$WorldSpace) { $world = $node.Clone() }
+            $a = [double]$p['yaw']
+            $c = [Math]::Cos($a)
+            $s = [Math]::Sin($a)
+            $pos = [double[]]::new(3)
+            $size = [double[]]::new(3)
+            for ($i=0; $i -lt 3; $i++) {
+                $pos[$i] = [double]$p.scale[$i] * $node.position[$i]
+                $size[$i] = [double]$p.scale[$i] * $node.scale[$i]
+            }
+            $world.position = @(
+                ($p.position[0] + $c*$pos[0] + $s*$pos[2])
+                ($p.position[1] + $pos[1])
+                ($p.position[2] - $s*$pos[0] + $c*$pos[2])
+            )
+            $world.scale = $size
+            $world.yaw = $a + [double]$node['yaw']
+            try {
+                Check-Vector $world.position
+                Check-Vector $world.scale 0.0001
+                Check-Number $world.yaw -10000 10000
+            } catch { throw "Invalid world transform for node $($node.id): $_" }
+            $depth++
+        }
+        if ($WorldSpace) { $node.Remove('parent') }
+        $path[$depth] = @{world=$world;canParent=$canParent}
+    }
+}
+function State-Number($row,[string]$name,[long]$min,[long]$max) {
+    if ($min -le 0 -and !$row.Contains($name)) { return 0 }
+    $v = $row[$name]
+    if ($v -isnot [long] -or $v -lt $min -or $v -gt $max) { throw "Invalid behavior $name" }
+    return [int]$v
+}
+function Behavior-Words($table) {
+    Check-Fields $table @('key','initial','states')
+    if ($table.states -isnot [array] -or $table.states.Count -notin 1..12) { throw 'Invalid behavior states' }
+    $words = [int[]]::new(99)
+    $words[0] = -16777216
+    $words[1] = State-Number $table key 1 65535
+    $words[2] = State-Number $table initial 1 65535
+    $states = [Collections.Generic.SortedDictionary[int,object]]::new()
+    foreach ($row in $table.states) {
+        Check-Fields $row @('id','primary','secondary','after','next','speed','rgb','lift')
+        $id = State-Number $row id 1 65535
+        if ($states.ContainsKey($id)) { throw 'Duplicate behavior id' }
+        $states.Add($id,$row)
+    }
+    if (!$states.ContainsKey($words[2])) { throw 'Missing behavior initial' }
+    $i = 3
+    foreach ($id in $states.Keys) {
+        $row = $states[$id]
+        $words[$i] = $id
+        $k = $i + 1
+        foreach ($name in 'primary','secondary','after','next') {
+            $target = State-Number $row $name 0 65535
+            if ($name -ne 'after' -and $target -and !$states.ContainsKey($target)) { throw "Missing behavior target $target" }
+            $words[$k++] = $target
+        }
+        if (($words[$i+3] -eq 0) -ne ($words[$i+4] -eq 0)) { throw 'Invalid behavior deadline' }
+        $words[$i+5] = State-Number $row speed -30 30
+        $words[$i+6] = -1
+        if ($row.Contains('rgb')) {
+            if ($row.rgb -isnot [string] -or $row.rgb -cnotmatch '\A[A-Fa-f0-9]{6}\z') { throw 'Invalid behavior rgb' }
+            $words[$i+6] = [Convert]::ToInt32($row.rgb,16)
+        }
+        $words[$i+7] = State-Number $row lift -10000 10000
+        $i += 8
+    }
+    return ,$words
+}
+function Check-SceneKeys([Text.Json.JsonElement]$value) {
+    # PowerShell 7.5 / .NET 9 has no AllowDuplicateProperties switch.
+    if ($value.ValueKind -eq 'Object') {
+        $keys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($prop in $value.EnumerateObject()) {
+            if (!$keys.Add($prop.Name)) { throw "Duplicate scene property $($prop.Name)" }
+            Check-SceneKeys $prop.Value
+        }
+    } elseif ($value.ValueKind -eq 'Array') {
+        foreach ($element in $value.EnumerateArray()) { Check-SceneKeys $element }
+    }
+}
+$file = Get-Item -LiteralPath $Scene
+if ($file.PSIsContainer -or $file.Length -gt 8388608) { throw 'Expected a scene up to 8 MiB' }
+$text = [IO.File]::ReadAllText($file.FullName,[Text.UTF8Encoding]::new($false,$true))
+$options = [Text.Json.JsonDocumentOptions]::new()
+$options.MaxDepth = 8
+$nativeCheck = $null -ne $options.PSObject.Properties['AllowDuplicateProperties']
+if ($nativeCheck) { $options.AllowDuplicateProperties = $false }
+$parsed = [Text.Json.JsonDocument]::Parse($text,$options)
+try { if (!$nativeCheck) { Check-SceneKeys $parsed.RootElement } } finally { $parsed.Dispose() }
+$doc = ConvertFrom-Json -InputObject $text -AsHashtable -DateKind String -Depth 8 -NoEnumerate
+Check-Fields $doc @('format','camera','sun','nodes','behavior')
+if ($doc.Contains('behavior')) {
+    $authored = $doc.behavior
+    $doc.behavior = Behavior-Words $authored
+}
+if ($doc.format -isnot [string] -or $doc.format -cne 'be.scene/1' -or $doc.nodes -isnot [array] -or $doc.nodes.Count -lt 1 -or $doc.nodes.Count -gt 4096) { throw 'Expected be.scene/1 with 1..4096 nodes' }
+Check-Fields $doc.camera @('eye','target','fov')
+Check-Fields $doc.sun @('direction','intensity','ambient')
+Check-Vector $doc.camera.eye
+Check-Vector $doc.camera.target
+Check-Vector $doc.sun.direction
+if ($doc.camera.eye[0] -eq $doc.camera.target[0] -and $doc.camera.eye[2] -eq $doc.camera.target[2]) { throw 'Degenerate camera' }
+if (!($doc.sun.direction | Where-Object { $_ -ne 0 })) { throw 'Zero light direction' }
+Check-Number $doc.camera.fov 1 175
+Check-Number $doc.sun.intensity 0 8
+Check-Number $doc.sun.ambient 0 1
+$ids = [Collections.Generic.HashSet[long]]::new()
+$models = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+$modelBytes = 0L
+$hasParentField = $false
+foreach ($node in $doc.nodes) {
+    Check-Fields $node @('id','name','mesh','meshIndex','material','rgb','position','scale','yaw','layer','spin','tint','actor','parent','active')
+    if ($node.Contains('parent')) { $hasParentField = $true }
+    if ($node['id'] -isnot [long] -or $node.id -lt 0 -or !$ids.Add($node.id)) { throw "Invalid or duplicate node id: $($node['id'])" }
+    if (!$node.Contains('active')) { $node.active = $true }
+    if ($node.active -isnot [bool]) { throw "Invalid active for node $($node.id)" }
+    $node.activeInHierarchy = $node.active
+    if ($node.Contains('actor') -and ($node.actor -isnot [long] -or $node.actor -lt 0 -or $node.actor -gt 16)) {
+        throw "Invalid actor for node $($node.id)"
+    }
+    if ($node['name'] -isnot [string] -or !$node.name -or $node['mesh'] -isnot [string]) { throw "Invalid node $($node.id)" }
+    Check-Vector $node['position']
+    Check-Vector $node['scale'] 0.0001
+    if ($node.Contains('yaw')) { Check-Number $node.yaw -10000 10000 }
+    if ($node.mesh -ceq 'empty') {
+        # ID 1 has special renderer defaults, but an empty object never has
+        # a renderer. Its actor only constrains parent/child compatibility.
+        foreach ($key in 'material','rgb','layer','spin','tint','meshIndex') {
+            if ($node.Contains($key)) { throw "Empty node $($node.id) cannot specify $key" }
+        }
+        continue
+    }
+    if ($node.Contains('material')) {
+        if ($node.material -isnot [bool] -or $node.material) { throw "Expected material:false for node $($node.id)" }
+        foreach ($key in 'rgb','layer','spin','tint') {
+            if ($node.Contains($key)) { throw "Node $($node.id) with material:false cannot specify $key" }
+        }
+        # Normalize before legacy ID 1 defaults and hierarchy validation.
+        # Both primitive and GLB emitters consume the same transient fields.
+        $node.rgb = 'FFFFFF'
+        $node.layer = 0L
+        $node.spin = $false
+        $node.tint = $false
+    }
+    if ($node['rgb'] -isnot [string] -or $node.rgb -cnotmatch '\A[0-9a-fA-F]{6}\z') { throw "Invalid node $($node.id)" }
+    if ($node.mesh -cmatch '\.glb\z') {
+        if (!$node.Contains('meshIndex')) { $node.meshIndex = 0L }
+        if ($node.meshIndex -isnot [long] -or $node.meshIndex -lt 0 -or $node.meshIndex -gt 4095) { throw 'Invalid meshIndex' }
+        if (!$models.ContainsKey($node.mesh)) {
+            $path = $file.DirectoryName
+            foreach ($part in $node.mesh.Split('/')) {
+                if ($part -cnotmatch '\A[\p{L}\p{N}_-][\p{L}\p{N}_. -]*\z' -or $part -match '[. ]\z' -or
+                    $part -match '\A(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|\z)') { throw 'Invalid model path' }
+                $path = [IO.Path]::Combine($path,$part)
+                if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw 'No model links' }
+            }
+            $source = [IO.FileInfo]::new($path)
+            $modelBytes += $source.Length
+            if ($source.Length -gt 33554432 -or $modelBytes -gt 67108864 -or $models.Count -ge 64) { throw 'GLB source budget exceeded' }
+            $models.Add($node.mesh,$path)
+        }
+    } elseif ($node.mesh -cnotin @('cube','plane','pyramid') -or $node.Contains('meshIndex')) { throw "Invalid node $($node.id)" }
+    if (!$node.Contains('layer')) { $node.layer = [long]($node.id -eq 1) }
+    if ($node.layer -isnot [long] -or $node.layer -lt 0 -or $node.layer -gt 64) { throw "Invalid layer for node $($node.id)" }
+    foreach ($flag in 'spin','tint') {
+        if (!$node.Contains($flag)) { $node[$flag] = $node.id -eq 1 }
+        if ($node[$flag] -isnot [bool]) { throw "Invalid $flag for node $($node.id)" }
+    }
+    $node.color = [Convert]::ToInt32($node.rgb,16)
+}
+if ($hasParentField) { Resolve-SceneParents $doc.nodes }
+if ($null -ne $Dependencies) { $Dependencies.Value = [string[]]$models.Values }
+if ($InspectActors) {
+    $rows = @(foreach ($node in $doc.nodes) {
+        if ($node.activeInHierarchy -and $node.mesh -cne 'empty' -and $node.Contains('actor') -and $node.actor) { [ordered]@{id=$node.id;name=$node.name;actor=$node.actor} }
+    })
+    ConvertTo-Json -InputObject $rows -Compress
+    return
+}
+if ($InspectModels) {
+    $rows = @(foreach ($node in $doc.nodes) {
+        if ($node.activeInHierarchy -and $node.Contains('meshIndex')) {
+            [ordered]@{id=$node.id;name=$node.name;mesh=$node.mesh;meshIndex=$node.meshIndex}
+        }
+    })
+    ConvertTo-Json -InputObject $rows -Compress
+    return
+}
+if ($StateId) {
+    if (!$doc.Contains('behavior')) { throw 'Scene has no behavior table' }
+    $target = $null
+    $incoming = @(foreach ($row in $authored.states) {
+        if ($row.id -eq $StateId) { $target = $row }
+        foreach ($field in 'primary','secondary','next') {
+            if ($row[$field] -eq $StateId) { "$($row.id).$field" }
+        }
+    })
+    if (!$target) { throw "Unknown behavior state $StateId" }
+    [ordered]@{key=$authored.key;initial=$authored.initial;state=$target;incoming=$incoming} | ConvertTo-Json -Depth 4 -Compress
+    return
+}
+$doc

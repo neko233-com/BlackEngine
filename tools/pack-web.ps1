@@ -1,0 +1,245 @@
+#Requires -Version 7.0
+param(
+    [string]$Entry = "$PSScriptRoot/../web/player.wang",
+    [string]$BaseTexture = "",
+    [string]$BaseAudio = "",
+    [string]$OutDir = "",
+    [string]$UpdateUrl = "",
+    [string]$PublicKey = "",
+    [switch]$Bundle,
+    [string]$AssetGroup = "",
+    [ValidateRange(240,8192)][int]$Width=1920,
+    [ValidateRange(240,8192)][int]$Height=1080,
+    [string]$IconDir="$PSScriptRoot/../assets/branding/default",
+    [string]$BaseScene = "",
+    [string]$MainScene,
+    [switch]$Game,
+    [switch]$Sprites,
+    [ValidatePattern('\A[0-9a-f]{64}\z')][string]$HotSchema,
+    [System.Collections.IDictionary]$Identity,
+    [int[]]$GamepadMap,
+    [string]$Project,
+    [string]$PostDigest,
+    [int[]]$KeyboardMap
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$postVolume=$null
+$postStart=$null
+if ($PSBoundParameters.ContainsKey('Project') -or $PSBoundParameters.ContainsKey('PostDigest')) {
+    if (!$Game -or !$Project) { throw 'Web Post Processing requires -Game and -Project' }
+    $postVolume=& "$PSScriptRoot/read-post-settings.ps1" -Project $Project -Digest ([ref]$postStart)
+    if ($PSBoundParameters.ContainsKey('PostDigest') -and $PostDigest -cne [string]$postStart) {
+        throw 'Post Processing changed during staging. Rebuild the player.'
+    }
+}
+if ($PSBoundParameters.ContainsKey('GamepadMap') -and !$Game) { throw 'GamepadMap requires -Game' }
+if ($PSBoundParameters.ContainsKey('KeyboardMap') -and !$Game) { throw 'KeyboardMap requires -Game' }
+if ($Game) {
+    $GamepadMap = & "$PSScriptRoot/gamepad-map.ps1" -Map $GamepadMap
+    if ($Project -and !$PSBoundParameters.ContainsKey('KeyboardMap')) {
+        $KeyboardMap = & "$PSScriptRoot/keyboard-map.ps1" -Project $Project -Sprites:$Sprites
+    } else {
+        $KeyboardMap = & "$PSScriptRoot/keyboard-map.ps1" -Map $KeyboardMap -Sprites:$Sprites
+    }
+    if (!$Identity) { throw 'Web project builds require -Identity' }
+    $Identity = & "$PSScriptRoot/player-identity.ps1" -Identity $Identity
+} elseif ($PSBoundParameters.ContainsKey('Identity')) {
+    throw 'Web identity requires -Game'
+}
+if ($Sprites -and (!$Game -or !$BaseTexture)) { throw 'Sprites require -Game and a BTX1 -BaseTexture atlas' }
+if ($Game -and (!$BaseScene -or !$PSBoundParameters.ContainsKey('Entry'))) {
+    throw 'Web project builds require -BaseScene and a staged -Entry'
+}
+if ($PSBoundParameters.ContainsKey('BaseScene') -and
+    ([string]::IsNullOrWhiteSpace($BaseScene) -or ![IO.Path]::IsPathFullyQualified($BaseScene))) {
+    throw 'BaseScene requires an absolute .bemesh path'
+}
+if (!$OutDir) { $OutDir = Join-Path $root ($Game ? "dist/projects/$($Identity.applicationId)/web" : 'dist/web') }
+$OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
+$compile=@{}
+if ($HotSchema) {
+    # Private staging directory of web/build-reload.ps1 only. Do not permit
+    # the snapshot ABI in distribution directories or network update builds.
+    $webBuild = Join-Path $root 'build/web'
+    $profile = Split-Path -Parent $OutDir
+    if (!$Game -or $Bundle -or $UpdateUrl -or $PublicKey -or
+        (Split-Path -Leaf $OutDir) -cne 'site' -or (Split-Path -Leaf $profile) -cnotmatch '\A[0-9a-f]{32}\z' -or
+        [IO.Path]::GetFullPath((Split-Path -Parent $profile)) -ne [IO.Path]::GetFullPath($webBuild) -or
+        (Get-Item -LiteralPath $profile).LinkType -or (Get-Item -LiteralPath $webBuild).LinkType -or
+        (Get-Item -LiteralPath "$root/build").LinkType -or [IO.Path]::Exists($OutDir)) {
+        throw 'Snapshot ABI requires an isolated web/build-reload.ps1 staging directory'
+    }
+    $compile.HotSchema=$HotSchema
+}
+
+$config = 'null'
+if ($AssetGroup -and (!$Bundle -or $AssetGroup -cnotmatch '\A[a-z][a-z0-9_-]{0,31}\z')) {
+    throw 'AssetGroup requires -Bundle and a valid lower-case BPK2 package ID.'
+}
+if ($Bundle -or $UpdateUrl -or $PublicKey) {
+    if (!$UpdateUrl -or !$PublicKey) { throw 'Specify both -UpdateUrl and -PublicKey.' }
+    $url = [uri]$UpdateUrl
+    if (!$url.IsAbsoluteUri -or !$url.Host -or $url.Query -or $url.Fragment -or $url.UserInfo -or
+        !($url.Scheme -eq 'https' -or ($url.Scheme -eq 'http' -and $url.IsLoopback))) {
+        throw 'UpdateUrl must be an HTTPS root without credentials/query/fragment (HTTP loopback for tests only).'
+    }
+    $spki = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $PublicKey).Path)
+    $key = [Security.Cryptography.ECDsa]::Create()
+    try {
+        $read = 0
+        $key.ImportSubjectPublicKeyInfo($spki, [ref]$read)
+        if ($read -ne $spki.Length -or $key.ExportParameters($false).Curve.Oid.Value -ne '1.2.840.10045.3.1.7') {
+            throw 'Expected P-256 public key (SPKI DER).'
+        }
+    } finally { $key.Dispose() }
+    $config = [ordered]@{
+        url = $url.AbsoluteUri.TrimEnd('/') + '/'
+        spki = [Convert]::ToBase64String($spki)
+        bundle = $Bundle.IsPresent
+        assetGroup = $AssetGroup
+    } | ConvertTo-Json -Compress
+}
+
+$hostFiles = @('index.html', 'player.mjs', 'geometry.mjs', 'behavior.mjs', 'audio.mjs', 'updates.mjs', 'bundle.mjs', 'scene-worker.mjs', 'player.wgsl')
+$standard = @('bundle.json','wang_wasm.wasm','wang.pack.json')
+$common = $hostFiles + @('app-icon.png','updates.json','base.betex','base.beaudio')
+$gameFiles = @('game.mjs','gameplay.mjs','gameplay.wasm')
+$known = $common + $standard + $gameFiles + @('base.bemesh','main.bemesh','sprites.wgsl','particles.mjs','post.mjs')
+if ($Sprites) {
+    $hostFiles = @($hostFiles -ne 'player.wgsl') + 'sprites.wgsl'
+    $common = @($common -ne 'player.wgsl') + 'sprites.wgsl'
+}
+$files = if ($BaseScene) { $common + 'base.bemesh' } else { $common + $standard }
+if ($Game) { $files += $gameFiles }
+if ($MainScene) { $files += 'main.bemesh' }
+if (Test-Path -LiteralPath $OutDir) {
+    $folder = Get-Item -LiteralPath $OutDir -Force
+    if (!$folder.PSIsContainer -or $folder.LinkType) { throw 'Expected a dedicated web output directory.' }
+    foreach ($item in Get-ChildItem -LiteralPath $OutDir -Force) {
+        if ($item.Name -cnotin $known -or $item.PSIsContainer -or $item.LinkType) {
+            throw "Use a dedicated web output directory: unexpected item $($item.Name)"
+        }
+    }
+}
+
+# Never publish the CLI's generated playground, even if a build fails halfway.
+$stage = Join-Path $root ('build/web/' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $stage -Force | Out-Null
+try {
+    if ($PSBoundParameters.ContainsKey('MainScene')) {
+        $mainData=& "$PSScriptRoot/read-main-mesh.ps1" -BaseScene $BaseScene -MainScene $MainScene
+        [IO.File]::WriteAllBytes("$stage/main.bemesh",$mainData)
+    }
+    if ($BaseScene) {
+        $source = Get-Item -LiteralPath $BaseScene -Force
+        if ($source.PSIsContainer -or $source.LinkType -or $source.Extension -cne '.bemesh' -or
+            $source.Length -lt 216 -or $source.Length -gt 8650836 -or ($source.Length-84)%132) {
+            throw 'Expected a regular BE2 .bemesh file of 216..8650836 bytes'
+        }
+        Copy-Item -LiteralPath $source.FullName -Destination "$stage/base.bemesh"
+        $digest = (Get-FileHash -LiteralPath "$stage/base.bemesh" -Algorithm SHA256).Hash.ToLowerInvariant()
+    } else {
+        . (Join-Path $root 'tools/wang.ps1')
+        $wang = Get-Wang
+        & $wang build $Entry --target wasm --mode app -o $stage |
+            Where-Object { $_ -notlike 'wang wasm: serve it with*' }
+        if ($LASTEXITCODE) { throw "Web build failed: $LASTEXITCODE" }
+    }
+    foreach ($name in $hostFiles) {
+        Copy-Item -LiteralPath (Join-Path $root "web/$name") -Destination $stage -Force
+    }
+    Copy-Item -LiteralPath "$IconDir/icon-192.png" -Destination "$stage/app-icon.png"
+    $html = [IO.File]::ReadAllText("$stage/index.html")
+    if ($Game) {
+        if ($postVolume -and $postVolume.enabled) {
+            # Share the native mini-game shader and resource lifecycle; change only its export.
+            $source = [IO.File]::ReadAllText("$root/minigame/runtime/post.js").TrimEnd()
+            $marker = 'module.exports={validatePost,createPost};'
+            if (!$source.EndsWith($marker,[StringComparison]::Ordinal)) { throw 'Unexpected WebGPU post module exports' }
+            $esm = $source.Substring(0,$source.Length-$marker.Length) + "export {validatePost,createPost};`n"
+            [IO.File]::WriteAllText("$stage/post.mjs",$esm)
+            & node --check "$stage/post.mjs"
+            if ($LASTEXITCODE) { throw 'Invalid WebGPU post module' }
+            $files += 'post.mjs'
+            # Only the validated schema, booleans and integers go into this attribute.
+            $volume = $postVolume | ConvertTo-Json -Compress
+            $html = $html.Replace('<canvas ',"<canvas data-post='$volume' ")
+        }
+        . (Join-Path $root 'tools/wang.ps1')
+        & "$root/web/compile-game.ps1" -Wang (Get-Wang) -Entry $Entry -Stage $stage -Sprites:$Sprites @compile
+        if ([IO.File]::Exists("$stage/particles.mjs")) { $files += 'particles.mjs' }
+        $hostSource = [IO.File]::ReadAllText("$root/web/game.mjs")
+        $marker = 'const gamepadMap = standardPad;'
+        if ($hostSource.Split($marker,[StringSplitOptions]::None).Length -ne 2) {
+            throw 'Expected exactly one Web gamepad assignment'
+        }
+        $hostSource = $hostSource.Replace($marker,"const gamepadMap = [$($GamepadMap -join ',')];")
+        $marker = 'const keyboardMap = null;'
+        if ($hostSource.Split($marker,[StringSplitOptions]::None).Length -ne 2) {
+            throw 'Expected exactly one Web keyboard assignment'
+        }
+        $hostSource = $hostSource.Replace($marker,"const keyboardMap = [$($KeyboardMap -join ',')];")
+        [IO.File]::WriteAllText("$stage/game.mjs",$hostSource)
+        $gameHash = (Get-FileHash -LiteralPath "$stage/gameplay.wasm" -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($Sprites) { $html = $html.Replace('<canvas ', '<canvas data-sprites ') }
+        $attributes = 'data-application-id="{0}" data-app-version="{1}" data-app-build="{2}" data-update-protocol="BEP1"' -f $Identity.applicationId,$Identity.version,$Identity.build
+        $html = $html.Replace('<canvas ',"<canvas $attributes ")
+        $html = $html.Replace('<canvas ',('<canvas data-game="{0}" ' -f $gameHash))
+    }
+    if ($BaseScene) {
+        $html = $html.Replace('<canvas ',('<canvas data-base-scene="{0}" ' -f $digest))
+    }
+    $ratio = (100.0*$Width/$Height).ToString('0.########',[Globalization.CultureInfo]::InvariantCulture)
+    $html = $html.Replace('177.77778vh',"${ratio}vh").Replace('aspect-ratio:16/9',"aspect-ratio:$Width/$Height")
+    $html = $html.Replace('width="1920" height="1080"',('width="{0}" height="{1}"' -f $Width,$Height))
+    if ($Game) {
+        # Last substitution: the title is text, not markup or a template token.
+        $title = [Net.WebUtility]::HtmlEncode($Identity.title)
+        $html = $html.Replace('<title>BlackEngine · WebGPU</title>',"<title>$title</title>")
+    }
+    [IO.File]::WriteAllText("$stage/index.html",$html)
+    [IO.File]::WriteAllText((Join-Path $stage 'updates.json'), $config)
+    $base = Join-Path $stage 'base.betex'
+    if ($BaseTexture) {
+        $source = Get-Item -LiteralPath $BaseTexture
+        if ($source.Length -lt 16 -or $source.Length -gt 16777228) { throw 'Invalid BTX1/BTX2 size' }
+        Copy-Item -LiteralPath $source.FullName -Destination $base
+    } else {
+        # 1x1 opaque white BTX1: replacing a textured build must not retain old pixels.
+        [IO.File]::WriteAllBytes($base, [byte[]](66,84,88,49, 1,0,0,0, 1,0,0,0, 255,255,255,255))
+    }
+    $bank = Join-Path $stage 'base.beaudio'
+    if ($BaseAudio) {
+        $source = Get-Item -LiteralPath $BaseAudio
+        if ($source.Length -lt 24 -or $source.Length -gt 6291456) { throw 'Invalid BAK1 size' }
+        Copy-Item -LiteralPath $source.FullName -Destination $bank
+    } else {
+        # BAK1, 48000 Hz, one clip (id 1), one silent stereo frame.
+        [IO.File]::WriteAllBytes($bank, [byte[]](66,65,75,49, 128,187,0,0, 1,0,0,0, 1,0,0,0, 1,0,0,0, 0,0,0,0))
+    }
+    & node (Join-Path $root 'web/verify-player.mjs') $stage
+    if ($LASTEXITCODE) { throw "Wang scene validation failed: $LASTEXITCODE" }
+    if ($Project) {
+        $postEnd=$null
+        $null=& "$PSScriptRoot/read-post-settings.ps1" -Project $Project -Digest ([ref]$postEnd)
+        if ($postEnd -cne $postStart) { throw 'Post Processing changed during build. Rebuild the player.' }
+        $keyboardEnd = & "$PSScriptRoot/keyboard-map.ps1" -Project $Project -Sprites:$Sprites
+        if (($keyboardEnd -join ',') -cne ($KeyboardMap -join ',')) { throw 'Keyboard bindings changed during build. Rebuild the player.' }
+    }
+    New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+    # Keep the previous valid build on a failed verification. The HTML
+    # declares the source; never sniff for an optional mesh in a reused dir.
+    foreach ($name in $files | Where-Object { $_ -ne 'index.html' }) {
+        Copy-Item -LiteralPath (Join-Path $stage $name) -Destination $OutDir -Force
+    }
+    Copy-Item -LiteralPath "$stage/index.html" -Destination $OutDir -Force
+    foreach ($name in $known | Where-Object { $_ -cnotin $files }) {
+        [IO.File]::Delete((Join-Path $OutDir $name))
+    }
+} finally {
+    Get-ChildItem -LiteralPath $stage -File | Remove-Item -Force
+    [IO.Directory]::Delete($stage)
+}
+"WebGPU HTML: $(Join-Path $OutDir 'index.html')"

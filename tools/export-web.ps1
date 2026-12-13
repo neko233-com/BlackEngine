@@ -1,0 +1,22 @@
+#requires -Version 7.5
+# Explicit Build action for trusted local gameplay projects. No server or deployment.
+[CmdletBinding()]
+param([Parameter(Mandatory)][string]$Project)
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+
+. "$PSScriptRoot/export-staging.ps1"
+Invoke-LocalExport $Project web {
+    # Keep the compiler's progress separate from the Editor's one-line JSON protocol.
+    $log=& pwsh -NoProfile -File "$PSScriptRoot/player.ps1" web -Project $Project -OutDir $stage 2>&1
+    if ($LASTEXITCODE) { throw "Web player build failed: $($log -join [Environment]::NewLine)" }
+    Check-Stage
+    $html=[IO.File]::ReadAllText("$stage/index.html")
+    if (!$html.Contains('data-application-id="'+$identity.applicationId+'"') -or
+        [IO.File]::ReadAllText("$stage/updates.json") -cne 'null' -or
+        [IO.File]::Exists("$stage/post.mjs") -ne ($null -ne $post -and $post.enabled)) {
+        throw 'Unexpected Web player identity, feed or post settings'
+    }
+    [ordered]@{platform='web';backend='webgpu';localOnly=$true;output=$dest;entry='index.html'
+        applicationId=$identity.applicationId;post=$post} | ConvertTo-Json -Compress
+}
