@@ -1,0 +1,4 @@
+## Decisions
+Preserve ordinary F6 and standalone playback by default. Add Tools commands only for gameplay projects. Keep the mode in the workspace, never in project files. Require the current editor's own port 17841 service to acknowledge readiness. Pin and verify the same player as independent Duo. Generate a fresh 32-character room per confirmed run and append only validated tokens to the fixed p1/p2 launch. A linked run has no local pause, single step or partial restart. A lost seat or service closes both via the existing child ownership and timeout rules.
+
+Use disposable projects and private LOCALAPPDATA for QA. Validate independent OS windows, both clients' tick evidence, shared input or mirrored state, no saved gameplay, and room renewal. The toolbar and Editor logs must not claim a socket handshake solely on HWND appearance.
