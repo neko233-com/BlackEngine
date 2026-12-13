@@ -1,0 +1,180 @@
+// PSD import boundary: parse the cooker's TSV, never evaluate layer names as source.
+import "../core/bmath.wang" as m;
+import "../core/scene.wang" as scene;
+import "../scene/prefab.wang" as pref;
+import fs;
+
+@version("1")
+
+pub class Layer {
+    id: int64;
+    parent: int64;
+    x: int64;
+    y: int64;
+    width: int64;
+    height: int64;
+    opacity: int64;
+    name: string;
+    asset: string;
+    group: bool;
+    visible: bool;
+    effective_visible: bool;
+}
+
+pub class Document {
+    width: int64;
+    height: int64;
+    layers: List<Layer>;
+    prefab: pref.Prefab;
+    error: string;
+}
+
+fn empty(message: string) -> Document {
+    return new Document {
+        width: 0, height: 0, layers: List.New(), prefab: pref.prefab_new("PSD"), error: message,
+    };
+}
+
+// Bound input before ToI64, which is not a fallible conversion.
+fn integer(text: string) -> bool {
+    let size = text.Len();
+    if (size == 0 || size > 15) { return false; }
+    let digits = "0123456789";
+    var i: int64 = 0;
+    if (text.Substr(0, 1) == "-") { i = 1; }
+    if (i == size) { return false; }
+    while (i < size) {
+        if (!digits.Contains(text.Substr(i as int32, 1))) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn png_path(path: string) -> bool {
+    if (path.Len() != 75) { return false; }
+    if (path.Substr(0, 7) != "layers/" || path.Substr(71, 4) != ".png") { return false; }
+    let digits = "0123456789abcdef";
+    var i: int64 = 7;
+    while (i < 71) {
+        if (!digits.Contains(path.Substr(i as int32, 1))) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn append(doc: Document, active: List<Layer>, root: string, line: string) -> string {
+    let words: [string] = line.Split("\t");
+    if (words.Len() != 11) { return "invalid PSD row"; }
+    var i: int64 = 0;
+    while (i < 9) {
+        if (i != 2 && !integer(words[i])) { return "invalid PSD integer"; }
+        i += 1;
+    }
+    let group = words[2] == "group";
+    if (!group && words[2] != "image") { return "invalid layer type"; }
+    let id = words[0].ToI64();
+    let parent = words[1].ToI64();
+    if (id <= 0 || parent < 0) { return "invalid layer ID"; }
+    if (doc.layers.Len() > 0) {
+        let previous = doc.layers.Get((doc.layers.Len() - 1) as int32);
+        if (previous.group && previous.id != parent) { return "empty group"; }
+    }
+    i = 0;
+    while (i < doc.layers.Len()) {
+        if (doc.layers.Get(i as int32).id == id) { return "duplicate layer ID"; }
+        i += 1;
+    }
+
+    let x = words[3].ToI64();
+    let y = words[4].ToI64();
+    let w = words[5].ToI64();
+    let h = words[6].ToI64();
+    let visible = words[7] == "1";
+    let alpha = words[8].ToI64();
+    if (x < -32768 || x > 32768 || y < -32768 || y > 32768 || w < 1 || h < 1 ||
+        x + w > 40960 || y + h > 40960 || (!group && (w > 8192 || h > 8192))) {
+        return "invalid layer bounds";
+    }
+    if ((!visible && words[7] != "0") || alpha < 0 || alpha > 255 || (group && alpha != 255)) {
+        return "invalid visibility or opacity";
+    }
+    if ((group && words[9] != "-") || (!group && !png_path(words[9]))) { return "invalid layer asset"; }
+    if (words[10].Trim().Len() == 0 || words[10].Len() > 512) { return "invalid layer name"; }
+
+    // Only the still-open ancestor chain can own the next row.
+    var inherited = true;
+    while (active.Len() > 0) {
+        let last = active.Get((active.Len() - 1) as int32);
+        if (last.id == parent) { break; }
+        active.Remove((active.Len() - 1) as int32);
+    }
+    if (parent != 0) {
+        if (active.Len() == 0) { return "unknown or closed parent"; }
+        let owner = active.Get((active.Len() - 1) as int32);
+        if (x < owner.x || y < owner.y || x + w > owner.x + owner.width || y + h > owner.y + owner.height) {
+            return "child outside parent";
+        }
+        inherited = owner.effective_visible;
+    }
+    if (active.Len() >= 24) { return "layer depth limit"; }
+    let layer = new Layer {
+        id: id, parent: parent, x: x, y: y, width: w, height: h, opacity: alpha,
+        name: words[10], asset: words[9], group: group, visible: visible,
+        effective_visible: inherited && visible && alpha > 0,
+    };
+    doc.layers.Push(layer);
+    if (group) {
+        active.Push(layer);
+    } else {
+        // Preserve top-level IDs for prefab_apply even when a layer moves between groups.
+        let center_x = (2 * x + w - doc.width) as float64;
+        let center_y = (doc.height - 2 * y - h) as float64;
+        let z = doc.prefab.entities.Len() as float64;
+        let e = pref.prefab_add(doc.prefab, id, layer.name, scene.mesh_plane(1),
+            m.v3(center_x / 2.0, center_y / 2.0, z), 16777215);
+        e.scale = m.v3(w as float64, 1.0, h as float64);
+        e.rotation = m.v3(-Math.Pi() / 2.0, 0.0, 0.0);
+        e.visible = layer.effective_visible;
+        e.asset = root + layer.asset;
+    }
+    return "";
+}
+
+pub fn parse(text: string, asset_root: string) -> Document {
+    if (text.Len() == 0 || text.Len() > 524288) { return empty("invalid PSD prefab length"); }
+    let lines: [string] = text.Split("\n");
+    let header: [string] = lines[0].Split("\t");
+    if (header.Len() != 3) { return empty("invalid PSD header"); }
+    if (header[0] != "be.psd/1" || !integer(header[1]) || !integer(header[2])) { return empty("invalid PSD header"); }
+    let doc = empty("");
+    doc.width = header[1].ToI64();
+    doc.height = header[2].ToI64();
+    if (doc.width < 1 || doc.height < 1 || doc.width > 8192 || doc.height > 8192 || doc.width * doc.height > 33554432) {
+        return empty("invalid PSD canvas");
+    }
+    let active: List<Layer> = List.New();
+    var pixels: int64 = 0;
+    var prefix = asset_root;
+    if (prefix.Len() > 0) { prefix = prefix + "/"; }
+    var i: int64 = 1;
+    while (i < lines.Len()) {
+        let line = lines[i];
+        if (line.Len() == 0 && i + 1 == lines.Len()) { break; }
+        if (i > 512) { return empty("too many layers"); }
+        let problem = append(doc, active, prefix, line);
+        if (problem.Len() > 0) { return empty(problem); }
+        let layer = doc.layers.Get((doc.layers.Len() - 1) as int32);
+        if (!layer.group) { pixels += layer.width * layer.height; }
+        if (pixels > 33554432) { return empty("pixel budget"); }
+        i += 1;
+    }
+    if (doc.prefab.entities.Len() == 0) { return empty("no images"); }
+    if (doc.layers.Get((doc.layers.Len() - 1) as int32).group) { return empty("empty group"); }
+    return doc;
+}
+
+pub fn load(folder: string) -> Document {
+    let result = fs.read_text_result(folder + "/prefab.bepsd");
+    if (!Json.AsBool(Json.Get(result, "ok"))) { return empty("could not read PSD prefab"); }
+    return parse(Json.AsString(Json.Get(result, "value")), folder);
+}

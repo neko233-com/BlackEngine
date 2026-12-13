@@ -12,7 +12,7 @@
 // No Json.Type / Json.AsString on non-strings (native divergence).
 //
 // Hard rules: no wall clock, no random source, no top-level mutable state,
-// no bitwise ops. All per-frame buffers are allocated once in Pose/State.
+// no bitwise ops. Reuse Pose/State for sampling and Batch for region output.
 
 import "../core/bmath.wang" as bmath;
 import "../core/image.wang" as image;
@@ -25,7 +25,7 @@ let S43_OPEN_OBJ: string = r#"{"#;
 let S43_OPEN_ARR: string = "[";
 let S43_NULL: string = "null";
 let S43_ALPHA_ONE: int64 = 1000;
-let S43_PAGE: float64 = 64.0;   // logical atlas page; real .atlas files are [blocked]
+let S43_PAGE: float64 = 64.0;   // logical page for the legacy software renderer
 let S43_SCALE: float64 = 2.0;   // world units -> pixels
 
 // ---------------------------------------------------------------------------
@@ -36,6 +36,13 @@ pub class JParser {
     text: string;
     pos: int64;
     error: string;
+    data: bytes;
+    bounded: bool;
+    depth: int64;
+    values: int64;
+    channels: int64;
+    frames: int64;
+    attachments: int64;
 }
 
 fn p_fail(p: JParser, msg: string) {
@@ -45,9 +52,9 @@ fn p_fail(p: JParser, msg: string) {
 }
 
 fn p_ws(p: JParser) {
-    while p.pos < p.text.Len() {
-        let ch = p.text.Substr(p.pos as int32, 1 as int32);
-        if ch == " " || ch == "\n" || ch == "\r" || ch == "\t" {
+    while p.pos < p.data.Len() {
+        let ch = p.data[p.pos as int32];
+        if ch == 32 || ch == 10 || ch == 13 || ch == 9 {
             p.pos += 1;
         } else {
             return;
@@ -55,11 +62,22 @@ fn p_ws(p: JParser) {
     }
 }
 
-fn p_at(p: JParser, n: int64) -> string {
-    if p.pos + n > p.text.Len() {
-        return "";
+// Byte offsets keep scanning linear even for long UTF-8 documents. Only slice
+// at ASCII token boundaries; AsString rejects broken UTF-8 in the interpreter.
+fn p_byte(p: JParser) -> int64 {
+    if (p.pos >= p.data.Len()) { return -1; }
+    return p.data[p.pos as int32];
+}
+
+fn p_literal(p: JParser, word: bytes) -> bool {
+    if (p.pos + word.Len() > p.data.Len()) { return false; }
+    var i: int64 = 0;
+    while (i < word.Len()) {
+        if (p.data[(p.pos + i) as int32] != word[i as int32]) { return false; }
+        i += 1;
     }
-    return p.text.Substr(p.pos as int32, n as int32);
+    p.pos += word.Len();
+    return true;
 }
 
 fn p_is_digit(ch: string) -> bool {
@@ -91,10 +109,11 @@ fn p_decimal(p: JParser, raw: string) -> float64 {
     var dot = false;
     var digits: int64 = 0;
     var exp10: int64 = 0;
+    let start = i;
     while i < raw.Len() {
         let ch = raw.Substr(i as int32, 1 as int32);
         if ch == "." {
-            if dot {
+            if dot || digits == 0 {
                 p_fail(p, "spine43: malformed number '" + raw + "'");
                 return 0.0;
             }
@@ -124,12 +143,16 @@ fn p_decimal(p: JParser, raw: string) -> float64 {
                 edigits += 1;
                 i += 1;
             }
-            if edigits == 0 {
+            if edigits == 0 || digits == 0 || (dot && scale == 1) {
                 p_fail(p, "spine43: empty exponent in '" + raw + "'");
                 return 0.0;
             }
+            if (p.bounded && (edigits > 2 || exp10 > 12)) {
+                p_fail(p, "spine43: exponent exceeds limit");
+                return 0.0;
+            }
             if eneg { exp10 = -exp10; }
-            return (whole as float64 + (frac as float64) / (scale as float64)) * Math.Pow(10.0, exp10 as float64);
+            break;
         } else if p_is_digit(ch) {
             let d = ParseI64(ch);
             digits += 1;
@@ -137,8 +160,15 @@ fn p_decimal(p: JParser, raw: string) -> float64 {
                 if scale < 1000000000000 {
                     frac = frac * 10 + d;
                     scale = scale * 10;
+                } else if (p.bounded) {
+                    p_fail(p, "spine43: fractional precision exceeds limit");
+                    return 0.0;
                 }
             } else {
+                if (p.bounded && (digits > 12 || (i > start && whole == 0))) {
+                    p_fail(p, "spine43: invalid or oversized integer");
+                    return 0.0;
+                }
                 whole = whole * 10 + d;
             }
         } else {
@@ -147,42 +177,55 @@ fn p_decimal(p: JParser, raw: string) -> float64 {
         }
         i += 1;
     }
-    if digits == 0 {
+    if digits == 0 || (dot && scale == 1) {
         p_fail(p, "spine43: empty number");
         return 0.0;
     }
-    let v = whole as float64 + (frac as float64) / (scale as float64);
+    var v = whole as float64 + (frac as float64) / (scale as float64);
+    if (exp10 != 0) { v = v * Math.Pow(10.0, exp10 as float64); }
+    if (p.bounded && !(v >= 0.0 && v <= 1000000.0)) {
+        p_fail(p, "spine43: numeric magnitude exceeds limit");
+        return 0.0;
+    }
     if neg { return -v; }
     return v;
 }
 
 fn p_string(p: JParser) -> json {
     p.pos += 1;
+    let start = p.pos;
+    var segment = start;
     var out = "";
-    while p.pos < p.text.Len() && p.error.Len() == 0 {
-        let ch = p.text.Substr(p.pos as int32, 1 as int32);
+    while p.pos < p.data.Len() && p.error.Len() == 0 {
+        if (p.bounded && p.pos - start > 256) {
+            p_fail(p, "spine43: string exceeds 256 bytes");
+            break;
+        }
+        let ch = p_byte(p);
+        if (ch == 34 || ch == 92) {
+            out = out + p.data.Slice(segment as int32, p.pos as int32).AsString();
+        }
         p.pos += 1;
-        if ch == S43_QUOTE {
+        if ch == 34 {
             return Json.FromString(out);
         }
-        if ch == S43_BS {
-            if p.pos >= p.text.Len() {
-                break;
-            }
-            let esc = p.text.Substr(p.pos as int32, 1 as int32);
+        if ch == 92 {
+            let esc = p_byte(p);
+            if (esc < 0) { break; }
             p.pos += 1;
-            if esc == "n" { out = out + "\n"; }
-            else if esc == "r" { out = out + "\r"; }
-            else if esc == "t" { out = out + "\t"; }
-            else if esc == "b" { p_fail(p, "spine43: JSON \\b escape unsupported"); }
-            else if esc == "f" { p_fail(p, "spine43: JSON \\f escape unsupported"); }
-            else if esc == "u" {
-                p_fail(p, "spine43: Unicode \\u escapes unsupported");
-            } else {
-                out = out + esc;
-            }
-        } else {
-            out = out + ch;
+            if esc == 110 { out = out + "\n"; }
+            else if esc == 114 { out = out + "\r"; }
+            else if esc == 116 { out = out + "\t"; }
+            else if esc == 34 { out = out + S43_QUOTE; }
+            else if esc == 92 { out = out + S43_BS; }
+            else if esc == 47 { out = out + "/"; }
+            else if esc == 98 { p_fail(p, "spine43: JSON \\b escape unsupported"); }
+            else if esc == 102 { p_fail(p, "spine43: JSON \\f escape unsupported"); }
+            else if esc == 117 { p_fail(p, "spine43: Unicode \\u escapes unsupported"); }
+            else { p_fail(p, "spine43: invalid escape"); }
+            segment = p.pos;
+        } else if (ch < 32) {
+            p_fail(p, "spine43: control character in string");
         }
     }
     p_fail(p, "spine43: unterminated string at byte " + ToString(p.pos));
@@ -191,34 +234,53 @@ fn p_string(p: JParser) -> json {
 
 fn p_number(p: JParser) -> json {
     let start = p.pos;
-    while p.pos < p.text.Len() {
-        let ch = p.text.Substr(p.pos as int32, 1 as int32);
-        if p_is_digit(ch) || ch == "-" || ch == "+" || ch == "." || ch == "e" || ch == "E" {
+    while p.pos < p.data.Len() {
+        let ch = p_byte(p);
+        if (ch >= 48 && ch <= 57) || ch == 45 || ch == 43 || ch == 46 || ch == 101 || ch == 69 {
             p.pos += 1;
+            if (p.bounded && p.pos - start > 32) {
+                p_fail(p, "spine43: numeric token exceeds limit");
+                return Json.Null();
+            }
         } else {
             break;
         }
     }
-    let raw = p.text.Substr(start as int32, (p.pos - start) as int32);
+    let raw = p.data.Slice(start as int32, p.pos as int32).AsString();
     return Json.FromF64(p_decimal(p, raw));
 }
 
 fn p_value(p: JParser) -> json {
     p_ws(p);
     if p.error.Len() > 0 { return Json.Null(); }
-    if p.pos >= p.text.Len() {
+    if p.pos >= p.data.Len() {
         p_fail(p, "spine43: unexpected end of JSON");
         return Json.Null();
     }
-    let ch = p.text.Substr(p.pos as int32, 1 as int32);
-    if ch == S43_OPEN_OBJ { return p_object(p); }
-    if ch == S43_OPEN_ARR { return p_array(p); }
-    if ch == S43_QUOTE { return p_string(p); }
-    if ch == "-" || p_is_digit(ch) { return p_number(p); }
-    if p_at(p, 4) == "true" { p.pos += 4; return Json.FromBool(true); }
-    if p_at(p, 5) == "false" { p.pos += 5; return Json.FromBool(false); }
-    if p_at(p, 4) == S43_NULL { p.pos += 4; return Json.Null(); }
-    p_fail(p, "spine43: unexpected character '" + ch + "' at byte " + ToString(p.pos));
+    p.values += 1;
+    if (p.bounded && p.values > 8192) {
+        p_fail(p, "spine43: JSON value limit");
+        return Json.Null();
+    }
+    let ch = p_byte(p);
+    if (ch == 123 || ch == 91) {
+        if (p.bounded && p.depth >= 16) {
+            p_fail(p, "spine43: JSON nesting limit");
+            return Json.Null();
+        }
+        p.depth += 1;
+        var result = Json.Null();
+        if (ch == 123) { result = p_object(p); }
+        else { result = p_array(p); }
+        p.depth -= 1;
+        return result;
+    }
+    if ch == 34 { return p_string(p); }
+    if ch == 45 || (ch >= 48 && ch <= 57) { return p_number(p); }
+    if p_literal(p, b"true") { return Json.FromBool(true); }
+    if p_literal(p, b"false") { return Json.FromBool(false); }
+    if p_literal(p, b"null") { return Json.Null(); }
+    p_fail(p, "spine43: unexpected character at byte " + ToString(p.pos));
     return Json.Null();
 }
 
@@ -227,21 +289,32 @@ fn p_object(p: JParser) -> json {
     p.pos += 1;
     p_ws(p);
     if p.error.Len() > 0 { return o; }
-    if p_at(p, 1) == "}" {
+    if p_byte(p) == 125 {
         p.pos += 1;
         return o;
     }
     while p.error.Len() == 0 {
         p_ws(p);
-        if p_at(p, 1) != S43_QUOTE {
+        if p_byte(p) != 34 {
             p_fail(p, "spine43: expected object key at byte " + ToString(p.pos));
             return o;
         }
         let keyv = p_string(p);
         if p.error.Len() > 0 { return o; }
         let key = Json.AsString(keyv);
+        if (p.bounded) {
+            if (Json.Len(o) >= 256) {
+                p_fail(p, "spine43: JSON object limit");
+                return o;
+            }
+            // Json.Get interprets dotted keys and bracket syntax as paths.
+            if (key == "" || key.Contains(".") || key.Contains("[") || key.Contains("]") || Json.Has(o, key)) {
+                p_fail(p, "spine43: ambiguous or duplicate JSON key");
+                return o;
+            }
+        }
         p_ws(p);
-        if p_at(p, 1) != ":" {
+        if p_byte(p) != 58 {
             p_fail(p, "spine43: expected ':' after key '" + key + "'");
             return o;
         }
@@ -249,10 +322,14 @@ fn p_object(p: JParser) -> json {
         let v = p_value(p);
         if p.error.Len() > 0 { return o; }
         Json.Put(o, key, v);
+        if (p.bounded && !Json.Has(o, key)) {
+            p_fail(p, "spine43: ambiguous numeric JSON key");
+            return o;
+        }
         p_ws(p);
-        if p_at(p, 1) == "," {
+        if p_byte(p) == 44 {
             p.pos += 1;
-        } else if p_at(p, 1) == "}" {
+        } else if p_byte(p) == 125 {
             p.pos += 1;
             return o;
         } else {
@@ -268,20 +345,24 @@ fn p_array(p: JParser) -> json {
     p.pos += 1;
     p_ws(p);
     if p.error.Len() > 0 { return a; }
-    if p_at(p, 1) == "]" {
+    if p_byte(p) == 93 {
         p.pos += 1;
         return a;
     }
     var n: int64 = 0;
     while p.error.Len() == 0 {
+        if (p.bounded && n >= 512) {
+            p_fail(p, "spine43: JSON array limit");
+            return a;
+        }
         let v = p_value(p);
         if p.error.Len() > 0 { return a; }
         Json.Push(a, v);
         n += 1;
         p_ws(p);
-        if p_at(p, 1) == "," {
+        if p_byte(p) == 44 {
             p.pos += 1;
-        } else if p_at(p, 1) == "]" {
+        } else if p_byte(p) == 93 {
             p.pos += 1;
             return a;
         } else {
@@ -433,11 +514,16 @@ pub class Attachment {
     width: float64;
     height: float64;
     rotation: float64;
+    scale_x: float64;
+    scale_y: float64;
     u0: float64;
     v0: float64;
     u1: float64;
     v1: float64;
     color: int64;
+    // Mesh: normalized UV pairs, triangle indices, and exactly one vertex
+    // stream (plain XY pairs or packed bone influences). Empty for regions.
+    uvs: List<float64>;
     vertices: List<float64>;
     weights: List<float64>;
     indices: List<int64>;
@@ -447,8 +533,9 @@ fn blank_attachment() -> Attachment {
     return new Attachment {
         found: false, name: "", slot_name: "", kind: "", path: "",
         x: 0.0, y: 0.0, width: 0.0, height: 0.0, rotation: 0.0,
+        scale_x: 1.0, scale_y: 1.0,
         u0: 0.0, v0: 0.0, u1: 0.0, v1: 0.0, color: -1,
-        vertices: List.New(), weights: List.New(), indices: List.New(),
+        uvs: List.New(), vertices: List.New(), weights: List.New(), indices: List.New(),
     };
 }
 
@@ -481,6 +568,7 @@ pub class Animation {
 
 pub class Skeleton {
     spine: string;
+    setup_relative: bool;
     width: float64;
     height: float64;
     bones: List<BoneDef>;
@@ -498,7 +586,7 @@ pub class LoadResult {
 
 fn load_fail(msg: string) -> LoadResult {
     return new LoadResult { ok: false, skel: new Skeleton {
-        spine: "", width: 0.0, height: 0.0, bones: List.New(), slots: List.New(),
+        spine: "", setup_relative: false, width: 0.0, height: 0.0, bones: List.New(), slots: List.New(),
         skins: List.New(), draw_order: List.New(), animations: List.New(),
     }, error: msg };
 }
@@ -551,17 +639,148 @@ pub fn attachment_at(skel: Skeleton, slot: int64, name: string) -> Attachment {
 // Spine 4.3 JSON subset loader. Every unsupported feature fails loudly.
 // ---------------------------------------------------------------------------
 
-fn parse_attachment(p: JParser, a: json, slot_name: string) -> Attachment {
+// Reuse these checks at sampling time: callers can mutate the lists after load.
+fn mesh_uvs_valid(uvs: List<float64>) -> bool {
+    if (uvs.Len() < 6 || uvs.Len() > 512 || uvs.Len() % 2 != 0) { return false; }
+    var i: int64 = 0;
+    while (i < uvs.Len()) {
+        let value = uvs.Get(i as int32);
+        if (!(value >= 0.0 && value <= 1.0)) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn mesh_indices_valid(indices: List<int64>, count: int64) -> bool {
+    if (indices.Len() < 3 || indices.Len() > 512 || indices.Len() % 3 != 0) { return false; }
+    var i: int64 = 0;
+    while (i < indices.Len()) {
+        let a = indices.Get(i as int32);
+        let b = indices.Get((i + 1) as int32);
+        let c = indices.Get((i + 2) as int32);
+        if (a < 0 || b < 0 || c < 0 || a >= count || b >= count || c >= count) { return false; }
+        if (a == b || b == c || c == a) { return false; }
+        i += 3;
+    }
+    return true;
+}
+
+// One group per UV pair: n, then n copies of (bone, x, y, weight).
+// Check the group's extent before reading any tuple or converting an index.
+fn mesh_weights_valid(weights: List<float64>, count: int64, bones: int64) -> bool {
+    if (weights.Len() > 512 || weights.Len() < count * 5) { return false; }
+    var pos: int64 = 0;
+    var vertex: int64 = 0;
+    while (vertex < count) {
+        if (pos >= weights.Len()) { return false; }
+        let size = weights.Get(pos as int32);
+        if (!(size >= 1.0 && size <= 8.0)) { return false; }
+        let n = size as int64;
+        if (size != (n as float64) || n > bones) { return false; }
+        pos += 1;
+        let start = pos;
+        let end = start + n * 4;
+        if (end > weights.Len()) { return false; }
+        var total = 0.0;
+        while (pos < end) {
+            let bone = weights.Get(pos as int32);
+            if (!(bone >= 0.0 && bone < (bones as float64))) { return false; }
+            let index = bone as int64;
+            if (bone != (index as float64)) { return false; }
+            var prev = start;
+            while (prev < pos) {
+                if (weights.Get(prev as int32) == bone) { return false; }
+                prev += 4;
+            }
+            let x = weights.Get((pos + 1) as int32);
+            let y = weights.Get((pos + 2) as int32);
+            let weight = weights.Get((pos + 3) as int32);
+            if (!(Math.Abs(x) <= 1000000.0 && Math.Abs(y) <= 1000000.0)) { return false; }
+            if (!(weight >= 0.0 && weight <= 1.0)) { return false; }
+            total += weight;
+            pos += 4;
+        }
+        if (total < 0.999 || total > 1.001) { return false; }
+        vertex += 1;
+    }
+    return pos == weights.Len();
+}
+
+fn mesh_numbers(p: JParser, a: json, key: string) -> List<float64> {
+    let values: List<float64> = List.New();
+    let raw = Json.Get(a, key);
+    if (jkind(raw) != 4) {
+        p_fail(p, "spine43: mesh '" + key + "' must be an array");
+        return values;
+    }
+    var i: int64 = 0;
+    while (i < Json.Len(raw)) {
+        let value = jat(raw, i);
+        if (jkind(value) != 2) {
+            p_fail(p, "spine43: mesh '" + key + "' must contain only numbers");
+            return values;
+        }
+        values.Push(Json.AsF64(value));
+        i += 1;
+    }
+    return values;
+}
+
+fn parse_mesh(p: JParser, a: json, out: Attachment, bones: int64) {
+    reject_feature(p, a, "parent", "linked meshes");
+    reject_feature(p, a, "deform", "mesh deformation");
+    if (p.error.Len() > 0) { return; }
+    if ((Json.Has(a, "width") && out.width <= 0.0) || (Json.Has(a, "height") && out.height <= 0.0)) {
+        p_fail(p, "spine43: mesh dimensions must be positive when specified");
+        return;
+    }
+    if (out.x != 0.0 || out.y != 0.0 || out.rotation != 0.0 || out.scale_x != 1.0 || out.scale_y != 1.0) {
+        p_fail(p, "spine43: region transforms unsupported on mesh attachments");
+        return;
+    }
+    out.uvs = mesh_numbers(p, a, "uvs");
+    if (!mesh_uvs_valid(out.uvs)) {
+        p_fail(p, "spine43: mesh requires 3 to 256 normalized UV pairs");
+        return;
+    }
+    let count = out.uvs.Len() / 2;
+    let triangles = mesh_numbers(p, a, "triangles");
+    if (p.error.Len() > 0) { return; }
+    var i: int64 = 0;
+    while (i < triangles.Len()) {
+        let value = triangles.Get(i as int32);
+        let index = value as int64;
+        if (value != (index as float64)) {
+            p_fail(p, "spine43: mesh triangle indices must be integers");
+            return;
+        }
+        out.indices.Push(index);
+        i += 1;
+    }
+    if (!mesh_indices_valid(out.indices, count)) {
+        p_fail(p, "spine43: invalid mesh triangle indices");
+        return;
+    }
+    let vertices = mesh_numbers(p, a, "vertices");
+    if (p.error.Len() > 0) { return; }
+    if (vertices.Len() == out.uvs.Len()) {
+        out.vertices = vertices;
+    } else if (mesh_weights_valid(vertices, count, bones)) {
+        out.weights = vertices;
+    } else {
+        p_fail(p, "spine43: invalid mesh vertices or bone weights");
+    }
+}
+
+fn parse_attachment(p: JParser, a: json, slot_name: string, bones: int64) -> Attachment {
     let out = blank_attachment();
     out.slot_name = slot_name;
     out.name = js(p, a, "name", "");
     out.kind = js(p, a, "type", "region");
     reject_feature(p, a, "sequence", "sequence attachments");
-    reject_feature(p, a, "vertices", "mesh vertices / weights");
-    reject_feature(p, a, "triangles", "mesh triangle indices");
     reject_feature(p, a, "weights", "mesh weights");
     if p.error.Len() > 0 { return out; }
-    if out.kind == "mesh" || out.kind == "weightedmesh" {
+    if ((!p.bounded && out.kind == "mesh") || out.kind == "weightedmesh") {
         p_fail(p, "spine43: mesh / weightedmesh attachments unsupported [planned]");
         return out;
     }
@@ -569,8 +788,12 @@ fn parse_attachment(p: JParser, a: json, slot_name: string) -> Attachment {
         p_fail(p, "spine43: path attachments unsupported [planned]");
         return out;
     }
-    if out.kind != "region" {
-        p_fail(p, "spine43: attachment type '" + out.kind + "' unsupported (only region)");
+    if (out.kind == "region") {
+        reject_feature(p, a, "vertices", "mesh vertices / weights");
+        reject_feature(p, a, "triangles", "mesh triangle indices");
+        if (p.bounded) { reject_feature(p, a, "uvs", "mesh UVs on regions"); }
+    } else if (out.kind != "mesh") {
+        p_fail(p, "spine43: attachment type '" + out.kind + "' unsupported");
         return out;
     }
     out.path = js(p, a, "path", "");
@@ -579,14 +802,18 @@ fn parse_attachment(p: JParser, a: json, slot_name: string) -> Attachment {
     out.width = jf(p, a, "width", 0.0);
     out.height = jf(p, a, "height", 0.0);
     out.rotation = jf(p, a, "rotation", 0.0);
+    out.scale_x = jf(p, a, "scaleX", 1.0);
+    out.scale_y = jf(p, a, "scaleY", 1.0);
     let ch = parse_color(p, js(p, a, "color", "ffffffff"));
     if p.error.Len() > 0 { return out; }
     out.color = ch;
-    out.u0 = 0.0;
-    out.v0 = 0.0;
-    out.u1 = out.width / S43_PAGE;
-    out.v1 = out.height / S43_PAGE;
-    out.found = true;
+    if (out.kind == "mesh") {
+        parse_mesh(p, a, out, bones);
+    } else {
+        out.u1 = out.width / S43_PAGE;
+        out.v1 = out.height / S43_PAGE;
+    }
+    out.found = p.error.Len() == 0;
     return out;
 }
 
@@ -604,6 +831,12 @@ fn parse_channels(p: JParser, bd: json, out: AnimBone) {
             p_fail(p, "spine43: '" + name + "' timeline must be an array");
             return;
         }
+        p.channels += 1;
+        p.frames += Json.Len(frames);
+        if (p.bounded && (p.channels > 256 || p.frames > 2048 || Json.Len(frames) > 256)) {
+            p_fail(p, "spine43: timeline or keyframe limit");
+            return;
+        }
         let ch = new Channel { name: name, keys: List.New() };
         var k: int64 = 0;
         var last: float64 = -1.0;
@@ -618,7 +851,9 @@ fn parse_channels(p: JParser, bd: json, out: AnimBone) {
                 p_fail(p, "spine43: '" + name + "' curve '" + curve + "' unsupported [planned]");
                 return;
             }
-            let t = jf(p, f, "time", -1.0);
+            var default_time = -1.0;
+            if (p.bounded) { default_time = 0.0; }
+            let t = jf(p, f, "time", default_time);
             if t < 0.0 {
                 p_fail(p, "spine43: keyframe missing non-negative 'time'");
                 return;
@@ -631,10 +866,13 @@ fn parse_channels(p: JParser, bd: json, out: AnimBone) {
             var av = 0.0;
             var bv = 0.0;
             if name == "rotate" {
-                av = jf(p, f, "angle", 0.0);
+                if (jhas(f, "angle")) { av = jf(p, f, "angle", 0.0); }
+                else { av = jf(p, f, "value", 0.0); }
             } else {
-                av = jf(p, f, "x", 0.0);
-                bv = jf(p, f, "y", 0.0);
+                var fallback = 0.0;
+                if (p.bounded && name == "scale") { fallback = 1.0; }
+                av = jf(p, f, "x", fallback);
+                bv = jf(p, f, "y", fallback);
             }
             ch.keys.Push(new Key { time: t, a: av, b: bv });
             k += 1;
@@ -680,11 +918,27 @@ fn parse_animation(p: JParser, name: string, a: json) -> Animation {
 }
 
 pub fn skeleton_load(text: string) -> LoadResult {
-    var p = new JParser { text: text, pos: 0, error: "" };
+    return load_json(text, false);
+}
+
+// Use this entry for project data. Cap bytes before building a JSON tree and
+// cap the tree itself before sorting keys or doing repeated name lookups.
+pub fn bounded_load(text: string) -> LoadResult {
+    return load_json(text, true);
+}
+
+fn load_json(text: string, bounded: bool) -> LoadResult {
+    if (bounded && text.Len() > 131072) { return load_fail("spine43: JSON exceeds 128 KiB"); }
+    let data = text.AsBytes();
+    if (bounded && data.Len() > 131072) { return load_fail("spine43: JSON exceeds 128 KiB"); }
+    let p = new JParser {
+        text: text, pos: 0, error: "", data: data, bounded: bounded,
+        depth: 0, values: 0, channels: 0, frames: 0, attachments: 0,
+    };
     let root = p_value(p);
     if p.error.Len() > 0 { return load_fail(p.error); }
     p_ws(p);
-    if p.pos != p.text.Len() {
+    if p.pos != p.data.Len() {
         return load_fail("spine43: trailing data at byte " + ToString(p.pos));
     }
     if jkind(root) != 5 {
@@ -699,7 +953,7 @@ pub fn skeleton_load(text: string) -> LoadResult {
     if p.error.Len() > 0 { return load_fail(p.error); }
 
     let skel = new Skeleton {
-        spine: "", width: 0.0, height: 0.0, bones: List.New(), slots: List.New(),
+        spine: "", setup_relative: bounded, width: 0.0, height: 0.0, bones: List.New(), slots: List.New(),
         skins: List.New(), draw_order: List.New(), animations: List.New(),
     };
     if !jhas(root, "skeleton") || jkind(Json.Get(root, "skeleton")) != 5 {
@@ -707,6 +961,11 @@ pub fn skeleton_load(text: string) -> LoadResult {
     }
     let meta = Json.Get(root, "skeleton");
     skel.spine = js(p, meta, "spine", "");
+    if (bounded && skel.spine != "4.3") {
+        if (!skel.spine.StartsWith("4.3.") || !digits_only(skel.spine.Substr(4, (skel.spine.Len() - 4) as int32))) {
+            return load_fail("spine43: only Spine 4.3.x JSON is supported");
+        }
+    }
     if skel.spine.Len() < 3 || skel.spine.Substr(0 as int32, 3 as int32) != "4.3" {
         return load_fail("spine43: only Spine 4.3.x JSON is supported, got '" + skel.spine + "'");
     }
@@ -717,6 +976,9 @@ pub fn skeleton_load(text: string) -> LoadResult {
         return load_fail("spine43: missing 'bones' array");
     }
     let bones = Json.Get(root, "bones");
+    if (bounded && (Json.Len(bones) == 0 || Json.Len(bones) > 128)) {
+        return load_fail("spine43: expected 1 to 128 bones");
+    }
     var i: int64 = 0;
     while i < Json.Len(bones) && p.error.Len() == 0 {
         let b = jat(bones, i);
@@ -744,6 +1006,20 @@ pub fn skeleton_load(text: string) -> LoadResult {
             }
         }
         let mode = js(p, b, "transform", "normal");
+        if (bounded) {
+            // With |effective scale| <= 1e6, even worst-case matrix products stay
+            // finite at this depth. Check parent links before sampling.
+            var ancestor = parent;
+            var chain: int64 = 1;
+            while (ancestor >= 0) {
+                chain += 1;
+                if (chain > 32) { return load_fail("spine43: bone hierarchy depth limit"); }
+                ancestor = skel.bones.Get(ancestor as int32).parent;
+            }
+            if (js(p, b, "inherit", "normal") != "normal") {
+                return load_fail("spine43: unsupported bone inherit mode");
+            }
+        }
         if mode != "normal" {
             p_fail(p, "spine43: bone transform mode '" + mode + "' unsupported [planned]");
             break;
@@ -765,6 +1041,7 @@ pub fn skeleton_load(text: string) -> LoadResult {
         if jkind(slots) != 4 {
             return load_fail("spine43: 'slots' must be an array");
         }
+        if (bounded && Json.Len(slots) > 256) { return load_fail("spine43: slot limit"); }
         i = 0;
         while i < Json.Len(slots) && p.error.Len() == 0 {
             let s = jat(slots, i);
@@ -794,8 +1071,12 @@ pub fn skeleton_load(text: string) -> LoadResult {
                 break;
             }
             let col = parse_color(p, js(p, s, "color", "ffffffff"));
+            var attachment_name = "";
+            if (!bounded || jkind(Json.Get(s, "attachment")) != 0) {
+                attachment_name = js(p, s, "attachment", "");
+            }
             skel.slots.Push(new SlotDef {
-                name: name, bone: bi, attachment_name: js(p, s, "attachment", ""),
+                name: name, bone: bi, attachment_name: attachment_name,
                 color: col, blend: blend,
             });
             skel.draw_order.Push(skel.slots.Len() - 1);
@@ -811,6 +1092,7 @@ pub fn skeleton_load(text: string) -> LoadResult {
         }
         let skin_list: List<json> = List.New();
         if jkind(skins) == 4 {
+            if (bounded && Json.Len(skins) > 16) { return load_fail("spine43: skin limit"); }
             i = 0;
             while i < Json.Len(skins) {
                 skin_list.Push(jat(skins, i));
@@ -838,6 +1120,9 @@ pub fn skeleton_load(text: string) -> LoadResult {
                 var si: int64 = 0;
                 while si < slot_names.Len() && p.error.Len() == 0 {
                     let sn = slot_names.Get(si as int32);
+                    if (bounded && slot_index(skel, sn) < 0) {
+                        return load_fail("spine43: skin references unknown slot '" + sn + "'");
+                    }
                     let by_name = Json.Get(atts, sn);
                     if jkind(by_name) != 5 {
                         p_fail(p, "spine43: attachments of slot '" + sn + "' must be an object");
@@ -852,8 +1137,19 @@ pub fn skeleton_load(text: string) -> LoadResult {
                             p_fail(p, "spine43: attachment '" + an + "' must be an object");
                             break;
                         }
-                        let att = parse_attachment(p, obj, sn);
+                        p.attachments += 1;
+                        if (bounded && p.attachments > 512) { return load_fail("spine43: attachment limit"); }
+                        let att = parse_attachment(p, obj, sn, skel.bones.Len());
+                        if (p.error.Len() > 0) { return load_fail(p.error); }
+                        if (att.path == "" && att.name != "") { att.path = att.name; }
                         att.name = an;
+                        if (bounded) {
+                            if (att.path == "") { att.path = an; }
+                            if (!region_name(att.path)) { return load_fail("spine43: invalid attachment path"); }
+                            if (att.kind == "region" && (att.width <= 0.0 || att.height <= 0.0)) {
+                                return load_fail("spine43: region needs positive width and height");
+                            }
+                        }
                         skin.attachments.Push(att);
                         ai += 1;
                     }
@@ -871,6 +1167,7 @@ pub fn skeleton_load(text: string) -> LoadResult {
         if jkind(anims) != 5 {
             return load_fail("spine43: 'animations' must be an object");
         }
+        if (bounded && Json.Len(anims) > 64) { return load_fail("spine43: animation limit"); }
         let names = sorted_keys(anims);
         i = 0;
         while i < names.Len() && p.error.Len() == 0 {
@@ -899,6 +1196,12 @@ pub fn skeleton_load(text: string) -> LoadResult {
                     var ki: int64 = 0;
                     while ki < ch.keys.Len() {
                         let k = ch.keys.Get(ki as int32);
+                        if (bounded && ch.name == "scale") {
+                            let setup = skel.bones.Get(resolved as int32);
+                            if (Math.Abs(setup.scale_x * k.a) > 1000000.0 || Math.Abs(setup.scale_y * k.b) > 1000000.0) {
+                                return load_fail("spine43: effective keyed scale exceeds limit");
+                            }
+                        }
                         if k.time > anim.duration { anim.duration = k.time; }
                         ki += 1;
                     }
@@ -920,6 +1223,31 @@ pub fn skeleton_load(text: string) -> LoadResult {
 
 fn key_num(o: json, k: string, v: float64) { Json.Put(o, k, Json.FromF64(v)); }
 fn key_str(o: json, k: string, v: string) { Json.Put(o, k, Json.FromString(v)); }
+
+fn mesh_array(values: List<float64>) -> json {
+    let result = Json.Array();
+    var i: int64 = 0;
+    while (i < values.Len()) {
+        Json.Push(result, Json.FromF64(values.Get(i as int32)));
+        i += 1;
+    }
+    return result;
+}
+
+fn write_mesh(o: json, a: Attachment) {
+    if (a.width > 0.0) { key_num(o, "width", a.width); }
+    if (a.height > 0.0) { key_num(o, "height", a.height); }
+    Json.Put(o, "uvs", mesh_array(a.uvs));
+    let triangles = Json.Array();
+    var i: int64 = 0;
+    while (i < a.indices.Len()) {
+        Json.Push(triangles, Json.FromI64(a.indices.Get(i as int32)));
+        i += 1;
+    }
+    Json.Put(o, "triangles", triangles);
+    if (a.weights.Len() > 0) { Json.Put(o, "vertices", mesh_array(a.weights)); }
+    else { Json.Put(o, "vertices", mesh_array(a.vertices)); }
+}
 
 pub fn skeleton_to_json(skel: Skeleton) -> string {
     let root = Json.Object();
@@ -981,11 +1309,17 @@ pub fn skeleton_to_json(skel: Skeleton) -> string {
             let ao = Json.Object();
             key_str(ao, "type", a.kind);
             key_str(ao, "path", a.path);
-            key_num(ao, "x", a.x);
-            key_num(ao, "y", a.y);
-            key_num(ao, "width", a.width);
-            key_num(ao, "height", a.height);
-            key_num(ao, "rotation", a.rotation);
+            if (a.kind == "mesh") {
+                write_mesh(ao, a);
+            } else {
+                key_num(ao, "x", a.x);
+                key_num(ao, "y", a.y);
+                key_num(ao, "width", a.width);
+                key_num(ao, "height", a.height);
+                key_num(ao, "rotation", a.rotation);
+                key_num(ao, "scaleX", a.scale_x);
+                key_num(ao, "scaleY", a.scale_y);
+            }
             key_str(ao, "color", color_hex(a.color));
             Json.Put(slot_o, a.name, ao);
             Json.Put(atts, a.slot_name, slot_o);
@@ -1162,17 +1496,26 @@ pub fn pose_reset(pose: Pose, skel: Skeleton) {
     pose.error = "";
 }
 
-fn local_matrix(pose: Pose, l: LocalPose) -> bmath.Mat4 {
-    let r = bmath.rad(l.rotation);
-    let c = Math.Cos(r);
-    let s = Math.Sin(r);
+fn local_matrix(pose: Pose, l: LocalPose, relative: bool) -> bmath.Mat4 {
     let m = pose.local_m;
-    m.m.Set(0, c * l.scale_x - s * l.shear_y);
-    m.m.Set(1, s * l.scale_x + c * l.shear_y);
+    if (relative) {
+        let rx = bmath.rad(l.rotation + l.shear_x);
+        let ry = bmath.rad(l.rotation + l.shear_y);
+        m.m.Set(0, Math.Cos(rx) * l.scale_x);
+        m.m.Set(1, Math.Sin(rx) * l.scale_x);
+        m.m.Set(4, -Math.Sin(ry) * l.scale_y);
+        m.m.Set(5, Math.Cos(ry) * l.scale_y);
+    } else {
+        let r = bmath.rad(l.rotation);
+        let c = Math.Cos(r);
+        let s = Math.Sin(r);
+        m.m.Set(0, c * l.scale_x - s * l.shear_y);
+        m.m.Set(1, s * l.scale_x + c * l.shear_y);
+        m.m.Set(4, c * l.shear_x - s * l.scale_y);
+        m.m.Set(5, s * l.shear_x + c * l.scale_y);
+    }
     m.m.Set(2, 0.0);
     m.m.Set(3, 0.0);
-    m.m.Set(4, c * l.shear_x - s * l.scale_y);
-    m.m.Set(5, s * l.shear_x + c * l.scale_y);
     m.m.Set(6, 0.0);
     m.m.Set(7, 0.0);
     m.m.Set(8, 0.0);
@@ -1189,7 +1532,7 @@ fn local_matrix(pose: Pose, l: LocalPose) -> bmath.Mat4 {
 pub fn pose_update_world(pose: Pose, skel: Skeleton) {
     var i: int64 = 0;
     while i < skel.bones.Len() {
-        let lm = local_matrix(pose, pose.local.Get(i as int32));
+        let lm = local_matrix(pose, pose.local.Get(i as int32), skel.setup_relative);
         let parent = skel.bones.Get(i as int32).parent;
         if parent < 0 {
             mat_copy(pose.world.Get(i as int32), lm);
@@ -1208,8 +1551,9 @@ pub fn world_matrix(pose: Pose, skel: Skeleton, bone: int64) -> bmath.Mat4 {
 
 fn angle_delta(from: float64, to: float64) -> float64 {
     var d = to - from;
-    while d > 180.0 { d -= 360.0; }
-    while d < -180.0 { d += 360.0; }
+    // Preserve the sign of exact half-turns; never subtract in a loop.
+    if (d > 180.0) { d -= Math.Ceil((d - 180.0) / 360.0) * 360.0; }
+    if (d < -180.0) { d += Math.Ceil((-180.0 - d) / 360.0) * 360.0; }
     return d;
 }
 
@@ -1255,6 +1599,41 @@ fn sample_channel(ch: Channel, time: float64) -> [float64] {
         i += 1;
     }
     return [last.a, last.b];
+}
+
+// Bounded input retains the exported offsets. Each active channel targets
+// setup, not the previous frame or a lower track's already-animated value.
+fn sample_relative(skel: Skeleton, anim: Animation, time: float64, out: Pose, weight: int64) {
+    if (weight <= 0) { return; }
+    let alpha = weight as float64 / (S43_ALPHA_ONE as float64);
+    var i: int64 = 0;
+    while (i < anim.bones.Len()) {
+        let ab = anim.bones.Get(i as int32);
+        let setup = skel.bones.Get(ab.bone as int32);
+        let l = out.local.Get(ab.bone as int32);
+        var ci: int64 = 0;
+        while (ci < ab.channels.Len()) {
+            let ch = ab.channels.Get(ci as int32);
+            ci += 1;
+            if (ch.keys.Len() == 0 || time < ch.keys.Get(0).time) { continue; }
+            let v = sample_channel(ch, time);
+            if (ch.name == "translate") {
+                l.x += (setup.x + v[0] - l.x) * alpha;
+                l.y += (setup.y + v[1] - l.y) * alpha;
+            } else if (ch.name == "rotate") {
+                let target = setup.rotation + v[0];
+                if (weight == S43_ALPHA_ONE) { l.rotation = target; }
+                else { l.rotation += angle_delta(l.rotation, target) * alpha; }
+            } else if (ch.name == "scale") {
+                l.scale_x += (setup.scale_x * v[0] - l.scale_x) * alpha;
+                l.scale_y += (setup.scale_y * v[1] - l.scale_y) * alpha;
+            } else if (ch.name == "shear") {
+                l.shear_x += (setup.shear_x + v[0] - l.shear_x) * alpha;
+                l.shear_y += (setup.shear_y + v[1] - l.shear_y) * alpha;
+            }
+        }
+        i += 1;
+    }
 }
 
 fn sample_animation(skel: Skeleton, anim: Animation, time: float64, out: Pose) {
@@ -1358,12 +1737,463 @@ pub fn state_sample(st: State, skel: Skeleton) -> bool {
             } else if time > anim.duration {
                 time = anim.duration;
             }
-            sample_animation(skel, anim, time, st.scratch);
-            pose_blend(st.pose, st.scratch, alpha_to_fixed(t.alpha));
+            if (skel.setup_relative) {
+                sample_relative(skel, anim, time, st.pose, alpha_to_fixed(t.alpha));
+            } else {
+                sample_animation(skel, anim, time, st.scratch);
+                pose_blend(st.pose, st.scratch, alpha_to_fixed(t.alpha));
+            }
         }
         i += 1;
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// One straight-alpha PNG page. Only the page is a file name; a region is a
+// logical key. The caller must check the decoded PNG against width/height.
+// ---------------------------------------------------------------------------
+
+pub class Rect {
+    left: int64;
+    top: int64;
+    width: int64;
+    height: int64;
+}
+
+pub class Sheet {
+    ok: bool;
+    error: string;
+    page: string;
+    width: int64;
+    height: int64;
+    rects: Map<string, Rect>;
+}
+
+fn invalid_sheet(error: string) -> Sheet {
+    return new Sheet {
+        ok: false, error: "spine43 atlas: " + error,
+        page: "", width: 0, height: 0, rects: Map.New(),
+    };
+}
+
+fn digits_only(s: string) -> bool {
+    if (s == "") { return false; }
+    let buf = s.AsBytes();
+    var i: int64 = 0;
+    while (i < buf.Len()) {
+        let n = buf[i as int32];
+        if (n < 48 || n > 57) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn safe_page(s: string) -> bool {
+    if (s.Len() > 128 || s.StartsWith(".") || s.Contains("..") || !s.ToLower().EndsWith(".png")) {
+        return false;
+    }
+    let valid = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-";
+    var i: int64 = 0;
+    while (i < s.Len()) {
+        if (!valid.Contains(s.Substr(i as int32, 1))) { return false; }
+        i += 1;
+    }
+    let parts = s.ToLower().Split(".");
+    let stem = parts[0];
+    if (stem == "con" || stem == "aux" || stem == "prn" || stem == "nul") { return false; }
+    if ((stem.StartsWith("com") || stem.StartsWith("lpt")) && stem.Len() == 4) {
+        if (digits_only(stem.Substr(3, 1))) { return false; }
+    }
+    return true;
+}
+
+fn region_name(s: string) -> bool {
+    if (s == "" || s.Len() > 256 || s.StartsWith(".") || s.StartsWith("/") || s.EndsWith("/")
+        || s.Contains("..") || s.Contains("/.") || s.Contains("//") || s.Trim() != s) { return false; }
+    let buf = s.AsBytes();
+    var i: int64 = 0;
+    while (i < buf.Len()) {
+        let ch = buf[i as int32];
+        if (ch < 32 || ch == 127 || ch == 58 || ch == 92) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// Decimal, non-negative and short enough that conversion and addition cannot
+// overflow. Empty result denotes invalid syntax, never a zero rectangle.
+fn dimensions(raw: string, count: int64) -> List<int64> {
+    let values: List<int64> = List.New();
+    let fields = raw.Split(",");
+    if (fields.Len() != count) { return values; }
+    var i: int64 = 0;
+    while (i < count) {
+        let field = fields[i as int32].Trim();
+        if (field.Len() > 5 || !digits_only(field)) {
+            values.Clear();
+            return values;
+        }
+        values.Push(ParseI64(field));
+        i += 1;
+    }
+    return values;
+}
+
+fn page_info(sheet: Sheet, fields: Map<string, string>) -> string {
+    if (!fields.Has("size")) { return "missing page size"; }
+    let size = dimensions(fields.Get("size"), 2);
+    if (size.Len() != 2) { return "invalid page size"; }
+    sheet.width = size.Get(0);
+    sheet.height = size.Get(1);
+    if (sheet.width < 1 || sheet.height < 1 || sheet.width > 8192 || sheet.height > 8192) {
+        return "page dimensions outside 1..8192";
+    }
+    if (fields.Has("pma") && fields.Get("pma") != "false") { return "premultiplied alpha unsupported"; }
+    if (fields.Has("repeat") && fields.Get("repeat") != "none") { return "page repeat unsupported"; }
+    if (fields.Has("format") && fields.Get("format") != "RGBA8888") { return "page format unsupported"; }
+    if (fields.Has("scale") && fields.Get("scale") != "1" && fields.Get("scale") != "1.0") {
+        return "page scale unsupported";
+    }
+    if (fields.Has("filter")) {
+        let filters = fields.Get("filter").Split(",");
+        if (filters.Len() != 2) { return "invalid page filter"; }
+        var i: int64 = 0;
+        while (i < 2) {
+            let f = filters[i as int32].Trim();
+            if (f != "Linear" && f != "Nearest") { return "page filter unsupported"; }
+            i += 1;
+        }
+    }
+    return "";
+}
+
+fn region_info(sheet: Sheet, name: string, fields: Map<string, string>) -> string {
+    if (fields.Has("rotate") && fields.Get("rotate") != "0" && fields.Get("rotate") != "false") {
+        return "rotated region unsupported";
+    }
+    if (fields.Has("index")) {
+        let index = fields.Get("index");
+        if (index != "-1" && (index.Len() > 5 || !digits_only(index))) { return "invalid region index"; }
+    }
+    let rect = new Rect { left: 0, top: 0, width: 0, height: 0 };
+    if (fields.Has("bounds")) {
+        if (fields.Has("xy") || fields.Has("size")) { return "ambiguous region bounds"; }
+        let b = dimensions(fields.Get("bounds"), 4);
+        if (b.Len() != 4) { return "invalid region bounds"; }
+        rect.left = b.Get(0);
+        rect.top = b.Get(1);
+        rect.width = b.Get(2);
+        rect.height = b.Get(3);
+    } else {
+        if (!fields.Has("xy") || !fields.Has("size")) { return "missing region bounds"; }
+        let xy = dimensions(fields.Get("xy"), 2);
+        let size = dimensions(fields.Get("size"), 2);
+        if (xy.Len() != 2 || size.Len() != 2) { return "invalid region xy/size"; }
+        rect.left = xy.Get(0);
+        rect.top = xy.Get(1);
+        rect.width = size.Get(0);
+        rect.height = size.Get(1);
+    }
+    if (rect.width == 0 || rect.height == 0 || rect.left + rect.width > sheet.width
+        || rect.top + rect.height > sheet.height) { return "empty or out-of-page region"; }
+    if (fields.Has("offsets")) {
+        if (fields.Has("orig") || fields.Has("offset")) { return "ambiguous offsets"; }
+        let o = dimensions(fields.Get("offsets"), 4);
+        if (o.Len() != 4 || o.Get(0) != 0 || o.Get(1) != 0 || o.Get(2) != rect.width || o.Get(3) != rect.height) {
+            return "invalid or trimmed region offsets unsupported";
+        }
+    }
+    if (fields.Has("orig")) {
+        let o = dimensions(fields.Get("orig"), 2);
+        if (o.Len() != 2 || o.Get(0) != rect.width || o.Get(1) != rect.height) {
+            return "invalid or trimmed region orig unsupported";
+        }
+    }
+    if (fields.Has("offset")) {
+        let o = dimensions(fields.Get("offset"), 2);
+        if (o.Len() != 2 || o.Get(0) != 0 || o.Get(1) != 0) {
+            return "invalid or trimmed region offset unsupported";
+        }
+    }
+    sheet.rects.Set(name, rect);
+    return "";
+}
+
+pub fn atlas_load(text: string) -> Sheet {
+    if (text.Len() > 65536 || text.AsBytes().Len() > 65536) { return invalid_sheet("exceeds 64 KiB"); }
+    let sheet = new Sheet { ok: false, error: "", page: "", width: 0, height: 0, rects: Map.New() };
+    let lines = text.Split("\n");
+    if (lines.Len() > 4096) { return invalid_sheet("line limit"); }
+    var name = "";
+    var ended = false;
+    var fields: Map<string, string> = Map.New();
+    var i: int64 = 0;
+    while (i < lines.Len()) {
+        let raw = lines[i as int32];
+        i += 1;
+        if (raw.Len() > 512) { return invalid_sheet("line too long"); }
+        let line = raw.Trim();
+        if (line == "") {
+            if (sheet.page != "") { ended = true; }
+            continue;
+        }
+        if (ended) { return invalid_sheet("multiple pages unsupported"); }
+        if (sheet.page == "") {
+            if (!safe_page(line)) { return invalid_sheet("unsafe or invalid PNG page name"); }
+            sheet.page = line;
+            continue;
+        }
+        if (!line.Contains(":")) {
+            var issue = "";
+            if (name == "") { issue = page_info(sheet, fields); }
+            else { issue = region_info(sheet, name, fields); }
+            if (issue != "") { return invalid_sheet(issue); }
+            if (!region_name(line)) { return invalid_sheet("invalid region name"); }
+            if (sheet.rects.Has(line)) { return invalid_sheet("duplicate region: " + line); }
+            if (sheet.rects.Len() >= 512) { return invalid_sheet("region limit"); }
+            name = line;
+            fields = Map.New();
+            continue;
+        }
+        let pair = line.Split(":");
+        if (pair.Len() != 2 || pair[1].Trim() == "") { return invalid_sheet("malformed field"); }
+        let key = pair[0].Trim();
+        if (fields.Has(key)) { return invalid_sheet("duplicate field: " + key); }
+        if (name == "") {
+            if (key != "size" && key != "pma" && key != "filter" && key != "format" && key != "repeat" && key != "scale") {
+                return invalid_sheet("unsupported page field: " + key);
+            }
+        } else if (key != "bounds" && key != "offsets" && key != "rotate" && key != "xy"
+            && key != "size" && key != "orig" && key != "offset" && key != "index") {
+            return invalid_sheet("unsupported region field: " + key);
+        }
+        fields.Set(key, pair[1].Trim());
+    }
+    if (name == "") { return invalid_sheet("missing regions"); }
+    let issue = region_info(sheet, name, fields);
+    if (issue != "") { return invalid_sheet(issue); }
+    sheet.ok = true;
+    return sheet;
+}
+
+pub class MeshPoint {
+    x: float64;
+    y: float64;
+    u: float64;
+    v: float64;
+    bones: List<int64>;
+    weights: List<float64>;
+}
+
+pub class Quad {
+    points: List<MeshPoint>;
+    indices: List<int64>;
+    slot: int64;
+    left: int64;
+    top: int64;
+    width: int64;
+    height: int64;
+    rgb: int64;
+    alpha: int64;
+    x: float64;
+    y: float64;
+    xx: float64;
+    xy: float64;
+    yx: float64;
+    yy: float64;
+}
+
+pub class Batch {
+    ok: bool;
+    error: string;
+    items: List<Quad>;
+}
+
+fn batch_fail(batch: Batch, error: string) -> bool {
+    batch.items.Clear();
+    batch.ok = false;
+    batch.error = "spine43 regions: " + error;
+    return false;
+}
+
+fn tint(a: int64, b: int64, unit: int64) -> int64 {
+    return (a / unit % 256) * (b / unit % 256) / 255;
+}
+
+fn world_range(v: float64) -> bool {
+    return v >= -10000000.0 && v <= 10000000.0;
+}
+
+fn transform_region(q: Quad, att: Attachment, bone: bmath.Mat4) -> bool {
+    let m = bone.m;
+    let angle = bmath.rad(att.rotation);
+    let c = Math.Cos(angle);
+    let s = Math.Sin(angle);
+    let hw = att.width * att.scale_x * 0.5;
+    let hh = att.height * att.scale_y * 0.5;
+    // Column-major affine matrix. Only the center includes translation.
+    q.x = m.Get(12) + m.Get(0) * att.x + m.Get(4) * att.y;
+    q.y = m.Get(13) + m.Get(1) * att.x + m.Get(5) * att.y;
+    q.xx = (m.Get(0) * c + m.Get(4) * s) * hw;
+    q.xy = (m.Get(1) * c + m.Get(5) * s) * hw;
+    q.yx = (m.Get(4) * c - m.Get(0) * s) * hh;
+    q.yy = (m.Get(5) * c - m.Get(1) * s) * hh;
+    return world_range(q.x) && world_range(q.y) && world_range(q.xx)
+        && world_range(q.xy) && world_range(q.yx) && world_range(q.yy);
+}
+
+// A point belongs to the batch, not the imported asset. Keep the influences
+// for inspection even if the source attachment or its lists change later.
+pub fn influence(point: MeshPoint, bone: int64) -> float64 {
+    var i: int32 = 0;
+    while (i < point.bones.Len()) {
+        if (point.bones.Get(i) == bone) { return point.weights.Get(i); }
+        i += 1;
+    }
+    return 0.0;
+}
+
+fn accumulate(point: MeshPoint, pose: Pose, id: int64, x: float64, y: float64, weight: float64) {
+    let m = pose.world.Get(id as int32).m;
+    point.x += (m.Get(0) * x + m.Get(4) * y + m.Get(12)) * weight;
+    point.y += (m.Get(1) * x + m.Get(5) * y + m.Get(13)) * weight;
+    point.bones.Push(id);
+    point.weights.Push(weight);
+}
+
+fn transform_mesh(q: Quad, att: Attachment, pose: Pose, bone: int64) -> bool {
+    let count = att.uvs.Len() / 2;
+    if (!mesh_uvs_valid(att.uvs) || !mesh_indices_valid(att.indices, count)) { return false; }
+    let weights = att.weights;
+    if (weights.Len() > 0) {
+        if (att.vertices.Len() != 0 || !mesh_weights_valid(weights, count, pose.world.Len())) { return false; }
+    } else if (att.vertices.Len() != att.uvs.Len()) { return false; }
+
+    var i: int32 = 0;
+    var cursor: int32 = 0;
+    while (i < count) {
+        if (i == q.points.Len()) {
+            q.points.Push(new MeshPoint { x: 0.0, y: 0.0, u: 0.0, v: 0.0, bones: List.New(), weights: List.New() });
+        }
+        let point = q.points.Get(i);
+        point.x = 0.0;
+        point.y = 0.0;
+        point.bones.Clear();
+        point.weights.Clear();
+        let pair = (i * 2) as int32;
+        point.u = att.uvs.Get(pair);
+        point.v = att.uvs.Get((pair + 1) as int32);
+        if (weights.Len() == 0) {
+            let x = att.vertices.Get(pair);
+            let y = att.vertices.Get((pair + 1) as int32);
+            if (!(Math.Abs(x) <= 1000000.0 && Math.Abs(y) <= 1000000.0)) { return false; }
+            accumulate(point, pose, bone, x, y, 1.0);
+        } else {
+            var n = weights.Get(cursor) as int64;
+            cursor += 1;
+            while (n > 0) {
+                let id = weights.Get(cursor) as int64;
+                accumulate(point, pose, id, weights.Get((cursor + 1) as int32),
+                    weights.Get((cursor + 2) as int32), weights.Get((cursor + 3) as int32));
+                cursor += 4;
+                n -= 1;
+            }
+        }
+        if (!world_range(point.x) || !world_range(point.y)) { return false; }
+        i += 1;
+    }
+    while (q.points.Len() > count) { q.points.Remove((q.points.Len() - 1) as int32); }
+    q.indices.Clear();
+    i = 0;
+    while (i < att.indices.Len()) {
+        q.indices.Push(att.indices.Get(i));
+        i += 1;
+    }
+    q.x = 0.0; q.y = 0.0; q.xx = 0.0; q.xy = 0.0; q.yx = 0.0; q.yy = 0.0;
+    return true;
+}
+
+pub fn surfaces_into(skel: Skeleton, pose: Pose, sheet: Sheet, batch: Batch) -> bool {
+    return sample_batch(skel, pose, sheet, batch, true);
+}
+
+pub fn surfaces(skel: Skeleton, pose: Pose, sheet: Sheet) -> Batch {
+    let batch = new Batch { ok: false, error: "", items: List.New() };
+    surfaces_into(skel, pose, sheet, batch);
+    return batch;
+}
+
+// Reuse the output list and its quads across calls. A binding failure clears
+// the entire list so consumers cannot draw a stale or partial skeleton.
+pub fn regions_into(skel: Skeleton, pose: Pose, sheet: Sheet, batch: Batch) -> bool {
+    return sample_batch(skel, pose, sheet, batch, false);
+}
+
+fn sample_batch(skel: Skeleton, pose: Pose, sheet: Sheet, batch: Batch, meshes: bool) -> bool {
+    if (!sheet.ok) { return batch_fail(batch, sheet.error); }
+    if (pose.local.Len() != skel.bones.Len() || pose.world.Len() != skel.bones.Len()) {
+        return batch_fail(batch, "pose size mismatch");
+    }
+    pose_update_world(pose, skel);
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while (i < skel.draw_order.Len()) {
+        let id = skel.draw_order.Get(i as int32);
+        i += 1;
+        let slot = skel.slots.Get(id as int32);
+        if (slot.attachment_name == "") { continue; }
+        let att = attachment_at(skel, id, slot.attachment_name);
+        if (!att.found) { return batch_fail(batch, "missing attachment in slot " + slot.name); }
+        if (att.kind == "mesh") {
+            if (!meshes) { return batch_fail(batch, "mesh requires surfaces_into: " + slot.name); }
+        } else if (att.kind != "region" || att.width <= 0.0 || att.height <= 0.0) {
+            return batch_fail(batch, "invalid attachment size in slot " + slot.name);
+        }
+        var path = att.path;
+        if (path == "") { path = att.name; }
+        if (!sheet.rects.Has(path)) { return batch_fail(batch, "missing atlas region: " + path); }
+        let rect = sheet.rects.Get(path);
+        if (n == batch.items.Len()) {
+            batch.items.Push(new Quad {
+                points: List.New(), indices: List.New(),
+                slot: 0, left: 0, top: 0, width: 0, height: 0, rgb: 0, alpha: 0,
+                x: 0.0, y: 0.0, xx: 0.0, xy: 0.0, yx: 0.0, yy: 0.0,
+            });
+        }
+        let q = batch.items.Get(n as int32);
+        q.slot = id;
+        q.left = rect.left;
+        q.top = rect.top;
+        q.width = rect.width;
+        q.height = rect.height;
+        q.rgb = tint(slot.color, att.color, 16777216) * 65536
+            + tint(slot.color, att.color, 65536) * 256 + tint(slot.color, att.color, 256);
+        q.alpha = tint(slot.color, att.color, 1);
+        if (slot.bone < 0 || slot.bone >= pose.world.Len()) { return batch_fail(batch, "invalid bone: " + slot.name); }
+        if (att.kind == "mesh") {
+            if (!transform_mesh(q, att, pose, slot.bone)) {
+                return batch_fail(batch, "invalid mesh or world transform out of range in slot " + slot.name);
+            }
+        } else {
+            q.points.Clear();
+            q.indices.Clear();
+            if (!transform_region(q, att, pose.world.Get(slot.bone as int32))) {
+                return batch_fail(batch, "world transform out of range in slot " + slot.name);
+            }
+        }
+        n += 1;
+    }
+    while (batch.items.Len() > n) { batch.items.Remove((batch.items.Len() - 1) as int32); }
+    batch.ok = true;
+    batch.error = "";
+    return true;
+}
+
+pub fn regions(skel: Skeleton, pose: Pose, sheet: Sheet) -> Batch {
+    let batch = new Batch { ok: false, error: "", items: List.New() };
+    regions_into(skel, pose, sheet, batch);
+    return batch;
 }
 
 // ---------------------------------------------------------------------------
@@ -1497,7 +2327,7 @@ pub fn render(skel: Skeleton, pose: Pose, img: image.Image, atlas: Atlas) -> Ren
             continue;
         }
         let att = attachment_at(skel, si, slot.attachment_name);
-        if !att.found || att.width <= 0.0 || att.height <= 0.0 {
+        if !att.found || att.kind != "region" || att.width <= 0.0 || att.height <= 0.0 {
             d += 1;
             continue;
         }
@@ -1517,8 +2347,8 @@ pub fn render(skel: Skeleton, pose: Pose, img: image.Image, atlas: Atlas) -> Ren
         var i: int64 = 0;
         while i < 4 {
             let c = corners.Get(i as int32);
-            let lx = c.x * ca - c.y * sa + att.x;
-            let ly = c.x * sa + c.y * ca + att.y;
+            let lx = c.x * att.scale_x * ca - c.y * att.scale_y * sa + att.x;
+            let ly = c.x * att.scale_x * sa + c.y * att.scale_y * ca + att.y;
             pts.Push(bmath.mat4_point(m, bmath.v3(lx, ly, 0.0)));
             uvs.Push(bmath.v2(att.u0 + (c.x + half_w) / att.width * (att.u1 - att.u0),
                                att.v0 + (c.y + half_h) / att.height * (att.v1 - att.v0)));

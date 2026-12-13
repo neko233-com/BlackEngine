@@ -1,0 +1,166 @@
+// Optional VFX1 drawing backend. Never holds a reference to the simulation.
+import "../core/bmath.wang" as math3;
+import "../core/image.wang" as img;
+import "../core/scene.wang" as scene;
+@version("1")
+
+pub class Quad {
+    left:int64; top:int64; right:int64; bottom:int64;
+    rgb:int64; alpha:int64; depth:float64;
+}
+
+pub class View {
+    width:int64; height:int64;
+    left:int64; top:int64; right:int64; bottom:int64;
+    anchor_x:int64; anchor_y:int64;
+    camera:scene.Camera;
+    count:int32;
+    items:List<Quad>; order:List<int32>; scratch:List<int32>;
+}
+
+pub fn VfxView(width:int64,height:int64)->View {
+    return new View{width:width,height:height,left:0,top:0,right:width,bottom:height,
+        anchor_x:width/2,anchor_y:height/2,camera:scene.camera_default(),
+        count:0,items:List.New(),order:List.New(),scratch:List.New()};
+}
+
+fn finite(x:float64)->bool {
+    return x>=-1000000000.0 && x<=1000000000.0;
+}
+fn valid_vec(p:math3.Vec3)->bool {return finite(p.x) && finite(p.y) && finite(p.z);}
+fn valid_camera(cam:scene.Camera)->bool {
+    if(!valid_vec(cam.position) || !valid_vec(cam.target) || !valid_vec(cam.up)){return false;}
+    if(!(cam.near>=0.001 && cam.far>cam.near && cam.far<=1000000000.0 && cam.fov_deg>=1.0 && cam.fov_deg<=179.0)){return false;}
+    let front=math3.v3_sub(cam.target,cam.position);
+    return math3.v3_len(front)>0.000001 && math3.v3_len(math3.v3_cross(math3.v3_norm(front),cam.up))>0.000001;
+}
+fn valid(v:View,stream:List<float64>)->bool {
+    if(v.width<=0 || v.width>16384 || v.height<=0 || v.height>16384 || v.left<0 || v.top<0 ||
+    v.right>v.width || v.bottom>v.height || v.left>v.right || v.top>v.bottom ||
+    v.anchor_x< -1000000000 || v.anchor_x>1000000000 || v.anchor_y< -1000000000 || v.anchor_y>1000000000){return false;}
+    let n=stream.Len();
+    if(n==0){return true;}
+    if(n>28672 || n%7!=0){return false;}
+    let space=stream.Get(0);
+    if(space!=0.0 && space!=1.0){return false;}
+    if(space==0.0 && !valid_camera(v.camera)){return false;}
+    var i:int32=0;
+    while(i<n){
+        let z=stream.Get(i+3);let d=stream.Get(i+4);
+        let rgb=stream.Get(i+5);let a=stream.Get(i+6);
+        if(stream.Get(i)!=space || !finite(stream.Get(i+1)) || !finite(stream.Get(i+2)) || !finite(z) ||
+        (space==1.0 && z!=0.0) || !(d>0.0 && d<=16384.0 && a>=0.0 && a<=1.0 && rgb>=0.0 && rgb<=16777215.0)){return false;}
+        let packed=rgb as int64;
+        if((packed as float64)!=rgb){return false;}
+        i+=7;
+    }
+    return true;
+}
+
+// Bottom-up stable merge of indices. One retained high-water allocation per
+// visible particle, no particle reordering or floating sort in VFX1 itself.
+fn order_depth(v:View){
+    var span:int32=1;
+    while(span<v.count){
+        var lo:int32=0;
+        while(lo<v.count){
+            var mid=lo+span;
+            var hi=lo+span*2;
+            if(mid>v.count){mid=v.count;}
+            if(hi>v.count){hi=v.count;}
+            var a=lo;var b=mid;var k=lo;
+            while(k<hi){
+                var from_left=b>=hi;
+                if(a<mid && b<hi){
+                    from_left=v.items.Get(v.order.Get(a)).depth>=v.items.Get(v.order.Get(b)).depth;
+                }
+                if(from_left){v.scratch.Set(k,v.order.Get(a));a+=1;}
+                else{v.scratch.Set(k,v.order.Get(b));b+=1;}
+                k+=1;
+            }
+            lo=hi;
+        }
+        let before=v.order;v.order=v.scratch;v.scratch=before;
+        span*=2;
+    }
+}
+fn append_quad(v:View,x:float64,y:float64,d:float64,depth:float64,color:int64,opacity:float64){
+    let alpha=Math.Round(opacity*255.0) as int64;
+    if(alpha<=0){return;}
+    let size=Math.Max(d,1.0);
+    let x0=Math.Round(x-size*0.5) as int64;
+    let y0=Math.Round(y-size*0.5) as int64;
+    let side=Math.Round(size) as int64;
+    let l=Math.Imax(x0,v.left);let t=Math.Imax(y0,v.top);
+    let r=Math.Imin(x0+side,v.right);let b=Math.Imin(y0+side,v.bottom);
+    if(l>=r || t>=b){return;}
+    if(v.items.Len()<=v.count){
+        v.items.Push(new Quad{left:0,top:0,right:0,bottom:0,rgb:0,alpha:0,depth:0.0});
+        v.order.Push(0);v.scratch.Push(0);
+    }
+    let q=v.items.Get(v.count);
+    q.left=l;q.top=t;q.right=r;q.bottom=b;q.alpha=alpha;q.rgb=color;q.depth=depth;
+    v.order.Set(v.count,v.count);
+    v.count+=1;
+}
+pub fn VfxPrepare(v:View,stream:List<float64>)->bool {
+    if(!valid(v,stream)){return false;}
+    v.count=0;
+    if(stream.Len()==0 || v.right==v.left || v.top==v.bottom){return true;}
+    var i:int32=0;
+    if(stream.Get(0)==1.0){
+        while(i<stream.Len()){
+            append_quad(v,stream.Get(i+1)+(v.anchor_x as float64),stream.Get(i+2)+(v.anchor_y as float64),
+            stream.Get(i+4),0.0,stream.Get(i+5) as int64,stream.Get(i+6));
+            i+=7;
+        }
+        return true;
+    }
+    let cam=v.camera;
+    let m=math3.mat4_look_at(cam.position,cam.target,cam.up).m;
+    let focal=(v.height as float64)*0.5/Math.Tan(math3.rad(cam.fov_deg)*0.5);
+    while(i<stream.Len()){
+        let x=stream.Get(i+1);let y=stream.Get(i+2);let z=stream.Get(i+3);
+        let depth=-(m.Get(2)*x+m.Get(6)*y+m.Get(10)*z+m.Get(14));
+        if(depth>=cam.near && depth<=cam.far){
+            let scale=focal/depth;
+            let sx=(v.width as float64)*0.5+scale*(m.Get(0)*x+m.Get(4)*y+m.Get(8)*z+m.Get(12));
+            let sy=(v.height as float64)*0.5-scale*(m.Get(1)*x+m.Get(5)*y+m.Get(9)*z+m.Get(13));
+            append_quad(v,sx,sy,stream.Get(i+4)*scale,depth,stream.Get(i+5) as int64,stream.Get(i+6));
+        }
+        i+=7;
+    }
+    order_depth(v);
+    return true;
+}
+pub fn VfxQuad(v:View,index:int32)->Quad {
+    Assert(index>=0 && index<v.count);
+    return v.items.Get(v.order.Get(index));
+}
+
+// Software RGB reference: preserve the opaque depth plane and draw only
+// the already-clipped coverage. Return fragment count, including overdraw.
+pub fn VfxPaint(v:View,target:img.Image,additive:bool)->int64 {
+    if(target.w!=v.width || target.h!=v.height){return -1;}
+    var i:int32=0;var count:int64=0;
+    while(i<v.count){
+        let q=VfxQuad(v,i);
+        let r=q.rgb/65536;let g=q.rgb/256%256;let b=q.rgb%256;
+        var y=q.top;
+        while(y<q.bottom){
+            var x=q.left;
+            while(x<q.right){
+                if(additive){
+                    let c=img.get_pixel(target,x,y);
+                    img.plot(target,x,y,Math.Imin(255,c/65536+r*q.alpha/255),
+                    Math.Imin(255,c/256%256+g*q.alpha/255),Math.Imin(255,c%256+b*q.alpha/255));
+                }else{img.blend(target,x,y,r,g,b,q.alpha);}
+                x+=1;
+            }
+            y+=1;
+        }
+        count+=(q.right-q.left)*(q.bottom-q.top);
+        i+=1;
+    }
+    return count;
+}

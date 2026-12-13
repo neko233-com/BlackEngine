@@ -65,6 +65,7 @@ pub class AudioSource {
     id: int64;          // mixer voice id, reused by the mixer free stack
     clip: int64;        // clip id
     clip_index: int64;  // resolved index into AudioSystem.clips
+    pcm: List<int64>;   // pinned when play starts, independent of later replacements
     looping: bool;
     volume: int64;      // Q15 gain
     pitch: int64;       // Q16 step
@@ -101,6 +102,7 @@ pub class AudioSystem {
     capacity: int64;
     max_frames: int64;
     clips: List<AudioClip>;
+    silence: List<int64>; // shared empty reference for idle voices
     sources: List<AudioSource>;    // parallel to mixer voices, preallocated
     bus_gain: List<int64>;         // Q15, one per mixer bus
     listener: AudioListener;
@@ -228,10 +230,11 @@ pub fn AudioNew(capacity: int64, max_frames: int64) -> AudioSystem {
     let m = mixer.mixer_new(cap);
 
     let sources: List<AudioSource> = List.New();
+    let silence: List<int64> = List.New();
     var i: int64 = 0;
     while i < cap {
         sources.Push(new AudioSource {
-            id: i, clip: -1, clip_index: -1, looping: false,
+            id: i, clip: -1, clip_index: -1, pcm: silence, looping: false,
             volume: PCM_ONE, pitch: POS_ONE, pan: 0, position: 0,
             bus: 1, spatial: false, x: 0, y: 0, z: 0,
         });
@@ -257,6 +260,7 @@ pub fn AudioNew(capacity: int64, max_frames: int64) -> AudioSystem {
         capacity: cap,
         max_frames: mf,
         clips: List.New(),
+        silence: silence,
         sources: sources,
         bus_gain: bus_gain,
         listener: new AudioListener {
@@ -279,11 +283,24 @@ pub fn AudioNew(capacity: int64, max_frames: int64) -> AudioSystem {
 
 // ---- clips -----------------------------------------------------------------
 pub fn AudioLoadClip(s: AudioSystem, id: int64, sample_rate: int64, pcm: List<int64>) -> int64 {
+    return store_clip(s, id, sample_rate, pcm, false);
+}
+
+pub fn AudioReplaceClip(s: AudioSystem, id: int64, sample_rate: int64, pcm: List<int64>) -> int64 {
+    return store_clip(s, id, sample_rate, pcm, true);
+}
+
+fn store_clip(s: AudioSystem, id: int64, sample_rate: int64, pcm: List<int64>, replace: bool) -> int64 {
     if id < 0 || sample_rate <= 0 {
         sys_err(s, AUDIO_ERR_BAD_CLIP, "audio: invalid clip id or sample rate");
         return -1;
     }
-    if find_clip(s, id) >= 0 {
+    let ci = find_clip(s, id);
+    if replace && ci < 0 {
+        sys_err(s, AUDIO_ERR_BAD_CLIP, "audio: unknown clip id");
+        return -1;
+    }
+    if !replace && ci >= 0 {
         sys_err(s, AUDIO_ERR_DUP_CLIP, "audio: duplicate clip id");
         return -1;
     }
@@ -297,8 +314,13 @@ pub fn AudioLoadClip(s: AudioSystem, id: int64, sample_rate: int64, pcm: List<in
         sys_err(s, AUDIO_ERR_BAD_CLIP, "audio: empty PCM clip");
         return -1;
     }
-    s.clips.Push(new AudioClip { id: id, sample_rate: sample_rate, pcm: data });
-    s.total_clips += 1;
+    let clip = new AudioClip { id: id, sample_rate: sample_rate, pcm: data };
+    if replace {
+        s.clips.Set(ci as int32, clip);
+    } else {
+        s.clips.Push(clip);
+        s.total_clips += 1;
+    }
     sys_err(s, AUDIO_OK, "");
     return id;
 }
@@ -323,6 +345,7 @@ pub fn AudioPlay(s: AudioSystem, clip_id: int64, bus: int64, looping: bool) -> i
     src.id = id;
     src.clip = clip_id;
     src.clip_index = ci;
+    src.pcm = s.clips.Get(ci as int32).pcm;
     src.looping = looping;
     src.volume = PCM_ONE;
     src.pitch = POS_ONE;
@@ -344,6 +367,7 @@ pub fn AudioStop(s: AudioSystem, id: int64) -> bool {
         return false;
     }
     mixer.voice_stop(s.mixer, id);
+    s.sources.Get(id as int32).pcm = s.silence;
     s.total_stopped += 1;
     sys_err(s, AUDIO_OK, "");
     return true;
@@ -457,8 +481,7 @@ pub fn AudioMix(s: AudioSystem, frames: int64) -> List<int64> {
                 let src = s.sources.Get(v as int32);
                 let ci = src.clip_index;
                 if ci >= 0 && ci < s.clips.Len() {
-                    let clip = s.clips.Get(ci as int32);
-                    let len_shift = clip.pcm.Len() * POS_ONE;
+                    let len_shift = src.pcm.Len() * POS_ONE;
                     var pos = src.position;
                     if pos < 0 { pos = 0; }
                     if pos >= len_shift {
@@ -466,13 +489,14 @@ pub fn AudioMix(s: AudioSystem, frames: int64) -> List<int64> {
                             pos = pos % len_shift;
                         } else {
                             mixer.voice_stop(s.mixer, v);
+                            src.pcm = s.silence;
                             s.total_stopped += 1;
                             pos = -1;
                         }
                     }
                     if pos >= 0 {
                         let idx = pos / POS_ONE;
-                        let sample = clip.pcm.Get(idx as int32);
+                        let sample = src.pcm.Get(idx as int32);
                         let pan = effective_pan(s, src);
                         var pl: int64 = PCM_ONE;
                         var pr: int64 = PCM_ONE;

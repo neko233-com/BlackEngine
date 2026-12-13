@@ -11,8 +11,7 @@
 //
 // Explicit failure: no silent fallback. When the Vulkan loader is absent the
 // result carries ok=false; callers guard with vk.linked().
-// Depth attachments are deliberately excluded: [blocked] this machine's Vulkan
-// depth-image path fails in both Wang and the C reference; see docs/gpu-scene.md.
+// A separate probe verifies depth. This pass is still draw-order dependent.
 
 import "vulkan.wang" as vk;
 import "../core/scene.wang" as scene;
@@ -300,6 +299,12 @@ fn write_tex_vertex(p: ptr, off: int64, x: int64, y: int64, u: int64, v: int64) 
     Ptr.StoreI32(Ptr.Add(p, off + 20), v);
 }
 
+fn write_world_vertex(p: ptr, off: int64, x: float64, y: float64, z: float64, u: int64, v: int64) {
+    write_vec4(p, off, f32_bits(x), f32_bits(y), f32_bits(z), 0x3f800000);
+    Ptr.StoreI32(Ptr.Add(p, off + 16), u);
+    Ptr.StoreI32(Ptr.Add(p, off + 20), v);
+}
+
 fn make_rp(dev: ptr, final_layout: int64) -> ptr {
     let att = Ptr.Alloc(36);
     Ptr.StoreI32(Ptr.Add(att, 4), FORMAT_RGBA8);
@@ -344,16 +349,42 @@ class Tri {
     wx0: float64; wy0: float64; wz0: float64;
     wx1: float64; wy1: float64; wz1: float64;
     wx2: float64; wy2: float64; wz2: float64;
+    palette: int64;
+}
+
+class ScreenTri {
     x0: float64; y0: float64;
     x1: float64; y1: float64;
     x2: float64; y2: float64;
     color: int64;
-    palette: int64;
 }
 
-// Vulkan-style projection of a world point: ndc y grows downward.
-fn project_point(vp: bmath.Mat4, p: bmath.Vec3, w: int64, h: int64) -> bmath.Vec4 {
-    let q = bmath.mat4_point(vp, p);
+// Clip the reference raster in homogeneous space too. Never divide a vertex
+// behind the eye by w. X/Y clipping is handled by the raster bounds.
+fn clip_z(input: List<bmath.Vec4>, output: List<bmath.Vec4>, far: bool) {
+    output.Clear();
+    if (input.Len() == 0) { return; }
+    var a = input.Get((input.Len() - 1) as int32);
+    var da = a.z;
+    if (far) { da = a.w - a.z; }
+    var i: int64 = 0;
+    while (i < input.Len()) {
+        let b = input.Get(i as int32);
+        var db = b.z;
+        if (far) { db = b.w - b.z; }
+        if ((da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0)) {
+            let t = da / (da - db);
+            output.Push(bmath.v4(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y),
+                a.z + t * (b.z - a.z), a.w + t * (b.w - a.w)));
+        }
+        if (db >= 0.0) { output.Push(b); }
+        a = b;
+        da = db;
+        i += 1;
+    }
+}
+
+fn project_point(q: bmath.Vec4, w: int64, h: int64) -> bmath.Vec4 {
     let ndc_x = q.x / q.w;
     let ndc_y = q.y / q.w;
     return bmath.v4((ndc_x * 0.5 + 0.5) * (w as float64), (ndc_y * 0.5 + 0.5) * (h as float64), 0.0, 1.0);
@@ -364,7 +395,7 @@ fn edge(ax: float64, ay: float64, bx: float64, by: float64, px: float64, py: flo
 }
 
 // Software raster of the same triangles, pixel-centre barycentric coverage.
-fn soft_scene(w: int64, h: int64, tris: List<Tri>) -> image.Image {
+fn soft_scene(w: int64, h: int64, tris: List<ScreenTri>) -> image.Image {
     let img = image.image_new(w, h);
     image.clear(img, 0, 0, 0);
     var t: int64 = 0;
@@ -410,16 +441,15 @@ fn soft_scene(w: int64, h: int64, tris: List<Tri>) -> image.Image {
     return img;
 }
 
-// Camera viewProj: orthographic, Vulkan NDC (y down), z folded to 0.5.
-fn view_proj(cam: scene.Camera) -> bmath.Mat4 {
-    let eye = cam.position;
-    let view = bmath.mat4_translate(bmath.v3(0.0 - eye.x, 0.0 - eye.y, 0.0 - eye.z));
-    var m: List<float64> = List.New();
-    m.Push(1.0); m.Push(0.0); m.Push(0.0); m.Push(0.0);
-    m.Push(0.0); m.Push(-1.0); m.Push(0.0); m.Push(0.0);
-    m.Push(0.0); m.Push(0.0); m.Push(0.0); m.Push(0.0);
-    m.Push(0.0); m.Push(0.0); m.Push(0.5); m.Push(1.0);
-    let proj = new bmath.Mat4 { m: m };
+// Same right-handed camera as the player. Convert GL clip coordinates to
+// Vulkan's downward viewport Y and [0, w] Z before uploading column-major VP.
+fn view_proj(cam: scene.Camera, width: int64, height: int64) -> bmath.Mat4 {
+    let view = bmath.mat4_look_at(cam.position, cam.target, cam.up);
+    let aspect = (width as float64) / (height as float64);
+    let proj = bmath.mat4_perspective(bmath.rad(cam.fov_deg), aspect, cam.near, cam.far);
+    proj.m.Set(5, 0.0 - proj.m.Get(5));
+    proj.m.Set(10, (proj.m.Get(10) - 1.0) * 0.5);
+    proj.m.Set(14, proj.m.Get(14) * 0.5);
     return bmath.mat4_mul(proj, view);
 }
 
@@ -469,6 +499,11 @@ fn make_pipe(dev: ptr, mod: ptr, rp: ptr, vici: ptr, iaci: ptr, vpci: ptr, rs: p
 // this call; no global mutable state.
 pub fn scene_frame(sc: scene.Scene, cam: scene.Camera, width: int64, height: int64) -> SceneFrame {
     if width <= 0 || height <= 0 { return fail("graphics: gpu scene size must be > 0"); }
+    let direction = bmath.v3_sub(cam.target, cam.position);
+    if !(cam.near > 0.0 && cam.far > cam.near && cam.fov_deg > 0.0 && cam.fov_deg < 180.0)
+        || !(bmath.v3_len(bmath.v3_cross(direction, cam.up)) > 0.00000001) {
+        return fail("graphics: invalid GPU camera");
+    }
     let gipa = Ptr.Resolve("vulkan-1.dll", "vkGetInstanceProcAddr");
     if Ptr.IsNull(gipa) { return fail(vk.vulkan_loader_missing()); }
     let W = width;
@@ -531,8 +566,11 @@ pub fn scene_frame(sc: scene.Scene, cam: scene.Camera, width: int64, height: int
     Ptr.CallVoid(Ptr.CallPtr(gipa, inst, Ptr.ToCstr("vkGetPhysicalDeviceMemoryProperties")), phys, mp);
 
     // ---- scene -> triangles + software baseline ---------------------------
-    let vp = view_proj(cam);
+    let vp = view_proj(cam, W, H);
     var tris: List<Tri> = List.New();
+    let reference: List<ScreenTri> = List.New();
+    let polygon: List<bmath.Vec4> = List.New();
+    let clipped: List<bmath.Vec4> = List.New();
     var palette: List<int64> = List.New();
     var ei: int64 = 0;
     while ei < sc.entities.Len() {
@@ -556,9 +594,25 @@ pub fn scene_frame(sc: scene.Scene, cam: scene.Camera, width: int64, height: int
                 let wa = bmath.mat4_point(model, bmath.v3(pax, pay, paz));
                 let wb = bmath.mat4_point(model, bmath.v3(pbx, pby, pbz));
                 let wc = bmath.mat4_point(model, bmath.v3(pcx, pcy, pcz));
-                let sa = project_point(vp, bmath.v3(wa.x / wa.w, wa.y / wa.w, wa.z / wa.w), W, H);
-                let sb = project_point(vp, bmath.v3(wb.x / wb.w, wb.y / wb.w, wb.z / wb.w), W, H);
-                let sc2 = project_point(vp, bmath.v3(wc.x / wc.w, wc.y / wc.w, wc.z / wc.w), W, H);
+                polygon.Clear();
+                polygon.Push(bmath.mat4_point(vp, bmath.v3(wa.x / wa.w, wa.y / wa.w, wa.z / wa.w)));
+                polygon.Push(bmath.mat4_point(vp, bmath.v3(wb.x / wb.w, wb.y / wb.w, wb.z / wb.w)));
+                polygon.Push(bmath.mat4_point(vp, bmath.v3(wc.x / wc.w, wc.y / wc.w, wc.z / wc.w)));
+                clip_z(polygon, clipped, false);
+                clip_z(clipped, polygon, true);
+                var fan: int64 = 2;
+                while (fan < polygon.Len()) {
+                    let a = project_point(polygon.Get(0), W, H);
+                    let b = project_point(polygon.Get((fan - 1) as int32), W, H);
+                    let c = project_point(polygon.Get(fan as int32), W, H);
+                    if (edge(a.x, a.y, b.x, b.y, c.x, c.y) != 0.0) {
+                        reference.Push(new ScreenTri {
+                            x0: a.x, y0: a.y, x1: b.x, y1: b.y, x2: c.x, y2: c.y,
+                            color: e.material.albedo,
+                        });
+                    }
+                    fan += 1;
+                }
                 var slot: int64 = 0 - 1;
                 var k: int64 = 0;
                 while k < palette.Len() {
@@ -573,18 +627,17 @@ pub fn scene_frame(sc: scene.Scene, cam: scene.Camera, width: int64, height: int
                     wx0: wa.x / wa.w, wy0: wa.y / wa.w, wz0: wa.z / wa.w,
                     wx1: wb.x / wb.w, wy1: wb.y / wb.w, wz1: wb.z / wb.w,
                     wx2: wc.x / wc.w, wy2: wc.y / wc.w, wz2: wc.z / wc.w,
-                    x0: sa.x, y0: sa.y, x1: sb.x, y1: sb.y, x2: sc2.x, y2: sc2.y,
-                    color: e.material.albedo, palette: slot,
+                    palette: slot,
                 });
                 pi += 3;
             }
         }
         ei += 1;
     }
-    if tris.Len() <= 0 || palette.Len() < 2 {
-        return fail("graphics: gpu scene needs >= 1 triangle and >= 2 distinct albedos");
+    if tris.Len() <= 0 {
+        return fail("graphics: gpu scene needs at least one triangle");
     }
-    let soft = soft_scene(W, H, tris);
+    let soft = soft_scene(W, H, reference);
     var sw_pixels: int64 = 0;
     var sy: int64 = 0;
     while sy < H {
@@ -738,9 +791,9 @@ pub fn scene_frame(sc: scene.Scene, cam: scene.Camera, width: int64, height: int
         let u = f32_bits(((tr.palette as float64) + 0.5) / (NP as float64));
         let vv = f32_bits(0.5);
         let off = ti * 72;
-        write_tex_vertex(vd, off, f32_bits(tr.wx0), f32_bits(tr.wy0), u, vv);
-        write_tex_vertex(vd, off + 24, f32_bits(tr.wx1), f32_bits(tr.wy1), u, vv);
-        write_tex_vertex(vd, off + 48, f32_bits(tr.wx2), f32_bits(tr.wy2), u, vv);
+        write_world_vertex(vd, off, tr.wx0, tr.wy0, tr.wz0, u, vv);
+        write_world_vertex(vd, off + 24, tr.wx1, tr.wy1, tr.wz1, u, vv);
+        write_world_vertex(vd, off + 48, tr.wx2, tr.wy2, tr.wz2, u, vv);
         ti += 1;
     }
     Ptr.CallVoid(Ptr.Resolve("vulkan-1.dll", "vkUnmapMemory"), dev, sceneVerts.memory);
@@ -757,12 +810,12 @@ pub fn scene_frame(sc: scene.Scene, cam: scene.Camera, width: int64, height: int
     let md = map_mem(dev, mvp, 64);
     if Ptr.IsNull(md) { return fail("graphics: mvp map failed"); }
     var mi: int64 = 0;
-    while mi < 16 { write_vec4(md, mi * 4, f32_bits(vp.m.Get(mi as int32)), 0, 0, 0); mi += 1; }
+    while mi < 16 { Ptr.StoreI32(Ptr.Add(md, mi * 4), f32_bits(vp.m.Get(mi as int32))); mi += 1; }
     Ptr.CallVoid(Ptr.Resolve("vulkan-1.dll", "vkUnmapMemory"), dev, mvp.memory);
     let idt = map_mem(dev, ident, 64);
     if Ptr.IsNull(idt) { return fail("graphics: identity map failed"); }
     var ii: int64 = 0;
-    while ii < 16 { write_vec4(idt, ii * 4, f32_bits(eye.m.Get(ii as int32)), 0, 0, 0); ii += 1; }
+    while ii < 16 { Ptr.StoreI32(Ptr.Add(idt, ii * 4), f32_bits(eye.m.Get(ii as int32))); ii += 1; }
     Ptr.CallVoid(Ptr.Resolve("vulkan-1.dll", "vkUnmapMemory"), dev, ident.memory);
 
     // ---- descriptors ------------------------------------------------------
