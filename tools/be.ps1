@@ -27,6 +27,11 @@ function Invoke-BeStudio([string]$Mode) {
 switch ($Command.ToLower()) {
     "studio" { if ($Rest.Count) { Invoke-BeStudio $Rest[0] } else { Invoke-BeStudio "editor" } }
     "maintain" { Invoke-BeCacheMaintenance }
+    "verify-shots" {
+        Push-Location $root
+        try { Invoke-BeProcess (Get-Wang) @('run','src/tools/verify_shots.wang') 60 }
+        finally { Pop-Location }
+    }
     "build" { & (Join-Path $scripts "build.ps1") }
     "test" { & (Join-Path $scripts "test.ps1") }
     "pack" { & (Join-Path $scripts "pack.ps1") }
@@ -60,6 +65,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <studio [editor|admin|shots|smoke]|maintain|build|test|render [mode]|pack|shots|status>"
+        "usage: be <studio [editor|admin|shots|smoke]|maintain|build|test|render [mode]|pack|shots|verify-shots|status>"
     }
 }

@@ -21,7 +21,7 @@ try {
     $gitExe = Get-Command git.exe -All | Where-Object { $_.FileVersionInfo.ProductName -eq 'Git' -or $_.FileVersionInfo.FileDescription -eq 'Git for Windows' } | Select-Object -First 1
     if ($gitExe) { $env:PATH = (Split-Path $gitExe.Source) + ';' + $originalPath }
     $suiteDir = New-Item -ItemType Directory -Path (Join-Path $run.FullName 'build-suite')
-    foreach ($item in 'wang.toml','src','tests') {
+    foreach ($item in 'wang.toml','README.md','src','tests') {
         Copy-Item -LiteralPath (Join-Path $root $item) -Destination $suiteDir.FullName -Recurse
     }
     Push-Location $suiteDir.FullName
@@ -38,6 +38,16 @@ try {
         try {
             Invoke-BeProcess -FilePath $wang -ArgumentList $arguments -TimeoutSeconds $TimeoutSeconds |
                 ForEach-Object { "  $_" }
+            if ($suite -eq 'interpreter') {
+                # The verifier's unit tests must not depend on test file order.
+                # Independently compare *new* renderer outputs with known frames.
+                foreach ($shot in 'engine-frame','urp-full','urp-minimum') {
+                    $expected = Get-FileHash -LiteralPath "tests/fixtures/visual/$shot.png"
+                    $rendered = Get-FileHash -LiteralPath "build/shots/$shot.png"
+                    if ($expected.Hash -ne $rendered.Hash) { throw "Renderer changed: $shot" }
+                    "  $shot.png matches reference"
+                }
+            }
         } catch {
             Write-Warning "$suite suite failed: $_"
             $failed += 1

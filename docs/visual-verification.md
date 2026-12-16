@@ -25,7 +25,13 @@
 - `verify_headers(specs)`：快速模式（签名+头+尺寸+字节数），`nonblack=-1` 表示"本模式不解码"。用于大清单存在性验收，避免解释器下 640×360 的 O(pixels) 解码。
 - `report_text(report)` 返回确定性文本；`write_report(report, path)` 按显式路径落盘（未调用则不产生文件）。
 
-## 默认清单（12 项，全部实际存在）
+## 干净检出验证
+
+`pwsh -NoProfile -File ./tools/be.ps1 test` 在隔离目录执行。验证器单测使用 `tests/fixtures/visual` 下的三张 64 × 48 参考图，校验像素和预期哈希。解释器套件还会重新渲染这三张图，脚本逐一比对 SHA-256。缺失或内容变化都会导致失败。
+
+旧版演示的 12 图验收有独立入口 `pwsh -NoProfile -File ./tools/be.ps1 verify-shots`。它读取工作区 `build/shots` 中已有的演示产物并输出逐项报告，缺图时以非零状态退出。仓库不附带所有演示图。桌面 Studio 使用单独的 GDI+ 截图流程，详见 [Studio](studio.md)。
+
+## 默认演示清单（12 项）
 
 engine-frame 64×48、urp-full 64×48、urp-minimum 64×48、cube 640×360、cube-interp 200×150、ui 640×360、editor 640×360、editor_ui 320×180、mario-1-prejump / mario-2-airborne / mario-3-final 480×270、platform-soft 128×96。
 
