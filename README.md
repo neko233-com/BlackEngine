@@ -8,17 +8,22 @@
 - 平台：Windows x64 原生执行实测通过；wasm 产物**只服务 web（浏览器）目标**（实验性、只出单帧、不可实时）；其余平台按矩阵如实标注。
 - 热更：Wang 语言自带 `.wanglib` + `hot var` 字段级状态迁移（未在本轮引擎里接线，`[planned]`）。
 
-## 快速开始（全本地，无 CI）
+## Windows 桌面编辑器
+
+Windows x64 使用 pwsh 7.7+ 和兼容的 Wang CLI。用 `WANG_EXE` 指定编译器，或从本机已验证的 `build/toolchain/wang.exe` 启动。安装包里的 `blackengine-studio.exe` 已包含 VM。详见 [桌面编辑器与自定义窗口](docs/studio.md)。
 
 ```powershell
-.\tools\be.ps1 status        # 环境与能力自检
-.\tools\be.ps1 build         # native AOT 构建
-.\tools\be.ps1 render demo   # 平台矩阵 + 一帧 3D 场景
-.\tools\be.ps1 test          # 解释器套件 + native 套件
-.\tools\be.ps1 pack          # dist\blackengine-<ver>-windows-x64.zip + SHA256SUMS
+pwsh -NoProfile -File ./tools/be.ps1 studio
+pwsh -NoProfile -File ./tools/be.ps1 studio admin
+pwsh -NoProfile -File ./tools/be.ps1 studio shots
+pwsh -NoProfile -File ./tools/be.ps1 studio smoke
+pwsh -NoProfile -File ./tools/be.ps1 maintain
+pwsh -NoProfile -File ./tools/be.ps1 status
+pwsh -NoProfile -File ./tools/be.ps1 test
+pwsh -NoProfile -File ./tools/be.ps1 pack
 ```
 
-需要同机的 Wang 编译器：`C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe`（`cargo build` 产出）。
+F1 和 F2 在场景与后台布局间切换。Ctrl+7 打开 Lighting 扩展。界面使用 Win32 与 GDI，当前编译器的 native 后端不支持 `ptr`。纯 Wang 的布局、面板及命令注册表可独立跑 native 测试。
 
 ## 平台 × 能力矩阵
 

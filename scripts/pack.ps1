@@ -1,7 +1,8 @@
 # BlackEngine pack: native binaries + manifest -> versioned zip. No CI.
-# Produces three executables because each entry carries its own headless script:
+# Each entry carries its own script:
 #   blackengine.exe         hub: platform matrix + deterministic 3D frame
 #   blackengine-editor.exe  Unity-style editor shell
+#   blackengine-studio.exe  interactive Windows editor (VM, Win32 FFI)
 #   blackengine-mario.exe   3D platformer sample
 param(
     [string]$Version = ""
@@ -16,40 +17,47 @@ if (-not $Version) {
     $Version = $m.Groups[1].Value
 }
 
-$wang = Join-Path $env:USERPROFILE "Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-if (-not (Test-Path -LiteralPath $wang)) { throw "wang.exe not found at $wang" }
+. "$PSScriptRoot/guard.ps1"
+$wang = Get-Wang
+if ($Version -notmatch '^[0-9a-zA-Z][0-9a-zA-Z.+-]*$') { throw "Invalid package version: $Version" }
 
 $dist = Join-Path $root "dist"
 $pkgName = "blackengine-$Version-windows-x64"
 $entries = @(
     @{ Src = "src\main.wang";              Out = "build\pack-main";   Exe = "blackengine.exe" },
-    @{ Src = "src\editor\run_editor.wang"; Out = "build\pack-editor"; Exe = "blackengine-editor.exe" }
+    @{ Src = "src\editor\run_editor.wang"; Out = "build\pack-editor"; Exe = "blackengine-editor.exe" },
+    @{ Src = "src\editor\desktop.wang";    Out = "build\pack-studio"; Exe = "blackengine-studio.exe"; Backend = "vm" }
 )
 $mario = Join-Path $root "src\game\run_mario.wang"
 if (Test-Path -LiteralPath $mario) {
     $entries += @{ Src = "src\game\run_mario.wang"; Out = "build\pack-mario"; Exe = "blackengine-mario.exe" }
 }
 
+$run = New-BeRunCache
 Push-Location $root
 try {
     "pack: $pkgName"
-    if (Test-Path -LiteralPath $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
-    $stage = Join-Path $dist $pkgName
+    New-Item -ItemType Directory -Force -Path $dist | Out-Null
+    $stage = Join-Path $run.FullName $pkgName
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
     foreach ($e in $entries) {
         $src = Join-Path $root $e.Src
-        $out = Join-Path $root $e.Out
-        $oldEap = $ErrorActionPreference
-        $ErrorActionPreference = 'Continue'
-        $log = & $wang build-bin $src --backend native --no-plugins -o $out 2>&1
-        $ErrorActionPreference = $oldEap
-        if ($LASTEXITCODE -ne 0) {
-            $reason = ($log | Where-Object { $_ -match 'does not support builtin|not available' } | Select-Object -First 1)
+        $out = Join-Path $run.FullName $e.Out
+        $reason = $null
+        $backend = $e.Backend ?? 'native'
+        "  $($e.Src) backend=$backend"
+        try {
+            Invoke-BeProcess $wang @('build-bin', $src, '--backend', $backend, '--no-plugins', '-o', $out) 600 |
+                ForEach-Object {
+                    if ($_ -match 'AOT does not support |not available') { $reason = $_ }
+                    "  $_"
+                }
+        } catch {
+            if ($backend -ne 'native' -or !$reason -or $_.Exception.Message -notmatch 'failed with exit code') { throw }
             "[blocked] native AOT for $($e.Src): $reason"
             "[fallback] rebuilding with --backend vm (explicit, not silent)"
-            $log = & $wang build-bin $src --backend vm --no-plugins -o $out 2>&1
-            if ($LASTEXITCODE -ne 0) { $log | ForEach-Object { "  $_" }; throw "build-bin vm fallback failed for $($e.Src)" }
+            Invoke-BeProcess $wang @('build-bin', $src, '--backend', 'vm', '--no-plugins', '-o', $out) 600
         }
         $exe = Get-ChildItem -LiteralPath $out -Filter *.exe | Select-Object -First 1
         if (-not $exe) { throw "no exe produced for $($e.Src)" }
@@ -62,24 +70,33 @@ try {
         if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $stage }
     }
     New-Item -ItemType Directory -Force -Path (Join-Path $stage "docs") | Out-Null
-    foreach ($d in @("interface-lock.md", "platforms.md")) {
+    foreach ($d in @("interface-lock.md", "platforms.md", "studio.md")) {
         $p = Join-Path $root "docs\$d"
         if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination (Join-Path $stage "docs") }
     }
 
+    Copy-Item -LiteralPath (Join-Path $root 'docs/studio') -Destination (Join-Path $stage 'docs') -Recurse
     # smoke: run the hub from a foreign cwd, no repo paths on the command line
-    $probe = Join-Path $dist "_smoke"
+    $probe = Join-Path $run.FullName "_smoke"
     New-Item -ItemType Directory -Force -Path $probe | Out-Null
     Push-Location $probe
-    $hub = & (Join-Path $stage "blackengine.exe") version 2>&1
-    $code = $LASTEXITCODE
-    Pop-Location
-    if ($code -ne 0) { throw "hub smoke failed: $hub" }
-    $frame = $hub | Where-Object { $_ -like "frame:*" } | Select-Object -First 1
-    "  smoke  $frame"
+    try {
+        $hub = Invoke-BeProcess (Join-Path $stage "blackengine.exe") @('--mode','version') 60
+        $desktop = Invoke-BeProcess (Join-Path $stage "blackengine-studio.exe") @('--mode','smoke') 30
+        if (!($desktop -like 'desktop smoke:*')) { throw "Desktop smoke failed: $desktop" }
+        "  $desktop"
+    }
+    finally { Pop-Location }
+    if (!($hub -like 'blackengine *')) { throw "hub did not report version: $hub" }
+    "  smoke  $hub"
 
     $zip = Join-Path $dist "$pkgName.zip"
-    Compress-Archive -Path $stage -DestinationPath $zip -Force
+    $archive = Join-Path $run.FullName "$pkgName.zip"
+    Compress-Archive -Path $stage -DestinationPath $archive
+    Copy-Item -LiteralPath $archive -Destination $zip -Force
+    # MSI consumes the expanded directory. Only publish this build's files,
+    # keeping other distribution versions and user files out of the archive.
+    Copy-Item -LiteralPath $stage -Destination $dist -Recurse -Force
 
     foreach ($f in Get-ChildItem -LiteralPath $stage -Filter *.exe) {
         $mb = [math]::Round($f.Length / 1MB, 2); if ($mb -lt 0.01) { $mb = 0.01 }
@@ -95,4 +112,5 @@ try {
 }
 finally {
     Pop-Location
+    Close-BeRunCache $run
 }

@@ -7,28 +7,30 @@
 - `planned` —— 未开始，不给时间承诺
 - `not-planned` —— 明确不做，附原因
 
-**"Unity 有的全都有"这句话不成立，也不写进本文。** 本轮（第六轮）只承诺 5 项落地：PackageManager、`be-simulator` 插件、CPU 粒子、Wang Shader（`*.wshader`）编译链、Build 面板。表中其余项一律 `planned`。
+Windows Studio 预览的功能状态见下表。运行时和其他平台以各模块最近一次验收为准。
 
 ---
 
 ## A. 编辑器
 
+2026-12-17 Windows Studio 预览入口为 `pwsh -NoProfile -File ./tools/be.ps1 studio`。交互和扩展边界见 [桌面操作指南](studio.md)。截图和真实窗口检查分别使用 `studio shots`、`studio smoke`。下面的状态区分了旧的离屏编辑器与新桌面宿主。
+
 | Unity 功能面 | 状态 | 备注 / 证据 |
 |---|---|---|
 | Hierarchy 面板 | `done` | 实体树 + 选中高亮；层级嵌套 `planned` |
 | Scene 视口 | `done` | 离屏渲染 + 网格地面 + 选中描边；视角操作 `partial` |
-| Inspector 面板 | `partial` | 只读展示 rgb/Pos/Rot/Scl/Visible；本轮改全称命名；可编辑字段 `planned` |
+| Inspector 面板 | `partial` | 可编辑位置、欧拉旋转、缩放、RGB 与显隐，支持输入校验和撤销 |
 | Console 面板 | `done` | 日志行渲染；过滤/搜索 `planned` |
-| Project 面板 | `planned` | D1 本轮加目录+文件列表，缩略图 `planned` |
-| 面板拖拽停靠 / 浮动 / 布局保存 | `planned` | D1 承诺项 |
-| Play / Edit 模式分离 + 回滚 | `planned` | D1 承诺项 |
-| Undo / Redo 命令栈 | `planned` | D1 承诺项，覆盖 Transform 与选中 |
-| Gizmo 拖拽（Translate/Rotate/Scale） | `planned` | D1 承诺项；gizmo 已能画，拖拽未接 |
+| Project 面板 | `partial` | Studio 显示当前场景网格，尚缺完整文件浏览和资源导入 |
+| 面板拖拽停靠 / 浮动 / 布局保存 | `partial` | 两套预设可拖动分隔条、保存和恢复尺寸，未接任意停靠 |
+| Play / Edit 模式分离 + 回滚 | `partial` | 属性快照、历史隔离，未接游戏主循环 |
+| Undo / Redo 命令栈 | `partial` | 选择、变换、颜色、显隐可逆，增删会重置历史 |
+| Gizmo 拖拽 | `partial` | W/E/R 与 XY 拖动，尚缺单轴手柄锁定 |
 | 拖拽赋引用 | `planned` | — |
 | 右键菜单 / 框选 / 多选 | `planned` | 多选数据结构已在（`selected` 列表），交互未接 |
 | Prefab / 变体 | `planned` | — |
 | 场景视图烘焙光照 | `not-planned` | 无 GPU compute 通道前无意义 |
-| 编辑器扩展 API（自定义窗口/Inspector） | `planned` | 依赖 `.asmdef` + 包管理 |
+| 编辑器扩展 API | `partial` | Wang 菜单、快捷键、Inspector 操作和 Lighting 窗口，未兼容 Unity C# 插件 |
 
 ## B. 运行时
 

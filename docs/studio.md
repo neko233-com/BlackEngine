@@ -15,6 +15,14 @@ pwsh -NoProfile -File ./tools/be.ps1 pack
 
 客户端最小可用尺寸为 760 × 520。截图命令将编辑器、后台、光照窗口分别保存为 `build/shots/studio.png`、`admin.png`、`lighting.png`。隐藏窗口检查会创建真实的 Win32 HWND，绘制、发送 F2、验证后台切换并让系统关闭窗口。打包时在独立目录从打包程序再跑此检查。
 
+### 实测关键帧
+
+![编辑器，Hierarchy、Scene、Inspector 和 Project 并排显示](studio/studio.png)
+
+![后台模板，共享场景实体表与 Inspector](studio/admin.png)
+
+[查看 Lighting 扩展窗口](studio/lighting.png)
+
 ## 日常操作
 
 | 操作 | 效果 |

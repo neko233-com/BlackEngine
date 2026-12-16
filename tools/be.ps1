@@ -14,35 +14,45 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $scripts = Join-Path $root "scripts"
 
-function Get-Wang {
-    $p = Join-Path $env:USERPROFILE "Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-    if (Test-Path -LiteralPath $p) { return $p }
-    throw "wang.exe not found at $p"
-}
+. "$scripts/guard.ps1"
 
+function Invoke-BeStudio([string]$Mode) {
+    if ($Mode -notin 'editor','admin','shots','smoke') { throw "Unknown studio mode: $Mode" }
+    $timeout = if ($Mode -in 'shots','smoke') { 60 } else { 28800 }
+    Push-Location $root
+    try {
+        Invoke-BeProcess (Get-Wang) @('run','src/editor/desktop.wang','--',$Mode) $timeout
+    } finally { Pop-Location }
+}
 switch ($Command.ToLower()) {
+    "studio" { if ($Rest.Count) { Invoke-BeStudio $Rest[0] } else { Invoke-BeStudio "editor" } }
+    "maintain" { Invoke-BeCacheMaintenance }
     "build" { & (Join-Path $scripts "build.ps1") }
     "test" { & (Join-Path $scripts "test.ps1") }
     "pack" { & (Join-Path $scripts "pack.ps1") }
     "shots" {
         $exe = Join-Path $root "build\be\blackengine.exe"
         if (-not (Test-Path -LiteralPath $exe)) { & (Join-Path $scripts "build.ps1") | Out-Null }
-        & $exe --mode shots --out (Join-Path $root "build\shots")
+        Invoke-BeProcess $exe @("--mode","shots","--out",(Join-Path $root "build\shots"))
     }
     "render" {
+        if ($Rest.Count -and $Rest[0] -in "editor","admin") {
+            Invoke-BeStudio $Rest[0]
+            return
+        }
         $mode = if ($Rest.Count -ge 1) { $Rest[0] } else { "demo" }
         $exe = Join-Path $root "build\be\blackengine.exe"
         if (-not (Test-Path -LiteralPath $exe)) { & (Join-Path $scripts "build.ps1") | Out-Null }
         $extra = @("--mode", $mode) + ($Rest | Select-Object -Skip 1)
-        & $exe @extra
+        Invoke-BeProcess $exe $extra
     }
     "status" {
         $wang = Get-Wang
         "root      : $root"
         "wang      : $wang"
-        "wang ver  : " + (& $wang version 2>&1 | Select-Object -First 1)
+        "wang ver  : " + ((Invoke-BeProcess $wang @("version") 20) | Select-Object -First 1)
         "targets   :"
-        & $wang targets 2>&1 | Select-Object -First 4 | ForEach-Object { "  $_" }
+        (Invoke-BeProcess $wang @("targets") 20) | Select-Object -First 4 | ForEach-Object { "  $_" }
         "sources   : " + ((Get-ChildItem (Join-Path $root "src") -Recurse -Filter *.wang | Measure-Object).Count) + " .wang files"
         "last shot : "
         Get-ChildItem (Join-Path $root "build\shots") -Filter *.png -ErrorAction SilentlyContinue |
@@ -50,6 +60,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <build|test|render [mode]|pack|shots|status>"
+        "usage: be <studio [editor|admin|shots|smoke]|maintain|build|test|render [mode]|pack|shots|status>"
     }
 }

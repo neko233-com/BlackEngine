@@ -2,6 +2,12 @@
 
 纯 Wang 游戏引擎。core + editor 双模块。本文件只写会改变行为的事实。
 
+## 仓库与进程
+
+- 只使用私有仓库。主分支固定为 `main`，推送前核对远端为私有并回读默认分支。
+- Windows 开发入口用 pwsh 7.7+。启动 Wang/warm、测试和编辑器时使用 `scripts/guard.ps1` 的 `Invoke-BeProcess`，指定期限，不按进程名批量终止。
+- 仅清理本工作区有归属标记且已释放的临时目录。场景、用户素材和其他版本的发布包不得当作缓存清除。
+
 ## Shell 规范（2026-12-11）
 
 - 所有命令、脚本、文档一律使用 **pwsh（PowerShell 7）**，不使用 Windows PowerShell 5.1 的 `powershell.exe`。
@@ -13,6 +19,10 @@
 ```powershell
 $be = ".\tools\be.ps1"
 
+& $be studio                    # Windows 交互式编辑器，F1 编辑器，F2 后台
+& $be studio shots              # 两种模板和 Lighting 关键帧
+& $be studio smoke              # 隐藏窗口，切换，呈现，关闭
+& $be maintain                  # 清理已过期的闲置工作目录
 & $be status                    # 环境/能力面自检
 & $be build                     # native AOT 构建 src\main.wang -> build\be
 & $be test                      # 解释器套件 + native 套件
@@ -24,10 +34,11 @@ $be = ".\tools\be.ps1"
 单文件调试：
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\main.wang
-& $w run src\demo_cube.wang
-& $w build-bin src\demo_cube.wang --backend native --no-plugins -o build\demo-cube
+. ./scripts/guard.ps1
+$w = Get-Wang
+Invoke-BeProcess $w @('check','src/main.wang') 60
+Invoke-BeProcess $w @('run','src/demo_cube.wang') 120
+Invoke-BeProcess $w @('build-bin','src/demo_cube.wang','--backend','native','--no-plugins','-o','build/demo-cube') 300
 ```
 
 ## 硬约束
