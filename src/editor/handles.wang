@@ -1,0 +1,134 @@
+// Match the projected line segments of a Scene gizmo to a pointer. Camera
+// basis and screen coordinates are frozen on press so zoom cannot cause jumps.
+import "editor.wang" as ed;
+import "history.wang" as history;
+import "scene_io.wang" as io;
+import "../core/bmath.wang" as bm;
+@version("1")
+
+pub class Drag {
+    active: bool;
+    mode: string;
+    axis: int64;
+    x: int64;
+    y: int64;
+    ux: float64;
+    uy: float64;
+    score: float64;
+    scale: float64;
+    cs: float64;
+    sn: float64;
+    pitch: float64;
+    before: history.HistoryEntry;
+}
+
+pub fn drag_new() -> Drag {
+    return new Drag {
+        active: false, mode: "", axis: 0, x: 0, y: 0, ux: 0.0, uy: 0.0,
+        score: 0.0, scale: 1.0, cs: 1.0, sn: 0.0, pitch: 1.0,
+        before: history.history_selection_entry(-1),
+    };
+}
+
+pub fn begin(d: Drag, st: ed.EditorState, x: int64, y: int64, scale: float64,
+             cs: float64, sn: float64, pitch: float64) -> bool {
+    let i = ed.selected_index(st);
+    if d.active || i < 0 || scale <= 0.0 || pitch <= 0.0 { return false; }
+    let e = st.doc.sc.entities.Get(i as int32);
+    if !e.visible { return false; }
+    d.before = history.history_entry(e.id, e.id, e.transform);
+    d.active = true;
+    d.mode = st.gizmo_mode;
+    d.x = x; d.y = y;
+    d.axis = 0; d.score = 37.0;
+    d.cs = cs; d.sn = sn; d.scale = scale; d.pitch = pitch;
+    return true;
+}
+
+// Project the cursor on each candidate segment. The closest line within
+// six pixels wins. Rotation follows the tangent at the selected ring.
+pub fn segment(d: Drag, axis: int64, ax: int64, ay: int64, bx: int64, by: int64) {
+    let dx = (bx - ax) as float64;
+    let dy = (by - ay) as float64;
+    let len2 = dx * dx + dy * dy;
+    if len2 < 1.0 { return; }
+    let x = (d.x - ax) as float64;
+    let y = (d.y - ay) as float64;
+    let t = bm.clampf((x * dx + y * dy) / len2, 0.0, 1.0);
+    let ex = x - t * dx;
+    let ey = y - t * dy;
+    let score = ex * ex + ey * ey;
+    if score >= d.score { return; }
+    if d.mode != "rotate" && x * x + y * y < 64.0 { return; }
+    d.axis = axis;
+    d.score = score;
+    if d.mode == "rotate" {
+        let len = Math.Sqrt(len2);
+        d.ux = dx / len / 60.0;
+        d.uy = dy / len / 60.0;
+    } else {
+        d.ux = dx * 60.0 / len2 / d.scale;
+        d.uy = dy * 60.0 / len2 / d.scale;
+    }
+}
+
+fn offset(value: float64, amount: float64, st: ed.EditorState) -> float64 {
+    if amount == 0.0 { return value; }
+    let result = value + amount;
+    if st.snap && st.snap_step > 0.0 { return Math.Round(result / st.snap_step) * st.snap_step; }
+    return result;
+}
+
+pub fn preview(d: Drag, st: ed.EditorState, x: int64, y: int64) {
+    if !d.active { return; }
+    let b = d.before;
+    let idx = io.doc_find(st.doc, b.id);
+    if idx < 0 { d.active = false; return; }
+    let e = st.doc.sc.entities.Get(idx as int32);
+    let t = e.transform;
+    let dx = (x - d.x) as float64;
+    let dy = (y - d.y) as float64;
+    let amount = dx * d.ux + dy * d.uy;
+    var mx = 0.0;
+    var my = 0.0;
+    var mz = 0.0;
+    if dx * dx + dy * dy > 9.0 {
+        if d.axis == 1 { mx = amount; }
+        else if d.axis == 2 { my = amount; }
+        else if d.axis == 3 { mz = amount; }
+        else if d.mode == "translate" {
+            mx = dx * d.cs / d.scale;
+            mz = -dx * d.sn / d.scale;
+            my = -dy / d.scale / d.pitch;
+        } else {
+            mx = dx / 100.0;
+            my = -dy / 100.0;
+        }
+    }
+    if d.mode == "translate" {
+        t.position = bm.v3(offset(b.px, mx, st), offset(b.py, my, st), offset(b.pz, mz, st));
+    } else if d.mode == "rotate" {
+        t.rotation = bm.v3(b.rx + mx, b.ry + my, b.rz + mz);
+    } else {
+        t.scale = bm.v3(b.sx * (1.0 + mx), b.sy * (1.0 + my), b.sz * (1.0 + mz));
+    }
+}
+
+pub fn finish(d: Drag, st: ed.EditorState, accept: bool) -> bool {
+    if !d.active { return false; }
+    if !accept { preview(d, st, d.x, d.y); }
+    d.active = false;
+    let b = d.before;
+    let i = io.doc_find(st.doc, b.id);
+    if i < 0 || !accept { return false; }
+    let e = st.doc.sc.entities.Get(i as int32);
+    let t = e.transform;
+    if t.position.x == b.px && t.position.y == b.py && t.position.z == b.pz
+        && t.rotation.x == b.rx && t.rotation.y == b.ry && t.rotation.z == b.rz
+        && t.scale.x == b.sx && t.scale.y == b.sy && t.scale.z == b.sz { return false; }
+    history.history_push(st.history, b);
+    ed.sync_entity_camera(st, e);
+    st.dirty = true;
+    st.panel_dirty = true;
+    return true;
+}

@@ -228,7 +228,7 @@ pub fn editor_select(st: EditorState, id: int64) {
 // ---------------------------------------------------------------------------
 
 // Keep an attached camera component's follow target on its entity transform.
-fn sync_entity_camera(st: EditorState, e: scene.Entity) {
+pub fn sync_entity_camera(st: EditorState, e: scene.Entity) {
     if !component.reg_has(st.components, e.id, "camera") {
         return;
     }
@@ -309,14 +309,17 @@ pub fn editor_delete_selected(st: EditorState) {
         return;
     }
     let e = st.doc.sc.entities.Get(idx as int32);
-    component.reg_detach(st.components, e.id, "camera");
-    st.doc.sc.entities.Remove(idx as int32);
+    let entry = history.history_selection_entry(st.selected);
+    entry.id = e.id;
+    entry.structural = "entity";
+    swap_structure(st, entry);
+    history.history_push(st.history, entry);
     st.selected = -1;
     mark_dirty(st);
     editor_log(st, "delete " + e.name);
 }
 
-pub fn editor_add_cube(st: EditorState) -> int64 {
+fn next_id(st: EditorState) -> int64 {
     var max_id: int64 = 0;
     var i: int64 = 0;
     let n = st.doc.sc.entities.Len();
@@ -327,7 +330,21 @@ pub fn editor_add_cube(st: EditorState) -> int64 {
         }
         i += 1;
     }
-    let id = max_id + 1;
+    return max_id + 1;
+}
+
+fn insert_new(st: EditorState, e: scene.Entity) {
+    let entry = history.history_selection_entry(st.selected);
+    entry.id = e.id;
+    entry.structural = "entity";
+    history.history_push(st.history, entry);
+    scene.scene_add(st.doc.sc, e);
+    st.selected = e.id;
+    mark_dirty(st);
+}
+
+pub fn editor_add_cube(st: EditorState) -> int64 {
+    let id = next_id(st);
     let mat = scene.mat_solid(image.pack_rgb(178, 66, 58));
     let e = scene.entity_new(id, "Cube", scene.mesh_cube(), mat);
     let idx = selected_index(st);
@@ -337,10 +354,36 @@ pub fn editor_add_cube(st: EditorState) -> int64 {
     } else {
         e.transform.position = bmath.v3(0.0, 0.5, 0.0);
     }
-    scene.scene_add(st.doc.sc, e);
-    st.selected = id;
-    mark_dirty(st);
+    insert_new(st, e);
     editor_log(st, "add Cube id=" + int_text(id));
+    return id;
+}
+
+pub fn editor_duplicate(st: EditorState) -> int64 {
+    let idx = selected_index(st);
+    if idx < 0 { return -1; }
+    let src = st.doc.sc.entities.Get(idx as int32);
+    let id = next_id(st);
+    let m = src.material;
+    let mat = new scene.Material {
+        albedo: m.albedo, emissive: m.emissive, roughness: m.roughness, alpha: m.alpha, texture: m.texture,
+    };
+    let e = scene.entity_new(id, src.name + "_" + ToString(id), src.mesh, mat);
+    e.visible = src.visible;
+    let t = src.transform;
+    e.transform.position = bmath.v3(t.position.x, t.position.y, t.position.z);
+    e.transform.rotation = bmath.v3(t.rotation.x, t.rotation.y, t.rotation.z);
+    e.transform.scale = bmath.v3(t.scale.x, t.scale.y, t.scale.z);
+    insert_new(st, e);
+    if editor_has_camera(st, src.id) {
+        let old = component.reg_get(st.components, src.id, "camera");
+        editor_attach_camera(st, id);
+        let copy = component.reg_get(st.components, id, "camera");
+        copy.set_enabled(old.enabled());
+        copy.set_prop_f64(3, old.prop_f64(3));
+        copy.set_prop_f64(4, old.prop_f64(4));
+    }
+    editor_log(st, "duplicate " + e.name);
     return id;
 }
 
@@ -362,6 +405,11 @@ pub fn editor_toggle_play(st: EditorState) {
         // exiting Play: restore the captured baseline bitwise, report diffs
         let diffs = playback.playback_diff(st.doc, st.playback);
         playback.playback_restore(st.doc, st.playback);
+        var index: int32 = 0;
+        while index < st.doc.sc.entities.Len() {
+            sync_entity_camera(st, st.doc.sc.entities.Get(index));
+            index += 1;
+        }
         st.mode = "edit";
         if diffs.Len() > 0 {
             editor_log(st, "exit Play: rolled back " + int_text(diffs.Len()) + " change(s)");
@@ -404,8 +452,61 @@ pub fn editor_toggle_snap(st: EditorState) {
 // Undo / Redo
 // ---------------------------------------------------------------------------
 
+// Preserve order on both lists, including when the last id has been reused.
+fn swap_structure(st: EditorState, e: history.HistoryEntry) {
+    let r = st.components;
+    let entities = st.doc.sc.entities;
+    if e.structural == "entity" {
+        if e.detached.Len() == 0 {
+            let pos = io.doc_find(st.doc, e.id);
+            if pos < 0 { return; }
+            e.entity_slot = pos;
+            e.detached.Push(entities.Remove(pos as int32));
+        } else {
+            let obj = e.detached.Remove(0);
+            var j = entities.Len();
+            entities.Push(obj);
+            while j > e.entity_slot {
+                entities.Set(j as int32, entities.Get((j - 1) as int32));
+                j -= 1;
+            }
+            entities.Set(j as int32, obj);
+        }
+    }
+    if e.camera.Len() == 0 {
+        e.camera_slot = component.reg_find(r, e.id, "camera");
+        if e.camera_slot >= 0 {
+            e.camera.Push(component.reg_at(r, e.camera_slot));
+            component.reg_detach(r, e.id, "camera");
+        }
+    } else {
+        let cam = e.camera.Remove(0);
+        var j = component.reg_attach(r, cam);
+        while j > e.camera_slot {
+            r.items.Set(j as int32, r.items.Get((j - 1) as int32));
+            j -= 1;
+        }
+        r.items.Set(j as int32, cam);
+    }
+}
+
+pub fn editor_toggle_camera(st: EditorState) {
+    if selected_index(st) < 0 { return; }
+    let e = history.history_selection_entry(st.selected);
+    e.id = st.selected;
+    e.structural = "camera";
+    if editor_has_camera(st, e.id) {
+        swap_structure(st, e);
+        mark_dirty(st);
+        editor_log(st, "camera detached");
+    } else { editor_attach_camera(st, e.id); }
+    history.history_push(st.history, e);
+}
+
 fn apply_entry(st: EditorState, e: history.HistoryEntry) {
-    if e.id >= 0 {
+    if e.structural != "" {
+        swap_structure(st, e);
+    } else if e.id >= 0 {
         let idx = io.doc_find(st.doc, e.id);
         if idx >= 0 {
             let ent = st.doc.sc.entities.Get(idx as int32);
@@ -516,6 +617,8 @@ pub fn editor_save(st: EditorState, path: string) -> int64 {
 
 pub fn editor_load(st: EditorState, path: string) {
     st.doc = io.doc_load(path);
+    st.history = history.history_new(st.history.depth);
+    st.components = component.reg_new();
     st.selected = -1;
     mark_dirty(st);
     editor_log(st, "loaded " + path);
@@ -523,6 +626,8 @@ pub fn editor_load(st: EditorState, path: string) {
 
 pub fn editor_load_text(st: EditorState, text: string) {
     st.doc = io.doc_from_text(text);
+    st.history = history.history_new(st.history.depth);
+    st.components = component.reg_new();
     st.selected = -1;
     mark_dirty(st);
     editor_log(st, "scene text applied");

@@ -24,13 +24,13 @@ Windows Studio 预览的功能状态见下表。运行时和其他平台以各�
 | Project 面板 | `partial` | Studio 显示当前场景网格，尚缺完整文件浏览和资源导入 |
 | 面板拖拽停靠 / 浮动 / 布局保存 | `partial` | 两套预设可拖动分隔条、保存和恢复尺寸，未接任意停靠 |
 | Play / Edit 模式分离 + 回滚 | `partial` | 属性快照、历史隔离，未接游戏主循环 |
-| Undo / Redo 命令栈 | `partial` | 选择、变换、颜色、显隐可逆，增删会重置历史 |
-| Gizmo 拖拽 | `partial` | W/E/R 与 XY 拖动，尚缺单轴手柄锁定 |
+| Undo / Redo 命令栈 | `partial` | 选择、变换、颜色、显隐、增删、复制、相机挂载可逆。光照还未纳入命令栈 |
+| Gizmo 拖拽 | `partial` | W/E/R 实时预览，手柄可锁定单轴。尚缺局部坐标系和多选 |
 | 拖拽赋引用 | `planned` | — |
 | 右键菜单 / 框选 / 多选 | `planned` | 多选数据结构已在（`selected` 列表），交互未接 |
 | Prefab / 变体 | `planned` | — |
 | 场景视图烘焙光照 | `not-planned` | 无 GPU compute 通道前无意义 |
-| 编辑器扩展 API | `partial` | Wang 菜单、快捷键、Inspector 操作和 Lighting 窗口，未兼容 Unity C# 插件 |
+| 编辑器扩展 API | `partial` | Wang 菜单、快捷键、Inspector 操作和可注册的窗口。Lighting 与 Material 共用输入和绘制通道。未兼容 Unity C# 插件 |
 
 ## B. 运行时
 

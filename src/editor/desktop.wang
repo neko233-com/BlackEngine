@@ -9,7 +9,8 @@ import "editor.wang" as ed;
 import "studio.wang" as model;
 import "studio_view.wang" as paint;
 import "scene_view.wang" as scene;
-import "lighting_window.wang" as light;
+import "dock.wang" as dock;
+import "handles.wang" as handles;
 import "panel.wang" as panel;
 import "studio_storage.wang" as storage;
 import fs;
@@ -17,6 +18,7 @@ import os;
 @version("1")
 
 class Gesture {
+    drag: handles.Drag;
     kind: string;
     value: int64;
     x: int64;
@@ -24,10 +26,11 @@ class Gesture {
     ctrl: bool;
     shift: bool;
     alt: bool;
+    window_id: int64;
 }
 
 fn gesture_new() -> Gesture {
-    return new Gesture { kind: "", value: 0, x: 0, y: 0, ctrl: false, shift: false, alt: false };
+    return new Gesture { kind: "", value: 0, x: 0, y: 0, ctrl: false, shift: false, alt: false, window_id: 0, drag: handles.drag_new() };
 }
 
 fn keyboard(a: model.Studio, d: Gesture, e: win.Win32Event) -> bool {
@@ -36,6 +39,13 @@ fn keyboard(a: model.Studio, d: Gesture, e: win.Win32Event) -> bool {
     if e.key == "Shift" { d.shift = down; return false; }
     if e.key == "Alt" { d.alt = down; return false; }
     if !down { return false; }
+    if d.drag.active {
+        if e.key != "Escape" { return false; }
+        handles.finish(d.drag, a.state, false);
+        d.kind = "";
+        Ptr.CallI32(Ptr.Resolve("user32.dll", "ReleaseCapture"));
+        return true;
+    }
     var chord = "";
     if d.ctrl { chord = "ctrl+"; }
     if d.shift { chord = chord + "shift+"; }
@@ -45,6 +55,7 @@ fn keyboard(a: model.Studio, d: Gesture, e: win.Win32Event) -> bool {
 }
 
 fn pointer(a: model.Studio, v: scene.View, d: Gesture, e: win.Win32Event) -> bool {
+    if d.drag.active && (e.kind == "mouse_down" || e.kind == "wheel") { return false; }
     if e.kind == "wheel" {
         let pane = flex.hit(a.active.tree, e.x, e.y);
         if a.active.preset == "studio" && pane == 14 {
@@ -56,22 +67,31 @@ fn pointer(a: model.Studio, v: scene.View, d: Gesture, e: win.Win32Event) -> boo
         let hit = ui.target_at(a.events, e.x, e.y);
         d.x = e.x; d.y = e.y;
         d.kind = "";
-        if hit.action == "lighting" {
+        if hit.action == "panel" && e.key == "MouseLeft" {
             if !model.commit(a) { return true; }
+            let index = dock.index(a.dock, a.tab);
+            if index < 0 { return true; }
+            let win = a.dock.windows.Get(index as int32);
+            if win.command.id != hit.value { return true; }
             a.searching = false;
             d.x = hit.x;
             d.y = hit.y;
-            let id = panel.pointer(a.lighting, e.x - d.x, e.y - d.y);
-            light.apply(a.lighting, id, a.state);
-            if panel.control(a.lighting, a.lighting.focused).kind == "slider" {
-                d.kind = "slider"; d.value = a.lighting.focused;
+            let p = win.content;
+            model.window_input(a, win, panel.pointer(p, e.x - d.x, e.y - d.y));
+            if panel.control(p, p.focused).kind == "slider" {
+                d.kind = "slider"; d.value = p.focused; d.window_id = win.command.id;
             }
         } else if hit.action == "scene" {
             if !model.commit(a) { return true; }
             a.searching = false;
             let id = scene.pick(v, e.x, e.y);
-            if e.key == "MouseRight" || id < 0 { d.kind = "orbit"; }
-            else { model.activate(a, "select", id); d.kind = "object"; }
+            if e.key == "MouseRight" { d.kind = "orbit"; }
+            else if e.key == "MouseLeft" {
+                if scene.start_drag(v, a.state, d.drag, e.x, e.y, true) { d.kind = "object"; }
+                else if id >= 0 && model.activate(a, "select", id) {
+                    if scene.start_drag(v, a.state, d.drag, e.x, e.y, false) { d.kind = "object"; }
+                } else { d.kind = "orbit"; }
+            }
         } else if hit.action == "split" {
             d.kind = "split";
             d.value = hit.value;
@@ -84,23 +104,28 @@ fn pointer(a: model.Studio, v: scene.View, d: Gesture, e: win.Win32Event) -> boo
     }
     if d.kind == "" { return false; }
     let dx = e.x - d.x;
-    let dy = e.y - d.y;
     if e.kind == "mouse_move" || e.kind == "mouse_up" {
         if d.kind == "slider" {
-            let c = panel.control(a.lighting, d.value);
+            let index = dock.index(a.dock, a.tab);
+            if index < 0 { d.kind = ""; return true; }
+            let win = a.dock.windows.Get(index as int32);
+            if win.command.id != d.window_id { d.kind = ""; return true; }
+            let c = panel.control(win.content, d.value);
             let area = c.area;
             let x = ui.clamp(e.x - d.x, area.x, area.x + area.w - 1);
-            let id = panel.pointer(a.lighting, x, area.y + area.h / 2);
-            light.apply(a.lighting, id, a.state);
+            model.window_input(a, win, panel.pointer(win.content, x, area.y + area.h / 2));
         }
         if d.kind == "split" { ui.drag_split(a.active, d.value, e.x, e.y); }
         if d.kind == "orbit" { a.yaw = a.yaw + (dx as float64) * 0.008; d.x = e.x; }
-        if d.kind == "object" && e.kind == "mouse_up" && (dx > 3 || dx < -3 || dy > 3 || dy < -3) {
-            ed.editor_drag_gizmo(a.state, (dx as float64) / 100.0, -(dy as float64) / 100.0, 0.0);
-            model.refresh(a);
+        if d.kind == "object" {
+            handles.preview(d.drag, a.state, e.x, e.y);
+            if e.kind == "mouse_up" {
+                handles.finish(d.drag, a.state, true);
+                model.refresh(a);
+            }
         }
         if e.kind == "mouse_up" { d.kind = ""; }
-        return d.kind != "object";
+        return true;
     }
     return false;
 }
@@ -124,6 +149,8 @@ fn shots(a: model.Studio, v: scene.View) {
     export_frame(s, a, v, "admin");
     Assert(model.key(a, "ctrl+7"));
     export_frame(s, a, v, "lighting");
+    Assert(model.key(a, "ctrl+8"));
+    export_frame(s, a, v, "material");
     g.dispose(s);
 }
 
@@ -148,7 +175,12 @@ fn desktop(a: model.Studio, v: scene.View, smoke: bool) {
             let e = events.Get(i);
             if e.kind == "key_down" || e.kind == "key_up" {
                 if keyboard(a, d, e) { dirty = true; }
-            } else if e.kind == "blur" { d = gesture_new(); }
+            } else if e.kind == "blur" {
+                handles.finish(d.drag, a.state, false);
+                if d.kind != "" { Ptr.CallI32(Ptr.Resolve("user32.dll", "ReleaseCapture")); }
+                d = gesture_new();
+                dirty = true;
+            }
             else if e.kind == "paint" { expose = true; }
             else if e.kind == "resize" { dirty = true; }
             else {

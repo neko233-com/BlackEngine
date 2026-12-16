@@ -933,6 +933,9 @@ key(p: Panel, k: string) -> int64
 slider_x(c: Control) -> int64
 set_enabled(p: Panel, id: int64, enabled: bool) -> bool
 set_value(p: Panel, id: int64, value: int64) -> bool
+set_style(p: Panel, id: int64, ink: int64, background: int64, accent: int64, bold: bool, padding: int64) -> bool
+reset_style(p: Panel, id: int64) -> bool
+foreground(c: Control, accent: bool, inherited: int64, muted: int64) -> int64
 
 registry_new(capacity: int64) -> Registry
 register(r: Registry, owner: int64, id: int64, kind: string, path: string, shortcut: string, target: string) -> bool
@@ -956,3 +959,31 @@ dispatch_next(r: Registry, handler: ExtensionHandler) -> int64
 `editor/history` 的 HistoryEntry 新增 properties、visible、albedo。通过 `entity_entry(e,selected)` 记录带属性的快照。撤销或重做应用快照时交换前后值。原有 history_entry 和 selection 入口维持变换及选择语义。
 
 `editor/studio_storage` 的 `serialize_layout(a,b) -> string` 与 `restore_layout(text,a,b) -> bool` 持久化两套面板尺寸。场景读写入口为 `store(st,path) -> bool`、`load(st,path) -> bool`，`valid_scene(raw) -> bool` 检查本编辑器规范化文本。详见 [Studio 操作指南](studio.md)。
+
+### Studio 窗口、组件和交互补充
+
+`panel.Control.style` 保存独立 Style。文字、背景和强调色接受 24 位 RGB 或 -1 继承，内边距接受 0 至 65535 或 -1 继承。禁用控件优先使用主题 muted。无效样式不会改变控件。
+
+`editor/dock` 中的 Window 持有一个命令、标题、面板和 WindowHandler。处理器实现 `sync()`、`change(control: int64)`。可保留 EditorState 和 Panel，不得持有宿主形成引用环。扩展注销会将旧命令的 owner 清零并禁用，随后调用 Studio 的 refresh 清理窗口引用。注册示例为 `lighting_window.Lighting` 和 `material_window.Material`，两者均由 `controls() -> panel.Panel` 创建控件树。Lighting 的 `install(r)`、`sync(p,st)` 仍供独立宿主使用。
+
+```wang
+dock.dock_new() -> Dock
+dock.install(d: Dock, r: Registry, owner: int64, id: int64, title: string, shortcut: string, p: Panel, handler: WindowHandler) -> bool
+dock.index(d: Dock, tab: string) -> int64
+dock.prune(d: Dock)
+dock.input(w: Window, id: int64)
+studio.window_input(a: Studio, w: Window, id: int64)
+editor.editor_duplicate(st: EditorState) -> int64
+editor.editor_toggle_camera(st: EditorState)
+editor.sync_entity_camera(st: EditorState, e: Entity)
+handles.drag_new() -> Drag
+handles.begin(d: Drag, st: EditorState, x: int64, y: int64, scale: float64, cs: float64, sn: float64, pitch: float64) -> bool
+handles.segment(d: Drag, axis: int64, ax: int64, ay: int64, bx: int64, by: int64)
+scene_view.start_drag(v: View, st: EditorState, d: Drag, x: int64, y: int64, axes_only: bool) -> bool
+handles.preview(d: Drag, st: EditorState, x: int64, y: int64)
+handles.finish(d: Drag, st: EditorState, accept: bool) -> bool
+```
+
+按下时以视口上次绘制的世界轴线段启动拖动，轴号 1、2、3 对应 X、Y、Z。预览总是相对于开始值，结束时仅对已提交的变动写入历史。HistoryEntry 的 structural 为 entity 或 camera 时保留原列表位置，detached 和 camera 仅在对象移除后持有对象。复制返回新 ID，无选中实体时返回 -1。
+
+Studio 场景兼容 v1，末尾可按注册顺序追加 `component ` 和 CameraComponent.to_data()，每项一行。旧场景不包含这些行，仍按原字节序列化。未知组件、重复相机、孤立实体或非规范记录均拒绝读写。独立的 scene_io 文本接口只读写场景本体。
