@@ -177,11 +177,17 @@ pub fn register_class(name: string) -> int64 {
     Ptr.StoreI32(Ptr.Add(wc, 20), 0); // cbWndExtra
     Ptr.StorePtr(Ptr.Add(wc, 24), inst); // hInstance
     Ptr.StorePtr(Ptr.Add(wc, 32), Ptr.Null()); // hIcon
-    Ptr.StorePtr(Ptr.Add(wc, 40), Ptr.Null()); // hCursor
+    let cursor = Ptr.CallPtr(Ptr.Resolve("user32.dll", "LoadCursorW"), Ptr.Null(), 32512);
+    Ptr.StorePtr(Ptr.Add(wc, 40), cursor);
     Ptr.StorePtr(Ptr.Add(wc, 48), Ptr.Null()); // hbrBackground
     Ptr.StorePtr(Ptr.Add(wc, 56), Ptr.Null()); // lpszMenuName
     Ptr.StorePtr(Ptr.Add(wc, 64), wide_name); // lpszClassName
-    return Ptr.CallI32(Ptr.Resolve("user32.dll", "RegisterClassW"), wc);
+    let atom = Ptr.CallI32(Ptr.Resolve("user32.dll", "RegisterClassW"), wc);
+    let result_error = get_last_error();
+    Ptr.Free(wc);
+    Ptr.Free(wide_name);
+    if atom == 0 { Ptr.CallVoid(Ptr.Resolve("kernel32.dll", "SetLastError"), result_error); }
+    return atom;
 }
 
 // Create a real owned top-level window (hidden until window_show). On failure
@@ -203,8 +209,11 @@ pub fn window_create(title: string, w: int64, h: int64) -> Win32Window {
     // CreateWindowExW(exStyle, class, title, style, x, y, w, h, parent, menu,
     //                  hinstance, param) - 12 arguments, FFI limit is 14.
     let hwnd = Ptr.CallPtr(Ptr.Resolve("user32.dll", "CreateWindowExW"), 0, wide_name, wide_title, WS_OVERLAPPEDWINDOW, 100, 100, w, h, Ptr.Null(), Ptr.Null(), inst, Ptr.Null());
+    let create_error = get_last_error();
+    Ptr.Free(wide_name);
+    Ptr.Free(wide_title);
     if Ptr.IsNull(hwnd) {
-        return win_fail(title, "window: CreateWindowExW failed (error " + int_text(get_last_error()) + ")");
+        return win_fail(title, "window: CreateWindowExW failed (error " + int_text(create_error) + ")");
     }
     let win = new Win32Window {
         hwnd: hwnd,
@@ -232,6 +241,7 @@ pub fn window_client_size(win: Win32Window) {
     Ptr.CallI32(Ptr.Resolve("user32.dll", "GetClientRect"), win.hwnd, rect);
     win.width = Ptr.LoadI32(Ptr.Add(rect, 8));
     win.height = Ptr.LoadI32(Ptr.Add(rect, 12));
+    Ptr.Free(rect);
 }
 
 // Resize the window (SetWindowPos with SWP_NOMOVE|SWP_NOZORDER).
@@ -285,6 +295,7 @@ pub fn post_null_message() -> bool {
     let msg = Ptr.Alloc(48);
     // PM_NOREMOVE: make sure the thread message queue exists before posting.
     Ptr.CallI32(Ptr.Resolve("user32.dll", "PeekMessageW"), msg, Ptr.Null(), 0, 0, 0);
+    Ptr.Free(msg);
     let tid = Ptr.CallI32(Ptr.Resolve("kernel32.dll", "GetCurrentThreadId"));
     let r = Ptr.CallI32(Ptr.Resolve("user32.dll", "PostThreadMessageW"), tid, 0, 0, 0);
     return r != 0;
@@ -306,6 +317,12 @@ fn hiword(v: int64) -> int64 {
     return u32(v) / 65536;
 }
 
+fn loword_signed(v: int64) -> int64 {
+    let u = loword(v);
+    if u >= 32768 { return u - 65536; }
+    return u;
+}
+
 fn hiword_signed(v: int64) -> int64 {
     let u = hiword(v);
     if u >= 32768 {
@@ -316,6 +333,10 @@ fn hiword_signed(v: int64) -> int64 {
 
 // Virtual key code -> action token (matches actions.wang key names).
 pub fn vk_name(vk: int64) -> string {
+    if vk == 36 { return "Home"; }
+    if vk == 35 { return "End"; }
+    if vk == 46 { return "Delete"; }
+    if vk >= 96 && vk <= 105 { return int_text(vk - 96); }
     if vk == 32 {
         return "Space";
     }
@@ -396,8 +417,8 @@ fn translate_message(win: Win32Window, actions: input.ActionMap, m: int64, wp: i
         }
         push_event(events, "key_up", key, 0, 0, 0);
     } else if m == WM_MOUSEMOVE {
-        let x = loword(lp);
-        let y = hiword(lp);
+        let x = loword_signed(lp);
+        let y = hiword_signed(lp);
         input.map_set_mouse(actions, x as float64, y as float64);
         push_event(events, "mouse_move", "", x, y, 0);
     } else if m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN {
@@ -405,18 +426,23 @@ fn translate_message(win: Win32Window, actions: input.ActionMap, m: int64, wp: i
         if !win.keys.Contains(key) {
             win.keys.Push(key);
         }
-        push_event(events, "mouse_down", key, loword(lp), hiword(lp), 0);
+        push_event(events, "mouse_down", key, loword_signed(lp), hiword_signed(lp), 0);
     } else if m == WM_LBUTTONUP || m == WM_RBUTTONUP || m == WM_MBUTTONUP {
         let key = mouse_button(m);
         let idx = key_index(win.keys, key);
         if idx >= 0 {
             win.keys.Remove(idx as int32);
         }
-        push_event(events, "mouse_up", key, loword(lp), hiword(lp), 0);
+        push_event(events, "mouse_up", key, loword_signed(lp), hiword_signed(lp), 0);
     } else if m == WM_MOUSEWHEEL {
         let delta = hiword_signed(wp);
         input.map_set_axis(actions, "mouse_wheel", delta as float64 / 120.0);
-        push_event(events, "wheel", "", loword(lp), hiword(lp), delta);
+        let pt = Ptr.Alloc(8);
+        Ptr.StoreI32(pt, loword_signed(lp));
+        Ptr.StoreI32(Ptr.Add(pt, 4), hiword_signed(lp));
+        Ptr.CallI32(Ptr.Resolve("user32.dll", "ScreenToClient"), win.hwnd, pt);
+        push_event(events, "wheel", "", Ptr.LoadI32(pt), Ptr.LoadI32(Ptr.Add(pt, 4)), delta);
+        Ptr.Free(pt);
     } else if m == WM_SIZE {
         win.width = loword(lp);
         win.height = hiword(lp);
@@ -424,7 +450,10 @@ fn translate_message(win: Win32Window, actions: input.ActionMap, m: int64, wp: i
     } else if m == WM_CLOSE || m == WM_DESTROY {
         win.closed = true;
         push_event(events, "close", "", 0, 0, 0);
+    } else if m == 15 {
+        push_event(events, "paint", "", 0, 0, 0);
     } else if m == WM_KILLFOCUS {
+        push_event(events, "blur", "", 0, 0, 0);
         win.keys.Clear();
     }
 }
@@ -449,7 +478,9 @@ pub fn window_poll(win: Win32Window, actions: input.ActionMap) -> List<Win32Even
     }
     let msg = Ptr.Alloc(48); // MSG
     var running = true;
-    while running {
+    var budget: int64 = 256;
+    while running && budget > 0 {
+        budget -= 1;
         // PeekMessageW(msg, hwnd, min, max, PM_REMOVE); hwnd NULL also sees
         // thread messages such as WM_QUIT.
         let got = Ptr.CallI32(Ptr.Resolve("user32.dll", "PeekMessageW"), msg, Ptr.Null(), 0, 0, 1);
@@ -469,6 +500,13 @@ pub fn window_poll(win: Win32Window, actions: input.ActionMap) -> List<Win32Even
             }
         }
     }
+    // DefWindowProc can destroy the HWND synchronously inside WM_SYSCOMMAND.
+    // Such a close never returns to PeekMessage as a queued WM_CLOSE.
+    if !win.closed && win.owns && !is_window(win.hwnd) {
+        win.closed = true;
+        push_event(events, "close", "", 0, 0, 0);
+    }
+    Ptr.Free(msg);
     input.map_update(actions, win.keys);
     return events;
 }

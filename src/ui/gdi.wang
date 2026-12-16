@@ -1,0 +1,251 @@
+// Windows x64 software surface. All drawing targets one top-down 32-bit DIB.
+// Keep one Surface per view and dispose it when the view is resized or closed.
+@version("1")
+
+pub class Surface {
+    w: int64;
+    h: int64;
+    error: string;
+    dc: ptr;
+    bitmap: ptr;
+    pixels: ptr;
+    normal: ptr;
+    bold: ptr;
+    pen: ptr;
+    no_pen: ptr;
+    brush: ptr;
+    work: ptr;          // RECT, POINT[3], BITMAPINFO or PNG scratch
+    utf16: ptr;
+    units: int64;
+}
+
+fn release_object(handle: ptr) {
+    if !Ptr.IsNull(handle) {
+        Ptr.CallI32(Ptr.Resolve("gdi32.dll", "DeleteObject"), handle);
+    }
+}
+
+pub fn dispose(s: Surface) {
+    // Destroy the memory DC first to unselect the bitmap and font. Stock
+    // brushes and pens belong to GDI and must not be freed.
+    if !Ptr.IsNull(s.dc) {
+        Ptr.CallI32(Ptr.Resolve("gdi32.dll", "DeleteDC"), s.dc);
+        s.dc = Ptr.Null();
+    }
+    release_object(s.bitmap);
+    release_object(s.normal);
+    release_object(s.bold);
+    s.bitmap = Ptr.Null();
+    s.pixels = Ptr.Null();
+    s.normal = Ptr.Null();
+    s.bold = Ptr.Null();
+    if !Ptr.IsNull(s.work) { Ptr.Free(s.work); s.work = Ptr.Null(); }
+    if !Ptr.IsNull(s.utf16) { Ptr.Free(s.utf16); s.utf16 = Ptr.Null(); }
+    s.units = 0;
+}
+
+fn failed(s: Surface, reason: string) -> Surface {
+    dispose(s);
+    s.error = reason;
+    return s;
+}
+
+// MultiByteToWideChar returns the number of UTF-16 units including the NUL.
+fn wide(s: Surface, value: string) -> int64 {
+    let utf8 = Ptr.ToCstr(value);
+    let convert = Ptr.Resolve("kernel32.dll", "MultiByteToWideChar");
+    var n = Ptr.CallI32(convert, 65001, 0, utf8, -1, s.utf16, s.units);
+    if n == 0 {
+        let need = Ptr.CallI32(convert, 65001, 0, utf8, -1, Ptr.Null(), 0);
+        if need > s.units {
+            let buffer = Ptr.Alloc(2 * need);
+            if !Ptr.IsNull(buffer) {
+                Ptr.Free(s.utf16);
+                s.utf16 = buffer;
+                s.units = need;
+                n = Ptr.CallI32(convert, 65001, 0, utf8, -1, s.utf16, s.units);
+            }
+        }
+    }
+    Ptr.Free(utf8);
+    return n;
+}
+
+fn font(name: ptr, weight: int64) -> ptr {
+    return Ptr.CallPtr(Ptr.Resolve("gdi32.dll", "CreateFontW"),
+        -13, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, name);
+}
+
+fn select_object(s: Surface, object: ptr) -> ptr {
+    return Ptr.CallPtr(Ptr.Resolve("gdi32.dll", "SelectObject"), s.dc, object);
+}
+
+pub fn surface_new(w: int64, h: int64) -> Surface {
+    let nil = Ptr.Null();
+    let s = new Surface {
+        w: w, h: h, error: "", dc: nil, bitmap: nil, pixels: nil,
+        normal: nil, bold: nil, pen: nil, no_pen: nil, brush: nil,
+        work: nil, utf16: nil, units: 512,
+    };
+    if w < 1 || h < 1 || w > 16384 || h > 16384 || w * h > 67108864 {
+        return failed(s, "gdi: invalid surface dimensions");
+    }
+    let create = Ptr.Resolve("gdi32.dll", "CreateCompatibleDC");
+    if Ptr.IsNull(create) { return failed(s, "gdi: Windows GDI unavailable"); }
+    s.dc = Ptr.CallPtr(create, nil);
+    if Ptr.IsNull(s.dc) { return failed(s, "gdi: CreateCompatibleDC failed"); }
+    s.work = Ptr.Alloc(64);
+    s.utf16 = Ptr.Alloc(2 * s.units);
+    if Ptr.IsNull(s.work) || Ptr.IsNull(s.utf16) {
+        return failed(s, "gdi: scratch allocation failed");
+    }
+    // BITMAPINFOHEADER, BI_RGB. A negative height means scanline 0 is the top.
+    let info = s.work;
+    Ptr.StoreI32(info, 40);
+    Ptr.StoreI32(Ptr.Add(info, 4), w);
+    let top_down = -h;
+    Ptr.StoreI32(Ptr.Add(info, 8), top_down);
+    Ptr.StoreI32(Ptr.Add(info, 12), 0x00200001);
+    Ptr.StoreI64(Ptr.Add(info, 16), 0);
+    Ptr.StoreI64(Ptr.Add(info, 24), 0);
+    Ptr.StoreI64(Ptr.Add(info, 32), 0);
+    let dest = Ptr.Add(info, 48);
+    s.bitmap = Ptr.CallPtr(Ptr.Resolve("gdi32.dll", "CreateDIBSection"), s.dc, info, 0, dest, nil, 0);
+    if Ptr.IsNull(s.bitmap) { return failed(s, "gdi: CreateDIBSection failed"); }
+    s.pixels = Ptr.LoadPtr(dest);
+    if Ptr.IsNull(s.pixels) || Ptr.IsNull(select_object(s, s.bitmap)) {
+        return failed(s, "gdi: bitmap selection failed");
+    }
+    if wide(s, "Segoe UI") == 0 { return failed(s, "gdi: font name conversion failed"); }
+    s.normal = font(s.utf16, 400);
+    s.bold = font(s.utf16, 600);
+    if Ptr.IsNull(s.normal) || Ptr.IsNull(s.bold) {
+        return failed(s, "gdi: CreateFontW failed");
+    }
+    let stock = Ptr.Resolve("gdi32.dll", "GetStockObject");
+    s.pen = Ptr.CallPtr(stock, 19);     // DC_PEN
+    s.no_pen = Ptr.CallPtr(stock, 8);   // NULL_PEN
+    s.brush = Ptr.CallPtr(stock, 18);   // DC_BRUSH
+    if Ptr.IsNull(s.pen) || Ptr.IsNull(s.no_pen) || Ptr.IsNull(select_object(s, s.brush)) {
+        return failed(s, "gdi: stock object unavailable");
+    }
+    Ptr.CallI32(Ptr.Resolve("gdi32.dll", "SetBkMode"), s.dc, 1);
+    return s;
+}
+
+// Convert 0xRRGGBB to COLORREF.
+fn rgb(color: int64) -> int64 {
+    return (color % 256) * 65536 + (color / 256 % 256) * 256 + color / 65536 % 256;
+}
+
+fn rect(p: ptr, x: int64, y: int64, w: int64, h: int64) {
+    Ptr.StoreI32(p, x);
+    Ptr.StoreI32(Ptr.Add(p, 4), y);
+    let right = x + w;
+    let bottom = y + h;
+    Ptr.StoreI32(Ptr.Add(p, 8), right);
+    Ptr.StoreI32(Ptr.Add(p, 12), bottom);
+}
+
+pub fn box(s: Surface, x: int64, y: int64, w: int64, h: int64, color: int64) {
+    if w <= 0 || h <= 0 || Ptr.IsNull(s.dc) { return; }
+    rect(s.work, x, y, w, h);
+    Ptr.CallI32(Ptr.Resolve("gdi32.dll", "SetDCBrushColor"), s.dc, rgb(color));
+    Ptr.CallI32(Ptr.Resolve("user32.dll", "FillRect"), s.dc, s.work, s.brush);
+}
+
+pub fn label(s: Surface, x: int64, y: int64, w: int64, h: int64, color: int64, text: string, bold: bool) {
+    if w <= 0 || h <= 0 || text == "" || Ptr.IsNull(s.dc) { return; }
+    let n = wide(s, text);
+    if n == 0 { s.error = "gdi: text conversion failed"; return; }
+    if bold { select_object(s, s.bold); } else { select_object(s, s.normal); }
+    Ptr.CallI32(Ptr.Resolve("gdi32.dll", "SetTextColor"), s.dc, rgb(color));
+    rect(s.work, x, y, w, h);
+    // DT_END_ELLIPSIS | DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER
+    Ptr.CallI32(Ptr.Resolve("user32.dll", "DrawTextW"), s.dc, s.utf16, -1, s.work, 0x8824);
+}
+
+pub fn line(s: Surface, x1: int64, y1: int64, x2: int64, y2: int64, color: int64) {
+    if Ptr.IsNull(s.dc) { return; }
+    select_object(s, s.pen);
+    Ptr.CallI32(Ptr.Resolve("gdi32.dll", "SetDCPenColor"), s.dc, rgb(color));
+    Ptr.CallI32(Ptr.Resolve("gdi32.dll", "MoveToEx"), s.dc, x1, y1, Ptr.Null());
+    Ptr.CallI32(Ptr.Resolve("gdi32.dll", "LineTo"), s.dc, x2, y2);
+}
+
+pub fn triangle(s: Surface, x1: int64, y1: int64, x2: int64, y2: int64, x3: int64, y3: int64, color: int64) {
+    if Ptr.IsNull(s.dc) { return; }
+    select_object(s, s.no_pen);
+    Ptr.CallI32(Ptr.Resolve("gdi32.dll", "SetDCBrushColor"), s.dc, rgb(color));
+    Ptr.StoreI32(s.work, x1);
+    Ptr.StoreI32(Ptr.Add(s.work, 4), y1);
+    Ptr.StoreI32(Ptr.Add(s.work, 8), x2);
+    Ptr.StoreI32(Ptr.Add(s.work, 12), y2);
+    Ptr.StoreI32(Ptr.Add(s.work, 16), x3);
+    Ptr.StoreI32(Ptr.Add(s.work, 20), y3);
+    Ptr.CallI32(Ptr.Resolve("gdi32.dll", "Polygon"), s.dc, s.work, 3);
+}
+
+pub fn unclip(s: Surface) {
+    if Ptr.IsNull(s.dc) { return; }
+    Ptr.CallI32(Ptr.Resolve("gdi32.dll", "SelectClipRgn"), s.dc, Ptr.Null());
+}
+
+pub fn clip(s: Surface, x: int64, y: int64, w: int64, h: int64) {
+    if Ptr.IsNull(s.dc) { return; }
+    unclip(s);
+    if w <= 0 || h <= 0 {
+        Ptr.CallI32(Ptr.Resolve("gdi32.dll", "IntersectClipRect"), s.dc, 0, 0, 0, 0);
+        return;
+    }
+    let right = x + w;
+    let bottom = y + h;
+    Ptr.CallI32(Ptr.Resolve("gdi32.dll", "IntersectClipRect"), s.dc, x, y, right, bottom);
+}
+
+pub fn present(s: Surface, hwnd: ptr) -> bool {
+    if Ptr.IsNull(s.dc) || Ptr.IsNull(hwnd) { return false; }
+    let dest = Ptr.CallPtr(Ptr.Resolve("user32.dll", "GetDC"), hwnd);
+    if Ptr.IsNull(dest) { return false; }
+    let ok = Ptr.CallI32(Ptr.Resolve("gdi32.dll", "BitBlt"), dest, 0, 0, s.w, s.h, s.dc, 0, 0, 0x00CC0020);
+    Ptr.CallI32(Ptr.Resolve("user32.dll", "ReleaseDC"), hwnd, dest);
+    return ok != 0;
+}
+
+pub fn save_png(s: Surface, path: string) -> bool {
+    if Ptr.IsNull(s.dc) { return false; }
+    if path == "" || wide(s, path) == 0 { s.error = "gdi: invalid path"; return false; }
+    let start = Ptr.Resolve("gdiplus.dll", "GdiplusStartup");
+    if Ptr.IsNull(start) { s.error = "gdi: GDI+ unavailable"; return false; }
+    let input = s.work;
+    Ptr.StoreI64(input, 1);
+    Ptr.StoreI64(Ptr.Add(input, 8), 0);
+    Ptr.StoreI64(Ptr.Add(input, 16), 0);
+    let token = Ptr.Add(s.work, 24);
+    let image = Ptr.Add(s.work, 32);
+    let codec = Ptr.Add(s.work, 40);
+    if Ptr.CallI32(start, token, input, Ptr.Null()) != 0 {
+        s.error = "gdi: GdiplusStartup failed";
+        return false;
+    }
+    // Flush batched drawing before GDI+ reads the DIB. PixelFormat32bppRGB
+    // ignores the spare byte so all PNG pixels remain opaque.
+    Ptr.CallI32(Ptr.Resolve("gdi32.dll", "GdiFlush"));
+    let stride = s.w * 4;
+    var status = Ptr.CallI32(Ptr.Resolve("gdiplus.dll", "GdipCreateBitmapFromScan0"),
+        s.w, s.h, stride, 0x22009, s.pixels, image);
+    if status == 0 {
+        Ptr.StoreI32(codec, 0x557CF406);
+        Ptr.StoreI32(Ptr.Add(codec, 4), 0x11D31A04);
+        Ptr.StoreI32(Ptr.Add(codec, 8), 0x0000739A);
+        Ptr.StoreI32(Ptr.Add(codec, 12), 0x2EF31EF8);
+        let bitmap = Ptr.LoadPtr(image);
+        status = Ptr.CallI32(Ptr.Resolve("gdiplus.dll", "GdipSaveImageToFile"),
+            bitmap, s.utf16, codec, Ptr.Null());
+        Ptr.CallI32(Ptr.Resolve("gdiplus.dll", "GdipDisposeImage"), bitmap);
+    }
+    Ptr.CallVoid(Ptr.Resolve("gdiplus.dll", "GdiplusShutdown"), Ptr.LoadPtr(token));
+    if status != 0 { s.error = "gdi: PNG encoding failed (status {status})"; return false; }
+    s.error = "";
+    return true;
+}

@@ -1,0 +1,212 @@
+// Windows desktop host. Idle windows sleep on the message queue. Changes are
+// coalesced into a single redraw and expose events just blit the last surface.
+import "../platform/window_win32.wang" as win;
+import "../input/actions.wang" as input;
+import "../ui/flex.wang" as flex;
+import "../ui/gdi.wang" as g;
+import "../ui/workspace.wang" as ui;
+import "editor.wang" as ed;
+import "studio.wang" as model;
+import "studio_view.wang" as paint;
+import "scene_view.wang" as scene;
+import "lighting_window.wang" as light;
+import "panel.wang" as panel;
+import "studio_storage.wang" as storage;
+import fs;
+import os;
+@version("1")
+
+class Gesture {
+    kind: string;
+    value: int64;
+    x: int64;
+    y: int64;
+    ctrl: bool;
+    shift: bool;
+    alt: bool;
+}
+
+fn gesture_new() -> Gesture {
+    return new Gesture { kind: "", value: 0, x: 0, y: 0, ctrl: false, shift: false, alt: false };
+}
+
+fn keyboard(a: model.Studio, d: Gesture, e: win.Win32Event) -> bool {
+    let down = e.kind == "key_down";
+    if e.key == "Control" { d.ctrl = down; return false; }
+    if e.key == "Shift" { d.shift = down; return false; }
+    if e.key == "Alt" { d.alt = down; return false; }
+    if !down { return false; }
+    var chord = "";
+    if d.ctrl { chord = "ctrl+"; }
+    if d.shift { chord = chord + "shift+"; }
+    if d.alt { chord = chord + "alt+"; }
+    model.key(a, chord + e.key);
+    return true;
+}
+
+fn pointer(a: model.Studio, v: scene.View, d: Gesture, e: win.Win32Event) -> bool {
+    if e.kind == "wheel" {
+        let pane = flex.hit(a.active.tree, e.x, e.y);
+        if a.active.preset == "studio" && pane == 14 {
+            a.zoom = ui.clamp(a.zoom + e.delta / 12, 25, 400);
+        } else if pane == 12 || pane == 14 { model.activate(a, "scroll", -e.delta / 120); }
+        return true;
+    }
+    if e.kind == "mouse_down" {
+        let hit = ui.target_at(a.events, e.x, e.y);
+        d.x = e.x; d.y = e.y;
+        d.kind = "";
+        if hit.action == "lighting" {
+            if !model.commit(a) { return true; }
+            a.searching = false;
+            d.x = hit.x;
+            d.y = hit.y;
+            let id = panel.pointer(a.lighting, e.x - d.x, e.y - d.y);
+            light.apply(a.lighting, id, a.state);
+            if panel.control(a.lighting, a.lighting.focused).kind == "slider" {
+                d.kind = "slider"; d.value = a.lighting.focused;
+            }
+        } else if hit.action == "scene" {
+            if !model.commit(a) { return true; }
+            a.searching = false;
+            let id = scene.pick(v, e.x, e.y);
+            if e.key == "MouseRight" || id < 0 { d.kind = "orbit"; }
+            else { model.activate(a, "select", id); d.kind = "object"; }
+        } else if hit.action == "split" {
+            d.kind = "split";
+            d.value = hit.value;
+        } else if e.key == "MouseLeft" {
+            a.menu_x = hit.x;
+            a.menu_y = hit.y + hit.h;
+            model.activate(a, hit.action, hit.value);
+        }
+        return true;
+    }
+    if d.kind == "" { return false; }
+    let dx = e.x - d.x;
+    let dy = e.y - d.y;
+    if e.kind == "mouse_move" || e.kind == "mouse_up" {
+        if d.kind == "slider" {
+            let c = panel.control(a.lighting, d.value);
+            let area = c.area;
+            let x = ui.clamp(e.x - d.x, area.x, area.x + area.w - 1);
+            let id = panel.pointer(a.lighting, x, area.y + area.h / 2);
+            light.apply(a.lighting, id, a.state);
+        }
+        if d.kind == "split" { ui.drag_split(a.active, d.value, e.x, e.y); }
+        if d.kind == "orbit" { a.yaw = a.yaw + (dx as float64) * 0.008; d.x = e.x; }
+        if d.kind == "object" && e.kind == "mouse_up" && (dx > 3 || dx < -3 || dy > 3 || dy < -3) {
+            ed.editor_drag_gizmo(a.state, (dx as float64) / 100.0, -(dy as float64) / 100.0, 0.0);
+            model.refresh(a);
+        }
+        if e.kind == "mouse_up" { d.kind = ""; }
+        return d.kind != "object";
+    }
+    return false;
+}
+
+fn export_frame(s: g.Surface, a: model.Studio, v: scene.View, name: string) {
+    paint.draw(s, a, v);
+    let path = "build/shots/" + name + ".png";
+    let ok = g.save_png(s, path);
+    if !ok { Io.Println(s.error); }
+    Assert(ok);
+    Io.Println("saved " + path + " targets=" + ToString(a.events.used));
+}
+
+fn shots(a: model.Studio, v: scene.View) {
+    fs.mkdir_all("build/shots");
+    let s = g.surface_new(1280, 800);
+    if s.error != "" { Io.Println(s.error); }
+    Assert(s.error == "");
+    export_frame(s, a, v, "studio");
+    Assert(model.key(a, "F2"));
+    export_frame(s, a, v, "admin");
+    Assert(model.key(a, "ctrl+7"));
+    export_frame(s, a, v, "lighting");
+    g.dispose(s);
+}
+
+fn desktop(a: model.Studio, v: scene.View, smoke: bool) {
+    let w = win.window_create("BlackEngine   -   SampleScene", 1260, 820);
+    if w.closed { Io.Println(w.error); }
+    Assert(!w.closed);
+    let map = input.map_new("Studio");
+    var s = g.surface_new(w.width, w.height);
+    var d = gesture_new();
+    var dirty = true;
+    var expose = true;
+    if !smoke { win.window_show(w, 5); }
+    let wait = Ptr.Resolve("user32.dll", "MsgWaitForMultipleObjectsEx");
+    var passes: int64 = 0;
+    while !w.closed {
+        let events = win.window_poll(w, map);
+        if !w.closed && events.Len() > 0 { win.window_client_size(w); }
+        if w.closed { break; }
+        var i: int32 = 0;
+        while i < events.Len() {
+            let e = events.Get(i);
+            if e.kind == "key_down" || e.kind == "key_up" {
+                if keyboard(a, d, e) { dirty = true; }
+            } else if e.kind == "blur" { d = gesture_new(); }
+            else if e.kind == "paint" { expose = true; }
+            else if e.kind == "resize" { dirty = true; }
+            else {
+                if pointer(a, v, d, e) { dirty = true; }
+                if e.kind == "mouse_down" && d.kind != "" {
+                    Ptr.CallPtr(Ptr.Resolve("user32.dll", "SetCapture"), w.hwnd);
+                }
+                if e.kind == "mouse_up" { Ptr.CallI32(Ptr.Resolve("user32.dll", "ReleaseCapture")); }
+            }
+            i += 1;
+        }
+        if (dirty || expose) && w.width > 0 && w.height > 0 {
+            if w.width != s.w || w.height != s.h {
+                g.dispose(s);
+                s = g.surface_new(w.width, w.height);
+                dirty = true;
+            }
+            if s.error != "" { Io.Println(s.error); break; }
+            if dirty { paint.draw(s, a, v); }
+            if !g.present(s, w.hwnd) { s.error = "studio: BitBlt failed"; break; }
+            dirty = false;
+            expose = false;
+        }
+        if smoke {
+            passes += 1;
+            if passes == 1 {
+                Ptr.CallI32(Ptr.Resolve("user32.dll", "PostMessageW"), w.hwnd, 256, 113, 0);
+            } else {
+                Assert(a.active.preset == "admin");
+                // SC_CLOSE tests the synchronous DefWindowProc shutdown path.
+                Ptr.CallI32(Ptr.Resolve("user32.dll", "PostMessageW"), w.hwnd, 274, 61536, 0);
+                Assert(passes == 2);
+            }
+        }
+        // QS_ALLINPUT, MWMO_INPUTAVAILABLE. No busy-spin while idle.
+        let ready = Ptr.CallI32(wait, 0, Ptr.Null(), 1000, 1279, 4);
+        if ready == -1 { s.error = "studio: event wait failed"; break; }
+    }
+    if smoke {
+        Assert(passes == 2 && w.closed && !win.is_window(w.hwnd));
+        Io.Println("desktop smoke: hidden window, editor, F2, admin, present, close");
+    }
+    win.window_close(w);
+    g.dispose(s);
+    if s.error != "" { Io.Println(s.error); }
+    Assert(s.error == "");
+}
+
+fn main() {
+    let a = model.studio_new();
+    let v = scene.view_new();
+    let args = Os.Args();
+    if args.Contains("shots") { shots(a, v); return; }
+    if !args.Contains("smoke") && Fs.Exists(".be/studio.layout") {
+        if !storage.restore_layout(fs.read_text(".be/studio.layout"), a.standard, a.dashboard) {
+            ed.editor_log(a.state, "Ignored invalid saved layout");
+        }
+    }
+    if args.Contains("admin") { model.key(a, "F2"); }
+    desktop(a, v, args.Contains("smoke"));
+}

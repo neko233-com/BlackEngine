@@ -1,0 +1,259 @@
+// Editor extensions are registered once. The host owns its handler and state,
+// so unloading a package cannot retain an editor through a callback cycle.
+import "shortcuts.wang" as keys;
+
+@version("1")
+
+pub class Extension {
+    owner: int64;
+    id: int64;
+    kind: string;       // menu, window or inspector
+    path: string;       // slash-separated menu path or inspector title
+    shortcut: string;   // canonical editor chord or empty
+    target: string;     // inspector type, "*" for fallback
+    enabled: bool;
+    checked: bool;
+}
+
+pub class Registry {
+    entries: List<Extension>;  // declaration order, read-only to hosts
+    missing: Extension;       // sentinel shared by failed queries
+    queue: List<int64>;
+    head: int64;
+    pending: int64;
+    last_error: string;
+}
+
+pub interface ExtensionHandler {
+    fn execute(id: int64);
+}
+
+fn reject(r: Registry, message: string) -> bool {
+    r.last_error = message;
+    return false;
+}
+
+// Invalid capacities produce an inert registry and a diagnostic.
+pub fn registry_new(capacity: int64) -> Registry {
+    let none = new Extension {
+        owner: 0, id: 0, kind: "", path: "", shortcut: "", target: "",
+        enabled: false, checked: false,
+    };
+    let r = new Registry {
+        entries: List.New(), missing: none, queue: List.New(),
+        head: 0, pending: 0, last_error: "",
+    };
+    if capacity < 1 || capacity > 65536 {
+        reject(r, "queue capacity must be in 1..65536");
+        return r;
+    }
+    var i: int64 = 0;
+    while i < capacity {
+        r.queue.Push(0);
+        i += 1;
+    }
+    return r;
+}
+
+pub fn find(r: Registry, id: int64) -> Extension {
+    var i: int32 = 0;
+    while i < r.entries.Len() {
+        let entry = r.entries.Get(i);
+        if entry.id == id { return entry; }
+        i += 1;
+    }
+    return r.missing;
+}
+
+pub fn inspector(r: Registry, target: string) -> Extension {
+    var fallback = r.missing;
+    if target == "" { return fallback; }
+    var i: int32 = 0;
+    while i < r.entries.Len() {
+        let entry = r.entries.Get(i);
+        if entry.kind == "inspector" && entry.enabled {
+            if entry.target == target { return entry; }
+            if entry.target == "*" { fallback = entry; }
+        }
+        i += 1;
+    }
+    return fallback;
+}
+
+fn valid_path(path: string) -> bool {
+    if path == "" || path.StartsWith("/") || path.EndsWith("/") { return false; }
+    if path.Contains("//") || path.Contains("\n") || path.Contains("\r") { return false; }
+    let parts = path.Split("/");
+    var i: int32 = 0;
+    while i < parts.Len() {
+        let token = parts.Get(i);
+        if token != token.Trim() || token == "." || token == ".." { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn canonical(shortcut: string) -> string {
+    if shortcut == "" || shortcut.Contains("|") { return ""; }
+    let chord = keys.parse(shortcut);
+    if chord.valid == false { return ""; }
+    return keys.to_text(chord);
+}
+
+fn by_chord(r: Registry, chord: string) -> Extension {
+    if chord != "" {
+        var i: int32 = 0;
+        while i < r.entries.Len() {
+            let entry = r.entries.Get(i);
+            if entry.shortcut == chord { return entry; }
+            i += 1;
+        }
+    }
+    return r.missing;
+}
+
+// Assign a chord only after conflict checks so a failed edit is atomic.
+fn assign_chord(r: Registry, entry: Extension, shortcut: string) -> bool {
+    let chord = canonical(shortcut);
+    if shortcut != "" && chord == "" { return reject(r, "invalid shortcut"); }
+    let other = by_chord(r, chord);
+    if other.id != 0 && other.id != entry.id { return reject(r, "duplicate shortcut"); }
+    entry.shortcut = chord;
+    r.last_error = "";
+    return true;
+}
+
+pub fn rebind(r: Registry, id: int64, shortcut: string) -> bool {
+    let entry = find(r, id);
+    if entry.id == 0 { return reject(r, "unknown extension"); }
+    return assign_chord(r, entry, shortcut);
+}
+
+pub fn register(r: Registry, owner: int64, id: int64, kind: string,
+                path: string, shortcut: string, target: string) -> bool {
+    if r.queue.Len() == 0 { return reject(r, "invalid queue capacity"); }
+    if owner < 1 || id < 1 { return reject(r, "owner and id must be positive"); }
+    if kind != "menu" && kind != "window" && kind != "inspector" {
+        return reject(r, "unknown extension kind");
+    }
+    if valid_path(path) == false { return reject(r, "invalid extension path"); }
+    if kind == "inspector" && (target == "" || target != target.Trim()) {
+        return reject(r, "invalid inspector target");
+    }
+    var i: int32 = 0;
+    while i < r.entries.Len() {
+        let old = r.entries.Get(i);
+        if old.id == id { return reject(r, "duplicate extension id"); }
+        if old.kind == "inspector" && kind == "inspector" && old.target == target {
+            return reject(r, "duplicate inspector target");
+        }
+        if old.kind != "inspector" && kind != "inspector" && old.path == path {
+            return reject(r, "duplicate menu path");
+        }
+        i += 1;
+    }
+    let entry = new Extension {
+        owner: owner, id: id, kind: kind, path: path, shortcut: "",
+        target: target, enabled: true, checked: false,
+    };
+    if assign_chord(r, entry, shortcut) == false { return false; }
+    r.entries.Push(entry);
+    return true;
+}
+
+fn slot(r: Registry, offset: int64) -> int32 {
+    let index = (r.head + offset) % (r.queue.Len() as int64);
+    return index as int32;
+}
+
+// Compact the ring in FIFO order, including the wrapped segment. Reusing an
+// id after unloading must never deliver an event from the previous owner.
+fn cancel(r: Registry, id: int64) {
+    var kept: int64 = 0;
+    var i: int64 = 0;
+    while i < r.pending {
+        let next = r.queue.Get(slot(r, i));
+        if next != id {
+            if i != kept { r.queue.Set(slot(r, kept), next); }
+            kept += 1;
+        }
+        i += 1;
+    }
+    r.pending = kept;
+}
+
+pub fn set_enabled(r: Registry, id: int64, enabled: bool) -> bool {
+    let entry = find(r, id);
+    if entry.id == 0 { return reject(r, "unknown extension"); }
+    if enabled == false { cancel(r, id); }
+    entry.enabled = enabled;
+    r.last_error = "";
+    return true;
+}
+
+pub fn set_checked(r: Registry, id: int64, checked: bool) -> bool {
+    let entry = find(r, id);
+    if entry.id == 0 { return reject(r, "unknown extension"); }
+    entry.checked = checked;
+    r.last_error = "";
+    return true;
+}
+
+pub fn unregister(r: Registry, owner: int64) -> int64 {
+    var count: int64 = 0;
+    var i: int64 = r.entries.Len() as int64;
+    while i > 0 {
+        i -= 1;
+        let entry = r.entries.Get(i as int32);
+        if entry.owner == owner {
+            cancel(r, entry.id);
+            r.entries.Remove(i as int32);
+            count += 1;
+        }
+    }
+    r.last_error = "";
+    return count;
+}
+
+fn enqueue(r: Registry, entry: Extension) -> bool {
+    if entry.id == 0 { return reject(r, "unknown extension"); }
+    if entry.enabled == false { return reject(r, "extension disabled"); }
+    if r.pending >= r.queue.Len() { return reject(r, "extension queue full"); }
+    r.queue.Set(slot(r, r.pending), entry.id);
+    r.pending += 1;
+    r.last_error = "";
+    return true;
+}
+
+pub fn trigger(r: Registry, id: int64) -> bool {
+    return enqueue(r, find(r, id));
+}
+
+pub fn invoke_shortcut(r: Registry, shortcut: string) -> bool {
+    return enqueue(r, by_chord(r, canonical(shortcut)));
+}
+
+pub fn invoke_menu(r: Registry, path: string) -> bool {
+    var i: int32 = 0;
+    while i < r.entries.Len() {
+        let entry = r.entries.Get(i);
+        if entry.kind != "inspector" && entry.path == path { return enqueue(r, entry); }
+        i += 1;
+    }
+    return reject(r, "unknown menu path");
+}
+
+pub fn poll(r: Registry) -> int64 {
+    if r.pending == 0 { return 0; }
+    let id = r.queue.Get(r.head as int32);
+    r.head = slot(r, 1) as int64;
+    r.pending -= 1;
+    return id;
+}
+
+// A single dispatch per call lets hosts set their own event budget.
+pub fn dispatch_next(r: Registry, handler: ExtensionHandler) -> int64 {
+    let id = poll(r);
+    if id != 0 { handler.execute(id); }
+    return id;
+}

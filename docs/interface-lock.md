@@ -904,3 +904,55 @@ pub fn AddPointLight(scene: SlScene, x: int64, y: int64, range: int64, intensity
 pub fn AddDirectional(scene: SlScene, dx: int64, dy: int64, intensity: int64, r: int64, g: int64, b: int64) -> string {
 pub fn Render(scene: SlScene, img: image.Image) -> SlStats {
 ```
+
+### 4.48 Windows Studio 预览版
+
+`src/ui/flex.wang` 负责整数布局和命中。节点 ID 为正，0 保留给未命中。注册顺序决定层叠顺序，父节点先注册。修改节点属性后重排。坐标与尺寸以客户区像素计，矩形右边和下边不包含在内。
+
+```wang
+tree_new(id: int64, axis: string) -> Tree
+add(t: Tree, parent_id: int64, id: int64, axis: string, basis: int64, grow: int64) -> bool
+node(t: Tree, id: int64) -> Node
+absolute(t: Tree, id: int64, x: int64, y: int64, w: int64, h: int64) -> bool
+resize(t: Tree, id: int64, basis: int64) -> bool
+layout(t: Tree, w: int64, h: int64) -> bool
+hit(t: Tree, x: int64, y: int64) -> int64
+```
+
+`ui/workspace` 提供 `studio()`、`admin()` 两种 Workspace，分别持有 Tree、Palette 和面板宽高。调用 `arrange(a,w,h)` 或 `drag_split(a,id,x,y)` 得到布尔结果。ID 7、10、13 分别为右、下、左分隔条，后台没有下分隔条。`targets_new() -> Targets` 的 used 在绘制前置零，`bind(t,action,value,x,y,w,h)` 注册可见热区，`target_at(t,x,y) -> Target` 从上向下命中。
+
+`editor/panel` 与 `editor/extensions` 无窗口依赖。控件按绑定顺序绘制及导航。焦点在布局或禁用时校验，事件返回 0 表示未触发。扩展以 owner 批量卸载，命令按注册期 ID 分发，有界队列拒绝溢出。
+
+```wang
+panel_new(id: int64, axis: string) -> Panel
+bind(p: Panel, id: int64, kind: string, label: string, value: int64, lo: int64, hi: int64) -> bool
+control(p: Panel, id: int64) -> Control
+layout(p: Panel, w: int64, h: int64) -> bool
+pointer(p: Panel, x: int64, y: int64) -> int64
+key(p: Panel, k: string) -> int64
+slider_x(c: Control) -> int64
+set_enabled(p: Panel, id: int64, enabled: bool) -> bool
+set_value(p: Panel, id: int64, value: int64) -> bool
+
+registry_new(capacity: int64) -> Registry
+register(r: Registry, owner: int64, id: int64, kind: string, path: string, shortcut: string, target: string) -> bool
+unregister(r: Registry, owner: int64) -> int64
+find(r: Registry, id: int64) -> Extension
+inspector(r: Registry, target: string) -> Extension
+trigger(r: Registry, id: int64) -> bool
+invoke_menu(r: Registry, path: string) -> bool
+invoke_shortcut(r: Registry, shortcut: string) -> bool
+rebind(r: Registry, id: int64, shortcut: string) -> bool
+set_enabled(r: Registry, id: int64, enabled: bool) -> bool
+set_checked(r: Registry, id: int64, checked: bool) -> bool
+poll(r: Registry) -> int64
+dispatch_next(r: Registry, handler: ExtensionHandler) -> int64
+```
+
+`ui/gdi` 的 `surface_new(w,h) -> Surface` 创建 Windows DIB，错误写入 error。box、line、triangle、label 接受 RGB 整数，clip 替换裁切区域，unclip 清除。`present(s,hwnd) -> bool`、`save_png(s,path) -> bool` 共用同一块内存。尺寸变化或退出时调用 `dispose(s)`。
+
+`editor/studio` 的 `studio_new() -> Studio` 返回独立会话。`activate(a,action,value)`、`key(a,k)`、`dispatch(a)` 返回 bool，`refresh(a)` 更新命令可用状态。外部扩展自行消费未处理的队首命令。`editor/studio_view.draw(surface,studio,view)` 与 `editor/scene_view.pick(view,x,y) -> int64` 共享最后一次投影，未命中返回 -1。每个会话只需一份 `scene_view.view_new()`。
+
+`editor/history` 的 HistoryEntry 新增 properties、visible、albedo。通过 `entity_entry(e,selected)` 记录带属性的快照。撤销或重做应用快照时交换前后值。原有 history_entry 和 selection 入口维持变换及选择语义。
+
+`editor/studio_storage` 的 `serialize_layout(a,b) -> string` 与 `restore_layout(text,a,b) -> bool` 持久化两套面板尺寸。场景读写入口为 `store(st,path) -> bool`、`load(st,path) -> bool`，`valid_scene(raw) -> bool` 检查本编辑器规范化文本。详见 [Studio 操作指南](studio.md)。
