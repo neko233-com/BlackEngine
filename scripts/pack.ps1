@@ -76,13 +76,22 @@ try {
     }
 
     Copy-Item -LiteralPath (Join-Path $root 'docs/studio') -Destination (Join-Path $stage 'docs') -Recurse
-    # smoke: run the hub from a foreign cwd, no repo paths on the command line
+    Copy-Item -LiteralPath "$PSScriptRoot/studio.ps1" -Destination $stage
+    $runtimeScripts = New-Item -ItemType Directory -Path (Join-Path $stage 'scripts')
+    Copy-Item -LiteralPath "$PSScriptRoot/guard.ps1" -Destination $runtimeScripts.FullName
+
+    $zip = Join-Path $dist "$pkgName.zip"
+    $archive = Join-Path $run.FullName "$pkgName.zip"
+    Compress-Archive -Path $stage -DestinationPath $archive
+    # Test the actual archive from a foreign cwd. Keep smoke caches out of
+    # the published tree and let the launcher acquire its own single slot.
     $probe = Join-Path $run.FullName "_smoke"
-    New-Item -ItemType Directory -Force -Path $probe | Out-Null
+    Expand-Archive -LiteralPath $archive -DestinationPath $probe
+    $installed = Join-Path $probe $pkgName
     Push-Location $probe
     try {
-        $hub = Invoke-BeProcess (Join-Path $stage "blackengine.exe") @('--mode','version') 60
-        $desktop = Invoke-BeProcess (Join-Path $stage "blackengine-studio.exe") @('--mode','smoke') 30
+        $hub = Invoke-BeProcess (Join-Path $installed "blackengine.exe") @('--mode','version') 60
+        $desktop = & (Join-Path $installed 'studio.ps1') smoke
         if (!($desktop -like 'desktop smoke:*')) { throw "Desktop smoke failed: $desktop" }
         "  $desktop"
     }
@@ -90,9 +99,6 @@ try {
     if (!($hub -like 'blackengine *')) { throw "hub did not report version: $hub" }
     "  smoke  $hub"
 
-    $zip = Join-Path $dist "$pkgName.zip"
-    $archive = Join-Path $run.FullName "$pkgName.zip"
-    Compress-Archive -Path $stage -DestinationPath $archive
     Copy-Item -LiteralPath $archive -Destination $zip -Force
     # MSI consumes the expanded directory. Only publish this build's files,
     # keeping other distribution versions and user files out of the archive.

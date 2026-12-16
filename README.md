@@ -10,7 +10,7 @@
 
 ## Windows 桌面编辑器
 
-Windows x64 使用 pwsh 7.7+ 和兼容的 Wang CLI。用 `WANG_EXE` 指定编译器，或从本机已验证的 `build/toolchain/wang.exe` 启动。安装包里的 `blackengine-studio.exe` 已包含 VM。详见 [桌面编辑器与自定义窗口](docs/studio.md)。
+Windows x64 使用 pwsh 7.7+ 和兼容的 Wang CLI。用 `WANG_EXE` 指定编译器，或从本机已验证的 `build/toolchain/wang.exe` 启动。分发包包含 VM，解压后在包目录执行 `pwsh -NoProfile -File ./studio.ps1` 可启用进程看护和临时目录清理。详见 [桌面编辑器与自定义窗口](docs/studio.md)。
 
 ```powershell
 pwsh -NoProfile -File ./tools/be.ps1 studio
