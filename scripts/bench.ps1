@@ -17,13 +17,8 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 
-$wang = Join-Path $env:USERPROFILE "Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-if (-not (Test-Path -LiteralPath $wang)) {
-    $wang = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\release\wang.exe"
-}
-if (-not (Test-Path -LiteralPath $wang)) {
-    throw "wang.exe not found (debug or release); build the wang compiler first"
-}
+. "$PSScriptRoot/guard.ps1"
+$wang = Get-Wang
 
 Push-Location $root
 try {
@@ -39,12 +34,8 @@ try {
 
     # ---- native AOT build ---------------------------------------------------
     "== native AOT build =="
-    $buildOut = & $wang build-bin benchmarks\bench.wang --backend native --no-plugins -o build\bench 2>&1
-    $buildCode = $LASTEXITCODE
-    $buildOut | ForEach-Object { "  $_" }
-    if ($buildCode -ne 0) {
-        throw "build-bin failed with exit code $buildCode"
-    }
+    Invoke-BeProcess $wang @('build-bin', (Join-Path $root 'benchmarks/bench.wang'), '--backend', 'native',
+        '--no-plugins', '-o', $benchDir) 600 | ForEach-Object { "  $_" }
 
     $exe = Get-ChildItem -LiteralPath $benchDir -Filter *.exe | Select-Object -First 1
     if (-not $exe) {
@@ -55,8 +46,7 @@ try {
 
     # ---- native benchmark ----------------------------------------------------
     "== native benchmark =="
-    $native = & $exe --frames $Frames 2>&1
-    $nativeCode = $LASTEXITCODE
+    $native = Invoke-BeProcess $exe.FullName @('--frames', "$Frames") 600
     $native | ForEach-Object { "  $_" }
 
     # ---- assemble report -----------------------------------------------------
@@ -77,7 +67,7 @@ try {
         if (Test-Path -LiteralPath $interpFile) {
             Remove-Item -LiteralPath $interpFile -Force
         }
-        $interp = & $wang run benchmarks\bench.wang -- --interp 2>&1
+        $interp = Invoke-BeProcess $wang @('run', 'benchmarks/bench.wang', '--', '--interp') 600
         $interp | ForEach-Object { $lines += "  $_" }
         $interp | Set-Content -LiteralPath $interpFile -Encoding utf8
     }
@@ -85,9 +75,6 @@ try {
     $lines | Set-Content -LiteralPath $outFile -Encoding utf8
     "wrote: $outFile"
 
-    if ($nativeCode -ne 0) {
-        throw "native benchmark exited $nativeCode (one or more invariants FAILED)"
-    }
     "all benchmarks done"
 }
 finally {

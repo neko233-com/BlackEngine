@@ -10,23 +10,26 @@ param(
 
 $ErrorActionPreference = "Continue"
 $root = Split-Path -Parent $PSScriptRoot
-$wangRepo = Join-Path $env:USERPROFILE "Desktop\Code\neko233-Projects\wang"
-$wangExe = Join-Path $wangRepo "target\debug\wang.exe"
+. "$root/scripts/guard.ps1"
+$wangExe = Get-Wang
+$wangRepo = Join-Path $root "../wang"
+if (!(Test-Path -LiteralPath (Join-Path $wangRepo 'scripts/build-apk.ps1'))) {
+    $wangRepo = Join-Path $env:USERPROFILE "Desktop\Code\neko233-Projects\wang"
+}
 $jdk = Join-Path $env:LOCALAPPDATA "Programs\jdk-27"
 $sdk = Join-Path $env:LOCALAPPDATA "Android\Sdk"
 $bt = Join-Path $sdk "build-tools\35.0.0"
-if (-not (Test-Path -LiteralPath $wangExe)) { throw "wang.exe missing" }
+if (!(Test-Path -LiteralPath (Join-Path $wangRepo 'scripts/build-apk.ps1'))) { throw "Wang Android host missing" }
 if (-not (Test-Path -LiteralPath $jdk)) { throw "JDK 27 missing" }
 if (-not $OutDir) { $OutDir = Join-Path $root "dist" }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-$work = Join-Path $env:TEMP "be-apk-$Name"
-if (Test-Path $work) { Remove-Item $work -Recurse -Force }
-New-Item -ItemType Directory -Force -Path $work | Out-Null
+$run = New-BeRunCache
+try {
+$work = $run.FullName
 $bundle = Join-Path $work "bundle"
 $src = if ($Entry) { $Entry } else { (Join-Path $root "src\main.wang") }
-& $wangExe build $src --target wasm -o $bundle 2>&1 | Out-String | Write-Output
-if ($LASTEXITCODE -ne 0) { throw "wasm bundle failed" }
+Invoke-BeProcess $wangExe @('build', (Resolve-Path -LiteralPath $src).Path, '--target', 'wasm', '-o', $bundle) 600
 
 # Private Android host skeleton copied from the wang repo into temp only.
 $hostDir = Join-Path $work "host"
@@ -75,7 +78,8 @@ foreach ($f in @("index.html","game.html","wang_wasm.wasm","bundle.json","wang.p
 $apkOut = Join-Path $work "apk-out"
 New-Item -ItemType Directory -Force -Path $apkOut | Out-Null
 $script = Join-Path $hostDir "scripts\build-apk.ps1"
-& powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; & '$script' -Jdk '$jdk' -AndroidSdk '$sdk' -OutDir '$apkOut' -SkipAssets" 2>&1 | Out-String | Write-Output
+Invoke-BeProcess (Join-Path $PSHOME 'pwsh.exe') @('-NoProfile', '-File', $script, '-Jdk', $jdk,
+  '-AndroidSdk', $sdk, '-OutDir', $apkOut, '-SkipAssets') 600
 $raw = Join-Path $apkOut "wang-playground.apk"
 if (-not (Test-Path -LiteralPath $raw)) { throw "APK not produced" }
 
@@ -103,3 +107,4 @@ $sha = (Get-FileHash -LiteralPath $final -Algorithm SHA256).Hash
 "BYTES=$((Get-Item -LiteralPath $final).Length)"
 "PACKAGE=$Package LABEL=$Label"
 "SHA256=$sha"
+} finally { Close-BeRunCache $run }

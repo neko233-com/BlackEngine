@@ -1,8 +1,8 @@
 # BlackEngine MSI / distribution wrapper (non-engine code, PowerShell only).
 #
-#   powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\msi.ps1 -Formats exe,zip,msi
-#   powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\msi.ps1 -Formats exe,zip
-#   powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\msi.ps1 -Formats msi -OutDir .\dist\manual
+#   pwsh -NoProfile -File .\tools\msi.ps1 -Formats exe,zip,msi
+#   pwsh -NoProfile -File .\tools\msi.ps1 -Formats exe,zip
+#   pwsh -NoProfile -File .\tools\msi.ps1 -Formats msi -OutDir .\dist\manual
 #
 # Reads the deterministic manifest + WiX v3 .wxs emitted by src/tools/distribution.wang.
 # exe/zip reuse scripts\pack.ps1 unchanged (read-only call). MSI authoring tools are
@@ -22,7 +22,8 @@ param(
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$wang = Join-Path $env:USERPROFILE "Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. "$root/scripts/guard.ps1"
+$wang = Get-Wang
 $distWang = Join-Path $root "src\tools\distribution.wang"
 $pack = Join-Path $root "scripts\pack.ps1"
 
@@ -82,7 +83,6 @@ if (-not $Version) {
     $Version = $m.Groups[1].Value
 }
 if ($Profile -notin @("debug", "release")) { throw "profile must be debug|release" }
-if (-not (Test-Path -LiteralPath $wang)) { throw "wang.exe not found at $wang" }
 if (-not (Test-Path -LiteralPath $distWang)) { throw "distribution.wang not found at $distWang" }
 
 # ---- toolchain probe (WiX v3 candle/light, WiX v4 wix, dotnet tool) -----------
@@ -134,14 +134,9 @@ $wa = @(
 )
 Push-Location $work
 try {
-    $genOut = & $wang @wa 2>&1
-    $genCode = $LASTEXITCODE
+    Invoke-BeProcess $wang $wa 300 | ForEach-Object { "  $_" }
 }
 finally { Pop-Location }
-if ($genCode -ne 0) {
-    $genOut | ForEach-Object { "  $_" }
-    throw "distribution.wang generation failed (exit $genCode)"
-}
 
 $manifestPath = Join-Path $genDir "manifest.txt"
 if (-not (Test-Path -LiteralPath $manifestPath)) { throw "manifest.txt not generated" }
@@ -198,8 +193,8 @@ if ($wantMsi -and $wixAvailable) {
     $exeForMsi = Join-Path $stage "blackengine.exe"
     if (-not (Test-Path -LiteralPath $exeForMsi)) {
         $binOut = Join-Path $work "exe"
-        & $wang build-bin (Join-Path $root "src\main.wang") --backend native --no-plugins -o $binOut 2>&1 | ForEach-Object { "  $_" }
-        if ($LASTEXITCODE -ne 0) { throw "build-bin failed for src/main.wang" }
+        Invoke-BeProcess $wang @('build-bin', (Join-Path $root 'src/main.wang'), '--backend', 'native',
+            '--no-plugins', '-o', $binOut) 600 | ForEach-Object { "  $_" }
         $built = Get-ChildItem -LiteralPath $binOut -Filter *.exe -ErrorAction SilentlyContinue | Select-Object -First 1
         if (-not $built) { throw "no exe produced for MSI payload" }
         $exeForMsi = $built.FullName

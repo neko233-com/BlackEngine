@@ -42,15 +42,13 @@ function Get-ExtNames {
 }
 
 function Invoke-Wang([string[]]$WangArgs) {
-    $wang = Join-Path $env:USERPROFILE 'Desktop/Code/neko233-Projects/wang/target/debug/wang.exe'
-    if (-not (Test-Path -LiteralPath $wang)) { throw "wang.exe not found: $wang" }
-    & $wang @WangArgs
-    if ($LASTEXITCODE -ne 0) { throw "wang command failed: $($WangArgs -join ' ')" }
+    Invoke-BeProcess -FilePath (Get-Wang) -ArgumentList $WangArgs -TimeoutSeconds 600
 }
 
 if ($args.Count -eq 0) { Write-Help; exit 0 }
 $cmd = [string]$args[0]
 $rest = if ($args.Count -gt 1) { @($args[1..($args.Count - 1)]) } else { @() }
+. "$root/scripts/guard.ps1"
 
 switch ($cmd) {
     'help' { Write-Help }
@@ -63,18 +61,15 @@ switch ($cmd) {
         Write-Output '  wechat: planned (mini-game adapter in separate repo)'
     }
     'check' { Invoke-Wang @('check', 'src/main.wang') }
-    'build' { Invoke-Wang (@('build-bin', 'src/main.wang', '--no-plugins', '-o', 'build/be-cli') + $rest) }
-    'test' {
-        Invoke-Wang @('test', '.', '-j', '1')
-        Invoke-Wang @('test', '.', '-j', '1', '--native')
-    }
+    'build' { Invoke-Wang (@('build-bin', (Join-Path $root 'src/main.wang'), '--no-plugins', '-o', 'build/be-cli') + $rest) }
+    'test' { & (Join-Path $root 'scripts/test.ps1') -Jobs 1 }
     'render' { Invoke-Wang (@('run', 'src/demo_cube.wang') + $rest) }
     'shots' { Invoke-Wang @('run', 'src/main.wang', '--', 'shots') }
     'pack' { & (Join-Path $root 'scripts/pack.ps1') }
     'doctor' {
         Write-Output "pwsh=$($PSVersionTable.PSVersion.ToString())"
-        $wang = Join-Path $env:USERPROFILE 'Desktop/Code/neko233-Projects/wang/target/debug/wang.exe'
-        Write-Output "wang=$(Test-Path -LiteralPath $wang)"
+        try { Write-Output "wang=True ($(Get-Wang))" }
+        catch { Write-Output "wang=False ($_)" }
         $jdk = Join-Path $env:LOCALAPPDATA 'Programs/jdk-27/bin/java.exe'
         Write-Output "jdk27=$(Test-Path -LiteralPath $jdk)"
         $adb = Join-Path $env:LOCALAPPDATA 'Android/Sdk/platform-tools/adb.exe'
