@@ -1,0 +1,119 @@
+#requires -Version 7.5
+param([string]$Wang=$env:WANG_EXE)
+$ErrorActionPreference='Stop'
+$root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
+if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
+$Wang=(Get-Item -LiteralPath $Wang).FullName
+$out=[IO.Directory]::CreateDirectory("$root/build/browser-$([guid]::NewGuid().ToString('N'))").FullName
+$proj=[IO.Directory]::CreateDirectory("$out/测试 项目").FullName
+foreach ($name in 'assets/中文素材','assets/Data/inner','assets/Partial','src','Editor','private') { [void][IO.Directory]::CreateDirectory("$proj/$name") }
+$src=Get-Item -LiteralPath "$root/../BlackEngine/assets/sprites.png"
+Copy-Item -LiteralPath $src.FullName -Destination "$proj/assets/中文素材/Sprite.png"
+Copy-Item -LiteralPath $src.FullName -Destination "$proj/private/outside.png"
+Copy-Item -LiteralPath "$root/../BlackEngine/assets/branding/default/app.ico" -Destination "$proj/assets/中文素材/App.ico"
+[IO.File]::WriteAllText("$proj/assets/中文素材/Flag.svg",'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 40"><rect width="80" height="40" fill="#12dbac"/><path d="M0 0L20 20L0 40Z" fill="#284eaa"/></svg>')
+Copy-Item -LiteralPath $src.FullName -Destination "$out/sample.png"
+$null=New-Item -ItemType HardLink -Path "$proj/assets/hardlink.png" -Target "$out/sample.png"
+$null=New-Item -ItemType HardLink -Path "$proj/assets/Partial/hardlink.png" -Target "$out/sample.png"
+$null=New-Item -ItemType Junction -Path "$proj/assets/linked-folder" -Target "$proj/private"
+try {
+    [IO.File]::WriteAllText("$proj/assets/Data/inner/note.txt",('x'*1536))
+    [IO.File]::WriteAllText("$proj/assets/Partial/note.txt",'skipped')
+    $huge="$proj/assets/large.bin"
+    [IO.File]::Create($huge).Dispose()
+    & fsutil sparse setflag $huge
+    if ($LASTEXITCODE) { throw 'Expected NTFS sparse support' }
+    $large=[IO.File]::OpenWrite($huge)
+    try { $large.SetLength(3GB) } finally { $large.Dispose() }
+    [IO.File]::WriteAllText("$proj/private.json",'ignored')
+    [IO.File]::WriteAllText("$proj/assets/fake.png",'not an image')
+    foreach ($name in '01-Level.scene','02-Hero.prefab','03-Config.json','04-Ship.fbx','05-Metal.mat','06-Intro.wav','07-Idle.anim','08-Glow.shader') {
+        [IO.File]::WriteAllText("$proj/assets/Art-$name",'fixture')
+    }
+    [IO.File]::WriteAllText("$proj/game.settings.json",'{"title":"Test"}')
+    [IO.File]::WriteAllText("$proj/gamepad.settings.json",'{"format":"be.gamepad/1","east":64}')
+    [IO.File]::WriteAllText("$proj/gamepad.settings.json.bak",'not a project manifest')
+    [IO.File]::WriteAllText("$proj/src/code.wang",('// 只读示例','fn main() {','    Panic("never execute");','}','', '// More lines below', '','','','// end' -join [char]10))
+    $null=New-Item -ItemType HardLink -Path "$proj/src/shared.json" -Target "$proj/private.json"
+    [IO.File]::WriteAllText("$proj/src/huge.json",('a'*65537))
+    [IO.File]::WriteAllBytes("$proj/src/malformed.json",[byte[]]@(192,255))
+    [IO.File]::WriteAllText("$proj/src/long.json",('a'*3999)+'你好吗')
+    [IO.File]::WriteAllText("$proj/src/palette.texture.json",'{"format":"be.texture/1"}')
+    $file=[IO.File]::Create("$proj/assets/huge.png")
+    try { $file.SetLength(16777217) } finally { $file.Dispose() }
+    for ($i=0;$i -lt 1100;++$i) { [IO.File]::WriteAllText(("$proj/assets/frame-{0:0000}.json" -f $i),'{}') }
+    for ($i=0;$i -lt 4100;++$i) { [IO.File]::WriteAllText(("$proj/Editor/demo-{0:0000}.wang" -f $i),'') }
+    Push-Location -LiteralPath $root
+    try {
+        & $Wang build-bin tests/browser.wang --backend native --no-plugins -o "$out/bin"
+        if ($LASTEXITCODE) { throw 'Native probe build failed' }
+    } finally { Pop-Location }
+    & "$out/bin/BlackEngine-Editor.exe" $proj $out | Tee-Object "$out/session.log"
+    if ($LASTEXITCODE) { throw "Browser probe failed $LASTEXITCODE in $out" }
+    Add-Type -AssemblyName System.Drawing
+    foreach ($image in 'assets','selection','breadcrumbs','png-selected','png','code-selected','selection-dismissed','code','list-images','grid-images','large-images','grid-files','types-list','types-grid','compact-files','compact-tree') {
+        $bmp=[Drawing.Bitmap]::new("$out/$image.bmp")
+        try { $bmp.Save("$out/$image.png",[Drawing.Imaging.ImageFormat]::Png) }
+        finally { $bmp.Dispose() }
+    }
+    # A distinct source color, not just an image-shaped placeholder. The SVG
+    # has a 2:1 ratio and must fit rather than stretch to a square.
+    $lastHeight=0
+    foreach ($view in 'list-images','grid-images','large-images') {
+        $bmp=[Drawing.Bitmap]::new("$out/$view.png")
+        try {
+            $left=$bmp.Width;$top=$bmp.Height;$right=0;$bottom=0
+            for ($y=32;$y -lt $bmp.Height;$y++) {
+                for ($x=200;$x -lt $bmp.Width;$x++) {
+                    if (($bmp.GetPixel($x,$y).ToArgb() -band 0xffffff) -ne 0x12dbac) { continue }
+                    $left=[Math]::Min($left,$x);$right=[Math]::Max($right,$x)
+                    $top=[Math]::Min($top,$y);$bottom=[Math]::Max($bottom,$y)
+                }
+            }
+            $w=$right-$left+1;$h=$bottom-$top+1
+            if ($h -lt 8 -or $h -le $lastHeight -or [Math]::Abs($w-2*$h) -gt 4) { throw "$view wrong thumbnail extent: $w x $h" }
+            $lastHeight=$h
+            "$view SVG: $w x $h"
+        } finally { $bmp.Dispose() }
+    }
+    # Compare silhouettes, ignoring both tint and the selected row background.
+    $types=[Drawing.Bitmap]::new("$out/types-list.png")
+    try {
+        $shapes=[Collections.Generic.HashSet[string]]::new()
+        $x0=[Math]::Min(221,[Math]::Floor(($types.Width-4)/5))+12
+        for ($row=0;$row -lt 4;$row++) {
+            $y0=34+24*$row
+            $bg=$types.GetPixel($x0,$y0).ToArgb()
+            $mask=[Text.StringBuilder]::new()
+            for ($y=$y0;$y -lt $y0+20;$y++) {
+                for ($x=$x0;$x -lt $x0+20;$x++) {
+                    [void]$mask.Append([int]($types.GetPixel($x,$y).ToArgb() -ne $bg))
+                }
+            }
+            if (!$mask.ToString().Contains('1') -or !$shapes.Add($mask.ToString())) {
+                throw "Missing or duplicate icon at row $row (scene, prefab, JSON, FBX)"
+            }
+        }
+        'PASS distinct scene, prefab, JSON and FBX silhouettes'
+    } finally { $types.Dispose() }
+    # Compare the same row with and without selection. No desktop capture.
+    $a=[Drawing.Bitmap]::new("$out/assets.png")
+    $b=[Drawing.Bitmap]::new("$out/selection.png")
+    try {
+        $selected=0;$green=0;$folder=0
+        for ($y=32;$y -lt 56;$y++) {
+            for ($x=0;$x -lt $b.Width;$x++) {
+                $rgb=$b.GetPixel($x,$y).ToArgb() -band 0xffffff
+                if ($rgb -eq 0x17568b -and ($a.GetPixel($x,$y).ToArgb() -band 0xffffff) -ne $rgb) { $selected++ }
+                if ($x -gt $b.Width-130 -and $rgb -eq 0x84dba6) { $green++ }
+                if ($x -gt 215 -and $rgb -eq 0xeab45e) { $folder++ }
+            }
+        }
+        if ($selected -lt 10000 -or $green -lt 5 -or $folder -lt 60) { throw "Unexpected Project rendering: $selected, $green, $folder" }
+        [ordered]@{assetSelection=$selected;sizeText=$green;folderPixels=$folder}|ConvertTo-Json|Tee-Object "$out/pixels.json"
+    } finally { $a.Dispose();$b.Dispose() }
+    "Evidence $out"
+} finally {
+    Remove-Item -LiteralPath "$proj/assets/linked-folder"
+    if ([IO.File]::Exists("$proj/assets/large.bin")) { [IO.File]::Delete("$proj/assets/large.bin") }
+}

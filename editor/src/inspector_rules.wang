@@ -1,0 +1,173 @@
+import "host.wang" as host;
+import "inspector_search.wang" as props;
+import "local.wang" as lang;
+import gui;
+@version("1")
+
+// The declaration supplies text and predicates only. Keys always refer to
+// existing widgets; neither paths, callbacks nor document values are parsed.
+pub class Rule {
+    key:string; when:string; locked:bool;
+    en:string; zh:string; hint:string; note:string;
+}
+pub class Book { items:List<Rule>; error:int32; }
+
+pub fn empty()->Book{
+    let items:List<Rule> = List.New();
+    return new Book{items:items,error:0};
+}
+fn invalid(line:int32)->Book{
+    let b=empty();b.error=line;return b;
+}
+fn key_of(field:string)->string{
+    if(field.StartsWith("position")){return "position";}
+    if(field.StartsWith("scale")){return "scale";}
+    return field;
+}
+fn index(b:Book,key:string)->int32{
+    var i:int32=0;
+    while(i<b.items.Len()){
+        if(b.items.Get(i).key==key){return i;}
+        i+=1;
+    }
+    return -1;
+}
+fn predicate(text:string)->bool{
+    return text=="always" || text=="active" || text=="inactive" || text=="actor" ||
+        text=="static" || text=="empty" || text=="mesh";
+}
+fn valid(text:string,limit:int32)->bool{
+    return text.Trim()==text && text!="" && text.Len()<=limit && !text.Contains("\r") && !text.Contains("\t");
+}
+pub fn parse(text:string)->Book{
+    if(text.Len()>4000){return invalid(1);}
+    var body=text.Replace("\r\n","\n");
+    if(body.EndsWith("\n")){body=body.Substr(0,body.Len()-1);}
+    let lines=body.Split("\n");
+    if(lines.Len()<2 || lines.Len()>8 || lines.Get(0)!="BEINSPECTOR1"){return invalid(1);}
+    let b=empty();
+    var i:int32=1;
+    while(i<lines.Len()){
+        let row=lines.Get(i).Split("|");
+        if(row.Len()!=7){return invalid(i+1);}
+        let key=row.Get(0);let cond=row.Get(1);let mode=row.Get(2);
+        if(index(b,key)>=0 || !predicate(cond)){return invalid(i+1);}
+        let group=key=="transform" || key=="material";
+        var limit:int32=8;
+        if(group){
+            if(mode!="group" || cond!="always"){return invalid(i+1);}
+            limit=24;
+        }else{
+            if(key!="position" && key!="scale" && key!="yaw" && key!="rgb" && key!="actor"){return invalid(i+1);}
+            if(mode!="edit" && mode!="read"){return invalid(i+1);}
+        }
+        if(!valid(row.Get(3),limit) || !valid(row.Get(4),limit) ||
+            !valid(row.Get(5),32) || !valid(row.Get(6),32)){return invalid(i+1);}
+        b.items.Push(new Rule{key:key,when:cond,locked:mode=="read",en:row.Get(3),zh:row.Get(4),hint:row.Get(5),note:row.Get(6)});
+        i+=1;
+    }
+    return b;
+}
+
+// A single bounded snapshot. Never reopen by name after validating the handle.
+pub fn load(root:string)->Book{
+    let folder=root+"/Editor";
+    if(!host.safe(root)){return invalid(-1);}
+    if(host.absent(folder)){return empty();}
+    if(!host.safe(folder)){return invalid(-1);}
+    let path=folder+"/inspector.beui";
+    if(host.absent(path)){return empty();}
+    let blob=host.bounded_snapshot(path,4000,true,1);
+    if(Ptr.IsNull(blob.data)){return invalid(-1);}
+    var ok=Ptr.CallI32(Ptr.Resolve("kernel32.dll","MultiByteToWideChar"),65001,8,blob.data,blob.size,0,0)>0;
+    var i:int64=0;
+    while(ok && i<blob.size){
+        let c=Ptr.LoadU8(Ptr.Add(blob.data,i));
+        if((c<32 && c!=10 && c!=13) || c==127){ok=false;}
+        i+=1;
+    }
+    Ptr.StoreI32(Ptr.Add(blob.data,blob.size),0);
+    var text="";
+    if(ok){text=Ptr.ReadCstr(blob.data);}
+    Ptr.Free(blob.data);
+    if(!ok){return invalid(-1);}
+    return parse(text);
+}
+
+pub fn caption(b:Book,key:string,zh:bool,fallback:string)->string{
+    let i=index(b,key);
+    if(i<0){return fallback;}
+    let r=b.items.Get(i);
+    return lang.pick(zh,r.zh,r.en);
+}
+pub fn hint(b:Book,key:string,zh:bool)->string{
+    let i=index(b,key);
+    if(i<0){return "";}
+    let r=b.items.Get(i);
+    let text=lang.pick(zh,r.note,r.hint);
+    if(text=="-"){return "";}
+    return text;
+}
+pub fn locked(b:Book,key:string)->bool{
+    let i=index(b,key);
+    return i>=0 && b.items.Get(i).locked;
+}
+pub fn visible(b:Book,key:string,active:bool,actor:bool,isEmpty:bool)->bool{
+    let i=index(b,key);
+    if(i<0){return true;}
+    let w=b.items.Get(i).when;
+    return w=="always" || (w=="active" && active) || (w=="inactive" && !active) ||
+        (w=="actor" && actor) || (w=="static" && !actor) ||
+        (w=="empty" && isEmpty) || (w=="mesh" && !isEmpty);
+}
+pub fn writable(b:Book,field:string,active:bool,actor:bool,isEmpty:bool)->bool{
+    let key=key_of(field);
+    return visible(b,key,active,actor,isEmpty) && !locked(b,key);
+}
+
+// Translate complete aliases without mutating the displayed search query.
+pub fn search(b:Book,f:props.Search)->props.Search{
+    if(f.query==""){return f;}
+    let q=f.query.Trim().ToLower();
+    var i:int32=0;
+    while(i<b.items.Len()){
+        let r=b.items.Get(i);
+        if(r.en.ToLower()==q || r.zh.ToLower()==q){
+            let copy=props.search();copy.query=r.key;
+            copy.foldTransform=f.foldTransform;copy.foldMaterial=f.foldMaterial;
+            return copy;
+        }
+        i+=1;
+    }
+    return f;
+}
+pub fn filter(b:Book,r:props.Results,active:bool,actor:bool,isEmpty:bool){
+    if(b.items.Len()==0){return;}
+    r.position=r.position && visible(b,"position",active,actor,isEmpty);
+    r.yaw=r.yaw && visible(b,"yaw",active,actor,isEmpty);
+    r.scale=r.scale && visible(b,"scale",active,actor,isEmpty);
+    r.actor=r.actor && visible(b,"actor",active,actor,isEmpty);
+    r.rgb=r.rgb && visible(b,"rgb",active,actor,isEmpty);
+    r.transform=r.position || r.yaw || r.scale || r.actor;
+    r.material=r.rgb || r.layer || r.tint || r.spin;
+    let order:List<string> = List.New();
+    var i:int32=0;
+    while(i<r.order.Len()){
+        let field=r.order.Get(i);
+        if(writable(b,field,active,actor,isEmpty)){order.Push(field);}
+        i+=1;
+    }
+    r.order=order;
+}
+pub fn guidance(b:Book,v:gui.Ui,key:string,zh:bool,x:int64,y:int64)->int64{
+    let text=hint(b,key,zh);
+    if(text=="" || v.height<1000){return y;}
+    gui.box(v,x,y+3,2,17,0x5481a1);
+    gui.label(v,x+8,y,v.width-x-24,text,0x9fc8e8,0x282828);
+    return y+26;
+}
+pub fn preview(v:gui.Ui,x:int64,y:int64,title:string,value:string,zh:bool){
+    gui.label(v,x,y+1,78,title,0xcccccc,0x282828);
+    gui.label(v,x+79,y+1,v.width-x-165,value,0xaaaaaa,0x282828);
+    gui.label(v,v.width-83,y+1,70,lang.pick(zh,"只读","Read only"),0xe3b879,0x282828);
+}

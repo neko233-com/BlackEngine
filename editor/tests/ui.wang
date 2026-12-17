@@ -1,0 +1,493 @@
+// Launch only against a disposable copy produced by verify.ps1.
+import "../src/project.wang" as project;
+import "../src/source.wang" as src;
+import "../src/host.wang" as host;
+import "../src/console.wang" as logs;
+import "../src/workspace.wang" as editor;
+import gui;
+import "menu_qa.wang" as menus;
+import "desktop_qa.wang" as qa;
+@version("1")
+
+fn pump(s:editor.State,v:gui.Ui){
+    gui.poll(v);
+    editor.event(s,v);
+    editor.tick(s,v,false);
+    if(v.dirty && v.width>0 && v.height>0 && !v.close){editor.draw(s,v);}
+}
+fn capture(s:editor.State,v:gui.Ui,path:string,label:string){
+    v.capture_path=path+"/"+label+".bmp";
+    editor.draw(s,v);
+    Io.Println("capture: "+label);
+}
+fn post(s:editor.State,v:gui.Ui,msg:int64,wp:int64,lp:int64){
+    Assert(Ptr.CallI32(Ptr.Resolve("user32.dll","PostMessageW"),v.host.hwnd,msg,wp,lp)!=0);
+    var i:int64=0;
+    while(i<60){
+        pump(s,v);
+        if(v.key==msg || (msg==256 && v.key==wp)){return;}
+        i+=1;
+    }
+    Panic("Undelivered window event");
+}
+fn control(s:editor.State,v:gui.Ui,id:string){
+    var i:int32=v.hits.Len()-1;
+    while(i>=0){
+        let hit=v.hits.Get(i);
+        if(hit.id==id){
+            click(s,v,hit.x+hit.w/2,hit.y+hit.h/2);
+            return;
+        }
+        i-=1;
+    }
+    Panic("Missing visible control "+id);
+}
+fn click(s:editor.State,v:gui.Ui,x:int64,y:int64){post(s,v,513,1,x+y*65536);}
+fn key(s:editor.State,v:gui.Ui,k:int64){post(s,v,256,k,0);}
+fn invoke(s:editor.State,v:gui.Ui,group:string,id:string,timeout:int64){
+    menus.choose(s,v,group,id);
+    AssertEq(s.action,id);
+    Io.Println("task: "+s.action);
+    if(!host.running(s.task)){Io.Println(s.log);Panic("Process not launched");}
+    let start=Time.NowMs();
+    while(host.running(s.task) && Time.NowMs()-start<timeout){
+        pump(s,v);
+        Time.SleepMs(12);
+    }
+    if(host.running(s.task)){host.stop(s.task);Panic("Process timed out");}
+    Io.Println(s.status);
+    if(s.task.status!=0){Io.Println(s.log);Panic("Tool failed");}
+}
+fn preview(s:editor.State,v:gui.Ui,out:string){
+    control(s,v,"Scene");
+    menus.choose(s,v,"Tools","Live");
+    Assert(host.running(s.task));
+    await_player(s,v,"committed=1 elapsedMs=");
+    Io.Println("BlackEnginePlayer live preview committed");
+    capture(s,v,out,"live");
+    menus.choose(s,v,"Tools","Stop");
+    Assert(!host.running(s.task));
+}
+fn own_window(s:editor.State,cls:ptr)->int64{
+    var win=Ptr.Null();
+    let pid=Ptr.Alloc(8);
+    var result:int64=0;
+    while(result==0){
+        win=Ptr.CallPtr(Ptr.Resolve("user32.dll","FindWindowExW"),0,win,cls,0);
+        if(Ptr.IsNull(win)){break;}
+        Ptr.CallI32(Ptr.Resolve("user32.dll","GetWindowThreadProcessId"),win,pid);
+        let child=Ptr.CallPtr(Ptr.Resolve("kernel32.dll","OpenProcess"),4096,0,Ptr.LoadI32(pid));
+        if(!Ptr.IsNull(child)){
+            if(Ptr.CallI32(Ptr.Resolve("kernel32.dll","IsProcessInJob"),child,s.task.job,Ptr.Add(pid,4))!=0 && Ptr.LoadI32(Ptr.Add(pid,4))!=0){
+                result=Ptr.LoadI32(pid);
+            }
+            Ptr.CallI32(Ptr.Resolve("kernel32.dll","CloseHandle"),child);
+        }
+    }
+    Ptr.Free(pid);
+    return result;
+}
+fn await_player(s:editor.State,v:gui.Ui,marker:string)->int64{
+    let start=Time.NowMs();
+    let cls=gui.to_utf16("BlackEnginePlayer");
+    var pid:int64=0;
+    while(host.running(s.task) && Time.NowMs()-start<210000 && pid==0){
+        pump(s,v);
+        if(s.task.lines.IndexOf(marker)>=0){pid=own_window(s,cls);}
+        Time.SleepMs(60);
+    }
+    Ptr.Free(cls);
+    if(pid==0){Io.Println(s.log);host.stop(s.task);Panic("Missing project child window");}
+    Io.Println(s.task.lines);
+    Io.Println("Confirmed project window: "+marker+" PID "+ToString(pid));
+    return pid;
+}
+fn tune(s:editor.State,v:gui.Ui,out:string,pid:int64,version:int64){
+    if(!s.game){control(s,v,"Game");}
+    let doc=s.p.game;
+    let before=doc.text;
+    AssertEq(src.raw(before,"speed"),"1");
+    AssertEq(src.raw(before,"palette"),"0");
+    click(s,v,v.width-96,246);
+    AssertEq(s.edit,"speed");
+    post(s,v,258,51,0);
+    key(s,v,13);
+    Assert(project.dirty(doc));
+    AssertEq(project.read(doc.path),before);
+    AssertEq(src.live_summary(s.task.lines),"v"+ToString(version)+"    /    1×    /    main");
+    menus.choose(s,v,"File","Save");
+    AssertEq(await_player(s,v," speed=3 group=main"),pid);
+    AssertEq(src.live_summary(s.task.lines),"v"+ToString(version+1)+"    /    3×    /    main");
+    Assert(s.log.IndexOf("BE4 active version="+ToString(version+1)+" fetched=0 ")>=0);
+    capture(s,v,out,"speed");
+    click(s,v,v.width-96,285);
+    AssertEq(s.edit,"palette");
+    post(s,v,258,49,0);
+    key(s,v,13);
+    menus.choose(s,v,"File","Save");
+    AssertEq(await_player(s,v," speed=3 group=night"),pid);
+    AssertEq(src.live_summary(s.task.lines),"v"+ToString(version+2)+"    /    3×    /    night");
+    capture(s,v,out,"palette");
+    menus.choose(s,v,"Edit","Undo");
+    menus.choose(s,v,"Edit","Undo");
+    AssertEq(doc.text,before);
+    menus.choose(s,v,"File","Save");
+    AssertEq(await_player(s,v,"committed="+ToString(version+3)+" elapsedMs="),pid);
+    AssertEq(src.live_summary(s.task.lines),"v"+ToString(version+3)+"    /    1×    /    main");
+    AssertEq(project.read(doc.path),before);
+    Io.Println("Live speed + palette + undo PASS");
+}
+fn code_ack(s:editor.State,v:gui.Ui,pid:int64,marker:string){
+    AssertEq(await_player(s,v,marker),pid);
+    // A partial pipe line is not yet visible in Console.
+    let start=Time.NowMs();
+    while(Time.NowMs()-start<3000 && host.running(s.task)){
+        pump(s,v);
+        Assert(!s.browsing && !s.agent && s.current=="");
+        let rows=logs.visible(s.history,s.history.page);
+        var i:int32=0;
+        while(i<rows.Len()){
+            let text=rows.Get(i).text;
+            // pwsh prefixes warning records according to its UI culture.
+            let at=text.IndexOf(marker);
+            if(at==0 || (at>0 && marker.StartsWith("code-failed="))){
+                Io.Println("Console PID "+ToString(pid)+" "+text.Substr(at,text.Len()-at));
+                return;
+            }
+            i+=1;
+        }
+        Time.SleepMs(16);
+    }
+    Panic("Missing visible Console acknowledgement: "+marker);
+}
+fn code_live(s:editor.State,v:gui.Ui,out:string,framework:bool){
+    Assert(s.p.gameplay && !host.running(s.task));
+    menus.choose(s,v,"Tools","CodeLive");
+    Assert(s.trust && !host.running(s.task));
+    capture(s,v,out,"trust");
+    key(s,v,27);
+    Assert(!s.trust && !host.running(s.task));
+    menus.choose(s,v,"Tools","CodeLive");
+    Assert(s.trust && !host.running(s.task));
+    control(s,v,"TrustCode");
+    Assert(!s.trust && s.action=="CodeLive");
+    let pid=await_player(s,v,"code-watch pid=");
+    let child=Ptr.CallPtr(Ptr.Resolve("kernel32.dll","OpenProcess"),1048576,0,pid);
+    Assert(!Ptr.IsNull(child));
+    var path="src/gameplay.wang";
+    if(framework){path="vendor/Framework233-BlackEngine/src/lib.wang";}
+    let before=project.read(path);
+    var expr="ticks * session.speed";
+    if(s.p.demo=="demo2d"){expr="ticks * p.speed";}
+    var after=before.Replace(expr,expr+" * 2");
+    if(framework){
+        after=before.Replace("return input.InputMaskSwap(keys, a, b);","return keys;");
+    }
+    Assert(before!="" && after!=before);
+    Sys.FsWriteTextAtomic(path,after);
+    AssertEq(project.read(path),after);
+    code_ack(s,v,pid,"code-accepted=1 digest=");
+    capture(s,v,out,"code");
+    if(framework){
+        let broken=after.Replace("actions: input.Actions;","actions: input.Actions; revision: int64;");
+        Assert(broken!=after);
+        Sys.FsWriteTextAtomic(path,broken);
+        code_ack(s,v,pid,"code-failed=2 keeping current game: State schema changed");
+        capture(s,v,out,"refusal");
+        Sys.FsWriteTextAtomic(path,before);
+        code_ack(s,v,pid,"code-accepted=3 digest=");
+        capture(s,v,out,"recovery");
+    }
+    menus.choose(s,v,"Tools","Stop");
+    Assert(!host.running(s.task) && !s.trust);
+    AssertEq(Ptr.CallI32(Ptr.Resolve("kernel32.dll","WaitForSingleObject"),child,15000),0);
+    Ptr.CallI32(Ptr.Resolve("kernel32.dll","CloseHandle"),child);
+    if(!framework){Sys.FsWriteTextAtomic(path,before);}
+    AssertEq(project.read(path),before);
+    if(framework){Io.Println("Framework Code Live PASS "+s.p.demo);}
+    Io.Println("Trusted code session PASS");
+}
+fn gameplay(s:editor.State,v:gui.Ui,out:string,run:bool){
+    let d=s.p.scene;
+    Assert(s.p.gameplay);
+    AssertEq(s.slots,4);
+    AssertEq(d.geometry.triangles,21678);
+    capture(s,v,out,"scene");
+    control(s,v,"edit:actor");
+    AssertEq(s.edit,"actor");
+    post(s,v,258,49,0);post(s,v,258,55,0);key(s,v,13);
+    AssertEq(s.edit,"actor");
+    Assert(!project.dirty(d));
+    key(s,v,27);
+    control(s,v,"edit:actor");
+    post(s,v,258,53,0);key(s,v,13);
+    AssertEq(src.raw(src.row(d.text,"1"),"actor"),"5");
+    AssertEq(s.slots,5);
+    capture(s,v,out,"rebind");
+    key(s,v,116);
+    Assert(!host.running(s.task));
+    menus.choose(s,v,"Edit","Undo");
+    Assert(!project.dirty(d));
+    AssertEq(s.slots,4);
+    control(s,v,"Game");
+    Assert(s.game);
+    capture(s,v,out,"settings");
+    if(!run){return;}
+    key(s,v,116);
+    AssertEq(s.action,"Play");
+    await_player(s,v,"Game=");
+    capture(s,v,out,"play");
+    menus.choose(s,v,"Tools","Stop");
+    Assert(!host.running(s.task));
+    control(s,v,"Scene");
+    menus.choose(s,v,"Tools","Live");
+    AssertEq(s.action,"Live");
+    let pid=await_player(s,v,"committed=1 elapsedMs=");
+    let original=d.text;
+    control(s,v,"node3");
+    AssertEq(s.id,"3");
+    control(s,v,"edit:rgb");
+    AssertEq(s.edit,"rgb");
+    post(s,v,258,57,0);post(s,v,258,51,0);post(s,v,258,54,0);
+    post(s,v,258,50,0);post(s,v,258,69,0);post(s,v,258,55,0);
+    key(s,v,13);
+    menus.choose(s,v,"File","Save");
+    Assert(!project.dirty(d));
+    AssertEq(src.str(src.row(d.text,"3"),"rgb"),"9362E7");
+    let after=await_player(s,v,"committed=2 elapsedMs=");
+    AssertEq(after,pid);
+    capture(s,v,out,"live");
+    tune(s,v,out,pid,2);
+    control(s,v,"Scene");
+    menus.choose(s,v,"Tools","Stop");
+    Assert(!host.running(s.task));
+    menus.choose(s,v,"Edit","Undo");
+    menus.choose(s,v,"File","Save");
+    AssertEq(project.read(d.path),original);
+    Io.Println("Gameplay Play + Live v1/v2 PASS");
+}
+fn sprites(s:editor.State,v:gui.Ui,out:string,run:bool){
+    Assert(s.p.gameplay && s.p.demo=="demo2d");
+    AssertEq(s.slots,0);
+    Assert(!host.running(s.task));
+    AssertEq(v.image.w,512);
+    AssertEq(v.image.h,512);
+    Assert(s.cell>0);
+    capture(s,v,out,"atlas");
+    click(s,v,s.left+16*s.cell+150,168);
+    Assert(s.dusk);
+    Assert(v.path.IndexOf("sprites-night.png")>=0);
+    click(s,v,s.left+8*s.cell+2,114+s.cell);
+    AssertEq(s.tile,24);
+    capture(s,v,out,"night");
+    click(s,v,s.left+16*s.cell+60,168);
+    Assert(!s.dusk);
+    Assert(v.path.IndexOf("sprites.png")>=0);
+    control(s,v,"Game");
+    Assert(s.game);
+    Assert(v.path.IndexOf("preview.png")>=0);
+    capture(s,v,out,"settings");
+    click(s,v,v.width-96,285);
+    AssertEq(s.edit,"palette");
+    post(s,v,258,49,0);key(s,v,13);
+    AssertEq(src.raw(s.p.game.text,"palette"),"1");
+    key(s,v,116);
+    Assert(!host.running(s.task));
+    menus.choose(s,v,"Edit","Undo");
+    Assert(!project.dirty(s.p.game));
+    if(!run){return;}
+    key(s,v,116);
+    AssertEq(s.action,"Play");
+    await_player(s,v,"Game=");
+    capture(s,v,out,"play");
+    menus.choose(s,v,"Tools","Stop");
+    Assert(!host.running(s.task));
+    menus.choose(s,v,"Tools","Live");
+    AssertEq(s.action,"Live");
+    let pid=await_player(s,v,"committed=1 elapsedMs=");
+    let file="assets/game.graph.json";
+    let graph=project.read(file);
+    let changed=graph.Replace("sprites.png","sprites-night.png");
+    Assert(changed!=graph);
+    Sys.FsWriteTextAtomic(file,changed);
+    AssertEq(project.read(file),changed);
+    let after=await_player(s,v,"committed=2 elapsedMs=");
+    AssertEq(after,pid);
+    capture(s,v,out,"live");
+    Sys.FsWriteTextAtomic(file,graph);
+    AssertEq(await_player(s,v,"committed=3 elapsedMs="),pid);
+    tune(s,v,out,pid,3);
+    menus.choose(s,v,"Tools","Stop");
+    Assert(!host.running(s.task));
+    AssertEq(project.read(file),graph);
+    Io.Println("Sprites Play + Live v1/v2 PASS");
+}
+fn identity(s:editor.State,v:gui.Ui,out:string,ok:bool){
+    Assert(s.p.gameplay);
+    Assert(!host.running(s.task));
+    AssertEq(s.p.player.valid,ok);
+    control(s,v,"Identity");
+    AssertEq(s.current,"player.settings.json");
+    Assert(!s.game);
+    control(s,v,"Game");
+    Assert(s.game);
+    click(s,v,v.width-193,120);AssertEq(v.target,"Identity");
+    AssertEq(s.current,"player.settings.json");
+    if(ok){
+        AssertEq(s.p.player.application_id,"com.example.tides");
+        AssertEq(s.p.player.version,"2.3.17");
+        AssertEq(s.p.player.build,"45");
+        capture(s,v,out,"identity");
+    }else{
+        key(s,v,116);
+        AssertEq(s.current,"player.settings.json");
+        Assert(!host.running(s.task));
+        capture(s,v,out,"unavailable");
+    }
+    Assert(!editor.busy(s));
+    Assert(!host.running(s.task));
+}
+fn main(){
+    let args=host.args();
+    let root=args.Get(0);
+    let out=args.Get(2);
+    let p=project.open(root,args.Get(1));
+    if(project.read(".editor-disposable")!="yes"){Panic("Not a disposable fixture");}
+    let v=qa.window(p.name+" — BlackEngine Editor",false);
+    gui.icon(v,p.engine+"/assets/branding/default/app.ico");
+    let s=editor.model(p);
+    editor.classic(s);
+    pump(s,v);
+    Assert(v.width>=1110 && v.height>=683);
+    Assert(s.devices.Len()>=60);
+    if(args.Len()>3 && args.Get(3)=="code"){
+        code_live(s,v,out,args.Len()>4 && args.Get(4)=="framework");
+        gui.shutdown(v);
+        Io.Println("Editor smoke PASS");
+        return;
+    }
+    if(args.Len()>3 && args.Get(3)=="identity"){
+        identity(s,v,out,args.Len()>4);
+        gui.shutdown(v);
+        Io.Println("Identity smoke PASS");
+        return;
+    }
+    if(args.Len()>3 && args.Get(3)=="sprites"){
+        sprites(s,v,out,args.Len()>4);
+        gui.shutdown(v);
+        Io.Println("Editor smoke PASS");
+        return;
+    }
+    if(args.Len()>3 && args.Get(3)=="gameplay"){
+        gameplay(s,v,out,args.Len()>4);
+        gui.shutdown(v);
+        Io.Println("Editor smoke PASS");
+        return;
+    }
+    if(args.Len()>3 && args.Get(3)=="stress"){
+        var cycles:int64=0;
+        while(cycles<100){
+            control(s,v,"Add");
+            AssertEq(s.kind,"Commands");
+            key(s,v,27);
+            cycles+=1;
+        }
+        Io.Println("100 picker open and close cycles");
+        gui.shutdown(v);
+        return;
+    }
+    if(args.Len()>3 && args.Get(3)=="models"){
+        AssertEq(p.scene.geometry.triangles,13586);
+        AssertEq(p.scene.geometry.meshes.Len(),8);
+        capture(s,v,out,"scene");
+        control(s,v,"node2");AssertEq(s.id,"2");
+        control(s,v,"node1");AssertEq(s.id,"1");
+        control(s,v,"edit:rgb");
+        AssertEq(s.edit,"rgb");
+        var j:int32=0;
+        while(j<6){post(s,v,258,67,0);j+=1;}
+        key(s,v,13);
+        AssertEq(src.str(src.row(p.scene.text,"1"),"rgb"),"CCCCCC");
+        capture(s,v,out,"edit");
+        menus.choose(s,v,"Edit","Undo");AssertEq(project.dirty(p.scene),false);
+        key(s,v,39);
+        capture(s,v,out,"orbit");
+        Io.Println("GLB: 13586 triangles; 8 meshes; color change, undo and rotation");
+        if(args.Len()>4){preview(s,v,out);}
+        gui.shutdown(v);
+        Io.Println("Editor smoke PASS");
+        return;
+    }
+    capture(s,v,out,"scene");
+    control(s,v,"node2");AssertEq(s.id,"2");
+    control(s,v,"node1");AssertEq(s.id,"1");
+    control(s,v,"edit:rgb");
+    AssertEq(s.edit,"rgb");
+    var i:int32=0;
+    while(i<6){post(s,v,258,67,0);i+=1;}
+    key(s,v,13);
+    AssertEq(src.str(src.row(p.scene.text,"1"),"rgb"),"CCCCCC");
+    menus.choose(s,v,"Edit","Undo");AssertEq(project.dirty(p.scene),false);
+    menus.choose(s,v,"Edit","Redo");Assert(project.dirty(p.scene));
+    let original=project.read(p.scene.path);
+    Sys.FsWriteTextAtomic(p.scene.path,original+"\n");
+    editor.tick(s,v,true);
+    menus.choose(s,v,"File","Save");
+    Assert(p.scene.conflict);
+    AssertEq(project.read(p.scene.path),original+"\n");
+    capture(s,v,out,"conflict");
+    menus.choose(s,v,"File","Reload");Assert(s.confirm && p.scene.conflict);
+    menus.choose(s,v,"File","Reload");Assert(!s.confirm);
+    AssertEq(p.scene.conflict,false);
+    control(s,v,"Game");
+    Assert(s.game);
+    capture(s,v,out,"game");
+    click(s,v,v.width-195,407);
+    AssertEq(s.kind,"Devices");
+    post(s,v,258,112,0);post(s,v,258,104,0);
+    Assert(s.picker.index.Len()>0 && s.picker.index.Len()<s.devices.Len());
+    capture(s,v,out,"devices");
+    key(s,v,40);
+    key(s,v,13);
+    click(s,v,v.width-82,534);
+    Assert(ParseI64(src.raw(p.game.text,"height"))>ParseI64(src.raw(p.game.text,"width")));
+    menus.choose(s,v,"File","Save");
+    Assert(!project.dirty(p.game));
+    control(s,v,"Agent");Assert(s.agent);
+    capture(s,v,out,"agent");
+    if(args.Len()>3){
+        invoke(s,v,"Tools","Check",30000);
+        invoke(s,v,"Tools","Test",90000);
+        invoke(s,v,"Tools","Replay",90000);
+        capture(s,v,out,"replay");
+        invoke(s,v,"File","Build",90000);
+        invoke(s,v,"Tools","Verify",90000);
+        key(s,v,116);AssertEq(s.action,"Play");
+        Assert(host.running(s.task));
+        let title=gui.to_utf16(src.str(s.p.game.text,"title"));
+        let start=Time.NowMs();
+        var found=false;
+        while(host.running(s.task) && Time.NowMs()-start<60000 && !found){
+            pump(s,v);
+            Time.SleepMs(40);
+            found=!Ptr.IsNull(Ptr.CallPtr(Ptr.Resolve("user32.dll","FindWindowW"),0,title));
+        }
+        Ptr.Free(title);
+        if(!found){Io.Println(s.log);host.stop(s.task);Panic("Game window missing");}
+        Io.Println("Native Game.exe window detected");
+        menus.choose(s,v,"Tools","Stop");
+        Assert(!host.running(s.task));
+        if(args.Len()>4){
+            preview(s,v,out);
+        }
+    }
+    // SC_CLOSE is dispatched by the OS synchronously; no posted WM_CLOSE
+    // need be visible to PeekMessage. Test the host's IsWindow path.
+    Assert(Ptr.CallI32(Ptr.Resolve("user32.dll","PostMessageW"),v.host.hwnd,274,61536,0)!=0);
+    var attempts:int64=0;
+    while(!v.close && attempts<120){gui.poll(v);attempts+=1;}
+    Assert(v.close);
+    Io.Println("SC_CLOSE observed; event loop stopped");
+    gui.shutdown(v);
+    Io.Println("Editor smoke PASS");
+}

@@ -1,0 +1,191 @@
+// Per-view preferences; never mutate documents or build inputs.
+// Keys stay as canonical strings: IDs can exceed the precise range of doubles.
+import "source.wang" as src;
+@version("1")
+
+pub class Mask {
+    flags:Map<string,int32>;
+    temporary:Map<string,int32>;
+    // Membership and temporary eye overrides are independent. A member
+    // hidden during isolation still keeps the isolation alive.
+    members:Map<string,int32>;
+    isolated:string;
+    saved:string;
+    showAll:bool;
+    before:bool;
+    hidden:int64;
+    blocked:int64;
+    hover:int64;
+}
+pub fn create()->Mask{
+    let flags:Map<string,int32> = Map.New();
+    let temp:Map<string,int32> = Map.New();
+    let members:Map<string,int32> = Map.New();
+    return new Mask{flags:flags,temporary:temp,members:members,isolated:"",saved:"",showAll:false,before:false,hidden:0,blocked:0,hover:0};
+}
+pub fn decode(text:string)->Mask{
+    let m=create();
+    if(!text.StartsWith("BEV1\n") || text.Len()>100000 || text.EndsWith("\n")){return m;}
+    let lines=text.Split("\n");
+    if(lines.Len()>4097){return m;}
+    var i:int32=1;
+    while(i<lines.Len()){
+        let pair=lines.Get(i).Split(":");
+        if(pair.Len()!=2){return create();}
+        let id=pair.Get(0);
+        let value=pair.Get(1);
+        if(!src.node_id(id) || m.flags.Has(id) || (value!="1" && value!="2" && value!="3")){return create();}
+        m.flags.Set(id,ParseI32(value));
+        i+=1;
+    }
+    m.saved=text;
+    return m;
+}
+pub fn encode(m:Mask,ids:List<string>)->string{
+    let lines:List<string> = List.New();
+    lines.Push("BEV1");
+    var i:int32=0;
+    while(i<ids.Len()){
+        let id=ids.Get(i);
+        let bits=m.flags.Get(id);
+        if(bits!=0){lines.Push(id+":"+ToString(bits));}
+        i+=1;
+    }
+    return lines.Join("\n");
+}
+pub fn marked(m:Mask,id:string)->bool{
+    if(m.isolated!=""){return m.temporary.Get(id)!=0;}
+    return m.flags.Get(id)%2!=0;
+}
+pub fn locked(m:Mask,id:string)->bool{return m.flags.Get(id)>=2;}
+fn leave(m:Mask){
+    m.isolated="";
+    m.showAll=m.before;
+    let empty:Map<string,int32> = Map.New();
+    m.temporary=empty;
+    let members:Map<string,int32> = Map.New();
+    m.members=members;
+}
+// Reconcile only on document revisions, not per frame or per mouse move.
+// Never leak a removed node's preference to a subsequently reused ID.
+pub fn bind(m:Mask,ids:List<string>){
+    let next:Map<string,int32> = Map.New();
+    let temp:Map<string,int32> = Map.New();
+    let members:Map<string,int32> = Map.New();
+    var first="";
+    var i:int32=0;
+    while(i<ids.Len()){
+        let id=ids.Get(i);
+        var bits:int32=0;
+        if(m.flags.Has(id)){bits=m.flags.Get(id);}
+        next.Set(id,bits);
+        if(m.isolated!=""){
+            if(m.members.Has(id)){
+                members.Set(id,1);
+                if(first==""){first=id;}
+            }
+            var hidden:int32=1;
+            if(m.temporary.Has(id)){hidden=m.temporary.Get(id);}
+            temp.Set(id,hidden);
+        }
+        i+=1;
+    }
+    m.flags=next;
+    m.temporary=temp;
+    m.members=members;
+    if(m.isolated!="" && !members.Has(m.isolated)){
+        if(first==""){leave(m);}else{m.isolated=first;}
+    }
+}
+fn set_eye(m:Mask,id:string,hide:bool){
+    var state:int32=0;
+    if(hide){state=1;}
+    if(m.isolated!=""){m.temporary.Set(id,state);return;}
+    if(locked(m,id)){state+=2;}
+    m.flags.Set(id,state);
+}
+fn set_hand(m:Mask,id:string,block:bool){
+    var state:int32=m.flags.Get(id)%2;
+    if(block){state+=2;}
+    m.flags.Set(id,state);
+}
+pub fn command(name:string)->bool{
+    return name=="ToggleHidden" || name=="TogglePicking" || name=="Visibility" || name=="Isolate" ||
+        name=="ShowAll" || name=="PickAll" || name.StartsWith("eye:") || name.StartsWith("hand:");
+}
+// Decisions are made over the entire live selection before any mutation.
+// Duplicate IDs are idempotent; stale IDs cannot bring deleted marks back.
+pub fn change_group(m:Mask,ids:List<string>,name:string,selected:List<string>)->int64{
+    let eye=name=="ToggleHidden";
+    let isolate=name=="Isolate";
+    if(!isolate && !eye && name!="TogglePicking"){return 0;}
+    if(isolate && m.isolated!=""){leave(m);return 1;}
+    var first="";
+    var any=false;
+    var i:int32=0;
+    while(i<selected.Len()){
+        let id=selected.Get(i);
+        if(m.flags.Has(id)){
+            if(first==""){first=id;}
+            if(isolate){m.members.Set(id,1);}
+            else if((eye && marked(m,id)) || (!eye && locked(m,id))){any=true;}
+        }
+        i+=1;
+    }
+    if(first==""){return 0;}
+    i=0;
+    if(isolate){
+        m.before=m.showAll;m.showAll=false;m.isolated=first;
+        while(i<ids.Len()){
+            let key=ids.Get(i);
+            set_eye(m,key,m.members.Has(key)==false);
+            i+=1;
+        }
+        return 1;
+    }
+    if(eye){m.showAll=false;}
+    while(i<selected.Len()){
+        let key=selected.Get(i);
+        if(m.flags.Has(key)){
+            if(eye){set_eye(m,key,any==false);}else{set_hand(m,key,any==false);}
+        }
+        i+=1;
+    }
+    if(eye && m.isolated!=""){return 1;}
+    return 2;
+}
+// Return 0 for no target, 1 for a temporary override, 2 for a persistent edit.
+pub fn change(m:Mask,ids:List<string>,name:string,selected:string)->int64{
+    if(name=="Visibility"){m.showAll=!m.showAll;return 1;}
+    if(name=="Isolate"){
+        let one:List<string> = List.New();
+        one.Push(selected);
+        return change_group(m,ids,name,one);
+    }
+    let eye=name=="ToggleHidden" || name.StartsWith("eye:") || name=="ShowAll";
+    let all=name=="eye:all" || name=="hand:all" || name=="ShowAll" || name=="PickAll";
+    var id=selected;
+    if(name.StartsWith("eye:")){id=name.Substr(4,name.Len()-4);}
+    if(name.StartsWith("hand:")){id=name.Substr(5,name.Len()-5);}
+    if(!command(name) || (!all && !m.flags.Has(id))){return 0;}
+    if(eye){m.showAll=false;}
+    if(all){
+        var any=false;
+        var j:int32=0;
+        while(j<ids.Len()){
+            let key=ids.Get(j);
+            if((eye && marked(m,key)) || (!eye && locked(m,key))){any=true;break;}
+            j+=1;
+        }
+        j=0;
+        while(j<ids.Len()){
+            let key=ids.Get(j);
+            if(eye){set_eye(m,key,!any && name=="eye:all");}
+            else{set_hand(m,key,!any && name=="hand:all");}
+            j+=1;
+        }
+    }else if(eye){set_eye(m,id,marked(m,id)==false);}
+    else{set_hand(m,id,locked(m,id)==false);}
+    if(eye && m.isolated!=""){return 1;}
+    return 2;
+}

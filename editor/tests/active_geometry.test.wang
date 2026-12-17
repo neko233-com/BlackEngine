@@ -1,0 +1,182 @@
+import "../src/models.wang" as models;
+import "../src/project.wang" as project;
+import "../src/source.wang" as src;
+@version("1")
+
+fn node(id:string,mesh:string,extra:string)->string{
+    var material=",\"rgb\":\"123aBc\"";
+    if(mesh=="empty"){material="";}
+    return "\{\"id\":"+id+",\"name\":\"n\",\"mesh\":\""+mesh+"\",\"scale\":[1,1,1],\"position\":[1,0,2]"+material+extra+"\}";
+}
+fn scene(rows:string)->string{
+    return "\{\"format\":\"be.scene/1\",\"nodes\":["+rows+"]\}";
+}
+fn fixture(text:string)->project.Document{
+    let history:List<string> = List.New();
+    history.Push(text);
+    // An in-memory fixture cannot load from disk. Any unnecessary reload
+    // would reject a valid edit, including edits to an inactive model.
+    return new project.Document{root:"",path:"assets/main.scene",text:text,revision:Crypto.Sha256(text),
+        geometry:models.empty(),history:history,index:0,conflict:false};
+}
+fn cache(d:project.Document,index:int64,count:int64){
+    let batches:List<models.Batch> = List.New();
+    d.geometry.meshes.Push(new models.Mesh{path:"models/test.glb",index:index,batches:batches,triangles:count});
+}
+fn activate(s:string,id:string,on:bool)->string{
+    let ids:List<string> = List.New();
+    ids.Push(id);
+    return src.set_active(s,ids,on);
+}
+fn nested()->string{
+    return scene(node("1","empty",",\"active\":false")+","+node("2","plane",",\"parent\":1,\"active\":true")+","+
+        node("3","cube",",\"parent\":2")+","+node("4","cube",",\"parent\":1,\"active\":false")+","+node("5","pyramid",""));
+}
+fn state(d:project.Document,text:string,index:int32,tris:int64){
+    AssertEq(d.text,text);
+    AssertEq(d.index,index);
+    AssertEq(d.history.Get(index),text);
+    AssertEq(d.geometry.triangles,tris);
+}
+
+@test
+fn checked_and_live_poses_agree_on_local_and_effective_flags(){
+    let nodes:List<src.SceneNode> = List.New();
+    let s=nested();
+    Assert(src.index_scene(s,nodes));
+    let w=src.worlds(src.rows(s));
+    AssertEq(w.Len(),5);
+    var i:int32=0;
+    while(i<5){
+        let local=i!=0 && i!=3;
+        AssertEq(w.Get(i).activeSelf,local);
+        AssertEq(w.Get(i).activeInHierarchy,i==4);
+        AssertEq(nodes.Get(i).pose.activeSelf,local);
+        AssertEq(nodes.Get(i).pose.activeInHierarchy,i==4);
+        i+=1;
+    }
+    let restored=src.worlds(src.rows(activate(s,"1",true)));
+    Assert(restored.Get(2).activeInHierarchy);
+    Assert(!restored.Get(3).activeInHierarchy);
+}
+
+@test
+fn primitive_only_scenes_without_actor_recount_on_same_size_history(){
+    let s=nested();
+    let d=fixture(s);
+    Assert(project.checked(d,s));
+    state(d,s,0,6);
+    let on=activate(s,"1",true);
+    Assert(project.change(d,on));
+    state(d,on,1,20);
+    let off=activate(on,"2",false);
+    Assert(project.change(d,off));
+    state(d,off,2,6);
+    project.undo(d,-1);state(d,on,1,20);
+    project.undo(d,-1);state(d,s,0,6);
+    project.undo(d,1);state(d,on,1,20);
+    project.undo(d,1);state(d,off,2,6);
+    let zero=activate(off,"5",false);
+    Assert(project.change(d,zero));
+    Assert(project.checked(d,zero));
+    state(d,zero,3,0);
+}
+
+@test
+fn reparent_and_history_restore_cached_models_without_io(){
+    let s=scene(node("1","empty",",\"active\":false")+","+node("2","models/test.glb","")+","+node("3","cube",",\"parent\":2"));
+    let d=fixture(s);
+    cache(d,0,512);
+    Assert(project.change(d,s));state(d,s,0,524);
+    let inside=src.reparent(s,"2","1");
+    Assert(project.change(d,inside));state(d,inside,1,0);
+    project.undo(d,-1);state(d,s,0,524);
+    project.undo(d,1);state(d,inside,1,0);
+    let outside=src.reparent(inside,"3","");
+    Assert(project.change(d,outside));state(d,outside,2,12);
+    AssertEq(d.geometry.meshes.Len(),1);
+}
+
+@test
+fn repeated_models_charge_each_active_instance_not_each_reference(){
+    let s=scene(node("1","empty",",\"active\":false")+","+node("2","models/test.glb",",\"parent\":1")+","+
+        node("3","models/test.glb",",\"meshIndex\":0")+","+node("4","models/test.glb",",\"meshIndex\":1"));
+    let d=fixture(s);
+    cache(d,0,32768);cache(d,1,1);
+    Assert(project.change(d,s));state(d,s,0,32769);
+    let next=activate(s,"4",false);
+    Assert(project.change(d,next));state(d,next,1,32768);
+    project.undo(d,-1);
+    Assert(!project.change(d,activate(s,"1",true)));
+    Assert(!project.change(d,src.reparent(s,"2","")));
+    state(d,s,0,32769);
+    AssertEq(d.history.Len(),2);
+    Assert(!project.dirty(d));
+    project.undo(d,1);state(d,next,1,32768);
+    let exact=activate(next,"1",true);
+    Assert(project.change(d,exact));state(d,exact,2,65536);
+    Assert(!project.change(d,activate(exact,"4",true)));
+    state(d,exact,2,65536);
+}
+
+@test
+fn missing_asset_or_uncached_index_even_on_hidden_child_fails_atomically(){
+    let s=scene(node("1","empty",",\"active\":false")+","+node("2","models/test.glb",",\"parent\":1")+","+node("3","plane",""));
+    let d=fixture(s);
+    cache(d,0,4);
+    Assert(project.change(d,s));
+    let missing=s.Replace("test.glb","missing.glb");
+    Assert(!project.change(d,missing));
+    Assert(!project.checked(d,missing));
+    Assert(!project.change(d,s.Replace("\"parent\":1","\"parent\":1,\"meshIndex\":1")));
+    Assert(!models.load(d.geometry,"",s));
+    state(d,s,0,2);
+    AssertEq(d.geometry.meshes.Len(),1);
+    Assert(project.change(d,activate(s,"1",true)));
+    AssertEq(d.geometry.triangles,6);
+}
+
+@test
+fn structural_changes_account_for_a_whole_inactive_branch(){
+    let s=nested();
+    let d=fixture(s);
+    Assert(project.change(d,s));
+    let copied=src.structure(s,"1","Duplicate");
+    Assert(project.change(d,copied));state(d,copied,1,6);
+    let on=activate(copied,"6",true);
+    Assert(project.change(d,on));state(d,on,2,20);
+    let removed=src.structure(on,"6","Delete");
+    Assert(project.change(d,removed));state(d,removed,3,6);
+    project.undo(d,-1);state(d,on,2,20);
+    project.undo(d,1);state(d,removed,3,6);
+}
+
+@test
+fn history_rejection_does_not_partially_move_the_cursor(){
+    let s=scene(node("2","models/test.glb","")+","+node("3","models/test.glb",",\"active\":false"));
+    let d=fixture(s);
+    cache(d,0,32000);
+    Assert(project.change(d,s));
+    let both=activate(s,"3",true);
+    Assert(project.change(d,both));
+    project.undo(d,-1);state(d,s,0,32000);
+    // Simulate a reload replacing the cached mesh with a larger revision.
+    d.geometry.meshes.Get(0).triangles=40000;
+    Assert(project.change(d,s));
+    project.undo(d,1);state(d,s,0,40000);
+    AssertEq(d.history.Get(1),both);
+}
+
+@test
+fn behavior_record_takes_space_but_is_not_geometry(){
+    let plain=scene(node("2","models/test.glb","")+","+node("3","plane",",\"active\":false"));
+    let s=plain.Replace("\"nodes\"","\"behavior\":\{\},\"nodes\"");
+    let d=fixture(s);
+    cache(d,0,65533);
+    Assert(project.change(d,s));
+    Assert(!project.change(d,activate(s,"3",true)));
+    state(d,s,0,65533);
+    let on=activate(plain,"3",true);
+    Assert(project.change(d,on));
+    state(d,on,1,65535);
+}

@@ -1,0 +1,261 @@
+// Project-local gamepad and keyboard settings. Only explicit Save can create or replace it.
+import gui;
+import "keyboard_keys.wang" as kb;
+import "host.wang" as host;
+import "source.wang" as src;
+@version("1")
+
+let BOM:string="﻿"; // U+FEFF, three bytes in UTF-8
+pub class File {
+    values:List<int64>; valid:bool; exists:bool;
+    root:string; revision:string; keyboard:bool; flat:bool;
+}
+pub fn filename(file:File)->string{
+    if(file.keyboard){return "keyboard.settings.json";}
+    return "gamepad.settings.json";
+}
+pub fn schema(file:File)->string{
+    if(file.keyboard){return "be.keyboard/1";}
+    return "be.gamepad/1";
+}
+pub fn keys()->List<string>{
+    let names="left right up down south east west north lb rb lt rt ls rs aimLeft aimRight aimUp aimDown".Split(" ");
+    let result:List<string> = List.New();
+    var i:int32=0;
+    while(i<names.Len()){result.Push(names.Get(i));i+=1;}
+    return result;
+}
+pub fn defaults()->List<int64>{
+    let masks=[1,2,4,8,64,0,16,32,16,32,0,0,0,0,0,0,0,0];
+    let result:List<int64> = List.New();
+    var i:int32=0;
+    while(i<masks.Len()){result.Push(masks.Get(i));i+=1;}
+    return result;
+}
+pub fn names_for(file:File)->List<string>{
+    if(file.keyboard){return kb.keys();}
+    return keys();
+}
+pub fn defaults_for(file:File)->List<int64>{
+    if(file.keyboard){return kb.defaults(file.flat);}
+    return defaults();
+}
+pub fn encode(values:List<int64>)->string{return encode_for(empty(),values);}
+pub fn encode_for(file:File,values:List<int64>)->string{
+    let names=names_for(file);
+    if(values.Len()!=names.Len()){return "";}
+    let base=defaults_for(file);
+    var text="\{\"format\":\""+schema(file)+"\"";
+    var i:int32=0;
+    while(i<names.Len()){
+        let n=values.Get(i);
+        if(n<0 || n>127){return "";}
+        if(n!=base.Get(i)){text=text+",\""+names.Get(i)+"\":"+ToString(n);}
+        i+=1;
+    }
+    return text+"\}";
+}
+// Only ASCII alphanumerics, dot and slash occur in valid keys and schema.
+// Resolve JSON spelling variants *inside strings* before checking duplicates.
+fn normalize(s:string)->string{
+    if(!s.Contains("\\")){return s;}
+    var text="";
+    var quoted=false;
+    var i:int32=0;
+    while(i<s.Len()){
+        let c=s.Substr(i,1);
+        i+=1;
+        if(c=="\""){quoted=!quoted;}
+        if(c!="\\"){text=text+c;continue;}
+        if(!quoted || i==s.Len()){return "";}
+        if(s.Substr(i,1)=="/"){text=text+"/";i+=1;continue;}
+        if(i+5>s.Len() || s.Substr(i,3)!="u00"){return "";}
+        let hi="0123456789abcdef".IndexOf(s.Substr(i+3,1).ToLower());
+        let lo="0123456789abcdef".IndexOf(s.Substr(i+4,1).ToLower());
+        if(hi<0 || lo<0){return "";}
+        let n=hi*16+lo;
+        if(n>=46 && n<=57){text=text+"./0123456789".Substr(n-46,1);}
+        else if(n>=65 && n<=90){text=text+"ABCDEFGHIJKLMNOPQRSTUVWXYZ".Substr(n-65,1);}
+        else if(n>=97 && n<=122){text=text+"abcdefghijklmnopqrstuvwxyz".Substr(n-97,1);}
+        else{return "";}
+        i+=5;
+    }
+    return text;
+}
+pub fn decode(text:string)->List<int64>{return decode_for(empty(),text);}
+pub fn decode_for(file:File,text:string)->List<int64>{
+    let reject:List<int64> = List.New();
+    if(text.Len()>4096){return reject;}
+    var raw=text;
+    if(text.StartsWith(BOM)){
+        raw=text.Substr(BOM.Len(),text.Len()-BOM.Len());
+        if(raw.Len()>4093){return reject;}
+    }
+    let normalized=normalize(raw);
+    if(!src.valid(normalized)){return reject;}
+    let fields=src.fields(normalized);
+    if(src.field(fields,"format")!="\""+schema(file)+"\""){return reject;}
+    let names=names_for(file);
+    let result=defaults_for(file);
+    var used:int32=1;
+    var i:int32=0;
+    while(i<names.Len()){
+        let token=src.field(fields,names.Get(i));
+        if(token!=""){
+            if(token.Len()>3 || token.StartsWith("-") || token.Contains(".") || !src.decimal(token)){return reject;}
+            let n=ParseI64(token);
+            if(n>127){return reject;}
+            result.Set(i,n);used+=1;
+        }
+        i+=1;
+    }
+    if(used!=fields.names.Len()){return reject;}
+    return result;
+}
+
+fn k(name:string)->ptr{return Ptr.Resolve("kernel32.dll",name);}
+fn project_path(root:string)->string{
+    var path=root.Replace("/","\\");
+    while(path.Len()>3 && path.EndsWith("\\")){path=path.Substr(0,path.Len()-1);}
+    return path;
+}
+// Case-insensitive existence alone cannot distinguish a wrong spelling
+// from an absent file, or detect aliases in a case-sensitive directory.
+fn presence(root:string,expected:string)->int32{
+    let name=gui.to_utf16(root+"\\*");
+    let data=Ptr.Alloc(604);
+    let error=k("GetLastError");
+    let next=k("FindNextFileW");
+    let h=Ptr.CallPtr(k("FindFirstFileW"),name,data);
+    Ptr.Free(name);
+    let raw=Ptr.Alloc(8);
+    Ptr.StorePtr(raw,h);
+    let valid=Ptr.LoadI64(raw)!=-1;
+    Ptr.Free(raw);
+    var result:int32=-1;
+    if(valid){
+        result=0;
+        while(true){
+            let file=gui.from_utf16(Ptr.Add(data,44));
+            if(file.ToLower()==expected){
+                let attrs=Ptr.LoadI32(data);
+                if(result!=0 || file!=expected || attrs/16%2!=0 || attrs/1024%2!=0){result=-1;break;}
+                result=1;
+            }
+            if(Ptr.CallI32(next,h,data)==0){
+                if(Ptr.CallI32(error)!=18){result=-1;}
+                break;
+            }
+        }
+        Ptr.CallI32(k("FindClose"),h);
+    }
+    Ptr.Free(data);
+    return result;
+}
+fn contents(b:host.Blob)->string{
+    // Beyond the optional BOM only ASCII is legal in this particular
+    // schema. Do not permit NUL truncation or lossy UTF-8 replacement.
+    if(b.size>=3 && Ptr.LoadU8(b.data)==239 && Ptr.LoadU8(Ptr.Add(b.data,1))==187 && Ptr.LoadU8(Ptr.Add(b.data,2))==191){
+        return BOM+host.ascii(Ptr.Add(b.data,3),b.size-3);
+    }
+    return host.ascii(b.data,b.size);
+}
+pub fn empty()->File{return blank(false,false);}
+pub fn blank(keyboard:bool,flat:bool)->File{
+    let file=new File{root:"",valid:false,exists:false,values:defaults(),revision:"",keyboard:keyboard,flat:flat};
+    if(keyboard){file.values=kb.defaults(flat);}
+    return file;
+}
+pub fn load(root:string)->File{return load_for(root,false,false);}
+pub fn load_for(root:string,keyboard:bool,flat:bool)->File{
+    let file=blank(keyboard,flat);
+    file.root=project_path(root);
+    if(file.root.Len()<=3 || !host.safe(file.root)){return file;}
+    let path=file.root+"\\"+filename(file);
+    let found=presence(file.root,filename(file));
+    if(found==0){file.valid=host.absent(path);return file;}
+    file.exists=true;
+    if(found<0){return file;}
+    let blob=host.bounded_snapshot(path,4096,true,1);
+    if(Ptr.IsNull(blob.data)){return file;}
+    let text=contents(blob);
+    Ptr.Free(blob.data);
+    let values=decode_for(file,text);
+    if(values.Len()==file.values.Len()){
+        file.values=values;file.valid=true;
+        file.revision=Crypto.Sha256(text);
+    }
+    return file;
+}
+fn matches(file:File)->bool{
+    let now=load_for(file.root,file.keyboard,file.flat);
+    return now.valid && now.exists==file.exists && now.revision==file.revision;
+}
+// FILE_RENAME_INFO on Windows x64. Rename the exclusively owned handle;
+// never reopen a candidate path. For a first save, fail if anybody won
+// the race to create the file, even after the final revision check.
+fn rename(h:ptr,target:string,replace:bool)->bool{
+    let name=gui.to_utf16(target.Replace("/","\\"));
+    let n=Ptr.CallI32(k("lstrlenW"),name)*2;
+    let info=Ptr.Alloc(24+n);
+    Ptr.StoreI64(info,0);
+    if(replace){Ptr.StoreI32(info,1);}
+    Ptr.StoreI64(Ptr.Add(info,8),0);
+    Ptr.StoreI32(Ptr.Add(info,16),n);
+    Ptr.CallPtr(k("lstrcpyW"),Ptr.Add(info,20),name);
+    let ok=Ptr.CallI32(k("SetFileInformationByHandle"),h,3,info,24+n)!=0;
+    Ptr.Free(info);Ptr.Free(name);
+    return ok;
+}
+fn publish(file:File,next:string)->bool{
+    let id=host.new_room();
+    if(id==""){return false;}
+    let stage=gui.to_utf16(file.root+"\\"+filename(file)+"."+id+".tmp");
+    // GENERIC_WRITE | DELETE, no sharing, CREATE_NEW, OPEN_REPARSE_POINT.
+    let h=Ptr.CallPtr(k("CreateFileW"),stage,1073807360,0,0,1,2097280,0);
+    Ptr.Free(stage);
+    if(Ptr.CallI32(k("GetFileType"),h)!=1){return false;}
+    let stat=Ptr.Alloc(56);
+    let body=Ptr.ToCstr(next);
+    let ok=Ptr.CallI32(k("WriteFile"),h,body,next.Len(),stat,0)!=0 && Ptr.LoadI32(stat)==next.Len() &&
+        Ptr.CallI32(k("FlushFileBuffers"),h)!=0 && Ptr.CallI32(k("GetFileInformationByHandle"),h,stat)!=0 &&
+        Ptr.LoadI32(Ptr.Add(stat,40))==1 && matches(file) && rename(h,file.root+"\\"+filename(file),file.exists);
+    if(!ok){
+        Ptr.StoreI32(stat,1);
+        Ptr.CallI32(k("SetFileInformationByHandle"),h,4,stat,1);
+    }
+    Ptr.CallI32(k("CloseHandle"),h);
+    Ptr.Free(body);Ptr.Free(stat);
+    return ok;
+}
+fn same_folder(h:ptr,path:string)->bool{
+    let buffer=Ptr.Alloc(8192);
+    let size=Ptr.CallI32(k("GetFinalPathNameByHandleW"),h,buffer,4096,0);
+    let same=size>0 && size<4096 && gui.from_utf16(buffer).ToLower()=="\\\\?\\"+path.ToLower();
+    Ptr.Free(buffer);
+    return same;
+}
+pub fn save(root:string,prior:File,values:List<int64>)->bool{
+    let path=project_path(root);
+    if(!prior.valid || prior.root!=path || !host.safe(path)){return false;}
+    let next=encode_for(prior,values);
+    if(next==""){return false;}
+    let gate=host.lock(path+"\\"+filename(prior));
+    if(Ptr.IsNull(gate)){return false;}
+    var ok=false;
+    // Pin the real project directory without FILE_SHARE_DELETE.
+    let folder=gui.to_utf16(path);
+    let h=Ptr.CallPtr(k("CreateFileW"),folder,128,3,0,3,35651584,0);
+    Ptr.Free(folder);
+    if(Ptr.CallI32(k("GetFileType"),h)==1){
+        if(same_folder(h,path) && matches(prior) && publish(prior,next)){
+            let saved=load_for(path,prior.keyboard,prior.flat);
+            if(saved.valid && saved.exists && saved.revision==Crypto.Sha256(next)){
+                prior.values=saved.values;prior.revision=saved.revision;prior.exists=true;ok=true;
+            }
+        }
+        Ptr.CallI32(k("CloseHandle"),h);
+    }
+    host.release(gate);
+    return ok;
+}

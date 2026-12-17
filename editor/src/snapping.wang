@@ -1,0 +1,166 @@
+// Session state only. All drag inputs are relative to the mouse-down snapshot.
+import "source.wang" as src;
+@version("1")
+
+pub class Settings {
+    enabled:bool; ctrl:bool;
+    move:float64; rotate:float64; scale:float64;
+}
+pub fn defaults()->Settings{
+    return new Settings{enabled:false,ctrl:false,move:1.0,rotate:15.0,scale:0.1};
+}
+fn move_step(step:float64)->bool{
+    return step==0.0625 || step==0.125 || step==0.25 || step==0.5 || step==1.0 ||
+        step==2.0 || step==4.0 || step==8.0 || step==16.0;
+}
+fn nearest(value:float64,step:float64)->float64{
+    // Decimal increments and radians can put an exact half-step a few ULPs
+    // below the tie (e.g. 0.15 / 0.1). Resolve ties away from zero.
+    let units=Math.Abs(value)/step;
+    let count=Math.Round(units+units*0.000000000000001);
+    if(count==0.0){return 0.0;}
+    if(value<0.0){return -count*step;}
+    return count*step;
+}
+pub fn move(p:Settings,origin:float64,delta:float64)->float64{
+    if(delta==0.0){return origin;}
+    if(p.enabled==p.ctrl || !move_step(p.move)){return origin+delta;}
+    if(p.enabled){return nearest(origin+delta,p.move);}
+    return origin+nearest(delta,p.move);
+}
+pub fn rotation(p:Settings,delta:float64)->float64{
+    let d=p.rotate;
+    if(!p.ctrl || !(d==1.0 || d==5.0 || d==15.0 || d==30.0 || d==45.0 || d==90.0)){return delta;}
+    return nearest(delta,d*3.141592653589793/180.0);
+}
+pub fn multiplier(p:Settings,delta:float64)->float64{
+    let s=p.scale;
+    if(!p.ctrl || !(s==0.01 || s==0.05 || s==0.1 || s==0.25 || s==0.5 || s==1.0)){return 1.0+delta;}
+    return Math.Max(s,1.0+nearest(delta,s));
+}
+
+// Reuse the original separators, spacing and untouched numeric spellings.
+// batch_values takes the three components without the outer brackets.
+fn join_vector(raw:string,words:List<string>,next:List<string>)->string{
+    var result="";
+    var pos:int32=1;
+    var k:int32=0;
+    while(k<3){
+        let word=words.Get(k);
+        let gap=raw.Substr(pos,raw.Len()-pos).IndexOf(word) as int32;
+        if(gap<0){return "";}
+        result+=raw.Substr(pos,gap)+next.Get(k);
+        pos+=gap+word.Len();
+        k+=1;
+    }
+    return result+raw.Substr(pos,raw.Len()-1-pos);
+}
+fn aligned(raw:string,step:float64,axis:int64)->string{
+    let words=src.parts(raw);
+    if(words.Len()!=3){return "";}
+    let targets:List<string> = List.New();
+    var k:int32=0;
+    while(k<3){
+        let word=words.Get(k);
+        if(!src.decimal(word)){return "";}
+        var next=word;
+        if(axis==0 || axis==(k as int64)+1){
+            let old=ParseF64(word);
+            let target=nearest(old,step);
+            if(target!=old){
+                if(Math.Abs(target)>10000.0){return "";}
+                let whole=target as int64;
+                if((whole as float64)==target){next=ToString(whole);}
+                else{next=ToString(target);}
+            }
+        }
+        targets.Push(next);
+        k+=1;
+    }
+    return join_vector(raw,words,targets);
+}
+
+fn aligned_child(raw:string,w:src.World,p:src.World,step:float64,axis:int64)->string{
+    let target=aligned(src.world_value(w,"position"),step,axis);
+    if(target==""){return "";}
+    let value=src.local_value(p,"position","["+target+"]");
+    if(value==""){return "";}
+    let before=src.parts(raw);
+    let after=src.parts(value);
+    // World X or Z may change both local axes. Keep the original words of
+    // unaffected components, including residuals from sin/cos and rounding
+    // the inverse pose at 14 decimal places with a parent scale up to 10000.
+    var k:int32=0;
+    while(k<3){
+        var scale=p.sx;
+        if(k==1){scale=p.sy;}
+        if(Math.Abs(ParseF64(after.Get(k))-ParseF64(before.Get(k)))*scale<=0.0000000001){
+            after.Set(k,before.Get(k));
+        }
+        k+=1;
+    }
+    return join_vector(raw,before,after);
+}
+
+fn push_tree(text:string,selected:Map<string,int32>,count:int32,step:float64,axis:int64)->string{
+    if(!src.scene_ok(text)){return "";}
+    let rows=src.rows(text);
+    let poses=src.worlds(rows);
+    let seen:Map<string,int32> = Map.New();
+    let ids:List<string> = List.New();
+    let values:List<string> = List.New();
+    var matches:int32=0;
+    var ancestor:int64=-1;
+    var i:int32=0;
+    while(i<poses.Len()){
+        let w=poses.Get(i);
+        // Once selected, its contiguous descendants inherit its movement.
+        // They count for stale-ID detection, but must not move a second time.
+        if(w.depth<=ancestor){ancestor=-1;}
+        if(selected.Has(w.id)){
+            matches+=1;
+            if(ancestor<0){
+                let raw=src.raw(rows.Get(i),"position");
+                var value="";
+                if(w.parent==""){value=aligned(raw,step,axis);}
+                else{value=aligned_child(raw,w,poses.Get(seen.Get(w.parent)),step,axis);}
+                if(value==""){return "";}
+                ids.Push(w.id);values.Push(value);
+                ancestor=w.depth;
+            }
+        }
+        seen.Set(w.id,i);
+        i+=1;
+    }
+    if(matches!=count){return "";}
+    return src.batch_values(text,ids,"position",values);
+}
+pub fn push(text:string,ids:List<string>,step:float64,axis:int64)->string{
+    if(!move_step(step) || axis<0 || axis>3 || ids.Len()<1 || ids.Len()>4096 || text.Len()>65536){return "";}
+    let values:List<string> = List.New();
+    let order:Map<string,int32> = Map.New();
+    var i:int32=0;
+    while(i<ids.Len()){
+        let id=ids.Get(i);
+        if(!src.node_id(id) || order.Has(id)){return "";}
+        order.Set(id,i);
+        values.Push("");
+        i+=1;
+    }
+    if(text.Contains("\"parent\"")){return push_tree(text,order,ids.Len(),step,axis);}
+    let rows=src.rows(text);
+    i=0;
+    while(i<rows.Len()){
+        let row=rows.Get(i);
+        let id=src.raw(row,"id");
+        if(order.Has(id)){
+            let value=aligned(src.raw(row,"position"),step,axis);
+            if(value==""){return "";}
+            values.Set(order.Get(id),value);
+        }
+        i+=1;
+    }
+    // Reject missing IDs, invalid input, invalid targets and output overflow
+    // even when every found position happens to be on the grid already.
+    return src.batch_values(text,ids,"position",values);
+}

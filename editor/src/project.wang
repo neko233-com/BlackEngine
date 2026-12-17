@@ -1,0 +1,226 @@
+import "source.wang" as src;
+import "models.wang" as models;
+import "host.wang" as oswin;
+import "identity.wang" as identity;
+@version("1")
+
+pub fn error(message:string,code:int64){
+    Io.Println("\{\"error\":"+src.quote(message)+"\}");
+    oswin.exit(code);
+}
+pub fn read(path:string)->string{
+    let result=Sys.FsReadText(path);
+    if(!Json.AsBool(Json.Get(result,"ok"))){return "";}
+    return Json.AsString(Json.Get(result,"value"));
+}
+pub class Document {
+    geometry:models.Library;
+    root:string; path:string; text:string; revision:string;
+    history:List<string>; index:int32; conflict:bool;
+}
+pub fn doc(root:string,path:string)->Document{
+    let s=read(path);
+    let history:List<string> = List.New();
+    history.Push(s);
+    return new Document{geometry:models.empty(),root:root,path:path,text:s,revision:Crypto.Sha256(s),history:history,index:0,conflict:false};
+}
+pub fn dirty(d:Document)->bool{return Crypto.Sha256(d.text)!=d.revision;}
+fn prepare(d:Document,value:string,refresh:bool)->bool{
+    if(d.path=="game.settings.json"){return value.Len()<=4096 && src.game_ok(value);}
+    return models.prepare(d.geometry,d.root,value,refresh);
+}
+pub fn checked(d:Document,value:string)->bool{
+    return prepare(d,value,true);
+}
+pub fn change(d:Document,value:string)->bool{
+    if(value=="" || !prepare(d,value,false)){return false;}
+    if(value==d.text){return true;}
+    let list:List<string> = List.New();
+    var i:int32=0;
+    if(d.index>=48){i=d.index-47;}
+    while(i<=d.index){list.Push(d.history.Get(i));i+=1;}
+    list.Push(value);
+    d.history=list;
+    d.index=list.Len()-1;
+    d.text=value;
+    return true;
+}
+pub fn undo(d:Document,offset:int32){
+    let pos=d.index+offset;
+    if(pos>=0 && pos<d.history.Len()){
+        // Same-size edits can activate a whole branch or exchange meshes.
+        if(!prepare(d,d.history.Get(pos),false)){return;}
+        d.index=pos;
+        d.text=d.history.Get(pos);
+    }
+}
+fn bound(d:Document)->bool{
+    return d.path=="game.settings.json" || (d.path!="" && oswin.current_scene(d.root)==d.path);
+}
+pub fn reload(d:Document)->bool{
+    if(!bound(d)){return false;}
+    let s=read(d.path);
+    if(!checked(d,s)){return false;}
+    d.history.Clear();d.history.Push(s);d.index=0;
+    d.revision=Crypto.Sha256(s);d.text=s;d.conflict=false;
+    return true;
+}
+pub fn stale(d:Document)->bool{
+    return !bound(d) || d.revision!=Crypto.Sha256(read(d.path));
+}
+pub fn save(d:Document)->bool{
+    if(!checked(d,d.text) || !oswin.safe(d.root+"/"+d.path)){return false;}
+    let gate=oswin.lock(d.root+"/"+d.path);
+    if(Ptr.IsNull(gate)){return false;}
+    d.conflict=stale(d);
+    if(d.conflict){oswin.release(gate);return false;}
+    let result=Sys.FsWriteTextAtomic(d.path,d.text);
+    let done=Json.AsBool(Json.Get(result,"ok")) && read(d.path)==d.text;
+    oswin.release(gate);
+    if(done){d.revision=Crypto.Sha256(d.text);}
+    return done;
+}
+// Do not turn this file into a Document: no undo, patch or save path.
+pub fn player_text(root:string)->string{
+    let b=oswin.snapshot(root+"/player.settings.json",4096,true);
+    if(Ptr.IsNull(b.data)){return "";}
+    let text=oswin.ascii(b.data,b.size);
+    Ptr.Free(b.data);
+    return text;
+}
+pub class Project {
+    player:identity.Player;
+    gameplay:bool;
+    root:string; name:string; demo:string; engine:string;
+    scene:Document; game:Document;
+}
+pub fn open(root:string,engine:string)->Project{
+    if(!oswin.safe(root) || !oswin.safe(root+"/blackengine.project.json") || !oswin.safe(root+"/game.settings.json") || !oswin.safe(root+"/assets/game.graph.json") || !oswin.safe(root+"/src/main.wang")){error("工程不存在、路径不安全或缺少源码",2);}
+    let result=Sys.FsSetRoot(root);
+    if(!Json.AsBool(Json.Get(result,"ok"))){error("无法读取工程目录",2);}
+    let meta=read("blackengine.project.json");
+    let demo=src.str(meta,"template");
+    if(!src.valid(meta) || src.str(meta,"format")!="blackengine.project/1" || (demo!="demo2d" && demo!="demo3d") || src.str(meta,"entry")!="src/main.wang" || src.str(meta,"graph")!="assets/game.graph.json"){error("不支持的工程格式",2);}
+    let path=oswin.scene_path(root,meta);
+    if(path==""){error("场景入口无效、缺失或不安全",2);}
+    let scene=doc(root,path);
+    let game=doc(root,"game.settings.json");
+    if(!checked(scene,scene.text)){error("场景或 GLB 数据无效、路径不安全或超出编辑器限制",2);}
+    if(!checked(game,game.text)){error("游戏设置无效",2);}
+    let gameplay=oswin.safe(root+"/src/gameplay.wang");
+    if(src.raw(meta,"gameplay")!="" && (!gameplay || src.str(meta,"gameplay")!="src/gameplay.wang")){
+        error("游戏工程入口缺失或不安全",2);
+    }
+    return new Project{player:identity.parse(player_text(root)),gameplay:gameplay,root:root,name:src.str(meta,"name"),demo:demo,engine:engine,scene:scene,game:game};
+}
+pub fn sync_player(p:Project)->bool{
+    let current=player_text(p.root);
+    if(current==p.player.text){return false;}
+    p.player=identity.parse(current);
+    return true;
+}
+pub fn option(args:List<string>,name:string)->string{
+    var i:int32=0;
+    while(i+1<args.Len()){if(args.Get(i)==name){return args.Get(i+1);}i+=2;}
+    return "";
+}
+pub fn command(p:Project,args:List<string>)->bool{
+    let patch=option(args,"--patch");
+    let inspect=option(args,"--inspect");
+    var mode=patch;
+    if(mode==""){mode=inspect;}
+    var pos:int32=0;
+    while(pos<args.Len()){
+        let key=args.Get(pos);
+        var prev:int32=0;
+        while(prev<pos){
+            if(args.Get(prev)==key){error("Duplicate argument "+key,2);}
+            prev+=2;
+        }
+        if(mode=="" && key!="--project" && key!="--engine" && key!="--smoke"){error("Unknown argument "+key,2);}
+        pos+=2;
+    }
+    if(mode==""){return false;}
+    if(mode=="player"){
+        if(patch!=""){error("player.settings.json is read-only",2);}
+        var j:int32=0;
+        while(j<args.Len()){
+            let key=args.Get(j);
+            if(key!="--project" && key!="--engine" && key!="--inspect"){error("Unknown player option",2);}
+            j+=2;
+        }
+        if(!p.player.valid){error("Invalid player.settings.json; repair it or, if absent, run tools/player-identity.ps1 -Project <path> -Initialize",2);}
+        Io.Println("\{\"file\":\"player.settings.json\",\"readOnly\":true,\"revision\":\""+Crypto.Sha256(p.player.text)+"\",\"value\":"+p.player.text.Trim()+"\}");
+        return true;
+    }
+    if(mode!="game" && mode!="scene"){error("target: game | scene",2);}
+    if(inspect!="" && patch!=""){error("ambiguous command",2);}
+    var d=p.scene;
+    if(mode=="game"){d=p.game;}
+    let id=option(args,"--node");
+    if((mode=="game" && id!="") || (mode=="scene" && id!="" && src.row(d.text,id)=="")){error("Unknown node id",2);}
+    var s=d.text;
+    var count=0;
+    var i:int32=0;
+    while(i<args.Len()){
+        let key=args.Get(i);
+        let value=args.Get(i+1);
+        if(key!="--project" && key!="--engine" && key!="--node" && key!="--inspect" && key!="--patch" && key!="--expect"){
+            if(patch=="" || key.Len()<3 || key.Substr(0,2)!="--"){error("Unknown option "+key,2);}
+            let field=key.Substr(2,key.Len()-2);
+            if(mode=="game"){
+                if(field!="device" && field!="orientation"){s=src.game_edit(s,field,value);}
+                else if(value==""){error("Missing device or orientation",2);}
+            }else{s=src.scene_edit(s,id,field,value);}
+            if(s==""){error("Invalid field or value: "+field,2);}
+            count+=1;
+        }
+        i+=2;
+    }
+    if(patch!=""){
+        let device=option(args,"--device");
+        let orient=option(args,"--orientation");
+        if(mode=="game" && (device!="" || orient!="")){
+            s=display(s,device,orient);
+        }
+        if(count==0 || !change(d,s)){error("Invalid edit",2);}
+        if(option(args,"--expect")!=d.revision){error("Revision conflict",3);}
+        if(!save(d)){error("Save conflict or write failure",3);}
+    }
+    if(id!=""){s=src.row(s,id);}
+    Io.Println("\{\"file\":"+src.quote(d.path)+",\"revision\":\""+d.revision+"\",\"value\":"+s.Trim()+"\}");
+    return true;
+}
+fn display(text:string,device:string,orientation:string)->string{
+    var w=src.raw(text,"width");
+    var h=src.raw(text,"height");
+    var landscape=ParseI64(w)>=ParseI64(h);
+    if(orientation!=""){
+        if(orientation!="portrait" && orientation!="landscape"){error("Expected landscape or portrait",2);}
+        landscape=orientation=="landscape";
+    }
+    if(device!=""){
+        let devices=Json.Get(Json.Parse(read("assets/devices.json")),"devices");
+        var i:int64=0;
+        var matched=false;
+        while(i<Json.Len(devices) && i<4096){
+            let item=Json.Get(devices,"["+ToString(i)+"]");
+            if(Json.AsString(Json.Get(item,"id"))==device){
+                if(matched){error("Ambiguous device ID",2);}
+                w=ToString(Json.AsI64(Json.Get(item,"width")));
+                h=ToString(Json.AsI64(Json.Get(item,"height")));
+                matched=true;
+            }
+            i+=1;
+        }
+        if(!matched){error("Unknown device ID",2);}
+    }
+    if((ParseI64(w)>ParseI64(h))!=landscape){
+        let tmp=w;
+        w=h;
+        h=tmp;
+    }
+    let result=src.game_edit(text,"width",w);
+    if(result==""){error("Invalid display width",2);}
+    return src.game_edit(result,"height",h);
+}

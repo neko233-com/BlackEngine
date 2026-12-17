@@ -1,0 +1,294 @@
+// Run only through tools/verify-ui-headless.ps1 with the recording host.
+import gui;
+import "scene.wang" as scene;
+import "inspector_rules.wang" as rules;
+import "host.wang" as host;
+import "project.wang" as project;
+import "workspace.wang" as editor;
+import "pointer.wang" as mouse;
+import "layouts.wang" as sizes;
+
+fn find(v:gui.Ui,id:string)->gui.Hit{
+    var i=v.hits.Len()-1;
+    while(i>=0){
+        let r=v.hits.Get(i);
+        if(r.id==id){
+            if(r.x<0 || r.y<0 || r.w<1 || r.h<1 || r.x+r.w>v.width || r.y+r.h>v.height){Panic("Outside client: "+id);}
+            return r;
+        }
+        i-=1;
+    }
+    Panic("Missing hit: "+id);
+    return v.hits.Get(0);
+}
+fn frame(s:editor.State,v:gui.Ui,label:string){
+    Io.Println("@frame "+label);
+    v.host.trace=true;editor.draw(s,v);v.host.trace=false;
+    Io.Println("@hits");
+    var i:int32=0;
+    while(i<v.hits.Len()){
+        let r=v.hits.Get(i);
+        Io.Println(r.id+"\t"+ToString(r.x)+"\t"+ToString(r.y)+"\t"+ToString(r.w)+"\t"+ToString(r.h));
+        i+=1;
+    }
+    Io.Println("@end");
+}
+// Do not set v.target. gui.poll must resolve the visual stack by position.
+fn send(s:editor.State,v:gui.Ui,code:int64,x:int64,y:int64,wheel:int64,button:int64,ctrl:bool,shift:bool,expected:string){
+    let h=v.host;
+    h.code=code;h.x=x;h.y=y;h.ctrl=ctrl;h.wheel=wheel;
+    if(code!=258){h.input="";}
+    mouse.sample(button,ctrl,shift,false);
+    editor.poll(v);
+    if(expected!="" && v.target!=expected){Panic("Occluded "+expected+" by "+v.target);}
+    Io.Println("@event "+ToString(code)+" "+v.target+" "+ToString(x)+" "+ToString(y));
+    editor.event(s,v);
+    Assert(!s.duo_request && !s.duo_running && !host.running(s.task));
+    editor.draw(s,v);
+}
+fn down(s:editor.State,v:gui.Ui,id:string){
+    let r=find(v,id);
+    send(s,v,513,r.x+r.w/2,r.y+r.h/2,0,1,false,false,id);
+}
+fn click(s:editor.State,v:gui.Ui,id:string){
+    down(s,v,id);
+    if(mouse.owns(v)){send(s,v,514,v.host.x,v.host.y,0,0,false,false,"");}
+    Assert(!mouse.owns(v));
+}
+fn scroll(s:editor.State,v:gui.Ui,id:string,steps:int64){
+    let r=find(v,id);
+    send(s,v,522,r.x+r.w/2,r.y+r.h/2,steps,0,false,false,id);
+}
+fn key(s:editor.State,v:gui.Ui,code:int64,ctrl:bool,shift:bool){
+    send(s,v,code,v.host.x,v.host.y,0,0,ctrl,shift,"");
+}
+fn pane(s:editor.State,v:gui.Ui,code:int64,name:string){
+    key(s,v,code,true,code==67);
+    if(s.pane!=name || s.edit!=""){Panic("Expected pane "+name+" got "+s.pane+" edit="+s.edit);}
+}
+fn scrub(s:editor.State,v:gui.Ui){
+    let doc=s.p.scene;let before=doc.text;
+    down(s,v,"axis:positionX");Assert(mouse.owns(v));
+    send(s,v,512,v.host.x+22,v.host.y,0,1,false,true,"");
+    Assert(s.scrub.moved && doc.text==before);
+    key(s,v,27,false,false);Assert(!mouse.owns(v) && s.edit=="" && doc.index==0);
+    down(s,v,"axis:positionX");
+    let x=v.host.x;let y=v.host.y;
+    send(s,v,512,x+15,y,0,1,false,false,"");
+    send(s,v,514,x+30,y,0,0,false,false,"");
+    let after=doc.text;
+    Assert(!mouse.owns(v) && after!=before && doc.index==1 && doc.history.Len()==2);
+    key(s,v,90,true,false);Assert(doc.text==before && doc.index==0);
+    key(s,v,89,true,false);Assert(doc.text==after && doc.index==1);
+    key(s,v,90,true,false);Assert(doc.text==before && doc.index==0);
+    click(s,v,"comp:transform");AssertEq(s.kind,"Component");
+    key(s,v,27,false,false);AssertEq(s.kind,"");
+    click(s,v,"FoldTransform");Assert(s.foldTransform);
+    click(s,v,"FoldTransform");Assert(!s.foldTransform);
+    click(s,v,"ColorPicker");AssertEq(s.kind,"ColorPicker");
+    key(s,v,27,false,false);Assert(!project.dirty(doc));
+}
+fn movement(s:editor.State,v:gui.Ui,letter:int64){
+    let nav=s.view;
+    let x=nav.fly_x;let y=nav.fly_y;let z=nav.fly_z;
+    // Ensure a full integration step without any real-time sleep.
+    mouse.hold(letter);
+    nav.sample_ms=Time.NowMs()-60;
+    send(s,v,512,v.host.x,v.host.y,0,2,false,false,"");
+    mouse.hold(0);
+    Assert(nav.drag && nav.mode=="Fly" && nav.tool=="Move");
+    if(letter==87){Assert(nav.fly_z<z);}
+    if(letter==83){Assert(nav.fly_z>z);}
+    if(letter==65){Assert(nav.fly_x<x);}
+    if(letter==68){Assert(nav.fly_x>x);}
+    if(letter==69){Assert(nav.fly_y>y);}
+    if(letter==81){Assert(nav.fly_y<y);}
+}
+fn fly(s:editor.State,v:gui.Ui){
+    let r=find(v,"viewport");let x=r.x+r.w/2;let y=r.y+r.h/2;
+    let before=s.angle;
+    send(s,v,516,x,y,0,2,false,false,"viewport");
+    Assert(s.view.drag && mouse.owns(v));
+    let origin=s.view.fly_z;let speed=s.view.speed;let zoom=s.zoom;
+    send(s,v,522,x,y,1,2,false,false,"viewport");
+    Assert(s.view.speed>speed && s.zoom==zoom);
+    movement(s,v,87);movement(s,v,83);movement(s,v,65);
+    movement(s,v,68);movement(s,v,69);movement(s,v,81);
+    send(s,v,512,x+54,y+21,0,2,false,false,"");
+    Assert(s.angle!=before);
+    mouse.release();
+    send(s,v,512,x+78,y+30,0,2,false,false,"");
+    Assert(!s.view.drag && s.angle==before);
+    Assert(s.view.fly_z==origin && s.view.speed==speed);
+    send(s,v,516,x,y,0,2,false,false,"viewport");
+    send(s,v,517,x-48,y,0,0,false,false,"");
+    Assert(!s.view.drag && !mouse.owns(v) && s.angle!=before);
+}
+fn game(s:editor.State,v:gui.Ui){
+    scroll(s,v,"GameSurface",2);AssertEq(s.screens.first.scale,150);
+    let x=v.host.x;let y=v.host.y;
+    send(s,v,519,x,y,0,4,false,false,"GameSurface");
+    Assert(s.screens.panning && mouse.owns(v));
+    send(s,v,512,x+20,y+10,0,4,false,false,"");
+    Assert(s.screens.first.panX>0);
+    key(s,v,27,false,false);Assert(!mouse.owns(v) && !s.screens.panning);
+    scroll(s,v,"GameSurface",-2);AssertEq(s.screens.first.scale,100);
+    click(s,v,"GameView");AssertEq(s.kind,"GameOptions");
+    click(s,v,"pick1");Assert(s.slotsMode);
+    click(s,v,"GameOptions");click(s,v,"pick0");Assert(!s.slotsMode);
+    click(s,v,"PlayFocus");AssertEq(s.kind,"PlayFocus");
+    click(s,v,"pick1");AssertEq(s.playFocus,1);
+    click(s,v,"PlayFocus");click(s,v,"pick0");AssertEq(s.playFocus,0);
+}
+fn material(s:editor.State,v:gui.Ui){
+    let d=s.p.scene;let before=d.text;
+    let book=s.inspectorRules;
+    s.inspectorRules=rules.parse("BEINSPECTOR1\nrgb|mesh|read|Dye|染色|-|-");
+    AssertEq(s.inspectorRules.error,0);
+    editor.draw(s,v);
+    var h:int32=0;
+    while(h<v.hits.Len()){Assert(v.hits.Get(h).id!="mat:remove");h+=1;}
+    click(s,v,"comp:rgb");AssertEq(s.componentMenu.targets.Len(),3);
+    key(s,v,27,false,false);
+    s.inspectorRules=book;editor.draw(s,v);
+    click(s,v,"FoldMaterial");Assert(s.foldMaterial);
+    click(s,v,"mat:remove");
+    let removed=d.text;
+    Assert(d.index==1 && removed!=before && s.id=="2");
+    Assert(s.shapes.Get(1).detached && s.shapes.Get(1).rgb=="FFFFFF");
+    AssertEq(s.shapes.Get(1).kind,"pyramid");
+    find(v,"mat:add");find(v,"FoldTransform");
+    var i:int32=0;
+    while(i<v.hits.Len()){
+        let id=v.hits.Get(i).id;
+        Assert(id!="FoldMaterial" && id!="ColorPicker" && id!="mat:remove" && id!="comp:rgb");
+        i+=1;
+    }
+    frame(s,v,"removed");
+    key(s,v,90,true,false);AssertEq(d.text,before);
+    key(s,v,89,true,false);AssertEq(d.text,removed);
+    // The only writable root is the per-run disposable fixture.
+    Assert(project.save(d));
+    let fresh=project.open(s.p.root,"");
+    AssertEq(fresh.scene.text,removed);
+    let snapshot=Sys.FsWriteTextAtomic("assets/removed.scene",fresh.scene.text);
+    Assert(Json.AsBool(Json.Get(snapshot,"ok")));
+    let reopened=editor.model(fresh);
+    Assert(reopened.shapes.Get(1).detached);
+    click(s,v,"mat:add");Assert(!s.foldMaterial && !s.shapes.Get(1).detached);
+    AssertEq(s.shapes.Get(1).rgb,"FFFFFF");
+    find(v,"ColorPicker");
+    key(s,v,90,true,false);AssertEq(d.text,removed);
+    key(s,v,90,true,false);AssertEq(d.text,before);
+    Assert(project.save(d));
+    click(s,v,"comp:rgb");AssertEq(s.kind,"Component");
+    click(s,v,"pick3");AssertEq(d.text,removed);
+    key(s,v,90,true,false);AssertEq(d.text,before);
+    Assert(!project.dirty(d) && s.id=="2");
+}
+fn exercise(s:editor.State,v:gui.Ui){
+    Assert(sizes.split(s.layout.book) && s.view.perspective);
+    frame(s,v,"split");
+    find(v,"HierarchyTab");find(v,"InspectorTab");find(v,"Project");find(v,"Game");find(v,"Scene");
+    // Start from a projected world position, not a label or a preselected ID.
+    let n=s.shapes.Get(1);
+    let pt=scene.project(s.view.camera,n.px,n.py,n.pz);
+    send(s,v,513,pt.x,pt.y,0,1,false,false,"viewport");
+    if(mouse.owns(v)){send(s,v,514,pt.x,pt.y,0,0,false,false,"");}
+    AssertEq(s.id,"2");AssertEq(s.choice.active,"2");
+    find(v,"axis:positionX");
+    click(s,v,"node7");AssertEq(s.id,"7");
+    click(s,v,"node2");AssertEq(s.id,"2");
+    pane(s,v,51,"Inspector");AssertEq(s.id,"2");
+    scrub(s,v);
+    material(s,v);
+    pane(s,v,52,"Hierarchy");Assert(s.treeFocus && !s.typing);
+    key(s,v,70,true,false);Assert(s.typing);
+    v.host.input="地";
+    key(s,v,258,false,false);AssertEq(s.tree.query,"地");
+    AssertEq(s.tree.index.Len(),1);find(v,"node7");
+    key(s,v,27,false,false);
+    Assert(!s.typing && s.tree.query=="" && s.tree.index.Len()==3 && s.id=="2");
+    pane(s,v,67,"Console");Assert(s.history.focused);
+    pane(s,v,53,"Project");Assert(s.browser_view.focused);
+    click(s,v,"menu:Dock");AssertEq(s.kind,"Commands");
+    click(s,v,"pick2");AssertEq(s.current,"@performance");
+    click(s,v,"menu:Dock");click(s,v,"pick3");Assert(s.agent);
+    click(s,v,"Project");Assert(s.browsing);
+    click(s,v,"menu:Dock");click(s,v,"pick6");AssertEq(s.panelMax,"Dock");
+    key(s,v,27,false,false);AssertEq(s.panelMax,"");
+    click(s,v,"br:row:2");
+    let b=s.browser_view;
+    Assert(b.picked && b.preview=="" && b.selected=="" && b.lines.Len()==0);
+    AssertEq(b.entries.Get(b.search.active as int32).path,"assets/main.scene");
+    click(s,v,"br:row:0");Assert(s.browser_view.picked && s.browser_view.preview=="");
+    pane(s,v,49,"Scene");
+    click(s,v,"Move");AssertEq(s.view.tool,"Move");
+    click(s,v,"Rotate");AssertEq(s.view.tool,"Rotate");
+    click(s,v,"Scale");AssertEq(s.view.tool,"Scale");
+    key(s,v,87,false,false);AssertEq(s.view.tool,"Move");
+    fly(s,v);let zoom=s.zoom;
+    scroll(s,v,"SnapMove",-2);AssertEq(s.view.snap.move,0.25);
+    scroll(s,v,"SnapRotate",1);AssertEq(s.view.snap.rotate,30.0);
+    scroll(s,v,"SnapScale",-1);AssertEq(s.view.snap.scale,0.05);
+    AssertEq(s.zoom,zoom);
+    click(s,v,"Projection");Assert(!s.view.perspective);
+    click(s,v,"Projection");Assert(s.view.perspective);
+    pane(s,v,50,"Game");game(s,v);
+    let previewWidth=s.shotWidth;let previewHeight=s.shotHeight;
+    click(s,v,"Stats1");Assert(s.screens.first.stats);
+    AssertEq(s.shotWidth,previewWidth);AssertEq(s.shotHeight,previewHeight);
+    frame(s,v,"stats");
+    click(s,v,"StatsScene");Assert(s.screens.foldScene);
+    click(s,v,"StatsPreview");Assert(s.screens.foldPreview);
+    click(s,v,"StatsScene");click(s,v,"StatsPreview");
+    Assert(!s.screens.foldPreview && !s.screens.foldScene);
+    click(s,v,"Stats1");Assert(!s.screens.first.stats);
+    click(s,v,"GameOptions");AssertEq(s.kind,"GameOptions");
+    key(s,v,27,false,false);AssertEq(s.kind,"");
+    let w=editor.scene_width(s,v);
+    down(s,v,"ResizeLeft");Assert(s.resizing && mouse.owns(v));
+    send(s,v,512,v.host.x+50,v.host.y,0,1,false,false,"");
+    Assert(editor.scene_width(s,v)!=w);
+    key(s,v,27,false,false);Assert(!s.resizing && !mouse.owns(v));
+    AssertEq(editor.scene_width(s,v),w);
+    click(s,v,"Layout");AssertEq(s.kind,"Layout");
+    frame(s,v,"layout");
+    click(s,v,"pick0");Assert(!sizes.split(s.layout.book));
+    pane(s,v,49,"Scene");frame(s,v,"default");
+    click(s,v,"Pan");AssertEq(s.view.tool,"Pan");
+    click(s,v,"Move");AssertEq(s.view.tool,"Move");
+    let grid=s.view.gridVisible;click(s,v,"SceneGrid");Assert(s.view.gridVisible!=grid);
+    click(s,v,"SceneGrid");Assert(s.view.gridVisible==grid);
+    let enabled=s.view.snap.enabled;click(s,v,"SnapToggle");Assert(s.view.snap.enabled!=enabled);
+    click(s,v,"SnapToggle");Assert(s.view.snap.enabled==enabled);
+    click(s,v,"SnapMenu");AssertEq(s.kind,"Snap");key(s,v,27,false,false);
+    click(s,v,"Lens");AssertEq(s.kind,"Lens");key(s,v,27,false,false);
+    click(s,v,"Game");Assert(s.game);click(s,v,"Scene");Assert(!s.game);
+    click(s,v,"Layout");click(s,v,"pick10");
+    Assert(sizes.split(s.layout.book));
+    Assert(!project.dirty(s.p.scene) && !project.dirty(s.p.game));
+    Assert(s.p.scene.index==0 && s.p.game.index==0);
+}
+fn main(){
+    let args=host.args();
+    AssertEq(args.Len(),4);
+    let p=project.open(args.Get(0),"");
+    AssertEq(project.read("replay-only.txt").Trim(),"temporary EditorReplay fixture");
+    var w:int64=1920;var h:int64=1080;
+    if(args.Get(1)=="2560"){w=2560;h=1440;}
+    if(args.Get(1)=="3840"){w=3840;h=2088;}
+    AssertEq(ToString(h),args.Get(2));
+    let v=gui.window("record only",w,h);
+    editor.poll(v);
+    let s=editor.model(p);
+    editor.project_view(s);
+    s.zh=false;
+    exercise(s,v);
+    if(args.Get(3)=="switch"){
+        click(s,v,"Language");Assert(s.zh);
+        find(v,"HierarchyTab");find(v,"InspectorTab");
+    }
+    Io.Println("@pass "+ToString(v.host.draws));
+    gui.shutdown(v);
+}

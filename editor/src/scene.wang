@@ -1,0 +1,1540 @@
+import "view_projection.wang" as pipeline;
+import "pointer.wang" as mouse;
+import gui;
+import "shot.wang" as shot;
+import "game_frames.wang" as frames;
+import "surface_preview.wang" as surface;
+import "material_values.wang" as mv;
+import "grid.wang" as grid;
+import "snapping.wang" as snap;
+import "perspective.wang" as lens;
+import "plane_handles.wang" as planes;
+import "source.wang" as src;
+import "models.wang" as models;
+@version("1")
+
+pub class Vertex {x:int64;y:int64;}
+pub class Camera{eye:lens.Lens;cx:int64;cy:int64;zoom:float64;s:float64;c:float64;rise:float64;up:float64;left:int64;top:int64;right:int64;bottom:int64;}
+// GL scissoring does not clip the event list.
+fn label_hit(v:gui.Ui,cam:Camera,id:string,x:int64,y:int64,w:int64,h:int64){
+    let a=Math.Imax(cam.left,x);let b=Math.Imax(cam.top,y);
+    let r=Math.Imin(cam.right,x+w);let d=Math.Imin(cam.bottom,y+h);
+    if(r>a && d>b){gui.hit(v,"node"+id,a,b,r-a,d-b);}
+}
+pub fn project(cam:Camera,x:float64,y:float64,z:float64)->Vertex{
+    let p=cam.eye;
+    if(p.f>0.0){
+        let d=lens.depth(p,x,y,z);
+        if(d<=p.near || d>=p.far){return new Vertex{x:-100000,y:-100000};}
+        let k=p.f/d;
+        let u=(cam.c*(x-p.x)-cam.s*(z-p.z))*k;
+        let v=(cam.rise*(cam.s*(x-p.x)+cam.c*(z-p.z))-cam.up*(y-p.y))*k;
+        return new Vertex{x:cam.cx+Math.Round(u) as int64,y:cam.cy+Math.Round(v) as int64};
+    }
+    return new Vertex{x:cam.cx+((cam.c*x-cam.s*z)*cam.zoom) as int64,y:cam.cy+((cam.rise*(cam.s*x+cam.c*z)-cam.up*y)*cam.zoom) as int64};
+}
+fn line(v:gui.Ui,a:Vertex,b:Vertex,color:int64){gui.line(v,a.x,a.y,b.x,b.y,color);}
+fn tri(v:gui.Ui,a:Vertex,b:Vertex,c:Vertex,color:int64){
+    gui.tri(v,a.x,a.y,b.x,b.y,c.x,c.y,color);
+}
+fn shade(c:int64,n:int64)->int64{return c/65536*n/100*65536+c/256%256*n/100*256+c%256*n/100;}
+fn num(a:List<string>,i:int32)->float64{return ParseF64(a.Get(i));}
+// Decode geometry once per source revision. No source scanner, JSON or
+// numeric string allocation on the hot orbit/selection path.
+pub class Item {
+    actor:int64; head:bool;
+    // The authored value and its inheritance are distinct from eye marks.
+    activeSelf:bool; activeInHierarchy:bool;
+    // Session-only masks and selection.
+    hidden:bool; unpickable:bool; chosen:bool; groupOutline:bool;
+    mesh_index:int64;
+    id:string; name:string; kind:string; detached:bool; rgb:string; color:int64; layer:int64; tint:bool;
+    position:string; scale:string; yaw:string;
+    // Unarranged handle origins. Inspector tokens above stay local.
+    worldPosition:string; worldScale:string; worldYaw:string;
+    px:float64; py:float64; pz:float64;
+    sx:float64; sy:float64; sz:float64;
+    s:float64; c:float64;
+}
+pub fn decode(node:string)->Item {
+    let fields=src.fields(node);
+    let position=src.field(fields,"position");
+    let scale=src.field(fields,"scale");
+    let p=src.parts(position);
+    let t=src.parts(scale);
+    let id=src.field(fields,"id");
+    let kind=src.string_value(src.field(fields,"mesh"));
+    let detached=src.field(fields,"material")=="false";
+    var rgb=src.string_value(src.field(fields,"rgb"));
+    if(detached){rgb="FFFFFF";}
+    let legacy=id=="1" && !detached;
+    var yaw=src.field(fields,"yaw");
+    if(yaw==""){yaw="0";}
+    var actor=src.field(fields,"actor");
+    if(actor==""){actor="0";}
+    let active=src.field(fields,"active")!="false";
+    return new Item{
+        activeSelf:active,activeInHierarchy:active,
+        actor:ParseI64(actor),head:false,hidden:false,unpickable:false,chosen:false,groupOutline:false,
+        mesh_index:src.index_value(src.field(fields,"meshIndex")),
+        id:id,name:src.string_value(src.field(fields,"name")),kind:kind,detached:detached,rgb:rgb,color:src.color(rgb),
+        layer:mv.detail(src.field(fields,"layer"),legacy),tint:mv.flag(src.field(fields,"tint"),legacy),
+        position:position,scale:scale,yaw:yaw,
+        worldPosition:position,worldScale:scale,worldYaw:yaw,
+        px:num(p,0),py:num(p,1),pz:num(p,2),
+        sx:num(t,0),sy:num(t,1),sz:num(t,2),
+        s:Math.Sin(ParseF64(yaw)),c:Math.Cos(ParseF64(yaw))
+    };
+}
+// Arrange *display copies* by slot without ever modifying the authored
+// position field. Spawn coordinates belong exclusively to project code.
+pub fn arrange(nodes:List<Item>)->int64{
+    let slots:List<int64> = List.New();
+    var i:int32=0;
+    while(i<17){slots.Push(0);i+=1;}
+    var count:int64=0;
+    i=0;
+    while(i<nodes.Len()){
+        let item=nodes.Get(i);
+        let slot=item.actor;
+        if(item.activeInHierarchy && item.kind!="empty" && slot>0 && slots.Get(slot as int32)==0){
+            slots.Set(slot as int32,1);
+            item.head=true;
+            if(slot>1){count+=1;}
+        }
+        i+=1;
+    }
+    var ordinal:int64=0;
+    i=2;
+    while(i<17){
+        if(slots.Get(i)>0){slots.Set(i,ordinal);ordinal+=1;}
+        else{slots.Set(i,-1);}
+        i+=1;
+    }
+    i=0;
+    while(i<nodes.Len()){
+        let item=nodes.Get(i);
+        // Transform-only rows share their rendered slot's display offset,
+        // but cannot allocate a new slot, label or divide by a zero count.
+        if(item.actor==1 && slots.Get(1)==0){i+=1;continue;}
+        if(item.actor>1 && slots.Get(item.actor as int32)<0){i+=1;continue;}
+        if(item.actor>0){item.py+=0.65;}
+        if(item.actor>1){
+            let k=slots.Get(item.actor as int32);
+            let a=6.283185307179586*(k as float64)/(count as float64);
+            item.px+=Math.Cos(a)*2.65;
+            item.pz+=Math.Sin(a)*2.65;
+        }
+        i+=1;
+    }
+    return count+slots.Get(1);
+}
+fn column(m:ptr,x:float64,y:float64,z:float64){
+    Ptr.StoreF64(m,x);
+    Ptr.StoreF64(Ptr.Add(m,8),y);
+    Ptr.StoreF64(Ptr.Add(m,16),z);
+}
+fn scene_matrix(cam:Camera,node:Item,m:ptr){
+    // Column-major local scale -> node yaw -> camera yaw/pitch -> screen.
+    let c=cam.c*node.c+cam.s*node.s;
+    let s=cam.s*node.c-cam.c*node.s;
+    let p=cam.eye;
+    var scale=cam.zoom;
+    if(p.f>0.0){scale=1.0;}
+    let x=scale*node.sx;
+    let y=scale*node.sy;
+    let z=scale*node.sz;
+    column(m,c*x,cam.rise*s*x,cam.up*s*x);
+    column(Ptr.Add(m,32),0.0,-cam.up*y,cam.rise*y);
+    column(Ptr.Add(m,64),-s*z,cam.rise*c*z,cam.up*c*z);
+    let depth=cam.s*(node.px-p.x)+cam.c*(node.pz-p.z);
+    var u=scale*(cam.c*(node.px-p.x)-cam.s*(node.pz-p.z));
+    var vpos=scale*(cam.rise*depth-cam.up*(node.py-p.y));
+    if(p.f==0.0){u+=cam.cx as float64;vpos+=cam.cy as float64;}
+    column(Ptr.Add(m,96),u,vpos,scale*(cam.up*depth+cam.rise*(node.py-p.y)));
+    Ptr.StoreF64(Ptr.Add(m,120),1.0);
+}
+fn model(v:gui.Ui,node:Item,mesh:models.Mesh,m:ptr,pass:int64,preview:surface.Preview){
+    var i:int32=0;
+    while(i<mesh.batches.Len()){
+        let b=mesh.batches.Get(i);
+        if(pass>0){
+            // The id pass shares the exact vertex/index data and modelview,
+            // with no normals (thus unlit) and a 1-based per-frame color.
+            gui.mesh(v,m,pass,b.pos.data,b.pos.stride,Ptr.Null(),0,b.indices.data,b.indices.code,b.count);
+        }else{
+            var color=node.color;
+            if(preview.drawing){
+                surface.bind(preview,node.layer,node.tint,color,node.sx,node.sy,node.sz,node.c,node.s,Ptr.IsNull(b.normal.data));
+            }else if(pass<0){color=shade(color,75)+0x14313f;}
+            gui.mesh(v,m,color,b.pos.data,b.pos.stride,b.normal.data,b.normal.stride,b.indices.data,b.indices.code,b.count);
+        }
+        i+=1;
+    }
+}
+pub class Primitives {preview:surface.Preview; cube:models.Mesh; plane:models.Mesh; pyramid:models.Mesh;}
+// IEEE-754 binary32 constants 0.5 and -0.5 stored in client arrays.
+fn half(direction:int64)->int64{
+    if(direction==0){return 0;}
+    if(direction<0){return -1090519040;}
+    return 0x3f000000;
+}
+fn primitive(kind:string,order:string)->models.Mesh{
+    let data=Ptr.Alloc(order.Len()*24);
+    var i:int32=0;
+    while(i<order.Len()){
+        let corner=ParseI64(order.Substr(i,1));
+        let p=Ptr.Add(data,i*24);
+        var x:int64=1;var y:int64=1;var z:int64=1;
+        if(corner%4==0 || corner%4==3){x=-1;}
+        if(corner%4<2){z=-1;}
+        if(corner<4){y=-1;}
+        if(kind=="plane"){y=0;}
+        if(kind=="pyramid" && corner==4){x=0;z=0;}
+        Ptr.StoreI32(p,half(x));
+        Ptr.StoreI32(Ptr.Add(p,4),half(y));
+        Ptr.StoreI32(Ptr.Add(p,8),half(z));
+        var face=i/6;
+        if(kind=="pyramid"){face=i/3;if(i<6){face=1;}}
+        var nx:int64=0;var ny:int64=1;var nz:int64=0;
+        if(face==1){ny=-1;}
+        if(face>=2){
+            if(kind=="cube"){ny=0;}
+            if(face==2){nz=-1;}
+            if(face==3){nx=1;}
+            if(face==4){nz=1;}
+            if(face==5){nx=-1;}
+        }
+        Ptr.StoreI32(Ptr.Add(p,12),half(nx));
+        // Pyramid side slope is 1:2 (height 1, base half-width 0.5).
+        if(kind=="pyramid" && face>=2){Ptr.StoreI32(Ptr.Add(p,16),0x3e800000);}
+        else{Ptr.StoreI32(Ptr.Add(p,16),half(ny));}
+        Ptr.StoreI32(Ptr.Add(p,20),half(nz));
+        i+=1;
+    }
+    let pos=new models.Stream{data:data,count:order.Len(),stride:24,code:5126};
+    let normal=new models.Stream{data:Ptr.Add(data,12),count:order.Len(),stride:24,code:5126};
+    let indices=new models.Stream{data:Ptr.Null(),count:0,stride:0,code:0};
+    let batches:List<models.Batch> = List.New();
+    batches.Push(new models.Batch{pos:pos,normal:normal,indices:indices,count:order.Len()});
+    return new models.Mesh{path:kind,index:0,batches:batches,triangles:order.Len()/3};
+}
+pub fn primitives()->Primitives{
+    return new Primitives{preview:surface.empty(),cube:primitive("cube","456674012230015540126651237762304473"),plane:primitive("plane","012230"),pyramid:primitive("pyramid","012230014124234304")};
+}
+pub fn dispose(p:Primitives){
+    surface.dispose(p.preview);
+    Ptr.Free(p.cube.batches.Get(0).pos.data);
+    Ptr.Free(p.plane.batches.Get(0).pos.data);
+    Ptr.Free(p.pyramid.batches.Get(0).pos.data);
+}
+fn geometry(v:gui.Ui,cam:Camera,n:Item,lib:models.Library,shapes:Primitives,m:ptr,pass:int64){
+    if(!n.activeInHierarchy || n.kind=="empty"){return;}
+    scene_matrix(cam,n,m);
+    submit(v,n,lib,shapes,m,pass);
+}
+pub class Counts{objects:int64; triangles:int64; batches:int64;}
+pub fn counts(nodes:List<Item>,lib:models.Library,shapes:Primitives)->Counts{
+    let result=new Counts{objects:0,triangles:0,batches:0};
+    var i:int32=0;
+    while(i<nodes.Len()){
+        let n=nodes.Get(i);i+=1;
+        if(!n.activeInHierarchy || n.kind=="empty"){continue;}
+        var mesh=shapes.cube;
+        if(n.kind=="plane"){mesh=shapes.plane;}
+        else if(n.kind=="pyramid"){mesh=shapes.pyramid;}
+        else if(n.kind!="cube"){
+            let ix=models.find(lib,n.kind,n.mesh_index);
+            if(ix<0){continue;}
+            mesh=lib.meshes.Get(ix);
+        }
+        result.objects+=1;
+        result.triangles+=mesh.triangles;
+        result.batches+=mesh.batches.Len();
+    }
+    return result;
+}
+fn submit(v:gui.Ui,n:Item,lib:models.Library,shapes:Primitives,m:ptr,pass:int64){
+    if(n.kind=="cube"){model(v,n,shapes.cube,m,pass,shapes.preview);}
+    else if(n.kind=="plane"){model(v,n,shapes.plane,m,pass,shapes.preview);}
+    else if(n.kind=="pyramid"){model(v,n,shapes.pyramid,m,pass,shapes.preview);}
+    else{
+        let index=models.find(lib,n.kind,n.mesh_index);
+        if(index>=0){model(v,n,lib.meshes.Get(index),m,pass,shapes.preview);}
+    }
+}
+// Some WGL pixel formats have no stencil plane. After all opaque surfaces
+// have been drawn, protect the selection's interior in the disposable depth
+// buffer. No color is written by this pass. The shifted silhouettes can now
+// paint only the exterior, still tested against nearer unselected surfaces.
+// The next ID pass clears its own pixel, and the next frame clears all depth.
+fn outline(v:gui.Ui,cam:Camera,nodes:List<Item>,lib:models.Library,shapes:Primitives,m:ptr,active:string){
+    Ptr.CallVoid(gl("glPushAttrib"),0x4900);
+    Ptr.CallVoid(gl("glColorMask"),0,0,0,0);
+    Ptr.CallVoid(gl("glDepthRange"),0.0,0.0);
+    var pass:int32=0;
+    while(pass<5){
+        if(pass==1){
+            Ptr.CallVoid(gl("glColorMask"),1,1,1,1);
+            Ptr.CallVoid(gl("glDepthRange"),0.0,1.0);
+            Ptr.CallVoid(gl("glDepthMask"),0);
+        }
+        if(pass==1){Ptr.CallVoid(gl("glViewport"),-2,0,v.width,v.height);}
+        if(pass==2){Ptr.CallVoid(gl("glViewport"),2,0,v.width,v.height);}
+        if(pass==3){Ptr.CallVoid(gl("glViewport"),0,-2,v.width,v.height);}
+        if(pass==4){Ptr.CallVoid(gl("glViewport"),0,2,v.width,v.height);}
+        var i:int32=0;
+        while(i<nodes.Len()){
+            let n=nodes.Get(i);
+            if((n.chosen || n.groupOutline || n.id==active) && !n.hidden){geometry(v,cam,n,lib,shapes,m,0xffb13c);}
+            i+=1;
+        }
+        pass+=1;
+    }
+    Ptr.CallVoid(gl("glPopAttrib"));
+}
+fn begin_geometry(v:gui.Ui,cam:Camera,m:ptr){
+    gui.begin_mesh(v);
+    if(cam.eye.f>0.0){
+        lens.matrix(cam.eye,m,v.width,v.height);
+        pipeline.projection(v,m);
+        // Reuse scratch for the affine modelview, not its projection row.
+        Ptr.StoreF64(Ptr.Add(m,88),0.0);
+    }
+}
+fn actors(v:gui.Ui,cam:Camera,nodes:List<Item>,lib:models.Library,shapes:Primitives,id:string,tool:string,selecting:bool,slotLabel:string,masked:bool,labelsVisible:bool){
+    let m=Ptr.Alloc(128);
+    begin_geometry(v,cam,m);
+    var i:int32=0;
+    var slot:int64=0;
+    var chosen=false;
+    var active="";
+    let preview=shapes.preview;
+    preview.drawing=!selecting && (!masked || preview.enabled) && preview.initialized && preview.shader.error=="";
+    while(i<nodes.Len()){
+        let n=nodes.Get(i);
+        // Skip the depth write too: picking must see the next eligible
+        // surface, not turn the front object's pixels into empty hits.
+        if(!n.activeInHierarchy || n.kind=="empty" || (masked && (n.hidden || (selecting && n.unpickable)))){i+=1;continue;}
+        var pass:int64=0;
+        if(n.id==id){
+            slot=n.actor;
+            // Do not recolor a single selected material. Selection.chosen
+            // is reserved for multi-object transforms, not single selection.
+            if(masked && preview.drawing){active=id;chosen=true;}
+            else if(!masked || !n.chosen){pass=-1;}
+        }
+        if(selecting){pass=(i as int64)+1;}
+        else if(masked && (n.chosen || n.groupOutline)){chosen=true;}
+        geometry(v,cam,n,lib,shapes,m,pass);
+        i+=1;
+    }
+    surface.finish(preview);
+    if(chosen && !Ptr.IsNull(v.host.rc)){outline(v,cam,nodes,lib,shapes,m,active);}
+    pipeline.finish(v,false);
+    Ptr.Free(m);
+    if(selecting || !labelsVisible){return;}
+    i=0;
+    while(i<nodes.Len()){
+        var n=nodes.Get(i);
+        if(n.head && n.activeInHierarchy){
+            // A slot has one label even when split across several GLB
+            // primitives. Hiding its head never rearranges the other actors.
+            if(masked && n.hidden){
+                var j=i+1;
+                while(j<nodes.Len()){
+                    let part=nodes.Get(j);
+                    if(part.activeInHierarchy && part.kind!="empty" && part.actor==n.actor && !part.hidden){n=part;break;}
+                    j+=1;
+                }
+                if(n.hidden){i+=1;continue;}
+            }
+            let point=project(cam,n.px,n.py+0.92,n.pz);
+            if(point.x<cam.left-80 || point.x>cam.right+80 || point.y<cam.top-32 || point.y>cam.bottom+32){i+=1;continue;}
+            var shade:int64=0x343434;
+            if(n.actor==slot){
+                shade=0x096dd9;
+                if(tool!="Pan"){point.x+=58;}
+            }
+            gui.label(v,point.x-36,point.y-15,74,slotLabel+ToString(n.actor),0xf2f2f2,shade);
+            if(!masked || !n.unpickable){label_hit(v,cam,n.id,point.x-36,point.y-15,74,24);}
+        }
+        i+=1;
+    }
+}
+pub fn draw(v:gui.Ui,nodes:List<Item>,lib:models.Library,id:string,x:int64,y:int64,w:int64,h:int64,angle:float64,scale:float64,slots:int64,shapes:Primitives,nav:Navigation){
+    draw_view(v,nodes,lib,id,x,y,w,h,angle,scale,slots,shapes,nav,true,frames.fit(x,y,w,h,0,0));
+}
+// Stopped Game uses the player's VP, not Scene's navigable camera. Each
+// item's model contains authored world scale/yaw and the editor slot pose.
+fn shot_label(v:gui.Ui,n:Item,vp:ptr,x:int64,y:int64,w:int64,h:int64,prefix:string){
+    let py=n.py+0.92;
+    let d=Ptr.LoadF64(Ptr.Add(vp,24))*n.px+Ptr.LoadF64(Ptr.Add(vp,56))*py+Ptr.LoadF64(Ptr.Add(vp,88))*n.pz+Ptr.LoadF64(Ptr.Add(vp,120));
+    if(d<0.1 || d>1000.0){return;}
+    let u=Ptr.LoadF64(vp)*n.px+Ptr.LoadF64(Ptr.Add(vp,32))*py+Ptr.LoadF64(Ptr.Add(vp,64))*n.pz+Ptr.LoadF64(Ptr.Add(vp,96));
+    let t=Ptr.LoadF64(Ptr.Add(vp,8))*n.px+Ptr.LoadF64(Ptr.Add(vp,40))*py+Ptr.LoadF64(Ptr.Add(vp,72))*n.pz+Ptr.LoadF64(Ptr.Add(vp,104));
+    if(Math.Abs(u)>d || Math.Abs(t)>d){return;}
+    let a=x+Math.Round((1.0+u/d)*0.5*(w as float64)) as int64;
+    let b=y+Math.Round((1.0-t/d)*0.5*(h as float64)) as int64;
+    gui.label(v,a-36,b-15,74,prefix+ToString(n.actor),0xf2f2f2,0x343434);
+}
+pub fn game(v:gui.Ui,nodes:List<Item>,lib:models.Library,x:int64,y:int64,w:int64,h:int64,shapes:Primitives,nav:Navigation,cam:shot.Shot,gameplay:bool){
+    game_clipped(v,nodes,lib,x,y,w,h,shapes,nav,cam,gameplay,frames.fit(x,y,w,h,0,0));
+}
+pub fn game_clipped(v:gui.Ui,nodes:List<Item>,lib:models.Library,x:int64,y:int64,w:int64,h:int64,shapes:Primitives,nav:Navigation,cam:shot.Shot,gameplay:bool,clip:frames.Rect){
+    if(!cam.valid || w<2 || h<2 || clip.width<=0 || clip.height<=0){return;}
+    gui.clip(v,clip.x,clip.y,clip.width,clip.height);
+    gui.box(v,x,y,w,h,0x152138);
+    let vp=Ptr.Alloc(128);
+    let m=Ptr.Alloc(128);
+    shot.matrix(cam,vp,w,h,gameplay);
+    gui.begin_mesh(v);
+    pipeline.camera(v,vp,x,y,w,h);
+    let preview=shapes.preview;
+    preview.drawing=preview.initialized && preview.shader.error=="";
+    var i:int32=0;
+    while(i<nodes.Len()){
+        let n=nodes.Get(i);
+        if(n.activeInHierarchy && n.kind!="empty"){
+            column(m,n.c*n.sx,0.0,-n.s*n.sx);
+            column(Ptr.Add(m,32),0.0,n.sy,0.0);
+            column(Ptr.Add(m,64),n.s*n.sz,0.0,n.c*n.sz);
+            column(Ptr.Add(m,96),n.px,n.py,n.pz);
+            Ptr.StoreF64(Ptr.Add(m,120),1.0);
+            submit(v,n,lib,shapes,m,0);
+        }
+        i+=1;
+    }
+    surface.finish(preview);
+    pipeline.finish(v,true);
+    if(nav.labelsVisible){
+        i=0;
+        while(i<nodes.Len()){
+            let n=nodes.Get(i);
+            if(n.activeInHierarchy && n.head){shot_label(v,n,vp,x,y,w,h,nav.slotLabel);}
+            i+=1;
+        }
+    }
+    Ptr.Free(m);Ptr.Free(vp);
+    gui.clip(v,0,0,0,0);
+}
+// Game's static Slots preview is independent of Scene's editing masks.
+// Do not toggle flags on the shared display items, even temporarily.
+pub fn draw_unmasked(v:gui.Ui,nodes:List<Item>,lib:models.Library,id:string,x:int64,y:int64,w:int64,h:int64,angle:float64,scale:float64,slots:int64,shapes:Primitives,nav:Navigation){
+    draw_view(v,nodes,lib,id,x,y,w,h,angle,scale,slots,shapes,nav,false,frames.fit(x,y,w,h,0,0));
+}
+pub fn slots_clipped(v:gui.Ui,nodes:List<Item>,lib:models.Library,r:frames.Rect,slots:int64,shapes:Primitives,nav:Navigation,clip:frames.Rect){
+    draw_view(v,nodes,lib,"",r.x,r.y,r.width,r.height,0.53,1.0,slots,shapes,nav,false,clip);
+}
+fn draw_view(v:gui.Ui,nodes:List<Item>,lib:models.Library,id:string,x:int64,y:int64,w:int64,h:int64,angle:float64,scale:float64,slots:int64,shapes:Primitives,nav:Navigation,masked:bool,clip:frames.Rect){
+    if(clip.width<=0 || clip.height<=0){return;}
+    let bg:int64=0x292929;
+    gui.clip(v,clip.x,clip.y,clip.width,clip.height);
+    gui.box(v,x,y,w,h,bg);
+    gui.hit(v,"viewport",clip.x,clip.y,clip.width,clip.height);
+    let zoom=Math.Min((w as float64)/8.5,(h as float64)/5.1)*scale;
+    let cam=new Camera{eye:lens.create(),rise:nav.rise,up:nav.up,cx:x+w/2,cy:y+h*59/100,zoom:zoom,s:Math.Sin(angle),c:Math.Cos(angle),left:clip.x,top:clip.y,right:clip.x+clip.width,bottom:clip.y+clip.height};
+    if(lib.meshes.Len()>0){cam.zoom=zoom*0.91;cam.cy=y+h/2+(cam.zoom*1.05) as int64;}
+    if(slots>0){
+        cam.zoom=Math.Min((w as float64)/11.2,(h as float64)/6.4)*scale;
+        cam.cy=y+h/2;
+    }
+    if(masked && nav.locked && nav.focus!=id){nav.locked=false;}
+    if(nav.focus!="" && (!nav.framed || nav.locked)){
+        var n:int32=0;
+        while(n<nodes.Len()){
+            let selected=nodes.Get(n);
+            if(selected.id==nav.focus){
+                nav.fx=selected.px;nav.fy=selected.py;nav.fz=selected.pz;
+                nav.framed=true;break;
+            }
+            n+=1;
+        }
+    }
+    if(!nav.drag || nav.field==""){nav.units=cam.zoom;}
+    var cell=0.0;
+    if(masked && nav.snap.enabled){cell=nav.snap.move;}
+    if(nav.perspective){
+        cam.cy=y+h/2;
+        var tx=nav.fly_x;var ty=nav.fly_y;var tz=nav.fly_z;
+        if(nav.framed && nav.focus!=""){tx+=nav.fx;ty+=nav.fy;tz+=nav.fz;}
+        else if(slots==0 && lib.meshes.Len()>0){ty+=1.05;}
+        lens.place(cam.eye,cam.cx,cam.cy,lens.focal(w,h,nav.lensMode),cam.zoom,angle,nav.rise,nav.up,nav.x,nav.y,tx,ty,tz);
+        if(nav.gridVisible){
+            if(cam.up==0.0){
+                // A horizontal plane seen straight on has constant depth.
+                let d=lens.depth(cam.eye,0.0,0.0,0.0);
+                if(d>cam.eye.near && d<cam.eye.far){
+                    let origin=project(cam,0.0,0.0,0.0);
+                    grid.draw_cells(v,x,y,x+w,y+h,origin.x,origin.y,cam.eye.f/d,cam.c,cam.s*cam.rise,1.0,cell);
+                }
+            }else{lens.ground_cells(v,cam.eye,w,h,cell);}
+        }
+    }else{
+        if(nav.framed && nav.focus!=""){
+            let center=project(cam,nav.fx,nav.fy,nav.fz);
+            cam.cx+=x+w/2-center.x;cam.cy+=y+h/2-center.y;
+        }
+        cam.cx+=nav.x;cam.cy+=nav.y;
+        let shift=project(cam,nav.fly_x,nav.fly_y,nav.fly_z);
+        cam.cx-=shift.x-cam.cx;cam.cy-=shift.y-cam.cy;
+        if(nav.gridVisible){
+            if(cam.rise==0.0){
+                // At an elevation view the ground collapses into a line.
+                grid.draw_cells(v,x,y,x+w,y+h,cam.cx,cam.cy,cam.zoom,1.0,0.0,1.0,cell);
+            }else{
+                var sn=cam.s;
+                if(cam.rise<0.0){sn= -sn;}
+                grid.draw_cells(v,x,y,x+w,y+h,cam.cx,cam.cy,cam.zoom,cam.c,sn,Math.Abs(cam.rise),cell);
+            }
+        }
+    }
+    nav.camera=cam;nav.width=v.width;nav.height=v.height;
+    // Shared depth-tested pass for primitives, GLB and gameplay slots.
+    // Bounding-box hit areas cannot represent holes or hidden triangles.
+    actors(v,cam,nodes,lib,shapes,id,nav.tool,false,nav.slotLabel,masked,nav.labelsVisible);
+    handles(v,cam,nav,nodes,id,angle,masked);
+    gui.clip(v,0,0,0,0);
+}
+
+fn gl(name:string)->ptr{return Ptr.Resolve("opengl32.dll",name);}
+extern "opengl32.dll" {
+    fn glClearColor(r:float32,g:float32,b:float32,a:float32);
+}
+pub fn pick(v:gui.Ui,nav:Navigation,nodes:List<Item>,lib:models.Library,shapes:Primitives)->string{
+    let x=v.host.x;let y=v.host.y;
+    if(!inside(nav,x,y) || nav.camera.zoom<=0.0 || nav.drag || v.width!=nav.width || v.height!=nav.height){return "";}
+    // Between presents the back buffer is disposable. Re-render one scissored
+    // pixel only on click, never publish it. Presentation clears the next frame.
+    // No previous frame's imported buffers or untrusted IDs are retained.
+    gui.clip(v,x,y,1,1);
+    pipeline.begin_id(v);
+    actors(v,nav.camera,nodes,lib,shapes,"","",true,"",true,false);
+    let token=pipeline.read_id(v,x,y);
+    gui.clip(v,0,0,0,0);
+    if(token<=0 || token>nodes.Len()){return "";}
+    let n=nodes.Get((token-1) as int32);
+    if(!n.activeInHierarchy || n.hidden || n.unpickable){return "";}
+    return n.id;
+}
+
+pub class RectHits {ok:bool; ids:List<string>;}
+
+// BGRA bytes on Windows x64 place the 24-bit token in the low bits.
+// Decode only at transitions; repeated interior pixels need no lookups.
+fn mark_id(p:ptr,seen:ptr,limit:int64)->bool{
+    let token=(Ptr.LoadI32(p)+4294967296)%16777216;
+    if(token>limit){return false;}
+    if(token>0){Ptr.StoreI32(Ptr.Add(seen,token*4),1);}
+    return true;
+}
+fn read_ids(pixels:ptr,count:int64,seen:ptr,limit:int64)->bool{
+    var previous:int64=0;
+    var offset:int64=0;
+    let bytes=count*4;
+    while(offset+8<=bytes){
+        let pair=Ptr.Add(pixels,offset);
+        let packed=Ptr.LoadI64(pair);
+        if(offset==0 || packed!=previous){
+            previous=packed;
+            if(!mark_id(pair,seen,limit) || !mark_id(Ptr.Add(pair,4),seen,limit)){return false;}
+        }
+        offset+=8;
+    }
+    return offset==bytes || mark_id(Ptr.Add(pixels,offset),seen,limit);
+}
+fn begin_ids(v:gui.Ui,x:int64,y:int64,w:int64,h:int64,depth_only:bool)->bool{
+    let actual=Ptr.Alloc(16);
+    if(Ptr.IsNull(actual)){return false;}
+    Ptr.StorePtr(actual,v.host.rc);
+    Ptr.StorePtr(Ptr.Add(actual,8),v.host.dc);
+    let own=Ptr.CallI64(gl("wglGetCurrentContext"))==Ptr.LoadI64(actual) &&
+        Ptr.CallI64(gl("wglGetCurrentDC"))==Ptr.LoadI64(Ptr.Add(actual,8)) &&
+        Ptr.CallI32(Ptr.Resolve("user32.dll","IsIconic"),v.host.hwnd)==0 &&
+        Ptr.CallI32(Ptr.Resolve("user32.dll","GetClientRect"),v.host.hwnd,actual)!=0 &&
+        Ptr.LoadI32(Ptr.Add(actual,8))==v.width && Ptr.LoadI32(Ptr.Add(actual,12))==v.height;
+    Ptr.Free(actual);
+    if(!own){return false;}
+    let error=gl("glGetError");
+    if(Ptr.CallI32(error)!=0){return false;}
+    Ptr.CallVoid(gl("glPushAttrib"),0xfffff);
+    if(Ptr.CallI32(error)!=0){return false;}
+    Ptr.CallVoid(gl("glPushClientAttrib"),3);
+    if(Ptr.CallI32(error)!=0){Ptr.CallVoid(gl("glPopAttrib"));return false;}
+    // Pixel pack row/skip settings are client state, not server attributes.
+    let pack=gl("glPixelStorei");
+    Ptr.CallVoid(pack,3328,0);
+    Ptr.CallVoid(pack,3330,0);Ptr.CallVoid(pack,3331,0);
+    Ptr.CallVoid(pack,3332,0);Ptr.CallVoid(pack,3333,4);
+    Ptr.CallVoid(gl("glDrawBuffer"),1029);
+    Ptr.CallVoid(gl("glReadBuffer"),1029);
+    Ptr.CallVoid(gl("glViewport"),0,0,v.width,v.height);
+    gui.clip(v,x,y,w,h);
+    let disable=gl("glDisable");
+    Ptr.CallVoid(disable,3024);Ptr.CallVoid(disable,3042);
+    Ptr.CallVoid(disable,3553);Ptr.CallVoid(disable,2896);
+    Ptr.CallVoid(disable,2960);Ptr.CallVoid(disable,3008);
+    Ptr.CallVoid(gl("glDepthMask"),1);
+    Ptr.CallVoid(gl("glDepthFunc"),513);
+    Ptr.CallVoid(gl("glClearDepth"),1.0);
+    if(depth_only){
+        Ptr.CallVoid(gl("glColorMask"),0,0,0,0);
+        Ptr.CallVoid(gl("glClear"),256);
+    }else{
+        Ptr.CallVoid(gl("glColorMask"),1,1,1,1);
+        glClearColor(0.0,0.0,0.0,0.0);
+        Ptr.CallVoid(gl("glClear"),16640);
+    }
+    return true;
+}
+fn end_ids()->bool{
+    Ptr.CallVoid(gl("glPopClientAttrib"));
+    Ptr.CallVoid(gl("glPopAttrib"));
+    return Ptr.CallI32(gl("glGetError"))==0;
+}
+fn fresh(v:gui.Ui,nav:Navigation,nodes:List<Item>)->bool{
+    let cam=nav.camera;
+    if(nav.drag || v.close || v.host.vertices!=0 || !(cam.zoom>0.0) || v.width<=0 || v.height<=0 ||
+       v.width!=nav.width || v.height!=nav.height || v.host.width!=v.width || v.host.height!=v.height ||
+       v.width>32768 || v.height>32768 || nodes.Len()>4096 ||
+       nav.left!=cam.left || nav.right!=cam.right || nav.top!=cam.top || nav.bottom!=cam.bottom ||
+       nav.left>=nav.right || nav.top>=nav.bottom || nav.perspective!=(cam.eye.f>0.0) ||
+       (nav.perspective && (cam.eye.near<=0.0 || cam.eye.near>=cam.eye.far))){return false;}
+    return true;
+}
+// Like pick(), called only between presents. Never publish the disposable
+// back-buffer ID pass. The rectangle endpoints are inclusive in client pixels.
+pub fn pick_rect(v:gui.Ui,nav:Navigation,nodes:List<Item>,lib:models.Library,shapes:Primitives,
+    x0:int64,y0:int64,x1:int64,y1:int64)->RectHits{
+    let ids:List<string> = List.New();
+    let result=new RectHits{ok:false,ids:ids};
+    if(!fresh(v,nav,nodes)){return result;}
+    let left=Math.Imax(Math.Imax(nav.left,0),Math.Imin(x0,x1));
+    let top=Math.Imax(Math.Imax(nav.top,0),Math.Imin(y0,y1));
+    let right=Math.Imin(Math.Imin(nav.right,v.width)-1,Math.Imax(x0,x1));
+    let bottom=Math.Imin(Math.Imin(nav.bottom,v.height)-1,Math.Imax(y0,y1));
+    if(left>right || top>bottom || nodes.Len()==0){result.ok=true;return result;}
+    let width=right-left+1;let height=bottom-top+1;
+    // One geometry pass, <=4 MiB readback strips plus one flag per node.
+    let rows=Math.Imin(height,1048576/width);
+    let pixels=Ptr.Alloc(width*rows*4);
+    if(Ptr.IsNull(pixels)){return result;}
+    let seen=Ptr.Alloc((nodes.Len()+1)*4);
+    if(Ptr.IsNull(seen)){Ptr.Free(pixels);return result;}
+    var i:int32=0;
+    while(i<nodes.Len()){Ptr.StoreI32(Ptr.Add(seen,(i+1)*4),0);i+=1;}
+    if(begin_ids(v,left,top,width,height,false)){
+        actors(v,nav.camera,nodes,lib,shapes,"","",true,"",true,false);
+        let read=gl("glReadPixels");let error=gl("glGetError");
+        var ok=Ptr.CallI32(error)==0;
+        var row:int64=0;
+        while(ok && row<height){
+            let lines=Math.Imin(rows,height-row);
+            Ptr.CallVoid(read,left,v.height-1-bottom+row,width,lines,32993,5121,pixels);
+            ok=Ptr.CallI32(error)==0 && read_ids(pixels,width*lines,seen,nodes.Len());
+            row+=lines;
+        }
+        result.ok=end_ids() && ok;
+    }
+    if(result.ok){
+        i=0;
+        while(i<nodes.Len()){
+            if(Ptr.LoadI32(Ptr.Add(seen,(i+1)*4))!=0){ids.Push(nodes.Get(i).id);}
+            i+=1;
+        }
+    }
+    Ptr.Free(seen);Ptr.Free(pixels);
+    return result;
+}
+
+// Min heap of (unsigned GPU depth, document index). The low twelve bits
+// break equal-depth ties and retain the full 4096-entry scene order.
+fn enqueue(heap:List<int64>,key:int64){
+    var i=heap.Len();
+    heap.Push(key);
+    while(i>0){
+        let parent=(i-1)/2;
+        let value=heap.Get(parent);
+        if(value<=key){break;}
+        heap.Set(i,value);i=parent;
+    }
+    heap.Set(i,key);
+}
+fn nearest(heap:List<int64>)->int32{
+    let index=(heap.Get(0)%4096) as int32;
+    let tail=heap.Pop();
+    if(heap.Len()==0){return index;}
+    var i:int32=0;
+    while(i*2+1<heap.Len()){
+        var child=i*2+1;
+        if(child+1<heap.Len() && heap.Get(child+1)<heap.Get(child)){child+=1;}
+        if(heap.Get(child)>=tail){break;}
+        heap.Set(i,heap.Get(child));i=child;
+    }
+    heap.Set(i,tail);
+    return index;
+}
+// Translate each object's viewport so the same client pixel lands at its
+// own isolated sample in the back buffer. One depth read for the whole page,
+// not a driver round trip per object or an approximation from object centers.
+pub fn pierce(v:gui.Ui,nav:Navigation,nodes:List<Item>,lib:models.Library,shapes:Primitives,
+    x:int64,y:int64)->RectHits{
+    let ids:List<string> = List.New();
+    let result=new RectHits{ok:false,ids:ids};
+    if(!fresh(v,nav,nodes)){return result;}
+    if(!inside(nav,x,y) || x<0 || y<0 || x>=v.width || y>=v.height || nodes.Len()==0){
+        result.ok=true;return result;
+    }
+    let width=Math.Imin(nodes.Len(),v.width);
+    let height=Math.Imin(v.height,(nodes.Len()+width-1)/width);
+    let area=width*height;
+    let pixels=Ptr.Alloc(area*4);
+    if(Ptr.IsNull(pixels)){return result;}
+    let m=Ptr.Alloc(128);
+    if(Ptr.IsNull(m)){Ptr.Free(pixels);return result;}
+    let viewport=gl("glViewport");let clip=gl("glScissor");
+    let heap:List<int64> = List.New();
+    var start:int64=0;
+    var ok=true;
+    while(ok && start<nodes.Len()){
+        if(!begin_ids(v,0,v.height-height,width,height,true)){ok=false;break;}
+        begin_geometry(v,nav.camera,m);
+        let count=Math.Imin(area,nodes.Len()-start);
+        var i:int64=0;
+        while(i<count){
+            let n=nodes.Get((start+i) as int32);
+            if(n.activeInHierarchy && n.kind!="empty" && !n.hidden && !n.unpickable){
+                let col=i%width;let row=i/width;
+                Ptr.CallVoid(viewport,col-x,row-(v.height-1-y),v.width,v.height);
+                Ptr.CallVoid(clip,col,row,1,1);
+                geometry(v,nav.camera,n,lib,shapes,m,1);
+            }
+            i+=1;
+        }
+        gui.end_mesh();
+        Ptr.CallVoid(gl("glReadPixels"),0,0,width,height,6402,5125,pixels);
+        ok=end_ids();
+        i=0;
+        while(ok && i<count){
+            var depth=Ptr.LoadI32(Ptr.Add(pixels,i*4));
+            if(depth<0){depth+=4294967296;}
+            if(depth!=4294967295){enqueue(heap,depth*4096+start+i);}
+            i+=1;
+        }
+        start+=count;
+    }
+    Ptr.Free(m);Ptr.Free(pixels);
+    if(ok){while(heap.Len()>0){ids.Push(nodes.Get(nearest(heap)).id);}}
+    result.ok=ok;
+    return result;
+}
+
+// Camera gestures are separate from the authored transform. The anchor uses
+// the arranged display position, whereas the result edits only source fields.
+pub class Navigation {
+    snap:snap.Settings;
+    localAxes:bool; screenPlane:bool; faces:planes.Basis; hoverAxis:int64;
+    perspective:bool;slopeX:float64;slopeY:float64;
+    lensMode:int64;gridVisible:bool;labelsVisible:bool;rotationLocked:bool;fullElevation:bool;
+    speed:float64;oldSpeed:float64;locked:bool;
+    camera:Camera;width:int64;height:int64;
+    dragZoom:float64;zoomFactor:float64;
+    fly_x:float64;fly_y:float64;fly_z:float64;
+    last_x:float64;last_y:float64;last_z:float64;sample_ms:int64;
+    x:int64;y:int64;focus:string;framed:bool;fx:float64;fy:float64;fz:float64;
+    slotLabel:string;tool:string;drag:bool;field:string;mode:string;axis:int64;button:int64;
+    left:int64;right:int64;top:int64;bottom:int64;cx:int64;cy:int64;id:string;
+    start_x:int64;start_y:int64;old_x:int64;old_y:int64;
+    px:float64;py:float64;pz:float64;basis:float64;units:float64;
+    pitch:float64;origin_pitch:float64;rise:float64;up:float64;
+    angle:float64;origin_angle:float64;pointer:float64;turn:float64;
+    values:List<string>;yaw:float64;
+}
+pub fn navigation()->Navigation{
+    let empty:List<string> = List.New();
+    let empty_camera=new Camera{eye:lens.create(),cx:0,cy:0,s:0.0,c:1.0,zoom:0.0,rise:0.46,up:0.89,left:0,top:0,right:0,bottom:0};
+    return new Navigation{
+        snap:snap.defaults(),localAxes:false,screenPlane:false,faces:planes.basis(),hoverAxis:0,
+        lensMode:0,gridVisible:true,labelsVisible:true,rotationLocked:false,fullElevation:false,
+        slotLabel:" Slot ",speed:4.0,oldSpeed:4.0,locked:false,perspective:false,slopeX:0.0,slopeY:0.0,camera:empty_camera,width:0,height:0,dragZoom:1.0,zoomFactor:1.0,
+        fly_x:0.0,fly_y:0.0,fly_z:0.0,last_x:0.0,last_y:0.0,last_z:0.0,sample_ms:0,
+        x:0,y:0,focus:"",framed:false,fx:0.0,fy:0.0,fz:0.0,
+        tool:"Pan",drag:false,field:"",mode:"",axis:0,button:1,
+        left:0,right:0,top:0,bottom:0,cx:0,cy:0,id:"",
+        start_x:0,start_y:0,old_x:0,old_y:0,px:0.0,py:0.0,pz:0.0,
+        pitch:0.0,origin_pitch:0.0,rise:0.46,up:0.89,
+        angle:0.0,origin_angle:0.0,pointer:0.0,turn:0.0,basis:0.0,units:1.0,
+        values:empty,yaw:0.0
+    };
+}
+pub fn focus(nav:Navigation,id:string){
+    nav.locked=false;
+    nav.focus=id;nav.framed=false;nav.x=0;nav.y=0;
+    nav.fly_x=0.0;nav.fly_y=0.0;nav.fly_z=0.0;
+}
+// Bounds use the displayed pose (including actor offsets), never the saved
+// local transform. Only F / Shift+F needs the GLB vertex walk, not redraw.
+class FrameBox {
+    valid:bool; minX:float64;minY:float64;minZ:float64;maxX:float64;maxY:float64;maxZ:float64;
+}
+fn frame_box()->FrameBox{
+    return new FrameBox{valid:false,minX:0.0,minY:0.0,minZ:0.0,maxX:0.0,maxY:0.0,maxZ:0.0};
+}
+fn include_point(b:FrameBox,x:float64,y:float64,z:float64){
+    if(!b.valid){
+        b.minX=x;b.maxX=x;b.minY=y;b.maxY=y;b.minZ=z;b.maxZ=z;b.valid=true;return;
+    }
+    b.minX=Math.Min(b.minX,x);b.maxX=Math.Max(b.maxX,x);
+    b.minY=Math.Min(b.minY,y);b.maxY=Math.Max(b.maxY,y);
+    b.minZ=Math.Min(b.minZ,z);b.maxZ=Math.Max(b.maxZ,z);
+}
+// A checked POSITION stream contains finite IEEE-754 binary32. Order the
+// signed magnitudes as integers and convert only the six extrema per mesh.
+fn ordered_bits(bits:int64)->int64{
+    if(bits<0){return -(bits+2147483648);}
+    return bits;
+}
+fn coordinate(bits:int64)->float64{
+    let magnitude=Math.Iabs(bits);
+    let exponent=magnitude/8388608;
+    var value=0.0;
+    if(exponent==0){value=(magnitude as float64)*Math.Exp(-149.0*0.6931471805599453);}
+    else{value=(1.0+((magnitude%8388608) as float64)/8388608.0)*Math.Exp(((exponent-127) as float64)*0.6931471805599453);}
+    if(bits<0){return -value;}
+    return value;
+}
+fn mesh_box(mesh:models.Mesh)->FrameBox{
+    let b=frame_box();
+    var k:int32=0;
+    while(k<mesh.batches.Len()){
+        let part=mesh.batches.Get(k);
+        let indices=part.indices;
+        var j:int64=0;
+        while(j<part.count){
+            var i=j;
+            if(indices.count>0){
+                let ip=Ptr.Add(indices.data,j*indices.stride);
+                if(indices.stride==4){i=Ptr.LoadI32(ip);}
+                else{
+                    i=Ptr.LoadU8(ip);
+                    if(indices.stride==2){i+=256*Ptr.LoadU8(Ptr.Add(ip,1));}
+                }
+            }
+            let point=Ptr.Add(part.pos.data,i*part.pos.stride);
+            include_point(b,ordered_bits(Ptr.LoadI32(point)) as float64,
+                ordered_bits(Ptr.LoadI32(Ptr.Add(point,4))) as float64,
+                ordered_bits(Ptr.LoadI32(Ptr.Add(point,8))) as float64);
+            j+=1;
+        }
+        k+=1;
+    }
+    b.minX=coordinate(b.minX as int64);b.maxX=coordinate(b.maxX as int64);
+    b.minY=coordinate(b.minY as int64);b.maxY=coordinate(b.maxY as int64);
+    b.minZ=coordinate(b.minZ as int64);b.maxZ=coordinate(b.maxZ as int64);
+    return b;
+}
+fn frame_node(b:FrameBox,n:Item,lib:models.Library,cache:Map<string,int32>,boxes:List<FrameBox>){
+    var local=frame_box();
+    if(n.kind=="plane" || n.kind=="cube" || n.kind=="pyramid"){
+        var halfY=0.5;if(n.kind=="plane"){halfY=0.0;}
+        include_point(local,-0.5,-halfY,-0.5);include_point(local,0.5,halfY,0.5);
+    }else{
+        let key=ToString(n.mesh_index)+":"+n.kind;
+        if(cache.Has(key)){local=boxes.Get(cache.Get(key));}
+        else{
+            let index=models.find(lib,n.kind,n.mesh_index);
+            if(index<0){return;}
+            local=mesh_box(lib.meshes.Get(index));cache.Set(key,boxes.Len());boxes.Push(local);
+        }
+    }
+    if(!local.valid){return;}
+    let x=(local.minX+local.maxX)*n.sx*0.5;
+    let z=(local.minZ+local.maxZ)*n.sz*0.5;
+    let cx=n.px+x*n.c+z*n.s;let cz=n.pz+z*n.c-x*n.s;
+    let dx=(local.maxX-local.minX)*Math.Abs(n.sx)*0.5;
+    let dz=(local.maxZ-local.minZ)*Math.Abs(n.sz)*0.5;
+    let rx=dx*Math.Abs(n.c)+dz*Math.Abs(n.s);
+    let rz=dz*Math.Abs(n.c)+dx*Math.Abs(n.s);
+    include_point(b,cx-rx,n.py+local.minY*n.sy,cz-rz);
+    include_point(b,cx+rx,n.py+local.maxY*n.sy,cz+rz);
+}
+pub fn frame_selection(nav:Navigation,nodes:List<Item>,lib:models.Library,id:string,angle:float64,zoom:float64,follow:bool)->float64{
+    if(nav.drag || id==""){return zoom;}
+    let bounds=frame_box();
+    let cache:Map<string,int32> = Map.New();
+    let boxes:List<FrameBox> = List.New();
+    var active:int32= -1;
+    var i:int32=0;
+    while(i<nodes.Len()){
+        let n=nodes.Get(i);
+        if(n.id==id){active=i;}
+        if((n.id==id || n.chosen || n.groupOutline) && n.kind!="empty" && !n.hidden && n.activeInHierarchy){
+            frame_node(bounds,n,lib,cache,boxes);
+        }
+        i+=1;
+    }
+    if(active<0){return zoom;}
+    let anchor=nodes.Get(active);
+    focus(nav,id);nav.locked=follow;nav.framed=true;
+    nav.fx=anchor.px;nav.fy=anchor.py;nav.fz=anchor.pz;
+    if(!bounds.valid){return 1.65;}
+    nav.fly_x=(bounds.minX+bounds.maxX)*0.5-anchor.px;
+    nav.fly_y=(bounds.minY+bounds.maxY)*0.5-anchor.py;
+    nav.fly_z=(bounds.minZ+bounds.maxZ)*0.5-anchor.pz;
+    // Fit a conservative projection of the world box. Account for the
+    // nearest depth in perspective, and exclude side overlays from the fit.
+    let w=nav.right-nav.left;let h=nav.bottom-nav.top;
+    if(w<=0 || h<=0 || nav.camera.zoom<=0.0 || zoom<=0.0){return 1.65;}
+    let dx=(bounds.maxX-bounds.minX)*0.5;
+    let dy=(bounds.maxY-bounds.minY)*0.5;
+    let dz=(bounds.maxZ-bounds.minZ)*0.5;
+    let s=Math.Abs(Math.Sin(angle));let c=Math.Abs(Math.Cos(angle));
+    let span=dx*s+dz*c;
+    let u=dx*c+dz*s;
+    let v=span*Math.Abs(nav.rise)+dy*nav.up;
+    let safeW=Math.Max((w as float64)*0.24,(w as float64)*0.42-96.0);
+    let safeH=(h as float64)*0.36;
+    var inverse=Math.Max(Math.Max(u,0.25)/safeW,Math.Max(v,0.25)/safeH);
+    if(nav.perspective){
+        inverse+=(span*nav.up+dy*Math.Abs(nav.rise))/lens.focal(w,h,nav.lensMode);
+    }
+    return Math.Max(0.04,Math.Min(32.0,zoom/(inverse*nav.camera.zoom)));
+}
+fn pressed(code:int64)->bool{return mouse.pressed(code);}
+// Project each world axis with the same camera used by shape() and model().
+// Scaling uses local axes; normalize only for displaying the pixel handles.
+fn toward(nav:Navigation,axis:int64)->float64{
+    if(axis==1){return nav.up*Math.Sin(nav.basis);}
+    if(axis==3){return nav.up*Math.Cos(nav.basis);}
+    return nav.rise;
+}
+fn ax(nav:Navigation,axis:int64)->float64{
+    let extra=nav.slopeX*toward(nav,axis);
+    if(axis==1){return Math.Cos(nav.basis)+extra;}
+    if(axis==3){return -Math.Sin(nav.basis)+extra;}
+    return extra;
+}
+fn ay(nav:Navigation,axis:int64)->float64{
+    let angle=nav.basis;
+    let extra=nav.slopeY*toward(nav,axis);
+    if(axis==1){return nav.rise*Math.Sin(angle)+extra;}
+    if(axis==3){return nav.rise*Math.Cos(angle)+extra;}
+    return -nav.up+extra;
+}
+// Camera and object yaw use opposite signs in the view transform. Use
+// resolved yaw (including parents) and never the slot display position.
+pub fn setup_axes(nav:Navigation,angle:float64,worldYaw:float64){
+    nav.basis=angle;
+    if(nav.tool=="Scale" || (nav.tool=="Move" && nav.localAxes)){nav.basis-=worldYaw;}
+    if(nav.tool!="Move"){return;}
+    var i:int64=1;
+    while(i<=3){
+        planes.set(nav.faces,i,ax(nav,i),ay(nav,i),toward(nav,i));
+        i+=1;
+    }
+}
+fn ring_ratio(nav:Navigation)->float64{
+    if(nav.rise<0.0){return Math.Min(-0.15,nav.rise);}
+    return Math.Max(0.15,nav.rise);
+}
+fn arm(axis:int64)->float64{
+    // Keep both tips reachable even when two projected axes coincide.
+    if(axis==2){return 93.0;}
+    return 72.0;
+}
+fn point(x:int64,y:int64,dx:float64,dy:float64)->Vertex{
+    return new Vertex{x:x+Math.Round(dx) as int64,y:y+Math.Round(dy) as int64};
+}
+fn radial(nav:Navigation,angle:float64,radius:float64)->Vertex{
+    return point(nav.cx,nav.cy,Math.Cos(angle)*radius,ring_ratio(nav)*Math.Sin(angle)*radius);
+}
+fn pivot(v:gui.Ui,nav:Navigation){
+    if(nav.drag && nav.screenPlane && nav.mode=="Move"){
+        gui.box(v,nav.cx-8,nav.cy-8,17,17,0xffcf70);
+        gui.box(v,nav.cx-6,nav.cy-6,13,13,0xb27c2c);
+        return;
+    }
+    gui.box(v,nav.cx-5,nav.cy-5,11,11,0x1a1c22);
+    var fill:int64=0xe7eff9;
+    if(nav.tool=="Move" && (nav.hoverAxis==7 || (nav.drag && nav.mode=="Move" && nav.axis==0))){fill=0xffcf70;}
+    gui.box(v,nav.cx-3,nav.cy-3,7,7,fill);
+}
+fn strip(v:gui.Ui,a:Vertex,b:Vertex,c:Vertex,d:Vertex,ink:int64){
+    tri(v,a,b,c,ink);tri(v,a,c,d,ink);
+}
+fn band(v:gui.Ui,nav:Navigation,outer:float64,inner:float64,ink:int64){
+    var a=radial(nav,0.0,outer);
+    var b=radial(nav,0.0,inner);
+    var i:int64=1;
+    while(i<=72){
+        let angle=(i as float64)*0.08726646259971647;
+        let c=radial(nav,angle,inner);
+        let d=radial(nav,angle,outer);
+        strip(v,a,b,c,d,ink);
+        a=d;b=c;i+=1;
+    }
+}
+fn ring(v:gui.Ui,nav:Navigation){
+    let color:int64=0x73e394;
+    band(v,nav,75.0,68.0,0x18231a);
+    band(v,nav,73.0,70.0,color);
+    var i:int64=1;
+    while(i<=12){
+        let angle=(i as float64)*0.5235987755982988;
+        line(v,radial(nav,angle,70.0),radial(nav,angle,63.0),color);
+        i+=1;
+    }
+    if(nav.drag && nav.axis==2){
+        let end=radial(nav,nav.pointer,72.0);
+        line(v,new Vertex{x:nav.cx,y:nav.cy},end,0xffcf70);
+        gui.box(v,end.x-3,end.y-3,7,7,0xffcf70);
+    }
+}
+fn arrow(v:gui.Ui,nav:Navigation,axis:int64,rgb:int64){
+    let x=ax(nav,axis);let y=ay(nav,axis);
+    let dist=Math.Sqrt(x*x+y*y);
+    if(dist<0.0001){return;}
+    let dx=x/dist;let dy=y/dist;
+    let len=arm(axis);
+    let tip=point(nav.cx,nav.cy,dx*len,dy*len);
+    var color=rgb;
+    if((nav.drag && nav.axis==axis) || (!nav.drag && nav.tool=="Move" && nav.hoverAxis==axis)){color=0xffcf70;}
+    let dark:int64=0x181c23;
+    var i:int64=2;
+    while(i>0){
+        let k=i as float64;
+        var ink=color;
+        if(i==2){ink=dark;}
+        strip(v,point(nav.cx,nav.cy,-dy*k,dx*k),point(tip.x,tip.y,-dy*k,dx*k),
+            point(tip.x,tip.y,dy*k,-dx*k),point(nav.cx,nav.cy,dy*k,-dx*k),ink);
+        i-=1;
+    }
+    if(nav.tool=="Scale"){
+        gui.box(v,tip.x-6,tip.y-6,13,13,dark);
+        gui.box(v,tip.x-5,tip.y-5,11,11,color);
+        gui.box(v,tip.x-3,tip.y-3,7,7,shade(color,79));
+    }else{
+        let a=point(tip.x,tip.y,-14.0*dx-7.0*dy,-14.0*dy+7.0*dx);
+        let b=point(tip.x,tip.y,-14.0*dx+7.0*dy,-14.0*dy-7.0*dx);
+        tri(v,tip,a,b,color);
+        line(v,tip,a,dark);line(v,tip,b,dark);line(v,a,b,dark);
+    }
+}
+fn handles(v:gui.Ui,cam:Camera,nav:Navigation,nodes:List<Item>,id:string,angle:float64,masked:bool){
+    nav.left=cam.left;nav.top=cam.top;nav.right=cam.right;nav.bottom=cam.bottom;
+    let editing=nav.drag && nav.field!="";
+    if(!editing){nav.slopeX=0.0;nav.slopeY=0.0;nav.id="";}
+    var i:int32=0;
+    while(i<nodes.Len()){
+        let n=nodes.Get(i);
+        if(n.id==id){
+            // A hierarchy selection is still editable with picking off.
+            // Hidden geometry, however, must leave no active gizmo.
+            if(!n.activeInHierarchy || (masked && n.hidden)){nav.id="";return;}
+            let p=project(cam,n.px,n.py,n.pz);
+            if(nav.perspective){
+                if(p.x<cam.left-96 || p.x>cam.right+96 || p.y<cam.top-96 || p.y>cam.bottom+96){return;}
+                if(!editing){
+                    nav.slopeX=((p.x-cam.cx) as float64)/cam.eye.f;
+                    nav.slopeY=((p.y-cam.cy) as float64)/cam.eye.f;
+                    nav.units=cam.eye.f/lens.depth(cam.eye,n.px,n.py,n.pz);
+                }
+            }
+            nav.cx=p.x;nav.cy=p.y;nav.id=id;
+            // A changing pivot depth must not change the drag inverse.
+            if(!editing){setup_axes(nav,angle,ParseF64(n.worldYaw));}
+            if(nav.tool=="Pan"){
+                // Hierarchy-only origin marker: neither a hit target nor geometry.
+                if(masked && n.kind=="empty" && p.x>=cam.left && p.x<cam.right && p.y>=cam.top && p.y<cam.bottom){
+                    gui.box(v,p.x-8,p.y-1,17,3,0x161616);
+                    gui.box(v,p.x-1,p.y-8,3,17,0x161616);
+                    gui.box(v,p.x-7,p.y,15,1,0xffb13c);
+                    gui.box(v,p.x,p.y-7,1,15,0xffb13c);
+                }
+                return;
+            }
+            if(nav.tool=="Rotate"){ring(v,nav);}
+            else{
+                if(nav.tool=="Move"){
+                    if(!nav.drag){gui.hover_samples(v,true);}
+                    var active=nav.hoverAxis;
+                    if(editing){active=nav.axis;}
+                    planes.draw(v,nav.faces,nav.cx,nav.cy,active);
+                }
+                arrow(v,nav,2,0x72dc8d);
+                arrow(v,nav,3,0x579dff);
+                arrow(v,nav,1,0xff6567);
+            }
+            pivot(v,nav);
+            return;
+        }
+        i+=1;
+    }
+}
+fn inside(nav:Navigation,x:int64,y:int64)->bool{
+    return x>=nav.left && x<nav.right && y>=nav.top && y<nav.bottom;
+}
+// 1..3: shaft capsules, with tips winning ties. 4..6: planar faces.
+// The center is separate so additive selection can keep its modifiers.
+pub fn pick_axis(nav:Navigation,x:int64,y:int64)->int64{
+    if(!inside(nav,x,y) || nav.id=="" || nav.tool=="Pan"){return 0;}
+    let dx=(x-nav.cx) as float64;let dy=(y-nav.cy) as float64;
+    if(nav.tool=="Rotate"){
+        let ratio=ring_ratio(nav);
+        let radius=Math.Sqrt(dx*dx+dy*dy/(ratio*ratio));
+        if(radius>=61.0 && radius<=82.0){return 2;}
+        return 0;
+    }
+    var best=81.0;
+    var hit:int64=0;
+    var i:int64=1;
+    while(i<=3){
+        let a=ax(nav,i);let b=ay(nav,i);
+        let len=Math.Sqrt(a*a+b*b);
+        if(len<0.0001){i+=1;continue;}
+        let t=(dx*a+dy*b)/len;
+        let across=(dx*b-dy*a)/len;
+        let tail=Math.Max(0.0,t-arm(i));
+        var d=across*across+tail*tail;
+        if(t>arm(i)-10.0 && d<81.0){d-=81.0;}
+        if(t>=11.0 && d<best){best=d;hit=i;}
+        i+=1;
+    }
+    if(hit==0 && nav.tool=="Move"){return planes.pick(nav.faces,x-nav.cx,y-nav.cy);}
+    return hit;
+}
+pub fn center_hit(nav:Navigation,x:int64,y:int64)->bool{
+    return nav.id!="" && nav.tool!="Pan" && inside(nav,x,y) &&
+        Math.Iabs(x-nav.cx)<=7 && Math.Iabs(y-nav.cy)<=7;
+}
+// Hover must agree with the click's visible target: an overlay in front
+// of the handle wins, and no geometry readback is needed for idle motion.
+pub fn handle_hover(nav:Navigation,v:gui.Ui)->int64{
+    if(nav.tool!="Move" || nav.drag || nav.id=="" || !v.host.hover){return 0;}
+    let x=v.host.hover_x;let y=v.host.hover_y;
+    if(Math.Iabs(x-nav.cx)>104 || Math.Iabs(y-nav.cy)>104 || !inside(nav,x,y)){return 0;}
+    var i=v.hits.Len()-1;
+    while(i>=0){
+        let r=v.hits.Get(i);
+        if(x>=r.x && x<r.x+r.w && y>=r.y && y<r.y+r.h){
+            if(r.id!="viewport" && !r.id.StartsWith("node")){return 0;}
+            break;
+        }
+        i-=1;
+    }
+    if(center_hit(nav,x,y)){return 7;}
+    return pick_axis(nav,x,y);
+}
+pub fn gesture(nav:Navigation,v:gui.Ui)->bool{
+    if(v.key!=513 && v.key!=519 && v.key!=516){return false;}
+    let x=v.host.x;let y=v.host.y;
+    if(!inside(nav,x,y)){return false;}
+    if(v.target!="" && v.target!="viewport" && !v.target.StartsWith("node")){return false;}
+    if(v.key==516 || v.key==519 || pressed(18) || pick_axis(nav,x,y)!=0){return true;}
+    return center_hit(nav,x,y);
+}
+// The OS layer supplies pointer samples, the transaction below is also
+// exercised independently by tests. Never mutate the JSON during a drag.
+pub fn start(nav:Navigation,n:Item,angle:float64,x:int64,y:int64,middle:bool,alt:bool){
+    if(nav.drag || nav.units<=0.0 || !inside(nav,x,y)){return;}
+    if(!middle && !alt && nav.tool!="Pan" && (!n.activeInHierarchy || n.hidden || nav.id=="" || n.id!=nav.id)){return;}
+    nav.start_x=x;nav.start_y=y;nav.old_x=nav.x;nav.old_y=nav.y;
+    nav.px=n.px;nav.py=n.py;nav.pz=n.pz;
+    nav.angle=angle;nav.origin_angle=angle;nav.origin_pitch=nav.pitch;nav.yaw=ParseF64(n.worldYaw);
+    nav.turn=0.0;nav.drag=true;nav.button=1;nav.mode=nav.tool;nav.field="";
+    nav.screenPlane=false;
+    nav.axis=pick_axis(nav,x,y);
+    if(middle){nav.axis=0;nav.mode="Pan";nav.button=4;}
+    else if(alt){
+        nav.axis=0;nav.mode="Orbit";
+        if(nav.rotationLocked){nav.mode="Pan";}
+        else{
+            // Pan and wheel zoom offset the projected pivot. Transfer that
+            // offset to a fixed world target before orbiting so that the
+            // centre of the view stays put, rather than circling a stale ID.
+            nav.last_x=nav.fly_x;nav.last_y=nav.fly_y;nav.last_z=nav.fly_z;
+            if(nav.camera.zoom>0.0 && (nav.x!=0 || nav.y!=0)){
+                let u=(nav.x as float64)/nav.camera.zoom;
+                let v=(nav.y as float64)/nav.camera.zoom;
+                let s=Math.Sin(angle);let c=Math.Cos(angle);
+                let norm=nav.rise*nav.rise+nav.up*nav.up;
+                nav.fly_x-=c*u+s*nav.rise*v/norm;
+                nav.fly_y+=nav.up*v/norm;
+                nav.fly_z+=s*u-c*nav.rise*v/norm;
+                nav.x=0;nav.y=0;
+            }
+        }
+    }
+    if(nav.mode=="Rotate"){
+        nav.field="yaw";
+        nav.pointer=Math.Atan2(((y-nav.cy) as float64)/ring_ratio(nav),(x-nav.cx) as float64);
+    }
+    if(nav.mode=="Move"){nav.field="position";nav.values=src.parts(n.worldPosition);}
+    if(nav.mode=="Scale"){nav.field="scale";nav.values=src.parts(n.worldScale);}
+}
+// Quantize only the authored preview, never the gesture accumulator.
+// Keep the established four-place free drag but don't truncate a snapped
+// offset or a radian increment to four places.
+fn quantized(x:float64,min:float64,precise:bool)->float64{
+    var units=10000.0;
+    if(precise){units=10000000000.0;}
+    return Math.Round(Math.Max(min,Math.Min(x,10000.0))*units)/units;
+}
+fn moved(p:snap.Settings,origin:float64,delta:float64,constrainedMove:bool)->float64{
+    // A mathematically perpendicular axis can have a tiny residual
+    // sin/cos projection. It must not align an unrelated coordinate.
+    if(p.enabled && !p.ctrl && Math.Abs(delta)<0.0000001){return origin;}
+    let value=snap.move(p,origin,delta);
+    if(value==origin){return origin;}
+    if(constrainedMove && Math.Abs(value)>10000.0){return value;}
+    return quantized(value,-10000.0,p.enabled!=p.ctrl);
+}
+fn scaled(p:snap.Settings,origin:float64,delta:float64)->float64{
+    let factor=snap.multiplier(p,delta);
+    if(factor==1.0){return origin;}
+    return quantized(origin*factor,0.0001,p.ctrl);
+}
+// Shared by the active handle and group followers. Avoid exponent notation
+// and binary roundoff tails in authored JSON (values bounded by 10000).
+pub fn transform_word(value:float64)->string{
+    let units=Math.Round(Math.Abs(value)*10000000000.0) as int64;
+    var sign="";
+    if(value<0.0 && units!=0){sign="-";}
+    let whole=sign+ToString(units/10000000000);
+    let remainder=units%10000000000;
+    if(remainder==0){return whole;}
+    let digits=ToString(10000000000+remainder);
+    var end:int32=10;
+    while(digits.Substr(end,1)=="0"){end-=1;}
+    return whole+"."+digits.Substr(1,end);
+}
+// Local and view planes have no absolute world grid. Snap signed distances
+// first, then rotate the result once. Snapping each world component here
+// would leave the chosen line or plane, particularly for diagonal axes.
+fn distance(p:snap.Settings,delta:float64)->float64{
+    if(Math.Abs(delta)<0.0000001){return 0.0;}
+    return snap.move(p,0.0,delta);
+}
+fn constrained(origin:float64,delta:float64)->float64{
+    if(Math.Abs(delta)<0.00000000005){return origin;}
+    return Math.Round((origin+delta)*10000000000.0)/10000000000.0;
+}
+fn transform(nav:Navigation,n:Item,mx:float64,my:float64,mz:float64)->string{
+    let values=nav.values;
+    let a=num(values,0);let b=num(values,1);let c=num(values,2);
+    var x=a;var y=b;var z=c;
+    if(nav.mode=="Scale"){
+        if(mx!=0.0){x=scaled(nav.snap,a,mx);}
+        if(my!=0.0){y=scaled(nav.snap,b,my);}
+        if(mz!=0.0){z=scaled(nav.snap,c,mz);}
+        n.sx=x;n.sy=y;n.sz=z;
+    }else{
+        if(nav.screenPlane || (nav.localAxes && nav.axis>0)){
+            let u=distance(nav.snap,mx);let v=distance(nav.snap,my);
+            var w=distance(nav.snap,mz);
+            var angle=nav.yaw;
+            if(nav.screenPlane){
+                // u = camera right; v = camera down. The legacy orthographic
+                // up/rise pair isn't exactly unit length.
+                let k=v/(nav.rise*nav.rise+nav.up*nav.up);
+                angle=nav.origin_angle;w=nav.rise*k;y=constrained(b,-nav.up*k);
+            }else{y=constrained(b,v);}
+            let cs=Math.Cos(angle);let sn=Math.Sin(angle);
+            x=constrained(a,cs*u+sn*w);z=constrained(c,cs*w-sn*u);
+        }else{
+            if(mx!=0.0){x=moved(nav.snap,a,mx,nav.axis>0);}
+            if(my!=0.0){y=moved(nav.snap,b,my,nav.axis>0);}
+            if(mz!=0.0){z=moved(nav.snap,c,mz,nav.axis>0);}
+        }
+        // A partial clamp would change the direction of a constrained drag.
+        if(Math.Abs(x)>10000.0 || Math.Abs(y)>10000.0 || Math.Abs(z)>10000.0){
+            x=a;y=b;z=c;
+        }
+        n.px=nav.px+(x-a);n.py=nav.py+(y-b);n.pz=nav.pz+(z-c);
+    }
+    if(x==a && y==b && z==c){return "";}
+    var vx=values.Get(0);var vy=values.Get(1);var vz=values.Get(2);
+    if(x!=a){vx=transform_word(x);}
+    if(y!=b){vy=transform_word(y);}
+    if(z!=c){vz=transform_word(z);}
+    return vx+","+vy+","+vz;
+}
+// Rotate the original orthographic elevation basis as a pair. At zero
+// offset this preserves the original framing exactly. Keep both projected
+// unit vectors away from zero for legacy free navigation. Axis views
+// deliberately reach the poles; preserve this basis on cancel/lens changes.
+fn tilt(nav:Navigation,value:float64){
+    if(nav.fullElevation){
+        let base=Math.Atan2(0.46,0.89);
+        let pole=1.5707963267948966;
+        let elevation=Math.Min(pole,Math.Max(-pole,base+value));
+        nav.pitch=elevation-base;
+        nav.rise=Math.Sin(elevation);nav.up=Math.Cos(elevation);
+        if(Math.Abs(elevation)>pole-0.00000001){nav.up=0.0;}
+        return;
+    }
+    if(nav.perspective){
+        // Offset from the original 27-degree downward view. Perspective
+        // can look above the horizon; only pole flips are disallowed.
+        nav.pitch=Math.Max(-1.95,Math.Min(1.01,value));
+        let elevation=Math.Atan2(0.46,0.89)+nav.pitch;
+        nav.rise=Math.Sin(elevation);nav.up=Math.Cos(elevation);
+        return;
+    }
+    nav.pitch=Math.Min(0.85,Math.Max(-0.28,value));
+    let s=Math.Sin(nav.pitch);let c=Math.Cos(nav.pitch);
+    nav.rise=0.46*c+0.89*s;
+    nav.up=0.89*c-0.46*s;
+}
+fn invalidate_projection(nav:Navigation){
+    // Reject queued hits on a stale lens until the next presentation.
+    nav.id="";nav.camera.zoom=0.0;
+    nav.slopeX=0.0;nav.slopeY=0.0;
+}
+// Preserve the current pivot, pan, zoom and independent selection lock.
+pub fn look(nav:Navigation,yaw:float64,elevation:float64,free:bool){
+    if(nav.drag || nav.rotationLocked){return;}
+    nav.angle=yaw;
+    nav.fullElevation=!free;
+    if(free){tilt(nav,0.0);}
+    else{tilt(nav,elevation-Math.Atan2(0.46,0.89));}
+    invalidate_projection(nav);
+}
+pub fn set_lens(nav:Navigation,mode:int64){
+    if(nav.drag || mode<0 || mode>2 || mode==nav.lensMode){return;}
+    nav.lensMode=mode;
+    if(nav.perspective){invalidate_projection(nav);}
+}
+pub fn projection(nav:Navigation,perspective:bool){
+    if(nav.drag || nav.perspective==perspective){return;}
+    nav.perspective=perspective;
+    tilt(nav,nav.pitch);
+    invalidate_projection(nav);
+}
+pub fn motion(nav:Navigation,n:Item,x:int64,y:int64,release:bool,cancel:bool)->string{
+    if(!nav.drag){return "";}
+    if(cancel || (nav.field!="" && (!n.activeInHierarchy || n.hidden || nav.id!=n.id))){
+        nav.drag=false;nav.x=nav.old_x;nav.y=nav.old_y;nav.angle=nav.origin_angle;tilt(nav,nav.origin_pitch);
+        if(nav.mode=="Orbit"){nav.fly_x=nav.last_x;nav.fly_y=nav.last_y;nav.fly_z=nav.last_z;}
+        if(nav.id==n.id){
+            if(nav.mode=="Rotate"){n.s=Math.Sin(nav.yaw);n.c=Math.Cos(nav.yaw);}
+            if(nav.mode=="Move" || nav.mode=="Scale"){transform(nav,n,0.0,0.0,0.0);}
+        }
+        return "";
+    }
+    if(release){nav.drag=false;}
+    let dx=(x-nav.start_x) as float64;let dy=(y-nav.start_y) as float64;
+    if(nav.mode=="Pan"){
+        nav.x=Math.Imax(-10000000,Math.Imin(10000000,nav.old_x+x-nav.start_x));
+        nav.y=Math.Imax(-10000000,Math.Imin(10000000,nav.old_y+y-nav.start_y));
+        return "";
+    }
+    if(nav.mode=="Orbit"){
+        nav.angle=nav.origin_angle+dx*0.009;
+        tilt(nav,nav.origin_pitch+dy*0.006);
+        return "";
+    }
+    if(nav.mode=="Rotate"){
+        var rotation=dx/nav.units;
+        if(nav.axis==2){
+            let rx=(x-nav.cx) as float64;let ry=((y-nav.cy) as float64)/ring_ratio(nav);
+            if(rx*rx+ry*ry>64.0){
+                let pointer=Math.Atan2(ry,rx);
+                var delta=nav.pointer-pointer;
+                if(delta>3.141592653589793){delta-=6.283185307179586;}
+                if(delta< -3.141592653589793){delta+=6.283185307179586;}
+                nav.turn+=delta;nav.pointer=pointer;
+            }
+            rotation=nav.turn;
+        }
+        rotation=snap.rotation(nav.snap,rotation);
+        var yaw=nav.yaw;
+        if(Math.Abs(rotation)>0.0000001){yaw=quantized(nav.yaw+rotation,-10000.0,nav.snap.ctrl);}
+        n.s=Math.Sin(yaw);n.c=Math.Cos(yaw);
+        if(yaw==nav.yaw){return "";}
+        return transform_word(yaw);
+    }
+    if(nav.mode=="Move" && nav.screenPlane){
+        return transform(nav,n,dx/nav.units,dy/nav.units,0.0);
+    }
+    if(nav.mode=="Move" && nav.axis>=4){
+        var focal=0.0;
+        if(nav.perspective){focal=nav.camera.eye.f;}
+        let delta=planes.solve(nav.faces,nav.axis,dx,dy,nav.units,focal);
+        if(!delta.valid){return transform(nav,n,0.0,0.0,0.0);}
+        return transform(nav,n,delta.x,delta.y,delta.z);
+    }
+    if(nav.axis>0){
+        let a=ax(nav,nav.axis);let b=ay(nav,nav.axis);
+        // Invert the projected axis by orthogonal projection. Scaling is
+        // relative to the on-screen size of the handle, not world units.
+        var delta=(dx*a+dy*b)/((a*a+b*b)*nav.units);
+        if(nav.perspective && nav.mode=="Move"){
+            // Invert the perspective divide relative to the drag origin.
+            let fraction=delta*toward(nav,nav.axis)*nav.units/nav.camera.eye.f;
+            if(1.0+fraction<=0.05){return transform(nav,n,0.0,0.0,0.0);}
+            delta/=1.0+fraction;
+        }
+        if(nav.mode=="Scale"){delta=(dx*a+dy*b)/(Math.Sqrt(a*a+b*b)*arm(nav.axis));}
+        if(Math.Abs(delta)<0.0000001){delta=0.0;}
+        if(nav.axis==1){return transform(nav,n,delta,0.0,0.0);}
+        if(nav.axis==2){return transform(nav,n,0.0,delta,0.0);}
+        return transform(nav,n,0.0,0.0,delta);
+    }
+    if(nav.mode=="Scale"){
+        let scale=(dx-dy)/nav.units;
+        return transform(nav,n,scale,scale,scale);
+    }
+    if(nav.perspective || Math.Abs(nav.up)<0.15){
+        // Top and bottom views have no projected vertical world axis.
+        let s=Math.Sin(nav.angle);let c=Math.Cos(nav.angle);
+        return transform(nav,n,(c*dx+s*nav.rise*dy)/nav.units,-nav.up*dy/nav.units,(-s*dx+c*nav.rise*dy)/nav.units);
+    }
+    return transform(nav,n,Math.Cos(nav.angle)*dx/nav.units,-dy/(nav.up*nav.units),-Math.Sin(nav.angle)*dx/nav.units);
+}
+// Keep camera movement independent of the selected node (if any). In this
+// orthographic view W/S move over the ground, since translating purely along
+// the optical axis would result in no visible movement.
+pub fn fly_start(nav:Navigation,angle:float64,x:int64,y:int64,now:int64){
+    if(nav.drag || !inside(nav,x,y)){return;}
+    nav.start_x=x;nav.start_y=y;nav.angle=angle;nav.origin_angle=angle;nav.origin_pitch=nav.pitch;
+    nav.last_x=nav.fly_x;nav.last_y=nav.fly_y;nav.last_z=nav.fly_z;
+    nav.oldSpeed=nav.speed;
+    nav.mode="Fly";if(nav.rotationLocked){nav.mode="Pan";nav.old_x=nav.x;nav.old_y=nav.y;}
+    nav.button=2;nav.drag=true;nav.axis=0;nav.field="";nav.sample_ms=now;
+    nav.zoomFactor=1.0;
+}
+pub fn fly_stop(nav:Navigation,cancel:bool){
+    if(!nav.drag || (nav.mode!="Fly" && nav.mode!="Dolly")){return;}
+    if(cancel){
+        nav.angle=nav.origin_angle;tilt(nav,nav.origin_pitch);
+        nav.fly_x=nav.last_x;nav.fly_y=nav.last_y;nav.fly_z=nav.last_z;
+        nav.speed=nav.oldSpeed;
+        nav.zoomFactor=1.0;
+    }
+    nav.drag=false;nav.sample_ms=0;
+}
+fn limit_offset(value:float64)->float64{return Math.Max(-20000.0,Math.Min(20000.0,value));}
+pub fn wheel_speed(nav:Navigation,steps:int64){
+    if(!nav.drag || nav.mode!="Fly" || !nav.perspective){return;}
+    let n=Math.Imin(32,Math.Imax(-32,steps)) as float64;
+    nav.speed=Math.Min(256.0,Math.Max(0.0625,nav.speed*Math.Exp(n*0.17328679513998632)));
+}
+fn translate(nav:Navigation,angle:float64,side:float64,height:float64,forward:float64){
+    let s=Math.Sin(angle);let c=Math.Cos(angle);
+    var flat=forward;
+    var vertical=height;
+    if(nav.perspective){flat=forward*nav.up;vertical-=forward*nav.rise;}
+    nav.fly_x=limit_offset(nav.fly_x+side*c-flat*s);
+    nav.fly_y=limit_offset(nav.fly_y+vertical);
+    nav.fly_z=limit_offset(nav.fly_z-side*s-flat*c);
+}
+pub fn walk(nav:Navigation,angle:float64,key:int64,boost:bool){
+    var step=nav.speed*0.04;
+    if(boost){step*=4.0;}
+    if(key==37){translate(nav,angle,-step,0.0,0.0);}
+    if(key==39){translate(nav,angle,step,0.0,0.0);}
+    if(key==38){translate(nav,angle,0.0,0.0,step);}
+    if(key==40){translate(nav,angle,0.0,0.0,-step);}
+}
+pub fn fly_step(nav:Navigation,x:int64,y:int64,now:int64,side:int64,height:int64,forward:int64,boost:bool){
+    if(!nav.drag){return;}
+    if(nav.mode=="Dolly"){
+        // Relative zoom from drag start; accumulate finite deltas to avoid
+        // a jump when Shift changes state in the middle of the gesture.
+        var speed=0.006;
+        if(boost){speed=0.018;}
+        let delta=((x-nav.start_x-y+nav.start_y) as float64)*speed;
+        let factor=nav.zoomFactor*Math.Exp(Math.Min(4.0,Math.Max(-4.0,delta)));
+        nav.zoomFactor=Math.Max(0.04,Math.Min(32.0,nav.dragZoom*factor))/nav.dragZoom;
+        nav.start_x=x;nav.start_y=y;
+        return;
+    }
+    if(nav.mode!="Fly"){return;}
+    let elapsed=Math.Min(0.05,(Math.Imax(0,now-nav.sample_ms) as float64)*0.001);
+    nav.sample_ms=now;
+    let prevAngle=nav.angle;
+    let prevRise=nav.rise;let prevUp=nav.up;
+    nav.angle=nav.origin_angle+((x-nav.start_x) as float64)*0.006;
+    if(nav.perspective){nav.angle=nav.origin_angle-((x-nav.start_x) as float64)*0.006;}
+    tilt(nav,nav.origin_pitch+((y-nav.start_y) as float64)*0.005);
+    if(nav.perspective && nav.camera.zoom>0.0 && (nav.angle!=prevAngle || nav.rise!=prevRise)){
+        // Orbit moves the eye around a pivot. For RMB compensate the
+        // pivot by the opposite arc, keeping the world-space eye fixed.
+        let k=1.0/nav.camera.zoom;
+        let r=nav.camera.eye.f*k;
+        let a=(nav.x as float64)*k;let b=(nav.y as float64)*k;
+        let before=r*prevUp-b*prevRise;
+        let after=r*nav.up-b*nav.rise;
+        let ds=Math.Sin(prevAngle)-Math.Sin(nav.angle);
+        let dc=Math.Cos(prevAngle)-Math.Cos(nav.angle);
+        nav.fly_x=limit_offset(nav.fly_x+before*Math.Sin(prevAngle)-after*Math.Sin(nav.angle)-a*dc);
+        nav.fly_y=limit_offset(nav.fly_y+r*(prevRise-nav.rise)+b*(prevUp-nav.up));
+        nav.fly_z=limit_offset(nav.fly_z+before*Math.Cos(prevAngle)-after*Math.Cos(nav.angle)+a*ds);
+    }
+    if(elapsed==0.0 || (side==0 && height==0 && forward==0)){return;}
+    let dx=side as float64;let dy=height as float64;let dz=forward as float64;
+    var move=nav.speed*elapsed/Math.Sqrt(dx*dx+dy*dy+dz*dz);
+    if(boost){move*=4.0;}
+    translate(nav,nav.angle,move*dx,move*dy,move*dz);
+}
+fn held(key:int64)->bool{return mouse.held(key);}
+fn direction(pos:int64,neg:int64)->int64{
+    var d:int64=0;
+    if(held(pos)){d+=1;}
+    if(held(neg)){d-=1;}
+    return d;
+}
+pub fn begin_drag(nav:Navigation,v:gui.Ui,n:Item,angle:float64){
+    if(v.key==516){
+        fly_start(nav,angle,v.host.x,v.host.y,Time.NowMs());
+        if(nav.drag && pressed(18)){nav.mode="Dolly";}
+    }
+    else{
+        start(nav,n,angle,v.host.x,v.host.y,v.key==519,pressed(18));
+        if(nav.drag && nav.mode=="Move" && nav.axis==0 && pressed(16)){nav.screenPlane=true;}
+    }
+    if(nav.drag){
+        mouse.capture(v);
+        if(nav.button==1){gui.drag_samples(v,true);}
+    }
+}
+pub fn update_drag(nav:Navigation,v:gui.Ui,n:Item,cancel:bool)->string{
+    let pos=v.host.rect;
+    // Do not release another window's capture, and never commit on blur.
+    let owner=mouse.owns(v);
+    let sampled=nav.button==1 && (v.key==512 || v.key==514);
+    let abort=cancel || v.close || !owner || v.width!=nav.width || v.height!=nav.height ||
+        !mouse.foreground(v) ||
+        (!sampled && (!mouse.cursor(v,pos)));
+    if(nav.mode=="Fly" || nav.mode=="Dolly"){
+        if(abort || v.key==517 || !held(2)){
+            // WM_RBUTTONUP may be the only sample after a rapid flick.
+            // Restore the whole transaction on lost capture, not just Esc.
+            if(!abort && v.key==517){
+                var rx=v.host.x;var ry=v.host.y;
+                if(rx>=32768){rx-=65536;}
+                if(ry>=32768){ry-=65536;}
+                fly_step(nav,rx,ry,Time.NowMs(),0,0,0,held(16));
+            }
+            fly_stop(nav,abort);
+            if(owner){mouse.release();}
+        }else{
+            if(v.wheel!=0){wheel_speed(nav,v.wheel);}
+            fly_step(nav,Ptr.LoadI32(pos),Ptr.LoadI32(Ptr.Add(pos,4)),Time.NowMs(),
+                direction(68,65),direction(69,81),direction(87,83),held(16));
+        }
+        return "";
+    }
+    var x=Ptr.LoadI32(pos);var y=Ptr.LoadI32(Ptr.Add(pos,4));
+    var released=pressed(nav.button)==false;
+    if(sampled){x=v.host.x;y=v.host.y;released=v.key==514;}
+    if(nav.button==2 && v.key==517){released=true;}
+    let value=motion(nav,n,x,y,released,abort);
+    if(!nav.drag){
+        nav.sample_ms=0;
+        if(nav.button==1){gui.drag_samples(v,false);}
+        if(owner){mouse.release();}
+    }
+    return value;
+}

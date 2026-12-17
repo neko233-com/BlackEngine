@@ -1,0 +1,503 @@
+import "host.wang" as host;
+import "local.wang" as lang;
+import gui;
+import "scene_tools.wang" as orientation;
+@version("1")
+
+pub class Button {
+    id:string; color:int64; action:string; en:string; zh:string; zone:string;
+    parent:int32; hasItems:bool;
+}
+pub class Tools {
+    items:List<Button>; revision:string; pending:string; usable:bool;
+    labels:List<string>; actions:List<string>;
+    groupItems:List<Button>; groupKeys:List<string>;
+    anchorX:int64; anchorY:int64;
+    feed:host.TaskHandle; sync:host.TaskHandle; duo_mode:string;
+}
+pub fn tools()->Tools{
+    let items:List<Button> = List.New();
+    let labels:List<string> = List.New();
+    let actions:List<string> = List.New();
+    let groupItems:List<Button> = List.New();
+    let groupKeys:List<string> = List.New();
+    return new Tools{items:items,revision:"",pending:"",usable:false,labels:labels,actions:actions,
+        groupItems:groupItems,groupKeys:groupKeys,anchorX:0,anchorY:0,feed:host.task(),sync:host.task(),duo_mode:""};
+}
+fn clear_menu(t:Tools){
+    t.labels.Clear();t.actions.Clear();t.groupItems.Clear();t.groupKeys.Clear();
+}
+fn matches(id:string,alphabet:string)->bool{
+    if(id.Len()==0){return false;}
+    var i:int32=0;
+    while(i<id.Len()){
+        if(alphabet.IndexOf(id.Substr(i,1))<0){return false;}
+        i+=1;
+    }
+    return true;
+}
+fn tint(key:string)->int64{
+    if(key=="green"){return 0x284334;}
+    if(key=="blue"){return 0x253f56;}
+    if(key=="gold"){return 0x493c29;}
+    if(key=="neutral"){return 0x383838;}
+    return 0;
+}
+fn valid(a:string)->bool{
+    if(a.StartsWith("node") && a.Len()>4 && a.Len()<14){return matches(a.Substr(4,a.Len()-4),"0123456789");}
+    return a=="Find" || a=="Scene" || a=="Game" || a=="Project" || a=="Console" || a=="Identity" || a=="Devices" || a=="Run";
+}
+pub fn parse(t:Tools,text:string)->bool{
+    // Retain the last layout on error but never use its commands or choices.
+    t.usable=false;t.pending="";clear_menu(t);
+    if(text.Len()>65536 || !text.StartsWith("BEUI1\n")){return false;}
+    var body=text;
+    if(body.EndsWith("\n")){body=body.Substr(0,body.Len()-1);}
+    let rows=body.Split("\n");
+    if(rows.Len()<2 || rows.Len()>129){return false;}
+    let list:List<Button> = List.New();
+    var i:int32=1;
+    while(i<rows.Len()){
+        let row=rows.Get(i).Split("\t");
+        if(row.Len()!=5 && row.Len()!=6){return false;}
+        var zone="top";
+        if(row.Len()==6){zone=row.Get(5);}
+        let laneZone=zone=="top" || zone=="left" || zone=="right" || zone=="scene" || zone=="game" || zone=="inspector";
+        let code=row.Get(2);
+        var parentId="";
+        if(code=="Dropdown"){
+            if(row.Len()!=6 || !laneZone){return false;}
+        }else{
+            if(!valid(code)){return false;}
+            if(zone.StartsWith("group:") && zone.Len()>6){parentId=zone.Substr(6,zone.Len()-6);}
+            else if(!laneZone && zone!="menu" && zone!="hidden"){return false;}
+        }
+        let id=row.Get(0);
+        let color=tint(row.Get(1));
+        let en=row.Get(3);let zh=row.Get(4);
+        let letters="abcdefghijklmnopqrstuvwxyz";
+        if(id.Len()<1 || id.Len()>32 || !matches(id.Substr(0,1),letters) || !matches(id,letters+"0123456789_") ||
+        color==0 || en.Trim()=="" || zh.Trim()=="" || en.Len()>40 || zh.Len()>40){return false;}
+        // Resolve membership only against prior declarations, not a previous
+        // snapshot. Children need not be contiguous with their parent.
+        var parent:int32=-1;
+        var j:int32=0;
+        while(j<list.Len()){
+            let earlier=list.Get(j);
+            if(earlier.id==id){return false;}
+            if(earlier.id==parentId && earlier.action=="Dropdown"){
+                parent=j;earlier.hasItems=true;
+            }
+            j+=1;
+        }
+        if(parentId!="" && parent<0){return false;}
+        list.Push(new Button{id:id,color:color,action:code,en:en,zh:zh,zone:zone,parent:parent,hasItems:false});
+        i+=1;
+    }
+    i=0;
+    while(i<list.Len()){
+        let b=list.Get(i);
+        if(b.action=="Dropdown" && !b.hasItems){return false;}
+        i+=1;
+    }
+    t.items=list;t.usable=true;
+    return true;
+}
+// Decode the exact bounded, single-link snapshot; do not reopen a path
+// that could have been replaced between validation and parsing.
+fn decode(b:host.Blob)->string{
+    if(Ptr.CallI32(Ptr.Resolve("kernel32.dll","MultiByteToWideChar"),65001,8,b.data,b.size,0,0)==0){return "";}
+    var i:int64=0;
+    while(i<b.size){
+        let c=Ptr.LoadU8(Ptr.Add(b.data,i));
+        if((c<32 && c!=10 && c!=9) || c==127){return "";}
+        i+=1;
+    }
+    var text="";
+    i=0;
+    while(i<b.size){
+        var stop=Math.Imin(b.size,i+4000);
+        while(stop<b.size && Ptr.LoadU8(Ptr.Add(b.data,stop))/64==2){stop-=1;}
+        let end=Ptr.Add(b.data,stop);let saved=Ptr.LoadI32(end);
+        Ptr.StoreI32(end,0);
+        text+=Ptr.ReadCstr(Ptr.Add(b.data,i));
+        Ptr.StoreI32(end,saved);i=stop;
+    }
+    return text;
+}
+pub fn refresh(t:Tools,root:string)->int64{
+    let path=root+"/Editor/toolbar.beui";
+    if(!host.safe(path)){
+        if(t.revision==""){return 0;}
+        t.items.Clear();t.usable=false;t.revision="";t.pending="";clear_menu(t);
+        return 1;
+    }
+    let b=host.bounded_snapshot(path,65536,true,1);
+    var text="";
+    if(!Ptr.IsNull(b.data)){text=decode(b);Ptr.Free(b.data);}
+    let digest=Crypto.Sha256(text);
+    if(digest==t.revision){return 0;}
+    t.revision=digest;
+    t.pending="";t.usable=false;
+    if(!parse(t,text)){return -1;}
+    return 1;
+}
+pub fn command(t:Tools,id:string)->bool{
+    if(!t.usable){return false;}
+    var i:int32=0;
+    while(i<t.items.Len()){
+        let b=t.items.Get(i);
+        if(b.id==id){return b.action=="Run" && b.zone!="hidden";}
+        i+=1;
+    }
+    return false;
+}
+pub fn action(b:Button)->string{
+    if(b.action=="Run"){return "execute:"+b.id;}
+    if(b.action=="Dropdown"){return "group:"+b.id;}
+    return b.action;
+}
+pub fn group_title(t:Tools,group:string,zh:bool)->string{
+    if(!t.usable || !group.StartsWith("group:")){return "";}
+    var i:int32=0;
+    while(i<t.items.Len()){
+        let b=t.items.Get(i);
+        if(b.action=="Dropdown" && action(b)==group){return lang.pick(zh,b.zh,b.en);}
+        i+=1;
+    }
+    return "";
+}
+// Resolve the actual previous-frame hit rather than recomputing lane widths
+// from a mouse coordinate, especially when a service indicator is visible.
+pub fn anchor(t:Tools,v:gui.Ui,group:string)->bool{
+    if(group_title(t,group,false)==""){return false;}
+    var i:int32=v.hits.Len()-1;
+    while(i>=0){
+        let r=v.hits.Get(i);
+        if(r.id==group){t.anchorX=r.x;t.anchorY=r.y+r.h;return true;}
+        i-=1;
+    }
+    return false;
+}
+fn add(t:Tools,group:string,section:string,code:string,label:string){
+    if(group=="All" || section==group){t.actions.Push(code);t.labels.Push(label);}
+}
+pub fn populate(t:Tools,group:string,zh:bool){
+    clear_menu(t);
+    if(group=="Dock"){
+        add(t,group,"Dock","Project",lang.pick(zh,"项目","Project")+"      Ctrl+5");
+        add(t,group,"Dock","Console",lang.pick(zh,"控制台","Console")+"      Ctrl+Shift+C");
+        add(t,group,"Dock","Performance",lang.pick(zh,"性能分析","Performance Debugger")+"      Ctrl+7");
+        add(t,group,"Dock","Agent","Agent");
+        add(t,group,"Dock","BindIDE",lang.pick(zh,"关联外部编辑器…","External Script Editor…"));
+        add(t,group,"Dock","Identity",lang.pick(zh,"应用标识与版本","Player Settings"));
+        add(t,group,"Dock","MaxDock",lang.pick(zh,"最大化 / 还原","Maximize / Restore")+"      Shift+Space");
+        return;
+    }
+    let scoped=group.StartsWith("group:");
+    if(scoped && !t.usable){return;}
+    var i:int32=0;
+    while(t.usable && i<t.items.Len()){
+        let b=t.items.Get(i);
+        i+=1;
+        if(b.zone=="hidden" || b.action=="Dropdown"){continue;}
+        if(scoped && b.zone!=group){continue;}
+        var title=lang.pick(zh,b.zh,b.en);
+        if(!scoped && b.parent>=0){
+            let p=t.items.Get(b.parent);
+            title=lang.pick(zh,p.zh,p.en)+" / "+title;
+        }
+        let label=title+"      /      Editor · "+b.id;
+        if(scoped){
+            t.groupItems.Push(b);
+            t.groupKeys.Push(b.en+" "+b.zh+" "+b.id);
+            add(t,group,group,action(b),label);
+        }else{add(t,group,"Tools",action(b),label);}
+    }
+    if(scoped){return;}
+    add(t,group,"File","Save",lang.pick(zh,"保存","Save")+"      Ctrl+S");
+    add(t,group,"File","Reload",lang.pick(zh,"从磁盘重载","Reload from disk"));
+    add(t,group,"File","Identity",lang.pick(zh,"应用标识与版本","Player settings"));
+    add(t,group,"File","BuildSettings",lang.pick(zh,"构建设置…","Build Settings…")+"      Ctrl+Shift+B");
+    add(t,group,"Edit","ProjectSettings",lang.pick(zh,"项目设置…","Project Settings…")+"      Ctrl+,");
+    add(t,group,"File","Build",lang.pick(zh,"构建","Build")+"      Ctrl+B");
+    add(t,group,"Assets","Project",lang.pick(zh,"项目资源","Project browser")+"      Ctrl+5");
+    add(t,group,"Assets","Sprites",lang.pick(zh,"图片导入与九宫格","Sprite import / 9-slice"));
+    add(t,group,"Edit","PlayMode",lang.pick(zh,"播放 / 停止","Play / Stop")+"      Ctrl+P");
+    add(t,group,"Edit","Pause",lang.pick(zh,"暂停 / 继续","Pause / Resume")+"      Ctrl+Shift+P");
+    add(t,group,"Edit","Step",lang.pick(zh,"单帧","Step")+"      Ctrl+Alt+P");
+    // A blank row or the + button offers creation only. A batch keeps
+    // selection commands, but must not rename just its primary object.
+    let hierarchy=group=="Hierarchy" || group=="HierarchyBatch";
+    var objectGroup="GameObject";
+    if(hierarchy){objectGroup=group;}
+    var createGroup=objectGroup;
+    if(group=="Create"){createGroup=group;}
+    add(t,group,createGroup,"Cube",lang.pick(zh,"新建立方体","Create Cube"));
+    add(t,group,createGroup,"Plane",lang.pick(zh,"新建平面","Create Plane"));
+    add(t,group,createGroup,"Pyramid",lang.pick(zh,"新建棱锥","Create Pyramid"));
+    if(group!="HierarchyBatch"){add(t,group,objectGroup,"Rename",lang.pick(zh,"重命名","Rename")+"      F2");}
+    add(t,group,objectGroup,"Duplicate",lang.pick(zh,"创建副本","Duplicate")+"      Ctrl+D");
+    add(t,group,objectGroup,"Delete",lang.pick(zh,"删除","Delete")+"      Del");
+    if(hierarchy){add(t,group,group,"Focus",lang.pick(zh,"聚焦所选对象","Frame Selected")+"      F");}
+    add(t,group,"GameObject","Pan",lang.pick(zh,"视图平移","View tool")+"      Q");
+    add(t,group,"GameObject","Move",lang.pick(zh,"移动","Move")+"      W");
+    add(t,group,"GameObject","Rotate",lang.pick(zh,"旋转","Rotate")+"      E");
+    add(t,group,"GameObject","Scale",lang.pick(zh,"缩放","Scale")+"      R");
+    add(t,group,"GameObject","Focus",lang.pick(zh,"聚焦所选对象","Frame Selected")+"      F");
+    add(t,group,"Edit","Undo",lang.pick(zh,"撤销","Undo")+"      Ctrl+Z");
+    add(t,group,"Edit","Redo",lang.pick(zh,"重做","Redo")+"      Ctrl+Y");
+    add(t,group,"Edit","SelectVisible",lang.pick(zh,"全选层级搜索结果","Select All Hierarchy Results")+"      Ctrl+A");
+    add(t,group,"Edit","Find",lang.pick(zh,"查找节点","Find node")+"      Ctrl+K");
+    add(t,group,"Edit","Language",lang.pick(zh,"English","简体中文"));
+    add(t,group,"Edit","font:BlackEngine Sans",lang.pick(zh,"字体   /   BlackEngine Sans   黑体","Font   /   BlackEngine Sans"));
+    add(t,group,"Edit","font:BlackEngine Serif",lang.pick(zh,"字体   /   BlackEngine Serif   宋体","Font   /   BlackEngine Serif"));
+    if(group=="Window"){
+        add(t,group,"Window","ProjectSettings",lang.pick(zh,"项目设置…","Project Settings…")+"      Ctrl+,");
+        add(t,group,"Window","BuildSettings",lang.pick(zh,"构建设置…","Build Settings…")+"      Ctrl+Shift+B");
+    }
+    add(t,group,"Window","Layout",lang.pick(zh,"工作区布局…","Workspace Layout…"));
+    add(t,group,"Window","ResetLayout",lang.pick(zh,"还原默认布局","Reset Layout"));
+    add(t,group,"Window","Scene",lang.pick(zh,"场景","Scene")+"      Ctrl+1");
+    add(t,group,"Window","Game",lang.pick(zh,"游戏","Game")+"      Ctrl+2");
+    add(t,group,"Window","Inspector",lang.pick(zh,"检查器","Inspector")+"      Ctrl+3");
+    add(t,group,"Window","Hierarchy",lang.pick(zh,"层级","Hierarchy")+"      Ctrl+4");
+    add(t,group,"Window","Project",lang.pick(zh,"项目","Project")+"      Ctrl+5");
+    add(t,group,"Window","Console",lang.pick(zh,"控制台","Console")+"      Ctrl+Shift+C");
+    add(t,group,"Window","Performance",lang.pick(zh,"性能分析","Performance Debugger")+"      Ctrl+7");
+    add(t,group,"Window","Sprites",lang.pick(zh,"图片导入与九宫格","Sprite import / 9-slice"));
+    add(t,group,"Window","GameSettings",lang.pick(zh,"游戏设置检查器","Game Settings Inspector"));
+    add(t,group,"Window","Devices",lang.pick(zh,"设备模拟","Devices"));
+    add(t,group,"Tools","register",lang.pick(zh,"注册工具栏","Register toolbar")+"      Editor/toolbar.wang");
+    add(t,group,"Component","TransformMenu",lang.pick(zh,"变换操作…","Transform…"));
+    add(t,group,"Component","MaterialMenu",lang.pick(zh,"基础色操作…","Base Color…"));
+    add(t,group,"Component","InspectorSearch",lang.pick(zh,"搜索属性","Find Property")+"      Ctrl+Shift+F");
+    var feed=lang.pick(zh,"启动资源服务器","Start update feed");
+    var sync=lang.pick(zh,"启动联机服务器","Start sync server");
+    if(host.running(t.feed)){feed=lang.pick(zh,"停止资源服务器","Stop update feed");}
+    if(host.running(t.sync)){sync=lang.pick(zh,"停止联机服务器","Stop sync server");}
+    add(t,group,"Tools","Feed",feed+"      http://127.0.0.1:17840/");
+    add(t,group,"Tools","Sync",sync+"      ws://127.0.0.1:17841/sync");
+    // The + menu has no implicit target. Child and group commands require
+    // a selection and also live in GameObject, row menus and command search.
+    add(t,group,createGroup,"Empty",lang.pick(zh,"新建空物体","Create Empty")+"      Ctrl+Shift+N");
+    add(t,group,objectGroup,"EmptyChild",lang.pick(zh,"新建空子物体","Create Empty Child"));
+    add(t,group,objectGroup,"EmptyParent",lang.pick(zh,"新建空父物体","Create Empty Parent")+"      Ctrl+Shift+G");
+    add(t,group,objectGroup,"ToggleActive",lang.pick(zh,"切换对象启用状态","Toggle Active State")+"      Shift+Alt+A");
+    // Append to the object menus and global search, not the project's
+    // command registry or button lanes. Preserve existing menu indices.
+    add(t,group,objectGroup,"ToggleHidden",lang.pick(zh,"隐藏 / 显示所选对象","Hide / Show Selected")+"      H");
+    add(t,group,objectGroup,"Isolate",lang.pick(zh,"隔离所选对象 / 退出隔离","Isolate Selected / Exit Isolation")+"      Shift+H");
+    add(t,group,objectGroup,"TogglePicking",lang.pick(zh,"切换所选对象的拾取权限","Toggle Picking for Selection"));
+    add(t,group,objectGroup,"Visibility",lang.pick(zh,"暂时显示全部 / 恢复可见性","Temporarily Show All / Restore Visibility"));
+    add(t,group,objectGroup,"ShowAll",lang.pick(zh,"显示全部对象","Show All Objects"));
+    add(t,group,objectGroup,"PickAll",lang.pick(zh,"允许拾取全部对象","Allow Picking for All Objects"));
+    // Edit and row context share one registration so All lists each action
+    // exactly once. Keep blank-space creation and project menus unchanged.
+    var rowGroup="Edit";
+    if(hierarchy){rowGroup=group;}
+    add(t,group,rowGroup,"CopyObjects",lang.pick(zh,"复制对象","Copy Objects")+"      Ctrl+C");
+    add(t,group,rowGroup,"PasteObjects",lang.pick(zh,"粘贴对象","Paste Objects")+"      Ctrl+V");
+    add(t,group,rowGroup,"MoveEarlier",lang.pick(zh,"上移一行","Move Up")+"      Ctrl+Up");
+    add(t,group,rowGroup,"MoveLater",lang.pick(zh,"下移一行","Move Down")+"      Ctrl+Down");
+    add(t,group,rowGroup,"CutObjects",lang.pick(zh,"剪切对象","Cut Objects")+"      Ctrl+X");
+    add(t,group,objectGroup,"FirstSibling",lang.pick(zh,"设为第一个同级对象","Set as First Sibling"));
+    add(t,group,objectGroup,"LastSibling",lang.pick(zh,"设为最后一个同级对象","Set as Last Sibling"));
+    // The narrower Edit and context popups reserve a right-hand shortcut
+    // column. Keep full searchable transform names in the wider palette.
+    if(group=="Edit" || hierarchy || group=="All"){
+        var localLabel=lang.pick(zh,"粘贴为子项（局部变换）","Paste as Child (Local)");
+        var worldLabel=lang.pick(zh,"粘贴为子项（世界变换）","Paste as Child (World)");
+        if(group=="All"){
+            localLabel=lang.pick(zh,"粘贴为子项（保留局部变换）","Paste as Child (Keep Local Transform)");
+            worldLabel=lang.pick(zh,"粘贴为子项（保留世界变换）","Paste as Child (Keep World Transform)");
+        }
+        add(t,group,rowGroup,"PasteChildLocal",localLabel+"      Ctrl+Shift+V");
+        add(t,group,rowGroup,"PasteChildWorld",worldLabel);
+    }
+}
+pub fn preview_options(t:Tools,group:string,zh:bool,gameplay:bool){
+    if(group!="Tools" && group!="All"){return;}
+    if(gameplay){
+        add(t,group,"Tools","CodeLive",lang.pick(zh,"代码热更…","Code Live…"));
+        add(t,group,"Tools","Live",lang.pick(zh,"资源热更","Asset Live"));
+    }else{
+        add(t,group,"Tools","Live",lang.pick(zh,"原生预览","Native Live"));
+    }
+    add(t,group,"Tools","Stop",lang.pick(zh,"停止任务","Stop task"));
+    add(t,group,"Tools","Check",lang.pick(zh,"检查","Check"));
+    add(t,group,"Tools","Test",lang.pick(zh,"运行测试","Test"));
+    add(t,group,"Tools","Verify",lang.pick(zh,"验证","Verify"));
+    add(t,group,"Tools","Replay",lang.pick(zh,"回放","Replay"));
+}
+pub fn particle_option(t:Tools,group:string,zh:bool){
+    add(t,group,"Tools","Particles",lang.pick(zh,"粒子检查器…","Particle Inspector…"));
+}
+pub fn mode_title(mode:string,zh:bool)->string{
+    if(mode=="frame"){return lang.pick(zh,"帧同步","Frame sync");}
+    if(mode=="state"){return lang.pick(zh,"状态同步","State sync");}
+    return lang.pick(zh,"独立","Independent");
+}
+fn mode_item(t:Tools,group:string,zh:bool,code:string,mode:string){
+    var prefix="     ";
+    if(mode==t.duo_mode){prefix="●   ";}
+    add(t,group,"Tools",code,prefix+lang.pick(zh,"双开模式   /   ","Duo mode   /   ")+mode_title(mode,zh));
+}
+pub fn duo_options(t:Tools,group:string,zh:bool,demo:string){
+    if(demo!="demo2d" && demo!="demo3d"){return;}
+    mode_item(t,group,zh,"DuoLocal","");
+    mode_item(t,group,zh,"DuoFrame","frame");
+    if(demo=="demo3d"){mode_item(t,group,zh,"DuoState","state");}
+}
+// Only the live menu strip participates. Context menus and the command
+// palette share the action vocabulary, not the strip's keyboard focus.
+pub fn heading_at(hits:List<gui.Hit>,x:int64,y:int64)->string{
+    if(y<0 || y>=22){return "";}
+    var i:int32=0;
+    while(i<hits.Len()){
+        let r=hits.Get(i);
+        if(r.y==0 && r.id.StartsWith("menu:") && x>=r.x && x<r.x+r.w && y<r.h){return r.id;}
+        i+=1;
+    }
+    return "";
+}
+pub fn neighbor(hits:List<gui.Hit>,id:string,back:bool)->string{
+    let items:List<string> = List.New();
+    var at:int32= -1;
+    var i:int32=0;
+    while(i<hits.Len()){
+        let r=hits.Get(i);
+        if(r.y==0 && r.id.StartsWith("menu:")){
+            if(r.id==id){at=items.Len();}
+            items.Push(r.id);
+        }
+        i+=1;
+    }
+    if(at<0){return "";}
+    if(back){return items.Get((at+items.Len()-1)%items.Len());}
+    return items.Get((at+1)%items.Len());
+}
+fn heading(v:gui.Ui,x:int64,w:int64,id:string,label:string){
+    gui.label(v,x,0,w,label,0xdddddd,0x161616);
+    gui.hit(v,"menu:"+id,x,0,w,21);
+}
+// View headers reserve full controls or none: a narrow slot must not turn a
+// named project command into an ambiguous clipped button next to system UI.
+pub fn button_width(b:Button,zh:bool,available:int64)->int64{
+    if(available<56){return 0;}
+    var width:int64=18+b.en.Len()*9;
+    if(zh){width=18+b.zh.Len()*16;}
+    width=Math.Imax(56,width);
+    if(b.action=="Dropdown"){width+=16;}
+    if(b.zone=="scene" || b.zone=="game" || b.zone=="inspector"){
+        if(width>available){return 0;}
+        return width;
+    }
+    return Math.Imin(available,Math.Imin(174,width));
+}
+// Preserve declaration order and keep the transport area untouched. A
+// narrow lane never steals another control; all overflow remains in Tools.
+fn lane(t:Tools,v:gui.Ui,zh:bool,zone:string,left:int64,right:int64,top:int64)->int64{
+    if(right-left<56){return 0;}
+    var used:int64=0;
+    var i:int32=0;
+    while(i<t.items.Len()){
+        let b=t.items.Get(i);i+=1;
+        if(b.zone!=zone){continue;}
+        let name=lang.pick(zh,b.zh,b.en);
+        let x=left+used;
+        let w=button_width(b,zh,right-x);
+        if(w==0){
+            if(x+25<=right && zone=="top"){heading(v,x,25,"Tools","…");}
+            break;
+        }
+        // gui.origin translates both the button and its hit in split views.
+        let y=top;var h:int64=30;
+        var pad:int64=9;var inset:int64=0;
+        if(zone=="top"){h=22;pad=7;inset=1;}
+        var fg:int64=0xe4efeb;
+        if(!t.usable){fg=0x929292;}
+        gui.box(v,x,y+inset,w,h-2*inset,b.color);
+        var textWidth=w-2*pad+2;
+        if(b.action=="Dropdown"){
+            textWidth-=16;
+            let mid=y+h/2;
+            gui.tri(v,x+w-17,mid-2,x+w-7,mid-2,x+w-12,mid+3,fg);
+        }
+        gui.label(v,x+pad,y+Math.Imax(0,(h-24)/2),textWidth,name,fg,b.color);
+        if(t.usable){gui.hit(v,action(b),x,y,w,h);}
+        used+=w+3;
+    }
+    return used;
+}
+pub fn inspector_lane(t:Tools,v:gui.Ui,zh:bool,x:int64,y:int64){
+    // Avoid covering editing, Apply or Save. Tools always lists the overflow.
+    if(y+30<=v.height-76){lane(t,v,zh,"inspector",x,v.width-16,y);}
+}
+pub fn view_lane(t:Tools,v:gui.Ui,zh:bool,zone:string,left:int64,right:int64){
+    if(zone=="scene" || zone=="game"){lane(t,v,zh,zone,left,right,60);}
+}
+pub fn draw(t:Tools,v:gui.Ui,zh:bool,start:int64){
+    gui.box(v,0,0,v.width,24,0x161616);
+    heading(v,12,52,"File",lang.pick(zh,"文件","File"));
+    heading(v,67,55,"Edit",lang.pick(zh,"编辑","Edit"));
+    heading(v,125,70,"Assets",lang.pick(zh,"资源","Assets"));
+    heading(v,198,112,"GameObject",lang.pick(zh,"游戏对象","GameObject"));
+    heading(v,313,106,"Component",lang.pick(zh,"组件","Component"));
+    heading(v,422,65,"Tools",lang.pick(zh,"工具","Tools"));
+    heading(v,490,82,"Window",lang.pick(zh,"窗口","Window"));
+    if(host.running(t.feed)){gui.label(v,595,0,150,"●   HTTP :17840",0x89dbaa,0x161616);}
+    if(host.sync_ready(t.sync)){gui.label(v,750,0,145,"●   WS :17841",0x89dbaa,0x161616);}
+    else if(host.running(t.sync)){gui.label(v,750,0,145,"…   WS :17841",0xf6bd78,0x161616);}
+    var x:int64=578;
+    if(host.running(t.feed) || host.running(t.sync)){x=902;}
+    lane(t,v,zh,"top",x,v.width-8,0);
+    lane(t,v,zh,"left",168,start-4,22);
+    lane(t,v,zh,"right",start+206,v.width-230,22);
+}
+// Hints describe real commands, not the project-supplied button text.
+pub fn hint(id:string,zh:bool)->string{
+    if(id.StartsWith("Orient:") || id=="HandleSpace" || id=="Visibility" || id=="Isolate" || id=="Left" || id=="Right"){return orientation.hint(id,zh);}
+    if(id=="SceneGrid"){return lang.pick(zh,"显示或隐藏网格 · 不改变吸附","Toggle grid display independently of snapping");}
+    if(id=="SnapToggle"){return lang.pick(zh,"自动网格吸附 · Ctrl 临时反转","Grid snapping · hold Ctrl to invert");}
+    if(id=="SnapMenu"){return lang.pick(zh,"网格与吸附设置","Grid and snap settings");}
+    if(id=="SnapMove"){return lang.pick(zh,"移动步长 · Ctrl+[ / Ctrl+]","Move increment · Ctrl+[ / Ctrl+]");}
+    if(id=="SnapRotate"){return lang.pick(zh,"旋转步长（度）","Rotation increment (degrees)");}
+    if(id=="SnapScale"){return lang.pick(zh,"缩放步长","Scale increment");}
+    if(id=="ScaleDrag"){return lang.pick(zh,"拖动调整游戏预览比例 · Esc 取消","Drag to scale Game preview · Esc to cancel");}
+    if(id=="Scale1" || id=="Scale2"){return lang.pick(zh,"选择游戏预览比例","Game preview scale presets");}
+    if(id=="GameOptions"){return lang.pick(zh,"视图、相机与辅助线","Game view, camera and guides");}
+    if(id=="ResizeMiddle"){return lang.pick(zh,"拖动调整层级与项目宽度 · Esc 取消","Resize Hierarchy and Project · Esc to cancel");}
+    if(id=="Pan"){return lang.pick(zh,"平移视图","Hand tool")+"    Q";}
+    if(id=="Move"){return lang.pick(zh,"移动或框选","Move or marquee select")+"    W";}
+    if(id=="Rotate"){return lang.pick(zh,"旋转","Rotate")+"    E";}
+    if(id=="Scale"){return lang.pick(zh,"缩放对象","Scale object")+"    R";}
+    if(id=="Focus"){return lang.pick(zh,"聚焦所选","Frame selected")+"    F";}
+    if(id=="Reset"){return lang.pick(zh,"重置场景视角","Reset Scene view");}
+    if(id=="Projection"){return lang.pick(zh,"切换透视或正交","Toggle perspective / orthographic");}
+    if(id=="Lens"){return lang.pick(zh,"场景镜头","Scene lens");}
+    if(id=="Gizmos"){return lang.pick(zh,"辅助显示","Gizmos");}
+    if(id=="TreeDetails"){return lang.pick(zh,"显示或隐藏 ID、类型与角色","Show or hide ID, Type and Actor columns");}
+    if(id=="PlayMode"){return lang.pick(zh,"运行或停止","Play / Stop")+"    Ctrl+P";}
+    if(id=="Pause"){return lang.pick(zh,"暂停或继续","Pause / Resume")+"    Ctrl+Shift+P";}
+    if(id=="Step"){return lang.pick(zh,"单帧","Step")+"    Ctrl+Alt+P";}
+    if(id=="menu:All"){return lang.pick(zh,"搜索命令","Search commands")+"    Ctrl+Shift+K";}
+    if(id=="ProjectSettings"){return lang.pick(zh,"项目设置","Project Settings")+"    Ctrl+,";}
+    if(id=="BuildSettings"){return lang.pick(zh,"构建设置","Build Settings")+"    Ctrl+Shift+B";}
+    if(id=="Layout"){return lang.pick(zh,"切换、保存或还原布局","Switch, save or restore layouts");}
+    return "";
+}
+pub fn hover_hint(v:gui.Ui,zh:bool)->string{
+    var i=v.hits.Len()-1;
+    while(i>=0){
+        let r=v.hits.Get(i);
+        if(v.host.hover_x>=r.x && v.host.hover_x<r.x+r.w &&
+            v.host.hover_y>=r.y && v.host.hover_y<r.y+r.h){return hint(r.id,zh);}
+        i-=1;
+    }
+    return "";
+}
+pub fn dispose(t:Tools){
+    host.stop(t.feed);host.stop(t.sync);
+    Ptr.Free(t.feed.scratch);Ptr.Free(t.sync.scratch);
+}

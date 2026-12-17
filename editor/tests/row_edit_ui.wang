@@ -1,0 +1,389 @@
+// Disposable project only. Dispatch through our own HWND, GUI queue and
+// production workspace; never synthesize input on the user's desktop.
+import gui;
+import "../src/host.wang" as host;
+import "../src/project.wang" as project;
+import "../src/source.wang" as src;
+import "../src/workspace.wang" as editor;
+@version("1")
+
+let CTRL:int64=32768;
+fn user(name:string)->ptr{return Ptr.Resolve("user32.dll",name);}
+fn pump(s:editor.State,v:gui.Ui){
+    gui.poll(v);
+    Assert(!v.close);
+    editor.event(s,v);
+    editor.tick(s,v,false);
+    Assert(!host.running(s.task) && !s.duo_request && !s.duo_running);
+    if(v.dirty){editor.draw(s,v);}
+}
+fn send(s:editor.State,v:gui.Ui,msg:int64,wp:int64,lp:int64,mods:int64){
+    let old=Ptr.Alloc(256);
+    let keys=Ptr.Alloc(256);
+    Assert(Ptr.CallI32(user("GetKeyboardState"),old)!=0);
+    Ptr.StoreI32(Ptr.Add(keys,16),mods);
+    if(msg==513 || msg==512){Ptr.StoreI32(Ptr.Add(keys,1),128);}
+    if(msg==516){Ptr.StoreI32(Ptr.Add(keys,2),128);}
+    Assert(Ptr.CallI32(user("PostMessageW"),v.host.hwnd,msg,wp,lp)!=0);
+    var i:int32=0;
+    while(i<80){
+        Assert(Ptr.CallI32(user("SetKeyboardState"),keys)!=0);
+        pump(s,v);
+        Assert(Ptr.CallI32(user("SetKeyboardState"),old)!=0);
+        if(v.key==msg || (msg==256 && v.key==wp)){break;}
+        i+=1;
+    }
+    Ptr.Free(old);Ptr.Free(keys);
+    if(i>=80){Panic("No HWND event: "+ToString(msg)+" "+ToString(wp));}
+}
+fn idle(s:editor.State,v:gui.Ui){
+    Assert(!s.rowDrag.active && !s.view.drag && !s.box.active && !v.host.drag_samples);
+    Assert(Ptr.CallI64(user("GetCapture"))==0);
+}
+fn capture(s:editor.State,v:gui.Ui,out:string,tag:string){
+    v.capture_path=out+"/"+tag+".bmp";
+    editor.draw(s,v);
+    Io.Println("GPU "+tag+" first="+ToString(s.first)+" gap="+ToString(s.rowDrag.gap));
+}
+fn ctrl(s:editor.State,v:gui.Ui,k:int64){send(s,v,256,k,1,CTRL);}
+fn choose(s:editor.State,ids:string,active:string){
+    AssertEq(editor.selected_ids(s).Join(","),ids);
+    AssertEq(s.id,active);
+}
+fn order(s:editor.State,prefix:string,index:int32){
+    let d=s.p.scene;
+    Io.Println("rows "+s.ids.Join(",")+" revision="+ToString(d.index));
+    Assert(s.ids.Join(",").StartsWith(prefix+","));
+    Assert(d.index==index && src.rows(d.text).Join("|")==s.nodes.Join("|"));
+}
+fn pos(row:int64,delta:int64)->int64{return 100+(166+row*24+delta)*65536;}
+fn press(s:editor.State,v:gui.Ui,row:int64,id:string,mods:int64){
+    idle(s,v);
+    var flags:int64=1;
+    if(mods==CTRL){flags=9;}
+    send(s,v,513,flags,pos(row,10),mods);
+    AssertEq(v.target,"node"+id);
+    Assert(s.treeFocus && s.first==0);
+}
+fn release(s:editor.State,v:gui.Ui,xy:int64){
+    if(v.host.drag_samples){send(s,v,514,0,xy,0);}
+    else{
+        // Modifier clicks or filtered rows do not subscribe to motion/up.
+        Assert(Ptr.CallI32(user("PostMessageW"),v.host.hwnd,514,0,xy)!=0);
+        pump(s,v);
+    }
+    idle(s,v);
+}
+fn click(s:editor.State,v:gui.Ui,row:int64,id:string,mods:int64){
+    press(s,v,row,id,mods);
+    release(s,v,pos(row,10));
+}
+fn home(s:editor.State,v:gui.Ui){
+    // The initial selected actor may be scrolled into view below row 0.
+    send(s,v,513,1,64+100*65536,0);
+    AssertEq(v.target,"TreeSearch");
+    release(s,v,64+100*65536);
+    send(s,v,256,13,1,0);
+    send(s,v,256,36,1,0);
+    Assert(s.first==0 && s.treeFocus && !s.typing);
+    choose(s,"0","0");
+}
+fn keyboard(s:editor.State,v:gui.Ui){
+    let d=s.p.scene;
+    let base=d.text;
+    click(s,v,0,"0",0);
+    ctrl(s,v,38);choose(s,"0","0");
+    Assert(d.index==0 && d.text==base && d.history.Len()==1);
+    ctrl(s,v,70);
+    Assert(s.typing);
+    send(s,v,258,99,1,0);send(s,v,258,111,1,0);
+    send(s,v,258,114,1,0);send(s,v,258,101,1,0);
+    send(s,v,256,13,1,0);
+    AssertEq(s.tree.query,"core");
+    click(s,v,0,"9",0);
+    ctrl(s,v,38);
+    Assert(!s.rowDrag.active && d.index==0 && d.text==base);
+    send(s,v,256,27,1,0);AssertEq(s.tree.query,"");
+    click(s,v,1,"9",0);
+    click(s,v,3,"11",CTRL);
+    choose(s,"9,11","11");
+    ctrl(s,v,38);
+    order(s,"9,0,11,10,12,13",1);
+    choose(s,"9,11","11");
+    ctrl(s,v,40);
+    order(s,"0,9,10,11,12,13",2);
+    choose(s,"9,11","11");
+    ctrl(s,v,90);
+    order(s,"9,0,11,10,12,13",1);
+    ctrl(s,v,90);
+    AssertEq(d.text,base);choose(s,"9,11","11");
+    Io.Println("PASS keyboard: boundary, disjoint runs, both directions, undo");
+}
+fn sibling_command(s:editor.State,v:gui.Ui,action:string){
+    // Right click the first member without disturbing the active second
+    // member. Drive the menu itself (including off-screen commands).
+    send(s,v,516,2,pos(1,10),0);
+    AssertEq(v.target,"node9");
+    AssertEq(s.kind,"Commands");choose(s,"9,11","11");
+    send(s,v,256,36,1,0);
+    var i:int32=0;
+    while(i<s.picker.index.Len()){
+        let current=s.picker.index.Get(s.picker.selected as int32) as int32;
+        if(s.tools.actions.Get(current)==action){
+            send(s,v,256,13,1,0);
+            AssertEq(s.kind,"");
+            return;
+        }
+        send(s,v,256,40,1,0);
+        i+=1;
+    }
+    Panic("Missing hierarchy menu command: "+action);
+}
+fn siblings(s:editor.State,v:gui.Ui){
+    let d=s.p.scene;
+    let base=d.text;
+    sibling_command(s,v,"FirstSibling");
+    order(s,"9,11,0,10,12,13",1);
+    choose(s,"9,11","11");
+    ctrl(s,v,90);AssertEq(d.text,base);choose(s,"9,11","11");
+    sibling_command(s,v,"LastSibling");
+    order(s,"0,10,12,13",1);
+    Assert(s.shapes.Len()==47 && s.ids.Join(",").EndsWith(",45,46,9,11"));
+    choose(s,"9,11","11");
+    ctrl(s,v,90);AssertEq(d.text,base);choose(s,"9,11","11");
+    home(s,v);
+    Io.Println("PASS context menu: first and last sibling preserve order, primary and undo");
+}
+fn cut(s:editor.State,v:gui.Ui){
+    let d=s.p.scene;
+    let base=d.text;
+    // Select in reverse order. The active member is not the last row in
+    // document order, so a paste cannot infer the primary from the list.
+    click(s,v,3,"11",0);click(s,v,1,"9",CTRL);choose(s,"9,11","9");
+    ctrl(s,v,88);
+    AssertEq(s.cut.ids.Join(","),"9,11");AssertEq(s.cut.active,"9");
+    Assert(d.index==0 && d.text==base && !project.dirty(d));
+    send(s,v,256,27,1,0);
+    Assert(s.cut.ids.Len()==0 && s.copied.Len()==0 && d.index==0 && d.text==base);
+    choose(s,"9,11","9");
+    ctrl(s,v,88);Assert(s.cut.ids.Len()==2);
+    ctrl(s,v,38);Assert(s.cut.ids.Len()==0 && s.copied.Len()==0);
+    order(s,"9,0,11,10,12,13",1);
+    ctrl(s,v,90);AssertEq(d.text,base);choose(s,"9,11","9");
+    Assert(s.cut.ids.Len()==0);
+    ctrl(s,v,88);click(s,v,2,"10",0);
+    AssertEq(s.cut.ids.Join(","),"9,11");
+    ctrl(s,v,67);
+    Assert(s.cut.ids.Len()==0 && s.copied.Len()==1);
+    AssertEq(src.raw(s.copied.Get(0).text,"id"),"10");
+    click(s,v,3,"11",0);click(s,v,1,"9",CTRL);
+    ctrl(s,v,88);
+    Assert(s.copied.Len()==0 && s.cut.ids.Len()==2 && s.cut.active=="9");
+    click(s,v,4,"12",0);choose(s,"12","12");
+    Assert(d.text==base && d.index==0 && s.cut.ids.Len()==2);
+    ctrl(s,v,86);
+    order(s,"0,10,12,9,11,13",1);
+    choose(s,"9,11","9");
+    Assert(s.shapes.Len()==47 && s.cut.ids.Len()==0 && s.copied.Len()==0);
+    AssertEq(src.row(d.text,"9"),src.row(base,"9"));
+    AssertEq(src.row(d.text,"11"),src.row(base,"11"));
+    let moved=d.text;
+    ctrl(s,v,86);Assert(d.index==1 && d.text==moved);
+    ctrl(s,v,90);AssertEq(d.text,base);choose(s,"12","12");
+    ctrl(s,v,89);AssertEq(d.text,moved);choose(s,"9,11","9");
+    ctrl(s,v,90);AssertEq(d.text,base);choose(s,"12","12");
+    Assert(s.cut.ids.Len()==0 && s.copied.Len()==0 && !project.dirty(d));
+    AssertEq(project.read(d.path),base);
+    click(s,v,1,"9",0);click(s,v,3,"11",CTRL);
+    Io.Println("PASS cut: staged, escape, edit invalidation, replacement, move without cloning, destination undo and redo");
+}
+fn drag(s:editor.State,v:gui.Ui,out:string){
+    let d=s.p.scene;
+    let base=d.text;
+    let history=d.history.Len();
+    capture(s,v,out,"before");
+    var mode:int32=0;
+    while(mode<4){
+        // The pointer starts on the non-active member of the group.
+        press(s,v,1,"9",0);choose(s,"9,11","11");
+        Assert(s.rowDrag.active && !s.rowDrag.dragging && v.host.drag_samples);
+        send(s,v,512,1,pos(1,11),0);
+        Assert(!s.rowDrag.dragging);
+        send(s,v,512,1,pos(5,3),0);
+        Assert(s.rowDrag.dragging && s.rowDrag.gap==5 && s.first==0);
+        Assert(d.index==0 && d.text==base && d.history.Len()==history);
+        if(mode==0){
+            capture(s,v,out,"insertion");
+            send(s,v,256,27,1,0);
+            idle(s,v);
+            capture(s,v,out,"escaped");
+        }else if(mode==1){
+            // Out of the tree: the last valid insertion line must not win.
+            release(s,v,v.width-5+280*65536);
+        }else if(mode==2){
+            Assert(Ptr.CallI32(user("ReleaseCapture"))!=0);
+            pump(s,v);idle(s,v);
+        }else{
+            // Last delivered move differs from release. Use the final signed
+            // WM_LBUTTONUP point (before the row with id=13), not the cursor.
+            send(s,v,512,1,pos(2,2),0);
+            Assert(s.rowDrag.gap==2);
+            release(s,v,pos(5,3));
+        }
+        if(mode<3){
+            Assert(d.text==base && d.index==0 && d.history.Len()==history);
+            choose(s,"9,11","11");
+        }
+        mode+=1;
+    }
+    order(s,"0,10,12,9,11,13",1);
+    choose(s,"9,11","11");
+    Assert(d.history.Len()==2 && project.dirty(d));
+    let edited=d.text;
+    capture(s,v,out,"moved");
+    ctrl(s,v,90);AssertEq(d.text,base);choose(s,"9,11","11");
+    ctrl(s,v,89);AssertEq(d.text,edited);choose(s,"9,11","11");
+    // Re-inserting a contiguous group just after itself is not a new edit.
+    press(s,v,3,"9",0);
+    send(s,v,512,1,pos(4,20),0);Assert(s.rowDrag.gap==5);
+    release(s,v,pos(4,20));
+    Assert(d.history.Len()==2 && d.index==1 && d.text==edited);
+    choose(s,"9,11","11");
+    AssertEq(project.read(d.path),base);
+    Io.Println("PASS drag: preview, escape, outside, capture loss, release, no-op, undo and redo");
+}
+fn paste(s:editor.State,v:gui.Ui,out:string){
+    let d=s.p.scene;
+    let base=project.read(d.path);
+    ctrl(s,v,67);
+    Assert(d.index==1 && s.copied.Len()==2);
+    AssertEq(src.str(s.copied.Get(0).text,"name"),"core");
+    AssertEq(src.str(s.copied.Get(1).text,"name"),"side");
+    click(s,v,3,"9",0);
+    choose(s,"9","9");
+    send(s,v,256,113,1,0);Assert(s.rowRename && s.select_all);
+    send(s,v,258,0x5CF0,1,0);send(s,v,256,13,1,0);
+    AssertEq(src.str(src.row(d.text,"9"),"name"),"峰");
+    let prior=d.text;
+    click(s,v,1,"10",0);choose(s,"10","10");
+    ctrl(s,v,86);
+    order(s,"0,10,47,48,12,9,11,13",3);
+    AssertEq(editor.selected_ids(s).Join(","),"47,48");
+    AssertEq(src.str(src.row(d.text,"47"),"name"),"core (1)");
+    AssertEq(src.str(src.row(d.text,"48"),"name"),"side (1)");
+    Assert(s.shapes.Len()==49 && d.history.Len()==4);
+    let pasted=d.text;
+    ctrl(s,v,90);choose(s,"10","10");
+    AssertEq(d.text,prior);
+    ctrl(s,v,89);
+    AssertEq(d.text,pasted);
+    AssertEq(editor.selected_ids(s).Join(","),"47,48");
+    AssertEq(project.read(d.path),base);
+    ctrl(s,v,83);Assert(!project.dirty(d));
+    AssertEq(project.read(d.path),pasted);
+    capture(s,v,out,"saved");
+    Io.Println("PASS copy snapshot, rename, paste after another row, one undo, redo and explicit save");
+}
+// An atlas uses the workspace without scene.Navigation's 3D viewport.
+// Record the actual drawn tile bounds for independent pixel comparisons.
+fn atlas(s:editor.State,v:gui.Ui){
+    var i:int32=0;var found=false;
+    while(i<v.hits.Len()){
+        let h=v.hits.Get(i);
+        Assert(h.id!="viewport");
+        if(h.id=="Tile"){
+            Assert(!found && h.w==s.cell*16 && h.h==h.w && h.w>0);
+            Io.Println("Atlas "+ToString(h.x)+" "+ToString(h.y)+" "+ToString(h.w));
+            found=true;
+        }
+        i+=1;
+    }
+    Assert(found && !s.dusk && !s.game && !s.sprite.active);
+}
+fn sprite_rows(s:editor.State,v:gui.Ui,out:string,mode:string){
+    let d=s.p.scene;
+    atlas(s,v);
+    if(mode=="reopen"){
+        AssertEq(s.ids.Join(","),"0,2,1,4,3");
+        click(s,v,3,"4",0);choose(s,"4","4");
+        ctrl(s,v,86);
+        Assert(d.history.Len()==1 && !project.dirty(d) && s.shapes.Len()==5);
+        AssertEq(project.read(d.path),d.text);
+        capture(s,v,out,"reopen");
+        return;
+    }
+    AssertEq(mode,"edit");
+    AssertEq(s.ids.Join(","),"0,1,2,3");
+    let base=d.text;
+    click(s,v,2,"2",0);choose(s,"2","2");
+    capture(s,v,out,"before");
+    var attempt:int32=0;
+    while(attempt<2){
+        press(s,v,2,"2",0);
+        send(s,v,512,1,pos(1,4),0);
+        Assert(s.rowDrag.active && s.rowDrag.dragging && s.rowDrag.gap==1);
+        Assert(d.text==base && d.index==0 && !project.dirty(d));
+        if(attempt==0){
+            capture(s,v,out,"insertion");
+            send(s,v,256,27,1,0);idle(s,v);
+            Assert(d.text==base && d.history.Len()==1);
+            capture(s,v,out,"escaped");
+        }else{release(s,v,pos(1,4));}
+        attempt+=1;
+    }
+    AssertEq(s.ids.Join(","),"0,2,1,3");choose(s,"2","2");
+    Assert(d.history.Len()==2 && d.index==1);
+    let moved=d.text;
+    capture(s,v,out,"moved");
+    ctrl(s,v,90);AssertEq(d.text,base);choose(s,"2","2");
+    ctrl(s,v,89);AssertEq(d.text,moved);choose(s,"2","2");
+    ctrl(s,v,67);Assert(s.copied.Len()==1);
+    click(s,v,2,"1",0);choose(s,"1","1");
+    ctrl(s,v,86);
+    AssertEq(s.ids.Join(","),"0,2,1,4,3");choose(s,"4","4");
+    AssertEq(src.str(src.row(d.text,"4"),"name"),"peak (1)");
+    Assert(d.index==2 && d.history.Len()==3);
+    let pasted=d.text;
+    ctrl(s,v,90);AssertEq(d.text,moved);choose(s,"1","1");
+    ctrl(s,v,89);AssertEq(d.text,pasted);choose(s,"4","4");
+    AssertEq(project.read(d.path),base);
+    ctrl(s,v,83);AssertEq(project.read(d.path),pasted);
+    Assert(!project.dirty(d));
+    capture(s,v,out,"saved");
+    Io.Println("PASS 2D tool rows: cancel, drag, copy, paste, undo, redo and explicit save");
+}
+fn main(){
+    let args=host.args();
+    Assert(args.Len()==4 && host.safe(args.Get(0)+"/.editor-disposable"));
+    let p=project.open(args.Get(0),args.Get(1));
+    AssertEq(project.read(".editor-disposable"),"row-edit-ui");
+    let out=args.Get(2);
+    let mode=args.Get(3);
+    let v=gui.window("BlackEngine Editor / Sibling QA",1470,940);
+    Assert(gui.typeface(v,"BlackEngine Sans"));
+    let s=editor.model(p);
+    editor.classic(s);
+    editor.project_view(s);gui.poll(v);editor.draw(s,v);
+    Assert(p.gameplay && !s.zh && !s.game && !editor.busy(s) && s.copied.Len()==0);
+    home(s,v);
+    if(p.demo=="demo2d"){sprite_rows(s,v,out,mode);}
+    else if(mode=="edit"){
+        Assert(s.shapes.Len()==47);
+        order(s,"0,9,10,11,12,13",0);
+        keyboard(s,v);
+        siblings(s,v);
+        cut(s,v);
+        drag(s,v,out);
+        paste(s,v,out);
+    }else{
+        AssertEq(mode,"reopen");
+        order(s,"0,10,47,48,12,9,11,13",0);
+        click(s,v,2,"47",0);choose(s,"47","47");
+        ctrl(s,v,86);
+        Assert(p.scene.history.Len()==1 && !project.dirty(p.scene) && s.shapes.Len()==49);
+        AssertEq(project.read(p.scene.path),p.scene.text);
+        capture(s,v,out,"reopen");
+    }
+    idle(s,v);editor.shutdown(s);gui.shutdown(v);
+    Io.Println("Row HWND PASS "+mode);
+}
