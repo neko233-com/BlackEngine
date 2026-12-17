@@ -62,6 +62,26 @@ main { display:grid; grid-template-columns:minmax(0,1fr) clamp(314px,26vw,370px)
 #blend output { min-width:35px; text-align:right }
 #picture img { display:block; width:100%; height:100%; object-fit:contain; margin:auto; flex:none }
 #picture.actual img { width:auto; height:auto }
+#picture.probing img { cursor:crosshair }
+.probeMark {
+  position:absolute; z-index:2; pointer-events:none; width:18px; height:18px; border-radius:50%;
+  transform:translate(-50%,-50%); border:2px solid var(--mint); box-shadow:0 0 0 1px #071318, inset 0 0 0 1px #071318;
+}
+.probeMark::after { content:""; position:absolute; inset:5px; border-radius:50%; background:var(--mint); box-shadow:0 0 0 1px #071318 }
+#pickedMark { border-color:var(--blue); border-radius:4px }
+#pickedMark::after { background:var(--blue) }
+#probeTools { padding:10px 16px; background:#151920; flex-wrap:wrap; gap:8px 14px; border-top:1px solid var(--line) }
+#probeTools .actions { flex-wrap:wrap; gap:9px }
+#cursorPixel,#probeCommand,#probePixel { font:13px var(--mono); white-space:nowrap }
+#probePixel { color:var(--mint) }
+#probeCommand { color:var(--blue); user-select:all }
+#probeInfo { border-top:1px solid var(--line); padding-top:14px }
+#probeInfo dl { display:grid; grid-template-columns:auto 1fr; gap:8px 12px; margin:12px 0 }
+#probeInfo dt { color:var(--sub); font-size:13px }
+#probeInfo dd { margin:0; text-align:right; font:14px/1.45 var(--mono); overflow-wrap:anywhere }
+#probeInfo .muted { line-height:1.7 }
+#probeVerdict { color:var(--mint); font-weight:600 }
+#probeVerdict.miss { color:#ffbe8f }
 #loading { margin:auto; text-align:center; max-width:90%; overflow-wrap:anywhere; color:var(--sub) }
 #loading.failed { color:#ffb19a }
 #player:fullscreen { display:flex; flex-direction:column; border:0; border-radius:0; background:var(--page); overflow:auto }
@@ -164,7 +184,16 @@ textarea { width:100%; min-height:115px; margin-top:12px }
           </button>
         </div>
       </div>
-      <figure class="stage"><div id="picture"></div><figcaption id="loading">正在读取图片…</figcaption></figure>
+      <figure class="stage">
+        <div id="picture"></div>
+        <span class="probeMark" id="recordedMark" hidden aria-hidden="true"></span>
+        <span class="probeMark" id="pickedMark" hidden aria-hidden="true"></span>
+        <figcaption id="loading">正在读取图片…</figcaption>
+      </figure>
+      <div class="line" id="probeTools" hidden>
+        <div class="actions"><span class="muted">指针像素</span><span id="cursorPixel">—</span><span class="muted">单击选点，重新渲染后检查命中</span></div>
+        <div class="actions"><span class="muted" id="probeSource">记录点</span><code id="probeCommand"></code><button class="surface" id="copyProbe">复制探针</button></div>
+      </div>
       <label class="line" id="blend" hidden>
         <span id="reference"></span>
         <input id="opacity" type="range" min="0" max="100" value="35" aria-label="参考帧不透明度">
@@ -221,6 +250,17 @@ textarea { width:100%; min-height:115px; margin-top:12px }
       <div class="line" id="colorRow" style="border-top:1px solid var(--line);padding-top:14px">
         <span>基础色</span><div class="color"><span id="swatch"></span><span class="metric" id="color"></span></div>
       </div>
+      <section id="probeInfo" hidden aria-label="录制时的命中结果">
+        <div class="line"><h2>本帧记录点</h2><span id="probePixel"></span></div>
+        <dl>
+          <dt>相机投影</dt><dd id="projection"></dd>
+          <dt>表面 ID</dt><dd id="surfaceId"></dd>
+          <dt>控件 ID</dt><dd id="targetId"></dd>
+          <dt>表面局部像素</dt><dd id="localPixel"></dd>
+        </dl>
+        <p id="probeVerdict"></p>
+        <p class="muted" id="probeReason"></p>
+      </section>
     </section>
     <section class="card">
       <div class="line section"><h2 id="statsTitle">渲染诊断</h2><span class="muted">当前帧</span></div>
@@ -270,8 +310,41 @@ async function copy(value){
   }
 }
 $("close").onclick = () => $("manual").close();
+function validCanvasFrame(f){
+  if(!["ortho","perspective"].includes(f.projection) ||
+     ![f.width,f.height,f.triangles,f.pixels,f.depth,f.yaw,f.opacity,
+       f.probeX,f.probeY,f.surface,f.target,f.localX,f.localY].every(Number.isSafeInteger) ||
+     f.triangles<0 || f.pixels<0 || f.opacity<0 || f.opacity>255 ||
+     f.probeX<0 || f.probeX>=f.width || f.probeY<0 || f.probeY>=f.height) return false;
+  if(f.surface===-1)return f.target===-1 && f.localX===-1 && f.localY===-1;
+  return f.surface>=0 && f.target>=-1 && f.localX>=0 && f.localY>=0;
+}
+// The element fills the stage in fit mode. The image itself may have bars
+// on either axis. In 1:1 mode its rect already includes the scroll offset.
+function imageBox(rect,f){
+  const scale=Math.min(rect.width/f.width,rect.height/f.height);
+  return {scale,left:rect.left+(rect.width-f.width*scale)/2,top:rect.top+(rect.height-f.height*scale)/2};
+}
+function imagePixel(box,f,clientX,clientY){
+  const x=Math.floor((clientX-box.left)/box.scale);
+  const y=Math.floor((clientY-box.top)/box.scale);
+  return x>=0 && y>=0 && x<f.width && y<f.height ? {x,y} : null;
+}
+function showCanvasHit(f){
+  const hit=f.surface>=0, control=f.target>=0;
+  text("projection",f.projection==="ortho" ? "正交" : "透视");
+  text("probePixel","("+f.probeX+", "+f.probeY+")");
+  text("surfaceId",hit ? String(f.surface) : "—");
+  text("targetId",control ? String(f.target) : "—");
+  text("localPixel",hit ? "("+f.localX+", "+f.localY+")" : "—");
+  $("probeVerdict").className=hit ? "" : "miss";
+  text("probeVerdict",control ? "命中控件" : hit ? "命中表面，未命中控件" : "未命中表面");
+  text("probeReason",control ? "绿色圆环标出录制时的采样像素。局部坐标以表面左上角为原点。" :
+    hit ? "此像素可定位到表面。请检查控件范围与交互设置。" :
+    "此像素未记录可拾取表面。请核对深度遮挡、表面边界和透明度。");
+}
 function validate(data){
-  if(!data || !["model","material","animation","audio"].includes(data.mode) || !Array.isArray(data.frames) || !data.frames.length)
+  if(!data || !["model","material","animation","audio","canvas"].includes(data.mode) || !Array.isArray(data.frames) || !data.frames.length)
     throw new Error("没有可查看的渲染帧。");
   data.frames.forEach((f,i) => {
     if(!f || typeof f.file !== "string" || !/^frame-[0-9]+\.png$/.test(f.file) ||
@@ -279,7 +352,7 @@ function validate(data){
        (data.mode==="animation" && ![f.x,f.y,f.z,f.yaw].every(Number.isSafeInteger)) ||
        typeof f.hash !== "string" || typeof f.command !== "string" ||
        ![f.width,f.height].every(Number.isFinite) ||
-       (data.mode==="audio"
+       (data.mode==="canvas" ? !validCanvasFrame(f) : data.mode==="audio"
          ? ![1,2].includes(f.channels) ||
            ![f.rate,f.frames,f.first,f.end,f.span_ms,f.peakLeft,f.pcmOffset].every(Number.isSafeInteger) ||
            (f.channels===2 && !Number.isSafeInteger(f.peakRight)) ||
@@ -305,6 +378,15 @@ function start(data){
   const seconds=ms => (ms/1000).toFixed(3)+" s";
   const scrub=$("scrub"), holder=$("picture");
   const audio=data.mode==="audio";
+  const canvas=data.mode==="canvas";
+  if(canvas){
+    $("probeTools").hidden=$("probeInfo").hidden=false;
+    $("colorRow").hidden=true;
+    holder.classList.add("probing");
+    text("parametersTitle","空间 UI 参数");
+    text("samplesLabel","绘制像素");
+    $("samplesLabel").title="当前帧记录的绘制像素数";
+  }
   if(audio){
     text("parametersTitle","通道峰值 · PCM16");
     $("colorRow").style.display="none";
@@ -313,7 +395,7 @@ function start(data){
     text("samplesLabel","范围内采样帧");
     $("samplesLabel").title="每帧含各声道同一时刻的样本";
   }
-  const heading=audio ? "音频波形" : data.mode==="animation" ? "关键帧动画序列" : data.mode==="model" ? "模型渲染序列" : "材质渲染序列";
+  const heading=canvas ? "空间 UI 序列" : audio ? "音频波形" : data.mode==="animation" ? "关键帧动画序列" : data.mode==="model" ? "模型渲染序列" : "材质渲染序列";
   document.title=heading+" · BlackEngine";
   text("heading",heading);
   text("duration",seconds(span));
@@ -323,7 +405,9 @@ function start(data){
   for(const id of ["play","loop","rate","scrub"]) $(id).disabled=!end;
 
   // Draw each sampled parameter curve once. Only its playhead changes.
-  const visibleFields=audio
+  const visibleFields=canvas
+    ? [["depth","深度"," mm"],["yaw","偏航角","°"],["opacity","不透明度","/255"]]
+    : audio
     ? (frames[0].channels===1 ? [["peakLeft","单声道",""]] : [["peakLeft","左声道",""],["peakRight","右声道",""]])
     : data.mode==="animation"
     ? [["x","位置 X",""],["y","位置 Y",""],["z","位置 Z",""],["yaw","偏航角","°"],fields[0]]
@@ -349,10 +433,10 @@ function start(data){
     pen.stroke();
     const ctx=graph.getContext("2d");
     return i=>{
-      const scale=["x","y","z","yaw"].includes(key) ? 1000 : 1;
+      const scale=!canvas && ["x","y","z","yaw"].includes(key) ? 1000 : 1;
       const current=frames[i][key];
       let change=i ? (current-frames[i-1][key])/scale : 0;
-      if(key==="yaw"){while(change>180)change-=360;while(change<=-180)change+=360;}
+      if(key==="yaw"){change%=360;if(change>180)change-=360;if(change<=-180)change+=360;}
       value.textContent=number.format(current/scale)+unit;
       delta.textContent=!i ? "—" : (change>0 ? "+" : "")+number.format(change);
       delta.className="delta"+(change>0 ? " up" : change<0 ? " down" : "");
@@ -373,6 +457,53 @@ function start(data){
   new ResizeObserver(ticks).observe($("ticks"));
   let index=-1, running=false, loop=true, request=0, previous=0, elapsed=0;
   let currentImage=null, ahead=null, ghost=null;
+  let candidate=null;
+  function probeCommand(f,point){
+    candidate=point;
+    text("probeSource",point ? "待采样点" : "记录点");
+    text("probeCommand","probe="+(point ? point.x+","+point.y : f.probeX+","+f.probeY));
+  }
+  function placeProbes(){
+    if(!canvas)return;
+    const recorded=$("recordedMark"), picked=$("pickedMark");
+    recorded.hidden=picked.hidden=true;
+    if(!currentImage?.isConnected)return;
+    const f=frames[index], rect=holder.getBoundingClientRect();
+    const box=imageBox(currentImage.getBoundingClientRect(),f);
+    if(!(box.scale>0))return;
+    const place=(mark,x,y)=>{
+      const left=box.left+(x+.5)*box.scale-rect.left;
+      const top=box.top+(y+.5)*box.scale-rect.top;
+      if(left<0 || top<0 || left>=holder.clientWidth || top>=holder.clientHeight)return;
+      mark.style.left=left+"px";mark.style.top=top+"px";mark.hidden=false;
+    };
+    place(recorded,f.probeX,f.probeY);
+    if(candidate)place(picked,candidate.x,candidate.y);
+  }
+  if(canvas){
+    const inspect=event=>{
+      if(event.target!==currentImage || !currentImage?.isConnected)return null;
+      const f=frames[index];
+      return imagePixel(imageBox(currentImage.getBoundingClientRect(),f),f,event.clientX,event.clientY);
+    };
+    const resetPointer=()=>text("cursorPixel","—");
+    holder.onpointermove=event=>{
+      const p=inspect(event);
+      text("cursorPixel",p ? "("+p.x+", "+p.y+")" : "—");
+    };
+    holder.onpointerleave=resetPointer;
+    holder.onclick=event=>{
+      const p=inspect(event);
+      if(!p)return;
+      pause();
+      const f=frames[index];
+      probeCommand(f,p.x===f.probeX && p.y===f.probeY ? null : p);
+      placeProbes();
+    };
+    holder.onscroll=()=>{resetPointer();placeProbes();};
+    new ResizeObserver(()=>{resetPointer();placeProbes();}).observe(holder);
+    $("copyProbe").onclick=()=>{pause();copy($("probeCommand").textContent);};
+  }
   let stopSound=()=>{};
   if(audio){
     $("audition").hidden=false;
@@ -483,7 +614,12 @@ function start(data){
     $("fill").style.width=(span ? timeAt(i)/span*100 : 0)+"%";
     $("prev").disabled=$("first").disabled=i===0;
     $("next").disabled=$("last").disabled=i===end;
-    if(!audio){text("color","#"+f.color);$("swatch").style.backgroundColor="#"+f.color;}
+    if(canvas){
+      showCanvasHit(f);
+      probeCommand(f,null);
+      text("cursorPixel","—");
+      $("recordedMark").hidden=$("pickedMark").hidden=true;
+    }else if(!audio){text("color","#"+f.color);$("swatch").style.backgroundColor="#"+f.color;}
     text("pixels",number.format(audio ? f.end-f.first : f.pixels));
     text("triangles",number.format(audio ? f.rate : f.triangles));
     text("hash",f.hash);text("command",f.command);
@@ -505,9 +641,16 @@ function start(data){
         text("loading","无法读取 "+f.file+"，请确认图片与报告位于同一目录。");
         return;
       }
+      if(canvas && (img.naturalWidth!==f.width || img.naturalHeight!==f.height)){
+        pause();
+        $("loading").className="failed";
+        text("loading","图片尺寸与记录不符，无法定位探针。请重新生成 "+f.file+"。");
+        return;
+      }
       $("loading").hidden=true;
       holder.replaceChildren(img);
       if(ghost)holder.append(ghost);
+      placeProbes();
     }
     if(img.complete)loaded();else img.onload=img.onerror=loaded;
     ahead=i<end ? image(i+1) : null;
@@ -559,7 +702,10 @@ function start(data){
   $("loop").onclick=()=>{$("loop").setAttribute("aria-pressed",String(loop=!loop));};
   scrub.onpointerdown=pause;
   scrub.oninput=()=>seek(locate(Number(scrub.value),true));
-  $("zoom").onclick=()=>{$("zoom").setAttribute("aria-pressed",String(holder.classList.toggle("actual")));};
+  $("zoom").onclick=()=>{
+    $("zoom").setAttribute("aria-pressed",String(holder.classList.toggle("actual")));
+    if(canvas){text("cursorPixel","—");placeProbes();}
+  };
   $("fullscreen").hidden=!document.fullscreenEnabled;
   $("fullscreen").onclick=async()=>{
     try{

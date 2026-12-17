@@ -135,5 +135,28 @@ try {
         }
         Assert-BeFixtureReclaimed $run.FullName
         'ok top-level and nested junctions rejected before mutation'
+
+        $run = New-BeRunCache
+        $run.Lease.Dispose()
+        $source = Join-Path $run.FullName 'object'
+        $clone = Join-Path $run.FullName 'clone'
+        [IO.File]::WriteAllText($source,'git object')
+        [void][IO.File]::CreateHardLink($clone,$source)
+        [IO.File]::SetAttributes($source,[IO.FileAttributes]::ReadOnly)
+        Assert-BeFixtureReclaimed $run.FullName
+
+        $run = New-BeRunCache
+        $run.Lease.Dispose()
+        $inside = Join-Path $run.FullName 'same-name'
+        [void][IO.File]::CreateHardLink($inside,$sentinel)
+        [IO.File]::SetAttributes($sentinel,[IO.FileAttributes]::ReadOnly)
+        try {
+            if ((Remove-BeRunCache $run.FullName) -or ![IO.File]::Exists($inside) -or
+                !([IO.File]::GetAttributes($sentinel) -band [IO.FileAttributes]::ReadOnly) -or
+                [IO.File]::ReadAllText($sentinel) -cne 'protected') { throw 'External hard link was modified.' }
+            Assert-BeFixtureMarker $run.FullName
+        } finally { [IO.File]::SetAttributes($sentinel,[IO.FileAttributes]::Normal) }
+        Assert-BeFixtureReclaimed $run.FullName
+        'ok read-only links within a lease reclaimed and external link attributes protected'
     }
 } finally { Close-BeRunCache $sandbox }

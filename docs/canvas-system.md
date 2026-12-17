@@ -10,7 +10,7 @@
 | 能力 | 状态 | 说明 |
 |---|---|---|
 | 多 Canvas | done | 一个 `CanvasSystem` 容纳多层 `CanvasLayer`；每层有 `w/h/scale/SortingOrder/mode/origin` |
-| 渲染模式 | done（最小模型） | `ScreenSpaceOverlay` 完整；`WorldSpace` 为 origin 偏移的屏幕矩形，无相机投影 |
+| 渲染模式 | 软件渲染 | 布局根节点接受局部偏移。[世界画布](world-canvas.md) 负责正交或透视投影 |
 | SortingOrder | done | 层按 sorting_order 升序稳定排序；同层按层级前序；z 序 = 合并顺序，越靠后越在上 |
 | 层级树 | done | 显式 `parent_id`（-1 = 层根）；DFS 前序：父先于子，兄弟按插入序 |
 | RectTransform 解析 | done | 复用 `canvas.rt_solve`；锚点是父矩形比例，偏移是像素；只在根应用 scale，子层不再乘，避免二次缩放 |
@@ -93,7 +93,7 @@ let e = cs.CanvasRoutePointer(sys, p);  // e.target_id / e.kind = "press"
 
 ## 6. 未做 / 边界（如实标注）
 
-- [世界画布](world-canvas.md) 可以把布局作为 3D 透视平面或面向相机的标牌渲染，深度和拾取使用同一可见像素。CanvasSetOrigin 仍只处理平面内部偏移。正交投影和 GPU 面片提交尚待验证。
+- [世界画布](world-canvas.md) 可以把布局作为 3D 透视平面或面向相机的标牌渲染，深度和拾取使用同一可见像素。CanvasSetOrigin 仍只处理平面内部偏移。正交与透视共用同一个像素命中接口。GPU 面片提交尚待验证。
 - **事件系统完整 [未做]**：只路由按下/抬起/点击/悬停/拖拽并回一个 `event.UiEvent`；无事件冒泡/捕获、焦点、键盘/手柄、多指、手势识别、拖放目标解析；`event.wang` 保持只读。
 - **跨屏 DPI [未做]**：scale 由调用方传入且每帧固定；无运行期 DPI 变化监听、无按屏独立缩放、无亚像素文本重采样。
 - 元素无删除/重排 API（id 即槽位索引，只增不删）；复杂动态界面需要在上层做对象池。

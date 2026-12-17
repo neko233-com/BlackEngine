@@ -1,0 +1,293 @@
+// Read-only Project preview. The stage owns the source texture, depth and
+// picking buffer. Only the display rectangles live in Inspector coordinates.
+import gui;
+import "../../src/ui/canvas_stage.wang" as stage;
+import "host.wang" as host;
+import "browser.wang" as browser;
+import "local.wang" as lang;
+import "chrome.wang" as chrome;
+import "stylesheet.wang" as css;
+import "pointer.wang" as mouse;
+@version("1")
+
+let BASE:int64=0x323232;
+let SOFT:int64=0xb5beca;
+let TEXT:int64=0xe6eaf0;
+let SKY:int64=0x85c4ff;
+let CARD:int64=0x25282d;
+let LIMIT:int32=6144;
+
+pub class View {
+    path:string;name:string;info:browser.PictureInfo;preview:stage.Stage;paint:css.Style;
+    dirty:bool;renders:int64;boxes:int64;step:int64;spans:List<int64>;previous:List<int32>;
+    left:int64;top:int64;width:int64;height:int64;
+    probed:bool;surface:int64;target:int64;x:int64;y:int64;px:int64;py:int64;
+}
+fn unknown()->browser.PictureInfo{return new browser.PictureInfo{bytes: -1,stamp:0};}
+pub fn view()->View{
+    return new View{path:"",name:"",info:unknown(),preview:stage.empty(),paint:css.style(),
+        dirty:false,renders:0,boxes:0,step:1,spans:List.New(),previous:List.New(),
+        left:0,top:0,width:0,height:0,probed:false,surface: -1,target: -1,x: -1,y: -1,px: -1,py: -1};
+}
+fn clear_probe(a:View){
+    a.probed=false;a.surface= -1;a.target= -1;a.x= -1;a.y= -1;a.px= -1;a.py= -1;
+}
+pub fn close(a:View){
+    if(a.path==""){return;}
+    a.path="";a.name="";a.info=unknown();a.preview=stage.empty();
+    a.dirty=false;a.renders=0;a.boxes=0;a.step=1;a.width=0;a.height=0;
+    a.spans.Clear();a.previous.Clear();clear_probe(a);
+}
+pub fn select(a:View,b:browser.View,path:string){
+    close(a);
+    if(!browser.canvas_path(path)){return;}
+    let parts=path.Split("/");
+    a.path=path;a.name=parts.Get(parts.Len()-1);a.info=browser.canvas_info(b,path);
+    let blob=browser.canvas_snapshot(b,path,a.info);
+    if(Ptr.IsNull(blob.data)){
+        a.preview.error="File changed, inaccessible or over size limit";return;
+    }
+    let text=host.decode_text(blob,true);
+    Ptr.Free(blob.data);
+    a.preview=stage.load(text,384,216);
+    a.dirty=a.preview.error=="";
+}
+pub fn refresh(a:View,b:browser.View)->bool{
+    if(a.path==""){return false;}
+    let info=browser.canvas_info(b,a.path);
+    if(a.info.bytes==info.bytes && a.info.stamp==info.stamp){return false;}
+    let path=a.path;select(a,b,path);return true;
+}
+fn ready(a:View)->bool{
+    return a.path!="" && !a.dirty && a.preview.error=="" && a.preview.rendered;
+}
+
+// Each cached rectangle is [left, right, top, bottom, packed RGB]. Fuse
+// identical spans on successive rows, particularly the stage's grid lines.
+// A high-frequency source can require one box per sample. Rebuild at a
+// coarser sampling interval instead of silently losing the last rows.
+fn build(a:View,stride:int32)->bool{
+    let img=a.preview.img;let w=img.w as int32;let h=img.h as int32;
+    let rgb=img.rgb;let spans=a.spans;let prev=a.previous;
+    spans.Clear();prev.Clear();
+    while(prev.Len()<w){prev.Push(-1);}
+    var row:int32=0;
+    while(row<h){
+        var col:int32=0;
+        let offset=row*w;
+        while(col<w){
+            let start=col;let i=(offset+col)*3;
+            let r=rgb.Get(i);let g=rgb.Get(i+1);let b=rgb.Get(i+2);
+            let color=r*65536+g*256+b;
+            col+=stride;
+            while(col<w){
+                let k=(offset+col)*3;
+                if(rgb.Get(k)!=r || rgb.Get(k+1)!=g || rgb.Get(k+2)!=b){break;}
+                col+=stride;
+            }
+            let last=prev.Get(start);
+            if(last>=0 && spans.Get(last+1)==col && spans.Get(last+3)==row && spans.Get(last+4)==color){
+                spans.Set(last+3,row+stride);
+            }else{
+                if(spans.Len()>=LIMIT*5){return false;}
+                prev.Set(start,spans.Len());
+                spans.Push(start);spans.Push(col);spans.Push(row);spans.Push(row+stride);spans.Push(color);
+            }
+        }
+        row+=stride;
+    }
+    a.step=stride;
+    return true;
+}
+fn render(a:View){
+    if(!a.dirty){return;}
+    a.dirty=false;a.renders+=1;a.boxes=0;
+    if(!stage.render(a.preview)){a.spans.Clear();return;}
+    // 384 x 216 divided by four fits even if all 5184 samples are distinct.
+    if(!build(a,1) && !build(a,2)){build(a,4);}
+}
+fn button(a:View,v:gui.Ui,sheet:css.Sheet,id:string,label:string,x:int64,y:int64,w:int64,on:bool,enabled:bool){
+    let t=a.paint;
+    css.resolve(sheet,t,id,"button canvas",enabled && chrome.over(v,x,y,w,32),on,false,!enabled);
+    chrome.paint(v,t,x,y,w,32,BASE,false);
+    var extent=label.Len()*8;
+    if(label.AsBytes().Len()!=label.Len()){extent=label.Len()*14;}
+    if(label=="×" || label=="−"){extent=10;}
+    let pad=Math.Imax(4,(w-extent)/2);
+    gui.label(v,x+pad,y+5,w-pad-2,label,t.fg,t.bg);
+    if(enabled){gui.hit(v,"canvas:"+id,x,y,w,32);}
+}
+fn axis(a:View,v:gui.Ui,sheet:css.Sheet,id:string,title:string,value:string,x:int64,y:int64,w:int64,less:bool,more:bool){
+    let label=Math.Imin(112,(w-74)*43/100);
+    gui.label(v,x,y+5,label,title,SOFT,BASE);
+    chrome.fill(v,x+label,y,w-label-74,32,8,CARD,BASE,false);
+    gui.label(v,x+label+8,y+5,w-label-84,value,SKY,CARD);
+    button(a,v,sheet,id+"-","−",x+w-68,y,32,false,less);
+    button(a,v,sheet,id+"+","+",x+w-32,y,32,false,more);
+}
+fn picture(a:View,v:gui.Ui,x:int64,y:int64,w:int64,h:int64){
+    let img=a.preview.img;
+    chrome.fill(v,x-6,y-6,w+12,h+12,10,0x1c1f25,BASE,false);
+    // Keep the unclipped client rectangle for picking. Split layouts can
+    // trim a hit box to the scrolled portion of the Inspector.
+    a.left=x+v.origin_x;a.top=y+v.origin_y;a.width=w;a.height=h;
+    let spans=a.spans;
+    var i:int32=0;
+    a.boxes=0;
+    while(i<spans.Len()){
+        let x0=(spans.Get(i)*w+img.w-1)/img.w;
+        let x1=(spans.Get(i+1)*w+img.w-1)/img.w;
+        let y0=(spans.Get(i+2)*h+img.h-1)/img.h;
+        let y1=(spans.Get(i+3)*h+img.h-1)/img.h;
+        if(x1>x0 && y1>y0){
+            gui.box(v,x+x0,y+y0,x1-x0,y1-y0,spans.Get(i+4));a.boxes+=1;
+        }
+        i+=5;
+    }
+    if(a.probed){
+        let dx=Math.Imin(w-1,(a.px*w+img.w-1)/img.w);
+        let dy=Math.Imin(h-1,(a.py*h+img.h-1)/img.h);
+        var ink:int64=0xffbd79;
+        if(a.surface>=0){ink=0x80f3d7;}
+        let l=Math.Imax(0,dx-5);let t=Math.Imax(0,dy-5);
+        gui.box(v,x+l,y+dy,Math.Imin(w,dx+6)-l,1,ink);
+        gui.box(v,x+dx,y+t,1,Math.Imin(h,dy+6)-t,ink);
+    }
+    gui.hit(v,"canvas:preview",x,y,w,h);
+}
+fn probe(a:View,v:gui.Ui){
+    clear_probe(a);
+    let dx=v.host.x-a.left;let dy=v.host.y-a.top;
+    if(dx<0 || dy<0 || dx>=a.width || dy>=a.height){return;}
+    let p=a.preview;
+    // Inverse of the ceil-scaled span edges. Inspect the same sampled texel
+    // that contributed the displayed color, even at the box budget limit.
+    a.px=dx*p.img.w/a.width/a.step*a.step;
+    a.py=dy*p.img.h/a.height/a.step*a.step;
+    let hit=stage.probe(p,a.px,a.py);
+    a.probed=true;a.surface=hit.surface;a.target=hit.target_id;a.x=hit.x;a.y=hit.y;
+}
+fn readout(a:View,v:gui.Ui,zh:bool,x:int64,y:int64,w:int64){
+    var text=lang.pick(zh,"点击预览查看命中与局部坐标","Click to inspect a local point");
+    var color=SOFT;
+    if(a.probed){
+        if(a.surface<0){text=lang.pick(zh,"未命中画布","No canvas hit");color=0xffbd79;}
+        else{
+            var target="—";if(a.target>=0){target=ToString(a.target);}
+            text="("+ToString(a.x)+", "+ToString(a.y)+")";
+            text+=lang.pick(zh,"   目标 ","   Target ")+target+lang.pick(zh,"   画布 ","   Surface ")+ToString(a.surface);
+            color=0x80e4c8;
+        }
+    }
+    chrome.fill(v,x,y,w,35,9,CARD,BASE,false);
+    gui.label(v,x+9,y+6,w-16,text,color,CARD);
+}
+pub fn draw(a:View,v:gui.Ui,sheet:css.Sheet,zh:bool,x:int64){
+    let w=Math.Imin(8192,v.width-x-15);
+    if(w<180 || a.path==""){return;}
+    button(a,v,sheet,"close","×",x+w-34,57,32,false,true);
+    chrome.fill(v,x,101,44,44,11,0x263f57,BASE,false);
+    chrome.fill(v,x+7,111,30,21,4,SKY,0x263f57,false);
+    gui.box(v,x+10,114,24,15,0x203449);
+    gui.box(v,x+13,117,8,9,0x7cd8c7);gui.box(v,x+23,117,8,3,0x9eccf4);
+    gui.box(v,x+23,123,6,3,0x6594b9);gui.box(v,x+16,135,12,2,SKY);
+    gui.label(v,x+56,98,w-56,a.name,TEXT,BASE);
+    gui.label(v,x+56,123,w-56,lang.pick(zh,"世界画布","World Canvas")+"    /    "+browser.size(a.info.bytes),SOFT,BASE);
+    render(a);
+    let p=a.preview;
+    var y:int64=158;
+    if(!ready(a)){
+        gui.label(v,x,y+8,w,lang.pick(zh,"无法预览画布","Canvas unavailable"),0xffb27e,BASE);
+        gui.label(v,x,y+36,w,p.error,SOFT,BASE);
+        button(a,v,sheet,"reload",lang.pick(zh,"重新载入","Reload"),x,y+79,110,false,true);
+        return;
+    }
+    let half=(w-6)/2;
+    button(a,v,sheet,"ortho",lang.pick(zh,"正交","Orthographic"),x,y,half,p.ortho,true);
+    button(a,v,sheet,"perspective",lang.pick(zh,"透视","Perspective"),x+half+6,y,w-half-6,!p.ortho,true);
+    y+=47;
+    let maxH=Math.Imax(90,Math.Imin(540,v.height-y-265));
+    let width=Math.Imin(w-12,maxH*16/9)/2*2;
+    let height=width*9/16/2*2;
+    picture(a,v,x+(w-width)/2,y,width,height);
+    y+=height+15;
+    readout(a,v,zh,x,y,w);y+=46;
+    axis(a,v,sheet,"yaw",lang.pick(zh,"旋转","Yaw"),ToString(p.yaw)+"°",x,y,w,p.yaw> -75,p.yaw<75);
+    axis(a,v,sheet,"depth",lang.pick(zh,"深度","Depth"),ToString(p.depth)+" mm",x,y+39,w,p.depth>2000,p.depth<12000);
+    axis(a,v,sheet,"opacity",lang.pick(zh,"不透明度","Opacity"),ToString(p.opacity)+" / 255",x,y+78,w,p.opacity>0,p.opacity<255);
+    y+=124;
+    let third=(w-10)/3;
+    button(a,v,sheet,"cover",lang.pick(zh,"前景遮挡","Occluder"),x,y,third,p.cover,true);
+    button(a,v,sheet,"reset",lang.pick(zh,"复位","Reset"),x+third+5,y,third,false,true);
+    button(a,v,sheet,"reload",lang.pick(zh,"重载","Reload"),x+2*third+10,y,w-2*third-10,false,true);
+    if(y+64<v.height-28){
+        var detail="384 × 216     "+ToString(p.pixels)+" px";
+        if(a.step>1){detail+="    1/"+ToString(a.step);}
+        gui.label(v,x,y+41,w,detail,SOFT,BASE);
+    }
+    if(y+92<v.height-28){
+        gui.label(v,x,y+69,w,lang.pick(zh,"← → 旋转    ↑ ↓ 深度    Home 复位","← → Yaw    ↑ ↓ Depth    Home Reset"),SOFT,BASE);
+    }
+}
+fn adjust(a:View,id:string)->bool{
+    let p=a.preview;
+    let yaw=p.yaw;let depth=p.depth;let opacity=p.opacity;let cover=p.cover;let ortho=p.ortho;
+    if(id=="canvas:ortho"){p.ortho=true;}
+    else if(id=="canvas:perspective"){p.ortho=false;}
+    else if(id=="canvas:cover"){p.cover=!cover;}
+    else if(id=="canvas:yaw-"){p.yaw=Math.Imax(-75,yaw-15);}
+    else if(id=="canvas:yaw+"){p.yaw=Math.Imin(75,yaw+15);}
+    else if(id=="canvas:depth-"){p.depth=Math.Imax(2000,depth-500);}
+    else if(id=="canvas:depth+"){p.depth=Math.Imin(12000,depth+500);}
+    else if(id=="canvas:opacity-"){p.opacity=Math.Imax(0,opacity-25);}
+    else if(id=="canvas:opacity+"){p.opacity=Math.Imin(255,opacity+25);}
+    else if(id=="canvas:reset"){
+        p.ortho=true;p.yaw=0;p.depth=5000;p.opacity=255;p.cover=false;clear_probe(a);
+    }else{return false;}
+    if(p.yaw!=yaw || p.depth!=depth || p.opacity!=opacity || p.cover!=cover || p.ortho!=ortho){
+        clear_probe(a);a.dirty=true;
+    }
+    return true;
+}
+pub fn event(a:View,b:browser.View,v:gui.Ui,keyboard:bool)->bool{
+    if(a.path==""){return false;}
+    if(v.wheel!=0 || v.key==513){
+        let id=v.target;
+        if(!id.StartsWith("canvas:")){return false;}
+        if(v.wheel!=0){
+            if(id!="canvas:preview" || a.preview.error!=""){return false;}
+            if(v.wheel>0){return adjust(a,"canvas:depth-");}
+            return adjust(a,"canvas:depth+");
+        }
+        if(id=="canvas:close"){close(a);return true;}
+        if(id=="canvas:reload"){let path=a.path;select(a,b,path);return true;}
+        if(a.preview.error!=""){return false;}
+        if(id=="canvas:preview"){if(ready(a)){probe(a,v);}return true;}
+        return adjust(a,id);
+    }
+    if(!keyboard || v.ctrl || mouse.pressed(18) || a.preview.error!=""){return false;}
+    if(v.key==36){return adjust(a,"canvas:reset");}
+    if(v.key==37){return adjust(a,"canvas:yaw-");}
+    if(v.key==39){return adjust(a,"canvas:yaw+");}
+    if(v.key==38){return adjust(a,"canvas:depth-");}
+    if(v.key==40){return adjust(a,"canvas:depth+");}
+    if(v.key==33){return adjust(a,"canvas:opacity+");}
+    if(v.key==34){return adjust(a,"canvas:opacity-");}
+    if(v.key==27 && a.probed){clear_probe(a);return true;}
+    return false;
+}
+fn put(j:json,key:string,value:int64){Json.Put(j,key,Json.FromI64(value));}
+pub fn diagnostics(a:View)->json{
+    let j=Json.Object();let p=a.preview;
+    Json.Put(j,"asset",Json.FromString(a.path));Json.Put(j,"error",Json.FromString(p.error));
+    Json.Put(j,"ready",Json.FromBool(ready(a)));Json.Put(j,"ortho",Json.FromBool(p.ortho));
+    Json.Put(j,"cover",Json.FromBool(p.cover));Json.Put(j,"probed",Json.FromBool(a.probed));
+    put(j,"depth",p.depth);put(j,"yaw",p.yaw);put(j,"opacity",p.opacity);put(j,"renders",a.renders);
+    put(j,"surface",a.surface);put(j,"target",a.target);put(j,"x",a.x);put(j,"y",a.y);
+    put(j,"probeX",a.px);put(j,"probeY",a.py);
+    if(ready(a)){
+        put(j,"pixels",p.pixels);put(j,"frameHash",p.hash);put(j,"boxes",a.boxes);put(j,"sampleStep",a.step);
+        put(j,"width",p.img.w);put(j,"height",p.img.h);
+    }
+    return j;
+}

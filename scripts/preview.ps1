@@ -1,11 +1,12 @@
 #requires -Version 7.7
 # Same ordered commands for a human-readable report and JSON Lines.
 param(
-    [ValidateSet('material','model','animation','audio')][string]$Mode='material',
+    [ValidateSet('material','model','animation','audio','canvas')][string]$Mode='material',
     [string]$Model,
     [string]$Clip,
     [string[]]$Commands=@(),
     [switch]$JsonLines,
+    [switch]$DataOnly,
     $ReportLease
 )
 $ErrorActionPreference='Stop'
@@ -13,11 +14,13 @@ Set-StrictMode -Version Latest
 $root=Split-Path $PSScriptRoot
 . "$PSScriptRoot/guard.ps1"
 $Mode=$Mode.ToLowerInvariant()
+if($DataOnly -and (!$JsonLines -or $Mode -ne 'canvas')){throw 'DataOnly requires canvas and JsonLines'}
 if($Commands.Count -gt 256){throw 'Maximum 256 preview commands'}
 $entry='src/tools/preview_cli.wang'
 $staged='preview.obj'
 $limit=4MB
 if($Mode -eq 'audio'){$entry='src/tools/wave_preview.wang';$staged='preview.wav';$limit=32MB}
+if($Mode -eq 'canvas'){$entry='src/tools/canvas_preview.wang';$staged='preview.canvas';$limit=32KB}
 if($Mode -ne 'material'){
     $ext=[IO.Path]::GetExtension($staged)
     if(!$Model){throw "Specify a $ext file after $Mode"}
@@ -38,12 +41,21 @@ if($Mode -eq 'animation'){
     }
     $prefix+=" '"+($motion.FullName -replace "['\u2018\u2019\u201a\u201b]",'$0$0')+"'"
 }elseif($Clip){throw 'Only animation accepts a motion file'}
-if(!$Commands.Count -and $Mode -eq 'audio'){$Commands=@('capture')}
+if(!$Commands.Count -and $Mode -in 'audio','canvas'){$Commands=@('capture')}
 elseif(!$Commands.Count){
     $Commands=@(foreach($t in 0..15){'seek='+($t*250);'capture'})
 }elseif($Commands[-1] -cne 'capture'){$Commands+='capture'}
 if($Commands.Count -gt 256 -or @($Commands -ceq 'capture').Count -gt 48){throw 'Preview limit exceeded'}
 foreach($c in $Commands){
+    if($Mode -eq 'canvas'){
+        if($c -cmatch '\A(?:capture|ortho|perspective|cover=[01])\z'){continue}
+        if($c -cmatch '\Adepth=([1-9][0-9]{3,4})\z' -and [int]$Matches[1] -ge 2000 -and [int]$Matches[1] -le 12000){continue}
+        if($c -cmatch '\Ayaw=(0|-?[1-9][0-9]?)\z' -and [Math]::Abs([int]$Matches[1]) -le 75){continue}
+        if($c -cmatch '\Aopacity=(0|[1-9][0-9]{0,2})\z' -and [int]$Matches[1] -le 255){continue}
+        if($c -cmatch '\Aprobe=(0|[1-9][0-9]{0,2}),(0|[1-9][0-9]{0,2})\z' -and
+           [int]$Matches[1] -lt 768 -and [int]$Matches[2] -lt 432){continue}
+        throw "Invalid canvas preview token: $c"
+    }
     if($Mode -eq 'audio'){
         if($c -cnotmatch '\A(?:capture|(?:seek|span)=[0-9]{1,9})\z'){throw "Invalid audio preview token: $c"}
         continue
@@ -72,6 +84,7 @@ try {
     Push-Location -LiteralPath $base
     try {
         $argv=@('--preview',$Mode)+$Commands
+        if($DataOnly){$argv[0]='--inspect'}
         # Never treat a native panic as JSON or publish a partial stream.
         $stderr="$base/render.err"
         try {
@@ -83,10 +96,30 @@ try {
             }
             throw
         }
+        if($DataOnly){
+            if($lines.Count -ne @($Commands -ceq 'capture').Count -or
+               (Get-ChildItem -LiteralPath $base -File -Filter '*.png')){throw 'Unexpected canvas data output'}
+            foreach($line in $lines){
+                $row=$line|ConvertFrom-Json -AsHashtable
+                if($row.Count -ne 6 -or $row.hash -isnot [string] -or $row.hash -cnotmatch '^-?[0-9]+$'){
+                    throw 'Invalid canvas data'
+                }
+                foreach($field in 'surface','target','localX','localY','pixels'){
+                    if($row[$field] -isnot [long]){throw "Invalid canvas field $field"}
+                }
+            }
+            $lines
+            return
+        }
         $frames=@($lines | ForEach-Object {
             $frame=ConvertFrom-Json -InputObject $_ -AsHashtable
             if($frame.file -cnotmatch '^frame-[0-9]+\.png$' -or $frame.hash -isnot [string] -or $frame.hash -cnotmatch '^-?[0-9]+$'){
                 throw 'Unexpected frame metadata'
+            }
+            if($Mode -eq 'canvas'){
+                $frame.command=$prefix+" $($frame.projection) depth=$($frame.depth) yaw=$($frame.yaw) opacity=$($frame.opacity) cover=$($frame.cover) probe=$($frame.probeX),$($frame.probeY) capture"
+                $frame
+                return
             }
             if($Mode -eq 'audio'){
                 $frame.command=$prefix+" seek=$($frame.time_ms) span=$($frame.span_ms) capture"

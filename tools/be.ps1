@@ -54,10 +54,10 @@ switch ($Command.ToLower()) {
         }
         $mode='material';$model='';$clip='';$offset=0
         if($Rest.Count){$mode=$Rest[0];$offset=1}
-        if($mode -in 'model','animation','audio' -and $Rest.Count -gt 1){$model=$Rest[1];$offset=2}
+        if($mode -in 'model','animation','audio','canvas' -and $Rest.Count -gt 1){$model=$Rest[1];$offset=2}
         if($mode -eq 'animation' -and $Rest.Count -gt 2){$clip=$Rest[2];$offset=3}
         $tokens=@($Rest | Select-Object -Skip $offset)
-        & "$scripts/preview.ps1" -Mode $mode -Model $model -Clip $clip -Commands $tokens -JsonLines:($Command -eq 'cui')
+        & "$scripts/preview.ps1" -Mode $mode -Model $model -Clip $clip -Commands $tokens -JsonLines:($Command -eq 'cui') -DataOnly:($mode -eq 'canvas' -and $Command -eq 'cui')
     }
     { $_ -in 'studio','editor' } {
         if ($Rest.Count -and $Rest[0] -in 'admin','shots') { Invoke-BeStudio $Rest[0]; return }
@@ -102,6 +102,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <pm [build|test|open PROJECT]|goals [open|all|json]|table WORKBOOK.xlsx SHEET|preview|cui [material|model OBJ|animation OBJ CLIP|audio FILE.wav|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|test|render [mode]|pack|shots|verify-shots|status>"
+        "usage: be <pm [build|test|open PROJECT]|goals [open|all|json]|table WORKBOOK.xlsx SHEET|preview|cui [material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|test|render [mode]|pack|shots|verify-shots|status>"
     }
 }

@@ -172,6 +172,7 @@ try {
     . "$PSScriptRoot/resolve-compiler.ps1"
     $Wang=Resolve-EditorCompiler $Wang
     $app="$out/app"
+    & "$PSScriptRoot/stage-canvas.ps1" -Destination $out
     foreach($d in 'app/src','gui/src','profile'){[void][IO.Directory]::CreateDirectory("$out/$d")}
     foreach($file in Get-ChildItem -LiteralPath "$root/src" -File -Filter '*.wang'){
         if($file.Name -notin 'main.wang','pointer.wang','view_projection.wang'){Copy-Plain $file.FullName "$app/src/$($file.Name)"}

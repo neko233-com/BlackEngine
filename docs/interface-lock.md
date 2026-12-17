@@ -162,6 +162,9 @@ pub fn shadow_factor(depth: List<float64>, size: int64, light_vp: Mat4, world: V
 pub class RenderStats { triangles: int64; drawn: int64; culled: int64; pixels: int64; shadow_texels: int64; ms_setup: int64; ms_raster: int64; }
 pub fn render_stats_new() -> RenderStats
 pub fn render_scene(scene: Scene, cam: Camera, img: Image, stats: RenderStats) -> void
+pub fn render_ortho(sc: Scene, cam: Camera, img: Image, stats: RenderStats, verticalSize: float64) -> bool
+// raster.draw_projected takes draw_triangle_textured arguments plus a final ortho:bool.
+// Orthographic vertices use inv_w = 1 and z = signed forward distance.
 
 // backend.wang
 pub fn backend_names() -> List<string>          // ["soft","vulkan","metal","webgpu"]
@@ -1314,3 +1317,10 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - [layout_history](../editor/src/layout_history.wang) 的 create、record、undo、redo、undo_count、redo_count 管理单个会话的 32 对 BEL 快照。undo 和 redo 在没有记录时返回空字符串。layout_session.persist 记录操作，sync 只同步。工作区诊断增加 layoutUndo 和 layoutRedo 计数。
 - stylesheet.parse 和 resolve 保持原签名，变量的类型、引用边界和宽度覆盖见[主题变量](../editor/docs/style-variables.md)。
 - PM 的 query.field_error(fields) 在命中缓存前检查列名。query.project_tasks(b,role,owner,id,offset,limit,fields) 按需构建列。见[只读查询](../pm/docs/query.md)。
+
+### 4.94 正交场景与画布资产
+
+- [正交网格和精灵](billboards.md)共享同一客户区、相机与完整可见高度。billboard.prepare_ortho(view,cam,img,verticalSize) 填充 View.ortho 和像素密度。prepare 切回透视。两者均使用倒数深度。
+- [world_canvas](world-canvas.md) 增加 begin_ortho、retarget、pin 和 Surface 的 opacity、alpha、hitAlpha。Frame.epoch 在取消、重绑和相机失效时递增。[world_input](world-input.md) 的 router、viewport、route、cancel、cancel_all、bind、active 管理独立指针。
+- [画布格式与预览](canvas-assets.md)约定 canvas_asset.decode(text) 的 Asset、canvas_stage 的 empty、load、render、probe。browser.canvas_path、canvas_info、canvas_snapshot 只获取资产目录下的有界快照。canvas_inspector 的 view、select、draw、refresh、event、close 和 diagnostics 维护只读会话。选中画布后工作区诊断增加 canvasPreview。
+- `be cui canvas` 每次采样返回一行精简 JSON。人用 `be preview canvas` 使用 blackengine.preview/1，包含同一组命中字段、相机参数和恢复该帧的命令。

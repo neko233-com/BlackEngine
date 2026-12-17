@@ -4,7 +4,7 @@
 //   * backface cull on screen-space signed area
 //   * viewport / bounding-box clip
 //   * barycentric coverage with perspective-corrected (1/w) interpolation
-//   * float64 z-buffer stored as inv_w (larger = closer)
+//   * float64 z-buffer stores inverse forward distance (larger = closer)
 //
 // Shadow lookup runs per fragment: the interpolated world position is carried
 // on the vertex and resolved against the light-space depth map once per pixel,
@@ -132,12 +132,32 @@ pub fn draw_triangle_textured(
     ambient: float64,
     tex: texture.Texture,
 ) -> void {
+    draw_projected(img, a, b, c, flat, stats, depth, size, light_vp, shadow_on, ambient, tex, false);
+}
+
+// Orthographic vertices carry linear forward distance in z and inv_w=1.
+// Other varyings share the existing interpolation and shading path.
+pub fn draw_projected(
+    img: image.Image,
+    a: Vertex,
+    b: Vertex,
+    c: Vertex,
+    flat: int64,
+    stats: RasterStats,
+    depth: List<float64>,
+    size: int64,
+    light_vp: bmath.Mat4,
+    shadow_on: bool,
+    ambient: float64,
+    tex: texture.Texture,
+    ortho: bool,
+) -> void {
     stats.triangles += 1;
 
     // Backface cull: screen-space signed area. Front faces (CCW from outside,
     // right-handed) end up with area < 0 after the y-flip; area > 0 is backface.
     let area = edge_s(a.x, a.y, b.x, b.y, c.x, c.y);
-    if area > 0.0 {
+    if area > 0.0 || (ortho && (area == 0.0 || area - area != 0.0)) {
         stats.culled += 1;
         return;
     }
@@ -175,6 +195,17 @@ pub fn draw_triangle_textured(
     // Viewport clip: any vertex outside the frame counts as clipped.
     if min_x < 0.0 || max_x >= (img.w as float64) || min_y < 0.0 || max_y >= (img.h as float64) {
         stats.clipped += 1;
+    }
+    if ortho {
+        // Clipping before the integer cast also covers extreme zoom levels.
+        if max_x < 0.0 || min_x >= (img.w as float64) || max_y < 0.0 || min_y >= (img.h as float64) {
+            stats.culled += 1;
+            return;
+        }
+        min_x = bmath.clampf(min_x, 0.0, img.w as float64);
+        min_y = bmath.clampf(min_y, 0.0, img.h as float64);
+        max_x = bmath.clampf(max_x, 0.0, img.w as float64);
+        max_y = bmath.clampf(max_y, 0.0, img.h as float64);
     }
 
     var x0 = min_x as int64;
@@ -240,8 +271,17 @@ pub fn draw_triangle_textured(
             let l2 = q2 / denom;
 
             // Perspective-corrected interpolation: weight = lambda * inv_w.
-            let dw = a.inv_w * l0 + b.inv_w * l1 + c.inv_w * l2;
-            if dw <= 0.0 {
+            var dw = a.inv_w * l0 + b.inv_w * l1 + c.inv_w * l2;
+            var inverse = dw;
+            if ortho {
+                // The varyings are affine. Depth is affine too, but the
+                // framebuffer shared with billboards stores its reciprocal.
+                dw = 1.0;
+                let z = (a.z * q0 + b.z * q1 + c.z * q2) / denom;
+                if !(z > 0.0) { px += 1; continue; }
+                inverse = 1.0 / z;
+            }
+            if inverse <= 0.0 {
                 px += 1;
                 continue;
             }
@@ -278,20 +318,25 @@ pub fn draw_triangle_textured(
             let cur = img.depth.Get(idx as int32);
             // Depth buffer is initialized to 1.0 (empty/far): an empty slot
             // always accepts; otherwise the larger inv_w (closer) wins.
-            if cur != 1.0 && dw <= cur {
+            if cur != 1.0 && inverse <= cur {
                 px += 1;
                 continue;
             }
             // Reserve the clear value even when the camera is exactly one
             // unit from a face. Billboards use the same inverse-depth ABI.
-            if dw == 1.0 { img.depth.Set(idx as int32, 1.0000000000000002); }
-            else { img.depth.Set(idx as int32, dw); }
+            if inverse == 1.0 { img.depth.Set(idx as int32, 1.0000000000000002); }
+            else { img.depth.Set(idx as int32, inverse); }
 
             var base_col = flat;
             if !texture.texture_is_empty(tex) {
                 let fu = (a.inv_w * l0 * a.u + b.inv_w * l1 * b.u + c.inv_w * l2 * c.u) / dw;
                 let fv = (a.inv_w * l0 * a.v + b.inv_w * l1 * b.v + c.inv_w * l2 * c.v) / dw;
-                base_col = texture.texture_sample(tex, fu, fv);
+                if ortho {
+                    // Bound repeat wrapping even for very large tiled UVs.
+                    base_col = texture.texture_sample(tex, fu - Math.Floor(fu), fv - Math.Floor(fv));
+                } else {
+                    base_col = texture.texture_sample(tex, fu, fv);
+                }
             }
             let col = shade.shade_color(base_col, brightness);
             let r = col / 65536 % 256;

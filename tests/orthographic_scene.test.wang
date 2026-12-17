@@ -1,0 +1,144 @@
+import "../src/core/bmath.wang" as math3;
+import "../src/core/image.wang" as image;
+import "../src/core/scene.wang" as scene;
+import "../src/core/texture.wang" as texture;
+import "../src/render/pipeline.wang" as pipe;
+@version("1")
+
+fn camera()->scene.Camera{
+    let c=scene.camera_default();
+    c.position=math3.v3(0.0,0.0,0.0);c.target=math3.v3(0.0,0.0,-1.0);
+    c.near=0.5;c.far=20.0;
+    return c;
+}
+fn unlit()->scene.Scene{
+    let s=scene.scene_new();
+    s.light.casts_shadow=false;s.light.intensity=0.0;s.ambient=1.0;
+    return s;
+}
+fn vertex(m:scene.Mesh,x:float64,y:float64,d:float64,u:float64,v:float64){
+    m.positions.Push(x);m.positions.Push(y);m.positions.Push(-d);
+    m.normals.Push(0.0);m.normals.Push(0.0);m.normals.Push(1.0);
+    m.uvs.Push(u);m.uvs.Push(v);
+}
+// At height 4 on a 16x8 target these corners map to (4,8), (12,8), (4,0).
+fn face(s:scene.Scene,left:float64,right:float64,color:int64)->scene.Entity{
+    let m=new scene.Mesh{positions:List.New(),normals:List.New(),uvs:List.New(),indices:List.New()};
+    vertex(m,-2.0,-2.0,left,0.0,0.0);
+    vertex(m,2.0,-2.0,right,1.0,0.0);
+    vertex(m,-2.0,2.0,left,0.0,1.0);
+    m.indices.Push(0);m.indices.Push(1);m.indices.Push(2);
+    let e=scene.entity_new(s.entities.Len()+1,"triangle",m,scene.mat_solid(color));
+    scene.scene_add(s,e);return e;
+}
+fn distance(img:image.Image,x:int64,y:int64,expected:float64){
+    let at=image.index_of(img,x,y);
+    let error=img.depth.Get(at as int32)-1.0/expected;
+    Assert(error> -0.00000001 && error<0.00000001);
+}
+
+@test
+fn orthographic_extent_depends_on_height_and_aspect_not_distance_or_fov(){
+    let s=unlit();let c=camera();let st=pipe.render_stats_new();
+    let img=image.image_new(16,8);let e=face(s,2.0,2.0,16711680);
+    Assert(pipe.render_ortho(s,c,img,st,4.0));
+    AssertEq(st.triangles,1);AssertEq(st.drawn,1);AssertEq(st.culled,0);AssertEq(st.pixels,36);
+    AssertEq(image.get_pixel(img,3,7),0);AssertEq(image.get_pixel(img,4,0),16711680);
+    AssertEq(image.get_pixel(img,11,7),16711680);AssertEq(image.get_pixel(img,12,7),0);
+    let hash=image.frame_hash(img);distance(img,5,6,2.0);
+    image.clear(img,0,0,0);c.fov_deg=0.0;e.transform.position.z= -10.0;
+    Assert(pipe.render_ortho(s,c,img,st,4.0));
+    AssertEq(image.frame_hash(img),hash);distance(img,5,6,12.0);
+    image.clear(img,0,0,0);
+    Assert(pipe.render_ortho(s,c,img,st,8.0));
+    AssertEq(st.pixels,10);AssertEq(image.get_pixel(img,4,7),0);
+}
+
+@test
+fn inverse_of_linear_depth_occludes_correctly_in_either_submission_order(){
+    let a=unlit();let b=unlit();
+    face(a,2.0,10.0,16711680);face(a,5.0,5.0,255);
+    face(b,5.0,5.0,255);face(b,2.0,10.0,16711680);
+    let img=image.image_new(16,8);let c=camera();let st=pipe.render_stats_new();
+    Assert(pipe.render_ortho(a,c,img,st,4.0));
+    AssertEq(image.get_pixel(img,5,6),16711680);distance(img,5,6,3.5);
+    // At x=8.5 the tilted face is 6.5 away. Interpolating 1/z directly
+    // would put it in front of the blue face here.
+    AssertEq(image.get_pixel(img,8,6),255);distance(img,8,6,5.0);
+    let hash=image.frame_hash(img);image.clear(img,0,0,0);
+    Assert(pipe.render_ortho(b,c,img,st,4.0));AssertEq(image.frame_hash(img),hash);
+}
+
+@test
+fn affine_uvs_and_signed_depth_survive_both_clip_planes(){
+    let s=unlit();let e=face(s,-2.0,10.0,255);
+    // One BC1 block. Each row is red, red, green, green.
+    let data:List<int64> = List.New();
+    data.Push(0);data.Push(248);data.Push(224);data.Push(7);
+    while(data.Len()<8){data.Push(80);}
+    e.material.texture=texture.texture_from_bc1(4,4,data);
+    let c=camera();c.near=2.25;c.far=6.75;
+    let img=image.image_new(16,8);let st=pipe.render_stats_new();
+    Assert(pipe.render_ortho(s,c,img,st,4.0));
+    AssertEq(st.triangles,1);AssertEq(st.drawn,1);
+    AssertEq(image.get_pixel(img,6,7),0);AssertEq(image.get_pixel(img,10,7),0);
+    AssertEq(image.get_pixel(img,7,7),16711680);distance(img,7,7,3.25);
+    AssertEq(image.get_pixel(img,8,7),65280);distance(img,8,7,4.75);
+    AssertEq(image.get_pixel(img,9,7),65280);distance(img,9,7,6.25);
+}
+
+@test
+fn off_axis_front_face_uses_parallel_rays_and_mirrored_winding_culls(){
+    let s=unlit();let e=face(s,1.0,9.0,255);
+    e.transform.position.x=3.0;
+    let c=camera();let st=pipe.render_stats_new();let img=image.image_new(16,8);
+    Assert(pipe.render_ortho(s,c,img,st,4.0));
+    AssertEq(image.get_pixel(img,14,7),255);distance(img,14,7,5.5);
+    image.clear(img,0,0,0);
+    e.transform.scale.x= -1.0;
+    Assert(pipe.render_ortho(s,c,img,st,4.0));
+    AssertEq(st.culled,1);AssertEq(st.pixels,0);
+    e.transform.scale.x=1.0;c.position.x=3.0;c.target.x=3.0;
+    Assert(pipe.render_ortho(s,c,img,st,4.0));
+    AssertEq(image.get_pixel(img,4,7),255);AssertEq(image.get_pixel(img,14,7),0);
+}
+
+@test
+fn depth_one_is_an_occluder_and_near_far_boundaries_are_inclusive(){
+    let s=unlit();let c=camera();c.near=1.0;c.far=7.0;
+    face(s,1.0,1.0,255);face(s,7.0,7.0,65280);
+    face(s,0.9,0.9,16711680);face(s,7.1,7.1,16711680);
+    let img=image.image_new(16,8);let st=pipe.render_stats_new();
+    Assert(pipe.render_ortho(s,c,img,st,4.0));
+    AssertEq(st.culled,2);AssertEq(st.drawn,2);
+    AssertEq(image.get_pixel(img,4,7),255);Assert(img.depth.Get(116)>1.0);
+    image.clear(img,0,0,0);image.clear_depth(img,2.0);
+    Assert(pipe.render_ortho(s,c,img,st,4.0));
+    AssertEq(st.pixels,0);AssertEq(image.get_pixel(img,4,7),0);
+}
+
+@test
+fn invalid_camera_buffer_or_mesh_fails_before_drawing(){
+    let s=unlit();face(s,2.0,2.0,255);let e=face(s,3.0,3.0,65280);
+    let c=camera();let st=pipe.render_stats_new();st.pixels=77;
+    let img=image.image_new(16,8);image.clear(img,1,2,3);
+    Assert(!pipe.render_ortho(s,c,img,st,0.0));Assert(!pipe.render_ortho(s,c,img,st,-1.0));
+    c.near=0.0;Assert(!pipe.render_ortho(s,c,img,st,4.0));c.near=c.far;
+    Assert(!pipe.render_ortho(s,c,img,st,4.0));c.near=0.5;
+    c.target=c.position;Assert(!pipe.render_ortho(s,c,img,st,4.0));
+    c.target=c.up;Assert(!pipe.render_ortho(s,c,img,st,4.0));
+    img.w=17;Assert(!pipe.render_ortho(s,camera(),img,st,4.0));img.w=16;
+    e.mesh.indices.Set(2,3);Assert(!pipe.render_ortho(s,camera(),img,st,4.0));
+    AssertEq(st.pixels,77);AssertEq(image.get_pixel(img,4,7),66051);AssertEq(img.depth.Get(116),1.0);
+}
+
+@test
+fn switching_projection_never_modifies_the_camera_or_perspective_result(){
+    let s=unlit();face(s,2.0,6.0,16711680);
+    let c=camera();c.near=2.5;let img=image.image_new(16,8);let st=pipe.render_stats_new();
+    pipe.render_scene(s,c,img,st);Assert(st.pixels>0);let hash=image.frame_hash(img);
+    image.clear(img,0,0,0);Assert(pipe.render_ortho(s,c,img,st,4.0));
+    Assert(image.frame_hash(img)!=hash);
+    image.clear(img,0,0,0);pipe.render_scene(s,c,img,st);
+    AssertEq(image.frame_hash(img),hash);AssertEq(c.fov_deg,60.0);AssertEq(c.near,2.5);
+}

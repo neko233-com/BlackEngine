@@ -1,6 +1,6 @@
 # 2.5D 像素精灵与 3D 网格混合渲染
 
-[Billboard](../src/render/billboard.wang) 把图集中的一块像素图放在透视相机前，与 [3D 软件管线](../src/render/pipeline.wang) 共用同一张 `image.Image` 的 RGB 和深度缓冲。[示例场景](../src/tools/billboard_shot.wang) 用网格搭出石台，用锁定世界 Y 轴的精灵画树，用平行于画面的精灵画悬浮晶体。
+[Billboard](../src/render/billboard.wang) 把图集中的一块像素图放在透视或正交相机前，与 [3D 软件管线](../src/render/pipeline.wang) 共用同一张 `image.Image` 的 RGB 和深度缓冲。[示例场景](../src/tools/billboard_shot.wang) 用网格搭出石台，用锁定世界 Y 轴的精灵画树，用平行于画面的精灵画悬浮晶体。
 
 ## 接入一帧
 
@@ -30,6 +30,18 @@ Assert(written >= 0);
 ```
 
 同一相机和分辨率下，多个精灵可复用一次 `prepare`。相机姿态、视场角、裁剪面或输出尺寸变化后要重新准备。准备失败返回 `false` 并使旧视图失效。`draw` 返回写入的像素数，完全被遮挡、裁掉或透明时返回 `0`，视图无效、图集越界或遮罩长度错误时返回 `-1`。
+
+## 正交视图
+
+横版 2D 和斜视 2.5D 可以保留三维场景，把上例中的投影准备改成以下调用。这里的 6.0 是整个画面在世界空间的高度。16∶9 时完整宽度约 10.67。同一个平面沿视线移动时屏幕尺寸不变，倾斜和遮挡仍然影响哪些像素可见。
+
+```wang
+Assert(pipeline.render_ortho(sc, cam, dst, stats, 6.0));
+Assert(bb.prepare_ortho(view, cam, dst, 6.0));
+Assert(bb.draw(view, dst, tree) >= 0);
+```
+
+接着可为[空间 UI](world-canvas.md) 调用 `world.begin_ortho(f,cam,6.0)`。网格以正向距离做线性插值，再求倒数写深度。精灵与 UI 在像素中心反求同一深度。正交视图忽略 `fov_deg`。带 `lock_y` 的精灵面向平行视线，俯视时若没有水平朝向则不绘制。
 
 ## 坐标与采样
 

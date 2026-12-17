@@ -1,4 +1,4 @@
-// Perspective cutout sprites for the software pipeline. Render opaque meshes
+// Perspective and orthographic cutout sprites. Render matching opaque meshes
 // first, then reuse a prepared camera and one Sprite per instance or batch.
 // No per-draw arrays, vertex objects or temporary images.
 import "../core/bmath.wang" as m;
@@ -8,7 +8,7 @@ import "../core/scene.wang" as scene;
 
 pub class View {
     eye:m.Vec3; right:m.Vec3; up:m.Vec3; forward:m.Vec3;
-    focal:float64; near:float64; far:float64; w:int64; h:int64;
+    focal:float64; near:float64; far:float64; w:int64; h:int64; ortho:bool;
 }
 pub class Sprite {
     atlas:image.Image; mask:List<int64>;
@@ -20,7 +20,7 @@ pub class Sprite {
 pub fn view()->View {
     return new View{eye:m.v3(0.0,0.0,0.0),right:m.v3(0.0,0.0,0.0),
         up:m.v3(0.0,0.0,0.0),forward:m.v3(0.0,0.0,0.0),
-        focal:0.0,near:0.0,far:0.0,w:0,h:0};
+        focal:0.0,near:0.0,far:0.0,w:0,h:0,ortho:false};
 }
 // Top-left atlas coordinates, normalized pivot measured from the top left.
 // Width and height are world units. An empty full-atlas mask means opaque.
@@ -31,7 +31,7 @@ pub fn sprite(atlas:image.Image,mask:List<int64>)->Sprite {
 }
 fn unit(out:m.Vec3,x:float64,y:float64,z:float64)->bool {
     let len=Math.Sqrt(x*x+y*y+z*z);
-    if(!(len>0.00000001)){return false;}
+    if(!(len>0.00000001 && len-len==0.0)){return false;}
     out.x=x/len;out.y=y/len;out.z=z/len;
     return true;
 }
@@ -41,19 +41,38 @@ fn cross(out:m.Vec3,a:m.Vec3,b:m.Vec3)->bool {
 fn valid(img:image.Image)->bool {
     return img.w>0 && img.h>0 && img.w<=32768 && img.h<=32768 && img.rgb.Len()==img.w*img.h*3;
 }
-// Same right-handed look-at and vertical FOV as render_scene. Snapshot the
-// camera once, so moving it during a batch cannot shear later instances.
-pub fn prepare(v:View,cam:scene.Camera,img:image.Image)->bool {
-    v.focal=0.0;
+fn invalidate(v:View)->bool {
+    v.ortho=false;v.focal=0.0;v.w=0;v.h=0;v.near=0.0;v.far=0.0;
+    v.eye.x=0.0;v.eye.y=0.0;v.eye.z=0.0;
+    v.forward.x=0.0;v.forward.y=0.0;v.forward.z=0.0;
+    v.right.x=0.0;v.right.y=0.0;v.right.z=0.0;
+    v.up.x=0.0;v.up.y=0.0;v.up.z=0.0;
+    return false;
+}
+// Both projections snapshot the same right-handed look-at axes. Zero focal
+// length invalidates the view even if a previous batch succeeded.
+fn configure(v:View,cam:scene.Camera,img:image.Image,focal:float64,ortho:bool)->bool {
     if(!valid(img) || img.depth.Len()!=img.w*img.h || !(cam.near>0.0 && cam.far>cam.near &&
-        cam.fov_deg>0.0 && cam.fov_deg<180.0)){return false;}
+        cam.far-cam.far==0.0 && focal>0.0 && focal-focal==0.0)){return invalidate(v);}
     let e=cam.position;let t=cam.target;
     if(!unit(v.forward,t.x-e.x,t.y-e.y,t.z-e.z) || !cross(v.right,v.forward,cam.up) ||
-       !cross(v.up,v.right,v.forward)){return false;}
+       !cross(v.up,v.right,v.forward)){return invalidate(v);}
     v.eye.x=e.x;v.eye.y=e.y;v.eye.z=e.z;
     v.w=img.w;v.h=img.h;v.near=cam.near;v.far=cam.far;
-    v.focal=(img.h as float64)*0.5/Math.Tan(m.rad(cam.fov_deg)*0.5);
-    return v.focal>0.0;
+    v.focal=focal;v.ortho=ortho;
+    return true;
+}
+pub fn prepare(v:View,cam:scene.Camera,img:image.Image)->bool {
+    if(!(cam.fov_deg>0.0 && cam.fov_deg<180.0)){return invalidate(v);}
+    let slope=Math.Tan(m.rad(cam.fov_deg)*0.5);
+    if(!(slope>0.0)){return invalidate(v);}
+    return configure(v,cam,img,(img.h as float64)*0.5/slope,false);
+}
+// verticalSize is the full visible height in world units. In orthographic
+// mode focal is pixels per world unit, independent of forward distance.
+pub fn prepare_ortho(v:View,cam:scene.Camera,img:image.Image,verticalSize:float64)->bool {
+    if(!(verticalSize>0.0)){return invalidate(v);}
+    return configure(v,cam,img,(img.h as float64)/verticalSize,true);
 }
 fn dot(a:m.Vec3,x:float64,y:float64,z:float64)->float64 {
     return a.x*x+a.y*y+a.z*z;
@@ -82,17 +101,24 @@ pub fn draw(v:View,img:image.Image,s:Sprite)->int64 {
     var rx=1.0;var ry=0.0;var rz=0.0;
     var ux=0.0;var uy=1.0;var uz=0.0;
     if(s.lock_y){
-        let horizontal=Math.Sqrt(dx*dx+dz*dz);
+        // Orthographic rays are parallel even for off-axis sprites.
+        var hx=dx;var hz=dz;
+        if(v.ortho){hx=v.forward.x;hz=v.forward.z;}
+        let horizontal=Math.Sqrt(hx*hx+hz*hz);
         if(horizontal<0.00000001){return 0;}
-        let a= -dz/horizontal;let b=dx/horizontal;
+        let a= -hz/horizontal;let b=hx/horizontal;
         rx=dot(v.right,a,0.0,b);ry=dot(v.up,a,0.0,b);rz=dot(v.forward,a,0.0,b);
         ux=v.right.y;uy=v.up.y;uz=v.forward.y;
     }
     let fw=v.w as float64;let fh=v.h as float64;
     var ox=fw*0.5;var oy=fh*0.5;
-    if(s.snap && cz>=v.near){
-        ox+=snap_delta(ox+cx*v.focal/cz);
-        oy+=snap_delta(oy-cy*v.focal/cz);
+    // Projection denominator = qz + u*qr + t*qu. Keep the actual plane
+    // depth independent for near/far clipping and reciprocal depth writes.
+    var qz=cz;var qr=rz;var qu=uz;
+    if(v.ortho){qz=1.0;qr=0.0;qu=0.0;}
+    if(s.snap && (v.ortho || cz>=v.near)){
+        ox+=snap_delta(ox+cx*v.focal/qz);
+        oy+=snap_delta(oy-cy*v.focal/qz);
     }
     var minx=fw;var maxx=0.0;var miny=fh;var maxy=0.0;
     var minz=v.far+1.0;var maxz=0.0;
@@ -103,9 +129,11 @@ pub fn draw(v:View,img:image.Image,s:Sprite)->int64 {
         if(corner>=2){t-=s.height;}
         let z=cz+u*rz+t*uz;
         if(z<minz){minz=z;}if(z>maxz){maxz=z;}
-        if(z>0.0){
-            let px=ox+(cx+u*rx+t*ux)*v.focal/z;
-            let py=oy-(cy+u*ry+t*uy)*v.focal/z;
+        var scale=z;
+        if(v.ortho){scale=1.0;}
+        if(scale>0.0){
+            let px=ox+(cx+u*rx+t*ux)*v.focal/scale;
+            let py=oy-(cy+u*ry+t*uy)*v.focal/scale;
             if(px<minx){minx=px;}if(px>maxx){maxx=px;}
             if(py<miny){miny=py;}if(py>maxy){maxy=py;}
         }
@@ -114,7 +142,7 @@ pub fn draw(v:View,img:image.Image,s:Sprite)->int64 {
     if(maxz<v.near || minz>v.far){return 0;}
     // A corner behind the eye projects through infinity. Bound by the client
     // and clip intersections per pixel instead of dropping the visible part.
-    if(minz<=0.0){minx=0.0;miny=0.0;maxx=fw;maxy=fh;}
+    if(!v.ortho && minz<=0.0){minx=0.0;miny=0.0;maxx=fw;maxy=fh;}
     if(minx>=maxx || miny>=maxy){return 0;}
     let left=m.clampf(minx,0.0,fw);let top=m.clampf(miny,0.0,fh);
     let right=m.clampf(maxx+1.0,0.0,fw);let bottom=m.clampf(maxy+1.0,0.0,fh);
@@ -123,13 +151,13 @@ pub fn draw(v:View,img:image.Image,s:Sprite)->int64 {
     var count:int64=0;var y=y0;
     while(y<y1){
         let py=(oy-(y as float64)-0.5)/v.focal;
-        let c=ry-py*rz;let d=uy-py*uz;let by=py*cz-cy;
+        let c=ry-py*qr;let d=uy-py*qu;let by=py*qz-cy;
         var x=x0;
         while(x<x1){
             // Invert the projected plane at each pixel center. This handles
             // off-axis sprites, camera roll and pitched depth without a seam.
             let px=((x as float64)+0.5-ox)/v.focal;
-            let a=rx-px*rz;let b=ux-px*uz;let bx=px*cz-cx;
+            let a=rx-px*qr;let b=ux-px*qu;let bx=px*qz-cx;
             let det=a*d-b*c;
             if(det>0.000000001 || det< -0.000000001){
                 let u=(bx*d-by*b)/det;let t=(by*a-bx*c)/det;

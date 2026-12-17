@@ -1,0 +1,136 @@
+// Independent pointer captures over the published world canvas hit map.
+// One Router belongs to one host window. No raw pointer id is used as an index.
+import "event.wang" as event;
+import "world_canvas.wang" as world;
+@version("1")
+
+class Press {id:int64;surface:int64;target:int64;}
+pub class Router {
+    frame:world.Frame;epoch:int64;slots:List<Press>;count:int32;
+    windowW:int64;windowH:int64;left:int64;top:int64;width:int64;height:int64;
+    targetW:int64;targetH:int64;custom:bool;enabled:bool;error:string;
+}
+
+fn clear(r:Router){
+    // Captures contain integers only. Nothing in the unused suffix is live.
+    r.count=0;
+}
+pub fn cancel_all(r:Router){
+    clear(r);r.epoch=r.frame.epoch;
+}
+fn sync(r:Router){
+    let f=r.frame;
+    if(r.epoch!=f.epoch){cancel_all(r);}
+    if(r.targetW!=f.img.w || r.targetH!=f.img.h){
+        clear(r);r.targetW=f.img.w;r.targetH=f.img.h;
+        if(!r.custom){
+            r.windowW=r.targetW;r.windowH=r.targetH;
+            r.width=r.targetW;r.height=r.targetH;
+        }
+    }
+    if(!(f.view.focal>0.0) || f.view.w!=r.targetW || f.view.h!=r.targetH){clear(r);}
+}
+pub fn active(r:Router)->int32 {sync(r);return r.count;}
+
+fn find(r:Router,id:int64)->int32 {
+    var i:int32=0;
+    while(i<r.count){
+        if(r.slots.Get(i).id==id){return i;}
+        i+=1;
+    }
+    return -1;
+}
+fn remove_at(r:Router,i:int32){
+    r.count-=1;
+    if(i!=r.count){
+        let dst=r.slots.Get(i);let last=r.slots.Get(r.count);
+        dst.id=last.id;dst.surface=last.surface;dst.target=last.target;
+    }
+}
+pub fn cancel(r:Router,pointerId:int64)->bool {
+    sync(r);
+    let i=find(r,pointerId);
+    if(i<0){return false;}
+    remove_at(r,i);return true;
+}
+
+// Explicit rebinding invalidates even equal-sized frames with the same epoch.
+pub fn bind(r:Router,f:world.Frame){
+    r.frame=f;cancel_all(r);
+    r.targetW=f.img.w;r.targetH=f.img.h;
+    r.windowW=f.img.w;r.windowH=f.img.h;r.left=0;r.top=0;r.width=f.img.w;r.height=f.img.h;
+    r.custom=false;r.enabled=true;r.error="";
+}
+pub fn router(f:world.Frame,capacity:int32)->Router {
+    if(capacity<1 || capacity>64){Panic("world_input: expected 1..64 captures");}
+    let r=new Router{frame:f,epoch:f.epoch,slots:List.New(),count:0,windowW:0,windowH:0,
+        left:0,top:0,width:0,height:0,targetW:0,targetH:0,custom:false,enabled:false,error:""};
+    while(r.slots.Len()<capacity){r.slots.Push(new Press{id: -1,surface: -1,target: -1});}
+    bind(r,f);return r;
+}
+
+// The displayed rectangle can be cropped by the client. Reject invalid
+// geometry without keeping an old transform active during a resize.
+pub fn viewport(r:Router,windowW:int64,windowH:int64,x:int64,y:int64,w:int64,h:int64)->bool {
+    sync(r);
+    if(windowW<1 || windowH<1 || windowW>2147483647 || windowH>2147483647 ||
+       w<1 || h<1 || w>2147483647 || h>2147483647 ||
+       x< -2147483648 || y< -2147483648 || x>=windowW || y>=windowH || x+w<=0 || y+h<=0){
+        clear(r);r.enabled=false;r.error="invalid or fully clipped viewport";return false;
+    }
+    if(r.windowW!=windowW || r.windowH!=windowH || r.left!=x || r.top!=y || r.width!=w || r.height!=h){
+        clear(r);
+    }
+    r.windowW=windowW;r.windowH=windowH;r.left=x;r.top=y;r.width=w;r.height=h;
+    r.custom=true;r.enabled=true;r.error="";return true;
+}
+fn miss()->world.Hit {
+    return new world.Hit{surface: -1,x: -1,y: -1,target_id: -1,kind:"none"};
+}
+fn sample(r:Router,x:int64,y:int64)->world.Hit {
+    if(x<0 || y<0 || x>=r.windowW || y>=r.windowH){return miss();}
+    let u=x-r.left;let v=y-r.top;
+    if(u<0 || v<0 || u>=r.width || v>=r.height){return miss();}
+    // Integer pixel centers. The configured dimensions bound all products.
+    let tx=(2*u+1)*r.targetW/(2*r.width);
+    let ty=(2*v+1)*r.targetH/(2*r.height);
+    return world.pick(r.frame,tx,ty);
+}
+pub fn route(r:Router,pointerId:int64,p:event.Pointer)->world.Hit {
+    sync(r);r.error="";
+    if(pointerId<0){r.error="negative pointer id";return miss();}
+    if(!r.enabled){r.error="viewport disabled";return miss();}
+    let v=r.frame.view;
+    if(!(v.focal>0.0) || v.w!=r.targetW || v.h!=r.targetH){
+        r.error="world frame unavailable";return miss();
+    }
+    let i=find(r,pointerId);
+    if(p.pressed && p.released){
+        if(i>=0){remove_at(r,i);}
+        r.error="contradictory pointer edges";return miss();
+    }
+    let h=sample(r,p.x,p.y);
+    if(p.pressed){
+        // A fresh press replaces this pointer's previous capture only.
+        if(i>=0){remove_at(r,i);}
+        if(h.target_id<0){return h;}
+        if(r.count>=r.slots.Len()){
+            r.error="pointer capacity reached";h.kind="none";h.target_id= -1;return h;
+        }
+        let slot=r.slots.Get(r.count);r.count+=1;
+        slot.id=pointerId;slot.surface=h.surface;slot.target=h.target_id;
+        h.kind="press";return h;
+    }
+    if(!p.released && !p.down){return h;}
+    var same=false;
+    if(i>=0){
+        let slot=r.slots.Get(i);
+        same=h.surface==slot.surface && h.target_id==slot.target;
+        // Release also consumes a press outside the window or over a black bar.
+        if(p.released){remove_at(r,i);}
+    }
+    if(!same){h.kind="none";h.target_id= -1;}
+    else if(p.released){h.kind="click";}
+    else{h.kind="drag";}
+    return h;
+}

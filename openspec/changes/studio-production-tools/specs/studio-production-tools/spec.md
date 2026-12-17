@@ -78,3 +78,25 @@ The runtime SHALL support drawing an existing two-dimensional layout in a three-
 - **WHEN** a pointer lands on an occluded pixel
 - **THEN** the hidden panel receives no click
 - **AND** an unobstructed pixel over its button maps back to the local canvas coordinates
+
+#### Scenario: Shared orthographic scene
+- **WHEN** a host renders meshes, sprites and canvas planes with the same vertical extent
+- **THEN** moving a parallel plane in depth keeps its projected size
+- **AND** the same depth test decides visible and clickable canvas samples
+
+#### Scenario: Input during a resolution change
+- **WHEN** several pointers are pressed and the host changes the target or viewport
+- **THEN** old press records cannot activate a new control
+- **AND** subsequent input is mapped from the visible viewport using the new geometry
+
+### Requirement: Inspectable canvas assets
+The editor and headless tool SHALL render a bounded canvas document using the game's projection and picking logic without executing project code.
+
+#### Scenario: Compare visual and data-only checks
+- **WHEN** a creator requests a capture and an agent inspects the same source at the same resolution and pose
+- **THEN** both results identify the same frame hash, pixel count, surface, target and local coordinates
+- **AND** data-only inspection publishes no images or HTML
+
+#### Scenario: A broken asset replaces a valid preview
+- **WHEN** a user selects a canvas with a malformed hierarchy
+- **THEN** the Inspector clears prior pixels and probes and reports a parse error without altering the source

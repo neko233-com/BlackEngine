@@ -101,6 +101,42 @@ function Close-BeRunCache($Run) {
     if (!(Remove-BeRunCache $Run.FullName)) { Write-Warning "Deferred cache cleanup: $($Run.FullName)" }
 }
 
+# Git local clone fixtures can share read-only objects within a single lease.
+# Attributes are shared by all names. Only clear them if every volume-relative
+# name belongs to the preflighted file set. Never use command output as a
+# deletion path. Missing, incomplete or unrecognizable output defers cleanup.
+function Test-BeLocalHardLinks([string]$File,[Collections.Generic.HashSet[string]]$Owned) {
+    if ($File -cnotmatch '^[a-zA-Z]:\\') { return $false }
+    $info = [Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine([Environment]::SystemDirectory,'fsutil.exe'))
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.KillOnParentExit = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    foreach ($arg in 'hardlink','list',$File) { $info.ArgumentList.Add($arg) }
+    $child = $null
+    try {
+        $child = [Diagnostics.Process]::Start($info)
+        $stdout = $child.StandardOutput.ReadToEndAsync()
+        $stderr = $child.StandardError.ReadToEndAsync()
+        if (!$child.WaitForExit(3000)) {
+            $child.Kill($true)
+            return $false
+        }
+        if ($child.ExitCode -ne 0 -or $stderr.GetAwaiter().GetResult().Length) { return $false }
+        $lines = $stdout.GetAwaiter().GetResult().TrimEnd([char[]]@(13,10)) -split '\r?\n'
+        $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($line in $lines) {
+            if (!$Owned.Contains($line) -or !$names.Add($line)) { return $false }
+        }
+        return $names.Count -ge 2 -and $names.Contains($File.Substring(2))
+    } catch {
+        return $false
+    } finally {
+        if ($child) { $child.Dispose() }
+    }
+}
+
 function Remove-BeRunCache([string]$Path) {
     try {
         # Validate the literal, fully qualified direct child before touching it.
@@ -144,12 +180,20 @@ function Remove-BeRunCache([string]$Path) {
                     else { $files.Add($entry) }
                 }
             }
+            $owned = $null
             foreach ($file in $files) {
                 $attributes = [IO.File]::GetAttributes($file.FullName)
                 if ($attributes -band $link) { return $false }
                 if ($attributes -band [IO.FileAttributes]::ReadOnly) {
-                    # Clearing a hard link's attributes would alter the other name.
-                    if ((Get-Item -LiteralPath $file.FullName -Force -ErrorAction Stop).LinkType) { return $false }
+                    $kind = (Get-Item -LiteralPath $file.FullName -Force -ErrorAction Stop).LinkType
+                    if ($kind) {
+                        if ($kind -ne 'HardLink') { return $false }
+                        if (!$owned) {
+                            $owned = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+                            foreach ($item in $files) { [void]$owned.Add($item.FullName.Substring(2)) }
+                        }
+                        if (!(Test-BeLocalHardLinks $file.FullName $owned)) { return $false }
+                    }
                     [IO.File]::SetAttributes($file.FullName, $attributes -bxor [IO.FileAttributes]::ReadOnly)
                 }
                 [IO.File]::Delete($file.FullName)

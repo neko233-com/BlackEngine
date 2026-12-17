@@ -140,9 +140,9 @@ function New-MeshFixture([string]$folder){
     [IO.File]::WriteAllText("$folder/Rejected.obj","v 1 2 3`nf 1 2 7")
 }
 function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$clientH=1080){
-    $expected='variables','themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality','waveform','invalidwav','mono','orbit','rootmotion','groups','grouped','placement','layoutsteps','meters','designer','tracks'
+    $expected='variables','themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality','waveform','invalidwav','mono','orbit','rootmotion','canvastilt','groups','grouped','placement','layoutsteps','meters','designer','tracks'
     $snapshot=$null
-    if($Sprites){$expected='atlas','night','builtin','sound','geometry','wireframe','tools','noaudio','builder','emptytracks'}
+    if($Sprites){$expected='atlas','night','builtin','sound','geometry','wireframe','canvasortho','tools','noaudio','builder','emptytracks'}
     $frame=0;$events=0;$passed=$false;$phase='idle'
     $draw=[Collections.Generic.List[string]]::new()
     $hits=[Collections.Generic.List[string]]::new()
@@ -175,6 +175,11 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
             if($line -ceq '@hits'){$phase='hits'}else{$draw.Add($line)}
         }elseif($line -ceq '@end'){
             if($draw.Count -lt 60 -or $draw[0] -cne "size`t$clientW`t$clientH" -or $hits.Count -lt 15){throw "Incomplete frame: $name"}
+            if($name -in 'canvasortho','canvastilt'){
+                foreach($action in 'preview','ortho','perspective','cover','reset','reload','close'){
+                    if(!($hits -cmatch "^canvas:$action\t")){throw "Missing canvas control $action"}
+                }
+            }
             if($name -eq 'layoutsteps' -and (!($hits -cmatch '^pick12\t') -or !($draw -cmatch '\tCtrl\+Alt\+Y$'))){
                 throw 'Missing layout history controls'
             }
@@ -288,6 +293,7 @@ $run=New-BeRunCache
 try {
     $base=$run.FullName
     $app="$base/app"
+    & "$PSScriptRoot/stage-canvas.ps1" -Destination $base
     foreach($folder in 'app/src','gui/src'){
         [void][IO.Directory]::CreateDirectory("$base/$folder")
     }
@@ -447,6 +453,12 @@ entry = "src/gui.wang"
     [IO.File]::WriteAllText("$project/theme-bad/Editor/audio-monitor.json",'{"schema":"blackengine.audio/1","owner":1}')
     New-MeshFixture "$project/assets"
     New-MeshFixture "$sprites/assets"
+    $canvas="$editor/../examples/preview/Station.canvas"
+    $canvasHash=(Get-FileHash -LiteralPath $canvas).Hash
+    foreach($fixtureRoot in $project,$sprites){
+        Copy-Item -LiteralPath $canvas -Destination "$fixtureRoot/assets"
+        [IO.File]::WriteAllText("$fixtureRoot/assets/Faulty.canvas","BECANVAS1")
+    }
     $screens=@('1920x1080')
     if($Matrix){$screens+='2560x1440','3840x2088'}
     foreach($screen in $screens){
@@ -469,6 +481,7 @@ entry = "src/gui.wang"
                 Invoke-BeProcess "$base/bin/EditorReplay.exe" @($path,$clientW,$clientH,$mode) 120 |
                     Set-Content -LiteralPath $log -Encoding utf8
                 if((Get-FileHash -LiteralPath "$path/assets/main.scene").Hash -ne $expectedHash){throw "Scene modified in $screen $mode"}
+                if((Get-FileHash -LiteralPath "$path/assets/Station.canvas").Hash -ne $canvasHash){throw 'Inspector changed the canvas asset'}
                 if((Get-FileHash -LiteralPath "$path/assets/Signal.WAV").Hash -ne $wavHash){throw 'Inspector changed the WAV source'}
                 foreach($name in 'Beacon.obj','Beacon.clip','Pyramid.glb','Pyramid.clip','Rejected.obj'){
                     if((Get-FileHash -LiteralPath "$path/assets/$name").Hash -ne (Get-FileHash -LiteralPath "$source/assets/$name").Hash){throw "Inspector changed $name"}
