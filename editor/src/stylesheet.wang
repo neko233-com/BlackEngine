@@ -1,10 +1,11 @@
-// A small single-widget CSS dialect. Parse once, then resolve into a caller's
+// A bounded widget CSS dialect. Parse once, then resolve into a caller's
 // reusable Style. Rules are ordered at load time, never while painting.
 @version("1")
 
 pub class Style {
     bg:int64; fg:int64; border:int64; borderWidth:int64;
     radius:int64; padding:int64; margin:int64; gap:int64;
+    topLeft:int64; topRight:int64; bottomRight:int64; bottomLeft:int64;
 }
 class Token {
     name:string; prefix:string; suffix:string; word:string;
@@ -33,6 +34,7 @@ class Block {
 }
 class Rule {
     id:string; classes:List<Token>; weight:int64;
+    scoped:bool; parentId:string; parentClasses:List<Token>;
     hover:int32; active:int32; focus:int32; disabled:int32;
     values:Style; scope:Scope;
 }
@@ -43,11 +45,13 @@ pub class Sheet {
 }
 
 fn partial()->Style{
-    return new Style{bg:-1,fg:-1,border:-1,borderWidth:-1,radius:-1,padding:-1,margin:-1,gap:-1};
+    return new Style{bg:-1,fg:-1,border:-1,borderWidth:-1,radius:-1,padding:-1,margin:-1,gap:-1,
+        topLeft:-1,topRight:-1,bottomRight:-1,bottomLeft:-1};
 }
 fn reset(out:Style){
     out.bg=0x151515;out.fg=0xd5d5d5;out.border=0;
     out.borderWidth=0;out.radius=0;out.padding=0;out.margin=0;out.gap=0;
+    out.topLeft=0;out.topRight=0;out.bottomRight=0;out.bottomLeft=0;
 }
 pub fn style()->Style{
     let out=partial();
@@ -59,34 +63,55 @@ fn overlay(out:Style,s:Style){
     if(s.fg>=0){out.fg=s.fg;}
     if(s.border>=0){out.border=s.border;}
     if(s.borderWidth>=0){out.borderWidth=s.borderWidth;}
-    if(s.radius>=0){out.radius=s.radius;}
+    // The shorthand resets every corner, including more general rules.
+    if(s.radius>=0){
+        out.radius=s.radius;
+        out.topLeft=s.radius;out.topRight=s.radius;out.bottomRight=s.radius;out.bottomLeft=s.radius;
+    }
+    if(s.topLeft>=0){out.topLeft=s.topLeft;}
+    if(s.topRight>=0){out.topRight=s.topRight;}
+    if(s.bottomRight>=0){out.bottomRight=s.bottomRight;}
+    if(s.bottomLeft>=0){out.bottomLeft=s.bottomLeft;}
     if(s.padding>=0){out.padding=s.padding;}
     if(s.margin>=0){out.margin=s.margin;}
     if(s.gap>=0){out.gap=s.gap;}
 }
-fn matches(r:Rule,id:string,classes:string,hover:bool,active:bool,focus:bool,disabled:bool)->bool{
-    if(!r.scope.active || (r.id!="" && r.id!=id) ||
-        (r.hover!=0 && (r.hover>0)!=hover) || (r.active!=0 && (r.active>0)!=active) ||
-        (r.focus!=0 && (r.focus>0)!=focus) || (r.disabled!=0 && (r.disabled>0)!=disabled)){return false;}
+fn includes(tokens:List<Token>,classes:string)->bool{
     var i:int32=0;
-    while(i<r.classes.Len()){
-        let t=r.classes.Get(i);
+    while(i<tokens.Len()){
+        let t=tokens.Get(i);
         if(classes!=t.name && !classes.StartsWith(t.prefix) && !classes.EndsWith(t.suffix) &&
             !classes.Contains(t.word)){return false;}
         i+=1;
     }
     return true;
 }
-// Class names are space separated. The four states are independent, so a
-// disabled selected tab can still request a distinct active:disabled style.
-pub fn resolve(sheet:Sheet,out:Style,id:string,classes:string,hover:bool,active:bool,focus:bool,disabled:bool){
+fn matches(r:Rule,id:string,classes:string,hover:bool,active:bool,focus:bool,disabled:bool)->bool{
+    if(!r.scope.active || (r.id!="" && r.id!=id) ||
+        (r.hover!=0 && (r.hover>0)!=hover) || (r.active!=0 && (r.active>0)!=active) ||
+        (r.focus!=0 && (r.focus>0)!=focus) || (r.disabled!=0 && (r.disabled>0)!=disabled)){return false;}
+    return includes(r.classes,classes);
+}
+fn cascade(sheet:Sheet,out:Style,scoped:bool,parentId:string,parentClasses:string,
+    id:string,classes:string,hover:bool,active:bool,focus:bool,disabled:bool){
     reset(out);
     var i:int32=0;
     while(i<sheet.rules.Len()){
         let r=sheet.rules.Get(i);
-        if(matches(r,id,classes,hover,active,focus,disabled)){overlay(out,r.values);}
+        if((!r.scoped || (scoped && (r.parentId=="" || r.parentId==parentId) &&
+            includes(r.parentClasses,parentClasses))) && matches(r,id,classes,hover,active,focus,disabled)){
+            overlay(out,r.values);
+        }
         i+=1;
     }
+}
+// Class names are space separated. Widget states apply to the child.
+pub fn resolve(sheet:Sheet,out:Style,id:string,classes:string,hover:bool,active:bool,focus:bool,disabled:bool){
+    cascade(sheet,out,false,"","",id,classes,hover,active,focus,disabled);
+}
+pub fn resolve_in(sheet:Sheet,out:Style,parentId:string,parentClasses:string,
+    id:string,classes:string,hover:bool,active:bool,focus:bool,disabled:bool){
+    cascade(sheet,out,true,parentId,parentClasses,id,classes,hover,active,focus,disabled);
 }
 
 fn identifier(name:string)->bool{
@@ -100,7 +125,7 @@ fn identifier(name:string)->bool{
     }
     return true;
 }
-fn selector(r:Rule,s:string)->bool{
+fn compound(r:Rule,s:string)->bool{
     if(s=="*"){return true;}
     if(s.Len()==0 || s.Len()>256){return false;}
     var i:int32=0;
@@ -126,7 +151,7 @@ fn selector(r:Rule,s:string)->bool{
             // The maximum class/pseudo count is twelve.
             r.weight+=100;
         }else if(kind=="."){
-            if(r.classes.Len()>=8){return false;}
+            if(r.classes.Len()+r.parentClasses.Len()>=8){return false;}
             var j:int32=0;
             while(j<r.classes.Len()){
                 if(r.classes.Get(j).name==name){return false;}
@@ -144,6 +169,21 @@ fn selector(r:Rule,s:string)->bool{
         }else{return false;}
     }
     return true;
+}
+// A widget exposes one logical owner. Whitespace and > both match this
+// owner. Parse both compounds into the same specificity score.
+fn selector(r:Rule,s:string)->bool{
+    if(s.Len()>256){return false;}
+    let text=s.Replace("\n"," ").Replace("\r"," ").Replace("\t"," ");
+    var at=text.IndexOf(">");
+    if(at<0){at=text.IndexOf(" ");}
+    if(at<0){return compound(r,text);}
+    let parent=text.Substr(0,at).Trim();
+    let child=text.Substr(at+1,text.Len()-at-1).Trim();
+    if(parent.Contains(":") || !compound(r,parent)){return false;}
+    r.scoped=true;r.parentId=r.id;r.parentClasses=r.classes;
+    r.id="";r.classes=List.New();
+    return compound(r,child);
 }
 fn rgb(s:string)->int64{
     if(!s.StartsWith("#") || (s.Len()!=4 && s.Len()!=7)){return -1;}
@@ -193,6 +233,10 @@ fn assign(out:Style,key:string,value:int64)->bool{
     else if(key=="border-color"){out.border=value;}
     else if(key=="border-width"){out.borderWidth=value;}
     else if(key=="border-radius"){out.radius=value;}
+    else if(key=="border-top-left-radius"){out.topLeft=value;}
+    else if(key=="border-top-right-radius"){out.topRight=value;}
+    else if(key=="border-bottom-right-radius"){out.bottomRight=value;}
+    else if(key=="border-bottom-left-radius"){out.bottomLeft=value;}
     else if(key=="padding"){out.padding=value;}
     else if(key=="margin"){out.margin=value;}
     else if(key=="gap"){out.gap=value;}
@@ -234,7 +278,13 @@ fn link_names(sheet:Sheet,x:Expression){
         i+=1;
     }
 }
-fn declaration(sheet:Sheet,out:Style,property:string,s:string,block:Block,latest:Map<string,int32>)->bool{
+fn shadow(sheet:Sheet,latest:Map<string,int32>,key:string){
+    if(latest.Has(key)){
+        let prev=sheet.bindings.Get(latest.Get(key));
+        prev.live=false;
+    }
+}
+fn single_value(sheet:Sheet,out:Style,property:string,s:string,block:Block,latest:Map<string,int32>)->bool{
     var key=property;
     if(block.head==":root"){
         if(!token_name(key)){return false;}
@@ -256,10 +306,7 @@ fn declaration(sheet:Sheet,out:Style,property:string,s:string,block:Block,latest
     let color=key=="background" || key=="color" || key=="border-color";
     // Still validate shadowed declarations. Remove them after preflight so
     // a later literal always wins, including the background-color alias.
-    if(latest.Has(key)){
-        let prev=sheet.bindings.Get(latest.Get(key));
-        prev.live=false;
-    }
+    shadow(sheet,latest,key);
     if(s.StartsWith("var(")){
         let x=expression(s);
         if(x.kind<0 || !assign(out,key,-1)){return problem(sheet,"Invalid value for "+key,block.index);}
@@ -270,6 +317,50 @@ fn declaration(sheet:Sheet,out:Style,property:string,s:string,block:Block,latest
     }
     let value=literal(s,color);
     return value>=0 && assign(out,key,value);
+}
+// Split only between complete lengths. Spaces in nested var() fallbacks
+// belong to their expression. Elliptic slash syntax is not supported.
+fn declaration(sheet:Sheet,out:Style,property:string,s:string,block:Block,latest:Map<string,int32>)->bool{
+    if(property!="border-radius" || block.head==":root"){
+        return single_value(sheet,out,property,s,block,latest);
+    }
+    let parts:List<string> = List.New();
+    var depth:int32=0;
+    var start:int32=0;
+    var i:int32=0;
+    let text=s+" ";
+    while(i<text.Len()){
+        let ch=text.Substr(i,1);
+        if(ch=="("){depth+=1;if(depth>16){return false;}}
+        if(ch==")"){depth-=1;if(depth<0){return false;}}
+        if(depth==0 && " \n\r\t".Contains(ch)){
+            if(i>start){
+                if(parts.Len()>=4){return false;}
+                parts.Push(text.Substr(start,i-start));
+            }
+            start=i+1;
+        }
+        i+=1;
+    }
+    if(depth!=0 || parts.Len()==0){return false;}
+    // Reset previous literals AND width-sensitive bindings here, never
+    // when resolving a variable. Later longhands must survive resizes.
+    let keys=["border-top-left-radius","border-top-right-radius","border-bottom-right-radius","border-bottom-left-radius"];
+    i=0;
+    while(i<4){
+        let key=keys.Get(i);
+        shadow(sheet,latest,key);
+        assign(out,key,-1);
+        i+=1;
+    }
+    if(!single_value(sheet,out,property,parts.Get(0),block,latest)){return false;}
+    if(parts.Len()==1){return true;}
+    // The first value supplies both top-left and any omitted bottom-right.
+    var left=parts.Get(1);
+    if(parts.Len()==4){left=parts.Get(3);}
+    if(!single_value(sheet,out,keys.Get(1),parts.Get(1),block,latest)){return false;}
+    if(parts.Len()>=3 && !single_value(sheet,out,keys.Get(2),parts.Get(2),block,latest)){return false;}
+    return single_value(sheet,out,keys.Get(3),left,block,latest);
 }
 fn body(sheet:Sheet,out:Style,block:Block)->bool{
     let s=block.declarations;
@@ -590,7 +681,8 @@ pub fn parse(text:string)->Sheet{
         if(!body(sheet,values,block)){return reject(sheet,"Invalid declaration",block.index);}
         var j:int32=0;
         while(j<group.Len()){
-            let rule=new Rule{id:"",classes:List.New(),weight:0,hover:0,active:0,focus:0,disabled:0,values:values,scope:block.scope};
+            let rule=new Rule{id:"",classes:List.New(),weight:0,scoped:false,parentId:"",parentClasses:List.New(),
+                hover:0,active:0,focus:0,disabled:0,values:values,scope:block.scope};
             if(!selector(rule,group.Get(j).Trim())){return reject(sheet,"Invalid selector",block.index);}
             insert_rule(sheet,rule);
             j+=1;
@@ -615,12 +707,18 @@ pub fn source(name:string)->string{
         "* \{ background:var(--app); color:var(--ink); gap:var(--space); \}"+
         ".metric \{ background:var(--button); color:var(--ink); border-color:var(--edge); border-width:1px; border-radius:var(--round); padding:var(--space); \}"+
         ".section \{ color:var(--focus); \}"+
-        ".panel \{ background:var(--panel); color:var(--ink); \}"+
+        ".panel \{ background:var(--panel); color:var(--ink); padding:9px; gap:7px; \}"+
+        ".caption \{ color:#babec4; \}"+
+        ".divider \{ color:var(--edge); \}"+
+        ".dashboard \{ padding:16px; gap:12px; border-radius:14px; \}"+
+        ".dashboard .title \{ color:var(--accent); \}"+
+        ".dashboard .detail, .dashboard .hint \{ color:#526581; \}"+
         ".label \{ color:var(--ink); \}"+
-        ".tab \{ border-radius:var(--round); padding:var(--space); border-color:var(--app); \}"+
+        ".tab \{ border-radius:var(--round); border-bottom-left-radius:0; border-bottom-right-radius:0; padding:var(--space); border-color:var(--app); \}"+
         ".tab:hover \{ background:var(--hover); \}"+
         ".tab:active \{ background:var(--panel); border-color:var(--edge); border-width:1px; \}"+
         ".button \{ background:var(--button); border-radius:var(--round); border-color:var(--edge); border-width:1px; padding:var(--space); \}"+
+        ".card \{ padding:18px; \}"+
         ".button:hover \{ background:var(--hover); \}"+
         ".button.primary \{ background:var(--accent); color:#fff; \}"+
         ".button:active \{ background:var(--accent); color:#fff; \}"+

@@ -46,6 +46,14 @@ try {
             $fonts["$name/$px"]=[Drawing.Font]::new($faces[$name],[single]$px,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
         }
     }
+    # Neither system text face contains the pencil glyph on Windows.
+    # Use the installed symbol face only for standalone dingbat icons.
+    if ($ContractFonts) {
+        $faces['Symbols']=[Drawing.FontFamily]::new('Segoe UI Symbol')
+        foreach ($px in 14,16) {
+            $fonts["Symbols/$px"]=[Drawing.Font]::new($faces['Symbols'],[single]$px,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
+        }
+    }
     $font=$fonts['BlackEngine Sans/14']
     $format=[Drawing.StringFormat]::GenericTypographic
     $format.FormatFlags=[Drawing.StringFormatFlags]::NoWrap -bor [Drawing.StringFormatFlags]::NoFontFallback
@@ -131,7 +139,9 @@ try {
                 if ($w -le 0 -or $h -le 0 -or $fg -lt 0 -or $fg -gt 16777215) {throw 'Invalid label'}
                 $g.FillRectangle($brush,$x,$y,$w,$h)
                 $brush.Color=[Drawing.Color]::FromArgb(-16777216 -bor $fg)
-                $g.DrawString($p[7],$font,$brush,[Drawing.RectangleF]::new($x,$y,$w,$h),$format)
+                $face=$font
+                if ($ContractFonts -and $p[7] -cmatch '^[\u2700-\u27BF]$') {$face=$fonts["Symbols/$([int]$font.Size)"]}
+                $g.DrawString($p[7],$face,$brush,[Drawing.RectangleF]::new($x,$y,$w,$h),$format)
             }
             default {throw 'Unknown drawing primitive'}
         }

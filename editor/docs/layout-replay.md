@@ -23,11 +23,12 @@ $r.runs | Select-Object template,width,height,checks,failedStep,reason,observed
 | reset | 分隔条 | 双击该分隔条，恢复自动布局或平分自定义分区 |
 | dock、cancel-dock | 来源标签、目标面板、位置 | 从标签发起拖拽，在目标面板内松开或按 Escape |
 | undo、redo | 无 | 用布局历史快捷键撤销或重做 |
+| expect | styles、布尔值 | 检查工作区和后台的主题是否都加载成功，见[样式验收](responsive-theme.md#验证) |
 | expect | custom、布尔值 | 检查是否启用了自定义树 |
 | expect | auto、轴名、布尔值 | 检查预设布局是否保留该轴的自动尺寸请求 |
 | expect | above 或 leftOf、面板 A、面板 B、布尔值 | 比较 A 的底边与 B 的顶边，或 A 的右边与 B 的左边 |
 | expect | undo 或 redo、0 到 32 | 比较当前布局历史条数 |
-| capture | 无 | 记录本步 PNG、绘图指令及命中区域 |
+| capture | 可选 overview、diagnostics、panels | 记录 PNG、绘图指令和命中区域。总览和诊断录制后关闭，panels 保持在 F9 面板 |
 
 分隔条为 ResizeLeft、ResizeRight、ResizeMiddle、ResizeDock 或 ResizeExtra1 至 ResizeExtra4。位移为 -999 至 999 的非零整数，向右和向下为正。来源标签可以是 Scene、Game、HierarchyTab、InspectorTab、Project、Console、Performance、Agent 或 Panels，须在当前界面中可见。目标面板为 Scene、Game、Hierarchy、Inspector 或 Dock。位置为 Left、Right、Top、Bottom 或 Center，实际可停靠范围受布局和最小尺寸限制。自动轴名为 left、right、middle 或 dock，布尔值为 true 或 false。
 

@@ -1,6 +1,31 @@
 #requires -Version 7.7
 # Bounded, data-only layout scenarios. No application paths or arbitrary
 # control names are accepted from a plan.
+function Read-BeProjectStyles([string]$Folder) {
+    $dir=Get-Item -LiteralPath $Folder -Force -ErrorAction Stop
+    if ($dir -isnot [IO.DirectoryInfo]) {throw 'Expected a directory containing theme.css or admin.css'}
+    for ($parent=$dir; $parent; $parent=$parent.Parent) {
+        if ($parent.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {throw 'Linked theme directory'}
+    }
+    $files=@{}
+    foreach ($name in 'theme.css','admin.css') {
+        $items=@($dir.GetFileSystemInfos($name))
+        if (!$items.Count) {continue}
+        $file=$items[0]
+        if ($items.Count -ne 1 -or $file -isnot [IO.FileInfo] -or $file.LinkType -or
+            $file.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {throw "Expected a regular $name"}
+        $stream=$file.OpenRead()
+        try {
+            if ($stream.Length -gt 49152) {throw "Maximum size of $name is 48 KiB"}
+            $bytes=[byte[]]::new($stream.Length)
+            $stream.ReadExactly($bytes)
+            $files[$name]=$bytes
+        } finally { $stream.Dispose() }
+    }
+    if (!$files.Count) {throw 'Expected theme.css or admin.css'}
+    return $files
+}
+
 function Read-BeLayoutPlan([string]$File) {
     $item=Get-Item -LiteralPath $File
     if ($item -isnot [IO.FileInfo] -or $item.LinkType -or $item.Extension -ine '.tsv') { throw 'Expected a regular layout TSV' }
@@ -21,11 +46,11 @@ function Read-BeLayoutPlan([string]$File) {
     $i=0
     foreach ($line in $lines) {
         $i++
-        if ($line -ceq 'capture') { $captures++; continue }
+        if ($line -cmatch "\Acapture(?:\t(?:overview|diagnostics|panels))?\z") { $captures++; continue }
         if ($line -cin 'undo','redo' -or $line -cmatch "\Areset\t$split\z") { continue }
         if ($line -cmatch "\A(?:cancel-)?resize\t$split\t-?[1-9][0-9]{0,2}\z") { continue }
         if ($line -cmatch "\A(?:cancel-)?dock\t(?:Scene|Game|HierarchyTab|InspectorTab|Project|Console|Performance|Agent|Panels)\t$pane\t(?:Left|Right|Top|Bottom|Center)\z") { continue }
-        if ($line -cmatch "\Aexpect\t(?:(?:custom|auto\t(?:left|right|middle|dock)|(?:above|leftOf)\t$pane\t$pane)\t(?:true|false)|(?:undo|redo)\t(?:0|[1-9]|[12][0-9]|3[0-2]))\z") {
+        if ($line -cmatch "\Aexpect\t(?:(?:styles|custom|auto\t(?:left|right|middle|dock)|(?:above|leftOf)\t$pane\t$pane)\t(?:true|false)|(?:undo|redo)\t(?:0|[1-9]|[12][0-9]|3[0-2]))\z") {
             $checks++; continue
         }
         throw "Invalid layout instruction at line $i"
@@ -80,7 +105,7 @@ function Export-BeLayoutRun($Plan,[string]$Log,[string]$OutDir,[string]$Mode,[in
         $step=$i+1
         $row.instruction=$line
         if (!$row.panels.Scene -or !$row.panels.Game) { throw "No panel data at step $step" }
-        if ($line -ceq 'capture' -or $step -eq $result.failedStep) {
+        if ($line.Split([char]9)[0] -ceq 'capture' -or $step -eq $result.failedStep) {
             if ($row.frame -cne "step-$step" -or !$frames.Contains($row.frame)) { throw "Missing layout frame at step $step" }
         } elseif ($row.Contains('frame')) { throw 'Unexpected frame' }
         if ($line.StartsWith("expect`t")) {
@@ -90,6 +115,7 @@ function Export-BeLayoutRun($Plan,[string]$Log,[string]$OutDir,[string]$Mode,[in
         }
     }
     if ($result.checks -ne $expectedChecks) { throw 'Invalid layout check count' }
+    if (!$result.styles.unity -or !$result.styles.admin) { throw 'Missing stylesheet diagnostics' }
     $result.schema='blackengine.layout-replay/1'
     $result.backend='recording'
     $result.ok=$ok
@@ -100,6 +126,6 @@ function Export-BeLayoutRun($Plan,[string]$Log,[string]$OutDir,[string]$Mode,[in
     $result.events=$events
     $result.frames=$frames
     [IO.File]::WriteAllText("$dir/report.json",($result|ConvertTo-Json -Depth 10 -Compress))
-    return [ordered]@{ok=$ok;template=$Mode;width=$W;height=$H;steps=$steps;events=$events;checks=$result.checks;
+    return [ordered]@{ok=$ok;styles=$result.styles;template=$Mode;width=$W;height=$H;steps=$steps;events=$events;checks=$result.checks;
         failedStep=$result.failedStep;reason=$result.reason;observed=$result.observed;report="$dir/report.json"}
 }

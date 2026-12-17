@@ -7,6 +7,7 @@
 #   be shots    render reference frames into build\shots
 #   be cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]    hardware UI readback
 #   be preview input STEPS.tsv | be cui input STEPS.tsv    hidden Win32 text + pointer replay
+#   be cui styles PROJECT/Editor [matrix]   inspect workspace and admin CSS
 #   be cui docking STEPS.tsv [matrix]   full editor layout recording
 #   be status   environment + capability report
 param(
@@ -62,6 +63,13 @@ switch ($Command.ToLower()) {
                 exit 2
             }
             return
+        }
+        if($Rest.Count -and $Rest[0] -eq 'styles'){
+            if($Rest.Count -lt 2 -or $Rest.Count -gt 3 -or !$Rest[1].Trim() -or ($Rest.Count -eq 3 -and $Rest[2] -ne 'matrix')){
+                throw 'Usage: be preview styles PROJECT/Editor [matrix] | be cui styles PROJECT/Editor [matrix]'
+            }
+            & "$scripts/layout-input.ps1" -Steps "$scripts/../examples/input/styles.steps.tsv" -ThemeDir $Rest[1] -Matrix:($Rest.Count -eq 3) -DataOnly:($Command -eq 'cui')
+            exit $LASTEXITCODE
         }
         if($Rest.Count -and $Rest[0] -eq 'docking'){
             if($Rest.Count -lt 2 -or $Rest.Count -gt 3 -or ($Rest.Count -eq 3 -and $Rest[2] -ne 'matrix')){

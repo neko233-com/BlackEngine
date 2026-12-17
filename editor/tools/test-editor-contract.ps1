@@ -1,7 +1,7 @@
 #requires -Version 7.7
 # This is a source compatibility check. Never launch editor/src/main.wang here.
 param([string]$Wang=$env:WANG_EXE,[switch]$Replay,[string]$TraceDir,[switch]$Units,[switch]$Matrix,[switch]$Storage,[switch]$Mesh,[switch]$WaveBudget,[switch]$CanvasGpu,
-    [string]$PlanProject,[string]$PlanGroup,[string]$CanvasAsset,[string]$CanvasSteps,[string]$LayoutSteps)
+    [string]$PlanProject,[string]$PlanGroup,[string]$CanvasAsset,[string]$CanvasSteps,[string]$LayoutSteps,[string]$ThemeDir)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/resolve-compiler.ps1"
@@ -14,12 +14,14 @@ if($TraceDir){
     $TraceDir=[IO.Path]::GetFullPath($TraceDir,$PWD.Path)
     if(Test-Path -LiteralPath $TraceDir){throw 'Use a new directory for the contract traces'}
 }
+if($ThemeDir -and !$LayoutSteps){throw 'ThemeDir requires a layout scenario'}
 if($LayoutSteps){
     if(!$TraceDir -or $PlanProject -or $PlanGroup -or $CanvasAsset -or $CanvasSteps){
         throw 'LayoutSteps requires a fresh TraceDir and cannot be combined with a canvas plan'
     }
     . "$PSScriptRoot/layout-plan.ps1"
     $layoutPlan=Read-BeLayoutPlan $LayoutSteps
+    if($ThemeDir){$styleFiles=Read-BeProjectStyles $ThemeDir}
     $layoutRuns=[Collections.Generic.List[object]]::new()
 }
 if($PlanProject -or $PlanGroup -or $CanvasAsset -or $CanvasSteps){
@@ -208,7 +210,7 @@ function Invoke-CanvasStorageCases([string]$Base,[string]$Exe){
     }
 }
 function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$clientH=1080){
-    $expected='variables','themed','split','removed','stats','layout','default','columns','overview','nested','debug','extensions','rejected','quality','query','waveform','invalidwav','mono','orbit','rootmotion','canvastilt','canvasdesign','canvasfx','groups','grouped','placement','layoutsteps','meters','designer','tracks'
+    $expected='variables','themed','split','removed','stats','layout','default','columns','overview','dashboard','nested','debug','extensions','scoped','rejected','quality','query','waveform','invalidwav','mono','orbit','rootmotion','canvastilt','canvasdesign','canvasfx','groups','grouped','placement','layoutsteps','meters','designer','tracks'
     $snapshot=$null
     $canvasReport=$null
     if($Sprites){$expected='atlas','spritecolumns','night','builtin','spritequery','sound','geometry','wireframe','canvasortho','canvaslayout','canvasstars','tools','noaudio','builder','emptytracks'}
@@ -325,6 +327,18 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
                 if($name -eq 'grouped' -and !($hits -cmatch '^ext:')){throw 'Missing extension next to Console'}
             }
             if($name -ceq 'nested'){Test-NestedHits $hits}
+            if($name -ceq 'variables'){
+                if(!($draw -cmatch "\t$(0xbdedff)\t$(0x234b60)\tAssets$") -or
+                   !($draw -cmatch "^box\t.*\t$(0x2463b9)$")){throw 'Missing named toolbar or transport styles'}
+            }
+            if($name -ceq 'dashboard'){
+                if(!($draw -cmatch "\t$(0x0c6961)\t$(0xe4f7f2)\t") -or
+                   !($hits -cmatch '^prefs:CardBuild\t')){throw 'Missing scoped active dashboard card'}
+            }
+            if($name -ceq 'scoped'){
+                if(!($draw -cmatch "\t$(0xf0f6ff)\t$(0x303c4d)\tdemo3d$") -or
+                   !($hits -cmatch '^ext:\d+:checktools\t')){throw 'Missing scoped panel reflow'}
+            }
             if($name -eq 'themed'){
                 foreach($tab in 'Scene','Game'){
                     if(!($draw -cmatch "\t$(0xe4f2ff)\t$(0x1e3558)\t${tab}$")){throw "Missing themed tab $tab"}
@@ -583,6 +597,12 @@ entry = "src/gui.wang"
                 }
                 $arguments=@($path,$clientW,$clientH,$mode)
                 if($LayoutSteps){
+                    if($ThemeDir){
+                        # Only the two bounded styles come from the project. Never import project actions.
+                        [void][IO.Directory]::CreateDirectory("$path/Editor")
+                        Copy-Item -LiteralPath "$editor/examples/Styles/Editor/toolbar.beui" -Destination "$path/Editor"
+                        foreach($key in $styleFiles.Keys){[IO.File]::WriteAllBytes("$path/Editor/$key",$styleFiles[$key])}
+                    }
                     [IO.File]::WriteAllText("$path/layout.tsv",$layoutPlan.body)
                     $arguments[3]='layout-plan'
                 }

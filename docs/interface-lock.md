@@ -1364,3 +1364,10 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - `editor/src/layouts.wang` 的 preview_columns(p:Plan,b:Book,w:int64,h:int64,edge:string,dx:int64) 返回 bool 并写入 Plan 的 leftRequest、rightRequest、middleRequest。commit_columns(p:Plan,b:Book,w:int64,h:int64) 保存变更，reset_divider(b:Book,p:Plan,edge:string) 返回是否发生改变。自定义树可调用 `editor/src/docktree.wang` 的 balance(t:Tree,index:int32) 调整单个分区，返回 bool。布局存储格式不变。
 - `blackengine.studio-input/1` 的新记录追加 sidebar、inspector、bottom、selected、tab、mode、gesture、target、pointerX、pointerY。旧报告只支持旧指令。见[原生输入](native-input.md)。
 - `be cui docking STEPS.tsv [matrix]` 使用编辑器录制宿主。每套验收记录采用 `blackengine.layout-replay/1`，包含 template、width、height、planSha256、checks、failedStep、reason、observed、trace、frames。失败返回 1，指令校验或运行错误返回 2。详细格式见[布局回放](../editor/docs/layout-replay.md)。
+
+### 编辑器主题与录制验收
+
+- `editor/src/stylesheet.wang` 的 `resolve_in(sheet:Sheet,out:Style,parentId:string,parentClasses:string,id:string,classes:string,hover:bool,active:bool,focus:bool,disabled:bool)` 匹配一层逻辑容器。旧 `resolve` 只匹配无容器限定的规则。Style 新增 int64 的 topLeft、topRight、bottomRight、bottomLeft。radius 保留简写首值，单角覆盖以后绘制用四个独立字段。
+- `editor/src/rounded_box.wang` 的 scale(w,h,tl,tr,bl,br) 返回 Q16 比例，fit(value,factor) 返回像素，inset(top,bottom,row,h) 返回 Q8 偏移，mix(ink,under,outside) 返回 RGB。参数及返回值均为 int64。`editor/src/chrome.wang` 新增 fill_corners(v,x,y,w,h,topLeft,topRight,bottomLeft,bottomRight,ink,under) 和 tab_accent(v,t,x,y,w,h)。v 是 gui.Ui，t 是 css.Style，其余参数均为 int64。绘图函数的半径参数按上排、下排传入。
+- `editor/src/project_theme.wang` 的 source(name:string) 返回宿主预设字符串。slot(name:string,sheet:css.Sheet) 返回 Slot，name 取 unity 或 admin。refresh(s:Slot,root:string) 返回 bool，观测值变化或错误恢复时为真。diagnostics(s:Slot) 返回 json。workspace.State 用 workStyle、adminStyle 分别持有，工作区诊断中的 styles.unity 和 styles.admin 均包含 file、generation、applied、observed、error。
+- `be preview styles PROJECT/Editor [matrix]` 和 `be cui styles PROJECT/Editor [matrix]` 使用固定的 [TSV](../examples/input/styles.steps.tsv)。布局录制协议追加 styles 字段和 expect styles 判断，capture 接受可选 overview、diagnostics、panels。输出和退出码见[分区主题](../editor/docs/responsive-theme.md)。

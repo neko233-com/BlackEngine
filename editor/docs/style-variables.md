@@ -1,8 +1,8 @@
 # 用变量复用项目主题
 
-将[样例主题](../examples/Styles/Editor/theme.css)的内容合入项目的 `Editor/theme.css`。已有主题请保留原文件，检查同名变量和选择器的顺序。工作区把项目样式追加在 `unity` 预设之后，文件上限为 48 KiB。独立后台面板可用 `css.parse(css.source("admin")+"\n"+projectCss)` 复用同一份样式。
+将[样例主题](../examples/Styles/Editor/theme.css)的内容合入项目的 `Editor/theme.css`。已有主题请保留原文件，检查同名变量和选择器的顺序。工作区把项目样式追加在 `unity` 预设之后，文件上限为 48 KiB。项目总览独立读取 [Editor/admin.css](../examples/Styles/Editor/admin.css)，变量互不覆盖。可在 F8 检查当前版本，详见[分区设置和回放](responsive-theme.md#分区设置)。
 
-样例在客户区宽度 1920px 时使用 11px 圆角、7px 间距，2560px 起改用 14px 圆角、9px 间距。焦点标签和扩展按钮悬停时有 2px 边线。表单控件的可点击区域仍由宿主布局决定。工作区只有调用 `css.resolve` 的控件读取主题。
+样例在客户区宽度 1920px 时使用 11px 圆角、7px 间距，2560px 起改用 14px 圆角、9px 间距。焦点标签和扩展按钮悬停时有 2px 边线。表单控件的可点击区域仍由宿主布局决定。扩展用 `css.resolve` 读取通用规则，或用 `css.resolve_in` 同时匹配容器与控件。
 
 给样例追加以下设置即可更换主色、焦点边线和扩展面板指标卡。颜色变量可以写在引用它的规则后面。
 

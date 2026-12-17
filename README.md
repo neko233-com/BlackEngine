@@ -8,7 +8,7 @@ BlackEngine 是用 Wang 开发的 2D / 3D 引擎和 Windows 编辑器。引擎�
 - [生产目标与验收进度](openspec/changes/engine-production-workflows/tasks.md) · [业务模块开关](docs/business-modules.md) · [游戏表格与热重载](docs/business-data.md) · [事件总线](docs/business-events.md)
 - [Spine 4.3 GPU 蒙皮](docs/spine-gpu.md) · [多路音频与分轨混音](docs/audio-duplex.md) · [Windows 宿主](docs/windows-duplex.md) · [Web 宿主](docs/web-duplex.md)
 - [语音房间与按键讲话](docs/voice-controls.md) · [多人语音缓冲](docs/voice-queue.md) · [WAV 波形和试听](docs/audio-waveform.md) · [Inspector 音频剪辑](editor/docs/audio-inspector.md)
-- [F9 项目面板](editor/docs/panel-manifest.md) · [响应式主题](editor/docs/responsive-theme.md) · [二维网格](editor/docs/grid.md)
+- [F9 项目面板](editor/docs/panel-manifest.md) · [分区主题和圆角](editor/docs/responsive-theme.md) · [2D/3D 主题验收](editor/docs/responsive-theme.md#验证) · [二维网格](editor/docs/grid.md)
 - [动画、OBJ、材质预览与 Headless 诊断](docs/creation-workflows.md) · [2.5D 混合渲染](docs/billboards.md) · [世界分块预算](docs/world-streaming.md)
 - [创建 2D 和 3D 工程](docs/projects.md) · [原生工作区和 GUI 扩展](docs/unified-editor.md) · [项目工具栏](editor/docs/toolbar.md)
 - [Windows 原生联机双开](docs/test-sync.md)：按需启动回环 WebSocket 服务，支持 2D/3D 帧同步、项目自定义双人控制和 3D 姿态镜像，不写入独立玩家存档。
