@@ -28,6 +28,30 @@ function failure(){
   d.trace=[{...d.trace[1],step:1,op:'expect',image:'step-1.png'}]
   return {...d,ok:false,steps:1,failedStep:1,frames:['step-1.png'],reason:'expectation_failed',observed:'Café🌍'}
 }
+function workspace(){
+  const plan=['press\tsplit:13','move\t380\t160','capture','move\t420\t170',
+    'release\t432\t180','expect\tsidebar\t430','capture','click\tcommand:7',
+    'expect\tmode\tplay','capture','capture']
+  const pointer={1:[217,150],2:[380,160],4:[420,170],5:[432,180],8:[930,42]}
+  const frames=[]
+  const trace=plan.map((line,index)=>{
+    const step=index+1,op=line.split('\t')[0]
+    const [pointerX,pointerY]=pointer[step] || [-1,-1]
+    const row={step,op,preset:'studio',mode:step<8 ? 'edit' : 'play',tab:'Project',selected:3,
+      sidebar:[215,378,378,418][index] || 430,inspector:310,bottom:184,
+      pointerX,pointerY,target:pointer[step] ? (step===8 ? 'command:7' : 'split:13') : '',
+      gesture:step<5 ? 'split' : 'none',events:1,messages:1,focus:'none',
+      query:'',caret:0,anchor:0,caretX:-1,scroll:0,preedit:''}
+    if(op==='capture'){
+      row.image='step-'+step+'.png'
+      row.imageSha256=digest
+      row.hits=[{action:'split',id:13,x:row.sidebar,y:61,w:4,h:808},...structuredClone(hits)]
+      frames.push(row.image)
+    }
+    return row
+  })
+  return {...sample(),steps:plan.length,checks:2,trace,plan,frames}
+}
 
 // Minimal DOM and manually completable image requests. No browser, disk
 // images or host inputs. Unexpected URL use and HTML injection fail here.
@@ -97,6 +121,128 @@ test('reverse selection is measured in Unicode scalars, preedit only replaces it
   assert.equal($('selection').textContent,'1')
   assert.equal($('caretX').textContent,'158 px')
   assert.equal($('photoHash').textContent,digest)
+  assert.equal($('workspace').hidden,true)
+  assert.equal($('trail').hidden,true)
+  assert.equal($('textState').hidden,false)
+})
+
+test('splitter motion spans captures, scales with the screenshot and can be hidden independently',()=>{
+  const {$,key,choose}=report(workspace())
+  assert.equal($('error').textContent,'')
+  assert.equal($('status').textContent,'检查通过')
+  assert.equal($('workspace').hidden,false)
+  assert.equal($('textState').hidden,true)
+  assert.equal($('sidebar').textContent,'378 px')
+  assert.equal($('inspector').textContent,'310 px')
+  assert.equal($('bottom').textContent,'184 px')
+  assert.equal($('tab').textContent,'Project')
+  assert.equal($('selected').textContent,'#3')
+  assert.equal($('gesture').textContent,'调整分栏')
+  assert.equal($('pointerTarget').textContent,'split:13')
+  assert.equal($('trailLine').attrs.points,'217,150 380,160')
+  assert.equal($('trailEnd').attrs.transform,'translate(380 160)')
+  key('1')
+  assert.equal($('viewport').scrollLeft,230)
+  assert.equal($('viewport').scrollTop,80)
+  key('h')
+  key('p')
+  assert.equal($('trailLayer').style.display,'none')
+  assert.equal($('overlay').children.length,3)
+  key('ArrowRight')
+  assert.equal($('trailLayer').style.display,'none')
+  assert.equal($('sidebar').textContent,'430 px')
+  assert.equal($('gesture').textContent,'无')
+  key('P')
+  assert.equal($('trailLayer').style.display,'')
+  assert.equal($('trailLine').attrs.points,'217,150 380,160 420,170 432,180')
+  assert.equal($('pointerPixels').textContent,'(217, 150) → (432, 180) px')
+  key('ArrowLeft')
+  assert.equal($('trailLine').attrs.points,'217,150 380,160')
+  choose('stepList',5)
+  assert.equal($('actual').textContent,'"430"')
+  assert.equal($('trailLayer').style.display,'none')
+  assert.equal($('pointerInfo').hidden,false)
+})
+
+test('a click starts a new trace and unconnected frames never inherit its pointer',()=>{
+  const {$,choose,key}=report(workspace())
+  choose('stepList',9)
+  assert.equal($('mode').textContent,'运行')
+  assert.equal($('pointerTarget').textContent,'command:7')
+  assert.equal($('trailOrigin').style.display,'none')
+  assert.equal($('trailEnd').attrs.transform,'translate(930 42)')
+  key('ArrowRight')
+  assert.equal($('pointerInfo').hidden,true)
+  assert.equal($('trail').hidden,true)
+  assert.equal($('trailLayer').style.display,'none')
+})
+
+test('a single-step text drag retains the recorded destination and plan origin',()=>{
+  const d=workspace()
+  d.plan[7]='drag\t290\t85\t110\t80'
+  Object.assign(d.trace[7],{op:'drag',pointerX:110,pointerY:80,target:'search'})
+  const {$,choose}=report(d)
+  choose('stepList',9)
+  assert.equal($('trailLine').attrs.points,'290,85 110,80')
+  assert.equal($('pointerTarget').textContent,'search')
+  assert.equal($('pointerStep').textContent,'指针 · 第 8 步')
+})
+
+test('a rejected drag shows only the attempted origin and never the unexecuted motion',()=>{
+  const d=workspace()
+  d.plan[0]='drag\t110\t60\t280\t90'
+  d.trace=[{...d.trace[2],step:1,op:'drag',image:'step-1.png',gesture:'none',
+    pointerX:110,pointerY:60,target:'command:7'}]
+  Object.assign(d,{ok:false,steps:1,failedStep:1,frames:['step-1.png'],checks:0,reason:'outside_field'})
+  const {$}=report(d)
+  assert.equal($('status').textContent,'执行失败')
+  assert.equal($('trailLine').attrs.points,'110,60')
+  assert.equal($('pointerPixels').textContent,'(110, 60) px')
+  assert.equal($('pointerTarget').textContent,'command:7')
+})
+
+test('switching layouts clears a previous action and a fresh admin splitter has its own origin',()=>{
+  const d=workspace()
+  for(const row of d.trace.slice(3))Object.assign(row,{preset:'admin',bottom:0,tab:'',selected:-1})
+  d.plan[1]='release\t380\t160'
+  Object.assign(d.trace[1],{op:'release',gesture:'none'})
+  d.trace[2].gesture='none'
+  d.plan[3]='key\tF2'
+  Object.assign(d.trace[3],{op:'key',pointerX:-1,pointerY:-1,gesture:'none',target:'',sidebar:430})
+  d.plan[4]='press\tsplit:13'
+  Object.assign(d.trace[4],{op:'press',gesture:'split'})
+  for(const row of d.trace.slice(5,7))row.gesture='split'
+  d.plan[7]='release\t432\t180'
+  Object.assign(d.trace[7],{op:'release',pointerX:432,pointerY:180,target:'split:13',mode:'edit'})
+  d.plan[8]='expect\tmode\tedit'
+  for(const row of d.trace.slice(8))row.mode='edit'
+  const {$,key}=report(d)
+  key('ArrowRight')
+  assert.equal($('preset').textContent,'后台管理')
+  assert.equal($('bottom').textContent,'0 px')
+  assert.equal($('selected').textContent,'无')
+  assert.equal($('trailLine').attrs.points,'432,180')
+  assert.equal($('pointerStep').textContent,'指针 · 第 5 步')
+})
+
+test('invalid geometry, missing workspace metadata, or pointer coordinates conflicting with the plan fail before decoding',()=>{
+  for(const change of [
+    d=>delete d.trace[1].sidebar,
+    d=>d.trace[2].bottom=1081,
+    d=>d.trace[0].pointerY=-1,
+    d=>d.trace[0].pointerX=1920,
+    d=>d.trace[1].pointerX=381,
+    d=>d.trace[1].pointerY='5 7',
+    d=>d.trace[5].sidebar=432,
+    d=>d.trace[7].mode='running',
+    d=>d.trace[9].target={}
+  ]){
+    const d=workspace()
+    change(d)
+    const {$,requests}=report(d)
+    assert.equal($('status').textContent,'记录无效')
+    assert.equal(requests.length,0)
+  }
 })
 
 test('keyframes, individual steps, expectation values and unfocused snapshots do not reuse stale pixels',()=>{

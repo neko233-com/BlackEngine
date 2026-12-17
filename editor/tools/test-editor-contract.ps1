@@ -1,7 +1,7 @@
 #requires -Version 7.7
 # This is a source compatibility check. Never launch editor/src/main.wang here.
 param([string]$Wang=$env:WANG_EXE,[switch]$Replay,[string]$TraceDir,[switch]$Units,[switch]$Matrix,[switch]$Storage,[switch]$Mesh,[switch]$WaveBudget,[switch]$CanvasGpu,
-    [string]$PlanProject,[string]$PlanGroup,[string]$CanvasAsset,[string]$CanvasSteps)
+    [string]$PlanProject,[string]$PlanGroup,[string]$CanvasAsset,[string]$CanvasSteps,[string]$LayoutSteps)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/resolve-compiler.ps1"
@@ -13,6 +13,14 @@ if($TraceDir){
     $Replay=$true
     $TraceDir=[IO.Path]::GetFullPath($TraceDir,$PWD.Path)
     if(Test-Path -LiteralPath $TraceDir){throw 'Use a new directory for the contract traces'}
+}
+if($LayoutSteps){
+    if(!$TraceDir -or $PlanProject -or $PlanGroup -or $CanvasAsset -or $CanvasSteps){
+        throw 'LayoutSteps requires a fresh TraceDir and cannot be combined with a canvas plan'
+    }
+    . "$PSScriptRoot/layout-plan.ps1"
+    $layoutPlan=Read-BeLayoutPlan $LayoutSteps
+    $layoutRuns=[Collections.Generic.List[object]]::new()
 }
 if($PlanProject -or $PlanGroup -or $CanvasAsset -or $CanvasSteps){
     if(!$PlanProject -or !$PlanGroup -or !$CanvasAsset -or !$CanvasSteps -or !$TraceDir -or $Matrix){
@@ -200,10 +208,10 @@ function Invoke-CanvasStorageCases([string]$Base,[string]$Exe){
     }
 }
 function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$clientH=1080){
-    $expected='variables','themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality','query','waveform','invalidwav','mono','orbit','rootmotion','canvastilt','canvasdesign','canvasfx','groups','grouped','placement','layoutsteps','meters','designer','tracks'
+    $expected='variables','themed','split','removed','stats','layout','default','columns','overview','nested','debug','extensions','rejected','quality','query','waveform','invalidwav','mono','orbit','rootmotion','canvastilt','canvasdesign','canvasfx','groups','grouped','placement','layoutsteps','meters','designer','tracks'
     $snapshot=$null
     $canvasReport=$null
-    if($Sprites){$expected='atlas','night','builtin','spritequery','sound','geometry','wireframe','canvasortho','canvaslayout','canvasstars','tools','noaudio','builder','emptytracks'}
+    if($Sprites){$expected='atlas','spritecolumns','night','builtin','spritequery','sound','geometry','wireframe','canvasortho','canvaslayout','canvasstars','tools','noaudio','builder','emptytracks'}
     if($CanvasGpu){
         $marker=if($Sprites){'canvaslayout'}else{'canvasdesign'}
         $expected=@(foreach($item in $expected){$item;if($item -eq $marker){$marker.Replace('canvas','gpu')}})
@@ -553,6 +561,7 @@ entry = "src/gui.wang"
         Copy-Item -LiteralPath $canvas -Destination "$fixtureRoot/assets"
         [IO.File]::WriteAllText("$fixtureRoot/assets/Faulty.canvas","BECANVAS1")
     }
+    if($LayoutSteps){[void](New-Item -ItemType Directory -Path $TraceDir -ErrorAction Stop)}
     $screens=@('1920x1080')
     if($Matrix){$screens+='2560x1440','3840x2088'}
     foreach($screen in $screens){
@@ -573,6 +582,10 @@ entry = "src/gui.wang"
                     [Environment]::SetEnvironmentVariable($name,$profile.FullName)
                 }
                 $arguments=@($path,$clientW,$clientH,$mode)
+                if($LayoutSteps){
+                    [IO.File]::WriteAllText("$path/layout.tsv",$layoutPlan.body)
+                    $arguments[3]='layout-plan'
+                }
                 if($CanvasGpu){$arguments+='canvas-gpu'}
                 Invoke-BeProcess "$base/bin/EditorReplay.exe" $arguments 120 |
                     Set-Content -LiteralPath $log -Encoding utf8
@@ -582,7 +595,10 @@ entry = "src/gui.wang"
                 foreach($name in 'Beacon.obj','Beacon.clip','Pyramid.glb','Pyramid.clip','Rejected.obj'){
                     if((Get-FileHash -LiteralPath "$path/assets/$name").Hash -ne (Get-FileHash -LiteralPath "$source/assets/$name").Hash){throw "Inspector changed $name"}
                 }
-                Test-ReplayLog $log -Sprites:($mode -eq 'sprites') -clientW $clientW -clientH $clientH
+                if($LayoutSteps){
+                    $template=if($mode -eq 'sprites'){'demo2d'}else{'demo3d'}
+                    $layoutRuns.Add((Export-BeLayoutRun $layoutPlan $log "$TraceDir/$screen-$template" $template $clientW $clientH))
+                }else{Test-ReplayLog $log -Sprites:($mode -eq 'sprites') -clientW $clientW -clientH $clientH}
             } catch {
                 if(Test-Path -LiteralPath $log){
                     Get-Content -LiteralPath $log -Tail 12
@@ -594,5 +610,12 @@ entry = "src/gui.wang"
                 Pop-Location
             }
         }
+    }
+    if($LayoutSteps){
+        $passed=@($layoutRuns | Where-Object { !$_.ok }).Count -eq 0
+        $summary=[ordered]@{ok=$passed;backend='recording';planSha256=$layoutPlan.sha;runs=$layoutRuns}
+        [IO.File]::WriteAllText("$TraceDir/summary.json",($summary|ConvertTo-Json -Depth 6 -Compress))
+        $summary|ConvertTo-Json -Depth 6 -Compress
+        if(!$passed){throw "Layout expectations failed. See $TraceDir/summary.json"}
     }
 } finally { Close-BeRunCache $run }

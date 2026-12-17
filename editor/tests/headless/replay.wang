@@ -214,6 +214,36 @@ fn drag_tab(s:editor.State,v:gui.Ui,id:string,target:string,cancel:bool){
     else{send(s,v,514,x,y,0,0,false,false,"");}
     Assert(!mouse.owns(v) && !s.tabMoved && s.dragTab=="");
 }
+// Pointer motion changes only the requested columns. A double click
+// restores responsive sizing as one reversible workspace operation.
+fn split_reset(s:editor.State,v:gui.Ui,sprites:bool){
+    let book=s.layout.book;
+    let before=sizes.encode(book);
+    let sceneText=s.p.scene.text;let gameText=s.p.game.text;
+    let edge=find(v,"ResizeMiddle");let x=edge.x+edge.w/2;let y=edge.y+edge.h/2;
+    down(s,v,"ResizeMiddle");Assert(s.resizing && mouse.owns(v));
+    send(s,v,512,x+24,y,0,1,false,false,"");
+    AssertEq(sizes.encode(book),before);
+    send(s,v,514,x+24,y,0,0,false,false,"");
+    Assert(!s.resizing && !mouse.owns(v));
+    let moved=sizes.encode(book);
+    let dims=sizes.resolve(book,v.width,v.height);
+    Assert(dims.left==0 && dims.right==0 && dims.middle!=0);
+    Assert(moved!=before && storage.load(s.p.root)==moved);
+    let offset=find(v,"ResizeMiddle").x+edge.w/2-x;
+    Assert(offset>=23 && offset<=25);
+    if(sprites){frame(s,v,"spritecolumns");}else{frame(s,v,"columns");}
+    click(s,v,"ResizeMiddle");AssertEq(sizes.encode(book),moved);
+    click(s,v,"ResizeMiddle");
+    let reset=sizes.resolve(book,v.width,v.height);
+    Assert(reset.left==0 && reset.right==0 && reset.middle==0);
+    AssertEq(storage.load(s.p.root),before);
+    dispatch(s,v,90,0,0,0,0,true,false,true,"");
+    AssertEq(storage.load(s.p.root),moved);AssertEq(sizes.encode(s.layout.book),moved);
+    dispatch(s,v,89,0,0,0,0,true,false,true,"");
+    AssertEq(storage.load(s.p.root),before);AssertEq(sizes.encode(s.layout.book),before);
+    AssertEq(s.p.scene.text,sceneText);AssertEq(s.p.game.text,gameText);
+}
 fn arrange_tabs(s:editor.State,v:gui.Ui){
     let initial=sizes.encode(s.layout.book);
     drag_tab(s,v,"HierarchyTab","InspectorTab",true);
@@ -337,6 +367,7 @@ fn exercise(s:editor.State,v:gui.Ui){
     click(s,v,"Game");Assert(s.game);click(s,v,"Scene");Assert(!s.game);
     click(s,v,"Layout");click(s,v,"pick10");
     Assert(sizes.split(s.layout.book));
+    split_reset(s,v,false);
     arrange_tabs(s,v);
     Assert(!project.dirty(s.p.scene) && !project.dirty(s.p.game));
     Assert(s.p.scene.index==0 && s.p.game.index==0);
@@ -351,6 +382,7 @@ fn pick_tile(s:editor.State,v:gui.Ui){
 fn exercise_sprites(s:editor.State,v:gui.Ui){
     Assert(s.p.demo=="demo2d" && s.p.gameplay && sizes.split(s.layout.book));
     frame(s,v,"atlas");
+    split_reset(s,v,true);
     pick_tile(s,v);
     click(s,v,"Night");Assert(s.dusk);
     drag_tab(s,v,"Scene","Game",false);
@@ -1469,6 +1501,125 @@ fn acceptance(s:editor.State,v:gui.Ui){
     canvas_editor.shutdown(session);AssertEq(session.target.device.Len(),0);
     Io.Println("@case "+Json.Stringify(report));
 }
+// Exercise actual workspace event handlers against the isolated recording
+// host. The PowerShell side accepts only bounded operations on known panes.
+fn layout_move(s:editor.State,v:gui.Ui,args:[string])->string{
+    let op=args.Get(0);let name=args.Get(1);
+    let before=sizes.encode(s.layout.book);
+    let drag=op=="dock" || op=="cancel-dock";
+    var i=v.hits.Len()-1;
+    while(i>=0 && v.hits.Get(i).id!=name){i-=1;}
+    if(i<0){return "missing_control";}
+    let r=v.hits.Get(i);
+    var x=r.x+r.w/2;var y=r.y+r.h/2;
+    if(drag){y=r.y+16;}
+    if(hit_at(v,x,y)!=name){return "covered_control";}
+    let cancel=op=="cancel-dock" || op=="cancel-resize";
+    if(op=="reset"){
+        click(s,v,name);click(s,v,name);
+    }else{
+        let side=drag && name=="Project";
+        send(s,v,513,x,y,0,1,false,side,name);
+        if(!mouse.owns(v)){return "capture_refused";}
+        if(drag){
+            let dest=sizes.rect(editor.split_plan(s,v),args.Get(2));
+            if(dest.w<32 || dest.h<32){key(s,v,27,false,false);return "missing_destination";}
+            x=dest.x+dest.w/2;y=dest.y+dest.h/2;
+            let edge=args.Get(3);
+            if(edge=="Left"){x=dest.x+12;}
+            else if(edge=="Right"){x=dest.x+dest.w-12;}
+            else if(edge=="Top"){y=dest.y+12;}
+            else if(edge=="Bottom"){y=dest.y+dest.h-12;}
+        }else{
+            let delta=ParseI64(args.Get(2));
+            if(r.w>r.h){y+=delta;}else{x+=delta;}
+            if(x<0 || x>=v.width || y<0 || y>=v.height){
+                key(s,v,27,false,false);return "outside_view";
+            }
+        }
+        send(s,v,512,x,y,0,1,false,false,"");
+        if(sizes.encode(s.layout.book)!=before){return "premature_commit";}
+        if(drag && (!s.tabMoved || s.dropTab!=args.Get(2))){
+            key(s,v,27,false,false);return "invalid_destination";
+        }
+        if(cancel){key(s,v,27,false,false);}
+        else{send(s,v,514,x,y,0,0,false,false,"");}
+    }
+    if(mouse.owns(v) || s.resizing || s.dragTab!=""){return "capture_retained";}
+    let changed=sizes.encode(s.layout.book)!=before;
+    if(cancel && changed){return "cancel_changed_layout";}
+    if(!cancel && !changed){return "no_change";}
+    return "";
+}
+fn truth(value:bool)->string{
+    if(value){return "true";}return "false";
+}
+fn layout_value(s:editor.State,v:gui.Ui,args:[string])->string{
+    let key=args.Get(1);
+    let m=s.layout;
+    if(key=="undo"){return ToString(layout_steps_log.undo_count(m.changes));}
+    if(key=="redo"){return ToString(layout_steps_log.redo_count(m.changes));}
+    let p=editor.split_plan(s,v);
+    if(key=="custom"){return truth(p.custom);}
+    if(key=="auto"){
+        let q=sizes.resolve(m.book,v.width,v.height);
+        let axis=args.Get(2);
+        if(axis=="left"){return truth(q.left==0);}
+        if(axis=="right"){return truth(q.right==0);}
+        if(axis=="middle"){return truth(q.middle==0);}
+        return truth(q.dock==0);
+    }
+    let a=sizes.rect(p,args.Get(2));let b=sizes.rect(p,args.Get(3));
+    if(a.w<=0 || b.w<=0 || a.h<=0 || b.h<=0){return "missing_pane";}
+    if(key=="above"){return truth(a.y+a.h<=b.y);}
+    return truth(a.x+a.w<=b.x);
+}
+fn layout_case(s:editor.State,v:gui.Ui){
+    let plan=project.read("layout.tsv");
+    Assert(plan!="" && plan.Len()<=8192);
+    let lines=plan.Split("\n");
+    let steps=Json.Array();let output=Json.Object();
+    var checks:int32=0;var failed:int32=0;var i:int32=0;
+    var reason="";var observed="";
+    editor.draw(s,v);
+    while(i<lines.Len() && failed==0){
+        let parts=lines.Get(i).Split("\t");let op=parts.Get(0);
+        i+=1;
+        let row=Json.Object();
+        let before=sizes.encode(s.layout.book);
+        if(op=="expect"){
+            checks+=1;
+            let value=layout_value(s,v,parts);
+            Json.Put(row,"observed",Json.FromString(value));
+            if(value!=parts.Get(parts.Len()-1)){reason="expectation_failed";observed=value;}
+        }else if(op=="undo" || op=="redo"){
+            var code:int64=90;if(op=="redo"){code=89;}
+            dispatch(s,v,code,0,0,0,0,true,false,true,"");
+            if(sizes.encode(s.layout.book)==before){reason="history_unavailable";}
+        }else if(op!="capture"){
+            reason=layout_move(s,v,parts);
+        }
+        let body=sizes.encode(s.layout.book);
+        if(before!=body && storage.load(s.p.root)!=body){reason="layout_not_saved";}
+        if(project.dirty(s.p.scene) || project.dirty(s.p.game)){reason="document_changed";}
+        if(reason!=""){failed=i;}
+        if(op=="capture" || failed!=0){
+            let name="step-"+ToString(i);
+            frame(s,v,name);Json.Put(row,"frame",Json.FromString(name));
+        }
+        let snapshot=Json.Parse(editor.diagnostics(s,v));
+        Json.Put(row,"panels",Json.Get(snapshot,"panels"));
+        Json.Put(row,"custom",Json.Get(snapshot,"custom"));
+        Json.Put(row,"undo",Json.Get(snapshot,"layoutUndo"));
+        Json.Put(row,"redo",Json.Get(snapshot,"layoutRedo"));
+        Json.Push(steps,row);
+    }
+    Json.Put(output,"checks",Json.FromI64(checks));Json.Put(output,"failedStep",Json.FromI64(failed));
+    Json.Put(output,"reason",Json.FromString(reason));Json.Put(output,"observed",Json.FromString(observed));
+    Json.Put(output,"trace",steps);
+    Io.Println("@layout "+Json.Stringify(output));
+}
+
 fn main(){
     let args=host.args();
     Assert(args.Len()==4 || (args.Len()==5 && args.Get(4)=="canvas-gpu"));
@@ -1483,6 +1634,9 @@ fn main(){
     let s=editor.model(p);
     editor.project_view(s);
     s.zh=false;
+    if(args.Get(3)=="layout-plan"){
+        layout_case(s,v);gui.shutdown(v);return;
+    }
     if(args.Get(3)=="plan"){
         acceptance(s,v);gui.shutdown(v);return;
     }

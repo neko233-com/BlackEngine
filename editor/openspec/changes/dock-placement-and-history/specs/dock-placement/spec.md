@@ -20,6 +20,19 @@ The editor SHALL retain up to 32 completed layout changes in a session and prote
 - **THEN** redo remains available until the next structural change
 - **AND** neither operation edits the scene
 
+### Requirement: Local divider adjustments
+The editor SHALL retain unaffected automatic column sizes during a drag and support a local divider reset without changing scene data or stored layout slots.
+
+#### Scenario: Resize the middle columns
+- **WHEN** a user drags the divider between Hierarchy and Project in the default 2 by 3 layout
+- **THEN** the Scene and Inspector columns retain their adaptive requests
+- **AND** returning to the original pointer position before release leaves the saved layout unchanged
+
+#### Scenario: Restore a separator
+- **WHEN** a user double-clicks a divider without dragging
+- **THEN** the adjacent preset axes revert to adaptive sizing or the selected custom split returns to equal shares subject to both subtrees' minimum sizes
+- **AND** a changed layout adds exactly one layout history entry while an unchanged layout adds none
+
 ### Requirement: Responsive variable resolution
 The stylesheet SHALL resolve typed aliases and nested fallbacks for each applicable viewport interval.
 
@@ -27,3 +40,16 @@ The stylesheet SHALL resolve typed aliases and nested fallbacks for each applica
 - **WHEN** a later root declaration overrides a radius at the media threshold
 - **THEN** references to that radius resolve to the override only within its interval
 - **AND** invalid reference cycles reject the candidate before it replaces the active theme
+
+### Requirement: Scripted layout acceptance
+The editor SHALL allow bounded, data-only docking steps to use the same layout event handlers as interactive projects. The recording host SHALL be identified in every report.
+
+#### Scenario: Apply a project layout in two templates
+- **WHEN** a scenario moves Project below Hierarchy and Game to the right of Scene
+- **THEN** each temporary project reports panel rectangles, cancellation behavior and layout history at every step
+- **AND** undo and redo restore the prior and resulting panel placements without changing scene or game data
+
+#### Scenario: Report an invalid placement
+- **WHEN** a target is unavailable or a relationship assertion fails
+- **THEN** stop the affected scenario, save a frame and return the failed step with a nonzero command exit
+- **AND** finish the other configured templates and viewport sizes

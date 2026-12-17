@@ -30,10 +30,35 @@ class Gesture {
     shift: bool;
     alt: bool;
     window_id: int64;
+    splitClick: int64;
+    clickTime: int64;
 }
 
 fn gesture_new() -> Gesture {
-    return new Gesture { kind: "", value: 0, x: 0, y: 0, ctrl: false, shift: false, alt: false, window_id: 0, drag: handles.drag_new() };
+    return new Gesture { kind: "", value: 0, x: 0, y: 0, ctrl: false, shift: false, alt: false,
+        window_id: 0, drag: handles.drag_new(), splitClick: 0, clickTime: 0 };
+}
+
+fn cancel_split(a: model.Studio, d: Gesture) {
+    d.splitClick = 0;
+    if d.kind == "split" {
+        ui.split_finish(a.active, false);
+        d.kind = "";
+    }
+}
+
+// The shared window class sends ordinary button presses for both clicks.
+// Never infer a double click from the execution speed of an input plan.
+fn double_split(d: Gesture, id: int64, x: int64, y: int64) -> bool {
+    let now = Ptr.CallI64(Ptr.Resolve("kernel32.dll", "GetTickCount64"));
+    let metrics = Ptr.Resolve("user32.dll", "GetSystemMetrics");
+    let twice = d.splitClick == id && now - d.clickTime <= Ptr.CallI32(Ptr.Resolve("user32.dll", "GetDoubleClickTime"))
+        && Math.Iabs(d.x - x) * 2 <= Ptr.CallI32(metrics, 36)
+        && Math.Iabs(d.y - y) * 2 <= Ptr.CallI32(metrics, 37);
+    d.clickTime = now;
+    d.splitClick = id;
+    if twice { d.splitClick = 0; }
+    return twice;
 }
 
 fn keyboard(a: model.Studio, d: Gesture, e: win.Win32Event) -> bool {
@@ -42,11 +67,16 @@ fn keyboard(a: model.Studio, d: Gesture, e: win.Win32Event) -> bool {
     if e.key == "Shift" { d.shift = down; return false; }
     if e.key == "Alt" { d.alt = down; return false; }
     if !down { return false; }
+    d.splitClick = 0;
+    if d.kind == "split" {
+        if e.key != "Escape" { return false; }
+        cancel_split(a, d);
+        return true;
+    }
     if d.drag.active {
         if e.key != "Escape" { return false; }
         handles.finish(d.drag, a.state, false);
         d.kind = "";
-        Ptr.CallI32(Ptr.Resolve("user32.dll", "ReleaseCapture"));
         return true;
     }
     // Text comes from WM_CHAR / IME result, never from the physical key.
@@ -63,7 +93,18 @@ fn keyboard(a: model.Studio, d: Gesture, e: win.Win32Event) -> bool {
     return true;
 }
 
-fn pointer(a: model.Studio, v: scene.View, d: Gesture, e: win.Win32Event, s:g.Surface) -> bool {
+fn pointer(a: model.Studio, v: scene.View, d: Gesture, e: win.Win32Event, s:g.Surface, interactive: bool) -> bool {
+    if d.kind == "split" {
+        let release = e.kind == "mouse_up" && e.key == "MouseLeft";
+        if !release && e.kind != "mouse_move" { return false; }
+        if e.x != d.x || e.y != d.y { d.splitClick = 0; }
+        let moved = ui.split_move(a.active, e.x, e.y);
+        if release || !moved {
+            ui.split_finish(a.active, moved);
+            d.kind = "";
+        }
+        return true;
+    }
     if d.drag.active && (e.kind == "mouse_down" || e.kind == "wheel") { return false; }
     if e.kind == "wheel" {
         let pane = flex.hit(a.active.tree, e.x, e.y);
@@ -74,6 +115,18 @@ fn pointer(a: model.Studio, v: scene.View, d: Gesture, e: win.Win32Event, s:g.Su
     }
     if e.kind == "mouse_down" {
         let hit = ui.target_at(a.events, e.x, e.y);
+        if hit.action == "split" && e.key == "MouseLeft" && d.kind == "" {
+            if interactive && double_split(d, hit.value, e.x, e.y) {
+                return ui.reset_split(a.active, hit.value);
+            }
+            if ui.split_begin(a.active, hit.value, e.x, e.y) {
+                d.x = e.x; d.y = e.y; d.kind = "split";
+                return true;
+            }
+            d.splitClick = 0;
+            return false;
+        }
+        d.splitClick = 0;
         d.x = e.x; d.y = e.y;
         d.kind = "";
         if hit.action == "search" && e.key == "MouseLeft" {
@@ -111,9 +164,6 @@ fn pointer(a: model.Studio, v: scene.View, d: Gesture, e: win.Win32Event, s:g.Su
                     if scene.start_drag(v, a.state, d.drag, e.x, e.y, false) { d.kind = "object"; }
                 } else { d.kind = "orbit"; }
             }
-        } else if hit.action == "split" {
-            d.kind = "split";
-            d.value = hit.value;
         } else if e.key == "MouseLeft" {
             a.menu_x = hit.x;
             a.menu_y = hit.y + hit.h;
@@ -138,7 +188,6 @@ fn pointer(a: model.Studio, v: scene.View, d: Gesture, e: win.Win32Event, s:g.Su
             let x = ui.clamp(e.x - d.x, area.x, area.x + area.w - 1);
             model.window_input(a, win, panel.pointer(win.content, x, area.y + area.h / 2));
         }
-        if d.kind == "split" { ui.drag_split(a.active, d.value, e.x, e.y); }
         if d.kind == "orbit" { a.yaw = a.yaw + (dx as float64) * 0.008; d.x = e.x; }
         if d.kind == "object" {
             handles.preview(d.drag, a.state, e.x, e.y);
@@ -153,33 +202,52 @@ fn pointer(a: model.Studio, v: scene.View, d: Gesture, e: win.Win32Event, s:g.Su
     return false;
 }
 
+fn has_capture(w: win.Win32Window) -> bool {
+    return Ptr.CallPtr(Ptr.Resolve("user32.dll", "GetCapture")) == w.hwnd;
+}
+
+fn release_capture(w: win.Win32Window) {
+    if has_capture(w) { Ptr.CallI32(Ptr.Resolve("user32.dll", "ReleaseCapture")); }
+}
+
 // Both interactive and isolated runs use this dispatcher. A hidden test
 // window never claims desktop capture or changes the foreground window.
 fn route(w:win.Win32Window, a:model.Studio, v:scene.View, d:Gesture, s:g.Surface,
          events:List<win.Win32Event>, interactive:bool) -> bool {
     var dirty=false;
+    // DefWindowProc can receive WM_SIZE and WM_CAPTURECHANGED synchronously.
+    // Check before dispatch so a late button-up cannot commit a stale drag.
+    let resized=w.width!=s.w || w.height!=s.h;
+    if d.kind=="split" && (resized || (interactive && !has_capture(w))) {
+        cancel_split(a,d);
+        if interactive { release_capture(w); }
+        dirty=true;
+    }
     var i:int32=0;
     while i<events.Len() {
         let e=events.Get(i);
+        let held=d.kind!="";
         if e.kind=="key_down" || e.kind=="key_up" {
             if keyboard(a,d,e) { dirty=true; }
         } else if e.kind=="text" || e.kind=="preedit" || e.kind=="cancel_preedit" {
-            if model.text_event(a,e.kind,e.key) { dirty=true; }
+            if d.kind!="split" && model.text_event(a,e.kind,e.key) { dirty=true; }
         } else if e.kind=="blur" {
+            cancel_split(a,d);
             handles.finish(d.drag,a.state,false);
             model.end_search(a);
-            if interactive && d.kind!="" { Ptr.CallI32(Ptr.Resolve("user32.dll","ReleaseCapture")); }
             d.kind="";d.ctrl=false;d.shift=false;d.alt=false;
             dirty=true;
         } else if e.kind=="resize" {
+            cancel_split(a,d);
             dirty=true;
-        } else if e.kind!="paint" {
-            if pointer(a,v,d,e,s) { dirty=true; }
-            if interactive && e.kind=="mouse_down" && d.kind!="" {
+        } else if e.kind!="paint" && !(resized && e.kind=="mouse_down") {
+            if pointer(a,v,d,e,s,interactive) { dirty=true; }
+            if interactive && !held && e.kind=="mouse_down" && d.kind!="" {
                 Ptr.CallPtr(Ptr.Resolve("user32.dll","SetCapture"),w.hwnd);
+                if d.kind=="split" && !has_capture(w) { cancel_split(a,d); }
             }
-            if interactive && e.kind=="mouse_up" { Ptr.CallI32(Ptr.Resolve("user32.dll","ReleaseCapture")); }
         }
+        if interactive && held && d.kind=="" { release_capture(w); }
         i+=1;
     }
     return dirty;
@@ -223,7 +291,7 @@ fn desktop(a: model.Studio, v: scene.View, smoke: bool) {
     var passes: int64 = 0;
     while !w.closed {
         let events = win.window_poll(w, map);
-        if !w.closed && events.Len() > 0 { win.window_client_size(w); }
+        if !w.closed && (events.Len() > 0 || d.kind == "split") { win.window_client_size(w); }
         if w.closed { break; }
         var i:int32=0;
         while i<events.Len() {
@@ -316,6 +384,7 @@ fn replay(a:model.Studio,v:scene.View) {
                 Assert(s.error=="" && g.present(s,w.hwnd));
             }
         }
+        r.gesture=d.kind;
         plan.record(r,w,a,s,line,count);
         i+=1;
     }

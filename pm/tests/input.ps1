@@ -24,7 +24,7 @@ try{
     }
     $board="BEPROD1`ntask`tmenu`tdesign`tAda`tMain Menu`t2026-01-01`t2026-01-02`tdoing`t`t`ndetail`tmenu`tprogress`t42"
     $expected=if($FrameMismatch){'-1'}else{'-'}
-    $plan="BEACCEPT1`t$version`ncase`tui`tmenu`tedit`t$expected`ncase`tui`tmenu`time`t-"
+    $plan="BEACCEPT1`t$version`ncase`tui`tmenu`tedit`t$expected`ncase`tui`tmenu`time`t-`ncase`tui`tmenu`tlayout`t-"
     [IO.File]::WriteAllText("$editor/production.tsv",$board)
     [IO.File]::WriteAllText("$editor/acceptance.tsv",$plan)
 
@@ -62,19 +62,19 @@ try{
     }
     $report=Get-Content -LiteralPath "$output/acceptance.json" -Raw | ConvertFrom-Json -AsHashtable
     if(!$report.ok -or $report.version -cne $version -or $report.ready -ne !$negative -or
-       $report.pending.Count -or $report.failed.Count -ne [int]$negative -or $report.passed.Count -ne (2-[int]$negative)){
+       $report.pending.Count -or $report.failed.Count -ne [int]$negative -or $report.passed.Count -ne (3-[int]$negative)){
         throw 'Unexpected acceptance verdict'
     }
     if($negative){
         $reason=if($FrameMismatch){'frame_mismatch'}else{'failed'}
         if($report.failed[0].case -cne 'edit' -or $report.failed[0].reason -cne $reason -or
-           $report.passed[0].case -cne 'ime'){throw 'One failure masked another case'}
+           $report.passed[0].case -cne 'ime' -or $report.passed[1].case -cne 'layout'){throw 'One failure masked another case'}
     }
     $lines=[IO.File]::ReadAllLines("$output/results.tsv")
-    if($lines.Length -ne 3 -or $lines[0] -cne "BECHECK1`t$version`t$($report.revision)`t$($report.planRevision)"){
+    if($lines.Length -ne 4 -or $lines[0] -cne "BECHECK1`t$version`t$($report.revision)`t$($report.planRevision)"){
         throw 'Results lost their initial PM snapshot'
     }
-    foreach($i in 1,2){
+    foreach($i in 1,2,3){
         $detail=Get-Content -Raw -LiteralPath "$output/case-$i.json" | ConvertFrom-Json -AsHashtable
         $r=Get-Content -Raw -LiteralPath $detail.report | ConvertFrom-Json -AsHashtable -Depth 12
         if(!$r.closed -or $r.planSha256 -cne $detail.planSha256 -or $detail.version -cne $version -or
@@ -84,6 +84,10 @@ try{
         if($Mismatch -and $i -eq 1 -and ($r.ok -or $r.failedStep -ne 12 -or
            $r.reason -cne 'expectation_failed' -or $r.observed -cne 'Solan')){
             throw 'First assertion failure lost its observed query or step'
+        }
+        if($i -eq 3 -and (!$r.ok -or $r.trace[5].gesture -cne 'split' -or $r.trace[5].sidebar -ne 315 -or
+            $r.trace[-1].sidebar -ne 215 -or $r.trace[-1].tab -cne 'Lighting')){
+            throw 'Workspace case lost its captured preview or rollback'
         }
         $folder=Split-Path -Parent $detail.report
         $hashes=@(foreach($name in $r.frames){(Get-FileHash -LiteralPath "$folder/$name").Hash.ToLowerInvariant()})

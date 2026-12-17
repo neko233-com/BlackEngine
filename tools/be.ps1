@@ -7,6 +7,7 @@
 #   be shots    render reference frames into build\shots
 #   be cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]    hardware UI readback
 #   be preview input STEPS.tsv | be cui input STEPS.tsv    hidden Win32 text + pointer replay
+#   be cui docking STEPS.tsv [matrix]   full editor layout recording
 #   be status   environment + capability report
 param(
     [Parameter(Position = 0)][string]$Command = "status",
@@ -61,6 +62,13 @@ switch ($Command.ToLower()) {
                 exit 2
             }
             return
+        }
+        if($Rest.Count -and $Rest[0] -eq 'docking'){
+            if($Rest.Count -lt 2 -or $Rest.Count -gt 3 -or ($Rest.Count -eq 3 -and $Rest[2] -ne 'matrix')){
+                throw 'Usage: be preview docking STEPS.tsv [matrix] | be cui docking STEPS.tsv [matrix]'
+            }
+            & "$scripts/layout-input.ps1" -Steps $Rest[1] -Matrix:($Rest.Count -eq 3) -DataOnly:($Command -eq 'cui')
+            exit $LASTEXITCODE
         }
         if($Rest.Count -and $Rest[0] -eq 'input'){
             if($Rest.Count -ne 2){throw 'Usage: be preview input STEPS.tsv | be cui input STEPS.tsv'}
@@ -126,6 +134,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <pm [build|test|open PROJECT]|goals [open|all|json]|table WORKBOOK.xlsx SHEET|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|test|render [mode]|pack|shots|verify-shots|status>"
+        "usage: be <pm [build|test|open PROJECT]|goals [open|all|json]|table WORKBOOK.xlsx SHEET|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|test|render [mode]|pack|shots|verify-shots|status>"
     }
 }

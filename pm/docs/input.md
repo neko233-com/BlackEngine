@@ -1,6 +1,6 @@
 # Studio 原生输入分组验收
 
-`pm/input.ps1` 把 Studio 搜索框的输入回放接到 [PM 分组验收](acceptance.md)。每组只编译一次 Studio 原生程序，每例使用独立工作目录和新的 1920×1080 隐藏窗口。录入、按键和指针事件只发给本次 Studio 实例。输入法用例直接提供预编辑和提交事件，不能证明某款系统输入法的候选窗口表现。脚本不运行游戏、项目代码或任务中的命令，不修改看板、进度或验收清单。
+`pm/input.ps1` 把 Studio 的文本、指针和分隔条回放接到 [PM 分组验收](acceptance.md)。每组只编译一次 Studio 原生程序，每例使用独立工作目录和新的 1920×1080 隐藏窗口。录入、按键和指针事件只发给本次 Studio 实例。输入法用例直接提供预编辑和提交事件，不能证明某款系统输入法的候选窗口表现。脚本不运行游戏、项目代码或任务中的命令，不修改看板、进度或验收清单。
 
 ## 准备与审核
 
@@ -20,6 +20,7 @@ $version
 BEACCEPT1	REVIEWED_SHA256
 case	ui	menu	edit	-
 case	ui	menu	ime	-
+case	ui	menu	layout	-
 ```
 
 每份步骤文件对应一个 PM 组，按 `case<TAB>task<TAB>caseId` 分块。任务和用例名区分大小写，限定 1 至 64 位英文字母、数字、点、下划线或连字符，首字符为英文字母或数字。组内须逐项匹配，执行顺序取自 PM 清单。整个分组文件为无 BOM UTF-8，最多 65536 字节、16 例，可用 LF 或 CRLF，允许一个末尾换行。行尾、顺序和空格都计入审核版本。同一 PM 清单共用一个版本，其他组如使用不同步骤文件应单独安排对应版本的验收。
@@ -28,13 +29,14 @@ case	ui	menu	ime	-
 
 | 指令 | 用途 |
 | --- | --- |
-| `click` 后跟 `search` 或 `clear` | 点击本实例中对应控件 |
+| `click` | 点击 search、clear、select:编号 或允许的 command:编号，详见[原生工作台](../../docs/native-input.md) |
+| `press`、`move`、`release` | 按住分隔条后移动并释放。也可在预览后按 Escape 或失焦取消 |
 | `tap` 加 x、y，或 `drag` 加起点和终点的 x、y | 在 1920×1080 客户区模拟输入，起点受控件命中限制 |
 | `type`、`preedit`、`commit` 加文本 | 输入字符、更新预编辑、提交输入法结果 |
 | `cancel`、`blur` | 取消预编辑、失焦 |
 | `key` 加 `shift+Left`、`ctrl+z` 等 | 使用列入白名单的导航、编辑和预设按键 |
 | `capture` | 保存本步 PNG 和命中区域 |
-| `expect` 加属性、预期值 | 核对 `query`、`empty`、`preedit`、`anchor`、`caret`、`focus`、`composition` 或 `preset` |
+| `expect` 加属性、预期值 | 核对 `query`、`empty`、`preedit`、`anchor`、`caret`、`focus`、`composition`、`preset`、`sidebar`、`inspector`、`bottom`、`gesture`、`mode`、`selected` 或 `tab` |
 
 ## 执行与判定
 
@@ -60,4 +62,4 @@ pwsh -NoProfile -File ./pm/tests/input.ps1 -Mismatch
 pwsh -NoProfile -File ./pm/tests/input.ps1 -FrameMismatch
 ```
 
-回归只在临时看板运行，分别检查正常通过、首例断言失败后第二例仍执行、参考帧不一致。后两条命令只有在准确捕获预期失败时才判定回归成功。
+回归只在临时看板运行，分别检查正常通过、首例断言失败后输入法与工作区用例仍执行、参考帧不一致。后两条命令只有在准确捕获预期失败时才判定回归成功。

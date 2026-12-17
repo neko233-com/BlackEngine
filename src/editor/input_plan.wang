@@ -10,11 +10,12 @@ import fs;
 pub class Run {
     trace:json; frames:json; checks:int64; count:int64; failed:int64;
     reason:string; observed:string; messages:int64;
+    gesture:string; held:string; target:string; pointerX:int64; pointerY:int64;
 }
 
 pub fn begin()->Run{
     return new Run{trace:Json.Array(),frames:Json.Array(),checks:0,count:0,failed:0,
-        reason:"",observed:"",messages:0};
+        reason:"",observed:"",messages:0,gesture:"",held:"",target:"",pointerX: -1,pointerY: -1};
 }
 
 fn fail(r:Run,reason:string)->bool{
@@ -66,33 +67,81 @@ fn shortcut(events:List<win.Win32Event>,action:string){
     events.Push(new win.Win32Event{kind:"key_up",key:"Control",x:0,y:0,delta:0});
 }
 
+// Only built-in, in-memory controls can be activated. Resolve the live
+// rectangle on every press and check the actual frontmost control too.
+fn target_name(t:ui.Target)->string{
+    if t.action=="search" || t.action=="clear" || t.action=="" {return t.action;}
+    return t.action+":"+ToString(t.value);
+}
+fn allowed(t:ui.Target)->bool{
+    if t.action=="search" || t.action=="clear" || t.action=="select" {return true;}
+    if t.action!="command" {return false;}
+    let id=t.value;
+    return id==7 || id==14 || id==15 || id==16 || id==17 || id==20 || id==21 || id==24;
+}
 fn pointer(w:win.Win32Window,a:model.Studio,parts:[string],r:Run)->bool{
     let op=parts.Get(0);
-    var x:int64= -1;var y:int64= -1;
-    if op=="click" {
+    if op=="move" || op=="release" {
+        if r.gesture!="split" {return fail(r,"no_split");}
+        r.pointerX=ParseI64(parts.Get(1));r.pointerY=ParseI64(parts.Get(2));
+        r.target=r.held;
+        let point=r.pointerX+65536*r.pointerY;
+        if op=="move" {
+            if !post(w,512,1,point) {return fail(r,"post_move");}
+        }else if !post(w,514,0,point) {return fail(r,"post_up");}
+        return true;
+    }
+    let semantic=op=="click" || op=="press";
+    if semantic {
+        let name=parts.Get(1);
         var i:int64=0;
         while i<a.events.used {
             let hit=a.events.items.Get(i as int32);
-            if hit.action==parts.Get(1) {x=hit.x+hit.w/2;y=hit.y+hit.h/2;break;}
+            if target_name(hit)==name {
+                r.pointerX=hit.x+hit.w/2;r.pointerY=hit.y+hit.h/2;
+                break;
+            }
             i+=1;
         }
-    }else{x=ParseI64(parts.Get(1));y=ParseI64(parts.Get(2));}
-    let target=ui.target_at(a.events,x,y);
-    if target.action!="search" && target.action!="clear" {return fail(r,"outside_field");}
-    if op=="click" && target.action!=parts.Get(1) {return fail(r,"obscured");}
-    var dest=x+65536*y;
+        if r.pointerX<0 {return fail(r,"unavailable_target");}
+    }else{
+        r.pointerX=ParseI64(parts.Get(1));r.pointerY=ParseI64(parts.Get(2));
+    }
+    let target=ui.target_at(a.events,r.pointerX,r.pointerY);
+    r.target=target_name(target);
+    if semantic && r.target!=parts.Get(1) {return fail(r,"obscured");}
+    let start=r.pointerX+65536*r.pointerY;
+    if op=="press" {
+        if target.action!="split" {return fail(r,"not_split");}
+        r.held=r.target;
+        if !post(w,513,1,start) {return fail(r,"post_down");}
+        return true;
+    }
+    if !allowed(target) {return fail(r,"outside_field");}
+    var dest=start;
     if op=="drag" {
         if target.action!="search" {return fail(r,"outside_field");}
-        let dx=ParseI64(parts.Get(3));let dy=ParseI64(parts.Get(4));
-        dest=dx+65536*dy;
+        r.pointerX=ParseI64(parts.Get(3));r.pointerY=ParseI64(parts.Get(4));
+        dest=r.pointerX+65536*r.pointerY;
     }
-    if !post(w,513,1,x+65536*y) {return fail(r,"post_down");}
+    if !post(w,513,1,start) {return fail(r,"post_down");}
     if op=="drag" && !post(w,512,1,dest) {return fail(r,"post_move");}
     if !post(w,514,0,dest) {return fail(r,"post_up");}
     return true;
 }
 
+fn gesture_name(r:Run)->string{
+    if r.gesture=="" {return "none";}
+    return r.gesture;
+}
+
 fn observed(a:model.Studio,name:string)->string{
+    if name=="sidebar" {return ToString(a.active.sidebar);}
+    if name=="inspector" {return ToString(a.active.inspector);}
+    if name=="bottom" {return ToString(a.active.bottom);}
+    if name=="selected" {return ToString(a.state.selected);}
+    if name=="mode" {return a.state.mode;}
+    if name=="tab" {return a.tab;}
     if name=="query" {return a.query;}
     if name=="empty" {if a.query=="" {return "true";}return "false";}
     if name=="preedit" {return a.search.preedit;}
@@ -106,16 +155,23 @@ fn observed(a:model.Studio,name:string)->string{
 
 pub fn send(r:Run,w:win.Win32Window,a:model.Studio,line:string,events:List<win.Win32Event>)->bool{
     r.count+=1;
+    r.target="";r.pointerX= -1;r.pointerY= -1;
     let p=(line+"\t!").Split("\t");
     let op=p.Get(0);
     if op=="capture" {return true;}
     if op=="expect" {
         r.checks+=1;
-        let value=observed(a,p.Get(1));
+        var value=observed(a,p.Get(1));
+        if p.Get(1)=="gesture" {value=gesture_name(r);}
         if value!=p.Get(2) {r.observed=value;return fail(r,"expectation_failed");}
         return true;
     }
-    if op=="tap" || op=="click" || op=="drag" {return pointer(w,a,p,r);}
+    if r.gesture=="split" && op!="move" && op!="release" && op!="blur" && line!="key\tEscape" && line!="key\tF1" && line!="key\tF2" {
+        return fail(r,"split_active");
+    }
+    if op=="tap" || op=="click" || op=="drag" || op=="press" || op=="move" || op=="release" {
+        return pointer(w,a,p,r);
+    }
     if op=="blur" {
         if !post(w,8,0,0) {return fail(r,"post_blur");}
         return true;
@@ -129,7 +185,7 @@ pub fn send(r:Run,w:win.Win32Window,a:model.Studio,line:string,events:List<win.W
         let shift=key.StartsWith("shift+");
         var code=vk(key);
         if shift {code=vk(key.Substr(6,key.Len()-6));}
-        if !a.searching && code!=112 && code!=113 {return fail(r,"no_focus");}
+        if !a.searching && code!=112 && code!=113 && !(code==27 && r.gesture=="split") {return fail(r,"no_focus");}
         if shift && !post(w,256,16,1) {return fail(r,"post_shift");}
         if code==0 || !post(w,256,code,1) || !post(w,257,code,3221225473) {return fail(r,"post_key");}
         if shift && !post(w,257,16,3221225473) {return fail(r,"post_shift");}
@@ -161,6 +217,10 @@ pub fn record(r:Run,w:win.Win32Window,a:model.Studio,s:g.Surface,line:string,eve
     num(row,"events",eventCount);num(row,"messages",w.messages-r.messages);
     num(row,"caretX",a.caretX);num(row,"scroll",a.search.scrollX);
     num(row,"caretY",a.caretY);
+    num(row,"sidebar",a.active.sidebar);num(row,"inspector",a.active.inspector);
+    num(row,"bottom",a.active.bottom);num(row,"selected",a.state.selected);
+    str(row,"tab",a.tab);str(row,"mode",a.state.mode);str(row,"gesture",gesture_name(r));
+    str(row,"target",r.target);num(row,"pointerX",r.pointerX);num(row,"pointerY",r.pointerY);
     Json.Put(row,"composing",Json.FromBool(a.search.composing));
     r.messages=w.messages;
     if r.failed!=0 || line=="capture" {

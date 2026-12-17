@@ -1357,3 +1357,10 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - window_win32.window_poll 增加 text、preedit、cancel_preedit 事件，key 携带 UTF-8 字符串。composition_events(events,result,preedit,hasResult,hasPreedit) 按先提交再预编辑的顺序追加事件。position_ime(win,x,y) 使用客户区坐标，只有拥有焦点的窗口可定位候选框。
 - studio.text_event(a,kind,value) 向当前搜索框提交输入，end_search(a) 终止编辑。search_view.draw(s,a,x,y,w,h,prompt) 同步 hit 区域与候选框坐标。browser.shortcut_modifiers(b,code,ctrl,shift,text) 保留 shortcut 的无 Shift 调用方式。query_window(b,room) 以完整字符截取可见范围。start_query_drag 与 query_drag 在工作区为 Project 搜索框管理捕获。
 - [原生输入](native-input.md) 入口为 be preview input 和 be cui input。原始证据使用 blackengine.studio-input/1。PM 分组由 pm/input.ps1 读取独立的步骤清单。
+
+### 工作区分隔条与布局回放
+
+- `src/ui/workspace.wang` 的 Workspace 持有单个 SplitGesture。以下接口都返回 bool。split_begin(a,id,x,y) 只接受当前可命中的分隔条，split_move(a,x,y) 按按下时坐标和显示尺寸计算，split_finish(a,commit) 提交或恢复。reset_split(a,id) 在没有活动手势时恢复单条默认值。a 为 Workspace，id、x、y 为 int64，commit 为 bool。arrange 改变视口尺寸会撤销尚未提交的手势。
+- `editor/src/layouts.wang` 的 preview_columns(p:Plan,b:Book,w:int64,h:int64,edge:string,dx:int64) 返回 bool 并写入 Plan 的 leftRequest、rightRequest、middleRequest。commit_columns(p:Plan,b:Book,w:int64,h:int64) 保存变更，reset_divider(b:Book,p:Plan,edge:string) 返回是否发生改变。自定义树可调用 `editor/src/docktree.wang` 的 balance(t:Tree,index:int32) 调整单个分区，返回 bool。布局存储格式不变。
+- `blackengine.studio-input/1` 的新记录追加 sidebar、inspector、bottom、selected、tab、mode、gesture、target、pointerX、pointerY。旧报告只支持旧指令。见[原生输入](native-input.md)。
+- `be cui docking STEPS.tsv [matrix]` 使用编辑器录制宿主。每套验收记录采用 `blackengine.layout-replay/1`，包含 template、width、height、planSha256、checks、failedStep、reason、observed、trace、frames。失败返回 1，指令校验或运行错误返回 2。详细格式见[布局回放](../editor/docs/layout-replay.md)。

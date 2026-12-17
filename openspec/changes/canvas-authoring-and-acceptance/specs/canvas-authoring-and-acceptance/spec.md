@@ -112,3 +112,16 @@ The Win32 host SHALL separate physical shortcut keys, committed text and composi
 - **WHEN** a native input case fails an assertion or its screenshots disagree with the reviewed digest
 - **THEN** the PM group fails with evidence for that case and still evaluates the other cases
 - **AND** no desktop input, clipboard or user project code is used
+
+### Requirement: Transactional workspace gestures
+The native Studio client SHALL use the same relative splitter behavior in the editor and admin layouts, preserving their independent size preferences. Native replay SHALL only invoke approved in-memory controls.
+
+#### Scenario: Drag across several steps
+- **WHEN** the pointer presses a splitter away from the exact panel edge and moves across the window
+- **THEN** the panel follows the difference from the grab point, with bounds applied independently per axis
+- **AND** an Escape, focus loss or viewport resize restores the starting preference without switching templates
+
+#### Scenario: Review a captured drag
+- **WHEN** a replay captures the window during a gesture
+- **THEN** the image, hit rectangles, semantic target and client-pixel path are available offline
+- **AND** a mismatched target, missing native delivery or altered destination fails verification

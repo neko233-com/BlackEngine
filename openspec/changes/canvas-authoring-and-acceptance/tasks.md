@@ -36,3 +36,10 @@
 - [x] 5.4 Verify PM grouping for passing cases, an incorrect assertion and a mismatched frame reference.
 - [x] 5.5 Inspect local reports on desktop and narrow screens, including frame navigation, hit overlays and 1:1 viewing.
 - [ ] 5.6 Validate live candidate position and input method commits on the visible desktop across DPI changes.
+
+## 6. Native workspace gestures
+
+- [x] 6.1 Anchor splitter motion to the grabbed pixel and restore preferences on cancellation.
+- [x] 6.2 Replay splitters, selection, Play and extension tabs on both backends. Verify frame hashes and workspace state.
+- [x] 6.3 Display captured pointer paths on desktop and narrow screens. Reject changed trace data.
+- [ ] 6.4 Check physical capture transfer and double-click timing in a visible Studio window.
