@@ -8,6 +8,7 @@
 #   be cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]    hardware UI readback
 #   be preview input STEPS.tsv | be cui input STEPS.tsv    hidden Win32 text + pointer replay
 #   be cui layout FILE.bel [matrix]   preview and verify a portable workspace
+#   be cui panels PROJECT/Editor [STEPS.tsv] [matrix]    check panel breakpoints
 #   be cui styles PROJECT/Editor [matrix]   inspect workspace and admin CSS
 #   be cui docking STEPS.tsv [matrix]   full editor layout recording
 #   be status   environment + capability report
@@ -70,6 +71,16 @@ switch ($Command.ToLower()) {
                 throw 'Usage: be preview layout FILE.bel [matrix] | be cui layout FILE.bel [matrix]'
             }
             & "$scripts/layout-input.ps1" -Steps "$scripts/../examples/input/import-layout.steps.tsv" -LayoutFile $Rest[1] -Matrix:($Rest.Count -eq 3) -DataOnly:($Command -eq 'cui')
+            exit $LASTEXITCODE
+        }
+        if($Rest.Count -and $Rest[0] -eq 'panels'){
+            $matrix=$Rest[-1] -eq 'matrix'
+            $length=$Rest.Count-[int]$matrix
+            if($length -lt 2 -or $length -gt 3 -or !$Rest[1].Trim()){
+                throw 'Usage: be cui panels PROJECT/Editor [STEPS.tsv] [matrix]'
+            }
+            $steps=if($length -eq 3){$Rest[2]}else{"$scripts/../examples/input/panels.steps.tsv"}
+            & "$scripts/layout-input.ps1" -Steps $steps -PanelDir $Rest[1] -Matrix:$matrix -DataOnly:($Command -eq 'cui')
             exit $LASTEXITCODE
         }
         if($Rest.Count -and $Rest[0] -eq 'styles'){
@@ -150,6 +161,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <pm [build|test|open PROJECT]|goals [open|all|json]|table WORKBOOK.xlsx SHEET|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|test|render [mode]|pack|shots|verify-shots|status>"
+        "usage: be <pm [build|test|open PROJECT]|goals [open|all|json]|table WORKBOOK.xlsx SHEET|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|test|render [mode]|pack|shots|verify-shots|status>"
     }
 }

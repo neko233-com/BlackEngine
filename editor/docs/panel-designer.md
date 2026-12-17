@@ -48,3 +48,36 @@
 [设计器视图](../src/panel_designer_view.wang) 负责三栏布局和命中区域，使用窗口客户区坐标。最小工作区为 1110 × 683。宽屏预览使用中央栏可用宽度，窄屏预览宽 280 像素。预览区域保存在 `u.x / u.y / u.w / u.h`，由宿主调用 [扩展面板渲染器](../src/extension_panel.wang) 填入。
 
 左栏列表使用 34 像素行高，按窗口高度显示 7 至 14 行。`u.first` 为第一条可见控件的零基索引。`reveal(d,u)` 将选中项滚入视野，`drop_index(d,u,mouseY)` 用行中线判断插入位置，返回移除原项之后的最终索引。宿主可直接传给 [草稿操作](../src/panel_draft.wang) 的 `move`。视图本身不写工程文件，也不执行扩展命令。
+
+## 验证布局边界
+
+用预览右边、底边和右下角的把手调整宽高。横向拖动以中线为轴，纵向保持顶边固定。按 Esc、右键、失去捕获或改变窗口尺寸会取消本次拖动。点击上方宽度或高度输入数字，Tab 应用并切换到另一项，Enter 应用，Esc 取消。点击宽屏恢复可用空间，窄屏恢复 280 px 宽。操作不会提交右侧属性、改动文档撤销栈或执行面板按钮。
+
+在标准窗口中，预览宽度可选 160 到 600 px，高度可选 128 到 630 px。全屏工作区保持原尺寸，预览内部按真实客户区像素排版。小窗口临时限制可见尺寸。底部数字是各类控件一行可容纳的最大列数。打开设计器时修改 `Editor/theme.css`，空闲时会重读，也可点击 **Reload CSS**。错误会显示在预览底部，上次成功的主题继续生效。详见[容器规则](responsive-theme.md#容器查询与网格)。
+
+## Agent 验收
+
+在根目录用 PowerShell 7.7+ 运行。第一条使用通用计划，第二条使用示例面板专属的[临界尺寸计划](../../examples/input/panels-breakpoints.steps.tsv)。最后一条独立读取该示例的 hit 表和文件摘要。
+
+```powershell
+$editorDir = './editor/examples/Panels/Editor'
+pwsh -NoProfile -File ./tools/be.ps1 preview panels $editorDir
+$r = pwsh -NoProfile -File ./tools/be.ps1 cui panels $editorDir ./examples/input/panels-breakpoints.steps.tsv matrix | ConvertFrom-Json
+$r.runs | Select-Object template,width,ok,checks,failedStep,reason,observed,manifestError
+$summary = Join-Path (Split-Path $r.html) 'summary.json'
+pwsh -NoProfile -File ./tools/test-panels-input.ps1 -Summary $summary
+```
+
+命令读取指定目录下的 `panels.beui`（必需，最多 64 KiB）以及可选的 `theme.css` 和 `admin.css`（各 48 KiB）。不导入工程脚本、工具栏定义、真实场景或资源。报告会记录面板显示的文案与数据，分享前请审核。录制宿主使用受管临时工程，普通模式覆盖 1920×1080 的 2D、3D 模板，矩阵增加 2560×1440 和 3840×2088。真实窗口输入与字体需另验。
+
+计划使用 UTF-8 无 BOM、制表符分列，最多 8192 字节、64 步，包含至少一项断言和 1 至 6 次截图。可用操作如下。
+
+| 操作 | 参数 | 作用 |
+| --- | --- | --- |
+| page | 页面 ID | 通过内置翻页控件切换页面 |
+| capture | panels、overview 或 diagnostics | 记录实际停靠区、后台总览或诊断 |
+| capture | designer、宽、高 | 通过尺寸输入框设置预览并记录原尺寸画面 |
+| expect | manifest 或 styles、true | 确认面板定义或样式有效 |
+| expect | grid、字段、整数 | 对最近一张 panels 或 designer 的布局断言，可连续检查多项 |
+
+网格字段可选 `width`、`height`、`padding`、`rowGap`、`columnGap`、`columns`、`metricColumns`、`buttonColumns` 和 `content`。`columns` 是规则请求值，0 表示自动。后两种列数是排布后的轨道数，0 表示没有该类控件。布局详情位于 report.json 的 panelGrid、designerGrid 或 dashboardGrid。CLI 退出码 0 表示通过，1 表示验收失败，2 表示输入或执行错误。

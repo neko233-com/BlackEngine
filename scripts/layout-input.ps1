@@ -1,15 +1,15 @@
 #requires -Version 7.7
-param([Parameter(Mandatory)][string]$Steps,[string]$ThemeDir,[string]$LayoutFile,[switch]$Matrix,[switch]$DataOnly)
+param([Parameter(Mandatory)][string]$Steps,[string]$ThemeDir,[string]$LayoutFile,[string]$PanelDir,[switch]$Matrix,[switch]$DataOnly)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot
 try {
     $build=[IO.Directory]::CreateDirectory("$root/build")
     if ($build.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {throw 'Linked build directory'}
-    $kind=if($LayoutFile){'layout'}elseif($ThemeDir){'styles'}else{'docking'}
+    $kind=if($PanelDir){'panels'}elseif($LayoutFile){'layout'}elseif($ThemeDir){'styles'}else{'docking'}
     $out=Join-Path $build.FullName ($kind+'-'+[guid]::NewGuid().ToString('N'))
     try {
-        & "$root/editor/tools/test-editor-contract.ps1" -LayoutSteps $Steps -LayoutFile $LayoutFile -ThemeDir $ThemeDir -TraceDir $out -Matrix:$Matrix | Out-Null
+        & "$root/editor/tools/test-editor-contract.ps1" -LayoutSteps $Steps -PanelDir $PanelDir -LayoutFile $LayoutFile -ThemeDir $ThemeDir -TraceDir $out -Matrix:$Matrix | Out-Null
     } catch {
         if (!(Test-Path -LiteralPath "$out/summary.json" -PathType Leaf)) { throw }
     }
@@ -34,6 +34,7 @@ try {
     }
     $payload=ConvertTo-Json -InputObject @($records) -Depth 12 -Compress -EscapeHandling EscapeHtml
     $template=[IO.File]::ReadAllText("$root/tools/docking-report.html")
+    if ($PanelDir) { $template=$template.Replace('停靠布局验收','扩展面板验收') }
     if ($LayoutFile) { $template=$template.Replace('停靠布局验收','布局文件验收') }
     if ($ThemeDir) { $template=$template.Replace('停靠布局验收','项目主题验收') }
     if (!$template.Contains('__BE_DATA__')) {throw 'Missing docking report template'}

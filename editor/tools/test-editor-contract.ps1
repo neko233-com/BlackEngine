@@ -1,7 +1,7 @@
 #requires -Version 7.7
 # This is a source compatibility check. Never launch editor/src/main.wang here.
 param([string]$Wang=$env:WANG_EXE,[switch]$Replay,[string]$TraceDir,[switch]$Units,[switch]$Matrix,[switch]$Storage,[switch]$LayoutFiles,[switch]$Mesh,[switch]$WaveBudget,[switch]$CanvasGpu,
-    [string]$PlanProject,[string]$PlanGroup,[string]$CanvasAsset,[string]$CanvasSteps,[string]$LayoutSteps,[string]$ThemeDir,[string]$LayoutFile)
+    [string]$PlanProject,[string]$PlanGroup,[string]$CanvasAsset,[string]$CanvasSteps,[string]$LayoutSteps,[string]$ThemeDir,[string]$LayoutFile,[string]$PanelDir)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/resolve-compiler.ps1"
@@ -14,6 +14,7 @@ if($TraceDir){
     $TraceDir=[IO.Path]::GetFullPath($TraceDir,$PWD.Path)
     if(Test-Path -LiteralPath $TraceDir){throw 'Use a new directory for the contract traces'}
 }
+if($PanelDir -and (!$LayoutSteps -or $ThemeDir -or $LayoutFile)){throw 'PanelDir requires a dedicated layout scenario'}
 if($LayoutFile -and !$LayoutSteps){throw 'LayoutFile requires a layout scenario'}
 if($ThemeDir -and !$LayoutSteps){throw 'ThemeDir requires a layout scenario'}
 if($LayoutSteps){
@@ -21,7 +22,11 @@ if($LayoutSteps){
         throw 'LayoutSteps requires a fresh TraceDir and cannot be combined with a canvas plan'
     }
     . "$PSScriptRoot/layout-plan.ps1"
-    $layoutPlan=Read-BeLayoutPlan $LayoutSteps -ImportLayout:([bool]$LayoutFile)
+    $layoutPlan=Read-BeLayoutPlan $LayoutSteps -ImportLayout:([bool]$LayoutFile) -Panels:([bool]$PanelDir)
+    if($PanelDir){
+        $styleFiles=Read-BeProjectStyles $PanelDir -Panels
+        $layoutPlan.manifestSha256=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($styleFiles['panels.beui']))
+    }
     if($LayoutFile){$layoutBytes=Read-BeLayoutFile $LayoutFile}
     if($ThemeDir){$styleFiles=Read-BeProjectStyles $ThemeDir}
     $layoutRuns=[Collections.Generic.List[object]]::new()
@@ -212,10 +217,10 @@ function Invoke-CanvasStorageCases([string]$Base,[string]$Exe){
     }
 }
 function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$clientH=1080){
-    $expected='variables','themed','split','removed','stats','layout','default','columns','overview','dashboard','nested','debug','extensions','scoped','rejected','quality','query','waveform','invalidwav','mono','orbit','rootmotion','canvastilt','canvasdesign','canvasfx','groups','grouped','edgeguide','edgepicker','placement','layoutsteps','importlayout','meters','designer','tracks'
+    $expected='variables','themed','split','removed','stats','layout','default','columns','overview','dashboard','adminrows','admincolumns','nested','debug','extensions','scoped','container','rejected','quality','query','waveform','invalidwav','mono','orbit','rootmotion','canvastilt','canvasdesign','canvasfx','groups','grouped','edgeguide','edgepicker','placement','layoutsteps','importlayout','meters','breakpoint','designer','tracks'
     $snapshot=$null
     $canvasReport=$null
-    if($Sprites){$expected='atlas','spritecolumns','night','builtin','spritequery','sound','geometry','wireframe','canvasortho','canvaslayout','canvasstars','tools','noaudio','builder','emptytracks'}
+    if($Sprites){$expected='atlas','spritecolumns','night','builtin','spritequery','sound','geometry','wireframe','canvasortho','canvaslayout','canvasstars','tools','noaudio','sized','builder','emptytracks'}
     if($CanvasGpu){
         $marker=if($Sprites){'canvaslayout'}else{'canvasdesign'}
         $expected=@(foreach($item in $expected){$item;if($item -eq $marker){$marker.Replace('canvas','gpu')}})
@@ -299,6 +304,14 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
                     if(!($draw -cmatch "\t$($master.left) · $($master.right)$")){throw 'Master peak mismatch'}
                 }
             }
+            if($name -in 'breakpoint','sized'){
+                foreach($id in 'pd:resize:w','pd:resize:h','pd:resize:both','pd:size:w','pd:size:h','pd:reload'){
+                    if(@($hits -cmatch "^$id\t").Count -ne 1){throw "Missing preview control $id"}
+                }
+                if(!($draw -cmatch '\t380$') -or !($draw -cmatch '\t435$') -or !($draw -cmatch '\tReview status$')){
+                    throw 'Missing preview dimensions or unsaved title'
+                }
+            }
             if($name -in 'designer','builder'){
                 foreach($id in 'pd:save','pd:close','pd:apply','pd:drag:0','pd:select:1','pd:preview:1','pd:title','pd:add:metric','pd:nextvalue'){
                     if(@($hits -cmatch "^$id\t").Count -ne 1){throw "Missing $id in panel designer"}
@@ -342,6 +355,15 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
             if($name -ceq 'dashboard'){
                 if(!($draw -cmatch "\t$(0x0c6961)\t$(0xe4f7f2)\t") -or
                    !($hits -cmatch '^prefs:CardBuild\t')){throw 'Missing scoped active dashboard card'}
+            }
+            if($name -in 'adminrows','admincolumns'){
+                $cardWidth=if($name -eq 'adminrows'){642}else{206}
+                if(@($hits -cmatch "^prefs:Card\w+\t\d+\t\d+\t$cardWidth\t").Count -ne 4){throw "Unexpected dashboard tracks in $name"}
+            }
+            if($name -ceq 'container'){
+                if(!($draw -cmatch "\t$(0x195697)\tDiagnostics$") -or !($hits -cmatch '^ext:\d+:checktools\t')){
+                    throw 'Missing responsive extension focus'
+                }
             }
             if($name -ceq 'scoped'){
                 if(!($draw -cmatch "\t$(0xf0f6ff)\t$(0x303c4d)\tdemo3d$") -or
@@ -532,7 +554,12 @@ entry = "src/gui.wang"
     $project="$base/fixture"
     foreach($folder in 'fixture/src','fixture/assets','profile'){[void][IO.Directory]::CreateDirectory("$base/$folder")}
     'temporary EditorReplay fixture' | Set-Content -LiteralPath "$project/replay-only.txt"
-    Copy-Item -LiteralPath "$editor/examples/Panels/Editor" -Destination "$project/Editor" -Recurse
+    if(!$PanelDir){
+        if($ThemeDir){
+            [void][IO.Directory]::CreateDirectory("$project/Editor")
+            Copy-Item -LiteralPath "$editor/examples/Panels/Editor/panels.beui" -Destination "$project/Editor"
+        }else{Copy-Item -LiteralPath "$editor/examples/Panels/Editor" -Destination "$project/Editor" -Recurse}
+    }
     Copy-Item -LiteralPath "$editor/examples/Styles" -Destination "$project/theme-variables" -Recurse
     foreach($case in 'good','bad','large','bytes','empty'){
         [void][IO.Directory]::CreateDirectory("$project/theme-$case/Editor")
@@ -614,19 +641,22 @@ entry = "src/gui.wang"
                 }
                 $arguments=@($path,$clientW,$clientH,$mode)
                 if($LayoutSteps){
-                    if($ThemeDir){
-                        # Only the two bounded styles come from the project. Never import project actions.
+                    if($ThemeDir -or $PanelDir){
+                        # Only bounded data files. Project toolbar actions and scripts stay out of the fixture.
                         [void][IO.Directory]::CreateDirectory("$path/Editor")
-                        Copy-Item -LiteralPath "$editor/examples/Styles/Editor/toolbar.beui" -Destination "$path/Editor"
+                        if($ThemeDir){Copy-Item -LiteralPath "$editor/examples/Styles/Editor/toolbar.beui" -Destination "$path/Editor"}
                         foreach($key in $styleFiles.Keys){[IO.File]::WriteAllBytes("$path/Editor/$key",$styleFiles[$key])}
                     }
                     if($LayoutFile){[IO.File]::WriteAllBytes("$path/import.bel",$layoutBytes)}
                     [IO.File]::WriteAllText("$path/layout.tsv",$layoutPlan.body)
-                    $arguments[3]='layout-plan'
+                    $arguments[3]=if($PanelDir){'panel-plan'}else{'layout-plan'}
                 }
                 if($CanvasGpu){$arguments+='canvas-gpu'}
                 Invoke-BeProcess "$base/bin/EditorReplay.exe" $arguments 120 |
                     Set-Content -LiteralPath $log -Encoding utf8
+                if($PanelDir -and (Get-FileHash -LiteralPath "$path/Editor/panels.beui").Hash -ne $layoutPlan.manifestSha256){
+                    throw "Panel document changed during inspection"
+                }
                 if((Get-FileHash -LiteralPath "$path/assets/main.scene").Hash -ne $expectedHash){throw "Scene modified in $screen $mode"}
                 if((Get-FileHash -LiteralPath "$path/assets/Station.canvas").Hash -ne $canvasHash){throw 'Inspector changed the canvas asset'}
                 if((Get-FileHash -LiteralPath "$path/assets/Signal.WAV").Hash -ne $wavHash){throw 'Inspector changed the WAV source'}
@@ -652,6 +682,7 @@ entry = "src/gui.wang"
     if($LayoutSteps){
         $passed=@($layoutRuns | Where-Object { !$_.ok }).Count -eq 0
         $summary=[ordered]@{ok=$passed;backend='recording';planSha256=$layoutPlan.sha;runs=$layoutRuns}
+        if($PanelDir){$summary.manifestSha256=$layoutPlan.manifestSha256}
         [IO.File]::WriteAllText("$TraceDir/summary.json",($summary|ConvertTo-Json -Depth 6 -Compress))
         $summary|ConvertTo-Json -Depth 6 -Compress
         if(!$passed){throw "Layout expectations failed. See $TraceDir/summary.json"}

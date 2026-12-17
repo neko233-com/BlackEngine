@@ -1,14 +1,16 @@
 #requires -Version 7.7
 # Bounded, data-only layout scenarios. No application paths or arbitrary
 # control names are accepted from a plan.
-function Read-BeProjectStyles([string]$Folder) {
+function Read-BeProjectStyles([string]$Folder,[switch]$Panels) {
     $dir=Get-Item -LiteralPath $Folder -Force -ErrorAction Stop
     if ($dir -isnot [IO.DirectoryInfo]) {throw 'Expected a directory containing theme.css or admin.css'}
     for ($parent=$dir; $parent; $parent=$parent.Parent) {
         if ($parent.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {throw 'Linked theme directory'}
     }
     $files=@{}
-    foreach ($name in 'theme.css','admin.css') {
+    $names=@('theme.css','admin.css')
+    if ($Panels) {$names+='panels.beui'}
+    foreach ($name in $names) {
         $items=@($dir.GetFileSystemInfos($name))
         if (!$items.Count) {continue}
         $file=$items[0]
@@ -16,12 +18,14 @@ function Read-BeProjectStyles([string]$Folder) {
             $file.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {throw "Expected a regular $name"}
         $stream=$file.OpenRead()
         try {
-            if ($stream.Length -gt 49152) {throw "Maximum size of $name is 48 KiB"}
+            $limit=if ($name -eq 'panels.beui') {65536} else {49152}
+            if ($stream.Length -gt $limit) {throw "Maximum size of $name is $limit bytes"}
             $bytes=[byte[]]::new($stream.Length)
             $stream.ReadExactly($bytes)
             $files[$name]=$bytes
         } finally { $stream.Dispose() }
     }
+    if ($Panels -and !$files.ContainsKey('panels.beui')) {throw 'Expected panels.beui in Editor directory'}
     if (!$files.Count) {throw 'Expected theme.css or admin.css'}
     return $files
 }
@@ -42,7 +46,7 @@ function Read-BeLayoutFile([string]$Path) {
     } finally { $stream.Dispose() }
 }
 
-function Read-BeLayoutPlan([string]$File,[switch]$ImportLayout) {
+function Read-BeLayoutPlan([string]$File,[switch]$ImportLayout,[switch]$Panels) {
     $item=Get-Item -LiteralPath $File
     if ($item -isnot [IO.FileInfo] -or $item.LinkType -or $item.Extension -ine '.tsv') { throw 'Expected a regular layout TSV' }
     $stream=$item.OpenRead()
@@ -62,8 +66,25 @@ function Read-BeLayoutPlan([string]$File,[switch]$ImportLayout) {
     $captures=0
     $checks=0
     $i=0
+    $hasGrid=$false
     foreach ($line in $lines) {
         $i++
+        if ($Panels) {
+            if ($line -cmatch "\Aexpect\tgrid\t(?:columns|metricColumns|buttonColumns|padding|columnGap|rowGap|content|width|height)\t(?:0|[1-9][0-9]{0,4})\z") {
+                if (!$hasGrid) {throw "Grid assertion needs a preceding panel or designer capture at line $i"}
+                $checks++;continue
+            }
+            $hasGrid=$line -ceq "capture`tpanels"
+            if ($line -cmatch "\Acapture\tdesigner\t([1-9][0-9]{2})\t([1-9][0-9]{2})\z") {
+                if ([int]$Matches[1] -notin 160..600 -or [int]$Matches[2] -notin 128..630) {throw "Invalid preview size at line $i"}
+                $hasGrid=$true;$captures++;continue
+            }
+            if ($line -cmatch "\Apage\t[a-z][a-z0-9_]{0,31}\z") {continue}
+            if ($line -ceq "expect`tmanifest`ttrue") {$checks++;continue}
+            if ($line -cnotin "expect`tstyles`ttrue","capture`tpanels","capture`toverview","capture`tdiagnostics") {
+                throw "Invalid panel instruction at line $i"
+            }
+        }
         if ($line -cmatch "\Acapture(?:\t(?:overview|diagnostics|panels))?\z") { $captures++; continue }
         if ($ImportLayout -and $line -ceq 'import-layout') {continue}
         if ($ImportLayout -and $line -ceq "expect`timported`ttrue") {$checks++;continue}
@@ -183,6 +204,7 @@ function Export-BeLayoutRun($Plan,[string]$Log,[string]$OutDir,[string]$Mode,[in
         ($ok -and ($steps -ne $Plan.lines.Count -or $result.checks -ne $Plan.checks -or $frames.Count -ne $Plan.captures)) -or
         (!$ok -and ($result.failedStep -ne $steps -or !$result.reason))) {throw 'Incomplete layout trace'}
     $expectedChecks=0
+    $lastGrid=$null
     for ($i=0;$i -lt $steps;$i++) {
         $row=$result.trace[$i]
         $line=$Plan.lines[$i]
@@ -201,10 +223,21 @@ function Export-BeLayoutRun($Plan,[string]$Log,[string]$OutDir,[string]$Mode,[in
             [IO.File]::WriteAllBytes($lastFile,$bytes)
             [void]$row.Remove('portable')
         } elseif ($row.Contains('frame')) { throw 'Unexpected frame' }
+        if ($line -ceq "capture`tpanels" -and $row.Contains('panelGrid')) {
+            $lastGrid=$row.panelGrid
+        }
+        if ($line.StartsWith("capture`tdesigner`t") -and $step -ne $result.failedStep) {
+            $dims=$line.Split([char]9)
+            if (!$row.Contains('designerGrid') -or $row.designerGrid.width -ne [int]$dims[2] -or
+                $row.designerGrid.height -ne [int]$dims[3]) {throw "Preview bounds mismatch at step $step"}
+            $lastGrid=$row.designerGrid
+        }
         if ($line.StartsWith("expect`t")) {
             $expectedChecks++
             $argsList=$line.Split([char]9)
             $expected=$argsList[-1]
+            if ($argsList[1] -ceq 'grid' -and (!$lastGrid -or !$lastGrid.Contains($argsList[2]) -or
+                $row.observed -cne [string]$lastGrid[$argsList[2]])) {throw "Grid assertion disagrees with frame at step $step"}
             if ($argsList[1] -ceq 'together') {
                 $actual=Test-BeToolPair $row
                 if ($row.observed -cne $actual.ToString().ToLowerInvariant()) {throw "Group mismatch at step $step"}
@@ -223,11 +256,12 @@ function Export-BeLayoutRun($Plan,[string]$Log,[string]$OutDir,[string]$Mode,[in
     $result.ok=$ok
     $result.template=$Mode
     $result.planSha256=$Plan.sha
+    if ($Plan.ContainsKey('manifestSha256')) {$result.manifestSha256=$Plan.manifestSha256}
     $result.width=$W
     $result.height=$H
     $result.events=$events
     $result.frames=$frames
     [IO.File]::WriteAllText("$dir/report.json",($result|ConvertTo-Json -Depth 10 -Compress))
     return [ordered]@{ok=$ok;styles=$result.styles;template=$Mode;width=$W;height=$H;steps=$steps;events=$events;checks=$result.checks;
-        layoutFile=$lastFile;layoutSha256=$hash;failedStep=$result.failedStep;reason=$result.reason;observed=$result.observed;report="$dir/report.json"}
+        layoutFile=$lastFile;layoutSha256=$hash;manifestError=$result.manifestError;failedStep=$result.failedStep;reason=$result.reason;observed=$result.observed;report="$dir/report.json"}
 }

@@ -5,6 +5,7 @@
 pub class Style {
     bg:int64; fg:int64; border:int64; borderWidth:int64;
     radius:int64; padding:int64; margin:int64; gap:int64;
+    rowGap:int64; columnGap:int64; columns:int64;
     topLeft:int64; topRight:int64; bottomRight:int64; bottomLeft:int64;
 }
 class Token {
@@ -12,6 +13,7 @@ class Token {
 }
 class Scope {
     low:int64; high:int64; active:bool;
+    container:bool; name:string; minH:int64; maxH:int64;
 }
 // var(--a,var(--b,8px)) compiles to two indices and one literal.
 // References use indices so even a rejected cycle cannot retain objects.
@@ -46,11 +48,13 @@ pub class Sheet {
 
 fn partial()->Style{
     return new Style{bg:-1,fg:-1,border:-1,borderWidth:-1,radius:-1,padding:-1,margin:-1,gap:-1,
+        rowGap:-1,columnGap:-1,columns:-1,
         topLeft:-1,topRight:-1,bottomRight:-1,bottomLeft:-1};
 }
 fn reset(out:Style){
     out.bg=0x151515;out.fg=0xd5d5d5;out.border=0;
     out.borderWidth=0;out.radius=0;out.padding=0;out.margin=0;out.gap=0;
+    out.rowGap=0;out.columnGap=0;out.columns=0;
     out.topLeft=0;out.topRight=0;out.bottomRight=0;out.bottomLeft=0;
 }
 pub fn style()->Style{
@@ -74,7 +78,10 @@ fn overlay(out:Style,s:Style){
     if(s.bottomLeft>=0){out.bottomLeft=s.bottomLeft;}
     if(s.padding>=0){out.padding=s.padding;}
     if(s.margin>=0){out.margin=s.margin;}
-    if(s.gap>=0){out.gap=s.gap;}
+    if(s.gap>=0){out.rowGap=s.gap;out.columnGap=s.gap;}
+    if(s.rowGap>=0){out.rowGap=s.rowGap;}
+    if(s.columnGap>=0){out.columnGap=s.columnGap;}
+    if(s.columns>=0){out.columns=s.columns;}
 }
 fn includes(tokens:List<Token>,classes:string)->bool{
     var i:int32=0;
@@ -92,26 +99,37 @@ fn matches(r:Rule,id:string,classes:string,hover:bool,active:bool,focus:bool,dis
         (r.focus!=0 && (r.focus>0)!=focus) || (r.disabled!=0 && (r.disabled>0)!=disabled)){return false;}
     return includes(r.classes,classes);
 }
-fn cascade(sheet:Sheet,out:Style,scoped:bool,parentId:string,parentClasses:string,
+fn cascade(sheet:Sheet,out:Style,name:string,w:int64,h:int64,scoped:bool,parentId:string,parentClasses:string,
     id:string,classes:string,hover:bool,active:bool,focus:bool,disabled:bool){
     reset(out);
     var i:int32=0;
     while(i<sheet.rules.Len()){
         let r=sheet.rules.Get(i);
-        if((!r.scoped || (scoped && (r.parentId=="" || r.parentId==parentId) &&
+        let q=r.scope;
+        if((!q.container || ((q.name=="" || q.name==name) && w>=q.low && w<=q.high && h>=q.minH && h<=q.maxH)) &&
+            (!r.scoped || (scoped && (r.parentId=="" || r.parentId==parentId) &&
             includes(r.parentClasses,parentClasses))) && matches(r,id,classes,hover,active,focus,disabled)){
             overlay(out,r.values);
         }
         i+=1;
     }
+    // Legacy callers use gap for the vertical distance between rows.
+    out.gap=out.rowGap;
 }
 // Class names are space separated. Widget states apply to the child.
 pub fn resolve(sheet:Sheet,out:Style,id:string,classes:string,hover:bool,active:bool,focus:bool,disabled:bool){
-    cascade(sheet,out,false,"","",id,classes,hover,active,focus,disabled);
+    cascade(sheet,out,"",-1,-1,false,"","",id,classes,hover,active,focus,disabled);
 }
 pub fn resolve_in(sheet:Sheet,out:Style,parentId:string,parentClasses:string,
     id:string,classes:string,hover:bool,active:bool,focus:bool,disabled:bool){
-    cascade(sheet,out,true,parentId,parentClasses,id,classes,hover,active,focus,disabled);
+    cascade(sheet,out,"",-1,-1,true,parentId,parentClasses,id,classes,hover,active,focus,disabled);
+}
+// The host supplies the allocated rectangle, independent of content sizing.
+// Neither this lookup nor a neighbouring panel changes viewport bindings.
+pub fn resolve_box(sheet:Sheet,out:Style,name:string,w:int64,h:int64,parentId:string,parentClasses:string,
+    id:string,classes:string,hover:bool,active:bool,focus:bool,disabled:bool){
+    cascade(sheet,out,name,w,h,parentId!="" || parentClasses!="",parentId,parentClasses,
+        id,classes,hover,active,focus,disabled);
 }
 
 fn identifier(name:string)->bool{
@@ -240,6 +258,8 @@ fn assign(out:Style,key:string,value:int64)->bool{
     else if(key=="padding"){out.padding=value;}
     else if(key=="margin"){out.margin=value;}
     else if(key=="gap"){out.gap=value;}
+    else if(key=="row-gap"){out.rowGap=value;}
+    else if(key=="column-gap"){out.columnGap=value;}
     else{return false;}
     return true;
 }
@@ -318,10 +338,33 @@ fn single_value(sheet:Sheet,out:Style,property:string,s:string,block:Block,lates
     let value=literal(s,color);
     return value>=0 && assign(out,key,value);
 }
+// Equal grid tracks only. A zero count returns sizing to the host.
+fn track_count(s:string)->int64{
+    if(s=="none"){return 0;}
+    if(!s.StartsWith("repeat(") || !s.EndsWith(")") || s.Len()<13){return -1;}
+    let args=s.Substr(7,s.Len()-8);
+    let comma=args.IndexOf(",");
+    if(comma<1 || args.Substr(comma+1,args.Len()-comma-1).Trim()!="1fr"){return -1;}
+    let n=args.Substr(0,comma).Trim();
+    if(n.Len()<1 || n.Len()>2 || n.StartsWith("0")){return -1;}
+    var count:int64=0;
+    var i:int32=0;
+    while(i<n.Len()){
+        let digit="0123456789".IndexOf(n.Substr(i,1));
+        if(digit<0){return -1;}
+        count=count*10+digit;i+=1;
+    }
+    if(count>12){return -1;}
+    return count;
+}
 // Split only between complete lengths. Spaces in nested var() fallbacks
 // belong to their expression. Elliptic slash syntax is not supported.
 fn declaration(sheet:Sheet,out:Style,property:string,s:string,block:Block,latest:Map<string,int32>)->bool{
-    if(property!="border-radius" || block.head==":root"){
+    if(property=="grid-template-columns" && block.head!=":root"){
+        out.columns=track_count(s);
+        return out.columns>=0;
+    }
+    if((property!="border-radius" && property!="gap") || block.head==":root"){
         return single_value(sheet,out,property,s,block,latest);
     }
     let parts:List<string> = List.New();
@@ -343,6 +386,13 @@ fn declaration(sheet:Sheet,out:Style,property:string,s:string,block:Block,latest
         i+=1;
     }
     if(depth!=0 || parts.Len()==0){return false;}
+    if(property=="gap"){
+        if(parts.Len()>2){return false;}
+        shadow(sheet,latest,"row-gap");shadow(sheet,latest,"column-gap");
+        out.rowGap=-1;out.columnGap=-1;
+        if(!single_value(sheet,out,"gap",parts.Get(0),block,latest)){return false;}
+        return parts.Len()==1 || single_value(sheet,out,"column-gap",parts.Get(1),block,latest);
+    }
     // Reset previous literals AND width-sensitive bindings here, never
     // when resolving a variable. Later longhands must survive resizes.
     let keys=["border-top-left-radius","border-top-right-radius","border-bottom-right-radius","border-bottom-left-radius"];
@@ -444,6 +494,9 @@ fn apply_width(sheet:Sheet,w:int64,checking:bool)->bool{
     var i:int32=0;
     while(i<sheet.scopes.Len()){
         let scope=sheet.scopes.Get(i);
+        // Container expressions must be valid for every viewport. Their
+        // geometric predicate is evaluated per widget in cascade().
+        if(scope.container){i+=1;continue;}
         scope.active=w>=scope.low && w<=scope.high;
         if(w<scope.low){
             if(scope.low-1<sheet.high){sheet.high=scope.low-1;}
@@ -600,11 +653,32 @@ fn threshold(text:string)->int64{
     }
     return n;
 }
-fn media(scope:Scope,head:string)->bool{
+fn new_scope()->Scope{
+    return new Scope{low:0,high:2147483647,active:true,
+        container:false,name:"",minH:0,maxH:2147483647};
+}
+fn query(scope:Scope,head:string)->bool{
     let text=head.ToLower();
-    if(!text.StartsWith("@media")){return false;}
-    var tail=text.Substr(6,text.Len()-6).Trim();
+    let start=head.IndexOf("(");
+    if(start<0){return false;}
+    let prefix=text.Substr(0,start).Trim();
+    if(prefix!="@media"){
+        if(!prefix.StartsWith("@container")){return false;}
+        if(prefix.Len()>10){
+            if(!" \n\r\t".Contains(head.Substr(10,1))){return false;}
+            // An at-keyword is case insensitive. A user-defined name is not.
+            let name=head.Substr(10,start-10).Trim();
+            let word=name.ToLower();
+            if(!identifier(name) || word=="none" || word=="not" || word=="and" || word=="or" ||
+                word=="default" || word=="inherit" || word=="initial" || word=="unset" ||
+                word=="revert" || word=="revert-layer"){return false;}
+            scope.name=name;
+        }
+        scope.container=true;
+    }
+    var tail=text.Substr(start,text.Len()-start);
     var minimum=false;var maximum=false;
+    var shortSide=false;var tallSide=false;
     while(tail.StartsWith("(")){
         let end=tail.IndexOf(")");
         if(end<=1){return false;}
@@ -615,9 +689,11 @@ fn media(scope:Scope,head:string)->bool{
         if(n<0){return false;}
         if(key=="min-width" && !minimum){minimum=true;scope.low=n;}
         else if(key=="max-width" && !maximum){maximum=true;scope.high=n;}
+        else if(scope.container && key=="min-height" && !shortSide){shortSide=true;scope.minH=n;}
+        else if(scope.container && key=="max-height" && !tallSide){tallSide=true;scope.maxH=n;}
         else{return false;}
         tail=tail.Substr(end+1,tail.Len()-end-1).Trim();
-        if(tail==""){return scope.low<=scope.high;}
+        if(tail==""){return scope.low<=scope.high && scope.minH<=scope.maxH;}
         if(!tail.StartsWith("and")){return false;}
         tail=tail.Substr(3,tail.Len()-3).Trim();
     }
@@ -625,7 +701,7 @@ fn media(scope:Scope,head:string)->bool{
 }
 // Read all token definitions before compiling declarations. Delimiters are
 // split only after stripping comments. A standalone closing brace terminates
-// exactly one @media block, and cannot close an ordinary rule twice.
+// exactly one query block, and cannot close an ordinary rule twice.
 pub fn parse(text:string)->Sheet{
     let sheet=new Sheet{ok:false,error:"",rules:List.New(),variables:List.New(),
         scopes:List.New(),bindings:List.New(),width:0,low:0,high:-1};
@@ -637,7 +713,7 @@ pub fn parse(text:string)->Sheet{
     let blocks=terminated.Split("\}");
     let pending:List<Block> = List.New();
     let scratch=partial();
-    let base=new Scope{low:0,high:2147483647,active:true};
+    let base=new_scope();
     var scope=base;
     var inside=false;
     var roots:int32=0;
@@ -651,14 +727,15 @@ pub fn parse(text:string)->Sheet{
             let pair=part.Split("\{");
             var offset:int32=0;
             if(pair.Len()==3){
-                if(inside || sheet.scopes.Len()>=128){return reject(sheet,"Nested media or media limit exceeded",i);}
-                scope=new Scope{low:0,high:2147483647,active:false};
-                if(!media(scope,pair.Get(0).Trim())){return reject(sheet,"Invalid media query",i);}
+                if(inside || sheet.scopes.Len()>=128){return reject(sheet,"Nested query or query limit exceeded",i);}
+                scope=new_scope();
+                if(!query(scope,pair.Get(0).Trim())){return reject(sheet,"Invalid media or container query",i);}
                 sheet.scopes.Push(scope);
                 inside=true;offset=1;
             }else if(pair.Len()!=2){return reject(sheet,"Invalid rule",i);}
             let block=new Block{head:pair.Get(offset).Trim(),declarations:pair.Get(offset+1).Trim(),index:i,scope:scope};
             if(block.head==":root"){
+                if(scope.container){return reject(sheet,"Container cannot define :root",i);}
                 if(roots>=256){return reject(sheet,"Root block limit exceeded",i);}
                 if(!body(sheet,scratch,block)){return reject(sheet,"Invalid variable declaration",i);}
                 roots+=1;
@@ -669,7 +746,7 @@ pub fn parse(text:string)->Sheet{
             i+=1;
         }
     }
-    if(inside){return reject(sheet,"Missing media closing brace",i);}
+    if(inside){return reject(sheet,"Missing query closing brace",i);}
     if(pending.Len()==0){return reject(sheet,"No widget rules",0);}
     i=0;
     while(i<pending.Len()){
@@ -710,7 +787,7 @@ pub fn source(name:string)->string{
         ".panel \{ background:var(--panel); color:var(--ink); padding:9px; gap:7px; \}"+
         ".caption \{ color:#babec4; \}"+
         ".divider \{ color:var(--edge); \}"+
-        ".dashboard \{ padding:16px; gap:12px; border-radius:14px; \}"+
+        ".dashboard \{ padding:16px; gap:16px 12px; border-radius:14px; \}"+
         ".dashboard .title \{ color:var(--accent); \}"+
         ".dashboard .detail, .dashboard .hint \{ color:#526581; \}"+
         ".label \{ color:var(--ink); \}"+

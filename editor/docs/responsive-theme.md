@@ -94,3 +94,34 @@ $wang = Get-Wang
 Invoke-BeProcess $wang @('test','editor/tests/stylesheet.test.wang','-j','1') 120
 Invoke-BeProcess $wang @('test','editor/tests/stylesheet.test.wang','-j','1','--native') 300
 ```
+
+## 容器查询与网格
+
+项目的 `@media` 读取整个客户区宽度。`@container` 读取编辑器给某个区域分配的矩形。在示例的 F9 面板设计器依次输入宽度 379 和 380，就能看到相邻两种布局。完整示例见 [Panels](../examples/Panels/Editor/theme.css)。
+
+```css
+@container panel (max-width: 379px) {
+    #review.panel { grid-template-columns: repeat(1, 1fr); gap: 6px 8px; }
+}
+@container panel (min-width: 380px) and (max-width: 599px) {
+    #review.panel { grid-template-columns: repeat(2, 1fr); column-gap: 10px; }
+}
+@container dashboard (min-height: 390px) {
+    #Overview.dashboard { grid-template-columns: repeat(2, 1fr); row-gap: 16px; }
+}
+```
+
+工作区使用 `theme.css`，项目总览的 `dashboard` 规则放在独立的 `admin.css`。名称区分大小写。省略名称时，规则可匹配任一显式提供尺寸的区域。普通组件仍按选择器、状态和层叠顺序匹配。
+
+| 名称 | 尺寸来源 | 适用对象 |
+| --- | --- | --- |
+| `panel` | 实际面板或设计器预览外框，含标题和内边距 | 面板、指标、按钮、分隔线和说明 |
+| `dashboard` | Project Overview 内容区，含标题和提示 | 总览、卡片、标题、说明 |
+| `tabstrip` | 当前标签栏可用宽度，高 32 px | 视口、层级、检查器和工具标签 |
+| `toolbar` | 项目工具栏所在区域的可用宽度与行高 | 在该区域注册的工具 |
+
+可用 `min-width`、`max-width`、`min-height`、`max-height`，端点均包含。每项最多出现一次，使用 `and` 连接，阈值为 0 到 999999 的整数像素。两类查询总计最多 128 个，禁止嵌套。容器内部可以读取全局及媒体条件中的变量，不能重定义 `:root`。同一窗口中的面板互不改变变量取值。
+
+`gap` 单值同时设定两轴，双值依次为行距、列距。`row-gap` 和 `column-gap` 可分别覆盖。面板间距上限 36 px，后台卡片上限 32 px。按钮与指标按连续同类型控件分组，每组独立换行。标题与分隔线占整行。
+
+`grid-template-columns` 支持 `none` 恢复自动模式，或 `repeat(N, 1fr)` 指定 1 到 12 条等宽轨道。显式列数保留末行空位。面板按每列至少 142 px 自动减列，空间不足时保留一列。后台按 176 px 和可用高度限制列数，单列使用紧凑行。上下键按实际行与最近列移动。任意 CSS 轨道语法、嵌套查询和浏览器完整层叠模型尚未实现。
