@@ -17,7 +17,7 @@ docktree tab_strip document empty_structure empty_view game_aspects game_frames 
 inspector_rules inspector-search journal keyboard_bindings layouts lens linked_debug local marquee material_catalog
 material_values move_handles network-duo pad_data pad_editor parent_data parent_snap particle_preview particles
 perf_stream perspective_lenses play_reload piercing plane_handles post_settings rig_panel rig_stage row_drag row_edits scene
-script_ide selection shot_gizmo shot snap_panel snapping_handles snapping structure stylesheet flex grid_layout panel_manifest surface_assets toolbar visibility
+script_ide selection shot_gizmo shot snap_panel snapping_handles snapping structure stylesheet flex grid_layout panel_manifest panel_draft surface_assets toolbar visibility
 "@ -split '\s+'
 
 function Run-Unit([string]$target,[string]$backend) {

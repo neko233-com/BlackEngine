@@ -50,8 +50,13 @@ button	return_status	Back to project status	返回项目状态	panel:status
 | 视图与布局 | `viewport`、`layout`、`zoom`、`projection` |
 | 诊断与采样 | `errors`、`warnings`、`samples`、`lastTick` |
 | 工具 | `tools` |
+| 音频块与来源 | `audioBlock`、`audioActive`、`audioTalkers`、`audioSending` |
+| 音频状态 | `audioQueued`、`audioLost`、`audioClipped`、`audioCaptureErrors`、`audioOutputErrors` |
+| 左右声道 PCM 峰值 | `audioMaster`、`audioBgm`、`audioSfx`、`audioVoice`、`audioNarration` |
 
-按钮支持 `Scene`、`Game`、`Inspector`、`Hierarchy`、`Project`、`Console`、`Agent`、`Performance`、`Focus`、`TreeSearch`、`Find`、`Diagnostics`、`ProjectSettings`、`BuildSettings`、`Devices`、`Sprites`。
+音频绑定只读 F8 已验证的当前采样块，缺测显示 `—`。点击[面板设计器](panel-designer.md)的 **+ 音频页** 可一次插入全部音频绑定。
+
+按钮支持 `Scene`、`Game`、`Inspector`、`Hierarchy`、`Project`、`Console`、`Agent`、`Performance`、`Focus`、`TreeSearch`、`Find`、`Diagnostics`、`ProjectSettings`、`BuildSettings`、`Devices`、`Sprites`、`AudioMonitor`。
 
 使用 `panel:health` 跳转到本文件内 ID 为 `health` 的面板。允许引用后面才声明的面板。目标必须是面板，不能是子项。跳转只在点击时触发。操作列禁止脚本、文件路径、命令行、`Run` 和其他未列出的动作。
 

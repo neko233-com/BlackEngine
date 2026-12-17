@@ -96,9 +96,9 @@ function Test-NestedHits([Collections.Generic.List[string]]$Hits) {
     }
 }
 function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$clientH=1080){
-    $expected='themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality','waveform','invalidwav','mono','groups','grouped','meters'
+    $expected='themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality','waveform','invalidwav','mono','groups','grouped','meters','designer','tracks'
     $snapshot=$null
-    if($Sprites){$expected='atlas','night','builtin','sound','tools','noaudio'}
+    if($Sprites){$expected='atlas','night','builtin','sound','tools','noaudio','builder','emptytracks'}
     $frame=0;$events=0;$passed=$false;$phase='idle'
     $draw=[Collections.Generic.List[string]]::new()
     $hits=[Collections.Generic.List[string]]::new()
@@ -131,6 +131,21 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
             if($line -ceq '@hits'){$phase='hits'}else{$draw.Add($line)}
         }elseif($line -ceq '@end'){
             if($draw.Count -lt 60 -or $draw[0] -cne "size`t$clientW`t$clientH" -or $hits.Count -lt 15){throw "Incomplete frame: $name"}
+            if($name -in 'tracks','emptytracks'){
+                if(!($draw -cmatch '\tAudio snapshot$') -or !($draw -cmatch '\tOpen audio monitor$')){throw 'Missing audio preset'}
+                if($Sprites){
+                    if(@($draw -cmatch '\t—$').Count -lt 14){throw 'Absent readings presented as zero'}
+                }else{
+                    $master=$mixSnapshot.tracks.master
+                    if(!($draw -cmatch "\t$($master.left) · $($master.right)$")){throw 'Master peak mismatch'}
+                }
+            }
+            if($name -in 'designer','builder'){
+                foreach($id in 'pd:save','pd:close','pd:apply','pd:drag:0','pd:select:1','pd:preview:1','pd:title','pd:add:metric','pd:nextvalue'){
+                    if(@($hits -cmatch "^$id\t").Count -ne 1){throw "Missing $id in panel designer"}
+                }
+                if(!($draw -cmatch '\tReview status$')){throw 'Missing edited caption'}
+            }
             if($name -in 'meters','noaudio'){
                 foreach($id in 'MonitorBack','MonitorReload','MonitorCopy','MonitorClose','MonitorPanel','MonitorBackdrop'){
                     if(@($hits -cmatch "^$id\t").Count -ne 1){throw "Missing $id in audio diagnostics"}
@@ -251,6 +266,7 @@ entry = "src/gui.wang"
     if($Units){$fileCount=Copy-ReviewedUnits $app}
     if($Storage){
         [void][IO.Directory]::CreateDirectory("$app/tests")
+        Copy-Item -LiteralPath "$editor/tests/panel_storage.wang" -Destination "$app/tests"
         Copy-Item -LiteralPath "$editor/tests/layout_storage.wang" -Destination "$app/tests"
         Copy-Item -LiteralPath "$editor/tests/layout_storage.ps1" -Destination $base
     }
@@ -260,6 +276,35 @@ entry = "src/gui.wang"
         Invoke-BeProcess $Wang @('check','src/main.wang') 120
         if($Units){Invoke-ReviewedUnits $app $fileCount}
         if($Storage){
+            Invoke-BeProcess $Wang @('build-bin','tests/panel_storage.wang','--backend','native','--no-plugins','-o',"$base/paneltest") 180
+            $panelExe="$base/paneltest/BlackEngine-Editor.exe"
+            $panelRoot="$base/Panel QA 临时工程"
+            [void][IO.Directory]::CreateDirectory($panelRoot)
+            Invoke-BeProcess $panelExe @($panelRoot) 45
+            if(@(Get-ChildItem -LiteralPath "$panelRoot/Editor" -Force).Count -ne 1){throw 'Panel storage left temporary files'}
+            $saved="$panelRoot/Editor/panels.beui"
+            $panelHash=(Get-FileHash -LiteralPath $saved).Hash
+            foreach($case in 'invalid','oversize','encoding','hardlink','junction'){
+                $root="$base/panel-$case"
+                $path="$root/Editor/panels.beui"
+                [void][IO.Directory]::CreateDirectory($root)
+                if($case -ne 'junction'){[void][IO.Directory]::CreateDirectory("$root/Editor")}
+                switch($case){
+                    'invalid' {[IO.File]::WriteAllText($path,'not a manifest')}
+                    'oversize' {[IO.File]::WriteAllText($path,('x'*65537))}
+                    'encoding' {[IO.File]::WriteAllBytes($path,[byte[]](0xff,0xfe,0x80))}
+                    'hardlink' {New-Item -ItemType HardLink -Path $path -Target $saved | Out-Null}
+                    'junction' {New-Item -ItemType Junction -Path "$root/Editor" -Target "$panelRoot/Editor" | Out-Null}
+                }
+                try {
+                    $old=(Get-FileHash -LiteralPath $path).Hash
+                    Invoke-BeProcess $panelExe @($root,'reject') 30
+                    if((Get-FileHash -LiteralPath $path).Hash -ne $old -or (Get-FileHash -LiteralPath $saved).Hash -ne $panelHash){throw "Changed rejected panel $case"}
+                } finally {
+                    if($case -eq 'junction'){[IO.Directory]::Delete("$root/Editor")}
+                    if($case -eq 'hardlink'){[IO.File]::Delete($path)}
+                }
+            }
             Invoke-BeProcess $Wang @('build-bin','tests/layout_storage.wang','--backend','native','--no-plugins','-o',"$base/bin") 300
             Invoke-BeProcess "$PSHOME/pwsh.exe" @('-NoProfile','-NonInteractive','-File',"$base/layout_storage.ps1",'-RunCases') 180
         }
@@ -333,7 +378,10 @@ entry = "src/gui.wang"
     foreach($screen in $screens){
         $clientW,$clientH=$screen.Split('x')
         foreach($mode in 'themes','sprites'){
-            $path=if($mode -eq 'sprites'){$sprites}else{$project}
+            # Each replay edits its own panel file. Never share a draft between resolutions.
+            $source=if($mode -eq 'sprites'){$sprites}else{$project}
+            $path="$base/play-$screen-$mode"
+            Copy-Item -LiteralPath $source -Destination $path -Recurse
             $expectedHash=if($mode -eq 'sprites'){$original}else{(Get-FileHash -LiteralPath "$fixture/main.scene").Hash}
             $profile=[IO.Directory]::CreateDirectory("$base/profile/$screen-$mode")
             $log="$base/$screen-$mode.log"

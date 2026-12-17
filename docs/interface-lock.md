@@ -1280,3 +1280,10 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - [diagnostics](../src/audio/diagnostics.wang) 的 snapshot(session) 与 snapshot_with_errors(session,captureErrors,outputErrors) 返回 blackengine.audio/1 对象。设备错误 −1 表示没有采样。仅在控制线程按需构造 JSON。字段与隐私边界见[接口说明](audio-diagnostics.md)。
 - `be cui mix` 每 20 ms 输出一个 JSON 对象。active 按连接的 WAV 路数计，立体声算一路。工程内 Editor/audio-monitor.json 为单块对象或 blackengine.audio-series/1 紧凑对象，后者固定顺序为 schema、firstMs、blocks。数组含 2 至 500 个连续块，块号从 1 开始。报告上限 384 KiB，序列每块至多 1024 字节，单块独立报告至多 4096 字节。只允许规定字段。离线命令和时间轴见 [F8 音频诊断](../editor/docs/audio-monitor.md)。
 - [audio_snapshot](../editor/src/audio_snapshot.wang) 提供 valid、begin、loading、advance、decode。workspace.monitor_tick(state) 每次最多校验四块，完整通过后才可见。audio_monitor.draw(ui,zh,sample,source,timeline) 绘制数据，pick(ui,timeline) 返回所选下标或 −1。blackengine.debug/1 中的 audioSnapshot 为当前块，多块报告另含 audioTimeMs 和 audioBlocks。
+
+### 4.89 编辑器可视化面板设计器
+
+- [panel_manifest](../editor/src/panel_manifest.wang) 的 `choices(book,kind)` 从解析器白名单生成指标或按钮目标，按钮可引用本清单的页。音频绑定读取 Info.audio 中已校验的 F8 块。AudioMonitor 仅在正式面板触发显式加载。
+- [panel_draft](../editor/src/panel_draft.wang) 的 `open(text,page)` 返回 Draft。encode、select、move、insert、duplicate、remove、update、title、add_page、audio_page、remove_page、undo、redo、can_undo、can_redo、dirty、saved 的参数和约束见[草稿模型](../editor/docs/panel-draft.md)。音频预设为一次操作。
+- [panel_storage](../editor/src/panel_storage.wang) 的 `read(root)`、`save(root,expected,text)` 返回 Snapshot。只允许固定清单路径，空 expected 表示仅新建。失败保持草稿基线，详见[存储边界](../editor/docs/panel-storage.md)。
+- [panel_designer](../editor/src/panel_designer.wang) 的 `open(root,live)` 返回 Session。工作区只接纳无错误的会话。dirty、draw、event 管理模态编辑，event 返回 true 表示可以关闭。panel_designer_view 的 view、draw、clamp_scroll、reveal、drop_index 提供[视图和拖动几何](../editor/docs/panel-designer.md)。extension_panel 的 preview、pan 仅供独立预览，命中只返回控件序号。

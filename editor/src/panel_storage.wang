@@ -1,0 +1,152 @@
+// Project-local panel manifests. Preserve exact UTF-8 bytes, including the
+// caller's line endings. Missing is distinct from corrupt or inaccessible.
+import gui;
+import "host.wang" as host;
+import "panel_manifest.wang" as manifest;
+@version("1")
+
+pub class Snapshot {ok:bool;missing:bool;text:string;error:string;}
+fn failed(reason:string)->Snapshot{
+    return new Snapshot{ok:false,missing:false,text:"",error:reason};
+}
+fn found(text:string)->Snapshot{
+    return new Snapshot{ok:true,missing:text=="",text:text,error:""};
+}
+fn k(name:string)->ptr{return Ptr.Resolve("kernel32.dll",name);}
+
+// Pin each existing ancestor against replacement. OPEN_REPARSE_POINT and
+// the normalized final path check also reject a redirected or aliased root.
+fn pin(handles:List<ptr>,path:string,buf:ptr)->bool{
+    let name=gui.to_utf16(path);
+    let h=Ptr.CallPtr(k("CreateFileW"),name,128,3,0,3,35651584,0);
+    Ptr.Free(name);
+    if(Ptr.CallI32(k("GetFileType"),h)!=1){return false;}
+    handles.Push(h);
+    if(Ptr.CallI32(k("GetFileInformationByHandle"),h,buf)==0){return false;}
+    let attrs=Ptr.LoadI32(buf);
+    if(attrs/1024%2!=0 || attrs/16%2!=1){return false;}
+    let n=Ptr.CallI32(k("GetFinalPathNameByHandleW"),h,buf,4096,0);
+    return n>0 && n<4096 && gui.from_utf16(buf).ToLower()=="\\\\?\\"+path.ToLower();
+}
+fn raw(path:string)->string{
+    let blob=host.bounded_snapshot(path,65536,true,1);
+    if(Ptr.IsNull(blob.data)){return "";}
+    let text=host.decode_text(blob,true);
+    Ptr.Free(blob.data);
+    if(text.AsBytes().Len()!=blob.size){return "";}
+    return text;
+}
+fn current(path:string)->Snapshot{
+    if(host.absent(path)){return found("");}
+    let text=raw(path);
+    if(text==""){return failed("Unsafe, unreadable, empty or oversized Editor/panels.beui");}
+    let parsed=manifest.parse(text);
+    if(!parsed.ok){return failed(parsed.error);}
+    return found(text);
+}
+
+// FILE_RENAME_INFO on Windows x64. Finish preparing the destination before
+// the final byte comparison. Creation uses ReplaceIfExists = FALSE.
+fn publish(h:ptr,path:string,expected:string,buf:ptr)->bool{
+    let name=gui.to_utf16(path);
+    let n=Ptr.CallI32(k("lstrlenW"),name)*2;
+    let info=Ptr.Alloc(24+n);
+    if(Ptr.IsNull(info)){Ptr.Free(name);return false;}
+    Ptr.StoreI64(info,0);
+    if(expected!=""){Ptr.StoreI32(info,1);}
+    Ptr.StoreI64(Ptr.Add(info,8),0);
+    Ptr.StoreI32(Ptr.Add(info,16),n);
+    Ptr.CallPtr(k("lstrcpyW"),Ptr.Add(info,20),name);
+    let rename=k("SetFileInformationByHandle");
+    var same=expected=="";
+    if(!same){
+        // Keep a second read-only handle across UTF-8 decoding and comparison.
+        // Windows requires closing it before replacing the directory entry.
+        let prior=Ptr.CallPtr(k("CreateFileW"),name,-2147483648,1,0,3,2097280,0);
+        if(Ptr.CallI32(k("GetFileType"),prior)==1){
+            same=raw(path)==expected && Ptr.CallI32(k("GetFileInformationByHandle"),prior,buf)!=0 &&
+                Ptr.LoadI32(buf)/1024%2==0 && Ptr.LoadI32(Ptr.Add(buf,40))==1;
+            Ptr.CallI32(k("CloseHandle"),prior);
+        }
+    }
+    let ok=same && Ptr.CallI32(rename,h,3,info,24+n)!=0;
+    Ptr.Free(info);Ptr.Free(name);
+    return ok;
+}
+fn write(path:string,expected:string,text:string,buf:ptr)->bool{
+    let id=host.new_room();
+    if(id==""){return false;}
+    let n=text.AsBytes().Len();
+    let data=Ptr.ToCstr(text);
+    if(Ptr.IsNull(data)){return false;}
+    if(Ptr.CallI32(k("lstrlenA"),data)!=n){Ptr.Free(data);return false;}
+    let name=gui.to_utf16(path+"."+id+".tmp");
+    // GENERIC_WRITE | DELETE, no sharing, CREATE_NEW, OPEN_REPARSE_POINT.
+    let h=Ptr.CallPtr(k("CreateFileW"),name,1073807360,0,0,1,2097280,0);
+    Ptr.Free(name);
+    if(Ptr.CallI32(k("GetFileType"),h)!=1){Ptr.Free(data);return false;}
+    let ok=Ptr.CallI32(k("WriteFile"),h,data,n,buf,0)!=0 && Ptr.LoadI32(buf)==n &&
+        Ptr.CallI32(k("FlushFileBuffers"),h)!=0 &&
+        Ptr.CallI32(k("GetFileInformationByHandle"),h,buf)!=0 &&
+        Ptr.LoadI32(buf)/1024%2==0 && Ptr.LoadI32(Ptr.Add(buf,40))==1 &&
+        publish(h,path,expected,buf);
+    if(!ok){
+        // Discard only this open candidate, never a path reopened by name.
+        Ptr.StoreI32(buf,1);
+        Ptr.CallI32(k("SetFileInformationByHandle"),h,4,buf,1);
+    }
+    Ptr.CallI32(k("CloseHandle"),h);Ptr.Free(data);
+    return ok;
+}
+fn locked(handles:List<ptr>,buf:ptr,project:string,folder:string,path:string,
+          writing:bool,expected:string,text:string)->Snapshot{
+    var i:int32=3;
+    while(i<project.Len()){
+        if(project.Substr(i,1)=="\\" && !pin(handles,project.Substr(0,i),buf)){
+            return failed("Unsafe project directory");
+        }
+        i+=1;
+    }
+    if(!pin(handles,project,buf)){return failed("Cannot lock project directory");}
+    if(host.absent(folder)){
+        if(!writing){return found("");}
+        if(expected!=""){return failed("Editor/panels.beui was removed");}
+        let name=gui.to_utf16(folder);
+        let created=Ptr.CallI32(k("CreateDirectoryW"),name,0)!=0;
+        Ptr.Free(name);
+        if(!created){return failed("Cannot create Editor directory");}
+    }
+    if(!pin(handles,folder,buf)){return failed("Unsafe or inaccessible Editor directory");}
+    let before=current(path);
+    if(!before.ok || !writing){return before;}
+    if(before.text!=expected){return failed("Editor/panels.beui changed externally");}
+    if(text==expected){return before;}
+    if(!write(path,expected,text,buf)){return failed("Cannot commit Editor/panels.beui or file changed");}
+    return found(text);
+}
+fn access(root:string,writing:bool,expected:string,text:string)->Snapshot{
+    var project=root.Replace("/","\\");
+    while(project.Len()>3 && project.EndsWith("\\")){project=project.Substr(0,project.Len()-1);}
+    if(project.Len()<4 || !"abcdefghijklmnopqrstuvwxyz".Contains(project.Substr(0,1).ToLower()) ||
+        !host.safe(project)){return failed("Invalid project root");}
+    let folder=project+"\\Editor";
+    let path=folder+"\\panels.beui";
+    let gate=host.lock(path);
+    if(Ptr.IsNull(gate)){return failed("Editor/panels.beui is busy");}
+    let buf=Ptr.Alloc(8192);
+    if(Ptr.IsNull(buf)){host.release(gate);return failed("Cannot allocate directory information");}
+    let handles:List<ptr> = List.New();
+    let result=locked(handles,buf,project,folder,path,writing,expected,text);
+    while(handles.Len()>0){Ptr.CallI32(k("CloseHandle"),handles.Pop());}
+    Ptr.Free(buf);host.release(gate);
+    return result;
+}
+pub fn read(root:string)->Snapshot{
+    return access(root,false,"","");
+}
+pub fn save(root:string,expected:string,text:string)->Snapshot{
+    let parsed=manifest.parse(text);
+    if(!parsed.ok){return failed(parsed.error);}
+    if(expected.Len()>65536 || expected.AsBytes().Len()>65536){return failed("Invalid original panel snapshot");}
+    return access(root,true,expected,text);
+}
