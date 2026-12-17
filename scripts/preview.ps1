@@ -1,11 +1,12 @@
 #requires -Version 7.7
 # Same ordered commands for a human-readable report and JSON Lines.
 param(
-    [ValidateSet('material','model','animation')][string]$Mode='material',
+    [ValidateSet('material','model','animation','audio')][string]$Mode='material',
     [string]$Model,
     [string]$Clip,
     [string[]]$Commands=@(),
-    [switch]$JsonLines
+    [switch]$JsonLines,
+    $ReportLease
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
@@ -13,11 +14,16 @@ $root=Split-Path $PSScriptRoot
 . "$PSScriptRoot/guard.ps1"
 $Mode=$Mode.ToLowerInvariant()
 if($Commands.Count -gt 256){throw 'Maximum 256 preview commands'}
+$entry='src/tools/preview_cli.wang'
+$staged='preview.obj'
+$limit=4MB
+if($Mode -eq 'audio'){$entry='src/tools/wave_preview.wang';$staged='preview.wav';$limit=32MB}
 if($Mode -ne 'material'){
-    if(!$Model){throw 'Specify an OBJ file after model'}
+    $ext=[IO.Path]::GetExtension($staged)
+    if(!$Model){throw "Specify a $ext file after $Mode"}
     $mesh=Get-Item -LiteralPath $Model
-    if($mesh.PSIsContainer -or $mesh.LinkType -or $mesh.Extension -ine '.obj' -or ($mesh.Length -lt 1 -or $mesh.Length -gt 4MB)){
-        throw 'Expected a regular OBJ file of at most 4 MiB'
+    if($mesh.PSIsContainer -or $mesh.LinkType -or $mesh.Extension -ine $ext -or $mesh.Length -lt 1 -or $mesh.Length -gt $limit){
+        throw "Expected a regular $ext file of at most $limit bytes"
     }
 }elseif($Model){throw 'The material evaluator takes no mesh argument'}
 $prefix='pwsh -NoProfile -File ./tools/be.ps1 preview '+$Mode
@@ -32,11 +38,16 @@ if($Mode -eq 'animation'){
     }
     $prefix+=" '"+($motion.FullName -replace "['\u2018\u2019\u201a\u201b]",'$0$0')+"'"
 }elseif($Clip){throw 'Only animation accepts a motion file'}
-if(!$Commands.Count){
+if(!$Commands.Count -and $Mode -eq 'audio'){$Commands=@('capture')}
+elseif(!$Commands.Count){
     $Commands=@(foreach($t in 0..15){'seek='+($t*250);'capture'})
 }elseif($Commands[-1] -cne 'capture'){$Commands+='capture'}
 if($Commands.Count -gt 256 -or @($Commands -ceq 'capture').Count -gt 48){throw 'Preview limit exceeded'}
 foreach($c in $Commands){
+    if($Mode -eq 'audio'){
+        if($c -cnotmatch '\A(?:capture|(?:seek|span)=[0-9]{1,9})\z'){throw "Invalid audio preview token: $c"}
+        continue
+    }
     if($c -cnotmatch '\A(?:capture|auto|color=[a-fA-F0-9]{6}|(?:seek|step|bloom|saturation|fov|roughness|metallic)=[0-9]{1,6})\z'){
         throw "Invalid preview token: $c"
     }
@@ -46,10 +57,17 @@ try {
     $base=$run.FullName
     $wang=Get-Wang
     if($Mode -eq 'animation'){Copy-Item -LiteralPath $motion.FullName -Destination "$base/motion.clip"}
-    if($Mode -ne 'material'){Copy-Item -LiteralPath $mesh.FullName -Destination "$base/preview.obj"}
+    if($Mode -ne 'material'){
+        $source=[IO.File]::Open($mesh.FullName,'Open','Read','Read')
+        try {
+            if($source.Length -lt 1 -or $source.Length -gt $limit){throw 'Preview input changed size'}
+            $copy=[IO.File]::Open("$base/$staged",'CreateNew','Write','None')
+            try {$source.CopyTo($copy)} finally {$copy.Dispose()}
+        } finally {$source.Dispose()}
+    }
     Push-Location -LiteralPath $root
     try {
-        Invoke-BeProcess $wang @('build-bin','src/tools/preview_cli.wang','--backend','native','--no-plugins','-o',"$base/bin") 240 | Out-Null
+        Invoke-BeProcess $wang @('build-bin',$entry,'--backend','native','--no-plugins','-o',"$base/bin") 240 | Out-Null
     } finally {Pop-Location}
     Push-Location -LiteralPath $base
     try {
@@ -70,6 +88,11 @@ try {
             if($frame.file -cnotmatch '^frame-[0-9]+\.png$' -or $frame.hash -isnot [string] -or $frame.hash -cnotmatch '^-?[0-9]+$'){
                 throw 'Unexpected frame metadata'
             }
+            if($Mode -eq 'audio'){
+                $frame.command=$prefix+" seek=$($frame.time_ms) span=$($frame.span_ms) capture"
+                $frame
+                return
+            }
             $command=$prefix+" seek=$($frame.time_ms) fov=$($frame.fov) bloom=$($frame.bloom) saturation=$($frame.saturation) color=$($frame.color)"
             if($Mode -eq 'material'){$command+=" roughness=$($frame.roughness) metallic=$($frame.metallic)"}
             $frame.command=$command+' capture'
@@ -78,13 +101,20 @@ try {
     } finally {Pop-Location}
     if($frames.Count -ne @($Commands -ceq 'capture').Count){throw 'Incomplete frame collection'}
     $data=[ordered]@{mode=$Mode;frames=$frames;renderer='software';schema='blackengine.preview/1'}
-    if($Mode -ne 'material'){$data.sourceSha256=(Get-FileHash -LiteralPath "$base/preview.obj").Hash}
+    if($Mode -ne 'material'){$data.sourceSha256=(Get-FileHash -LiteralPath "$base/$staged").Hash}
     if($Mode -eq 'animation'){$data.clipSha256=(Get-FileHash -LiteralPath "$base/motion.clip").Hash}
     $json=$data | ConvertTo-Json -Depth 6 -Compress -EscapeHandling EscapeHtml
     $template=[IO.File]::ReadAllText("$root/tools/preview-report.html")
     $html=$template.Replace('__BE_DATA__',$json)
     $id=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($html))).Substring(0,24)
     $folder=$root
+    if($ReportLease){
+        $dir=Get-Item -LiteralPath $ReportLease.FullName
+        if(!$dir.PSIsContainer -or $dir.LinkType -or $dir.Name -cnotmatch '^run-[0-9a-f]{32}$' -or
+            $dir.Parent.FullName -ne (Get-BeCacheRoot) -or !$ReportLease.Lease.CanWrite -or
+            (Split-Path $ReportLease.Lease.Name) -ne $dir.FullName){throw 'Expected an active test lease'}
+        $folder=$dir.FullName
+    }
     foreach($part in 'build','previews',$id){
         $d=[IO.Directory]::CreateDirectory((Join-Path $folder $part))
         if($d.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Unsafe preview output directory'}

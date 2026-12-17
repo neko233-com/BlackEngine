@@ -1,0 +1,78 @@
+// Policy and packet order meet here. The serial audio host owns all calls.
+// The transport must bind authenticated senders to the grant at ingress.
+import "duplex.wang" as duplex;
+import "voice_controls.wang" as voice;
+import "voice_queue.wang" as queue;
+import "audio_system.wang" as audio;
+@version("1")
+
+class Link {handle:int64;grant:int64;}
+pub class Session {
+    room:voice.Room; packets:queue.Queue; links:List<Link>; closed:bool;
+    rejected:int64; empty:List<int64>;
+}
+pub fn create(d:duplex.Duplex,peers:int32,frames:int32,window:int32,prefill:int32)->Session{
+    let q=queue.create(d,peers,frames,window,prefill);
+    let s=new Session{room:voice.room(d),packets:q,links:List.New(),closed:false,rejected:0,empty:List.New()};
+    if q.closed || frames>d.block {dispose(s);return s;}
+    while s.links.Len()<peers {s.links.Push(new Link{handle:0,grant:0});}
+    return s;
+}
+fn lookup(s:Session,h:int64)->int32 {
+    var i:int32=0;
+    while i<s.links.Len(){if s.links.Get(i).handle==h {return i;}i+=1;}
+    return -1;
+}
+pub fn join(s:Session,owner:int64,local:bool)->int64 {
+    if s.closed {return 0;}
+    if local {return voice.join(s.room,owner,true);}
+    let i=lookup(s,0);
+    if i<0 {return 0;}
+    let h=voice.join(s.room,owner,false);
+    if h<=0 {return 0;}
+    s.links.Get(i).handle=h;
+    return h;
+}
+fn reset(s:Session,l:Link){
+    if l.grant>0 {queue.detach(s.packets,l.handle);l.grant=0;}
+}
+pub fn leave(s:Session,h:int64)->bool {
+    if s.closed || h<=0 {return false;}
+    let i=lookup(s,h);
+    if i>=0 {let l=s.links.Get(i);reset(s,l);l.handle=0;}
+    return voice.leave(s.room,h);
+}
+pub fn receive(s:Session,h:int64,grant:int64,seq:int64,pcm:List<int64>)->bool {
+    if s.closed || !voice.valid(s.room,h,grant) {s.rejected+=1;return false;}
+    let i=lookup(s,h);
+    if i<0 {s.rejected+=1;return false;}
+    let l=s.links.Get(i);
+    if l.grant!=grant {
+        reset(s,l);
+        if !queue.attach(s.packets,h) {s.rejected+=1;return false;}
+        l.grant=grant;
+    }
+    if !queue.submit(s.packets,h,seq,pcm) {s.rejected+=1;return false;}
+    return true;
+}
+pub fn mix(s:Session,system:audio.AudioSystem)->List<int64> {
+    let r=s.room;
+    r.frames=0;
+    if s.closed || r.closed || r.stream.closed || s.packets.closed || system.max_frames<s.packets.frames {
+        s.rejected+=1;return s.empty;
+    }
+    var i:int32=0;
+    while i<s.links.Len(){
+        let l=s.links.Get(i);
+        if l.grant>0 {
+            if !voice.valid(r,l.handle,l.grant){reset(s,l);}
+            else if queue.pump(s.packets,l.handle)<0 {reset(s,l);s.rejected+=1;}
+        }
+        i+=1;
+    }
+    return voice.mix(r,system,s.packets.frames);
+}
+pub fn dispose(s:Session){
+    if s.closed {return;}
+    queue.dispose(s.packets);voice.dispose(s.room);s.links.Clear();s.closed=true;
+}

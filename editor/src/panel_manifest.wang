@@ -1,0 +1,151 @@
+// Project-local Editor/panels.beui. Only the editor host reads a file or
+// resolves a binding. Parsing a manifest cannot run code or look up paths.
+@version("1")
+
+pub class Item {id:string;kind:string;en:string;zh:string;value:string;}
+pub class Panel {id:string;en:string;zh:string;items:List<Item>;}
+pub class Book {ok:bool;error:string;line:int32;panels:List<Panel>;}
+
+fn reject(b:Book,line:int32,reason:string)->Book{
+    b.panels.Clear();
+    b.ok=false;b.line=line;b.error=reason;
+    if(line>0){b.error="line "+ToString(line)+" - "+reason;}
+    return b;
+}
+pub fn index(b:Book,id:string)->int32{
+    var i:int32=0;
+    while(i<b.panels.Len()){
+        if(b.panels.Get(i).id==id){return i;}
+        i+=1;
+    }
+    return -1;
+}
+fn valid_id(id:string)->bool{
+    if(id.Len()<1 || id.Len()>32){return false;}
+    let letters="abcdefghijklmnopqrstuvwxyz";
+    var i:int32=0;
+    while(i<id.Len()){
+        let c=id.Substr(i,1);
+        if(!letters.Contains(c) && (i==0 || !"0123456789_".Contains(c))){return false;}
+        i+=1;
+    }
+    return true;
+}
+fn caption(text:string)->bool{
+    return text.Len()>0 && text.Len()<=64 && text.Trim()==text;
+}
+fn binding(name:string)->bool{
+    return name=="selected" || name=="template" || name=="sceneDirty" || name=="gameDirty" ||
+        name=="viewport" || name=="errors" || name=="warnings" || name=="samples" ||
+        name=="lastTick" || name=="tools" || name=="layout" || name=="zoom" || name=="projection";
+}
+fn action(name:string)->bool{
+    if(name.StartsWith("panel:") && name.Len()>6){return valid_id(name.Substr(6,name.Len()-6));}
+    return name=="Scene" || name=="Game" || name=="Inspector" || name=="Hierarchy" ||
+        name=="Project" || name=="Console" || name=="Agent" || name=="Performance" ||
+        name=="Focus" || name=="TreeSearch" || name=="Find" || name=="Diagnostics" ||
+        name=="ProjectSettings" || name=="BuildSettings" || name=="Devices" || name=="Sprites";
+}
+// Identify controls by their UTF-8 bytes without slicing inside a code point.
+// Exclude C1, directional marks/overrides, Unicode line separators and BOM.
+fn forbidden(data:bytes,i:int32)->bool{
+    let c=data[i];
+    if(c==13){return i+1>=data.Len() || data[i+1]!=10;}
+    if(c<32){return c!=9 && c!=10;}
+    if(c==127){return true;}
+    if(c==194 && i+1<data.Len()){return data[i+1]>=128 && data[i+1]<=159;}
+    if(c==216 && i+1<data.Len() && data[i+1]==156){return true;}
+    if(i+2>=data.Len()){return false;}
+    let second=data[i+1];let third=data[i+2];
+    if(c==239 && second==187 && third==191){return true;}
+    if(c!=226){return false;}
+    if(second==128){return (third>=139 && third<=143) || (third>=168 && third<=174);}
+    return second==129 && third>=166 && third<=169;
+}
+pub fn parse(text:string)->Book{
+    let b=new Book{ok:false,error:"",line:0,panels:List.New()};
+    if(text.Len()>65536){return reject(b,0,"manifest exceeds 65536 bytes");}
+    let data=text.AsBytes();
+    if(data.Len()>65536){return reject(b,0,"manifest exceeds 65536 bytes");}
+    var line:int32=1;
+    var tabs:int32=0;
+    var pos:int32=0;
+    while(pos<data.Len()){
+        if(line>257){return reject(b,line,"too many lines");}
+        if(forbidden(data,pos)){return reject(b,line,"invalid control character");}
+        if(data[pos]==10){line+=1;tabs=0;}
+        if(data[pos]==9){
+            tabs+=1;
+            if(tabs>4){return reject(b,line,"too many fields");}
+        }
+        pos+=1;
+    }
+    var body=text.Replace("\r\n","\n");
+    if(body.EndsWith("\n")){body=body.Substr(0,body.Len()-1);}
+    if(body=="" || !body.StartsWith("BEPANEL1")){return reject(b,1,"expected BEPANEL1");}
+    let rows=body.Split("\n");
+    if(rows.Get(0)!="BEPANEL1"){return reject(b,1,"expected BEPANEL1");}
+    if(rows.Len()==1){return reject(b,1,"missing panel");}
+    let ids:Map<string,bool> = Map.New();
+    var panelLine:int32=0;
+    var i:int32=1;
+    while(i<rows.Len()){
+        line=i+1;
+        let row=rows.Get(i);
+        if(row=="" || row.EndsWith("\t")){return reject(b,line,"empty row or field");}
+        let fields=row.Split("\t");
+        let kind=fields.Get(0);
+        var expected:int32=4;
+        if(kind=="divider"){expected=2;}
+        else if(kind=="metric" || kind=="button"){expected=5;}
+        else if(kind!="panel" && kind!="section" && kind!="label"){return reject(b,line,"unknown row kind");}
+        if(fields.Len()!=expected){return reject(b,line,"wrong field count");}
+        let id=fields.Get(1);
+        if(!valid_id(id)){return reject(b,line,"invalid id");}
+        if(ids.Has(id)){return reject(b,line,"duplicate id");}
+        ids.Set(id,true);
+        var en="";var zh="";var value="";
+        if(expected>=4){
+            en=fields.Get(2);zh=fields.Get(3);
+            if(!caption(en) || !caption(zh)){return reject(b,line,"invalid English or Chinese caption");}
+        }
+        if(kind=="panel"){
+            if(b.panels.Len()>=16){return reject(b,line,"too many panels");}
+            if(panelLine>0 && b.panels.Get(b.panels.Len()-1).items.Len()==0){return reject(b,panelLine,"empty panel");}
+            b.panels.Push(new Panel{id:id,en:en,zh:zh,items:List.New()});
+            panelLine=line;
+        }else{
+            if(panelLine==0){return reject(b,line,"item before first panel");}
+            let panel=b.panels.Get(b.panels.Len()-1);
+            if(panel.items.Len()>=64){return reject(b,line,"too many items in panel");}
+            if(expected==5){
+                value=fields.Get(4);
+                if(kind=="metric" && !binding(value)){return reject(b,line,"unknown metric");}
+                if(kind=="button" && !action(value)){return reject(b,line,"unknown action");}
+            }
+            panel.items.Push(new Item{id:id,kind:kind,en:en,zh:zh,value:value});
+        }
+        i+=1;
+    }
+    if(panelLine==0){return reject(b,1,"missing panel");}
+    if(b.panels.Get(b.panels.Len()-1).items.Len()==0){return reject(b,panelLine,"empty panel");}
+    // Resolve panel links after the entire file, including forward links.
+    line=1;i=0;
+    while(i<b.panels.Len()){
+        let panel=b.panels.Get(i);
+        line+=1;
+        var j:int32=0;
+        while(j<panel.items.Len()){
+            let item=panel.items.Get(j);
+            line+=1;
+            if(item.kind=="button" && item.value.StartsWith("panel:") &&
+                index(b,item.value.Substr(6,item.value.Len()-6))<0){
+                return reject(b,line,"unknown target panel");
+            }
+            j+=1;
+        }
+        i+=1;
+    }
+    b.ok=true;
+    return b;
+}

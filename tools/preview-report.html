@@ -170,6 +170,14 @@ textarea { width:100%; min-height:115px; margin-top:12px }
         <input id="opacity" type="range" min="0" max="100" value="35" aria-label="参考帧不透明度">
         <output id="mix" for="opacity">35%</output>
       </label>
+      <div class="line framebar" id="audition" hidden>
+        <span class="muted" role="status" id="sourceInfo">选择原始 WAV 后可在本机试听</span>
+        <div class="actions">
+          <input type="file" id="sourceFile" hidden accept=".wav">
+          <button id="sourcePick" class="surface">选择原音</button>
+          <button id="listen" class="surface" disabled>试听选段</button>
+        </div>
+      </div>
       <div class="console">
         <div class="line readout">
           <div class="time" title="按命令顺序播放的累计时间"><strong id="time"></strong><span>/</span><span id="duration"></span></div>
@@ -208,17 +216,17 @@ textarea { width:100%; min-height:115px; margin-top:12px }
   </div>
   <aside class="stack">
     <section class="card">
-      <div class="line section"><h2>画面参数</h2><span class="muted">较上一帧</span></div>
+      <div class="line section"><h2 id="parametersTitle">画面参数</h2><span class="muted">较上一帧</span></div>
       <div id="parameters"></div>
-      <div class="line" style="border-top:1px solid var(--line);padding-top:14px">
+      <div class="line" id="colorRow" style="border-top:1px solid var(--line);padding-top:14px">
         <span>基础色</span><div class="color"><span id="swatch"></span><span class="metric" id="color"></span></div>
       </div>
     </section>
     <section class="card">
-      <div class="line section"><h2>渲染诊断</h2><span class="muted">当前帧</span></div>
+      <div class="line section"><h2 id="statsTitle">渲染诊断</h2><span class="muted">当前帧</span></div>
       <div class="stats">
-        <div><span class="muted">三角形</span><strong class="number" id="triangles"></strong></div>
-        <div><span class="muted" title="含模型超采样及重复着色">着色样本</span><strong class="number" id="pixels"></strong></div>
+        <div><span class="muted" id="countLabel">三角形</span><strong class="number" id="triangles"></strong></div>
+        <div><span id="samplesLabel" class="muted" title="含模型超采样及重复着色">着色样本</span><strong class="number" id="pixels"></strong></div>
       </div>
       <div class="line"><span class="muted">帧哈希</span><button class="icon" id="copyHash" title="复制帧哈希" aria-label="复制帧哈希">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M16 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2"/></svg>
@@ -263,15 +271,21 @@ async function copy(value){
 }
 $("close").onclick = () => $("manual").close();
 function validate(data){
-  if(!data || !["model","material","animation"].includes(data.mode) || !Array.isArray(data.frames) || !data.frames.length)
+  if(!data || !["model","material","animation","audio"].includes(data.mode) || !Array.isArray(data.frames) || !data.frames.length)
     throw new Error("没有可查看的渲染帧。");
   data.frames.forEach((f,i) => {
     if(!f || typeof f.file !== "string" || !/^frame-[0-9]+\.png$/.test(f.file) ||
        !Number.isFinite(f.time_ms) ||
        (data.mode==="animation" && ![f.x,f.y,f.z,f.yaw].every(Number.isSafeInteger)) ||
        typeof f.hash !== "string" || typeof f.command !== "string" ||
-       typeof f.color !== "string" || !/^[0-9a-f]{6}$/i.test(f.color) ||
-       ![f.width,f.height,f.triangles,f.pixels,...fields.map(([key])=>f[key])].every(Number.isFinite))
+       ![f.width,f.height].every(Number.isFinite) ||
+       (data.mode==="audio"
+         ? ![1,2].includes(f.channels) ||
+           ![f.rate,f.frames,f.first,f.end,f.span_ms,f.peakLeft,f.pcmOffset].every(Number.isSafeInteger) ||
+           (f.channels===2 && !Number.isSafeInteger(f.peakRight)) ||
+           f.rate<=0 || f.first<0 || f.first>=f.end || f.end>f.frames
+         : typeof f.color !== "string" || !/^[0-9a-f]{6}$/i.test(f.color) ||
+           ![f.triangles,f.pixels,...fields.map(([key])=>f[key])].every(Number.isFinite)))
       throw new Error("第 "+(i+1)+" 帧的文件名、时间或参数无效，请重新生成报告。");
   });
 }
@@ -290,7 +304,16 @@ function start(data){
   const timeAt=i => offsets[i];
   const seconds=ms => (ms/1000).toFixed(3)+" s";
   const scrub=$("scrub"), holder=$("picture");
-  const heading=data.mode==="animation" ? "关键帧动画序列" : data.mode==="model" ? "模型渲染序列" : "材质渲染序列";
+  const audio=data.mode==="audio";
+  if(audio){
+    text("parametersTitle","通道峰值 · PCM16");
+    $("colorRow").style.display="none";
+    text("statsTitle","音频信息");
+    text("countLabel","采样率 (Hz)");
+    text("samplesLabel","范围内采样帧");
+    $("samplesLabel").title="每帧含各声道同一时刻的样本";
+  }
+  const heading=audio ? "音频波形" : data.mode==="animation" ? "关键帧动画序列" : data.mode==="model" ? "模型渲染序列" : "材质渲染序列";
   document.title=heading+" · BlackEngine";
   text("heading",heading);
   text("duration",seconds(span));
@@ -300,7 +323,9 @@ function start(data){
   for(const id of ["play","loop","rate","scrub"]) $(id).disabled=!end;
 
   // Draw each sampled parameter curve once. Only its playhead changes.
-  const visibleFields=data.mode==="animation"
+  const visibleFields=audio
+    ? (frames[0].channels===1 ? [["peakLeft","单声道",""]] : [["peakLeft","左声道",""],["peakRight","右声道",""]])
+    : data.mode==="animation"
     ? [["x","位置 X",""],["y","位置 Y",""],["z","位置 Z",""],["yaw","偏航角","°"],fields[0]]
     : data.mode==="model" ? fields.slice(0,3) : fields;
   const charts=visibleFields.map(([key,label,unit])=>{
@@ -348,6 +373,77 @@ function start(data){
   new ResizeObserver(ticks).observe($("ticks"));
   let index=-1, running=false, loop=true, request=0, previous=0, elapsed=0;
   let currentImage=null, ahead=null, ghost=null;
+  let stopSound=()=>{};
+  if(audio){
+    $("audition").hidden=false;
+    $("play").title="按顺序浏览波形图片 · 空格";
+    const file=$("sourceFile"), listen=$("listen"), meta=frames[0];
+    const duration=seconds(1000*meta.frames/meta.rate);
+    let dataView=null, source=null, context=null, revision=0, operation=0;
+    stopSound=()=>{
+      operation++;
+      if(source){
+        source.onended=null;
+        source.stop();
+        source.disconnect();
+        source=null;
+      }
+      if(context){context.close().catch(()=>{});context=null;}
+      text("listen","试听选段");
+    };
+    text("sourceInfo",duration+" · 选择原始 WAV 后可在本机试听");
+    $("sourcePick").onclick=()=>{pause();file.click();};
+    file.onchange=async()=>{
+      const wav=file.files[0];
+      if(!wav)return;
+      file.value="";
+      const ticket=++revision;
+      stopSound();dataView=null;listen.disabled=true;
+      text("sourceInfo","正在核对原音…");
+      try{
+        if(wav.size>33554432 || meta.pcmOffset<0 || meta.pcmOffset+meta.frames*meta.channels*2>wav.size)
+          throw Error("原音长度不符");
+        const bytes=await wav.arrayBuffer();
+        const digest=await crypto.subtle.digest("SHA-256",bytes);
+        if(ticket!==revision)return;
+        const hex=Array.from(new Uint8Array(digest),n=>n.toString(16).padStart(2,"0")).join("");
+        if(hex!==data.sourceSha256.toLowerCase())throw Error("原音与报告不匹配");
+        dataView=new DataView(bytes);
+        text("sourceInfo",duration+" · 原音已核对");
+        listen.disabled=false;
+      }catch(e){if(ticket===revision)text("sourceInfo",e.message);}
+    };
+    listen.onclick=async()=>{
+      if(context){stopSound();return;}
+      pause();
+      if(!dataView)return;
+      const ticket=operation, f=frames[index];
+      try{
+        if(f.first<0 || f.end>meta.frames || f.end<=f.first)throw Error("选段无效");
+        const ctx=new AudioContext();
+        context=ctx;
+        text("listen","停止试听");
+        await ctx.resume();
+        if(ticket!==operation)return;
+        const clip=ctx.createBuffer(meta.channels,f.end-f.first,meta.rate);
+        for(let ch=0;ch<meta.channels;ch++){
+          const pcm=clip.getChannelData(ch);
+          let pos=meta.pcmOffset+2*(f.first*meta.channels+ch);
+          for(let k=0;k<pcm.length;k++,pos+=2*meta.channels)pcm[k]=dataView.getInt16(pos,true)/32768;
+        }
+        const node=ctx.createBufferSource();
+        node.buffer=clip;
+        node.connect(ctx.destination);
+        node.onended=()=>{if(ticket===operation)stopSound();};
+        node.start();
+        source=node;
+      }catch(e){if(ticket===operation){stopSound();notice("无法试听 · "+e.message);}}
+    };
+    window.addEventListener("pagehide",()=>{
+      revision++;stopSound();dataView=null;listen.disabled=true;
+      text("sourceInfo",duration+" · 选择原始 WAV 后可在本机试听");
+    });
+  }
   $("pin").disabled=!end;
   $("pin").onclick=()=>{
     pause();
@@ -379,15 +475,17 @@ function start(data){
     index=i;
     const f=frames[i];
     text("file",f.file);text("size",f.width+" × "+f.height);
-    text("frame","采样 "+f.time_ms+" ms · 第 "+(i+1)+" / "+frames.length+" 帧");
+    text("frame",audio ? seconds(f.first*1000/f.rate)+" – "+seconds(f.end*1000/f.rate)+" · "+f.channels+" 声道" :
+      "采样 "+f.time_ms+" ms · 第 "+(i+1)+" / "+frames.length+" 帧");
     text("time",seconds(timeAt(i)));
     scrub.value=timeAt(i);
     scrub.setAttribute("aria-valuetext",$("frame").textContent+"，"+seconds(f.time_ms));
     $("fill").style.width=(span ? timeAt(i)/span*100 : 0)+"%";
     $("prev").disabled=$("first").disabled=i===0;
     $("next").disabled=$("last").disabled=i===end;
-    text("color","#"+f.color);$("swatch").style.backgroundColor="#"+f.color;
-    text("pixels",number.format(f.pixels));text("triangles",number.format(f.triangles));
+    if(!audio){text("color","#"+f.color);$("swatch").style.backgroundColor="#"+f.color;}
+    text("pixels",number.format(audio ? f.end-f.first : f.pixels));
+    text("triangles",number.format(audio ? f.rate : f.triangles));
     text("hash",f.hash);text("command",f.command);
     for(const update of charts) update(i);
 
@@ -424,6 +522,7 @@ function start(data){
     return lo;
   }
   function pause(){
+    stopSound();
     running=false;cancelAnimationFrame(request);
     $("play").setAttribute("aria-label","播放");
     $("playShape").setAttribute("d","M7 4v16l13-8Z");
@@ -445,6 +544,7 @@ function start(data){
     if(running)request=requestAnimationFrame(tick);
   }
   function toggle(){
+    stopSound();
     if(!end)return;
     if(running){pause();return;}
     if(index===end){elapsed=0;present(0);}
@@ -473,6 +573,7 @@ function start(data){
   document.addEventListener("visibilitychange",()=>{if(document.hidden)pause();});
   document.addEventListener("keydown",event=>{
     if(event.altKey||event.ctrlKey||event.metaKey||$("manual").open)return;
+    if(event.key===" " && event.target.tagName==="BUTTON")return;
     if(event.target.tagName==="SELECT" || event.target===$("opacity"))return;
     switch(event.key){
       case " ": if(!event.repeat)toggle();break;

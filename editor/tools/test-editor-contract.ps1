@@ -96,9 +96,9 @@ function Test-NestedHits([Collections.Generic.List[string]]$Hits) {
     }
 }
 function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$clientH=1080){
-    $expected='themed','split','removed','stats','layout','default','overview','nested','debug'
+    $expected='themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality'
     $snapshot=$null
-    if($Sprites){$expected='atlas','night'}
+    if($Sprites){$expected='atlas','night','builtin'}
     $frame=0;$events=0;$passed=$false;$phase='idle'
     $draw=[Collections.Generic.List[string]]::new()
     $hits=[Collections.Generic.List[string]]::new()
@@ -111,7 +111,7 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
                 $state=ConvertFrom-Json -InputObject $snapshot
                 $template=if($Sprites){'demo2d'}else{'demo3d'}
                 if($state.schema -cne 'blackengine.debug/1' -or $state.template -cne $template -or
-                    $state.sceneDirty -or $state.gameDirty -or $state.playing -or $state.width -ne $clientW -or $state.height -ne $clientH -or
+                    !$state.panelsValid -or $state.panelCount -ne 2 -or $state.sceneDirty -or $state.gameDirty -or $state.playing -or $state.width -ne $clientW -or $state.height -ne $clientH -or
                     $state.sceneRevision.Length -ne 64 -or $state.gameRevision.Length -ne 64 -or
                     (!$Sprites -and (!$state.custom -or $state.pane -cne 'Console' -or $state.panels.Scene.x -ge $state.panels.Game.x))){
                     throw "Unexpected debug snapshot: $snapshot"
@@ -131,7 +131,16 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
                     if(!($draw -cmatch "\t$(0xe4f2ff)\t$(0x1e3558)\t${tab}$")){throw "Missing themed tab $tab"}
                 }
             }
-            if($Sprites){
+            if($name -ceq 'extensions'){
+                $bg=if($clientW -ge 2500){0x223c39}else{0x263544}
+                if(!($draw -cmatch "\t$(0xe4f2ff)\t$bg\tdemo3d$")){throw 'Responsive metric style or template missing'}
+            }
+            if($name -ceq 'rejected' -and (($hits -cmatch '^ext:\d+:') -or !($draw -cmatch '\tInvalid panel file$'))){
+                throw 'Invalid revision must disable project actions and show a warning'
+            }
+            if($name -ceq 'quality' -and !($hits -cmatch '^ext:\d+:open_log\t')){throw 'Missing Console action'}
+            if($name -ceq 'builtin' -and !($draw -cmatch '\tdemo2d$')){throw 'Built-in workspace template missing'}
+            if($Sprites -and $name -ne 'builtin'){
                 $id=if($name -eq 'atlas'){2}else{3}
                 if(!($draw -match "^sprite\t.*\t$id$") -or !($draw -match '^sprite\t.*\t4$')){
                     throw "Missing atlas or game preview in $name"
@@ -220,6 +229,7 @@ entry = "src/gui.wang"
     $project="$base/fixture"
     foreach($folder in 'fixture/src','fixture/assets','profile'){[void][IO.Directory]::CreateDirectory("$base/$folder")}
     'temporary EditorReplay fixture' | Set-Content -LiteralPath "$project/replay-only.txt"
+    Copy-Item -LiteralPath "$editor/examples/Panels/Editor" -Destination "$project/Editor" -Recurse
     foreach($case in 'good','bad','large','bytes','empty'){
         [void][IO.Directory]::CreateDirectory("$project/theme-$case/Editor")
     }
@@ -228,6 +238,7 @@ entry = "src/gui.wang"
 :root { --round:12px; --panel:#1e3558; }
 #Scene.tab, #Game.tab { color:var(--scene-ink, #e4f2ff); }
 '@ | Set-Content -LiteralPath "$project/theme-good/Editor/theme.css"
+    "BEPANEL1`npanel`tunsafe`tTitle`tTitle`nbutton`trun`tRun`tRun`tRun" | Set-Content -LiteralPath "$project/theme-bad/Editor/panels.beui"
     ':root { --panel:#000; } .tab { bogus:0; }' | Set-Content -LiteralPath "$project/theme-bad/Editor/theme.css"
     [IO.File]::WriteAllText("$project/theme-large/Editor/theme.css",('.tab { color:#000; }' + (' ' * 49152)))
     [IO.File]::WriteAllBytes("$project/theme-bytes/Editor/theme.css",[byte[]](0xff,0xfe,0x80))

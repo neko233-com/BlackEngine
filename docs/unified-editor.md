@@ -55,6 +55,16 @@ pwsh -NoProfile -File ./tools/be.ps1 editor $project
 
 在项目设置（Ctrl+,）中选择 **Project Overview**，可以查看使用后台管理预设的[工程概览](../editor/src/dashboard.wang)。四张卡片显示当前工程的窗口、构建平台、应用标识和编辑器偏好。点击卡片或用方向键选择后按 Enter 进入相应页面。进入构建设置不会自动发起构建。Esc 返回工作区。
 
+## 项目面板
+
+按 **F9** 打开扩展面板。默认的“工作区”和“诊断工具”随编辑器提供。可以在 Window 菜单搜索项目面板，拖动 Panels 页签重新停靠整个标签组。方向键 ← / → 切换面板，Tab 或 ↑ / ↓ 选择按钮，Enter 或空格执行，滚轮、Home、End 和翻页键滚动。需要先退出文本编辑或模态对话框。
+
+将[双语示例](../editor/examples/Panels/Editor)的 `panels.beui` 放入工程的 `Editor` 目录即可替换默认面板。主题是独立文件，已有主题请手动合并规则。场景检查面板会随容器宽度重排指标卡，客户区达到 2500 像素时切换配色。解析失败保留最后可读的面板并禁用动作，修复后自动恢复。删除清单会还原默认面板。
+
+- [清单语法和动作范围](../editor/docs/panel-manifest.md)涵盖标题、分组、指标、提示、分隔线和受限命令。清单无法执行工程脚本。
+- [网格](../editor/docs/grid.md)支持固定像素、百分比和剩余空间分配。[响应式主题](../editor/docs/responsive-theme.md)说明宽度查询、变量和按钮状态选择器。
+- F8 的 JSON 包含面板总数、加载状态和当前面板标识，便于自动化回放比对。
+
 ## 复验
 
 ```powershell

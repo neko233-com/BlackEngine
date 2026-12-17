@@ -9,19 +9,32 @@ pub class Style {
 class Token {
     name:string; prefix:string; suffix:string; word:string;
 }
+class Scope {
+    low:int64; high:int64; active:bool;
+}
+class Override {
+    scope:Scope; value:int64;
+}
 class Variable {
     name:string; color:bool; value:int64; block:int32;
+    choices:List<Override>; coverage:List<Scope>;
+}
+class Binding {
+    variable:Variable; fallback:int64; key:string; target:Style; block:int32;
 }
 class Block {
     head:string; declarations:string; index:int32;
+    scope:Scope;
 }
 class Rule {
     id:string; classes:List<Token>; weight:int64;
-    hover:bool; active:bool; focus:bool; disabled:bool;
-    values:Style;
+    hover:int32; active:int32; focus:int32; disabled:int32;
+    values:Style; scope:Scope;
 }
 pub class Sheet {
     ok:bool; error:string; rules:List<Rule>; variables:List<Variable>;
+    scopes:List<Scope>; bindings:List<Binding>;
+    width:int64; low:int64; high:int64;
 }
 
 fn partial()->Style{
@@ -47,8 +60,9 @@ fn overlay(out:Style,s:Style){
     if(s.gap>=0){out.gap=s.gap;}
 }
 fn matches(r:Rule,id:string,classes:string,hover:bool,active:bool,focus:bool,disabled:bool)->bool{
-    if((r.id!="" && r.id!=id) || (r.hover && !hover) || (r.active && !active) ||
-        (r.focus && !focus) || (r.disabled && !disabled)){return false;}
+    if(!r.scope.active || (r.id!="" && r.id!=id) ||
+        (r.hover!=0 && (r.hover>0)!=hover) || (r.active!=0 && (r.active>0)!=active) ||
+        (r.focus!=0 && (r.focus>0)!=focus) || (r.disabled!=0 && (r.disabled>0)!=disabled)){return false;}
     var i:int32=0;
     while(i<r.classes.Len()){
         let t=r.classes.Get(i);
@@ -85,13 +99,22 @@ fn selector(r:Rule,s:string)->bool{
     if(s=="*"){return true;}
     if(s.Len()==0 || s.Len()>256){return false;}
     var i:int32=0;
+    if(s.StartsWith("*")){i=1;}
     while(i<s.Len()){
         let kind=s.Substr(i,1);
         i+=1;
+        var state:int32=1;
+        if(kind==":" && i+5<=s.Len() && s.Substr(i,5)=="not(:"){
+            state=-1;i+=5;
+        }
         let start=i;
-        while(i<s.Len() && !"#.:".Contains(s.Substr(i,1))){i+=1;}
+        while(i<s.Len() && !"#.:)".Contains(s.Substr(i,1))){i+=1;}
         let name=s.Substr(start,i-start);
         if(!identifier(name)){return false;}
+        if(state<0){
+            if(i>=s.Len() || s.Substr(i,1)!=")"){return false;}
+            i+=1;
+        }
         if(kind=="#"){
             if(r.id!=""){return false;}
             r.id=name;
@@ -107,10 +130,10 @@ fn selector(r:Rule,s:string)->bool{
             r.classes.Push(new Token{name:name,prefix:name+" ",suffix:" "+name,word:" "+name+" "});
             r.weight+=1;
         }else if(kind==":"){
-            if(name=="hover" && !r.hover){r.hover=true;}
-            else if(name=="active" && !r.active){r.active=true;}
-            else if(name=="focus" && !r.focus){r.focus=true;}
-            else if(name=="disabled" && !r.disabled){r.disabled=true;}
+            if(name=="hover" && r.hover==0){r.hover=state;}
+            else if(name=="active" && r.active==0){r.active=state;}
+            else if(name=="focus" && r.focus==0){r.focus=state;}
+            else if(name=="disabled" && r.disabled==0){r.disabled=state;}
             else{return false;}
             r.weight+=1;
         }else{return false;}
@@ -159,48 +182,8 @@ fn literal(s:string,color:bool)->int64{
     if(color){return rgb(s);}
     return pixels(s);
 }
-fn value_of(sheet:Sheet,s:string,color:bool)->int64{
-    if(s.StartsWith("var(") && s.EndsWith(")")){
-        let args=s.Substr(4,s.Len()-5);
-        let comma=args.IndexOf(",");
-        var name=args.Trim();
-        var fallback:int64=-1;
-        if(comma>=0){
-            name=args.Substr(0,comma).Trim();
-            // Unused fallbacks must still be well-typed literals.
-            fallback=literal(args.Substr(comma+1,args.Len()-comma-1).Trim(),color);
-            if(fallback<0){return -1;}
-        }
-        if(!token_name(name)){return -1;}
-        let index=variable(sheet,name);
-        if(index<0){return fallback;}
-        let v=sheet.variables.Get(index);
-        if(v.color!=color){return -1;}
-        return v.value;
-    }
-    return literal(s,color);
-}
-fn declaration(sheet:Sheet,out:Style,key:string,s:string,rootBlock:int32)->bool{
-    if(rootBlock>=0){
-        if(!token_name(key)){return false;}
-        let color=s.StartsWith("#");
-        let value=literal(s,color);
-        if(value<0){return false;}
-        let index=variable(sheet,key);
-        if(index>=0){
-            let v=sheet.variables.Get(index);
-            if(v.block==rootBlock || v.color!=color){return false;}
-            v.block=rootBlock;v.value=value;
-            return true;
-        }
-        if(sheet.variables.Len()>=64){return false;}
-        sheet.variables.Push(new Variable{name:key,color:color,value:value,block:rootBlock});
-        return true;
-    }
-    let color=key=="background" || key=="background-color" || key=="color" || key=="border-color";
-    let value=value_of(sheet,s,color);
-    if(value<0){return false;}
-    if(key=="background" || key=="background-color"){out.bg=value;}
+fn assign(out:Style,key:string,value:int64)->bool{
+    if(key=="background"){out.bg=value;}
     else if(key=="color"){out.fg=value;}
     else if(key=="border-color"){out.border=value;}
     else if(key=="border-width"){out.borderWidth=value;}
@@ -211,7 +194,85 @@ fn declaration(sheet:Sheet,out:Style,key:string,s:string,rootBlock:int32)->bool{
     else{return false;}
     return true;
 }
-fn body(sheet:Sheet,out:Style,s:string,rootBlock:int32)->bool{
+// Merge adjacent declaration ranges for type checking. A token without
+// a fallback must be defined across the entire range where it is used.
+fn define(v:Variable,scope:Scope,value:int64){
+    v.choices.Push(new Override{scope:scope,value:value});
+    var low=scope.low;var high=scope.high;
+    var i:int32=0;
+    while(i<v.coverage.Len()){
+        let c=v.coverage.Get(i);
+        if(c.low<=low && high<=c.high){return;}
+        if(c.low<=high+1 && low<=c.high+1){
+            if(c.low<low){low=c.low;}
+            if(c.high>high){high=c.high;}
+            v.coverage.Remove(i);
+        }else{i+=1;}
+    }
+    v.coverage.Push(new Scope{low:low,high:high,active:false});
+}
+fn covered(v:Variable,scope:Scope)->bool{
+    var i:int32=0;
+    while(i<v.coverage.Len()){
+        let c=v.coverage.Get(i);
+        if(c.low<=scope.low && c.high>=scope.high){return true;}
+        i+=1;
+    }
+    return false;
+}
+fn declaration(sheet:Sheet,out:Style,property:string,s:string,block:Block)->bool{
+    var key=property;
+    if(block.head==":root"){
+        if(!token_name(key)){return false;}
+        let color=s.StartsWith("#");
+        let value=literal(s,color);
+        if(value<0){return false;}
+        let index=variable(sheet,key);
+        if(index>=0){
+            let v=sheet.variables.Get(index);
+            if(v.block==block.index || v.color!=color){return false;}
+            v.block=block.index;define(v,block.scope,value);
+            return true;
+        }
+        if(sheet.variables.Len()>=64){return false;}
+        let item=new Variable{name:key,color:color,value:-1,block:block.index,choices:List.New(),coverage:List.New()};
+        define(item,block.scope,value);sheet.variables.Push(item);
+        return true;
+    }
+    if(key=="background-color"){key="background";}
+    let color=key=="background" || key=="color" || key=="border-color";
+    // Discard an earlier variable binding when a later declaration in this
+    // same block replaces the property, including background-color aliases.
+    var j=sheet.bindings.Len()-1;
+    while(j>=0){
+        let prev=sheet.bindings.Get(j);
+        if(prev.block!=block.index){break;}
+        if(prev.key==key){sheet.bindings.Remove(j);break;}
+        j-=1;
+    }
+    if(s.StartsWith("var(") && s.EndsWith(")")){
+        let args=s.Substr(4,s.Len()-5);
+        let comma=args.IndexOf(",");
+        var name=args.Trim();
+        var fallback:int64=-1;
+        if(comma>=0){
+            name=args.Substr(0,comma).Trim();
+            fallback=literal(args.Substr(comma+1,args.Len()-comma-1).Trim(),color);
+            if(fallback<0){return false;}
+        }
+        if(!token_name(name) || !assign(out,key,fallback)){return false;}
+        let index=variable(sheet,name);
+        if(index<0){return fallback>=0;}
+        let token=sheet.variables.Get(index);
+        if(token.color!=color || (fallback<0 && !covered(token,block.scope))){return false;}
+        sheet.bindings.Push(new Binding{variable:token,fallback:fallback,key:key,target:out,block:block.index});
+        return true;
+    }
+    let value=literal(s,color);
+    return value>=0 && assign(out,key,value);
+}
+fn body(sheet:Sheet,out:Style,block:Block)->bool{
+    let s=block.declarations;
     if(s==""){return false;}
     let parts=s.Split(";");
     var i:int32=0;
@@ -219,13 +280,57 @@ fn body(sheet:Sheet,out:Style,s:string,rootBlock:int32)->bool{
         let line=parts.Get(i).Trim();
         if(line==""){return i>0 && i==parts.Len()-1 && !s.EndsWith(";;");}
         let pair=line.Split(":");
-        if(pair.Len()!=2 || !declaration(sheet,out,pair.Get(0).Trim(),pair.Get(1).Trim(),rootBlock)){return false;}
+        if(pair.Len()!=2 || !declaration(sheet,out,pair.Get(0).Trim(),pair.Get(1).Trim(),block)){return false;}
         i+=1;
     }
     return true;
 }
+// Width updates and widget resolution reuse all parsed objects. Cache the
+// largest interval around the current width with unchanged media matches.
+pub fn viewport(sheet:Sheet,width:int64){
+    var w=width;
+    if(w<0){w=0;}
+    if(w>2147483647){w=2147483647;}
+    sheet.width=w;
+    if(!sheet.ok || (w>=sheet.low && w<=sheet.high)){return;}
+    sheet.low=0;sheet.high=2147483647;
+    var i:int32=0;
+    while(i<sheet.scopes.Len()){
+        let scope=sheet.scopes.Get(i);
+        scope.active=w>=scope.low && w<=scope.high;
+        if(w<scope.low){
+            if(scope.low-1<sheet.high){sheet.high=scope.low-1;}
+        }else if(w>scope.high){
+            if(scope.high+1>sheet.low){sheet.low=scope.high+1;}
+        }else{
+            if(scope.low>sheet.low){sheet.low=scope.low;}
+            if(scope.high<sheet.high){sheet.high=scope.high;}
+        }
+        i+=1;
+    }
+    i=0;
+    while(i<sheet.variables.Len()){
+        let v=sheet.variables.Get(i);
+        v.value=-1;
+        var j=v.choices.Len()-1;
+        while(j>=0){
+            let choice=v.choices.Get(j);
+            if(choice.scope.active){v.value=choice.value;break;}
+            j-=1;
+        }
+        i+=1;
+    }
+    i=0;
+    while(i<sheet.bindings.Len()){
+        let bind=sheet.bindings.Get(i);
+        var value=bind.variable.value;
+        if(value<0){value=bind.fallback;}
+        assign(bind.target,bind.key,value);
+        i+=1;
+    }
+}
 fn reject(sheet:Sheet,reason:string,index:int32)->Sheet{
-    sheet.rules.Clear();sheet.variables.Clear();
+    sheet.rules.Clear();sheet.variables.Clear();sheet.bindings.Clear();sheet.scopes.Clear();
     sheet.error=reason+" (block "+ToString(index+1)+")";
     return sheet;
 }
@@ -261,34 +366,88 @@ fn insert_rule(sheet:Sheet,rule:Rule){
     }
     sheet.rules.Set(at,rule);
 }
-// Resolve every widget against the final typed :root values, including
-// preset rules that appeared before a project override or a new token.
+fn threshold(text:string)->int64{
+    if(text=="0"){return 0;}
+    if(!text.EndsWith("px") || text.Len()<3 || text.Len()>8){return -1;}
+    var n:int64=0;
+    var i:int32=0;
+    while(i<text.Len()-2){
+        let digit="0123456789".IndexOf(text.Substr(i,1));
+        if(digit<0){return -1;}
+        n=n*10+digit;i+=1;
+    }
+    return n;
+}
+fn media(scope:Scope,head:string)->bool{
+    let text=head.ToLower();
+    if(!text.StartsWith("@media")){return false;}
+    var tail=text.Substr(6,text.Len()-6).Trim();
+    var minimum=false;var maximum=false;
+    while(tail.StartsWith("(")){
+        let end=tail.IndexOf(")");
+        if(end<=1){return false;}
+        let pair=tail.Substr(1,end-1).Split(":");
+        if(pair.Len()!=2){return false;}
+        let key=pair.Get(0).Trim();
+        let n=threshold(pair.Get(1).Trim());
+        if(n<0){return false;}
+        if(key=="min-width" && !minimum){minimum=true;scope.low=n;}
+        else if(key=="max-width" && !maximum){maximum=true;scope.high=n;}
+        else{return false;}
+        tail=tail.Substr(end+1,tail.Len()-end-1).Trim();
+        if(tail==""){return scope.low<=scope.high;}
+        if(!tail.StartsWith("and")){return false;}
+        tail=tail.Substr(3,tail.Len()-3).Trim();
+    }
+    return false;
+}
+// Read all token definitions before compiling declarations. Delimiters are
+// split only after stripping comments. A standalone closing brace terminates
+// exactly one @media block, and cannot close an ordinary rule twice.
 pub fn parse(text:string)->Sheet{
-    let sheet=new Sheet{ok:false,error:"",rules:List.New(),variables:List.New()};
+    let sheet=new Sheet{ok:false,error:"",rules:List.New(),variables:List.New(),
+        scopes:List.New(),bindings:List.New(),width:0,low:0,high:-1};
     if(text.Len()>65535){return reject(sheet,"Sheet too large",0);}
     let sourceText=uncomment(text).Trim();
     if(sourceText==""){return reject(sheet,"Empty sheet or invalid comments",0);}
     if(!sourceText.EndsWith("\}")){return reject(sheet,"Missing closing brace",0);}
-    let blocks=sourceText.Split("\}");
+    let terminated=sourceText+"~";
+    let blocks=terminated.Split("\}");
     let pending:List<Block> = List.New();
     let scratch=partial();
+    let base=new Scope{low:0,high:2147483647,active:true};
+    var scope=base;
+    var inside=false;
+    var roots:int32=0;
     var i:int32=0;
-    while(i<blocks.Len()){
+    while(i<blocks.Len()-1){
         let part=blocks.Get(i).Trim();
-        if(part=="" && i==blocks.Len()-1){break;}
-        let pair=part.Split("\{");
-        if(pair.Len()!=2){return reject(sheet,"Invalid rule",i);}
-        let head=pair.Get(0).Trim();
-        let declarations=pair.Get(1).Trim();
-        if(head==":root"){
-            if(i-pending.Len()>=256){return reject(sheet,"Root block limit exceeded",i);}
-            if(!body(sheet,scratch,declarations,i)){return reject(sheet,"Invalid variable declaration",i);}
+        if(part==""){
+            if(!inside){return reject(sheet,"Unexpected closing brace",i);}
+            inside=false;scope=base;i+=1;
         }else{
-            if(pending.Len()>=256){return reject(sheet,"Rule limit exceeded",i);}
-            pending.Push(new Block{head:head,declarations:declarations,index:i});
+            let pair=part.Split("\{");
+            var offset:int32=0;
+            if(pair.Len()==3){
+                if(inside || sheet.scopes.Len()>=128){return reject(sheet,"Nested media or media limit exceeded",i);}
+                scope=new Scope{low:0,high:2147483647,active:false};
+                if(!media(scope,pair.Get(0).Trim())){return reject(sheet,"Invalid media query",i);}
+                sheet.scopes.Push(scope);
+                inside=true;offset=1;
+            }else if(pair.Len()!=2){return reject(sheet,"Invalid rule",i);}
+            let block=new Block{head:pair.Get(offset).Trim(),declarations:pair.Get(offset+1).Trim(),index:i,scope:scope};
+            if(block.head==":root"){
+                if(roots>=256){return reject(sheet,"Root block limit exceeded",i);}
+                if(!body(sheet,scratch,block)){return reject(sheet,"Invalid variable declaration",i);}
+                roots+=1;
+            }else{
+                if(pending.Len()>=256){return reject(sheet,"Rule limit exceeded",i);}
+                pending.Push(block);
+            }
+            i+=1;
         }
-        i+=1;
     }
+    if(inside){return reject(sheet,"Missing media closing brace",i);}
     if(pending.Len()==0){return reject(sheet,"No widget rules",0);}
     i=0;
     while(i<pending.Len()){
@@ -297,17 +456,17 @@ pub fn parse(text:string)->Sheet{
         if(block.head=="" || block.head.EndsWith(",") || group.Len()==0){return reject(sheet,"Invalid selector",block.index);}
         if(group.Len()>256-sheet.rules.Len()){return reject(sheet,"Rule limit exceeded",block.index);}
         let values=partial();
-        if(!body(sheet,values,block.declarations,-1)){return reject(sheet,"Invalid declaration",block.index);}
+        if(!body(sheet,values,block)){return reject(sheet,"Invalid declaration",block.index);}
         var j:int32=0;
         while(j<group.Len()){
-            let rule=new Rule{id:"",classes:List.New(),weight:0,hover:false,active:false,focus:false,disabled:false,values:values};
+            let rule=new Rule{id:"",classes:List.New(),weight:0,hover:0,active:0,focus:0,disabled:0,values:values,scope:block.scope};
             if(!selector(rule,group.Get(j).Trim())){return reject(sheet,"Invalid selector",block.index);}
             insert_rule(sheet,rule);
             j+=1;
         }
         i+=1;
     }
-    sheet.ok=true;
+    sheet.ok=true;viewport(sheet,0);
     return sheet;
 }
 
@@ -322,6 +481,10 @@ pub fn source(name:string)->string{
     }else{return "";}
     return tokens+
         "* \{ background:var(--app); color:var(--ink); gap:var(--space); \}"+
+        ".metric \{ background:var(--button); color:var(--ink); border-color:var(--edge); border-width:1px; border-radius:var(--round); padding:var(--space); \}"+
+        ".section \{ color:var(--focus); \}"+
+        ".panel \{ background:var(--panel); color:var(--ink); \}"+
+        ".label \{ color:var(--ink); \}"+
         ".tab \{ border-radius:var(--round); padding:var(--space); border-color:var(--app); \}"+
         ".tab:hover \{ background:var(--hover); \}"+
         ".tab:active \{ background:var(--panel); border-color:var(--edge); border-width:1px; \}"+

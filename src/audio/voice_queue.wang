@@ -1,0 +1,279 @@
+// One bounded playout window per remote voice. The caller supplies decoded
+// mono PCM16 at 48 kHz and advances time by pumping before duplex.mix().
+// No clock, transport, decoder, background thread or per-packet allocation.
+import "duplex.wang" as duplex;
+@version("1")
+
+class Packet {seq:int64;pcm:List<int64>;}
+pub class Stats {
+    handle:int64; buffered:int32;
+    accepted:int64; reordered:int64; duplicate:int64; late:int64; ahead:int64;
+    invalid:int64; discarded:int64; played:int64; lost:int64; concealed:int64;
+    silence:int64; resyncs:int64; blocked:int64;
+}
+class Peer {
+    stats:Stats; slots:List<Packet>; muted:bool; owned:bool;
+    // floor is the first number that has not passed a playout deadline.
+    floor:int64; next:int64; highest:int64; tail:int64;
+    waits:int32; misses:int32; running:bool; starved:bool;
+}
+pub class Queue {
+    host:duplex.Duplex; peers:List<Peer>; frames:int32; window:int32; prefill:int32;
+    scratch:List<int64>; absent:Stats;
+    active:int32; rejected:int64; closed:bool; muted:bool;
+}
+fn counters()->Stats{
+    return new Stats{handle:0,buffered:0,accepted:0,reordered:0,duplicate:0,late:0,ahead:0,
+        invalid:0,discarded:0,played:0,lost:0,concealed:0,silence:0,resyncs:0,blocked:0};
+}
+fn reset_stats(s:Stats){
+    s.handle=0;s.buffered=0;s.accepted=0;s.reordered=0;s.duplicate=0;s.late=0;s.ahead=0;
+    s.invalid=0;s.discarded=0;s.played=0;s.lost=0;s.concealed=0;s.silence=0;
+    s.resyncs=0;s.blocked=0;
+}
+fn zeros(frames:int32)->List<int64>{
+    let pcm:List<int64> = List.New();
+    while(pcm.Len()<frames){pcm.Push(0);}
+    return pcm;
+}
+fn erase(pcm:List<int64>){
+    var i:int32=0;
+    while(i<pcm.Len()){pcm.Set(i,0);i+=1;}
+}
+pub fn create(host:duplex.Duplex,peers:int32,frames:int32,window:int32,prefill:int32)->Queue{
+    let q=new Queue{host:host,peers:List.New(),frames:frames,window:window,prefill:prefill,
+        scratch:List.New(),absent:counters(),active:0,rejected:0,closed:true,muted:false};
+    if(host.closed || peers<1 || peers>32 || frames<1 || frames>4096 || frames>host.capacity ||
+        window<2 || window>64 || prefill<1 || prefill>window || peers*window*frames>1048576){
+        q.rejected=1;return q;
+    }
+    q.scratch=zeros(frames);
+    while(q.peers.Len()<peers){
+        let p=new Peer{stats:counters(),slots:List.New(),muted:false,owned:false,floor:0,next:-1,highest:-1,
+            tail:0,waits:0,misses:0,running:false,starved:false};
+        while(p.slots.Len()<window){p.slots.Push(new Packet{seq:-1,pcm:zeros(frames)});}
+        q.peers.Push(p);
+    }
+    q.closed=false;
+    return q;
+}
+fn find(q:Queue,h:int64)->int32{
+    if(q.closed || h<=0){return -1;}
+    var i:int32=0;
+    while(i<q.peers.Len()){
+        if(q.peers.Get(i).stats.handle==h){return i;}
+        i+=1;
+    }
+    return -1;
+}
+pub fn stats(q:Queue,h:int64)->Stats{
+    let i=find(q,h);
+    if(i<0){return q.absent;}
+    return q.peers.Get(i).stats;
+}
+fn free_slot(q:Queue)->int32{
+    var i:int32=0;
+    while(i<q.peers.Len()){
+        if(q.peers.Get(i).stats.handle==0){return i;}
+        i+=1;
+    }
+    return -1;
+}
+pub fn open(q:Queue,source:int64)->int64{
+    if(q.closed || q.host.closed || source<=0){q.rejected+=1;return 0;}
+    let i=free_slot(q);
+    if(i<0){q.rejected+=1;return 0;}
+    let h=duplex.open(q.host,source,"voice",false);
+    if(h==0){q.rejected+=1;return 0;}
+    let p=q.peers.Get(i);
+    p.stats.handle=h;p.owned=true;q.active+=1;
+    return h;
+}
+pub fn attach(q:Queue,h:int64)->bool{
+    if(q.closed || !duplex.remote_voice(q.host,h) || find(q,h)>=0){q.rejected+=1;return false;}
+    let i=free_slot(q);
+    if(i<0){q.rejected+=1;return false;}
+    let p=q.peers.Get(i);
+    p.stats.handle=h;p.owned=false;q.active+=1;
+    return true;
+}
+fn idle(p:Peer){
+    p.next=-1;p.highest=-1;p.tail=0;p.waits=0;p.misses=0;p.running=false;
+}
+fn clear_window(p:Peer){
+    // Muting also invalidates every sequence number currently buffered.
+    if(p.highest>=p.floor){p.floor=p.highest+1;}
+    p.stats.discarded+=p.stats.buffered;
+    p.stats.buffered=0;
+    var i:int32=0;
+    while(i<p.slots.Len()){
+        let slot=p.slots.Get(i);
+        if(slot.seq>=0){erase(slot.pcm);slot.seq=-1;}
+        i+=1;
+    }
+    idle(p);p.starved=false;
+}
+pub fn flush(q:Queue,h:int64)->bool{
+    let i=find(q,h);
+    if(i<0){return false;}
+    clear_window(q.peers.Get(i));
+    return true;
+}
+fn release(q:Queue,p:Peer){
+    clear_window(p);p.muted=false;p.owned=false;p.floor=0;reset_stats(p.stats);q.active-=1;
+}
+// Detach always leaves the host handle open, transferring ownership back
+// to the caller if the handle was originally allocated through open().
+pub fn detach(q:Queue,h:int64)->bool{
+    let i=find(q,h);
+    if(i<0){return false;}
+    release(q,q.peers.Get(i));
+    return true;
+}
+pub fn close(q:Queue,h:int64)->bool{
+    let i=find(q,h);
+    if(i<0){return false;}
+    if(q.peers.Get(i).owned){duplex.close(q.host,h);}
+    release(q,q.peers.Get(i));
+    return true;
+}
+pub fn dispose(q:Queue){
+    if(q.closed){return;}
+    var i:int32=0;
+    while(i<q.peers.Len()){
+        let h=q.peers.Get(i).stats.handle;
+        if(h>0){close(q,h);}
+        i+=1;
+    }
+    q.peers.Clear();q.scratch.Clear();q.closed=true;
+}
+pub fn set_input(q:Queue,h:int64,gain:int64,threshold:int64,muted:bool)->bool{
+    let i=find(q,h);
+    if(i<0 || !duplex.set_input(q.host,h,gain,threshold,muted)){return false;}
+    let p=q.peers.Get(i);
+    if(muted && !p.muted){clear_window(p);}
+    p.muted=muted;
+    return true;
+}
+pub fn set_track(q:Queue,gain:int64,muted:bool)->bool{
+    if(q.closed || !duplex.set_track(q.host,"voice",gain,muted)){return false;}
+    if(muted && !q.muted){
+        var i:int32=0;
+        while(i<q.peers.Len()){clear_window(q.peers.Get(i));i+=1;}
+    }
+    q.muted=muted;
+    return true;
+}
+fn packet(q:Queue,p:Peer,seq:int64)->Packet{
+    let slot=seq%q.window;
+    return p.slots.Get(slot as int32);
+}
+fn reject(q:Queue)->bool{q.rejected+=1;return false;}
+// Sequence numbers are extended by the transport. Reserve INT64_MAX for
+// an exhausted playout cursor, so every accepted packet can advance once.
+pub fn submit(q:Queue,h:int64,seq:int64,pcm:List<int64>)->bool{
+    let i=find(q,h);
+    if(i<0){return reject(q);}
+    let p=q.peers.Get(i);
+    let s=p.stats;
+    if(!duplex.remote_voice(q.host,h)){release(q,p);return reject(q);}
+    if(seq<0 || seq==9223372036854775807 || pcm.Len()!=q.frames){
+        s.invalid+=1;return reject(q);
+    }
+    if(seq<p.floor || (p.next>=0 && seq<p.next && p.highest-seq>=q.window)){
+        s.late+=1;return reject(q);
+    }
+    let slot=packet(q,p,seq);
+    if(slot.seq==seq){s.duplicate+=1;return reject(q);}
+    let jump=p.next>=0 && seq-p.next>=q.window;
+    // A far-future packet must not evict still-playable queued speech.
+    if(jump && s.buffered>0){s.ahead+=1;return reject(q);}
+    var j:int32=0;
+    while(j<q.frames){
+        let sample=pcm.Get(j);
+        if(sample< -32768 || sample>32767){s.invalid+=1;return reject(q);}
+        j+=1;
+    }
+    if(q.muted || p.muted){
+        if(seq>=p.floor){p.floor=seq+1;}
+        s.discarded+=1;return reject(q);
+    }
+    if(jump){idle(p);p.starved=true;}
+    if(p.next<0){
+        if(p.starved){s.resyncs+=1;p.starved=false;}
+        p.next=seq;
+    }
+    if(seq<p.highest){s.reordered+=1;}
+    if(seq<p.next){p.next=seq;}
+    if(seq>p.highest){p.highest=seq;}
+    slot.seq=seq;
+    j=0;
+    while(j<q.frames){slot.pcm.Set(j,pcm.Get(j));j+=1;}
+    s.accepted+=1;s.buffered+=1;
+    return true;
+}
+// Refuse to run ahead of the host clock. A partial mix must drain the rest of
+// the current packet before another one can advance this peer's deadlines.
+fn deliver(q:Queue,p:Peer)->int32{
+    let s=p.stats;
+    let h=s.handle;
+    if(!duplex.remote_voice(q.host,h)){release(q,p);q.rejected+=1;return -1;}
+    if(q.muted || p.muted){return 0;}
+    if(duplex.available(q.host,h)>0){s.blocked+=1;return 0;}
+    if(!p.running && p.next>=0 && (s.buffered>=q.prefill || p.waits>=q.prefill-1)){
+        p.running=true;
+    }
+    if(p.running){
+        let slot=packet(q,p,p.next);
+        if(slot.seq==p.next){
+            let written=duplex.write(q.host,h,slot.pcm);
+            if(written<0){release(q,p);q.rejected+=1;return -1;}
+            if(written==0){clear_window(p);return 0;}
+            p.tail=slot.pcm.Get(q.frames-1);
+            erase(slot.pcm);slot.seq=-1;
+            s.buffered-=1;s.played+=1;p.misses=0;
+            p.next+=1;p.floor=p.next;
+            if(p.next==9223372036854775807){idle(p);}
+            return written;
+        }
+    }
+    // Conceal only the first hole, fading the last sample to zero. Further
+    // gaps remain silent instead of replaying words or stale packet data.
+    let fade=p.running && p.misses==0 && p.tail!=0 && q.frames>1;
+    if(fade){
+        var j:int32=0;
+        while(j<q.frames){
+            q.scratch.Set(j,p.tail*(q.frames-1-j)/q.frames);j+=1;
+        }
+    }
+    let written=duplex.write(q.host,h,q.scratch);
+    if(fade){erase(q.scratch);}
+    if(written<0){release(q,p);q.rejected+=1;return -1;}
+    if(written==0){clear_window(p);return 0;}
+    if(fade){s.concealed+=1;}else{s.silence+=1;}
+    if(!p.running){
+        if(p.next>=0){p.waits+=1;}
+        return written;
+    }
+    s.lost+=1;p.tail=0;p.misses+=1;p.next+=1;p.floor=p.next;
+    if(p.misses>=q.window || p.next==9223372036854775807){
+        idle(p);p.starved=true;
+    }
+    return written;
+}
+pub fn pump(q:Queue,h:int64)->int32{
+    let i=find(q,h);
+    if(i<0){q.rejected+=1;return -1;}
+    return deliver(q,q.peers.Get(i));
+}
+// Returns the number of input streams supplied, including silence.
+pub fn pump_all(q:Queue)->int32{
+    var count:int32=0;
+    var i:int32=0;
+    while(i<q.peers.Len()){
+        let p=q.peers.Get(i);
+        if(p.stats.handle>0 && deliver(q,p)>0){count+=1;}
+        i+=1;
+    }
+    return count;
+}

@@ -1251,3 +1251,15 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 ### 4.84 目标查询
 
 `be goals [open|all|json]` 从引擎和编辑器的 openspec/changes 读取未归档清单。默认展示有待办或缺少清单的专项。JSON 协议为 `blackengine.goals/1`，每项使用 area 与 name 共同标识，提供 state、checked、pending、next 和相对路径 path。该命令不写入清单，checked 不代表已通过实机验收。
+
+### 4.85 编辑器项目面板
+
+- [panel_manifest](../editor/src/panel_manifest.wang) 的 `parse(text)` 返回 Book，`index(book,id)` 未命中返回 -1。版本 BEPANEL1，限制和白名单见[清单格式](../editor/docs/panel-manifest.md)。
+- [extension_panel](../editor/src/extension_panel.wang) 提供 `view()`、`active(view)`、`choose(view,id)`、`refresh(view,root)`、`draw`、`handles` 和 `event`。宿主持有每个工作区独立的 View 和 Info，激活前核对修订。事件返回命令名或空串。workspace.refresh_panels(state) 在修订变化时返回 true。F9 打开面板。blackengine.debug/1 增加 panelCount、panelsValid，面板打开时增加 activePanel。
+- `stylesheet.viewport(sheet,width)` 设置当前客户区宽度。[grid_layout](../editor/src/grid_layout.wang) 的 cards、auto_fit、card 提供自适应等宽布局，box、padding、column、row、px、fr、minmax、percent、item、place、add、clear、layout 提供[二维布局](../editor/docs/grid.md)。几何计算失败保留上次有效结果。
+
+### 4.86 多人语音和波形
+
+- [voice_session](../src/audio/voice_session.wang) 的 create(duplex,peers,frames,window,prefill) 预分配每名远端参与者的窗口。join(session,owner,local) 返回独立句柄。receive(session,handle,grant,seq,pcm) 只接收当前授权的远端单声道 PCM16。mix(session,system) 每次按 frames 推进。leave 和 dispose 只关闭该会话的成员。Duplex.remote_voice(d,h) 检查句柄代次及远端语音标志。
+- [voice_controls](voice-controls.md) 管理授权、焦点、讲话键、静音、增益和单次取流。[voice_queue](voice-queue.md) 负责解码后乱序包和丢包处理。一个远端输入只能有一个投递者。会话集成时使用 session.room 管理策略，远端通过 session.receive 投递。宿主负责核验身份、编解码及外部队列失效。
+- [waveform](audio-waveform.md) 的 create、begin、push、push_bytes、finish、cancel 支持增量构建。build、build_bytes、clip、mix 从内存构建。low、high、frame_at、column_at、select_range、draw 提供查询和绘制。新增 `be preview audio FILE.wav` 和 `be cui audio FILE.wav`，共享 seek、span 和 capture。blackengine.preview/1 的 audio 帧携带 rate、channels、frames、pcmOffset、first、end、time_ms、span_ms、peakLeft，以及双声道专用 peakRight。

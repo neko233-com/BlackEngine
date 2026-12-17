@@ -1,0 +1,168 @@
+import "../src/audio/voice_controls.wang" as voice;
+import "../src/audio/duplex.wang" as duplex;
+import "../src/audio/audio_system.wang" as audio;
+@version("1")
+
+fn pair(a:int64,b:int64)->List<int64>{
+    let pcm:List<int64> = List.New();
+    pcm.Push(a);pcm.Push(b);return pcm;
+}
+fn signed(bytes:List<int64>,i:int32)->int64{
+    let n=bytes.Get(i)+bytes.Get(i+1)*256;
+    if n>=32768 {return n-65536;}
+    return n;
+}
+fn stereo(data:List<int64>,a:int64,b:int64){
+    AssertEq(data.Len(),8);
+    AssertEq(signed(data,0),a);AssertEq(signed(data,2),a);
+    AssertEq(signed(data,4),b);AssertEq(signed(data,6),b);
+}
+
+@test
+fn fresh_press_and_explicit_permission_send_only_this_microphone_once(){
+    let d=duplex.create(3,4,2);let r=voice.room(d);let s=audio.AudioNew(1,2);
+    let mic=voice.join(r,15,true);
+    let peer=voice.join(r,16,false);
+    let music=duplex.open(d,17,"bgm",false);
+    Assert(mic>0 && peer>0 && music>0);
+    AssertEq(voice.remote(r,15),0);AssertEq(voice.remote(r,16),peer);
+    AssertEq(voice.epoch(r,mic),0);AssertEq(voice.epoch(r,peer),0);
+    Assert(!voice.key(r,mic,true));Assert(voice.focus(r,true));
+    Assert(voice.allow(r,mic,true));Assert(!voice.key(r,mic,true));
+    Assert(voice.key(r,mic,false));Assert(voice.key(r,mic,true));
+    Assert(voice.volume(r,mic,16384));Assert(voice.allow(r,peer,true));
+    let local=voice.epoch(r,mic);let remote=voice.epoch(r,peer);
+    Assert(local>0 && remote>0);Assert(!voice.valid(r,mic,local));
+    Assert(voice.key(r,mic,true));AssertEq(voice.epoch(r,mic),local);
+    AssertEq(voice.write(r,mic,local,1,pair(600,-800)),2);
+    AssertEq(voice.write(r,peer,remote,1,pair(50,60)),2);
+    duplex.write(d,music,pair(100,100));
+    stereo(voice.mix(r,s,2),100,110);
+    Assert(voice.speaking(r,mic));Assert(voice.speaking(r,peer));
+    let out=pair(1,1);
+    Assert(!voice.take(r,peer,remote,r.block,out));AssertEq(out.Len(),0);
+    Assert(voice.take(r,mic,local,r.block,out));
+    AssertEq(out.Get(0),300);AssertEq(out.Get(1),-400);
+    Assert(!voice.take(r,mic,local,r.block,out));AssertEq(out.Len(),0);
+}
+
+@test
+fn focus_loss_wipes_all_local_audio_without_muting_remote_players(){
+    let d=duplex.create(3,4,2);let r=voice.room(d);let s=audio.AudioNew(1,2);
+    let a=voice.join(r,1,true);let b=voice.join(r,2,true);let c=voice.join(r,3,false);
+    voice.focus(r,true);voice.allow(r,a,true);voice.allow(r,b,true);voice.allow(r,c,true);
+    voice.key(r,a,true);voice.key(r,b,true);
+    let old=voice.epoch(r,a);let other=voice.epoch(r,b);let remote=voice.epoch(r,c);
+    voice.write(r,a,old,1,pair(11,12));voice.write(r,b,other,1,pair(21,22));
+    voice.mix(r,s,2);
+    voice.write(r,a,old,2,pair(13,14));voice.write(r,b,other,2,pair(23,24));
+    voice.write(r,c,remote,1,pair(31,32));
+    Assert(voice.focus(r,false));
+    AssertEq(duplex.available(d,a),0);AssertEq(duplex.available(d,b),0);
+    AssertEq(duplex.network_sample(d,a,0),0);AssertEq(duplex.sample(d,b,1),0);
+    AssertEq(voice.epoch(r,a),0);AssertEq(voice.epoch(r,b),0);Assert(voice.valid(r,c,remote));
+    let out=pair(8,8);
+    Assert(!voice.take(r,a,old,r.block,out));AssertEq(out.Len(),0);
+    stereo(voice.mix(r,s,2),31,32);
+    Assert(voice.focus(r,true));Assert(!voice.key(r,a,true));
+    Assert(voice.key(r,a,false));Assert(voice.key(r,a,true));
+    let fresh=voice.epoch(r,a);Assert(fresh>old);
+    AssertEq(voice.write(r,a,old,3,pair(87,88)),-1);
+    AssertEq(voice.write(r,a,fresh,1,pair(41,42)),2);
+    voice.mix(r,s,2);Assert(voice.take(r,a,fresh,r.block,out));
+    AssertEq(out.Get(0),41);AssertEq(out.Get(1),42);
+    AssertEq(voice.epoch(r,b),0);
+}
+
+@test
+fn remote_permissions_and_gain_are_independent_and_preflight_does_not_consume(){
+    let d=duplex.create(2,4,2);let r=voice.room(d);let s=audio.AudioNew(1,2);
+    let a=voice.join(r,9,false);let b=voice.join(r,10,false);
+    Assert(!voice.key(r,a,true));Assert(!voice.valid(r,a,0));
+    Assert(voice.volume(r,a,16384));Assert(!voice.volume(r,a,32769));
+    Assert(voice.allow(r,a,true));Assert(voice.allow(r,b,true));
+    let first=voice.epoch(r,a);let second=voice.epoch(r,b);
+    Assert(voice.valid(r,a,first));Assert(voice.valid(r,a,first));
+    Assert(!voice.valid(r,a,second));Assert(!voice.valid(r,b,first));
+    AssertEq(voice.write(r,a,first,3,pair(300,400)),2);
+    AssertEq(voice.write(r,a,first,3,pair(1,2)),-1);
+    AssertEq(voice.write(r,a,first,2,pair(3,4)),-1);
+    AssertEq(voice.write(r,b,second,1,pair(-7,8)),2);
+    stereo(voice.mix(r,s,2),143,208);
+    voice.write(r,a,first,4,pair(90,92));voice.write(r,b,second,2,pair(5,6));
+    Assert(voice.mute(r,a,true));Assert(!voice.valid(r,a,first));
+    AssertEq(duplex.available(d,a),0);Assert(voice.mute(r,a,false));
+    let current=voice.epoch(r,a);Assert(current>first);
+    AssertEq(voice.write(r,a,first,5,pair(31,32)),-1);
+    stereo(voice.mix(r,s,2),5,6);
+    AssertEq(voice.write(r,a,current,1,pair(20,22)),2);
+    Assert(voice.allow(r,a,false));Assert(!voice.valid(r,a,current));
+    stereo(voice.mix(r,s,2),0,0);
+    AssertEq(r.rejected,3);
+}
+
+@test
+fn release_mute_zero_gain_and_revocation_each_require_another_press(){
+    let d=duplex.create(1,4,2);let r=voice.room(d);
+    let h=voice.join(r,8,true);voice.focus(r,true);voice.allow(r,h,true);
+    var i:int32=0;
+    while i<4 {
+        Assert(voice.key(r,h,true));
+        let old=voice.epoch(r,h);Assert(old>0);
+        AssertEq(voice.write(r,h,old,1,pair(80,-90)),2);
+        if i==0 {voice.key(r,h,false);}
+        if i==1 {voice.mute(r,h,true);voice.mute(r,h,false);}
+        if i==2 {voice.volume(r,h,0);voice.volume(r,h,32768);}
+        if i==3 {voice.allow(r,h,false);voice.allow(r,h,true);}
+        AssertEq(voice.epoch(r,h),0);AssertEq(duplex.available(d,h),0);
+        if i>0 {Assert(!voice.key(r,h,true));}
+        AssertEq(voice.write(r,h,old,2,pair(1,2)),-1);
+        Assert(voice.key(r,h,false));i+=1;
+    }
+}
+
+@test
+fn failed_mix_and_delayed_read_cannot_reuse_the_last_block(){
+    let d=duplex.create(1,4,2);let r=voice.room(d);let s=audio.AudioNew(1,2);
+    let h=voice.join(r,2,true);voice.focus(r,true);voice.allow(r,h,true);voice.key(r,h,true);
+    let g=voice.epoch(r,h);let out=pair(0,0);
+    AssertEq(voice.write(r,h,g,0,pair(1,2)),-1);
+    AssertEq(voice.write(r,h,g,1,pair(8,9)),2);voice.mix(r,s,2);
+    let previous=r.block;
+    AssertEq(voice.mix(r,s,3).Len(),0);
+    Assert(!voice.take(r,h,g,previous,out));AssertEq(out.Len(),0);
+    AssertEq(voice.write(r,h,g,2,pair(10,11)),2);voice.mix(r,s,2);
+    Assert(!voice.take(r,h,g,previous,out));Assert(voice.take(r,h,g,r.block,out));
+    AssertEq(out.Get(0),10);AssertEq(out.Get(1),11);
+    voice.mix(r,s,2);Assert(!voice.take(r,h,g,r.block,out));AssertEq(out.Len(),0);
+}
+
+@test
+fn reconnect_reuses_only_the_slot_and_dispose_preserves_non_voice_sources(){
+    let d=duplex.create(2,4,2);let r=voice.room(d);let s=audio.AudioNew(1,2);
+    let sfx=duplex.open(d,1,"sfx",false);
+    let old=voice.join(r,2,false);AssertEq(voice.join(r,2,false),0);
+    voice.allow(r,old,true);let g=voice.epoch(r,old);
+    voice.write(r,old,g,1,pair(500,600));
+    Assert(voice.leave(r,old));Assert(!voice.leave(r,old));
+    AssertEq(voice.remote(r,2),0);
+    let next=voice.join(r,2,false);Assert(next>0 && next!=old);
+    AssertEq(voice.remote(r,2),next);AssertEq(voice.epoch(r,next),0);
+    Assert(!voice.allow(r,old,true));Assert(!voice.valid(r,old,g));
+    Assert(voice.allow(r,next,true));Assert(!voice.valid(r,next,g));
+    AssertEq(voice.write(r,old,g,2,pair(8,9)),-1);
+    AssertEq(voice.write(r,next,g,2,pair(8,9)),-1);
+    stereo(voice.mix(r,s,2),0,0);
+    let grant=voice.epoch(r,next);Assert(grant>0);
+    Assert(duplex.close(d,next));
+    let replacement=duplex.open(d,3,"voice",false);
+    Assert(replacement>0 && replacement!=next);
+    Assert(!voice.valid(r,next,grant));AssertEq(voice.remote(r,2),0);
+    AssertEq(voice.epoch(r,next),0);
+    voice.dispose(r);voice.dispose(r);
+    Assert(duplex.close(d,replacement));
+    AssertEq(d.active,1);AssertEq(voice.join(r,3,true),0);
+    AssertEq(duplex.write(d,sfx,pair(7,8)),2);
+    stereo(duplex.mix(d,s,2),7,8);
+    duplex.dispose(d);Assert(voice.room(d).closed);
+}

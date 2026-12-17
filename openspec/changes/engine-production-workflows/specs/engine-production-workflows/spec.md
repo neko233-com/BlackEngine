@@ -40,6 +40,36 @@ Each input SHALL have independent lifetime, monitoring and transmission controls
 - **WHEN** a capture request is denied, cancelled or disconnected
 - **THEN** the affected input releases its resources and other inputs and output keep working
 
+#### Scenario: Focus loss during push to talk
+- **WHEN** an active local speaker loses focus or permission
+- **THEN** sending stops immediately and a fresh authorized key press is required
+
+#### Scenario: Stale audio across a mute
+- **WHEN** a participant is muted and granted access again with decoded packets still waiting
+- **THEN** previous packets and concealment samples are discarded before playback while other streams continue
+
+### Requirement: Project-defined editor panels
+The editor SHALL render bounded project panels without evaluating scripts supplied by a manifest.
+
+#### Scenario: Invalid live edit
+- **WHEN** a project changes the current manifest to contain an invalid action
+- **THEN** the last valid view remains visible with a warning, actions are disabled and stale hits cannot run
+
+#### Scenario: Data-driven layout
+- **WHEN** a panel is docked at a new width
+- **THEN** the panel reflows its cards and the host uses the new rectangles for focus and pointer input
+
+### Requirement: Offline audio inspection
+The preview command and automation pipeline SHALL inspect the same PCM16 frame range without requesting microphone access.
+
+#### Scenario: Source mismatch
+- **WHEN** the user selects a different WAV with the same byte length
+- **THEN** local audition stays disabled and the original waveform remains visible
+
+#### Scenario: Sampling a subrange
+- **WHEN** a 48 kHz stereo WAV is sampled from 250 ms for 100 ms
+- **THEN** the report describes frames 12000 through 16799 and the audition buffer contains exactly those 4800 frames on both channels
+
 ### Requirement: Performance and production evidence
 The engine SHALL distinguish synthetic mechanism tests from end-to-end hardware validation.
 
