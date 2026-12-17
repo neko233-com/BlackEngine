@@ -1,0 +1,174 @@
+// Inspector timeline in source sample frames. All intervals are half-open.
+// A single reusable object owns the drag transaction and keyboard anchor.
+@version("1")
+
+pub class View {
+    ok:bool; frames:int64; rate:int64; first:int64; last:int64;
+    start:int64; end:int64; head:int64; loop:bool; dragging:bool;
+    anchor:int64; edge:int64; oldAnchor:int64; oldEdge:int64; oldLoop:bool;
+}
+pub fn reset(v:View,frames:int64,rate:int64)->bool {
+    v.ok=frames>=1 && frames<=16777216 && rate>=8000 && rate<=384000;
+    v.frames=0;v.rate=0;v.first=0;v.last=0;
+    v.start=0;v.end=0;v.head=0;v.loop=false;v.dragging=false;
+    v.anchor=0;v.edge=0;v.oldAnchor=0;v.oldEdge=0;v.oldLoop=false;
+    if !v.ok {return false;}
+    v.frames=frames;v.rate=rate;v.last=frames;
+    return true;
+}
+pub fn view(frames:int64,rate:int64)->View {
+    let v=new View{ok:false,frames:0,rate:0,first:0,last:0,start:0,end:0,head:0,
+        loop:false,dragging:false,anchor:0,edge:0,oldAnchor:0,oldEdge:0,oldLoop:false};
+    reset(v,frames,rate);
+    return v;
+}
+pub fn selected(v:View)->bool {return v.ok && v.start<v.end;}
+pub fn looping(v:View)->bool {return v.loop && selected(v);}
+pub fn toggle_loop(v:View)->bool {
+    if v.dragging || !selected(v) {return false;}
+    v.loop=!v.loop;return true;
+}
+pub fn play_from(v:View)->int64 {
+    if selected(v) {return v.start;}
+    return v.head;
+}
+pub fn play_until(v:View)->int64 {
+    if selected(v) {return v.end;}
+    return v.frames;
+}
+pub fn playhead(v:View,elapsedFrames:int64)->int64 {
+    if !v.ok || elapsedFrames<0 {return -1;}
+    let start=play_from(v);
+    let length=play_until(v)-start;
+    if length<=0 {return -1;}
+    if looping(v) {return start+elapsedFrames%length;}
+    if elapsedFrames>=length {return -1;}
+    return start+elapsedFrames;
+}
+pub fn millis(v:View,frames:int64)->int64 {
+    if !v.ok || frames<0 || frames>v.frames {return -1;}
+    return frames*1000/v.rate;
+}
+
+fn geometry(v:View,left:int64,width:int64)->bool {
+    return v.ok && width>0 && width<=2147483647 && left>= -2147483647 && left<=2147483647;
+}
+// Keep bin boundaries consistent with waveform.frame_at and column_at.
+// The rightmost boundary (outside the last painted column) maps to last.
+fn offset(span:int64,x:int64,left:int64,width:int64)->int64 {
+    if x<=left {return 0;}
+    if x>=left+width {return span;}
+    let n=(x-left)*span;
+    if width>span {return n/width;}
+    return (n+width-1)/width;
+}
+pub fn at(v:View,x:int64,left:int64,width:int64)->int64 {
+    if !geometry(v,left,width) {return -1;}
+    return v.first+offset(v.last-v.first,x,left,width);
+}
+pub fn pixel(v:View,frame:int64,left:int64,width:int64)->int64 {
+    if !geometry(v,left,width) {return -1;}
+    if frame<=v.first {return left;}
+    if frame>=v.last {return left+width;}
+    let span=v.last-v.first;
+    let n=(frame-v.first)*width;
+    if width>span {return left+(n+span-1)/span;}
+    return left+n/span;
+}
+pub fn selection_left(v:View,left:int64,width:int64)->int64 {
+    return pixel(v,v.start,left,width);
+}
+pub fn selection_right(v:View,left:int64,width:int64)->int64 {
+    if !geometry(v,left,width) {return -1;}
+    if !selected(v) || v.end<=v.first || v.end>=v.last || width>v.last-v.first {
+        return pixel(v,v.end,left,width);
+    }
+    return pixel(v,v.end-1,left,width)+1;
+}
+fn range(v:View,anchor:int64,edge:int64,repeat:bool){
+    v.anchor=anchor;v.edge=edge;
+    v.start=Math.Imin(anchor,edge);v.end=Math.Imax(anchor,edge);
+    v.head=v.start;v.loop=repeat && anchor!=edge;
+}
+pub fn select(v:View,start:int64,end:int64)->bool {
+    if !v.ok || v.dragging || start<0 || start>=v.frames || end<start || end>v.frames {return false;}
+    range(v,start,end,v.loop);return true;
+}
+pub fn clear(v:View)->bool {
+    if v.dragging || !selected(v) {return false;}
+    range(v,v.head,v.head,false);return true;
+}
+pub fn begin(v:View,x:int64,left:int64,width:int64)->bool {
+    if v.dragging || !geometry(v,left,width) || x<left || x>=left+width {return false;}
+    v.oldAnchor=v.anchor;v.oldEdge=v.edge;v.oldLoop=v.loop;
+    v.dragging=true;
+    let p=at(v,x,left,width);
+    range(v,p,p,false);return true;
+}
+pub fn drag(v:View,x:int64,left:int64,width:int64)->bool {
+    if !v.dragging || !geometry(v,left,width) {return false;}
+    range(v,v.anchor,at(v,x,left,width),v.oldLoop);
+    return true;
+}
+pub fn cancel(v:View)->bool {
+    if !v.dragging {return false;}
+    range(v,v.oldAnchor,v.oldEdge,v.oldLoop);
+    v.dragging=false;return true;
+}
+pub fn release(v:View,x:int64,left:int64,width:int64)->bool {
+    if !drag(v,x,left,width) {cancel(v);return false;}
+    v.dragging=false;return true;
+}
+
+fn window(v:View,first:int64,length:int64)->bool {
+    let start=Math.Imax(0,Math.Imin(first,v.frames-length));
+    if v.first==start && v.last==start+length {return false;}
+    v.first=start;v.last=start+length;return true;
+}
+pub fn fit(v:View)->bool {
+    if !v.ok || v.dragging {return false;}
+    return window(v,0,v.frames);
+}
+pub fn zoom_selection(v:View)->bool {
+    if v.dragging || !selected(v) {return false;}
+    return window(v,v.start,v.end-v.start);
+}
+pub fn zoom(v:View,x:int64,left:int64,width:int64,inward:bool)->bool {
+    if v.dragging || !geometry(v,left,width) {return false;}
+    let span=v.last-v.first;
+    var length=Math.Imin(v.frames,span*2);
+    if inward {length=(span+1)/2;}
+    if span==length {return false;}
+    let anchor=at(v,x,left,width);
+    return window(v,anchor-offset(length,x,left,width),length);
+}
+// Compare the requested delta to the remaining distance before addition,
+// including when a host uses an extreme delta for Home or End.
+fn shifted(pos:int64,delta:int64,limit:int64)->int64 {
+    if delta<= -pos {return 0;}
+    if delta>=limit-pos {return limit;}
+    return pos+delta;
+}
+pub fn pan(v:View,deltaFrames:int64)->bool {
+    if !v.ok || v.dragging {return false;}
+    let span=v.last-v.first;
+    return window(v,shifted(v.first,deltaFrames,v.frames-span),span);
+}
+fn reveal(v:View,pos:int64){
+    if pos<v.first {window(v,pos,v.last-v.first);}
+    else if pos>=v.last {window(v,pos+1-(v.last-v.first),v.last-v.first);}
+}
+pub fn nudge(v:View,deltaFrames:int64,extend:bool)->bool {
+    if !v.ok || v.dragging || deltaFrames==0 {return false;}
+    if extend {
+        let edge=shifted(v.edge,deltaFrames,v.frames);
+        if edge==v.edge {return false;}
+        range(v,v.anchor,edge,v.loop);
+        if edge>v.anchor {reveal(v,edge-1);}else{reveal(v,edge);}
+    }else{
+        let next=shifted(v.head,deltaFrames,v.frames-1);
+        if next==v.head && !selected(v) {return false;}
+        range(v,next,next,false);reveal(v,next);
+    }
+    return true;
+}

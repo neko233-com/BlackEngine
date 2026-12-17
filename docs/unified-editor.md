@@ -55,6 +55,10 @@ pwsh -NoProfile -File ./tools/be.ps1 editor $project
 
 在项目设置（Ctrl+,）中选择 **Project Overview**，可以查看使用后台管理预设的[工程概览](../editor/src/dashboard.wang)。四张卡片显示当前工程的窗口、构建平台、应用标识和编辑器偏好。点击卡片或用方向键选择后按 Enter 进入相应页面。进入构建设置不会自动发起构建。Esc 返回工作区。
 
+## 音频检查器
+
+在 Project 输入 `t:wav` 并选择素材。Inspector 会显示单声道或立体声波形，支持双向拖选、滚轮缩放、逐帧调整和选段循环。选择素材时保持静音。详见[音频检查器](../editor/docs/audio-inspector.md)。F8 诊断提供选段、可见范围、索引进度和设备错误。
+
 ## 项目面板
 
 按 **F9** 打开扩展面板。默认的“工作区”和“诊断工具”随编辑器提供。可以在 Window 菜单搜索项目面板，拖动 Panels 页签重新停靠整个标签组。方向键 ← / → 切换面板，Tab 或 ↑ / ↓ 选择按钮，Enter 或空格执行，滚轮、Home、End 和翻页键滚动。需要先退出文本编辑或模态对话框。

@@ -16,20 +16,30 @@ Copy-Item -LiteralPath $src.FullName -Destination "$out/sample.png"
 $null=New-Item -ItemType HardLink -Path "$proj/assets/hardlink.png" -Target "$out/sample.png"
 $null=New-Item -ItemType HardLink -Path "$proj/assets/Partial/hardlink.png" -Target "$out/sample.png"
 $null=New-Item -ItemType Junction -Path "$proj/assets/linked-folder" -Target "$proj/private"
+$sparse=@{'large.bin'=3GB; 'limit.WAV'=32MB; 'oversize.wav'=(32MB+1)}
 try {
     [IO.File]::WriteAllText("$proj/assets/Data/inner/note.txt",('x'*1536))
     [IO.File]::WriteAllText("$proj/assets/Partial/note.txt",'skipped')
-    $huge="$proj/assets/large.bin"
-    [IO.File]::Create($huge).Dispose()
-    & fsutil sparse setflag $huge
-    if ($LASTEXITCODE) { throw 'Expected NTFS sparse support' }
-    $large=[IO.File]::OpenWrite($huge)
-    try { $large.SetLength(3GB) } finally { $large.Dispose() }
+    foreach ($name in $sparse.Keys) {
+        $huge="$proj/assets/$name"
+        [IO.File]::Create($huge).Dispose()
+        & fsutil sparse setflag $huge
+        if ($LASTEXITCODE) { throw 'Expected NTFS sparse support' }
+        $large=[IO.File]::OpenWrite($huge)
+        try { $large.SetLength($sparse[$name]) } finally { $large.Dispose() }
+    }
     [IO.File]::WriteAllText("$proj/private.json",'ignored')
     [IO.File]::WriteAllText("$proj/assets/fake.png",'not an image')
-    foreach ($name in '01-Level.scene','02-Hero.prefab','03-Config.json','04-Ship.fbx','05-Metal.mat','06-Intro.wav','07-Idle.anim','08-Glow.shader') {
+    foreach ($name in '01-Level.scene','02-Hero.prefab','03-Config.json','04-Ship.fbx','05-Metal.mat','07-Idle.anim','08-Glow.shader') {
         [IO.File]::WriteAllText("$proj/assets/Art-$name",'fixture')
     }
+    # One silent PCM16 sample at 48 kHz.
+    $wave=[Convert]::FromHexString('524946462600000057415645666D7420100000000100010080BB0000007701000200100064617461020000000000')
+    [IO.File]::WriteAllBytes("$proj/assets/Art-06-Intro.wav",$wave)
+    [IO.File]::WriteAllBytes("$proj/assets/声音.WaV",$wave)
+    [IO.File]::WriteAllBytes("$proj/private/outside.wav",$wave)
+    [IO.File]::WriteAllBytes("$proj/private/locked.wav",$wave)
+    $null=New-Item -ItemType HardLink -Path "$proj/assets/blocked.wav" -Target "$proj/private/locked.wav"
     [IO.File]::WriteAllText("$proj/game.settings.json",'{"title":"Test"}')
     [IO.File]::WriteAllText("$proj/gamepad.settings.json",'{"format":"be.gamepad/1","east":64}')
     [IO.File]::WriteAllText("$proj/gamepad.settings.json.bak",'not a project manifest')
@@ -47,8 +57,7 @@ try {
     try {
         Invoke-BeProcess $Wang @('build-bin','tests/browser.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     } finally { Pop-Location }
-    & "$out/bin/BlackEngine-Editor.exe" $proj $out | Tee-Object "$out/session.log"
-    if ($LASTEXITCODE) { throw "Browser probe failed $LASTEXITCODE in $out" }
+    Invoke-BeProcess "$out/bin/BlackEngine-Editor.exe" @($proj,$out) 120 | Tee-Object "$out/session.log"
     Add-Type -AssemblyName System.Drawing
     foreach ($image in 'assets','selection','breadcrumbs','png-selected','png','code-selected','selection-dismissed','code','list-images','grid-images','large-images','grid-files','types-list','types-grid','compact-files','compact-tree') {
         $bmp=[Drawing.Bitmap]::new("$out/$image.bmp")
@@ -80,20 +89,24 @@ try {
     try {
         $shapes=[Collections.Generic.HashSet[string]]::new()
         $x0=[Math]::Min(221,[Math]::Floor(($types.Width-4)/5))+12
-        for ($row=0;$row -lt 4;$row++) {
+        $wavePixels=0
+        foreach ($row in 0,1,2,3,5) {
             $y0=34+24*$row
             $bg=$types.GetPixel($x0,$y0).ToArgb()
             $mask=[Text.StringBuilder]::new()
             for ($y=$y0;$y -lt $y0+20;$y++) {
                 for ($x=$x0;$x -lt $x0+20;$x++) {
-                    [void]$mask.Append([int]($types.GetPixel($x,$y).ToArgb() -ne $bg))
+                    $pixel=$types.GetPixel($x,$y).ToArgb()
+                    [void]$mask.Append([int]($pixel -ne $bg))
+                    if ($row -eq 5 -and ($pixel -band 0xffffff) -eq 0xb3f1ce) { $wavePixels++ }
                 }
             }
             if (!$mask.ToString().Contains('1') -or !$shapes.Add($mask.ToString())) {
-                throw "Missing or duplicate icon at row $row (scene, prefab, JSON, FBX)"
+                throw "Missing or duplicate icon at row $row (scene, prefab, JSON, FBX, WAV)"
             }
         }
-        'PASS distinct scene, prefab, JSON and FBX silhouettes'
+        if ($wavePixels -lt 8) { throw "Missing WAV waveform in Project list: $wavePixels pixels" }
+        'PASS distinct scene, prefab, JSON, FBX and WAV silhouettes'
     } finally { $types.Dispose() }
     # Compare the same row with and without selection. No desktop capture.
     $a=[Drawing.Bitmap]::new("$out/assets.png")
@@ -114,5 +127,5 @@ try {
     "Evidence $out"
 } finally {
     Remove-Item -LiteralPath "$proj/assets/linked-folder"
-    if ([IO.File]::Exists("$proj/assets/large.bin")) { [IO.File]::Delete("$proj/assets/large.bin") }
+    foreach ($name in $sparse.Keys) { [IO.File]::Delete("$proj/assets/$name") }
 }

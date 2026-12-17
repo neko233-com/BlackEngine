@@ -1,6 +1,6 @@
 #requires -Version 7.7
 # This is a source compatibility check. Never launch editor/src/main.wang here.
-param([string]$Wang=$env:WANG_EXE,[switch]$Replay,[string]$TraceDir,[switch]$Units,[switch]$Matrix,[switch]$Storage)
+param([string]$Wang=$env:WANG_EXE,[switch]$Replay,[string]$TraceDir,[switch]$Units,[switch]$Matrix,[switch]$Storage,[switch]$WaveBudget)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/resolve-compiler.ps1"
@@ -96,9 +96,9 @@ function Test-NestedHits([Collections.Generic.List[string]]$Hits) {
     }
 }
 function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$clientH=1080){
-    $expected='themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality'
+    $expected='themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality','waveform','invalidwav','mono'
     $snapshot=$null
-    if($Sprites){$expected='atlas','night','builtin'}
+    if($Sprites){$expected='atlas','night','builtin','sound'}
     $frame=0;$events=0;$passed=$false;$phase='idle'
     $draw=[Collections.Generic.List[string]]::new()
     $hits=[Collections.Generic.List[string]]::new()
@@ -140,7 +140,18 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
             }
             if($name -ceq 'quality' -and !($hits -cmatch '^ext:\d+:open_log\t')){throw 'Missing Console action'}
             if($name -ceq 'builtin' -and !($draw -cmatch '\tdemo2d$')){throw 'Built-in workspace template missing'}
-            if($Sprites -and $name -ne 'builtin'){
+            if($name -in 'waveform','mono','sound'){
+                if(!($hits -cmatch '^wav:wave\t') -or !($hits -cmatch '^wav:play\t') -or $hits -cmatch '^wav:stop\t'){
+                    throw "Missing waveform or unexpected playback in $name"
+                }
+                $isStereo=$name -ne 'mono'
+                if(!($draw -cmatch "\t$(0x7bc3ff)$") -or $isStereo -ne [bool]($draw -cmatch "\t$(0x69d6bb)$") -or
+                    $isStereo -ne [bool]($hits -cmatch '^wav:loop\t')){throw "Invalid audio channels or loop in $name"}
+            }
+            if($name -eq 'invalidwav' -and (($hits -cmatch '^wav:(wave|play)\t') -or !($hits -cmatch '^wav:reload\t'))){
+                throw 'Invalid audio still exposes a playback target'
+            }
+            if($Sprites -and $name -in 'atlas','night'){
                 $id=if($name -eq 'atlas'){2}else{3}
                 if(!($draw -match "^sprite\t.*\t$id$") -or !($draw -match '^sprite\t.*\t4$')){
                     throw "Missing atlas or game preview in $name"
@@ -217,6 +228,12 @@ entry = "src/gui.wang"
             Invoke-BeProcess $Wang @('build-bin','tests/layout_storage.wang','--backend','native','--no-plugins','-o',"$base/bin") 300
             Invoke-BeProcess "$PSHOME/pwsh.exe" @('-NoProfile','-NonInteractive','-File',"$base/layout_storage.ps1",'-RunCases') 180
         }
+        if($WaveBudget){
+            [void][IO.Directory]::CreateDirectory("$app/tests/headless")
+            Copy-Item -LiteralPath "$fixture/wave_budget.wang" -Destination "$app/tests/headless"
+            Invoke-BeProcess $Wang @('build-bin','tests/headless/wave_budget.wang','--backend','native','--no-plugins','-o',"$base/budget") 180
+            Invoke-BeProcess "$base/budget/BlackEngine-Editor.exe" @() 45
+        }
         if(!$Replay){return}
         $manifest=Get-Content -Raw -LiteralPath "$app/wang.toml"
         $manifest.Replace('"BlackEngine-Editor"','"EditorReplay"') | Set-Content -LiteralPath "$app/wang.toml"
@@ -259,6 +276,12 @@ entry = "src/gui.wang"
             throw "Unexpected fixture asset $leaf"
         }
     }
+    . "$editor/../scripts/wave-fixture.ps1"
+    Write-WaveFixture "$project/assets/Signal.WAV" 2
+    Write-WaveFixture "$project/assets/Mono.wav" 1
+    Copy-Item -LiteralPath "$project/assets/Signal.WAV" -Destination "$sprites/assets/Signal.WAV"
+    [IO.File]::WriteAllText("$project/assets/Broken.wav",('not PCM ' * 8))
+    $wavHash=(Get-FileHash -LiteralPath "$project/assets/Signal.WAV").Hash
     $screens=@('1920x1080')
     if($Matrix){$screens+='2560x1440','3840x2088'}
     foreach($screen in $screens){
@@ -278,9 +301,13 @@ entry = "src/gui.wang"
                 Invoke-BeProcess "$base/bin/EditorReplay.exe" @($path,$clientW,$clientH,$mode) 120 |
                     Set-Content -LiteralPath $log -Encoding utf8
                 if((Get-FileHash -LiteralPath "$path/assets/main.scene").Hash -ne $expectedHash){throw "Scene modified in $screen $mode"}
+                if((Get-FileHash -LiteralPath "$path/assets/Signal.WAV").Hash -ne $wavHash){throw 'Inspector changed the WAV source'}
                 Test-ReplayLog $log -Sprites:($mode -eq 'sprites') -clientW $clientW -clientH $clientH
             } catch {
-                if(Test-Path -LiteralPath $log){Get-Content -LiteralPath $log -Tail 12}
+                if(Test-Path -LiteralPath $log){
+                    Get-Content -LiteralPath $log -Tail 12
+                    Select-String -LiteralPath $log -Pattern '^(wang:|panic|error:|assertion failed|runtime error)' | Select-Object -Last 4 -ExpandProperty Line
+                }
                 throw
             } finally {
                 foreach($name in $saved.Keys){[Environment]::SetEnvironmentVariable($name,$saved[$name])}

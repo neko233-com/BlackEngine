@@ -1,0 +1,218 @@
+// Windows x64. The UI thread owns one copied selection and one WAVEHDR.
+// No callback, recording, worker thread or wait loop. No device access on init.
+@version("1")
+
+pub class Player {
+    active:bool;paused:bool;looping:bool;pending:bool;
+    position:int64;first:int64;endFrame:int64;channels:int64;rate:int64;
+    error:string;release_error:string;
+    handle:ptr;memory:ptr;prepared:bool;queued:bool;cycles:int64;
+    deadline:int64;pausedAt:int64;retryAt:int64;attempts:int64;
+    clock:ptr;writeFn:ptr;resetFn:ptr;unprepareFn:ptr;closeFn:ptr;
+    pauseFn:ptr;resumeFn:ptr;breakFn:ptr;positionFn:ptr;
+}
+pub fn player()->Player{
+    let nil=Ptr.Null();
+    return new Player{active:false,paused:false,looping:false,pending:false,position:0,
+        first:0,endFrame:0,channels:0,rate:0,error:"",release_error:"",
+        handle:nil,memory:nil,prepared:false,queued:false,cycles:0,
+        deadline:0,pausedAt:0,retryAt:0,attempts:0,clock:nil,writeFn:nil,resetFn:nil,
+        unprepareFn:nil,closeFn:nil,pauseFn:nil,resumeFn:nil,breakFn:nil,positionFn:nil};
+}
+pub fn validate(channels:int64,rate:int64,total:int64,first:int64,endFrame:int64,consent:bool)->string{
+    if(!consent){return "Audio preview requires a play action";}
+    if(channels!=1 && channels!=2){return "Expected mono or stereo PCM16LE";}
+    if(rate<8000 || rate>384000){return "Expected a sample rate of 8000 to 384000 Hz";}
+    // Bound byte offsets before multiplying. Only the selected part is copied.
+    if(total<=0 || total>1000000000000 || first<0 || endFrame<=first || endFrame>total){
+        return "Invalid audio preview frame range";
+    }
+    if(endFrame-first>33554432/(2*channels)){return "Audio preview selection exceeds 32 MiB";}
+    return "";
+}
+// WHDR_DONE and no WHDR_INQUEUE. UnprepareHeader still has to succeed.
+pub fn returned(flags:int64)->bool{return flags>=0 && flags%2==1 && flags/16%2==0;}
+// WinMM may answer TIME_SAMPLES (2) with TIME_BYTES (4) or TIME_MS (1).
+pub fn frame_count(unit:int64,value:int64,channels:int64,rate:int64)->int64{
+    if(value<0 || value>4294967295 || channels<1 || channels>2 || rate<8000 || rate>384000){return -1;}
+    if(unit==2){return value;}
+    if(unit==4){return value/(channels*2);}
+    if(unit==1){return value*rate/1000;}
+    return -1;
+}
+// Bound each native loop batch. Only an active host poll can start the next.
+pub fn batch(rate:int64,frames:int64,looping:bool)->int64{
+    if(rate<8000 || rate>384000 || frames<1 || frames>16777216){return 0;}
+    if(!looping){return 1;}
+    return Math.Imin(65535,Math.Imax(1,rate*8/frames));
+}
+fn fail(p:Player,message:string)->bool{p.error=message;return false;}
+fn message(step:string,code:int64)->string{return "waveOut"+step+" MMRESULT="+ToString(code);}
+fn api(step:string)->ptr{return Ptr.Resolve("winmm.dll","waveOut"+step);}
+fn ticks(p:Player)->int64{return Ptr.CallI64(p.clock);}
+fn held(p:Player,step:string,code:int64)->bool{
+    p.release_error=message(step,code);
+    p.pending=true;
+    p.attempts+=1;
+    p.retryAt=ticks(p)+100*Math.Imin(p.attempts,8);
+    return false;
+}
+fn done(p:Player)->bool{return returned(Ptr.LoadI32(Ptr.Add(p.memory,24)));}
+// Each stage is committed separately. A later retry cannot reset an already
+// returned header, unprepare it twice or close a successfully closed handle.
+fn release(p:Player)->bool{
+    p.active=false;p.paused=false;p.looping=false;
+    if(!Ptr.IsNull(p.handle)){
+        if(p.queued){
+            if(!done(p)){
+                let rc=Ptr.CallI32(p.resetFn,p.handle);
+                if(rc!=0){return held(p,"Reset",rc);}
+            }
+            p.queued=false;
+        }
+        if(p.prepared){
+            let rc=Ptr.CallI32(p.unprepareFn,p.handle,p.memory,48);
+            if(rc!=0){return held(p,"UnprepareHeader",rc);}
+            p.prepared=false;
+        }
+        // The driver no longer owns any header after successful unprepare.
+        if(!Ptr.IsNull(p.memory)){Ptr.Free(p.memory);p.memory=Ptr.Null();}
+        let rc=Ptr.CallI32(p.closeFn,p.handle);
+        if(rc!=0){return held(p,"Close",rc);}
+        p.handle=Ptr.Null();
+    }
+    if(!Ptr.IsNull(p.memory)){Ptr.Free(p.memory);p.memory=Ptr.Null();}
+    p.pending=false;p.release_error="";p.attempts=0;p.retryAt=0;p.deadline=0;p.pausedAt=0;
+    return true;
+}
+pub fn stop(p:Player)->bool{
+    if(!release(p)){return false;}
+    p.error="";p.position=p.first;
+    return true;
+}
+fn abort(p:Player,reason:string)->bool{
+    p.error=reason;
+    release(p);
+    return false;
+}
+fn submit(p:Player)->bool{
+    let frames=p.endFrame-p.first;
+    p.cycles=batch(p.rate,frames,p.looping);
+    // Prepared and not queued. Clear stale DONE, set BEGINLOOP+ENDLOOP only
+    // for finite multi-play batches. Reset starts a fresh position counter.
+    var flags:int64=2;
+    if(p.cycles>1){flags=14;}
+    Ptr.StoreI32(Ptr.Add(p.memory,24),flags);
+    Ptr.StoreI32(Ptr.Add(p.memory,28),p.cycles);
+    let rc=Ptr.CallI32(p.writeFn,p.handle,p.memory,48);
+    if(rc!=0){return abort(p,message("Write",rc));}
+    p.queued=true;p.active=true;p.paused=false;p.position=p.first;
+    p.deadline=ticks(p)+(frames*p.cycles*1000+p.rate-1)/p.rate+5000;
+    p.error="";
+    return true;
+}
+pub fn play(p:Player,pcm:ptr,channels:int64,rate:int64,total:int64,first:int64,endFrame:int64,
+            looping:bool,consent:bool)->bool{
+    let reason=validate(channels,rate,total,first,endFrame,consent);
+    if(reason!=""){return fail(p,reason);}
+    if(Ptr.IsNull(pcm)){return fail(p,"Missing PCM16 data");}
+    if(!stop(p)){return fail(p,"Previous audio preview is still releasing");}
+    let openFn=api("Open");let prepareFn=api("PrepareHeader");
+    let copyFn=Ptr.Resolve("msvcrt.dll","memcpy");
+    p.clock=Ptr.Resolve("kernel32.dll","GetTickCount64");
+    p.writeFn=api("Write");p.resetFn=api("Reset");p.unprepareFn=api("UnprepareHeader");
+    p.closeFn=api("Close");p.pauseFn=api("Pause");p.resumeFn=api("Restart");
+    p.breakFn=api("BreakLoop");p.positionFn=api("GetPosition");
+    if(Ptr.IsNull(openFn) || Ptr.IsNull(prepareFn) || Ptr.IsNull(copyFn) || Ptr.IsNull(p.clock) ||
+        Ptr.IsNull(p.writeFn) || Ptr.IsNull(p.resetFn) || Ptr.IsNull(p.unprepareFn) ||
+        Ptr.IsNull(p.closeFn) || Ptr.IsNull(p.pauseFn) || Ptr.IsNull(p.resumeFn) ||
+        Ptr.IsNull(p.breakFn) || Ptr.IsNull(p.positionFn)){return fail(p,"Windows x64 WinMM output unavailable");}
+    let stride=channels*2;let bytes=(endFrame-first)*stride;
+    // [0,48) WAVEHDR, [48,64) MMTIME, [64,72) HWAVEOUT slot,
+    // [72,96) WAVEFORMATEX with padding, [96,...) private PCM16LE payload.
+    let h=Ptr.Alloc(96+bytes);
+    if(Ptr.IsNull(h)){return fail(p,"Audio preview allocation failed");}
+    p.memory=h;
+    var i:int64=0;
+    while(i<96){Ptr.StoreI32(Ptr.Add(h,i),0);i+=4;}
+    let slot=Ptr.Add(h,64);let fmt=Ptr.Add(h,72);let payload=Ptr.Add(h,96);
+    Ptr.StoreI32(Ptr.Add(slot,4),-1);Ptr.StorePtr(slot,Ptr.Null());
+    if(Ptr.LoadI32(Ptr.Add(slot,4))!=0){return abort(p,"Audio preview requires a 64-bit host");}
+    Ptr.StoreI32(fmt,1+65536*channels);
+    Ptr.StoreI32(Ptr.Add(fmt,4),rate);Ptr.StoreI32(Ptr.Add(fmt,8),rate*stride);
+    Ptr.StoreI32(Ptr.Add(fmt,12),stride+16*65536);
+    // WAVE_MAPPER, CALLBACK_NULL. The source must remain readable until return.
+    let rc=Ptr.CallI32(openFn,slot,-1,fmt,0,0,0);
+    if(rc!=0){return abort(p,message("Open",rc));}
+    p.handle=Ptr.LoadPtr(slot);
+    if(Ptr.IsNull(p.handle)){return abort(p,"waveOutOpen returned a null device");}
+    Ptr.CallPtr(copyFn,payload,Ptr.Add(pcm,first*stride),bytes);
+    Ptr.StorePtr(h,payload);Ptr.StoreI32(Ptr.Add(h,8),bytes);
+    let prepared=Ptr.CallI32(prepareFn,p.handle,h,48);
+    if(prepared!=0){return abort(p,message("PrepareHeader",prepared));}
+    p.prepared=true;p.first=first;p.endFrame=endFrame;p.channels=channels;p.rate=rate;p.looping=looping;
+    return submit(p);
+}
+fn read_position(p:Player)->bool{
+    let time=Ptr.Add(p.memory,48);
+    Ptr.StoreI32(time,2);
+    let rc=Ptr.CallI32(p.positionFn,p.handle,time,12);
+    if(rc!=0){return abort(p,message("GetPosition",rc));}
+    let unit=Ptr.LoadI32(time);
+    let value=Ptr.LoadI32(Ptr.Add(time,4));
+    let n=frame_count(unit,value,p.channels,p.rate);
+    if(n<0){return abort(p,"Invalid waveOutGetPosition unit or value");}
+    let length=p.endFrame-p.first;
+    if(p.cycles>1){p.position=p.first+n%length;}
+    else{p.position=p.first+Math.Imin(length-1,n);}
+    return true;
+}
+// One service step per host tick. No callbacks can touch deallocated state.
+pub fn poll(p:Player)->bool{
+    if(p.pending){
+        if(p.attempts>=8 || ticks(p)<p.retryAt){return false;}
+        return release(p);
+    }
+    if(!p.active){return true;}
+    let now=ticks(p);
+    if(p.paused){
+        if(now-p.pausedAt>=300000){return abort(p,"Audio preview pause expired");}
+        if(!p.looping && done(p)){p.position=p.endFrame;p.queued=false;return release(p);}
+        return true;
+    }
+    if(done(p)){
+        p.queued=false;p.position=p.endFrame;
+        if(!p.looping){return release(p);}
+        let rc=Ptr.CallI32(p.resetFn,p.handle);
+        if(rc!=0){return abort(p,message("Reset",rc));}
+        return submit(p);
+    }
+    if(now>=p.deadline){return abort(p,"Audio preview driver completion timed out");}
+    return read_position(p);
+}
+pub fn pause(p:Player)->bool{
+    if(!p.active){return fail(p,"No active audio preview");}
+    if(p.paused){return true;}
+    let rc=Ptr.CallI32(p.pauseFn,p.handle);
+    if(rc!=0){return abort(p,message("Pause",rc));}
+    p.paused=true;p.pausedAt=ticks(p);p.error="";
+    return read_position(p);
+}
+pub fn resume(p:Player)->bool{
+    if(!p.active || !p.paused){return fail(p,"Audio preview is not paused");}
+    let elapsed=ticks(p)-p.pausedAt;
+    if(elapsed>=300000){return abort(p,"Audio preview pause expired");}
+    let rc=Ptr.CallI32(p.resumeFn,p.handle);
+    if(rc!=0){return abort(p,message("Restart",rc));}
+    p.deadline+=elapsed;p.paused=false;p.pausedAt=0;p.error="";
+    return true;
+}
+pub fn set_loop(p:Player,looping:bool)->bool{
+    if(p.pending){return fail(p,"Audio preview is still releasing");}
+    if(!looping && p.active && p.looping && p.cycles>1){
+        let rc=Ptr.CallI32(p.breakFn,p.handle);
+        if(rc!=0){return abort(p,message("BreakLoop",rc));}
+    }
+    p.looping=looping;p.error="";
+    return true;
+}

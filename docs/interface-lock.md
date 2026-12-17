@@ -1263,3 +1263,10 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - [voice_session](../src/audio/voice_session.wang) 的 create(duplex,peers,frames,window,prefill) 预分配每名远端参与者的窗口。join(session,owner,local) 返回独立句柄。receive(session,handle,grant,seq,pcm) 只接收当前授权的远端单声道 PCM16。mix(session,system) 每次按 frames 推进。leave 和 dispose 只关闭该会话的成员。Duplex.remote_voice(d,h) 检查句柄代次及远端语音标志。
 - [voice_controls](voice-controls.md) 管理授权、焦点、讲话键、静音、增益和单次取流。[voice_queue](voice-queue.md) 负责解码后乱序包和丢包处理。一个远端输入只能有一个投递者。会话集成时使用 session.room 管理策略，远端通过 session.receive 投递。宿主负责核验身份、编解码及外部队列失效。
 - [waveform](audio-waveform.md) 的 create、begin、push、push_bytes、finish、cancel 支持增量构建。build、build_bytes、clip、mix 从内存构建。low、high、frame_at、column_at、select_range、draw 提供查询和绘制。新增 `be preview audio FILE.wav` 和 `be cui audio FILE.wav`，共享 seek、span 和 capture。blackengine.preview/1 的 audio 帧携带 rate、channels、frames、pcmOffset、first、end、time_ms、span_ms、peakLeft，以及双声道专用 peakRight。
+
+### 4.87 Inspector 音频剪辑
+
+- Project 通过 [browser.wav_path](../editor/src/browser.wang) 和 wav_info(view,path) 核验相对资产路径。成功时复用 inspect 字段交给 Inspector。匹配 `t:wav` 时仅列 WAV，`t:audio` 与 `t:AudioClip` 仍匹配整个音频分类。
+- [audio_peaks](../editor/src/audio_peaks.wang) 提供 empty、inspect(index,data,size)、advance(index,blocks)、query(index,first,last,channel) 和 close。Index 借用不可变的文件快照指针，只拥有峰值树。查询成功时从 low 和 high 读取有符号极值。先关闭索引再释放源数据。
+- [audio_inspector](../editor/src/audio_inspector.wang) 的 view、select、refresh、tick、draw、event、drag、close 和 diagnostics 由工作区调用。选段和缩放见 [audio_range](../editor/docs/audio-range.md)。WinMM 播放和释放见 [audio_player](../editor/docs/audio-player.md)。`editor/tools/test-editor-contract.ps1 -WaveBudget` 使用纯内存样本验证索引上限。
+- blackengine.debug/1 在音频检查器打开或播放器待释放时提供 audioPreview。asset 是相对路径。rate 单位为 Hz。channels、frames 和 indexed 分别表示声道数、总采样帧和索引进度。first、last 表示可见范围，start、end 表示选段，均为左闭右开采样帧。head 是当前播放头或下次起点。ready、loop、playing、paused 和 pending 表示状态。error、outputError 和 releaseError 分开报告加载、播放和释放错误。

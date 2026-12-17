@@ -11,6 +11,10 @@ pwsh -NoProfile -File tools/verify-headless.ps1 -Full
 
 两种模式都只调用 `wang test --strict` 的解释器和原生后端。标准输出为单行 JSON，`logs` 指向独立的 `build/headless-…/`；先检查退出码和 `ok`，出错时只看对应的 `interpreter.log` 或 `native.log`。任一后端无结果、失败、跳过、不支持或两端计数不一致均不能算通过。
 
+## 音频素材和索引预算
+
+在仓库根目录运行 `pwsh -NoProfile -File ./editor/tools/test-editor-contract.ps1 -WaveBudget` 验证 32 MiB 素材上限。加入 `-Matrix` 可以检查两个临时工程内选取 WAV、缩放、反向拖动、键盘逐帧调整、取消以及切换文件。此测试使用合成信号和录制后端。详见[音频检查器](audio-inspector.md)。
+
 ## 原尺寸英文 UI 回放
 
 从 Editor 根目录运行（要求同级 wang-gui、BlackEngine 及支持扩展 COFF 计数的 Wang CLI）：
