@@ -2,7 +2,8 @@
 
 状态：`[implemented]`（本机双端验证，证据见文末）。
 模块：`src/tools/perf_debugger.wang` · 测试：`tests/perf_debugger.test.wang`。
-本车道只新建这三个文件；`docs/interface-lock.md` 未改（没有改任何已冻结签名，新增独立模块）。
+
+要查看 Windows 工程玩家的主线程阶段、进程私有内存、实际提交量及异步 GPU 时间戳，请看[单人 Play 性能流](player-transport.md#单人-play-性能与绘制事件)。下表的能力状态只描述纯 Wang 计数模块，不代表 Windows 玩家宿主。
 
 ## 1. 是什么 / 不是什么
 
@@ -109,7 +110,8 @@ frame_hash=5663604525547511
 命令（PowerShell，工作目录仓库根；只跑本车道单文件，未跑全量）：
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src/tools/perf_debugger.wang
 & $w test tests/perf_debugger.test.wang -v
 & $w test tests/perf_debugger.test.wang -v --native

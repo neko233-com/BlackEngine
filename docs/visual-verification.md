@@ -2,6 +2,8 @@
 
 统一、可复跑的"视觉验收"工具：读取 `build/shots` 已落盘的 PNG，逐项判定存在性、PNG 合法性、尺寸、非黑与帧指纹，输出确定性文本报告。不重复渲染任何已有功能。
 
+Windows 新检出时用 `pwsh -NoProfile -File scripts/prepare-shots.ps1` 补齐独立样例图，加 `-Force` 重新生成。完整门禁 `pwsh -NoProfile -File scripts/test.ps1 -RequireNativeCoverage -VerifyDemoShots` 先运行双端套件，再生成独立样例并核验 12 张截图。独立样例不替代安装后的 GPU 验证，后者见 [Player](players.md)。
+
 ## 已验证：工具证明什么
 
 | 检查 | 失败表现 |
@@ -37,17 +39,29 @@ engine-frame 64×48、urp-full 64×48、urp-minimum 64×48、cube 640×360、cub
 
 前三项的精确 `frame_hash` 在解释器与 native 下均复现（测试断言 `hash == expect_hash`）；platform-soft 的精确 hash 仅在 native 实测过，解释器下未逐项复现；其余文件 `expect_hash=0`（只要求非黑）。
 
-## 命令与结果（实测，2026-12-11）
+## 当前透视基准（2026-12-12）
+
+旧路径只平移顶点并丢掉 Z，偏移相机下场景像素为零，叠上 UI 后却能通过非黑检查。新路径使用真实相机。分别在空的 native、interp 工作目录运行 engine_frame 和 urp_pipeline 测试，再对三份同名 PNG 做 SHA-256 比对。两端均逐字节相同后，才更新前两项期望值；不放宽精确断言。
+
+| 64×48 PNG | frame_hash | 文件 SHA-256 前 16 位 |
+|---|---:|---|
+| engine-frame | 3367277459351903 | 5D89D504B93A50F4 |
+| urp-full | -4619564467206959 | 4073C86AE01FCC0A |
+| urp-minimum | 3721466005051650 | 0485671DB59FC46F |
+
+另在 Windows x64 运行 `pwsh -NoProfile -File scripts/verify-native-frame.ps1`。该脚本在两个新的独立目录渲染玩家场景，比较原生程序和解释器的 PNG、stdout、stderr，校验尺寸、颜色和场景覆盖。无 Vulkan 设备直接失败。RTX 5070 Ti 实测 160×96，场景 4085 像素、最终 522 色，帧指纹 `8287317207220338`。这是离屏探针，不是性能测试，也不是 WGL 安装包截图。
+
+## 旧正交路径历史记录（2026-12-11）
 
 ```
-wang check src	oolsisual_verify.wang
+wang check src/tools/visual_verify.wang
 ok: 4 module(s), 92 function(s), 9 struct(s)
 ```
 
 native 全绿：
 
 ```
-wang test testsisual_verify.test.wang -j 1 --native -v
+wang test tests/visual_verify.test.wang -j 1 --native -v
 OK engine-frame   bytes=9332  w=64 h=48   hash=6260470129440224  nonblack=3072  expect_hash=6260470129440224
 OK urp-full      bytes=9332  w=64 h=48   hash=6707070438384402  nonblack=3072  expect_hash=6707070438384402
 OK urp-minimum   bytes=9332  w=64 h=48   hash=3721466005051650  nonblack=72    expect_hash=3721466005051650
@@ -61,7 +75,7 @@ native: 7 passed, 0 failed, 0 unsupported, 1 file(s)
 解释器全绿：
 
 ```
-wang test testsisual_verify.test.wang -j 1 -v
+wang test tests/visual_verify.test.wang -j 1 -v
 OK engine-frame  bytes=9332 w=64 h=48 hash=6260470129440224 nonblack=3072 expect_hash=6260470129440224
 OK urp-full     bytes=9332 w=64 h=48 hash=6707070438384402 nonblack=3072 expect_hash=6707070438384402
 OK urp-minimum  bytes=9332 w=64 h=48 hash=3721466005051650 nonblack=72   expect_hash=3721466005051650

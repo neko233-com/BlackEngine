@@ -106,7 +106,7 @@
 
 1. **文字未做图集合批**：每个带文字的控件在绘制 pass 里直接栅格字形，`total_calls` 随文字控件数线性增长（1000 控件 → 501 个 call）。字形图集缓存/跨控件复用为 `[planned]`（`ui/batch.wang` 注释：glyph atlas batching）。
 2. **几何图集是占位**：当前四边形 `atlas_id=-1`，走纯色填充快路径；真实纹理图集、UV 采样、裁切/Mask 打断合批尚未落地。
-3. **无 GPU 后端**：所有光栅在纯 Wang 软件路径；Vulkan/Metal/WebGPU 均 `[blocked]`（D3D12 `not-planned`）（见 `docs/interface-lock.md` §6）。表内 draw call 是软件批次计数，不等同 GPU 硬件 call。
+3. **无 GPU 后端**：所有光栅在纯 Wang 软件路径；Vulkan/Metal/WebGPU 均 `[blocked]`（不包括后来的 [D3D12 离屏诊断](windows-graphics.md)）（见 `docs/interface-lock.md` §6）。表内 draw call 是软件批次计数，不等同 GPU 硬件 call。
 4. **PNG 无压缩**：stored DEFLATE，640×360 编码 270.0ms、0.66 MB；压缩编码与增量写盘未实现。
 5. **3D 帧时间随像素增长明显**：1280×720 单帧 311.3ms；阴影为逐片元采样，像素填充是主要成本。
 6. **计时分辨率仅 ms**：sub-ms 布局/绘制靠内重复平均，小数值存在量化噪声；高精度（ns/rdtsc）计时为 `[planned]`。

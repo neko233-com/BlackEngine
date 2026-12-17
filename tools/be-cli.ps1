@@ -20,11 +20,17 @@ Built-in commands:
   help      show this text
   status    environment / backend capability report
   check     wang check src/main.wang
-  build     native/auto build of src/main.wang
+  build     native AOT build of src/main.wang
   test      interpreter + native test suites
   render    run the built engine or a demo script
   shots     render reference PNGs to build/shots
   pack      build versioned zip + SHA256SUMS into dist/
+  project   -Action List|Create|Info|Check|Test|Replay|Build|Play|Verify [-Project path]
+  verify-project -Project path [-Installed] [-MuMu]  read back all four packages
+  player    windows|android|ios|web -Project path [-VerifyInstall]
+  player    windows|android|ios|web [-Graph assets/player.graph.json] [-AssetGroup main] [-VerifyInstall] [-Bundle -UpdateUrl url -PublicKey key.der]
+            Without -Graph: [-Scene path] [-Texture palette.json|image.png] [-Audio bank.json|clip.wav]
+  live      -Scene path [-Launch]   rebuild changed scenes only
   doctor    verify pwsh version, wang.exe, JDK/SDK/adb availability
   ext list  list project-level extension commands
   ext new   print how to add .be/commands/<name>.ps1
@@ -48,7 +54,7 @@ function Invoke-Wang([string[]]$WangArgs) {
 if ($args.Count -eq 0) { Write-Help; exit 0 }
 $cmd = [string]$args[0]
 $rest = if ($args.Count -gt 1) { @($args[1..($args.Count - 1)]) } else { @() }
-. "$root/scripts/guard.ps1"
+. (Join-Path $PSScriptRoot "wang.ps1")
 
 switch ($cmd) {
     'help' { Write-Help }
@@ -56,25 +62,27 @@ switch ($cmd) {
         Write-Output 'backend status:'
         Write-Output '  soft: implemented'
         Write-Output '  vulkan: partial (local GPU verified; cross platform blocked)'
-        Write-Output '  metal: blocked (no Xcode)'
-        Write-Output '  webgpu: planned (wasm software path only)'
-        Write-Output '  wechat: planned (mini-game adapter in separate repo)'
+        Write-Output '  native players: Win32/OpenGL and Android/GLES3; iOS Metal source export only'
+        Write-Output '  webgpu: HTML player (WebGPU required, no software fallback)'
+        Write-Output '  wechat / douyin: tools/mini-game.ps1 -Platform wechat|douyin -Project <path> (local demo2d gameplay export, no active emitters; docs/mini-games.md)'
     }
     'check' { Invoke-Wang @('check', 'src/main.wang') }
-    'build' { Invoke-Wang (@('build-bin', (Join-Path $root 'src/main.wang'), '--no-plugins', '-o', 'build/be-cli') + $rest) }
-    'test' { & (Join-Path $root 'scripts/test.ps1') -Jobs 1 }
+    'build' { Invoke-Wang (@('build-bin', (Join-Path $root 'src/main.wang'), '--backend','native','--no-plugins', '-o', 'build/be-cli') + $rest) }
+    'test' { & "$root/scripts/test.ps1" }
     'render' { Invoke-Wang (@('run', 'src/demo_cube.wang') + $rest) }
     'shots' { Invoke-Wang @('run', 'src/main.wang', '--', 'shots') }
+    'project' { & pwsh -NoProfile -File "$PSScriptRoot/templates.ps1" @rest; exit $LASTEXITCODE }
+    'verify-project' { & pwsh -NoProfile -File "$PSScriptRoot/verify-project-build.ps1" @rest; exit $LASTEXITCODE }
+    'player' { & pwsh -NoProfile -File "$PSScriptRoot/player.ps1" @rest; exit $LASTEXITCODE }
+    'live' { & pwsh -NoProfile -File "$PSScriptRoot/live-scene.ps1" @rest; exit $LASTEXITCODE }
     'pack' { & (Join-Path $root 'scripts/pack.ps1') }
     'doctor' {
         Write-Output "pwsh=$($PSVersionTable.PSVersion.ToString())"
         try { Write-Output "wang=True ($(Get-Wang))" }
         catch { Write-Output "wang=False ($_)" }
-        $jdk = Join-Path $env:LOCALAPPDATA 'Programs/jdk-27/bin/java.exe'
-        Write-Output "jdk27=$(Test-Path -LiteralPath $jdk)"
-        $adb = Join-Path $env:LOCALAPPDATA 'Android/Sdk/platform-tools/adb.exe'
-        Write-Output "adb=$(Test-Path -LiteralPath $adb)"
-        Write-Output 'iOS=blocked (no macOS/Xcode)'
+        foreach ($tool in 'java','adb','xcodebuild','xcodegen','wix','openspec') {
+            "$tool=$((Get-Command $tool -ErrorAction SilentlyContinue | Select-Object -First 1).Source)"
+        }
     }
     'ext' {
         $action = [string]$rest

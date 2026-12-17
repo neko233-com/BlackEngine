@@ -26,7 +26,7 @@
 | render | `shade.wang` | Lambert + ambient，按亮度缩放 packed RGB | 已实现 |
 | render | `shadow.wang` | 正交光空间深度 pass + 查表 | 已实现（逐片元采样） |
 | render | `pipeline.wang` | `render_scene(scene,cam,img,stats)` + RenderStats | 已实现 |
-| render | `backend.wang` | 后端注册表（soft/vulkan/metal/webgpu；d3d12 已移除，`not-planned`） | soft 已实现，其余显式拒绝 |
+| render | `backend.wang` | 后端注册表（soft/vulkan/metal/webgpu；[D3D12 离屏诊断](windows-graphics.md) 不在运行时注册表） | soft 已实现，其余显式拒绝 |
 | ui | `text.wang` `atlas.wang` | 5x7 点阵字体、字形图集 | 已实现 |
 | ui | `batch.wang` | atlas-only + 顶点色合批，几何恒为 1 批 | 已实现 |
 | ui | `canvas.wang` `event.wang` `widgets.wang` | 锚点布局、射线检测、控件集、两遍绘制 | 已实现 |

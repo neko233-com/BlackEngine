@@ -1,7 +1,7 @@
 # Wang Shader（`*.wshader`）与图形后端
 
 > 源语言：Wang Shader，**独立语言**，不兼容 HLSL、不提供 HLSL 入口。
-> 图形后端：**Vulkan 单后端**。`D3D12 is not planned; Vulkan is the single native graphics backend.`
+> 这里描述 Wang Shader 路线。[Windows D3D12 诊断](windows-graphics.md) 单独编译固定着色器，不依赖本工具。
 
 ## 0. 链路（唯一）
 
@@ -13,7 +13,7 @@
 产物：*.spv / *.wgsl / *.msl / *.shader.json
 ```
 
-**没有** HLSL 发射器、没有 DXC、没有 DXIL、没有 D3D12。shader 侧外部编译器依赖 **0 个**。
+**没有** HLSL 发射器、没有 DXC、没有 DXIL 输出。shader 侧外部编译器依赖 **0 个**。
 
 ## 1. 图形后端矩阵（就这 4 格）
 
@@ -88,7 +88,7 @@ shader Lit {
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| W0 | 语法规格冻结（`agent-rule/specs/wang-shader/spec.md`） | 与 W1 同批 |
+| W0 | 通过 OpenSpec 冻结 wang-shader 语法规格 | [planned]，与 W1 同批 |
 | W1 | 词法/语法/AST/语义/注解/std140/`format`；6 个内建 shader 源码 parse+check | 在跑 |
 | W2 | IR + 常量折叠 + DCE；`*.shader.json` 反射 | `planned` |
 | W3 | **SPIR-V 发射器（唯一后端）**，`spirv-val` 校验 | `planned` |

@@ -1,0 +1,86 @@
+#requires -Version 7.5
+param([switch]$Gpu)
+$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/wang.ps1"
+$wang = Get-Wang
+$root = Split-Path $PSScriptRoot
+
+# wang-gui's capture is an uncompressed, bottom-up 32-bit BMP. Hash every
+# pixel outside the central scissor against the frame with no live particles.
+function Inspect-Frame([string]$Name) {
+    $path = Join-Path $out "$Name.bmp"
+    $bytes = [IO.File]::ReadAllBytes($path)
+    $w = [BitConverter]::ToInt32($bytes,18)
+    $h = [BitConverter]::ToInt32($bytes,22)
+    if ($w -lt 100 -or $h -lt 100 -or $bytes.Length -ne (54 + 4*$w*$h) -or
+        [BitConverter]::ToInt32($bytes,10) -ne 54 -or [BitConverter]::ToInt16($bytes,28) -ne 32) {
+        throw "Unexpected WGL readback: $path"
+    }
+    $dx = [int][Math]::Floor($w/10)
+    $dy = [int][Math]::Floor($h/10)
+    $border = [Security.Cryptography.IncrementalHash]::CreateHash('SHA256')
+    try {
+        for ($y=0; $y -lt $h; $y++) {
+            $offset = 54 + 4*$w*$y
+            if ($y -lt $dy -or $y -ge $h-$dy) {
+                $border.AppendData($bytes,$offset,4*$w)
+            } else {
+                $border.AppendData($bytes,$offset,4*$dx)
+                $border.AppendData($bytes,$offset+4*($w-$dx),4*$dx)
+            }
+        }
+        $margin = [Convert]::ToHexString($border.GetHashAndReset())
+    } finally { $border.Dispose() }
+    $bmp = [Drawing.Bitmap]::new($path)
+    try {
+        $changed = 0
+        $base = $bmp.GetPixel(0,0).ToArgb() -band 0xffffff
+        if ($base -ne 0x0b1226) { throw "$Name background mismatch" }
+        for ($y=0; $y -lt $h; $y+=4) {
+            for ($x=0; $x -lt $w; $x+=4) {
+                if (($bmp.GetPixel($x,$y).ToArgb() -band 0xffffff) -ne $base) { $changed++ }
+            }
+        }
+        $bmp.Save((Join-Path $out "$Name.png"), [Drawing.Imaging.ImageFormat]::Png)
+    } finally { $bmp.Dispose() }
+    [pscustomobject]@{ name=$Name; width=$w; height=$h; changedEvery4px=$changed; border=$margin; sha256=(Get-FileHash $path).Hash }
+}
+
+Push-Location $root
+try {
+    foreach ($suite in 'tests/vfx.test.wang','tests/vfx-render/render.test.wang') {
+        & $wang test $suite -j 1
+        if ($LASTEXITCODE) { throw "$suite interpreter failed" }
+        & $wang test $suite -j 1 --native
+        if ($LASTEXITCODE) { throw "$suite native failed" }
+    }
+    if (!$Gpu) { return }
+    if (!$IsWindows) { throw '-Gpu needs Windows and a visible OpenGL desktop.' }
+    Add-Type -AssemblyName System.Drawing
+    $out = [IO.Directory]::CreateDirectory("$root/build/vfx-render/$([guid]::NewGuid().ToString('N'))").FullName
+    Set-Location tests/vfx-render/demo
+    & $wang build-bin src/main.wang --backend native --no-plugins -o $out
+    if ($LASTEXITCODE) { throw 'VfxDemo native build failed' }
+    Set-Location $out
+    $old = $env:BE_VFX_PROBE
+    try {
+        $env:BE_VFX_PROBE = '1'
+        & ./VfxDemo.exe 2>&1 | Tee-Object "$out/draw.log"
+        if ($LASTEXITCODE) { throw 'VfxDemo probe failed' }
+    } finally { $env:BE_VFX_PROBE = $old }
+    $frames = [ordered]@{}
+    foreach ($name in 'empty','world','canvas','additive','later','world-replay','canvas-replay') {
+        $f = Inspect-Frame $name
+        if ($name -eq 'empty') {
+            if ($f.changedEvery4px -ne 0) { throw 'Expired particles still visible' }
+        } elseif ($f.changedEvery4px -lt 100 -or $f.border -ne $frames.empty.border) {
+            throw "$name missing particles or scissor leak"
+        }
+        $frames[$name] = $f
+    }
+    if ($frames.world.sha256 -ne $frames['world-replay'].sha256 -or
+        $frames.canvas.sha256 -ne $frames['canvas-replay'].sha256 -or
+        ($frames.Values.sha256 | Sort-Object -Unique).Count -ne 5) { throw 'Replay or spatial/blend/time comparison failed' }
+    $frames | ConvertTo-Json | Set-Content "$out/result.json"
+    Write-Host "VFX rendering passed: $out"
+} finally { Pop-Location }

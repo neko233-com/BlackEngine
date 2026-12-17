@@ -1,0 +1,435 @@
+import test from 'node:test';
+import {readFileSync} from 'node:fs';
+import assert from 'node:assert/strict';
+import {platform} from './host.mjs';
+import runtime from '../runtime/runtime.js';
+
+const globals=['requestAnimationFrame','cancelAnimationFrame','navigator','GameGlobal'];
+const saved=globals.map(key=>Object.getOwnPropertyDescriptor(globalThis,key));
+test.afterEach(()=>{
+  for(const [i,key] of globals.entries()) {
+    if(saved[i]) Object.defineProperty(globalThis,key,saved[i]);
+    else delete globalThis[key];
+  }
+});
+
+const config={width:1920,height:1080,atlas:'atlas.png',audio:{1:'tap.wav',2:'back.wav'}};
+const volume={format:'be.post/1',enabled:true,brightness:13,contrast:272,saturation:181,
+  vignette_strength:144,vignette_radius:83,bloom_threshold:122,bloom_strength:117,tonemap:true};
+function fixture(options) {
+  const host=platform(options);
+  Object.assign(globalThis,host.clock);
+  const frames=[];
+  const game={
+    HEAPF32:new Float32Array(8193),
+    _BEGameInit(){},_BEGameCreate(){return 7;},
+    _malloc(n){assert.equal(n,32768);return 4;},
+    _free(ptr){assert.equal(ptr,4);this.freed=(this.freed||0)+1;},
+    _BEGameDestroy(id){assert.equal(id,7);this.destroyed=(this.destroyed||0)+1;},
+    _BEGameFrame(id,ticks,bits,ptr){
+      assert.equal(id,7);assert.equal(ptr,4);
+      frames.push([ticks,bits]);
+      this.HEAPF32=new Float32Array(8193);
+      this.HEAPF32[3]=this.state||0;
+      return 1;
+    },
+    _BEGameSprites(id,w,h,ptr){
+      assert.deepEqual([id,w,h,ptr],[7,1920,1080,4]);
+      this.HEAPF32=new Float32Array(8193);
+      this.HEAPF32.set(this.batch || [.5,.5,1,1,31,0xff8022,1,0],1);
+      return this.batch ? this.batch.length/8 : 1;
+    }
+  };
+  return {host,game,frames,run:extra=>runtime.start(host.api,game,{...config,...extra})};
+}
+function requireFailure(app,game,host) {
+  const stats=app.stats();
+  assert(stats.closed && stats.failure);
+  app.close();host.clean();
+  assert.equal(game.destroyed,1);assert.equal(game.freed,1);
+  return stats.failure;
+}
+
+for(const wx of [true,false]) test((wx?'wx':'tt')+' draws one ordered WebGPU instance batch',async()=>{
+  const {host,game,run}=fixture({wx,format:wx?'bgra8unorm':'rgba8unorm'});
+  if (wx) {delete host.api.gpu;host.api.getGPU=async()=>host.gpu;}
+  else delete host.device.createRenderPipelineAsync;
+  game.batch=new Float32Array([.5,.5,-.5,.5,31,0xff8022,.5,Math.PI/2, .8,.2,.2,.3,15,0x204060,1,0]);
+  const app=await run();
+  host.pump(0);host.pump(8);
+  const stats=app.stats();
+  assert.equal(stats.backend,'webgpu');
+  assert.equal(stats.gpu.source,wx?'api.getGPU()':'api.gpu');
+  assert.deepEqual(host.contexts,['webgpu']);
+  const shared=readFileSync(new URL('../../web/sprites.wgsl',import.meta.url),'utf8');
+  const normalized=code=>code.replace(/\r\n/g,'\n').trim();
+  assert.deepEqual(host.shaders.map(normalized),[normalized(shared)]);
+  assert.deepEqual(host.uniforms[0].slice(0,2),[1920,1080]);
+  assert.deepEqual(host.draws,[2,2]);
+  assert.deepEqual(host.uploads,[new Uint8Array(game.batch.buffer)]);
+  assert.equal(stats.gpu.draws,2);assert.equal(stats.gpu.uploads,1);
+  assert.deepEqual(host.viewports[0],[0,150,1600,900]);
+  assert.equal(host.atlases.length,1);
+  app.close();host.clean();
+});
+
+for (const wx of [true,false]) test((wx?'wx':'tt')+' grades only the fitted sprite picture, including after resize',async()=>{
+  const {host,run}=fixture({wx,format:wx?'bgra8unorm':'rgba8unorm'});
+  if (!wx) delete host.device.createRenderPipelineAsync;
+  const app=await run({post:volume});
+  host.pump(0);host.pump(1);
+  host.emit('Hide');host.emit('Show');host.pump(30000);
+  if (!wx) {host.canvas.width=800;host.canvas.height=1600;}
+  host.resize(400,800);host.pump(30001);
+  const first=[0,150,1600,900],second=[0,575,800,450];
+  assert.deepEqual(host.targets,[[1600,1200],[800,1600]]);
+  assert.deepEqual(host.postDraws,[first,first,first,second]);
+  assert.deepEqual(host.uniforms,[[1920,1080],first,second]);
+  assert.equal(host.shaders.length,2);
+  assert.equal(host.uploads.length,1);
+  assert.equal(app.stats().gpu.postDraws,4);
+  app.close();host.clean();
+});
+
+test('missing and disabled volumes do not allocate or draw a post pass',async()=>{
+  for (const post of [null,undefined,{...volume,enabled:false}]) {
+    const {host,run}=fixture();
+    const app=await run({post});
+    host.pump(0);host.resize(400,800);host.pump(17);
+    assert.equal(host.shaders.length,1);
+    assert.deepEqual(host.postDraws,[]);
+    assert.deepEqual(host.targets,[]);
+    assert.equal(app.stats().gpu.postDraws,0);
+    app.close();host.clean();
+  }
+});
+
+test('invalid post settings fail before acquiring a platform canvas',async()=>{
+  for (const post of [false,{},[volume],{...volume,enabled:1},{...volume,enabled:false,brightness:129}]) {
+    const {host,run}=fixture();
+    delete host.api.createCanvas;
+    await assert.rejects(run({post}),/post/);
+    host.clean();
+  }
+});
+
+test('rejected post pipeline and failed initial binding abort startup',async()=>{
+  for (const phase of ['createRenderPipelineAsync','createBindGroup']) {
+    const {host,run}=fixture();
+    const original=host.device[phase].bind(host.device);
+    host.device[phase]=desc=>{
+      if (desc.label!=='BlackEngine Post FX') return original(desc);
+      if (phase==='createRenderPipelineAsync') return Promise.reject(Error('bad post pipeline'));
+      throw Error('bad post binding');
+    };
+    await assert.rejects(run({post:volume}),/bad post/);
+    assert.deepEqual(host.draws,[]);
+    host.clean();
+  }
+});
+
+test('device loss interrupts post compilation and discards a late result',{timeout:2000},async()=>{
+  const {host,run}=fixture();
+  let complete;
+  host.device.createRenderPipelineAsync=desc=>{
+    const pipeline=host.device.createRenderPipeline(desc);
+    if (!desc.label) return Promise.resolve(pipeline);
+    return new Promise(resolve=>{
+      complete=()=>resolve(pipeline);
+      void host.lose();
+    });
+  };
+  await assert.rejects(run({post:volume}),/WebGPU device lost/);
+  host.clean();
+  complete();
+  await new Promise(resolve=>setImmediate(resolve));
+  host.clean();
+});
+
+test('post target resize and draw failures release the whole session',async()=>{
+  for (const phase of ['resize','draw']) {
+    const {host,game,run}=fixture();
+    const app=await run({post:volume});host.pump(0);
+    if (phase==='resize') {
+      host.device.createBindGroup=()=>{throw Error('post target failed');};
+      assert.throws(()=>host.resize(400,800),/post target failed/);
+    } else {
+      const create=host.device.createCommandEncoder;
+      host.device.createCommandEncoder=()=>{
+        const encoder=create(),begin=encoder.beginRenderPass;
+        encoder.beginRenderPass=desc=>{
+          if (desc.label) throw Error('post draw failed');
+          return begin(desc);
+        };
+        return encoder;
+      };
+      assert.throws(()=>host.pump(1),/post draw failed/);
+    }
+    assert.match(requireFailure(app,game,host),/post/);
+    assert.equal(host.draws.length,1);
+  }
+});
+
+test('navigator-based hosts expose the selected GPU source',async()=>{
+  for(const source of ['GameGlobal','globalThis']) {
+    const {host,run}=fixture();
+    delete host.api.gpu;
+    globalThis.GameGlobal={};
+    Object.defineProperty(globalThis,'navigator',{configurable:true,writable:true,value:{}});
+    globalThis[source].navigator={gpu:host.gpu};
+    const app=await run();host.pump(0);
+    assert.equal(app.stats().gpu.source,source+'.navigator.gpu');
+    assert.deepEqual(host.contexts,['webgpu']);
+    app.close();host.clean();
+  }
+});
+
+test('maximum ABI batch starts at the current heap pointer and fits one draw',async()=>{
+  const {host,game,run}=fixture();
+  game.batch=new Float32Array(8192);
+  game.batch.set([.5,.5,.1,.1,255,0xffffff,1,1.5],8184);
+  const app=await run();host.pump(0);
+  assert.deepEqual(host.draws,[1024]);
+  assert.deepEqual(host.uploads,[new Uint8Array(game.batch.buffer)]);
+  app.close();host.clean();
+});
+
+test('one-shot choices survive a zero-tick frame and split a delayed frame',async()=>{
+  const {host,game,frames,run}=fixture();
+  game.state=1;
+  const app=await run();
+  host.pump(0);
+  for(const [i,x] of [100,400,700].entries()) {
+    host.touch('Start',x,300);host.touch('End',x,300);
+    host.pump(i*500);
+    if (i===0) {assert.deepEqual(frames.at(-1),[0,16]);host.pump(200);}
+    assert.deepEqual(frames.slice(-2),[[1,16<<i],[7,0]]);
+  }
+  assert.deepEqual(host.played,['tap.wav','tap.wav','tap.wav']);
+  assert.equal(host.uploads.length,4);
+  assert.equal(host.voices.size,1);
+  assert.deepEqual(app.stats().audio,{requested:3,errors:0});
+  app.close();app.close();host.clean();assert.equal(game.freed,1);assert.equal(game.destroyed,1);
+});
+test('one drag owner, cancel, short drags, hidden and resized screens',async()=>{
+  const {host,frames,run}=fixture({wx:false});
+  const app=await run();host.pump(0);
+  host.touch('Start',200,300);host.touch('Start',200,300,2);
+  host.touch('Move',150,350);host.touch('End',300,300,2);
+  host.pump(17);assert.deepEqual(frames.at(-1),[1,9]);
+  host.touch('Cancel',100,300);host.pump(34);assert.deepEqual(frames.at(-1),[1,0]);
+  host.touch('Start',200,300);host.touch('Move',250,250);host.touch('End',250,250);
+  host.pump(134);assert.deepEqual(frames.slice(-2),[[1,6],[5,0]]);
+  host.resize(400,800);host.touch('Start',390,10);
+  assert.equal(host.played.length,0);
+  host.touch('Start',390,300);host.emit('Hide');host.stopped();host.touch('Start',390,300);
+  assert.equal(host.played.length,1);
+  for(const voice of host.voices) assert(!voice.active);
+  host.emit('Show');host.emit('Show');host.pump(6000);
+  assert.deepEqual(frames.at(-1),[0,0]);app.close();host.clean();
+});
+test('hidden while atlas loads; request id zero can be cancelled',async()=>{
+  const {host,run}=fixture();const pending=run();host.emit('Hide');
+  const app=await pending;host.stopped();host.emit('Show');app.close();host.clean();
+});
+
+test('viewport honors the device limit; resize drops input and keeps top-left touch coordinates',async()=>{
+  const {host,frames,run}=fixture({limit:1024});
+  const app=await run();host.pump(0);
+  assert.deepEqual(host.viewports[0],[0,96,1024,576]);
+  host.touch('Start',200,300);host.touch('Move',150,300);
+  host.resize(400,800);host.pump(17);
+  assert.deepEqual(host.viewports.at(-1),[0,368,512,288]);
+  assert.deepEqual(frames.at(-1),[1,0]);
+  host.touch('Start',390,285);host.touch('Start',390,514);
+  host.touch('Start',NaN,300);host.pump(34);
+  assert.deepEqual(frames.at(-1),[1,0]);assert.deepEqual(host.played,[]);
+  host.touch('Start',390,290);host.pump(51);
+  assert.deepEqual(frames.at(-1),[1,128]);assert.deepEqual(host.played,['back.wav']);
+  app.close();host.clean();
+});
+
+test('touches fallback, dead zone, owner release and empty cancel',async()=>{
+  const {host,frames,run}=fixture();
+  const app=await run();host.pump(0);
+  host.emit('TouchStart',{touches:[{identifier:0,clientX:200,clientY:300}]});
+  host.touch('Move',208,292,0);host.pump(17);
+  assert.deepEqual(frames.at(-1),[1,0]);
+  host.touch('Move',209,291,0);host.pump(34);
+  assert.deepEqual(frames.at(-1),[1,6]);
+  host.emit('TouchCancel',{changedTouches:[]});host.pump(51);
+  assert.deepEqual(frames.at(-1),[1,0]);
+  host.touch('Start',300,300,2);host.touch('Move',280,300,2);
+  host.touch('End',280,300,2);host.pump(68);host.pump(85);
+  assert.deepEqual(frames.slice(-2),[[1,1],[1,0]]);
+  app.close();host.clean();
+});
+
+test('audio failures are counted, do not stall simulation and release pooled voices',async t=>{
+  const {host,frames,run}=fixture();
+  const warnings=t.mock.method(console,'warn',()=>{});
+  const app=await run();host.pump(0);host.touch('Start',780,80);
+  const [voice]=host.voices;
+  voice.error({errMsg:'decode failed'});
+  voice.play=()=>{throw Error('busy');};
+  host.touch('Start',780,80);host.pump(17);
+  assert.deepEqual(frames.at(-1),[1,128]);
+  assert.deepEqual(app.stats().audio,{requested:1,errors:2});
+  assert.equal(warnings.mock.callCount(),2);
+  app.close();host.clean();
+});
+
+const binary={atlasBytes:'assets/sprites.bin'};
+test('filesystem atlas loads RGBA bytes once without image decoding',async()=>{
+  const data=new Uint8Array(512*512*4);data.set([10,20,30,40],data.length-4);
+  const paths=[];
+  const {host,run}=fixture({binary:true,load(path){paths.push(path);return data;}});
+  delete host.api.createImage;delete host.device.queue.copyExternalImageToTexture;
+  const app=await run(binary);host.pump(0);host.pump(17);
+  assert.deepEqual(paths,[binary.atlasBytes]);assert.deepEqual(host.atlases,[data]);
+  app.close();host.clean();
+});
+test('packaged PNG remains usable without a filesystem API',async()=>{
+  const {host,run}=fixture({wx:false});
+  const app=await run(binary);host.pump(0);
+  assert.equal(host.atlases[0].width,512);
+  app.close();host.clean();
+});
+test('invalid or unreadable atlas bytes stop startup',async()=>{
+  for (const load of [()=>new Uint8Array(1),()=>{throw Error('read error');}]) {
+    const {host,run}=fixture({binary:true,load});
+    await assert.rejects(run(binary),/atlas|sprites\.bin|read error|RGBA/i);
+    host.clean();assert.deepEqual(host.atlases,[]);
+  }
+});
+
+test('explicit non-WebGPU backends are rejected before canvas creation',async()=>{
+  for(const backend of ['webgl','webgl2','auto','',null]){
+    const {host,run}=fixture();
+    delete host.api.createCanvas;
+    await assert.rejects(run({backend}),/requires WebGPU/);
+    assert.deepEqual(host.contexts,[]);host.clean();
+  }
+});
+
+for(const event of ['WindowResize','Show']) test(event+' with invalid dimensions closes the session',async()=>{
+  const {host,game,run}=fixture({wx:event==='WindowResize'});
+  const app=await run({backend:'webgpu'});
+  host.pump(0);host.touch('Start',780,80);
+  if(event==='Show') {
+    host.emit('Hide');host.stopped();
+    host.api.getSystemInfoSync=()=>({windowWidth:400,windowHeight:-1});
+  } else {
+    host.api.getWindowInfo=()=>({windowWidth:640,windowHeight:480,pixelRatio:NaN});
+  }
+  assert.throws(()=>host.emit(event),/Invalid mini-game dimensions/);
+  assert.match(requireFailure(app,game,host),/Invalid mini-game dimensions/);
+  assert.equal(host.draws.length,1);
+});
+
+test('bad design dimensions fail before allocating a canvas or a session',async()=>{
+  for(const width of [0,-1,0.5,Infinity,65537]){
+    const {host,run}=fixture();
+    delete host.api.createCanvas;
+    await assert.rejects(run({width}),/design resolution/);
+    host.clean();
+  }
+});
+
+test('a show event before assets arrive does not request an early frame',async()=>{
+  const {host,frames,run}=fixture();
+  const pending=run();
+  host.emit('Hide');host.emit('Show');host.stopped();
+  host.touch('Start',780,80);
+  const app=await pending;
+  host.pump(30000);
+  assert.deepEqual(frames,[[0,0]]);assert.deepEqual(host.played,[]);
+  app.close();host.clean();
+});
+
+test('startup failures release acquired resources',async()=>{
+  for(const mode of ['allocation','atlas','dimensions','abi','particles','create','input']) {
+    const {host,game,run}=fixture();
+    if (mode==='allocation') game._malloc=()=>0;
+    if (mode==='atlas') host.api.createImage=()=>({set src(value){this.onerror();}});
+    if (mode==='dimensions') host.api.createImage=()=>({width:512,height:1,set src(value){this.onload();}});
+    if (mode==='abi') delete game._BEGameFrame;
+    if (mode==='particles') game._BEParticlesMode=()=>1;
+    if (mode==='create') game._BEGameCreate=()=>0;
+    if (mode==='input') delete host.api.offTouchMove;
+    await assert.rejects(run(),/allocation|atlas|ABI|particle|creation|lifecycle/);
+    host.clean();if(mode==='allocation') assert.equal(game.destroyed,1);
+  }
+});
+
+for (const mode of ['api','adapter','context','device','format','loss','limit','pipeline','upload']) {
+  test('WebGPU unavailable: '+mode+' never falls back',async()=>{
+    const {host,run}=fixture({limit:mode==='limit'?256:4096});
+    if (mode==='api') {
+      delete host.api.gpu;
+      Object.defineProperty(globalThis,'navigator',{configurable:true,value:{}});
+      globalThis.GameGlobal={};
+    }
+    if (mode==='adapter') host.gpu.requestAdapter=async()=>null;
+    if (mode==='context') host.canvas.getContext=name=>{host.contexts.push(name);return null;};
+    if (mode==='format') delete host.gpu.getPreferredCanvasFormat;
+    if (mode==='loss') delete host.device.lost;
+    if (mode==='device') host.adapter.requestDevice=async()=>{throw Error('device denied');};
+    if (mode==='pipeline') host.device.createRenderPipelineAsync=async()=>{throw Error('bad pipeline');};
+    if (mode==='upload') delete host.device.queue.copyExternalImageToTexture;
+    await assert.rejects(run(),/WebGPU|device denied|bad pipeline|copyExternalImageToTexture/i);
+    host.clean();assert.deepEqual(host.draws,[]);
+  });
+}
+
+test('asynchronous validation errors from a device scope abort startup',async()=>{
+  const {host,run}=fixture();
+  const scopes=[];
+  host.device.pushErrorScope=filter=>scopes.push(filter);
+  host.device.popErrorScope=async()=>scopes.pop()==='validation'?{message:'invalid texture usage'}:null;
+  await assert.rejects(run(),/invalid texture usage/);
+  host.clean();
+});
+
+for(const stage of ['pipeline','scope']) test('device loss interrupts pending '+stage,{timeout:2000},async()=>{
+  const {host,run}=fixture();
+  const hang=()=>new Promise(()=>{void host.lose();});
+  if(stage==='pipeline') host.device.createRenderPipelineAsync=hang;
+  else {
+    host.device.pushErrorScope=()=>{};
+    host.device.popErrorScope=hang;
+  }
+  await assert.rejects(run(),/WebGPU device lost/i);
+  host.clean();
+});
+test('lost and uncaptured GPU errors close exactly once, including while hidden',async t=>{
+  const errors=t.mock.method(console,'error',()=>{});
+  for(const mode of ['lost','hidden','validation']) {
+    const {host,game,run}=fixture();
+    const app=await run();host.pump(0);host.touch('Start',780,80);
+    if(mode==='hidden') host.emit('Hide');
+    if(mode==='validation') host.fault('invalid pass');
+    else await host.lose();
+    const failure=requireFailure(app,game,host);
+    assert.match(failure,mode==='validation'?/invalid pass/:/WebGPU device lost/i);
+    assert.equal(app.stats().gpu.lost,mode!=='validation');
+    assert.equal(host.draws.length,1);
+  }
+  assert.equal(errors.mock.callCount(),3);
+  // A fresh host can start after a terminal device error; no retry on the old session.
+  const {host,run}=fixture();
+  const app=await run();host.pump(0);app.close();
+  await host.lose();host.clean();assert.equal(app.stats().failure,'');
+});
+
+test('invalid batch, pose, frame or submission stops the loop',async()=>{
+  for (const mode of ['count','pose','frame','submit']) {
+    const {host,game,run}=fixture();const app=await run();
+    if(mode==='count') game._BEGameSprites=()=>1025;
+    if(mode==='pose') game._BEGameFrame=()=>{game.HEAPF32=new Float32Array(68);return 1;};
+    if(mode==='frame') game._BEGameFrame=()=>0;
+    if(mode==='submit') host.device.queue.submit=()=>{throw Error('submit failed');};
+    assert.throws(()=>host.pump(0),/batch|pose|frame|submit/);
+    requireFailure(app,game,host);
+  }
+});

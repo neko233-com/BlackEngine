@@ -1,0 +1,3 @@
+# Windows x64 · verification
+
+Local build/keys-* logs: 6cb62593eb504e438a166e61556b64d4 (141 keyboard, 70 pad, 654 Android snapshots); 638c712f19bd4f8eb8ac2ab224b55705 / 51241f9df8dc4523958bb3f42fef0da7 (WGL 2D, D3D12 3D including Editor QA projects, EXE/MSI); e2b475fc224b4b7eba3f1c33befa2ea9 (GPU transport); 62cc89f93a474a679f2c2d378d1d17af and bf7caa103825422cb371cf4cb1d54f66 (reload, replay, sync). WebGPU hardware readback and reload: c0fce63f31404c539891d903b050e379. MuMu 0 APK / synthetic key events: a92d6570b7d44a55a33e91cf98a62aea overrides, 787a889b7a0b43e09c8d32da079acc29 / e79117d88de846f197b254bf35c9d8ec defaults. No physical phone, external keyboard or iOS validation.

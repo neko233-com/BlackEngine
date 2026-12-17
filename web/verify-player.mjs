@@ -1,0 +1,68 @@
+import {readFile,stat} from "node:fs/promises";
+import {createHash} from "node:crypto";
+import {join} from "node:path";
+import {pathToFileURL} from "node:url";
+import assert from "node:assert/strict";
+import {bakedGeometry, checkAtlas, checkEmbedded, decodeTexture, geometry, material, sceneLimit} from "./geometry.mjs";
+import {decodeBank} from "./audio.mjs";
+import {updateConfig} from "./updates.mjs";
+
+const dir = process.argv[2] || "dist/web";
+const load = name => readFile(join(dir, name));
+const html = await readFile(join(dir,"index.html"),"utf8");
+const [canvas] = html.match(/<canvas [^>]*>/g) ?? [];
+assert(canvas,"missing canvas");
+const attr=name=>canvas.match(new RegExp(' data-'+name+'="([^"]*)"'))?.[1];
+const identity={game:attr("game"),applicationId:attr("application-id"),appVersion:attr("app-version"),appBuild:attr("app-build"),updateProtocol:attr("update-protocol")};
+const config=updateConfig(identity,JSON.parse(await load("updates.json")));
+async function initialScene() {
+  if (!canvas.includes("data-base-scene")) return geometry(await load("wang_wasm.wasm"),await load("bundle.json"));
+  const digest = canvas.match(/<canvas data-base-scene="([a-f0-9]{64})"/)?.[1];
+  assert(digest, "invalid base.bemesh marker");
+  assert((await stat(join(dir,"base.bemesh"))).size <= sceneLimit,"oversized base.bemesh");
+  const bytes = await load("base.bemesh");
+  assert.equal(createHash("sha256").update(bytes).digest("hex"),digest,"base.bemesh digest mismatch");
+  console.log("base.bemesh: bytes=%d sha256=%s",bytes.length,digest);
+  return bakedGeometry(bytes);
+}
+const {vertices, maxLayer, behavior} = await initialScene();
+const sprites = canvas.includes(" data-sprites ");
+if (identity.game) {
+  assert.match(html,/<title>[^<]+<\/title>/);
+  console.log("Project: %s version=%s build=%s",identity.applicationId,identity.appVersion,identity.appBuild);
+  const bytes=await load("gameplay.wasm");
+  assert(bytes.length<=32*1024*1024);
+  assert.equal(createHash("sha256").update(bytes).digest("hex"),identity.game);
+  const {createGame}=await import(pathToFileURL(join(dir,"game.mjs")));
+  const session=await createGame(bytes,sprites);
+  const out=new Float32Array(68);
+  try {
+    for (const value of [1,2,3,4,0]) session.speed(value);
+    session.frame(0,0,out);
+    assert(out.every(Number.isFinite));
+    if (sprites) {
+      const [,w,h] = canvas.match(/<canvas [^>]*width="(\d+)" height="(\d+)"/);
+      const batch = new Float32Array(8192);
+      const count = session.batch(Number(w),Number(h),batch);
+      assert.deepEqual([...batch.slice(0,4)],[0.5,0.5,1,1],"first sprite must cover the screen");
+      console.log("Wang sprites ABI OK: gameplay.wasm bytes=%d level=%d sprites=%d",bytes.length,out[3],count);
+    } else console.log("Wang project ABI OK: gameplay.wasm bytes=%d score=%d targets=%d",bytes.length,out[1],out[3]);
+  } finally {session.close();}
+}
+const embedded = decodeTexture(await load("base.betex"));
+if (sprites) checkAtlas(embedded);
+checkEmbedded(maxLayer, embedded, config);
+const {width, height, layers} = embedded;
+const clips = decodeBank(await load("base.beaudio"));
+assert(vertices.length <= 65536 * 33, "too many triangles");
+assert(vertices.every(value => Math.abs(value) <= 16777215), "geometry outside GPU stream bounds");
+const colors = new Set();
+let animated = 0;
+for (let i = 0; i < vertices.length; i += 11) {
+  const color = vertices[i + 6];
+  assert(Number.isInteger(color) && color >= 0 && color <= 0xffffff);
+  colors.add(color);
+  if (material(vertices[i + 10]) & 1) animated++;
+}
+console.log("Wang scene OK: triangles=%d animated=%d colors=%d texture=%dx%dx%d cues=%d states=%d",
+  vertices.length / 33, animated / 3, colors.size, width, height, layers, clips.length, behavior?.rows.size ?? 0);

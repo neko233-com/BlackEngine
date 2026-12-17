@@ -1,0 +1,137 @@
+// Nine-slice UI composition. The source RGB and straight alpha are read-only,
+// and must not alias the destination. No depth or global canvas state changes.
+import "../core/image.wang" as image;
+import "slice.wang" as slice;
+@version("1")
+
+pub class Clip {
+    x: int64;
+    y: int64;
+    w: int64;
+    h: int64;
+}
+
+pub fn clip(x: int64, y: int64, w: int64, h: int64) -> Clip {
+    return new Clip { x: x, y: y, w: w, h: h };
+}
+
+fn valid(img: image.Image) -> bool {
+    return img.w >= 1 && img.w <= 32768 && img.h >= 1 && img.h <= 32768 &&
+        img.w * img.h * 3 == img.rgb.Len();
+}
+
+fn coordinate(value: int64) -> bool {
+    return value >= -1000000000 && value <= 1000000000;
+}
+
+fn alpha_at(mask: List<int64>, pixel: int64) -> int64 {
+    if (mask.Len() == 0) { return 255; }
+    return image.clamp_byte(mask.Get(pixel as int32));
+}
+
+fn nearest(dst: image.Image, src: image.Image, mask: List<int64>, opacity: int64,
+           x: int64, y: int64, pixel: int64) -> bool {
+    let a = (alpha_at(mask, pixel) * opacity + 127) / 255;
+    if (a == 0) { return false; }
+    let i = (pixel * 3) as int32;
+    image.blend(dst, x, y, image.clamp_byte(src.rgb.Get(i)), image.clamp_byte(src.rgb.Get(i + 1)),
+        image.clamp_byte(src.rgb.Get(i + 2)), a);
+    return true;
+}
+
+// Sample at destination pixel centers. Clamp to this region, not the entire
+// atlas, so a stretched panel never reads from its adjacent border.
+fn sample(pos: int64, extent: int64, pixels: int64) -> int64 {
+    let q = ((2 * pos + 1) * extent * 128 + pixels / 2) / pixels - 128;
+    return Math.Imax(0, Math.Imin(q, (extent - 1) * 256));
+}
+
+// Q8 fractions -> four Q16 weights. Multiplying weights by opacity before
+// normalizing RGB prevents hidden texel colors bleeding across transparent edges.
+fn linear(dst: image.Image, src: image.Image, mask: List<int64>, opacity: int64,
+          x: int64, y: int64, u: int64, v: int64) -> bool {
+    let dx = u % 256;
+    let dy = v % 256;
+    let tl = (v / 256) * src.w + u / 256;
+    if (dx == 0 && dy == 0) { return nearest(dst, src, mask, opacity, x, y, tl); }
+    var tr = tl;
+    var bl = tl;
+    if (dx > 0) { tr += 1; }
+    if (dy > 0) { bl += src.w; }
+    let br = bl + tr - tl;
+    let a = (256 - dx) * (256 - dy) * alpha_at(mask, tl);
+    let b = dx * (256 - dy) * alpha_at(mask, tr);
+    let c = (256 - dx) * dy * alpha_at(mask, bl);
+    let d = dx * dy * alpha_at(mask, br);
+    let total = a + b + c + d;
+    let coverage = (total * opacity + 8355840) / 16711680;
+    if (coverage == 0) { return false; }
+    let target = (y * dst.w + x) * 3;
+    var i: int64 = 0;
+    while (i < 3) {
+        let sum = a * image.clamp_byte(src.rgb.Get((tl * 3 + i) as int32)) +
+            b * image.clamp_byte(src.rgb.Get((tr * 3 + i) as int32)) +
+            c * image.clamp_byte(src.rgb.Get((bl * 3 + i) as int32)) +
+            d * image.clamp_byte(src.rgb.Get((br * 3 + i) as int32));
+        let color = (sum + total / 2) / total;
+        let index = (target + i) as int32;
+        let background = dst.rgb.Get(index);
+        dst.rgb.Set(index, (color * coverage + background * (255 - coverage)) / 255);
+        i += 1;
+    }
+    return true;
+}
+
+// Returns the number of composited pixels; -1 means invalid arguments.
+// An empty region list (including the 4096-region guard) is a no-op.
+pub fn draw_masked(dst: image.Image, src: image.Image, settings: slice.Settings,
+                   x: int64, y: int64, w: int64, h: int64,
+                   mask: List<int64>, opacity: int64, bounds: Clip) -> int64 {
+    if (!valid(dst) || !valid(src) || !slice.valid(settings, src.w, src.h) ||
+        (mask.Len() != 0 && mask.Len() != src.w * src.h) || opacity < 0 || opacity > 255 ||
+        !coordinate(x) || !coordinate(y) || w < 1 || h < 1 || w > 32768 || h > 32768 ||
+        !coordinate(bounds.x) || !coordinate(bounds.y) || !coordinate(bounds.w) || !coordinate(bounds.h) ||
+        bounds.w < 0 || bounds.h < 0) { return -1; }
+    let left = Math.Imax(0, bounds.x);
+    let top = Math.Imax(0, bounds.y);
+    let right = Math.Imin(dst.w, bounds.x + bounds.w);
+    let bottom = Math.Imin(dst.h, bounds.y + bounds.h);
+    if (opacity == 0 || right <= left || bottom <= top || x >= right || y >= bottom ||
+        x + w <= left || y + h <= top) { return 0; }
+    let regions = slice.regions(settings, src.w, src.h, w, h);
+    var n: int64 = 0;
+    var i: int32 = 0;
+    while (i < regions.Len()) {
+        let r = regions.Get(i);
+        i += 1;
+        let start_x = x + r.x;
+        let start_y = y + r.y;
+        let limit_x = Math.Imin(right, start_x + r.w);
+        let limit_y = Math.Imin(bottom, start_y + r.h);
+        let point = settings.point || (r.sw == r.w && r.sh == r.h);
+        var yy = Math.Imax(top, start_y);
+        while (yy < limit_y) {
+            let row = r.sy + ((yy - start_y) * 2 + 1) * r.sh / (2 * r.h);
+            let v = r.sy * 256 + sample(yy - start_y, r.sh, r.h);
+            var xx = Math.Imax(left, start_x);
+            while (xx < limit_x) {
+                if (point) {
+                    let column = r.sx + ((xx - start_x) * 2 + 1) * r.sw / (2 * r.w);
+                    if (nearest(dst, src, mask, opacity, xx, yy, row * src.w + column)) { n += 1; }
+                } else {
+                    let u = r.sx * 256 + sample(xx - start_x, r.sw, r.w);
+                    if (linear(dst, src, mask, opacity, xx, yy, u, v)) { n += 1; }
+                }
+                xx += 1;
+            }
+            yy += 1;
+        }
+    }
+    return n;
+}
+
+pub fn draw(dst: image.Image, src: image.Image, settings: slice.Settings,
+            x: int64, y: int64, w: int64, h: int64) -> int64 {
+    let mask: List<int64> = List.New();
+    return draw_masked(dst, src, settings, x, y, w, h, mask, 255, clip(0, 0, dst.w, dst.h));
+}

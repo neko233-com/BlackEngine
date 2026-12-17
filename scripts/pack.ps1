@@ -17,9 +17,9 @@ if (-not $Version) {
     $Version = $m.Groups[1].Value
 }
 
-. "$PSScriptRoot/guard.ps1"
+. (Join-Path $root 'tools/wang.ps1')
 $wang = Get-Wang
-if ($Version -notmatch '^[0-9a-zA-Z][0-9a-zA-Z.+-]*$') { throw "Invalid package version: $Version" }
+if ($Version -notmatch '\A[0-9]+(\.[0-9]+){2}(-[a-zA-Z0-9.-]+)?\z') { throw "Invalid version: $Version" }
 
 $dist = Join-Path $root "dist"
 $pkgName = "blackengine-$Version-windows-x64"
@@ -37,28 +37,22 @@ $run = New-BeRunCache
 Push-Location $root
 try {
     "pack: $pkgName"
-    New-Item -ItemType Directory -Force -Path $dist | Out-Null
+    # Each invocation packages only freshly produced files, never an older stage.
+    if ((Get-Item -LiteralPath $dist -ErrorAction SilentlyContinue).LinkType) { throw "Unsafe dist directory" }
     $stage = Join-Path $run.FullName $pkgName
+    New-Item -ItemType Directory -Force -Path $dist | Out-Null
+    if ((Get-Item -LiteralPath (Join-Path $root "build") -ErrorAction SilentlyContinue).LinkType) { throw "Unsafe build directory" }
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
     foreach ($e in $entries) {
         $src = Join-Path $root $e.Src
         $out = Join-Path $run.FullName $e.Out
-        $reason = $null
+        # Only the interactive studio explicitly requests VM for its Win32 FFI.
+        # A native build error must never cause another entry to change backend.
         $backend = $e.Backend ?? 'native'
         "  $($e.Src) backend=$backend"
-        try {
-            Invoke-BeProcess $wang @('build-bin', $src, '--backend', $backend, '--no-plugins', '-o', $out) 600 |
-                ForEach-Object {
-                    if ($_ -match 'AOT does not support |not available') { $reason = $_ }
-                    "  $_"
-                }
-        } catch {
-            if ($backend -ne 'native' -or !$reason -or $_.Exception.Message -notmatch 'failed with exit code') { throw }
-            "[blocked] native AOT for $($e.Src): $reason"
-            "[fallback] rebuilding with --backend vm (explicit, not silent)"
-            Invoke-BeProcess $wang @('build-bin', $src, '--backend', 'vm', '--no-plugins', '-o', $out) 600
-        }
+        Invoke-BeProcess $wang @('build-bin', $src, '--backend', $backend, '--no-plugins', '-o', $out) 600 |
+            ForEach-Object { "  $_" }
         $exe = Get-ChildItem -LiteralPath $out -Filter *.exe | Select-Object -First 1
         if (-not $exe) { throw "no exe produced for $($e.Src)" }
         Copy-Item -LiteralPath $exe.FullName -Destination (Join-Path $stage $e.Exe)
@@ -96,7 +90,7 @@ try {
         "  $desktop"
     }
     finally { Pop-Location }
-    if (!($hub -like 'blackengine *')) { throw "hub did not report version: $hub" }
+    if ("$hub".Trim() -cne "blackengine $Version") { throw "Version mismatch: expected $Version, got $hub" }
     "  smoke  $hub"
 
     Copy-Item -LiteralPath $archive -Destination $zip -Force

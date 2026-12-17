@@ -1,0 +1,1 @@
+Bind a single canonical project-relative source to the graph's resolved main slot. Reject a missing or misbound entry before staging. Mesh data is cooked, not raw editable project JSON. Keep standalone graph authoring separate. Never include project Editor code in a Player. Track combinations separately from launches.

@@ -12,7 +12,7 @@
 1. 取 `sc.entities` 中 `visible == true` 的实体，按 `mesh.indices` 拆三角形；
    顶点经实体 `mat4_trs` 变换到世界空间（世界坐标写入顶点缓冲，
    投影交给 GPU 的 UBO）。
-2. `viewProj` 用 Vulkan NDC 口径：正交投影，x 向右、y 向下，z 折叠到 0.5。
+2. `viewProj` 由相机位置、目标、上方向和垂直 FOV、宽高比、近远面生成。使用透视投影，翻转 Y，裁剪空间深度范围为 [0,w]。软件对照先做齐次裁剪、再做透视除法。非法相机返回错误。
    矩阵以 IEEE-754 binary32 位型写入 UBO（`f32_bits`），
    和 `vulkan.wang` 的 `draw_ubo_probe` 同一手法。
 3. 顶点格式 `vec4 pos (location 0) + vec2 uv (location 1)`，stride 24。
@@ -47,7 +47,9 @@ $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 & $w test tests\gpu_scene.test.wang -j 1 --native
 ```
 
-## 3. 实测数字（本机 RTX 2080 SUPER / Vulkan 1.4.341，64×48）
+## 3. 旧正交路径历史数据（RTX 2080 SUPER / Vulkan 1.4.341，64×48）
+
+当前透视路径的验收命令为 `pwsh -NoProfile -File scripts/verify-native-frame.ps1`；见 [当前基准](visual-verification.md)。以下历史数据不作为新路径的期望值。
 
 场景：2 个可见三角形（albedo `0xDC3030` 红、`0x3030DC` 蓝）+ 1 个 `visible=false`
 的绿色三角形（用于验证可见性过滤）。输入 `(state, dt)` 纯函数：无墙钟、无随机。
@@ -86,9 +88,7 @@ $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 
 ## 5. 边界 / 阻塞
 
-- **[blocked] 深度附件**：本机 Vulkan 深度 image 路径失败（C 参考实现同样失败），
-  因此不创建 depth attachment、不做深度测试/写入。多三角形重叠时的像素归属
-  由绘制顺序决定；验收场景刻意不重叠。不要尝试在此路径恢复深度。
+- **[planned] 场景深度附件**：独立 D32 探针已跑通，但场景 pass 仍不做深度测试/写入；重叠三角形由绘制顺序决定。
 - 不写 swapchain present：结果落在两张离屏 image，通过回读对照；
   WSI 只用于断言窗口/swapchain 可创建。
 - 后处理目前只有 tonemap；bloom / blur / 色彩分级未做（CPU 侧见

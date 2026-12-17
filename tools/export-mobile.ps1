@@ -1,0 +1,67 @@
+#requires -Version 7.5
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Project,
+    [Parameter(Mandatory)][ValidateSet('apk','aab','ios',IgnoreCase=$false)][string]$Format
+)
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+. "$PSScriptRoot/export-staging.ps1"
+
+function Require-Entry([string]$name,[bool]$present=$true) {
+    $item=$archive.GetEntry($name)
+    if (($null -ne $item) -ne $present -or ($present -and !$item.Length)) {
+        throw "Unexpected package content: $name"
+    }
+}
+function Read-Entry([string]$name,[Text.Encoding]$encoding=[Text.Encoding]::UTF8) {
+    Require-Entry $name
+    $item=$archive.GetEntry($name)
+    if ($item.Length -gt 16MB) { throw "Oversize package record: $name" }
+    $reader=[IO.StreamReader]::new($item.Open(),$encoding,$false)
+    try { $reader.ReadToEnd() } finally { $reader.Dispose() }
+}
+function Confirm-MobileArchive {
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($item in $archive.Entries) {
+        if (!$seen.Add($item.FullName) -or $item.FullName -match '\.wasm$') { throw 'Duplicate or non-native package entry' }
+    }
+    $enabled=$null -ne $post -and $post.enabled
+    if ($Format -eq 'ios') {
+        $record='player-identity.json'
+        foreach ($file in 'default.bemesh','Player.swift','Player.metal') { Require-Entry "Player/$file" }
+        foreach ($file in 'Post.swift','Post.metal') { Require-Entry "Player/$file" $enabled }
+        if (((Read-Entry 'project.yml') -cmatch '(?m)^\s*SWIFT_ACTIVE_COMPILATION_CONDITIONS:.*\bBE_POST\b') -ne $enabled) {
+            throw 'Unexpected iOS post setting'
+        }
+    } else {
+        $prefix=$Format -eq 'aab' ? 'base/' : ''
+        $record=$prefix+'assets/player.identity.json'
+        foreach ($file in 'assets/base.bemesh','lib/x86_64/libblackengine.so','lib/arm64-v8a/libblackengine.so') {
+            Require-Entry ($prefix+$file)
+        }
+        foreach ($file in 'assets/post.vert','assets/post.frag') { Require-Entry ($prefix+$file) $enabled }
+        $dex=Read-Entry ($prefix ? 'base/dex/classes.dex' : 'classes.dex') ([Text.Encoding]::Latin1)
+        if ($dex.Contains('Lcom/blackengine/player/PostPass;') -ne $enabled -or
+            $dex.Contains('PostProbe') -or $dex.Contains('android/webkit/WebView')) { throw 'Unexpected Android player code' }
+    }
+    $actual=& "$PSScriptRoot/player-identity.ps1" -Identity ((Read-Entry $record) | ConvertFrom-Json -AsHashtable -DateKind String)
+    foreach ($key in $identity.Keys) {
+        if ([string]$actual[$key] -cne [string]$identity[$key]) { throw "Package identity mismatch: $key" }
+    }
+}
+Invoke-LocalExport $Project $Format {
+    $target=$Format -eq 'ios' ? 'ios' : 'android'
+    $entry=$Format -eq 'ios' ? 'BlackEngine-iOS.zip' : "blackengine-game.$Format"
+    $options=@()
+    if ($Format -eq 'aab') { $options+='-AppBundle' }
+    $log=& pwsh -NoProfile -File "$PSScriptRoot/player.ps1" $target -Project $Project -OutDir $stage @options 2>&1
+    if ($LASTEXITCODE) { throw "Local $Format build failed. Check the project, SDK and build tools with tools/player.ps1 $target." }
+    Check-Stage
+    if (@(Get-ChildItem -LiteralPath $stage -Force).Count -ne 1) { throw 'Expected exactly one mobile output' }
+    $archive=[IO.Compression.ZipFile]::OpenRead("$stage/$entry")
+    try { Confirm-MobileArchive } finally { $archive.Dispose() }
+    $backend=$Format -eq 'ios' ? 'metal' : 'gles3'
+    [ordered]@{platform=$Format;backend=$backend;localOnly=$true;output=$dest;entry=$entry
+        applicationId=$identity.applicationId;post=$post;sha256=(Get-FileHash -LiteralPath "$stage/$entry").Hash} | ConvertTo-Json -Compress
+}

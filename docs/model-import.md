@@ -1,5 +1,7 @@
 # 3D 模型导入
 
+下文介绍 Wang 加载器。要把 .glb 放进 Player、模板或热更新包，请用[离线静态模型导入](static-models.md)，两条路径支持的子集不同。
+
 实现：`src/scene/obj_loader.wang`。状态口径见 `docs/unity-parity.md`。
 
 ## 1. OBJ（首个格式）

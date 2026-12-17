@@ -1,0 +1,17 @@
+## Project gameplay ABI v1
+
+Root supplies tools/player.ps1 <target> -Project <dir> and a ready-made build/game3d project (via tools/templates.ps1 -Action Create -Id demo3d -ScenePreset gameplay -Project <dir>). Builds use -BaseScene and new -Game switch to each low-level packer. The project graph assets/game.graph.json (main and night groups) includes 1 moving GLB plus 3 collectible objects. No behavior table. Existing display, icon, audio, updates and signing options still apply. Do not change non-game presentation.
+
+## Common host interface
+
+For -Game only, append to Wang2cpp generated translation unit with: & "$root/tools/emit-game.ps1" -Unit $unitPath. Root supplies this script. It defines BE_PROJECT_GAME 1 and the following extern "C" functions in global namespace, visible in subsequent host code. AFTER w_init_globals() allocate once per render session via void* BEGameCreate(void); call void BEGameDestroy(void* game); on teardown. int32_t BEGameFrame(void* game, int32_t ticks, int32_t buttons, float* out68); returns 1 success, 0 error (no exceptions across ABI), accepts ticks 0..8 at 60 Hz; 0 = query, no movement. Buttons bitmask held: 1 left (A), 2 right (D), 4 forward (W, -Z), 8 back (S,+Z), 16 Q, 32 E, 64 pickup (Space), 128 reset (R). Retain short taps until at least one step. Do not tick in background. Mobile: provide touch controls, e.g. drag left half from touch origin, tap right half pickup, consider restart and camera. Desktop: WASD, arrows, Q/E, Space and R. Do not synthesize gameplay in host. All tester scripts can reference the project via -Project path.
+
+## GPU
+
+BE2 code = actor * 1024 + material. actor=0 normal old code 0,1,256..515. actor=1..16 MUST use material=256..515 (including aliases 256 and 263); NO 0/1 with actors. Still exact integer and identical raw code across triangle. Layer/flags decoded only from material remainder. Scene validators accept this range on all profiles. For non-game presentation use identity actor transforms (allow Live, reference poses). No header changes.
+
+Game frame out68 = 17 vec4 in order. element 0 = [cameraYawRadians, score, flash(0..1), targetCount]; elements 1..16 = [offsetX,offsetY,offsetZ,yawRadians], yaw 100 means invisible (clip vertex offscreen), default zero. For actor>0 add its yaw to existing angle around pivot, rotate normals too; add world offset after existing pivot/spin/lift. ALL objects then yaw(world, cameraYaw) around world origin before VP, not lighting normals. Same yaw formula as existing shaders. Player slot 1 centered locally at [0,0.13,0], targets slots 2..4 use local coordinates around the origin, rest decor actor 0. WANG sets absolute offsets for these slots. At reset: score 0, slot 1 x=0; after 24 right ticks slot 1 x=1.92; pickup causes score 1 and slot 2.w=100. Test via deterministic probes in addition to real window/input. Preserve game instance when swapping scene. Do not stop validating signed content.
+
+## Verification
+
+Build command from BlackEngine: pwsh -NoProfile -File tools/player.ps1 windows -Project build/game3d -VerifyInstall (likewise android; web omit VerifyInstall). Use unique build subdirectories for extra test fixtures. Keep main Game distributions in normal dist. All platforms own their own packaging and verification. Verify with real GPU reading pixels + user input in addition to ABI probes. Apple source-only until signed device validation.

@@ -1,0 +1,112 @@
+// Optional project code. Host ABI: one 17 x vec4 buffer per game instance.
+import fw;
+import "demo3d.wang" as game;
+@version("1")
+
+pub class Session {
+    state: game.State;
+    speed: int64;
+    poses: List<float64>;
+    skills: fw.SkillPlayer;
+    consumed: bool;
+}
+
+fn bindings() -> fw.SkillPlayer {
+    let p = fw.SkillNew();
+    Assert(fw.InputMaskBind(p.actions, 8, "down"));
+    Assert(fw.InputMaskBind(p.actions, 2, "right"));
+    Assert(fw.InputMaskBind(p.actions, 64, "cast"));
+    Assert(fw.InputSequence(p.actions, "surge", "down,right,cast", 30));
+    // Release is the fallback. Tap and charged release have higher priority.
+    let hop = fw.TimelineRead("tx/1 20\n1 0 0 20 hop 1\n2 1 0 20 cancel 0\n");
+    let dash = fw.TimelineRead("tx/1 12\n1 0 0 12 dash 1\n2 1 0 12 cancel 0\n");
+    let surge = fw.TimelineRead("tx/1 16\n1 0 0 16 surge 1\n2 1 2 16 cancel 0\n");
+    Assert(fw.SkillBind(p, 1, "tap", "cast", 2, 0, 0, 0, hop));
+    Assert(fw.SkillBind(p, 2, "release", "cast", 1, 0, 0, 0, hop));
+    Assert(fw.SkillBind(p, 3, "charge", "cast", 3, 0, 0, 24, dash));
+    Assert(fw.SkillBind(p, 4, "command", "surge", 4, 0, 0, 0, surge));
+    Assert(fw.SkillReady(p));
+    return p;
+}
+
+pub fn start(speed: int64) -> Session {
+    let poses: List<float64> = List.New();
+    while (poses.Len() < 68) { poses.Push(0.0); }
+    return new Session { state: game.initial_state(), speed: speed, poses: poses, skills: bindings(), consumed: false };
+}
+
+fn advance(session: Session, keys: int64) {
+    let p = session.skills;
+    // A command spends the whole press. Feed its release during the first
+    // locked recovery tick so even a long hold cannot trigger a second dash.
+    var mask = keys;
+    if (keys < 64) { session.consumed = false; }
+    if (session.consumed) { mask -= 64; }
+    Assert(fw.SkillFrame(p, 1, mask));
+    let x = (keys / 2) % 2 - keys % 2;
+    let z = (keys / 8) % 2 - (keys / 4) % 2;
+    let orbit = (keys / 32) % 2 - (keys / 16) % 2;
+    let inp = game.input(x as float64, z as float64, orbit as float64, fw.InputPressed(p.actions, "cast"));
+    let s = game.step(session.state, inp, 1.0 / 60.0);
+    if (fw.SkillStarted(p) == p.actions.tick) {
+        let id = fw.SkillActive(p);
+        if (id == 3) { s.px += 1.92; }
+        if (id == 4) {
+            s.px += 2.40;
+            session.consumed = true;
+        }
+        if (s.px > 3.1) { s.px = 3.1; }
+    }
+    session.state = s;
+}
+
+fn lift(p: fw.SkillPlayer) -> float64 {
+    let id = fw.SkillActive(p);
+    if (id == 1 || id == 2) {
+        let age = p.actions.tick - fw.SkillStarted(p);
+        var height = 0.65;
+        if (id == 2) { height = 0.95; }
+        return height * Math.Sin(3.14159265 * ((age + 1) as float64) / 21.0);
+    }
+    if (p.actions.mask >= 64 && fw.InputHeld(p.actions, "cast") >= 24) { return 0.35; }
+    return 0.0;
+}
+
+fn set_pose(out: List<float64>, slot: int64, x: float64, y: float64, z: float64, angle: float64) {
+    let i = slot * 4;
+    out.Set(i as int32, x);
+    out.Set((i + 1) as int32, y);
+    out.Set((i + 2) as int32, z);
+    out.Set((i + 3) as int32, angle);
+}
+
+pub fn frame(session: Session, ticks: int64, keys: int64) -> List<float64> {
+    if (ticks > 0) {
+        if (keys >= 128) {
+            session.state = game.initial_state();
+            session.skills = bindings();
+            session.consumed = false;
+        } else {
+            var left = ticks * session.speed;
+            while (left > 0) {
+                advance(session, keys);
+                left -= 1;
+            }
+        }
+    }
+    let s = session.state;
+    let out = session.poses;
+    let count: int64 = s.targets.Len() as int64;
+    Assert(count <= 15);
+    set_pose(out, 0, s.cam_yaw, s.score as float64, s.flash * 2.0, count as float64);
+    set_pose(out, 1, s.px, s.py + lift(session.skills), s.pz, 0.35 * Math.Sin(s.yaw));
+    var i: int64 = 0;
+    while (i < count) {
+        let t = s.targets.Get(i as int32);
+        var angle = 0.0;
+        if (t.taken) { angle = 100.0; }
+        set_pose(out, 2 + i, t.x, t.y, t.z, angle);
+        i += 1;
+    }
+    return out;
+}

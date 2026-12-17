@@ -1,0 +1,132 @@
+#requires -Version 7.5
+# Additional compatibility check for trusted local gameplay, not a sandbox.
+using namespace System.Security.Cryptography
+using namespace System.Collections.Generic
+param([Parameter(Mandatory)][string]$Source,[switch]$DigestOnly,[string]$PackageRoot)
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+$base=Get-Item -LiteralPath $Source -Force
+if (!$base.PSIsContainer -or $base.LinkType) { throw 'Expected a local source directory' }
+$pending=[Stack[IO.DirectoryInfo]]::new()
+$pending.Push($base)
+$files=[SortedDictionary[string,IO.FileInfo]]::new([StringComparer]::Ordinal)
+$size=0L
+$count=0
+while ($pending.Count) {
+    foreach ($child in $pending.Pop().EnumerateFileSystemInfos()) {
+        $count++
+        if ($count -gt 4096) { throw 'Too many gameplay source entries' }
+        if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint -or (Get-Item -Force -LiteralPath $child.FullName).LinkType) {
+            throw "Linked source: $($child.Name)"
+        }
+        if ($child -is [IO.DirectoryInfo]) { $pending.Push($child);continue }
+        if ($child.Extension -cne '.wang') { continue }
+        $name=[IO.Path]::GetRelativePath($base.FullName,$child.FullName).Replace('\','/')
+        $size+=$child.Length
+        if ($name -cmatch '[\x00-\x1f]' -or $child.Length -gt 2097152 -or $size -gt 8388608) { throw 'Oversize or invalid gameplay source' }
+        $files.Add($name,$child)
+    }
+}
+if (!$files.ContainsKey('gameplay.wang')) { throw 'No gameplay.wang in source root' }
+$fw=$null
+$generated=$null
+if ($PackageRoot) {
+    $root=(Get-Item -LiteralPath $PackageRoot -Force).FullName
+    $relative=[IO.Path]::GetRelativePath($root,$base.FullName).Replace('\','/')
+    if ($relative -cnotin 'src','src/project') { throw 'Reload source does not belong to package root' }
+    $fw=& "$PSScriptRoot/stage-framework.ps1" -Project $root -Snapshot
+    if ($relative -ceq 'src' -and ($files.ContainsKey('damage_binding.wang') -or [IO.Path]::Exists("$root/assets/damage.prefab"))) {
+        $generated=& "$PSScriptRoot/stage-damage-prefab.ps1" -Project $root -SourceDirectory $base.FullName -RequireBinding
+    }
+}
+$utf=[Text.UTF8Encoding]::new($false,$true)
+function Sha([byte[]]$Bytes) { [Convert]::ToHexStringLower([SHA256]::HashData($Bytes)) }
+$tree=[Text.StringBuilder]::new()
+$shape=[Text.StringBuilder]::new('BE-game-schema/1')
+function Add-Source([string]$Name,[byte[]]$Bytes,[string]$Directory,[switch]$Dependency) {
+    [void]$tree.Append($Name).Append(':').Append((Sha $Bytes)).Append([char]10)
+    if ($DigestOnly) { return }
+    $text=$utf.GetString($bytes).TrimStart([char]0xfeff)
+    # Only simple data classes and ordinary literals. No native handles or tasks
+    # that could outlive their originating module. Wang is still type checked.
+    $pattern='//[^\n]*|/\*(?>[^*]+|\*(?!/))*\*/|\b[rb]#*"|"(?:[^"\\]|\\.)*"|/\*|"'
+    $clean=[regex]::Replace($text,$pattern,[Text.RegularExpressions.MatchEvaluator]{
+        param($m)
+        $v=$m.Value
+        if ($v.StartsWith('//')) { return ' ' }
+        if ($v.StartsWith('/*') -and $v.Length -ge 4 -and !$v.Substring(2).Contains('/*')) { return ' ' }
+        $literal=$v -creplace '\{[a-zA-Z_][a-zA-Z0-9_.]*(?:\.Len\(\))?\}',''
+        if ($v.Length -lt 2 -or !$v.StartsWith('"') -or $literal -match '(?<!\\)[{}]') {
+            throw "Unsupported literal or comment in reload source: $Name"
+        }
+        return $v
+    })
+    $plain=[regex]::Replace($clean,'"(?:[^"\\]|\\.)*"','""')
+    if ($plain -cmatch '\b(?:extern|ptr|Ptr|unsafe|async|await|task|Task|Thread|thread|channel|Channel|spawn|hot|interface|enum|struct|type)\b') {
+        throw "Unsupported reload construct in $Name : $($Matches[0])"
+    }
+    # A function-local var can start in column zero. Conversely, indentation
+    # or a preceding declaration must not hide a mutable module global.
+    $depth=0
+    foreach ($token in [regex]::Matches($plain,'[{}]|\bvar\b')) {
+        if ($token.Value -ceq '{') { $depth++ }
+        elseif ($token.Value -ceq '}') {
+            $depth--
+            if ($depth -lt 0) { throw "Unbalanced reload source: $Name" }
+        } elseif (!$depth) { throw "Mutable reload global in $Name" }
+    }
+    if ($depth) { throw "Unbalanced reload source: $Name" }
+    [void]$shape.Append('file:').Append($Name).Append([char]10)
+
+    $imports=[regex]::Matches($clean,'(?m)^\s*import\s+(?:"(?<path>[a-zA-Z0-9_./-]+\.wang)"|(?<lib>[a-zA-Z0-9_]+))(?:\s+as\s+[a-zA-Z0-9_]+)?\s*;')
+    if ($imports.Count -ne [regex]::Matches($plain,'\bimport\b').Count) { throw "Unsupported reload import: $Name" }
+    foreach ($m in $imports) {
+        $rel=$m.Groups['path'].Value
+        if ($rel) {
+            $target=[IO.Path]::GetFullPath($rel,$Directory)
+            if ($Dependency) {
+                $local=[IO.Path]::GetRelativePath($fw.Root,$target)
+                if ($fw.Files.Keys -cnotcontains $local) { throw "Reload import outside framework sources: $rel" }
+            } else {
+                $local=[IO.Path]::GetRelativePath($base.FullName,$target).Replace('\','/')
+                if (!$files.ContainsKey($local)) { throw "Reload import outside project sources: $rel" }
+            }
+        } elseif ($m.Groups['lib'].Value -ceq 'fw') {
+            if ($Dependency -or !$fw) { throw 'Unsupported package for live code: fw requires an installed project copy and cannot import itself' }
+        } elseif ($m.Groups['lib'].Value -cnotin 'fs','datetime','cron') { throw 'Unsupported package for live code' }
+        [void]$shape.Append($m.Value.Trim()).Append([char]10)
+    }
+    $classes=[regex]::Matches($plain,'\bclass\s+[A-Za-z_][A-Za-z0-9_]*\s*\{[^{}]*\}')
+    if ($classes.Count -ne [regex]::Matches($plain,'\bclass\b').Count) { throw "Unsupported reload class: $Name" }
+    foreach ($m in $classes) {
+        [void]$shape.Append([regex]::Replace($m.Value,'\s+',' ')).Append([char]10)
+    }
+}
+foreach ($pair in $files.GetEnumerator()) {
+    $bytes=[IO.File]::ReadAllBytes($pair.Value.FullName)
+    if ($bytes.Length -ne $pair.Value.Length) { throw 'Gameplay changed while reading' }
+    if ($pair.Key -ceq 'damage_binding.wang') {
+        # Project snapshot uses effective source; a fresh stage must match it
+        # byte-for-byte. Do not transplant a pool with obsolete creation data.
+        if ($null -ne $generated) { $bytes=$utf.GetBytes($generated) }
+        [void]$shape.Append('binding:').Append((Sha $bytes)).Append([char]10)
+    }
+    Add-Source $pair.Key $bytes $pair.Value.DirectoryName
+}
+$fileCount=$files.Count
+if ($fw) {
+    # Project and dependency paths are distinct namespaces. The version comes
+    # from the normalized package metadata, not platform-specific TOML bytes.
+    $header='package:fw:'+$fw.Version
+    [void]$tree.Append($header).Append([char]10)
+    [void]$shape.Append($header).Append([char]10)
+    $names=[string[]]$fw.Files.Keys
+    [array]::Sort($names,[StringComparer]::Ordinal)
+    foreach ($name in $names) {
+        Add-Source "fw/$name" $fw.Files[$name] $fw.Root -Dependency
+    }
+    $fileCount+=$names.Length
+}
+$result=[ordered]@{Digest=(Sha $utf.GetBytes($tree.ToString()));Files=$fileCount}
+if (!$DigestOnly) { $result.Schema=Sha $utf.GetBytes($shape.ToString()) }
+$result

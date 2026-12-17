@@ -1,0 +1,111 @@
+package com.blackengine.player;
+
+/** One Wang instance per Activity. Kept across EGL resets, pauses and BE2 / BE4 generations. */
+final class PlayerGame {
+    static final int LEFT=1, RIGHT=2, FORWARD=4, BACK=8, CCW=16, CW=32, PICKUP=64, RESET=128;
+    private static native int sprites(long game, int width, int height, java.nio.ByteBuffer batch);
+    private static native long create();
+    private static native boolean setSpeed(long game, int speed);
+    private static native void sample(long game, int ticks, int buttons, float[] output);
+    private static native void destroy(long game);
+
+    // The GL thread owns the session, fractional time and reusable uniform array.
+    private long handle, fraction;
+    long emitter;
+    int particleSpace;
+    private int speed;
+    final PlayerInput input = new PlayerInput(PlayerConfig.SPRITES, PlayerConfig.GAMEPAD_MAP, PlayerConfig.KEYBOARD_MAP);
+    final float[] poses = new float[17*4];
+    int buttons, lastButtons, ticks;
+    long steps;
+
+    void pointers(int mask) { input.pointers(mask); }
+
+    void open(boolean verify) {
+        if (handle != 0) return;
+        handle = create();
+        if (handle == 0) throw new IllegalStateException("Wang BEGameCreate failed");
+        if (PlayerConfig.PARTICLES) {
+            emitter = ParticleBatch.create();
+            if (emitter == 0) throw new IllegalStateException("Wang emitter initialization failed");
+            particleSpace = ParticleBatch.space(emitter);
+            if (particleSpace != ParticleBatch.mode() || (particleSpace != 2 && (particleSpace != 1 || PlayerConfig.SPRITES)))
+                throw new IllegalStateException("Invalid Wang particle space");
+        }
+        step(0,0);
+        if (verify && PlayerConfig.SPRITES) {
+            if (poses[4] != 64) throw new IllegalStateException("Wrong sprite spawn");
+            for (int i=0;i<3;i++) step(8,RIGHT);
+            if (Math.abs(poses[4]-82.4f)>0.1f) throw new IllegalStateException("Wrong sprite movement: " + state());
+            step(1,RESET);
+            if (poses[4] != 64) throw new IllegalStateException("Sprite reset failed");
+        } else if (verify) { // Explicit reference-project probe only; no assumed coordinates in ordinary builds.
+            expect(0f,0f,false);
+            for (int i=0;i<3;i++) step(8,RIGHT);
+            expect(1.92f,0f,false);
+            step(1,PICKUP);
+            expect(1.92f,1f,true);
+            step(1,RESET);
+            step(0,0);
+            expect(0f,0f,false);
+        }
+    }
+
+    // Called only by the renderer, never by the download or UI thread.
+    void setSpeed(int speed) {
+        if (!setSpeed(handle,speed)) throw new IllegalStateException("Wang BEGameSpeed failed");
+        if (PlayerConfig.PARTICLES) this.speed = speed;
+    }
+
+    // A tap may split a frame in two. Advance after each successful Wang
+    // sample so a reset or 2D level-up partway through a frame is respected.
+    void step(int count, int keys) {
+        sample(handle,count,keys,poses);
+        if (PlayerConfig.PARTICLES && !ParticleBatch.advance(emitter,count,keys,speed,poses[0]))
+            throw new IllegalStateException("Wang particle simulation failed");
+    }
+
+    int sprites(int width, int height, java.nio.ByteBuffer batch) {
+        int count = sprites(handle,width,height,batch);
+        if (count <= 0 || count > 1024) throw new IllegalStateException("Invalid Wang sprite batch");
+        return count;
+    }
+
+    private void expect(float x, float score, boolean hidden) {
+        if (Math.abs(poses[4]-x)>0.001f || poses[1]!=score || (poses[11]==100f)!=hidden)
+            throw new IllegalStateException("Reference Wang game probe failed " + state());
+    }
+
+    void advance(long elapsedNanos) {
+        fraction += Math.min(1_000_000_000L,Math.max(0,elapsedNanos))*60L;
+        ticks = Math.min(8,(int)(fraction/1_000_000_000L));
+        fraction %= 1_000_000_000L;
+        lastButtons = buttons;
+        if (ticks == 0) return; // Do not consume a tap before the first simulation tick.
+        int batch = input.consume();
+        buttons = batch & 255;
+        int held = batch >>> 8;
+        if (ticks > 1 && buttons != held) {
+            step(1,buttons);
+            step(ticks-1,held);
+        } else step(ticks,buttons);
+        steps += ticks;
+    }
+
+    String state() {
+        if (PlayerConfig.SPRITES) return "steps=" + steps + " buttons=" + buttons + " x=" + poses[4] +
+                " y=" + poses[6] + " tick=" + (int)poses[0] + " score=" + (int)poses[1] +
+                " status=" + (int)poses[2] + " level=" + (int)poses[3] + " hp=" + (int)poses[5] +
+                " kills=" + (int)poses[8] + " enemies=" + (int)poses[11] + " bullets=" + (int)poses[12];
+        return "steps=" + steps + " buttons=" + buttons + " x=" + poses[4] + " z=" + poses[6] +
+                " score=" + (int)poses[1] + " targets=" + (int)poses[3] + " hidden=" + (poses[11] == 100f) +
+                " camera=" + poses[0];
+    }
+
+    void close() {
+        if (PlayerConfig.PARTICLES && emitter != 0) ParticleBatch.destroy(emitter);
+        emitter = 0;
+        if (handle != 0) destroy(handle);
+        handle = 0;
+    }
+}

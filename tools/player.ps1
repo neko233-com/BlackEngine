@@ -1,0 +1,384 @@
+#requires -Version 7.5
+# Stage only engine sources. Never change the checkout to switch build profiles.
+param(
+    [Parameter(Mandatory,Position=0)][ValidateSet('windows','android','ios','web')][string]$Target,
+    [string]$Scene = "$PSScriptRoot/../assets/player.scene.json",
+    [string]$Graph,
+    [string]$Project,
+    [string]$IconSvg,
+    [string]$Device,
+    [ValidateRange(240,8192)][int]$Width=1920,
+    [ValidateRange(240,8192)][int]$Height=1080,
+    [switch]$Portrait,
+    [string]$OutDir,
+    [string]$UpdateUrl,
+    [string]$PublicKey,
+    [switch]$VerifyInstall,
+    [switch]$AppBundle,
+    [string]$Bundletool,
+    [switch]$PreviewOnly,
+    [switch]$WatchCode,
+    [switch]$EditorPlay,
+    [string]$Keystore,
+    [string]$KeyAlias,
+    [string]$Texture,
+    [string]$Audio,
+    [string]$AssetGroup,
+    [switch]$Bundle,
+    [string]$GraphicsBackend='auto',
+    [switch]$ReadbackOnly,
+    [string]$CompareProject
+)
+$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/wang.ps1"
+$root = Split-Path -Parent $PSScriptRoot
+$comparison=$PSBoundParameters.ContainsKey('CompareProject')
+if ($EditorPlay -and (!$WatchCode -or !$PreviewOnly -or !$Project -or $Target -ne 'windows')) {
+    throw 'EditorPlay requires a Windows -PreviewOnly -WatchCode -Project build'
+}
+if ($comparison) {
+    if ($Target -ne 'android' -or !$PreviewOnly -or !$Project -or !$CompareProject) {
+        throw 'CompareProject requires android -PreviewOnly -Project and a separate gameplay copy'
+    }
+    foreach ($key in $PSBoundParameters.Keys) {
+        if ($key -notin 'Target','Project','CompareProject','PreviewOnly','OutDir','Device','Width','Height','Portrait','AssetGroup') {
+            throw "Android comparison is offline and development-only; cannot combine with $key"
+        }
+    }
+    if (!$OutDir) { $OutDir="$root/build/android-preview/$([guid]::NewGuid().ToString('N'))" }
+    $OutDir=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
+    $previewId=& "$PSScriptRoot/android/preview/output.ps1" -OutDir $OutDir
+    $CompareProject=(Get-Item -LiteralPath $CompareProject -Force).FullName
+}
+if ($Target -eq 'windows') {
+    $operation = if ($ReadbackOnly) { 'scene-readback' } else { 'package' }
+    $graphics = & "$PSScriptRoot/windows/graphics.ps1" -Backend $GraphicsBackend -Operation $operation
+} elseif ($ReadbackOnly -or $PSBoundParameters.ContainsKey('GraphicsBackend')) {
+    throw 'Explicit graphics selection and hardware readback are Windows-only'
+}
+if ($ReadbackOnly) {
+    # Resolve assets only. No project source, hooks, installer or feed runs here.
+    foreach ($key in $PSBoundParameters.Keys) {
+        if ($key -notin 'Target','Project','Graph','Scene','AssetGroup','ReadbackOnly','GraphicsBackend') {
+            throw "ReadbackOnly cannot be combined with $key"
+        }
+    }
+    $sources = @($PSBoundParameters.Keys | Where-Object { $_ -in 'Scene','Graph','Project' })
+    if ($sources.Count -gt 1) { throw 'Readback requires just one scene, graph or project' }
+    $tint = ''
+    if ($Project -or $Graph) {
+        $plan = if ($Project) { & "$PSScriptRoot/project-graph.ps1" -Project $Project -AssetGroup $AssetGroup }
+                else { & "$PSScriptRoot/read-graph.ps1" -Graph $Graph -AssetGroup $AssetGroup }
+        $Scene=$plan.Selected.scene
+        $tint=$plan.Selected.rgb
+    } elseif ($AssetGroup -or $sources -contains 'Project' -or $sources -contains 'Graph') {
+        throw 'Readback requires a valid graph or project'
+    }
+    & $graphics.Entry -Scene $Scene -Tint $tint
+    return
+}
+if ($Bundletool -and !$AppBundle) { throw 'Bundletool requires -AppBundle' }
+if ($AppBundle -and ($Target -ne 'android' -or $VerifyInstall)) {
+    throw 'AppBundle requires android; use tools/android/test-app-bundle.ps1 for isolated split installation'
+}
+if ($WatchCode -and (!$Project -or !$PreviewOnly -or $Target -ne 'windows' -or $UpdateUrl -or $PublicKey -or $Bundle)) {
+    throw 'WatchCode requires a local Windows PreviewOnly game project'
+}
+if ($PreviewOnly -and !$comparison -and ($Target -ne 'windows' -or !$OutDir -or $VerifyInstall)) {
+    throw 'PreviewOnly requires a local Windows session or an Android comparison'
+}
+$sprites = $false
+$identity = $null
+$androidIdentity = @{}
+$pinnedGroup = $AssetGroup
+if ($PSBoundParameters.ContainsKey('Project')) {
+    if (!$Project) { throw 'Specify a project directory' }
+    foreach ($key in 'Graph','Scene','Audio','Texture') {
+        if ($PSBoundParameters.ContainsKey($key)) { throw "Project cannot be combined with $key" }
+    }
+    $folder = Get-Item -LiteralPath $Project -Force
+    if (!$folder.PSIsContainer -or $folder.LinkType) { throw 'Expected a local game directory' }
+    $Project = $folder.FullName
+    foreach ($name in 'blackengine.project.json','assets','assets/game.graph.json','src','src/gameplay.wang') {
+        if (![IO.Path]::Exists("$Project/$name")) { throw "Missing $name (create a gameplay project or add the Wang entry)" }
+        if ((Get-Item -LiteralPath "$Project/$name" -Force).LinkType) { throw "Unexpected link: $name" }
+    }
+    if ($Target -in 'android','ios','web') {
+        $postDigest=$null
+        $null=& "$PSScriptRoot/read-post-settings.ps1" -Project $Project -Digest ([ref]$postDigest)
+    }
+    $identity = & "$PSScriptRoot/player-identity.ps1" -Project $Project
+    $meta = Get-Content -LiteralPath "$Project/blackengine.project.json" -Raw | ConvertFrom-Json -AsHashtable -DateKind String
+    if ($meta.format -cne 'blackengine.project/1' -or $meta.graph -cne 'assets/game.graph.json') { throw 'Invalid BlackEngine project' }
+    if ($meta.Contains('gameplay') -and $meta.gameplay -cne 'src/gameplay.wang') { throw 'Invalid gameplay entry' }
+    $settings = & "$PSScriptRoot/read-game-settings.ps1" -Project $Project
+    $gamepadMap = & "$PSScriptRoot/gamepad-map.ps1" -Project $Project
+    $padFingerprint = (& "$PSScriptRoot/gamepad-map.ps1" -Map $gamepadMap) -join ','
+    if (![string]::Equals($settings.title,$identity.title,[StringComparison]::Ordinal)) { throw 'Project title changed while reading settings' }
+    $androidIdentity = @{Package=$identity.applicationId;Label=$identity.title;VersionCode=$identity.build;VersionName=$identity.version}
+    $sprites = $meta.template -ceq 'demo2d'
+    $keyboardMap = & "$PSScriptRoot/keyboard-map.ps1" -Project $Project -Sprites:$sprites
+    $keyboardFingerprint = $keyboardMap -join ','
+    if ($comparison) {
+        $pair=& "$PSScriptRoot/android/preview/read-pair.ps1" -Project $Project -CompareProject $CompareProject
+        $otherPost=$null
+        $null=& "$PSScriptRoot/read-post-settings.ps1" -Project $CompareProject -Digest ([ref]$otherPost)
+        if ($postDigest -cne $otherPost) { throw 'Android comparison requires matching assets/post.json files' }
+        $otherKeys = & "$PSScriptRoot/keyboard-map.ps1" -Project $CompareProject -Sprites:$sprites
+        if ($keyboardFingerprint -cne ($otherKeys -join ',')) {
+            throw 'Android comparison requires matching keyboard bindings'
+        }
+        $otherMap = & "$PSScriptRoot/gamepad-map.ps1" -Project $CompareProject
+        if ($padFingerprint -cne ((& "$PSScriptRoot/gamepad-map.ps1" -Map $otherMap) -join ',')) {
+            throw 'Android comparison requires matching gamepad bindings'
+        }
+        if ($pair.applicationId -cne $identity.applicationId -or $pair.template -cne $meta.template -or $identity.applicationId -ceq $previewId) {
+            throw 'Invalid Android comparison project identity'
+        }
+        $androidIdentity.Package=$previewId
+        $androidIdentity.Label='BlackEngine A/B Preview'
+    }
+    if (!$PSBoundParameters.ContainsKey('Width')) { $Width = $settings.width }
+    if (!$PSBoundParameters.ContainsKey('Height')) { $Height = $settings.height }
+    if (!$IconSvg) { $IconSvg = "$Project/assets/icon.svg" }
+    $Graph = "$Project/assets/game.graph.json"
+    if (!$AssetGroup -and $settings.palette -eq 1) { $AssetGroup = 'night' }
+}
+if ($Device) {
+    if ($PSBoundParameters.ContainsKey('Width') -or $PSBoundParameters.ContainsKey('Height')) { throw 'Use -Device or custom dimensions, not both' }
+    $catalog = Get-Content -LiteralPath "$root/templates/devices.json" -Raw | ConvertFrom-Json
+    $selected = @($catalog.devices | Where-Object id -CEQ $Device)
+    if ($catalog.format -cne 'be.devices/1' -or $selected.Count -ne 1) { throw "Unknown device: $Device" }
+    $Width = $selected[0].height
+    $Height = $selected[0].width
+}
+if ($Portrait -and $Width -gt $Height) { $Width,$Height=$Height,$Width }
+if ($AssetGroup -and ((!$Bundle -and !$Graph) -or $AssetGroup -cnotmatch '\A[a-z][a-z0-9_-]{0,31}\z')) {
+    throw 'AssetGroup requires -Graph or -Bundle and a valid package ID. Windows updates select it with update-bundle.ps1.'
+}
+if ($Bundle -and ($Target -eq 'windows' -or !$UpdateUrl -or !$PublicKey)) {
+    throw 'Bundle builds require an update URL and public key on Android, iOS or Web. Windows uses the installed update-bundle.ps1.'
+}
+if (($Keystore -or $KeyAlias) -and $Target -ne 'android') { throw 'Keystore is Android-only' }
+if ($VerifyInstall -and $Target -notin 'windows','android') { throw 'VerifyInstall requires windows or android' }
+if ($Target -eq 'windows' -and ($UpdateUrl -or $PublicKey)) { throw 'Use installed update-player.ps1 with an explicit trusted key on Windows' }
+if ($Graph) {
+    foreach ($arg in 'Scene','Texture','Audio') {
+        if ($PSBoundParameters.ContainsKey($arg)) { throw "Graph cannot be combined with $arg" }
+    }
+    $plan = if ($Project) { & "$PSScriptRoot/project-graph.ps1" -Project $Project -AssetGroup $AssetGroup }
+            else { & "$PSScriptRoot/read-graph.ps1" -Graph $Graph -AssetGroup $AssetGroup }
+    $Scene = $plan.Selected.scene
+    $Texture = $plan.Selected.texture
+    $Audio = $plan.Selected['audio']
+}
+$modelInputs = @()
+$doc = & "$PSScriptRoot/read-scene.ps1" -Scene $Scene -Dependencies ([ref]$modelInputs)
+$geometry = @($doc.nodes.Where({ $_.activeInHierarchy -and $_.mesh -cne 'empty' }))
+if (!$geometry.Count) { throw 'Scene requires at least one renderable node' }
+$graphRgb = ''
+if ($Graph) {
+    $graphRgb = $plan.Selected.rgb
+    foreach ($node in $geometry) {
+        if ($node.tint) { $node.color = [Convert]::ToInt32($plan.Selected.rgb,16) }
+    }
+}
+if (!$OutDir) {
+    $OutDir = if ($identity) { "$root/dist/projects/$($identity.applicationId)/$Target" }
+        elseif ($Target -eq 'android') { "$root/dist" } else { "$root/dist/$Target" }
+}
+$dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
+$stage = [IO.Directory]::CreateTempSubdirectory('be-profile-').FullName
+# Typed constants, not user-provided source. Keep names in the authoring file only.
+function Number($value) {
+    $v = ([double]$value).ToString('R', [Globalization.CultureInfo]::InvariantCulture)
+    if ($v -notmatch '[.eE]') { return "$v.0" }
+    return $v
+}
+function Vec($v) { return "m.v3($(Number $v[0]), $(Number $v[1]), $(Number $v[2]))" }
+function Scene-Module {
+    'import "core/bmath.wang" as m;'
+    'import "core/scene.wang" as scene;'
+    '@version("1")'
+    'pub fn build_behavior() -> List<float64> {'
+    '    let words: List<float64> = List.New();'
+    if ($doc.Contains('behavior')) {
+        foreach ($word in $doc.behavior) { "    words.Push($(Number $word));" }
+    }
+    '    return words;'
+    '}'
+    'pub fn build_camera() -> scene.Camera {'
+    '    let cam = scene.camera_default();'
+    "    cam.position = $(Vec $doc.camera.eye);"
+    "    cam.target = $(Vec $doc.camera.target);"
+    "    cam.fov_deg = $(Number $doc.camera.fov);"
+    '    return cam;'
+    '}'
+    'pub fn build_scene() -> scene.Scene {'
+    '    let sc = scene.scene_new();'
+    '    let sun = sc.light;'
+    "    sun.dir = m.v3_norm($(Vec $doc.sun.direction));"
+    "    sun.intensity = $(Number $doc.sun.intensity);"
+    '    sun.casts_shadow = false;'
+    "    sc.ambient = $(Number $doc.sun.ambient);"
+    for ($i = 0; $i -lt $doc.nodes.Count; $i += 32) { "    batch_$i(sc);" }
+    '    return sc;'
+    '}'
+    for ($i = 0; $i -lt $doc.nodes.Count; $i++) {
+        if ($i%32 -eq 0) { "fn batch_$i(sc: scene.Scene) {" }
+        $node = $doc.nodes[$i]
+        $mesh = switch -CaseSensitive ($node.mesh) {
+            'plane' { 'scene.mesh_plane(1)' }
+            'cube' { 'scene.mesh_cube()' }
+            'pyramid' { 'scene.mesh_pyramid()' }
+            default { throw 'Unknown primitive' }
+        }
+        '    let e{0} = scene.entity_new({1}, "node-{1}", {2}, scene.mat_solid({3}));' -f $i,$node.id,$mesh,$node.color
+        "    e$i.detail_layer = $($node.layer);"
+        if ($node.Contains('actor')) { "    e$i.actor = $($node.actor);" }
+        "    e$i.spin = $($node.spin.ToString().ToLowerInvariant());"
+        "    e$i.tint = $($node.tint.ToString().ToLowerInvariant());"
+        "    let t$i = e$i.transform;"
+        "    t$i.position = $(Vec $node.position);"
+        "    t$i.scale = $(Vec $node.scale);"
+        if ($node.Contains('yaw')) { "    t$i.rotation = m.v3(0.0, $(Number $node.yaw), 0.0);" }
+        "    scene.scene_add(sc, e$i);"
+        if ($i%32 -eq 31 -or $i+1 -eq $doc.nodes.Count) { '}' }
+    }
+}
+try {
+    $asset = @{Width=$Width; Height=$Height}
+    if ($PreviewOnly -and !$comparison) { $asset.PreviewOnly=$true }
+    if ($IconSvg) {
+        $asset.IconDir="$stage/icons"
+        & "$PSScriptRoot/icon.ps1" -Svg $IconSvg -OutDir $asset.IconDir
+    }
+    "Display: ${Width}x${Height} (design pixels; native drawable follows the window)"
+    if ($Audio) {
+        $asset.BaseAudio = "$stage/default.beaudio"
+        & "$PSScriptRoot/cook-audio.ps1" -Audio $Audio -OutFile $asset.BaseAudio
+    }
+    $layers = 1
+    if ($Texture) {
+        $asset.BaseTexture = "$stage/default.betex"
+        & "$PSScriptRoot/cook-texture.ps1" -Texture $Texture -OutFile $asset.BaseTexture
+        & "$PSScriptRoot/update-player.ps1" -Texture -Sprites:$sprites -ValidatePayload ([IO.File]::ReadAllBytes($asset.BaseTexture)) -LayerCount ([ref]$layers)
+    }
+    foreach ($node in $geometry) {
+        if ($node.layer -gt $layers) { throw "Missing texture layer $($node.layer) for node $($node.id)" }
+        if ($node.layer -gt 1 -and !$Bundle -and ($UpdateUrl -or $PublicKey)) {
+            throw 'Multi-layer scene requires a BE4 bundle for updates'
+        }
+    }
+    Copy-Item -LiteralPath "$root/wang.toml" -Destination $stage
+    Copy-Item -LiteralPath "$root/src" -Destination $stage -Recurse
+    # Route filtered rows and any ancestry through the same BE2 cooker.
+    # The primitive constant emitter expects a flat, all-renderable list.
+    if ($modelInputs.Count -or $Project -or $geometry.Count -ne $doc.nodes.Count -or $doc.nodes.Where({ $null -ne $_['parent'] },'First').Count) {
+        $asset.BaseScene = "$stage/default.bemesh"
+        $color = @{}
+        if ($graphRgb) { $color.Tint = $graphRgb }
+        & "$PSScriptRoot/cook-scene.ps1" -Scene $Scene -OutFile $asset.BaseScene @color
+        # The active variant remains base; do not duplicate the default payload.
+        if ($Project -and ($Scene -cne $plan.MainScene -or $graphRgb -cne $plan.MainTint)) {
+            $asset.MainScene = "$stage/main.bemesh"
+            & "$PSScriptRoot/cook-scene.ps1" -Scene $plan.MainScene -Tint $plan.MainTint -OutFile $asset.MainScene
+        }
+    } else {
+        Scene-Module | Set-Content -LiteralPath "$stage/src/player_scene.wang" -Encoding utf8NoBOM
+    }
+    $entry = "$stage/src/player_geometry.wang"
+    if ($Target -eq 'web' -and !$Project) {
+        [IO.Directory]::CreateDirectory("$stage/web") | Out-Null
+        Copy-Item -LiteralPath "$root/web/player.wang" -Destination "$stage/web"
+        $entry = "$stage/web/player.wang"
+    }
+    if ($Target -eq 'windows') { $entry = "$stage/src/windows_player.wang" }
+    if ($Project) {
+        if ($WatchCode) { $before = & "$PSScriptRoot/reload-schema.ps1" -Source "$Project/src" -PackageRoot $Project }
+        # All distribution targets use the same generated Wang emitter.
+        & "$PSScriptRoot/stage-game.ps1" -Project $Project -Stage $stage -Entry $entry -Speed $settings.speed
+        if ($comparison) {
+            # Compile B as a second gameplay-only module. A owns the GPU, assets,
+            # particle emitter, input history and project settings for both sides.
+            $alt="$stage/comparison"
+            [void][IO.Directory]::CreateDirectory("$alt/src")
+            Copy-Item -LiteralPath "$root/wang.toml" -Destination $alt
+            $other="$alt/src/player_geometry.wang"
+            [IO.File]::WriteAllText($other,'@version("1")'+[char]10+'fn main() {}'+[char]10)
+            & "$PSScriptRoot/stage-game.ps1" -Project $CompareProject -Stage $alt -Entry $other -Speed $settings.speed -GameplayOnly
+            $asset.CompareProject=$CompareProject
+            $asset.ComparisonEntry=$other
+            $asset.ComparisonSources=$pair
+        }
+        if ($WatchCode) {
+            $snapshot = & "$PSScriptRoot/reload-schema.ps1" -Source "$stage/src/project" -PackageRoot $stage
+            if ($snapshot.Digest -cne $before.Digest -or $snapshot.Schema -cne $before.Schema) { throw 'Gameplay changed during staging' }
+            $asset.HotSchema = $snapshot.Schema
+            if ($EditorPlay) { $asset.EditorPlay=$true }
+        }
+        foreach ($sourceProject in @($Project,$CompareProject)) {
+            if (!$sourceProject) { continue }
+            $currentKeys = & "$PSScriptRoot/keyboard-map.ps1" -Project $sourceProject -Sprites:$sprites
+            if ($keyboardFingerprint -cne ($currentKeys -join ',')) {
+                throw 'Keyboard bindings changed during staging'
+            }
+            $currentMap = & "$PSScriptRoot/gamepad-map.ps1" -Project $sourceProject
+            if ($padFingerprint -cne ((& "$PSScriptRoot/gamepad-map.ps1" -Map $currentMap) -join ',')) {
+                throw 'Gamepad bindings changed during staging'
+            }
+        }
+        $asset.Game = $true
+        if ($Target -in 'android','windows','web') { $asset.KeyboardMap = $keyboardMap }
+        if ($null -ne $gamepadMap) { $asset.GamepadMap = $gamepadMap }
+        if ($sprites) { $asset.Sprites = $true }
+        $asset.Project = $Project
+        if ($Target -in 'android','ios','web') { $asset.PostDigest = [string]$postDigest }
+        if ($Target -ne 'android') { $asset.Identity = $identity }
+    }
+    & (Get-Wang) check $entry
+    if ($LASTEXITCODE) { throw 'Scene compilation failed' }
+    $feed = @{ UpdateUrl=$UpdateUrl; PublicKey=$PublicKey }
+    if ($Bundle) { $feed.Bundle = $true }
+    # A local palette chooses embedded content only, not the remote selector.
+    if ($Bundle -and $pinnedGroup) { $feed.AssetGroup = $pinnedGroup }
+    switch ($Target) {
+        'windows' {
+            & $graphics.Entry -Entry $entry -OutDir $dest -VerifyInstall:$VerifyInstall -Scene $Scene -GraphRgb $graphRgb -GraphicsBackend $graphics.Id @asset
+            if ($WatchCode) {
+                $sessionInfo=[ordered]@{schema=$snapshot.Schema;digest=$snapshot.Digest;applicationId=$identity.applicationId
+                    sprites=$sprites;speed=$settings.speed;gamepad=$padFingerprint;keyboard=$keyboardFingerprint}
+                if ($EditorPlay) { $sessionInfo.editorPlay=$true }
+                $sessionInfo | ConvertTo-Json -Compress |
+                    Set-Content -LiteralPath "$dest/source.json" -NoNewline -Encoding utf8NoBOM
+            }
+        }
+        'android' {
+            & "$PSScriptRoot/pack-apk.wang.ps1" -Entry $entry -OutDir $dest -Keystore $Keystore -KeyAlias $KeyAlias -AppBundle:$AppBundle -Bundletool $Bundletool @feed @asset @androidIdentity
+            if ($VerifyInstall) {
+                # A scene with no spin targets (or a stationary initial row)
+                # need not move before its first user input.
+                $mayBeStill = $true -notin $geometry.spin
+                if ($doc.Contains('behavior')) {
+                    $words = $doc.behavior
+                    for ($i = 3; $i -lt 99; $i += 8) {
+                        if ($words[$i] -eq $words[2]) {
+                            $mayBeStill = $mayBeStill -or $words[$i+5] -eq 0
+                            break
+                        }
+                    }
+                }
+                if ($Project) { $androidIdentity.KeyboardMap=$keyboardMap }
+                & "$PSScriptRoot/android/verify-mumu.ps1" -Apk "$dest/blackengine-game.apk" -AllowStatic:$mayBeStill -Game:([bool]$Project) -Sprites:$sprites @androidIdentity
+            }
+        }
+        'web' { & "$PSScriptRoot/pack-web.ps1" -Entry $entry -OutDir $dest @feed @asset }
+        'ios' { & "$PSScriptRoot/pack-ios.ps1" -Entry $entry -OutFile "$dest/BlackEngine-iOS.zip" @feed @asset }
+    }
+} finally {
+    $item = Get-Item -LiteralPath $stage
+    if ($item.Parent.FullName -eq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath()) -and
+        $item.Name.StartsWith('be-profile-') -and !$item.LinkType) {
+        Remove-Item -LiteralPath $item.FullName -Recurse -Force
+    }
+}

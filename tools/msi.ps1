@@ -1,5 +1,6 @@
 # BlackEngine MSI / distribution wrapper (non-engine code, PowerShell only).
 #
+#   pwsh -NoProfile -File .\tools\msi.ps1 -Player -VerifyInstall
 #   pwsh -NoProfile -File .\tools\msi.ps1 -Formats exe,zip,msi
 #   pwsh -NoProfile -File .\tools\msi.ps1 -Formats exe,zip
 #   pwsh -NoProfile -File .\tools\msi.ps1 -Formats msi -OutDir .\dist\manual
@@ -17,12 +18,22 @@ param(
     [string]$Platforms = "windows",
     [string]$Features = "",
     [string]$OutDir = "",
-    [switch]$SkipPack
+    [switch]$SkipPack,
+    [switch]$Player,
+    [switch]$VerifyInstall
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-. "$root/scripts/guard.ps1"
+if ($Player) {
+    foreach ($key in $PSBoundParameters.Keys) {
+        if ($key -notin 'Player','Version','OutDir','VerifyInstall') { throw "Unsupported player option: $key" }
+    }
+    & "$PSScriptRoot/windows/build.ps1" -Version $Version -OutDir $OutDir -VerifyInstall:$VerifyInstall
+    return
+}
+if ($VerifyInstall) { throw "-VerifyInstall requires -Player" }
+. "$PSScriptRoot/wang.ps1"
 $wang = Get-Wang
 $distWang = Join-Path $root "src\tools\distribution.wang"
 $pack = Join-Path $root "scripts\pack.ps1"
@@ -82,6 +93,7 @@ if (-not $Version) {
     if (-not $m.Success) { throw "version not found in wang.toml" }
     $Version = $m.Groups[1].Value
 }
+if ($Version -notmatch '\A[0-9]+(\.[0-9]+){2}(-[a-zA-Z0-9.-]+)?\z') { throw "Invalid version: $Version" }
 if ($Profile -notin @("debug", "release")) { throw "profile must be debug|release" }
 if (-not (Test-Path -LiteralPath $distWang)) { throw "distribution.wang not found at $distWang" }
 
@@ -113,9 +125,14 @@ foreach ($k in $tools.Keys) {
 
 # ---- deterministic manifest + .wxs via Wang ----------------------------------
 
-$work = Join-Path ([System.IO.Path]::GetTempPath()) ("be-dist-" + [guid]::NewGuid().ToString("N"))
+$pkg = "blackengine-$Version-windows-x64"
+$dest = if (!$OutDir) { Join-Path $root "dist/$pkg/distribution" }
+        elseif ([IO.Path]::IsPathRooted($OutDir)) { $OutDir }
+        else { Join-Path $root $OutDir }
+$run = New-BeRunCache
+try {
+$work = $run.FullName
 $genDir = Join-Path $work "generated"
-New-Item -ItemType Directory -Force -Path $work | Out-Null
 New-Item -ItemType Directory -Force -Path $genDir | Out-Null
 
 # Wang sandbox root = process cwd, so --out must be relative to $work.
@@ -147,13 +164,16 @@ foreach ($line in (Get-Content -LiteralPath $manifestPath)) {
     if ($idx -lt 1) { continue }
     $kv[$line.Substring(0, $idx).Trim()] = $line.Substring($idx + 1).Trim()
 }
-"  manifest   : $manifestPath"
-"  wxs        : $(Join-Path $genDir $kv['wxs_source'])"
+if ($kv["config_ok"] -ne "true") { throw "distribution config rejected: $($kv['wix_status'])" }
+# Keep only the two authored distribution files and requested final artifacts.
+# The intermediate compiler and WiX output stays in the leased workspace.
+New-Item -ItemType Directory -Force -Path $dest | Out-Null
+Copy-Item -LiteralPath $manifestPath,(Join-Path $genDir $kv['wxs_source']) -Destination $dest -Force
+"  manifest   : $(Join-Path $dest 'manifest.txt')"
+"  wxs        : $(Join-Path $dest $kv['wxs_source'])"
 "  templates  : $($kv['artifact.exe']) | $($kv['artifact.zip']) | $($kv['artifact.msi'])"
 "  selected   : $($kv['payload_count']) artifact(s), sums=$($kv['sha256sums'])"
 "  wxs_note   : $($kv['wxs_note'])"
-
-if ($kv["config_ok"] -ne "true") { throw "distribution config rejected: $($kv['wix_status'])" }
 
 # ---- MSI is a hard gate: never silently skip ----------------------------------
 
@@ -167,7 +187,6 @@ if ($wantMsi -and -not $wixAvailable) {
 
 # ---- exe/zip: reuse scripts/pack.ps1 unchanged --------------------------------
 
-$pkg = "blackengine-$Version-windows-x64"
 $stage = Join-Path $root (Join-Path "dist" $pkg)
 if ($wantExe -or $wantZip) {
     if ($SkipPack) {
@@ -209,15 +228,14 @@ if ($wantMsi -and $wixAvailable) {
     $msiPath = Join-Path $work $kv["artifact.msi"]
     & $tools["light.exe"] -nologo "-out:$msiPath" $objs.FullName 2>&1 | ForEach-Object { "  $_" }
     if ($LASTEXITCODE -ne 0) { throw "light.exe failed (see output above)" }
-    "  msi        : $msiPath"
+    Copy-Item -LiteralPath $msiPath -Destination $dest -Force
+    "  msi        : $(Join-Path $dest $kv['artifact.msi'])"
 }
 
 # ---- optional copy-out --------------------------------------------------------
 
 if ($OutDir) {
-    $dest = if ([System.IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $root $OutDir }
-    New-Item -ItemType Directory -Force -Path $dest | Out-Null
-    $copies = @((Join-Path $genDir "manifest.txt"), (Join-Path $genDir $kv["wxs_source"]))
+    $copies = @()
     if ($wantZip -and (Test-Path -LiteralPath (Join-Path $root "dist\$pkg.zip"))) { $copies += (Join-Path $root "dist\$pkg.zip") }
     if (Test-Path -LiteralPath (Join-Path $root "dist\SHA256SUMS.txt")) { $copies += (Join-Path $root "dist\SHA256SUMS.txt") }
     if ($wantExe -and (Test-Path -LiteralPath (Join-Path $stage "blackengine.exe"))) { $copies += (Join-Path $stage "blackengine.exe") }
@@ -226,4 +244,7 @@ if ($OutDir) {
 }
 
 "== done / 完成 =="
+} finally {
+    Close-BeRunCache $run
+}
 exit 0

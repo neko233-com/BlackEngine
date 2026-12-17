@@ -1,0 +1,579 @@
+import UIKit
+import MetalKit
+import CryptoKit
+
+@main
+final class App: UIResponder, UIApplicationDelegate {
+    func application(_ application: UIApplication, configurationForConnecting session: UISceneSession,
+                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let config = UISceneConfiguration(name: nil, sessionRole: session.role)
+        config.delegateClass = PlayerScene.self
+        return config
+    }
+}
+
+final class PlayerScene: UIResponder, UIWindowSceneDelegate {
+    var window: UIWindow?
+    private var renderer: Renderer?
+    private var updates: Task<Void, Never>?
+
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession,
+               options connectionOptions: UIScene.ConnectionOptions) {
+        guard let windowScene = scene as? UIWindowScene else { return }
+        let screen = UIWindow(windowScene: windowScene)
+        window = screen
+        let vc = UIViewController()
+        screen.rootViewController = vc
+        screen.makeKeyAndVisible()
+        do {
+            guard let gpu = MTLCreateSystemDefaultDevice() else { throw PlayerError.metal }
+            let view = PlayerView(frame: screen.bounds, device: gpu)
+            let player = try Renderer(view, gpu)
+            renderer = player
+            vc.view = view
+            view.isPaused = true
+            view.delegate = player
+            if BEGameEnabled() == 1 {
+                view.isMultipleTouchEnabled = true
+            } else {
+                view.addGestureRecognizer(UITapGestureRecognizer(target: player, action: #selector(Renderer.toggle)))
+                view.addGestureRecognizer(UILongPressGestureRecognizer(target: player, action: #selector(Renderer.secondary(_:))))
+            }
+        } catch {
+            let label = UILabel()
+            label.textColor = .white
+            label.backgroundColor = .black
+            label.numberOfLines = 0
+            label.text = "BlackEngine failed to start: \(error)"
+            vc.view = label
+        }
+    }
+
+    func sceneDidBecomeActive(_ scene: UIScene) {
+        guard let player = renderer else { return }
+        player.resume()
+        let previous = updates
+        previous?.cancel()
+        updates = Task {
+            await previous?.value
+            if !Task.isCancelled { await Feed.watch(player) }
+        }
+    }
+
+    func sceneDidDisconnect(_ scene: UIScene) {
+        updates?.cancel()
+        renderer?.suspend()
+    }
+
+    func sceneWillResignActive(_ scene: UIScene) {
+        updates?.cancel()
+        renderer?.suspend()
+    }
+}
+
+enum PlayerError: Error { case metal, geometry, signature, transport, audio }
+
+// Only the current view owns these contacts. Latch short taps until the next
+// simulation step, without carrying them across interruptions or relaunch.
+final class PlayerView: MTKView {
+    private var anchors: [UITouch: CGPoint] = [:]
+    private var keys: [UITouch: Int32] = [:]
+    private var taps: Int32 = 0
+    var spriteStatus: Int32 = 0
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            let p = touch.location(in: self)
+            if BESpritesEnabled() == 1 {
+                if p.x > bounds.width * 0.86 && p.y < safeAreaInsets.top + 64 {
+                    taps |= 128
+                } else if spriteStatus == 1 {
+                    taps |= 16 << min(2, max(0, Int(p.x * 3 / max(1, bounds.width))))
+                } else if spriteStatus == 0 {
+                    anchors[touch] = p
+                }
+            } else if p.x < bounds.midX {
+                anchors[touch] = p
+            } else if p.y < safeAreaInsets.top + 64 {
+                let button: Int32 = p.x > bounds.width * 0.86 ? 128 : (p.x > bounds.width * 0.68 ? 32 : 16)
+                keys[touch] = button
+                taps |= button
+            } else {
+                taps |= 64
+            }
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            guard let start = anchors[touch] else { continue }
+            let p = touch.location(in: self)
+            let x = p.x - start.x, z = p.y - start.y
+            var mask: Int32 = 0
+            if abs(x) > 12 { mask |= x < 0 ? 1 : 2 }
+            if abs(z) > 12 { mask |= z < 0 ? 4 : 8 }
+            taps |= mask & ~(keys[touch] ?? 0)
+            keys[touch] = mask
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches { anchors[touch] = nil; keys[touch] = nil }
+    }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        resetInput()
+    }
+    func resetInput() { anchors.removeAll(); keys.removeAll(); taps = 0 }
+    func input(ticks: Int32) -> (held: Int32, taps: Int32) {
+        guard ticks > 0 else { return (0, 0) }
+        defer { taps = 0 }
+        return (keys.values.reduce(0, |), taps)
+    }
+}
+
+private final class GameInstance {
+    let handle: UnsafeMutableRawPointer
+    init() throws {
+        guard let game = BEGameCreate() else { throw PlayerError.geometry }
+        handle = game
+    }
+    deinit { BEGameDestroy(handle) }
+}
+
+private let inFlightFrames = 3
+
+#if BE_PARTICLES
+private final class ParticlePass {
+    private var handle: UnsafeMutableRawPointer
+    private var space: Int32
+    private let pipeline: MTLRenderPipelineState
+    private let worldDepth: MTLDepthStencilState
+    private let canvasDepth: MTLDepthStencilState
+    private let batches: [MTLBuffer]
+
+    init(_ gpu: MTLDevice, library: MTLLibrary?, color: MTLPixelFormat, z: MTLPixelFormat, sprites: Bool) throws {
+        let mode = BEParticlesMode()
+        guard mode == 2 || (mode == 1 && !sprites) else { throw PlayerError.geometry }
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexFunction = library?.makeFunction(name: "particleVertex")
+        desc.fragmentFunction = library?.makeFunction(name: "particleFragment")
+        desc.depthAttachmentPixelFormat = z
+        let target = desc.colorAttachments[0]!
+        target.pixelFormat = color
+        target.isBlendingEnabled = true
+        target.sourceRGBBlendFactor = .sourceAlpha
+        target.destinationRGBBlendFactor = .oneMinusSourceAlpha
+        target.sourceAlphaBlendFactor = .one
+        target.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        pipeline = try gpu.makeRenderPipelineState(descriptor: desc)
+        let ds = MTLDepthStencilDescriptor()
+        ds.depthCompareFunction = .lessEqual
+        ds.isDepthWriteEnabled = false
+        guard let world = gpu.makeDepthStencilState(descriptor: ds) else { throw PlayerError.metal }
+        ds.depthCompareFunction = .always
+        guard let canvas = gpu.makeDepthStencilState(descriptor: ds) else { throw PlayerError.metal }
+        worldDepth = world
+        canvasDepth = canvas
+        batches = try (0..<inFlightFrames).map { _ in
+            guard let buffer = gpu.makeBuffer(length: 4096 * 8 * MemoryLayout<Float>.stride, options: .storageModeShared)
+                else { throw PlayerError.metal }
+            return buffer
+        }
+        guard let instance = BEParticlesCreate() else { throw PlayerError.geometry }
+        handle = instance
+        space = mode
+    }
+
+    deinit { BEParticlesDestroy(handle) }
+
+    // Called synchronously on the draw actor. A candidate may alias the live
+    // handle: identical settings must not lose the clock or release ownership.
+    func install(_ settings: [Int32]?, publish: () throws -> Void) throws {
+        let candidate: UnsafeMutableRawPointer?
+        let expected: Int32
+        if let settings {
+            guard settings.count == 10, (0...1).contains(settings[1]) else { throw PlayerError.signature }
+            expected = settings[0] == 0 ? 0 : 1 + settings[1]
+            candidate = settings.withUnsafeBufferPointer { BEParticlesCandidate(handle, $0.baseAddress) }
+        } else {
+            expected = BEParticlesMode()
+            candidate = BEParticlesCandidate(handle, nil)
+        }
+        guard let next = candidate else { throw PlayerError.geometry }
+        // Before a successful swap, a distinct candidate is ours to discard.
+        defer { if next != handle { BEParticlesDestroy(next) } }
+        let mode = BEParticlesSpace(next)
+        guard (0...2).contains(mode), mode == expected, mode != 1 || BESpritesEnabled() == 0
+        else { throw PlayerError.geometry }
+        try publish()
+        if next != handle {
+            let old = handle
+            handle = next
+            space = mode
+            BEParticlesDestroy(old)
+        }
+    }
+
+    func advance(_ ticks: Int32, _ buttons: Int32, speed: Int32, frame: Float) -> Bool {
+        BEParticlesAdvance(handle, ticks, buttons, speed, frame) == 1
+    }
+
+    func encode(_ encoder: MTLRenderCommandEncoder, slot: Int, width: Int, height: Int, uniforms: [Float]) -> Bool {
+        if space == 0 { return true }
+        let batch = batches[slot]
+        let count = uniforms.withUnsafeBufferPointer {
+            BEParticlesDraw(handle, $0.baseAddress, Int32(width), Int32(height), $0[28],
+                            batch.contents().assumingMemoryBound(to: Float.self))
+        }
+        guard (0...4096).contains(count) else { return false }
+        if count > 0 {
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setDepthStencilState(space == 1 ? worldDepth : canvasDepth)
+            encoder.setCullMode(.none)
+            encoder.setVertexBuffer(batch, offset: 0, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: Int(count))
+        }
+        return true
+    }
+}
+#endif
+
+@MainActor
+final class Renderer: NSObject, MTKViewDelegate {
+    private let view: PlayerView
+    private nonisolated let gpu: MTLDevice
+    private let queue: MTLCommandQueue
+    private let pipeline: MTLRenderPipelineState
+    private let depth: MTLDepthStencilState
+    private var mesh: MTLBuffer!
+    private var detail: MTLTexture!
+    private var uniforms = [Float](repeating: 0, count: 28 + 68)
+    private var game: GameInstance?
+    private var activeSpeed: Int32 = 0 // 0 selects the project's compiled speed
+    private var gamepad: AppleGamepad?
+    private var batches: [MTLBuffer] = []
+    private var nextBatch = 0
+    private let slots = DispatchSemaphore(value: inFlightFrames)
+#if BE_POST
+    private let post: PostPass
+#endif
+#if BE_PARTICLES
+    private var particles: ParticlePass?
+#endif
+    private var carry: UInt64 = 0
+    private var verifiedTint: Float = -1
+    private var behavior = BehaviorClock()
+    private var hasExternalScene = false
+    private var elapsed = 0.0
+    private var last: UInt64?
+    private var paused = false
+    private let sound = PlayerAudio()
+
+    init(_ view: PlayerView, _ gpu: MTLDevice) throws {
+        self.view = view
+        self.gpu = gpu
+        view.depthStencilPixelFormat = .depth32Float
+        view.clearColor = MTLClearColorMake(21/255, 33/255, 56/255, 1)
+        view.preferredFramesPerSecond = 60
+        let desc = MTLRenderPipelineDescriptor()
+        let library = gpu.makeDefaultLibrary()
+#if BE_POST
+        post = try PostPass(gpu, library: library, color: view.colorPixelFormat)
+#endif
+        let sprites = BESpritesEnabled() == 1
+        desc.vertexFunction = library?.makeFunction(name: sprites ? "spriteVertex" : "playerVertex")
+        desc.fragmentFunction = library?.makeFunction(name: sprites ? "spriteFragment" : "playerFragment")
+        if sprites {
+            let target = desc.colorAttachments[0]!
+            target.isBlendingEnabled = true
+            target.sourceRGBBlendFactor = .sourceAlpha
+            target.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            target.sourceAlphaBlendFactor = .one
+            target.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        }
+        desc.colorAttachments[0].pixelFormat = view.colorPixelFormat
+        desc.depthAttachmentPixelFormat = view.depthStencilPixelFormat
+        pipeline = try gpu.makeRenderPipelineState(descriptor: desc)
+        let ds = MTLDepthStencilDescriptor()
+        ds.depthCompareFunction = .less
+        ds.isDepthWriteEnabled = true
+        guard let q = gpu.makeCommandQueue(), let z = gpu.makeDepthStencilState(descriptor: ds)
+            else { throw PlayerError.metal }
+        queue = q
+        depth = z
+        super.init()
+        if sprites {
+            for _ in 0..<inFlightFrames {
+                guard let batch = gpu.makeBuffer(length: 8192 * MemoryLayout<Float>.stride, options: .storageModeShared)
+                    else { throw PlayerError.metal }
+                batches.append(batch)
+            }
+        }
+        uniforms[23] = -1
+        let data: Data
+        if SceneBuild.sha256.isEmpty {
+            var count: Int32 = 0
+            guard let raw = BEGeometry(&count), count >= 54 else { throw PlayerError.geometry }
+            defer { BEFree(raw) }
+            data = Data(bytes: raw, count: Int(count)*4)
+        } else {
+            guard let url = Bundle.main.url(forResource: "default", withExtension: "bemesh"),
+                  let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                  (216...8650836).contains(size) else { throw PlayerError.geometry }
+            data = try Data(contentsOf: url, options: .mappedIfSafe)
+            let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            guard hash == SceneBuild.sha256, BEPrepare() == 1 else { throw PlayerError.geometry }
+        }
+        let layers = try Feed.validate(data, channel: .scene)
+        if layers > 1, let url = Bundle.main.url(forResource: "updates", withExtension: "json") {
+            let config = try JSONDecoder().decode(Feed.Config.self, from: Data(contentsOf: url))
+            guard config.bundle else { throw PlayerError.geometry }
+        }
+        let base = try Bundle.main.url(forResource: "default", withExtension: "betex")
+            .map { try Data(contentsOf: $0, options: .mappedIfSafe) }
+            ?? Data([66,84,88,49, 1,0,0,0, 1,0,0,0, 255,255,255,255])
+        guard try Feed.textureSize(base).layers >= layers else { throw PlayerError.geometry }
+        let install = try prepare(data, channel: .scene, embedded: true)
+        let fallback = try prepare(base, channel: .texture)
+        install()
+        fallback()
+        if BEGameEnabled() == 1 {
+            game = try GameInstance()
+#if BE_PARTICLES
+            particles = try ParticlePass(gpu, library: library, color: view.colorPixelFormat,
+                                         z: view.depthStencilPixelFormat, sprites: sprites)
+#endif
+            gamepad = AppleGamepad(view: view)
+            guard stepProject(0) else { throw PlayerError.geometry }
+        }
+    }
+
+    // Build immutable replacements on the feed task. Only the final swap runs on the draw actor.
+    nonisolated func prepare(_ data: Data, channel: Feed.Channel, embedded: Bool = false,
+                             cached: Bool = false) throws -> @MainActor () -> Void {
+        if channel == .audio {
+            let bank = try AudioBank.decode(data)
+            return { self.sound.bank = bank }
+        }
+        if channel == .tint {
+            let tint = Float(data.reduce(0) { ($0 << 8) | Int($1) })
+            return { self.verifiedTint = tint }
+        }
+        if channel == .texture {
+            let (width, height, layers) = try Feed.textureSize(data)
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width,
+                                                                height: height, mipmapped: false)
+            desc.textureType = .type2DArray
+            desc.arrayLength = layers
+            desc.storageMode = .shared
+            desc.usage = .shaderRead
+            guard let texture = gpu.makeTexture(descriptor: desc) else { throw PlayerError.metal }
+            data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                let stride = width * height * 4
+                for slice in 0..<layers {
+                    texture.replace(region: MTLRegionMake2D(0,0,width,height), mipmapLevel: 0, slice: slice,
+                                    withBytes: raw.baseAddress!.advanced(by: 12 + slice * stride),
+                                    bytesPerRow: width*4, bytesPerImage: stride)
+                }
+            }
+            return { self.detail = texture }
+        }
+        let (meshBuffer, header, table) = try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> (MTLBuffer, [Float], Behavior?) in
+            let table = try Behavior.decode(raw)
+            let offset = table == nil ? 84 : 480
+            guard let bytes = raw.baseAddress,
+                  let buffer = gpu.makeBuffer(bytes: bytes.advanced(by: offset), length: raw.count-offset, options: .storageModeShared)
+                else { throw PlayerError.metal }
+            return (buffer, (0..<21).map { raw.loadUnaligned(fromByteOffset: $0*4, as: Float.self) }, table)
+        }
+        return {
+            // Capture the current cursor only at activation, not while staging the upload.
+            self.behavior.install(table, reset: cached && !self.hasExternalScene)
+            if !embedded { self.hasExternalScene = true }
+            self.uniforms.replaceSubrange(0..<21, with: header)
+            self.mesh = meshBuffer
+        }
+    }
+
+    func resetAudio() { sound.bank = sound.baseline }
+    @objc func toggle() {
+        if behavior.table == nil { paused.toggle() }
+        else { behavior.step(event: 1) }
+        sound.play(1)
+    }
+    @objc func secondary(_ press: UILongPressGestureRecognizer) {
+        if press.state == .began { behavior.step(event: 2); sound.play(2) }
+    }
+    // Same main-actor turn as the mesh, tint, texture and audio swaps.
+    func installSettings(_ value: Int32, particles settings: [Int32]?, publish: () throws -> Void) throws {
+        guard let game else {
+            guard value == 0, settings == nil else { throw PlayerError.geometry }
+            try publish()
+            return
+        }
+        let previous = activeSpeed
+        func commit() throws {
+            // Speed is the only change to live gameplay. Revert it before
+            // returning to the draw loop if the staged pointer cannot publish.
+            if value != previous, BEGameSpeed(game.handle, value) != 1 { throw PlayerError.geometry }
+            do {
+                try publish()
+            } catch {
+                if value != previous, BEGameSpeed(game.handle, previous) != 1 { throw PlayerError.geometry }
+                throw error
+            }
+        }
+#if BE_PARTICLES
+        guard let particles else { throw PlayerError.geometry }
+        try particles.install(settings, publish: commit)
+#else
+        if let settings, settings.first != 0 { throw PlayerError.signature }
+        try commit()
+#endif
+        activeSpeed = value
+    }
+
+    private func stepProject(_ delta: UInt64) -> Bool {
+        guard let game else { return true }
+        carry += min(delta, 250_000_000) * 60
+        let ticks = Int32(min(8, carry / 1_000_000_000))
+        carry %= 1_000_000_000
+        guard let gamepad else { return false }
+        let input = gamepad.batch(ticks: ticks, sprites: !batches.isEmpty)
+        let oldScore = uniforms[29]
+#if BE_PARTICLES
+        guard let particles else { return false }
+        let rate = activeSpeed
+#endif
+        let ok = uniforms.withUnsafeMutableBufferPointer { buffer in
+            let pose = buffer.baseAddress!.advanced(by: 28)
+            return input.submit { steps, mask in
+                guard BEGameFrame(game.handle, steps, mask, pose) == 1 else { return false }
+#if BE_PARTICLES
+                // Includes zero-tick pose queries and each half of a split tap.
+                return particles.advance(steps, mask, speed: rate, frame: pose[0])
+#else
+                return true
+#endif
+            }
+        }
+        if ok && uniforms[29] > oldScore { sound.play(1) }
+        if ok && !batches.isEmpty {
+            let status = Int32(uniforms[30])
+            if status != view.spriteStatus { view.resetInput() }
+            view.spriteStatus = status
+        }
+        return ok
+    }
+    func suspend() { view.isPaused = true; view.resetInput(); gamepad?.reset(); carry = 0; sound.suspend() }
+    func resume() {
+        last = nil
+        // A game must not consume even one tick at the compiled rate before
+        // inspecting the local signed bundle. Never wait for the network.
+        view.isPaused = game != nil
+    }
+    func finishLocalRestore() {
+        guard game != nil, !Task.isCancelled else { return }
+        last = nil
+        view.isPaused = false
+    }
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    func draw(in view: MTKView) {
+        guard view.drawableSize.width > 0, view.drawableSize.height > 0, let drawable = view.currentDrawable,
+              let pass = view.currentRenderPassDescriptor, let command = queue.makeCommandBuffer() else { return }
+#if BE_POST
+        guard post.redirect(pass, output: drawable.texture) else {
+            view.isPaused = true
+            NSLog("BlackEngine: cannot allocate Metal post surface")
+            return
+        }
+#endif
+        guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        if let last, now >= last {
+            guard stepProject(now - last) else {
+                encoder.endEncoding()
+                view.isPaused = true
+                NSLog("BlackEngine: invalid Wang gameplay frame")
+                return
+            }
+            if behavior.table != nil { behavior.advance(nanoseconds: now - last) }
+            else if !paused { elapsed += Double(now - last) / 1_000_000_000 }
+        }
+        last = now
+        // Sprites and particles share a slot, not a buffer. A single command
+        // queue completes in submission order; never reuse live GPU memory.
+#if BE_PARTICLES
+        let usesSlot = true
+#else
+        let usesSlot = !batches.isEmpty
+#endif
+        if usesSlot && slots.wait(timeout: .now()) != .success { encoder.endEncoding(); return }
+        let width = drawable.texture.width, height = drawable.texture.height
+        if let game, !batches.isEmpty {
+            let batch = batches[nextBatch]
+            let count = BEGameSprites(game.handle, Int32(width), Int32(height),
+                                      batch.contents().assumingMemoryBound(to: Float.self))
+            guard (1...1024).contains(count) else {
+                slots.signal()
+                encoder.endEncoding()
+                view.isPaused = true
+                NSLog("BlackEngine: invalid Wang sprite batch")
+                return
+            }
+            var size = SIMD2<Float>(Float(width), Float(height))
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setVertexBuffer(batch, offset: 0, index: 0)
+            encoder.setVertexBytes(&size, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+            encoder.setFragmentTexture(detail, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: Int(count))
+        } else {
+            encodeScene(encoder, width: width, height: height)
+        }
+#if BE_PARTICLES
+        guard let particles, particles.encode(encoder, slot: nextBatch, width: width, height: height, uniforms: uniforms) else {
+            slots.signal()
+            encoder.endEncoding()
+            view.isPaused = true
+            NSLog("BlackEngine: invalid Wang particle batch")
+            return
+        }
+#endif
+        encoder.endEncoding()
+#if BE_POST
+        guard post.encode(command, output: drawable.texture) else {
+            if usesSlot { slots.signal() }
+            view.isPaused = true
+            NSLog("BlackEngine: cannot encode Metal post pass")
+            return
+        }
+#endif
+        if usesSlot {
+            nextBatch = (nextBatch + 1) % inFlightFrames
+            command.addCompletedHandler { [slots] _ in slots.signal() }
+        }
+        command.present(drawable)
+        command.commit()
+    }
+
+    private func encodeScene(_ encoder: MTLRenderCommandEncoder, width: Int, height: Int) {
+        uniforms[21] = Float(height) / Float(width)
+        uniforms[25] = game == nil ? 1 : min(1, 1 / uniforms[21])
+        if let row = behavior.row {
+            uniforms[22] = behavior.angle
+            uniforms[23] = row.rgb < 0 ? verifiedTint : Float(row.rgb)
+            uniforms[24] = Float(row.lift) / 1000
+        } else {
+            uniforms[22] = BEYaw(Int64(elapsed * 1000))
+            uniforms[23] = verifiedTint
+            uniforms[24] = 0
+        }
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setDepthStencilState(depth)
+        encoder.setVertexBuffer(mesh, offset: 0, index: 0)
+        encoder.setFragmentTexture(detail, index: 0)
+        uniforms.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!, length: $0.count, index: 1) }
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.length / 44)
+    }
+}

@@ -46,16 +46,16 @@ Windows Studio 预览的功能状态见下表。运行时和其他平台以各�
 | Text / Text3D（点阵 + 排版） | `partial` | 内置 5×7 ASCII 32–126 点阵；`\n` 换行 / 最大宽度折行 / 左中右对齐 / 行距字距；Text3D billboard（面向相机）与固定朝向两模式，距离尺寸校正；同材质文本与其余 UI 合批，100 文本图元提交 1 次 draw call；SDF 矢量字形与真 GPU 实例化 `planned` |
 | 3D 模型导入（OBJ） | `partial` | `scene/obj_load_text`：v/vn/vt、四种 f 索引写法、负索引、扇形三角化、顶点去重；6 测试（解释器 + native）。glTF 基础网格已落地；FBX/骨骼 `planned` |
 | 骨骼动画 / 蒙皮 | `planned` | — |
-| 粒子系统 | `partial` | CPU 模拟（重力/阻力/吸引子/平面碰撞/寿命与大小颜色曲线）+ SoA 零分配池 + 软件单批 billboard 提交；10 万粒子 640×360 native AOT P50 103.0 / P99 115.0 ms，池分配 0，draw call 1，160 B/粒子 ≈15.26 MB；GPU compute 模拟与 GPU 实例化渲染 `planned`，详见 `docs/particles.md` |
-| Shader（Wang Shader `*.wshader` → SPIR-V / WGSL / MSL） | `partial` | 口径定案：**不兼容 HLSL，重设计自有语言 Wang Shader**（替代品不是方言）；自研 `wsc`（纯 Wang，独立仓库 `wang-shader-compiler`），SPIR-V / WGSL / MSL 三发射器，**D3D12 已移出路线（`not-planned`，无 DXIL/DXC）**。W1 前端（词法/语法/AST/语义/注解/std140/format）在跑；W2 IR+反射 JSON / W3 SPIR-V / W4 WGSL+MSL / W5 真 GPU 联调全部 `planned`；内建 shader 预览图 `planned`。详见 `docs/shader.md` |
+| 粒子系统 | `partial` | CPU 模拟（重力/阻力/吸引子/平面碰撞/寿命与大小颜色曲线）+ SoA 零分配池 + 软件单批 billboard 提交；10 万粒子 640×360 native AOT P50 103.0 / P99 115.0 ms，池分配 0，draw call 1，160 B/粒子 ≈15.26 MB；另有 [VFX1 实例化绘制](player-particles.md)，D3D12 / WGL、Android GLES、WebGPU 世界与 Canvas，iOS Metal 仅导出待验，最多 4096 个；经典模拟器的 GPU compute 与实例化仍 `planned`，详见 `docs/particles.md` |
+| Shader（Wang Shader `*.wshader` → SPIR-V / WGSL / MSL） | `partial` | 口径定案：**不兼容 HLSL，重设计自有语言 Wang Shader**（替代品不是方言）；自研 `wsc`（纯 Wang，独立仓库 `wang-shader-compiler`），SPIR-V / WGSL / MSL 三发射器，**无 DXIL/DXC 发射器**。W1 前端（词法/语法/AST/语义/注解/std140/format）在跑；W2 IR+反射 JSON / W3 SPIR-V / W4 WGSL+MSL / W5 真 GPU 联调全部 `planned`；内建 shader 预览图 `planned`。详见 `docs/shader.md` |
 | 后处理（Bloom/AA/色调映射） | `partial` | CPU 软件链路：Reinhard tonemap、bloom、vignette、saturation、gamma（6 测试，解释器 + native）；`render/post_volume.wang` 加整数定点 brightness/contrast/saturation/vignette/bloom + tonemap，7 项越界拒绝、scratch 复用、双跑 hash 稳定（10 测试双端），与 CPU 基线 avg_diff=0.1393/max_diff=1；FXAA/LUT/景深与 GPU volume 通道 `planned` |
 | 相机栈 / 多相机合成 | `partial` | `render/camera_stack.wang`：1~4 条目、priority 稳定排序、视口 10000 定点、solid/none clear、离屏 target、VirtualCamera 接线、零分配 resolve（9 测试双端，双跑 hash 一致）；skybox 无采样源 `[blocked]` |
 | 物理（刚体/碰撞/关节） | `partial` | 只有 AABB 与平台跳跃用的简化碰撞，无刚体求解器 |
 | 音频 | `planned` | — |
-| 输入（键鼠/触摸/手柄） | `partial` | 内存事件队列可跑（马里奥脚本注入），未接宿主窗口 |
+| 输入（键鼠/触摸/手柄） | `partial` | [工程输入及各平台边界](player-gamepads.md)；Windows [本机双开](test-sync.md)支持同步输入及 3D 姿态镜像，非公网多人服务 |
 | 资源管线 / AssetBundle | `partial` | 引用计数句柄（多处 acquire，计数归零才释放）+ 路径缓存（同路径不重复读盘）+ 缺失路径显式错误不 panic + 释放后可重载；`.assetbundle` 打包/序列化与真实 FS 读取 `planned`；见 `src/assets/manager.wang` |
 | 热重载（dev 路径） | `done` | 50/50 发布、**P50 5 ms / P99 7 ms**、状态逐位保留、类型不兼容拒绝并保留旧模块 |
-| 发布产物热更 | `not-planned` | AOT 原生二进制无法原地换代码；除未来做 DLL plugin 通道 |
+| 发布产物热更 | `partial` | [已签名的资源更新](bundles.md)；[玩法代码替换](native-gameplay-reload.md)限开发预览，不允许发行包加载任意代码 |
 | ECS / DOTS | `not-planned` | 与"好好读的帧循环"目标冲突，先不引入第二套架构 |
 | 多线程渲染 | `not-planned` | 软件路径单线程；GPU 通道未通前无意义 |
 
@@ -66,20 +66,20 @@ Windows Studio 预览的功能状态见下表。运行时和其他平台以各�
 | Windows x64 原生打包 | `done` | 三产物 zip 0.23 MB + SHA256 |
 | 零托管运行时验收 | `done` | `scripts/verify_runtime.ps1` 解析 PE 导入表：产物仅 `kernel32` / `ws2_32` / `msvcrt`，managed=0；合成 `mscoree`/`coreclr` PE 必 FAIL |
 | 场景数据格式 | `done` | 行格式 v1 + YAML v1（`scene_io_yaml.wang`，读写纯 Wang，解释器与 AOT 一致，save→load→save 字节相同） |
-| D3D12 真 GPU | `not-planned` | D3D12 is not planned; Vulkan is the single native graphics backend |
+| D3D12 真 GPU | `partial` | [原生 2D/3D 窗口、安装与回读](windows-graphics.md)，支持运行中设备丢失限次重建；未验证系统级驱动重置 |
 | Vulkan (Windows) | `partial` | instance / 物理设备枚举 / 设备名 / apiVersion / 显存探测打通（RTX 2080 SUPER，7987.00 MB）；离屏 clear 回读打通；图形管线 + 三角形绘制回读 `[blocked]`：`vkCreateGraphicsPipelines` 返回 -13，颜色附件格式位与描述符/UBO/采样器待排查 |
 | Vulkan (Android) | `partial` | 后端注册表 + 显式拒绝文本；缺 NDK 交叉工具链与 FFI |
 | Metal (iOS) | `partial` | 同上，缺 Xcode 交叉工具链与 FFI |
 | Web (wasm) | `partial` | 软件帧缓冲单帧 hash 与 native 逐位一致，**17.42 s/帧不可实时**；WebGPU 桥缺失 |
-| 微信小游戏 | `planned` | 依赖 wasm 构建 + adapter |
+| 微信 / 抖音小游戏 | `partial` | [2D WebGPU 工程导出与本地探针](mini-games.md)，不含 IDE 发布或真机验收 |
 | Switch | `not-planned` | 需 Nintendo NDA SDK，公开仓库拿不到头文件与工具链 |
 | 模块定义 `.asmdef` | `planned` | D2 承诺项；`prune_modules` 已可用（可达性 BFS + 符号证据） |
 | PackageManager | `partial` | 清单 / 锁 / 同名冲突 / 路径 / clone 规格在 Wang 层落地；`os.exec` 隐藏窗口真 clone（`--depth 1 --branch <tag>`）+ `rev-parse HEAD` 回写锁、缓存复用、幂等、失败清目录，本地临时仓端到端测试全绿（`tests/package_clone.test.wang` 2 用例）；禁 submodule；与 `wang.toml` 同名即报错。缺口：`Sys.Exec` 仅解释器宿主，AOT/wasm 未派生；native `Json.Remove` 点分嵌套删除未递归；缓存到 Plugins 落盘未做。见 `docs/package-manager.md` |
-| Build 面板 | `partial` | 面板与 CLI 共用 `build_plan()` / `build_run()`（`src/tools/build_plan.wang` + `src/editor/build_panel.wang`）；同参数两路径产物 SHA256 一致 `717d77c7865a331042c4cb28a3b29fd49b55cfb52b8a521bf291e6aba9c74f75`；web / wechat `planned` 不产产物，android / ios 后端 partial；真实 native 打包仍走既有 build-bin / build-cpp |
+| Build 面板 | `partial` | 面板与 CLI 共用 `build_plan()` / `build_run()`（`src/tools/build_plan.wang` + `src/editor/build_panel.wang`）；同参数两路径产物 SHA256 一致 `717d77c7865a331042c4cb28a3b29fd49b55cfb52b8a521bf291e6aba9c74f75`；旧面板本身不生成 web / wechat 包，独立导出分别走 `tools/player.ps1 web` 和 `tools/mini-game.ps1`，android / ios 后端 partial；真实 native 打包仍走既有 build-bin / build-cpp |
 | 设备模拟器 `be-simulator` | `planned` | 本轮承诺项，独立仓库，走 PackageManager 装 |
 | Agent 接口（MCP 工具面 / CLI / skills） | `partial` | MCP 形状 JSON-RPC 注册表 + 编辑器 5 工具 + `agent_cli` 适配器；8 测试（解释器 + native）；stdio/HTTP transport、resources/prompts/sampling `planned`。skills 走项目级 `.opencode/` |
 | 分析器 / Profiler | `partial` | `benchmarks/bench.wang` + 4 条不变式断言；帧级火焰图 `planned` |
-| 热更 CDN / 差量更新 | `planned` | — |
+| 热更 CDN / 差量更新 | `partial` | [分块下载、复用和回滚](bundles.md)；公网生产 CDN 未验收 |
 | 托管运行时（CLR/Mono/IL2CPP 等价物） | `not-planned` | 全链路无托管运行时是硬约束；脚本层就是 Wang 本身 |
 
 ---

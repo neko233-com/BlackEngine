@@ -1,21 +1,31 @@
-# BlackEngine test gate: interpreter suite + native AOT smoke. No CI.
+# BlackEngine gates run only the engine tests, never independent demo projects.
+# Use -RequireNativeCoverage for strict AOT parity and -VerifyDemoShots for
+# the external demo captures in addition to the three live engine frames.
 param(
     [ValidateRange(1, 8)][int]$Jobs = 4,
     [switch]$SkipNative,
-    [ValidateRange(1, 86400)][int]$TimeoutSeconds = 1200
+    [ValidateRange(1, 86400)][int]$TimeoutSeconds = 1200,
+    [switch]$RequireNativeCoverage,
+    [switch]$VerifyDemoShots
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 . "$PSScriptRoot/guard.ps1"
+if ($SkipNative -and ($RequireNativeCoverage -or $VerifyDemoShots)) {
+    throw 'Native coverage and external demo rendering require the native toolchain'
+}
 $wang = Get-Wang
 
 # Wang uses <project>/.wang-tmp even if TEMP is set. Keep local clone
 # fixtures, generated scene files and test executables inside one lease.
 $run = New-BeRunCache
 $originalPath = $env:PATH
+$originalCompiler = $env:WANG_EXE
 $entered = $false
 try {
+    # Keep explicit relative overrides valid inside the isolated project.
+    $env:WANG_EXE = $wang
     # git-next currently creates a partial clone on --depth 1 --branch.
     # Package tests require full Git for Windows, scoped to these child processes.
     $gitExe = Get-Command git.exe -All | Where-Object { $_.FileVersionInfo.ProductName -eq 'Git' -or $_.FileVersionInfo.FileDescription -eq 'Git for Windows' } | Select-Object -First 1
@@ -27,26 +37,55 @@ try {
     Push-Location $suiteDir.FullName
     $entered = $true
     $failed = 0
+    $unsupported = 0
+    $testRoot = (Get-Item -LiteralPath 'tests').FullName
+    $pending = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($file in Get-ChildItem -LiteralPath $testRoot -Recurse -File -Filter '*.test.wang') {
+        [void]$pending.Add([IO.Path]::GetRelativePath($testRoot, $file.FullName).Replace('\','/'))
+    }
+    $expectedCount = $pending.Count
+    if (!$expectedCount) { throw 'No engine tests found' }
 
     foreach ($suite in 'interpreter', 'native') {
-        $arguments = @('test', '.', '-j', "$Jobs")
+        $arguments = @('test', 'tests', '-j', "$Jobs")
         if ($suite -eq 'native') {
             if ($SkipNative) { break }
             $arguments += '--native'
         }
         "== $suite suite =="
         try {
+            # Require a complete summary as well as exit code zero. An empty
+            # discovery result or truncated stream must never look like success.
+            $complete = $false
             Invoke-BeProcess -FilePath $wang -ArgumentList $arguments -TimeoutSeconds $TimeoutSeconds |
-                ForEach-Object { "  $_" }
+                ForEach-Object {
+                    "  $_"
+                    if ($suite -eq 'interpreter') {
+                        if ($_ -match '^== (.+\.test\.wang) ==$') {
+                            [void]$pending.Remove(($Matches[1].Replace('\','/') -replace '^tests/',''))
+                        }
+                        if ($_ -match '^result: ([1-9]\d*) passed, (\d+) skipped, 0 failed, (\d+) total$') {
+                            $complete = ([int]$Matches[1] + [int]$Matches[2]) -eq [int]$Matches[3]
+                        }
+                    } elseif ($_ -match '^native: [1-9]\d* passed, 0 failed, (\d+) unsupported, (\d+) file\(s\)$') {
+                        $unsupported = [int]$Matches[1]
+                        $complete = [int]$Matches[2] -eq $expectedCount
+                    }
+                }
+            if (!$complete) { throw "Missing or incomplete $suite result for $expectedCount engine test files" }
             if ($suite -eq 'interpreter') {
-                # The verifier's unit tests must not depend on test file order.
-                # Independently compare *new* renderer outputs with known frames.
+                if ($pending.Count) { throw "Unexecuted test files: $($pending -join ', ')" }
+                # Independently compare new renderer outputs with known frames.
                 foreach ($shot in 'engine-frame','urp-full','urp-minimum') {
                     $expected = Get-FileHash -LiteralPath "tests/fixtures/visual/$shot.png"
                     $rendered = Get-FileHash -LiteralPath "build/shots/$shot.png"
                     if ($expected.Hash -ne $rendered.Hash) { throw "Renderer changed: $shot" }
                     "  $shot.png matches reference"
                 }
+            } elseif ($unsupported) {
+                $message = "$unsupported file(s) unsupported; native coverage incomplete"
+                if ($RequireNativeCoverage) { throw $message }
+                Write-Warning $message
             }
         } catch {
             Write-Warning "$suite suite failed: $_"
@@ -54,11 +93,20 @@ try {
         }
     }
 
+    if ($VerifyDemoShots) {
+        # Run this after both suites so missing demo toolchain capabilities
+        # cannot prevent the engine tests from reporting their own results.
+        & "$PSScriptRoot/prepare-shots.ps1" -ProjectRoot $suiteDir.FullName -TimeoutSeconds $TimeoutSeconds
+        Invoke-BeProcess $wang @('run','src/tools/verify_shots.wang') $TimeoutSeconds
+    }
     if ($failed -ne 0) { throw "$failed gate(s) failed" }
-    "all gates green"
+    if ($SkipNative) { "interpreter passed, native not requested" }
+    elseif ($unsupported) { "supported tests passed, $unsupported native files unsupported" }
+    else { "all gates green" }
 }
 finally {
     if ($entered) { Pop-Location }
     $env:PATH = $originalPath
+    $env:WANG_EXE = $originalCompiler
     Close-BeRunCache $run
 }
