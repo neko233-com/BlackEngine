@@ -46,6 +46,7 @@
 | 文件及容器 | 可设置的控件 |
 | --- | --- |
 | `theme.css` 的 `#Workspace.tabstrip` 和 `#Dock.tabstrip` | `.tab`，例如 `#Scene.tab:active`。分隔条使用 `#Workspace > .splitter` |
+| `#Workspace.workspace` | `.dock-guide` 的 left、right、top、bottom 四个 ID，可设置 `:active` 和 `:disabled`。样式不改变拖动时的目标范围 |
 | `#Playbar.toolbar` | `.transport` 下的 `#PlayMode`、`#Pause`、`#Step`，等待同步时附加 `.waiting` |
 | `#left.toolbar` 等工具区 | [工具栏示例](../examples/Styles/Editor/toolbar.beui)中的按钮 ID 和 `.tool`，区域名可用 top、left、right、scene、game、inspector |
 | `#review.panel` 等 F9 扩展页 | [面板示例](../examples/Panels/Editor/panels.beui)中的 `.metric`、`.caption`、`.section`、`.divider`、`.button.extension` 和 `.button.navigation` |

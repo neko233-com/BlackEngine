@@ -45,6 +45,7 @@ import "scene_storage.wang" as masks;
 import "layout_session.wang" as panels;
 import "layout_history.wang" as journal_layout;
 import "dock_options.wang" as destinations;
+import "dock_guides.wang" as guides;
 import "layouts.wang" as sizes;
 import "docktree.wang" as docktree;
 import "tab_strip.wang" as tabs;
@@ -1643,9 +1644,20 @@ fn popup(s:State,v:gui.Ui,x:int64,y:int64,w:int64,rows:int64){
         gui.label(v,x+14,y+8,w-102,hint,TEXT,APP);
         gui.label(v,x+w-80,y+8,73,ToString(n)+" / "+ToString(labels.Len()),MUTED,APP);
     }else if(s.kind=="DockPlacement"){
-        chrome.fill(v,x+5,y+5,w-126,30,6,APP,HEAD,false);
-        gui.label(v,x+13,y+8,w-141,hint,TEXT,APP);
-        gui.hit(v,"search",x+5,y+5,w-126,30);
+        var field=w-126;
+        if(s.layout.groupTool!=""){
+            field-=75;
+            var mode=lang.pick(s.zh,"移整组","Group");
+            if(!s.layout.moves.tool){mode=lang.pick(s.zh,"单标签","Tab");}
+            var surface=PANEL;
+            if(chrome.over(v,x+w-191,y+5,70,30)){surface=ACTIVE;}
+            chrome.fill(v,x+w-191,y+5,70,30,6,surface,HEAD,false);
+            gui.label(v,x+w-181,y+8,57,mode,TEXT,surface);
+            gui.hit(v,"DockGroup",x+w-191,y+5,70,30);
+        }
+        chrome.fill(v,x+5,y+5,field,30,6,APP,HEAD,false);
+        gui.label(v,x+13,y+8,field-15,hint,TEXT,APP);
+        gui.hit(v,"search",x+5,y+5,field,30);
         chrome.fill(v,x+w-116,y+5,110,30,6,ACTIVE,HEAD,false);
         gui.label(v,x+w-101,y+8,84,lang.pick(s.zh,"最大化","Maximize"),TEXT,ACTIVE);
         gui.hit(v,"DockMaximize",x+w-116,y+5,110,30);
@@ -1868,6 +1880,9 @@ fn dock_picker(s:State,v:gui.Ui,name:string,x:int64,y:int64){
     if(!destinations.prepare(m.moves,m.baseline,name,v.width,v.height,s.zh)){
         s.status=lang.pick(s.zh,"没有合适的停靠位置","No available docking destinations");return;
     }
+    m.groupTool="";
+    if(m.moves.tool){m.groupTool=name;}
+    if(name.StartsWith("Dock")){m.groupTool=current_tool(s,name);}
     s.kind="DockPlacement";s.menuX=Math.Imax(4,x);s.menuY=Math.Imax(56,y);
     s.picker.active= -1;gui.filter(s.picker,m.moves.labels,"");
     v.dirty=true;
@@ -1881,6 +1896,11 @@ fn place_dock(s:State,v:gui.Ui,i:int32){
     sizes.commit_tree(m.book,m.candidate);
     split_plan(s,v);
     if(choices.tool){action(s,v,choices.source);}
+    else if(choices.source.StartsWith("Dock")){
+        let active=docktree.active(m.baseline,choices.source);
+        if(choices.rows.Get(i).edge=="merge"){action(s,v,active);}
+        else{focus_pane(s,active);}
+    }
     else{focus_pane(s,choices.source);}
     s.layers.last="";s.lastTab="";sync_browser(s);
     s.status=panels.persist(m,s.p.root,s.zh,lang.pick(s.zh,"已保存停靠布局","Dock layout saved"));
@@ -1892,7 +1912,10 @@ fn layout_input(s:State,v:gui.Ui)->bool{
     if(v.key==516 && split_view(s)){
         var source=sizes.tab_pane(v.target);
         if(source==""){return false;}
-        if(source=="Dock"){source=v.target;}
+        if(source=="Dock"){
+            source=v.target;
+            if(pressed(16)){source=tool_group(s,v.target);}
+        }
         dock_picker(s,v,source,v.host.x,v.host.y);return true;
     }
     if(!v.ctrl || s.typing || s.properties.active || s.browser_view.editing || s.history.editing){return false;}
@@ -2220,6 +2243,7 @@ pub fn draw(s:State,v:gui.Ui){
     }
     glyphs.ghost(s.damage,v);
     drop_outline(s,v);
+    if(s.tabMoved && s.dragTab!=""){draw_guides(s,v);}
     gui.present(v);
 }
 
@@ -2778,6 +2802,17 @@ fn layout_name_event(s:State,v:gui.Ui){
     m.draft=base+text;m.replaceName=false;
 }
 fn menu(s:State,v:gui.Ui){
+    if(s.kind=="DockPlacement" && s.layout.groupTool!="" &&
+        ((v.key==513 && v.target=="DockGroup") || (v.ctrl && v.key==71))){
+        let tool=s.layout.groupTool;
+        var name=tool;
+        if(s.layout.moves.tool){name=tool_group(s,tool);}
+        let px=s.menuX;let py=s.menuY;
+        close_menu(s);
+        dock_picker(s,v,name,px,py);
+        s.layout.groupTool=tool;
+        v.dirty=true;return;
+    }
     if(s.kind=="DockPlacement" && v.key==513 && v.target=="DockMaximize"){
         let name=s.layout.moves.source;
         close_menu(s);
@@ -3376,8 +3411,9 @@ pub fn diagnostics(s:State,v:gui.Ui)->string{
         Json.Put(panels,"Scene",debug_rect(p.scene));
         Json.Put(panels,"Game",debug_rect(p.game));
         Json.Put(panels,"Dock",debug_rect(p.dock));
+        let selected=Json.Object();let order=Json.Object();
         if(grouped(s)){
-            let selected=Json.Object();
+            let live=sizes.live_tree(s.layout.book);
             var groupIndex:int32=0;
             while(groupIndex<5){
                 let group=docktree.group(groupIndex);
@@ -3385,11 +3421,23 @@ pub fn diagnostics(s:State,v:gui.Ui)->string{
                 if(area.w>0){
                     if(groupIndex>0){Json.Put(panels,group,debug_rect(area));}
                     Json.Put(selected,group,Json.FromString(current_tool(s,group)));
+                    let ids=Json.Array();
+                    var j:int32=0;
+                    while(j<docktree.count(live,group)){
+                        Json.Push(ids,Json.FromString(docktree.tab_at(live,group,j)));j+=1;
+                    }
+                    Json.Put(order,group,ids);
                 }
                 groupIndex+=1;
             }
-            Json.Put(o,"toolGroups",selected);
+        }else{
+            Json.Put(selected,"Dock",Json.FromString(current_tool(s,"Dock")));
+            let ids=Json.Array();let defaults=["Project","Console","Performance","Agent","Panels"];
+            var j:int32=0;
+            while(j<defaults.Len()){Json.Push(ids,Json.FromString(defaults.Get(j)));j+=1;}
+            Json.Put(order,"Dock",ids);
         }
+        Json.Put(o,"toolGroups",selected);Json.Put(o,"toolTabs",order);
         Json.Put(o,"panels",panels);
         Json.Put(o,"custom",Json.FromBool(p.custom));
     }
@@ -4588,9 +4636,12 @@ fn start_tab(s:State,v:gui.Ui,name:string){
     if(!own_capture(v)){return;}
     panels.capture_tree(s.layout,split_plan(s,v));
     let m=s.layout;
-    m.dragged="";m.marker= -1;
+    m.dragged="";m.marker= -1;m.groupTool="";
+    // Pulling out an inactive tab must not select its neighbour in the
+    // original group. A click selects it only after the button is released.
+    if(!grouped(s)){docktree.activate(m.baseline,current_tool(s,"Dock"));}
     if(name.StartsWith("Dock")){
-        docktree.activate(m.baseline,v.target);
+        m.groupTool=v.target;
         if(!pressed(16)){m.dragged=v.target;}
     }
     s.dragTab=name;s.dropTab="";s.tabMoved=false;
@@ -4616,7 +4667,18 @@ fn drop_target(s:State,v:gui.Ui)->string{
     let p=split_plan(s,v);
     let target=sizes.hit(p,v.host.x,v.host.y);
     m.marker= -1;
-    if(target=="" || (sizes.custom(m.book) && !p.custom)){return "";}
+    m.guides.active= -1;
+    if(sizes.custom(m.book) && !p.custom){return "";}
+    let outer=guides.hit(m.guides,v.host.x,v.host.y);
+    if(outer>=0){
+        let item=m.guides.items.Get(outer);
+        m.guides.active=outer;
+        if(!item.available){return "";}
+        docktree.copy(m.candidate,item.trial);
+        m.previewing=true;
+        return "Workspace";
+    }
+    if(target==""){return "";}
     let r=sizes.rect(p,target);
     var edge=dock_edge(r,v.host.x,v.host.y);
     if(m.dragged!="" && edge!="center" && (edge!="tab" || target.StartsWith("Dock"))){
@@ -4624,6 +4686,10 @@ fn drop_target(s:State,v:gui.Ui)->string{
         return "";
     }
     if(target==s.dragTab){return "";}
+    if(edge=="tab" && s.dragTab.StartsWith("Dock") && target.StartsWith("Dock")){
+        if(panels.propose_strip(m,s.dragTab,target,edge,v.host.x-r.x-1)){return target;}
+        return "";
+    }
     if(edge!="tab" || p.custom){
         if(edge=="tab"){edge="center";}
         if(panels.propose(m,s.dragTab,target,edge)){return target;}
@@ -4643,11 +4709,11 @@ fn drag_scroll(s:State,v:gui.Ui,now:int64)->bool{
     let m=s.layout;
     var group="";
     var direction:int32=0;
-    if(m.dragged!="" && s.tabMoved){
+    if(s.dragTab.StartsWith("Dock") && s.tabMoved && guides.hit(m.guides,v.host.x,v.host.y)<0){
         let p=m.plan;
         group=sizes.hit(p,v.host.x,v.host.y);
         let i=panels.group_index(group);
-        if(i>=0){
+        if(i>=0 && (m.dragged!="" || group!=s.dragTab)){
             let r=sizes.rect(p,group);
             if(v.host.y<r.y+32){
                 direction=tabs.drag_direction(m.strips.Get(i),v.host.x-r.x-1);
@@ -4669,8 +4735,10 @@ fn tab_event(s:State,v:gui.Ui){
         return;
     }
     if(!abort && v.key!=512 && v.key!=514){return;}
-    if(!abort && (Math.Iabs(v.host.x-s.tabX)>=6 || Math.Iabs(v.host.y-s.tabY)>=6)){
+    if(!abort && !s.tabMoved && (Math.Iabs(v.host.x-s.tabX)>=6 || Math.Iabs(v.host.y-s.tabY)>=6)){
         s.tabMoved=true;s.lastTab="";
+        let m=s.layout;
+        guides.prepare(m.guides,m.baseline,s.dragTab,m.dragged,v.width,v.height);
     }
     if(!abort && s.tabMoved){
         if(v.key==512){drag_scroll(s,v,Time.NowMs());}
@@ -4678,10 +4746,9 @@ fn tab_event(s:State,v:gui.Ui){
     }
     if(!abort && v.key!=514){return;}
     let source=s.dragTab;let target=s.dropTab;
-    // The pressed tab lives in the captured tree until release. Cancelling
-    // an inactive tab drag must not save a selection or re-open Project.
-    let pressedTool=docktree.active(s.layout.baseline,source);
     let clicked=!s.tabMoved;
+    var pressedTool=s.layout.groupTool;
+    if(!clicked && s.layout.dragged==""){pressedTool=docktree.active(s.layout.baseline,source);}
     s.dragTab="";s.dropTab="";s.tabMoved=false;gui.drag_samples(v,false);
     if(own_capture(v)){mouse.release();}
     var changed=false;
@@ -4698,6 +4765,50 @@ fn tab_event(s:State,v:gui.Ui){
         s.status=panels.persist(s.layout,s.p.root,s.zh,lang.pick(s.zh,"已保存停靠布局","Dock layout saved"));
     }
     v.dirty=true;
+}
+// The captured drag handles its own picking. Drawing the guides must not
+// add GUI hits or transfer focus to a control behind a drop target.
+fn draw_guides(s:State,v:gui.Ui){
+    let m=s.layout;
+    if(sizes.custom(m.book) && !m.plan.custom){return;}
+    let g=m.guides;
+    var i:int32=0;
+    while(i<4){
+        let a=g.items.Get(i);
+        let highlighted=g.active==i && a.available;
+        let t=s.paint;
+        css.resolve_in(s.theme,t,"Workspace","workspace",a.edge,"dock-guide",highlighted,highlighted,false,!a.available);
+        chrome.paint(v,t,a.x,a.y,a.w,a.h,APP,false);
+        let x=a.x+a.w/2-10;let y=a.y+a.h/2-8;
+        gui.box(v,x,y,20,16,t.fg);
+        gui.box(v,x+1,y+1,18,14,t.bg);
+        if(i==0){gui.box(v,x+2,y+2,5,12,t.fg);}
+        if(i==1){gui.box(v,x+13,y+2,5,12,t.fg);}
+        if(i==2){gui.box(v,x+2,y+2,16,4,t.fg);}
+        if(i==3){gui.box(v,x+2,y+10,16,4,t.fg);}
+        i+=1;
+    }
+    var message=lang.pick(s.zh,"拖到工作区外沿停靠    Esc 取消","Drag to a workspace edge to dock    Esc Cancel");
+    if(m.previewing && m.marker>=0 && m.dragged==""){
+        message=lang.pick(s.zh,"松开合并整个标签组    Esc 取消","Release to merge the tab group    Esc Cancel");
+    }
+    if(g.active>=0){
+        let a=g.items.Get(g.active);
+        if(!a.available){message=lang.pick(s.zh,"此方向无法停靠    Esc 取消","Edge unavailable    Esc Cancel");}
+        else{
+            var target=s.dragTab;
+            if(m.dragged!=""){target=docktree.owner(a.trial,m.dragged);}
+            let result=docktree.pane(a.trial,target);
+            let dims=ToString(result.w)+" × "+ToString(result.h);
+            message=lang.pick(s.zh,"松开停靠    ","Release to dock    ")+dims+"    Esc";
+            let center=result.x+result.w/2-77;let top=result.y+result.h/2-17;
+            chrome.fill(v,center-1,top-1,156,36,10,LINK,APP,false);
+            chrome.fill(v,center,top,154,34,9,0x192634,LINK,false);
+            gui.label(v,center+27,top+5,120,dims,0xe6f3ff,0x192634);
+        }
+    }
+    gui.box(v,0,v.height-28,430,28,APP);
+    gui.label(v,13,v.height-26,410,message,LINK,APP);
 }
 fn drop_outline(s:State,v:gui.Ui){
     if(!s.tabMoved || s.dropTab==""){return;}

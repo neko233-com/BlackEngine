@@ -336,19 +336,50 @@ fn parent(t:Tree,id:int32)->int32{
 fn replace(n:Node,old:int32,next:int32){
     if(n.a==old){n.a=next;}else{n.b=next;}
 }
+fn side(edge:string)->bool{
+    return edge=="left" || edge=="right" || edge=="top" || edge=="bottom";
+}
+// The sibling keeps its subtree. The caller reuses or retires the split.
+fn detach(t:Tree,split:int32,slot:int32){
+    let n=t.nodes.Get(split);
+    var sibling=n.a;
+    if(sibling==slot){sibling=n.b;}
+    if(split==t.root){t.root=sibling;}
+    else{replace(t.nodes.Get(parent(t,split)),split,sibling);}
+}
+// A workspace edge wraps every remaining pane. Store a quarter of the usable
+// extent and let arrange enforce the minimum on each side at the current size.
+fn wrap(t:Tree,split:int32,slot:int32,edge:string){
+    let across=edge=="top" || edge=="bottom";
+    if(edge=="left" || edge=="top"){link(t,split,slot,t.root,across,25000);}
+    else{link(t,split,t.root,slot,across,75000);}
+    t.root=split;
+}
 // Reuse the source split at its new location. Unrelated ratios are retained.
 // A move changes the topology only; the caller chooses the new bounds.
 pub fn move(t:Tree,source:string,target:string,edge:string)->bool{
     let a=leaf(source);let b=leaf(target);
-    if(a<0 || b<0 || a==b || !valid(t)){return false;}
-    let from=parent(t,a);let to=parent(t,b);
-    if(from<0 || to<0){return false;}
+    if(a<0 || a==b || !valid(t)){return false;}
+    let from=parent(t,a);
+    if(from<0){return false;}
     let origin=t.nodes.Get(from);
+    if(target=="Workspace"){
+        if(!side(edge)){return false;}
+        if(from==t.root && origin.across==(edge=="top" || edge=="bottom") &&
+            (origin.a==a)==(edge=="left" || edge=="top")){return false;}
+        detach(t,from,a);
+        wrap(t,from,a,edge);
+        t.ready=false;
+        return true;
+    }
+    if(b<0){return false;}
+    let to=parent(t,b);
+    if(to<0){return false;}
     if(edge=="center"){
         if(from==to){let tmp=origin.a;origin.a=origin.b;origin.b=tmp;}
         else{replace(origin,a,b);replace(t.nodes.Get(to),b,a);}
     }else{
-        if(edge!="left" && edge!="right" && edge!="top" && edge!="bottom"){return false;}
+        if(!side(edge)){return false;}
         let across=edge=="top" || edge=="bottom";
         var first=a;var last=b;
         if(edge=="right" || edge=="bottom"){first=b;last=a;}
@@ -359,10 +390,7 @@ pub fn move(t:Tree,source:string,target:string,edge:string)->bool{
                 fraction=origin.ratio;
             }
         }else{
-            var sibling=origin.a;
-            if(sibling==a){sibling=origin.b;}
-            if(from==t.root){t.root=sibling;}
-            else{replace(t.nodes.Get(parent(t,from)),from,sibling);}
+            detach(t,from,a);
             replace(t.nodes.Get(to),b,from);
         }
         link(t,from,first,last,across,fraction);
@@ -376,10 +404,7 @@ pub fn move(t:Tree,source:string,target:string,edge:string)->bool{
 fn collapse(t:Tree,slot:int32){
     let p=parent(t,slot);
     let n=t.nodes.Get(p);
-    var other=n.a;
-    if(other==slot){other=n.b;}
-    if(p==t.root){t.root=other;}
-    else{replace(t.nodes.Get(parent(t,p)),p,other);}
+    detach(t,p,slot);
     n.a=-1;n.b=-1;
     let last=t.limit-1;
     if(p!=last){
@@ -413,6 +438,38 @@ fn anchor_project(t:Tree){
         i+=1;
     }
 }
+fn insertion(t:Tree,g:int32,before:string)->int32{
+    if(before==""){return size(t,g);}
+    let key=tool_id(before);
+    if(key<0 || t.tools.Get(key).gid!=g){return -1;}
+    return t.tools.Get(key).rank;
+}
+// Insert the entire strip in one pass. Individual transfers could rename the
+// destination after moving Project, or select the last moved tab instead of
+// the active one. Validate the destination before detaching any geometry.
+pub fn merge(t:Tree,source:string,target:string,before:string)->bool{
+    let src=gid(source);let dest=gid(target);
+    if(src<0 || dest<0 || src==dest || !valid(t)){return false;}
+    let n=size(t,src);
+    if(n==0 || size(t,dest)==0){return false;}
+    let at=insertion(t,dest,before);
+    if(at<0){return false;}
+    collapse(t,dock_id(src));
+    var i:int32=0;
+    while(i<5){
+        let a=t.tools.Get(i);
+        if(a.gid==src){
+            a.gid=dest;a.rank+=at;
+        }else if(a.gid==dest){
+            if(a.rank>=at){a.rank+=n;}
+            a.chosen=false;
+        }
+        i+=1;
+    }
+    anchor_project(t);
+    t.ready=false;
+    return true;
+}
 // Remove and insert without growing any lists. Select the successor of an
 // active tab on removal, or its predecessor if it was the final tab.
 fn relocate(t:Tree,id:int32,dest:int32,at:int32,n:int32){
@@ -441,18 +498,15 @@ fn relocate(t:Tree,id:int32,dest:int32,at:int32,n:int32){
 }
 pub fn transfer(t:Tree,tab:string,target:string,edge:string,before:string)->bool{
     let id=tool_id(tab);let dest=leaf(target);
-    if(id<0 || dest<0 || !valid(t) || !t.nodes.Get(dest).seen){return false;}
+    if(id<0 || !valid(t)){return false;}
+    if(target!="Workspace" && (dest<0 || !t.nodes.Get(dest).seen)){return false;}
     let moved=t.tools.Get(id);
     let src=moved.gid;let n=size(t,src);
     if(edge=="tab"){
         let g=gid(target);
         if(g<0){return false;}
-        var at=size(t,g);
-        if(before!=""){
-            let key=tool_id(before);
-            if(key<0 || key==id || t.tools.Get(key).gid!=g){return false;}
-            at=t.tools.Get(key).rank;
-        }
+        var at=insertion(t,g,before);
+        if(at<0){return false;}
         if(g==src){
             if(at>moved.rank){at-=1;}
             if(at==moved.rank){return false;}
@@ -460,19 +514,22 @@ pub fn transfer(t:Tree,tab:string,target:string,edge:string,before:string)->bool
         relocate(t,id,g,at,n);
         return true;
     }
-    if(before!="" || (edge!="left" && edge!="right" && edge!="top" && edge!="bottom")){return false;}
+    if(before!="" || !side(edge)){return false;}
     if(n==1){return move(t,group(src),target,edge);}
     var free:int32=1;
     while(free<5 && size(t,free)>0){free+=1;}
     if(free>=5 || t.limit>=13){return false;}
     let split=t.limit;
-    let p=parent(t,dest);
-    if(p<0){return false;}
     let slot=dock_id(free);
-    let across=edge=="top" || edge=="bottom";
-    replace(t.nodes.Get(p),dest,split);
-    if(edge=="left" || edge=="top"){link(t,split,slot,dest,across,50000);}
-    else{link(t,split,dest,slot,across,50000);}
+    if(target=="Workspace"){wrap(t,split,slot,edge);}
+    else{
+        let p=parent(t,dest);
+        if(p<0){return false;}
+        let across=edge=="top" || edge=="bottom";
+        replace(t.nodes.Get(p),dest,split);
+        if(edge=="left" || edge=="top"){link(t,split,slot,dest,across,50000);}
+        else{link(t,split,dest,slot,across,50000);}
+    }
     t.limit+=1;
     relocate(t,id,free,0,n);
     return true;

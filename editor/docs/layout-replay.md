@@ -21,27 +21,62 @@ $r.runs | Select-Object template,width,height,checks,failedStep,reason,observed
 | --- | --- | --- |
 | resize、cancel-resize | 分隔条、带方向的位移 | 在当前命中框中央按下，横向拖动竖线或纵向拖动横线，再释放或按 Escape |
 | reset | 分隔条 | 双击该分隔条，恢复自动布局或平分自定义分区 |
-| dock、cancel-dock | 来源标签、目标面板、位置 | 从标签发起拖拽，在目标面板内松开或按 Escape |
+| dock、cancel-dock | 来源标签、目标面板或 Workspace、位置 | 从标签发起拖拽，在目标面板内或整个工作区外沿松开或按 Escape |
+| dock-group、cancel-dock-group | 工具、目标面板或 Workspace、外沿 | 移动工具所在的整个标签组，或在松开前取消 |
+| merge-group、cancel-merge-group | 工具、目标工具、Before 或 After | 将整个来源组插到目标标签之前或之后，或在松开前取消 |
 | undo、redo | 无 | 用布局历史快捷键撤销或重做 |
 | expect | styles、布尔值 | 检查工作区和后台的主题是否都加载成功，见[样式验收](responsive-theme.md#验证) |
 | expect | custom、布尔值 | 检查是否启用了自定义树 |
 | expect | auto、轴名、布尔值 | 检查预设布局是否保留该轴的自动尺寸请求 |
+| expect | together、工具 A、工具 B、布尔值 | 检查两个工具当前是否在同一组 |
+| expect | edge、面板或工具名、外沿、布尔值 | 比较目标是否占满工作区指定的一整条边 |
 | expect | above 或 leftOf、面板 A、面板 B、布尔值 | 比较 A 的底边与 B 的顶边，或 A 的右边与 B 的左边 |
 | expect | undo 或 redo、0 到 32 | 比较当前布局历史条数 |
 | capture | 可选 overview、diagnostics、panels | 记录 PNG、绘图指令和命中区域。总览和诊断录制后关闭，panels 保持在 F9 面板 |
 
 分隔条为 ResizeLeft、ResizeRight、ResizeMiddle、ResizeDock 或 ResizeExtra1 至 ResizeExtra4。位移为 -999 至 999 的非零整数，向右和向下为正。来源标签可以是 Scene、Game、HierarchyTab、InspectorTab、Project、Console、Performance、Agent 或 Panels，须在当前界面中可见。目标面板为 Scene、Game、Hierarchy、Inspector 或 Dock。位置为 Left、Right、Top、Bottom 或 Center，实际可停靠范围受布局和最小尺寸限制。自动轴名为 left、right、middle 或 dock，布尔值为 true 或 false。
 
+## 工作区外沿
+
+把目标写成 `Workspace`，位置可选 `Left`、`Right`、`Top`、`Bottom`。中心没有停靠目标。与停到某个面板的边缘不同，拖到工作区外沿会在整个布局旁边开辟一区。
+
+`expect edge` 接受 Scene、Game、Hierarchy、Inspector、Project、Console、Performance、Agent 或 Panels。工具名按当前所属的标签组检查。拖动层级标签时使用 `HierarchyTab`，检查矩形时使用 `Hierarchy`。左右两边必须贯穿工具栏与状态栏之间的全部高度，上下两边必须横跨整个客户区。比如先把 Scene 停在左侧，再把 Console 停在底部，Scene 仍贴左，但不再占满整条左边。撤销第二次停靠后，Scene 再次占满左边。
+
+[外沿示例](../../examples/input/docking-edges.steps.tsv)同时检查取消、撤销和重做。
+
+```powershell
+$edges = './examples/input/docking-edges.steps.tsv'
+$r = pwsh -NoProfile -File ./tools/be.ps1 cui docking $edges matrix | ConvertFrom-Json
+$r.runs | Select-Object template,width,height,checks,failedStep,reason,observed
+```
+
+## 工具组
+
+`dock-group`、`merge-group` 及其取消操作的来源必须是工具名，限 Project、Console、Performance、Agent、Panels，大小写必须一致。`dock-group` 的目标可选 Workspace、Scene、Game、Hierarchy、Inspector 或 Dock，位置限 Left、Right、Top、Bottom。`merge-group` 的目标也是工具名。组名随布局变化，指令只需填写组内一个工具的名称。原有 `dock Project` 指令保留对普通面板使用 Shift 拖动整组的行为。目标为 Workspace 时，`dock Project` 只移动单个标签，`dock-group Project` 移动整个组。
+
+[工具组示例](../../examples/input/docking-groups.steps.tsv)先把 Console 拆到底部，再把含 Project 的组移到右侧。取消一次合并后，把 Project 组插到 Console 前面，用 `expect together` 检查合并、撤销和重做后的成员归属。报告中 firstGroup 和 secondGroup 分别对应这一行的两个工具，值是同一步 panels 中的组名。
+
+```powershell
+$groups = './examples/input/docking-groups.steps.tsv'
+$r = pwsh -NoProfile -File ./tools/be.ps1 cui docking $groups matrix | ConvertFrom-Json
+$r.runs | Select-Object template,width,height,checks,failedStep,reason,observed
+```
+
+## 失败与恢复
+
 提交类指令必须改变布局，取消类指令必须维持原布局。不可用目标、超出窗口、不可撤销、未保存变更或断言不符合预期时，该例保存失败帧并停止，其余工程继续。指令本身无效会在运行前拒绝。整组通过返回 0，验收失败返回 1，解析或运行错误返回 2。
 
 ## Agent 复核
 
-默认只需查看摘要中的 ok 和 runs。失败时读取 failedStep、reason 和 observed，再定位第 N 步的 step-N.png。详细记录采用 blackengine.layout-replay/1，trace 按输入顺序保留指令、每个可见面板的像素矩形和布局历史计数，frames 是关键帧名到 PNG 文件 SHA-256 的映射。planSha256 对应原始步骤文件字节，包括行尾。报告中 backend 为 recording。
+默认只需查看摘要中的 ok 和 runs。失败时读取 failedStep、reason 和 observed，再定位第 N 步的 step-N.png。详细记录采用 blackengine.layout-replay/1，trace 按输入顺序保留指令、每个可见面板的像素矩形和布局历史计数，frames 是关键帧名到 PNG 文件 SHA-256 的映射。planSha256 对应原始步骤文件字节，包括行尾。外沿断言的 edgePane 记录实际参与比较的面板或工具组键，可用它在同一步的 panels 中读取矩形。报告中 backend 为 recording。
+
+`toolTabs` 按组列出工具顺序，包含需要滚动才能看到的标签。`toolGroups` 给出组内活动项。报告的“面板尺寸”区按这个顺序显示标签，蓝底对应活动项。使用 `expect together` 时，`firstGroup` 和 `secondGroup` 分别是两个工具当时的组名，可以用 `toolTabs` 交叉核对。
 
 ```powershell
 $summary = Join-Path (Split-Path $r.html) 'summary.json'
+pwsh -NoProfile -File ./tools/test-layout-input.ps1 -PlanOnly
 pwsh -NoProfile -File ./tools/test-layout-input.ps1 -Summary $summary
 pwsh -NoProfile -File ./tools/test-layout-input.ps1 -Negative
 ```
 
-第一条脚本只复核上面给出的示例计划，独立检查坐标、指令顺序和 PNG 摘要。第二条故意在拖动后要求中间列保持自动尺寸，检查两个工程均在第 2 步报告实际值 false 并保存失败帧。
+`-PlanOnly` 在本地测试指令格式和四边几何条件。`-Summary` 根据文件摘要复核上述三个示例之一，独立检查坐标、指令顺序和 PNG 摘要。外沿和工具组示例还会逐个比较取消、撤销与重做前后所有面板的矩形。`-Negative` 故意在拖动后要求中间列保持自动尺寸，检查两个工程均在第 2 步报告实际值 false 并保存失败帧。

@@ -53,3 +53,23 @@ The editor SHALL allow bounded, data-only docking steps to use the same layout e
 - **WHEN** a target is unavailable or a relationship assertion fails
 - **THEN** stop the affected scenario, save a frame and return the failed step with a nonzero command exit
 - **AND** finish the other configured templates and viewport sizes
+
+### Requirement: Dock along the outer workspace
+The editor SHALL support docking a viewport, one tool or a tool group to any feasible outer workspace edge. The gesture and the searchable picker SHALL resolve the same rectangle.
+
+#### Scenario: Span the bottom of a split workspace
+- **WHEN** a user drags an inactive Console tab to the bottom workspace guide
+- **THEN** Console spans the entire usable width and the previous group keeps its active tab
+- **AND** one undo restores the previous arrangement
+
+#### Scenario: Abort a drop
+- **WHEN** a drop is infeasible, redundant, cancelled or loses capture
+- **THEN** the saved layout and history stay unchanged
+
+### Requirement: Transfer an entire tool strip
+The editor SHALL preserve a tool group's order and active tab when moving it or inserting it into another group.
+
+#### Scenario: Insert before a tool and restore
+- **WHEN** a group containing Project is inserted before Console
+- **THEN** the originating group remains in order, Project stays in Dock and the obsolete split disappears
+- **AND** reported rectangles, selected tools and complete tab sequences allow agents to verify cancellation, undo and redo

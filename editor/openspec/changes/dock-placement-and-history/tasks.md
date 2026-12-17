@@ -20,3 +20,10 @@
 - [x] 3.1 Parse bounded docking, cancellation, resize, undo and relationship checks.
 - [x] 3.2 Collect geometry, step results and original resolution frame evidence for 2D and 3D projects.
 - [ ] 3.3 Exercise layout scenarios through a visible native editor and compare against the recording host.
+
+## 4. Outer edges and whole groups
+
+- [x] 4.1 Offer feasible outer placements in the picker and drag guides, and prevent local operations behind disabled guides.
+- [x] 4.2 Preserve tab order and active tools on group moves and merges, and preserve the original active tool when pulling out an inactive tab.
+- [x] 4.3 Verify group ownership, cancellation, undo, redo and full edge geometry in isolated 2D and 3D replays.
+- [ ] 4.4 Check capture and native child-window occlusion with the private GUI and a live player.

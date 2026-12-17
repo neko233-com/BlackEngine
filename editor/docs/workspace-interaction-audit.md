@@ -22,7 +22,9 @@
 
 ## 未覆盖与下一轮验收
 
-- [planned] 任意拖拽停靠、浮窗、多屏、任意数量的布局与任意标签排序。目前是固定拓扑、三个可命名快照与临时单面板放大。
+- 单窗口已支持嵌套分割、面板交换、单标签与整组移动、整组合并、四边停靠、三个可命名快照与临时单面板放大。参见[操作说明](layout-groups.md)和[布局回放](layout-replay.md)。
+- 交互参考 [Unity 7 工作区手册](https://docs.unity.com/en-us/engine/7000.0/manual/extending-the-editor/customizing-your-workspace)与 [Unity 6.6 工作区手册](https://docs.unity.com/en-us/engine/6000.6/manual/extending-the-editor/customizing-your-workspace)中的拖动轮廓、浮窗和布局文件操作。仅核对手册文字说明，尚未逐帧对比官方动图。
+- [planned] 原生多窗口拆出、跨屏停靠、屏幕断开恢复、动态布局列表和跨项目布局文件导入导出。
 - [planned] 完整 Rect / Transform 工具、任意轴旋转、可切换 Center/Pivot 与全量组件扩展。当前模型仍以 Y 轴角为主，不渲染无后端的假开关。
 - [planned] Game 多 Display、运行中玩家视图超出适配比例的缩放与平移、运行期 Gizmos、完整 GPU/Profiler 指标。音频与键盘按钮不等价于 Unity 全部运行期快捷键。
 - 前台授权后，用独立测试工程在实际客户区 1920×1080 和 3840×2088，分别对两种布局、两种语言复测以上操作。每步核查目标面板、选中 ID、撤销栈、实际保存路径、退出前后偏好与截图；未完成前不计算相似度。

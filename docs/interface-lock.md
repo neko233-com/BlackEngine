@@ -1371,3 +1371,10 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - `editor/src/rounded_box.wang` 的 scale(w,h,tl,tr,bl,br) 返回 Q16 比例，fit(value,factor) 返回像素，inset(top,bottom,row,h) 返回 Q8 偏移，mix(ink,under,outside) 返回 RGB。参数及返回值均为 int64。`editor/src/chrome.wang` 新增 fill_corners(v,x,y,w,h,topLeft,topRight,bottomLeft,bottomRight,ink,under) 和 tab_accent(v,t,x,y,w,h)。v 是 gui.Ui，t 是 css.Style，其余参数均为 int64。绘图函数的半径参数按上排、下排传入。
 - `editor/src/project_theme.wang` 的 source(name:string) 返回宿主预设字符串。slot(name:string,sheet:css.Sheet) 返回 Slot，name 取 unity 或 admin。refresh(s:Slot,root:string) 返回 bool，观测值变化或错误恢复时为真。diagnostics(s:Slot) 返回 json。workspace.State 用 workStyle、adminStyle 分别持有，工作区诊断中的 styles.unity 和 styles.admin 均包含 file、generation、applied、observed、error。
 - `be preview styles PROJECT/Editor [matrix]` 和 `be cui styles PROJECT/Editor [matrix]` 使用固定的 [TSV](../examples/input/styles.steps.tsv)。布局录制协议追加 styles 字段和 expect styles 判断，capture 接受可选 overview、diagnostics、panels。输出和退出码见[分区主题](../editor/docs/responsive-theme.md)。
+
+### 工作区外沿和工具组
+
+- `editor/src/docktree.wang` 的 move 与 transfer 增加目标 `Workspace`，边名为 left、right、top、bottom。新增 `merge(t:Tree,source:string,target:string,before:string)->bool` 将非空来源组插入另一个组指定标签前。before 为空时追加。活动标签跟随来源，提交后须按工具名重查组号。
+- `editor/src/dock_options.wang` 的 prepare 可接收非空的 Dock、Dock1 到 Dock4。DockMove.edge 为 merge 时使用 before。每个选择都重新检查窗口尺寸和目标最小尺寸。
+- `editor/src/dock_guides.wang` 的 create() 返回 Guides。prepare(g:Guides,base:dock.Tree,source:string,tool:string,w:int64,h:int64) 更新预分配的四个候选，tool 为空时操作整组或视口。hit(g:Guides,x:int64,y:int64) 返回 int32，左、右、上、下依次为 0 到 3，未命中为 -1。命中禁用项时应取消投放。`editor/src/layout_session.wang` 的 propose_strip(m:Session,source:string,target:string,edge:string,x:int64) 返回 bool。source 非空时尝试整组插入。
+- 分栏诊断和 `blackengine.layout-replay/1` 的每步记录增加 toolTabs 和 toolGroups，分别按组名存储有序工具名列表及活动项。expect edge 记录 edgePane，expect together 记录 firstGroup、secondGroup。见[回放语法](../editor/docs/layout-replay.md)。

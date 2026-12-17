@@ -210,7 +210,7 @@ function Invoke-CanvasStorageCases([string]$Base,[string]$Exe){
     }
 }
 function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$clientH=1080){
-    $expected='variables','themed','split','removed','stats','layout','default','columns','overview','dashboard','nested','debug','extensions','scoped','rejected','quality','query','waveform','invalidwav','mono','orbit','rootmotion','canvastilt','canvasdesign','canvasfx','groups','grouped','placement','layoutsteps','meters','designer','tracks'
+    $expected='variables','themed','split','removed','stats','layout','default','columns','overview','dashboard','nested','debug','extensions','scoped','rejected','quality','query','waveform','invalidwav','mono','orbit','rootmotion','canvastilt','canvasdesign','canvasfx','groups','grouped','edgeguide','edgepicker','placement','layoutsteps','meters','designer','tracks'
     $snapshot=$null
     $canvasReport=$null
     if($Sprites){$expected='atlas','spritecolumns','night','builtin','spritequery','sound','geometry','wireframe','canvasortho','canvaslayout','canvasstars','tools','noaudio','builder','emptytracks'}
@@ -279,6 +279,10 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
             if($name -eq 'layoutsteps' -and (!($hits -cmatch '^pick12\t') -or !($draw -cmatch '\tCtrl\+Alt\+Y$'))){
                 throw 'Missing layout history controls'
             }
+            if($name -eq 'edgeguide' -and (!($draw -cmatch '\tRelease to dock +[0-9]+ × [0-9]+ +Esc$') -or
+                !($draw -cmatch "^box\t.*\t$(0xacd5f8)$"))){throw 'Missing workspace guide or release dimensions'}
+            if($name -eq 'edgepicker' -and (!($hits -cmatch '^DockGroup\t') -or
+                !($draw -cmatch '\tWorkspace bottom edge$'))){throw 'Missing workspace edge placement for group'}
             if($name -eq 'placement' -and (!($hits -cmatch '^pick0\t') -or !($draw -cmatch '\tInsert before .*Console$'))){
                 throw 'Missing keyboard docking target'
             }

@@ -40,6 +40,8 @@ function Read-BeLayoutPlan([string]$File) {
     $lines=$body.Split([char]10)
     if ($lines.Length -gt 64) { throw 'Expected at most 64 layout steps' }
     $pane='(?:Game|Scene|Hierarchy|Dock|Inspector)'
+    $tools='(?:Project|Console|Performance|Agent|Panels)'
+    $side='(?:Left|Right|Top|Bottom)'
     $split='Resize(?:Left|Right|Middle|Dock|Extra[1-4])'
     $captures=0
     $checks=0
@@ -49,7 +51,11 @@ function Read-BeLayoutPlan([string]$File) {
         if ($line -cmatch "\Acapture(?:\t(?:overview|diagnostics|panels))?\z") { $captures++; continue }
         if ($line -cin 'undo','redo' -or $line -cmatch "\Areset\t$split\z") { continue }
         if ($line -cmatch "\A(?:cancel-)?resize\t$split\t-?[1-9][0-9]{0,2}\z") { continue }
-        if ($line -cmatch "\A(?:cancel-)?dock\t(?:Scene|Game|HierarchyTab|InspectorTab|Project|Console|Performance|Agent|Panels)\t$pane\t(?:Left|Right|Top|Bottom|Center)\z") { continue }
+        if ($line -cmatch "\A(?:cancel-)?dock\t(?:Scene|Game|HierarchyTab|InspectorTab|$tools)\t(?:$pane\t(?:$side|Center)|Workspace\t$side)\z") { continue }
+        if ($line -cmatch "\A(?:cancel-)?dock-group\t$tools\t(?:$pane|Workspace)\t$side\z") { continue }
+        if ($line -cmatch "\A(?:cancel-)?merge-group\t$tools\t$tools\t(?:Before|After)\z") { continue }
+        if ($line -cmatch "\Aexpect\ttogether\t$tools\t$tools\t(?:true|false)\z") { $checks++; continue }
+        if ($line -cmatch "\Aexpect\tedge\t(?:Scene|Game|Hierarchy|Inspector|$tools)\t$side\t(?:true|false)\z") { $checks++; continue }
         if ($line -cmatch "\Aexpect\t(?:(?:styles|custom|auto\t(?:left|right|middle|dock)|(?:above|leftOf)\t$pane\t$pane)\t(?:true|false)|(?:undo|redo)\t(?:0|[1-9]|[12][0-9]|3[0-2]))\z") {
             $checks++; continue
         }
@@ -57,6 +63,66 @@ function Read-BeLayoutPlan([string]$File) {
     }
     if ($checks -lt 1 -or $captures -lt 1 -or $captures -gt 6) { throw 'Include an expectation and 1..6 captures' }
     return @{lines=$lines;body=$body;checks=$checks;captures=$captures;sha=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes))}
+}
+
+# Recompute spans from the recorded client pixels independently of the Wang assertion.
+function Test-BeWorkspaceEdge($Row,[string]$Name,[string]$Side,[int]$W,[int]$H) {
+    $pane=$Row.edgePane
+    if ($Name -cin 'Scene','Game','Hierarchy','Inspector') {
+        if ($pane -cne $Name) {throw "Wrong panel for $Name"}
+    } elseif ($pane -cnotmatch '\ADock[1-4]?\z') {throw "Invalid tool group for $Name"}
+    $r=$Row.panels[$pane]
+    if (!$r -or $r.w -le 0 -or $r.h -le 0 -or $r.x -lt 0 -or $r.y -lt 56 -or
+        $r.x+$r.w -gt $W -or $r.y+$r.h -gt $H-28) {throw "Invalid workspace rectangle for $pane"}
+    $fullHeight=$r.y -eq 56 -and $r.h -eq $H-84
+    $fullWidth=$r.x -eq 0 -and $r.w -eq $W
+    switch -CaseSensitive ($Side) {
+        'Left'   {return $fullHeight -and $r.x -eq 0}
+        'Right'  {return $fullHeight -and $r.x+$r.w -eq $W}
+        'Top'    {return $fullWidth -and $r.y -eq 56}
+        'Bottom' {return $fullWidth -and $r.y+$r.h -eq $H-28}
+        default  {throw "Unknown edge $Side"}
+    }
+}
+
+function Test-BeToolPair($Row) {
+    foreach ($group in $Row.firstGroup,$Row.secondGroup) {
+        if ($group -cnotmatch '\ADock[1-4]?\z' -or !$Row.panels[$group] -or
+            $Row.panels[$group].w -le 0 -or $Row.panels[$group].h -le 0) {throw 'Missing tool group rectangle'}
+    }
+    return $Row.firstGroup -ceq $Row.secondGroup
+}
+
+# Binding checks use the complete strip order, including tabs outside the
+# visible scroll range. Geometry alone cannot prove which tools share a pane.
+function Assert-BeToolTabs($Row) {
+    $owners=@{}
+    $strips=@($Row.panels.Keys | Where-Object {$_ -cmatch '\ADock[1-4]?\z'})
+    if ($Row.toolTabs.Count -ne $strips.Count -or $Row.toolGroups.Count -ne $strips.Count) {
+        throw 'Tool group count does not match the visible layout'
+    }
+    foreach ($group in $strips) {
+        $tabs=$Row.toolTabs[$group]
+        if ($tabs -isnot [array] -or !$tabs.Count -or $Row.toolGroups[$group] -cnotin $tabs) {
+            throw "Missing active tab in $group"
+        }
+        foreach ($id in $tabs) {
+            if ($id -cnotin 'Project','Console','Performance','Agent','Panels' -or $owners.ContainsKey($id)) {
+                throw "Unexpected or duplicate tool $id"
+            }
+            $owners[$id]=$group
+        }
+    }
+    if ($owners.Count -ne 5 -or $owners.Project -cne 'Dock') {throw 'Incomplete tool strips or missing Project anchor'}
+    $argsList=$Row.instruction.Split([char]9)
+    if ($argsList[0] -cne 'expect') {return}
+    if ($argsList[1] -ceq 'together' -and
+        ($owners[$argsList[2]] -cne $Row.firstGroup -or $owners[$argsList[3]] -cne $Row.secondGroup)) {
+        throw 'Assertion disagrees with tool ownership'
+    }
+    if ($argsList[1] -ceq 'edge' -and $owners.ContainsKey($argsList[2]) -and $owners[$argsList[2]] -cne $Row.edgePane) {
+        throw 'Edge assertion disagrees with tool ownership'
+    }
 }
 
 function Export-BeLayoutRun($Plan,[string]$Log,[string]$OutDir,[string]$Mode,[int]$W,[int]$H) {
@@ -104,13 +170,23 @@ function Export-BeLayoutRun($Plan,[string]$Log,[string]$OutDir,[string]$Mode,[in
         $line=$Plan.lines[$i]
         $step=$i+1
         $row.instruction=$line
+        Assert-BeToolTabs $row
         if (!$row.panels.Scene -or !$row.panels.Game) { throw "No panel data at step $step" }
         if ($line.Split([char]9)[0] -ceq 'capture' -or $step -eq $result.failedStep) {
             if ($row.frame -cne "step-$step" -or !$frames.Contains($row.frame)) { throw "Missing layout frame at step $step" }
         } elseif ($row.Contains('frame')) { throw 'Unexpected frame' }
         if ($line.StartsWith("expect`t")) {
             $expectedChecks++
-            $expected=$line.Split([char]9)[-1]
+            $argsList=$line.Split([char]9)
+            $expected=$argsList[-1]
+            if ($argsList[1] -ceq 'together') {
+                $actual=Test-BeToolPair $row
+                if ($row.observed -cne $actual.ToString().ToLowerInvariant()) {throw "Group mismatch at step $step"}
+            }
+            if ($argsList[1] -ceq 'edge') {
+                $actual=Test-BeWorkspaceEdge $row $argsList[2] $argsList[3] $W $H
+                if ($row.observed -cne $actual.ToString().ToLowerInvariant()) {throw "Edge geometry mismatch at step $step"}
+            }
             if (!$row.Contains('observed') -or ($step -ne $result.failedStep -and $row.observed -cne $expected)) { throw "Invalid layout assertion $step" }
         }
     }
