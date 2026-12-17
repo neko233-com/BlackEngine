@@ -1,12 +1,13 @@
 #requires -Version 7.7
 # This is a source compatibility check. Never launch editor/src/main.wang here.
-param([string]$Wang=$env:WANG_EXE,[switch]$Replay,[string]$TraceDir,[switch]$Units)
+param([string]$Wang=$env:WANG_EXE,[switch]$Replay,[string]$TraceDir,[switch]$Units,[switch]$Matrix)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/resolve-compiler.ps1"
 $Wang=Resolve-EditorCompiler $Wang
 $editor=(Get-Item -LiteralPath "$PSScriptRoot/..").FullName
 $fixture="$editor/tests/headless"
+if($Matrix){$Replay=$true}
 if($TraceDir){
     $Replay=$true
     $TraceDir=[IO.Path]::GetFullPath($TraceDir,$PWD.Path)
@@ -63,8 +64,8 @@ function Invoke-ReviewedUnits([string]$app,[int]$count){
         foreach($name in $saved.Keys){[Environment]::SetEnvironmentVariable($name,$saved[$name])}
     }
 }
-function Test-ReplayLog([string]$log,[switch]$Sprites){
-    $expected='split','removed','stats','layout','default'
+function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$clientH=1080){
+    $expected='themed','split','removed','stats','layout','default','overview'
     if($Sprites){$expected='atlas','night'}
     $frame=0;$events=0;$passed=$false;$phase='idle'
     $draw=[Collections.Generic.List[string]]::new()
@@ -80,7 +81,12 @@ function Test-ReplayLog([string]$log,[switch]$Sprites){
         }elseif($phase -eq 'drawing'){
             if($line -ceq '@hits'){$phase='hits'}else{$draw.Add($line)}
         }elseif($line -ceq '@end'){
-            if($draw.Count -lt 60 -or $draw[0] -cne "size`t1920`t1080" -or $hits.Count -lt 15){throw "Incomplete frame: $name"}
+            if($draw.Count -lt 60 -or $draw[0] -cne "size`t$clientW`t$clientH" -or $hits.Count -lt 15){throw "Incomplete frame: $name"}
+            if($name -eq 'themed'){
+                foreach($tab in 'Scene','Game'){
+                    if(!($draw -cmatch "\t$(0xe4f2ff)\t$(0x1e3558)\t${tab}$")){throw "Missing themed tab $tab"}
+                }
+            }
             if($Sprites){
                 $id=if($name -eq 'atlas'){2}else{3}
                 if(!($draw -match "^sprite\t.*\t$id$") -or !($draw -match '^sprite\t.*\t4$')){
@@ -96,7 +102,7 @@ function Test-ReplayLog([string]$log,[switch]$Sprites){
             $fields=$line.Split([char]9)
             if($fields.Count -ne 5 -or !$fields[0]){throw "Malformed hit in $name (record $line)"}
             $x,$y,$width,$height=[int[]]$fields[1..4]
-            if($x -lt 0 -or $y -lt 0 -or $width -lt 1 -or $height -lt 1 -or $x+$width -gt 1920 -or $y+$height -gt 1080){
+            if($x -lt 0 -or $y -lt 0 -or $width -lt 1 -or $height -lt 1 -or $x+$width -gt $clientW -or $y+$height -gt $clientH){
                 throw "Hit outside $name (record $line)"
             }
             $hits.Add($line)
@@ -104,12 +110,14 @@ function Test-ReplayLog([string]$log,[switch]$Sprites){
     }
     if(!$passed -or !$events -or $frame -ne $expected.Count -or $phase -ne 'idle'){throw 'Incomplete headless replay'}
     if($TraceDir){
-        if(!$Sprites){[void](New-Item -ItemType Directory -Path $TraceDir)}
+        $output=$TraceDir
+        if($clientW -ne 1920){$output=Join-Path $TraceDir "${clientW}x${clientH}"}
+        if(!$Sprites){[void](New-Item -ItemType Directory -Path $output)}
         foreach ($name in $expected) {
-            Copy-Item -LiteralPath "$base/$name.tsv","$base/$name.hits.tsv" -Destination $TraceDir
+            Copy-Item -LiteralPath "$base/$name.tsv","$base/$name.hits.tsv" -Destination $output
         }
     }
-    "Headless GUI contract replay: $frame frames, $events events"
+    "Headless GUI contract replay ${clientW}x${clientH}: $frame frames, $events events"
 }
 $run=New-BeRunCache
 try {
@@ -134,6 +142,12 @@ entry = "src/gui.wang"
     Copy-Item -LiteralPath "$fixture/contract/gui.wang" -Destination "$base/gui/src/gui.wang"
     Copy-Item -LiteralPath "$fixture/backend.wang" -Destination "$base/gui/src/backend.wang"
     Get-ChildItem -LiteralPath "$editor/src" -File -Filter '*.wang' | Copy-Item -Destination "$app/src"
+    # Freeze replay drivers alongside the sources before the dual suite runs.
+    if($Replay){
+        foreach($name in 'replay','pointer','view_projection'){
+            Copy-Item -LiteralPath "$fixture/$name.wang" -Destination "$base/$name.wang"
+        }
+    }
     if($Units){$fileCount=Copy-ReviewedUnits $app}
     Push-Location -LiteralPath $app
     try {
@@ -145,13 +159,25 @@ entry = "src/gui.wang"
         $manifest.Replace('"BlackEngine-Editor"','"EditorReplay"') | Set-Content -LiteralPath "$app/wang.toml"
         foreach($name in 'replay','pointer','view_projection'){
             $target=if($name -eq 'replay'){'main'}else{$name}
-            Copy-Item -LiteralPath "$fixture/$name.wang" -Destination "$app/src/$target.wang"
+            Copy-Item -LiteralPath "$base/$name.wang" -Destination "$app/src/$target.wang"
         }
         Invoke-BeProcess $Wang @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',"$base/bin") 300
     } finally { Pop-Location }
     $project="$base/fixture"
     foreach($folder in 'fixture/src','fixture/assets','profile'){[void][IO.Directory]::CreateDirectory("$base/$folder")}
     'temporary EditorReplay fixture' | Set-Content -LiteralPath "$project/replay-only.txt"
+    foreach($case in 'good','bad','large','bytes','empty'){
+        [void][IO.Directory]::CreateDirectory("$project/theme-$case/Editor")
+    }
+    @'
+/* The project can override variables referenced by the built-in rules. */
+:root { --round:12px; --panel:#1e3558; }
+#Scene.tab, #Game.tab { color:var(--scene-ink, #e4f2ff); }
+'@ | Set-Content -LiteralPath "$project/theme-good/Editor/theme.css"
+    ':root { --panel:#000; } .tab { bogus:0; }' | Set-Content -LiteralPath "$project/theme-bad/Editor/theme.css"
+    [IO.File]::WriteAllText("$project/theme-large/Editor/theme.css",('.tab { color:#000; }' + (' ' * 49152)))
+    [IO.File]::WriteAllBytes("$project/theme-bytes/Editor/theme.css",[byte[]](0xff,0xfe,0x80))
+    [IO.File]::WriteAllText("$project/theme-empty/Editor/theme.css",'')
     '{"format":"blackengine.project/1","name":"UI Replay","template":"demo3d","scene":"assets/main.scene","entry":"src/main.wang","graph":"assets/game.graph.json"}' | Set-Content -LiteralPath "$project/blackengine.project.json"
     '{"format":"be.game/1","title":"UI Replay","speed":1,"palette":0,"width":1920,"height":1080}' | Set-Content -LiteralPath "$project/game.settings.json"
     '{}' | Set-Content -LiteralPath "$project/assets/game.graph.json"
@@ -168,27 +194,33 @@ entry = "src/gui.wang"
             throw "Unexpected fixture asset $leaf"
         }
     }
-    $saved=@{}
-    Push-Location -LiteralPath $base
-    try {
-        foreach($name in 'LOCALAPPDATA','APPDATA','USERPROFILE'){
-            $saved[$name]=[Environment]::GetEnvironmentVariable($name)
-            [Environment]::SetEnvironmentVariable($name,"$base/profile")
+    $screens=@('1920x1080')
+    if($Matrix){$screens+='2560x1440','3840x2088'}
+    foreach($screen in $screens){
+        $clientW,$clientH=$screen.Split('x')
+        foreach($mode in 'themes','sprites'){
+            $path=if($mode -eq 'sprites'){$sprites}else{$project}
+            $expectedHash=if($mode -eq 'sprites'){$original}else{(Get-FileHash -LiteralPath "$fixture/main.scene").Hash}
+            $profile=[IO.Directory]::CreateDirectory("$base/profile/$screen-$mode")
+            $log="$base/$screen-$mode.log"
+            $saved=@{}
+            Push-Location -LiteralPath $base
+            try {
+                foreach($name in 'LOCALAPPDATA','APPDATA','USERPROFILE'){
+                    $saved[$name]=[Environment]::GetEnvironmentVariable($name)
+                    [Environment]::SetEnvironmentVariable($name,$profile.FullName)
+                }
+                Invoke-BeProcess "$base/bin/EditorReplay.exe" @($path,$clientW,$clientH,$mode) 120 |
+                    Set-Content -LiteralPath $log -Encoding utf8
+                if((Get-FileHash -LiteralPath "$path/assets/main.scene").Hash -ne $expectedHash){throw "Scene modified in $screen $mode"}
+                Test-ReplayLog $log -Sprites:($mode -eq 'sprites') -clientW $clientW -clientH $clientH
+            } catch {
+                if(Test-Path -LiteralPath $log){Get-Content -LiteralPath $log -Tail 12}
+                throw
+            } finally {
+                foreach($name in $saved.Keys){[Environment]::SetEnvironmentVariable($name,$saved[$name])}
+                Pop-Location
+            }
         }
-        Invoke-BeProcess "$base/bin/EditorReplay.exe" @($project,'1920','1080','en') 120 |
-            Set-Content -LiteralPath "$base/replay.log" -Encoding utf8
-        Invoke-BeProcess "$base/bin/EditorReplay.exe" @($sprites,'1920','1080','sprites') 120 |
-            Set-Content -LiteralPath "$base/sprites.log" -Encoding utf8
-    } catch {
-        if(Test-Path -LiteralPath "$base/sprites.log"){Get-Content -LiteralPath "$base/sprites.log" -Tail 12}
-        if(Test-Path -LiteralPath "$base/replay.log"){Get-Content -LiteralPath "$base/replay.log" -Tail 12}
-        throw
-    } finally {
-        foreach($name in $saved.Keys){[Environment]::SetEnvironmentVariable($name,$saved[$name])}
-        Pop-Location
     }
-    if((Get-FileHash -LiteralPath "$project/assets/main.scene").Hash -ne (Get-FileHash -LiteralPath "$fixture/main.scene").Hash){throw 'Replay changed the original scene'}
-    Test-ReplayLog "$base/replay.log"
-    if((Get-FileHash -LiteralPath "$sprites/assets/main.scene").Hash -ne $original){throw '2D replay modified the scene'}
-    Test-ReplayLog "$base/sprites.log" -Sprites
 } finally { Close-BeRunCache $run }

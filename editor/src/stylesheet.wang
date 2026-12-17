@@ -10,7 +10,10 @@ class Token {
     name:string; prefix:string; suffix:string; word:string;
 }
 class Variable {
-    name:string; color:bool; value:int64;
+    name:string; color:bool; value:int64; block:int32;
+}
+class Block {
+    head:string; declarations:string; index:int32;
 }
 class Rule {
     id:string; classes:List<Token>; weight:int64;
@@ -149,26 +152,49 @@ fn variable(sheet:Sheet,name:string)->int32{
     }
     return -1;
 }
+fn token_name(name:string)->bool{
+    return name.StartsWith("--") && identifier(name.Substr(2,name.Len()-2));
+}
+fn literal(s:string,color:bool)->int64{
+    if(color){return rgb(s);}
+    return pixels(s);
+}
 fn value_of(sheet:Sheet,s:string,color:bool)->int64{
     if(s.StartsWith("var(") && s.EndsWith(")")){
-        let index=variable(sheet,s.Substr(4,s.Len()-5).Trim());
-        if(index<0){return -1;}
+        let args=s.Substr(4,s.Len()-5);
+        let comma=args.IndexOf(",");
+        var name=args.Trim();
+        var fallback:int64=-1;
+        if(comma>=0){
+            name=args.Substr(0,comma).Trim();
+            // Unused fallbacks must still be well-typed literals.
+            fallback=literal(args.Substr(comma+1,args.Len()-comma-1).Trim(),color);
+            if(fallback<0){return -1;}
+        }
+        if(!token_name(name)){return -1;}
+        let index=variable(sheet,name);
+        if(index<0){return fallback;}
         let v=sheet.variables.Get(index);
         if(v.color!=color){return -1;}
         return v.value;
     }
-    if(color){return rgb(s);}
-    return pixels(s);
+    return literal(s,color);
 }
-fn declaration(sheet:Sheet,out:Style,key:string,s:string,root:bool)->bool{
-    if(root){
-        if(!key.StartsWith("--") || !identifier(key.Substr(2,key.Len()-2)) ||
-            variable(sheet,key)>=0 || sheet.variables.Len()>=64){return false;}
+fn declaration(sheet:Sheet,out:Style,key:string,s:string,rootBlock:int32)->bool{
+    if(rootBlock>=0){
+        if(!token_name(key)){return false;}
         let color=s.StartsWith("#");
-        var value:int64=0;
-        if(color){value=rgb(s);}else{value=pixels(s);}
+        let value=literal(s,color);
         if(value<0){return false;}
-        sheet.variables.Push(new Variable{name:key,color:color,value:value});
+        let index=variable(sheet,key);
+        if(index>=0){
+            let v=sheet.variables.Get(index);
+            if(v.block==rootBlock || v.color!=color){return false;}
+            v.block=rootBlock;v.value=value;
+            return true;
+        }
+        if(sheet.variables.Len()>=64){return false;}
+        sheet.variables.Push(new Variable{name:key,color:color,value:value,block:rootBlock});
         return true;
     }
     let color=key=="background" || key=="background-color" || key=="color" || key=="border-color";
@@ -185,7 +211,7 @@ fn declaration(sheet:Sheet,out:Style,key:string,s:string,root:bool)->bool{
     else{return false;}
     return true;
 }
-fn body(sheet:Sheet,out:Style,s:string,root:bool)->bool{
+fn body(sheet:Sheet,out:Style,s:string,rootBlock:int32)->bool{
     if(s==""){return false;}
     let parts=s.Split(";");
     var i:int32=0;
@@ -193,7 +219,7 @@ fn body(sheet:Sheet,out:Style,s:string,root:bool)->bool{
         let line=parts.Get(i).Trim();
         if(line==""){return i>0 && i==parts.Len()-1 && !s.EndsWith(";;");}
         let pair=line.Split(":");
-        if(pair.Len()!=2 || !declaration(sheet,out,pair.Get(0).Trim(),pair.Get(1).Trim(),root)){return false;}
+        if(pair.Len()!=2 || !declaration(sheet,out,pair.Get(0).Trim(),pair.Get(1).Trim(),rootBlock)){return false;}
         i+=1;
     }
     return true;
@@ -203,39 +229,84 @@ fn reject(sheet:Sheet,reason:string,index:int32)->Sheet{
     sheet.error=reason+" (block "+ToString(index+1)+")";
     return sheet;
 }
-// Optional leading :root declares typed literal variables. A rule is a
-// compound selector or *, followed by semicolon-separated declarations.
+// Strip comments before splitting blocks. A comment cannot turn two
+// fragments of an identifier, number or color into a single token.
+fn uncomment(text:string)->string{
+    var rest=text;
+    var start=rest.IndexOf("/*");
+    if(start<0){return text;}
+    let parts:List<string> = List.New();
+    while(start>=0){
+        if(parts.Len()>=512){return "";}
+        let before=rest.Substr(0,start);
+        let tail=rest.Substr(start+2,rest.Len()-start-2);
+        let end=tail.IndexOf("*/");
+        if(end<0){return "";}
+        rest=tail.Substr(end+2,tail.Len()-end-2);
+        if(rest.StartsWith(":") || rest.StartsWith(".") || rest.StartsWith("#")){
+            parts.Push(before);
+        }else{parts.Push(before+" ");}
+        start=rest.IndexOf("/*");
+    }
+    parts.Push(rest);
+    return parts.Join("");
+}
+fn insert_rule(sheet:Sheet,rule:Rule){
+    // Stable insertion preserves source order among equally specific rules.
+    var at=sheet.rules.Len();
+    sheet.rules.Push(rule);
+    while(at>0 && sheet.rules.Get(at-1).weight>rule.weight){
+        sheet.rules.Set(at,sheet.rules.Get(at-1));
+        at-=1;
+    }
+    sheet.rules.Set(at,rule);
+}
+// Resolve every widget against the final typed :root values, including
+// preset rules that appeared before a project override or a new token.
 pub fn parse(text:string)->Sheet{
     let sheet=new Sheet{ok:false,error:"",rules:List.New(),variables:List.New()};
     if(text.Len()>65535){return reject(sheet,"Sheet too large",0);}
-    let sourceText=text.Trim();
+    let sourceText=uncomment(text).Trim();
+    if(sourceText==""){return reject(sheet,"Empty sheet or invalid comments",0);}
     if(!sourceText.EndsWith("\}")){return reject(sheet,"Missing closing brace",0);}
     let blocks=sourceText.Split("\}");
+    let pending:List<Block> = List.New();
+    let scratch=partial();
     var i:int32=0;
     while(i<blocks.Len()){
         let part=blocks.Get(i).Trim();
         if(part=="" && i==blocks.Len()-1){break;}
-        if(sheet.rules.Len()>=256){return reject(sheet,"Rule limit exceeded",i);}
         let pair=part.Split("\{");
         if(pair.Len()!=2){return reject(sheet,"Invalid rule",i);}
         let head=pair.Get(0).Trim();
-        let root=i==0 && head==":root";
-        let rule=new Rule{id:"",classes:List.New(),weight:0,hover:false,active:false,focus:false,disabled:false,values:partial()};
-        if(!root && !selector(rule,head)){return reject(sheet,"Invalid selector",i);}
-        if(!body(sheet,rule.values,pair.Get(1).Trim(),root)){return reject(sheet,"Invalid declaration",i);}
-        if(!root){
-            // Stable insertion preserves source order among equally specific rules.
-            var at=sheet.rules.Len();
-            sheet.rules.Push(rule);
-            while(at>0 && sheet.rules.Get(at-1).weight>rule.weight){
-                sheet.rules.Set(at,sheet.rules.Get(at-1));
-                at-=1;
-            }
-            sheet.rules.Set(at,rule);
+        let declarations=pair.Get(1).Trim();
+        if(head==":root"){
+            if(i-pending.Len()>=256){return reject(sheet,"Root block limit exceeded",i);}
+            if(!body(sheet,scratch,declarations,i)){return reject(sheet,"Invalid variable declaration",i);}
+        }else{
+            if(pending.Len()>=256){return reject(sheet,"Rule limit exceeded",i);}
+            pending.Push(new Block{head:head,declarations:declarations,index:i});
         }
         i+=1;
     }
-    if(sheet.rules.Len()==0){return reject(sheet,"No widget rules",0);}
+    if(pending.Len()==0){return reject(sheet,"No widget rules",0);}
+    i=0;
+    while(i<pending.Len()){
+        let block=pending.Get(i);
+        let group=block.head.Split(",");
+        if(block.head=="" || block.head.EndsWith(",") || group.Len()==0){return reject(sheet,"Invalid selector",block.index);}
+        if(group.Len()>256-sheet.rules.Len()){return reject(sheet,"Rule limit exceeded",block.index);}
+        let values=partial();
+        if(!body(sheet,values,block.declarations,-1)){return reject(sheet,"Invalid declaration",block.index);}
+        var j:int32=0;
+        while(j<group.Len()){
+            let rule=new Rule{id:"",classes:List.New(),weight:0,hover:false,active:false,focus:false,disabled:false,values:values};
+            if(!selector(rule,group.Get(j).Trim())){return reject(sheet,"Invalid selector",block.index);}
+            insert_rule(sheet,rule);
+            j+=1;
+        }
+        i+=1;
+    }
     sheet.ok=true;
     return sheet;
 }

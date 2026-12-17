@@ -1216,4 +1216,6 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - `workspace.split_plan(state,ui)` 复用 Session.plan，供视图绘制、鼠标拾取、子窗口定位使用。布局缩略图单独使用 Session.thumbnail。BEL5 在 BEL4 的基础上记录每行 order，0–5 表示工具列排列，+6 为视图靠右，+12 为 Game 在上。512 字节上限，读取 BEL1–4。存储仍通过原路径锁与比较交换写入。
 - `editor/src/stylesheet.wang` 提供 `source(name)`、`parse(text)`、`unity()`、`admin()`、`style()`、`resolve(sheet,out,id,classes,hover,active,focus,disabled)`。规则最多 256 条，按特异性和源码顺序层叠。工程 Editor/theme.css 限 48 KiB，读取失败不采用部分规则。host.decode_text(blob,allowCR) 校验 UTF-8，不接管缓冲所有权。chrome.fill/paint/over 使用 GUI 原点和既有点击矩形。
 - `editor/src/flex.wang` 的 `box(direction)`、`item(id,basis,cross)`、`add(box,item)`、`padding(box,top,right,bottom,left)` 与 `layout(box,x,y,width,height)` 使用原地整数布局。百分比使用万分位 basisPoints。最多 256 项，非法配置时返回 false，说明写入 box.error。toolbar() 和 admin() 为可修改的预设。
+- Item 的 hidden 隐藏且不占间隙，autoStart 和 autoEnd 分配每行伸缩后的主轴余量。三者默认 false。工作区 refresh_theme(state) 仅在修订或可读状态变化时返回 true，错误保留上次有效样式。项目可跨 :root 块覆盖同型变量。分组展开后仍限制 256 条规则。
+- `editor/src/dashboard.wang` 的 board() 创建设置概览，begin(board,v,x,y,w,h,under,title,hint) 复用布局，card(board,v,index,title,value,detail) 绘制卡片，navigate(board,key,target) 返回设置页名或空字符串。只能进入 Player、Build、Identification 和 Editor，构建与保存仍通过原有命令处理。
 - `Invoke-BeProcess` 新增可选 InputFile 与 ErrorFile，按字节传入 stdin，指定 stderr 文件时使用 CreateNew，保留原有时限及进程树清理语义。编辑器的普通脚本任务按单调时钟限时一小时，交互服务和玩家由其所有者管理。仓库内的离线回放契约不可用于生产构建。

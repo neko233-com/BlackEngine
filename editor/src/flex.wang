@@ -10,9 +10,12 @@ pub class Item {
     basis:int64; basisPoints:int64; cross:int64;
     minMain:int64; maxMain:int64; minCross:int64; maxCross:int64;
     grow:int64; shrink:int64; alignSelf:string;
+    // Hidden items keep their slots but occupy no space. Auto margins use
+    // logical main-axis start/end, including in reversed containers.
+    hidden:bool; autoStart:bool; autoEnd:bool;
     x:int64; y:int64; w:int64; h:int64; line:int32;
     // Scratch. The first item of each line also stores its exclusive end.
-    slot:int32; base:int64; extent:int64; breadth:int64; endIndex:int32; lineSize:int64;
+    slot:int32; nextVisible:int32; base:int64; extent:int64; breadth:int64; endIndex:int32; lineSize:int64;
 }
 pub class Box {
     items:List<Item>; direction:string; wrap:bool; wrapReverse:bool;
@@ -31,8 +34,8 @@ pub fn padding(b:Box,top:int64,right:int64,bottom:int64,left:int64){
 pub fn item(id:string,basis:int64,cross:int64)->Item{
     return new Item{id:id,basis:basis,basisPoints:-1,cross:cross,
         minMain:0,maxMain:65535,minCross:0,maxCross:65535,
-        grow:0,shrink:1,alignSelf:"auto",x:0,y:0,w:0,h:0,line:0,
-        slot:-1,base:0,extent:0,breadth:0,endIndex:0,lineSize:0};
+        grow:0,shrink:1,alignSelf:"auto",hidden:false,autoStart:false,autoEnd:false,
+        x:0,y:0,w:0,h:0,line:0,slot:-1,nextVisible:0,base:0,extent:0,breadth:0,endIndex:0,lineSize:0};
 }
 fn fail(b:Box,reason:string)->bool{b.error=reason;return false;}
 pub fn add(b:Box,t:Item)->bool{
@@ -88,6 +91,22 @@ fn valid(b:Box,x:int64,y:int64,w:int64,h:int64)->bool{
     return true;
 }
 fn clamp(n:int64,lo:int64,hi:int64)->int64{return Math.Imax(lo,Math.Imin(hi,n));}
+// Thread the visible indices once so all subsequent passes skip hidden
+// items without allocating an auxiliary list or disturbing source order.
+fn prepare(b:Box)->int32{
+    var first=b.items.Len();
+    var i=first;
+    while(i>0){
+        i-=1;
+        let t=b.items.Get(i);
+        t.nextVisible=first;
+        if(t.hidden){
+            t.x=0;t.y=0;t.w=0;t.h=0;t.line=-1;
+            t.base=0;t.extent=0;t.breadth=0;t.endIndex=0;t.lineSize=0;
+        }else{first=i;}
+    }
+    return first;
+}
 fn weight(t:Item,growing:bool)->int64{
     if(growing){
         if(t.extent<t.maxMain){return t.grow;}
@@ -103,7 +122,11 @@ fn distribute(b:Box,start:int32,endIndex:int32,free:int64)->int64{
     while(remaining>0 && pass<endIndex-start){
         var total:int64=0;
         var i=start;
-        while(i<endIndex){total+=weight(b.items.Get(i),growing);i+=1;}
+        while(i<endIndex){
+            let t=b.items.Get(i);
+            total+=weight(t,growing);
+            i=t.nextVisible;
+        }
         if(total==0){break;}
         let pool=remaining;
         var cumulative:int64=0;
@@ -119,7 +142,7 @@ fn distribute(b:Box,start:int32,endIndex:int32,free:int64)->int64{
             if(growing){t.extent=Math.Imin(t.maxMain,before+delta);}
             else{t.extent=Math.Imax(t.minMain,before-delta);}
             remaining-=Math.Iabs(t.extent-before);
-            i+=1;
+            i=t.nextVisible;
         }
         pass+=1;
     }
@@ -137,9 +160,9 @@ fn offset(mode:string,index:int64,count:int64,space:int64)->int64{
 }
 // Greedy wrapping uses the clamped hypothetical size before flexing. A
 // single oversized item still occupies a line and may shrink on that line.
-fn measure(b:Box,main:int64,lineGap:int64)->int64{
+fn measure(b:Box,first:int32,main:int64,lineGap:int64)->int64{
     var natural:int64=0;
-    var start:int32=0;
+    var start=first;
     while(start<b.items.Len()){
         let line=b.items.Get(start);
         var used:int64=0;
@@ -165,11 +188,11 @@ fn measure(b:Box,main:int64,lineGap:int64)->int64{
             t.breadth=clamp(t.cross,t.minCross,t.maxCross);
             tallest=Math.Imax(tallest,t.breadth);
             t.line=b.lines;
-            i+=1;
+            i=t.nextVisible;
         }
         line.endIndex=i;
         line.lineSize=tallest;
-        if(start>0){natural+=lineGap;}
+        if(b.lines>0){natural+=lineGap;}
         natural+=tallest;
         b.lines+=1;
         start=i;
@@ -178,19 +201,37 @@ fn measure(b:Box,main:int64,lineGap:int64)->int64{
 }
 fn position_line(b:Box,start:int32,main:int64,cross:int64,origin:int64,size:int64,x:int64,y:int64){
     let endIndex=b.items.Get(start).endIndex;
-    let count=endIndex-start;
-    var free=main-(count-1)*b.gap;
+    var count:int64=0;
+    var margins:int64=0;
+    var free=main;
     var i=start;
-    while(i<endIndex){free-=b.items.Get(i).extent;i+=1;}
+    while(i<endIndex){
+        let t=b.items.Get(i);
+        free-=t.extent;
+        if(t.autoStart){margins+=1;}
+        if(t.autoEnd){margins+=1;}
+        count+=1;
+        i=t.nextVisible;
+    }
+    free-=(count-1)*b.gap;
     free=distribute(b,start,endIndex,free);
     b.overflowMain=Math.Imax(b.overflowMain,0-free);
     let reverse=b.direction=="row-reverse" || b.direction=="column-reverse";
     let row=b.direction=="row" || b.direction=="row-reverse";
     var cursor:int64=0;
+    var before:int64=0;
+    var index:int64=0;
     i=start;
     while(i<endIndex){
         let t=b.items.Get(i);
-        var a=cursor+offset(b.justify,i-start,count,free);
+        // Flex first. Positive space left over is consumed by auto margins
+        // before justification. Cumulative shares keep odd remainders exact.
+        var a=cursor;
+        if(margins>0 && free>0){
+            if(t.autoStart){before+=1;}
+            a+=free*before/margins;
+            if(t.autoEnd){before+=1;}
+        }else{a+=offset(b.justify,index,count,free);}
         if(reverse){a=main-a-t.extent;}
         var align=t.alignSelf;
         if(align=="auto"){align=b.align;}
@@ -200,7 +241,8 @@ fn position_line(b:Box,start:int32,main:int64,cross:int64,origin:int64,size:int6
         if(row){t.x=x+a;t.y=y+c;t.w=t.extent;t.h=t.breadth;}
         else{t.x=x+c;t.y=y+a;t.w=t.breadth;t.h=t.extent;}
         cursor+=t.extent+b.gap;
-        i+=1;
+        index+=1;
+        i=t.nextVisible;
     }
 }
 // Invalid parameters leave the previous rectangles intact. If minimum sizes
@@ -208,7 +250,8 @@ fn position_line(b:Box,start:int32,main:int64,cross:int64,origin:int64,size:int6
 pub fn layout(b:Box,x:int64,y:int64,w:int64,h:int64)->bool{
     if(!valid(b,x,y,w,h)){return false;}
     b.error="";b.lines=0;b.overflowMain=0;b.overflowCross=0;
-    if(b.items.Len()==0){return true;}
+    let first=prepare(b);
+    if(first==b.items.Len()){return true;}
     var main=Math.Imax(0,w-b.left-b.right);
     var cross=Math.Imax(0,h-b.top-b.bottom);
     if(b.direction=="column" || b.direction=="column-reverse"){
@@ -216,11 +259,11 @@ pub fn layout(b:Box,x:int64,y:int64,w:int64,h:int64)->bool{
     }
     var lineGap=b.lineGap;
     if(lineGap==-1){lineGap=b.gap;}
-    let natural=measure(b,main,lineGap);
+    let natural=measure(b,first,main,lineGap);
     let extra=Math.Imax(0,cross-natural);
     b.overflowCross=Math.Imax(0,natural-cross);
     var origin:int64=0;
-    var start:int32=0;
+    var start=first;
     while(start<b.items.Len()){
         let line=b.items.Get(start);
         var size=line.lineSize;

@@ -32,15 +32,21 @@ pwsh -NoProfile -File ./tools/be.ps1 editor $project
 可选的工程文件 `Editor/theme.css` 使用 UTF-8，最大 48 KiB。在默认 Unity 深色规则之后追加项目规则，保存后在编辑器空闲轮询时生效。解析失败会保留上次成功的样式，删除文件恢复默认主题。规则只影响已接入的标签和按钮。项目工具栏的命令注册、分组及授权见 [BEUI1](../editor/docs/toolbar.md)。
 
 ```css
-.tab { border-radius: 8px; }
+/* 同时更新预设规则使用的色板和圆角 */
+:root { --round: 12px; --panel: #1e3558; }
+#Scene.tab, #Game.tab { color: var(--scene-ink, #e4f2ff); }
 .tab:focus { border-color: #80bdff; border-width: 1px; }
 .button.primary { background: #1763ac; color: #fff; }
 #Apply.button:hover { background: #267bd0; }
 ```
 
-纯 Wang 的 [样式模块](../editor/src/stylesheet.wang) 提供 `unity()` 与 `admin()` 两套预设。独立样式表可在第一个规则块通过 `:root` 定义颜色和像素变量。支持单元素的 ID、类和状态组合，自定义主题可引用内置变量。支持 hover、active、focus、disabled、颜色、背景、边框、圆角、间距。未知属性会使整次修订失效。
+纯 Wang 的 [样式模块](../editor/src/stylesheet.wang) 提供 `unity()` 与 `admin()` 两套预设。任意位置的 `:root` 可以定义颜色和像素变量，后面的块可同类型覆盖前面的值，预设规则会跟随变化。同块重名、类型错误或未知属性会使整次修订失效。支持块注释、逗号分组、单元素的 ID、类和状态组合。可用状态有 hover、active、focus、disabled。样式属性覆盖颜色、背景、边框、圆角和间距。变量缺失时可以使用类型匹配的字面量回退。含预设在内，最多 64 个变量、256 条展开后的选择器规则。
 
 [Flex 模块](../editor/src/flex.wang) 提供 `toolbar()` 和 `admin()` 示例。构建一次 Box 与 Item，给 `layout` 传入容器矩形。复用每个 Item 的 x、y、w、h，也可把矩形传给嵌套容器。支持反向、换行、百分比、伸缩、最小最大尺寸和两轴对齐。一个容器最多 256 项。这些功能只覆盖 CSS 的一部分。
+
+将 Item 的 `hidden` 设为 true，下一次成功布局会清空几何，跳过该项和它的间隙。恢复时沿用原来的注册位置。`autoStart`、`autoEnd` 在伸缩后、主轴对齐之前按行平分剩余空间，反向排列时方向随之改变。
+
+在项目设置（Ctrl+,）中选择 **Project Overview**，可以查看使用后台管理预设的[工程概览](../editor/src/dashboard.wang)。四张卡片显示当前工程的窗口、构建平台、应用标识和编辑器偏好。点击卡片或用方向键选择后按 Enter 进入相应页面。进入构建设置不会自动发起构建。Esc 返回工作区。
 
 ## 复验
 
@@ -48,11 +54,11 @@ pwsh -NoProfile -File ./tools/be.ps1 editor $project
 pwsh -NoProfile -File ./tools/be.ps1 test
 pwsh -NoProfile -File ./scripts/guard.test.ps1
 pwsh -NoProfile -File ./tools/test-templates.ps1 -CreateOnly
-pwsh -NoProfile -File ./editor/tools/test-editor-contract.ps1 -Units -Replay
+pwsh -NoProfile -File ./editor/tools/test-editor-contract.ps1 -Units -Matrix
 pwsh -NoProfile -File ./tools/be.ps1 editor smoke
 pwsh -NoProfile -File ./tools/be.ps1 maintain
 ```
 
-- 离线契约测试把录制后端与源码放进有租约的临时目录，不会被产品构建导入。它对临时 3D 工程和 2D 游戏模板发送输入，检查命中、选格、撤销和场景完整性。可用 `-TraceDir` 指定新的输出目录，再用 `editor/tools/render-ui-frame.ps1 -Trace <文件.tsv> -Output <新文件.png> -ContractFonts` 生成使用系统字体的 1920×1080 软件回放图。
+- 离线契约测试把录制后端与源码放进有租约的临时目录，不会被产品构建导入。它对临时 3D 工程和 2D 游戏模板发送输入，检查主题、概览、命中、选格、撤销和场景完整性。`-Replay` 使用 1920×1080，`-Matrix` 额外覆盖 2560×1440 和 3840×2088。每一组有独立的配置目录。可用 `-TraceDir` 指定新的输出目录，再用 `pwsh -NoProfile -File ./editor/tools/render-ui-frame.ps1 -Trace <文件.tsv> -Output <新文件.png> -ContractFonts` 生成使用系统字体的软件回放图。
 - `editor smoke` 需要真实私有 GUI，构建后分别启动临时 2D、3D 工程，检查窗口读回和退出。软件回放无法验证真实字体、GPU 材质、原生子窗口或硬件输入。
 - 看护脚本在同一工作区最多同时运行两个命令。常驻入口上限为八小时，保存工作后可重新启动。维护只回收租约已释放、所有权有效、没有链接且超过保留期的缓存。
