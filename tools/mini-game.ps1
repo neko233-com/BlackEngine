@@ -7,6 +7,7 @@ param([Parameter(Mandatory)][string]$Project,
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/wang.ps1"
+. "$PSScriptRoot/player-boundary.ps1"
 $engine=Split-Path $PSScriptRoot
 $Platform=$Platform.ToLowerInvariant()
 function Check-Path([string]$Path) {
@@ -127,6 +128,7 @@ try {
         $finalDigest=$null
         $null=& "$PSScriptRoot/read-post-settings.ps1" -Project $Project -Digest ([ref]$finalDigest)
         if ($finalDigest -cne $postDigest) { throw 'assets/post.json changed during mini-game export' }
+        Assert-BePlayerTree $bundle.FullName
         [IO.Directory]::Move($bundle.FullName,$dest)
         $report
     } finally {

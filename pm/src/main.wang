@@ -1,0 +1,202 @@
+// Independent PM process. The game, renderer, GUI package and player are
+// never loaded. The same board validator is used for human and agent edits.
+import "../../editor/src/project_board.wang" as board;
+import "../../editor/src/source.wang" as syntax;
+import "pm_host.wang" as host;
+import "report.wang" as report;
+import "query.wang" as query;
+import "economy.wang" as economy;
+import "coordination.wang" as coordination;
+@version("1")
+
+class Options {
+    since:string;dryRun:bool;section:string;owner:string;id:string;offset:int64;limit:int64;
+    role:string;root:string;out:string;gui:bool;format:string;pipe:bool;template:string;}
+fn request_error(message:string,code:int64,request:int64){
+    let j=Json.Object();Json.Put(j,"ok",Json.FromBool(false));
+    Json.Put(j,"error",Json.FromString(message));
+    if(request>0){Json.Put(j,"request",Json.FromI64(request));}
+    Io.Println(Json.Stringify(j));host.exit(code);
+}
+fn error(message:string,code:int64){request_error(message,code,0);}
+fn number(text:string,minimum:int64,maximum:int64)->int64{
+    let bytesIn=text.AsBytes();
+    var n:int64=0;var i:int32=0;
+    if(bytesIn.Len()>9 || bytesIn.Len()==0){error("Invalid paging parameter",2);return 0;}
+    while(i<bytesIn.Len()){
+        let c=bytesIn[i];i+=1;
+        if(c<48 || c>57){error("Expected an integer",2);return 0;}
+        n=n*10+c-48;
+    }
+    if(n<minimum || n>maximum){error("Paging parameter outside bounds",2);return 0;}
+    return n;
+}
+fn options()->Options{
+    let args=host.args();
+    let o=new Options{since:"",dryRun:false,section:"summary",owner:"",id:"",offset:0,limit:16,role:"",root:".",out:"",gui:args.Len()==1,format:"html",pipe:false,template:""};
+    let exe=args.Get(0);
+    var path=exe.Len()-1;
+    while(path>0 && exe.Substr(path,1)!="\\"){path-=1;}
+    o.template=exe.Substr(0,path+1)+"pm.html";
+    var i:int32=1;var format=false;
+    let seen:Map<string,bool> = Map.New();
+    while(i<args.Len()){
+        let k=args.Get(i);i+=1;
+        if(seen.Has(k)){error("Duplicate PM option",2);}
+        seen.Set(k,true);
+        if(k=="--project" || k=="--out" || k=="--role" || k=="--owner" || k=="--id" ||
+           k=="--since" || k=="--section" || k=="--offset" || k=="--limit"){
+            if(i==args.Len() || args.Get(i)=="" || args.Get(i).StartsWith("--")){error("Missing path",2);}
+            let value=args.Get(i);i+=1;
+            if(k=="--since"){
+                if(value.Len()!=64){error("Expected lowercase SHA-256 for --since",2);}
+                let digest=value.AsBytes();
+                var j:int32=0;
+                while(j<digest.Len()){
+                    let c=digest[j];j+=1;
+                    if((c<48 || c>57) && (c<97 || c>102)){error("Expected lowercase SHA-256 for --since",2);}
+                }
+                o.since=value;
+            }else if(k=="--owner"){o.owner=value;}
+            else if(k=="--id"){o.id=value;}
+            else if(k=="--section"){o.section=value;}
+            else if(k=="--offset"){o.offset=number(value,0,65536);}
+            else if(k=="--limit"){o.limit=number(value,1,64);}
+            else if(k=="--role"){
+                let allowed=board.roles();var n:int32=0;
+                while(n<allowed.Len() && allowed.Get(n)!=value){n+=1;}
+                if(n==allowed.Len()){error("Unknown role",2);}
+                o.role=value;
+            }else if(k=="--project"){o.root=value;}else{o.out=value;}
+        }else if(k=="--pipe"){o.pipe=true;}
+        else if(k=="--dry-run"){o.dryRun=true;}
+        else if(k=="--window"){o.gui=true;}
+        else if(k=="--agent" || k=="--markdown" || k=="--static" || k=="--json" || k=="--html"){
+            if(format){error("Choose one output format",2);}
+            format=true;o.format=k.Substr(2,k.Len()-2);
+        }else if(k=="--help"){
+            Io.Println("blackengine-PM [--project DIR] [--html | --static | --json | --markdown | --agent] [--section NAME] [--since REV] [--role ROLE] [--id ID] [--owner OWNER] [--offset N] [--limit N] [--out NEW_FILE] [--window] [--pipe [--dry-run]]");
+            host.exit(0);
+        }else{error("Unknown PM option",2);}
+    }
+    if(o.pipe && !format){o.format="agent";}
+    if(o.dryRun && (!o.pipe || o.format!="agent")){error("Use --dry-run with --pipe --agent",2);}
+    let filtered=o.role!="" || o.owner!="" || o.id!="";
+    let paging=seen.Has("--offset") || seen.Has("--limit");
+    if(o.since!="" && (o.format!="agent" || o.pipe || o.out!="")){error("--since requires read-only --agent stdout",2);}
+    if(o.format=="agent"){
+        if(o.section!="summary" && o.section!="tasks" && o.section!="assets" && o.section!="flows" &&
+           o.section!="history" && o.section!="coordination" && o.section!="economy"){error("Unknown section",2);}
+        if(filtered && !seen.Has("--section")){o.section="tasks";}
+        if(o.pipe && (o.section!="summary" || filtered || paging)){error("Agent writes return a summary only",2);}
+        if(filtered && o.section!="tasks"){error("Only tasks can be filtered",2);}
+        if(paging && o.section!="tasks" && o.section!="flows" && o.section!="assets" && o.section!="history"){error("Section does not support paging",2);}
+    }else if(seen.Has("--section") || o.owner!="" || o.id!="" || paging){error("Query options require --agent",2);}
+    if(o.format!="agent" && o.role!="" && (o.pipe || o.gui || o.format=="json")){error("Role sheets require HTML or Markdown file output",2);}
+    if(o.format=="markdown" && o.role==""){error("Choose --role for Markdown",2);}
+    if(o.gui && o.format!="html"){error("The editing window requires HTML",2);}
+    if(o.pipe && (o.gui || o.out!="")){error("Pipe mode writes to stdout",2);}
+    o.root=host.absolute(o.root);
+    if(o.root==""){error("Expected a local project directory",2);}
+    if(o.out!=""){
+        o.out=host.absolute(o.out);
+        var suffix=".html";if(o.format=="json" || o.format=="agent"){suffix=".json";}if(o.format=="markdown"){suffix=".md";}
+        if(!o.out.ToLower().EndsWith(suffix)){error("Wrong output extension",2);}
+    }
+    return o;
+}
+fn transaction(b:board.ProductionBoard,line:string,revision:string)->string{
+    if(line.AsBytes().Len()>65536 || !syntax.valid(line)){return "Invalid or oversized JSON request";}
+    let j=Json.Parse(line);
+    if(Json.Type(j)!="object" || Json.Keys(j).Len()!=2 || !Json.Has(j,"expect") || !Json.Has(j,"ops") ||
+       Json.Type(Json.Get(j,"expect"))!="string" || Json.Type(Json.Get(j,"ops"))!="array"){
+        return "Expected expect and ops";
+    }
+    if(Json.AsString(Json.Get(j,"expect"))!=revision){return "Revision conflict";}
+    let ops=Json.Get(j,"ops");
+    if(Json.Len(ops)<1 || Json.Len(ops)>128){return "Expected 1 to 128 operations";}
+    var i:int64=0;
+    while(i<Json.Len(ops)){
+        if(!board.apply_json(b,Json.Get(ops,"["+ToString(i)+"]"))){
+            return "Operation "+ToString(i+1)+" - "+b.error;
+        }
+        i+=1;
+    }
+    return "";
+}
+fn run(o:Options,line:string,template:string,request:int64){
+    let old=host.read(o.root);
+    if(!old.ok){request_error(old.error,2,request);return;}
+    let b=board.parse(old.text);
+    if(!b.ok){request_error(b.error,2,request);return;}
+    var revision=Crypto.Sha256(old.text);
+    if(o.pipe){
+        let issue=transaction(b,line,revision);
+        if(issue!=""){
+            var code:int64=2;if(issue=="Revision conflict"){code=3;}
+            request_error(issue,code,request);return;
+        }
+        let next=board.encode(b);
+        if(o.dryRun){
+            let check=query.select(b,"summary","","","",0,1);
+            Json.Put(check,"dryRun",Json.FromBool(true));
+            Json.Put(check,"revision",Json.FromString(revision));
+            Json.Put(check,"nextRevision",Json.FromString(Crypto.Sha256(next)));
+            Json.Put(check,"bytes",Json.FromI64(next.AsBytes().Len()));
+            Io.Println(Json.Stringify(check));return;
+        }
+        let saved=host.save(o.root,old.text,next);
+        if(!saved.ok){request_error(saved.error,3,request);return;}
+        revision=Crypto.Sha256(next);
+    }
+    if(o.format=="agent"){
+        if(o.since==revision){
+            let unchanged=Json.Object();
+            Json.Put(unchanged,"ok",Json.FromBool(true));Json.Put(unchanged,"unchanged",Json.FromBool(true));
+            Io.Println(Json.Stringify(unchanged));return;
+        }
+        let selected=query.select(b,o.section,o.role,o.owner,o.id,o.offset,o.limit);
+        if(!Json.AsBool(Json.Get(selected,"ok"))){error(Json.AsString(Json.Get(selected,"error")),2);return;}
+        Json.Put(selected,"revision",Json.FromString(revision));
+        let compact=Json.Stringify(selected);
+        if(o.out==""){Io.Println(compact);}
+        else if(!host.publish(o.out,compact)){error("Cannot create output. Use a new local file",2);}
+        return;
+    }
+    let parts=o.root.Split("\\");
+    let name=parts.Get(parts.Len()-1);
+    let j=board.report(b);Json.Put(j,"schema",Json.FromString("blackengine.production/1"));
+    Json.Put(j,"revision",Json.FromString(revision));Json.Put(j,"project",Json.FromString(name));
+    if(o.format=="json"){
+        Json.Put(j,"economy",economy.report(b));
+        Json.Put(j,"coordination",coordination.report(b));
+    }
+    var result=Json.Stringify(j);
+    if(o.role!=""){result=report.department_report(b,name,o.role,template,o.format=="markdown");}
+    else if(o.format!="json"){result=report.html(b,name,result,template,o.format=="static");}
+    var target=o.out;
+    if(target!=""){
+        if(!host.publish(target,result)){error("Cannot create output. Use a new local file",2);return;}
+    }else if(o.gui){target=host.temp_page(result);}
+    else{Io.Println(result);}
+    if(o.gui && (target=="" || !host.window(target))){error("Cannot open PM window. Export HTML using --out",2);}
+}
+fn main(){
+    let o=options();
+    var template="";
+    if(o.format!="agent" && o.format!="json" && o.format!="markdown"){
+        template=host.read_file(o.template,1048576);
+        if(!template.Contains("<!--PM_BODY-->") || !template.Contains("<!--PM_APP-->")){error("Missing pm.html next to blackengine-PM.exe",2);return;}
+    }
+    if(!o.pipe){run(o,"",template,0);return;}
+    let lines=host.read_pipe().Replace("\r\n","\n").Split("\n");
+    var i:int32=0;
+    while(i<lines.Len()){
+        let line=lines.Get(i);
+        if(line==""){
+            if(i==0 || i<lines.Len()-1){request_error("Empty request",2,i+1);}
+            return;
+        }
+        run(o,line,template,i+1);i+=1;
+    }
+}

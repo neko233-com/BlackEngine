@@ -1,0 +1,302 @@
+// Derived diagnostics only. The validated production board, including its
+// schedule and history, remains unchanged when this report is requested.
+import "../../editor/src/project_board.wang" as board;
+@version("1")
+
+class Record {
+    task:board.WorkItem;person:string;start:int64;end:int64;
+    disposition:string;progress:string;evidence:bool;revision:bool;decision:bool;model:bool;
+    enabled:bool;live:bool;declared:bool;invalid:bool;
+    conflict:bool;busy:bool;upstream:bool;visit:int32;
+    matches:Map<string,int32>;children:List<int32>;
+}
+class ScopeNode {
+    parent:int32;ancestor:int32;path:string;members:List<int32>;
+}
+class ScopeTree {nodes:List<ScopeNode>;edges:Map<string,int32>;}
+
+fn detail(b:board.ProductionBoard,id:string,key:string)->string{
+    let lookup=id+"|"+key;
+    if(!b.byDetail.Has(lookup)){return "";}
+    return b.details.Get(b.byDetail.Get(lookup)).value;
+}
+fn record(b:board.ProductionBoard,t:board.WorkItem)->Record{
+    let disposition=detail(b,t.id,"disposition");
+    let enabled=b.backend || t.role!="backend";
+    let pairs:Map<string,int32> = Map.New();
+    return new Record{task:t,person:t.owner.Trim().ToLower(),
+        start:ParseI64(t.start.Replace("-","")),end:ParseI64(t.end.Replace("-","")),
+        disposition:disposition,progress:detail(b,t.id,"progress"),
+        evidence:detail(b,t.id,"evidence")!="",revision:detail(b,t.id,"revisionName")!="",
+        decision:detail(b,t.id,"decision")!="",model:detail(b,t.id,"model")!="",
+        enabled:enabled,live:enabled && t.status!="done" && disposition!="cut",
+        declared:false,invalid:false,conflict:false,busy:false,upstream:false,visit:-1,
+        matches:pairs,children:List.New()};
+}
+
+// Parent indices form a compact directory trie. This avoids comparing
+// the cross product of comma-separated scope lists on unrelated tasks.
+fn node(parent:int32)->ScopeNode{
+    return new ScopeNode{parent:parent,ancestor:-1,path:"",members:List.New()};
+}
+fn register(tree:ScopeTree,r:Record,index:int32,token:string){
+    let path=token.Trim().Replace("\\","/").ToLower();
+    if(path=="" || path.Contains(":") || path.Contains("?") || path.Contains("*") ||
+        path.Contains("，") || path.StartsWith("/")){r.invalid=true;return;}
+    let parts=path.Split("/");
+    var first:int32=0;var end=parts.Len();
+    while(first<end && parts.Get(first)=="."){first+=1;}
+    while(end>first && parts.Get(end-1)==""){end-=1;}
+    if(first==end){r.invalid=true;return;}
+    var i=first;
+    while(i<end){
+        let part=parts.Get(i);
+        if(part=="" || part=="." || part==".." || part.Trim()!=part){r.invalid=true;return;}
+        i+=1;
+    }
+    r.declared=true;
+    if(!r.live || r.person==""){return;}
+    var current:int32=0;
+    let normalized:List<string> = List.New();
+    i=first;
+    while(i<end){
+        let part=parts.Get(i);normalized.Push(part);
+        let key=ToString(current)+"/"+part;
+        if(!tree.edges.Has(key)){
+            tree.edges.Set(key,tree.nodes.Len());
+            tree.nodes.Push(node(current));
+        }
+        current=tree.edges.Get(key);
+        i+=1;
+    }
+    let leaf=tree.nodes.Get(current);
+    if(leaf.path==""){leaf.path=normalized.Join("/");}
+    let n=leaf.members.Len();
+    if(n==0 || leaf.members.Get(n-1)!=index){leaf.members.Push(index);}
+}
+fn collect(b:board.ProductionBoard,tree:ScopeTree)->List<Record>{
+    let rows:List<Record> = List.New();
+    var i:int32=0;
+    while(i<b.tasks.Len()){
+        let t=b.tasks.Get(i);let r=record(b,t);rows.Push(r);
+        let raw=detail(b,t.id,"scope");
+        if(raw!=""){
+            if(raw.StartsWith(",") || raw.EndsWith(",") || raw.Contains(",,")){r.invalid=true;}
+            let scopes=raw.Split(",");
+            var j:int32=0;
+            while(j<scopes.Len()){register(tree,r,i,scopes.Get(j));j+=1;}
+        }
+        i+=1;
+    }
+    i=0;
+    while(i<rows.Len()){
+        let t=rows.Get(i).task;
+        if(t.depends!=""){
+            let ids=t.depends.Split(",");
+            var j:int32=0;
+            while(j<ids.Len()){
+                let parent=board.index(b,ids.Get(j));
+                if(parent>=0){rows.Get(parent).children.Push(i);}
+                j+=1;
+            }
+        }
+        i+=1;
+    }
+    return rows;
+}
+fn overlaps(a:Record,b:Record)->bool{return a.start<=b.end && b.start<=a.end;}
+fn compare(rows:List<Record>,a:int32,b:int32,scope:int32){
+    if(a==b){return;}
+    var i=a;var j=b;
+    if(i>j){i=b;j=a;}
+    let left=rows.Get(i);let right=rows.Get(j);
+    if(left.person==right.person || !overlaps(left,right) || left.matches.Has(right.task.id)){return;}
+    left.matches.Set(right.task.id,scope);
+    left.conflict=true;right.conflict=true;
+}
+fn match_scopes(rows:List<Record>,tree:ScopeTree){
+    // Parents are allocated before children. Jump over unassigned
+    // intermediate directories, including on very deep paths.
+    var at:int32=1;
+    while(at<tree.nodes.Len()){
+        let leaf=tree.nodes.Get(at);let parent=tree.nodes.Get(leaf.parent);
+        leaf.ancestor=parent.ancestor;
+        if(parent.members.Len()>0){leaf.ancestor=leaf.parent;}
+        var i:int32=0;
+        while(i<leaf.members.Len()){
+            let a=leaf.members.Get(i);
+            var j:int32=0;
+            while(j<i){compare(rows,a,leaf.members.Get(j),at);j+=1;}
+            var above=leaf.ancestor;
+            while(above>=0){
+                let branch=tree.nodes.Get(above);
+                j=0;
+                while(j<branch.members.Len()){
+                    compare(rows,a,branch.members.Get(j),above);j+=1;
+                }
+                above=branch.ancestor;
+            }
+            i+=1;
+        }
+        at+=1;
+    }
+}
+fn conflicts(rows:List<Record>,tree:ScopeTree,out:json)->bool{
+    match_scopes(rows,tree);
+    let pairs=Json.Array();
+    var total:int64=0;var tasks:int64=0;var busy:int64=0;var truncated=false;
+    var i:int32=0;
+    while(i<rows.Len()){
+        let a=rows.Get(i);
+        var j=i+1;
+        while(a.live && a.person!="" && j<rows.Len()){
+            let b=rows.Get(j);
+            if(b.live && a.person==b.person && overlaps(a,b)){a.busy=true;b.busy=true;}
+            if(a.matches.Has(b.task.id)){
+                total+=1;
+                if(total<=128){
+                    let pair=Json.Object();
+                    var path=tree.nodes.Get(a.matches.Get(b.task.id)).path;
+                    if(path.Len()>160){path=path.Substr(0,160)+"…";truncated=true;}
+                    Json.Put(pair,"a",Json.FromString(a.task.id));Json.Put(pair,"b",Json.FromString(b.task.id));
+                    Json.Put(pair,"scope",Json.FromString(path));Json.Push(pairs,pair);
+                }
+            }
+            j+=1;
+        }
+        if(a.conflict){tasks+=1;}
+        if(a.busy){busy+=1;}
+        i+=1;
+    }
+    Json.Put(out,"scopeConflicts",pairs);
+    Json.Put(out,"scopeConflictCount",Json.FromI64(total));
+    Json.Put(out,"scopeTaskCount",Json.FromI64(tasks));
+    Json.Put(out,"overbookedCount",Json.FromI64(busy));
+    return truncated || total>128;
+}
+
+// Traverse the current dependency graph, never archived IDs. The root
+// number acts as a visitation stamp so diamonds contribute only once.
+fn impacts(rows:List<Record>,out:json)->bool{
+    let roots=Json.Array();let queue:List<int32> = List.New();
+    var total:int64=0;var truncated=false;
+    var i:int32=0;
+    while(i<rows.Len()){
+        let root=rows.Get(i);let d=root.disposition;
+        if(d=="cut" || d=="review" || d=="rework"){
+            let resolved=d=="rework" && root.task.status=="done" && root.progress=="100" && root.evidence;
+            total+=1;
+            queue.Clear();queue.Push(i);root.visit=i;
+            var j:int32=0;
+            while(j<queue.Len()){
+                let children=rows.Get(queue.Get(j)).children;
+                var k:int32=0;
+                while(k<children.Len()){
+                    let child=children.Get(k);let row=rows.Get(child);
+                    if(row.visit!=i){
+                        row.visit=i;queue.Push(child);
+                        if(!resolved){row.upstream=true;}
+                    }
+                    k+=1;
+                }
+                j+=1;
+            }
+            if(total<=128){
+                let effect=Json.Object();let affected=Json.Array();
+                let count=queue.Len()-1;
+                var kept:int32=0;j=0;
+                while(j<rows.Len() && kept<32){
+                    if(j!=i && rows.Get(j).visit==i){
+                        Json.Push(affected,Json.FromString(rows.Get(j).task.id));kept+=1;
+                    }
+                    j+=1;
+                }
+                Json.Put(effect,"id",Json.FromString(root.task.id));
+                Json.Put(effect,"disposition",Json.FromString(d));
+                Json.Put(effect,"affected",affected);Json.Put(effect,"affectedCount",Json.FromI64(count));
+                Json.Put(effect,"resolved",Json.FromBool(resolved));
+                Json.Put(effect,"truncated",Json.FromBool(count>32));
+                if(count>32){truncated=true;}
+                Json.Push(roots,effect);
+            }
+        }
+        i+=1;
+    }
+    var affectedCount:int64=0;i=0;
+    while(i<rows.Len()){
+        if(rows.Get(i).upstream){affectedCount+=1;}
+        i+=1;
+    }
+    Json.Put(out,"impacts",roots);
+    Json.Put(out,"impactCount",Json.FromI64(total));
+    Json.Put(out,"affectedCount",Json.FromI64(affectedCount));
+    return truncated || total>128;
+}
+fn inspect(b:board.ProductionBoard,rows:List<Record>,r:Record,issues:List<string>){
+    issues.Clear();
+    if(!r.enabled){return;}
+    if(r.revision || r.decision || r.disposition!=""){
+        if(!r.revision){issues.Push("缺改版名");}
+        if(r.disposition==""){issues.Push("待定处理方式");}
+        if(!r.decision){issues.Push("缺改向依据");}
+    }
+    if(r.disposition=="cut"){
+        var i:int32=0;
+        while(i<r.children.Len()){
+            if(rows.Get(r.children.Get(i)).disposition!="cut"){issues.Push("需调整下游依赖");break;}
+            i+=1;
+        }
+        return;
+    }
+    if(r.person==""){issues.Push("未分配负责人");}
+    if(!r.model){issues.Push("未填模型");}
+    if(r.invalid){issues.Push("检查范围格式");}
+    else if(!r.declared){issues.Push("未声明范围");}
+    if(r.conflict){issues.Push("需划分范围");}
+    if(r.busy){issues.Push("需错开排期");}
+    if(board.blocked(b,r.task)){issues.Push("前置未完成");}
+    if(r.upstream){issues.Push("复核上游改版");}
+    if(r.disposition=="review"){issues.Push("待确认改向");}
+    if(r.progress!="100"){
+        if(r.task.status=="done"){issues.Push("完成进度待核");}
+        else{issues.Push("进度未满");}
+    }
+    if(!r.evidence){issues.Push("缺交接证据");}
+    if(r.task.status!="done" && r.task.status!="review"){issues.Push("待提交审核");}
+}
+fn handoffs(b:board.ProductionBoard,rows:List<Record>,out:json)->bool{
+    let checks=Json.Array();let issues:List<string> = List.New();
+    var total:int64=0;var i:int32=0;
+    while(i<rows.Len()){
+        let r=rows.Get(i);inspect(b,rows,r,issues);
+        if(issues.Len()>0){
+            total+=1;
+            if(total<=128){
+                let item=Json.Object();let flags=Json.Array();var j:int32=0;
+                while(j<issues.Len()){Json.Push(flags,Json.FromString(issues.Get(j)));j+=1;}
+                Json.Put(item,"id",Json.FromString(r.task.id));
+                Json.Put(item,"issues",flags);Json.Push(checks,item);
+            }
+        }
+        i+=1;
+    }
+    Json.Put(out,"handoffs",checks);
+    Json.Put(out,"handoffCount",Json.FromI64(total));
+    return total>128;
+}
+pub fn report(b:board.ProductionBoard)->json{
+    let out=Json.Object();
+    let edges:Map<string,int32> = Map.New();
+    let tree=new ScopeTree{nodes:List.New(),edges:edges};
+    tree.nodes.Push(node(-1));
+    let rows=collect(b,tree);
+    let clippedPairs=conflicts(rows,tree,out);
+    let clippedChanges=impacts(rows,out);
+    let clippedChecks=handoffs(b,rows,out);
+    Json.Put(out,"ok",Json.FromBool(b.ok));
+    var error="";
+    if(!b.ok){error=b.error;}
+    Json.Put(out,"error",Json.FromString(error));
+    Json.Put(out,"truncated",Json.FromBool(clippedPairs || clippedChanges || clippedChecks));
+    return out;
+}

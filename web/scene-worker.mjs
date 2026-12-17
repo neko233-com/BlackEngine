@@ -64,8 +64,12 @@ function prepare(kind, version, values, hash, cold = false) {
 }
 
 const updaters = new Map();
+let bundleTask;
 async function refresh(config, stream) {
   const noCache=config.bundle && config.applicationId ? ()=>self.postMessage({noCache:true}) : undefined;
+  const id = stream === bundle && config.bundleRequest;
+  const task = id ? {id, controller:new AbortController()} : null;
+  if (task) bundleTask = task;
   try {
     if (!updaters.has(stream)) {
       const stage = prepare.bind(null, stream.kind);
@@ -74,15 +78,31 @@ async function refresh(config, stream) {
         : createUpdater(config, stream, stage));
     }
     const poll = await updaters.get(stream);
-    await poll();
+    if (task) {
+      const result = await poll({
+        mode:config.bundleMode, signal:task.controller.signal,
+        onProgress:status=>{
+          if (["waiting","checking","downloading","preparing","committing"].includes(status.phase))
+            self.postMessage({bundleStatus:id, status});
+        },
+      });
+      self.postMessage({bundleDone:id, status:result});
+    } else await poll();
   } catch (err) {
     noCache?.();
     updaters.delete(stream);
     console.warn(stream.kind + " update unavailable:", err.message);
+    if (task) self.postMessage({bundleDone:id, status:{phase:"error",mode:config.bundleMode,error:err.message}});
+  } finally {
+    if (bundleTask === task) bundleTask = undefined;
   }
 }
 const bundle = {kind: "BE4"};
 self.onmessage = ({data}) => {
+  if (data.bundleCancel) {
+    if (bundleTask?.id === data.bundleCancel) bundleTask.controller.abort();
+    return;
+  }
   if (data.bundle) return refresh(data, bundle);
   refresh(data, scene);
   refresh(data, texture);

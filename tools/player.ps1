@@ -30,6 +30,8 @@ param(
     [string]$CompareProject
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/player-boundary.ps1"
+foreach ($path in $Graph,$Scene,$IconSvg,$Texture,$Audio,$PublicKey) { Assert-BePlayerInput $path }
 . "$PSScriptRoot/wang.ps1"
 $root = Split-Path -Parent $PSScriptRoot
 $comparison=$PSBoundParameters.ContainsKey('CompareProject')
@@ -272,6 +274,7 @@ try {
     }
     Copy-Item -LiteralPath "$root/wang.toml" -Destination $stage
     Copy-Item -LiteralPath "$root/src" -Destination $stage -Recurse
+    Assert-BePlayerTree "$stage/src"
     # Route filtered rows and any ancestry through the same BE2 cooker.
     # The primitive constant emitter expects a flat, all-renderable list.
     if ($modelInputs.Count -or $Project -or $geometry.Count -ne $doc.nodes.Count -or $doc.nodes.Where({ $null -ne $_['parent'] },'First').Count) {

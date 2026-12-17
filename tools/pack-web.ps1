@@ -24,6 +24,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/player-boundary.ps1"
+foreach ($path in $Entry,$BaseScene,$MainScene,$BaseTexture,$BaseAudio,$PublicKey,"$IconDir/icon-192.png") {
+    Assert-BePlayerInput $path
+}
 $root = Split-Path -Parent $PSScriptRoot
 . "$PSScriptRoot/wang.ps1"
 $postVolume=$null
@@ -229,6 +233,7 @@ try {
         $keyboardEnd = & "$PSScriptRoot/keyboard-map.ps1" -Project $Project -Sprites:$Sprites
         if (($keyboardEnd -join ',') -cne ($KeyboardMap -join ',')) { throw 'Keyboard bindings changed during build. Rebuild the player.' }
     }
+    foreach ($name in $files) { Assert-BePlayerInput (Join-Path $stage $name) }
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     # Keep the previous valid build on a failed verification. The HTML
     # declares the source; never sniff for an optional mesh in a reused dir.

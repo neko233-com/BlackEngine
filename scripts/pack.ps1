@@ -2,6 +2,7 @@
 # Each entry carries its own script:
 #   blackengine.exe         hub: platform matrix + deterministic 3D frame
 #   BlackEngine-Editor.exe  integrated native desktop editor
+#   pm/blackengine-PM.exe   independent production planner with offline HTML
 #   blackengine-studio.exe  interactive Windows editor (VM, Win32 FFI)
 #   blackengine-mario.exe   3D platformer sample
 param(
@@ -62,6 +63,15 @@ try {
     # ship tracked engine inputs. Never harvest project folders or local builds.
     & "$root/editor/build.ps1" -Wang $wang
     Copy-Item -LiteralPath "$root/editor/dist/BlackEngine-Editor.exe" -Destination $stage
+    # PM ships with the authoring tools. Keep project reports, local workspaces
+    # and untracked skills out of the distribution.
+    & "$root/pm/build.ps1"
+    [void][IO.Directory]::CreateDirectory("$stage/pm")
+    foreach($leaf in 'blackengine-PM.exe','pm.html'){
+        $built=Get-Item -LiteralPath "$root/build/pm/$leaf"
+        if($built.PSIsContainer -or $built.LinkType){throw "Unexpected PM output $leaf"}
+        [IO.File]::Copy($built.FullName,"$stage/pm/$leaf")
+    }
     $fonts=[IO.Directory]::CreateDirectory("$stage/fonts")
     foreach ($family in 'Sans','Serif') {
         foreach ($leaf in "Noto${family}SC-Regular.ttf","OFL-Noto${family}SC.txt") {
@@ -69,7 +79,7 @@ try {
         }
     }
     $git=(Get-Command git.exe -All | Select-Object -Last 1).Source
-    $inputs = & $git -c core.quotePath=false ls-files -- README.md wang.toml docs scripts tools assets packages src templates web minigame examples/preview editor/examples editor/docs
+    $inputs = & $git -c core.quotePath=false ls-files -- README.md wang.toml docs scripts tools assets packages src templates web minigame examples/preview editor/examples editor/docs pm/README.md pm/docs pm/skills
     if ($LASTEXITCODE -or !$inputs) { throw 'Cannot enumerate engine source inputs' }
     foreach ($rel in $inputs) {
         $src=Get-Item -LiteralPath "$root/$rel"

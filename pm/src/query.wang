@@ -1,0 +1,135 @@
+// Project only the requested fields from a validated board. The CLI owns
+// snapshot revisions, I/O and transactions; a query never edits the board.
+import "../../editor/src/project_board.wang" as board;
+import "coordination.wang" as coordination;
+import "economy.wang" as economy;
+@version("1")
+
+fn failure(reason:string)->json{
+    let out=Json.Object();
+    Json.Put(out,"ok",Json.FromBool(false));
+    Json.Put(out,"error",Json.FromString(reason));
+    return out;
+}
+fn summary(b:board.ProductionBoard)->json{
+    let out=Json.Object();
+    Json.Put(out,"ok",Json.FromBool(true));
+    Json.Put(out,"taskCount",Json.FromI64(b.tasks.Len()));
+    Json.Put(out,"assetCount",Json.FromI64(b.assets.Len()));
+    Json.Put(out,"flowCount",Json.FromI64(b.flows.Len()));
+    Json.Put(out,"historyCount",Json.FromI64(b.history.Len()));
+    Json.Put(out,"backend",Json.FromBool(b.backend));
+    return out;
+}
+fn page(rows:json,total:int64,offset:int64,limit:int64)->json{
+    let out=Json.Object();
+    Json.Put(out,"ok",Json.FromBool(true));
+    Json.Put(out,"total",Json.FromI64(total));
+    Json.Put(out,"offset",Json.FromI64(offset));
+    Json.Put(out,"limit",Json.FromI64(limit));
+    Json.Put(out,"rows",rows);
+    return out;
+}
+fn task_row(b:board.ProductionBoard,t:board.WorkItem,full:bool)->json{
+    let row=Json.Object();
+    Json.Put(row,"id",Json.FromString(t.id));
+    Json.Put(row,"title",Json.FromString(t.title));
+    Json.Put(row,"status",Json.FromString(t.status));
+    Json.Put(row,"owner",Json.FromString(t.owner));
+    Json.Put(row,"role",Json.FromString(t.role));
+    Json.Put(row,"blocked",Json.FromBool(board.blocked(b,t)));
+    let key=t.id+"|progress";
+    var progress="";
+    if(b.byDetail.Has(key)){progress=b.details.Get(b.byDetail.Get(key)).value;}
+    Json.Put(row,"progress",Json.FromString(progress));
+    if(full){
+        Json.Put(row,"start",Json.FromString(t.start));
+        Json.Put(row,"end",Json.FromString(t.end));
+        Json.Put(row,"depends",Json.FromString(t.depends));
+        Json.Put(row,"asset",Json.FromString(t.asset));
+        Json.Put(row,"conflict",Json.FromBool(board.conflict(b,t)));
+        let details=Json.Object();
+        var i:int32=0;
+        while(i<b.details.Len()){
+            let d=b.details.Get(i);
+            if(d.taskId==t.id){Json.Put(details,d.key,Json.FromString(d.value));}
+            i+=1;
+        }
+        Json.Put(row,"details",details);
+    }
+    return row;
+}
+fn task_page(b:board.ProductionBoard,role:string,owner:string,id:string,offset:int64,limit:int64)->json{
+    if(role!=""){
+        let roles=board.roles();var n:int32=0;
+        while(n<roles.Len() && roles.Get(n)!=role){n+=1;}
+        if(n==roles.Len()){return failure("Unknown role");}
+    }
+    let rows=Json.Array();
+    let person=owner.Trim().ToLower();
+    if(owner!="" && person==""){return failure("Empty owner filter");}
+    var i:int32=0;var end=b.tasks.Len();
+    if(id!=""){
+        i=board.index(b,id);
+        if(i<0){return page(rows,0,offset,limit);}
+        end=i+1;
+    }
+    var total:int64=0;
+    while(i<end){
+        let t=b.tasks.Get(i);i+=1;
+        if((role=="" || t.role==role) && (person=="" || t.owner.ToLower()==person)){
+            // Count every match, but materialize only the requested window.
+            if(total>=offset && total-offset<limit){
+                Json.Push(rows,task_row(b,t,id!=""));
+            }
+            total+=1;
+        }
+    }
+    return page(rows,total,offset,limit);
+}
+fn list_page(b:board.ProductionBoard,section:string,offset:int64,limit:int64)->json{
+    var total=b.assets.Len();
+    if(section=="flows"){total=b.flows.Len();}
+    if(section=="history"){total=b.history.Len();}
+    let rows=Json.Array();
+    // Reject an out-of-range window before narrowing the index to int32.
+    if(offset>=total){return page(rows,total,offset,limit);}
+    var i=offset as int32;
+    while(i<total && i-offset<limit){
+        let row=Json.Object();
+        if(section=="assets"){
+            let a=b.assets.Get(i);
+            Json.Put(row,"path",Json.FromString(a.path));
+            Json.Put(row,"tags",Json.FromString(a.tags));
+        }else if(section=="history"){
+            let h=b.history.Get(i);
+            Json.Put(row,"revisionName",Json.FromString(h.revisionName));
+            Json.Put(row,"decision",Json.FromString(h.decision));
+            Json.Put(row,"taskIds",Json.FromString(h.taskIds));
+        }else{
+            let f=b.flows.Get(i);
+            Json.Put(row,"id",Json.FromString(f.id));
+            Json.Put(row,"from",Json.FromString(f.from));
+            Json.Put(row,"to",Json.FromString(f.to));
+            Json.Put(row,"resource",Json.FromString(f.resource));
+            Json.Put(row,"amount",Json.FromString(f.amount));
+            Json.Put(row,"task",Json.FromString(f.task));
+        }
+        Json.Push(rows,row);i+=1;
+    }
+    return page(rows,total,offset,limit);
+}
+pub fn select(b:board.ProductionBoard,section:string,role:string,owner:string,id:string,offset:int64,limit:int64)->json{
+    if(!b.ok){return failure(b.error);}
+    if(offset<0){return failure("Expected nonnegative offset");}
+    if(limit<1 || limit>64){return failure("Expected limit from 1 to 64");}
+    if(section=="tasks"){return task_page(b,role,owner,id,offset,limit);}
+    if(role!="" || owner!="" || id!=""){return failure("Filters require tasks");}
+    if(section=="summary"){return summary(b);}
+    if(section=="flows" || section=="history" || section=="assets"){
+        return list_page(b,section,offset,limit);
+    }
+    if(section=="coordination"){return coordination.report(b);}
+    if(section=="economy"){return economy.report(b);}
+    return failure("Unknown section");
+}

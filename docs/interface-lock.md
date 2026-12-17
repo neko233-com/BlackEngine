@@ -1293,3 +1293,16 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - [mesh_data](../editor/src/mesh_data.wang) 的 empty、fail、finish 管理独立位置与索引。mesh_obj.decode(text) 和 mesh_glb.decode(blob,index) 返回 Mesh。models.inspect(blob,index,batches) 借用缓冲返回总网格数，失败清空批次。models.index_at(stream,i) 读取经校验的索引。调用者负责释放 Blob。
 - browser.model_path、model_info、model_snapshot 只读 assets 下的 OBJ、GLB 和 clip。mesh_motion.parse(text) 返回 Clip，seek、step、advance 只更新当前预览姿态。mesh_raster.surface、invalidate、render、render_pose 及坐标约定见[离屏转台](../editor/docs/mesh-raster.md)。
 - mesh_inspector.view、select、refresh、draw、tick、event、drag、close、diagnostics 管理独立检查器状态。blackengine.debug/1 的 meshPreview 只在选择模型时出现。字段、示例和限制见[检查器说明](../editor/docs/mesh-inspector.md)。
+
+### 4.91 制作管理、资产标签与 Agent 读写
+
+- [project_board](../editor/src/project_board.wang) 以 parse、encode、report、apply_json 校验 BEPROD1。ProductionBoard 管理 WorkItem、TaggedFile、ProductionDetail、ResourceFlow、ProductionRevision。[字段和变更协议](../editor/docs/project-board-format.md)为编辑器与 PM 共用契约。
+- panel_storage.read_board(root) 和 save_board(root,expected,text) 仅操作 Editor/production.tsv。browser.inventory(root) 与 advance_inventory(view) 复用有上限的目录遍历，调用者最后执行 browser.close。production.command(root,args,writing,library) 提供 --inspect production、--inspect library 及带 --expect 的 --patch production。
+- [blackengine-PM](../pm/README.md) 提供独立的 Windows 宿主。pm_host.read、save、read_pipe、publish、temp_page、window 的生命周期见[本地存储](../pm/docs/storage.md)。report.html、department_report 只读输出。query.select(board,section,role,owner,id,offset,limit) 只构建指定数据，coordination.report 与 economy.report 返回协作和资源诊断。相同查询使用 --since 复用未变化的结果。字段、分页见[按需查询](../pm/docs/query.md)。--pipe 默认回最简提交摘要，--dry-run 仅回预期版本。
+- Web 的 createBoardModel 和 createPatch 在浏览器导入导出相同格式。历史只能追加。原生写入必须复核版本并重新校验。玩家构建和更新执行[制作文件隔离](production-metadata.md)。
+
+### 4.92 背景下载、镜头与空间 UI
+
+- Web 的 updates.bundleDownloads() 返回当前整组更新控制器或 null。download 支持可选的 AbortSignal。配置、进度、取消和激活时序见[边玩边下](play-while-downloading.md)。
+- [cinematic](../src/render/cinematic.wang) 通过 create、key、add、seek、develop、render、render_timeline 复用 Rig，hfov、vfov、set_fov 的角度单位为度。绝对采样使用毫秒。场景和灯光动画由宿主同时采样。详见[镜头轨](cinematic.md)。
+- [world_canvas](../src/ui/world_canvas.wang) 的 frame(img)、surface(id,w,h) 在初始化时分配缓冲。每帧先用 begin(frame,camera) 准备相机，draw(frame,surface) 写入通过深度和裁剪测试的 UI 像素。refresh、pick、route、cancel 的语义、缓存失效与单指针规则见[世界画布](world-canvas.md)。

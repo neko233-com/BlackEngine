@@ -29,6 +29,10 @@ param(
     [switch]$PostProbe
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/player-boundary.ps1"
+foreach ($path in $Entry,$ComparisonEntry,$ProbeVariantEntry,$BaseScene,$MainScene,$BaseTexture,$BaseAudio,$PublicKey) {
+    Assert-BePlayerInput $path
+}
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'wang.ps1')
 $comparison=$PSBoundParameters.ContainsKey('ComparisonEntry') -or $PSBoundParameters.ContainsKey('ComparisonSources')
@@ -548,6 +552,7 @@ Java_com_blackengine_player_ParticleBatch_hash(JNIEnv*,jclass,jlong fx) {
     $icons = @{mdpi=48;hdpi=72;xhdpi=96;xxhdpi=144;xxxhdpi=192}
     foreach ($density in $icons.Keys) {
         $mip = [IO.Directory]::CreateDirectory("$work/res/mipmap-$density").FullName
+        Assert-BePlayerInput "$IconDir/icon-$($icons[$density]).png"
         Copy-Item -LiteralPath "$IconDir/icon-$($icons[$density]).png" -Destination "$mip/ic_launcher.png"
     }
     # Android resource quoting and XML escaping are separate layers. In particular,

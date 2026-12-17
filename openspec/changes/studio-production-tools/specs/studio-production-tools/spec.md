@@ -1,0 +1,72 @@
+## ADDED Requirements
+
+### Requirement: Independent role planning
+The system SHALL open and export a local production plan without loading a game or a rendering backend.
+
+#### Scenario: Handoff
+- **WHEN** an art, audio, design or engineering lead exports a role sheet
+- **THEN** only that role's work and its handoff fields appear in Markdown or static HTML
+- **AND** a disabled backend stays visibly disabled without losing its records
+
+### Requirement: Concurrent work
+The system SHALL apply each native command batch against a single expected revision.
+
+#### Scenario: Two different agents start from one snapshot
+- **WHEN** both submit different edits with the same expected revision
+- **THEN** at most one wins and the other can re-read the board before retrying
+- **AND** a failed operation cannot leave a partial edit on disk
+
+### Requirement: Direction changes
+The system SHALL preserve prior decisions and identify dependencies affected by a change.
+
+#### Scenario: Changing from 2D to 3D and cutting a feature
+- **WHEN** the planner records two named decisions and marks work for review, rework or removal
+- **THEN** both decisions remain visible in order, the affected work retains its delivery references and the report identifies downstream work
+
+### Requirement: Resource accounting
+The system SHALL distinguish scheduling dependencies from per-resource production and consumption cycles.
+
+#### Scenario: A detached loop balances numerically
+- **WHEN** transfers sum to zero inside a closed group with no source or sink
+- **THEN** the audit still reports missing reachability in both directions
+
+### Requirement: Internal production data
+The toolchain SHALL keep production records and asset tags out of player and hot update inputs.
+
+#### Scenario: A production ledger is copied under a different filename
+- **WHEN** a player entry references the renamed ledger with its format marker intact
+- **THEN** the export fails without publishing that file
+
+### Requirement: Play while downloading
+The Web runtime SHALL preserve the active version during verified group prefetch.
+
+#### Scenario: A pending download is cancelled
+- **WHEN** the user cancels before activation
+- **THEN** the current content remains readable and the cancelled candidate is not activated
+
+### Requirement: Cinematic playback measurements
+The renderer SHALL allow absolute time sampling and report continuous frame timings for individual post effects.
+
+#### Scenario: Repeatable camera sample
+- **WHEN** the same camera track, scene, resolution and timestamp are sampled twice
+- **THEN** their camera parameters and rendered hashes agree
+
+### Requirement: Data-only agent interaction
+The PM SHALL expose bounded data queries without loading HTML or invoking a browser.
+
+#### Scenario: Polling an unchanged plan
+- **WHEN** a caller provides the revision of a cached query
+- **THEN** the response can indicate that the data is unchanged without returning task payloads
+
+#### Scenario: Review before writing
+- **WHEN** a web planner exports edits and an agent runs a native dry run
+- **THEN** the native validator reports the proposed revision without saving
+- **AND** committing the same operation against the same base produces the predicted revision
+
+### Requirement: Projected game UI
+The runtime SHALL support drawing an existing two-dimensional layout in a three-dimensional scene with consistent occlusion and pointer events.
+
+#### Scenario: A foreground mesh covers a tilted panel
+- **WHEN** a pointer lands on an occluded pixel
+- **THEN** the hidden panel receives no click
+- **AND** an unobstructed pixel over its button maps back to the local canvas coordinates

@@ -70,3 +70,9 @@ pwsh -NoProfile -File ./editor/tools/render-ui-frame.ps1 -Trace build/replay-001
 ## 在检查器中检查模型与根节点动画
 
 将 `examples/preview/beacon.obj` 与 `examples/preview/hover.clip` 的副本放在同一项目的 assets 目录，将后者命名为 `beacon.clip`。搜索 `t:obj beacon`，在检查器中选择光照、线框或法线，并拖动时间轴。无需启动玩家。操作、限制和无窗口验收见[模型检查器](../editor/docs/mesh-inspector.md)。
+
+## 制作管理与审核
+
+从 [blackengine-PM](../pm/README.md) 打开排期。策划填写数据的来源和消耗，美术和音频关联素材，前后端与测试维护实现范围和验收证据。遇到 2D 与 3D 互转或砍掉内容时，先记录改版，再复查受影响的下游。Agent 通过 [按需查询](../pm/docs/query.md) 读写，不解析网页。项目内部资料的构建隔离见[发布边界](production-metadata.md)。
+
+在游戏场景中通过[世界画布](world-canvas.md)复用 2D 布局和事件。镜头用[绝对时间轨](cinematic.md)复验关键帧，帧预算用连续帧基准测量。Web 发行版可按[边玩边下](play-while-downloading.md)配置后台预取。

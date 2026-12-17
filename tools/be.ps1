@@ -1,4 +1,5 @@
 # be — BlackEngine one-stop local CLI (no CI, no MSVC required for the Cranelift path).
+#   be pm build|test|open PROJECT    standalone production planner
 #   be build    native AOT build of src/main.wang
 #   be test     interpreter suite + native suite
 #   be render   run the packed binary: demo | editor | game | bench
@@ -25,6 +26,18 @@ function Invoke-BeStudio([string]$Mode) {
     } finally { Pop-Location }
 }
 switch ($Command.ToLower()) {
+    "pm" {
+        switch ($Rest[0]) {
+            'build' { & "$root/pm/build.ps1" }
+            'test' { & "$root/pm/tests/verify.ps1" }
+            'open' {
+                if($Rest.Count -ne 2){throw 'Usage: be pm open PROJECT'}
+                $binary=if(Test-Path -LiteralPath "$root/pm/build.ps1"){"$root/build/pm/blackengine-PM.exe"}else{"$root/pm/blackengine-PM.exe"}
+                Invoke-BeProcess $binary @('--project',$Rest[1],'--window') 28800
+            }
+            default {throw 'Usage: be pm build | test | open PROJECT'}
+        }
+    }
     "goals" {
         if($Rest.Count -gt 1){throw 'Usage: be goals [open|all|json]'}
         if($Rest.Count){& "$scripts/goals.ps1" -View $Rest[0]}else{& "$scripts/goals.ps1"}
@@ -51,7 +64,7 @@ switch ($Command.ToLower()) {
         & "$scripts/editor.ps1" @Rest
     }
     "sandbox" { if ($Rest.Count) { Invoke-BeStudio $Rest[0] } else { Invoke-BeStudio "editor" } }
-    "build-all" { & "$scripts/build.ps1"; & "$root/editor/build.ps1" }
+    "build-all" { & "$scripts/build.ps1"; & "$root/pm/build.ps1"; & "$root/editor/build.ps1" }
     "maintain" { Invoke-BeCacheMaintenance }
     "verify-shots" {
         Push-Location $root
@@ -89,6 +102,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <goals [open|all|json]|table WORKBOOK.xlsx SHEET|preview|cui [material|model OBJ|animation OBJ CLIP|audio FILE.wav|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|test|render [mode]|pack|shots|verify-shots|status>"
+        "usage: be <pm [build|test|open PROJECT]|goals [open|all|json]|table WORKBOOK.xlsx SHEET|preview|cui [material|model OBJ|animation OBJ CLIP|audio FILE.wav|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|test|render [mode]|pack|shots|verify-shots|status>"
     }
 }

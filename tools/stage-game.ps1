@@ -5,6 +5,7 @@ param([Parameter(Mandatory)][string]$Project,[Parameter(Mandatory)][string]$Stag
       [Parameter(Mandatory)][string]$Entry,[ValidateRange(1,4)][int]$Speed=1,
       [switch]$GameplayOnly)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/player-boundary.ps1"
 function Copy-GameSource($src,$dst) {
     if ((Get-Item -Force -LiteralPath $src).Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw 'Refusing a linked game source'
@@ -13,7 +14,10 @@ function Copy-GameSource($src,$dst) {
     foreach ($f in Get-ChildItem -Force -LiteralPath $src) {
         if ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing a linked game source' }
         if ($f.PSIsContainer) { Copy-GameSource $f.FullName "$dst/$($f.Name)" }
-        elseif ($f.Extension -ceq '.wang') { [IO.File]::Copy($f.FullName,"$dst/$($f.Name)") }
+        elseif ($f.Extension -ceq '.wang') {
+            Assert-BePlayerInput $f.FullName
+            [IO.File]::Copy($f.FullName,"$dst/$($f.Name)")
+        }
     }
 }
 $dir = (Get-Item -LiteralPath "$Stage/src").FullName

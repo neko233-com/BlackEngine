@@ -1,0 +1,138 @@
+// All flows in a ProductionBoard describe one design cycle. Node IDs are
+// local to a resource. Integer links avoid object cycles in the Wang heap.
+import "../../editor/src/project_board.wang" as board;
+@version("1")
+
+class Step {
+    name:string;incoming:int64;outgoing:int64;
+    prev:List<int32>;next:List<int32>;fromSource:bool;toSink:bool;
+}
+class Resource {
+    name:string;supply:int64;cost:int64;
+    nodes:List<Step>;index:Map<string,int32>;
+}
+
+fn step_index(r:Resource,name:string)->int32 {
+    if(r.index.Has(name)){return r.index.Get(name);}
+    let id=r.nodes.Len() as int32;
+    r.index.Set(name,id);
+    r.nodes.Push(new Step{name:name,incoming:0,outgoing:0,prev:List.New(),next:List.New(),
+        fromSource:false,toSink:false});
+    return id;
+}
+
+fn append_flow(r:Resource,f:board.ResourceFlow){
+    // The board parser validates positive integer amounts up to one billion.
+    // Even a full 64 KiB document fits comfortably within int64 totals.
+    let qty=ParseI64(f.amount);
+    let a=step_index(r,f.from);
+    let b=step_index(r,f.to);
+    let origin=r.nodes.Get(a);
+    let dest=r.nodes.Get(b);
+    origin.next.Push(b);dest.prev.Push(a);
+    origin.outgoing+=qty;dest.incoming+=qty;
+    if(f.from=="@source"){r.supply+=qty;}
+    if(f.to=="@sink"){r.cost+=qty;}
+}
+
+// Mark on enqueue. Parallel edges, self loops and closed chains can never
+// enqueue a node twice during the same pass.
+fn reach(r:Resource,start:string,forward:bool,queue:List<int32>){
+    queue.Clear();
+    if(!r.index.Has(start)){return;}
+    let id=r.index.Get(start);
+    let first=r.nodes.Get(id);
+    if(forward){first.fromSource=true;}else{first.toSink=true;}
+    queue.Push(id);
+    var head:int32=0;
+    while(head<queue.Len()){
+        let node=r.nodes.Get(queue.Get(head));head+=1;
+        var edges=node.next;
+        if(!forward){edges=node.prev;}
+        var i:int32=0;
+        while(i<edges.Len()){
+            let other=edges.Get(i);i+=1;
+            let n=r.nodes.Get(other);
+            if(forward && !n.fromSource){
+                n.fromSource=true;queue.Push(other);
+            }else if(!forward && !n.toSink){
+                n.toSink=true;queue.Push(other);
+            }
+        }
+    }
+}
+
+fn step_report(n:Step)->json {
+    let item=Json.Object();
+    let issues=Json.Array();
+    if(!n.fromSource){Json.Push(issues,Json.FromString("no_source"));}
+    if(!n.toSink){Json.Push(issues,Json.FromString("no_sink"));}
+    if(n.incoming!=n.outgoing){Json.Push(issues,Json.FromString("net_change"));}
+    Json.Put(item,"name",Json.FromString(n.name));
+    Json.Put(item,"incoming",Json.FromI64(n.incoming));
+    Json.Put(item,"outgoing",Json.FromI64(n.outgoing));
+    Json.Put(item,"delta",Json.FromI64(n.incoming-n.outgoing));
+    Json.Put(item,"fromSource",Json.FromBool(n.fromSource));
+    Json.Put(item,"toSink",Json.FromBool(n.toSink));
+    Json.Put(item,"balanced",Json.FromBool(Json.Len(issues)==0));
+    Json.Put(item,"issues",issues);
+    return item;
+}
+
+fn summarize(r:Resource,queue:List<int32>,resources:json)->int64 {
+    reach(r,"@source",true,queue);reach(r,"@sink",false,queue);
+    let item=Json.Object();let nodes=Json.Array();
+    var count:int64=0;var i:int32=0;
+    while(i<r.nodes.Len()){
+        let n=r.nodes.Get(i);i+=1;
+        if(n.name!="@source" && n.name!="@sink"){
+            if(!n.fromSource || !n.toSink || n.incoming!=n.outgoing){count+=1;}
+            Json.Push(nodes,step_report(n));
+        }
+    }
+    Json.Put(item,"resource",Json.FromString(r.name));
+    Json.Put(item,"supply",Json.FromI64(r.supply));
+    Json.Put(item,"cost",Json.FromI64(r.cost));
+    Json.Put(item,"delta",Json.FromI64(r.supply-r.cost));
+    Json.Put(item,"balanced",Json.FromBool(count==0 && r.supply==r.cost));
+    Json.Put(item,"issueCount",Json.FromI64(count));
+    Json.Put(item,"nodes",nodes);
+    Json.Push(resources,item);
+    return count;
+}
+
+// ok describes input validity, balanced describes the economic checks.
+// issueCount counts distinct flagged non-terminal nodes, not individual flags.
+// Preserve first appearance of resources and nodes independently of Map order.
+pub fn report(b:board.ProductionBoard)->json {
+    let out=Json.Object();let resources=Json.Array();
+    let all:List<Resource> = List.New();
+    let index:Map<string,int32> = Map.New();
+    let queue:List<int32> = List.New();
+    var total:int64=0;var balanced=b.ok;var error="";
+    if(!b.ok){error=b.error;}
+    var i:int32=0;
+    while(b.ok && i<b.flows.Len()){
+        let f=b.flows.Get(i);i+=1;
+        if(!index.Has(f.resource)){
+            let lookup:Map<string,int32> = Map.New();
+            index.Set(f.resource,all.Len());
+            all.Push(new Resource{name:f.resource,supply:0,cost:0,nodes:List.New(),index:lookup});
+        }
+        append_flow(all.Get(index.Get(f.resource)),f);
+    }
+    i=0;
+    while(i<all.Len()){
+        let r=all.Get(i);i+=1;
+        let count=summarize(r,queue,resources);
+        if(count>0 || r.supply!=r.cost){balanced=false;}
+        total+=count;
+    }
+    Json.Put(out,"ok",Json.FromBool(b.ok));
+    Json.Put(out,"error",Json.FromString(error));
+    Json.Put(out,"balanced",Json.FromBool(balanced));
+    Json.Put(out,"resourceCount",Json.FromI64(all.Len()));
+    Json.Put(out,"issueCount",Json.FromI64(total));
+    Json.Put(out,"resources",resources);
+    return out;
+}

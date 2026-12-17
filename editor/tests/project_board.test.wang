@@ -1,0 +1,438 @@
+import "../src/project_board.wang" as board;
+@version("1")
+
+fn task(id:string,owner:string)->board.WorkItem{
+    let t=board.blank();
+    t.id=id;t.owner=owner;t.title="测试 "+id;
+    t.start="2026-12-17";t.end="2026-12-18";
+    return t;
+}
+fn bad(text:string){
+    let b=board.parse(text);
+    Assert(!b.ok && b.error!="" && b.tasks.Len()==0 && b.assets.Len()==0);
+    AssertEq(board.encode(b),"");AssertEq(board.index(b,"t1"),-1);
+    Assert(!board.put(b,task("t1","Ada")));
+}
+fn sample()->string{
+    return "BEPROD1\n"+
+        "task\tship\trelease\t李明\t发布\t2026-12-19\t2026-12-20\ttodo\tt1,QA-2\tgame.settings.json\n"+
+        "task\tt1\tdesign\t李明\t界面设计\t2026-12-17\t2026-12-19\tdone\t\tassets/角色/首页.png\n"+
+        "task\tQA-2\tqa\tAlex\t回归\t2026-12-19\t2026-12-19\treview\tt1\t\n"+
+        "asset\tassets/角色/首页.png\t角色,首页\nasset\tsrc/ui/hud.wang\tUI,code";
+}
+
+@test
+fn optional_cells_and_forward_links_survive_canonical_serialization(){
+    let empty=board.parse("");
+    Assert(empty.ok && empty.error=="");AssertEq(board.next_id(empty),"t1");
+    AssertEq(board.encode(empty),"BEPROD1");Assert(board.parse("BEPROD1\n").ok);
+    let a=task("t1","");Assert(board.put(empty,a));
+    Assert(board.encode(empty).EndsWith("\t\t"));AssertEq(board.next_id(empty),"t2");
+    a.title="Edited";AssertEq(empty.tasks.Get(0).title,"测试 t1");
+    let b=board.parse(sample().Replace("\n","\r\n")+"\r\n");
+    Assert(b.ok);AssertEq(board.encode(b),sample());
+    AssertEq(board.index(b,"ship"),0);AssertEq(board.index(b,"QA-2"),2);
+    AssertEq(board.tags(b,"src/ui/HUD.wang"),"UI,code");
+    Assert(board.blocked(b,b.tasks.Get(0)));Assert(!board.blocked(b,b.tasks.Get(2)));
+    Assert(board.conflict(b,b.tasks.Get(0)));Assert(board.conflict(b,b.tasks.Get(1)));
+    Assert(!board.conflict(b,b.tasks.Get(2)));
+    let done=board.copy_task(b.tasks.Get(2));done.status="done";
+    Assert(board.put(b,done));Assert(!board.blocked(b,b.tasks.Get(0)));
+    AssertEq(board.index(b,"QA-2"),2);AssertEq(b.tasks.Get(1).asset,"assets/角色/首页.png");
+}
+
+@test
+fn dependent_deletion_cycles_and_invalid_commands_are_atomic_and_retryable(){
+    let b=board.parse(sample());Assert(b.ok);
+    Assert(!board.remove(b,"t1") && b.ok && b.error!="");
+    Assert(!board.remove(b,"unknown"));AssertEq(board.encode(b),sample());
+    let t=board.copy_task(b.tasks.Get(1));
+    t.depends="ship";Assert(!board.put(b,t));AssertEq(board.encode(b),sample());
+    t.depends="QA-2";Assert(!board.put(b,t));AssertEq(board.encode(b),sample());
+    t.depends="t1";Assert(!board.put(b,t));
+    t.depends="missing";Assert(board.blocked(b,t));Assert(!board.put(b,t));
+    t.depends="QA-2,QA-2";Assert(!board.put(b,t));
+    t.depends="";t.role="code";t.status="doing";Assert(board.put(b,t));
+    Assert(b.ok && b.error=="");AssertEq(b.tasks.Get(1).role,"code");
+    Assert(board.blocked(b,b.tasks.Get(2)));
+    Assert(board.remove(b,"ship"));Assert(board.remove(b,"QA-2"));Assert(board.remove(b,"t1"));
+    AssertEq(b.tasks.Len(),0);AssertEq(b.assets.Len(),2);AssertEq(board.next_id(b),"t1");
+    bad(sample().Replace("\tdone\t\tassets/","\tdone\tship\tassets/"));
+    bad(sample().Replace("QA-2\tqa","t1\tqa"));
+    bad(sample().Replace("t1,QA-2","t1,,QA-2"));
+    bad(sample().Replace("t1,QA-2","t1,"));
+}
+
+@test
+fn strict_gregorian_dates_inclusive_overlap_and_unassigned_rows(){
+    let b=board.parse("");
+    let t=task("A","Ada");t.start="2000-02-29";t.end=t.start;
+    Assert(board.put(b,t));
+    let dates=["0000-01-01","1900-02-29","2100-02-29","2025-02-29","2023-04-31",
+        "2026-00-10","2026-01-00","2026-13-01","2026-07-32","2026-7-11","2026/01/01",
+        "2026-11-0x","2026-11-01 ","","2026-12-011"];
+    var i:int32=0;
+    while(i<dates.Len()){
+        t.start=dates.Get(i);t.end="9999-12-31";Assert(!board.put(b,t));
+        i+=1;
+    }
+    t.start="2024-02-29";t.end="2024-02-28";Assert(!board.put(b,t));
+    t.end="2024-03-02";Assert(board.put(b,t));
+    let u=task("B","ada");u.start="2024-03-02";u.end="2024-03-04";
+    Assert(board.conflict(b,u));Assert(board.put(b,u));
+    Assert(board.conflict(b,t) && board.conflict(b,u));
+    u.start="2024-03-03";Assert(!board.conflict(b,u));Assert(board.put(b,u));
+    Assert(!board.conflict(b,t));
+    Assert(board.put(b,task("C","")));Assert(board.put(b,task("D","")));
+    Assert(!board.conflict(b,b.tasks.Get(2)));Assert(!board.conflict(b,b.tasks.Get(3)));
+}
+
+@test
+fn nested_paths_tag_order_removal_and_path_aliases(){
+    let b=board.parse("");
+    Assert(board.tag(b,"Editor/Tools/FX/panels.beui","工具,FX"));
+    Assert(board.tag(b,"assets/特效/序列 帧/爆炸.png","特效,精灵"));
+    Assert(board.tag(b,"src/ui/hud.wang","代码"));Assert(board.tag(b,"wang.toml","清单"));
+    Assert(board.tag(b,"Editor/tools/fx/Panels.beui","面板,Tools"));
+    AssertEq(b.assets.Len(),4);AssertEq(b.assets.Get(0).path,"Editor/Tools/FX/panels.beui");
+    AssertEq(board.tags(b,"Editor/Tools/FX/panels.beui"),"面板,Tools");
+    let text=board.encode(b);
+    bad(text+"\nasset\tsrc/UI/HUD.wang\tduplicate");
+    let invalid=["","foo.txt","../assets/x","/assets/a","assets/../x","assets//a",
+        "C:/project/src/a.wang","assets/c:/x","src\\test.wang","Editor/","assets/.git/x",
+        "assets/./x","assets/AUX.png","assets/com1/a","src/a.wang:meta","assets/q?/x","assets/x. "];
+    let t=task("a","QA");
+    var i:int32=0;
+    while(i<invalid.Len()){
+        let path=invalid.Get(i);Assert(!board.tag(b,path,"Test"));
+        if(path!=""){t.asset=path;Assert(!board.put(b,t));}
+        i+=1;
+    }
+    AssertEq(board.encode(b),text);
+    Assert(board.tag(b,"src/ui/hud.wang",""));AssertEq(b.assets.Len(),3);
+    AssertEq(board.tags(b,"src/ui/hud.wang"),"");AssertEq(b.assets.Get(2).path,"wang.toml");
+    Assert(board.tag(b,"src/ui/hud.wang",""));AssertEq(b.error,"");
+}
+
+@test
+fn reject_field_injection_controls_and_unsupported_enums(){
+    let b=board.parse(sample());let t=task("new","QA");
+    let invalid=["\nasset\tassets/x\tinjected","X\tY","one\rtwo","X"+Crypto.HexDecode("7f"),
+        "X"+Crypto.HexDecode("e280ae"),"X"+Crypto.HexDecode("efbbbf"),
+        "=1+2","+123","@SUM(A1)","-3"," leading","trailing "];
+    var i:int32=0;
+    while(i<invalid.Len()){
+        t.title=invalid.Get(i);
+        Assert(!board.put(b,t));Assert(!board.tag(b,"assets/x",t.title));
+        AssertEq(board.encode(b),sample());i+=1;
+    }
+    t.title="";Assert(!board.put(b,t));t.title="Ready";
+    t.role="manager";Assert(!board.put(b,t));t.role="art";
+    t.status="closed";Assert(!board.put(b,t));t.status="review";
+    t.id="../new";Assert(!board.put(b,t));t.id="new";
+    t.depends="ship\tassets/item\nasset\tassets/added\tbad";Assert(!board.put(b,t));
+    Assert(!board.tag(b,"assets/x","one,ONE"));Assert(!board.tag(b,"assets/x","one,,two"));
+    Assert(!board.tag(b,"assets/x","x,"));Assert(!board.tag(b,"assets/x",",x"));
+    AssertEq(board.encode(b),sample());t.depends="";Assert(board.put(b,t));AssertEq(b.error,"");
+    bad("BEPROD2");bad("\n");bad("BEPROD1\n\n");bad("BEPROD1\nasset\tassets/x\t");
+    bad(sample()+"\nrun\ttool");bad(sample()+"\tbad");
+    bad("BEPROD1\ntask\tT\tdesign\tA\tTitle\t2026-01-01\t2026-01-02\ttodo");
+}
+
+@test
+fn report_keeps_order_counts_and_exact_unicode_fields(){
+    let b=board.parse(sample());let j=board.report(b);
+    Assert(Json.AsBool(Json.Get(j,"ok")));
+    AssertEq(Json.AsI64(Json.Get(j,"taskCount")),3);AssertEq(Json.AsI64(Json.Get(j,"assetCount")),2);
+    AssertEq(Json.AsI64(Json.Get(j,"conflictCount")),2);AssertEq(Json.AsI64(Json.Get(j,"blockedCount")),1);
+    AssertEq(Json.AsI64(Json.Get(j,"roles.qa")),1);AssertEq(Json.AsI64(Json.Get(j,"roles.art")),0);
+    AssertEq(Json.AsI64(Json.Get(j,"roles.release")),1);
+    AssertEq(Json.AsString(Json.Get(j,"tasks[0].id")),"ship");
+    AssertEq(Json.AsString(Json.Get(j,"tasks[0].depends")),"t1,QA-2");
+    Assert(Json.AsBool(Json.Get(j,"tasks[0].blocked")));
+    Assert(Json.AsBool(Json.Get(j,"tasks[1].conflict")));
+    AssertEq(Json.AsString(Json.Get(j,"tasks[1].title")),"界面设计");
+    AssertEq(Json.AsString(Json.Get(j,"tasks[1].asset")),"assets/角色/首页.png");
+    AssertEq(Json.AsString(Json.Get(j,"assets[0].tags")),"角色,首页");
+    AssertEq(Json.AsString(Json.Get(j,"assets[1].path")),"src/ui/hud.wang");
+}
+
+@test
+fn bounded_utf8_input_and_long_nonrecursive_dependency_chain(){
+    var text="界";
+    while(text.Len()<32768){text+=text;}
+    bad(text);
+    let lines:List<string> = List.New();lines.Push("BEPROD1");
+    var i:int32=1;var parent="";
+    while(i<=512){
+        let id="t"+ToString(i);
+        lines.Push("task\t"+id+"\tcode\t\tA\t2025-01-01\t2025-01-01\ttodo\t"+parent+"\t");
+        parent=id;i+=1;
+    }
+    let rows=lines.Join("\n");let b=board.parse(rows);
+    Assert(b.ok);AssertEq(b.tasks.Len(),512);AssertEq(board.next_id(b),"");
+    Assert(board.blocked(b,b.tasks.Get(511)));Assert(!board.blocked(b,b.tasks.Get(0)));
+    Assert(!board.put(b,task("t513","A")));AssertEq(board.encode(b),rows);
+    bad(rows.Replace("t1\tcode\t\tA\t2025-01-01\t2025-01-01\ttodo\t\t",
+        "t1\tcode\t\tA\t2025-01-01\t2025-01-01\ttodo\tt512\t"));
+}
+
+@test
+fn independent_production_roles_have_stable_zero_and_nonzero_counts(){
+    let b=board.parse("");
+    let names=board.roles();
+    AssertEq(names.Len(),12);
+    AssertEq(names.Get(0),"design");AssertEq(names.Get(11),"audio");
+    let expected=["design","code","art","qa","release","frontend","backend","animation",
+        "cinematic","pv","publishing","audio"];
+    var i:int32=0;
+    while(i<expected.Len()){
+        let t=task(board.next_id(b),"");
+        t.role=expected.Get(i);AssertEq(names.Get(i),t.role);
+        Assert(board.put(b,t));i+=1;
+    }
+    let j=board.report(b);
+    AssertEq(Json.AsI64(Json.Get(j,"taskCount")),12);
+    AssertEq(Json.AsI64(Json.Get(j,"conflictCount")),0);
+    i=0;
+    while(i<expected.Len()){
+        AssertEq(Json.AsI64(Json.Get(j,"roles."+expected.Get(i))),1);
+        i+=1;
+    }
+    let t=task("extra","");t.role="Audio";Assert(!board.put(b,t));
+    Assert(board.remove(b,"t12"));
+    AssertEq(Json.AsI64(Json.Get(board.report(b),"roles.audio")),0);
+}
+fn operation(action:string)->json{
+    let j=Json.Object();Json.Put(j,"op",Json.FromString(action));return j;
+}
+fn put_text(j:json,key:string,value:string){Json.Put(j,key,Json.FromString(value));}
+@test
+fn json_operations_allow_partial_updates_and_explicit_clears(){
+    let b=board.parse("");
+    let create=operation("put");
+    put_text(create,"id","a");put_text(create,"title","制作预告片");
+    put_text(create,"start","2026-10-01");put_text(create,"end","2026-10-31");
+    put_text(create,"owner","Ming");put_text(create,"role","pv");
+    put_text(create,"asset","assets/out/预告片.mp4");
+    Assert(board.apply_json(b,create));
+    AssertEq(b.tasks.Get(0).status,"todo");
+    let patch=operation("put");
+    put_text(patch,"id","a");put_text(patch,"owner","");put_text(patch,"status","doing");
+    Assert(board.apply_json(b,patch));AssertEq(b.tasks.Len(),1);
+    let t=b.tasks.Get(0);
+    AssertEq(t.status,"doing");AssertEq(t.role,"pv");AssertEq(t.title,"制作预告片");
+    AssertEq(t.owner,"");AssertEq(t.asset,"assets/out/预告片.mp4");
+    let labels=operation("tag");
+    put_text(labels,"path",t.asset);put_text(labels,"tags","推广,视频");
+    Assert(board.apply_json(b,labels));AssertEq(board.tags(b,t.asset),"推广,视频");
+    let remove=operation("remove");put_text(remove,"id","a");
+    Assert(board.apply_json(b,remove));AssertEq(b.tasks.Len(),0);AssertEq(b.assets.Len(),1);
+    let clear=operation("tag");put_text(clear,"path",t.asset);put_text(clear,"tags","");
+    Assert(board.apply_json(b,clear));AssertEq(b.assets.Len(),0);
+}
+@test
+fn json_operations_reject_unknown_fields_wrong_types_and_dangling_references(){
+    let b=board.parse(sample());
+    Assert(!board.apply_json(b,Json.Array()));Assert(!board.apply_json(b,Json.Object()));
+    Assert(!board.apply_json(b,Json.FromString("put")));Assert(!board.apply_json(b,operation("run")));
+    let fake=operation("put");put_text(fake,"id","t1");put_text(fake,"id.name","bad");
+    Assert(!board.apply_json(b,fake));
+    let wrong=operation("put");put_text(wrong,"id","t1");
+    Json.Put(wrong,"title",Json.FromI64(123));Assert(!board.apply_json(b,wrong));
+    let missing=operation("tag");put_text(missing,"path","src/ui/hud.wang");
+    Assert(!board.apply_json(b,missing));
+    let mixed=operation("remove");put_text(mixed,"id","ship");put_text(mixed,"tags","ignored");
+    Assert(!board.apply_json(b,mixed));
+    let dangling=operation("remove");put_text(dangling,"id","t1");Assert(!board.apply_json(b,dangling));
+    let invalid=operation("put");put_text(invalid,"id","ship");put_text(invalid,"depends","ship");
+    Assert(!board.apply_json(b,invalid));AssertEq(board.encode(b),sample());Assert(b.ok && b.error!="");
+    let retry=operation("put");put_text(retry,"id","ship");put_text(retry,"depends","");
+    Assert(board.apply_json(b,retry));AssertEq(b.error,"");Assert(!board.blocked(b,b.tasks.Get(0)));
+}
+
+fn detail(id:string,key:string,value:string)->json{
+    let j=operation("detail");
+    put_text(j,"id",id);put_text(j,"key",key);put_text(j,"value",value);
+    return j;
+}
+fn flow(id:string,src:string,dst:string,n:string)->json{
+    let j=operation("flow");
+    put_text(j,"id",id);put_text(j,"from",src);put_text(j,"to",dst);
+    put_text(j,"resource","金币");put_text(j,"amount",n);
+    return j;
+}
+fn backend(value:string)->json{
+    let j=operation("backend");put_text(j,"value",value);return j;
+}
+@test
+fn task_fields_roundtrip_without_renaming_or_erasing_other_details(){
+    let b=board.parse(sample());
+    let keys=["sketch","final","effect","scene","prefab","filename","module","doc","notes","deliverable"];
+    var i:int32=0;
+    while(i<keys.Len()){
+        Assert(board.apply_json(b,detail("ship",keys.Get(i),"交付 "+keys.Get(i))));
+        i+=1;
+    }
+    Assert(board.apply_json(b,detail("t1","notes","只保留此项")));
+    let patch=operation("put");put_text(patch,"id","ship");put_text(patch,"title","候选版本");
+    Assert(board.apply_json(b,patch));
+    Assert(board.tag(b,"assets/测试.txt","验收"));
+    Assert(board.apply_json(b,detail("ship","notes","新内容")));
+    let text=board.encode(b);
+    let c=board.parse(text.Replace("\n","\r\n"));
+    Assert(c.ok);AssertEq(board.encode(c),text);AssertEq(c.details.Len(),11);
+    let j=board.report(c);
+    AssertEq(Json.AsString(Json.Get(j,"tasks[0].title")),"候选版本");
+    AssertEq(Json.AsString(Json.Get(j,"tasks[0].details.notes")),"新内容");
+    AssertEq(Json.AsString(Json.Get(j,"tasks[0].details.final")),"交付 final");
+    AssertEq(Json.AsString(Json.Get(j,"tasks[1].details.notes")),"只保留此项");
+    Assert(board.apply_json(c,detail("ship","notes","")));
+    AssertEq(c.details.Len(),10);Assert(!board.encode(c).Contains("新内容"));
+    Assert(board.remove(c,"ship"));AssertEq(c.details.Len(),1);
+    AssertEq(Json.AsString(Json.Get(board.report(c),"tasks[0].details.notes")),"只保留此项");
+}
+@test
+fn backend_default_and_disabling_never_drop_existing_work(){
+    let b=board.parse(sample());
+    Assert(b.backend && Json.AsBool(Json.Get(board.report(b),"backend")));
+    AssertEq(board.encode(b),sample());
+    let row=board.copy_task(b.tasks.Get(0));row.role="backend";Assert(board.put(b,row));
+    Assert(board.apply_json(b,detail("ship","module","库存接口")));
+    Assert(board.apply_json(b,backend("off")));
+    let text=board.encode(b);let c=board.parse(text);
+    Assert(c.ok && !c.backend && !Json.AsBool(Json.Get(board.report(c),"backend")));
+    AssertEq(Json.AsI64(Json.Get(board.report(c),"roles.backend")),1);
+    AssertEq(c.tasks.Get(0).role,"backend");
+    Assert(!board.apply_json(c,backend("no")));AssertEq(board.encode(c),text);
+    Assert(board.apply_json(c,backend("on")));Assert(c.backend && c.error=="");
+    AssertEq(c.details.Get(0).value,"库存接口");
+    bad(text+"\nsetting\tbackend\ton");bad(sample()+"\nsetting\tother\ton");
+    bad(sample()+"\nsetting\tbackend\tfalse");
+}
+@test
+fn resource_flows_resolve_forward_task_references_and_preserve_string_values(){
+    let prefix="BEPROD1\ndetail\tship\tdoc\t策划/说明.md\nflow\tgrant\t@source\t背包\t金币\t1\tship\n";
+    let b=board.parse(prefix+sample().Substr(8,sample().Len()-8));
+    Assert(b.ok);AssertEq(b.flows.Len(),1);
+    Assert(board.apply_json(b,flow("spend","背包","商店","1000000000")));
+    Assert(board.apply_json(b,flow("recycle","商店","背包","25")));
+    Assert(board.apply_json(b,flow("tax","商店","@sink","9")));
+    Assert(board.apply_json(b,flow("grant","@source","背包","12")));
+    let text=board.encode(b);
+    let c=board.parse(text);Assert(c.ok);AssertEq(board.encode(c),text);
+    let j=board.report(c);
+    AssertEq(Json.Len(Json.Get(j,"flows")),4);
+    AssertEq(Json.AsString(Json.Get(j,"flows[0].id")),"grant");
+    AssertEq(Json.AsString(Json.Get(j,"flows[0].task")),"ship");
+    AssertEq(Json.AsString(Json.Get(j,"flows[0].amount")),"12");
+    AssertEq(Json.AsString(Json.Get(j,"flows[1].amount")),"1000000000");
+    AssertEq(Json.AsString(Json.Get(j,"flows[1].resource")),"金币");
+    AssertEq(Json.AsString(Json.Get(j,"flows[2].from")),"商店");
+    AssertEq(Json.AsString(Json.Get(j,"flows[3].to")),"@sink");
+    AssertEq(Json.AsString(Json.Get(j,"flows[3].task")),"");
+    Assert(!board.remove(c,"ship"));AssertEq(board.encode(c),text);
+    let unlink=flow("grant","@source","背包","12");put_text(unlink,"task","");
+    Assert(board.apply_json(c,unlink));Assert(board.remove(c,"ship"));
+    AssertEq(c.details.Len(),0);AssertEq(c.flows.Len(),4);
+    let erase=operation("unflow");put_text(erase,"id","spend");
+    Assert(board.apply_json(c,erase));AssertEq(c.flows.Get(1).id,"recycle");
+    Assert(!board.apply_json(c,erase));AssertEq(c.flows.Len(),3);
+}
+@test
+fn reject_invalid_details_flows_injection_and_non_string_fields_atomically(){
+    let raw=sample()+"\ndetail\tship\tsketch\t草图\nflow\ta\t@source\t仓库\t材料\t1\tship";
+    let b=board.parse(raw);Assert(b.ok);
+    bad(raw+"\ndetail\tship\tsketch\t重复");bad(raw+"\ndetail\tmissing\tdoc\ttest");
+    bad(raw+"\ndetail\tship\textra\ttest");bad(raw+"\ndetail\tship\tdoc\t");
+    bad(raw+"\nflow\ta\t仓库\t@sink\t材料\t1\tship");
+    bad(raw+"\nflow\tb\t仓库\t@ sink\t材料\t1\t");
+    bad(raw+"\nflow\tb\t仓库\t@sink\t材料\t1\tmissing");
+    Assert(!board.apply_json(b,detail("missing","notes","")));
+    Assert(!board.apply_json(b,detail("ship","extra","test")));
+    Assert(!board.apply_json(b,detail("ship","doc","文档\nsetting\tbackend\toff")));
+    let missing=operation("detail");put_text(missing,"id","ship");put_text(missing,"key","sketch");
+    Assert(!board.apply_json(b,missing));
+    let amounts=["0","-1","+1","1.0","1e5","01","1000000001","","1\tship"];
+    var i:int32=0;
+    while(i<amounts.Len()){
+        Assert(!board.apply_json(b,flow("a","@source","仓库",amounts.Get(i))));
+        AssertEq(board.encode(b),raw);i+=1;
+    }
+    Assert(!board.apply_json(b,flow("a","@sink","仓库","1")));
+    Assert(!board.apply_json(b,flow("a","仓库","@source","1")));
+    Assert(!board.apply_json(b,flow("a","商店","\nsetting\tbackend\toff","1")));
+    let mixed=flow("a","商店","背包","2");put_text(mixed,"status","doing");
+    Assert(!board.apply_json(b,mixed));
+    let wrong=operation("backend");Json.Put(wrong,"value",Json.FromBool(false));
+    Assert(!board.apply_json(b,wrong));Assert(b.backend && b.error!="");
+    AssertEq(board.encode(b),raw);
+    Assert(board.apply_json(b,backend("off")));AssertEq(b.error,"");
+}
+
+fn revision(name:string,reason:string,ids:string)->json{
+    let j=operation("history");
+    put_text(j,"revisionName",name);put_text(j,"decision",reason);put_text(j,"taskIds",ids);
+    return j;
+}
+@test
+fn revision_details_preserve_explicit_zero_and_enforce_decision_vocabulary(){
+    let b=board.parse(sample());
+    Assert(board.apply_json(b,detail("t1","model","assets/角色/人物.glb")));
+    Assert(board.apply_json(b,detail("t1","scope","角色外观")));
+    Assert(board.apply_json(b,detail("t1","decision","保留原有骨架")));
+    Assert(board.apply_json(b,detail("t1","revisionName","试做 B")));
+    Assert(board.apply_json(b,detail("t1","evidence","验收截图 3")));
+    Assert(board.apply_json(b,detail("t1","progress","0")));
+    AssertEq(Json.AsString(Json.Get(board.report(b),"tasks[1].details.progress")),"0");
+    let choices=["keep","rework","cut","review"];
+    var i:int32=0;
+    while(i<choices.Len()){Assert(board.apply_json(b,detail("t1","disposition",choices.Get(i))));i+=1;}
+    Assert(board.apply_json(b,detail("t1","progress","100")));
+    let raw=board.encode(b);
+    let wrong=["-1","101","1.0"," 34","37%","+40","01","1e2"];
+    i=0;
+    while(i<wrong.Len()){
+        Assert(!board.apply_json(b,detail("t1","progress",wrong.Get(i))));i+=1;
+    }
+    Assert(!board.apply_json(b,detail("t1","disposition","done")));
+    AssertEq(board.encode(b),raw);
+    let c=board.parse(raw);let j=board.report(c);
+    AssertEq(Json.AsString(Json.Get(j,"tasks[1].details.progress")),"100");
+    AssertEq(Json.AsString(Json.Get(j,"tasks[1].details.disposition")),"review");
+    AssertEq(Json.AsString(Json.Get(j,"tasks[1].details.decision")),"保留原有骨架");
+    AssertEq(Json.AsString(Json.Get(j,"tasks[1].details.revisionName")),"试做 B");
+    AssertEq(c.details.Len(),7);
+    Assert(board.apply_json(c,detail("t1","progress","")));AssertEq(c.details.Len(),6);
+    bad(raw.Replace("progress\t100","progress\t101"));
+}
+@test
+fn append_only_history_survives_task_deletion_and_preserves_old_ids(){
+    let b=board.parse("");
+    AssertEq(Json.Len(Json.Get(board.report(b),"history")),0);
+    Assert(board.put(b,task("t1","美术")));Assert(board.put(b,task("t2","开发")));
+    Assert(board.apply_json(b,detail("t1","disposition","cut")));
+    Assert(board.apply_json(b,revision("R1","取消旧 UI","t2,t1")));
+    Assert(board.remove(b,"t1"));AssertEq(b.details.Len(),0);
+    Assert(board.apply_json(b,revision("R2","沿用旧资源","t1,archived")));
+    Assert(board.remove(b,"t2"));
+    let raw="BEPROD1\nhistory\tR1\t取消旧 UI\tt2,t1\nhistory\tR2\t沿用旧资源\tt1,archived";
+    AssertEq(board.encode(b),raw);AssertEq(board.next_id(b),"t3");
+    let c=board.parse(raw);let j=board.report(c);
+    Assert(c.ok && c.tasks.Len()==0);AssertEq(c.history.Len(),2);
+    AssertEq(Json.AsString(Json.Get(j,"history[0].revisionName")),"R1");
+    AssertEq(Json.AsString(Json.Get(j,"history[0].decision")),"取消旧 UI");
+    AssertEq(Json.AsString(Json.Get(j,"history[0].taskIds")),"t2,t1");
+    AssertEq(Json.AsString(Json.Get(j,"history[1].revisionName")),"R2");
+    Assert(!board.apply_json(c,revision("R1","覆盖历史","t2")));
+    Assert(!board.apply_json(c,revision("R3","修改依据","t2,t2")));
+    Assert(!board.apply_json(c,revision("R3","修改依据","")));
+    Assert(!board.apply_json(c,revision("R3","依据\nsetting\tbackend\toff","t1")));
+    Assert(!board.apply_json(c,revision("R3","","t1")));
+    Assert(!board.apply_json(c,revision("R3","说明","../t1")));
+    Assert(!board.apply_json(c,operation("unhistory")));
+    AssertEq(board.encode(c),raw);Assert(c.ok && c.backend);
+    bad(raw+"\nhistory\tR2\t替换\tt2");bad(raw+"\nhistory\tR3\t依据\tt1,,t2");
+    Assert(board.apply_json(c,revision("R3","保留记录","t1")));
+    AssertEq(c.history.Len(),3);AssertEq(c.error,"");
+}

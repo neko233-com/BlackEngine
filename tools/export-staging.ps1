@@ -1,5 +1,6 @@
 #requires -Version 7.5
 # Shared by the local Web and mobile exporters. Dot-source only from trusted tools.
+. "$PSScriptRoot/player-boundary.ps1"
 function Invoke-LocalExport([string]$Project,[string]$Format,[scriptblock]$BuildPlayer) {
     function Check-Directory([string]$Path) {
         for ($dir=$Path; $dir; $dir=[IO.Path]::GetDirectoryName($dir)) {
@@ -49,6 +50,7 @@ function Invoke-LocalExport([string]$Project,[string]$Format,[scriptblock]$Build
         $confirmed=$null
         $null=& "$PSScriptRoot/read-post-settings.ps1" -Project $Project -Digest ([ref]$confirmed)
         if ($confirmed -cne $digest) { throw "assets/post.json changed during $Format export" }
+        Assert-BePlayerTree $stage
         [IO.Directory]::Move($stage,$dest)
         $report
     } finally {

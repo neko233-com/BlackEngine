@@ -22,6 +22,10 @@ param(
     [string]$PostDigest
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/player-boundary.ps1"
+foreach ($path in $Entry,$BaseScene,$MainScene,$BaseTexture,$BaseAudio,$PublicKey,"$IconDir/apple-1024.png") {
+    Assert-BePlayerInput $path
+}
 $postVolume = $null
 $postStart = $null
 if ($PSBoundParameters.ContainsKey('Project') -or $PSBoundParameters.ContainsKey('PostDigest')) {
@@ -246,6 +250,7 @@ int32_t BEGameSprites(void *, int32_t, int32_t, float *) { return -1; }
         $spec = $spec.Replace($anchor,$anchor+[char]10+$condition)
     }
     [IO.File]::WriteAllText("$temp/project.yml",$spec)
+    Assert-BePlayerTree $temp
     [IO.Compression.ZipFile]::CreateFromDirectory($temp, $zip)
     if ($Project) {
         $postEnd = $null

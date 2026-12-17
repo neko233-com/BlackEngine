@@ -12,6 +12,8 @@ param(
     [Parameter(Mandatory)][string]$OutDir
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/player-boundary.ps1"
+foreach ($path in $Mesh,$Texture,$Audio) { Assert-BePlayerInput $path }
 $signatureDomain = ''
 if ($PSBoundParameters.ContainsKey('ApplicationId')) {
     $null = & "$PSScriptRoot/player-identity.ps1" -ApplicationId $ApplicationId

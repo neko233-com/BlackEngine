@@ -86,3 +86,9 @@ pwsh -NoProfile -File ./tools/be.ps1 maintain
 - 离线契约测试把录制后端与源码放进有租约的临时目录，不会被产品构建导入。它对临时 3D 工程和 2D 游戏模板发送输入，检查主题、概览、命中、选格、撤销和场景完整性。`-Replay` 使用 1920×1080，`-Matrix` 额外覆盖 2560×1440 和 3840×2088。每一组有独立的配置目录。可用 `-TraceDir` 指定新的输出目录，再用 `pwsh -NoProfile -File ./editor/tools/render-ui-frame.ps1 -Trace <文件.tsv> -Output <新文件.png> -ContractFonts` 生成使用系统字体的软件回放图。
 - `editor smoke` 需要真实私有 GUI，构建后分别启动临时 2D、3D 工程，检查窗口读回和退出。软件回放无法验证真实字体、GPU 材质、原生子窗口或硬件输入。
 - 看护脚本在同一工作区最多同时运行两个命令。常驻入口上限为八小时，保存工作后可重新启动。维护只回收租约已释放、所有权有效、没有链接且超过保留期的缓存。
+
+## 独立制作管理
+
+`build-all` 也编译 [blackengine-PM](../pm/README.md)。单独执行 `pwsh -NoProfile -File ./tools/be.ps1 pm build` 可以在没有原生 GUI 依赖的机器上构建 PM。制作工具分发目录的 `pm/` 包含程序、离线模板和已跟踪的岗位技能。使用 `pwsh -NoProfile -File ./tools/be.ps1 pm open .` 在独立窗口打开当前项目。玩家不需要 PM。
+
+原生编辑器的 `--inspect production` 读取制作账本，`--inspect library` 在此基础上列出项目文件的路径、类别、大小与标签。结果中的 `partial` 标识目录遍历不完整。通过 `--patch production --expect SHA256 --op tag --path assets/map.png --tags 地图,场景` 提交标签变更。更复杂的事务、分页筛选和只读预检由 PM 管道完成。

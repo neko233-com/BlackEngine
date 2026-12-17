@@ -1,0 +1,127 @@
+// Native, headless CPU benchmark. No image encoding, windows or files.
+import os;
+import "../core/bmath.wang" as m;
+import "../core/image.wang" as image;
+import "../core/scene.wang" as scene;
+import "../render/cinematic.wang" as film;
+@version("1")
+
+fn frame_count()->int64 {
+    let args=Os.Args();
+    if args.Len()==0 {return 100;}
+    if args.Len()!=1 {Panic("cinematic_bench: expected [frames]");}
+    let token=args.Get(0);
+    if token.Len()<1 || token.Len()>3 {Panic("expected 2..240 frames");}
+    var n:int64=0;var i:int32=0;
+    while i<token.Len() {
+        let d="0123456789".IndexOf(token.Substr(i,1));
+        if d<0 {Panic("expected 2..240 frames");}
+        n=n*10+d;i+=1;
+    }
+    if n<2 || n>240 {Panic("expected 2..240 frames");}
+    return n;
+}
+
+fn stage()->scene.Scene {
+    let sc=scene.scene_new();
+    sc.light.casts_shadow=false;sc.ambient=0.65;
+    let cube=scene.mesh_cube();
+    let floor=scene.entity_new(1,"floor",cube,scene.mat_solid(0x375369));
+    floor.transform.position=m.v3(0.0, -0.7, -2.0);
+    floor.transform.scale=m.v3(13.0,0.2,10.0);
+    scene.scene_add(sc,floor);
+    var i:int64=0;
+    while i<5 {
+        let z=2.2-(i as float64)*1.9;
+        var side:float64= -1.0;
+        while side<=1.0 {
+            let column=scene.entity_new(sc.entities.Len()+1,"column",cube,scene.mat_solid(0x76d9df));
+            column.transform.position=m.v3(side*1.65,0.3,z);
+            column.transform.scale=m.v3(0.45,1.8,0.45);
+            scene.scene_add(sc,column);
+            side+=2.0;
+        }
+        i+=1;
+    }
+    let subject=scene.entity_new(12,"subject",scene.mesh_pyramid(),scene.mat_solid(0xffb957));
+    subject.transform.rotation.y=0.5;
+    scene.scene_add(sc,subject);
+    return sc;
+}
+
+fn mark(r:film.Rig,ms:int64,x:float64,z:float64,focus:float64,dof:bool) {
+    let k=film.key(ms,m.v3(x,0.65,z),m.v3(0.0,0.0,0.0));
+    k.focus=focus;k.focal=40.0;
+    if dof {k.aperture=1.4;}
+    Assert(film.add(r,k));
+}
+
+fn percentile(samples:List<int64>,pct:int64)->int64 {
+    let rank=(samples.Len()*pct+99)/100-1;
+    return samples.Get(rank as int32);
+}
+fn number(out:json,name:string,n:int64) {Json.Put(out,name,Json.FromI64(n));}
+
+fn bench(r:film.Rig,sc:scene.Scene,n:int64,dof:bool,volume:bool)->json {
+    r.keys.Clear();
+    mark(r,0, -0.9,5.0,2.4,dof);
+    mark(r,2000,0.0,4.0,4.0,dof);
+    mark(r,4000,1.2,5.5,5.6,dof);
+    r.useVolume=volume;
+    let samples:List<int64> = List.New();
+    var i:int32=0;
+    while i<n {samples.Push(0);i+=1;}
+    Assert(film.render(r,sc,0));
+    let first=image.frame_hash(r.output);
+    Assert(film.render(r,sc,2000));
+    i=0;
+    let begin=Time.NowMs();
+    var last=begin;
+    while i<n {
+        let ms=(i as int64)*4000/(n-1);
+        if !film.render(r,sc,ms) {Panic(r.error);}
+        if r.stats.pixels<=0 {Panic("expected visible geometry");}
+        let now=Time.NowMs();
+        if now<last {Panic("clock moved backwards");}
+        samples.Set(i,now-last);
+        last=now;i+=1;
+    }
+    let elapsed=last-begin;
+    if elapsed<=0 {Panic("timer resolution is insufficient");}
+    let hash=image.frame_hash(r.output);
+    Assert(hash!=first);
+    let times=Json.Array();
+    i=0;
+    while i<n {
+        let value=samples.Get(i);
+        Json.Push(times,Json.FromI64(value));
+        var j=i;
+        while j>0 && samples.Get(j-1)>value {
+            samples.Set(j,samples.Get(j-1));j-=1;
+        }
+        samples.Set(j,value);i+=1;
+    }
+    let out=Json.Object();
+    number(out,"frames",n);number(out,"elapsed_ms",elapsed);
+    Json.Put(out,"mean_ms",Json.FromF64((elapsed as float64)/(n as float64)));
+    Json.Put(out,"fps",Json.FromF64(1000.0*(n as float64)/(elapsed as float64)));
+    number(out,"p95_ms",percentile(samples,95));number(out,"p99_ms",percentile(samples,99));
+    number(out,"first_hash",first);number(out,"frame_hash",hash);
+    Json.Put(out,"frame_ms",times);
+    return out;
+}
+fn main() {
+    let n=frame_count();
+    let sc=stage();let r=film.create(640,360);
+    r.aspect=2.39;r.volume.vignette_radius=136;r.volume.vignette_strength=92;
+    r.volume.bloom_threshold=140;r.volume.bloom_strength=48;
+    let out=Json.Object();
+    Json.Put(out,"schema",Json.FromString("blackengine.cinematic-bench/1"));
+    number(out,"width",r.output.w);number(out,"height",r.output.h);
+    number(out,"warmup_frames",2);number(out,"track_ms",4000);
+    Json.Put(out,"base",bench(r,sc,n,false,false));
+    Json.Put(out,"dof",bench(r,sc,n,true,false));
+    Json.Put(out,"volume",bench(r,sc,n,false,true));
+    Json.Put(out,"dof_volume",bench(r,sc,n,true,true));
+    Io.Println(Json.Stringify(out));
+}

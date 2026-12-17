@@ -20,6 +20,8 @@ param(
     [ValidateRange(0,10000)][int]$Rollout = 10000
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/player-boundary.ps1"
+foreach ($path in $Graph,$Mesh,$Texture,$Audio) { Assert-BePlayerInput $path }
 $signatureDomain = ''
 $settingsInputs = @{}
 $particleHeader = ''
@@ -81,6 +83,7 @@ function Publish-Asset([string]$Kind,[byte[]]$Data,[ref]$Layers) {
     return ('{0}:{1}:{2}' -f $Kind,$Data.Length,($parts -join ','))
 }
 function Read-Input([string]$Path,[int]$Limit) {
+    Assert-BePlayerInput $Path
     $file = Get-Item -LiteralPath $Path
     if ($file.Length -gt $Limit) { throw "Oversized asset: $Path" }
     return ,([IO.File]::ReadAllBytes($file.FullName))

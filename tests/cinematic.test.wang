@@ -1,0 +1,111 @@
+import "../src/core/bmath.wang" as m;
+import "../src/core/image.wang" as image;
+import "../src/core/scene.wang" as scene;
+import "../src/animation/timeline.wang" as tl;
+import "../src/render/cinematic.wang" as film;
+@version("1")
+
+fn mark(ms:int64,x:float64)->film.Key {
+    return film.key(ms,m.v3(x,0.0,4.0),m.v3(0.0,0.0,0.0));
+}
+fn close(a:float64,b:float64)->bool {return Math.Abs(a-b)<0.00001;}
+
+@test("36mm horizontal sensor and vertical camera projection agree")
+fn lens_gate() {
+    let k=mark(0,0.0);
+    Assert(film.set_fov(k,90.0,2.0,true));
+    Assert(close(k.focal,18.0));
+    Assert(close(film.hfov(k.focal),90.0));
+    Assert(close(film.vfov(k.focal,2.0),53.13010235));
+    Assert(film.set_fov(k,90.0,2.0,false));
+    Assert(close(k.focal,9.0));
+    Assert(!film.set_fov(k,180.0,1.0,true));
+    Assert(close(k.focal,9.0));
+    let r=film.create(16,8);
+    Assert(film.add(r,k));Assert(film.seek(r,0));
+    Assert(close(r.camera.fov_deg,90.0));
+}
+
+@test("absolute seek holds endpoints and hard cuts isolate spline tangents")
+fn cut_and_scrub() {
+    let r=film.create(8,8);
+    let a=mark(100,0.0);Assert(film.add(r,a));
+    a.eye.x=10.0;
+    let b=mark(300,2.0);b.ev=2.0;b.focal=55.0;b.focus=6.0;
+    Assert(film.add(r,b));
+    let c=mark(400,40.0);c.cut=true;c.smooth=false;
+    Assert(film.add(r,c));Assert(film.add(r,mark(600,44.0)));
+    Assert(film.seek(r,0));Assert(close(r.camera.position.x,0.0));
+    Assert(film.seek(r,150));Assert(close(r.camera.position.x,0.3125));
+    Assert(film.seek(r,200));Assert(close(r.focal,45.0) && close(r.ev,1.0) && close(r.focus,5.0));
+    Assert(film.seek(r,399));Assert(close(r.camera.position.x,2.0) && r.index==1);
+    Assert(film.seek(r,400));Assert(close(r.camera.position.x,40.0) && r.index==2);
+    Assert(film.seek(r,450));Assert(close(r.camera.position.x,41.0));
+    Assert(film.seek(r,999));Assert(close(r.camera.position.x,44.0));
+    Assert(film.seek(r,150));Assert(close(r.camera.position.x,0.3125));
+}
+
+@test("invalid keys and a degenerate midpoint leave previous camera intact")
+fn invalid_track() {
+    let r=film.create(8,8);
+    Assert(!film.seek(r,0));Assert(!film.develop(r));
+    Assert(film.add(r,mark(0,0.0)));
+    Assert(!film.add(r,mark(0,1.0)));
+    let b=mark(20,0.0);b.aperture=0.01;
+    Assert(!film.add(r,b));AssertEq(r.keys.Len(),1);
+    b.aperture=0.0;b.eye.z= -4.0;
+    Assert(film.add(r,b));Assert(film.seek(r,0));
+    Assert(!film.seek(r,10));Assert(r.error!="" && r.ms==0);
+    Assert(close(r.camera.position.z,4.0));Assert(!film.seek(r, -1));
+}
+
+@test("reciprocal depth keeps a focused impulse sharp and blurs infinity")
+fn depth_of_field() {
+    let r=film.create(16,12);let a=mark(0,0.0);
+    a.focal=200.0;a.aperture=1.0;a.focus=2.0;
+    Assert(film.add(r,a));Assert(film.seek(r,0));
+    image.clear(r.raw,0,0,0);image.plot(r.raw,8,6,255,255,255);
+    r.raw.depth.Set(104,0.5);
+    Assert(film.develop(r));AssertEq(image.get_pixel(r.output,8,6),0xffffff);
+    r.raw.depth.Set(104,1.0);
+    Assert(film.develop(r));
+    let p=image.get_pixel(r.output,8,6);
+    Assert(p>0 && p<0xffffff);
+    AssertEq(image.get_pixel(r.raw,8,6),0xffffff);
+}
+
+@test("EV, volume and symmetric mattes only change the output")
+fn exposure_and_guides() {
+    let r=film.create(20,16);let a=mark(0,0.0);a.ev=2.2;
+    Assert(film.add(r,a));Assert(film.seek(r,0));
+    image.clear(r.raw,40,40,40);
+    r.aspect=2.0;r.useVolume=true;r.volume.brightness=5;
+    Assert(film.develop(r));
+    AssertEq(image.get_pixel(r.output,10,8),0x555555);
+    AssertEq(image.get_pixel(r.output,10,2),0);
+    AssertEq(image.get_pixel(r.output,10,13),0);
+    AssertEq(image.get_pixel(r.raw,10,8),0x282828);
+    r.guides=true;Assert(film.develop(r));
+    AssertEq(image.get_pixel(r.output,1,8),0x8686e0);
+    AssertEq(image.get_pixel(r.output,2,8),0xd2d2e0);
+    let hash=image.frame_hash(r.output);
+    r.volume.brightness=500;
+    Assert(!film.develop(r));AssertEq(image.frame_hash(r.output),hash);
+}
+
+@test("CPU scene render follows TimelineState and reproduces the same frame on seek")
+fn real_frame() {
+    let r=film.create(16,12);
+    Assert(film.add(r,mark(0,0.0)));
+    let b=mark(20,1.0);b.ev= -2.0;b.cut=true;
+    Assert(film.add(r,b));
+    let sc=scene.scene_new();sc.light.casts_shadow=false;
+    scene.scene_add(sc,scene.entity_new(1,"frame",scene.mesh_cube(),scene.mat_solid(0xff8040)));
+    let state=tl.TimelineStateNew(100,false,1000);
+    Assert(film.render_timeline(r,sc,state));Assert(r.stats.pixels>0);
+    let hash=image.frame_hash(r.output);
+    tl.TimelineAdvance(state,20);
+    Assert(film.render_timeline(r,sc,state));AssertEq(r.index,1);
+    Assert(image.frame_hash(r.output)!=hash);
+    Assert(film.render(r,sc,0));AssertEq(image.frame_hash(r.output),hash);
+}

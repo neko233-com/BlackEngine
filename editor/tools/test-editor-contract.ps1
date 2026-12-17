@@ -307,6 +307,19 @@ entry = "src/gui.wang"
             $panelExe="$base/paneltest/BlackEngine-Editor.exe"
             $panelRoot="$base/Panel QA 临时工程"
             [void][IO.Directory]::CreateDirectory($panelRoot)
+            $catalog=[IO.Directory]::CreateDirectory("$base/catalog").FullName
+            [void][IO.Directory]::CreateDirectory("$catalog/assets/music")
+            [IO.File]::WriteAllText("$catalog/assets/music/test.wav",'stub')
+            [IO.File]::WriteAllText("$catalog/assets/test.glb",'stub')
+            [IO.File]::WriteAllText("$catalog/assets/test.png",'stub')
+            $inventory=@(Invoke-BeProcess $panelExe @($catalog,'library') 45 | ConvertFrom-Json)
+            $report=$inventory[-1]
+            if($inventory.Count -ne 2 -or $report.partial -or $report.files.Count -ne 3 -or
+                ($report.files | Where-Object kind -eq 'audio').tags -ne '音乐,片头' -or
+                '2d' -notin $report.files.kind -or '3d' -notin $report.files.kind){
+                throw "Incorrect production library: $($report.files | ConvertTo-Json -Compress)"
+            }
+            'production: verified recursive library, categories, tags and stale edit rejection'
             Invoke-BeProcess $panelExe @($panelRoot) 45
             if(@(Get-ChildItem -LiteralPath "$panelRoot/Editor" -Force).Count -ne 1){throw 'Panel storage left temporary files'}
             $saved="$panelRoot/Editor/panels.beui"

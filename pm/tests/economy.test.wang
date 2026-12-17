@@ -1,0 +1,118 @@
+import "../../editor/src/project_board.wang" as board;
+import "../src/economy.wang" as economy;
+@version("1")
+
+fn read(rows:string)->json {
+    let b=board.parse("BEPROD1\n"+rows);
+    Assert(b.ok);
+    let result=economy.report(b);
+    Assert(Json.AsBool(Json.Get(result,"ok")));
+    AssertEq(Json.AsString(Json.Get(result,"error")),"");
+    return result;
+}
+fn number(j:json,path:string)->int64{return Json.AsI64(Json.Get(j,path));}
+fn flag(j:json,path:string)->bool{return Json.AsBool(Json.Get(j,path));}
+fn text(j:json,path:string)->string{return Json.AsString(Json.Get(j,path));}
+
+@test
+fn empty_and_invalid_documents_are_distinct(){
+    let a=economy.report(board.parse(""));
+    Assert(flag(a,"ok") && flag(a,"balanced"));
+    AssertEq(number(a,"resourceCount"),0);AssertEq(number(a,"issueCount"),0);
+    let b=economy.report(board.parse("BEPROD1\nflow\tx\t@source\t@sink\tgold\t0\t"));
+    Assert(!flag(b,"ok") && !flag(b,"balanced") && text(b,"error")!="");
+    AssertEq(Json.Len(Json.Get(b,"resources")),0);
+}
+
+@test
+fn wide_parallel_totals_and_direct_delivery(){
+    let j=read("flow\tf1\t@source\t@sink\tgold\t1000000000\t\n"+
+        "flow\tf2\t@source\t@sink\tgold\t1000000000\t\n"+
+        "flow\tf3\t@source\t@sink\tgold\t1000000000\t");
+    Assert(flag(j,"balanced"));AssertEq(number(j,"resourceCount"),1);
+    AssertEq(number(j,"resources[0].supply"),3000000000);
+    AssertEq(number(j,"resources[0].cost"),3000000000);
+    AssertEq(number(j,"resources[0].delta"),0);
+    AssertEq(Json.Len(Json.Get(j,"resources[0].nodes")),0);
+}
+
+@test
+fn healthy_cycle_with_self_loop_and_parallel_edges_is_reachable(){
+    let rows="flow\ta\t库房\t商店\t金币\t9\t\n"+
+        "flow\tb\t商店\t库房\t金币\t2\t\n"+
+        "flow\tc\t商店\t商店\t金币\t3\t\n"+
+        "flow\td\t商店\t@sink\t金币\t7\t\n"+
+        "flow\te\t@source\t库房\t金币\t2\t\n"+
+        "flow\tf\t@source\t库房\t金币\t5\t";
+    let j=read(rows);
+    Assert(flag(j,"balanced") && flag(j,"resources[0].balanced"));
+    AssertEq(number(j,"issueCount"),0);
+    AssertEq(number(j,"resources[0].supply"),7);
+    AssertEq(number(j,"resources[0].cost"),7);
+    let nodes=Json.Get(j,"resources[0].nodes");
+    AssertEq(Json.Len(nodes),2);
+    AssertEq(text(nodes,"[0].name"),"库房");
+    AssertEq(number(nodes,"[0].incoming"),9);AssertEq(number(nodes,"[1].outgoing"),12);
+    Assert(flag(nodes,"[0].toSink") && flag(nodes,"[1].fromSource"));
+    AssertEq(Json.Stringify(j),Json.Stringify(read(rows)));
+}
+
+@test
+fn closed_component_even_with_zero_delta_has_no_usable_flow(){
+    let j=read("flow\ta\t@source\t@sink\tgold\t9\t\n"+
+        "flow\tb\tA\tB\tgold\t2\t\nflow\tc\tB\tA\tgold\t2\t\n"+
+        "flow\td\tC\tC\tgold\t1\t");
+    Assert(!flag(j,"balanced"));AssertEq(number(j,"issueCount"),3);
+    let r=Json.Get(j,"resources[0]");
+    AssertEq(number(r,"delta"),0);AssertEq(number(r,"issueCount"),3);
+    AssertEq(number(r,"nodes[0].delta"),0);
+    AssertEq(text(r,"nodes[0].issues[0]"),"no_source");
+    AssertEq(text(r,"nodes[0].issues[1]"),"no_sink");
+    Assert(!flag(r,"nodes[2].balanced"));AssertEq(Json.Len(Json.Get(r,"nodes[2].issues")),2);
+}
+
+@test
+fn same_step_name_does_not_move_balance_between_resources(){
+    let j=read("flow\tf1\t@source\t仓库\t原料\t7\t\nflow\tf2\t仓库\t@sink\t成品\t7\t");
+    Assert(!flag(j,"balanced"));AssertEq(number(j,"resourceCount"),2);
+    AssertEq(number(j,"issueCount"),2);
+    let a=Json.Get(j,"resources[0]");let b=Json.Get(j,"resources[1]");
+    AssertEq(text(a,"resource"),"原料");AssertEq(text(b,"resource"),"成品");
+    AssertEq(number(a,"delta"),7);AssertEq(number(b,"delta"),-7);
+    Assert(flag(a,"nodes[0].fromSource") && !flag(a,"nodes[0].toSink"));
+    Assert(!flag(b,"nodes[0].fromSource") && flag(b,"nodes[0].toSink"));
+    AssertEq(text(a,"nodes[0].issues[0]"),"no_sink");
+    AssertEq(text(b,"nodes[0].issues[0]"),"no_source");
+    AssertEq(text(b,"nodes[0].issues[1]"),"net_change");
+}
+
+@test
+fn local_imbalance_is_reported_even_if_resource_totals_cancel(){
+    let j=read("flow\ta\t@source\tA\tgold\t8\t\nflow\tb\tA\tB\tgold\t3\t\n"+
+        "flow\tc\tB\t@sink\tgold\t8\t");
+    let r=Json.Get(j,"resources[0]");
+    Assert(!flag(j,"balanced") && !flag(r,"balanced"));
+    AssertEq(number(r,"delta"),0);AssertEq(number(r,"issueCount"),2);
+    AssertEq(number(r,"nodes[0].delta"),5);AssertEq(number(r,"nodes[1].delta"),-5);
+    AssertEq(Json.Len(Json.Get(r,"nodes[0].issues")),1);
+    AssertEq(text(r,"nodes[1].issues[0]"),"net_change");
+}
+
+@test
+fn long_reverse_order_chain_is_iterative_and_read_only(){
+    let rows:List<string> = List.New();
+    rows.Push("BEPROD1");
+    rows.Push("flow\tend\tN64\t@sink\tgold\t1\t");
+    var i:int32=64;
+    while(i>0){
+        let n=ToString(i);
+        rows.Push("flow\tf"+n+"\tN"+ToString(i-1)+"\tN"+n+"\tgold\t1\t");
+        i-=1;
+    }
+    rows.Push("flow\tstart\t@source\tN0\tgold\t1\t");
+    let input=rows.Join("\n");let b=board.parse(input);Assert(b.ok);
+    let j=economy.report(b);
+    Assert(flag(j,"balanced"));AssertEq(Json.Len(Json.Get(j,"resources[0].nodes")),65);
+    Assert(flag(j,"resources[0].nodes[64].toSink") && flag(j,"resources[0].nodes[0].fromSource"));
+    AssertEq(board.encode(b),input);
+}

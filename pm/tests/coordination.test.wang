@@ -1,0 +1,145 @@
+import "../../editor/src/project_board.wang" as board;
+import "../src/coordination.wang" as coord;
+@version("1")
+
+fn number(j:json,path:string)->int64{return Json.AsI64(Json.Get(j,path));}
+fn flag(j:json,path:string)->bool{return Json.AsBool(Json.Get(j,path));}
+fn text(j:json,path:string)->string{return Json.AsString(Json.Get(j,path));}
+fn size(j:json,path:string)->int32{return Json.Len(Json.Get(j,path));}
+fn task(id:string,owner:string,status:string,deps:string)->string{
+    return "\ntask\t"+id+"\tcode\t"+owner+"\tWork\t2026-02-01\t2026-02-02\t"+status+"\t"+deps+"\t";
+}
+fn detail(id:string,key:string,value:string)->string{
+    return "\ndetail\t"+id+"\t"+key+"\t"+value;
+}
+fn read(rows:string)->json{
+    let b=board.parse("BEPROD1"+rows);
+    Assert(b.ok);
+    let before=board.encode(b);
+    let result=coord.report(b);
+    AssertEq(board.encode(b),before);
+    Assert(flag(result,"ok"));AssertEq(text(result,"error"),"");
+    return result;
+}
+fn issue(j:json,id:string,want:string)->bool{
+    var i:int32=0;
+    while(i<size(j,"handoffs")){
+        let key="handoffs["+ToString(i)+"]";
+        if(text(j,key+".id")==id){
+            var k:int32=0;
+            while(k<size(j,key+".issues")){
+                if(text(j,key+".issues["+ToString(k)+"]")==want){return true;}
+                k+=1;
+            }
+            return false;
+        }
+        i+=1;
+    }
+    return false;
+}
+
+@test
+fn parse_failure_cannot_look_like_an_empty_clean_schedule(){
+    let a=coord.report(board.parse(""));
+    Assert(flag(a,"ok") && !flag(a,"truncated"));
+    AssertEq(size(a,"scopeConflicts"),0);AssertEq(size(a,"impacts"),0);
+    AssertEq(size(a,"handoffs"),0);AssertEq(number(a,"handoffCount"),0);
+    let b=coord.report(board.parse("bad"));
+    Assert(!flag(b,"ok") && text(b,"error")!="");
+    AssertEq(number(b,"scopeConflictCount"),0);AssertEq(number(b,"impactCount"),0);
+}
+
+@test
+fn normalize_path_components_and_count_overlapping_task_pairs_once(){
+    let a=task("a","Ada","doing","")+detail("a","scope",".\\SRC\\UI\\HUD.wang, src/ui/hud.wang, src/ui/Menu");
+    let b=task("b","Lin","review","").Replace("2026-02-01\t2026-02-02","2026-02-02\t2026-02-05")+
+        detail("b","scope","src/ui/, src/UI");
+    let c=task("c","Mo","doing","")+detail("c","scope","src/UI2");
+    let d=task("d","Dev","todo","").Replace("2026-02-01\t2026-02-02","2026-02-06\t2026-02-07")+
+        detail("d","scope","src");
+    let j=read(a+b+c+d);
+    AssertEq(number(j,"scopeConflictCount"),1);AssertEq(number(j,"scopeTaskCount"),2);
+    AssertEq(size(j,"scopeConflicts"),1);
+    AssertEq(text(j,"scopeConflicts[0].a"),"a");AssertEq(text(j,"scopeConflicts[0].b"),"b");
+    AssertEq(text(j,"scopeConflicts[0].scope"),"src/ui");
+    Assert(issue(j,"a","需划分范围") && issue(j,"b","需划分范围"));
+    Assert(!issue(j,"c","需划分范围") && !issue(j,"d","需划分范围"));
+}
+
+@test
+fn same_agent_is_busy_while_disabled_cut_done_and_unassigned_are_excluded(){
+    let j=read("\nsetting\tbackend\toff"+
+        task("a","Ada","doing","")+detail("a","scope","src")+
+        task("b","ada","todo","")+detail("b","scope","SRC")+
+        task("c","Lin","doing","").Replace("\tcode\t","\tbackend\t")+detail("c","scope","src")+
+        task("d","","doing","")+detail("d","scope","src")+
+        task("e","Kai","done","")+detail("e","scope","src")+
+        task("f","Bo","todo","")+detail("f","scope","src")+detail("f","disposition","cut"));
+    AssertEq(number(j,"scopeConflictCount"),0);AssertEq(number(j,"overbookedCount"),2);
+    Assert(issue(j,"a","需错开排期") && issue(j,"b","需错开排期"));
+    Assert(!issue(j,"c","未填模型") && issue(j,"d","未分配负责人"));
+    Assert(issue(j,"e","完成进度待核") && !issue(j,"f","缺交接证据"));
+    AssertEq(number(j,"handoffCount"),5);
+}
+
+@test
+fn an_invalid_token_is_visible_and_does_not_hide_other_matches(){
+    let j=read(task("a","Ada","doing","")+detail("a","scope","资源,,../a,src//ui,ui/*.wang")+
+        task("b","Lin","doing","")+detail("b","scope","资源/模型")+
+        task("c","","todo","")+detail("c","revisionName","R2"));
+    AssertEq(number(j,"scopeConflictCount"),1);
+    Assert(issue(j,"a","检查范围格式") && issue(j,"a","需划分范围"));
+    Assert(issue(j,"c","待定处理方式") && issue(j,"c","缺改向依据"));
+    Assert(issue(j,"c","未声明范围") && issue(j,"c","缺交接证据"));
+    Assert(issue(j,"c","待提交审核") && issue(j,"c","进度未满"));
+}
+
+@test
+fn diamond_dependencies_are_unique_in_task_order_and_ignore_archived_ids(){
+    let j=read(task("leaf","QA","review","left,right")+task("root","A","todo","")+
+        task("left","B","doing","root")+task("right","C","doing","root")+
+        detail("root","disposition","cut")+detail("left","disposition","keep")+
+        "\nhistory\tOld\tOriginal plan\tarchived");
+    AssertEq(number(j,"impactCount"),1);AssertEq(number(j,"affectedCount"),3);
+    AssertEq(text(j,"impacts[0].id"),"root");AssertEq(number(j,"impacts[0].affectedCount"),3);
+    AssertEq(text(j,"impacts[0].affected[0]"),"leaf");
+    AssertEq(text(j,"impacts[0].affected[1]"),"left");
+    AssertEq(text(j,"impacts[0].affected[2]"),"right");
+    Assert(issue(j,"leaf","复核上游改版") && issue(j,"leaf","前置未完成"));
+    Assert(issue(j,"root","需调整下游依赖") && !issue(j,"root","复核上游改版"));
+}
+
+fn ready(id:string)->string{
+    return detail(id,"scope","UI")+detail(id,"model","agent")+detail(id,"progress","100")+
+        detail(id,"evidence","commit 123");
+}
+@test
+fn verified_rework_keeps_traceability_without_a_pending_handoff(){
+    let rows=task("a","Ada","done","")+task("b","Lin","review","a")+ready("a")+ready("b")+
+        detail("a","revisionName","R2")+detail("a","decision","Changed flow");
+    let j=read(rows+detail("a","disposition","rework"));
+    AssertEq(number(j,"handoffCount"),0);AssertEq(number(j,"affectedCount"),0);
+    Assert(flag(j,"impacts[0].resolved"));AssertEq(number(j,"impacts[0].affectedCount"),1);
+    let pending=read(rows+detail("a","disposition","review"));
+    Assert(!flag(pending,"impacts[0].resolved"));AssertEq(number(pending,"affectedCount"),1);
+    Assert(issue(pending,"a","待确认改向") && issue(pending,"b","复核上游改版"));
+}
+
+@test
+fn clipped_pair_and_dependency_lists_preserve_full_counts(){
+    var rows=task("root","PM","doing","")+detail("root","disposition","review");
+    var i:int32=0;
+    while(i<35){
+        let id="t"+ToString(i);
+        rows+=task(id,id,"doing","root");
+        if(i<18){rows+=detail(id,"scope","shared");}
+        i+=1;
+    }
+    let j=read(rows);
+    Assert(flag(j,"truncated") && flag(j,"impacts[0].truncated"));
+    AssertEq(number(j,"scopeConflictCount"),153);AssertEq(size(j,"scopeConflicts"),128);
+    AssertEq(text(j,"scopeConflicts[0].a"),"t0");AssertEq(text(j,"scopeConflicts[0].b"),"t1");
+    AssertEq(number(j,"scopeTaskCount"),18);AssertEq(number(j,"affectedCount"),35);
+    AssertEq(number(j,"impacts[0].affectedCount"),35);AssertEq(size(j,"impacts[0].affected"),32);
+    AssertEq(text(j,"impacts[0].affected[31]"),"t31");
+}

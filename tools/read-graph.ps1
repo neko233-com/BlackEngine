@@ -9,6 +9,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+. "$PSScriptRoot/player-boundary.ps1"
 function Require-Id($Id) {
     if ($Id -isnot [string] -or $Id -cnotmatch '\A[a-z][a-z0-9_-]{0,31}\z') { throw "Invalid graph ID: $Id" }
 }
@@ -38,6 +39,7 @@ function Source-File([string]$Base, [string]$Name, [string]$Type) {
         if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw "Asset link: $Name" }
     }
     $src = [IO.FileInfo]::new($path)
+    Assert-BePlayerInput $path
     if (!$src.Exists -or $src.Extension -notin $extensions[$Type] -or $src.Length -gt $bounds[$Type]) {
         throw "Invalid $Type source: $Name"
     }
@@ -47,6 +49,7 @@ $file = Get-Item -LiteralPath $Graph -Force
 if ($file.PSIsContainer -or $file.Length -gt 262144 -or $file.Attributes -band [IO.FileAttributes]::ReparsePoint) {
     throw 'Expected a regular asset graph up to 256 KiB'
 }
+Assert-BePlayerInput $file.FullName
 $text = [IO.File]::ReadAllText($file.FullName,[Text.UTF8Encoding]::new($false,$true))
 $options = [Text.Json.JsonDocumentOptions]::new()
 $options.MaxDepth = 6

@@ -119,7 +119,14 @@ function openStore(name) {
 function transaction(db, names, mode, run) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(names, mode);
-    const req = run(tx);
+    let req;
+    try { req = run(tx); }
+    catch (error) {
+      // A synchronous structured-clone failure must also undo queued deletes.
+      tx.abort();
+      reject(error);
+      return;
+    }
     tx.oncomplete = () => resolve(req?.result);
     tx.onabort = () => reject(tx.error ?? Error("BE4 transaction failed"));
   });
@@ -171,28 +178,76 @@ function collect(db, keep, generation) {
   });
 }
 
-async function assemble(db, url, dependency, offline) {
+async function verifyOffline(dependency, offline) {
   const {length, hashes} = dependency;
-  if (offline !== undefined && (!(offline instanceof Uint8Array) || offline.length !== length))
+  if (!(offline instanceof Uint8Array) || offline.length !== length)
     throw Error("damaged BE4 offline payload");
-  const result = offline ?? new Uint8Array(length);
   for (let i = 0; i < hashes.length; ++i) {
-    const hash = hashes[i];
     const offset = i * CHUNK;
     const size = Math.min(CHUNK, length - offset);
-    if (offline) {
-      if (await sha256(offline.subarray(offset, offset + size)) !== hash) throw Error("damaged BE4 offline chunk");
-      continue;
-    }
-    let bytes = await read(db, "chunks", hash);
-    if (!(bytes instanceof Uint8Array) || bytes.length !== size || await sha256(bytes) !== hash) {
-      bytes = await download(url + hash + ".bechunk", size);
-      if (bytes.length !== size || await sha256(bytes) !== hash) throw Error("invalid BE4 chunk");
-      await write(db, "chunks", hash, bytes);
-    }
-    result.set(bytes, offset);
+    if (await sha256(offline.subarray(offset, offset + size)) !== hashes[i])
+      throw Error("damaged BE4 offline chunk");
   }
-  return result;
+}
+
+// One job per unique hash, even when equal blocks occupy several positions.
+// Prefetch keeps only verified chunks in IDB, without building full assets.
+async function transfer(db, url, dependencies, incoming, mode, signal, progress) {
+  const jobs = new Map();
+  let totalBytes = 0;
+  for (const [hash, size] of incoming) {
+    jobs.set(hash, {hash, size, targets:[]});
+    totalBytes += size;
+  }
+  const assets = mode === "prefetch" ? [] : dependencies.map(({length, hashes}) => {
+    const target = new Uint8Array(length);
+    hashes.forEach((hash, i) => jobs.get(hash).targets.push({target, offset:i*CHUNK}));
+    return target;
+  });
+  const stats = {totalBytes, totalChunks:jobs.size, bytes:0, chunks:0, cachedBytes:0, downloadedBytes:0};
+  progress("downloading", stats);
+  const cancel = new AbortController();
+  const abort = () => cancel.abort(signal.reason);
+  signal.addEventListener("abort", abort, {once:true});
+  const queue = jobs.values();
+  async function lane() {
+    for (;;) {
+      signal.throwIfAborted();
+      cancel.signal.throwIfAborted();
+      const job = queue.next();
+      if (job.done) return;
+      const {hash, size, targets} = job.value;
+      let bytes = await read(db, "chunks", hash);
+      const cached = bytes instanceof Uint8Array && bytes.length === size && await sha256(bytes) === hash;
+      cancel.signal.throwIfAborted();
+      if (!cached) {
+        if (mode === "activate") throw Error("missing or damaged prefetched BE4 chunk");
+        bytes = await download(url + hash + ".bechunk", size, false, cancel.signal);
+        if (bytes.length !== size || await sha256(bytes) !== hash) throw Error("invalid BE4 chunk");
+        cancel.signal.throwIfAborted();
+        await write(db, "chunks", hash, bytes);
+      }
+      cancel.signal.throwIfAborted();
+      for (const {target, offset} of targets) target.set(bytes, offset);
+      stats[cached ? "cachedBytes" : "downloadedBytes"] += size;
+      stats.bytes += size;
+      stats.chunks++;
+      progress("downloading", stats);
+    }
+  }
+  // Keep normal periodic polls serial and low-impact. Explicit requests can
+  // overlap two chunk reads. Do not release the Web Lock until both settle.
+  const tasks = Array.from({length:mode === "auto" ? 1 : 2}, () => lane().catch(error => {
+    cancel.abort(error);
+    throw error;
+  }));
+  try {
+    await Promise.allSettled(tasks);
+    cancel.signal.throwIfAborted();
+    return assets;
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
 }
 
 export async function createBundleUpdater({url,spki,assetGroup="",applicationId,sprites,hasParticles}, scene, texture, audio, prepare, noCache) {
@@ -239,11 +294,11 @@ export async function createBundleUpdater({url,spki,assetGroup="",applicationId,
       if (accepted) activeClosure=closure;
     };
   }
-  async function restore() {
+  async function restore(pinsOnly = false) {
     // Only the first cache read is a cold boot. Another tab's later commit
     // is a live activation even if this tab started without a signed bundle.
     const cold = firstRead;
-    firstRead = false;
+    if (!pinsOnly) firstRead = false;
     // Keep the separately committed signed floor even when the offline record
     // was lost or damaged. Avoid cloning the payload on every normal poll.
     const index = await read(db, "state", "index");
@@ -260,10 +315,10 @@ export async function createBundleUpdater({url,spki,assetGroup="",applicationId,
     const parsed = await catalog(saved.catalog, signed.hash);
     const {dependencies} = parsed;
     live = pins(dependencies);
+    if (pinsOnly) return;
     if (!Array.isArray(saved.assets) || saved.assets.length !== dependencies.length) throw Error("damaged BE4 record");
     for (let i = 0; i < dependencies.length; ++i) {
-      if (!(saved.assets[i] instanceof Uint8Array)) throw Error("missing offline asset");
-      await assemble(db, url, dependencies[i], saved.assets[i]);
+      await verifyOffline(dependencies[i], saved.assets[i]);
     }
     const finish = await stage(signed.version,saved.assets,parsed,cold);
     await finish(true);
@@ -277,24 +332,50 @@ export async function createBundleUpdater({url,spki,assetGroup="",applicationId,
     catch (err) { console.warn("BE4 restore failed:", err.message); }
     finally { if (boot && !active) noCache?.(); }
   }
-  async function refresh() {
-    await restoreLocal();
-    const index = String.fromCharCode(...await download(url + "bundle.txt", 192));
+  // The small signed descriptor belongs to this worker only. A prepared
+  // download is never an active pointer or a new anti-rollback floor.
+  let prefetched;
+  async function refresh(mode, signal, progress) {
+    if (mode === "prefetch" || mode === "activate") await restore(true);
+    else await restoreLocal();
+    signal.throwIfAborted();
+    if (mode === "restore") return active ? "restored" : "embedded";
+    progress("checking");
+    const offline = mode === "activate";
+    if (offline && !prefetched) throw Error("no prefetched BE4 generation");
+    const index = offline ? prefetched.index :
+      String.fromCharCode(...await download(url + "bundle.txt", 192, false, signal));
     const next = await root(index);
-    if (next.version === active) return;
-    const raw = await download(url + next.hash + ".becat", MAX_CATALOG);
+    signal.throwIfAborted();
+    progress("checking", {version:next.version});
+    if (next.version === active) return "current";
+    const raw = offline ? prefetched.raw :
+      await download(url + next.hash + ".becat", MAX_CATALOG, false, signal);
     const parsed = await catalog(raw, next.hash);
     const {rollout, dependencies} = parsed;
     if (next.version !== floor.version && await getBucket(db) >= rollout) {
       console.info("BE4 rollout deferred:", next.version);
-      return;
+      return "deferred";
     }
+    signal.throwIfAborted();
     const incoming = pins(dependencies);
+    if (index !== prefetched?.index) prefetched = undefined;
     await collect(db, pins(dependencies, live));
-    const assets = [];
-    for (const dependency of dependencies) assets.push(await assemble(db, url, dependency));
+    signal.throwIfAborted();
+    const assets = await transfer(db, url, dependencies, incoming, mode, signal, progress);
+    signal.throwIfAborted();
+    if (mode === "prefetch") {
+      prefetched = {index, raw};
+      return "prefetched";
+    }
+    progress("preparing");
+    signal.throwIfAborted();
     const finish = await stage(next.version,assets,parsed);
     try {
+      signal.throwIfAborted();
+      // Once the transaction starts it must resolve together with the
+      // renderer's ACK. A late cancellation cannot undo a committed floor.
+      progress("committing");
       await collect(db, incoming, {index, catalog:raw, assets});
     } catch (err) {
       await finish(false);
@@ -305,22 +386,40 @@ export async function createBundleUpdater({url,spki,assetGroup="",applicationId,
     // until the renderer confirms activation, including on a later restore.
     live = incoming;
     floor = next;
+    prefetched = undefined;
     await finish(true);
     activeIndex = index;
     active = next.version;
+    return "active";
   }
 
   // One writer per origin/app/feed/key/selector. A competing tab may read its own
   // authenticated offline copy, but must not evict another writer's partial chunks.
   let busy = false;
-  return async () => {
-    if (busy) return;
+  return async ({mode="auto", signal=new AbortController().signal, onProgress} = {}) => {
+    if (!["auto","restore","update","prefetch","activate"].includes(mode)) throw Error("invalid BE4 request");
+    let status = {mode, active, version:0, bytes:0, chunks:0, totalBytes:0, totalChunks:0,
+                  downloadedBytes:0, cachedBytes:0};
+    function progress(phase, detail) {
+      status = Object.freeze({...status, ...detail, phase, active, prefetched:prefetched?.index !== undefined});
+      try { onProgress?.(status); } catch { /* Observers cannot affect activation. */ }
+      return status;
+    }
+    if (busy) return progress("busy");
     busy = true;
     try {
-      await navigator.locks.request(name, {ifAvailable:true}, lock => lock ? refresh() : restoreLocal());
+      progress("waiting");
+      const phase = await navigator.locks.request(name, {ifAvailable:true}, async lock => {
+        if (lock) return refresh(mode, signal, progress);
+        if (mode === "auto" || mode === "update") await restoreLocal();
+        return "busy";
+      });
+      return progress(phase);
     } catch (err) {
       if (firstRead) noCache?.();
+      if (signal.aborted && status.phase !== "committing") return progress("cancelled");
       console.warn("Keeping BE4 generation " + active + ":", err.message);
+      return progress("error", {error:err.message});
     } finally { busy = false; }
   };
 }

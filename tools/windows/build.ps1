@@ -12,6 +12,10 @@ param([string]$Entry, [string]$Version, [string]$OutDir, [switch]$VerifyInstall,
     [int[]]$GamepadMap, [int[]]$KeyboardMap)
 
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/../player-boundary.ps1"
+foreach ($path in $Entry,$Scene,$BaseScene,$MainScene,$BaseTexture,$BaseAudio,"$IconDir/app.ico") {
+    Assert-BePlayerInput $path
+}
 if (-not $IsWindows) { throw 'The Windows player requires a Windows x64 build host' }
 if ($Game -and (!$BaseScene -or !$Entry)) { throw 'Project gameplay requires a cooked BaseScene and staged Wang Entry' }
 if (!$Game -and $PSBoundParameters.ContainsKey('GamepadMap')) { throw 'GamepadMap requires a Wang game' }

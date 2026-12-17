@@ -11,6 +11,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/wang.ps1"
+. "$PSScriptRoot/player-boundary.ps1"
 function File-Hash([string]$Path) {
     $stream = [IO.File]::Open($Path,'Open','Read','Read')
     try { return [Convert]::ToHexStringLower([SHA256]::HashData($stream)) }
@@ -125,6 +126,7 @@ $source = (Get-Item -LiteralPath $Graph).FullName
 if ([IO.FileInfo]::new($source).Length -gt 262144 -or [IO.File]::GetAttributes($source) -band [IO.FileAttributes]::ReparsePoint) {
     throw 'Invalid graph source'
 }
+Assert-BePlayerInput $source
 $null = Input-Hash $source
 $plan = & "$PSScriptRoot/read-graph.ps1" -Graph $source
 $base = [IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Cache))
@@ -141,6 +143,7 @@ foreach ($item in $plan.Assets.GetEnumerator()) {
     } elseif ($type -in 'audio','texture' -and $leaf.Value -match '\.json\z') {
         $deps = @(Child-Inputs $leaf.Value $type)
     }
+    foreach ($dep in $deps) { Assert-BePlayerInput $dep }
     $parts = @(
         Recipe $type
         [IO.Path]::GetExtension($leaf.Value).ToLowerInvariant()

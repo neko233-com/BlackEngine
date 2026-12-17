@@ -1,6 +1,9 @@
 # BlackEngine
 
-BlackEngine 是用 Wang 开发的 2D / 3D 引擎和 Windows 编辑器。引擎、原生编辑器、离线模板和共享包在同一仓库维护。
+BlackEngine 是用 Wang 开发的 2D / 3D 引擎和 Windows 编辑器。引擎、原生编辑器、独立制作管理工具、离线模板和共享包在同一私有仓库维护。
+
+- [blackengine-PM 排期和交付](pm/README.md) · [Agent 按需查询](pm/docs/query.md) · [改版与多模型协作](pm/docs/collaboration.md) · [玩家构建隔离](docs/production-metadata.md)
+- [3D 空间中的 2D 界面](docs/world-canvas.md) · [电影镜头轨](docs/cinematic.md) · [Web 边玩边下](docs/play-while-downloading.md)
 
 - [生产目标与验收进度](openspec/changes/engine-production-workflows/tasks.md) · [业务模块开关](docs/business-modules.md) · [游戏表格与热重载](docs/business-data.md) · [事件总线](docs/business-events.md)
 - [Spine 4.3 GPU 蒙皮](docs/spine-gpu.md) · [多路音频与分轨混音](docs/audio-duplex.md) · [Windows 宿主](docs/windows-duplex.md) · [Web 宿主](docs/web-duplex.md)

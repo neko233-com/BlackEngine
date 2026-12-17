@@ -16,9 +16,26 @@ export function updateConfig(dataset, feed) {
   return feed ? {...feed,applicationId} : null;
 }
 
-export async function download(url, limit, optional = false) {
+export async function download(url, limit, optional = false, signal) {
+  const timeout = AbortSignal.timeout(8000);
+  if (!signal) return downloadBytes(url,limit,optional,timeout);
+  if (AbortSignal.any) return downloadBytes(url,limit,optional,AbortSignal.any([signal,timeout]));
+  // Older WebGPU hosts implement AbortSignal.timeout but not AbortSignal.any.
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  if (signal.aborted) cancel();
+  signal.addEventListener("abort",cancel,{once:true});
+  timeout.addEventListener("abort",cancel,{once:true});
+  try { return await downloadBytes(url,limit,optional,controller.signal); }
+  finally {
+    signal.removeEventListener("abort",cancel);
+    timeout.removeEventListener("abort",cancel);
+  }
+}
+
+async function downloadBytes(url, limit, optional, signal) {
   const r = await fetch(url, {
-    cache: "no-store", credentials: "omit", redirect: "error", signal: AbortSignal.timeout(8000),
+    cache: "no-store", credentials: "omit", redirect: "error", signal,
   });
   if (optional && (r.status === 404 || r.status === 204)) return null;
   if (!r.ok || !r.body) throw Error("HTTP " + r.status);
@@ -170,6 +187,106 @@ export async function createUpdater(config, stream, prepare) {
   };
 }
 
+// The player uses one packaged BE4 profile. No caller-supplied URLs, identities
+// or selectors can cross this interface. The existing polling contract is kept.
+let downloads = null;
+export function bundleDownloads() { return downloads; }
+
+function bundleControls(worker, config, canActivate) {
+  let serial = 0, current, queued, closed = false, automatic = config.bundleManual !== true;
+  let state = Object.freeze({phase:"idle", active:0, prefetched:false});
+  const listeners = new Set();
+  function notify(next) {
+    state = Object.freeze(next);
+    for (const fn of [...listeners]) {
+      try { fn(state); } catch { /* UI observers are isolated from the player. */ }
+    }
+  }
+  function start() {
+    if (current || !queued) return;
+    current = queued;
+    queued = undefined;
+    const {id, mode} = current;
+    try {
+      if (closed || !canActivate()) throw Error("BE4 renderer unavailable");
+      worker.postMessage({...config, bundleRequest:id, bundleMode:mode});
+    } catch (error) {
+      receive({bundleDone:id, status:{phase:"error", mode, error:error.message}});
+    }
+  }
+  function interrupt() {
+    if (!current || current.cancelling || current.committing) return false;
+    current.cancelling = true;
+    worker.postMessage({bundleCancel:current.id});
+    return true;
+  }
+  function clearQueue() {
+    if (!queued) return;
+    queued.resolve(Object.freeze({phase:"cancelled", mode:queued.mode, active:state.active}));
+    queued = undefined;
+  }
+  function submit(mode) {
+    if (closed) return Promise.resolve(state);
+    if (queued?.mode === mode) return queued.promise;
+    if (current?.mode === mode && !current.cancelling && !queued) return current.promise;
+    clearQueue();
+    let resolve;
+    const promise = new Promise(done=>{ resolve=done; });
+    queued = {id:++serial, mode, promise, resolve};
+    interrupt();
+    start();
+    return promise;
+  }
+  function receive({bundleStatus, bundleDone, status}) {
+    if (!current || (bundleDone || bundleStatus) !== current.id) return;
+    if (!bundleDone) {
+      current.committing = status.phase === "committing";
+      notify(status);
+      return;
+    }
+    const finished = current;
+    current = undefined;
+    notify(status);
+    finished.resolve(Object.freeze(status));
+    start();
+  }
+  const api = Object.freeze({
+    get status() { return state; },
+    get automatic() { return automatic; },
+    subscribe(fn) {
+      if (typeof fn !== "function") throw TypeError("Expected a BE4 progress listener");
+      if (!closed) listeners.add(fn);
+      try { fn(state); } catch { /* Observers cannot interrupt the download. */ }
+      return () => listeners.delete(fn);
+    },
+    prefetch() { automatic = false; return submit("prefetch"); },
+    activate() { automatic = false; return submit("activate"); },
+    update() { automatic = false; return submit("update"); },
+    cancel() {
+      automatic = false;
+      const pending = !!queued;
+      clearQueue();
+      return interrupt() || pending;
+    },
+    resume() { automatic = true; return submit("auto"); },
+  });
+  return {
+    api, receive,
+    boot() { submit(automatic && !document.hidden ? "auto" : "restore"); },
+    poll() { if (automatic && !current && !queued && !closed) submit("auto"); },
+    close() {
+      closed = true;
+      automatic = false;
+      clearQueue();
+      notify({...state, phase:"error", error:"BE4 worker unavailable"});
+      current?.resolve(state);
+      current = undefined;
+      listeners.clear();
+      if (downloads === api) downloads = null;
+    },
+  };
+}
+
 export async function watchUpdates(config, applyColor, prepareScene, prepareTexture, prepareAudio, prepareSettings,
                                    canActivate=()=>true) {
   if (!config) return;
@@ -185,13 +302,13 @@ export async function watchUpdates(config, applyColor, prepareScene, prepareText
     // Even a settings-only release may need a fresh Wang emitter.
     if (reuse) return prepareSettings(version,speed,particles,true);
     const finishAudio = prepareAudio(version, audio);
-    const finishScene = await prepareScene(version, scene, cold);
-    let finishTexture,finishSettings;
+    let finishScene,finishTexture,finishSettings;
     try {
+      finishScene = await prepareScene(version, scene, cold);
       finishTexture = await prepareTexture(version, texture);
       if (config.applicationId) finishSettings=prepareSettings(version,speed,particles,false);
     } catch (err) {
-      finishScene(false);
+      finishScene?.(false);
       finishTexture?.(false);
       finishAudio(false);
       throw err;
@@ -206,15 +323,21 @@ export async function watchUpdates(config, applyColor, prepareScene, prepareText
       if (accepted) applyColor(version, color);
     };
   }
-  let worker, ready, abortBundle, stopped=false;
+  let worker, ready, abortBundle, controls, timer, stopped=false;
   const boot=config.bundle && config.applicationId ? new Promise(resolve=>{ready=resolve;}) : undefined;
   try {
     worker = new Worker(new URL("./scene-worker.mjs", import.meta.url), {
       type:"module", name:config.applicationId ?? "BlackEngine",
     });
+    if (config.bundle) {
+      controls = bundleControls(worker, config, canActivate);
+      downloads = controls.api;
+    }
     function stopWorker() {
       if (config.bundle && !stopped) {
         stopped=true;
+        clearInterval(timer);
+        controls.close();
         worker.terminate();
         abortBundle?.();
         console.warn("BE4 worker unavailable; cache status unknown, no pending generation activated");
@@ -223,7 +346,8 @@ export async function watchUpdates(config, applyColor, prepareScene, prepareText
     }
     worker.addEventListener("error",stopWorker);
     worker.addEventListener("messageerror",stopWorker);
-    worker.onmessage = async ({data, ports:[reply]}) => {
+    worker.onmessage = async ({data, ports:[reply]=[]}) => {
+      if (data.bundleStatus || data.bundleDone) { controls?.receive(data); return; }
       if (data.noCache) { ready?.(); return; }
       try {
         const prepare = config.bundle ? prepareBundle :
@@ -272,10 +396,12 @@ export async function watchUpdates(config, applyColor, prepareScene, prepareText
     if (stopped || !canActivate()) { ready?.(); return; }
     if (document.hidden) return;
     checkColor?.();
-    worker?.postMessage(config);
+    if (controls) controls.poll();
+    else worker?.postMessage(config);
   }
-  if (document.hidden && boot) document.addEventListener("visibilitychange",poll,{once:true});
+  if (controls) controls.boot();
   else poll();
-  setInterval(poll, 30000);
+  if (document.hidden && boot) document.addEventListener("visibilitychange",poll,{once:true});
+  timer = setInterval(poll, 30000);
   return boot;
 }
