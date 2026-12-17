@@ -34,6 +34,11 @@ switch ($Command.ToLower()) {
         & "$scripts/import-table.ps1" -Workbook $Rest[0] -Sheet $Rest[1]
     }
     { $_ -in 'preview','cui' } {
+        if($Rest.Count -and $Rest[0] -eq 'mix'){
+            if($Rest.Count -lt 2){throw 'Usage: be cui mix bgm=FILE.wav [voice=FILE.wav ...] [seek=MS] [span=MS] [out=NEW.wav] [project=DIR]'}
+            & "$scripts/mix.ps1" -Commands @($Rest | Select-Object -Skip 1) -JsonLines:($Command -eq 'cui')
+            return
+        }
         $mode='material';$model='';$clip='';$offset=0
         if($Rest.Count){$mode=$Rest[0];$offset=1}
         if($mode -in 'model','animation','audio' -and $Rest.Count -gt 1){$model=$Rest[1];$offset=2}
@@ -84,6 +89,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <goals [open|all|json]|table WORKBOOK.xlsx SHEET|preview|cui [material|model OBJ|animation OBJ CLIP|audio FILE.wav] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|test|render [mode]|pack|shots|verify-shots|status>"
+        "usage: be <goals [open|all|json]|table WORKBOOK.xlsx SHEET|preview|cui [material|model OBJ|animation OBJ CLIP|audio FILE.wav|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|test|render [mode]|pack|shots|verify-shots|status>"
     }
 }

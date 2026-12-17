@@ -96,9 +96,9 @@ function Test-NestedHits([Collections.Generic.List[string]]$Hits) {
     }
 }
 function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$clientH=1080){
-    $expected='themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality','waveform','invalidwav','mono','groups','grouped'
+    $expected='themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality','waveform','invalidwav','mono','groups','grouped','meters'
     $snapshot=$null
-    if($Sprites){$expected='atlas','night','builtin','sound','tools'}
+    if($Sprites){$expected='atlas','night','builtin','sound','tools','noaudio'}
     $frame=0;$events=0;$passed=$false;$phase='idle'
     $draw=[Collections.Generic.List[string]]::new()
     $hits=[Collections.Generic.List[string]]::new()
@@ -109,6 +109,9 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
             elseif($line -cmatch '^@state (.+)$' -and !$snapshot -and $frame -eq $expected.Count){
                 $snapshot=$Matches[1]
                 $state=ConvertFrom-Json -InputObject $snapshot
+                if(!$Sprites -and (($state.audioSnapshot | ConvertTo-Json -Depth 6 -Compress) -cne $mixJson)){
+                    throw 'Audio monitor and probe differ'
+                }
                 $template=if($Sprites){'demo2d'}else{'demo3d'}
                 if($state.schema -cne 'blackengine.debug/1' -or $state.template -cne $template -or
                     !$state.panelsValid -or $state.panelCount -ne 2 -or $state.sceneDirty -or $state.gameDirty -or $state.playing -or $state.width -ne $clientW -or $state.height -ne $clientH -or
@@ -128,6 +131,22 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
             if($line -ceq '@hits'){$phase='hits'}else{$draw.Add($line)}
         }elseif($line -ceq '@end'){
             if($draw.Count -lt 60 -or $draw[0] -cne "size`t$clientW`t$clientH" -or $hits.Count -lt 15){throw "Incomplete frame: $name"}
+            if($name -in 'meters','noaudio'){
+                foreach($id in 'MonitorBack','MonitorReload','MonitorCopy','MonitorClose','MonitorPanel','MonitorBackdrop'){
+                    if(@($hits -cmatch "^$id\t").Count -ne 1){throw "Missing $id in audio diagnostics"}
+                }
+                if($name -eq 'meters'){
+                    foreach($id in 'MonitorTimeline','MonitorPrev','MonitorNext'){
+                        if(@($hits -cmatch "^$id\t").Count -ne 1){throw "Missing $id in audio timeline"}
+                    }
+                    foreach($key in 'bgm','sfx','narration','voice','master'){
+                        foreach($side in 'left','right'){
+                            $value=$mixSnapshot.tracks[$key][$side]
+                            if(!($draw -cmatch "\t$value$")){throw "Missing $key $side peak $value"}
+                        }
+                    }
+                }elseif(!($draw -cmatch '\tNo audio snapshot loaded$')){throw 'Expected an empty snapshot'}
+            }
             if($name -ceq 'tools'){
                 foreach($id in 'br:search','LogSearch','ResizeExtra1','ResizeExtra2','menu:Dock','menu:Dock1','menu:Dock2'){
                     if(@($hits -cmatch "^$id\t").Count -ne 1){throw "Expected one $id in $name"}
@@ -298,6 +317,17 @@ entry = "src/gui.wang"
     Copy-Item -LiteralPath "$project/assets/Signal.WAV" -Destination "$sprites/assets/Signal.WAV"
     [IO.File]::WriteAllText("$project/assets/Broken.wav",('not PCM ' * 8))
     $wavHash=(Get-FileHash -LiteralPath "$project/assets/Signal.WAV").Hash
+    $mixFrames=@(& "$editor/../scripts/mix.ps1" -JsonLines -Commands @(
+        "project=$project","bgm=$project/assets/Mono.wav","sfx=$project/assets/Signal.WAV",
+        "narration=$project/assets/Mono.wav","voice=$project/assets/Mono.wav",
+        "voice=$project/assets/Mono.wav","mic=$project/assets/Mono.wav","seek=100","span=500","out=$base/result.wav"))
+    if($mixFrames.Count -ne 25){throw 'Missing diagnostic blocks'}
+    $mixJson=$mixFrames[0]
+    $mixSnapshot=ConvertFrom-Json -InputObject $mixJson -AsHashtable
+    if($mixSnapshot.talkers -ne 2 -or !$mixSnapshot.ducking -or $mixSnapshot.tracks.master.left -ne 32768){
+        throw 'Expected two simultaneous talkers over ducked music and an overloaded master'
+    }
+    [IO.File]::WriteAllText("$project/theme-bad/Editor/audio-monitor.json",'{"schema":"blackengine.audio/1","owner":1}')
     $screens=@('1920x1080')
     if($Matrix){$screens+='2560x1440','3840x2088'}
     foreach($screen in $screens){

@@ -11,7 +11,7 @@ $report=[ordered]@{ok=$false;full=[bool]$Full;files=0;interpreter=0;native=0;ski
 # Reviewed test entry points. Adding a test to the directory is not approval
 # to execute it unattended. GUI probes are never selected by this command.
 $approved=@"
-active_geometry active_structure active_view ancestry asset-icons audio_peaks audio_player audio_range batch_edit branch_clipboard branch_structure
+active_geometry active_structure active_view ancestry asset-icons audio_peaks audio_player audio_range audio_snapshot batch_edit branch_clipboard branch_structure
 browser component_menu component_values console_interactions console damage_prefab damage_preview desktop_targets
 docktree tab_strip document empty_structure empty_view game_aspects game_frames group_drag group_mask hierarchy-rows identity
 inspector_rules inspector-search journal keyboard_bindings layouts lens linked_debug local marquee material_catalog

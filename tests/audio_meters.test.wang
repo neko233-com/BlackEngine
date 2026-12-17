@@ -1,0 +1,171 @@
+import "../src/audio/audio_system.wang" as audio;
+import "../src/audio/duplex.wang" as d;
+@version("1")
+
+fn pair(a:int64,b:int64)->List<int64> {
+    let values:List<int64> = List.New();
+    values.Push(a);values.Push(b);
+    return values;
+}
+fn levels(m:d.Duplex,name:string,left:int64,right:int64) {
+    AssertEq(d.peak(m,name,false),left);AssertEq(d.peak(m,name,true),right);
+}
+fn all(m:d.Duplex,value:int64) {
+    levels(m,"bgm",value,value);levels(m,"sfx",value,value);
+    levels(m,"narration",value,value);levels(m,"voice",value,value);
+    levels(m,"master",value,value);
+}
+fn signed(bytes:List<int64>,i:int32)->int64 {
+    let v=bytes.Get(i)+256*bytes.Get(i+1);
+    if v>=32768 {return v-65536;}
+    return v;
+}
+
+@test
+fn meters_are_optional_and_rejected_blocks_publish_no_old_samples() {
+    let m=d.create(1,4,3);let s=audio.AudioNew(1,2);
+    let h=d.open(m,7,"voice",false);
+    d.write(m,h,pair(99,-100));d.mix(m,s,2);all(m,-1);
+    d.metering(m,true);all(m,-1);
+    d.mix(m,s,2);all(m,0);
+    levels(m,"", -1,-1);levels(m,"Voice",-1,-1);
+    d.write(m,h,pair(45,-56));d.mix(m,s,1);levels(m,"voice",45,45);
+    d.metering(m,true);levels(m,"master",45,45);
+    AssertEq(d.mix(m,s,3).Len(),0);all(m,-1);
+    AssertEq(d.available(m,h),1);
+    d.mix(m,s,1);levels(m,"voice",56,56);
+    d.metering(m,false);all(m,-1);d.metering(m,true);all(m,-1);
+    d.mix(m,s,1);all(m,0);
+    AssertEq(d.mix(m,s,0).Len(),0);all(m,-1);
+    d.write(m,h,pair(12,43));d.mix(m,s,2);
+    Assert(d.close(m,h));all(m,-1);
+    d.mix(m,s,2);all(m,0);
+    d.dispose(m);d.dispose(m);d.metering(m,true);all(m,-1);
+    let bad=d.create(0,2,2);d.metering(bad,true);all(bad,-1);
+}
+
+@test
+fn clip_pan_bus_gain_duck_and_live_input_cancel_before_peak_detection() {
+    let m=d.create(4,2,2);let s=audio.AudioNew(2,2);
+    audio.AudioLoadClip(s,1,48000,pair(16000,-8000));
+    audio.AudioLoadClip(s,2,48000,pair(800,-1200));
+    let music=audio.AudioPlay(s,1,2,true);
+    let effect=audio.AudioPlay(s,2,1,true);
+    Assert(audio.AudioSetBusGain(s,2,16384));
+    Assert(audio.AudioSourceSetVolume(s,music,16384));
+    Assert(audio.AudioSourceSetPan(s,music,16384));
+    Assert(audio.AudioSourceSetPan(s,effect,-32768));
+    let a=d.open(m,1,"bgm",false);let b=d.open(m,2,"sfx",false);
+    let c=d.open(m,3,"narration",false);let v=d.open(m,4,"voice",false);
+    Assert(d.set_track(m,"bgm",16384,false));Assert(d.set_track(m,"sfx",16384,false));
+    Assert(d.set_duck(m,16384));
+    d.write(m,a,pair(-2000,1000));d.write(m,b,pair(-800,400));
+    d.write(m,c,pair(-50,20));d.write(m,v,pair(200,-80));
+    d.metering(m,true);
+    let pcm=d.mix(m,s,2);
+    Assert(m.ducking && m.talkers==2);
+    AssertEq(signed(pcm,0),150);AssertEq(signed(pcm,2),250);
+    AssertEq(signed(pcm,4),-460);AssertEq(signed(pcm,6),-110);
+    levels(m,"bgm",0,500);levels(m,"sfx",400,400);
+    levels(m,"narration",50,50);levels(m,"voice",200,200);
+    levels(m,"master",460,250);
+    Assert(d.set_track(m,"bgm",32768,true));all(m,-1);
+    Assert(d.set_track(m,"sfx",32768,true));d.mix(m,s,2);all(m,0);
+    AssertEq(m.stems.Len(),8);AssertEq(m.peaks.Len(),10);
+    var i:int32=0;
+    while i<m.stems.Len() {AssertEq(m.stems.Get(i),0);i+=1;}
+}
+
+@test
+fn stems_keep_headroom_but_master_matches_asymmetric_pcm_limits() {
+    let m=d.create(4,2,2);let s=audio.AudioNew(1,2);
+    d.metering(m,true);
+    let a=d.open(m,1,"voice",false);let b=d.open(m,2,"voice",false);
+    let c=d.open(m,3,"narration",false);let e=d.open(m,4,"narration",false);
+    d.write(m,a,pair(30000,-30000));d.write(m,b,pair(30000,-30000));
+    d.write(m,c,pair(400,-600));d.write(m,e,pair(-400,600));
+    let first=d.mix(m,s,1);
+    AssertEq(signed(first,0),32767);levels(m,"master",32767,32767);
+    levels(m,"voice",60000,60000);levels(m,"narration",0,0);
+    let second=d.mix(m,s,1);
+    AssertEq(signed(second,2),-32768);levels(m,"master",32768,32768);
+    AssertEq(m.clipped,4);AssertEq(audio.AudioClamped(s),4);
+    d.write(m,a,pair(32000,0));d.write(m,b,pair(-32000,300));
+    d.write(m,c,pair(800,-300));d.write(m,e,pair(-500,-300));
+    d.mix(m,s,2);levels(m,"voice",300,300);levels(m,"narration",600,600);
+    levels(m,"master",300,300);
+}
+
+@test
+fn microphone_meter_only_counts_audible_post_consent_samples() {
+    let m=d.create(1,4,2);let s=audio.AudioNew(1,2);
+    let mic=d.open(m,1,"voice",true);
+    d.metering(m,true);Assert(d.transmit(m,mic,true));
+    d.write(m,mic,pair(-1000,1000));d.mix(m,s,2);all(m,0);
+    AssertEq(d.network_sample(m,mic,0),-1000);Assert(d.speaking(m,mic));
+    d.write(m,mic,pair(2300,1900));Assert(d.monitor(m,mic,true));
+    d.write(m,mic,pair(900,-200));d.mix(m,s,2);all(m,0);
+    Assert(d.set_track(m,"voice",16384,false));
+    Assert(d.set_input(m,mic,16384,100,false));
+    d.mix(m,s,2);levels(m,"voice",225,225);levels(m,"master",225,225);
+    d.write(m,mic,pair(396,-396));d.mix(m,s,2);all(m,0);
+    AssertEq(d.energy(m,mic),9801);
+    d.write(m,mic,pair(400,-400));d.mix(m,s,2);levels(m,"voice",100,100);
+    Assert(d.monitor(m,mic,false));all(m,-1);
+    Assert(d.monitor(m,mic,true));d.write(m,mic,pair(500,-500));
+    d.mix(m,s,2);levels(m,"voice",125,125);
+    Assert(d.transmit(m,mic,false));all(m,-1);
+    d.write(m,mic,pair(400,-400));d.mix(m,s,2);levels(m,"voice",100,100);
+    Assert(d.set_input(m,mic,32768,0,true));all(m,-1);
+    d.mix(m,s,2);all(m,0);
+}
+
+fn clips()->audio.AudioSystem {
+    let s=audio.AudioNew(3,3);
+    audio.AudioLoadClip(s,5,48000,pair(1001,-32768));
+    audio.AudioLoadClip(s,6,48000,pair(-502,32767));
+    audio.AudioLoadClip(s,7,48000,pair(1111,2222));
+    let a=audio.AudioPlay(s,5,2,true);
+    let b=audio.AudioPlay(s,6,1,false);
+    Assert(audio.AudioPlay(s,7,0,true)>=0);
+    Assert(audio.AudioSourceSetPitch(s,a,49152));Assert(audio.AudioSourceSetPan(s,b,4357));
+    return s;
+}
+@test
+fn enabled_and_disabled_paths_emit_identical_pcm_and_stats() {
+    let a=clips();let b=clips();
+    let plain=d.create(1,3,3);let meter=d.create(1,3,3);
+    let x=d.open(plain,1,"bgm",false);let y=d.open(meter,1,"bgm",false);
+    d.metering(meter,true);
+    var pass:int32=0;
+    while pass<3 {
+        d.write(plain,x,pair(600,-31000));d.write(meter,y,pair(600,-31000));
+        let u=d.mix(plain,a,3-pass);let v=d.mix(meter,b,3-pass);
+        AssertEq(u.Len(),v.Len());AssertEq(v.Len(),4*(3-pass));
+        var i:int32=0;
+        while i<u.Len() {AssertEq(u.Get(i),v.Get(i));i+=1;}
+        AssertEq(audio.AudioStats(a),audio.AudioStats(b));
+        AssertEq(audio.AudioSourcePosition(a,0),audio.AudioSourcePosition(b,0));
+        AssertEq(plain.missing,meter.missing);AssertEq(plain.clipped,meter.clipped);
+        pass+=1;
+    }
+    all(plain,-1);
+    d.metering(meter,false);all(meter,-1);
+}
+
+@test
+fn direct_bus_zero_contributes_only_to_master_and_bad_scratch_is_rejected() {
+    let s=audio.AudioNew(1,2);let m=d.create(1,2,2);
+    audio.AudioLoadClip(s,1,48000,pair(3100,-4200));
+    let h=audio.AudioPlay(s,1,0,true);
+    Assert(audio.AudioSourceSetPan(s,h,-16384));
+    d.metering(m,true);d.mix(m,s,2);
+    levels(m,"master",4200,2100);levels(m,"bgm",0,0);levels(m,"sfx",0,0);
+    let scratch=pair(0,0);let peaks:List<int64> = List.New();
+    while peaks.Len()<10 {peaks.Push(55);}
+    let input=pair(1,2);
+    AssertEq(audio.AudioMixOverlayMetered(s,2,input,32768,32768,scratch,peaks).Len(),0);
+    AssertEq(audio.AudioLastCode(s),audio.AudioErrBadFramesCode());
+    AssertEq(audio.AudioMixCalls(s),1);AssertEq(audio.AudioSourcePosition(s,h),131072);
+    var i:int32=0;while i<10 {AssertEq(peaks.Get(i),0);i+=1;}
+}

@@ -60,6 +60,8 @@ pwsh -NoProfile -File ./editor/tools/render-ui-frame.ps1 -Trace build/replay-001
 | `groups` | 在 3D 工程检查 Project 和 Console 的两个搜索框、下方独立的 Console 分隔条 |
 | `grouped` | 查看项目扩展能否切换焦点到同屏 Console |
 | `tools` | 在 2D 工程检查 Project、Console 和扩展三组的独立菜单 |
+| `meters` | 对照 [F8 音频时间轴](../editor/docs/audio-monitor.md) 与 `demo3d.jsonl` 的 audioSnapshot、audioBlocks 和 audioTimeMs |
+| `noaudio` | 检查没有离线报告时的 2D 工程空状态 |
 
 ## 验收范围
 

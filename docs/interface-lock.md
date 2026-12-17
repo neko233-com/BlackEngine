@@ -1272,3 +1272,11 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - [audio_peaks](../editor/src/audio_peaks.wang) 提供 empty、inspect(index,data,size)、advance(index,blocks)、query(index,first,last,channel) 和 close。Index 借用不可变的文件快照指针，只拥有峰值树。查询成功时从 low 和 high 读取有符号极值。先关闭索引再释放源数据。
 - [audio_inspector](../editor/src/audio_inspector.wang) 的 view、select、refresh、tick、draw、event、drag、close 和 diagnostics 由工作区调用。选段和缩放见 [audio_range](../editor/docs/audio-range.md)。WinMM 播放和释放见 [audio_player](../editor/docs/audio-player.md)。`editor/tools/test-editor-contract.ps1 -WaveBudget` 使用纯内存样本验证索引上限。
 - blackengine.debug/1 在音频检查器打开或播放器待释放时提供 audioPreview。asset 是相对路径。rate 单位为 Hz。channels、frames 和 indexed 分别表示声道数、总采样帧和索引进度。first、last 表示可见范围，start、end 表示选段，均为左闭右开采样帧。head 是当前播放头或下次起点。ready、loop、playing、paused 和 pending 表示状态。error、outputError 和 releaseError 分开报告加载、播放和释放错误。
+
+### 4.88 多轨音频诊断与回放
+
+- [duplex](../src/audio/duplex.wang) 新增 metering(stream,on) 与 peak(stream,track,right)。默认关闭，未启用或读数失效返回 −1，静音返回 0。bgm、sfx、narration、voice 衡量当前块的限幅前峰值，master 为限幅后输出。各轨分别累积左右声道，详见[电平计量](audio-meters.md)。
+- audio_system.AudioMixOverlayMetered(system,frames,mono,music_q15,sfx_q15,stems,peaks) 复用调用方缓冲区。stems 为逐帧的四条单声道分轨贡献，peaks 按上述轨道顺序交错十个左右声道值。原混音接口保留。
+- [diagnostics](../src/audio/diagnostics.wang) 的 snapshot(session) 与 snapshot_with_errors(session,captureErrors,outputErrors) 返回 blackengine.audio/1 对象。设备错误 −1 表示没有采样。仅在控制线程按需构造 JSON。字段与隐私边界见[接口说明](audio-diagnostics.md)。
+- `be cui mix` 每 20 ms 输出一个 JSON 对象。active 按连接的 WAV 路数计，立体声算一路。工程内 Editor/audio-monitor.json 为单块对象或 blackengine.audio-series/1 紧凑对象，后者固定顺序为 schema、firstMs、blocks。数组含 2 至 500 个连续块，块号从 1 开始。报告上限 384 KiB，序列每块至多 1024 字节，单块独立报告至多 4096 字节。只允许规定字段。离线命令和时间轴见 [F8 音频诊断](../editor/docs/audio-monitor.md)。
+- [audio_snapshot](../editor/src/audio_snapshot.wang) 提供 valid、begin、loading、advance、decode。workspace.monitor_tick(state) 每次最多校验四块，完整通过后才可见。audio_monitor.draw(ui,zh,sample,source,timeline) 绘制数据，pick(ui,timeline) 返回所选下标或 −1。blackengine.debug/1 中的 audioSnapshot 为当前块，多块报告另含 audioTimeMs 和 audioBlocks。

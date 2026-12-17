@@ -16,6 +16,7 @@ pub class Duplex {
     block:int32; capacity:int32; duck:int64; ducking:bool; talkers:int32;
     dropped:int64; missing:int64; rejected:int64; clipped:int64; limited:int64;
     active:int32; closed:bool;
+    metered:bool; measured:bool; stems:List<int64>; peaks:List<int64>;
 }
 pub fn rate()->int64 {return 48000;}
 fn zeros(n:int32)->List<int64> {
@@ -33,10 +34,12 @@ fn track_id(name:string)->int32 {
 pub fn create(inputs:int32,ring:int32,block:int32)->Duplex {
     let d=new Duplex{inputs:List.New(),tracks:List.New(),mono:List.New(),empty:List.New(),
         block:block,capacity:ring,duck:16384,ducking:false,talkers:0,dropped:0,missing:0,
-        rejected:0,clipped:0,limited:0,active:0,closed:true};
+        rejected:0,clipped:0,limited:0,active:0,closed:true,
+        metered:false,measured:false,stems:List.New(),peaks:List.New()};
     if inputs<1 || inputs>32 || block<1 || block>4096 || ring<block || ring>96000 ||
         inputs*ring>1048576 {d.rejected=1;return d;}
     d.mono=zeros(block);
+    d.stems=zeros(block*4);d.peaks=zeros(10);
     while d.tracks.Len()<4 {d.tracks.Push(new Track{gain:32768,muted:false});}
     var i:int32=0;
     while i<inputs {
@@ -49,6 +52,27 @@ pub fn create(inputs:int32,ring:int32,block:int32)->Duplex {
     }
     d.closed=false;
     return d;
+}
+fn invalidate(d:Duplex) {
+    if !d.measured {return;}
+    d.measured=false;
+    var i:int32=0;
+    while i<10 {d.peaks.Set(i,0);i+=1;}
+}
+// No device permission or source routing changes. Enabling the meter never
+// exposes a previous block, even when this instance has been reused.
+pub fn metering(d:Duplex,on:bool) {
+    if d.closed || d.metered==on {return;}
+    invalidate(d);
+    d.metered=on;
+}
+pub fn peak(d:Duplex,track:string,right:bool)->int64 {
+    if d.closed || !d.metered || !d.measured {return -1;}
+    var id=track_id(track);
+    if track=="master" {id=4;}
+    if id<0 {return -1;}
+    if right {return d.peaks.Get(id*2+1);}
+    return d.peaks.Get(id*2);
 }
 fn index(d:Duplex,h:int64)->int32 {
     if h<=0 || d.closed {return -1;}
@@ -93,6 +117,7 @@ pub fn close(d:Duplex,h:int64)->bool {
     let i=index(d,h);
     if i<0 {return false;}
     let s=d.inputs.Get(i);
+    invalidate(d);
     wipe(s);s.owner=0;s.send=false;s.listen=false;s.microphone=false;
     if s.handle>9223372036854775743 {s.handle=0;}else{s.handle+=64;}
     d.active-=1;
@@ -100,6 +125,7 @@ pub fn close(d:Duplex,h:int64)->bool {
 }
 pub fn dispose(d:Duplex) {
     if d.closed {return;}
+    metering(d,false);d.peaks.Clear();d.stems.Clear();
     var i:int32=0;
     while i<d.inputs.Len() {wipe(d.inputs.Get(i));i+=1;}
     d.inputs.Clear();d.mono.Clear();d.tracks.Clear();
@@ -109,7 +135,7 @@ pub fn set_input(d:Duplex,h:int64,gain:int64,threshold:int64,muted:bool)->bool {
     let i=index(d,h);
     if i<0 || gain<0 || gain>32768 || threshold<0 || threshold>32768 {return false;}
     let s=d.inputs.Get(i);
-    if muted && !s.muted {wipe(s);}
+    if muted && !s.muted {wipe(s);invalidate(d);}
     s.gain=gain;s.threshold=threshold;s.muted=muted;
     return true;
 }
@@ -118,6 +144,7 @@ pub fn set_track(d:Duplex,name:string,gain:int64,muted:bool)->bool {
     if d.closed || bus<0 || gain<0 || gain>32768 {return false;}
     let track=d.tracks.Get(bus);
     if muted && !track.muted {
+        invalidate(d);
         var i:int32=0;
         while i<d.inputs.Len() {
             let s=d.inputs.Get(i);
@@ -140,7 +167,7 @@ pub fn monitor(d:Duplex,h:int64,enabled:bool)->bool {
     if i<0 {return false;}
     let s=d.inputs.Get(i);
     if !s.microphone {return false;}
-    if enabled!=s.listen {s.listen=enabled;s.listenSkip=s.used;}
+    if enabled!=s.listen {s.listen=enabled;s.listenSkip=s.used;invalidate(d);}
     return true;
 }
 pub fn transmit(d:Duplex,h:int64,enabled:bool)->bool {
@@ -148,7 +175,10 @@ pub fn transmit(d:Duplex,h:int64,enabled:bool)->bool {
     if i<0 {return false;}
     let s=d.inputs.Get(i);
     if !s.microphone {return false;}
-    if enabled!=s.send {s.send=enabled;s.sendSkip=s.used;s.sendFrom=s.size;}
+    if enabled!=s.send {
+        s.send=enabled;s.sendSkip=s.used;s.sendFrom=s.size;
+        if !enabled {invalidate(d);}
+    }
     return true;
 }
 fn advance(s:Input,capacity:int32) {
@@ -240,6 +270,7 @@ fn drain(d:Duplex,s:Input,n:int32) {
 // simultaneous talkers and music ducking independent of slot order.
 pub fn mix(d:Duplex,system:audio.AudioSystem,frames:int32)->List<int64> {
     if d.closed || frames<1 || frames>d.block || frames>system.max_frames {
+        invalidate(d);
         d.rejected+=1;return d.empty;
     }
     d.talkers=0;d.ducking=false;
@@ -262,13 +293,29 @@ pub fn mix(d:Duplex,system:audio.AudioSystem,frames:int32)->List<int64> {
                 var value=s.tap.Get(j);
                 if s.track==0 {value=value*music/32768;}
                 d.mono.Set(j,d.mono.Get(j)+value);
+                if d.metered {
+                    let slot=j*4+s.track;
+                    d.stems.Set(slot,d.stems.Get(slot)+value);
+                }
                 j+=1;
             }
         }
         i+=1;
     }
     let before=audio.AudioClamped(system);
-    let out=audio.AudioMixOverlay(system,frames,d.mono,gain(d,0)*music/32768,gain(d,1));
+    let bgm=gain(d,0)*music/32768;
+    let sfx=gain(d,1);
+    var out=d.empty;
+    if d.metered {
+        out=audio.AudioMixOverlayMetered(system,frames,d.mono,bgm,sfx,d.stems,d.peaks);
+        // Only peak magnitudes persist. Clear signed scratch here so the
+        // next block always starts at zero, even across shorter callbacks.
+        i=0;
+        while i<frames*4 {d.stems.Set(i,0);i+=1;}
+        d.measured=out.Len()==frames*4;
+    } else {
+        out=audio.AudioMixOverlay(system,frames,d.mono,bgm,sfx);
+    }
     d.clipped+=audio.AudioClamped(system)-before;
     return out;
 }

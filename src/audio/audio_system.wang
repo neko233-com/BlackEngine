@@ -465,6 +465,36 @@ pub fn AudioMix(s: AudioSystem, frames: int64) -> List<int64> {
 // multipliers apply only to this block and never overwrite saved bus gains.
 pub fn AudioMixOverlay(s:AudioSystem,frames:int64,mono:List<int64>,
                        music_q15:int64,sfx_q15:int64)->List<int64> {
+    return mix_block(s,frames,mono,music_q15,sfx_q15,false,s.silence,s.silence);
+}
+
+// Duplex supplies four signed mono stems per frame, post-gain and post-duck.
+// They describe the overlay already in mono; they never feed the output again.
+// The caller owns separate, preallocated buffers. Peaks are L/R pairs in
+// music, effects, narration, voice and post-limiter master order.
+pub fn AudioMixOverlayMetered(s:AudioSystem,frames:int64,mono:List<int64>,
+                              music_q15:int64,sfx_q15:int64,
+                              stems:List<int64>,peaks:List<int64>)->List<int64> {
+    var i:int32=0;
+    while i<10 && i<peaks.Len() {peaks.Set(i,0);i+=1;}
+    if frames<1 || frames>s.max_frames || frames>stems.Len()/4 ||
+       mono.Len()<frames || peaks.Len()!=10 {
+        sys_err(s,AUDIO_ERR_BAD_FRAMES,"audio: invalid metering buffers or frame count");
+        s.out_bytes.Clear();
+        return s.out_bytes;
+    }
+    return mix_block(s,frames,mono,music_q15,sfx_q15,true,stems,peaks);
+}
+
+fn measure(peaks:List<int64>,index:int32,sample:int64) {
+    var magnitude=sample;
+    if magnitude<0 {magnitude=0-magnitude;}
+    if magnitude>peaks.Get(index) {peaks.Set(index,magnitude);}
+}
+
+fn mix_block(s:AudioSystem,frames:int64,mono:List<int64>,
+             music_q15:int64,sfx_q15:int64,metered:bool,
+             stems:List<int64>,peaks:List<int64>)->List<int64> {
     var n = frames;
     if n <= 0 {
         sys_err(s, AUDIO_ERR_BAD_FRAMES, "audio: frame count must be positive");
@@ -490,6 +520,8 @@ pub fn AudioMixOverlay(s:AudioSystem,frames:int64,mono:List<int64>,
     while f < n {
         var acc_l: int64 = 0;
         var acc_r: int64 = 0;
+        var music_l:int64=0;var music_r:int64=0;
+        var effects_l:int64=0;var effects_r:int64=0;
         if overlay {
             acc_l=Math.Imax(-1048576,Math.Imin(1048576,mono.Get(f as int32)));
             acc_r=acc_l;
@@ -527,8 +559,14 @@ pub fn AudioMixOverlay(s:AudioSystem,frames:int64,mono:List<int64>,
                         var g = q15_mul(s.bus_gain.Get(src.bus as int32), src.volume);
                         if src.bus==2 && music_q15!=PCM_ONE {g=q15_mul(g,music_q15);}
                         if src.bus==1 && sfx_q15!=PCM_ONE {g=q15_mul(g,sfx_q15);}
-                        acc_l = acc_l + sample * pl * g / (PCM_ONE * PCM_ONE);
-                        acc_r = acc_r + sample * pr * g / (PCM_ONE * PCM_ONE);
+                        let left = sample * pl * g / (PCM_ONE * PCM_ONE);
+                        let right = sample * pr * g / (PCM_ONE * PCM_ONE);
+                        acc_l += left;
+                        acc_r += right;
+                        if metered {
+                            if src.bus==2 {music_l+=left;music_r+=right;}
+                            if src.bus==1 {effects_l+=left;effects_r+=right;}
+                        }
                         src.position = pos + src.pitch;
                     }
                 }
@@ -537,8 +575,21 @@ pub fn AudioMixOverlay(s:AudioSystem,frames:int64,mono:List<int64>,
         }
         if acc_l < PCM_MIN || acc_l > PCM_MAX { s.clamped_total += 1; }
         if acc_r < PCM_MIN || acc_r > PCM_MAX { s.clamped_total += 1; }
-        push_i16(s.out_bytes, clamp16(acc_l));
-        push_i16(s.out_bytes, clamp16(acc_r));
+        let out_l=clamp16(acc_l);let out_r=clamp16(acc_r);
+        if metered {
+            let base=f as int32;
+            let music=stems.Get(base*4);
+            let effects=stems.Get(base*4+1);
+            let narration=stems.Get(base*4+2);
+            let voice=stems.Get(base*4+3);
+            measure(peaks,0,music+music_l);measure(peaks,1,music+music_r);
+            measure(peaks,2,effects+effects_l);measure(peaks,3,effects+effects_r);
+            measure(peaks,4,narration);measure(peaks,5,narration);
+            measure(peaks,6,voice);measure(peaks,7,voice);
+            measure(peaks,8,out_l);measure(peaks,9,out_r);
+        }
+        push_i16(s.out_bytes,out_l);
+        push_i16(s.out_bytes,out_r);
         f += 1;
     }
     s.mix_calls += 1;
