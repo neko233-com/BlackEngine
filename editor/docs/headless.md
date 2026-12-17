@@ -1,15 +1,17 @@
 # 无窗口验证
 
-从 Editor 根目录运行；仅用于已审查的本地源码和 Wang CLI。默认取同级 Wang 的 release CLI，或使用已配置的 `WANG_EXE`。
+从 `editor/` 运行，只使用已审查的本地源码和 Wang CLI。默认按仓库的 `Get-Wang` 解析编译器，可通过 `WANG_EXE` 或 `-Wang` 指定。日常验证只选受改动影响的单元。
 
 ```powershell
-pwsh -NoProfile -File tools/verify-headless.ps1
-pwsh -NoProfile -File tools/verify-headless.ps1 -Full
+pwsh -NoProfile -File tools/verify-headless.ps1 -Only 'tab_strip:drag_scroll'
+pwsh -NoProfile -File tools/verify-headless.ps1 -Only 'tab_strip,docktree:group_merge'
 ```
 
-默认检查 Scene、透视镜头和 Game 镜头三个单元文件。全量检查 `tests/` 下的已审查 `*.test.wang`，清单改变则停止；新增文件时先检查测试及其依赖没有 GUI、弹窗、外部进程、输入或真实工程副作用，再维护脚本的 `$approved`。脚本会拦截常见窗口调用和工程构建钩子，但不是不可信代码的沙箱。
+`-Only` 接受逗号分隔的已审核文件名，省略 `tests/` 和 `.test.wang`。每次最多 16 个文件，每个文件限一次，在冒号后可指定测试函数名子串，只用 ASCII 字母、数字和下划线。首例只测标签拖动滚动，次例运行标签条文件和停靠树的分组合并用例。不接受路径、通配符、空项、未审核文件和无匹配的筛选条件。独立的纯单元可在缺少私有 GUI 时执行，无法证明窗口行为。
 
-两种模式都只调用 `wang test --strict` 的解释器和原生后端。标准输出为单行 JSON，`logs` 指向独立的 `build/headless-…/`；先检查退出码和 `ok`，出错时只看对应的 `interpreter.log` 或 `native.log`。任一后端无结果、失败、跳过、不支持或两端计数不一致均不能算通过。
+无参数时保留 Scene、透视镜头和 Game 镜头三个单元文件。只有用户明确要求全量时才用 `-Full`，不能与 `-Only` 并用。全量检查 `tests/` 下的已审查 `*.test.wang`，清单改变则停止。新增文件时先检查测试及其依赖没有 GUI、弹窗、外部进程、输入或真实工程副作用，再维护脚本的 `$approved`。脚本会拦截常见窗口调用和工程构建钩子，只适用于可信代码。
+
+脚本调用 `wang test --strict --quiet` 的解释器和原生后端。标准输出为单行 JSON，`ms` 是脚本用时，`-Only` 共享一次守护进程，临时配置在退出时释放，`logs` 为空，先检查退出码、`ok` 和错误摘要。其他模式的 `logs` 指向独立的 `build/headless-…/`。任一后端无结果、失败、跳过、不支持或两端计数不一致均不能算通过。
 
 ## 音频素材和索引预算
 

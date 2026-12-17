@@ -1,0 +1,102 @@
+#requires -Version 7.7
+# One path convention for planning and staging. Resolve quoted Wang imports
+# relative to the module, including tests under nested fixture directories.
+function Get-BeImports([string]$Root,[string]$Path) {
+    $file=[IO.Path]::Combine($Root,$Path)
+    $body=[IO.File]::ReadAllText($file)
+    foreach ($hit in [regex]::Matches($body,'(?m)^[ \t]*import\s+"([^"\r\n]+\.wang)"')) {
+        $full=[IO.Path]::GetFullPath($hit.Groups[1].Value,[IO.Path]::GetDirectoryName($file))
+        $rel=[IO.Path]::GetRelativePath($Root,$full).Replace('\','/')
+        if ($rel -cnotmatch '^(src|tests)/') { throw "Import outside engine inputs in $Path" }
+        $rel
+    }
+}
+
+function Copy-BeFocusedInputs([string]$Root,[string]$Destination,[string[]]$Tests) {
+    $files=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $pending=[Collections.Generic.Queue[string]]::new()
+    foreach ($test in $Tests) { $pending.Enqueue("tests/$test") }
+    while ($pending.Count) {
+        $path=$pending.Dequeue()
+        if (!$files.Add($path)) { continue }
+        $from=[IO.Path]::Combine($Root,$path)
+        $to=[IO.Path]::Combine($Destination,$path)
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($to))
+        [IO.File]::Copy($from,$to)
+        foreach ($dep in Get-BeImports $Destination $path) { $pending.Enqueue($dep) }
+    }
+    # Preserve non-Wang fixtures and helper scripts, never follow directory links.
+    $opts=[IO.EnumerationOptions]::new()
+    $opts.RecurseSubdirectories=$true
+    $opts.IgnoreInaccessible=$false
+    $opts.AttributesToSkip=[IO.FileAttributes]::ReparsePoint
+    foreach ($folder in 'tests','src') {
+        foreach ($file in [IO.Directory]::EnumerateFiles("$Root/$folder",'*',$opts)) {
+            if ($file.EndsWith('.wang',[StringComparison]::OrdinalIgnoreCase)) { continue }
+            $dest=[IO.Path]::Combine($Destination,[IO.Path]::GetRelativePath($Root,$file))
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
+            [IO.File]::Copy($file,$dest)
+        }
+    }
+}
+
+function Get-BeEnginePlan([string]$Root,[string[]]$Paths) {
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    if (!$Paths.Count) {
+        . "$PSScriptRoot/sync-main.ps1"
+        $git=Get-BeSyncGit
+        Push-Location $Root
+        try {
+            $Paths=@(foreach ($argsList in @(
+                @('diff','--name-only','--no-renames','HEAD','--','src','tests'),
+                @('ls-files','--others','--exclude-standard','--','src','tests')
+            )) {
+                (Invoke-BeSyncTool $git $argsList) -split '\r?\n' | Where-Object { $_ -cmatch '\.wang$' }
+            })
+        } finally { Pop-Location }
+    }
+    $changes=@($Paths | ForEach-Object {
+        $path=$_.Replace('\','/') -replace '^\./',''
+        if ($path -cnotmatch '^(src|tests)/(?:[\w-]+/)*[\w.-]+\.wang\z') { throw "Invalid engine module: $path" }
+        $path
+    } | Sort-Object -Unique)
+    $reverse=@{}
+    if ($changes.Count) {
+        $opts=[IO.EnumerationOptions]::new()
+        $opts.RecurseSubdirectories=$true
+        $opts.IgnoreInaccessible=$false
+        $opts.AttributesToSkip=[IO.FileAttributes]::ReparsePoint
+        foreach ($folder in 'src','tests') {
+            foreach ($file in [IO.Directory]::EnumerateFiles("$Root/$folder",'*.wang',$opts)) {
+                $path=[IO.Path]::GetRelativePath($Root,$file).Replace('\','/')
+                foreach ($dep in Get-BeImports $Root $path) {
+                    if (!$reverse.ContainsKey($dep)) { $reverse[$dep]=[Collections.Generic.List[string]]::new() }
+                    $reverse[$dep].Add($path)
+                }
+            }
+        }
+    }
+    $targets=@{}
+    $missing=@(foreach ($changed in $changes) {
+        $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $queue=[Collections.Generic.Queue[string]]::new()
+        $queue.Enqueue($changed)
+        $found=$false
+        while ($queue.Count) {
+            $path=$queue.Dequeue()
+            if (!$seen.Add($path)) { continue }
+            if ($path.EndsWith('.test.wang') -and [IO.File]::Exists("$Root/$path")) {
+                $found=$true
+                # FramePool is the only frame animation consumer of ObjectPool.
+                # Any independent change to this suite or its renderer wins.
+                if ($changed -eq 'src/core/object_pool.wang' -and $path -eq 'tests/frame_anim.test.wang') {
+                    if (!$targets.ContainsKey($path)) { $targets[$path]=':frame_pool' }
+                } else { $targets[$path]='' }
+            }
+            foreach ($caller in $reverse[$path]) { $queue.Enqueue($caller) }
+        }
+        if (!$found) { $changed }
+    })
+    $tests=@(foreach ($key in ($targets.Keys|Sort-Object)) { $key+$targets[$key] })
+    [ordered]@{scope='engine';changed=$changes;tests=$tests;unmatched=$missing;ms=$timer.ElapsedMilliseconds}
+}

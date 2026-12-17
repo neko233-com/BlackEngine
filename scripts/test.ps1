@@ -18,18 +18,28 @@ if ($NativeOnly -and $VerifyDemoShots) { throw 'Demo verification requires both 
 if ($SkipNative -and ($RequireNativeCoverage -or $VerifyDemoShots -or $NativeOnly)) {
     throw 'Native coverage and external demo rendering require the native toolchain'
 }
+$timer=[Diagnostics.Stopwatch]::StartNew()
+$cases=[ordered]@{}
 $selected = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 if ($PSBoundParameters.ContainsKey('TestFile')) {
     if (!$TestFile.Count -or $VerifyDemoShots) { throw 'Select test files without demo verification' }
-    foreach ($name in $TestFile) {
+    if ($TestFile.Count -gt 16) { throw 'Select up to 16 related engine test files per run' }
+    foreach ($entry in $TestFile) {
+        $name,$filter=$entry.Split(':',2)
+        if ($entry.Contains(':') -and ($filter -cnotmatch '^[A-Za-z_][A-Za-z0-9_]{0,127}\z' -or $NativeOnly -or $SkipNative)) {
+            throw 'Use a nonempty function substring with both backends'
+        }
+        if ($name -cmatch '^[A-Za-z_][A-Za-z0-9_-]*\z') { $name="tests/$name.test.wang" }
         $file = ($name -replace '\\','/') -replace '^\./',''
         if ($file -cnotmatch '\Atests/(?:[\w-]+/)*[\w.-]+\.test\.wang\z' -or
             !(Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf)) {
             throw "Expected an existing tests/*.test.wang file: $name"
         }
-        [void]$selected.Add($file.Substring(6))
+        $key=$file.Substring(6)
+        if (!$selected.Add($key)) { throw "Duplicate test file: $key" }
+        $cases[$key]=$filter
     }
-    "Selected engine tests: $($selected -join ', ')"
+    . "$PSScriptRoot/test-focused.ps1"
 }
 $wang = Get-Wang
 
@@ -65,22 +75,16 @@ try {
     @('[init]','defaultBranch = main','[gc]','auto = 0','[maintenance]','auto = false','[core]','fsmonitor = false') |
         Set-Content -LiteralPath $env:GIT_CONFIG_GLOBAL -Encoding ascii
     $suiteDir = New-Item -ItemType Directory -Path (Join-Path $run.FullName 'build-suite')
-    foreach ($item in 'wang.toml','README.md','src') {
-        Copy-Item -LiteralPath (Join-Path $root $item) -Destination $suiteDir.FullName -Recurse
+    foreach ($item in 'wang.toml','README.md') {
+        [IO.File]::Copy((Join-Path $root $item),(Join-Path $suiteDir.FullName $item))
     }
     if ($selected.Count) {
-        # Keep non-test helpers and fixtures at their original relative paths.
-        $testsDir = Join-Path $root 'tests'
-        $target = Join-Path $suiteDir.FullName 'tests'
-        foreach ($file in Get-ChildItem -LiteralPath $testsDir -File -Recurse -Force) {
-            $rel = [IO.Path]::GetRelativePath($testsDir,$file.FullName).Replace('\','/')
-            if ($rel.EndsWith('.test.wang',[StringComparison]::OrdinalIgnoreCase) -and !$selected.Contains($rel)) { continue }
-            $dest = Join-Path $target $rel
-            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
-            [IO.File]::Copy($file.FullName,$dest)
-        }
+        . "$PSScriptRoot/test-impact.ps1"
+        Copy-BeFocusedInputs $root $suiteDir.FullName @($selected)
     } else {
-        Copy-Item -LiteralPath (Join-Path $root 'tests') -Destination $suiteDir.FullName -Recurse
+        foreach ($item in 'src','tests') {
+            Copy-Item -LiteralPath (Join-Path $root $item) -Destination $suiteDir.FullName -Recurse
+        }
     }
     Push-Location $suiteDir.FullName
     $entered = $true
@@ -95,6 +99,10 @@ try {
     $expectedCount = $pending.Count
     if (!$expectedCount) { throw 'No engine tests found' }
 
+    if ($selected.Count -and !$SkipNative -and !$NativeOnly) {
+        Invoke-BeFocusedSuite $wang $cases $Jobs $TimeoutSeconds $timer
+        return
+    }
     foreach ($suite in 'interpreter', 'native') {
         if ($NativeOnly -and $suite -eq 'interpreter') { continue }
         $arguments = @('test', 'tests', '-j', "$Jobs")

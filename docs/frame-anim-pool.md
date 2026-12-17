@@ -41,7 +41,7 @@ AssertEq(objpool.ObjectIsActive(p, second), true);
 - 序号仅在原池实例内有效。热重载时若重建池，应取消旧回调，避免拿旧序号查询新池。并发访问需要调用方同步。
 - `IntPool`、`ImagePool` 和 `FramePool` 从 `.slots` 取得同一套校验。同步代码仍可用原有槽号接口，按槽号释放不会检查序号。
 - 调优时可读取 `ObjectPeakUsed` 观察同时占用峰值，`ObjectFullCount` 统计池满时的申请失败，`ObjectStaleCount` 统计因序号失效拒绝的释放。只读校验不累计失败。
-- 运行 `pwsh -NoProfile -File ./tools/be.ps1 test tests/object_pool.test.wang tests/frame_anim.test.wang` 验证晚到回调、跨槽误用、压实和序号上限。
+- 运行 `pwsh -NoProfile -File ./tools/be.ps1 test object_pool frame_anim:frame_pool` 验证晚到回调、跨槽误用、压实和序号上限。
 
 ## 2. frame_anim — 帧推进与出图
 
@@ -62,10 +62,10 @@ AssertEq(objpool.ObjectIsActive(p, second), true);
 
 ## 4. 验证
 
-在仓库根目录运行下列命令，覆盖对象池和帧动画的解释器与原生测试。构建和测试都由进程守护脚本管理。
+在仓库根目录运行下列命令，覆盖对象池和帧动画池的解释器与原生测试。构建和测试都由进程守护脚本管理。
 
 ```powershell
-pwsh -NoProfile -File ./tools/be.ps1 test tests/object_pool.test.wang tests/frame_anim.test.wang
+pwsh -NoProfile -File ./tools/be.ps1 test object_pool frame_anim:frame_pool
 ```
 
 原有帧动画及复用用例的记录（2026-12-11）

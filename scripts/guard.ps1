@@ -34,7 +34,18 @@ if ($RunChild) {
             [Console]::Error.WriteLine("BlackEngine child timed out after $($request.timeout)s")
             exit 124
         }
-        exit $child.ExitCode
+        if ($child.ExitCode -ne 0 -or !$request.testQueue) { exit $child.ExitCode }
+        # One short-lived job parent for a bounded sequence of isolated Wang
+        # tests. The outer watchdog keeps a single deadline across the queue.
+        foreach ($test in $request.testQueue) {
+            $child.Dispose()
+            $info.ArgumentList.Clear()
+            foreach ($arg in $test.argv) { $info.ArgumentList.Add($arg) }
+            $child = [Diagnostics.Process]::Start($info)
+            if (!$child.WaitForExit($request.timeout * 1000)) { exit 124 }
+            if ($child.ExitCode -ne 0) { exit $child.ExitCode }
+        }
+        exit 0
     } finally {
         if ($stream) { $stream.Dispose() }
         if ($child) { $child.Dispose() }
@@ -248,10 +259,21 @@ function Invoke-BeProcess {
         [ValidateRange(1, 86400)][int]$TimeoutSeconds = 300,
         [ValidateRange(1, 2147483647)][int]$MinFreeMiB = 2048,
         [string]$InputFile,
-        [string]$ErrorFile
+        [string]$ErrorFile,
+        [object[]]$TestQueue
     )
     $ErrorActionPreference = 'Stop'
     if (!$IsWindows) { throw 'BlackEngine process guard requires Windows and pwsh 7.7+' }
+    if ($TestQueue) {
+        if ($InputFile -or $TestQueue.Count -gt 31 -or !$ArgumentList.Count -or $ArgumentList[0] -cne 'test') {
+            throw 'Expected up to 32 test commands without stdin'
+        }
+        foreach ($test in $TestQueue) {
+            if ($test.argv -isnot [array] -or !$test.argv.Count -or $test.argv[0] -cne 'test') {
+                throw 'Invalid test queue entry'
+            }
+        }
+    }
     if ($InputFile) {
         $inputItem=Get-Item -LiteralPath $InputFile -ErrorAction Stop
         if ($inputItem -isnot [IO.FileInfo]) { throw "Expected a regular file: $InputFile" }
@@ -284,8 +306,9 @@ function Invoke-BeProcess {
         }
         $info.KillOnParentExit = $true
         $info.WorkingDirectory = $PWD.Path
-        $info.Environment['BE_CHILD_REQUEST'] = ConvertTo-Json -Compress -InputObject @{
+        $info.Environment['BE_CHILD_REQUEST'] = ConvertTo-Json -Compress -Depth 5 -InputObject @{
             exe = $FilePath; argv = $ArgumentList; timeout = $TimeoutSeconds; inputFile = $InputFile
+            testQueue = $TestQueue
         }
         foreach ($key in 'TEMP','TMP','TMPDIR') { $info.Environment[$key] = $run.FullName }
         $info.RedirectStandardOutput = $true

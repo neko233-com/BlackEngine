@@ -1,5 +1,12 @@
 # AGENTS.md —— BlackEngine
 
+## 快速开发入口
+
+- 开工运行 `pwsh -NoProfile -File ./tools/be.ps1 dev`，仅同步私有 main 并按本地引擎改动选择测试。只同步用 `sync`。同步失败先看错误，不清理用户修改，不切分支。循环内不重复联网。
+- 局部改动优先 `test 模块名:函数名子串`，编辑器纯单元用 `unit 单元名:函数名子串`。先用 `impact` 确认引擎影响范围。纯文档和脚本不触发引擎全量。详见[快速开发](docs/fast-dev.md)。
+- 沿用 [.opencode/skills/caveman](.opencode/skills/caveman/SKILL.md) 精简沟通。先看一行 JSON，成功只报范围、耗时、结果，失败只取相关尾部。保留关键风险、实际未验证项与必要授权信息。
+- 用户授权推送后，检查差异并提交本次文件，工作区干净时用 `pwsh -NoProfile -File ./tools/be.ps1 push`。该命令核验私有 main、正常推送并回读，不自动提交。
+
 - 联机暂停见 OpenSpec `linked-tick-debugger`、接口 §4.66、docs/player-transport.md。只让 P1 控制放行；不能向两个窗口分别发送独立暂停。服务改动跑 `pwsh -NoProfile -File tools/test-sync.ps1 -HoldSoak`，玩家改动跑 test-sync-protocol、test-player-transport、test-sync-players（加 -Particles / -CustomDuo，2D 用 -Sprites）；与 editor/ 的 verify-network-duo.ps1 联调确认同 tick 及两席读回。
 
 - 移动端后处理与导出见 OpenSpec native-mobile-post、[本地验收](docs/mobile-post-volume.md)及接口 §4.77。不得将测试探针或用户凭据打入常规包。iOS 源码交付、编译、签名、真机分开记。
@@ -61,7 +68,9 @@ $be = ".\tools\be.ps1"
 & $be maintain                  # 清理已过期的闲置工作目录
 & $be status                    # 环境/能力面自检
 & $be build                     # native AOT 构建 src\main.wang -> build\be
-& $be test tests/object_pool.test.wang tests/frame_anim.test.wang  # 仅运行指定引擎用例
+& $be dev                       # 开工同步和本地引擎增量检测
+& $be test object_pool frame_anim:frame_pool
+& $be unit tab_strip:drag_scroll docktree:group_merge
 & $be render demo               # 跑产物（demo|editor|game|bench|shots）
 & $be shots                     # 渲染参考帧到 build\shots
 & $be pack                      # 出 dist\blackengine-<ver>-windows-x64.zip + SHA256SUMS
@@ -130,7 +139,7 @@ Invoke-BeProcess $w @('build-bin','src/demo_cube.wang','--backend','native','--n
 ## 验证纪律
 
 - **默认只做增量回归，优先缩短开发和验证时间。** 根据实际 diff 选择受影响模块、直接调用方和相关边界用例。禁止每次修改、提交、推送或每条并行车道都跑全量。只有用户明确要求全量时才运行全量，不能因没匹配到测试而自动扩大范围。
-- 引擎 Wang 改动用 `pwsh -NoProfile -File ./tools/be.ps1 test tests/object_pool.test.wang tests/frame_anim.test.wang` 这样的命令指定相关文件，按实际模块替换示例。只对选中的 Wang 用例做解释器和 native 验证。改共享接口时沿实际依赖补测，失败先复现最小用例，修复后只复测受影响范围。
+- 引擎 Wang 改动用 `pwsh -NoProfile -File ./tools/be.ps1 test object_pool frame_anim:frame_pool` 这样的命令指定相关文件，按实际模块替换示例。只对选中的 Wang 用例做解释器和 native 验证。改共享接口时沿实际依赖补测，失败先复现最小用例，修复后只复测受影响范围。
 - 编辑器、PM 和工具脚本只测受影响的控件、命令或场景。纯文档只做差异和链接检查。编译、启动、截图、OpenSpec 校验也只覆盖本次改动涉及的目标，不重复跑已通过且输入未变的验证，不打包安装。汇报实际测试范围和未验证项。
 - 出图类改动必须落 PNG，并确认像素非全黑（`image.frame_hash` 或肉眼看图）。
 - 任何"已支持"都要有可执行命令佐证；没跑过的写 `未验证`，缺能力的写 `[blocked] 原因`。

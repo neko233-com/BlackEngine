@@ -1,7 +1,9 @@
 # be — BlackEngine one-stop local CLI (no CI, no MSVC required for the Cranelift path).
 #   be pm build|test|open PROJECT    standalone production planner
 #   be build    native AOT build of src/main.wang
-#   be test tests/name.test.wang [...]    run selected engine tests on both backends
+#   be sync | impact [src/file.wang ...] | dev [test selectors ...]
+#   be test auto | name[:function] ... | tests/name.test.wang ...
+#   be unit tab_strip:drag_scroll,docktree:group_merge    reviewed editor units
 #   be render   run the packed binary: demo | editor | game | bench
 #   be pack     versioned zip in dist\  (+ SHA256SUMS)
 #   be shots    render reference frames into build\shots
@@ -131,12 +133,50 @@ switch ($Command.ToLower()) {
         finally { Pop-Location }
     }
     "build" { & (Join-Path $scripts "build.ps1") }
+    "push" {
+        if ($Rest.Count) { throw 'Usage: be push' }
+        & "$scripts/push-main.ps1"
+    }
+    "sync" {
+        if ($Rest.Count) { throw 'Usage: be sync' }
+        & "$scripts/sync-main.ps1"
+    }
+    "impact" {
+        . "$scripts/test-impact.ps1"
+        Get-BeEnginePlan $root $Rest | ConvertTo-Json -Compress
+    }
+    "unit" {
+        if (!$Rest.Count) { throw 'Specify reviewed editor units, e.g. be unit tab_strip:drag_scroll' }
+        & "$root/editor/tools/verify-headless.ps1" -Only ($Rest -join ',')
+    }
+    "dev" {
+        $sync=& "$scripts/sync-main.ps1" | ConvertFrom-Json
+        if (!$Rest.Count) { $Rest=@('auto') }
+        if ($Rest -contains 'all') { throw 'be dev runs focused checks only' }
+        $check=& $PSCommandPath test @Rest | ConvertFrom-Json
+        [ordered]@{sync=$sync.status;head=$sync.head;syncMs=$sync.ms;check=$check} | ConvertTo-Json -Depth 5 -Compress
+    }
     "test" {
+        $automatic=$Rest.Count -eq 1 -and $Rest[0] -ceq 'auto'
+        if ($automatic) {
+            . "$scripts/test-impact.ps1"
+            $plan=Get-BeEnginePlan $root @()
+            if (!$plan.changed.Count) {
+                [ordered]@{scope='engine';status='no_engine_changes';ms=$plan.ms} | ConvertTo-Json -Compress
+                return
+            }
+            if ($plan.unmatched.Count -or $plan.tests.Count -gt 8) {
+                throw "Review coverage with be impact and select tests explicitly ($($plan.tests.Count) files, $($plan.unmatched.Count) unmatched)"
+            }
+            $Rest=$plan.tests
+        }
         if (!$Rest.Count) { throw 'Specify related engine tests, e.g. be test tests/object_pool.test.wang' }
         if ($Rest.Count -eq 1 -and $Rest[0] -ceq 'all') {
             & (Join-Path $scripts "test.ps1")
         } else {
-            & (Join-Path $scripts "test.ps1") -TestFile $Rest -RequireNativeCoverage
+            $summary=& (Join-Path $scripts "test.ps1") -TestFile $Rest -RequireNativeCoverage | ConvertFrom-Json -AsHashtable
+            if ($automatic) { $summary.planMs=$plan.ms }
+            $summary | ConvertTo-Json -Compress
         }
     }
     "pack" { & (Join-Path $scripts "pack.ps1") }
@@ -168,6 +208,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <pm [build|test|open PROJECT]|goals [open|all|json]|table WORKBOOK.xlsx SHEET|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|test FILE.test.wang [...]|render [mode]|pack|shots|verify-shots|status>"
+        "usage: be <pm [build|test|open PROJECT]|goals [open|all|json]|table WORKBOOK.xlsx SHEET|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|sync|push|impact [SOURCE ...]|dev [SELECTOR ...]|unit SELECTOR ...|test auto/SELECTOR ...|render [mode]|pack|shots|verify-shots|status>"
     }
 }

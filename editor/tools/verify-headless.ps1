@@ -1,9 +1,10 @@
 #requires -Version 7.7
 # No editor, player, HWND probe, project generation or installation.
-param([switch]$Full,[string]$Wang=$env:WANG_EXE)
+param([switch]$Full,[string]$Wang=$env:WANG_EXE,[string]$Only)
 
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
+$timer=[Diagnostics.Stopwatch]::StartNew()
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
 $out=Join-Path $root "build/headless-$([guid]::NewGuid().ToString('N'))"
 $report=[ordered]@{ok=$false;full=[bool]$Full;files=0;interpreter=0;native=0;skipped=0;failed=0;unsupported=0;logs=$out}
@@ -20,15 +21,17 @@ perf_stream perspective_lenses play_reload piercing plane_handles post_settings 
 script_ide selection shot_gizmo shot snap_panel snapping_handles snapping structure stylesheet rounded_box flex grid_layout panel_manifest panel_draft panel_viewport project_board surface_assets toolbar visibility
 "@ -split '\s+'
 
-function Run-Unit([string]$target,[string]$backend) {
-    $arguments=@('test',$target,'--strict','-j','4')
+function Run-Unit([string]$target,[string]$backend,[string]$nameFilter) {
+    $arguments=@('test',$target)
+    if($nameFilter){$arguments+=$nameFilter}
+    $arguments+=@('--strict','--quiet','-j','4')
     if($backend -eq 'native'){ $arguments+='--native' }
     $previous=$env:LOCALAPPDATA
     Push-Location -LiteralPath $root
     try {
         $env:LOCALAPPDATA="$out/profile"
         $log="$out/$backend.log"
-        Add-Content -LiteralPath $log -Value "[$target]"
+        Add-Content -LiteralPath $log -Value "[$target $nameFilter]"
         $text=(Invoke-BeProcess $Wang $arguments 900 | Tee-Object -FilePath $log -Append) -join [Environment]::NewLine
         if($backend -eq 'native'){
             if($text -notmatch '(?m)^native: (\d+) passed, (\d+) failed, (\d+) unsupported, (\d+) file\(s\)\s*\z'){
@@ -57,12 +60,24 @@ function Run-Unit([string]$target,[string]$backend) {
 }
 
 try {
-    [void][IO.Directory]::CreateDirectory("$out/profile")
-    . "$PSScriptRoot/resolve-compiler.ps1"
-    $Wang=Resolve-EditorCompiler $Wang
+    $filters=@{}
+    $targets=@('tests/scene.test.wang','tests/perspective_lenses.test.wang','tests/shot.test.wang')
+    if($PSBoundParameters.ContainsKey('Only')){
+        if($Full){throw 'Choose -Only or -Full'}
+        $targets=@(foreach($selector in $Only.Split(',')){
+            if($selector -cnotmatch '\A([A-Za-z0-9_-]+)(?::([A-Za-z0-9_]+))?\z' -or
+                $Matches[1] -cnotin $approved){throw "Expected reviewed unit or unit:filter, got '$selector'"}
+            $path="tests/$($Matches[1]).test.wang"
+            if($filters.ContainsKey($path)){throw "Duplicate unit: $path"}
+            $filters[$path]=[string]$Matches[2]
+            $path
+        })
+        if($targets.Count -gt 16){throw 'Choose up to 16 related editor units'}
+        $report.only=$Only
+        $report.logs=''
+    }
     if((Get-Content -LiteralPath "$root/wang.toml" -Raw) -match '(?m)^\s*\[\s*build\b' -or
         (Test-Path -LiteralPath "$root/tests/wang.toml")){throw 'Review package lifecycle hooks before testing'}
-    $targets=@('tests/scene.test.wang','tests/perspective_lenses.test.wang','tests/shot.test.wang')
     $expected=1
     if($Full){
         $targets=@('tests')
@@ -80,12 +95,38 @@ try {
         }
     }
     $report.files=$entries.Count
-    foreach($target in $targets){
-        Run-Unit $target interpreter
-        Run-Unit $target native
-        if($report.interpreter -ne $report.native){throw "Different backend counts: $target"}
+    . "$PSScriptRoot/resolve-compiler.ps1"
+    $Wang=Resolve-EditorCompiler $Wang
+    if($Only){
+        . "$PSScriptRoot/../../scripts/test-focused.ps1"
+        $cases=[ordered]@{}
+        foreach($target in $targets){$cases[$target.Substring(6)]=$filters[$target]}
+        $previous=$env:LOCALAPPDATA
+        $run=New-BeRunCache
+        try{
+            $env:LOCALAPPDATA=$run.FullName
+            Push-Location -LiteralPath $root
+            try{
+                $result=Invoke-BeFocusedSuite $Wang $cases 4 900 $timer | ConvertFrom-Json
+                $report.interpreter=$result.vm
+                $report.native=$result.native
+                $report.prepareMs=$result.prepareMs
+                $report.runMs=$result.runMs
+            }finally{Pop-Location}
+        }finally{
+            $env:LOCALAPPDATA=$previous
+            Close-BeRunCache $run
+        }
+    }else{
+        [void][IO.Directory]::CreateDirectory("$out/profile")
+        foreach($target in $targets){
+            Run-Unit $target interpreter ''
+            Run-Unit $target native ''
+            if($report.interpreter -ne $report.native){throw "Different backend counts: $target"}
+        }
     }
     $report.ok=$true
 } catch { $report.error=$_.Exception.Message }
+$report.ms=$timer.ElapsedMilliseconds
 $report | ConvertTo-Json -Compress
 if(!$report.ok){ exit 1 }
