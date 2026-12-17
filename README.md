@@ -2,6 +2,8 @@
 
 BlackEngine 是用 Wang 开发的 2D / 3D 引擎和 Windows 编辑器。引擎、原生编辑器、离线模板和共享包在同一仓库维护。
 
+- [生产目标与验收进度](openspec/changes/engine-production-workflows/tasks.md) · [业务模块开关](docs/business-modules.md) · [游戏表格与热重载](docs/business-data.md) · [事件总线](docs/business-events.md)
+- [Spine 4.3 GPU 蒙皮](docs/spine-gpu.md) · [多路音频与分轨混音](docs/audio-duplex.md) · [Windows 宿主](docs/windows-duplex.md) · [Web 宿主](docs/web-duplex.md)
 - [动画、OBJ、材质预览与 Headless 诊断](docs/creation-workflows.md) · [2.5D 混合渲染](docs/billboards.md) · [世界分块预算](docs/world-streaming.md)
 - [创建 2D 和 3D 工程](docs/projects.md) · [原生工作区和 GUI 扩展](docs/unified-editor.md) · [项目工具栏](editor/docs/toolbar.md)
 - [Windows 原生联机双开](docs/test-sync.md)：按需启动回环 WebSocket 服务，支持 2D/3D 帧同步、项目自定义双人控制和 3D 姿态镜像，不写入独立玩家存档。
@@ -20,6 +22,15 @@ BlackEngine 是用 Wang 开发的 2D / 3D 引擎和 Windows 编辑器。引擎�
 - UI：官方默认 **UI framework（UI 框架）**——Canvas/锚点/布局组/图集/合批/射线检测/事件，脏标记驱动，几何层压到 **1 个 draw call**。
 - 平台：Windows x64 MSI、MuMu Android 15 独立 APK / [AAB 分包](docs/android-app-bundle.md)与本机 Edge 实测；iOS 已导出源码，C 接口仅在 Windows 测过，不等于可安装 IPA。
 - 热更：[具名资源组](docs/asset-graph.md)支持共享依赖、增量烘焙、按组选块和整组预览。[BE4 签名发布](docs/bundles.md)支持断点恢复、灰度和高版本回滚。[行为表](docs/player-behavior.md)支持输入、定时切换和热更时保留活动状态。还可独立更新颜色、场景、贴图与音效库；不热替换任意代码。
+
+## 开发目标与验收
+
+优先保障创作者的日常编辑和预览，再为 Agent 提供同一套操作的 Headless 入口。先保证结果和证据，再优化上下文消耗。使用以下命令汇总引擎与编辑器的 OpenSpec 任务。输出按来源分组，保留同名专项，跳过归档。勾选状态仅代表计划记录。生产验收还需查看对应设备、输入、构建、回放和性能数据。
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 goals
+pwsh -NoProfile -File ./tools/be.ps1 goals json
+```
 
 ## Windows 桌面编辑器
 

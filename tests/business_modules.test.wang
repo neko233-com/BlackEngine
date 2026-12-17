@@ -1,0 +1,124 @@
+import "../src/business/modules.wang" as services;
+import "../src/business/events.wang" as events;
+import "../src/business/auto_reference.wang" as refs;
+import "../src/business/config_reload.wang" as cfg;
+import "../src/core/component.wang" as core;
+import "../src/camera/camera_component.wang" as camera;
+import "../src/camera/virtual_camera.wang" as vcam;
+import "../src/audio/duplex.wang" as duplex;
+@version("1")
+
+// Test resource ownership without loading platform-specific GPU code.
+class Probe implements services.SpineProvider {
+    active:bool; attempts:int32; releases:int32; broken:bool;
+    fn acquire()->string {
+        self.attempts+=1;
+        if(self.active){return "busy";}
+        self.active=true;
+        return "";
+    }
+    fn live()->bool{return self.active && !self.broken;}
+    fn release(){self.active=false;self.releases+=1;}
+}
+fn probe()->Probe{return new Probe{active:false,attempts:0,releases:0,broken:false};}
+
+fn small()->services.Options {
+    let o=services.options();
+    o.events=true;o.channels=2;o.listeners=4;o.depth=2;
+    o.auto_reference=true;o.config_reload=true;
+    o.audio=true;o.inputs=1;o.ring=4;o.block=2;o.voices=1;
+    return o;
+}
+
+@test
+fn no_implicit_service_start_or_device_acquisition(){
+    let o=services.options();
+    let p=probe();services.provide_spine(o,p);
+    o.channels=0;o.inputs=0;
+    Assert(!services.set_enabled(o,"typo",true));
+    let s=services.open(o);
+    Assert(s.running);
+    AssertEq(services.status(s,"typo"),"unknown");
+    AssertEq(services.status(s,"events"),"off");
+    AssertEq(services.status(s,"auto_reference"),"off");
+    AssertEq(services.status(s,"audio"),"off");
+    AssertEq(services.status(s,"config_reload"),"off");
+    AssertEq(services.status(s,"spine_gpu"),"off");
+    AssertEq(s.streams.Len()+s.mixers.Len()+s.registries.Len()+s.databases.Len()+s.buses.Len(),0);
+    Assert(services.set_enabled(o,"spine_gpu",true));
+    Assert(!services.enabled(s,"spine_gpu"));
+    services.close(s);services.close(s);
+    AssertEq(p.attempts,0);AssertEq(p.releases,0);
+    AssertEq(services.status(s,"events"),"closed");
+}
+
+@test
+fn hot_reloaded_cue_routes_a_camera_and_audio_together(){
+    let s=services.open(small());Assert(s.running);
+    let db=services.database(s);
+    Assert(cfg.load(db,"Cues",1,r#"[{"id":"focus","fov":60,"tone":9}]"#));
+    Assert(cfg.reload(db,"Cues",2,r#"[{"id":"focus","fov":72,"tone":64}]"#));
+    let r=services.registry(s);
+    let cam=vcam.vcam_new(9,"main");
+    camera.camera_attach(r,9,cam);
+    let a=services.reference(s,4);
+    Assert(refs.bind(a,"main",9,"camera",true));
+    Assert(refs.ready(a,r));
+    let b=services.bus(s);
+    Assert(events.subscribe(b,0,4,7)>0);
+    let ticket=events.publish(b,0,1,"focus");
+    Assert(events.next(b,ticket));
+    let call=events.current(b);
+    let target=refs.resolve(services.reference(s,call.owner),r,"main");
+    Assert(target.set_prop_f64(3,cfg.number(db,"Cues",call.text,"fov",0.0)));
+    AssertEq(s.references.Len(),1);AssertEq(cam.fov,72.0);
+    let d=services.stream(s);
+    let h=duplex.open(d,call.owner,"sfx",false);Assert(h>0);
+    let pcm:List<int64> = List.New();
+    let tone=cfg.number(db,"Cues",call.text,"tone",0.0);
+    pcm.Push(tone as int64);pcm.Push(0);
+    AssertEq(duplex.write(d,h,pcm),2);
+    let out=duplex.mix(d,services.mixer(s),2);
+    AssertEq(out.Len(),8);AssertEq(duplex.sample(d,h,0),64);
+    AssertEq(out.Get(0),64);
+    Assert(events.report(b,ticket,0));Assert(!events.next(b,ticket));
+    AssertEq(events.finish(b,ticket),1);
+    services.close(s);
+    Assert(b.closed && d.closed && !db.enabled && !a.enabled());
+    Assert(!core.reg_has(r,9,"camera"));
+}
+
+@test
+fn reject_invalid_capacities_and_rollback_acquired_services(){
+    let o=small();
+    o.depth=0;
+    let badBus=services.open(o);
+    Assert(!badBus.running);AssertEq(badBus.failed_module,"events");
+    o.depth=1;o.ring=1;
+    let badRing=services.open(o);
+    AssertEq(services.status(badRing,"audio"),"failed");
+    AssertEq(badRing.buses.Len()+badRing.registries.Len()+badRing.databases.Len(),0);
+    o.ring=4;o.spine_gpu=true;
+    let missing=services.open(o);
+    Assert(!missing.running);AssertEq(missing.failed_module,"spine_gpu");Assert(missing.error!="");
+    let p=probe();p.broken=true;services.provide_spine(o,p);
+    let badGPU=services.open(o);
+    Assert(!badGPU.running);AssertEq(services.status(badGPU,"spine_gpu"),"failed");
+    AssertEq(badGPU.streams.Len()+badGPU.mixers.Len()+badGPU.buses.Len()+badGPU.databases.Len(),0);
+    services.close(badGPU);AssertEq(p.releases,1);
+}
+
+@test
+fn rejected_second_session_preserves_live_device(){
+    let o=services.options();o.spine_gpu=true;
+    let p=probe();services.provide_spine(o,p);
+    let first=services.open(o);
+    let second=services.open(o);
+    Assert(first.running && !second.running);AssertEq(second.error,"busy");
+    services.close(second);AssertEq(p.releases,0);
+    Assert(services.enabled(first,"spine_gpu"));
+    p.broken=true;
+    AssertEq(services.status(first,"spine_gpu"),"unavailable");
+    services.close(first);services.close(first);
+    AssertEq(p.attempts,2);AssertEq(p.releases,1);Assert(!p.active);
+}

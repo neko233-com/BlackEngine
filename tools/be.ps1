@@ -25,6 +25,14 @@ function Invoke-BeStudio([string]$Mode) {
     } finally { Pop-Location }
 }
 switch ($Command.ToLower()) {
+    "goals" {
+        if($Rest.Count -gt 1){throw 'Usage: be goals [open|all|json]'}
+        if($Rest.Count){& "$scripts/goals.ps1" -View $Rest[0]}else{& "$scripts/goals.ps1"}
+    }
+    "table" {
+        if($Rest.Count -ne 2){throw 'Usage: be table WORKBOOK.xlsx SHEET'}
+        & "$scripts/import-table.ps1" -Workbook $Rest[0] -Sheet $Rest[1]
+    }
     { $_ -in 'preview','cui' } {
         $mode='material';$model='';$clip='';$offset=0
         if($Rest.Count){$mode=$Rest[0];$offset=1}
@@ -76,6 +84,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <preview|cui [material|model OBJ|animation OBJ CLIP] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|test|render [mode]|pack|shots|verify-shots|status>"
+        "usage: be <goals [open|all|json]|table WORKBOOK.xlsx SHEET|preview|cui [material|model OBJ|animation OBJ CLIP] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|test|render [mode]|pack|shots|verify-shots|status>"
     }
 }

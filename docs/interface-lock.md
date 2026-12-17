@@ -1233,3 +1233,21 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - `render/preview.wang` 提供 stage(w,h)、bind(stage,mesh)、bind_motion(stage,text)、command(stage,cmd)、render(stage)。渲染返回 post.VolumeStats，复用 stage.output。预览时间为毫秒，`blackengine.preview/1` 的帧 hash 用十进制字符串。capture 由 CLI 处理。
 - `render/billboard.wang` 通过 view()、sprite(atlas,mask) 构造，prepare(view,camera,image) 返回有效性，draw(view,image,sprite) 返回像素数，和网格共用深度缓冲。详见 [2.5D](billboards.md)。
 - `scene/world_stream.wang` 增加 stream_source_set_sized(ws,path,prefab,bytes) 与 stream_tick_grid(ws,cx,cy)。StreamConfig 增加 max_resident_chunks、max_resident_bytes、max_load_bytes、max_unload_bytes。StreamTick 报告 resident_chunks、resident_bytes、load_bytes、unload_bytes、blocked、rejected、cancelled、waiting 和 error，见[世界分块](world-streaming.md)。
+
+### 4.82 可选业务服务
+
+- [modules.wang](../src/business/modules.wang) 提供 options()、set_enabled(options,name,on)、provide_spine(options,provider)、open(options)、status(session,name)、enabled(session,name) 与 close(session)。五项初始均关闭。启动失败记录 failed_module 和 error 并回滚本次会话。bus、registry、reference、database、stream、mixer 只在对应服务运行时借用。
+- [auto_reference.wang](../src/business/auto_reference.wang) 的 auto_reference(entity) 实现 core.Component。bind、bind_self、unbind 修改别名映射。ready、resolve 按实体及组件类型重新查表。restore 校验后替换绑定，不保留目标对象。
+- [events.wang](../src/business/events.wang) 使用 bus(channels,capacity,depth) 和 subscribe(bus,channel,owner,route)。unsubscribe、remove_owner、clear_channel、dispose 负责释放。publish 产生调度票据，next、current、report、finish 逐一处理同步快照，错误通过状态码上报。事件路由与处理逻辑分离。
+- [config_reload.wang](../src/business/config_reload.wang) 提供 database()、set_enabled(db,on)、load 和 reload(db,name,rev,source)。refresh(db,name,rev,body,sha256) 校验摘要再发布。revision、needs_reload、count、contains、kind、value、number、boolean 查询状态。snapshot 与 restore 提供显式全库回滚。每表最多 65536 行、128 列、4 MiB。离线 table 命令使用独立私有 wang-excel，协议见[数据接口](business-data.md)。
+- [spine_gpu.wang](../src/business/spine_gpu.wang) 的 prepare(skeleton,sheet,capacity) 固定拓扑，open(plan) 或 spine_provider.provider(plan) 管理硬件会话。每批调用 reset、push_pose、dispatch，再由 coordinate 取得坐标。释放使用 close 或交由 modules 会话关闭。WGL 计算路径只负责蒙皮，未覆盖整条绘制管线。
+
+### 4.83 多路音频
+
+- [duplex.wang](../src/audio/duplex.wang) 固定 48 kHz。create(inputs,ring,block) 预分配。open(d,source,track,mic) 返回代际句柄，close(d,handle) 释放单路，dispose(d) 关闭会话。write(d,handle,pcm) 接受单声道有符号 PCM16。mix(d,system,frames) 返回复用的交错立体声小端 PCM16 字节。原有 AudioMix 接口不变，AudioMixOverlay(system,frames,mono,music_q15,sfx_q15) 在最终限幅前叠加。
+- set_track、set_input、set_duck 使用 Q15 增益。monitor 和 transmit 分别管理本地监听及发送。available、energy、speaking、sample 和 network_sample 读取每路状态及本块内容。麦克风默认不监听、不发送，远端流不可转发。bgm、sfx、narration、voice 分轨，调用方串行驱动。
+- [winmm.wang](../src/audio/winmm.wang) 为 Windows x64 可选模块。plan、count、query 只规划及查询。open_input(stream,index,frames,depth,owner,consent) 必须显式同意。open_output、poll_input、poll_output、close 由宿主管理。close 返回 false 时保留占用的驱动缓冲并检查 release_error 后重试。浏览器独立入口为 [createDuplex](web-duplex.md)，需要用户手势和音频授权。
+
+### 4.84 目标查询
+
+`be goals [open|all|json]` 从引擎和编辑器的 openspec/changes 读取未归档清单。默认展示有待办或缺少清单的专项。JSON 协议为 `blackengine.goals/1`，每项使用 area 与 name 共同标识，提供 state、checked、pending、next 和相对路径 path。该命令不写入清单，checked 不代表已通过实机验收。
