@@ -25,6 +25,7 @@ pwsh -NoProfile -File ./tools/be.ps1 editor $project
 - 将工具页签拖到另一工具列可交换位置。Project、Console、Performance、Agent 和 Panels 默认共用一列。窗口过窄时中间列自动上下排列，恢复宽度后恢复列顺序。
 - 拖动分隔条调整相邻两列。按 Esc、失去鼠标捕获或切换前台会取消拖动。双击标签或按 Shift+空格切换最大化。
 - Layout 提供三份个人存档。可以用 F2 命名，用 Delete 删除。只把布局存到用户配置。外部冲突时保留本窗口的状态并提示用户。
+- 右键标签或按 Ctrl+Shift+Space [搜索停靠位置](../editor/docs/layout-groups.md#在工作区移动面板)。用 Ctrl+Alt+Z 和 Ctrl+Alt+Y 独立撤销、重做布局。
 - 在 2 by 3 中，将页签拖入另一面板的内容区。边缘会显示分割预览，松手后可在左、右、上、下插入，中央区域交换。举例来说，可以把 Project 放在 Hierarchy 下方，再把 Game 放在 Scene 右侧。拖动分隔条调整比例，Esc 取消。
 - 要边看资源边查日志，把 Console 拖到 Inspector 内容区下边缘，再点 Project。按住 Shift 开始拖动可以整组移动。把 Console 拖回 Project 标题左半边或右半边可插在它之前或之后，蓝线标出位置。同组也可这样排序。双击工具页签最大化所在组，Esc 恢复。
 - 每个[工具组](../editor/docs/layout-groups.md)独立选择标签。窄栏可用两侧箭头切换隐藏页，更多工具也可从 Window 菜单打开。支持四个固定面板和最多五个工具组。可读取之前的 24 种排列。空间不足时暂时切回常规排列，保留原始分组。当前仅支持同一窗口内停靠，浮窗和跨屏拖放待实现。
@@ -69,7 +70,7 @@ pwsh -NoProfile -File ./tools/be.ps1 editor $project
 将[双语示例](../editor/examples/Panels/Editor)的 `panels.beui` 放入工程的 `Editor` 目录即可替换默认面板。主题是独立文件，已有主题请手动合并规则。场景检查面板会随容器宽度重排指标卡，客户区达到 2500 像素时切换配色。解析失败保留最后可读的面板并禁用动作，修复后自动恢复。删除清单会还原默认面板。
 
 - [清单语法和动作范围](../editor/docs/panel-manifest.md)涵盖标题、分组、指标、提示、分隔线和受限命令。清单无法执行工程脚本。
-- [网格](../editor/docs/grid.md)支持固定像素、百分比和剩余空间分配。[响应式主题](../editor/docs/responsive-theme.md)说明宽度查询、变量和按钮状态选择器。
+- [网格](../editor/docs/grid.md)支持固定像素、百分比和剩余空间分配。[响应式主题](../editor/docs/responsive-theme.md)说明宽度查询和按钮状态选择器。[主题变量](../editor/docs/style-variables.md)示例演示别名、嵌套回退与多档圆角。
 - F8 的 JSON 包含面板总数、加载状态和当前面板标识，便于自动化回放比对。
 
 ## 复验

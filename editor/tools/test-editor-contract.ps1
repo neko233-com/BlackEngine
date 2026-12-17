@@ -68,11 +68,11 @@ function Test-NestedHits([Collections.Generic.List[string]]$Hits) {
     # Validate the recorded client coordinates independently of the layout model.
     $panels=@{}
     $seams='ResizeLeft','ResizeMiddle','ResizeRight','ResizeDock'
-    $ids=@('HierarchyTab','Project','Console','Scene','Game','InspectorTab','viewport','GameSurface')+$seams
+    $ids=@('HierarchyTab','Project','Console','Scene','Game','InspectorTab','viewport','GameSurface','menu:Dock')+$seams
     foreach($line in $Hits){
         $fields=$line.Split([char]9)
         $id=$fields[0]
-        if($id -cnotin $ids){continue}
+        if($id -cnotin $ids -and $id -cnotin 'Performance','Agent','Panels'){continue}
         if($panels.ContainsKey($id)){throw "Duplicate nested hit: $id"}
         $x,$y,$w,$h=[int[]]$fields[1..4]
         $panels[$id]=@{x=$x;y=$y;w=$w;h=$h}
@@ -80,7 +80,32 @@ function Test-NestedHits([Collections.Generic.List[string]]$Hits) {
     foreach($id in $ids){if(!$panels.ContainsKey($id)){throw "Missing nested hit: $id"}}
     $tree=$panels.HierarchyTab
     $dock=$panels.Project
-    if([Math]::Abs($tree.x-$dock.x) -gt 4 -or $tree.y+$tree.h -ge $dock.y -or
+    # A compact toolbar reserves equal 22 px gutters on BOTH sides.
+    # Validate the live arrow against the right menu before accounting for
+    # its matching left inset. Keep the original alignment tolerance.
+    $start=$dock.x
+    $edge=$panels.Console.x+$panels.Console.w
+    $next=''
+    foreach($tab in 'Performance','Agent','Panels'){
+        if(!$panels.ContainsKey($tab)){
+            if(!$next){$next=$tab}
+            continue
+        }
+        $item=$panels[$tab]
+        if($next -or $item.y -ne $dock.y -or $item.x -lt $edge){throw "Invalid nested tab order: $tab"}
+        $edge=$item.x+$item.w
+    }
+    $arrows=@($Hits -cmatch '^reveal:')
+    if([bool]$next -ne [bool]$arrows.Count -or $edge -gt $panels['menu:Dock'].x){throw 'Incorrect nested tab overflow'}
+    if($arrows.Count){
+        if($arrows.Count -ne 1){throw 'Unexpected nested tab page'}
+        $id,$x,$y,$width,$height=$arrows[0].Split([char]9)
+        if($id -cne "reveal:$next" -or [int]$width -ne 22 -or [int]$height -ne 32 -or
+           [int]$y -ne $dock.y -or [int]$x -lt $edge -or
+           [int]$x+25 -ne $panels['menu:Dock'].x){throw 'Incorrect compact tab geometry'}
+        $start-=[int]$width
+    }
+    if([Math]::Abs($tree.x-$start) -gt 4 -or $tree.y+$tree.h -ge $dock.y -or
         $panels.Console.y -ne $dock.y -or $panels.Console.x -lt $dock.x+$dock.w){
         throw 'Expected the Project and Console tabs below Hierarchy'
     }
@@ -115,7 +140,7 @@ function New-MeshFixture([string]$folder){
     [IO.File]::WriteAllText("$folder/Rejected.obj","v 1 2 3`nf 1 2 7")
 }
 function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$clientH=1080){
-    $expected='themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality','waveform','invalidwav','mono','orbit','rootmotion','groups','grouped','meters','designer','tracks'
+    $expected='variables','themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality','waveform','invalidwav','mono','orbit','rootmotion','groups','grouped','placement','layoutsteps','meters','designer','tracks'
     $snapshot=$null
     if($Sprites){$expected='atlas','night','builtin','sound','geometry','wireframe','tools','noaudio','builder','emptytracks'}
     $frame=0;$events=0;$passed=$false;$phase='idle'
@@ -150,6 +175,12 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
             if($line -ceq '@hits'){$phase='hits'}else{$draw.Add($line)}
         }elseif($line -ceq '@end'){
             if($draw.Count -lt 60 -or $draw[0] -cne "size`t$clientW`t$clientH" -or $hits.Count -lt 15){throw "Incomplete frame: $name"}
+            if($name -eq 'layoutsteps' -and (!($hits -cmatch '^pick12\t') -or !($draw -cmatch '\tCtrl\+Alt\+Y$'))){
+                throw 'Missing layout history controls'
+            }
+            if($name -eq 'placement' -and (!($hits -cmatch '^pick0\t') -or !($draw -cmatch '\tInsert before .*Console$'))){
+                throw 'Missing keyboard docking target'
+            }
             if($name -in 'tracks','emptytracks'){
                 if(!($draw -cmatch '\tAudio snapshot$') -or !($draw -cmatch '\tOpen audio monitor$')){throw 'Missing audio preset'}
                 if($Sprites){
@@ -367,6 +398,7 @@ entry = "src/gui.wang"
     foreach($folder in 'fixture/src','fixture/assets','profile'){[void][IO.Directory]::CreateDirectory("$base/$folder")}
     'temporary EditorReplay fixture' | Set-Content -LiteralPath "$project/replay-only.txt"
     Copy-Item -LiteralPath "$editor/examples/Panels/Editor" -Destination "$project/Editor" -Recurse
+    Copy-Item -LiteralPath "$editor/examples/Styles" -Destination "$project/theme-variables" -Recurse
     foreach($case in 'good','bad','large','bytes','empty'){
         [void][IO.Directory]::CreateDirectory("$project/theme-$case/Editor")
     }

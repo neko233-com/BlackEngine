@@ -30,36 +30,68 @@ fn page(rows:json,total:int64,offset:int64,limit:int64)->json{
     Json.Put(out,"rows",rows);
     return out;
 }
-fn task_row(b:board.ProductionBoard,t:board.WorkItem,full:bool)->json{
+let COMPACT:string="id,title,status,owner,role,blocked,progress";
+let EXTRA:string="start,end,depends,asset,conflict,details";
+
+// Input is an exact comma-separated list of public top-level task fields.
+// Check delimiters before Split, which can discard a trailing empty item.
+fn parse_fields(fields:string,selected:Map<string,bool>)->string{
+    let allowed=","+COMPACT+","+EXTRA+",";
+    if(fields.Len()>allowed.Len()-2){return "Task field list too long";}
+    if(fields=="" || fields.StartsWith(",") || fields.EndsWith(",") || fields.Contains(",,")){
+        return "Empty task field";
+    }
+    let names=fields.Split(",");
+    var i:int32=0;
+    while(i<names.Len()){
+        let name=names.Get(i);i+=1;
+        if(!allowed.Contains(","+name+",")){return "Unknown task field";}
+        if(selected.Has(name)){return "Duplicate task field";}
+        selected.Set(name,true);
+    }
+    return "";
+}
+pub fn field_error(fields:string)->string{
+    let selected:Map<string,bool> = Map.New();
+    return parse_fields(fields,selected);
+}
+fn task_row(b:board.ProductionBoard,t:board.WorkItem,index:int32,selected:Map<string,bool>)->json{
     let row=Json.Object();
-    Json.Put(row,"id",Json.FromString(t.id));
-    Json.Put(row,"title",Json.FromString(t.title));
-    Json.Put(row,"status",Json.FromString(t.status));
-    Json.Put(row,"owner",Json.FromString(t.owner));
-    Json.Put(row,"role",Json.FromString(t.role));
-    Json.Put(row,"blocked",Json.FromBool(board.blocked(b,t)));
-    let key=t.id+"|progress";
-    var progress="";
-    if(b.byDetail.Has(key)){progress=b.details.Get(b.byDetail.Get(key)).value;}
-    Json.Put(row,"progress",Json.FromString(progress));
-    if(full){
-        Json.Put(row,"start",Json.FromString(t.start));
-        Json.Put(row,"end",Json.FromString(t.end));
-        Json.Put(row,"depends",Json.FromString(t.depends));
-        Json.Put(row,"asset",Json.FromString(t.asset));
-        Json.Put(row,"conflict",Json.FromBool(board.conflict(b,t)));
-        let details=Json.Object();
+    if(selected.Has("id")){Json.Put(row,"id",Json.FromString(t.id));}
+    if(selected.Has("title")){Json.Put(row,"title",Json.FromString(t.title));}
+    if(selected.Has("status")){Json.Put(row,"status",Json.FromString(t.status));}
+    if(selected.Has("owner")){Json.Put(row,"owner",Json.FromString(t.owner));}
+    if(selected.Has("role")){Json.Put(row,"role",Json.FromString(t.role));}
+    if(selected.Has("blocked")){Json.Put(row,"blocked",Json.FromBool(board.blocked(b,t)));}
+    if(selected.Has("progress")){
+        let key=t.id+"|progress";
+        var progress="";
+        if(b.byDetail.Has(key)){progress=b.details.Get(b.byDetail.Get(key)).value;}
+        Json.Put(row,"progress",Json.FromString(progress));
+    }
+    if(selected.Has("start")){Json.Put(row,"start",Json.FromString(t.start));}
+    if(selected.Has("end")){Json.Put(row,"end",Json.FromString(t.end));}
+    if(selected.Has("depends")){Json.Put(row,"depends",Json.FromString(t.depends));}
+    if(selected.Has("asset")){Json.Put(row,"asset",Json.FromString(t.asset));}
+    if(selected.Has("conflict")){Json.Put(row,"conflict",Json.FromBool(board.conflict(b,t)));}
+    if(selected.Has("details")){
+        // The board has already grouped details by task during validation.
+        let details=Json.Object();let entries=b.slots.Get(index).details;
         var i:int32=0;
-        while(i<b.details.Len()){
-            let d=b.details.Get(i);
-            if(d.taskId==t.id){Json.Put(details,d.key,Json.FromString(d.value));}
-            i+=1;
+        while(i<entries.Len()){
+            let d=entries.Get(i);Json.Put(details,d.key,Json.FromString(d.value));i+=1;
         }
         Json.Put(row,"details",details);
     }
     return row;
 }
-fn task_page(b:board.ProductionBoard,role:string,owner:string,id:string,offset:int64,limit:int64)->json{
+pub fn project_tasks(b:board.ProductionBoard,role:string,owner:string,id:string,offset:int64,limit:int64,fields:string)->json{
+    if(!b.ok){return failure(b.error);}
+    if(offset<0){return failure("Expected nonnegative offset");}
+    if(limit<1 || limit>64){return failure("Expected limit from 1 to 64");}
+    let selected:Map<string,bool> = Map.New();
+    let reason=parse_fields(fields,selected);
+    if(reason!=""){return failure(reason);}
     if(role!=""){
         let roles=board.roles();var n:int32=0;
         while(n<roles.Len() && roles.Get(n)!=role){n+=1;}
@@ -80,7 +112,7 @@ fn task_page(b:board.ProductionBoard,role:string,owner:string,id:string,offset:i
         if((role=="" || t.role==role) && (person=="" || t.owner.ToLower()==person)){
             // Count every match, but materialize only the requested window.
             if(total>=offset && total-offset<limit){
-                Json.Push(rows,task_row(b,t,id!=""));
+                Json.Push(rows,task_row(b,t,i-1,selected));
             }
             total+=1;
         }
@@ -120,10 +152,14 @@ fn list_page(b:board.ProductionBoard,section:string,offset:int64,limit:int64)->j
     return page(rows,total,offset,limit);
 }
 pub fn select(b:board.ProductionBoard,section:string,role:string,owner:string,id:string,offset:int64,limit:int64)->json{
+    if(section=="tasks"){
+        var fields=COMPACT;
+        if(id!=""){fields=COMPACT+","+EXTRA;}
+        return project_tasks(b,role,owner,id,offset,limit,fields);
+    }
     if(!b.ok){return failure(b.error);}
     if(offset<0){return failure("Expected nonnegative offset");}
     if(limit<1 || limit>64){return failure("Expected limit from 1 to 64");}
-    if(section=="tasks"){return task_page(b,role,owner,id,offset,limit);}
     if(role!="" || owner!="" || id!=""){return failure("Filters require tasks");}
     if(section=="summary"){return summary(b);}
     if(section=="flows" || section=="history" || section=="assets"){

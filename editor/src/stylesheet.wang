@@ -12,15 +12,20 @@ class Token {
 class Scope {
     low:int64; high:int64; active:bool;
 }
+// var(--a,var(--b,8px)) compiles to two indices and one literal.
+// References use indices so even a rejected cycle cannot retain objects.
+class Expression {
+    names:List<string>; refs:List<int32>; value:int64; kind:int32;
+}
 class Override {
-    scope:Scope; value:int64;
+    scope:Scope; expr:Expression; block:int32;
 }
 class Variable {
-    name:string; color:bool; value:int64; block:int32;
-    choices:List<Override>; coverage:List<Scope>;
+    name:string; kind:int32; value:int64; block:int32;
+    choices:List<Override>; pick:int32; mark:int32;
 }
 class Binding {
-    variable:Variable; fallback:int64; key:string; target:Style; block:int32;
+    expr:Expression; scope:Scope; key:string; target:Style; block:int32; live:bool;
 }
 class Block {
     head:string; declarations:string; index:int32;
@@ -194,78 +199,73 @@ fn assign(out:Style,key:string,value:int64)->bool{
     else{return false;}
     return true;
 }
-// Merge adjacent declaration ranges for type checking. A token without
-// a fallback must be defined across the entire range where it is used.
-fn define(v:Variable,scope:Scope,value:int64){
-    v.choices.Push(new Override{scope:scope,value:value});
-    var low=scope.low;var high=scope.high;
-    var i:int32=0;
-    while(i<v.coverage.Len()){
-        let c=v.coverage.Get(i);
-        if(c.low<=low && high<=c.high){return;}
-        if(c.low<=high+1 && low<=c.high+1){
-            if(c.low<low){low=c.low;}
-            if(c.high>high){high=c.high;}
-            v.coverage.Remove(i);
-        }else{i+=1;}
-    }
-    v.coverage.Push(new Scope{low:low,high:high,active:false});
-}
-fn covered(v:Variable,scope:Scope)->bool{
-    var i:int32=0;
-    while(i<v.coverage.Len()){
-        let c=v.coverage.Get(i);
-        if(c.low<=scope.low && c.high>=scope.high){return true;}
-        i+=1;
-    }
+fn problem(sheet:Sheet,message:string,block:int32)->bool{
+    if(sheet.error==""){sheet.error=message+" (block "+ToString(block+1)+")";}
     return false;
 }
-fn declaration(sheet:Sheet,out:Style,property:string,s:string,block:Block)->bool{
+// kind 0 is inferred from a selected variable, 1 is a color, 2 a length.
+// There is exactly one possible nested expression: the fallback argument.
+fn expression(s:string)->Expression{
+    let x=new Expression{names:List.New(),refs:List.New(),value:-1,kind:-1};
+    var rest=s;
+    while(rest.StartsWith("var(")){
+        if(!rest.EndsWith(")") || x.names.Len()>=16){return x;}
+        let args=rest.Substr(4,rest.Len()-5);
+        let comma=args.IndexOf(",");
+        var name=args.Trim();
+        if(comma>=0){name=args.Substr(0,comma).Trim();}
+        if(!token_name(name)){return x;}
+        x.names.Push(name);
+        if(comma<0){x.kind=0;return x;}
+        rest=args.Substr(comma+1,args.Len()-comma-1).Trim();
+    }
+    let color=rest.StartsWith("#");
+    x.value=literal(rest,color);
+    if(x.value>=0){
+        x.kind=2;
+        if(color){x.kind=1;}
+    }
+    return x;
+}
+fn link_names(sheet:Sheet,x:Expression){
+    var i:int32=0;
+    while(i<x.names.Len()){
+        x.refs.Push(variable(sheet,x.names.Get(i)));
+        i+=1;
+    }
+}
+fn declaration(sheet:Sheet,out:Style,property:string,s:string,block:Block,latest:Map<string,int32>)->bool{
     var key=property;
     if(block.head==":root"){
         if(!token_name(key)){return false;}
-        let color=s.StartsWith("#");
-        let value=literal(s,color);
-        if(value<0){return false;}
-        let index=variable(sheet,key);
-        if(index>=0){
-            let v=sheet.variables.Get(index);
-            if(v.block==block.index || v.color!=color){return false;}
-            v.block=block.index;define(v,block.scope,value);
-            return true;
+        let x=expression(s);
+        if(x.kind<0){return problem(sheet,"Invalid value for "+key,block.index);}
+        var index=variable(sheet,key);
+        if(index<0){
+            index=sheet.variables.Len();
+            if(index>=64){return problem(sheet,"Variable limit exceeded",block.index);}
+            sheet.variables.Push(new Variable{name:key,kind:0,value:-1,block:-1,choices:List.New(),pick:-1,mark:0});
         }
-        if(sheet.variables.Len()>=64){return false;}
-        let item=new Variable{name:key,color:color,value:-1,block:block.index,choices:List.New(),coverage:List.New()};
-        define(item,block.scope,value);sheet.variables.Push(item);
+        let v=sheet.variables.Get(index);
+        if(v.block==block.index){return problem(sheet,"Duplicate variable "+key,block.index);}
+        v.block=block.index;
+        v.choices.Push(new Override{scope:block.scope,expr:x,block:block.index});
         return true;
     }
     if(key=="background-color"){key="background";}
     let color=key=="background" || key=="color" || key=="border-color";
-    // Discard an earlier variable binding when a later declaration in this
-    // same block replaces the property, including background-color aliases.
-    var j=sheet.bindings.Len()-1;
-    while(j>=0){
-        let prev=sheet.bindings.Get(j);
-        if(prev.block!=block.index){break;}
-        if(prev.key==key){sheet.bindings.Remove(j);break;}
-        j-=1;
+    // Still validate shadowed declarations. Remove them after preflight so
+    // a later literal always wins, including the background-color alias.
+    if(latest.Has(key)){
+        let prev=sheet.bindings.Get(latest.Get(key));
+        prev.live=false;
     }
-    if(s.StartsWith("var(") && s.EndsWith(")")){
-        let args=s.Substr(4,s.Len()-5);
-        let comma=args.IndexOf(",");
-        var name=args.Trim();
-        var fallback:int64=-1;
-        if(comma>=0){
-            name=args.Substr(0,comma).Trim();
-            fallback=literal(args.Substr(comma+1,args.Len()-comma-1).Trim(),color);
-            if(fallback<0){return false;}
-        }
-        if(!token_name(name) || !assign(out,key,fallback)){return false;}
-        let index=variable(sheet,name);
-        if(index<0){return fallback>=0;}
-        let token=sheet.variables.Get(index);
-        if(token.color!=color || (fallback<0 && !covered(token,block.scope))){return false;}
-        sheet.bindings.Push(new Binding{variable:token,fallback:fallback,key:key,target:out,block:block.index});
+    if(s.StartsWith("var(")){
+        let x=expression(s);
+        if(x.kind<0 || !assign(out,key,-1)){return problem(sheet,"Invalid value for "+key,block.index);}
+        link_names(sheet,x);
+        latest.Set(key,sheet.bindings.Len());
+        sheet.bindings.Push(new Binding{expr:x,scope:block.scope,key:key,target:out,block:block.index,live:true});
         return true;
     }
     let value=literal(s,color);
@@ -275,24 +275,80 @@ fn body(sheet:Sheet,out:Style,block:Block)->bool{
     let s=block.declarations;
     if(s==""){return false;}
     let parts=s.Split(";");
+    let latest:Map<string,int32> = Map.New();
     var i:int32=0;
     while(i<parts.Len()){
         let line=parts.Get(i).Trim();
         if(line==""){return i>0 && i==parts.Len()-1 && !s.EndsWith(";;");}
         let pair=line.Split(":");
-        if(pair.Len()!=2 || !declaration(sheet,out,pair.Get(0).Trim(),pair.Get(1).Trim(),block)){return false;}
+        if(pair.Len()!=2 || !declaration(sheet,out,pair.Get(0).Trim(),pair.Get(1).Trim(),block,latest)){return false;}
+        i+=1;
+    }
+    return true;
+}
+fn missing(sheet:Sheet,x:Expression,block:int32)->bool{
+    let name=x.names.Get(x.names.Len()-1);
+    return problem(sheet,"Missing variable "+name+" at "+ToString(sheet.width)+"px",block);
+}
+fn selected_value(sheet:Sheet,x:Expression)->int64{
+    var i:int32=0;
+    while(i<x.refs.Len()){
+        let index=x.refs.Get(i);
+        if(index>=0){
+            let n=sheet.variables.Get(index).value;
+            if(n>=0){return n;}
+        }
+        i+=1;
+    }
+    return x.value;
+}
+// Visit the effective declaration once per interval. The recursion depth is
+// bounded by the 64 distinct names. Check even unused fallback edges for
+// cycles, but let disjoint media ranges reverse an alias safely.
+fn evaluate(sheet:Sheet,v:Variable)->bool{
+    if(v.pick<0 || v.mark==2){return true;}
+    let choice=v.choices.Get(v.pick);
+    if(v.mark==1){
+        return problem(sheet,"Variable cycle at "+v.name+" at "+ToString(sheet.width)+"px",choice.block);
+    }
+    v.mark=1;
+    let x=choice.expr;
+    var kind=x.kind;
+    var i:int32=0;
+    while(i<x.refs.Len()){
+        let index=x.refs.Get(i);
+        if(index>=0){
+            let other=sheet.variables.Get(index);
+            if(!evaluate(sheet,other)){return false;}
+            if(v.value<0 && other.value>=0){v.value=other.value;kind=other.kind;}
+        }
+        i+=1;
+    }
+    if(v.value<0){v.value=x.value;}
+    if(v.value<0){return missing(sheet,x,choice.block);}
+    if(v.kind!=0 && v.kind!=kind){return problem(sheet,"Variable type changes for "+v.name,choice.block);}
+    v.kind=kind;v.mark=2;
+    return true;
+}
+// All branches, even a fallback that is never selected, have the same type.
+// Run this after visiting all widths so conditional aliases have known types.
+fn type_check(sheet:Sheet,x:Expression,kind:int32,key:string,block:int32)->bool{
+    if(x.kind!=0 && x.kind!=kind){return problem(sheet,"Type mismatch for "+key,block);}
+    var i:int32=0;
+    while(i<x.refs.Len()){
+        let index=x.refs.Get(i);
+        if(index>=0 && sheet.variables.Get(index).kind!=kind){
+            return problem(sheet,"Type mismatch: "+x.names.Get(i)+" in "+key,block);
+        }
         i+=1;
     }
     return true;
 }
 // Width updates and widget resolution reuse all parsed objects. Cache the
 // largest interval around the current width with unchanged media matches.
-pub fn viewport(sheet:Sheet,width:int64){
-    var w=width;
-    if(w<0){w=0;}
-    if(w>2147483647){w=2147483647;}
+fn apply_width(sheet:Sheet,w:int64,checking:bool)->bool{
     sheet.width=w;
-    if(!sheet.ok || (w>=sheet.low && w<=sheet.high)){return;}
+    if(w>=sheet.low && w<=sheet.high){return true;}
     sheet.low=0;sheet.high=2147483647;
     var i:int32=0;
     while(i<sheet.scopes.Len()){
@@ -311,27 +367,102 @@ pub fn viewport(sheet:Sheet,width:int64){
     i=0;
     while(i<sheet.variables.Len()){
         let v=sheet.variables.Get(i);
-        v.value=-1;
+        v.value=-1;v.mark=0;v.pick=-1;
         var j=v.choices.Len()-1;
         while(j>=0){
-            let choice=v.choices.Get(j);
-            if(choice.scope.active){v.value=choice.value;break;}
+            if(v.choices.Get(j).scope.active){v.pick=j;break;}
             j-=1;
         }
         i+=1;
     }
     i=0;
-    while(i<sheet.bindings.Len()){
-        let bind=sheet.bindings.Get(i);
-        var value=bind.variable.value;
-        if(value<0){value=bind.fallback;}
-        assign(bind.target,bind.key,value);
+    while(i<sheet.variables.Len()){
+        if(!evaluate(sheet,sheet.variables.Get(i))){return false;}
         i+=1;
     }
+    if(checking){
+        i=0;
+        while(i<sheet.variables.Len()){
+            let v=sheet.variables.Get(i);
+            var j:int32=0;
+            while(j<v.choices.Len()){
+                let choice=v.choices.Get(j);
+                if(j!=v.pick && choice.scope.active && selected_value(sheet,choice.expr)<0){
+                    return missing(sheet,choice.expr,choice.block);
+                }
+                j+=1;
+            }
+            i+=1;
+        }
+    }
+    i=0;
+    while(i<sheet.bindings.Len()){
+        let bind=sheet.bindings.Get(i);
+        if(bind.scope.active){
+            let value=selected_value(sheet,bind.expr);
+            if(value<0){return missing(sheet,bind.expr,bind.block);}
+            if(bind.live){assign(bind.target,bind.key,value);}
+        }
+        i+=1;
+    }
+    return true;
+}
+pub fn viewport(sheet:Sheet,width:int64){
+    var w=width;
+    if(w<0){w=0;}
+    if(w>2147483647){w=2147483647;}
+    if(!sheet.ok){sheet.width=w;return;}
+    apply_width(sheet,w,false);
+}
+fn compile_values(sheet:Sheet)->bool{
+    var i:int32=0;
+    while(i<sheet.variables.Len()){
+        let v=sheet.variables.Get(i);
+        var j:int32=0;
+        while(j<v.choices.Len()){
+            link_names(sheet,v.choices.Get(j).expr);
+            j+=1;
+        }
+        i+=1;
+    }
+    // One representative width per interval, at most 2*128+1 passes.
+    if(!apply_width(sheet,0,true)){return false;}
+    while(sheet.high<2147483647){
+        if(!apply_width(sheet,sheet.high+1,true)){return false;}
+    }
+    i=0;
+    while(i<sheet.variables.Len()){
+        let v=sheet.variables.Get(i);
+        var j:int32=0;
+        while(j<v.choices.Len()){
+            let choice=v.choices.Get(j);
+            if(!type_check(sheet,choice.expr,v.kind,v.name,choice.block)){return false;}
+            j+=1;
+        }
+        i+=1;
+    }
+    // Compact once. Repeated declarations of a property only cost one
+    // binding at a width change, regardless of the number of overrides.
+    var kept:int32=0;
+    i=0;
+    while(i<sheet.bindings.Len()){
+        let b=sheet.bindings.Get(i);
+        var kind:int32=2;
+        if(b.key=="background" || b.key=="color" || b.key=="border-color"){kind=1;}
+        if(!type_check(sheet,b.expr,kind,b.key,b.block)){return false;}
+        if(b.live){
+            if(kept!=i){sheet.bindings.Set(kept,b);}
+            kept+=1;
+        }
+        i+=1;
+    }
+    while(sheet.bindings.Len()>kept){sheet.bindings.Remove(sheet.bindings.Len()-1);}
+    return true;
 }
 fn reject(sheet:Sheet,reason:string,index:int32)->Sheet{
     sheet.rules.Clear();sheet.variables.Clear();sheet.bindings.Clear();sheet.scopes.Clear();
-    sheet.error=reason+" (block "+ToString(index+1)+")";
+    problem(sheet,reason,index);
+    sheet.width=0;sheet.low=0;sheet.high=-1;
     return sheet;
 }
 // Strip comments before splitting blocks. A comment cannot turn two
@@ -466,6 +597,7 @@ pub fn parse(text:string)->Sheet{
         }
         i+=1;
     }
+    if(!compile_values(sheet)){return reject(sheet,"Invalid variable",0);}
     sheet.ok=true;viewport(sheet,0);
     return sheet;
 }

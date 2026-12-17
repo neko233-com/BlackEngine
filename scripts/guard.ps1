@@ -102,29 +102,85 @@ function Close-BeRunCache($Run) {
 }
 
 function Remove-BeRunCache([string]$Path) {
-    $dir = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
-    if (!$dir -or !$dir.PSIsContainer -or $dir.Name -cnotmatch '^run-[0-9a-f]{32}$' -or
-        $dir.Parent.FullName -ne (Get-BeCacheRoot) -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        return $false
-    }
-    $marker = Join-Path $dir.FullName '.be-owner'
-    if (![IO.File]::Exists($marker) -or ([IO.File]::GetAttributes($marker) -band [IO.FileAttributes]::ReparsePoint)) {
-        return $false
-    }
     try {
-        # FileShare.None is held by the owning pwsh until its entire job exits.
+        # Validate the literal, fully qualified direct child before touching it.
+        if (![IO.Path]::IsPathFullyQualified($Path)) { return $false }
+        $root = Get-BeCacheRoot
+        $pathName = [IO.Path]::TrimEndingDirectorySeparator($Path)
+        $name = [IO.Path]::GetFileName($pathName)
+        $expected = [IO.Path]::Combine($root, $name)
+        if ($name -cnotmatch '\Arun-[0-9a-f]{32}\z' -or
+            ![StringComparer]::OrdinalIgnoreCase.Equals($pathName, $expected)) { return $false }
+        $dir = Get-Item -LiteralPath $expected -Force -ErrorAction Stop
+        $link = [IO.FileAttributes]::ReparsePoint
+        if ($dir -isnot [IO.DirectoryInfo] -or $dir.Name -cne $name -or
+            $dir.Parent.FullName -ne $root -or ($dir.Attributes -band $link)) { return $false }
+        $marker = [IO.Path]::Combine($expected, '.be-owner')
+        $owner = Get-Item -LiteralPath $marker -Force -ErrorAction Stop
+        if ($owner -isnot [IO.FileInfo] -or $owner.Name -cne '.be-owner' -or
+            ($owner.Attributes -band $link) -or $owner.LinkType) { return $false }
+
+        # A live owner or another sweeper denies this open. Keep it exclusive
+        # through preflight and every payload deletion, including nested runs.
         $lease = [IO.File]::Open($marker, 'Open', 'Read', 'None')
         try {
-            if ($lease.Length -ne $dir.Name.Length) { return $false }
-            $reader = [IO.StreamReader]::new($lease)
-            if ($reader.ReadToEnd() -cne $dir.Name) { return $false }
+            if ($lease.Length -ne $name.Length) { return $false }
+            $bytes = [byte[]]::new($name.Length)
+            $lease.ReadExactly($bytes, 0, $bytes.Length)
+            if ([Text.Encoding]::ASCII.GetString($bytes) -cne $name) { return $false }
+
+            # Enumerate one level at a time. Never enqueue a linked directory
+            # and never remove even one payload entry if preflight finds a link.
+            $dirs = [Collections.Generic.List[IO.DirectoryInfo]]::new()
+            $files = [Collections.Generic.List[IO.FileInfo]]::new()
+            $dirs.Add($dir)
+            for ($i = 0; $i -lt $dirs.Count; $i++) {
+                $parent = $dirs[$i]
+                if ([IO.File]::GetAttributes($parent.FullName) -band $link) { return $false }
+                foreach ($entry in $parent.EnumerateFileSystemInfos()) {
+                    if ($entry.Attributes -band $link) { return $false }
+                    if ($i -eq 0 -and $entry.Name -ceq '.be-owner') { continue }
+                    if ($entry -is [IO.DirectoryInfo]) { $dirs.Add($entry) }
+                    else { $files.Add($entry) }
+                }
+            }
+            foreach ($file in $files) {
+                $attributes = [IO.File]::GetAttributes($file.FullName)
+                if ($attributes -band $link) { return $false }
+                if ($attributes -band [IO.FileAttributes]::ReadOnly) {
+                    # Clearing a hard link's attributes would alter the other name.
+                    if ((Get-Item -LiteralPath $file.FullName -Force -ErrorAction Stop).LinkType) { return $false }
+                    [IO.File]::SetAttributes($file.FullName, $attributes -bxor [IO.FileAttributes]::ReadOnly)
+                }
+                [IO.File]::Delete($file.FullName)
+            }
+            for ($i = $dirs.Count - 1; $i -gt 0; $i--) {
+                $child = $dirs[$i].FullName
+                if ([IO.File]::GetAttributes($child) -band $link) { return $false }
+                [IO.Directory]::Delete($child, $false)
+            }
+            $remaining = $dir.GetFileSystemInfos()
+            if ($remaining.Length -ne 1 -or $remaining[0].Name -cne '.be-owner') { return $false }
         } finally { $lease.Dispose() }
-        # Never recurse into a junction or symbolic link, even inside a marked run.
-        if (Get-ChildItem -LiteralPath $dir.FullName -Force -Recurse -Attributes ReparsePoint -ErrorAction Stop |
-            Select-Object -First 1) { return $false }
-        Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction Stop
+
+        # Keep the original marker until even a busy empty root is gone.
+        # Non-overwriting moves can only restore this run's own verified file.
+        $pending = [IO.Path]::Combine($root, ".be-release-$name-$([guid]::NewGuid().ToString('N'))")
+        [IO.File]::Move($marker, $pending)
+        try {
+            [IO.Directory]::Delete($expected, $false)
+        } catch {
+            $dir.Refresh()
+            if ($dir.Exists -and !($dir.Attributes -band $link)) {
+                [IO.File]::Move($pending, $marker)
+            }
+            return $false
+        }
+        [IO.File]::Delete($pending)
         return $true
-    } catch [IO.IOException] { return $false }
+    } catch [IO.IOException], [UnauthorizedAccessException], [System.Management.Automation.ItemNotFoundException] {
+        return $false
+    }
 }
 
 function Invoke-BeCacheMaintenance {

@@ -10,6 +10,7 @@ import "layouts.wang" as sizes;
 import "docktree.wang" as dock;
 import "tab_strip.wang" as tabs;
 import "layout_storage.wang" as storage;
+import "layout_history.wang" as layout_steps_log;
 import "panel_storage.wang" as files;
 import "stylesheet.wang" as css;
 import "audio_inspector.wang" as sound;
@@ -42,10 +43,13 @@ fn frame(s:editor.State,v:gui.Ui,label:string){
 }
 // Do not set v.target. gui.poll must resolve the visual stack by position.
 fn send(s:editor.State,v:gui.Ui,code:int64,x:int64,y:int64,wheel:int64,button:int64,ctrl:bool,shift:bool,expected:string){
+    dispatch(s,v,code,x,y,wheel,button,ctrl,shift,false,expected);
+}
+fn dispatch(s:editor.State,v:gui.Ui,code:int64,x:int64,y:int64,wheel:int64,button:int64,ctrl:bool,shift:bool,alt:bool,expected:string){
     let h=v.host;
     h.code=code;h.x=x;h.y=y;h.ctrl=ctrl;h.wheel=wheel;
     if(code!=258){h.input="";}
-    mouse.sample(button,ctrl,shift,false);
+    mouse.sample(button,ctrl,shift,alt);
     editor.poll(v);
     if(expected!="" && v.target!=expected){Panic("Occluded "+expected+" by "+v.target);}
     Io.Println("@event "+ToString(code)+" "+v.target+" "+ToString(x)+" "+ToString(y));
@@ -226,6 +230,19 @@ fn arrange_tabs(s:editor.State,v:gui.Ui){
     click(s,v,"Layout");click(s,v,"pick10");
     AssertEq(sizes.encode(s.layout.book),initial);
 }
+// The full strip retains all five tools even at its minimum width. Use the
+// actual overflow arrows until the first tab can be clicked by position.
+fn first_project(s:editor.State,v:gui.Ui){
+    let strip=s.layout.strips.Get(0);
+    AssertEq(strip.count,5);
+    var steps:int32=0;
+    while(strip.canPrev){
+        let old=strip.first;
+        click(s,v,"reveal:"+tabs.previous(strip));
+        Assert(strip.first<old);steps+=1;Assert(steps<5);
+    }
+    click(s,v,"Project");Assert(s.browsing);
+}
 fn exercise(s:editor.State,v:gui.Ui){
     Assert(sizes.split(s.layout.book) && s.view.perspective);
     frame(s,v,"split");
@@ -254,7 +271,7 @@ fn exercise(s:editor.State,v:gui.Ui){
     click(s,v,"menu:Dock");AssertEq(s.kind,"Commands");
     click(s,v,"pick2");AssertEq(s.current,"@performance");
     click(s,v,"menu:Dock");click(s,v,"pick3");Assert(s.agent);
-    click(s,v,"Project");Assert(s.browsing);
+    first_project(s,v);
     click(s,v,"menu:Dock");click(s,v,"pick6");AssertEq(s.panelMax,"Dock");
     key(s,v,27,false,false);AssertEq(s.panelMax,"");
     let b=s.browser_view;
@@ -345,6 +362,13 @@ fn themes(s:editor.State,v:gui.Ui){
     let root=s.p.root;
     let status=s.status;
     let t=css.style();
+    s.p.root=root+"/theme-variables";
+    Assert(editor.refresh_theme(s));css.viewport(s.theme,v.width);
+    css.resolve(s.theme,t,"Scene","tab",false,true,true,false);
+    if(v.width>=2560){AssertEq(t.radius,14);}else{AssertEq(t.radius,11);}
+    AssertEq(t.border,0x76c7ff);AssertEq(t.borderWidth,2);
+    s.p.root=root;
+    frame(s,v,"variables");
     s.p.root=root+"/theme-good";
     Assert(editor.refresh_theme(s));
     Assert(!editor.refresh_theme(s));
@@ -510,6 +534,26 @@ fn nested(s:editor.State,v:gui.Ui){
     Assert(!project.dirty(s.p.scene) && !project.dirty(s.p.game));
     AssertEq(storage.load(s.p.root),finalLayout);
     frame(s,v,"nested");
+    let strip=s.layout.strips.Get(0);
+    if(strip.canNext){
+        let arrow=find(v,"reveal:"+tabs.next(strip));
+        let x=arrow.x+arrow.w/2;let y=arrow.y+arrow.h/2;
+        let old=strip.first;
+        let depth=layout_steps_log.undo_count(s.layout.changes);
+        // The preceding selection was a separate click, not a double click.
+        s.lastTab="";
+        down(s,v,"Project");
+        AssertEq(s.layout.dragged,"Project");
+        send(s,v,512,x,y,0,1,false,false,"");
+        AssertEq(s.layout.scrollDirection,1);
+        s.layout.scrollAt=0;
+        send(s,v,0,x,y,0,1,false,false,"");
+        Assert(strip.first>old);
+        key(s,v,27,false,false);
+        AssertEq(strip.first,old);Assert(!strip.manual);
+        AssertEq(layout_steps_log.undo_count(s.layout.changes),depth);
+        AssertEq(storage.load(s.p.root),finalLayout);
+    }
     let snapshot=editor.diagnostics(s,v);
     key(s,v,119,false,false);AssertEq(s.kind,"Diagnostics");
     frame(s,v,"debug");
@@ -575,7 +619,7 @@ fn asset_pick(s:editor.State,v:gui.Ui,term:string){
 fn waveform(s:editor.State,v:gui.Ui,sprites:bool){
     let a=s.audio;let r=a.area;
     let scene=s.p.scene.text;let game=s.p.game.text;
-    click(s,v,"Project");
+    first_project(s,v);
     asset_pick(s,v,"t:wav Signal");
     AssertEq(a.path,"assets/Signal.WAV");AssertEq(r.frames,48000);AssertEq(r.rate,48000);
     AssertEq(a.data.processed,32768);
@@ -714,6 +758,62 @@ fn sprite_groups(s:editor.State,v:gui.Ui){
     AssertEq(s.pane,"Panels");
     AssertEq(storage.load(s.p.root),sizes.encode(s.layout.book));
     frame(s,v,"tools");
+}
+fn layout_steps(s:editor.State,v:gui.Ui){
+    let m=s.layout;let root=s.p.root;
+    let scene=s.p.scene.text;let game=s.p.game.text;
+    pane(s,v,53,"Project");
+    let depth=layout_steps_log.undo_count(m.changes);
+    Assert(depth>0);
+    key(s,v,34,true,true);AssertEq(s.pane,"Panels");
+    key(s,v,34,true,false);AssertEq(s.pane,"Project");
+    key(s,v,33,true,false);AssertEq(s.pane,"Panels");
+    key(s,v,33,true,true);AssertEq(s.pane,"Project");
+    AssertEq(layout_steps_log.undo_count(m.changes),depth);
+    let before=sizes.encode(m.book);
+    key(s,v,32,true,true);
+    AssertEq(s.kind,"DockPlacement");
+    frame(s,v,"placement");
+    click(s,v,"DockMaximize");AssertEq(s.panelMax,"Dock");
+    key(s,v,27,false,false);AssertEq(s.panelMax,"");
+    key(s,v,32,true,true);AssertEq(s.kind,"DockPlacement");
+    key(s,v,27,false,false);
+    AssertEq(sizes.encode(m.book),before);
+    let r=find(v,"Project");
+    send(s,v,516,r.x+10,r.y+14,0,0,false,false,"Project");
+    AssertEq(s.kind,"DockPlacement");
+    // Filter against the present snapshot and merge into the Console group.
+    v.host.input="Insert before   /   Console";
+    send(s,v,258,v.host.x,v.host.y,0,0,false,false,"");
+    AssertEq(s.picker.index.Len(),1);
+    key(s,v,13,false,false);
+    AssertEq(s.kind,"");
+    let merged=sizes.encode(m.book);
+    Assert(merged!=before && storage.load(root)==merged);
+    AssertEq(dock.owner(sizes.live_tree(m.book),"Console"),"Dock");
+    AssertEq(layout_steps_log.undo_count(m.changes),depth+1);
+    click(s,v,"Layout");click(s,v,"pick11");
+    AssertEq(storage.load(root),before);
+    AssertEq(sizes.encode(m.book),before);
+    AssertEq(layout_steps_log.redo_count(m.changes),1);
+    click(s,v,"Layout");frame(s,v,"layoutsteps");click(s,v,"pick12");
+    AssertEq(storage.load(root),merged);
+    dispatch(s,v,90,0,0,0,0,true,false,true,"");
+    AssertEq(storage.load(root),before);
+    dispatch(s,v,89,0,0,0,0,true,false,true,"");
+    AssertEq(storage.load(root),merged);
+    dispatch(s,v,90,0,0,0,0,true,false,true,"");
+    AssertEq(storage.load(root),before);
+    Assert(editor.tool_visible(s,"Console") && editor.tool_visible(s,"Project"));
+    // Choosing an already active item cannot destroy redo.
+    pane(s,v,53,"Project");AssertEq(layout_steps_log.redo_count(m.changes),1);
+    click(s,v,"Layout");click(s,v,"pick0");Assert(!sizes.split(m.book));
+    AssertEq(layout_steps_log.redo_count(m.changes),0);
+    click(s,v,"Layout");click(s,v,"pick11");
+    AssertEq(storage.load(root),before);
+    AssertEq(sizes.encode(m.book),before);
+    click(s,v,"Console");
+    AssertEq(s.p.scene.text,scene);AssertEq(s.p.game.text,game);
 }
 fn groups(s:editor.State,v:gui.Ui){
     let book=s.layout.book;let root=s.p.root;
@@ -926,7 +1026,7 @@ fn main(){
         extensions(s,v,args.Get(3)=="sprites");
         waveform(s,v,args.Get(3)=="sprites");
         model_preview(s,v,args.Get(3)=="sprites");
-        if(args.Get(3)=="themes"){groups(s,v);}else{sprite_groups(s,v);}
+        if(args.Get(3)=="themes"){groups(s,v);layout_steps(s,v);}else{sprite_groups(s,v);}
         check_monitor(s,v,args.Get(3)=="sprites");
         edit_panels(s,v,args.Get(3)=="sprites");
         Io.Println("@state "+editor.diagnostics(s,v));

@@ -48,6 +48,30 @@ try {
     if($tasks.total -ne 1 -or $tasks.rows[0].id -ne 't3' -or 'details' -in $tasks.rows[0].PSObject.Properties.Name){throw 'Unexpected agent filter'}
     $task=Invoke-BeProcess $agent ($base+@('--agent','--id','t5')) 20|ConvertFrom-Json
     if($task.rows[0].details.effect -notlike '潮声*'){throw 'Missing handoff'}
+    $fullPage=Invoke-BeProcess $agent ($base+@('--agent','--section','tasks')) 20
+    $cols=@('--agent','--fields','id,status')
+    $result=Invoke-BeProcess $agent ($base+$cols) 20
+    $page=$result|ConvertFrom-Json
+    $whole=$fullPage|ConvertFrom-Json
+    if($page.total -ne 12 -or $page.rows.Count -ne 12 -or $page.revision -cne $summary.revision){throw 'Lost task metadata'}
+    for($i=0;$i -lt 12;$i++){
+        $row=$page.rows[$i]
+        if($row.PSObject.Properties.Name.Count -ne 2 -or $row.id -cne $whole.rows[$i].id -or
+            $row.status -cne $whole.rows[$i].status){throw 'Wrong projected fields or task order'}
+    }
+    "Task list $([Text.Encoding]::UTF8.GetByteCount($fullPage)) bytes, id/status $([Text.Encoding]::UTF8.GetByteCount($result)) bytes"
+    $detail=Invoke-BeProcess $agent ($base+@('--agent','--fields','details','--offset','4','--limit','1')) 20|ConvertFrom-Json
+    if($detail.rows[0].details.effect -notlike '潮声*' -or $detail.rows[0].PSObject.Properties.Name -cne 'details'){throw 'Projection leaked other fields'}
+    $poll=Invoke-BeProcess $agent ($base+$cols+@('--since',$summary.revision)) 20|ConvertFrom-Json
+    if(!$poll.unchanged){throw 'Field projection missed cached revision'}
+    foreach($bad in @(@('--agent','--fields','id,id','--since',$summary.revision),
+                     @('--agent','--fields','id','--section','history'),@('--json','--fields','status'),
+                     @('--pipe','--fields','title'))){
+        try {
+            $null=Invoke-BeProcess $agent ($base+$bad) 20 -InputFile $inputPath
+            throw "Invalid fields accepted $bad"
+        } catch {if($_.Exception.Message -notmatch 'failed with exit code 2$'){throw}}
+    }
     $null=Invoke-BeProcess $agent ($base+@('--agent','--section','coordination')) 20|ConvertFrom-Json
     [IO.File]::WriteAllText($inputPath,$update)
     $reply=Invoke-BeProcess $agent ($base+@('--pipe')) 20 -InputFile $inputPath

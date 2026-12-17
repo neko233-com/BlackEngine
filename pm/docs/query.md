@@ -47,7 +47,24 @@ if ($page.rows.Count -gt 0) {
 
 只有任务可使用 `--role`、`--owner`、`--id`。条件同时生效。岗位使用看板定义的小写代码，负责人按完整名称忽略大小写匹配，ID 区分大小写。关闭后端不会删除已有后端任务，列表和摘要仍包含它们。
 
+## 只取任务需要的列
+
+在上面的 pwsh 会话中，先读取状态列，再单独取一项的交接资料。
+
+```powershell
+$status = Invoke-BeProcess $pm ($base + @('--fields','id,status,blocked','--limit','8')) 20 | ConvertFrom-Json
+if ($status.rows.Count) {
+    $handoff = Invoke-BeProcess $pm ($base + @('--id',$status.rows[0].id,'--fields','id,details')) 20 | ConvertFrom-Json
+    if ($handoff.revision -ne $status.revision) { throw '看板已变化，请重新查询' }
+    $handoff.rows
+}
+```
+
+`--fields` 仅用于只读 `--agent` 任务查询，可省略 `--section tasks`。可选列为 `id,title,status,owner,role,blocked,progress,start,end,depends,asset,conflict,details`，名称区分大小写。逗号两边不加空格。未知、重复或空列会报错。显式选择时允许多行详情，也可以省略 ID。需要合并多次结果时建议保留 ID。分页、修订号和总数仍然返回。缓存键需包含字段选择，修改字段时去掉 `--since`。
+
 ## Wang 接口
+
+`query.project_tasks(b,role,owner,id,offset,limit,fields)` 直接从看板生成指定列，使用 `query.field_error(fields)` 可在读取缓存前校验列名，空字符串返回值表示通过。
 
 在 PM 源码中导入 [query.wang](../src/query.wang) 并调用 `query.select(b, section, role, owner, id, offset, limit)`。前三个筛选字符串 `role`、`owner`、`id` 传空串表示不筛选，`offset` 和 `limit` 为 `int64`。接口接受非负偏移，调用方传入的偏移超过总数时直接返回空页。摘要和诊断也传入默认参数 `0,16`。非法看板、未知分区、无效筛选或越界分页参数返回 `ok=false` 和 `error`。纯查询不添加项目名和修订号，由 CLI 在成功结果上附加修订号。
 

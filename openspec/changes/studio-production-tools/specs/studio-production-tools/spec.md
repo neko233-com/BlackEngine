@@ -63,6 +63,14 @@ The PM SHALL expose bounded data queries without loading HTML or invoking a brow
 - **THEN** the native validator reports the proposed revision without saving
 - **AND** committing the same operation against the same base produces the predicted revision
 
+### Requirement: Task field selection
+The PM CLI SHALL allow a read-only agent to select a subset of task columns while retaining the same revision, order, total and page boundaries.
+
+#### Scenario: A coordinator checks the status of a team
+- **WHEN** the agent queries tasks with `--fields id,status`
+- **THEN** each row contains only the requested ID and status
+- **AND** an invalid column list fails even with an unchanged revision
+
 ### Requirement: Projected game UI
 The runtime SHALL support drawing an existing two-dimensional layout in a three-dimensional scene with consistent occlusion and pointer events.
 

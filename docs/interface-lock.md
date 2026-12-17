@@ -1306,3 +1306,11 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - Web 的 updates.bundleDownloads() 返回当前整组更新控制器或 null。download 支持可选的 AbortSignal。配置、进度、取消和激活时序见[边玩边下](play-while-downloading.md)。
 - [cinematic](../src/render/cinematic.wang) 通过 create、key、add、seek、develop、render、render_timeline 复用 Rig，hfov、vfov、set_fov 的角度单位为度。绝对采样使用毫秒。场景和灯光动画由宿主同时采样。详见[镜头轨](cinematic.md)。
 - [world_canvas](../src/ui/world_canvas.wang) 的 frame(img)、surface(id,w,h) 在初始化时分配缓冲。每帧先用 begin(frame,camera) 准备相机，draw(frame,surface) 写入通过深度和裁剪测试的 UI 像素。refresh、pick、route、cancel 的语义、缓存失效与单指针规则见[世界画布](world-canvas.md)。
+
+### 4.93 停靠、主题变量与按列查询
+
+- [dock_options](../editor/src/dock_options.wang) 用 create 分配一次。prepare(m,base,source,w,h,zh) 从捕获的树生成同序的 rows 和 labels。propose(m,base,result,i,w,h) 使用同一棵基准树、原始行号和客户区尺寸。失败保持结果不变。见[工具组](../editor/docs/layout-groups.md)。
+- [tab_strip](../editor/src/tab_strip.wang) 的 navigate(strip,key) 接收 Left、Right、Home、End，返回工具 ID。drag_direction、drop_slot 使用条内像素，before 将全序列槽位转为插入参照。宿主负责计时、捕获与取消。
+- [layout_history](../editor/src/layout_history.wang) 的 create、record、undo、redo、undo_count、redo_count 管理单个会话的 32 对 BEL 快照。undo 和 redo 在没有记录时返回空字符串。layout_session.persist 记录操作，sync 只同步。工作区诊断增加 layoutUndo 和 layoutRedo 计数。
+- stylesheet.parse 和 resolve 保持原签名，变量的类型、引用边界和宽度覆盖见[主题变量](../editor/docs/style-variables.md)。
+- PM 的 query.field_error(fields) 在命中缓存前检查列名。query.project_tasks(b,role,owner,id,offset,limit,fields) 按需构建列。见[只读查询](../pm/docs/query.md)。
