@@ -72,7 +72,7 @@ fn main(){
 ```powershell
 pwsh -NoProfile -File ./tools/test-audio-monitor.ps1
 pwsh -NoProfile -File ./editor/tools/test-editor-contract.ps1 -Units -Matrix
-pwsh -NoProfile -File ./tools/be.ps1 test
+pwsh -NoProfile -File ./tools/be.ps1 test tests/audio_diagnostics.test.wang
 ```
 
 `be cui mix` 使用离线输入文件作为声源。每个立体声 BGM 或音效文件会占用两个硬声像音源，`active` 仍按一个文件统计。单独的 `snapshot(s)` 仅统计 Duplex 输入。离线命令的 `sending` 表示模拟按键发言状态，没有向外发送数据。

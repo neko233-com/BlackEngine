@@ -113,6 +113,12 @@ The Win32 host SHALL separate physical shortcut keys, committed text and composi
 - **THEN** the PM group fails with evidence for that case and still evaluates the other cases
 - **AND** no desktop input, clipboard or user project code is used
 
+#### Scenario: Review a native group offline
+- **WHEN** a native input group produces its PM verdict
+- **THEN** a script-free HTML index lists cases in manifest order with links to verified replays and their last captured frames
+- **AND** the overview separates the group verdict from overall readiness, shows stale snapshots, distinguishes failed checks from frame mismatches and omits images for runner errors
+- **AND** the CLI and JSON records remain data-only
+
 ### Requirement: Transactional workspace gestures
 The native Studio client SHALL use the same relative splitter behavior in the editor and admin layouts, preserving their independent size preferences. Native replay SHALL only invoke approved in-memory controls.
 

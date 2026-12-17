@@ -6,6 +6,14 @@ Status labels are mandatory on every capability claim:
 `[implemented]` (runs on this machine, command in the report) · `[partial]` (runs with a named limit) ·
 `[planned]` (designed, absent) · `[blocked]` (implemented up to a missing Wang/OS capability — always name it).
 
+## 对象池跨帧回收
+
+`src/core/object_pool.wang` 保留原槽号接口。下列签名中 p 为 ObjectPool，id 和 serial 为 int64。
+
+- `ObjectSerial(p,id) -> int64` 对活动槽返回池内唯一的正序号，对无效槽返回 0。`used` 数组保存最后发放序号，0 代表从未发放。旧代码检查使用历史时应判断大于 0。
+- `ObjectIsCurrent(p,id,serial) -> bool` 无副作用。`ObjectReleaseCurrent(p,id,serial) -> bool` 对越界返回范围错误，对已释放或序号不匹配返回 `PoolErrStaleCode()`，保留当前载荷和分配状态。序号只在同一池实例中有效。
+- `ObjectPeakUsed(p)`、`ObjectFullCount(p)`、`ObjectStaleCount(p)` 均返回 int64。发放序号达 int64 上限后 `ObjectPeek` 和 `ObjectAcquire` 返回 -1，尚有空位时申请错误码为 `PoolErrExhaustedCode()`。验证见[对象池](frame-anim-pool.md#跨帧回调和复用安全)。
+
 ## 1. Measured facts (2026-12-10, this machine)
 
 | Fact | Number | Consequence |
@@ -1356,7 +1364,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - text_field_view.draw(surface,f,x,y,w,h,ink,accent) 返回光标的客户区 X。hit(surface,f,x,w,mouseX) 接受绝对坐标并返回正文标量下标。gdi.prepare_line(surface,text) 准备当前文字，line_px 和 line_hit 双向转换，paint_line 按裁剪区域绘制，round_box 绘制圆角矩形。文字缓冲与字体跟随 Surface 释放。
 - window_win32.window_poll 增加 text、preedit、cancel_preedit 事件，key 携带 UTF-8 字符串。composition_events(events,result,preedit,hasResult,hasPreedit) 按先提交再预编辑的顺序追加事件。position_ime(win,x,y) 使用客户区坐标，只有拥有焦点的窗口可定位候选框。
 - studio.text_event(a,kind,value) 向当前搜索框提交输入，end_search(a) 终止编辑。search_view.draw(s,a,x,y,w,h,prompt) 同步 hit 区域与候选框坐标。browser.shortcut_modifiers(b,code,ctrl,shift,text) 保留 shortcut 的无 Shift 调用方式。query_window(b,room) 以完整字符截取可见范围。start_query_drag 与 query_drag 在工作区为 Project 搜索框管理捕获。
-- [原生输入](native-input.md) 入口为 be preview input 和 be cui input。原始证据使用 blackengine.studio-input/1。PM 分组由 pm/input.ps1 读取独立的步骤清单。
+- [原生输入](native-input.md) 入口为 be preview input 和 be cui input。原始证据使用 blackengine.studio-input/1。PM 分组由 pm/input.ps1 读取独立的步骤清单。输出目录增加 index.html，按 PM 复判展示原生用例和最后一帧。标准输出、acceptance.json 和 case-N.json 保持原有结构。
 
 ### 工作区分隔条与布局回放
 

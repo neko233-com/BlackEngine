@@ -7,7 +7,8 @@ param(
     [switch]$NativeOnly,
     [ValidateRange(1, 86400)][int]$TimeoutSeconds = 3200,
     [switch]$RequireNativeCoverage,
-    [switch]$VerifyDemoShots
+    [switch]$VerifyDemoShots,
+    [string[]]$TestFile
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,6 +17,19 @@ $root = Split-Path -Parent $PSScriptRoot
 if ($NativeOnly -and $VerifyDemoShots) { throw 'Demo verification requires both suites' }
 if ($SkipNative -and ($RequireNativeCoverage -or $VerifyDemoShots -or $NativeOnly)) {
     throw 'Native coverage and external demo rendering require the native toolchain'
+}
+$selected = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+if ($PSBoundParameters.ContainsKey('TestFile')) {
+    if (!$TestFile.Count -or $VerifyDemoShots) { throw 'Select test files without demo verification' }
+    foreach ($name in $TestFile) {
+        $file = ($name -replace '\\','/') -replace '^\./',''
+        if ($file -cnotmatch '\Atests/(?:[\w-]+/)*[\w.-]+\.test\.wang\z' -or
+            !(Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf)) {
+            throw "Expected an existing tests/*.test.wang file: $name"
+        }
+        [void]$selected.Add($file.Substring(6))
+    }
+    "Selected engine tests: $($selected -join ', ')"
 }
 $wang = Get-Wang
 
@@ -51,8 +65,22 @@ try {
     @('[init]','defaultBranch = main','[gc]','auto = 0','[maintenance]','auto = false','[core]','fsmonitor = false') |
         Set-Content -LiteralPath $env:GIT_CONFIG_GLOBAL -Encoding ascii
     $suiteDir = New-Item -ItemType Directory -Path (Join-Path $run.FullName 'build-suite')
-    foreach ($item in 'wang.toml','README.md','src','tests') {
+    foreach ($item in 'wang.toml','README.md','src') {
         Copy-Item -LiteralPath (Join-Path $root $item) -Destination $suiteDir.FullName -Recurse
+    }
+    if ($selected.Count) {
+        # Keep non-test helpers and fixtures at their original relative paths.
+        $testsDir = Join-Path $root 'tests'
+        $target = Join-Path $suiteDir.FullName 'tests'
+        foreach ($file in Get-ChildItem -LiteralPath $testsDir -File -Recurse -Force) {
+            $rel = [IO.Path]::GetRelativePath($testsDir,$file.FullName).Replace('\','/')
+            if ($rel.EndsWith('.test.wang',[StringComparison]::OrdinalIgnoreCase) -and !$selected.Contains($rel)) { continue }
+            $dest = Join-Path $target $rel
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
+            [IO.File]::Copy($file.FullName,$dest)
+        }
+    } else {
+        Copy-Item -LiteralPath (Join-Path $root 'tests') -Destination $suiteDir.FullName -Recurse
     }
     Push-Location $suiteDir.FullName
     $entered = $true
@@ -63,6 +91,7 @@ try {
     foreach ($file in Get-ChildItem -LiteralPath $testRoot -Recurse -File -Filter '*.test.wang') {
         [void]$pending.Add([IO.Path]::GetRelativePath($testRoot, $file.FullName).Replace('\','/'))
     }
+    if ($selected.Count -and !$selected.SetEquals($pending)) { throw 'Selected tests do not match the isolated suite' }
     $expectedCount = $pending.Count
     if (!$expectedCount) { throw 'No engine tests found' }
 
@@ -98,6 +127,10 @@ try {
                 if ($pending.Count) { throw "Unexecuted test files: $($pending -join ', ')" }
                 # Independently compare new renderer outputs with known frames.
                 foreach ($shot in 'engine-frame','urp-full','urp-minimum') {
+                    if ($selected.Count) {
+                        $owner = if ($shot -eq 'engine-frame') { 'engine_frame.test.wang' } else { 'urp_pipeline.test.wang' }
+                        if (!$selected.Contains($owner)) { continue }
+                    }
                     $expected = Get-FileHash -LiteralPath "tests/fixtures/visual/$shot.png"
                     $rendered = Get-FileHash -LiteralPath "build/shots/$shot.png"
                     if ($expected.Hash -ne $rendered.Hash) { throw "Renderer changed: $shot" }
@@ -124,6 +157,7 @@ try {
     if ($SkipNative) { "interpreter passed, native not requested" }
     elseif ($NativeOnly) { "native suite complete, $unsupported unsupported, interpreter not requested" }
     elseif ($unsupported) { "supported tests passed, $unsupported native files unsupported" }
+    elseif ($selected.Count) { "selected tests passed ($expectedCount files)" }
     else { "all gates green" }
 }
 finally {

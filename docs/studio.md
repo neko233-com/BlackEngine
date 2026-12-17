@@ -11,7 +11,7 @@ pwsh -NoProfile -File ./tools/be.ps1 studio
 pwsh -NoProfile -File ./tools/be.ps1 studio admin
 pwsh -NoProfile -File ./tools/be.ps1 studio shots
 pwsh -NoProfile -File ./tools/be.ps1 studio smoke
-pwsh -NoProfile -File ./tools/be.ps1 test
+pwsh -NoProfile -File ./tools/be.ps1 test tests/studio.test.wang tests/desktop.test.wang
 pwsh -NoProfile -File ./tools/be.ps1 pack
 ```
 

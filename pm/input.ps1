@@ -12,6 +12,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
 . "$root/scripts/input-plan.ps1"
+. "$PSScriptRoot/input-review.ps1"
 
 function Get-InputDigest([byte[]]$Bytes){
     return [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($Bytes))
@@ -100,6 +101,7 @@ function Invoke-InputMeasurement($Plan,[string]$Exe,[string]$Workspace,$Detail){
     $Detail.reason=$r.reason
     $Detail.observed=$r.observed
     $Detail.ok=$r.ok
+    return Join-Path $folder $r.frames[-1]
 }
 
 $lease=New-BeRunCache
@@ -136,6 +138,7 @@ try{
     [void](New-Item -ItemType Directory -Path (Get-InputLocation $dest) -ErrorAction Stop)
     $lines=[Collections.Generic.List[string]]::new()
     $lines.Add("BECHECK1`t$version`t$($spec.revision)`t$($spec.planRevision)")
+    $reviews=[Collections.Generic.List[object]]::new()
     $i=0
     foreach($task in $spec.pending){
         $i++
@@ -143,8 +146,9 @@ try{
         $detail=[ordered]@{group=$Group;task=$task.task;case=$task.case;ok=$false;version=$version
             revision=$spec.revision;planRevision=$spec.planRevision;planSha256=$plan.sha
             runnerSha256=$binaryHash;frame_hash='-';reason=''}
+        $lastFrame=$null
         try{
-            Invoke-InputMeasurement $plan $exe "$base/case-$i" $detail
+            $lastFrame=Invoke-InputMeasurement $plan $exe "$base/case-$i" $detail
         }catch{
             $detail.reason='runner_error'
             $detail.error=$_.Exception.Message.Replace($base,'<lease>')
@@ -152,6 +156,8 @@ try{
         $result=if($detail.ok){'pass'}else{'fail'}
         $proof="case-$i.json"
         Write-InputFile "$dest/$proof" (ConvertTo-Json $detail -Depth 6 -Compress)
+        $detail.lastFrame=$lastFrame
+        $reviews.Add($detail)
         $lines.Add("result`t$Group`t$($task.task)`t$($task.case)`t$result`t$($detail.frame_hash)`t$proof")
     }
     $resultPath=Join-Path $dest 'results.tsv'
@@ -173,6 +179,7 @@ try{
     $verdict.output=$dest
     $json=ConvertTo-Json -InputObject $verdict -Depth 8 -Compress
     Write-InputFile "$dest/acceptance.json" $json
+    Write-InputFile "$dest/index.html" (New-InputReviewHtml $verdict $reviews $dest)
     $json
     if(!$verdict.ready){throw 'Studio input acceptance failed. Inspect acceptance.json and case-*.json.'}
 }finally{Close-BeRunCache $lease}

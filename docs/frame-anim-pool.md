@@ -1,8 +1,6 @@
-# 帧动画 + 对象池（frame-anim-pool lane）
+# 帧动画和对象池
 
-状态：`[implemented]`（本机可跑，命令与数字在文末）。新模块为 leaf，未接入 `src/main.wang`（按并行车道约定，不碰别人的文件）。
-
-## 文件（本车道唯一写入）
+帧动画池、整数池和图像池共用同一套槽位管理。调用方按需导入模块，自己持有池和载荷。
 
 - `src/core/object_pool.wang` — `ObjectPool` 槽管理器 + `IntPool` / `ImagePool` 两个 SoA 具体包装
 - `src/animation/frame_anim.wang` — `SpriteSheet` / `FrameAnimState` / `FramePool` + 渲染
@@ -26,6 +24,25 @@
 
 零 GC：构造后不再 `push` / `List.New()`；acquire/release/compact/peek 只 `get`/`set`。零全局可变状态；无墙钟、无随机；同操作序列双跑完全一致。
 
+### 跨帧回调和复用安全
+
+同一槽位可以先后表示两枚子弹。第一枚子弹的延迟回调只凭槽号操作，会误删第二枚。取得槽位后立即调用 `ObjectSerial(p, id)`，把原池、槽号、序号一起保存。在池所属线程上执行回调，写入载荷前用 `ObjectIsCurrent(p, id, serial)` 校验。只需要回收时直接用 `ObjectReleaseCurrent(p, id, serial)`。回调到达时再读取序号会丢失保护。
+
+```wang
+let p = objpool.ObjectPoolNew(1);
+let first = objpool.ObjectAcquire(p);
+let serial = objpool.ObjectSerial(p, first);
+objpool.ObjectRelease(p, first);
+let second = objpool.ObjectAcquire(p);
+AssertEq(objpool.ObjectReleaseCurrent(p, first, serial), false);
+AssertEq(objpool.ObjectIsActive(p, second), true);
+```
+
+- 序号仅在原池实例内有效。热重载时若重建池，应取消旧回调，避免拿旧序号查询新池。并发访问需要调用方同步。
+- `IntPool`、`ImagePool` 和 `FramePool` 从 `.slots` 取得同一套校验。同步代码仍可用原有槽号接口，按槽号释放不会检查序号。
+- 调优时可读取 `ObjectPeakUsed` 观察同时占用峰值，`ObjectFullCount` 统计池满时的申请失败，`ObjectStaleCount` 统计因序号失效拒绝的释放。只读校验不累计失败。
+- 运行 `pwsh -NoProfile -File ./tools/be.ps1 test tests/object_pool.test.wang tests/frame_anim.test.wang` 验证晚到回调、跨槽误用、压实和序号上限。
+
 ## 2. frame_anim — 帧推进与出图
 
 - `FrameSheetNew(rects, durations, events, mode)`：`durations` 单位 **int64 毫秒**，每帧一个；`events` 是每帧整数事件 id（0 = 无事件），长度不符则视为全 0。`FrameSheetPlain` 是无事件版本。
@@ -43,24 +60,18 @@
 
 `[blocked]` 原生 AOT 无法通过 import 别名访问另一模块的顶层 `let` 常量：报 `AOT cannot resolve variable '<alias>'`。绕过方式：为公开常量提供 PascalCase getter 函数（`PoolOkCode` / `PoolErrFullCode` / `PoolErrRangeCode` / `PoolErrDoubleCode`、`ModeLoopCode` / `ModePingpongCode` / `ModeClampCode` / `FrameErrNoneCode` / `FrameErrSheetCode`），测试与调用方只用 getter。模块内部直接使用自己的顶层 `let` 常量在 AOT 下正常。
 
-## 4. 验证证据（本机，2026-12-11）
+## 4. 验证
 
-```
-$w check src\core\object_pool.wang      -> ok: 3 module(s), 55 function(s), 4 struct(s)
-$w check src\animation\frame_anim.wang  -> ok: 4 module(s), 93 function(s), 8 struct(s)
+在仓库根目录运行下列命令，覆盖对象池和帧动画的解释器与原生测试。构建和测试都由进程守护脚本管理。
 
-$w test tests\object_pool.test.wang -j 1          -> 6 passed, 0 failed, 6 total
-$w test tests\object_pool.test.wang -j 1 --native -> native: 6 passed, 0 failed, 0 unsupported
-$w test tests\frame_anim.test.wang -j 1          -> 10 passed, 0 failed, 10 total
-$w test tests\frame_anim.test.wang -j 1 --native -> native: 10 passed, 0 failed, 0 unsupported
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 test tests/object_pool.test.wang tests/frame_anim.test.wang
 ```
 
-关键数字：
+原有帧动画及复用用例的记录（2026-12-11）
 
 - 对象池 churn：1000 次 acquire/release，`acq=1000 rel=1000 reuse=999`（LIFO 每次还同一槽），`free/active/used` 三条 List 长度始终 3；双跑快照 `snapshot_equal=true`。
 - 拒绝：越界/双释放分别命中 `PoolErrRangeCode()` / `PoolErrDoubleCode()`，错误文本精确匹配。
 - `compact`：4 槽中释放 0、2 后栈顶从 2 变为 0，`integrity=true`。
 - 帧动画：clamp 三帧后 `finished=true loops=1 frame=2`；pingpong 6 次 100ms 得到 `dir: +1→-1→+1, loops=2`；倒放 `2→1→0→2`；事件序列 `[10]` / `[]` / `[30,10]`；双跑 trace `len=194 equal=true`。
 - PNG：`build/shots/frameanim-0.png`、`-1.png`、`-2.png`，各 656 字节，签名 `89504e47`；每帧 48 次 blend，像素非黑，三帧 hash 互不相同；同帧重绘 hash 一致；解释器与 native 三次 hash 完全相同（7487032373295790 / 1581805767850885 / 6153324041295123）。
-
-未跑全量套件（按任务要求）。未接入 `src/main.wang`（leaf 模块，等待整合者接线）。

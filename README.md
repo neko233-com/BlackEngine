@@ -5,7 +5,7 @@ BlackEngine 是用 Wang 开发的 2D / 3D 引擎和 Windows 编辑器。引擎�
 - [blackengine-PM 排期和交付](pm/README.md) · [Agent 按需查询](pm/docs/query.md) · [改版与多模型协作](pm/docs/collaboration.md) · [玩家构建隔离](docs/production-metadata.md)
 - [3D 空间中的 2D 界面](docs/world-canvas.md) · [画布设计器](docs/canvas-assets.md) · [硬件合批](docs/gpu-ui.md) · [策划验收与回放](docs/canvas-testing.md) · [原生输入和离线验收](docs/native-input.md) · [项目编辑器停靠回放](editor/docs/layout-replay.md) · [电影镜头轨](docs/cinematic.md) · [Web 边玩边下](docs/play-while-downloading.md)
 
-- [生产目标与验收进度](openspec/changes/engine-production-workflows/tasks.md) · [业务模块开关](docs/business-modules.md) · [游戏表格与热重载](docs/business-data.md) · [事件总线](docs/business-events.md)
+- [生产目标与验收进度](openspec/changes/engine-production-workflows/tasks.md) · [对象池与跨帧回收](docs/frame-anim-pool.md#跨帧回调和复用安全) · [业务模块开关](docs/business-modules.md) · [游戏表格与热重载](docs/business-data.md) · [事件总线](docs/business-events.md)
 - [Spine 4.3 GPU 蒙皮](docs/spine-gpu.md) · [多路音频与分轨混音](docs/audio-duplex.md) · [Windows 宿主](docs/windows-duplex.md) · [Web 宿主](docs/web-duplex.md)
 - [语音房间与按键讲话](docs/voice-controls.md) · [多人语音缓冲](docs/voice-queue.md) · [WAV 波形和试听](docs/audio-waveform.md) · [Inspector 音频剪辑](editor/docs/audio-inspector.md)
 - [F9 项目面板](editor/docs/panel-manifest.md) · [设计器及临界尺寸验收](editor/docs/panel-designer.md#agent-验收) · [分区主题和圆角](editor/docs/responsive-theme.md) · [2D/3D 主题验收](editor/docs/responsive-theme.md#验证) · [二维网格](editor/docs/grid.md)
@@ -66,7 +66,7 @@ pwsh -NoProfile -File ./tools/be.ps1 sandbox shots
 pwsh -NoProfile -File ./tools/be.ps1 editor smoke
 pwsh -NoProfile -File ./tools/be.ps1 maintain
 pwsh -NoProfile -File ./tools/be.ps1 status
-pwsh -NoProfile -File ./tools/be.ps1 test
+pwsh -NoProfile -File ./tools/be.ps1 test tests/object_pool.test.wang tests/frame_anim.test.wang
 pwsh -NoProfile -File ./tools/be.ps1 pack
 ```
 

@@ -61,7 +61,7 @@ $be = ".\tools\be.ps1"
 & $be maintain                  # 清理已过期的闲置工作目录
 & $be status                    # 环境/能力面自检
 & $be build                     # native AOT 构建 src\main.wang -> build\be
-& $be test                      # 解释器套件 + native 套件
+& $be test tests/object_pool.test.wang tests/frame_anim.test.wang  # 仅运行指定引擎用例
 & $be render demo               # 跑产物（demo|editor|game|bench|shots）
 & $be shots                     # 渲染参考帧到 build\shots
 & $be pack                      # 出 dist\blackengine-<ver>-windows-x64.zip + SHA256SUMS
@@ -129,7 +129,9 @@ Invoke-BeProcess $w @('build-bin','src/demo_cube.wang','--backend','native','--n
 
 ## 验证纪律
 
-- 改任何模块后：`& $be test`（解释器 + native 双套件）。
+- **默认只做增量回归，优先缩短开发和验证时间。** 根据实际 diff 选择受影响模块、直接调用方和相关边界用例。禁止每次修改、提交、推送或每条并行车道都跑全量。只有用户明确要求全量时才运行全量，不能因没匹配到测试而自动扩大范围。
+- 引擎 Wang 改动用 `pwsh -NoProfile -File ./tools/be.ps1 test tests/object_pool.test.wang tests/frame_anim.test.wang` 这样的命令指定相关文件，按实际模块替换示例。只对选中的 Wang 用例做解释器和 native 验证。改共享接口时沿实际依赖补测，失败先复现最小用例，修复后只复测受影响范围。
+- 编辑器、PM 和工具脚本只测受影响的控件、命令或场景。纯文档只做差异和链接检查。编译、启动、截图、OpenSpec 校验也只覆盖本次改动涉及的目标，不重复跑已通过且输入未变的验证，不打包安装。汇报实际测试范围和未验证项。
 - 出图类改动必须落 PNG，并确认像素非全黑（`image.frame_hash` 或肉眼看图）。
 - 任何"已支持"都要有可执行命令佐证；没跑过的写 `未验证`，缺能力的写 `[blocked] 原因`。
 

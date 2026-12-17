@@ -78,7 +78,7 @@ pwsh -NoProfile -File ./tools/be.ps1 editor $project
 ## 复验
 
 ```powershell
-pwsh -NoProfile -File ./tools/be.ps1 test
+pwsh -NoProfile -File ./tools/be.ps1 test tests/editor_layout.test.wang tests/editor_ui.test.wang
 pwsh -NoProfile -File ./scripts/guard.test.ps1
 pwsh -NoProfile -File ./tools/test-templates.ps1 -CreateOnly
 pwsh -NoProfile -File ./editor/tools/test-editor-contract.ps1 -Units -Matrix

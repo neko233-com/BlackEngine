@@ -1,7 +1,7 @@
 # be — BlackEngine one-stop local CLI (no CI, no MSVC required for the Cranelift path).
 #   be pm build|test|open PROJECT    standalone production planner
 #   be build    native AOT build of src/main.wang
-#   be test     interpreter suite + native suite
+#   be test tests/name.test.wang [...]    run selected engine tests on both backends
 #   be render   run the packed binary: demo | editor | game | bench
 #   be pack     versioned zip in dist\  (+ SHA256SUMS)
 #   be shots    render reference frames into build\shots
@@ -131,7 +131,14 @@ switch ($Command.ToLower()) {
         finally { Pop-Location }
     }
     "build" { & (Join-Path $scripts "build.ps1") }
-    "test" { & (Join-Path $scripts "test.ps1") }
+    "test" {
+        if (!$Rest.Count) { throw 'Specify related engine tests, e.g. be test tests/object_pool.test.wang' }
+        if ($Rest.Count -eq 1 -and $Rest[0] -ceq 'all') {
+            & (Join-Path $scripts "test.ps1")
+        } else {
+            & (Join-Path $scripts "test.ps1") -TestFile $Rest -RequireNativeCoverage
+        }
+    }
     "pack" { & (Join-Path $scripts "pack.ps1") }
     "shots" {
         $exe = Join-Path $root "build\be\blackengine.exe"
@@ -161,6 +168,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <pm [build|test|open PROJECT]|goals [open|all|json]|table WORKBOOK.xlsx SHEET|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|test|render [mode]|pack|shots|verify-shots|status>"
+        "usage: be <pm [build|test|open PROJECT]|goals [open|all|json]|table WORKBOOK.xlsx SHEET|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|test FILE.test.wang [...]|render [mode]|pack|shots|verify-shots|status>"
     }
 }

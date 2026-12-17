@@ -70,6 +70,15 @@ try{
         if($report.failed[0].case -cne 'edit' -or $report.failed[0].reason -cne $reason -or
            $report.passed[0].case -cne 'ime' -or $report.passed[1].case -cne 'layout'){throw 'One failure masked another case'}
     }
+    $html=[IO.File]::ReadAllText("$output/index.html")
+    $shots=[regex]::Matches($html,'<a class="shot" href="([^"]+)"><img loading="lazy" src="([^"]+)"')
+    if($shots.Count -ne 3 -or $html -match '<script|<!--review-->' -or
+       ([regex]::Matches($html,'<article class="fail">')).Count -ne [int]$negative -or
+       !$html.Contains("通过 $(3-[int]$negative) / 3") -or
+       ($FrameMismatch -and !$html.Contains('参考帧不匹配 · 预期 -1 · 实测')) -or
+       ($Mismatch -and !$html.Contains('第 12 步 · expectation_failed · 实测 Solan'))){
+        throw 'Grouped HTML lost the PM outcome or failure explanation'
+    }
     $lines=[IO.File]::ReadAllLines("$output/results.tsv")
     if($lines.Length -ne 4 -or $lines[0] -cne "BECHECK1`t$version`t$($report.revision)`t$($report.planRevision)"){
         throw 'Results lost their initial PM snapshot'
@@ -93,6 +102,13 @@ try{
         $hashes=@(foreach($name in $r.frames){(Get-FileHash -LiteralPath "$folder/$name").Hash.ToLowerInvariant()})
         $digest=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData([Text.Encoding]::ASCII.GetBytes(($hashes -join ''))))
         $short=[Convert]::ToInt64($digest.Substring(0,15),16).ToString([Globalization.CultureInfo]::InvariantCulture)
+        $shot=$shots[$i-1].Groups
+        $target=[IO.Path]::GetFullPath($shot[1].Value,$output)
+        $png=[IO.Path]::GetFullPath($shot[2].Value,$output)
+        if($target -cne $detail.html -or $png -cne (Join-Path (Split-Path $detail.report) $r.frames[-1]) -or
+           !$html.Contains("href=""case-$i.json""") -or !$html.Contains("<code>$short</code>")){
+            throw "Grouped HTML points to the wrong case or image $i"
+        }
         $parts=$lines[$i].Split([char]9)
         if(!$hashes.Count -or $detail.framesSha256 -cne $digest -or ($detail.imageSha256 -join '') -cne ($hashes -join '') -or
            $detail.frame_hash -cne $short -or $parts[5] -cne $short -or $parts[6] -cne "case-$i.json"){
@@ -103,5 +119,24 @@ try{
        [IO.File]::ReadAllText("$editor/acceptance.tsv") -cne $plan -or [IO.File]::ReadAllText($steps) -cne $sample){
         throw 'Input validation changed project data'
     }
-    'PASS Studio input acceptance, independent cases, PM verdict and ordered PNG digests'
+    . "$PSScriptRoot/../input-review.ps1"
+    $report.snapshotChanged=$true
+    $report.ready=$false
+    $report.allReady=$false
+    $detail.ok=$false
+    $detail.observed='<script>user input</script>'
+    $detail.reason='expectation_failed'
+    $detail.lastFrame=$png
+    $report.failed=@()
+    $example=New-InputReviewHtml $report @($detail) $output
+    if($example.Contains('<script>') -or !$example.Contains('&lt;script&gt;') -or
+       !$example.Contains('快照已变更') -or !$example.Contains('整份清单尚未通过')){
+        throw 'Review must escape input and warn on stale snapshots'
+    }
+    $detail.reason='runner_error'
+    $example=New-InputReviewHtml $report @($detail) $output
+    if($example.Contains('<img') -or !$example.Contains('执行器未取得完整证据')){
+        throw 'Runner errors must not show a screenshot'
+    }
+    'PASS Studio input acceptance, independent cases, PM verdict, ordered PNG digests and offline overview'
 }finally{Close-BeRunCache $lease}

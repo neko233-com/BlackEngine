@@ -22,6 +22,8 @@ let PoolOk: int64 = 0;
 let PoolErrFull: int64 = 1;
 let PoolErrRange: int64 = 2;
 let PoolErrDouble: int64 = 3;
+let PoolErrStale: int64 = 4;
+let PoolErrExhausted: int64 = 5;
 
 // Error-code getters (module constants are not reachable through an import
 // alias in native AOT, so callers use these instead of the let bindings).
@@ -30,16 +32,22 @@ pub fn PoolErrFullCode() -> int64 { return PoolErrFull; }
 pub fn PoolErrRangeCode() -> int64 { return PoolErrRange; }
 pub fn PoolErrDoubleCode() -> int64 { return PoolErrDouble; }
 
+pub fn PoolErrStaleCode() -> int64 { return PoolErrStale; }
+pub fn PoolErrExhaustedCode() -> int64 { return PoolErrExhausted; }
+
 pub class ObjectPool {
     capacity: int64;
     free: List<int64>;      // LIFO stack of free slot ids, length == capacity
     active: List<int64>;    // 1 = handed out, 0 = free
-    used: List<int64>;      // 1 = ever acquired (drives reuse_count)
+    used: List<int64>;      // last acquisition serial, 0 = never acquired
     free_top: int64;        // number of valid entries in free
     used_count: int64;      // active slots
     acquisitions: int64;
     releases: int64;
-    reuse_count: int64;     // acquires that reused a previously released slot
+    reuse_count: int64;
+    peak_used: int64;
+    full_count: int64;
+    stale_count: int64;     // acquires that reused a previously released slot
     last_code: int64;
     last_error: string;
 }
@@ -74,6 +82,9 @@ pub fn ObjectPoolNew(capacity: int64) -> ObjectPool {
         acquisitions: 0,
         releases: 0,
         reuse_count: 0,
+        peak_used: 0,
+        full_count: 0,
+        stale_count: 0,
         last_code: PoolOk,
         last_error: "",
     };
@@ -82,7 +93,13 @@ pub fn ObjectPoolNew(capacity: int64) -> ObjectPool {
 // Pop a free slot (LIFO). Returns -1 and sets last_error on an empty pool.
 pub fn ObjectAcquire(p: ObjectPool) -> int64 {
     if p.free_top <= 0 {
+        if p.full_count < 9223372036854775807 { p.full_count += 1; }
         pool_set_error(p, PoolErrFull, "object pool: no free slots");
+        return -1;
+    }
+    // Never wrap a live pool's serial back to a previously issued value.
+    if p.acquisitions == 9223372036854775807 {
+        pool_set_error(p, PoolErrExhausted, "object pool: acquisition serial exhausted");
         return -1;
     }
     p.free_top -= 1;
@@ -90,11 +107,9 @@ pub fn ObjectAcquire(p: ObjectPool) -> int64 {
     p.active.Set(id as int32, 1);
     p.used_count += 1;
     p.acquisitions += 1;
-    if p.used.Get(id as int32) == 1 {
-        p.reuse_count += 1;
-    } else {
-        p.used.Set(id as int32, 1);
-    }
+    if p.used_count > p.peak_used { p.peak_used = p.used_count; }
+    if p.used.Get(id as int32) > 0 { p.reuse_count += 1; }
+    p.used.Set(id as int32, p.acquisitions);
     pool_set_error(p, PoolOk, "");
     return id;
 }
@@ -118,8 +133,33 @@ pub fn ObjectRelease(p: ObjectPool, id: int64) -> bool {
     return true;
 }
 
-// Next id acquire() would return, without consuming it. -1 when full.
+// Capture immediately after acquire. Callbacks must retain the original pool,
+// slot and serial together. Resolving a serial at callback time loses ownership.
+pub fn ObjectSerial(p: ObjectPool, id: int64) -> int64 {
+    if !ObjectIsActive(p, id) { return 0; }
+    return p.used.Get(id as int32);
+}
+
+pub fn ObjectIsCurrent(p: ObjectPool, id: int64, serial: int64) -> bool {
+    return serial > 0 && ObjectSerial(p, id) == serial;
+}
+
+pub fn ObjectReleaseCurrent(p: ObjectPool, id: int64, serial: int64) -> bool {
+    if id < 0 || id >= p.capacity {
+        pool_set_error(p, PoolErrRange, "object pool: release id out of range");
+        return false;
+    }
+    if !ObjectIsCurrent(p, id, serial) {
+        if p.stale_count < 9223372036854775807 { p.stale_count += 1; }
+        pool_set_error(p, PoolErrStale, "object pool: stale acquisition");
+        return false;
+    }
+    return ObjectRelease(p, id);
+}
+
+// Next id acquire() would return, without consuming it. -1 when unavailable.
 pub fn ObjectPeek(p: ObjectPool) -> int64 {
+    if p.acquisitions == 9223372036854775807 { return -1; }
     if p.free_top <= 0 {
         return -1;
     }
@@ -214,6 +254,10 @@ pub fn ObjectReleases(p: ObjectPool) -> int64 {
 pub fn ObjectReuseCount(p: ObjectPool) -> int64 {
     return p.reuse_count;
 }
+
+pub fn ObjectPeakUsed(p: ObjectPool) -> int64 { return p.peak_used; }
+pub fn ObjectFullCount(p: ObjectPool) -> int64 { return p.full_count; }
+pub fn ObjectStaleCount(p: ObjectPool) -> int64 { return p.stale_count; }
 
 pub fn ObjectLastCode(p: ObjectPool) -> int64 {
     return p.last_code;
