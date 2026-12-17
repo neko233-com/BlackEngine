@@ -6,6 +6,12 @@ Status labels are mandatory on every capability claim:
 `[implemented]` (runs on this machine, command in the report) · `[partial]` (runs with a named limit) ·
 `[planned]` (designed, absent) · `[blocked]` (implemented up to a missing Wang/OS capability — always name it).
 
+## 编辑器分隔条按比例吸附
+
+- `editor/src/split_steps.wang` 的 `snap(first,total)`、`shifted(first,total,delta,enabled)` 和 `share(first,second)` 使用 int64 客户区像素，enabled 为 bool，返回 int64。share 对非正尺寸返回 -1。
+- `docktree.resize_step(t:Tree,index:int32,dx:int64,dy:int64,snap:bool)->bool` 与 `layouts.preview_columns_step(p:Plan,b:Book,w:int64,h:int64,edge:string,dx:int64,snap:bool)->bool` 从捕获时的布局求解。现有 resize 和 preview_columns 保持自由拖动。两模块新增 leading_pixels 和 trailing_pixels，参数分别为 (Tree,int32) 或 (Plan,string)，不可用时返回 0。
+- `workspace.divider_share(s:State,v:gui.Ui,edge:string)->int64` 返回实际首侧百分比，分隔条不可用时返回 -1。布局回放保持 blackengine.layout-replay/1，在拖动截图行增加可选 previewShare，见[操作和回读](../editor/docs/layout-replay.md#吸附回放)。
+
 ## 对象池跨帧回收
 
 `src/core/object_pool.wang` 保留原槽号接口。下列签名中 p 为 ObjectPool，id 和 serial 为 int64。

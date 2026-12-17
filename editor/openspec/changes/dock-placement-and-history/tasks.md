@@ -34,3 +34,10 @@
 - [x] 5.2 Resolve a detached panel preview, refresh it on request and reject stale confirmations. Exercise cancel, confirm, undo and redo through recorded input.
 - [x] 5.3 Export layout evidence per capture and reimport the same grouped file in both templates at three sizes.
 - [ ] 5.4 Exercise the native open and save dialogs, shell focus, cancellation and player occlusion with the private GUI.
+
+## 6. Proportional divider gestures
+
+- [x] 6.1 Snap within adjacent columns or local subtrees, enforce pane minimums and retain the original grab point.
+- [x] 6.2 Draw a live size readout and expose the realized percentage to layout plans.
+- [x] 6.3 Verify the 1920×1080 preset and nested split in recorded 2D and 3D workspaces. Compare preview and released rectangles and recheck undo, redo and cancellation.
+- [ ] 6.4 Verify native pointer capture, modifier transitions and live player overlap using the private GUI.

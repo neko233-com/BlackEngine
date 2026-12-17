@@ -92,3 +92,17 @@ The editor SHALL export only the current layout, reject replacement of existing 
 - **WHEN** an agent selects the layout from a captured frame for verification
 - **THEN** the recording host imports it through the layout menu in isolated 2D and 3D projects
 - **AND** each capture supplies a portable file and SHA-256 digest for independent verification
+
+### Requirement: Proportional divider gestures
+The editor SHALL allow transient Shift snapping in five percentage point increments of the local usable span, while retaining free dragging, minimum pane sizes and adaptive dimensions on untouched axes.
+
+#### Scenario: Adjust a preset or nested split
+- **WHEN** a user drags a divider while holding Shift
+- **THEN** its two realized pixel sizes and the first side's rounded percent are visible at the pointer
+- **AND** releasing Shift restores unconstrained motion measured from the same grab point
+- **AND** releasing the mouse commits a changed size as one undoable layout action
+
+#### Scenario: Inspect an uncommitted divider
+- **WHEN** a recorded input plan requests a snapped drag capture
+- **THEN** the image and pane rectangles reflect the pending size while the portable layout still reflects the prior committed size
+- **AND** cancellation releases capture and leaves persisted layout and both history counts unchanged

@@ -13,6 +13,17 @@ $r.runs | Select-Object template,width,height,checks,failedStep,reason,observed
 
 回放使用完整编辑器的布局模型、坐标命中、输入分发、场景投影、面板绘制指令和布局保存逻辑。录制宿主生成鼠标和键盘事件，按指令绘制原尺寸 PNG，文字使用系统字体。它不能验证系统鼠标捕获、私有 GUI 的真实字体和 GPU 合成、浮窗跨屏或玩家原生子窗口。另有[Win32 工作台原生输入](../../docs/native-input.md)用于检查窗口消息、文本编辑和指针捕获状态。
 
+## 吸附回放
+
+在仓库根目录运行下列命令。这个[示例](../../examples/input/docking-snap.steps.tsv)按 1920×1080 的实际位移设计。其他分辨率需按相邻分区尺寸调整位移。
+
+```powershell
+$r = pwsh -NoProfile -File ./tools/be.ps1 cui docking examples/input/docking-snap.steps.tsv | ConvertFrom-Json
+pwsh -NoProfile -File ./tools/test-layout-input.ps1 -Summary (Join-Path (Split-Path $r.html) summary.json)
+```
+
+第 2 步和第 20 步截图分别显示左右和上下吸附。查看 `previewShare` 和 `panels` 可复核拖动中的比例与边界。BEL 始终表示当时已提交的布局。要复用松手后的几何，下载第 11 或第 24 步的 BEL。复核脚本会独立比较预览与提交时的每个面板矩形、比例和历史记录。
+
 ## 步骤格式
 
 使用 UTF-8 无 BOM，参数间为制表符，LF 或 CRLF 均可。每个计划最多 8192 字节、64 步，至少一次 expect，1 到 6 次 capture。仅允许内置模板和下面的操作。每个工程独占临时用户目录和项目副本，不接收任意工程路径、脚本或文件操作。
@@ -20,6 +31,9 @@ $r.runs | Select-Object template,width,height,checks,failedStep,reason,observed
 | 指令 | 参数 | 验收含义 |
 | --- | --- | --- |
 | resize、cancel-resize | 分隔条、带方向的位移 | 在当前命中框中央按下，横向拖动竖线或纵向拖动横线，再释放或按 Escape |
+| snap-resize、cancel-snap-resize | 分隔条、带方向的位移 | 按住 Shift 调整分隔条，释放或取消 |
+| capture | snap、分隔条、带方向的位移 | 记录 Shift 拖动中间帧并按 Esc，核对布局存储、撤销和重做未变 |
+| expect | share、分隔条、0 至 100 的整数 | 检查左侧或上侧在可用空间中的实际百分比，四舍五入到整数 |
 | reset | 分隔条 | 双击该分隔条，恢复自动布局或平分自定义分区 |
 | dock、cancel-dock | 来源标签、目标面板或 Workspace、位置 | 从标签发起拖拽，在目标面板内或整个工作区外沿松开或按 Escape |
 | dock-group、cancel-dock-group | 工具、目标面板或 Workspace、外沿 | 移动工具所在的整个标签组，或在松开前取消 |

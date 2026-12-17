@@ -89,7 +89,9 @@ function Read-BeLayoutPlan([string]$File,[switch]$ImportLayout,[switch]$Panels) 
         if ($ImportLayout -and $line -ceq 'import-layout') {continue}
         if ($ImportLayout -and $line -ceq "expect`timported`ttrue") {$checks++;continue}
         if ($line -cin 'undo','redo' -or $line -cmatch "\Areset\t$split\z") { continue }
-        if ($line -cmatch "\A(?:cancel-)?resize\t$split\t-?[1-9][0-9]{0,2}\z") { continue }
+        if ($line -cmatch "\A(?:cancel-)?(?:snap-)?resize\t$split\t-?[1-9][0-9]{0,2}\z") { continue }
+        if ($line -cmatch "\Acapture\tsnap\t$split\t-?[1-9][0-9]{0,2}\z") { $captures++; continue }
+        if ($line -cmatch "\Aexpect\tshare\t$split\t(?:0|[1-9][0-9]?|100)\z") { $checks++; continue }
         if ($line -cmatch "\A(?:cancel-)?dock\t(?:Scene|Game|HierarchyTab|InspectorTab|$tools)\t(?:$pane\t(?:$side|Center)|Workspace\t$side)\z") { continue }
         if ($line -cmatch "\A(?:cancel-)?dock-group\t$tools\t(?:$pane|Workspace)\t$side\z") { continue }
         if ($line -cmatch "\A(?:cancel-)?merge-group\t$tools\t$tools\t(?:Before|After)\z") { continue }
@@ -223,6 +225,9 @@ function Export-BeLayoutRun($Plan,[string]$Log,[string]$OutDir,[string]$Mode,[in
             [IO.File]::WriteAllBytes($lastFile,$bytes)
             [void]$row.Remove('portable')
         } elseif ($row.Contains('frame')) { throw 'Unexpected frame' }
+        if ($line.StartsWith("capture`tsnap`t") -and $step -ne $result.failedStep) {
+            if (!$row.Contains('previewShare') -or $row.previewShare -notin 0..100) { throw "Missing divider preview at step $step" }
+        }
         if ($line -ceq "capture`tpanels" -and $row.Contains('panelGrid')) {
             $lastGrid=$row.panelGrid
         }

@@ -9,10 +9,13 @@ $root=Split-Path $PSScriptRoot
 $original=Read-BeLayoutPlan "$root/examples/input/docking.steps.tsv"
 $edges=Read-BeLayoutPlan "$root/examples/input/docking-edges.steps.tsv"
 $groups=Read-BeLayoutPlan "$root/examples/input/docking-groups.steps.tsv"
+$snap=Read-BeLayoutPlan "$root/examples/input/docking-snap.steps.tsv"
 $lease=New-BeRunCache
 try {
     $file="$($lease.FullName)/plan.tsv"
     foreach ($bad in @("import-layout","expect`timported`ttrue","dock`tGame`tScene`tAway","dock`tSave`tGame`tRight","resize`tResizeLeft`t0",
+        "snap-resize`tResizeDock`t0","snap-resize`tResizeX`t10","cancel-snap-resize`tResizeLeft`t1000",
+        "capture`tsnap`tResizeLeft`t0","expect`tshare`tResizeMiddle`t101","expect`tshare`tResizeMiddle`t-1",
         "resize`tResizeDock`t1000","reset`tResizeLeft`t1","click`tFile","expect`tundo`t33","capture`tfile",
         "dock`tScene`tWorkspace`tCenter","cancel-dock`tProject`tWorkspace`tCenter","dock`tWorkspace`tGame`tTop",
         "dock`tInspector`tWorkspace`tLeft","expect`tedge`tScene`tCenter`ttrue","expect`tedge`tGame`tRight`tTrue",
@@ -102,7 +105,7 @@ try {
         "Failed layout report $($proof.html)"
     } elseif ($Summary) {
         $proof=Get-Content -LiteralPath $Summary -Raw | ConvertFrom-Json
-        $plan=if ($proof.planSha256 -ceq $groups.sha) {$groups} elseif ($proof.planSha256 -ceq $edges.sha) {$edges} else {$original}
+        $plan=if ($proof.planSha256 -ceq $snap.sha) {$snap} elseif ($proof.planSha256 -ceq $groups.sha) {$groups} elseif ($proof.planSha256 -ceq $edges.sha) {$edges} else {$original}
         if ($LayoutFile) {
             $plan=Read-BeLayoutPlan "$root/examples/input/import-layout.steps.tsv" -ImportLayout
             $sourceHash=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData((Read-BeLayoutFile $LayoutFile)))
@@ -136,7 +139,27 @@ try {
             if (!$run.ok -or $run.failedStep -or $run.steps -ne $plan.lines.Count -or $run.checks -ne $plan.checks -or $report.frames.Count -ne $plan.captures) {
                 throw "Missing layout steps in $id"
             }
-            if ($plan.sha -cin $edges.sha,$groups.sha) {
+            if ($plan.sha -ceq $snap.sha) {
+                $trace=$report.trace
+                foreach ($pair in @(@(1,10,60),@(19,23,55))) {
+                    $preview=$trace[$pair[0]]
+                    $committed=$trace[$pair[1]]
+                    $p=$preview.panels
+                    $a,$b=if ($pair[0] -eq 1) { $p.Hierarchy.w,$p.Dock.w } else { $p.Scene.h,$p.Game.h }
+                    if ($a -le 0 -or $b -le 0 -or [math]::Abs($a-($a+$b)*$pair[2]/100.0) -gt 0.5 -or
+                        $preview.previewShare -ne $pair[2] -or $committed.undo -ne $preview.undo+1 -or
+                        $preview.layoutSha256 -ceq $committed.layoutSha256) {
+                        throw "Wrong snapped ratio or preview history in $id"
+                    }
+                    foreach ($pane in $p.Keys) {
+                        foreach ($axis in 'x','y','w','h') {
+                            if ($p[$pane][$axis] -ne $committed.panels[$pane][$axis]) {
+                                throw "Snapped preview and release differ for $pane.$axis in $id"
+                            }
+                        }
+                    }
+                }
+            } elseif ($plan.sha -cin $edges.sha,$groups.sha) {
                 $trace=$report.trace
                 if ($plan.sha -ceq $groups.sha) {
                     # Pulling out an inactive Console must leave Project visible.
