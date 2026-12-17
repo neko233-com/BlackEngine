@@ -1419,7 +1419,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 ## 独立工具窗口与字库（2026-12-17）
 
-- [窗口与分组](../editor/docs/editor-windows.md)使用 editor_windows.create() 返回的 Manager。open、close、dock、reload、tick 和 shutdown 在主循环管理至多八个独立 Ui。Dock 返回对应工具 ID。extension_panel.mount_inspector、fold 和 unfold_path 对每个 View 单独生效。
+- [窗口与分组](../editor/docs/editor-windows.md)使用 editor_windows.create() 返回的 Manager。open、close、dock、reload、tick 和 shutdown 在主循环管理至多八个独立 Ui。dock 成功时返回 `dock:<工具 ID>`，被阻止或窗口不存在时返回空字符串。extension_panel.mount_inspector、fold 和 unfold_path 对每个 View 单独生效。
 - BEPANEL2 使用 group、end 和最多八层嵌套。Item.depth、parent、subtreeEnd 均为 int32，parent 为 -1 表示根，subtreeEnd 为开区间上界。panel_draft.into(d,index)、indent(d)、outdent(d) 返回 bool。BEPANEL1 保持可读。
 - grid_layout.fit_spans(c,x,y,width,minWidth,height,columnGap,rowGap,count,columns,spans,first) 返回 bool。spans 为 List<int64>，从 first 起取 count 项，0 表示全行，1..12 对应列跨度。stylesheet.Style.columnSpan 默认 1。回放使用 window、capture window、expect windows、expect grid 和 expect cell。
 - [内置字库](../assets/fonts/README.md)由 tools/cook-font.ps1 从 assets/fonts 读取 Sans 或 Serif 及其许可。保留 BEF1 输出和 Wang 运行时接口。
