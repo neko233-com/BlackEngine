@@ -5,7 +5,8 @@
 #   be render   run the packed binary: demo | editor | game | bench
 #   be pack     versioned zip in dist\  (+ SHA256SUMS)
 #   be shots    render reference frames into build\shots
-#   be cui canvas-gpu INPUT.canvas NEW.png [verify]    hardware UI readback
+#   be cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]    hardware UI readback
+#   be preview input STEPS.tsv | be cui input STEPS.tsv    hidden Win32 text + pointer replay
 #   be status   environment + capability report
 param(
     [Parameter(Position = 0)][string]$Command = "status",
@@ -48,6 +49,24 @@ switch ($Command.ToLower()) {
         & "$scripts/import-table.ps1" -Workbook $Rest[0] -Sheet $Rest[1]
     }
     { $_ -in 'preview','cui' } {
+        if($Command -eq 'cui' -and $Rest.Count -and $Rest[0] -eq 'verify-input'){
+            if($Rest.Count -ne 3){throw 'Usage: be cui verify-input STEPS.tsv REPORT.json'}
+            . "$scripts/input-plan.ps1"
+            try {
+                $verified=Test-BeInputEvidence $Rest[1] $Rest[2]
+                $verified | ConvertTo-Json -Compress
+                if (!$verified.ok) { exit 1 }
+            } catch {
+                @{ok=$false;verified=$false;error=$_.Exception.Message} | ConvertTo-Json -Compress
+                exit 2
+            }
+            return
+        }
+        if($Rest.Count -and $Rest[0] -eq 'input'){
+            if($Rest.Count -ne 2){throw 'Usage: be preview input STEPS.tsv | be cui input STEPS.tsv'}
+            & "$scripts/studio-input.ps1" -Steps $Rest[1] -DataOnly:($Command -eq 'cui')
+            exit $LASTEXITCODE
+        }
         if($Command -eq 'cui' -and $Rest.Count -and $Rest[0] -eq 'canvas-gpu'){
             & "$scripts/canvas-gpu.ps1" -Commands @($Rest | Select-Object -Skip 1)
             exit $LASTEXITCODE
@@ -107,6 +126,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <pm [build|test|open PROJECT]|goals [open|all|json]|table WORKBOOK.xlsx SHEET|cui canvas-gpu INPUT.canvas NEW.png [verify]|preview|cui [material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|test|render [mode]|pack|shots|verify-shots|status>"
+        "usage: be <pm [build|test|open PROJECT]|goals [open|all|json]|table WORKBOOK.xlsx SHEET|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|test|render [mode]|pack|shots|verify-shots|status>"
     }
 }

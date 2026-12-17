@@ -1,0 +1,119 @@
+// Only owned, hidden HWNDs. No keyboard injection, focus changes or desktop
+// IME selection. Clause ordering uses the same helper as WM_IME_COMPOSITION.
+import "../src/platform/window_win32.wang" as win;
+import "../src/input/actions.wang" as input;
+@version("1")
+
+fn post(w:win.Win32Window,kind:int64,wp:int64,lp:int64){
+    Assert(Ptr.CallI32(Ptr.Resolve("user32.dll","PostMessageW"),w.hwnd,kind,wp,lp)!=0);
+}
+fn count(events:List<win.Win32Event>,kind:string,key:string)->int32{
+    var i:int32=0;var n:int32=0;
+    while(i<events.Len()){
+        let e=events.Get(i);
+        if(e.kind==kind && e.key==key){n+=1;}
+        i+=1;
+    }
+    return n;
+}
+
+@test
+fn ime_result_precedes_next_clause(){
+    let events:List<win.Win32Event> = List.New();
+    win.composition_events(events,"ignored","ignored",false,false);
+    AssertEq(events.Len(),0);
+    win.composition_events(events,"","ni",false,true);
+    win.composition_events(events,"你好","shi",true,true);
+    win.composition_events(events,"","",false,true);
+    win.composition_events(events,"世界","ignored",true,false);
+    win.composition_events(events,"","",true,false);
+    AssertEq(events.Len(),6);
+    Assert(events.Get(0).kind=="preedit" && events.Get(0).key=="ni");
+    Assert(events.Get(1).kind=="text" && events.Get(1).key=="你好");
+    Assert(events.Get(2).kind=="preedit" && events.Get(2).key=="shi");
+    Assert(events.Get(3).kind=="preedit" && events.Get(3).key=="");
+    Assert(events.Get(4).kind=="text" && events.Get(4).key=="世界");
+    AssertEq(events.Get(5).kind,"cancel_preedit");
+}
+
+@test
+fn translated_space_keeps_physical_key_events(){
+    if(!win.win32_linked()){return;}
+    let w=win.window_create("Translate",320,160);
+    let m=input.map_new("translate");
+    // WM_KEYUP requires both previous-state and transition bits set.
+    post(w,256,32,1);post(w,257,32,3221225473);
+    Assert(win.post_null_message());
+    let events=win.window_poll(w,m);
+    win.window_close(w);
+    AssertEq(count(events,"key_down","Space"),1);
+    AssertEq(count(events,"key_up","Space"),1);
+    AssertEq(count(events,"text"," "),1);
+    AssertEq(w.keys.Len(),0);
+    Assert(w.messages>=4);
+}
+
+@test
+fn utf16_is_per_window_and_spans_polls(){
+    if(!win.win32_linked()){return;}
+    let a=win.window_create("Text A",320,160);
+    let b=win.window_create("Text B",320,160);
+    let ma=input.map_new("A");let mb=input.map_new("B");
+    post(a,258,55357,1); // U+1F600 high
+    post(b,258,56832,1); // orphan low
+    post(b,258,20320,1);
+    let first=win.window_poll(a,ma);
+    let other=win.window_poll(b,mb);
+    post(a,258,56832,1);post(a,258,65,1);
+    let last=win.window_poll(a,ma);
+    win.window_close(a);win.window_close(b);
+    AssertEq(count(first,"text","你"),0);
+    AssertEq(count(first,"text","�"),0);
+    AssertEq(count(other,"text","😀"),0);
+    AssertEq(count(other,"text","你"),1);
+    AssertEq(count(last,"text","😀"),1);
+    AssertEq(count(last,"text","A"),1);
+    AssertEq(count(last,"text","你"),0);
+}
+
+@test
+fn controls_and_unpaired_units_never_commit(){
+    if(!win.win32_linked()){return;}
+    let w=win.window_create("Control",320,160);
+    let m=input.map_new("control");
+    post(w,258,0,1);post(w,258,9,1);post(w,258,13,1);post(w,258,8,1);
+    post(w,258,127,1);post(w,258,159,1);
+    post(w,258,55357,1);post(w,258,65,1);post(w,258,56832,1);
+    let events=win.window_poll(w,m);
+    win.window_close(w);
+    var i:int32=0;var n:int32=0;
+    while(i<events.Len()){
+        if(events.Get(i).kind=="text"){AssertEq(events.Get(i).key,"A");n+=1;}
+        i+=1;
+    }
+    AssertEq(n,1);
+}
+
+@test
+fn preedit_ends_once_and_blur_clears_surrogate(){
+    if(!win.win32_linked()){return;}
+    let w=win.window_create("Composition",320,160);
+    let m=input.map_new("composition");
+    Assert(!win.position_ime(w,-1,20));
+    post(w,269,0,0);post(w,271,0,0);post(w,270,0,0);
+    post(w,269,0,0);post(w,270,0,0);
+    // No focused HWND. Ignore stale result/preedit flags without polling
+    // any other window's default input context.
+    post(w,269,0,0);post(w,271,0,2056);post(w,270,0,0);
+    post(w,269,0,0);post(w,258,55357,1);post(w,8,0,0);
+    post(w,258,56832,1);post(w,270,0,0);
+    let events=win.window_poll(w,m);
+    win.window_close(w);
+    Assert(!win.position_ime(w,8,24));
+    AssertEq(w.error,"");
+    AssertEq(count(events,"preedit",""),4);
+    AssertEq(count(events,"cancel_preedit",""),4);
+    AssertEq(count(events,"blur",""),1);
+    AssertEq(count(events,"text","😀"),0);
+    Assert(!w.composing && w.high==0);
+}

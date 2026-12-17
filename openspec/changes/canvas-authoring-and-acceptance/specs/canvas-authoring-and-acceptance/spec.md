@@ -94,3 +94,21 @@ An isolated acceptance plan SHALL support stable layer references, absolute anim
 - **WHEN** a planned point lies outside the texture or the color differs
 - **THEN** the failed case identifies the instruction and reason
 - **AND** an in-bounds mismatch preserves the measured color
+
+### Requirement: Native text evidence
+The Win32 host SHALL separate physical shortcut keys, committed text and composition updates. An isolated input run SHALL restrict native pointer and character messages to its own client and store evidence for every failed check.
+
+#### Scenario: Replace text across a UTF-16 surrogate pair
+- **WHEN** a user selects one supplementary character and starts a composition in the search field
+- **THEN** the proposed replacement is visible while the filter uses the previous value
+- **AND** committing the result creates one undo record
+
+#### Scenario: Replay two independent clients
+- **WHEN** each client has queued text or a pending surrogate pair
+- **THEN** polling one client leaves the other client's messages intact
+- **AND** losing focus clears uncommitted text
+
+#### Scenario: Reject a case and finish the group
+- **WHEN** a native input case fails an assertion or its screenshots disagree with the reviewed digest
+- **THEN** the PM group fails with evidence for that case and still evaluates the other cases
+- **AND** no desktop input, clipboard or user project code is used

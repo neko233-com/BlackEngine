@@ -200,10 +200,10 @@ function Invoke-CanvasStorageCases([string]$Base,[string]$Exe){
     }
 }
 function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$clientH=1080){
-    $expected='variables','themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality','waveform','invalidwav','mono','orbit','rootmotion','canvastilt','canvasdesign','canvasfx','groups','grouped','placement','layoutsteps','meters','designer','tracks'
+    $expected='variables','themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality','query','waveform','invalidwav','mono','orbit','rootmotion','canvastilt','canvasdesign','canvasfx','groups','grouped','placement','layoutsteps','meters','designer','tracks'
     $snapshot=$null
     $canvasReport=$null
-    if($Sprites){$expected='atlas','night','builtin','sound','geometry','wireframe','canvasortho','canvaslayout','canvasstars','tools','noaudio','builder','emptytracks'}
+    if($Sprites){$expected='atlas','night','builtin','spritequery','sound','geometry','wireframe','canvasortho','canvaslayout','canvasstars','tools','noaudio','builder','emptytracks'}
     if($CanvasGpu){
         $marker=if($Sprites){'canvaslayout'}else{'canvasdesign'}
         $expected=@(foreach($item in $expected){$item;if($item -eq $marker){$marker.Replace('canvas','gpu')}})

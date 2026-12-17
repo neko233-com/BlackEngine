@@ -18,3 +18,11 @@ Human editors and agents need the same hit geometry and durable evidence after f
 ## Risks and limits
 
 A texture hash does not cover the desktop compositor. Changes to the system font can affect the diagnostic PNG. Hardware rendering, desktop editing and interactive game code reload require separate checks. Controls removed from a positional file may shift later external IDs.
+
+## Native input and project search
+
+Keep composition outside the committed value until a result arrives. UTF-16 surrogate state belongs to one HWND and is reset on blur. Restrict the message pump to the owned window and thread messages. Use the same key, text and pointer dispatch functions in the native Studio replay. Feed synthetic preedit and result clauses at the post-IMM boundary to avoid depending on the machine's selected language. Never request desktop focus in this run. A real input method can send synchronous messages outside the queue, which still needs live validation.
+
+The Project dock shares scalar positions and edit history. It keeps its own measurement cache and capture lifetime. Search changes update the metadata filter. Changes to the selection alone only affect the text presentation.
+
+Bind reports to the exact input plan bytes. Recompute assertion values from the trace and frame digests from disk before trusting archived evidence. Use per-case sessions under a common reviewed PM version and keep full digests alongside the compact frame reference. Studio, the project editor host and the game player have distinct validation boundaries.

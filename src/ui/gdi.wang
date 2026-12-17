@@ -17,6 +17,14 @@ pub class Surface {
     work: ptr;          // RECT, POINT[3], BITMAPINFO or PNG scratch
     utf16: ptr;
     units: int64;
+    // The editable line is independent of labels and PNG scratch. One
+    // allocation holds UTF-16, cumulative pixel widths and scalar offsets.
+    lineFont: ptr;
+    lineData: ptr;
+    lineCap: int64;
+    lineText: string;
+    lineCount: int64;
+    lineHeight: int64;
 }
 
 fn release_object(handle: ptr) {
@@ -35,6 +43,12 @@ pub fn dispose(s: Surface) {
     release_object(s.bitmap);
     release_object(s.normal);
     release_object(s.bold);
+    release_object(s.lineFont);
+    s.lineFont = Ptr.Null();
+    if !Ptr.IsNull(s.lineData) { Ptr.Free(s.lineData); s.lineData = Ptr.Null(); }
+    s.lineCap = 0;
+    s.lineText = "";
+    s.lineCount = 0;
     s.bitmap = Ptr.Null();
     s.pixels = Ptr.Null();
     s.normal = Ptr.Null();
@@ -86,6 +100,7 @@ pub fn surface_new(w: int64, h: int64) -> Surface {
         w: w, h: h, error: "", dc: nil, bitmap: nil, pixels: nil,
         normal: nil, bold: nil, pen: nil, no_pen: nil, brush: nil,
         work: nil, utf16: nil, units: 512,
+        lineFont: nil, lineData: nil, lineCap: 0, lineText: "", lineCount: 0, lineHeight: 16,
     };
     if w < 1 || h < 1 || w > 16384 || h > 16384 || w * h > 67108864 {
         return failed(s, "gdi: invalid surface dimensions");
@@ -163,6 +178,123 @@ pub fn label(s: Surface, x: int64, y: int64, w: int64, h: int64, color: int64, t
     rect(s.work, x, y, w, h);
     // DT_END_ELLIPSIS | DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER
     Ptr.CallI32(Ptr.Resolve("user32.dll", "DrawTextW"), s.dc, s.utf16, -1, s.work, 0x8824);
+}
+
+// Prepare an editable line, without DrawText's ellipsis or mnemonic rules.
+// Both editing and painting use the exact advances of the selected font.
+// A new line invalidates the previous borrow, ordinary label() calls do not.
+pub fn prepare_line(s: Surface, text: string) -> bool {
+    if Ptr.IsNull(s.dc) { return false; }
+    if text == s.lineText { return true; }
+    s.lineText = "";
+    s.lineCount = 0;
+    if text == "" { return true; }
+    if Ptr.IsNull(s.lineFont) {
+        if wide(s, "Microsoft YaHei UI") == 0 { s.error = "gdi: field font name failed"; return false; }
+        s.lineFont = font(s.utf16, 400);
+        if Ptr.IsNull(s.lineFont) { s.error = "gdi: field font creation failed"; return false; }
+    }
+    // Even a line made entirely of supplementary characters fits in 2N+1.
+    let count = text.Len();
+    let needed = 2 * count + 1;
+    if needed > 2147483647 { s.error = "gdi: field exceeds UTF-16 limit"; return false; }
+    if needed > s.lineCap {
+        var cap: int64 = 256;
+        while cap < needed { cap *= 2; }
+        let buf = Ptr.Alloc(10 * cap);
+        if Ptr.IsNull(buf) { s.error = "gdi: field scratch allocation failed"; return false; }
+        if !Ptr.IsNull(s.lineData) { Ptr.Free(s.lineData); }
+        s.lineData = buf;
+        s.lineCap = cap;
+    }
+    let utf8 = Ptr.ToCstr(text);
+    if Ptr.IsNull(utf8) { s.error = "gdi: field UTF-8 conversion failed"; return false; }
+    let n = Ptr.CallI32(Ptr.Resolve("kernel32.dll", "MultiByteToWideChar"),
+        65001, 8, utf8, -1, s.lineData, needed) - 1;
+    Ptr.Free(utf8);
+    if n < count || n >= needed { s.error = "gdi: invalid field text"; return false; }
+    let widths = Ptr.Add(s.lineData, 2 * s.lineCap);
+    let offsets = Ptr.Add(s.lineData, 6 * s.lineCap);
+    let fit = Ptr.Add(s.work, 8);
+    if Ptr.IsNull(select_object(s, s.lineFont)) ||
+        Ptr.CallI32(Ptr.Resolve("gdi32.dll", "GetTextExtentExPointW"), s.dc, s.lineData, n,
+            2147483647, fit, Ptr.Add(widths, 4), s.work) == 0 || Ptr.LoadI32(fit) != n {
+        s.error = "gdi: field measurement failed"; return false;
+    }
+    s.lineHeight = Ptr.LoadI32(Ptr.Add(s.work, 4));
+    Ptr.StoreI32(widths, 0);
+    Ptr.StoreI32(offsets, 0);
+    // Collapse high/low surrogate pairs to one editable position. We only
+    // write at or behind the read head, so the same width buffer suffices.
+    var units: int64 = 0;
+    var scalar: int64 = 0;
+    while units < n {
+        let hi = Ptr.LoadU8(Ptr.Add(s.lineData, 2 * units + 1));
+        units += 1;
+        if hi >= 216 && hi <= 219 && units < n { units += 1; }
+        scalar += 1;
+        if units != scalar {
+            Ptr.StoreI32(Ptr.Add(widths, 4 * scalar), Ptr.LoadI32(Ptr.Add(widths, 4 * units)));
+        }
+        Ptr.StoreI32(Ptr.Add(offsets, 4 * scalar), units);
+    }
+    if scalar != count { s.error = "gdi: invalid field scalar count"; return false; }
+    s.lineText = text;
+    s.lineCount = scalar;
+    return true;
+}
+
+pub fn line_px(s: Surface, position: int64) -> int64 {
+    if position <= 0 || s.lineCount == 0 { return 0; }
+    let index = Math.Imin(position, s.lineCount);
+    return Ptr.LoadI32(Ptr.Add(s.lineData, 2 * s.lineCap + 4 * index));
+}
+
+pub fn line_hit(s: Surface, px: int64) -> int64 {
+    if px <= 0 || s.lineCount == 0 { return 0; }
+    if px >= line_px(s, s.lineCount) { return s.lineCount; }
+    var lo: int64 = 0;
+    var hi = s.lineCount;
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if line_px(s, mid) <= px { lo = mid; } else { hi = mid; }
+    }
+    if px - line_px(s, lo) < line_px(s, hi) - px { return lo; }
+    return hi;
+}
+
+// origin is the unclipped text start. ETO_CLIPPED intersects the caller's
+// clip without replacing it. Keep a little context around partial glyphs.
+pub fn paint_line(s: Surface, origin: int64, x: int64, y: int64, w: int64, h: int64, color: int64) {
+    if s.lineCount == 0 || w <= 0 || h <= 0 || Ptr.IsNull(s.dc) { return; }
+    let offsets = Ptr.Add(s.lineData, 6 * s.lineCap);
+    var first = Math.Imax(0, line_hit(s, x - origin) - 2);
+    let last = Math.Imin(s.lineCount, line_hit(s, x + w - origin) + 2);
+    select_object(s, s.lineFont);
+    Ptr.CallI32(Ptr.Resolve("gdi32.dll", "SetTextColor"), s.dc, rgb(color));
+    rect(s.work, x, y, w, h);
+    let top = y + (h - s.lineHeight) / 2;
+    while first < last {
+        // ExtTextOutW accepts at most 8192 UTF-16 units. Split at a scalar.
+        let stop = Math.Imin(first + 4096, last);
+        let a = Ptr.LoadI32(Ptr.Add(offsets, 4 * first));
+        let b = Ptr.LoadI32(Ptr.Add(offsets, 4 * stop));
+        let left = origin + line_px(s, first);
+        if Ptr.CallI32(Ptr.Resolve("gdi32.dll", "ExtTextOutW"), s.dc, left, top, 4, s.work,
+            Ptr.Add(s.lineData, 2 * a), b - a, Ptr.Null()) == 0 {
+            s.error = "gdi: field draw failed"; return;
+        }
+        first = stop;
+    }
+}
+
+pub fn round_box(s: Surface, x: int64, y: int64, w: int64, h: int64, radius: int64, color: int64) {
+    if w <= 0 || h <= 0 || Ptr.IsNull(s.dc) { return; }
+    let diameter = Math.Imin(Math.Imin(w, h), 2 * radius);
+    if diameter < 2 { box(s, x, y, w, h, color); return; }
+    select_object(s, s.no_pen);
+    Ptr.CallI32(Ptr.Resolve("gdi32.dll", "SetDCBrushColor"), s.dc, rgb(color));
+    Ptr.CallI32(Ptr.Resolve("gdi32.dll", "RoundRect"), s.dc, x, y, x + w, y + h, diameter, diameter);
 }
 
 pub fn line(s: Surface, x1: int64, y1: int64, x2: int64, y2: int64, color: int64) {

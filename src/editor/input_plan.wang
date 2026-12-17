@@ -1,0 +1,191 @@
+// Native, process-local input for the Studio host. No global SendInput,
+// clipboard, layout file, user scripts or project commands in a replay.
+import "../platform/window_win32.wang" as win;
+import "../ui/workspace.wang" as ui;
+import "../ui/gdi.wang" as g;
+import "studio.wang" as model;
+import fs;
+@version("1")
+
+pub class Run {
+    trace:json; frames:json; checks:int64; count:int64; failed:int64;
+    reason:string; observed:string; messages:int64;
+}
+
+pub fn begin()->Run{
+    return new Run{trace:Json.Array(),frames:Json.Array(),checks:0,count:0,failed:0,
+        reason:"",observed:"",messages:0};
+}
+
+fn fail(r:Run,reason:string)->bool{
+    r.failed=r.count;r.reason=reason;return false;
+}
+fn post(w:win.Win32Window,msg:int64,wp:int64,lp:int64)->bool{
+    return Ptr.CallI32(Ptr.Resolve("user32.dll","PostMessageW"),w.hwnd,msg,wp,lp)!=0;
+}
+fn chars(w:win.Win32Window,value:string)->bool{
+    if value=="" || value.Len()>96 { return false; }
+    let source=Ptr.ToCstr(value);
+    let buf=Ptr.Alloc(388);
+    if Ptr.IsNull(buf) {Ptr.Free(source);return false;}
+    let n=Ptr.CallI32(Ptr.Resolve("kernel32.dll","MultiByteToWideChar"),65001,8,source,-1,buf,194);
+    Ptr.Free(source);
+    var ok=n>1;
+    var i:int64=0;
+    while ok && i<n-1 {
+        let unit=Ptr.LoadU8(Ptr.Add(buf,i*2))+256*Ptr.LoadU8(Ptr.Add(buf,i*2+1));
+        ok=post(w,258,unit,1);
+        i+=1;
+    }
+    Ptr.Free(buf);
+    return ok;
+}
+
+fn vk(key:string)->int64{
+    if key=="Left" {return 37;}
+    if key=="Right" {return 39;}
+    if key=="Home" {return 36;}
+    if key=="End" {return 35;}
+    if key=="Enter" {return 13;}
+    if key=="Tab" {return 9;}
+    if key=="Escape" {return 27;}
+    if key=="Backspace" {return 8;}
+    if key=="Delete" {return 46;}
+    if key=="F1" {return 112;}
+    if key=="F2" {return 113;}
+    return 0;
+}
+
+fn shortcut(events:List<win.Win32Event>,action:string){
+    // No system keyboard state is touched. These logical chords use the
+    // same dispatcher as keydown without synthesizing an extra printable key.
+    events.Push(new win.Win32Event{kind:"key_down",key:"Control",x:0,y:0,delta:0});
+    let letter=action.Substr(5,1).ToUpper();
+    events.Push(new win.Win32Event{kind:"key_down",key:letter,x:0,y:0,delta:0});
+    events.Push(new win.Win32Event{kind:"key_up",key:letter,x:0,y:0,delta:0});
+    events.Push(new win.Win32Event{kind:"key_up",key:"Control",x:0,y:0,delta:0});
+}
+
+fn pointer(w:win.Win32Window,a:model.Studio,parts:[string],r:Run)->bool{
+    let op=parts.Get(0);
+    var x:int64= -1;var y:int64= -1;
+    if op=="click" {
+        var i:int64=0;
+        while i<a.events.used {
+            let hit=a.events.items.Get(i as int32);
+            if hit.action==parts.Get(1) {x=hit.x+hit.w/2;y=hit.y+hit.h/2;break;}
+            i+=1;
+        }
+    }else{x=ParseI64(parts.Get(1));y=ParseI64(parts.Get(2));}
+    let target=ui.target_at(a.events,x,y);
+    if target.action!="search" && target.action!="clear" {return fail(r,"outside_field");}
+    if op=="click" && target.action!=parts.Get(1) {return fail(r,"obscured");}
+    var dest=x+65536*y;
+    if op=="drag" {
+        if target.action!="search" {return fail(r,"outside_field");}
+        let dx=ParseI64(parts.Get(3));let dy=ParseI64(parts.Get(4));
+        dest=dx+65536*dy;
+    }
+    if !post(w,513,1,x+65536*y) {return fail(r,"post_down");}
+    if op=="drag" && !post(w,512,1,dest) {return fail(r,"post_move");}
+    if !post(w,514,0,dest) {return fail(r,"post_up");}
+    return true;
+}
+
+fn observed(a:model.Studio,name:string)->string{
+    if name=="query" {return a.query;}
+    if name=="empty" {if a.query=="" {return "true";}return "false";}
+    if name=="preedit" {return a.search.preedit;}
+    if name=="caret" {return ToString(a.search.caret);}
+    if name=="anchor" {return ToString(a.search.anchor);}
+    if name=="preset" {return a.active.preset;}
+    if name=="focus" {if a.searching {return "search";}return "none";}
+    if name=="composition" {if a.search.composing {return "active";}return "none";}
+    return "";
+}
+
+pub fn send(r:Run,w:win.Win32Window,a:model.Studio,line:string,events:List<win.Win32Event>)->bool{
+    r.count+=1;
+    let p=(line+"\t!").Split("\t");
+    let op=p.Get(0);
+    if op=="capture" {return true;}
+    if op=="expect" {
+        r.checks+=1;
+        let value=observed(a,p.Get(1));
+        if value!=p.Get(2) {r.observed=value;return fail(r,"expectation_failed");}
+        return true;
+    }
+    if op=="tap" || op=="click" || op=="drag" {return pointer(w,a,p,r);}
+    if op=="blur" {
+        if !post(w,8,0,0) {return fail(r,"post_blur");}
+        return true;
+    }
+    if op=="key" {
+        let key=p.Get(1);
+        if key.StartsWith("ctrl+") {
+            if !a.searching && key!="ctrl+f" {return fail(r,"no_focus");}
+            shortcut(events,key);return true;
+        }
+        let shift=key.StartsWith("shift+");
+        var code=vk(key);
+        if shift {code=vk(key.Substr(6,key.Len()-6));}
+        if !a.searching && code!=112 && code!=113 {return fail(r,"no_focus");}
+        if shift && !post(w,256,16,1) {return fail(r,"post_shift");}
+        if code==0 || !post(w,256,code,1) || !post(w,257,code,3221225473) {return fail(r,"post_key");}
+        if shift && !post(w,257,16,3221225473) {return fail(r,"post_shift");}
+        return true;
+    }
+    if !a.searching {return fail(r,"no_focus");}
+    if op=="type" || op=="commit" || op=="preedit" {
+        let f=a.search;
+        let remaining=f.limit-f.value.Len()+Math.Iabs(f.caret-f.anchor);
+        if p.Get(1).Len()>remaining {return fail(r,"text_too_long");}
+    }
+    if op=="type" {
+        if !chars(w,p.Get(1)) {return fail(r,"post_char");}
+    }else if op=="preedit" {win.composition_events(events,"",p.Get(1),false,true);}
+    else if op=="commit" {win.composition_events(events,p.Get(1),"",true,false);}
+    else if op=="cancel" {win.composition_events(events,"","",true,false);}
+    else{return fail(r,"unknown_action");}
+    return true;
+}
+fn num(row:json,name:string,n:int64){Json.Put(row,name,Json.FromI64(n));}
+fn str(row:json,name:string,value:string){Json.Put(row,name,Json.FromString(value));}
+
+pub fn record(r:Run,w:win.Win32Window,a:model.Studio,s:g.Surface,line:string,eventCount:int64){
+    let row=Json.Object();
+    num(row,"step",r.count);str(row,"op",line.Split("\t").Get(0));
+    str(row,"preset",a.active.preset);str(row,"query",a.query);
+    str(row,"preedit",a.search.preedit);str(row,"focus",observed(a,"focus"));
+    num(row,"caret",a.search.caret);num(row,"anchor",a.search.anchor);
+    num(row,"events",eventCount);num(row,"messages",w.messages-r.messages);
+    num(row,"caretX",a.caretX);num(row,"scroll",a.search.scrollX);
+    num(row,"caretY",a.caretY);
+    Json.Put(row,"composing",Json.FromBool(a.search.composing));
+    r.messages=w.messages;
+    if r.failed!=0 || line=="capture" {
+        let hits=Json.Array();
+        var i:int64=0;
+        while i<a.events.used {
+            let hit=a.events.items.Get(i as int32);
+            let rect=Json.Object();str(rect,"action",hit.action);num(rect,"id",hit.value);
+            num(rect,"x",hit.x);num(rect,"y",hit.y);num(rect,"w",hit.w);num(rect,"h",hit.h);
+            Json.Push(hits,rect);i+=1;
+        }
+        Json.Put(row,"hits",hits);
+        let path="step-"+ToString(r.count)+".png";
+        if Fs.Exists(path) || !g.save_png(s,path) {fail(r,"capture_failed");}
+        else{str(row,"image",path);Json.Push(r.frames,Json.FromString(path));}
+    }
+    Json.Push(r.trace,row);
+}
+
+pub fn finish(r:Run,w:win.Win32Window){
+    let out=Json.Object();
+    str(out,"schema","blackengine.studio-input/1");num(out,"steps",r.count);num(out,"checks",r.checks);
+    num(out,"failedStep",r.failed);str(out,"reason",r.reason);str(out,"observed",r.observed);
+    Json.Put(out,"closed",Json.FromBool(w.closed && !win.is_window(w.hwnd)));
+    Json.Put(out,"ok",Json.FromBool(r.failed==0));
+    Json.Put(out,"trace",r.trace);Json.Put(out,"frames",r.frames);
+    fs.write_text("result.json",Json.Stringify(out));
+}

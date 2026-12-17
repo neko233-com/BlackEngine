@@ -1349,3 +1349,11 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - canvas_draft.Row.uid 与 Draft.nextUid、uidFloor 为 int64。upgrade(d) 返回 bool，resolve(d,uid) 返回 int32，未找到为 −1。用 save_text(d) 取得要写入的字符串，仅在条件写入成功后调用 saved(d)。
 - canvas_designer.advance(session,nowMs) 返回是否需要重绘。Session.live 持有当前解析结果，canvas_designer_view.particle_index(id) 定位粒子参数。V2 诊断新增 uid、parentUid、tick、playing、particles。
 - canvas 与 canvas-gpu 增加 tick=N。PM 回放支持 click uid:N、seek N 和 expect rgb:X,Y RRGGBB，见[画布验收](canvas-testing.md)。
+
+### 4.98 单行文本控件、输入事件和项目搜索
+
+- [text_field](../src/ui/text_field.wang) 的 create(limit:int64) 返回 Field，anchor、caret 以 Unicode 标量计数。focus(f,value)、select(f,anchor,caret)、compose(f,text)、insert(f,text)、key(f,token) 返回 bool。cancel(f) 撤销预编辑，blur(f) 同时失去焦点。display(f) 返回预览内容，cursor(f) 返回显示光标，value 只含已提交文本。历史最多 32 步。
+- text_field_view.draw(surface,f,x,y,w,h,ink,accent) 返回光标的客户区 X。hit(surface,f,x,w,mouseX) 接受绝对坐标并返回正文标量下标。gdi.prepare_line(surface,text) 准备当前文字，line_px 和 line_hit 双向转换，paint_line 按裁剪区域绘制，round_box 绘制圆角矩形。文字缓冲与字体跟随 Surface 释放。
+- window_win32.window_poll 增加 text、preedit、cancel_preedit 事件，key 携带 UTF-8 字符串。composition_events(events,result,preedit,hasResult,hasPreedit) 按先提交再预编辑的顺序追加事件。position_ime(win,x,y) 使用客户区坐标，只有拥有焦点的窗口可定位候选框。
+- studio.text_event(a,kind,value) 向当前搜索框提交输入，end_search(a) 终止编辑。search_view.draw(s,a,x,y,w,h,prompt) 同步 hit 区域与候选框坐标。browser.shortcut_modifiers(b,code,ctrl,shift,text) 保留 shortcut 的无 Shift 调用方式。query_window(b,room) 以完整字符截取可见范围。start_query_drag 与 query_drag 在工作区为 Project 搜索框管理捕获。
+- [原生输入](native-input.md) 入口为 be preview input 和 be cui input。原始证据使用 blackengine.studio-input/1。PM 分组由 pm/input.ps1 读取独立的步骤清单。

@@ -4,6 +4,9 @@ import "../platform/window_win32.wang" as win;
 import "../input/actions.wang" as input;
 import "../ui/flex.wang" as flex;
 import "../ui/gdi.wang" as g;
+import "../ui/text_field.wang" as field;
+import "../ui/text_field_view.wang" as text_view;
+import "input_plan.wang" as plan;
 import "../ui/workspace.wang" as ui;
 import "editor.wang" as ed;
 import "studio.wang" as model;
@@ -46,6 +49,12 @@ fn keyboard(a: model.Studio, d: Gesture, e: win.Win32Event) -> bool {
         Ptr.CallI32(Ptr.Resolve("user32.dll", "ReleaseCapture"));
         return true;
     }
+    // Text comes from WM_CHAR / IME result, never from the physical key.
+    if d.ctrl && !d.shift && !d.alt && e.key == "F" && !a.search.composing {
+        if model.activate(a, "search", 0) { field.key(a.search, "ctrl+a"); }
+        return true;
+    }
+    if a.searching && e.key.Len() == 1 && !d.ctrl { return false; }
     var chord = "";
     if d.ctrl { chord = "ctrl+"; }
     if d.shift { chord = chord + "shift+"; }
@@ -54,7 +63,7 @@ fn keyboard(a: model.Studio, d: Gesture, e: win.Win32Event) -> bool {
     return true;
 }
 
-fn pointer(a: model.Studio, v: scene.View, d: Gesture, e: win.Win32Event) -> bool {
+fn pointer(a: model.Studio, v: scene.View, d: Gesture, e: win.Win32Event, s:g.Surface) -> bool {
     if d.drag.active && (e.kind == "mouse_down" || e.kind == "wheel") { return false; }
     if e.kind == "wheel" {
         let pane = flex.hit(a.active.tree, e.x, e.y);
@@ -67,13 +76,23 @@ fn pointer(a: model.Studio, v: scene.View, d: Gesture, e: win.Win32Event) -> boo
         let hit = ui.target_at(a.events, e.x, e.y);
         d.x = e.x; d.y = e.y;
         d.kind = "";
+        if hit.action == "search" && e.key == "MouseLeft" {
+            if model.activate(a, "search", 0) {
+                let at = text_view.hit(s, a.search, a.searchX, a.searchWidth, e.x);
+                var anchor = at;
+                if d.shift { anchor = a.search.anchor; }
+                field.select(a.search, anchor, at);
+                d.kind = "text";
+            }
+            return true;
+        }
         if hit.action == "panel" && e.key == "MouseLeft" {
             if !model.commit(a) { return true; }
             let index = dock.index(a.dock, a.tab);
             if index < 0 { return true; }
             let win = a.dock.windows.Get(index as int32);
             if win.command.id != hit.value { return true; }
-            a.searching = false;
+            model.end_search(a);
             d.x = hit.x;
             d.y = hit.y;
             let p = win.content;
@@ -83,7 +102,7 @@ fn pointer(a: model.Studio, v: scene.View, d: Gesture, e: win.Win32Event) -> boo
             }
         } else if hit.action == "scene" {
             if !model.commit(a) { return true; }
-            a.searching = false;
+            model.end_search(a);
             let id = scene.pick(v, e.x, e.y);
             if e.key == "MouseRight" { d.kind = "orbit"; }
             else if e.key == "MouseLeft" {
@@ -105,6 +124,10 @@ fn pointer(a: model.Studio, v: scene.View, d: Gesture, e: win.Win32Event) -> boo
     if d.kind == "" { return false; }
     let dx = e.x - d.x;
     if e.kind == "mouse_move" || e.kind == "mouse_up" {
+        if d.kind == "text" && a.searching {
+            let at = text_view.hit(s, a.search, a.searchX, a.searchWidth, e.x);
+            field.select(a.search, a.search.anchor, at);
+        }
         if d.kind == "slider" {
             let index = dock.index(a.dock, a.tab);
             if index < 0 { d.kind = ""; return true; }
@@ -128,6 +151,38 @@ fn pointer(a: model.Studio, v: scene.View, d: Gesture, e: win.Win32Event) -> boo
         return true;
     }
     return false;
+}
+
+// Both interactive and isolated runs use this dispatcher. A hidden test
+// window never claims desktop capture or changes the foreground window.
+fn route(w:win.Win32Window, a:model.Studio, v:scene.View, d:Gesture, s:g.Surface,
+         events:List<win.Win32Event>, interactive:bool) -> bool {
+    var dirty=false;
+    var i:int32=0;
+    while i<events.Len() {
+        let e=events.Get(i);
+        if e.kind=="key_down" || e.kind=="key_up" {
+            if keyboard(a,d,e) { dirty=true; }
+        } else if e.kind=="text" || e.kind=="preedit" || e.kind=="cancel_preedit" {
+            if model.text_event(a,e.kind,e.key) { dirty=true; }
+        } else if e.kind=="blur" {
+            handles.finish(d.drag,a.state,false);
+            model.end_search(a);
+            if interactive && d.kind!="" { Ptr.CallI32(Ptr.Resolve("user32.dll","ReleaseCapture")); }
+            d.kind="";d.ctrl=false;d.shift=false;d.alt=false;
+            dirty=true;
+        } else if e.kind=="resize" {
+            dirty=true;
+        } else if e.kind!="paint" {
+            if pointer(a,v,d,e,s) { dirty=true; }
+            if interactive && e.kind=="mouse_down" && d.kind!="" {
+                Ptr.CallPtr(Ptr.Resolve("user32.dll","SetCapture"),w.hwnd);
+            }
+            if interactive && e.kind=="mouse_up" { Ptr.CallI32(Ptr.Resolve("user32.dll","ReleaseCapture")); }
+        }
+        i+=1;
+    }
+    return dirty;
 }
 
 fn export_frame(s: g.Surface, a: model.Studio, v: scene.View, name: string) {
@@ -160,7 +215,7 @@ fn desktop(a: model.Studio, v: scene.View, smoke: bool) {
     Assert(!w.closed);
     let map = input.map_new("Studio");
     var s = g.surface_new(w.width, w.height);
-    var d = gesture_new();
+    let d = gesture_new();
     var dirty = true;
     var expose = true;
     if !smoke { win.window_show(w, 5); }
@@ -170,28 +225,12 @@ fn desktop(a: model.Studio, v: scene.View, smoke: bool) {
         let events = win.window_poll(w, map);
         if !w.closed && events.Len() > 0 { win.window_client_size(w); }
         if w.closed { break; }
-        var i: int32 = 0;
-        while i < events.Len() {
-            let e = events.Get(i);
-            if e.kind == "key_down" || e.kind == "key_up" {
-                if keyboard(a, d, e) { dirty = true; }
-            } else if e.kind == "blur" {
-                handles.finish(d.drag, a.state, false);
-                if d.kind != "" { Ptr.CallI32(Ptr.Resolve("user32.dll", "ReleaseCapture")); }
-                d = gesture_new();
-                dirty = true;
-            }
-            else if e.kind == "paint" { expose = true; }
-            else if e.kind == "resize" { dirty = true; }
-            else {
-                if pointer(a, v, d, e) { dirty = true; }
-                if e.kind == "mouse_down" && d.kind != "" {
-                    Ptr.CallPtr(Ptr.Resolve("user32.dll", "SetCapture"), w.hwnd);
-                }
-                if e.kind == "mouse_up" { Ptr.CallI32(Ptr.Resolve("user32.dll", "ReleaseCapture")); }
-            }
-            i += 1;
+        var i:int32=0;
+        while i<events.Len() {
+            if events.Get(i).kind=="paint" { expose=true; }
+            i+=1;
         }
+        if route(w,a,v,d,s,events,!smoke) { dirty=true; }
         if (dirty || expose) && w.width > 0 && w.height > 0 {
             if w.width != s.w || w.height != s.h {
                 g.dispose(s);
@@ -199,7 +238,12 @@ fn desktop(a: model.Studio, v: scene.View, smoke: bool) {
                 dirty = true;
             }
             if s.error != "" { Io.Println(s.error); break; }
-            if dirty { paint.draw(s, a, v); }
+            if dirty {
+                paint.draw(s, a, v);
+                if a.searching && a.searchWidth > 0 && !smoke {
+                    win.position_ime(w,a.caretX,a.caretY);
+                }
+            }
             if !g.present(s, w.hwnd) { s.error = "studio: BitBlt failed"; break; }
             dirty = false;
             expose = false;
@@ -229,10 +273,62 @@ fn desktop(a: model.Studio, v: scene.View, smoke: bool) {
     Assert(s.error == "");
 }
 
+fn replay(a:model.Studio,v:scene.View) {
+    Assert(fs.read_text("input-owner.txt")=="BlackEngine Studio isolated input");
+    Assert(!Fs.Exists("result.json"));
+    let lines=fs.read_text("steps.tsv").Replace("\r\n","\n").Split("\n");
+    Assert(lines.Len()>0 && lines.Len()<=128);
+    let w=win.window_create("BlackEngine Input",1920,1080);
+    if w.closed {Io.Println(w.error);}
+    Assert(!w.closed);
+    // A decorated window can be capped at the desktop work area. Give
+    // only the hidden test client a borderless, fixed pixel extent.
+    Ptr.CallI64(Ptr.Resolve("user32.dll","SetWindowLongPtrW"),w.hwnd,-16,2147483648);
+    Assert(Ptr.CallI32(Ptr.Resolve("user32.dll","SetWindowPos"),w.hwnd,Ptr.Null(),0,0,1920,1080,54)!=0);
+    win.window_client_size(w);
+    if w.width!=1920 || w.height!=1080 {
+        win.window_close(w);
+        Panic("Studio input needs 1920x1080 client, got "+ToString(w.width)+"x"+ToString(w.height));
+    }
+    let s=g.surface_new(w.width,w.height);
+    Assert(s.error=="");
+    let d=gesture_new();
+    let map=input.map_new("Studio");
+    let r=plan.begin();
+    win.window_poll(w,map);
+    paint.draw(s,a,v);
+    Assert(g.present(s,w.hwnd));
+    r.messages=w.messages;
+    var i:int32=0;
+    while i<lines.Len() && r.failed==0 {
+        let line=lines.Get(i);
+        let logical:List<win.Win32Event> = List.New();
+        var count:int64=0;
+        if plan.send(r,w,a,line,logical) {
+            let native=win.window_poll(w,map);
+            count=native.Len()+logical.Len();
+            var repaint=route(w,a,v,d,s,native,false);
+            if logical.Len()>0 && route(w,a,v,d,s,logical,false) {repaint=true;}
+            Assert(!w.closed && w.error=="");
+            if repaint {
+                paint.draw(s,a,v);
+                if s.error!="" {Io.Println(s.error);}
+                Assert(s.error=="" && g.present(s,w.hwnd));
+            }
+        }
+        plan.record(r,w,a,s,line,count);
+        i+=1;
+    }
+    win.window_close(w);
+    g.dispose(s);
+    plan.finish(r,w);
+}
+
 fn main() {
     let a = model.studio_new();
     let v = scene.view_new();
     let args = Os.Args();
+    if args.Contains("input") { replay(a,v); return; }
     if args.Contains("shots") { shots(a, v); return; }
     if !args.Contains("smoke") && Fs.Exists(".be/studio.layout") {
         if !storage.restore_layout(fs.read_text(".be/studio.layout"), a.standard, a.dashboard) {

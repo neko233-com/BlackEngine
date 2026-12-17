@@ -7,6 +7,8 @@ import "local.wang" as lang;
 import "texdecode.wang" as td;
 import "asset_icons.wang" as icons;
 import "script_ide.wang" as ide;
+import "pointer.wang" as pointer;
+import "../../src/ui/text_field.wang" as field;
 @version("1")
 
 pub class Item {
@@ -42,6 +44,10 @@ pub class View {
     root:string; path:string; selected:string; picked:bool;
     entries:List<Item>; labels:List<string>; tree:List<string>; search:gui.Search;
     rows:int64; treeFirst:int64; editing:bool; replace:bool; partial:bool;
+    queryField:field.Field; queryWidths:List<int64>; queryText:string; queryFace:string;
+    queryX:int64; queryStart:int32; queryEnd:int32;
+    queryDrag:bool; queryW:int64; queryH:int64;
+    beforeAnchor:int64; beforeCaret:int64; beforeScroll:int64;
     preview:string; lines:List<string>; top:int64; failed:bool;
 }
 pub fn view()->View {
@@ -53,6 +59,9 @@ pub fn view()->View {
         root:"",path:"",selected:"",picked:false,entries:List.New(),labels:List.New(),tree:List.New(),scan:scanner(),
         lookup:scanner(),listed:-1,more:false,truncated:false,awaiting:"",terms:"".Split(" "),
         search:gui.search(),rows:5,treeFirst:0,editing:false,replace:false,partial:false,
+        queryField:field.create(64),queryWidths:List.New(),queryText:"",queryFace:"",
+        queryX:0,queryStart:0,queryEnd:0,
+        queryDrag:false,queryW:0,queryH:0,beforeAnchor:0,beforeCaret:0,beforeScroll:0,
         preview:"",lines:List.New(),top:0,failed:false
     };
 }
@@ -219,8 +228,11 @@ fn end_dir(s:Scan){
     if(!Ptr.IsNull(s.handle)){Ptr.CallI32(k("FindClose"),s.handle);s.handle=Ptr.Null();}
     release(s.pins);
 }
+fn end_search(b:View){
+    field.blur(b.queryField);b.editing=false;b.replace=false;
+}
 pub fn blur(b:View){
-    b.focused=false;b.editing=false;b.replace=false;b.lastPath="";b.picked=false;
+    end_search(b);b.focused=false;b.lastPath="";b.picked=false;
     b.inspect="";b.enlarge=false;b.external="";b.folders=false;
 }
 fn release_scan(s:Scan){
@@ -768,7 +780,7 @@ fn inspect_media(b:View,item:Item){
 }
 fn choose(b:View,index:int64) {
     clear(b);
-    b.editing=false;
+    end_search(b);
     if(index<0 || index>=b.entries.Len()){return;}
     let item=b.entries.Get(index as int32);
     if(b.single){
@@ -953,7 +965,7 @@ fn changed_branch(b:View)->bool{
 fn switch_layout(b:View,single:bool){
     if(b.single==single){return;}
     let selection=active_path(b);let q=b.search.query;
-    b.single=single;b.folders=false;b.editing=false;b.replace=false;
+    b.single=single;b.folders=false;end_search(b);
     b.expanded.Clear();
     if(!single){
         b.mode=b.priorMode;
@@ -995,7 +1007,7 @@ fn fold(b:View,item:Item){
         }
         b.expanded=remaining;
     }else if(!remember(b,path)){b.failed=true;return;}
-    b.editing=false;b.replace=false;
+    end_search(b);
     rebuild_tree(b,path,"");
     b.picked=true;
     if(!wasOpen){b.path=path;}
@@ -1025,7 +1037,7 @@ fn locate(b:View,item:Item,expand:bool){
             i+=1;
         }
     }
-    b.editing=false;b.replace=false;
+    end_search(b);
     rebuild_tree(b,path,"");
     if(active_path(b)!=path){b.failed=true;return;}
     b.picked=true;
@@ -1083,6 +1095,7 @@ fn reload(b:View){
     restore(b,path);
     scroll_to(b,firstRow);
     b.editing=editing;b.replace=replace;
+    if(editing){b.queryField.focused=true;}
 }
 fn parent(b:View){
     if(b.single){tree_arrow(b,false,true);return;}
@@ -1136,14 +1149,60 @@ fn focus_folder(b:View,row:int64){
     if(b.treeCursor<b.treeFirst){b.treeFirst=b.treeCursor;}
     if(b.treeCursor>=b.treeFirst+b.rows){b.treeFirst=b.treeCursor-b.rows+1;}
 }
+fn all_selected(f:field.Field)->bool{
+    return f.value!="" && Math.Iabs(f.anchor-f.caret)==f.value.Len();
+}
+fn begin_search(b:View){
+    let f=b.queryField;
+    if(!f.focused || f.value!=b.search.query){
+        if(!field.focus(f,b.search.query)){end_search(b);return;}
+    }
+    b.editing=true;b.replace=all_selected(f);
+}
+fn query_key(b:View,code:int64,ctrl:bool,shift:bool,text:string)->bool{
+    let f=b.queryField;
+    var action="";
+    // WM_CHAR may arrive while Ctrl from the preceding shortcut is latched.
+    if(code==258 || (ctrl && code==86)){action="insert";}
+    else if(ctrl){
+        if(code==65){action="ctrl+a";}
+        else if(code==90){action="ctrl+z";if(shift){action="ctrl+shift+z";}}
+        else if(code==89){action="ctrl+y";}
+        else{return false;}
+    }else if(code==8){action="backspace";}
+    else if(code==46){action="delete";}
+    else{
+        if(code==36){action="home";}
+        else if(code==35){action="end";}
+        else if(code==37){action="left";}
+        else if(code==39){action="right";}
+        else{return false;}
+        if(shift){action="shift+"+action;}
+    }
+    let replace=b.replace;
+    begin_search(b);
+    if(!b.editing){return true;}
+    // Older hosts set replace directly after clicking the search box.
+    if(replace && !all_selected(f)){field.key(f,"ctrl+a");}
+    if(action=="insert"){field.insert(f,text);}
+    else{field.key(f,action);}
+    // A selection change must never restart the background metadata walk.
+    if(b.search.query!=f.value){filter(b,f.value);}
+    b.replace=all_selected(f);
+    return true;
+}
 pub fn shortcut(b:View,code:int64,ctrl:bool,text:string)->bool{
+    return shortcut_modifiers(b,code,ctrl,false,text);
+}
+pub fn shortcut_modifiers(b:View,code:int64,ctrl:bool,shift:bool,text:string)->bool{
     b.picked=false;b.inspect="";b.enlarge=false;b.external="";
     if(!b.focused || code==0){return false;}
     let s=b.search;
     b.lastPath="";
     if(ctrl && code==70){
         clear(b);
-        b.editing=true;b.replace=s.query!="";
+        begin_search(b);
+        if(b.editing){field.key(b.queryField,"ctrl+a");b.replace=all_selected(b.queryField);}
         return true;
     }
     if(b.folders && !ctrl){
@@ -1166,18 +1225,17 @@ pub fn shortcut(b:View,code:int64,ctrl:bool,text:string)->bool{
         }
         return code==258 || (code>=32 && code<=111);
     }
-    if(ctrl && code==65 && b.editing){b.replace=true;return true;}
-    // WM_CHAR does not sample modifier state; Ctrl+F may still be latched.
-    if(ctrl && code!=258 && !(b.editing && code==86)){return false;}
+    if(b.editing && query_key(b,code,ctrl,shift,text)){return true;}
+    if(ctrl && code!=258){return false;}
     if(code==27){
         if(b.editing || s.query!=""){
-            b.editing=false;b.replace=false;filter(b,"");
+            end_search(b);filter(b,"");
         }else if(b.preview!="" || b.failed){clear(b);}
         else{s.active=-1;clear(b);}
         return true;
     }
     if(code==9 && b.editing){
-        b.editing=false;b.replace=false;
+        end_search(b);
         if(s.active<0 && s.index.Len()>0){select_row(b,s.first);}
         return true;
     }
@@ -1189,7 +1247,7 @@ pub fn shortcut(b:View,code:int64,ctrl:bool,text:string)->bool{
     if(code==38 || code==40 || code==36 || code==35 || code==33 || code==34 ||
        (b.mode!=0 && !b.editing && (code==37 || code==39))){
         move(b,code);
-        if((code==40 || code==38) && s.active>=0){b.editing=false;b.replace=false;}
+        if(s.active>=0){end_search(b);}
         return true;
     }
     if(code==13){
@@ -1198,21 +1256,7 @@ pub fn shortcut(b:View,code:int64,ctrl:bool,text:string)->bool{
         }
         return true;
     }
-    if(code==8){
-        if(!b.editing){parent(b);return true;}
-        if(b.replace){filter(b,"");}
-        else if(s.query.Len()>0){filter(b,s.query.Substr(0,s.query.Len()-1));}
-        b.replace=false;
-        return true;
-    }
-    if(b.editing && (code==258 || (ctrl && code==86))){
-        var prefix=s.query;
-        if(b.replace){prefix="";}
-        if(text!="" && prefix.Len()+text.Len()<=64 && text.IndexOf("\n")<0 && text.IndexOf("\r")<0 && text.IndexOf("\t")<0){
-            filter(b,prefix+text);b.replace=false;
-        }
-        return true;
-    }
+    if(code==8){parent(b);return true;}
     // No plain Q/W/E/R/F, arrows or text forwarded to scene tools.
     return code==258 || (code>=32 && code<=111) || (b.editing && code<256);
 }
@@ -1256,7 +1300,21 @@ pub fn event(b:View,v:gui.Ui)->bool{
     }
     if(v.key==513 || v.key==516){
         if(!id.StartsWith("br:")){blur(b);return false;}
-        b.focused=true;b.editing=false;b.replace=false;v.dirty=true;
+        b.focused=true;v.dirty=true;
+        if(v.key==513 && (id=="br:search" || id=="br:reset")){
+            b.lastPath="";
+            let extend=b.editing && pointer.pressed(16);
+            begin_search(b);
+            if(!b.editing){return true;}
+            if(id=="br:reset"){
+                query_key(b,65,true,false,"");query_key(b,46,false,false,"");
+            }else{
+                b.beforeAnchor=b.queryField.anchor;b.beforeCaret=b.queryField.caret;b.beforeScroll=b.queryField.scrollX;
+                query_click(b,v,extend);
+            }
+            return true;
+        }
+        end_search(b);
         if(v.key==516){
             b.lastPath="";
             if(id.StartsWith("br:row:")){select_row(b,ParseI32(id.Substr(7,id.Len()-7)));}
@@ -1292,8 +1350,6 @@ pub fn event(b:View,v:gui.Ui)->bool{
         if(id=="br:list"){b.mode=0;}
         if(id=="br:grid"){b.mode=1;}
         if(id=="br:large"){b.mode=2;}
-        if(id=="br:search"){b.editing=true;}
-        if(id=="br:reset"){b.editing=true;filter(b,"");}
         if(id=="br:up"){parent(b);}
         if(id=="br:refresh"){reload(b);}
         if(id=="br:doc-close"){clear(b);}
@@ -1316,7 +1372,8 @@ pub fn event(b:View,v:gui.Ui)->bool{
     }
     var text=v.text;
     if(b.focused && b.editing && v.ctrl && v.key==86){text=gui.paste();}
-    if(shortcut(b,v.key,v.ctrl,text)){v.dirty=true;return true;}
+    let shift=b.focused && b.editing && ((v.key>=35 && v.key<=39) || (v.ctrl && v.key==90)) && pointer.pressed(16);
+    if(shortcut_modifiers(b,v.key,v.ctrl,shift,text)){v.dirty=true;return true;}
     return false;
 }
 
@@ -1658,35 +1715,133 @@ fn location(b:View,v:gui.Ui,zh:bool,x:int64,y:int64,w:int64){
     }
     crumbs(b,v,zh,x,y,width);
 }
-fn search_box(b:View,v:gui.Ui,zh:bool,sx:int64,y:int64,sw:int64){
-    var color:int64=0x191919;
-    var txt=b.search.query;
-    var fg:int64=0xeeeeee;
-    var room=sw-34;
-    if(txt==""){room=sw-15;}
-    if(b.editing){
-        chrome.fill(v,sx,y+2,sw-5,26,7,0x3794e8,0x2b2b2b,false);
-        if(b.replace){color=0x265486;}
-        else{txt=b.search.query+"|";}
-    }else if(txt==""){
-        txt=lang.pick(zh,"搜索 (Ctrl+F)","Search (Ctrl+F)");fg=0xa8a8a8;
-        if(room<123){txt=lang.pick(zh,"搜索","Search");}
-    }
-    // The edit caret is at the end. Keep it visible even at 228px.
-    if(b.editing && !b.replace && extent(v,txt)>room){
-        var low:int32=0;
-        var high=txt.Len();
-        while(low<high){
-            let mid=(low+high)/2;
-            if(extent(v,"…"+txt.Substr(mid,txt.Len()-mid))+2<=room){high=mid;}
-            else{low=mid+1;}
+// Cache one width at each scalar boundary. GDI counts UTF-16 units, so
+// never measure between the two halves of a supplementary character.
+fn query_widths(b:View,v:gui.Ui){
+    let text=b.search.query;let widths=b.queryWidths;
+    if(b.queryText==text && b.queryFace==v.host.typeface && widths.Len()==text.Len()+1){return;}
+    b.queryText=text;b.queryFace=v.host.typeface;
+    widths.Clear();widths.Push(0);
+    if(text==""){return;}
+    let raw=gui.to_utf16(text);let size=Ptr.Alloc(8);
+    let measure=Ptr.Resolve("gdi32.dll","GetTextExtentPoint32W");
+    var units:int64=0;var width:int64=0;var i:int32=0;var total:int64=0;
+    if(!Ptr.IsNull(raw)){total=Ptr.CallI32(k("lstrlenW"),raw);}
+    while(i<text.Len()){
+        // The replay backend has no font DC. Keep a bounded estimate there.
+        var next=width+8;
+        if(units<total && !Ptr.IsNull(size) && !Ptr.IsNull(v.host.text_dc)){
+            let high=Ptr.LoadU8(Ptr.Add(raw,units*2+1));
+            units+=1;
+            if(high>=216 && high<=219 && units<total){units+=1;}
+            if(Ptr.CallI32(measure,v.host.text_dc,raw,units,size)!=0){
+                next=Math.Imax(width,Ptr.LoadI32(size));
+            }
         }
-        txt="…"+txt.Substr(low,txt.Len()-low);
+        width=next;widths.Push(width);i+=1;
     }
+    if(!Ptr.IsNull(raw)){Ptr.Free(raw);}
+    if(!Ptr.IsNull(size)){Ptr.Free(size);}
+}
+
+// Clip on complete characters so drawing the search never changes the
+// surrounding dock's clip rectangle. Positions use the same advances as hits.
+pub fn query_window(b:View,room:int64){
+    let f=b.queryField;let widths=b.queryWidths;let last=widths.Len()-1;
+    if(widths.Len()==0 || (b.editing && (f.caret<0 || f.caret>=widths.Len()))){
+        b.queryStart=0;b.queryEnd=0;return;
+    }
+    let available=Math.Imax(0,room-2);
+    var first:int32=0;
+    if(b.editing){
+        let caret=widths.Get(f.caret as int32);
+        let maxScroll=Math.Imax(0,widths.Get(last)-available);
+        let scroll=Math.Imax(caret-available,Math.Imin(caret,Math.Imin(f.scrollX,maxScroll)));
+        while(first<f.caret && widths.Get(first)<scroll){first+=1;}
+        f.scrollX=widths.Get(first);
+    }
+    b.queryStart=first;b.queryEnd=first;
+    while(b.queryEnd<last && widths.Get(b.queryEnd+1)-widths.Get(first)<=available){b.queryEnd+=1;}
+}
+// Only the workspace takes capture. A standalone browser can route ordinary
+// clicks without opting in to drag samples or owning the desktop pointer.
+pub fn start_query_drag(b:View,v:gui.Ui){
+    if(!b.editing || !b.focused || v.target!="br:search" || v.key!=513 ||
+        !pointer.foreground(v) || !pointer.pressed(1) || pointer.owns(v)){return;}
+    pointer.capture(v);
+    if(!pointer.owns(v)){return;}
+    b.queryDrag=true;b.queryW=v.width;b.queryH=v.height;
+    gui.drag_samples(v,true);
+}
+pub fn query_drag(b:View,v:gui.Ui){
+    if(!b.queryDrag){return;}
+    let f=b.queryField;
+    let abort=v.close || !b.focused || !b.editing || v.key==27 || v.key==516 ||
+        !pointer.owns(v) || !pointer.foreground(v) || (v.key==0 && !pointer.pressed(1)) ||
+        v.width!=b.queryW || v.height!=b.queryH || b.queryText!=f.value;
+    if(!abort && v.key!=512 && v.key!=514){return;}
+    if(abort){
+        if(f.focused && b.queryText==f.value){
+            field.select(f,b.beforeAnchor,b.beforeCaret);f.scrollX=b.beforeScroll;
+            b.replace=all_selected(f);
+        }
+    }else{query_click(b,v,true);}
+    v.dirty=true;
+    if(abort || v.key==514){
+        b.queryDrag=false;gui.drag_samples(v,false);
+        if(pointer.owns(v)){pointer.release();}
+    }
+}
+fn query_click(b:View,v:gui.Ui,extend:bool){
+    let f=b.queryField;
+    if(b.queryText!=f.value || b.queryWidths.Len()!=f.value.Len()+1){return;}
+    let widths=b.queryWidths;
+    var i=b.queryStart;
+    let x=v.host.x-b.queryX+widths.Get(i);
+    var end=b.queryEnd;
+    if(b.queryDrag){i=0;end=widths.Len()-1;}
+    while(i<end && x*2>=widths.Get(i)+widths.Get(i+1)){i+=1;}
+    var anchor:int64=i;
+    if(extend){anchor=f.anchor;}
+    field.select(f,anchor,i);b.replace=all_selected(f);
+}
+fn query_segment(b:View,v:gui.Ui,x:int64,y:int64,start:int32,stop:int32,fill:int64){
+    if(stop<=start){return;}
+    let widths=b.queryWidths;
+    let w=widths.Get(stop)-widths.Get(start);
+    gui.label(v,x+widths.Get(start),y,w,b.queryText.Substr(start,stop-start),0xeeeeee,fill);
+}
+fn search_box(b:View,v:gui.Ui,zh:bool,sx:int64,y:int64,sw:int64){
+    let color:int64=0x191919;
+    var room=sw-38;
+    if(b.search.query==""){room=sw-17;}
     var outline:int64=0x2b2b2b;
-    if(b.editing){outline=0x3794e8;}
+    if(b.editing){
+        begin_search(b);
+        outline=0x3794e8;
+        chrome.fill(v,sx,y+2,sw-5,26,7,outline,0x2b2b2b,false);
+    }
     chrome.fill(v,sx+1,y+3,sw-7,24,6,color,outline,false);
-    gui.label(v,sx+6,y+3,room,txt,fg,color);
+    query_widths(b,v);query_window(b,room);
+    b.queryX=sx+7+v.origin_x;
+    if(!b.editing && b.search.query==""){
+        var hint=lang.pick(zh,"搜索 (Ctrl+F)","Search (Ctrl+F)");
+        if(room<123){hint=lang.pick(zh,"搜索","Search");}
+        gui.label(v,sx+7,y+3,room,hint,0xa8a8a8,color);
+    }else{
+        let start=b.queryStart;let stop=b.queryEnd;let f=b.queryField;
+        let x=sx+7-b.queryWidths.Get(start);
+        var lo=start;var hi=start;
+        if(b.editing){
+            let from=Math.Imax(start,Math.Imin(f.anchor,f.caret));
+            let to=Math.Imin(stop,Math.Imax(f.anchor,f.caret));
+            if(to>from){lo=from as int32;hi=to as int32;}
+        }
+        query_segment(b,v,x,y+3,start,lo,color);
+        query_segment(b,v,x,y+3,lo,hi,0x265486);
+        query_segment(b,v,x,y+3,hi,stop,color);
+        if(b.editing){gui.box(v,x+b.queryWidths.Get(f.caret as int32),y+6,2,18,0x86cdff);}
+    }
     gui.hit(v,"br:search",sx,y,sw-5,30);
     if(b.search.query!=""){
         gui.label(v,sx+sw-25,y+3,18,"×",0xcccccc,color);

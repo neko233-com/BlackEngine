@@ -10,6 +10,8 @@ PM 对照策划清单和外部测试器给出的实测结果，按用例列出�
 
 [Signal 验收步骤](../examples/signal.steps.tsv)可作为动态 UI 用例模板。运行 `pwsh -NoProfile -File ./pm/tests/canvas.ps1 -Signal`，先以 UID 选择按钮，再定位帧并检查颜色。Agent 可直接读取 state.samples 中的 tick、x、y、rgb。重新排序后仍用同一 UID，素材变化需要重新审核计划版本与参考纹理。
 
+[原生输入分组](input.md)可进一步验证搜索框的选区、输入法预编辑、中文提交和窗口截图。每个用例使用独立的隐藏窗口，组内共用一次原生构建。
+
 ## 一次验收
 
 在项目 `Editor/acceptance.tsv` 写入分组清单，任务 ID 必须已登记在 `Editor/production.tsv`。下例假定有一项名为 `menu` 的任务。分隔符是制表符，文件没有表头列名。第一行末列是本次被测的游戏构建版本。

@@ -21,3 +21,16 @@
 #### Scenario: Background refresh
 - **WHEN** 用户停留在目录内且子目录文件内容更新
 - **THEN** 通过有预算的增量扫描重新统计，下一轮更新命中项而不阻塞整棵目录遍历
+
+### Requirement: Unicode search editing
+The Project search field SHALL own selection, deletion and local undo while editing. The field SHALL use Unicode scalar offsets and consume only complete printable single-line input.
+
+#### Scenario: Replace a selected suffix
+- **WHEN** a user selects a suffix containing an emoji and replaces it with an asset name
+- **THEN** filtering uses the new query and a single undo restores the original suffix and selection
+- **AND** changing only the selection does not restart the metadata scan
+
+#### Scenario: Interrupt a pointer selection
+- **WHEN** the pointer capture is lost, the window changes size or Escape interrupts the drag
+- **THEN** the previous selection returns and the workspace releases its drag samples
+- **AND** the asset contents and scene undo stack remain unchanged

@@ -27,3 +27,12 @@
 - [x] 4.6 Resolve a scrolled-off layer by UID, seek and check the same RGB twice across rewind with both renderers.
 - [x] 4.7 Confirm invalid points, wrong colors and unsupported seeks produce distinct case evidence.
 - [x] 4.8 Validate V1 and V2 reports and expose stable IDs, ticks and particles in the HTML inspector.
+
+## 5. Native Studio input
+
+- [x] 5.1 Share a bounded Unicode text model between Win32 Studio and Project search, with reversible selection and preedit.
+- [x] 5.2 Test isolated HWND pointer and WM_CHAR messages, focus loss and split UTF-16 surrogate pairs.
+- [x] 5.3 Check the same six native frames on interpreter and AOT. Record step state and hit geometry for agent inspection.
+- [x] 5.4 Verify PM grouping for passing cases, an incorrect assertion and a mismatched frame reference.
+- [x] 5.5 Inspect local reports on desktop and narrow screens, including frame navigation, hit overlays and 1:1 viewing.
+- [ ] 5.6 Validate live candidate position and input method commits on the visible desktop across DPI changes.

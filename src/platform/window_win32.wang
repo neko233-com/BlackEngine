@@ -16,6 +16,7 @@
 //     Win32 error code. There is no silent fallback to a borrowed window.
 
 import "../input/actions.wang" as input;
+import "ime_win32.wang" as ime;
 
 @version("1")
 
@@ -29,8 +30,12 @@ let WM_CLOSE: int64 = 16;
 let WM_QUIT: int64 = 18;
 let WM_KEYDOWN: int64 = 256;
 let WM_KEYUP: int64 = 257;
+let WM_CHAR: int64 = 258;
 let WM_SYSKEYDOWN: int64 = 260;
 let WM_SYSKEYUP: int64 = 261;
+let WM_IME_STARTCOMPOSITION: int64 = 269;
+let WM_IME_ENDCOMPOSITION: int64 = 270;
+let WM_IME_COMPOSITION: int64 = 271;
 let WM_MOUSEMOVE: int64 = 512;
 let WM_LBUTTONDOWN: int64 = 513;
 let WM_LBUTTONUP: int64 = 514;
@@ -62,6 +67,9 @@ pub class Win32Window {
     error: string;
     keys: List<string>;
     messages: int64;
+    high: int64;
+    composing: bool;
+    focused: bool;
 }
 
 fn empty_keys() -> List<string> {
@@ -82,6 +90,7 @@ fn win_fail(title: string, msg: string) -> Win32Window {
         error: msg,
         keys: empty_keys(),
         messages: 0,
+        high: 0, composing: false, focused: false,
     };
 }
 
@@ -207,6 +216,7 @@ pub fn window_create(title: string, w: int64, h: int64) -> Win32Window {
         let proc = Ptr.LoadPtr(Ptr.Add(wc, 8));
         Ptr.Free(wc);
         if (found == 0 || proc != Ptr.Resolve("user32.dll", "DefWindowProcW")) {
+            Ptr.Free(wide_name);
             return win_fail(title, "window: RegisterClassW failed (error " + int_text(e) + ")");
         }
     }
@@ -232,6 +242,7 @@ pub fn window_create(title: string, w: int64, h: int64) -> Win32Window {
         error: "",
         keys: empty_keys(),
         messages: 0,
+        high: 0, composing: false, focused: false,
     };
     window_client_size(win);
     return win;
@@ -293,6 +304,14 @@ pub fn window_close(win: Win32Window) {
         Ptr.CallI32(Ptr.Resolve("user32.dll", "DestroyWindow"), win.hwnd);
     }
     win.closed = true;
+    win.high=0;win.composing=false;win.focused=false;win.keys.Clear();
+}
+
+// Place the first candidate list below the caret, in client coordinates.
+pub fn position_ime(win:Win32Window,x:int64,y:int64)->bool{
+    if(win.closed || !win.owns || !is_window(win.hwnd)){return false;}
+    if(Ptr.CallPtr(Ptr.Resolve("user32.dll","GetFocus"))!=win.hwnd){return false;}
+    return ime.position(win.hwnd,x,y);
 }
 
 // Post WM_NULL to this thread's queue so the pump has something to dispatch.
@@ -407,8 +426,93 @@ fn push_event(events: List<Win32Event>, kind: string, key: string, x: int64, y: 
     events.Push(new Win32Event { kind: kind, key: key, x: x, y: y, delta: delta });
 }
 
+// An IME can finish one clause and start another in a single message.
+// Commit first so a consumer can replace its selection exactly once.
+pub fn composition_events(events:List<Win32Event>,result:string,preedit:string,hasResult:bool,hasPreedit:bool){
+    if(hasResult && result!=""){push_event(events,"text",result,0,0,0);}
+    if(hasPreedit){push_event(events,"preedit",preedit,0,0,0);}
+    else if(hasResult && result==""){push_event(events,"cancel_preedit","",0,0,0);}
+}
+
+fn cancel_text(win:Win32Window,events:List<Win32Event>){
+    win.high=0;
+    if(win.composing){push_event(events,"cancel_preedit","",0,0,0);}
+    win.composing=false;
+}
+
+fn character(win:Win32Window,code:int64,events:List<Win32Event>){
+    let high=win.high;win.high=0;
+    if(code<32 || (code>=127 && code<160) || code>=65534){return;}
+    if(code>=55296 && code<56320){win.high=code;return;}
+    var pair=code;
+    if(code>=56320 && code<57344){
+        if(high==0){return;}
+        pair=high+65536*code;
+    }
+    var key="";
+    if(code<127){key=ascii_table().Substr((code-32) as int32,1);}
+    else{
+        let buf=Ptr.Alloc(8);
+        if(Ptr.IsNull(buf)){win.error="window: character buffer allocation failed";return;}
+        Ptr.StoreI32(buf,pair);Ptr.StoreI32(Ptr.Add(buf,4),0);
+        key=Ptr.ReadWide(buf);
+        Ptr.Free(buf);
+    }
+    win.composing=false;
+    push_event(events,"text",key,0,0,0);
+}
+
+// Handle queued composition ourselves. Passing GCS_RESULTSTR through
+// DefWindowProc as well could cause a second IME_CHAR / CHAR commit.
+fn compose(win:Win32Window,flags:int64,events:List<Win32Event>){
+    win.high=0;
+    if(flags==0){cancel_text(win,events);return;}
+    let result=flags/2048%2==1;
+    let preedit=flags/8%2==1;
+    if(!result && !preedit){return;}
+    // The default HIMC may be shared by several HWNDs on this thread.
+    // A late queued message must never read another window's composition.
+    if(Ptr.CallPtr(Ptr.Resolve("user32.dll","GetFocus"))!=win.hwnd){
+        cancel_text(win,events);return;
+    }
+    let r=ime.read(win.hwnd,result,preedit);
+    if(!r.ok){
+        win.error="window: cannot read IMM32 composition";
+        // A failed lookup of the *next* clause must not lose a valid result.
+        if(r.result!=""){
+            composition_events(events,r.result,"",true,false);win.composing=false;return;
+        }
+        cancel_text(win,events);return;
+    }
+    composition_events(events,r.result,r.preedit,result,preedit);
+    win.composing=preedit;
+}
+
+fn blur(win:Win32Window,events:List<Win32Event>){
+    cancel_text(win,events);
+    win.focused=false;win.keys.Clear();
+    push_event(events,"blur","",0,0,0);
+}
+
+// WM_KILLFOCUS is normally sent directly to DefWindowProc, so the queue
+// alone is insufficient for detecting when a previously focused HWND lost it.
+fn check_focus(win:Win32Window,events:List<Win32Event>){
+    let focused=Ptr.CallPtr(Ptr.Resolve("user32.dll","GetFocus"))==win.hwnd;
+    if(win.focused && !focused){blur(win,events);}
+    win.focused=focused;
+}
+
 fn translate_message(win: Win32Window, actions: input.ActionMap, m: int64, wp: int64, lp: int64, events: List<Win32Event>) {
-    if m == WM_KEYDOWN || m == WM_SYSKEYDOWN {
+    if m == WM_CHAR {
+        character(win,loword(wp),events);
+    } else if m == WM_IME_STARTCOMPOSITION {
+        win.high=0;win.composing=true;
+        push_event(events,"preedit","",0,0,0);
+    } else if m == WM_IME_COMPOSITION {
+        compose(win,loword(lp),events);
+    } else if m == WM_IME_ENDCOMPOSITION {
+        cancel_text(win,events);
+    } else if m == WM_KEYDOWN || m == WM_SYSKEYDOWN {
         let key = vk_name(loword(wp));
         if !win.keys.Contains(key) {
             win.keys.Push(key);
@@ -453,13 +557,13 @@ fn translate_message(win: Win32Window, actions: input.ActionMap, m: int64, wp: i
         win.height = hiword(lp);
         push_event(events, "resize", "", win.width, win.height, 0);
     } else if m == WM_CLOSE || m == WM_DESTROY {
+        cancel_text(win,events);win.keys.Clear();
         win.closed = true;
         push_event(events, "close", "", 0, 0, 0);
     } else if m == 15 {
         push_event(events, "paint", "", 0, 0, 0);
     } else if m == WM_KILLFOCUS {
-        push_event(events, "blur", "", 0, 0, 0);
-        win.keys.Clear();
+        blur(win,events);
     }
 }
 
@@ -473,22 +577,29 @@ fn mouse_button(m: int64) -> string {
     return "MouseMiddle";
 }
 
-// Drain the thread message queue, dispatch every message, translate input into
-// Win32Event records and feed the down-key set into the action map.
+// Poll this HWND and thread-only messages. Leave other windows' input queued
+// for their own wrappers, including any pending low surrogate.
 pub fn window_poll(win: Win32Window, actions: input.ActionMap) -> List<Win32Event> {
     var events: List<Win32Event> = List.New();
-    if Ptr.IsNull(win.hwnd) {
+    if win.closed || Ptr.IsNull(win.hwnd) {
         input.map_update(actions, win.keys);
         return events;
     }
     let msg = Ptr.Alloc(48); // MSG
+    if(Ptr.IsNull(msg)){
+        win.error="window: message buffer allocation failed";
+        input.map_update(actions,win.keys);return events;
+    }
+    let peek=Ptr.Resolve("user32.dll","PeekMessageW");
+    let translate=Ptr.Resolve("user32.dll","TranslateMessage");
+    let dispatch=Ptr.Resolve("user32.dll","DispatchMessageW");
+    check_focus(win,events);
     var running = true;
     var budget: int64 = 256;
-    while running && budget > 0 {
+    while running && !win.closed && budget > 0 {
         budget -= 1;
-        // PeekMessageW(msg, hwnd, min, max, PM_REMOVE); hwnd NULL also sees
-        // thread messages such as WM_QUIT.
-        let got = Ptr.CallI32(Ptr.Resolve("user32.dll", "PeekMessageW"), msg, Ptr.Null(), 0, 0, 1);
+        var got = Ptr.CallI32(peek,msg,win.hwnd,0,0,1);
+        if(got==0){got=Ptr.CallI32(peek,msg,-1,0,0,1);}
         if got == 0 {
             running = false;
         } else {
@@ -497,20 +608,30 @@ pub fn window_poll(win: Win32Window, actions: input.ActionMap) -> List<Win32Even
             let lp = Ptr.LoadI64(Ptr.Add(msg, 24));
             win.messages += 1;
             if m == WM_QUIT {
+                cancel_text(win,events);win.keys.Clear();
+                if(win.owns && is_window(win.hwnd)){Ptr.CallI32(Ptr.Resolve("user32.dll","DestroyWindow"),win.hwnd);}
                 win.closed = true;
                 running = false;
             } else {
-                translate_message(win, actions, m, wp, lp, events);
-                Ptr.CallI32(Ptr.Resolve("user32.dll", "DispatchMessageW"), msg);
+                let own=Ptr.LoadPtr(msg)==win.hwnd;
+                if(own){translate_message(win, actions, m, wp, lp, events);}
+                if(m==WM_KEYDOWN || m==WM_KEYUP || m==WM_SYSKEYDOWN || m==WM_SYSKEYUP){
+                    Ptr.CallI32(translate,msg);
+                }
+                if(!own || (m!=WM_IME_COMPOSITION && m!=WM_IME_STARTCOMPOSITION && m!=WM_IME_ENDCOMPOSITION)){
+                    Ptr.CallI64(dispatch,msg);
+                }
             }
         }
     }
     // DefWindowProc can destroy the HWND synchronously inside WM_SYSCOMMAND.
     // Such a close never returns to PeekMessage as a queued WM_CLOSE.
     if !win.closed && win.owns && !is_window(win.hwnd) {
+        cancel_text(win,events);win.keys.Clear();
         win.closed = true;
         push_event(events, "close", "", 0, 0, 0);
     }
+    if(!win.closed){check_focus(win,events);}
     Ptr.Free(msg);
     input.map_update(actions, win.keys);
     return events;
