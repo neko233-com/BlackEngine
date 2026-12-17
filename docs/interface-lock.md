@@ -1222,9 +1222,11 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 ### 4.80 自定义停靠和诊断
 
-- `editor/src/docktree.wang` 以 tree() 创建五叶四分割的固定树。seed 从旧排列生成，copy(dst,src) 复制。arrange(t,x,y,w,h) 计算物理像素矩形，pane(t,name)、seam(t,index)、horizontal(t,index) 读取结果。move(t,source,target,edge) 接受 left、right、top、bottom、center，resize(t,index,dx,dy) 调整比例。encode(t) 和 decode(t,text) 使用 33 字符的根索引及四条记录，比例分母为 100000。
-- layouts.custom(book)、commit_tree(book,tree)、arrange_tree(plan,tree,w,h) 与 layout_session.capture_tree(session,plan)、propose(session,source,target,edge)、resize_tree(session,dx,dy)、finish_tree(session,apply) 区分拖动草稿与实际布局。BEL6 为每条非空 BEL5 行追加树或 0，最多 640 字节。BEL1–5 保留 512 字节限制，布局存储使用原子比较交换。
-- workspace.diagnostics(state,ui) 按需返回 `blackengine.debug/1` JSON 字符串。sceneRevision 与 gameRevision 表示文档基线，Dirty 表示当前偏离基线。lastTick 为最后的性能样本 tick，无样本时为 -1。分屏下 panels 提供客户区矩形。F8 和 Window 菜单使用 Diagnostics 指令。回放另输出每个模板一行 JSON，见[工作流](creation-workflows.md)。
+- `editor/src/docktree.wang` 以 tree() 创建五叶四分割的初始树，上限九叶八分割。seed 从旧排列生成，copy(dst,src) 复制。arrange(t,x,y,w,h) 计算物理像素矩形，pane(t,name)、seam(t,index)、horizontal(t,index) 读取结果。move(t,source,target,edge) 接受 left、right、top、bottom、center，resize(t,index,dx,dy) 调整比例。encode(t) 和 decode(t,text) 在默认工具顺序下使用 33 字符的根索引及四条记录，比例分母为 100000。
+- `docktree.transfer(tree,tab,target,edge,before)` 单独拆出工具，或在 edge 为 tab 时插入 before 之前，空串追加。group(0..4)、owner、count、tab_at、active、activate 用于定位和切换。Project 所在组固定为 Dock，其余 Dock1..4 可稀疏，完成移动后重新查询 owner。extended 表示需保留顺序或多组，编码以 T 开头。layouts.live_tree(book) 借用当前树，切换档案后重新获取。seam_id、seam_index 和 divider_rect 映射八条缝。layout_session.propose_tool(session,target,edge,x) 接收标签栏相对坐标。
+- `editor/src/tab_strip.wang` 的 strip() 创建可复用状态，layout(strip,ids,active,width) 安排最多 64 项。at、hit、insertion、marker 共用相对坐标。previous、next 返回相邻隐藏标签。workspace.tool_visible(state,id) 查询具体工具可见性。workspace.select_tool(state,id) 在调用方更新工具状态后同步组内选择和资源浏览器。
+- layouts.custom(book)、commit_tree(book,tree)、arrange_tree(plan,tree,w,h) 与 layout_session.capture_tree(session,plan)、propose(session,source,target,edge)、resize_tree(session,dx,dy)、finish_tree(session,apply) 区分拖动草稿与实际布局。BEL6 为每条非空 BEL5 行追加树或 0，最多 640 字节。BEL1–5 保留 512 字节限制。BEL7 最多 1024 字节，至少一行包含扩展树，必须能规范重编码。布局存储使用原子比较交换。
+- workspace.diagnostics(state,ui) 按需返回 `blackengine.debug/1` JSON 字符串。sceneRevision 与 gameRevision 表示文档基线，Dirty 表示当前偏离基线。lastTick 为最后的性能样本 tick，无样本时为 -1。分屏下 panels 提供客户区矩形。扩展布局下另有 toolGroups，键为可见组名，值为该组的活动工具 ID。F8 和 Window 菜单使用 Diagnostics 指令。回放另输出每个模板一行 JSON，见[工作流](creation-workflows.md)。
 
 ### 4.81 动画、预览及混合渲染
 

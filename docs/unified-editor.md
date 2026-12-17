@@ -19,14 +19,15 @@ pwsh -NoProfile -File ./tools/be.ps1 editor $project
 
 ## 工作区
 
-默认使用 [Unity Learn 介绍的 2 by 3 布局](https://learn.unity.com/tutorial/set-up-the-unity-editor)。Scene 与 Game 上下排列，Hierarchy、Project / Console 和 Inspector 各有独立位置。
+默认使用 [Unity Learn 介绍的 2 by 3 布局](https://learn.unity.com/tutorial/set-up-the-unity-editor)。Scene 与 Game 上下排列，Hierarchy、Project / Console 和 Inspector 各有独立位置。拖动标题、落点轮廓和布局存档参考 [Unity 工作区操作说明](https://docs.unity3d.com/6000.7/Documentation/Manual/CustomizingYourWorkspace.html)。
 
 - 拖动 Scene 至 Game 可上下互换。把任一视图的页签拖到工具列，可将两块视图一起移到另一侧。
-- 将工具页签拖到另一工具列可交换位置。Project、Console、Performance 和 Agent 共用同一列。窗口过窄时中间列自动上下排列，恢复宽度后恢复列顺序。
+- 将工具页签拖到另一工具列可交换位置。Project、Console、Performance、Agent 和 Panels 默认共用一列。窗口过窄时中间列自动上下排列，恢复宽度后恢复列顺序。
 - 拖动分隔条调整相邻两列。按 Esc、失去鼠标捕获或切换前台会取消拖动。双击标签或按 Shift+空格切换最大化。
 - Layout 提供三份个人存档。可以用 F2 命名，用 Delete 删除。只把布局存到用户配置。外部冲突时保留本窗口的状态并提示用户。
 - 在 2 by 3 中，将页签拖入另一面板的内容区。边缘会显示分割预览，松手后可在左、右、上、下插入，中央区域交换。举例来说，可以把 Project 放在 Hierarchy 下方，再把 Game 放在 Scene 右侧。拖动分隔条调整比例，Esc 取消。
-- 自定义树包含五个面板，支持在分割结果上继续拆分。可读取之前的 24 种排列。受最小尺寸限制，空间不足时会暂时切回常规排列。Project、Console、Performance、Agent 共用 Dock，尚不支持拆为独立浮窗或跨屏拖放。
+- 要边看资源边查日志，把 Console 拖到 Inspector 内容区下边缘，再点 Project。按住 Shift 开始拖动可以整组移动。把 Console 拖回 Project 标题左半边或右半边可插在它之前或之后，蓝线标出位置。同组也可这样排序。双击工具页签最大化所在组，Esc 恢复。
+- 每个[工具组](../editor/docs/layout-groups.md)独立选择标签。窄栏可用两侧箭头切换隐藏页，更多工具也可从 Window 菜单打开。支持四个固定面板和最多五个工具组。可读取之前的 24 种排列。空间不足时暂时切回常规排列，保留原始分组。当前仅支持同一窗口内停靠，浮窗和跨屏拖放待实现。
 
 ## 诊断与回放
 

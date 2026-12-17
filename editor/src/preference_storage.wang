@@ -4,6 +4,7 @@
 import gui;
 import "host.wang" as host;
 import "journal.wang" as journal;
+import "layouts.wang" as layouts;
 @version("1")
 
 fn k(name:string)->ptr{return Ptr.Resolve("kernel32.dll",name);}
@@ -12,9 +13,8 @@ fn scope(root:string,scene:string,create:bool)->journal.WriteSet {
     return journal.scope(root,false,create);
 }
 fn budget(scene:string)->int64 {
-    // Four BEL6 rows with tree tokens and three 12-character UTF-8
-    // titles encoded as hex fit in 640 bytes. Older versions stay at 512.
-    if(scene==""){return 640;}
+    // Snapshot cap. valid() also enforces the version-specific byte limits.
+    if(scene==""){return 1024;}
     return 100000;
 }
 fn target(folder:string,root:string,scene:string)->string {
@@ -27,22 +27,34 @@ fn target(folder:string,root:string,scene:string)->string {
 }
 fn valid(p:ptr,n:int64,scene:string)->bool {
     var kind:int64=86; // BEV1
-    if(scene==""){kind=76;} // BEL1 through BEL6; never accept a BEV2 mask.
+    if(scene==""){kind=76;} // BEL1 through BEL7; never accept a BEV2 mask.
     if(n<4 || n>budget(scene) || Ptr.LoadU8(p)!=66 || Ptr.LoadU8(Ptr.Add(p,1))!=69 ||
     Ptr.LoadU8(Ptr.Add(p,2))!=kind){return false;}
     let version=Ptr.LoadU8(Ptr.Add(p,3));
-    if(version!=49 && !(scene=="" && version>=50 && version<=54 && n>5)){return false;}
-    if(scene=="" && version!=54 && n>512){return false;}
+    if(version!=49 && !(scene=="" && version>=50 && version<=55 && n>5)){return false;}
+    if(scene=="" && ((version<54 && n>512) || (version==54 && n>640))){return false;}
     if(n>4 && Ptr.LoadU8(Ptr.Add(p,4))!=10){return false;}
     var i:int64=5;
     while(i<n){
         let b=Ptr.LoadU8(Ptr.Add(p,i));
         let hex=version>=52 && version<=54 && b>=97 && b<=102;
         let axis=version==54 && (b==88 || b==89);
-        if(b!=10 && (b<48 || b>58) && !hex && !axis){return false;}
+        let group=version==55 && (b==45 || (b>=65 && b<=90) || (b>=97 && b<=122));
+        if(b!=10 && (b<48 || b>58) && !hex && !axis && !group){return false;}
         i+=1;
     }
     return true;
+}
+// BEL7 adds letters and '-' only inside the tree field. Check a complete
+// canonical document before accepting the wider alphabet on any I/O path.
+fn canonical(body:string)->bool {
+    return !body.StartsWith("BEL7\n") || layouts.encode(layouts.decode(body))==body;
+}
+fn snapshot(data:ptr,n:int64,path:string)->string {
+    if(!valid(data,n,path)){return "";}
+    let body=host.ascii(data,n);
+    if(!canonical(body)){return "";}
+    return body;
 }
 
 pub fn load(root:string,path:string)->string {
@@ -55,7 +67,7 @@ pub fn load(root:string,path:string)->string {
             let blob=host.bounded_snapshot(dest,budget(path),true,4);
             host.release(lock);
             if(!Ptr.IsNull(blob.data)){
-                if(valid(blob.data,blob.size,path)){body=host.ascii(blob.data,blob.size);}
+                body=snapshot(blob.data,blob.size,path);
                 Ptr.Free(blob.data);
             }
         }
@@ -112,10 +124,7 @@ fn matches(w:journal.WriteSet,dest:string,path:string,missing:bool,expected:stri
         let size=journal.readable_size(dest,w.stat);
         return size>=0 && (size<4 || size>budget(path));
     }
-    var equal=expected=="";
-    if(valid(blob.data,blob.size,path)){
-        equal=expected!="" && host.ascii(blob.data,blob.size)==expected;
-    }
+    let equal=snapshot(blob.data,blob.size,path)==expected;
     Ptr.Free(blob.data);
     return equal;
 }
@@ -123,7 +132,7 @@ fn store(root:string,path:string,body:string,conditional:bool,expected:string)->
     if(body.Len()<4 || body.Len()>budget(path)){return false;}
     let p=Ptr.ToCstr(body);
     var ok=false;
-    if(Ptr.CallI32(k("lstrlenA"),p)==body.Len() && valid(p,body.Len(),path)){
+    if(Ptr.CallI32(k("lstrlenA"),p)==body.Len() && valid(p,body.Len(),path) && canonical(body)){
         let w=scope(root,path,true);
         if(w.folder!=""){
             let dest=target(w.folder,root,path);

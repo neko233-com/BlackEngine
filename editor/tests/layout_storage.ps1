@@ -61,7 +61,8 @@ $limit="BEL1`n"+'1'*507
 $limit6="BEL6`n"+'1'*635
 $invalid=@('','BEL','BEV1','BEL2','BEL10',"BEL1`r`n1:1","BEL1`n1:a","BEL1`n一:1",($limit+'1'),
     "BEL5`nX","BEL5`nY",("BEL5`n"+'1'*508),"BEL6`n","BEL6`nx","BEL6`nZ","BEL6`n_",
-    "BEL6`ng","BEL7`nX",($limit6+'1'))
+    "BEL6`ng","BEL7`nX",($limit6+'1'),"BEL7`n","BEL7`n_","BEL7`nA-9",
+    "BEL8`n1",("BEL7`n"+'1'*1020))
 Probe load ''
 foreach ($bad in $invalid) { Probe save $bad 3 }
 if (Test-Path -LiteralPath "$local/BlackEngine") { throw 'Read or invalid save created a preference directory' }
@@ -87,7 +88,32 @@ Probe load $trees
 Check-File $trees
 Replace-Probe $split $first 5
 Check-File $trees
-Replace-Probe $trees $limit6
+Probe groups $trees
+$groups=[IO.File]::ReadAllText($file)
+if ($groups.Length -le 640 -or $groups.Length -gt 1024 -or !$groups.StartsWith("BEL7`n")) {
+    throw 'Expected a canonical BEL7 fixture larger than the BEL6 budget'
+}
+$groupRows=$groups.Split("`n")
+if ($groupRows.Count -ne 6) { throw 'Unexpected BEL7 row count' }
+foreach ($line in $groupRows[1..4]) {
+    if ($line -cnotmatch '\A65535:65535:22222:22222:33333:1:9000:0:[a-zA-Z0-9-]{34,151}\z') {
+        throw 'Unexpected BEL7 group token'
+    }
+}
+Probe load $groups
+Check-File $groups
+Replace-Probe $trees $first 5
+$plain7=$trees.Replace('BEL6','BEL7')
+$broken7=$groups.Replace($groupRows[4],$groupRows[4]+'_')
+$wide7=$groups.Replace($groupRows[1],"65535:65535:22222:22222:33333:1:9000:0:"+('a'*152))
+$badRow=$groups.Replace('65535:65535','65535:6553A')
+$badTitle=$groups.Replace("`n1:1","`n1:1-")
+foreach ($bad in $plain7,$broken7,$wide7,$badRow,$badTitle) {
+    Probe save $bad 3
+    Replace-Probe $groups $bad 5
+    Check-File $groups
+}
+Replace-Probe $groups $limit6
 Probe load $limit6
 Replace-Probe $limit6 $first
 Check-File $first
@@ -105,7 +131,7 @@ Probe save $limit
 Probe load $limit
 foreach ($bad in $invalid) { Probe save $bad 3 }
 Check-File $limit
-foreach ($bad in ($invalid + @("BEL1`n1:2`0"))) {
+foreach ($bad in ($invalid + @("BEL1`n1:2`0",$badRow,$plain7,$badTitle))) {
     [IO.File]::WriteAllText($file,$bad)
     Probe load ''
     Replace-Probe $limit $first 5
@@ -198,4 +224,4 @@ if ($winners.Count -ne 1) { throw "$($winners.Count) editors won a single snapsh
 Replace-Probe $last $first 5
 Probe load $winners[0]
 Check-File $winners[0]
-"PASS Layout storage: user/project isolation, 512 B legacy / 640 B BEL6, read failure vs corrupt, junction/hardlink and project guards, atomic replacement, 12 writers, 1 of 12 conditional saves."
+"PASS Layout storage: user/project isolation, 512 B legacy / 640 B BEL6 / 1024 B canonical BEL7, read failure vs corrupt, junction/hardlink and project guards, atomic replacement, 12 writers, 1 of 12 conditional saves."

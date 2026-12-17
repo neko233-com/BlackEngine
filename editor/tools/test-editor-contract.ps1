@@ -96,9 +96,9 @@ function Test-NestedHits([Collections.Generic.List[string]]$Hits) {
     }
 }
 function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$clientH=1080){
-    $expected='themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality','waveform','invalidwav','mono'
+    $expected='themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality','waveform','invalidwav','mono','groups','grouped'
     $snapshot=$null
-    if($Sprites){$expected='atlas','night','builtin','sound'}
+    if($Sprites){$expected='atlas','night','builtin','sound','tools'}
     $frame=0;$events=0;$passed=$false;$phase='idle'
     $draw=[Collections.Generic.List[string]]::new()
     $hits=[Collections.Generic.List[string]]::new()
@@ -113,7 +113,10 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
                 if($state.schema -cne 'blackengine.debug/1' -or $state.template -cne $template -or
                     !$state.panelsValid -or $state.panelCount -ne 2 -or $state.sceneDirty -or $state.gameDirty -or $state.playing -or $state.width -ne $clientW -or $state.height -ne $clientH -or
                     $state.sceneRevision.Length -ne 64 -or $state.gameRevision.Length -ne 64 -or
-                    (!$Sprites -and (!$state.custom -or $state.pane -cne 'Console' -or $state.panels.Scene.x -ge $state.panels.Game.x))){
+                    ($Sprites -and ($state.toolGroups.Dock2 -cne 'Panels' -or $state.pane -cne 'Panels')) -or
+                    (!$Sprites -and (!$state.custom -or $state.pane -cne 'Console' -or $state.panels.Scene.x -ge $state.panels.Game.x -or
+                        $state.toolGroups.Dock -cne 'Project' -or $state.toolGroups.Dock1 -cne 'Console' -or
+                        $state.panels.Dock1.y -le $state.panels.Inspector.y+$state.panels.Inspector.h))){
                     throw "Unexpected debug snapshot: $snapshot"
                 }
             }
@@ -125,6 +128,19 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
             if($line -ceq '@hits'){$phase='hits'}else{$draw.Add($line)}
         }elseif($line -ceq '@end'){
             if($draw.Count -lt 60 -or $draw[0] -cne "size`t$clientW`t$clientH" -or $hits.Count -lt 15){throw "Incomplete frame: $name"}
+            if($name -ceq 'tools'){
+                foreach($id in 'br:search','LogSearch','ResizeExtra1','ResizeExtra2','menu:Dock','menu:Dock1','menu:Dock2'){
+                    if(@($hits -cmatch "^$id\t").Count -ne 1){throw "Expected one $id in $name"}
+                }
+                if(!($hits -cmatch '^ext:')){throw 'Missing third tool group'}
+            }
+            if($name -in 'groups','grouped'){
+                foreach($id in 'Console','LogSearch','ResizeExtra1','menu:Dock','menu:Dock1'){
+                    if(@($hits -cmatch "^$id\t").Count -ne 1){throw "Expected one $id in $name"}
+                }
+                if($name -eq 'groups' -and !($hits -cmatch '^br:search\t')){throw 'Missing simultaneous Project and Console input'}
+                if($name -eq 'grouped' -and !($hits -cmatch '^ext:')){throw 'Missing extension next to Console'}
+            }
             if($name -ceq 'nested'){Test-NestedHits $hits}
             if($name -eq 'themed'){
                 foreach($tab in 'Scene','Game'){

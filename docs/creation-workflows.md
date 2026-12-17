@@ -53,6 +53,14 @@ pwsh -NoProfile -File ./editor/tools/render-ui-frame.ps1 -Trace build/replay-001
 
 每种尺寸包含 `demo2d.jsonl`、`demo3d.jsonl` 及分帧的绘制和命中记录。快照取自各自场景操作结束时，默认尺寸为 1920×1080。测试不会写入系统剪贴板。该入口不连接外部运行中的编辑器。
 
+带自定义工具组的 `blackengine.debug/1` 快照会提供 `toolGroups`。例如 `{"Dock":"Project","Dock1":"Console"}` 表示两个同时可见的工具。按名称从 `panels` 取位置，单位为客户区像素。合并后组号可能跳号，不要按数字递增猜测下一组。键盘焦点单独读取 `pane`。切换布局后重新取快照。
+
+| 回放帧 | 检查方式 |
+| --- | --- |
+| `groups` | 在 3D 工程检查 Project 和 Console 的两个搜索框、下方独立的 Console 分隔条 |
+| `grouped` | 查看项目扩展能否切换焦点到同屏 Console |
+| `tools` | 在 2D 工程检查 Project、Console 和扩展三组的独立菜单 |
+
 ## 验收范围
 
 小场景以 [2D 和 3D 可编辑模板](projects.md) 进行输入、选中、画面和保存验证。[2.5D](billboards.md) 要验证图集、像素对齐和几何体遮挡。[世界分块](world-streaming.md) 用小规模合成输入验证长距离移动、预算、卸载与确定性。生产项目仍需在目标硬件测量实际 I/O、峰值内存、长帧、GPU 和联机一致性。
