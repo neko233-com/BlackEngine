@@ -54,6 +54,7 @@ let EVENT_LOOP: int64 = 1;
 
 pub class Tween {
     id: int64;
+    generation: int64;
     active: bool; // slot is in use
     playing: bool; // advancing on update
     done: bool; // finished (finite loops) or killed
@@ -75,6 +76,7 @@ pub class Tween {
 
 pub class TweenEvent {
     id: int64;
+    generation: int64;
     case_id: int64;
     kind: int64;
 }
@@ -87,11 +89,16 @@ pub class TweenPool {
     event_count: int64;
     live: int64;
     sentinel: Tween; // returned for invalid ids, never active
+    no_event: TweenEvent;
 }
+
+fn finite(x: float64) -> bool { return x - x == 0.0; }
+fn valid_vec(v: bmath.Vec3) -> bool { return finite(v.x) && finite(v.y) && finite(v.z); }
 
 fn blank_tween(id: int64) -> Tween {
     return new Tween {
         id: id,
+        generation: 0,
         active: false,
         playing: false,
         done: false,
@@ -114,7 +121,7 @@ fn blank_tween(id: int64) -> Tween {
 
 pub fn tween_pool_new(capacity: int64) -> TweenPool {
     var cap = capacity;
-    if cap < 1 {
+    if cap < 1 || cap > 65536 {
         cap = 1;
     }
     var ts: List<Tween> = List.New();
@@ -124,7 +131,7 @@ pub fn tween_pool_new(capacity: int64) -> TweenPool {
     while i < cap {
         ts.Push(blank_tween(i));
         fs.Push(cap - 1 - i); // last entry is 0, so the first spawn gets id 0
-        evs.Push(new TweenEvent { id: -1, case_id: -1, kind: 0 });
+        evs.Push(new TweenEvent { id: -1, generation: 0, case_id: -1, kind: 0 });
         i += 1;
     }
     return new TweenPool {
@@ -135,6 +142,7 @@ pub fn tween_pool_new(capacity: int64) -> TweenPool {
         event_count: 0,
         live: 0,
         sentinel: blank_tween(-1),
+        no_event: new TweenEvent { id: -1, generation: 0, case_id: -1, kind: -1 },
     };
 }
 
@@ -166,6 +174,7 @@ pub fn tween_spawn(pool: TweenPool) -> int64 {
     }
     let id = pool.free.Remove((n - 1) as int32);
     let t = pool.tweens.Get(id as int32);
+    t.generation += 1;
     t.active = true;
     t.playing = false;
     t.done = false;
@@ -211,7 +220,21 @@ pub fn tween_kill(pool: TweenPool, id: int64) -> bool {
     return true;
 }
 
+// Explicit collection keeps the last value readable until the caller has
+// dispatched completion callbacks. Paused and infinite tweens retain slots.
+pub fn tween_recycle_done(pool: TweenPool) -> int64 {
+    var i: int64 = 0;
+    var released: int64 = 0;
+    while i < pool.capacity {
+        let t = pool.tweens.Get(i as int32);
+        if t.active && t.done && tween_kill(pool, i) { released += 1; }
+        i += 1;
+    }
+    return released;
+}
+
 fn tween_arm(t: Tween, duration: float64, ease: int64) {
+    t.generation += 1;
     var d = duration;
     if d < 0.0 {
         d = 0.0;
@@ -227,7 +250,7 @@ fn tween_arm(t: Tween, duration: float64, ease: int64) {
 }
 
 pub fn tween_to_f64(pool: TweenPool, id: int64, from: float64, to: float64, duration: float64, ease: int64) -> bool {
-    if !tween_alive(pool, id) {
+    if !tween_alive(pool, id) || !finite(from) || !finite(to) || !finite(duration) {
         return false;
     }
     let t = pool.tweens.Get(id as int32);
@@ -248,7 +271,7 @@ pub fn tween_to_f64(pool: TweenPool, id: int64, from: float64, to: float64, dura
 // Each Vec3 component interpolates between its own from/to with the same
 // eased factor.
 pub fn tween_to_vec3(pool: TweenPool, id: int64, from: bmath.Vec3, to: bmath.Vec3, duration: float64, ease: int64) -> bool {
-    if !tween_alive(pool, id) {
+    if !tween_alive(pool, id) || !valid_vec(from) || !valid_vec(to) || !finite(duration) {
         return false;
     }
     let t = pool.tweens.Get(id as int32);
@@ -268,7 +291,7 @@ pub fn tween_to_vec3(pool: TweenPool, id: int64, from: bmath.Vec3, to: bmath.Vec
 
 // Setup setters: call before play (they reset the pending delay).
 pub fn tween_set_delay(pool: TweenPool, id: int64, delay: float64) -> bool {
-    if !tween_alive(pool, id) {
+    if !tween_alive(pool, id) || !finite(delay) {
         return false;
     }
     let t = pool.tweens.Get(id as int32);
@@ -344,7 +367,7 @@ pub fn tween_restart(pool: TweenPool, id: int64) -> bool {
 
 // Seek inside the current play, in seconds (clamped to [0, duration]).
 pub fn tween_seek(pool: TweenPool, id: int64, seconds: float64) -> bool {
-    if !tween_alive(pool, id) {
+    if !tween_alive(pool, id) || !finite(seconds) {
         return false;
     }
     let t = pool.tweens.Get(id as int32);
@@ -362,7 +385,7 @@ pub fn tween_seek(pool: TweenPool, id: int64, seconds: float64) -> bool {
 
 // Seek normalized to [0, 1] of the current play.
 pub fn tween_seek_norm(pool: TweenPool, id: int64, t01: float64) -> bool {
-    if !tween_alive(pool, id) {
+    if !tween_alive(pool, id) || !finite(t01) {
         return false;
     }
     var x = t01;
@@ -385,6 +408,7 @@ fn tween_emit(pool: TweenPool, t: Tween, kind: int64) {
     }
     let e = pool.events.Get(pool.event_count as int32);
     e.id = t.id;
+    e.generation = t.generation;
     e.case_id = t.on_complete;
     e.kind = kind;
     pool.event_count += 1;
@@ -440,34 +464,55 @@ fn tween_step(t: Tween, pool: TweenPool, dt: float64) {
         tween_emit(pool, t, EVENT_COMPLETE);
         return;
     }
-    var guard: int64 = 0;
-    while time > 0.0 && !t.done && guard < 1000000 {
-        guard += 1;
-        let remaining = t.duration - t.elapsed;
-        if time < remaining {
-            t.elapsed += time;
-            time = 0.0;
-        } else {
-            time -= remaining;
-            t.elapsed = t.duration;
-            t.played += 1;
-            if t.loops >= 0 && t.played >= t.loops {
-                t.done = true;
-                t.playing = false;
-                tween_apply(t);
-                tween_emit(pool, t, EVENT_COMPLETE);
-            } else {
-                if t.ping_pong {
-                    t.dir = -t.dir;
-                }
-                t.elapsed = 0.0;
-                tween_apply(t);
-            }
-        }
+    if time <= 0.0 { return; }
+    // Binary long division over positive seconds. At most 2098 shifts cover
+    // binary64's full exponent range, even for a subnormal duration. No
+    // overflowing float-to-integer casts, time modulo or per-play iteration.
+    var span = t.duration;
+    var level: int64 = 0;
+    while level < 2100 && span <= time - span {
+        span *= 2.0;
+        level += 1;
     }
-    if !t.done {
+    var crossed: int64 = 0;
+    var odd = false;
+    while level >= 0 {
+        odd = time >= span;
+        if odd { time -= span; }
+        if crossed <= 4611686018427387903 {
+            crossed *= 2;
+            if odd { crossed += 1; }
+        } else { crossed = 9223372036854775807; }
+        level -= 1;
+        if level >= 0 { span *= 0.5; }
+    }
+    let remaining = t.duration - t.elapsed;
+    // A decimal boundary (e.g. ten 0.1s plays) can land just below one
+    // duration after the binary remainder operations.
+    if (crossed > 0 || t.elapsed > 0.0) && time < remaining && remaining - time <= t.duration * 1e-12 {
+        time = remaining;
+    }
+    if time >= remaining {
+        time -= remaining;
+        odd = !odd;
+        if crossed < 9223372036854775807 { crossed += 1; }
+    } else { time += t.elapsed; }
+    if t.loops >= 0 && crossed >= t.loops - t.played {
+        let left = t.loops - t.played;
+        if t.ping_pong && left > 0 && left % 2 == 0 { t.dir = -t.dir; }
+        t.played = t.loops;
+        t.elapsed = t.duration;
+        t.done = true;
+        t.playing = false;
         tween_apply(t);
+        tween_emit(pool, t, EVENT_COMPLETE);
+        return;
     }
+    if t.ping_pong && odd { t.dir = -t.dir; }
+    if crossed > 9223372036854775807 - t.played { t.played = 9223372036854775807; }
+    else { t.played += crossed; }
+    t.elapsed = time;
+    tween_apply(t);
 }
 
 // Advance every playing tween by dt (dt <= 0 is a no-op). Returns the number of
@@ -475,7 +520,7 @@ fn tween_step(t: Tween, pool: TweenPool, dt: float64) {
 // at the start of every update.
 pub fn tween_update(pool: TweenPool, dt: float64) -> int64 {
     pool.event_count = 0;
-    if dt <= 0.0 {
+    if dt <= 0.0 || !finite(dt) {
         return 0;
     }
     var i: int64 = 0;
@@ -494,17 +539,13 @@ pub fn tween_event_count(pool: TweenPool) -> int64 {
 }
 
 pub fn tween_event_at(pool: TweenPool, i: int64) -> TweenEvent {
-    if pool.event_count <= 0 {
-        return pool.events.Get(0 as int32);
-    }
-    var k = i;
-    if k < 0 {
-        k = 0;
-    }
-    if k > pool.event_count - 1 {
-        k = pool.event_count - 1;
-    }
-    return pool.events.Get(k as int32);
+    if i < 0 || i >= pool.event_count { return pool.no_event; }
+    return pool.events.Get(i as int32);
+}
+
+pub fn tween_event_current(pool: TweenPool, i: int64) -> bool {
+    let e = tween_event_at(pool, i);
+    return tween_alive(pool, e.id) && pool.tweens.Get(e.id as int32).generation == e.generation;
 }
 
 pub fn tween_value(pool: TweenPool, id: int64) -> float64 {

@@ -1219,3 +1219,17 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - Item 的 hidden 隐藏且不占间隙，autoStart 和 autoEnd 分配每行伸缩后的主轴余量。三者默认 false。工作区 refresh_theme(state) 仅在修订或可读状态变化时返回 true，错误保留上次有效样式。项目可跨 :root 块覆盖同型变量。分组展开后仍限制 256 条规则。
 - `editor/src/dashboard.wang` 的 board() 创建设置概览，begin(board,v,x,y,w,h,under,title,hint) 复用布局，card(board,v,index,title,value,detail) 绘制卡片，navigate(board,key,target) 返回设置页名或空字符串。只能进入 Player、Build、Identification 和 Editor，构建与保存仍通过原有命令处理。
 - `Invoke-BeProcess` 新增可选 InputFile 与 ErrorFile，按字节传入 stdin，指定 stderr 文件时使用 CreateNew，保留原有时限及进程树清理语义。编辑器的普通脚本任务按单调时钟限时一小时，交互服务和玩家由其所有者管理。仓库内的离线回放契约不可用于生产构建。
+
+### 4.80 自定义停靠和诊断
+
+- `editor/src/docktree.wang` 以 tree() 创建五叶四分割的固定树。seed 从旧排列生成，copy(dst,src) 复制。arrange(t,x,y,w,h) 计算物理像素矩形，pane(t,name)、seam(t,index)、horizontal(t,index) 读取结果。move(t,source,target,edge) 接受 left、right、top、bottom、center，resize(t,index,dx,dy) 调整比例。encode(t) 和 decode(t,text) 使用 33 字符的根索引及四条记录，比例分母为 100000。
+- layouts.custom(book)、commit_tree(book,tree)、arrange_tree(plan,tree,w,h) 与 layout_session.capture_tree(session,plan)、propose(session,source,target,edge)、resize_tree(session,dx,dy)、finish_tree(session,apply) 区分拖动草稿与实际布局。BEL6 为每条非空 BEL5 行追加树或 0，最多 640 字节。BEL1–5 保留 512 字节限制，布局存储使用原子比较交换。
+- workspace.diagnostics(state,ui) 按需返回 `blackengine.debug/1` JSON 字符串。sceneRevision 与 gameRevision 表示文档基线，Dirty 表示当前偏离基线。lastTick 为最后的性能样本 tick，无样本时为 -1。分屏下 panels 提供客户区矩形。F8 和 Window 菜单使用 Diagnostics 指令。回放另输出每个模板一行 JSON，见[工作流](creation-workflows.md)。
+
+### 4.81 动画、预览及混合渲染
+
+- `animation/tween.wang` 的 Tween 和 TweenEvent 添加 generation。tween_event_current(pool,i) 判断事件是否属于该槽位的现有实例，tween_recycle_done(pool) 返回回收数量。
+- `animation/sequence.wang` 由 sequence() 创建。append、join、insert 和同名 _vec3 变体传入序列、轨道名、起止值、时长和缓动编号，insert 额外在序列之后接收开始秒数。interval(s,d)、set_loops(s,plays,yoyo)、play、pause、restart、seek(s,seconds)、advance(s,dt) 返回成功状态。value(s,name)、vec3(s,name) 读取，clear(s) 解锁重建。最多 256 条轨道、4096 个片段，同轨禁止重叠，-1 表示无限循环。
+- `render/preview.wang` 提供 stage(w,h)、bind(stage,mesh)、bind_motion(stage,text)、command(stage,cmd)、render(stage)。渲染返回 post.VolumeStats，复用 stage.output。预览时间为毫秒，`blackengine.preview/1` 的帧 hash 用十进制字符串。capture 由 CLI 处理。
+- `render/billboard.wang` 通过 view()、sprite(atlas,mask) 构造，prepare(view,camera,image) 返回有效性，draw(view,image,sprite) 返回像素数，和网格共用深度缓冲。详见 [2.5D](billboards.md)。
+- `scene/world_stream.wang` 增加 stream_source_set_sized(ws,path,prefab,bytes) 与 stream_tick_grid(ws,cx,cy)。StreamConfig 增加 max_resident_chunks、max_resident_bytes、max_load_bytes、max_unload_bytes。StreamTick 报告 resident_chunks、resident_bytes、load_bytes、unload_bytes、blocked、rejected、cancelled、waiting 和 error，见[世界分块](world-streaming.md)。

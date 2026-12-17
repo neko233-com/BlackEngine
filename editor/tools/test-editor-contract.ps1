@@ -1,6 +1,6 @@
 #requires -Version 7.7
 # This is a source compatibility check. Never launch editor/src/main.wang here.
-param([string]$Wang=$env:WANG_EXE,[switch]$Replay,[string]$TraceDir,[switch]$Units,[switch]$Matrix)
+param([string]$Wang=$env:WANG_EXE,[switch]$Replay,[string]$TraceDir,[switch]$Units,[switch]$Matrix,[switch]$Storage)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/resolve-compiler.ps1"
@@ -64,8 +64,40 @@ function Invoke-ReviewedUnits([string]$app,[int]$count){
         foreach($name in $saved.Keys){[Environment]::SetEnvironmentVariable($name,$saved[$name])}
     }
 }
+function Test-NestedHits([Collections.Generic.List[string]]$Hits) {
+    # Validate the recorded client coordinates independently of the layout model.
+    $panels=@{}
+    $seams='ResizeLeft','ResizeMiddle','ResizeRight','ResizeDock'
+    $ids=@('HierarchyTab','Project','Console','Scene','Game','InspectorTab','viewport','GameSurface')+$seams
+    foreach($line in $Hits){
+        $fields=$line.Split([char]9)
+        $id=$fields[0]
+        if($id -cnotin $ids){continue}
+        if($panels.ContainsKey($id)){throw "Duplicate nested hit: $id"}
+        $x,$y,$w,$h=[int[]]$fields[1..4]
+        $panels[$id]=@{x=$x;y=$y;w=$w;h=$h}
+    }
+    foreach($id in $ids){if(!$panels.ContainsKey($id)){throw "Missing nested hit: $id"}}
+    $tree=$panels.HierarchyTab
+    $dock=$panels.Project
+    if([Math]::Abs($tree.x-$dock.x) -gt 4 -or $tree.y+$tree.h -ge $dock.y -or
+        $panels.Console.y -ne $dock.y -or $panels.Console.x -lt $dock.x+$dock.w){
+        throw 'Expected the Project and Console tabs below Hierarchy'
+    }
+    if($panels.Game.x-$panels.Scene.x -lt 552 -or $panels.Scene.y -ne $panels.Game.y -or
+        $panels.viewport.x+$panels.viewport.w -gt $panels.GameSurface.x){
+        throw 'Expected side-by-side Scene and Game surfaces'
+    }
+    $horizontal=@(foreach($id in $seams){if($panels[$id].w -gt $panels[$id].h){$panels[$id]}})
+    if($horizontal.Count -ne 1 -or $horizontal[0].w -lt 236 -or
+        $horizontal[0].y -le $tree.y+$tree.h -or [Math]::Abs($horizontal[0].y+$horizontal[0].h-$dock.y) -gt 3 -or
+        [Math]::Abs($horizontal[0].x-$tree.x) -gt 4){
+        throw 'Missing horizontal splitter between Hierarchy and Project'
+    }
+}
 function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$clientH=1080){
-    $expected='themed','split','removed','stats','layout','default','overview'
+    $expected='themed','split','removed','stats','layout','default','overview','nested','debug'
+    $snapshot=$null
     if($Sprites){$expected='atlas','night'}
     $frame=0;$events=0;$passed=$false;$phase='idle'
     $draw=[Collections.Generic.List[string]]::new()
@@ -74,6 +106,17 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
         if($phase -eq 'idle'){
             if($passed){throw 'Unexpected output after replay completion'}
             if($line -cmatch '^@event '){$events++}
+            elseif($line -cmatch '^@state (.+)$' -and !$snapshot -and $frame -eq $expected.Count){
+                $snapshot=$Matches[1]
+                $state=ConvertFrom-Json -InputObject $snapshot
+                $template=if($Sprites){'demo2d'}else{'demo3d'}
+                if($state.schema -cne 'blackengine.debug/1' -or $state.template -cne $template -or
+                    $state.sceneDirty -or $state.gameDirty -or $state.playing -or $state.width -ne $clientW -or $state.height -ne $clientH -or
+                    $state.sceneRevision.Length -ne 64 -or $state.gameRevision.Length -ne 64 -or
+                    (!$Sprites -and (!$state.custom -or $state.pane -cne 'Console' -or $state.panels.Scene.x -ge $state.panels.Game.x))){
+                    throw "Unexpected debug snapshot: $snapshot"
+                }
+            }
             elseif($line -cmatch '^@pass ([1-9][0-9]*)$'){$passed=$true}
             elseif($line -cmatch '^@frame ([a-z]+)$' -and $frame -lt $expected.Count -and $Matches[1] -ceq $expected[$frame]){
                 $name=$expected[$frame];$draw.Clear();$hits.Clear();$phase='drawing'
@@ -82,6 +125,7 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
             if($line -ceq '@hits'){$phase='hits'}else{$draw.Add($line)}
         }elseif($line -ceq '@end'){
             if($draw.Count -lt 60 -or $draw[0] -cne "size`t$clientW`t$clientH" -or $hits.Count -lt 15){throw "Incomplete frame: $name"}
+            if($name -ceq 'nested'){Test-NestedHits $hits}
             if($name -eq 'themed'){
                 foreach($tab in 'Scene','Game'){
                     if(!($draw -cmatch "\t$(0xe4f2ff)\t$(0x1e3558)\t${tab}$")){throw "Missing themed tab $tab"}
@@ -108,11 +152,12 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
             $hits.Add($line)
         }
     }
-    if(!$passed -or !$events -or $frame -ne $expected.Count -or $phase -ne 'idle'){throw 'Incomplete headless replay'}
+    if(!$snapshot -or !$passed -or !$events -or $frame -ne $expected.Count -or $phase -ne 'idle'){throw 'Incomplete headless replay'}
     if($TraceDir){
         $output=$TraceDir
         if($clientW -ne 1920){$output=Join-Path $TraceDir "${clientW}x${clientH}"}
         if(!$Sprites){[void](New-Item -ItemType Directory -Path $output)}
+        [IO.File]::WriteAllText("$output/$template.jsonl",$snapshot+"`n")
         foreach ($name in $expected) {
             Copy-Item -LiteralPath "$base/$name.tsv","$base/$name.hits.tsv" -Destination $output
         }
@@ -149,11 +194,20 @@ entry = "src/gui.wang"
         }
     }
     if($Units){$fileCount=Copy-ReviewedUnits $app}
+    if($Storage){
+        [void][IO.Directory]::CreateDirectory("$app/tests")
+        Copy-Item -LiteralPath "$editor/tests/layout_storage.wang" -Destination "$app/tests"
+        Copy-Item -LiteralPath "$editor/tests/layout_storage.ps1" -Destination $base
+    }
     Push-Location -LiteralPath $app
     try {
         'Checking full editor sources against the headless GUI contract only'
         Invoke-BeProcess $Wang @('check','src/main.wang') 120
         if($Units){Invoke-ReviewedUnits $app $fileCount}
+        if($Storage){
+            Invoke-BeProcess $Wang @('build-bin','tests/layout_storage.wang','--backend','native','--no-plugins','-o',"$base/bin") 300
+            Invoke-BeProcess "$PSHOME/pwsh.exe" @('-NoProfile','-NonInteractive','-File',"$base/layout_storage.ps1",'-RunCases') 180
+        }
         if(!$Replay){return}
         $manifest=Get-Content -Raw -LiteralPath "$app/wang.toml"
         $manifest.Replace('"BlackEngine-Editor"','"EditorReplay"') | Set-Content -LiteralPath "$app/wang.toml"

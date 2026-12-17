@@ -2,6 +2,7 @@
 
 BlackEngine 是用 Wang 开发的 2D / 3D 引擎和 Windows 编辑器。引擎、原生编辑器、离线模板和共享包在同一仓库维护。
 
+- [动画、OBJ、材质预览与 Headless 诊断](docs/creation-workflows.md) · [2.5D 混合渲染](docs/billboards.md) · [世界分块预算](docs/world-streaming.md)
 - [创建 2D 和 3D 工程](docs/projects.md) · [原生工作区和 GUI 扩展](docs/unified-editor.md) · [项目工具栏](editor/docs/toolbar.md)
 - [Windows 原生联机双开](docs/test-sync.md)：按需启动回环 WebSocket 服务，支持 2D/3D 帧同步、项目自定义双人控制和 3D 姿态镜像，不写入独立玩家存档。
 - [可信工程的 Wang 代码热更](docs/native-gameplay-reload.md)：Windows 开发预览可监听保存并在当前局替换玩法；WebGPU 开发页手动选择本地模块。发行包不带此入口。

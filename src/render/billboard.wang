@@ -1,0 +1,162 @@
+// Perspective cutout sprites for the software pipeline. Render opaque meshes
+// first, then reuse a prepared camera and one Sprite per instance or batch.
+// No per-draw arrays, vertex objects or temporary images.
+import "../core/bmath.wang" as m;
+import "../core/image.wang" as image;
+import "../core/scene.wang" as scene;
+@version("1")
+
+pub class View {
+    eye:m.Vec3; right:m.Vec3; up:m.Vec3; forward:m.Vec3;
+    focal:float64; near:float64; far:float64; w:int64; h:int64;
+}
+pub class Sprite {
+    atlas:image.Image; mask:List<int64>;
+    sx:int64; sy:int64; sw:int64; sh:int64;
+    position:m.Vec3; width:float64; height:float64;
+    pivot_x:float64; pivot_y:float64;
+    lock_y:bool; snap:bool; flip_x:bool; cutoff:int64;
+}
+pub fn view()->View {
+    return new View{eye:m.v3(0.0,0.0,0.0),right:m.v3(0.0,0.0,0.0),
+        up:m.v3(0.0,0.0,0.0),forward:m.v3(0.0,0.0,0.0),
+        focal:0.0,near:0.0,far:0.0,w:0,h:0};
+}
+// Top-left atlas coordinates, normalized pivot measured from the top left.
+// Width and height are world units. An empty full-atlas mask means opaque.
+pub fn sprite(atlas:image.Image,mask:List<int64>)->Sprite {
+    return new Sprite{atlas:atlas,mask:mask,sx:0,sy:0,sw:atlas.w,sh:atlas.h,
+        position:m.v3(0.0,0.0,0.0),width:(atlas.w as float64)/100.0,height:(atlas.h as float64)/100.0,
+        pivot_x:0.5,pivot_y:1.0,lock_y:false,snap:true,flip_x:false,cutoff:128};
+}
+fn unit(out:m.Vec3,x:float64,y:float64,z:float64)->bool {
+    let len=Math.Sqrt(x*x+y*y+z*z);
+    if(!(len>0.00000001)){return false;}
+    out.x=x/len;out.y=y/len;out.z=z/len;
+    return true;
+}
+fn cross(out:m.Vec3,a:m.Vec3,b:m.Vec3)->bool {
+    return unit(out,a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x);
+}
+fn valid(img:image.Image)->bool {
+    return img.w>0 && img.h>0 && img.w<=32768 && img.h<=32768 && img.rgb.Len()==img.w*img.h*3;
+}
+// Same right-handed look-at and vertical FOV as render_scene. Snapshot the
+// camera once, so moving it during a batch cannot shear later instances.
+pub fn prepare(v:View,cam:scene.Camera,img:image.Image)->bool {
+    v.focal=0.0;
+    if(!valid(img) || img.depth.Len()!=img.w*img.h || !(cam.near>0.0 && cam.far>cam.near &&
+        cam.fov_deg>0.0 && cam.fov_deg<180.0)){return false;}
+    let e=cam.position;let t=cam.target;
+    if(!unit(v.forward,t.x-e.x,t.y-e.y,t.z-e.z) || !cross(v.right,v.forward,cam.up) ||
+       !cross(v.up,v.right,v.forward)){return false;}
+    v.eye.x=e.x;v.eye.y=e.y;v.eye.z=e.z;
+    v.w=img.w;v.h=img.h;v.near=cam.near;v.far=cam.far;
+    v.focal=(img.h as float64)*0.5/Math.Tan(m.rad(cam.fov_deg)*0.5);
+    return v.focal>0.0;
+}
+fn dot(a:m.Vec3,x:float64,y:float64,z:float64)->float64 {
+    return a.x*x+a.y*y+a.z*z;
+}
+fn snap_delta(x:float64)->float64 {
+    if(x< -1000000000.0 || x>1000000000.0){return 0.0;}
+    var n=x+0.5;
+    if(x<0.0){n=x-0.5;}
+    let pixel=n as int64;
+    return (pixel as float64)-x;
+}
+// Returns written pixels, zero when clipped and -1 for invalid input.
+// The source image must not alias the destination. Samples below the cutoff
+// leave RGB and reciprocal depth untouched; accepted samples are opaque.
+pub fn draw(v:View,img:image.Image,s:Sprite)->int64 {
+    let src=s.atlas;
+    if(!(v.focal>0.0) || !valid(img) || img.w!=v.w || img.h!=v.h || img.depth.Len()!=v.w*v.h ||
+        !valid(src) || s.sw<1 || s.sh<1 || s.sx<0 || s.sy<0 || s.sx>src.w-s.sw || s.sy>src.h-s.sh ||
+        (s.mask.Len()!=0 && s.mask.Len()!=src.w*src.h) || s.cutoff<1 || s.cutoff>255 ||
+        !(s.width>0.0 && s.height>0.0 && s.pivot_x>=0.0 && s.pivot_x<=1.0 && s.pivot_y>=0.0 && s.pivot_y<=1.0)){
+        return -1;
+    }
+    let dx=s.position.x-v.eye.x;let dy=s.position.y-v.eye.y;let dz=s.position.z-v.eye.z;
+    let cx=dot(v.right,dx,dy,dz);let cy=dot(v.up,dx,dy,dz);let cz=dot(v.forward,dx,dy,dz);
+    // Local right/up in camera coordinates, with positive Z into the view.
+    var rx=1.0;var ry=0.0;var rz=0.0;
+    var ux=0.0;var uy=1.0;var uz=0.0;
+    if(s.lock_y){
+        let horizontal=Math.Sqrt(dx*dx+dz*dz);
+        if(horizontal<0.00000001){return 0;}
+        let a= -dz/horizontal;let b=dx/horizontal;
+        rx=dot(v.right,a,0.0,b);ry=dot(v.up,a,0.0,b);rz=dot(v.forward,a,0.0,b);
+        ux=v.right.y;uy=v.up.y;uz=v.forward.y;
+    }
+    let fw=v.w as float64;let fh=v.h as float64;
+    var ox=fw*0.5;var oy=fh*0.5;
+    if(s.snap && cz>=v.near){
+        ox+=snap_delta(ox+cx*v.focal/cz);
+        oy+=snap_delta(oy-cy*v.focal/cz);
+    }
+    var minx=fw;var maxx=0.0;var miny=fh;var maxy=0.0;
+    var minz=v.far+1.0;var maxz=0.0;
+    var corner:int64=0;
+    while(corner<4){
+        var u= -s.pivot_x*s.width;var t=s.pivot_y*s.height;
+        if(corner%2==1){u+=s.width;}
+        if(corner>=2){t-=s.height;}
+        let z=cz+u*rz+t*uz;
+        if(z<minz){minz=z;}if(z>maxz){maxz=z;}
+        if(z>0.0){
+            let px=ox+(cx+u*rx+t*ux)*v.focal/z;
+            let py=oy-(cy+u*ry+t*uy)*v.focal/z;
+            if(px<minx){minx=px;}if(px>maxx){maxx=px;}
+            if(py<miny){miny=py;}if(py>maxy){maxy=py;}
+        }
+        corner+=1;
+    }
+    if(maxz<v.near || minz>v.far){return 0;}
+    // A corner behind the eye projects through infinity. Bound by the client
+    // and clip intersections per pixel instead of dropping the visible part.
+    if(minz<=0.0){minx=0.0;miny=0.0;maxx=fw;maxy=fh;}
+    if(minx>=maxx || miny>=maxy){return 0;}
+    let left=m.clampf(minx,0.0,fw);let top=m.clampf(miny,0.0,fh);
+    let right=m.clampf(maxx+1.0,0.0,fw);let bottom=m.clampf(maxy+1.0,0.0,fh);
+    let x0=left as int64;let y0=top as int64;
+    let x1=right as int64;let y1=bottom as int64;
+    var count:int64=0;var y=y0;
+    while(y<y1){
+        let py=(oy-(y as float64)-0.5)/v.focal;
+        let c=ry-py*rz;let d=uy-py*uz;let by=py*cz-cy;
+        var x=x0;
+        while(x<x1){
+            // Invert the projected plane at each pixel center. This handles
+            // off-axis sprites, camera roll and pitched depth without a seam.
+            let px=((x as float64)+0.5-ox)/v.focal;
+            let a=rx-px*rz;let b=ux-px*uz;let bx=px*cz-cx;
+            let det=a*d-b*c;
+            if(det>0.000000001 || det< -0.000000001){
+                let u=(bx*d-by*b)/det;let t=(by*a-bx*c)/det;
+                let z=cz+u*rz+t*uz;
+                let su=u/s.width+s.pivot_x;let sv=s.pivot_y-t/s.height;
+                if(z>=v.near && z<=v.far && su>=0.0 && su<1.0 && sv>=0.0 && sv<1.0){
+                    let index=(y*img.w+x) as int32;
+                    let depth=1.0/z;let old=img.depth.Get(index);
+                    if(old==1.0 || depth>old){
+                        let fx=su*(s.sw as float64);let fy=sv*(s.sh as float64);
+                        var tx=fx as int64;let ty=fy as int64;
+                        if(s.flip_x){tx=s.sw-1-tx;}
+                        let p=((s.sy+ty)*src.w+s.sx+tx) as int32;
+                        if(s.mask.Len()==0 || s.mask.Get(p)>=s.cutoff){
+                            let base=p*3;
+                            image.plot(img,x,y,src.rgb.Get(base),src.rgb.Get(base+1),src.rgb.Get(base+2));
+                            // 1.0 is the legacy framebuffer's clear sentinel.
+                            if(depth==1.0){img.depth.Set(index,1.0000000000000002);}
+                            else{img.depth.Set(index,depth);}
+                            count+=1;
+                        }
+                    }
+                }
+            }
+            x+=1;
+        }
+        y+=1;
+    }
+    return count;
+}

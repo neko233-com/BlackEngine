@@ -219,3 +219,216 @@ fn scenario() -> string {
 fn two_runs_are_identical() {
     AssertEq(scenario(), scenario());
 }
+
+@test
+fn teleport_replaces_a_full_frontier_in_the_same_tick() {
+    let ws=rig(1);
+    ws.cfg.max_queue=2;ws.cfg.max_loads=0;
+    let first=stream.stream_tick_grid(ws,0,0);
+    AssertEq(first.queued,2);AssertEq(first.dropped,7);
+    let jump=stream.stream_tick_grid(ws,500,-500);
+    AssertEq(jump.cancelled,2);AssertEq(jump.queued,2);
+    AssertEq(ws.queue.Get(0).cx,500);AssertEq(ws.queue.Get(0).cy,-500);
+    AssertEq(ws.queue.Get(1).cx,499);AssertEq(ws.queue.Get(1).cy,-500);
+    AssertEq(stream.stream_chunk_count(ws),2);
+    ws.cfg.max_loads=1;
+    stream.stream_tick_grid(ws,499,-500);
+    AssertEq(stream.stream_chunk_state(ws,stream.chunk_id(499,-500)),"loaded");
+}
+
+@test
+fn resident_and_transfer_limits_delay_a_jump_without_leaking_entities() {
+    let ws=rig(0);
+    ws.cfg.max_resident_chunks=1;ws.cfg.max_resident_bytes=128;
+    ws.cfg.max_load_bytes=128;ws.cfg.max_unload_bytes=128;
+    let a=stream.chunk_id(0,0);let b=stream.chunk_id(1,0);
+    let p=one_entity_prefab(1.0);
+    AssertEq(stream.stream_source_set_sized(ws,"tile",p,128),1);
+    stream.stream_bind(ws,a,"tile");stream.stream_bind(ws,b,"tile");
+    let first=stream.stream_tick_grid(ws,0,0);
+    AssertEq(first.load_bytes,128);AssertEq(first.resident_chunks,1);
+    let edge=stream.stream_tick_grid(ws,1,0);
+    AssertEq(edge.blocked,1);AssertEq(edge.unloads,0);
+    let back=stream.stream_tick_grid(ws,0,0);
+    AssertEq(back.loads,0);AssertEq(back.cancelled,1);AssertEq(back.unloads,0);
+    stream.stream_tick_grid(ws,1,0);
+    let jump=stream.stream_tick_grid(ws,1,0);
+    AssertEq(jump.load_bytes,128);AssertEq(jump.unload_bytes,128);
+    AssertEq(jump.resident_bytes,128);AssertEq(ws.sc.entities.Len(),1);
+    AssertEq(stream.stream_chunk_state(ws,a),"evicted");
+    AssertEq(stream.stream_chunk_state(ws,b),"loaded");
+}
+
+@test
+fn bytes_limit_throughput_independently_of_chunk_count() {
+    let ws=rig(1);ws.cfg.evict_delay=0;
+    ws.cfg.max_resident_chunks=5;ws.cfg.max_resident_bytes=192;
+    ws.cfg.max_load_bytes=128;ws.cfg.max_unload_bytes=64;
+    let first=stream.stream_tick_grid(ws,0,0);
+    AssertEq(first.loads,2);AssertEq(first.load_bytes,128);
+    let full=stream.stream_tick_grid(ws,0,0);
+    AssertEq(full.resident_chunks,3);AssertEq(full.resident_bytes,192);
+    AssertEq(full.blocked,6);
+    let jump=stream.stream_tick_grid(ws,40,0);
+    AssertEq(jump.unloads,1);AssertEq(jump.unload_bytes,64);
+    AssertEq(jump.loads,1);AssertEq(jump.resident_bytes,192);
+    AssertEq(stream.stream_chunk_state(ws,stream.chunk_id(40,0)),"loaded");
+    AssertEq(stream.stream_chunk_state(ws,stream.chunk_id(-1,0)),"evicted");
+}
+
+@test
+fn rejected_reload_preserves_live_content_until_it_fits() {
+    let ws=rig(0);
+    ws.cfg.max_resident_bytes=128;
+    let id=stream.chunk_id(0,0);
+    stream.stream_bind(ws,id,"tile");
+    stream.stream_source_set_sized(ws,"tile",one_entity_prefab(1.0),80);
+    stream.stream_tick_grid(ws,0,0);
+    AssertEq(stream.stream_source_set_sized(ws,"tile",one_entity_prefab(2.0),0),0);
+    AssertEq(stream.stream_source_version(ws,"tile"),1);
+    stream.stream_source_set_sized(ws,"tile",one_entity_prefab(3.0),144);
+    let blocked=stream.stream_tick_grid(ws,0,0);
+    AssertEq(blocked.rejected,1);AssertEq(blocked.applies,0);
+    AssertEq(blocked.resident_bytes,80);Assert(stream.stream_chunk_dirty(ws,id));
+    AssertEq(ws.sc.entities.Get(0).transform.position.x,1.0);
+    ws.cfg.max_resident_bytes=144;
+    let applied=stream.stream_tick_grid(ws,0,0);
+    AssertEq(applied.applies,1);AssertEq(applied.load_bytes,144);
+    AssertEq(applied.unload_bytes,80);AssertEq(applied.resident_bytes,144);
+    AssertEq(ws.sc.entities.Get(0).transform.position.x,3.0);
+}
+
+@test
+fn invalid_grid_and_radius_fail_before_advancing_the_clock() {
+    let ws=rig(0);
+    stream.stream_tick_grid(ws,0,0);
+    Assert(stream.stream_tick_grid(ws,1000000001,0).error!="");
+    ws.cfg.radius=1000000000;
+    AssertEq(stream.stream_tick_grid(ws,1,0).rejected,1);
+    ws.cfg.radius=0;ws.cfg.chunk_size=0.0;
+    Assert(stream.stream_tick(ws,at(1.0,1.0),0.0).error!="");
+    AssertEq(ws.frame,1);AssertEq(ws.resident_chunks,1);
+    AssertEq(stream.stream_chunk_state(ws,stream.chunk_id(0,0)),"loaded");
+}
+
+@test
+fn travelling_anonymous_metadata_is_bounded() {
+    let ws=rig(0);ws.cfg.evict_delay=0;ws.cfg.max_resident_chunks=1;
+    var i:int64=0;
+    while i<36 {
+        let report=stream.stream_tick_grid(ws,i,-i);
+        AssertEq(report.resident_chunks,1);
+        AssertEq(report.resident_bytes,64);
+        Assert(stream.stream_chunk_count(ws)<=2);
+        i+=1;
+    }
+    AssertEq(ws.total_loads,36);AssertEq(ws.total_unloads,35);
+}
+
+@test
+fn transfer_credit_survives_smaller_budgets_and_zero_pauses() {
+    let ws=rig(0);
+    ws.cfg.max_resident_chunks=1;ws.cfg.max_resident_bytes=128;
+    ws.cfg.evict_delay=0;
+    let a=stream.chunk_id(0,0);
+    Assert(stream.stream_bind(ws,a,"tile"));
+    stream.stream_source_set_sized(ws,"tile",one_entity_prefab(1.0),128);
+    ws.cfg.max_load_bytes=48;
+    let start=stream.stream_tick_grid(ws,0,0);
+    AssertEq(start.load_bytes,48);AssertEq(start.loads,0);AssertEq(start.rejected,0);
+    AssertEq(start.queued,1);AssertEq(ws.sc.entities.Len(),0);
+    ws.cfg.max_load_bytes=0;
+    let pause=stream.stream_tick_grid(ws,0,0);
+    AssertEq(pause.load_bytes,0);AssertEq(pause.blocked,1);
+    ws.cfg.max_load_bytes=80;
+    let ready=stream.stream_tick_grid(ws,0,0);
+    AssertEq(ready.load_bytes,80);AssertEq(ready.loads,1);AssertEq(ws.sc.entities.Len(),1);
+    ws.cfg.max_unload_bytes=64;
+    let out=stream.stream_tick_grid(ws,1,0);
+    AssertEq(out.unload_bytes,64);AssertEq(out.unloads,0);
+    AssertEq(out.resident_bytes,128);AssertEq(ws.sc.entities.Len(),1);
+    ws.cfg.max_unload_bytes=0;
+    let stalled=stream.stream_tick_grid(ws,1,0);
+    AssertEq(stalled.unload_bytes,0);AssertEq(stalled.loads,0);
+    ws.cfg.max_unload_bytes=64;
+    let done=stream.stream_tick_grid(ws,1,0);
+    AssertEq(done.unload_bytes,64);AssertEq(done.unloads,1);AssertEq(done.loads,1);
+    AssertEq(done.resident_bytes,64);AssertEq(ws.sc.entities.Len(),0);
+}
+
+@test
+fn camera_return_cancels_partial_eviction_and_teleport_cancels_partial_load() {
+    let ws=rig(0);ws.cfg.evict_delay=0;ws.cfg.max_resident_chunks=1;
+    ws.cfg.max_load_bytes=32;
+    stream.stream_tick_grid(ws,0,0);
+    let jump=stream.stream_tick_grid(ws,1,0);
+    AssertEq(jump.cancelled,1);AssertEq(jump.loads,0);
+    AssertEq(stream.stream_tick_grid(ws,0,0).loads,0);
+    AssertEq(stream.stream_tick_grid(ws,0,0).loads,1);
+    ws.cfg.max_unload_bytes=32;
+    AssertEq(stream.stream_tick_grid(ws,1,0).unloads,0);
+    let back=stream.stream_tick_grid(ws,0,0);
+    AssertEq(back.loads,0);AssertEq(back.resident_bytes,64);
+    AssertEq(stream.stream_tick_grid(ws,1,0).unloads,0);
+    AssertEq(stream.stream_tick_grid(ws,1,0).unloads,1);
+}
+
+@test
+fn unpublished_binding_waits_without_consuming_a_queue_slot_or_despawning() {
+    let ws=rig(0);let id=stream.chunk_id(0,0);
+    Assert(stream.stream_bind(ws,id,"first"));
+    let wait=stream.stream_tick_grid(ws,0,0);
+    AssertEq(wait.waiting,1);AssertEq(wait.queued,0);AssertEq(wait.loads,0);
+    AssertEq(stream.stream_chunk_state(ws,id),"waiting");
+    stream.stream_source_set_sized(ws,"first",one_entity_prefab(1.0),100);
+    AssertEq(stream.stream_tick_grid(ws,0,0).loads,1);
+    let live=ws.sc.entities.Get(0).id;
+    Assert(stream.stream_bind(ws,id,"next"));
+    let pending=stream.stream_tick_grid(ws,0,0);
+    AssertEq(pending.waiting,1);AssertEq(pending.applies,0);AssertEq(pending.resident_bytes,100);
+    Assert(stream.stream_chunk_dirty(ws,id));AssertEq(ws.sc.entities.Get(0).transform.position.x,1.0);
+    ws.cfg.max_load_bytes=60;ws.cfg.max_unload_bytes=50;
+    stream.stream_source_set_sized(ws,"next",one_entity_prefab(2.0),120);
+    let partial=stream.stream_tick_grid(ws,0,0);
+    AssertEq(partial.applies,0);AssertEq(partial.load_bytes,60);AssertEq(partial.unload_bytes,50);
+    AssertEq(ws.sc.entities.Get(0).transform.position.x,1.0);
+    ws.cfg.max_load_bytes=0;
+    AssertEq(stream.stream_tick_grid(ws,0,0).unload_bytes,0);
+    ws.cfg.max_load_bytes=60;
+    // A new publication invalidates the credits for the superseded version.
+    stream.stream_source_set_sized(ws,"next",one_entity_prefab(3.0),90);
+    AssertEq(stream.stream_tick_grid(ws,0,0).applies,0);
+    let applied=stream.stream_tick_grid(ws,0,0);
+    AssertEq(applied.applies,1);AssertEq(applied.load_bytes,30);AssertEq(applied.unload_bytes,50);
+    AssertEq(applied.resident_bytes,90);AssertEq(ws.sc.entities.Get(0).id,live);
+    AssertEq(ws.sc.entities.Get(0).transform.position.x,3.0);
+    Assert(!stream.stream_chunk_dirty(ws,id));
+}
+
+@test
+fn anonymous_paths_cannot_publish_to_unbound_chunks() {
+    let ws=rig(0);let p=one_entity_prefab(1.0);
+    AssertEq(stream.stream_source_set_sized(ws,"",p,32),0);
+    AssertEq(stream.stream_source_set(ws,"  ",p),0);
+    Assert(!stream.stream_bind(ws,stream.chunk_id(0,0),""));
+    AssertEq(ws.sources.Len(),0);AssertEq(ws.chunks.Len(),0);
+    let tk=stream.stream_tick_grid(ws,0,0);
+    AssertEq(tk.resident_bytes,64);AssertEq(ws.sc.entities.Len(),0);
+}
+
+@test
+fn the_view_and_scheduler_clip_to_the_same_inclusive_world_bounds() {
+    let ws=rig(1);ws.cfg.max_loads=9;
+    let ids=stream.stream_needed_ids(ws.cfg,at(10000000005.0,-10000000000.0));
+    AssertEq(ids.Len(),4);
+    AssertEq(ids.Get(0).cx,1000000000);AssertEq(ids.Get(0).cy,-1000000000);
+    Assert(!stream.stream_bind(ws,stream.chunk_id(1000000001,0),"beyond"));
+    Assert(!stream.stream_bind(ws,stream.chunk_id(0,-1000000001),"beyond"));
+    let edge=stream.stream_tick_grid(ws,1000000000,-1000000000);
+    AssertEq(edge.loads,4);AssertEq(stream.stream_chunk_count(ws),4);
+    var i:int32=0;
+    while i<ids.Len() {
+        AssertEq(stream.stream_chunk_state(ws,ids.Get(i)),"loaded");
+        i+=1;
+    }
+}

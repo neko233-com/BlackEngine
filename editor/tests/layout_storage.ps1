@@ -1,10 +1,25 @@
 #requires -Version 7.7
-param([string]$Wang=$env:WANG_EXE)
+param([string]$Wang=$env:WANG_EXE,[switch]$RunCases)
 $ErrorActionPreference='Stop'
-$root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
-. "$PSScriptRoot/../tools/resolve-compiler.ps1"
-$Wang=Resolve-EditorCompiler $Wang
-$out=[IO.Directory]::CreateDirectory("$root/build/layout-storage-$([guid]::NewGuid().ToString('N'))").FullName
+if(!$RunCases){
+    . "$PSScriptRoot/../tools/resolve-compiler.ps1"
+    $Wang=Resolve-EditorCompiler $Wang
+    $run=New-BeRunCache
+    Push-Location -LiteralPath "$PSScriptRoot/.."
+    try {
+        $out=$run.FullName
+        Invoke-BeProcess $Wang @('build-bin','tests/layout_storage.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+        Copy-Item -LiteralPath $PSCommandPath -Destination "$out/layout_storage.ps1"
+        Invoke-BeProcess "$PSHOME/pwsh.exe" @('-NoProfile','-NonInteractive','-File',"$out/layout_storage.ps1",'-RunCases') 180
+    } finally {Pop-Location;Close-BeRunCache $run}
+    return
+}
+# The whole race must share a bounded job. Child probes use separate profiles
+# and their own ten-second deadline inside this invocation.
+$out=$PSScriptRoot
+if((Split-Path -Leaf $out) -cnotmatch '^run-[a-f0-9]{32}$' -or ![IO.File]::Exists("$out/.be-owner")){
+    throw 'Layout cases require an isolated BlackEngine run directory'
+}
 $project=[IO.Directory]::CreateDirectory("$out/甲/测试 Project").FullName
 $second=[IO.Directory]::CreateDirectory("$out/乙/测试 Project").FullName
 $local=[IO.Directory]::CreateDirectory("$out/本机 存储").FullName
@@ -15,15 +30,11 @@ $file="$cache/$([Convert]::ToHexStringLower($digest)).bel"
 $first="BEL1`n100:100:0:0:0`n0`n0`n0"
 $other="BEL1`n200:200:0:0:0`n0`n0`n0"
 $split="BEL2`n1440:900:0:0:0:1`n100:100:0:0:0:0`n0`n0"
-Push-Location -LiteralPath $root
-try {
-    Invoke-BeProcess $Wang @('build-bin','tests/layout_storage.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
-} finally { Pop-Location }
-
 function Start-Probe($Mode,$Body,$Game,$Folder,$Snapshot='') {
     $si=[Diagnostics.ProcessStartInfo]::new("$out/bin/BlackEngine-Editor.exe")
     $si.Environment['LOCALAPPDATA']=$Folder
     $si.UseShellExecute=$false
+    $si.KillOnParentExit=$true
     $si.CreateNoWindow=$true
     foreach ($arg in $Game,$Mode,$Body) { $si.ArgumentList.Add($arg) }
     if ($Mode -eq 'replace') { $si.ArgumentList.Add($Snapshot) }
@@ -47,7 +58,10 @@ function Check-File($Expected) {
 }
 
 $limit="BEL1`n"+'1'*507
-$invalid=@('','BEL','BEV1','BEL2','BEL10',"BEL1`r`n1:1","BEL1`n1:a","BEL1`n一:1",($limit+'1'))
+$limit6="BEL6`n"+'1'*635
+$invalid=@('','BEL','BEV1','BEL2','BEL10',"BEL1`r`n1:1","BEL1`n1:a","BEL1`n一:1",($limit+'1'),
+    "BEL5`nX","BEL5`nY",("BEL5`n"+'1'*508),"BEL6`n","BEL6`nx","BEL6`nZ","BEL6`n_",
+    "BEL6`ng","BEL7`nX",($limit6+'1'))
 Probe load ''
 foreach ($bad in $invalid) { Probe save $bad 3 }
 if (Test-Path -LiteralPath "$local/BlackEngine") { throw 'Read or invalid save created a preference directory' }
@@ -61,7 +75,21 @@ Check-File $split
 Probe load $split
 Replace-Probe $first $other 5
 Check-File $split
-Replace-Probe $split $first
+$tree='5X8650000X2750000X3450000Y0150000'
+$row="65535:65535:22222:22222:33333:1:9000:0:$tree"
+$trees="BEL6"+("`n$row"*4)+"`n1"
+foreach($title in '场景布局保存窗口比例之一','场景布局保存窗口比例之二','场景布局保存窗口比例之三'){
+    $trees+=':1'+[Convert]::ToHexStringLower([Text.Encoding]::UTF8.GetBytes($title))
+}
+if($trees.Length -ne 520){throw 'Expected a BEL6 fixture beyond the legacy limit'}
+Replace-Probe $split $trees
+Probe load $trees
+Check-File $trees
+Replace-Probe $split $first 5
+Check-File $trees
+Replace-Probe $trees $limit6
+Probe load $limit6
+Replace-Probe $limit6 $first
 Check-File $first
 Probe load $first -Game $project.Replace('\','/').ToUpperInvariant()
 Probe load $first -Game "$project\"
@@ -170,4 +198,4 @@ if ($winners.Count -ne 1) { throw "$($winners.Count) editors won a single snapsh
 Replace-Probe $last $first 5
 Probe load $winners[0]
 Check-File $winners[0]
-"PASS Layout storage: user/project isolation, 512 B, read failure vs corrupt, junction/hardlink and project guards, atomic replacement, 12 writers, 1 of 12 conditional saves. $out"
+"PASS Layout storage: user/project isolation, 512 B legacy / 640 B BEL6, read failure vs corrupt, junction/hardlink and project guards, atomic replacement, 12 writers, 1 of 12 conditional saves."

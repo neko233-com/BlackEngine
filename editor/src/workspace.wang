@@ -35,6 +35,7 @@ import "group_drag.wang" as group;
 import "scene_storage.wang" as masks;
 import "layout_session.wang" as panels;
 import "layouts.wang" as sizes;
+import "docktree.wang" as docktree;
 import "journal.wang" as journal;
 import "console.wang" as logs;
 import "logview.wang" as logview;
@@ -1091,7 +1092,7 @@ fn component(s:State,v:gui.Ui,x:int64,y:int64,id:string,label:string,folded:bool
     if(id=="FoldMaterial" && can_change_material(s)){
         edge-=86;
         var base=0x505050;
-        if(v.host.hover_x>=edge && v.host.hover_x<edge+82 && v.host.hover_y>=y && v.host.hover_y<y+28){base=0x864239;}
+        if(chrome.over(v,edge,y,82,28)){base=0x864239;}
         gui.box(v,edge,y+2,82,24,base);
         gui.label(v,edge+10,y+2,71,lang.pick(s.zh,"移除","Remove"),TEXT,base);
         gui.hit(v,"mat:remove",edge,y,82,28);
@@ -1101,7 +1102,7 @@ fn component(s:State,v:gui.Ui,x:int64,y:int64,id:string,label:string,folded:bool
     let transform=id=="FoldTransform";
     if(s.kind=="Component" && transform==(s.componentMenu.field!="rgb")){
         gui.box(v,v.width-30,y+1,30,27,0x28547a);
-    }else if(s.kind=="" && v.host.hover_x>=v.width-30 && v.host.hover_x<v.width && v.host.hover_y>=y && v.host.hover_y<y+28){
+    }else if(s.kind=="" && chrome.over(v,v.width-30,y,30,28)){
         gui.box(v,v.width-30,y+1,30,27,0x525252);
     }
     let dot=v.width-17;
@@ -1646,7 +1647,6 @@ pub fn dock_height(s:State,v:gui.Ui)->int64{
     if(s.panelMax=="Dock"){return v.height-52;}
     return sizes.dock(v.height,s.dock,split_view(s));
 }
-fn narrow(s:State,v:gui.Ui)->bool{return sizes.stacked(v.width,inspector_width(s,v));}
 pub fn scene_width(s:State,v:gui.Ui)->int64{
     return sizes.first(v.width,inspector_width(s,v),s.splitLeft,true);
 }
@@ -1654,25 +1654,35 @@ fn tree_start(s:State,v:gui.Ui)->int64{
     if(split_view(s)){return split_plan(s,v).hierarchy.x;}
     return 0;
 }
+fn tree_y(s:State,v:gui.Ui,y:int64)->int64{
+    if(split_view(s)){return y-split_plan(s,v).hierarchy.y+56;}
+    return y;
+}
+// Hierarchy rows are measured from local y=56, even in a lower split.
 fn tree_bottom(s:State,v:gui.Ui)->int64{
     if(s.panelMax=="Hierarchy"){return v.height-28;}
-    if(split_view(s) && !narrow(s,v)){return v.height-28;}
+    if(split_view(s)){return 56+split_plan(s,v).hierarchy.h;}
     return v.height-dock_height(s,v);
 }
 fn over_tree(s:State,v:gui.Ui)->bool{
+    if(split_view(s)){return sizes.hit(split_plan(s,v),v.host.x,v.host.y)=="Hierarchy";}
     let x=v.host.x-tree_start(s,v);
     return !s.wide && (s.panelMax=="" || s.panelMax=="Hierarchy") && x>=0 && x<hierarchy_width(s,v) && v.host.y>=56 && v.host.y<tree_bottom(s,v);
 }
 pub fn inspector_width(s:State,v:gui.Ui)->int64{return sizes.inspector(v.width,s.splitRight,split_view(s));}
 pub fn hierarchy_width(s:State,v:gui.Ui)->int64{
     if(s.panelMax=="Hierarchy"){return v.width;}
-    return sizes.tree_width(v.width,inspector_width(s,v),s.splitLeft,split_view(s),s.layout.middle);
+    if(split_view(s)){return split_plan(s,v).hierarchy.w;}
+    return sizes.tree_width(v.width,inspector_width(s,v),s.splitLeft,false,s.layout.middle);
 }
 // Drawing, picking, splitters and the native player use this one geometry.
 pub fn split_plan(s:State,v:gui.Ui)->sizes.Plan{
     let p=s.layout.plan;
-    sizes.arrange(p,s.layout.book,v.width,v.height,inspector_width(s,v),scene_width(s,v),
-        hierarchy_width(s,v),v.height-dock_height(s,v));
+    let m=s.layout;
+    if(m.resizing>=0 && m.previewing && sizes.arrange_tree(p,m.candidate,v.width,v.height)){return p;}
+    let right=inspector_width(s,v);
+    sizes.arrange(p,m.book,v.width,v.height,right,scene_width(s,v),
+        sizes.tree_width(v.width,right,s.splitLeft,true,m.middle),v.height-dock_height(s,v));
     return p;
 }
 fn surface_at(s:State,v:gui.Ui,x:int64,y:int64)->string{
@@ -1723,10 +1733,51 @@ fn splitter(s:State,v:gui.Ui,id:string,r:sizes.Rect,horizontal:bool){
     }
     if(s.resizing && s.splitEdge==id){gui.box(v,r.x,r.y,r.w,r.h,LINK);}
 }
+// The backend scissor clips paint only. Clip and compact just this panel's
+// hit records too, so an offscreen field can never intercept its neighbour.
+fn bound_hits(v:gui.Ui,start:int32,p:sizes.Rect,header:int64){
+    var i=start;var keep=start;
+    while(i<v.hits.Len()){
+        let r=v.hits.Get(i);
+        let x=Math.Imax(p.x,r.x);let y=Math.Imax(p.y+header,r.y);
+        let endX=Math.Imin(r.x+r.w,p.x+p.w);
+        let endY=Math.Imin(r.y+r.h,p.y+p.h);
+        if(endX>x && endY>y){
+            r.x=x;r.y=y;r.w=endX-x;r.h=endY-y;
+            if(i!=keep){v.hits.Set(keep,r);}
+            keep+=1;
+        }
+        i+=1;
+    }
+    while(v.hits.Len()>keep){v.hits.Pop();}
+}
+fn split_inspector(s:State,v:gui.Ui,r:sizes.Rect){
+    let base=v.width-r.w;
+    let room=v.height-84-r.h;
+    if(room<=0){
+        gui.origin(v,r.x-base,0);inspector(s,v,base+15);gui.origin(v,0,0);return;
+    }
+    let m=s.layout;
+    m.inspectorScroll=Math.Imax(0,Math.Imin(room,m.inspectorScroll));
+    let top=56+m.inspectorScroll;
+    let start=v.hits.Len();
+    gui.origin(v,r.x-base,r.y-top);
+    gui.clip(v,base,top,r.w,r.h);
+    inspector(s,v,base+15);
+    gui.clip(v,0,0,0,0);gui.origin(v,0,0);
+    if(m.inspectorScroll>0){
+        bound_hits(v,start,r,32);
+        head(s,v,"Inspector",r.x,r.y,r.w,lang.pick(s.zh,"检查器","Inspector"));
+        gui.hit(v,"InspectorTab",r.x,r.y,110,32);
+    }else{bound_hits(v,start,r,0);}
+    let track=r.h-36;let thumb=Math.Imax(14,track*track/(track+room));
+    gui.box(v,r.x+r.w-4,r.y+34+(track-thumb)*m.inspectorScroll/room,3,thumb,MUTED);
+}
 fn split_draw(s:State,v:gui.Ui){
     let p=split_plan(s,v);
     let g=p.game;let a=p.scene;let t=p.hierarchy;let d=p.dock;
     let focused=s.game;
+    var start=v.hits.Len();
     // The game viewport and 3D projection consume absolute client coordinates.
     s.game=true;
     gui.origin(v,0,g.y-56);
@@ -1735,23 +1786,35 @@ fn split_draw(s:State,v:gui.Ui){
     if(!s.duo_running && (s.p.gameplay || camera_project(s)) && s.frame=="Preview"){
         game_preview(s,v,g.x,g.w,56+g.h,g.y-56);
     }
+    if(p.custom){bound_hits(v,start,g,0);start=v.hits.Len();}
     s.game=false;
     gui.origin(v,0,a.y-56);
     center(s,v,a.x,a.w,56+a.h);
     s.game=focused;
-    gui.origin(v,t.x,0);
-    gui.clip(v,0,t.y,t.w,t.h);
-    hierarchy(s,v,t.w,t.y+t.h);
+    if(p.custom){bound_hits(v,start,a,0);start=v.hits.Len();}
+    gui.origin(v,t.x,t.y-56);
+    gui.clip(v,0,56,t.w,t.h);
+    hierarchy(s,v,t.w,56+t.h);
     gui.clip(v,0,0,0,0);
+    if(p.custom){bound_hits(v,start,t,0);start=v.hits.Len();}
     gui.origin(v,d.x,0);
     gui.clip(v,0,d.y,d.w,d.h);
+    // Browser and console compute visible rows up from the status bar.
+    let clientH=v.height;
+    v.height=d.y+d.h+28;
     footer(s,v,d.w+4,d.y);
+    v.height=clientH;
     gui.clip(v,0,0,0,0);
-    // Inspector children measure from the right edge of the client.
-    let base=v.width-p.inspector.w;
-    gui.origin(v,p.inspector.x-base,0);
-    inspector(s,v,base+15);
-    gui.origin(v,0,0);
+    if(p.custom){bound_hits(v,start,d,0);}
+    split_inspector(s,v,p.inspector);
+    if(p.custom){
+        splitter(s,v,"ResizeLeft",p.first,docktree.horizontal(p.tree,0));
+        splitter(s,v,"ResizeMiddle",p.middle,docktree.horizontal(p.tree,1));
+        splitter(s,v,"ResizeRight",p.last,docktree.horizontal(p.tree,2));
+        splitter(s,v,"ResizeDock",p.divider,docktree.horizontal(p.tree,3));
+        return;
+    }
+    if(sizes.custom(s.layout.book)){return;}
     splitter(s,v,"ResizeDock",p.divider,true);
     if(!p.stacked){
         splitter(s,v,"ResizeLeft",p.first,false);
@@ -1865,7 +1928,9 @@ pub fn draw(s:State,v:gui.Ui){
         if(toolbar.anchor(s.tools,v,s.commandGroup)){s.menuX=s.tools.anchorX;s.menuY=s.tools.anchorY;}
         else{close_menu(s);}
     }
-    if(s.kind=="ColorPicker"){
+    if(s.kind=="Diagnostics"){
+        debug_panel(s,v);
+    }else if(s.kind=="ColorPicker"){
         rgb.draw(s.colorPicker,v,components.anchor(v.hits,"ColorPicker",s.menuY),s.zh);
     }else if(s.kind=="LayoutName"){
         let m=s.layout;
@@ -3019,7 +3084,112 @@ fn damage_drag(s:State,v:gui.Ui){
         if(glyphs.available(s.p.root,script) && prefab.change(p.doc,"script",script)){s.status=script+".wang";}
     }
 }
+// Build snapshots on demand. Omit paths, scene text, log bodies and extension commands.
+fn debug_rect(r:sizes.Rect)->json{
+    let o=Json.Object();
+    Json.Put(o,"x",Json.FromI64(r.x));Json.Put(o,"y",Json.FromI64(r.y));
+    Json.Put(o,"w",Json.FromI64(r.w));Json.Put(o,"h",Json.FromI64(r.h));
+    return o;
+}
+fn debug_tick(s:State)->int64{
+    if(s.perf.count<1){return -1;}
+    return perf.at(s.perf,s.perf.count-1).tick;
+}
+fn debug_selection(s:State)->string{
+    if(s.emptySelection){return "";}
+    return s.id;
+}
+pub fn diagnostics(s:State,v:gui.Ui)->string{
+    let o=Json.Object();
+    Json.Put(o,"schema",Json.FromString("blackengine.debug/1"));
+    Json.Put(o,"template",Json.FromString(s.p.demo));
+    Json.Put(o,"selected",Json.FromString(debug_selection(s)));
+    Json.Put(o,"sceneRevision",Json.FromString(s.p.scene.revision));
+    Json.Put(o,"gameRevision",Json.FromString(s.p.game.revision));
+    Json.Put(o,"sceneDirty",Json.FromBool(project.dirty(s.p.scene)));
+    Json.Put(o,"gameDirty",Json.FromBool(project.dirty(s.p.game)));
+    Json.Put(o,"layout",Json.FromString(sizes.current_name(s.layout.book)));
+    Json.Put(o,"pane",Json.FromString(s.pane));
+    Json.Put(o,"width",Json.FromI64(v.width));Json.Put(o,"height",Json.FromI64(v.height));
+    if(split_view(s)){
+        let p=split_plan(s,v);
+        let panels=Json.Object();
+        Json.Put(panels,"Hierarchy",debug_rect(p.hierarchy));
+        Json.Put(panels,"Inspector",debug_rect(p.inspector));
+        Json.Put(panels,"Scene",debug_rect(p.scene));
+        Json.Put(panels,"Game",debug_rect(p.game));
+        Json.Put(panels,"Dock",debug_rect(p.dock));
+        Json.Put(o,"panels",panels);
+        Json.Put(o,"custom",Json.FromBool(p.custom));
+    }
+    Json.Put(o,"playing",Json.FromBool(s.duo_running));
+    Json.Put(o,"paused",Json.FromBool(s.paused));
+    Json.Put(o,"readyMask",Json.FromI64(s.readyMask));
+    Json.Put(o,"perspective",Json.FromBool(s.view.perspective));
+    Json.Put(o,"zoom",Json.FromString(ToString(s.zoom)));
+    Json.Put(o,"tools",Json.FromI64(s.tools.items.Len()));
+    Json.Put(o,"errors",Json.FromI64(s.history.errors));
+    Json.Put(o,"warnings",Json.FromI64(s.history.warnings));
+    Json.Put(o,"samples",Json.FromI64(s.perf.count));
+    Json.Put(o,"lastTick",Json.FromI64(debug_tick(s)));
+    Json.Put(o,"dropped",Json.FromI64(s.perf.dropped));
+    return Json.Stringify(o);
+}
+fn debug_row(v:gui.Ui,x:int64,y:int64,label:string,value:string){
+    gui.label(v,x+24,y,146,label,MUTED,PANEL);
+    gui.label(v,x+174,y,358,value,TEXT,PANEL);
+}
+fn debug_panel(s:State,v:gui.Ui){
+    let x=(v.width-560)/2;let y=(v.height-350)/2;
+    gui.hit(v,"DebugBackdrop",0,0,v.width,v.height);
+    chrome.fill(v,x-2,y-2,564,354,14,APP,APP,false);
+    chrome.fill(v,x,y,560,350,12,PANEL,APP,false);
+    gui.hit(v,"DebugPanel",x,y,560,350);
+    gui.label(v,x+24,y+14,386,lang.pick(s.zh,"实时诊断","Live diagnostics")+"    /    "+s.p.demo,LINK,PANEL);
+    btn(s,v,"DebugClose",x+444,y+10,94,lang.pick(s.zh,"关闭","Close")+"  Esc",HEAD);
+    gui.box(v,x+22,y+50,516,1,0x484848);
+    debug_row(v,x,y+62,lang.pick(s.zh,"工作区","Workspace"),sizes.current_name(s.layout.book)+"   /   "+s.pane+"     "+ToString(v.width)+" × "+ToString(v.height));
+    var selection=debug_selection(s);
+    if(selection==""){selection=lang.pick(s.zh,"未选择","None");}
+    var saved=lang.pick(s.zh,"已保存","Saved");
+    if(project.dirty(s.p.scene) || project.dirty(s.p.game)){saved=lang.pick(s.zh,"未保存","Unsaved");}
+    debug_row(v,x,y+92,lang.pick(s.zh,"选中对象","Selection"),selection+"     /     "+saved);
+    var camera=lang.pick(s.zh,"正交","Orthographic");
+    if(s.view.perspective){camera=lang.pick(s.zh,"透视","Perspective");}
+    debug_row(v,x,y+122,lang.pick(s.zh,"场景相机","Scene camera"),camera+"     /     "+ToString(s.zoom)+" ×");
+    var player=lang.pick(s.zh,"未运行","Stopped");
+    if(s.duo_running){player=lang.pick(s.zh,"运行中","Playing");if(s.paused){player=lang.pick(s.zh,"暂停","Paused");}}
+    if(s.perf.count>0){player+="    /    Tick "+ToString(debug_tick(s));}
+    debug_row(v,x,y+152,lang.pick(s.zh,"模拟","Simulation"),player);
+    debug_row(v,x,y+182,lang.pick(s.zh,"性能流","Profiler"),ToString(s.perf.count)+lang.pick(s.zh," 个样本     /     丢弃 "," samples     /     dropped ")+ToString(s.perf.dropped));
+    debug_row(v,x,y+212,lang.pick(s.zh,"控制台","Console"),ToString(s.history.errors)+lang.pick(s.zh," 个错误    /    警告 "," errors    /    warnings ")+ToString(s.history.warnings));
+    gui.box(v,x+22,y+250,516,1,0x484848);
+    btn(s,v,"DebugLog",x+22,y+264,122,lang.pick(s.zh,"控制台","Console"),HEAD);
+    btn(s,v,"DebugPerf",x+150,y+264,122,lang.pick(s.zh,"性能分析","Profiler"),HEAD);
+    btn(s,v,"DebugAgent",x+278,y+264,114,"Agent",HEAD);
+    btn(s,v,"DebugCopy",x+398,y+264,140,lang.pick(s.zh,"复制 JSON","Copy JSON"),ACCENT);
+    if(s.duo_running && s.readyMask!=0 && !s.perf.replay){
+        var pause=lang.pick(s.zh,"暂停","Pause");if(s.paused){pause=lang.pick(s.zh,"继续","Resume");}
+        btn(s,v,"DebugPause",x+22,y+304,122,pause,ACTIVE);
+        btn(s,v,"DebugStep",x+150,y+304,122,lang.pick(s.zh,"单步","Step"),ACTIVE);
+    }else{gui.label(v,x+24,y+306,500,lang.pick(s.zh,"播放就绪后可暂停和单步调试","Pause and step are available during live play."),MUTED,PANEL);}
+}
+fn debug_event(s:State,v:gui.Ui){
+    if(v.key==27 || v.key==119){close_menu(s);v.dirty=true;return;}
+    if(v.key!=513 || v.target=="DebugPanel"){return;}
+    close_menu(s);v.dirty=true;
+    if(v.target=="DebugCopy"){
+        if(gui.copy(diagnostics(s,v))){s.status=lang.pick(s.zh,"已复制诊断快照","Diagnostics copied");}
+        else{s.status=lang.pick(s.zh,"无法使用剪贴板","Clipboard unavailable");}
+    }
+    if(v.target=="DebugLog"){action(s,v,"Console");}
+    if(v.target=="DebugPerf"){action(s,v,"Performance");}
+    if(v.target=="DebugAgent"){action(s,v,"Agent");}
+    if(v.target=="DebugPause"){action(s,v,"Pause");}
+    if(v.target=="DebugStep"){action(s,v,"Step");}
+}
 fn action(s:State,v:gui.Ui,name:string){
+    if(name=="Diagnostics"){s.kind="Diagnostics";return;}
     if(s.panelMax!=""){
         if(name=="Scene" || name=="Game" || name=="Focus" || name=="Pan" || name=="Move" ||
            name=="Rotate" || name=="Scale" || name=="Sprites" || name=="Find" ||
@@ -4006,14 +4176,37 @@ fn start_tab(s:State,v:gui.Ui,name:string){
        s.duo_confirm || s.tools.pending!="" || s.settings.page!="" || s.fx.active){return;}
     mouse.capture(v);
     if(!own_capture(v)){return;}
+    panels.capture_tree(s.layout,split_plan(s,v));
     s.dragTab=name;s.dropTab="";s.tabMoved=false;
     s.tabX=v.host.x;s.tabY=v.host.y;
     gui.drag_samples(v,true);
 }
+// Tabs retain the original 2 by 3 gestures. Content edges split the
+// destination, its centre swaps only the two individual panels.
+fn dock_edge(r:sizes.Rect,px:int64,py:int64)->string{
+    let x=px-r.x;let y=py-r.y;
+    if(y<32){return "tab";}
+    let side=Math.Imin(110,r.w/4);
+    let cap=Math.Imin(92,(r.h-32)/4);
+    if(y-32<cap){return "top";}
+    if(r.h-y<=cap){return "bottom";}
+    if(x<side){return "left";}
+    if(r.w-x<=side){return "right";}
+    return "center";
+}
 fn drop_target(s:State,v:gui.Ui)->string{
+    let m=s.layout;
+    m.previewing=false;
     let p=split_plan(s,v);
     let target=sizes.hit(p,v.host.x,v.host.y);
     if(target==s.dragTab || target==""){return "";}
+    if(sizes.custom(m.book) && !p.custom){return "";}
+    var edge=dock_edge(sizes.rect(p,target),v.host.x,v.host.y);
+    if(edge!="tab" || p.custom){
+        if(edge=="tab"){edge="center";}
+        if(panels.propose(m,s.dragTab,target,edge)){return target;}
+        return "";
+    }
     let viewport=target=="Scene" || target=="Game";
     if(s.dragTab=="Scene" || s.dragTab=="Game"){
         if(viewport || !p.stacked){return target;}
@@ -4034,7 +4227,13 @@ fn tab_event(s:State,v:gui.Ui){
     let source=s.dragTab;let target=s.dropTab;
     s.dragTab="";s.dropTab="";s.tabMoved=false;gui.drag_samples(v,false);
     if(own_capture(v)){mouse.release();}
-    if(!abort && target!="" && sizes.move(s.layout.book,source,target)){
+    var changed=false;
+    if(!abort && target!=""){
+        if(s.layout.previewing){changed=true;}
+        else{changed=sizes.move(s.layout.book,source,target);}
+    }
+    panels.finish_tree(s.layout,changed);
+    if(changed){
         s.layers.last="";
         s.status=panels.persist(s.layout,s.p.root,s.zh,lang.pick(s.zh,"已保存停靠布局","Dock layout saved"));
     }
@@ -4045,7 +4244,10 @@ fn drop_outline(s:State,v:gui.Ui){
     let p=s.layout.plan;
     let r=sizes.rect(p,s.dropTab);
     var x=r.x;var y=r.y;var w=r.w;var h=r.h;
-    if((s.dragTab=="Scene" || s.dragTab=="Game") && s.dropTab!="Scene" && s.dropTab!="Game"){
+    if(s.layout.previewing){
+        let result=docktree.pane(s.layout.candidate,s.dragTab);
+        x=result.x;y=result.y;w=result.w;h=result.h;
+    }else if((s.dragTab=="Scene" || s.dragTab=="Game") && s.dropTab!="Scene" && s.dropTab!="Game"){
         // Moving either viewport across the tools relocates the pair.
         x=v.width-p.scene.w;if(sizes.on_right(s.layout.book)){x=0;}
         y=56;w=p.scene.w;h=v.height-84;
@@ -4059,6 +4261,16 @@ fn start_divider(s:State,v:gui.Ui){
     if(!own_capture(v)){return;}
     let m=s.layout;
     s.resizing=true;s.splitEdge=v.target;
+    if(split_view(s) && split_plan(s,v).custom){
+        panels.capture_tree(m,m.plan);
+        m.resizing=0;
+        if(s.splitEdge=="ResizeMiddle"){m.resizing=1;}
+        if(s.splitEdge=="ResizeRight"){m.resizing=2;}
+        if(s.splitEdge=="ResizeDock"){m.resizing=3;}
+        m.grab=v.host.x;m.origin=v.host.y;
+        gui.drag_samples(v,true);
+        return;
+    }
     if(s.splitEdge=="ResizeLeft"){
         m.grab=v.host.x;m.origin=hierarchy_width(s,v);s.previousSplit=s.splitLeft;
         if(split_view(s)){m.origin=scene_width(s,v);}
@@ -4087,10 +4299,22 @@ fn divider_value(s:State,v:gui.Ui)->int64{
 }
 fn divider_event(s:State,v:gui.Ui){
     let m=s.layout;
-    let abort=v.key==27 || v.key==516 || !own_capture(v) ||
+    let abort=v.key==27 || v.key==516 || v.close || !own_capture(v) ||
     !mouse.foreground(v) ||
     v.width!=m.width || v.height!=m.height || (v.key==0 && !pressed(1));
     if(!abort && v.key!=512 && v.key!=514){return;}
+    if(m.resizing>=0){
+        let moved=!abort && panels.resize_tree(m,v.host.x-m.grab,v.host.y-m.origin);
+        v.dirty=true;
+        if(!abort && v.key!=514){return;}
+        panels.finish_tree(m,moved);
+        s.resizing=false;s.splitEdge="";gui.drag_samples(v,false);
+        if(own_capture(v)){mouse.release();}
+        if(moved){
+            s.status=panels.persist(m,s.p.root,s.zh,lang.pick(s.zh,"已保存面板尺寸","Panel sizes saved"));
+        }else{fit_layout(s,v);}
+        return;
+    }
     if(split_view(s) && s.splitEdge!="ResizeDock" && !sizes.stacked(m.width,sizes.inspector(m.width,sizes.resolve(m.book,m.width,m.height).right,true))){
         // Recompute from the saved baseline on each sample to avoid rounding
         // drift. Escape, capture loss and returning to the start keep auto axes.
@@ -4167,7 +4391,7 @@ fn change_parent(s:State,v:gui.Ui,id:string,target:int64){
 fn begin_row(s:State,v:gui.Ui){
     if(!editable_scene(s) || s.edit!="" || s.tree.query!="" || s.folded || pressed(18) || !pressed(1)){return;}
     let id=v.target.Substr(4,v.target.Len()-4);
-    let d=rows_drag.begin(id,v.host.x-tree_start(s,v),v.host.y,s.first);
+    let d=rows_drag.begin(id,v.host.x-tree_start(s,v),tree_y(s,v,v.host.y),s.first);
     if(!d.active){return;}
     // The hit list belongs to the last drawn frame. A stale hit must
     // never drag the row now occupying the former object's coordinates.
@@ -4193,7 +4417,7 @@ fn row_event(s:State,v:gui.Ui){
             // Release can choose another gap but must not advance the
             // viewport underneath the pointer on the final dwell tick.
             if(v.key==514){d.edge=0;}
-            rows_drag.move(d,v.host.x-tree_start(s,v),v.host.y,width,rows,s.tree.index.Len(),Time.NowMs());
+            rows_drag.move(d,v.host.x-tree_start(s,v),tree_y(s,v,v.host.y),width,rows,s.tree.index.Len(),Time.NowMs());
         }else if(v.key==0 && d.edge!=0){
             rows_drag.move(d,d.x,d.y,width,rows,s.tree.index.Len(),Time.NowMs());
         }
@@ -4235,6 +4459,7 @@ pub fn event(s:State,v:gui.Ui){
         return;
     }
     if(s.settings.page=="Post" && s.settings.post.slide>=0){settings_event(s,v);return;}
+    if(s.kind=="Diagnostics"){debug_event(s,v);return;}
     if(s.kind=="ColorPicker"){color_event(s,v);return;}
     if(s.damage.payload!=""){damage_drag(s,v);return;}
     if(s.rowDrag.active){row_event(s,v);return;}
@@ -4271,10 +4496,18 @@ pub fn event(s:State,v:gui.Ui){
         if(hit=="Hierarchy" || hit=="Scene"){s.game=false;}
         else if(hit=="Game"){s.game=true;}
     }
+    if(v.wheel!=0 && split_view(s) && s.kind=="" && !s.fx.active && s.settings.page=="" && !s.texture.expanded){
+        let p=split_plan(s,v);
+        if(p.custom && p.inspector.h<v.height-84 && sizes.hit(p,v.host.x,v.host.y)=="Inspector"){
+            let m=s.layout;
+            m.inspectorScroll=Math.Imax(0,Math.Imin(v.height-84-p.inspector.h,m.inspectorScroll-48*v.wheel));
+            v.dirty=true;return;
+        }
+    }
     if(v.key==0){
         if(s.kind!="" && s.kind!="LayoutName" && v.host.hover){hover_menu(s,v);}
         if(v.host.hover && s.kind=="" && s.settings.page=="" && !s.fx.active){
-            if(v.host.hover_y<88 || (split_view(s) && v.host.hover_y>=v.height-dock_height(s,v)+4 && v.host.hover_y<v.height-dock_height(s,v)+36)){v.dirty=true;}
+            if(v.host.hover_y<88 || (split_view(s) && sizes.custom(s.layout.book)) || (split_view(s) && v.host.hover_y>=v.height-dock_height(s,v)+4 && v.host.hover_y<v.height-dock_height(s,v)+36)){v.dirty=true;}
             if(s.hoverControl!=v.target){s.hoverControl=v.target;v.dirty=true;}
             var next=toolbar.hover_hint(v,s.zh);
             if(next=="" && pane_under(s,v,v.host.hover_x,v.host.hover_y)=="Inspector"){next=components.hint(v,s.zh);}
@@ -4305,6 +4538,9 @@ pub fn event(s:State,v:gui.Ui){
     }
     v.dirty=true;
     if(s.kind!=""){menu(s,v);return;}
+    if(v.key==119 && !v.ctrl && !pressed(16) && !s.rowRename && s.edit=="" && !s.trust && !s.confirm &&
+       !s.duo_confirm && s.tools.pending=="" && !s.fx.active && !s.texture.expanded && s.settings.page=="" &&
+       !s.browser_view.editing && !s.sprite.active){action(s,v,"Diagnostics");return;}
     if(s.rowRename){
         if(v.key==27){action(s,v,"Cancel");return;}
         if(v.key==513 || v.key==516 || v.key==519){
@@ -4664,8 +4900,8 @@ pub fn tick(s:State,v:gui.Ui,check:bool){
         let pt=v.host.rect;
         var hover:int64=0;
         if(Ptr.CallI32(Ptr.Resolve("user32.dll","GetCursorPos"),pt)!=0 && Ptr.CallI32(Ptr.Resolve("user32.dll","ScreenToClient"),v.host.hwnd,pt)!=0){
-            let y=Ptr.LoadI32(Ptr.Add(pt,4));
-            if(y<tree_bottom(s,v)){hover=hierarchy_rows.hovered(Ptr.LoadI32(pt)-tree_start(s,v),y);}
+            let y=tree_y(s,v,Ptr.LoadI32(Ptr.Add(pt,4)));
+            if(y>=56 && y<tree_bottom(s,v)){hover=hierarchy_rows.hovered(Ptr.LoadI32(pt)-tree_start(s,v),y);}
         }
         if(s.mask.hover!=hover){s.mask.hover=hover;v.dirty=true;}
     }

@@ -13,7 +13,7 @@ $report=[ordered]@{ok=$false;full=[bool]$Full;files=0;interpreter=0;native=0;ski
 $approved=@"
 active_geometry active_structure active_view ancestry asset-icons batch_edit branch_clipboard branch_structure
 browser component_menu component_values console_interactions console damage_prefab damage_preview desktop_targets
-document empty_structure empty_view game_aspects game_frames group_drag group_mask hierarchy-rows identity
+docktree document empty_structure empty_view game_aspects game_frames group_drag group_mask hierarchy-rows identity
 inspector_rules inspector-search journal keyboard_bindings layouts lens linked_debug local marquee material_catalog
 material_values move_handles network-duo pad_data pad_editor parent_data parent_snap particle_preview particles
 perf_stream perspective_lenses play_reload piercing plane_handles post_settings rig_panel rig_stage row_drag row_edits scene

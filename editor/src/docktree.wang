@@ -1,0 +1,279 @@
+// Five stable leaf slots and four stable seam slots. Child indices keep the
+// ownership graph flat. Only tree() and the transactional decoder allocate
+// nodes. Layout traversals visit at most nine nodes, with depth at most four.
+@version("1")
+
+pub class Rect {x:int64;y:int64;w:int64;h:int64;}
+class Node {
+    a:int32;b:int32;across:bool;ratio:int64;
+    minW:int64;minH:int64;area:Rect;divider:Rect;seen:bool;
+}
+pub class Tree {nodes:List<Node>;root:int32;ready:bool;none:Rect;}
+fn blank()->Rect{return new Rect{x:0,y:0,w:0,h:0};}
+fn set_rect(r:Rect,x:int64,y:int64,w:int64,h:int64){
+    r.x=x;r.y=y;r.w=w;r.h=h;
+}
+fn assign(dst:Rect,src:Rect){set_rect(dst,src.x,src.y,src.w,src.h);}
+fn append(t:Tree,w:int64,h:int64){
+    t.nodes.Push(new Node{a:-1,b:-1,across:false,ratio:50000,minW:w,minH:h,
+        area:blank(),divider:blank(),seen:false});
+}
+fn allocate()->Tree{
+    let t=new Tree{nodes:List.New(),root:5,ready:false,none:blank()};
+    append(t,552,250);append(t,552,250);append(t,194,210);
+    append(t,236,210);append(t,320,300);
+    while(t.nodes.Len()<9){append(t,0,0);}
+    return t;
+}
+pub fn tree()->Tree{
+    let t=allocate();
+    seed(t,0,834,428,352,552,1920,1080);
+    return t;
+}
+fn leaf(name:string)->int32{
+    if(name=="Scene"){return 0;}
+    if(name=="Game"){return 1;}
+    if(name=="Hierarchy"){return 2;}
+    if(name=="Dock"){return 3;}
+    if(name=="Inspector"){return 4;}
+    return -1;
+}
+pub fn pane(t:Tree,name:string)->Rect{
+    let id=leaf(name);
+    if(!t.ready || id<0){return t.none;}
+    return t.nodes.Get(id).area;
+}
+pub fn seam(t:Tree,index:int32)->Rect{
+    if(!t.ready || index<0 || index>=4){return t.none;}
+    return t.nodes.Get(index+5).divider;
+}
+pub fn horizontal(t:Tree,index:int32)->bool{
+    return index>=0 && index<4 && t.nodes.Get(index+5).across;
+}
+pub fn copy(dst:Tree,src:Tree){
+    dst.root=src.root;dst.ready=src.ready;
+    var i:int32=0;
+    while(i<9){
+        let a=dst.nodes.Get(i);let b=src.nodes.Get(i);
+        a.a=b.a;a.b=b.b;a.across=b.across;a.ratio=b.ratio;
+        a.minW=b.minW;a.minH=b.minH;
+        assign(a.area,b.area);assign(a.divider,b.divider);
+        i+=1;
+    }
+}
+fn gap(id:int32,across:bool)->int64{
+    // The middle vertical seam of the legacy layout is two client pixels.
+    if(id==6 && !across){return 2;}
+    return 4;
+}
+fn ratio(pixels:int64,total:int64)->int64{
+    if(total<=0){return 50000;}
+    return Math.Imax(1,Math.Imin(99999,(pixels*100000+total/2)/total));
+}
+fn link(t:Tree,id:int32,a:int32,b:int32,across:bool,fraction:int64){
+    let n=t.nodes.Get(id);
+    n.a=a;n.b=b;n.across=across;n.ratio=fraction;
+}
+// The same six tool permutations as BEL5. Slot 8 is the view pair.
+fn tool(order:int64,index:int32)->int32{
+    let n=order%6;
+    if(index==0){
+        if(n<2){return 2;}
+        if(n<4){return 3;}
+        return 4;
+    }
+    if(index==1){
+        if(n==0 || n==5){return 3;}
+        if(n==1 || n==3){return 4;}
+        return 2;
+    }
+    if(n==0 || n==2){return 4;}
+    if(n==1 || n==4){return 3;}
+    return 2;
+}
+fn width(id:int32,left:int64,right:int64,treeWidth:int64,dock:int64)->int64{
+    if(id==8){return left;}
+    if(id==2){return treeWidth;}
+    if(id==3){return dock;}
+    return right;
+}
+// w/h include the editor's header and status bar. bottom is a client y.
+pub fn seed(t:Tree,order:int64,left:int64,right:int64,treeWidth:int64,bottom:int64,w:int64,h:int64){
+    if(order<0 || order>=24 || w<1 || w>65535 || h<1 || h>65535 || left<0 || right<0 ||
+        treeWidth<0 || left>w || right>w || treeWidth>w || bottom<0 || bottom>h){return;}
+    var one:int32=8;var two=tool(order,0);var three=tool(order,1);var four=tool(order,2);
+    if(order%12>=6){one=two;two=three;three=four;four=8;}
+    let dock=w-left-right-treeWidth-10;
+    let first=width(one,left,right,treeWidth,dock);
+    let middle=width(two,left,right,treeWidth,dock);
+    let last=width(three,left,right,treeWidth,dock);
+    t.root=5;
+    link(t,5,one,6,false,ratio(first,w-4));
+    link(t,6,two,7,false,ratio(middle,w-first-6));
+    link(t,7,three,four,false,ratio(last,w-first-middle-10));
+    if(order>=12){link(t,8,1,0,true,ratio(bottom-56,h-88));}
+    else{link(t,8,0,1,true,ratio(bottom-56,h-88));}
+    arrange(t,0,56,w,h-84);
+}
+
+// Reject duplicate children, cycles, missing nodes and out-of-range edges
+// before visiting any geometry. Compute minimum extents bottom-up.
+fn visit(t:Tree,id:int32)->bool{
+    if(id<0 || id>=9){return false;}
+    let n=t.nodes.Get(id);
+    if(n.seen){return false;}
+    n.seen=true;
+    if(id<5){return true;}
+    if(n.ratio<=0 || n.ratio>=100000 || !visit(t,n.a) || !visit(t,n.b)){return false;}
+    let a=t.nodes.Get(n.a);let b=t.nodes.Get(n.b);
+    let g=gap(id,n.across);
+    if(n.across){
+        n.minW=Math.Imax(a.minW,b.minW);n.minH=a.minH+g+b.minH;
+    }else{
+        n.minW=a.minW+g+b.minW;n.minH=Math.Imax(a.minH,b.minH);
+    }
+    return true;
+}
+fn valid(t:Tree)->bool{
+    if(t.nodes.Len()!=9 || t.root<5 || t.root>=9){return false;}
+    var i:int32=0;
+    while(i<9){t.nodes.Get(i).seen=false;i+=1;}
+    if(!visit(t,t.root)){return false;}
+    i=0;
+    while(i<9){if(!t.nodes.Get(i).seen){return false;}i+=1;}
+    return true;
+}
+fn divide(total:int64,fraction:int64,lo:int64,hi:int64)->int64{
+    return Math.Imax(lo,Math.Imin(total-hi,(total*fraction+50000)/100000));
+}
+fn place(t:Tree,id:int32,x:int64,y:int64,w:int64,h:int64){
+    let n=t.nodes.Get(id);
+    set_rect(n.area,x,y,w,h);
+    if(id<5){return;}
+    let g=gap(id,n.across);
+    let a=t.nodes.Get(n.a);let b=t.nodes.Get(n.b);
+    if(n.across){
+        let first=divide(h-g,n.ratio,a.minH,b.minH);
+        set_rect(n.divider,x,y+first,w,g);
+        place(t,n.a,x,y,w,first);
+        place(t,n.b,x,y+first+g,w,h-first-g);
+    }else{
+        let first=divide(w-g,n.ratio,a.minW,b.minW);
+        set_rect(n.divider,x+first,y,g,h);
+        place(t,n.a,x,y,first,h);
+        place(t,n.b,x+first+g,y,w-first-g,h);
+    }
+}
+pub fn arrange(t:Tree,x:int64,y:int64,w:int64,h:int64)->bool{
+    t.ready=false;
+    if(w<=0 || w>65535 || h<=0 || h>65535 || x< -1000000000 || x>1000000000 ||
+        y< -1000000000 || y>1000000000 || !valid(t)){return false;}
+    let root=t.nodes.Get(t.root);
+    if(w<root.minW || h<root.minH){return false;}
+    place(t,t.root,x,y,w,h);
+    t.ready=true;
+    return true;
+}
+pub fn resize(t:Tree,index:int32,dx:int64,dy:int64)->bool{
+    if(!t.ready || index<0 || index>=4){return false;}
+    let id=index+5;
+    let n=t.nodes.Get(id);
+    let a=t.nodes.Get(n.a);let b=t.nodes.Get(n.b);
+    var before=a.area.w;var total=before+b.area.w;var delta=dx;
+    var lo=a.minW;var hi=b.minW;
+    if(n.across){
+        before=a.area.h;total=before+b.area.h;delta=dy;
+        lo=a.minH;hi=b.minH;
+    }
+    let next=Math.Imax(lo,Math.Imin(total-hi,before+Math.Imax(-65535,Math.Imin(65535,delta))));
+    if(next==before){return false;}
+    n.ratio=ratio(next,total);
+    place(t,id,n.area.x,n.area.y,n.area.w,n.area.h);
+    return true;
+}
+fn parent(t:Tree,id:int32)->int32{
+    var i:int32=5;
+    while(i<9){
+        let n=t.nodes.Get(i);
+        if(n.a==id || n.b==id){return i;}
+        i+=1;
+    }
+    return -1;
+}
+fn replace(n:Node,old:int32,next:int32){
+    if(n.a==old){n.a=next;}else{n.b=next;}
+}
+// Reuse the source split at its new location. Unrelated ratios are retained.
+// A move changes the topology only; the caller chooses the new bounds.
+pub fn move(t:Tree,source:string,target:string,edge:string)->bool{
+    let a=leaf(source);let b=leaf(target);
+    if(a<0 || b<0 || a==b || !valid(t)){return false;}
+    let from=parent(t,a);let to=parent(t,b);
+    let origin=t.nodes.Get(from);
+    if(edge=="center"){
+        if(from==to){let tmp=origin.a;origin.a=origin.b;origin.b=tmp;}
+        else{replace(origin,a,b);replace(t.nodes.Get(to),b,a);}
+    }else{
+        if(edge!="left" && edge!="right" && edge!="top" && edge!="bottom"){return false;}
+        let across=edge=="top" || edge=="bottom";
+        var first=a;var last=b;
+        if(edge=="right" || edge=="bottom"){first=b;last=a;}
+        var fraction:int64=50000;
+        if(from==to){
+            if(origin.across==across){
+                if(origin.a==first){return false;}
+                fraction=origin.ratio;
+            }
+        }else{
+            var sibling=origin.a;
+            if(sibling==a){sibling=origin.b;}
+            if(from==t.root){t.root=sibling;}
+            else{replace(t.nodes.Get(parent(t,from)),from,sibling);}
+            replace(t.nodes.Get(to),b,from);
+        }
+        link(t,from,first,last,across,fraction);
+    }
+    t.ready=false;
+    return true;
+}
+
+// One root digit and four fixed records: X/Y, two child indices and a
+// five-digit fraction in 1/100000 units. No BEL field or line separators.
+pub fn encode(t:Tree)->string{
+    if(!valid(t)){return "";}
+    var text=ToString(t.root);
+    var i:int32=5;
+    while(i<9){
+        let n=t.nodes.Get(i);
+        if(n.across){text+="Y";}else{text+="X";}
+        let padded=ToString(100000+n.ratio);
+        text+=ToString(n.a)+ToString(n.b)+padded.Substr(1,5);
+        i+=1;
+    }
+    return text;
+}
+fn digit(s:string,i:int32)->int32{return "0123456789".IndexOf(s.Substr(i,1));}
+pub fn decode(t:Tree,text:string)->bool{
+    if(text.Len()!=33){return false;}
+    let tmp=allocate();
+    tmp.root=digit(text,0);
+    var i:int32=5;
+    while(i<9){
+        let start=1+(i-5)*8;
+        let axis=text.Substr(start,1);
+        if(axis!="X" && axis!="Y"){return false;}
+        var fraction:int64=0;
+        var j:int32=3;
+        while(j<8){
+            let d=digit(text,start+j);
+            if(d<0){return false;}
+            fraction=fraction*10+d;
+            j+=1;
+        }
+        link(tmp,i,digit(text,start+1),digit(text,start+2),axis=="Y",fraction);
+        i+=1;
+    }
+    if(!valid(tmp)){return false;}
+    copy(t,tmp);
+    return true;
+}

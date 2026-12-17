@@ -69,7 +69,7 @@ try {
         }
     }
     $git=(Get-Command git.exe -All | Select-Object -Last 1).Source
-    $inputs = & $git -c core.quotePath=false ls-files -- README.md wang.toml docs scripts tools assets packages src templates web minigame editor/examples editor/docs
+    $inputs = & $git -c core.quotePath=false ls-files -- README.md wang.toml docs scripts tools assets packages src templates web minigame examples/preview editor/examples editor/docs
     if ($LASTEXITCODE -or !$inputs) { throw 'Cannot enumerate engine source inputs' }
     foreach ($rel in $inputs) {
         $src=Get-Item -LiteralPath "$root/$rel"

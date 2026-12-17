@@ -25,7 +25,14 @@ pwsh -NoProfile -File ./tools/be.ps1 editor $project
 - 将工具页签拖到另一工具列可交换位置。Project、Console、Performance 和 Agent 共用同一列。窗口过窄时中间列自动上下排列，恢复宽度后恢复列顺序。
 - 拖动分隔条调整相邻两列。按 Esc、失去鼠标捕获或切换前台会取消拖动。双击标签或按 Shift+空格切换最大化。
 - Layout 提供三份个人存档。可以用 F2 命名，用 Delete 删除。只把布局存到用户配置。外部冲突时保留本窗口的状态并提示用户。
-- 当前可实现 24 种排列。任意深度嵌套分割、独立浮窗和跨屏拖放仍待实现。
+- 在 2 by 3 中，将页签拖入另一面板的内容区。边缘会显示分割预览，松手后可在左、右、上、下插入，中央区域交换。举例来说，可以把 Project 放在 Hierarchy 下方，再把 Game 放在 Scene 右侧。拖动分隔条调整比例，Esc 取消。
+- 自定义树包含五个面板，支持在分割结果上继续拆分。可读取之前的 24 种排列。受最小尺寸限制，空间不足时会暂时切回常规排列。Project、Console、Performance、Agent 共用 Dock，尚不支持拆为独立浮窗或跨屏拖放。
+
+## 诊断与回放
+
+按 F8 或从 Window 菜单打开 Live Diagnostics。面板显示当前布局、选中对象、修改状态、相机、模拟、性能样本和控制台计数。可以直接跳到 Console、Profiler 或 Agent。玩家就绪后可以请求暂停、继续或单步，联机仍须通过原有同步检查。Esc 关闭。点击 Copy JSON 才会写入系统剪贴板。
+
+[预览与 Headless 工作流](creation-workflows.md) 说明怎样导出相同结构的 2D、3D 快照。离线记录使用测试字体和绘制契约，不能替代私有 GUI 的窗口、GPU 或剪贴板验证。
 
 ## 样式与扩展
 
