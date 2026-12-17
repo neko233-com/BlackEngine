@@ -81,7 +81,7 @@ if ($PreviewOnly) {
     }
 }
 . "$root/tools/wang.ps1"
-$wang = Get-Wang
+$wang = Get-Wang -CppEmitter
 if (-not $Version) {
     $Version = [regex]::Match((Get-Content "$root/wang.toml" -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
 }

@@ -12,7 +12,7 @@ $report=[ordered]@{ok=$false;full=[bool]$Full;files=0;interpreter=0;native=0;ski
 # to execute it unattended. GUI probes are never selected by this command.
 $approved=@"
 active_geometry active_structure active_view ancestry asset-icons audio_peaks audio_player audio_range audio_snapshot batch_edit branch_clipboard branch_structure
-browser component_menu component_values console_interactions console damage_prefab damage_preview desktop_targets
+browser canvas_draft canvas_geometry component_menu component_values console_interactions console damage_prefab damage_preview desktop_targets
 docktree dock_options tab_strip document empty_structure empty_view game_aspects game_frames group_drag group_mask hierarchy-rows identity
 inspector_rules inspector-search journal keyboard_bindings layouts layout_history lens linked_debug local marquee material_catalog
 material_values mesh_data mesh_motion mesh_obj mesh_raster move_handles network-duo pad_data pad_editor parent_data parent_snap particle_preview particles

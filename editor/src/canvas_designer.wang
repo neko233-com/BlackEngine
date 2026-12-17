@@ -1,0 +1,370 @@
+// A session owns exactly one editable asset. Pointer samples change the
+// preview rectangle only. A released gesture commits one history entry.
+import gui;
+import "../../src/ui/canvas_asset.wang" as asset;
+import "../../src/ui/world_canvas.wang" as world;
+import "../../src/core/image.wang" as image;
+import "canvas_inspector.wang" as inspector;
+import "canvas_draft.wang" as draft;
+import "canvas_geometry.wang" as geo;
+import "canvas_designer_view.wang" as ui;
+import "panel_storage.wang" as files;
+import "pointer.wang" as mouse;
+import "local.wang" as lang;
+import "chrome.wang" as chrome;
+@version("1")
+
+pub class Session {
+    root:string;path:string;name:string;doc:draft.Draft;form:ui.View;layout:geo.View;
+    spans:List<int64>;previous:List<int32>;cached:string;step:int32;hash:int64;
+    width:int64;height:int64;drag:string;px:int64;py:int64;published:bool;renders:int64;watchCount:int64;conflict:bool;debug:bool;
+}
+pub fn open(root:string,a:inspector.View)->Session{
+    let file=files.read_canvas(root,a.path);
+    let d=draft.open(a.source);
+    if(!file.ok){d.error=file.error;}
+    else if(file.text!=a.source){d.error="The file changed. Reload the Inspector before editing.";}
+    return new Session{root:root,path:a.path,name:a.name,doc:d,form:ui.view(),layout:geo.view(),
+        spans:List.New(),previous:List.New(),cached:"",step:1,hash:0,
+        width:0,height:0,drag:"",px:0,py:0,published:false,renders:0,watchCount:0,conflict:false,debug:false};
+}
+pub fn dirty(s:Session)->bool{
+    let u=s.form;
+    return draft.dirty(s.doc) || (s.layout.dragging && s.layout.changed) ||
+        (u.field!="" && u.buffer!=ui.value(s.doc,u.field));
+}
+fn cache(s:Session){
+    if(s.cached==s.doc.body){return;}
+    let a=asset.decode(s.doc.body);
+    s.spans.Clear();
+    if(a.error!=""){s.doc.error=a.error;return;}
+    world.refresh(a.panel);
+    let img=a.panel.texture;
+    s.step=1;
+    while(!inspector.encode_spans(img,s.spans,s.previous,s.step,a.panel.radius)){
+        s.step*=2;
+    }
+    s.hash=image.frame_hash(img);s.renders+=1;s.cached=s.doc.body;
+}
+fn arrange(s:Session,v:gui.Ui){
+    geo.arrange(s.layout,s.doc,356,96,v.width-752,v.height-176);
+}
+fn reveal(s:Session,v:gui.Ui){
+    arrange(s,v);
+    if(s.doc.selected<0){s.form.child=false;}
+    ui.reveal(s.form,s.layout,s.doc.selected,v.height);
+}
+fn clipped_box(v:gui.Ui,g:geo.View,x:int64,y:int64,w:int64,h:int64,ink:int64){
+    let a=g.viewport;
+    let l=Math.Imax(a.x,x);let t=Math.Imax(a.y,y);
+    let r=Math.Imin(a.x+a.w,x+w);let b=Math.Imin(a.y+a.h,y+h);
+    if(r>l && b>t){gui.box(v,l,t,r-l,b-t,ink);}
+}
+fn outline(v:gui.Ui,g:geo.View,r:geo.Rect,t:int64,c:int64){
+    if(r.w<=0 || r.h<=0){return;}
+    clipped_box(v,g,r.x-t,r.y-t,r.w+2*t,t,c);
+    clipped_box(v,g,r.x-t,r.y+r.h,r.w+2*t,t,c);
+    clipped_box(v,g,r.x-t,r.y,t,r.h,c);
+    clipped_box(v,g,r.x+r.w,r.y,t,r.h,c);
+}
+fn board(s:Session,v:gui.Ui,zh:bool){
+    let g=s.layout;let a=g.viewport;let z=g.scale;
+    let x=a.x-20;let y=a.y-20;let w=a.w+40;let h=a.h+40;
+    gui.box(v,x,y,w,h,0x191c22);
+    if(s.form.confirm==""){gui.hit(v,"cd:board",a.x,a.y,a.w,a.h);}
+    let unit=Math.Imax(32,z*16);
+    var dx=(g.left-x)%unit;
+    if(dx<0){dx+=unit;}
+    while(dx<w){gui.box(v,x+dx,y,1,h,0x22262e);dx+=unit;}
+    var dy=(g.top-y)%unit;
+    if(dy<0){dy+=unit;}
+    while(dy<h){gui.box(v,x,y+dy,w,1,0x22262e);dy+=unit;}
+    let b=geo.full(g,-1);
+    let spans=s.spans;var i:int32=0;
+    while(i<spans.Len()){
+        let l=spans.Get(i);let r=Math.Imin(s.doc.width,spans.Get(i+1));
+        let t=spans.Get(i+2);let bottom=Math.Imin(s.doc.height,spans.Get(i+3));
+        clipped_box(v,g,b.x+l*z,b.y+t*z,(r-l)*z,(bottom-t)*z,spans.Get(i+4));
+        i+=5;
+    }
+    let id=s.doc.selected;
+    if(id>=0 && !s.form.pan){
+        let r=geo.full(g,id);
+        var ink:int64=0x60adff;
+        if(g.dragging){
+            ink=0x7ff4d4;
+            clipped_box(v,g,r.x,a.y,1,a.h,0x4a918d);
+            clipped_box(v,g,a.x,r.y,a.w,1,0x4a918d);
+        }
+        outline(v,g,r,2,ink);
+        var k:int32=0;
+        while(k<8){
+            let p=geo.handle(g,id,k);k+=1;
+            if(p.w>0 && p.h>0){
+                clipped_box(v,g,p.x-1,p.y-1,p.w+2,p.h+2,0x0a325b);
+                clipped_box(v,g,p.x,p.y,p.w,p.h,0xf1f7ff);
+            }
+        }
+    }
+    if(s.step>1){
+        gui.label(v,x+12,y+6,280,lang.pick(zh,"密集画面采样间隔 ","Dense preview sample step ")+ToString(s.step),0xfebd7a,0x191c22);
+    }
+}
+pub fn draw(s:Session,v:gui.Ui,zh:bool){
+    if(v.width<1000 || v.height<700){
+        gui.box(v,0,0,v.width,v.height,0x191c22);
+        gui.label(v,16,24,600,lang.pick(zh,"请最大化窗口继续编辑","Maximize the window to continue editing"),0xf1f7ff,0x191c22);
+        return;
+    }
+    arrange(s,v);cache(s);
+    if(s.conflict && s.form.note=="" && s.doc.error==""){
+        s.form.note=lang.pick(zh,"磁盘版本有变化，重新载入前请保留本地改动","Disk version changed. Preserve local edits before reload.");
+        s.form.warning=true;
+    }
+    ui.draw(v,s.form,s.doc,s.layout,s.name,zh);board(s,v,zh);
+    if(s.debug){
+        let x=v.width-750;let y:int64=106;
+        chrome.fill(v,x,y,340,140,12,0x242e3d,0x191c22,false);
+        gui.label(v,x+16,y+12,308,lang.pick(zh,"画布诊断    /    F8","Canvas diagnostics    /    F8"),0xd7e7fc,0x242e3d);
+        gui.label(v,x+16,y+43,308,"RGB   "+ToString(s.hash),0x85d8ff,0x242e3d);
+        gui.label(v,x+16,y+68,308,"Draw   "+ToString(s.renders)+"     Reload   "+ToString(s.watchCount),0xb3c6dd,0x242e3d);
+        chrome.fill(v,x+16,y+97,308,32,8,0x364e68,0x242e3d,false);
+        gui.label(v,x+27,y+102,280,lang.pick(zh,"复制诊断 JSON","Copy diagnostic JSON"),0xd7e7fc,0x364e68);
+        if(s.form.confirm==""){
+            gui.hit(v,"cd:card",x,y,340,140);gui.hit(v,"cd:copy",x+16,y+97,308,32);
+        }
+    }
+}
+fn clear(s:Session){
+    let u=s.form;
+    u.field="";u.buffer="";u.replace=false;u.note="";u.warning=false;s.doc.error="";
+}
+fn integer(value:string)->bool{
+    if(value=="" || value.Len()>5){return false;}
+    let raw=value.AsBytes();var i:int32=0;
+    if(raw[0]==45){i=1;}
+    if(i>=raw.Len()){return false;}
+    while(i<raw.Len()){
+        if(raw[i]<48 || raw[i]>57){return false;}
+        i+=1;
+    }
+    return ToString(ParseI64(value))==value;
+}
+fn apply(s:Session)->bool{
+    let u=s.form;let d=s.doc;let id=u.field;let value=u.buffer;
+    if(id=="" || ui.value(d,id)==value){clear(s);return true;}
+    if(id=="background"){draft.set_canvas(d,d.radius,value);}
+    else if(id=="color" || id=="label"){
+        let r=d.rows.Get(d.selected);
+        if(id=="color"){draft.set_style(d,value,r.label);}
+        else{draft.set_style(d,r.color,value);}
+    }else{
+        if(!integer(value)){
+            d.error="Enter a whole number without leading zeros";return false;
+        }
+        let n=ParseI64(value);
+        if(id=="radius"){draft.set_canvas(d,n,d.background);}
+        else{
+            let r=d.rows.Get(d.selected);
+            var x=r.x;var y=r.y;var w=r.w;var h=r.h;
+            if(id=="x"){x=n;}else if(id=="y"){y=n;}else if(id=="w"){w=n;}else if(id=="h"){h=n;}
+            draft.set_rect(d,x,y,w,h);
+        }
+    }
+    if(d.error!=""){return false;}
+    clear(s);return true;
+}
+fn input(s:Session,v:gui.Ui){
+    let u=s.form;
+    if(v.key==13 || v.key==9){apply(s);return;}
+    if(v.ctrl && v.key==65){u.replace=true;return;}
+    var value=u.buffer;
+    if(u.replace){value="";}
+    if(v.key==8 || (v.key==46 && u.replace)){
+        if(value.Len()>0){value=value.Substr(0,value.Len()-1);}
+    }else{
+        var more="";
+        if(v.key==258){more=v.text;}else if(v.ctrl && v.key==86){more=gui.paste();}
+        if(more==""){return;}
+        if(more.Len()>96-value.Len()){s.doc.error="Maximum 96 characters";return;}
+        let bytes=more.AsBytes();var i:int32=0;
+        while(i<bytes.Len()){
+            if(bytes[i]<32 || bytes[i]>126){s.doc.error="Expected printable ASCII";return;}
+            i+=1;
+        }
+        value+=more;
+    }
+    u.buffer=value;u.replace=false;s.doc.error="";
+}
+fn save(s:Session,zh:bool){
+    let d=s.doc;
+    let file=files.save_canvas(s.root,s.path,d.saved,d.body);
+    if(!file.ok){d.error=file.error;if(d.error.Contains("changed")){s.conflict=true;}return;}
+    draft.saved(d);s.published=true;s.conflict=false;
+    s.form.note=lang.pick(zh,"画布已保存","Canvas saved");
+}
+fn reload(s:Session,v:gui.Ui){
+    let file=files.read_canvas(s.root,s.path);
+    if(!file.ok){s.doc.error=file.error;return;}
+    let candidate=draft.open(file.text);
+    if(!candidate.valid){s.doc.error=candidate.error;return;}
+    clear(s);s.doc=candidate;s.published=true;s.conflict=false;s.layout.fitted=true;reveal(s,v);
+}
+// Called only after the file metadata changed. An active field, any
+// capture, a confirmation or a dirty draft takes precedence over reload.
+pub fn external(s:Session,a:inspector.View,v:gui.Ui,zh:bool){
+    let u=s.form;
+    if(a.source==s.doc.saved && a.preview.error==""){
+        if(s.conflict){u.note="";u.warning=false;}
+        s.conflict=false;return;
+    }
+    s.conflict=true;u.warning=true;
+    if(a.preview.error!=""){u.note=lang.pick(zh,"磁盘画布无效，保留当前草稿","Invalid file on disk. Current draft retained.");return;}
+    if(dirty(s) || s.drag!="" || u.field!="" || u.confirm!=""){
+        u.note=lang.pick(zh,"磁盘内容已改变，保留当前草稿。重新载入将放弃改动。","File changed on disk. Reload to discard local changes.");return;
+    }
+    let verified=files.read_canvas(s.root,s.path);
+    if(!verified.ok || verified.text!=a.source){
+        u.note=lang.pick(zh,"无法确认新版本，请手动重新载入","Could not verify this revision. Reload manually.");return;
+    }
+    let candidate=draft.open(verified.text);
+    if(!candidate.valid){u.note=candidate.error;return;}
+    clear(s);s.doc=candidate;s.watchCount+=1;s.conflict=false;
+    u.note=lang.pick(zh,"已热重载磁盘画布","Canvas reloaded from disk");reveal(s,v);
+}
+fn drag(s:Session,v:gui.Ui){
+    let u=s.form;let g=s.layout;
+    let abort=v.close || v.key==27 || v.key==516 || !mouse.owns(v) || !mouse.foreground(v) ||
+        v.width!=s.width || v.height!=s.height || (v.key==0 && !mouse.pressed(1));
+    if(!abort && v.key!=512 && v.key!=514){return;}
+    v.dirty=true;
+    if(!abort){
+        if(s.drag=="pan"){
+            geo.pan(g,v.host.x-s.px,v.host.y-s.py);s.px=v.host.x;s.py=v.host.y;
+        }else{
+            var grid:int64=1;if(u.snap){grid=4;}
+            geo.update(g,v.host.x,v.host.y,grid);
+        }
+    }
+    if(!abort && v.key!=514){return;}
+    gui.drag_samples(v,false);if(mouse.owns(v)){mouse.release();}
+    if(!abort && g.dragging && g.changed){
+        let r=g.rect;draft.set_rect(s.doc,r.x,r.y,r.w,r.h);
+    }
+    geo.cancel(g);s.drag="";reveal(s,v);
+}
+fn begin(s:Session,v:gui.Ui){
+    let g=s.layout;let d=s.doc;
+    s.px=v.host.x;s.py=v.host.y;
+    if(!s.form.pan && !geo.begin(g,d,s.px,s.py)){reveal(s,v);return;}
+    reveal(s,v);
+    if(mouse.pressed(1)){mouse.capture(v);}
+    if(!mouse.owns(v)){geo.cancel(g);return;}
+    s.drag="rect";if(s.form.pan){s.drag="pan";}
+    s.width=v.width;s.height=v.height;gui.drag_samples(v,true);
+}
+fn nudge(s:Session,key:int64){
+    let d=s.doc;
+    if(d.selected<0){return;}
+    let r=d.rows.Get(d.selected);
+    var step:int64=1;if(mouse.pressed(16)){step=10;}
+    var x=r.x;var y=r.y;
+    if(key==37){x-=step;}else if(key==39){x+=step;}
+    else if(key==38){y-=step;}else{y+=step;}
+    draft.set_rect(d,x,y,r.w,r.h);
+}
+pub fn event(s:Session,v:gui.Ui,zh:bool)->bool{
+    let d=s.doc;let g=s.layout;let u=s.form;
+    if(s.drag!=""){drag(s,v);return false;}
+    if(v.key==0 && !v.close && v.wheel==0){return false;}
+    v.dirty=true;
+    var id="";
+    if(v.key==513 && v.target.StartsWith("cd:")){id=v.target.Substr(3,v.target.Len()-3);}
+    if(u.confirm!=""){
+        if(v.key==27 || id=="no"){u.confirm="";return false;}
+        if(id!="yes"){return false;}
+        let action=u.confirm;u.confirm="";
+        if(action=="close"){return true;}
+        if(action=="reload"){reload(s,v);return false;}
+        if(action=="delete"){draft.remove(d);reveal(s,v);}
+        return false;
+    }
+    if(!v.close && (v.key==119 || (s.debug && v.key==27))){s.debug=!s.debug;return false;}
+    if(id=="card"){return false;}
+    if(id=="copy"){
+        if(gui.copy(Json.Stringify(diagnostics(s)))){u.note=lang.pick(zh,"已复制诊断","Diagnostics copied");}
+        else{u.note=lang.pick(zh,"复制失败","Copy failed");}
+        return false;
+    }
+    if(v.key==27 && u.field!="" && !v.close){clear(s);return false;}
+    if(v.close || v.key==27 || id=="close"){
+        if(!dirty(s)){return true;}
+        u.confirm="close";return false;
+    }
+    if(id=="reload"){
+        if(dirty(s)){u.confirm="reload";}else{reload(s,v);}
+        return false;
+    }
+    if(v.wheel!=0){
+        if(v.target=="cd:board"){geo.zoom(g,v.host.x,v.host.y,v.wheel);}
+        else if(v.host.x>=u.listX && v.host.x<u.listX+u.listW && v.host.y>=u.listY && v.host.y<u.listY+u.listH){
+            u.scroll-=v.wheel as int32;ui.clamp_scroll(u,g,v.height);
+        }
+        return false;
+    }
+    if(v.ctrl && v.key==83){id="save";}
+    else if(v.ctrl && v.key==90){id="undo";}
+    else if(v.ctrl && v.key==89){id="redo";}
+    else if(u.field!="" && v.key!=513){input(s,v);return false;}
+    else if(v.ctrl && v.key==68){id="duplicate";}
+    else if(v.key==46){id="delete";}
+    else if(v.key>=37 && v.key<=40){id="move";}
+    if(id==""){return false;}
+    if(id=="undo" && u.field!="" && u.buffer!=ui.value(d,u.field)){clear(s);return false;}
+    if(!apply(s)){return false;}
+    if(id=="save"){save(s,zh);}
+    else if(id=="undo"){draft.undo(d);}
+    else if(id=="redo"){draft.redo(d);}
+    else if(id=="fit"){g.fitted=true;}
+    else if(id=="snap"){u.snap=!u.snap;}
+    else if(id=="child"){u.child=!u.child;}
+    else if(id=="pan"){u.pan=!u.pan;}
+    else if(id=="board"){begin(s,v);return false;}
+    else if(id=="move"){nudge(s,v.key);}
+    else if(id=="duplicate"){draft.duplicate(d);}
+    else if(id=="delete" && d.selected>=0){u.confirm="delete";}
+    else if(id=="panel" || id=="button" || id=="text"){
+        var parent:int32= -1;if(u.child){parent=d.selected;}
+        draft.append(d,id,parent);
+    }else if(id.StartsWith("row:")){
+        let n=ParseI64(id.Substr(4,id.Len()-4));
+        if(n>=0 && n<d.rows.Len()){d.selected=n as int32;}
+    }else if(id.StartsWith("field:")){
+        u.field=id.Substr(6,id.Len()-6);u.buffer=ui.value(d,u.field);u.replace=true;
+    }
+    reveal(s,v);return false;
+}
+pub fn diagnostics(s:Session)->json{
+    let j=Json.Object();let d=s.doc;let g=s.layout;
+    Json.Put(j,"asset",Json.FromString(s.path));
+    Json.Put(j,"dirty",Json.FromBool(dirty(s)));
+    Json.Put(j,"field",Json.FromString(s.form.field));
+    Json.Put(j,"confirm",Json.FromString(s.form.confirm));
+    Json.Put(j,"error",Json.FromString(d.error));
+    Json.Put(j,"selected",Json.FromI64(d.selected));
+    Json.Put(j,"layers",Json.FromI64(d.rows.Len()));
+    Json.Put(j,"undo",Json.FromI64(draft.undo_count(d)));
+    Json.Put(j,"redo",Json.FromI64(draft.redo_count(d)));
+    Json.Put(j,"scale",Json.FromI64(g.scale));
+    Json.Put(j,"conflict",Json.FromBool(s.conflict));
+    Json.Put(j,"reloads",Json.FromI64(s.watchCount));
+    Json.Put(j,"gesture",Json.FromString(s.drag));
+    Json.Put(j,"textureHash",Json.FromString(ToString(s.hash)));
+    Json.Put(j,"sampleStep",Json.FromI64(s.step));
+    if(d.selected>=0){
+        let r=geo.clipped(g,d.selected);
+        Json.Put(j,"left",Json.FromI64(r.x));Json.Put(j,"top",Json.FromI64(r.y));
+        Json.Put(j,"width",Json.FromI64(r.w));Json.Put(j,"height",Json.FromI64(r.h));
+    }
+    return j;
+}

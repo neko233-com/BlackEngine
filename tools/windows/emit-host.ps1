@@ -660,6 +660,12 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
     SystemGamepad gamepad;
     BYTE padEvent[14]{};
     bool checkedPad=false;
+#ifdef BE_PROJECT_SPRITES
+    // --verify only: M, phase byte (move/down/up), x:u16le, y:u16le.
+    // A tap on a UI region consumes the down without starting a drag.
+    BYTE pointerEvent[5]{};
+    bool pointerHeld=false;
+#endif
 #endif
 #ifdef BE_MATRIX_COUNT
     ReplayMatrix matrix;
@@ -844,14 +850,41 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
             // activating a window or changing focus on the user's desktop.
             switch (token) {
                 case 'A': SendMessageW(win,WM_SETFOCUS,0,0); break;
-                case 'F': SendMessageW(win,WM_KILLFOCUS,0,0); break;
+                case 'F':
 #ifdef BE_PROJECT_SPRITES
+                    pointerHeld=false;
+#endif
+                    SendMessageW(win,WM_KILLFOCUS,0,0); break;
+#ifdef BE_PROJECT_SPRITES
+                case 'M': {
+                    const unsigned phase=pointerEvent[0];
+                    const int x=int(pointerEvent[1]) | int(pointerEvent[2])<<8;
+                    const int y=int(pointerEvent[3]) | int(pointerEvent[4])<<8;
+                    RECT client{};
+                    if (wcscmp(args,L"--verify") || IsWindowVisible(win) || GetParent(win) ||
+                        !input.audio.focused || !GetClientRect(win,&client) ||
+                        x>=client.right || y>=client.bottom || x>32767 || y>32767 ||
+                        (input.dragging && !pointerHeld) || phase>2 ||
+                        (phase==1 && pointerHeld) || (phase==2 && !pointerHeld)) return 17;
+                    if (phase) pointerHeld=phase==1;
+                    const UINT message=phase==1 ? WM_LBUTTONDOWN : phase==2 ? WM_LBUTTONUP : WM_MOUSEMOVE;
+                    SendMessageW(win,message,pointerHeld ? MK_LBUTTON : 0,MAKELPARAM(x,y));
+                    // Report the window procedure's actual drag and pending
+                    // actions. The next T command reports the consumed mask.
+                    std::cerr<<"POINTER phase="<<phase<<" x="<<x<<" y="<<y
+                             <<" dragging="<<int(input.dragging)<<" drag="<<input.drag
+                             <<" taps="<<input.taps<<" originX="<<input.origin.x
+                             <<" originY="<<input.origin.y<<"\n";
+                    break;
+                }
                 case 'J':
+                    if (pointerHeld) return 17;
                     SendMessageW(win,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(width/2,height/2));
                     SendMessageW(win,WM_MOUSEMOVE,MK_LBUTTON,MAKELPARAM(width/4,height/2));
                     SendMessageW(win,WM_LBUTTONUP,0,MAKELPARAM(width/4,height/2));
                     break;
                 case 'H':
+                    if (pointerHeld) return 17;
                     SendMessageW(win,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(width-20,20));
                     SendMessageW(win,WM_LBUTTONUP,0,MAKELPARAM(width-20,20));
                     break;
@@ -862,7 +895,11 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
 #endif
                 case 'S': SendMessageW(win,WM_KEYDOWN,VK_SPACE,0); break;
                 case '2': SendMessageW(win,WM_KEYDOWN,'2',0); break;
-                case 'L': SendMessageW(win,WM_LBUTTONDOWN,MK_LBUTTON,0); break;
+                case 'L':
+#ifdef BE_PROJECT_SPRITES
+                    if (pointerHeld) return 17;
+#endif
+                    SendMessageW(win,WM_LBUTTONDOWN,MK_LBUTTON,0); break;
                 case 'R': SendMessageW(win,WM_RBUTTONDOWN,MK_RBUTTON,0); break;
                 case 'W':
                     for (int i=0; i<600 && audio.reap(); ++i) Sleep(10);
@@ -994,6 +1031,15 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
             if (token == 'B') { remaining = 120; start = Clock::now(); }
 #ifdef BE_PROJECT_SPRITES
             if (token == 'U') remaining=120; // 120 draws at 8 fixed ticks each.
+            if (token == 'M') {
+                if (wcscmp(args,L"--verify")) return 17;
+                DWORD offset=0;
+                while (offset<sizeof(pointerEvent)) {
+                    if (!ReadFile(GetStdHandle(STD_INPUT_HANDLE),pointerEvent+offset,
+                                  DWORD(sizeof(pointerEvent))-offset,&n,nullptr) || !n) return 17;
+                    offset+=n;
+                }
+            }
 #endif
             if (token == 'T' && (!ReadFile(GetStdHandle(STD_INPUT_HANDLE),&probeNs,8,&n,nullptr) || n!=8)) return 14;
 #ifdef BE_PROJECT_GAME

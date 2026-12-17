@@ -1,4 +1,4 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # End-to-end probe of an official gameplay project. Real native EXE and DLLs,
 # one hidden HWND, no install, no global input and no shared profile.
 param([Parameter(Mandatory)][string]$Project,[switch]$Particles)
@@ -6,10 +6,18 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/read-frame.ps1"
 $root=(Get-Item "$PSScriptRoot/../..").FullName
-$profile=[IO.Directory]::CreateDirectory("$root/build/graph-preview/$([guid]::NewGuid().ToString('N'))").FullName
+. "$root/scripts/guard.ps1"
+$sessionId=[guid]::NewGuid().ToString('N')
+$session=(New-Item -ItemType Directory -Path "$root/build/graph-preview/$sessionId").FullName
+$marker="$session/.be-reload-owner"
+[IO.File]::WriteAllText($marker,$sessionId)
+$dir=[IO.Directory]::CreateDirectory("$session/proof").FullName
+$native="$session/native"
+$lease=New-BeRunCache
+$released=$true
+try {
+$profile=$lease.FullName
 $work=[IO.Directory]::CreateDirectory("$profile/project").FullName
-$dir=[IO.Directory]::CreateDirectory("$profile/proof").FullName
-$native="$profile/native"
 "Reload evidence=$dir"
 $projectPath=(Get-Item -LiteralPath $Project).FullName
 foreach ($item in 'src','assets','player.settings.json','game.settings.json','blackengine.project.json') {
@@ -174,8 +182,10 @@ $start=[Diagnostics.ProcessStartInfo]::new($exe,'--verify')
 $start.Environment['LOCALAPPDATA']=$profile
 $start.UseShellExecute=$false
 $start.CreateNoWindow=$true
+$start.KillOnParentExit=$true
 $start.RedirectStandardInput=$start.RedirectStandardOutput=$start.RedirectStandardError=$true
 $proc=[Diagnostics.Process]::Start($start)
+$released=$false
 $trace=$proc.StandardError.ReadToEndAsync()
 try {
     $null=Read-Frame open 0 -Png:$Particles
@@ -257,9 +267,36 @@ try {
     $times | ConvertTo-Json | Set-Content "$dir/timing.json"
     "Reload verified: $($meta.template) pid=$($proc.Id) readbacks=$($metrics.Count) evidence=$dir"
 } finally {
-    if (!$proc.HasExited) { $proc.Kill(); $proc.WaitForExit() }
+    if (!$proc.HasExited) { $proc.Kill($true) }
+    $released=$proc.WaitForExit(5000)
+    if (!$released -or !$trace.Wait(5000)) { throw 'Reload probe shutdown timed out' }
     $trace.GetAwaiter().GetResult() | Set-Content "$dir/renderer.txt"
     $metrics | ConvertTo-Json -Depth 4 | Set-Content "$dir/frames.json"
     $key.Dispose()
     $proc.Dispose()
+}
+} finally {
+    if ($released) {
+        Close-BeRunCache $lease
+        # Only this run's known generated files are disposable. Retain the
+        # evidence and leave any unknown or linked directory untouched.
+        if ([IO.Directory]::Exists($native) -and
+            !(Get-Item -LiteralPath "$root/build" -Force).LinkType -and
+            !(Get-Item -LiteralPath "$root/build/graph-preview" -Force).LinkType -and
+            !(Get-Item -LiteralPath $session -Force).LinkType -and
+            !(Get-Item -LiteralPath $native -Force).LinkType -and
+            !(Get-Item -LiteralPath $marker -Force).LinkType -and
+            [IO.File]::ReadAllText($marker) -ceq $sessionId) {
+            foreach ($item in Get-ChildItem -LiteralPath $native -Force -File) {
+                if ($item.Name -cmatch '^(LivePlayer\.exe|game-[0-9]+\.dll|code\.(status|ready)|source\.json|compile\.lock|temp)$' -and
+                    (!$item.LinkType -or $item.LinkType -eq 'HardLink')) {
+                    Remove-Item -LiteralPath $item.FullName -Force
+                }
+            }
+            if (![IO.Directory]::GetFileSystemEntries($native).Length) { [IO.Directory]::Delete($native) }
+        }
+    } else {
+        $lease.Lease.Dispose()
+        Write-Warning 'Deferred reload cleanup after a shutdown failure'
+    }
 }

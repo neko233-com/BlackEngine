@@ -1,6 +1,7 @@
 #requires -Version 7.7
 # This is a source compatibility check. Never launch editor/src/main.wang here.
-param([string]$Wang=$env:WANG_EXE,[switch]$Replay,[string]$TraceDir,[switch]$Units,[switch]$Matrix,[switch]$Storage,[switch]$Mesh,[switch]$WaveBudget)
+param([string]$Wang=$env:WANG_EXE,[switch]$Replay,[string]$TraceDir,[switch]$Units,[switch]$Matrix,[switch]$Storage,[switch]$Mesh,[switch]$WaveBudget,
+    [string]$PlanProject,[string]$PlanGroup,[string]$CanvasAsset,[string]$CanvasSteps)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/resolve-compiler.ps1"
@@ -12,6 +13,13 @@ if($TraceDir){
     $Replay=$true
     $TraceDir=[IO.Path]::GetFullPath($TraceDir,$PWD.Path)
     if(Test-Path -LiteralPath $TraceDir){throw 'Use a new directory for the contract traces'}
+}
+if($PlanProject -or $PlanGroup -or $CanvasAsset -or $CanvasSteps){
+    if(!$PlanProject -or !$PlanGroup -or !$CanvasAsset -or !$CanvasSteps -or !$TraceDir -or $Matrix){
+        throw 'Specify PlanProject, PlanGroup, CanvasAsset, CanvasSteps and a fresh TraceDir. Plans use 1920x1080.'
+    }
+    . "$PSScriptRoot/canvas-plan.ps1"
+    $plan=Read-CanvasPlan $PlanProject $PlanGroup $CanvasAsset $CanvasSteps
 }
 function Copy-ReviewedUnits([string]$app){
     $source="$editor/tests"
@@ -139,10 +147,63 @@ function New-MeshFixture([string]$folder){
     [IO.File]::WriteAllText("$folder/Pyramid.clip","0,0,0,0,0`n0,1,0,0,0")
     [IO.File]::WriteAllText("$folder/Rejected.obj","v 1 2 3`nf 1 2 7")
 }
+function Invoke-CanvasStorageCases([string]$Base,[string]$Exe){
+    $good="$Base/Canvas QA 临时工程"
+    $folder="$good/assets/UI/HUD"
+    $saved="$folder/Station.canvas"
+    [void][IO.Directory]::CreateDirectory($folder)
+    $text="BECANVAS1`t32`t20`t4`t123456`r`nbutton`t-1`t1`t2`t20`t10`tABCDEF`t-`r`n"
+    [IO.File]::WriteAllText($saved,$text,[Text.UTF8Encoding]::new($false))
+    $hash=(Get-FileHash -LiteralPath $saved -Algorithm SHA256).Hash
+    Invoke-BeProcess $Exe @($good) 45
+    if((Get-FileHash -LiteralPath $saved).Hash -ne $hash -or
+        @(Get-ChildItem -LiteralPath $good -Force -Recurse).Count -ne 4){
+        throw 'Canvas round trip changed the original bytes or left extra entries'
+    }
+    foreach($case in 'missing-folder','missing-file','empty','invalid','oversize','encoding','hardlink','junction'){
+        $root="$Base/canvas-$case"
+        $path="$root/assets/UI/HUD/Station.canvas"
+        [void][IO.Directory]::CreateDirectory("$root/assets")
+        if($case -notin 'missing-folder','junction'){[void][IO.Directory]::CreateDirectory("$root/assets/UI/HUD")}
+        try {
+            switch($case){
+                'empty' {[IO.File]::WriteAllText($path,'')}
+                'invalid' {[IO.File]::WriteAllText($path,$text.Replace('button','script'))}
+                'oversize' {[IO.File]::WriteAllText($path,('x'*32769))}
+                'encoding' {[IO.File]::WriteAllBytes($path,[byte[]](0xff,0xfe,0x80))}
+                'hardlink' {New-Item -ItemType HardLink -Path $path -Target $saved | Out-Null}
+                'junction' {New-Item -ItemType Junction -Path "$root/assets/UI" -Target "$good/assets/UI" | Out-Null}
+            }
+            $missing=$case -in 'missing-folder','missing-file'
+            if(!$missing){$before=(Get-FileHash -LiteralPath $path).Hash}
+            Invoke-BeProcess $Exe @($root,'reject') 30
+            if((Get-FileHash -LiteralPath $saved).Hash -ne $hash -or
+                (!$missing -and (Get-FileHash -LiteralPath $path).Hash -ne $before)){
+                throw "Rejected canvas changed source bytes for $case"
+            }
+            if($case -eq 'missing-folder'){
+                if(@(Get-ChildItem -LiteralPath "$root/assets" -Force).Count){throw 'Canvas recreated an absent folder'}
+            }else{
+                $expected=if($missing){0}else{1}
+                if(@(Get-ChildItem -LiteralPath "$root/assets/UI/HUD" -Force).Count -ne $expected){
+                    throw "Canvas created unexpected files for $case"
+                }
+            }
+            if(Test-Path -LiteralPath "$root/Editor"){throw "Canvas touched editor metadata for $case"}
+        } finally {
+            # Release only the fixture links, before the run lease sweep.
+            if($case -eq 'junction' -and [IO.Directory]::Exists("$root/assets/UI")){
+                [IO.Directory]::Delete("$root/assets/UI")
+            }
+            if($case -eq 'hardlink'){[IO.File]::Delete($path)}
+        }
+    }
+}
 function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$clientH=1080){
-    $expected='variables','themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality','waveform','invalidwav','mono','orbit','rootmotion','canvastilt','groups','grouped','placement','layoutsteps','meters','designer','tracks'
+    $expected='variables','themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality','waveform','invalidwav','mono','orbit','rootmotion','canvastilt','canvasdesign','groups','grouped','placement','layoutsteps','meters','designer','tracks'
     $snapshot=$null
-    if($Sprites){$expected='atlas','night','builtin','sound','geometry','wireframe','canvasortho','tools','noaudio','builder','emptytracks'}
+    $canvasReport=$null
+    if($Sprites){$expected='atlas','night','builtin','sound','geometry','wireframe','canvasortho','canvaslayout','tools','noaudio','builder','emptytracks'}
     $frame=0;$events=0;$passed=$false;$phase='idle'
     $draw=[Collections.Generic.List[string]]::new()
     $hits=[Collections.Generic.List[string]]::new()
@@ -150,6 +211,14 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
         if($phase -eq 'idle'){
             if($passed){throw 'Unexpected output after replay completion'}
             if($line -cmatch '^@event '){$events++}
+            elseif($line -cmatch '^@canvas (.+)$' -and !$canvasReport){
+                $canvasReport=$Matches[1]
+                $data=ConvertFrom-Json -InputObject $canvasReport
+                if($data.dirty -or $data.conflict -or $data.error -or $data.reloads -ne 1 -or $data.layers -ne 18 -or
+                   $data.textureHash -cnotmatch '^-?[0-9]+$' -or $data.gesture -or $data.undo -or $data.redo){
+                    throw "Bad canvas reload state $canvasReport"
+                }
+            }
             elseif($line -cmatch '^@state (.+)$' -and !$snapshot -and $frame -eq $expected.Count){
                 $snapshot=$Matches[1]
                 $state=ConvertFrom-Json -InputObject $snapshot
@@ -176,8 +245,13 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
         }elseif($line -ceq '@end'){
             if($draw.Count -lt 60 -or $draw[0] -cne "size`t$clientW`t$clientH" -or $hits.Count -lt 15){throw "Incomplete frame: $name"}
             if($name -in 'canvasortho','canvastilt'){
-                foreach($action in 'preview','ortho','perspective','cover','reset','reload','close'){
+                foreach($action in 'preview','ortho','perspective','cover','reset','reload','close','edit'){
                     if(!($hits -cmatch "^canvas:$action\t")){throw "Missing canvas control $action"}
+                }
+            }
+            if($name -in 'canvasdesign','canvaslayout'){
+                foreach($action in 'save','close','undo','board','pan','snap','row:9','field:x','field:color','field:radius'){
+                    if(!($hits -cmatch "^cd:$action\t")){throw "Missing designer control $action"}
                 }
             }
             if($name -eq 'layoutsteps' -and (!($hits -cmatch '^pick12\t') -or !($draw -cmatch '\tCtrl\+Alt\+Y$'))){
@@ -277,11 +351,12 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
             $hits.Add($line)
         }
     }
-    if(!$snapshot -or !$passed -or !$events -or $frame -ne $expected.Count -or $phase -ne 'idle'){throw 'Incomplete headless replay'}
+    if(!$snapshot -or !$canvasReport -or !$passed -or !$events -or $frame -ne $expected.Count -or $phase -ne 'idle'){throw 'Incomplete headless replay'}
     if($TraceDir){
         $output=$TraceDir
         if($clientW -ne 1920){$output=Join-Path $TraceDir "${clientW}x${clientH}"}
         if(!$Sprites){[void](New-Item -ItemType Directory -Path $output)}
+        [IO.File]::WriteAllText("$output/$template.canvas.jsonl",$canvasReport+"`n")
         [IO.File]::WriteAllText("$output/$template.jsonl",$snapshot+"`n")
         foreach ($name in $expected) {
             Copy-Item -LiteralPath "$base/$name.tsv","$base/$name.hits.tsv" -Destination $output
@@ -327,6 +402,7 @@ entry = "src/gui.wang"
     if($Storage){
         [void][IO.Directory]::CreateDirectory("$app/tests")
         Copy-Item -LiteralPath "$editor/tests/panel_storage.wang" -Destination "$app/tests"
+        Copy-Item -LiteralPath "$editor/tests/canvas_storage.wang" -Destination "$app/tests"
         Copy-Item -LiteralPath "$editor/tests/layout_storage.wang" -Destination "$app/tests"
         Copy-Item -LiteralPath "$editor/tests/layout_storage.ps1" -Destination $base
     }
@@ -340,6 +416,8 @@ entry = "src/gui.wang"
             Invoke-BeProcess "$base/meshcheck/BlackEngine-Editor.exe" @() 45
         }
         if($Storage){
+            Invoke-BeProcess $Wang @('build-bin','tests/canvas_storage.wang','--backend','native','--no-plugins','-o',"$base/canvastest") 240
+            Invoke-CanvasStorageCases $base "$base/canvastest/BlackEngine-Editor.exe"
             Invoke-BeProcess $Wang @('build-bin','tests/panel_storage.wang','--backend','native','--no-plugins','-o',"$base/paneltest") 180
             $panelExe="$base/paneltest/BlackEngine-Editor.exe"
             $panelRoot="$base/Panel QA 临时工程"
@@ -423,6 +501,10 @@ entry = "src/gui.wang"
     '{}' | Set-Content -LiteralPath "$project/assets/game.graph.json"
     '// replay fixture only' | Set-Content -LiteralPath "$project/src/main.wang"
     Copy-Item -LiteralPath "$fixture/main.scene" -Destination "$project/assets/main.scene"
+    if($PlanProject){
+        Invoke-CanvasPlan $plan $base $project $TraceDir
+        return
+    }
     $sprites="$base/sprites"
     & "$editor/../tools/templates.ps1" -Action Create -Id demo2d -Project $sprites -ScenePreset gameplay | Out-Null
     'temporary EditorReplay fixture' | Set-Content -LiteralPath "$sprites/replay-only.txt"

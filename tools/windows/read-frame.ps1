@@ -1,9 +1,30 @@
 # Shared hidden HWND transport and GPU pixel/state evidence for Windows game probes.
-function Read-Frame([string]$Tag, [byte]$Command = 43, [long]$ElapsedNs=-1, [byte]$VirtualKey=0, [switch]$Press,[switch]$Png) {
+function Read-Frame([string]$Tag, [byte]$Command = 43, [long]$ElapsedNs=-1, [byte]$VirtualKey=0, [switch]$Press,[switch]$Png,
+                    [ValidateSet('Move','Down','Up')][string]$Pointer,$X,$Y) {
     $watch = [Diagnostics.Stopwatch]::StartNew()
+    $point = $PSBoundParameters.ContainsKey('Pointer')
+    if ($point) {
+        foreach ($other in 'Command','ElapsedNs','VirtualKey','Press') {
+            if ($PSBoundParameters.ContainsKey($other)) { throw "Pointer cannot be combined with $other" }
+        }
+        # Accept only integer pixel coordinates. Casting a float to [int]
+        # would silently round it, potentially selecting another control.
+        if (!$PSBoundParameters.ContainsKey('X') -or !$PSBoundParameters.ContainsKey('Y') -or
+            [string]$X -cnotmatch '\A[0-9]{1,5}\z' -or [string]$Y -cnotmatch '\A[0-9]{1,5}\z' -or
+            [int]$X -ge $frameWidth -or [int]$Y -ge $frameHeight -or [int]$X -gt 32767 -or [int]$Y -gt 32767) {
+            throw 'Pointer requires integer X and Y inside the client area'
+        }
+        $phase = @{Move=0;Down=1;Up=2}[$Pointer]
+        $packet = [byte[]]@(77,$phase,([int]$X -band 255),([int]$X -shr 8),([int]$Y -band 255),([int]$Y -shr 8))
+        $pipe = $proc.StandardInput.BaseStream
+        $pipe.Write($packet,0,$packet.Length)
+        $pipe.Flush()
+    } elseif ($Command -eq 77 -or $PSBoundParameters.ContainsKey('X') -or $PSBoundParameters.ContainsKey('Y')) {
+        throw 'Use -Pointer Move|Down|Up -X N -Y N for a pointer command'
+    }
     if ($ElapsedNs -ge 0) { $Command=84 }
     if ($VirtualKey) { $Command=75 }
-    if ($Command) {
+    if (!$point -and $Command) {
         $pipe=$proc.StandardInput.BaseStream
         $pipe.WriteByte($Command)
         if ($VirtualKey) { $pipe.Write([byte[]]@($VirtualKey,[byte]$Press.IsPresent),0,2) }
@@ -16,6 +37,7 @@ function Read-Frame([string]$Tag, [byte]$Command = 43, [long]$ElapsedNs=-1, [byt
     $proc.Refresh()
     $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($frame))
     $metrics.Add([ordered]@{ tag=$Tag; pid=$proc.Id; ms=$watch.ElapsedMilliseconds; privateBytes=$proc.PrivateMemorySize64; sha256=$hash })
+    if ($point) { $metrics[-1].pointer=[ordered]@{phase=$phase;x=[int]$X;y=[int]$Y} }
     if ($Png -or $Tag -in 'base','neutral','updated','scene','cooked','texture','texture-reset','texture-offline-restart',
         'behavior-main','behavior-primary','behavior-night','behavior-cold','behavior-secondary','behavior-timeout',
         'model-tick','model-primary','model-night','model-offline','model-geometry','model-restore',

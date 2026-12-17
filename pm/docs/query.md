@@ -42,6 +42,7 @@ if ($page.rows.Count -gt 0) {
 | `history` | 每行有 `revisionName`、`decision`、`taskIds`，历史 ID 可以指向已删除任务 |
 | `coordination` | 直接返回范围冲突、改版影响和交接诊断。明细受限时检查 `truncated` 以及各项总数 |
 | `economy` | 直接返回经济循环诊断。检查 `balanced` 和 `issueCount` 判断问题，`ok` 仅表示查询成功 |
+| `acceptance` | [分组验收](acceptance.md)。按 `--group` 筛选，`--results` 提供外测结果，检查 `ready` 与全清单 `allReady`。不接受 `--since`、分页或写事务 |
 
 `tasks`、`assets`、`flows`、`history` 共用 `rows` 数组和 `total`、`offset`、`limit` 三个分页字段。按源表顺序返回，先筛选再分页，`total` 为全部匹配行数。命令行偏移从 0 起，最大 65536，每页 1 到 64 行，默认 16。越过末尾或 ID 无匹配时返回空数组。摘要与诊断不接受命令行分页。
 

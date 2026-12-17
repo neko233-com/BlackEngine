@@ -3,10 +3,8 @@
 // Frozen contract: docs/interface-lock.md section 4.4.
 //   batch_new / batch_begin / batch_quad / batch_flush / batch_stats
 //
-// Merging rule (UI framework batch, vertex tint): a draw call starts only when the
-// atlas id changes (or, later, a clip rect changes). Per-widget tint rides on
-// the vertex color (`UiVertex.color`) instead of splitting a batch per solid
-// color — one atlas can hold differently colored quads in a single call.
+// Merge adjacent draws with equal atlas and blend mode. Per-widget tint
+// and alpha ride on vertices. Never sort, since draw order affects blending.
 // dirty=false skips the whole rebuild: no regrouping, no re-raster, cached
 // call count returned.
 
@@ -21,12 +19,14 @@ pub class UiVertex {
     u: float64;
     v: float64;
     color: int64;
+    alpha: int64;
 }
 
 pub class DrawBatch {
     atlas_id: int64;
-    start: int64;
-    count: int64;
+    start: int64; // first vertex
+    count: int64; // number of vertices
+    additive: bool;
 }
 
 class _Quad {
@@ -37,6 +37,8 @@ class _Quad {
     color: int64;
     atlas_id: int64;
     glyph: int64; // -1 solid; >=0 glyph atlas index
+    alpha: int64;
+    additive: bool;
 }
 
 pub class BatchBuilder {
@@ -48,13 +50,19 @@ pub class BatchBuilder {
     atlas: text.GlyphAtlas;
     geom_calls: int64;
     text_calls: int64;
+    vertex_pool: List<UiVertex>;
+    quad_pool: List<_Quad>;
+    batch_pool: List<DrawBatch>;
 }
 
 pub fn batch_new() -> BatchBuilder {
-    return new BatchBuilder { verts: List.New(), batches: List.New(), dirty: false, rebuilds: 0, quads: List.New(), atlas: text.glyph_atlas_new(), geom_calls: 0, text_calls: 0 };
+    return new BatchBuilder { verts: List.New(), batches: List.New(), dirty: false, rebuilds: 0,
+        quads: List.New(), atlas: text.glyph_atlas_new(), geom_calls: 0, text_calls: 0,
+        vertex_pool: List.New(), quad_pool: List.New(), batch_pool: List.New() };
 }
 
-// Marks dirty and clears all accumulated geometry.
+// Public lists contain only the current frame. Their elements are borrowed
+// from independent high-water pools and may change after the next begin.
 pub fn batch_begin(b: BatchBuilder) {
     b.verts.Clear();
     b.batches.Clear();
@@ -62,49 +70,59 @@ pub fn batch_begin(b: BatchBuilder) {
     b.dirty = true;
 }
 
-fn push_vert(b: BatchBuilder, x: float64, y: float64, u: float64, v: float64, color: int64) {
-    b.verts.Push(new UiVertex { x: x, y: y, u: u, v: v, color: color });
+fn push_vert(b: BatchBuilder, x: float64, y: float64, u: float64, v: float64, color: int64, alpha: int64) {
+    let index = b.verts.Len();
+    if index == b.vertex_pool.Len() {
+        b.vertex_pool.Push(new UiVertex { x: x, y: y, u: u, v: v, color: color, alpha: alpha });
+    }
+    let p = b.vertex_pool.Get(index as int32);
+    p.x = x; p.y = y; p.u = u; p.v = v; p.color = color; p.alpha = alpha;
+    b.verts.Push(p);
+}
+
+fn submit(b: BatchBuilder, x: float64, y: float64, w: float64, h: float64,
+          color: int64, atlas_id: int64, alpha: int64, additive: bool, glyph: int64) {
+    let index = b.quads.Len();
+    if index == b.quad_pool.Len() {
+        b.quad_pool.Push(new _Quad { x: x, y: y, w: w, h: h, color: color,
+            atlas_id: atlas_id, glyph: glyph, alpha: alpha, additive: additive });
+    }
+    let q = b.quad_pool.Get(index as int32);
+    q.x = x; q.y = y; q.w = w; q.h = h; q.color = color;
+    q.atlas_id = atlas_id; q.glyph = glyph; q.alpha = alpha; q.additive = additive;
+    let x1 = x + w;
+    let y1 = y + h;
+    push_vert(b, x, y, 0.0, 0.0, color, alpha);
+    push_vert(b, x1, y, 1.0, 0.0, color, alpha);
+    push_vert(b, x1, y1, 1.0, 1.0, color, alpha);
+    push_vert(b, x, y1, 0.0, 1.0, color, alpha);
+    b.quads.Push(q);
+}
+
+pub fn batch_tinted_quad(b: BatchBuilder, x: float64, y: float64, w: float64, h: float64,
+                         color: int64, atlas_id: int64, alpha: int64, additive: bool) {
+    if alpha <= 0 { return; }
+    submit(b, x, y, w, h, color, atlas_id, Math.Imin(alpha, 255), additive, -1);
 }
 
 pub fn batch_quad(b: BatchBuilder, x: float64, y: float64, w: float64, h: float64, color: int64, atlas_id: int64) {
-    let x1 = x + w;
-    let y1 = y + h;
-    push_vert(b, x, y, 0.0, 0.0, color);
-    push_vert(b, x1, y, 1.0, 0.0, color);
-    push_vert(b, x1, y1, 1.0, 1.0, color);
-    push_vert(b, x, y1, 0.0, 1.0, color);
-    b.quads.Push(new _Quad { x: x, y: y, w: w, h: h, color: color, atlas_id: atlas_id, glyph: -1 });
+    submit(b, x, y, w, h, color, atlas_id, 255, false, -1);
 }
 
 // A glyph quad: the source is the baked GlyphAtlas cell `glyph`; tint rides on
 // the vertex color. Same atlas_id (-1) as solid quads so the whole screen folds
 // into one merged batch.
 pub fn batch_glyph_quad(b: BatchBuilder, x: float64, y: float64, w: float64, h: float64, color: int64, glyph: int64) {
-    let x1 = x + w;
-    let y1 = y + h;
-    push_vert(b, x, y, 0.0, 0.0, color);
-    push_vert(b, x1, y, 1.0, 0.0, color);
-    push_vert(b, x1, y1, 1.0, 1.0, color);
-    push_vert(b, x, y1, 0.0, 1.0, color);
-    b.quads.Push(new _Quad { x: x, y: y, w: w, h: h, color: color, atlas_id: -1, glyph: glyph });
-}
-
-fn unpack(color: int64) -> [int64] {
-    let r = color / 65536 % 256;
-    let g = color / 256 % 256;
-    let bl = color % 256;
-    return [r, g, bl];
+    submit(b, x, y, w, h, color, -1, 255, false, glyph);
 }
 
 // Opaque fast path: clip once, then write each row span straight into the RGB
 // buffer. No per-pixel boundary test, no alpha blend, no redundant index
-// recompute. Transparent / atlas-blit paths are [planned]; the software path
-// here fills the solid tint.
+// recompute. Alpha and additive draws use integer RGB8 with nearest rounding.
 fn raster_solid(img: image.Image, q: _Quad) {
-    let rgb = unpack(q.color);
-    let r = rgb[0];
-    let g = rgb[1];
-    let bl = rgb[2];
+    let r = q.color / 65536 % 256;
+    let g = q.color / 256 % 256;
+    let bl = q.color % 256;
 
     let x0f = q.x;
     let y0f = q.y;
@@ -134,6 +152,27 @@ fn raster_solid(img: image.Image, q: _Quad) {
     let buf = img.rgb;
     let w = img.w;
     var y: int64 = y0;
+    if q.additive || q.alpha < 255 {
+        // Straight alpha over an opaque destination. Additive retains the
+        // entire destination; both paths round only once per component.
+        var keep = 255 - q.alpha;
+        if q.additive { keep = 255; }
+        let sr = r * q.alpha + 127;
+        let sg = g * q.alpha + 127;
+        let sb = bl * q.alpha + 127;
+        while y < y1 {
+            var k = ((y * w + x0) * 3) as int32;
+            let end = ((y * w + x1) * 3) as int32;
+            while k < end {
+                buf.Set(k, Math.Imin(255, (buf.Get(k) * keep + sr) / 255));
+                buf.Set(k + 1, Math.Imin(255, (buf.Get(k + 1) * keep + sg) / 255));
+                buf.Set(k + 2, Math.Imin(255, (buf.Get(k + 2) * keep + sb) / 255));
+                k += 3;
+            }
+            y += 1;
+        }
+        return;
+    }
     while y < y1 {
         var base = (y * w + x0) * 3;
         var x: int64 = x0;
@@ -151,11 +190,9 @@ fn raster_solid(img: image.Image, q: _Quad) {
 // Glyph blit: sample the baked atlas cell; ink pixels take the vertex tint,
 // transparent pixels keep the framebuffer. 5x7 source at size 1.
 fn raster_glyph(img: image.Image, b: BatchBuilder, q: _Quad) {
-    let rgb = unpack(q.color);
-    let r = rgb[0];
-    let g = rgb[1];
-    let bl = rgb[2];
-    let colp = [1, 2, 4, 8, 16];
+    let r = q.color / 65536 % 256;
+    let g = q.color / 256 % 256;
+    let bl = q.color % 256;
     let buf = img.rgb;
     let w = img.w;
     let h = img.h;
@@ -166,8 +203,10 @@ fn raster_glyph(img: image.Image, b: BatchBuilder, q: _Quad) {
     while rr < 7 {
         let row = text.atlas_glyph_row(b.atlas, q.glyph, rr);
         var c: int64 = 0;
+        var divisor: int64 = 16;
         while c < 5 {
-            let bit = (row / colp[(4 - c) as int32]) % 2;
+            let bit = (row / divisor) % 2;
+            divisor = divisor / 2;
             if bit == 1 {
                 let px = ox + c;
                 let py = oy + rr;
@@ -211,10 +250,10 @@ pub fn batch_flush(b: BatchBuilder, img: image.Image) -> int64 {
         var has_solid: bool = false;
         var has_glyph: bool = false;
         var j: int64 = i;
-        // Merge the whole same-atlas run; tint stays per-vertex, no color split.
+        // Keep painter's order, even when a previous run used the same atlas.
         while j < n {
             let next = b.quads.Get(j as int32);
-            if next.atlas_id != atlas {
+            if next.atlas_id != atlas || next.additive != q.additive {
                 break;
             }
             if next.glyph >= 0 {
@@ -224,8 +263,13 @@ pub fn batch_flush(b: BatchBuilder, img: image.Image) -> int64 {
             }
             j += 1;
         }
-        let count = j - i;
-        b.batches.Push(new DrawBatch { atlas_id: atlas, start: i, count: count * 4 });
+        let index = b.batches.Len();
+        if index == b.batch_pool.Len() {
+            b.batch_pool.Push(new DrawBatch { atlas_id: atlas, start: i * 4, count: (j - i) * 4, additive: q.additive });
+        }
+        let run = b.batch_pool.Get(index as int32);
+        run.atlas_id = atlas; run.start = i * 4; run.count = (j - i) * 4; run.additive = q.additive;
+        b.batches.Push(run);
         if has_solid {
             b.geom_calls += 1;
         }

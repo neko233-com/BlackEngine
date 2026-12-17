@@ -42,12 +42,15 @@ if ($RunChild) {
 }
 
 function Get-Wang {
+    # The pinned workflows executable has no build-cpp command. Only
+    # generated native hosts and reload DLLs need the emitter toolchain.
+    param([switch]$CppEmitter)
     if ($env:WANG_EXE) {
         if (!(Test-Path -LiteralPath $env:WANG_EXE -PathType Leaf)) { throw "Invalid WANG_EXE: $env:WANG_EXE" }
         return (Get-Item -LiteralPath $env:WANG_EXE).FullName
     }
     $workflows = Join-Path $PSScriptRoot '../build/toolchain/workflows/wang.exe'
-    if (Test-Path -LiteralPath $workflows -PathType Leaf) {
+    if (!$CppEmitter -and (Test-Path -LiteralPath $workflows -PathType Leaf)) {
         if ((Get-FileHash -LiteralPath $workflows -Algorithm SHA256).Hash -ne '141377185BDE008133C7BC79DAC8CFB88EB133962FA32C8B6D044CF70034002B') {
             throw 'Workflow compiler hash mismatch. Select a trusted compiler with WANG_EXE.'
         }

@@ -61,7 +61,7 @@ function Check-Generation {
 }
 Check-Generation
 . "$PSScriptRoot/windows/msvc.ps1"
-$wang=Get-Wang
+$wang=Get-Wang -CppEmitter
 $temp=[IO.Directory]::CreateTempSubdirectory('be-code-')
 $stage=$temp.FullName
 $timer=[Diagnostics.Stopwatch]::StartNew()

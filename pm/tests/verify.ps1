@@ -20,6 +20,7 @@ try{
     $reports="$($lease.FullName)/reports"
     Invoke-BeProcess (Get-Command node.exe).Source @('--test',"$PSScriptRoot/web.test.mjs","$PSScriptRoot/patch.test.mjs") 45
     & "$PSScriptRoot/cli.ps1" -ExportDir $reports -OfflineUI:$OfflineUI
+    & "$PSScriptRoot/acceptance.ps1"
     & "$PSScriptRoot/pivots.ps1"
     & "$PSScriptRoot/concurrent.ps1"
 }finally{Close-BeRunCache $lease}

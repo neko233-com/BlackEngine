@@ -4,6 +4,8 @@ import gui;
 import "host.wang" as host;
 import "panel_manifest.wang" as manifest;
 import "project_board.wang" as board;
+import "browser.wang" as browser;
+import "../../src/ui/canvas_asset.wang" as canvas_asset;
 @version("1")
 
 pub class Snapshot {ok:bool;missing:bool;text:string;error:string;}
@@ -30,7 +32,9 @@ fn pin(handles:List<ptr>,path:string,buf:ptr)->bool{
     return n>0 && n<4096 && gui.from_utf16(buf).ToLower()=="\\\\?\\"+path.ToLower();
 }
 fn raw(path:string)->string{
-    let blob=host.bounded_snapshot(path,65536,true,1);
+    var limit:int64=65536;
+    if(path.ToLower().EndsWith(".canvas")){limit=32768;}
+    let blob=host.bounded_snapshot(path,limit,true,1);
     if(Ptr.IsNull(blob.data)){return "";}
     let text=host.decode_text(blob,true);
     Ptr.Free(blob.data);
@@ -104,7 +108,7 @@ fn write(path:string,expected:string,text:string,buf:ptr)->bool{
     Ptr.CallI32(k("CloseHandle"),h);Ptr.Free(data);
     return ok;
 }
-fn locked(handles:List<ptr>,buf:ptr,project:string,folder:string,path:string,
+fn locked(handles:List<ptr>,buf:ptr,project:string,folder:string,path:string,asset:string,
           writing:bool,expected:string,text:string)->Snapshot{
     var i:int32=3;
     while(i<project.Len()){
@@ -114,6 +118,7 @@ fn locked(handles:List<ptr>,buf:ptr,project:string,folder:string,path:string,
         i+=1;
     }
     if(!pin(handles,project,buf)){return failed("Cannot lock project directory");}
+    if(asset!=""){return locked_canvas(handles,buf,project,path,asset,writing,expected,text);}
     if(host.absent(folder)){
         if(!writing){return found("");}
         if(expected!=""){return failed("Editor document was removed");}
@@ -130,7 +135,42 @@ fn locked(handles:List<ptr>,buf:ptr,project:string,folder:string,path:string,
     if(!write(path,expected,text,buf)){return failed("Cannot commit Editor document or file changed");}
     return found(text);
 }
-fn access(root:string,writing:bool,expected:string,text:string,production:bool)->Snapshot{
+// FindFirstFileW returns the stored long name. Reject alternate casing and
+// DOS short names for every asset component, including the filename itself.
+fn exact_entry(path:string,part:string,buf:ptr)->bool{
+    let name=gui.to_utf16(path);
+    let h=Ptr.CallPtr(k("FindFirstFileW"),name,buf);
+    Ptr.Free(name);
+    let slot=Ptr.Add(buf,608);
+    Ptr.StorePtr(slot,h);
+    if(Ptr.LoadI64(slot)==-1 || Ptr.CallI32(k("FindClose"),h)==0){return false;}
+    return Ptr.LoadI32(buf)/1024%2==0 && gui.from_utf16(Ptr.Add(buf,44))==part;
+}
+fn locked_canvas(handles:List<ptr>,buf:ptr,project:string,path:string,relative:string,
+                 writing:bool,expected:string,text:string)->Snapshot{
+    let parts=relative.Split("/");
+    var entry=project;
+    var i:int32=0;
+    while(i<parts.Len()){
+        let part=parts.Get(i);
+        entry+="\\"+part;
+        if(!exact_entry(entry,part,buf)){return failed("Missing, unsafe or aliased canvas path");}
+        if(i+1<parts.Len() && !pin(handles,entry,buf)){return failed("Unsafe canvas directory");}
+        i+=1;
+    }
+    if(entry!=path){return failed("Invalid canvas path");}
+    let before=raw(path);
+    if(before==""){return failed("Unreadable, linked, empty or oversized canvas");}
+    if(writing && before!=expected){return failed("Canvas changed externally");}
+    let parsed=canvas_asset.decode(before);
+    if(parsed.error!=""){return failed(parsed.error);}
+    if(!writing || text==before){return found(before);}
+    // A canvas must already exist. The nonempty original also forces the
+    // second bounded comparison immediately before the atomic rename.
+    if(!write(path,before,text,buf)){return failed("Cannot replace canvas or file changed");}
+    return found(text);
+}
+fn access(root:string,writing:bool,expected:string,text:string,production:bool,asset:string)->Snapshot{
     var project=root.Replace("/","\\");
     while(project.Len()>3 && project.EndsWith("\\")){project=project.Substr(0,project.Len()-1);}
     if(project.Len()<4 || !"abcdefghijklmnopqrstuvwxyz".Contains(project.Substr(0,1).ToLower()) ||
@@ -138,31 +178,65 @@ fn access(root:string,writing:bool,expected:string,text:string,production:bool)-
     let folder=project+"\\Editor";
     var path=folder+"\\panels.beui";
     if(production){path=folder+"\\production.tsv";}
+    if(asset!=""){path=project+"\\"+asset.Replace("/","\\");}
     let gate=host.lock(path);
     if(Ptr.IsNull(gate)){return failed("Editor document is busy");}
     let buf=Ptr.Alloc(8192);
     if(Ptr.IsNull(buf)){host.release(gate);return failed("Cannot allocate directory information");}
     let handles:List<ptr> = List.New();
-    let result=locked(handles,buf,project,folder,path,writing,expected,text);
+    let result=locked(handles,buf,project,folder,path,asset,writing,expected,text);
     while(handles.Len()>0){Ptr.CallI32(k("CloseHandle"),handles.Pop());}
     Ptr.Free(buf);host.release(gate);
     return result;
 }
 pub fn read(root:string)->Snapshot{
-    return access(root,false,"","",false);
+    return access(root,false,"","",false,"");
 }
 pub fn save(root:string,expected:string,text:string)->Snapshot{
     let parsed=manifest.parse(text);
     if(!parsed.ok){return failed(parsed.error);}
     if(expected.Len()>65536 || expected.AsBytes().Len()>65536){return failed("Invalid original panel snapshot");}
-    return access(root,true,expected,text,false);
+    return access(root,true,expected,text,false,"");
 }
 pub fn read_board(root:string)->Snapshot{
-    return access(root,false,"","",true);
+    return access(root,false,"","",true,"");
 }
 pub fn save_board(root:string,expected:string,text:string)->Snapshot{
     if(text=="" || expected.Len()>65536 || expected.AsBytes().Len()>65536){return failed("Invalid board snapshot");}
     let parsed=board.parse(text);
     if(!parsed.ok){return failed(parsed.error);}
-    return access(root,true,expected,text,true);
+    return access(root,true,expected,text,true,"");
+}
+fn canvas_path(root:string,path:string)->bool{
+    if(root.Len()>4095 || path.Len()>240 || !path.StartsWith("assets/") ||
+       path.Contains("//") || !browser.canvas_path(path)){return false;}
+    // Validate before any conversion to a NUL-terminated Win32 path.
+    let rawPath=(root+"/"+path).AsBytes();
+    var i:int32=0;
+    while(i<rawPath.Len()){
+        let c=rawPath[i];
+        if(c<32 || c==127){return false;}
+        if(i+1<rawPath.Len() && ((c==194 && rawPath[i+1]<=159) || (c==216 && rawPath[i+1]==156))){return false;}
+        if(i+2<rawPath.Len() && (c==226 || c==239)){
+            let a=rawPath[i+1];let z=rawPath[i+2];
+            if(c==239 && a==187 && z==191){return false;}
+            if(c==226 && a==128 && ((z>=139 && z<=143) || (z>=168 && z<=174))){return false;}
+            if(c==226 && a==129 && z>=166 && z<=169){return false;}
+        }
+        i+=1;
+    }
+    return true;
+}
+pub fn read_canvas(root:string,path:string)->Snapshot{
+    if(!canvas_path(root,path)){return failed("Invalid canvas path");}
+    return access(root,false,"","",false,path);
+}
+pub fn save_canvas(root:string,path:string,expected:string,text:string)->Snapshot{
+    if(!canvas_path(root,path)){return failed("Invalid canvas path");}
+    if(expected=="" || expected.Len()>32768 || expected.AsBytes().Len()>32768){
+        return failed("Invalid original canvas snapshot");
+    }
+    let parsed=canvas_asset.decode(text);
+    if(parsed.error!=""){return failed(parsed.error);}
+    return access(root,true,expected,text,false,path);
 }

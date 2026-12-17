@@ -195,13 +195,14 @@ pub fn atlas_add(atlas: Atlas, id: int64, w: int64, h: int64) -> AtlasEntry
 pub fn atlas_find(atlas: Atlas, id: int64) -> AtlasEntry
 
 // batch.wang
-pub class UiVertex { x: float64; y: float64; u: float64; v: float64; color: int64; }
-pub class DrawBatch { atlas_id: int64; start: int64; count: int64; }
+pub class UiVertex { x: float64; y: float64; u: float64; v: float64; color: int64; alpha: int64; }
+pub class DrawBatch { atlas_id: int64; start: int64; count: int64; additive: bool; }
 pub class BatchBuilder { verts: List<UiVertex>; batches: List<DrawBatch>; dirty: bool; rebuilds: int64; }
 pub fn batch_new() -> BatchBuilder
 pub fn batch_begin(b: BatchBuilder)                     // marks dirty, clears
 pub fn batch_quad(b: BatchBuilder, x: float64, y: float64, w: float64, h: float64, color: int64, atlas_id: int64)
-pub fn batch_flush(b: BatchBuilder, img: Image) -> int64  // returns draw calls issued; merges by atlas_id + color run
+pub fn batch_tinted_quad(b: BatchBuilder, x: float64, y: float64, w: float64, h: float64, color: int64, atlas_id: int64, alpha: int64, additive: bool)
+pub fn batch_flush(b: BatchBuilder, img: Image) -> int64  // adjacent atlas_id + additive runs, start and count in vertices
 pub fn batch_stats(b: BatchBuilder) -> string
 
 // event.wang
@@ -1324,3 +1325,11 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - [world_canvas](world-canvas.md) 增加 begin_ortho、retarget、pin 和 Surface 的 opacity、alpha、hitAlpha。Frame.epoch 在取消、重绑和相机失效时递增。[world_input](world-input.md) 的 router、viewport、route、cancel、cancel_all、bind、active 管理独立指针。
 - [画布格式与预览](canvas-assets.md)约定 canvas_asset.decode(text) 的 Asset、canvas_stage 的 empty、load、render、probe。browser.canvas_path、canvas_info、canvas_snapshot 只获取资产目录下的有界快照。canvas_inspector 的 view、select、draw、refresh、event、close 和 diagnostics 维护只读会话。选中画布后工作区诊断增加 canvasPreview。
 - `be cui canvas` 每次采样返回一行精简 JSON。人用 `be preview canvas` 使用 blackengine.preview/1，包含同一组命中字段、相机参数和恢复该帧的命令。
+
+### 4.95 画布编辑、特效和验收
+
+- [画布编辑](canvas-assets.md)的 canvas_draft.open、dirty、saved、undo、redo、undo_count、redo_count、set_rect、set_style、set_canvas、append、duplicate、remove 操作单一 Draft。canvas_geometry 的 view、arrange、fit、full、clipped、hit、handle、grip、begin、update、cancel、zoom、pan 返回或更新借用的屏幕几何。所有行 ID 从零开始。
+- canvas_designer.open(root,view) 创建独立 Session，draw、event、dirty、external、diagnostics 供工作区使用。canvas_designer_view 提供 view、draw、value、reveal 和 clamp_scroll。canvas_inspector.encode_spans 共用有界的矩形缓存。panel_storage.read_canvas(root,path) 与 save_canvas(root,path,expected,text) 都返回 Snapshot。F8 诊断只输出画布数据，工作区快照新增 canvasDesigner。
+- CanvasAddParticles(sys,layer,parent,rt,pool,additive) 返回层级节点 ID，失败返回 -1。CanvasSetSiblingIndex(sys,id,index) 仅接受同级范围内的零基索引，返回 bool。CanvasDynamic(sys) 表示纹理是否应随粒子刷新。last_particles 是本次提交的粒子数量。BatchBuilder 公开列表元素只在当前批次内有效。参见[混排](canvas-assets.md#粒子和控件的顺序)。
+- [Windows 验收管道](canvas-testing.md)的 Read-Frame 新增互斥参数 -Pointer Move|Down|Up -X -Y。仅隐藏的 Demo2D 验证玩家消费坐标。
+- [PM 验收](../pm/docs/acceptance.md)的 acceptance.report(board,revision,plan,results,group) 返回 JSON。--agent --section acceptance 按需接受 --group 和 --results。画布组的步骤和证据见[自动化验收](canvas-testing.md)。

@@ -1,0 +1,199 @@
+// Read-only reconciliation of independently produced BECHECK1 results.
+// A complete board digest covers every task, detail and dependency. Neither
+// the task text nor an evidence reference is interpreted as a command/path.
+import "../../editor/src/project_board.wang" as board;
+@version("1")
+
+class Check {
+    group:string;task:string;name:string;expected:string;
+    status:string;actual:string;proof:string;
+}
+class Plan {
+    version:string;revision:string;digest:string;stale:string;
+    items:List<Check>;byKey:Map<string,int32>;
+}
+
+fn failure(message:string)->json{
+    let out=Json.Object();
+    Json.Put(out,"ok",Json.FromBool(false));Json.Put(out,"error",Json.FromString(message));
+    return out;
+}
+fn letter(c:int64)->bool{
+    return (c>=65 && c<=90) || (c>=97 && c<=122) || (c>=48 && c<=57);
+}
+fn identifier(s:string)->bool{
+    if(s=="" || s.Len()>64){return false;}
+    let raw=s.AsBytes();var i:int32=0;
+    while(i<raw.Len()){
+        let c=raw[i];
+        if(!letter(c) && (i==0 || (c!=45 && c!=95 && c!=46))){return false;}
+        i+=1;
+    }
+    return true;
+}
+fn valid_digest(s:string)->bool{
+    if(s.Len()!=64){return false;}
+    let raw=s.AsBytes();var i:int32=0;
+    while(i<raw.Len()){
+        let c=raw[i];i+=1;
+        if(!(c>=48 && c<=57) && !(c>=97 && c<=102)){return false;}
+    }
+    return raw.Len()==64;
+}
+// Check magnitude before conversion. Keep every signed int64 digit on the
+// JSON wire, including values outside JavaScript's exact integer range.
+fn frame_hash(s:string)->bool{
+    if(s=="-" || s=="0"){return true;}
+    if(s=="" || s.Len()>20){return false;}
+    let raw=s.AsBytes();
+    var start:int32=0;var bound="9223372036854775807";
+    if(raw[0]==45){start=1;bound="9223372036854775808";}
+    let size=raw.Len()-start;
+    if(size<1 || size>19 || raw[start]==48){return false;}
+    let max=bound.AsBytes();var smaller=false;var i:int32=0;
+    while(i<size){
+        let c=raw[start+i];
+        if(c<48 || c>57){return false;}
+        if(size==19 && !smaller){
+            if(c>max[i]){return false;}
+            if(c<max[i]){smaller=true;}
+        }
+        i+=1;
+    }
+    return true;
+}
+fn reference(s:string)->bool{
+    if(s=="" || s=="-"){return true;}
+    if(s.Len()>240 || s.EndsWith("/") || s.EndsWith(".")){return false;}
+    let raw=s.AsBytes();var first=true;var i:int32=0;
+    while(i<raw.Len()){
+        let c=raw[i];i+=1;
+        if(first && !letter(c)){return false;}
+        if(!letter(c) && c!=45 && c!=95 && c!=46 && c!=47){return false;}
+        first=c==47;
+    }
+    return true;
+}
+fn lines(text:string)->string{
+    if(text=="" || text.Len()>65536 || text.AsBytes().Len()>65536){return "";}
+    var body=text.Replace("\r\n","\n");
+    if(body.EndsWith("\n")){body=body.Substr(0,body.Len()-1);}
+    if(body.Contains("\r") || body.Contains("\n\n") || body.EndsWith("\n")){return "";}
+    return body;
+}
+fn identity(group:string,task:string,name:string)->string{return group+"|"+task+"|"+name;}
+fn read_plan(p:Plan,b:board.ProductionBoard,text:string,group:string)->string{
+    let body=lines(text);
+    if(body==""){return "Invalid or oversized acceptance plan";}
+    let rows=body.Split("\n");
+    if(rows.Len()<2 || rows.Len()>257){return "Expected 1 to 256 acceptance cases";}
+    let header=(rows.Get(0)+"\t!").Split("\t");
+    if(header.Len()!=3 || header.Get(0)!="BEACCEPT1" || !identifier(header.Get(1))){
+        return "Expected BEACCEPT1 and a version";
+    }
+    p.version=header.Get(1);p.digest=Crypto.Sha256(text);
+    var found=group=="";var i:int32=1;
+    while(i<rows.Len()){
+        let row=(rows.Get(i)+"\t!").Split("\t");i+=1;
+        if(row.Len()!=6 || row.Get(0)!="case" || !identifier(row.Get(1)) ||
+           !identifier(row.Get(2)) || !identifier(row.Get(3)) || !frame_hash(row.Get(4))){
+            return "Invalid acceptance case at line "+ToString(i);
+        }
+        if(board.index(b,row.Get(2))<0){return "Unknown acceptance task at line "+ToString(i);}
+        let key=identity(row.Get(1),row.Get(2),row.Get(3));
+        if(p.byKey.Has(key)){return "Duplicate acceptance case at line "+ToString(i);}
+        p.byKey.Set(key,p.items.Len());
+        p.items.Push(new Check{group:row.Get(1),task:row.Get(2),name:row.Get(3),expected:row.Get(4),
+            status:"",actual:"-",proof:""});
+        if(group==row.Get(1)){found=true;}
+    }
+    if(!found){return "Unknown acceptance group";}
+    return "";
+}
+
+fn read_results(p:Plan,text:string)->string{
+    if(text==""){return "";}
+    let body=lines(text);
+    if(body==""){return "Invalid or oversized acceptance results";}
+    let rows=body.Split("\n");
+    if(rows.Len()>257){return "Too many acceptance results";}
+    let header=(rows.Get(0)+"\t!").Split("\t");
+    if(header.Len()!=5 || header.Get(0)!="BECHECK1" || !identifier(header.Get(1)) ||
+       !valid_digest(header.Get(2)) || !valid_digest(header.Get(3))){
+        return "Expected BECHECK1, version, board revision and plan revision";
+    }
+    // Do not join old results to a different case list, even when IDs match.
+    if(header.Get(1)!=p.version){p.stale="version";return "";}
+    if(header.Get(2)!=p.revision){p.stale="revision";return "";}
+    if(header.Get(3)!=p.digest){p.stale="plan";return "";}
+    var i:int32=1;
+    while(i<rows.Len()){
+        let row=(rows.Get(i)+"\t!").Split("\t");i+=1;
+        if(row.Len()!=8 || row.Get(0)!="result" || !identifier(row.Get(1)) ||
+           !identifier(row.Get(2)) || !identifier(row.Get(3)) ||
+           (row.Get(4)!="pass" && row.Get(4)!="fail") || !frame_hash(row.Get(5)) || !reference(row.Get(6))){
+            return "Invalid acceptance result at line "+ToString(i);
+        }
+        let key=identity(row.Get(1),row.Get(2),row.Get(3));
+        if(!p.byKey.Has(key)){return "Unexpected acceptance result at line "+ToString(i);}
+        let entry=p.items.Get(p.byKey.Get(key));
+        if(entry.status!=""){return "Duplicate acceptance result at line "+ToString(i);}
+        entry.status=row.Get(4);entry.actual=row.Get(5);entry.proof=row.Get(6);
+    }
+    return "";
+}
+
+fn verdict(c:Check,stale:string)->string{
+    if(stale!=""){return "stale";}
+    if(c.status==""){return "missing";}
+    if(c.status=="fail"){return "failed";}
+    if(c.expected!="-" && c.actual=="-"){return "missing_frame";}
+    if(c.expected!="-" && c.expected!=c.actual){return "frame_mismatch";}
+    if(c.proof=="" || c.proof=="-"){return "missing_proof";}
+    return "passed";
+}
+fn row(c:Check,result:string,group:string)->json{
+    let out=Json.Object();
+    if(group==""){Json.Put(out,"group",Json.FromString(c.group));}
+    Json.Put(out,"task",Json.FromString(c.task));
+    Json.Put(out,"case",Json.FromString(c.name));
+    if(result!="passed"){Json.Put(out,"reason",Json.FromString(result));}
+    if(c.expected!="-" && result!="passed"){Json.Put(out,"expected",Json.FromString(c.expected));}
+    if(c.actual!="-"){Json.Put(out,"frame_hash",Json.FromString(c.actual));}
+    if(c.proof!="" && c.proof!="-"){Json.Put(out,"proof",Json.FromString(c.proof));}
+    return out;
+}
+pub fn report(b:board.ProductionBoard,revision:string,plan:string,results:string,group:string)->json{
+    if(!b.ok){return failure(b.error);}
+    if(!valid_digest(revision)){return failure("Expected board revision");}
+    let keys:Map<string,int32> = Map.New();
+    let p=new Plan{version:"",revision:revision,digest:"",stale:"",items:List.New(),byKey:keys};
+    let issue=read_plan(p,b,plan,group);
+    if(issue!=""){return failure(issue);}
+    let trouble=read_results(p,results);
+    if(trouble!=""){return failure(trouble);}
+    let passed=Json.Array();let failed=Json.Array();let pending=Json.Array();
+    var allReady=true;var i:int32=0;
+    while(i<p.items.Len()){
+        let c=p.items.Get(i);i+=1;
+        let result=verdict(c,p.stale);
+        if(result!="passed"){allReady=false;}
+        if(group=="" || group==c.group){
+            let detail=row(c,result,group);
+            if(result=="passed"){Json.Push(passed,detail);}
+            else if(result=="failed" || result=="frame_mismatch"){Json.Push(failed,detail);}
+            else{Json.Push(pending,detail);}
+        }
+    }
+    let out=Json.Object();
+    Json.Put(out,"ok",Json.FromBool(true));
+    Json.Put(out,"ready",Json.FromBool(Json.Len(failed)==0 && Json.Len(pending)==0 && Json.Len(passed)>0));
+    Json.Put(out,"allReady",Json.FromBool(allReady));
+    Json.Put(out,"version",Json.FromString(p.version));
+    Json.Put(out,"revision",Json.FromString(revision));
+    Json.Put(out,"planRevision",Json.FromString(p.digest));
+    if(group!=""){Json.Put(out,"group",Json.FromString(group));}
+    if(p.stale!=""){Json.Put(out,"stale",Json.FromString(p.stale));}
+    Json.Put(out,"passed",passed);Json.Put(out,"failed",failed);Json.Put(out,"pending",pending);
+    return out;
+}
