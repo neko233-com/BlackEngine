@@ -7,6 +7,7 @@ $modules=@{
     'core'='bmath image png scene texture texture_astc texture_astc_weights texture_astc_color texture_bc texture_bc7 texture_etc2'
     'render'='pipeline raster shade shadow billboard'
     'particles'='pool sim'
+    'graphics'='canvas_gl wgl_context'
     'ui'='canvas_asset canvas_stage canvas_system canvas world_canvas event batch text'
 }
 $base=Get-Item -LiteralPath $Destination

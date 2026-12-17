@@ -4,6 +4,8 @@
 
 ## 接入场景
 
+可选的[硬件画布](gpu-ui.md)先用 `canvas_gl.refresh(d,s)` 提交纹理并同步命中表，成功后用 `world.draw_published(f,s)` 投影。动态粒子由调用方主动刷新。若表面尚未发布或布局已失效，该投影调用返回 −1。投影、遮挡与指针坐标仍使用下述空间规则。
+
 以下片段可放在 `src/tools/` 的 Wang 程序中。引入 `../ui/world_canvas.wang` 为 `world`，`../ui/canvas_system.wang` 为 `ui`，`../ui/canvas.wang` 为 `canvas`，`../core/bmath.wang` 为 `m`。宿主已有场景目标图 `img`、透视相机 `cam` 和屏幕指针 `pointer`。
 
 ```wang

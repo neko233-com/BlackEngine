@@ -3,7 +3,7 @@
 BlackEngine 是用 Wang 开发的 2D / 3D 引擎和 Windows 编辑器。引擎、原生编辑器、独立制作管理工具、离线模板和共享包在同一私有仓库维护。
 
 - [blackengine-PM 排期和交付](pm/README.md) · [Agent 按需查询](pm/docs/query.md) · [改版与多模型协作](pm/docs/collaboration.md) · [玩家构建隔离](docs/production-metadata.md)
-- [3D 空间中的 2D 界面](docs/world-canvas.md) · [画布资产与 Inspector](docs/canvas-assets.md) · [电影镜头轨](docs/cinematic.md) · [Web 边玩边下](docs/play-while-downloading.md)
+- [3D 空间中的 2D 界面](docs/world-canvas.md) · [画布设计器](docs/canvas-assets.md) · [硬件合批](docs/gpu-ui.md) · [策划验收与回放](docs/canvas-testing.md) · [电影镜头轨](docs/cinematic.md) · [Web 边玩边下](docs/play-while-downloading.md)
 
 - [生产目标与验收进度](openspec/changes/engine-production-workflows/tasks.md) · [业务模块开关](docs/business-modules.md) · [游戏表格与热重载](docs/business-data.md) · [事件总线](docs/business-events.md)
 - [Spine 4.3 GPU 蒙皮](docs/spine-gpu.md) · [多路音频与分轨混音](docs/audio-duplex.md) · [Windows 宿主](docs/windows-duplex.md) · [Web 宿主](docs/web-duplex.md)
@@ -24,7 +24,7 @@ BlackEngine 是用 Wang 开发的 2D / 3D 引擎和 Windows 编辑器。引擎�
 - [图标与分辨率](docs/creator.md) · [PSD 转预制体](docs/psd.md) · [Wang Inspector 扩展](docs/inspector-library.md)
 - 引擎逻辑与场景使用 Wang；平台宿主单独负责窗口、图形 API、输入、资源验证和签名。原生构建在临时目录生成 AOT 翻译单元。
 - 渲染：可安装 Player 使用桌面 OpenGL 3.3、Android GLES 3 或浏览器 WebGPU，iOS 导出 Metal 工程源包。另有软件光栅、Vulkan 实验路径与 [Windows D3D12 原生打包与静态场景回读](docs/windows-graphics.md)。
-- UI：官方默认 **UI framework（UI 框架）**——Canvas/锚点/布局组/图集/合批/射线检测/事件，脏标记驱动，几何层压到 **1 个 draw call**。
+- UI 框架提供画布、锚点、布局组、图集、命中检测和事件。相邻且图集、混合方式兼容的控件、文字和粒子共用一批。Station 示例在 Windows OpenGL 上实测 1 次绘制。
 - 平台：Windows x64 MSI、MuMu Android 15 独立 APK / [AAB 分包](docs/android-app-bundle.md)与本机 Edge 实测；iOS 已导出源码，C 接口仅在 Windows 测过，不等于可安装 IPA。
 - 热更：[具名资源组](docs/asset-graph.md)支持共享依赖、增量烘焙、按组选块和整组预览。[BE4 签名发布](docs/bundles.md)支持断点恢复、灰度和高版本回滚。[行为表](docs/player-behavior.md)支持输入、定时切换和热更时保留活动状态。还可独立更新颜色、场景、贴图与音效库；不热替换任意代码。
 

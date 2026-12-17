@@ -13,6 +13,13 @@
 
 ## 3. Further coverage
 
-- [ ] 3.1 Measure hardware draw calls on mixed content and compare pixels against the software path.
+- [x] 3.1 Measure hardware draw calls on mixed content and compare pixels against the software path.
 - [ ] 3.2 Add serialized emitter bindings and verify hierarchy reordering with durable external references.
 - [ ] 3.3 Add native player text fields, composition and IME replay without global input.
+
+## 4. Authoring and agent evidence
+
+- [x] 4.1 Support sibling moves, tree dragging, positional remapping, confirmation, cancellation and undo.
+- [x] 4.2 Provide explicit hardware rendering in the designer and a single-record CLI with verified PNG output.
+- [x] 4.3 Replay PM sibling and parent expectations and reject mismatched reference images.
+- [x] 4.4 Verify device replacement, close and per-case failures across isolated replays.

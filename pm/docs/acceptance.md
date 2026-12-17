@@ -6,7 +6,7 @@ PM 对照策划清单和外部测试器给出的实测结果，按用例列出�
 
 ## 从画布直接生成实测结果
 
-使用[画布验收器](../../docs/canvas-testing.md)可在临时工程中按用例模拟点击、拖动、输入和属性断言。编译 PM 后，在仓库根目录运行 `pwsh -NoProfile -File ./pm/tests/canvas.ps1`。默认输出精简 JSON 和本地证据目录。需要复核时再打开对应截图。组内用例共享计划版本，各自从原始画布开始。
+使用[画布验收器](../../docs/canvas-testing.md)可在临时工程中按用例模拟点击、拖动、输入和属性断言。编译 PM 后，在仓库根目录运行 `pwsh -NoProfile -File ./pm/tests/canvas.ps1`。默认输出精简 JSON 和本地证据目录。需要复核时再打开对应截图。组内用例共享计划版本，各自从原始画布开始。图层排序支持验证父节点和同级序号。操作失败时，先读 case-N.json 中的 instruction、state.failedStep、state.reason 和 state.observed。追加 `-CanvasGpu` 可要求本机显卡绘制画布，设备和实际绘制次数见 state.render。窗口边框和文字仍由记录后端合成。
 
 ## 一次验收
 

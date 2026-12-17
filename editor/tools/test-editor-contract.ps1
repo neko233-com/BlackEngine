@@ -1,6 +1,6 @@
 #requires -Version 7.7
 # This is a source compatibility check. Never launch editor/src/main.wang here.
-param([string]$Wang=$env:WANG_EXE,[switch]$Replay,[string]$TraceDir,[switch]$Units,[switch]$Matrix,[switch]$Storage,[switch]$Mesh,[switch]$WaveBudget,
+param([string]$Wang=$env:WANG_EXE,[switch]$Replay,[string]$TraceDir,[switch]$Units,[switch]$Matrix,[switch]$Storage,[switch]$Mesh,[switch]$WaveBudget,[switch]$CanvasGpu,
     [string]$PlanProject,[string]$PlanGroup,[string]$CanvasAsset,[string]$CanvasSteps)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
@@ -8,7 +8,7 @@ Set-StrictMode -Version Latest
 $Wang=Resolve-EditorCompiler $Wang
 $editor=(Get-Item -LiteralPath "$PSScriptRoot/..").FullName
 $fixture="$editor/tests/headless"
-if($Matrix){$Replay=$true}
+if($Matrix -or $CanvasGpu){$Replay=$true}
 if($TraceDir){
     $Replay=$true
     $TraceDir=[IO.Path]::GetFullPath($TraceDir,$PWD.Path)
@@ -204,6 +204,10 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
     $snapshot=$null
     $canvasReport=$null
     if($Sprites){$expected='atlas','night','builtin','sound','geometry','wireframe','canvasortho','canvaslayout','tools','noaudio','builder','emptytracks'}
+    if($CanvasGpu){
+        $marker=if($Sprites){'canvaslayout'}else{'canvasdesign'}
+        $expected=@(foreach($item in $expected){$item;if($item -eq $marker){$marker.Replace('canvas','gpu')}})
+    }
     $frame=0;$events=0;$passed=$false;$phase='idle'
     $draw=[Collections.Generic.List[string]]::new()
     $hits=[Collections.Generic.List[string]]::new()
@@ -214,6 +218,9 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
             elseif($line -cmatch '^@canvas (.+)$' -and !$canvasReport){
                 $canvasReport=$Matches[1]
                 $data=ConvertFrom-Json -InputObject $canvasReport
+                if($data.render.error -or ($CanvasGpu -and ($data.render.backend -cne 'wgl' -or !$data.render.renderer -or
+                    $data.render.opens -ne 1 -or $data.render.drawCalls -ne 1 -or $data.render.frames -ne $data.render.readbacks)) -or
+                    (!$CanvasGpu -and $data.render.backend -cne 'software')){throw 'Unexpected canvas device'}
                 if($data.dirty -or $data.conflict -or $data.error -or $data.reloads -ne 1 -or $data.layers -ne 18 -or
                    $data.textureHash -cnotmatch '^-?[0-9]+$' -or $data.gesture -or $data.undo -or $data.redo){
                     throw "Bad canvas reload state $canvasReport"
@@ -250,7 +257,7 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
                 }
             }
             if($name -in 'canvasdesign','canvaslayout'){
-                foreach($action in 'save','close','undo','board','pan','snap','row:9','field:x','field:color','field:radius'){
+                foreach($action in 'save','close','undo','board','pan','snap','row:9','drag:9','field:x','field:color','field:radius'){
                     if(!($hits -cmatch "^cd:$action\t")){throw "Missing designer control $action"}
                 }
             }
@@ -502,7 +509,7 @@ entry = "src/gui.wang"
     '// replay fixture only' | Set-Content -LiteralPath "$project/src/main.wang"
     Copy-Item -LiteralPath "$fixture/main.scene" -Destination "$project/assets/main.scene"
     if($PlanProject){
-        Invoke-CanvasPlan $plan $base $project $TraceDir
+        Invoke-CanvasPlan $plan $base $project $TraceDir -Hardware:$CanvasGpu
         return
     }
     $sprites="$base/sprites"
@@ -560,7 +567,9 @@ entry = "src/gui.wang"
                     $saved[$name]=[Environment]::GetEnvironmentVariable($name)
                     [Environment]::SetEnvironmentVariable($name,$profile.FullName)
                 }
-                Invoke-BeProcess "$base/bin/EditorReplay.exe" @($path,$clientW,$clientH,$mode) 120 |
+                $arguments=@($path,$clientW,$clientH,$mode)
+                if($CanvasGpu){$arguments+='canvas-gpu'}
+                Invoke-BeProcess "$base/bin/EditorReplay.exe" $arguments 120 |
                     Set-Content -LiteralPath $log -Encoding utf8
                 if((Get-FileHash -LiteralPath "$path/assets/main.scene").Hash -ne $expectedHash){throw "Scene modified in $screen $mode"}
                 if((Get-FileHash -LiteralPath "$path/assets/Station.canvas").Hash -ne $canvasHash){throw 'Inspector changed the canvas asset'}

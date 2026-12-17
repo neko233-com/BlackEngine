@@ -5,6 +5,7 @@
 #   be render   run the packed binary: demo | editor | game | bench
 #   be pack     versioned zip in dist\  (+ SHA256SUMS)
 #   be shots    render reference frames into build\shots
+#   be cui canvas-gpu INPUT.canvas NEW.png [verify]    hardware UI readback
 #   be status   environment + capability report
 param(
     [Parameter(Position = 0)][string]$Command = "status",
@@ -47,6 +48,10 @@ switch ($Command.ToLower()) {
         & "$scripts/import-table.ps1" -Workbook $Rest[0] -Sheet $Rest[1]
     }
     { $_ -in 'preview','cui' } {
+        if($Command -eq 'cui' -and $Rest.Count -and $Rest[0] -eq 'canvas-gpu'){
+            & "$scripts/canvas-gpu.ps1" -Commands @($Rest | Select-Object -Skip 1)
+            exit $LASTEXITCODE
+        }
         if($Rest.Count -and $Rest[0] -eq 'mix'){
             if($Rest.Count -lt 2){throw 'Usage: be cui mix bgm=FILE.wav [voice=FILE.wav ...] [seek=MS] [span=MS] [out=NEW.wav] [project=DIR]'}
             & "$scripts/mix.ps1" -Commands @($Rest | Select-Object -Skip 1) -JsonLines:($Command -eq 'cui')
@@ -102,6 +107,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <pm [build|test|open PROJECT]|goals [open|all|json]|table WORKBOOK.xlsx SHEET|preview|cui [material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|test|render [mode]|pack|shots|verify-shots|status>"
+        "usage: be <pm [build|test|open PROJECT]|goals [open|all|json]|table WORKBOOK.xlsx SHEET|cui canvas-gpu INPUT.canvas NEW.png [verify]|preview|cui [material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|test|render [mode]|pack|shots|verify-shots|status>"
     }
 }

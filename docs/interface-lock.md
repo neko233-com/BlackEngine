@@ -1333,3 +1333,11 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - CanvasAddParticles(sys,layer,parent,rt,pool,additive) 返回层级节点 ID，失败返回 -1。CanvasSetSiblingIndex(sys,id,index) 仅接受同级范围内的零基索引，返回 bool。CanvasDynamic(sys) 表示纹理是否应随粒子刷新。last_particles 是本次提交的粒子数量。BatchBuilder 公开列表元素只在当前批次内有效。参见[混排](canvas-assets.md#粒子和控件的顺序)。
 - [Windows 验收管道](canvas-testing.md)的 Read-Frame 新增互斥参数 -Pointer Move|Down|Up -X -Y。仅隐藏的 Demo2D 验证玩家消费坐标。
 - [PM 验收](../pm/docs/acceptance.md)的 acceptance.report(board,revision,plan,results,group) 返回 JSON。--agent --section acceptance 按需接受 --group 和 --results。画布组的步骤和证据见[自动化验收](canvas-testing.md)。
+
+### 4.96 画布合批、设备和图层顺序
+
+- batch_prepare(b) 仅分组，batch_replay(b,img) 每次绘制所有活动项，batch_flush(b,img) 保留按变更绘制的语义。三者返回 int64 批次数。BatchBuilder.raster_pending 表示已分组且等待首次 CPU 绘制。CanvasPrepare(sys) 返回同序的批次数，更新 sys.batch 和 last_* 统计，避免 GPU 路径先执行软件绘制。
+- [canvas_gl](gpu-ui.md) 的 open(width,height,capacity) 返回 Device。submit(d,b,background)、readback(d,img)、refresh(d,surface) 返回 bool。close(d) 在所属线程释放。设备记录最后一次成功提交的 calls、quads 及累计 frames、uploads、readbacks。wgl_context 提供 create、release、gl 和 ext 供内部图形后端复用。
+- world_canvas.publish(surface) 在完整绘制后发布纹理对应的命中顺序。draw_published(frame,surface) 要求已发布，返回写入的像素数，失败返回 −1。调用方负责决定动态内容何时更新。draw 保持自动刷新行为。
+- canvas_draft.can_move(d,delta)、move_sibling(d,delta) 只接受 −1 和 1，move_to(d,target,after) 以同级行号和插入侧定位，均返回 bool。canvas_designer_view.row_at 与 lower_half 解析滚动后的目标行及其上、下半区。canvas_designer.shutdown(session) 在工作区或设计器退出时调用。canvas_device.target、toggle、render、diagnostics 和 close 管理会话的 Target。canvasDesigner.render.backend 为 software 或 wgl，只有取得硬件结果后才提供 drawCalls。
+- [画布验收](canvas-testing.md)新增 -CanvasGpu、同级移动及确认操作、parent 和 sibling 断言。单例失败详情见 case-N.json 内的 instruction、state.failedStep、state.reason 和 state.observed。be cui canvas-gpu 的单行输出遵循 blackengine.canvas-gl-check/1。

@@ -8,9 +8,11 @@
 pwsh -NoProfile -File ./pm/build.ps1
 pwsh -NoProfile -File ./pm/tests/canvas.ps1
 pwsh -NoProfile -File ./pm/tests/canvas.ps1 -Mismatch
+pwsh -NoProfile -File ./pm/tests/canvas.ps1 -InvalidSteps
+pwsh -NoProfile -File ./pm/tests/canvas.ps1 -CanvasGpu
 ```
 
-第一次回放使用 [Station](../examples/preview/Station.canvas) 和[两条示例用例](../pm/examples/station.steps.tsv)。第二次把预期纹理摘要改为故意错误的值，只有捕获到对应的失败并保留完整证据才算回归通过。
+基础回放使用 [Station](../examples/preview/Station.canvas) 和[两条示例用例](../pm/examples/station.steps.tsv)，在临时工程追加排序用例。`-Mismatch` 故意改错选择用例的参考摘要，检查另外两项仍然通过。`-InvalidSteps` 检查点击画布外、无焦点输入和同级序号错误能否分别留下失败证据。`-CanvasGpu` 强制使用本机硬件绘制画布，缺少支持时终止验收。
 
 自己的项目需要有 [PM 账本和分组清单](../pm/docs/acceptance.md)。准备画布和步骤文件，示例如下。用制表符分列，每个 case 依次填写任务 ID 和用例 ID。每个用例从同一份初始画布开始。
 
@@ -27,10 +29,10 @@ drag	940	548	952	554
 expect	x	4
 ```
 
-- `click` 使用控件 ID，支持 row:编号、field:属性、undo、redo、snap、fit、pan、duplicate、child、panel、button、text。
-- `tap` 和 `drag` 使用 1920×1080 客户区内的画布坐标。拖动还需终点。输入必须命中设计器画布。未命中或步骤无效会停止该组，不能据此放行。
+- `click` 使用控件 ID，支持 row:编号、field:属性、undo、redo、snap、fit、pan、duplicate、child、panel、button、text、earlier、later。首次排序弹出提示，紧接着用 `click` 配 `yes` 确认或 `no` 取消。确认操作仅适用于排序提示。
+- `tap` 和 `drag` 使用 1920×1080 客户区内的画布坐标。拖动还需终点。输入必须命中设计器画布。未命中时当前用例失败。
 - `type` 向已聚焦字段输入 1 到 96 个可打印 ASCII 字符，随后按 Enter。当前画布格式的文字范围同样适用。
-- 最后一步必须是 `expect`。比较字段支持 selected、layers、kind、x、y、w、h、color、label、radius、background 和 undo。每个步骤文件只对应一个组，最多 16 例、每例 64 步，文件上限 32768 字节。
+- 最后一步必须是 `expect`。比较字段支持 selected、layers、kind、x、y、w、h、color、label、radius、background、undo、parent 和 sibling。parent 是父节点行号，根节点为 −1。sibling 是从 0 开始的同级序号。两者都要求选中有效元素。每个步骤文件只对应一个组，最多 16 例、每例 64 步，文件上限 32768 字节。
 
 把下列四个路径换成实际路径。输入版本为两个文件 SHA-256 小写十六进制串按顺序拼接后，再按 ASCII 取一次 SHA-256。换行也参与版本计算。将得到的摘要填入清单首行的版本列。项目的任务内容和清单另有独立版本校验。建议在清单中人工审定参考帧摘要，避免用本轮实测结果自动更新基线。
 
@@ -51,6 +53,17 @@ Get-Content -LiteralPath "$out/acceptance.json"
 ```
 
 Agent 先读 `acceptance.json`。组内全部通过时 ready 为真。各组全部通过才有 allReady。case-N.json 记录步骤、事件坐标、失败步骤序号、状态、截图名和 SHA-256。按需读取同名 PNG 或 hits.tsv。results.tsv 引用旁边的 JSON，可再次交给 PM 复核。输入摘要绑定画布及步骤，未包含本地编译器或可执行文件版本。
+
+发生操作或断言失败时，先查 case-N.json 的 instruction、state.failedStep、state.reason 和 state.observed。步骤号从 1 开始。坐标未命中、控件不可用、没有文本焦点、拖动目标无效和断言不符各自记录。该例停止，其余用例继续。PM 仍会拒绝整个组。输入不符合步骤语法、版本不匹配或硬件初始化失败会中止运行。
+
+实际计划也可在 test-editor-contract.ps1 命令中追加 `-CanvasGpu`。编辑器自身两种模板的设备复用、尺寸变更、同级拖动、撤销、冲突和热重载可用下列命令验证。
+
+```powershell
+$trace = "build/canvas-gpu-$([guid]::NewGuid().ToString('N'))"
+pwsh -NoProfile -File ./editor/tools/test-editor-contract.ps1 -Replay -Matrix -CanvasGpu -TraceDir $trace
+Get-Content "$trace/*.canvas.jsonl"
+pwsh -NoProfile -File ./editor/tools/render-ui-frame.ps1 -Trace "$trace/gpudesign.tsv" -Output "$trace/gpudesign.png" -ContractFonts
+```
 
 回放调用实际工作区的 poll、event 和 draw，使用独立的内存记录后端。PNG 使用系统字体渲染绘制指令。textureHash 是运行时画布 RGB 的十进制摘要，不包含圆角遮罩或编辑器外框。截图的 SHA-256 用于检查证据文件，无法替代对原生窗口的验证。
 

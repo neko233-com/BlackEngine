@@ -17,6 +17,19 @@ function Get-CanvasPlanBytes([string]$File,[int]$Limit) {
 function Get-CanvasDigest([byte[]]$Bytes) {
     return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant()
 }
+function Test-CanvasInstruction([string]$Line) {
+    # Parent IDs must precede their children. With 256 elements the last
+    # possible parent is 254, while the final root can be sibling 255.
+    if($Line -cmatch '\Aexpect\t(parent|sibling)\t(-1|0|[1-9][0-9]{0,2})\z'){
+        $index=[int]$Matches[2]
+        if($Matches[1] -ceq 'parent'){return $index -ge -1 -and $index -le 254}
+        return $index -ge 0 -and $index -le 255
+    }
+    return $Line -cmatch '\Aclick\t(row:[0-9]{1,3}|field:(x|y|w|h|color|label|background|radius)|undo|redo|snap|fit|pan|duplicate|child|panel|button|text|earlier|later|yes|no)\z' -or
+           $Line -cmatch '\Atype\t[ -~]{1,96}\z' -or
+           $Line -cmatch '\Aexpect\t(selected|layers|kind|x|y|w|h|color|label|radius|background|undo)\t[ -~]{1,96}\z' -or
+           $Line -cmatch '\A(tap(\t[0-9]{1,4}){2}|drag(\t[0-9]{1,4}){4})\z'
+}
 function Read-CanvasPlan([string]$Root,[string]$Group,[string]$Asset,[string]$Steps) {
     $rootPath=(Get-Item -LiteralPath $Root).FullName
     $pm=(Get-Item -LiteralPath "$PSScriptRoot/../../build/pm/blackengine-PM.exe").FullName
@@ -37,10 +50,7 @@ function Read-CanvasPlan([string]$Root,[string]$Group,[string]$Asset,[string]$St
             continue
         }
         if($null -eq $current -or $current.Count -ge 64){throw 'Expected case header or exceeded 64 steps'}
-        if($line -cnotmatch '^click\t(row:[0-9]{1,3}|field:(x|y|w|h|color|label|background|radius)|undo|redo|snap|fit|pan|duplicate|child|panel|button|text)$' -and
-           $line -cnotmatch '^type\t[ -~]{1,96}$' -and
-           $line -cnotmatch '^expect\t(selected|layers|kind|x|y|w|h|color|label|radius|background|undo)\t[ -~]{1,96}$' -and
-           $line -cnotmatch '^(tap(\t[0-9]{1,4}){2}|drag(\t[0-9]{1,4}){4})$'){throw 'Invalid canvas instruction'}
+        if(!(Test-CanvasInstruction $line)){throw 'Invalid canvas instruction'}
         $current.Add($line)
     }
     if($cases.Count -ne $spec.pending.Count){throw 'Step file and PM group have different case counts'}
@@ -52,7 +62,7 @@ function Read-CanvasPlan([string]$Root,[string]$Group,[string]$Asset,[string]$St
     }
     return @{pm=$pm;query=$query;spec=$spec;source=$source;cases=$cases}
 }
-function Invoke-CanvasPlan($Plan,[string]$Sandbox,[string]$Fixture,[string]$Output) {
+function Invoke-CanvasPlan($Plan,[string]$Sandbox,[string]$Fixture,[string]$Output,[switch]$Hardware) {
     $spec=$Plan.spec
     $lines=[Collections.Generic.List[string]]::new()
     $lines.Add("BECHECK1`t$($spec.version)`t$($spec.revision)`t$($spec.planRevision)")
@@ -74,7 +84,9 @@ function Invoke-CanvasPlan($Plan,[string]$Sandbox,[string]$Fixture,[string]$Outp
                 $saved[$var]=[Environment]::GetEnvironmentVariable($var)
                 [Environment]::SetEnvironmentVariable($var,$profile.FullName)
             }
-            Invoke-BeProcess "$Sandbox/bin/EditorReplay.exe" @($workspace,'1920','1080','plan') 90 |
+            $arguments=@($workspace,'1920','1080','plan')
+            if($Hardware){$arguments+='canvas-gpu'}
+            Invoke-BeProcess "$Sandbox/bin/EditorReplay.exe" $arguments 90 |
                 Set-Content -LiteralPath $log -Encoding utf8
         } catch {
             if(Test-Path -LiteralPath $log){Get-Content -LiteralPath $log -Tail 5 | Write-Warning}
@@ -90,7 +102,14 @@ function Invoke-CanvasPlan($Plan,[string]$Sandbox,[string]$Fixture,[string]$Outp
             $trace[-1] -cnotmatch '^@case (.+)$'){throw 'Incomplete canvas case'}
         $data=ConvertFrom-Json -InputObject $Matches[1]
         if($data.textureHash -cnotmatch '^-?[0-9]+$' -or $data.conflict -or $data.gesture){throw 'Missing a stable canvas sample'}
+        if($data.render.error -or ($Hardware -and ($data.render.backend -cne 'wgl' -or
+            !$data.render.renderer -or $data.render.frames -lt 1 -or $data.render.readbacks -ne $data.render.frames)) -or
+            (!$Hardware -and $data.render.backend -cne 'software')){throw 'Canvas render evidence unavailable'}
         $detail=[ordered]@{task=$task.task;case=$task.case;state=$data;events=@($trace[0..($start-2)] | Where-Object { $_ -cmatch '^@event ' })}
+        if($data.failedStep){
+            if($data.failedStep -lt 1 -or $data.failedStep -gt $steps.Count -or !$data.reason){throw 'Invalid step failure'}
+            $detail.instruction=$steps[$data.failedStep-1]
+        }
         [IO.File]::WriteAllLines("$Sandbox/$name.tsv",$trace[$start..($hits-1)])
         [IO.File]::WriteAllLines("$Output/$name.hits.tsv",$trace[($hits+1)..($end-1)])
         $null=& "$PSScriptRoot/render-ui-frame.ps1" -ContractFonts -Trace "$Sandbox/$name.tsv" -Output "$Output/$name.png"

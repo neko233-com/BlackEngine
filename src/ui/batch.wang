@@ -1,12 +1,13 @@
 // BlackEngine UI — dirty-flag batch builder with draw-call merging.
 //
 // Frozen contract: docs/interface-lock.md section 4.4.
-//   batch_new / batch_begin / batch_quad / batch_flush / batch_stats
+//   batch_new / batch_begin / batch_quad / batch_prepare / batch_replay /
+//   batch_flush / batch_stats
 //
 // Merge adjacent draws with equal atlas and blend mode. Per-widget tint
 // and alpha ride on vertices. Never sort, since draw order affects blending.
-// dirty=false skips the whole rebuild: no regrouping, no re-raster, cached
-// call count returned.
+// Geometry preparation and CPU painting are independent. A prepared set of
+// runs can go straight to the GPU or be replayed to any number of CPU targets.
 
 import "../core/image.wang" as image;
 import "text.wang" as text;
@@ -45,6 +46,7 @@ pub class BatchBuilder {
     verts: List<UiVertex>;
     batches: List<DrawBatch>;
     dirty: bool;
+    raster_pending: bool;
     rebuilds: int64;
     quads: List<_Quad>;
     atlas: text.GlyphAtlas;
@@ -56,7 +58,7 @@ pub class BatchBuilder {
 }
 
 pub fn batch_new() -> BatchBuilder {
-    return new BatchBuilder { verts: List.New(), batches: List.New(), dirty: false, rebuilds: 0,
+    return new BatchBuilder { verts: List.New(), batches: List.New(), dirty: false, raster_pending: false, rebuilds: 0,
         quads: List.New(), atlas: text.glyph_atlas_new(), geom_calls: 0, text_calls: 0,
         vertex_pool: List.New(), quad_pool: List.New(), batch_pool: List.New() };
 }
@@ -68,6 +70,9 @@ pub fn batch_begin(b: BatchBuilder) {
     b.batches.Clear();
     b.quads.Clear();
     b.dirty = true;
+    b.raster_pending = false;
+    b.geom_calls = 0;
+    b.text_calls = 0;
 }
 
 fn push_vert(b: BatchBuilder, x: float64, y: float64, u: float64, v: float64, color: int64, alpha: int64) {
@@ -97,6 +102,7 @@ fn submit(b: BatchBuilder, x: float64, y: float64, w: float64, h: float64,
     push_vert(b, x1, y1, 1.0, 1.0, color, alpha);
     push_vert(b, x, y1, 0.0, 1.0, color, alpha);
     b.quads.Push(q);
+    b.dirty = true;
 }
 
 pub fn batch_tinted_quad(b: BatchBuilder, x: float64, y: float64, w: float64, h: float64,
@@ -231,11 +237,12 @@ fn raster_quad(img: image.Image, b: BatchBuilder, q: _Quad) {
     }
 }
 
-// Returns draw calls issued. Cached (dirty=false) flushes rebuild nothing.
+// Prepare draw runs without touching a render target. Repeated calls return
+// the cached count until another submission or batch_begin.
 // Unified stats: geom_calls = batches holding >=1 solid quad, text_calls =
 // batches holding >=1 glyph quad, total = batches.Len(). Glyphs ride the same
 // atlas as solids, so on a single-atlas screen all three read 1.
-pub fn batch_flush(b: BatchBuilder, img: image.Image) -> int64 {
+pub fn batch_prepare(b: BatchBuilder) -> int64 {
     if !b.dirty {
         return b.batches.Len();
     }
@@ -276,16 +283,33 @@ pub fn batch_flush(b: BatchBuilder, img: image.Image) -> int64 {
         if has_glyph {
             b.text_calls += 1;
         }
-        var k: int64 = i;
-        while k < j {
-            raster_quad(img, b, b.quads.Get(k as int32));
-            k += 1;
-        }
         i = j;
     }
     b.dirty = false;
+    b.raster_pending = n > 0;
     b.rebuilds += 1;
     return b.batches.Len();
+}
+
+// Draw over the caller's destination even when geometry has not changed.
+// Only the active quads participate, regardless of the high-water pool size.
+pub fn batch_replay(b: BatchBuilder, img: image.Image) -> int64 {
+    let calls = batch_prepare(b);
+    let n = b.quads.Len();
+    var i: int32 = 0;
+    while i < n {
+        raster_quad(img, b, b.quads.Get(i));
+        i += 1;
+    }
+    b.raster_pending = false;
+    return calls;
+}
+
+// Legacy flush paints once per change. Preparing for GPU submission alone
+// does not consume that first CPU draw.
+pub fn batch_flush(b: BatchBuilder, img: image.Image) -> int64 {
+    if !b.dirty && !b.raster_pending { return b.batches.Len(); }
+    return batch_replay(b, img);
 }
 
 pub fn batch_stats(b: BatchBuilder) -> string {

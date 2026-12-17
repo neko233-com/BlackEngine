@@ -11,6 +11,7 @@ pub class Draft {
     body:string;saved:string;error:string;selected:int32;rows:List<Row>;
     width:int64;height:int64;radius:int64;background:string;
     valid:bool;lines:List<string>;endings:List<string>;past:List<Revision>;future:List<Revision>;
+    order:List<int32>;positions:List<int32>;
 }
 
 fn reject(d:Draft,reason:string)->bool {d.error=reason;return false;}
@@ -52,7 +53,7 @@ fn publish(d:Draft,body:string,selected:int32){
 pub fn open(text:string)->Draft {
     let d=new Draft{body:text,saved:text,error:"",selected: -1,rows:List.New(),valid:false,
         width:0,height:0,radius:0,background:"",lines:List.New(),endings:List.New(),
-        past:List.New(),future:List.New()};
+        past:List.New(),future:List.New(),order:List.New(),positions:List.New()};
     let reason=asset.decode(text).error;
     if(reason!=""){d.error=reason;return d;}
     publish(d,text,0);return d;
@@ -80,7 +81,8 @@ pub fn undo(d:Draft)->bool {return restore(d,d.past,d.future);}
 pub fn redo(d:Draft)->bool {return restore(d,d.future,d.past);}
 
 fn commit(d:Draft,text:string,selected:int32)->bool {
-    if(text==d.body){d.error="";return false;}
+    // Swapping identical siblings can change only the selected row.
+    if(text==d.body && selected==d.selected){d.error="";return false;}
     let reason=asset.decode(text).error;
     if(reason!=""){return reject(d,reason);}
     remember(d.past,d);d.future.Clear();
@@ -156,6 +158,106 @@ pub fn append(d:Draft,kind:string,parent:int32)->bool {
     let extra:List<string> = List.New();
     extra.Push(kind+"\t"+ToString(parent)+"\t"+rect((pw-w)/2,(ph-h)/2,w,h)+"\t"+color+"\t"+label);
     return extend(d,extra);
+}
+
+fn sibling(d:Draft,delta:int32)->int32 {
+    if(!d.valid || d.selected<0 || d.selected>=d.rows.Len() || (delta!= -1 && delta!=1)){return -1;}
+    let parent=d.rows.Get(d.selected).parent;
+    var i=d.selected+delta;
+    while(i>=0 && i<d.rows.Len()){
+        if(d.rows.Get(i).parent==parent){return i;}
+        i+=delta;
+    }
+    return -1;
+}
+fn digits(id:int32)->int64 {
+    if(id<10){return 1;}
+    if(id<100){return 2;}
+    return 3;
+}
+// The renderer visits sibling subtrees in source order. Moving a parent
+// earlier is always safe. Moving it later must carry every descendant
+// crossed by the destination gap, even when other branches intervene.
+// Keep later rows in place to avoid renumbering unrelated nodes.
+fn plan_move(d:Draft,gap:int32)->bool {
+    let n=d.rows.Len();
+    d.positions.Clear();d.order.Clear();
+    var i:int32=0;
+    while(i<n){
+        let p=d.rows.Get(i).parent;
+        var carry:int32=0;
+        if(i==d.selected || (i<gap && p>=0 && d.positions.Get(p)==1)){carry=1;}
+        d.positions.Push(carry);i+=1;
+    }
+    i=0;
+    while(i<=n){
+        if(i==gap){
+            var j=d.selected;
+            while(j<n){
+                if(d.positions.Get(j)==1){d.order.Push(j);}
+                j+=1;
+            }
+        }
+        if(i<n && d.positions.Get(i)==0){d.order.Push(i);}
+        i+=1;
+    }
+    // Replace the temporary carry flags with the inverse permutation.
+    i=0;
+    while(i<n){d.positions.Set(d.order.Get(i),i);i+=1;}
+    var bytes=d.body.Len();
+    if(bytes+2*n<=32768){return true;}
+    i=0;
+    while(i<n){
+        let p=d.rows.Get(i).parent;
+        if(p>=0){bytes+=digits(d.positions.Get(p))-digits(p);}
+        i+=1;
+    }
+    return bytes<=32768;
+}
+pub fn can_move(d:Draft,delta:int32)->bool {
+    var gap=sibling(d,delta);
+    if(gap<0){return false;}
+    if(d.body.Len()+2*d.rows.Len()<=32768){return true;}
+    if(delta>0){gap+=1;}
+    return plan_move(d,gap);
+}
+pub fn move_to(d:Draft,target:int32,after:bool)->bool {
+    if(!selected_row(d)){return false;}
+    let n=d.rows.Len();
+    if(target<0 || target>=n || d.rows.Get(target).parent!=d.rows.Get(d.selected).parent){
+        return reject(d,"Choose a sibling of the selected element");
+    }
+    d.error="";
+    if(target==d.selected || (after && sibling(d,-1)==target) || (!after && sibling(d,1)==target)){
+        return false;
+    }
+    var gap=target;
+    if(after){gap+=1;}
+    if(!plan_move(d,gap)){return reject(d,"Canvas file exceeds 32768 bytes");}
+    let out:List<string> = List.New();
+    out.Push(d.lines.Get(0));out.Push(d.endings.Get(0));
+    var i:int32=0;
+    while(i<n){
+        let id=d.order.Get(i);
+        let p=d.rows.Get(id).parent;
+        var line=d.lines.Get(id+1);
+        if(p>=0 && p!=d.positions.Get(p)){line=patch(line,1,2,ToString(d.positions.Get(p)));}
+        out.Push(line);
+        // Preserve each row's own terminator. If the old final row had
+        // none, exchange its terminator with the new final row's.
+        var ending=d.endings.Get(id+1);
+        if(d.endings.Get(n)==""){
+            if(i+1==n){ending="";}
+            else if(id+1==n){ending=d.endings.Get(d.order.Get(n-1)+1);}
+        }
+        out.Push(ending);i+=1;
+    }
+    return commit(d,out.Join(""),d.positions.Get(d.selected));
+}
+pub fn move_sibling(d:Draft,delta:int32)->bool {
+    let target=sibling(d,delta);
+    if(target<0){return false;}
+    return move_to(d,target,delta>0);
 }
 
 // Parents always precede children. A single forward pass discovers every
