@@ -103,6 +103,26 @@ try {
         $bmp.Save("$shots/mesh.png",[Drawing.Imaging.ImageFormat]::Png)
         "GPU depth and UI overlay passed: $shots/mesh.png"
     } finally { $bmp.Dispose() }
+    # Run the exact probes shipped with the locked package. Their directed
+    # HWND messages and pixel assertions are independent of editor settings.
+    foreach($probe in 'multi_window_hwnd','studio_hwnd'){
+        $dir=Join-Path $out $probe
+        Run-Wang build-bin "tests/$probe.wang" --backend native --no-plugins -o $dir
+        Invoke-BeProcess "$dir/wang-gui.exe" @("$dir/main.bmp","$dir/second.bmp") 90
+        foreach($view in 'main','second'){
+            $bmp=[Drawing.Bitmap]::new("$dir/$view.bmp")
+            try {
+                $colors=[Collections.Generic.HashSet[int]]::new()
+                for($y=0;$y -lt $bmp.Height;$y+=5){
+                    for($x=0;$x -lt $bmp.Width;$x+=5){[void]$colors.Add($bmp.GetPixel($x,$y).ToArgb())}
+                }
+                if($colors.Count -lt 4){throw "Blank GPU readback for $probe $view"}
+                $target=Join-Path $shots "$probe-$view.png"
+                $bmp.Save($target,[Drawing.Imaging.ImageFormat]::Png)
+                "GPU evidence: $target ($($bmp.Width)x$($bmp.Height), sampled $($colors.Count) colors)"
+            } finally { $bmp.Dispose() }
+        }
+    }
 } finally { Pop-Location; Close-BeRunCache $run }
 Push-Location -LiteralPath $editorRoot
 try { Run-Wang check src/main.wang } finally { Pop-Location }

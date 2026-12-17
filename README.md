@@ -39,7 +39,7 @@ pwsh -NoProfile -File ./tools/be.ps1 goals json
 
 ## Windows 桌面编辑器
 
-Windows x64 使用 pwsh 7.7+。设置 `WANG_EXE`。首次使用或缺少缓存时，从仓库根目录运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`，准备 [wang-gui v0.1.0](https://github.com/neko233-com/wang-gui/tree/v0.1.0) 的锁定源码和编辑器字体。日常构建只核验本地缓存。运行 `pwsh -NoProfile -File ./tools/be.ps1 build-all` 联合编译，再运行 `pwsh -NoProfile -File ./tools/be.ps1 editor` 选择工程。开发检查无需安装。详见[工作区指南](docs/unified-editor.md)。
+Windows x64 使用 pwsh 7.7+。设置 `WANG_EXE`。首次使用或缺少缓存时，从仓库根目录运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`，准备 [wang-gui v0.2.0](https://github.com/neko233-com/wang-gui/tree/v0.2.0) 的锁定源码和编辑器字体。日常构建只核验本地缓存。运行 `pwsh -NoProfile -File ./tools/be.ps1 build-all` 联合编译，再运行 `pwsh -NoProfile -File ./tools/be.ps1 editor` 选择工程。开发检查无需安装。详见[工作区指南](docs/unified-editor.md)。
 
 ## Player 构建（pwsh 7.7+）
 

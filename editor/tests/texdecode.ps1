@@ -74,6 +74,5 @@ Push-Location -LiteralPath $root
 try {
     Invoke-BeProcess $Wang @('build-bin','tests/texdecode.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
 } finally { Pop-Location }
-& "$out/bin/BlackEngine-Editor.exe" $out | Tee-Object "$out/session.log"
-if ($LASTEXITCODE) { throw "Texture probe failed $LASTEXITCODE in $out" }
+Invoke-BeProcess "$out/bin/BlackEngine-Editor.exe" @($out) 90 | Tee-Object "$out/session.log"
 "Evidence: $out"

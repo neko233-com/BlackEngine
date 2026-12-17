@@ -49,7 +49,7 @@
 
 ## 字体与 Project
 
-首次打开默认英文。点顶部 **中文 / EN** 切换；**Edit → Font** 切换 BlackEngine Sans（黑体）与 BlackEngine Serif（宋体）。选择保存在当前用户的 `BlackEngine-Editor.ini`，不改变工程设置。两种字体均为基于 Noto SC 的改名字族，保留原字形、版权和 OFL 文本。编辑器从已锁定的 `wang-gui` 包缓存读取[字体与许可说明](https://github.com/neko233-com/wang-gui/blob/v0.1.0/fonts/private/README.md)。游戏 [BEF1 字库](../../docs/font-cook.md) 单独使用引擎的 `assets/fonts`。
+首次打开默认英文。点顶部 **中文 / EN** 切换；**Edit → Font** 切换 BlackEngine Sans（黑体）与 BlackEngine Serif（宋体）。选择保存在当前用户的 `BlackEngine-Editor.ini`，不改变工程设置。两种字体均为基于 Noto SC 的改名字族，保留原字形、版权和 OFL 文本。编辑器从已锁定的 `wang-gui` 包缓存读取[字体与许可说明](https://github.com/neko233-com/wang-gui/blob/v0.2.0/fonts/private/README.md)。游戏 [BEF1 字库](../../docs/font-cook.md) 单独使用引擎的 `assets/fonts`。
 
 Editor 自绘区只使用随包的 TTF。Windows 进程私有注册后按字形索引光栅化并缓存 GPU 纹理，不使用系统字库补字。首选字体启动加载失败时尝试内置 Sans，两者都不可用则提示修复。切换失败保留原字体。非覆盖字符可能显示缺字框；系统标题栏、系统对话框和运行中的游戏不属于 Editor 自绘区。
 

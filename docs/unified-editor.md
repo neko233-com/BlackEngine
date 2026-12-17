@@ -4,7 +4,7 @@ Windows x64 开发入口位于仓库根目录。引擎和编辑器共用 `packag
 
 ## 启动
 
-使用 pwsh 7.7+、Git for Windows 和兼容的 Wang CLI。首次使用或缺少缓存时，从仓库根目录运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。该步骤准备 [wang-gui v0.1.0](https://github.com/neko233-com/wang-gui/tree/v0.1.0)，无需另行检出同级仓库。日常构建由 `Get-BeGuiRoot` 在本地核验来源、提交、包版本和文件状态。核验失败时会停止，先检查缓存和锁文件，避免覆盖本地修改。
+使用 pwsh 7.7+、Git for Windows 和兼容的 Wang CLI。首次使用或缺少缓存时，从仓库根目录运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。该步骤准备 [wang-gui v0.2.0](https://github.com/neko233-com/wang-gui/tree/v0.2.0)，无需另行检出同级仓库。日常构建由 `Get-BeGuiRoot` 在本地核验来源、提交、包版本和文件状态。核验失败时会停止，先检查缓存和锁文件，避免覆盖本地修改。
 
 以下命令在仓库根目录运行。已有完整工程且已经编译时，可直接用工程绝对路径运行最后一条命令。
 
@@ -21,7 +21,7 @@ pwsh -NoProfile -File ./tools/be.ps1 editor $project
 
 ## 升级编辑器 GUI 依赖
 
-[editor/wang.toml](../editor/wang.toml) 声明公开的 Git 发布标签，[editor/wang.lock](../editor/wang.lock) 将 `v0.1.0` 固定到 `f6d60a6c37ef3bd016a511949d67410119e589aa`。编辑器源码检查、原生构建与分发暂存使用同一份包缓存。编辑器的 BlackEngine Sans、Serif 及许可证来自包内 `fonts/private`。游戏的 [BEF1 字库](font-cook.md) 由 `tools/cook-font.ps1` 从引擎 `assets/fonts` 独立生成。
+[editor/wang.toml](../editor/wang.toml) 声明公开的 Git 发布标签，[editor/wang.lock](../editor/wang.lock) 将 `v0.2.0` 固定到 `039211c0a94ac6b032eccbdccfa75519390d7b81`。编辑器源码检查、原生构建与分发暂存使用同一份包缓存。编辑器的 BlackEngine Sans、Serif 及许可证来自包内 `fonts/private`。游戏的 [BEF1 字库](font-cook.md) 由 `tools/cook-font.ps1` 从引擎 `assets/fonts` 独立生成。
 
 只在明确升级时执行以下操作。
 
@@ -34,6 +34,16 @@ pwsh -NoProfile -File ./tools/be.ps1 editor $project
 Invoke-BeProcess (Get-Wang) @('get','--update','editor') 120
 . ./tools/resolve-gui.ps1
 Get-BeGuiRoot
+```
+
+验证锁文件和 Git 包时，在仓根运行下列命令。双窗口探针会向自己的窗口投递消息，运行时请保持测试窗口可见。PNG 回读保存在 `build/shots/gui/`。编辑器首帧另存到 `build/shots/editor-demo2d.png` 和 `build/shots/editor-demo3d.png`。若最大化客户区不足 1920×1080，首帧命令会尝试使用本显示器上的无边框全高清窗口。常规启动不改变。
+
+```powershell
+pwsh -NoProfile -File ./tools/test-gui-lock.ps1
+pwsh -NoProfile -File ./tools/test-wang-gui.ps1
+pwsh -NoProfile -File ./editor/tests/texdecode.ps1
+pwsh -NoProfile -File ./editor/tools/verify-ui-headless.ps1 -Render
+pwsh -NoProfile -File ./tools/be.ps1 editor smoke
 ```
 
 ## 工作区

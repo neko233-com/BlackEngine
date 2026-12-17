@@ -183,7 +183,7 @@ try {
     Copy-Plain "$root/tests/headless/pointer.wang" "$app/src/pointer.wang"
     Copy-Plain "$root/tests/headless/layout_dialog.wang" "$app/src/layout_dialog.wang"
     $guiRoot=Get-BeGuiRoot
-    foreach($unit in 'gui','viewport','retained','events','tracks','virtual_list','text_flow'){
+    foreach($unit in 'gui','viewport','retained','events','tracks','virtual_list','text_flow','dock'){
         Copy-Plain "$guiRoot/src/$unit.wang" "$out/gui/src/$unit.wang"
     }
     Copy-Plain "$root/tests/headless/backend.wang" "$out/gui/src/windows.wang"

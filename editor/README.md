@@ -26,7 +26,7 @@
 
 **[联机双开调试](docs/desktop-review.md#本机联机双开)**：手动启动 Tools → Start sync server，选择帧同步或状态同步后用 F6 双开。Ctrl+Shift+P 同时暂停两席，Ctrl+Alt+P 单步。两席标题显示确认的 tick；姿态或粒子摘要不一致时暂停检查。需要配套的引擎与联机服务。
 
-使用 pwsh 7.7+ 和兼容的 Wang CLI。[wang.toml](wang.toml) 引用 `wang-gui` 标签 `v0.1.0`，[wang.lock](wang.lock) 固定提交。原生构建、窗口测试与打包通过 `Get-BeGuiRoot` 核验本地缓存，从中读取源码和 `fonts/private` 字体。更新时按[升级流程](../docs/unified-editor.md#升级编辑器-gui-依赖)操作。工程与引擎用绝对路径。引擎依次取 `--engine`、`BLACKENGINE_ROOT`、包含 tools/templates.ps1 的上级目录，不用工程元数据指定的 SDK。打开工程不执行其代码；只有显式触发时才用受信安装中的固定脚本，通过 Win32 CreateProcessW 直接传给 pwsh -NoProfile -File，不执行拼接的 shell 表达式。构建、测试和运行可能执行工程代码，请仅对可信工程操作。未安装编译器、原生工具链或玩家时查控制台，不会回退浏览器。
+使用 pwsh 7.7+ 和兼容的 Wang CLI。[wang.toml](wang.toml) 引用 `wang-gui` 标签 `v0.2.0`，[wang.lock](wang.lock) 固定提交。原生构建、窗口测试与打包通过 `Get-BeGuiRoot` 核验本地缓存，从中读取源码和 `fonts/private` 字体。更新时按[升级流程](../docs/unified-editor.md#升级编辑器-gui-依赖)操作。工程与引擎用绝对路径。引擎依次取 `--engine`、`BLACKENGINE_ROOT`、包含 tools/templates.ps1 的上级目录，不用工程元数据指定的 SDK。打开工程不执行其代码；只有显式触发时才用受信安装中的固定脚本，通过 Win32 CreateProcessW 直接传给 pwsh -NoProfile -File，不执行拼接的 shell 表达式。构建、测试和运行可能执行工程代码，请仅对可信工程操作。未安装编译器、原生工具链或玩家时查控制台，不会回退浏览器。
 
 ## 工作流
 
