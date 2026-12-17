@@ -1,15 +1,18 @@
-// BECANVAS1 transactions. Keep source and selection in history, never a
+// BECANVAS1/2 transactions. Keep source and selection in history, never a
 // texture, layout, or live reference into an older hierarchy.
 import "../../src/ui/canvas_asset.wang" as asset;
 @version("1")
 
 pub class Row {
-    kind:string;parent:int32;x:int64;y:int64;w:int64;h:int64;color:string;label:string;
+    kind:string;parent:int32;x:int64;y:int64;w:int64;h:int64;color:string;label:string;uid:int64;
 }
 class Revision {body:string;selected:int32;}
 pub class Draft {
     body:string;saved:string;error:string;selected:int32;rows:List<Row>;
-    width:int64;height:int64;radius:int64;background:string;
+    width:int64;height:int64;radius:int64;background:string;nextUid:int64;
+    // The allocation floor survives undo, even across a reverted upgrade.
+    // The serialized nextUid still belongs to the exact revision on screen.
+    uidFloor:int64;
     valid:bool;lines:List<string>;endings:List<string>;past:List<Revision>;future:List<Revision>;
     order:List<int32>;positions:List<int32>;
 }
@@ -39,11 +42,18 @@ fn publish(d:Draft,body:string,selected:int32){
         if(i==0){
             d.width=ParseI64(f.Get(1));d.height=ParseI64(f.Get(2));
             d.radius=ParseI64(f.Get(3));d.background=f.Get(4);
+            d.nextUid=0;
+            if(f.Get(0)=="BECANVAS2"){
+                d.nextUid=ParseI64(f.Get(5));
+                d.uidFloor=Math.Imax(d.uidFloor,d.nextUid);
+            }
         }else{
             let parent=ParseI64(f.Get(1));
+            var uid:int64=0;
+            if(d.nextUid>0){uid=ParseI64(f.Get(8));}
             d.rows.Push(new Row{kind:f.Get(0),parent:parent as int32,
                 x:ParseI64(f.Get(2)),y:ParseI64(f.Get(3)),w:ParseI64(f.Get(4)),h:ParseI64(f.Get(5)),
-                color:f.Get(6),label:f.Get(7)});
+                color:f.Get(6),label:f.Get(7),uid:uid});
         }
         i+=1;
     }
@@ -52,14 +62,22 @@ fn publish(d:Draft,body:string,selected:int32){
 }
 pub fn open(text:string)->Draft {
     let d=new Draft{body:text,saved:text,error:"",selected: -1,rows:List.New(),valid:false,
-        width:0,height:0,radius:0,background:"",lines:List.New(),endings:List.New(),
+        width:0,height:0,radius:0,background:"",nextUid:0,uidFloor:1,lines:List.New(),endings:List.New(),
         past:List.New(),future:List.New(),order:List.New(),positions:List.New()};
     let reason=asset.decode(text).error;
     if(reason!=""){d.error=reason;return d;}
     publish(d,text,0);return d;
 }
+pub fn resolve(d:Draft,uid:int64)->int32 {
+    if(!d.valid || uid<=0 || uid>=d.nextUid){return -1;}
+    var i:int32=0;
+    while(i<d.rows.Len()){
+        if(d.rows.Get(i).uid==uid){return i;}
+        i+=1;
+    }
+    return -1;
+}
 pub fn dirty(d:Draft)->bool {return d.body!=d.saved;}
-pub fn saved(d:Draft){if(d.valid){d.saved=d.body;}}
 pub fn undo_count(d:Draft)->int32 {return d.past.Len();}
 pub fn redo_count(d:Draft)->int32 {return d.future.Len();}
 
@@ -100,12 +118,65 @@ fn patch(line:string,first:int32,end:int32,value:string)->string {
     }
     return out.Join("\t");
 }
+fn branch_header(d:Draft,line:string)->string {
+    if(d.nextUid==0 || d.uidFloor==d.nextUid){return line;}
+    return patch(line,5,6,ToString(d.uidFloor));
+}
+// Prepare a write without changing the document or undo history. A failed
+// compare-and-swap must still leave the initial V1 upgrade reversible.
+pub fn save_text(d:Draft)->string {
+    if(!d.valid){return "";}
+    if(d.nextUid==0 || d.uidFloor==d.nextUid){return d.body;}
+    let header=d.lines.Get(0);
+    let text=branch_header(d,header)+d.body.Substr(header.Len(),d.body.Len()-header.Len());
+    if(text.Len()>32768){
+        reject(d,"Canvas file exceeds 32768 bytes");return "";
+    }
+    return text;
+}
+pub fn saved(d:Draft){
+    let text=save_text(d);
+    if(text==""){return;}
+    if(text!=d.body){publish(d,text,d.selected);}
+    d.saved=text;
+    if(d.nextUid==0){return;}
+    // A published V2 document can already have external UID references.
+    // Never let undo strip them. Keep all edits since the upgrade.
+    var kept:int32=0;var i:int32=0;
+    while(i<d.past.Len()){
+        let rev=d.past.Get(i);
+        if(rev.body.StartsWith("BECANVAS2\t")){
+            if(i!=kept){d.past.Set(kept,rev);}
+            kept+=1;
+        }
+        i+=1;
+    }
+    while(d.past.Len()>kept){d.past.Pop();}
+}
+pub fn upgrade(d:Draft)->bool {
+    if(!d.valid){return false;}
+    if(d.nextUid!=0){d.error="";return false;}
+    let next=d.uidFloor+d.rows.Len();
+    if(next>2147483647){return reject(d,"Canvas UID space exhausted");}
+    let out:List<string> = List.New();
+    out.Push(patch(d.lines.Get(0),0,1,"BECANVAS2")+"\t"+ToString(next));
+    out.Push(d.endings.Get(0));
+    var i:int32=0;
+    while(i<d.rows.Len()){
+        out.Push(d.lines.Get(i+1)+"\t"+ToString(d.uidFloor+i));
+        out.Push(d.endings.Get(i+1));i+=1;
+    }
+    return commit(d,out.Join(""),d.selected);
+}
 fn edit(d:Draft,line:int32,first:int32,end:int32,value:string)->bool {
     let replacement=patch(d.lines.Get(line),first,end,value);
     if(replacement==d.lines.Get(line)){d.error="";return false;}
     let out:List<string> = List.New();var i:int32=0;
     while(i<d.lines.Len()){
-        if(i==line){out.Push(replacement);}else{out.Push(d.lines.Get(i));}
+        var row=d.lines.Get(i);
+        if(i==line){row=replacement;}
+        if(i==0){row=branch_header(d,row);}
+        out.Push(row);
         out.Push(d.endings.Get(i));i+=1;
     }
     return commit(d,out.Join(""),d.selected);
@@ -132,18 +203,32 @@ pub fn set_canvas(d:Draft,radius:int64,background:string)->bool {
     return edit(d,0,3,5,ToString(radius)+"\t"+background);
 }
 
-// Append without touching any existing byte. Prefer the final local newline
-// style, including when the document has no newline after its last row.
-fn extend(d:Draft,lines:List<string>)->bool {
+// A subtree is allocated in a single transaction. Only publish advances
+// the UID floor, so validation failures cannot consume IDs or truncate redo.
+fn extend(d:Draft,lines:List<string>,copied:bool)->bool {
     let count=d.rows.Len();
     if(count+lines.Len()>256){return reject(d,"Canvas supports at most 256 elements");}
+    var base=d.body;
+    if(d.nextUid>0){
+        let next=d.uidFloor+lines.Len();
+        if(next>2147483647){return reject(d,"Canvas UID space exhausted");}
+        let header=d.lines.Get(0);
+        base=patch(header,5,6,ToString(next))+d.body.Substr(header.Len(),d.body.Len()-header.Len());
+        var i:int32=0;
+        while(i<lines.Len()){
+            let uid=ToString(d.uidFloor+i);
+            if(copied){lines.Set(i,patch(lines.Get(i),8,9,uid));}
+            else{lines.Set(i,lines.Get(i)+"\t"+uid);}
+            i+=1;
+        }
+    }
     let ending=d.endings.Get(count);
     var sep=ending;
     if(sep=="" && count>0){sep=d.endings.Get(count-1);}
     if(sep==""){sep="\n";}
     var prefix="";
     if(ending==""){prefix=sep;}
-    return commit(d,d.body+prefix+lines.Join(sep)+ending,count);
+    return commit(d,base+prefix+lines.Join(sep)+ending,count);
 }
 pub fn append(d:Draft,kind:string,parent:int32)->bool {
     if(!d.valid){return false;}
@@ -153,11 +238,15 @@ pub fn append(d:Draft,kind:string,parent:int32)->bool {
     var w:int64=160;var h:int64=80;var color="27374D";var label="-";
     if(kind=="button"){w=104;h=28;color="347BD5";}
     else if(kind=="text"){w=88;h=18;color="EAF2FF";label="Label";}
+    else if(kind=="particles"){
+        if(d.nextUid==0){return reject(d,"Upgrade to BECANVAS2 before adding particles");}
+        color="FFD166";label="add,24,4,255,0,-24,90,42";
+    }
     else if(kind!="panel"){return reject(d,"Unknown canvas element kind");}
     w=Math.Imin(w,pw);h=Math.Imin(h,ph);
     let extra:List<string> = List.New();
     extra.Push(kind+"\t"+ToString(parent)+"\t"+rect((pw-w)/2,(ph-h)/2,w,h)+"\t"+color+"\t"+label);
-    return extend(d,extra);
+    return extend(d,extra,false);
 }
 
 fn sibling(d:Draft,delta:int32)->int32 {
@@ -204,7 +293,7 @@ fn plan_move(d:Draft,gap:int32)->bool {
     // Replace the temporary carry flags with the inverse permutation.
     i=0;
     while(i<n){d.positions.Set(d.order.Get(i),i);i+=1;}
-    var bytes=d.body.Len();
+    var bytes=d.body.Len()+branch_growth(d);
     if(bytes+2*n<=32768){return true;}
     i=0;
     while(i<n){
@@ -214,10 +303,14 @@ fn plan_move(d:Draft,gap:int32)->bool {
     }
     return bytes<=32768;
 }
+fn branch_growth(d:Draft)->int64 {
+    if(d.nextUid==0 || d.uidFloor==d.nextUid){return 0;}
+    return ToString(d.uidFloor).Len()-ToString(d.nextUid).Len();
+}
 pub fn can_move(d:Draft,delta:int32)->bool {
     var gap=sibling(d,delta);
     if(gap<0){return false;}
-    if(d.body.Len()+2*d.rows.Len()<=32768){return true;}
+    if(d.body.Len()+2*d.rows.Len()+9<=32768){return true;}
     if(delta>0){gap+=1;}
     return plan_move(d,gap);
 }
@@ -235,7 +328,7 @@ pub fn move_to(d:Draft,target:int32,after:bool)->bool {
     if(after){gap+=1;}
     if(!plan_move(d,gap)){return reject(d,"Canvas file exceeds 32768 bytes");}
     let out:List<string> = List.New();
-    out.Push(d.lines.Get(0));out.Push(d.endings.Get(0));
+    out.Push(branch_header(d,d.lines.Get(0)));out.Push(d.endings.Get(0));
     var i:int32=0;
     while(i<n){
         let id=d.order.Get(i);
@@ -277,12 +370,12 @@ pub fn duplicate(d:Draft)->bool {
         }
         copy.Push(id);i+=1;
     }
-    return extend(d,extra);
+    return extend(d,extra,true);
 }
 pub fn remove(d:Draft)->bool {
     if(!selected_row(d)){return false;}
     let remap:List<int32> = List.New();
-    let out:List<string> = List.New();out.Push(d.lines.Get(0));
+    let out:List<string> = List.New();out.Push(branch_header(d,d.lines.Get(0)));
     var ending=d.endings.Get(0);
     var count:int32=0;var i:int32=0;
     while(i<d.rows.Len()){

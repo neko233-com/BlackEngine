@@ -200,10 +200,10 @@ function Invoke-CanvasStorageCases([string]$Base,[string]$Exe){
     }
 }
 function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$clientH=1080){
-    $expected='variables','themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality','waveform','invalidwav','mono','orbit','rootmotion','canvastilt','canvasdesign','groups','grouped','placement','layoutsteps','meters','designer','tracks'
+    $expected='variables','themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality','waveform','invalidwav','mono','orbit','rootmotion','canvastilt','canvasdesign','canvasfx','groups','grouped','placement','layoutsteps','meters','designer','tracks'
     $snapshot=$null
     $canvasReport=$null
-    if($Sprites){$expected='atlas','night','builtin','sound','geometry','wireframe','canvasortho','canvaslayout','tools','noaudio','builder','emptytracks'}
+    if($Sprites){$expected='atlas','night','builtin','sound','geometry','wireframe','canvasortho','canvaslayout','canvasstars','tools','noaudio','builder','emptytracks'}
     if($CanvasGpu){
         $marker=if($Sprites){'canvaslayout'}else{'canvasdesign'}
         $expected=@(foreach($item in $expected){$item;if($item -eq $marker){$marker.Replace('canvas','gpu')}})
@@ -256,8 +256,13 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
                     if(!($hits -cmatch "^canvas:$action\t")){throw "Missing canvas control $action"}
                 }
             }
+            if($name -in 'canvasfx','canvasstars'){
+                foreach($action in 'particles','prev','next','play','rewind','blend','field:count','field:size','field:alpha','field:dx','field:dy','field:period','field:seed'){
+                    if(!($hits -cmatch "^cd:$action\t")){throw "Missing particle editor control $action"}
+                }
+            }
             if($name -in 'canvasdesign','canvaslayout'){
-                foreach($action in 'save','close','undo','board','pan','snap','row:9','drag:9','field:x','field:color','field:radius'){
+                foreach($action in 'upgrade','save','close','undo','board','pan','snap','row:9','drag:9','field:x','field:color','field:radius'){
                     if(!($hits -cmatch "^cd:$action\t")){throw "Missing designer control $action"}
                 }
             }

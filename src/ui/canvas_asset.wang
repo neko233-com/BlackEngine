@@ -1,18 +1,56 @@
-// BECANVAS1 is inert, tab-delimited UTF-8 restricted to printable ASCII.
+// BECANVAS1 and BECANVAS2 are inert, tab-delimited UTF-8 restricted to printable ASCII.
 // Text is rendered by CanvasSystem's built-in 5x7 atlas. No path resolution.
 import "../core/bmath.wang" as m;
 import "canvas.wang" as canvas;
 import "canvas_system.wang" as ui;
 import "world_canvas.wang" as world;
+import "canvas_emitter.wang" as fx;
 @version("1")
 
-pub class Asset {error:string;panel:world.Surface;}
-
+pub class Asset {
+    error:string;panel:world.Surface;nextUid:int64;uids:List<int64>;
+    emitters:List<fx.Emitter>;particles:int64;tick:int64;
+}
+fn blank(reason:string)->Asset{
+    return new Asset{error:reason,panel:world.surface(1,1,1),nextUid:0,uids:List.New(),
+        emitters:List.New(),particles:0,tick:0};
+}
 fn fail(line:int32,reason:string)->Asset {
-    return new Asset{error:"canvas line "+ToString(line)+" - "+reason,panel:world.surface(1,1,1)};
+    return blank("canvas line "+ToString(line)+" - "+reason);
 }
 
-// Every legal field is within [-4096,4096]. A separate sentinel also rejects
+// A key is scoped to the owning asset. IDs are stored separately from
+// positional row numbers, including when the hierarchy is reordered.
+pub fn uid(a:Asset,row:int64)->int64 {
+    if(row<0 || row>=a.uids.Len()){return 0;}
+    return a.uids.Get(row as int32);
+}
+pub fn resolve(a:Asset,key:int64)->int64 {
+    if(key<=0 || key>=a.nextUid){return -1;}
+    var i:int32=0;
+    while(i<a.uids.Len()){if(a.uids.Get(i)==key){return i;}i+=1;}
+    return -1;
+}
+pub fn seek(a:Asset,tick:int64)->bool {
+    if(a.error!="" || tick<0 || tick>2147483647){return false;}
+    if(a.tick==tick){return true;}
+    var i:int32=0;
+    while(i<a.emitters.Len()){fx.sample(a.emitters.Get(i),tick);i+=1;}
+    if(i>0){a.panel.dirty=true;}
+    a.tick=tick;return true;
+}
+fn positive(s:string)->int64 {
+    if(s.Len()<1 || s.Len()>10 || s.StartsWith("0")){return 0;}
+    let bytes=s.AsBytes();var i:int32=0;var n:int64=0;
+    while(i<bytes.Len()){
+        let c=bytes[i];if(c<48 || c>57){return 0;}
+        n=n*10+c-48;i+=1;
+    }
+    if(n>2147483647){return 0;}
+    return n;
+}
+
+// Geometry fields are within [-4096,4096]. A separate sentinel also rejects
 // partial parses, leading zeros, -0 and non-decimal signs.
 fn decimal(s:string)->int64 {
     if(s.Len()<1 || s.Len()>5){return 99999;}
@@ -42,12 +80,18 @@ fn rgb(s:string)->int64 {
     return n;
 }
 
-fn add(sys:ui.CanvasSystem,line:string)->string {
+fn add(a:Asset,sys:ui.CanvasSystem,line:string)->string {
     // The sentinel preserves a trailing empty label in both Wang backends.
     let fields=(line+"\t!").Split("\t");
-    if(fields.Len()!=9){return "expected eight element columns";}
+    if(a.nextUid>0){
+        if(fields.Len()!=10){return "expected nine element columns";}
+        let key=positive(fields.Get(8));
+        if(key==0 || key>=a.nextUid || resolve(a,key)>=0){return "invalid or duplicate element UID";}
+        a.uids.Push(key);
+    }else if(fields.Len()!=9){return "expected eight element columns";}
     let kind=fields.Get(0);let parent=decimal(fields.Get(1));
-    if(kind!="button" && kind!="panel" && kind!="text"){return "unsupported element kind";}
+    let particles=kind=="particles" && a.nextUid>0;
+    if(!particles && kind!="button" && kind!="panel" && kind!="text"){return "unsupported element kind";}
     if(parent< -1 || parent>=sys.elements.Len()){return "parent must be -1 or an earlier element";}
     let x=decimal(fields.Get(2));let y=decimal(fields.Get(3));
     let w=decimal(fields.Get(4));let h=decimal(fields.Get(5));
@@ -57,14 +101,21 @@ fn add(sys:ui.CanvasSystem,line:string)->string {
     var label=fields.Get(7);
     if(kind=="text"){
         if(label.Len()<1 || label.Len()>96){return "expected 1..96 printable ASCII characters";}
-    }else{
+    }else if(!particles){
         if(label!="-"){return "panel and button labels must be -";}
         label="";
     }
     let right=x+w;let bottom=y+h;
     let rt=canvas.rt_anchored(m.v2(0.0,0.0),m.v2(0.0,0.0),
         m.v2(x as float64,y as float64),m.v2(right as float64,bottom as float64));
-    ui.CanvasAddElement(sys,0,parent,rt,kind,color,label,true);
+    if(particles){
+        if(a.emitters.Len()>=32){return "more than 32 emitters";}
+        let e=fx.create(label,w,h,color);
+        if(e.error!=""){return e.error;}
+        if(a.particles+e.source.capacity>1024){return "more than 1024 particles";}
+        a.emitters.Push(e);a.particles+=e.source.capacity;
+        if(ui.CanvasAddParticles(sys,0,parent,rt,e.source,e.additive)<0){return "invalid emitter binding";}
+    }else{ui.CanvasAddElement(sys,0,parent,rt,kind,color,label,true);}
     return "";
 }
 
@@ -92,7 +143,11 @@ pub fn decode(text:string)->Asset {
     if(body==""){return fail(1,"missing BECANVAS1 header");}
     let rows=body.Split("\n");
     let header=(rows.Get(0)+"\t!").Split("\t");
-    if(header.Len()!=6 || header.Get(0)!="BECANVAS1"){return fail(1,"invalid BECANVAS1 header");}
+    var next:int64=0;
+    if(header.Get(0)=="BECANVAS2"){
+        if(header.Len()!=7){return fail(1,"expected BECANVAS2 header with next UID");}
+        next=positive(header.Get(5));if(next==0){return fail(1,"invalid next UID");}
+    }else if(header.Len()!=6 || header.Get(0)!="BECANVAS1"){return fail(1,"invalid BECANVAS1 header");}
     let w=decimal(header.Get(1));let h=decimal(header.Get(2));
     if(w<1 || w>768 || h<1 || h>512){return fail(1,"expected width 1..768 and height 1..512");}
     let radius=decimal(header.Get(3));
@@ -101,10 +156,11 @@ pub fn decode(text:string)->Asset {
 
     // Validate the entire hierarchy and its actual clipped overdraw before
     // allocating the texture or submitting any draw calls.
+    let a=blank("");a.nextUid=next;
     let sys=ui.CanvasNew(w,h,1.0,0,"WorldSpace");
     i=1;
     while(i<rows.Len()){
-        let reason=add(sys,rows.Get(i));
+        let reason=add(a,sys,rows.Get(i));
         if(reason!=""){return fail(i+1,reason);}
         i+=1;
     }
@@ -118,5 +174,5 @@ pub fn decode(text:string)->Asset {
     }
     let panel=world.surface(1,w,h);
     panel.sys=sys;panel.radius=radius;panel.background=background;
-    return new Asset{error:"",panel:panel};
+    a.panel=panel;return a;
 }

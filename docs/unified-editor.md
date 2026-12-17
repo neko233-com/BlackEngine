@@ -34,7 +34,7 @@ pwsh -NoProfile -File ./tools/be.ps1 editor $project
 
 按 F8 或从 Window 菜单打开 Live Diagnostics。点 [音频](../editor/docs/audio-monitor.md) 可逐块查看离线混音电平、削波位置、语音队列和设备错误。面板显示当前布局、选中对象、修改状态、相机、模拟、性能样本和控制台计数。可以直接跳到 Console、Profiler 或 Agent。玩家就绪后可以请求暂停、继续或单步，联机仍须通过原有同步检查。Esc 关闭。点击 Copy JSON 才会写入系统剪贴板。
 
-在 Project 搜索 `t:canvas`，打开[空间画布检查器](canvas-assets.md)。单击画面可查询目标控件与局部像素，支持切换正交、透视和前景遮挡。用 F8 的 `canvasPreview` 读取当前参数与命中。点击「编辑」在独立草稿中移动控件、调整大小、修改文本和外观。拖动六点手柄调整同级顺序。F8 可切换[硬件绘制](gpu-ui.md)和复制诊断数据。支持[按计划回放](canvas-testing.md)。
+在 Project 搜索 `t:canvas`，打开[空间画布检查器](canvas-assets.md)。单击画面可查询目标控件与局部像素，支持切换正交、透视和前景遮挡。用 F8 的 `canvasPreview` 读取当前参数与命中。在设计器中选择「升级稳定 ID」可保存粒子图层，预览动画并按 UID 跟踪热重载后的选中项。可用 [Signal](../examples/preview/Signal.canvas) 和[验收计划](canvas-testing.md)验证。点击「编辑」在独立草稿中移动控件、调整大小、修改文本和外观。拖动六点手柄调整同级顺序。F8 可切换[硬件绘制](gpu-ui.md)和复制诊断数据。支持[按计划回放](canvas-testing.md)。
 
 [预览与 Headless 工作流](creation-workflows.md) 说明怎样导出相同结构的 2D、3D 快照。离线记录使用测试字体和绘制契约，不能替代私有 GUI 的窗口、GPU 或剪贴板验证。
 

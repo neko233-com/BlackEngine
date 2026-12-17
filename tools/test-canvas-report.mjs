@@ -14,6 +14,11 @@ const frame = {
 }
 const miss = {...frame,file:'frame-001.png',time_ms:100,projection:'perspective',depth:3000,
   yaw:-179,opacity:0,probeX:7,probeY:3,surface:-1,target:-1,localX:-1,localY:-1}
+function v2(sample,tick,particles,targetUid) {
+  const command="pwsh -NoProfile -File ./tools/be.ps1 preview canvas 'D:/UI/Relay station.canvas' "+
+    `tick=${tick} ${sample.projection} probe=${sample.probeX},${sample.probeY} capture`
+  return {...sample,tick,particles,targetUid,command}
+}
 
 function report(frames, mode='canvas', png={width:8,height:4}) {
   const noop=()=>{}
@@ -44,7 +49,10 @@ function report(frames, mode='canvas', png={width:8,height:4}) {
     window:{addEventListener:noop},performance:{now:()=>0},
     navigator:{clipboard:{writeText:async value=>{copied=value}}},
     setTimeout:noop,clearTimeout:noop,requestAnimationFrame:fn=>{tick=fn;return 1},cancelAnimationFrame:()=>{tick=null},
-    Image:class {constructor(){Object.assign(this,element(),{complete:true,naturalWidth:png.width,naturalHeight:png.height})}},
+    Image:class {
+      constructor(){Object.assign(this,element(),{complete:true,naturalWidth:png.width,naturalHeight:png.height})}
+      cloneNode(){return Object.assign(element(),{src:this.src})}
+    },
     ResizeObserver:class {constructor(fn){this.fn=fn}observe(){this.fn()}}
   }
   script.runInNewContext(env,{timeout:1000})
@@ -58,6 +66,9 @@ test('canvas opens with no material or FOV data and retains zero IDs and raw opa
   assert.equal($('heading').textContent,'空间 UI 序列')
   assert.equal($('colorRow').hidden,true)
   assert.equal($('probeInfo').hidden,false)
+  assert.equal($('targetUidLabel').hidden,true)
+  assert.equal($('targetUid').hidden,true)
+  assert.equal($('parameters').children.length,3)
   assert.equal($('surfaceId').textContent,'0')
   assert.equal($('targetId').textContent,'0')
   assert.equal($('localPixel').textContent,'(0, 0)')
@@ -68,6 +79,85 @@ test('canvas opens with no material or FOV data and retains zero IDs and raw opa
   assert.equal(chart(0)[2].textContent,'1,250 mm')
   assert.equal(chart(1)[2].textContent,'179°')
   assert.equal(chart(2)[2].textContent,'255/255')
+})
+
+test('V2 displays a stable UID separately from row zero and preserves tick commands during reverse sampling',()=>{
+  const first=v2(frame,2147483647,1024,2147483646)
+  const last=v2(miss,0,0,0)
+  const {$,advance,chart,copied}=report([first,last])
+  assert.equal($('error').textContent,'')
+  assert.equal($('targetUidLabel').hidden,false)
+  assert.equal($('targetUid').hidden,false)
+  assert.equal($('targetLabel').textContent,'控件行号')
+  assert.equal($('targetId').textContent,'0')
+  assert.equal($('targetUid').textContent,'2147483646')
+  assert.equal(chart(3)[0].textContent,'粒子帧')
+  assert.equal(chart(3)[2].textContent,'2,147,483,647')
+  assert.equal(chart(4)[0].textContent,'粒子数')
+  assert.equal(chart(4)[2].textContent,'1,024')
+  assert.equal($('command').textContent,first.command)
+  $('copyCommand').onclick()
+  assert.equal(copied(),first.command)
+  $('pin').onclick()
+  $('play').onclick()
+  advance(110)
+  assert.match($('reference').textContent,/粒子帧 2147483647/)
+  assert.match($('frame').textContent,/粒子帧 0/)
+  assert.equal($('targetUid').textContent,'—')
+  assert.equal($('targetId').textContent,'—')
+  assert.equal(chart(3)[2].textContent,'0')
+  assert.equal(chart(3)[3].textContent,'-2,147,483,647')
+  assert.equal(chart(4)[2].textContent,'0')
+  assert.equal($('command').textContent,last.command)
+  $('copyCommand').onclick()
+  assert.equal(copied(),last.command)
+  $('prev').onclick()
+  assert.equal($('targetUid').textContent,'2147483646')
+  $('json').onclick()
+  assert.deepEqual(JSON.parse(copied()).frames,[first,last])
+})
+
+test('V2 keeps local surface coordinates without a control and permits repeated particle ticks',()=>{
+  const {$,chart}=report([v2(frame,42,24,1),v2({...frame,target:-1,time_ms:100},42,24,0)])
+  assert.equal($('error').textContent,'')
+  $('next').onclick()
+  assert.equal($('probeVerdict').textContent,'命中表面，未命中控件')
+  assert.equal($('localPixel').textContent,'(0, 0)')
+  assert.equal($('targetUid').textContent,'—')
+  assert.equal(chart(3)[3].textContent,'0')
+  assert.equal(chart(4)[2].textContent,'24')
+})
+
+test('all V2 fields are required together, with no version changes within the sequence',()=>{
+  const complete=v2(frame,0,0,1)
+  for(const frames of [[frame,complete],[complete,miss]]) {
+    const {$}=report(frames)
+    assert.match($('error').textContent,/第 2 帧.*V1.*V2/)
+    assert.equal($('picture').children.length,0)
+  }
+  const keys=['targetUid','tick','particles']
+  for(let mask=1;mask<7;mask++){
+    const partial={...frame}
+    keys.forEach((key,i)=>{if(mask & (1<<i))partial[key]=complete[key]})
+    const {$}=report([partial])
+    assert.match($('error').textContent,/第 1 帧.*V2/)
+    assert.equal($('picture').children.length,0)
+  }
+})
+
+test('V2 rejects inconsistent target UIDs, non-integer values and out-of-range particle counters',()=>{
+  const complete=v2(frame,0,24,1)
+  const bad=[{targetUid:0},{targetUid:2147483647},{target:256},{target:-1},v2(miss,0,24,1),
+    {tick:2147483648},{particles:1025}]
+  for(const key of ['targetUid','particles','tick']){
+    for(const value of [-1,1.25,'1',null,true])bad.push({[key]:value})
+  }
+  for(const patch of bad){
+    const {$}=report([complete,{...complete,...patch}])
+    assert.match($('error').textContent,/第 2 帧.*V2/,JSON.stringify(patch))
+    assert.equal($('app').hidden,true)
+    assert.equal($('picture').children.length,0)
+  }
 })
 
 test('playback advances curves, wraps yaw delta and clears stale hits on a miss',()=>{

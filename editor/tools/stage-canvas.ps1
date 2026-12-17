@@ -8,7 +8,7 @@ $modules=@{
     'render'='pipeline raster shade shadow billboard'
     'particles'='pool sim'
     'graphics'='canvas_gl wgl_context'
-    'ui'='canvas_asset canvas_stage canvas_system canvas world_canvas event batch text'
+    'ui'='canvas_asset canvas_emitter canvas_stage canvas_system canvas world_canvas event batch text'
 }
 $base=Get-Item -LiteralPath $Destination
 if(!$base.PSIsContainer -or $base.LinkType -or (Test-Path -LiteralPath "$Destination/src")){throw 'Expected fresh staging root'}

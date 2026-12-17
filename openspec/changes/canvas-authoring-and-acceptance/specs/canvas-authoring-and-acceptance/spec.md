@@ -68,3 +68,29 @@ The designer SHALL restrict reordering to siblings, retain all descendants and r
 - **WHEN** a case points outside the authoring board, enters text without a focused field or asserts an incorrect sibling index
 - **THEN** the case fails with a step number, reason and visual evidence
 - **AND** other cases in the same group can still run
+
+### Requirement: Stable bindings for animated controls
+A versioned canvas SHALL persist asset-local UIDs, allocate fresh identities for duplicates and preserve bindings across sibling edits and reloads.
+
+#### Scenario: Reorder and reload an effect
+- **WHEN** the author upgrades a positional document, adds a particle layer, moves it, saves and reloads the asset
+- **THEN** the UID resolves to its new row and the parent still owns the same children
+- **AND** deleting the selected element externally clears that selection on reload
+
+#### Scenario: Scrub pooled particles
+- **WHEN** the author visits ticks 0, 17 and 0 without editing the document
+- **THEN** the decoded pool is reused and the original texture is restored
+- **AND** the preview does not create a document edit
+
+### Requirement: Frame-specific visual evidence
+An isolated acceptance plan SHALL support stable layer references, absolute animation ticks and exact source texture RGB checks.
+
+#### Scenario: Sample the launch control
+- **WHEN** a plan selects a distant layer by UID and checks the launch control twice at tick 17 with a rewind in between
+- **THEN** the report contains both sampled RGB values, coordinates and ticks
+- **AND** the group verdict also checks the planned final texture digest
+
+#### Scenario: Reject an invalid probe
+- **WHEN** a planned point lies outside the texture or the color differs
+- **THEN** the failed case identifies the instruction and reason
+- **AND** an in-bounds mismatch preserves the measured color

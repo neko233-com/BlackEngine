@@ -1,0 +1,111 @@
+import "../src/ui/canvas_emitter.wang" as fx;
+import "../src/ui/canvas_system.wang" as ui;
+import "../src/ui/canvas.wang" as canvas;
+import "../src/core/bmath.wang" as m;
+import "../src/core/image.wang" as image;
+@version("1")
+
+fn reject(spec:string){
+    let e=fx.create(spec,16,8,0x123456);
+    Assert(e.error!="");AssertEq(e.source.capacity,0);AssertEq(e.source.active,0);
+    let reason=e.error;fx.sample(e,1);
+    AssertEq(e.error,reason);AssertEq(e.tick,-1);
+}
+
+@test
+fn spec_rejects_extra_fields_empty_tokens_and_noncanonical_numbers(){
+    reject("");reject("add,1,1,1,0,0,2");reject("add,1,1,1,0,0,2,0,");
+    reject("add,1,1,1,0,0,,0");reject("alpha,1,1,1,0,0,2,");
+    reject("ADD,1,1,1,0,0,2,0");reject("alpha,01,1,1,0,0,2,0");
+    reject("alpha,1,1,1,-0,0,2,0");reject("alpha,1,1,1,+1,0,2,0");
+    reject("alpha,1,1,1,0,0,2, 0");reject("alpha,1,1,1,0,0,2,1.0");
+    reject("add,1,1,1,0,0,2,0x12");reject("add,1,1,1,0,0,2,０");
+}
+
+@test
+fn bounds_reject_out_of_budget_before_allocating_slots(){
+    reject("add,0,1,1,0,0,2,0");reject("add,129,1,1,0,0,2,0");
+    reject("add,1,0,1,0,0,2,0");reject("add,1,33,1,0,0,2,0");
+    reject("add,1,1,0,0,0,2,0");reject("add,1,1,256,0,0,2,0");
+    reject("add,1,1,1,-4097,0,2,0");reject("add,1,1,1,0,4097,2,0");
+    reject("add,1,1,1,0,0,1,0");reject("add,1,1,1,0,0,3601,0");
+    reject("add,1,1,1,0,0,2,-1");reject("add,1,1,1,0,0,2,10000");
+    let spec="alpha,1,1,1,0,0,2,0";
+    Assert(fx.create(spec,1,1,0).error=="");
+    Assert(fx.create(spec,0,1,0).error!="");Assert(fx.create(spec,1,4097,0).error!="");
+    Assert(fx.create(spec,1,1,-1).error!="");Assert(fx.create(spec,1,1,16777216).error!="");
+    let e=fx.create("alpha,128,32,255,-4096,-4096,3600,9999",4096,4096,0xffffff);
+    AssertEq(e.error,"");AssertEq(e.source.active,128);AssertEq(e.source.free_top,0);
+    fx.sample(e,3599);
+    Assert(e.source.px.Get(0)== -16.0 && e.source.py.Get(0)== -16.0);
+}
+
+@test
+fn absolute_travel_has_signed_integer_rounding_and_pixel_aligned_odd_size(){
+    let e=fx.create("alpha,1,3,255,5,-5,3,42",8,8,0x1256ff);
+    let p=e.source;
+    AssertEq(e.error,"");Assert(!e.additive && !e.fade);AssertEq(e.tick,0);
+    Assert(p.px.Get(0)==1.5 && p.py.Get(0)==6.5);
+    Assert(p.cr0.Get(0)==18.0 && p.cg0.Get(0)==86.0 && p.cb0.Get(0)==255.0);
+    fx.sample(e,1);
+    Assert(p.px.Get(0)==4.5 && p.py.Get(0)==3.5);
+    Assert(p.life.Get(0)==2.0 && p.tnorm.Get(0)==0.5);
+    fx.sample(e,2);
+    Assert(p.px.Get(0)==6.5 && p.py.Get(0)==1.5);
+    Assert(p.ca0.Get(0)==255.0 && p.ca1.Get(0)==255.0);
+    fx.sample(e,3);
+    Assert(p.px.Get(0)==1.5 && p.py.Get(0)==6.5);
+}
+
+@test
+fn random_access_and_rewind_preserve_pool_and_staggered_phases(){
+    let spec="add,4,4,255,0,-24,90,42";
+    let e=fx.create(spec,100,60,0x18a4ff);
+    let other=fx.create(spec,100,60,0x18a4ff);
+    let changed=fx.create("add,4,4,255,0,-24,90,43",100,60,0x18a4ff);
+    Assert(e.additive);AssertEq(e.phase.Get(0),0);AssertEq(e.phase.Get(3),67);
+    let p=e.source;let positions=p.py;let x=p.px.Get(0);let y=p.py.Get(0);
+    Assert(x!=changed.source.px.Get(0) || y!=changed.source.py.Get(0));
+    fx.sample(e,87);fx.sample(e,1);fx.sample(e,2147483647);
+    fx.sample(other,2147483647%90);
+    var i:int32=0;
+    while(i<4){
+        Assert(p.px.Get(i)==other.source.px.Get(i) && positions.Get(i)==other.source.py.Get(i));
+        Assert(p.life.Get(i)==other.source.life.Get(i));AssertEq(p.state.Get(i),1);
+        i+=1;
+    }
+    fx.sample(e,0);Assert(positions.Get(0)==y && p.px.Get(0)==x);
+    AssertEq(p.active,4);AssertEq(p.free_top,0);AssertEq(p.px.Len(),4);
+}
+
+@test
+fn explicit_fade_and_invalid_tick_preserve_last_accepted_sample(){
+    let e=fx.create("add,1,2,255,4,0,3,0",6,2,0xffffff);
+    e.fade=true;fx.sample(e,1);
+    let p=e.source;Assert(p.ca0.Get(0)==128.0 && p.ca1.Get(0)==128.0);
+    fx.sample(e,-1);Assert(e.error!="");AssertEq(e.tick,1);
+    fx.sample(e,2147483648);Assert(e.error!="");AssertEq(e.tick,1);
+    Assert(p.px.Get(0)==3.0 && p.ca0.Get(0)==128.0);
+    fx.sample(e,2);AssertEq(e.error,"");Assert(p.ca0.Get(0)==0.0);
+    e.fade=false;fx.sample(e,2);Assert(p.ca0.Get(0)==255.0);
+    Assert(p.cr0.Get(0)==255.0 && p.cr1.Get(0)==255.0);
+}
+
+@test
+fn canvas_system_clips_local_motion_and_reproduces_the_same_frame_hash(){
+    let e=fx.create("add,1,8,255,5,0,2,0",4,4,0xff0000);
+    let sys=ui.CanvasNew(8,8,1.0,0,"WorldSpace");
+    let bounds=canvas.rt_anchored(m.v2(0.0,0.0),m.v2(0.0,0.0),m.v2(2.0,2.0),m.v2(6.0,6.0));
+    let button=ui.CanvasAddElement(sys,0,-1,bounds,"button",0x0000ff,"",true);
+    ui.CanvasAddParticles(sys,0,button,canvas.rt_fill(),e.source,e.additive);
+    let img=image.image_new(8,8);image.clear(img,0,0,0);
+    AssertEq(ui.CanvasRender(sys,img),2);AssertEq(sys.last_particles,1);
+    AssertEq(ui.CanvasHitTest(sys,2,2),button);
+    AssertEq(image.get_pixel(img,1,2),0);AssertEq(image.get_pixel(img,2,2),0xff00ff);
+    let original=image.frame_hash(img);
+    fx.sample(e,1);ui.CanvasRender(sys,img);
+    AssertEq(image.get_pixel(img,4,2),0x0000ff);AssertEq(image.get_pixel(img,5,2),0xff00ff);
+    AssertEq(image.get_pixel(img,6,2),0);Assert(image.frame_hash(img)!=original);
+    fx.sample(e,2);ui.CanvasRender(sys,img);
+    AssertEq(image.frame_hash(img),original);
+}

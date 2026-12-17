@@ -69,11 +69,16 @@ function Assert-CanvasPng([string]$Path,$Data){
 
 try{
     . "$PSScriptRoot/guard.ps1"
-    if($Commands.Count -notin 2,3 -or ($Commands.Count -eq 3 -and $Commands[2] -cne 'verify')){
-        throw 'Usage: be cui canvas-gpu INPUT.canvas NEW.png [verify]'
+    $usage='Usage: be cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]'
+    if($Commands.Count -lt 2 -or $Commands.Count -gt 4){throw $usage}
+    $tick='0'
+    $verify=$Commands.Count -gt 2 -and $Commands[-1] -ceq 'verify'
+    $length=$Commands.Count-[int]$verify
+    if($length -gt 2){
+        if($length -ne 3 -or $Commands[2] -cnotmatch '\Atick=(0|[1-9][0-9]{0,9})\z' -or [long]$Matches[1] -gt 2147483647){throw $usage}
+        $tick=$Matches[1]
     }
     if(!$IsWindows -or ![Environment]::Is64BitProcess){throw 'Canvas GPU requires Windows x64 with hardware OpenGL 4.3'}
-    $verify=$Commands.Count -eq 3
     $stage='paths'
     $source=Get-CanvasPath $Commands[0] '.canvas'
     $target=Get-NewCanvasPng $Commands[1]
@@ -96,8 +101,8 @@ try{
     }finally{Pop-Location}
 
     $stage='hardware'
-    $argv=@('input.canvas','result.png')
-    if(!$verify){$argv+='asset-only'}
+    $mode=if($verify){'verify'}else{'asset-only'}
+    $argv=@('input.canvas','result.png',$mode,$tick)
     $lines=[Collections.Generic.List[string]]::new()
     $failed=$false
     Push-Location -LiteralPath $base

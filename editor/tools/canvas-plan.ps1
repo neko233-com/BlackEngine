@@ -18,6 +18,10 @@ function Get-CanvasDigest([byte[]]$Bytes) {
     return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant()
 }
 function Test-CanvasInstruction([string]$Line) {
+    if($Line -cmatch '\Aseek\t(0|[1-9][0-9]{0,9})\z'){return [long]$Matches[1] -le 2147483647}
+    if($Line -cmatch '\Aexpect\trgb:(0|[1-9][0-9]{0,2}),(0|[1-9][0-9]{0,2})\t[0-9A-F]{6}\z'){
+        return [int]$Matches[1] -lt 768 -and [int]$Matches[2] -lt 512
+    }
     # Parent IDs must precede their children. With 256 elements the last
     # possible parent is 254, while the final root can be sibling 255.
     if($Line -cmatch '\Aexpect\t(parent|sibling)\t(-1|0|[1-9][0-9]{0,2})\z'){
@@ -25,8 +29,28 @@ function Test-CanvasInstruction([string]$Line) {
         if($Matches[1] -ceq 'parent'){return $index -ge -1 -and $index -le 254}
         return $index -ge 0 -and $index -le 255
     }
-    return $Line -cmatch '\Aclick\t(row:[0-9]{1,3}|field:(x|y|w|h|color|label|background|radius)|undo|redo|snap|fit|pan|duplicate|child|panel|button|text|earlier|later|yes|no)\z' -or
+    if($Line -cmatch '\Aclick\tuid:([1-9][0-9]{0,9})\z'){
+        return [long]$Matches[1] -le 2147483646
+    }
+    if($Line -cmatch '\Aexpect\t(uid|parentUid|tick|particles|count|size|alpha|dx|dy|period|seed|batches)\t(0|-?[1-9][0-9]{0,9})\z'){
+        $value=[long]$Matches[2]
+        switch -CaseSensitive ($Matches[1]){
+            uid       {return $value -ge 1 -and $value -le 2147483646}
+            parentUid {return $value -ge 0 -and $value -le 2147483646}
+            particles {return $value -ge 0 -and $value -le 1024}
+            count     {return $value -ge 1 -and $value -le 128}
+            size      {return $value -ge 1 -and $value -le 32}
+            alpha     {return $value -ge 1 -and $value -le 255}
+            dx        {return $value -ge -4096 -and $value -le 4096}
+            dy        {return $value -ge -4096 -and $value -le 4096}
+            period    {return $value -ge 2 -and $value -le 3600}
+            seed      {return $value -ge 0 -and $value -le 9999}
+            default   {return $value -ge 0 -and $value -le 2147483647} # tick or batches
+        }
+    }
+    return $Line -cmatch '\Aclick\t(row:[0-9]{1,3}|field:(x|y|w|h|color|label|background|radius|count|size|alpha|dx|dy|period|seed)|undo|redo|snap|fit|pan|duplicate|child|panel|button|text|earlier|later|yes|no|particles|blend|prev|next|rewind)\z' -or
            $Line -cmatch '\Atype\t[ -~]{1,96}\z' -or
+           $Line -cmatch '\Aexpect\tblend\t(add|alpha)\z' -or
            $Line -cmatch '\Aexpect\t(selected|layers|kind|x|y|w|h|color|label|radius|background|undo)\t[ -~]{1,96}\z' -or
            $Line -cmatch '\A(tap(\t[0-9]{1,4}){2}|drag(\t[0-9]{1,4}){4})\z'
 }
@@ -60,7 +84,7 @@ function Read-CanvasPlan([string]$Root,[string]$Group,[string]$Asset,[string]$St
             throw "Each PM case requires a final assertion. Check $key"
         }
     }
-    return @{pm=$pm;query=$query;spec=$spec;source=$source;cases=$cases}
+    return @{pm=$pm;query=$query;spec=$spec;source=$source;cases=$cases;asset=[IO.Path]::GetFileName($Asset);assetDigest=(Get-CanvasDigest $source)}
 }
 function Invoke-CanvasPlan($Plan,[string]$Sandbox,[string]$Fixture,[string]$Output,[switch]$Hardware) {
     $spec=$Plan.spec
@@ -74,7 +98,15 @@ function Invoke-CanvasPlan($Plan,[string]$Sandbox,[string]$Fixture,[string]$Outp
         $workspace="$Sandbox/$name"
         Copy-Item -LiteralPath $Fixture -Destination $workspace -Recurse
         $steps=$Plan.cases["$($task.task)/$($task.case)"]
-        [IO.File]::WriteAllBytes("$workspace/assets/Station.canvas",$Plan.source)
+        # Preserve the source label in evidence. Never use a user path,
+        # stream name, reserved device or a non-canvas suffix in the fixture.
+        $leaf=$Plan.asset
+        if($leaf -notmatch '\A[\p{L}\p{N}_-][\p{L}\p{N}_ .-]{0,79}\.canvas\z' -or
+           $leaf.Contains('..') -or $leaf -match '\A(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³]) *\.'){
+            $leaf='Input.canvas'
+        }
+        $file=[IO.File]::Open("$workspace/assets/$leaf",'CreateNew','Write','None')
+        try{$file.Write($Plan.source)}finally{$file.Dispose()}
         [IO.File]::WriteAllText("$workspace/gesture.tsv",($steps -join "`n"))
         $saved=@{}
         $profile=[IO.Directory]::CreateDirectory("$Sandbox/profile/$name")
@@ -101,11 +133,12 @@ function Invoke-CanvasPlan($Plan,[string]$Sandbox,[string]$Fixture,[string]$Outp
         if($start -le 0 -or $hits -lt $start+60 -or $end -le $hits -or $end -ne $trace.Count-2 -or
             $trace[-1] -cnotmatch '^@case (.+)$'){throw 'Incomplete canvas case'}
         $data=ConvertFrom-Json -InputObject $Matches[1]
+        if($data.asset -cne "assets/$leaf"){throw 'Unexpected canvas selected by replay'}
         if($data.textureHash -cnotmatch '^-?[0-9]+$' -or $data.conflict -or $data.gesture){throw 'Missing a stable canvas sample'}
         if($data.render.error -or ($Hardware -and ($data.render.backend -cne 'wgl' -or
             !$data.render.renderer -or $data.render.frames -lt 1 -or $data.render.readbacks -ne $data.render.frames)) -or
             (!$Hardware -and $data.render.backend -cne 'software')){throw 'Canvas render evidence unavailable'}
-        $detail=[ordered]@{task=$task.task;case=$task.case;state=$data;events=@($trace[0..($start-2)] | Where-Object { $_ -cmatch '^@event ' })}
+        $detail=[ordered]@{task=$task.task;case=$task.case;asset=$Plan.asset;assetSha256=$Plan.assetDigest;state=$data;events=@($trace[0..($start-2)] | Where-Object { $_ -cmatch '^@event ' })}
         if($data.failedStep){
             if($data.failedStep -lt 1 -or $data.failedStep -gt $steps.Count -or !$data.reason){throw 'Invalid step failure'}
             $detail.instruction=$steps[$data.failedStep-1]

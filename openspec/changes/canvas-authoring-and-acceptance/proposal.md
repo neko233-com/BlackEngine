@@ -10,4 +10,4 @@ A designer needs to edit a world panel, see its effect in the same session and g
 
 ## Impact
 
-The engine, editor and PM retain separate entry points. The canvas file format stays at BECANVAS1. Existing GPU renderers do not inherit software batch performance claims.
+The engine, editor and PM retain separate entry points. BECANVAS1 files remain readable. Authors can explicitly upgrade to BECANVAS2 to save particle parameters and stable bindings. PM plans can address a binding and verify texture colors at a chosen animation tick. Existing GPU renderers do not inherit software batch performance claims.

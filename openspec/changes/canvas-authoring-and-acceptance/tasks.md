@@ -14,7 +14,7 @@
 ## 3. Further coverage
 
 - [x] 3.1 Measure hardware draw calls on mixed content and compare pixels against the software path.
-- [ ] 3.2 Add serialized emitter bindings and verify hierarchy reordering with durable external references.
+- [x] 3.2 Add serialized emitter bindings and verify hierarchy reordering with durable external references.
 - [ ] 3.3 Add native player text fields, composition and IME replay without global input.
 
 ## 4. Authoring and agent evidence
@@ -23,3 +23,7 @@
 - [x] 4.2 Provide explicit hardware rendering in the designer and a single-record CLI with verified PNG output.
 - [x] 4.3 Replay PM sibling and parent expectations and reject mismatched reference images.
 - [x] 4.4 Verify device replacement, close and per-case failures across isolated replays.
+- [x] 4.5 Reuse particle storage during playback and scrubbing. Keep V1 readable and migration reversible up to first save.
+- [x] 4.6 Resolve a scrolled-off layer by UID, seek and check the same RGB twice across rewind with both renderers.
+- [x] 4.7 Confirm invalid points, wrong colors and unsupported seeks produce distinct case evidence.
+- [x] 4.8 Validate V1 and V2 reports and expose stable IDs, ticks and particles in the HTML inspector.

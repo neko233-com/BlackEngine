@@ -24,7 +24,7 @@ BlackEngine 是用 Wang 开发的 2D / 3D 引擎和 Windows 编辑器。引擎�
 - [图标与分辨率](docs/creator.md) · [PSD 转预制体](docs/psd.md) · [Wang Inspector 扩展](docs/inspector-library.md)
 - 引擎逻辑与场景使用 Wang；平台宿主单独负责窗口、图形 API、输入、资源验证和签名。原生构建在临时目录生成 AOT 翻译单元。
 - 渲染：可安装 Player 使用桌面 OpenGL 3.3、Android GLES 3 或浏览器 WebGPU，iOS 导出 Metal 工程源包。另有软件光栅、Vulkan 实验路径与 [Windows D3D12 原生打包与静态场景回读](docs/windows-graphics.md)。
-- UI 框架提供画布、锚点、布局组、图集、命中检测和事件。相邻且图集、混合方式兼容的控件、文字和粒子共用一批。Station 示例在 Windows OpenGL 上实测 1 次绘制。
+- UI 框架提供画布、锚点、布局组、图集、命中检测和事件。相邻且图集、混合方式兼容的控件、文字和粒子共用一批。Station 示例在 Windows OpenGL 上实测 1 次绘制。[Signal](examples/preview/Signal.canvas) 保存了五个发射器，支持按稳定 UID 选择、逐帧预览和 [PM 像素验收](docs/canvas-testing.md)。
 - 平台：Windows x64 MSI、MuMu Android 15 独立 APK / [AAB 分包](docs/android-app-bundle.md)与本机 Edge 实测；iOS 已导出源码，C 接口仅在 Windows 测过，不等于可安装 IPA。
 - 热更：[具名资源组](docs/asset-graph.md)支持共享依赖、增量烘焙、按组选块和整组预览。[BE4 签名发布](docs/bundles.md)支持断点恢复、灰度和高版本回滚。[行为表](docs/player-behavior.md)支持输入、定时切换和热更时保留活动状态。还可独立更新颜色、场景、贴图与音效库；不热替换任意代码。
 

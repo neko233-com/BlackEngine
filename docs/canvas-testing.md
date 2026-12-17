@@ -10,9 +10,11 @@ pwsh -NoProfile -File ./pm/tests/canvas.ps1
 pwsh -NoProfile -File ./pm/tests/canvas.ps1 -Mismatch
 pwsh -NoProfile -File ./pm/tests/canvas.ps1 -InvalidSteps
 pwsh -NoProfile -File ./pm/tests/canvas.ps1 -CanvasGpu
+pwsh -NoProfile -File ./pm/tests/canvas.ps1 -Bindings
+pwsh -NoProfile -File ./pm/tests/canvas.ps1 -Signal -CanvasGpu
 ```
 
-基础回放使用 [Station](../examples/preview/Station.canvas) 和[两条示例用例](../pm/examples/station.steps.tsv)，在临时工程追加排序用例。`-Mismatch` 故意改错选择用例的参考摘要，检查另外两项仍然通过。`-InvalidSteps` 检查点击画布外、无焦点输入和同级序号错误能否分别留下失败证据。`-CanvasGpu` 强制使用本机硬件绘制画布，缺少支持时终止验收。
+基础回放使用 [Station](../examples/preview/Station.canvas) 和[两条示例用例](../pm/examples/station.steps.tsv)，在临时工程追加排序用例。`-Mismatch` 故意改错选择用例的参考摘要，检查另外两项仍然通过。`-InvalidSteps` 检查点击画布外、无焦点输入、同级序号错误、纹理坐标越界、颜色不符和在 V1 跳帧能否分别留下失败证据。`-CanvasGpu` 强制使用本机硬件绘制画布，缺少支持时终止验收。
 
 自己的项目需要有 [PM 账本和分组清单](../pm/docs/acceptance.md)。准备画布和步骤文件，示例如下。用制表符分列，每个 case 依次填写任务 ID 和用例 ID。每个用例从同一份初始画布开始。
 
@@ -33,6 +35,17 @@ expect	x	4
 - `tap` 和 `drag` 使用 1920×1080 客户区内的画布坐标。拖动还需终点。输入必须命中设计器画布。未命中时当前用例失败。
 - `type` 向已聚焦字段输入 1 到 96 个可打印 ASCII 字符，随后按 Enter。当前画布格式的文字范围同样适用。
 - 最后一步必须是 `expect`。比较字段支持 selected、layers、kind、x、y、w、h、color、label、radius、background、undo、parent 和 sibling。parent 是父节点行号，根节点为 −1。sibling 是从 0 开始的同级序号。两者都要求选中有效元素。每个步骤文件只对应一个组，最多 16 例、每例 64 步，文件上限 32768 字节。
+
+### 检查粒子与指定帧颜色
+
+`-Bindings` 验收 V2 的新增、重排、撤销和混合批次。`-Signal` 运行[发射按钮用例](../pm/examples/signal.steps.tsv)，检验跳到第 17 帧、回到起点、再次定位后的颜色与最终纹理摘要。两者可以分别加 `-CanvasGpu`。默认使用软件画布。两种后端共用录制窗口，硬件模式仅替换画布纹理的渲染。
+
+- `click` 加 `uid:7001` 在 V2 层级中查找稳定 UID，必要时滚动到目标再点击。可断言 uid 和 parentUid，根层的 parentUid 为 0。
+- V2 支持点击 particles、blend、prev、next 和 rewind。count、size、alpha、dx、dy、period、seed 可用 field:字段名编辑，并配合 expect 验证。blend 取 add 或 alpha。particles 表示提交的粒子数，batches 表示批次数。
+- `seek` 的参数是 0 到 2147483647 的绝对动画刻度，定位后停止自动播放。用 `expect` 配 `tick` 验证。计划禁止启动连续播放。
+- `expect`、`rgb:192,108`、`60F1C8` 以制表符分列。坐标以原始画布纹理左上角为原点，取圆角遮罩前的 RGB，必须使用六位大写十六进制。采样与缩放、窗口字体无关。case-N.json 的 state.samples 记录 tick、x、y 和 rgb。越界返回 outside_texture，颜色不符时 state.observed 保留实测值。
+
+### 在自有项目中运行
 
 把下列四个路径换成实际路径。输入版本为两个文件 SHA-256 小写十六进制串按顺序拼接后，再按 ASCII 取一次 SHA-256。换行也参与版本计算。将得到的摘要填入清单首行的版本列。项目的任务内容和清单另有独立版本校验。建议在清单中人工审定参考帧摘要，避免用本轮实测结果自动更新基线。
 

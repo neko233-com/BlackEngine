@@ -1341,3 +1341,11 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - world_canvas.publish(surface) 在完整绘制后发布纹理对应的命中顺序。draw_published(frame,surface) 要求已发布，返回写入的像素数，失败返回 −1。调用方负责决定动态内容何时更新。draw 保持自动刷新行为。
 - canvas_draft.can_move(d,delta)、move_sibling(d,delta) 只接受 −1 和 1，move_to(d,target,after) 以同级行号和插入侧定位，均返回 bool。canvas_designer_view.row_at 与 lower_half 解析滚动后的目标行及其上、下半区。canvas_designer.shutdown(session) 在工作区或设计器退出时调用。canvas_device.target、toggle、render、diagnostics 和 close 管理会话的 Target。canvasDesigner.render.backend 为 software 或 wgl，只有取得硬件结果后才提供 drawCalls。
 - [画布验收](canvas-testing.md)新增 -CanvasGpu、同级移动及确认操作、parent 和 sibling 断言。单例失败详情见 case-N.json 内的 instruction、state.failedStep、state.reason 和 state.observed。be cui canvas-gpu 的单行输出遵循 blackengine.canvas-gl-check/1。
+
+### 4.97 持久化粒子、图层引用与帧验收
+
+- canvas_asset.decode 读取 BECANVAS1 和 [BECANVAS2](canvas-assets.md)。Asset 新增 nextUid、uids、emitters、particles 和 tick。uid(a,row) 返回 int64，旧格式或无效行返回 0。resolve(a,key) 返回 int64 行号，未解析为 −1。seek(a,tick) 和 canvas_stage.seek(p,tick) 返回 bool。canvas_stage.target_uid(p,target) 返回 int64。
+- canvas_emitter.create(spec,w,h,color) 返回 Emitter。检查 error 后绑定 source 和 additive。sample(e,tick) 按绝对动画帧原地更新池。可选 fade 默认关闭。调用方不得同时推进同一个池。
+- canvas_draft.Row.uid 与 Draft.nextUid、uidFloor 为 int64。upgrade(d) 返回 bool，resolve(d,uid) 返回 int32，未找到为 −1。用 save_text(d) 取得要写入的字符串，仅在条件写入成功后调用 saved(d)。
+- canvas_designer.advance(session,nowMs) 返回是否需要重绘。Session.live 持有当前解析结果，canvas_designer_view.particle_index(id) 定位粒子参数。V2 诊断新增 uid、parentUid、tick、playing、particles。
+- canvas 与 canvas-gpu 增加 tick=N。PM 回放支持 click uid:N、seek N 和 expect rgb:X,Y RRGGBB，见[画布验收](canvas-testing.md)。

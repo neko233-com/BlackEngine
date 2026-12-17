@@ -75,3 +75,13 @@ foreach ($name in 'gpu_ui','canvas_gl','ui_batch_prepare') {
 缺少硬件时条件测试会提前返回。需要硬件证据时请使用上面的 verify 命令。
 
 无 loader 时返回 `ok=false` + `vk.vulkan_loader_missing()`；测试用 `if !vk.linked() { return; }` 保护。
+
+## 用保存的发射器验收
+
+```powershell
+$tag = [guid]::NewGuid().ToString('N')
+pwsh -NoProfile -File ./tools/be.ps1 cui canvas-gpu examples/preview/Signal.canvas "build/$tag.png" tick=17 verify
+pwsh -NoProfile -File ./tools/test-canvas-bindings.ps1 -TraceDir "build/signal-$tag"
+```
+
+[Signal](../examples/preview/Signal.canvas) 在 384×216 纹理中交错排列控件与五个发射器。第 17 帧提交 127 颗粒子、446 个四边形，实测 5 次绘制。GeForce RTX 2080 SUPER 上 82944 个像素的 RGB 与软件参考一致。脚本再检查回到起点后的纹理、按钮 UID 和空间投影。具体设备与摘要见输出目录的 report.json。

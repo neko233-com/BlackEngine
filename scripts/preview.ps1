@@ -52,6 +52,7 @@ foreach($c in $Commands){
         if($c -cmatch '\Adepth=([1-9][0-9]{3,4})\z' -and [int]$Matches[1] -ge 2000 -and [int]$Matches[1] -le 12000){continue}
         if($c -cmatch '\Ayaw=(0|-?[1-9][0-9]?)\z' -and [Math]::Abs([int]$Matches[1]) -le 75){continue}
         if($c -cmatch '\Aopacity=(0|[1-9][0-9]{0,2})\z' -and [int]$Matches[1] -le 255){continue}
+        if($c -cmatch '\Atick=(0|[1-9][0-9]{0,9})\z' -and [long]$Matches[1] -le 2147483647){continue}
         if($c -cmatch '\Aprobe=(0|[1-9][0-9]{0,2}),(0|[1-9][0-9]{0,2})\z' -and
            [int]$Matches[1] -lt 768 -and [int]$Matches[2] -lt 432){continue}
         throw "Invalid canvas preview token: $c"
@@ -101,7 +102,14 @@ try {
                (Get-ChildItem -LiteralPath $base -File -Filter '*.png')){throw 'Unexpected canvas data output'}
             foreach($line in $lines){
                 $row=$line|ConvertFrom-Json -AsHashtable
-                if($row.Count -ne 6 -or $row.hash -isnot [string] -or $row.hash -cnotmatch '^-?[0-9]+$'){
+                $expectedFields=6
+                if($row.Contains('targetUid')){
+                    $expectedFields=9
+                    foreach($field in 'targetUid','tick','particles'){
+                        if($row[$field] -isnot [long] -or $row[$field] -lt 0){throw "Invalid canvas field $field"}
+                    }
+                }
+                if($row.Count -ne $expectedFields -or $row.hash -isnot [string] -or $row.hash -cnotmatch '^-?[0-9]+$'){
                     throw 'Invalid canvas data'
                 }
                 foreach($field in 'surface','target','localX','localY','pixels'){
@@ -117,7 +125,8 @@ try {
                 throw 'Unexpected frame metadata'
             }
             if($Mode -eq 'canvas'){
-                $frame.command=$prefix+" $($frame.projection) depth=$($frame.depth) yaw=$($frame.yaw) opacity=$($frame.opacity) cover=$($frame.cover) probe=$($frame.probeX),$($frame.probeY) capture"
+                $seek=if($frame.Contains('tick')){" tick=$($frame.tick)"}else{''}
+                $frame.command=$prefix+$seek+" $($frame.projection) depth=$($frame.depth) yaw=$($frame.yaw) opacity=$($frame.opacity) cover=$($frame.cover) probe=$($frame.probeX),$($frame.probeY) capture"
                 $frame
                 return
             }
