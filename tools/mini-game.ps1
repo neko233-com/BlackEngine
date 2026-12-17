@@ -3,13 +3,16 @@
 param([Parameter(Mandatory)][string]$Project,
       [Parameter(Mandatory)][ValidateSet('wechat','douyin')][string]$Platform,
       [string]$OutDir,[string]$AppId,
-      [ValidateSet('webgpu')][string]$GraphicsBackend='webgpu')
+      [ValidateSet('auto','webgpu','webgl2')][string]$GraphicsBackend)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/wang.ps1"
 . "$PSScriptRoot/player-boundary.ps1"
 $engine=Split-Path $PSScriptRoot
 $Platform=$Platform.ToLowerInvariant()
+if (!$GraphicsBackend) { $GraphicsBackend=($Platform -eq 'wechat') ? 'auto' : 'webgpu' }
+$GraphicsBackend=$GraphicsBackend.ToLowerInvariant()
+if ($Platform -eq 'douyin' -and $GraphicsBackend -ne 'webgpu') { throw 'Douyin requires WebGPU' }
 function Check-Path([string]$Path) {
     $item=Get-Item -Force -LiteralPath $Path
     if ($item.LinkType) { throw "Linked mini-game input: $Path" }
@@ -111,9 +114,9 @@ try {
         foreach ($dep in $deps) { Check-Path $dep }
     }
     [IO.File]::Copy($plan.MainScene,"$stage/main.scene")
-    $options=[ordered]@{platform=$Platform;appid=$AppId;title=$identity.title;width=$settings.width;height=$settings.height;post=$post}
+    $options=[ordered]@{platform=$Platform;backend=$GraphicsBackend;appid=$AppId;title=$identity.title;width=$settings.width;height=$settings.height;post=$post}
     [IO.File]::WriteAllText("$stage/export.json",($options | ConvertTo-Json -Compress))
-    $compile=& "$engine/web/compile-game.ps1" -Wang (Get-Wang) -Stage $stage -Entry $entry -Sprites -MiniGame
+    $compile=& "$engine/web/compile-game.ps1" -Wang (Get-Wang -CppEmitter) -Stage $stage -Entry $entry -Sprites -MiniGame
     if ($LASTEXITCODE) { throw "Mini-game compile failed: $compile" }
     Check-Path $parent
     $bundle=New-Item -ItemType Directory -Path (Join-Path $parent ('be-mini-'+[guid]::NewGuid().ToString('N')))
@@ -121,7 +124,7 @@ try {
         $summary=& node "$engine/minigame/package.mjs" $stage $bundle.FullName
         if ($LASTEXITCODE) { throw 'Mini-game assembly failed' }
         $result=$summary | ConvertFrom-Json -AsHashtable
-        if ($result.backend -ne $GraphicsBackend) { throw 'Expected WebGPU mini-game renderer' }
+        if ($result.backend -cne $GraphicsBackend) { throw "Expected mini-game graphics policy $GraphicsBackend" }
         $result.output=$dest
         $result.applicationId=$identity.applicationId
         $report=$result | ConvertTo-Json -Compress

@@ -19,7 +19,8 @@ param(
     [string]$MainScene,
     [int[]]$GamepadMap,
     [string]$Project,
-    [string]$PostDigest
+    [string]$PostDigest,
+    [ValidateSet('Auto','Required','Off')][string]$WebFallback='Auto'
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/player-boundary.ps1"
@@ -57,7 +58,7 @@ $mainData = $null
 if ($PSBoundParameters.ContainsKey('MainScene')) {
     $mainData = & "$PSScriptRoot/read-main-mesh.ps1" -BaseScene $BaseScene -MainScene $MainScene
 }
-$wang = Get-Wang
+$wang = Get-Wang -CppEmitter
 $dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutFile)
 if (!$dest.EndsWith('.zip')) { throw 'Expected a .zip destination' }
 [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest)) | Out-Null
@@ -243,6 +244,9 @@ int32_t BESpritesEnabled(void) { return 0; }
 int32_t BEGameSprites(void *, int32_t, int32_t, float *) { return -1; }
 #endif
 '@
+    if (& "$PSScriptRoot/ios/stage-fallback.ps1" -Root $temp -Spec ([ref]$spec) -Inputs $PSBoundParameters -Mode $WebFallback) {
+        $conditions += 'BE_WEB_FALLBACK'
+    }
     if ($conditions.Count) {
         $anchor = '        SWIFT_OBJC_BRIDGING_HEADER: Player/Bridge.h'
         if (!$spec.Contains($anchor)) { throw 'Missing Swift player bridging setting' }

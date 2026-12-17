@@ -75,18 +75,28 @@ function waveHeader(length) {
   return header;
 }
 
-function gameConfig(width,height,post=null,audio={}) {
-  return {width,height,backend:'webgpu',atlas:'assets/sprites.png',atlasBytes:'assets/sprites.bin',audio,
+function gameConfig({platform,width,height,post=null,backend=platform==='wechat'?'auto':'webgpu'},audio={}) {
+  check(backend==='webgpu' || (platform==='wechat' && ['auto','webgl2'].includes(backend)),
+    'Unsupported mini-game host backend');
+  return {width,height,backend,atlas:'assets/sprites.png',atlasBytes:'assets/sprites.bin',audio,
     post:post===null ? null : postFX.validatePost(post)};
+}
+
+function glModule() {
+  const source=utf8.decode(read(fileURLToPath(new URL('../web/webgl2.mjs',import.meta.url))));
+  const signature='export function createWebGL2(';
+  check(source.includes(signature),'Missing shared WebGL2 renderer');
+  return "'use strict';\n"+source.replace(signature,'function createWebGL2(')+'\nmodule.exports={createWebGL2};\n';
 }
 
 function boot(platform,config) {
   const api=platform==='wechat'?'wx':'tt';
+  const fallback=config.backend==='webgpu'?'':",require('./webgl2.js').createWebGL2";
   return [
     "'use strict';",
     'const config='+JSON.stringify(config)+';',
     "Promise.resolve().then(()=>require('./gameplay.js')())",
-    "  .then(game=>require('./runtime.js').start("+api+",game,config))",
+    "  .then(game=>require('./runtime.js').start("+api+",game,config"+fallback+"))",
     "  .then(session=>{GameGlobal.BlackEngine=session;})",
     "  .catch(error=>{",
     "    const message=String(error);",
@@ -113,7 +123,7 @@ const json = obj=>JSON.stringify(obj,null,2)+'\n';
 
 // Check a pristine export before IDE import (the IDE may then add its own private files).
 export function inspect(dir,platform) {
-  exactFiles(dir,['assets','project.config.json','game.json','game.js','gameplay.js',...hosts]);
+  check(lstatSync(dir).isDirectory(),'Expected plain directory: '+dir);
   let bytes=0,files=0;
   const hash=createHash('sha256');
   function load(name) {
@@ -132,9 +142,12 @@ export function inspect(dir,platform) {
   const entry=script('game.js');
   const line=entry.match(/^const config=(.+);$/m);
   check(line,'Missing entry config');
-  const {width,height,post,audio}=JSON.parse(line[1]);
-  const config=gameConfig(width,height,post,audio);
+  const {width,height,post,audio,backend}=JSON.parse(line[1]);
+  const config=gameConfig({platform,width,height,post,backend},audio);
   check(entry===boot(platform,config),'Entry does not match host or resource references');
+  const gl=config.backend!=='webgpu';
+  exactFiles(dir,['assets','project.config.json','game.json','game.js','gameplay.js',...hosts,...(gl?['webgl2.js']:[])]);
+  if (gl) check(script('webgl2.js')===glModule(),'Unexpected runtime: webgl2.js');
   const metadata=utf8.decode(load('project.config.json'));
   const {projectname:title,appid}=JSON.parse(metadata);
   const {game,project}=options({platform,title,appid,width,height});
@@ -169,8 +182,8 @@ function assemble(stage,dir) {
   exactFiles(dir,[]);
   const opts=JSON.parse(utf8.decode(read(join(stage,'export.json'),4096)));
   const {project,game}=options(opts);
-  const {width,height,platform}=opts;
-  const config=gameConfig(width,height,opts.post);
+  const {platform}=opts;
+  const config=gameConfig(opts);
   const put=(name,data)=>writeFileSync(join(dir,name),data,{flag:'wx'});
   mkdirSync(join(dir,'assets'));
   const atlas=read(join(stage,'atlas.betex'));
@@ -194,6 +207,7 @@ function assemble(stage,dir) {
   put('project.config.json',json(project));
   put('game.js',boot(platform,config));
   for (const name of hosts) put(name,read(join(runtime,name)));
+  if (config.backend!=='webgpu') put('webgl2.js',glModule());
   put('gameplay.js',factory(utf8.decode(read(join(stage,'gameplay.js')))));
   return inspect(dir,platform);
 }

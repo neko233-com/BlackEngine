@@ -1,7 +1,7 @@
 ## Why
-Mini-game packages must render through the host WebGPU device, not the previous WebGL path.
+WeChat hosts vary in GPU availability. A native canvas path must preserve input and rendering across the supported graphics APIs.
 ## What Changes
-- **BREAKING** Replace the sprite backend for WeChat and Douyin. Require a usable GPU device and webgpu canvas. Do not silently downgrade.
+- **BREAKING** Replace the sprite backend for WeChat and Douyin. Allow an explicit WebGL2 fallback for WeChat and keep Douyin on WebGPU. Record backend selection.
 ## Capabilities
 ### New Capabilities
 - `native-minigame-webgpu`: GPU contract and verifiable output.

@@ -23,13 +23,15 @@ function Reject([string]$Pattern) {
 function Check-Export([string]$Platform,[string]$Orientation) {
     $volume=& "$PSScriptRoot/read-post-settings.ps1" -Project $project
     $info=(& $builder -Platform $Platform -Project $project) | ConvertFrom-Json
-    if ($info.backend -cne 'webgpu' -or !$info.localOnly -or $info.platform -cne $Platform -or $info.bytes -gt 4MB -or
+    $backend=($Platform -eq 'wechat') ? 'auto' : 'webgpu'
+    if ($info.backend -cne $backend -or !$info.localOnly -or $info.platform -cne $Platform -or $info.bytes -gt 4MB -or
         [IO.Path]::GetDirectoryName($info.output) -ne [IO.Path]::Combine($project,'build')) { throw 'Invalid export report' }
     $dir=$info.output
     if ((ConvertTo-Json -InputObject $volume -Compress) -cne (ConvertTo-Json -InputObject $info.post -Compress)) {
         throw 'Exported post settings do not match the project'
     }
-    if (!(Test-Path -LiteralPath "$dir/webgpu.js" -PathType Leaf) -or
+    if ((Test-Path -LiteralPath "$dir/webgl2.js" -PathType Leaf) -ne ($Platform -eq 'wechat') -or
+        !(Test-Path -LiteralPath "$dir/webgpu.js" -PathType Leaf) -or
         (Get-Item -LiteralPath "$dir/assets/sprites.bin").Length -ne 1MB) { throw 'Missing WebGPU assets' }
     $config=Get-Content -LiteralPath "$dir/project.config.json" -Raw | ConvertFrom-Json -AsHashtable
     $game=Get-Content -LiteralPath "$dir/game.json" -Raw | ConvertFrom-Json
@@ -66,6 +68,7 @@ foreach ($inputText in '{"wechat":"wrong"}','{"douyin":"wrong"}','{"unknown":"ot
 Reject 'Oversize'
 [IO.File]::Delete($ids)
 Refuse { & $builder -Platform douyin -Project $project -AppId 'other' } 'AppId'
+Refuse { & $builder -Platform douyin -Project $project -GraphicsBackend webgl2 } 'Douyin requires WebGPU'
 Refuse { & $builder -Platform wechat -Project $project -OutDir "$project/assets/new" } 'under build'
 Refuse { & $builder -Platform wechat -Project $project -OutDir $project } 'new mini-game output'
 [IO.File]::WriteAllText("$project/assets/particles.json",'{"format":"blackengine.particles/1","enabled":true,"canvas":true,"seed":233,"count":48,"life":48,"interval":24,"x":0,"y":1000,"z":0,"rgb":"FFB84D"}')

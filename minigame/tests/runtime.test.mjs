@@ -40,7 +40,7 @@ function fixture(options) {
       return this.batch ? this.batch.length/8 : 1;
     }
   };
-  return {host,game,frames,run:extra=>runtime.start(host.api,game,{...config,...extra})};
+  return {host,game,frames,run:(extra,gl)=>runtime.start(host.api,game,{...config,...extra},gl)};
 }
 function requireFailure(app,game,host) {
   const stats=app.stats();
@@ -303,13 +303,87 @@ test('invalid or unreadable atlas bytes stop startup',async()=>{
   }
 });
 
-test('explicit non-WebGPU backends are rejected before canvas creation',async()=>{
+test('WebGPU-only package rejects unsupported backends before canvas creation',async()=>{
   for(const backend of ['webgl','webgl2','auto','',null]){
     const {host,run}=fixture();
     delete host.api.createCanvas;
     await assert.rejects(run({backend}),/requires WebGPU/);
     assert.deepEqual(host.contexts,[]);host.clean();
   }
+});
+
+test('wx auto prefers WebGPU and does not switch after device loss',async()=>{
+  const {host,run,game}=fixture();
+  const app=await run({backend:'auto'},()=>assert.fail('WebGL2 not needed'));
+  host.pump(0);
+  assert.equal(app.stats().backend,'webgpu');
+  assert.equal(app.stats().fallbackReason,'');
+  await host.lose();
+  assert.match(requireFailure(app,game,host),/device lost/);
+});
+
+for (const mode of ['adapter','pipeline','context','configure','forced']) {
+  test('wx WebGL2 selection: '+mode,async()=>{
+    const raw=mode==='adapter';
+    const {host,run,game}=fixture(raw?{binary:true,load:()=>new Uint8Array(512*512*4)}:{});
+    let attempts=0,destroyed=0,lose;
+    if (mode==='pipeline') host.device.createRenderPipelineAsync=async()=>{throw Error('bad pipeline');};
+    if (mode==='context') host.canvas.getContext=name=>{host.contexts.push(name);return null;};
+    if (mode==='configure') host.context.configure=()=>{throw Error('configuration failed');};
+    host.gpu.requestAdapter=async()=>{attempts++;return mode==='adapter'?null:host.adapter;};
+    const draws=[];
+    function gl(canvas,sprites,fail,post) {
+      assert.equal(canvas,host.canvas);
+      assert.equal(sprites,true);
+      assert.equal(post.enabled,true);
+      lose=fail;
+      return {
+        limit:2048,
+        uploadTexture(data){
+          assert.deepEqual([data.width,data.height,data.layers],[512,512,1]);
+          if(raw) assert.equal(data.pixels.byteLength,512*512*4);
+          else assert.equal(data.image.width,512);
+          return 'atlas';
+        },
+        draw({width,height,batch,start,count,detail,view}){
+          assert.deepEqual([width,height,start,count,detail],[1920,1080,1,1,'atlas']);
+          assert.equal(canvas.width,view.bw);
+          assert.equal(canvas.height,view.bh);
+          if(batch) assert.equal(batch,game.HEAPF32);
+          draws.push(!!batch);
+        },
+        destroy(){destroyed++;}
+      };
+    }
+    const forced=mode==='forced';
+    const app=await run({backend:forced?'webgl2':'auto',post:volume,atlasBytes:'atlas.bin'},gl);
+    assert.equal(attempts,forced?0:1);
+    assert.deepEqual(host.contexts,['context','configure'].includes(mode)?['webgpu']:[]);
+    host.pump(0);host.pump(1);
+    host.resize(2700,1500);host.pump(18);
+    assert.deepEqual(draws,[true,false,true]);
+    const state=app.stats();
+    assert.equal(state.backend,'webgl2');
+    assert.equal(!!state.fallbackReason,!forced);
+    assert.equal(state.viewport.bw,2048);
+    assert.equal(state.gpu.uploads,2);
+    assert.equal(state.gpu.postDraws,3);
+    lose(Error('context lost'));
+    assert.match(requireFailure(app,game,host),/context lost/);
+    assert.equal(destroyed,1);
+    assert(app.stats().gpu.lost);
+  });
+}
+
+test('wx auto reports both startup failures and releases a rejected texture',async()=>{
+  const {host,run}=fixture();
+  host.gpu.requestAdapter=async()=>null;
+  let destroyed=0;
+  await assert.rejects(run({backend:'auto'},()=>({
+    uploadTexture(){throw Error('atlas upload');},destroy(){destroyed++;}
+  })),/WebGPU.*adapter.*WebGL2.*atlas upload/);
+  assert.equal(destroyed,1);
+  host.clean();
 });
 
 for(const event of ['WindowResize','Show']) test(event+' with invalid dimensions closes the session',async()=>{

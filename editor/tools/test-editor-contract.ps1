@@ -652,7 +652,7 @@ entry = "src/gui.wang"
                     $arguments[3]=if($PanelDir){'panel-plan'}else{'layout-plan'}
                 }
                 if($CanvasGpu){$arguments+='canvas-gpu'}
-                Invoke-BeProcess "$base/bin/EditorReplay.exe" $arguments 120 |
+                Invoke-BeProcess "$base/bin/EditorReplay.exe" $arguments 120 -SlotWaitSeconds 8 |
                     Set-Content -LiteralPath $log -Encoding utf8
                 if($PanelDir -and (Get-FileHash -LiteralPath "$path/Editor/panels.beui").Hash -ne $layoutPlan.manifestSha256){
                     throw "Panel document changed during inspection"

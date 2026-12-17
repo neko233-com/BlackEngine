@@ -260,7 +260,8 @@ function Invoke-BeProcess {
         [ValidateRange(1, 2147483647)][int]$MinFreeMiB = 2048,
         [string]$InputFile,
         [string]$ErrorFile,
-        [object[]]$TestQueue
+        [object[]]$TestQueue,
+        [ValidateRange(0, 30)][int]$SlotWaitSeconds = 0
     )
     $ErrorActionPreference = 'Stop'
     if (!$IsWindows) { throw 'BlackEngine process guard requires Windows and pwsh 7.7+' }
@@ -282,13 +283,19 @@ function Invoke-BeProcess {
     $rootPath = Get-BeCacheRoot
     $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($rootPath))
     $slot = $null
-    foreach ($i in 1..2) {
-        # Exclusive handles are released even on forced termination of the host.
-        try {
-            $slot = [IO.File]::Open((Join-Path $rootPath "slot-$i"), 'OpenOrCreate', 'ReadWrite', 'None')
-            break
-        } catch [IO.IOException] {}
-    }
+    # A short bounded wait preserves an expensive AOT build if a sibling
+    # verification grabs the slot between compilation and replay.
+    $slotTimer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        foreach ($i in 1..2) {
+            try {
+                $slot = [IO.File]::Open((Join-Path $rootPath "slot-$i"), 'OpenOrCreate', 'ReadWrite', 'None')
+                break
+            } catch [IO.IOException] {}
+        }
+        if ($slot -or $slotTimer.Elapsed.TotalSeconds -ge $SlotWaitSeconds) { break }
+        Start-Sleep -Milliseconds 100
+    } while ($true)
     if (!$slot) { throw 'BlackEngine is already running two guarded commands in this workspace' }
     $run = $process = $errorWriter = $null
     try {

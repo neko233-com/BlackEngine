@@ -6,6 +6,9 @@ function Get-WeChatCliStatus {
           [Parameter(Mandatory)][AllowEmptyString()][string]$Text,
           [Parameter(Mandatory)][int]$ExitCode)
     $plain=$Text -replace '\x1B\[[0-9;]*m',''
+    if ($plain -match 'service port (?:is )?disabled|服务端口已关闭') {
+        return 'service-port-disabled'
+    }
     if ($plain -match '\[error\]' -and $plain -match 'AppID' -and $plain -match '\bcode\s*:?\s*10\b') {
         return 'appid-rejected'
     }

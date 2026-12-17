@@ -43,7 +43,7 @@ if ($comparison -or $PSBoundParameters.ContainsKey('ProbeVariantEntry')) {
         throw "[blocked] Android $mode is unavailable in this build. Optional bridge tools/android/$bridge is missing."
     }
 }
-$wang = Get-Wang
+$wang = Get-Wang -CppEmitter
 if (!$Game -and $PSBoundParameters.ContainsKey('GamepadMap')) { throw 'GamepadMap requires Game' }
 if (!$Game -and $PSBoundParameters.ContainsKey('KeyboardMap')) { throw 'KeyboardMap requires Game' }
 $keyboardBindings=& "$PSScriptRoot/keyboard-map.ps1" -Map $KeyboardMap -Sprites:$Sprites

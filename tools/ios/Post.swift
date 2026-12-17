@@ -6,14 +6,14 @@ final class PostPass {
     private var scene: MTLTexture?
 
     init(_ gpu: MTLDevice, library: MTLLibrary?, color: MTLPixelFormat) throws {
-        guard color == .bgra8Unorm,
-              let vertex = library?.makeFunction(name: "postVertex"),
-              let fragment = library?.makeFunction(name: "postFragment") else { throw PlayerError.metal }
+        guard color == .bgra8Unorm else { throw PlayerError.metal }
+        guard let vertex = library?.makeFunction(name: "postVertex"),
+              let fragment = library?.makeFunction(name: "postFragment") else { throw PlayerError.geometry }
         let desc = MTLRenderPipelineDescriptor()
         desc.vertexFunction = vertex
         desc.fragmentFunction = fragment
         desc.colorAttachments[0].pixelFormat = color
-        pipeline = try gpu.makeRenderPipelineState(descriptor: desc)
+        pipeline = try playerPipeline(gpu, desc)
     }
 
     // One queue with tracked hazards can reuse this private attachment. Command

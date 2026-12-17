@@ -82,7 +82,7 @@ Windows x64 Wang AOT。遵循根 AGENTS.md，只用私有 BlackEngine 的 main�
 - Live 粒子见 openspec/changes/live-particle-inspector。仅 Live / 已授权 CodeLive 放开任务锁，提交状态只认完整 committed 行。执行 pwsh -NoProfile -File tests/particles.ps1 -Live 验证同 PID、BPK4 资源复用和玩家像素。不得把检查器预览等同于玩家画面。
 
 - 项目飘字见 `openspec/changes/damage-prefab-inspector`、`damage-prefab-data` 和 [操作与验证](docs/desktop-review.md#伤害飘字与小游戏)。构建只从独立 staging 生成绑定，不能覆写用户脚本。Demo2D 的 Arcade 用 BlackEngine/tools/new-damage-game.ps1 -Arcade 生成，不能偷偷替换模板 gitlink。
-- 微信/抖音小游戏只允许原生 WebGPU，禁止 WebGL 或 WebView 降级。独立目标见 `openspec/changes/desktop-mini-game-targets`。仅从明确的 Build 触发引擎 tools/mini-game.ps1，不允许从项目打开或切换平台时执行代码。无 App ID 不发布，导出、模拟宿主、开发者工具模拟器、真机、发布须分别记录。
+- 微信小游戏只用宿主图形能力，顺序为可用的原生 Metal、WebGPU、WebGL2，抖音仍只允许原生 WebGPU。两种小游戏都禁止 WebView 降级。独立目标见 `openspec/changes/desktop-mini-game-targets`。仅从明确的 Build 触发引擎 tools/mini-game.ps1，不允许从项目打开或切换平台时执行代码。无 App ID 不发布，导出、模拟宿主、开发者工具模拟器、真机、发布须分别记录。
 
 ## 默认无窗口验证（优先于上文各专项复验及本机更新流程）
 

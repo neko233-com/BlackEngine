@@ -4,8 +4,8 @@
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 
-async function replay({wx,binary,capture,post}) {
-  if (!navigator.gpu) throw Error('Edge WebGPU unavailable');
+async function replay({wx,binary,capture,post,gl}) {
+  if (!gl && !navigator.gpu) throw Error('Edge WebGPU unavailable');
   const events=new Map(),cache=new Map(),frames=[],audio=[];
   let display={windowWidth:801,windowHeight:600,pixelRatio:1};
   let queued,handle=0,canvas;
@@ -19,7 +19,7 @@ async function replay({wx,binary,capture,post}) {
     queued=null;
   }
   const api={
-    ...(binary ? {getGPU:()=>navigator.gpu} : {gpu:navigator.gpu}),
+    ...(gl ? {gpu:{requestAdapter:async()=>null}} : binary ? {getGPU:()=>navigator.gpu} : {gpu:navigator.gpu}),
     createCanvas(){
       if (canvas) throw Error('Second platform canvas');
       canvas=document.createElement('canvas');
@@ -45,6 +45,7 @@ async function replay({wx,binary,capture,post}) {
     api['off'+type]=fn=>{if (events.get(type)===fn) events.delete(type);};
   }
   const gameGlobal={};
+  window.addEventListener('unhandledrejection',event=>console.error(event.reason?.stack || event.reason));
   function load(name) {
     if (!cache.has(name)) {
       const mod={exports:{}};
@@ -62,15 +63,21 @@ async function replay({wx,binary,capture,post}) {
   }
   const app=gameGlobal.BlackEngine;
   try {
-    const surface=canvas.getContext('webgpu');
-    const {device,format}=surface.getConfiguration();
-    const {vendor,architecture,description,isFallbackAdapter}=device.adapterInfo;
-    const adapter={vendor,architecture,description,isFallbackAdapter};
-    if (isFallbackAdapter!==false || !vendor || /software|llvmpipe|swiftshader|warp/i.test([vendor,architecture,description].join(' ')))
-      throw Error('Hardware WebGPU required: '+JSON.stringify(adapter));
-    if (!['bgra8unorm','rgba8unorm'].includes(format)) throw Error('Unsupported readback format '+format);
+    const surface=canvas.getContext(gl?'webgl2':'webgpu');
     const errors=[];
-    device.addEventListener('uncapturederror',e=>errors.push(e.error.message));
+    let device,adapter,format='rgba8unorm';
+    if (gl) {
+      if (!app.stats().fallbackReason.includes('adapter unavailable')) throw Error('WebGPU fallback not exercised');
+      adapter={renderer:surface.getParameter(surface.RENDERER)};
+    } else {
+      ({device,format}=surface.getConfiguration());
+      const {vendor,architecture,description,isFallbackAdapter}=device.adapterInfo;
+      adapter={vendor,architecture,description,isFallbackAdapter};
+      if (isFallbackAdapter!==false || !vendor || /software|llvmpipe|swiftshader|warp/i.test([vendor,architecture,description].join(' ')))
+        throw Error('Hardware WebGPU required: '+JSON.stringify(adapter));
+      if (!['bgra8unorm','rgba8unorm'].includes(format)) throw Error('Unsupported readback format '+format);
+      device.addEventListener('uncapturederror',e=>errors.push(e.error.message));
+    }
     function touch(phase,u,v) {
       const view=app.stats().viewport;
       const x=view.x+view.width*u,y=view.y+view.height*v;
@@ -82,26 +89,35 @@ async function replay({wx,binary,capture,post}) {
       queued=null;
       frame(ms);
       const {backend,gpu,sprites,pose,buttons,viewport}=app.stats();
-      if (backend!=='webgpu' || gpu.lost || gpu.source!==(binary?'api.getGPU()':'api.gpu'))
-        throw Error('Expected packaged WebGPU backend on the platform GPU');
+      if (backend!==(gl?'webgl2':'webgpu') || gpu.lost || gpu.source!==(gl?'canvas.getContext':binary?'api.getGPU()':'api.gpu'))
+        throw Error('Unexpected packaged graphics backend');
       if (gpu.draws!==frames.length+1 || gpu.uploads!==[1,2,2,3,4][frames.length])
         throw Error('Expected one draw per frame and no sprite re-upload on resume');
       if (gpu.postDraws!==(post ? gpu.draws : 0)) throw Error('Unexpected post pass count');
       // Append the copy before yielding: the canvas texture expires at present.
-      const texture=surface.getCurrentTexture();
+      const texture=gl?canvas:surface.getCurrentTexture();
       const {width,height}=texture;
       if (width!==viewport.bw || height!==viewport.bh) throw Error('Viewport size mismatch');
       const stride=width*4,bytesPerRow=Math.ceil(stride/256)*256;
-      const buffer=device.createBuffer({size:bytesPerRow*height,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
       const rgba=new Uint8Array(stride*height);
-      try {
-        const encoder=device.createCommandEncoder();
-        encoder.copyTextureToBuffer({texture},{buffer,bytesPerRow},[width,height]);
-        device.queue.submit([encoder.finish()]);
-        await buffer.mapAsync(GPUMapMode.READ);
-        const src=new Uint8Array(buffer.getMappedRange());
-        for (let y=0;y<height;y++) rgba.set(src.subarray(y*bytesPerRow,y*bytesPerRow+stride),y*stride);
-      } finally {buffer.destroy();}
+      let png;
+      if (gl) {
+        const src=new Uint8Array(rgba.length);
+        surface.readPixels(0,0,width,height,surface.RGBA,surface.UNSIGNED_BYTE,src);
+        if (surface.getError()!==surface.NO_ERROR) throw Error('WebGL2 readback failed');
+        for (let y=0;y<height;y++) rgba.set(src.subarray(y*stride,(y+1)*stride),(height-y-1)*stride);
+        if (capture && stage==='initial') png=canvas.toDataURL('image/png').split(',')[1];
+      } else {
+        const buffer=device.createBuffer({size:bytesPerRow*height,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+        try {
+          const encoder=device.createCommandEncoder();
+          encoder.copyTextureToBuffer({texture},{buffer,bytesPerRow},[width,height]);
+          device.queue.submit([encoder.finish()]);
+          await buffer.mapAsync(GPUMapMode.READ);
+          const src=new Uint8Array(buffer.getMappedRange());
+          for (let y=0;y<height;y++) rgba.set(src.subarray(y*bytesPerRow,y*bytesPerRow+stride),y*stride);
+        } finally {buffer.destroy();}
+      }
       const colors=new Set(),bars=new Set();
       const {left,top,vw,vh}=viewport;
       for (let y=0,i=0;y<height;y++) for (let x=0;x<width;x++,i+=4) {
@@ -115,7 +131,8 @@ async function replay({wx,binary,capture,post}) {
       const digest=await crypto.subtle.digest('SHA-256',rgba);
       const hash=Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
       const result={stage,width,height,ticks:pose[0],x:pose[4],sprites,buttons,colors:colors.size,hash};
-      if (capture) {
+      if (png) result.png=png;
+      if (capture && !gl) {
         result.viewport={left,top,vw,vh};
         result.rgba=rgba.toBase64();
       }
@@ -141,11 +158,11 @@ async function replay({wx,binary,capture,post}) {
   }
 }
 
-async function probe(browser,load,expected,binary,capture) {
+async function probe(browser,load,expected,binary,capture,gl=false) {
   const page=await browser.newPage();
   const errors=[],assets=[];
   try {
-    page.on('pageerror',error=>errors.push(error.message));
+    page.on('pageerror',error=>errors.push(error.stack || error.message));
     page.on('console',msg=>{if (msg.type()==='error') errors.push(msg.text());});
     // A secure loopback origin is required for WebGPU. No actual server,
     // external request, local file access or packaged HTML is needed.
@@ -160,11 +177,15 @@ async function probe(browser,load,expected,binary,capture) {
     });
     await page.goto(origin);
     await page.evaluate(()=>{globalThis.factories=Object.create(null);});
-    for (const file of ['game.js','gameplay.js','runtime.js','webgpu.js','post.js']) {
-      const args='module,exports,require,GameGlobal,wx,tt,requestAnimationFrame,cancelAnimationFrame';
-      await page.addScriptTag({content:"factories['./"+file+"']=function("+args+") {\n"+load(file).toString('utf8')+"\n};"});
+    const modules=['game.js','gameplay.js','runtime.js','webgpu.js','post.js'];
+    if (load('game.js').includes("require('./webgl2.js')")) modules.push('webgl2.js');
+    for (const file of modules) {
+      // Emscripten's shell build treats a global print() as its console.
+      // Do not leak window.print (browser print dialog) into the host mock.
+      const args='module,exports,require,GameGlobal,wx,tt,requestAnimationFrame,cancelAnimationFrame,print';
+      await page.addScriptTag({content:"factories['./"+file+"']=function("+args+") {\n"+load(file).toString('utf8')+"\n};\n//# sourceURL="+file});
     }
-    const result=await page.evaluate(replay,{wx:expected.target==='wechat',binary,capture,post:expected.postDraws>0});
+    const result=await page.evaluate(replay,{wx:expected.target==='wechat',binary,capture,post:expected.postDraws>0,gl});
     assert.deepEqual(errors,[]);
     assert.deepEqual(assets,[asset]);
     assert.deepEqual(result.audio,['assets/2.wav']);
@@ -195,5 +216,23 @@ export async function verifyWebGPU(load,expected,{capture=false}={}) {
     assert.equal(raw.format,png.format);
     assert.deepEqual(raw.frames,png.frames,'Raw and PNG atlas readbacks diverged');
     return {browser:'Edge '+browser.version(),adapter:png.adapter,format:png.format,frames:png.frames,binary:raw.frames};
+  } finally {await browser.close();}
+}
+
+export async function verifyWebGL2(load,expected,output) {
+  assert.equal(expected.target,'wechat');
+  const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_CORE||'playwright-core');
+  const browser=await chromium.launch({headless:true,args:['--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader']});
+  try {
+    const png=await probe(browser,load,expected,false,!!output,true);
+    const raw=await probe(browser,load,expected,true,false,true);
+    const image=png.frames[0].png;
+    delete png.frames[0].png;
+    assert.deepEqual(raw.frames,png.frames,'Raw and PNG WebGL2 readbacks diverged');
+    if (output) {
+      const {writeFile}=await import('node:fs/promises');
+      await writeFile(output,Buffer.from(image,'base64'),{flag:'wx'});
+    }
+    return {browser:'Chromium '+browser.version(),adapter:png.adapter,frames:png.frames,binary:raw.frames};
   } finally {await browser.close();}
 }

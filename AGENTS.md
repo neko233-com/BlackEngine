@@ -11,7 +11,7 @@
 
 - 移动端后处理与导出见 OpenSpec native-mobile-post、[本地验收](docs/mobile-post-volume.md)及接口 §4.77。不得将测试探针或用户凭据打入常规包。iOS 源码交付、编译、签名、真机分开记。
 - WebGPU 后处理见 OpenSpec webgpu-post-volume 和 [复验](docs/webgpu-web-validation.md#工程后处理)。浏览器与小游戏共享 minigame/runtime/post.js，请勿复制分叉。改动后另跑 tools/test-mini-game.ps1，再用 node minigame/tests/verify-post.mjs <本次 results.json> 对照两个平台、两条图集路径的 GPU 像素。
-- 微信 / 抖音小游戏仅允许宿主原生 WebGPU，禁止降级 WebGL、WebView 或 HTML。见 docs/mini-games.md 与 OpenSpec native-minigame-webgpu。分别记录导出、模拟宿主、硬件读回、官方工具、真机结果。AppID 不是令牌，认证信息不得写入项目或导出包。
+- 微信小游戏优先宿主可用的原生 Metal 接口，再尝试 WebGPU 和 WebGL2。不得把 WebGPU 的内部实现当作已取得原生 Metal 接口。抖音仍只允许 WebGPU。小游戏禁止降级为 WebView 或 HTML。见 docs/mini-games.md 与 OpenSpec native-minigame-webgpu。分别记录导出、模拟宿主、硬件读回、官方工具、真机结果。AppID 不是令牌，认证信息不得写入项目或导出包。
 
 纯 Wang 游戏引擎。core + editor 双模块。本文件只写会改变行为的事实。
 

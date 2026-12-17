@@ -1,5 +1,5 @@
 'use strict';
-const {createRenderer}=require('./webgpu.js');
+const {createRenderer,fit}=require('./webgpu.js');
 const {validatePost}=require('./post.js');
 
 // The package entry supplies wx or tt and a ready, local Wang module.
@@ -72,9 +72,45 @@ function sounds(api,bank) {
   };
 }
 
-async function start(api,game,config) {
+// The shared browser renderer owns all GL objects. Keep only a reusable
+// descriptor here, never a view of a Wang heap between frames.
+function spriteGL(createWebGL2,canvas,image,width,height,stop,volume) {
+  let lost=false,draws=0,uploads=0;
+  const gl=createWebGL2(canvas,true,error=>{lost=true;stop(error);},volume);
+  try {
+    const atlas={width:512,height:512,layers:1};
+    if (ArrayBuffer.isView(image)) atlas.pixels=image;
+    else atlas.image=image;
+    const frame={width,height,detail:gl.uploadTexture(atlas),view:null,batch:null,start:0,count:0};
+    return {
+      resize(info) {
+        const v=fit(info,width,height,Math.min(4096,gl.limit));
+        if (canvas.width!==v.bw) canvas.width=v.bw;
+        if (canvas.height!==v.bh) canvas.height=v.bh;
+        frame.view=v;
+        return v;
+      },
+      draw(src,start,count,refresh) {
+        frame.batch=refresh ? src : null;
+        frame.start=start;
+        frame.count=count;
+        try { gl.draw(frame); }
+        finally { frame.batch=null; }
+        if (refresh) uploads++;
+        draws++;
+      },
+      close(){gl.destroy();},
+      stats(){return {backend:'webgl2',source:'canvas.getContext',draws,uploads,lost,
+        postDraws:volume && volume.enabled ? draws : 0};}
+    };
+  } catch (error) { gl.destroy(); throw error; }
+}
+
+async function start(api,game,config,createWebGL2) {
   const {width,height}=config;
-  if (config.backend!==undefined && config.backend!=='webgpu') throw Error('Mini-game requires WebGPU');
+  const requested=config.backend===undefined ? 'webgpu' : config.backend;
+  if (requested!=='webgpu' && (!(requested==='auto' || requested==='webgl2') || typeof createWebGL2!=='function'))
+    throw Error('Invalid backend or package requires WebGPU');
   const volume=config.post==null ? null : validatePost(config.post);
   if (![width,height].every(n=>Number.isInteger(n) && n>0 && n<=65536))
     throw Error('Invalid game design resolution');
@@ -86,7 +122,7 @@ async function start(api,game,config) {
   const removals=[];
   let hidden=false,closed=false,ready=false,instance=0,ptr=0,renderer,view;
   let request=null,last,carry=0,frames=0,count=0,buttons=0,drag,held=0,pending=0;
-  let failure='';
+  let failure='',backend='webgpu',fallbackReason='';
   function listen(name,fn) {
     const off='off'+name,on='on'+name;
     if (typeof api[on]!=='function' || typeof api[off]!=='function')
@@ -95,10 +131,11 @@ async function start(api,game,config) {
     removals.push(()=>api[off](fn));
   }
   function resetInput() { drag=null; held=pending=buttons=0; }
+  function windowInfo() { return api.getWindowInfo ? api.getWindowInfo() : api.getSystemInfoSync(); }
   function resize() {
     if (!renderer || closed) return;
     try {
-      view=renderer.resize(api.getWindowInfo ? api.getWindowInfo() : api.getSystemInfoSync());
+      view=renderer.resize(windowInfo());
       resetInput();
     } catch (error) {
       failure=String(error); close(); throw error;
@@ -129,7 +166,7 @@ async function start(api,game,config) {
     finally { if (ptr) game._free(ptr); }
   }
   function stats() {
-    return {backend:'webgpu',gpu:renderer?renderer.stats():null,
+    return {backend,requested,fallbackReason,gpu:renderer?renderer.stats():null,
       frames,buttons,hidden,closed,failure,sprites:count,pose:Array.from(pose.subarray(0,19)),
       viewport:Object.assign({},view),audio:audio.stats()};
   }
@@ -205,18 +242,36 @@ async function start(api,game,config) {
     listen('TouchEnd',e=>touch(e,'end')); listen('TouchCancel',e=>touch(e,'cancel'));
     if (api.onWindowResize && api.offWindowResize) listen('WindowResize',resize);
     const image=await readAtlas(api,config);
-    const created=await createRenderer(api,canvas,image,width,height,error=>{
+    function stop(error) {
       if (closed) return;
       failure=String(error);
       close();
-      console.error('BlackEngine WebGPU stopped:',failure);
-    },volume);
-    if (closed) {
-      created.close();
-      throw Error(failure || 'Mini-game closed during WebGPU startup');
+      console.error('BlackEngine '+backend+' stopped:',failure);
     }
-    renderer=created;
-    resize();
+    if (requested!=='webgl2') {
+      try {
+        renderer=await createRenderer(api,canvas,image,width,height,stop,volume);
+        if (closed) throw Error(failure || 'Mini-game closed during WebGPU startup');
+        view=renderer.resize(windowInfo());
+      } catch (error) {
+        if (renderer) renderer.close();
+        renderer=null;
+        if (closed || requested!=='auto') throw error;
+        fallbackReason=String(error);
+        console.warn('BlackEngine trying WebGL2 after WebGPU startup failed:',fallbackReason);
+      }
+    }
+    if (!renderer) {
+      backend='webgl2';
+      try {
+        renderer=spriteGL(createWebGL2,canvas,image,width,height,stop,volume);
+        if (closed) {renderer.close();throw Error(failure || 'Mini-game closed during WebGL2 startup');}
+        view=renderer.resize(windowInfo());
+      } catch (error) {
+        if (!fallbackReason) throw error;
+        throw Error('WebGPU: '+fallbackReason+'; WebGL2: '+error);
+      }
+    }
     game._BEGameInit();
     instance=game._BEGameCreate();
     if (!instance) throw Error('Wang game creation failed');

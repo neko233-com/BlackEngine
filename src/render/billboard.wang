@@ -3,6 +3,7 @@
 // No per-draw arrays, vertex objects or temporary images.
 import "../core/bmath.wang" as m;
 import "../core/image.wang" as image;
+import "sprite_mips.wang" as mips;
 import "../core/scene.wang" as scene;
 @version("1")
 
@@ -12,6 +13,7 @@ pub class View {
 }
 pub class Sprite {
     atlas:image.Image; mask:List<int64>;
+    levels:List<mips.Level>; level:int32; scan_pixels:int64;
     sx:int64; sy:int64; sw:int64; sh:int64;
     position:m.Vec3; width:float64; height:float64;
     pivot_x:float64; pivot_y:float64;
@@ -25,7 +27,7 @@ pub fn view()->View {
 // Top-left atlas coordinates, normalized pivot measured from the top left.
 // Width and height are world units. An empty full-atlas mask means opaque.
 pub fn sprite(atlas:image.Image,mask:List<int64>)->Sprite {
-    return new Sprite{atlas:atlas,mask:mask,sx:0,sy:0,sw:atlas.w,sh:atlas.h,
+    return new Sprite{atlas:atlas,mask:mask,levels:List.New(),level:0,scan_pixels:0,sx:0,sy:0,sw:atlas.w,sh:atlas.h,
         position:m.v3(0.0,0.0,0.0),width:(atlas.w as float64)/100.0,height:(atlas.h as float64)/100.0,
         pivot_x:0.5,pivot_y:1.0,lock_y:false,snap:true,flip_x:false,cutoff:128};
 }
@@ -40,6 +42,27 @@ fn cross(out:m.Vec3,a:m.Vec3,b:m.Vec3)->bool {
 }
 fn valid(img:image.Image)->bool {
     return img.w>0 && img.h>0 && img.w<=32768 && img.h<=32768 && img.rgb.Len()==img.w*img.h*3;
+}
+fn valid_source(s:Sprite)->bool {
+    let src=s.atlas;
+    return valid(src) && s.sw>0 && s.sh>0 && s.sx>=0 && s.sy>=0 &&
+        s.sx<=src.w-s.sw && s.sy<=src.h-s.sh && (s.mask.Len()==0 || s.mask.Len()==src.w*src.h);
+}
+// Bind once after selecting a frame. Rebuild on atlas or mask reload.
+// No filtering work or image allocation occurs in draw.
+pub fn clear_lod(s:Sprite){
+    s.levels.Clear();s.level=0;s.scan_pixels=0;
+}
+pub fn prepare_lod(s:Sprite)->bool {
+    clear_lod(s);
+    if(!valid_source(s)){return false;}
+    s.levels=mips.build(s.atlas,s.mask,s.sx,s.sy,s.sw,s.sh);
+    return true;
+}
+pub fn sprite_lod(atlas:image.Image,mask:List<int64>)->Sprite {
+    let s=sprite(atlas,mask);
+    prepare_lod(s);
+    return s;
 }
 fn invalidate(v:View)->bool {
     v.ortho=false;v.focal=0.0;v.w=0;v.h=0;v.near=0.0;v.far=0.0;
@@ -88,12 +111,17 @@ fn snap_delta(x:float64)->float64 {
 // The source image must not alias the destination. Samples below the cutoff
 // leave RGB and reciprocal depth untouched; accepted samples are opaque.
 pub fn draw(v:View,img:image.Image,s:Sprite)->int64 {
+    s.level=0;s.scan_pixels=0;
     let src=s.atlas;
     if(!(v.focal>0.0) || !valid(img) || img.w!=v.w || img.h!=v.h || img.depth.Len()!=v.w*v.h ||
-        !valid(src) || s.sw<1 || s.sh<1 || s.sx<0 || s.sy<0 || s.sx>src.w-s.sw || s.sy>src.h-s.sh ||
-        (s.mask.Len()!=0 && s.mask.Len()!=src.w*src.h) || s.cutoff<1 || s.cutoff>255 ||
+        !valid_source(s) || s.cutoff<1 || s.cutoff>255 ||
         !(s.width>0.0 && s.height>0.0 && s.pivot_x>=0.0 && s.pivot_x<=1.0 && s.pivot_y>=0.0 && s.pivot_y<=1.0)){
         return -1;
+    }
+    if(s.levels.Len()>0){
+        let frame=s.levels.Get(0);
+        if(frame.x!=s.sx || frame.y!=s.sy || frame.w!=s.sw || frame.h!=s.sh ||
+           frame.stride!=src.w || frame.rgb.Len()!=src.rgb.Len() || frame.alpha.Len()!=s.mask.Len()){return -1;}
     }
     let dx=s.position.x-v.eye.x;let dy=s.position.y-v.eye.y;let dz=s.position.z-v.eye.z;
     let cx=dot(v.right,dx,dy,dz);let cy=dot(v.up,dx,dy,dz);let cz=dot(v.forward,dx,dy,dz);
@@ -121,33 +149,70 @@ pub fn draw(v:View,img:image.Image,s:Sprite)->int64 {
         oy+=snap_delta(oy-cy*v.focal/qz);
     }
     var minx=fw;var maxx=0.0;var miny=fh;var maxy=0.0;
-    var minz=v.far+1.0;var maxz=0.0;
-    var corner:int64=0;
-    while(corner<4){
-        var u= -s.pivot_x*s.width;var t=s.pivot_y*s.height;
-        if(corner%2==1){u+=s.width;}
-        if(corner>=2){t-=s.height;}
-        let z=cz+u*rz+t*uz;
-        if(z<minz){minz=z;}if(z>maxz){maxz=z;}
-        var scale=z;
-        if(v.ortho){scale=1.0;}
-        if(scale>0.0){
-            let px=ox+(cx+u*rx+t*ux)*v.focal/scale;
-            let py=oy-(cy+u*ry+t*uy)*v.focal/scale;
-            if(px<minx){minx=px;}if(px>maxx){maxx=px;}
-            if(py<miny){miny=py;}if(py>maxy){maxy=py;}
+    var nearest=cz;
+    let originU= -s.pivot_x*s.width;let originT=s.pivot_y*s.height;
+    if(!s.lock_y){
+        if(cz<v.near || cz>v.far){return 0;}
+        let scale=v.focal/qz;
+        minx=ox+(cx+originU)*scale;maxx=minx+s.width*scale;
+        miny=oy-(cy+originT)*scale;maxy=miny+s.height*scale;
+    }else{
+        // A clipped convex quad has extrema only at visible vertices and
+        // edge/plane intersections. Clip in camera space before projecting,
+        // even when an upright sprite crosses the eye or both depth planes.
+        nearest=v.far;
+        var u=originU;var t=originT;
+        var z=cz+u*rz+t*uz;
+        var edge:int64=0;
+        while(edge<4){
+            var nextU=originU;var nextT=originT;
+            if(edge<2){nextU+=s.width;}
+            if(edge==1 || edge==2){nextT-=s.height;}
+            let nextZ=cz+nextU*rz+nextT*uz;
+            if((z>=v.near || nextZ>=v.near) && (z<=v.far || nextZ<=v.far)){
+                let begin=m.clampf(z,v.near,v.far);
+                let end=m.clampf(nextZ,v.near,v.far);
+                // A visible endpoint is the first vertex of the next edge.
+                var n:int64=1;
+                if(end!=nextZ){n=2;}
+                var part:int64=0;
+                while(part<n){
+                    var visible=begin;
+                    if(part==1){visible=end;}
+                    var factor=0.0;
+                    if(visible!=z){factor=(visible-z)/(nextZ-z);}
+                    let a=u+(nextU-u)*factor;let b=t+(nextT-t)*factor;
+                    var scale=v.focal;
+                    if(!v.ortho){scale/=visible;}
+                    let px=ox+(cx+a*rx+b*ux)*scale;
+                    let py=oy-(cy+a*ry+b*uy)*scale;
+                    if(px<minx){minx=px;}if(px>maxx){maxx=px;}
+                    if(py<miny){miny=py;}if(py>maxy){maxy=py;}
+                    if(visible<nearest){nearest=visible;}
+                    part+=1;
+                }
+            }
+            u=nextU;t=nextT;z=nextZ;edge+=1;
         }
-        corner+=1;
     }
-    if(maxz<v.near || minz>v.far){return 0;}
-    // A corner behind the eye projects through infinity. Bound by the client
-    // and clip intersections per pixel instead of dropping the visible part.
-    if(!v.ortho && minz<=0.0){minx=0.0;miny=0.0;maxx=fw;maxy=fh;}
-    if(minx>=maxx || miny>=maxy){return 0;}
+    if(minx>=maxx || miny>=maxy || maxx<=0.0 || maxy<=0.0 || minx>=fw || miny>=fh){return 0;}
+    var sw=s.sw;var sh=s.sh;var sx=s.sx;var sy=s.sy;var stride=src.w;
+    var rgb=src.rgb;var mask=s.mask;
+    if(s.levels.Len()>1){
+        var scale=v.focal;
+        if(!v.ortho){scale/=nearest;}
+        s.level=mips.choose(s.levels,s.width*scale,s.height*scale);
+        if(s.level>0){
+            let level=s.levels.Get(s.level);
+            sw=level.w;sh=level.h;sx=0;sy=0;stride=sw;
+            rgb=level.rgb;mask=level.alpha;
+        }
+    }
     let left=m.clampf(minx,0.0,fw);let top=m.clampf(miny,0.0,fh);
     let right=m.clampf(maxx+1.0,0.0,fw);let bottom=m.clampf(maxy+1.0,0.0,fh);
     let x0=left as int64;let y0=top as int64;
     let x1=right as int64;let y1=bottom as int64;
+    s.scan_pixels=(x1-x0)*(y1-y0);
     var count:int64=0;var y=y0;
     while(y<y1){
         let py=(oy-(y as float64)-0.5)/v.focal;
@@ -167,13 +232,13 @@ pub fn draw(v:View,img:image.Image,s:Sprite)->int64 {
                     let index=(y*img.w+x) as int32;
                     let depth=1.0/z;let old=img.depth.Get(index);
                     if(old==1.0 || depth>old){
-                        let fx=su*(s.sw as float64);let fy=sv*(s.sh as float64);
+                        let fx=su*(sw as float64);let fy=sv*(sh as float64);
                         var tx=fx as int64;let ty=fy as int64;
-                        if(s.flip_x){tx=s.sw-1-tx;}
-                        let p=((s.sy+ty)*src.w+s.sx+tx) as int32;
-                        if(s.mask.Len()==0 || s.mask.Get(p)>=s.cutoff){
+                        if(s.flip_x){tx=sw-1-tx;}
+                        let p=((sy+ty)*stride+sx+tx) as int32;
+                        if(mask.Len()==0 || mask.Get(p)>=s.cutoff){
                             let base=p*3;
-                            image.plot(img,x,y,src.rgb.Get(base),src.rgb.Get(base+1),src.rgb.Get(base+2));
+                            image.plot(img,x,y,rgb.Get(base),rgb.Get(base+1),rgb.Get(base+2));
                             // 1.0 is the legacy framebuffer's clear sentinel.
                             if(depth==1.0){img.depth.Set(index,1.0000000000000002);}
                             else{img.depth.Set(index,depth);}

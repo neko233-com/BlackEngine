@@ -108,7 +108,7 @@ if ($Bundle -or $UpdateUrl -or $PublicKey) {
     } | ConvertTo-Json -Compress
 }
 
-$hostFiles = @('index.html', 'player.mjs', 'geometry.mjs', 'behavior.mjs', 'audio.mjs', 'updates.mjs', 'bundle.mjs', 'scene-worker.mjs', 'player.wgsl')
+$hostFiles = @('index.html', 'player.mjs', 'graphics.mjs', 'webgl2.mjs', 'geometry.mjs', 'behavior.mjs', 'audio.mjs', 'updates.mjs', 'bundle.mjs', 'assetbundle.mjs', 'scene-worker.mjs', 'player.wgsl')
 $standard = @('bundle.json','wang_wasm.wasm','wang.pack.json')
 $common = $hostFiles + @('app-icon.png','updates.json','base.betex','base.beaudio')
 $gameFiles = @('game.mjs','gameplay.mjs','gameplay.wasm')
@@ -173,7 +173,7 @@ try {
             $volume = $postVolume | ConvertTo-Json -Compress
             $html = $html.Replace('<canvas ',"<canvas data-post='$volume' ")
         }
-        & "$root/web/compile-game.ps1" -Wang (Get-Wang) -Entry $Entry -Stage $stage -Sprites:$Sprites @compile
+        & "$root/web/compile-game.ps1" -Wang (Get-Wang -CppEmitter) -Entry $Entry -Stage $stage -Sprites:$Sprites @compile
         if ([IO.File]::Exists("$stage/particles.mjs")) { $files += 'particles.mjs' }
         $hostSource = [IO.File]::ReadAllText("$root/web/game.mjs")
         $marker = 'const gamepadMap = standardPad;'
@@ -247,4 +247,4 @@ try {
 } finally {
     Close-BeRunCache $webRun
 }
-"WebGPU HTML: $(Join-Path $OutDir 'index.html')"
+"WebGPU / WebGL2 HTML: $(Join-Path $OutDir 'index.html')"

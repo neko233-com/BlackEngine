@@ -23,10 +23,18 @@ rgb|mesh|edit|Dye|染色|Base color|基础颜色
 
 **边界**：只改变单选 Scene 检查器，不定义新数据、重排字段或写入玩法。多选沿用内置布局。输入框只读不是对象锁，组件菜单、场景手柄及其他编辑方式仍然可用。设置不代替权限控制。
 
-从 Editor 仓库运行无窗口回归：
+## 组件显示顺序
+
+清空属性搜索，选择同时显示变换和材质的节点。按住组件标题右侧的六点手柄，拖到另一个组件的标题或手柄。蓝色横线指示插入位置。松开左键后，Tab 和 Shift+Tab 跟随可编辑输入框的显示顺序。折叠和只读规则继续生效。
+
+顺序仅保留在当前窗口，切换选择时沿用，重开窗口后恢复默认。拖动不会修改场景、撤销历史或运行顺序。按 Esc、移出目标后松开、失焦、失去鼠标捕获、窗口尺寸或场景版本变化会取消操作。
+
+变换必须保留。可编辑的材质组件可直接用标题上的「移除」删除，用「添加材质组件」重新添加。移除和添加会改变场景，可按 Ctrl+Z 撤销。
+
+从 BlackEngine 根目录按改动选择无窗口回归。
 
 ```powershell
-../wang/target/release/wang.exe test tests/inspector_rules.test.wang -j 1
-../wang/target/release/wang.exe test tests/inspector_rules.test.wang -j 1 --native
-pwsh -NoProfile -File tests/inspector_rules_storage.ps1
+pwsh -NoProfile -File ./tools/be.ps1 unit component_order
+pwsh -NoProfile -File ./tools/be.ps1 unit inspector_rules
+pwsh -NoProfile -File ./editor/tests/inspector_rules_storage.ps1
 ```

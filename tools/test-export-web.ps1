@@ -20,12 +20,15 @@ function Export-Game([string]$Path,[bool]$Sprites) {
     if ($LASTEXITCODE -or $lines.Count -ne 1) { throw "Expected one successful JSON report for $Path" }
     $report=$lines[0] | ConvertFrom-Json
     $dir=$report.output
-    if ($report.platform -cne 'web' -or $report.backend -cne 'webgpu' -or !$report.localOnly -or
+    if ($report.platform -cne 'web' -or $report.backend -cne 'webgpu' -or $report.fallback -cne 'webgl2' -or !$report.localOnly -or
         $report.entry -cne 'index.html' -or $report.applicationId -cne $identity.applicationId -or
         [IO.Path]::GetDirectoryName($dir) -cne (Join-Path $Path 'build') -or
         [IO.Path]::GetFileName($dir) -cnotmatch '\Aweb-[0-9a-f]{32}\z' -or
         (ConvertTo-Json -InputObject $post -Compress) -cne (ConvertTo-Json -InputObject $report.post -Compress)) {
         throw "Invalid Web export result: $($lines[0])"
+    }
+    foreach($module in 'graphics','assetbundle','webgl2'){
+        if(![IO.File]::Exists("$dir/$module.mjs")){throw "Missing Web module $module"}
     }
     $html=[IO.File]::ReadAllText("$dir/index.html")
     $enabled=$null -ne $post -and $post.enabled

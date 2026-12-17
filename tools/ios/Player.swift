@@ -16,6 +16,9 @@ final class PlayerScene: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
     private var renderer: Renderer?
     private var updates: Task<Void, Never>?
+#if BE_WEB_FALLBACK
+    private var fallback: WebFallback?
+#endif
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession,
                options connectionOptions: UIScene.ConnectionOptions) {
@@ -40,13 +43,29 @@ final class PlayerScene: UIResponder, UIWindowSceneDelegate {
                 view.addGestureRecognizer(UILongPressGestureRecognizer(target: player, action: #selector(Renderer.secondary(_:))))
             }
         } catch {
-            let label = UILabel()
-            label.textColor = .white
-            label.backgroundColor = .black
-            label.numberOfLines = 0
-            label.text = "BlackEngine failed to start: \(error)"
-            vc.view = label
+#if BE_WEB_FALLBACK
+            if case PlayerError.metal = error {
+                NSLog("BlackEngine: Metal unavailable, starting the packaged WebGPU / WebGL2 player")
+                do {
+                    fallback = try WebFallback(controller: vc)
+                    return
+                } catch {
+                    showFailure(error, in: vc)
+                    return
+                }
+            }
+#endif
+            showFailure(error, in: vc)
         }
+    }
+
+    private func showFailure(_ error: Error, in vc: UIViewController) {
+        let label = UILabel()
+        label.textColor = .white
+        label.backgroundColor = .black
+        label.numberOfLines = 0
+        label.text = "BlackEngine failed to start: \(error)"
+        vc.view = label
     }
 
     func sceneDidBecomeActive(_ scene: UIScene) {
@@ -63,6 +82,10 @@ final class PlayerScene: UIResponder, UIWindowSceneDelegate {
     func sceneDidDisconnect(_ scene: UIScene) {
         updates?.cancel()
         renderer?.suspend()
+#if BE_WEB_FALLBACK
+        fallback?.stop()
+        fallback = nil
+#endif
     }
 
     func sceneWillResignActive(_ scene: UIScene) {
@@ -72,6 +95,17 @@ final class PlayerScene: UIResponder, UIWindowSceneDelegate {
 }
 
 enum PlayerError: Error { case metal, geometry, signature, transport, audio }
+
+// A shader or resource missing from the build is a content error. Only an
+// actual Metal pipeline creation failure is eligible for backend selection.
+func playerPipeline(_ gpu: MTLDevice, _ desc: MTLRenderPipelineDescriptor) throws -> MTLRenderPipelineState {
+    guard desc.vertexFunction != nil, desc.fragmentFunction != nil else { throw PlayerError.geometry }
+    do { return try gpu.makeRenderPipelineState(descriptor: desc) }
+    catch {
+        NSLog("BlackEngine: Metal pipeline creation failed: %@", String(describing: error))
+        throw PlayerError.metal
+    }
+}
 
 // Only the current view owns these contacts. Latch short taps until the next
 // simulation step, without carrying them across interruptions or relaunch.
@@ -165,7 +199,7 @@ private final class ParticlePass {
         target.destinationRGBBlendFactor = .oneMinusSourceAlpha
         target.sourceAlphaBlendFactor = .one
         target.destinationAlphaBlendFactor = .oneMinusSourceAlpha
-        pipeline = try gpu.makeRenderPipelineState(descriptor: desc)
+        pipeline = try playerPipeline(gpu, desc)
         let ds = MTLDepthStencilDescriptor()
         ds.depthCompareFunction = .lessEqual
         ds.isDepthWriteEnabled = false
@@ -293,7 +327,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         desc.colorAttachments[0].pixelFormat = view.colorPixelFormat
         desc.depthAttachmentPixelFormat = view.depthStencilPixelFormat
-        pipeline = try gpu.makeRenderPipelineState(descriptor: desc)
+        pipeline = try playerPipeline(gpu, desc)
         let ds = MTLDepthStencilDescriptor()
         ds.depthCompareFunction = .less
         ds.isDepthWriteEnabled = true

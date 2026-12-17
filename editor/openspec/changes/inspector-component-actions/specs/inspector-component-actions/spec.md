@@ -18,3 +18,15 @@ Component edits MUST preserve identity, hierarchy, actor, active state, unrelate
 #### Scenario: Project build
 - **WHEN** the user explicitly saves edited local values and builds a 3D gameplay project
 - **THEN** the packaged main scene reflects their resolved transforms and colors
+
+### Requirement: Window-local component order
+The Inspector SHALL allow reordering visible Transform and Material headers in an unfiltered view. Display order MUST remain local to the window and MUST NOT mutate the scene, runtime order or undo history.
+#### Scenario: Reorder by grip
+- **WHEN** a user drags either grip to the other component title or grip and releases the primary button
+- **THEN** the indicated insertion changes the display order and keyboard traversal of eligible fields, keeping Name first when present
+#### Scenario: Invalidated gesture
+- **WHEN** the user cancels, drops outside the target, loses focus or capture, resizes the window or the scene revision changes before release
+- **THEN** the order is preserved and the gesture ends without a scene edit
+#### Scenario: Component ownership
+- **WHEN** components are reordered
+- **THEN** Transform remains mandatory and Material retains its existing permission checks and undoable add and remove actions

@@ -34,7 +34,7 @@ $pins = @{
     }
     demo3d = @{
         revision = 'f9b541a406c63b11ec42c9849e5071852d42b26f'
-        manifest = 'F1682637C5460289EBA084C0DCA26AE83CEC733710E45F0616F0933C3EFF7068'
+        manifest = '1049628CEC631179B6E4950973A169C425348F8D6617F35599CC256849AD5EED'
     }
 }
 function Read-TemplateBytes([string]$File,[string]$Digest) {

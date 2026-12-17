@@ -7,13 +7,14 @@ import {createHash} from 'node:crypto';
 import vm from 'node:vm';
 import {platform} from './host.mjs';
 
-const [root,target,option]=process.argv.slice(2);
-if (process.argv.length>5 || !root || !['wechat','douyin'].includes(target) || (option && option!=='--webgpu' && option!=='--arcade'))
-  throw Error('Usage: node minigame/tests/verify-package.mjs <package> <wechat|douyin> [--webgpu|--arcade]');
+const [root,target,option,output]=process.argv.slice(2);
+const gl=option==='--webgl2' && target==='wechat';
+if (process.argv.length>(gl?6:5) || !root || !['wechat','douyin'].includes(target) || (option && !gl && option!=='--webgpu' && option!=='--arcade'))
+  throw Error('Usage: node minigame/tests/verify-package.mjs <package> <wechat|douyin> [--webgpu|--arcade|--webgl2 [first.png]]');
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const dir=resolve(root);
 function load(file) {
-  assert(/^(?:game(?:play)?\.js|runtime\.js|webgpu\.js|post\.js|assets\/(?:sprites\.(?:png|bin)|[0-9]+\.wav))$/.test(file),file);
+  assert(/^(?:game(?:play)?\.js|runtime\.js|webgpu\.js|webgl2\.js|post\.js|assets\/(?:sprites\.(?:png|bin)|[0-9]+\.wav))$/.test(file),file);
   return readFileSync(join(dir,file));
 }
 const wx=target==='wechat';
@@ -28,7 +29,7 @@ vm.runInContext('globalThis.WebAssembly=undefined;',context);
 const cache=new Map();
 
 function localRequire(name) {
-  assert(/^\.\/(?:game(?:play)?|runtime|webgpu|post)\.js$/.test(name),'unexpected require: '+name);
+  assert(/^\.\/(?:game(?:play)?|runtime|webgpu|webgl2|post)\.js$/.test(name),'unexpected require: '+name);
   if (cache.has(name)) return cache.get(name).exports;
   const mod={exports:{}};
   cache.set(name,mod);
@@ -124,5 +125,9 @@ assert.deepEqual(logs,[]);
 if (option==='--webgpu') {
   const {verifyWebGPU}=await import('./gpu-replay.mjs');
   report.webgpu=await verifyWebGPU(load,report);
+}
+if (gl) {
+  const {verifyWebGL2}=await import('./gpu-replay.mjs');
+  report.webgl2=await verifyWebGL2(load,report,output);
 }
 console.log(JSON.stringify(report));

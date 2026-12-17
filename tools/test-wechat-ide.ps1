@@ -32,7 +32,7 @@ function Check-Preflight([string]$Path,[bool]$LocalOnly) {
     $result=@(& $preflight -Export $Path)
     if ($result.Count -ne 1 -or $result[0] -isnot [string]) { throw 'Expected one preflight JSON report' }
     $info=$result[0] | ConvertFrom-Json
-    if ($info.platform -cne 'wechat' -or $info.backend -cne 'webgpu' -or
+    if ($info.platform -cne 'wechat' -or $info.backend -cne $package.backend -or
         $info.localOnly -isnot [bool] -or $info.localOnly -ne $LocalOnly -or
         $info.sha256 -cne $package.sha256 -or $info.status -cne $expected -or
         $info.runtimeVerified -isnot [bool] -or $info.runtimeVerified) {
@@ -44,6 +44,8 @@ function Check-Preflight([string]$Path,[bool]$LocalOnly) {
 # Synthetic messages only. A zero process exit code alone is not evidence of success.
 Assert-Status islogin '{"login":true}' 0 logged-in
 Assert-Status islogin '{"login":false}' 0 signed-out
+Assert-Status islogin '[error] IDE service port disabled' 0 service-port-disabled
+Assert-Status open '[error] 工具的服务端口已关闭' 1 service-port-disabled
 Assert-Status islogin '{"login":true}' 1 failed
 Assert-Status islogin '{"login":"true"}' 0 unconfirmed
 Assert-Status islogin '{"login":true,"login":false}' 0 unconfirmed

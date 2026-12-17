@@ -26,16 +26,20 @@ if ($LASTEXITCODE) { throw 'Preflight failed' }
 pwsh -NoProfile -File tools/wechat-ide.ps1 -Export $pkg.output -Sha256 $pkg.sha256 -Open -Cli 'C:\IDE\微信web开发者工具\cli.bat'
 ```
 
-- CLI 必须指向本机可信安装目录。先在 IDE 手动登录。不要传 MCP 令牌或上传密钥。脚本只调用 `islogin` 和 `open`，不登录、不上传、不改开发者工具的安全设置。
+- CLI 必须指向本机可信安装目录。先在 IDE 手动登录。不要传 MCP 令牌或上传密钥。脚本只调用 `islogin` 和 `open`，不登录、不上传、不改开发者工具的安全设置。`service-port-disabled` 表示 IDE 的「设置 → 安全设置 → 服务端口」未开启，可以手工导入项目。
 - `local-only` 没有 AppID，不能自动打开；`configured` 只说明配置格式正确。实测本机 CLI 即使返回退出码 0，也可能打印 AppID 错误（code 10）。脚本按输出分类，失败时不回显原始信息。若报 `appid-rejected`，核对小游戏类型、账号权限和 AppID，重新导出。
 - `open-requested` 仅代表 CLI 确认请求，不代表设备成功渲染。仍需检查 IDE、真机首帧和交互。SHA256 比对只防导出后文件变化，不认证来源；不要从陌生包重新计算摘要来放行。IDE 添加私有配置后请重新导出，不删用户配置。
 - 离线回归：对未绑定 AppID 的全新微信包运行 `pwsh -NoProfile -File tools/test-wechat-ide.ps1 -Export $pkg.output`。
 
 ## 打包内容与限制
 
-编译采用与项目 Player 相同的 `stage-game.ps1` 和 `emit-game.ps1`，先用 Wang 生成项目 C++，再由 [Emscripten 的 WASM=0](https://emscripten.org/docs/tools_reference/settings_reference.html#wasm) 在构建机转成 JS。输出不含 HTML、WebView、独立 Wasm 文件或浏览器加载器。入口 `game.js` 按平台使用 wx 或 tt，图形只走小游戏首个 Canvas 的 `getContext('webgpu')`。游戏逻辑是本地 JS，不是平台原生二进制；渲染直接使用宿主 WebGPU 设备，不嵌套网页。构建报告必须包含 `backend: "webgpu"`。
+编译采用与项目 Player 相同的 `stage-game.ps1` 和 `emit-game.ps1`，先用 Wang 生成项目 C++，再由 [Emscripten 的 WASM=0](https://emscripten.org/docs/tools_reference/settings_reference.html#wasm) 在构建机转成 JS。输出不含 HTML、WebView、独立 Wasm 文件或浏览器加载器。入口 `game.js` 按平台使用 wx 或 tt，在小游戏的首个屏幕 Canvas 上渲染。
 
-启动时检查平台对象的 `getGPU()`、`gpu` 或宿主提供的 `navigator.gpu`，再申请适配器、设备和 WGSL 管线。以上是能力探测顺序，不代表两个平台的所有版本都开放这些入口。[抖音 WebGPU 指引](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/guide/performance-optimization-both/unity/running/webgpu-render-mode)介绍团结引擎方案，不作为此独立工程的真机证据。缺少图形能力会中止，绝不退回 WebGL。启动失败查 `GameGlobal.BlackEngineError`；成功后在开发者工具控制台查看 `GameGlobal.BlackEngine.stats()` 的 `gpu.source`、`gpu.draws`、`gpu.uploads` 和 `failure`。设备丢失后重新启动游戏。
+微信默认导出 `backend: "auto"`。启动时依次探测 `getGPU()`、`gpu` 和宿主提供的 `navigator.gpu`，申请适配器、设备和 WGSL 管线。WebGPU 初始化失败会记录原因并尝试同一画布的 WebGL2。若宿主在 WebGPU 配置失败后锁定画布，重导时传 `-GraphicsBackend webgl2` 可直接启动 WebGL2。显式传 `webgpu` 或 `webgl2` 时只用指定后端。抖音仅允许 WebGPU。所有模式均不使用 WebGL 1。
+
+[微信小游戏 iOS Metal 接入说明](https://gitee.com/wechat-minigame/minigame-transform/blob/main/Design/iOSMetal.md)限定团结引擎及 iOS 高性能+ 模式。当前独立 JS 宿主没有可验证的直接 Metal 接口。原生 iOS 应用的 Metal 渲染与微信小游戏分开验收。
+
+启动失败查 `GameGlobal.BlackEngineError`。成功后在开发者工具控制台查看 `GameGlobal.BlackEngine.stats()` 的 `requested`、实际 `backend`、`fallbackReason`、`gpu.source`、`gpu.draws` 和 `gpu.uploads`。运行中设备丢失会停止帧循环并释放资源，查看 `failure` 后重启游戏。
 
 - 可选 [后处理](windows-post-volume.md)从 `assets/post.json` 读取，构建时固定。仅作用于实际画面；旋屏重新计算暗角中心，辉光采样不越过黑边。关闭时不分配中间纹理。查看 `GameGlobal.BlackEngine.stats().gpu.postDraws` 核对累计提交；它不是 GPU 完成时间。
 - 读取 `game.settings.json` 中的分辨率、速度与日夜调色板。两个资源组都必须绑定 `assets/main.scene` 才能切换。校验后的场景随包写成 `assets/main.scene.json`；画面由 Wang 项目的精灵批次生成，并不把场景里的 3D 网格转换成精灵。

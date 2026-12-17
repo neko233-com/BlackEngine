@@ -1,7 +1,7 @@
 ## Context
 First platform canvas, local game code and assets; platform JS GPU access is not assumed.
 ## Goals / Non-Goals
-WebGPU only for both mini-game targets; no changes to browser or native desktop players. No plug-in impersonation.
+WeChat auto selects WebGPU then WebGL2. Douyin requires WebGPU. A browser or a WebGPU implementation backed internally by Metal cannot stand in for direct access to the native Metal API.
 ## Decisions
 Use a device, WGSL pipeline, batched sprites and the same fitted rectangle for touch. Stage validated RGBA8 for hosts with filesystem access and PNG for image-only hosts. Keep gameplay separate from the graphics API.
 ## Risks / Trade-offs

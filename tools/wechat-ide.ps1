@@ -19,7 +19,7 @@ function Read-Export([string]$Directory) {
     $raw=& node "$PSScriptRoot/../minigame/package.mjs" --inspect $Directory wechat 2>$null
     if ($LASTEXITCODE) { throw 'WeChat export rejected; use a fresh, unmodified export' }
     $info=$raw | ConvertFrom-Json
-    if ($info.platform -cne 'wechat' -or $info.backend -cne 'webgpu') { throw 'Expected WeChat WebGPU export' }
+    if ($info.platform -cne 'wechat' -or $info.backend -cnotin 'auto','webgpu','webgl2') { throw 'Expected WeChat export' }
     return $info
 }
 function Invoke-LocalIDE([string]$Program,[string]$Command,[string]$Directory) {

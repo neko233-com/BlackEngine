@@ -7,7 +7,7 @@ import {inspect} from '../package.mjs';
 
 const [dir,platform,bank]=process.argv.slice(2);
 const expected=inspect(dir,platform);
-assert.equal(expected.backend,'webgpu');
+assert((platform==='wechat'?['auto','webgpu','webgl2']:['webgpu']).includes(expected.backend));
 for (const name of ['webgpu.js','post.js'])
   assert.doesNotMatch(readFileSync(join(dir,name),'utf8'),/webgl|webview/i);
 assert.throws(()=>inspect(dir,platform==='wechat'?'douyin':'wechat'),/host/);
@@ -25,7 +25,8 @@ try {
   for (const [path,edit,pattern] of [
     ['game.js',data=>data.toString().replace('assets/sprites.png','../sprites.png'),/resource references/],
     ['game.js',data=>data.toString().replace('assets/1.wav','../1.wav'),/cue reference/],
-    ['game.js',data=>data.toString().replace('"webgpu"','"webgl"'),/resource references/],
+    ['game.js',data=>data.toString().replace('"backend":"'+expected.backend+'"','"backend":"webgl"'),/host backend/],
+    ...(expected.backend!=='webgpu' ? [['webgl2.js',()=>Buffer.from('throw Error()'),/Unexpected runtime/]] : []),
     ['game.js',data=>data.toString().replace('assets/sprites.bin','../sprites.bin'),/resource references/],
     ['webgpu.js',()=>Buffer.from('throw Error()'),/Unexpected runtime/],
     ['post.js',()=>Buffer.from('throw Error()'),/Unexpected runtime/],

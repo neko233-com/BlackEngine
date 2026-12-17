@@ -20,7 +20,7 @@ if ($MiniGame) {
     $platform=@('-Oz','-sENVIRONMENT=shell','-sWASM=0','-sWASM_ASYNC_COMPILATION=0',
                 '-sSINGLE_FILE','-sTEXTDECODER=1','-sEXPORT_NAME=createBlackEngineGame')
 }
-$flags=@('-std=c++20','-fexceptions','-Wno-pragma-once-outside-header','-Dmain=be_unused_entry','--no-entry','-sMODULARIZE') +
+$baseFlags=@('-std=c++20','-fexceptions','-Wno-pragma-once-outside-header','-Dmain=be_unused_entry','--no-entry','-sMODULARIZE') +
        $platform + @('-sDYNAMIC_EXECUTION=0','-sALLOW_MEMORY_GROWTH=1','-sMAXIMUM_MEMORY=268435456','-sSTACK_SIZE=2097152',
                      '-sEXPORTED_RUNTIME_METHODS=HEAPF32','-sEXPORTED_FUNCTIONS=_BEGameInit,_BEGameCreate,_BEGameDestroy,_BEGameFrame,_BEGameSpeed,_malloc,_free')
 function Invoke-WebCompiler([string]$Compiler,[string[]]$Options) {
@@ -35,6 +35,8 @@ function Invoke-WebCompiler([string]$Compiler,[string[]]$Options) {
     } catch { throw "Web gameplay compilation failed: $_" }
 }
 function Build-WebGameplay([string]$Scratch) {
+    # += inside a function would otherwise shadow the outer defaults.
+    $flags=$baseFlags.Clone()
     try { Invoke-BeProcess $Wang @('build-cpp',$Entry,'--emit-cpp','-o',$Scratch) 600 }
     catch { throw "Wang C++ generation failed: $_" }
     $units=@(Get-ChildItem -LiteralPath $Scratch -File -Filter '*.cpp')

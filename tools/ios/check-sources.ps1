@@ -9,6 +9,7 @@ $swift=@('-typecheck','-parse-as-library','-swift-version','5','-target','arm64-
          '-import-objc-header','Player/Bridge.h')
 if ($Particles) { $swift+='-D','BE_PARTICLES' }
 if ($Post) { $swift+='-D','BE_POST' }
+if (Test-Path -LiteralPath Player/WebFallback.swift) { $swift+='-D','BE_WEB_FALLBACK' }
 $swift+=@(Get-ChildItem Player -File -Filter '*.swift').FullName
 & xcrun --sdk iphoneos swiftc @swift
 if ($LASTEXITCODE) { throw 'Swift type check failed' }

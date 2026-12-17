@@ -88,6 +88,8 @@ function Read-BeLayoutPlan([string]$File,[switch]$ImportLayout,[switch]$Panels) 
         if ($line -cmatch "\Acapture(?:\t(?:overview|diagnostics|panels))?\z") { $captures++; continue }
         if ($ImportLayout -and $line -ceq 'import-layout') {continue}
         if ($ImportLayout -and $line -ceq "expect`timported`ttrue") {$checks++;continue}
+        if ($line -cmatch "\A(?:float-console\t(?:open|move|cancel|resize|return|Dock[1-4]?)|component-order\t(?:material|transform|cancel))\z") {continue}
+        if ($line -cmatch "\Aexpect\t(?:floating|materialFirst)\t(?:true|false)\z") {$checks++;continue}
         if ($line -cin 'undo','redo' -or $line -cmatch "\Areset\t$split\z") { continue }
         if ($line -cmatch "\A(?:cancel-)?(?:snap-)?resize\t$split\t-?[1-9][0-9]{0,2}\z") { continue }
         if ($line -cmatch "\Acapture\tsnap\t$split\t-?[1-9][0-9]{0,2}\z") { $captures++; continue }

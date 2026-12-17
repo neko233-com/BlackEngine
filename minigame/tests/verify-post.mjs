@@ -20,7 +20,7 @@ async function capture(group,platform,enabled) {
   assert.deepEqual(info.post,group.post);
   assert.equal(!!info.post?.enabled,enabled);
   return verifyWebGPU(name=>{
-    assert(/^(?:game(?:play)?\.js|runtime\.js|webgpu\.js|post\.js|assets\/sprites\.(?:png|bin))$/.test(name));
+    assert(/^(?:game(?:play)?\.js|runtime\.js|webgpu\.js|webgl2\.js|post\.js|assets\/sprites\.(?:png|bin))$/.test(name));
     return readFileSync(join(group.output,name));
   },group.expected,{capture:true});
 }

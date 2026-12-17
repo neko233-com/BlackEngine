@@ -14,6 +14,7 @@ function Test-SourcePackage($volume,[bool]$sprites,[bool]$particles) {
     $expected=@()
     if ($particles) { $expected+='BE_PARTICLES' }
     if ($post) { $expected+='BE_POST' }
+    if (Test-Path -LiteralPath Player/WebFallback.swift) { $expected+='BE_WEB_FALLBACK' }
     if ($flags.Count -ne [int][bool]$expected.Count -or
         ($expected.Count -and $flags[0].Trim() -cne ('SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) '+($expected -join ' ')+'"'))) {
         throw "Unexpected Swift feature flags: $flags"

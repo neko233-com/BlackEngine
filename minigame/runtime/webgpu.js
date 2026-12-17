@@ -99,8 +99,6 @@ async function createRenderer(api,canvas,image,width,height,onError,volume) {
   if (![width,height].every(n=>Number.isInteger(n) && n>0 && n<=65536))
     throw Error('Invalid game design resolution');
   const {gpu,source}=await findGPU(api);
-  const context=canvas.getContext('webgpu');
-  if (!context || typeof context.configure!=='function') throw Error('Mini-game WebGPU canvas context unavailable');
   const adapter=await gpu.requestAdapter();
   if (!adapter || typeof adapter.requestDevice!=='function') throw Error('Mini-game WebGPU adapter unavailable');
   if (typeof gpu.getPreferredCanvasFormat!=='function')
@@ -196,6 +194,10 @@ async function createRenderer(api,canvas,image,width,height,onError,volume) {
       if (error) throw Error('Mini-game WebGPU renderer setup failed: '+error.message);
     }
 
+    // Binding a context may lock the only on-screen canvas to that API.
+    // Prepare the device, shaders and atlas before claiming the canvas.
+    const context=canvas.getContext('webgpu');
+    if (!context || typeof context.configure!=='function') throw Error('Mini-game WebGPU canvas context unavailable');
     function resize(info) {
       checkOpen();
       const v=fit(info,width,height,limit);

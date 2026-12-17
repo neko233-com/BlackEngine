@@ -34,6 +34,10 @@ function Invoke-BeStudio([string]$Mode) {
     } finally { Pop-Location }
 }
 switch ($Command.ToLower()) {
+    "assetbundle" {
+        if(!$Rest.Count -or $Rest[0] -cnotin @('pack','list','read')){throw 'Expected assetbundle pack, list or read'}
+        Invoke-BeProcess (Get-Command node.exe).Source (@("$root/tools/assetbundle.mjs") + $Rest) 600
+    }
     "pm" {
         switch ($Rest[0]) {
             'build' { & "$root/pm/build.ps1" }
@@ -55,6 +59,11 @@ switch ($Command.ToLower()) {
         & "$scripts/import-table.ps1" -Workbook $Rest[0] -Sheet $Rest[1]
     }
     { $_ -in 'preview','cui' } {
+        if($Command -eq 'cui' -and $Rest.Count -and $Rest[0] -eq 'texture'){
+            if($Rest.Count -ne 4){throw 'Usage: be cui texture INPUT.png astc|etc2|bc7 OUTPUT.ktx'}
+            & "$scripts/texture-pack.ps1" -Source $Rest[1] -Format $Rest[2] -Output $Rest[3]
+            exit $LASTEXITCODE
+        }
         if($Command -eq 'cui' -and $Rest.Count -and $Rest[0] -eq 'verify-input'){
             if($Rest.Count -ne 3){throw 'Usage: be cui verify-input STEPS.tsv REPORT.json'}
             . "$scripts/input-plan.ps1"
@@ -208,6 +217,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <pm [build|test|open PROJECT]|goals [open|all|json]|table WORKBOOK.xlsx SHEET|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|sync|push|impact [SOURCE ...]|dev [SELECTOR ...]|unit SELECTOR ...|test auto/SELECTOR ...|render [mode]|pack|shots|verify-shots|status>"
+        "usage: be <assetbundle pack|list|read ...|pm [build|test|open PROJECT]|goals [open|all|json]|table WORKBOOK.xlsx SHEET|cui texture INPUT.png FORMAT NEW.ktx|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|sync|push|impact [SOURCE ...]|dev [SELECTOR ...]|unit SELECTOR ...|test auto/SELECTOR ...|render [mode]|pack|shots|verify-shots|status>"
     }
 }

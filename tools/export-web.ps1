@@ -17,6 +17,6 @@ Invoke-LocalExport $Project web {
         [IO.File]::Exists("$stage/post.mjs") -ne ($null -ne $post -and $post.enabled)) {
         throw 'Unexpected Web player identity, feed or post settings'
     }
-    [ordered]@{platform='web';backend='webgpu';localOnly=$true;output=$dest;entry='index.html'
+    [ordered]@{platform='web';backend='webgpu';fallback='webgl2';localOnly=$true;output=$dest;entry='index.html'
         applicationId=$identity.applicationId;post=$post} | ConvertTo-Json -Compress
 }

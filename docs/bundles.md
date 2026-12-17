@@ -67,3 +67,7 @@ pwsh -NoProfile -File tools/android/verify-mumu-bundle.ps1
 - [Android](android-player.md)：隔离测试包用 MuMu 本地源，缺音频末块时保留 v1；复用 5 块、只补 64284 字节，第 120 帧同时切换为 v2。坏包与灰度未命中保持 v2；去掉源后再冷启动恢复。普通 APK 另行安装并回读摘要。
 - [WebGPU](webgpu-web-validation.md)：Edge 本地回环源，v2 与断网重启 GPU 原始帧一致，v3 回滚与 v1 一致。见 `build/web/webgpu-bundle.json`。
 - iOS：已导出 Swift、Metal、AOT 及 Mac 归档检查脚本，尚无 Xcode 编译、签名或设备运行证据。未验证公网 CDN、密钥轮换、ARM64 真机和长时间弱网运行。
+
+## 按字节区间读取
+
+需要从大文件按需读取音频、过场或其他二进制数据时，可使用[加密资源包](assetbundle.md)。该独立工具保留现有 BE4 发行和签名接口。
