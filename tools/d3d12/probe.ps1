@@ -1,4 +1,4 @@
-#requires -Version 7.5
+#requires -Version 7.7
 param([string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {throw 'D3D12 probe requires Windows x64'}
@@ -11,8 +11,8 @@ $out=[IO.Directory]::CreateDirectory("$root/build/d3d12-$([guid]::NewGuid().ToSt
 $report=[ordered]@{format='be.d3d12/1';status='failed';backend='Direct3D 12';featureLevelRequested='12_0';timeoutMs=5000}
 Push-Location $out
 try {
-    & $Wang build-bin "$PSScriptRoot/probe.wang" --backend native --no-plugins -o $out
-    if ($LASTEXITCODE) {throw 'D3D12 native compile failed'}
+    try { Invoke-BeProcess $Wang @('build-bin',"$PSScriptRoot/probe.wang",'--backend','native','--no-plugins','-o',$out) 600 }
+    catch { throw "D3D12 native compile failed: $_" }
     $p=Start-Process -FilePath "$out/blackengine.exe" -WorkingDirectory $out -WindowStyle Hidden -PassThru -RedirectStandardOutput "$out/stdout.log" -RedirectStandardError "$out/stderr.log"
     if (!$p.WaitForExit(30000)) { $p.Kill(); $p.WaitForExit();throw 'D3D12 process timed out' }
     if ($p.ExitCode) {throw "D3D12 probe exited $($p.ExitCode), see $out/stderr.log"}

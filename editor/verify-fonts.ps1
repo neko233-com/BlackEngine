@@ -1,6 +1,6 @@
 #requires -Version 7.5
 # Verify launch-time font selection using disposable copies. Do not edit installed assets or user preferences.
-param([string]$App="$PSScriptRoot/dist",[string]$Engine="$PSScriptRoot/../BlackEngine")
+param([string]$App="$PSScriptRoot/dist",[string]$Engine="$PSScriptRoot/..")
 $ErrorActionPreference='Stop'
 $Engine=(Get-Item -LiteralPath $Engine).FullName
 $App=(Get-Item -LiteralPath $App).FullName

@@ -1,9 +1,9 @@
-#requires -Version 7.5
+#requires -Version 7.7
 param([string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
-if (!$Wang) { $Wang="$PSScriptRoot/../../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
 $out=[IO.Directory]::CreateDirectory("$root/build/damage-storage-$([guid]::NewGuid().ToString('N'))").FullName
 "Evidence: $out"
@@ -14,8 +14,7 @@ $meta='{"format":"blackengine.project/1","scene":"assets/main.scene"}'
 $scene='{"format":"be.scene/1","nodes":[{"id":1}]}'
 Push-Location -LiteralPath $root
 try {
-    & $Wang build-bin tests/damage_storage.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) { throw 'Damage storage native probe build failed' }
+    Invoke-BeProcess $Wang @('build-bin','tests/damage_storage.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
 } finally { Pop-Location }
 
 function New-Game($Label,[switch]$NoAssets) {

@@ -1,16 +1,15 @@
-#requires -Version 7.5
+#requires -Version 7.7
 param([string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $out=[IO.Directory]::CreateDirectory("$root/build/visibility-matrix-$([guid]::NewGuid().ToString('N'))").FullName
 "Visibility matrix: $out"
 Push-Location -LiteralPath $root
 try {
-    & $Wang build-bin tests/visibility_matrix.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) { throw 'Native visibility matrix build failed' }
+    Invoke-BeProcess $Wang @('build-bin','tests/visibility_matrix.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
 } finally { Pop-Location }
 
 # Each process owns one hidden WGL context and one contiguous range. Short

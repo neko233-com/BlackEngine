@@ -1,4 +1,4 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # Isolated boundary checks. Pass -Framework <checkout> to also exercise the
 # real installer and (Windows x64) interpreter + native import path.
 param([string]$Framework)
@@ -98,12 +98,14 @@ fn main() {
     Io.Println("fw-input-ok");
 }
 '@ | Set-Content -LiteralPath $entry
-        $vm=& $wang run $entry
-        if ($LASTEXITCODE -or $vm -cne 'fw-input-ok') {throw 'Interpreter fw import failed'}
-        & $wang build-bin $entry --backend native --no-plugins -o "$s/bin"
-        if ($LASTEXITCODE) {throw 'Native fw import failed'}
-        $native=& "$s/bin/blackengine.exe"
-        if ($LASTEXITCODE -or $native -cne $vm) {throw 'Native fw output differs'}
+        try { $vm=Invoke-BeProcess $wang @('run',$entry) 120 }
+        catch { throw "Interpreter fw import failed: $_" }
+        if ($vm -cne 'fw-input-ok') {throw 'Interpreter fw import failed'}
+        try { Invoke-BeProcess $wang @('build-bin',$entry,'--backend','native','--no-plugins','-o',"$s/bin") 600 }
+        catch { throw "Native fw import failed: $_" }
+        try { $native=Invoke-BeProcess "$s/bin/blackengine.exe" @() 120 }
+        catch { throw "Native fw output differs: $_" }
+        if ($native -cne $vm) {throw 'Native fw output differs'}
     }
 
     Reject external { $package+@('[dependencies]','fw = { path = "../Framework233-BlackEngine" }') | Set-Content "$p/wang.toml" }

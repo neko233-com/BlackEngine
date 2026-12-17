@@ -1,16 +1,16 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # Only fresh projects and accounts. Never attach to an existing listener.
 param([switch]$Sprites,[ValidateSet('frame','state')][string]$Mode='frame',
       [ValidateSet('wgl','d3d12')][string]$GraphicsBackend='wgl',
       [switch]$Restart,[switch]$UIOnly,[switch]$LongHold,[switch]$Particles,[switch]$Aspects,
-      [string]$Engine="$PSScriptRoot/../BlackEngine",[string]$Wang=$env:WANG_EXE)
+      [string]$Engine="$PSScriptRoot/..",[string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
 $Mode=$Mode.ToLowerInvariant()
 $api=$GraphicsBackend.ToLowerInvariant()
 if ($Mode -eq 'state' -and $Sprites) {throw 'State sync requires the 3D gameplay project'}
 if ($UIOnly -and ($LongHold -or $Particles -or $Aspects)) {throw 'LongHold, Particles and Aspects require a running game'}
-if (!$Wang) {$Wang="$PSScriptRoot/../wang/target/release/wang.exe"}
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $Engine=(Get-Item -LiteralPath $Engine).FullName
 $out=[IO.Directory]::CreateDirectory("$PSScriptRoot/build/network-$([guid]::NewGuid().ToString('N'))").FullName
 "Evidence: $out"
@@ -92,9 +92,8 @@ try {
         } | ConvertTo-Json -Compress | Set-Content -LiteralPath $paths[-1] -Encoding utf8NoBOM
     }
     $before=(Get-FileHash -LiteralPath $paths).Hash -join ':'
-    & $Wang build-bin tests/duo.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) {throw 'AOT failed'}
-    Copy-Item -Recurse ../wang-gui/fonts/private "$out/bin/fonts"
+    Invoke-BeProcess $Wang @('build-bin','tests/duo.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Copy-Item -Recurse ../packages/wang-gui/fonts/private "$out/bin/fonts"
     $argv=@($project,$Engine,$out,$api,($UIOnly ? 'ui' : $Mode))
     $option=''
     if ($Restart) {$option+='restart'}

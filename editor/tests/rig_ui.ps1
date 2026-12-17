@@ -1,13 +1,13 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # HWND messages only; -Drag requires the test window to stay foreground.
-param([switch]$Drag,[string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../../BlackEngine",[switch]$Mesh,[switch]$AllowForeground)
+param([switch]$Drag,[string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..",[switch]$Mesh,[switch]$AllowForeground)
 $ErrorActionPreference='Stop'
 & "$PSScriptRoot/require-foreground.ps1" -AllowForeground:$AllowForeground
 Set-StrictMode -Version Latest
 if ($Drag -and $Mesh) { throw 'Run -Drag and -Mesh separately' }
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $Engine=(Get-Item -LiteralPath $Engine).FullName
 $out=[IO.Directory]::CreateDirectory("$root/build/rig-ui-$([guid]::NewGuid().ToString('N'))").FullName
 "Evidence: $out"
@@ -173,9 +173,8 @@ $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/local").FullName
 Push-Location -LiteralPath $root
 try {
     Add-Type -AssemblyName System.Drawing
-    & $Wang build-bin tests/damage_ui.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) { throw 'Native rig probe build failed' }
-    Copy-Item -Recurse -LiteralPath "$root/../wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Invoke-BeProcess $Wang @('build-bin','tests/damage_ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Copy-Item -Recurse -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
     $null=& "$Engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $project
     [IO.File]::WriteAllText("$project/.editor-disposable",'yes')
     if ($Mesh) {

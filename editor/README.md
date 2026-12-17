@@ -1,10 +1,10 @@
 # BlackEngine Editor
 
-Windows 桌面版由 `pwsh -NoProfile -File ./build.ps1` 生成，使用 WindowsGui 子系统。开始菜单直接启动和 Hub 打开项目都不需要控制台。不要用原始 `wang build-bin` 产物覆盖发行版。PowerShell 中读取 CLI 模式的输出或返回码时，使用管道（例如 `| ConvertFrom-Json` 或 `| Out-Host`）等待 GUI 进程结束。运行 `pwsh -NoProfile -File ./verify-maximized.ps1` 可验证发行文件及真实窗口。
+在引擎根目录运行 `pwsh -NoProfile -File ./tools/be.ps1 editor build` 编译原生程序。打开工程、主题和布局见[工作区指南](../docs/unified-editor.md)。
 
 [无窗口验收](docs/headless.md)：`pwsh -NoProfile -File tools/verify-ui-headless.ps1 -Matrix -Render`，英文三档分辨率。3D 网格的 **Material → Remove** 可移除材质组件；**+ Add Material** 重新添加，详见[操作说明](docs/desktop-review.md#3d-材质)。
 
-供官方 Demo2D / Demo3D 工程使用的独立桌面工具。编辑器源码全部用 Wang，`wang.toml` 以 path 引入同级独立包 **wang-gui**。不依赖游戏内嵌编辑器、WebView、WPF 或自定义原生桥。已验证 Windows x64、硬件 OpenGL，**未验证其他操作系统，不等同于完整 Unity 编辑器**。
+本目录是 BlackEngine 仓库的 Windows x64 原生编辑器。编辑器、窗口及 GPU 调用使用 Wang。依赖位于 ../packages 下。
 
 **[0.1.0 工作区操作指南](docs/desktop-review.md)** · [Inspector 组件操作](docs/desktop-review.md#inspector-组件操作) · [键盘改键](docs/keyboard.md) · [手柄改键](docs/gamepad.md) · [文件与目录大小](docs/browser.md) · [字体与语言](docs/localization.md) · [业务工具栏示例](examples/Editor/toolbar.wang) · [诊断日志](docs/journal.md)
 
@@ -26,19 +26,7 @@ Windows 桌面版由 `pwsh -NoProfile -File ./build.ps1` 生成，使用 Windows
 
 **[联机双开调试](docs/desktop-review.md#本机联机双开)**：手动启动 Tools → Start sync server，选择帧同步或状态同步后用 F6 双开。Ctrl+Shift+P 同时暂停两席，Ctrl+Alt+P 单步。两席标题显示确认的 tick；姿态或粒子摘要不一致时暂停检查。需要配套的引擎与联机服务。
 
-需要 PowerShell 7.5+、Windows x64、支持 WGL 的显卡驱动。相邻目录为 `BlackEngine`、`wang`、`wang-gui` 和本项目。编译器默认用 `../wang/target/release/wang.exe`，可设置 `WANG_EXE`。通过 Hub 创建和打开工程，或在本目录运行：
-
-```powershell
-pwsh -NoProfile -File ./build.ps1
-$engine = (Resolve-Path ../BlackEngine).Path
-$project = [IO.Path]::GetFullPath("$pwd/build/星海 3D")
-# 仅首次执行创建，目标必须不存在
-pwsh -NoProfile -File ../BlackEngine/tools/templates.ps1 -Action Create -Id demo3d -Project $project
-$editor = (Resolve-Path dist/BlackEngine-Editor.exe).Path
-& $editor --project $project --engine $engine
-```
-
-工程与引擎用绝对路径。引擎依次取 `--engine`、`BLACKENGINE_ROOT`、可执行文件上级的同级 BlackEngine，不用工程元数据指定的 SDK。打开工程不执行其代码；只有显式触发时才用受信安装中的固定脚本，通过 Win32 CreateProcessW 直接传给 pwsh -NoProfile -File，不执行拼接的 shell 表达式。构建、测试和运行可能执行工程代码，请仅对可信工程操作。未安装编译器、原生工具链或玩家时查控制台，不会回退浏览器。
+使用 pwsh 7.7+、兼容 Wang CLI 和私有 packages/wang-gui。工程与引擎用绝对路径。引擎依次取 `--engine`、`BLACKENGINE_ROOT`、包含 tools/templates.ps1 的上级目录，不用工程元数据指定的 SDK。打开工程不执行其代码；只有显式触发时才用受信安装中的固定脚本，通过 Win32 CreateProcessW 直接传给 pwsh -NoProfile -File，不执行拼接的 shell 表达式。构建、测试和运行可能执行工程代码，请仅对可信工程操作。未安装编译器、原生工具链或玩家时查控制台，不会回退浏览器。
 
 ## 工作流
 

@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
 import {createServer} from "node:http";
-import {lstat,mkdtemp,readFile,writeFile} from "node:fs/promises";
+import {lstat,mkdir,readFile,writeFile} from "node:fs/promises";
 import {createRequire} from "node:module";
 import {basename,dirname,join,resolve} from "node:path";
 import {fileURLToPath} from "node:url";
@@ -11,11 +11,20 @@ import {observe} from "./particle-observer.mjs";
 const {chromium}=createRequire(import.meta.url)("playwright-core");
 const root=resolve(process.argv[2]??"");
 assert.equal(dirname(root),fileURLToPath(new URL("../build/web",import.meta.url)));
-assert.match(basename(root),/^particles-[a-f0-9]{32}$/);
+assert.match(basename(root),/^particles(?:-[a-f0-9]{32})?$/);
+for (const dir of [dirname(dirname(root)),dirname(root)]) assert((await lstat(dir)).isDirectory(),"Linked build directory");
 assert((await lstat(root)).isDirectory(),"Use a local build from web/test-particles.ps1");
 const hashes=(await readFile(join(root,"reference/hashes.txt"),"ascii")).trim().split(/\s+/).map(Number);
 assert.equal(hashes.length,2201);
-const proof=await mkdtemp(join(root,"proof-"));
+const proof=join(root,"proof");
+await mkdir(proof,{recursive:true});
+assert((await lstat(proof)).isDirectory(),"Linked proof directory");
+async function saveProof(name,data) {
+  const path=join(proof,name);
+  const prior=await lstat(path).catch(error=>{if (error.code!=="ENOENT") throw error;});
+  if (prior) assert(prior.isFile() && prior.nlink===1,"Linked proof file");
+  await writeFile(path,data,{flag:prior?"w":"wx"});
+}
 console.log("WebGPU particle captures:",proof);
 const sha=data=>createHash("sha256").update(data).digest("hex");
 const types={mjs:"text/javascript",html:"text/html",wgsl:"text/plain",json:"application/json",wasm:"application/wasm",png:"image/png"};
@@ -93,7 +102,7 @@ async function verify(browser,name,baseline) {
         if (tick) assert.deepEqual(s.draws[1],{vertices:6,count:s.instances,particle:true});
       }
       assert.equal(s.draws.length,mode && tick?2:1);
-      if (image) await writeFile(join(proof,name+"-"+tick+".png"),Buffer.from(image,"base64"));
+      if (image) await saveProof(name+"-"+tick+".png",Buffer.from(image,"base64"));
       let delta;
       if (raw) {
         const pixels=Buffer.from(raw,"base64");
@@ -144,7 +153,7 @@ async function verify(browser,name,baseline) {
     assert.deepEqual(errors,[]);
     const wasm=sha(await readFile(join(dir,"gameplay.wasm")));
     const result={name,adapter,wasm,samples};
-    await writeFile(join(proof,name+".json"),JSON.stringify(result,null,2));
+    await saveProof(name+".json",JSON.stringify(result,null,2));
     console.log("PASS",name,adapter.vendor,samples.length,"frames");
     return {result,controls};
   } catch (error) {
@@ -166,6 +175,6 @@ try {
     if (game==="3d") runs.push((await verify(browser,"world3d",controls)).result);
     runs.push((await verify(browser,"canvas"+game,controls)).result);
   }
-  await writeFile(join(proof,"report.json"),JSON.stringify({format:"be.web-particles/1",browser:browser.version(),size,runs},null,2));
+  await saveProof("report.json",JSON.stringify({format:"be.web-particles/1",browser:browser.version(),size,runs},null,2));
   console.log("Verified:",join(proof,"report.json"));
 } finally {await browser.close();}

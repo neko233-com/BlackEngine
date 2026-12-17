@@ -1,5 +1,5 @@
-#requires -Version 7.5
-param([string]$Engine="$PSScriptRoot/../BlackEngine",[string]$Wang=$env:WANG_EXE,[switch]$Aspects,[switch]$Split,[switch]$Damage)
+#requires -Version 7.7
+param([string]$Engine="$PSScriptRoot/..",[string]$Wang=$env:WANG_EXE,[switch]$Aspects,[switch]$Split,[switch]$Damage)
 $ErrorActionPreference='Stop'
 if ($Damage) {$Split=$true}
 if ($Aspects -and $Split) { throw 'Run -Split and -Aspects in separate sessions' }
@@ -18,8 +18,8 @@ function ProjectContent([string]$Path) {
         $_.FullName+':'+(Get-FileHash -LiteralPath $_.FullName).Hash
     }) -join [Environment]::NewLine
 }
-if (!$Wang) { $Wang="$PSScriptRoot/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $Engine=(Get-Item -LiteralPath $Engine).FullName
 $old=$env:WANG_EXE
 $prev=$env:LOCALAPPDATA
@@ -53,9 +53,8 @@ try {
         $options=@('--aspects',$phone[0].width,$phone[0].height)
         $before=ProjectContent $project
     }
-    & $Wang build-bin tests/solo.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) {throw 'AOT failed'}
-    Copy-Item -Recurse -LiteralPath "$PSScriptRoot/../wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Invoke-BeProcess $Wang @('build-bin','tests/solo.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Copy-Item -Recurse -LiteralPath "$PSScriptRoot/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/profiles").FullName
     & "$out/bin/BlackEngine-Editor.exe" $project $Engine $out @options | Tee-Object -FilePath "$out/session.log"
     if ($LASTEXITCODE -or !(Select-String -LiteralPath "$out/session.log" -SimpleMatch 'Solo Game PASS')) {throw 'Native solo test failed'}

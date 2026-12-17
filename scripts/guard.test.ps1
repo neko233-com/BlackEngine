@@ -60,6 +60,22 @@ Invoke-BeProcess (Join-Path $PSHOME 'pwsh.exe') @('-NoProfile','-Command','$PID;
             if ($_ -notlike '*failed with exit code 7*') { throw }
         }
         'ok nonzero exit detected'
+        $stdin=Join-Path $sandbox.FullName 'input.json'
+        $stderr=Join-Path $sandbox.FullName 'errors.log'
+        $body='{"asset":"场景/灯光"}'
+        [IO.File]::WriteAllText($stdin,$body)
+        $echo='[Console]::InputEncoding=[Text.Encoding]::UTF8; [Console]::Out.WriteLine([Console]::In.ReadToEnd()); [Console]::Error.WriteLine("diagnostic")'
+        $actual=Invoke-BeProcess $pwsh @('-NoProfile','-Command',$echo) 15 -InputFile $stdin -ErrorFile $stderr
+        if ($actual -cne $body -or [IO.File]::ReadAllText($stderr).Trim() -cne 'diagnostic') {
+            throw 'stdin or stderr was corrupted'
+        }
+        try {
+            Invoke-BeProcess $pwsh @('-NoProfile','-Command','exit 0') 10 -ErrorFile $stderr
+            throw 'existing file was overwritten'
+        } catch {
+            if ($_.Exception.GetBaseException() -isnot [IO.IOException]) { throw }
+        }
+        'ok UTF-8 input and separate stderr, no overwrite'
 
         $rootPath = Get-BeCacheRoot
         $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($rootPath))

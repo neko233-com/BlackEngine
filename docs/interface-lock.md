@@ -1208,3 +1208,12 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - regions 输出 slot 顺序的四边形、源矩形、颜色及透明度。regions_into 会覆盖传入批次和其中的四边形；需要历史帧时自行复制。失败返回 false、清空列表并设置错误。图集图片解码、世界透视、画布正交及纹理释放由消费方负责。
 - surfaces / surfaces_into 接受混合批次，indices 非空则按三角形绘制 points，influence 查询顶点对单根骨骼的权重。仅 bounded_load 支持 mesh。
 - 编辑器预览不代表各平台 Player 自动导入组件，也不包含官方 Runtime、二进制骨架、linkedmesh、deform 时间轴或 IK。
+
+### 4.79 单仓编辑器与工作区
+
+- 默认工程入口为 `pwsh -NoProfile -File tools/be.ps1 editor <工程目录>`。应用参数为 `--project absolutePath --engine absolutePath`，可选 `--smoke existingDirectory`。构建目标 `build-all`，临时双工程启动检查 `editor smoke`。引擎和 editor/wang.toml 解析同一 packages 目录。缺少私有 wang-gui 时显式终止桌面构建。详见[工作区说明](unified-editor.md)。
+- `editor/src/layouts.wang` 暴露 `plan()`、`arrange(plan,book,w,h,right,left,tree,bottom)`、`arrange_size(plan,size,w,h,right,left,tree,bottom)`、`rect(plan,pane)`、`hit(plan,x,y)`、`seam(plan,x,y)`、`drag(plan,edge,dx)`、`move(book,source,target)`。坐标为客户区物理像素，矩形左闭右开。分隔条不属于面板。视图区为 Scene 与 Game，工具区为 Hierarchy、Dock 和 Inspector。ResizeBottom 在原有窗口命中表中对应 ResizeDock。
+- `workspace.split_plan(state,ui)` 复用 Session.plan，供视图绘制、鼠标拾取、子窗口定位使用。布局缩略图单独使用 Session.thumbnail。BEL5 在 BEL4 的基础上记录每行 order，0–5 表示工具列排列，+6 为视图靠右，+12 为 Game 在上。512 字节上限，读取 BEL1–4。存储仍通过原路径锁与比较交换写入。
+- `editor/src/stylesheet.wang` 提供 `source(name)`、`parse(text)`、`unity()`、`admin()`、`style()`、`resolve(sheet,out,id,classes,hover,active,focus,disabled)`。规则最多 256 条，按特异性和源码顺序层叠。工程 Editor/theme.css 限 48 KiB，读取失败不采用部分规则。host.decode_text(blob,allowCR) 校验 UTF-8，不接管缓冲所有权。chrome.fill/paint/over 使用 GUI 原点和既有点击矩形。
+- `editor/src/flex.wang` 的 `box(direction)`、`item(id,basis,cross)`、`add(box,item)`、`padding(box,top,right,bottom,left)` 与 `layout(box,x,y,width,height)` 使用原地整数布局。百分比使用万分位 basisPoints。最多 256 项，非法配置时返回 false，说明写入 box.error。toolbar() 和 admin() 为可修改的预设。
+- `Invoke-BeProcess` 新增可选 InputFile 与 ErrorFile，按字节传入 stdin，指定 stderr 文件时使用 CreateNew，保留原有时限及进程树清理语义。编辑器的普通脚本任务按单调时钟限时一小时，交互服务和玩家由其所有者管理。仓库内的离线回放契约不可用于生产构建。

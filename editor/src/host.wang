@@ -74,7 +74,9 @@ pub fn engine(arg:string)->string {
     var i:int32=file.Len()-1;
     while(i>2){
         if(file.Substr(i,1)=="\\"){
-            let dir=file.Substr(0,i)+"\\BlackEngine";
+            let parent=file.Substr(0,i);
+            if(exists(parent+"\\tools\\templates.ps1")){return parent;}
+            let dir=parent+"\\BlackEngine";
             if(exists(dir+"\\tools\\templates.ps1")){return dir;}
         }
         i-=1;
@@ -100,11 +102,11 @@ pub class TaskHandle{
     pipe:ptr;
     job:ptr;
     scratch:ptr;
-    status:int64;
+    status:int64; deadline:int64;
     lines:string; delta:string; carry:string;
 }
 pub fn task()->TaskHandle{
-    return new TaskHandle{process:Ptr.Null(),pipe:Ptr.Null(),job:Ptr.Null(),scratch:Ptr.Alloc(4104),status:0,lines:"",delta:"",carry:""};
+    return new TaskHandle{process:Ptr.Null(),pipe:Ptr.Null(),job:Ptr.Null(),scratch:Ptr.Alloc(4104),status:0,deadline:0,lines:"",delta:"",carry:""};
 }
 pub fn running(t:TaskHandle)->bool{return !Ptr.IsNull(t.process);}
 pub fn sync_ready(t:TaskHandle)->bool{
@@ -193,7 +195,13 @@ fn script_task(t:TaskHandle,engine_dir:string,script:string,args:string)->bool{
     Ptr.Free(shell);Ptr.Free(path);
     if(found<=0 || found>=2048){return false;}
     let app=gui.from_utf16(t.scratch);
-    return spawn(t,app," -NoProfile -NonInteractive -File "+quoted(script)+args,engine_dir,false);
+    if(!spawn(t,app," -NoProfile -NonInteractive -File "+quoted(script)+args,engine_dir,false)){return false;}
+    // Local services and interactive players live until stopped by their owner.
+    if(!script.EndsWith("\\serve-sync.ps1") && !script.EndsWith("\\serve-feed.ps1") &&
+       !script.EndsWith("\\live-graph.ps1") && !args.StartsWith(" -Action Play ")){
+        t.deadline=Ptr.CallI64(kernel("GetTickCount64"))+3600000;
+    }
+    return true;
 }
 pub fn sync_args_ok(mode:string,room:string)->bool{
     if(mode==""){return room=="";}
@@ -304,7 +312,7 @@ fn spawn(t:TaskHandle,app:string,args:string,directory:string,hidden:bool)->bool
     let made=Ptr.CallI32(kernel("CreatePipe"),pipe,Ptr.Add(pipe,8),sa,0);
     let input=Ptr.LoadPtr(pipe);
     let write=Ptr.LoadPtr(Ptr.Add(pipe,8));
-    Ptr.CallI32(kernel("SetHandleInformation"),input,1,0);
+    let secured=made!=0 && Ptr.CallI32(kernel("SetHandleInformation"),input,1,0)!=0;
     Ptr.StoreI32(startup,104);
     Ptr.StoreI32(Ptr.Add(startup,60),256);
     if(hidden){Ptr.StoreI32(Ptr.Add(startup,60),257);}
@@ -314,7 +322,7 @@ fn spawn(t:TaskHandle,app:string,args:string,directory:string,hidden:bool)->bool
     let limit=Ptr.Alloc(144);
     Ptr.StoreI32(Ptr.Add(limit,16),8192);
     let guarded=Ptr.CallI32(kernel("SetInformationJobObject"),job,9,limit,144);
-    let ok=made!=0 && guarded!=0 && Ptr.CallI32(kernel("CreateProcessW"),executable,command,0,0,1,134217732,0,cwd,startup,info)!=0;
+    let ok=secured && guarded!=0 && Ptr.CallI32(kernel("CreateProcessW"),executable,command,0,0,1,134217732,0,cwd,startup,info)!=0;
     Ptr.Free(executable);
     Ptr.CallI32(kernel("CloseHandle"),write);
     let process=Ptr.LoadPtr(info);
@@ -326,8 +334,10 @@ fn spawn(t:TaskHandle,app:string,args:string,directory:string,hidden:bool)->bool
         return false;
     }
     t.process=process;t.pipe=input;t.job=job;t.lines="";t.delta="";t.carry="";t.status=259;
-    Ptr.CallI32(kernel("ResumeThread"),thread);
+    t.deadline=0;
+    let resumed=Ptr.CallI32(kernel("ResumeThread"),thread);
     Ptr.CallI32(kernel("CloseHandle"),thread);
+    if(resumed!=1){stop(t);return false;}
     return true;
 }
 pub fn stop(t:TaskHandle){
@@ -335,7 +345,7 @@ pub fn stop(t:TaskHandle){
     Ptr.CallI32(kernel("CloseHandle"),t.job);
     Ptr.CallI32(kernel("CloseHandle"),t.process);
     Ptr.CallI32(kernel("CloseHandle"),t.pipe);
-    t.process=Ptr.Null();
+    t.process=Ptr.Null();t.pipe=Ptr.Null();t.job=Ptr.Null();t.deadline=0;
 }
 pub fn update(t:TaskHandle)->bool {
     if(!running(t)){return false;}
@@ -354,8 +364,19 @@ pub fn update(t:TaskHandle)->bool {
         if(t.lines.Len()>12000){t.lines=t.lines.Substr(t.lines.Len()-9000,9000);}
         changed=true;
     }
-    if(budget>0 && Ptr.CallI32(kernel("GetExitCodeProcess"),t.process,count)!=0 && Ptr.LoadI32(count)!=259){
-        t.status=Ptr.LoadI32(count);
+    // A real exit status of 259 is legal. Test the handle, including when
+    // descendants keep writing to an inherited pipe after the parent exits.
+    let wait=Ptr.CallI32(kernel("WaitForSingleObject"),t.process,0);
+    if(wait!=258){
+        t.status=1;
+        if(wait==0 && Ptr.CallI32(kernel("GetExitCodeProcess"),t.process,count)!=0){t.status=Ptr.LoadI32(count);}
+        stop(t);
+        return true;
+    }
+    if(t.deadline>0 && Ptr.CallI64(kernel("GetTickCount64"))>=t.deadline){
+        t.status=124;
+        let notice="\nBlackEngine task timed out after 3600s\n";
+        t.delta+=notice;t.lines+=notice;
         stop(t);
         return true;
     }
@@ -377,6 +398,28 @@ fn kernel(name:string)->ptr {return Ptr.Resolve("kernel32.dll",name);}
 // Read one immutable model snapshot, bounded before allocation. The extra
 // four bytes are zero padding for final uint8/uint16 index reads only.
 pub class Blob { data:ptr; size:int64; }
+// Decode the exact bounded, single-link snapshot; do not reopen a path
+// that could have been replaced between validation and parsing.
+pub fn decode_text(b:Blob,allowCR:bool)->string{
+    if(Ptr.CallI32(Ptr.Resolve("kernel32.dll","MultiByteToWideChar"),65001,8,b.data,b.size,0,0)==0){return "";}
+    var i:int64=0;
+    while(i<b.size){
+        let c=Ptr.LoadU8(Ptr.Add(b.data,i));
+        if((c<32 && c!=10 && c!=9 && (!allowCR || c!=13)) || c==127){return "";}
+        i+=1;
+    }
+    var text="";
+    i=0;
+    while(i<b.size){
+        var stop=Math.Imin(b.size,i+4000);
+        while(stop<b.size && Ptr.LoadU8(Ptr.Add(b.data,stop))/64==2){stop-=1;}
+        let end=Ptr.Add(b.data,stop);let saved=Ptr.LoadI32(end);
+        Ptr.StoreI32(end,0);
+        text+=Ptr.ReadCstr(Ptr.Add(b.data,i));
+        Ptr.StoreI32(end,saved);i=stop;
+    }
+    return text;
+}
 fn same_file(h:ptr,path:string)->bool{
     let buf=Ptr.Alloc(8192);
     let size=Ptr.CallI32(kernel("GetFinalPathNameByHandleW"),h,buf,4096,0);

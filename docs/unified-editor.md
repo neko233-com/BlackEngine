@@ -1,0 +1,58 @@
+# BlackEngine 原生编辑器
+
+Windows x64 开发入口位于仓库根目录。引擎和编辑器共用 `packages/`、`assets/`、`tools/`、`scripts/guard.ps1`。编辑器使用 `editor/src/main.wang`。旧版 Win32 工作台仅通过 `sandbox` 启动。
+
+## 启动
+
+使用 pwsh 7.7+，选择兼容的 Wang CLI。私有 GUI 源码应放在 `packages/wang-gui/`，包含 `wang.toml`、`src/gui.wang`、Windows 后端及 `fonts/private` 下的 BlackEngine Sans、Serif 字体和许可证。没有自动下载。若构建提示缺少此包，先恢复私有依赖。使用已存在的完整工程时，直接执行最后一条命令。
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 build-all
+$project = Join-Path (Split-Path $PWD.Path) 'MyArena'
+pwsh -NoProfile -File ./tools/templates.ps1 -Action Create -Id demo2d -ScenePreset gameplay -Project $project
+pwsh -NoProfile -File ./tools/be.ps1 editor $project
+```
+
+将 `demo2d` 改为 `demo3d` 并使用新目录即可创建 3D 工程。不提供路径时，启动器读取 `BLACKENGINE_PROJECT` 或显示工程目录选择器。启动器向编辑器传递受信的引擎根目录。打开工程不会自动执行游戏源码。只在可信项目中触发 Play、构建或扩展命令。
+
+`build-all` 顺序生成引擎和原生编辑器。需要发行时，根目录 `scripts/pack.ps1` 组装两者、私有字体、模板和开发工具。一般开发无需运行安装或打包脚本。
+
+## 工作区
+
+默认使用 [Unity Learn 介绍的 2 by 3 布局](https://learn.unity.com/tutorial/set-up-the-unity-editor)。Scene 与 Game 上下排列，Hierarchy、Project / Console 和 Inspector 各有独立位置。
+
+- 拖动 Scene 至 Game 可上下互换。把任一视图的页签拖到工具列，可将两块视图一起移到另一侧。
+- 将工具页签拖到另一工具列可交换位置。Project、Console、Performance 和 Agent 共用同一列。窗口过窄时中间列自动上下排列，恢复宽度后恢复列顺序。
+- 拖动分隔条调整相邻两列。按 Esc、失去鼠标捕获或切换前台会取消拖动。双击标签或按 Shift+空格切换最大化。
+- Layout 提供三份个人存档。可以用 F2 命名，用 Delete 删除。只把布局存到用户配置。外部冲突时保留本窗口的状态并提示用户。
+- 当前可实现 24 种排列。任意深度嵌套分割、独立浮窗和跨屏拖放仍待实现。
+
+## 样式与扩展
+
+可选的工程文件 `Editor/theme.css` 使用 UTF-8，最大 48 KiB。在默认 Unity 深色规则之后追加项目规则，保存后在编辑器空闲轮询时生效。解析失败会保留上次成功的样式，删除文件恢复默认主题。规则只影响已接入的标签和按钮。项目工具栏的命令注册、分组及授权见 [BEUI1](../editor/docs/toolbar.md)。
+
+```css
+.tab { border-radius: 8px; }
+.tab:focus { border-color: #80bdff; border-width: 1px; }
+.button.primary { background: #1763ac; color: #fff; }
+#Apply.button:hover { background: #267bd0; }
+```
+
+纯 Wang 的 [样式模块](../editor/src/stylesheet.wang) 提供 `unity()` 与 `admin()` 两套预设。独立样式表可在第一个规则块通过 `:root` 定义颜色和像素变量。支持单元素的 ID、类和状态组合，自定义主题可引用内置变量。支持 hover、active、focus、disabled、颜色、背景、边框、圆角、间距。未知属性会使整次修订失效。
+
+[Flex 模块](../editor/src/flex.wang) 提供 `toolbar()` 和 `admin()` 示例。构建一次 Box 与 Item，给 `layout` 传入容器矩形。复用每个 Item 的 x、y、w、h，也可把矩形传给嵌套容器。支持反向、换行、百分比、伸缩、最小最大尺寸和两轴对齐。一个容器最多 256 项。这些功能只覆盖 CSS 的一部分。
+
+## 复验
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 test
+pwsh -NoProfile -File ./scripts/guard.test.ps1
+pwsh -NoProfile -File ./tools/test-templates.ps1 -CreateOnly
+pwsh -NoProfile -File ./editor/tools/test-editor-contract.ps1 -Units -Replay
+pwsh -NoProfile -File ./tools/be.ps1 editor smoke
+pwsh -NoProfile -File ./tools/be.ps1 maintain
+```
+
+- 离线契约测试把录制后端与源码放进有租约的临时目录，不会被产品构建导入。它对临时 3D 工程和 2D 游戏模板发送输入，检查命中、选格、撤销和场景完整性。可用 `-TraceDir` 指定新的输出目录，再用 `editor/tools/render-ui-frame.ps1 -Trace <文件.tsv> -Output <新文件.png> -ContractFonts` 生成使用系统字体的 1920×1080 软件回放图。
+- `editor smoke` 需要真实私有 GUI，构建后分别启动临时 2D、3D 工程，检查窗口读回和退出。软件回放无法验证真实字体、GPU 材质、原生子窗口或硬件输入。
+- 看护脚本在同一工作区最多同时运行两个命令。常驻入口上限为八小时，保存工作后可重新启动。维护只回收租约已释放、所有权有效、没有链接且超过保留期的缓存。

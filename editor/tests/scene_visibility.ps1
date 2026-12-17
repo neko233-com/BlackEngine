@@ -1,10 +1,10 @@
-#requires -Version 7.5
-param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../../BlackEngine")
+#requires -Version 7.7
+param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..")
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $Engine=(Get-Item -LiteralPath $Engine).FullName
 $out=[IO.Directory]::CreateDirectory("$root/build/scene-visibility-$([guid]::NewGuid().ToString('N'))").FullName
 $project="$out/场景 QA"
@@ -28,9 +28,8 @@ function Sample([Drawing.Bitmap]$Bmp,[int]$X,[int]$Y) {
 }
 Push-Location -LiteralPath $root
 try {
-    & $Wang build-bin tests/scene_visibility.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) { throw 'Native scene visibility probe build failed' }
-    Copy-Item -Recurse -LiteralPath "$root/../wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Invoke-BeProcess $Wang @('build-bin','tests/scene_visibility.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Copy-Item -Recurse -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
     & "$Engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $project
     if ($LASTEXITCODE) { throw 'Disposable project creation failed' }
     [IO.File]::WriteAllText("$project/.editor-disposable",'yes')

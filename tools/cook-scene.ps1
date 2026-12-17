@@ -1,4 +1,4 @@
-#requires -Version 7.5
+#requires -Version 7.7
 param(
     [string]$Scene = "$PSScriptRoot/../assets/player.scene.json",
     [string]$OutFile = "$PSScriptRoot/../build/player.bemesh",
@@ -39,14 +39,19 @@ try {
     $stream = [IO.BinaryWriter]::new([IO.File]::Open($tmp,'CreateNew','Write','None'))
     try {
         $prefix = if ($doc.Contains('behavior')) { 99 } else { 0 }
-        $doc | ConvertTo-Json -Compress -Depth 8 | & $wang run "$PSScriptRoot/../src/tools/cook_scene.wang" | ForEach-Object {
-            $v = [float]::Parse($_,[Globalization.CultureInfo]::InvariantCulture)
-            if ($prefix -and $stream.BaseStream.Position -eq 84) {
-                if ($v -ne -16777216) { throw 'Missing behavior data' }
-            } elseif (![float]::IsFinite($v) -or [Math]::Abs($v) -gt 16777215) { throw 'Invalid geometry' }
-            $stream.Write($v)
-        }
-        if ($LASTEXITCODE -ne 0) { throw 'Scene cook failed' }
+        $run = New-BeRunCache
+        try {
+            $inputFile = Join-Path $run.FullName 'scene.json'
+            $doc | ConvertTo-Json -Compress -Depth 8 | Set-Content -LiteralPath $inputFile -Encoding utf8NoBOM
+            Invoke-BeProcess $wang @('run',"$PSScriptRoot/../src/tools/cook_scene.wang") 300 -InputFile $inputFile | ForEach-Object {
+                $v = [float]::Parse($_,[Globalization.CultureInfo]::InvariantCulture)
+                if ($prefix -and $stream.BaseStream.Position -eq 84) {
+                    if ($v -ne -16777216) { throw 'Missing behavior data' }
+                } elseif (![float]::IsFinite($v) -or [Math]::Abs($v) -gt 16777215) { throw 'Invalid geometry' }
+                $stream.Write($v)
+            }
+        } catch { throw "Scene cook failed: $_" }
+        finally { Close-BeRunCache $run }
     } finally { $stream.Dispose() }
     if ($deps.Count) {
         $doc.nodes = $allNodes

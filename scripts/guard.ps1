@@ -11,22 +11,47 @@ if ($RunChild) {
     # Wang workers inherit the launcher's lower priority on Windows.
     if ([IO.Path]::GetFileNameWithoutExtension($request.exe) -in 'wang','warm') {
         [Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal'
+        # Deep editor module graphs can overflow default Rust worker stacks.
+        if (!$env:RUST_MIN_STACK) { $info.Environment['RUST_MIN_STACK']='67108864' }
     }
     $info.KillOnParentExit = $true
     $info.WorkingDirectory = $PWD.Path
     foreach ($arg in $request.argv) { $info.ArgumentList.Add($arg) }
-    $child = [Diagnostics.Process]::Start($info)
-    if (!$child.WaitForExit($request.timeout * 1000)) {
-        [Console]::Error.WriteLine("BlackEngine child timed out after $($request.timeout)s")
-        exit 124
+    $stream=$child=$null
+    try {
+        if ($request.inputFile) {
+            $stream=[IO.File]::OpenRead($request.inputFile)
+            $info.RedirectStandardInput=$true
+        }
+        $child = [Diagnostics.Process]::Start($info)
+        if ($stream) {
+            # The outer guard still enforces the whole wall-clock deadline
+            # when a failed reader leaves the input pipe full.
+            try { $stream.CopyTo($child.StandardInput.BaseStream) }
+            finally { $child.StandardInput.Close() }
+        }
+        if (!$child.WaitForExit($request.timeout * 1000)) {
+            [Console]::Error.WriteLine("BlackEngine child timed out after $($request.timeout)s")
+            exit 124
+        }
+        exit $child.ExitCode
+    } finally {
+        if ($stream) { $stream.Dispose() }
+        if ($child) { $child.Dispose() }
     }
-    exit $child.ExitCode
 }
 
 function Get-Wang {
     if ($env:WANG_EXE) {
         if (!(Test-Path -LiteralPath $env:WANG_EXE -PathType Leaf)) { throw "Invalid WANG_EXE: $env:WANG_EXE" }
         return (Get-Item -LiteralPath $env:WANG_EXE).FullName
+    }
+    $workflows = Join-Path $PSScriptRoot '../build/toolchain/workflows/wang.exe'
+    if (Test-Path -LiteralPath $workflows -PathType Leaf) {
+        if ((Get-FileHash -LiteralPath $workflows -Algorithm SHA256).Hash -ne '141377185BDE008133C7BC79DAC8CFB88EB133962FA32C8B6D044CF70034002B') {
+            throw 'Workflow compiler hash mismatch. Select a trusted compiler with WANG_EXE.'
+        }
+        return (Get-Item -LiteralPath $workflows).FullName
     }
     $local = Join-Path $PSScriptRoot '../build/toolchain/wang.exe'
     if (Test-Path -LiteralPath $local -PathType Leaf) {
@@ -118,10 +143,17 @@ function Invoke-BeProcess {
         [Parameter(Mandatory)][string]$FilePath,
         [string[]]$ArgumentList = @(),
         [ValidateRange(1, 86400)][int]$TimeoutSeconds = 300,
-        [ValidateRange(1, 2147483647)][int]$MinFreeMiB = 2048
+        [ValidateRange(1, 2147483647)][int]$MinFreeMiB = 2048,
+        [string]$InputFile,
+        [string]$ErrorFile
     )
     $ErrorActionPreference = 'Stop'
     if (!$IsWindows) { throw 'BlackEngine process guard requires Windows and pwsh 7.7+' }
+    if ($InputFile) {
+        $inputItem=Get-Item -LiteralPath $InputFile -ErrorAction Stop
+        if ($inputItem -isnot [IO.FileInfo]) { throw "Expected a regular file: $InputFile" }
+        $InputFile=$inputItem.FullName
+    }
     $rootPath = Get-BeCacheRoot
     $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($rootPath))
     $slot = $null
@@ -133,8 +165,12 @@ function Invoke-BeProcess {
         } catch [IO.IOException] {}
     }
     if (!$slot) { throw 'BlackEngine is already running two guarded commands in this workspace' }
-    $run = $process = $null
+    $run = $process = $errorWriter = $null
     try {
+        if ($ErrorFile) {
+            $path=[IO.Path]::GetFullPath($ErrorFile,$PWD.Path)
+            $errorWriter=[IO.StreamWriter]::new([IO.File]::Open($path,'CreateNew','Write','Read'),[Text.UTF8Encoding]::new($false))
+        }
         Invoke-BeCacheMaintenance | Out-Null
         if ($drive.AvailableFreeSpace -lt $MinFreeMiB * 1MB) { throw "Less than $MinFreeMiB MiB free on $drive" }
         $run = New-BeRunCache
@@ -146,7 +182,7 @@ function Invoke-BeProcess {
         $info.KillOnParentExit = $true
         $info.WorkingDirectory = $PWD.Path
         $info.Environment['BE_CHILD_REQUEST'] = ConvertTo-Json -Compress -InputObject @{
-            exe = $FilePath; argv = $ArgumentList; timeout = $TimeoutSeconds
+            exe = $FilePath; argv = $ArgumentList; timeout = $TimeoutSeconds; inputFile = $InputFile
         }
         foreach ($key in 'TEMP','TMP','TMPDIR') { $info.Environment[$key] = $run.FullName }
         $info.RedirectStandardOutput = $true
@@ -177,7 +213,9 @@ function Invoke-BeProcess {
                 $streams = @($streams | Where-Object { $_ -ne $streams[$n] })
                 $reads = @($reads | Where-Object { $_ -ne $reads[$n] })
             } else {
-                $line
+                if ($errorWriter -and $streams[$n] -eq $process.StandardError) {
+                    $errorWriter.WriteLine($line)
+                } else { $line }
                 $reads[$n] = $streams[$n].ReadLineAsync()
             }
         }
@@ -191,7 +229,8 @@ function Invoke-BeProcess {
         } finally {
             if ($process) { $process.Dispose() }
             $slot.Dispose()
-            if ($run) { Close-BeRunCache $run }
+            try { if ($errorWriter) { $errorWriter.Dispose() } }
+            finally { if ($run) { Close-BeRunCache $run } }
         }
     }
 }

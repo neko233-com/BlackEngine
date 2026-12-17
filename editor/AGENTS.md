@@ -2,8 +2,8 @@
 
 ## 编辑器窗口与界面验收（强制）
 
-- 移动端构建见 OpenSpec mobile-build-targets 和[操作指南](docs/desktop-review.md#移动端导出)。仅显式构建时运行相邻引擎的 tools/export-mobile.ps1。APK、AAB、iOS 分开记录；运行 pwsh -NoProfile -File tests/web_target.ps1 -Mobile 验证两个玩法工程六个产物并检查原图。源码包不等同于可安装 IPA。
-- Web 构建见 OpenSpec browser-build-target、相邻引擎的 webgpu-post-volume。浏览器 WebGPU HTML 与小游戏是三个独立导出，路径按目标分别保存，不运行服务。集中运行 tests/web_target.ps1 与 tests/damage_ui.ps1 -TargetsOnly，在 1920×1080 检查本次导出和上次成功目录。
+- 移动端构建见 OpenSpec mobile-build-targets 和[操作指南](docs/desktop-review.md#移动端导出)。仅显式构建时运行根目录引擎的 tools/export-mobile.ps1。APK、AAB、iOS 分开记录；运行 pwsh -NoProfile -File tests/web_target.ps1 -Mobile 验证两个玩法工程六个产物并检查原图。源码包不等同于可安装 IPA。
+- Web 构建见 OpenSpec browser-build-target、根目录引擎的 webgpu-post-volume。浏览器 WebGPU HTML 与小游戏是三个独立导出，路径按目标分别保存，不运行服务。集中运行 tests/web_target.ps1 与 tests/damage_ui.ps1 -TargetsOnly，在 1920×1080 检查本次导出和上次成功目录。
 - Windows Post FX：先读两仓的 openspec/changes/windows-post-volume 和引擎 docs/windows-post-volume.md。参数在 Play / Build 时写入 Windows 玩家，不是 HDR 或实时热更。改动后整组运行引擎 tools/test-post-settings.ps1、tools/windows/test-post-volume.ps1（wgl 和 d3d12 各一次）及编辑器 tests/perf_ui.ps1（无参数验证缺省，-Post 验证效果与前台拖动，-PostCancel 验证按下和取消，不能代替前台拖动松手）。
 - Performance Debugger：先读 openspec/changes/live-performance-debugger、docs/desktop-review.md 和引擎接口 §4.75。只从已挂载的本机 Windows 玩家读 BEP1。CPU 墙钟时间不能代替 GPU 时间；GPU 数据来自异步查询，按源帧号关联，缺测留空。批次回放见 openspec/changes/gpu-frame-inspection，必须检查实际玩家像素和退出后恢复。改动后集中运行 Wang 两端、tests/perf_ui.ps1 和两仓 strict，玩家协议另做带 -Controls -Performance 的传输验证（支持时间戳的机器加 -RequireGpu）。1920×1080 原尺寸查看带原生子窗口的 *-editor.png，不把工作区后缓冲当玩家画面。
 
@@ -12,10 +12,10 @@
 - 新增正向 GUI 验收使用 1920×1080 或更大的原生窗口，保留实际像素尺寸的原始读回和操作结果。小窗口只可作边界/负向测试，不能用缩小窗口、缩图、紧凑布局或局部裁图替代标准尺寸验收。旧探针迁移时遵守同一规则。
 
 - 安装与修复前必须确认所有 BlackEngine-Editor 进程已经正常退出。直接安装遇到进程时拒绝；用授权更新脚本重新核验进程与包，禁止强杀、自动保存或通过重启管理器重开旧版。更新后核对唯一进程、工程、最大化状态和实际文件 SHA-256；仅打包不算安装。验包脚本默认不启动窗口，前台像素验收另行授权。
-- Windows 本机更新：用户已长期授权本机 Editor 在更新时正常退出已有实例并安装新版。整批功能落地后集中测试、统一修复并复验，不逐个小改动重跑。整组验证通过、执行 build.ps1、tools/pack-editor.ps1 和 tests/toolbar_package.ps1 后执行 `pwsh -NoProfile -File tools/update-local-editor.ps1 -Authorized -Proof <本次打包输出的proof目录>`。已有普通本机 Play 且获准随旧 Editor 一同正常退出时加 `-AllowStopPlay`。需要已注册的本机工程、引擎及快捷方式完全匹配；遇到未保存、未知任务或多实例，停止更新并报告，不发送强制关闭或替用户保存。
+- 当前开发使用根目录 tools/be.ps1 editor build 和 editor smoke。默认不打包、不安装、不验证安装包、不重开常驻窗口。所有 Wang、编辑器和测试命令均用根 scripts/guard.ps1 限时受管，拒绝静默替换私有 GUI。
 - 桌面发行 EXE 必须为原生 x64 WindowsGui。构建、MSI 源码复编和工具栏验包共用 tools/native-editor.ps1，不直接替换安装文件。验证真实窗口用 verify-maximized.ps1，不靠隐藏控制台的启动参数。
 
-- 按用户要求并行实现可独立开发的任务，整片大功能完成后再集中执行验证，不逐个小改动跑测试。大功能交付时构建并打包本机最新版；安装前确认新包验证通过，正常退出本机旧 Editor，有未保存状态不强杀，升级后用原工程最大化打开并常驻。不要提交、发布或改动工程源码。测试只在临时工程中运行。
+- 并行实现时保持一文件一写者，统一执行验证。测试只用临时工程，禁止覆盖用户场景与素材。
 - 日常默认 **1 Scene + 1 Game**，2 by 3 工作区；用户要求保留可选 F6 双开，但普通验收不跑双开。Game 画幅见 `openspec/changes/game-viewport-profiles`。集中验证：Wang 双端套件，串行 `pwsh -NoProfile -File tests/layout_ui.ps1 -WaitForForeground`（create 和 locked 两次需激活当次临时 Layout QA 窗口，-DockOnly 仅验证页签，不能代替拖拽）、`pwsh -NoProfile -File verify-solo.ps1 -Split`、`pwsh -NoProfile -File verify-solo.ps1 -Aspects`。验证原生窗口和玩家像素，不能只截编辑器后缓冲。画幅和镜头不改工程、档案或时钟。文案优先短的动词和对象，保留关键警告。
 
 - Scene 移动手柄：先读 `openspec/changes/scene-move-handles` 和[操作说明](docs/desktop-review.md#移动手柄)。绘制和拾取共用投影，Local 取活动物体世界 yaw，保存只写父级相对值。plane_handles、move_handles、scene 双端测试后串行跑 `pwsh -NoProfile -File tests/move_ui.ps1 -Players`、snapping_ui、grid、perspective、multiselect、parent_ui，再用 `node tests/component_web.mjs <本次证据目录> --move` 检查 WebGPU。打包不等于安装。
@@ -47,13 +47,13 @@
 
 - Code Live 的本地框架测试见 `openspec/changes/framework-code-live`。串行跑 `pwsh -NoProfile -File tests/framework_code_live.ps1` 和同一命令加 `-Baseline`。只在获授权的测试工程中启动；查看 Console 的 code-accepted 和同一玩家 PID，不能用 code-ready 替代。框架是项目副本，不属于 Editor。
 
-- 工作区布局见 `openspec/changes/scene-workspace-layout`。仅用户本地 BEL1，按原始窗口尺寸缩放；保持 Editor 和双玩家 HWND 共用约束。分隔条依赖 wang-gui 的 `resize_zone` 与 `drag_samples`。写入时在同一锁内比较旧值并原子替换。运行 `pwsh -NoProfile -File tests/layout_storage.ps1`、`tests/layout_ui.ps1`、`tests/scene_storage.ps1`、`tests/journal.ps1`；窗口测试与 `verify-solo.ps1`、`verify-duo.ps1 -GraphicsBackend wgl` 和 `verify-duo.ps1 -GraphicsBackend d3d12` 串行运行。玩家 GPU 读回与父窗口截图分开报告。
+- 工作区布局见 `openspec/changes/scene-workspace-layout`。仅用户本地 BEL1 至 BEL5，按原始窗口尺寸缩放；保持 Editor 和双玩家 HWND 共用约束。分隔条依赖 wang-gui 的 `resize_zone` 与 `drag_samples`。写入时在同一锁内比较旧值并原子替换。运行 `pwsh -NoProfile -File tests/layout_storage.ps1`、`tests/layout_ui.ps1`、`tests/scene_storage.ps1`、`tests/journal.ps1`；窗口测试与 `verify-solo.ps1`、`verify-duo.ps1 -GraphicsBackend wgl` 和 `verify-duo.ps1 -GraphicsBackend d3d12` 串行运行。玩家 GPU 读回与父窗口截图分开报告。
 - 多选见 `openspec/changes/scene-multiselect`。选择按稳定字符串 ID，范围按过滤行，显示坐标不可回写角色偏移。修改手柄或 Inspector 时核对单次文档提交、混合值和撤销分支。执行 `pwsh -NoProfile -File tests/multiselect.ps1`、`verify-authoring.ps1`、`tests/inspector-search.ps1` 及下述显隐回归。点选、键盘、框选与变换脚本向测试窗口 HWND 定向发送消息，不等同于手动拖动物理鼠标。
 - 框选与穿透见 `openspec/changes/scene-region-selection`。依赖 wang-gui 的 `gui.drag_samples`，仅在捕获手柄或选框期间启用，按释放消息的有符号客户区坐标提交。串行执行 `pwsh -NoProfile -File tests/marquee_ui.ps1`、`pwsh -NoProfile -File tests/pierce_ui.ps1` 和 `pwsh -NoProfile -File tests/rect_gpu.ps1`；窗口验证需要前台焦点。
 
 - Scene 显隐见 `openspec/changes/scene-visibility`，使用用户本地稳定 ID，绝不写入工程、参与玩法或打包。执行 `pwsh -NoProfile -File tests/scene_visibility.ps1`（窗口输入及重启）、`tests/scene_mask_gpu.ps1`（重叠几何及 GLB）、`tests/scene_storage.ps1`（存储隔离）和 `tests/visibility_matrix.ps1`（双投影 GPU 拾取）。矩阵按唯一输入计数，不能将每次读回算作独立功能、安装或端到端 UI 用例。
 
-Windows x64 Wang AOT · wang-gui，命令只用 pwsh 7。先读 openspec/changes/desktop-editor 与相邻 BlackEngine 的 official-templates 约定。改协议先协调引擎和 Hub；本仓不得改动其他仓。按已授权的独立分支分阶段提交和推送，通过 PR 合入 main；禁止混入构建目录、用户工程、凭据或跨仓源码。未获授权不新建远端或发布。
+Windows x64 Wang AOT。遵循根 AGENTS.md，只用私有 BlackEngine 的 main。先读 openspec/changes/desktop-editor 与根 openspec/changes/unified-editor-workspace。
 
 - 打开工程绝不构建、执行源码或按工程声明搜索 SDK；只有用户显式触发才启动可信引擎的固定脚本，逐个传参。
 - 场景与游戏设置编辑目标为 game.settings.json 和 assets/main.scene；仅未声明 scene 且无 main.scene 的旧工程沿用 assets/game.scene.json。Scene 投影与漫游见 openspec/changes/perspective-scene，修改后运行 tests/perspective.ps1、tests/grid.ps1 和 verify-authoring.ps1。按稳定 ID，保存前检查原始字节 SHA-256，外部冲突保留本地草稿和磁盘内容。保留撤销与重做。

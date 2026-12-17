@@ -1,4 +1,4 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # Build one trusted gameplay generation. No game binary comes from the asset feed.
 param(
     [Parameter(Mandatory)][string]$Project,
@@ -74,8 +74,8 @@ try {
     & "$PSScriptRoot/stage-game.ps1" -Stage $stage -Entry $entry -Speed $session.speed -Project $Project -GameplayOnly
     $copy=& "$PSScriptRoot/reload-schema.ps1" -Source "$stage/src/project" -PackageRoot $stage
     if ($copy.Digest -cne $layout.Digest -or $copy.Schema -cne $layout.Schema) { throw 'Gameplay changed during staging' }
-    & $wang build-cpp $entry --no-plugins --emit-cpp --mode app -o $stage
-    if ($LASTEXITCODE) { throw 'Gameplay Wang compilation failed' }
+    try { Invoke-BeProcess $wang @('build-cpp',$entry,'--no-plugins','--emit-cpp','--mode','app','-o',$stage) 600 }
+    catch { throw "Gameplay Wang compilation failed: $_" }
     $units=@(Get-ChildItem -LiteralPath $stage -File -Filter '*.cpp')
     if ($units.Count -ne 1) { throw 'Expected one gameplay translation unit' }
     $unit=$units[0].FullName

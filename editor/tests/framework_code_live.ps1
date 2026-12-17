@@ -1,12 +1,12 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # Open real workspace HWNDs sequentially. No install, no shared Editor settings,
 # no system keyboard injection; tests/ui.wang posts only to its own window.
-param([switch]$Baseline,[string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../../BlackEngine")
+param([switch]$Baseline,[string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..")
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $Engine=(Get-Item -LiteralPath $Engine).FullName
 $base=[IO.Directory]::CreateDirectory("$root/build/code-live-$([guid]::NewGuid().ToString('N'))").FullName
 "Editor Code Live evidence: $base"
@@ -23,9 +23,8 @@ function Snapshot([string]$Path) {
 Push-Location -LiteralPath $root
 try {
     $env:WANG_EXE=$Wang
-    & $Wang build-bin tests/ui.wang --backend native --no-plugins -o "$base/bin"
-    if ($LASTEXITCODE) { throw 'Failed to build native Editor probe' }
-    Copy-Item -LiteralPath "$root/../wang-gui/fonts/private" -Destination "$base/bin/fonts" -Recurse
+    Invoke-BeProcess $Wang @('build-bin','tests/ui.wang','--backend','native','--no-plugins','-o',"$base/bin") 300
+    Copy-Item -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$base/bin/fonts" -Recurse
     Add-Type -AssemblyName System.Drawing
     foreach ($template in 'demo3d','demo2d') {
         $out=[IO.Directory]::CreateDirectory("$base/$template").FullName

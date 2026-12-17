@@ -2,25 +2,25 @@
 
 ## 从模板开始
 
-以下命令在 BlackEngine 根目录运行。引擎核心测试不要求拉取模板；新建项目需要本地 gitlink 和对应对象。Windows 试玩需 PowerShell 7.5+、Wang release CLI、Windows SDK、MSVC x64、Node 22.15+ 以及图标生成器依赖。
+以下命令在 BlackEngine 根目录运行。私有仓库内已包含 2D、3D 模板及资源，Windows 上用 PowerShell 7.7+ 即可离线列出和创建项目。List 和 Create 不调用 Git、Wang、npm 或网络。试玩另需 Wang release CLI、Windows SDK、MSVC x64、Node 22.15+ 以及图标生成器依赖。
 
 ```powershell
-git -c submodule.recurse=false submodule update --init -- demos/BlackEngine-Demo2D demos/BlackEngine-Demo3D
-npm ci --prefix tools/icons --ignore-scripts
 pwsh -NoProfile -File tools/templates.ps1 -Action List
-# 已有同级 Hub 和 Editor 源码时，从源码构建并显式指定可信工具位置
-pwsh -NoProfile -File ../BlackEngine-Editor/build.ps1
-pwsh -NoProfile -File ../BlackEngine-Hub/build.ps1
-$editor = (Resolve-Path ../BlackEngine-Editor/dist/BlackEngine-Editor.exe).Path
-& ../BlackEngine-Hub/dist/BlackEngine-Hub.exe --engine (Get-Location).Path --editor $editor
+# 选用未占用的路径
+$arena = Join-Path (Split-Path (Get-Location).Path) '我的 2D 游戏'
+pwsh -NoProfile -File tools/templates.ps1 -Action Create -Id demo2d -ScenePreset gameplay -Project $arena
+# 以下是可选的试玩和桌面工具准备步骤
+npm ci --prefix tools/icons --ignore-scripts
+pwsh -NoProfile -File ./tools/be.ps1 build-all
+pwsh -NoProfile -File ./tools/be.ps1 editor $arena
 ```
 
 在 Hub 中按 Ctrl+N，选择 2D 生存竞技场或 3D 浮空遗迹，填写已有父目录及新名称，再按 Ctrl+Enter 创建并打开。右上角可切换中英文。不需要 Hub 也能创建，以下命令需选择未占用的路径。打开项目不自动执行源码；只对可信项目执行 Test / Play 等动作。
 
 ```powershell
 $game = Join-Path (Split-Path (Get-Location).Path) '我的 3D 游戏'
-pwsh -NoProfile -File tools/templates.ps1 -Action Create -Id demo3d -Project $game
-& ../BlackEngine-Editor/dist/BlackEngine-Editor.exe --engine (Get-Location).Path --project $game
+pwsh -NoProfile -File tools/templates.ps1 -Action Create -Id demo3d -ScenePreset gameplay -Project $game
+pwsh -NoProfile -File ./tools/be.ps1 editor $game
 pwsh -NoProfile -File tools/templates.ps1 -Action Test -Project $game
 pwsh -NoProfile -File tools/templates.ps1 -Action Play -Project $game
 ```
@@ -38,23 +38,25 @@ pwsh -NoProfile -File tools/templates.ps1 -Action Play -Project $game
 | 项目 | 职责与边界 |
 |---|---|
 | ../wang | 工具链，指定 WANG_EXE 或从同级仓库定位。核心不引入窗口/GPU。 |
-| ../wang-gui | 独立 wang.toml 库，src/ 全为 Wang。控件、命中、虚拟搜索、纹理缓存、窗口、OpenGL 及事件循环均由 Wang 实现。Windows 系统 ABI 通过 Ptr 调用；无自制 DLL、其他语言 GUI 桥或 WebView。 |
-| ../BlackEngine-Editor 0.1.0 | Wang 原生 AOT + wang-gui。工程、层级、Scene / Game、检查器、控制台和 Agent 协同，按文件 SHA-256 防覆盖。Scene 是几何预览，不是最终材质。嵌入式游戏支持[暂停、继续和单步](player-transport.md)。 |
+| packages/wang-gui | 独立 wang.toml 库，src/ 全为 Wang。控件、命中、虚拟搜索、纹理缓存、窗口、OpenGL 及事件循环均由 Wang 实现。Windows 系统 ABI 通过 Ptr 调用；无自制 DLL、其他语言 GUI 桥或 WebView。 |
+| editor 0.1.0 | Wang 原生 AOT + wang-gui。工程、层级、Scene / Game、检查器、控制台和 Agent 协同，按文件 SHA-256 防覆盖。Scene 是几何预览，不是最终材质。嵌入式游戏支持[暂停、继续和单步](player-transport.md)。 |
 | ../BlackEngine-Hub 0.1.0 | Wang 原生 AOT + wang-gui。发现模板、创建工程、维护最近列表，通过指定路径打开 Editor，不随游戏分发。旧 WPF 工程仅供迁移参考。 |
 | ../Framework233-BlackEngine | 可选的纯 Wang 业务库，提供 Model、Socket、同步、输入、多语言、敏感词等。核心不依赖引擎或 GUI，导入不启动网络。由游戏在 wang.toml 中按需声明。 |
 | ../BlackEngine-demo-25D | 独立的 2.5D 灯会游戏，不是 Hub 模板。通过 path 依赖组合 wang-gui、Framework233 和引擎的 [spine43 包](spine43.md)。Windows 便携 ZIP 包含原生程序与 assets，不要求玩家安装 Editor。 |
 | BlackEngine | 编辑器库、资源编译和原生玩家，拥有 templates/catalog.json、预览、模板装配器和 tools/templates.ps1。 |
-| [Demo2D](https://github.com/neko233-com/BlackEngine-Demo2D) / [Demo3D](https://github.com/neko233-com/BlackEngine-Demo3D) | 各自维护，仅由 BlackEngine 在 demos/ 下以两个一级子模块固定版本。无反向、递归或同级项目之间的 gitlink。 |
+| templates/sources/ | 官方 2D 和 3D 模板源码副本及逐文件 SHA-256 清单。原始版本标识保留在 catalog.json 与项目记录中。 |
 
 表中以 `../` 开头的目录都是同级独立工程，不是引擎子模块。先读目标工程的 AGENTS.md；BlackEngine 当前使用 OpenSpec，Wang 工具链的规格位于 `agent-rule/`，OpenAgentRule 不是运行或构建依赖。不要自动 init、commit、push 或递归更新。
 
-升级 Demo 时核对上游 revision，显式同步 gitlink、目录清单、预览和模板适配。创建采用固定版本 git archive 的受限文件集，不带 .git、旧 build 或工作区未提交文件。Demo2D 上游的 PNG 块类型和 RGB 拆分在副本上按已知源哈希修正，见 templates/prepare.ps1；上游变化需重新核对。
+更新模板时，在私有仓库内一并评审 templates/sources/、校验清单、catalog.json、预览、模板适配和 tools/templates.ps1 中的版本及清单摘要。List 将缺失或改动过的源码标为不可用。Create 再次核验并只复制清单列出的字节，不带 .git、旧 build 或额外文件。Demo2D 的 PNG 修正只应用于生成的项目，见 templates/prepare.ps1。可选伤害示例的 -Arcade 另需已审核的 templates/sources/arcade 扩展，缺失时显式报错。
 
-Hub 和 Editor 分别生成 `dist/BlackEngine-Hub-0.1.0-windows-x64.msi` 和 `dist/BlackEngine-Editor-0.1.0-windows-x64.msi`。两者在 Windows x64 使用 OpenGL，不需要 .NET Desktop Runtime；安装桌面工具不等于安装引擎源码、模板或编译器。随工具分发的中英文字体及许可来自 `../wang-gui/fonts/`。游戏可[按语料烘焙字库](font-cook.md)，无需打入整套编辑器字体。引擎的[九宫格软件绘制](sprite-draw.md)与桌面 GPU 控件分属不同模块。
+Check、Replay、Test 通过 scripts/guard.ps1 限时启动 Wang。Replay 及模板测试在受管目录中创建临时文件，完成时释放占用并清理。重放的三张 PNG 保留在项目的 build/shots 目录。
+
+统一发行入口是根 scripts/pack.ps1。独立安装器相关描述仅适用于历史版本。
 
 ## 可信工程的编辑器工具
 
-把 `../BlackEngine-Editor/examples/Editor` 复制到测试工程下（不要覆盖已有 Editor 目录），审查源码及依赖后，显式调用：
+把 `editor/examples/Editor` 复制到测试工程下（不要覆盖已有 Editor 目录），审查源码及依赖后，显式调用：
 
 ```powershell
 pwsh -NoProfile -File tools/editor-tool.ps1 -Project $game -Command Register
@@ -81,6 +83,9 @@ fn main(){
 ## 本机回归
 
 ```powershell
+# 离线验证两种模板的三种预设、隔离编辑、拒绝覆盖与源码及清单篡改
+pwsh -NoProfile -File tools/test-templates.ps1 -CreateOnly
+# 另含 Wang 检查、回放、双端测试和玩家验证
 pwsh -NoProfile -File tools/test-templates.ps1
 pwsh -NoProfile -File tools/test-wang-gui.ps1
 pwsh -NoProfile -File ../BlackEngine-Hub/tools/verify-native.ps1
@@ -88,9 +93,9 @@ pwsh -NoProfile -File ../BlackEngine-Hub/tools/verify-native.ps1
 
 2026-12-12 Windows x64：两份中文空格路径新工程均通过 Replay、解释器和原生测试（2D 各 6、3D 各 10）、键盘交互、计分、窗口和图标验证。Hub 新建两项目并分别启动 Wang Editor，按独立窗口标题核对。wang-gui 两套各 3 测试，独立原生示例在 RTX 5070 Ti 实际绘制 1000 项的 8 个可见行及 1 个搜索框，读取 GPU 帧。另用无插件原生 mesh 示例回读像素，确认近处三角形遮住后画的远处面，2D 控件仍能盖在网格前。检查脚本是源码约束和冒烟测试，不是沙箱。
 
-Editor 额外运行 `pwsh -NoProfile -File ../BlackEngine-Editor/verify.ps1 -Live`，对 2D、3D 独立副本检查 CLI 修订冲突、窗口输入、设备检索、竖屏、撤销重做、原生 Game.exe 和 Player 热更新窗口。连续开关选择器 100 次的峰值采样从约 918.5 MiB 降到 93.8 MiB，仍有分配增长，不是长期内存稳定证明。
+Editor 额外运行 `pwsh -NoProfile -File editor/verify.ps1 -Live`，对 2D、3D 独立副本检查 CLI 修订冲突、窗口输入、设备检索、竖屏、撤销重做、原生 Game.exe 和 Player 热更新窗口。连续开关选择器 100 次的峰值采样从约 918.5 MiB 降到 93.8 MiB，仍有分配增长，不是长期内存稳定证明。
 
-GLB 另跑 `pwsh -NoProfile -File ../BlackEngine-Editor/verify.ps1 -Models -Live`。Editor 解释器与原生各 4 项通过，2D 和 3D 工程副本均通过模型检查、修订冲突、实际编辑及 GPU 读回。场景视图与原生预览的区别见[模型工作流](static-models.md)。
+GLB 另跑 `pwsh -NoProfile -File editor/verify.ps1 -Models -Live`。Editor 解释器与原生各 4 项通过，2D 和 3D 工程副本均通过模型检查、修订冲突、实际编辑及 GPU 读回。场景视图与原生预览的区别见[模型工作流](static-models.md)。
 
 Framework233 的独立消费测试入口为该仓库的 `tools/test-framework.ps1`。25D 的 `scripts/package.ps1` 生成新 ZIP，并在解包目录运行原生 `--smoke`。两者都不是模板测试的前置步骤。
 

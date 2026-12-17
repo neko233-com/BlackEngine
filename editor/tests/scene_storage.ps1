@@ -1,9 +1,9 @@
-#requires -Version 7.5
+#requires -Version 7.7
 param([string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $out=[IO.Directory]::CreateDirectory("$root/build/scene-storage-$([guid]::NewGuid().ToString('N'))").FullName
 $project=[IO.Directory]::CreateDirectory("$out/测试 Project").FullName
 $second=[IO.Directory]::CreateDirectory("$out/其他 Project").FullName
@@ -16,8 +16,7 @@ $digest=[Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(
 $file="$cache/$([Convert]::ToHexStringLower($digest)).bev"
 Push-Location -LiteralPath $root
 try {
-    & $Wang build-bin tests/scene_storage.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) { throw 'Native storage probe build failed' }
+    Invoke-BeProcess $Wang @('build-bin','tests/scene_storage.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
 } finally { Pop-Location }
 
 function Start-Probe($Mode,$Body,$Path,$Game,$Folder) {

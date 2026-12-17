@@ -1,10 +1,10 @@
-#requires -Version 7.5
-param([string]$Engine="$PSScriptRoot/../BlackEngine",[string]$Wang=$env:WANG_EXE)
+#requires -Version 7.7
+param([string]$Engine="$PSScriptRoot/..",[string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
-if (!$Wang) { $Wang="$PSScriptRoot/../wang/target/release/wang.exe" }
+. "$PSScriptRoot/tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $Engine=(Get-Item -LiteralPath $Engine).FullName
-$Wang=(Get-Item -LiteralPath $Wang).FullName
-$fonts=(Get-Item -LiteralPath "$PSScriptRoot/../wang-gui/fonts/private").FullName
+$fonts=(Get-Item -LiteralPath "$PSScriptRoot/../packages/wang-gui/fonts/private").FullName
 $old=$env:WANG_EXE
 $prev=$env:LOCALAPPDATA
 Push-Location $PSScriptRoot
@@ -20,8 +20,7 @@ try {
     $settings=(Get-FileHash "$project/game.settings.json").Hash
     $app=(Get-FileHash "$project/player.settings.json").Hash
     Copy-Item $scene "$out/original.json"
-    & $Wang build-bin tests/authoring.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) {throw 'AOT failed'}
+    Invoke-BeProcess $Wang @('build-bin','tests/authoring.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/local").FullName
     [void][IO.Directory]::CreateDirectory("$out/bin/fonts")
     foreach ($face in (Get-Content "$fonts/manifest.json" -Raw | ConvertFrom-Json)) {

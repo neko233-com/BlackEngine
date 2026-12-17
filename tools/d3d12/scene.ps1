@@ -1,4 +1,4 @@
-#requires -Version 7.5
+#requires -Version 7.7
 param([Parameter(Mandatory)][string]$Scene,[string]$Tint)
 $ErrorActionPreference='Stop'
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
@@ -13,8 +13,8 @@ $mesh="$dir/scene.bemesh"
 $cook=@{Scene=$Scene;OutFile=$mesh}
 if ($Tint) { $cook.Tint=$Tint }
 & "$PSScriptRoot/../cook-scene.ps1" @cook
-& $wang build-bin "$PSScriptRoot/scene.wang" --backend native --no-plugins -o $dir
-if ($LASTEXITCODE) { throw 'D3D12 scene AOT build failed' }
+try { Invoke-BeProcess $wang @('build-bin',"$PSScriptRoot/scene.wang",'--backend','native','--no-plugins','-o',$dir) 600 }
+catch { throw "D3D12 scene AOT build failed: $_" }
 $exe="$dir/blackengine.exe"
 $p=Start-Process -FilePath $exe -WorkingDirectory $dir -WindowStyle Hidden -PassThru -RedirectStandardOutput "$dir/stdout.log" -RedirectStandardError "$dir/stderr.log"
 if (!$p.WaitForExit(30000)) { $p.Kill(); $p.WaitForExit(); throw "Scene timed out: $dir" }

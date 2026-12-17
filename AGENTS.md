@@ -1,6 +1,6 @@
 # AGENTS.md —— BlackEngine
 
-- 联机暂停见 OpenSpec `linked-tick-debugger`、接口 §4.66、docs/player-transport.md。只让 P1 控制放行；不能向两个窗口分别发送独立暂停。服务改动跑 `pwsh -NoProfile -File tools/test-sync.ps1 -HoldSoak`，玩家改动跑 test-sync-protocol、test-player-transport、test-sync-players（加 -Particles / -CustomDuo，2D 用 -Sprites）；与相邻 Editor 的 verify-network-duo.ps1 联调确认同 tick 及两席读回。
+- 联机暂停见 OpenSpec `linked-tick-debugger`、接口 §4.66、docs/player-transport.md。只让 P1 控制放行；不能向两个窗口分别发送独立暂停。服务改动跑 `pwsh -NoProfile -File tools/test-sync.ps1 -HoldSoak`，玩家改动跑 test-sync-protocol、test-player-transport、test-sync-players（加 -Particles / -CustomDuo，2D 用 -Sprites）；与 editor/ 的 verify-network-duo.ps1 联调确认同 tick 及两席读回。
 
 - 移动端后处理与导出见 OpenSpec native-mobile-post、[本地验收](docs/mobile-post-volume.md)及接口 §4.77。不得将测试探针或用户凭据打入常规包。iOS 源码交付、编译、签名、真机分开记。
 - WebGPU 后处理见 OpenSpec webgpu-post-volume 和 [复验](docs/webgpu-web-validation.md#工程后处理)。浏览器与小游戏共享 minigame/runtime/post.js，请勿复制分叉。改动后另跑 tools/test-mini-game.ps1，再用 node minigame/tests/verify-post.mjs <本次 results.json> 对照两个平台、两条图集路径的 GPU 像素。
@@ -46,8 +46,8 @@
 
 ## 关联工程
 
-- 先读 [工程边界](docs/projects.md)。同级 wang 是编译器；BlackEngine-Hub 创建和打开项目；BlackEngine-Editor 以 wang.toml 消费同级 **wang-gui**，两者实现全部为 Wang，含系统窗口/GPU 绑定。禁止手写其他语言 GUI 桥及 WebView。各自维护 AGENTS、OpenSpec、测试；不要从引擎仓提交兄弟项目。验证：`pwsh -NoProfile -File tools/test-wang-gui.ps1`。
-- 仅 demos/BlackEngine-Demo2D 与 demos/BlackEngine-Demo3D 是独立一级 gitlink，禁止递归拉取和回写。模板从 templates/catalog.json 固定提交创建；维护预览、pin 和适配脚本后执行 tools/test-templates.ps1。不要把 demo 源码或旧 build 拷贝进引擎。新工程可移动，不依赖子模块。
+- [工程边界](docs/projects.md) 以同一私有仓库为准。editor/ 是原生编辑器，packages/wang-gui 是私有 GUI 包位置。不要联网补包、手写其他语言 GUI 桥或使用 WebView。开发验收只需编译、启动和测试。不要自动打包、安装或替换现有实例。
+- 2D 和 3D 模板在 templates/sources，使用 templates/catalog.json 和 SHA-256 校验，在受管临时副本执行 tools/test-templates.ps1。不要初始化外部子模块。
 - [图标与尺寸](docs/creator.md)：源图 assets/branding/app.svg 或项目 assets/icon.svg。编辑源 SVG，不编辑 PNG / ICO。设备清单 templates/devices.json，非系统模拟器。PSD 先看 docs/psd.md；扩展字段先看 docs/inspector-library.md。
 
 ## 命令（全部本地 PowerShell，无 CI、无 GitHub Actions）
@@ -55,9 +55,9 @@
 ```powershell
 $be = ".\tools\be.ps1"
 
-& $be studio                    # Windows 交互式编辑器，F1 编辑器，F2 后台
-& $be studio shots              # 两种模板和 Lighting 关键帧
-& $be studio smoke              # 隐藏窗口，切换，呈现，关闭
+& $be editor                    # Windows 原生编辑器，选择 2D/3D 工程
+& $be build-all                 # 引擎与编辑器联合构建
+& $be editor smoke              # 仅在临时 2D/3D 工程启动并保存首帧
 & $be maintain                  # 清理已过期的闲置工作目录
 & $be status                    # 环境/能力面自检
 & $be build                     # native AOT 构建 src\main.wang -> build\be
@@ -155,7 +155,7 @@ Invoke-BeProcess $w @('build-bin','src/demo_cube.wang','--backend','native','--n
 - 父子关系见 OpenSpec scene-parent-transforms、接口 §4.71 与 [玩家文档](docs/players.md#父子变换)。源文件按连续先序保留局部变换，禁止把 `read-scene.ps1 -WorldSpace` 的烘焙结果写回。执行 `pwsh -NoProfile -File tools/test-scene-parents.ps1 -WebExport` 及 test-models、test-behavior、test-materials；独立 Web 资源回读不代表 GPU 或手机验证。
 - 空物体见 OpenSpec scene-empty-transforms、接口 §4.72 与 [玩家文档](docs/players.md#空物体)。先解析整树世界位姿，再过滤 `mesh:"empty"`，不得补占位三角形或 ID 1 渲染默认值。跑 `pwsh -NoProfile -File tools/test-empty-transforms.ps1 -WebExport`、test-gameplay 和上述父子回归。
 - 节点启用见 OpenSpec scene-active-state、接口 §4.73 与 [玩家文档](docs/players.md#层级启用状态)。源仅存布尔 `active`；统一在 read-scene 计算 `activeInHierarchy`。禁用不能跳过元数据校验或模型依赖追踪。跑 `pwsh -NoProfile -File tools/test-scene-active.ps1 -WebExport`、`node --test tools/model-import.test.mjs` 和上述回归。验证硬件浏览器须追加 [`-WebGPU`](docs/webgpu-web-validation.md#层级启用状态首帧对照)。
-- ExtraUnityPlayBar 风格的业务命令是工程 Editor 扩展，不是系统功能。默认模板不复制演示命令。扩展源码与玩家 src/ 分离。变更 BEUI1 注册协议先核对 docs/interface-lock.md §4.70 与相邻 BlackEngine-Editor/docs/toolbar.md；引擎侧跑 `pwsh -NoProfile -File tools/test-editor-tool.ps1`，窗口交互由 Editor 另验。
+- ExtraUnityPlayBar 风格的业务命令是工程 Editor 扩展，不是系统功能。默认模板不复制演示命令。扩展源码与玩家 src/ 分离。变更 BEUI1 注册协议先核对 docs/interface-lock.md §4.70 与editor/docs/toolbar.md；引擎侧跑 `pwsh -NoProfile -File tools/test-editor-tool.ps1`，窗口交互由 Editor 另验。
 - 几何与序列化参数样本看 docs/scene-matrix.md，设备启动、渲染和热更分别留证，不按参数次数统计端到端用例。
 - [工程键盘映射](docs/player-keyboard.md) 对应 OpenSpec player-keyboard-bindings。键位顺序由 tools/keyboard-map.ps1 -Names 定义，变更时同步 Editor、Windows、Android 与 Web；先检查稀疏覆盖、同动作别名、失焦和重新构建校验，再按文档区分窗口输入、浏览器、模拟器与实体设备验证。
 - [工程手柄映射](docs/player-gamepads.md) 对应 OpenSpec `project-gamepad-bindings`、接口 §4.65。先跑 `pwsh -NoProfile -File tools/test-gamepad-map.ps1 -Projects`，再跑所改平台默认与自定义两条路径。只将验证后的整数表传给宿主；手柄映射变化需重建预览，不改键盘或触控。不得把模拟输入、导出 ZIP 当作实体手柄、Apple 设备验证。

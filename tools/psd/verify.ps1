@@ -1,4 +1,4 @@
-#requires -Version 7.5
+#requires -Version 7.7
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot/../..").Path
 . "$root/tools/wang.ps1"
@@ -39,10 +39,10 @@ fn consume_real_psd() {
 }
 "@ | Set-Content -LiteralPath "$dir/consume.test.wang" -Encoding utf8NoBOM
     foreach ($suite in 'tests/psd_prefab.test.wang',"$dir/consume.test.wang") {
-        & $wang test $suite
-        if ($LASTEXITCODE) { throw 'Wang interpreter tests failed.' }
-        $log = & $wang test $suite --native
-        $log
-        if ($LASTEXITCODE -or !($log -match '0 failed, 0 unsupported')) { throw 'Native tests failed.' }
+        try { Invoke-BeProcess $wang @('test',$suite) 600 }
+        catch { throw "Wang interpreter tests failed. $_" }
+        try { Invoke-BeProcess $wang @('test',$suite,'--native') 600 | Tee-Object -Variable log }
+        catch { throw "Native tests failed. $_" }
+        if (!($log -match '0 failed, 0 unsupported')) { throw 'Native tests failed.' }
     }
 } finally { Pop-Location }

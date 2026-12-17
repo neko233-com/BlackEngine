@@ -1,4 +1,4 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # Project code only. Never patch a demo, an installed player or a user's project.
 param([Parameter(Mandatory)][string]$Project,[string]$ApplicationId,[switch]$Arcade)
 $ErrorActionPreference='Stop'
@@ -29,6 +29,10 @@ function ReviewedText([string]$file,[string]$sha256) {
 $opts=@{}
 if ($PSBoundParameters.ContainsKey('ApplicationId')) { $opts.ApplicationId=$ApplicationId }
 $templates="$PSScriptRoot/../templates"
+$demo="$templates/sources/arcade"
+if ($Arcade -and ![IO.File]::Exists("$demo/src/arsenal.wang")) {
+    throw 'Arcade requires the reviewed templates/sources/arcade overlay, which is unavailable in this checkout.'
+}
 $stage=Join-Path $parent ('.be-damage-'+[guid]::NewGuid().ToString('N'))
 $tmp=New-Item -ItemType Directory -Path $stage
 try {
@@ -41,9 +45,7 @@ try {
     $rules=ReviewedText "$src/main.wang" 'C6E2809CCFE3832E33C6EB65E0FD0E304093E5CCDC7A66D588BC823F81D449B0'
     $adapter=ReviewedText "$src/gameplay.wang" '4FB03C25CC75E4076E1CE32D0CB8B7F2170540543CF9B66E49D454BDEA99ECEA'
     if ($Arcade) {
-        # The archive has no charm implementation. Do not change its pin,
-        # copy an arbitrary work tree, or start from a user's existing project.
-        $demo="$PSScriptRoot/../demos/BlackEngine-Demo2D"
+        # The optional overlay has independent hashes and never changes the pinned base.
         $rules=ReviewedText "$demo/src/main.wang" 'B887BE73FB8930988D2DC9679F64F5815B68C7AADE007258B6FD946005ECE7CD'
         $anime=ReviewedText "$demo/src/anime.wang" '7104E03222471A83AF02EA6B8B3E90B95568CBBF5C569687F8455D1CCB4AB412'
         [IO.File]::WriteAllText("$src/anime.wang",$anime)

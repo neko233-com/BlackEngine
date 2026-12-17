@@ -35,7 +35,7 @@ if ($Family -eq 'Sans') {
     $licenseHash='F7933A8D153874EB029B1B74EB9BAA002543CABFD4E3388BE5F9158055468D71'
 }
 $stem=$face.Replace(' ','')
-$fontRoot="$PSScriptRoot/../../wang-gui/fonts"
+$fontRoot="$PSScriptRoot/../packages/wang-gui/fonts"
 $ttf=Get-Item -LiteralPath "$fontRoot/$stem-Regular.ttf"
 $license=Get-Item -LiteralPath "$fontRoot/OFL-$stem.txt"
 if ($ttf.LinkType -or $license.LinkType -or (Get-FileHash -LiteralPath $ttf.FullName).Hash -cne $fontHash -or

@@ -1,11 +1,11 @@
-#requires -Version 7.5
-param([switch]$TargetsOnly,[switch]$Export,[switch]$Arcade,[string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../../BlackEngine",[switch]$AllowForeground)
+#requires -Version 7.7
+param([switch]$TargetsOnly,[switch]$Export,[switch]$Arcade,[string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..",[switch]$AllowForeground)
 $ErrorActionPreference='Stop'
 & "$PSScriptRoot/require-foreground.ps1" -AllowForeground:$AllowForeground
 Set-StrictMode -Version Latest
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $Engine=(Get-Item -LiteralPath $Engine).FullName
 $out=[IO.Directory]::CreateDirectory("$root/build/damage-ui-$([guid]::NewGuid().ToString('N'))").FullName
 $project="$out/Damage QA"
@@ -25,9 +25,8 @@ $previous=$env:LOCALAPPDATA
 $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/local").FullName
 Push-Location -LiteralPath $root
 try {
-    & $Wang build-bin tests/damage_ui.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) { throw 'Native damage probe build failed' }
-    Copy-Item -Recurse -LiteralPath "$root/../wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Invoke-BeProcess $Wang @('build-bin','tests/damage_ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Copy-Item -Recurse -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
     & "$Engine/tools/new-damage-game.ps1" -Project $project -Arcade:$Arcade
     [IO.File]::WriteAllText("$project/.editor-disposable",'yes')
     Copy-Item -LiteralPath "$project/src/BMFontComp233.wang" -Destination "$project/src/Custom.wang"

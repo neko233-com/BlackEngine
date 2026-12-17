@@ -1,6 +1,6 @@
 #requires -Version 7.5
 # Validate an actual delivered executable: no smoke flag, test-only entry point or UI automation by title.
-param([string]$AppDir="$PSScriptRoot/dist",[string]$Engine="$PSScriptRoot/../BlackEngine")
+param([string]$AppDir="$PSScriptRoot/dist",[string]$Engine="$PSScriptRoot/..")
 $ErrorActionPreference='Stop'
 if (!$IsWindows) {throw 'Windows required'}
 $exe=(Get-Item -LiteralPath "$AppDir/BlackEngine-Editor.exe").FullName

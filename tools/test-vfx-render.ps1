@@ -1,4 +1,4 @@
-#requires -Version 7.5
+#requires -Version 7.7
 param([switch]$Gpu)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/wang.ps1"
@@ -49,24 +49,24 @@ function Inspect-Frame([string]$Name) {
 Push-Location $root
 try {
     foreach ($suite in 'tests/vfx.test.wang','tests/vfx-render/render.test.wang') {
-        & $wang test $suite -j 1
-        if ($LASTEXITCODE) { throw "$suite interpreter failed" }
-        & $wang test $suite -j 1 --native
-        if ($LASTEXITCODE) { throw "$suite native failed" }
+        try { Invoke-BeProcess $wang @('test',$suite,'-j','1') 600 }
+        catch { throw "$suite interpreter failed: $_" }
+        try { Invoke-BeProcess $wang @('test',$suite,'-j','1','--native') 600 }
+        catch { throw "$suite native failed: $_" }
     }
     if (!$Gpu) { return }
     if (!$IsWindows) { throw '-Gpu needs Windows and a visible OpenGL desktop.' }
     Add-Type -AssemblyName System.Drawing
     $out = [IO.Directory]::CreateDirectory("$root/build/vfx-render/$([guid]::NewGuid().ToString('N'))").FullName
     Set-Location tests/vfx-render/demo
-    & $wang build-bin src/main.wang --backend native --no-plugins -o $out
-    if ($LASTEXITCODE) { throw 'VfxDemo native build failed' }
+    try { Invoke-BeProcess $wang @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',$out) 600 }
+    catch { throw "VfxDemo native build failed: $_" }
     Set-Location $out
     $old = $env:BE_VFX_PROBE
     try {
         $env:BE_VFX_PROBE = '1'
-        & ./VfxDemo.exe 2>&1 | Tee-Object "$out/draw.log"
-        if ($LASTEXITCODE) { throw 'VfxDemo probe failed' }
+        try { Invoke-BeProcess "$out/VfxDemo.exe" @() 120 | Tee-Object "$out/draw.log" }
+        catch { throw "VfxDemo probe failed: $_" }
     } finally { $env:BE_VFX_PROBE = $old }
     $frames = [ordered]@{}
     foreach ($name in 'empty','world','canvas','additive','later','world-replay','canvas-replay') {

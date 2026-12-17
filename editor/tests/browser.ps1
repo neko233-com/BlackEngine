@@ -1,16 +1,16 @@
-#requires -Version 7.5
+#requires -Version 7.7
 param([string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $out=[IO.Directory]::CreateDirectory("$root/build/browser-$([guid]::NewGuid().ToString('N'))").FullName
 $proj=[IO.Directory]::CreateDirectory("$out/测试 项目").FullName
 foreach ($name in 'assets/中文素材','assets/Data/inner','assets/Partial','src','Editor','private') { [void][IO.Directory]::CreateDirectory("$proj/$name") }
-$src=Get-Item -LiteralPath "$root/../BlackEngine/assets/sprites.png"
+$src=Get-Item -LiteralPath "$root/../assets/sprites.png"
 Copy-Item -LiteralPath $src.FullName -Destination "$proj/assets/中文素材/Sprite.png"
 Copy-Item -LiteralPath $src.FullName -Destination "$proj/private/outside.png"
-Copy-Item -LiteralPath "$root/../BlackEngine/assets/branding/default/app.ico" -Destination "$proj/assets/中文素材/App.ico"
+Copy-Item -LiteralPath "$root/../assets/branding/default/app.ico" -Destination "$proj/assets/中文素材/App.ico"
 [IO.File]::WriteAllText("$proj/assets/中文素材/Flag.svg",'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 40"><rect width="80" height="40" fill="#12dbac"/><path d="M0 0L20 20L0 40Z" fill="#284eaa"/></svg>')
 Copy-Item -LiteralPath $src.FullName -Destination "$out/sample.png"
 $null=New-Item -ItemType HardLink -Path "$proj/assets/hardlink.png" -Target "$out/sample.png"
@@ -45,8 +45,7 @@ try {
     for ($i=0;$i -lt 4100;++$i) { [IO.File]::WriteAllText(("$proj/Editor/demo-{0:0000}.wang" -f $i),'') }
     Push-Location -LiteralPath $root
     try {
-        & $Wang build-bin tests/browser.wang --backend native --no-plugins -o "$out/bin"
-        if ($LASTEXITCODE) { throw 'Native probe build failed' }
+        Invoke-BeProcess $Wang @('build-bin','tests/browser.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     } finally { Pop-Location }
     & "$out/bin/BlackEngine-Editor.exe" $proj $out | Tee-Object "$out/session.log"
     if ($LASTEXITCODE) { throw "Browser probe failed $LASTEXITCODE in $out" }

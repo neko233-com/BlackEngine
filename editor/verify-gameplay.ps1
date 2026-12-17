@@ -1,9 +1,9 @@
-#requires -Version 7.5
-param([switch]$Live,[switch]$Sprites,[switch]$CodeLive,[string]$Engine="$PSScriptRoot/../BlackEngine",[string]$Wang=$env:WANG_EXE)
+#requires -Version 7.7
+param([switch]$Live,[switch]$Sprites,[switch]$CodeLive,[string]$Engine="$PSScriptRoot/..",[string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
 if ($Live -and $CodeLive) {throw 'Choose either Live or CodeLive'}
-if (!$Wang) { $Wang="$PSScriptRoot/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $Engine=(Get-Item -LiteralPath $Engine).FullName
 $prior=$env:WANG_EXE
 $env:WANG_EXE=$Wang
@@ -12,10 +12,8 @@ Push-Location -LiteralPath $PSScriptRoot
 try {
     & "$PSScriptRoot/build.ps1" -Wang $Wang
     $exe=(Get-Item dist/BlackEngine-Editor.exe).FullName
-    & $Wang test tests
-    Check
-    & $Wang test tests --native
-    Check
+    Invoke-BeProcess $Wang @('test','tests','--strict','-j','4') 900
+    Invoke-BeProcess $Wang @('test','tests','--strict','-j','4','--native') 900
     $out=[IO.Directory]::CreateDirectory("$PSScriptRoot/build/gameplay-$([guid]::NewGuid().ToString('N'))").FullName
     "Gameplay evidence: $out"
     $project=$Sprites ? "$out/星海 Sprites" : "$out/星海 Gameplay"
@@ -49,8 +47,7 @@ try {
         Check
         if ((Get-FileHash -LiteralPath $scene).Hash -ne $row.revision) {throw 'Unexpected write'}
     }
-    & $Wang build-bin tests/ui.wang --backend native --no-plugins -o "$out/bin"
-    Check
+    Invoke-BeProcess $Wang @('build-bin','tests/ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     $argv=@($project,$Engine,$out,'gameplay')
     if ($Sprites) {$argv[3]='sprites'}
     if ($Live) {$argv+='live'}

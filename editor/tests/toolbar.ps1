@@ -1,11 +1,11 @@
-#requires -Version 7.5
+#requires -Version 7.7
 $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
-$engine=(Get-Item "$root/../BlackEngine").FullName
+$engine=(Get-Item "$root/..").FullName
 $out=[IO.Directory]::CreateDirectory("$root/build/toolbar-$([guid]::NewGuid().ToString('N'))").FullName
 $project="$out/Game"
-$w=$env:WANG_EXE
-if (!$w){ $w=(Get-Item "$root/../wang/target/release/wang.exe").FullName }
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$w=Resolve-EditorCompiler
 "Evidence: $out"
 $old=$env:WANG_EXE
 $oldProfile=$env:LOCALAPPDATA
@@ -37,10 +37,9 @@ fn main(){
     catch { if ($_.Exception.Message -notmatch 'Invalid toolbar command'){ throw }; $refused=$true }
     if (!$refused -or $hash -cne (Get-FileHash $catalog).Hash){throw 'Failed registration changed toolbar'}
     Set-Content -LiteralPath $file -Value $source
-    & $w build-bin tests/toolbar.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) {throw 'Build failed'}
+    Invoke-BeProcess $w @('build-bin','tests/toolbar.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     [void][IO.Directory]::CreateDirectory("$out/bin/fonts")
-    Copy-Item "$root/../wang-gui/fonts/private/*.ttf" "$out/bin/fonts"
+    Copy-Item "$root/../packages/wang-gui/fonts/private/*.ttf" "$out/bin/fonts"
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/profile").FullName
     & "$out/bin/BlackEngine-Editor.exe" $project $engine $out | Tee-Object "$out/test.log"
     if ($LASTEXITCODE){throw 'Native tool test failed'}

@@ -1,6 +1,6 @@
-#requires -Version 7.5
+#requires -Version 7.7
 param(
-    [string]$Engine="$PSScriptRoot/../BlackEngine",
+    [string]$Engine="$PSScriptRoot/..",
     [string]$Wang=$env:WANG_EXE,
     [ValidateSet('demo2d','demo3d','all')][string]$Id='all',
     [switch]$Tools,
@@ -8,9 +8,9 @@ param(
     [switch]$Models
 )
 $ErrorActionPreference='Stop'
-if (!$Wang) { $Wang="$PSScriptRoot/../wang/target/release/wang.exe" }
+. "$PSScriptRoot/tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $Engine=(Get-Item -LiteralPath $Engine).FullName
-$Wang=(Get-Item -LiteralPath $Wang).FullName
 $prior=$env:WANG_EXE
 $env:WANG_EXE=$Wang
 Push-Location -LiteralPath $PSScriptRoot
@@ -20,13 +20,10 @@ function Assert-Exit([int]$Expected=0) {
 try {
     & "$PSScriptRoot/build.ps1" -Wang $Wang
     $exe=(Get-Item dist/BlackEngine-Editor.exe).FullName
-    & $Wang test tests
-    Assert-Exit
-    & $Wang test tests --native
-    Assert-Exit
+    Invoke-BeProcess $Wang @('test','tests','--strict','-j','4') 900
+    Invoke-BeProcess $Wang @('test','tests','--strict','-j','4','--native') 900
     $session=[IO.Directory]::CreateDirectory("$PSScriptRoot/build/verify-$([guid]::NewGuid().ToString('N'))").FullName
-    & $Wang build-bin tests/ui.wang --backend native --no-plugins -o "$session/bin"
-    Assert-Exit
+    Invoke-BeProcess $Wang @('build-bin','tests/ui.wang','--backend','native','--no-plugins','-o',"$session/bin") 300
     Add-Type -AssemblyName System.Drawing
     foreach ($demo in 'demo2d','demo3d') {
         if ($Id -notin 'all',$demo) {continue}

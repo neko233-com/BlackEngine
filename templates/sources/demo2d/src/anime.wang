@@ -1,0 +1,957 @@
+// anime.wang - pure Wang software cel/anime renderer (no fs, no clock, no RNG).
+// Q-chibi sprites, 3-4 tone toon ramps, outline dilation, sky gradient +
+// parallax, particles/speed lines, pixel-font HUD, two palettes.
+// Public API PascalCase: AnimePalette*, AnimeScene*, AnimeRenderScene,
+// AnimeOutline, AnimePngEncode. Tables built locally per call (AOT-safe).
+
+@version("1")
+
+let LEVELS: int64 = 4;
+let HORIZON: int64 = 30;
+let MASK_NONE: int64 = 0;
+let MASK_PLAYER: int64 = 1;
+let MASK_ENEMY: int64 = 2;
+let MASK_GEM: int64 = 3;
+let MASK_BULLET: int64 = 4;
+let MASK_TILE: int64 = 5;
+let HASH_PRIME: int64 = 9007199254740881;
+let MIX_PRIME: int64 = 2147483647;
+
+pub class AnimePalette {
+    name: string;
+    tag: string;
+    outline: int64;
+    face: int64;
+    sky_top: int64;
+    sky_bottom: int64;
+    far: int64;
+    far2: int64;
+    tile_lit: int64;
+    tile_mid: int64;
+    tile_dark: int64;
+    tile_mortar: int64;
+    player_dark: int64;
+    player_mid: int64;
+    player_lit: int64;
+    enemy_dark: int64;
+    enemy_mid: int64;
+    enemy_lit: int64;
+    gem_dark: int64;
+    gem_lit: int64;
+    highlight: int64;
+    shadow: int64;
+    ui_bg: int64;
+    ui_border: int64;
+    ui_text: int64;
+    particle: int64;
+    hp_fill: int64;
+    shield_fill: int64;
+    xp_fill: int64;
+}
+
+pub class AnimeEnemy {
+    x: float64;
+    y: float64;
+    kind: int64;
+}
+
+pub class AnimeBullet {
+    x: float64;
+    y: float64;
+}
+
+pub class AnimeGem {
+    x: float64;
+    y: float64;
+    kind: int64;
+}
+
+pub class AnimeScene {
+    w: int64;
+    h: int64;
+    px: float64;
+    py: float64;
+    facing: int64;
+    hp_ratio: float64;
+    shield_ratio: float64;
+    xp_ratio: float64;
+    enemies: List<AnimeEnemy>;
+    bullets: List<AnimeBullet>;
+    gems: List<AnimeGem>;
+    level: int64;
+    score: int64;
+    kills: int64;
+    time: float64;
+    frames: int64;
+    status: string;
+    seed: int64;
+    cam_x: int64;
+    cam_y: int64;
+    arena_w: int64;
+    arena_h: int64;
+    walls: List<int64>;
+    map_w: int64;
+}
+
+pub class AnimeToneTracker {
+    seen: List<int64>;
+}
+
+pub class AnimeFrame {
+    w: int64;
+    h: int64;
+    rgb: List<int64>;
+    hash: int64;
+    non_black: int64;
+    levels: int64;
+    outline_pixels: int64;
+    palette_name: string;
+}
+
+// ---------------------------------------------------------------------------
+// Colour + framebuffer
+// ---------------------------------------------------------------------------
+
+fn clamp_byte(v: int64) -> int64 {
+    if v < 0 { return 0; }
+    if v > 255 { return 255; }
+    return v;
+}
+
+pub fn PackRgb(r: int64, g: int64, b: int64) -> int64 {
+    return clamp_byte(r) * 65536 + clamp_byte(g) * 256 + clamp_byte(b);
+}
+
+fn chan_r(c: int64) -> int64 { return c / 65536 % 256; }
+fn chan_g(c: int64) -> int64 { return c / 256 % 256; }
+fn chan_b(c: int64) -> int64 { return c % 256; }
+
+fn mix_chan(a: int64, b: int64, num: int64, den: int64) -> int64 {
+    return a + (b - a) * num / den;
+}
+
+fn ImageNew(w: int64, h: int64) -> AnimeFrame {
+    var rgb: List<int64> = List.New();
+    var i: int64 = 0;
+    while i < w * h {
+        rgb.Push(0); rgb.Push(0); rgb.Push(0);
+        i += 1;
+    }
+    return new AnimeFrame {
+        w: w, h: h, rgb: rgb, hash: 0, non_black: 0,
+        levels: 0, outline_pixels: 0, palette_name: "",
+    };
+}
+
+fn Plot(f: AnimeFrame, x: int64, y: int64, color: int64) {
+    if x < 0 || y < 0 || x >= f.w || y >= f.h { return; }
+    let base = (y * f.w + x) * 3;
+    f.rgb.Set(base as int32, chan_r(color));
+    f.rgb.Set((base + 1) as int32, chan_g(color));
+    f.rgb.Set((base + 2) as int32, chan_b(color));
+}
+
+fn FillRect(f: AnimeFrame, x0: int64, y0: int64, w: int64, h: int64, color: int64) {
+    var y = y0;
+    while y < y0 + h {
+        var x = x0;
+        while x < x0 + w { Plot(f, x, y, color); x += 1; }
+        y += 1;
+    }
+}
+
+fn FillHline(f: AnimeFrame, x: int64, y: int64, w: int64, color: int64) {
+    var i: int64 = 0;
+    while i < w { Plot(f, x + i, y, color); i += 1; }
+}
+
+fn pow2(level: int64) -> int64 {
+    var q: int64 = 1;
+    var k: int64 = 0;
+    while k < level { q = q * 2; k += 1; }
+    return q;
+}
+
+fn mark_tone(t: AnimeToneTracker, level: int64) {
+    if level >= 0 && level < t.seen.Len() { t.seen.Set(level as int32, 1); }
+}
+
+fn tone_count(t: AnimeToneTracker) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while i < t.seen.Len() { n = n + t.seen.Get(i as int32); i += 1; }
+    return n;
+}
+
+fn hash_int(v: int64) -> int64 {
+    var x = v % MIX_PRIME;
+    if x < 0 { x = x + MIX_PRIME; }
+    x = (x * 1103515245 + 12345) % MIX_PRIME;
+    return x;
+}
+
+// ---------------------------------------------------------------------------
+// Sky gradient + far parallax
+// ---------------------------------------------------------------------------
+
+fn draw_sky(f: AnimeFrame, p: AnimePalette) {
+    let den = f.h - 1;
+    var y: int64 = 0;
+    while y < f.h {
+        let t = y * 100 / den;
+        let c = PackRgb(
+            mix_chan(chan_r(p.sky_top), chan_r(p.sky_bottom), t, 100),
+            mix_chan(chan_g(p.sky_top), chan_g(p.sky_bottom), t, 100),
+            mix_chan(chan_b(p.sky_top), chan_b(p.sky_bottom), t, 100)
+        );
+        FillHline(f, 0, y, f.w, c);
+        y += 1;
+    }
+}
+
+fn tri(k: int64, period: int64) -> int64 {
+    var m = k % (2 * period);
+    if m < 0 { m = m + 2 * period; }
+    if m > period { return 2 * period - m; }
+    return m;
+}
+
+fn draw_parallax(f: AnimeFrame, s: AnimeScene, p: AnimePalette) {
+    let period1: int64 = 26;
+    let amp1: int64 = 14;
+    let off1 = s.cam_x / 4;
+    let offy1 = s.cam_y / 8;
+    var x: int64 = 0;
+    while x < f.w {
+        let hgt = amp1 * tri(x + off1, period1) / period1;
+        var y = HORIZON - hgt + offy1;
+        while y < HORIZON { Plot(f, x, y, p.far); y += 1; }
+        x += 1;
+    }
+    let period2: int64 = 17;
+    let amp2: int64 = 9;
+    let off2 = s.cam_x / 2;
+    let offy2 = s.cam_y / 12;
+    x = 0;
+    while x < f.w {
+        let hgt = amp2 * tri(x + off2, period2) / period2;
+        var y = HORIZON - 4 - hgt + offy2;
+        while y < HORIZON { Plot(f, x, y, p.far2); y += 1; }
+        x += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pixel font (3x5): digits + HUD alphabet
+// ---------------------------------------------------------------------------
+
+fn glyph_row(d: int64, r: int64) -> int64 {
+    if d == 0 { let m = [7, 5, 5, 5, 7]; return m[r as int32]; }
+    if d == 1 { let m = [2, 6, 2, 2, 7]; return m[r as int32]; }
+    if d == 2 { let m = [7, 1, 7, 4, 7]; return m[r as int32]; }
+    if d == 3 { let m = [7, 1, 7, 1, 7]; return m[r as int32]; }
+    if d == 4 { let m = [5, 5, 7, 1, 1]; return m[r as int32]; }
+    if d == 5 { let m = [7, 4, 7, 1, 7]; return m[r as int32]; }
+    if d == 6 { let m = [7, 4, 7, 5, 7]; return m[r as int32]; }
+    if d == 7 { let m = [7, 1, 2, 2, 2]; return m[r as int32]; }
+    if d == 8 { let m = [7, 5, 7, 5, 7]; return m[r as int32]; }
+    let m = [7, 5, 7, 1, 7];
+    return m[r as int32];
+}
+
+fn letter_row(ch: string, r: int64) -> int64 {
+    if ch == "A" { let m = [2, 5, 7, 5, 5]; return m[r as int32]; }
+    if ch == "C" { let m = [7, 4, 4, 4, 7]; return m[r as int32]; }
+    if ch == "D" { let m = [6, 5, 5, 5, 6]; return m[r as int32]; }
+    if ch == "E" { let m = [7, 4, 6, 4, 7]; return m[r as int32]; }
+    if ch == "H" { let m = [5, 5, 7, 5, 5]; return m[r as int32]; }
+    if ch == "I" { let m = [7, 2, 2, 2, 7]; return m[r as int32]; }
+    if ch == "K" { let m = [5, 5, 6, 5, 5]; return m[r as int32]; }
+    if ch == "L" { let m = [4, 4, 4, 4, 7]; return m[r as int32]; }
+    if ch == "M" { let m = [5, 7, 7, 5, 5]; return m[r as int32]; }
+    if ch == "N" { let m = [5, 7, 7, 7, 5]; return m[r as int32]; }
+    if ch == "O" { let m = [7, 5, 5, 5, 7]; return m[r as int32]; }
+    if ch == "P" { let m = [7, 5, 7, 4, 4]; return m[r as int32]; }
+    if ch == "R" { let m = [7, 5, 7, 6, 5]; return m[r as int32]; }
+    if ch == "S" { let m = [7, 4, 7, 1, 7]; return m[r as int32]; }
+    if ch == "T" { let m = [7, 2, 2, 2, 2]; return m[r as int32]; }
+    if ch == "U" { let m = [5, 5, 5, 5, 7]; return m[r as int32]; }
+    if ch == "V" { let m = [5, 5, 5, 5, 2]; return m[r as int32]; }
+    if ch == "W" { let m = [5, 5, 7, 7, 5]; return m[r as int32]; }
+    if ch == "X" { let m = [5, 5, 2, 5, 5]; return m[r as int32]; }
+    if ch == "Y" { let m = [5, 5, 2, 2, 2]; return m[r as int32]; }
+    return 0;
+}
+
+fn draw_digit(f: AnimeFrame, x: int64, y: int64, d: int64, color: int64) {
+    var r: int64 = 0;
+    while r < 5 {
+        let row = glyph_row(d, r);
+        if row / 4 % 2 == 1 { Plot(f, x, y + r, color); }
+        if row / 2 % 2 == 1 { Plot(f, x + 1, y + r, color); }
+        if row % 2 == 1 { Plot(f, x + 2, y + r, color); }
+        r += 1;
+    }
+}
+
+fn draw_number(f: AnimeFrame, x: int64, y: int64, value: int64, color: int64) {
+    var v = value;
+    if v < 0 { v = 0; }
+    var parts: List<int64> = List.New();
+    if v == 0 { parts.Push(0); }
+    else { while v > 0 { parts.Push(v % 10); v = v / 10; } }
+    var k = parts.Len() - 1;
+    var px = x;
+    while k >= 0 {
+        draw_digit(f, px, y, parts.Get(k as int32), color);
+        px += 4;
+        k -= 1;
+    }
+}
+
+fn draw_word(f: AnimeFrame, x: int64, y: int64, word: string, color: int64) {
+    var i: int64 = 0;
+    while i < word.Len() {
+        let ch = word.Substr(i as int32, 1);
+        var r: int64 = 0;
+        while r < 5 {
+            let row = letter_row(ch, r);
+            if row / 4 % 2 == 1 { Plot(f, x + i * 4, y + r, color); }
+            if row / 2 % 2 == 1 { Plot(f, x + i * 4 + 1, y + r, color); }
+            if row % 2 == 1 { Plot(f, x + i * 4 + 2, y + r, color); }
+            r += 1;
+        }
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Palettes: "hot" (battle) / "daily" (slice-of-life)
+// ---------------------------------------------------------------------------
+
+pub fn AnimePaletteHot() -> AnimePalette {
+    return new AnimePalette {
+        name: "hot", tag: "HOT",
+        outline: PackRgb(26, 10, 8), face: PackRgb(20, 12, 18),
+        sky_top: PackRgb(255, 150, 60), sky_bottom: PackRgb(120, 28, 40),
+        far: PackRgb(96, 30, 44), far2: PackRgb(142, 54, 50),
+        tile_lit: PackRgb(122, 88, 66), tile_mid: PackRgb(92, 60, 48),
+        tile_dark: PackRgb(58, 36, 32), tile_mortar: PackRgb(42, 22, 20),
+        player_dark: PackRgb(24, 86, 170), player_mid: PackRgb(56, 150, 230),
+        player_lit: PackRgb(150, 220, 255),
+        enemy_dark: PackRgb(120, 20, 20), enemy_mid: PackRgb(210, 50, 40),
+        enemy_lit: PackRgb(255, 140, 90),
+        gem_dark: PackRgb(150, 90, 10), gem_lit: PackRgb(255, 210, 60),
+        highlight: PackRgb(255, 250, 225), shadow: PackRgb(20, 16, 28),
+        ui_bg: PackRgb(28, 10, 14), ui_border: PackRgb(255, 180, 90),
+        ui_text: PackRgb(255, 238, 170), particle: PackRgb(255, 190, 90),
+        hp_fill: PackRgb(240, 70, 80), shield_fill: PackRgb(120, 200, 255),
+        xp_fill: PackRgb(120, 230, 150),
+    };
+}
+
+pub fn AnimePaletteDaily() -> AnimePalette {
+    return new AnimePalette {
+        name: "daily", tag: "DAY",
+        outline: PackRgb(28, 40, 60), face: PackRgb(30, 42, 60),
+        sky_top: PackRgb(150, 210, 255), sky_bottom: PackRgb(235, 245, 255),
+        far: PackRgb(150, 185, 205), far2: PackRgb(190, 218, 232),
+        tile_lit: PackRgb(150, 170, 180), tile_mid: PackRgb(112, 134, 148),
+        tile_dark: PackRgb(72, 92, 108), tile_mortar: PackRgb(52, 68, 84),
+        player_dark: PackRgb(20, 90, 120), player_mid: PackRgb(60, 170, 190),
+        player_lit: PackRgb(170, 240, 235),
+        enemy_dark: PackRgb(110, 70, 110), enemy_mid: PackRgb(170, 120, 180),
+        enemy_lit: PackRgb(225, 190, 235),
+        gem_dark: PackRgb(140, 110, 30), gem_lit: PackRgb(250, 225, 110),
+        highlight: PackRgb(255, 255, 250), shadow: PackRgb(40, 55, 70),
+        ui_bg: PackRgb(24, 40, 58), ui_border: PackRgb(140, 200, 230),
+        ui_text: PackRgb(220, 245, 255), particle: PackRgb(180, 225, 255),
+        hp_fill: PackRgb(230, 130, 160), shield_fill: PackRgb(150, 220, 255),
+        xp_fill: PackRgb(140, 220, 190),
+    };
+}
+
+fn ramp_color(p: AnimePalette, kind: int64, level: int64) -> int64 {
+    if kind == MASK_PLAYER {
+        if level == 0 { return p.player_dark; }
+        if level == 1 { return p.player_mid; }
+        if level == 2 { return p.player_lit; }
+        return p.highlight;
+    }
+    if kind == MASK_ENEMY {
+        if level == 0 { return p.enemy_dark; }
+        if level == 1 { return p.enemy_mid; }
+        if level == 2 { return p.enemy_lit; }
+        return p.highlight;
+    }
+    if kind == MASK_GEM {
+        if level == 0 { return p.gem_dark; }
+        if level == 1 { return p.gem_lit; }
+        if level == 2 { return p.gem_lit; }
+        return p.highlight;
+    }
+    if kind == MASK_BULLET {
+        if level == 0 { return p.particle; }
+        return p.highlight;
+    }
+    if level == 0 { return p.tile_dark; }
+    if level == 1 { return p.tile_mid; }
+    if level == 2 { return p.tile_lit; }
+    return p.tile_lit;
+}
+
+// ---------------------------------------------------------------------------
+// Mask + outline (edge detection / outward dilation)
+// ---------------------------------------------------------------------------
+
+fn MaskSet(mask: List<int64>, w: int64, h: int64, x: int64, y: int64, kind: int64) {
+    if x < 0 || y < 0 || x >= w || y >= h { return; }
+    let idx = y * w + x;
+    if idx >= 0 && idx < mask.Len() { mask.Set(idx as int32, kind); }
+}
+
+fn mask_disc(mask: List<int64>, w: int64, h: int64, cx: int64, cy: int64, r: int64, kind: int64) {
+    let r2 = r * r;
+    var dy = -r;
+    while dy <= r {
+        var dx = -r;
+        while dx <= r {
+            if dx * dx + dy * dy <= r2 { MaskSet(mask, w, h, cx + dx, cy + dy, kind); }
+            dx += 1;
+        }
+        dy += 1;
+    }
+}
+
+fn mask_box(mask: List<int64>, w: int64, h: int64, x0: int64, y0: int64, ww: int64, hh: int64, kind: int64) {
+    var dy: int64 = 0;
+    while dy < hh {
+        var dx: int64 = 0;
+        while dx < ww { MaskSet(mask, w, h, x0 + dx, y0 + dy, kind); dx += 1; }
+        dy += 1;
+    }
+}
+
+pub fn AnimeOutline(f: AnimeFrame, mask: List<int64>, p: AnimePalette) -> int64 {
+    let w = f.w;
+    let h = f.h;
+    var count: int64 = 0;
+    var y: int64 = 0;
+    while y < h {
+        var x: int64 = 0;
+        while x < w {
+            let idx = y * w + x;
+            if mask.Get(idx as int32) != MASK_NONE {
+                let left_empty = x > 0 && mask.Get((idx - 1) as int32) == MASK_NONE;
+                let right_empty = x < w - 1 && mask.Get((idx + 1) as int32) == MASK_NONE;
+                let up_empty = y > 0 && mask.Get((idx - w) as int32) == MASK_NONE;
+                let down_empty = y < h - 1 && mask.Get((idx + w) as int32) == MASK_NONE;
+                if left_empty { Plot(f, x - 1, y, p.outline); count += 1; }
+                if right_empty { Plot(f, x + 1, y, p.outline); count += 1; }
+                if up_empty { Plot(f, x, y - 1, p.outline); count += 1; }
+                if down_empty { Plot(f, x, y + 1, p.outline); count += 1; }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    return count;
+}
+
+// ---------------------------------------------------------------------------
+// Q-chibi cel shading: big head + small body, 3-4 tone ramp, highlight/shadow
+// ---------------------------------------------------------------------------
+
+fn shade_qchar(f: AnimeFrame, mask: List<int64>, w: int64, h: int64,
+               cx: int64, cy: int64, head_r: int64, kind: int64,
+               p: AnimePalette, shift: int64, tone: AnimeToneTracker) {
+    let hcy = cy - 1;
+    let r2 = head_r * head_r;
+    let den = 2 * head_r + 1;
+    var dy = -head_r;
+    while dy <= head_r {
+        var dx = -head_r;
+        while dx <= head_r {
+            if dx * dx + dy * dy <= r2 {
+                let x = cx + dx;
+                let y = hcy + dy;
+                if x >= 0 && y >= 0 && x < w && y < h {
+                    let idx = y * w + x;
+                    if mask.Get(idx as int32) == kind {
+                        let lsum = dx + dy;
+                        var lum = 50 - lsum * 50 / den;
+                        if lum < 0 { lum = 0; }
+                        if lum > 100 { lum = 100; }
+                        var level = lum * LEVELS / 101 + shift;
+                        if level < 0 { level = 0; }
+                        if level > LEVELS - 1 { level = LEVELS - 1; }
+                        if dx <= -(head_r / 2) && dy <= -(head_r / 2) { level = LEVELS - 1; }
+                        if dx > head_r / 3 && dy > head_r / 3 { level = 0; }
+                        Plot(f, x, y, ramp_color(p, kind, level));
+                        mark_tone(tone, level);
+                    }
+                }
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+
+    // Small body: horizontal toon ramp (bright on the light side).
+    let by0 = cy + head_r - 2;
+    var by: int64 = 0;
+    while by < 4 {
+        var bx: int64 = 0;
+        while bx < 6 {
+            let x = cx - 3 + bx;
+            let y = by0 + by;
+            if x >= 0 && y >= 0 && x < w && y < h {
+                let idx = y * w + x;
+                if mask.Get(idx as int32) == kind {
+                    var level = 2 - bx * 2 / 5 + shift;
+                    if level < 0 { level = 0; }
+                    if level > LEVELS - 1 { level = LEVELS - 1; }
+                    Plot(f, x, y, ramp_color(p, kind, level));
+                    mark_tone(tone, level);
+                }
+            }
+            bx += 1;
+        }
+        by += 1;
+    }
+}
+
+fn shade_small(f: AnimeFrame, mask: List<int64>, w: int64, h: int64,
+               x0: int64, y0: int64, ww: int64, hh: int64,
+               kind: int64, p: AnimePalette, tone: AnimeToneTracker) {
+    var dy: int64 = 0;
+    while dy < hh {
+        var dx: int64 = 0;
+        while dx < ww {
+            let x = x0 + dx;
+            let y = y0 + dy;
+            if x >= 0 && y >= 0 && x < w && y < h {
+                let idx = y * w + x;
+                if mask.Get(idx as int32) == kind {
+                    var level = LEVELS - 1 - (dx + dy) / 2;
+                    if level < 0 { level = 0; }
+                    if level > LEVELS - 1 { level = LEVELS - 1; }
+                    Plot(f, x, y, ramp_color(p, kind, level));
+                    mark_tone(tone, level);
+                }
+            }
+            dx += 1;
+        }
+        dy += 1;
+    }
+}
+
+fn draw_face(f: AnimeFrame, cx: int64, cy: int64, head_r: int64, p: AnimePalette, happy: bool) {
+    let hcy = cy - 1;
+    if head_r < 3 { return; }
+    Plot(f, cx - 2, hcy, p.face);
+    Plot(f, cx + 1, hcy, p.face);
+    if happy {
+        Plot(f, cx - 1, hcy + 2, p.face);
+        Plot(f, cx, hcy + 2, p.face);
+        Plot(f, cx + 1, hcy + 2, p.face);
+    } else {
+        Plot(f, cx, hcy + 2, p.face);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arena floor, particles, speed lines, HUD
+// ---------------------------------------------------------------------------
+
+fn draw_tiles(f: AnimeFrame, s: AnimeScene, p: AnimePalette) {
+    let T: int64 = 8;
+    let cx0 = s.cam_x / T;
+    let cy0 = s.cam_y / T;
+    let cx1 = (s.cam_x + s.w) / T;
+    let cy1 = (s.cam_y + s.h) / T;
+    var cy = cy0;
+    while cy <= cy1 {
+        var cx = cx0;
+        while cx <= cx1 {
+            let sx = cx * T - s.cam_x;
+            let sy = cy * T - s.cam_y;
+            var wall: int64 = 0;
+            let idx = cy * s.map_w + cx;
+            if idx >= 0 && idx < s.walls.Len() { wall = s.walls.Get(idx as int32); }
+            var y0 = sy;
+            if y0 < HORIZON { y0 = HORIZON; }
+            let hh = T - (y0 - sy);
+            if hh > 0 {
+                if wall != 0 {
+                    FillRect(f, sx, y0, T, hh, p.tile_dark);
+                    FillHline(f, sx, y0, T, p.tile_lit);
+                } else {
+                    var col = p.tile_mid;
+                    if (cx + cy) % 2 == 0 { col = p.tile_lit; }
+                    FillRect(f, sx, y0, T, hh, col);
+                    Plot(f, sx, y0, p.tile_dark);
+                }
+            }
+            cx += 1;
+        }
+        cy += 1;
+    }
+}
+
+fn draw_speedlines(f: AnimeFrame, s: AnimeScene, p: AnimePalette) {
+    var i: int64 = 0;
+    while i < 6 {
+        let speed = 3 + i % 3;
+        let span = s.w + 40;
+        var x = (s.seed + s.frames * speed + i * 37) % span - 20;
+        if x < -20 { x = x + span; }
+        let y = 12 + (i * 13) % (s.h - 20);
+        let len = 6 + i % 3 * 2;
+        var k: int64 = 0;
+        while k < len { Plot(f, x + k, y, p.particle); k += 1; }
+        i += 1;
+    }
+}
+
+fn draw_particles(f: AnimeFrame, s: AnimeScene, p: AnimePalette) {
+    var i: int64 = 0;
+    while i < 10 {
+        let h1 = hash_int(s.seed + s.frames * 7 + i * 131);
+        let x = h1 % s.w;
+        let h2 = hash_int(h1 + 991);
+        let y = HORIZON + h2 % (s.h - HORIZON);
+        Plot(f, x, y, p.highlight);
+        i += 1;
+    }
+}
+
+fn draw_bar(f: AnimeFrame, x: int64, y: int64, width: int64, ratio: float64, fill: int64, p: AnimePalette) {
+    FillRect(f, x - 1, y - 1, width + 2, 5, p.outline);
+    FillRect(f, x, y, width, 3, p.shadow);
+    var w = (ratio * (width as float64)) as int64;
+    if w < 0 { w = 0; }
+    if w > width { w = width; }
+    FillRect(f, x, y, w, 3, fill);
+}
+
+fn draw_hud(f: AnimeFrame, s: AnimeScene, p: AnimePalette) {
+    FillRect(f, 0, 0, f.w, 15, p.ui_bg);
+    FillHline(f, 0, 0, f.w, p.ui_border);
+    FillHline(f, 0, 14, f.w, p.ui_border);
+
+    draw_bar(f, 3, 3, 28, s.hp_ratio, p.hp_fill, p);
+    draw_bar(f, 3, 9, 28, s.shield_ratio, p.shield_fill, p);
+    draw_word(f, 34, 2, "LV", p.ui_text);
+    draw_number(f, 44, 2, s.level, p.highlight);
+    draw_word(f, 58, 2, "K", p.ui_text);
+    draw_number(f, 66, 2, s.kills, p.highlight);
+    draw_word(f, 84, 2, "T", p.ui_text);
+    let sec = s.time as int64;
+    draw_number(f, 92, 2, sec, p.highlight);
+    draw_word(f, 3, 16, "SCORE", p.ui_text);
+    draw_number(f, 27, 16, s.score, p.highlight);
+    draw_word(f, f.w - 14, 2, p.tag, p.ui_text);
+    draw_bar(f, 70, 17, 60, s.xp_ratio, p.xp_fill, p);
+
+    if s.status == "upgrade" {
+        FillRect(f, 46, 40, 68, 26, p.ui_bg);
+        FillRect(f, 46, 40, 68, 1, p.ui_border);
+        FillRect(f, 46, 65, 68, 1, p.ui_border);
+        draw_word(f, 56, 44, "LEVEL UP", p.highlight);
+        draw_word(f, 56, 53, "CHOOSE 123", p.ui_text);
+    }
+    if s.status == "dead" {
+        FillRect(f, 48, 42, 64, 20, p.ui_bg);
+        draw_word(f, 62, 46, "GAME OVER", p.hp_fill);
+        draw_word(f, 62, 55, "RESTART", p.ui_text);
+    }
+}
+
+fn finalize(f: AnimeFrame) {
+    var hash: int64 = 1469598103934665603;
+    var non_black: int64 = 0;
+    var i: int64 = 0;
+    while i < f.rgb.Len() {
+        let v = f.rgb.Get(i as int32);
+        hash = (hash * 33 + v) % HASH_PRIME;
+        if v != 0 { non_black += 1; }
+        i += 1;
+    }
+    f.hash = hash;
+    f.non_black = non_black;
+}
+
+pub fn AnimeRenderScene(s: AnimeScene, p: AnimePalette) -> AnimeFrame {
+    let f = ImageNew(s.w, s.h);
+    draw_sky(f, p);
+    draw_parallax(f, s, p);
+    draw_tiles(f, s, p);
+
+    var mask: List<int64> = List.New();
+    var mi: int64 = 0;
+    while mi < s.w * s.h { mask.Push(MASK_NONE); mi += 1; }
+
+    var i: int64 = 0;
+    while i < s.gems.Len() {
+        let g = s.gems.Get(i as int32);
+        let gx = (g.x as int64) - s.cam_x - 1;
+        let gy = (g.y as int64) - s.cam_y - 1;
+        mask_box(mask, s.w, s.h, gx, gy, 3, 3, MASK_GEM);
+        i += 1;
+    }
+    i = 0;
+    while i < s.bullets.Len() {
+        let b = s.bullets.Get(i as int32);
+        let bx = (b.x as int64) - s.cam_x - 1;
+        let by = (b.y as int64) - s.cam_y - 1;
+        mask_box(mask, s.w, s.h, bx, by, 2, 2, MASK_BULLET);
+        i += 1;
+    }
+    i = 0;
+    while i < s.enemies.Len() {
+        let e = s.enemies.Get(i as int32);
+        let ex = (e.x as int64) - s.cam_x - 3;
+        let ey = (e.y as int64) - s.cam_y - 3;
+        mask_disc(mask, s.w, s.h, ex + 3, ey + 2, 4, MASK_ENEMY);
+        mask_box(mask, s.w, s.h, ex, ey + 5, 6, 3, MASK_ENEMY);
+        i += 1;
+    }
+    let pcx = (s.px as int64) - s.cam_x - 3;
+    let pcy = (s.py as int64) - s.cam_y - 3;
+    mask_disc(mask, s.w, s.h, pcx + 3, pcy + 2, 5, MASK_PLAYER);
+    mask_box(mask, s.w, s.h, pcx, pcy + 6, 6, 4, MASK_PLAYER);
+
+    let outline = AnimeOutline(f, mask, p);
+
+    var seen: List<int64> = List.New();
+    var ti: int64 = 0;
+    while ti < LEVELS { seen.Push(0); ti += 1; }
+    var tone = new AnimeToneTracker { seen: seen };
+    i = 0;
+    while i < s.gems.Len() {
+        let g = s.gems.Get(i as int32);
+        shade_small(f, mask, s.w, s.h,
+            (g.x as int64) - s.cam_x - 1, (g.y as int64) - s.cam_y - 1,
+            3, 3, MASK_GEM, p, tone);
+        i += 1;
+    }
+    i = 0;
+    while i < s.bullets.Len() {
+        let b = s.bullets.Get(i as int32);
+        shade_small(f, mask, s.w, s.h,
+            (b.x as int64) - s.cam_x - 1, (b.y as int64) - s.cam_y - 1,
+            2, 2, MASK_BULLET, p, tone);
+        i += 1;
+    }
+    i = 0;
+    while i < s.enemies.Len() {
+        let e = s.enemies.Get(i as int32);
+        var shift: int64 = 0;
+        if e.kind == 1 { shift = -1; }
+        if e.kind == 2 { shift = 1; }
+        shade_qchar(f, mask, s.w, s.h,
+            (e.x as int64) - s.cam_x, (e.y as int64) - s.cam_y,
+            4, MASK_ENEMY, p, shift, tone);
+        draw_face(f, (e.x as int64) - s.cam_x, (e.y as int64) - s.cam_y, 4, p, false);
+        i += 1;
+    }
+    shade_qchar(f, mask, s.w, s.h, pcx + 3, pcy + 3, 5, MASK_PLAYER, p, 0, tone);
+    draw_face(f, pcx + 3, pcy + 3, 5, p, s.hp_ratio > 0.3);
+
+    draw_speedlines(f, s, p);
+    draw_particles(f, s, p);
+    draw_hud(f, s, p);
+
+    f.levels = tone_count(tone);
+    f.outline_pixels = outline;
+    f.palette_name = p.name;
+    finalize(f);
+    return f;
+}
+
+// ---------------------------------------------------------------------------
+// Pure PNG encoder (stored DEFLATE). Returns bytes 0..255, never touches fs.
+// ---------------------------------------------------------------------------
+
+fn bit_and8(a: int64, b: int64) -> int64 {
+    var out: int64 = 0;
+    var p: int64 = 1;
+    var i: int64 = 0;
+    while i < 8 {
+        if a / p % 2 == 1 && b / p % 2 == 1 { out = out + p; }
+        p = p * 2;
+        i += 1;
+    }
+    return out;
+}
+
+fn xor8_raw(a: int64, b: int64) -> int64 {
+    var x = a % 256;
+    var y = b % 256;
+    if x < 0 { x = x + 256; }
+    if y < 0 { y = y + 256; }
+    return x + y - 2 * bit_and8(x, y);
+}
+
+fn build_xor_table() -> List<int64> {
+    var t: List<int64> = List.New();
+    var a: int64 = 0;
+    while a < 256 {
+        var b: int64 = 0;
+        while b < 256 { t.Push(a + b - 2 * bit_and8(a, b)); b += 1; }
+        a += 1;
+    }
+    return t;
+}
+
+fn xor8_table(t: List<int64>, a: int64, b: int64) -> int64 {
+    var x = a % 256;
+    var y = b % 256;
+    if x < 0 { x = x + 256; }
+    if y < 0 { y = y + 256; }
+    return t.Get((x * 256 + y) as int32);
+}
+
+fn xor32_table(t: List<int64>, a: int64, b: int64) -> int64 {
+    let r0 = xor8_table(t, a % 256, b % 256);
+    let r1 = xor8_table(t, a / 256 % 256, b / 256 % 256);
+    let r2 = xor8_table(t, a / 65536 % 256, b / 65536 % 256);
+    let r3 = xor8_table(t, a / 16777216 % 256, b / 16777216 % 256);
+    return r3 * 16777216 + r2 * 65536 + r1 * 256 + r0;
+}
+
+fn adler32(data: List<int64>) -> int64 {
+    var a: int64 = 1;
+    var b: int64 = 0;
+    var i: int64 = 0;
+    while i < data.Len() {
+        a = (a + data.Get(i as int32)) % 65521;
+        b = (b + a) % 65521;
+        i += 1;
+    }
+    return b * 65536 + a;
+}
+
+fn crc_entry(index: int64, t: List<int64>) -> int64 {
+    var c = index;
+    var k: int64 = 0;
+    while k < 8 {
+        if c % 2 == 1 { c = xor32_table(t, c / 2, 3988292384); }
+        else { c = c / 2; }
+        k += 1;
+    }
+    return c;
+}
+
+fn build_crc_table(t: List<int64>) -> List<int64> {
+    var tab: List<int64> = List.New();
+    var n: int64 = 0;
+    while n < 256 { tab.Push(crc_entry(n, t)); n += 1; }
+    return tab;
+}
+
+fn crc32_of(data: List<int64>, t: List<int64>, ctab: List<int64>) -> int64 {
+    var c: int64 = 4294967295;
+    var i: int64 = 0;
+    while i < data.Len() {
+        let idx = xor32_table(t, c, data.Get(i as int32)) % 256;
+        c = xor32_table(t, ctab.Get(idx as int32), c / 256);
+        i += 1;
+    }
+    return xor32_table(t, c, 4294967295);
+}
+
+fn u32_bytes(v: int64, out: List<int64>) {
+    var x = v % 4294967296;
+    if x < 0 { x = x + 4294967296; }
+    out.Push(x / 16777216);
+    out.Push(x / 65536 % 256);
+    out.Push(x / 256 % 256);
+    out.Push(x % 256);
+}
+
+fn chunk(kind: List<int64>, data: List<int64>, out: List<int64>, t: List<int64>, ctab: List<int64>) {
+    u32_bytes(data.Len(), out);
+    var body: List<int64> = List.New();
+    var k: int64 = 0;
+    while k < 4 { body.Push(kind.Get(k as int32)); k += 1; }
+    var i: int64 = 0;
+    while i < data.Len() { body.Push(data.Get(i as int32)); i += 1; }
+    var j: int64 = 0;
+    while j < body.Len() { out.Push(body.Get(j as int32)); j += 1; }
+    u32_bytes(crc32_of(body, t, ctab), out);
+}
+
+fn zlib_stored(raw: List<int64>) -> List<int64> {
+    var out: List<int64> = List.New();
+    out.Push(120);
+    out.Push(1);
+    var offset: int64 = 0;
+    let total = raw.Len();
+    while offset < total {
+        var len = total - offset;
+        if len > 65535 { len = 65535; }
+        if offset + len >= total { out.Push(1); }
+        else { out.Push(0); }
+        out.Push(len % 256);
+        out.Push(len / 256);
+        let nlen = 65535 - len;
+        out.Push(nlen % 256);
+        out.Push(nlen / 256);
+        var i: int64 = 0;
+        while i < len { out.Push(raw.Get((offset + i) as int32)); i += 1; }
+        offset = offset + len;
+    }
+    u32_bytes(adler32(raw), out);
+    return out;
+}
+
+fn tag(name: string) -> List<int64> {
+    var out: List<int64> = List.New();
+    var i: int64 = 0;
+    while i < name.Len() {
+        let ch = name.Substr(i as int32, 1);
+        let alpha = "abcdefghijklmnopqrstuvwxyz";
+        out.Push(alpha.IndexOf(ch) + 97);
+        i += 1;
+    }
+    return out;
+}
+
+pub fn AnimePngEncode(f: AnimeFrame) -> List<int64> {
+    let t = build_xor_table();
+    let ctab = build_crc_table(t);
+    var raw: List<int64> = List.New();
+    var y: int64 = 0;
+    while y < f.h {
+        raw.Push(0);
+        var x: int64 = 0;
+        while x < f.w {
+            let base = (y * f.w + x) * 3;
+            raw.Push(chan_r(f.rgb.Get(base as int32)) % 256);
+            raw.Push(chan_g(f.rgb.Get((base + 1) as int32)) % 256);
+            raw.Push(chan_b(f.rgb.Get((base + 2) as int32)) % 256);
+            x += 1;
+        }
+        y += 1;
+    }
+
+    var ihdr: List<int64> = List.New();
+    u32_bytes(f.w, ihdr);
+    u32_bytes(f.h, ihdr);
+    ihdr.Push(8); ihdr.Push(2); ihdr.Push(0); ihdr.Push(0); ihdr.Push(0);
+
+    var sig: List<int64> = List.New();
+    sig.Push(137); sig.Push(80); sig.Push(78); sig.Push(71);
+    sig.Push(13); sig.Push(10); sig.Push(26); sig.Push(10);
+
+    var out: List<int64> = List.New();
+    var i: int64 = 0;
+    while i < 8 { out.Push(sig.Get(i as int32)); i += 1; }
+    chunk(tag("ihdr"), ihdr, out, t, ctab);
+    chunk(tag("idat"), zlib_stored(raw), out, t, ctab);
+    var empty: List<int64> = List.New();
+    chunk(tag("iend"), empty, out, t, ctab);
+    return out;
+}

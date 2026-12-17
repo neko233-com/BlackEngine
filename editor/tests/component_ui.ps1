@@ -1,13 +1,13 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # HWND-only component actions. -Players compares all exports against a
 # separate world-space reference and never installs anything.
-param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../../BlackEngine",[switch]$Players)
+param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..",[switch]$Players)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $root=(Get-Item -LiteralPath "$PSScriptRoot/..").FullName
 $Engine=(Get-Item -LiteralPath $Engine).FullName
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $out=[IO.Directory]::CreateDirectory("$root/build/component-ui-$([guid]::NewGuid().ToString('N'))").FullName
 "Component evidence: $out"
 $app="$out/组件 QA"
@@ -28,9 +28,8 @@ Push-Location -LiteralPath $root
 try {
     $env:WANG_EXE=$Wang
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/profile").FullName
-    & $Wang build-bin tests/component_ui.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) { throw 'Cannot compile native component UI test' }
-    Copy-Item -Recurse -LiteralPath "$root/../wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Invoke-BeProcess $Wang @('build-bin','tests/component_ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Copy-Item -Recurse -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
     & "$Engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $app
     if ($LASTEXITCODE) { throw 'Cannot create disposable gameplay project' }
     foreach ($path in $app,"$app/assets",$scene) {

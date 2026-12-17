@@ -1,4 +1,4 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # No editor, player, HWND probe, project generation or installation.
 param([switch]$Full,[string]$Wang=$env:WANG_EXE)
 
@@ -17,30 +17,19 @@ document empty_structure empty_view game_aspects game_frames group_drag group_ma
 inspector_rules inspector-search journal keyboard_bindings layouts lens linked_debug local marquee material_catalog
 material_values move_handles network-duo pad_data pad_editor parent_data parent_snap particle_preview particles
 perf_stream perspective_lenses play_reload piercing plane_handles post_settings rig_panel rig_stage row_drag row_edits scene
-script_ide selection shot_gizmo shot snap_panel snapping_handles snapping structure surface_assets toolbar visibility
+script_ide selection shot_gizmo shot snap_panel snapping_handles snapping structure stylesheet flex surface_assets toolbar visibility
 "@ -split '\s+'
 
 function Run-Unit([string]$target,[string]$backend) {
-    $si=[Diagnostics.ProcessStartInfo]::new($Wang)
-    $si.WorkingDirectory=$root
-    $si.UseShellExecute=$false
-    $si.CreateNoWindow=$true
-    $si.WindowStyle='Hidden'
-    $si.RedirectStandardOutput=$true
-    $si.RedirectStandardError=$true
-    $si.Environment['LOCALAPPDATA']="$out/profile"
-    foreach($arg in 'test',$target,'--strict','-j','4'){ $si.ArgumentList.Add($arg) }
-    if($backend -eq 'native'){ $si.ArgumentList.Add('--native') }
-    $proc=[Diagnostics.Process]::Start($si)
+    $arguments=@('test',$target,'--strict','-j','4')
+    if($backend -eq 'native'){ $arguments+='--native' }
+    $previous=$env:LOCALAPPDATA
+    Push-Location -LiteralPath $root
     try {
-        $stdout=$proc.StandardOutput.ReadToEndAsync()
-        $stderr=$proc.StandardError.ReadToEndAsync()
-        $proc.WaitForExit()
-        $text=$stdout.GetAwaiter().GetResult()
+        $env:LOCALAPPDATA="$out/profile"
         $log="$out/$backend.log"
-        Add-Content -LiteralPath $log -Value "[$target] exit=$($proc.ExitCode)"
-        Add-Content -LiteralPath $log -Value $text
-        Add-Content -LiteralPath $log -Value $stderr.GetAwaiter().GetResult()
+        Add-Content -LiteralPath $log -Value "[$target]"
+        $text=(Invoke-BeProcess $Wang $arguments 900 | Tee-Object -FilePath $log -Append) -join [Environment]::NewLine
         if($backend -eq 'native'){
             if($text -notmatch '(?m)^native: (\d+) passed, (\d+) failed, (\d+) unsupported, (\d+) file\(s\)\s*\z'){
                 throw "Missing native result: $target"
@@ -58,16 +47,19 @@ function Run-Unit([string]$target,[string]$backend) {
             $report.failed+=[int]$Matches[3]
             if($Matches[1] -ne $Matches[4]){throw "Incomplete interpreter result: $target"}
         }
-        if($proc.ExitCode -or [int]$Matches[1] -eq 0 -or $report.failed -or $report.skipped -or $report.unsupported){
+        if([int]$Matches[1] -eq 0 -or $report.failed -or $report.skipped -or $report.unsupported){
             throw "Incomplete $backend run: $target"
         }
-    } finally { $proc.Dispose() }
+    } finally {
+        $env:LOCALAPPDATA=$previous
+        Pop-Location
+    }
 }
 
 try {
     [void][IO.Directory]::CreateDirectory("$out/profile")
-    if(!$Wang){ $Wang="$root/../wang/target/release/wang.exe" }
-    $Wang=(Get-Item -LiteralPath $Wang).FullName
+    . "$PSScriptRoot/resolve-compiler.ps1"
+    $Wang=Resolve-EditorCompiler $Wang
     if((Get-Content -LiteralPath "$root/wang.toml" -Raw) -match '(?m)^\s*\[\s*build\b' -or
         (Test-Path -LiteralPath "$root/tests/wang.toml")){throw 'Review package lifecycle hooks before testing'}
     $targets=@('tests/scene.test.wang','tests/perspective_lenses.test.wang','tests/shot.test.wang')

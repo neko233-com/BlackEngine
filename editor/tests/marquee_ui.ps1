@@ -1,11 +1,11 @@
-#requires -Version 7.5
-param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../../BlackEngine",[switch]$AllowForeground)
+#requires -Version 7.7
+param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..",[switch]$AllowForeground)
 $ErrorActionPreference='Stop'
 & "$PSScriptRoot/require-foreground.ps1" -AllowForeground:$AllowForeground
 Set-StrictMode -Version Latest
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $Engine=(Get-Item -LiteralPath $Engine).FullName
 $out=[IO.Directory]::CreateDirectory("$root/build/marquee-$([guid]::NewGuid().ToString('N'))").FullName
 $project="$out/框选 QA"
@@ -40,9 +40,8 @@ function Sample([string]$name,[int]$left,[int]$top,[int]$right,[int]$bottom,[int
 }
 Push-Location -LiteralPath $root
 try {
-    & $Wang build-bin tests/marquee_ui.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) { throw 'Native marquee probe build failed' }
-    Copy-Item -Recurse -LiteralPath "$root/../wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Invoke-BeProcess $Wang @('build-bin','tests/marquee_ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Copy-Item -Recurse -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
     & "$Engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $project
     if ($LASTEXITCODE) { throw 'Disposable project creation failed' }
     [IO.File]::WriteAllText("$project/.editor-disposable",'yes')

@@ -1,4 +1,4 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # Catalog, Hub and agent CLI share one implementation. No execution on List/Create.
 [CmdletBinding()]
 param(
@@ -22,29 +22,69 @@ if ($PSBoundParameters.ContainsKey('ApplicationId')) {
     $identityOptions.ApplicationId = $ApplicationId
 }
 $engine = Split-Path $PSScriptRoot
-. "$PSScriptRoot/wang.ps1"
 $catalog = Get-Content -LiteralPath "$engine/templates/catalog.json" -Raw | ConvertFrom-Json -DateKind String
-if ($catalog.format -cne 'blackengine.templates/1') { throw 'Unsupported catalog' }
+if ($catalog.format -cne 'blackengine.templates/1' -or ($catalog.templates.id -join ',') -cne 'demo2d,demo3d') {
+    throw 'Unsupported catalog'
+}
+# Pin both provenance and the exact file allowlist independently of catalog metadata.
+$pins = @{
+    demo2d = @{
+        revision = 'f60e3906d08d3048f8e6c15f2a6c6b5b81b81edd'
+        manifest = '6A6CC1B6B264C432B4CFE8D23361C475F52D128E0288D0480B98B741F172D753'
+    }
+    demo3d = @{
+        revision = 'f9b541a406c63b11ec42c9849e5071852d42b26f'
+        manifest = 'F1682637C5460289EBA084C0DCA26AE83CEC733710E45F0616F0933C3EFF7068'
+    }
+}
+function Read-TemplateBytes([string]$File,[string]$Digest) {
+    $item = Get-Item -LiteralPath $File -Force
+    if ($item.PSIsContainer -or $item.Length -gt 4MB -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Expected a regular template file: $File"
+    }
+    $bytes = [IO.File]::ReadAllBytes($item.FullName)
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) -cne $Digest) {
+        throw "Template integrity check failed: $File"
+    }
+    return ,$bytes
+}
+function Copy-TemplateSource([string]$Key,[string]$Destination) {
+    $base = "$engine/templates/sources"
+    $source = "$base/$Key"
+    foreach ($dir in "$engine/templates",$base,$source,"$source/docs","$source/src","$source/tests") {
+        if (![IO.Directory]::Exists($dir) -or [IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Expected a local template directory: $dir"
+        }
+    }
+    $manifest = Read-TemplateBytes "$base/$Key.sha256" $pins[$Key].manifest
+    foreach ($line in [Text.Encoding]::UTF8.GetString($manifest).TrimEnd([char]10).Split([char]10)) {
+        if ($line -cnotmatch '\A([A-F0-9]{64})  ((?:src|docs|tests)/[a-zA-Z0-9_-]+\.(?:wang|test\.wang|md)|README\.md|wang\.toml)\z') {
+            throw "Unexpected template entry: $line"
+        }
+        $relative = $Matches[2]
+        $bytes = Read-TemplateBytes "$source/$relative" $Matches[1]
+        if ($Destination) {
+            $target = "$Destination/$relative"
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+            # Publish exactly the bytes verified above. Ignore any unlisted files.
+            [IO.File]::WriteAllBytes($target,$bytes)
+        }
+    }
+}
 function Get-Template($row) {
+    if ($row.id -cnotin 'demo2d','demo3d' -or $row.source -cne "templates/sources/$($row.id)" -or
+        $row.revision -cne $pins[$row.id].revision) { throw 'Invalid template record' }
     $source = [IO.Path]::GetFullPath($row.source,$engine)
     $preview = "$engine/templates/previews/$($row.id).png"
-    if ($row.source -cnotmatch '^demos/BlackEngine-Demo[23]D$' -or $row.id -cnotin 'demo2d','demo3d' -or
-        $row.revision -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid template record' }
-    $ready = [IO.File]::Exists($preview) -and [IO.File]::Exists("$source/.git") -and
-        [IO.File]::Exists("$source/wang.toml") -and (Get-Command git -CommandType Application -ErrorAction Ignore)
-    if ($ready) {
-        $pin = & git -C $engine ls-files --stage -- $row.source
-        $ready = !$LASTEXITCODE -and $pin -cmatch "^160000 $($row.revision) 0\s"
-        if ($ready) {
-            & git -C $source cat-file -e "$($row.revision)^{commit}" 2>$null
-            $ready = !$LASTEXITCODE
-        }
+    $ready = [IO.File]::Exists($preview)
+    if ($Action -eq 'List' -and $ready) {
+        try { Copy-TemplateSource $row.id } catch { Write-Verbose $_.Exception.Message; $ready = $false }
     }
     [ordered]@{id=$row.id;name=$row.name;description=$row.description;revision=$row.revision
         source=$source;preview=[IO.Path]::GetFullPath($preview);available=[bool]$ready}
 }
 function New-TemplateProject($Template,[string]$Path) {
-    if (!$Template.available) { throw 'Initialize the pinned demo first: git -c submodule.recurse=false submodule update --init -- demos/BlackEngine-Demo2D demos/BlackEngine-Demo3D' }
+    if (!$Template.available) { throw "Missing preview for template $($Template.id)" }
     $name = [IO.Path]::GetFileName($Path)
     $parent = [IO.Path]::GetDirectoryName($Path)
     if (!$parent -or ![IO.Directory]::Exists($parent)) { throw 'Choose an existing project parent folder' }
@@ -52,8 +92,9 @@ function New-TemplateProject($Template,[string]$Path) {
         $name -match '[. ]$|^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)') { throw 'Invalid project name' }
     if ([IO.Path]::Exists($Path)) { throw "Destination already exists: $Path" }
     $relative = [IO.Path]::GetRelativePath($engine,$Path).Replace('\','/')
-    if (![IO.Path]::IsPathRooted($relative) -and $relative -notlike '../*' -and $relative -notlike 'build/*') {
-        throw 'Create projects outside the engine and its demo submodules'
+    $testRun = $relative -cmatch '^(\.wang-tmp/be-guard/run-[a-f0-9]{32})/' -and [IO.File]::Exists("$engine/$($Matches[1])/.be-owner")
+    if (!$testRun -and ![IO.Path]::IsPathRooted($relative) -and $relative -notlike '../*' -and $relative -notlike 'build/*') {
+        throw 'Create projects outside the engine source tree'
     }
     $ancestor = [IO.DirectoryInfo]::new($parent)
     while ($ancestor) {
@@ -64,19 +105,7 @@ function New-TemplateProject($Template,[string]$Path) {
     $staging = Join-Path $parent ('.be-create-'+[guid]::NewGuid().ToString('N'))
     $tmp = New-Item -Path $staging -ItemType Directory
     try {
-        $archive = "$staging/source.zip"
-        # Read just the pinned object, never the developer's working tree, branch, or build/ directory.
-        $items = & git -C $Template.source ls-tree -r $Template.revision -- src tests docs wang.toml README.md
-        if ($LASTEXITCODE -or !$items) { throw 'Cannot inspect demo commit' }
-        foreach ($entry in $items) {
-            if ($entry -cnotmatch '^100644 blob [a-f0-9]{40}\t(?:(?:src|docs|tests)/[a-zA-Z0-9_-]+\.(?:wang|test\.wang|md)|README\.md|wang\.toml)$') {
-                throw "Unexpected file in demo tree: $entry"
-            }
-        }
-        & git -C $Template.source archive --format=zip "--output=$archive" $Template.revision -- src tests docs wang.toml README.md
-        if ($LASTEXITCODE) { throw 'Demo export failed' }
-        [IO.Compression.ZipFile]::ExtractToDirectory($archive,$staging)
-        [IO.File]::Delete($archive)
+        Copy-TemplateSource $Template.id $staging
         if (![IO.File]::Exists("$staging/src/main.wang")) { throw 'Missing template entry' }
         & "$engine/templates/prepare.ps1" -Stage $staging -Id $Template.id
         $assets = [IO.Directory]::CreateDirectory("$staging/assets").FullName
@@ -174,15 +203,15 @@ if ($Action -eq 'Info') {
     } | ConvertTo-Json -Depth 4 -Compress
     return
 }
+. "$PSScriptRoot/wang.ps1"
 $wang = Get-Wang
 Push-Location -LiteralPath $path
 try {
     function Invoke-Wang([string[]]$Arguments) {
-        & $wang @Arguments | ForEach-Object {
+        Invoke-BeProcess $wang $Arguments 600 | ForEach-Object {
             if ($_ -match '^native: .*\b[1-9]\d* unsupported\b') { throw "Incomplete native suite: $_" }
             $_
         }
-        if ($LASTEXITCODE) { throw "Wang $($Arguments[0]) failed ($LASTEXITCODE)" }
     }
     if ($Action -eq 'Check') {
         if ($gameEntry) { $null = & "$engine/tools/player-identity.ps1" -Project $path }
@@ -199,17 +228,16 @@ try {
         [void][IO.Directory]::CreateDirectory("$path/build/shots")
         # Demo3D's tests read pre-existing frames. Produce fresh ones in an
         # isolated working directory, never use files tracked in the demo.
-        $work = [IO.Directory]::CreateTempSubdirectory('be-replay-')
+        $work = New-BeRunCache
         try {
-            $dest = $work.FullName
+            $dest = [IO.Directory]::CreateDirectory("$($work.FullName)/replay").FullName
             Invoke-Wang @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',$dest)
             $exe = @(Get-ChildItem -LiteralPath $dest -Filter '*.exe' -File)
             if ($exe.Count -ne 1) { throw 'Expected one native replay executable' }
             [void][IO.Directory]::CreateDirectory("$dest/build/shots")
             Push-Location -LiteralPath $dest
             try {
-                & $exe[0].FullName
-                if ($LASTEXITCODE) { throw "Replay failed: $LASTEXITCODE" }
+                Invoke-BeProcess $exe[0].FullName @() 600
             } finally { Pop-Location }
             $shots = foreach ($tag in 'start','mid','end') { "$($meta.template)-$tag.png" }
             & node "$PSScriptRoot/check-replay.mjs" "$dest/build/shots" $meta.template
@@ -218,11 +246,7 @@ try {
                 [IO.File]::Move("$dest/build/shots/$shot","$path/build/shots/$shot",$true)
             }
         } finally {
-            $actual = Get-Item -LiteralPath $work.FullName
-            if ($actual.Parent.FullName -eq [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath()) -and
-                $actual.Name.StartsWith('be-replay-') -and !$actual.LinkType) {
-                Remove-Item -LiteralPath $actual.FullName -Recurse -Force
-            }
+            Close-BeRunCache $work
         }
         if ($Action -eq 'Test') {
             Invoke-Wang @('test','tests','-j','1')
@@ -237,15 +261,8 @@ try {
     $game = "$path/build/player/Game.exe"
     [void][IO.Directory]::CreateDirectory("$path/build/player")
     & "$PSScriptRoot/demo-player/build.ps1" -Project $path -Id $meta.template -OutFile $game -Verify:($Action -eq 'Verify')
-    if ($LASTEXITCODE -or ![IO.File]::Exists($game)) { throw 'Game build failed' }
+    if (![IO.File]::Exists($game)) { throw 'Game build failed' }
     if ($Action -eq 'Play') {
-        $start = [Diagnostics.ProcessStartInfo]::new($game)
-        $start.WorkingDirectory = $path
-        $start.UseShellExecute = $false
-        $process = [Diagnostics.Process]::Start($start)
-        try {
-            $process.WaitForExit()
-            if ($process.ExitCode) { throw "Game exited with status $($process.ExitCode)" }
-        } finally { $process.Dispose() }
+        Invoke-BeProcess $game @() 28800
     }
 } finally { Pop-Location }

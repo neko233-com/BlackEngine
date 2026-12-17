@@ -1,9 +1,9 @@
-#requires -Version 7.5
-param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../../BlackEngine")
+#requires -Version 7.7
+param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..")
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
-if (!$Wang) { $Wang="$PSScriptRoot/../../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
 $out=[IO.Directory]::CreateDirectory("$root/build/pad-storage-$([guid]::NewGuid().ToString('N'))").FullName
 "Evidence: $out"
@@ -13,8 +13,7 @@ $written='{"format":"be.gamepad/1","south":0,"east":64,"rt":18}'
 $name='gamepad.settings.json'
 Push-Location -LiteralPath $root
 try {
-    & $Wang build-bin tests/pad_storage.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) { throw 'Native gamepad storage probe build failed' }
+    Invoke-BeProcess $Wang @('build-bin','tests/pad_storage.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
 } finally { Pop-Location }
 
 function New-Game($Label) {

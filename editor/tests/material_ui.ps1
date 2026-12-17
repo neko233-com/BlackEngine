@@ -1,12 +1,12 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # Two hidden native sessions, one fresh project. -Players exports, never installs.
-param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../../BlackEngine",[switch]$Players)
+param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..",[switch]$Players)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $root=(Get-Item -LiteralPath "$PSScriptRoot/..").FullName
 $Engine=(Get-Item -LiteralPath $Engine).FullName
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $out=[IO.Directory]::CreateDirectory("$root/build/material-ui-$([guid]::NewGuid().ToString('N'))").FullName
 "Material evidence: $out"
 $app="$out/材质 QA"
@@ -194,9 +194,8 @@ Push-Location -LiteralPath $root
 $oldWang=$env:WANG_EXE
 try {
     $env:WANG_EXE=$Wang
-    & $Wang build-bin tests/material_ui.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) { throw 'Cannot compile material UI test' }
-    Copy-Item -Recurse -LiteralPath "$root/../wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Invoke-BeProcess $Wang @('build-bin','tests/material_ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Copy-Item -Recurse -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
     & "$Engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $app
     if ($LASTEXITCODE) { throw 'Cannot create disposable gameplay project' }
     foreach ($path in $app,"$app/assets",$scene) {

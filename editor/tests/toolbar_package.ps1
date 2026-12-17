@@ -1,4 +1,4 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # Extract the repository's current MSI with WiX; do not run Windows Installer.
 param([switch]$AllowForeground, [string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
@@ -7,9 +7,9 @@ if ($AllowForeground -and ([Console]::IsInputRedirected -or (Read-Host 'Open tem
 }
 Set-StrictMode -Version Latest
 $root=(Get-Item -LiteralPath "$PSScriptRoot/..").FullName
-$engine=(Get-Item -LiteralPath "$root/../BlackEngine").FullName
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$wang=(Get-Item -LiteralPath $Wang).FullName
+$engine=(Get-Item -LiteralPath "$root/..").FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $wix="$engine/build/wix5/wix.exe"
 if (!(Test-Path -LiteralPath $wix)) { $wix=(Get-Command wix.exe -CommandType Application).Source }
 if ((& $wix --version) -notmatch '^5\.') { throw 'WiX 5 required' }
@@ -63,7 +63,7 @@ function Check([string]$id,[string]$path,[string]$reference) {
 }
 foreach ($item in $runtime.GetEnumerator()) {
     $ref=if ($item.Key -ceq 'EditorExe') { "$root/dist/$exe" }
-         else { "$root/../wang-gui/fonts/private/$([IO.Path]::GetFileName($item.Value))" }
+         else { "$root/../packages/wang-gui/fonts/private/$([IO.Path]::GetFileName($item.Value))" }
     Check $item.Key $item.Value $ref
 }
 foreach ($item in $example.GetEnumerator()) {

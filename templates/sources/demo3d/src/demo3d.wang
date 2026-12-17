@@ -1,0 +1,263 @@
+// Demo3D — deterministic gameplay + anime (cel) rendering wiring.
+//
+// Gameplay stays a pure (state, input, dt) function; rendering is delegated to
+// src/anime3d.wang (software raster, no GPU / FFI, no wall clock / random).
+// No module globals; AnimeScene is a plain snapshot -> no circular imports.
+
+import "anime3d.wang" as anime;
+import "frame.wang" as frame;
+import "image_io.wang" as image_io;
+
+@version("1")
+
+let SHOT_W: int64 = 96;
+let SHOT_H: int64 = 72;
+let DT: float64 = 0.016666666666666666;
+
+pub class Input { dx: float64; dz: float64; orbit: float64; action: bool; }
+pub class Target { x: float64; y: float64; z: float64; taken: bool; }
+pub class State {
+    t: float64;
+    yaw: float64;
+    cam_yaw: float64;
+    px: float64;
+    py: float64;
+    pz: float64;
+    score: int64;
+    flash: float64;
+    targets: List<Target>;
+}
+pub class Demo3DReport {
+    frames: int64;
+    score: int64;
+    triangles: int64;
+    hash_stable: bool;
+    hashes: List<int64>;
+    paths: List<string>;
+    palette_a: string;
+    palette_b: string;
+    toon_bands: int64;
+    outline_pixels: int64;
+    spark_pixels: int64;
+    rim_faces: int64;
+    spec_faces: int64;
+    palette_hash_changed: bool;
+}
+
+pub fn input(dx: float64, dz: float64, orbit: float64, action: bool) -> Input {
+    return new Input { dx: dx, dz: dz, orbit: orbit, action: action };
+}
+pub fn neutral_input() -> Input { return input(0.0, 0.0, 0.0, false); }
+
+pub fn initial_state() -> State {
+    var ts: List<Target> = List.New();
+    ts.Push(new Target { x: 2.2, y: 0.55, z: 0.0, taken: false });
+    ts.Push(new Target { x: -2.2, y: 0.55, z: 0.8, taken: false });
+    ts.Push(new Target { x: 0.0, y: 0.55, z: -2.4, taken: false });
+    return new State {
+        t: 0.0, yaw: 0.0, cam_yaw: 0.0,
+        px: 0.0, py: 0.55, pz: 0.0,
+        score: 0, flash: 0.0, targets: ts
+    };
+}
+
+fn clone_state(s: State) -> State {
+    var ts: List<Target> = List.New();
+    var i: int64 = 0;
+    while i < s.targets.Len() {
+        let old = s.targets.Get(i as int32);
+        ts.Push(new Target { x: old.x, y: old.y, z: old.z, taken: old.taken });
+        i += 1;
+    }
+    return new State {
+        t: s.t, yaw: s.yaw, cam_yaw: s.cam_yaw,
+        px: s.px, py: s.py, pz: s.pz,
+        score: s.score, flash: s.flash, targets: ts
+    };
+}
+
+// Pure state transition. dx/dz are world-X / world-Z drive (map keys in the
+// README); orbit turns the camera; action attempts a pickup within 0.95 units.
+pub fn step(s: State, inp: Input, dt: float64) -> State {
+    let n = clone_state(s);
+    n.t = s.t + dt;
+    n.yaw = s.yaw + dt * 1.1;
+    n.cam_yaw = s.cam_yaw + inp.orbit * dt * 1.6;
+    n.px = wm_clamp(s.px + inp.dx * 4.8 * dt, -3.1, 3.1);
+    n.pz = wm_clamp(s.pz + inp.dz * 4.8 * dt, -3.1, 3.1);
+    n.py = 0.55 + 0.07 * Math.Sin(n.t * 3.0);
+    if s.flash > 0.0 {
+        n.flash = s.flash - dt;
+        if n.flash < 0.0 { n.flash = 0.0; }
+    }
+    if inp.action {
+        var i: int64 = 0;
+        while i < n.targets.Len() {
+            let tg = n.targets.Get(i as int32);
+            if tg.taken == false {
+                let ddx = n.px - tg.x;
+                let ddz = n.pz - tg.z;
+                let dist = Math.Sqrt(ddx * ddx + ddz * ddz);
+                if dist < 0.95 {
+                    tg.taken = true;
+                    n.score += 1;
+                    n.flash = 0.5;
+                }
+            }
+            i += 1;
+        }
+    }
+    return n;
+}
+
+fn wm_clamp(v: float64, lo: float64, hi: float64) -> float64 {
+    if v < lo { return lo; }
+    if v > hi { return hi; }
+    return v;
+}
+
+pub fn drive(s: State, count: int64, inp: Input, dt: float64) -> State {
+    var cur = s;
+    var i: int64 = 0;
+    while i < count {
+        cur = step(cur, inp, dt);
+        i += 1;
+    }
+    return cur;
+}
+
+// Plain data bridge: gameplay State -> renderer AnimeScene. No import back.
+pub fn to_anime_scene(st: State) -> anime.AnimeScene {
+    var ts: List<anime.AnimeTarget> = List.New();
+    var i: int64 = 0;
+    while i < st.targets.Len() {
+        let t = st.targets.Get(i as int32);
+        ts.Push(new anime.AnimeTarget { x: t.x, y: t.y, z: t.z, taken: t.taken });
+        i += 1;
+    }
+    return new anime.AnimeScene {
+        t: st.t, yaw: st.yaw, camYaw: st.cam_yaw,
+        px: st.px, py: st.py, pz: st.pz,
+        score: st.score, flash: st.flash, targets: ts
+    };
+}
+
+// Software anime render into caller-owned image + stats.
+pub fn render(img: frame.Image, st: State, stats: frame.Stats) {
+    anime.Anime3DRender(img, to_anime_scene(st), stats,
+        anime.Anime3DPalette(0), anime.Anime3DOutline(true, 1));
+}
+
+// The three evidence states: start, rotated/moved, target collected.
+pub fn scenario_states() -> List<State> {
+    let s0 = initial_state();
+    let s1 = drive(s0, 24, input(1.0, 0.0, 0.5, false), DT);
+    let s2pre = drive(s1, 4, input(0.0, 0.0, 0.3, false), DT);
+    let s2 = step(s2pre, input(0.0, 0.0, 0.0, true), DT);
+    var states: List<State> = List.New();
+    states.Push(s0); states.Push(s1); states.Push(s2);
+    return states;
+}
+
+// Renders three deterministic states twice, dumps three PNGs, and reports.
+pub fn run_demo(verbose: bool) -> Demo3DReport {
+    let states = scenario_states();
+    let s2 = states.Get(2 as int32);
+    var names: List<string> = List.New();
+    names.Push("start"); names.Push("mid"); names.Push("end");
+
+    let pal_a = anime.Anime3DPalette(0);
+    let pal_b = anime.Anime3DPalette(1);
+    let outline = anime.Anime3DOutline(true, 1);
+
+    var hashes: List<int64> = List.New();
+    var hashes2: List<int64> = List.New();
+    var paths: List<string> = List.New();
+    var total_triangles: int64 = 0;
+    var pass: int64 = 0;
+    while pass < 2 {
+        var k: int64 = 0;
+        while k < states.Len() {
+            let img = frame.image_new(SHOT_W, SHOT_H);
+            let stt = frame.stats_new();
+            let scene = to_anime_scene(states.Get(k as int32));
+            anime.Anime3DRender(img, scene, stt, pal_a, outline);
+            let h = frame.frame_hash(img);
+            if pass == 0 {
+                total_triangles += stt.triangles;
+                hashes.Push(h);
+                let path = "build/shots/demo3d-" + names.Get(k as int32) + ".png";
+                paths.Push(path);
+                image_io.save_png(img, path);
+            } else {
+                hashes2.Push(h);
+            }
+            k += 1;
+        }
+        pass += 1;
+    }
+
+    var stable = true;
+    var j: int64 = 0;
+    while j < hashes.Len() {
+        if hashes.Get(j as int32) != hashes2.Get(j as int32) { stable = false; }
+        j += 1;
+    }
+
+    // Anime evidence: toon bands / outline pixels / rim+spec faces, plus a
+    // palette-B hash comparison on the exact same start scene.
+    let end_scene = to_anime_scene(states.Get(2 as int32));
+    let probe_stats = frame.stats_new();
+    let probe_a = frame.image_new(SHOT_W, SHOT_H);
+    let ai = anime.Anime3DRender(probe_a, end_scene, probe_stats, pal_a, outline);
+
+    // Both hashes below use the exact same start scene; only palette changes.
+    let start_scene = to_anime_scene(states.Get(0 as int32));
+    let probe_a2_stats = frame.stats_new();
+    let probe_a2 = frame.image_new(SHOT_W, SHOT_H);
+    anime.Anime3DRender(probe_a2, start_scene, probe_a2_stats, pal_a, outline);
+    let hash_a = frame.frame_hash(probe_a2);
+    let probe_b_stats = frame.stats_new();
+    let probe_b = frame.image_new(SHOT_W, SHOT_H);
+    anime.Anime3DRender(probe_b, start_scene, probe_b_stats, pal_b, outline);
+    let hash_b = frame.frame_hash(probe_b);
+    var switched = true;
+    if hash_a == hash_b { switched = false; }
+
+    let report = new Demo3DReport {
+        frames: states.Len(),
+        score: s2.score,
+        triangles: total_triangles,
+        hash_stable: stable,
+        hashes: hashes,
+        paths: paths,
+        palette_a: pal_a.name,
+        palette_b: pal_b.name,
+        toon_bands: ai.toonBands,
+        outline_pixels: ai.outlinePixels,
+        spark_pixels: ai.sparkPixels,
+        rim_faces: ai.rimFaces,
+        spec_faces: ai.specFaces,
+        palette_hash_changed: switched
+    };
+    if verbose {
+        var hs = "false";
+        if stable { hs = "true"; }
+        var sw = "false";
+        if switched { sw = "true"; }
+        Io.Println("demo3d frames={report.frames} score={report.score} triangles={report.triangles} hash_stable={hs}");
+        Io.Println("demo3d palette_a={report.palette_a} palette_b={report.palette_b} palette_hash_changed={sw}");
+        Io.Println("demo3d toon_bands={report.toon_bands} outline_px={report.outline_pixels} spark_px={report.spark_pixels} rim_faces={report.rim_faces} spec_faces={report.spec_faces}");
+        let h0 = hashes.Get(0 as int32);
+        let h1 = hashes.Get(1 as int32);
+        let h2 = hashes.Get(2 as int32);
+        let p0 = paths.Get(0 as int32);
+        let p1 = paths.Get(1 as int32);
+        let p2 = paths.Get(2 as int32);
+        Io.Println("demo3d hash_start={h0} hash_mid={h1} hash_end={h2}");
+        Io.Println("demo3d png_start={p0}");
+        Io.Println("demo3d png_mid={p1}");
+        Io.Println("demo3d png_end={p2}");
+    }
+    return report;
+}

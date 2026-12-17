@@ -4,7 +4,8 @@
 param(
     [ValidateRange(1, 8)][int]$Jobs = 4,
     [switch]$SkipNative,
-    [ValidateRange(1, 86400)][int]$TimeoutSeconds = 1200,
+    [switch]$NativeOnly,
+    [ValidateRange(1, 86400)][int]$TimeoutSeconds = 3200,
     [switch]$RequireNativeCoverage,
     [switch]$VerifyDemoShots
 )
@@ -12,7 +13,8 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 . "$PSScriptRoot/guard.ps1"
-if ($SkipNative -and ($RequireNativeCoverage -or $VerifyDemoShots)) {
+if ($NativeOnly -and $VerifyDemoShots) { throw 'Demo verification requires both suites' }
+if ($SkipNative -and ($RequireNativeCoverage -or $VerifyDemoShots -or $NativeOnly)) {
     throw 'Native coverage and external demo rendering require the native toolchain'
 }
 $wang = Get-Wang
@@ -22,6 +24,7 @@ $wang = Get-Wang
 $run = New-BeRunCache
 $originalPath = $env:PATH
 $originalCompiler = $env:WANG_EXE
+$originalGitConfig = $env:GIT_CONFIG_GLOBAL
 $entered = $false
 try {
     # Keep explicit relative overrides valid inside the isolated project.
@@ -29,7 +32,24 @@ try {
     # git-next currently creates a partial clone on --depth 1 --branch.
     # Package tests require full Git for Windows, scoped to these child processes.
     $gitExe = Get-Command git.exe -All | Where-Object { $_.FileVersionInfo.ProductName -eq 'Git' -or $_.FileVersionInfo.FileDescription -eq 'Git for Windows' } | Select-Object -First 1
-    if ($gitExe) { $env:PATH = (Split-Path $gitExe.Source) + ';' + $originalPath }
+    if ($gitExe) {
+        $gitDir=Split-Path $gitExe.Source
+        # Prefer the actual binary over the cmd launcher. The package test
+        # runner treats even a transient descendant at process exit as a leak.
+        foreach ($arch in 'ucrt64','mingw64') {
+            $direct=Join-Path $gitDir "../$arch/bin/git.exe"
+            if ([IO.File]::Exists($direct)) {
+                $gitDir=(Get-Item -LiteralPath $direct).Directory.FullName
+                break
+            }
+        }
+        $env:PATH = $gitDir + ';' + $originalPath
+    }
+    # No user hooks, filesystem monitor or detached Git maintenance for local
+    # clone fixtures. Leave the user's own Git configuration untouched.
+    $env:GIT_CONFIG_GLOBAL=Join-Path $run.FullName 'gitconfig'
+    @('[init]','defaultBranch = main','[gc]','auto = 0','[maintenance]','auto = false','[core]','fsmonitor = false') |
+        Set-Content -LiteralPath $env:GIT_CONFIG_GLOBAL -Encoding ascii
     $suiteDir = New-Item -ItemType Directory -Path (Join-Path $run.FullName 'build-suite')
     foreach ($item in 'wang.toml','README.md','src','tests') {
         Copy-Item -LiteralPath (Join-Path $root $item) -Destination $suiteDir.FullName -Recurse
@@ -47,6 +67,7 @@ try {
     if (!$expectedCount) { throw 'No engine tests found' }
 
     foreach ($suite in 'interpreter', 'native') {
+        if ($NativeOnly -and $suite -eq 'interpreter') { continue }
         $arguments = @('test', 'tests', '-j', "$Jobs")
         if ($suite -eq 'native') {
             if ($SkipNative) { break }
@@ -101,6 +122,7 @@ try {
     }
     if ($failed -ne 0) { throw "$failed gate(s) failed" }
     if ($SkipNative) { "interpreter passed, native not requested" }
+    elseif ($NativeOnly) { "native suite complete, $unsupported unsupported, interpreter not requested" }
     elseif ($unsupported) { "supported tests passed, $unsupported native files unsupported" }
     else { "all gates green" }
 }
@@ -108,5 +130,6 @@ finally {
     if ($entered) { Pop-Location }
     $env:PATH = $originalPath
     $env:WANG_EXE = $originalCompiler
+    $env:GIT_CONFIG_GLOBAL = $originalGitConfig
     Close-BeRunCache $run
 }

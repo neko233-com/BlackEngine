@@ -1,9 +1,9 @@
-#requires -Version 7.5
+#requires -Version 7.7
 param([string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $out=[IO.Directory]::CreateDirectory("$root/build/journal-$([guid]::NewGuid().ToString('N'))").FullName
 $project=[IO.Directory]::CreateDirectory("$out/测试 Project").FullName
 $profile=[IO.Directory]::CreateDirectory("$out/本机 目录").FullName
@@ -11,8 +11,7 @@ $logs="$profile/BlackEngine/Editor/logs"
 $log="$logs/editor.log"
 Push-Location -LiteralPath $root
 try {
-    & $Wang build-bin tests/journal.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) { throw 'Native probe build failed' }
+    Invoke-BeProcess $Wang @('build-bin','tests/journal.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
 } finally { Pop-Location }
 function Start-Probe([string]$Event,[string]$Folder=$profile) {
     $si=[Diagnostics.ProcessStartInfo]::new("$out/bin/BlackEngine-Editor.exe")

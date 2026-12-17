@@ -1,14 +1,13 @@
 #requires -Version 7.7
-# Installed at the root of the extracted Windows package. Keep the layout
-# (.be), screenshots (build/shots) and temporary files relative to that root
-# even when the launcher is invoked from a different working directory.
-param(
-    [Parameter(Position = 0)]
-    [ValidateSet('editor', 'admin', 'shots', 'smoke')]
-    [string]$Mode = 'editor'
-)
+# Extracted distribution entry. Project paths always open the native editor.
+param([Parameter(Position=0)][string]$Mode=$env:BLACKENGINE_PROJECT)
 
 $ErrorActionPreference = 'Stop'
+if ($Mode -notin 'admin','shots','smoke','sandbox') {
+    & "$PSScriptRoot/scripts/editor.ps1" $Mode
+    return
+}
+if ($Mode -eq 'sandbox') { $Mode='editor' }
 $exe = Join-Path $PSScriptRoot 'blackengine-studio.exe'
 if (!(Test-Path -LiteralPath $exe -PathType Leaf)) {
     throw 'Run studio.ps1 from an extracted BlackEngine package containing blackengine-studio.exe.'

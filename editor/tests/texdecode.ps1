@@ -1,15 +1,15 @@
-#requires -Version 7.5
+#requires -Version 7.7
 param([string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $out=[IO.Directory]::CreateDirectory("$root/build/texdecode-$([guid]::NewGuid().ToString('N'))").FullName
-$icons="$root/../BlackEngine/assets/branding"
+$icons="$root/../assets/branding"
 Copy-Item -LiteralPath "$icons/app.svg" -Destination "$out/app.svg"
 Copy-Item -LiteralPath "$icons/default/app.ico" -Destination "$out/app.ico"
 Copy-Item -LiteralPath "$icons/default/icon-256.png" -Destination "$out/app.png"
-Copy-Item -LiteralPath "$root/../BlackEngine/assets/player.texture.json" -Destination "$out/player.texture.json"
+Copy-Item -LiteralPath "$root/../assets/player.texture.json" -Destination "$out/player.texture.json"
 [IO.File]::WriteAllText("$out/flat.texture.json",'{"format":"be.texture/1","palette":{"x":"b45a1E80"},"rows":["xxxx","xxxx"]}')
 [IO.File]::WriteAllText("$out/missing.texture.json",'{"format":"be.texture/1","palette":{"x":"b45a1E80"},"rows":["xxxx","xxx-"]}')
 [IO.File]::WriteAllText("$out/ragged.texture.json",'{"format":"be.texture/1","palette":{"x":"b45a1E80"},"rows":["xxxx","xxx"]}')
@@ -72,8 +72,7 @@ try {
 } finally { $io.Dispose() }
 Push-Location -LiteralPath $root
 try {
-    & $Wang build-bin tests/texdecode.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) { throw 'Native probe build failed' }
+    Invoke-BeProcess $Wang @('build-bin','tests/texdecode.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
 } finally { Pop-Location }
 & "$out/bin/BlackEngine-Editor.exe" $out | Tee-Object "$out/session.log"
 if ($LASTEXITCODE) { throw "Texture probe failed $LASTEXITCODE in $out" }

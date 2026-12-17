@@ -1,9 +1,9 @@
-#requires -Version 7.5
+#requires -Version 7.7
 param([switch]$Build,[string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
-$engine=(Get-Item "$PSScriptRoot/../../BlackEngine").FullName
-if (!$Wang) { $Wang="$PSScriptRoot/../../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+$engine=(Get-Item "$PSScriptRoot/../..").FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $old=$env:WANG_EXE
 Push-Location "$PSScriptRoot/.."
 try {
@@ -24,9 +24,8 @@ try {
     [IO.File]::WriteAllText("$art/Invalid.svg",'<svg width="12" height="12"><script/></svg>')
     $files=@("$art/Atlas.png","$art/Tile.texture.json","$art/Badge.ico","$project/assets/main.scene","$project/game.settings.json")
     $before=(Get-FileHash -LiteralPath $files).Hash -join ':'
-    & $Wang build-bin tests/texture-workspace.wang --backend native --no-plugins -o "$out/bin"
-    if($LASTEXITCODE){throw 'Native compile failed'}
-    Copy-Item -Recurse ../wang-gui/fonts/private "$out/bin/fonts"
+    Invoke-BeProcess $Wang @('build-bin','tests/texture-workspace.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Copy-Item -Recurse ../packages/wang-gui/fonts/private "$out/bin/fonts"
     $mode=if($Build){'build'}else{'inspect'}
     & "$out/bin/BlackEngine-Editor.exe" $project $engine $out $mode | Tee-Object -FilePath "$out/session.log"
     if($LASTEXITCODE -or !(Select-String -LiteralPath "$out/session.log" -SimpleMatch 'Texture workspace PASS')){throw "Probe failed $LASTEXITCODE"}

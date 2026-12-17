@@ -1,12 +1,12 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # Native input and GPU readback. Never target a resident Editor process.
-param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../../BlackEngine",[switch]$Players)
+param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..",[switch]$Players)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $root=(Get-Item -LiteralPath "$PSScriptRoot/..").FullName
 $Engine=(Get-Item -LiteralPath $Engine).FullName
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $out=[IO.Directory]::CreateDirectory("$root/build/hierarchy-context-$([guid]::NewGuid().ToString('N'))").FullName
 $game="$out/层级 QA"
 "Hierarchy evidence: $out"
@@ -16,9 +16,8 @@ Push-Location -LiteralPath $root
 try {
     $env:WANG_EXE=$Wang
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/profile").FullName
-    & $Wang build-bin tests/hierarchy_context.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) { throw 'Native hierarchy probe build failed' }
-    Copy-Item -Recurse -LiteralPath "$root/../wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Invoke-BeProcess $Wang @('build-bin','tests/hierarchy_context.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Copy-Item -Recurse -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
     & "$Engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset behavior -Project $game
     if ($LASTEXITCODE) { throw 'Disposable project creation failed' }
     $scene="$game/assets/main.scene"

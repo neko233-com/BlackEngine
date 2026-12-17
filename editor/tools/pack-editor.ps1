@@ -4,15 +4,16 @@ param(
     [string]$OutDir="$PSScriptRoot/../dist",
     [string]$Wang=$env:WANG_EXE,
     [string]$Wix,
-    [string]$Icon="$PSScriptRoot/../../BlackEngine/assets/branding/default/app.ico"
+    [string]$Icon="$PSScriptRoot/../../assets/branding/default/app.ico"
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 if (!$IsWindows -or ![Environment]::Is64BitProcess) {throw 'Windows x64 required'}
 $root=Split-Path $PSScriptRoot
-if (!$Wang) {$Wang="$root/../wang/target/release/wang.exe"}
+. "$PSScriptRoot/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 if (!$Wix) {
-    $Wix="$root/../BlackEngine/build/wix5/wix.exe"
+    $Wix="$root/../build/wix5/wix.exe"
     if (!(Test-Path -LiteralPath $Wix)) {$Wix=(Get-Command wix.exe -CommandType Application).Source}
 }
 $Wix=(Get-Item -LiteralPath $Wix).FullName
@@ -46,6 +47,12 @@ function Package([string]$Group,[string]$Name,[string]$Folder) {
     $prefix="Sources/$Name"
     Include "$($Group)Project" "$($Group)Manifest" "$prefix/wang.toml" "$Folder/wang.toml"
     $toml=Get-Content -LiteralPath "$stage/$prefix/wang.toml" -Raw
+    if ($Group -eq 'Editor') {
+        # Keep the legacy offline reproduction tree self-contained.
+        $toml=$toml.Replace('../packages/wang-gui','../wang-gui').Replace('../packages/','../BlackEngine/packages/')
+        [IO.File]::WriteAllText("$stage/$prefix/wang.toml",$toml)
+        $payload.EditorManifest.sha256=Hash "$stage/$prefix/wang.toml"
+    }
     if ($toml -cnotmatch '(?m)^name\s*=\s*"([^"]+)"\s*$' -or $Matches[1] -cne $Name -or
         $toml -cnotmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"\s*$') {throw "Invalid package $Name"}
     $revision=$Matches[1]
@@ -61,7 +68,7 @@ function Package([string]$Group,[string]$Name,[string]$Folder) {
 Include Runtime EditorExe $exe "$root/dist/$exe"
 if ((Get-Content -LiteralPath "$root/dist/SHA256SUMS.txt" -Raw).Trim() -cne "$($payload.EditorExe.sha256)  $exe") {throw 'Release digest mismatch'}
 if ((Package Editor 'BlackEngine-Editor' $root) -cne $version) {throw 'Editor version mismatch'}
-$gui=Package Gui 'wang-gui' "$root/../wang-gui"
+$gui=Package Gui 'wang-gui' "$root/../packages/wang-gui"
 # Copyable example only. Never harvest a local toolbar.beui or extra commands.
 foreach ($folder in 'examples','examples/Editor','examples/Editor/Commands') {
     $item=Get-Item -LiteralPath "$root/$folder" -Force
@@ -79,7 +86,7 @@ foreach ($file in $toolbar.GetEnumerator()) {
 }
 # Keep the editor's relative package path and its out-of-package entry intact.
 # Closed dependency list: never copy the engine checkout.
-$engine=(Get-Item -LiteralPath "$root/../BlackEngine").FullName
+$engine=(Get-Item -LiteralPath "$root/..").FullName
 foreach ($folder in '.','packages','packages/player-emitter','packages/damage-motion','packages/damage-motion/src','src','src/particles','packages/spine43','src/lib','src/core') {
     $item=Get-Item -LiteralPath "$engine/$folder" -Force
     if (!$item.PSIsContainer -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw "Invalid engine source folder: $folder"}
@@ -123,7 +130,7 @@ if ($editorToml -cnotmatch '(?m)^emitter\s*=\s*\{\s*path\s*=\s*"\.\./BlackEngine
     throw 'Unexpected player-emitter package path or entry'
 }
 # The MSI treats these as ordinary private files, never Windows font registrations.
-$fontsDir=Get-Item -LiteralPath "$root/../wang-gui/fonts/private"
+$fontsDir=Get-Item -LiteralPath "$root/../packages/wang-gui/fonts/private"
 # Pin the renamed OFL derivatives so the similarly named upstream payloads
 # cannot accidentally shadow a system installation of Noto SC.
 $private=@{
@@ -139,7 +146,7 @@ foreach ($face in 'NotoSansSC','NotoSerifSC') {
     $ttf=Get-Item -LiteralPath "$stage/fonts/$font"
     $signature=[Convert]::ToHexString([byte[]](Get-Content -LiteralPath $ttf.FullName -AsByteStream -TotalCount 4))
     if ((Hash $ttf.FullName) -cne $private[$face] -or
-        (Hash "$stage/fonts/$license") -cne (Hash "$root/../wang-gui/fonts/$license")) {
+        (Hash "$stage/fonts/$license") -cne (Hash "$root/../packages/wang-gui/fonts/$license")) {
         throw "Mismatched BlackEngine derivative: $face. Run fonts/make-private.ps1 -Verify from wang-gui."
     }
     if ($signature -cne '00010000' -or $ttf.Length -lt 1048576 -or

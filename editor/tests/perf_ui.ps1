@@ -1,12 +1,12 @@
-#requires -Version 7.5
-param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../../BlackEngine",[switch]$Post,[switch]$PostCancel,[switch]$AllowForeground)
+#requires -Version 7.7
+param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..",[switch]$Post,[switch]$PostCancel,[switch]$AllowForeground)
 $ErrorActionPreference='Stop'
 & "$PSScriptRoot/require-foreground.ps1" -AllowForeground:$AllowForeground
 if ($PostCancel) { $Post=$true }
 Set-StrictMode -Version Latest
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $Engine=(Get-Item -LiteralPath $Engine).FullName
 $out=[IO.Directory]::CreateDirectory("$root/build/perf-ui-$([guid]::NewGuid().ToString('N'))").FullName
 "Performance evidence: $out"
@@ -262,9 +262,8 @@ $oldLocal=$env:LOCALAPPDATA
 Push-Location $root
 try {
     $env:WANG_EXE=$Wang
-    & $Wang build-bin tests/perf_ui.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) { throw 'Performance probe AOT failed' }
-    Copy-Item -Recurse -LiteralPath "$root/../wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Invoke-BeProcess $Wang @('build-bin','tests/perf_ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Copy-Item -Recurse -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
     $pacingFailures=@()
     foreach ($demo in 'demo2d','demo3d') {
         $api=if ($demo -eq 'demo2d') { 'wgl' } else { 'd3d12' }

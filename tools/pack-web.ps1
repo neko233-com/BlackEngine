@@ -1,4 +1,4 @@
-#Requires -Version 7.0
+#Requires -Version 7.7
 param(
     [string]$Entry = "$PSScriptRoot/../web/player.wang",
     [string]$BaseTexture = "",
@@ -25,6 +25,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+. "$PSScriptRoot/wang.ps1"
 $postVolume=$null
 $postStart=$null
 if ($PSBoundParameters.ContainsKey('Project') -or $PSBoundParameters.ContainsKey('PostDigest')) {
@@ -62,13 +63,14 @@ $compile=@{}
 if ($HotSchema) {
     # Private staging directory of web/build-reload.ps1 only. Do not permit
     # the snapshot ABI in distribution directories or network update builds.
-    $webBuild = Join-Path $root 'build/web'
+    $webBuild = Get-BeCacheRoot
     $profile = Split-Path -Parent $OutDir
     if (!$Game -or $Bundle -or $UpdateUrl -or $PublicKey -or
-        (Split-Path -Leaf $OutDir) -cne 'site' -or (Split-Path -Leaf $profile) -cnotmatch '\A[0-9a-f]{32}\z' -or
+        (Split-Path -Leaf $OutDir) -cne 'site' -or (Split-Path -Leaf $profile) -cnotmatch '\Arun-[0-9a-f]{32}\z' -or
         [IO.Path]::GetFullPath((Split-Path -Parent $profile)) -ne [IO.Path]::GetFullPath($webBuild) -or
         (Get-Item -LiteralPath $profile).LinkType -or (Get-Item -LiteralPath $webBuild).LinkType -or
-        (Get-Item -LiteralPath "$root/build").LinkType -or [IO.Path]::Exists($OutDir)) {
+        ![IO.File]::Exists("$profile/.be-owner") -or (Get-Item -LiteralPath "$profile/.be-owner" -Force).LinkType -or
+        [IO.Path]::Exists($OutDir)) {
         throw 'Snapshot ABI requires an isolated web/build-reload.ps1 staging directory'
     }
     $compile.HotSchema=$HotSchema
@@ -125,9 +127,9 @@ if (Test-Path -LiteralPath $OutDir) {
 }
 
 # Never publish the CLI's generated playground, even if a build fails halfway.
-$stage = Join-Path $root ('build/web/' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $stage -Force | Out-Null
+$webRun = New-BeRunCache
 try {
+    $stage = [IO.Directory]::CreateDirectory("$($webRun.FullName)/web").FullName
     if ($PSBoundParameters.ContainsKey('MainScene')) {
         $mainData=& "$PSScriptRoot/read-main-mesh.ps1" -BaseScene $BaseScene -MainScene $MainScene
         [IO.File]::WriteAllBytes("$stage/main.bemesh",$mainData)
@@ -141,11 +143,11 @@ try {
         Copy-Item -LiteralPath $source.FullName -Destination "$stage/base.bemesh"
         $digest = (Get-FileHash -LiteralPath "$stage/base.bemesh" -Algorithm SHA256).Hash.ToLowerInvariant()
     } else {
-        . (Join-Path $root 'tools/wang.ps1')
         $wang = Get-Wang
-        & $wang build $Entry --target wasm --mode app -o $stage |
-            Where-Object { $_ -notlike 'wang wasm: serve it with*' }
-        if ($LASTEXITCODE) { throw "Web build failed: $LASTEXITCODE" }
+        try {
+            Invoke-BeProcess $wang @('build',$Entry,'--target','wasm','--mode','app','-o',$stage) 600 |
+                Where-Object { $_ -notlike 'wang wasm: serve it with*' }
+        } catch { throw "Web build failed: $_" }
     }
     foreach ($name in $hostFiles) {
         Copy-Item -LiteralPath (Join-Path $root "web/$name") -Destination $stage -Force
@@ -167,7 +169,6 @@ try {
             $volume = $postVolume | ConvertTo-Json -Compress
             $html = $html.Replace('<canvas ',"<canvas data-post='$volume' ")
         }
-        . (Join-Path $root 'tools/wang.ps1')
         & "$root/web/compile-game.ps1" -Wang (Get-Wang) -Entry $Entry -Stage $stage -Sprites:$Sprites @compile
         if ([IO.File]::Exists("$stage/particles.mjs")) { $files += 'particles.mjs' }
         $hostSource = [IO.File]::ReadAllText("$root/web/game.mjs")
@@ -239,7 +240,6 @@ try {
         [IO.File]::Delete((Join-Path $OutDir $name))
     }
 } finally {
-    Get-ChildItem -LiteralPath $stage -File | Remove-Item -Force
-    [IO.Directory]::Delete($stage)
+    Close-BeRunCache $webRun
 }
 "WebGPU HTML: $(Join-Path $OutDir 'index.html')"

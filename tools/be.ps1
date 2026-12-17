@@ -25,7 +25,12 @@ function Invoke-BeStudio([string]$Mode) {
     } finally { Pop-Location }
 }
 switch ($Command.ToLower()) {
-    "studio" { if ($Rest.Count) { Invoke-BeStudio $Rest[0] } else { Invoke-BeStudio "editor" } }
+    { $_ -in 'studio','editor' } {
+        if ($Rest.Count -and $Rest[0] -in 'admin','shots') { Invoke-BeStudio $Rest[0]; return }
+        & "$scripts/editor.ps1" @Rest
+    }
+    "sandbox" { if ($Rest.Count) { Invoke-BeStudio $Rest[0] } else { Invoke-BeStudio "editor" } }
+    "build-all" { & "$scripts/build.ps1"; & "$root/editor/build.ps1" }
     "maintain" { Invoke-BeCacheMaintenance }
     "verify-shots" {
         Push-Location $root
@@ -41,10 +46,8 @@ switch ($Command.ToLower()) {
         Invoke-BeProcess $exe @("--mode","shots","--out",(Join-Path $root "build\shots"))
     }
     "render" {
-        if ($Rest.Count -and $Rest[0] -in "editor","admin") {
-            Invoke-BeStudio $Rest[0]
-            return
-        }
+        if ($Rest.Count -and $Rest[0] -eq "admin") { Invoke-BeStudio 'admin'; return }
+        if ($Rest.Count -and $Rest[0] -eq "editor") { & "$scripts/editor.ps1" ($Rest | Select-Object -Skip 1 -First 1); return }
         $mode = if ($Rest.Count -ge 1) { $Rest[0] } else { "demo" }
         $exe = Join-Path $root "build\be\blackengine.exe"
         if (-not (Test-Path -LiteralPath $exe)) { & (Join-Path $scripts "build.ps1") | Out-Null }
@@ -65,6 +68,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <studio [editor|admin|shots|smoke]|maintain|build|test|render [mode]|pack|shots|verify-shots|status>"
+        "usage: be <editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|test|render [mode]|pack|shots|verify-shots|status>"
     }
 }

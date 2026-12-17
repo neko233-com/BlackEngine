@@ -1,6 +1,8 @@
-#requires -Version 7.5
-param([string]$Wang="$PSScriptRoot/../../wang/target/release/wang.exe")
+#requires -Version 7.7
+param([string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $root = [IO.Path]::GetFullPath("$PSScriptRoot/..")
 $out = [IO.Directory]::CreateDirectory("$root/build/inspector-rules-$([guid]::NewGuid().ToString('N'))").FullName
 $project = [IO.Directory]::CreateDirectory("$out/检查器 QA").FullName
@@ -18,8 +20,7 @@ function Probe([string]$Mode, [string]$Folder = $project) {
 }
 Push-Location $root
 try {
-    & $Wang build-bin tests/inspector_rules_storage.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) {throw 'Native storage probe build failed'}
+    Invoke-BeProcess $Wang @('build-bin','tests/inspector_rules_storage.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     Probe missing
     [void][IO.Directory]::CreateDirectory("$project/Editor")
     Probe missing

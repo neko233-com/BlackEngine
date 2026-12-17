@@ -1,9 +1,9 @@
-#requires -Version 7.5
-param([switch]$Sprites,[string]$Engine="$PSScriptRoot/../BlackEngine",[string]$Wang=$env:WANG_EXE,
+#requires -Version 7.7
+param([switch]$Sprites,[string]$Engine="$PSScriptRoot/..",[string]$Wang=$env:WANG_EXE,
       [ValidateSet('wgl','d3d12')][string]$GraphicsBackend='wgl',[switch]$CheckBuild,[switch]$Aspects)
 $ErrorActionPreference='Stop'
-if (!$Wang) { $Wang="$PSScriptRoot/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $Engine=(Get-Item -LiteralPath $Engine).FullName
 $old=$env:WANG_EXE
 $prev=$env:LOCALAPPDATA
@@ -18,12 +18,11 @@ try {
     if ($LASTEXITCODE) {throw 'Create failed'}
     [IO.File]::WriteAllText("$project/.editor-disposable",'yes')
     $app=(Get-Content "$project/player.settings.json" -Raw|ConvertFrom-Json).applicationId
-    & $Wang build-bin tests/duo.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) {throw 'AOT failed'}
+    Invoke-BeProcess $Wang @('build-bin','tests/duo.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/profiles").FullName
     $api=$GraphicsBackend.ToLowerInvariant()
     $mode=$CheckBuild ? 'build' : 'pair'
-    Copy-Item -Recurse ../wang-gui/fonts/private "$out/bin/fonts"
+    Copy-Item -Recurse ../packages/wang-gui/fonts/private "$out/bin/fonts"
     $options=@()
     if ($Aspects) { $options+='aspects' }
     & "$out/bin/BlackEngine-Editor.exe" $project $Engine $out $api $mode @options | Tee-Object -FilePath "$out/session.log"

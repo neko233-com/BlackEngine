@@ -1,18 +1,16 @@
-#requires -Version 7.5
-param([string]$Engine="$PSScriptRoot/../BlackEngine",[string]$Wang=$env:WANG_EXE)
+#requires -Version 7.7
+param([string]$Engine="$PSScriptRoot/..",[string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
-if (!$Wang) {$Wang="$PSScriptRoot/../wang/target/release/wang.exe"}
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $Engine=(Get-Item -LiteralPath $Engine).FullName
 function Check([int]$Code=0) {if ($LASTEXITCODE -ne $Code){throw "Expected $Code, got $LASTEXITCODE"}}
 Push-Location -LiteralPath $PSScriptRoot
 try {
     & ./build.ps1 -Wang $Wang
     $exe=(Get-Item dist/BlackEngine-Editor.exe).FullName
-    & $Wang test tests
-    Check
-    & $Wang test tests --native
-    Check
+    Invoke-BeProcess $Wang @('test','tests','--strict','-j','4') 900
+    Invoke-BeProcess $Wang @('test','tests','--strict','-j','4','--native') 900
     $out=[IO.Directory]::CreateDirectory("$PSScriptRoot/build/identity-$([guid]::NewGuid().ToString('N'))").FullName
     "Editor identity: $out"
     $project="$out/潮汐 Tides"
@@ -40,8 +38,7 @@ try {
     Check 2
     & $exe --project $project --patch game --applicationId com.other.app --expect (Get-FileHash -LiteralPath $watched[0]).Hash | Out-Host
     Check 2
-    & $Wang build-bin tests/ui.wang --backend native --no-plugins -o "$out/bin"
-    Check
+    Invoke-BeProcess $Wang @('build-bin','tests/ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     function Smoke([string]$case,[switch]$Valid) {
         $dir=[IO.Directory]::CreateDirectory("$out/$case").FullName
         $argv=@($project,$Engine,$dir,'identity')

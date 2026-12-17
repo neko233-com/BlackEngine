@@ -1,4 +1,4 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # Trusted local checkout only. The replay fixture and events are fixed; there
 # is deliberately no project or external event input and no GUI fallback.
 param([switch]$Matrix,[switch]$Render,[switch]$LanguageSwitch,[string]$Wang=$env:WANG_EXE)
@@ -13,25 +13,18 @@ function Copy-Plain($from,$to) {
     Copy-Item -LiteralPath $item.FullName -Destination $to
 }
 function Run-Local($file,$cwd,$arguments,$log,$profile) {
-    $si=[Diagnostics.ProcessStartInfo]::new($file)
-    $si.WorkingDirectory=$cwd
-    $si.UseShellExecute=$false
-    $si.CreateNoWindow=$true
-    $si.RedirectStandardOutput=$true
-    $si.RedirectStandardError=$true
-    $si.StandardOutputEncoding=[Text.Encoding]::UTF8
-    $si.StandardErrorEncoding=[Text.Encoding]::UTF8
-    foreach($name in 'LOCALAPPDATA','APPDATA','USERPROFILE'){$si.Environment[$name]=$profile}
-    foreach($a in $arguments){$si.ArgumentList.Add([string]$a)}
-    $proc=[Diagnostics.Process]::Start($si)
+    $previous=@{}
+    Push-Location -LiteralPath $cwd
     try {
-        $stdout=$proc.StandardOutput.ReadToEndAsync()
-        $stderr=$proc.StandardError.ReadToEndAsync()
-        $proc.WaitForExit()
-        [IO.File]::WriteAllText($log,$stdout.GetAwaiter().GetResult())
-        [IO.File]::WriteAllText("$log.err",$stderr.GetAwaiter().GetResult())
-        if($proc.ExitCode -ne 0){throw "Exit $($proc.ExitCode): $log"}
-    } finally {$proc.Dispose()}
+        foreach($name in 'LOCALAPPDATA','APPDATA','USERPROFILE'){
+            $previous[$name]=[Environment]::GetEnvironmentVariable($name)
+            [Environment]::SetEnvironmentVariable($name,$profile)
+        }
+        Invoke-BeProcess $file $arguments 300 | Set-Content -LiteralPath $log -Encoding utf8
+    } finally {
+        foreach($name in $previous.Keys){[Environment]::SetEnvironmentVariable($name,$previous[$name])}
+        Pop-Location
+    }
 }
 function Test-Raster {
     $trace="$out/clip.tsv"
@@ -161,7 +154,7 @@ function Replay($width,$height){
         $previousWang=$env:WANG_EXE
         try {
             $env:WANG_EXE=$Wang
-            $null=& "$root/../BlackEngine/tools/cook-scene.ps1" -Scene $source -OutFile $cooked -Independent -Tint 'B45724'
+            $null=& "$root/../tools/cook-scene.ps1" -Scene $source -OutFile $cooked -Independent -Tint 'B45724'
         } finally {$env:WANG_EXE=$previousWang}
         $bytes=[IO.File]::ReadAllBytes($cooked)
         if($bytes.Length -ne (84+30*3*44) -or (Get-FileHash $source).Hash -cne $hash){throw 'Removed material cook mismatch'}
@@ -176,8 +169,8 @@ function Replay($width,$height){
 }
 try {
     if(!$IsWindows -or ![Environment]::Is64BitProcess){throw 'Requires Windows x64'}
-    if(!$Wang){$Wang="$root/../wang/target/release/wang.exe"}
-    $Wang=(Get-Item -LiteralPath $Wang).FullName
+    . "$PSScriptRoot/resolve-compiler.ps1"
+    $Wang=Resolve-EditorCompiler $Wang
     $app="$out/app"
     foreach($d in 'app/src','gui/src','profile'){[void][IO.Directory]::CreateDirectory("$out/$d")}
     foreach($file in Get-ChildItem -LiteralPath "$root/src" -File -Filter '*.wang'){
@@ -186,12 +179,14 @@ try {
     Copy-Plain "$root/tests/headless/replay.wang" "$app/src/main.wang"
     Copy-Plain "$root/tests/headless/view_projection.wang" "$app/src/view_projection.wang"
     Copy-Plain "$root/tests/headless/pointer.wang" "$app/src/pointer.wang"
-    Copy-Plain "$root/../wang-gui/src/gui.wang" "$out/gui/src/gui.wang"
+    Copy-Plain "$root/../packages/wang-gui/src/gui.wang" "$out/gui/src/gui.wang"
     Copy-Plain "$root/tests/headless/backend.wang" "$out/gui/src/windows.wang"
-    Copy-Plain "$root/../wang-gui/wang.toml" "$out/gui/wang.toml"
+    Copy-Plain "$root/../packages/wang-gui/wang.toml" "$out/gui/wang.toml"
     $manifest=Get-Content -Raw -LiteralPath "$root/wang.toml"
     if(($manifest+(Get-Content -Raw "$out/gui/wang.toml")) -match '(?m)^\s*\[build'){throw 'Review lifecycle hooks first'}
-    $manifest.Replace('"BlackEngine-Editor"','"EditorReplay"').Replace('../wang-gui','../gui').Replace('../BlackEngine/','../../../../BlackEngine/')|Set-Content "$app/wang.toml"
+    $packages=[IO.Path]::GetRelativePath($app,"$root/../packages").Replace('\','/')
+    if(!$manifest.Contains('"../packages/wang-gui"')){throw 'Review replay GUI substitution before compiling'}
+    $manifest.Replace('"BlackEngine-Editor"','"EditorReplay"').Replace('"../packages/wang-gui"','"../gui"').Replace('../packages/',"$packages/")|Set-Content "$app/wang.toml"
     Run-Local $Wang $app @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',"$out/bin") "$out/compile.log" "$out/profile"
     if($Render){Test-Raster}
     Replay 1920 1080

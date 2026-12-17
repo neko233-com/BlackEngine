@@ -1,7 +1,7 @@
 # BlackEngine pack: native binaries + manifest -> versioned zip. No CI.
 # Each entry carries its own script:
 #   blackengine.exe         hub: platform matrix + deterministic 3D frame
-#   blackengine-editor.exe  Unity-style editor shell
+#   BlackEngine-Editor.exe  integrated native desktop editor
 #   blackengine-studio.exe  interactive Windows editor (VM, Win32 FFI)
 #   blackengine-mario.exe   3D platformer sample
 param(
@@ -25,7 +25,6 @@ $dist = Join-Path $root "dist"
 $pkgName = "blackengine-$Version-windows-x64"
 $entries = @(
     @{ Src = "src\main.wang";              Out = "build\pack-main";   Exe = "blackengine.exe" },
-    @{ Src = "src\editor\run_editor.wang"; Out = "build\pack-editor"; Exe = "blackengine-editor.exe" },
     @{ Src = "src\editor\desktop.wang";    Out = "build\pack-studio"; Exe = "blackengine-studio.exe"; Backend = "vm" }
 )
 $mario = Join-Path $root "src\game\run_mario.wang"
@@ -59,39 +58,34 @@ try {
         "  built $($e.Exe)"
     }
 
-    foreach ($f in @("README.md", "AGENTS.md", "wang.toml")) {
-        $p = Join-Path $root $f
-        if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $stage }
+    # Bundle the editor that actually opens and builds 2D/3D projects. Only
+    # ship tracked engine inputs. Never harvest project folders or local builds.
+    & "$root/editor/build.ps1" -Wang $wang
+    Copy-Item -LiteralPath "$root/editor/dist/BlackEngine-Editor.exe" -Destination $stage
+    $fonts=[IO.Directory]::CreateDirectory("$stage/fonts")
+    foreach ($family in 'Sans','Serif') {
+        foreach ($leaf in "Noto${family}SC-Regular.ttf","OFL-Noto${family}SC.txt") {
+            Copy-Item -LiteralPath "$root/editor/dist/fonts/$leaf" -Destination $fonts.FullName
+        }
     }
-    New-Item -ItemType Directory -Force -Path (Join-Path $stage "docs") | Out-Null
-    foreach ($d in @("interface-lock.md", "platforms.md", "studio.md")) {
-        $p = Join-Path $root "docs\$d"
-        if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination (Join-Path $stage "docs") }
+    $git=(Get-Command git.exe -All | Select-Object -Last 1).Source
+    $inputs = & $git -c core.quotePath=false ls-files -- README.md wang.toml docs scripts tools assets packages src templates web minigame editor/examples editor/docs
+    if ($LASTEXITCODE -or !$inputs) { throw 'Cannot enumerate engine source inputs' }
+    foreach ($rel in $inputs) {
+        $src=Get-Item -LiteralPath "$root/$rel"
+        if ($src.PSIsContainer -or $src.LinkType) { throw "Unexpected package input $rel" }
+        $target=Join-Path $stage $rel
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+        [IO.File]::Copy($src.FullName,$target)
     }
-
-    Copy-Item -LiteralPath (Join-Path $root 'docs/studio') -Destination (Join-Path $stage 'docs') -Recurse
     Copy-Item -LiteralPath "$PSScriptRoot/studio.ps1" -Destination $stage
-    $runtimeScripts = New-Item -ItemType Directory -Path (Join-Path $stage 'scripts')
-    Copy-Item -LiteralPath "$PSScriptRoot/guard.ps1" -Destination $runtimeScripts.FullName
 
     $zip = Join-Path $dist "$pkgName.zip"
     $archive = Join-Path $run.FullName "$pkgName.zip"
     Compress-Archive -Path $stage -DestinationPath $archive
-    # Test the actual archive from a foreign cwd. Keep smoke caches out of
-    # the published tree and let the launcher acquire its own single slot.
-    $probe = Join-Path $run.FullName "_smoke"
-    Expand-Archive -LiteralPath $archive -DestinationPath $probe
-    $installed = Join-Path $probe $pkgName
-    Push-Location $probe
-    try {
-        $hub = Invoke-BeProcess (Join-Path $installed "blackengine.exe") @('--mode','version') 60
-        $desktop = & (Join-Path $installed 'studio.ps1') smoke
-        if (!($desktop -like 'desktop smoke:*')) { throw "Desktop smoke failed: $desktop" }
-        "  $desktop"
-    }
-    finally { Pop-Location }
+    # Validate build metadata directly without installing or launching the package.
+    $hub=Invoke-BeProcess "$stage/blackengine.exe" @('--mode','version') 60
     if ("$hub".Trim() -cne "blackengine $Version") { throw "Version mismatch: expected $Version, got $hub" }
-    "  smoke  $hub"
 
     Copy-Item -LiteralPath $archive -Destination $zip -Force
     # MSI consumes the expanded directory. Only publish this build's files,

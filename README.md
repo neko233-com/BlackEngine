@@ -1,8 +1,8 @@
 # BlackEngine
 
-纯 Wang 写的 3D 游戏引擎。core + editor 双模块，Unity 式多模块划分，但**不是** Unity 兼容层：没有 `GameObject`/`MonoBehaviour`，没有 C# 运行时，没有场景图包袱。
+BlackEngine 是用 Wang 开发的 2D / 3D 引擎和 Windows 编辑器。引擎、原生编辑器、离线模板和共享包在同一仓库维护。
 
-- [Hub、Editor 与官方 2D/3D 模板](docs/projects.md)：独立纯 Wang GPU 库 `wang-gui`、Windows 原生 Editor 和工程 CLI。两个 Demo 是非递归一级子模块。
+- [创建 2D 和 3D 工程](docs/projects.md) · [原生工作区和 GUI 扩展](docs/unified-editor.md) · [项目工具栏](editor/docs/toolbar.md)
 - [Windows 原生联机双开](docs/test-sync.md)：按需启动回环 WebSocket 服务，支持 2D/3D 帧同步、项目自定义双人控制和 3D 姿态镜像，不写入独立玩家存档。
 - [可信工程的 Wang 代码热更](docs/native-gameplay-reload.md)：Windows 开发预览可监听保存并在当前局替换玩法；WebGPU 开发页手动选择本地模块。发行包不带此入口。
 - [粒子检查器与各端打包](docs/player-particles.md)：按逻辑帧发射，3D 使用场景深度，也可切换 Canvas；2D 固定 Canvas。
@@ -22,8 +22,9 @@
 
 ## Windows 桌面编辑器
 
-Windows x64 使用 pwsh 7.7+ 和兼容的 Wang CLI。用 `WANG_EXE` 指定编译器，或从本机已验证的 `build/toolchain/wang.exe` 启动。分发包包含 VM，解压后在包目录执行 `pwsh -NoProfile -File ./studio.ps1` 可启用进程看护和临时目录清理。详见 [桌面编辑器与自定义窗口](docs/studio.md)。
-## Player 构建（pwsh 7.5+）
+Windows x64 使用 pwsh 7.7+。设置 WANG_EXE，并在 packages/wang-gui 提供私有包和字体。运行 `pwsh -NoProfile -File ./tools/be.ps1 build-all` 联合编译，再运行 `pwsh -NoProfile -File ./tools/be.ps1 editor` 选择工程。开发检查无需安装。详见[工作区指南](docs/unified-editor.md)。
+
+## Player 构建（pwsh 7.7+）
 
 默认场景 [assets/player.scene.json](assets/player.scene.json)。改一个节点只需编辑一行；顶点缓冲不入库。可选 `-Texture` 接受[文本调色板](assets/player.texture.json)、RGB/RGBA PNG 或[分层材质表](docs/material-layers.md)；`-Audio` 接受[音效清单](assets/player.audio.json)或 PCM16 WAV。仅素材导入需要 Node 22.15+。[构建、热更和验证](docs/players.md) 包含工具链、原生边界与复验命令。
 
@@ -39,20 +40,20 @@ pwsh -NoProfile -File tools/live-graph.ps1 -Graph assets/behavior.graph.json -La
 
 在预览窗口按空格使方块停转并抬高。修改 `assets/behavior.scene.json` 中状态 20 的 `lift`，保存即可看到变化；按 `2` 让它反转两秒。只想换贴图时看[双层示例](docs/material-layers.md)。
 
-## 旧版离屏工具入口（全本地，无 CI）
+## 本地命令（全本地，无 CI）
 
 ```powershell
 pwsh -NoProfile -File ./tools/be.ps1 studio
-pwsh -NoProfile -File ./tools/be.ps1 studio admin
-pwsh -NoProfile -File ./tools/be.ps1 studio shots
-pwsh -NoProfile -File ./tools/be.ps1 studio smoke
+pwsh -NoProfile -File ./tools/be.ps1 sandbox admin
+pwsh -NoProfile -File ./tools/be.ps1 sandbox shots
+pwsh -NoProfile -File ./tools/be.ps1 editor smoke
 pwsh -NoProfile -File ./tools/be.ps1 maintain
 pwsh -NoProfile -File ./tools/be.ps1 status
 pwsh -NoProfile -File ./tools/be.ps1 test
 pwsh -NoProfile -File ./tools/be.ps1 pack
 ```
 
-F1 和 F2 在场景与后台布局间切换。Ctrl+7 打开 Lighting 扩展。界面使用 Win32 与 GDI，当前编译器的 native 后端不支持 `ptr`。纯 Wang 的布局、面板及命令注册表可独立跑 native 测试。
+旧版 GDI 工作台保留在 `sandbox` 命令下，F1 和 F2 切换工作台与后台布局。生产编辑器入口为 `editor` 或 `studio`。
 通过 `WANG_EXE` 指定 Wang CLI，或从相邻 `../wang/target/debug`、`release` 和 PATH 发现。
 
 ## 引擎内部后端矩阵（不等于上方独立 Player 宿主）

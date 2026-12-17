@@ -10,7 +10,7 @@ if (!$IsWindows) {throw 'The current font cooker and pixel QA require Windows'}
 if (!$Wang) {$Wang=Get-Wang}
 $Wang=(Get-Item -LiteralPath $Wang).FullName
 $root=Split-Path $PSScriptRoot
-$out=[IO.Directory]::CreateDirectory("$root/build/font-ui-$([guid]::NewGuid().ToString('N'))").FullName
+$out=[IO.Directory]::CreateDirectory("$root/build/font-ui").FullName
 "Evidence: $out"
 $demo="$root/tests/font_ui_demo.wang"
 $source=[IO.File]::ReadAllText($demo)
@@ -28,9 +28,9 @@ function Cook([string]$Name,[string]$Prefix,[string]$Family,[int]$Size) {
     $license="OFL-Noto$($Family)SC.txt"
     if ($info.format -cne 'BEF1' -or $info.family -cne "Noto $Family SC" -or $info.size -ne $Size -or
         $info.sha256 -cne ($json|ConvertFrom-Json).sha256 -or $info.sha256 -cne (Get-FileHash -LiteralPath "$dir/font.befont").Hash -or
-        $info.sourceSha256 -cne (Get-FileHash -LiteralPath "$root/../wang-gui/fonts/Noto$($Family)SC-Regular.ttf").Hash -or
+        $info.sourceSha256 -cne (Get-FileHash -LiteralPath "$root/packages/wang-gui/fonts/Noto$($Family)SC-Regular.ttf").Hash -or
         $info.license -cne $license -or $info.licenseSha256 -cne (Get-FileHash -LiteralPath "$dir/$license").Hash -or
-        $info.licenseSha256 -cne (Get-FileHash -LiteralPath "$root/../wang-gui/fonts/$license").Hash) {throw "Metadata or OFL mismatch: $Name"}
+        $info.licenseSha256 -cne (Get-FileHash -LiteralPath "$root/packages/wang-gui/fonts/$license").Hash) {throw "Metadata or OFL mismatch: $Name"}
     $metadata.Add($info)
 }
 Cook sans22 probe Sans 22
@@ -39,18 +39,20 @@ Cook serif68 serif Serif 68
 Cook body22 sans Sans 22
 Cook small16 small Sans 16
 
+$run=New-BeRunCache
+$bin=Join-Path $run.FullName "bin"
 Push-Location -LiteralPath $out
 try {
-    $reference=@(& $Wang run $demo)
+    $reference=@(Invoke-BeProcess $Wang @('run',$demo) 300)
     $reference | Set-Content -LiteralPath "$out/interpreter.log"
-    if ($LASTEXITCODE -or $reference.Count -ne 2) {throw 'Interpreter probe failed'}
-    & $Wang build-bin $demo --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) {throw 'Native AOT build failed'}
+    if ($reference.Count -ne 2) {throw 'Interpreter probe failed'}
+    Invoke-BeProcess $Wang @('build-bin',$demo,'--backend','native','--no-plugins','-o',$bin) 600
+
     [IO.File]::WriteAllText("$out/render.full",'1')
-    $native=@(& "$out/bin/blackengine.exe")
+    $native=@(Invoke-BeProcess "$bin/blackengine.exe" @() 120)
     $native | Tee-Object -FilePath "$out/native.log"
-    if ($LASTEXITCODE -or ($reference -join [char]10) -cne ($native -join [char]10)) {throw 'Mixed glyph probe differs between native and interpreter'}
-} finally {Pop-Location}
+    if (($reference -join [char]10) -cne ($native -join [char]10)) {throw 'Mixed glyph probe differs between native and interpreter'}
+} finally {Pop-Location; Close-BeRunCache $run}
 $shot=Join-Path $out 'moonlit-crossing.png'
 $bitmap=[Drawing.Bitmap]::new($shot)
 try {

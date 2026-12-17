@@ -1,0 +1,262 @@
+// Single-container flex layout in integer client pixels. Build once with
+// box/item/add, then call layout after a resize. An Item's rectangle may in
+// turn serve as the bounds for another Box. No tree ownership or frame cache.
+@version("1")
+
+pub class Item {
+    id:string;
+    // basisPoints overrides basis when set (2500 = 25% of the inner axis).
+    // cross = -1 is auto. Only auto cross sizes participate in stretch.
+    basis:int64; basisPoints:int64; cross:int64;
+    minMain:int64; maxMain:int64; minCross:int64; maxCross:int64;
+    grow:int64; shrink:int64; alignSelf:string;
+    x:int64; y:int64; w:int64; h:int64; line:int32;
+    // Scratch. The first item of each line also stores its exclusive end.
+    slot:int32; base:int64; extent:int64; breadth:int64; endIndex:int32; lineSize:int64;
+}
+pub class Box {
+    items:List<Item>; direction:string; wrap:bool; wrapReverse:bool;
+    justify:string; align:string; content:string;
+    gap:int64; lineGap:int64; top:int64; right:int64; bottom:int64; left:int64;
+    lines:int32; overflowMain:int64; overflowCross:int64; error:string;
+}
+pub fn box(direction:string)->Box{
+    return new Box{items:List.New(),direction:direction,wrap:false,wrapReverse:false,
+        justify:"start",align:"stretch",content:"stretch",gap:0,lineGap:-1,
+        top:0,right:0,bottom:0,left:0,lines:0,overflowMain:0,overflowCross:0,error:""};
+}
+pub fn padding(b:Box,top:int64,right:int64,bottom:int64,left:int64){
+    b.top=top;b.right=right;b.bottom=bottom;b.left=left;
+}
+pub fn item(id:string,basis:int64,cross:int64)->Item{
+    return new Item{id:id,basis:basis,basisPoints:-1,cross:cross,
+        minMain:0,maxMain:65535,minCross:0,maxCross:65535,
+        grow:0,shrink:1,alignSelf:"auto",x:0,y:0,w:0,h:0,line:0,
+        slot:-1,base:0,extent:0,breadth:0,endIndex:0,lineSize:0};
+}
+fn fail(b:Box,reason:string)->bool{b.error=reason;return false;}
+pub fn add(b:Box,t:Item)->bool{
+    if(t.slot!=-1 || t.id=="" || t.id.Len()>128 || b.items.Len()>=256){
+        return fail(b,"Invalid item, item already attached or container full");
+    }
+    var i:int32=0;
+    while(i<b.items.Len()){
+        if(b.items.Get(i).id==t.id){return fail(b,"Duplicate item id");}
+        i+=1;
+    }
+    t.slot=i;
+    b.items.Push(t);
+    b.error="";
+    return true;
+}
+pub fn clear(b:Box){
+    var i:int32=0;
+    while(i<b.items.Len()){b.items.Get(i).slot=-1;i+=1;}
+    b.items.Clear();
+    b.lines=0;b.overflowMain=0;b.overflowCross=0;b.error="";
+}
+fn distribution(s:string)->bool{
+    return s=="start" || s=="end" || s=="center" || s=="space-between" ||
+        s=="space-evenly" || s=="space-around";
+}
+fn alignment(s:string)->bool{return s=="start" || s=="end" || s=="center" || s=="stretch";}
+fn length(n:int64)->bool{return n>=0 && n<=65535;}
+fn valid(b:Box,x:int64,y:int64,w:int64,h:int64)->bool{
+    if(!length(w) || !length(h) || x< -1000000000 || x>1000000000 || y< -1000000000 || y>1000000000){
+        return fail(b,"Invalid bounds");
+    }
+    let d=b.direction;
+    if(d!="row" && d!="column" && d!="row-reverse" && d!="column-reverse"){
+        return fail(b,"Invalid direction");
+    }
+    if(!distribution(b.justify) || !alignment(b.align) || (b.content!="stretch" && !distribution(b.content))){
+        return fail(b,"Invalid alignment");
+    }
+    if(!length(b.gap) || (b.lineGap!=-1 && !length(b.lineGap)) || !length(b.top) ||
+        !length(b.right) || !length(b.bottom) || !length(b.left)){return fail(b,"Invalid gap or padding");}
+    if(b.items.Len()>256){return fail(b,"Too many items");}
+    var i:int32=0;
+    while(i<b.items.Len()){
+        let t=b.items.Get(i);
+        if(t.slot!=i || !length(t.basis) || t.basisPoints< -1 || t.basisPoints>10000 ||
+            (t.cross!=-1 && !length(t.cross)) || !length(t.minMain) || !length(t.maxMain) ||
+            !length(t.minCross) || !length(t.maxCross) || t.minMain>t.maxMain || t.minCross>t.maxCross ||
+            t.grow<0 || t.grow>1024 || t.shrink<0 || t.shrink>1024 ||
+            (t.alignSelf!="auto" && !alignment(t.alignSelf))){return fail(b,"Invalid flex item");}
+        i+=1;
+    }
+    return true;
+}
+fn clamp(n:int64,lo:int64,hi:int64)->int64{return Math.Imax(lo,Math.Imin(hi,n));}
+fn weight(t:Item,growing:bool)->int64{
+    if(growing){
+        if(t.extent<t.maxMain){return t.grow;}
+    }else if(t.extent>t.minMain){return t.shrink*t.base;}
+    return 0;
+}
+// Cumulative integer shares conserve every pixel. A pass either consumes
+// the pool or freezes at least one more constrained item; at most N passes.
+fn distribute(b:Box,start:int32,endIndex:int32,free:int64)->int64{
+    let growing=free>0;
+    var remaining=Math.Iabs(free);
+    var pass:int32=0;
+    while(remaining>0 && pass<endIndex-start){
+        var total:int64=0;
+        var i=start;
+        while(i<endIndex){total+=weight(b.items.Get(i),growing);i+=1;}
+        if(total==0){break;}
+        let pool=remaining;
+        var cumulative:int64=0;
+        var previous:int64=0;
+        i=start;
+        while(i<endIndex){
+            let t=b.items.Get(i);
+            cumulative+=weight(t,growing);
+            let share=pool*cumulative/total;
+            let delta=share-previous;
+            previous=share;
+            let before=t.extent;
+            if(growing){t.extent=Math.Imin(t.maxMain,before+delta);}
+            else{t.extent=Math.Imax(t.minMain,before-delta);}
+            remaining-=Math.Iabs(t.extent-before);
+            i+=1;
+        }
+        pass+=1;
+    }
+    if(growing){return remaining;}
+    return 0-remaining;
+}
+fn offset(mode:string,index:int64,count:int64,space:int64)->int64{
+    if(space<=0){return 0;}
+    if(mode=="end"){return space;}
+    if(mode=="center"){return space/2;}
+    if(mode=="space-between" && count>1){return space*index/(count-1);}
+    if(mode=="space-around"){return space*(2*index+1)/(2*count);}
+    if(mode=="space-evenly"){return space*(index+1)/(count+1);}
+    return 0;
+}
+// Greedy wrapping uses the clamped hypothetical size before flexing. A
+// single oversized item still occupies a line and may shrink on that line.
+fn measure(b:Box,main:int64,lineGap:int64)->int64{
+    var natural:int64=0;
+    var start:int32=0;
+    while(start<b.items.Len()){
+        let line=b.items.Get(start);
+        var used:int64=0;
+        var tallest:int64=0;
+        // Carry subpixel percentages across the line. Two 50% items must
+        // share an odd width without wrapping the second onto a new line.
+        var fraction:int64=5000;
+        var i=start;
+        while(i<b.items.Len()){
+            let t=b.items.Get(i);
+            t.base=t.basis;
+            if(t.basisPoints>=0){
+                let exact=t.basisPoints*main+fraction;
+                t.base=exact/10000;
+                fraction=exact%10000;
+            }
+            t.extent=clamp(t.base,t.minMain,t.maxMain);
+            if(i>start){
+                if(b.wrap && used+b.gap+t.extent>main){break;}
+                used+=b.gap;
+            }
+            used+=t.extent;
+            t.breadth=clamp(t.cross,t.minCross,t.maxCross);
+            tallest=Math.Imax(tallest,t.breadth);
+            t.line=b.lines;
+            i+=1;
+        }
+        line.endIndex=i;
+        line.lineSize=tallest;
+        if(start>0){natural+=lineGap;}
+        natural+=tallest;
+        b.lines+=1;
+        start=i;
+    }
+    return natural;
+}
+fn position_line(b:Box,start:int32,main:int64,cross:int64,origin:int64,size:int64,x:int64,y:int64){
+    let endIndex=b.items.Get(start).endIndex;
+    let count=endIndex-start;
+    var free=main-(count-1)*b.gap;
+    var i=start;
+    while(i<endIndex){free-=b.items.Get(i).extent;i+=1;}
+    free=distribute(b,start,endIndex,free);
+    b.overflowMain=Math.Imax(b.overflowMain,0-free);
+    let reverse=b.direction=="row-reverse" || b.direction=="column-reverse";
+    let row=b.direction=="row" || b.direction=="row-reverse";
+    var cursor:int64=0;
+    i=start;
+    while(i<endIndex){
+        let t=b.items.Get(i);
+        var a=cursor+offset(b.justify,i-start,count,free);
+        if(reverse){a=main-a-t.extent;}
+        var align=t.alignSelf;
+        if(align=="auto"){align=b.align;}
+        if(align=="stretch" && t.cross==-1){t.breadth=clamp(size,t.minCross,t.maxCross);}
+        var c=origin+offset(align,0,1,size-t.breadth);
+        if(b.wrap && b.wrapReverse){c=cross-c-t.breadth;}
+        if(row){t.x=x+a;t.y=y+c;t.w=t.extent;t.h=t.breadth;}
+        else{t.x=x+c;t.y=y+a;t.w=t.breadth;t.h=t.extent;}
+        cursor+=t.extent+b.gap;
+        i+=1;
+    }
+}
+// Invalid parameters leave the previous rectangles intact. If minimum sizes
+// do not fit, preserve them and report overflow for scrolling or clipping.
+pub fn layout(b:Box,x:int64,y:int64,w:int64,h:int64)->bool{
+    if(!valid(b,x,y,w,h)){return false;}
+    b.error="";b.lines=0;b.overflowMain=0;b.overflowCross=0;
+    if(b.items.Len()==0){return true;}
+    var main=Math.Imax(0,w-b.left-b.right);
+    var cross=Math.Imax(0,h-b.top-b.bottom);
+    if(b.direction=="column" || b.direction=="column-reverse"){
+        let width=main;main=cross;cross=width;
+    }
+    var lineGap=b.lineGap;
+    if(lineGap==-1){lineGap=b.gap;}
+    let natural=measure(b,main,lineGap);
+    let extra=Math.Imax(0,cross-natural);
+    b.overflowCross=Math.Imax(0,natural-cross);
+    var origin:int64=0;
+    var start:int32=0;
+    while(start<b.items.Len()){
+        let line=b.items.Get(start);
+        var size=line.lineSize;
+        var shift:int64=0;
+        if(!b.wrap){size=cross;}
+        else if(b.content=="stretch"){
+            size+=extra*(line.line+1)/b.lines-extra*line.line/b.lines;
+        }else{shift=offset(b.content,line.line,b.lines,extra);}
+        position_line(b,start,main,cross,origin+shift,size,x+b.left,y+b.top);
+        origin+=size+lineGap;
+        start=line.endIndex;
+    }
+    return true;
+}
+
+// Example editor toolbar. Only Search flexes, down to its readable minimum.
+pub fn toolbar()->Box{
+    let b=box("row");b.gap=8;b.align="center";
+    padding(b,4,10,4,10);
+    let scene=item("Scene",88,28);scene.shrink=0;add(b,scene);
+    let game=item("Game",84,28);game.shrink=0;add(b,game);
+    let search=item("Search",184,28);search.minMain=96;search.grow=1;add(b,search);
+    let play=item("Play",64,28);play.shrink=0;add(b,play);
+    return b;
+}
+// Example admin dashboard. Cards wrap independently of how many rows fit.
+pub fn admin()->Box{
+    let b=box("row");b.wrap=true;b.gap=12;b.lineGap=16;
+    b.justify="center";b.content="start";padding(b,16,16,16,16);
+    let ids=["Projects","Builds","Members","Storage"];
+    var i:int32=0;
+    while(i<ids.Len()){
+        let card=item(ids.Get(i),208,112);
+        card.minMain=176;card.maxMain=384;card.grow=1;
+        add(b,card);
+        i+=1;
+    }
+    return b;
+}

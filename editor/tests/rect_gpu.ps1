@@ -1,16 +1,15 @@
-#requires -Version 7.5
+#requires -Version 7.7
 param([string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $out=[IO.Directory]::CreateDirectory("$root/build/rect-gpu-$([guid]::NewGuid().ToString('N'))").FullName
 "Rectangle GPU: $out"
 Push-Location -LiteralPath $root
 try {
-    & $Wang build-bin tests/rect_gpu.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) { throw 'Native rectangle probe build failed' }
+    Invoke-BeProcess $Wang @('build-bin','tests/rect_gpu.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
 } finally { Pop-Location }
 # Indexed GLB with a real hole, not transparent pixels or a bounding box.
 $null=[IO.Directory]::CreateDirectory("$out/assets/models")

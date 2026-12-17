@@ -1,11 +1,13 @@
-#requires -Version 7.5
-param([string]$Engine="$PSScriptRoot/../BlackEngine",[string]$Wang="$PSScriptRoot/../wang/target/release/wang.exe")
+#requires -Version 7.7
+param([string]$Engine="$PSScriptRoot/..",[string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $Engine=(Get-Item $Engine).FullName
 $old=$env:WANG_EXE
 Push-Location $PSScriptRoot
 try {
-    $env:WANG_EXE=(Get-Item $Wang).FullName
+    $env:WANG_EXE=$Wang
     $out=[IO.Directory]::CreateDirectory("$PSScriptRoot/build/review-$([guid]::NewGuid().ToString('N'))").FullName
     $project="$out/Demo"
     & "$Engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $project
@@ -27,9 +29,8 @@ try {
     } finally {$g.Dispose();$bmp.Dispose()}
     $hash=(Get-FileHash $png).Hash
     if ((Get-FileHash "$Engine/src/ui/slice.wang").Hash -ne (Get-FileHash src/slice.wang).Hash) {throw 'Runtime and editor geometry drift'}
-    & $Wang build-bin tests/review.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE){throw 'Compile failed'}
-    Copy-Item -Recurse ../wang-gui/fonts/private "$out/bin/fonts"
+    Invoke-BeProcess $Wang @('build-bin','tests/review.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Copy-Item -Recurse ../packages/wang-gui/fonts/private "$out/bin/fonts"
     & "$out/bin/BlackEngine-Editor.exe" $project $Engine $out |Tee-Object -FilePath "$out/report.log"
     if ($LASTEXITCODE -or !(Select-String -LiteralPath "$out/report.log" -SimpleMatch 'Review PASS')){throw 'UI validation failed'}
     if ((Get-FileHash $png).Hash -ne $hash) {throw 'Unexpected PNG edit'}

@@ -1,22 +1,21 @@
-#requires -Version 7.5
+#requires -Version 7.7
 param([string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $out=[IO.Directory]::CreateDirectory("$root/build/perspective-$([guid]::NewGuid().ToString('N'))").FullName
 "Perspective probe: $out"
 Push-Location $root
 try {
-    & $Wang build-bin tests/perspective.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) { throw 'Perspective probe build failed' }
+    Invoke-BeProcess $Wang @('build-bin','tests/perspective.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     [void][IO.Directory]::CreateDirectory("$out/bin/fonts")
     foreach ($file in 'NotoSansSC-Regular.ttf','NotoSerifSC-Regular.ttf') {
-        Copy-Item -LiteralPath "$root/../wang-gui/fonts/private/$file" -Destination "$out/bin/fonts"
+        Copy-Item -LiteralPath "$root/../packages/wang-gui/fonts/private/$file" -Destination "$out/bin/fonts"
     }
     [void][IO.Directory]::CreateDirectory("$out/assets/models")
     foreach ($file in 'gameplay.scene.json','models/orbit.glb') {
-        Copy-Item -LiteralPath "$root/../BlackEngine/assets/$file" -Destination "$out/assets/$file"
+        Copy-Item -LiteralPath "$root/../assets/$file" -Destination "$out/assets/$file"
     }
     & "$out/bin/BlackEngine-Editor.exe" $out | Tee-Object "$out/perspective.log"
     if ($LASTEXITCODE) { throw "Perspective probe failed $LASTEXITCODE" }

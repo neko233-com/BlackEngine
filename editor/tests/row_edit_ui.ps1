@@ -1,14 +1,14 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # Each run uses a fresh native process, profile, and disposable gameplay project.
-param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../../BlackEngine",[switch]$Players,[switch]$Sprites)
+param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..",[switch]$Players,[switch]$Sprites)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 if ($Sprites -and $Players) { throw 'The 2D hierarchy is tools-only: use -Sprites separately from -Players.' }
 $template=if ($Sprites) {'demo2d'} else {'demo3d'}
 $root=(Get-Item -LiteralPath "$PSScriptRoot/..").FullName
 $Engine=(Get-Item -LiteralPath $Engine).FullName
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $out=[IO.Directory]::CreateDirectory("$root/build/row-edit-$([guid]::NewGuid().ToString('N'))").FullName
 "Row editing evidence: $out"
 $app="$out/层级 QA"
@@ -46,9 +46,8 @@ Push-Location -LiteralPath $root
 try {
     $env:WANG_EXE=$Wang
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/profile").FullName
-    & $Wang build-bin tests/row_edit_ui.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) { throw 'Cannot compile native row editing test' }
-    Copy-Item -Recurse -LiteralPath "$root/../wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Invoke-BeProcess $Wang @('build-bin','tests/row_edit_ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Copy-Item -Recurse -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
     & "$Engine/tools/templates.ps1" -Action Create -Id $template -ScenePreset gameplay -Project $app
     if ($LASTEXITCODE) { throw 'Cannot create disposable gameplay project' }
     foreach ($path in $app,"$app/assets",$scene) {

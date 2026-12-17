@@ -21,8 +21,8 @@ $build=$PSCmdlet.ParameterSetName -eq 'Build'
 if ($build) {
     $file=Join-Path $OutDir 'BlackEngine-Editor.exe'
     if (Test-Path -LiteralPath $file) { throw 'Expected a fresh Editor build directory' }
-    & $Wang build-bin src/main.wang --backend native --no-plugins --mode app -o $OutDir | Out-Host
-    if ($LASTEXITCODE) { throw 'Native AOT build failed' }
+    . "$PSScriptRoot/../../scripts/guard.ps1"
+    Invoke-BeProcess $Wang @('build-bin','src/main.wang','--backend','native','--no-plugins','--mode','app','-o',$OutDir) 900 | Out-Host
     if ((Get-Item -LiteralPath $file).LinkType) { throw 'Refusing a linked Editor binary' }
     $stream=[IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
 } else {

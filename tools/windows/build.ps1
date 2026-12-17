@@ -1,4 +1,4 @@
-#requires -Version 7.5
+#requires -Version 7.7
 param([string]$Entry, [string]$Version, [string]$OutDir, [switch]$VerifyInstall,
       [string]$BaseTexture, [string]$BaseAudio, [string]$Scene, [string]$GraphRgb,
     [ValidateRange(240,8192)][int]$Width=1920,
@@ -147,8 +147,8 @@ try {
         $rcLines += '304 RCDATA "main.bemesh"'
     }
     if (!$Entry) { $Entry = "$root/src/windows_player.wang" }
-    & $wang build-cpp $Entry --mode app --no-plugins --emit-cpp -o $temp
-    if ($LASTEXITCODE) { throw 'Windows player AOT emission failed' }
+    try { Invoke-BeProcess $wang @('build-cpp',$Entry,'--mode','app','--no-plugins','--emit-cpp','-o',$temp) 600 }
+    catch { throw "Windows player AOT emission failed: $_" }
     $unit = @(Get-ChildItem -LiteralPath $temp -File -Filter '*.cpp')
     if ($unit.Count -ne 1) { throw 'Expected a single Wang translation unit' }
     $particles=$Game -and (Select-String -LiteralPath $unit[0].FullName -SimpleMatch 'static WValue fn_m0__project_vfx_create(' -Quiet)

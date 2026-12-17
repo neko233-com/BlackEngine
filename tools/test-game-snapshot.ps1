@@ -1,4 +1,4 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # Build real Wang translation units, using the same opt-in bridge as preview.
 param([string]$SpritesProject,[string]$WorldProject,[switch]$Web)
 $ErrorActionPreference='Stop'
@@ -283,8 +283,8 @@ foreach ($template in 'demo2d','demo3d') {
         Copy-Item -LiteralPath "$root/src" -Destination $stage -Recurse
         $entry = "$stage/src/player_geometry.wang"
         & "$PSScriptRoot/stage-game.ps1" -Project $project -Stage $stage -Entry $entry -Speed 1 -GameplayOnly
-        & $wang build-cpp $entry --mode app --no-plugins --emit-cpp -o $stage
-        if ($LASTEXITCODE) { throw 'Wang generation failed' }
+        try { Invoke-BeProcess $wang @('build-cpp',$entry,'--mode','app','--no-plugins','--emit-cpp','-o',$stage) 600 }
+        catch { throw "Wang generation failed: $_" }
         $unit = (Get-ChildItem -LiteralPath $stage -File -Filter '*.cpp').FullName
         $source = [IO.File]::ReadAllText($unit)
         $start = $source.LastIndexOf('int main(int argc, char** argv)')

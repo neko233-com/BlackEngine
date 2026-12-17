@@ -3,7 +3,8 @@
 # native player, project code or system font registration. Not a GPU readback.
 param(
     [Parameter(Mandatory)][string]$Trace,
-    [Parameter(Mandatory)][string]$Output
+    [Parameter(Mandatory)][string]$Output,
+    [switch]$ContractFonts
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
@@ -15,24 +16,30 @@ if ($source.PSIsContainer -or $source.LinkType -or $source.Length -gt 64MB) {thr
 $path=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
 if ([IO.Path]::GetExtension($path) -ine '.png' -or (Test-Path -LiteralPath $path)) {throw 'Use a fresh .png output path'}
 
-# Deliberately load only the two Editor families from the trusted GUI dependency.
+# Standard verification always requires private faces. An explicit contract
+# replay can exercise layout with system fonts while the private package is absent.
 $private=[Drawing.Text.PrivateFontCollection]::new()
 $faces=@{}
 $fonts=@{}
-$fontDir=Join-Path $PSScriptRoot '../../wang-gui/fonts/private'
+$fontDir=Join-Path $PSScriptRoot '../../packages/wang-gui/fonts/private'
 $canvas=$g=$brush=$pen=$format=$null
 $lineNumber=0
 try {
-    $manifest=Get-Content -LiteralPath "$fontDir/manifest.json" -Raw | ConvertFrom-Json
-    foreach ($file in 'NotoSansSC-Regular.ttf','NotoSerifSC-Regular.ttf') {
-        $ttf=Get-Item -LiteralPath (Join-Path $fontDir $file)
-        $record=@($manifest | Where-Object file -CEQ $file)
-        if ($ttf.LinkType -or $record.Count -ne 1 -or (Get-FileHash -LiteralPath $ttf.FullName).Hash -ine $record[0].sha256) {
-            throw "Unexpected private font: $file"
+    if ($ContractFonts) {
+        $faces['BlackEngine Sans']=[Drawing.FontFamily]::new('Microsoft YaHei UI')
+        $faces['BlackEngine Serif']=[Drawing.FontFamily]::new('SimSun')
+    } else {
+        $manifest=Get-Content -LiteralPath "$fontDir/manifest.json" -Raw | ConvertFrom-Json
+        foreach ($file in 'NotoSansSC-Regular.ttf','NotoSerifSC-Regular.ttf') {
+            $ttf=Get-Item -LiteralPath (Join-Path $fontDir $file)
+            $record=@($manifest | Where-Object file -CEQ $file)
+            if ($ttf.LinkType -or $record.Count -ne 1 -or (Get-FileHash -LiteralPath $ttf.FullName).Hash -ine $record[0].sha256) {
+                throw "Unexpected private font: $file"
+            }
+            $private.AddFontFile($ttf.FullName)
         }
-        $private.AddFontFile($ttf.FullName)
+        foreach ($family in $private.Families) { $faces[$family.Name]=$family }
     }
-    foreach ($family in $private.Families) { $faces[$family.Name]=$family }
     foreach ($name in 'BlackEngine Sans','BlackEngine Serif') {
         if (!$faces.ContainsKey($name)) {throw "Missing private family: $name"}
         foreach ($px in 14,16) {
@@ -46,8 +53,8 @@ try {
     $format.Trimming=[Drawing.StringTrimming]::EllipsisCharacter
     $pen=[Drawing.Pen]::new([Drawing.Color]::Black)
     $brush=[Drawing.SolidBrush]::new([Drawing.Color]::Black)
-    $counts=[ordered]@{box=0;tri=0;line=0;text=0;clip=0;font=0}
-    $arity=@{size=3;box=6;tri=8;line=6;text=8;clip=5;font=3}
+    $counts=[ordered]@{box=0;tri=0;line=0;text=0;clip=0;font=0;sprite=0}
+    $arity=@{size=3;box=6;tri=8;line=6;text=8;clip=5;font=3;sprite=6}
     $values=[int[]]::new(8)
     $points=[Drawing.Point[]]::new(3)
     $utf8=[Text.UTF8Encoding]::new($false,$true)
@@ -92,6 +99,19 @@ try {
         if ($rgb -lt 0 -or $rgb -gt 16777215) {throw 'Invalid RGB'}
         $brush.Color=[Drawing.Color]::FromArgb(-16777216 -bor $rgb)
         switch -CaseSensitive ($op) {
+            'sprite' {
+                if (!$ContractFonts -or $rgb -notin 2,3,4 -or $w -lt 1 -or $w -gt 8192 -or $h -lt 1 -or $h -gt 8192) {
+                    throw 'Invalid contract sprite'
+                }
+                $resource=@('assets/sprites.png','assets/sprites-night.png','templates/previews/sprites.png')[$rgb-2]
+                $sprite=[Drawing.Bitmap]::new("$PSScriptRoot/../../$resource")
+                $state=$g.Save()
+                try {
+                    $g.InterpolationMode=[Drawing.Drawing2D.InterpolationMode]::NearestNeighbor
+                    $g.PixelOffsetMode=[Drawing.Drawing2D.PixelOffsetMode]::Half
+                    $g.DrawImage($sprite,[Drawing.Rectangle]::new($x,$y,$w,$h))
+                } finally { $g.Restore($state); $sprite.Dispose() }
+            }
             'box' {
                 if ($w -lt 0 -or $h -lt 0) {throw 'Invalid box dimensions'}
                 $g.FillRectangle($brush,$x,$y,$w,$h)
@@ -121,7 +141,7 @@ try {
     $g.Dispose(); $g=$null
     $stream=[IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
     try {$canvas.Save($stream,[Drawing.Imaging.ImageFormat]::Png)} finally {$stream.Dispose()}
-    [ordered]@{ok=$true;renderer='software-replay';width=$canvas.Width;height=$canvas.Height;commands=$counts;path=$path} | ConvertTo-Json -Compress
+    [ordered]@{ok=$true;renderer=$(if ($ContractFonts) {'software-contract-system-fonts'} else {'software-replay'});width=$canvas.Width;height=$canvas.Height;commands=$counts;path=$path} | ConvertTo-Json -Compress
 } catch {
     throw "UI software replay failed at record ${lineNumber}: $($_.Exception.Message)"
 } finally {

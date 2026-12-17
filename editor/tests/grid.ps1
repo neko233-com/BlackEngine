@@ -1,17 +1,16 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # Exercise an actual maximized 4K window; no synthetic viewport fallback.
 param([string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $out=[IO.Directory]::CreateDirectory("$root/build/grid-$([guid]::NewGuid().ToString('N'))").FullName
 "Grid probe: $out"
 Push-Location $root
 try {
-    & $Wang build-bin tests/grid.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) { throw 'Grid probe build failed' }
-    Copy-Item -LiteralPath "$root/../BlackEngine/assets/gameplay.scene.json" -Destination "$out/sample.json"
+    Invoke-BeProcess $Wang @('build-bin','tests/grid.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Copy-Item -LiteralPath "$root/../assets/gameplay.scene.json" -Destination "$out/sample.json"
     & "$out/bin/BlackEngine-Editor.exe" $out | Tee-Object "$out/grid.log"
     if ($LASTEXITCODE) { throw "Grid probe failed $LASTEXITCODE" }
     if (!(Select-String -LiteralPath "$out/grid.log" -Pattern '^PASS 4K Scene' -Quiet)) { throw 'Missing WGL proof' }

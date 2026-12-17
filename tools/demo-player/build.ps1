@@ -1,4 +1,4 @@
-#requires -Version 7.5
+#requires -Version 7.7
 param(
     [Parameter(Mandatory)][string]$Project,
     [Parameter(Mandatory)][ValidateSet('demo2d','demo3d')][string]$Id,
@@ -82,10 +82,11 @@ fn main() {
     }
 }
 '@
-    & $wang check "$stage/src/main.wang"
-    if ($LASTEXITCODE) { throw 'Wang game check failed' }
-    & $wang build-bin "$stage/adapter.wang" --mode app --backend native --no-plugins -o "$stage/obj"
-    if ($LASTEXITCODE -or ![IO.File]::Exists("$stage/obj/game.obj")) { throw 'Wang native object emission failed' }
+    try { Invoke-BeProcess $wang @('check',"$stage/src/main.wang") 120 }
+    catch { throw "Wang game check failed: $_" }
+    try { Invoke-BeProcess $wang @('build-bin',"$stage/adapter.wang",'--mode','app','--backend','native','--no-plugins','-o',"$stage/obj") 600 }
+    catch { throw "Wang native object emission failed: $_" }
+    if (![IO.File]::Exists("$stage/obj/game.obj")) { throw 'Wang native object emission failed' }
     # Only validated integers are emitted, including the UTF-16 title.
     $units=($title.ToCharArray() | ForEach-Object {[int]$_}) -join ','
     $type=if ($Id -eq 'demo2d') {2} else {3}

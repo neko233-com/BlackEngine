@@ -1,11 +1,11 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # Exercise the distributed authoring API and the real loader without a window.
-param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../../BlackEngine")
+param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..")
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $Engine=(Get-Item -LiteralPath $Engine).FullName
 $out=[IO.Directory]::CreateDirectory("$root/build/view-tools-$([guid]::NewGuid().ToString('N'))").FullName
 $project=[IO.Directory]::CreateDirectory("$out/视图 QA").FullName
@@ -25,8 +25,7 @@ try {
     [void][IO.Directory]::CreateDirectory("$broken/Editor")
     $text=[IO.File]::ReadAllText($catalog)
     [IO.File]::WriteAllText("$broken/Editor/toolbar.beui",$text.Replace("`tgame`n","`tGame`n"))
-    & $Wang build-bin tests/view_tools.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) {throw 'Native view tools probe build failed'}
+    Invoke-BeProcess $Wang @('build-bin','tests/view_tools.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     & "$out/bin/BlackEngine-Editor.exe" $project $broken | Tee-Object -FilePath "$out/probe.log"
     if ($LASTEXITCODE -or !(Select-String -LiteralPath "$out/probe.log" -SimpleMatch 'PASS project view tools')) {
         throw 'Native view tools probe failed'

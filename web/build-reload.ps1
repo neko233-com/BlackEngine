@@ -1,4 +1,4 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # Local, trusted Wang source only. Never writes to the project or dist.
 using namespace System.IO
 using namespace System.Security.Cryptography
@@ -77,8 +77,8 @@ if (!$Generation) {
     $target=Join-Path $dest "game-$Generation.bewang"
     if ([Path]::Exists($target)) { throw 'Use a fresh generation' }
 }
-$work=Join-Path $base ([guid]::NewGuid().ToString('N'))
-$null=New-Item -Path $work -ItemType Directory
+$run=New-BeRunCache
+$work=$run.FullName
 $clock=[Diagnostics.Stopwatch]::StartNew()
 try {
     Copy-Item -LiteralPath "$root/src","$root/wang.toml" -Destination $work -Recurse
@@ -90,8 +90,8 @@ try {
     $copy=& "$tools/reload-schema.ps1" -Source "$work/src/project" -PackageRoot $work
     if ($copy.Digest -cne $code.Digest -or $copy.Schema -cne $code.Schema) {throw 'Sources changed during staging'}
     $wang=Get-Wang
-    & $wang check $entry
-    if ($LASTEXITCODE) {throw 'Wang check failed'}
+    try { Invoke-BeProcess $wang @('check',$entry) 120 }
+    catch { throw "Wang check failed: $_" }
     if (!$Generation) {
         $group=($settings.palette -eq 1) ? 'night' : ''
         $graph=& "$tools/read-graph.ps1" -Graph "$Project/assets/game.graph.json" -AssetGroup $group
@@ -117,8 +117,9 @@ try {
         $json=$artifact | ConvertTo-Json -Compress
         [File]::Move("$site/game.mjs","$site/game-host.mjs")
         [File]::WriteAllText("$site/game.mjs","const expected=$json;"+[char]10+[File]::ReadAllText("$PSScriptRoot/dev-game.mjs"))
-        & node --check "$site/game.mjs"
-        if ($LASTEXITCODE) {throw 'Invalid local preview module'}
+        $node=(Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
+        try { Invoke-BeProcess $node @('--check',"$site/game.mjs") 30 }
+        catch { throw "Invalid local preview module: $_" }
         [void][Directory]::CreateDirectory("$work/preview")
         [File]::WriteAllText("$work/preview/source.json",$json)
         [Directory]::Move($site,"$work/preview/site")
@@ -145,8 +146,5 @@ try {
     }
     "Generation=$Generation digest=$($code.Digest) schema=$($code.Schema) elapsedMs=$($clock.ElapsedMilliseconds)"
 } finally {
-    # Only the unique, freshly created engine staging directory is disposable.
-    if ([Path]::GetDirectoryName($work) -ceq $base -and [Path]::GetFileName($work) -cmatch '\A[a-f0-9]{32}\z') {
-        [Directory]::Delete($work,$true)
-    }
+    Close-BeRunCache $run
 }

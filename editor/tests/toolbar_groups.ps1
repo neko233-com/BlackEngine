@@ -1,11 +1,11 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # Disposable project, isolated preferences and a dedicated native HWND only.
-param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../../BlackEngine")
+param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..")
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
-if (!$Wang) { $Wang="$root/../wang/target/release/wang.exe" }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+. "$PSScriptRoot/../tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $Engine=(Get-Item -LiteralPath $Engine).FullName
 $out=[IO.Directory]::CreateDirectory("$root/build/toolbar-groups-$([guid]::NewGuid().ToString('N'))").FullName
 $project="$out/工具栏 QA"
@@ -42,9 +42,8 @@ fn main(){
     if ([IO.File]::ReadAllLines($catalog).Length -ne 129) {throw 'Expected 128 registered rows'}
     $guarded=@($catalog,"$project/assets/main.scene","$project/game.settings.json","$project/player.settings.json")
     $before=(Get-FileHash -LiteralPath $guarded).Hash -join ':'
-    & $Wang build-bin tests/toolbar_groups.wang --backend native --no-plugins -o "$out/bin"
-    if ($LASTEXITCODE) { throw 'Native toolbar groups probe build failed' }
-    Copy-Item -Recurse -LiteralPath "$root/../wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Invoke-BeProcess $Wang @('build-bin','tests/toolbar_groups.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Copy-Item -Recurse -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/profile").FullName
     & "$out/bin/BlackEngine-Editor.exe" $project $Engine $out | Tee-Object -FilePath "$out/test.log"
     if ($LASTEXITCODE -or !(Select-String -LiteralPath "$out/test.log" -SimpleMatch 'Toolbar groups HWND PASS')) {
