@@ -13,7 +13,7 @@ import "extension_panel.wang" as extension;
 
 pub class Session {
     root:string;expected:string;doc:draft.Draft;form:ui.View;preview:extension.View;
-    width:int64;height:int64;published:bool;
+    width:int64;height:int64;published:bool;grabX:int64;grabY:int64;
 }
 fn bind(s:Session){
     let d=s.doc;let u=s.form;let p=s.preview;
@@ -24,6 +24,15 @@ fn bind(s:Session){
     u.editing="";u.pending=false;u.replace=false;u.message="";d.error="";
     if(extension.active(p)!=page.id){p.offset=0;}
     p.book=d.book;p.page=d.page;p.width= -1;p.focus=d.selected;
+    extension.unfold_path(p,d.selected);
+    u.visible.Clear();
+    var row:int32=0;
+    while(row<page.items.Len()){
+        u.visible.Push(row);
+        let a=page.items.Get(row);
+        if(a.kind=="group" && extension.folded(p,a.id)){row=a.subtreeEnd;}
+        else{row+=1;}
+    }
     ui.reveal(d,u);
 }
 pub fn open(root:string,live:extension.View)->Session{
@@ -33,7 +42,7 @@ pub fn open(root:string,live:extension.View)->Session{
     if(snapshot.missing){text=draft.encode(live.book);}
     let d=draft.open(text,live.page);
     let s=new Session{root:root,expected:snapshot.text,doc:d,form:u,preview:extension.view(),
-        width:0,height:0,published:false};
+        width:0,height:0,published:false,grabX:0,grabY:0};
     if(!snapshot.ok){d.error=snapshot.error;return s;}
     var revision="";
     if(!snapshot.missing){revision=Crypto.Sha256(text);}
@@ -45,6 +54,7 @@ pub fn dirty(s:Session)->bool{return s.form.pending || draft.dirty(s.doc);}
 pub fn draw(s:Session,v:gui.Ui,zh:bool,theme:css.Sheet){
     let u=s.form;
     ui.draw(v,zh,s.doc,u);
+    if(u.w<=0 || u.h<=0){return;}
     gui.origin(v,u.x,u.y);
     extension.preview(s.preview,v,theme,zh,u.w,u.h);
     gui.origin(v,0,0);
@@ -52,6 +62,7 @@ pub fn draw(s:Session,v:gui.Ui,zh:bool,theme:css.Sheet){
 }
 fn apply(s:Session)->bool{
     let u=s.form;let d=s.doc;
+    if(!u.pending && u.editing==""){return true;}
     if(u.pending){
         if(u.title){draft.title(d,u.en,u.zh);}
         else{draft.update(d,u.en,u.zh,u.value);}
@@ -116,29 +127,46 @@ fn drag(s:Session,v:gui.Ui){
     let abort=v.key==27 || v.key==516 || v.close || !mouse.owns(v) || !mouse.foreground(v) ||
         s.width!=v.width || s.height!=v.height || (v.key==0 && !mouse.pressed(1));
     if(!abort && v.key!=512 && v.key!=514 && v.wheel==0){return;}
-    if(v.wheel!=0){u.first-=v.wheel as int32;ui.clamp_scroll(u,s.doc.book.panels.Get(s.doc.page).items.Len());}
+    if(v.wheel!=0){u.first-=v.wheel as int32;ui.clamp_scroll(u,u.visible.Len());}
     u.drop= -1;
-    if(!abort && in_list(u,v.host.x,v.host.y)){u.drop=ui.drop_index(s.doc,u,v.host.y);}
+    let dx=v.host.x-s.grabX;let dy=v.host.y-s.grabY;
+    if(!abort && (dx>=4 || dx<= -4 || dy>=4 || dy<= -4) && in_list(u,v.host.x,v.host.y)){
+        u.drop=ui.drop_index(s.doc,u,v.host.y);
+    }
     v.dirty=true;
     if(!abort && v.key!=514){return;}
     gui.drag_samples(v,false);if(mouse.owns(v)){mouse.release();}
     u.dragging=false;
-    if(u.drop>=0 && draft.move(s.doc,u.drop)){bind(s);}
-    u.drop= -1;
+    if(u.drop>=0){
+        var moved=false;
+        if(u.into){moved=draft.into(s.doc,u.drop);}
+        else{moved=draft.move(s.doc,u.drop);}
+        if(moved){bind(s);}
+    }
+    u.drop= -1;u.into=false;u.dropSlot= -1;
 }
 fn select_row(s:Session,v:gui.Ui,id:string){
     let d=s.doc;let u=s.form;
     var i:int32=0;
     while(i<d.book.panels.Get(d.page).items.Len()){
         let n=ToString(i);
-        let handle=id=="pd:drag:"+n;
-        if(handle || id=="pd:select:"+n || id=="pd:preview:"+n){
+        if(id=="pd:fold:"+n){
+            let item=d.book.panels.Get(d.page).items.Get(i);
+            if(item.kind=="group" && item.subtreeEnd>i+1){
+                extension.fold(s.preview,i,!extension.folded(s.preview,item.id));
+                draft.select(d,d.page,i);u.title=false;bind(s);
+            }
+            return;
+        }
+        let handle=id=="pd:drag:"+n || id=="pd:select:"+n;
+        if(handle || id=="pd:preview:"+n){
             draft.select(d,d.page,i);u.title=false;bind(s);
             if(handle && mouse.pressed(1)){
                 mouse.capture(v);
                 if(mouse.owns(v)){
                     s.width=v.width;s.height=v.height;
-                    gui.drag_samples(v,true);u.dragging=true;u.drop=i;
+                    s.grabX=v.host.x;s.grabY=v.host.y;
+                    gui.drag_samples(v,true);u.dragging=true;u.drop= -1;u.into=false;
                 }
             }
             return;
@@ -160,7 +188,7 @@ fn command(s:Session,v:gui.Ui,id:string,zh:bool){
         if(id=="pd:prevvalue"){cycle(s,-1);}else{cycle(s,1);}return;
     }
     if(id=="pd:title" || id=="pd:item"){u.title=id=="pd:title";bind(s);return;}
-    if(id.StartsWith("pd:select:") || id.StartsWith("pd:drag:") || id.StartsWith("pd:preview:")){
+    if(id.StartsWith("pd:select:") || id.StartsWith("pd:drag:") || id.StartsWith("pd:preview:") || id.StartsWith("pd:fold:")){
         select_row(s,v,id);return;
     }
     if(id=="pd:undo"){draft.undo(d);}
@@ -171,8 +199,12 @@ fn command(s:Session,v:gui.Ui,id:string,zh:bool){
     else if(id=="pd:next" || id=="pd:prev"){
         let count=d.book.panels.Len();var delta:int32=1;if(id=="pd:prev"){delta= -1;}
         draft.select(d,(d.page+count+delta)%count,0);
-    }else if(id=="pd:up"){draft.move(d,d.selected-1);}
-    else if(id=="pd:down"){draft.move(d,d.selected+1);}
+    }else if(id=="pd:up" || id=="pd:down"){
+        let target=ui.sibling(d,id=="pd:up");
+        if(target>=0){draft.move(d,target);}
+    }
+    else if(id=="pd:indent"){draft.indent(d);}
+    else if(id=="pd:outdent"){draft.outdent(d);}
     else if(id=="pd:duplicate"){draft.duplicate(d);}
     else if(id=="pd:delete"){draft.remove(d);}
     else if(id.StartsWith("pd:add:")){draft.insert(d,id.Substr(7,id.Len()-7));}
@@ -242,9 +274,10 @@ pub fn event(s:Session,v:gui.Ui,zh:bool)->bool{
     if(v.close || v.key==27 || id=="pd:close"){
         u.confirm=dirty(s);return !u.confirm;
     }
+    if(!d.book.ok || u.visible.Len()==0){return false;}
     if(v.wheel!=0){
         if(in_list(u,v.host.x,v.host.y)){
-            u.first-=v.wheel as int32;ui.clamp_scroll(u,d.book.panels.Get(d.page).items.Len());
+            u.first-=v.wheel as int32;ui.clamp_scroll(u,u.visible.Len());
         }else if(v.host.x>=u.x && v.host.x<u.x+u.w && v.host.y>=u.y && v.host.y<u.y+u.h){
             extension.pan(s.preview,v.wheel);
         }
@@ -255,14 +288,18 @@ pub fn event(s:Session,v:gui.Ui,zh:bool)->bool{
     else if(v.ctrl && v.key==89){id="pd:redo";}
     else if(u.editing!="" && v.key!=513){input(s,v);return false;}
     else if(v.ctrl && v.key==68){id="pd:duplicate";}
+    else if(v.ctrl && v.key==71){id="pd:add:group";}
+    else if(v.ctrl && v.key==37){id="pd:outdent";}
+    else if(v.ctrl && v.key==39){id="pd:indent";}
     else if(v.key==46){id="pd:delete";}
     else if(v.key==37){id="pd:prev";}
     else if(v.key==39){id="pd:next";}
     else if(v.key==38 || v.key==40){
         if(v.ctrl){if(v.key==38){id="pd:up";}else{id="pd:down";}}
         else{
-            var i=d.selected+1;if(v.key==38){i=d.selected-1;}
-            if(i>=0 && i<d.book.panels.Get(d.page).items.Len()){id="pd:select:"+ToString(i);}
+            var delta:int32=1;if(v.key==38){delta= -1;}
+            let i=ui.adjacent(d,u,delta);
+            if(i>=0){id="pd:select:"+ToString(i);}
         }
     }
     command(s,v,id,zh);

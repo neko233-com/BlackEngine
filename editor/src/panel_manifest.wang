@@ -2,9 +2,12 @@
 // resolves a binding. Parsing a manifest cannot run code or look up paths.
 @version("1")
 
-pub class Item {id:string;kind:string;en:string;zh:string;value:string;}
+pub class Item {
+    id:string;kind:string;en:string;zh:string;value:string;
+    depth:int32;parent:int32;subtreeEnd:int32;
+}
 pub class Panel {id:string;en:string;zh:string;items:List<Item>;}
-pub class Book {ok:bool;error:string;line:int32;panels:List<Panel>;}
+pub class Book {ok:bool;error:string;line:int32;version:int32;panels:List<Panel>;}
 
 fn reject(b:Book,line:int32,reason:string)->Book{
     b.panels.Clear();
@@ -79,7 +82,7 @@ fn forbidden(data:bytes,i:int32)->bool{
     return second==129 && third>=166 && third<=169;
 }
 pub fn parse(text:string)->Book{
-    let b=new Book{ok:false,error:"",line:0,panels:List.New()};
+    let b=new Book{ok:false,error:"",line:0,version:1,panels:List.New()};
     if(text.Len()>65536){return reject(b,0,"manifest exceeds 65536 bytes");}
     let data=text.AsBytes();
     if(data.Len()>65536){return reject(b,0,"manifest exceeds 65536 bytes");}
@@ -98,11 +101,15 @@ pub fn parse(text:string)->Book{
     }
     var body=text.Replace("\r\n","\n");
     if(body.EndsWith("\n")){body=body.Substr(0,body.Len()-1);}
-    if(body=="" || !body.StartsWith("BEPANEL1")){return reject(b,1,"expected BEPANEL1");}
+    if(body==""){return reject(b,1,"expected BEPANEL1 or BEPANEL2");}
     let rows=body.Split("\n");
-    if(rows.Get(0)!="BEPANEL1"){return reject(b,1,"expected BEPANEL1");}
+    if(rows.Get(0)=="BEPANEL2"){b.version=2;}
+    else if(rows.Get(0)!="BEPANEL1"){return reject(b,1,"expected BEPANEL1 or BEPANEL2");}
     if(rows.Len()==1){return reject(b,1,"missing panel");}
     let ids:Map<string,bool> = Map.New();
+    let sources:List<int32> = List.New();
+    var parent:int32=-1;
+    var depth:int32=0;
     var panelLine:int32=0;
     var i:int32=1;
     while(i<rows.Len()){
@@ -111,9 +118,20 @@ pub fn parse(text:string)->Book{
         if(row=="" || row.EndsWith("\t")){return reject(b,line,"empty row or field");}
         let fields=row.Split("\t");
         let kind=fields.Get(0);
+        if(kind=="end" && b.version==2){
+            if(fields.Len()!=1 || parent<0){return reject(b,line,"unexpected group end");}
+            let items=b.panels.Get(b.panels.Len()-1).items;
+            let group=items.Get(parent);
+            group.subtreeEnd=items.Len();
+            parent=group.parent;depth-=1;
+            i+=1;continue;
+        }
         var expected:int32=4;
         if(kind=="divider"){expected=2;}
         else if(kind=="metric" || kind=="button"){expected=5;}
+        else if(kind=="group" && b.version==2){
+            if(depth>=8){return reject(b,line,"group depth exceeds eight");}
+        }
         else if(kind!="panel" && kind!="section" && kind!="label"){return reject(b,line,"unknown row kind");}
         if(fields.Len()!=expected){return reject(b,line,"wrong field count");}
         let id=fields.Get(1);
@@ -126,6 +144,7 @@ pub fn parse(text:string)->Book{
             if(!caption(en) || !caption(zh)){return reject(b,line,"invalid English or Chinese caption");}
         }
         if(kind=="panel"){
+            if(parent>=0){return reject(b,line,"unclosed group before panel");}
             if(b.panels.Len()>=16){return reject(b,line,"too many panels");}
             if(panelLine>0 && b.panels.Get(b.panels.Len()-1).items.Len()==0){return reject(b,panelLine,"empty panel");}
             b.panels.Push(new Panel{id:id,en:en,zh:zh,items:List.New()});
@@ -139,26 +158,29 @@ pub fn parse(text:string)->Book{
                 if(kind=="metric" && !binding(value)){return reject(b,line,"unknown metric");}
                 if(kind=="button" && !action(value)){return reject(b,line,"unknown action");}
             }
-            panel.items.Push(new Item{id:id,kind:kind,en:en,zh:zh,value:value});
+            let at=panel.items.Len();
+            panel.items.Push(new Item{id:id,kind:kind,en:en,zh:zh,value:value,
+                depth:depth,parent:parent,subtreeEnd:at+1});
+            sources.Push(line);
+            if(kind=="group"){parent=at;depth+=1;}
         }
         i+=1;
     }
+    if(parent>=0){return reject(b,rows.Len(),"unclosed group");}
     if(panelLine==0){return reject(b,1,"missing panel");}
     if(b.panels.Get(b.panels.Len()-1).items.Len()==0){return reject(b,panelLine,"empty panel");}
     // Resolve panel links after the entire file, including forward links.
-    line=1;i=0;
+    var itemIndex:int32=0;i=0;
     while(i<b.panels.Len()){
         let panel=b.panels.Get(i);
-        line+=1;
         var j:int32=0;
         while(j<panel.items.Len()){
             let item=panel.items.Get(j);
-            line+=1;
             if(item.kind=="button" && item.value.StartsWith("panel:") &&
                 index(b,item.value.Substr(6,item.value.Len()-6))<0){
-                return reject(b,line,"unknown target panel");
+                return reject(b,sources.Get(itemIndex),"unknown target panel");
             }
-            j+=1;
+            j+=1;itemIndex+=1;
         }
         i+=1;
     }

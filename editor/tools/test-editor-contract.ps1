@@ -428,6 +428,9 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
     }
     "Headless GUI contract replay ${clientW}x${clientH}: $frame frames, $events events"
 }
+$reuseLayout=$LayoutSteps -and !($Units -or $Mesh -or $Storage -or $LayoutFiles -or $WaveBudget -or $CanvasGpu)
+$replayLease=$null
+$replayCache='uncached'
 $run=New-BeRunCache
 try {
     $base=$run.FullName
@@ -436,11 +439,15 @@ try {
     foreach($folder in 'app/src','gui/src'){
         [void][IO.Directory]::CreateDirectory("$base/$folder")
     }
-    $manifest=Get-Content -Raw -LiteralPath "$editor/wang.toml"
+    if ($reuseLayout) {
+        . "$PSScriptRoot/replay-cache.ps1"
+        Copy-BeReplayInputs $base $editor
+        $manifest=Get-Content -Raw -LiteralPath "$base/inputs/editor/wang.toml"
+    } else { $manifest=Get-Content -Raw -LiteralPath "$editor/wang.toml" }
     if(!$manifest.Contains('"../packages/wang-gui"') -or $manifest -match '(?m)^\s*\[build'){
         throw 'Review the editor dependencies before running the GUI contract check.'
     }
-    $packages=[IO.Path]::GetRelativePath($app,"$editor/../packages").Replace('\','/')
+    $packages=if ($reuseLayout) { '../packages' } else { [IO.Path]::GetRelativePath($app,"$editor/../packages").Replace('\','/') }
     $manifest.Replace('"../packages/wang-gui"','"../gui"').Replace('../packages/',"$packages/") |
         Set-Content -LiteralPath "$app/wang.toml"
     @'
@@ -474,10 +481,21 @@ entry = "src/gui.wang"
         Copy-Item -LiteralPath "$editor/tests/layout_storage.wang" -Destination "$app/tests"
         Copy-Item -LiteralPath "$editor/tests/layout_storage.ps1" -Destination $base
     }
+    if ($reuseLayout) {
+        New-BeReplayStage $base
+        $replayKey=''
+        try {
+            $replayKey=Get-BeReplayKey $base $Wang
+            $replayLease=Open-BeReplayCopy $base $replayKey
+            if ($replayLease) { $replayCache='hit' }
+        } catch { Write-Verbose "Replay cache lookup unavailable: $_" }
+    }
     Push-Location -LiteralPath $app
     try {
-        'Checking full editor sources against the headless GUI contract only'
-        Invoke-BeProcess $Wang @('check','src/main.wang') 120
+        if (!$replayLease) {
+            'Checking full editor sources against the headless GUI contract only'
+            Invoke-BeProcess $Wang @('check','src/main.wang') 120
+        }
         if($Storage -or $LayoutFiles){
             . "$PSScriptRoot/layout-file-cases.ps1"
             Invoke-BeProcess $Wang @('build-bin','tests/layout_file.wang','--backend','native','--no-plugins','-o',"$base/layoutfile") 240
@@ -543,13 +561,26 @@ entry = "src/gui.wang"
             Invoke-BeProcess "$base/budget/BlackEngine-Editor.exe" @() 45
         }
         if(!$Replay){return}
-        $manifest=Get-Content -Raw -LiteralPath "$app/wang.toml"
-        $manifest.Replace('"BlackEngine-Editor"','"EditorReplay"') | Set-Content -LiteralPath "$app/wang.toml"
-        foreach($name in 'replay','pointer','view_projection','layout_dialog'){
-            $target=if($name -eq 'replay'){'main'}else{$name}
-            Copy-Item -LiteralPath "$base/$name.wang" -Destination "$app/src/$target.wang"
+        if (!$replayLease) {
+            if ($reuseLayout) {
+                Set-Location -LiteralPath "$base/recording"
+            } else {
+                $manifest=Get-Content -Raw -LiteralPath "$app/wang.toml"
+                $manifest.Replace('"BlackEngine-Editor"','"EditorReplay"') | Set-Content -LiteralPath "$app/wang.toml"
+                foreach($name in 'replay','pointer','view_projection','layout_dialog'){
+                    $target=if($name -eq 'replay'){'main'}else{$name}
+                    Copy-Item -LiteralPath "$base/$name.wang" -Destination "$app/src/$target.wang"
+                }
+            }
+            Invoke-BeProcess $Wang @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',"$base/bin") 300
+            if ($reuseLayout -and $replayKey) {
+                try {
+                    if ($replayKey -ceq (Get-BeReplayKey $base $Wang) -and (Save-BeReplayCopy $base $replayKey)) {
+                        $replayCache='built'
+                    }
+                } catch { Write-Verbose "Replay cache not saved: $_" }
+            }
         }
-        Invoke-BeProcess $Wang @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',"$base/bin") 300
     } finally { Pop-Location }
     $project="$base/fixture"
     foreach($folder in 'fixture/src','fixture/assets','profile'){[void][IO.Directory]::CreateDirectory("$base/$folder")}
@@ -682,9 +713,13 @@ entry = "src/gui.wang"
     if($LayoutSteps){
         $passed=@($layoutRuns | Where-Object { !$_.ok }).Count -eq 0
         $summary=[ordered]@{ok=$passed;backend='recording';planSha256=$layoutPlan.sha;runs=$layoutRuns}
+        if ($reuseLayout) { $summary.replayCache=$replayCache }
         if($PanelDir){$summary.manifestSha256=$layoutPlan.manifestSha256}
         [IO.File]::WriteAllText("$TraceDir/summary.json",($summary|ConvertTo-Json -Depth 6 -Compress))
         $summary|ConvertTo-Json -Depth 6 -Compress
         if(!$passed){throw "Layout expectations failed. See $TraceDir/summary.json"}
     }
-} finally { Close-BeRunCache $run }
+} finally {
+    if ($replayLease) { $replayLease.Dispose() }
+    Close-BeRunCache $run
+}

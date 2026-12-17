@@ -1,14 +1,14 @@
 # BEF1 离线项目字库
 
-Windows、PowerShell 7.5+（STA、含 PresentationCore）。无需网络或系统字体安装。构建机需要相邻的 `wang-gui/fonts`，使用上游完整静态 Noto Sans SC 或 Noto Serif SC 及对应 SIL OFL 1.1，校验原始 SHA-256，直接按文件读取字形，绕开系统同名字体替换。运行端不需要 WPF 或 TTF。
+Windows、PowerShell 7.5+（STA、含 PresentationCore）。无需网络或系统字体安装。引擎自带 [中英文字体](../assets/fonts/README.md)，从 `assets/fonts` 读取完整静态 Noto Sans SC 或 Noto Serif SC 及对应 SIL OFL 1.1，校验原始 SHA-256，直接按文件读取字形，绕开系统同名字体替换。运行端不需要 WPF 或 TTF。
 
 ```powershell
 $dir = "build/local-font-$([guid]::NewGuid().ToString('N'))"
-pwsh -NoProfile -File tools/cook-font.ps1 -Corpus ../BlackEngine-demo-25D/assets/story.txt -Family Sans -Size 32 -Ascii -OutDir $dir
+pwsh -NoProfile -File tools/cook-font.ps1 -Corpus assets/fonts/sample.txt -Family Sans -Size 32 -Ascii -OutDir $dir
 pwsh -NoProfile -File tools/test-font-cook.ps1
 ```
 
-示例 `story.txt` 请换成可信本地 UTF-8 语料路径；多个文件在 pwsh 中用 `& ./tools/cook-font.ps1 -Corpus a.txt,b.txt -Family Serif -Size 22 -OutDir build/new-serif`。输出路径必须尚不存在；先在同级临时目录写齐再改名，已有文件不替换。分发整个输出目录：`font.befont`、`font.json`（来源、许可证、度量、SHA-256 和字节数）及对应的 `OFL-Noto*.txt`。不复制原 TTF，不生成修改版字体。哈希不是签名。
+示例 `sample.txt` 可换成项目的本地 UTF-8 语料路径；多个文件在 pwsh 中用 `& ./tools/cook-font.ps1 -Corpus a.txt,b.txt -Family Serif -Size 22 -OutDir build/new-serif`。输出路径必须尚不存在；先在同级临时目录写齐再改名，已有文件不替换。分发整个输出目录：`font.befont`、`font.json`（来源、许可证、度量、SHA-256 和字节数）及对应的 `OFL-Noto*.txt`。不复制原 TTF，不生成修改版字体。哈希不是签名。
 
 输入 1..64 文件、合计 ≤8 MiB，允许每文件开头一个 BOM。忽略 CR、LF、Tab，拒绝其他 C0/C1 控制符、DEL、内嵌 BOM、非法 UTF-8 和无字形码点。按 Unicode 标量去重和排序，保留空格和回退字符 `?`，可选 `-Ascii` 加全套 95 个可打印 ASCII。请用游戏中实际出现的文本，动态玩家输入可能含语料外字符。仅单字形灰度，不做整段排版、连字、字距调整、复杂文字成形或彩色 emoji。不同 Windows 栅格化版本不保证逐字节相同。
 

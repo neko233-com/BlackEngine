@@ -33,15 +33,18 @@ fn field(s:string)->bool{
 fn lines(b:manifest.Book,sep:string,trailing:bool)->string{
     if(!b.ok || b.panels.Len()>16){return "";}
     let rows:List<string> = List.New();
-    rows.Push("BEPANEL1");
+    rows.Push("BEPANEL"+ToString(b.version));
     var i:int32=0;
     while(i<b.panels.Len()){
         let p=b.panels.Get(i);
         if(!field(p.id) || !field(p.en) || !field(p.zh) || p.items.Len()>64){return "";}
         rows.Push("panel\t"+p.id+"\t"+p.en+"\t"+p.zh);
-        var j:int32=0;
+        var j:int32=0;var depth:int32=0;
         while(j<p.items.Len()){
             let a=p.items.Get(j);
+            if(a.depth<0 || a.depth>depth){return "";}
+            while(depth>a.depth){rows.Push("end");depth-=1;}
+            if(a.kind=="group"){depth+=1;}
             if(!field(a.kind) || a.kind=="panel" || !field(a.id) ||
                !field(a.en) || !field(a.zh) || !field(a.value)){return "";}
             var row=a.kind+"\t"+a.id;
@@ -53,6 +56,7 @@ fn lines(b:manifest.Book,sep:string,trailing:bool)->string{
             rows.Push(row);
             j+=1;
         }
+        while(depth>0){rows.Push("end");depth-=1;}
         i+=1;
     }
     if(trailing){rows.Push("");}
@@ -82,7 +86,7 @@ fn ready(d:Draft)->bool{return select(d,d.page,d.selected);}
 // Copy only the two lists being edited. Existing items are never mutated.
 // The parser builds a fully independent graph before we publish a change.
 fn candidate(d:Draft)->manifest.Book{
-    let b=new manifest.Book{ok:true,error:"",line:0,panels:List.New()};
+    let b=new manifest.Book{ok:true,error:"",line:0,version:d.book.version,panels:List.New()};
     var i:int32=0;
     while(i<d.book.panels.Len()){
         let p=d.book.panels.Get(i);
@@ -137,7 +141,7 @@ pub fn redo(d:Draft)->bool{return restore(d,d.future,d.past);}
 
 // Both panel and item IDs occupy one namespace. At most 256 declarations
 // are valid, so one of these 257 deterministic candidates must be free.
-fn fresh(b:manifest.Book,prefix:string)->string{
+fn occupied(b:manifest.Book)->Map<string,bool>{
     let ids:Map<string,bool> = Map.New();
     var i:int32=0;
     while(i<b.panels.Len()){
@@ -147,71 +151,133 @@ fn fresh(b:manifest.Book,prefix:string)->string{
         while(j<p.items.Len()){ids.Set(p.items.Get(j).id,true);j+=1;}
         i+=1;
     }
-    i=1;
+    return ids;
+}
+fn reserve(ids:Map<string,bool>,prefix:string)->string{
+    var i:int32=1;
     while(i<=257){
         let id=prefix+"_"+ToString(i);
-        if(!ids.Has(id)){return id;}
+        if(!ids.Has(id)){ids.Set(id,true);return id;}
         i+=1;
     }
     return "";
+}
+fn fresh(b:manifest.Book,prefix:string)->string{return reserve(occupied(b),prefix);}
+
+// "at" is the insertion boundary in the original preorder. Only depth is
+// serialized. Parsing the transaction recomputes all parent links and extents.
+fn relocate(d:Draft,at:int32,depth:int32,clone:bool)->bool{
+    let original=d.book.panels.Get(d.page).items;
+    let root=original.Get(d.selected);
+    let limit=root.subtreeEnd;
+    if(at>d.selected && at<limit){return reject(d,"cannot move into own subtree");}
+    if(clone && original.Len()+limit-d.selected>64){return reject(d,"too many items in panel");}
+    let b=candidate(d);
+    let items=b.panels.Get(d.page).items;
+    items.Clear();
+    var ids:Map<string,bool> = Map.New();
+    if(clone){ids=occupied(d.book);}
+    var i:int32=0;var selected:int32=-1;
+    while(i<=original.Len()){
+        if(i==at){
+            selected=items.Len();
+            var j=d.selected;
+            while(j<limit){
+                let a=original.Get(j);
+                var id=a.id;
+                if(clone){id=reserve(ids,a.kind);}
+                items.Push(new manifest.Item{id:id,kind:a.kind,en:a.en,zh:a.zh,value:a.value,
+                    depth:a.depth-root.depth+depth,parent:-1,subtreeEnd:0});
+                j+=1;
+            }
+        }
+        if(i<original.Len() && (clone || i<d.selected || i>=limit)){items.Push(original.Get(i));}
+        i+=1;
+    }
+    return commit(d,b,d.page,selected);
 }
 pub fn move(d:Draft,index:int32)->bool{
     if(!ready(d)){return false;}
     if(!valid(d.book,d.page,index)){return reject(d,"invalid destination index");}
     if(index==d.selected){return false;}
-    let b=candidate(d);
-    let items=b.panels.Get(d.page).items;
+    let items=d.book.panels.Get(d.page).items;
+    let target=items.Get(index);
+    if(index<d.selected){return relocate(d,index,target.depth,false);}
+    if(index<items.Get(d.selected).subtreeEnd){return reject(d,"cannot move into own subtree");}
+    return relocate(d,target.subtreeEnd,target.depth,false);
+}
+pub fn into(d:Draft,index:int32)->bool{
+    if(!ready(d)){return false;}
+    if(!valid(d.book,d.page,index)){return reject(d,"invalid destination index");}
+    let items=d.book.panels.Get(d.page).items;
+    let group=items.Get(index);
+    if(group.kind!="group"){return reject(d,"expected a destination group");}
+    if(index>=d.selected && index<items.Get(d.selected).subtreeEnd){
+        return reject(d,"cannot move into own subtree");
+    }
+    return relocate(d,group.subtreeEnd,group.depth+1,false);
+}
+pub fn indent(d:Draft)->bool{
+    if(!ready(d)){return false;}
+    let items=d.book.panels.Get(d.page).items;
     let item=items.Get(d.selected);
-    var i=d.selected;
-    while(i<index){items.Set(i,items.Get(i+1));i+=1;}
-    while(i>index){items.Set(i,items.Get(i-1));i-=1;}
-    items.Set(index,item);
-    return commit(d,b,d.page,index);
+    var prev=d.selected-1;
+    while(prev>=0 && items.Get(prev).depth>item.depth){prev=items.Get(prev).parent;}
+    if(prev<0 || items.Get(prev).kind!="group" || items.Get(prev).parent!=item.parent){
+        return reject(d,"expected a preceding sibling group");
+    }
+    return relocate(d,d.selected,item.depth+1,false);
+}
+pub fn outdent(d:Draft)->bool{
+    if(!ready(d)){return false;}
+    let items=d.book.panels.Get(d.page).items;
+    let item=items.Get(d.selected);
+    if(item.parent<0){return reject(d,"item has no parent group");}
+    let group=items.Get(item.parent);
+    return relocate(d,group.subtreeEnd,group.depth,false);
 }
 fn make(kind:string,id:string)->manifest.Item{
-    let a=new manifest.Item{id:id,kind:kind,en:"",zh:"",value:""};
+    let a=new manifest.Item{id:id,kind:kind,en:"",zh:"",value:"",depth:0,parent:-1,subtreeEnd:0};
+    if(kind=="group"){a.en="Group";a.zh="分组";}
     if(kind=="section"){a.en="Section";a.zh="分节";}
     if(kind=="label"){a.en="Label";a.zh="说明";}
     if(kind=="metric"){a.en="Selection";a.zh="已选对象";a.value="selected";}
     if(kind=="button"){a.en="Console";a.zh="控制台";a.value="Console";}
     return a;
 }
-fn add(d:Draft,kind:string,clone:bool)->bool{
-    if(kind!="section" && kind!="label" && kind!="divider" && kind!="metric" && kind!="button"){
+pub fn insert(d:Draft,kind:string)->bool{
+    if(!ready(d)){return false;}
+    if(kind!="group" && kind!="section" && kind!="label" && kind!="divider" && kind!="metric" && kind!="button"){
         return reject(d,"unknown item kind");
     }
     let original=d.book.panels.Get(d.page).items;
     if(original.Len()>=64){return reject(d,"too many items in panel");}
     let item=make(kind,fresh(d.book,kind));
-    if(clone){
-        let a=original.Get(d.selected);
-        item.en=a.en;item.zh=a.zh;item.value=a.value;
-    }
     let b=candidate(d);
+    if(kind=="group"){b.version=2;}
     let items=b.panels.Get(d.page).items;
-    let at=d.selected+1;
+    let at=original.Get(d.selected).subtreeEnd;
+    item.depth=original.Get(d.selected).depth;
     var i=items.Len();
     items.Push(item);
     while(i>at){items.Set(i,items.Get(i-1));i-=1;}
     items.Set(at,item);
     return commit(d,b,d.page,at);
 }
-pub fn insert(d:Draft,kind:string)->bool{
-    if(!ready(d)){return false;}
-    return add(d,kind,false);
-}
 pub fn duplicate(d:Draft)->bool{
     if(!ready(d)){return false;}
-    return add(d,d.book.panels.Get(d.page).items.Get(d.selected).kind,true);
+    let item=d.book.panels.Get(d.page).items.Get(d.selected);
+    return relocate(d,item.subtreeEnd,item.depth,true);
 }
 pub fn remove(d:Draft)->bool{
     if(!ready(d)){return false;}
-    if(d.book.panels.Get(d.page).items.Len()<=1){return reject(d,"cannot remove the last item");}
     let b=candidate(d);
     let items=b.panels.Get(d.page).items;
+    let size=items.Get(d.selected).subtreeEnd-d.selected;
+    if(size==items.Len()){return reject(d,"cannot remove the last item");}
     var i=d.selected;
-    while(i+1<items.Len()){items.Set(i,items.Get(i+1));i+=1;}
-    items.Pop();
+    while(i+size<items.Len()){items.Set(i,items.Get(i+size));i+=1;}
+    while(items.Len()>i){items.Pop();}
     var next=d.selected;
     if(next==items.Len()){next-=1;}
     return commit(d,b,d.page,next);
@@ -222,7 +288,7 @@ pub fn update(d:Draft,en:string,zh:string,value:string)->bool{
     if(a.en==en && a.zh==zh && a.value==value){return false;}
     let b=candidate(d);
     b.panels.Get(d.page).items.Set(d.selected,new manifest.Item{
-        id:a.id,kind:a.kind,en:en,zh:zh,value:value});
+        id:a.id,kind:a.kind,en:en,zh:zh,value:value,depth:a.depth,parent:a.parent,subtreeEnd:a.subtreeEnd});
     return commit(d,b,d.page,d.selected);
 }
 pub fn title(d:Draft,en:string,zh:string)->bool{
@@ -244,7 +310,7 @@ pub fn add_page(d:Draft)->bool{
 }
 fn audio_row(b:manifest.Book,p:manifest.Panel,kind:string,en:string,zh:string,key:string){
     let id=fresh(b,"audio");
-    p.items.Push(new manifest.Item{id:id,kind:kind,en:en,zh:zh,value:key});
+    p.items.Push(new manifest.Item{id:id,kind:kind,en:en,zh:zh,value:key,depth:0,parent:-1,subtreeEnd:0});
 }
 // Add a complete preset in one revision, including collision-free IDs.
 pub fn audio_page(d:Draft)->bool{

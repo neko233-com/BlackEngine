@@ -67,25 +67,37 @@ function Read-BeLayoutPlan([string]$File,[switch]$ImportLayout,[switch]$Panels) 
     $checks=0
     $i=0
     $hasGrid=$false
+    $dashboard=$false
     foreach ($line in $lines) {
         $i++
         if ($Panels) {
-            if ($line -cmatch "\Aexpect\tgrid\t(?:columns|metricColumns|buttonColumns|padding|columnGap|rowGap|content|width|height)\t(?:0|[1-9][0-9]{0,4})\z") {
+            if ($line -cmatch "\Aexpect\tcell\t[a-z][a-z0-9_]{0,31}\t(?:row|column|span|width|height|x|y|depth)\t(?:0|[1-9][0-9]{0,4})\z") {
+                if (!$hasGrid -or $dashboard) {throw "Cell assertion needs a preceding panel or designer capture at line $i"}
+                $checks++;continue
+            }
+            if ($line -cmatch "\Aexpect\tgrid\t(?:columns|metricColumns|buttonColumns|spanning|fullRows|rows|maxDepth|visibleCount|groupCount|padding|columnGap|rowGap|content|width|height)\t(?:0|[1-9][0-9]{0,4})\z") {
                 if (!$hasGrid) {throw "Grid assertion needs a preceding panel or designer capture at line $i"}
                 $checks++;continue
             }
-            $hasGrid=$line -ceq "capture`tpanels"
-            if ($line -cmatch "\Acapture\tdesigner\t([1-9][0-9]{2})\t([1-9][0-9]{2})\z") {
+            $dashboard=$line -ceq "capture`toverview"
+            if ($line -cmatch "\Aexpect\twindows\t[0-8]\z") {$checks++;continue}
+            if ($line -cmatch "\Awindow\t(?:(?:open|close|dock)\t(?:Console|Performance|[a-z][a-z0-9_]{0,31})|(?:expand|collapse)\t[a-z][a-z0-9_]{0,31}|(?:toggle|jump)\t[a-z][a-z0-9_]{0,31}\t[a-z][a-z0-9_]{0,31})\z") {$hasGrid=$false;continue}
+            if ($line -cmatch "\Acapture\twindow\t(?:Console|Performance|[a-z][a-z0-9_]{0,31})\z") {
+                $hasGrid=$line -cmatch "\t[a-z][a-z0-9_]{0,31}\z";$captures++;continue
+            }
+            $hasGrid=$dashboard -or $line -cin "capture`tpanels","capture`tinspector"
+            if($line -cmatch "\Atoggle-group\t(?:panels|inspector)\t[a-z][a-z0-9_]{0,31}\z"){continue}
+            if ($line -cmatch "\Acapture\tdesigner\t([1-9][0-9]{2})\t([1-9][0-9]{2})(?:\t[a-z][a-z0-9_]{0,31})?\z") {
                 if ([int]$Matches[1] -notin 160..600 -or [int]$Matches[2] -notin 128..630) {throw "Invalid preview size at line $i"}
                 $hasGrid=$true;$captures++;continue
             }
             if ($line -cmatch "\Apage\t[a-z][a-z0-9_]{0,31}\z") {continue}
             if ($line -ceq "expect`tmanifest`ttrue") {$checks++;continue}
-            if ($line -cnotin "expect`tstyles`ttrue","capture`tpanels","capture`toverview","capture`tdiagnostics") {
+            if ($line -cnotin "expect`tstyles`ttrue","capture`tpanels","capture`toverview","capture`tdiagnostics","capture`tinspector") {
                 throw "Invalid panel instruction at line $i"
             }
         }
-        if ($line -cmatch "\Acapture(?:\t(?:overview|diagnostics|panels))?\z") { $captures++; continue }
+        if ($line -cmatch "\Acapture(?:\t(?:overview|diagnostics|panels|inspector))?\z") { $captures++; continue }
         if ($ImportLayout -and $line -ceq 'import-layout') {continue}
         if ($ImportLayout -and $line -ceq "expect`timported`ttrue") {$checks++;continue}
         if ($line -cmatch "\A(?:float-console\t(?:open|move|cancel|resize|return|Dock[1-4]?)|component-order\t(?:material|transform|cancel))\z") {continue}
@@ -192,7 +204,10 @@ function Export-BeLayoutRun($Plan,[string]$Log,[string]$OutDir,[string]$Mode,[in
         } elseif ($state -eq 'draw') {
             if ($line -ceq '@hits') { $state='hits' } else { $draw.Add($line) }
         } elseif ($line -ceq '@end') {
-            if ($draw.Count -lt 60 -or $draw[0] -cne "size`t$W`t$H" -or $hits.Count -lt 15) {throw "Incomplete frame $frame"}
+            $detached=$Plan.lines[[int]$frame.Substring(5)-1].StartsWith("capture`twindow`t")
+            if ($draw[0] -cne "size`t$W`t$H" -or
+                ($detached -and ($draw.Count -lt 8 -or !($hits -cmatch '^win:dock\t'))) -or
+                (!$detached -and ($draw.Count -lt 60 -or $hits.Count -lt 15))) {throw "Incomplete frame $frame"}
             [IO.File]::WriteAllLines("$dir/$frame.tsv",$draw)
             [IO.File]::WriteAllLines("$dir/$frame.hits.tsv",$hits)
             $view=& "$PSScriptRoot/render-ui-frame.ps1" -Trace "$dir/$frame.tsv" -Output "$dir/$frame.png" -ContractFonts | ConvertFrom-Json
@@ -230,6 +245,12 @@ function Export-BeLayoutRun($Plan,[string]$Log,[string]$OutDir,[string]$Mode,[in
         if ($line.StartsWith("capture`tsnap`t") -and $step -ne $result.failedStep) {
             if (!$row.Contains('previewShare') -or $row.previewShare -notin 0..100) { throw "Missing divider preview at step $step" }
         }
+        if ($line.StartsWith("capture`twindow`t") -and $step -ne $result.failedStep) {
+            if ($row.window -cne $line.Split([char]9)[2] -or $row.editorWindows -cnotcontains $row.window) {throw 'Window capture mismatch'}
+            if ($row.Contains('windowGrid')) {$lastGrid=$row.windowGrid}
+        }
+        if ($line -ceq "capture`tinspector" -and $row.Contains('inspectorGrid')) { $lastGrid=$row.inspectorGrid }
+        if ($line -ceq "capture`toverview" -and $row.Contains('dashboardGrid')) { $lastGrid=$row.dashboardGrid }
         if ($line -ceq "capture`tpanels" -and $row.Contains('panelGrid')) {
             $lastGrid=$row.panelGrid
         }
@@ -243,8 +264,16 @@ function Export-BeLayoutRun($Plan,[string]$Log,[string]$OutDir,[string]$Mode,[in
             $expectedChecks++
             $argsList=$line.Split([char]9)
             $expected=$argsList[-1]
-            if ($argsList[1] -ceq 'grid' -and (!$lastGrid -or !$lastGrid.Contains($argsList[2]) -or
-                $row.observed -cne [string]$lastGrid[$argsList[2]])) {throw "Grid assertion disagrees with frame at step $step"}
+            if ($argsList[1] -ceq 'windows' -and $row.observed -cne [string]$row.editorWindows.Count) {throw 'Window count mismatch'}
+            if ($argsList[1] -cin 'grid','cell') {
+                $metric=$lastGrid
+                if ($argsList[1] -ceq 'cell') {
+                    $metric=if($lastGrid -and $lastGrid.Contains('cells')){$lastGrid.cells[$argsList[2]]}
+                }
+                $field=$argsList[-2]
+                $measured=if($metric -and $metric.Contains($field)){[string]$metric[$field]}else{'missing'}
+                if($row.observed -cne $measured){throw "Grid assertion disagrees with frame at step $step"}
+            }
             if ($argsList[1] -ceq 'together') {
                 $actual=Test-BeToolPair $row
                 if ($row.observed -cne $actual.ToString().ToLowerInvariant()) {throw "Group mismatch at step $step"}

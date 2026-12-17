@@ -1,0 +1,331 @@
+// Detached EditorWindows share reviewed data and commands with the workspace.
+// Only this owner creates and disposes their native UI handles.
+import gui;
+import "local.wang" as lang;
+import "chrome.wang" as chrome;
+import "console.wang" as logs;
+import "logview.wang" as logview;
+import "perf_stream.wang" as perf;
+import "perf_panel.wang" as performance;
+import "stylesheet.wang" as css;
+import "project_theme.wang" as themes;
+import "panel_manifest.wang" as manifest;
+import "extension_panel.wang" as extension;
+import "pointer.wang" as mouse;
+@version("1")
+
+pub class Window {
+    id:string;ui:gui.Ui;view:extension.View;theme:css.Sheet;
+    generation:int64;zh:bool;blocked:bool;width:int64;height:int64;
+    serial:int64;total:int64;offset:int64;page:int64;
+    editing:bool;focused:bool;replace:bool;
+    perfPanel:performance.Panel;frame:int64;stage:int64;firstGroup:int64;
+}
+pub class Manager {
+    windows:List<Window>;active:string;source:string;error:string;
+    blocked:bool;cursor:int32;streams:List<perf.Stream>;
+}
+pub fn create()->Manager{
+    return new Manager{windows:List.New(),active:"",source:"",error:"",blocked:false,cursor:0,streams:List.New()};
+}
+pub fn index(m:Manager,id:string)->int32{
+    var i:int32=0;
+    while(i<m.windows.Len()){
+        if(m.windows.Get(i).id==id){return i;}
+        i+=1;
+    }
+    return -1;
+}
+// Focus is local to the manager. No system-wide activation or input injection.
+pub fn focus(m:Manager,id:string)->bool{
+    let at=index(m,id);
+    if(at<0){return false;}
+    let previous=index(m,m.active);
+    if(previous>=0){m.windows.Get(previous).ui.dirty=true;}
+    m.active=id;m.windows.Get(at).ui.dirty=true;
+    return true;
+}
+fn bind(p:extension.View,live:extension.View,id:string){
+    let old=p.closed;
+    let offset=p.offset;
+    p.embedded=true;p.prefix="ext:";
+    p.book=live.book;p.info=live.info;p.revision=live.revision;
+    p.usable=live.usable;p.error=live.error;
+    extension.choose(p,id);
+    p.closed=Map.New();p.offset=offset;
+    let items=p.book.panels.Get(p.page).items;
+    p.groupCount=0;
+    var i:int32=0;
+    while(i<items.Len()){
+        let row=items.Get(i);
+        if(row.kind=="group"){p.groupCount+=1;}
+        if(row.kind=="group" && old.Has(row.id) && old.Get(row.id)==1){p.closed.Set(row.id,1);}
+        i+=1;
+    }
+}
+fn sheet(style:themes.Slot)->css.Sheet{
+    return css.parse(themes.source(style.name)+"\n"+style.text);
+}
+pub fn open(m:Manager,id:string,live:extension.View,style:themes.Slot,engine:string,zh:bool)->bool{
+    m.error="";
+    if(index(m,id)>=0){return focus(m,id);}
+    if(m.windows.Len()>=8){m.error="EditorWindow limit reached (8)";return false;}
+    var title=lang.pick(zh,"控制台","Console");
+    if(id=="Performance"){
+        if(m.streams.Len()==0){m.error="No performance stream";return false;}
+        title=lang.pick(zh,"性能","Performance");
+    }else if(id!="Console"){
+        let at=manifest.index(live.book,id);
+        if(!live.usable || at<0){m.error="Unknown or unavailable editor panel";return false;}
+        let p=live.book.panels.Get(at);
+        title=lang.pick(zh,p.zh,p.en);
+    }
+    let theme=sheet(style);
+    if(!theme.ok){m.error=theme.error;return false;}
+    let view=extension.view();
+    if(id!="Console" && id!="Performance"){bind(view,live,id);}
+    let v=gui.maximized_window(title+" — BlackEngine Editor",1920,1080);
+    var family="BlackEngine Sans";
+    if(!Ptr.IsNull(v.host.hwnd)){family=lang.face();}
+    if(v.close || (!gui.typeface(v,family) && !gui.typeface(v,"BlackEngine Sans"))){
+        gui.shutdown(v);m.error="Failed to initialize EditorWindow";return false;
+    }
+    if(engine!=""){gui.icon(v,engine+"/assets/branding/default/app.ico");}
+    gui.hover_samples(v,true);
+    m.windows.Push(new Window{id:id,ui:v,firstGroup:0,view:view,theme:theme,generation:style.generation,
+        zh:zh,blocked:m.blocked,width:0,height:0,serial:-1,total:-1,offset:0,page:4,
+        editing:false,focused:true,replace:false,perfPanel:performance.panel(),frame:-1,stage:-1});
+    return focus(m,id);
+}
+pub fn close(m:Manager,id:string)->bool{
+    var i=index(m,id);
+    if(i<0){return false;}
+    gui.shutdown(m.windows.Get(i).ui);
+    while(i+1<m.windows.Len()){m.windows.Set(i,m.windows.Get(i+1));i+=1;}
+    m.windows.Pop();
+    if(m.active==id){
+        m.active="";
+        if(m.windows.Len()>0){focus(m,m.windows.Get(m.windows.Len()-1).id);}
+    }
+    if(m.cursor>=m.windows.Len()){m.cursor=0;}
+    return true;
+}
+pub fn dock(m:Manager,id:string)->string{
+    if(m.blocked || !close(m,id)){return "";}
+    m.source=id;
+    return "dock:"+id;
+}
+pub fn shutdown(m:Manager){
+    while(m.windows.Len()>0){close(m,m.windows.Get(m.windows.Len()-1).id);}
+    m.source="";m.cursor=0;m.streams.Clear();
+}
+pub fn reload(m:Manager,live:extension.View,style:themes.Slot){
+    var i=m.windows.Len()-1;
+    while(i>=0){
+        let w=m.windows.Get(i);let p=w.view;
+        if(w.id!="Console" && w.id!="Performance"){
+            p.info=live.info;
+            if(live.usable && manifest.index(live.book,w.id)<0){
+                close(m,w.id);i-=1;continue;
+            }
+            if(p.revision!=live.revision || p.usable!=live.usable){
+                if(live.usable){bind(p,live,w.id);}
+                else{p.usable=false;p.error=live.error;p.revision=live.revision;p.focus= -1;extension.invalidate(p);}
+                w.width=0;w.ui.hits.Clear();w.ui.dirty=true;
+            }
+        }
+        if(w.generation!=style.generation){
+            let next=sheet(style);
+            if(next.ok){
+                w.theme=next;extension.invalidate(p);w.width=0;w.ui.hits.Clear();w.ui.dirty=true;
+            }else{m.error=next.error;}
+            w.generation=style.generation;
+        }
+        i-=1;
+    }
+}
+// The Console's log entries, filtering, selection and pause state are shared.
+// Keep each host's viewport and keyboard routing local during synchronous use.
+fn exchange(w:Window,b:logs.Buffer){
+    let offset=w.offset;w.offset=b.offset;b.offset=offset;
+    let page=w.page;w.page=b.page;b.page=page;
+    let focused=w.focused;w.focused=b.focused;b.focused=focused;
+    let editing=w.editing;w.editing=b.editing;b.editing=editing;
+    let replace=w.replace;w.replace=b.replace;b.replace=replace;
+}
+fn outline(w:Window,zh:bool,locked:bool)->int64{
+    let p=w.view;let v=w.ui;
+    if(v.width<760 || v.height<175 || p.groupCount==0){return 0;}
+    let width=Math.Imin(316,Math.Imax(226,v.width/6));
+    let slots=(v.height-76)/26;
+    w.firstGroup=Math.Imin(w.firstGroup,Math.Imax(0,p.groupCount-slots));
+    gui.box(v,0,38,width-1,v.height-38,0x292929);
+    gui.box(v,width-1,38,1,v.height-38,0x161616);
+    gui.box(v,0,38,width-1,30,0x333333);
+    gui.label(v,13,41,width-26,lang.pick(zh,"分组","Groups"),0xcacaca,0x333333);
+    gui.hit(v,"win:groups",0,38,width,v.height-38);
+    let items=p.book.panels.Get(p.page).items;
+    var row:int64=0;var i:int32=0;
+    while(i<items.Len()){
+        let a=items.Get(i);
+        if(a.kind=="group"){
+            let line=row-w.firstGroup;
+            if(line>=slots){break;}
+            if(line>=0){
+                let y=72+line*26;let x=15+12*(a.depth as int64);
+                var bg=0x292929;var ink=0xd1d1d1;
+                if(p.focus==i){bg=0x315982;ink=0xffffff;}
+                else if(!locked && chrome.over(v,4,y,width-9,26)){bg=0x3b3b3b;}
+                chrome.fill(v,4,y,width-9,25,4,bg,0x292929,false);
+                gui.box(v,x,y+8,12,10,0xc7a060);gui.box(v,x+1,y+10,10,7,bg);
+                if(extension.folded(p,a.id)){gui.box(v,x+1,y+10,10,7,0xc7a060);}
+                gui.label(v,x+20,y+1,width-x-30,lang.pick(zh,a.zh,a.en),ink,bg);
+                if(!locked){gui.hit(v,"win:jump:"+ToString(i),4,y,width-9,25);}
+            }
+            row+=1;
+        }
+        i+=1;
+    }
+    if(p.groupCount>slots){
+        let track=v.height-76;
+        gui.box(v,width-5,72+track*w.firstGroup/p.groupCount,3,track*slots/p.groupCount,0x717171);
+    }
+    return width;
+}
+fn fold_all(p:extension.View,closed:bool){
+    let items=p.book.panels.Get(p.page).items;
+    var i:int32=0;
+    while(i<items.Len()){
+        if(items.Get(i).kind=="group"){extension.fold(p,i,closed);}
+        i+=1;
+    }
+}
+pub fn draw(m:Manager,id:string,history:logs.Buffer,zh:bool)->bool{
+    let at=index(m,id);
+    if(at<0){return false;}
+    let w=m.windows.Get(at);let v=w.ui;
+    if(v.close || v.width<1 || v.height<1){return false;}
+    css.viewport(w.theme,v.width);
+    w.width=v.width;w.height=v.height;w.zh=zh;w.blocked=m.blocked;
+    gui.begin(v);
+    gui.box(v,0,0,v.width,v.height,0x292929);
+    gui.box(v,0,0,v.width,38,0x363636);
+    var text=id;
+    let custom=id!="Console" && id!="Performance";
+    if(custom){
+        let page=w.view.book.panels.Get(w.view.page);
+        text=lang.pick(zh,page.zh,page.en);
+    }
+    if(id=="Performance"){text=lang.pick(zh,"性能","Performance");}
+    if(id=="Console"){text=lang.pick(zh,"控制台","Console");}
+    if(m.blocked){text=lang.pick(zh,"请先完成主窗口编辑","Finish editing in the main window");}
+    if(v.width>144){
+        let tab=Math.Imin(245,v.width-105);
+        gui.box(v,0,0,tab,38,0x292929);gui.box(v,0,0,tab,2,0x619ad0);
+        gui.box(v,12,13,14,12,0x98b9db);gui.box(v,13,16,12,8,0x292929);
+        gui.box(v,17,16,1,8,0x98b9db);
+        gui.label(v,34,7,tab-42,text,0xe0e0e0,0x292929);
+    }
+    if(custom && !m.blocked && v.width>=590){
+        for k in 0..2{
+            let bx=v.width-310+k*108;
+            var action="win:expand";var title=lang.pick(zh,"全部展开","Expand All");
+            if(k==1){action="win:collapse";title=lang.pick(zh,"全部折叠","Collapse All");}
+            var bg=0x414141;if(chrome.over(v,bx,5,104,28)){bg=0x555555;}
+            chrome.fill(v,bx,5,104,28,5,bg,0x363636,false);
+            gui.label(v,bx+9,7,92,title,0xe0e0e0,bg);
+            gui.hit(v,action,bx,5,104,28);
+        }
+    }
+    if(v.width>=96){
+        let left=v.width-90;
+        var ink=0x505050;
+        if(!m.blocked && chrome.over(v,left,4,84,30)){ink=0x375d81;}
+        chrome.fill(v,left,4,84,30,7,ink,0x363636,false);
+        gui.label(v,left+17,7,65,lang.pick(zh,"收纳","Dock"),0xf0f0f0,ink);
+        if(!m.blocked){gui.hit(v,"win:dock",left,4,84,30);}
+    }
+    if(id=="Console"){
+        exchange(w,history);
+        logview.draw(history,v,zh,0,38,v.width);
+        exchange(w,history);
+        w.serial=history.serial;w.total=history.total;
+    }else if(id=="Performance"){
+        let stream=m.streams.Get(0);
+        performance.draw(w.perfPanel,stream,v,zh,5,42,v.width-10,v.height-47);
+        w.serial=stream.cursor;w.total=stream.count;w.frame=stream.selected;w.stage=stream.stage;
+    }else{
+        let side=outline(w,zh,m.blocked);
+        gui.origin(v,side,0);
+        extension.draw(w.view,v,w.theme,zh,m.active==id,!m.blocked,v.width-side,38,v.height-38);
+        gui.origin(v,0,0);
+    }
+    gui.present(v);
+    return true;
+}
+pub fn input(m:Manager,id:string,history:logs.Buffer)->string{
+    let at=index(m,id);
+    if(at<0){return "";}
+    let w=m.windows.Get(at);let v=w.ui;
+    if(v.close){close(m,id);return "";}
+    if(v.key==0 && v.wheel==0){return "";}
+    if(v.key==513 || v.key==9 || v.key==13){focus(m,id);}
+    if(m.blocked || w.blocked || w.width!=v.width || w.height!=v.height){return "";}
+    if(v.key==513 && v.target=="win:dock"){return dock(m,id);}
+    if(id!="Console" && id!="Performance"){
+        if(v.wheel!=0 && (v.target=="win:groups" || v.target.StartsWith("win:jump:"))){
+            w.firstGroup=Math.Imax(0,w.firstGroup-v.wheel*3);v.dirty=true;return "";
+        }
+        if(v.key==513 && v.target.StartsWith("win:jump:")){
+            let n=ParseI32(v.target.Substr(9,v.target.Len()-9));
+            let p=w.view;
+            if(n>=0 && n<p.book.panels.Get(p.page).items.Len()){
+                extension.unfold_path(p,n);extension.fold(p,n,false);
+                p.focus=n;extension.invalidate(p);
+            }
+            v.dirty=true;return "";
+        }
+        if(v.key==513 && (v.target=="win:expand" || v.target=="win:collapse")){
+            fold_all(w.view,v.target=="win:collapse");v.dirty=true;return "";
+        }
+    }
+    if(id=="Console"){
+        exchange(w,history);
+        let changed=logview.event(history,v,v.height-38);
+        exchange(w,history);
+        if(changed){m.source=id;return "repaint";}
+    }else if(id=="Performance"){
+        if(performance.event(w.perfPanel,m.streams.Get(0),v)){m.source=id;return "repaint";}
+    }else if(w.view.usable && extension.handles(v,true)){
+        let action=extension.event(w.view,v,mouse.pressed(16));
+        if(action!=""){m.source=id;return action;}
+    }
+    return "";
+}
+// Return one command at a time. Do not consume events for the next host
+// until the workspace has had a chance to dispatch the current command.
+pub fn tick(m:Manager,live:extension.View,style:themes.Slot,history:logs.Buffer,zh:bool,refresh:bool)->string{
+    m.source="";
+    if(m.windows.Len()==0){return "";}
+    reload(m,live,style);
+    var left=m.windows.Len();
+    while(left>0){
+        left-=1;
+        if(m.cursor>=m.windows.Len()){m.cursor=0;}
+        let w=m.windows.Get(m.cursor);let v=w.ui;
+        gui.poll_shift_alt(v,65);
+        let result=input(m,w.id,history);
+        if(index(m,w.id)>=0){
+            m.cursor+=1;
+            if(refresh || w.zh!=zh || w.blocked!=m.blocked || w.width!=v.width || w.height!=v.height ||
+                (w.id=="Console" && (w.serial!=history.serial || w.total!=history.total))){v.dirty=true;}
+            if(w.id=="Performance"){
+                let stream=m.streams.Get(0);
+                if(w.serial!=stream.cursor || w.total!=stream.count || w.frame!=stream.selected || w.stage!=stream.stage){v.dirty=true;}
+            }
+            if(v.dirty){draw(m,w.id,history,zh);}
+        }
+        if(result!=""){return result;}
+    }
+    return "";
+}

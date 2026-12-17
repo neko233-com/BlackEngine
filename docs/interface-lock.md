@@ -1416,3 +1416,10 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - Web `browserGraphics(canvas,gpu,preferred="auto")` 返回 backend、canvas 和可选 reason。WebGPU 路径还返回 device、format 和 context。网页参数 graphics 可为 auto、webgpu、webgl2。导出回执保留 backend=webgpu，新增 fallback=webgl2，实际选择见 canvas.dataset.graphics。微信小游戏的默认回执 backend=auto，抖音保持 webgpu。参见[小游戏](mini-games.md)和 [iOS 回退](ios-fallback.md)。
 - editor.workspace.State 新增 componentOrder 和 floatConsole。component_order.create、begin、sample、finish、traversal 维护窗口内显示顺序。console_float.panel、open、fit、begin、drag、finish、hide、attach 维护客户区浮窗和归组。共享 Console 缓冲区，只在有效跨组转移后保存布局。见[交互回放](../editor/docs/workspace-tools.md)。
 - 本地进程守护 Invoke-BeProcess 可接收 `-SlotWaitSeconds 0..30`，默认 0 保留忙时立即拒绝。编译后回放可短暂等待空位，仍受两个执行槽与独立进程期限约束。
+
+## 独立工具窗口与字库（2026-12-17）
+
+- [窗口与分组](../editor/docs/editor-windows.md)使用 editor_windows.create() 返回的 Manager。open、close、dock、reload、tick 和 shutdown 在主循环管理至多八个独立 Ui。Dock 返回对应工具 ID。extension_panel.mount_inspector、fold 和 unfold_path 对每个 View 单独生效。
+- BEPANEL2 使用 group、end 和最多八层嵌套。Item.depth、parent、subtreeEnd 均为 int32，parent 为 -1 表示根，subtreeEnd 为开区间上界。panel_draft.into(d,index)、indent(d)、outdent(d) 返回 bool。BEPANEL1 保持可读。
+- grid_layout.fit_spans(c,x,y,width,minWidth,height,columnGap,rowGap,count,columns,spans,first) 返回 bool。spans 为 List<int64>，从 first 起取 count 项，0 表示全行，1..12 对应列跨度。stylesheet.Style.columnSpan 默认 1。回放使用 window、capture window、expect windows、expect grid 和 expect cell。
+- [内置字库](../assets/fonts/README.md)由 tools/cook-font.ps1 从 assets/fonts 读取 Sans 或 Serif 及其许可。保留 BEF1 输出和 Wang 运行时接口。
