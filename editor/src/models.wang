@@ -30,15 +30,33 @@ fn int_field(obj:string,key:string,fallback:int64)->int64{
     if(token==""){return fallback;}
     return number(token);
 }
+fn source_file(path:string,blob:host.Blob)->File{
+    return new File{path:path,blob:blob,bin:Ptr.Null(),bytes:0,views:List.New(),accessors:List.New(),meshes:List.New()};
+}
+// host.ascii borrows four writable bytes at each string boundary. Keep those
+// writes in a bounded scratch copy, even when the source is a read-only map.
+fn json_text(p:ptr,n:int64)->string{
+    let tmp=Ptr.Alloc(n+4);
+    if(Ptr.IsNull(tmp)){return "";}
+    var i:int64=0;
+    while(i<n){
+        Ptr.StoreI32(Ptr.Add(tmp,i),Ptr.LoadI32(Ptr.Add(p,i)));
+        i+=4;
+    }
+    Ptr.StoreI32(Ptr.Add(tmp,n),0);
+    let text=host.ascii(tmp,n);
+    Ptr.Free(tmp);
+    return text;
+}
 fn parse_file(f:File)->bool{
     let p=f.blob.data;
     let size=f.blob.size;
-    if(size<32 || Ptr.LoadI32(p)!=0x46546c67 || Ptr.LoadI32(Ptr.Add(p,4))!=2 || Ptr.LoadI32(Ptr.Add(p,8))!=size){return false;}
+    if(Ptr.IsNull(p) || size<32 || size>33554432 || Ptr.LoadI32(p)!=0x46546c67 || Ptr.LoadI32(Ptr.Add(p,4))!=2 || Ptr.LoadI32(Ptr.Add(p,8))!=size){return false;}
     let n=Ptr.LoadI32(Ptr.Add(p,12));
     if(n<4 || n>32768 || n%4!=0 || n+28>=size || Ptr.LoadI32(Ptr.Add(p,16))!=0x4e4f534a){return false;}
     let bytes=Ptr.LoadI32(Ptr.Add(p,n+20));
-    if(bytes<=0 || bytes%4!=0 || bytes+n+28!=size || Ptr.LoadI32(Ptr.Add(p,n+24))!=0x004e4942){return false;}
-    let text=host.ascii(Ptr.Add(p,20),n);
+    if(bytes<=0 || bytes%4!=0 || bytes!=size-n-28 || Ptr.LoadI32(Ptr.Add(p,n+24))!=0x004e4942){return false;}
+    let text=json_text(Ptr.Add(p,20),n);
     if(!src.valid(text)){return false;}
     let root=src.fields(text);
     if(src.raw(src.field(root,"asset"),"version")!="\"2.0\""){return false;}
@@ -97,45 +115,61 @@ fn vertex_ok(s:Stream)->bool{
     }
     return true;
 }
+pub fn index_at(s:Stream,i:int64)->int64{
+    if(i<0 || i>=s.count){return -1;}
+    let p=Ptr.Add(s.data,i*s.stride);
+    if(s.stride==4){return Ptr.LoadI32(p);}
+    if(s.stride==2){return Ptr.LoadU8(p)+Ptr.LoadU8(Ptr.Add(p,1))*256;}
+    return Ptr.LoadU8(p);
+}
 fn indices_ok(s:Stream,n:int64)->bool{
     var i:int64=0;
     while(i<s.count){
-        let p=Ptr.Add(s.data,i*s.stride);
-        var index=Ptr.LoadU8(p);
-        if(s.stride==2){index+=Ptr.LoadU8(Ptr.Add(p,1))*256;}
-        if(s.stride==4){index=Ptr.LoadI32(p);}
+        let index=index_at(s,i);
         if(index<0 || index>=n){return false;}
         i+=1;
     }
     return true;
 }
-fn decode(f:File,mesh:Mesh)->bool{
+fn decode(f:File,mesh:Mesh,vertex_limit:int64)->bool{
     if(mesh.index<0 || mesh.index>=f.meshes.Len()){return false;}
     let data=f.meshes.Get(mesh.index as int32);
     let parts=src.parts(src.raw(data,"primitives"));
     if(parts.Len()<1 || parts.Len()>256 || src.raw(data,"weights")!=""){return false;}
     var i:int32=0;
+    var vertices:int64=0;
     while(i<parts.Len()){
         let part=parts.Get(i);
         let attr=src.raw(part,"attributes");
         if(int_field(part,"mode",4)!=4 || src.raw(part,"extensions")!="" || src.raw(part,"targets")!="" || attr.IndexOf("JOINTS_")>=0 || attr.IndexOf("WEIGHTS_")>=0){return false;}
         let pos=stream();let normals=stream();let indices=stream();
         if(!bind(f,int_field(attr,"POSITION",-1),pos,false)){return false;}
+        vertices+=pos.count;
+        if(vertex_limit>0 && vertices>vertex_limit){return false;}
         var n=pos.count;
         if(src.raw(part,"indices")!=""){
-            if(!bind(f,int_field(part,"indices",-1),indices,true) || !indices_ok(indices,n)){return false;}
+            if(!bind(f,int_field(part,"indices",-1),indices,true)){return false;}
             n=indices.count;
         }
-        if(n%3!=0 || !vertex_ok(pos)){return false;}
+        mesh.triangles+=n/3;
+        if(n%3!=0 || mesh.triangles>65536 || !indices_ok(indices,pos.count) || !vertex_ok(pos)){return false;}
         if(src.raw(attr,"NORMAL")!=""){
             if(!bind(f,int_field(attr,"NORMAL",-1),normals,false) || normals.count!=pos.count || !vertex_ok(normals)){return false;}
         }
-        mesh.triangles+=n/3;
-        if(mesh.triangles>65536){return false;}
         mesh.batches.Push(new Batch{pos:pos,normal:normals,indices:indices,count:n});
         i+=1;
     }
     return true;
+}
+// Batch streams borrow the caller's blob. Empty batches signal a failed
+// selection. Preserve the count so another mesh can still be selected.
+pub fn inspect(blob:host.Blob,index:int32,batches:List<Batch>)->int32{
+    batches.Clear();
+    let f=source_file("",blob);
+    if(!parse_file(f)){return 0;}
+    let m=new Mesh{path:"",index:index as int64,batches:batches,triangles:0};
+    if(!decode(f,m,65536)){batches.Clear();}
+    return f.meshes.Len();
 }
 pub fn find(lib:Library,path:string,index:int64)->int32{
     var i:int32=0;
@@ -159,15 +193,12 @@ fn load_mesh(lib:Library,root:string,path:string,index:int64)->bool{
     }
     if(i==lib.files.Len()){
         if(i>=64 || !src.glb_path(path)){return false;}
-        let views:List<string> = List.New();
-        let accessors:List<string> = List.New();
-        let meshes:List<string> = List.New();
-        let file=new File{path:path,blob:host.binary(root+"/assets/"+path,budget),bin:Ptr.Null(),bytes:0,views:views,accessors:accessors,meshes:meshes};
+        let file=source_file(path,host.binary(root+"/assets/"+path,budget));
         if(file.blob.size==0){return false;}
         lib.files.Push(file);
         if(!parse_file(file)){return false;}
     }
-    if(!decode(lib.files.Get(i),mesh)){return false;}
+    if(!decode(lib.files.Get(i),mesh,0)){return false;}
     lib.meshes.Push(mesh);
     return true;
 }

@@ -148,7 +148,22 @@ function New-TemplateProject($Template,[string]$Path) {
         [ordered]@{format='be.game/1';title=$name;palette=0;speed=1;width=1920;height=1080} | ConvertTo-Json |
             Set-Content -LiteralPath "$staging/game.settings.json" -Encoding utf8NoBOM
         $null = & "$engine/tools/player-identity.ps1" -Project $staging -Initialize @identityOptions
-        [IO.Directory]::Move($staging,$Path)
+        # A just-written child can briefly be held open by Windows. Retry the
+        # same atomic move only while the original stage and empty target remain.
+        for ($attempt=0; ; $attempt++) {
+            try {
+                [IO.Directory]::Move($staging,$Path)
+                break
+            } catch {
+                $cause=$_.Exception.GetBaseException()
+                if ($attempt -ge 4 -or ($cause.HResult -band 65535) -notin 5,32,33 -or
+                    (Test-Path -LiteralPath $Path) -or ![IO.Directory]::Exists($staging)) { throw }
+                $current=Get-Item -LiteralPath $staging -Force
+                if ($current.FullName -ne $tmp.FullName -or $current.LinkType -or
+                    $current.CreationTimeUtc -ne $tmp.CreationTimeUtc) { throw }
+                Start-Sleep -Milliseconds (60 * (1 -shl $attempt))
+            }
+        }
         $projectInfo | ConvertTo-Json -Compress
     } finally {
         if ([IO.Directory]::Exists($staging)) {

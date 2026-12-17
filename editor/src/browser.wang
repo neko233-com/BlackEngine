@@ -332,7 +332,10 @@ fn matches(item:Item,terms:[string])->bool{
                 if(!item.folder){kind=icons.kind(item.name);}
                 typed=true;
             }
-            if((term=="t:wav" && !item.folder && leafName.EndsWith(".wav")) ||
+            if((term=="t:obj" && !item.folder && leafName.EndsWith(".obj")) ||
+               (term=="t:glb" && !item.folder && leafName.EndsWith(".glb")) ||
+               (term=="t:clip" && !item.folder && leafName.EndsWith(".clip")) ||
+               (term=="t:wav" && !item.folder && leafName.EndsWith(".wav")) ||
                icons.matches_type(kind,term.Substr(2,term.Len()-2))){hit=true;}
         }else if(term.Contains("/")){
             if(!item.path.ToLower().Contains(term)){return false;}
@@ -527,9 +530,23 @@ pub fn wav_path(path:string)->bool{
     let name=leaf(path);
     return directory(dir) && allowed(name) && path==join(dir,name);
 }
-fn pin_asset(b:View,path:string,pins:List<ptr>,wav:bool)->PictureInfo{
+pub fn model_path(path:string)->bool{
+    let name=path.ToLower();
+    return path.Len()<=240 && path.StartsWith("assets/") &&
+        (name.EndsWith(".glb") || name.EndsWith(".obj") || name.EndsWith(".clip")) &&
+        directory(up(path)) && allowed(leaf(path)) && path==join(up(path),leaf(path));
+}
+fn model_budget(path:string)->int64{
+    let name=path.ToLower();
+    if(name.EndsWith(".glb")){return 16777216;}
+    if(name.EndsWith(".obj")){return 4194304;}
+    return 32768;
+}
+fn pin_asset(b:View,path:string,pins:List<ptr>,kind:string)->PictureInfo{
     let info=new PictureInfo{bytes:-1,stamp:0};
-    if(wav){
+    if(kind=="model"){
+        if(!model_path(path)){return info;}
+    }else if(kind=="wav"){
         if(!wav_path(path)){return info;}
     }else if(path.Len()>240 || !td.supports(path)){return info;}
     let name=leaf(path);
@@ -541,7 +558,9 @@ fn pin_asset(b:View,path:string,pins:List<ptr>,wav:bool)->PictureInfo{
     if(Ptr.CallI32(k("GetFileInformationByHandle"),file,stat)!=0){
         let n=logical_size(stat,32);
         let stamp=Ptr.LoadI64(Ptr.Add(stat,20));
-        if(wav){
+        if(kind=="model"){
+            info.bytes=n;info.stamp=stamp;
+        }else if(kind=="wav"){
             if(n>0 && n<=33554432){info.bytes=n;info.stamp=stamp;}
         }else if(n>=8 && n<=td.budget(name) &&
            (!name.ToLower().EndsWith(".png") || png(file,n,stat))){
@@ -551,22 +570,37 @@ fn pin_asset(b:View,path:string,pins:List<ptr>,wav:bool)->PictureInfo{
     Ptr.Free(stat);
     return info;
 }
+pub fn model_info(b:View,path:string)->PictureInfo{
+    let pins:List<ptr> = List.New();
+    let info=pin_asset(b,path,pins,"model");release(pins);return info;
+}
+// Hold the entire path and a read lock across the metadata comparison and
+// bounded snapshot. Caller frees the returned memory after decoding.
+pub fn model_snapshot(b:View,path:string,expected:PictureInfo)->host.Blob{
+    let pins:List<ptr> = List.New();
+    let info=pin_asset(b,path,pins,"model");
+    var result=new host.Blob{data:Ptr.Null(),size:0};
+    if(info.bytes>0 && info.bytes<=model_budget(path) && info.bytes==expected.bytes && info.stamp==expected.stamp){
+        result=host.bounded_snapshot(full(b,path),model_budget(path),true,1);
+    }
+    release(pins);return result;
+}
 pub fn picture_info(b:View,path:string)->PictureInfo{
     let pins:List<ptr> = List.New();
-    let info=pin_asset(b,path,pins,false);
+    let info=pin_asset(b,path,pins,"picture");
     release(pins);
     return info;
 }
 // Metadata only. The audio inspector owns the bounded snapshot and decoder.
 pub fn wav_info(b:View,path:string)->PictureInfo{
     let pins:List<ptr> = List.New();
-    let info=pin_asset(b,path,pins,true);
+    let info=pin_asset(b,path,pins,"wav");
     release(pins);
     return info;
 }
 pub fn load_picture(b:View,path:string,limit:int64,channel:string)->td.Decoded{
     let pins:List<ptr> = List.New();
-    let info=pin_asset(b,path,pins,false);
+    let info=pin_asset(b,path,pins,"picture");
     if(info.bytes<0){
         release(pins);
         return new td.Decoded{tex:gui.blank(),width:0,height:0};
@@ -704,10 +738,11 @@ fn inspect(b:View,item:Item,file:ptr,bytes:int64,read:ptr)->bool{
     if(suffix.EndsWith(".texture.json")){b.inspect=item.path;}
     return true;
 }
-fn inspect_wav(b:View,item:Item){
+fn inspect_media(b:View,item:Item){
     b.failed=true;
     if(item.incomplete || item.path!=join(b.path,item.name) || item.bytes<=0 || b.root==""){return;}
-    let info=wav_info(b,item.path);
+    var info=new PictureInfo{bytes:-1,stamp:0};
+    if(model_path(item.path)){info=model_info(b,item.path);}else{info=wav_info(b,item.path);}
     if(info.bytes==item.bytes && info.stamp==item.stamp){
         b.inspect=item.path;
         b.failed=false;
@@ -731,7 +766,7 @@ fn choose(b:View,index:int64) {
         return;
     }
     b.search.active=index;
-    if(item.name.ToLower().EndsWith(".wav")){inspect_wav(b,item);return;}
+    if(model_path(item.path) || item.name.ToLower().EndsWith(".wav")){inspect_media(b,item);return;}
     let pins:List<ptr> = List.New();
     b.failed=true;
     if(item.path==join(b.path,item.name) && allowed(item.name) && (b.path!="" || manifest(item.name)) &&
@@ -1179,7 +1214,7 @@ fn row_click(b:View,v:gui.Ui,row:int64){
         return;
     }
     b.lastPath=item.path;b.lastClick=now;b.lastX=x;b.lastY=y;
-    if(!item.folder && item.name.ToLower().EndsWith(".wav")){inspect_wav(b,item);}
+    if(!item.folder && (model_path(item.path) || item.name.ToLower().EndsWith(".wav"))){inspect_media(b,item);}
 }
 pub fn event(b:View,v:gui.Ui)->bool{
     b.picked=false;b.inspect="";b.enlarge=false;b.external="";

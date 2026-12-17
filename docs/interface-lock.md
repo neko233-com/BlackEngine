@@ -1287,3 +1287,9 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - [panel_draft](../editor/src/panel_draft.wang) 的 `open(text,page)` 返回 Draft。encode、select、move、insert、duplicate、remove、update、title、add_page、audio_page、remove_page、undo、redo、can_undo、can_redo、dirty、saved 的参数和约束见[草稿模型](../editor/docs/panel-draft.md)。音频预设为一次操作。
 - [panel_storage](../editor/src/panel_storage.wang) 的 `read(root)`、`save(root,expected,text)` 返回 Snapshot。只允许固定清单路径，空 expected 表示仅新建。失败保持草稿基线，详见[存储边界](../editor/docs/panel-storage.md)。
 - [panel_designer](../editor/src/panel_designer.wang) 的 `open(root,live)` 返回 Session。工作区只接纳无错误的会话。dirty、draw、event 管理模态编辑，event 返回 true 表示可以关闭。panel_designer_view 的 view、draw、clamp_scroll、reveal、drop_index 提供[视图和拖动几何](../editor/docs/panel-designer.md)。extension_panel 的 preview、pan 仅供独立预览，命中只返回控件序号。
+
+### 4.90 模型与根节点动画检查器
+
+- [mesh_data](../editor/src/mesh_data.wang) 的 empty、fail、finish 管理独立位置与索引。mesh_obj.decode(text) 和 mesh_glb.decode(blob,index) 返回 Mesh。models.inspect(blob,index,batches) 借用缓冲返回总网格数，失败清空批次。models.index_at(stream,i) 读取经校验的索引。调用者负责释放 Blob。
+- browser.model_path、model_info、model_snapshot 只读 assets 下的 OBJ、GLB 和 clip。mesh_motion.parse(text) 返回 Clip，seek、step、advance 只更新当前预览姿态。mesh_raster.surface、invalidate、render、render_pose 及坐标约定见[离屏转台](../editor/docs/mesh-raster.md)。
+- mesh_inspector.view、select、refresh、draw、tick、event、drag、close、diagnostics 管理独立检查器状态。blackengine.debug/1 的 meshPreview 只在选择模型时出现。字段、示例和限制见[检查器说明](../editor/docs/mesh-inspector.md)。

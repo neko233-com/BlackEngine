@@ -1,6 +1,6 @@
 #requires -Version 7.7
 # This is a source compatibility check. Never launch editor/src/main.wang here.
-param([string]$Wang=$env:WANG_EXE,[switch]$Replay,[string]$TraceDir,[switch]$Units,[switch]$Matrix,[switch]$Storage,[switch]$WaveBudget)
+param([string]$Wang=$env:WANG_EXE,[switch]$Replay,[string]$TraceDir,[switch]$Units,[switch]$Matrix,[switch]$Storage,[switch]$Mesh,[switch]$WaveBudget)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/resolve-compiler.ps1"
@@ -95,10 +95,29 @@ function Test-NestedHits([Collections.Generic.List[string]]$Hits) {
         throw 'Missing horizontal splitter between Hierarchy and Project'
     }
 }
+function New-MeshFixture([string]$folder){
+    # One GLB with two independently addressable meshes sharing vertex data.
+    $positions=[single[]]@(-1,-1,-1, 1,-1,-1, 1,-1,1, -1,-1,1, 0,1,0)
+    $indices=[byte[]]@(0,1,4, 1,2,4, 2,3,4, 3,0,4, 0,3,2, 0,2,1)
+    $json='{"asset":{"version":"2.0"},"buffers":[{"byteLength":78}],"bufferViews":[{"buffer":0,"byteLength":60},{"buffer":0,"byteOffset":60,"byteLength":18}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":5,"min":[-1,-1,-1],"max":[1,1,1]},{"bufferView":1,"componentType":5121,"type":"SCALAR","count":18},{"bufferView":1,"componentType":5121,"type":"SCALAR","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]},{"primitives":[{"attributes":{"POSITION":0},"indices":2}]}]}'
+    $json=$json.PadRight(4*[int][Math]::Ceiling($json.Length/4))
+    $writer=[IO.BinaryWriter]::new([IO.File]::Open("$folder/Pyramid.glb",[IO.FileMode]::CreateNew))
+    try {
+        foreach($word in 0x46546c67,2,($json.Length+108),$json.Length,0x4e4f534a){$writer.Write([int]$word)}
+        $writer.Write([Text.Encoding]::ASCII.GetBytes($json))
+        $writer.Write([int]80);$writer.Write([int]0x004e4942)
+        foreach($value in $positions){$writer.Write([single]$value)}
+        $writer.Write($indices);$writer.Write([int16]0)
+    }finally{$writer.Dispose()}
+    Copy-Item -LiteralPath "$editor/../examples/preview/beacon.obj" -Destination "$folder/Beacon.obj"
+    Copy-Item -LiteralPath "$editor/../examples/preview/hover.clip" -Destination "$folder/Beacon.clip"
+    [IO.File]::WriteAllText("$folder/Pyramid.clip","0,0,0,0,0`n0,1,0,0,0")
+    [IO.File]::WriteAllText("$folder/Rejected.obj","v 1 2 3`nf 1 2 7")
+}
 function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$clientH=1080){
-    $expected='themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality','waveform','invalidwav','mono','groups','grouped','meters','designer','tracks'
+    $expected='themed','split','removed','stats','layout','default','overview','nested','debug','extensions','rejected','quality','waveform','invalidwav','mono','orbit','rootmotion','groups','grouped','meters','designer','tracks'
     $snapshot=$null
-    if($Sprites){$expected='atlas','night','builtin','sound','tools','noaudio','builder','emptytracks'}
+    if($Sprites){$expected='atlas','night','builtin','sound','geometry','wireframe','tools','noaudio','builder','emptytracks'}
     $frame=0;$events=0;$passed=$false;$phase='idle'
     $draw=[Collections.Generic.List[string]]::new()
     $hits=[Collections.Generic.List[string]]::new()
@@ -264,6 +283,10 @@ entry = "src/gui.wang"
         }
     }
     if($Units){$fileCount=Copy-ReviewedUnits $app}
+    if($Mesh){
+        [void][IO.Directory]::CreateDirectory("$app/tests")
+        Copy-Item -LiteralPath "$editor/tests/mesh_glb.wang" -Destination "$app/tests"
+    }
     if($Storage){
         [void][IO.Directory]::CreateDirectory("$app/tests")
         Copy-Item -LiteralPath "$editor/tests/panel_storage.wang" -Destination "$app/tests"
@@ -275,6 +298,10 @@ entry = "src/gui.wang"
         'Checking full editor sources against the headless GUI contract only'
         Invoke-BeProcess $Wang @('check','src/main.wang') 120
         if($Units){Invoke-ReviewedUnits $app $fileCount}
+        if($Mesh){
+            Invoke-BeProcess $Wang @('build-bin','tests/mesh_glb.wang','--backend','native','--no-plugins','-o',"$base/meshcheck") 240
+            Invoke-BeProcess "$base/meshcheck/BlackEngine-Editor.exe" @() 45
+        }
         if($Storage){
             Invoke-BeProcess $Wang @('build-bin','tests/panel_storage.wang','--backend','native','--no-plugins','-o',"$base/paneltest") 180
             $panelExe="$base/paneltest/BlackEngine-Editor.exe"
@@ -373,6 +400,8 @@ entry = "src/gui.wang"
         throw 'Expected two simultaneous talkers over ducked music and an overloaded master'
     }
     [IO.File]::WriteAllText("$project/theme-bad/Editor/audio-monitor.json",'{"schema":"blackengine.audio/1","owner":1}')
+    New-MeshFixture "$project/assets"
+    New-MeshFixture "$sprites/assets"
     $screens=@('1920x1080')
     if($Matrix){$screens+='2560x1440','3840x2088'}
     foreach($screen in $screens){
@@ -396,6 +425,9 @@ entry = "src/gui.wang"
                     Set-Content -LiteralPath $log -Encoding utf8
                 if((Get-FileHash -LiteralPath "$path/assets/main.scene").Hash -ne $expectedHash){throw "Scene modified in $screen $mode"}
                 if((Get-FileHash -LiteralPath "$path/assets/Signal.WAV").Hash -ne $wavHash){throw 'Inspector changed the WAV source'}
+                foreach($name in 'Beacon.obj','Beacon.clip','Pyramid.glb','Pyramid.clip','Rejected.obj'){
+                    if((Get-FileHash -LiteralPath "$path/assets/$name").Hash -ne (Get-FileHash -LiteralPath "$source/assets/$name").Hash){throw "Inspector changed $name"}
+                }
                 Test-ReplayLog $log -Sprites:($mode -eq 'sprites') -clientW $clientW -clientH $clientH
             } catch {
                 if(Test-Path -LiteralPath $log){

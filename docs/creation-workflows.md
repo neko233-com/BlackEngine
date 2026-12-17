@@ -66,3 +66,7 @@ pwsh -NoProfile -File ./editor/tools/render-ui-frame.ps1 -Trace build/replay-001
 ## 验收范围
 
 小场景以 [2D 和 3D 可编辑模板](projects.md) 进行输入、选中、画面和保存验证。[2.5D](billboards.md) 要验证图集、像素对齐和几何体遮挡。[世界分块](world-streaming.md) 用小规模合成输入验证长距离移动、预算、卸载与确定性。生产项目仍需在目标硬件测量实际 I/O、峰值内存、长帧、GPU 和联机一致性。
+
+## 在检查器中检查模型与根节点动画
+
+将 `examples/preview/beacon.obj` 与 `examples/preview/hover.clip` 的副本放在同一项目的 assets 目录，将后者命名为 `beacon.clip`。搜索 `t:obj beacon`，在检查器中选择光照、线框或法线，并拖动时间轴。无需启动玩家。操作、限制和无窗口验收见[模型检查器](../editor/docs/mesh-inspector.md)。
