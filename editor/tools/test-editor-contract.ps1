@@ -1,7 +1,7 @@
 #requires -Version 7.7
 # This is a source compatibility check. Never launch editor/src/main.wang here.
-param([string]$Wang=$env:WANG_EXE,[switch]$Replay,[string]$TraceDir,[switch]$Units,[switch]$Matrix,[switch]$Storage,[switch]$Mesh,[switch]$WaveBudget,[switch]$CanvasGpu,
-    [string]$PlanProject,[string]$PlanGroup,[string]$CanvasAsset,[string]$CanvasSteps,[string]$LayoutSteps,[string]$ThemeDir)
+param([string]$Wang=$env:WANG_EXE,[switch]$Replay,[string]$TraceDir,[switch]$Units,[switch]$Matrix,[switch]$Storage,[switch]$LayoutFiles,[switch]$Mesh,[switch]$WaveBudget,[switch]$CanvasGpu,
+    [string]$PlanProject,[string]$PlanGroup,[string]$CanvasAsset,[string]$CanvasSteps,[string]$LayoutSteps,[string]$ThemeDir,[string]$LayoutFile)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/resolve-compiler.ps1"
@@ -14,13 +14,15 @@ if($TraceDir){
     $TraceDir=[IO.Path]::GetFullPath($TraceDir,$PWD.Path)
     if(Test-Path -LiteralPath $TraceDir){throw 'Use a new directory for the contract traces'}
 }
+if($LayoutFile -and !$LayoutSteps){throw 'LayoutFile requires a layout scenario'}
 if($ThemeDir -and !$LayoutSteps){throw 'ThemeDir requires a layout scenario'}
 if($LayoutSteps){
     if(!$TraceDir -or $PlanProject -or $PlanGroup -or $CanvasAsset -or $CanvasSteps){
         throw 'LayoutSteps requires a fresh TraceDir and cannot be combined with a canvas plan'
     }
     . "$PSScriptRoot/layout-plan.ps1"
-    $layoutPlan=Read-BeLayoutPlan $LayoutSteps
+    $layoutPlan=Read-BeLayoutPlan $LayoutSteps -ImportLayout:([bool]$LayoutFile)
+    if($LayoutFile){$layoutBytes=Read-BeLayoutFile $LayoutFile}
     if($ThemeDir){$styleFiles=Read-BeProjectStyles $ThemeDir}
     $layoutRuns=[Collections.Generic.List[object]]::new()
 }
@@ -210,7 +212,7 @@ function Invoke-CanvasStorageCases([string]$Base,[string]$Exe){
     }
 }
 function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$clientH=1080){
-    $expected='variables','themed','split','removed','stats','layout','default','columns','overview','dashboard','nested','debug','extensions','scoped','rejected','quality','query','waveform','invalidwav','mono','orbit','rootmotion','canvastilt','canvasdesign','canvasfx','groups','grouped','edgeguide','edgepicker','placement','layoutsteps','meters','designer','tracks'
+    $expected='variables','themed','split','removed','stats','layout','default','columns','overview','dashboard','nested','debug','extensions','scoped','rejected','quality','query','waveform','invalidwav','mono','orbit','rootmotion','canvastilt','canvasdesign','canvasfx','groups','grouped','edgeguide','edgepicker','placement','layoutsteps','importlayout','meters','designer','tracks'
     $snapshot=$null
     $canvasReport=$null
     if($Sprites){$expected='atlas','spritecolumns','night','builtin','spritequery','sound','geometry','wireframe','canvasortho','canvaslayout','canvasstars','tools','noaudio','builder','emptytracks'}
@@ -276,6 +278,8 @@ function Test-ReplayLog([string]$log,[switch]$Sprites,[int]$clientW=1920,[int]$c
                     if(!($hits -cmatch "^cd:$action\t")){throw "Missing designer control $action"}
                 }
             }
+            if($name -eq 'importlayout' -and (!($hits -cmatch '^ImportReload\t') -or !($hits -cmatch '^ImportApply\t') -or !($hits -cmatch '^ImportCancel\t') -or
+                !($draw -cmatch '\tLoad workspace layout$'))){throw 'Missing layout review controls'}
             if($name -eq 'layoutsteps' -and (!($hits -cmatch '^pick12\t') -or !($draw -cmatch '\tCtrl\+Alt\+Y$'))){
                 throw 'Missing layout history controls'
             }
@@ -428,7 +432,7 @@ entry = "src/gui.wang"
     Get-ChildItem -LiteralPath "$editor/src" -File -Filter '*.wang' | Copy-Item -Destination "$app/src"
     # Freeze replay drivers alongside the sources before the dual suite runs.
     if($Replay){
-        foreach($name in 'replay','pointer','view_projection'){
+        foreach($name in 'replay','pointer','view_projection','layout_dialog'){
             Copy-Item -LiteralPath "$fixture/$name.wang" -Destination "$base/$name.wang"
         }
     }
@@ -436,6 +440,10 @@ entry = "src/gui.wang"
     if($Mesh){
         [void][IO.Directory]::CreateDirectory("$app/tests")
         Copy-Item -LiteralPath "$editor/tests/mesh_glb.wang" -Destination "$app/tests"
+    }
+    if($Storage -or $LayoutFiles){
+        [void][IO.Directory]::CreateDirectory("$app/tests")
+        Copy-Item -LiteralPath "$editor/tests/layout_file.wang" -Destination "$app/tests"
     }
     if($Storage){
         [void][IO.Directory]::CreateDirectory("$app/tests")
@@ -448,6 +456,11 @@ entry = "src/gui.wang"
     try {
         'Checking full editor sources against the headless GUI contract only'
         Invoke-BeProcess $Wang @('check','src/main.wang') 120
+        if($Storage -or $LayoutFiles){
+            . "$PSScriptRoot/layout-file-cases.ps1"
+            Invoke-BeProcess $Wang @('build-bin','tests/layout_file.wang','--backend','native','--no-plugins','-o',"$base/layoutfile") 240
+            Invoke-BeLayoutFileCases $base "$base/layoutfile/BlackEngine-Editor.exe"
+        }
         if($Units){Invoke-ReviewedUnits $app $fileCount}
         if($Mesh){
             Invoke-BeProcess $Wang @('build-bin','tests/mesh_glb.wang','--backend','native','--no-plugins','-o',"$base/meshcheck") 240
@@ -510,7 +523,7 @@ entry = "src/gui.wang"
         if(!$Replay){return}
         $manifest=Get-Content -Raw -LiteralPath "$app/wang.toml"
         $manifest.Replace('"BlackEngine-Editor"','"EditorReplay"') | Set-Content -LiteralPath "$app/wang.toml"
-        foreach($name in 'replay','pointer','view_projection'){
+        foreach($name in 'replay','pointer','view_projection','layout_dialog'){
             $target=if($name -eq 'replay'){'main'}else{$name}
             Copy-Item -LiteralPath "$base/$name.wang" -Destination "$app/src/$target.wang"
         }
@@ -607,6 +620,7 @@ entry = "src/gui.wang"
                         Copy-Item -LiteralPath "$editor/examples/Styles/Editor/toolbar.beui" -Destination "$path/Editor"
                         foreach($key in $styleFiles.Keys){[IO.File]::WriteAllBytes("$path/Editor/$key",$styleFiles[$key])}
                     }
+                    if($LayoutFile){[IO.File]::WriteAllBytes("$path/import.bel",$layoutBytes)}
                     [IO.File]::WriteAllText("$path/layout.tsv",$layoutPlan.body)
                     $arguments[3]='layout-plan'
                 }

@@ -26,7 +26,23 @@ function Read-BeProjectStyles([string]$Folder) {
     return $files
 }
 
-function Read-BeLayoutPlan([string]$File) {
+function Read-BeLayoutFile([string]$Path) {
+    $file=Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($file -isnot [IO.FileInfo] -or $file.Extension -ine '.bel' -or $file.LinkType -or
+        $file.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {throw 'Expected a regular .bel layout file'}
+    for ($parent=$file.Directory; $parent; $parent=$parent.Parent) {
+        if ($parent.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) {throw 'Linked layout directory'}
+    }
+    $stream=$file.OpenRead()
+    try {
+        if ($stream.Length -lt 1 -or $stream.Length -gt 1024) {throw 'Expected 1..1024 .bel bytes'}
+        $bytes=[byte[]]::new($stream.Length)
+        $stream.ReadExactly($bytes)
+        return ,$bytes
+    } finally { $stream.Dispose() }
+}
+
+function Read-BeLayoutPlan([string]$File,[switch]$ImportLayout) {
     $item=Get-Item -LiteralPath $File
     if ($item -isnot [IO.FileInfo] -or $item.LinkType -or $item.Extension -ine '.tsv') { throw 'Expected a regular layout TSV' }
     $stream=$item.OpenRead()
@@ -49,6 +65,8 @@ function Read-BeLayoutPlan([string]$File) {
     foreach ($line in $lines) {
         $i++
         if ($line -cmatch "\Acapture(?:\t(?:overview|diagnostics|panels))?\z") { $captures++; continue }
+        if ($ImportLayout -and $line -ceq 'import-layout') {continue}
+        if ($ImportLayout -and $line -ceq "expect`timported`ttrue") {$checks++;continue}
         if ($line -cin 'undo','redo' -or $line -cmatch "\Areset\t$split\z") { continue }
         if ($line -cmatch "\A(?:cancel-)?resize\t$split\t-?[1-9][0-9]{0,2}\z") { continue }
         if ($line -cmatch "\A(?:cancel-)?dock\t(?:Scene|Game|HierarchyTab|InspectorTab|$tools)\t(?:$pane\t(?:$side|Center)|Workspace\t$side)\z") { continue }
@@ -174,6 +192,14 @@ function Export-BeLayoutRun($Plan,[string]$Log,[string]$OutDir,[string]$Mode,[in
         if (!$row.panels.Scene -or !$row.panels.Game) { throw "No panel data at step $step" }
         if ($line.Split([char]9)[0] -ceq 'capture' -or $step -eq $result.failedStep) {
             if ($row.frame -cne "step-$step" -or !$frames.Contains($row.frame)) { throw "Missing layout frame at step $step" }
+            if ($row.portable -cnotmatch '\ABEL[0-9]\n[A-Z0-9:\n]+\z' -or $row.portable.Length -gt 1024) {throw 'Unexpected BEL data'}
+            $bytes=[Text.Encoding]::ASCII.GetBytes($row.portable)
+            $hash=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes))
+            if ($hash -cne $row.layoutSha256) {throw 'Portable layout digest mismatch'}
+            $row.layoutFile="$($row.frame).bel"
+            $lastFile="$dir/$($row.layoutFile)"
+            [IO.File]::WriteAllBytes($lastFile,$bytes)
+            [void]$row.Remove('portable')
         } elseif ($row.Contains('frame')) { throw 'Unexpected frame' }
         if ($line.StartsWith("expect`t")) {
             $expectedChecks++
@@ -203,5 +229,5 @@ function Export-BeLayoutRun($Plan,[string]$Log,[string]$OutDir,[string]$Mode,[in
     $result.frames=$frames
     [IO.File]::WriteAllText("$dir/report.json",($result|ConvertTo-Json -Depth 10 -Compress))
     return [ordered]@{ok=$ok;styles=$result.styles;template=$Mode;width=$W;height=$H;steps=$steps;events=$events;checks=$result.checks;
-        failedStep=$result.failedStep;reason=$result.reason;observed=$result.observed;report="$dir/report.json"}
+        layoutFile=$lastFile;layoutSha256=$hash;failedStep=$result.failedStep;reason=$result.reason;observed=$result.observed;report="$dir/report.json"}
 }

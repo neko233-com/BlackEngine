@@ -73,3 +73,22 @@ The editor SHALL preserve a tool group's order and active tab when moving it or 
 - **WHEN** a group containing Project is inserted before Console
 - **THEN** the originating group remains in order, Project stays in Dock and the obsolete split disappears
 - **AND** reported rectangles, selected tools and complete tab sequences allow agents to verify cancellation, undo and redo
+
+### Requirement: Review and share one workspace layout
+The editor SHALL export only the current layout, reject replacement of existing files and keep a loaded layout separate until the user confirms it.
+
+#### Scenario: Preview a layout from another project
+- **WHEN** a local BEL file is selected
+- **THEN** a detached review shows the resolved panels and file digest at the current client size
+- **AND** cancelling or reloading the preview leaves the live layout, undo stack and documents unchanged
+
+#### Scenario: Confirm a reviewed file
+- **WHEN** the file has changed, become unreadable or no longer fits the window
+- **THEN** the editor rejects the stale confirmation
+- **WHEN** a different, unchanged layout is confirmed
+- **THEN** one undo restores the original workspace, including the three local slots and titles
+
+#### Scenario: Reproduce a recorded workspace
+- **WHEN** an agent selects the layout from a captured frame for verification
+- **THEN** the recording host imports it through the layout menu in isolated 2D and 3D projects
+- **AND** each capture supplies a portable file and SHA-256 digest for independent verification

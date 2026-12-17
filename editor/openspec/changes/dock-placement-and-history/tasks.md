@@ -27,3 +27,10 @@
 - [x] 4.2 Preserve tab order and active tools on group moves and merges, and preserve the original active tool when pulling out an inactive tab.
 - [x] 4.3 Verify group ownership, cancellation, undo, redo and full edge geometry in isolated 2D and 3D replays.
 - [ ] 4.4 Check capture and native child-window occlusion with the private GUI and a live player.
+
+## 5. Portable workspace files
+
+- [x] 5.1 Validate a single canonical frame and save a new local BEL without private snapshots or titles.
+- [x] 5.2 Resolve a detached panel preview, refresh it on request and reject stale confirmations. Exercise cancel, confirm, undo and redo through recorded input.
+- [x] 5.3 Export layout evidence per capture and reimport the same grouped file in both templates at three sizes.
+- [ ] 5.4 Exercise the native open and save dialogs, shell focus, cancellation and player occlusion with the private GUI.

@@ -1378,3 +1378,10 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - `editor/src/dock_options.wang` 的 prepare 可接收非空的 Dock、Dock1 到 Dock4。DockMove.edge 为 merge 时使用 before。每个选择都重新检查窗口尺寸和目标最小尺寸。
 - `editor/src/dock_guides.wang` 的 create() 返回 Guides。prepare(g:Guides,base:dock.Tree,source:string,tool:string,w:int64,h:int64) 更新预分配的四个候选，tool 为空时操作整组或视口。hit(g:Guides,x:int64,y:int64) 返回 int32，左、右、上、下依次为 0 到 3，未命中为 -1。命中禁用项时应取消投放。`editor/src/layout_session.wang` 的 propose_strip(m:Session,source:string,target:string,edge:string,x:int64) 返回 bool。source 非空时尝试整组插入。
 - 分栏诊断和 `blackengine.layout-replay/1` 的每步记录增加 toolTabs 和 toolGroups，分别按组名存储有序工具名列表及活动项。expect edge 记录 edgePane，expect together 记录 firstGroup、secondGroup。见[回放语法](../editor/docs/layout-replay.md)。
+
+### 跨工程工作区文件
+
+- `editor/src/layouts.wang` 增加 `portable(b:Book)->string`、`portable_valid(body:string)->bool` 和 `import_portable(b:Book,body:string,w:int64,h:int64)->bool`。只读写当前行。有效且相同的布局返回 true。自定义树无法完整排布时返回 false 并保留原值。
+- `editor/src/layout_file.wang` 提供 `read(path:string)->string` 和 `save(path:string,body:string)->bool`。读取失败返回空字符串，仅创建新文件。`layout_dialog.choose(v:gui.Ui,writing:bool,zh:bool)->string` 返回绝对路径，空串代表取消，感叹号代表失败。仅测试替身暴露 `select_path(path:string)`。
+- `editor/src/layout_preview.wang` 通过 `create()->Preview` 创建独立状态，由 `layout_session.Session.incoming` 持有。`prepare(p:Preview,path:string,body:string,w:int64,h:int64)->bool` 用目标窗口计算预览，失败或调用 `clear(p:Preview)` 后确认信息失效。`classic(p:sizes.Plan,w:int64,h:int64,left:int64,right:int64,bottom:int64)` 接收经典模式的三条分界线坐标。`layout_import_view.draw(v:gui.Ui,p:preview.Preview,zh:bool)` 仅绘制审核面板，操作按钮由工作区分发。
+- `be preview layout FILE.bel [matrix]` 和 `be cui layout FILE.bel [matrix]` 使用[内置计划](../examples/input/import-layout.steps.tsv)。`blackengine.layout-replay/1` 增加每步 split 和关键帧的 layoutFile、layoutSha256。汇总 runs 中同名字段指向最后一张关键帧的绝对路径和摘要。经典模式下 Scene 和 Game 共享矩形。详见[布局回放](../editor/docs/layout-replay.md)。

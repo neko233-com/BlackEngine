@@ -70,6 +70,8 @@ pwsh -NoProfile -File ./tools/be.ps1 test
 pwsh -NoProfile -File ./tools/be.ps1 pack
 ```
 
+使用 [Layout 文件](editor/docs/layout-groups.md#跨项目使用同一套工作区)共享当前工作区，保留个人快照。用 `pwsh -NoProfile -File ./tools/be.ps1 cui layout FILE.bel matrix` 在隔离的 2D 与 3D 工程检查布局，查看[逐帧证据和复验方法](editor/docs/layout-replay.md#复用关键帧布局)。
+
 旧版 GDI 工作台保留在 `sandbox` 命令下，F1 和 F2 切换工作台与后台布局。生产编辑器入口为 `editor` 或 `studio`。
 通过 `WANG_EXE` 指定 Wang CLI，或从相邻 `../wang/target/debug`、`release` 和 PATH 发现。
 

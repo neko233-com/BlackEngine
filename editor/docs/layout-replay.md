@@ -80,3 +80,18 @@ pwsh -NoProfile -File ./tools/test-layout-input.ps1 -Negative
 ```
 
 `-PlanOnly` 在本地测试指令格式和四边几何条件。`-Summary` 根据文件摘要复核上述三个示例之一，独立检查坐标、指令顺序和 PNG 摘要。外沿和工具组示例还会逐个比较取消、撤销与重做前后所有面板的矩形。`-Negative` 故意在拖动后要求中间列保持自动尺寸，检查两个工程均在第 2 步报告实际值 false 并保存失败帧。
+
+## 复用关键帧布局
+
+离线报告会嵌入经过摘要校验的布局数据。右上角的“保存布局”下载当前关键帧的 `.bel`，切换帧、分辨率或模板会同时更新下载目标。每个关键帧在 report.json 中提供同目录相对文件名 `layoutFile` 和 `layoutSha256`。Agent 可以直接使用 runs 内最后一张关键帧的绝对路径，也可以从 report.json 选择某一步。
+
+```powershell
+$run = pwsh -NoProfile -File ./tools/be.ps1 cui docking ./examples/input/docking-groups.steps.tsv | ConvertFrom-Json
+$file = Join-Path (Split-Path $run.runs[0].report) 'step-14.bel'
+$r = pwsh -NoProfile -File ./tools/be.ps1 cui layout $file matrix | ConvertFrom-Json
+$r.runs | Select-Object template,width,height,ok,reason,layoutSha256
+$summary = Join-Path (Split-Path $r.html) 'summary.json'
+pwsh -NoProfile -File ./tools/test-layout-input.ps1 -Summary $summary -LayoutFile $file
+```
+
+`preview layout` 给人阅读，`cui layout` 输出 JSON。两者一次读取 1 至 1024 字节，在隔离工程中用相同字节回放文件选择和确认，比较导入前后的布局。仅带显式文件参数的计划允许 `import-layout` 和 `expect imported true`。普通停靠 TSV 无法指定任意路径。无效内容报告 `invalid_layout`，尺寸不足报告 `layout_too_small`，失败时保留当前工作区的截图及布局。退出码 0 表示通过，1 表示回放失败，2 表示输入或运行错误。

@@ -1,6 +1,6 @@
 #requires -Version 7.7
 # Recheck saved layout results. Use -Negative to replay a failing assertion.
-param([string]$Summary,[switch]$Negative,[switch]$PlanOnly)
+param([string]$Summary,[string]$LayoutFile,[switch]$Negative,[switch]$InvalidLayout,[switch]$PlanOnly)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $root=Split-Path $PSScriptRoot
@@ -12,7 +12,7 @@ $groups=Read-BeLayoutPlan "$root/examples/input/docking-groups.steps.tsv"
 $lease=New-BeRunCache
 try {
     $file="$($lease.FullName)/plan.tsv"
-    foreach ($bad in @("dock`tGame`tScene`tAway","dock`tSave`tGame`tRight","resize`tResizeLeft`t0",
+    foreach ($bad in @("import-layout","expect`timported`ttrue","dock`tGame`tScene`tAway","dock`tSave`tGame`tRight","resize`tResizeLeft`t0",
         "resize`tResizeDock`t1000","reset`tResizeLeft`t1","click`tFile","expect`tundo`t33","capture`tfile",
         "dock`tScene`tWorkspace`tCenter","cancel-dock`tProject`tWorkspace`tCenter","dock`tWorkspace`tGame`tTop",
         "dock`tInspector`tWorkspace`tLeft","expect`tedge`tScene`tCenter`ttrue","expect`tedge`tGame`tRight`tTrue",
@@ -25,6 +25,13 @@ try {
         $thrown=$false
         try { $null=Read-BeLayoutPlan $file } catch { $thrown=$true }
         if (!$thrown) {throw "Unexpectedly accepted $bad"}
+    }
+    $sampleFile="$($lease.FullName)/sample.bel"
+    foreach ($length in 0,1025) {
+        [IO.File]::WriteAllBytes($sampleFile,[byte[]]::new($length))
+        $rejected=$false
+        try { $null=Read-BeLayoutFile $sampleFile } catch { $rejected=$true }
+        if (!$rejected) { throw "Unexpectedly accepted $length bytes" }
     }
     $rect=@{x=0;y=56;w=1920;h=996}
     $sample=@{edgePane='Dock1';panels=@{Dock1=$rect}}
@@ -75,7 +82,17 @@ try {
         "Group example $($groups.lines.Count) steps, $($groups.checks) assertions, $($groups.captures) captures"
         return
     }
-    if ($Negative) {
+    if ($InvalidLayout) {
+        # The prefix alone is a valid classic layout. Preserve its trailing NUL
+        # and junk up to the native import boundary and require a failure frame.
+        $plan=Read-BeLayoutPlan "$root/examples/input/import-layout.steps.tsv" -ImportLayout
+        [IO.File]::WriteAllBytes($sampleFile,[Text.Encoding]::ASCII.GetBytes("BEL1`n100:100:0:0:0`n0`n0`n0`0extra"))
+        $out=& "$PSHOME/pwsh.exe" -NoProfile -File "$root/tools/be.ps1" cui layout $sampleFile
+        if ($LASTEXITCODE -ne 1) {throw "Expected an invalid file, got $LASTEXITCODE $out"}
+        $proof=$out | ConvertFrom-Json
+        if ($proof.ok -or $proof.runs.Count -ne 2) {throw 'Missing invalid file results'}
+        "Rejected layout report $($proof.html)"
+    } elseif ($Negative) {
         [IO.File]::WriteAllText($file,"resize`tResizeMiddle`t24`nexpect`tauto`tmiddle`ttrue`ncapture")
         $plan=Read-BeLayoutPlan $file
         $out=& "$PSHOME/pwsh.exe" -NoProfile -File "$root/tools/be.ps1" cui docking $file
@@ -86,6 +103,10 @@ try {
     } elseif ($Summary) {
         $proof=Get-Content -LiteralPath $Summary -Raw | ConvertFrom-Json
         $plan=if ($proof.planSha256 -ceq $groups.sha) {$groups} elseif ($proof.planSha256 -ceq $edges.sha) {$edges} else {$original}
+        if ($LayoutFile) {
+            $plan=Read-BeLayoutPlan "$root/examples/input/import-layout.steps.tsv" -ImportLayout
+            $sourceHash=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData((Read-BeLayoutFile $LayoutFile)))
+        }
         if (!$proof.ok -or $proof.runs.Count -notin 2,6) {throw 'Expected successful sample runs'}
     } else { throw 'Specify -Summary for a successful docking sample or -Negative for an isolated failing plan' }
     if ($proof.planSha256 -cne $plan.sha -or $proof.backend -cne 'recording') {throw 'Different plan or backend'}
@@ -100,7 +121,13 @@ try {
             $run.checks -ne $report.checks -or $run.template -cne $report.template -or $run.width -ne $report.width -or $run.height -ne $report.height) {
             throw "Inconsistent run $id"
         }
-        if ($Negative) {
+        if ($InvalidLayout) {
+            if ($run.ok -or $run.reason -cne 'invalid_layout' -or $run.failedStep -ne 2 -or $run.steps -ne 2 -or
+                $report.frames.Count -ne 2 -or $report.trace[-1].undo -ne 0 -or
+                $report.trace[0].layoutSha256 -cne $report.trace[-1].layoutSha256) {
+                throw "Invalid layout changed the workspace in $id"
+            }
+        } elseif ($Negative) {
             if ($run.ok -or $run.failedStep -ne 2 -or $run.reason -cne 'expectation_failed' -or $run.observed -cne 'false' -or
                 $run.steps -ne 2 -or $report.frames.Count -ne 1 -or $report.trace[-1].frame -cne 'step-2') {
                 throw "Missing failed assertion in $id"
@@ -139,6 +166,11 @@ try {
                         }
                     }
                 }
+            } elseif ($LayoutFile) {
+                if ($report.trace[-1].layoutSha256 -cne $sourceHash -or $run.layoutSha256 -cne $sourceHash -or
+                    (Get-FileHash -LiteralPath $run.layoutFile).Hash.ToLowerInvariant() -cne $sourceHash) {
+                    throw "Imported layout digest mismatch in $id"
+                }
             } else {
                 $trace=$report.trace
                 $before=$trace[0].panels
@@ -172,11 +204,16 @@ try {
             }
             if (!$row.Contains('frame')) {continue}
             $frame="step-$($i+1)"
+            $bel=Join-Path (Split-Path $run.report) "$frame.bel"
+            if ($row.layoutFile -cne "$frame.bel" -or $row.Contains('portable') -or
+                (Get-FileHash -LiteralPath $bel).Hash.ToLowerInvariant() -cne $row.layoutSha256) {
+                throw "Mismatched layout $id $frame"
+            }
             $png=Join-Path (Split-Path $run.report) "$frame.png"
             if ($row.frame -cne $frame -or (Get-FileHash -LiteralPath $png).Hash.ToLowerInvariant() -cne $report.frames[$frame]) {
                 throw "Mismatched PNG $id $frame"
             }
         }
     }
-    "PASS $($seen.Count) recording runs, plan bounds, panel geometry and image digests. Expected failure = $Negative"
+    "PASS $($seen.Count) recording runs, plan bounds, panel geometry and image digests. Expected failure = $($Negative -or $InvalidLayout)"
 } finally {Close-BeRunCache $lease}
