@@ -34,10 +34,11 @@
 
 ## 集中验证
 
-使用同级 Wang、wang-gui 和支持 `be.keyboard/1` 的 BlackEngine。窗口测试逐个运行；每次生成独立临时工程和本地用户配置，定向向测试窗口发送消息，不占用已开的项目。
+使用兼容的 Wang CLI 和支持 `be.keyboard/1` 的 BlackEngine。按[启动说明](../../docs/unified-editor.md#启动)准备锁定的 GUI 包后，从 `editor/` 运行测试。窗口测试逐个运行；每次生成独立临时工程和本地用户配置，定向向测试窗口发送消息，不占用已开的项目。
 
 ```powershell
-$env:WANG_EXE=(Get-Item ../wang/target/release/wang.exe).FullName
+. ../scripts/guard.ps1
+$env:WANG_EXE=Get-Wang
 openspec validate --all --strict --no-interactive
 & $env:WANG_EXE test tests
 & $env:WANG_EXE test tests --native

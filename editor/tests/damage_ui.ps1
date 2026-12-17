@@ -1,6 +1,8 @@
 #requires -Version 7.7
 param([switch]$TargetsOnly,[switch]$Export,[switch]$Arcade,[string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..",[switch]$AllowForeground)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 & "$PSScriptRoot/require-foreground.ps1" -AllowForeground:$AllowForeground
 Set-StrictMode -Version Latest
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
@@ -26,7 +28,7 @@ $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/local").FullName
 Push-Location -LiteralPath $root
 try {
     Invoke-BeProcess $Wang @('build-bin','tests/damage_ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
-    Copy-Item -Recurse -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     & "$Engine/tools/new-damage-game.ps1" -Project $project -Arcade:$Arcade
     [IO.File]::WriteAllText("$project/.editor-disposable",'yes')
     Copy-Item -LiteralPath "$project/src/BMFontComp233.wang" -Destination "$project/src/Custom.wang"

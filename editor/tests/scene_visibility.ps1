@@ -1,6 +1,8 @@
 #requires -Version 7.7
 param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..")
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 Set-StrictMode -Version Latest
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
 . "$PSScriptRoot/../tools/resolve-compiler.ps1"
@@ -29,7 +31,7 @@ function Sample([Drawing.Bitmap]$Bmp,[int]$X,[int]$Y) {
 Push-Location -LiteralPath $root
 try {
     Invoke-BeProcess $Wang @('build-bin','tests/scene_visibility.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
-    Copy-Item -Recurse -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     & "$Engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $project
     if ($LASTEXITCODE) { throw 'Disposable project creation failed' }
     [IO.File]::WriteAllText("$project/.editor-disposable",'yes')

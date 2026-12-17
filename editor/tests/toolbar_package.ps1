@@ -2,6 +2,8 @@
 # Extract the repository's current MSI with WiX; do not run Windows Installer.
 param([switch]$AllowForeground, [string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 if ($AllowForeground -and ([Console]::IsInputRedirected -or (Read-Host 'Open temporary editor windows? Type YES') -cne 'YES')) {
     throw 'Foreground window verification not confirmed'
 }
@@ -63,7 +65,7 @@ function Check([string]$id,[string]$path,[string]$reference) {
 }
 foreach ($item in $runtime.GetEnumerator()) {
     $ref=if ($item.Key -ceq 'EditorExe') { "$root/dist/$exe" }
-         else { "$root/../packages/wang-gui/fonts/private/$([IO.Path]::GetFileName($item.Value))" }
+         else { "$guiRoot/fonts/private/$([IO.Path]::GetFileName($item.Value))" }
     Check $item.Key $item.Value $ref
 }
 foreach ($item in $example.GetEnumerator()) {

@@ -1,6 +1,8 @@
 #requires -Version 7.7
 param([string]$Engine="$PSScriptRoot/../..",[string]$Wang=$env:WANG_EXE,[switch]$Live)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
 . "$PSScriptRoot/../tools/resolve-compiler.ps1"
 $Wang=Resolve-EditorCompiler $Wang
@@ -91,7 +93,7 @@ function Test-Live {
 Push-Location -LiteralPath $root
 try {
     Invoke-BeProcess $Wang @('build-bin','tests/particles.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
-    Copy-Item -Recurse ../packages/wang-gui/fonts/private "$out/bin/fonts"
+    Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     Add-Type -AssemblyName System.Drawing
     if ($Live) { Test-Live; return }
     foreach ($template in 'demo3d','demo2d') {

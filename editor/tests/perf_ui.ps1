@@ -1,6 +1,8 @@
 #requires -Version 7.7
 param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..",[switch]$Post,[switch]$PostCancel,[switch]$AllowForeground)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 & "$PSScriptRoot/require-foreground.ps1" -AllowForeground:$AllowForeground
 if ($PostCancel) { $Post=$true }
 Set-StrictMode -Version Latest
@@ -263,7 +265,7 @@ Push-Location $root
 try {
     $env:WANG_EXE=$Wang
     Invoke-BeProcess $Wang @('build-bin','tests/perf_ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
-    Copy-Item -Recurse -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     $pacingFailures=@()
     foreach ($demo in 'demo2d','demo3d') {
         $api=if ($demo -eq 'demo2d') { 'wgl' } else { 'd3d12' }

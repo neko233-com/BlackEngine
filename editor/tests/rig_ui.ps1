@@ -2,6 +2,8 @@
 # HWND messages only; -Drag requires the test window to stay foreground.
 param([switch]$Drag,[string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..",[switch]$Mesh,[switch]$AllowForeground)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 & "$PSScriptRoot/require-foreground.ps1" -AllowForeground:$AllowForeground
 Set-StrictMode -Version Latest
 if ($Drag -and $Mesh) { throw 'Run -Drag and -Mesh separately' }
@@ -174,7 +176,7 @@ Push-Location -LiteralPath $root
 try {
     Add-Type -AssemblyName System.Drawing
     Invoke-BeProcess $Wang @('build-bin','tests/damage_ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
-    Copy-Item -Recurse -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     $null=& "$Engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $project
     [IO.File]::WriteAllText("$project/.editor-disposable",'yes')
     if ($Mesh) {

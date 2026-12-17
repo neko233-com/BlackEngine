@@ -3,6 +3,8 @@
 # no system keyboard injection; tests/ui.wang posts only to its own window.
 param([switch]$Baseline,[string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..")
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 Set-StrictMode -Version Latest
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
 . "$PSScriptRoot/../tools/resolve-compiler.ps1"
@@ -24,7 +26,7 @@ Push-Location -LiteralPath $root
 try {
     $env:WANG_EXE=$Wang
     Invoke-BeProcess $Wang @('build-bin','tests/ui.wang','--backend','native','--no-plugins','-o',"$base/bin") 300
-    Copy-Item -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$base/bin/fonts" -Recurse
+    Copy-Item -LiteralPath "$guiRoot/fonts/private" -Destination "$base/bin/fonts" -Recurse
     Add-Type -AssemblyName System.Drawing
     foreach ($template in 'demo3d','demo2d') {
         $out=[IO.Directory]::CreateDirectory("$base/$template").FullName

@@ -1229,7 +1229,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 ### 4.79 单仓编辑器与工作区
 
-- 默认工程入口为 `pwsh -NoProfile -File tools/be.ps1 editor <工程目录>`。应用参数为 `--project absolutePath --engine absolutePath`，可选 `--smoke existingDirectory`。构建目标 `build-all`，临时双工程启动检查 `editor smoke`。引擎和 editor/wang.toml 解析同一 packages 目录。缺少私有 wang-gui 时显式终止桌面构建。详见[工作区说明](unified-editor.md)。
+- 默认工程入口为 `pwsh -NoProfile -File tools/be.ps1 editor <工程目录>`。应用参数为 `--project absolutePath --engine absolutePath`，可选 `--smoke existingDirectory`。构建目标 `build-all`，临时双工程启动检查 `editor smoke`。`editor/wang.toml` 的 `gui` 指向公开 Git 标签 `v0.1.0`，`editor/wang.lock` 固定提交 `f6d60a6c37ef3bd016a511949d67410119e589aa`。其他引擎包仍使用 `../packages`。首次或缺缓存时从仓根运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。`Get-BeGuiRoot` 只核验本地缓存，缺失或与锁文件不一致时终止构建。编辑器字体来自该包的 `fonts/private`，游戏 [BEF1 字库](font-cook.md) 独立使用引擎 `assets/fonts`。详见[工作区说明](unified-editor.md)。
 - `editor/src/layouts.wang` 暴露 `plan()`、`arrange(plan,book,w,h,right,left,tree,bottom)`、`arrange_size(plan,size,w,h,right,left,tree,bottom)`、`rect(plan,pane)`、`hit(plan,x,y)`、`seam(plan,x,y)`、`drag(plan,edge,dx)`、`move(book,source,target)`。坐标为客户区物理像素，矩形左闭右开。分隔条不属于面板。视图区为 Scene 与 Game，工具区为 Hierarchy、Dock 和 Inspector。ResizeBottom 在原有窗口命中表中对应 ResizeDock。
 - `workspace.split_plan(state,ui)` 复用 Session.plan，供视图绘制、鼠标拾取、子窗口定位使用。布局缩略图单独使用 Session.thumbnail。BEL5 在 BEL4 的基础上记录每行 order，0–5 表示工具列排列，+6 为视图靠右，+12 为 Game 在上。512 字节上限，读取 BEL1–4。存储仍通过原路径锁与比较交换写入。
 - `editor/src/stylesheet.wang` 提供 `source(name)`、`parse(text)`、`unity()`、`admin()`、`style()`、`resolve(sheet,out,id,classes,hover,active,focus,disabled)`。规则最多 256 条，按特异性和源码顺序层叠。工程 Editor/theme.css 限 48 KiB，读取失败不采用部分规则。host.decode_text(blob,allowCR) 校验 UTF-8，不接管缓冲所有权。chrome.fill/paint/over 使用 GUI 原点和既有点击矩形。

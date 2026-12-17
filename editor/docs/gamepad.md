@@ -22,12 +22,13 @@
 {"format":"be.gamepad/1","south":0,"east":64,"rt":18}
 ```
 
-字段名区分大小写，禁止重复、未知字段、链接、负数或非整数；0 表示解绑，最大 127。恢复默认并保存后只留 format。详见 [引擎按键表](../../BlackEngine/docs/player-gamepads.md)。配置编入玩家，不能通过美术资源热更替换。
+字段名区分大小写，禁止重复、未知字段、链接、负数或非整数；0 表示解绑，最大 127。恢复默认并保存后只留 format。详见 [引擎按键表](../../docs/player-gamepads.md)。配置编入玩家，不能通过美术资源热更替换。
 
-从 Editor 仓库执行，窗口测试逐个运行；需要同级 BlackEngine、Wang、wang-gui。四端探针另需引擎各目标构建工具、Node 能找到 playwright-core、Edge 和可用的硬件 WebGPU。
+使用兼容的 Wang CLI，按[启动说明](../../docs/unified-editor.md#启动)准备锁定的 GUI 包。从 `editor/` 逐个运行窗口测试。四端探针另需引擎各目标构建工具、Node 能找到 playwright-core、Edge 和可用的硬件 WebGPU。
 
 ```powershell
-$env:WANG_EXE=(Get-Item ../wang/target/release/wang.exe).FullName
+. ../scripts/guard.ps1
+$env:WANG_EXE=Get-Wang
 pwsh -NoProfile -File tests/pad_storage.ps1
 pwsh -NoProfile -File tests/pad_ui.ps1
 pwsh -NoProfile -File tests/pad_ui.ps1 -Sprites

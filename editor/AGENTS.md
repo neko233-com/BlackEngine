@@ -12,7 +12,7 @@
 - 新增正向 GUI 验收使用 1920×1080 或更大的原生窗口，保留实际像素尺寸的原始读回和操作结果。小窗口只可作边界/负向测试，不能用缩小窗口、缩图、紧凑布局或局部裁图替代标准尺寸验收。旧探针迁移时遵守同一规则。
 
 - 安装与修复前必须确认所有 BlackEngine-Editor 进程已经正常退出。直接安装遇到进程时拒绝；用授权更新脚本重新核验进程与包，禁止强杀、自动保存或通过重启管理器重开旧版。更新后核对唯一进程、工程、最大化状态和实际文件 SHA-256；仅打包不算安装。验包脚本默认不启动窗口，前台像素验收另行授权。
-- 当前开发使用根目录 tools/be.ps1 editor build 和 editor smoke。默认不打包、不安装、不验证安装包、不重开常驻窗口。所有 Wang、编辑器和测试命令均用根 scripts/guard.ps1 限时受管，拒绝静默替换私有 GUI。
+- 当前开发使用根目录 tools/be.ps1 editor build 和 editor smoke。默认不打包、不安装、不验证安装包、不重开常驻窗口。所有 Wang、编辑器和测试命令均用根 scripts/guard.ps1 限时受管，拒绝静默替换按 Git 标签和提交锁定的 GUI。
 - 桌面发行 EXE 必须为原生 x64 WindowsGui。构建、MSI 源码复编和工具栏验包共用 tools/native-editor.ps1，不直接替换安装文件。验证真实窗口用 verify-maximized.ps1，不靠隐藏控制台的启动参数。
 
 - 并行实现时保持一文件一写者，统一执行验证。测试只用临时工程，禁止覆盖用户场景与素材。
@@ -74,7 +74,7 @@ Windows x64 Wang AOT。遵循根 AGENTS.md，只用私有 BlackEngine 的 main�
 
 新增编辑边界（覆盖仅两种文档的旧限制）：经用户明确 Apply 可写 assets/ 下所选 PNG 的 .sprite.json 旁车，绝不覆盖源图；先检查冲突并原子替换。项目 Editor/ 下的业务工具注册与执行需分别人工确认，打开工程只读有界 toolbar.beui。工具栏、Console 和图片导入交互优先人类审阅。
 
-字体与 Project 交付检查：见 docs/desktop-review.md。Editor 自绘区只用相邻 wang-gui/fonts/private 的两种私有字族，应用只打包 TTF 和对应 OFL，不在系统全局安装字体。切换后在英文 UI 复核字形裁剪和目录列；文件与目录显示逻辑字节，不能把无法完整统计当成空目录。改动后跑 tests/browser.ps1、verify-review.ps1、verify-solo.ps1，并确认安装版 release.json 和实际文件哈希一致。
+字体与 Project 交付检查：见 docs/desktop-review.md。Editor 自绘区只用已锁定 wang-gui 包内 fonts/private 的两种私有字族，应用只打包 TTF 和对应 OFL，不在系统全局安装字体。切换后在英文 UI 复核字形裁剪和目录列；文件与目录显示逻辑字节，不能把无法完整统计当成空目录。改动后跑 tests/browser.ps1、verify-review.ps1、verify-solo.ps1，并确认安装版 release.json 和实际文件哈希一致。
 
 交互基线：Windows 默认最大化（系统可还原），Shift+Space 切换视图放大。Project 内容单击只选择，双击或 Enter 打开；不要在选中时读取内容。相机导航不重建层级树，网格按当前投影视口求范围。新工程读 assets/main.scene，不改写旧工程。业务按钮必须由项目 Editor 代码显式注册，默认不装样例，不自动运行。复验命令见 README 桌面交互回归；更新安装版时要复核实际快捷方式、私有字体与最大化。
 - 粒子预览仅静态引用同级 BlackEngine/packages/player-emitter，不加载工程代码。改动后跑 tests/particle_preview.test.wang（解释器及 --native）、tests/particles.ps1 和 tools/pack-editor.ps1 的源码复建。MSI 内 Sources/BlackEngine 的粒子依赖仅含该包清单、player_emitter.wang 和 vfx.wang。

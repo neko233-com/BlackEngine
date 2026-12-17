@@ -2,6 +2,8 @@
 # Use real Build Settings commands on disposable projects; no browser/server.
 param([switch]$Mobile,[string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..")
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 Set-StrictMode -Version Latest
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
 . "$PSScriptRoot/../tools/resolve-compiler.ps1"
@@ -24,7 +26,7 @@ $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/local").FullName
 Push-Location -LiteralPath $root
 try {
     Invoke-BeProcess $Wang @('build-bin','tests/damage_ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
-    Copy-Item -Recurse -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     Add-Type -AssemblyName System.Drawing
     foreach ($demo in 'demo2d','demo3d') {
         $dir=[IO.Directory]::CreateDirectory("$out/$demo").FullName

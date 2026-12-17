@@ -3,6 +3,7 @@
 param([string]$Wang=$env:WANG_EXE,[switch]$Replay,[string]$TraceDir,[switch]$Units,[switch]$Matrix,[switch]$Storage,[switch]$LayoutFiles,[switch]$Mesh,[switch]$WaveBudget,[switch]$CanvasGpu,
     [string]$PlanProject,[string]$PlanGroup,[string]$CanvasAsset,[string]$CanvasSteps,[string]$LayoutSteps,[string]$ThemeDir,[string]$LayoutFile,[string]$PanelDir)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/resolve-compiler.ps1"
 $Wang=Resolve-EditorCompiler $Wang
@@ -444,11 +445,11 @@ try {
         Copy-BeReplayInputs $base $editor
         $manifest=Get-Content -Raw -LiteralPath "$base/inputs/editor/wang.toml"
     } else { $manifest=Get-Content -Raw -LiteralPath "$editor/wang.toml" }
-    if(!$manifest.Contains('"../packages/wang-gui"') -or $manifest -match '(?m)^\s*\[build'){
+    if($manifest -match '(?m)^\s*\[build'){
         throw 'Review the editor dependencies before running the GUI contract check.'
     }
     $packages=if ($reuseLayout) { '../packages' } else { [IO.Path]::GetRelativePath($app,"$editor/../packages").Replace('\','/') }
-    $manifest.Replace('"../packages/wang-gui"','"../gui"').Replace('../packages/',"$packages/") |
+    (ConvertTo-BeGuiPath -Manifest $manifest -Path '../gui').Replace('../packages/',"$packages/") |
         Set-Content -LiteralPath "$app/wang.toml"
     @'
 [package]

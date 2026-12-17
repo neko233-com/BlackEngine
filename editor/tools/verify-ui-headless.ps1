@@ -3,6 +3,7 @@
 # is deliberately no project or external event input and no GUI fallback.
 param([switch]$Matrix,[switch]$Render,[switch]$LanguageSwitch,[string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
 Set-StrictMode -Version Latest
 $root=(Get-Item "$PSScriptRoot/..").FullName
 $out=[IO.Directory]::CreateDirectory("$root/build/ui-$([guid]::NewGuid().ToString('N'))").FullName
@@ -124,7 +125,7 @@ function Replay($width,$height){
     Copy-Plain "$root/tests/headless/main.scene" "$fixture/assets/main.scene"
     $log="$dir/replay.log"
     Run-Local "$out/bin/EditorReplay.exe" $dir @($fixture,$width,$height,$mode) $log "$dir/profile"
-    $expected=[Collections.Generic.Queue[string]]::new([string[]]@('split','removed','stats','layout','default'))
+    $expected=[Collections.Generic.Queue[string]]::new([string[]]@('split','removed','stats','layout','default','columns'))
     $lines=[Collections.Generic.List[string]]::new()
     $hits=[Collections.Generic.List[string]]::new()
     $phase='idle';$name='';$passed=$false
@@ -175,19 +176,23 @@ try {
     & "$PSScriptRoot/stage-canvas.ps1" -Destination $out
     foreach($d in 'app/src','gui/src','profile'){[void][IO.Directory]::CreateDirectory("$out/$d")}
     foreach($file in Get-ChildItem -LiteralPath "$root/src" -File -Filter '*.wang'){
-        if($file.Name -notin 'main.wang','pointer.wang','view_projection.wang'){Copy-Plain $file.FullName "$app/src/$($file.Name)"}
+        if($file.Name -notin 'main.wang','pointer.wang','view_projection.wang','layout_dialog.wang'){Copy-Plain $file.FullName "$app/src/$($file.Name)"}
     }
     Copy-Plain "$root/tests/headless/replay.wang" "$app/src/main.wang"
     Copy-Plain "$root/tests/headless/view_projection.wang" "$app/src/view_projection.wang"
     Copy-Plain "$root/tests/headless/pointer.wang" "$app/src/pointer.wang"
-    Copy-Plain "$root/../packages/wang-gui/src/gui.wang" "$out/gui/src/gui.wang"
+    Copy-Plain "$root/tests/headless/layout_dialog.wang" "$app/src/layout_dialog.wang"
+    $guiRoot=Get-BeGuiRoot
+    foreach($unit in 'gui','viewport','retained','events','tracks','virtual_list','text_flow'){
+        Copy-Plain "$guiRoot/src/$unit.wang" "$out/gui/src/$unit.wang"
+    }
     Copy-Plain "$root/tests/headless/backend.wang" "$out/gui/src/windows.wang"
-    Copy-Plain "$root/../packages/wang-gui/wang.toml" "$out/gui/wang.toml"
+    Copy-Plain "$guiRoot/wang.toml" "$out/gui/wang.toml"
     $manifest=Get-Content -Raw -LiteralPath "$root/wang.toml"
     if(($manifest+(Get-Content -Raw "$out/gui/wang.toml")) -match '(?m)^\s*\[build'){throw 'Review lifecycle hooks first'}
     $packages=[IO.Path]::GetRelativePath($app,"$root/../packages").Replace('\','/')
-    if(!$manifest.Contains('"../packages/wang-gui"')){throw 'Review replay GUI substitution before compiling'}
-    $manifest.Replace('"BlackEngine-Editor"','"EditorReplay"').Replace('"../packages/wang-gui"','"../gui"').Replace('../packages/',"$packages/")|Set-Content "$app/wang.toml"
+    $manifest=ConvertTo-BeGuiPath -Manifest $manifest -Path '../gui'
+    $manifest.Replace('"BlackEngine-Editor"','"EditorReplay"').Replace('../packages/',"$packages/")|Set-Content "$app/wang.toml"
     Run-Local $Wang $app @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',"$out/bin") "$out/compile.log" "$out/profile"
     if($Render){Test-Raster}
     Replay 1920 1080

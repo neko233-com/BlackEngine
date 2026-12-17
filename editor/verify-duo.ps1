@@ -2,6 +2,8 @@
 param([switch]$Sprites,[string]$Engine="$PSScriptRoot/..",[string]$Wang=$env:WANG_EXE,
       [ValidateSet('wgl','d3d12')][string]$GraphicsBackend='wgl',[switch]$CheckBuild,[switch]$Aspects)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 . "$PSScriptRoot/tools/resolve-compiler.ps1"
 $Wang=Resolve-EditorCompiler $Wang
 $Engine=(Get-Item -LiteralPath $Engine).FullName
@@ -22,7 +24,7 @@ try {
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/profiles").FullName
     $api=$GraphicsBackend.ToLowerInvariant()
     $mode=$CheckBuild ? 'build' : 'pair'
-    Copy-Item -Recurse ../packages/wang-gui/fonts/private "$out/bin/fonts"
+    Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     $options=@()
     if ($Aspects) { $options+='aspects' }
     & "$out/bin/BlackEngine-Editor.exe" $project $Engine $out $api $mode @options | Tee-Object -FilePath "$out/session.log"

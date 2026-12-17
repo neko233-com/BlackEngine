@@ -2,6 +2,8 @@
 # Each run uses a fresh native process, profile, and disposable gameplay project.
 param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..",[switch]$Players,[switch]$Sprites)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 Set-StrictMode -Version Latest
 if ($Sprites -and $Players) { throw 'The 2D hierarchy is tools-only: use -Sprites separately from -Players.' }
 $template=if ($Sprites) {'demo2d'} else {'demo3d'}
@@ -47,7 +49,7 @@ try {
     $env:WANG_EXE=$Wang
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/profile").FullName
     Invoke-BeProcess $Wang @('build-bin','tests/row_edit_ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
-    Copy-Item -Recurse -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     & "$Engine/tools/templates.ps1" -Action Create -Id $template -ScenePreset gameplay -Project $app
     if ($LASTEXITCODE) { throw 'Cannot create disposable gameplay project' }
     foreach ($path in $app,"$app/assets",$scene) {

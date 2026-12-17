@@ -1,6 +1,8 @@
 #requires -Version 7.7
 param([switch]$Build,[string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 $engine=(Get-Item "$PSScriptRoot/../..").FullName
 . "$PSScriptRoot/../tools/resolve-compiler.ps1"
 $Wang=Resolve-EditorCompiler $Wang
@@ -25,7 +27,7 @@ try {
     $files=@("$art/Atlas.png","$art/Tile.texture.json","$art/Badge.ico","$project/assets/main.scene","$project/game.settings.json")
     $before=(Get-FileHash -LiteralPath $files).Hash -join ':'
     Invoke-BeProcess $Wang @('build-bin','tests/texture-workspace.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
-    Copy-Item -Recurse ../packages/wang-gui/fonts/private "$out/bin/fonts"
+    Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     $mode=if($Build){'build'}else{'inspect'}
     & "$out/bin/BlackEngine-Editor.exe" $project $engine $out $mode | Tee-Object -FilePath "$out/session.log"
     if($LASTEXITCODE -or !(Select-String -LiteralPath "$out/session.log" -SimpleMatch 'Texture workspace PASS')){throw "Probe failed $LASTEXITCODE"}

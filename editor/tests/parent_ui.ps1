@@ -3,6 +3,8 @@
 # against a separately authored, parent-free world-space reference.
 param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..",[switch]$Players,[switch]$AllowForeground)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 & "$PSScriptRoot/require-foreground.ps1" -AllowForeground:$AllowForeground
 Set-StrictMode -Version Latest
 $root=(Get-Item -LiteralPath "$PSScriptRoot/..").FullName
@@ -40,7 +42,7 @@ try {
     $env:WANG_EXE=$Wang
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/profile").FullName
     Invoke-BeProcess $Wang @('build-bin','tests/parent_ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
-    Copy-Item -Recurse -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     & "$Engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $app
     if ($LASTEXITCODE) { throw 'Cannot create disposable gameplay project' }
     foreach ($path in $app,"$app/assets",$scene) {

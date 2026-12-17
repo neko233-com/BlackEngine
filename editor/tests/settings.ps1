@@ -1,6 +1,8 @@
 #requires -Version 7.7
 param([string]$Engine="$PSScriptRoot/../..",[string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
 . "$PSScriptRoot/../tools/resolve-compiler.ps1"
 $Wang=Resolve-EditorCompiler $Wang
@@ -17,11 +19,11 @@ try {
     $files=@("$project/game.settings.json","$project/player.settings.json","$project/assets/main.scene")
     $before=(Get-FileHash -LiteralPath $files).Hash -join ':'
     Invoke-BeProcess $Wang @('build-bin','tests/settings.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
-    Copy-Item -Recurse ../packages/wang-gui/fonts/private "$out/bin/fonts"
+    Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     & "$out/bin/BlackEngine-Editor.exe" $project $Engine $out | Tee-Object "$out/session.log"
     if ($LASTEXITCODE -or !(Select-String -LiteralPath "$out/session.log" -SimpleMatch 'Settings PASS')) {throw "Settings probe failed in $out"}
     Invoke-BeProcess $Wang @('build-bin','tests/settings-workspace.wang','--backend','native','--no-plugins','-o',"$out/workspace") 300
-    Copy-Item -Recurse ../packages/wang-gui/fonts/private "$out/workspace/fonts"
+    Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/workspace/fonts"
     & "$out/workspace/BlackEngine-Editor.exe" $project $Engine $out | Tee-Object "$out/workspace.log"
     if ($LASTEXITCODE -or !(Select-String -LiteralPath "$out/workspace.log" -SimpleMatch 'Settings workspace PASS')) {throw "Settings workspace probe failed in $out"}
     if ($before -ne ((Get-FileHash -LiteralPath $files).Hash -join ':') -or (Test-Path "$project/build")) {throw 'Unexpected project write or build'}

@@ -7,7 +7,7 @@ pwsh -NoProfile -File tools/verify-headless.ps1 -Only 'tab_strip:drag_scroll'
 pwsh -NoProfile -File tools/verify-headless.ps1 -Only 'tab_strip,docktree:group_merge'
 ```
 
-`-Only` 接受逗号分隔的已审核文件名，省略 `tests/` 和 `.test.wang`。每次最多 16 个文件，每个文件限一次，在冒号后可指定测试函数名子串，只用 ASCII 字母、数字和下划线。首例只测标签拖动滚动，次例运行标签条文件和停靠树的分组合并用例。不接受路径、通配符、空项、未审核文件和无匹配的筛选条件。独立的纯单元可在缺少私有 GUI 时执行，无法证明窗口行为。
+`-Only` 接受逗号分隔的已审核文件名，省略 `tests/` 和 `.test.wang`。每次最多 16 个文件，每个文件限一次，在冒号后可指定测试函数名子串，只用 ASCII 字母、数字和下划线。首例只测标签拖动滚动，次例运行标签条文件和停靠树的分组合并用例。不接受路径、通配符、空项、未审核文件和无匹配的筛选条件。独立纯单元不启动原生 GUI，无法证明窗口行为。
 
 无参数时保留 Scene、透视镜头和 Game 镜头三个单元文件。只有用户明确要求全量时才用 `-Full`，不能与 `-Only` 并用。全量检查 `tests/` 下的已审查 `*.test.wang`，清单改变则停止。新增文件时先检查测试及其依赖没有 GUI、弹窗、外部进程、输入或真实工程副作用，再维护脚本的 `$approved`。脚本会拦截常见窗口调用和工程构建钩子，只适用于可信代码。
 
@@ -19,7 +19,7 @@ pwsh -NoProfile -File tools/verify-headless.ps1 -Only 'tab_strip,docktree:group_
 
 ## 原尺寸英文 UI 回放
 
-从 Editor 根目录运行（要求同级 wang-gui、BlackEngine 及支持扩展 COFF 计数的 Wang CLI）：
+使用支持扩展 COFF 计数的 Wang CLI。按[启动说明](../../docs/unified-editor.md#启动)准备锁定的 GUI 包，从 `editor/` 运行以下命令。录制宿主仅在临时清单中改写 GUI 路径。
 
 ```powershell
 pwsh -NoProfile -File tools/verify-ui-headless.ps1

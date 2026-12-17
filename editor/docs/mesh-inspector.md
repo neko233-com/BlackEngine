@@ -24,4 +24,4 @@ F8 诊断的 `meshPreview` 提供路径、网格计数、姿态、时间、播�
 pwsh -NoProfile -File ./editor/tools/test-editor-contract.ps1 -Units -Mesh -Matrix
 ```
 
-回放使用临时工程中的灯塔、双网格金字塔和无效输入。实际桌面和原生字体需私有 GUI 另行验收。
+回放使用临时工程中的灯塔、双网格金字塔和无效输入。实际桌面和原生字体需原生 GUI 另行验收。

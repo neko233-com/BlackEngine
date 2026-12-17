@@ -2,6 +2,8 @@
 # Native input and GPU readback. Never target a resident Editor process.
 param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..",[switch]$Players)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 Set-StrictMode -Version Latest
 $root=(Get-Item -LiteralPath "$PSScriptRoot/..").FullName
 $Engine=(Get-Item -LiteralPath $Engine).FullName
@@ -17,7 +19,7 @@ try {
     $env:WANG_EXE=$Wang
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/profile").FullName
     Invoke-BeProcess $Wang @('build-bin','tests/hierarchy_context.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
-    Copy-Item -Recurse -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     & "$Engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset behavior -Project $game
     if ($LASTEXITCODE) { throw 'Disposable project creation failed' }
     $scene="$game/assets/main.scene"

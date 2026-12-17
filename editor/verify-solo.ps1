@@ -1,6 +1,8 @@
 #requires -Version 7.7
 param([string]$Engine="$PSScriptRoot/..",[string]$Wang=$env:WANG_EXE,[switch]$Aspects,[switch]$Split,[switch]$Damage)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 if ($Damage) {$Split=$true}
 if ($Aspects -and $Split) { throw 'Run -Split and -Aspects in separate sessions' }
 function ProjectContent([string]$Path) {
@@ -54,7 +56,7 @@ try {
         $before=ProjectContent $project
     }
     Invoke-BeProcess $Wang @('build-bin','tests/solo.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
-    Copy-Item -Recurse -LiteralPath "$PSScriptRoot/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/profiles").FullName
     & "$out/bin/BlackEngine-Editor.exe" $project $Engine $out @options | Tee-Object -FilePath "$out/session.log"
     if ($LASTEXITCODE -or !(Select-String -LiteralPath "$out/session.log" -SimpleMatch 'Solo Game PASS')) {throw 'Native solo test failed'}

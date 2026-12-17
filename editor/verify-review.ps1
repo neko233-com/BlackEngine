@@ -1,6 +1,8 @@
 #requires -Version 7.7
 param([string]$Engine="$PSScriptRoot/..",[string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 . "$PSScriptRoot/tools/resolve-compiler.ps1"
 $Wang=Resolve-EditorCompiler $Wang
 $Engine=(Get-Item $Engine).FullName
@@ -30,7 +32,7 @@ try {
     $hash=(Get-FileHash $png).Hash
     if ((Get-FileHash "$Engine/src/ui/slice.wang").Hash -ne (Get-FileHash src/slice.wang).Hash) {throw 'Runtime and editor geometry drift'}
     Invoke-BeProcess $Wang @('build-bin','tests/review.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
-    Copy-Item -Recurse ../packages/wang-gui/fonts/private "$out/bin/fonts"
+    Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     & "$out/bin/BlackEngine-Editor.exe" $project $Engine $out |Tee-Object -FilePath "$out/report.log"
     if ($LASTEXITCODE -or !(Select-String -LiteralPath "$out/report.log" -SimpleMatch 'Review PASS')){throw 'UI validation failed'}
     if ((Get-FileHash $png).Hash -ne $hash) {throw 'Unexpected PNG edit'}

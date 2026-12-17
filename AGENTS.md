@@ -17,7 +17,7 @@
 
 ## 仓库与进程
 
-- 只使用私有仓库。主分支固定为 `main`，推送前核对远端为私有并回读默认分支。
+- BlackEngine 只使用私有仓库，直接在现有 `main` 工作区开发，禁止新建工作树。推送前核对远端为私有并回读默认分支。已授权的公开 `wang-gui` 发布包是编辑器外部依赖。
 - Windows 开发入口用 pwsh 7.7+。启动 Wang/warm、测试和编辑器时使用 `scripts/guard.ps1` 的 `Invoke-BeProcess`，指定期限，不按进程名批量终止。
 - 仅清理本工作区有归属标记且已释放的临时目录。场景、用户素材和其他版本的发布包不得当作缓存清除。
 
@@ -53,7 +53,7 @@
 
 ## 关联工程
 
-- [工程边界](docs/projects.md) 以同一私有仓库为准。editor/ 是原生编辑器，packages/wang-gui 是私有 GUI 包位置。不要联网补包、手写其他语言 GUI 桥或使用 WebView。开发验收只需编译、启动和测试。不要自动打包、安装或替换现有实例。
+- [工程边界](docs/projects.md) 以同一私有仓库为准。`editor/` 是原生编辑器，`editor/wang.toml` 声明 `wang-gui` 的 Git 标签，`editor/wang.lock` 固定提交。首次或缺缓存时从仓根运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。日常构建通过 `Get-BeGuiRoot` 本地核验，禁止隐式下载、改用同级源码、手写其他语言 GUI 桥或使用 WebView。升级按[工作区指南](docs/unified-editor.md#升级编辑器-gui-依赖)核验标签和锁文件。开发验收只需编译、启动和测试。不要自动打包、安装或替换现有实例。
 - 2D 和 3D 模板在 templates/sources，使用 templates/catalog.json 和 SHA-256 校验，在受管临时副本执行 tools/test-templates.ps1。不要初始化外部子模块。
 - [图标与尺寸](docs/creator.md)：源图 assets/branding/app.svg 或项目 assets/icon.svg。编辑源 SVG，不编辑 PNG / ICO。设备清单 templates/devices.json，非系统模拟器。PSD 先看 docs/psd.md；扩展字段先看 docs/inspector-library.md。
 
@@ -159,7 +159,7 @@ Invoke-BeProcess $w @('build-bin','src/demo_cube.wang','--backend','native','--n
 
 可独立任务必须并行派发子 Agent，先明确独占路径、输入输出与验收证据，公共接口先协商。每次获授权 push **之前**，主 Agent 汇总本仓及关联仓的 AGENTS.md、OpenSpec、README、测试入口与未验证边界；核对相对路径、版本、依赖方向、失败恢复和运行证据，清除失效指令、重复上下文与敏感信息。仅描述实测能力；没有授权不执行提交、打标签或推送。
 
-编辑器从同级 BlackEngine-Editor 启动，双账号协议见两个项目各自 OpenSpec；独立 Framework233-BlackEngine 是可复制的项目层代码，非内置。BlackEngine-demo-25D 消费框架、wang-gui 和引擎 Spine 包。
+编辑器从本仓 `editor/` 启动，双账号协议见根目录和 `editor/` 下的 OpenSpec；独立 Framework233-BlackEngine 是可复制的项目层代码，非内置。BlackEngine-demo-25D 消费框架、wang-gui 和引擎 Spine 包。
 
 ## 项目入口、编辑器边界和验证
 - 新模板工程清单 scene 必须是 assets/main.scene，资产图默认 main 组须绑定此文件。用 tools/project-graph.ps1 在工程模式检查；不要将独立 -Graph 构建当作工程验收。旧工程不自动改写。主场景打包与变体、逐平台回读命令见 docs/projects.md。

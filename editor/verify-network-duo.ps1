@@ -5,6 +5,8 @@ param([switch]$Sprites,[ValidateSet('frame','state')][string]$Mode='frame',
       [switch]$Restart,[switch]$UIOnly,[switch]$LongHold,[switch]$Particles,[switch]$Aspects,
       [string]$Engine="$PSScriptRoot/..",[string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 $Mode=$Mode.ToLowerInvariant()
 $api=$GraphicsBackend.ToLowerInvariant()
 if ($Mode -eq 'state' -and $Sprites) {throw 'State sync requires the 3D gameplay project'}
@@ -93,7 +95,7 @@ try {
     }
     $before=(Get-FileHash -LiteralPath $paths).Hash -join ':'
     Invoke-BeProcess $Wang @('build-bin','tests/duo.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
-    Copy-Item -Recurse ../packages/wang-gui/fonts/private "$out/bin/fonts"
+    Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     $argv=@($project,$Engine,$out,$api,($UIOnly ? 'ui' : $Mode))
     $option=''
     if ($Restart) {$option+='restart'}

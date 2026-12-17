@@ -1,6 +1,7 @@
 #requires -Version 7.7
 # Actual staged closure. Synthetic binary payloads are never executed.
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/../../scripts/guard.ps1"
 . "$PSScriptRoot/../tools/replay-cache.ps1"
@@ -16,7 +17,7 @@ try {
     Copy-BeReplayInputs $base $editor
     foreach ($name in 'app/src','gui/src','bin') { [void][IO.Directory]::CreateDirectory("$base/$name") }
     $manifest=[IO.File]::ReadAllText("$base/inputs/editor/wang.toml")
-    [IO.File]::WriteAllText("$base/app/wang.toml",$manifest.Replace('../packages/wang-gui','../gui'))
+    [IO.File]::WriteAllText("$base/app/wang.toml",(ConvertTo-BeGuiPath -Manifest $manifest -Path '../gui'))
     [IO.File]::WriteAllText("$base/gui/wang.toml",'entry = "src/gui.wang"')
     $fixture="$editor/tests/headless"
     Copy-Item -LiteralPath "$fixture/contract/gui.wang","$fixture/backend.wang" -Destination "$base/gui/src"

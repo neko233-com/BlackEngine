@@ -1,6 +1,8 @@
 #requires -Version 7.7
 param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..",[switch]$DockOnly,[switch]$WaitForForeground,[switch]$SceneOnly,[switch]$AllowForeground)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 & "$PSScriptRoot/require-foreground.ps1" -AllowForeground:$AllowForeground
 if ($SceneOnly -and ($DockOnly -or $WaitForForeground)) {throw "Use -SceneOnly on its own"}
 Set-StrictMode -Version Latest
@@ -156,7 +158,7 @@ $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/local").FullName
 Push-Location -LiteralPath $root
 try {
     Invoke-BeProcess $Wang @('build-bin','tests/layout_ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
-    Copy-Item -Recurse -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     & "$Engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $project
     if ($LASTEXITCODE) { throw 'Disposable project creation failed' }
     [IO.File]::WriteAllText("$project/.editor-disposable",'yes')

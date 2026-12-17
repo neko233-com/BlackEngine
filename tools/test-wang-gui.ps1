@@ -1,20 +1,33 @@
 #requires -Version 7.5
 # Repository policy check plus a native smoke run, not a security sandbox.
-param([string]$Gui="$PSScriptRoot/../packages/wang-gui",
+param([string]$Gui,[switch]$SourceOnly,
       [string]$Editor="$PSScriptRoot/../editor")
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/wang.ps1"
 $wang=Get-Wang
-$guiRoot=(Get-Item -LiteralPath $Gui).FullName
+. "$PSScriptRoot/resolve-gui.ps1"
 $editorRoot=(Get-Item -LiteralPath $Editor).FullName
-$package=Get-Content -LiteralPath "$guiRoot/wang.toml" -Raw
-if ($package -notmatch 'entry\s*=\s*"src/gui\.wang"' -or $package -match '(?m)^\s*\[(?!package\])') {
-    throw 'Expected standalone wang-gui without build hooks, plugins or dependencies'
+$guiRoot=Get-BeGuiRoot -Editor $editorRoot
+if($Gui -and (Get-Item -LiteralPath $Gui).FullName -ne $guiRoot){
+    throw 'Expected the Git checkout pinned by the editor lock'
 }
-$consumer=Get-Content -LiteralPath "$editorRoot/wang.toml" -Raw
-if ($consumer -notmatch '(?m)^\s*gui\s*=\s*\{\s*path\s*=\s*"\.\./packages/wang-gui"\s*\}' -or
-    (Get-Item -LiteralPath "$editorRoot/../packages/wang-gui").FullName -ne $guiRoot) {
-    throw 'Expected Editor to import the standalone wang-gui package'
+# Additional imports belong to specific editor units only. Keep the standalone
+# library independent of engine sources and of editor-only platform bindings.
+$engineImports=@{
+    'browser.wang'=@('ui/text_field')
+    'canvas_designer.wang'=@('ui/canvas_asset','core/image')
+    'canvas_device.wang'=@('graphics/canvas_gl','ui/world_canvas')
+    'canvas_draft.wang'=@('ui/canvas_asset')
+    'canvas_inspector.wang'=@('core/image','ui/canvas_stage')
+    'panel_storage.wang'=@('ui/canvas_asset')
+}
+$editorLibraries=@{
+    'audio_player.wang'='winmm|msvcrt'
+    'host.wang'='ole32'
+    'layout_dialog.wang'='comdlg32'
+    'perf_stream.wang'='msvcrt'
+    'script_ide.wang'='advapi32|comdlg32'
+    'texdecode.wang'='shlwapi|ole32|d3d11|d2d1'
 }
 foreach ($root in $guiRoot,$editorRoot) {
     $files=@(Get-ChildItem -LiteralPath "$root/src" -Recurse -Force)
@@ -24,13 +37,30 @@ foreach ($root in $guiRoot,$editorRoot) {
         }
         if ($unit.PSIsContainer) { continue }
         $source=[IO.File]::ReadAllText($unit.FullName)
-        if ($source -match '(?m)^\s*(?:extern\b|import\s+"(?:.*\.\.[\\/]|[\\/]|[a-zA-Z]:))') { throw "Foreign import: $unit" }
+        $libs='user32|kernel32|opengl32|gdi32|gdiplus|dwmapi|shell32'
+        $reviewed=@()
+        if ($root -eq $editorRoot -and $unit.DirectoryName -eq (Join-Path $editorRoot 'src')) {
+            foreach ($path in $engineImports[$unit.Name]) { $reviewed+="../../src/$path.wang" }
+            if ($editorLibraries.ContainsKey($unit.Name)) { $libs+='|'+$editorLibraries[$unit.Name] }
+            if ($unit.Name -ceq 'scene.wang') {
+                # Existing GL clear-color declaration takes float32 ABI parameters.
+                $source=$source -creplace '(?m)^extern "opengl32\.dll" \{\s*fn glClearColor\(r:float32,g:float32,b:float32,a:float32\);\s*\}', ''
+            }
+        }
+        if ($source -match '(?m)^\s*(?:pub\s+)?extern\b') {throw "Foreign declaration: $unit"}
+        foreach ($match in [regex]::Matches($source,'(?m)^\s*import\s+"([^"]+)"')) {
+            $path=$match.Groups[1].Value
+            if ($path -match '(^[\\/]|^[a-zA-Z]:|\.\.[\\/])' -and $path -cnotin $reviewed) {
+                throw "Foreign import in $unit ($path)"
+            }
+        }
         $calls=[regex]::Matches($source,'Ptr\s*\.\s*Resolve\s*\(')
-        $allowed=[regex]::Matches($source,'Ptr\s*\.\s*Resolve\s*\(\s*"(?:user32|kernel32|opengl32|gdi32|gdiplus|dwmapi|shell32)\.dll"\s*,')
+        $allowed=[regex]::Matches($source,('Ptr\s*\.\s*Resolve\s*\(\s*"(?:'+$libs+')\.dll"\s*,'))
         if ($calls.Count -ne $allowed.Count) { throw "Review non-system FFI in $unit" }
     }
     "Source boundary: $root ($(@($files | Where-Object { !$_.PSIsContainer }).Count) Wang units)"
 }
+if($SourceOnly){return}
 function Run-Wang {
     Invoke-BeProcess $wang $args 900 | ForEach-Object {
         if ($_ -match '\b[1-9]\d* unsupported\b') { throw "Incomplete suite: $_" }

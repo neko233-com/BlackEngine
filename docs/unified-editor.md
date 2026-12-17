@@ -4,7 +4,9 @@ Windows x64 开发入口位于仓库根目录。引擎和编辑器共用 `packag
 
 ## 启动
 
-使用 pwsh 7.7+，选择兼容的 Wang CLI。私有 GUI 源码应放在 `packages/wang-gui/`，包含 `wang.toml`、`src/gui.wang`、Windows 后端及 `fonts/private` 下的 BlackEngine Sans、Serif 字体和许可证。没有自动下载。若构建提示缺少此包，先恢复私有依赖。使用已存在的完整工程时，直接执行最后一条命令。
+使用 pwsh 7.7+、Git for Windows 和兼容的 Wang CLI。首次使用或缺少缓存时，从仓库根目录运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。该步骤准备 [wang-gui v0.1.0](https://github.com/neko233-com/wang-gui/tree/v0.1.0)，无需另行检出同级仓库。日常构建由 `Get-BeGuiRoot` 在本地核验来源、提交、包版本和文件状态。核验失败时会停止，先检查缓存和锁文件，避免覆盖本地修改。
+
+以下命令在仓库根目录运行。已有完整工程且已经编译时，可直接用工程绝对路径运行最后一条命令。
 
 ```powershell
 pwsh -NoProfile -File ./tools/be.ps1 build-all
@@ -16,6 +18,23 @@ pwsh -NoProfile -File ./tools/be.ps1 editor $project
 将 `demo2d` 改为 `demo3d` 并使用新目录即可创建 3D 工程。不提供路径时，启动器读取 `BLACKENGINE_PROJECT` 或显示工程目录选择器。启动器向编辑器传递受信的引擎根目录。打开工程不会自动执行游戏源码。只在可信项目中触发 Play、构建或扩展命令。
 
 `build-all` 顺序生成引擎和原生编辑器。需要发行时，根目录 `scripts/pack.ps1` 组装两者、私有字体、模板和开发工具。一般开发无需运行安装或打包脚本。
+
+## 升级编辑器 GUI 依赖
+
+[editor/wang.toml](../editor/wang.toml) 声明公开的 Git 发布标签，[editor/wang.lock](../editor/wang.lock) 将 `v0.1.0` 固定到 `f6d60a6c37ef3bd016a511949d67410119e589aa`。编辑器源码检查、原生构建与分发暂存使用同一份包缓存。编辑器的 BlackEngine Sans、Serif 及许可证来自包内 `fonts/private`。游戏的 [BEF1 字库](font-cook.md) 由 `tools/cook-font.ps1` 从引擎 `assets/fonts` 独立生成。
+
+只在明确升级时执行以下操作。
+
+1. 在 `editor/wang.toml` 将 `gui` 的 `tag` 改为已发布的新版本。
+2. 从仓根显式执行 `wang get --update editor`。按仓库进程管理规范可使用下方命令。
+3. 核对 `editor/wang.lock` 的仓库地址、标签和完整提交与上游发布一致。确认本地核验通过，运行受影响的增量测试，再一并提交清单和锁文件。
+
+```powershell
+. ./scripts/guard.ps1
+Invoke-BeProcess (Get-Wang) @('get','--update','editor') 120
+. ./tools/resolve-gui.ps1
+Get-BeGuiRoot
+```
 
 ## 工作区
 
@@ -36,7 +55,7 @@ pwsh -NoProfile -File ./tools/be.ps1 editor $project
 
 在 Project 搜索 `t:canvas`，打开[空间画布检查器](canvas-assets.md)。单击画面可查询目标控件与局部像素，支持切换正交、透视和前景遮挡。用 F8 的 `canvasPreview` 读取当前参数与命中。在设计器中选择「升级稳定 ID」可保存粒子图层，预览动画并按 UID 跟踪热重载后的选中项。可用 [Signal](../examples/preview/Signal.canvas) 和[验收计划](canvas-testing.md)验证。点击「编辑」在独立草稿中移动控件、调整大小、修改文本和外观。拖动六点手柄调整同级顺序。F8 可切换[硬件绘制](gpu-ui.md)和复制诊断数据。支持[按计划回放](canvas-testing.md)。
 
-[预览与 Headless 工作流](creation-workflows.md) 说明怎样导出相同结构的 2D、3D 快照。离线记录使用测试字体和绘制契约，不能替代私有 GUI 的窗口、GPU 或剪贴板验证。
+[预览与 Headless 工作流](creation-workflows.md) 说明怎样导出相同结构的 2D、3D 快照。离线记录使用测试字体和绘制契约，不能替代独立 GUI 的窗口、GPU 或剪贴板验证。
 
 ## 样式与扩展
 
@@ -87,7 +106,7 @@ pwsh -NoProfile -File ./tools/be.ps1 maintain
 ```
 
 - 离线契约测试把录制后端与源码放进有租约的临时目录，不会被产品构建导入。它对临时 3D 工程和 2D 游戏模板发送输入，检查主题、概览、命中、选格、撤销和场景完整性。`-Replay` 使用 1920×1080，`-Matrix` 额外覆盖 2560×1440 和 3840×2088。每一组有独立的配置目录。可用 `-TraceDir` 指定新的输出目录，再用 `pwsh -NoProfile -File ./editor/tools/render-ui-frame.ps1 -Trace <文件.tsv> -Output <新文件.png> -ContractFonts` 生成使用系统字体的软件回放图。
-- `editor smoke` 需要真实私有 GUI，构建后分别启动临时 2D、3D 工程，检查窗口读回和退出。软件回放无法验证真实字体、GPU 材质、原生子窗口或硬件输入。
+- `editor smoke` 需要真实独立 GUI，构建后分别启动临时 2D、3D 工程，检查窗口读回和退出。软件回放无法验证真实字体、GPU 材质、原生子窗口或硬件输入。
 - 看护脚本在同一工作区最多同时运行两个命令。常驻入口上限为八小时，保存工作后可重新启动。维护只回收租约已释放、所有权有效、没有链接且超过保留期的缓存。
 
 ## 独立制作管理

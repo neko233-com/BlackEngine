@@ -1,10 +1,12 @@
 #requires -Version 7.7
 param([string]$Engine="$PSScriptRoot/..",[string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 . "$PSScriptRoot/tools/resolve-compiler.ps1"
 $Wang=Resolve-EditorCompiler $Wang
 $Engine=(Get-Item -LiteralPath $Engine).FullName
-$fonts=(Get-Item -LiteralPath "$PSScriptRoot/../packages/wang-gui/fonts/private").FullName
+$fonts=(Get-Item -LiteralPath "$guiRoot/fonts/private").FullName
 $old=$env:WANG_EXE
 $prev=$env:LOCALAPPDATA
 Push-Location $PSScriptRoot

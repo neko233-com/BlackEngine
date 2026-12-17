@@ -1,6 +1,8 @@
 #requires -Version 7.7
 param([string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
 . "$PSScriptRoot/../tools/resolve-compiler.ps1"
 $Wang=Resolve-EditorCompiler $Wang
@@ -11,7 +13,7 @@ try {
     Invoke-BeProcess $Wang @('build-bin','tests/perspective.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     [void][IO.Directory]::CreateDirectory("$out/bin/fonts")
     foreach ($file in 'NotoSansSC-Regular.ttf','NotoSerifSC-Regular.ttf') {
-        Copy-Item -LiteralPath "$root/../packages/wang-gui/fonts/private/$file" -Destination "$out/bin/fonts"
+        Copy-Item -LiteralPath "$guiRoot/fonts/private/$file" -Destination "$out/bin/fonts"
     }
     [void][IO.Directory]::CreateDirectory("$out/assets/models")
     foreach ($file in 'gameplay.scene.json','models/orbit.glb') {

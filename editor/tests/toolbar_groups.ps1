@@ -2,6 +2,8 @@
 # Disposable project, isolated preferences and a dedicated native HWND only.
 param([string]$Wang=$env:WANG_EXE,[string]$Engine="$PSScriptRoot/../..")
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 Set-StrictMode -Version Latest
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
 . "$PSScriptRoot/../tools/resolve-compiler.ps1"
@@ -43,7 +45,7 @@ fn main(){
     $guarded=@($catalog,"$project/assets/main.scene","$project/game.settings.json","$project/player.settings.json")
     $before=(Get-FileHash -LiteralPath $guarded).Hash -join ':'
     Invoke-BeProcess $Wang @('build-bin','tests/toolbar_groups.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
-    Copy-Item -Recurse -LiteralPath "$root/../packages/wang-gui/fonts/private" -Destination "$out/bin/fonts"
+    Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/profile").FullName
     & "$out/bin/BlackEngine-Editor.exe" $project $Engine $out | Tee-Object -FilePath "$out/test.log"
     if ($LASTEXITCODE -or !(Select-String -LiteralPath "$out/test.log" -SimpleMatch 'Toolbar groups HWND PASS')) {

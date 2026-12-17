@@ -1,5 +1,7 @@
 #requires -Version 7.7
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
+$guiRoot=Get-BeGuiRoot
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
 $engine=(Get-Item "$root/..").FullName
 $out=[IO.Directory]::CreateDirectory("$root/build/toolbar-$([guid]::NewGuid().ToString('N'))").FullName
@@ -39,7 +41,7 @@ fn main(){
     Set-Content -LiteralPath $file -Value $source
     Invoke-BeProcess $w @('build-bin','tests/toolbar.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     [void][IO.Directory]::CreateDirectory("$out/bin/fonts")
-    Copy-Item "$root/../packages/wang-gui/fonts/private/*.ttf" "$out/bin/fonts"
+    Copy-Item "$guiRoot/fonts/private/*.ttf" "$out/bin/fonts"
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/profile").FullName
     & "$out/bin/BlackEngine-Editor.exe" $project $engine $out | Tee-Object "$out/test.log"
     if ($LASTEXITCODE){throw 'Native tool test failed'}

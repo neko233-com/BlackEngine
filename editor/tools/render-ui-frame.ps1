@@ -8,6 +8,7 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
 if (!$IsWindows) {throw 'UI frame replay requires Windows System.Drawing'}
 Add-Type -AssemblyName System.Drawing
 
@@ -21,7 +22,6 @@ if ([IO.Path]::GetExtension($path) -ine '.png' -or (Test-Path -LiteralPath $path
 $private=[Drawing.Text.PrivateFontCollection]::new()
 $faces=@{}
 $fonts=@{}
-$fontDir=Join-Path $PSScriptRoot '../../packages/wang-gui/fonts/private'
 $canvas=$g=$brush=$pen=$format=$null
 $lineNumber=0
 try {
@@ -29,6 +29,7 @@ try {
         $faces['BlackEngine Sans']=[Drawing.FontFamily]::new('Microsoft YaHei UI')
         $faces['BlackEngine Serif']=[Drawing.FontFamily]::new('SimSun')
     } else {
+        $fontDir=Join-Path (Get-BeGuiRoot) 'fonts/private'
         $manifest=Get-Content -LiteralPath "$fontDir/manifest.json" -Raw | ConvertFrom-Json
         foreach ($file in 'NotoSansSC-Regular.ttf','NotoSerifSC-Regular.ttf') {
             $ttf=Get-Item -LiteralPath (Join-Path $fontDir $file)
