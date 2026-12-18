@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # A local, fixed regional release. No runtime toggles, hooks or user detection.
 param([Parameter(Mandatory)][ValidateSet('check','stage','resolve')][string]$Action,
     [Parameter(Mandatory)][string]$Project,[Parameter(Mandatory)][string]$Profile,[string]$Output)

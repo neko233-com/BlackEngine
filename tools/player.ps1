@@ -109,7 +109,7 @@ if ($PSBoundParameters.ContainsKey('Project')) {
     $folder = Get-Item -LiteralPath $Project -Force
     if (!$folder.PSIsContainer -or $folder.LinkType) { throw 'Expected a local game directory' }
     $Project = $folder.FullName
-    foreach ($name in 'blackengine.project.json','assets','assets/game.graph.json','src','src/gameplay.wang') {
+    foreach ($name in 'blackengine.project.json','assets','assets/game.graph.json','src') {
         if (![IO.Path]::Exists("$Project/$name")) { throw "Missing $name (create a gameplay project or add the Wang entry)" }
         if ((Get-Item -LiteralPath "$Project/$name" -Force).LinkType) { throw "Unexpected link: $name" }
     }
@@ -120,7 +120,8 @@ if ($PSBoundParameters.ContainsKey('Project')) {
     $identity = & "$PSScriptRoot/player-identity.ps1" -Project $Project
     $meta = Get-Content -LiteralPath "$Project/blackengine.project.json" -Raw | ConvertFrom-Json -AsHashtable -DateKind String
     if ($meta.format -cne 'blackengine.project/1' -or $meta.graph -cne 'assets/game.graph.json') { throw 'Invalid BlackEngine project' }
-    if ($meta.Contains('gameplay') -and $meta.gameplay -cne 'src/gameplay.wang') { throw 'Invalid gameplay entry' }
+    if (!$meta.Contains('gameplay') -or $meta.gameplay -cnotin @('src/gameplay.wang','src/GamePlay.wang')) { throw 'Invalid gameplay entry' }
+    if (![IO.Path]::Exists("$Project/$($meta.gameplay)")) { throw "Missing $($meta.gameplay)" }
     $settings = & "$PSScriptRoot/read-game-settings.ps1" -Project $Project
     $gamepadMap = & "$PSScriptRoot/gamepad-map.ps1" -Project $Project
     $padFingerprint = (& "$PSScriptRoot/gamepad-map.ps1" -Map $gamepadMap) -join ','

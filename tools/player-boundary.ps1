@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # An extra check for the editor's production ledger. Existing type checks,
 # allowlists, size limits and dependency validation remain authoritative.
 function Assert-BePlayerInput([string]$Path) {

@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Render in isolated scratch space and retain just the latest frame pair and report.
 param()
 $ErrorActionPreference = 'Stop'

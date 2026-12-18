@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 param(
     [ValidateRange(0,4)][int]$Outline=1,
     [ValidateRange(0,255)][int]$Flash=190,

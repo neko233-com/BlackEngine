@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/resolve-gui.ps1"
 $manifest=[IO.File]::ReadAllText("$PSScriptRoot/../editor/wang.toml")

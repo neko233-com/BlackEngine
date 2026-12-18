@@ -7,7 +7,7 @@ $tools="$PSScriptRoot/../.."
 function Read-Source([string]$Path) {
     $identity=& "$tools/player-identity.ps1" -Project $Path -RequireGraph
     $meta=Get-Content -Raw -LiteralPath "$Path/blackengine.project.json" | ConvertFrom-Json -AsHashtable
-    if ($meta['gameplay'] -cne 'src/gameplay.wang' -or $meta['template'] -cnotin 'demo2d','demo3d') {
+    if ($meta['gameplay'] -cnotin @('src/gameplay.wang','src/GamePlay.wang') -or $meta['template'] -cnotin 'demo2d','demo3d') {
         throw 'Android comparison requires a 2D or 3D gameplay project'
     }
     $scan=& "$tools/reload-schema.ps1" -Source "$Path/src" -PackageRoot $Path

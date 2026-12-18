@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Local, trusted Wang source only. Never writes to the project or dist.
 using namespace System.IO
 using namespace System.Security.Cryptography

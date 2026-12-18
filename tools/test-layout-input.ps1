@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Recheck saved layout results. Use -Negative to replay a failing assertion.
 param([string]$Summary,[string]$LayoutFile,[switch]$Negative,[switch]$InvalidLayout,[switch]$PlanOnly)
 $ErrorActionPreference='Stop'

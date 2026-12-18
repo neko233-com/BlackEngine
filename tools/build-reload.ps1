@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Build one trusted gameplay generation. No game binary comes from the asset feed.
 param(
     [Parameter(Mandatory)][string]$Project,
@@ -34,7 +34,7 @@ function Check-Project {
     }
     $identity=& "$PSScriptRoot/player-identity.ps1" -Project $Project -RequireGraph
     $meta=Get-Content -LiteralPath "$Project/blackengine.project.json" -Raw | ConvertFrom-Json -AsHashtable
-    if ($identity.applicationId -cne $session.applicationId -or $meta['gameplay'] -cne 'src/gameplay.wang' -or
+    if ($identity.applicationId -cne $session.applicationId -or $meta['gameplay'] -cnotin @('src/gameplay.wang','src/GamePlay.wang') -or
         $meta.template -cnotin 'demo2d','demo3d' -or $session.sprites -isnot [bool] -or
         ($meta.template -ceq 'demo2d') -ne $session.sprites -or $session.speed -notin 1..4) {
         throw 'Preview project or presentation changed; start a new session'

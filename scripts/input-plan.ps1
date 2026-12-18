@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # This parser is the boundary between user-authored TSV and the hidden
 # Studio client. Never pass a window handle, project path or arbitrary key.
 . "$PSScriptRoot/guard.ps1"

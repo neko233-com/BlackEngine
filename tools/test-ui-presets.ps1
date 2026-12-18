@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Exercise only the standalone preset package and its offline RGB example.
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/wang.ps1"

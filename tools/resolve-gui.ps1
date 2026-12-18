@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Loading this file never accesses Git, a compiler or the network. Recording
 # hosts only substitute the binding in a temporary project.
 function Read-BeGuiBinding([string]$Manifest) {

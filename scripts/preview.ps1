@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Same ordered commands for a human-readable report and JSON Lines.
 param(
     [ValidateSet('material','model','animation','audio','canvas')][string]$Mode='material',

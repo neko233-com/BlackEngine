@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Project code only. Never patch a demo, an installed player or a user's project.
 param([Parameter(Mandatory)][string]$Project,[string]$ApplicationId,[switch]$Arcade)
 $ErrorActionPreference='Stop'

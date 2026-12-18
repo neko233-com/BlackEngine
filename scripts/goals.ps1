@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 param([ValidateSet('open','all','json','pending','report')][string]$View='open')
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'

@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Use a disposable project so a sample cannot change the caller's project.
 param([switch]$Interactive)
 $ErrorActionPreference='Stop'

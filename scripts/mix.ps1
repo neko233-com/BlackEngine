@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Bounded 20 ms blocks without microphone, speaker or transport access.
 param([Parameter(Mandatory)][string[]]$Commands,[switch]$JsonLines)
 Set-StrictMode -Version Latest

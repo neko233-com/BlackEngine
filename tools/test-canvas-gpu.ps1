@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # End-to-end hardware gate. The command under test guards its native build
 # and renderer. Keep all fixtures and generated PNGs inside an outer lease.
 $ErrorActionPreference='Stop'

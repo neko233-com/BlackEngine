@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # One path convention for planning and staging. Resolve quoted Wang imports
 # relative to the module, including tests under nested fixture directories.
 function Get-BeImports([string]$Root,[string]$Path) {

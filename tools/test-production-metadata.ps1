@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Boundary checks only. No compiler, SDK, installer, network or persisted key.
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest

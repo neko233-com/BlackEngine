@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 param([switch]$BuildOnly)
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot

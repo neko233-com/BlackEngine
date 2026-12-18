@@ -44,7 +44,7 @@ pwsh -NoProfile -File tools/wechat-ide.ps1 -Export $pkg.output -Sha256 $pkg.sha2
 - 可选 [后处理](windows-post-volume.md)从 `assets/post.json` 读取，构建时固定。仅作用于实际画面；旋屏重新计算暗角中心，辉光采样不越过黑边。关闭时不分配中间纹理。查看 `GameGlobal.BlackEngine.stats().gpu.postDraws` 核对累计提交；它不是 GPU 完成时间。
 - 读取 `game.settings.json` 中的分辨率、速度与日夜调色板。两个资源组都必须绑定 `assets/main.scene` 才能切换。校验后的场景随包写成 `assets/main.scene.json`；画面由 Wang 项目的精灵批次生成，并不把场景里的 3D 网格转换成精灵。
 - 只带选中组的 512×512 图集和可选的本地音效。BTX1 同时写出 RGBA8 原始数据（1 MiB，直接上传）和 PNG（仅供没有文件系统接口的宿主）；检查器逐字节比对像素。二进制读取失败不静默换图。BAK1 的每个 cue 保留编号，写为 48 kHz 立体声 PCM16 WAV。音频格式能否在特定客户端播放需实测。
-- 仅支持符合引擎受信任 gameplay 源码扫描约束的项目，使用固定本地导入和可选的项目内 Framework233 副本。不支持 3D、GLB、启用的粒子发射器、分包、远程更新或平台支付。原始导出总量不得超过 4 MiB，这是本工具的保守预算，不等同于平台压缩后限额。
+- 仅支持符合引擎受信任 gameplay 源码扫描约束的项目，使用固定本地导入和可选的项目内 Framework233 副本。不支持 3D、GLB、启用的粒子发射器、分包、远程更新或平台支付。原始导出总量不得超过 16 MiB，这是本工具的保守预算，不等同于平台压缩后限额。
 - 只发布固定目录和文件，拒绝链接、非法路径与意外加载器。导出工程中包含生成代码和场景数据，不要把私钥、口令等写入游戏逻辑和场景。
 
 ## 验证
@@ -60,3 +60,8 @@ node minigame/tests/verify-package.mjs <输出目录> wechat --webgpu
 运行带 `--webgpu` 的硬件读回需安装 Edge 和 playwright-core；依赖在独立目录时，将本次 pwsh 进程的 `$env:NODE_PATH` 指向包含 playwright-core 的 node_modules。将占位路径换成实际目录；抖音将最后的平台参数换成 douyin。静态检查用于刚导出的工程，IDE 添加的个人配置也会被视为额外文件。离线运行时探针与平台 IDE、真机验证是三类证据。导入后应实际检查启动、触摸、横竖屏、暂停恢复、音效与控制台错误；不能以导出成功或模拟 API 运行通过代替实机结果。
 
 对于使用 `tools/new-damage-game.ps1 -Arcade` 导出的新工程，还可以用 `node minigame/tests/verify-package.mjs <导出目录> wechat --arcade` 验证玩法；抖音改为 `douyin`。探针从重开开始，通过触摸分别选中三张护符卡，检查升级暂停、恢复和绘制批次差异。默认速度的 CharmArena 在两个模拟宿主中均于第 2057 tick 暂停，选择不同卡牌后批次不同，同一张卡牌跨平台的批次哈希一致。
+
+### 触摸映射
+
+- 单指轻点：映射确认键 `J`（bit 16），用于标题开始、对话推进、确认选择。
+- 单指按住拖动：映射方向键（左/右/上/下），用于移动和选项切换。

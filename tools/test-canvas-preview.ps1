@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Headless coverage of the native renderer, JSON Lines and self-contained report.
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest

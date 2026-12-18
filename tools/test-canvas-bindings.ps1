@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Both CLI routes and the optional PNG preview guard their native build and
 # renderer. Keep the artifacts in an outer lease until every check succeeds.
 param([string]$TraceDir)

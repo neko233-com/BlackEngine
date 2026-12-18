@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Verify the sample themes or a rejected admin stylesheet against the same fixed plan.
 param([Parameter(Mandatory)][string]$Summary,[switch]$Rejected)
 $ErrorActionPreference='Stop'

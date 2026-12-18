@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # End-to-end probe of an official gameplay project. Real native EXE and DLLs,
 # one hidden HWND, no install, no global input and no shared profile.
 param([Parameter(Mandatory)][string]$Project,[switch]$Particles)

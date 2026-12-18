@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/wang.ps1"

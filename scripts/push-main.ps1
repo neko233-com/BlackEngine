@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Explicit action only. Sync and development commands never invoke this file.
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/sync-main.ps1"

@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Compile and decompile a real MSI from the generated WiX authoring using the
 # locally resolved WiX 5/7 compiler. Uses a disposable dummy payload only;
 # never builds or installs a release.

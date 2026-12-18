@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # One fresh payload. Portable ZIP by default, per-user MSI only on request.
 # Each entry carries its own script:
 #   blackengine.exe         hub: platform matrix + deterministic 3D frame

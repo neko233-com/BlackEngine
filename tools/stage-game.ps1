@@ -21,11 +21,15 @@ function Copy-GameSource($src,$dst) {
     }
 }
 $dir = (Get-Item -LiteralPath "$Stage/src").FullName
+$projectInfo = Get-Content -LiteralPath "$Project/blackengine.project.json" -Raw | ConvertFrom-Json
+$gameplayRel = [string]$projectInfo.gameplay
+if ($gameplayRel -cnotin @('src/gameplay.wang','src/GamePlay.wang')) { throw "Invalid gameplay entry: $gameplayRel" }
+$gameplayFile = Split-Path -Leaf $gameplayRel
 $unit = Get-Item -LiteralPath $Entry
 if ($unit.DirectoryName -ne $dir -or $unit.Name -cnotin 'PlayerGeometry.wang','WindowsPlayer.wang' -or $unit.LinkType) { throw 'Invalid staged player entry' }
 if ([IO.Path]::Exists("$dir/project")) { throw 'Project already staged' }
 Copy-GameSource "$Project/src" "$dir/project"
-if (![IO.File]::Exists("$dir/project/gameplay.wang")) { throw 'Project requires src/gameplay.wang' }
+if (![IO.File]::Exists("$dir/project/$gameplayFile")) { throw "Project requires $gameplayRel" }
 if ([IO.Path]::Exists("$Project/src/damage_binding.wang") -or [IO.Path]::Exists("$Project/assets/damage.prefab")) {
     # Regenerate in the isolated copy only, including gameplay-only stages.
     $binding=& "$PSScriptRoot/stage-damage-prefab.ps1" -Project $Project -SourceDirectory "$dir/project" -RequireBinding
@@ -35,7 +39,7 @@ if ([IO.Path]::Exists("$Project/src/damage_binding.wang") -or [IO.Path]::Exists(
 $source = [IO.File]::ReadAllText($unit.FullName)
 # Keep project imports ahead of optional renderer modules: gameplay-only
 # reload DLLs and simulation benchmarks have no renderer dependency.
-$imports = 'import "project/gameplay.wang" as gameplay;' + [char]10
+$imports = 'import "project/' + $gameplayFile + '" as gameplay;' + [char]10
 $source += @"
 
 pub fn project_create() -> gameplay.Session {
@@ -50,7 +54,6 @@ pub fn project_frame(session: gameplay.Session, ticks: int64, keys: int64) -> Li
     return gameplay.frame(session, ticks, keys);
 }
 "@
-$projectInfo = Get-Content -LiteralPath "$Project/blackengine.project.json" -Raw | ConvertFrom-Json
 if ($projectInfo.template -ceq 'demo2d') {
     $source += @'
 

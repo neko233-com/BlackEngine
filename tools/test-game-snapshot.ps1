@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Build real Wang translation units, using the same opt-in bridge as preview.
 param([string]$SpritesProject,[string]$WorldProject,[switch]$Web)
 $ErrorActionPreference='Stop'

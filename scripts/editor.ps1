@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 param([Parameter(Position=0)][string]$Project=$env:BLACKENGINE_PROJECT)
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot

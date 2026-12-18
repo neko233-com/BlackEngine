@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 param([string]$Entry, [string]$Version, [string]$OutDir, [switch]$VerifyInstall,
       [string]$BaseTexture, [string]$BaseAudio, [string]$Scene, [string]$GraphRgb,
     [ValidateRange(240,8192)][int]$Width=1920,

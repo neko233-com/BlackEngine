@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Dot-source from BlackEngine commands. One short-lived pwsh parent per invocation
 # gives the Windows kill-on-parent-exit job a lifetime independent of the shell.
 param([switch]$RunChild)
@@ -14,7 +14,7 @@ if ($RunChild) {
         # Deep editor module graphs can overflow default Rust worker stacks.
         if (!$env:RUST_MIN_STACK) { $info.Environment['RUST_MIN_STACK']='67108864' }
     }
-    $info.KillOnParentExit = $true
+    if ($null -ne $info.PSObject.Properties['KillOnParentExit']) { $info.KillOnParentExit = $true }
     $info.WorkingDirectory = $PWD.Path
     foreach ($arg in $request.argv) { $info.ArgumentList.Add($arg) }
     $stream=$child=$null
@@ -124,7 +124,7 @@ function Test-BeLocalHardLinks([string]$File,[Collections.Generic.HashSet[string
     $info = [Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine([Environment]::SystemDirectory,'fsutil.exe'))
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
-    $info.KillOnParentExit = $true
+    if ($null -ne $info.PSObject.Properties['KillOnParentExit']) { $info.KillOnParentExit = $true }
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
     foreach ($arg in 'hardlink','list',$File) { $info.ArgumentList.Add($arg) }
@@ -311,7 +311,7 @@ function Invoke-BeProcess {
         foreach ($arg in '-NoProfile', '-NonInteractive', '-File', "$PSScriptRoot/guard.ps1", '-RunChild') {
             $info.ArgumentList.Add($arg)
         }
-        $info.KillOnParentExit = $true
+        if ($null -ne $info.PSObject.Properties['KillOnParentExit']) { $info.KillOnParentExit = $true }
         $info.WorkingDirectory = $PWD.Path
         $info.Environment['BE_CHILD_REQUEST'] = ConvertTo-Json -Compress -Depth 5 -InputObject @{
             exe = $FilePath; argv = $ArgumentList; timeout = $TimeoutSeconds; inputFile = $InputFile

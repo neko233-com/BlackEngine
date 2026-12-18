@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Plan generation and WiX authoring are pure. Only Publish-BeWindowsMsi calls WiX.
 function Find-BeWixCompiler([string]$Root) {
     $candidates = [Collections.Generic.List[string]]::new()

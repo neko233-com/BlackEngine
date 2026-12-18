@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Verify generated stereo samples independently of the Wang diagnostics.
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest

@@ -178,7 +178,11 @@ async function start(api,game,config,createWebGL2) {
       const point=changed[i];
       const active=drag && drag.id===point.identifier;
       if (phase==='end' || phase==='cancel') {
-        if (active) { drag=null; held=0; if (phase==='cancel') pending&=~15; }
+        if (active) {
+          drag=null; held=0;
+          if (phase==='cancel') pending&=~15;
+          else if (pending===0) pending=16; // tap = confirm (J key)
+        }
         continue;
       }
       const x=point.clientX===undefined ? point.pageX : point.clientX;

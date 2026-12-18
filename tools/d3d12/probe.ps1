@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 param([string]$Wang=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {throw 'D3D12 probe requires Windows x64'}

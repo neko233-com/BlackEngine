@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Offline fixture. Git runs only in a fresh leased repository.
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/guard.ps1"

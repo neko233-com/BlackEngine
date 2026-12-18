@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Deterministic synthetic PCM. Used only in leased test folders.
 function Write-WaveFixture([string]$Path,[int]$Channels){
     $rate=48000

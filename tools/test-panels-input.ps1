@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Recheck the packaged breakpoint example against its original data, actual
 # pointer rectangles and PNG bytes. No application or browser is launched.
 param([Parameter(Mandatory)][string]$Summary)

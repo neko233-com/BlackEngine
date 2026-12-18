@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Explicit, destructive-on-success MSI lifecycle check. Requires -AllowInstall
 # and an interactive user session that can run msiexec. Refuses to replace an
 # existing install or touch a running BlackEngine process.

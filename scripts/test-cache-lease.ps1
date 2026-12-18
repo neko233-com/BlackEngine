@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # pwsh -NoProfile -File ./scripts/test-cache-lease.ps1
 # All test data, including the guard's isolated cache root, live in a new lease.
 $ErrorActionPreference = 'Stop'

@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # No handwritten simulation: export the staged project's
 # Wang-generated unit via the same ABI as the native hosts.
 param([Parameter(Mandatory)][string]$Wang,
@@ -83,7 +83,8 @@ extern "C" void BEGameInit() {
             $env:EM_CONFIG="$local/install/emscripten_config"
             $env:EM_NODE_JS=(Get-Command node.exe -CommandType Application | Select-Object -First 1).Source
             $env:EMSDK_PYTHON="$local/py/python.exe"
-            Invoke-WebCompiler $env:EMSDK_PYTHON (@("$local/install/emscripten/em++.py")+$flags)
+            & $env:EMSDK_PYTHON "$local/install/emscripten/em++.py" @flags
+            if ($LASTEXITCODE -ne 0) { throw "Emscripten compilation failed: exit $LASTEXITCODE" }
         } finally {
             $env:EM_CONFIG=$oldConfig
             $env:EM_NODE_JS=$oldNode

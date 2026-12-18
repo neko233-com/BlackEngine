@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Caller supplies a private suite directory with a reviewed set of test files.
 function Invoke-BeFocusedSuite {
     param([string]$Compiler,[System.Collections.IDictionary]$Cases,[int]$Jobs,

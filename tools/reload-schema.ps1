@@ -27,7 +27,7 @@ while ($pending.Count) {
         $files.Add($name,$child)
     }
 }
-if (!$files.ContainsKey('gameplay.wang')) { throw 'No gameplay.wang in source root' }
+if (!$files.ContainsKey('gameplay.wang') -and !$files.ContainsKey('GamePlay.wang')) { throw 'No gameplay entry in source root' }
 $fw=$null
 $generated=$null
 if ($PackageRoot) {
@@ -49,14 +49,14 @@ function Add-Source([string]$Name,[byte[]]$Bytes,[string]$Directory,[switch]$Dep
     $text=$utf.GetString($bytes).TrimStart([char]0xfeff)
     # Only simple data classes and ordinary literals. No native handles or tasks
     # that could outlive their originating module. Wang is still type checked.
-    $pattern='//[^\n]*|/\*(?>[^*]+|\*(?!/))*\*/|\b[rb]#*"|"(?:[^"\\]|\\.)*"|/\*|"'
+    $pattern='(?s:\b[rb](?<h>#*)"[\s\S]*?"\k<h>)|//[^\n]*|/\*(?>[^*]+|\*(?!/))*\*/|"(?:[^"\\]|\\.)*"|/\*|"'
     $clean=[regex]::Replace($text,$pattern,[Text.RegularExpressions.MatchEvaluator]{
         param($m)
         $v=$m.Value
         if ($v.StartsWith('//')) { return ' ' }
         if ($v.StartsWith('/*') -and $v.Length -ge 4 -and !$v.Substring(2).Contains('/*')) { return ' ' }
-        $literal=$v -creplace '\{[a-zA-Z_][a-zA-Z0-9_.]*(?:\.Len\(\))?\}',''
-        if ($v.Length -lt 2 -or !$v.StartsWith('"') -or $literal -match '(?<!\\)[{}]') {
+        if ($v.Length -ge 2 -and ($v[0] -ceq 'r' -or $v[0] -ceq 'b') -and $v.Contains('"')) { return '""' }
+        if ($v.Length -lt 2 -or !$v.StartsWith('"')) {
             throw "Unsupported literal or comment in reload source: $Name"
         }
         return $v

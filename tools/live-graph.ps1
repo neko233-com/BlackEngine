@@ -38,7 +38,7 @@ if ($PSBoundParameters.ContainsKey('Project')) {
     $signing.ApplicationId = (& "$PSScriptRoot/player-identity.ps1" -Project $Project -RequireGraph).applicationId
     $Graph = "$Project/assets/game.graph.json"
     $meta = Get-Content -LiteralPath "$Project/blackengine.project.json" -Raw | ConvertFrom-Json -AsHashtable
-    $sprites = $meta['template'] -ceq 'demo2d' -and $meta['gameplay'] -ceq 'src/gameplay.wang'
+    $sprites = $meta['template'] -ceq 'demo2d' -and $meta['gameplay'] -cin @('src/gameplay.wang','src/GamePlay.wang')
     $particlePath=[IO.Path]::GetFullPath("$Project/assets/particles.json")
     $initialFx=& "$PSScriptRoot/read-particle-settings.ps1" -Project $Project -Sprites:$sprites
     $signing.Particles=[bool]($initialFx -and $initialFx.enabled)

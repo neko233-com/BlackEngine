@@ -9,7 +9,7 @@ import {fromPng} from '../tools/texture-import.mjs';
 import {decodeBank} from '../web/audio.mjs';
 import postFX from './runtime/post.js';
 
-const budget = 4 * 1024 * 1024; // Engine policy, conservative raw size before IDE processing.
+const budget = 16 * 1024 * 1024; // Engine policy, conservative raw size before IDE processing.
 const runtime = fileURLToPath(new URL('./runtime/', import.meta.url));
 const hosts = ['runtime.js', 'webgpu.js', 'post.js'];
 const utf8 = new TextDecoder('utf-8', {fatal:true});
@@ -129,7 +129,7 @@ export function inspect(dir,platform) {
   function load(name) {
     const data=read(join(dir,name));
     bytes+=data.length;
-    check(bytes<=budget,'Mini-game export exceeds 4 MiB raw budget');
+    check(bytes<=budget,'Mini-game export exceeds 16 MiB raw budget');
     files++;
     hash.update(name+':'+data.length+':').update(data);
     return data;

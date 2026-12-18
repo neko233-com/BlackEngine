@@ -31,7 +31,7 @@ function Invoke-LocalExport([string]$Project,[string]$Format,[scriptblock]$Build
     }
     $identity=& "$PSScriptRoot/player-identity.ps1" -Project $Project -RequireGraph
     $meta=Get-Content -LiteralPath "$Project/blackengine.project.json" -Raw | ConvertFrom-Json -AsHashtable
-    if ($meta['template'] -cnotin 'demo2d','demo3d' -or $meta['gameplay'] -cne 'src/gameplay.wang') {
+    if ($meta['template'] -cnotin 'demo2d','demo3d' -or $meta['gameplay'] -cnotin @('src/gameplay.wang','src/GamePlay.wang')) {
         throw "$Format export requires a GPU gameplay project"
     }
     $digest=$null

@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Native window, no desktop cursor, no user profile and no project data.
 param([switch]$Interpreter)
 $ErrorActionPreference='Stop'

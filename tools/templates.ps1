@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Catalog, Hub and agent CLI share one implementation. No execution on List/Create.
 [CmdletBinding()]
 param(

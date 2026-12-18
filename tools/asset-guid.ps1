@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Stable per-asset GUID sidecars plus rename/move refactoring for project JSON documents.
 # Authoring formats stay path-based; refactor rewrites every supported reference atomically.
 param(

@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # PNG decoding is a Windows build-host task. Wang owns the mip chain and codecs.
 param([Parameter(Mandatory)][string]$Source,[Parameter(Mandatory)][string]$Format,[Parameter(Mandatory)][string]$Output)
 $ErrorActionPreference='Stop'

@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Read only data from a Wang checkout. Never invoke package code or a build hook.
 param(
     [Parameter(Mandatory)][ValidateSet('list','verify','import')][string]$Action,

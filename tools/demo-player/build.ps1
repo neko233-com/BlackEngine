@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 param(
     [Parameter(Mandatory)][string]$Project,
     [Parameter(Mandatory)][ValidateSet('demo2d','demo3d')][string]$Id,

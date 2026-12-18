@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 param([Parameter(Mandatory)][string]$Scene,[string]$Tint)
 $ErrorActionPreference='Stop'
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {

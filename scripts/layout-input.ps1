@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 param([Parameter(Mandatory)][string]$Steps,[string]$ThemeDir,[string]$LayoutFile,[string]$PanelDir,[switch]$Matrix,[switch]$DataOnly)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'

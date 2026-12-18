@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Invoke under scripts/guard.ps1 with a deadline. Only the temporary Demo2D
 # player's own hidden --verify window receives input. No package or install.
 param([ValidateSet('wgl','d3d12')][string]$GraphicsBackend='wgl')

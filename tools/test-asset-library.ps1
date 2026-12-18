@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Local, uninstalled project only. No package hooks, exports or distribution.
 param([ValidateRange(1,65536)][int]$Entries=4096)
 $ErrorActionPreference='Stop'

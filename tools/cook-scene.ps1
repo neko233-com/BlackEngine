@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 param(
     [string]$Scene = "$PSScriptRoot/../assets/player.scene.json",
     [string]$OutFile = "$PSScriptRoot/../build/player.bemesh",

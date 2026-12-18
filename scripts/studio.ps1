@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Extracted distribution entry. Project paths always open the native editor.
 param([Parameter(Position=0)][string]$Mode=$env:BLACKENGINE_PROJECT)
 

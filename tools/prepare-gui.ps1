@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Explicit setup, never called by the editor or offline recording.
 [CmdletBinding()]
 param([string]$Wang)

@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Compatibility entry for desktop tools. The separate game Player retains
 # its own installer, application identity and explicit installation tests.
 [CmdletBinding()]

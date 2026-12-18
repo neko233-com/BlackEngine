@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Isolated boundary checks. Pass -Framework <checkout> to also exercise the
 # real installer and (Windows x64) interpreter + native import path.
 param([string]$Framework)

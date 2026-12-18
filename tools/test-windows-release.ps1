@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Pure plans and in-memory WiX XML only. No compiler, archive, installer or stage.
 param([switch]$Source)
 $ErrorActionPreference='Stop'

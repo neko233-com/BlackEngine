@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # No ZIP, Xcode, signing or installs. Exercise the same packaging branch as pack-ios.
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/../../scripts/guard.ps1"

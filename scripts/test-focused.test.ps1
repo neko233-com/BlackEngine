@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Focused regression for change planning, strict rejection and paired results.
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent

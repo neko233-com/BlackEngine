@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Nine external fixtures in visual_verify.default_manifest. The other three
 # are rendered by the engine-frame and URP tests in the interpreter suite.
 param(

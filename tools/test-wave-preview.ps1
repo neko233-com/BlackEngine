@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Generate two deterministic channel envelopes without opening a device.
 param([switch]$Browser,[string]$BrowserExecutable)
 $ErrorActionPreference='Stop'

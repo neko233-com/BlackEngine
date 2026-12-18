@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot/../..").Path
 . "$root/tools/wang.ps1"

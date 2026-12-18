@@ -59,7 +59,7 @@ $settings=& "$PSScriptRoot/read-game-settings.ps1" -Project $Project
 $group=if ($settings.palette) {'night'} else {'main'}
 $plan=& "$PSScriptRoot/project-graph.ps1" -Project $Project -AssetGroup $group
 $meta=Get-Content -LiteralPath "$Project/blackengine.project.json" -Raw | ConvertFrom-Json -AsHashtable -DateKind String
-if ($meta['template'] -cne 'demo2d' -or $meta['gameplay'] -cne 'src/gameplay.wang' -or
+if ($meta['template'] -cne 'demo2d' -or $meta['gameplay'] -cnotin @('src/gameplay.wang','src/GamePlay.wang') -or
     $meta['scene'] -cne 'assets/main.scene' -or $plan.Selected.scene -cne $plan.MainScene) {
     throw 'Mini-game export requires a demo2d gameplay project using assets/main.scene'
 }

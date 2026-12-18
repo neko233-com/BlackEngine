@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Export only; archive.ps1 signs on the Mac.
 param(
     [string]$Entry = "$PSScriptRoot/../src/PlayerGeometry.wang",

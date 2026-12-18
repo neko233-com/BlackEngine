@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Android native player. The generated Wang translation unit and JNI ABI shim
 # live only in a fresh temporary directory; no web runtime participates.
 [CmdletBinding()]

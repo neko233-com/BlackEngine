@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Only package an offline clone of the validated native inputs. A random-port
 # browser origin cannot share the native feed's persistent rollback floor.
 param(

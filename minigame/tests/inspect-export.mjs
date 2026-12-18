@@ -43,7 +43,7 @@ try {
     ['runtime.js',()=>Buffer.from('throw Error()'),/Unexpected runtime/],
     ['gameplay.js',()=>Buffer.from('function broken('),SyntaxError],
     ['gameplay.js',data=>Buffer.concat([data,Buffer.from('\nrequire("extra");')]),/dynamic loader/],
-    ['gameplay.js',()=>Buffer.alloc(4*1024*1024,32),/budget/],
+    ['gameplay.js',()=>Buffer.alloc(16*1024*1024,32),/budget/],
   ]) {
     const file=join(scratch,path);
     const original=readFileSync(file);

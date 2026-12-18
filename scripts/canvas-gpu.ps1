@@ -1,4 +1,4 @@
-#requires -Version 7.7
+#requires -Version 7.5
 # Keep both native output and diagnostics inside one leased run. The caller
 # receives one JSON record, including when the native check returns nonzero.
 param([string[]]$Commands=@())
