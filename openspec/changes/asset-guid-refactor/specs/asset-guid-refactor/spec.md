@@ -52,7 +52,7 @@ The verifier SHALL validate recognized references in the project manifest, asset
 - **THEN** each reference edge reports its document, field, resolved target and asset GUID when applicable
 
 ### Requirement: GUID graph, layer, catalog and scene references and pinning
-Asset graph `scene`, `texture` and `audio` leaves, material layer `source` values, asset catalog `file` entries and scene `.glb` `mesh` values SHALL accept `guid:<lowercase-uuidv4>` in addition to relative paths; graph, texture, library and scene readers SHALL resolve GUID references through validated sidecars under the document directory and SHALL reject malformed, duplicate or unknown metadata. `be asset pin` SHALL convert matching graph, layer, catalog and scene path leaves to GUID references atomically. The Editor scene reader SHALL resolve scene GUID meshes through a bounded sidecar index for preview.
+Asset graph leaves, material layer `source` values, catalog `file` entries and scene `.glb` `mesh` values SHALL accept `guid:<uuidv4>` beside relative paths. Readers SHALL resolve GUIDs through validated sidecars and reject malformed, duplicate or unknown metadata. `be asset pin` SHALL rewrite matching references atomically, and the Editor SHALL resolve scene GUID meshes for preview and allow selecting a GLB's GUID as a node mesh reference.
 
 #### Scenario: Manual move with GUID leaf
 - **WHEN** a graph leaf is pinned to an asset GUID and the asset file plus sidecar are renamed or moved without editing the graph
