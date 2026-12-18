@@ -229,6 +229,7 @@ pub fn PagePng(page: PageBitmap) -> List<int64>             // RGBA PNG bytes (c
 pub fn RegionName(id: int64) -> string                       // "s<id>"
 pub class AtlasTextResult { ok: bool; error: string; text: string; }
 pub fn SpineAtlasText(res: PackResult, pageNames: List<string>) -> AtlasTextResult
+pub fn SpineAtlasTextNamed(res: PackResult, pageNames: List<string>, regionNames: Map<int64, string>) -> AtlasTextResult
 
 // Png.wang
 pub fn EncodeRgba(width: int64, height: int64, rgba: List<int64>) -> List<int64>  // color type 6, non-premultiplied
@@ -1485,4 +1486,5 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - `src/assets/Manager.wang` 保留原有同步 API，新增 Map 路径索引与统计（`manager_lookup/hits/misses/reload_count/generation/stamp/hash/present/watched`）、宿主驱动异步队列（`manager_request_async`、`manager_next_request`、`manager_complete_async`、`manager_fail_async`、`manager_cancel_async`、`manager_pending_count`、`manager_request_state/error/handle/path`）、事件（`AssetEvent`、`manager_event_count/event`）与监听轮询（`manager_watch`、`manager_poll` 返回 0/1/2/3/-1、`manager_watch_count`）。内容变化保留句柄/引用并递增 generation/reloads；预算/失败不改旧内容。
 - `web/asset_cache.mjs` 提供 `createAssetLoader({fetch,maxBytes,maxEntries,now})` → `load(path,{signal,force})`（始终 Promise、单飞去重、LRU）、`getSync/peekSync`（仅缓存、不 I/O）、`refresh`（内容哈希变化才 reload）、`invalidate/clear`、`watch(path,listener)`、`pollWatches({signal})`、`stats()`、`entryAt`；无隐藏定时器，由宿主帧循环驱动。
 - `src/scene/SceneStack.wang` 提供可选附加场景栈：`stack_new(max_active,max_bytes)`、`stack_add(stack,id,path,group,order,enabled)`、`stack_set_enabled/set_group_enabled/set_order`、`stack_load_sync`、`stack_request_async/next_request/complete_async/fail_async/cancel_async`、`stack_refresh_sync`、`stack_unload`、`stack_compose`、`stack_slot_state/error/generation/revision/bytes`、`stack_event_count/event`、`stack_active_count/total_bytes/version`。多场景按 (order, 插入序) 稳定合并，可选组开关自动卸载；大世界分块继续用可选 `src/scene/WorldStream.wang`。
+
 

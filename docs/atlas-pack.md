@@ -78,3 +78,15 @@ if (build.ok) {
 - `tests/AtlasImage.test.wang`：8 个用例覆盖像素写入、顺时针旋转映射、多页合成、各类错误码、确定性、RGBA PNG 头部、`SpineAtlasText` 经 `Spine43.AtlasLoad` 回读、拒绝旋转/非法页名/超限。
 
 解释器与 native 均需通过。
+## 离线合图工具（`src/tools/AtlasBuild.wang`，纯 Wang）
+
+读取目录内全部 `*.png`（用 wang 内置 `png_compressed` 解码 RGBA），打包、合成页、写文件：
+
+```powershell
+wang run src\tools\AtlasBuild.wang -- --in <pngDir> --out <outDir> `
+    [--width 1024] [--height 1024] [--padding 1] [--border 0] [--pages 1] [--name atlas] [--noRotate]
+```
+
+输出 `<name>_<i>.png`（未压缩 RGBA PNG 页）、`<name>.atlas`（Spine 4.x，区域名取输入文件主名）、`<name>.json`（`PackToJson`）。stdout 输出一行 JSON：成功 `{"ok":true,"pages":..,"placed":..,"unplaced":..,"pageWidth":..,"pageHeight":..,"out":".."}`，失败 `{"ok":false,"error":".."}` 且退出码 1。错误码：`unknown_option:*`、`missing_option:*`、`missing_value:*`、`invalid_page_size`、`invalid_padding`、`invalid_border`、`invalid_max_pages`、`input_missing`、`no_png_inputs`、`too_many_inputs`、`decode_failed:<file>:<code>`、`unplaced:<name>`、`unsafe_region_name:*`、`duplicate_region_name:*`。
+
+`SpineAtlasTextNamed(res, pageNames, regionNames)` 允许按 item id 指定区域名（缺省 `s<id>`），校验名称合法且不重复。
