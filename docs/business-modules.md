@@ -113,4 +113,4 @@ fn main(){
 - 存档与本地化的落盘、读取仍由宿主决定路径（`fs` 或平台层），服务本身不做 IO。
 - `language` 在 `Open` 之前设定，改它不影响已打开的会话。
 
-第三方版本（额外能力、独立发版、独立测试）在同名仓库 `BlackEngine-Save233` / `BlackEngine-Locale233` / `BlackEngine-Dialogue233` / `BlackEngine-Code-Framework233` / `BlackEngine-Tween233`；引擎内置版是它们的收敛子集，只保留游戏必需的 API 面。
+第三方版本（额外能力、独立发版、独立测试）在同名仓库 `BlackEngine-Save` / `BlackEngine-Locale` / `BlackEngine-Dialogue` / `BlackEngine-Code-Framework` / `BlackEngine-Tween`；引擎内置版是它们的收敛子集，只保留游戏必需的 API 面。
