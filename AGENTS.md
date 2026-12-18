@@ -63,7 +63,7 @@
 - Windows 工具和编辑器按[发行说明](docs/windows-release.md)默认只出免安装 ZIP，MSI 开关默认关闭。日常验证用 `pack plan`、`pack plan msi` 和 `tools/test-windows-release.ps1`，不创建发行包、不安装。游戏 Player 独立发布。
 - [Wang 素材库](docs/asset-library.md)、[UI 预设](docs/ui-presets.md)和[2D Shader](docs/shader2d.md)分别运行 tools/test-asset-library.ps1、tools/test-ui-presets.ps1 和 tools/test-shader2d.ps1。组合示例用 tools/preview-field-guide.ps1。资源导入不执行包代码，不向系统模板添加业务依赖。
 
-```powershell
+``powershell
 $be = ".\tools\be.ps1"
 
 & $be editor                    # Windows 原生编辑器，选择 2D/3D 工程
@@ -78,17 +78,17 @@ $be = ".\tools\be.ps1"
 & $be render demo               # 跑产物（demo|editor|game|bench|shots）
 & $be shots                     # 渲染参考帧到 build\shots
 & $be pack                      # 出 dist\blackengine-<ver>-windows-x64.zip + SHA256SUMS
-```
+``
 
 单文件调试：
 
-```powershell
+``powershell
 . ./scripts/guard.ps1
 $w = Get-Wang
 Invoke-BeProcess $w @('check','src/main.wang') 60
 Invoke-BeProcess $w @('run','src/DemoCube.wang') 120
 Invoke-BeProcess $w @('build-bin','src/DemoCube.wang','--backend','native','--no-plugins','-o','build/demo-cube') 300
-```
+``
 
 ## 硬约束
 
@@ -177,3 +177,11 @@ Invoke-BeProcess $w @('build-bin','src/DemoCube.wang','--backend','native','--no
 - Windows gameplay 粒子见 docs/player-particles.md：先跑 tools/test-particle-settings.ps1 和 tools/windows/test-player-particles.ps1；改动时钟、联机、重载或恢复要加跑各自的 -Particles 场景。DLL 与纯模拟预算编译只传 -GameplayOnly，勿把发射器状态写进存档。
 - 粒子跨端：共享 Wang 包 packages/player-emitter 供同级 Editor 编译，移动端和 Web 的批次契约见 docs/interface-lock.md §4.68。改动后按 docs/player-particles.md 分开跑正式包检查、MuMu 读回、WebGPU 浏览器、iOS 导出与 Editor 预览/源码复建。不得把导出包当成 iOS 真机。
 - Spine 4.3 见 docs/interface-lock.md §4.78 和 docs/spine43.md。修改 packages/spine43 或骨架采样后跑五组 Spine 解释器与 native 测试（含 spine_mesh_load、spine_mesh）、独立 25D 的 tests/rig.test.wang，以及同级 Editor 的 tests/rig_ui.ps1（默认与 -Mesh）与 MSI 源码复建。明确区分历史绝对关键帧与编辑器的相对初始姿态，不能静默切换。
+
+## 编辑器生产化阶段记录（2026-12-18）
+
+- 阶段 1 `0234b84`：PascalCase 重命名修复（stage-canvas、headless Backend 导出、editor_bench、test-wang-gui、player 生成代码、psd 校验、demo2d/demo3d 模板哈希与 pins）；工作集增长归因写入 docs/editor-production.md 与 editor/docs/editor-bench.md。
+- 阶段 2 `1b5e512`：受保护本机草稿扩到画布/面板设计器（基线绑定自动恢复）与工作区内联未提交输入（文件菜单恢复）；`verify-headless.ps1` 测试映射修复。证据：tests/recovery_storage.ps1、verify-headless toolbar/canvas_draft/panel_draft。
+- 阶段 3 `5e14d75` + `09df4ed`：场景上限 262144 字符 / 16384 节点（Source.MaxSceneChars/MaxSceneNodes），场景读取/草稿/历史预算 1/2/4 MiB，读场景节点上限 16384，Project 浏览扫描 16384/32768/2048/131072；文档与 OpenSpec 同步。
+- 阶段 4 `bf474d6`：Project 面板选中带 .meta 的 GLB 后“应用”写入 `guid:<uuid>` 网格引用（Source.MeshEdit，走撤销与校验）。
+- 未完成（不得视为已支持）：工作集增长未修复；素材/设备草稿与前台崩溃恢复未验；分区加载、持久增量索引、导入队列、缓存失效与整窗压测未做；可选媒体组件仍缺场景序列化/Inspector/跨端联调；Inspector 拖拽引用、运行时 GUID 嵌入、SceneStack 接入 Editor 未做；WGL 前台与整窗基准未重跑。
