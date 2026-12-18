@@ -29,7 +29,8 @@ pwsh -NoProfile -File tools/mini-game.ps1 -Project "$pwd/build/island" -Platform
 | `projectConfig` | 仅微信 | `libVersion`（字母数字点线，1..32 位）与 `setting` 布尔白名单：`es6`（默认 false）、`enhance`、`postcss`、`minified`、`urlCheck`、`uglifyFileName`、`compileHotReLoad`、`uploadWithSourceMap`、`ignoreUploadUnusedFiles`、`checkInvalidKey`、`lazyloadPlaceholderEnable` |
 | `hd` | 两者 | 布尔值，默认 `true`；`false` 时跳过 `assets/hd/mini` 且不打包 HD 层 |
 | `ui` | 两者 | 运行时输入/触摸策略，写入 `game.js` 的 `config.ui` |
-| `subpackages` | 两者 | 分包策略：`"auto"`（默认）、`"off"`，或对象 `{mode:"auto"\|"off",loading:"lazy"\|"eager",prefetch:boolean,mainLimitMB,totalLimitMB,packageLimitMB,maxPackages}`；不得高于平台硬限 |
+| `remote` | 两者 | 可选 CDN 配置 `{baseUrl:"https://...",cache:boolean,assets:["atlas"\|"audio"\|"hd"]}`；`baseUrl` 必须为不带查询/片段的 https 地址，默认缓存并搬运三类资源 |
+| `subpackages` | 两者 | 分包策略：`"auto"`（默认）、`"off"`，或对象 `{mode:"auto"\|"off",loading:"lazy"\|"eager",prefetch:boolean,independent:boolean,mainLimitMB,totalLimitMB,packageLimitMB,maxPackages}`；不得高于平台硬限 |
 
 `ui` 当前支持 `input: "touch"` 与 `touch` 策略：`tap`（轻点映射确认键 J）、`drag`（按住拖动映射方向键）、`menu`（右上角保留 G 菜单）、`choice`（`thirds` 按屏幕左中右映射 J/K/L，或 `off` 关闭）、`zones`（1..8 个归一化触控区域 `{key,x,y,w,h,label?}`，坐标 0..1 且不越界）。`key` 取 `J/K/L/G/U` 或 `left/right/up/down`；命中区域时按下并保持对应键位，结束释放，不触发普通轻点。多指可同时按住多个区域。
 
@@ -42,7 +43,7 @@ pwsh -NoProfile -File tools/mini-game.ps1 -Project "$pwd/build/island" -Platform
     "showStatusBar": false,
     "resizable": false,
     "hd": true,
-    "subpackages": { "mode": "auto", "loading": "lazy", "prefetch": true },
+    "subpackages": { "mode": "auto", "loading": "lazy", "prefetch": true, "independent": false },
     "ui": {
       "input": "touch",
       "touch": {
@@ -69,7 +70,7 @@ pwsh -NoProfile -File tools/mini-game.ps1 -Project "$pwd/build/island" -Platform
 
 ## 分包（普通分包，按需加载）
 
-微信小游戏限制主包 ≤ 4 MB、总包 ≤ 30 MB；抖音主包 ≤ 4 MB、总包 ≤ 20 MB。`subpackages` 默认 `{mode:"auto",loading:"lazy",prefetch:true}`：
+微信小游戏限制主包 ≤ 4 MB、总包 ≤ 30 MB；抖音主包 ≤ 4 MB、总包 ≤ 20 MB。`subpackages` 默认 `{mode:"auto",loading:"lazy",prefetch:true,independent:false}`：
 
 - 主包不超过限制时保持旧的单包布局，不生成分包。
 - 主包超限且 `mode: "auto"` 时，先把可选资源（音效、HD 层）移出主包；如果主包仍超限，再按文件从大到小移出核心文件（`gameplay.js`、`atlasBytes`、`atlas`）。因此小图集、场景、运行时尽量留在主包，`gameplay.js` 单独进分包，避免把核心文件和可选资源混装。
@@ -78,7 +79,8 @@ pwsh -NoProfile -File tools/mini-game.ps1 -Project "$pwd/build/island" -Platform
 - `game.js` 自动生成加载器：带 `wx/tt.showLoading` 遮罩、`loadSubpackage` 失败重试 1 次、未知包拒绝、`hide()` 幂等；宿主没有 `loadSubpackage`（旧基础库整包兼容）时直接 resolve。`loading:"lazy"` 只先加载核心包再 `require` 分包内的 `gameplay.js`；`loading:"eager"` 先加载全部分包再启动。首帧真正绘制后才隐藏加载遮罩。
 - 运行时按需加载：启动只读主包/核心包里的图集；HD 层在首次用到的帧前按 `hd.files` 所属包 `loadSubpackage` 并上传，加载完成前不绘制缺层帧（不闪黑/不画错层），之后逐帧预热剩余层；音效在首次播放前加载所属包。`prefetch:false` 关闭首帧后的后台预取，完全按需；默认首帧后以并发 2 预取其余包。
 - `mode: "off"` 且主包超限、总包超限、包数超限或单文件超过 `packageLimitMB` 时导出直接报错，不写产物。`inspect` 会解析 `game.json.subpackages`，校验入口路径前缀、文件树、核心包列表与各包/主包大小。
-- 微信/抖音小游戏没有多入口页面，因此导出器仍是单入口普通分包；独立分包（`independent: true`）与远程 CDN 资源/远程代码不在本工具范围（需要独立启动页或额外域名、上传与缓存策略）。微信代码包后缀白名单仍生效（HD 只用 PNG/JPEG）。
+- 独立分包：`independent: true` 会在 `indep/` 生成完整可独立启动的副本（自有 `game.js`、运行时、gameplay、本地场景/图集/音效/HD），并在 `game.json.subpackages` 末尾追加 `{name:"indep",root:"indep/",independent:true}`；启动路径进入 `indep/` 时不依赖主包或普通分包。独立副本硬限 4 MB（平台官方限制），本地总资源超限时导出直接拒绝，此时可把 `atlas`/`audio`/`hd` 配到 `remote` 缩小本地包再开启。`inspect` 会校验独立入口配置、文件树、4 MB 上限，以及每个文件与主包/普通分包同源字节一致。
+- 远程 CDN：`remote` 将选定资源移到输出根目录的 `remote/` 并改写入口路径为 `remote/...`，同时在 `config.remote` 写入 `{baseUrl,cache,assets}`；`project.config.json` 通过 `packOptions.ignore` 忽略 `remote/`，不计入本地包限额与 16 MiB 预算，需自行把 `remote/` 内容上传到 `baseUrl` 对应的 CDN 目录（URL = `baseUrl + 去掉 remote/ 前缀的路径`）。运行时用 `wx/tt.downloadFile`（15 秒超时、失败重试 1 次、并发去重）下载；`cache: true` 时断言存在并缓存到 `USER_DATA_PATH`，音效/HD 仍按需触发，图集在启动阶段下载，失败会显示原生加载遮罩/错误弹窗。远程只搬运资源，不下载或执行远程代码。独立分包内的远程资源仍共享 CDN 路径。微信代码包后缀白名单仍生效（HD 只用 PNG/JPEG）。
 
 ## 微信开发者工具：检查与打开
 
@@ -119,8 +121,8 @@ pwsh -NoProfile -File tools/wechat-ide.ps1 -Export $pkg.output -Sha256 $pkg.sha2
 - 导出时 `mini-game.ps1` 把 `assets/hd/mini/` 复制进包的 `assets/hd/`，`game.js` 的 `config.hd` 列出各层路径；若工程存在 `assets/hd/hd.bin` 却没有烘焙包，导出直接报错，不再生成缺图的黑屏包。
 - 运行时协议与 WGL/GLES/Metal 一致：`tile >= 4096` 取第 `tile - 4096` 层，线性过滤另存一张 `TEXTURE_2D_ARRAY`（`hdMap`，WebGL2 `texImage3D` 先分配空层 + 按需 `texSubImage3D`；WebGPU 按需 `copyExternalImageToTexture`/`writeTexture` 写数组层），最多 64 层、单边 8..4096。没有 HD 包时绑定 1×1 白色占位层，着色器与旧包不变。
 - 微信 WebGL2 渲染兜底：精灵/粒子顶点着色器不再对常量数组做动态下标，HD 采样用 `textureLod(...,0.0)`；HD 层或图集直接用 `Image` 上传失败时，自动用 2D 离屏 Canvas `drawImage`+`getImageData` 解码为 RGBA 字节再上传（`wx.createOffscreenCanvas`，缺失时回退离屏 `createCanvas`）；窗口信息读取 `getWindowInfo` 失败回退 `getSystemInfoSync`；加载期间显示原生 `showLoading` 并在首帧后隐藏。
-- 导出预算仍为 16 MiB 原始总量；微信主包 4 MB / 总包 30 MB 限制由 `subpackages` 自动拆包处理，见上节。`GameGlobal.BlackEngine.stats()` 新增 `packages`（已加载/全部包）、`gpu.hdLoaded`（已上传 HD 层数）；`gpu.hdLayers` 为配置的 HD 总层数。
-- 仅支持符合引擎受信任 gameplay 源码扫描约束的项目，使用固定本地导入和可选的项目内 Framework233 副本。不支持 3D、GLB、启用的粒子发射器或平台支付；分包仅支持单入口普通分包（不支持独立分包、远程 CDN）。原始导出总量不得超过 16 MiB，这是本工具的保守预算，不等同于平台压缩后限额。
+- 导出预算仍为 16 MiB 原始本地包总量（`remote/` 目录不计入）；微信主包 4 MB / 总包 30 MB 限制由 `subpackages` 自动拆包处理，见上节。`GameGlobal.BlackEngine.stats()` 新增 `packages`（已加载/全部包）、`remote`（下载成功/失败计数）、`gpu.hdLoaded`（已上传 HD 层数）；`gpu.hdLayers` 为配置的 HD 总层数。
+- 仅支持符合引擎受信任 gameplay 源码扫描约束的项目，使用固定本地导入和可选的项目内 Framework233 副本。不支持 3D、GLB、启用的粒子发射器或平台支付；分包支持普通分包与独立分包，资源支持远程 CDN（不支持远程代码）。原始本地包导出总量不得超过 16 MiB，这是本工具的保守预算，不等同于平台压缩后限额。
 - 只发布固定目录和文件，拒绝链接、非法路径与意外加载器。导出工程中包含生成代码和场景数据，不要把私钥、口令等写入游戏逻辑和场景。
 
 ## 验证

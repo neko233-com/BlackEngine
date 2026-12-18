@@ -6,8 +6,8 @@ import {pathToFileURL} from 'node:url';
 export const PLATFORMS = Object.freeze(['wechat', 'douyin']);
 export const MAX_SETTINGS_BYTES = 8192;
 export const PLATFORM_LIMITS = Object.freeze({
-  wechat: Object.freeze({mainMB: 4, totalMB: 30, packageMB: 30, defaultPackageMB: 4, defaultMaxPackages: 16, maxPackagesCap: 64}),
-  douyin: Object.freeze({mainMB: 4, totalMB: 20, packageMB: 20, defaultPackageMB: 4, defaultMaxPackages: 16, maxPackagesCap: 64})
+  wechat: Object.freeze({mainMB: 4, totalMB: 30, packageMB: 30, independentMB: 4, defaultPackageMB: 4, defaultMaxPackages: 16, maxPackagesCap: 64}),
+  douyin: Object.freeze({mainMB: 4, totalMB: 20, packageMB: 20, independentMB: 4, defaultPackageMB: 4, defaultMaxPackages: 16, maxPackagesCap: 64})
 });
 export const KEY_BITS = Object.freeze({
   J: 16, K: 32, L: 64, G: 128, U: 256,
@@ -21,6 +21,7 @@ const SETTING_FLAGS = [
 const TIMEOUT_KEYS = ['request', 'connectSocket', 'uploadFile', 'downloadFile'];
 const TOUCH_KEYS = ['tap', 'drag', 'menu', 'choice', 'zones'];
 const UI_KEYS = ['input', 'touch'];
+const REMOTE_ASSETS = ['atlas', 'audio', 'hd'];
 const ORIENTATIONS = Object.freeze({
   wechat: ['landscape', 'portrait', 'landscapeLeft', 'landscapeRight'],
   douyin: ['landscape', 'portrait']
@@ -240,20 +241,52 @@ function normalizeProjectConfig(value) {
   return out;
 }
 
+export function normalizeRemote(value) {
+  if (value === undefined || value === null) return null;
+  if (!plain(value) || !Object.keys(value).length) throw Error('Invalid remote setting');
+  for (const key of Object.keys(value)) {
+    if (!['baseUrl', 'cache', 'assets'].includes(key)) throw Error('Unknown remote setting: ' + key);
+  }
+  if (!own(value, 'baseUrl') || typeof value.baseUrl !== 'string' || value.baseUrl.length < 9 || value.baseUrl.length > 512)
+    throw Error('Invalid remote.baseUrl');
+  let url;
+  try { url = new URL(value.baseUrl); } catch { throw Error('Invalid remote.baseUrl'); }
+  if (url.protocol !== 'https:' || !url.hostname || url.username || url.password || url.search || url.hash)
+    throw Error('remote.baseUrl must be an https URL without query or fragment');
+  const baseUrl = value.baseUrl.replace(/\/+$/, '');
+  if (!/^https:\/\/[^/]+(?:\/[A-Za-z0-9._~-]+)*$/.test(baseUrl)) throw Error('Invalid remote.baseUrl path');
+  const out = {baseUrl, cache: true, assets: [...REMOTE_ASSETS]};
+  if (own(value, 'cache')) {
+    if (typeof value.cache !== 'boolean') throw Error('Invalid remote.cache');
+    out.cache = value.cache;
+  }
+  if (own(value, 'assets')) {
+    if (!Array.isArray(value.assets) || value.assets.length < 1 || value.assets.length > REMOTE_ASSETS.length)
+      throw Error('Invalid remote.assets');
+    const seen = new Set();
+    for (const asset of value.assets) {
+      if (!REMOTE_ASSETS.includes(asset) || seen.has(asset)) throw Error('Invalid remote.assets');
+      seen.add(asset);
+    }
+    out.assets = REMOTE_ASSETS.filter(asset => seen.has(asset));
+  }
+  return out;
+}
+
 export function normalizeSubpackages(value, platform) {
   if (!PLATFORMS.includes(platform)) throw Error('Unknown mini-game platform');
   const hard = PLATFORM_LIMITS[platform];
-  if (value === undefined || value === null) return {mode: 'auto', loading: 'lazy', prefetch: true};
+  if (value === undefined || value === null) return {mode: 'auto', loading: 'lazy', prefetch: true, independent: false};
   let raw;
   if (typeof value === 'string') raw = {mode: value};
   else if (plain(value)) raw = value;
   else throw Error('Invalid subpackages setting');
   if (!Object.keys(raw).length) throw Error('Invalid subpackages setting');
-  const allowed = ['mode', 'loading', 'prefetch', 'mainLimitMB', 'totalLimitMB', 'packageLimitMB', 'maxPackages'];
+  const allowed = ['mode', 'loading', 'prefetch', 'independent', 'mainLimitMB', 'totalLimitMB', 'packageLimitMB', 'maxPackages'];
   for (const key of Object.keys(raw)) {
     if (!allowed.includes(key)) throw Error('Unknown subpackages setting: ' + key);
   }
-  const out = {mode: 'auto', loading: 'lazy', prefetch: true};
+  const out = {mode: 'auto', loading: 'lazy', prefetch: true, independent: false};
   if (own(raw, 'mode')) {
     if (raw.mode !== 'auto' && raw.mode !== 'off') throw Error('Invalid subpackages.mode');
     out.mode = raw.mode;
@@ -265,6 +298,10 @@ export function normalizeSubpackages(value, platform) {
   if (own(raw, 'prefetch')) {
     if (typeof raw.prefetch !== 'boolean') throw Error('Invalid subpackages.prefetch');
     out.prefetch = raw.prefetch;
+  }
+  if (own(raw, 'independent')) {
+    if (typeof raw.independent !== 'boolean') throw Error('Invalid subpackages.independent');
+    out.independent = raw.independent;
   }
   for (const [key, hardMax] of [['mainLimitMB', hard.mainMB], ['totalLimitMB', hard.totalMB], ['packageLimitMB', hard.packageMB]]) {
     if (!own(raw, key)) continue;
@@ -288,7 +325,7 @@ export function subpackagePlanLimits(policy, platform) {
   if (!PLATFORMS.includes(platform)) throw Error('Unknown mini-game platform');
   const hard = PLATFORM_LIMITS[platform];
   const normalized = policy === undefined || policy === null
-    ? {mode: 'auto', loading: 'lazy', prefetch: true}
+    ? {mode: 'auto', loading: 'lazy', prefetch: true, independent: false}
     : normalizeSubpackages(policy, platform);
   const totalMB = normalized.totalLimitMB ?? hard.totalMB;
   const packageMB = normalized.packageLimitMB ?? Math.min(hard.defaultPackageMB, totalMB);
@@ -296,9 +333,11 @@ export function subpackagePlanLimits(policy, platform) {
     mode: normalized.mode,
     loading: normalized.loading,
     prefetch: normalized.prefetch,
+    independent: normalized.independent,
     mainBytes: Math.floor((normalized.mainLimitMB ?? hard.mainMB) * 1024 * 1024),
     totalBytes: Math.floor(totalMB * 1024 * 1024),
     packageBytes: Math.floor(packageMB * 1024 * 1024),
+    independentBytes: hard.independentMB * 1024 * 1024,
     maxPackages: normalized.maxPackages ?? hard.defaultMaxPackages
   };
 }
@@ -310,6 +349,7 @@ export function platformHardLimits(platform) {
     mainBytes: hard.mainMB * 1024 * 1024,
     totalBytes: hard.totalMB * 1024 * 1024,
     packageBytes: hard.packageMB * 1024 * 1024,
+    independentBytes: hard.independentMB * 1024 * 1024,
     maxPackages: hard.maxPackagesCap
   };
 }
@@ -318,8 +358,8 @@ function defaultProfile() {
   return {
     appid: null, title: null, backend: null, orientation: null,
     showStatusBar: null, resizable: null, networkTimeout: null,
-    projectConfig: null, ui: null, hd: true,
-    subpackages: {mode: 'auto', loading: 'lazy', prefetch: true}
+    projectConfig: null, ui: null, hd: true, remote: null,
+    subpackages: {mode: 'auto', loading: 'lazy', prefetch: true, independent: false}
   };
 }
 
@@ -338,7 +378,7 @@ export function resolveProfile(text, platform, defaults = {}) {
   else throw Error('Invalid ' + platform + ' settings: expected AppId string or object');
 
   const allowed = ['appid', 'title', 'backend', 'orientation', 'showStatusBar', 'resizable',
-    'networkTimeout', 'ui', 'hd', 'subpackages', ...(platform === 'wechat' ? ['projectConfig'] : [])];
+    'networkTimeout', 'ui', 'hd', 'remote', 'subpackages', ...(platform === 'wechat' ? ['projectConfig'] : [])];
   for (const key of Object.keys(source)) {
     if (key === 'projectConfig' && platform !== 'wechat') throw Error('projectConfig is only supported on wechat');
     if (!allowed.includes(key)) throw Error('Unknown ' + platform + ' setting: ' + key);
@@ -386,6 +426,7 @@ export function resolveProfile(text, platform, defaults = {}) {
     out.projectConfig = normalizeProjectConfig(source.projectConfig);
   }
   if (own(source, 'ui')) out.ui = normalizeUi(source.ui);
+  if (own(source, 'remote')) out.remote = normalizeRemote(source.remote);
   if (own(source, 'subpackages')) out.subpackages = normalizeSubpackages(source.subpackages, platform);
 
   return {
@@ -401,6 +442,7 @@ export function resolveProfile(text, platform, defaults = {}) {
     projectConfig: out.projectConfig,
     ui: out.ui,
     hd: out.hd,
+    remote: out.remote,
     subpackages: out.subpackages
   };
 }
@@ -423,6 +465,10 @@ export function buildPlatformFiles(input) {
   if (wx) project.compileType = 'game';
   if (projectConfig.libVersion !== undefined) project.libVersion = projectConfig.libVersion;
   if (appid) project.appid = appid;
+  if (input.remote !== undefined && input.remote !== null) {
+    normalizeRemote(input.remote);
+    project.packOptions = {ignore: [{type: 'folder', value: 'remote'}]};
+  }
 
   const orientation = input.orientation === undefined || input.orientation === null
     ? (width > height ? 'landscape' : 'portrait')
@@ -436,16 +482,20 @@ export function buildPlatformFiles(input) {
   }
   if (input.networkTimeout !== undefined && input.networkTimeout !== null)
     game.networkTimeout = normalizeNetworkTimeout(input.networkTimeout);
+  if (input.independent !== undefined && input.independent !== null && typeof input.independent !== 'boolean')
+    throw Error('Invalid independent subpackage setting');
   if (input.packages !== undefined && input.packages !== null) {
     if (!Array.isArray(input.packages) || input.packages.length > 64)
       throw Error('Invalid subpackage list');
     const seen = new Set();
-    if (input.packages.length) game.subpackages = input.packages.map(name => {
+    const entries = input.packages.map(name => {
       if (typeof name !== 'string' || !/^pkg[1-9][0-9]?$/.test(name) || seen.has(name))
         throw Error('Invalid subpackage name');
       seen.add(name);
       return {name, root: name + '/'};
     });
+    if (input.independent === true) entries.push({name: 'indep', root: 'indep/', independent: true});
+    if (entries.length) game.subpackages = entries;
   }
   return {project, game, orientation};
 }

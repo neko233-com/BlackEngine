@@ -840,3 +840,99 @@ test('lazy HD layer waits cover multi-layer frames and reject invalid tiles',asy
     bad.host.clean();
   }
 });
+
+
+test('remote CDN assets download, cache, retry and integrate with atlas, HD and audio',async()=>{
+  const calls={},urls=[],loading=[],hidden=[],files=new Set();
+  const {host,game,run}=fixture({load:path=>{
+    if(path.includes('sprites')) return pngHeader(512,512);
+    if(path.includes('.png')) return pngHeader(16,8);
+    if(path.includes('.wav')) return wavBytes();
+    throw Error('unexpected '+path);
+  }});
+  host.api.env={USER_DATA_PATH:'userdata'};
+  host.api.showLoading=o=>loading.push(o);
+  host.api.hideLoading=()=>hidden.push(1);
+  host.api.getFileSystemManager=()=>({
+    accessSync(path){if(!files.has(path)) throw Error('ENOENT');},
+    copyFileSync(from,to){files.add(to);}
+  });
+  host.api.downloadFile=({url,timeout,success,fail})=>{
+    urls.push({url,timeout});
+    calls[url]=(calls[url]||0)+1;
+    if(url.endsWith('hd/0.png') && calls[url]===1) { fail({errMsg:'timeout'}); return; }
+    const flat=url.split('/').slice(-2).join('_').replace(/[^A-Za-z0-9._-]/g,'_');
+    success({statusCode:200,tempFilePath:'tmp/'+flat});
+  };
+  game.batch=new Float32Array([.5,.5,1,1,4096,0,1,0]);
+  const app=await run({
+    backend:'webgpu',
+    atlas:'remote/assets/sprites.png',
+    hd:{width:16,height:8,files:['remote/assets/hd/0.png']},
+    audio:{2:'remote/assets/2.wav'},
+    remote:{baseUrl:'https://cdn.example.com/game',cache:true,assets:['atlas','audio','hd']}
+  });
+  assert.equal(loading.length,1);
+  assert.deepEqual({...loading[0]},{title:'加载中',mask:true});
+  assert.deepEqual(urls.map(u=>u.url),['https://cdn.example.com/game/assets/sprites.png']);
+  assert.equal(files.has('userdata/be_remote_assets_sprites.png'),true);
+  host.pump(0); // waits for remote HD layer before drawing
+  assert.equal(host.draws.length,0);
+  await flush();
+  host.pump(1);
+  assert.equal(host.draws.length,1);
+  assert.equal(hidden.length,1);
+  assert.equal(calls['https://cdn.example.com/game/assets/hd/0.png'],2); // retried once
+  assert.equal(files.has('userdata/be_remote_assets_hd_0.png'),true);
+  assert.equal(app.stats().gpu.hdLoaded,1);
+  host.touch('Start',780,80);host.touch('End',780,80);
+  await flush();
+  assert.equal(app.stats().audio.requested,1);
+  assert.deepEqual(host.played,['userdata/be_remote_assets_2.wav']);
+  assert.deepEqual(app.stats().remote,{downloads:3,errors:0});
+  app.close();host.clean();
+});
+
+test('remote configuration and missing assets fail before graphics',async()=>{
+  {
+    const {host,run}=fixture();
+    await assert.rejects(run({backend:'webgpu',remote:{baseUrl:'http://cdn.example.com'}}),/Invalid remote configuration/);
+    host.clean();
+  }
+  {
+    const {host,run}=fixture();
+    await assert.rejects(run({backend:'webgpu',atlas:'remote/assets/sprites.png'}),/Remote asset/);
+    host.clean();
+  }
+  {
+    const {host,run}=fixture();
+    host.api.downloadFile=({fail})=>fail({errMsg:'offline'});
+    await assert.rejects(run({backend:'webgpu',atlas:'remote/assets/sprites.png',
+      remote:{baseUrl:'https://cdn.example.com/game',cache:true,assets:['atlas']}}),/Cannot download remote\/assets\/sprites.png/);
+    host.clean();
+  }
+});
+
+
+test('remote RGBA atlas bytes download and read through the file system',async()=>{
+  const files=new Set();
+  const {host,run}=fixture({});
+  host.api.env={USER_DATA_PATH:'ud'};
+  host.api.downloadFile=({url,success})=>success({statusCode:200,tempFilePath:'tmp/'+url.split('/').pop()});
+  host.api.getFileSystemManager=()=>({
+    accessSync(path){if(!files.has(path)) throw Error('ENOENT');},
+    copyFileSync(from,to){files.add(to);},
+    readFile({filePath,success,fail}){
+      if(filePath!=='ud/be_remote_assets_sprites.bin') { fail(Error('missing')); return; }
+      success({data:new ArrayBuffer(512*512*4)});
+    }
+  });
+  const app=await run({backend:'webgpu',atlas:'remote/assets/sprites.png',
+    atlasBytes:'remote/assets/sprites.bin',
+    remote:{baseUrl:'https://cdn.example.com/g',cache:true,assets:['atlas']}});
+  host.pump(0);
+  assert.equal(host.draws.length,1);
+  assert.equal(files.has('ud/be_remote_assets_sprites.bin'),true);
+  assert.deepEqual(app.stats().remote,{downloads:1,errors:0});
+  app.close();host.clean();
+});

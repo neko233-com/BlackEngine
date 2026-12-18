@@ -259,3 +259,64 @@ test('assemble rejects invalid policy before publishing and honors hd=false', ()
     rmSync(douyinBad.root, {recursive: true, force: true});
   }
 });
+
+test('remote CDN assets move out of package budget and publish upload files', () => {
+  const fixture = stageDir({
+    remote: {baseUrl: 'https://cdn.example.com/game/'},
+    subpackages: {mode: 'auto', independent: true, loading: 'lazy', prefetch: true}
+  });
+  try {
+    const summary = assemble(fixture.stage, fixture.out);
+    assert.equal(summary.independent, true);
+    assert.equal(summary.subpackages, 0);
+    assert(summary.remoteBytes > 1024 * 1024);
+    assert(summary.bytes < 1024 * 1024);
+    assert.equal(existsSync(join(fixture.out, 'remote', 'assets', 'sprites.png')), true);
+    assert.equal(existsSync(join(fixture.out, 'remote', 'assets', 'sprites.bin')), true);
+    assert.equal(existsSync(join(fixture.out, 'indep', 'game.js')), true);
+    assert.equal(existsSync(join(fixture.out, 'indep', 'assets', 'sprites.png')), false);
+    assert.equal(existsSync(join(fixture.out, 'indep', 'assets', 'main.scene.json')), true);
+    const project = JSON.parse(readFileSync(join(fixture.out, 'project.config.json'), 'utf8'));
+    assert.deepEqual(project.packOptions, {ignore: [{type: 'folder', value: 'remote'}]});
+    const game = JSON.parse(readFileSync(join(fixture.out, 'game.json'), 'utf8'));
+    assert.deepEqual(game.subpackages, [{name: 'indep', root: 'indep/', independent: true}]);
+    const entry = readFileSync(join(fixture.out, 'game.js'), 'utf8');
+    const config = JSON.parse(entry.match(/^const config=(.+);$/m)[1]);
+    assert.equal(config.atlas, 'remote/assets/sprites.png');
+    assert.equal(config.atlasBytes, 'remote/assets/sprites.bin');
+    assert.deepEqual(config.remote, {
+      baseUrl: 'https://cdn.example.com/game', cache: true, assets: ['atlas', 'audio', 'hd']
+    });
+    assert.equal(config.subpackages, undefined);
+    const indep = readFileSync(join(fixture.out, 'indep', 'game.js'), 'utf8');
+    const indepConfig = JSON.parse(indep.match(/^const config=(.+);$/m)[1]);
+    assert.equal(indepConfig.atlas, 'remote/assets/sprites.png');
+    assert.equal(indepConfig.subpackages, undefined);
+    assert.deepEqual(inspect(fixture.out, 'wechat'), summary);
+    // Any drift between the independent copy and main package is rejected.
+    const target = join(fixture.out, 'indep', 'gameplay.js');
+    const original = readFileSync(target);
+    writeFileSync(target, Buffer.concat([original, Buffer.from('\n')]));
+    assert.throws(() => inspect(fixture.out, 'wechat'), /Independent resource drift|Independent gameplay drift/);
+    writeFileSync(target, original);
+    // Remote staging files must match the local atlas pair.
+    const remote = join(fixture.out, 'remote', 'assets', 'sprites.bin');
+    const bin = readFileSync(remote);
+    bin[0] ^= 0xff;
+    writeFileSync(remote, bin);
+    assert.throws(() => inspect(fixture.out, 'wechat'), /RGBA atlas mismatch/);
+  } finally {
+    rmSync(fixture.root, {recursive: true, force: true});
+  }
+});
+
+test('independent subpackage rejects local payloads over the 4 MiB cap without publishing', () => {
+  const fixture = stageDir({subpackages: {mode: 'auto', independent: true, mainLimitMB: 1, packageLimitMB: 4}});
+  writeFileSync(join(fixture.stage, 'gameplay.js'), gameplay + '\n//' + 'z'.repeat(3.2 * 1024 * 1024) + '\n');
+  try {
+    assert.throws(() => assemble(fixture.stage, fixture.out), /independent package .* exceeds .* limit/);
+    assert.deepEqual(readdirSync(fixture.out), []);
+  } finally {
+    rmSync(fixture.root, {recursive: true, force: true});
+  }
+});

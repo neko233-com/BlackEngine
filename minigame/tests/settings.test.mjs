@@ -17,7 +17,7 @@ test('legacy string AppIds keep canonical output unchanged', () => {
   assert.equal(resolved.orientation, 'landscape');
   assert.equal(resolved.hd, true);
   assert.equal(resolved.ui, null);
-  assert.deepEqual(resolved.subpackages, {mode: 'auto', loading: 'lazy', prefetch: true});
+  assert.deepEqual(resolved.subpackages, {mode: 'auto', loading: 'lazy', prefetch: true, independent: false});
   const files = buildPlatformFiles({platform: 'wechat', title: base.title, width: 1920, height: 1080, appid: wxId});
   assert.deepEqual(files.project, {projectname: base.title, setting: {es6: false}, compileType: 'game', appid: wxId});
   assert.deepEqual(files.game, {deviceOrientation: 'landscape'});
@@ -70,7 +70,8 @@ test('rich platform profile canonicalizes every supported parameter', () => {
       }
     },
     hd: false,
-    subpackages: {mode: 'auto', loading: 'lazy', prefetch: true}
+    remote: null,
+    subpackages: {mode: 'auto', loading: 'lazy', prefetch: true, independent: false}
   });
   const files = buildPlatformFiles({platform: 'wechat', ...resolved, packages: ['pkg1', 'pkg2']});
   assert.deepEqual(Object.keys(files.project), ['projectname', 'setting', 'compileType', 'libVersion', 'appid']);
@@ -147,14 +148,15 @@ test('ui touch policy validates input, flags, choices and zone geometry', () => 
 
 test('subpackage policy validates platform limits and canonicalizes targets', () => {
   assert.deepEqual(resolveProfile('{"wechat":{"subpackages":"off"}}', 'wechat', base).subpackages,
-    {mode: 'off', loading: 'lazy', prefetch: true});
+    {mode: 'off', loading: 'lazy', prefetch: true, independent: false});
   assert.deepEqual(resolveProfile('{"wechat":{"subpackages":{"mode":"auto","loading":"eager","prefetch":false,"mainLimitMB":3,"totalLimitMB":25,"packageLimitMB":2,"maxPackages":8}}}', 'wechat', base).subpackages,
-    {mode: 'auto', loading: 'eager', prefetch: false, mainLimitMB: 3, totalLimitMB: 25, packageLimitMB: 2, maxPackages: 8});
+    {mode: 'auto', loading: 'eager', prefetch: false, independent: false, mainLimitMB: 3, totalLimitMB: 25, packageLimitMB: 2, maxPackages: 8});
   assert.equal(resolveProfile('{"douyin":{"subpackages":{"totalLimitMB":20}}}', 'douyin', base).subpackages.totalLimitMB, 20);
   rejects('{"wechat":{"subpackages":{}}}', 'wechat', base, /subpackages/);
   rejects('{"wechat":{"subpackages":{"mode":"manual"}}}', 'wechat', base, /subpackages\.mode/);
   rejects('{"wechat":{"subpackages":{"loading":"lazyish"}}}', 'wechat', base, /subpackages\.loading/);
   rejects('{"wechat":{"subpackages":{"prefetch":"yes"}}}', 'wechat', base, /subpackages\.prefetch/);
+  rejects('{"wechat":{"subpackages":{"independent":"yes"}}}', 'wechat', base, /subpackages\.independent/);
   rejects('{"wechat":{"subpackages":{"extra":1}}}', 'wechat', base, /Unknown subpackages/);
   rejects('{"wechat":{"subpackages":{"mainLimitMB":5}}}', 'wechat', base, /mainLimitMB.*limit/);
   rejects('{"wechat":{"subpackages":{"totalLimitMB":31}}}', 'wechat', base, /totalLimitMB.*limit/);
@@ -183,4 +185,41 @@ test('CLI overrides fail on conflict and win when the profile omits them', () =>
   assert.equal(resolveProfile('{}', 'wechat', {...base, backend: 'webgl2'}).backend, 'webgl2');
   assert.equal(resolveProfile('{}', 'douyin', base).backend, 'webgpu');
   rejects('{}', 'douyin', {...base, backend: 'webgl2'}, /Douyin requires WebGPU/);
+});
+
+test('remote CDN and independent subpackage profiles validate and canonicalize', () => {
+  const resolved = resolveProfile(JSON.stringify({wechat: {
+    remote: {baseUrl: 'https://cdn.example.com/game/', assets: ['hd', 'atlas']},
+    subpackages: {independent: true, loading: 'eager'}
+  }}), 'wechat', base);
+  assert.deepEqual(resolved.remote, {
+    baseUrl: 'https://cdn.example.com/game', cache: true, assets: ['atlas', 'hd']
+  });
+  assert.equal(resolved.subpackages.independent, true);
+  assert.equal(resolved.subpackages.loading, 'eager');
+  const files = buildPlatformFiles({platform: 'wechat', title: base.title, width: 1920, height: 1080,
+    remote: resolved.remote, packages: ['pkg1'], independent: true});
+  assert.deepEqual(files.project.packOptions, {ignore: [{type: 'folder', value: 'remote'}]});
+  assert.deepEqual(files.game.subpackages, [
+    {name: 'pkg1', root: 'pkg1/'}, {name: 'indep', root: 'indep/', independent: true}
+  ]);
+  const only = buildPlatformFiles({platform: 'wechat', title: base.title, width: 1920, height: 1080,
+    packages: [], independent: true});
+  assert.deepEqual(only.game.subpackages, [{name: 'indep', root: 'indep/', independent: true}]);
+  for (const remote of [
+    {}, {baseUrl: 'http://cdn.example.com/game'}, {baseUrl: 'https://u:p@cdn.example.com/x'},
+    {baseUrl: 'https://cdn.example.com/x?y=1'}, {baseUrl: 'https://cdn.example.com/x#y'},
+    {baseUrl: 'https://cdn.example.com/a b'}, {baseUrl: 'not a url'},
+    {baseUrl: 'https://cdn.example.com/game', cache: 'yes'},
+    {baseUrl: 'https://cdn.example.com/game', assets: []},
+    {baseUrl: 'https://cdn.example.com/game', assets: ['atlas', 'atlas']},
+    {baseUrl: 'https://cdn.example.com/game', assets: ['scene']},
+    {baseUrl: 'https://cdn.example.com/game', extra: true}
+  ]) {
+    rejects(JSON.stringify({wechat: {remote}}), 'wechat', base, /remote/);
+  }
+  assert.equal(resolveProfile(JSON.stringify({douyin: {subpackages: {independent: true}}}), 'douyin', base).subpackages.independent, true);
+  assert.equal(subpackagePlanLimits({independent: true}, 'wechat').independent, true);
+  assert.equal(subpackagePlanLimits({independent: true}, 'wechat').independentBytes, 4 * 1024 * 1024);
+  assert.equal(platformHardLimits('douyin').independentBytes, 4 * 1024 * 1024);
 });

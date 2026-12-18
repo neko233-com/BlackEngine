@@ -8,6 +8,92 @@ function pkgOf(path) {
   const match=typeof path==='string' ? /^(pkg[1-9][0-9]?)\//.exec(path) : null;
   return match ? match[1] : null;
 }
+function isRemote(path) {
+  return typeof path==='string' && path.startsWith('remote/');
+}
+function validateRemote(remote) {
+  if (remote===undefined || remote===null) return null;
+  if (typeof remote!=='object' || Array.isArray(remote) || Object.keys(remote).length!==3 ||
+      typeof remote.baseUrl!=='string' || !/^https:\/\/[^/]+(?:\/[A-Za-z0-9._~-]+)*$/.test(remote.baseUrl) ||
+      typeof remote.cache!=='boolean' || !Array.isArray(remote.assets) || remote.assets.length<1 ||
+      remote.assets.length>3 || !remote.assets.every(a=>a==='atlas'||a==='audio'||a==='hd') ||
+      new Set(remote.assets).size!==remote.assets.length)
+    throw Error('Invalid remote configuration');
+  return remote;
+}
+function createRemote(api,remote) {
+  const pending=new Map();
+  let downloads=0,errors=0;
+  const userData=api.env && typeof api.env.USER_DATA_PATH==='string' ? api.env.USER_DATA_PATH : '';
+  function cachePath(path) {
+    if (!userData) return null;
+    return userData+'/be_remote_'+path.slice(7).replace(/[^A-Za-z0-9._-]/g,'_');
+  }
+  function exists(path) {
+    if (!path || typeof api.getFileSystemManager!=='function') return false;
+    const fs=api.getFileSystemManager();
+    if (!fs || typeof fs.accessSync!=='function') return false;
+    try { fs.accessSync(path); return true; } catch (error) { return false; }
+  }
+  function download(path) {
+    const url=remote.baseUrl+'/'+path.slice(7);
+    return new Promise((resolve,reject)=>{
+      let attempts=0,settled=false;
+      function attempt() {
+        attempts++;
+        let called=false;
+        const fail=error=>{
+          if (considered() || settled) return;
+          called=true;
+          if (attempts<2) { attempt(); return; }
+          settled=true; errors++;
+          reject(Error('Cannot download '+path+': '+String(error&&(error.errMsg||error.message||error)||'failed')));
+        };
+        const considered=()=>called;
+        try {
+          api.downloadFile({
+            url,timeout:15000,
+            success(res){
+              if (considered() || settled) return;
+              called=true;
+              if (!res || (res.statusCode!==undefined && res.statusCode!==200) || typeof res.tempFilePath!=='string' || !res.tempFilePath) {
+                if (attempts<2) { attempt(); return; }
+                settled=true; errors++;
+                reject(Error('Cannot download '+path+': HTTP '+String(res&&res.statusCode)));
+                return;
+              }
+              settled=true; downloads++;
+              resolve(res.tempFilePath);
+            },
+            fail(error){ fail(error); }
+          });
+        } catch (error) { fail(error); }
+      }
+      attempt();
+    });
+  }
+  function materialize(path) {
+    if (!isRemote(path)) return Promise.resolve(path);
+    if (!remote) return Promise.reject(Error('Remote asset without remote configuration: '+path));
+    if (typeof api.downloadFile!=='function') return Promise.reject(Error('Mini-game downloadFile unavailable'));
+    if (pending.has(path)) return pending.get(path);
+    const dest=remote.cache ? cachePath(path) : null;
+    if (dest && exists(dest)) return Promise.resolve(dest);
+    const task=download(path).then(temp=>{
+      if (!dest) return temp;
+      try {
+        const fs=typeof api.getFileSystemManager==='function' ? api.getFileSystemManager() : null;
+        if (fs && typeof fs.copyFileSync==='function') {
+          try { fs.copyFileSync(temp,dest); if (exists(dest)) return dest; } catch (error) {}
+        }
+      } catch (error) {}
+      return temp;
+    }).then(value=>{ pending.delete(path); return value; },error=>{ pending.delete(path); throw error; });
+    pending.set(path,task);
+    return task;
+  }
+  return {materialize,stats(){return {downloads,errors};}};
+}
 function loadImage(api,path,width,height,label) {
   return new Promise((resolve,reject)=>{
     const image=api.createImage();
@@ -57,7 +143,7 @@ function validateHd(hd) {
       hd.files.length<1 || hd.files.length>64)
     throw Error('Invalid HD layer table');
   hd.files.forEach((file,index)=>{
-    const match=typeof file==='string' ? /^(?:pkg[1-9][0-9]?\/)?assets\/hd\/([0-9]+)\.(png|jpg)$/.exec(file) : null;
+    const match=typeof file==='string' ? /^(?:(?:pkg[1-9][0-9]?|remote|indep)\/)?assets\/hd\/([0-9]+)\.(png|jpg)$/.exec(file) : null;
     if (!match || match[1]!==String(index))
       throw Error('Invalid HD layer path: '+file);
   });
@@ -71,24 +157,26 @@ async function loadHd(api,hd) {
   return {width:hd.width,height:hd.height,layers:images.length,images};
 }
 
-function readAtlas(api,config) {
-  if (!config.atlasBytes || typeof api.getFileSystemManager!=='function')
-    return loadAtlas(api,config.atlas);
+async function readAtlas(api,config,resolvePath) {
+  if (!config.atlasBytes || typeof api.getFileSystemManager!=='function') {
+    const path=resolvePath ? await resolvePath(config.atlas) : config.atlas;
+    return loadAtlas(api,path);
+  }
+  const filePath=resolvePath ? await resolvePath(config.atlasBytes) : config.atlasBytes;
   return new Promise((resolve,reject)=>{
-    const filePath=config.atlasBytes;
     api.getFileSystemManager().readFile({
       filePath,
       success({data}) {
         if (Object.prototype.toString.call(data)!=='[object ArrayBuffer]' || data.byteLength!==512*512*4)
-          return reject(Error('Invalid RGBA atlas: '+filePath));
+          return reject(Error('Invalid RGBA atlas: '+config.atlasBytes));
         resolve(new Uint8Array(data));
       },
-      fail:()=>reject(Error('Cannot read sprite atlas: '+filePath))
+      fail:()=>reject(Error('Cannot read sprite atlas: '+config.atlasBytes))
     });
   });
 }
 
-function sounds(api,bank,loader) {
+function sounds(api,bank,loader,materialize) {
   const voices=new Map();
   let played=0,failed=0,disposed=false;
   function report(error) {
@@ -112,6 +200,13 @@ function sounds(api,bank,loader) {
     play(id) {
       if (!bank || !bank[id]) return;
       const path=bank[id], pkg=pkgOf(path);
+      if (isRemote(path)) {
+        let pending;
+        try { pending=materialize ? materialize(path) : Promise.reject(Error('Remote asset without resolver')); }
+        catch (error) { report(error); return; }
+        Promise.resolve(pending).then(local=>playNow(id,local),report);
+        return;
+      }
       if (!pkg || !loader || typeof loader.load!=='function' ||
           (typeof loader.isLoaded==='function' && loader.isLoaded(pkg))) {
         playNow(id,path);
@@ -248,18 +343,29 @@ async function start(api,game,config,createWebGL2,loader) {
   for (const method of ['_BEGameInit','_BEGameCreate','_BEGameFrame','_BEGameSprites','_BEGameDestroy','_malloc','_free'])
     if (typeof game[method]!=='function') throw Error('Missing Wang sprite ABI: '+method);
 
-  const audio=sounds(api,config.audio,loader), pose=new Float32Array(68);
+  const remoteConfig=validateRemote(config.remote);
+  const remoteIO=createRemote(api,remoteConfig);
+  const materializeRemote=remoteIO.materialize;
+  const audio=sounds(api,config.audio,loader,materializeRemote), pose=new Float32Array(68);
   const removals=[];
   let hidden=false,closed=false,ready=false,instance=0,ptr=0,renderer,view;
   let request=null,last,carry=0,frames=0,count=0,buttons=0,drag,held=0,pending=0;
   let zoneTouches=new Map(),zoneHeld=0,firstDrawn=false;
-  let failure='',backend='webgpu',fallbackReason='';
+  let failure='',backend='webgpu',fallbackReason='',overlayShown=false;
   const hdLoaded=new Set();
   const hdState=hdTable ? {width:hdTable.width,height:hdTable.height,files:hdTable.files,
     pending:new Map(),warm:new Set()} : null;
   let hdUploadChain=Promise.resolve();
+  function showLoading() {
+    if (loader || overlayShown || typeof api.showLoading!=='function') return;
+    try { api.showLoading({title:'加载中',mask:true}); overlayShown=true; } catch (error) {}
+  }
   function hideLoading() {
-    if (loader && typeof loader.hide==='function') { try { loader.hide(); } catch (error) {} }
+    if (loader && typeof loader.hide==='function') { try { loader.hide(); } catch (error) {} return; }
+    if (overlayShown) {
+      overlayShown=false;
+      if (typeof api.hideLoading==='function') { try { api.hideLoading(); } catch (error) {} }
+    }
   }
   function ensurePackage(path) {
     const name=pkgOf(path);
@@ -273,7 +379,8 @@ async function start(api,game,config,createWebGL2,loader) {
     const task=(async()=>{
       const path=hdState.files[index];
       await ensurePackage(path);
-      const image=await loadImage(api,path,hdState.width,hdState.height,'HD layer');
+      const source=await materializeRemote(path);
+      const image=await loadImage(api,source,hdState.width,hdState.height,'HD layer');
       await uploadHdLayer(index,image);
       hdLoaded.add(index);
     })().then(value=>{
@@ -377,7 +484,8 @@ async function start(api,game,config,createWebGL2,loader) {
     return {backend,requested,fallbackReason,gpu:renderer?renderer.stats():null,
       frames,buttons,hidden,closed,failure,sprites:count,pose:Array.from(pose.subarray(0,19)),
       viewport:Object.assign({},view),audio:audio.stats(),
-      packages:loader?{loaded:(typeof loader.loaded==='function'?loader.loaded():[]),total:loader.packages.slice()}:null};
+      packages:loader?{loaded:(typeof loader.loaded==='function'?loader.loaded():[]),total:loader.packages.slice()}:null,
+      remote:remoteConfig?remoteIO.stats():null};
   }
   function touch(event,phase) {
     if (hidden || !ready || closed) return;
@@ -493,13 +601,14 @@ async function start(api,game,config,createWebGL2,loader) {
 
   try {
     const canvas=api.createCanvas();
+    if (remoteConfig) showLoading();
     listen('Hide',pause); listen('Show',resume);
     listen('TouchStart',e=>touch(e,'start')); listen('TouchMove',e=>touch(e,'move'));
     listen('TouchEnd',e=>touch(e,'end')); listen('TouchCancel',e=>touch(e,'cancel'));
     if (api.onWindowResize && api.offWindowResize) listen('WindowResize',resize);
     await ensurePackage(config.atlasBytes || config.atlas);
     if (config.atlasBytes && config.atlas !== config.atlasBytes) await ensurePackage(config.atlas);
-    const image=await readAtlas(api,config);
+    const image=await readAtlas(api,config,materializeRemote);
     function stop(error) {
       if (closed) return;
       failure=String(error);

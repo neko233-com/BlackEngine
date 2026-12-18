@@ -136,7 +136,7 @@ try {
         throw 'HD layers need a cooked mini-game pack: create assets/hd/mini/manifest.json (be.hdmini/1 PNG/JPEG layers) first'
     }
     $options=[ordered]@{platform=$Platform;backend=$GraphicsBackend;appid=$AppId;title=$profile['title'];width=$profile['width'];height=$profile['height'];post=$post}
-    foreach ($key in 'orientation','showStatusBar','resizable','networkTimeout','projectConfig','ui','subpackages') {
+    foreach ($key in 'orientation','showStatusBar','resizable','networkTimeout','projectConfig','ui','remote','subpackages') {
         $value=$profile[$key]
         if ($null -ne $value) { $options[$key]=$value }
     }

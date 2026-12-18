@@ -7,7 +7,7 @@ import {crc32, deflateSync} from 'node:zlib';
 import {createHash} from 'node:crypto';
 import {fromPng} from '../tools/texture-import.mjs';
 import {decodeBank} from '../web/audio.mjs';
-import {buildPlatformFiles, normalizeUi, subpackagePlanLimits, platformHardLimits} from './settings.mjs';
+import {buildPlatformFiles, normalizeUi, normalizeRemote, subpackagePlanLimits, platformHardLimits} from './settings.mjs';
 import postFX from './runtime/post.js';
 
 const budget = 16 * 1024 * 1024; // Engine policy, conservative raw size before IDE processing.
@@ -28,7 +28,8 @@ function options(opts) {
   const {platform} = opts;
   check(platform === 'wechat' || platform === 'douyin', 'Unknown mini-game platform');
   if (opts.hd !== undefined && opts.hd !== null && typeof opts.hd !== 'boolean') throw Error('Invalid hd setting');
-  const {project, game} = buildPlatformFiles(opts);
+  if (opts.remote !== undefined && opts.remote !== null) normalizeRemote(opts.remote);
+  const {project, game} = buildPlatformFiles({...opts, independent: opts.independent === true});
   return {project, game};
 }
 
@@ -96,6 +97,10 @@ const packageOf = path => {
   const match=/^(pkg[1-9][0-9]?)\//.exec(path);
   return match ? match[1] : null;
 };
+const isRemotePath = path => typeof path==='string' && path.startsWith('remote/');
+const isIndepPath = path => typeof path==='string' && path.startsWith('indep/');
+const stripPackagePath = path => path.replace(/^pkg[1-9][0-9]?\//,'');
+const relocalize = path => isRemotePath(path) ? path : 'indep/'+stripPackagePath(path);
 function hdConfig(hd) {
   check(hd && typeof hd==='object' && !Array.isArray(hd) && Object.keys(hd).length===3 &&
     Object.prototype.hasOwnProperty.call(hd,'width') && Object.prototype.hasOwnProperty.call(hd,'height') &&
@@ -103,7 +108,7 @@ function hdConfig(hd) {
   for (const side of [hd.width,hd.height]) check(Number.isInteger(side) && side>=8 && side<=4096,'Invalid HD layer size');
   check(Array.isArray(hd.files) && hd.files.length>=1 && hd.files.length<=64,'Invalid HD layer count');
   const files=hd.files.map((path,index)=>{
-    const match=typeof path==='string' ? /^(?:pkg[1-9][0-9]?\/)?assets\/hd\/([0-9]+)\.(png|jpg)$/.exec(path) : null;
+    const match=typeof path==='string' ? /^(?:(?:pkg[1-9][0-9]?|remote|indep)\/)?assets\/hd\/([0-9]+)\.(png|jpg)$/.exec(path) : null;
     check(match && match[1]===String(index),'Invalid HD layer path');
     return path;
   });
@@ -122,21 +127,22 @@ function normalizeSubpackageMeta(meta) {
   check(typeof meta.prefetch==='boolean','Invalid subpackage metadata');
   return {core:[...meta.core],loading:meta.loading,prefetch:meta.prefetch};
 }
-function gameConfig({platform,width,height,post=null,backend=platform==='wechat'?'auto':'webgpu',ui=null},audio={},hd=null,paths={},subpackages=null) {
+function gameConfig({platform,width,height,post=null,backend=platform==='wechat'?'auto':'webgpu',ui=null},audio={},hd=null,paths={},subpackages=null,remote=null) {
   const actualBackend=backend===null||backend===undefined ? (platform==='wechat'?'auto':'webgpu') : backend;
   check(actualBackend==='webgpu' || (platform==='wechat' && ['auto','webgl2'].includes(actualBackend)),
     'Unsupported mini-game host backend');
   const atlas=paths.atlas===undefined ? 'assets/sprites.png' : paths.atlas;
   const atlasBytes=paths.atlasBytes===undefined ? 'assets/sprites.bin' : paths.atlasBytes;
-  check(typeof atlas==='string' && /^(?:pkg[1-9][0-9]?\/)?assets\/sprites\.png$/.test(atlas),
+  check(typeof atlas==='string' && /^(?:(?:pkg[1-9][0-9]?|remote|indep)\/)?assets\/sprites\.png$/.test(atlas),
     'Invalid atlas resource references');
-  check(typeof atlasBytes==='string' && /^(?:pkg[1-9][0-9]?\/)?assets\/sprites\.bin$/.test(atlasBytes),
+  check(typeof atlasBytes==='string' && /^(?:(?:pkg[1-9][0-9]?|remote|indep)\/)?assets\/sprites\.bin$/.test(atlasBytes),
     'Invalid atlas resource references');
   const config={width,height,backend:actualBackend,atlas,atlasBytes,audio,
     post:post===null ? null : postFX.validatePost(post)};
   const uiPolicy=normalizeUi(ui);
   if (uiPolicy !== null) config.ui=uiPolicy;
   if (hd!==null) config.hd=hdConfig(hd);
+  if (remote!==null && remote!==undefined) config.remote=normalizeRemote(remote);
   if (subpackages!==null && subpackages!==undefined) config.subpackages=normalizeSubpackageMeta(subpackages);
   return config;
 }
@@ -271,7 +277,7 @@ export function inspect(dir,platform) {
   check(platform==='wechat' || platform==='douyin','Unknown mini-game platform');
   const root=lstatSync(dir);
   check(root.isDirectory() && !root.isSymbolicLink(),'Expected plain directory: '+dir);
-  let bytes=0,files=0;
+  let bytes=0,files=0,indepBytes=0,remoteBytes=0;
   const hash=createHash('sha256');
   const loaded=new Map();
   function load(name) {
@@ -279,9 +285,14 @@ export function inspect(dir,platform) {
       !name.split('/').includes('..'),'Invalid package path: '+name);
     check(!loaded.has(name),'Duplicate package file: '+name);
     const data=read(join(dir,name));
-    loaded.set(name,data.length);
-    bytes+=data.length;
-    check(bytes<=budget,'Mini-game export exceeds 16 MiB raw budget');
+    loaded.set(name,data);
+    if (isRemotePath(name)) {
+      remoteBytes+=data.length;
+    } else {
+      bytes+=data.length;
+      check(bytes<=budget,'Mini-game export exceeds 16 MiB raw budget');
+      if (isIndepPath(name)) indepBytes+=data.length;
+    }
     files++;
     hash.update(name+':'+data.length+':').update(data);
     return data;
@@ -302,14 +313,22 @@ export function inspect(dir,platform) {
   const gameMeta=JSON.parse(gameMetadata);
   check(projectMeta && typeof projectMeta==='object' && !Array.isArray(projectMeta),'Invalid project configuration');
   check(gameMeta && typeof gameMeta==='object' && !Array.isArray(gameMeta),'Invalid game configuration');
-  let packages=[];
+  const packages=[];
+  let independent=false;
   if (gameMeta.subpackages!==undefined) {
     check(Array.isArray(gameMeta.subpackages) && gameMeta.subpackages.length>=1 && gameMeta.subpackages.length<=64,
       'Invalid game configuration');
-    packages=gameMeta.subpackages.map(p=>{
-      check(p && typeof p==='object' && !Array.isArray(p) && Object.keys(p).length===2 &&
+    gameMeta.subpackages.forEach((p,index)=>{
+      check(p && typeof p==='object' && !Array.isArray(p),'Invalid game configuration');
+      if (p.independent===true) {
+        check(!independent && p.name==='indep' && p.root==='indep/' && Object.keys(p).length===3 &&
+          index===gameMeta.subpackages.length-1,'Invalid game configuration');
+        independent=true;
+        return;
+      }
+      check(!independent && Object.keys(p).length===2 &&
         typeof p.name==='string' && /^pkg[1-9][0-9]?$/.test(p.name) && p.root===p.name+'/','Invalid game configuration');
-      return p.name;
+      packages.push(p.name);
     });
     check(new Set(packages).size===packages.length,'Invalid game configuration');
   }
@@ -325,7 +344,7 @@ export function inspect(dir,platform) {
     hd===undefined ? null : hd,
     {atlas:parsed.atlas===undefined ? 'assets/sprites.png' : parsed.atlas,
      atlasBytes:parsed.atlasBytes===undefined ? 'assets/sprites.bin' : parsed.atlasBytes},
-    parsed.subpackages);
+    parsed.subpackages,parsed.remote);
   if (!packages.length) {
     check(parsed.subpackages===undefined,'Unexpected subpackage metadata');
   } else {
@@ -344,7 +363,8 @@ export function inspect(dir,platform) {
     : undefined;
   const {game,project}=options({platform,title:projectMeta.projectname,appid:projectMeta.appid,
     width,height,orientation:gameMeta.deviceOrientation,showStatusBar:gameMeta.showStatusBar,
-    resizable:gameMeta.resizable,networkTimeout:gameMeta.networkTimeout,projectConfig,packages});
+    resizable:gameMeta.resizable,networkTimeout:gameMeta.networkTimeout,projectConfig,packages,independent,
+    remote:parsed.remote});
   check(metadata===json(project) && gameMetadata===json(game),'Invalid project/game configuration');
   const gl=config.backend!=='webgpu';
   if (gl) check(script('webgl2.js')===glModule(),'Unexpected runtime: webgl2.js');
@@ -352,13 +372,24 @@ export function inspect(dir,platform) {
     check(script(name)===utf8.decode(read(join(runtime,name))), 'Unexpected runtime: '+name);
   }
   const code=script(gameplayPath);
+  const gameplayData=loaded.get(gameplayPath);
   for (const symbol of ['createBlackEngineGame','_BEGameInit','_BEGameCreate','_BEGameFrame','_BEGameSprites','_BEGameDestroy','HEAPF32']) {
     check(code.includes(symbol),'Missing gameplay symbol: '+symbol);
   }
   check(!/\b(?:require|eval|import)\s*\(|\bnew\s+Function\s*\(/.test(code),'External or dynamic loader in generated gameplay');
   const expected=new Set(['project.config.json','game.json','game.js',...hosts,gameplayPath]);
   if (gl) expected.add('webgl2.js');
-  function registered(path,label) {
+  const remoteFiles=new Set();
+  function register(path,label) {
+    check(typeof path==='string' && path && !path.startsWith('/') && !path.includes('\\') &&
+      !path.split('/').includes('..'),label);
+    if (isRemotePath(path)) {
+      check(config.remote,label);
+      check(/^remote\/assets\/(?:sprites\.(?:png|bin)|[1-9][0-9]{0,4}\.wav|hd\/[0-9]+\.(?:png|jpg))$/.test(path),label);
+      remoteFiles.add(path);
+      return;
+    }
+    check(!isIndepPath(path),label);
     const pkg=packageOf(path);
     check(!pkg || packages.includes(pkg),label);
     expected.add(path);
@@ -366,18 +397,18 @@ export function inspect(dir,platform) {
   check(audio && typeof audio==='object' && !Array.isArray(audio) && Object.keys(audio).length<=64, 'Invalid audio table');
   for (const [id,path] of Object.entries(audio)) {
     check(/^[1-9][0-9]{0,4}$/.test(id) && Number(id)<=65535 && typeof path==='string' &&
-      new RegExp('^(?:pkg[1-9][0-9]?\\/)?assets/'+id+'\\.wav$').test(path),'Invalid cue reference');
-    registered(path,'Invalid cue reference');
+      new RegExp('^(?:(?:pkg[1-9][0-9]?|remote|indep)\\/)?assets/'+id+'\\.wav$').test(path),'Invalid cue reference');
+    register(path,'Invalid cue reference');
     const clip=load(path);
     check(clip.length>=48 && clip.length%4===0 && waveHeader(clip.length-44).equals(clip.subarray(0,44)), 'Invalid WAV cue: '+id);
   }
   const scenePath='assets/main.scene.json';
-  registered(scenePath,'Invalid scene reference');
+  register(scenePath,'Invalid scene reference');
   const scene=JSON.parse(utf8.decode(load(scenePath)));
   check(scene?.format==='be.scene/1' && scene.nodes?.length>0, 'Missing main scene');
   if (config.hd) {
     for (const file of config.hd.files) {
-      registered(file,'Invalid HD layer path');
+      register(file,'Invalid HD layer path');
       const data=load(file);
       const name=file.split('/').pop();
       const dims=name.endsWith('.png')
@@ -386,8 +417,8 @@ export function inspect(dir,platform) {
       check(dims.width===config.hd.width && dims.height===config.hd.height,'HD layer dimensions mismatch: '+file);
     }
   }
-  registered(config.atlas,'Invalid atlas resource references');
-  registered(config.atlasBytes,'Invalid atlas resource references');
+  register(config.atlas,'Invalid atlas resource references');
+  register(config.atlasBytes,'Invalid atlas resource references');
   const atlas=fromPng(load(config.atlas));
   check(atlas.readUInt32LE(4)===512 && atlas.readUInt32LE(8)===512,'Invalid atlas dimensions');
   check(load(config.atlasBytes).equals(atlas.subarray(12)),'RGBA atlas mismatch');
@@ -397,8 +428,56 @@ export function inspect(dir,platform) {
     if (pkg) usedPackages.add(pkg);
   }
   for (const name of packages) check(usedPackages.has(name),'Empty subpackage: '+name);
+  const indExpected=new Set();
+  if (independent) {
+    const indEntry=script('indep/game.js');
+    const indLine=indEntry.match(/^const config=(.+);$/m);
+    check(indLine,'Missing independent entry config');
+    const indAudio={};
+    for (const [id,path] of Object.entries(config.audio)) indAudio[id]=relocalize(path);
+    const indHd=config.hd ? {width:config.hd.width,height:config.hd.height,files:config.hd.files.map(relocalize)} : null;
+    const indConfig=gameConfig({platform,width,height,post,backend,ui:config.ui},indAudio,indHd,
+      {atlas:relocalize(config.atlas),atlasBytes:relocalize(config.atlasBytes)},null,config.remote);
+    check(indEntry===boot(platform,indConfig,{packages:[],gameplay:'gameplay.js'}),
+      'Independent entry does not match host or resource references');
+    indExpected.add('indep/game.js');
+    for (const name of [...hosts,...(gl?['webgl2.js']:[])]) indExpected.add('indep/'+name);
+    indExpected.add('indep/gameplay.js');
+    indExpected.add('indep/assets/main.scene.json');
+    function registerInd(path) {
+      check(typeof path==='string' && path,'Invalid independent resource reference');
+      if (isRemotePath(path)) { check(config.remote,'Invalid independent resource reference'); return; }
+      check(isIndepPath(path),'Invalid independent resource reference');
+      indExpected.add(path);
+    }
+    registerInd(indConfig.atlas);
+    registerInd(indConfig.atlasBytes);
+    for (const path of Object.values(indConfig.audio)) registerInd(path);
+    if (indConfig.hd) for (const path of indConfig.hd.files) registerInd(path);
+    for (const path of indExpected) if (path!=='indep/game.js') load(path);
+    const localByRel=new Map();
+    for (const path of expected) {
+      if (path==='project.config.json' || path==='game.json' || path==='game.js') continue;
+      const rel=stripPackagePath(path);
+      check(!localByRel.has(rel),'Ambiguous local package resource: '+rel);
+      localByRel.set(rel,loaded.get(path));
+    }
+    for (const path of indExpected) {
+      if (path==='indep/game.js') continue;
+      const rel=path.slice('indep/'.length);
+      const original=localByRel.get(rel);
+      check(original && loaded.get(path).equals(original),'Independent resource drift: '+path);
+    }
+    const indCode=utf8.decode(loaded.get('indep/gameplay.js'));
+    check(loaded.get('indep/gameplay.js').equals(gameplayData),'Independent gameplay drift');
+    for (const symbol of ['createBlackEngineGame','_BEGameInit','_BEGameCreate','_BEGameFrame','_BEGameSprites','_BEGameDestroy','HEAPF32']) {
+      check(indCode.includes(symbol),'Missing independent gameplay symbol: '+symbol);
+    }
+    check(!/\b(?:require|eval|import)\s*\(|\bnew\s+Function\s*\(/.test(indCode),'External or dynamic loader in independent gameplay');
+  }
+  const expectedAll=new Set([...expected,...remoteFiles,...indExpected]);
   const actual=walkFiles(dir);
-  const expectedList=[...expected].sort();
+  const expectedList=[...expectedAll].sort();
   check(actual.length===expectedList.length && actual.every((name,index)=>name===expectedList[index]),
     'Missing or unexpected package files: '+dir);
   check(expectedList.length===loaded.size && expectedList.every(name=>loaded.has(name)),
@@ -406,30 +485,36 @@ export function inspect(dir,platform) {
   const hard=platformHardLimits(platform);
   const packageSizes=new Map();
   let subBytes=0;
-  for (const [name,size] of loaded) {
+  for (const [name,data] of loaded) {
+    if (isRemotePath(name) || isIndepPath(name)) continue;
     const pkg=packageOf(name);
-    if (pkg) { packageSizes.set(pkg,(packageSizes.get(pkg)||0)+size); subBytes+=size; }
+    if (pkg) { packageSizes.set(pkg,(packageSizes.get(pkg)||0)+data.length); subBytes+=data.length; }
   }
-  const mainBytes=bytes-subBytes;
+  const mainBytes=bytes-subBytes-indepBytes;
   check(bytes<=hard.totalBytes, `Mini-game total package ${mib(bytes)} exceeds ${platform} limit ${mib(hard.totalBytes)}`);
   check(mainBytes<=hard.mainBytes, `Mini-game main package ${mib(mainBytes)} exceeds ${platform} limit ${mib(hard.mainBytes)}`);
-  check(packages.length<=hard.maxPackages, `Mini-game subpackage count ${packages.length} exceeds ${platform} limit ${hard.maxPackages}`);
+  check(packages.length+(independent?1:0)<=hard.maxPackages,
+    `Mini-game subpackage count ${packages.length+(independent?1:0)} exceeds ${platform} limit ${hard.maxPackages}`);
   for (const [name,size] of packageSizes) {
     check(size<=hard.packageBytes, `Mini-game subpackage ${name} ${mib(size)} exceeds ${platform} limit ${mib(hard.packageBytes)}`);
   }
+  if (independent) check(indepBytes<=hard.independentBytes,
+    `Mini-game independent package ${mib(indepBytes)} exceeds ${platform} limit ${mib(hard.independentBytes)}; enable remote assets to shrink the local game`);
   return {platform,backend:config.backend,post,localOnly:!projectMeta.appid,files,bytes,sha256:hash.digest('hex'),
-    hdLayers:config.hd?config.hd.files.length:0,subpackages:packages.length,mainBytes};
+    hdLayers:config.hd?config.hd.files.length:0,subpackages:packages.length,independent,mainBytes,remoteBytes};
 }
 
 function measureFiles(files) {
   const packageSizes=new Map();
-  let bytes=0,subBytes=0;
+  let bytes=0,subBytes=0,indepBytes=0,remoteBytes=0;
   for (const [path,data] of files) {
+    if (isRemotePath(path)) { remoteBytes+=data.length; continue; }
     bytes+=data.length;
+    if (isIndepPath(path)) { indepBytes+=data.length; continue; }
     const pkg=packageOf(path);
     if (pkg) { packageSizes.set(pkg,(packageSizes.get(pkg)||0)+data.length); subBytes+=data.length; }
   }
-  return {bytes,mainBytes:bytes-subBytes,packageSizes};
+  return {bytes,mainBytes:bytes-subBytes-indepBytes,packageSizes,indepBytes,remoteBytes};
 }
 function planSubpackages(entries,limits,fixedBytes) {
   const movable=entries.filter(entry=>entry.movable);
@@ -481,11 +566,14 @@ function checkPackageLimits(measured,limits,platform) {
     `Mini-game total package ${mib(measured.bytes)} exceeds ${platform} limit ${mib(limits.totalBytes)}`);
   check(measured.mainBytes<=limits.mainBytes,
     `Mini-game main package ${mib(measured.mainBytes)} exceeds limit ${mib(limits.mainBytes)}`);
-  check(measured.packageSizes.size<=limits.maxPackages,
-    `Mini-game subpackage count ${measured.packageSizes.size} exceeds limit ${limits.maxPackages}`);
+  const count=measured.packageSizes.size+(measured.indepBytes>0?1:0);
+  check(count<=limits.maxPackages,
+    `Mini-game subpackage count ${count} exceeds limit ${limits.maxPackages}`);
   for (const [name,size] of measured.packageSizes) {
     check(size<=limits.packageBytes, `Mini-game subpackage ${name} ${mib(size)} exceeds limit ${mib(limits.packageBytes)}`);
   }
+  if (measured.indepBytes>0) check(measured.indepBytes<=limits.independentBytes,
+    `Mini-game independent package ${mib(measured.indepBytes)} exceeds ${platform} limit ${mib(limits.independentBytes)}; enable remote assets to shrink the local game`);
 }
 
 export function assemble(stage,dir) {
@@ -496,6 +584,7 @@ export function assemble(stage,dir) {
   options(opts);
   const baseConfig=gameConfig(opts,{},null);
   const plan=subpackagePlanLimits(opts.subpackages,platform);
+  const remote=opts.remote===undefined || opts.remote===null ? null : normalizeRemote(opts.remote);
   let hdBase=null;
   const hdStage=join(stage,'hd');
   if (existsSync(hdStage) && opts.hd===false) throw Error('HD layer pack conflicts with disabled hd setting');
@@ -555,14 +644,22 @@ export function assemble(stage,dir) {
     entryPaths.add(entry.path);
   }
   const byKey=new Map(entries.map(entry=>[entry.key,entry]));
-  function realize(placement,packages,corePackages) {
-    const pathOf=key=>placement[key] || byKey.get(key).path;
+  const remoteKeys=new Set();
+  if (remote) {
+    for (const entry of entries) {
+      if ((entry.key==='atlas' || entry.key==='atlasBytes') && remote.assets.includes('atlas')) remoteKeys.add(entry.key);
+      else if (entry.key.startsWith('audio:') && remote.assets.includes('audio')) remoteKeys.add(entry.key);
+      else if (entry.key.startsWith('hd:') && remote.assets.includes('hd')) remoteKeys.add(entry.key);
+    }
+  }
+  function realize(placement,packages,corePackages,independent) {
+    const pathOf=key=>placement[key] || (remoteKeys.has(key)?'remote/'+byKey.get(key).path:byKey.get(key).path);
     const audio={};
     for (const item of audioKeys) audio[item.id]=pathOf(item.key);
     const hd=hdBase ? {width:hdBase.width,height:hdBase.height,files:hdBase.keys.map(pathOf)} : null;
     const subMeta=packages.length ? {core:corePackages,loading:plan.loading,prefetch:plan.prefetch} : null;
-    const config=gameConfig(opts,audio,hd,{atlas:pathOf('atlas'),atlasBytes:pathOf('atlasBytes')},subMeta);
-    const {project,game}=options({...opts,packages});
+    const config=gameConfig(opts,audio,hd,{atlas:pathOf('atlas'),atlasBytes:pathOf('atlasBytes')},subMeta,remote);
+    const {project,game}=options({...opts,packages,independent,remote});
     const files=new Map();
     const add=(path,data)=>{
       check(!files.has(path),'Duplicate package path: '+path);
@@ -572,26 +669,43 @@ export function assemble(stage,dir) {
     add('project.config.json',Buffer.from(json(project)));
     add('game.json',Buffer.from(json(game)));
     add('game.js',Buffer.from(boot(platform,config,{packages,gameplay:pathOf('gameplay')})));
+    if (independent) {
+      const indAudio={};
+      for (const [id,path] of Object.entries(audio)) indAudio[id]=relocalize(path);
+      const indHd=hd ? {width:hd.width,height:hd.height,files:hd.files.map(relocalize)} : null;
+      const indConfig=gameConfig(opts,indAudio,indHd,
+        {atlas:relocalize(config.atlas),atlasBytes:relocalize(config.atlasBytes)},null,remote);
+      for (const entry of entries) if (!remoteKeys.has(entry.key)) add('indep/'+entry.path,entry.data);
+      add('indep/game.js',Buffer.from(boot(platform,indConfig,{packages:[],gameplay:'gameplay.js'})));
+    }
     return files;
   }
-  let packages=[];
-  let files=realize({},packages,[]);
+  const localEntries=entries.filter(entry=>!remoteKeys.has(entry.key));
+  let placement={},packages=[],corePackages=[];
+  let files=realize(placement,packages,corePackages,false);
   let measured=measureFiles(files);
   check(measured.bytes<=budget,'Mini-game export exceeds 16 MiB raw budget');
   check(measured.bytes<=plan.totalBytes,
     `Mini-game total package ${mib(measured.bytes)} exceeds ${platform} limit ${mib(plan.totalBytes)}`);
   if (measured.mainBytes>plan.mainBytes) {
-    if (plan.mode==='off' || !entries.some(entry=>entry.movable)) {
+    if (plan.mode==='off' || !localEntries.some(entry=>entry.movable)) {
       throw Error(`Mini-game main package ${mib(measured.mainBytes)} exceeds limit ${mib(plan.mainBytes)}; enable subpackages or raise mainLimitMB`);
     }
-    const fixedBytes=measured.mainBytes-entries.reduce((sum,entry)=>sum+entry.data.length,0);
-    const planned=planSubpackages(entries,plan,fixedBytes);
+    const fixedBytes=measured.mainBytes-localEntries.reduce((sum,entry)=>sum+entry.data.length,0);
+    const planned=planSubpackages(localEntries,plan,fixedBytes);
+    placement=planned.placement;
     packages=planned.packages;
-    files=realize(planned.placement,packages,planned.corePackages);
+    corePackages=planned.corePackages;
+    files=realize(placement,packages,corePackages,false);
     measured=measureFiles(files);
     check(measured.bytes<=budget,'Mini-game export exceeds 16 MiB raw budget');
-    checkPackageLimits(measured,plan,platform);
   }
+  if (plan.independent) {
+    files=realize(placement,packages,corePackages,true);
+    measured=measureFiles(files);
+    check(measured.bytes<=budget,'Mini-game export exceeds 16 MiB raw budget');
+  }
+  checkPackageLimits(measured,plan,platform);
   for (const [path,data] of files) {
     const target=join(dir,path);
     mkdirSync(dirname(target),{recursive:true});
