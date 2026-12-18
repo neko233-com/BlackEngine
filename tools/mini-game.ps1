@@ -10,9 +10,7 @@ Set-StrictMode -Version Latest
 . "$PSScriptRoot/player-boundary.ps1"
 $engine=Split-Path $PSScriptRoot
 $Platform=$Platform.ToLowerInvariant()
-if (!$GraphicsBackend) { $GraphicsBackend=($Platform -eq 'wechat') ? 'auto' : 'webgpu' }
-$GraphicsBackend=$GraphicsBackend.ToLowerInvariant()
-if ($Platform -eq 'douyin' -and $GraphicsBackend -ne 'webgpu') { throw 'Douyin requires WebGPU' }
+if ($PSBoundParameters.ContainsKey('GraphicsBackend')) { $GraphicsBackend=$GraphicsBackend.ToLowerInvariant() }
 function Check-Path([string]$Path) {
     $item=Get-Item -Force -LiteralPath $Path
     if ($item.LinkType) { throw "Linked mini-game input: $Path" }
@@ -20,27 +18,15 @@ function Check-Path([string]$Path) {
         if ([IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) { throw "Linked mini-game path: $dir" }
     }
 }
-function Check-Id([string]$Key,[string]$Value) {
-    $pattern=if ($Key -ceq 'wechat') { '\Awx[0-9a-f]{16}\z' } else { '\Att[A-Za-z0-9]{16,32}\z' }
-    if ($Value -cnotmatch $pattern) { throw "Invalid $Key mini-game AppId" }
-}
-function Read-Ids([string]$File) {
-    $ids=@{}
+function Resolve-MiniProfile([string]$File,[string]$Platform,[hashtable]$Defaults) {
     if ([IO.Path]::Exists($File)) {
         Check-Path $File
-        if ((Get-Item -LiteralPath $File).Length -gt 1024) { throw 'Oversize minigame.settings.json' }
-        $json=[Text.Json.JsonDocument]::Parse([ReadOnlyMemory[byte]][IO.File]::ReadAllBytes($File))
-        try {
-            foreach ($p in $json.RootElement.EnumerateObject()) {
-                if ($p.Name -cnotin 'wechat','douyin' -or $ids.ContainsKey($p.Name)) {
-                    throw 'Unexpected or duplicate mini-game platform'
-                }
-                Check-Id $p.Name $p.Value.GetString()
-                $ids.Add($p.Name,$p.Value.GetString())
-            }
-        } finally { $json.Dispose() }
+        if ((Get-Item -LiteralPath $File).Length -gt 8192) { throw 'Oversize minigame.settings.json' }
     }
-    $ids
+    $defaultsJson=$Defaults | ConvertTo-Json -Compress
+    $raw=& node "$engine/minigame/settings.mjs" $File $Platform $defaultsJson 2>&1
+    if ($LASTEXITCODE) { throw (($raw | Out-String).Trim()) }
+    ($raw | Out-String) | ConvertFrom-Json -AsHashtable
 }
 function Remove-Scratch([IO.DirectoryInfo]$Dir,[string]$Parent) {
     $actual=Get-Item -LiteralPath $Dir.FullName -Force
@@ -70,11 +56,12 @@ Check-Path $plan.Selected.texture
 if ($plan.Selected['audio']) { Check-Path $plan.Selected.audio }
 $scene=& "$PSScriptRoot/read-scene.ps1" -Scene $plan.MainScene
 if ($scene.nodes.Where({$_.mesh -clike '*.glb'},'First').Count) { throw 'Mini-game sprite scenes cannot reference 3D model assets' }
-$ids=Read-Ids "$Project/minigame.settings.json"
-if ($PSBoundParameters.ContainsKey('AppId')) {
-    Check-Id $Platform $AppId
-    if ($ids[$Platform] -and $ids[$Platform] -cne $AppId) { throw 'AppId conflicts with minigame.settings.json' }
-} else { $AppId=$ids[$Platform] }
+$defaults=@{title=$identity.title;width=$settings.width;height=$settings.height}
+if ($PSBoundParameters.ContainsKey('AppId')) { $defaults.appid=$AppId }
+if ($PSBoundParameters.ContainsKey('GraphicsBackend')) { $defaults.backend=$GraphicsBackend }
+$profile=Resolve-MiniProfile "$Project/minigame.settings.json" $Platform $defaults
+$AppId=$profile['appid']
+$GraphicsBackend=$profile['backend']
 
 $build=[IO.Path]::Combine($Project,'build')
 if (!$PSBoundParameters.ContainsKey('OutDir')) {
@@ -119,7 +106,7 @@ try {
     # exports stay deterministic and need no image encoder at build time.
     $hdMini="$Project/assets/hd/mini"
     $hdManifest="$hdMini/manifest.json"
-    if (Test-Path -LiteralPath $hdManifest -PathType Leaf) {
+    if ([bool]$profile['hd'] -and (Test-Path -LiteralPath $hdManifest -PathType Leaf)) {
         Check-Path $hdManifest
         if ((Get-Item -LiteralPath $hdManifest).Length -gt 4096) { throw 'Oversize mini-game HD manifest' }
         $manifest=Get-Content -LiteralPath $hdManifest -Raw | ConvertFrom-Json -AsHashtable -DateKind String
@@ -145,11 +132,16 @@ try {
             $index++
         }
         [IO.File]::Copy($hdManifest,"$hdStage/manifest.json")
-    } elseif (Test-Path -LiteralPath "$Project/assets/hd/hd.bin" -PathType Leaf) {
+    } elseif ([bool]$profile['hd'] -and (Test-Path -LiteralPath "$Project/assets/hd/hd.bin" -PathType Leaf)) {
         throw 'HD layers need a cooked mini-game pack: create assets/hd/mini/manifest.json (be.hdmini/1 PNG/JPEG layers) first'
     }
-    $options=[ordered]@{platform=$Platform;backend=$GraphicsBackend;appid=$AppId;title=$identity.title;width=$settings.width;height=$settings.height;post=$post}
-    [IO.File]::WriteAllText("$stage/export.json",($options | ConvertTo-Json -Compress))
+    $options=[ordered]@{platform=$Platform;backend=$GraphicsBackend;appid=$AppId;title=$profile['title'];width=$profile['width'];height=$profile['height'];post=$post}
+    foreach ($key in 'orientation','showStatusBar','resizable','networkTimeout','projectConfig','ui') {
+        $value=$profile[$key]
+        if ($null -ne $value) { $options[$key]=$value }
+    }
+    if ($profile['hd'] -eq $false) { $options['hd']=$false }
+    [IO.File]::WriteAllText("$stage/export.json",($options | ConvertTo-Json -Compress -Depth 8))
     $compile=& "$engine/web/compile-game.ps1" -Wang (Get-Wang -CppEmitter) -Stage $stage -Entry $entry -Sprites -MiniGame
     if ($LASTEXITCODE) { throw "Mini-game compile failed: $compile" }
     Check-Path $parent

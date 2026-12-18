@@ -1,0 +1,381 @@
+// Platform packaging profiles for BlackEngine mini-game exports.
+// Shared by tools/mini-game.ps1 (via CLI) and minigame/package.mjs.
+import {existsSync, lstatSync, readFileSync} from 'node:fs';
+import {pathToFileURL} from 'node:url';
+
+export const PLATFORMS = Object.freeze(['wechat', 'douyin']);
+export const MAX_SETTINGS_BYTES = 8192;
+export const KEY_BITS = Object.freeze({
+  J: 16, K: 32, L: 64, G: 128, U: 256,
+  left: 1, right: 2, up: 4, down: 8
+});
+const SETTING_FLAGS = [
+  'es6', 'enhance', 'postcss', 'minified', 'urlCheck', 'uglifyFileName',
+  'compileHotReLoad', 'uploadWithSourceMap', 'ignoreUploadUnusedFiles',
+  'checkInvalidKey', 'lazyloadPlaceholderEnable'
+];
+const TIMEOUT_KEYS = ['request', 'connectSocket', 'uploadFile', 'downloadFile'];
+const TOUCH_KEYS = ['tap', 'drag', 'menu', 'choice', 'zones'];
+const UI_KEYS = ['input', 'touch'];
+const ORIENTATIONS = Object.freeze({
+  wechat: ['landscape', 'portrait', 'landscapeLeft', 'landscapeRight'],
+  douyin: ['landscape', 'portrait']
+});
+
+const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
+const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+// Strict parser: rejects duplicate keys and trailing content instead of silently
+// accepting the last duplicate like JSON.parse does.
+function parseStrictJson(text) {
+  let i = 0;
+  const n = text.length;
+  const fail = message => { throw Error(message); };
+  const ws = () => { while (i < n && ' \t\r\n'.includes(text[i])) i++; };
+  function str() {
+    const start = i++;
+    while (i < n) {
+      const c = text[i];
+      if (c === '"') {
+        i++;
+        try { return JSON.parse(text.slice(start, i)); }
+        catch { fail('Invalid JSON string'); }
+      }
+      if (c === '\\') {
+        if (i + 1 >= n) fail('Unterminated JSON string');
+        i += 2;
+      } else {
+        if (c < ' ') fail('Invalid JSON string');
+        i++;
+      }
+    }
+    fail('Unterminated JSON string');
+  }
+  function num() {
+    const m = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/.exec(text.slice(i));
+    if (!m) fail('Invalid JSON number');
+    i += m[0].length;
+    const value = Number(m[0]);
+    if (!Number.isFinite(value)) fail('Invalid JSON number');
+    return value;
+  }
+  function arr() {
+    i++;
+    const out = [];
+    ws();
+    if (text[i] === ']') { i++; return out; }
+    for (;;) {
+      out.push(value());
+      ws();
+      if (text[i] === ',') { i++; continue; }
+      if (text[i] === ']') { i++; return out; }
+      fail('Invalid JSON array');
+    }
+  }
+  function obj() {
+    i++;
+    const out = {};
+    ws();
+    if (text[i] === '}') { i++; return out; }
+    for (;;) {
+      ws();
+      if (text[i] !== '"') fail('Invalid JSON object key');
+      const key = str();
+      ws();
+      if (text[i] !== ':') fail('Invalid JSON object');
+      i++;
+      const val = value();
+      if (own(out, key)) fail('Duplicate mini-game setting: ' + key);
+      out[key] = val;
+      ws();
+      if (text[i] === ',') { i++; continue; }
+      if (text[i] === '}') { i++; return out; }
+      fail('Invalid JSON object');
+    }
+  }
+  function value() {
+    ws();
+    if (i >= n) fail('Unexpected end of JSON');
+    const c = text[i];
+    if (c === '{') return obj();
+    if (c === '[') return arr();
+    if (c === '"') return str();
+    if (c === '-' || (c >= '0' && c <= '9')) return num();
+    for (const [word, val] of [['true', true], ['false', false], ['null', null]]) {
+      if (text.startsWith(word, i)) { i += word.length; return val; }
+    }
+    fail('Invalid JSON token');
+  }
+  const out = value();
+  ws();
+  if (i !== n) fail('Trailing JSON content');
+  return out;
+}
+
+function checkAppId(platform, value) {
+  const pattern = platform === 'wechat' ? /^wx[0-9a-f]{16}$/ : /^tt[A-Za-z0-9]{16,32}$/;
+  if (typeof value !== 'string' || !pattern.test(value)) throw Error('Invalid ' + platform + ' AppId');
+  return value;
+}
+function checkBackend(platform, value) {
+  if (typeof value !== 'string') throw Error('Invalid graphics backend');
+  if (platform === 'douyin') {
+    if (value !== 'webgpu') throw Error('Douyin requires WebGPU');
+    return value;
+  }
+  if (!['auto', 'webgpu', 'webgl2'].includes(value)) throw Error('Invalid wechat graphics backend');
+  return value;
+}
+function checkTitle(value) {
+  if (typeof value !== 'string' || !value.trim() || value.length > 80 || /\p{Cc}/u.test(value))
+    throw Error('Invalid title');
+  return value;
+}
+function checkSize(value) {
+  if (!Number.isInteger(value) || value < 240 || value > 8192) throw Error('Invalid design size');
+  return value;
+}
+function checkOrientation(platform, value) {
+  if (typeof value !== 'string' || !ORIENTATIONS[platform].includes(value))
+    throw Error('Invalid ' + platform + ' orientation');
+  return value;
+}
+
+export function normalizeUi(ui) {
+  if (ui === undefined || ui === null) return null;
+  if (!plain(ui) || !Object.keys(ui).length) throw Error('Invalid ui settings');
+  for (const key of Object.keys(ui)) if (!UI_KEYS.includes(key)) throw Error('Unknown ui setting: ' + key);
+  const out = {};
+  for (const key of UI_KEYS) {
+    if (!own(ui, key)) continue;
+    if (key === 'input') {
+      if (ui.input !== 'touch') throw Error('Unsupported ui.input');
+      out.input = 'touch';
+    } else {
+      out.touch = normalizeTouch(ui.touch);
+    }
+  }
+  return out;
+}
+function normalizeTouch(touch) {
+  if (!plain(touch) || !Object.keys(touch).length) throw Error('Invalid ui.touch settings');
+  for (const key of Object.keys(touch)) if (!TOUCH_KEYS.includes(key)) throw Error('Unknown ui.touch setting: ' + key);
+  const out = {};
+  for (const key of TOUCH_KEYS) {
+    if (!own(touch, key)) continue;
+    const value = touch[key];
+    if (key === 'choice') {
+      if (value !== 'thirds' && value !== 'off') throw Error('Invalid ui.touch.choice');
+      out.choice = value;
+    } else if (key === 'zones') {
+      if (!Array.isArray(value) || value.length < 1 || value.length > 8) throw Error('Invalid ui.touch.zones');
+      out.zones = value.map((zone, index) => normalizeZone(zone, index));
+    } else {
+      if (typeof value !== 'boolean') throw Error('Invalid ui.touch.' + key);
+      out[key] = value;
+    }
+  }
+  return out;
+}
+function normalizeZone(zone, index) {
+  const label = 'touch zone ' + index;
+  if (!plain(zone)) throw Error('Invalid ' + label);
+  const allowed = ['key', 'x', 'y', 'w', 'h', 'label'];
+  for (const key of Object.keys(zone)) if (!allowed.includes(key)) throw Error('Unknown ' + label + ' setting: ' + key);
+  for (const key of ['key', 'x', 'y', 'w', 'h']) if (!own(zone, key)) throw Error('Invalid ' + label);
+  if (typeof zone.key !== 'string' || !Object.prototype.hasOwnProperty.call(KEY_BITS, zone.key))
+    throw Error('Invalid ' + label + ' key');
+  for (const key of ['x', 'y', 'w', 'h']) {
+    if (typeof zone[key] !== 'number' || !Number.isFinite(zone[key]) || zone[key] < 0 || zone[key] > 1)
+      throw Error('Invalid ' + label + ' rect');
+  }
+  if (zone.w <= 0 || zone.h <= 0 || zone.x + zone.w > 1 + 1e-9 || zone.y + zone.h > 1 + 1e-9)
+    throw Error('Invalid ' + label + ' rect');
+  const out = {key: zone.key, x: zone.x, y: zone.y, w: zone.w, h: zone.h};
+  if (own(zone, 'label')) {
+    if (typeof zone.label !== 'string' || !zone.label.trim() || zone.label.length > 24 || /\p{Cc}/u.test(zone.label))
+      throw Error('Invalid ' + label + ' label');
+    out.label = zone.label;
+  }
+  return out;
+}
+function normalizeNetworkTimeout(value) {
+  if (!plain(value) || !Object.keys(value).length) throw Error('Invalid networkTimeout');
+  for (const key of Object.keys(value)) {
+    if (!TIMEOUT_KEYS.includes(key)) throw Error('Unknown networkTimeout setting: ' + key);
+  }
+  const out = {};
+  for (const key of TIMEOUT_KEYS) {
+    if (!own(value, key)) continue;
+    if (!Number.isInteger(value[key]) || value[key] < 1 || value[key] > 600000)
+      throw Error('Invalid networkTimeout.' + key);
+    out[key] = value[key];
+  }
+  return out;
+}
+function normalizeProjectConfig(value) {
+  if (!plain(value) || !Object.keys(value).length) throw Error('Invalid projectConfig');
+  for (const key of Object.keys(value)) {
+    if (key !== 'libVersion' && key !== 'setting') throw Error('Unknown projectConfig setting: ' + key);
+  }
+  const out = {};
+  if (own(value, 'libVersion')) {
+    if (typeof value.libVersion !== 'string' || !/^[0-9A-Za-z._-]{1,32}$/.test(value.libVersion))
+      throw Error('Invalid projectConfig.libVersion');
+    out.libVersion = value.libVersion;
+  }
+  const source = own(value, 'setting') ? value.setting : {};
+  if (!plain(source)) throw Error('Invalid projectConfig.setting');
+  for (const key of Object.keys(source)) {
+    if (!SETTING_FLAGS.includes(key)) throw Error('Unknown projectConfig.setting: ' + key);
+    if (typeof source[key] !== 'boolean') throw Error('Invalid projectConfig.setting.' + key);
+  }
+  const setting = {es6: own(source, 'es6') ? source.es6 : false};
+  for (const key of SETTING_FLAGS) if (key !== 'es6' && own(source, key)) setting[key] = source[key];
+  out.setting = setting;
+  return out;
+}
+
+function defaultProfile() {
+  return {
+    appid: null, title: null, backend: null, orientation: null,
+    showStatusBar: null, resizable: null, networkTimeout: null,
+    projectConfig: null, ui: null, hd: true
+  };
+}
+
+// Validate and canonicalize one platform section plus CLI overrides.
+export function resolveProfile(text, platform, defaults = {}) {
+  if (!PLATFORMS.includes(platform)) throw Error('Unknown mini-game platform');
+  const root = text.trim() ? parseStrictJson(text) : {};
+  if (!plain(root)) throw Error('Invalid minigame.settings.json');
+  for (const key of Object.keys(root)) {
+    if (!PLATFORMS.includes(key)) throw Error('Unexpected mini-game platform: ' + key);
+  }
+  const raw = own(root, platform) ? root[platform] : {};
+  let source;
+  if (typeof raw === 'string') source = {appid: raw};
+  else if (plain(raw)) source = raw;
+  else throw Error('Invalid ' + platform + ' settings: expected AppId string or object');
+
+  const allowed = ['appid', 'title', 'backend', 'orientation', 'showStatusBar', 'resizable',
+    'networkTimeout', 'ui', 'hd', ...(platform === 'wechat' ? ['projectConfig'] : [])];
+  for (const key of Object.keys(source)) {
+    if (key === 'projectConfig' && platform !== 'wechat') throw Error('projectConfig is only supported on wechat');
+    if (!allowed.includes(key)) throw Error('Unknown ' + platform + ' setting: ' + key);
+  }
+
+  const out = defaultProfile();
+
+  if (own(source, 'appid')) out.appid = checkAppId(platform, source.appid);
+  if (defaults.appid !== undefined && defaults.appid !== null && defaults.appid !== '') {
+    checkAppId(platform, defaults.appid);
+    if (out.appid && out.appid !== defaults.appid) throw Error('AppId conflicts with minigame.settings.json');
+    out.appid = defaults.appid;
+  }
+
+  if (own(source, 'backend')) out.backend = checkBackend(platform, source.backend);
+  if (defaults.backend !== undefined && defaults.backend !== null && defaults.backend !== '') {
+    const cli = checkBackend(platform, defaults.backend);
+    if (out.backend && out.backend !== cli) throw Error('GraphicsBackend conflicts with minigame.settings.json');
+    out.backend = cli;
+  }
+  if (!out.backend) out.backend = platform === 'wechat' ? 'auto' : 'webgpu';
+  if (platform === 'douyin' && out.backend !== 'webgpu') throw Error('Douyin requires WebGPU');
+
+  if (own(source, 'title')) out.title = checkTitle(source.title);
+  if (out.title === null) out.title = checkTitle(defaults.title);
+  checkSize(defaults.width);
+  checkSize(defaults.height);
+  const width = defaults.width, height = defaults.height;
+  out.orientation = own(source, 'orientation')
+    ? checkOrientation(platform, source.orientation)
+    : (width > height ? 'landscape' : 'portrait');
+
+  for (const key of ['showStatusBar', 'resizable']) {
+    if (!own(source, key)) continue;
+    if (typeof source[key] !== 'boolean') throw Error('Invalid ' + key);
+    out[key] = source[key];
+  }
+  if (own(source, 'hd')) {
+    if (typeof source.hd !== 'boolean') throw Error('Invalid hd setting');
+    out.hd = source.hd;
+  }
+  if (own(source, 'networkTimeout')) out.networkTimeout = normalizeNetworkTimeout(source.networkTimeout);
+  if (own(source, 'projectConfig')) {
+    if (platform !== 'wechat') throw Error('projectConfig is only supported on wechat');
+    out.projectConfig = normalizeProjectConfig(source.projectConfig);
+  }
+  if (own(source, 'ui')) out.ui = normalizeUi(source.ui);
+
+  return {
+    appid: out.appid,
+    title: out.title,
+    width,
+    height,
+    backend: out.backend,
+    orientation: out.orientation,
+    showStatusBar: out.showStatusBar,
+    resizable: out.resizable,
+    networkTimeout: out.networkTimeout,
+    projectConfig: out.projectConfig,
+    ui: out.ui,
+    hd: out.hd
+  };
+}
+
+// Emit canonical project.config.json and game.json values for one platform.
+export function buildPlatformFiles(input) {
+  const {platform, appid, title, width, height} = input;
+  if (!PLATFORMS.includes(platform)) throw Error('Unknown mini-game platform');
+  checkTitle(title);
+  checkSize(width);
+  checkSize(height);
+  const wx = platform === 'wechat';
+  if (appid !== undefined && appid !== null && appid !== '') checkAppId(platform, appid);
+  if (!wx && input.projectConfig !== undefined && input.projectConfig !== null)
+    throw Error('projectConfig is only supported on wechat');
+  const projectConfig = input.projectConfig === undefined || input.projectConfig === null
+    ? {setting: {es6: false}}
+    : normalizeProjectConfig(input.projectConfig);
+  const project = {projectname: title, setting: projectConfig.setting};
+  if (wx) project.compileType = 'game';
+  if (projectConfig.libVersion !== undefined) project.libVersion = projectConfig.libVersion;
+  if (appid) project.appid = appid;
+
+  const orientation = input.orientation === undefined || input.orientation === null
+    ? (width > height ? 'landscape' : 'portrait')
+    : checkOrientation(platform, input.orientation);
+  const game = {deviceOrientation: orientation};
+  for (const key of ['showStatusBar', 'resizable']) {
+    const value = input[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value !== 'boolean') throw Error('Invalid ' + key);
+    game[key] = value;
+  }
+  if (input.networkTimeout !== undefined && input.networkTimeout !== null)
+    game.networkTimeout = normalizeNetworkTimeout(input.networkTimeout);
+  return {project, game, orientation};
+}
+
+function readSettingsFile(file) {
+  if (!existsSync(file)) return '';
+  const info = lstatSync(file);
+  if (!info.isFile() || info.nlink !== 1 || info.size > MAX_SETTINGS_BYTES)
+    throw Error('Invalid or oversize minigame.settings.json');
+  const raw = readFileSync(file);
+  if (raw.length !== info.size) throw Error('minigame.settings.json changed while reading');
+  return new TextDecoder('utf-8', {fatal: true}).decode(raw);
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const [file, platform, defaultsJson] = process.argv.slice(2);
+  try {
+    const defaults = defaultsJson ? JSON.parse(defaultsJson) : {};
+    const resolved = resolveProfile(readSettingsFile(file), platform, defaults);
+    console.log(JSON.stringify(resolved));
+  } catch (error) {
+    console.error(String(error && error.message || error));
+    process.exitCode = 1;
+  }
+}

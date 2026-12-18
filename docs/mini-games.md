@@ -12,7 +12,58 @@ pwsh -NoProfile -File tools/mini-game.ps1 -Project "$pwd/build/island" -Platform
 
 - 微信开发者工具：选择小游戏导入，指向含 `project.config.json` 的输出根目录。使用 [微信官方小游戏示例的工程类型](https://github.com/wechat-miniprogram/minigame-demo/blob/master/project.config.json) 和 [game.json 布局](https://github.com/wechat-miniprogram/minigame-demo/blob/master/miniprogram/game.json)。
 - 抖音开发者工具：选择小游戏导入，同样选择输出根目录。文件与启动约定见[抖音小游戏开发指南](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/guide/dev-guide/bytedance-mini-game)，方向见[小游戏配置](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/framework/mini-game-configuration)。
-- 需要绑定真实账号时，导出时传对应平台的 `-AppId`，或在工程根目录创建 `minigame.settings.json`，用 `wechat`、`douyin` 两个可选键分别存放自己的 AppID 字符串。不要填密钥。重复键、未知键、格式不符或命令行与文件冲突会拒绝。只校验格式，不代表平台授权。BlackEngine 的反向域名 `applicationId` 不是 AppID。未配置时省略 `appid`，返回 `localOnly:true`，仅供本地开发；若 IDE 要求登录或选择 AppID，请用本人的平台账号完成。工具不登录、不上传、不提审。
+- 需要绑定真实账号时，导出时传对应平台的 `-AppId`，或在工程根目录创建 `minigame.settings.json`。旧的 `{"wechat":"wx…","douyin":"tt…"}` 字符串写法继续有效；新写法按平台放独立对象，见下节。不要填密钥。重复键、未知键、格式不符或命令行与文件冲突会拒绝。只校验格式，不代表平台授权。BlackEngine 的反向域名 `applicationId` 不是 AppID。未配置时省略 `appid`，返回 `localOnly:true`，仅供本地开发；若 IDE 要求登录或选择 AppID，请用本人的平台账号完成。工具不登录、不上传、不提审。
+
+## 平台打包配置（minigame.settings.json）
+
+文件不超过 8 KiB，支持 UTF-8 JSON；每个平台键（`wechat`、`douyin`）的值可以是 AppID 字符串，也可以是对象。对象字段按平台白名单校验，输出到 `project.config.json`、`game.json` 和入口 `config.ui`；命令行 `-AppId`、`-GraphicsBackend` 与文件冲突时直接报错，未写时用命令行值或平台默认值。
+
+| 字段 | 平台 | 说明 |
+| --- | --- | --- |
+| `appid` | 两者 | 微信 `wx` + 16 位十六进制；抖音 `tt` + 16..32 位字母数字 |
+| `title` | 两者 | 覆盖 `project.config.json` 的 `projectname`，最长 80 字符 |
+| `backend` | 两者 | 微信 `auto`（默认）/`webgpu`/`webgl2`；抖音只允许 `webgpu` |
+| `orientation` | 两者 | 写入 `game.json.deviceOrientation`；默认按设计分辨率横竖自动选择。微信支持 `landscape`/`portrait`/`landscapeLeft`/`landscapeRight`，抖音支持 `landscape`/`portrait` |
+| `showStatusBar`、`resizable` | 两者 | 布尔值，写入 `game.json`；不写则不输出 |
+| `networkTimeout` | 两者 | `request`/`connectSocket`/`uploadFile`/`downloadFile`，整数 1..600000（毫秒） |
+| `projectConfig` | 仅微信 | `libVersion`（字母数字点线，1..32 位）与 `setting` 布尔白名单：`es6`（默认 false）、`enhance`、`postcss`、`minified`、`urlCheck`、`uglifyFileName`、`compileHotReLoad`、`uploadWithSourceMap`、`ignoreUploadUnusedFiles`、`checkInvalidKey`、`lazyloadPlaceholderEnable` |
+| `hd` | 两者 | 布尔值，默认 `true`；`false` 时跳过 `assets/hd/mini` 且不打包 HD 层 |
+| `ui` | 两者 | 运行时输入/触摸策略，写入 `game.js` 的 `config.ui` |
+
+`ui` 当前支持 `input: "touch"` 与 `touch` 策略：`tap`（轻点映射确认键 J）、`drag`（按住拖动映射方向键）、`menu`（右上角保留 G 菜单）、`choice`（`thirds` 按屏幕左中右映射 J/K/L，或 `off` 关闭）、`zones`（1..8 个归一化触控区域 `{key,x,y,w,h,label?}`，坐标 0..1 且不越界）。`key` 取 `J/K/L/G/U` 或 `left/right/up/down`；命中区域时按下并保持对应键位，结束释放，不触发普通轻点。多指可同时按住多个区域。
+
+```json
+{
+  "wechat": {
+    "title": "中国式互联网公司",
+    "backend": "auto",
+    "orientation": "landscape",
+    "showStatusBar": false,
+    "resizable": false,
+    "hd": true,
+    "ui": {
+      "input": "touch",
+      "touch": {
+        "tap": true, "drag": true, "menu": true, "choice": "thirds",
+        "zones": [{"key": "K", "x": 0.75, "y": 0.72, "w": 0.12, "h": 0.12, "label": "返回"}]
+      }
+    },
+    "projectConfig": {
+      "libVersion": "3.8.10",
+      "setting": {"es6": false, "enhance": true, "minified": true, "urlCheck": false}
+    }
+  },
+  "douyin": {
+    "title": "中国式互联网公司",
+    "backend": "webgpu",
+    "orientation": "landscape",
+    "showStatusBar": false,
+    "hd": true
+  }
+}
+```
+
+`zones` 坐标相对实际绘制视口（已扣除黑边）；右上角 `u >= 0.86 && v <= 0.14` 在 `menu: true` 时优先作为 G 菜单。`inspect` 会逐字节重建 `project.config.json`、`game.json` 与入口配置，任何未支持的手写键都会被视为包配置不匹配。
 
 ## 微信开发者工具：检查与打开
 
@@ -60,6 +111,7 @@ pwsh -NoProfile -File tools/wechat-ide.ps1 -Export $pkg.output -Sha256 $pkg.sha2
 ## 验证
 
 ```powershell
+node --test minigame/tests/settings.test.mjs minigame/tests/package.test.mjs minigame/tests/runtime.test.mjs
 pwsh -NoProfile -File tools/test-mini-game.ps1
 # $results 为上一条生成的 build/mini-games/<id>/results.json
 node minigame/tests/verify-post.mjs $results
@@ -73,5 +125,9 @@ node minigame/tests/verify-package.mjs <输出目录> wechat --webgpu
 
 ### 触摸映射
 
+默认策略（未配置 `ui` 时）：
 - 单指轻点：映射确认键 `J`（bit 16），用于标题开始、对话推进、确认选择。
 - 单指按住拖动：映射方向键（左/右/上/下），用于移动和选项切换。
+- 右上角轻点：映射 `G`（bit 128）菜单；选项态（`pose[2] === 1`）按屏幕左/中/右三分之一映射 `J/K/L`。
+
+以上行为均可由 `minigame.settings.json` 的平台 `ui.touch` 策略覆盖：`choice:"off"` 关闭三分区选择，`tap:false`/`drag:false`/`menu:false` 分别关闭对应手势，`zones` 可给手机端补充任意自定义按钮热区（例如把 K/L 映射到右下角区域）。触摸和暂停恢复会清空热区状态。

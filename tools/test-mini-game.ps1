@@ -60,12 +60,18 @@ function Check-Export([string]$Platform,[string]$Orientation) {
 $null=& "$PSScriptRoot/templates.ps1" -Action Create -Id demo2d -ScenePreset gameplay -Project $project
 $sourceHash=(Get-FileHash -LiteralPath "$project/src/gameplay.wang").Hash
 $ids="$project/minigame.settings.json"
-foreach ($inputText in '{"wechat":"wrong"}','{"douyin":"wrong"}','{"unknown":"other"}','{"wechat":false}') {
+foreach ($inputText in '{"wechat":"wrong"}','{"douyin":"wrong"}','{"unknown":"other"}','{"wechat":false}',
+    '{"wechat":{"extra":1}}','{"wechat":{"ui":{"touch":{"zones":[{"key":"X","x":0,"y":0,"w":1,"h":1}]}}}}',
+    '{"wechat":"wx0123456789abcdef","wechat":"wx0123456789abcdef"}') {
     [IO.File]::WriteAllText($ids,$inputText)
-    Reject 'AppId|unexpected|GetString'
+    Reject 'AppId|unexpected|Unknown|Duplicate|touch zone|GetString'
 }
-[IO.File]::WriteAllText($ids,('{}').PadRight(1025))
+[IO.File]::WriteAllText($ids,('{}').PadRight(8193))
 Reject 'Oversize'
+[IO.File]::WriteAllText($ids,'{"wechat":{"appid":"wx0000000000000000"}}')
+Refuse { & $builder -Platform wechat -Project $project -OutDir $report -AppId 'wxffffffffffffffff' } 'AppId conflicts'
+[IO.File]::WriteAllText($ids,'{"wechat":{"backend":"webgl2"}}')
+Refuse { & $builder -Platform wechat -Project $project -OutDir $report -GraphicsBackend auto } 'GraphicsBackend conflicts'
 [IO.File]::Delete($ids)
 Refuse { & $builder -Platform douyin -Project $project -AppId 'other' } 'AppId'
 Refuse { & $builder -Platform douyin -Project $project -GraphicsBackend webgl2 } 'Douyin requires WebGPU'
@@ -84,6 +90,16 @@ if ($IsWindows) {
     }
 }
 $wx=Check-Export wechat landscape
+[IO.File]::WriteAllText($ids,'{"wechat":{"showStatusBar":true,"resizable":false,"networkTimeout":{"request":10000},"ui":{"input":"touch","touch":{"choice":"off","zones":[{"key":"K","x":0.7,"y":0.7,"w":0.15,"h":0.2,"label":"返回"}]}},"projectConfig":{"libVersion":"3.8.10","setting":{"es6":false,"enhance":true,"minified":true}}},"douyin":{"showStatusBar":false}}')
+$wxProfile=Check-Export wechat landscape
+$config=Get-Content -LiteralPath "$($wxProfile.output)/project.config.json" -Raw | ConvertFrom-Json -AsHashtable
+$game=Get-Content -LiteralPath "$($wxProfile.output)/game.json" -Raw | ConvertFrom-Json
+if ($config['libVersion'] -cne '3.8.10' -or $config['setting']['minified'] -ne $true -or !$game.showStatusBar -or
+    $game.resizable -ne $false -or $game.networkTimeout.request -ne 10000 -or
+    (Get-Content -LiteralPath "$($wxProfile.output)/game.js" -Raw) -notmatch '"ui":') {
+    throw 'Missing configured platform profile output'
+}
+[IO.File]::Delete($ids)
 Refuse { & $builder -Platform wechat -Project $project -OutDir $wx.output } 'new mini-game output'
 $asset="$project/assets/post.json"
 $volume=[ordered]@{

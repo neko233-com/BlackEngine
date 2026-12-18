@@ -1,0 +1,153 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {resolveProfile, buildPlatformFiles, MAX_SETTINGS_BYTES} from '../settings.mjs';
+
+const base = {title: '小岛 Game', width: 1920, height: 1080};
+const wxId = 'wx0123456789abcdef';
+const ttId = 'ttABCDEFGHIJKLMNOPQRSTUVWX';
+
+function rejects(text, platform, defaults, pattern) {
+  assert.throws(() => resolveProfile(text, platform, defaults), pattern);
+}
+
+test('legacy string AppIds keep canonical output unchanged', () => {
+  const resolved = resolveProfile(JSON.stringify({wechat: wxId}), 'wechat', base);
+  assert.equal(resolved.appid, wxId);
+  assert.equal(resolved.backend, 'auto');
+  assert.equal(resolved.orientation, 'landscape');
+  assert.equal(resolved.hd, true);
+  assert.equal(resolved.ui, null);
+  const files = buildPlatformFiles({platform: 'wechat', title: base.title, width: 1920, height: 1080, appid: wxId});
+  assert.deepEqual(files.project, {projectname: base.title, setting: {es6: false}, compileType: 'game', appid: wxId});
+  assert.deepEqual(files.game, {deviceOrientation: 'landscape'});
+});
+
+test('rich platform profile canonicalizes every supported parameter', () => {
+  const text = JSON.stringify({
+    wechat: {
+      appid: wxId,
+      title: '定制标题',
+      backend: 'webgl2',
+      orientation: 'landscapeLeft',
+      showStatusBar: true,
+      resizable: false,
+      networkTimeout: {downloadFile: 20000, request: 10000},
+      hd: false,
+      projectConfig: {
+        libVersion: '3.8.10',
+        setting: {minified: true, es6: true, enhance: true}
+      },
+      ui: {
+        input: 'touch',
+        touch: {
+          drag: false,
+          zones: [{label: '返回', h: 0.2, w: 0.15, y: 0.7, x: 0.7, key: 'K'}],
+          choice: 'off',
+          tap: true,
+          menu: true
+        }
+      }
+    }
+  });
+  const resolved = resolveProfile(text, 'wechat', base);
+  assert.deepEqual(resolved, {
+    appid: wxId,
+    title: '定制标题',
+    width: 1920,
+    height: 1080,
+    backend: 'webgl2',
+    orientation: 'landscapeLeft',
+    showStatusBar: true,
+    resizable: false,
+    networkTimeout: {request: 10000, downloadFile: 20000},
+    projectConfig: {libVersion: '3.8.10', setting: {es6: true, enhance: true, minified: true}},
+    ui: {
+      input: 'touch',
+      touch: {
+        tap: true, drag: false, menu: true, choice: 'off',
+        zones: [{key: 'K', x: 0.7, y: 0.7, w: 0.15, h: 0.2, label: '返回'}]
+      }
+    },
+    hd: false
+  });
+  const files = buildPlatformFiles({platform: 'wechat', ...resolved});
+  assert.deepEqual(Object.keys(files.project), ['projectname', 'setting', 'compileType', 'libVersion', 'appid']);
+  assert.deepEqual(Object.keys(files.project.setting), ['es6', 'enhance', 'minified']);
+  assert.deepEqual(files.project.setting, {es6: true, enhance: true, minified: true});
+  assert.deepEqual(files.game, {
+    deviceOrientation: 'landscapeLeft',
+    showStatusBar: true,
+    resizable: false,
+    networkTimeout: {request: 10000, downloadFile: 20000}
+  });
+});
+
+test('douyin profile rejects wechat-only backend and projectConfig', () => {
+  const resolved = resolveProfile(JSON.stringify({
+    douyin: {appid: ttId, showStatusBar: false, resizable: true, orientation: 'portrait'}
+  }), 'douyin', base);
+  assert.equal(resolved.backend, 'webgpu');
+  assert.equal(resolved.orientation, 'portrait');
+  assert.equal(resolved.projectConfig, null);
+  rejects(JSON.stringify({douyin: {backend: 'webgl2'}}), 'douyin', base, /Douyin requires WebGPU/);
+  rejects(JSON.stringify({douyin: {backend: 'auto'}}), 'douyin', base, /Douyin requires WebGPU/);
+  rejects(JSON.stringify({douyin: {projectConfig: {setting: {es6: false}}}}), 'douyin', base, /projectConfig.*wechat/);
+  rejects(JSON.stringify({douyin: {orientation: 'landscapeLeft'}}), 'douyin', base, /orientation/);
+});
+
+test('platform allowlists, types and sizes reject unknown or malformed input', () => {
+  rejects('{"wechat":{}}', 'wechat', {...base, title: ''}, /Invalid title/);
+  assert.equal(resolveProfile('', 'wechat', base).title, base.title);
+  rejects('[]', 'wechat', base, /minigame.settings.json/);
+  rejects('{"unknown":"x"}', 'wechat', base, /Unexpected mini-game platform/);
+  rejects(`{"wechat":"wrong"}`, 'wechat', base, /AppId/);
+  rejects('{"wechat":false}', 'wechat', base, /AppId/);
+  rejects(`{"wechat":{"appid":"wx123"}}`, 'wechat', base, /AppId/);
+  rejects('{"wechat":{"title":""}}', 'wechat', base, /title/);
+  rejects('{"wechat":{"title":"a\\u0001"}}', 'wechat', base, /title/);
+  rejects('{"wechat":{"backend":"webgl1"}}', 'wechat', base, /backend/);
+  rejects('{"wechat":{"orientation":"sideways"}}', 'wechat', base, /orientation/);
+  rejects('{"wechat":{"showStatusBar":"yes"}}', 'wechat', base, /showStatusBar/);
+  rejects('{"wechat":{"resizable":1}}', 'wechat', base, /resizable/);
+  rejects('{"wechat":{"hd":"no"}}', 'wechat', base, /hd/);
+  rejects('{"wechat":{"projectConfig":{"libVersion":"bad version"}}}', 'wechat', base, /libVersion/);
+  rejects('{"wechat":{"projectConfig":{"setting":{"es6":"yes"}}}}', 'wechat', base, /setting\.es6/);
+  rejects('{"wechat":{"projectConfig":{"setting":{"unknown":true}}}}', 'wechat', base, /setting/);
+  rejects('{"wechat":{"projectConfig":{"other":true}}}', 'wechat', base, /projectConfig/);
+  rejects('{"wechat":{"networkTimeout":{"request":0}}}', 'wechat', base, /networkTimeout/);
+  rejects('{"wechat":{"networkTimeout":{"other":10}}}', 'wechat', base, /networkTimeout/);
+  rejects('{"wechat":{"networkTimeout":{}}}', 'wechat', base, /networkTimeout/);
+  rejects('{"wechat":{"extra":1}}', 'wechat', base, /Unknown wechat setting/);
+  rejects('{"wechat":"wx0123456789abcdef","wechat":"wx0123456789abcdef"}', 'wechat', base, /Duplicate/);
+  rejects('{"wechat":{"ui":{"input":"touch"},"ui":{}}}', 'wechat', base, /Duplicate/);
+  rejects(`{"wechat":${'"' + 'x'.repeat(MAX_SETTINGS_BYTES) + '"'}}`, 'wechat', base, /AppId/);
+});
+
+test('ui touch policy validates input, flags, choices and zone geometry', () => {
+  rejects('{"wechat":{"ui":{}}}', 'wechat', base, /Invalid ui/);
+  rejects('{"wechat":{"ui":{"input":"keyboard"}}}', 'wechat', base, /ui\.input/);
+  rejects('{"wechat":{"ui":{"other":1}}}', 'wechat', base, /Unknown ui/);
+  rejects('{"wechat":{"ui":{"input":"touch","touch":{}}}}', 'wechat', base, /ui\.touch/);
+  rejects('{"wechat":{"ui":{"touch":{"tap":1}}}}', 'wechat', base, /ui\.touch\.tap/);
+  rejects('{"wechat":{"ui":{"touch":{"choice":"halves"}}}}', 'wechat', base, /choice/);
+  rejects('{"wechat":{"ui":{"touch":{"zones":[]}}}}', 'wechat', base, /zones/);
+  rejects('{"wechat":{"ui":{"touch":{"zones":{}}}}}', 'wechat', base, /zones/);
+  rejects('{"wechat":{"ui":{"touch":{"zones":[{"key":"X","x":0,"y":0,"w":1,"h":1}]}}}}', 'wechat', base, /zone 0 key/);
+  rejects('{"wechat":{"ui":{"touch":{"zones":[{"key":"K","x":0.8,"y":0,"w":0.3,"h":1}]}}}}', 'wechat', base, /zone 0 rect/);
+  rejects('{"wechat":{"ui":{"touch":{"zones":[{"key":"K","x":0,"y":0,"w":0,"h":1}]}}}}', 'wechat', base, /zone 0 rect/);
+  rejects('{"wechat":{"ui":{"touch":{"zones":[{"key":"K","x":0,"y":0,"w":1,"h":1,"extra":1}]}}}}', 'wechat', base, /zone 0 setting/);
+  rejects('{"wechat":{"ui":{"touch":{"zones":[{"key":"K","x":0,"y":0,"w":1,"h":1,"label":""}]}}}}', 'wechat', base, /zone 0 label/);
+  const nine = Array.from({length: 9}, () => ({key: 'K', x: 0, y: 0, w: 0.1, h: 0.1}));
+  rejects(JSON.stringify({wechat: {ui: {touch: {zones: nine}}}}), 'wechat', base, /zones/);
+});
+
+test('CLI overrides fail on conflict and win when the profile omits them', () => {
+  const text = JSON.stringify({wechat: {appid: wxId, backend: 'webgl2'}});
+  assert.equal(resolveProfile(text, 'wechat', {...base, appid: wxId}).appid, wxId);
+  rejects(text, 'wechat', {...base, appid: 'wxffffffffffffffff'}, /AppId conflicts/);
+  rejects(text, 'wechat', {...base, backend: 'auto'}, /GraphicsBackend conflicts/);
+  assert.equal(resolveProfile(text, 'wechat', {...base, backend: 'webgl2'}).backend, 'webgl2');
+  assert.equal(resolveProfile('{}', 'wechat', {...base, backend: 'webgl2'}).backend, 'webgl2');
+  assert.equal(resolveProfile('{}', 'douyin', base).backend, 'webgpu');
+  rejects('{}', 'douyin', {...base, backend: 'webgl2'}, /Douyin requires WebGPU/);
+});

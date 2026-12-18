@@ -135,6 +135,46 @@ function spriteGL(createWebGL2,canvas,image,width,height,stop,volume,hd) {
   } catch (error) { gl.destroy(); throw error; }
 }
 
+const TOUCH_BITS=Object.freeze({J:16,K:32,L:64,G:128,U:256,left:1,right:2,up:4,down:8});
+function validateUi(ui) {
+  const defaults={tap:true,drag:true,menu:true,choice:'thirds',zones:Object.freeze([])};
+  if (ui===undefined || ui===null) return defaults;
+  if (typeof ui!=='object' || Array.isArray(ui) || !Object.keys(ui).length) throw Error('Invalid ui policy');
+  for (const key of Object.keys(ui)) if (key!=='input' && key!=='touch') throw Error('Invalid ui policy');
+  if (ui.input!==undefined && ui.input!=='touch') throw Error('Unsupported ui.input');
+  const touch=ui.touch;
+  if (touch===undefined || touch===null) return defaults;
+  if (typeof touch!=='object' || Array.isArray(touch) || !Object.keys(touch).length)
+    throw Error('Invalid ui.touch policy');
+  for (const key of Object.keys(touch))
+    if (!['tap','drag','menu','choice','zones'].includes(key)) throw Error('Invalid ui.touch policy');
+  const out={...defaults};
+  for (const key of ['tap','drag','menu']) {
+    if (touch[key]===undefined) continue;
+    if (typeof touch[key]!=='boolean') throw Error('Invalid ui.touch.'+key);
+    out[key]=touch[key];
+  }
+  if (touch.choice!==undefined) {
+    if (touch.choice!=='thirds' && touch.choice!=='off') throw Error('Invalid ui.touch.choice');
+    out.choice=touch.choice;
+  }
+  if (touch.zones!==undefined) {
+    if (!Array.isArray(touch.zones) || touch.zones.length<1 || touch.zones.length>8)
+      throw Error('Invalid ui.touch.zones');
+    out.zones=Object.freeze(touch.zones.map(zone=>{
+      if (!zone || typeof zone!=='object' || Array.isArray(zone)) throw Error('Invalid touch zone');
+      for (const key of Object.keys(zone))
+        if (!['key','x','y','w','h','label'].includes(key)) throw Error('Invalid touch zone');
+      const {key,x,y,w,h}=zone;
+      if (typeof key!=='string' || !Object.prototype.hasOwnProperty.call(TOUCH_BITS,key) ||
+          ![x,y,w,h].every(n=>typeof n==='number' && Number.isFinite(n) && n>=0 && n<=1) ||
+          w<=0 || h<=0 || x+w>1+1e-9 || y+h>1+1e-9) throw Error('Invalid touch zone');
+      return Object.freeze({key,bit:TOUCH_BITS[key],x,y,w,h});
+    }));
+  }
+  return Object.freeze(out);
+}
+
 async function start(api,game,config,createWebGL2) {
   const {width,height}=config;
   const requested=config.backend===undefined ? 'webgpu' : config.backend;
@@ -142,6 +182,7 @@ async function start(api,game,config,createWebGL2) {
     throw Error('Invalid backend or package requires WebGPU');
   const volume=config.post==null ? null : validatePost(config.post);
   const hdTable=validateHd(config.hd);
+  const policy=validateUi(config.ui);
   if (![width,height].every(n=>Number.isInteger(n) && n>0 && n<=65536))
     throw Error('Invalid game design resolution');
   if (game._BEParticlesMode!==undefined) throw Error('Mini-game particle rendering is unavailable');
@@ -152,6 +193,7 @@ async function start(api,game,config,createWebGL2) {
   const removals=[];
   let hidden=false,closed=false,ready=false,instance=0,ptr=0,renderer,view;
   let request=null,last,carry=0,frames=0,count=0,buttons=0,drag,held=0,pending=0;
+  let zoneTouches=new Map(),zoneHeld=0;
   let failure='',backend='webgpu',fallbackReason='';
   function listen(name,fn) {
     const off='off'+name,on='on'+name;
@@ -160,7 +202,8 @@ async function start(api,game,config,createWebGL2) {
     api[on](fn);
     removals.push(()=>api[off](fn));
   }
-  function resetInput() { drag=null; held=pending=buttons=0; }
+  function resetInput() { drag=null; held=pending=buttons=0; zoneTouches.clear(); zoneHeld=0; }
+  function zoneMask() { let mask=0; for (const zone of zoneTouches.values()) mask|=zone.bit; return mask; }
   function windowInfo() { return api.getWindowInfo ? api.getWindowInfo() : api.getSystemInfoSync(); }
   function resize() {
     if (!renderer || closed) return;
@@ -206,12 +249,17 @@ async function start(api,game,config,createWebGL2) {
     if (!changed.length && (phase==='cancel' || phase==='end')) { resetInput(); return; }
     for (let i=0;i<changed.length;i++) {
       const point=changed[i];
-      const active=drag && drag.id===point.identifier;
+      const zoneTouch=zoneTouches.get(point.identifier);
       if (phase==='end' || phase==='cancel') {
-        if (active) {
+        if (zoneTouch) {
+          zoneTouches.delete(point.identifier);
+          zoneHeld=zoneMask();
+          continue;
+        }
+        if (drag && drag.id===point.identifier) {
           drag=null; held=0;
           if (phase==='cancel') pending&=~15;
-          else if (pending===0) pending=16; // tap = confirm (J key)
+          else if (policy.tap && pending===0) pending=16; // tap = confirm (J key)
         }
         continue;
       }
@@ -219,19 +267,33 @@ async function start(api,game,config,createWebGL2) {
       const y=point.clientY===undefined ? point.pageY : point.clientY;
       if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
       if (phase==='move') {
-        if (!active) continue;
+        if (zoneTouch || !drag || drag.id!==point.identifier || !policy.drag) continue;
         const dx=x-drag.x,dy=y-drag.y;
         held=(dx<-8 ? 1 : dx>8 ? 2 : 0) | (dy<-8 ? 4 : dy>8 ? 8 : 0);
         pending=held | (pending&~15);
         continue;
       }
+      if (!view) continue;
       const u=(x-view.x)/view.width,v=(y-view.y)/view.height;
       if (u<0 || u>1 || v<0 || v>1) continue;
-      if (u>=0.86 && v<=0.14) {
+      if (policy.menu && u>=0.86 && v<=0.14) {
         resetInput(); pending=128; audio.play(2);
-      } else if (pose[2]===1) {
+        continue;
+      }
+      if (policy.zones.length) {
+        const zone=policy.zones.find(z=>u>=z.x && u<=z.x+z.w && v>=z.y && v<=z.y+z.h);
+        if (zone) {
+          zoneTouches.set(point.identifier,zone);
+          zoneHeld=zoneMask();
+          pending|=zone.bit;
+          continue;
+        }
+      }
+      if (pose[2]===1 && policy.choice==='thirds') {
         if (!pending) { pending=u<1/3 ? 16 : u<2/3 ? 32 : 64; audio.play(1); }
-      } else if (!drag) drag={id:point.identifier,x,y};
+        continue;
+      }
+      if (!drag && (policy.drag || policy.tap)) drag={id:point.identifier,x,y};
     }
   }
   function advance(ticks,bits) {
@@ -250,7 +312,7 @@ async function start(api,game,config,createWebGL2) {
       last=now;
       const ticks=Math.floor(carry/1000);
       carry-=ticks*1000;
-      buttons=held|pending;
+      buttons=held|zoneHeld|pending;
       const split=ticks>1 && buttons!==held;
       advance(split ? 1 : ticks,buttons);
       if (split) advance(ticks-1,held);

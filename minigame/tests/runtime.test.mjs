@@ -588,3 +588,58 @@ test('HD tables validate before canvas creation and image failures are explicit'
     host.clean();
   }
 });
+
+test('ui touch policy maps configurable zones with multi-touch and disables gestures',async()=>{
+  const ui={input:'touch',touch:{tap:false,drag:false,menu:false,choice:'off',
+    zones:[{key:'K',x:0.6,y:0.6,w:0.2,h:0.2},{key:'L',x:0.8,y:0.6,w:0.2,h:0.2}]}};
+  const {host,frames,run}=fixture();
+  const app=await run({ui});host.pump(0);
+  host.touch('Start',100,100);host.touch('End',100,100);host.pump(17);
+  assert.deepEqual(frames.at(-1),[1,0]);
+  host.touch('Start',520,420,1);host.pump(34);
+  assert.deepEqual(frames.at(-1),[1,32]);
+  host.pump(51);assert.deepEqual(frames.at(-1),[1,32]);
+  host.touch('Start',700,420,2);host.pump(68);
+  assert.deepEqual(frames.at(-1),[1,96]);
+  host.touch('End',520,420,1);host.pump(85);
+  assert.deepEqual(frames.at(-1),[1,64]);
+  host.touch('End',700,420,2);host.pump(102);
+  assert.deepEqual(frames.at(-1),[1,0]);
+  host.touch('Start',780,80);host.touch('End',780,80);host.pump(119);
+  assert.deepEqual(frames.at(-1),[1,0]);
+  app.close();host.clean();
+});
+
+test('ui touch policy can disable choice thirds and drag while keeping taps',async()=>{
+  {
+    const {host,game,frames,run}=fixture();
+    game.state=1;
+    const app=await run({ui:{touch:{choice:'off'}}});host.pump(0);
+    host.touch('Start',400,300);host.touch('End',400,300);host.pump(17);
+    assert.deepEqual(frames.at(-1),[1,16]);
+    app.close();host.clean();
+  }
+  {
+    const {host,frames,run}=fixture();
+    const app=await run({ui:{touch:{drag:false}}});host.pump(0);
+    host.touch('Start',200,300);host.touch('Move',100,300);host.pump(17);
+    assert.deepEqual(frames.at(-1),[1,0]);
+    host.touch('End',100,300);host.pump(34);
+    assert.deepEqual(frames.at(-1),[1,16]);
+    app.close();host.clean();
+  }
+});
+
+test('invalid ui touch policy rejects startup before creating graphics',async()=>{
+  for (const ui of [
+    {}, {input:'keyboard'}, {touch:{tap:1}}, {touch:{choice:'halves'}},
+    {touch:{zones:[{key:'Z',x:0,y:0,w:1,h:1}]}},
+    {touch:{zones:[{key:'K',x:0.8,y:0,w:0.5,h:1}]}},
+    {touch:{zones:[{key:'K',x:0,y:0,w:1,h:1,extra:1}]}}
+  ]) {
+    const {host,run}=fixture();
+    delete host.api.createCanvas;
+    await assert.rejects(run({ui}),/ui|touch zone/);
+    assert.deepEqual(host.contexts,[]);host.clean();
+  }
+});

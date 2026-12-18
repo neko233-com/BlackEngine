@@ -7,6 +7,7 @@ import {crc32, deflateSync} from 'node:zlib';
 import {createHash} from 'node:crypto';
 import {fromPng} from '../tools/texture-import.mjs';
 import {decodeBank} from '../web/audio.mjs';
+import {buildPlatformFiles, normalizeUi} from './settings.mjs';
 import postFX from './runtime/post.js';
 
 const budget = 16 * 1024 * 1024; // Engine policy, conservative raw size before IDE processing.
@@ -23,16 +24,12 @@ function read(file, limit=budget) {
   check(data.length===info.size, 'File changed: '+file);
   return data;
 }
-function options({platform,appid,title,width,height}) {
-  check(platform==='wechat' || platform==='douyin', 'Unknown mini-game platform');
-  const wx=platform==='wechat';
-  check(!appid || (typeof appid==='string' && (wx ? /^wx[0-9a-f]{16}$/ : /^tt[A-Za-z0-9]{16,32}$/).test(appid)), 'Invalid platform ID');
-  check(typeof title==='string' && title.trim() && title.length<=80 && !/\p{Cc}/u.test(title), 'Invalid title');
-  for (const side of [width,height]) check(Number.isInteger(side) && side>=240 && side<=8192, 'Invalid design size');
-  const project={projectname:title,setting:{es6:false}};
-  if (wx) project.compileType='game';
-  if (appid) project.appid=appid;
-  return {project,game:{deviceOrientation:width>height?'landscape':'portrait'}};
+function options(opts) {
+  const {platform} = opts;
+  check(platform === 'wechat' || platform === 'douyin', 'Unknown mini-game platform');
+  if (opts.hd !== undefined && opts.hd !== null && typeof opts.hd !== 'boolean') throw Error('Invalid hd setting');
+  const {project, game} = buildPlatformFiles(opts);
+  return {project, game};
 }
 
 function chunk(name,bytes) {
@@ -111,11 +108,14 @@ function hdConfig(hd) {
   });
   return {width:hd.width,height:hd.height,files};
 }
-function gameConfig({platform,width,height,post=null,backend=platform==='wechat'?'auto':'webgpu'},audio={},hd=null) {
-  check(backend==='webgpu' || (platform==='wechat' && ['auto','webgl2'].includes(backend)),
+function gameConfig({platform,width,height,post=null,backend=platform==='wechat'?'auto':'webgpu',ui=null},audio={},hd=null) {
+  const actualBackend=backend===null||backend===undefined ? (platform==='wechat'?'auto':'webgpu') : backend;
+  check(actualBackend==='webgpu' || (platform==='wechat' && ['auto','webgl2'].includes(actualBackend)),
     'Unsupported mini-game host backend');
-  const config={width,height,backend,atlas:'assets/sprites.png',atlasBytes:'assets/sprites.bin',audio,
+  const config={width,height,backend:actualBackend,atlas:'assets/sprites.png',atlasBytes:'assets/sprites.bin',audio,
     post:post===null ? null : postFX.validatePost(post)};
+  const uiPolicy=normalizeUi(ui);
+  if (uiPolicy !== null) config.ui=uiPolicy;
   if (hd!==null) config.hd=hdConfig(hd);
   return config;
 }
@@ -180,17 +180,28 @@ export function inspect(dir,platform) {
   const entry=script('game.js');
   const line=entry.match(/^const config=(.+);$/m);
   check(line,'Missing entry config');
-  const {width,height,post,audio,backend,hd}=JSON.parse(line[1]);
-  const config=gameConfig({platform,width,height,post,backend},audio,hd===undefined ? null : hd);
+  const parsed=JSON.parse(line[1]);
+  const {width,height,post,audio,backend,hd}=parsed;
+  const config=gameConfig({platform,width,height,post,backend,ui:parsed.ui},audio,hd===undefined ? null : hd);
   check(entry===boot(platform,config),'Entry does not match host or resource references');
   const gl=config.backend!=='webgpu';
   exactFiles(dir,['assets','project.config.json','game.json','game.js','gameplay.js',...hosts,
     ...(gl?['webgl2.js']:[])]);
   if (gl) check(script('webgl2.js')===glModule(),'Unexpected runtime: webgl2.js');
   const metadata=utf8.decode(load('project.config.json'));
-  const {projectname:title,appid}=JSON.parse(metadata);
-  const {game,project}=options({platform,title,appid,width,height});
-  check(metadata===json(project) && utf8.decode(load('game.json'))===json(game),'Invalid project/game configuration');
+  const projectMeta=JSON.parse(metadata);
+  const gameMetadata=utf8.decode(load('game.json'));
+  const gameMeta=JSON.parse(gameMetadata);
+  check(projectMeta && typeof projectMeta==='object' && !Array.isArray(projectMeta),'Invalid project configuration');
+  check(gameMeta && typeof gameMeta==='object' && !Array.isArray(gameMeta),'Invalid game configuration');
+  const projectConfig=(projectMeta.libVersion!==undefined || projectMeta.setting!==undefined)
+    ? {...(projectMeta.libVersion!==undefined ? {libVersion:projectMeta.libVersion} : {}),
+       ...(projectMeta.setting!==undefined ? {setting:projectMeta.setting} : {})}
+    : undefined;
+  const {game,project}=options({platform,title:projectMeta.projectname,appid:projectMeta.appid,
+    width,height,orientation:gameMeta.deviceOrientation,showStatusBar:gameMeta.showStatusBar,
+    resizable:gameMeta.resizable,networkTimeout:gameMeta.networkTimeout,projectConfig});
+  check(metadata===json(project) && gameMetadata===json(game),'Invalid project/game configuration');
   for (const name of hosts) {
     check(script(name)===utf8.decode(read(join(runtime,name))), 'Unexpected runtime: '+name);
   }
@@ -228,17 +239,18 @@ export function inspect(dir,platform) {
   const atlas=fromPng(load(config.atlas));
   check(atlas.readUInt32LE(4)===512 && atlas.readUInt32LE(8)===512,'Invalid atlas dimensions');
   check(load(config.atlasBytes).equals(atlas.subarray(12)),'RGBA atlas mismatch');
-  return {platform,backend:config.backend,post,localOnly:!appid,files,bytes,sha256:hash.digest('hex'),
+  return {platform,backend:config.backend,post,localOnly:!projectMeta.appid,files,bytes,sha256:hash.digest('hex'),
     hdLayers:config.hd?config.hd.files.length:0};
 }
 
-function assemble(stage,dir) {
+export function assemble(stage,dir) {
   exactFiles(dir,[]);
-  const opts=JSON.parse(utf8.decode(read(join(stage,'export.json'),4096)));
+  const opts=JSON.parse(utf8.decode(read(join(stage,'export.json'),16384)));
   const {project,game}=options(opts);
   const {platform}=opts;
   let hd=null;
   const hdStage=join(stage,'hd');
+  if (existsSync(hdStage) && opts.hd === false) throw Error('HD layer pack conflicts with disabled hd setting');
   if (existsSync(hdStage)) {
     const manifest=JSON.parse(utf8.decode(read(join(hdStage,'manifest.json'),4096)));
     check(manifest && manifest.format==='be.hdmini/1' && Object.keys(manifest).length===5 &&
