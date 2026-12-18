@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { execFileSync } from 'node:child_process';
 import { crc32, deflateSync } from 'node:zlib';
 import { cookTexture, fromPalette, fromPng } from './texture-import.mjs';
-import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync, readdirSync, unlinkSync, rmdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync, readdirSync, unlinkSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'be-layers-'));
@@ -160,4 +162,36 @@ test('2048 squared exact maximum and color bytes survive the entire upload paylo
   assert.equal(payload.length, 16777228);
   assert.equal(payload[12], 255);
   assert.equal(payload.at(-1), 101);
+});
+
+test('CLI --cache is content addressed, platform independent and invalidates on layer edits', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'be-texture-cache-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const cli = fileURLToPath(new URL('./texture-import.mjs', import.meta.url));
+  const put = (name, obj) => {
+    const file = join(dir, name);
+    writeFileSync(file, JSON.stringify(obj));
+    return file;
+  };
+  const layerA = put('a.json', {format:'be.texture/1', palette:{a:'112233ff'}, rows:['aa']});
+  const layerB = put('b.json', {format:'be.texture/1', palette:{b:'ffddee77'}, rows:['bb']});
+  const array = put('layers.json', {format:'be.layers/1', layers:[{id:1,source:'a.json'},{id:2,source:'b.json'}]});
+  const cache = join(dir, 'cache');
+  const run = (out) => execFileSync(process.execPath, [cli, array, join(dir, out), '--deps', '--cache', cache], {encoding:'utf8'});
+  assert.deepEqual(JSON.parse(run('one.betex')), [layerA, layerB]);
+  const entries = () => readdirSync(cache).filter(n => n.endsWith('.betex'));
+  assert.equal(entries().length, 1);
+  // Same content from another directory and output path hits the same entry.
+  const copy = mkdtempSync(join(tmpdir(), 'be-texture-cache-copy-'));
+  t.after(() => rmSync(copy, {recursive:true, force:true}));
+  for (const name of ['a.json','b.json','layers.json']) writeFileSync(join(copy, name), readFileSync(join(dir, name)));
+  const hit = JSON.parse(execFileSync(process.execPath, [cli, join(copy, 'layers.json'), join(copy, 'out.betex'), '--deps', '--cache', cache], {encoding:'utf8'}));
+  assert.deepEqual(hit, [join(copy, 'a.json'), join(copy, 'b.json')]);
+  assert.equal(entries().length, 1);
+  assert.deepEqual(readFileSync(join(dir, 'one.betex')), readFileSync(join(copy, 'out.betex')));
+  // Editing one layer changes the key and cooks fresh bytes.
+  writeFileSync(layerB, JSON.stringify({format:'be.texture/1', palette:{b:'00ff0077'}, rows:['bb']}));
+  run('two.betex');
+  assert.equal(entries().length, 2);
+  assert.notDeepEqual(readFileSync(join(dir, 'one.betex')), readFileSync(join(dir, 'two.betex')));
 });

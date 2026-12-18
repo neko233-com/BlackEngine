@@ -1,8 +1,9 @@
 // Offline asset importer, Node 22+. BTX1 images and BTX2 arrays share a 12-byte header.
-import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { crc32, inflateSync } from 'node:zlib';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 function check(ok, reason) {
   if (!ok) throw new Error(reason);
@@ -41,10 +42,6 @@ export function fromPalette(doc) {
   return out;
 }
 
-function paeth(a, b, c) {
-  const da = Math.abs(b-c), db = Math.abs(a-c), dc = Math.abs(a+b-2*c);
-  return da <= db && da <= dc ? a : db <= dc ? b : c;
-}
 
 // Reject unsupported image modes rather than silently dropping transparency or animation.
 export function fromPng(file) {
@@ -99,29 +96,69 @@ function decodePng(file, allocate, offset) {
   const compressed = Buffer.concat(chunks);
   const {buffer: raw, engine} = inflateSync(compressed, {maxOutputLength:length, info:true});
   check(raw.length === length && engine.bytesWritten === compressed.length, 'Invalid PNG scanline length');
+  // Filter type is constant per row: specialize each loop so the unfilter keeps
+  // no per-pixel dispatch. Paeth and Average stay sequential by nature.
+  const rowBytes = w * channels;
   let dst = offset;
-  for (let row = 0; row < h; row++) {
-    const type = raw[row * stride];
+  for (let row = 0, base = 0; row < h; row++, base += stride) {
+    const type = raw[base];
     check(type <= 4, 'Bad PNG filter');
-    for (let j = 0, i = row * stride + 1; j < stride-1; j++, i++) {
-      const a = j >= channels ? raw[i-channels] : 0;
-      const b = row ? raw[i-stride] : 0;
-      const c = row && j >= channels ? raw[i-stride-channels] : 0;
-      const d = type === 0 ? 0 : type === 1 ? a : type === 2 ? b :
-        type === 3 ? (a+b) >> 1 : paeth(a,b,c);
-      out[dst++] = raw[i] = (raw[i] + d) & 255;
-      if (channels === 3 && j % 3 === 2) out[dst++] = 255;
+    const cur = base + 1, up = cur - stride, first = row > 0;
+    if (type === 1) {
+      for (let j = channels; j < rowBytes; j++) raw[cur+j] = (raw[cur+j] + raw[cur+j-channels]) & 255;
+    } else if (type === 2) {
+      if (first) { for (let j = 0; j < rowBytes; j++) raw[cur+j] = (raw[cur+j] + raw[up+j]) & 255; }
+    } else if (type === 3) {
+      if (first) {
+        for (let j = 0; j < channels; j++) raw[cur+j] = (raw[cur+j] + (raw[up+j] >> 1)) & 255;
+        for (let j = channels; j < rowBytes; j++) {
+          raw[cur+j] = (raw[cur+j] + ((raw[cur+j-channels] + raw[up+j]) >> 1)) & 255;
+        }
+      } else {
+        for (let j = channels; j < rowBytes; j++) raw[cur+j] = (raw[cur+j] + (raw[cur+j-channels] >> 1)) & 255;
+      }
+    } else if (type === 4) {
+      if (first) {
+        for (let j = 0; j < channels; j++) raw[cur+j] = (raw[cur+j] + raw[up+j]) & 255;
+        for (let j = channels; j < rowBytes; j++) {
+          const a = raw[cur+j-channels], b = raw[up+j], c = raw[up+j-channels];
+          const p = a + b - c;
+          let pa = p - a; if (pa < 0) pa = -pa;
+          let pb = p - b; if (pb < 0) pb = -pb;
+          let pc = p - c; if (pc < 0) pc = -pc;
+          raw[cur+j] = (raw[cur+j] + (pa <= pb && pa <= pc ? a : pb <= pc ? b : c)) & 255;
+        }
+      } else {
+        for (let j = channels; j < rowBytes; j++) raw[cur+j] = (raw[cur+j] + raw[cur+j-channels]) & 255;
+      }
+    }
+    if (channels === 4) {
+      raw.copy(out, dst, cur, cur + rowBytes);
+      dst += rowBytes;
+    } else {
+      const end = cur + rowBytes;
+      for (let s = cur; s < end; s += 3) {
+        out[dst++] = raw[s]; out[dst++] = raw[s+1]; out[dst++] = raw[s+2]; out[dst++] = 255;
+      }
     }
   }
   return out;
 }
 
-function source(path) {
+function sourceBytes(path) {
   const stat = lstatSync(path);
   check(stat.isFile() && stat.size <= 32*1024*1024, 'Expected regular texture source up to 32 MiB');
   const data = readFileSync(path);
   check(data.length === stat.size, 'Texture changed during import');
+  return data;
+}
+
+function decodeSource(path, data) {
   return /\.png$/i.test(path) ? fromPng(data) : JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(data));
+}
+
+function source(path) {
+  return decodeSource(path, sourceBytes(path));
 }
 
 const GUID_PATTERN = /^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/;
@@ -181,22 +218,42 @@ function layerPath(root, path, context) {
   return root;
 }
 
+// Resolve every layer source of a be.layers/1 descriptor without decoding pixels.
+function layerFiles(input, doc, dependencies) {
+  const layers = doc.layers;
+  check(Object.keys(doc).length === 2 && Array.isArray(layers) && layers.length >= 2 && layers.length <= 64,
+    'Expected 2..64 texture layers');
+  const root = dirname(resolve(input));
+  const context = {};
+  const files = [];
+  for (let i=0; i<layers.length; i++) {
+    const item = layers[i];
+    check(item?.id === i+1 && Object.keys(item).length === 2, 'Expected ordered layer IDs 1..N');
+    const file = layerPath(root, item.source, context);
+    if (dependencies) dependencies.add(file);
+    files.push(file);
+  }
+  return files;
+}
+
+function probe(input) {
+  const data = sourceBytes(input);
+  if (/\.png$/i.test(input)) return {files: [input], deps: []};
+  const doc = JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(data));
+  if (doc?.format !== 'be.layers/1') return {files: [input], deps: []};
+  const deps = layerFiles(input, doc);
+  return {files: [input, ...deps], deps};
+}
+
 export function cookTexture(input, dependencies = new Set()) {
   const doc = source(input);
   if (Buffer.isBuffer(doc)) return doc;
   if (doc?.format !== 'be.layers/1') return fromPalette(doc);
   const layers = doc.layers;
-  check(Object.keys(doc).length === 2 && Array.isArray(layers) && layers.length >= 2 && layers.length <= 64,
-    'Expected 2..64 texture layers');
+  const files = layerFiles(input, doc, dependencies);
   let result, width, height;
-  const root = dirname(resolve(input));
-  const context = {};
-  for (let i=0; i<layers.length; i++) {
-    const item = layers[i];
-    check(item?.id === i+1 && Object.keys(item).length === 2, 'Expected ordered layer IDs 1..N');
-    const file = layerPath(root, item.source, context);
-    dependencies.add(file);
-    const raw = source(file);
+  for (let i=0; i<files.length; i++) {
+    const raw = source(files[i]);
     const image = Buffer.isBuffer(raw) ? raw : fromPalette(raw);
     const w = image.readUInt32LE(4), h = image.readUInt32LE(8);
     if (!i) {
@@ -215,14 +272,79 @@ export function cookTexture(input, dependencies = new Set()) {
   return result;
 }
 
+function sha256Hex(data) {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+// Content-addressed key: platform, output directory and absolute paths never
+// participate, so switching export targets reuses the cooked texture.
+function cacheKey(probeResult) {
+  const hash = createHash('sha256');
+  hash.update('texture-cook/1:');
+  hash.update(sha256Hex(readFileSync(fileURLToPath(import.meta.url))));
+  for (const file of probeResult.files) hash.update('\n' + sha256Hex(readFileSync(file)));
+  return hash.digest('hex');
+}
+
+function readCached(cacheDir, key) {
+  const entry = join(cacheDir, key + '.betex');
+  const pointer = entry + '.sha256';
+  try {
+    if (!existsSync(entry) || !existsSync(pointer)) return null;
+    const want = readFileSync(pointer, 'latin1').trim();
+    const bytes = readFileSync(entry);
+    const tag = bytes.toString('ascii', 0, 4);
+    if ((tag !== 'BTX1' && tag !== 'BTX2') || want !== sha256Hex(bytes)) return null;
+    return bytes;
+  } catch { return null; }
+}
+
+function storeCached(cacheDir, key, bytes) {
+  try {
+    mkdirSync(cacheDir, {recursive: true});
+    const entry = join(cacheDir, key + '.betex');
+    const suffix = '.' + process.pid + '.' + Math.random().toString(16).slice(2) + '.tmp';
+    writeFileSync(entry + suffix, bytes);
+    renameSync(entry + suffix, entry);
+    writeFileSync(entry + '.sha256' + suffix, sha256Hex(bytes));
+    renameSync(entry + '.sha256' + suffix, entry + '.sha256');
+  } catch { /* the cache is optional; the cooked output already exists */ }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const [, , input, output] = process.argv;
+    let input = null, output = null, depsOut = false, cacheDir = null, rebuild = false;
+    const argv = process.argv.slice(2);
+    for (let i = 0; i < argv.length; i++) {
+      const arg = argv[i];
+      if (arg === '--deps') depsOut = true;
+      else if (arg === '--cache') { cacheDir = argv[++i]; check(typeof cacheDir === 'string' && cacheDir.length > 0, 'Missing cache directory'); }
+      else if (arg === '--rebuild') rebuild = true;
+      else if (input === null) input = arg;
+      else if (output === null) output = arg;
+      else throw new Error('Unexpected argument: ' + arg);
+    }
+    check(typeof input === 'string' && typeof output === 'string', 'Expected input and output paths');
     const deps = new Set();
-    const bytes = cookTexture(input, deps);
-    writeFileSync(output, bytes, {flag:'wx'});
+    let bytes = null;
+    if (cacheDir) {
+      const shape = probe(input);
+      const key = cacheKey(shape);
+      if (!rebuild) bytes = readCached(cacheDir, key);
+      if (bytes) {
+        writeFileSync(output, bytes, {flag:'wx'});
+        for (const dep of shape.deps) deps.add(dep);
+      } else {
+        bytes = cookTexture(input, deps);
+        writeFileSync(output, bytes, {flag:'wx'});
+        storeCached(cacheDir, key, bytes);
+      }
+    } else {
+      bytes = cookTexture(input, deps);
+      writeFileSync(output, bytes, {flag:'wx'});
+    }
     const array = bytes.toString('ascii',0,4) === 'BTX2';
-    if (process.argv[4] === '--deps') console.log(JSON.stringify([...deps]));
+    if (depsOut) console.log(JSON.stringify([...deps]));
     else if (array) console.log('BTX2 ' + bytes.readUInt16LE(4) + 'x' + bytes.readUInt16LE(6) + 'x' + bytes.readUInt32LE(8));
     else console.log('BTX1 ' + bytes.readUInt32LE(4) + 'x' + bytes.readUInt32LE(8));
   } catch (error) {
