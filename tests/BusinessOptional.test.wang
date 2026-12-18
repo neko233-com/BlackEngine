@@ -1,0 +1,141 @@
+// 二方可选服务：locale / save / dialogue / logic 的开启、状态与句柄访问。
+// 这些服务不带 233 后缀，属于引擎内置但默认关闭的模块。
+import "../src/business/Modules.wang" as services;
+import "../src/business/Locale.wang" as loc;
+import "../src/business/Save.wang" as sav;
+import "../src/business/Dialogue.wang" as dlg;
+import "../src/business/Logic.wang" as lgo;
+@Version("1")
+
+let STORY = r##":: start
+@who 旁白
+@set name "小林"
+早上好，{name}。
+@end
+"##;
+
+fn Text()->services.Options {
+    let o=services.Options();
+    o.locale=true;o.language="zh";
+    o.save=true;
+    o.dialogue=true;
+    o.logic=true;
+    return o;
+}
+
+@test
+fn optional_services_are_off_by_default() {
+    let o=services.Options();
+    Assert(!o.locale);
+    Assert(!o.save);
+    Assert(!o.dialogue);
+    Assert(!o.logic);
+    AssertEq(o.language,"zh");
+    let s=services.Open(o);
+    AssertEq(services.Status(s,"locale"),"off");
+    AssertEq(services.Status(s,"save"),"off");
+    AssertEq(services.Status(s,"dialogue"),"off");
+    AssertEq(services.Status(s,"logic"),"off");
+    AssertEq(services.Status(s,"events"),"off");
+    AssertEq(services.Status(s,"nope"),"unknown");
+    services.Close(s);
+}
+
+@test
+fn enabling_all_text_services_reports_running() {
+    let o=Text();
+    Assert(services.SetEnabled(o,"locale",true));
+    Assert(services.SetEnabled(o,"save",true));
+    Assert(services.SetEnabled(o,"dialogue",true));
+    Assert(services.SetEnabled(o,"logic",true));
+    Assert(!services.SetEnabled(o,"nope",true));
+
+    let s=services.Open(o);
+    AssertEq(services.Status(s,"locale"),"running");
+    AssertEq(services.Status(s,"save"),"running");
+    AssertEq(services.Status(s,"logic"),"running");
+    // 剧本还没注入 -> dialogue 是 unavailable，不会假装 running
+    AssertEq(services.Status(s,"dialogue"),"unavailable");
+    Assert(services.Enabled(s,"locale"));
+    Assert(!services.Enabled(s,"dialogue"));
+
+    services.Close(s);
+    AssertEq(services.Status(s,"locale"),"closed");
+    AssertEq(services.Status(s,"save"),"closed");
+}
+
+@test
+fn locale_handle_works_after_open() {
+    let o=Text();
+    let s=services.Open(o);
+    let l=services.Locale(s);
+    AssertEq(l.defaultCode,"zh");
+    Assert(loc.LocaleSet(l,"zh","hi","你好"));
+    AssertEq(loc.LocaleGet(l,"zh","hi"),"你好");
+    services.Close(s);
+}
+
+@test
+fn save_handle_keeps_slots() {
+    let s=services.Open(Text());
+    let st=services.Saves(s);
+    let sv=sav.SaveNew(2);
+    sav.SaveSetInt(sv,"gold",42);
+    Assert(sav.StorePut(st,"slot1",sv));
+    Assert(sav.StoreHas(st,"slot1"));
+    AssertEq(sav.SaveGetInt(sav.StoreGet(st,"slot1"),"gold"),42);
+    let text=sav.SaveEncode(sv);
+    Assert(sav.SaveDecode(text).checksumOk);
+    services.Close(s);
+}
+
+@test
+fn dialogue_requires_a_compiled_script() {
+    let s=services.Open(Text());
+    let bad=dlg.DlgCompile(":: a\n@go nowhere\n");
+    Assert(!services.SetScript(s,bad));              // 编译失败不替换
+    AssertEq(services.Status(s,"dialogue"),"unavailable");
+
+    let good=dlg.DlgCompile(STORY);
+    Assert(good.ok);
+    Assert(services.SetScript(s,good));
+    AssertEq(services.Status(s,"dialogue"),"running");
+    AssertEq(services.Dialogue(s).start,"start");
+    services.Close(s);
+}
+
+@test
+fn logic_registry_tracks_modules() {
+    let s=services.Open(Text());
+    let reg=services.Logic(s);
+    AssertEq(lgo.RegAdd(reg,"world",10),0);
+    AssertEq(lgo.RegAdd(reg,"input",0),1);
+    AssertEq(lgo.RegStartAll(reg),2);
+    AssertEq(lgo.RegOrderAt(reg,0),"input");
+    AssertEq(lgo.RegOrderAt(reg,1),"world");
+    services.Close(s);
+    // 会话关闭后再取句柄必须 Panic（服务已不可用），这里只验证状态即可
+}
+
+@test
+fn text_kits_compose_end_to_end() {
+    let s=services.Open(Text());
+    let l=services.Locale(s);
+    loc.LocaleSet(l,"zh","hud.gold",r##"金币：{n}"##);
+    let a=loc.ArgsNew();
+    let st=services.Saves(s);
+    let sv=sav.SaveNew(1);
+    Assert(services.SetScript(s,dlg.DlgCompile(STORY)));
+    let r=dlg.DlgNew(services.Dialogue(s),"");
+    AssertEq(dlg.DlgLine(r),"早上好，小林。");
+
+    sav.SaveSetStr(sv,"node",dlg.DlgNode(r));
+    loc.ArgsSetInt(a,"n",dlg.DlgNum(r,"gold"));
+    sav.SaveSetStr(sv,"hud",loc.LocaleFormat(l,"zh","hud.gold",a));
+    let doc=sav.SaveDecode(sav.SaveEncode(sv));
+    Assert(doc.ok);
+    Assert(doc.checksumOk);
+    AssertEq(sav.SaveGetStr(doc.save,"node"),"start");
+    AssertEq(sav.SaveGetStr(doc.save,"hud"),"金币：0");
+    services.Close(s);
+}

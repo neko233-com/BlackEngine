@@ -3,6 +3,10 @@
 import "Events.wang" as events;
 import "AutoReference.wang" as refs;
 import "ConfigReload.wang" as cfg;
+import "Locale.wang" as loc;
+import "Save.wang" as sav;
+import "Dialogue.wang" as dlg;
+import "Logic.wang" as lgo;
 import "../core/Component.wang" as core;
 import "../audio/Duplex.wang" as duplex;
 import "../audio/AudioSystem.wang" as audio;
@@ -16,14 +20,19 @@ pub interface SpineProvider {
 }
 pub class Options {
     events:bool; auto_reference:bool; config_reload:bool; audio:bool; spine_gpu:bool;
+    locale:bool; save:bool; dialogue:bool; logic:bool;
+    language:string;
     channels:int32; listeners:int32; depth:int32;
     inputs:int32; ring:int32; block:int32; voices:int64;
     providers:List<SpineProvider>;
 }
 pub fn Options()->Options {
     return new Options{events:false,auto_reference:false,config_reload:false,audio:false,spine_gpu:false,
+        locale:false,save:false,dialogue:false,logic:false,language:"zh",
         channels:16,listeners:128,depth:4,inputs:4,ring:2048,block:256,voices:16,providers:List.New()};
 }
+// 默认语言必须在 Open 之前定好；改了不会影响已打开的会话。
+pub fn SetLanguage(o:Options,code:string){o.language=code;}
 // Options are an explicit recipe. Changing them never mutates a live session.
 pub fn SetEnabled(o:Options,name:string,on:bool)->bool {
     if(name=="events"){o.events=on;}
@@ -31,6 +40,10 @@ pub fn SetEnabled(o:Options,name:string,on:bool)->bool {
     else if(name=="config_reload"){o.config_reload=on;}
     else if(name=="audio"){o.audio=on;}
     else if(name=="spine_gpu"){o.spine_gpu=on;}
+    else if(name=="locale"){o.locale=on;}
+    else if(name=="save"){o.save=on;}
+    else if(name=="dialogue"){o.dialogue=on;}
+    else if(name=="logic"){o.logic=on;}
     else{return false;}
     return true;
 }
@@ -45,10 +58,12 @@ pub class Session {
     buses:List<events.Bus>; registries:List<core.ComponentRegistry>;
     references:List<refs.AutoReferenceComponent>; databases:List<cfg.Database>;
     streams:List<duplex.Duplex>; mixers:List<audio.AudioSystem>; providers:List<SpineProvider>;
+    locales:List<loc.Locale>; saves:List<sav.Store>; scripts:List<dlg.Script>; logics:List<lgo.Registry>;
 }
 pub fn Status(s:Session,name:string)->string {
     if(name!="events" && name!="auto_reference" && name!="config_reload" &&
-        name!="audio" && name!="spine_gpu"){return "unknown";}
+        name!="audio" && name!="spine_gpu" && name!="locale" && name!="save" &&
+        name!="dialogue" && name!="logic"){return "unknown";}
     if(s.failed_module==name){return "failed";}
     if(!s.running){return "closed";}
     if(name=="events" && s.buses.Len()>0){
@@ -68,6 +83,13 @@ pub fn Status(s:Session,name:string)->string {
         if(!s.providers.Get(0).Live()){return "unavailable";}
         return "running";
     }
+    if(name=="locale" && s.locales.Len()>0){return "running";}
+    if(name=="save" && s.saves.Len()>0){return "running";}
+    if(name=="dialogue" && s.scripts.Len()>0){
+        if(!s.scripts.Get(0).ok){return "unavailable";}
+        return "running";
+    }
+    if(name=="logic" && s.logics.Len()>0){return "running";}
     return "off";
 }
 pub fn Enabled(s:Session,name:string)->bool{return Status(s,name)=="running";}
@@ -92,6 +114,8 @@ pub fn Close(s:Session){
         while(i<s.references.Len()){s.references.Get(i).SetEnabled(false);i+=1;}
         s.references.Clear();core.RegClear(s.registries.Get(0));s.registries.Clear();
     }
+    // 二方可选服务都是纯数据，直接丢弃句柄即可，无需释放设备资源。
+    s.locales.Clear();s.saves.Clear();s.scripts.Clear();s.logics.Clear();
     if(s.buses.Len()>0){events.Dispose(s.buses.Get(0));s.buses.Clear();}
 }
 fn Reject(s:Session,name:string,reason:string)->Session {
@@ -102,7 +126,8 @@ fn Reject(s:Session,name:string,reason:string)->Session {
 pub fn Open(o:Options)->Session {
     let s=new Session{running:false,failed_module:"",error:"",buses:List.New(),
         registries:List.New(),references:List.New(),databases:List.New(),streams:List.New(),
-        mixers:List.New(),providers:List.New()};
+        mixers:List.New(),providers:List.New(),locales:List.New(),saves:List.New(),
+        scripts:List.New(),logics:List.New()};
     if(o.spine_gpu && o.providers.Len()!=1){
         return Reject(s,"spine_gpu","Expected one explicit Spine GPU provider");
     }
@@ -128,6 +153,15 @@ pub fn Open(o:Options)->Session {
         s.providers.Push(provider);
         if(!provider.Live()){return Reject(s,"spine_gpu","Spine GPU provider did not become ready");}
     }
+    if(o.locale){
+        var code=o.language;
+        if(code==""){code="zh";}
+        s.locales.Push(loc.LocaleNew(code));
+    }
+    if(o.save){s.saves.Push(sav.StoreNew());}
+    // 剧本由 SetScript 注入；未注入时 dialogue 处于 unavailable，不是 running。
+    if(o.dialogue){s.scripts.Push(dlg.DlgBlank());}
+    if(o.logic){s.logics.Push(lgo.RegistryNew());}
     s.running=true;
     return s;
 }
@@ -151,6 +185,27 @@ pub fn Stream(s:Session)->duplex.Duplex{
 }
 pub fn Mixer(s:Session)->audio.AudioSystem{
     RequireService(s,"audio");return s.mixers.Get(0);
+}
+// —— 二方可选服务（无 233 后缀，全部可关）——
+pub fn Locale(s:Session)->loc.Locale{
+    RequireService(s,"locale");return s.locales.Get(0);
+}
+pub fn Saves(s:Session)->sav.Store{
+    RequireService(s,"save");return s.saves.Get(0);
+}
+pub fn Dialogue(s:Session)->dlg.Script{
+    RequireService(s,"dialogue");return s.scripts.Get(0);
+}
+// 注入已编译剧本；编译失败时不替换，返回 false 并保留原句柄。
+// 注意：不能走 RequireService —— 注入前 dialogue 本来就是 unavailable，这里是唯一的入口。
+pub fn SetScript(s:Session,sc:dlg.Script)->bool{
+    if(!s.running || s.scripts.Len()==0){Panic("business dialogue is not open");}
+    if(!sc.ok){return false;}
+    s.scripts.Clear();s.scripts.Push(sc);
+    return true;
+}
+pub fn Logic(s:Session)->lgo.Registry{
+    RequireService(s,"logic");return s.logics.Get(0);
 }
 // One typed binding set per owner. The registry is local to the session.
 pub fn Reference(s:Session,owner:int64)->refs.AutoReferenceComponent{

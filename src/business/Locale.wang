@@ -1,0 +1,417 @@
+// BlackEngine — optional localization service (二方库, opt-in via business.Modules).
+// Fallback chains, placeholders, plurals, coverage. No clock, no IO, no globals.
+@version("1")
+
+pub fn Version() -> string { return "1.0.0"; }
+
+// ---------------------------------------------------------------------------
+// 数据模型
+// ---------------------------------------------------------------------------
+
+pub class Lang {
+    code: string;
+    fallback: string;
+    table: Map<string, string>;
+}
+
+pub class Locale {
+    langs: Map<string, Lang>;
+    order: List<string>;
+    defaultCode: string;
+    missing: int64;
+    error: string;
+}
+
+pub class Hit {
+    ok: bool;
+    text: string;
+    code: string;       // 实际命中的语言（回退后）
+    fallback: bool;     // true = 当前语言没有，靠回退拿到
+}
+
+pub class Args {
+    kv: Map<string, string>;
+}
+
+pub fn ArgsNew() -> Args { return new Args { kv: Map.New() }; }
+pub fn ArgsSet(a: Args, key: string, v: string) { a.kv.Set(key, v); }
+pub fn ArgsSetInt(a: Args, key: string, v: int64) { a.kv.Set(key, ToString(v)); }
+pub fn ArgsCount(a: Args) -> int64 { return a.kv.Len(); }
+
+// ---------------------------------------------------------------------------
+// 注册语言与回退
+// ---------------------------------------------------------------------------
+
+pub fn LocaleNew(defaultCode: string) -> Locale {
+    let l = new Locale {
+        langs: Map.New(), order: List.New(), defaultCode: defaultCode, missing: 0, error: "",
+    };
+    LocaleAdd(l, defaultCode, "");
+    return l;
+}
+
+// 后注册的语言可以指向已注册的回退语言；自指或空码拒绝。
+pub fn LocaleAdd(l: Locale, code: string, fallback: string) -> bool {
+    if (code == "") { l.error = "empty locale code"; return false; }
+    if (l.langs.Has(code)) { l.error = "duplicate locale: " + code; return false; }
+    if (fallback == code) { l.error = "locale cannot fall back to itself: " + code; return false; }
+    if (fallback != "" && !l.langs.Has(fallback)) {
+        l.error = "fallback not registered: " + fallback;
+        return false;
+    }
+    l.langs.Set(code, new Lang { code: code, fallback: fallback, table: Map.New() });
+    l.order.Push(code);
+    return true;
+}
+
+pub fn LocaleHas(l: Locale, code: string) -> bool { return l.langs.Has(code); }
+pub fn LocaleCount(l: Locale) -> int64 { return l.order.Len(); }
+pub fn LocaleCodeAt(l: Locale, i: int64) -> string {
+    if (i < 0 || i >= l.order.Len()) { return ""; }
+    return l.order.Get(i as int32);
+}
+pub fn LocaleDefault(l: Locale) -> string { return l.defaultCode; }
+pub fn LocaleError(l: Locale) -> string { return l.error; }
+pub fn LocaleMissingCount(l: Locale) -> int64 { return l.missing; }
+pub fn LocaleResetMissing(l: Locale) { l.missing = 0; }
+
+fn LangOf(l: Locale, code: string) -> Lang {
+    if (!l.langs.Has(code)) { return new Lang { code: "", fallback: "", table: Map.New() }; }
+    return l.langs.Get(code);
+}
+
+// ---------------------------------------------------------------------------
+// 表读写
+// ---------------------------------------------------------------------------
+
+pub fn LocaleSet(l: Locale, code: string, key: string, text: string) -> bool {
+    if (key == "") { return false; }
+    if (!l.langs.Has(code)) { l.error = "unknown locale: " + code; return false; }
+    l.langs.Get(code).table.Set(key, text);
+    return true;
+}
+
+// 沿回退链查；返回命中语言与是否走了回退。
+pub fn LocaleLookup(l: Locale, code: string, key: string) -> Hit {
+    var cur = code;
+    var steps: int64 = 0;
+    while (cur != "" && steps < 16) {
+        if (l.langs.Has(cur)) {
+            let lg = l.langs.Get(cur);
+            if (lg.table.Has(key)) {
+                return new Hit { ok: true, text: lg.table.Get(key), code: cur, fallback: cur != code };
+            }
+            cur = lg.fallback;
+        } else {
+            cur = "";
+        }
+        steps += 1;
+    }
+    l.missing = l.missing + 1;
+    return new Hit { ok: false, text: "!" + key, code: "", fallback: false };
+}
+
+pub fn LocaleGet(l: Locale, code: string, key: string) -> string {
+    return LocaleLookup(l, code, key).text;
+}
+
+pub fn LocaleHasKey(l: Locale, code: string, key: string) -> bool {
+    if (!l.langs.Has(code)) { return false; }
+    return l.langs.Get(code).table.Has(key);
+}
+
+pub fn LocaleKeyCount(l: Locale, code: string) -> int64 {
+    if (!l.langs.Has(code)) { return 0; }
+    return l.langs.Get(code).table.Len();
+}
+
+pub fn LocaleKeys(l: Locale, code: string) -> List<string> {
+    let out: List<string> = List.New();
+    if (!l.langs.Has(code)) { return out; }
+    let ks = l.langs.Get(code).table.Keys();
+    var i: int32 = 0;
+    while (i < ks.Len()) {
+        out.Push(ks[i]);
+        i += 1;
+    }
+    SortStrs(out);
+    return out;
+}
+
+pub fn StrLess(a: string, b: string) -> bool {
+    let ab = a.AsBytes();
+    let bb = b.AsBytes();
+    var i: int32 = 0;
+    while (i < ab.Len() && i < bb.Len()) {
+        if (ab[i] != bb[i]) { return ab[i] < bb[i]; }
+        i += 1;
+    }
+    return ab.Len() < bb.Len();
+}
+
+fn SortStrs(xs: List<string>) {
+    var i: int64 = 1;
+    while (i < xs.Len()) {
+        let v = xs.Get(i as int32);
+        var j = i - 1;
+        var keep = true;
+        while (j >= 0 && keep) {
+            if (StrLess(v, xs.Get(j as int32))) {
+                xs.Set((j + 1) as int32, xs.Get(j as int32));
+                j -= 1;
+            } else {
+                keep = false;
+            }
+        }
+        xs.Set((j + 1) as int32, v);
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 表文本：key=value，# 注释，\n \r \\ 转义
+// ---------------------------------------------------------------------------
+
+pub class Loaded {
+    ok: bool;
+    error: string;
+    count: int64;
+}
+
+pub fn LocaleLoad(l: Locale, code: string, text: string) -> Loaded {
+    if (!l.langs.Has(code)) {
+        l.error = "unknown locale: " + code;
+        return new Loaded { ok: false, error: "unknown locale: " + code, count: 0 };
+    }
+    let raw = text.Split("\n");
+    var n: int64 = 0;
+    var ln: int64 = 0;
+    while (ln < raw.Len()) {
+        var line = raw.Get(ln as int32);
+        ln += 1;
+        if (line.EndsWith("\r")) { line = line.Substr(0, line.Len() - 1); }
+        let t = line.Trim();
+        if (t == "" || t.StartsWith("#")) { continue; }
+        let eq = t.IndexOf("=");
+        if (eq <= 0) {
+            return new Loaded { ok: false, error: "line " + ToString(ln) + ": missing '='", count: n };
+        }
+        let key = t.Substr(0, eq).Trim();
+        let rest = t.Substr(eq + 1, t.Len() - eq - 1);
+        let un = Unescape(rest);
+        if (!un.ok) {
+            return new Loaded { ok: false, error: "line " + ToString(ln) + ": bad escape", count: n };
+        }
+        if (!LocaleSet(l, code, key, un.text)) {
+            return new Loaded { ok: false, error: "line " + ToString(ln) + ": bad key", count: n };
+        }
+        n += 1;
+    }
+    return new Loaded { ok: true, error: "", count: n };
+}
+
+pub class Unesc {
+    ok: bool;
+    text: string;
+}
+
+pub fn Unescape(v: string) -> Unesc {
+    if (v.IndexOf("\\") < 0) { return new Unesc { ok: true, text: v }; }
+    var out = "";
+    let n = v.Len();
+    var i: int32 = 0;
+    while (i < n) {
+        let c = v.Substr(i, 1);
+        if (c == "\\") {
+            if (i + 1 >= n) { return new Unesc { ok: false, text: "" }; }
+            let e = v.Substr(i + 1, 1);
+            if (e == "\\") {
+                out = out + "\\";
+            } else if (e == "n") {
+                out = out + "\n";
+            } else if (e == "r") {
+                out = out + "\r";
+            } else {
+                return new Unesc { ok: false, text: "" };
+            }
+            i += 2;
+            continue;
+        }
+        out = out + c;
+        i += 1;
+    }
+    return new Unesc { ok: true, text: out };
+}
+
+pub fn Escape(v: string) -> string {
+    var out = "";
+    let n = v.Len();
+    var i: int32 = 0;
+    while (i < n) {
+        let c = v.Substr(i, 1);
+        if (c == "\\") {
+            out = out + "\\\\";
+        } else if (c == "\n") {
+            out = out + "\\n";
+        } else if (c == "\r") {
+            out = out + "\\r";
+        } else {
+            out = out + c;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// 确定性导出：键排序，同内容必得同字节。
+pub fn LocaleEncode(l: Locale, code: string) -> string {
+    if (!l.langs.Has(code)) { return ""; }
+    let keys = LocaleKeys(l, code);
+    var out = "";
+    var i: int64 = 0;
+    while (i < keys.Len()) {
+        let k = keys.Get(i as int32);
+        out = out + k + "=" + Escape(l.langs.Get(code).table.Get(k)) + "\n";
+        i += 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// 占位符
+// ---------------------------------------------------------------------------
+
+// {key} 替换；未提供的占位符原样保留（可见、可断言，不静默吞字）。
+pub fn LocaleFormat(l: Locale, code: string, key: string, a: Args) -> string {
+    let hit = LocaleLookup(l, code, key);
+    return FormatText(hit.text, a);
+}
+
+pub fn FormatText(text: string, a: Args) -> string {
+    let lb = r#"{"#;
+    if (text.IndexOf(lb) < 0) { return text; }
+    let n = text.Len();
+    var out = "";
+    var seg: int32 = 0;
+    var i: int32 = 0;
+    while (i < n) {
+        if (text.Substr(i, 1) == lb) {
+            var j = i + 1;
+            var found: int32 = -1;
+            while (j < n) {
+                if (text.Substr(j, 1) == "}") { found = j; break; }
+                j += 1;
+            }
+            if (found > i + 1) {
+                let k = text.Substr(i + 1, found - i - 1);
+                if (a.kv.Has(k)) {
+                    out = out + text.Substr(seg, i - seg) + a.kv.Get(k);
+                    seg = found + 1;
+                    i = found + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out = out + text.Substr(seg, n - seg);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// 复数：key.zero / key.one / key.other（缺 zero 时 0 用 other）
+// ---------------------------------------------------------------------------
+
+pub fn PluralSuffix(n: int64) -> string {
+    if (n == 0) { return ".zero"; }
+    if (n == 1) { return ".one"; }
+    return ".other";
+}
+
+// 复数：先在**本语言**里找 key.zero / key.one / key.other，都没有才走回退链。
+// 这样 en 缺 .zero 时不会被 zh 的 .zero 顶掉（否则英文界面会冒出中文）。
+pub fn LocalePlural(l: Locale, code: string, key: string, n: int64, a: Args) -> string {
+    let suffix = PluralSuffix(n);
+    var picked = "";
+    if (suffix == ".zero" && LocaleHasKey(l, code, key + ".zero")) {
+        picked = key + ".zero";
+    }
+    if (picked == "" && suffix == ".one" && LocaleHasKey(l, code, key + ".one")) {
+        picked = key + ".one";
+    }
+    if (picked == "" && LocaleHasKey(l, code, key + ".other")) {
+        picked = key + ".other";
+    }
+    if (picked == "") { picked = key; }
+    let hit = LocaleLookup(l, code, picked);
+    ArgsSetInt(a, "n", n);
+    var text = hit.text;
+    if (!hit.ok) {
+        // 整条链都没有时退回 .other，仍然没有就维持 !key
+        let other = LocaleLookup(l, code, key + ".other");
+        if (other.ok) { text = other.text; }
+    }
+    return FormatText(text, a);
+}
+
+// ---------------------------------------------------------------------------
+// 覆盖率与缺键报告
+// ---------------------------------------------------------------------------
+
+pub class Coverage {
+    code: string;
+    total: int64;       // 默认语言键总数
+    own: int64;         // 本语言实际条目
+    resolved: int64;    // 回退后可解析的条目
+}
+
+pub fn LocaleCoverage(l: Locale, code: string) -> Coverage {
+    let keys = LocaleKeys(l, l.defaultCode);
+    let c = new Coverage { code: code, total: keys.Len(), own: 0, resolved: 0 };
+    if (!l.langs.Has(code)) { return c; }
+    c.own = l.langs.Get(code).table.Len();
+    let lg = l.langs.Get(code);
+    var i: int64 = 0;
+    while (i < keys.Len()) {
+        let k = keys.Get(i as int32);
+        if (lg.table.Has(k)) {
+            c.resolved += 1;
+        } else if (lg.fallback != "") {
+            if (LocaleLookup(l, lg.fallback, k).ok) { c.resolved += 1; }
+        }
+        i += 1;
+    }
+    return c;
+}
+
+pub fn CoverageText(c: Coverage) -> string {
+    var pct: int64 = 0;
+    if (c.total > 0) { pct = (c.resolved * 100) / c.total; }
+    return c.code + ": " + ToString(c.resolved) + "/" + ToString(c.total) + " (" + ToString(pct) + "%), own " + ToString(c.own);
+}
+
+pub fn LocaleMissingKeys(l: Locale, code: string) -> List<string> {
+    let out: List<string> = List.New();
+    let keys = LocaleKeys(l, l.defaultCode);
+    var i: int64 = 0;
+    while (i < keys.Len()) {
+        let k = keys.Get(i as int32);
+        // 用专用探针避免污染 missing 计数
+        if (!Probe(l, code, k)) { out.Push(k); }
+        i += 1;
+    }
+    return out;
+}
+
+fn Probe(l: Locale, code: string, key: string) -> bool {
+    var cur = code;
+    var steps: int64 = 0;
+    while (cur != "" && steps < 16) {
+        if (!l.langs.Has(cur)) { return false; }
+        let lg = l.langs.Get(cur);
+        if (lg.table.Has(key)) { return true; }
+        cur = lg.fallback;
+        steps += 1;
+    }
+    return false;
+}

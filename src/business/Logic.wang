@@ -1,0 +1,647 @@
+// BlackEngine — optional game-logic kit (二方库, opt-in via business.Modules).
+// Topic bus, module registry, FSM, fixed-step scheduler, deterministic RNG, command queue, id pool.
+@version("1")
+
+pub fn Version() -> string { return "1.0.0"; }
+
+// ---------------------------------------------------------------------------
+// 事件总线
+// ---------------------------------------------------------------------------
+
+pub class Ev {
+    seq: int64;
+    topic: string;
+    i: int64;
+    f: float64;
+    s: string;
+}
+
+pub class Sub {
+    id: int64;
+    topic: string;
+    order: int64;
+    active: bool;
+    hits: int64;
+}
+
+pub class Bus {
+    subs: List<Sub>;
+    nextId: int64;
+    log: List<Ev>;
+    cap: int64;
+    dropped: int64;
+    delivered: int64;
+    seq: int64;
+}
+
+pub fn BusNew(cap: int64) -> Bus {
+    return new Bus {
+        subs: List.New(), nextId: 1, log: List.New(),
+        cap: cap, dropped: 0, delivered: 0, seq: 0,
+    };
+}
+
+pub fn BusSubscribe(bus: Bus, topic: string, order: int64) -> int64 {
+    let id = bus.nextId;
+    bus.nextId = bus.nextId + 1;
+    bus.subs.Push(new Sub { id: id, topic: topic, order: order, active: true, hits: 0 });
+    return id;
+}
+
+pub fn BusUnsubscribe(bus: Bus, id: int64) -> bool {
+    var i: int64 = 0;
+    while (i < bus.subs.Len()) {
+        let s = bus.subs.Get(i as int32);
+        if (s.id == id) {
+            if (!s.active) { return false; }
+            s.active = false;
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn BusSubscriberCount(bus: Bus, topic: string) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while (i < bus.subs.Len()) {
+        let s = bus.subs.Get(i as int32);
+        if (s.active && s.topic == topic) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+pub fn BusCount(bus: Bus) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while (i < bus.subs.Len()) {
+        if (bus.subs.Get(i as int32).active) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+fn SortByOrder(xs: List<Sub>) {
+    var i: int64 = 1;
+    while (i < xs.Len()) {
+        let v = xs.Get(i as int32);
+        var j = i - 1;
+        var keep = true;
+        while (j >= 0 && keep) {
+            let p = xs.Get(j as int32);
+            if (p.order > v.order || (p.order == v.order && p.id > v.id)) {
+                xs.Set((j + 1) as int32, p);
+                j -= 1;
+            } else {
+                keep = false;
+            }
+        }
+        xs.Set((j + 1) as int32, v);
+        i += 1;
+    }
+}
+
+// 投递顺序：order 升序，同 order 按订阅 id 升序。返回命中的订阅数。
+pub fn BusEmit(bus: Bus, topic: string, i: int64, f: float64, s: string) -> int64 {
+    let hits: List<Sub> = List.New();
+    var k: int64 = 0;
+    while (k < bus.subs.Len()) {
+        let sub = bus.subs.Get(k as int32);
+        if (sub.active && sub.topic == topic) { hits.Push(sub); }
+        k += 1;
+    }
+    SortByOrder(hits);
+    bus.seq = bus.seq + 1;
+    let ev = new Ev { seq: bus.seq, topic: topic, i: i, f: f, s: s };
+    if (bus.cap > 0) {
+        if (bus.log.Len() >= bus.cap) {
+            bus.log.Remove(0);
+            bus.dropped = bus.dropped + 1;
+        }
+        bus.log.Push(ev);
+    }
+    var n: int64 = 0;
+    var j: int64 = 0;
+    while (j < hits.Len()) {
+        let sub = hits.Get(j as int32);
+        sub.hits = sub.hits + 1;
+        n += 1;
+        j += 1;
+    }
+    bus.delivered = bus.delivered + n;
+    return n;
+}
+
+pub fn BusLogCount(bus: Bus) -> int64 { return bus.log.Len(); }
+pub fn BusDropped(bus: Bus) -> int64 { return bus.dropped; }
+pub fn BusDelivered(bus: Bus) -> int64 { return bus.delivered; }
+pub fn BusLogAt(bus: Bus, i: int64) -> Ev {
+    if (i < 0 || i >= bus.log.Len()) { return new Ev { seq: -1, topic: "", i: 0, f: 0.0, s: "" }; }
+    return bus.log.Get(i as int32);
+}
+pub fn SubHits(bus: Bus, id: int64) -> int64 {
+    var i: int64 = 0;
+    while (i < bus.subs.Len()) {
+        let s = bus.subs.Get(i as int32);
+        if (s.id == id) { return s.hits; }
+        i += 1;
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
+// 模块注册表
+// ---------------------------------------------------------------------------
+
+pub class Mod {
+    name: string;
+    priority: int64;
+    enabled: bool;
+    started: bool;
+    ticks: int64;
+}
+
+pub class Registry {
+    mods: List<Mod>;
+    started: int64;
+    order: List<string>;
+    error: string;
+}
+
+pub fn RegistryNew() -> Registry {
+    return new Registry { mods: List.New(), started: 0, order: List.New(), error: "" };
+}
+
+fn RegIndex(r: Registry, name: string) -> int64 {
+    var i: int64 = 0;
+    while (i < r.mods.Len()) {
+        if (r.mods.Get(i as int32).name == name) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+// 数值越小越先启动；同名重复注册返回 -1。
+pub fn RegAdd(r: Registry, name: string, priority: int64) -> int64 {
+    if (name == "") { r.error = "empty module name"; return -1; }
+    if (RegIndex(r, name) >= 0) { r.error = "duplicate module: " + name; return -1; }
+    r.mods.Push(new Mod { name: name, priority: priority, enabled: true, started: false, ticks: 0 });
+    return r.mods.Len() - 1;
+}
+
+pub fn RegHas(r: Registry, name: string) -> bool { return RegIndex(r, name) >= 0; }
+
+pub fn RegCount(r: Registry) -> int64 { return r.mods.Len(); }
+
+// 稳定排序：priority 升序，同优先级按名字升序（与注册顺序无关）。
+fn SortMods(xs: List<Mod>) {
+    var i: int64 = 1;
+    while (i < xs.Len()) {
+        let v = xs.Get(i as int32);
+        var j = i - 1;
+        var keep = true;
+        while (j >= 0 && keep) {
+            let p = xs.Get(j as int32);
+            if (p.priority > v.priority || (p.priority == v.priority && StrLess(v.name, p.name))) {
+                xs.Set((j + 1) as int32, p);
+                j -= 1;
+            } else {
+                keep = false;
+            }
+        }
+        xs.Set((j + 1) as int32, v);
+        i += 1;
+    }
+}
+
+pub fn StrLess(a: string, b: string) -> bool {
+    let ab = a.AsBytes();
+    let bb = b.AsBytes();
+    var i: int32 = 0;
+    while (i < ab.Len() && i < bb.Len()) {
+        if (ab[i] != bb[i]) { return ab[i] < bb[i]; }
+        i += 1;
+    }
+    return ab.Len() < bb.Len();
+}
+
+// 启动全部启用模块；返回实际启动数，启动顺序写入 r.order。
+pub fn RegStartAll(r: Registry) -> int64 {
+    SortMods(r.mods);
+    r.order.Clear();
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while (i < r.mods.Len()) {
+        let m = r.mods.Get(i as int32);
+        if (m.enabled && !m.started) {
+            m.started = true;
+            n += 1;
+            r.order.Push(m.name);
+        }
+        i += 1;
+    }
+    r.started = r.started + n;
+    return n;
+}
+
+// 逆序停止；返回停止数。
+pub fn RegStopAll(r: Registry) -> int64 {
+    var n: int64 = 0;
+    var i = r.mods.Len() - 1;
+    while (i >= 0) {
+        let m = r.mods.Get(i as int32);
+        if (m.started) {
+            m.started = false;
+            n += 1;
+        }
+        i -= 1;
+    }
+    return n;
+}
+
+pub fn RegSetEnabled(r: Registry, name: string, on: bool) -> bool {
+    let i = RegIndex(r, name);
+    if (i < 0) { return false; }
+    r.mods.Get(i as int32).enabled = on;
+    return true;
+}
+
+pub fn RegIsStarted(r: Registry, name: string) -> bool {
+    let i = RegIndex(r, name);
+    if (i < 0) { return false; }
+    return r.mods.Get(i as int32).started;
+}
+
+// 已启动且启用的模块记一次 tick；其余返回 false。
+pub fn RegTick(r: Registry, name: string) -> bool {
+    let i = RegIndex(r, name);
+    if (i < 0) { return false; }
+    let m = r.mods.Get(i as int32);
+    if (!m.started || !m.enabled) { return false; }
+    m.ticks = m.ticks + 1;
+    return true;
+}
+
+pub fn RegTickCount(r: Registry, name: string) -> int64 {
+    let i = RegIndex(r, name);
+    if (i < 0) { return -1; }
+    return r.mods.Get(i as int32).ticks;
+}
+
+pub fn RegOrderAt(r: Registry, i: int64) -> string {
+    if (i < 0 || i >= r.order.Len()) { return ""; }
+    return r.order.Get(i as int32);
+}
+
+pub fn RegOrderCount(r: Registry) -> int64 { return r.order.Len(); }
+
+pub fn RegError(r: Registry) -> string { return r.error; }
+
+// ---------------------------------------------------------------------------
+// 有限状态机
+// ---------------------------------------------------------------------------
+
+pub class State {
+    name: string;
+    enters: int64;
+    exits: int64;
+    ticks: int64;
+}
+
+pub class Trans {
+    from: string;
+    to: string;
+    trigger: string;
+    needFlag: int64;
+    minValue: int64;
+    takes: int64;
+}
+
+pub class Fsm {
+    states: List<State>;
+    trans: List<Trans>;
+    cur: string;
+    fired: int64;
+    rejected: int64;
+    error: string;
+}
+
+pub fn FsmNew(initial: string) -> Fsm {
+    let f = new Fsm { states: List.New(), trans: List.New(), cur: "", fired: 0, rejected: 0, error: "" };
+    FsmAddState(f, initial);
+    f.cur = initial;
+    return f;
+}
+
+fn FsmStateIndex(f: Fsm, name: string) -> int64 {
+    var i: int64 = 0;
+    while (i < f.states.Len()) {
+        if (f.states.Get(i as int32).name == name) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn FsmAddState(f: Fsm, name: string) -> bool {
+    if (name == "" || FsmStateIndex(f, name) >= 0) { return false; }
+    f.states.Push(new State { name: name, enters: 0, exits: 0, ticks: 0 });
+    return true;
+}
+
+// 返回新转移的下标；端点不存在时返回 -1（不隐式建状态，避免拼写错误静默通过）。
+pub fn FsmAddTrans(f: Fsm, from: string, to: string, trigger: string) -> int64 {
+    if (FsmStateIndex(f, from) < 0 || FsmStateIndex(f, to) < 0) {
+        f.error = "unknown state: " + from + " -> " + to;
+        return -1;
+    }
+    f.trans.Push(new Trans {
+        from: from, to: to, trigger: trigger,
+        needFlag: 0, minValue: MinValue(), takes: 0,
+    });
+    return f.trans.Len() - 1;
+}
+
+fn MinValue() -> int64 { return -9223372036854775806; }
+
+// 给最后一条转移加守卫：flags 必须包含 needFlag 全部位，且 value >= minValue。
+pub fn FsmGuardLast(f: Fsm, needFlag: int64, minValue: int64) -> bool {
+    if (f.trans.Len() == 0) { return false; }
+    let t = f.trans.Get((f.trans.Len() - 1) as int32);
+    t.needFlag = needFlag;
+    t.minValue = minValue;
+    return true;
+}
+
+fn GuardOk(t: Trans, flags: int64, value: int64) -> bool {
+    if (t.needFlag != 0) {
+        let want = t.needFlag;
+        let have = flags;
+        // 逐位检查，避免依赖位运算内置
+        var bit: int64 = 1;
+        var n: int64 = 0;
+        while (n < 62) {
+            let w = (want / bit) % 2;
+            let h = (have / bit) % 2;
+            if (w == 1 && h == 0) { return false; }
+            bit = bit * 2;
+            n += 1;
+        }
+    }
+    if (t.minValue > MinValue() && value < t.minValue) { return false; }
+    return true;
+}
+
+// 触发一条当前状态的转移；命中返回 true。多条命中取最先注册的一条。
+pub fn FsmFire(f: Fsm, trigger: string, flags: int64, value: int64) -> bool {
+    var i: int64 = 0;
+    while (i < f.trans.Len()) {
+        let t = f.trans.Get(i as int32);
+        if (t.from == f.cur && t.trigger == trigger && GuardOk(t, flags, value)) {
+            let fromIdx = FsmStateIndex(f, f.cur);
+            if (fromIdx >= 0) { f.states.Get(fromIdx as int32).exits = f.states.Get(fromIdx as int32).exits + 1; }
+            let toIdx = FsmStateIndex(f, t.to);
+            if (toIdx >= 0) { f.states.Get(toIdx as int32).enters = f.states.Get(toIdx as int32).enters + 1; }
+            t.takes = t.takes + 1;
+            f.cur = t.to;
+            f.fired = f.fired + 1;
+            return true;
+        }
+        i += 1;
+    }
+    f.rejected = f.rejected + 1;
+    return false;
+}
+
+pub fn FsmState(f: Fsm) -> string { return f.cur; }
+pub fn FsmFired(f: Fsm) -> int64 { return f.fired; }
+pub fn FsmRejected(f: Fsm) -> int64 { return f.rejected; }
+pub fn FsmTransCount(f: Fsm) -> int64 { return f.trans.Len(); }
+
+pub fn FsmTick(f: Fsm) {
+    let i = FsmStateIndex(f, f.cur);
+    if (i >= 0) { f.states.Get(i as int32).ticks = f.states.Get(i as int32).ticks + 1; }
+}
+
+pub fn FsmEnters(f: Fsm, name: string) -> int64 {
+    let i = FsmStateIndex(f, name);
+    if (i < 0) { return -1; }
+    return f.states.Get(i as int32).enters;
+}
+
+pub fn FsmExits(f: Fsm, name: string) -> int64 {
+    let i = FsmStateIndex(f, name);
+    if (i < 0) { return -1; }
+    return f.states.Get(i as int32).exits;
+}
+
+pub fn FsmTicks(f: Fsm, name: string) -> int64 {
+    let i = FsmStateIndex(f, name);
+    if (i < 0) { return -1; }
+    return f.states.Get(i as int32).ticks;
+}
+
+// ---------------------------------------------------------------------------
+// 固定步长调度
+// ---------------------------------------------------------------------------
+
+pub class Sched {
+    step: float64;
+    acc: float64;
+    maxSteps: int64;
+    steps: int64;
+    dropped: int64;
+    elapsed: float64;
+    alpha: float64;
+}
+
+pub fn SchedNew(step: float64, maxSteps: int64) -> Sched {
+    var s = step;
+    if (s <= 0.0) { s = 1.0 / 60.0; }
+    var m = maxSteps;
+    if (m <= 0) { m = 8; }
+    return new Sched {
+        step: s, acc: 0.0, maxSteps: m,
+        steps: 0, dropped: 0, elapsed: 0.0, alpha: 0.0,
+    };
+}
+
+// 返回这一帧执行的固定步数；超出 maxSteps 的部分计入 dropped（防死亡螺旋）。
+pub fn SchedAdvance(s: Sched, dtSeconds: float64) -> int64 {
+    var dt = dtSeconds;
+    if (dt < 0.0) { dt = 0.0; }
+    s.acc = s.acc + dt;
+    var n: int64 = 0;
+    while (s.acc >= s.step) {
+        if (n >= s.maxSteps) {
+            let over = s.acc / s.step;
+            s.dropped = s.dropped + (over as int64);
+            s.acc = s.acc - (s.step * (over as int64) as float64);
+            break;
+        }
+        s.acc = s.acc - s.step;
+        s.elapsed = s.elapsed + s.step;
+        n += 1;
+    }
+    s.steps = s.steps + n;
+    s.alpha = s.acc / s.step;
+    return n;
+}
+
+pub fn SchedSteps(s: Sched) -> int64 { return s.steps; }
+pub fn SchedDropped(s: Sched) -> int64 { return s.dropped; }
+pub fn SchedElapsed(s: Sched) -> float64 { return s.elapsed; }
+pub fn SchedAlpha(s: Sched) -> float64 { return s.alpha; }
+pub fn SchedStep(s: Sched) -> float64 { return s.step; }
+
+pub fn SchedReset(s: Sched) {
+    s.acc = 0.0;
+    s.alpha = 0.0;
+    s.steps = 0;
+    s.dropped = 0;
+    s.elapsed = 0.0;
+}
+
+// ---------------------------------------------------------------------------
+// 确定性随机（LCG，跨后端一致）
+// ---------------------------------------------------------------------------
+
+pub class Rng {
+    s: int64;
+    calls: int64;
+}
+
+pub fn RngNew(seed: int64) -> Rng {
+    var v = seed % 2147483648;
+    if (v < 0) { v = -v; }
+    if (v == 0) { v = 233; }
+    return new Rng { s: v, calls: 0 };
+}
+
+pub fn RngNext(r: Rng) -> int64 {
+    r.s = (r.s * 1103515245 + 12345) % 2147483648;
+    r.calls = r.calls + 1;
+    return (r.s / 65536) % 32768;
+}
+
+// 闭区间 [lo, hi]；lo > hi 时自动交换。
+pub fn RngRange(r: Rng, lo: int64, hi: int64) -> int64 {
+    var a = lo;
+    var b = hi;
+    if (a > b) { let t = a; a = b; b = t; }
+    let span = b - a + 1;
+    if (span <= 0) { return a; }
+    let v = RngNext(r);
+    return a + v % span;
+}
+
+pub fn RngFloat(r: Rng) -> float64 {
+    let v = RngNext(r);
+    return (v as float64) / 32768.0;
+}
+
+pub fn RngChance(r: Rng, permille: int64) -> bool {
+    if (permille <= 0) { return false; }
+    if (permille >= 1000) { return true; }
+    return RngNext(r) % 1000 < permille;
+}
+
+pub fn RngShuffle(r: Rng, xs: List<int64>) {
+    var i = xs.Len() - 1;
+    while (i > 0) {
+        let j = RngRange(r, 0, i);
+        let a = xs.Get(i as int32);
+        let b = xs.Get(j as int32);
+        xs.Set(i as int32, b);
+        xs.Set(j as int32, a);
+        i -= 1;
+    }
+}
+
+pub fn RngCalls(r: Rng) -> int64 { return r.calls; }
+pub fn RngSeed(r: Rng) -> int64 { return r.s; }
+
+// ---------------------------------------------------------------------------
+// 延迟命令队列（同帧收集，帧首统一执行）
+// ---------------------------------------------------------------------------
+
+pub class Cmd {
+    code: int64;
+    a: int64;
+    b: int64;
+    s: string;
+}
+
+pub class CmdQueue {
+    items: List<Cmd>;
+    cap: int64;
+    rejected: int64;
+}
+
+pub fn CmdQueueNew(cap: int64) -> CmdQueue {
+    return new CmdQueue { items: List.New(), cap: cap, rejected: 0 };
+}
+
+pub fn CmdPush(q: CmdQueue, code: int64, a: int64, b: int64, s: string) -> bool {
+    if (q.cap > 0 && q.items.Len() >= q.cap) {
+        q.rejected = q.rejected + 1;
+        return false;
+    }
+    q.items.Push(new Cmd { code: code, a: a, b: b, s: s });
+    return true;
+}
+
+// 取走全部命令并清空队列；返回值保持入队顺序。
+pub fn CmdDrain(q: CmdQueue) -> List<Cmd> {
+    let out: List<Cmd> = List.New();
+    var i: int64 = 0;
+    while (i < q.items.Len()) {
+        out.Push(q.items.Get(i as int32));
+        i += 1;
+    }
+    q.items.Clear();
+    return out;
+}
+
+pub fn CmdCount(q: CmdQueue) -> int64 { return q.items.Len(); }
+pub fn CmdRejected(q: CmdQueue) -> int64 { return q.rejected; }
+
+// ---------------------------------------------------------------------------
+// ID 池
+// ---------------------------------------------------------------------------
+
+pub class Ids {
+    next: int64;
+    start: int64;
+    free: List<int64>;
+}
+
+pub fn IdsNew(start: int64) -> Ids {
+    return new Ids { next: start, start: start, free: List.New() };
+}
+
+pub fn IdsNext(x: Ids) -> int64 {
+    if (x.free.Len() > 0) {
+        let id = x.free.Get((x.free.Len() - 1) as int32);
+        x.free.Remove((x.free.Len() - 1) as int32);
+        return id;
+    }
+    let id = x.next;
+    x.next = x.next + 1;
+    return id;
+}
+
+pub fn IdsRelease(x: Ids, id: int64) -> bool {
+    if (id < x.start || id >= x.next) { return false; }
+    var i: int64 = 0;
+    while (i < x.free.Len()) {
+        if (x.free.Get(i as int32) == id) { return false; }
+        i += 1;
+    }
+    x.free.Push(id);
+    return true;
+}
+
+pub fn IdsLive(x: Ids) -> int64 { return (x.next - x.start) - x.free.Len(); }
+pub fn IdsFreeCount(x: Ids) -> int64 { return x.free.Len(); }

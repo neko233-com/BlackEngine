@@ -76,3 +76,41 @@ Invoke-BeProcess $wang @('test','tests/BusinessModules.test.wang','-j','1','--na
 ```
 
 测试用生命周期探针验证设备所有权，无需显卡。真实 WGL 计算由独立硬件基准验证。
+
+## 文本类二方服务（同样默认关闭）
+
+剧情向和大文本项目还需要本地化、存档、剧本和逻辑骨架。这四个是**引擎二方库**：源码在 `src/business/`，不额外拉仓库，但和其他业务模块一样默认关闭、按需开启。文件名与符号都不带 `233` 后缀 —— `233` 只用于仓库外的第三方库。
+
+| 选项名 | 启用后取得的对象 | 文件 |
+| --- | --- | --- |
+| `locale` | `locale(s)` 本地化表（回退链 / 占位符 / 复数 / 覆盖率） | `Locale.wang` |
+| `save` | `saves(s)` 多槽位存档表（确定性文本 / Adler-32 / 逐级迁移） | `Save.wang` |
+| `dialogue` | `dialogue(s)` 已注入的剧本；`SetScript(s,sc)` 注入编译结果 | `Dialogue.wang` |
+| `logic` | `logic(s)` 模块注册表（配套主题总线 / 状态机 / 固定步长 / 确定性随机 / 命令队列 / ID 池） | `Logic.wang` |
+
+```wang
+import "../business/Modules.wang" as services;
+import "../business/Dialogue.wang" as dlg;
+@version("1")
+
+fn main(){
+    let o=services.Options();
+    o.locale=true;o.language="zh";
+    o.save=true;o.dialogue=true;o.logic=true;
+    let s=services.Open(o);
+    // dialogue 在注入前是 unavailable，这是唯一需要 SetScript 的服务
+    Assert(!services.SetScript(s,dlg.DlgCompile(":: a\n@go nowhere\n")));
+    Assert(services.SetScript(s,dlg.DlgCompile(":: a\n你好。\n@end\n")));
+    Assert(services.Status(s,"dialogue")=="running");
+    services.Close(s);
+}
+```
+
+约束：
+
+- `dialogue` 的 `Status` 在注入合法剧本前返回 `unavailable`；`SetScript` 只接受 `ok` 的编译结果，失败不替换旧剧本。
+- 四个服务都是纯数据，`Close` 直接丢弃句柄，不涉及设备、线程或文件句柄。
+- 存档与本地化的落盘、读取仍由宿主决定路径（`fs` 或平台层），服务本身不做 IO。
+- `language` 在 `Open` 之前设定，改它不影响已打开的会话。
+
+第三方版本（额外能力、独立发版、独立测试）在同名仓库 `BlackEngine-Save233` / `BlackEngine-Locale233` / `BlackEngine-Dialogue233` / `BlackEngine-Code-Framework233` / `BlackEngine-Tween233`；引擎内置版是它们的收敛子集，只保留游戏必需的 API 面。

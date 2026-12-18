@@ -1,0 +1,549 @@
+// BlackEngine — optional save service (二方库, opt-in via business.Modules).
+// Deterministic text format + Adler-32 checksum + versioned migration. No file IO.
+@version("1")
+
+pub fn Version() -> string { return "1.0.0"; }
+
+pub fn Header() -> string { return "WANGSV1"; }
+
+// ---------------------------------------------------------------------------
+// 数据模型
+// ---------------------------------------------------------------------------
+
+pub class Save {
+    version: int64;
+    meta: string;
+    ints: Map<string, int64>;
+    strs: Map<string, string>;
+}
+
+pub class Doc {
+    ok: bool;
+    error: string;
+    save: Save;
+    checksumOk: bool;
+    storedChecksum: int64;
+    actualChecksum: int64;
+    entryCount: int64;
+}
+
+pub fn SaveNew(version: int64) -> Save {
+    return new Save { version: version, meta: "", ints: Map.New(), strs: Map.New() };
+}
+
+pub fn SaveSetInt(s: Save, key: string, v: int64) {
+    if (s.strs.Has(key)) { s.strs.Remove(key); }
+    s.ints.Set(key, v);
+}
+
+pub fn SaveGetInt(s: Save, key: string) -> int64 {
+    if (!s.ints.Has(key)) { return 0; }
+    return s.ints.Get(key);
+}
+
+pub fn SaveHasInt(s: Save, key: string) -> bool { return s.ints.Has(key); }
+pub fn SaveDelInt(s: Save, key: string) -> bool {
+    if (!s.ints.Has(key)) { return false; }
+    s.ints.Remove(key);
+    return true;
+}
+
+pub fn SaveSetStr(s: Save, key: string, v: string) {
+    if (s.ints.Has(key)) { s.ints.Remove(key); }
+    s.strs.Set(key, v);
+}
+
+pub fn SaveGetStr(s: Save, key: string) -> string {
+    if (!s.strs.Has(key)) { return ""; }
+    return s.strs.Get(key);
+}
+
+pub fn SaveHasStr(s: Save, key: string) -> bool { return s.strs.Has(key); }
+pub fn SaveDelStr(s: Save, key: string) -> bool {
+    if (!s.strs.Has(key)) { return false; }
+    s.strs.Remove(key);
+    return true;
+}
+
+pub fn SaveCount(s: Save) -> int64 { return s.ints.Len() + s.strs.Len(); }
+fn ToList(ks: [string]) -> List<string> {
+    let out: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < ks.Len()) {
+        out.Push(ks[i]);
+        i += 1;
+    }
+    SortStrs(out);
+    return out;
+}
+
+pub fn SaveIntKeys(s: Save) -> List<string> { return ToList(s.ints.Keys()); }
+pub fn SaveStrKeys(s: Save) -> List<string> { return ToList(s.strs.Keys()); }
+
+// ---------------------------------------------------------------------------
+// 字符串工具（字节序比较 + 排序 + 转义）
+// ---------------------------------------------------------------------------
+
+pub fn StrLess(a: string, b: string) -> bool {
+    let ab = a.AsBytes();
+    let bb = b.AsBytes();
+    var i: int32 = 0;
+    while (i < ab.Len() && i < bb.Len()) {
+        if (ab[i] != bb[i]) { return ab[i] < bb[i]; }
+        i += 1;
+    }
+    return ab.Len() < bb.Len();
+}
+
+fn SortStrs(xs: List<string>) {
+    var i: int64 = 1;
+    while (i < xs.Len()) {
+        let v = xs.Get(i as int32);
+        var j = i - 1;
+        var keep = true;
+        while (j >= 0 && keep) {
+            if (StrLess(v, xs.Get(j as int32))) {
+                xs.Set((j + 1) as int32, xs.Get(j as int32));
+                j -= 1;
+            } else {
+                keep = false;
+            }
+        }
+        xs.Set((j + 1) as int32, v);
+        i += 1;
+    }
+}
+
+// 只转义会破坏行格式的三个字符：反斜杠、换行、回车。
+pub fn Escape(v: string) -> string {
+    var out = "";
+    let n = v.Len();
+    var i: int32 = 0;
+    while (i < n) {
+        let c = v.Substr(i, 1);
+        if (c == "\\") {
+            out = out + "\\\\";
+        } else if (c == "\n") {
+            out = out + "\\n";
+        } else if (c == "\r") {
+            out = out + "\\r";
+        } else {
+            out = out + c;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub class Unesc {
+    ok: bool;
+    text: string;
+}
+
+pub fn Unescape(v: string) -> Unesc {
+    if (v.IndexOf("\\") < 0) { return new Unesc { ok: true, text: v }; }
+    var out = "";
+    let n = v.Len();
+    var i: int32 = 0;
+    while (i < n) {
+        let c = v.Substr(i, 1);
+        if (c == "\\") {
+            if (i + 1 >= n) { return new Unesc { ok: false, text: "" }; }
+            let e = v.Substr(i + 1, 1);
+            if (e == "\\") {
+                out = out + "\\";
+            } else if (e == "n") {
+                out = out + "\n";
+            } else if (e == "r") {
+                out = out + "\r";
+            } else {
+                return new Unesc { ok: false, text: "" };
+            }
+            i += 2;
+            continue;
+        }
+        out = out + c;
+        i += 1;
+    }
+    return new Unesc { ok: true, text: out };
+}
+
+// ---------------------------------------------------------------------------
+// 校验：Adler-32（只用加法与取模，不需要位运算，跨后端逐位一致）
+// ---------------------------------------------------------------------------
+
+pub fn Checksum(s: string) -> int64 {
+    let b = s.AsBytes();
+    var a: int64 = 1;
+    var acc: int64 = 0;
+    var i: int32 = 0;
+    while (i < b.Len()) {
+        a = (a + (b[i] as int64)) % 65521;
+        acc = (acc + a) % 65521;
+        i += 1;
+    }
+    return acc * 65536 + a;
+}
+
+pub fn Hex8(v: int64) -> string {
+    let digits = "0123456789abcdef";
+    var out = "";
+    var n = v;
+    var k: int64 = 0;
+    while (k < 8) {
+        let d: int64 = n % 16;
+        out = digits.Substr(d as int32, 1) + out;
+        n = n / 16;
+        k += 1;
+    }
+    return out;
+}
+
+pub class Hexed {
+    ok: bool;
+    v: int64;
+}
+
+pub fn ParseHex8(s: string) -> Hexed {
+    if (s.Len() != 8) { return new Hexed { ok: false, v: 0 }; }
+    let digits = "0123456789abcdef";
+    var v: int64 = 0;
+    var i: int32 = 0;
+    while (i < 8) {
+        let c = s.Substr(i, 1).ToLower();
+        let d = digits.IndexOf(c);
+        if (d < 0) { return new Hexed { ok: false, v: 0 }; }
+        v = v * 16 + (d as int64);
+        i += 1;
+    }
+    return new Hexed { ok: true, v: v };
+}
+
+// ---------------------------------------------------------------------------
+// 编码
+// ---------------------------------------------------------------------------
+
+fn BodyOf(s: Save) -> string {
+    var body = "v=" + ToString(s.version);
+    if (s.meta != "") { body = body + "\nm=" + Escape(s.meta); }
+    let ik = SaveIntKeys(s);
+    var i: int64 = 0;
+    while (i < ik.Len()) {
+        let k = ik.Get(i as int32);
+        body = body + "\ni:" + k + "=" + ToString(s.ints.Get(k));
+        i += 1;
+    }
+    let sk = SaveStrKeys(s);
+    var j: int64 = 0;
+    while (j < sk.Len()) {
+        let k = sk.Get(j as int32);
+        body = body + "\ns:" + k + "=" + Escape(s.strs.Get(k));
+        j += 1;
+    }
+    return body;
+}
+
+// 输出：Header + body + "ck=<8 hex>"。键按字节序排，同内容必得同字节。
+pub fn SaveEncode(s: Save) -> string {
+    let body = BodyOf(s);
+    return Header() + "\n" + body + "\nck=" + Hex8(Checksum(body)) + "\n";
+}
+
+// ---------------------------------------------------------------------------
+// 解码
+// ---------------------------------------------------------------------------
+
+fn Bad(msg: string, s: Save) -> Doc {
+    return new Doc {
+        ok: false, error: msg, save: s, checksumOk: false,
+        storedChecksum: 0, actualChecksum: 0, entryCount: 0,
+    };
+}
+
+pub fn SaveDecode(text: string) -> Doc {
+    let empty = SaveNew(0);
+    let raw = text.Split("\n");
+    if (raw.Len() == 0) { return Bad("empty input", empty); }
+    var head = raw.Get(0);
+    if (head.EndsWith("\r")) { head = head.Substr(0, head.Len() - 1); }
+    if (head != Header()) { return Bad("bad header: " + head, empty); }
+
+    let bodyLines: List<string> = List.New();
+    let out = SaveNew(0);
+    var sawVersion = false;
+    var sawCk = false;
+    var stored: int64 = 0;
+    var entries: int64 = 0;
+    var ln: int64 = 1;
+    while (ln < raw.Len()) {
+        var line = raw.Get(ln as int32);
+        if (line.EndsWith("\r")) { line = line.Substr(0, line.Len() - 1); }
+        ln += 1;
+        if (line == "") { continue; }
+        if (sawCk) { return Bad("data after checksum at line " + ToString(ln), empty); }
+        if (line.StartsWith("ck=")) {
+            let hex = ParseHex8(line.Substr(3, line.Len() - 3));
+            if (!hex.ok) { return Bad("bad checksum at line " + ToString(ln), empty); }
+            stored = hex.v;
+            sawCk = true;
+            continue;
+        }
+        bodyLines.Push(line);
+        if (line.StartsWith("v=")) {
+            if (sawVersion) { return Bad("duplicate v= at line " + ToString(ln), empty); }
+            let num = ParseI64(line.Substr(2, line.Len() - 2));
+            if (!num.ok) { return Bad("bad version at line " + ToString(ln), empty); }
+            out.version = num.v;
+            sawVersion = true;
+            continue;
+        }
+        if (line.StartsWith("m=")) {
+            let un = Unescape(line.Substr(2, line.Len() - 2));
+            if (!un.ok) { return Bad("bad escape in meta at line " + ToString(ln), empty); }
+            out.meta = un.text;
+            continue;
+        }
+        var kind: int32 = -1;
+        if (line.StartsWith("i:")) { kind = 0; }
+        if (line.StartsWith("s:")) { kind = 1; }
+        if (kind < 0) { return Bad("unknown line at line " + ToString(ln) + ": " + line, empty); }
+        let rest = line.Substr(2, line.Len() - 2);
+        let eq = rest.IndexOf("=");
+        if (eq <= 0) { return Bad("bad entry at line " + ToString(ln), empty); }
+        let key = rest.Substr(0, eq);
+        let rawval = rest.Substr(eq + 1, rest.Len() - eq - 1);
+        if (out.ints.Has(key) || out.strs.Has(key)) {
+            return Bad("duplicate key " + key + " at line " + ToString(ln), empty);
+        }
+        if (kind == 0) {
+            let num = ParseI64(rawval);
+            if (!num.ok) { return Bad("bad int " + key + " at line " + ToString(ln), empty); }
+            out.ints.Set(key, num.v);
+        } else {
+            let un = Unescape(rawval);
+            if (!un.ok) { return Bad("bad escape " + key + " at line " + ToString(ln), empty); }
+            out.strs.Set(key, un.text);
+        }
+        entries += 1;
+    }
+    if (!sawVersion) { return Bad("missing version line", empty); }
+    if (!sawCk) { return Bad("missing checksum", empty); }
+
+    var body = "";
+    var bi: int64 = 0;
+    while (bi < bodyLines.Len()) {
+        if (bi > 0) { body = body + "\n"; }
+        body = body + bodyLines.Get(bi as int32);
+        bi += 1;
+    }
+    let actual = Checksum(body);
+    return new Doc {
+        ok: true, error: "", save: out, checksumOk: stored == actual,
+        storedChecksum: stored, actualChecksum: actual, entryCount: entries,
+    };
+}
+
+pub class Num {
+    ok: bool;
+    v: int64;
+}
+
+pub fn ParseI64(s: string) -> Num {
+    let t = s.Trim();
+    let n = t.Len();
+    if (n == 0) { return new Num { ok: false, v: 0 }; }
+    var i: int32 = 0;
+    var neg = false;
+    if (t.Substr(0, 1) == "-") { neg = true; i = 1; }
+    if (i >= n) { return new Num { ok: false, v: 0 }; }
+    let digits = "0123456789";
+    var v: int64 = 0;
+    while (i < n) {
+        let d = digits.IndexOf(t.Substr(i, 1));
+        if (d < 0) { return new Num { ok: false, v: 0 }; }
+        v = v * 10 + (d as int64);
+        i += 1;
+    }
+    if (neg) { v = -v; }
+    return new Num { ok: true, v: v };
+}
+
+// ---------------------------------------------------------------------------
+// 版本迁移：数据驱动的重命名 / 删键 / 补默认值
+// ---------------------------------------------------------------------------
+
+pub class Mig {
+    from: int64;
+    to: int64;
+    op: string;      // "rename" | "drop" | "defint" | "defstr"
+    key: string;
+    newKey: string;
+    ival: int64;
+    sval: string;
+}
+
+pub class Plan {
+    steps: List<Mig>;
+    error: string;
+}
+
+pub fn PlanNew() -> Plan { return new Plan { steps: List.New(), error: "" }; }
+
+fn AddStep(p: Plan, m: Mig) -> bool {
+    if (m.to != m.from + 1) {
+        p.error = "migration step must advance exactly one version: " + ToString(m.from) + "->" + ToString(m.to);
+        return false;
+    }
+    p.steps.Push(m);
+    return true;
+}
+
+pub fn PlanRename(p: Plan, from: int64, oldKey: string, newKey: string) -> bool {
+    return AddStep(p, new Mig {
+        from: from, to: from + 1, op: "rename", key: oldKey, newKey: newKey, ival: 0, sval: "",
+    });
+}
+
+pub fn PlanDrop(p: Plan, from: int64, key: string) -> bool {
+    return AddStep(p, new Mig {
+        from: from, to: from + 1, op: "drop", key: key, newKey: "", ival: 0, sval: "",
+    });
+}
+
+pub fn PlanDefaultInt(p: Plan, from: int64, key: string, v: int64) -> bool {
+    return AddStep(p, new Mig {
+        from: from, to: from + 1, op: "defint", key: key, newKey: "", ival: v, sval: "",
+    });
+}
+
+pub fn PlanDefaultStr(p: Plan, from: int64, key: string, v: string) -> bool {
+    return AddStep(p, new Mig {
+        from: from, to: from + 1, op: "defstr", key: key, newKey: "", ival: 0, sval: v,
+    });
+}
+
+pub fn PlanStepCount(p: Plan) -> int64 { return p.steps.Len(); }
+pub fn PlanError(p: Plan) -> string { return p.error; }
+
+pub class MigResult {
+    ok: bool;
+    error: string;
+    fromVersion: int64;
+    toVersion: int64;
+    applied: int64;
+}
+
+fn TakeInt(s: Save, key: string) -> Num {
+    if (!s.ints.Has(key)) { return new Num { ok: false, v: 0 }; }
+    let v = s.ints.Get(key);
+    s.ints.Remove(key);
+    return new Num { ok: true, v: v };
+}
+
+fn TakeStr(s: Save, key: string) -> Unesc {
+    if (!s.strs.Has(key)) { return new Unesc { ok: false, text: "" }; }
+    let v = s.strs.Get(key);
+    s.strs.Remove(key);
+    return new Unesc { ok: true, text: v };
+}
+
+// 把存档推到 plan 能覆盖的最新版本；缺步骤即报错（不猜、不跳版本）。
+pub fn PlanApply(p: Plan, s: Save) -> MigResult {
+    let r = new MigResult {
+        ok: false, error: "", fromVersion: s.version, toVersion: s.version, applied: 0,
+    };
+    if (p.error != "") {
+        r.error = p.error;
+        return r;
+    }
+    var guard: int64 = 0;
+    while (true) {
+        var next: int64 = -1;
+        var i: int64 = 0;
+        while (i < p.steps.Len()) {
+            if (p.steps.Get(i as int32).from == s.version) { next = i; break; }
+            i += 1;
+        }
+        if (next < 0) { break; }
+        let m = p.steps.Get(next as int32);
+        if (m.op == "rename") {
+            if (s.ints.Has(m.key)) {
+                let v = s.ints.Get(m.key);
+                s.ints.Remove(m.key);
+                s.ints.Set(m.newKey, v);
+            } else if (s.strs.Has(m.key)) {
+                let v = s.strs.Get(m.key);
+                s.strs.Remove(m.key);
+                s.strs.Set(m.newKey, v);
+            }
+        } else if (m.op == "drop") {
+            if (s.ints.Has(m.key)) { s.ints.Remove(m.key); }
+            if (s.strs.Has(m.key)) { s.strs.Remove(m.key); }
+        } else if (m.op == "defint") {
+            if (!s.ints.Has(m.key) && !s.strs.Has(m.key)) { s.ints.Set(m.key, m.ival); }
+        } else if (m.op == "defstr") {
+            if (!s.ints.Has(m.key) && !s.strs.Has(m.key)) { s.strs.Set(m.key, m.sval); }
+        } else {
+            r.error = "unknown migration op " + m.op;
+            return r;
+        }
+        s.version = m.to;
+        r.applied = r.applied + 1;
+        r.toVersion = s.version;
+        guard += 1;
+        if (guard > 4096) {
+            r.error = "migration loop";
+            return r;
+        }
+    }
+    r.ok = true;
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// 多槽位
+// ---------------------------------------------------------------------------
+
+pub class Store {
+    slots: Map<string, Save>;
+}
+
+pub fn StoreNew() -> Store { return new Store { slots: Map.New() }; }
+
+pub fn StorePut(st: Store, slot: string, s: Save) -> bool {
+    if (slot == "") { return false; }
+    st.slots.Set(slot, s);
+    return true;
+}
+
+pub fn StoreHas(st: Store, slot: string) -> bool { return st.slots.Has(slot); }
+
+pub fn StoreGet(st: Store, slot: string) -> Save {
+    if (!st.slots.Has(slot)) { return SaveNew(0); }
+    return st.slots.Get(slot);
+}
+
+pub fn StoreDelete(st: Store, slot: string) -> bool {
+    if (!st.slots.Has(slot)) { return false; }
+    st.slots.Remove(slot);
+    return true;
+}
+
+pub fn StoreCount(st: Store) -> int64 { return st.slots.Len(); }
+
+pub fn StoreSlots(st: Store) -> List<string> { return ToList(st.slots.Keys()); }
+
+// 全量打包：每个槽一段，槽名做键排序，便于整包落盘与比对。
+pub fn StoreEncodeAll(st: Store) -> string {
+    let slots = StoreSlots(st);
+    var out = "WANGST1\nn=" + ToString(slots.Len()) + "\n";
+    var i: int64 = 0;
+    while (i < slots.Len()) {
+        let slot = slots.Get(i as int32);
+        let body = BodyOf(st.slots.Get(slot));
+        out = out + "[" + Escape(slot) + "]\n" + body
+            + "\nck=" + Hex8(Checksum(slot + "\n" + body)) + "\n";
+        i += 1;
+    }
+    return out + "end\n";
+}
