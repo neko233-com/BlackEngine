@@ -1,0 +1,722 @@
+// BlackEngine core — baseline JPEG encoder (YCbCr 4:2:0, 8-bit, standard
+// Huffman coding with per-image optimized tables). Pure Wang, no host FFI,
+// no global mutable state. Output is a standard JFIF baseline stream readable
+// by any JPEG decoder (browsers, Pillow, libjpeg, mini-game runtimes).
+
+@Version("1")
+
+class Huff {
+    lens: List<int64>;
+    codes: List<int64>;
+    bits: List<int64>;
+    values: List<int64>;
+}
+
+class BitSink {
+    out: List<int64>;
+    acc: int64;
+    nbits: int64;
+    pow2: List<int64>;
+}
+
+fn Pow2Of(n: int64) -> int64 {
+    var v: int64 = 1;
+    var i: int64 = 0;
+    while (i < n) {
+        v = v * 2;
+        i += 1;
+    }
+    return v;
+}
+
+fn PushU16(out: List<int64>, v: int64) {
+    out.Push((v / 256) % 256);
+    out.Push(v % 256);
+}
+
+fn PushBytes(out: List<int64>, data: List<int64>) {
+    var i: int32 = 0;
+    while (i < data.Len()) {
+        out.Push(data.Get(i));
+        i += 1;
+    }
+}
+
+fn PushMarker(out: List<int64>, marker: int64, payload: List<int64>) {
+    out.Push(255);
+    out.Push(marker);
+    PushU16(out, payload.Len() + 2);
+    PushBytes(out, payload);
+}
+
+fn ZigzagTable() -> List<int64> {
+    var z: List<int64> = List.New();
+    z.Push(0); z.Push(1); z.Push(8); z.Push(16); z.Push(9); z.Push(2); z.Push(3); z.Push(10);
+    z.Push(17); z.Push(24); z.Push(32); z.Push(25); z.Push(18); z.Push(11); z.Push(4); z.Push(5);
+    z.Push(12); z.Push(19); z.Push(26); z.Push(33); z.Push(40); z.Push(48); z.Push(41); z.Push(34);
+    z.Push(27); z.Push(20); z.Push(13); z.Push(6); z.Push(7); z.Push(14); z.Push(21); z.Push(28);
+    z.Push(35); z.Push(42); z.Push(49); z.Push(56); z.Push(57); z.Push(50); z.Push(43); z.Push(36);
+    z.Push(29); z.Push(22); z.Push(15); z.Push(23); z.Push(30); z.Push(37); z.Push(44); z.Push(51);
+    z.Push(58); z.Push(59); z.Push(52); z.Push(45); z.Push(38); z.Push(31); z.Push(39); z.Push(46);
+    z.Push(53); z.Push(60); z.Push(61); z.Push(54); z.Push(47); z.Push(55); z.Push(62); z.Push(63);
+    return z;
+}
+
+fn QuantLum() -> List<int64> {
+    var q: List<int64> = List.New();
+    q.Push(16); q.Push(11); q.Push(10); q.Push(16); q.Push(24); q.Push(40); q.Push(51); q.Push(61);
+    q.Push(12); q.Push(12); q.Push(14); q.Push(19); q.Push(26); q.Push(58); q.Push(60); q.Push(55);
+    q.Push(14); q.Push(13); q.Push(16); q.Push(24); q.Push(40); q.Push(57); q.Push(69); q.Push(56);
+    q.Push(14); q.Push(17); q.Push(22); q.Push(29); q.Push(51); q.Push(87); q.Push(80); q.Push(62);
+    q.Push(18); q.Push(22); q.Push(37); q.Push(56); q.Push(68); q.Push(109); q.Push(103); q.Push(77);
+    q.Push(24); q.Push(35); q.Push(55); q.Push(64); q.Push(81); q.Push(104); q.Push(113); q.Push(92);
+    q.Push(49); q.Push(64); q.Push(78); q.Push(87); q.Push(103); q.Push(121); q.Push(120); q.Push(101);
+    q.Push(72); q.Push(92); q.Push(95); q.Push(98); q.Push(112); q.Push(100); q.Push(103); q.Push(99);
+    return q;
+}
+
+fn QuantChroma() -> List<int64> {
+    var q: List<int64> = List.New();
+    q.Push(17); q.Push(18); q.Push(24); q.Push(47); q.Push(99); q.Push(99); q.Push(99); q.Push(99);
+    q.Push(18); q.Push(21); q.Push(26); q.Push(66); q.Push(99); q.Push(99); q.Push(99); q.Push(99);
+    q.Push(24); q.Push(26); q.Push(56); q.Push(99); q.Push(99); q.Push(99); q.Push(99); q.Push(99);
+    q.Push(47); q.Push(66); q.Push(99); q.Push(99); q.Push(99); q.Push(99); q.Push(99); q.Push(99);
+    q.Push(99); q.Push(99); q.Push(99); q.Push(99); q.Push(99); q.Push(99); q.Push(99); q.Push(99);
+    q.Push(99); q.Push(99); q.Push(99); q.Push(99); q.Push(99); q.Push(99); q.Push(99); q.Push(99);
+    q.Push(99); q.Push(99); q.Push(99); q.Push(99); q.Push(99); q.Push(99); q.Push(99); q.Push(99);
+    q.Push(99); q.Push(99); q.Push(99); q.Push(99); q.Push(99); q.Push(99); q.Push(99); q.Push(99);
+    return q;
+}
+
+fn ScaleQuant(base: List<int64>, quality: int64) -> List<int64> {
+    var q = quality;
+    if (q < 1) { q = 1; }
+    if (q > 100) { q = 100; }
+    var scale: int64 = 0;
+    if (q < 50) {
+        scale = 5000 / q;
+    } else {
+        scale = 200 - q * 2;
+    }
+    var out: List<int64> = List.New();
+    var i: int32 = 0;
+    while (i < 64) {
+        var v = (base.Get(i) * scale + 50) / 100;
+        if (v < 1) { v = 1; }
+        if (v > 255) { v = 255; }
+        out.Push(v);
+        i += 1;
+    }
+    return out;
+}
+
+fn CosF(x0: float) -> float {
+    var x = x0 % 6.283185307179586;
+    if (x > 3.141592653589793) { x = x - 6.283185307179586; }
+    if (x < -3.141592653589793) { x = x + 6.283185307179586; }
+    let x2 = x * x;
+    var term = 1.0;
+    var sum = 1.0;
+    var k: int64 = 1;
+    while (k <= 14) {
+        let a = (2 * k - 1) * (2 * k);
+        term = 0.0 - term * x2 / (a as float);
+        sum = sum + term;
+        k += 1;
+    }
+    return sum;
+}
+
+fn CosTable() -> List<float> {
+    var t: List<float> = List.New();
+    var u: int64 = 0;
+    while (u < 8) {
+        var x: int64 = 0;
+        while (x < 8) {
+            let angle = ((2 * x + 1) * u) as float * 3.141592653589793 / 16.0;
+            t.Push(CosF(angle));
+            x += 1;
+        }
+        u += 1;
+    }
+    return t;
+}
+
+fn CatOf(v: int64) -> int64 {
+    var a = v;
+    if (a < 0) { a = 0 - a; }
+    var c: int64 = 0;
+    var p: int64 = 1;
+    while (a >= p) {
+        p = p * 2;
+        c += 1;
+    }
+    return c;
+}
+
+fn MaxOf(values: List<int64>) -> int64 {
+    if (values.Len() == 0) { return 0; }
+    var m = values.Get(0);
+    var i: int32 = 1;
+    while (i < values.Len()) {
+        if (values.Get(i) > m) { m = values.Get(i); }
+        i += 1;
+    }
+    return m;
+}
+
+fn HuffDepths(freq: List<int64>) -> List<int64> {
+    let n = freq.Len();
+    let cap = 2 * n - 1;
+    var weights: List<int64> = List.New();
+    var parent: List<int64> = List.New();
+    var alive: List<bool> = List.New();
+    var i: int32 = 0;
+    while (i < cap) {
+        weights.Push(0);
+        parent.Push(-1);
+        alive.Push(false);
+        i += 1;
+    }
+    var aliveCount: int64 = 0;
+    i = 0;
+    while (i < n) {
+        let f = freq.Get(i);
+        if (f > 0) {
+            weights.Set(i, f);
+            alive.Set(i, true);
+            aliveCount += 1;
+        }
+        i += 1;
+    }
+    var next: int64 = n;
+    while (aliveCount > 1) {
+        var m1: int64 = -1;
+        var m2: int64 = -1;
+        i = 0;
+        while (i < next) {
+            if (alive.Get(i)) {
+                if (m1 < 0 || weights.Get(i) < weights.Get(m1 as int32)) {
+                    m2 = m1;
+                    m1 = i;
+                } else if (m2 < 0 || weights.Get(i) < weights.Get(m2 as int32)) {
+                    m2 = i;
+                }
+            }
+            i += 1;
+        }
+        weights.Set(next as int32, weights.Get(m1 as int32) + weights.Get(m2 as int32));
+        parent.Set(m1 as int32, next);
+        parent.Set(m2 as int32, next);
+        alive.Set(m1 as int32, false);
+        alive.Set(m2 as int32, false);
+        alive.Set(next as int32, true);
+        next += 1;
+        aliveCount -= 1;
+    }
+    var depths: List<int64> = List.New();
+    i = 0;
+    while (i < n) {
+        var d: int64 = 0;
+        if (freq.Get(i) > 0) {
+            var p = parent.Get(i);
+            while (p >= 0) {
+                d += 1;
+                p = parent.Get(p as int32);
+            }
+        }
+        depths.Push(d);
+        i += 1;
+    }
+    return depths;
+}
+
+fn BuildHuff(freq0: List<int64>) -> Huff {
+    let n = freq0.Len();
+    var f: List<int64> = List.New();
+    var positive: int64 = 0;
+    var i: int32 = 0;
+    while (i < n) {
+        let v = freq0.Get(i);
+        f.Push(v);
+        if (v > 0) { positive += 1; }
+        i += 1;
+    }
+    if (positive == 0) {
+        f.Set(0, 1);
+        f.Set(1, 1);
+    } else if (positive == 1) {
+        if (f.Get(0) == 0) { f.Set(0, 1); } else { f.Set(1, 1); }
+    }
+    var depths: List<int64> = List.New();
+    var attempts: int64 = 0;
+    while (true) {
+        depths = HuffDepths(f);
+        if (MaxOf(depths) <= 15) { break; }
+        i = 0;
+        while (i < n) {
+            let v = f.Get(i);
+            if (v > 1) { f.Set(i, 1 + (v - 1) / 2); }
+            i += 1;
+        }
+        attempts += 1;
+        if (attempts >= 40) { break; }
+    }
+    // JPEG forbids an all-ones Huffman code; lengthen the last deepest symbol
+    // so canonical assignment leaves the all-ones slot unused (max depth <= 15).
+    let maxDepth = MaxOf(depths);
+    var lastSym: int32 = -1;
+    var si: int32 = 0;
+    while (si < n) {
+        if (depths.Get(si) == maxDepth && maxDepth > 0) { lastSym = si; }
+        si += 1;
+    }
+    if (lastSym >= 0) { depths.Set(lastSym, maxDepth + 1); }
+    var lens: List<int64> = List.New();
+    var codes: List<int64> = List.New();
+    var bits: List<int64> = List.New();
+    i = 0;
+    while (i < n) {
+        lens.Push(0);
+        codes.Push(0);
+        i += 1;
+    }
+    i = 0;
+    while (i < 17) {
+        bits.Push(0);
+        i += 1;
+    }
+    var values: List<int64> = List.New();
+    var code: int64 = 0;
+    var len: int64 = 1;
+    while (len <= 16) {
+        var sym: int32 = 0;
+        while (sym < n) {
+            if (depths.Get(sym) == len) {
+                lens.Set(sym, len);
+                codes.Set(sym, code);
+                values.Push(sym as int64);
+                bits.Set(len as int32, bits.Get(len as int32) + 1);
+                code += 1;
+            }
+            sym += 1;
+        }
+        code = code * 2;
+        len += 1;
+    }
+    return new Huff { lens: lens, codes: codes, bits: bits, values: values };
+}
+
+fn EmitBits(s: BitSink, value: int64, len: int64) {
+    if (len <= 0) { return; }
+    s.acc = s.acc * s.pow2.Get(len as int32) + value;
+    s.nbits = s.nbits + len;
+    while (s.nbits >= 8) {
+        let shift = s.nbits - 8;
+        let p = s.pow2.Get(shift as int32);
+        let byte = (s.acc / p) % 256;
+        s.out.Push(byte);
+        if (byte == 255) { s.out.Push(0); }
+        s.acc = s.acc % p;
+        s.nbits = shift;
+    }
+}
+
+fn FlushBits(s: BitSink) {
+    if (s.nbits > 0) {
+        let v = s.acc * s.pow2.Get((8 - s.nbits) as int32);
+        s.out.Push(v % 256);
+        if (v % 256 == 255) { s.out.Push(0); }
+        s.acc = 0;
+        s.nbits = 0;
+    }
+}
+
+fn EmitHuff(s: BitSink, h: Huff, sym: int64) {
+    EmitBits(s, h.codes.Get(sym as int32), h.lens.Get(sym as int32));
+}
+
+fn EmitValue(s: BitSink, v: int64) {
+    let c = CatOf(v);
+    if (c == 0) { return; }
+    var extra = v;
+    if (v < 0) { extra = v + Pow2Of(c) - 1; }
+    EmitBits(s, extra, c);
+}
+
+fn WriteDht(out: List<int64>, tableClassId: int64, h: Huff) {
+    var payload: List<int64> = List.New();
+    payload.Push(tableClassId);
+    var l: int64 = 1;
+    while (l <= 16) {
+        payload.Push(h.bits.Get(l as int32));
+        l += 1;
+    }
+    var i: int32 = 0;
+    while (i < h.values.Len()) {
+        payload.Push(h.values.Get(i));
+        i += 1;
+    }
+    PushMarker(out, 196, payload);
+}
+
+fn WriteDqt(out: List<int64>, tableId: int64, q: List<int64>, zig: List<int64>) {
+    var payload: List<int64> = List.New();
+    payload.Push(tableId);
+    var k: int32 = 0;
+    while (k < 64) {
+        payload.Push(q.Get(zig.Get(k) as int32));
+        k += 1;
+    }
+    PushMarker(out, 219, payload);
+}
+
+// samples: 64 centered floats in row-major order. Returns 64 quantized
+// coefficients in zigzag order.
+fn TransformBlock(samples: List<float>, cosT: List<float>, q: List<int64>, zig: List<int64>) -> List<int64> {
+    var tmp: List<float> = List.New();
+    var w: int64 = 0;
+    while (w < 64) {
+        tmp.Push(0.0);
+        w += 1;
+    }
+    // rows
+    var y: int64 = 0;
+    while (y < 8) {
+        var u: int64 = 0;
+        while (u < 8) {
+            var sum = 0.0;
+            var x: int64 = 0;
+            while (x < 8) {
+                sum = sum + samples.Get((y * 8 + x) as int32) * cosT.Get((u * 8 + x) as int32);
+                x += 1;
+            }
+            tmp.Set((y * 8 + u) as int32, sum);
+            u += 1;
+        }
+        y += 1;
+    }
+    var nat: List<float> = List.New();
+    w = 0;
+    while (w < 64) {
+        nat.Push(0.0);
+        w += 1;
+    }
+    var v: int64 = 0;
+    while (v < 8) {
+        var cv = 1.0;
+        if (v == 0) { cv = 0.7071067811865476; }
+        var u2: int64 = 0;
+        while (u2 < 8) {
+            var cu = 1.0;
+            if (u2 == 0) { cu = 0.7071067811865476; }
+            var sum2 = 0.0;
+            var yy: int64 = 0;
+            while (yy < 8) {
+                sum2 = sum2 + tmp.Get((yy * 8 + u2) as int32) * cosT.Get((v * 8 + yy) as int32);
+                yy += 1;
+            }
+            let fval = sum2 * 0.25 * cu * cv / (q.Get((v * 8 + u2) as int32) as float);
+            nat.Set((v * 8 + u2) as int32, fval);
+            u2 += 1;
+        }
+        v += 1;
+    }
+    var outZig: List<int64> = List.New();
+    var k: int64 = 0;
+    while (k < 64) {
+        let fv = nat.Get(zig.Get(k as int32) as int32);
+        let rv = Math.Round(fv);
+        outZig.Push(rv as int64);
+        k += 1;
+    }
+    return outZig;
+}
+
+fn WriteBlock(sink: BitSink, coeffs: List<int64>, base: int64, dcH: Huff, acH: Huff, prevDc: int64) -> int64 {
+    let dc = coeffs.Get(base as int32);
+    let diff = dc - prevDc;
+    let cat = CatOf(diff);
+    EmitHuff(sink, dcH, cat);
+    EmitValue(sink, diff);
+    var run: int64 = 0;
+    var k: int64 = 1;
+    var eobNeeded = true;
+    while (k < 64) {
+        let a = coeffs.Get((base + k) as int32);
+        if (a == 0) {
+            run += 1;
+        } else {
+            while (run > 15) {
+                EmitHuff(sink, acH, 240);
+                run -= 16;
+            }
+            let ac = CatOf(a);
+            EmitHuff(sink, acH, run * 16 + ac);
+            EmitValue(sink, a);
+            run = 0;
+            eobNeeded = false;
+        }
+        k += 1;
+    }
+    if (run > 0 || eobNeeded) {
+        EmitHuff(sink, acH, 0);
+    }
+    return dc;
+}
+
+fn CountBlock(coeffs: List<int64>, base: int64, dcFreq: List<int64>, acFreq: List<int64>, prevDc: int64) -> int64 {
+    let dc = coeffs.Get(base as int32);
+    let diff = dc - prevDc;
+    let cat = CatOf(diff);
+    dcFreq.Set(cat as int32, dcFreq.Get(cat as int32) + 1);
+    var run: int64 = 0;
+    var k: int64 = 1;
+    var trailingZero = true;
+    while (k < 64) {
+        let a = coeffs.Get((base + k) as int32);
+        if (a == 0) {
+            run += 1;
+        } else {
+            while (run > 15) {
+                acFreq.Set(240, acFreq.Get(240) + 1);
+                run -= 16;
+            }
+            let ac = CatOf(a);
+            let sym = run * 16 + ac;
+            acFreq.Set(sym as int32, acFreq.Get(sym as int32) + 1);
+            run = 0;
+            trailingZero = false;
+        }
+        k += 1;
+    }
+    if (run > 0 || trailingZero) {
+        acFreq.Set(0, acFreq.Get(0) + 1);
+    }
+    return dc;
+}
+
+// rgb: width * height * 3 bytes (R,G,B), row-major, 0..255. quality: 1..100.
+// Returns a complete baseline JPEG byte stream as int64 values 0..255.
+pub fn EncodeRgb(width: int64, height: int64, rgb: List<int64>, quality: int64) -> List<int64> {
+    let zig = ZigzagTable();
+    let cosT = CosTable();
+    var qLum = ScaleQuant(QuantLum(), quality);
+    var qChr = ScaleQuant(QuantChroma(), quality);
+
+    let mcuCols = (width + 15) / 16;
+    let mcuRows = (height + 15) / 16;
+    let mcuCount = mcuCols * mcuRows;
+    let totalBlocks = mcuCount * 6;
+
+    var coeffs: List<int64> = List.New();
+    var dcY: List<int64> = List.New();
+    var acY: List<int64> = List.New();
+    var dcC: List<int64> = List.New();
+    var acC: List<int64> = List.New();
+    var ii: int64 = 0;
+    while (ii < 12) {
+        dcY.Push(0);
+        dcC.Push(0);
+        ii += 1;
+    }
+    ii = 0;
+    while (ii < 256) {
+        acY.Push(0);
+        acC.Push(0);
+        ii += 1;
+    }
+
+    var samples: List<float> = List.New();
+    ii = 0;
+    while (ii < 64) {
+        samples.Push(0.0);
+        ii += 1;
+    }
+
+    var prevY: int64 = 0;
+    var prevCb: int64 = 0;
+    var prevCr: int64 = 0;
+    var my: int64 = 0;
+    while (my < mcuRows) {
+        var mx: int64 = 0;
+        while (mx < mcuCols) {
+            let px0 = mx * 16;
+            let py0 = my * 16;
+            // 4 Y blocks (2x2)
+            var blk: int64 = 0;
+            while (blk < 4) {
+                let bx = (blk % 2) * 8;
+                let by = (blk / 2) * 8;
+                var sy: int64 = 0;
+                while (sy < 8) {
+                    var sx: int64 = 0;
+                    while (sx < 8) {
+                        var px = px0 + bx + sx;
+                        var py = py0 + by + sy;
+                        if (px >= width) { px = width - 1; }
+                        if (py >= height) { py = height - 1; }
+                        let p = (py * width + px) * 3;
+                        let r = rgb.Get(p as int32) % 256;
+                        let g = rgb.Get((p + 1) as int32) % 256;
+                        let b = rgb.Get((p + 2) as int32) % 256;
+                        let yv = 0.299 * (r as float) + 0.587 * (g as float) + 0.114 * (b as float) - 128.0;
+                        samples.Set((sy * 8 + sx) as int32, yv);
+                        sx += 1;
+                    }
+                    sy += 1;
+                }
+                let zb = TransformBlock(samples, cosT, qLum, zig);
+                PushBytes(coeffs, zb);
+                prevY = CountBlock(coeffs, (coeffs.Len() - 64), dcY, acY, prevY);
+                blk += 1;
+            }
+            // Cb (8x8 from 16x16 average)
+            var cy: int64 = 0;
+            while (cy < 8) {
+                var cx: int64 = 0;
+                while (cx < 8) {
+                    var sumR: int64 = 0;
+                    var sumG: int64 = 0;
+                    var sumB: int64 = 0;
+                    var dy: int64 = 0;
+                    while (dy < 2) {
+                        var dx: int64 = 0;
+                        while (dx < 2) {
+                            var px = px0 + cx * 2 + dx;
+                            var py = py0 + cy * 2 + dy;
+                            if (px >= width) { px = width - 1; }
+                            if (py >= height) { py = height - 1; }
+                            let p = (py * width + px) * 3;
+                            sumR += rgb.Get(p as int32) % 256;
+                            sumG += rgb.Get((p + 1) as int32) % 256;
+                            sumB += rgb.Get((p + 2) as int32) % 256;
+                            dx += 1;
+                        }
+                        dy += 1;
+                    }
+                    let r = (sumR as float) / 4.0;
+                    let g = (sumG as float) / 4.0;
+                    let b = (sumB as float) / 4.0;
+                    let cb = -0.168736 * r - 0.331264 * g + 0.5 * b;
+                    samples.Set((cy * 8 + cx) as int32, cb);
+                    cx += 1;
+                }
+                cy += 1;
+            }
+            let zcb = TransformBlock(samples, cosT, qChr, zig);
+            PushBytes(coeffs, zcb);
+            prevCb = CountBlock(coeffs, (coeffs.Len() - 64), dcC, acC, prevCb);
+            // Cr
+            cy = 0;
+            while (cy < 8) {
+                var cx2: int64 = 0;
+                while (cx2 < 8) {
+                    var sumR: int64 = 0;
+                    var sumG: int64 = 0;
+                    var sumB: int64 = 0;
+                    var dy: int64 = 0;
+                    while (dy < 2) {
+                        var dx: int64 = 0;
+                        while (dx < 2) {
+                            var px = px0 + cx2 * 2 + dx;
+                            var py = py0 + cy * 2 + dy;
+                            if (px >= width) { px = width - 1; }
+                            if (py >= height) { py = height - 1; }
+                            let p = (py * width + px) * 3;
+                            sumR += rgb.Get(p as int32) % 256;
+                            sumG += rgb.Get((p + 1) as int32) % 256;
+                            sumB += rgb.Get((p + 2) as int32) % 256;
+                            dx += 1;
+                        }
+                        dy += 1;
+                    }
+                    let r = (sumR as float) / 4.0;
+                    let g = (sumG as float) / 4.0;
+                    let b = (sumB as float) / 4.0;
+                    let cr = 0.5 * r - 0.418688 * g - 0.081312 * b;
+                    samples.Set((cy * 8 + cx2) as int32, cr);
+                    cx2 += 1;
+                }
+                cy += 1;
+            }
+            let zcr = TransformBlock(samples, cosT, qChr, zig);
+            PushBytes(coeffs, zcr);
+            prevCr = CountBlock(coeffs, (coeffs.Len() - 64), dcC, acC, prevCr);
+            mx += 1;
+        }
+        my += 1;
+    }
+
+    let hDcY = BuildHuff(dcY);
+    let hAcY = BuildHuff(acY);
+    let hDcC = BuildHuff(dcC);
+    let hAcC = BuildHuff(acC);
+
+    var out: List<int64> = List.New();
+    out.Push(255);
+    out.Push(216);
+    // APP0 JFIF
+    var app0: List<int64> = List.New();
+    app0.Push(74); app0.Push(70); app0.Push(73); app0.Push(70); app0.Push(0);
+    app0.Push(1); app0.Push(1); app0.Push(0);
+    app0.Push(0); app0.Push(1); app0.Push(0); app0.Push(1);
+    app0.Push(0); app0.Push(0);
+    PushMarker(out, 224, app0);
+    WriteDqt(out, 0, qLum, zig);
+    WriteDqt(out, 1, qChr, zig);
+    // SOF0
+    var sof: List<int64> = List.New();
+    sof.Push(8);
+    PushU16(sof, height);
+    PushU16(sof, width);
+    sof.Push(3);
+    sof.Push(1); sof.Push(34); sof.Push(0);
+    sof.Push(2); sof.Push(17); sof.Push(1);
+    sof.Push(3); sof.Push(17); sof.Push(1);
+    PushMarker(out, 192, sof);
+    WriteDht(out, 0, hDcY);
+    WriteDht(out, 16, hAcY);
+    WriteDht(out, 1, hDcC);
+    WriteDht(out, 17, hAcC);
+    // SOS
+    var sos: List<int64> = List.New();
+    sos.Push(3);
+    sos.Push(1); sos.Push(0);
+    sos.Push(2); sos.Push(17);
+    sos.Push(3); sos.Push(17);
+    sos.Push(0); sos.Push(63); sos.Push(0);
+    PushMarker(out, 218, sos);
+
+    var pow2: List<int64> = List.New();
+    var pp: int64 = 1;
+    var pi: int64 = 0;
+    while (pi < 31) {
+        pow2.Push(pp);
+        pp = pp * 2;
+        pi += 1;
+    }
+    let sink = new BitSink { out: out, acc: 0, nbits: 0, pow2: pow2 };
+    prevY = 0;
+    prevCb = 0;
+    prevCr = 0;
+    var bIdx: int64 = 0;
+    while (bIdx < totalBlocks) {
+        let base = bIdx * 64;
+        let which = bIdx % 6;
+        if (which < 4) {
+            prevY = WriteBlock(sink, coeffs, base, hDcY, hAcY, prevY);
+        } else if (which == 4) {
+            prevCb = WriteBlock(sink, coeffs, base, hDcC, hAcC, prevCb);
+        } else {
+            prevCr = WriteBlock(sink, coeffs, base, hDcC, hAcC, prevCr);
+        }
+        bIdx += 1;
+    }
+    FlushBits(sink);
+    out.Push(255);
+    out.Push(217);
+    return out;
+}
+
+

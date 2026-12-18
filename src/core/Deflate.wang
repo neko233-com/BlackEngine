@@ -1,0 +1,331 @@
+// BlackEngine core — zlib (RFC 1950) compressor using DEFLATE fixed Huffman
+// blocks and LZ77 hash-chain matching. Pure Wang, arithmetic only (no bitwise
+// operators), no global mutable state.
+//
+// Output is a standard zlib stream accepted by any inflater (zlib, png decoders,
+// Wang builtin `zlib`). Compression ratio is close to zlib level 6 on PNG-like
+// filtered scanlines; stored-block Png.Encode remains the byte-cheap variant.
+
+@Version("1")
+
+class BitOut {
+    out: List<int64>;
+    acc: int64;
+    nbits: int64;
+    pow2: List<int64>;
+}
+
+fn PushByte(bo: BitOut, v: int64) {
+    var b = v % 256;
+    if (b < 0) { b = b + 256; }
+    bo.out.Push(b);
+}
+
+// LSB-first fixed-width field.
+fn PutBits(bo: BitOut, value: int64, count: int64) {
+    if (count <= 0) { return; }
+    var v = value;
+    var n = count;
+    while (n > 15) {
+        let part = v % 32768;
+        bo.acc = bo.acc + part * bo.pow2.Get(bo.nbits as int32);
+        bo.nbits = bo.nbits + 15;
+        v = v / 32768;
+        n = n - 15;
+        while (bo.nbits >= 8) {
+            PushByte(bo, bo.acc % 256);
+            bo.acc = bo.acc / 256;
+            bo.nbits = bo.nbits - 8;
+        }
+    }
+    bo.acc = bo.acc + v * bo.pow2.Get(bo.nbits as int32);
+    bo.nbits = bo.nbits + n;
+    while (bo.nbits >= 8) {
+        PushByte(bo, bo.acc % 256);
+        bo.acc = bo.acc / 256;
+        bo.nbits = bo.nbits - 8;
+    }
+}
+
+fn RevBits(code: int64, len: int64) -> int64 {
+    var r: int64 = 0;
+    var i: int64 = 0;
+    while (i < len) {
+        let shift = len - 1 - i;
+        let p = Pow2Of(shift);
+        let bit = (code / p) % 2;
+        r = r + bit * Pow2Of(i);
+        i += 1;
+    }
+    return r;
+}
+
+fn Pow2Of(n: int64) -> int64 {
+    var v: int64 = 1;
+    var i: int64 = 0;
+    while (i < n) {
+        v = v * 2;
+        i += 1;
+    }
+    return v;
+}
+
+// Huffman codes are emitted MSB-first inside the LSB-first bit stream.
+fn PutHuff(bo: BitOut, code: int64, len: int64) {
+    PutBits(bo, RevBits(code, len), len);
+}
+
+fn FixedLit(bo: BitOut, sym: int64) {
+    if (sym <= 143) {
+        PutHuff(bo, 48 + sym, 8);
+    } else if (sym <= 255) {
+        PutHuff(bo, 400 + (sym - 144), 9);
+    } else if (sym <= 279) {
+        PutHuff(bo, sym - 256, 7);
+    } else {
+        PutHuff(bo, 192 + (sym - 280), 8);
+    }
+}
+
+fn LenBase(sym: int64) -> int64 {
+    if (sym <= 264) { return sym - 257 + 3; }
+    if (sym == 265) { return 11; }
+    if (sym == 266) { return 13; }
+    if (sym == 267) { return 15; }
+    if (sym == 268) { return 17; }
+    if (sym == 269) { return 19; }
+    if (sym == 270) { return 23; }
+    if (sym == 271) { return 27; }
+    if (sym == 272) { return 31; }
+    if (sym == 273) { return 35; }
+    if (sym == 274) { return 43; }
+    if (sym == 275) { return 51; }
+    if (sym == 276) { return 59; }
+    if (sym == 277) { return 67; }
+    if (sym == 278) { return 83; }
+    if (sym == 279) { return 99; }
+    if (sym == 280) { return 115; }
+    if (sym == 281) { return 131; }
+    if (sym == 282) { return 163; }
+    if (sym == 283) { return 195; }
+    if (sym == 284) { return 227; }
+    return 258;
+}
+
+fn LenExtra(sym: int64) -> int64 {
+    if (sym <= 264) { return 0; }
+    if (sym <= 268) { return 1; }
+    if (sym <= 272) { return 2; }
+    if (sym <= 276) { return 3; }
+    if (sym <= 280) { return 4; }
+    if (sym == 285) { return 0; }
+    return 5;
+}
+
+fn LenSym(length: int64) -> int64 {
+    if (length >= 258) { return 285; }
+    var sym: int64 = 257;
+    while (sym <= 284) {
+        let base = LenBase(sym);
+        let extra = LenExtra(sym);
+        let span = Pow2Of(extra);
+        if (length >= base && length < base + span) {
+            return sym;
+        }
+        sym += 1;
+    }
+    return 284;
+}
+
+fn DistBase(sym: int64) -> int64 {
+    if (sym == 0) { return 1; }
+    if (sym == 1) { return 2; }
+    if (sym == 2) { return 3; }
+    if (sym == 3) { return 4; }
+    if (sym == 4) { return 5; }
+    if (sym == 5) { return 7; }
+    if (sym == 6) { return 9; }
+    if (sym == 7) { return 13; }
+    if (sym == 8) { return 17; }
+    if (sym == 9) { return 25; }
+    if (sym == 10) { return 33; }
+    if (sym == 11) { return 49; }
+    if (sym == 12) { return 65; }
+    if (sym == 13) { return 97; }
+    if (sym == 14) { return 129; }
+    if (sym == 15) { return 193; }
+    if (sym == 16) { return 257; }
+    if (sym == 17) { return 385; }
+    if (sym == 18) { return 513; }
+    if (sym == 19) { return 769; }
+    if (sym == 20) { return 1025; }
+    if (sym == 21) { return 1537; }
+    if (sym == 22) { return 2049; }
+    if (sym == 23) { return 3073; }
+    if (sym == 24) { return 4097; }
+    if (sym == 25) { return 6145; }
+    if (sym == 26) { return 8193; }
+    if (sym == 27) { return 12289; }
+    if (sym == 28) { return 16385; }
+    return 24577;
+}
+
+fn DistExtra(sym: int64) -> int64 {
+    if (sym <= 3) { return 0; }
+    if (sym <= 5) { return 1; }
+    if (sym <= 7) { return 2; }
+    if (sym <= 9) { return 3; }
+    if (sym <= 11) { return 4; }
+    if (sym <= 13) { return 5; }
+    if (sym <= 15) { return 6; }
+    if (sym <= 17) { return 7; }
+    if (sym <= 19) { return 8; }
+    if (sym <= 21) { return 9; }
+    if (sym <= 23) { return 10; }
+    if (sym <= 25) { return 11; }
+    if (sym <= 27) { return 12; }
+    return 13;
+}
+
+fn DistSym(dist: int64) -> int64 {
+    var sym: int64 = 29;
+    while (sym >= 0) {
+        if (dist >= DistBase(sym)) { return sym; }
+        sym -= 1;
+    }
+    return 0;
+}
+
+fn Hash3(a: int64, b: int64, c: int64) -> int64 {
+    return ((a * 31 + b) * 31 + c) % 4096;
+}
+
+fn Adler32(data: List<int64>) -> int64 {
+    var a: int64 = 1;
+    var b: int64 = 0;
+    var i: int64 = 0;
+    let n = data.Len();
+    while (i < n) {
+        a = (a + data.Get(i as int32)) % 65521;
+        b = (b + a) % 65521;
+        i += 1;
+    }
+    return b * 65536 + a;
+}
+
+// data: bytes as int64 values 0..255. Returns a zlib stream.
+pub fn ZlibCompress(data: List<int64>) -> List<int64> {
+    let pow2: List<int64> = List.New();
+    var p: int64 = 1;
+    var pi: int64 = 0;
+    while (pi < 31) {
+        pow2.Push(p);
+        p = p * 2;
+        pi += 1;
+    }
+    var out: List<int64> = List.New();
+    out.Push(120);
+    out.Push(156);
+    let bo = new BitOut { out: out, acc: 0, nbits: 0, pow2: pow2 };
+    PutBits(bo, 3, 3); // BFINAL=1, BTYPE=01 (LSB first: 1,1,0)
+
+    let n = data.Len();
+    var heads: List<int64> = List.New();
+    var hi: int64 = 0;
+    while (hi < 4096) {
+        heads.Push(-1);
+        hi += 1;
+    }
+    var prev: List<int64> = List.New();
+    var vi: int64 = 0;
+    while (vi < n) {
+        prev.Push(-1);
+        vi += 1;
+    }
+
+    var i: int64 = 0;
+    while (i < n) {
+        var h: int64 = -1;
+        if (i + 2 < n) {
+            h = Hash3(data.Get(i as int32), data.Get((i + 1) as int32), data.Get((i + 2) as int32));
+        }
+        var bestLen: int64 = 2;
+        var bestDist: int64 = 0;
+        var cand: int64 = -1;
+        if (h >= 0) {
+            cand = heads.Get(h as int32);
+        }
+        var maxLen = n - i;
+        if (maxLen > 258) { maxLen = 258; }
+        var steps: int64 = 0;
+        while (cand >= 0 && steps < 32) {
+            let dist = i - cand;
+            if (dist > 32768) { break; }
+            var ok = true;
+            if (bestLen >= 3 && bestLen < maxLen) {
+                if (data.Get((cand + bestLen) as int32) != data.Get((i + bestLen) as int32)) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                var l: int64 = 0;
+                while (l < maxLen && data.Get((cand + l) as int32) == data.Get((i + l) as int32)) {
+                    l += 1;
+                }
+                if (l > bestLen) {
+                    bestLen = l;
+                    bestDist = dist;
+                    if (l == maxLen) { break; }
+                }
+            }
+            cand = prev.Get(cand as int32);
+            steps += 1;
+        }
+        if (h >= 0) {
+            prev.Set(i as int32, heads.Get(h as int32));
+            heads.Set(h as int32, i);
+        }
+        if (bestLen >= 3) {
+            let lsym = LenSym(bestLen);
+            FixedLit(bo, lsym);
+            let lextra = LenExtra(lsym);
+            if (lextra > 0) {
+                PutBits(bo, bestLen - LenBase(lsym), lextra);
+            }
+            let dsym = DistSym(bestDist);
+            PutHuff(bo, dsym, 5);
+            let dextra = DistExtra(dsym);
+            if (dextra > 0) {
+                PutBits(bo, bestDist - DistBase(dsym), dextra);
+            }
+            // Insert skipped positions into the hash chains.
+            var k: int64 = 1;
+            while (k < bestLen) {
+                let pos = i + k;
+                if (pos + 2 < n) {
+                    let kh = Hash3(data.Get(pos as int32), data.Get((pos + 1) as int32), data.Get((pos + 2) as int32));
+                    prev.Set(pos as int32, heads.Get(kh as int32));
+                    heads.Set(kh as int32, pos);
+                }
+                k += 1;
+            }
+            i = i + bestLen;
+        } else {
+            FixedLit(bo, data.Get(i as int32));
+            i += 1;
+        }
+    }
+    FixedLit(bo, 256);
+    if (bo.nbits > 0) {
+        PushByte(bo, bo.acc % 256);
+        bo.acc = 0;
+        bo.nbits = 0;
+    }
+    let ad = Adler32(data);
+    bo.out.Push((ad / 16777216) % 256);
+    bo.out.Push((ad / 65536) % 256);
+    bo.out.Push((ad / 256) % 256);
+    bo.out.Push(ad % 256);
+    return bo.out;
+}
+

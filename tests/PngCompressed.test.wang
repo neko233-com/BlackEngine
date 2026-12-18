@@ -1,0 +1,186 @@
+import "../src/core/Png.wang" as png;
+import "../src/core/Inflate.wang" as inflate;
+
+@Version("1")
+
+fn MakeRgba(w: int64, h: int64) -> List<int64> {
+    var rgba: List<int64> = List.New();
+    var y: int64 = 0;
+    while (y < h) {
+        var x: int64 = 0;
+        while (x < w) {
+            let inside = x >= 3 && x < w - 3 && y >= 3 && y < h - 3;
+            if (inside) {
+                rgba.Push(20);
+                rgba.Push(120);
+                rgba.Push(220);
+                rgba.Push(255);
+            } else {
+                rgba.Push(0);
+                rgba.Push(0);
+                rgba.Push(0);
+                rgba.Push(0);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    return rgba;
+}
+
+fn U32BE(data: List<int64>, off: int64) -> int64 {
+    return data.Get(off as int32) * 16777216 + data.Get((off + 1) as int32) * 65536 + data.Get((off + 2) as int32) * 256 + data.Get((off + 3) as int32);
+}
+
+fn Mod256(v: int64) -> int64 {
+    var r = v % 256;
+    if (r < 0) { r = r + 256; }
+    return r;
+}
+
+fn Paeth(a: int64, b: int64, c: int64) -> int64 {
+    var pa = b - c;
+    if (pa < 0) { pa = 0 - pa; }
+    var pb = a - c;
+    if (pb < 0) { pb = 0 - pb; }
+    var pc = a + b - 2 * c;
+    if (pc < 0) { pc = 0 - pc; }
+    if (pa <= pb && pa <= pc) { return a; }
+    if (pb <= pc) { return b; }
+    return c;
+}
+
+class PngDecoded {
+    ok: bool;
+    width: int64;
+    height: int64;
+    rgba: List<int64>;
+}
+
+// Minimal PNG reader for tests: collects IDAT, inflates zlib, reverses the five
+// PNG row filters. Supports 8-bit RGBA (color type 6).
+fn DecodeRgba(pngBytes: List<int64>) -> PngDecoded {
+    var out: List<int64> = List.New();
+    if (pngBytes.Len() < 33) {
+        return new PngDecoded { ok: false, width: 0, height: 0, rgba: out };
+    }
+    var idat: List<int64> = List.New();
+    var width: int64 = 0;
+    var height: int64 = 0;
+    var pos: int64 = 8;
+    while (pos + 12 <= pngBytes.Len()) {
+        let len = U32BE(pngBytes, pos);
+        let t0 = pngBytes.Get((pos + 4) as int32);
+        let t1 = pngBytes.Get((pos + 5) as int32);
+        let t2 = pngBytes.Get((pos + 6) as int32);
+        let t3 = pngBytes.Get((pos + 7) as int32);
+        var i: int64 = 0;
+        if (t0 == 73 && t1 == 72 && t2 == 68 && t3 == 82) {
+            width = U32BE(pngBytes, pos + 8);
+            height = U32BE(pngBytes, pos + 12);
+            if (pngBytes.Get((pos + 16) as int32) != 8 || pngBytes.Get((pos + 17) as int32) != 6) {
+                return new PngDecoded { ok: false, width: 0, height: 0, rgba: out };
+            }
+        } else if (t0 == 73 && t1 == 68 && t2 == 65 && t3 == 84) {
+            i = 0;
+            while (i < len) {
+                idat.Push(pngBytes.Get((pos + 8 + i) as int32));
+                i += 1;
+            }
+        }
+        pos = pos + 12 + len;
+    }
+    if (width <= 0 || height <= 0 || idat.Len() == 0) {
+        return new PngDecoded { ok: false, width: 0, height: 0, rgba: out };
+    }
+    let raw = inflate.ZlibDecompress(idat, width * height * 4 + height + 1024);
+    if (!raw.ok) {
+        return new PngDecoded { ok: false, width: 0, height: 0, rgba: out };
+    }
+    let rowLen = width * 4;
+    let bpp: int64 = 4;
+    var prev: List<int64> = List.New();
+    var cur: List<int64> = List.New();
+    var ci: int64 = 0;
+    while (ci < rowLen) {
+        prev.Push(0);
+        cur.Push(0);
+        ci += 1;
+    }
+    var y: int64 = 0;
+    while (y < height) {
+        let envOff = y * (rowLen + 1);
+        let ftype = raw.data.Get(envOff as int32);
+        var x: int64 = 0;
+        while (x < rowLen) {
+            let rawv = raw.data.Get((envOff + 1 + x) as int32);
+            var a: int64 = 0;
+            var b: int64 = 0;
+            var c: int64 = 0;
+            if (x >= bpp) { a = cur.Get((x - bpp) as int32); }
+            b = prev.Get(x as int32);
+            if (x >= bpp) { c = prev.Get((x - bpp) as int32); }
+            var v = rawv;
+            if (ftype == 1) { v = Mod256(rawv + a); }
+            else if (ftype == 2) { v = Mod256(rawv + b); }
+            else if (ftype == 3) { v = Mod256(rawv + (a + b) / 2); }
+            else if (ftype == 4) { v = Mod256(rawv + Paeth(a, b, c)); }
+            cur.Set(x as int32, v);
+            x += 1;
+        }
+        x = 0;
+        while (x < rowLen) {
+            out.Push(cur.Get(x as int32));
+            prev.Set(x as int32, cur.Get(x as int32));
+            x += 1;
+        }
+        y += 1;
+    }
+    return new PngDecoded { ok: true, width: width, height: height, rgba: out };
+}
+
+@Test
+fn CompressedPngDecodesToExactPixels() {
+    let w: int64 = 40;
+    let h: int64 = 32;
+    let rgba = MakeRgba(w, h);
+    let stored = png.EncodeRgbaCompressed(w, h, rgba);
+    let plain = png.EncodeRgba(w, h, rgba);
+    Assert(stored.Len() < plain.Len());
+    let dec = DecodeRgba(stored);
+    Assert(dec.ok);
+    AssertEq(dec.width, w);
+    AssertEq(dec.height, h);
+    AssertEq(dec.rgba.Len(), rgba.Len());
+    var i: int32 = 0;
+    while (i < rgba.Len()) {
+        if (dec.rgba.Get(i) != rgba.Get(i)) {
+            AssertEq(dec.rgba.Get(i), rgba.Get(i));
+        }
+        i += 1;
+    }
+}
+
+@Test
+fn CompressedPngIsDeterministicAndCompact() {
+    let w: int64 = 64;
+    let h: int64 = 64;
+    var rgba: List<int64> = List.New();
+    var i: int64 = 0;
+    while (i < w * h) {
+        rgba.Push(255);
+        rgba.Push(255);
+        rgba.Push(255);
+        rgba.Push(255);
+        i += 1;
+    }
+    let a = png.EncodeRgbaCompressed(w, h, rgba);
+    let b = png.EncodeRgbaCompressed(w, h, rgba);
+    AssertEq(a.Len(), b.Len());
+    var k: int32 = 0;
+    while (k < a.Len()) {
+        AssertEq(a.Get(k), b.Get(k));
+        k += 1;
+    }
+    Assert(a.Len() < 512);
+}
