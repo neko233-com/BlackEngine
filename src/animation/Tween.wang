@@ -818,3 +818,644 @@ pub fn EaseKind(name: string) -> int64 {
     }
     return EASE_LINEAR;
 }
+// ---------------------------------------------------------------------------
+// stateless sampling — no pool, no allocation
+// ---------------------------------------------------------------------------
+
+// Value at normalized progress t. Unknown ease codes fall back to linear and t
+// is clamped, so callers can feed raw ratios without pre-validating.
+pub fn EaseValue(kind: int64, from: float64, to: float64, t: float64) -> float64 {
+    return from + (to - from) * EaseApply(kind, t);
+}
+
+// Value at an absolute elapsed time. A zero (or negative) duration snaps to
+// `to`, which is what UI code expects for "instant" cases.
+pub fn EaseValueAt(kind: int64, from: float64, to: float64, elapsed: float64, duration: float64) -> float64 {
+    if duration <= 0.0 {
+        return to;
+    }
+    var p = elapsed / duration;
+    if p < 0.0 {
+        p = 0.0;
+    }
+    if p > 1.0 {
+        p = 1.0;
+    }
+    return EaseValue(kind, from, to, p);
+}
+
+pub fn EaseValueInt(kind: int64, from: float64, to: float64, t: float64) -> int64 {
+    let v = EaseValue(kind, from, to, t);
+    if v >= 0.0 {
+        return (v + 0.5) as int64;
+    }
+    return (v - 0.5) as int64;
+}
+
+// ---------------------------------------------------------------------------
+// fluent layer — chainable, allocation-free by default
+// ---------------------------------------------------------------------------
+
+// Curve is the no-pool path: one value owned by the caller, advanced by Tick.
+// Every setter returns self, so setup reads as one sentence:
+//
+//   let c = tw.CurveF64(0.0, 100.0, 0.4).Ease("out_cubic").Delay(0.1);
+//   c.Tick(dt);
+//   let x = c.Value();
+pub class Curve {
+    kind: int64;
+    from: float64;
+    to: float64;
+    duration: float64;
+    delay: float64;
+    delay_left: float64;
+    elapsed: float64;
+    loops: int64;
+    played: int64;
+    ping_pong: bool;
+    back: bool;
+    playing: bool;
+    done: bool;
+
+    fn From(v: float64) -> Curve {
+        if Finite(v) {
+            self.from = v;
+        }
+        return self;
+    }
+    fn To(v: float64) -> Curve {
+        if Finite(v) {
+            self.to = v;
+        }
+        return self;
+    }
+    fn Duration(seconds: float64) -> Curve {
+        if Finite(seconds) && seconds >= 0.0 {
+            self.duration = seconds;
+        }
+        return self;
+    }
+    fn Delay(seconds: float64) -> Curve {
+        if Finite(seconds) && seconds >= 0.0 {
+            self.delay = seconds;
+            self.delay_left = seconds;
+        }
+        return self;
+    }
+    fn Ease(name: string) -> Curve {
+        self.kind = EaseKind(name);
+        return self;
+    }
+    fn Kind(kind: int64) -> Curve {
+        self.kind = kind;
+        return self;
+    }
+    // -1 = infinite, 0 and 1 = once, n = n plays.
+    fn Loops(n: int64) -> Curve {
+        if n == 0 {
+            self.loops = 1;
+        } else if n < 0 {
+            self.loops = -1;
+        } else {
+            self.loops = n;
+        }
+        return self;
+    }
+    // Ping-pong implies looping: a one-shot has nothing to bounce back to.
+    fn PingPong(on: bool) -> Curve {
+        self.ping_pong = on;
+        if on && self.loops == 1 {
+            self.loops = -1;
+        }
+        return self;
+    }
+    fn Play() -> Curve {
+        self.playing = true;
+        return self;
+    }
+    fn Pause() -> Curve {
+        self.playing = false;
+        return self;
+    }
+    // Jump to a normalized position; 1.0 finishes a finite curve.
+    fn Seek(t01: float64) -> Curve {
+        var p = t01;
+        if p < 0.0 {
+            p = 0.0;
+        }
+        if p > 1.0 {
+            p = 1.0;
+        }
+        self.delay_left = 0.0;
+        self.elapsed = self.duration * p;
+        self.done = p >= 1.0 && self.loops > 0;
+        return self;
+    }
+    fn Restart() -> Curve {
+        self.elapsed = 0.0;
+        self.delay_left = self.delay;
+        self.played = 0;
+        self.back = false;
+        self.done = false;
+        self.playing = true;
+        return self;
+    }
+    fn Value() -> float64 {
+        if self.duration <= 0.0 {
+            return self.to;
+        }
+        var p = self.elapsed / self.duration;
+        if p < 0.0 {
+            p = 0.0;
+        }
+        if p > 1.0 {
+            p = 1.0;
+        }
+        let e = EaseApply(self.kind, p);
+        if self.ping_pong && self.back {
+            if p >= 1.0 {
+                return self.from;
+            }
+            return self.to + (self.from - self.to) * e;
+        }
+        return self.from + (self.to - self.from) * e;
+    }
+    fn ValueInt() -> int64 {
+        let v = self.Value();
+        if v >= 0.0 {
+            return (v + 0.5) as int64;
+        }
+        return (v - 0.5) as int64;
+    }
+    fn Progress() -> float64 {
+        if self.duration <= 0.0 {
+            return 1.0;
+        }
+        var p = self.elapsed / self.duration;
+        if p < 0.0 {
+            p = 0.0;
+        }
+        if p > 1.0 {
+            p = 1.0;
+        }
+        return p;
+    }
+    fn IsDone() -> bool {
+        return self.done;
+    }
+    fn IsPlaying() -> bool {
+        return self.playing && !self.done;
+    }
+    fn PlaysDone() -> int64 {
+        return self.played;
+    }
+    // Advance by dt; returns true once a finite curve has finished.
+    fn Tick(dt: float64) -> bool {
+        if self.done {
+            return true;
+        }
+        if !self.playing {
+            return false;
+        }
+        var step = dt;
+        if !Finite(step) || step < 0.0 {
+            step = 0.0;
+        }
+        if self.delay_left > 0.0 {
+            self.delay_left -= step;
+            if self.delay_left > 0.0 {
+                return false;
+            }
+            step = -self.delay_left;
+            self.delay_left = 0.0;
+        }
+        if self.duration <= 0.0 {
+            self.elapsed = 0.0;
+            self.played += 1;
+            self.done = self.loops > 0;
+            return self.done;
+        }
+        self.elapsed += step;
+        while self.elapsed >= self.duration {
+            self.played += 1;
+            if self.ping_pong {
+                self.back = !self.back;
+                self.elapsed -= self.duration;
+            } else if self.loops < 0 || self.played < self.loops {
+                self.elapsed -= self.duration;
+            } else {
+                self.elapsed = self.duration;
+                self.done = true;
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+// Caller-owned, allocation-free constructor. Values are sanitised so a bad
+// number never poisons the curve.
+pub fn CurveF64(from: float64, to: float64, duration: float64) -> Curve {
+    var a = from;
+    var b = to;
+    var d = duration;
+    if !Finite(a) {
+        a = 0.0;
+    }
+    if !Finite(b) {
+        b = a;
+    }
+    if !Finite(d) || d < 0.0 {
+        d = 0.0;
+    }
+    return new Curve {
+        kind: EASE_LINEAR,
+        from: a,
+        to: b,
+        duration: d,
+        delay: 0.0,
+        delay_left: 0.0,
+        elapsed: 0.0,
+        loops: 1,
+        played: 0,
+        ping_pong: false,
+        back: false,
+        playing: true,
+        done: false,
+    };
+}
+
+// Slot is the pooled path with the same chaining. Settings are buffered and
+// committed by Play(), so a spawn does not consume pool state until then.
+// Use Slot when a frame owns hundreds of live tweens; use Curve for a handful.
+pub class Slot {
+    pool: TweenPool;
+    id: int64;
+    from: float64;
+    to: float64;
+    duration: float64;
+    ease: int64;
+    delay: float64;
+    loops: int64;
+    ping_pong: bool;
+    on_complete: int64;
+    committed: bool;
+    ok: bool;
+
+    fn From(v: float64) -> Slot {
+        if Finite(v) {
+            self.from = v;
+        }
+        return self;
+    }
+    fn To(v: float64) -> Slot {
+        if Finite(v) {
+            self.to = v;
+        }
+        return self;
+    }
+    fn Duration(seconds: float64) -> Slot {
+        if Finite(seconds) && seconds >= 0.0 {
+            self.duration = seconds;
+        }
+        return self;
+    }
+    fn Ease(name: string) -> Slot {
+        self.ease = EaseKind(name);
+        return self;
+    }
+    fn Kind(kind: int64) -> Slot {
+        self.ease = kind;
+        return self;
+    }
+    fn Delay(seconds: float64) -> Slot {
+        if Finite(seconds) && seconds >= 0.0 {
+            self.delay = seconds;
+        }
+        return self;
+    }
+    fn Loops(n: int64) -> Slot {
+        if n == 0 {
+            self.loops = 1;
+        } else if n < 0 {
+            self.loops = -1;
+        } else {
+            self.loops = n;
+        }
+        return self;
+    }
+    fn PingPong(on: bool) -> Slot {
+        self.ping_pong = on;
+        if on && self.loops == 1 {
+            self.loops = -1;
+        }
+        return self;
+    }
+    fn OnComplete(case_id: int64) -> Slot {
+        self.on_complete = case_id;
+        return self;
+    }
+    // Commit and start. Failure (full pool, bad value) is reported by Ok().
+    fn Play() -> Slot {
+        if !self.ok {
+            return self;
+        }
+        if !TweenToF64(self.pool, self.id, self.from, self.to, self.duration, self.ease) {
+            return self;
+        }
+        if self.delay > 0.0 {
+            TweenSetDelay(self.pool, self.id, self.delay);
+        }
+        TweenSetLoops(self.pool, self.id, self.loops);
+        TweenSetPingPong(self.pool, self.id, self.ping_pong);
+        TweenSetOnComplete(self.pool, self.id, self.on_complete);
+        self.committed = TweenPlay(self.pool, self.id);
+        return self;
+    }
+    fn Ok() -> bool {
+        return self.ok && self.committed;
+    }
+    fn Id() -> int64 {
+        return self.id;
+    }
+    fn Value() -> float64 {
+        if !self.ok {
+            return self.to;
+        }
+        return TweenValue(self.pool, self.id);
+    }
+    fn Progress() -> float64 {
+        if !self.ok {
+            return 1.0;
+        }
+        return TweenProgress(self.pool, self.id);
+    }
+    fn IsDone() -> bool {
+        if !self.ok {
+            return true;
+        }
+        return TweenIsDone(self.pool, self.id);
+    }
+    fn Kill() -> bool {
+        if !self.ok {
+            return false;
+        }
+        return TweenKill(self.pool, self.id);
+    }
+}
+
+// Spawns a slot immediately. A full pool yields ok = false instead of
+// throwing; Play() then reports failure through Ok().
+pub fn SlotOf(pool: TweenPool) -> Slot {
+    let id = TweenSpawn(pool);
+    return new Slot {
+        pool: pool,
+        id: id,
+        from: 0.0,
+        to: 0.0,
+        duration: 1.0,
+        ease: EASE_LINEAR,
+        delay: 0.0,
+        loops: 1,
+        ping_pong: false,
+        on_complete: -1,
+        committed: false,
+        ok: id >= 0,
+    };
+}
+// ---------------------------------------------------------------------------
+// fluent sequence — several segments on one timeline, callers own the value
+// ---------------------------------------------------------------------------
+
+pub struct Seg {
+    from: float64;
+    to: float64;
+    duration: float64;
+    ease: int64;
+}
+
+// Chain is the multi-segment, no-pool path: it samples one value across a run
+// of segments and carries the overflow into the next one, so a slow frame never
+// swallows a segment.
+//
+//   var c = tw.ChainNew().Then(0.0, 100.0, 0.3, "out_quad").Then(100.0, 60.0, 0.2, "in_out_sine");
+//   c.Tick(dt);
+//   let y = c.Value();
+pub struct Chain {
+    segs: List<Seg>;
+    idx: int64;
+    elapsed: float64;
+    delay: float64;
+    delay_left: float64;
+    loops: int64;
+    played: int64;
+    done: bool;
+    playing: bool;
+
+    // Append one segment. Bad numbers are sanitised, not rejected.
+    fn Then(from: float64, to: float64, duration: float64, ease_name: string) -> Chain {
+        var a = from;
+        var b = to;
+        var d = duration;
+        if !Finite(a) {
+            a = 0.0;
+        }
+        if !Finite(b) {
+            b = a;
+        }
+        if !Finite(d) || d < 0.0 {
+            d = 0.0;
+        }
+        self.segs.Push(new Seg { from: a, to: b, duration: d, ease: EaseKind(ease_name) });
+        return self;
+    }
+    fn ThenKind(from: float64, to: float64, duration: float64, kind: int64) -> Chain {
+        var a = from;
+        var b = to;
+        var d = duration;
+        if !Finite(a) {
+            a = 0.0;
+        }
+        if !Finite(b) {
+            b = a;
+        }
+        if !Finite(d) || d < 0.0 {
+            d = 0.0;
+        }
+        self.segs.Push(new Seg { from: a, to: b, duration: d, ease: kind });
+        return self;
+    }
+    fn Delay(seconds: float64) -> Chain {
+        if Finite(seconds) && seconds >= 0.0 {
+            self.delay = seconds;
+            self.delay_left = seconds;
+        }
+        return self;
+    }
+    // -1 = infinite, 0 and 1 = once, n = n passes.
+    fn Loops(n: int64) -> Chain {
+        if n == 0 {
+            self.loops = 1;
+        } else if n < 0 {
+            self.loops = -1;
+        } else {
+            self.loops = n;
+        }
+        return self;
+    }
+    fn Play() -> Chain {
+        self.playing = true;
+        return self;
+    }
+    fn Pause() -> Chain {
+        self.playing = false;
+        return self;
+    }
+    fn SegCount() -> int64 {
+        return self.segs.Len();
+    }
+    fn SegIndex() -> int64 {
+        return self.idx;
+    }
+    fn IsDone() -> bool {
+        return self.done;
+    }
+    fn IsPlaying() -> bool {
+        return self.playing && !self.done;
+    }
+    fn PlaysDone() -> int64 {
+        return self.played;
+    }
+    fn Value() -> float64 {
+        let n = self.segs.Len();
+        if n == 0 {
+            return 0.0;
+        }
+        if self.done {
+            return self.segs.Get((n - 1) as int32).to;
+        }
+        let seg = self.segs.Get(self.idx as int32);
+        if seg.duration <= 0.0 {
+            return seg.to;
+        }
+        var p = self.elapsed / seg.duration;
+        if p < 0.0 {
+            p = 0.0;
+        }
+        if p > 1.0 {
+            p = 1.0;
+        }
+        return EaseValue(seg.ease, seg.from, seg.to, p);
+    }
+    fn ValueInt() -> int64 {
+        let v = self.Value();
+        if v >= 0.0 {
+            return (v + 0.5) as int64;
+        }
+        return (v - 0.5) as int64;
+    }
+    // Progress across the whole chain, 0..1.
+    fn Progress() -> float64 {
+        let n = self.segs.Len();
+        if n == 0 {
+            return 1.0;
+        }
+        if self.done {
+            return 1.0;
+        }
+        var total = 0.0;
+        var before = 0.0;
+        var i: int64 = 0;
+        while i < n {
+            let s = self.segs.Get(i as int32);
+            total += s.duration;
+            if i < self.idx {
+                before += s.duration;
+            }
+            i += 1;
+        }
+        if total <= 0.0 {
+            return 1.0;
+        }
+        return (before + self.elapsed) / total;
+    }
+    fn Restart() -> Chain {
+        self.idx = 0;
+        self.elapsed = 0.0;
+        self.delay_left = self.delay;
+        self.played = 0;
+        self.done = false;
+        self.playing = true;
+        return self;
+    }
+    // Advance by dt; returns true once a finite chain has finished.
+    fn Tick(dt: float64) -> bool {
+        let n = self.segs.Len();
+        if n == 0 {
+            self.done = true;
+            return true;
+        }
+        if self.done {
+            return true;
+        }
+        if !self.playing {
+            return false;
+        }
+        var step = dt;
+        if !Finite(step) || step < 0.0 {
+            step = 0.0;
+        }
+        if self.delay_left > 0.0 {
+            self.delay_left -= step;
+            if self.delay_left > 0.0 {
+                return false;
+            }
+            step = -self.delay_left;
+            self.delay_left = 0.0;
+        }
+        self.elapsed += step;
+        var guard: int64 = 0;
+        let cap = n * 1024;
+        while true {
+            let seg = self.segs.Get(self.idx as int32);
+            if self.elapsed < seg.duration {
+                return false;
+            }
+            self.elapsed -= seg.duration;
+            if self.idx + 1 < n {
+                self.idx += 1;
+                continue;
+            }
+            // Last segment finished: either loop the whole chain or stop.
+            self.played += 1;
+            if self.loops < 0 || self.played < self.loops {
+                self.idx = 0;
+                guard += 1;
+                if guard > cap {
+                    self.done = true;
+                    return true;
+                }
+                continue;
+            }
+            self.idx = n - 1;
+            self.elapsed = self.segs.Get(self.idx as int32).duration;
+            self.done = true;
+            return true;
+        }
+        return false;
+    }
+}
+
+pub fn ChainNew() -> Chain {
+    return new Chain {
+        segs: List.New(),
+        idx: 0,
+        elapsed: 0.0,
+        delay: 0.0,
+        delay_left: 0.0,
+        loops: 1,
+        played: 0,
+        done: false,
+        playing: true,
+    };
+}
