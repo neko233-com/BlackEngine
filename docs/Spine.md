@@ -62,4 +62,6 @@ $w = "build\toolchain\wang.exe"
 
 结果：`check` 通过（5 模块 / 249 函数 / 42 struct）；`tests/Spine.test.wang` 解释器 14/14 通过。
 
+Spine43 JSON 解析器不依赖 `bytes` / `AsBytes`，`wang2cpp`（`build-cpp`，Windows Player 使用）可原生编译含 `Spine.wang` 的工程；Cranelift `--native` 测试分支目前仍受上游 `Math.Abs` 未实现限制。
+
 独立发行镜像见 `neko233-com/BlackEngine-Spine-SDK`（public）；内置版本以本仓库 `src/lib/Spine.wang` 为准。
