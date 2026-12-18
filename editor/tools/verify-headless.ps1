@@ -61,15 +61,27 @@ function Run-Unit([string]$target,[string]$backend,[string]$nameFilter) {
 
 try {
     $filters=@{}
+    # Test files are PascalCase since the engine rename; approved tokens stay
+    # lowercase so lookups map to the real file casing instead of guessing.
+    function Get-UnitKey([string]$value){return ($value.ToLowerInvariant() -replace '[-_]','')}
+    $unitFiles=@{}
+    Get-ChildItem -LiteralPath "$root/tests" -File -Force -Recurse -Filter '*.test.wang' | ForEach-Object {
+        $unitFiles[(Get-UnitKey ($_.Name -replace '\.test\.wang$',''))]=[IO.Path]::GetRelativePath("$root/tests",$_.FullName)
+    }
     $targets=@('tests/Scene.test.wang','tests/PerspectiveLenses.test.wang','tests/Shot.test.wang')
     if($PSBoundParameters.ContainsKey('Only')){
         if($Full){throw 'Choose -Only or -Full'}
         $targets=@(foreach($selector in $Only.Split(',')){
-            if($selector -cnotmatch '\A([A-Za-z0-9_-]+)(?::([A-Za-z0-9_]+))?\z' -or
-                $Matches[1] -cnotin $approved){throw "Expected reviewed unit or unit:filter, got '$selector'"}
-            $path="tests/$($Matches[1]).test.wang"
+            if($selector -cnotmatch '\A([A-Za-z0-9_-]+)(?::([A-Za-z0-9_]+))?\z'){
+                throw "Expected reviewed unit or unit:filter, got '$selector'"
+            }
+            $token=$Matches[1];$filter=[string]$Matches[2]
+            if($token -cnotin $approved){throw "Expected reviewed unit or unit:filter, got '$selector'"}
+            $name=Get-UnitKey $token
+            if(!$unitFiles.ContainsKey($name)){throw "Missing reviewed unit: $token"}
+            $path="tests/$($unitFiles[$name])"
             if($filters.ContainsKey($path)){throw "Duplicate unit: $path"}
-            $filters[$path]=[string]$Matches[2]
+            $filters[$path]=$filter
             $path
         })
         if($targets.Count -gt 16){throw 'Choose up to 16 related editor units'}
@@ -83,10 +95,11 @@ try {
         $targets=@('tests')
         $actual=@(Get-ChildItem -LiteralPath "$root/tests" -File -Force -Recurse -Filter '*.test.wang' |
             ForEach-Object { [IO.Path]::GetRelativePath("$root/tests",$_.FullName) })
-        $reviewed=@($approved | ForEach-Object { "$_.test.wang" })
-        if(Compare-Object $reviewed $actual -CaseSensitive){throw 'Unit file list changed; review before updating the headless allowlist'}
+        $reviewed=@($approved | ForEach-Object { Get-UnitKey $_ })
+        $actualLower=@($actual | ForEach-Object { Get-UnitKey ($_ -replace '\.test\.wang$','') })
+        if(Compare-Object $reviewed $actualLower -CaseSensitive){throw 'Unit file list changed; review before updating the headless allowlist'}
         $expected=$reviewed.Count
-        $entries=$reviewed | ForEach-Object { "tests/$_" }
+        $entries=@($actual | ForEach-Object { "tests/$_" })
     }else{ $entries=$targets }
     foreach($file in $entries){
         $entry=Get-Item -LiteralPath "$root/$file"
