@@ -438,7 +438,7 @@ Console 支持滚动、搜索、级别过滤与相邻重复折叠。最多保留
 在 Editor 根目录用 PowerShell 7 执行：
 
 ```powershell
-pwsh -NoProfile -File tests/browser.ps1
+pwsh -NoProfile -File tests/browser.ps1 -AllowForeground
 pwsh -NoProfile -File tests/inspector-search.ps1
 pwsh -NoProfile -File tests/texdecode.ps1
 pwsh -NoProfile -File tests/texture-workspace.ps1

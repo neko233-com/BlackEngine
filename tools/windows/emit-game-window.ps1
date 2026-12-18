@@ -150,7 +150,8 @@ struct ProjectSession {
             score=0;
             wchar_t caption[180];
             const auto controls=ProjectKeyboard::custom ? L"Custom keys" : L"WASD / arrows   1 2 3: upgrade";
-            swprintf_s(caption,L"%ls%ls   |   %ls   R: restart",playerTag,projectTitle,controls);
+            if (input.status==0) swprintf_s(caption,L"%ls%ls",playerTag,projectTitle);
+            else swprintf_s(caption,L"%ls%ls   |   %ls   R: restart",playerTag,projectTitle,controls);
             if (!SetWindowTextW(win,caption)) throw std::runtime_error("Window title update failed");
         }
         if (trace) std::cerr<<"GAME ticks="<<ticks<<" buttons="<<(ticks ? buttons : 0)

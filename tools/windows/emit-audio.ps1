@@ -344,14 +344,37 @@ struct WindowInput {
 #ifdef BE_PROJECT_SPRITES
     // Primary touch is promoted to mouse messages by Win32. Keep a drag
     // independent of keyboard events, including loss of capture or focus.
+    // status 0 projects receive a compact pointer click protocol on bits 8 (strobe) and 4 (data):
+    // eight consecutive frames carry 4-bit x bin then 4-bit y bin of the 1920x1080 design space.
     unsigned drag{};
     POINT origin{};
+    int lastX=0,lastY=0;
     bool dragging=false;
+    bool clickMoved=false;
     int status{};
-    unsigned buttons() const { return keyboard.held() | drag; }
-    void endDrag(HWND win) {
+    unsigned clickBits=0;
+    int clickLeft=0;
+    unsigned buttons() {
+        if (clickLeft>0) {
+            unsigned bit=(clickBits >> (clickLeft-1)) & 1u;
+            --clickLeft;
+            return 8u | (bit ? 4u : 0u);
+        }
+        return keyboard.held() | drag;
+    }
+    void endDrag(HWND win,bool click=false) {
+        if (click && dragging && !clickMoved && audio.focused && clickLeft==0) {
+            RECT r;
+            if (GetClientRect(win,&r) && r.right>0 && r.bottom>0) {
+                int nx=lastX*16/r.right; if (nx<0) nx=0; if (nx>15) nx=15;
+                int ny=lastY*32/r.bottom; if (ny<0) ny=0; if (ny>31) ny=31;
+                clickBits=(unsigned)(nx*32+ny);
+                clickLeft=9;
+            }
+        }
         dragging=false;
         drag=0;
+        clickMoved=false;
         if (GetCapture()==win) ReleaseCapture();
     }
     void beginDrag(HWND win,int x,int y) {
@@ -364,16 +387,21 @@ struct WindowInput {
             trigger(1);
         } else {
             origin={x,y};
+            lastX=x; lastY=y;
             dragging=true;
+            clickMoved=false;
+            drag=0;
             if (IsWindowVisible(win)) SetCapture(win);
         }
     }
     void moveDrag(int x,int y) {
         if (!dragging) return;
+        lastX=x; lastY=y;
         int dx=x-origin.x,dy=y-origin.y;
+        if (abs(dx)>10 || abs(dy)>10) clickMoved=true;
         drag=0;
-        if (abs(dx)>6 && abs(dx)*2>=abs(dy)) drag|=dx<0 ? 1 : 2;
-        if (abs(dy)>6 && abs(dy)*2>=abs(dx)) drag|=dy<0 ? 4 : 8;
+        if (abs(dx)>10 && abs(dx)*2>=abs(dy)) drag|=dx<0 ? 1 : 2;
+        if (abs(dy)>10 && abs(dy)*2>=abs(dx)) drag|=dy<0 ? 4 : 8;
         taps|=drag;
     }
 #else
@@ -455,7 +483,7 @@ static LRESULT CALLBACK playerWindow(HWND win,UINT msg,WPARAM key,LPARAM data) {
 #ifdef BE_PROJECT_SPRITES
         case WM_LBUTTONDOWN: input->beginDrag(win,short(LOWORD(data)),short(HIWORD(data))); return 0;
         case WM_MOUSEMOVE: input->moveDrag(short(LOWORD(data)),short(HIWORD(data))); break;
-        case WM_LBUTTONUP: input->endDrag(win); return 0;
+        case WM_LBUTTONUP: input->endDrag(win,true); return 0;
 #else
         case WM_LBUTTONDOWN: input->trigger(1); break;
 #endif

@@ -1,6 +1,7 @@
 import gui;
 import "local.wang" as lang;
 import "scene.wang" as scene;
+import "ancestry.wang" as ancestry;
 @version("1")
 
 // Transform-only containers, three primitives and checked GLB meshes.
@@ -25,6 +26,124 @@ pub fn search_text(n:scene.Item)->string{
     if(n.kind.EndsWith(".glb")){label=label+" "+geometry(n,true,true)+" "+geometry(n,false,true);}
     if(n.actor>0){label=label+" 角色 "+ToString(n.actor);}
     return label+" "+binding(n.actor,true,true)+" "+binding(n.actor,false,true);
+}
+
+// One cache per document view. Borrow the immutable IDs and labels until
+// reindex. Do not repurpose the displayed labels for lower-case searching.
+pub class Cache {
+    ids:List<string>; names:List<string>; lower:List<string>;
+    heads:List<int32>; chain:List<int32>; after:List<int32>;
+    reverse:List<int32>; matches:List<int32>; pattern:string;
+    inspected:int32;
+}
+pub fn cache()->Cache{
+    return new Cache{ids:List.New(),names:List.New(),lower:List.New(),heads:List.New(),
+        chain:List.New(),after:List.New(),reverse:List.New(),matches:List.New(),
+        pattern:"",inspected:0};
+}
+// Scene IDs are validated decimal strings. Check the original text as well,
+// including for the transient missing ID after a document replacement.
+fn bucket(c:Cache,id:string)->int32{
+    var hash:int64=0;
+    var i:int32=0;
+    while(i<id.Len()){
+        let digit="0123456789".IndexOf(id.Substr(i,1));
+        if(digit<0){return 0;}
+        hash=(hash*10+digit)%c.heads.Len();
+        i+=1;
+    }
+    return hash as int32;
+}
+pub fn bind(c:Cache,ids:List<string>,names:List<string>,family:ancestry.Tree){
+    c.ids=ids;c.names=names;c.pattern="";c.inspected=0;
+    c.lower.Clear();c.matches.Clear();c.heads.Clear();
+    c.chain.Clear();c.after.Clear();c.reverse.Clear();
+    let count=ids.Len();
+    while(c.heads.Len()<2*count+1){c.heads.Push(-1);}
+    var i:int32=0;
+    while(i<count){
+        let b=bucket(c,ids.Get(i));
+        c.chain.Push(c.heads.Get(b));c.heads.Set(b,i);
+        c.after.Push(i+1);c.reverse.Push(-1);
+        i+=1;
+    }
+    // Checked preorder. In reverse order, every child's exclusive end is
+    // already known, so each subtree edge is followed just once.
+    if(family.links.Len()>0){
+        while(i>0){
+            i-=1;
+            let level=ancestry.depth(family,i);
+            var next=i+1;
+            while(next<count && ancestry.depth(family,next)>level){next=c.after.Get(next);}
+            c.after.Set(i,next);
+        }
+    }
+}
+pub fn lookup(c:Cache,id:string)->int32{
+    if(c.ids.Len()==0){return 0;}
+    var i=c.heads.Get(bucket(c,id));
+    while(i>=0){
+        if(c.ids.Get(i)==id){return i;}
+        i=c.chain.Get(i);
+    }
+    return 0;
+}
+fn append(c:Cache,data:gui.Search,i:int32){
+    c.reverse.Set(i,data.index.Len());
+    data.index.Push(i as int64);
+}
+pub fn refresh(c:Cache,family:ancestry.Tree,data:gui.Search,q:string){
+    data.active=-1;data.query=q;data.selected=0;data.first=0;data.index.Clear();
+    c.inspected=0;
+    var i:int32=0;
+    if(q==""){
+        while(i<c.ids.Len()){
+            append(c,data,i);c.inspected+=1;
+            let next=c.after.Get(i);
+            if(next>i+1 && ancestry.folded(family,c.ids.Get(i))){i=next;}
+            else{i+=1;}
+        }
+        return;
+    }
+    // Search includes hidden descendants. An extended substring can only
+    // match rows from the previous result, even across a fold/unfold.
+    let pattern=q.ToLower();
+    if(c.lower.Len()==0){
+        while(i<c.names.Len()){c.lower.Push(c.names.Get(i).ToLower());i+=1;}
+        i=0;
+    }
+    if(c.pattern!="" && pattern.StartsWith(c.pattern)){
+        var kept:int32=0;
+        while(i<c.matches.Len()){
+            let row=c.matches.Get(i);
+            if(pattern!=c.pattern){c.inspected+=1;}
+            if(pattern==c.pattern || c.lower.Get(row).IndexOf(pattern)>=0){
+                append(c,data,row);
+                if(i!=kept){c.matches.Set(kept,row);}
+                kept+=1;
+            }
+            i+=1;
+        }
+        while(c.matches.Len()>kept){c.matches.Pop();}
+    }else{
+        c.matches.Clear();
+        while(i<c.lower.Len()){
+            if(c.lower.Get(i).IndexOf(pattern)>=0){c.matches.Push(i);append(c,data,i);}
+            i+=1;
+        }
+        c.inspected=i;
+    }
+    c.pattern=pattern;
+}
+pub fn select_index(c:Cache,data:gui.Search,index:int64,rows:int64)->bool{
+    if(index<0 || index>=c.reverse.Len()){return false;}
+    let pos=c.reverse.Get(index as int32);
+    // A filtered or collapsed row can have an old position. Confirm both
+    // directions instead of clearing the whole reverse array on every fold.
+    if(pos<0 || pos>=data.index.Len() || data.index.Get(pos)!=index){return false;}
+    data.active=index;data.selected=pos;
+    gui.scroll(data,rows,0);
+    return true;
 }
 
 pub class Columns {

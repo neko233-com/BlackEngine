@@ -26,7 +26,7 @@ const assets=new Map([
   ["/base.betex",["application/octet-stream",Buffer.from("425458310100000001000000ffffffff","hex")]],
   ["/base.beaudio",["application/octet-stream",Buffer.from("42414b3180bb000001000000010000000100000000000000","hex")]],
 ]);
-for (const name of ["player","graphics","updates","geometry","audio","behavior","webgl2"]) {
+for (const name of ["player","graphics","updates","geometry","audio","behavior","webgl2","asset_cache","texture_runtime"]) {
   assets.set("/"+name+".mjs",["text/javascript",await readFile(new URL("./"+name+".mjs",import.meta.url))]);
 }
 assets.set("/player.wgsl",["text/plain",await readFile(new URL("./player.wgsl",import.meta.url))]);

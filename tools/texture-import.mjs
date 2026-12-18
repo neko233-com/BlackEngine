@@ -1,6 +1,6 @@
 // Offline asset importer, Node 22+. BTX1 images and BTX2 arrays share a 12-byte header.
-import { readFileSync, lstatSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { crc32, inflateSync } from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 
@@ -124,12 +124,58 @@ function source(path) {
   return /\.png$/i.test(path) ? fromPng(data) : JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(data));
 }
 
-function layerPath(root, path) {
-  check(typeof path === 'string' && /\.(json|png)$/i.test(path), 'Expected relative PNG or palette JSON');
+const GUID_PATTERN = /^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/;
+
+function readGuidMap(root) {
+  const map = new Map();
+  const stack = [root];
+  let count = 0;
+  while (stack.length) {
+    const dir = stack.pop();
+    for (const name of readdirSync(dir)) {
+      const full = join(dir, name);
+      const stat = lstatSync(full);
+      check(!stat.isSymbolicLink(), 'Layer links are forbidden');
+      const rel = relative(root, full).split(sep).join('/');
+      if (stat.isDirectory()) {
+        check(rel.length <= 200, 'Layer metadata path too deep');
+        stack.push(full);
+        continue;
+      }
+      check(rel.length <= 240, 'Layer metadata path too long');
+      if (!name.endsWith('.meta')) continue;
+      count += 1;
+      check(count <= 65536, 'Too many asset metadata files');
+      check(stat.isFile() && stat.size <= 1024, 'Invalid asset metadata: ' + rel);
+      const text = new TextDecoder('utf-8', {fatal:true}).decode(readFileSync(full));
+      let doc;
+      try { doc = JSON.parse(text); } catch { throw new Error('Invalid asset metadata: ' + rel); }
+      check(doc !== null && typeof doc === 'object' && !Array.isArray(doc) &&
+        Object.keys(doc).length === 2 && doc.format === 'be.asset/1' &&
+        typeof doc.guid === 'string' && GUID_PATTERN.test(doc.guid), 'Invalid asset metadata: ' + rel);
+      check(!map.has(doc.guid), 'Duplicate asset GUID: ' + doc.guid);
+      check(rel.length > 5, 'Invalid asset metadata: ' + rel);
+      map.set(doc.guid, rel.slice(0, -5));
+    }
+  }
+  return map;
+}
+
+function layerPath(root, path, context) {
+  check(typeof path === 'string' && path.length > 0, 'Expected relative PNG or palette JSON');
+  if (path.startsWith('guid:')) {
+    const id = path.slice(5);
+    check(GUID_PATTERN.test(id), 'Invalid layer GUID reference');
+    if (!context.guids) context.guids = readGuidMap(root);
+    check(context.guids.has(id), 'Unknown layer asset GUID: ' + id);
+    path = context.guids.get(id);
+  }
+  check(/\.(json|png)$/i.test(path), 'Expected relative PNG or palette JSON');
   for (const part of path.split('/')) {
     check(/^[\p{L}\p{N}_-][\p{L}\p{N}_. -]*$/u.test(part) && !/[. ]$/.test(part) &&
       !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(part), 'Invalid layer path');
     root = join(root, part);
+    check(existsSync(root), 'Missing layer source');
     check(!lstatSync(root).isSymbolicLink(), 'Layer links are forbidden');
   }
   return root;
@@ -144,10 +190,11 @@ export function cookTexture(input, dependencies = new Set()) {
     'Expected 2..64 texture layers');
   let result, width, height;
   const root = dirname(resolve(input));
+  const context = {};
   for (let i=0; i<layers.length; i++) {
     const item = layers[i];
     check(item?.id === i+1 && Object.keys(item).length === 2, 'Expected ordered layer IDs 1..N');
-    const file = layerPath(root, item.source);
+    const file = layerPath(root, item.source, context);
     dependencies.add(file);
     const raw = source(file);
     const image = Buffer.isBuffer(raw) ? raw : fromPalette(raw);

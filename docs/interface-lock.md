@@ -890,9 +890,12 @@ pub class VgResult { { ok: bool; error: string; selected: List<int64>; count: in
 pub fn QOne() -> int64 { return 65536; }
 pub fn MeshNew() -> VgMesh {
 pub fn CameraNew(x: int64, y: int64, z: int64, dx: int64, dy: int64, dz: int64) -> VgCamera {
+pub fn CameraSetFrustum(cam: VgCamera, tan_half_q16: int64, aspect_q16: int64) -> bool {
 pub fn ClusterAdd(m: VgMesh, id: int64, tri_start: int64, tri_count: int64,
 pub fn TriAdd(m: VgMesh, x0: int64, y0: int64, x1: int64, y1: int64, x2: int64, y2: int64) {
 pub fn Select(m: VgMesh, cam: VgCamera, error_limit: int64) -> VgResult {
+pub fn SelectHierarchy(m: VgMesh, cam: VgCamera, error_limit: int64) -> VgResult {
+pub fn SelectFrustum(m: VgMesh, cam: VgCamera, error_limit: int64) -> VgResult {
 pub fn Render(m: VgMesh, r: VgResult, img: image.Image) -> int64 {
 ```
 
@@ -1272,7 +1275,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 ### 4.84 目标查询
 
-`be goals [open|all|json]` 从引擎和编辑器的 openspec/changes 读取未归档清单。默认展示有待办或缺少清单的专项。JSON 协议为 `blackengine.goals/1`，每项使用 area 与 name 共同标识，提供 state、checked、pending、next 和相对路径 path。该命令不写入清单，checked 不代表已通过实机验收。
+`be goals [open|all|json|pending|report]` 从引擎和编辑器的 openspec/changes 读取未归档清单。默认展示有待办或缺少清单的专项。JSON 协议为 `blackengine.goals/1`，每项使用 area 与 name 共同标识，提供 state、checked、pending、next 和相对路径 path。该命令不写入清单，checked 不代表已通过实机验收。
 
 ### 4.85 编辑器项目面板
 
@@ -1425,3 +1428,36 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - BEPANEL2 使用 group、end 和最多八层嵌套。Item.depth、parent、subtreeEnd 均为 int32，parent 为 -1 表示根，subtreeEnd 为开区间上界。panel_draft.into(d,index)、indent(d)、outdent(d) 返回 bool。BEPANEL1 保持可读。
 - grid_layout.fit_spans(c,x,y,width,minWidth,height,columnGap,rowGap,count,columns,spans,first) 返回 bool。spans 为 List<int64>，从 first 起取 count 项，0 表示全行，1..12 对应列跨度。stylesheet.Style.columnSpan 默认 1。回放使用 window、capture window、expect windows、expect grid 和 expect cell。
 - [内置字库](../assets/fonts/README.md)由 tools/cook-font.ps1 从 assets/fonts 读取 Sans 或 Serif 及其许可。保留 BEF1 输出和 Wang 运行时接口。
+
+## 2026-12-18 工具发行与可选游戏库
+
+- [Windows 工具发行](windows-release.md) 的 `scripts/pack.ps1 [-Version X] [-Msi] [-Plan]` 默认生成 ZIP。`-Msi` 单独选择安装版，`-Plan` 只返回 JSON。入口为 `be pack [plan] [msi]`。旧工具包装器的 `-Player` 分支仍由游戏端负责。
+- [资源库](asset-library.md) 提供 `be library list PACKAGE`、`verify PACKAGE GROUP`、`import PACKAGE GROUP PROJECT`。组目录版本为 `wang.assets/1`。项目索引以制表符分隔，首行依次为 WAL1、包名、组名、包版本，后续每行是 ID 和小写 SHA-256 加扩展名。项目消费端用 `lib.create()`、`lib.load(g,root,name,group)`、`lib.read(g,root,name,group,text)`、`lib.path(g,id)` 和 `lib.clear(g)`。查无 ID 返回空串。
+- [UI 预设](ui-presets.md) 通过 `minimap`、`hud`、`inventory` 创建独立状态，`query` 复用当前地图可见标记，`pick` 返回稳定 ID。像素区域左闭右开，缩放值 1000 代表全图。可使用 `paint_map`、`paint_hud`、`paint_bag` 或由应用渲染。
+- [2D Shader](shader2d.md) 使用 `options()`、`valid(o)`、`create(v)`、`draw(v,s,t,o,sx,sy,sw,sh,x,y,w,h)` 与 `release(v,s)`。shader 和纹理必须属于传入的窗口。着色效果走 Windows WGL，未改变游戏 Player 着色器或项目模板。
+
+## 2026-12-18 编辑器可靠性、资源审核和媒体组件
+
+- [生产验证](editor-production.md) 的 `be goals pending` 返回 `blackengine.pending/1`。items 含 area、name、path、line 和 text，withoutChecklists 列出缺少有效清单的专项。`goals report` 输出 Markdown，`goals json` 保持原协议。
+- [文档](../editor/docs/document-history.md) 用 `project.draft(path,text)` 构造内存文档，Document 增加 baseline 和 sizes。工作区持有 sceneDraft、gameDraft 和 rowCache，`recovery.checkpoint(slot,doc)` 比较写入，`workspace.recover_document(s,v,isScene)` 显式恢复，`workspace.allow_close(s,v)` 检查关闭请求。BED1 按行保存标识、工程与路径哈希、原件哈希、草稿哈希和原始正文。仅有标识和 LF 表示已清空。窗口管理器 `attach(manager,ui)` 保存主上下文引用，关闭副窗和轮询后恢复主窗口。
+- [区域审核](asset-audit.md) 提供 `be audit check PROJECT REGION/VENDOR` 和 `be audit stage PROJECT REGION/VENDOR NEW_DIRECTORY`。项目图与 player 可选 `-AuditProfile region/vendor`。清单首行 BEAUDIT1、地区、渠道，后续原路径、替代路径，均以制表符分列、LF 结行。Wang 库使用 `create/read/path/variant`，读取失败关闭解析。原件不修改。
+- [Text Animation Component](../packages/text-animation/README.md) 用 `create/register/set_text/set_plain/typewriter/sample/skip/restart`，按绝对 tick 采样，结果在 glyphs 与 calls。扩展效果由宿主按 ID 消费。
+- [Image View](../packages/image-view/README.md) 用 `camera/wants/request/publish/grab` 管理 front 与 back，`view/crop/mask_alpha/mask_rgba/mask_luma/draw/display` 组合遮罩，WGL 适配器按窗口 `stream/upload/paint/release`。不改变核心 Image ABI。
+- [Windows 视频](../packages/video/README.md) 用 `open/read/seek/close` 或 `player/advance/restart`。帧时间单位为微秒。read 返回 1、0、-1 分别表示新帧、结束和错误。播放器拥有可复用的 front 与 back，解码线程负责 close。
+
+## 2026-12-18 资产 GUID 与重构
+
+- [资产 GUID](asset-guid.md) 侧车 `<资产>.meta` 为 UTF-8 无 BOM 的 `{"format":"be.asset/1","guid":"<32位小写UUIDv4>"}\n`。范围是工程 `assets/` 下全部普通文件，资产路径最长 235。命令 `be asset ensure PROJECT`、`verify PROJECT`、`resolve PROJECT ASSET_OR_GUID`、`refs PROJECT [ASSET_OR_GUID]`、`rename PROJECT ASSET NEW_NAME`、`move PROJECT ASSET NEW_PATH` 输出一行 `blackengine.asset/1` JSON：ensure 含 assets/guids/created/existing；verify 含 assets/guids/references/files；resolve 含 guid/path；refs 含 count/references[{file,field,target,guid,value}]；rename/move 含 guid/from/to/references/files。重构保持 GUID 与侧车字节，原子改写 `blackengine.project.json` 的 entry/scene/graph/preview/gameplay、图的 assets.<id>.scene/texture/audio、图层的 layers[].source、`*.catalog.json` 的 file 与 `be.scene/1` 的 nodes[].mesh 路径并重基被移动文档内部引用；固定启动场景与资源图不可移动；预检失败或写入/复检失败整体回滚。详见 [文档](asset-guid.md)。
+- 资源图 `blackengine.graph/1` 的 scene/texture/audio 叶子、材质层 `be.layers/1` 的 layers[].source、目录清单 `*.catalog.json` 的 file 与场景 `be.scene/1` 的 `.glb` nodes[].mesh 支持 `guid:<32位小写UUIDv4>`；`read-graph.ps1`、`tools/texture-import.mjs`、`tools/asset-library.ps1` 与 `tools/read-scene.ps1` 仅在含 GUID 引用时扫描文档目录资产 `.meta` 侧车并解析为实际路径（分别交给既有 Source-File、layerPath、Get-LibraryFile/SHA-256 与模型路径/预算校验），侧车格式/重复/未知 GUID 与畸形引用显式拒绝，旧路径行为不变。`be asset pin PROJECT [ASSET_OR_GUID]` 输出一行 `blackengine.asset/1` JSON（action=pin, references, files），原子改写图、材质层、目录清单与场景的路径叶子为 GUID 引用，失败回滚；rename/move 不改写 GUID 引用，verify/refs 支持四类 GUID 引用。manifest 保持字面路径合同：`entry`/`scene`/`graph`/`preview`/`gameplay` 中的 `guid:` 值被 `verify` 显式拒绝，`project-graph.ps1` 仍固定 `assets/main.scene` 与 `assets/game.graph.json`。
+- Editor：`editor/src/asset_guid.wang` 提供 `valid(guid)`、`parse_meta(text)`、`format_meta(guid)`、`reference(guid)`、`caption(zh,guid)`、`safe_asset_path(path)`、`rename_target(path,name)`、`move_target(path,path)`；`editor/src/browser.wang` 提供 `selected_path(b)`、`guid_at(b,path)`、`copy_guid(b)`、`begin_rename(b)`、`begin_move(b)`、`prompt_key(b,code,ctrl,shift,text)`、`prompt_submit(b)`、`cancel_prompt(b)`、`clear_refactor(b)`、`refresh_after_refactor(b)`，Project 面板对高亮文件有有效侧车时显示 `GUID <guid>` 与 `br:copyguid`，`F2`/`Ctrl+Shift+M` 打开重命名/移动提示，确认后经 `host.asset_refactor(t,engine,root,action,source,target)` 启动可信 `tools/asset-guid.ps1` 并在任务完成后刷新。无窗口编译、4 项 asset_guid 单测与 62 项 browser 单测通过；前台像素/剪贴板/真实按键与 Editor 内重构完成未验。
+- Editor 场景读取器：`editor/src/source.wang` 的 `glb_path(s)` 接受 `guid:<uuid>`；`editor/src/models.wang` 在加载 GUID 网格时以 `Sys.FsWalk(root/assets)` 查找 `.glb.meta`、经 `host.snapshot(...,1024,true)` 与 `asset_guid.parse_meta` 校验，保留 GUID 作为 `Mesh.path` 键并按解析出的实际 `.glb` 读取/计预算，缺失/坏/重复侧车拒绝。`wang check src/main.wang` 175 模块/3492 函数/315 结构、`document.test.wang` 8/8 通过；可见窗口模型预览未验。
+
+## 2026-12-18 异步资产加载、FileWatcher 与多场景
+
+- [资产加载与多场景](asset-loading.md)：
+- `src/assets/texture.wang` 新增 `tex_request_async(st,path,priority)`、`tex_complete_async(st,request,img,ok,exists,bytes,stamp,hash,error)`、`tex_present`、`tex_watch`、`tex_poll(st,i,exists,bytes,stamp,hash,img) -> 0/1/2/3/-1`；内容变化在稳定句柄/引用上重编码，Web `web/player.mjs` 的 `asset(path)` 已通过 `createAssetLoader` 异步拉取并缓存。
+- `web/texture_runtime.mjs` 提供 `createTextureRuntime({upload,destroy,onSwap})` → `swap(decoded,label,notify)`（latest-wins 异步上传、销毁过期/旧纹理、失败保留旧纹理并计数）、`replace(next,label,notify)`、`close()`、`stats()` 与 `current/generation/version`；`web/player.mjs` 用它管理 WebGPU/WebGL2 纹理换代，并支持 `?watch=assets` 每 1s 经 `assetCache.pollWatches()` 拉取 `base.betex` 变化后重新校验/上传替换。
+- `src/assets/manager.wang` 保留原有同步 API，新增 Map 路径索引与统计（`manager_lookup/hits/misses/reload_count/generation/stamp/hash/present/watched`）、宿主驱动异步队列（`manager_request_async`、`manager_next_request`、`manager_complete_async`、`manager_fail_async`、`manager_cancel_async`、`manager_pending_count`、`manager_request_state/error/handle/path`）、事件（`AssetEvent`、`manager_event_count/event`）与监听轮询（`manager_watch`、`manager_poll` 返回 0/1/2/3/-1、`manager_watch_count`）。内容变化保留句柄/引用并递增 generation/reloads；预算/失败不改旧内容。
+- `web/asset_cache.mjs` 提供 `createAssetLoader({fetch,maxBytes,maxEntries,now})` → `load(path,{signal,force})`（始终 Promise、单飞去重、LRU）、`getSync/peekSync`（仅缓存、不 I/O）、`refresh`（内容哈希变化才 reload）、`invalidate/clear`、`watch(path,listener)`、`pollWatches({signal})`、`stats()`、`entryAt`；无隐藏定时器，由宿主帧循环驱动。
+- `src/scene/scene_stack.wang` 提供可选附加场景栈：`stack_new(max_active,max_bytes)`、`stack_add(stack,id,path,group,order,enabled)`、`stack_set_enabled/set_group_enabled/set_order`、`stack_load_sync`、`stack_request_async/next_request/complete_async/fail_async/cancel_async`、`stack_refresh_sync`、`stack_unload`、`stack_compose`、`stack_slot_state/error/generation/revision/bytes`、`stack_event_count/event`、`stack_active_count/total_bytes/version`。多场景按 (order, 插入序) 稳定合并，可选组开关自动卸载；大世界分块继续用可选 `src/scene/world_stream.wang`。
+

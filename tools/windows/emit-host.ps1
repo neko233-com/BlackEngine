@@ -27,7 +27,7 @@ static constexpr auto beArrayType = "GL_TEXTURE_2D_ARRAY";
 struct AssetFile {
     BY_HANDLE_FILE_INFORMATION last{};
     bool active = false;
-    template<class Apply> void poll(const wchar_t* source, Apply apply) {
+    template<class Apply> void poll(const wchar_t* source, Apply apply, const char* watch=nullptr, WValue* state=nullptr) {
         wchar_t path[32768];
         DWORD n = ExpandEnvironmentStringsW(source,path,32768);
         if (!n || n>32768 || path[0]==L'%') return;
@@ -35,8 +35,11 @@ struct AssetFile {
                                FILE_ATTRIBUTE_NORMAL,nullptr);
         if (f == INVALID_HANDLE_VALUE) {
             DWORD error = GetLastError();
-            if (active && (error==ERROR_FILE_NOT_FOUND || error==ERROR_PATH_NOT_FOUND) && apply(nullptr,0))
+            if (active && (error==ERROR_FILE_NOT_FOUND || error==ERROR_PATH_NOT_FOUND) && apply(nullptr,0)) {
                 active = false;
+                if (watch && state) fn_m0__windows_watch_observe({*state, WValue::str(std::string(watch)),
+                    WValue::boolean(false), WValue::integer(0), WValue::integer(0), WValue::integer(0)});
+            }
             return;
         }
         struct File { HANDLE h; ~File(){ CloseHandle(h); } } file{f};
@@ -52,6 +55,13 @@ struct AssetFile {
         } catch (const std::bad_alloc&) { return; }
         last = meta;
         active = true;
+        if (watch && state) {
+            int64_t stamp = (int64_t(meta.ftLastWriteTime.dwHighDateTime) << 32) |
+                            int64_t(meta.ftLastWriteTime.dwLowDateTime);
+            int64_t hash = (int64_t(meta.nFileIndexHigh) << 32) | int64_t(meta.nFileIndexLow);
+            fn_m0__windows_watch_observe({*state, WValue::str(std::string(watch)), WValue::boolean(true),
+                WValue::integer(int64_t(meta.nFileSizeLow)), WValue::integer(stamp), WValue::integer(hash)});
+        }
     }
 };
 
@@ -613,15 +623,15 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
             gpu.dropMesh(independent.vbo);
             independent = staged;
             return true;
-        });
+        }, "active.bemesh", &state);
         texture.poll(BE_CACHE L"active.betex", [&](HANDLE file, DWORD size) {
             // Independent geometry is restricted to layer 0/1, so the
             // embedded fallback and every valid array satisfy it.
             return detail.replace(file,size,1);
-        });
+        }, "active.betex", &state);
         sound.poll(BE_CACHE L"active.beaudio", [&](HANDLE file, DWORD size) {
             return audio.replace(file,size);
-        });
+        }, "active.beaudio", &state);
     };
     std::vector<DWORD> pixels(probe ? width*height : 0);
     int initialShow=probe ? SW_HIDE : show;
@@ -779,7 +789,7 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
         if (!sync)
 #endif
         if (now >= nextRead || (probe && !remaining)) {
-            pack.poll(BE_CACHE L"active.bepack",applyBundle);
+            pack.poll(BE_CACHE L"active.bepack",applyBundle,"active.bepack",&state);
             if (!pack.active && embeddedLayers<=1) pollIndependent();
 #ifdef BE_HOT_SCHEMA
             project.code.poll(win);
@@ -1061,8 +1071,14 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
 #ifdef BE_PROFILE_IDS
     profile.save(project);
 #endif
-    if (probe) std::cerr << "BE4 commits=" << commits << "\nBE3 uploads=" << detail.uploads
-                         << "\nBE2 uploads="<<meshUploads<<std::endl;
+    if (probe) {
+        int64_t watched = fn_m0__windows_watch_metric({state, WValue::integer(0)}).i;
+        int64_t reloads = fn_m0__windows_watch_metric({state, WValue::integer(1)}).i;
+        int64_t events = fn_m0__windows_watch_metric({state, WValue::integer(2)}).i;
+        std::cerr << "BE4 commits=" << commits << "\nBE3 uploads=" << detail.uploads
+                  << "\nBE2 uploads="<<meshUploads<<"\nBE6 watched="<<watched<<" reloads="<<reloads
+                  <<" events="<<events<<std::endl;
+    }
     gpu.dropMesh(independent.vbo);
     gpu.dropMesh(bundled.vbo);
     gpu.dropTexture(bundleMap);

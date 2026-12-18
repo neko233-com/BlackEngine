@@ -1,5 +1,7 @@
 # 无窗口验证
 
+文档存储与冲突用 `tests/document_storage.ps1`，草稿中断、重启、回读和多写者用 `tests/recovery_storage.ps1`。两者只操作临时工程。另有两个窗口测试 `tests/recovery_window.ps1` 和 `tests/browser.ps1`，均须本人明确授权前台后在交互终端添加 `-AllowForeground` 并确认当次运行。原生整窗计时另见[性能测量](editor-bench.md)。
+
 从 `editor/` 运行，只使用已审查的本地源码和 Wang CLI。默认按仓库的 `Get-Wang` 解析编译器，可通过 `WANG_EXE` 或 `-Wang` 指定。日常验证只选受改动影响的单元。
 
 ```powershell

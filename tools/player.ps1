@@ -24,6 +24,7 @@ param(
     [string]$Texture,
     [string]$Audio,
     [string]$AssetGroup,
+    [string]$AuditProfile,
     [switch]$Bundle,
     [string]$GraphicsBackend='auto',
     [switch]$ReadbackOnly,
@@ -35,6 +36,13 @@ foreach ($path in $Graph,$Scene,$IconSvg,$Texture,$Audio,$PublicKey) { Assert-Be
 . "$PSScriptRoot/wang.ps1"
 $root = Split-Path -Parent $PSScriptRoot
 $comparison=$PSBoundParameters.ContainsKey('CompareProject')
+$audit=@{}
+if($PSBoundParameters.ContainsKey('AuditProfile')){
+    if(!$Project -or !$AuditProfile -or $Bundle -or $WatchCode -or $UpdateUrl -or $PublicKey -or $comparison -or $ReadbackOnly){
+        throw 'AuditProfile requires a project and a fixed local asset set without live updates, comparison or readback-only mode'
+    }
+    $audit.AuditProfile=$AuditProfile
+}
 if ($EditorPlay -and (!$WatchCode -or !$PreviewOnly -or !$Project -or $Target -ne 'windows')) {
     throw 'EditorPlay requires a Windows -PreviewOnly -WatchCode -Project build'
 }
@@ -168,8 +176,11 @@ if ($Graph) {
     foreach ($arg in 'Scene','Texture','Audio') {
         if ($PSBoundParameters.ContainsKey($arg)) { throw "Graph cannot be combined with $arg" }
     }
-    $plan = if ($Project) { & "$PSScriptRoot/project-graph.ps1" -Project $Project -AssetGroup $AssetGroup }
+    $plan = if ($Project) { & "$PSScriptRoot/project-graph.ps1" -Project $Project -AssetGroup $AssetGroup @audit }
             else { & "$PSScriptRoot/read-graph.ps1" -Graph $Graph -AssetGroup $AssetGroup }
+    if($audit.Count -and $plan.Audit.replaced -ne $plan.Audit.declared){
+        throw 'Player requires a graph-only audit selection. Use audit stage separately for custom file sets.'
+    }
     $Scene = $plan.Selected.scene
     $Texture = $plan.Selected.texture
     $Audio = $plan.Selected['audio']

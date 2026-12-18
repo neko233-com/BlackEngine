@@ -238,3 +238,7 @@ try {
 - 拒绝用例 11 条：版本 / mesh / path / sequence / IK / transform / events / blend / bezier / 悬空 parent / 畸形 JSON，全部 `ok=false` 且错误文本命中。
 
 96×54 软件绘制检查用于可重复的图像回归，不作为游戏实时帧率或独立 GPU 渲染性能证据。
+
+## 游戏层模块
+
+`src/lib/Spine.wang` 在子集之上提供多轨播放与队列、事件、换装/皮肤/精灵覆盖、槽位颜色、挂点、批次与场景合成、烘焙回放和导入校验；`import Spine;` 即可使用，独立游戏也可通过 `packages/spine` 消费。详见 [Spine 4.3 动画模块](Spine.md)。

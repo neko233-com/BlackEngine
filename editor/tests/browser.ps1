@@ -1,8 +1,11 @@
 #requires -Version 7.7
-param([string]$Wang=$env:WANG_EXE)
+param([string]$Wang=$env:WANG_EXE,[switch]$AllowForeground)
 $ErrorActionPreference='Stop'
+& "$PSScriptRoot/require-foreground.ps1" -AllowForeground:$AllowForeground
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/..")
 . "$PSScriptRoot/../tools/resolve-compiler.ps1"
+. "$PSScriptRoot/../../tools/resolve-gui.ps1"
+$null=Get-BeGuiRoot $root
 $Wang=Resolve-EditorCompiler $Wang
 $out=[IO.Directory]::CreateDirectory("$root/build/browser-$([guid]::NewGuid().ToString('N'))").FullName
 $proj=[IO.Directory]::CreateDirectory("$out/测试 项目").FullName
@@ -18,6 +21,9 @@ $null=New-Item -ItemType HardLink -Path "$proj/assets/Partial/hardlink.png" -Tar
 $null=New-Item -ItemType Junction -Path "$proj/assets/linked-folder" -Target "$proj/private"
 $sparse=@{'large.bin'=3GB; 'limit.WAV'=32MB; 'oversize.wav'=(32MB+1)}
 try {
+    [IO.File]::WriteAllText("$out/.browser-fixture",'Disposable browser input')
+    [IO.File]::WriteAllText("$out/next.txt",'updated')
+    [IO.File]::WriteAllText("$out/next.svg",'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 80"><rect width="40" height="80" fill="#284eaa"/></svg>')
     [IO.File]::WriteAllText("$proj/assets/Data/inner/note.txt",('x'*1536))
     [IO.File]::WriteAllText("$proj/assets/Partial/note.txt",'skipped')
     foreach ($name in $sparse.Keys) {
@@ -30,6 +36,9 @@ try {
     }
     [IO.File]::WriteAllText("$proj/private.json",'ignored')
     [IO.File]::WriteAllText("$proj/assets/fake.png",'not an image')
+    foreach ($ext in 'canvas','glb','obj','clip') {
+        [IO.File]::WriteAllText("$proj/assets/Fixture.$ext",'metadata only')
+    }
     foreach ($name in '01-Level.scene','02-Hero.prefab','03-Config.json','04-Ship.fbx','05-Metal.mat','07-Idle.anim','08-Glow.shader') {
         [IO.File]::WriteAllText("$proj/assets/Art-$name",'fixture')
     }
@@ -55,11 +64,11 @@ try {
     for ($i=0;$i -lt 4100;++$i) { [IO.File]::WriteAllText(("$proj/Editor/demo-{0:0000}.wang" -f $i),'') }
     Push-Location -LiteralPath $root
     try {
-        Invoke-BeProcess $Wang @('build-bin','tests/browser.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+        Invoke-BeProcess $Wang @('build-bin','tests/browser.wang','--backend','native','--no-plugins','-o',"$out/bin") 300 -SlotWaitSeconds 30
     } finally { Pop-Location }
-    Invoke-BeProcess "$out/bin/BlackEngine-Editor.exe" @($proj,$out) 120 | Tee-Object "$out/session.log"
+    Invoke-BeProcess "$out/bin/BlackEngine-Editor.exe" @($proj,$out) 120 -SlotWaitSeconds 30 | Tee-Object "$out/session.log"
     Add-Type -AssemblyName System.Drawing
-    foreach ($image in 'assets','selection','breadcrumbs','png-selected','png','code-selected','selection-dismissed','code','list-images','grid-images','large-images','grid-files','types-list','types-grid','compact-files','compact-tree') {
+    foreach ($image in 'full-size','assets','selection','breadcrumbs','png-selected','png','code-selected','selection-dismissed','code','list-images','grid-images','large-images','grid-files','types-list','types-grid','compact-files','compact-tree') {
         $bmp=[Drawing.Bitmap]::new("$out/$image.bmp")
         try { $bmp.Save("$out/$image.png",[Drawing.Imaging.ImageFormat]::Png) }
         finally { $bmp.Dispose() }

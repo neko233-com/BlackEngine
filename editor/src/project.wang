@@ -16,16 +16,47 @@ pub fn read(path:string)->string{
 }
 pub class Document {
     geometry:models.Library;
-    root:string; path:string; text:string; revision:string;
-    history:List<string>; index:int32; conflict:bool;
+    root:string; path:string; text:string; baseline:string; revision:string;
+    history:List<string>; sizes:List<int32>; index:int32; conflict:bool;
+}
+// A draft has no filesystem binding. The saved text stays pinned even if
+// it falls off the undo stack. Comparing immutable strings avoids hashing
+// the entire scene each time a view asks for the modified indicator.
+pub fn draft(path:string,s:string)->Document{
+    let history:List<string> = List.New();
+    let sizes:List<int32> = List.New();
+    history.Push(s);sizes.Push(s.AsBytes().Len());
+    return new Document{geometry:models.empty(),root:"",path:path,text:s,baseline:s,revision:Crypto.Sha256(s),history:history,sizes:sizes,index:0,conflict:false};
+}
+fn sandbox_root()->string{
+    var root=Json.AsString(Json.Get(Sys.FsRoot(),"value")).Replace("/","\\");
+    if(root.StartsWith("\\\\?\\")){root=root.Substr(4,root.Len()-4);}
+    return root.ToLower();
+}
+fn disk_text(root:string,path:string)->string{
+    var file=root+"/"+path;
+    var budget:int64=262144;
+    if(path=="game.settings.json"){budget=16384;}
+    // Preview tools also open absolute scene files under the sandbox.
+    // They are read-only: bound() only accepts project-relative targets.
+    else if(path.Replace("/","\\").StartsWith(root.Replace("/","\\")+"\\")){file=path;}
+    else if(path!="assets/main.scene" && path!="assets/game.scene.json"){return "";}
+    let b=oswin.snapshot(file,budget,true);
+    if(Ptr.IsNull(b.data)){return "";}
+    let s=oswin.decode_text(b,true);
+    Ptr.Free(b.data);
+    return s;
 }
 pub fn doc(root:string,path:string)->Document{
-    let s=read(path);
-    let history:List<string> = List.New();
-    history.Push(s);
-    return new Document{geometry:models.empty(),root:root,path:path,text:s,revision:Crypto.Sha256(s),history:history,index:0,conflict:false};
+    let base=sandbox_root();
+    let folder=root.Replace("/","\\").ToLower();
+    var text="";
+    if(base!="" && (base==folder || folder.StartsWith(base+"\\"))){text=disk_text(root,path);}
+    let d=draft(path,text);
+    d.root=root;
+    return d;
 }
-pub fn dirty(d:Document)->bool{return Crypto.Sha256(d.text)!=d.revision;}
+pub fn dirty(d:Document)->bool{return d.text!=d.baseline;}
 fn prepare(d:Document,value:string,refresh:bool)->bool{
     if(d.path=="game.settings.json"){return value.Len()<=4096 && src.game_ok(value);}
     return models.prepare(d.geometry,d.root,value,refresh);
@@ -36,49 +67,73 @@ pub fn checked(d:Document,value:string)->bool{
 pub fn change(d:Document,value:string)->bool{
     if(value=="" || !prepare(d,value,false)){return false;}
     if(value==d.text){return true;}
+    // Keep a contiguous suffix up to the cursor, never the redo branch.
+    // sel.record uses prior-index+1 to drop the same number of edges.
+    let size=value.AsBytes().Len();
+    var remaining=1048576-size;
+    var i=d.index+1;
+    while(i>0 && d.index+1-i<48 && d.sizes.Get(i-1)<=remaining){
+        i-=1;
+        remaining-=d.sizes.Get(i);
+    }
     let list:List<string> = List.New();
-    var i:int32=0;
-    if(d.index>=48){i=d.index-47;}
-    while(i<=d.index){list.Push(d.history.Get(i));i+=1;}
-    list.Push(value);
-    d.history=list;
+    let sizes:List<int32> = List.New();
+    while(i<=d.index){list.Push(d.history.Get(i));sizes.Push(d.sizes.Get(i));i+=1;}
+    list.Push(value);sizes.Push(size);
+    d.history=list;d.sizes=sizes;
     d.index=list.Len()-1;
     d.text=value;
     return true;
 }
 pub fn undo(d:Document,offset:int32){
+    if(offset<0-d.index || offset>=d.history.Len()-d.index){return;}
     let pos=d.index+offset;
-    if(pos>=0 && pos<d.history.Len()){
-        // Same-size edits can activate a whole branch or exchange meshes.
-        if(!prepare(d,d.history.Get(pos),false)){return;}
-        d.index=pos;
-        d.text=d.history.Get(pos);
-    }
+    // Same-size edits can activate a whole branch or exchange meshes.
+    if(!prepare(d,d.history.Get(pos),false)){return;}
+    d.index=pos;
+    d.text=d.history.Get(pos);
 }
 fn bound(d:Document)->bool{
+    // Atomic writes use the process sandbox. A document opened before a
+    // root switch must never overwrite the same path in another project.
+    if(d.root=="" || sandbox_root()!=d.root.Replace("/","\\").ToLower()){return false;}
     return d.path=="game.settings.json" || (d.path!="" && oswin.current_scene(d.root)==d.path);
 }
 pub fn reload(d:Document)->bool{
     if(!bound(d)){return false;}
-    let s=read(d.path);
+    let s=disk_text(d.root,d.path);
     if(!checked(d,s)){return false;}
     d.history.Clear();d.history.Push(s);d.index=0;
-    d.revision=Crypto.Sha256(s);d.text=s;d.conflict=false;
+    d.sizes.Clear();d.sizes.Push(s.AsBytes().Len());
+    d.revision=Crypto.Sha256(s);d.baseline=s;d.text=s;d.conflict=false;
     return true;
 }
 pub fn stale(d:Document)->bool{
-    return !bound(d) || d.revision!=Crypto.Sha256(read(d.path));
+    return !bound(d) || d.baseline=="" || disk_text(d.root,d.path)!=d.baseline;
+}
+// Keep saves readable by host.decode_text even for direct text assignments
+// or pasted control characters in otherwise parseable extension fields.
+fn writable(text:string)->bool{
+    let bytes=text.AsBytes();
+    var i:int32=0;
+    while(i<bytes.Len()){
+        let c=bytes.Get(i);
+        if((c<32 && c!=9 && c!=10 && c!=13) || c==127){return false;}
+        i+=1;
+    }
+    return true;
 }
 pub fn save(d:Document)->bool{
-    if(!checked(d,d.text) || !oswin.safe(d.root+"/"+d.path)){return false;}
+    if(d.root=="" || !checked(d,d.text) || !writable(d.text)){return false;}
     let gate=oswin.lock(d.root+"/"+d.path);
     if(Ptr.IsNull(gate)){return false;}
     d.conflict=stale(d);
     if(d.conflict){oswin.release(gate);return false;}
     let result=Sys.FsWriteTextAtomic(d.path,d.text);
-    let done=Json.AsBool(Json.Get(result,"ok")) && read(d.path)==d.text;
+    let done=Json.AsBool(Json.Get(result,"ok")) && bound(d) && disk_text(d.root,d.path)==d.text;
+    if(done){d.revision=Crypto.Sha256(d.text);d.baseline=d.text;}
+    else{d.conflict=stale(d);}
     oswin.release(gate);
-    if(done){d.revision=Crypto.Sha256(d.text);}
     return done;
 }
 // Do not turn this file into a Document: no undo, patch or save path.
@@ -99,7 +154,7 @@ pub fn open(root:string,engine:string)->Project{
     if(!oswin.safe(root) || !oswin.safe(root+"/blackengine.project.json") || !oswin.safe(root+"/game.settings.json") || !oswin.safe(root+"/assets/game.graph.json") || !oswin.safe(root+"/src/main.wang")){error("工程不存在、路径不安全或缺少源码",2);}
     let result=Sys.FsSetRoot(root);
     if(!Json.AsBool(Json.Get(result,"ok"))){error("无法读取工程目录",2);}
-    let meta=read("blackengine.project.json");
+    let meta=oswin.manifest(root);
     let demo=src.str(meta,"template");
     if(!src.valid(meta) || src.str(meta,"format")!="blackengine.project/1" || (demo!="demo2d" && demo!="demo3d") || src.str(meta,"entry")!="src/main.wang" || src.str(meta,"graph")!="assets/game.graph.json"){error("不支持的工程格式",2);}
     let path=oswin.scene_path(root,meta);

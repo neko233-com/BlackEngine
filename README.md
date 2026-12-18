@@ -2,11 +2,14 @@
 
 BlackEngine 是用 Wang 开发的 2D / 3D 引擎和 Windows 编辑器。引擎、原生编辑器、独立制作管理工具、离线模板和共享包在同一私有仓库维护。
 
+- [编辑器实测与生产差距](docs/editor-production.md) · [全部未勾选事项](docs/production-backlog.md) · [本机草稿恢复](editor/docs/document-history.md)
+- 官方可选库包括 [Text Animation Component](packages/text-animation/README.md)、[视频播放](packages/video/README.md)、[相机小地图与自定义图片遮罩](packages/image-view/README.md) 和[区域审核资源](docs/asset-audit.md)。
+
 - [blackengine-PM 排期和交付](pm/README.md) · [Agent 按需查询](pm/docs/query.md) · [改版与多模型协作](pm/docs/collaboration.md) · [玩家构建隔离](docs/production-metadata.md)
 - [3D 空间中的 2D 界面](docs/world-canvas.md) · [画布设计器](docs/canvas-assets.md) · [硬件合批](docs/gpu-ui.md) · [策划验收与回放](docs/canvas-testing.md) · [原生输入和离线验收](docs/native-input.md) · [项目编辑器停靠回放](editor/docs/layout-replay.md) · [电影镜头轨](docs/cinematic.md) · [Web 边玩边下](docs/play-while-downloading.md)
 
 - [快速同步与增量验证](docs/fast-dev.md) · [生产目标与验收进度](openspec/changes/engine-production-workflows/tasks.md) · [对象池与跨帧回收](docs/frame-anim-pool.md#跨帧回调和复用安全) · [业务模块开关](docs/business-modules.md) · [游戏表格与热重载](docs/business-data.md) · [事件总线](docs/business-events.md)
-- [Spine 4.3 GPU 蒙皮](docs/spine-gpu.md) · [多路音频与分轨混音](docs/audio-duplex.md) · [Windows 宿主](docs/windows-duplex.md) · [Web 宿主](docs/web-duplex.md)
+- [Spine 4.3 动画模块](docs/Spine.md) · [Spine 4.3 GPU 蒙皮](docs/spine-gpu.md) · [多路音频与分轨混音](docs/audio-duplex.md) · [Windows 宿主](docs/windows-duplex.md) · [Web 宿主](docs/web-duplex.md)
 - [语音房间与按键讲话](docs/voice-controls.md) · [多人语音缓冲](docs/voice-queue.md) · [WAV 波形和试听](docs/audio-waveform.md) · [Inspector 音频剪辑](editor/docs/audio-inspector.md)
 - [F9 项目面板](editor/docs/panel-manifest.md) · [设计器及临界尺寸验收](editor/docs/panel-designer.md#agent-验收) · [分区主题和圆角](editor/docs/responsive-theme.md) · [2D/3D 主题验收](editor/docs/responsive-theme.md#验证) · [二维网格](editor/docs/grid.md)
 - [动画、OBJ、材质预览与 Headless 诊断](docs/creation-workflows.md) · [2.5D 混合渲染](docs/billboards.md) · [世界分块预算](docs/world-streaming.md)
@@ -35,9 +38,24 @@ BlackEngine 是用 Wang 开发的 2D / 3D 引擎和 Windows 编辑器。引擎�
 ```powershell
 pwsh -NoProfile -File ./tools/be.ps1 goals
 pwsh -NoProfile -File ./tools/be.ps1 goals json
+pwsh -NoProfile -File ./tools/be.ps1 goals pending
 ```
 
 ## Windows 桌面编辑器
+
+[Windows 工具发行](docs/windows-release.md) 默认选择免安装 ZIP，MSI 默认关闭。运行 `pwsh -NoProfile -File ./tools/be.ps1 pack plan` 只查看计划，验证无需打包或安装。解压后的工具和已安装的工具都由 `studio.ps1` 启动。游戏 Player 的发行配置单独管理。
+
+### 开箱示例与游戏库
+
+| 入口 | 可复用内容 |
+| --- | --- |
+| [Wang 游戏资源库](docs/asset-library.md) | 代码、图片和音效随库维护，按组导入，校验 SHA-256 并复用已有文件。 |
+| [UI 预设](docs/ui-presets.md) | 可缩放小地图、标记筛选与命中、生命和能量条、稀疏背包与物品拆分。 |
+| [2D Shader](docs/shader2d.md) | Windows WGL 图集绘制、描边、受击闪色、溶解、乘色和透明度。 |
+
+配置下方开发环境后，运行 `pwsh -NoProfile -File ./tools/preview-field-guide.ps1 -Interactive` 可在临时工程中体验三个库组合的岛屿图鉴。
+
+### 开发环境
 
 Windows x64 使用 pwsh 7.7+。设置 `WANG_EXE`。首次使用或缺少缓存时，从仓库根目录运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`，准备 [wang-gui v0.2.0](https://github.com/neko233-com/wang-gui/tree/v0.2.0) 的锁定源码和编辑器字体。日常构建只核验本地缓存。运行 `pwsh -NoProfile -File ./tools/be.ps1 build-all` 联合编译，再运行 `pwsh -NoProfile -File ./tools/be.ps1 editor` 选择工程。开发检查无需安装。详见[工作区指南](docs/unified-editor.md)。
 

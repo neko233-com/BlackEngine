@@ -5,7 +5,9 @@
 #   be test auto | name[:function] ... | tests/name.test.wang ...
 #   be unit tab_strip:drag_scroll,docktree:group_merge    reviewed editor units
 #   be render   run the packed binary: demo | editor | game | bench
-#   be pack     versioned zip in dist\  (+ SHA256SUMS)
+#   be pack [plan] [msi]     portable ZIP by default, plan creates no artifacts
+#   be library list PACKAGE | verify PACKAGE GROUP | import PACKAGE GROUP PROJECT
+#   be asset ensure PROJECT | verify PROJECT | resolve PROJECT ID | refs PROJECT [ID] | pin PROJECT [ID] | rename PROJECT ASSET NAME | move PROJECT ASSET PATH
 #   be shots    render reference frames into build\shots
 #   be cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]    hardware UI readback
 #   be preview input STEPS.tsv | be cui input STEPS.tsv    hidden Win32 text + pointer replay
@@ -34,6 +36,36 @@ function Invoke-BeStudio([string]$Mode) {
     } finally { Pop-Location }
 }
 switch ($Command.ToLower()) {
+    "audit" {
+        if(($Rest.Count -eq 3 -and $Rest[0] -ceq 'check') -or ($Rest.Count -eq 4 -and $Rest[0] -ceq 'stage')){
+            $opts=@{Action=$Rest[0];Project=$Rest[1];Profile=$Rest[2]}
+            if($Rest.Count -eq 4){$opts.Output=$Rest[3]}
+            & "$root/tools/asset-audit.ps1" @opts
+        }else{throw 'Usage: be audit check PROJECT REGION/VENDOR | stage PROJECT REGION/VENDOR NEW_DIRECTORY'}
+    }
+    "library" {
+        $usage='Usage: be library list PACKAGE | verify PACKAGE GROUP | import PACKAGE GROUP PROJECT'
+        if(!$Rest.Count -or $Rest[0] -cnotin 'list','verify','import'){throw $usage}
+        $count=@{list=2;verify=3;import=4}[$Rest[0]]
+        if($Rest.Count -ne $count){throw $usage}
+        $options=@{Action=$Rest[0];Package=$Rest[1]}
+        if($count -ge 3){$options.Group=$Rest[2]}
+        if($count -eq 4){$options.Project=$Rest[3]}
+        & "$root/tools/asset-library.ps1" @options
+    }
+    "asset" {
+        $usage='Usage: be asset ensure PROJECT | verify PROJECT | resolve PROJECT ASSET_OR_GUID | refs PROJECT [ASSET_OR_GUID] | pin PROJECT [ASSET_OR_GUID] | rename PROJECT ASSET NEW_NAME | move PROJECT ASSET NEW_PATH'
+        if(!$Rest.Count -or $Rest[0] -cnotin @('ensure','verify','resolve','refs','pin','rename','move')){throw $usage}
+        $action=$Rest[0]
+        $expected=@{ensure=2;verify=2;resolve=3;refs=2;pin=2;rename=4;move=4}[$action]
+        if($action -in 'refs','pin'){
+            if($Rest.Count -notin $expected,($expected+1)){throw $usage}
+        } elseif($Rest.Count -ne $expected){throw $usage}
+        $options=@{Action=$action;Project=$Rest[1]}
+        if($Rest.Count -ge 3 -and $action -in 'resolve','refs','pin'){$options.Source=$Rest[2]}
+        if($Rest.Count -eq 4){$options.Source=$Rest[2];$options.Target=$Rest[3]}
+        & "$root/tools/asset-guid.ps1" @options
+    }
     "assetbundle" {
         if(!$Rest.Count -or $Rest[0] -cnotin @('pack','list','read')){throw 'Expected assetbundle pack, list or read'}
         Invoke-BeProcess (Get-Command node.exe).Source (@("$root/tools/assetbundle.mjs") + $Rest) 600
@@ -51,7 +83,7 @@ switch ($Command.ToLower()) {
         }
     }
     "goals" {
-        if($Rest.Count -gt 1){throw 'Usage: be goals [open|all|json]'}
+        if($Rest.Count -gt 1){throw 'Usage: be goals [open|all|json|pending|report]'}
         if($Rest.Count){& "$scripts/goals.ps1" -View $Rest[0]}else{& "$scripts/goals.ps1"}
     }
     "table" {
@@ -188,7 +220,13 @@ switch ($Command.ToLower()) {
             $summary | ConvertTo-Json -Compress
         }
     }
-    "pack" { & (Join-Path $scripts "pack.ps1") }
+    "pack" {
+        if($Rest.Count -gt 2 -or ($Rest.Count -eq 1 -and $Rest[0] -cnotin 'plan','msi') -or
+           ($Rest.Count -eq 2 -and ($Rest[0] -cne 'plan' -or $Rest[1] -cne 'msi'))){
+            throw 'Usage: be pack [plan] [msi]'
+        }
+        & "$scripts/pack.ps1" -Plan:($Rest -contains 'plan') -Msi:($Rest -contains 'msi')
+    }
     "shots" {
         $exe = Join-Path $root "build\be\blackengine.exe"
         if (-not (Test-Path -LiteralPath $exe)) { & (Join-Path $scripts "build.ps1") | Out-Null }
@@ -217,6 +255,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <assetbundle pack|list|read ...|pm [build|test|open PROJECT]|goals [open|all|json]|table WORKBOOK.xlsx SHEET|cui texture INPUT.png FORMAT NEW.ktx|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|sync|push|impact [SOURCE ...]|dev [SELECTOR ...]|unit SELECTOR ...|test auto/SELECTOR ...|render [mode]|pack|shots|verify-shots|status>"
+        "usage: be <audit check PROJECT REGION/VENDOR|audit stage PROJECT REGION/VENDOR NEW_DIRECTORY|library list|verify|import ...|assetbundle pack|list|read ...|pm [build|test|open PROJECT]|goals [open|all|json|pending|report]|table WORKBOOK.xlsx SHEET|cui texture INPUT.png FORMAT NEW.ktx|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|sync|push|impact [SOURCE ...]|dev [SELECTOR ...]|unit SELECTOR ...|test auto/SELECTOR ...|render [mode]|pack [plan] [msi]|shots|verify-shots|status>"
     }
 }

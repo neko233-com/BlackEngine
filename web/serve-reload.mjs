@@ -7,7 +7,7 @@ import {join} from "node:path";
 
 const types={html:"text/html; charset=utf-8",mjs:"text/javascript",wasm:"application/wasm",png:"image/png",json:"application/json",wgsl:"text/plain"};
 const files=new Set(["index.html","app-icon.png","player.mjs","game.mjs","game-host.mjs","gameplay.wasm","gameplay.mjs",
-  "updates.json","base.bemesh","base.beaudio","base.betex","geometry.mjs","behavior.mjs","audio.mjs","updates.mjs","player.wgsl","sprites.wgsl","particles.mjs","post.mjs"]);
+  "updates.json","base.bemesh","base.beaudio","base.betex","geometry.mjs","behavior.mjs","audio.mjs","updates.mjs","asset_cache.mjs","texture_runtime.mjs","bundle.mjs","assetbundle.mjs","graphics.mjs","webgl2.mjs","player.wgsl","sprites.wgsl","particles.mjs","post.mjs"]);
 
 export async function serve(profile) {
   if (typeof profile!=="string" || !/^[a-z0-9][a-z0-9-]{0,47}$/.test(profile)) throw Error("Specify a local profile ID");

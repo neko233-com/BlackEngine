@@ -8,6 +8,7 @@ import "texdecode.wang" as td;
 import "asset_icons.wang" as icons;
 import "script_ide.wang" as ide;
 import "pointer.wang" as pointer;
+import "asset_guid.wang" as asset_guid;
 import "../../src/ui/text_field.wang" as field;
 @version("1")
 
@@ -30,6 +31,27 @@ class Thumb { path:string; stamp:int64; bytes:int64; tex:gui.Texture; frame:int6
 // Only explicitly expanded folders have a snapshot. The empty path is
 // the (invisible) project root. No recursive disk reads during filtering.
 pub class Branch { path:string; children:List<Item>; stamp:int64; partial:bool; }
+// Snapshot-local keys. Never use folded strings as file identities.
+class SearchKey { leaf:string; path:string; kind:string; }
+class Query {
+    text:string; tail:string;
+    names:List<string>; paths:List<string>; types:List<string>;
+}
+fn query(text:string)->Query{
+    let q=new Query{text:text.ToLower().Replace("\\","/"),tail:"",
+        names:List.New(),paths:List.New(),types:List.New()};
+    let words=q.text.Split(" ");
+    var i:int32=0;
+    while(i<words.Len()){
+        let word=words.Get(i);
+        if(word.StartsWith("t:") && word.Len()>2){q.types.Push(word.Substr(2,word.Len()-2));}
+        else if(word.Contains("/")){q.paths.Push(word);}
+        else if(word!=""){q.names.Push(word);}
+        q.tail=word;
+        i+=1;
+    }
+    return q;
+}
 pub class View {
     single:bool; preference:int64; priorMode:int64; watch:int32; expanded:List<Branch>;
     inspect:string; enlarge:bool;
@@ -39,7 +61,8 @@ pub class View {
     scan:Scan;
     // Transient suffix of metadata below collapsed folders. Only populated
     // during an active single-column search; never mutates expansion state.
-    lookup:Scan; listed:int32; more:bool; truncated:bool; awaiting:string; terms:[string];
+    lookup:Scan; listed:int32; more:bool; truncated:bool; awaiting:string;
+    terms:Query; keys:List<SearchKey>;
     focused:bool; lastPath:string; lastClick:int64; lastX:int64; lastY:int64;
     root:string; path:string; selected:string; picked:bool;
     entries:List<Item>; labels:List<string>; tree:List<string>; search:gui.Search;
@@ -49,6 +72,9 @@ pub class View {
     queryDrag:bool; queryW:int64; queryH:int64;
     beforeAnchor:int64; beforeCaret:int64; beforeScroll:int64;
     preview:string; lines:List<string>; top:int64; failed:bool;
+    guid:string; guidPath:string;
+    prompt:string; promptFrom:string; promptField:field.Field;
+    refactorAction:string; refactorFrom:string; refactorTo:string;
 }
 pub fn view()->View {
     return new View{
@@ -57,12 +83,15 @@ pub fn view()->View {
         thumbs:List.New(),frame:0,pending:-1,
         focused:false,lastPath:"",lastClick:0,lastX:0,lastY:0,
         root:"",path:"",selected:"",picked:false,entries:List.New(),labels:List.New(),tree:List.New(),scan:scanner(),
-        lookup:scanner(),listed:-1,more:false,truncated:false,awaiting:"",terms:"".Split(" "),
+        lookup:scanner(),listed:-1,more:false,truncated:false,awaiting:"",terms:query(""),keys:List.New(),
         search:gui.search(),rows:5,treeFirst:0,editing:false,replace:false,partial:false,
         queryField:field.create(64),queryWidths:List.New(),queryText:"",queryFace:"",
         queryX:0,queryStart:0,queryEnd:0,
         queryDrag:false,queryW:0,queryH:0,beforeAnchor:0,beforeCaret:0,beforeScroll:0,
-        preview:"",lines:List.New(),top:0,failed:false
+        preview:"",lines:List.New(),top:0,failed:false,
+        guid:"",guidPath:"",
+        prompt:"",promptFrom:"",promptField:field.create(240),
+        refactorAction:"",refactorFrom:"",refactorTo:""
     };
 }
 fn k(name:string)->ptr{return Ptr.Resolve("kernel32.dll",name);}
@@ -306,16 +335,24 @@ fn walk(b:View,s:Scan){
         end_dir(s);
     }
 }
+// Reuse an already pinned parent only for adjacent files in this tick.
+// A failure must discard partially acquired ancestor handles.
+fn batch_parent(b:View,s:Scan,dir:string)->bool{
+    if(s.pins.Len()>0 && s.dir==dir){return true;}
+    release(s.pins);
+    if(!lock_path(b,dir,s.pins)){release(s.pins);return false;}
+    s.dir=dir;
+    return true;
+}
 fn step(b:View,s:Scan)->bool{
     let item=b.entries.Get(s.index);
     if(!item.folder){
         let dir=up(item.path);
         if(item.path==join(dir,item.name) && allowed(item.name) && (dir!="" || manifest(item.name)) &&
-           lock_path(b,dir,s.pins)){count_file(s,full(b,item.path));}
+           batch_parent(b,s,dir)){count_file(s,full(b,item.path));}
         else{s.skipped=true;}
-        release(s.pins);
     }else{
-        if(s.directories==0){s.queue.Push(item.path);s.directories=1;}
+        if(s.directories==0){release(s.pins);s.queue.Push(item.path);s.directories=1;}
         if(Ptr.IsNull(s.handle)){begin_dir(b,s);}
         if(!Ptr.IsNull(s.handle)){walk(b,s);}
         if(!Ptr.IsNull(s.handle) || s.queue.Len()>0){return false;}
@@ -330,32 +367,39 @@ fn step(b:View,s:Scan)->bool{
 }
 // Names combine with AND; recognized type filters combine with OR. Terms
 // with a separator target the relative path, others target the leaf only.
-fn matches(item:Item,terms:[string])->bool{
-    let leafName=item.name.ToLower();
-    var kind="";
-    var typed=false;
-    var hit=false;
+fn matches(b:View,index:int32)->bool{
+    let q=b.terms;
+    if(q.text==""){return true;}
+    while(b.keys.Len()<=index){
+        let source=b.entries.Get(b.keys.Len());
+        b.keys.Push(new SearchKey{leaf:source.name.ToLower(),path:"",kind:""});
+    }
+    let key=b.keys.Get(index);
     var i:int32=0;
-    while(i<terms.Len()){
-        let term=terms.Get(i);
-        if(term.StartsWith("t:") && term.Len()>2){
-            if(!typed){
-                kind="folder";
-                if(!item.folder){kind=icons.kind(item.name);}
-                typed=true;
-            }
-            if((term=="t:obj" && !item.folder && leafName.EndsWith(".obj")) ||
-               (term=="t:glb" && !item.folder && leafName.EndsWith(".glb")) ||
-               (term=="t:clip" && !item.folder && leafName.EndsWith(".clip")) ||
-               (term=="t:canvas" && !item.folder && leafName.EndsWith(".canvas")) ||
-               (term=="t:wav" && !item.folder && leafName.EndsWith(".wav")) ||
-               icons.matches_type(kind,term.Substr(2,term.Len()-2))){hit=true;}
-        }else if(term.Contains("/")){
-            if(!item.path.ToLower().Contains(term)){return false;}
-        }else if(term!="" && !leafName.Contains(term)){return false;}
+    while(i<q.names.Len()){
+        if(!key.leaf.Contains(q.names.Get(i))){return false;}
         i+=1;
     }
-    return !typed || hit;
+    i=0;
+    while(i<q.paths.Len()){
+        if(key.path==""){key.path=b.entries.Get(index).path.ToLower();}
+        if(!key.path.Contains(q.paths.Get(i))){return false;}
+        i+=1;
+    }
+    if(q.types.Len()==0){return true;}
+    if(key.kind==""){
+        let item=b.entries.Get(index);
+        if(item.folder){key.kind="folder";}else{key.kind=icons.kind(item.name);}
+    }
+    i=0;
+    while(i<q.types.Len()){
+        let term=q.types.Get(i);
+        if(icons.matches_type(key.kind,term)){return true;}
+        if(key.kind!="folder" && (term=="obj" || term=="glb" || term=="clip" ||
+            term=="canvas" || term=="wav") && key.leaf.EndsWith("."+term)){return true;}
+        i+=1;
+    }
+    return false;
 }
 fn reset_lookup(b:View){
     release_scan(b.lookup);
@@ -363,6 +407,7 @@ fn reset_lookup(b:View){
     if(b.listed>=0){
         release_scan(b.scan);b.scan=scanner();
         while(b.entries.Len()>b.listed){b.entries.Pop();b.labels.Pop();}
+        while(b.keys.Len()>b.listed){b.keys.Pop();}
         b.listed=-1;
     }
 }
@@ -408,7 +453,7 @@ fn lookup_batch(b:View,now:int64)->bool{
                         else{b.truncated=true;}
                     }
                     add(b,item);
-                    if(matches(item,b.terms)){
+                    if(matches(b,b.entries.Len()-1)){
                         b.search.index.Push((b.entries.Len()-1) as int64);
                         if(b.awaiting==path){
                             b.awaiting="";
@@ -461,6 +506,8 @@ pub fn tick(b:View)->bool{
         budget-=1;
         if(Time.NowMs()-now>=2){break;}
     }
+    // Folder walkers retain their pins only while FindNextFile is live.
+    if(Ptr.IsNull(s.handle)){release(s.pins);}
     if(s.index>=b.entries.Len()){
         s.next=Time.NowMs()+2000;
         Ptr.Free(s.data);s.data=Ptr.Null();
@@ -471,6 +518,7 @@ pub fn tick(b:View)->bool{
 fn clear(b:View){
     b.inspect="";b.enlarge=false;b.external="";b.folders=false;
     b.selected="";b.preview="";b.top=0;b.failed=false;b.lines.Clear();
+    b.guid="";b.guidPath="";b.prompt="";b.refactorAction="";b.refactorFrom="";b.refactorTo="";
 }
 fn refresh(b:View,dir:string){
     let focused=b.focused;
@@ -480,7 +528,8 @@ fn refresh(b:View,dir:string){
     b.listed=-1;b.truncated=false;b.awaiting="";
     clear(b);
     b.path=dir;b.editing=false;b.replace=false;b.partial=false;b.treeFirst=0;
-    b.entries.Clear();b.labels.Clear();b.tree.Clear();b.tree.Push("");
+    b.entries.Clear();b.labels.Clear();b.keys.Clear();b.terms=query("");
+    b.tree.Clear();b.tree.Push("");
     let pins:List<ptr> = List.New();
     if(lock_path(b,dir,pins)){
         folder(b,"assets");folder(b,"src");folder(b,"Editor");
@@ -818,6 +867,114 @@ fn choose(b:View,index:int64) {
     release(pins);
 }
 
+pub fn selected_path(b:View)->string{
+    let index=b.search.active;
+    if(index>=0 && index<b.entries.Len()){
+        let item=b.entries.Get(index as int32);
+        if(!item.folder){return item.path;}
+    }
+    return "";
+}
+// Read and validate <path>.meta without following links; missing sidecar is empty.
+pub fn guid_at(b:View,path:string)->string{
+    if(!path.StartsWith("assets/") || path.Len()>235){return "";}
+    let dir=up(path);
+    let name=leaf(path);
+    if(path!=join(dir,name) || !allowed(name)){return "";}
+    let meta=path+".meta";
+    if(meta.Len()>240){return "";}
+    let pins:List<ptr> = List.New();
+    var guid="";
+    if(lock_path(b,dir,pins) && pin(full(b,meta),false,pins)){
+        let h=pins.Get(pins.Len()-1);
+        let read=Ptr.Alloc(8);
+        if(Ptr.CallI32(k("GetFileSizeEx"),h,read)!=0){
+            let bytes=Ptr.LoadI64(read);
+            if(bytes>0 && bytes<=1024){
+                let buf=Ptr.Alloc(bytes+4);
+                if(Ptr.CallI32(k("ReadFile"),h,buf,bytes,read,0)!=0 && Ptr.LoadI32(read)==bytes){
+                    guid=asset_guid.parse_meta(decode(buf,bytes));
+                }
+                Ptr.Free(buf);
+            }
+        }
+        Ptr.Free(read);
+    }
+    release(pins);
+    return guid;
+}
+fn refresh_guid(b:View){
+    let path=selected_path(b);
+    if(path==b.guidPath){return;}
+    b.guidPath=path;
+    b.guid="";
+    if(path!=""){b.guid=guid_at(b,path);}
+}
+pub fn copy_guid(b:View)->string{
+    refresh_guid(b);
+    if(b.guid=="" || !gui.copy(b.guid)){return "";}
+    return b.guid;
+}
+
+pub fn begin_rename(b:View)->bool{
+    let path=selected_path(b);
+    if(path=="" || !asset_guid.safe_asset_path(path)){return false;}
+    let parts=path.Split("/");
+    b.prompt="rename";b.promptFrom=path;
+    field.focus(b.promptField,parts.Get(parts.Len()-1));
+    return true;
+}
+pub fn begin_move(b:View)->bool{
+    let path=selected_path(b);
+    if(path=="" || !asset_guid.safe_asset_path(path)){return false;}
+    b.prompt="move";b.promptFrom=path;
+    field.focus(b.promptField,path);
+    return true;
+}
+pub fn prompt_key(b:View,code:int64,ctrl:bool,shift:bool,text:string)->bool{
+    if(b.prompt==""){return false;}
+    let f=b.promptField;
+    var action="";
+    if(code==258 || (ctrl && code==86)){action="insert";}
+    else if(ctrl){
+        if(code==65){action="ctrl+a";}
+        else if(code==90){action="ctrl+z";}
+        else if(code==89){action="ctrl+y";}
+        else{return false;}
+    }else if(code==8){action="backspace";}
+    else if(code==46){action="delete";}
+    else{
+        if(code==36){action="home";}
+        else if(code==35){action="end";}
+        else if(code==37){action="left";}
+        else if(code==39){action="right";}
+        else{return false;}
+        if(shift){action="shift+"+action;}
+    }
+    if(action=="insert"){return field.insert(f,text.Trim());}
+    return field.key(f,action);
+}
+pub fn prompt_submit(b:View)->bool{
+    if(b.prompt==""){return false;}
+    let value=b.promptField.value.Trim();
+    var target="";
+    if(b.prompt=="rename"){target=asset_guid.rename_target(b.promptFrom,value);}
+    else if(b.prompt=="move"){target=asset_guid.move_target(b.promptFrom,value);}
+    if(target==""){return false;}
+    b.refactorAction=b.prompt;b.refactorFrom=b.promptFrom;b.refactorTo=target;
+    b.prompt="";field.blur(b.promptField);
+    return true;
+}
+pub fn cancel_prompt(b:View){
+    b.prompt="";b.promptFrom="";field.blur(b.promptField);
+}
+pub fn clear_refactor(b:View){
+    b.refactorAction="";b.refactorFrom="";b.refactorTo="";
+}
+pub fn refresh_after_refactor(b:View){
+    b.guid="";b.guidPath="";reload(b);
+}
+
 fn clamp(value:int64,len:int64,rows:int64)->int64{
     return Math.Imax(0,Math.Imin(value,len-rows));
 }
@@ -827,16 +984,37 @@ fn filter(b:View,q:string){
     b.awaiting="";
     if(q==""){
         reset_lookup(b);
+        b.terms=query("");
         gui.filter(b.search,b.labels,"");
     }else{
         start_lookup(b);
-        b.terms=q.ToLower().Replace("\\","/").Split(" ");
+        let old=b.terms;
+        b.terms=query(q);
+        // Only extending a plain leaf token is monotonic. A new slash
+        // changes its scope; extending a type alias can add matches.
+        let narrow=b.entries.Len()>0 && b.keys.Len()==b.entries.Len() && old.tail!="" && !old.tail.Contains(":") &&
+            !b.terms.tail.Contains("/") && !b.terms.tail.Contains(":") &&
+            b.terms.text.StartsWith(old.text) && b.terms.tail.StartsWith(old.tail) &&
+            b.terms.tail.Len()-old.tail.Len()==b.terms.text.Len()-old.text.Len();
         b.search.query=q;b.search.selected=0;b.search.first=0;
-        b.search.index.Clear();
+        let ids=b.search.index;
         var i:int32=0;
-        while(i<b.entries.Len()){
-            if(matches(b.entries.Get(i),b.terms)){b.search.index.Push(i as int64);}
-            i+=1;
+        if(narrow){
+            var kept:int32=0;
+            while(i<ids.Len()){
+                let index=ids.Get(i);
+                if(b.keys.Get(index as int32).leaf.Contains(b.terms.tail)){
+                    ids.Set(kept,index);kept+=1;
+                }
+                i+=1;
+            }
+            while(ids.Len()>kept){ids.Pop();}
+        }else{
+            ids.Clear();
+            while(i<b.entries.Len()){
+                if(matches(b,i)){ids.Push(i as int64);}
+                i+=1;
+            }
         }
     }
     clear(b);
@@ -915,7 +1093,7 @@ pub fn rebuild_tree(b:View,selection:string,query:string){
     reset_lookup(b);release_scan(b.scan);
     b.scan=scanner();b.pending=-1;b.lastPath="";
     b.columns=1;b.mode=0;b.partial=false;b.picked=false;
-    b.entries.Clear();b.labels.Clear();
+    b.entries.Clear();b.labels.Clear();b.keys.Clear();
     if(b.expanded.Len()>0){append_branch(b,b.expanded.Get(0));}
     let offset=b.search.first;
     filter(b,query);
@@ -1276,10 +1454,20 @@ fn row_click(b:View,v:gui.Ui,row:int64){
         return;
     }
     b.lastPath=item.path;b.lastClick=now;b.lastX=x;b.lastY=y;
-    if(!item.folder && (canvas_path(item.path) || model_path(item.path) || item.name.ToLower().EndsWith(".wav"))){inspect_media(b,item);}
 }
 pub fn event(b:View,v:gui.Ui)->bool{
     b.picked=false;b.inspect="";b.enlarge=false;b.external="";
+    if(b.prompt!=""){
+        if(v.key==27){cancel_prompt(b);v.dirty=true;return true;}
+        if(v.key==13){prompt_submit(b);v.dirty=true;return true;}
+        if(v.key==513 || v.key==516 || v.key==519){
+            if(v.key==513 && v.target=="br:prompt-ok"){prompt_submit(b);}
+            else if(v.key==513 && v.target=="br:prompt-cancel"){cancel_prompt(b);}
+            v.dirty=true;return true;
+        }
+        if(prompt_key(b,v.key,v.ctrl,pointer.pressed(16),v.text)){v.dirty=true;return true;}
+        return true;
+    }
     let id=v.target;
     if(v.wheel!=0){
         if(!id.StartsWith("br:")){return false;}
@@ -1353,6 +1541,7 @@ pub fn event(b:View,v:gui.Ui)->bool{
         if(id=="br:up"){parent(b);}
         if(id=="br:refresh"){reload(b);}
         if(id=="br:doc-close"){clear(b);}
+        if(id=="br:copyguid"){return true;}
         if(id=="br:panel"){b.search.active=-1;clear(b);}
         if(id.StartsWith("br:tree:")){
             let i=ParseI32(id.Substr(8,id.Len()-8));
@@ -1369,6 +1558,12 @@ pub fn event(b:View,v:gui.Ui)->bool{
             }
         }
         return true;
+    }
+    if(!b.editing && b.focused && v.key==113 && !v.ctrl && !pointer.pressed(16)){
+        if(begin_rename(b)){v.dirty=true;return true;}
+    }
+    if(!b.editing && b.focused && v.ctrl && v.key==77 && pointer.pressed(16)){
+        if(begin_move(b)){v.dirty=true;return true;}
     }
     var text=v.text;
     if(b.focused && b.editing && v.ctrl && v.key==86){text=gui.paste();}
@@ -1418,7 +1613,7 @@ fn amount(v:gui.Ui,item:Item,right:int64,y:int64,compact:bool)->int64{
     var band:int64=117;
     if(compact){band=Math.Imax(60,width+6);}
     gui.box(v,right-band,y,band+8,24,0x1c1c1c);
-    gui.label(v,right-width,y,width,text,0xa4b5c4,0x1c1c1c);
+    gui.label(v,right-width,y,width,text,0x84dba6,0x1c1c1c);
     return band;
 }
 fn navigation(b:View,v:gui.Ui,zh:bool,w:int64,y:int64,h:int64){
@@ -1887,6 +2082,13 @@ fn compact(b:View,v:gui.Ui,zh:bool,w:int64,y:int64,h:int64){
     search_box(b,v,zh,92,y+30,w-92);
     files(b,v,zh,0,y+62,w,h-62);
 }
+fn guid_bar(b:View,v:gui.Ui,zh:bool,x:int64,y:int64,w:int64){
+    gui.box(v,x,y,w,24,0x2b2b2b);
+    gui.label(v,x+6,y,w-66,"GUID "+b.guid,0x9ed0f6,0x2b2b2b);
+    gui.box(v,x+w-54,y+3,48,18,0x3b3b3b);
+    gui.label(v,x+w-48,y+2,44,lang.pick(zh,"复制","Copy"),0xe6e6e6,0x3b3b3b);
+    gui.hit(v,"br:copyguid",x+w-56,y,52,24);
+}
 pub fn draw(b:View,v:gui.Ui,zh:bool,right:int64,y:int64){
     b.frame+=1;b.pending=-1;
     let w=right-4;
@@ -1895,6 +2097,19 @@ pub fn draw(b:View,v:gui.Ui,zh:bool,right:int64,y:int64){
     b.rows=(height-32)/24;
     gui.box(v,0,y,w,height,0x222222);
     gui.hit(v,"br:panel",0,y,w,height);
+    refresh_guid(b);
+    if(b.prompt!=""){
+        gui.box(v,0,y,w,54,0x2b2b2b);
+        var title=lang.pick(zh,"重命名","Rename");
+        if(b.prompt=="move"){title=lang.pick(zh,"移动到","Move to");}
+        gui.label(v,8,y+3,w-16,title,0xe6e6e6,0x2b2b2b);
+        gui.box(v,8,y+25,w-16,24,0x171717);
+        gui.label(v,14,y+25,w-84,field.display(b.promptField)+"|",0xffffff,0x171717);
+        gui.box(v,w-68,y+26,60,22,0x3b5c7a);
+        gui.label(v,w-60,y+25,54,lang.pick(zh,"确定","OK"),0xffffff,0x3b5c7a);
+        gui.hit(v,"br:prompt-ok",w-68,y+24,60,24);
+        return;
+    }
     if(b.single){
         if(b.preview!=""){document(b,v,zh,0,y,w,height);return;}
         actions(v,0,y,w);
@@ -1923,7 +2138,12 @@ pub fn draw(b:View,v:gui.Ui,zh:bool,right:int64,y:int64){
             gui.box(v,0,top,w-24,24,0x2b2b2b);
             gui.label(v,6,top,w-32,text,0xbababa,0x2b2b2b);
         }
-        files(b,v,zh,0,y+32,w,contentHeight);return;
+        if(b.guid!="" && contentHeight>=72){
+            contentHeight-=24;b.rows=contentHeight/24;
+            files(b,v,zh,0,y+32,w,contentHeight);
+            guid_bar(b,v,zh,0,y+32+contentHeight,w);
+        }else{files(b,v,zh,0,y+32,w,contentHeight);}
+        return;
     }
     if(w<512){
         if(b.preview!=""){document(b,v,zh,0,y,w,height);return;}
@@ -1947,7 +2167,11 @@ pub fn draw(b:View,v:gui.Ui,zh:bool,right:int64,y:int64){
     }
     if(content<1){return;}
     header(b,v,zh,x,y,content);
-    files(b,v,zh,x,y+32,content,height-32);
+    if(b.guid!="" && height-32>=72){
+        let listHeight=height-56;
+        files(b,v,zh,x,y+32,content,listHeight);
+        guid_bar(b,v,zh,x,y+32+listHeight,content);
+    }else{files(b,v,zh,x,y+32,content,height-32);}
 }
 
 // Independent, bounded metadata walk for the production library. No size

@@ -1,6 +1,6 @@
 #requires -Version 7.5
 # A project build must carry its authoring scene even with a different selected group.
-param([Parameter(Mandatory)][string]$Project,[string]$AssetGroup)
+param([Parameter(Mandatory)][string]$Project,[string]$AssetGroup,[string]$AuditProfile)
 $ErrorActionPreference='Stop'
 $root=(Get-Item -LiteralPath $Project -Force).FullName
 foreach ($part in '','blackengine.project.json','assets','assets/game.graph.json') {
@@ -35,4 +35,24 @@ $expected=[IO.Path]::GetFullPath("$root/$scene")
 if ($plan.Assets[$slots.scene].Value -cne $expected) { throw "Project main package must bind $scene" }
 $plan.MainScene=$expected
 $plan.MainTint=$plan.Assets[$slots.rgb].Value
+if($PSBoundParameters.ContainsKey('AuditProfile')){
+    $pairs=@(& "$PSScriptRoot/asset-audit.ps1" -Action resolve -Project $root -Profile $AuditProfile)
+    $map=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach($pair in $pairs){$map.Add($pair.source,$pair)}
+    $bound=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach($entry in $plan.Assets.Values){
+        if($entry.Type -notin 'texture','audio' -or !$map.ContainsKey($entry.Value)){continue}
+        $variant=$map[$entry.Value]
+        $limit=if($entry.Type -eq 'texture'){32MB}else{2MB}
+        if($variant.bytes -gt $limit){throw 'Audit source exceeds asset graph input budget'}
+        [void]$bound.Add($entry.Value)
+        $entry.Value=$variant.replacement
+    }
+    if(!$bound.Count){throw 'No matching texture or audio in project graph. Use audit stage for custom assets.'}
+    foreach($type in 'texture','audio'){
+        $id=$plan.Slots[$plan.Group][$type]
+        if($id){$plan.Selected[$type]=$plan.Assets[$id].Value}
+    }
+    $plan.Audit=@{profile=$AuditProfile;replaced=$bound.Count;declared=$pairs.Count}
+}
 return $plan

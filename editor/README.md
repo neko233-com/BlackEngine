@@ -1,5 +1,7 @@
 # BlackEngine Editor
 
+[本机草稿恢复](docs/document-history.md) · [文件浏览与选择](docs/browser-scale.md) · [层级导航](docs/hierarchy-bench.md) · [整窗基准](docs/editor-bench.md) · [生产验证差距](../docs/editor-production.md)
+
 首次使用或缺少 GUI 缓存时，在引擎根目录运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。日常运行 `pwsh -NoProfile -File ./tools/be.ps1 editor build` 编译原生程序。打开工程、主题和布局见[工作区指南](../docs/unified-editor.md)。
 
 [无窗口验收](docs/headless.md)：`pwsh -NoProfile -File tools/verify-ui-headless.ps1 -Matrix -Render`，英文三档分辨率。3D 网格的 **Material → Remove** 可移除材质组件；**+ Add Material** 重新添加，详见[操作说明](docs/desktop-review.md#3d-材质)。

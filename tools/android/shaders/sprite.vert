@@ -6,6 +6,7 @@ layout(location=1) in vec4 style; // tile, RGB24, opacity, clockwise radians
 uniform vec2 viewport;
 out vec2 uv;
 flat out ivec2 origin;
+flat out int hdLayer;
 flat out vec4 tint;
 void main() {
     const vec2 corners[6] = vec2[6](
@@ -18,7 +19,9 @@ void main() {
     vec2 pos = rect.xy + mat2(c, s, -s, c) * local / viewport;
     gl_Position = vec4(pos * vec2(2.0,-2.0) + vec2(-1.0,1.0), 0.0, 1.0);
     int tile = int(style.x);
-    origin = ivec2(tile & 15, tile >> 4) * 32;
+    // HD layer protocol: tile >= 4096 selects a full-resolution texture-array layer.
+    hdLayer = tile >= 4096 ? tile - 4096 : -1;
+    origin = ivec2(tile & 15, (tile >> 4) & 15) * 32;
     uint rgb = uint(style.y);
     tint = vec4(vec3(rgb >> 16u, (rgb >> 8u) & 255u, rgb & 255u) / 255.0, style.z);
 }

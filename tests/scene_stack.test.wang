@@ -1,0 +1,192 @@
+// Additive multi-scene stack: optional groups, sync/async loading, budgets,
+// deterministic composition and hot-refresh generations.
+
+import "../src/scene/scene_stack.wang" as stack;
+import "../src/core/scene.wang" as scene;
+import "../src/core/bmath.wang" as bmath;
+import "../src/core/image.wang" as image;
+import "../src/render/pipeline.wang" as pipeline;
+
+@version("1")
+
+fn scene_with(name: string, id: int64) -> scene.Scene {
+    let sc = scene.scene_new();
+    let e = scene.entity_new(id, name, scene.mesh_cube(), scene.mat_solid(255));
+    scene.scene_add(sc, e);
+    return sc;
+}
+
+@test
+fn additive_scenes_compose_in_stable_order_and_groups_are_optional() {
+    let st = stack.stack_new(4, 1024);
+    Assert(stack.stack_add(st, "base", "assets/base.scene", "base", 0, true));
+    Assert(stack.stack_add(st, "chunk", "assets/chunk.scene", "world", 5, true));
+    Assert(stack.stack_add(st, "dlc", "assets/dlc.scene", "dlc", 10, false));
+    Assert(!stack.stack_add(st, "dlc", "assets/other.scene", "", 20, true));
+    AssertEq(stack.stack_slot_count(st), 3);
+    Assert(!stack.stack_load_sync(st, "dlc", scene_with("dlc", 3), "d0", 10, 1, 11));
+    AssertEq(stack.stack_slot_state(st, "dlc"), "unloaded");
+    AssertEq(stack.stack_slot_error(st, "dlc"), "disabled");
+    Assert(stack.stack_load_sync(st, "base", scene_with("base", 1), "b1", 10, 1, 11));
+    Assert(stack.stack_load_sync(st, "chunk", scene_with("chunk", 2), "c1", 20, 2, 22));
+    AssertEq(stack.stack_active_count(st), 2);
+    AssertEq(stack.stack_total_bytes(st), 30);
+    let merged = stack.stack_compose(st);
+    AssertEq(merged.entities.Len(), 2);
+    AssertEq(merged.entities.Get(0).name, "base");
+    AssertEq(merged.entities.Get(1).name, "chunk");
+    AssertEq(stack.stack_set_group_enabled(st, "dlc", true), 1);
+    Assert(stack.stack_load_sync(st, "dlc", scene_with("dlc", 3), "d1", 30, 3, 33));
+    AssertEq(stack.stack_compose(st).entities.Len(), 3);
+    Assert(stack.stack_set_order(st, "chunk", 20));
+    let reordered = stack.stack_compose(st);
+    AssertEq(reordered.entities.Get(0).name, "base");
+    AssertEq(reordered.entities.Get(1).name, "dlc");
+    AssertEq(reordered.entities.Get(2).name, "chunk");
+    AssertEq(stack.stack_set_group_enabled(st, "dlc", false), 1);
+    AssertEq(stack.stack_slot_state(st, "dlc"), "unloaded");
+    AssertEq(stack.stack_active_count(st), 2);
+    AssertEq(stack.stack_total_bytes(st), 30);
+    AssertEq(stack.stack_compose(st).entities.Len(), 2);
+    AssertEq(stack.stack_unload_count(st), 1);
+}
+
+@test
+fn sync_loads_respect_active_count_and_byte_budgets() {
+    let st = stack.stack_new(1, 100);
+    stack.stack_add(st, "a", "assets/a.scene", "", 0, true);
+    stack.stack_add(st, "b", "assets/b.scene", "", 1, true);
+    Assert(stack.stack_load_sync(st, "a", scene_with("a", 1), "a1", 60, 1, 11));
+    Assert(!stack.stack_load_sync(st, "b", scene_with("b", 2), "b1", 10, 2, 22));
+    AssertEq(stack.stack_slot_error(st, "b"), "resident limit");
+    Assert(stack.stack_unload(st, "a"));
+    Assert(!stack.stack_load_sync(st, "b", scene_with("b", 2), "b1", 150, 2, 22));
+    AssertEq(stack.stack_slot_error(st, "b"), "budget");
+    AssertEq(stack.stack_active_count(st), 0);
+    let st2 = stack.stack_new(4, 100);
+    stack.stack_add(st2, "a", "assets/a.scene", "", 0, true);
+    Assert(!stack.stack_load_sync(st2, "a", scene_with("a", 1), "a1", 101, 1, 11));
+    AssertEq(stack.stack_slot_error(st2, "a"), "budget");
+}
+
+@test
+fn async_requests_are_priority_deduped_and_cancellable() {
+    let st = stack.stack_new(4, 1000);
+    stack.stack_add(st, "a", "assets/a.scene", "", 0, true);
+    stack.stack_add(st, "b", "assets/b.scene", "", 1, true);
+    stack.stack_add(st, "c", "assets/c.scene", "", 2, false);
+    let rb = stack.stack_request_async(st, "b", 1);
+    let ra = stack.stack_request_async(st, "a", 5);
+    AssertEq(stack.stack_request_async(st, "b", 9), rb);
+    AssertEq(stack.stack_request_async(st, "c", 9), -1);
+    AssertEq(stack.stack_slot_error(st, "c"), "disabled");
+    AssertEq(stack.stack_next_request(st), ra);
+    Assert(stack.stack_complete_async(st, ra, true, scene_with("a", 1), "a1", 10, 1, 11, ""));
+    AssertEq(stack.stack_slot_state(st, "a"), "loaded");
+    AssertEq(stack.stack_slot_generation(st, "a"), 1);
+    AssertEq(stack.stack_next_request(st), rb);
+    Assert(stack.stack_cancel_async(st, rb));
+    AssertEq(stack.stack_slot_state(st, "b"), "unloaded");
+    AssertEq(stack.stack_next_request(st), -1);
+    let rb2 = stack.stack_request_async(st, "b", 2);
+    Assert(stack.stack_fail_async(st, rb2, "network"));
+    AssertEq(stack.stack_slot_state(st, "b"), "failed");
+    AssertEq(stack.stack_slot_error(st, "b"), "network");
+    let rb3 = stack.stack_request_async(st, "b", 2);
+    Assert(!stack.stack_complete_async(st, rb3, false, scene_with("x", 0), "", 0, 0, 0, "http 404"));
+    AssertEq(stack.stack_slot_state(st, "b"), "failed");
+    AssertEq(stack.stack_slot_error(st, "b"), "http 404");
+    AssertEq(stack.stack_request_async(st, "a", 0), -1);
+    AssertEq(stack.stack_slot_error(st, "a"), "already loaded");
+    let st2 = stack.stack_new(4, 5);
+    stack.stack_add(st2, "a", "assets/a.scene", "", 0, true);
+    let r = stack.stack_request_async(st2, "a", 0);
+    Assert(!stack.stack_complete_async(st2, r, true, scene_with("a", 1), "a1", 10, 1, 11, ""));
+    AssertEq(stack.stack_slot_state(st2, "a"), "failed");
+    AssertEq(stack.stack_slot_error(st2, "a"), "budget");
+    AssertEq(stack.stack_active_count(st2), 0);
+}
+
+@test
+fn refresh_keeps_slot_identity_and_rolls_back_on_budget() {
+    let st = stack.stack_new(4, 100);
+    stack.stack_add(st, "base", "assets/base.scene", "", 0, true);
+    Assert(stack.stack_load_sync(st, "base", scene_with("v1", 1), "v1", 10, 1, 11));
+    let gen = stack.stack_slot_generation(st, "base");
+    let ver = stack.stack_version(st);
+    // Touch-only refresh (same revision/hash) updates stamp without reload.
+    Assert(!stack.stack_refresh_sync(st, "base", scene_with("ignored", 1), "v1", 10, 2, 11));
+    AssertEq(stack.stack_slot_generation(st, "base"), gen);
+    AssertEq(stack.stack_slot_bytes(st, "base"), 10);
+    AssertEq(stack.stack_compose(st).entities.Get(0).name, "v1");
+    Assert(stack.stack_refresh_sync(st, "base", scene_with("v2", 1), "v2", 20, 3, 22));
+    AssertEq(stack.stack_slot_generation(st, "base"), gen + 1);
+    AssertEq(stack.stack_slot_bytes(st, "base"), 20);
+    AssertEq(stack.stack_total_bytes(st), 20);
+    AssertEq(stack.stack_reload_count(st), 1);
+    AssertEq(stack.stack_version(st), ver + 1);
+    AssertEq(stack.stack_compose(st).entities.Get(0).name, "v2");
+    Assert(!stack.stack_refresh_sync(st, "base", scene_with("too big", 1), "v3", 200, 4, 33));
+    AssertEq(stack.stack_slot_error(st, "base"), "budget");
+    AssertEq(stack.stack_slot_bytes(st, "base"), 20);
+    AssertEq(stack.stack_compose(st).entities.Get(0).name, "v2");
+    Assert(stack.stack_unload(st, "base"));
+    AssertEq(stack.stack_active_count(st), 0);
+    AssertEq(stack.stack_total_bytes(st), 0);
+    AssertEq(stack.stack_compose(st).entities.Len(), 0);
+    Assert(!stack.stack_unload(st, "base"));
+    AssertEq(stack.stack_event_count(st) > 0, true);
+}
+
+@test
+fn composed_additive_scenes_feed_the_render_pipeline_deterministically() {
+    let st = stack.stack_new(4, 4096);
+    stack.stack_add(st, "base", "assets/base.scene", "base", 0, true);
+    stack.stack_add(st, "addon", "assets/addon.scene", "dlc", 10, true);
+    let base = scene.scene_new();
+    let left = scene.entity_new(1, "left", scene.mesh_cube(), scene.mat_solid(image.pack_rgb(220, 48, 48)));
+    left.transform.position = bmath.v3(-0.8, 0.0, 0.0);
+    left.transform.scale = bmath.v3(0.6, 0.6, 0.6);
+    scene.scene_add(base, left);
+    base.light.dir = bmath.v3_norm(bmath.v3(-0.4, -1.0, -0.3));
+    base.light.intensity = 1.0;
+    base.light.casts_shadow = false;
+    base.ambient = 0.25;
+    let addon = scene.scene_new();
+    let right = scene.entity_new(2, "right", scene.mesh_cube(), scene.mat_solid(image.pack_rgb(48, 48, 220)));
+    right.transform.position = bmath.v3(0.8, 0.0, 0.0);
+    right.transform.scale = bmath.v3(0.6, 0.6, 0.6);
+    scene.scene_add(addon, right);
+    Assert(stack.stack_load_sync(st, "base", base, "b1", 10, 1, 11));
+    Assert(stack.stack_load_sync(st, "addon", addon, "a1", 10, 2, 22));
+    let merged = stack.stack_compose(st);
+    AssertEq(merged.entities.Len(), 2);
+    let cam = scene.camera_default();
+    let img1 = image.image_new(64, 48);
+    image.clear(img1, 0, 0, 0);
+    let stats1 = pipeline.render_stats_new();
+    pipeline.render_scene(merged, cam, img1, stats1);
+    Assert(stats1.triangles > 0);
+    Assert(stats1.pixels > 0);
+    let hash1 = image.frame_hash(img1);
+    let img2 = image.image_new(64, 48);
+    image.clear(img2, 0, 0, 0);
+    let stats2 = pipeline.render_stats_new();
+    pipeline.render_scene(stack.stack_compose(st), cam, img2, stats2);
+    AssertEq(image.frame_hash(img2), hash1);
+    Assert(stack.stack_unload(st, "addon"));
+    let only = stack.stack_compose(st);
+    AssertEq(only.entities.Len(), 1);
+    let img3 = image.image_new(64, 48);
+    image.clear(img3, 0, 0, 0);
+    let stats3 = pipeline.render_stats_new();
+    pipeline.render_scene(only, cam, img3, stats3);
+    Assert(stats3.pixels > 0);
+    Assert(image.frame_hash(img3) != hash1);
+    Assert(stack.stack_load_sync(st, "addon", addon, "a2", 10, 3, 33));
+    let img4 = image.image_new(64, 48);
+    image.clear(img4, 0, 0, 0);
+    let stats4 = pipeline.render_stats_new();
+    pipeline.render_scene(stack.stack_compose(st), cam, img4, stats4);
+    AssertEq(image.frame_hash(img4), hash1);
+}

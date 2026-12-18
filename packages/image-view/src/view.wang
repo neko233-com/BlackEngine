@@ -1,0 +1,175 @@
+// A producer renders into back. Only publish makes a completed frame visible.
+import "../../../src/core/image.wang" as image;
+@version("1")
+
+pub class Camera {
+    ok:bool; front:image.Image; back:image.Image;
+    paused:bool; once:bool; serial:int64;
+}
+fn size(w:int64,h:int64)->bool{
+    return w>0 && h>0 && w<=65536 && h<=65536 && w*h<=16777216;
+}
+pub fn valid(img:image.Image)->bool{
+    return size(img.w,img.h) && img.rgb.Len()==3*img.w*img.h && img.depth.Len()==img.w*img.h;
+}
+pub fn camera(w:int64,h:int64)->Camera{
+    let ok=size(w,h);
+    var width:int64=0;var height:int64=0;
+    if(ok){width=w;height=h;}
+    return new Camera{ok:ok,front:image.image_new(width,height),back:image.image_new(width,height),
+        paused:false,once:false,serial:0};
+}
+pub fn wants(c:Camera)->bool{return c.ok && (!c.paused || c.once);}
+pub fn request(c:Camera){if(c.ok){c.once=true;}}
+// Wang VM equality compares image contents. Probe the writable destination,
+// restoring it immediately, to reject shared RGB storage in constant time.
+fn shared(dst:image.Image,src:image.Image)->bool{
+    if(dst.rgb.Len()==0 || dst.rgb.Len()!=src.rgb.Len()){return false;}
+    let old=dst.rgb.Get(0);
+    if(old!=src.rgb.Get(0)){return false;}
+    var mark:int64=0;if(old==0){mark=1;}
+    dst.rgb.Set(0,mark);let alias=src.rgb.Get(0)==mark;dst.rgb.Set(0,old);
+    return alias;
+}
+pub fn publish(c:Camera)->bool{
+    if(!wants(c) || !valid(c.back) || !valid(c.front) || c.front.w!=c.back.w ||
+        c.front.h!=c.back.h || shared(c.back,c.front)){return false;}
+    let old=c.front;c.front=c.back;c.back=old;
+    c.once=false;c.serial+=1;
+    return true;
+}
+// Copy a durable RGB + depth frame into caller-owned memory.
+pub fn grab(c:Camera,dst:image.Image)->bool{
+    if(!c.ok || c.serial==0 || !valid(c.front) || !valid(dst) || shared(dst,c.front) || shared(dst,c.back) ||
+        dst.w!=c.front.w || dst.h!=c.front.h){return false;}
+    var i:int32=0;
+    while(i<dst.rgb.Len()){dst.rgb.Set(i,c.front.rgb.Get(i));i+=1;}
+    i=0;
+    while(i<dst.depth.Len()){dst.depth.Set(i,c.front.depth.Get(i));i+=1;}
+    return true;
+}
+
+pub class Mask {
+    w:int64; h:int64; values:List<int64>;
+}
+pub class View {
+    sx:int64; sy:int64; sw:int64; sh:int64;
+    circle:bool; radius:int64; opacity:int64;
+    masks:List<Mask>;
+}
+pub fn view()->View{
+    return new View{sx:0,sy:0,sw:0,sh:0,circle:false,radius:0,opacity:255,masks:List.New()};
+}
+// Zero crop = entire source. Source bounds are checked when binding the image.
+pub fn crop(v:View,x:int64,y:int64,w:int64,h:int64)->bool{
+    if(x<0 || y<0 || x>65536 || y>65536 || (!size(w,h) && !(x==0 && y==0 && w==0 && h==0))){return false;}
+    v.sx=x;v.sy=y;v.sw=w;v.sh=h;
+    return true;
+}
+pub fn cover(v:View,src:image.Image,w:int64,h:int64)->bool{
+    if(!valid(src) || !size(w,h)){return false;}
+    var a=src.w;var b=src.h;
+    if(a*h>b*w){a=Math.Imax(1,b*w/h);}else{b=Math.Imax(1,a*h/w);}
+    return crop(v,(src.w-a)/2,(src.h-b)/2,a,b);
+}
+// Import masks once. Snapshot values so later edits to the authoring buffer
+// cannot change a partially rendered frame or invalidate the sampler.
+fn channel(v:View,w:int64,h:int64,bytes:List<int64>,stride:int32,invert:bool)->bool{
+    if(!size(w,h) || bytes.Len()!=w*h*stride){return false;}
+    let layer=new Mask{w:w,h:h,values:List.New()};
+    var i:int32=0;
+    while(i<bytes.Len()){
+        var a=bytes.Get(i+stride-1);
+        if(stride==3){
+            let r=bytes.Get(i);let g=bytes.Get(i+1);
+            if(r<0 || r>255 || g<0 || g>255 || a<0 || a>255){return false;}
+            a=(77*r+150*g+29*a+128)/256;
+        }
+        if(a<0 || a>255){return false;}
+        if(invert){a=255-a;}
+        layer.values.Push(a);i+=stride;
+    }
+    v.masks.Push(layer);return true;
+}
+pub fn mask_alpha(v:View,w:int64,h:int64,alpha:List<int64>,invert:bool)->bool{
+    return channel(v,w,h,alpha,1,invert);
+}
+pub fn mask_rgba(v:View,w:int64,h:int64,rgba:List<int64>,invert:bool)->bool{
+    return channel(v,w,h,rgba,4,invert);
+}
+pub fn mask_luma(v:View,img:image.Image,invert:bool)->bool{
+    return valid(img) && channel(v,img.w,img.h,img.rgb,3,invert);
+}
+pub fn accepts(v:View,src:image.Image,w:int64,h:int64)->bool{
+    if(!valid(src) || !size(w,h) || v.opacity<0 || v.opacity>255 || v.radius<0 ||
+        v.sx<0 || v.sy<0){return false;}
+    if(!(v.sx==0 && v.sy==0 && v.sw==0 && v.sh==0) &&
+        (!size(v.sw,v.sh) || v.sx>src.w-v.sw || v.sy>src.h-v.sh)){return false;}
+    var i:int32=0;
+    while(i<v.masks.Len()){
+        let m=v.masks.Get(i);
+        if(!size(m.w,m.h) || m.values.Len()!=m.w*m.h){return false;}
+        i+=1;
+    }
+    return true;
+}
+fn sample(i:int64,n:int64,span:int64)->int64{return (2*i+1)*span/(2*n);}
+fn abs(n:int64)->int64{return Math.Imax(n,0-n);}
+// Distance in doubled pixel coordinates, with a one-pixel coverage ramp.
+fn disk(dx:int64,dy:int64,d:int64)->int64{
+    let q=dx*dx+dy*dy;
+    if(q<=(d-1)*(d-1)){return 255;}
+    if(q>=(d+1)*(d+1)){return 0;}
+    return ((d+1)*(d+1)-q)*255/(4*d);
+}
+fn blend(a:int64,b:int64)->int64{return (a*b+127)/255;}
+// Hot sampler used by the CPU and upload paths after accepts().
+pub fn coverage(v:View,x:int64,y:int64,w:int64,h:int64)->int64{
+    if(x<0 || y<0 || x>=w || y>=h){return 0;}
+    var a=v.opacity;
+    if(v.circle || v.radius>0){
+        let dx=abs(2*x+1-w);let dy=abs(2*y+1-h);let d=Math.Imin(w,h);
+        if(v.circle){a=blend(a,disk(dx,dy,d));}
+        if(v.radius>0 && a>0){
+            let diameter=Math.Imin(v.radius,d/2)*2;
+            let rx=dx-w+diameter;let ry=dy-h+diameter;
+            if(rx>0 && ry>0){a=blend(a,disk(rx,ry,diameter));}
+        }
+    }
+    var i:int32=0;
+    while(a>0 && i<v.masks.Len()){
+        let m=v.masks.Get(i);
+        let at=sample(y,h,m.h)*m.w+sample(x,w,m.w);
+        a=blend(a,m.values.Get(at as int32));i+=1;
+    }
+    return a;
+}
+pub fn rgb_index(v:View,src:image.Image,x:int64,y:int64,w:int64,h:int64)->int32{
+    var sw=v.sw;var sh=v.sh;
+    if(sw==0){sw=src.w;sh=src.h;}
+    let index=((v.sy+sample(y,h,sh))*src.w+v.sx+sample(x,w,sw))*3;
+    return index as int32;
+}
+// Clipping the destination never rescales the source or the masks.
+pub fn draw(dst:image.Image,src:image.Image,v:View,x:int64,y:int64,w:int64,h:int64)->bool{
+    if(!valid(dst) || !accepts(v,src,w,h) || shared(dst,src)){return false;}
+    if(v.opacity==0 || x>=dst.w || y>=dst.h || x<=0-w || y<=0-h){return true;}
+    let x0=Math.Imax(0,0-x);let x1=Math.Imin(w,dst.w-x);
+    var j=Math.Imax(0,0-y);let y1=Math.Imin(h,dst.h-y);
+    while(j<y1){
+        var i=x0;
+        while(i<x1){
+            let a=coverage(v,i,j,w,h);
+            if(a>0){
+                let k=rgb_index(v,src,i,j,w,h);
+                image.blend(dst,x+i,y+j,src.rgb.Get(k),src.rgb.Get(k+1),src.rgb.Get(k+2),a);
+            }
+            i+=1;
+        }
+        j+=1;
+    }
+    return true;
+}
+pub fn display(dst:image.Image,c:Camera,v:View,x:int64,y:int64,w:int64,h:int64)->bool{
+    return c.ok && c.serial>0 && !shared(dst,c.back) && draw(dst,c.front,v,x,y,w,h);
+}

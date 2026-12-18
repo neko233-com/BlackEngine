@@ -69,7 +69,7 @@ extern "C" int32_t BEGameSprites(void* game, int32_t width, int32_t height, floa
             const double v = item.number();
             if (!std::isfinite(v)) return -1;
             switch (i % 8) {
-                case 4: if (v < 0 || v > 255 || v != std::floor(v)) return -1; break;
+                case 4: if (v < 0 || v > 4159 || v != std::floor(v) || (v >= 256 && v < 4096)) return -1; break;
                 case 5: if (v < 0 || v > 16777215 || v != std::floor(v)) return -1; break;
                 case 6: if (v < 0 || v > 1) return -1; break;
                 case 2: if (!v) return -1; break;

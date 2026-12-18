@@ -320,8 +320,39 @@ try {
     & $updater @texArgs -Offline
     Start-Probe
     if ((Read-Frame 'texture-offline-restart' 0) -ne $textured) { throw 'Restart lost the last signed texture' }
+    # Equal byte length and restored last-write time: atomic replacement is
+    # detected only by the new file identity, matching an OS watcher event.
+    $sameA = [byte[]]@(66,84,88,49, 2,0,0,0, 2,0,0,0, 0,255,0,255, 0,255,0,255, 0,255,0,255, 0,255,0,255)
+    $sameB = [byte[]]@(66,84,88,49, 2,0,0,0, 2,0,0,0, 0,0,255,255, 0,0,255,255, 0,0,255,255, 0,0,255,255)
+    $original = [IO.File]::ReadAllBytes($texture)
+    $stampA = (Get-Item -LiteralPath $texture).LastWriteTimeUtc
+    [IO.File]::WriteAllBytes("$texture.tmp",$sameA)
+    [IO.File]::Move("$texture.tmp",$texture,$true)
+    (Get-Item -LiteralPath $texture).LastWriteTimeUtc = $stampA
+    $frameA = Read-Frame 'texture-same-size-a'
+    if ($frameA -eq $textured) { throw 'Same-size same-mtime replacement A was not visible' }
+    $before = Get-Item -LiteralPath $texture
+    [IO.File]::WriteAllBytes("$texture.tmp",$sameB)
+    [IO.File]::Move("$texture.tmp",$texture,$true)
+    (Get-Item -LiteralPath $texture).LastWriteTimeUtc = $before.LastWriteTimeUtc
+    $after = Get-Item -LiteralPath $texture
+    if ($after.Length -ne $before.Length -or $after.LastWriteTimeUtc -ne $before.LastWriteTimeUtc) {
+        throw 'Same-size same-mtime texture fixture metadata differs'
+    }
+    $frameB = Read-Frame 'texture-same-size-b'
+    if ($frameB -eq $frameA) { throw 'Same-size same-mtime replacement B was not visible' }
+    [IO.File]::WriteAllBytes("$texture.tmp",$original)
+    [IO.File]::Move("$texture.tmp",$texture,$true)
+    (Get-Item -LiteralPath $texture).LastWriteTimeUtc = $stampA
+    if ((Read-Frame 'texture-same-size-restore') -ne $textured) { throw 'Same-size restore did not match the signed texture' }
     if ((Read-Frame 'texture-animate-120' 66) -eq $textured) { throw 'Textured frame was not animated' }
-    Stop-Probe 2 | Tee-Object -FilePath "$dir/renderer.txt" -Append
+    Stop-Probe 5 | Tee-Object -FilePath "$dir/renderer.txt" -Append
+    if ($playerLog -notmatch '(?m)^BE6 watched=(\d+) reloads=(\d+) events=(\d+)\r?$') {
+        throw "Missing native AssetManager watcher summary: $playerLog"
+    }
+    if ([int]$Matches[1] -lt 1 -or [int]$Matches[2] -lt 1 -or [int]$Matches[2] -ne [int]$Matches[3]) {
+        throw "Native AssetManager watcher summary invalid: $($Matches[0])"
+    }
     . "$PSScriptRoot/audio-probe.ps1"
     . "$PSScriptRoot/bundle-probe.ps1"
     . "$PSScriptRoot/graph-probe.ps1"

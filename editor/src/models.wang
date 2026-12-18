@@ -2,6 +2,7 @@
 // accessor, stride, index, coordinate and scene limits pass together.
 import "source.wang" as src;
 import "host.wang" as host;
+import "asset_guid.wang" as asset_guid;
 @version("1")
 pub class Stream { data:ptr; count:int64; stride:int64; code:int64; }
 pub class Batch { pos:Stream; normal:Stream; indices:Stream; count:int64; }
@@ -10,16 +11,47 @@ class File {
     path:string; blob:host.Blob; bin:ptr; bytes:int64;
     views:List<string>; accessors:List<string>; meshes:List<string>;
 }
-pub class Library { files:List<File>; meshes:List<Mesh>; triangles:int64; }
+pub class Library { files:List<File>; meshes:List<Mesh>; triangles:int64; guidRoot:string; guids:Map<string,string>; }
 pub fn empty()->Library{
     let files:List<File> = List.New();
     let meshes:List<Mesh> = List.New();
-    return new Library{files:files,meshes:meshes,triangles:0};
+    let guids:Map<string,string> = Map.New();
+    return new Library{files:files,meshes:meshes,triangles:0,guidRoot:"",guids:guids};
 }
 pub fn release(lib:Library){
     var i:int32=0;
     while(i<lib.files.Len()){Ptr.Free(lib.files.Get(i).blob.data);i+=1;}
-    lib.files.Clear();lib.meshes.Clear();lib.triangles=0;
+    lib.files.Clear();lib.meshes.Clear();lib.triangles=0;lib.guidRoot="";lib.guids=Map.New();
+}
+// Scan sidecars for Editor scene preview only. Malformed or duplicate .glb GUIDs fail closed.
+fn guid_index(root:string)->Map<string,string>{
+    let map:Map<string,string> = Map.New();
+    if(!host.safe(root+"/assets")){return map;}
+    let result=Sys.FsWalk(root+"/assets");
+    if(!Json.AsBool(Json.Get(result,"ok"))){return map;}
+    let rows=Json.Get(result,"value");
+    let n=Json.Len(rows);
+    var i:int64=0;
+    var count:int64=0;
+    var bad=false;
+    while(i<n && i<65536){
+        let name=Json.AsString(Json.Get(rows,"["+ToString(i)+"]"));
+        i+=1;
+        if(!name.ToLower().EndsWith(".glb.meta")){continue;}
+        if(name.Len()<10 || name.Len()>240){bad=true;continue;}
+        count+=1;
+        if(count>65536){return Map.New();}
+        let blob=host.snapshot(root+"/assets/"+name,1024,true);
+        if(Ptr.IsNull(blob.data)){bad=true;continue;}
+        let text=host.ascii(blob.data,blob.size);
+        Ptr.Free(blob.data);
+        let guid=asset_guid.parse_meta(text);
+        if(guid==""){bad=true;continue;}
+        let owner=name.Substr(0,name.Len()-5);
+        if(!src.glb_path(owner) || map.Has(guid)){bad=true;}else{map.Set(guid,owner);}
+    }
+    if(bad){return Map.New();}
+    return map;
 }
 fn number(token:string)->int64{
     if(token.Len()>8 || !src.decimal(token) || token.IndexOf(".")>=0 || token.StartsWith("-")){return -1;}
@@ -181,19 +213,28 @@ pub fn find(lib:Library,path:string,index:int64)->int32{
     return -1;
 }
 fn load_mesh(lib:Library,root:string,path:string,index:int64)->bool{
+    var asset=path;
+    if(path.StartsWith("guid:")){
+        if(lib.guidRoot!=root){lib.guidRoot=root;lib.guids=guid_index(root);}
+        if(path.Len()!=37 || !asset_guid.valid(path.Substr(5,32))){return false;}
+        let guid=path.Substr(5,32);
+        if(!lib.guids.Has(guid)){return false;}
+        asset=lib.guids.Get(guid);
+        if(!src.glb_path(asset)){return false;}
+    }
     let batches:List<Batch> = List.New();
     let mesh=new Mesh{path:path,index:index,batches:batches,triangles:0};
     var i:int32=0;
     var budget:int64=67108864;
     while(i<lib.files.Len()){
         let f=lib.files.Get(i);
-        if(f.path==path){break;}
+        if(f.path==asset){break;}
         budget-=f.blob.size;
         i+=1;
     }
     if(i==lib.files.Len()){
-        if(i>=64 || !src.glb_path(path)){return false;}
-        let file=source_file(path,host.binary(root+"/assets/"+path,budget));
+        if(i>=64 || !src.glb_path(asset)){return false;}
+        let file=source_file(asset,host.binary(root+"/assets/"+asset,budget));
         if(file.blob.size==0){return false;}
         lib.files.Push(file);
         if(!parse_file(file)){return false;}
@@ -257,6 +298,8 @@ pub fn prepare(lib:Library,root:string,scene:string,refresh:bool)->bool{
     release(lib);
     lib.files=pending.files;
     lib.meshes=pending.meshes;
+    lib.guidRoot=pending.guidRoot;
+    lib.guids=pending.guids;
     lib.triangles=count;
     return true;
 }

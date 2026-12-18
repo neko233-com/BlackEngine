@@ -1,6 +1,6 @@
 # 在 Inspector 中检查 WAV
 
-在 Project 搜索框输入 `t:wav`，或用 `t:AudioClip` 查看音频分类。输入 `t:wav Signal` 可按名称继续过滤。单击 WAV 文件或按 Enter 在 Inspector 中打开。选择文件不会申请麦克风权限、启动游戏或播放音频。
+在 Project 搜索框输入 `t:wav`，或用 `t:AudioClip` 查看音频分类。输入 `t:wav Signal` 可按名称继续过滤。单击选中 WAV 文件，双击或按 Enter 在 Inspector 中打开。选择文件不会申请麦克风权限、启动游戏或播放音频。
 
 当前读取 `assets/` 内的单声道或双声道 PCM16 WAV。采样率为 8 至 384 kHz，文件上限 32 MiB。只读取通过路径检查的单链接普通文件。前后文件信息不一致、格式错误、文件被移动时，界面会清除旧波形并显示错误。修复后可点 Reload 重读。读取修改时间和大小相同的外部替换文件时请手动重读。
 

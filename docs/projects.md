@@ -52,7 +52,7 @@ pwsh -NoProfile -File tools/templates.ps1 -Action Play -Project $game
 
 Check、Replay、Test 通过 scripts/guard.ps1 限时启动 Wang。Replay 及模板测试在受管目录中创建临时文件，完成时释放占用并清理。重放的三张 PNG 保留在项目的 build/shots 目录。
 
-统一发行入口是根 scripts/pack.ps1。独立安装器相关描述仅适用于历史版本。
+统一发行入口是根 scripts/pack.ps1，默认免安装 ZIP，MSI 单独启用。见 [Windows 工具发行](windows-release.md)。项目可选用 [Wang 游戏资源库](asset-library.md)，按组导入素材。
 
 ## 可信工程的编辑器工具
 

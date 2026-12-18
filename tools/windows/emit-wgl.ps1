@@ -202,6 +202,9 @@ class BeWGL final {
     GLuint program{}, currentMesh{}, currentTexture{};
     GLint viewport{}, frame{}, sun{}, vp{}, lift{}, poses{}, gameFit{};
     GLuint instances{};
+    GLuint hdTexture{};
+    GLint hdSampler{};
+    void (APIENTRY* glActiveTexture)(GLenum){};
     void (APIENTRY* glDeleteProgram)(GLuint){};
     void (APIENTRY* glTexImage3D)(GLenum,GLint,GLint,GLsizei,GLsizei,GLsizei,GLint,GLenum,GLenum,const void*){};
     void (APIENTRY* glUniformMatrix4fv)(GLint,GLsizei,GLboolean,const GLfloat*){};
@@ -339,6 +342,9 @@ class BeWGL final {
         glBufferSubData = gl_entry<decltype(glBufferSubData)>("glBufferSubData");
         glDrawArraysInstanced = gl_entry<decltype(glDrawArraysInstanced)>("glDrawArraysInstanced");
 #endif
+#ifdef BE_PROJECT_SPRITES
+        glActiveTexture = gl_entry<decltype(glActiveTexture)>("glActiveTexture");
+#endif
         program = glCreateProgram();
         auto attach = [&](GLuint target, GLenum kind, const char* source) {
             GLuint shader = glCreateShader(kind);
@@ -457,6 +463,41 @@ void main() {
 #endif
         glUniform1i(sampler,0); // WGL context starts with GL_TEXTURE0 active.
 #ifdef BE_PROJECT_SPRITES
+        hdSampler = glGetUniformLocation(program,"hdMap");
+        if (hdSampler >= 0) glUniform1i(hdSampler,1);
+        // Optional full-resolution HD art layers beside the executable/cwd: "HDA1", u32 layers, w, h, RGBA8...
+        if (hdSampler >= 0 && glActiveTexture) {
+            HANDLE hf = CreateFileW(L"hd.bin",GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+            if (hf != INVALID_HANDLE_VALUE) {
+                DWORD sz = GetFileSize(hf,nullptr);
+                if (sz > 16 && sz < 420u*1024u*1024u) {
+                    std::vector<BYTE> data(sz);
+                    DWORD got = 0;
+                    if (ReadFile(hf,data.data(),sz,&got,nullptr) && got == sz && !std::memcmp(data.data(),"HDA1",4)) {
+                        uint32_t layers = 0, w = 0, h = 0;
+                        std::memcpy(&layers,data.data()+4,4);
+                        std::memcpy(&w,data.data()+8,4);
+                        std::memcpy(&h,data.data()+12,4);
+                        if (layers >= 1 && layers <= 64 && w > 0 && h > 0 && w <= 4096 && h <= 4096 &&
+                            size_t(sz) == 16 + size_t(w) * h * layers * 4) {
+                            glActiveTexture(0x84C1u);
+                            glGenTextures(1,&hdTexture);
+                            glBindTexture(GL_TEXTURE_2D_ARRAY,hdTexture);
+                            glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+                            glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+                            glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_WRAP_S,0x812Fu);
+                            glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_WRAP_T,0x812Fu);
+                            glTexImage3D(GL_TEXTURE_2D_ARRAY,0,GL_RGBA8,w,h,layers,0,GL_RGBA,GL_UNSIGNED_BYTE,data.data()+16);
+                            glActiveTexture(0x84C0u);
+                            if (glGetError() != GL_NO_ERROR) hdTexture = 0;
+                        }
+                    }
+                }
+                CloseHandle(hf);
+            }
+        }
+#endif
+#ifdef BE_PROJECT_SPRITES
         glDisable(GL_DEPTH_TEST);
         glDisable(GL_CULL_FACE);
         glEnable(GL_BLEND);
@@ -490,6 +531,7 @@ void main() {
                 if (particleProgram) glDeleteProgram(particleProgram);
 #endif
                 if (instances) glDeleteBuffers(1,&instances);
+                if (hdTexture) glDeleteTextures(1,&hdTexture);
                 if (program) glDeleteProgram(program);
                 wglMakeCurrent(nullptr,nullptr);
             }
@@ -613,6 +655,11 @@ public:
         if (mainPass) {
 #ifdef BE_PROJECT_SPRITES
             if (count>1024 || !instancesOrNull) throw std::runtime_error("Invalid Wang sprite batch");
+            if (hdTexture && glActiveTexture) {
+                glActiveTexture(0x84C1u);
+                glBindTexture(GL_TEXTURE_2D_ARRAY,hdTexture);
+                glActiveTexture(0x84C0u);
+            }
             glUniform2f(viewport,constants96[94],constants96[95]);
             glBufferSubData(0x8892,0,count*32,instancesOrNull);
             glDrawArraysInstanced(GL_TRIANGLES,0,6,count);

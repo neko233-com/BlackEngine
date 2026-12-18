@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { crc32, deflateSync } from 'node:zlib';
 import { cookTexture, fromPalette, fromPng } from './texture-import.mjs';
-import { mkdtempSync, writeFileSync, readdirSync, unlinkSync, rmdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync, readdirSync, unlinkSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'be-layers-'));
@@ -45,10 +45,52 @@ test('reject unsafe paths, nested arrays, mixed sizes, bad slots and over-budget
   for (const rows of [[],[one],[two,one],[one,one],[one,{...two,extra:1}],Array(65).fill(one)]) {
     assert.throws(()=>cookTexture(set(rows)));
   }
-  for (const source of ['b.json','array.json','../a.json','C:/evil.json','bad\\a.json','a.json:ads','/a.json']) {
+  for (const source of ['b.json','array.json','../a.json','C:/evil.json','bad\\a.json','a.json:ads','/a.json','guid:not-a-guid']) {
     assert.throws(()=>cookTexture(set([one,{id:2,source}])));
   }
   assert.throws(()=>cookTexture(set([{id:1,source:'huge.png'},two])), /exceeds/);
+});
+
+test('GUID layers resolve through sidecars and survive manual moves', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'be-guid-layers-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const write = (rel, value) => {
+    const full = join(dir, rel);
+    mkdirSync(dirname(full), {recursive:true});
+    writeFileSync(full, Buffer.isBuffer(value) ? value : typeof value === 'string' ? value : JSON.stringify(value));
+    return full;
+  };
+  const guidA = '11111111111141118111111111111111';
+  const guidB = '22222222222242228222222222222222';
+  const a = write('a.json', {format:'be.texture/1', palette:{a:'112233ff', b:'ffddee77'}, rows:['ab']});
+  const b = write('b.png', png(Buffer.from([0,1,2,3,7,4,5,6,9])));
+  write('a.json.meta', {format:'be.asset/1', guid:guidA});
+  write('b.png.meta', {format:'be.asset/1', guid:guidB});
+  const layers = write('layers.json', {format:'be.layers/1', layers:[
+    {id:1, source:'guid:' + guidA},
+    {id:2, source:'guid:' + guidB},
+  ]});
+  const expected = '425458320200010002000000112233ffffddee770102030704050609';
+  const deps = new Set();
+  assert.equal(cookTexture(layers, deps).toString('hex'), expected);
+  assert.deepEqual([...deps], [a,b]);
+  const moved = write('moved/c.png', png(Buffer.from([0,1,2,3,7,4,5,6,9])));
+  renameSync(b, moved);
+  renameSync(join(dir, 'b.png.meta'), join(dir, 'moved/c.png.meta'));
+  const movedDeps = new Set();
+  assert.equal(cookTexture(layers, movedDeps).toString('hex'), expected);
+  assert.deepEqual([...movedDeps], [a,moved]);
+  const bad = (sources, pattern) => {
+    const file = write('bad.json', {format:'be.layers/1', layers:sources});
+    assert.throws(() => cookTexture(file), pattern);
+  };
+  bad([{id:1,source:'guid:' + guidA},{id:2,source:'guid:33333333333343338333333333333333'}], /Unknown layer asset GUID/);
+  bad([{id:1,source:'guid:' + guidA},{id:2,source:'guid:bad'}], /Invalid layer GUID reference/);
+  write('duplicate.json.meta', {format:'be.asset/1', guid:guidB});
+  bad([{id:1,source:'guid:' + guidA},{id:2,source:'guid:' + guidB}], /Duplicate asset GUID/);
+  unlinkSync(join(dir, 'duplicate.json.meta'));
+  write('a.json.meta', {format:'be.asset/2', guid:guidA});
+  bad([{id:1,source:'guid:' + guidA},{id:2,source:'guid:' + guidB}], /Invalid asset metadata/);
 });
 
 function chunk(name, data) {

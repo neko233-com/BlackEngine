@@ -50,3 +50,108 @@ fn released_asset_reloads_on_next_acquire() {
     AssertEq(mgr.manager_is_loaded(m, h), true);
     AssertEq(mgr.manager_disk_reads(m) - before, 1);
 }
+
+@test
+fn path_index_hits_and_generations() {
+    let m = mgr.manager_new();
+    let a = mgr.manager_load(m, "a.png", true, 100);
+    let b = mgr.manager_load(m, "b.png", true, 200);
+    AssertEq(mgr.manager_lookup(m, "a.png"), a);
+    AssertEq(mgr.manager_lookup(m, "b.png"), b);
+    AssertEq(mgr.manager_lookup(m, "none.png"), -1);
+    let again = mgr.manager_load(m, "a.png", true, 100);
+    AssertEq(again, a);
+    AssertEq(mgr.manager_hits(m), 1);
+    AssertEq(mgr.manager_misses(m), 2);
+    AssertEq(mgr.manager_disk_reads(m), 2);
+    AssertEq(mgr.manager_generation(m, a), 1);
+    AssertEq(mgr.manager_present(m, a), true);
+}
+
+@test
+fn async_requests_are_priority_deduped_and_explicit() {
+    let m = mgr.manager_new();
+    let r1 = mgr.manager_request_async(m, "a.png", 1);
+    let r2 = mgr.manager_request_async(m, "b.png", 5);
+    let r3 = mgr.manager_request_async(m, "a.png", 9);
+    AssertEq(r3, r1);
+    AssertEq(mgr.manager_pending_count(m), 2);
+    AssertEq(mgr.manager_next_request(m), r2);
+    Assert(mgr.manager_complete_async(m, r2, true, 120, 1000, 555));
+    AssertEq(mgr.manager_request_state(m, r2), "done");
+    let hb = mgr.manager_request_handle(m, r2);
+    AssertEq(hb, mgr.manager_lookup(m, "b.png"));
+    AssertEq(mgr.manager_refs(m, hb), 1);
+    AssertEq(mgr.manager_generation(m, hb), 1);
+    AssertEq(mgr.manager_stamp(m, hb), 1000);
+    AssertEq(mgr.manager_hash(m, hb), 555);
+    AssertEq(mgr.manager_next_request(m), r1);
+    Assert(mgr.manager_cancel_async(m, r1));
+    AssertEq(mgr.manager_request_state(m, r1), "cancelled");
+    AssertEq(mgr.manager_pending_count(m), 0);
+    Assert(!mgr.manager_complete_async(m, r1, true, 1, 1, 1));
+    let r4 = mgr.manager_request_async(m, "c.png", 0);
+    Assert(mgr.manager_fail_async(m, r4, "http 500"));
+    AssertEq(mgr.manager_request_state(m, r4), "failed");
+    AssertEq(mgr.manager_request_error(m, r4), "http 500");
+    AssertEq(mgr.manager_request_handle(m, r4), -1);
+    let r5 = mgr.manager_request_async(m, "b.png", 0);
+    AssertEq(mgr.manager_request_state(m, r5), "done");
+    AssertEq(mgr.manager_request_handle(m, r5), hb);
+    AssertEq(mgr.manager_refs(m, hb), 2);
+    let r6 = mgr.manager_request_async(m, "missing.png", 0);
+    Assert(!mgr.manager_complete_async(m, r6, false, 0, 0, 0));
+    AssertEq(mgr.manager_request_state(m, r6), "failed");
+    AssertEq(mgr.manager_request_error(m, r6), "missing: missing.png");
+    AssertEq(mgr.manager_event_count(m), 4);
+    AssertEq(mgr.manager_event(m, 0).kind, "loaded");
+    AssertEq(mgr.manager_event(m, 1).kind, "cancelled");
+}
+
+@test
+fn watcher_poll_reloads_content_without_breaking_handles() {
+    let m = mgr.manager_new();
+    let h = mgr.manager_load(m, "hero.png", true, 10);
+    let gen = mgr.manager_generation(m, h);
+    mgr.manager_watch(m, "hero.png", true, 10, 100, 555);
+    Assert(mgr.manager_watched(m, h));
+    AssertEq(mgr.manager_poll(m, "hero.png", true, 10, 100, 555), 0);
+    AssertEq(mgr.manager_poll(m, "hero.png", true, 10, 101, 555), 0);
+    AssertEq(mgr.manager_stamp(m, h), 101);
+    AssertEq(mgr.manager_poll(m, "hero.png", true, 12, 102, 999), 1);
+    Assert(mgr.manager_is_loaded(m, h));
+    AssertEq(mgr.manager_refs(m, h), 1);
+    AssertEq(mgr.manager_generation(m, h), gen + 1);
+    AssertEq(mgr.manager_hash(m, h), 999);
+    AssertEq(mgr.manager_reload_count(m), 1);
+    AssertEq(mgr.manager_poll(m, "hero.png", false, 0, 103, 0), 2);
+    Assert(!mgr.manager_is_loaded(m, h));
+    AssertEq(mgr.manager_error(m, h), "missing: hero.png");
+    AssertEq(mgr.manager_generation(m, h), gen + 2);
+    AssertEq(mgr.manager_poll(m, "hero.png", true, 14, 104, 1001), 3);
+    Assert(mgr.manager_is_loaded(m, h));
+    AssertEq(mgr.manager_error(m, h), "");
+    AssertEq(mgr.manager_generation(m, h), gen + 3);
+    AssertEq(mgr.manager_reload_count(m), 3);
+    AssertEq(mgr.manager_poll(m, "unknown.png", true, 1, 1, 1), -1);
+    AssertEq(mgr.manager_watch_count(m), 1);
+    mgr.manager_watch(m, "other.png", true, 1, 1, 2);
+    AssertEq(mgr.manager_watch_count(m), 2);
+    AssertEq(mgr.manager_poll(m, "other.png", true, 2, 3, 4), 1);
+    AssertEq(mgr.manager_event_count(m), 4);
+    AssertEq(mgr.manager_event(m, 0).kind, "changed");
+    AssertEq(mgr.manager_event(m, 0).path, "hero.png");
+}
+
+@test
+fn watcher_detects_same_size_same_stamp_content_change() {
+    let m = mgr.manager_new();
+    let h = mgr.manager_load(m, "same.png", true, 16);
+    mgr.manager_watch(m, "same.png", true, 16, 500, 111);
+    AssertEq(mgr.manager_poll(m, "same.png", true, 16, 500, 111), 0);
+    AssertEq(mgr.manager_poll(m, "same.png", true, 16, 500, 222), 1);
+    AssertEq(mgr.manager_generation(m, h), 2);
+    AssertEq(mgr.manager_hash(m, h), 222);
+    AssertEq(mgr.manager_refs(m, h), 1);
+    AssertEq(mgr.manager_reload_count(m), 1);
+}

@@ -1,12 +1,16 @@
-# BlackEngine pack: native binaries + manifest -> versioned zip. No CI.
+#requires -Version 7.7
+# One fresh payload. Portable ZIP by default, per-user MSI only on request.
 # Each entry carries its own script:
 #   blackengine.exe         hub: platform matrix + deterministic 3D frame
 #   BlackEngine-Editor.exe  integrated native desktop editor
 #   pm/blackengine-PM.exe   independent production planner with offline HTML
 #   blackengine-studio.exe  interactive Windows editor (VM, Win32 FFI)
 #   blackengine-mario.exe   3D platformer sample
+[CmdletBinding()]
 param(
-    [string]$Version = ""
+    [string]$Version = "",
+    [switch]$Msi,
+    [switch]$Plan
 )
 
 $ErrorActionPreference = "Stop"
@@ -18,25 +22,33 @@ if (-not $Version) {
     $Version = $m.Groups[1].Value
 }
 
-. (Join-Path $root 'tools/wang.ps1')
+. "$PSScriptRoot/windows-release.ps1"
+$release=Get-BeWindowsReleasePlan -Version $Version -Msi:$Msi
+if ($Plan) { $release | ConvertTo-Json -Depth 5 -Compress; return }
+if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
+    throw 'Windows x64 release tooling requires a Windows x64 host.'
+}
+. "$root/tools/wang.ps1"
+. "$root/tools/resolve-gui.ps1"
+$selection=Get-BeWindowsPayload $release $root
+$inputs=$selection.inputs
+$entries=$selection.entries
+$payload=$selection.files
+if ($Msi) {
+    $candidate = Find-BeWixCompiler $root
+    if (!$candidate) { throw 'BlackEngine Tools MSI requires WiX 5 or 7.' }
+    $wixVersion = "$(Invoke-BeProcess $candidate @('--version') 30)"
+    if ($wixVersion -notmatch '^(5|7)\.') { throw "BlackEngine Tools MSI requires WiX 5 or 7, found $wixVersion." }
+    $wix = $candidate
+}
 $wang = Get-Wang
-if ($Version -notmatch '\A[0-9]+(\.[0-9]+){2}(-[a-zA-Z0-9.-]+)?\z') { throw "Invalid version: $Version" }
 
 $dist = Join-Path $root "dist"
-$pkgName = "blackengine-$Version-windows-x64"
-$entries = @(
-    @{ Src = "src\main.wang";              Out = "build\pack-main";   Exe = "blackengine.exe" },
-    @{ Src = "src\editor\desktop.wang";    Out = "build\pack-studio"; Exe = "blackengine-studio.exe"; Backend = "vm" }
-)
-$mario = Join-Path $root "src\game\run_mario.wang"
-if (Test-Path -LiteralPath $mario) {
-    $entries += @{ Src = "src\game\run_mario.wang"; Out = "build\pack-mario"; Exe = "blackengine-mario.exe" }
-}
-
+$pkgName = $release.name
 $run = New-BeRunCache
 Push-Location $root
 try {
-    "pack: $pkgName"
+    "pack: $($release.artifact)"
     # Each invocation packages only freshly produced files, never an older stage.
     if ((Get-Item -LiteralPath $dist -ErrorAction SilentlyContinue).LinkType) { throw "Unsafe dist directory" }
     $stage = Join-Path $run.FullName $pkgName
@@ -78,40 +90,49 @@ try {
             Copy-Item -LiteralPath "$root/editor/dist/fonts/$leaf" -Destination $fonts.FullName
         }
     }
-    $git=(Get-Command git.exe -All | Select-Object -Last 1).Source
-    $inputs = & $git -c core.quotePath=false ls-files -- README.md wang.toml docs scripts tools assets packages src templates web minigame examples/preview editor/examples editor/docs pm/README.md pm/docs pm/skills
-    if ($LASTEXITCODE -or !$inputs) { throw 'Cannot enumerate engine source inputs' }
     foreach ($rel in $inputs) {
-        $src=Get-Item -LiteralPath "$root/$rel"
+        $src=Get-Item -LiteralPath "$root/$rel" -Force
         if ($src.PSIsContainer -or $src.LinkType) { throw "Unexpected package input $rel" }
+        $folder=$src.Directory
+        while($folder.FullName -ne $root){
+            if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked input directory: $folder" }
+            $folder=$folder.Parent
+        }
         $target=Join-Path $stage $rel
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
         [IO.File]::Copy($src.FullName,$target)
     }
     Copy-Item -LiteralPath "$PSScriptRoot/studio.ps1" -Destination $stage
 
-    $zip = Join-Path $dist "$pkgName.zip"
-    $archive = Join-Path $run.FullName "$pkgName.zip"
-    Compress-Archive -Path $stage -DestinationPath $archive
-    # Validate build metadata directly without installing or launching the package.
+    # Smoke only the freshly compiled version command. Neither format installs anything.
     $hub=Invoke-BeProcess "$stage/blackengine.exe" @('--mode','version') 60
     if ("$hub".Trim() -cne "blackengine $Version") { throw "Version mismatch: expected $Version, got $hub" }
-
-    Copy-Item -LiteralPath $archive -Destination $zip -Force
-    # MSI consumes the expanded directory. Only publish this build's files,
-    # keeping other distribution versions and user files out of the archive.
-    Copy-Item -LiteralPath $stage -Destination $dist -Recurse -Force
-
-    foreach ($f in Get-ChildItem -LiteralPath $stage -Filter *.exe) {
-        $mb = [math]::Round($f.Length / 1MB, 2); if ($mb -lt 0.01) { $mb = 0.01 }
-        "  $($f.Name)  $mb MB"
+    $target=Join-Path $root $release.artifact
+    $leaf=Split-Path $target -Leaf
+    $archive=Join-Path $run.FullName $leaf
+    if ($Msi) {
+        Publish-BeWindowsMsi $release $payload $stage $archive $wix
+    } else {
+        [IO.Compression.ZipFile]::CreateFromDirectory($stage,$archive,[IO.Compression.CompressionLevel]::Optimal,$true)
+        $zip=[IO.Compression.ZipFile]::OpenRead($archive)
+        try {
+            if ($zip.Entries.Count -ne $payload.Count) { throw 'Unexpected portable file count' }
+            foreach ($rel in $payload) {
+                $entry=$zip.GetEntry("$pkgName/$rel")
+                if (!$entry) { throw "Missing portable file: $rel" }
+                $stream=$entry.Open()
+                try { $hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) }
+                finally { $stream.Dispose() }
+                if ($hash -ne (Get-FileHash -LiteralPath "$stage/$rel").Hash) { throw "Portable payload mismatch: $rel" }
+            }
+        } finally { $zip.Dispose() }
     }
-    $zipMb = [math]::Round((Get-Item -LiteralPath $zip).Length / 1MB, 2)
-    if ($zipMb -lt 0.01) { $zipMb = 0.01 }
-    $sha = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
-    "$sha  $pkgName.zip" | Set-Content -LiteralPath (Join-Path $dist "SHA256SUMS.txt") -Encoding ascii
-    "  zip    $zipMb MB"
-    "  path   $zip"
+    $sha=(Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+    $sum=Join-Path $run.FullName 'SHA256SUMS.txt'
+    "$sha  $leaf" | Set-Content -LiteralPath $sum -Encoding ascii
+    [IO.File]::Move($archive,$target,$true)
+    [IO.File]::Move($sum,(Join-Path $root $release.checksum),$true)
+    "  path   $target"
     "  sha    $sha"
 }
 finally {

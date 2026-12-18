@@ -53,19 +53,23 @@ Windows Studio 预览的功能状态见下表。运行时和其他平台以各�
 | 物理（刚体/碰撞/关节） | `partial` | 只有 AABB 与平台跳跃用的简化碰撞，无刚体求解器 |
 | 音频 | `planned` | — |
 | 输入（键鼠/触摸/手柄） | `partial` | [工程输入及各平台边界](player-gamepads.md)；Windows [本机双开](test-sync.md)支持同步输入及 3D 姿态镜像，非公网多人服务 |
-| 资源管线 / AssetBundle | `partial` | 引用计数句柄（多处 acquire，计数归零才释放）+ 路径缓存（同路径不重复读盘）+ 缺失路径显式错误不 panic + 释放后可重载；`.assetbundle` 打包/序列化与真实 FS 读取 `planned`；见 `src/assets/manager.wang` |
+| 资源管线 / AssetBundle | `partial` | 引用计数句柄（多处 acquire，计数归零才释放）+ Map 路径索引缓存 + 缺失路径显式错误不 panic + 释放后可重载；新增同步/异步请求队列、内容代次/事件与 `manager_poll` FileWatcher 热刷新（`tests/asset_manager.test.wang` 8/8 解释器+native，含同 stamp/同大小仅哈希变化）；`texture.wang` 异步/监听换像素保持句柄（`tests/texture_asset.test.wang` 11/11 双端）；原生 Windows WGL+D3D12 玩家真实 GPU 读回（RTX 2080 SUPER，`tools/windows/build.ps1` probe 各 117 帧，`active.betex` 热替换/非法拒绝/离线恢复/BE4，同尺寸同 mtime 原子替换靠 file ID 检测，`texture-same-size-a/b/restore`；原生玩家在 GPU 接受后接入 `AssetManager` 监听索引/事件，probe `BE6 watched=3 reloads=3 events=3`）；Web 异步 LRU 缓存/监听 `web/asset_cache.mjs`（`node --test web/asset_cache.test.mjs` 3/3）并已接入 `web/player.mjs` 的 `asset()` 取资源路径；`web/texture_runtime.mjs` 管理 latest-wins GPU 纹理上传/过期销毁/失败保留（`node --test web/texture_runtime.test.mjs` 3/3），`web/player.mjs` 更新回调与 `?watch=assets` 轮询 `base.betex` 重上传已接入；真实 headless Chromium WebGL2 与 WebGPU 像素读回验证 `base.betex` 白→绿替换（version 0→2，web/watch-refresh.test.mjs），`browser-fallback.test.mjs` 通过，`pack-web.ps1`/`serve-reload.mjs` 已收录新模块；`.assetbundle` 打包/序列化、原生玩家 PNG 直接解码/通用异步队列接入、OS 事件 watcher（ReadDirectoryChangesW/inotify）、Android 真机、真实公网 CDN 验证 `planned`；详见 [资产加载](asset-loading.md) |
+| 多场景同时加载 / 可选分区 | `partial` | 可选 `src/scene/scene_stack.wang` 附加多场景栈：可选组/启停、同步/异步加载、活动数与字节预算、稳定顺序合并、热刷新代次与超预算回滚（`tests/scene_stack.test.wang` 5/5 解释器+native，含组合场景经 `pipeline.render_scene` 确定性渲染与卸载/重载 hash 验证）；大世界分块沿用可选 `world_stream.wang`（`tests/world_stream.test.wang` 21/21）；Editor 多场景 UI、原生/Web 玩家多场景渲染/GPU 上传未接线 |
 | 热重载（dev 路径） | `done` | 50/50 发布、**P50 5 ms / P99 7 ms**、状态逐位保留、类型不兼容拒绝并保留旧模块 |
 | 发布产物热更 | `partial` | [已签名的资源更新](bundles.md)；[玩法代码替换](native-gameplay-reload.md)限开发预览，不允许发行包加载任意代码 |
 | ECS / DOTS | `not-planned` | 与"好好读的帧循环"目标冲突，先不引入第二套架构 |
 | 多线程渲染 | `not-planned` | 软件路径单线程；GPU 通道未通前无意义 |
 
+| 虚拟几何 / cluster LOD（对标 Nanite 思路） | `partial` | 可选 `src/graphics/virtual_geometry.wang`：`SelectHierarchy` 层级切分（根/父误差阈值细化、叶簇必选、父剔除跳过子树、循环/负阈值拒绝、稳定 id/hash）+ `SelectFrustum` Q16 锥体视锥剔除/宽高比（`CameraSetFrustum`），`Select` 扁平兼容保留，`Render` 出图非黑；`tests/virtual_geometry.test.wang` 4/4 解释器+native；真 GPU cluster shader/streaming IO/遮挡剔除/多材质/真场景渲染接线 `planned`，详见 [VirtualGeometry](virtual-geometry.md) |
+
 ## C. 平台与工具链
 
 | Unity 功能面 | 状态 | 备注 / 证据 |
 |---|---|---|
-| Windows x64 原生打包 | `done` | 三产物 zip 0.23 MB + SHA256 |
+| Windows x64 原生打包 | `done` | 三产物 zip 0.23 MB + SHA256；Tools MSI 支持 WiX 5/7，`tools/test-windows-msi.ps1` 本机用 WiX 7.0.1 实际编译/反编译校验 35 文件 229376 字节（假负载）；完整 `scripts/pack.ps1 -Msi` 已实出 `dist/blackengine-0.4.0-preview.1-windows-x64.msi` 40,611,568 B 并通过反编译/摘要校验；修复 Store PowerShell 别名搜索后 `tools/test-windows-msi-install.ps1 -AllowInstall` 实跑通过（2600 文件，install/repair/uninstall=0/0/0，快捷方式解析到 WindowsApps pwsh.exe，安装后 `blackengine --mode version` 返回 0.4.0-preview.1，卸载后目录/快捷方式/注册表清除）；per-user Tools 包，跨版本升级、快捷方式启动与系统级 per-machine 安装未验证 |
 | 零托管运行时验收 | `done` | `scripts/verify_runtime.ps1` 解析 PE 导入表：产物仅 `kernel32` / `ws2_32` / `msvcrt`，managed=0；合成 `mscoree`/`coreclr` PE 必 FAIL |
 | 场景数据格式 | `done` | 行格式 v1 + YAML v1（`scene_io_yaml.wang`，读写纯 Wang，解释器与 AOT 一致，save→load→save 字节相同） |
+| 资源 GUID 与重命名/移动重构 | `partial` | `assets/**/*.meta` 侧车（UUIDv4）与 `be asset ensure/verify/resolve/refs/pin/rename/move`：重写 manifest/graph/layers/catalog/scene mesh 路径、被移动文档重基、大小写改名、引擎路径规则与回滚；资源图叶子、材质层 source、目录清单 file 与场景 `.glb` mesh 支持 `guid:<uuid>`，分别由 `read-graph.ps1`、`texture-import.mjs`、`asset-library.ps1` 与 `read-scene.ps1` 在烘焙/导入阶段解析，手动移动资产+侧车无需改图/层/清单/场景；`tools/test-asset-guid.ps1` 模板 13 资产/27 引用、迷你工程 11 引用与 39 个拒绝/回滚场景通过（模板 pin 23 refs/5 files；manifest GUID 值被 verify/project-graph 拒绝），`node --test tools/texture-import.test.mjs` 7/7 通过，`tools/test-asset-library.ps1` GUID 清单 verify/move/import 与 4 项拒绝通过（vm 2/2、native 2/0、回读 PASS）；Editor Project 面板显示/复制 GUID 并提供 F2 重命名 / Ctrl+Shift+M 移动提示经受信 CLI 执行重构，Editor 场景读取器同步解析 GUID 网格（`asset_guid.test.wang` 4/4、`document.test.wang` 8/8、`browser.test.wang` 62/62、`wang check` 175 模块/3492 函数通过，前台像素/剪贴板/真实按键与可见窗口模型预览未验）；未接 Inspector 拖放/导入、manifest 内嵌 GUID、目录批移动、`.wang` 字符串与非 JSON 场景，玩家运行时不读 `.meta` |
 | D3D12 真 GPU | `partial` | [原生 2D/3D 窗口、安装与回读](windows-graphics.md)，支持运行中设备丢失限次重建；未验证系统级驱动重置 |
 | Vulkan (Windows) | `partial` | instance / 物理设备枚举 / 设备名 / apiVersion / 显存探测打通（RTX 2080 SUPER，7987.00 MB）；离屏 clear 回读打通；图形管线 + 三角形绘制回读 `[blocked]`：`vkCreateGraphicsPipelines` 返回 -13，颜色附件格式位与描述符/UBO/采样器待排查 |
 | Vulkan (Android) | `partial` | 后端注册表 + 显式拒绝文本；缺 NDK 交叉工具链与 FFI |

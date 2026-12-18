@@ -1,0 +1,341 @@
+// Deterministic, renderer-independent animation of short text runs.
+@version("1")
+
+pub class Glyph {
+    text:string; appear:int64; interval:int64;
+    visible:bool; dx:int64; dy:int64; alpha:int64; scale:int64; rgb:int64;
+}
+
+pub class Param { name:string; value:int64; }
+pub class Registration { name:string; id:int64; }
+pub class Effect {
+    name:string; id:int64; first:int32; last:int32;
+    amp:int64; period:int64; step:int64; seed:int64;
+    duration:int64; rgb:int64; params:List<Param>;
+}
+
+// Reused, one per custom span/cluster pair. Host effects run after sample().
+pub class Call {
+    effectId:int64; index:int32; local:int64; count:int64;
+    tick:int64; age:int64; active:bool; params:List<Param>;
+}
+
+pub class Component {
+    glyphs:List<Glyph>; calls:List<Call>; registry:List<Registration>; effects:List<Effect>;
+    error:string; tick:int64; interval:int64; skipped:bool;
+    shown:int64; complete:bool; revealEnd:int64;
+}
+
+pub fn create()->Component{
+    return new Component{glyphs:List.New(),calls:List.New(),registry:List.New(),effects:List.New(),
+        error:"",tick:0,interval:0,skipped:false,shown:0,complete:true,revealEnd:0};
+}
+
+fn symbol(s:string)->bool{
+    if(s=="" || s.Len()>32){return false;}
+    let b=s.AsBytes();
+    var i:int32=0;
+    while(i<b.Len()){
+        let ch=b[i];
+        if((ch<97 || ch>122) && (i==0 || ((ch<48 || ch>57) && ch!=95))){return false;}
+        i+=1;
+    }
+    return true;
+}
+
+// Built-ins use ID 0. Custom IDs are explicit and independent of registration order.
+fn resolve(c:Component,name:string)->int64{
+    if(name=="wave" || name=="shake" || name=="fade" || name=="bounce" ||
+        name=="color" || name=="type"){return 0;}
+    var i:int32=0;
+    while(i<c.registry.Len()){
+        let r=c.registry.Get(i);
+        if(r.name==name){return r.id;}
+        i+=1;
+    }
+    return -1;
+}
+
+pub fn register(c:Component,name:string,id:int64)->bool{
+    if(!symbol(name) || id<1 || resolve(c,name)>=0){return false;}
+    var i:int32=0;
+    while(i<c.registry.Len()){
+        if(c.registry.Get(i).id==id){return false;}
+        i+=1;
+    }
+    c.registry.Push(new Registration{name:name,id:id});
+    return true;
+}
+
+fn lookup(params:List<Param>,name:string,fallback:int64)->int64{
+    var i:int32=0;
+    while(i<params.Len()){
+        let p=params.Get(i);
+        if(p.name==name){return p.value;}
+        i+=1;
+    }
+    return fallback;
+}
+
+pub fn param(call:Call,name:string,fallback:int64)->int64{
+    return lookup(call.params,name,fallback);
+}
+
+// Parse only bounded integers, no host language expressions or implicit coercions.
+fn number(value:string,hex:bool)->int64{
+    let raw=value.AsBytes();
+    if(raw.Len()<1 || raw.Len()>9){return 100000000;}
+    var base:int64=10;
+    var sign:int64=1;
+    var i:int32=0;
+    if(hex && raw[0]==35){
+        if(raw.Len()!=7){return 100000000;}
+        i=1;base=16;
+    }else if(raw[0]==45){
+        i=1;sign= -1;
+    }
+    if(i==raw.Len() || raw.Len()-i>8){return 100000000;}
+    var n:int64=0;
+    while(i<raw.Len()){
+        let b=raw[i];
+        var d:int64=0;
+        if(b>=48 && b<=57){d=b-48;}
+        else if(b>=65 && b<=70){d=b-55;}
+        else if(b>=97 && b<=102){d=b-87;}
+        else{return 100000000;}
+        if(d>=base){return 100000000;}
+        n=n*base+d;i+=1;
+    }
+    return n*sign;
+}
+
+fn configure(e:Effect,key:string,v:int64)->bool{
+    if(e.id>0){return true;}
+    if(e.name=="color" && key=="rgb" && v>=0 && v<=0xffffff){e.rgb=v;return true;}
+    if(key=="amp" && (e.name=="wave" || e.name=="shake" || e.name=="bounce") && v>=0 && v<=4096){
+        e.amp=v;return true;
+    }
+    if(key=="period" && (e.name=="wave" || e.name=="shake") && v>0 && v<=1000000){
+        e.period=v;return true;
+    }
+    if(key=="step" && (e.name=="wave" || e.name=="type") && v>=0 && v<=1000000){
+        e.step=v;return true;
+    }
+    if(key=="seed" && e.name=="shake" && v>=0){e.seed=v;return true;}
+    if(key=="duration" && (e.name=="fade" || e.name=="bounce") && v>0 && v<=1000000){
+        e.duration=v;return true;
+    }
+    return false;
+}
+
+fn tag(c:Component,stack:List<Effect>,depth:int32,body:string)->int32{
+    if(body.StartsWith("/")){
+        if(depth<1 || body!="/"+stack.Get(depth-1).name){c.error="unmatched close "+body;return -1;}
+        stack.Get(depth-1).last=c.glyphs.Len();
+        return depth-1;
+    }
+    if(depth>=16){c.error="more than 16 nested tags";return -1;}
+    let words=body.Split(" ");
+    let name=words.Get(0);
+    let id=resolve(c,name);
+    if(id<0){c.error="unknown tag "+name;return -1;}
+    let e=new Effect{name:name,id:id,first:c.glyphs.Len(),last:0,
+        amp:4,period:32,step:2,seed:0,duration:12,rgb: -1,params:List.New()};
+    if(name=="shake"){e.amp=2;e.period=3;}
+    if(name=="bounce"){e.amp=8;}
+    var i:int32=1;
+    while(i<words.Len()){
+        let word=words.Get(i);i+=1;
+        if(word!=""){
+            let parts=word.Split("=");
+            if(parts.Len()!=2 || e.params.Len()>=16){c.error="invalid parameter "+word;return -1;}
+            let key=parts.Get(0);
+            let v=number(parts.Get(1),name=="color");
+            if(!symbol(key) || v==100000000 || lookup(e.params,key,100000000)!=100000000 ||
+                !configure(e,key,v)){
+                c.error="invalid "+name+" parameter "+word;return -1;
+            }
+            e.params.Push(new Param{name:key,value:v});
+        }
+    }
+    if(name=="color" && e.rgb<0){c.error="color needs rgb";return -1;}
+    if(depth==stack.Len()){stack.Push(e);}else{stack.Set(depth,e);}
+    c.effects.Push(e);
+    return depth+1;
+}
+
+fn regional(cp:int64)->bool{return cp>=0x1f1e6 && cp<=0x1f1ff;}
+fn combining(cp:int64)->bool{
+    return (cp>=0x300 && cp<=0x36f) || (cp>=0x1ab0 && cp<=0x1aff) ||
+        (cp>=0x1dc0 && cp<=0x1dff) || (cp>=0x20d0 && cp<=0x20ff) ||
+        (cp>=0xfe00 && cp<=0xfe0f) || (cp>=0xfe20 && cp<=0xfe2f) ||
+        (cp>=0x1f3fb && cp<=0x1f3ff) || (cp>=0xe0100 && cp<=0xe01ef) ||
+        cp==0x3099 || cp==0x309a || cp==0x200d;
+}
+
+fn parse(c:Component,text:string,markup:bool)->bool{
+    let n=text.Len();
+    if(n>8192){c.error="text exceeds 8192 scalars";return false;}
+    let stack:List<Effect> = List.New();
+    var depth:int32=0;
+    var i:int32=0;
+    var prev:int64= -1;
+    var pair=false;
+    var boundary=false;
+    while(i<n){
+        let ch=text.Substr(i,1);
+        i+=1;
+        if(markup && ch=="["){
+            if(i<n && text.Substr(i,1)=="["){
+                i+=1;
+            }else{
+                let start=i;
+                while(i<n && text.Substr(i,1)!="]"){i+=1;}
+                if(i==n || i==start){c.error="unterminated or empty tag";return false;}
+                depth=tag(c,stack,depth,text.Substr(start,i-start));
+                if(depth<0){return false;}
+                i+=1;boundary=true;continue;
+            }
+        }
+        let bytes=ch.AsBytes();
+        var cp:int64=bytes[0];
+        if(bytes.Len()==2){cp=cp%32;}
+        if(bytes.Len()==3){cp=cp%16;}
+        if(bytes.Len()==4){cp=cp%8;}
+        var j:int32=1;
+        while(j<bytes.Len()){cp=cp*64+bytes[j]%64;j+=1;}
+        let join=prev>=0 && (combining(cp) || prev==0x200d || (prev==13 && cp==10) ||
+            (pair && regional(cp)));
+        if(join){
+            if(boundary){c.error="tag splits a text cluster";return false;}
+            let prior=c.glyphs.Get(c.glyphs.Len()-1);
+            prior.text=prior.text+ch;
+        }else{
+            c.glyphs.Push(new Glyph{text:ch,appear:0,interval: -1,
+                visible:true,dx:0,dy:0,alpha:255,scale:1000,rgb:0xffffff});
+        }
+        pair=regional(cp) && !join;
+        prev=cp;boundary=false;
+    }
+    if(depth!=0){c.error="unclosed tag "+stack.Get(depth-1).name;return false;}
+    return true;
+}
+
+// Compile span-local timing and extension calls only when replacing text.
+fn compile_spans(c:Component){
+    var k:int32=0;
+    while(k<c.effects.Len()){
+        let e=c.effects.Get(k);k+=1;
+        var i=e.first;
+        while(i<e.last){
+            if(e.name=="type"){c.glyphs.Get(i).interval=e.step;}
+            if(e.id>0){
+                c.calls.Push(new Call{effectId:e.id,index:i,local:i-e.first,count:e.last-e.first,
+                    tick:0,age:0,active:false,params:e.params});
+            }
+            i+=1;
+        }
+    }
+}
+
+fn schedule(c:Component){
+    var next:int64=0;
+    var i:int32=0;
+    c.revealEnd=0;
+    while(i<c.glyphs.Len()){
+        let g=c.glyphs.Get(i);
+        g.appear=next;c.revealEnd=next;
+        if(g.interval>=0){next+=g.interval;}else{next+=c.interval;}
+        i+=1;
+    }
+}
+
+// Parabolic half waves in integer fixed point. x/y offsets use screen coordinates.
+fn wave(phase:int64,period:int64,amp:int64)->int64{
+    let u=phase*2048/period;
+    let t=u%1024;
+    let h=4*amp*t*(1024-t)/1048576;
+    if(u<1024){return -h;}
+    return h;
+}
+
+fn jitter(seed:int64,amp:int64)->int64{
+    let a=seed%1000003;
+    let b=(a*a+71*a+29)%1000003;
+    return ((b*48271)%1000003)%(2*amp+1)-amp;
+}
+
+fn animate(e:Effect,g:Glyph,i:int32,tick:int64,age:int64){
+    if(e.name=="wave"){
+        let phase=(tick+(i-e.first)*e.step)%e.period;
+        g.dy+=wave(phase,e.period,e.amp);
+    }else if(e.name=="shake"){
+        let key=(tick/e.period)%1000003+e.seed*97+i*173;
+        g.dx+=jitter(key,e.amp);g.dy+=jitter(key+43,e.amp);
+    }else if(e.name=="color"){
+        g.rgb=e.rgb;
+    }else if(age<e.duration){
+        if(e.name=="fade"){g.alpha=g.alpha*age/e.duration;}
+        if(e.name=="bounce"){
+            let t=age*1024/e.duration;
+            let arc=4*t*(1024-t);
+            g.dy-=e.amp*arc/1048576;
+            g.scale+=250*arc/1048576;
+        }
+    }
+}
+
+// Absolute tick, seekable in either direction. Rebuild every pose in place.
+pub fn sample(c:Component,tick:int64){
+    c.tick=Math.Imax(0,Math.Imin(tick,1000000000000));
+    c.shown=0;
+    var i:int32=0;
+    while(i<c.glyphs.Len()){
+        let g=c.glyphs.Get(i);i+=1;
+        g.visible=c.skipped || g.appear<=c.tick;
+        if(g.visible){c.shown+=1;}
+        g.dx=0;g.dy=0;g.alpha=255;g.scale=1000;g.rgb=0xffffff;
+    }
+    c.complete=c.shown==c.glyphs.Len();
+    var k:int32=0;
+    while(k<c.effects.Len()){
+        let e=c.effects.Get(k);k+=1;
+        if(e.id==0 && e.name!="type"){
+            i=e.first;
+            while(i<e.last){
+                let g=c.glyphs.Get(i);
+                if(!g.visible){break;}
+                var age=c.tick-g.appear;
+                if(c.skipped){age=e.duration;}
+                animate(e,g,i,c.tick,age);i+=1;
+            }
+        }
+    }
+    var j:int32=0;
+    while(j<c.calls.Len()){
+        let call=c.calls.Get(j);
+        let g=c.glyphs.Get(call.index);
+        call.tick=c.tick;call.active=g.visible;call.age=Math.Imax(0,c.tick-g.appear);
+        j+=1;
+    }
+}
+
+pub fn typewriter(c:Component,step:int64)->bool{
+    if(step<0 || step>1000000){return false;}
+    c.interval=step;schedule(c);sample(c,c.tick);return true;
+}
+
+pub fn restart(c:Component){c.skipped=false;sample(c,0);}
+pub fn skip(c:Component){c.skipped=true;sample(c,c.tick);}
+
+fn replace(c:Component,text:string,markup:bool)->bool{
+    let candidate=create();
+    candidate.registry=c.registry;
+    if(!parse(candidate,text,markup)){c.error=candidate.error;return false;}
+    compile_spans(candidate);
+    c.glyphs=candidate.glyphs;c.calls=candidate.calls;c.effects=candidate.effects;
+    c.error="";schedule(c);restart(c);return true;
+}
+
+pub fn set_text(c:Component,text:string)->bool{return replace(c,text,true);}
+pub fn set_plain(c:Component,text:string)->bool{return replace(c,text,false);}

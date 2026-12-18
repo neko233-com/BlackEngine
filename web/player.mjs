@@ -4,6 +4,8 @@ import {audioPlayer} from "./audio.mjs";
 import {Behavior, readBehavior, VERTEX_OFFSET} from "./behavior.mjs";
 
 import {browserGraphics} from "./graphics.mjs";
+import {createAssetLoader} from "./asset_cache.mjs";
+import {createTextureRuntime} from "./texture_runtime.mjs";
 
 let canvas = document.querySelector("canvas");
 let gl;
@@ -23,10 +25,23 @@ function fail(error) {
   console.error(error);
 }
 
+const assetCache = createAssetLoader({
+  fetch: async (path, opts) => {
+    const r = await fetch(path, opts);
+    if (!r.ok) throw Error(path + ": HTTP " + r.status);
+    return r;
+  },
+});
+
 async function asset(path) {
-  const r = await fetch(path);
-  if (!r.ok) throw Error(path + ": HTTP " + r.status);
-  return r;
+  const bytes = await assetCache.load(path);
+  return {
+    ok: true,
+    status: 200,
+    arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+    text: async () => new TextDecoder().decode(bytes),
+    json: async () => JSON.parse(new TextDecoder().decode(bytes)),
+  };
 }
 
 async function initialScene() {
@@ -169,8 +184,32 @@ async function start() {
       },
     );
   }
-  let detail = await uploadTexture(embedded);
+  const textureRuntime = createTextureRuntime({
+    upload: uploadTexture,
+    destroy: item => { item?.texture?.destroy?.(); },
+    onSwap: () => { schedule(); },
+  });
+  await textureRuntime.swap(embedded, "0", false);
+  let detail = textureRuntime.current;
   let textureVersion = "0";
+  const watchAssets = new URLSearchParams(location.search).get("watch") === "assets";
+  let assetPollAt = 0;
+  if (watchAssets) {
+    assetCache.watch("base.betex", async (path, bytes) => {
+      try {
+        const next = decodeTexture(bytes);
+        checkEmbedded(maxLayer, next, config);
+        if (sprites) checkAtlas(next);
+        const uploaded = await uploadTexture(next);
+        if (textureRuntime.replace(uploaded, String(textureRuntime.generation + 1))) {
+          detail = textureRuntime.current;
+          textureVersion = String(textureRuntime.generation);
+        }
+      } catch (error) {
+        console.warn("Texture refresh rejected:", error.message);
+      }
+    });
+  }
 
   let depth, last, request, elapsed = 0, activeVersion = "0", sceneVersion = "0";
   const audio = audioPlayer(canvas, new Uint8Array(baseAudio));
@@ -220,6 +259,10 @@ async function start() {
   function render(now) {
     request = null;
     if (failed || document.hidden) return;
+    if (watchAssets && now >= assetPollAt) {
+      assetPollAt = now + 1000;
+      assetCache.pollWatches().catch(() => {});
+    }
     try {
       const dt = paused || document.hidden || last === undefined ? 0 : Math.max(0,now-last);
       const ticks = project?.advance(dt);
@@ -348,10 +391,10 @@ async function start() {
     // A new signed version may point to the texture already resident on this device.
     const next = data && await uploadTexture(data);
     return accepted => {
-      if (!accepted || failed) { next?.texture.destroy(); return; }
+      if (!accepted || failed) { next?.texture?.destroy?.(); return; }
       if (next) {
-        detail.texture.destroy();
-        detail = next;
+        textureRuntime.replace(next, String(version), false);
+        detail = textureRuntime.current;
       }
       textureVersion = String(version);
       schedule();

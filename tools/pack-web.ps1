@@ -108,7 +108,7 @@ if ($Bundle -or $UpdateUrl -or $PublicKey) {
     } | ConvertTo-Json -Compress
 }
 
-$hostFiles = @('index.html', 'player.mjs', 'graphics.mjs', 'webgl2.mjs', 'geometry.mjs', 'behavior.mjs', 'audio.mjs', 'updates.mjs', 'bundle.mjs', 'assetbundle.mjs', 'scene-worker.mjs', 'player.wgsl')
+$hostFiles = @('index.html', 'player.mjs', 'graphics.mjs', 'webgl2.mjs', 'geometry.mjs', 'behavior.mjs', 'audio.mjs', 'updates.mjs', 'bundle.mjs', 'assetbundle.mjs', 'asset_cache.mjs', 'texture_runtime.mjs', 'scene-worker.mjs', 'player.wgsl')
 $standard = @('bundle.json','wang_wasm.wasm','wang.pack.json')
 $common = $hostFiles + @('app-icon.png','updates.json','base.betex','base.beaudio')
 $gameFiles = @('game.mjs','gameplay.mjs','gameplay.wasm')

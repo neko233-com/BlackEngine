@@ -50,9 +50,10 @@ function Get-BeGuiSlot($Pin) {
 
 function Get-BeGuiGit {
     foreach($cmd in Get-Command git.exe -All -CommandType Application){
-        if((& $cmd.Source --version) -clike 'git version *'){return $cmd.Source}
+        $version = "$(& $cmd.Source --version)"
+        if($version -clike 'git version *' -or $version -clike 'git-next version *'){return $cmd.Source}
     }
-    throw 'Git for Windows is required for the pinned GUI dependency.'
+    throw 'Git for Windows or git-next is required for the pinned GUI dependency.'
 }
 
 function Get-BeGuiRoot([string]$Editor="$PSScriptRoot/../editor") {
@@ -61,14 +62,24 @@ function Get-BeGuiRoot([string]$Editor="$PSScriptRoot/../editor") {
     $root=[IO.Path]::GetFullPath((Join-Path "$store/pkg" (Get-BeGuiSlot $pin)))
     if(![IO.Directory]::Exists("$root/.git")){throw "Missing wang-gui $($pin.Tag). Run tools/prepare-gui.ps1 first."}
     $git=Get-BeGuiGit
-    $options=@('--no-optional-locks','-C',$root,'-c','core.fsmonitor=false','-c','core.hooksPath=NUL')
-    $url=& $git @options remote get-url origin
-    if($LASTEXITCODE -or $url -cne $pin.Git){throw 'Unexpected wang-gui cache origin'}
-    $commits=@(& $git @options rev-parse HEAD "refs/tags/$($pin.Tag)^{commit}")
+    $gitVersion="$(& $git --version)"
+    if($gitVersion -clike 'git-next version *'){
+        $url=& $git -C $root remote get-url origin
+        if($LASTEXITCODE -or $url -cne $pin.Git){throw 'Unexpected wang-gui cache origin'}
+        $head=& $git -C $root rev-parse HEAD
+        $tagCommit=& $git -C $root rev-parse "refs/tags/$($pin.Tag)^{commit}"
+        $commits=@($head,$tagCommit)
+        $changes=@(& $git -C $root status --porcelain --untracked-files=all -- wang.toml src fonts)
+    }else{
+        $options=@('--no-optional-locks','-C',$root,'-c','core.fsmonitor=false','-c','core.hooksPath=NUL')
+        $url=& $git @options remote get-url origin
+        if($LASTEXITCODE -or $url -cne $pin.Git){throw 'Unexpected wang-gui cache origin'}
+        $commits=@(& $git @options rev-parse HEAD "refs/tags/$($pin.Tag)^{commit}")
+        $changes=@(& $git @options status --porcelain --untracked-files=all -- wang.toml src fonts)
+    }
     if($LASTEXITCODE -or $commits.Count -ne 2 -or $commits[0] -cne $pin.Commit -or $commits[1] -cne $pin.Commit){
         throw 'wang-gui tag or checkout differs from wang.lock'
     }
-    $changes=@(& $git @options status --porcelain --untracked-files=all -- wang.toml src fonts)
     if($LASTEXITCODE -or $changes.Count){throw 'Modified wang-gui sources, manifest or fonts in package cache'}
     $pkg=[IO.File]::ReadAllText("$root/wang.toml")
     if($pkg -cnotmatch '(?m)^name\s*=\s*"wang-gui"\s*$' -or $pkg -cnotmatch '(?m)^entry\s*=\s*"src/gui\.wang"\s*$' -or

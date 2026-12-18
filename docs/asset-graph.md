@@ -19,7 +19,7 @@ pwsh -NoProfile -File tools/cook-graph.ps1 assets/player.graph.json -Inspect
 第一条只输出 quiet 选中的三个 ID 和相对路径或颜色。第二条只输出引用音效的 night 和 main；`root` 表示可直接选择，`partial` 表示需要补齐的依赖。第三条实际烘焙，列出重做与复用的 ID。要改色只编辑对应的 `rgb`；要移动节点，只改所指 scene 文件中该稳定 ID 的行。不必贴入整张图或更新生成文件。
 
 - ID 使用小写字母开头，后续允许小写字母、数字、下划线、连字符，全长 1–32。资产与组共用命名空间。相对路径从图文件所在目录起算，使用正斜线；不沿链接，不允许上跳。
-- 一个资产只声明 `rgb`、`scene`、`texture` 或 `audio` 之一。RGB 为 6 位十六进制，作用于开启 `tint` 的实体（默认仅 ID 1），[当前状态](player-behavior.md)的显式 `rgb` 优先。场景、调色板或 PNG、音效表或 WAV 的格式见 [Player](players.md)。
+- 一个资产只声明 `rgb`、`scene`、`texture` 或 `audio` 之一。RGB 为 6 位十六进制，作用于开启 `tint` 的实体（默认仅 ID 1），[当前状态](player-behavior.md)的显式 `rgb` 优先。场景、调色板或 PNG、音效表或 WAV 的格式见 [Player](players.md)。`scene`/`texture`/`audio` 的值也可写 `guid:<32位小写UUIDv4>`，由图目录下的资产 `.meta` 侧车解析（见 [资产 GUID](asset-guid.md)）；`read-graph.ps1` 在返回计划前解析为实际路径，路径引用旧图行为不变。`be asset pin PROJECT [ASSET_OR_GUID]` 可把图中的路径叶子原子转换为 GUID 引用。
 - 组包含 1–32 个直接依赖。源文件可任意排序，不能重复引用、成环或缺项。多个分支可共享同一 ID；同类资产使用不同 ID 必须在上游消除冲突，不支持“最后一项覆盖”。默认和所选组必须各有颜色、场景和贴图，音效可选。
 - 图与导出的 BPK2 目录各不超过 256 KiB，合计最多 512 个资产和组节点。发布全部已声明项，客户端验证所有行，但只下载所选依赖。未选组不是保密机制。
 

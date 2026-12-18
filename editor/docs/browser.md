@@ -41,7 +41,7 @@
 ../wang/target/release/wang.exe test tests/asset-icons.test.wang -j 1 -v --native
 ../wang/target/release/wang.exe test tests/browser.test.wang -j 1 -v
 ../wang/target/release/wang.exe test tests/browser.test.wang -j 1 -v --native
-pwsh -NoProfile -File tests/browser.ps1
+pwsh -NoProfile -File tests/browser.ps1 -AllowForeground
 pwsh -NoProfile -File tests/texdecode.ps1
 pwsh -NoProfile -File tests/texture-workspace.ps1
 # 额外在一次性工程中经 Build Settings 实际构建 Windows 玩家

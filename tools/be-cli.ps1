@@ -31,6 +31,7 @@ Built-in commands:
   player    windows|android|ios|web [-Graph assets/player.graph.json] [-AssetGroup main] [-VerifyInstall] [-Bundle -UpdateUrl url -PublicKey key.der]
             Without -Graph: [-Scene path] [-Texture palette.json|image.png] [-Audio bank.json|clip.wav]
   live      -Scene path [-Launch]   rebuild changed scenes only
+  asset     ensure|verify|resolve|refs|pin|rename|move ...  stable GUID sidecars and refactor
   doctor    verify pwsh version, wang.exe, JDK/SDK/adb availability
   ext list  list project-level extension commands
   ext new   print how to add .be/commands/<name>.ps1
@@ -75,6 +76,7 @@ switch ($cmd) {
     'verify-project' { & pwsh -NoProfile -File "$PSScriptRoot/verify-project-build.ps1" @rest; exit $LASTEXITCODE }
     'player' { & pwsh -NoProfile -File "$PSScriptRoot/player.ps1" @rest; exit $LASTEXITCODE }
     'live' { & pwsh -NoProfile -File "$PSScriptRoot/live-scene.ps1" @rest; exit $LASTEXITCODE }
+    'asset' { & pwsh -NoProfile -File "$root/tools/be.ps1" asset @rest; exit $LASTEXITCODE }
     'pack' { & (Join-Path $root 'scripts/pack.ps1') }
     'doctor' {
         Write-Output "pwsh=$($PSVersionTable.PSVersion.ToString())"
