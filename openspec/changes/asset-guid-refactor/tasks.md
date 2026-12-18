@@ -13,4 +13,4 @@
 
 ## 2. Qualification
 - [ ] 2.1 Verify Editor Project panel GUID footer/copy and rename/move prompt execution/pixels/clipboard in a foreground native window; connect Inspector drag references and import flow.
-- [ ] 2.2 Keep the manifest literal-path contract and embed GUID references in player runtime/export formats, then verify on Windows, Web, Android and iOS builds.
+- [ ] 2.2 Keep the manifest literal-path contract and embed GUID references in player runtime/export formats, then verify on Windows, Web, Android and iOS builds.  Progress 2026-12-18: Source.MeshEdit + Project panel GLB GUID bar Apply action writes a guid:<uuid> mesh reference to the selected node; evidence: Document.test 9/9 and Browser.test 62/62 interpreter and native, wang check ok 176 modules. Remaining: Inspector drag references, full foreground execution/pixels/clipboard check, import flow.
