@@ -1,0 +1,292 @@
+// BlackEngine — graphics backend contract tests.
+//
+// 三套后端各管一片、无重叠；未链接后端必须显式报错，不许静默降级到 soft。
+// 运行：wang test tests\GraphicsBackends.test.wang -j 1
+
+import "../src/graphics/Device.wang" as gfx;
+import "../src/graphics/Vulkan.wang" as vk;
+import "../src/core/Texture.wang" as texture;
+import "../src/core/Image.wang" as image;
+import "../src/core/TextureBc7.wang" as bc7;
+import "../src/graphics/Webgpu.wang" as wgpu;
+import "../src/graphics/Metal.wang" as mtl;
+
+@Version("1")
+
+@test("graphics backend names exclude d3d12")
+fn BackendNamesExcludeD3d12() {
+    var names = gfx.BackendNames();
+    Assert(names.Len() == 3);
+    Assert(names.Join(",") == "vulkan,webgpu,metal");
+    Assert(gfx.BackendStatus("d3d12") == "unknown graphics backend: d3d12");
+}
+
+@test("webgpu and metal stay unlinked; vulkan follows real probe")
+fn BackendsReportError() {
+    Assert(vk.OpenError() == "graphics: backend \"vulkan\" not available in this build");
+    Assert(wgpu.OpenError() == "graphics: backend \"webgpu\" not available in this build");
+    Assert(mtl.OpenError() == "graphics: backend \"metal\" not available in this build");
+    Assert(wgpu.Linked() == false);
+    Assert(mtl.Linked() == false);
+    // vulkan.Linked() 是运行期真探测结果；loader 在场为 true，缺失为 false。
+    Assert(vk.Linked() == vk.Probe().available);
+}
+
+@test("unlinked capabilities are structurally valid and empty")
+fn UnlinkedCapabilities() {
+    var c = vk.Capabilities();
+    Assert(c.max_texture_size == 0);
+    Assert(c.supports_compute == false);
+    Assert(c.supports_storage_buffer == false);
+    Assert(c.texture_formats.Len() == 0);
+}
+
+@test("missing capability produces explicit error, not silent fallback")
+fn CapabilityBranch() {
+    var c = vk.Capabilities();
+    var sb = gfx.RequireStorageBuffer(c, "vulkan");
+    Assert(sb == "graphics: backend \"vulkan\" does not support storage buffer");
+    var cs = gfx.RequireCompute(c, "vulkan");
+    Assert(cs == "graphics: backend \"vulkan\" does not support compute shader");
+}
+
+@test("vulkan loader missing text is exact")
+fn VulkanLoaderMissingText() {
+    var t = vk.VulkanLoaderMissing();
+    Assert(t == "graphics: Vulkan loader not Found (vulkan-1.dll). Install current GPU drivers.");
+}
+
+@test("metal reports msl source available but runtime unverified")
+fn MetalVerificationStatus() {
+    Assert(mtl.MslSourceGeneration() == "available");
+    Assert(mtl.RuntimeVerification() == "未验证（缺 macOS 设备）");
+}
+
+@test("descriptor validation rejects bad input before backend access")
+fn DescriptorValidation() {
+    var bad_buf = new gfx.BufferDesc { size_bytes: 0, storage: false, vertex: false, index: false };
+    var e1 = vk.CreateBufferError(bad_buf);
+    Assert(e1 == "graphics: buffer size must be > 0");
+
+    var bad_tex = new gfx.TextureDesc { width: 0, height: 16, format: "", mip_levels: 0 };
+    var e2 = vk.CreateTextureError(bad_tex);
+    Assert(e2 == "graphics: texture size must be > 0");
+
+    var bad_pipe = new gfx.PipelineDesc {
+        shader: "", vertex_entry: "vs", fragment_entry: "fs",
+        blend: false, depth_test: true, depth_write: true, cull: "sideways",
+    };
+    var e3 = vk.CreatePipelineError(bad_pipe);
+    Assert(e3 == "graphics: pipeline shader must not be empty");
+}
+
+@test("valid descriptor falls through to backend availability error")
+fn ValidDescriptorHitsBackendError() {
+    var buf = new gfx.BufferDesc { size_bytes: 1024, storage: true, vertex: false, index: false };
+    var e = vk.CreateBufferError(buf);
+    Assert(e == "graphics: backend \"vulkan\" not available in this build");
+
+    var tex = new gfx.TextureDesc { width: 256, height: 256, format: "rgba8", mip_levels: 1 };
+    var e2 = wgpu.CreateTextureError(tex);
+    Assert(e2 == "graphics: backend \"webgpu\" not available in this build");
+}
+
+@test("render backend registry has no d3d12 and no silent soft fallback")
+fn RegistryContract() {
+    var names = gfx.BackendNames();
+    Assert(names.Len() == 3);
+    var missing = gfx.BackendNotAvailable("metal");
+    Assert(missing == "graphics: backend \"metal\" not available in this build");
+}
+
+@test("cull mode validation accepts the three legal values")
+fn CullModeValidation() {
+    var ok_pipe = new gfx.PipelineDesc {
+        shader: "lit.wshader", vertex_entry: "vs", fragment_entry: "fs",
+        blend: false, depth_test: true, depth_write: true, cull: "back",
+    };
+    Assert(gfx.ValidatePipelineDesc(ok_pipe) == "");
+}
+
+// ---- Vulkan 真探测与 SPIR-V 校验（本轮新增） ----
+
+@test("vulkan probe reports a real adapter when loader is present")
+fn VulkanProbeRealAdapter() {
+    var info = vk.Probe();
+    if vk.Linked() {
+        Assert(info.available == true);
+        Assert(info.device_name != "");
+        Assert(info.api_version > 0);
+        Assert(info.vram_mb > 0.0);
+    } else {
+        Assert(info.available == false);
+    }
+}
+
+@test("recorded SPIR-V fingerprints match the shipped shaders")
+fn SpvFingerprintsRecorded() {
+    var unlit = vk.SpvFingerprint("unlit");
+    Assert(unlit.api_version == 1164);
+    Assert(unlit.reason == "0ba28ead3fcca187a57bdcf07e68deb892efb556c75b6dabab38b927a47823d0");
+
+    var pbr = vk.SpvFingerprint("pbr_lit");
+    Assert(pbr.api_version == 1316);
+    Assert(pbr.reason == "9d29b199a8efb82027953be00c746e678f2e4c619679911f310fdd7494ab69ba");
+}
+
+@test("validate_spv rejects truncated, bad-magic and corrupt shaders")
+fn SpvValidationRejectsBadInput() {
+    var unlit = vk.SpvFingerprint("unlit");
+
+    // 截断：只有魔数，长度不足。
+    var truncated = vk.ValidateSpv("03022307", 1164, unlit.reason);
+    Assert(truncated != "");
+
+    // 魔数错误。
+    var badMagic = vk.ValidateSpv("deadbeef" + "00000000", 1164, unlit.reason);
+    Assert(badMagic != "");
+
+    // 长度不符。
+    var badLen = vk.ValidateSpv("0302230700000000", 8, unlit.reason);
+    Assert(badLen != "");
+
+    // 哈希不符（损坏）。
+    var badHash = vk.ValidateSpv("0302230700000000", 1164, unlit.reason);
+    Assert(badHash != "");
+}
+
+@test("vulkan draw probe rejects non-positive size")
+fn VulkanDrawProbeBadSize() {
+    var r = vk.DrawTriangleProbe(0, 48);
+    Assert(r.ok == false);
+    Assert(r.reason == "graphics: draw probe size must be > 0");
+}
+
+@test("vulkan offscreen triangle creates a pipeline and reads back pixels")
+fn VulkanTriangleProbe() {
+    var r = vk.DrawTriangleProbe(64, 48);
+    if vk.Linked() {
+        Assert(r.ok);
+        Assert(r.triangle_pixels > 0);
+    } else {
+        Assert(r.ok == false);
+        Assert(r.reason == vk.VulkanLoaderMissing());
+    }
+}
+
+fn TexProbeData() -> List<int64> {
+    var d: List<int64> = List.New();
+    d.Push(0); d.Push(248); d.Push(0); d.Push(248); d.Push(0); d.Push(0); d.Push(0); d.Push(0);
+    d.Push(224); d.Push(7); d.Push(224); d.Push(7); d.Push(0); d.Push(0); d.Push(0); d.Push(0);
+    d.Push(31); d.Push(0); d.Push(31); d.Push(0); d.Push(0); d.Push(0); d.Push(0); d.Push(0);
+    d.Push(224); d.Push(255); d.Push(224); d.Push(255); d.Push(0); d.Push(0); d.Push(0); d.Push(0);
+    return d;
+}
+
+@test("vulkan BC1 texture sampling matches the software baseline")
+fn VulkanTextureProbe() {
+    if !vk.Linked() {
+        return;
+    }
+    let r = vk.DrawTextureProbe(64, 48, 0);
+    Assert(r.ok);
+    AssertEq(r.triangle_pixels, 64 * 48); // full-screen quad
+
+    let t = texture.TextureFromBc1(8, 8, TexProbeData());
+    let xs: [int64] = [16, 48, 16, 48];
+    let ys: [int64] = [12, 12, 36, 36];
+    var i: int64 = 0;
+    while i < 4 {
+        let u = (xs[i] as float64 + 0.5) / 64.0;
+        let v = (ys[i] as float64 + 0.5) / 48.0;
+        let soft = texture.TextureSample(t, u, v);
+        let gpu = r.quad.Get(i as int32);
+        // GPU readback is BGRA packed; software sample is RGB packed.
+        let gr = (gpu / 65536) % 256;
+        let gg = (gpu / 256) % 256;
+        let gb = gpu % 256;
+        AssertEq(gr * 65536 + gg * 256 + gb, soft);
+        i += 1;
+    }
+}
+
+@test("vulkan UBO descriptor set and vertex buffer move the geometry")
+fn VulkanUboProbe() {
+    if !vk.Linked() {
+        return;
+    }
+    // MVP = identity, positions from the vertex buffer.
+    let base = vk.DrawUboProbe(64, 48, 0, 0, 0);
+    Assert(base.ok);
+    Assert(base.triangle_pixels > 0);
+    AssertEq(base.center_bgra, 3424242713); // BGRA centre = (25,204,25,204)
+
+    // Translate x by -0.75 NDC: the centre pixel is no longer covered and the
+    // covered pixel count changes -> the UBO really drives the vertex shader.
+    let moved = vk.DrawUboProbe(64, 48, 0xbf400000, 0, 0);
+    Assert(moved.ok);
+    Assert(moved.center_bgra != base.center_bgra);
+    Assert(moved.triangle_pixels != base.triangle_pixels);
+
+    // Far off-screen: clipped away entirely.
+    let off = vk.DrawUboProbe(64, 48, 0x40400000, 0, 0);
+    Assert(off.ok);
+    AssertEq(off.triangle_pixels, 0);
+}
+
+
+fn SolidBlockBc7(r: int64, g: int64, b: int64) -> List<int64> {
+    var px: List<int64> = List.New();
+    var i: int64 = 0;
+    while i < 16 {
+        px.Push(image.PackRgb(r, g, b));
+        i += 1;
+    }
+    return bc7.Bc7EncodeBlock(px);
+}
+
+fn PushBlockBc7(dst: List<int64>, blk: List<int64>) {
+    var k: int64 = 0;
+    while k < 16 {
+        dst.Push(blk.Get(k as int32));
+        k += 1;
+    }
+}
+
+fn Bc7ProbeData() -> List<int64> {
+    var d: List<int64> = List.New();
+    PushBlockBc7(d, SolidBlockBc7(128, 0, 0));
+    PushBlockBc7(d, SolidBlockBc7(0, 128, 0));
+    PushBlockBc7(d, SolidBlockBc7(0, 0, 128));
+    PushBlockBc7(d, SolidBlockBc7(128, 128, 0));
+    return d;
+}
+
+@test("vulkan hardware BC7 decode matches the software decoder")
+fn VulkanBc7Probe() {
+    if !vk.Linked() {
+        return;
+    }
+    let data = Bc7ProbeData();
+    let r = vk.DrawTextureProbeFmt(64, 48, 0, 145, data);
+    Assert(r.ok);
+    let t = texture.TextureFromBc7(8, 8, data);
+    let xs: [int64] = [16, 48, 16, 48];
+    let ys: [int64] = [12, 12, 36, 36];
+    var i: int64 = 0;
+    while i < 4 {
+        let xf = xs[i];
+        let yf = ys[i];
+        let xd = xf as float64;
+        let yd = yf as float64;
+        let u = (xd + 0.5) / 64.0;
+        let v = (yd + 0.5) / 48.0;
+        let soft = texture.TextureSample(t, u, v);
+        let gpu = r.quad.Get(i as int32);
+        let gr = (gpu / 65536) % 256;
+        let gg = (gpu / 256) % 256;
+        let gb = gpu % 256;
+        AssertEq(gr * 65536 + gg * 256 + gb, soft);
+        i += 1;
+    }
+}

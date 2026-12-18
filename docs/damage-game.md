@@ -60,7 +60,7 @@ numbers.Heal(p.damageText, x, y, 50);
 
 ## 旧工程和自定义脚本
 
-旧版 `blackengine.damage-prefab/1` 同时缺少 `tween` 和 `power` 时，继续使用原绑定，不要求新接口、不自动迁移。两项只填一项、名称未知或强度不合法都会拒绝构建。旧脚本不能只加两个配置字段：先用新路径生成参考工程，对照移植组件和同目录的 `src/damage_motion.wang`，再成对添加字段。普通工程和 `-Arcade` 工程都从引擎的 `packages/damage-motion/src/lib.wang` 复制采样器；创建后只依赖项目内的副本。
+旧版 `blackengine.damage-prefab/1` 同时缺少 `tween` 和 `power` 时，继续使用原绑定，不要求新接口、不自动迁移。两项只填一项、名称未知或强度不合法都会拒绝构建。旧脚本不能只加两个配置字段：先用新路径生成参考工程，对照移植组件和同目录的 `src/damage_motion.wang`，再成对添加字段。普通工程和 `-Arcade` 工程都从引擎的 `packages/damage-motion/src/Lib.wang` 复制采样器；创建后只依赖项目内的副本。
 
 要换实现，复制 `src/BMFontComp233.wang`，把 `script` 改为新文件名（不含扩展名），保留 `Pool` 类型和 `create`、`hit`、`tick`、`emit` 签名。使用动效时，还须满足以下约定：
 

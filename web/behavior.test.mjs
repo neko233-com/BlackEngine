@@ -84,7 +84,7 @@ test("successive deadlines agree with a one-tick reference", () => {
   assert.equal(m.cursor,cursor(id,age,phase));
 });
 
-test("same packed vectors as tests/player_behavior.test.wang", () => {
+test("same packed vectors as tests/PlayerBehavior.test.wang", () => {
   const timed = {after:120,next:10,speed:-3};
   const a = cursor(30,0,37);
   assert.equal(step(a,119,0,timed),cursor(30,119,40)*256);

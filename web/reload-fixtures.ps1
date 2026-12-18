@@ -42,7 +42,7 @@ foreach ($name in 'islands','garden-v2') {
         $change='return keys;'
         $layout='pub class Actions {'
     } else {
-        $movement=$sprite ? "$p/src/main.wang" : "$p/src/demo3d.wang"
+        $movement=$sprite ? "$p/src/main.wang" : "$p/src/Demo3d.wang"
         $pattern=$sprite ? 'dx * MOVE_SPEED * dt' : 'inp.dx * 4.8 * dt'
         $change=$pattern+' * 2.0'
         $layout='speed: int64;'

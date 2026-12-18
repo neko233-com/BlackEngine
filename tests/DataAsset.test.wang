@@ -1,0 +1,142 @@
+// DataAsset + AssetDatabase: dedupe, deterministic YAML, hot reload.
+
+import "../src/scene/DataAsset.wang" as da;
+
+@Version("1")
+
+fn Hero(hp: float64, title: string) -> da.DataAsset {
+    let a = da.DataAssetNew("hero", "Character");
+    da.DataAssetSetNum(a, "hp", "float", hp);
+    da.DataAssetSetNum(a, "level", "int", 3.0);
+    da.DataAssetSetText(a, "title", "string", title);
+    return a;
+}
+
+@test
+fn RegisterFindAndDedupe() {
+    let db = da.DbNew();
+    let h1 = da.DbRegister(db, "data/hero.yaml", Hero(10.0, "A"), true);
+    let h2 = da.DbRegister(db, "data/hero.yaml", Hero(99.0, "B"), true);
+    AssertEq(h1, h2);
+    AssertEq(da.DbCount(db), 1);
+    AssertEq(da.DbRefs(db, h1), 2);
+    AssertEq(da.DbFind(db, "data/hero.yaml"), h1);
+    AssertEq(da.DbFind(db, "data/none.yaml"), -1);
+    AssertEq(da.DbPath(db, h1), "data/hero.yaml");
+    // Dedupe keeps the first document.
+    Assert(Math.Abs(da.DataAssetNum(da.DbAsset(db, h1), "hp") - 10.0) < 1e-9);
+    AssertEq(da.DbLoads(db), 1);
+}
+
+@test
+fn SerializeRoundtripIsByteIdentical() {
+    let a = Hero(12.5, "Knight: the Brave");
+    da.DataAssetSetNum(a, "crit", "float", 0.125);
+    da.DataAssetSetText(a, "notes", "string", "path\\to\\node");
+    let y1 = da.DataAssetToYaml(a);
+    let b = da.DataAssetFromYaml(y1);
+    AssertEq(b.id, "hero");
+    AssertEq(b.type_name, "Character");
+    AssertEq(da.DataAssetFieldCount(b), 5);
+    AssertEq(da.DataAssetText(b, "title"), "Knight: the Brave");
+    AssertEq(da.DataAssetText(b, "notes"), "path\\to\\node");
+    AssertEq(da.DataAssetKind(b, "hp"), "float");
+    AssertEq(da.DataAssetHas(b, "crit"), true);
+    Assert(Math.Abs(da.DataAssetNum(b, "crit") - 0.125) < 1e-9);
+    let y2 = da.DataAssetToYaml(b);
+    AssertEq(y1, y2);
+    let y3 = da.DataAssetToYaml(da.DataAssetFromYaml(y2));
+    AssertEq(y2, y3);
+}
+
+@test
+fn EmptyFieldTableRoundtrips() {
+    let a = da.DataAssetNew("empty", "Marker");
+    let y = da.DataAssetToYaml(a);
+    let b = da.DataAssetFromYaml(y);
+    AssertEq(da.DataAssetFieldCount(b), 0);
+    AssertEq(b.id, "empty");
+    AssertEq(b.type_name, "Marker");
+    AssertEq(da.DataAssetToYaml(b), y);
+}
+
+@test
+fn ReloadUpdatesLiveReferenceAndVersion() {
+    let db = da.DbNew();
+    let h = da.DbRegister(db, "data/hero.yaml", Hero(100.0, "Squire"), true);
+    let held = da.DbAsset(db, h);
+    AssertEq(da.DbVersion(db, h), 1);
+    AssertEq(held.version, 1);
+
+    let next = Hero(250.0, "Knight");
+    let v = da.DbReloadAsset(db, h, next);
+    AssertEq(v, 2);
+    AssertEq(da.DbVersion(db, h), 2);
+    AssertEq(held.version, 2);
+    Assert(Math.Abs(da.DataAssetNum(held, "hp") - 250.0) < 1e-9);
+    AssertEq(da.DataAssetText(held, "title"), "Knight");
+
+    let text = da.DataAssetToYaml(Hero(7.0, "Page"));
+    let v2 = da.DbReload(db, "data/hero.yaml", text);
+    AssertEq(v2, 3);
+    AssertEq(held.version, 3);
+    Assert(Math.Abs(da.DataAssetNum(held, "hp") - 7.0) < 1e-9);
+    AssertEq(da.DataAssetText(held, "title"), "Page");
+    AssertEq(da.DbReloads(db), 2);
+}
+
+@test
+fn MissingPathReportsErrorWithoutPanic() {
+    let db = da.DbNew();
+    let h = da.DbRegister(db, "data/ghost.yaml", da.DataAssetNew("", ""), false);
+    AssertEq(da.DbLoaded(db, h), false);
+    AssertEq(da.DbError(db, h).StartsWith("missing:"), true);
+    AssertEq(da.DbRefs(db, h), 0);
+    AssertEq(da.DbVersion(db, h), 0);
+
+    AssertEq(da.DbReload(db, "data/never.yaml", "id: x\n"), -1);
+    AssertEq(da.DbFind(db, "data/never.yaml"), -1);
+    AssertEq(da.DbAsset(db, -1).id, "");
+
+    let h2 = da.DbRegister(db, "data/ghost.yaml", Hero(1.0, "Found"), true);
+    AssertEq(h2, h);
+    AssertEq(da.DbLoaded(db, h2), true);
+    AssertEq(da.DbError(db, h2), "");
+    AssertEq(da.DbVersion(db, h2), 1);
+}
+
+@test
+fn ReleaseDropsLoadedButKeepsRecord() {
+    let db = da.DbNew();
+    let h = da.DbRegister(db, "data/item.yaml", Hero(5.0, "Potion"), true);
+    AssertEq(da.DbRefs(db, h), 1);
+    da.DbAcquire(db, h);
+    AssertEq(da.DbRefs(db, h), 2);
+    da.DbRelease(db, h);
+    AssertEq(da.DbRefs(db, h), 1);
+    AssertEq(da.DbLoaded(db, h), true);
+    da.DbRelease(db, h);
+    AssertEq(da.DbRefs(db, h), 0);
+    AssertEq(da.DbLoaded(db, h), false);
+    AssertEq(da.DbCount(db), 1);
+    let h2 = da.DbRegister(db, "data/item.yaml", Hero(6.0, "Elixir"), true);
+    AssertEq(h2, h);
+    AssertEq(da.DbVersion(db, h), 2);
+    AssertEq(da.DbLoads(db), 2);
+}
+
+@test
+fn TwoRunsProduceIdenticalBytes() {
+    let a = Hero(3.25, "Runner");
+    let first = da.DataAssetToYaml(a);
+    let second = da.DataAssetToYaml(a);
+    AssertEq(first, second);
+    let p1 = da.DataAssetFromYaml(first);
+    let p2 = da.DataAssetFromYaml(first);
+    AssertEq(da.DataAssetToYaml(p1), da.DataAssetToYaml(p2));
+    // 6 decimals, fixed key order
+    AssertEq(da.Fmt6(1.0), "1.000000");
+    AssertEq(da.Fmt6(-1.5), "-1.500000");
+    AssertEq(da.Fmt6(0.0000004), "0.000000");
+    AssertEq(da.Fmt6(1.9999996), "2.000000");
+}

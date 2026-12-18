@@ -17,7 +17,7 @@ try {
     $env:WANG_EXE=$Wang
     [IO.File]::WriteAllText("$project/blackengine.project.json",'{"format":"blackengine.project/1"}')
     Copy-Item -LiteralPath "$root/examples/Editor" -Destination "$project/Editor" -Recurse
-    Copy-Item -LiteralPath "$project/Editor/toolbar_views.wang" -Destination "$project/Editor/toolbar.wang"
+    Copy-Item -LiteralPath "$project/Editor/ToolbarViews.wang" -Destination "$project/Editor/Toolbar.wang"
     $status=@(& "$Engine/tools/editor-tool.ps1" -Project $project -Command Register)
     if ($status.Count -ne 1 -or $status[0] -cne 'Registered 7 commands') {throw "Unexpected registration: $status"}
     $catalog="$project/Editor/toolbar.beui"
@@ -25,7 +25,7 @@ try {
     [void][IO.Directory]::CreateDirectory("$broken/Editor")
     $text=[IO.File]::ReadAllText($catalog)
     [IO.File]::WriteAllText("$broken/Editor/toolbar.beui",$text.Replace("`tgame`n","`tGame`n"))
-    Invoke-BeProcess $Wang @('build-bin','tests/view_tools.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $Wang @('build-bin','tests/ViewTools.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     & "$out/bin/BlackEngine-Editor.exe" $project $broken | Tee-Object -FilePath "$out/probe.log"
     if ($LASTEXITCODE -or !(Select-String -LiteralPath "$out/probe.log" -SimpleMatch 'PASS project view tools')) {
         throw 'Native view tools probe failed'

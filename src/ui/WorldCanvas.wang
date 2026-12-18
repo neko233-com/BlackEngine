@@ -1,0 +1,299 @@
+// Canvas planes over a shared camera/depth buffer. Draw translucent UI last,
+// back to front. Texture coverage can differ from the pointer threshold.
+import "../core/Image.wang" as image;
+import "../core/Scene.wang" as scene;
+import "../core/Bmath.wang" as m;
+import "../render/Billboard.wang" as bb;
+import "CanvasSystem.wang" as ui;
+import "Event.wang" as event;
+@Version("1")
+
+pub class Surface {
+    id:int64;sys:ui.CanvasSystem;texture:image.Image;
+    center:m.Vec3;right:m.Vec3;up:m.Vec3;width:float64;height:float64;
+    billboard:bool;twoSided:bool;radius:int64;background:int64;colorKey:int64;
+    opacity:int64;alpha:List<int64>;hitAlpha:int64;
+    buttonsOnly:bool;dirty:bool;ids:List<int64>;rects:List<m.Rect>;
+}
+pub class Frame {
+    img:image.Image;view:bb.View;owners:List<int64>;surfaces:List<Surface>;
+    base:int64;epoch:int64;pressedSurface:int64;pressedTarget:int64;error:string;
+}
+pub class Hit {
+    surface:int64;x:int64;y:int64;target_id:int64;kind:string;
+}
+
+pub fn Surface(id:int64,w:int64,h:int64)->Surface {
+    if(id<0 || w<1 || h<1 || w>2048 || h>2048){Panic("world_canvas: invalid id or texture size");}
+    return new Surface{id:id,sys:ui.CanvasNew(w,h,1.0,0,"WorldSpace"),texture:image.ImageNew(w,h),
+        center:m.V3(0.0,0.0,0.0),right:m.V3(1.0,0.0,0.0),up:m.V3(0.0,1.0,0.0),
+        width:(w as float64)/100.0,height:(h as float64)/100.0,billboard:false,twoSided:false,
+        radius:0,background:0x131c2b,colorKey: -1,opacity:255,alpha:List.New(),hitAlpha:1,
+        buttonsOnly:true,dirty:true,ids:List.New(),rects:List.New()};
+}
+pub fn Frame(img:image.Image)->Frame {
+    let owners:List<int64> = List.New();
+    if(img.w<1 || img.h<1 || img.w>4096 || img.h>4096){Panic("world_canvas: target size outside 1..4096");}
+    var i:int64=0;
+    while(i<img.w*img.h){owners.Push(0);i+=1;}
+    return new Frame{img:img,view:bb.View(),owners:owners,surfaces:List.New(),
+        base:1,epoch:0,pressedSurface: -1,pressedTarget: -1,error:""};
+}
+
+// A serial plus a 22-bit texel index identifies the exact winning sample.
+// Serials advance only by the number of submitted planes, even on empty frames.
+fn Advance(f:Frame){
+    f.base+=f.surfaces.Len();
+    f.surfaces.Clear();
+    if(f.base>2000000000000){
+        var i:int32=0;
+        while(i<f.owners.Len()){f.owners.Set(i,0);i+=1;}
+        f.base=1;
+    }
+}
+// Rebind on a resolution change without allocating a second large ownership
+// buffer. The old samples become unreachable even if dimensions later repeat.
+pub fn Retarget(f:Frame,img:image.Image)->bool {
+    Advance(f);Cancel(f);f.view.focal=0.0;f.view.w=0;f.view.h=0;
+    if(img.w<1 || img.h<1 || img.w>4096 || img.h>4096 ||
+       img.rgb.Len()!=img.w*img.h*3 || img.depth.Len()!=img.w*img.h){
+        f.error="invalid target";return false;
+    }
+    while(f.owners.Len()<img.w*img.h){f.owners.Push(0);}
+    f.img=img;f.error="";return true;
+}
+fn Prepared(f:Frame,ok:bool)->bool {
+    if(!ok || f.img.w>4096 || f.img.h>4096 || f.owners.Len()<f.img.w*f.img.h){
+        f.view.focal=0.0;f.view.w=0;f.view.h=0;f.error="invalid target or camera";
+        Cancel(f);
+        return false;
+    }
+    f.error="";return true;
+}
+pub fn Begin(f:Frame,cam:scene.Camera)->bool {
+    Advance(f);
+    return Prepared(f,bb.Prepare(f.view,cam,f.img));
+}
+pub fn BeginOrtho(f:Frame,cam:scene.Camera,verticalSize:float64)->bool {
+    Advance(f);
+    return Prepared(f,bb.PrepareOrtho(f.view,cam,f.img,verticalSize));
+}
+
+// Place a real, depth-tested plane at a target pixel rectangle. Camera axes
+// are frozen at begin. Reapply after moving the camera or changing the target.
+pub fn Pin(f:Frame,s:Surface,x:int64,y:int64,w:int64,h:int64,depth:float64)->bool {
+    let v=f.view;
+    if(!(v.focal>0.0 && depth>=v.near && depth<=v.far) ||
+       w<1 || h<1 || w>1000000 || h>1000000 || x< -1000000 || x>1000000 || y< -1000000 || y>1000000){
+        f.error="invalid screen rectangle or depth";return false;
+    }
+    var scale=depth/v.focal;
+    if(v.ortho){scale=1.0/v.focal;}
+    let dx=2*x+w-v.w;let dy=v.h-2*y-h;
+    let u=(dx as float64)*0.5*scale;let t=(dy as float64)*0.5*scale;
+    let px=v.eye.x+v.forward.x*depth+v.right.x*u+v.up.x*t;
+    let py=v.eye.y+v.forward.y*depth+v.right.y*u+v.up.y*t;
+    let pz=v.eye.z+v.forward.z*depth+v.right.z*u+v.up.z*t;
+    let width=(w as float64)*scale;let height=(h as float64)*scale;
+    if(!(Math.Abs(px)<=1000000.0 && Math.Abs(py)<=1000000.0 && Math.Abs(pz)<=1000000.0 &&
+         width>0.0 && height>0.0 && width<=1000000.0 && height<=1000000.0)){
+        f.error="screen rectangle outside world range";return false;
+    }
+    s.center.x=px;s.center.y=py;s.center.z=pz;
+    s.width=width;s.height=height;s.billboard=true;f.error="";return true;
+}
+
+// Redraw static UI only after content changes. Cache the clipped, ordered
+// element bounds for dispatch so labels need not intercept button clicks.
+pub fn Refresh(s:Surface)->int64 {
+    let c=s.background;
+    image.Clear(s.texture,c/65536,c/256%256,c%256);
+    let calls=ui.CanvasRender(s.sys,s.texture);
+    Publish(s);
+    return calls;
+}
+
+// Publish the pointer table only after a complete software draw or a
+// successful hardware readback of this same prepared layout.
+pub fn Publish(s:Surface){
+    s.ids.Clear();s.rects.Clear();
+    var i:int32=0;
+    while(i<s.sys.order.Len()){
+        let id=s.sys.order.Get(i);i+=1;
+        let e=s.sys.elements.Get(id as int32);
+        let r=e.draw_rect;
+        if(e.effect<0 && e.eff_visible && r.w>0.0 && r.h>0.0 && (!s.buttonsOnly || e.kind=="button")){
+            s.ids.Push(id);s.rects.Push(r);
+        }
+    }
+    s.dirty=false;
+}
+
+fn Finite(p:m.Vec3)->bool {
+    return Math.Abs(p.x)<=1000000.0 && Math.Abs(p.y)<=1000000.0 && Math.Abs(p.z)<=1000000.0;
+}
+fn Invalid(f:Frame,why:string)->int64 {f.error=why;return -1;}
+fn Corner(s:Surface,x:int64,y:int64)->bool {
+    let dx=s.radius*2-1-2*Math.Imin(x,s.texture.w-1-x);
+    let dy=s.radius*2-1-2*Math.Imin(y,s.texture.h-1-y);
+    return dx>0 && dy>0 && dx*dx+dy*dy>4*s.radius*s.radius;
+}
+
+// Returns written pixels, 0 if clipped or occluded, -1 on invalid input.
+pub fn Draw(f:Frame,s:Surface)->int64 {
+    return Project(f,s,false);
+}
+// Project an explicitly published texture, including live effects. The
+// caller advances and uploads animation before each desired snapshot.
+pub fn DrawPublished(f:Frame,s:Surface)->int64 {
+    if(s.dirty || s.sys.layout_dirty){return Invalid(f,"publish a complete surface before projection");}
+    return Project(f,s,true);
+}
+fn Project(f:Frame,s:Surface,published:bool)->int64 {
+    f.error="";
+    let v=f.view;let dst=f.img;let src=s.texture;
+    if(!(v.focal>0.0) || dst.w!=v.w || dst.h!=v.h){return Invalid(f,"call begin with a valid camera");}
+    if(s.id<0 || f.surfaces.Len()>=256 || src.w<1 || src.h<1 || src.w>2048 || src.h>2048 ||
+       src.rgb.Len()!=src.w*src.h*3 || src.depth.Len()!=src.w*src.h ||
+       s.radius<0 || s.radius>src.w/2 || s.radius>src.h/2 || s.colorKey< -1 || s.colorKey>16777215 ||
+       s.opacity<0 || s.opacity>255 || s.hitAlpha<1 || s.hitAlpha>256 ||
+       (s.alpha.Len()!=0 && s.alpha.Len()!=src.w*src.h) ||
+       s.background<0 || s.background>16777215 || !Finite(s.center) ||
+       !(s.width>0.0 && s.height>0.0 && s.width<=1000000.0 && s.height<=1000000.0)){
+        return Invalid(f,"invalid surface or frame capacity");
+    }
+    var i:int32=0;
+    while(i<f.surfaces.Len()){
+        if(f.surfaces.Get(i).id==s.id){return Invalid(f,"duplicate surface id in frame");}
+        i+=1;
+    }
+    let rel=m.V3Sub(s.center,v.eye);
+    let cx=m.V3Dot(rel,v.right);let cy=m.V3Dot(rel,v.up);let cz=m.V3Dot(rel,v.forward);
+    var rx=1.0;var ry=0.0;var rz=0.0;
+    var ux=0.0;var uy=1.0;var uz=0.0;
+    if(!s.billboard){
+        if(!Finite(s.right) || !Finite(s.up) || m.V3Len(s.right)<0.000001){
+            return Invalid(f,"invalid plane axes");
+        }
+        let right=m.V3Norm(s.right);
+        let vert=m.V3Sub(s.up,m.V3Scale(right,m.V3Dot(right,s.up)));
+        if(m.V3Len(vert)<0.000001){return Invalid(f,"parallel plane axes");}
+        let up=m.V3Norm(vert);
+        rx=m.V3Dot(right,v.right);ry=m.V3Dot(right,v.up);rz=m.V3Dot(right,v.forward);
+        ux=m.V3Dot(up,v.right);uy=m.V3Dot(up,v.up);uz=m.V3Dot(up,v.forward);
+    }
+    let ticket=(f.base+f.surfaces.Len())*4194304;
+    f.surfaces.Push(s);
+    if(s.opacity==0){return 0;}
+    let fw=v.w as float64;let fh=v.h as float64;
+    let ox=fw*0.5;let oy=fh*0.5;
+    var left=fw;var top=fh;var rightEdge=0.0;var bottom=0.0;
+    var minz=v.far+1.0;var maxz=0.0;
+    i=0;
+    while(i<4){
+        var u= -0.5*s.width;var t=0.5*s.height;
+        if(i%2==1){u+=s.width;}
+        if(i>=2){t-=s.height;}
+        let z=cz+u*rz+t*uz;
+        if(z<minz){minz=z;}if(z>maxz){maxz=z;}
+        if(v.ortho || z>0.0){
+            var divisor=z;
+            if(v.ortho){divisor=1.0;}
+            let sx=ox+(cx+u*rx+t*ux)*v.focal/divisor;
+            let sy=oy-(cy+u*ry+t*uy)*v.focal/divisor;
+            if(sx<left){left=sx;}if(sx>rightEdge){rightEdge=sx;}
+            if(sy<top){top=sy;}if(sy>bottom){bottom=sy;}
+        }
+        i+=1;
+    }
+    if(maxz<v.near || minz>v.far){return 0;}
+    if(!v.ortho && minz<=0.0){left=0.0;top=0.0;rightEdge=fw;bottom=fh;}
+    if(left>=rightEdge || top>=bottom){return 0;}
+    let x0=m.Clampf(left,0.0,fw) as int64;let y0=m.Clampf(top,0.0,fh) as int64;
+    let x1=m.Clampf(rightEdge+1.0,0.0,fw) as int64;let y1=m.Clampf(bottom+1.0,0.0,fh) as int64;
+    if(!published && (s.dirty || s.sys.layout_dirty || ui.CanvasDynamic(s.sys))){Refresh(s);}
+    let masked=s.alpha.Len()>0;
+    // In orthographic mode the ray is parallel to forward. Only its
+    // origin varies across pixels. Z still changes along a tilted plane.
+    var projection=cz;var zx=rz;var zy=uz;
+    if(v.ortho){projection=1.0;zx=0.0;zy=0.0;}
+    var written:int64=0;var y=y0;
+    while(y<y1){
+        let py=(oy-(y as float64)-0.5)/v.focal;
+        let c=ry-py*zx;let d=uy-py*zy;let by=py*projection-cy;
+        var x=x0;
+        while(x<x1){
+            // Inverse projection at the same pixel centers as billboard.draw.
+            let px=((x as float64)+0.5-ox)/v.focal;
+            let a=rx-px*zx;let b=ux-px*zy;let bx=px*projection-cx;
+            let det=a*d-b*c;
+            if(det>0.000000001 || (s.twoSided && det< -0.000000001)){
+                let u=(bx*d-by*b)/det;let t=(by*a-bx*c)/det;
+                let z=cz+u*rz+t*uz;
+                let su=0.5+u/s.width;let sv=0.5-t/s.height;
+                if(z>=v.near && z<=v.far && su>=0.0 && su<1.0 && sv>=0.0 && sv<1.0){
+                    let ix=(y*v.w+x) as int32;let depth=1.0/z;
+                    let old=dst.depth.Get(ix);
+                    if(old==1.0 || depth>old){
+                        let fx=su*(src.w as float64);let fy=sv*(src.h as float64);
+                        let tx=fx as int64;let ty=fy as int64;
+                        if(s.radius==0 || !Corner(s,tx,ty)){
+                            let pixel=ty*src.w+tx;let k=(pixel*3) as int32;
+                            let red=src.rgb.Get(k);let green=src.rgb.Get(k+1);let blue=src.rgb.Get(k+2);
+                            if(s.colorKey<0 || red*65536+green*256+blue!=s.colorKey){
+                                var coverage=s.opacity;
+                                if(masked){coverage=(coverage*image.ClampByte(s.alpha.Get(pixel as int32))+127)/255;}
+                                if(coverage>0){
+                                    if(coverage==255){image.Plot(dst,x,y,red,green,blue);}
+                                    else{image.Blend(dst,x,y,red,green,blue,coverage);}
+                                    if(depth==1.0){dst.depth.Set(ix,1.0000000000000002);}
+                                    else{dst.depth.Set(ix,depth);}
+                                    if(coverage>=s.hitAlpha){f.owners.Set(ix,ticket+pixel);}
+                                    written+=1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            x+=1;
+        }
+        y+=1;
+    }
+    return written;
+}
+
+fn Hit(f:Frame,p:event.Pointer)->Hit {
+    let h=new Hit{surface: -1,x: -1,y: -1,target_id: -1,kind:"none"};
+    if(p.x<0 || p.y<0 || p.x>=f.view.w || p.y>=f.view.h){return h;}
+    let ix=(p.y*f.view.w+p.x) as int32;
+    let token=f.owners.Get(ix);
+    let slot=token/4194304-f.base;
+    if(slot<0 || slot>=f.surfaces.Len()){return h;}
+    let s=f.surfaces.Get(slot as int32);
+    let local=token%4194304;
+    h.surface=s.id;h.x=local%s.texture.w;h.y=local/s.texture.w;
+    let e=event.Dispatch(event.PointerNew(h.x,h.y,p.down,p.pressed,p.released),s.ids,s.rects);
+    h.target_id=e.target_id;h.kind=e.kind;
+    return h;
+}
+
+pub fn Pick(f:Frame,x:int64,y:int64)->Hit {
+    return Hit(f,event.PointerNew(x,y,false,false,false));
+}
+pub fn Cancel(f:Frame){
+    f.epoch+=1;
+    f.pressedSurface= -1;f.pressedTarget= -1;
+}
+pub fn Route(f:Frame,p:event.Pointer)->Hit {
+    let h=Hit(f,p);
+    if(p.pressed){
+        f.pressedSurface=h.surface;f.pressedTarget=h.target_id;
+    }else{
+        if((p.down || p.released) && (h.surface!=f.pressedSurface || h.target_id!=f.pressedTarget)){
+            h.kind="none";h.target_id= -1;
+        }
+        if(p.released){f.pressedSurface= -1;f.pressedTarget= -1;}
+    }
+    return h;
+}

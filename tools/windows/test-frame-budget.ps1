@@ -30,7 +30,7 @@ $temp=[IO.Directory]::CreateTempSubdirectory('be-gpu-frames-')
 $stage=$temp.FullName
 try {
     Copy-Item -LiteralPath "$root/wang.toml","$root/src" -Destination $stage -Recurse
-    $entry="$stage/src/windows_player.wang"
+    $entry="$stage/src/WindowsPlayer.wang"
     & "$root/tools/stage-game.ps1" -Project $Project -Stage $stage -Entry $entry -Speed $settings.speed
     $asset=@{BaseScene="$stage/base.bemesh";BaseTexture="$stage/base.betex";BaseAudio="$stage/base.beaudio";IconDir="$stage/icons"}
     & "$root/tools/icon.ps1" -Svg "$Project/assets/icon.svg" -OutDir $asset.IconDir

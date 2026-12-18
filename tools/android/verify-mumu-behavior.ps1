@@ -15,7 +15,7 @@ Copy-Item -LiteralPath "$root/wang.toml" -Destination $stage
 Copy-Item -LiteralPath "$root/src" -Destination $stage -Recurse
 $doc = & "$root/tools/read-scene.ps1" -Scene "$root/assets/behavior.scene.json"
 $rows = foreach ($value in $doc.behavior) { "    words.Push($([int]$value).0);" }
-$scene="$stage/src/player_scene.wang"
+$scene="$stage/src/PlayerScene.wang"
 (Get-Content -LiteralPath $scene -Raw).Replace('    return words;', ($rows -join [char]10) + [char]10 + '    return words;') |
     Set-Content -LiteralPath $scene -Encoding utf8NoBOM
 function Send-Root([string]$Version) {
@@ -38,7 +38,7 @@ foreach ($mode in 'bundle','independent') {
     $bundle = $mode -eq 'bundle'
     $source = if ($bundle) { "$fixture/feed" } else { "$fixture/single" }
     $index = if ($bundle) { 'bundle.txt' } else { 'scene.txt' }
-    & "$root/tools/pack-apk.wang.ps1" -Entry "$stage/src/player_geometry.wang" -Package $name -OutDir $out -PublicKey "$fixture/public.der" -DevelopmentFeed -Bundle:$bundle
+    & "$root/tools/pack-apk.wang.ps1" -Entry "$stage/src/PlayerGeometry.wang" -Package $name -OutDir $out -PublicKey "$fixture/public.der" -DevelopmentFeed -Bundle:$bundle
     & "$PSScriptRoot/verify-mumu.ps1" -Manager $Manager -Instance $Instance -Adb $Adb -Package $package -Apk "$out/blackengine-game-dev.apk" -EvidenceDir $out
     . "$PSScriptRoot/tests/mumu-helpers.ps1"
     try {

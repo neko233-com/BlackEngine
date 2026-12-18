@@ -7,17 +7,17 @@
 
 | 文件 | 角色 |
 |---|---|
-| `src/web/local_storage.wang` | 纯 Wang 确定性键值存储门面；显式 `LocalStore` 状态，无全局 |
-| `src/web/ws_bridge.wang` | 纯 Wang WebSocket 消息层；显式 `WebSocketState` + 队列，纯 `(state, input)` 转移 |
-| `tests/web_bridge.test.wang` | 7 个 `@test`，解释器 + native 双跑 |
+| `src/web/LocalStorage.wang` | 纯 Wang 确定性键值存储门面；显式 `LocalStore` 状态，无全局 |
+| `src/web/WsBridge.wang` | 纯 Wang WebSocket 消息层；显式 `WebSocketState` + 队列，纯 `(state, input)` 转移 |
+| `tests/WebBridge.test.wang` | 7 个 `@test`，解释器 + native 双跑 |
 | `web/bridge.mjs` | Node/浏览器桥接骨架；导出与 Wang 对齐的确定性编解码；无浏览器 SKIP |
 
 **公开 API 全部 PascalCase**（Java/C# 风格），内部实现保留 snake_case 辅助函数：
 
-- `local_storage.wang`：`LocalStorageNew` / `LocalStorageGet` / `LocalStorageSet` /
+- `LocalStorage.wang`：`LocalStorageNew` / `LocalStorageGet` / `LocalStorageSet` /
   `LocalStorageRemove` / `LocalStorageKeys` / `LocalStorageClear` / `LocalStorageSize` /
   `LocalStorageToText` / `LocalStorageFromText`（结果类型 `LocalStore`、`StorageGet`）。
-- `ws_bridge.wang`：`WebSocketNew` / `WebSocketConnect` / `WebsocketConnect`（同义别名）/
+- `WsBridge.wang`：`WebSocketNew` / `WebSocketConnect` / `WebsocketConnect`（同义别名）/
   `WebSocketSend` / `WebSocketQueue` / `WebSocketPoll` / `WebSocketDrain` /
   `WebSocketDisconnect` / `WebSocketReconnect` / `BridgeEncode` / `BridgeDecode` /
   `BridgeCapability` / `WebSocketUnsupportedReason`（结果类型 `WebSocketState`、
@@ -58,10 +58,10 @@
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\web\local_storage.wang
-& $w check src\web\ws_bridge.wang
-& $w test tests\web_bridge.test.wang -j 1
-& $w test tests\web_bridge.test.wang -j 1 --native
+& $w check src\web\LocalStorage.wang
+& $w check src\web\WsBridge.wang
+& $w test tests\WebBridge.test.wang -j 1
+& $w test tests\WebBridge.test.wang -j 1 --native
 node --check web\bridge.mjs
 node web\bridge.mjs
 ```
@@ -69,8 +69,8 @@ node web\bridge.mjs
 实测输出：
 
 ```
-check src\web\local_storage.wang: ok: 1 module(s), 13 function(s), 2 struct(s)   [exit 0]
-check src\web\ws_bridge.wang:      ok: 1 module(s), 13 function(s), 3 struct(s)   [exit 0]
+check src\web\LocalStorage.wang: ok: 1 module(s), 13 function(s), 2 struct(s)   [exit 0]
+check src\web\WsBridge.wang:      ok: 1 module(s), 13 function(s), 3 struct(s)   [exit 0]
 interpreter: 7 passed, 0 skipped, 0 failed, 7 total                              [exit 0]
 native:      7 passed, 0 failed, 0 unsupported, 1 file(s)                        [exit 0]
 node --check web\bridge.mjs: exit 0

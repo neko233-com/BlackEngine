@@ -1,10 +1,10 @@
 # CPU 电影镜头轨
 
-[cinematic.wang](../src/render/cinematic.wang) 以绝对毫秒采样镜头，在现有 [CPU 管线](../src/render/pipeline.wang) 上渲染 `scene.Scene`。调用者决定每帧的时间。暂停、倒放或跳转无需补跑中间帧。场景中角色与灯光的动画需要由调用者同步采样。
+[Cinematic.wang](../src/render/Cinematic.wang) 以绝对毫秒采样镜头，在现有 [CPU 管线](../src/render/Pipeline.wang) 上渲染 `scene.Scene`。调用者决定每帧的时间。暂停、倒放或跳转无需补跑中间帧。场景中角色与灯光的动画需要由调用者同步采样。
 
 ## 使用
 
-在 `src/tools/` 下引入 `../render/cinematic.wang`、`../core/bmath.wang` 并分别命名为 `film` 和 `m`。以下代码使用已有场景 `sc` 与时间轴状态 `state`。
+在 `src/tools/` 下引入 `../render/Cinematic.wang`、`../core/Bmath.wang` 并分别命名为 `film` 和 `m`。以下代码使用已有场景 `sc` 与时间轴状态 `state`。
 
 ```wang
 let r=film.create(320,180);
@@ -25,12 +25,12 @@ Assert(film.add(r,reverse));
 if !film.render_timeline(r,sc,state) { Panic(r.error); }
 ```
 
-只在初始化时创建 `Rig`、添加关键帧。每次刷新可调用 `render_timeline` 或 `film.render(r,sc,ms)`，成功后读取 `r.output`。时间轴接口只读取 [TimelineState](../src/animation/timeline.wang) 的 `time_ms`，由宿主调用 `TimelineAdvance` 控制速度、方向和循环。只需相机时调用 `film.seek(r,ms)`，读取 `r.camera`。若宿主自行渲染，可先定位，再把同一相机下的 RGB8 和深度写入 `r.raw`，最后调用 `film.develop(r)`。函数返回 `false` 时读取 `r.error`。
+只在初始化时创建 `Rig`、添加关键帧。每次刷新可调用 `render_timeline` 或 `film.render(r,sc,ms)`，成功后读取 `r.output`。时间轴接口只读取 [TimelineState](../src/animation/Timeline.wang) 的 `time_ms`，由宿主调用 `TimelineAdvance` 控制速度、方向和循环。只需相机时调用 `film.seek(r,ms)`，读取 `r.camera`。若宿主自行渲染，可先定位，再把同一相机下的 RGB8 和深度写入 `r.raw`，最后调用 `film.develop(r)`。函数返回 `false` 时读取 `r.error`。
 
 - 关键帧在 0 至 86,400,000 毫秒内严格递增，最多 4096 个。`add` 复制位置、目标与镜头参数。改动原对象不影响已添加的镜头。时间早于首帧或晚于尾帧时保持端点，负时间被拒绝。
 - 相机向上为世界 Y，坐标绝对值不超过 100000，位置与目标的水平距离须大于 0.0001。默认使用按时间加权的三次 Hermite 曲线，镜头参数平滑缓入缓出。起点键设置 `smooth=false` 可使该段线性插值。目标键设置 `cut=true` 后，前一帧一直保持到切点，切点处直接切换，不跨切点取切线。曲线经过垂直或退化视角时定位失败。
 - 感光面宽 36 mm。`focal` 取 8 至 300 mm，默认 35 mm。`set_fov(key,degrees,width/height,horizontal)` 以度为单位，宽高比用浮点数。水平模式传 `true`，垂直模式传 `false`，换算超出焦距范围时返回 `false`。相机最终使用完整渲染目标的垂直视场角。
-- 每个场景单位按一米计算，`focus` 为沿视轴的对焦距离，范围 0.5 至 100000 米，默认取相机到目标的距离。`aperture` 为光圈值 f/0.7 至 f/32，传 0 关闭景深，插值使用光圈值的倒数。`ev` 在 −8 至 +8 档内，用 `2^(ev/2.2)` 近似调整 RGB8 亮度。若启用 `r.useVolume`，景深和曝光后继续执行 [后处理](../src/render/post_volume.wang)，参数由 `r.volume` 提供。
+- 每个场景单位按一米计算，`focus` 为沿视轴的对焦距离，范围 0.5 至 100000 米，默认取相机到目标的距离。`aperture` 为光圈值 f/0.7 至 f/32，传 0 关闭景深，插值使用光圈值的倒数。`ev` 在 −8 至 +8 档内，用 `2^(ev/2.2)` 近似调整 RGB8 亮度。若启用 `r.useVolume`，景深和曝光后继续执行 [后处理](../src/render/PostVolume.wang)，参数由 `r.volume` 提供。
 - `aspect=0.0` 保留全幅，0.5 至 4.0 之间的比例会加上下或左右黑边。`guides=true` 在有效画面内绘制 90% 动作区与 80% 标题区，直接写入输出，交付成片时应关闭。黑边和安全线只改颜色。
 
 ## 成本与边界
@@ -41,20 +41,20 @@ if !film.render_timeline(r,sc,state) { Panic(r.error); }
 
 ## 验收
 
-在仓库根目录用 PowerShell 7.7+ 执行。[测试](../tests/cinematic.test.wang) 覆盖视场角、切点、逆向定位、无效轨道、深度、曝光、画幅与重复渲染摘要。[单帧工具](../src/tools/cinematic_frame.wang) 使用同一组中庭网格，2500 毫秒处切换镜头，输出像素绘制计数与最终图像摘要。
+在仓库根目录用 PowerShell 7.7+ 执行。[测试](../tests/Cinematic.test.wang) 覆盖视场角、切点、逆向定位、无效轨道、深度、曝光、画幅与重复渲染摘要。[单帧工具](../src/tools/CinematicFrame.wang) 使用同一组中庭网格，2500 毫秒处切换镜头，输出像素绘制计数与最终图像摘要。
 
 ```powershell
 #requires -Version 7.7
 $ErrorActionPreference = 'Stop'
 . ./scripts/guard.ps1
 $wang = Get-Wang
-Invoke-BeProcess $wang @('test','tests/cinematic.test.wang','--strict') 120
-Invoke-BeProcess $wang @('test','tests/cinematic.test.wang','--strict','--native') 120
+Invoke-BeProcess $wang @('test','tests/Cinematic.test.wang','--strict') 120
+Invoke-BeProcess $wang @('test','tests/Cinematic.test.wang','--strict','--native') 120
 $run = New-BeRunCache
 try {
     $bin = Join-Path $run.FullName 'bin'
     Invoke-BeProcess $wang @(
-        'build-bin','src/tools/cinematic_frame.wang','--backend','native','--no-plugins','-o',$bin
+        'build-bin','src/tools/CinematicFrame.wang','--backend','native','--no-plugins','-o',$bin
     ) 300
     $exe = @(Get-ChildItem -LiteralPath $bin -File -Filter '*.exe')
     if ($exe.Count -ne 1) { throw 'Expected one native frame executable' }
@@ -68,7 +68,7 @@ try {
 
 ## 连续运动镜头基准
 
-[cinematic_bench.wang](../src/tools/cinematic_bench.wang) 用同一台相机沿 0 至 4000 毫秒的路径横移、推拉和转移焦点。画幅固定为 640×360、2.39 遮幅，场景包含地板、两列方柱和金字塔，关闭阴影与安全线。四组共用场景、颜色与深度缓冲、后处理工作图。每组预热两帧后从头采样，全程不等待垂直同步，不打开窗口，不编码图像。
+[CinematicBench.wang](../src/tools/CinematicBench.wang) 用同一台相机沿 0 至 4000 毫秒的路径横移、推拉和转移焦点。画幅固定为 640×360、2.39 遮幅，场景包含地板、两列方柱和金字塔，关闭阴影与安全线。四组共用场景、颜色与深度缓冲、后处理工作图。每组预热两帧后从头采样，全程不等待垂直同步，不打开窗口，不编码图像。
 
 | JSON 字段 | 景深 | 泛光与暗角 |
 | --- | --- | --- |
@@ -88,7 +88,7 @@ $run = New-BeRunCache
 try {
     $bin = Join-Path $run.FullName 'bin'
     Invoke-BeProcess $wang @(
-        'build-bin','src/tools/cinematic_bench.wang','--backend','native','--no-plugins','-o',$bin
+        'build-bin','src/tools/CinematicBench.wang','--backend','native','--no-plugins','-o',$bin
     ) 300
     $exe = @(Get-ChildItem -LiteralPath $bin -File -Filter '*.exe')
     if ($exe.Count -ne 1) { throw 'Expected one benchmark executable' }

@@ -1,0 +1,384 @@
+// HWND input for the disposable editor only. Never move the desktop cursor.
+// Run once per stage so loading preferences cannot reuse an in-memory model.
+import gui;
+import "../src/Host.wang" as host;
+import "../src/Project.wang" as project;
+import "../src/Workspace.wang" as editor;
+import "../src/LayoutSession.wang" as panels;
+import "../src/Layouts.wang" as sizes;
+@Version("1")
+
+fn User(name:string)->ptr{return Ptr.Resolve("user32.dll",name);}
+fn Pump(s:editor.State,v:gui.Ui){
+    gui.poll(v);Assert(!v.close);
+    editor.Event(s,v);editor.Tick(s,v,false);
+    Assert(!host.Running(s.task) && !s.duo_running && !s.duo_request);
+    Assert(!s.view.drag && !s.box.active);
+    if(v.dirty){editor.Draw(s,v);}
+}
+fn Resize(s:editor.State,v:gui.Ui,w:int64,h:int64){
+    let r=Ptr.Alloc(16);
+    Assert(Ptr.CallI32(User("GetWindowRect"),v.host.hwnd,r)!=0);
+    let width=Ptr.LoadI32(Ptr.Add(r,8))-Ptr.LoadI32(r)+w-v.width;
+    let height=Ptr.LoadI32(Ptr.Add(r,12))-Ptr.LoadI32(Ptr.Add(r,4))+h-v.height;
+    Ptr.Free(r);
+    Assert(Ptr.CallI32(User("SetWindowPos"),v.host.hwnd,0,0,0,width,height,22)!=0);
+    Pump(s,v);AssertEq(v.width,w);AssertEq(v.height,h);
+}
+fn Send(s:editor.State,v:gui.Ui,msg:int64,wp:int64,lp:int64){
+    let prior=Ptr.Alloc(256);let keys=Ptr.Alloc(256);
+    Assert(Ptr.CallI32(User("GetKeyboardState"),prior)!=0);
+    if(msg==513 || msg==512){Ptr.StoreI32(Ptr.Add(keys,1),128);}
+    Assert(Ptr.CallI32(User("PostMessageW"),v.host.hwnd,msg,wp,lp)!=0);
+    // SetCapture can synthesize a physical mouse move. Bound the test move
+    // with a WM_NULL so wang-gui cannot coalesce it into a later sample.
+    if(msg==512){Assert(Ptr.CallI32(User("PostMessageW"),v.host.hwnd,0,0,0)!=0);}
+    var seen=false;var i:int64=0;
+    while(i<80 && !seen){
+        Assert(Ptr.CallI32(User("SetKeyboardState"),keys)!=0);
+        Pump(s,v);
+        Assert(Ptr.CallI32(User("SetKeyboardState"),prior)!=0);
+        seen=v.key==msg || (msg==256 && v.key==wp);
+        if(msg==512 && seen){seen=((v.host.x+65536)%65536+((v.host.y+65536)%65536)*65536)==lp;}
+        i+=1;
+    }
+    Ptr.Free(prior);Ptr.Free(keys);
+    if(!seen){Panic("Missing HWND message "+ToString(msg)+" "+ToString(wp));}
+}
+fn Find(v:gui.Ui,id:string)->gui.Hit{
+    var i=v.hits.Len()-1;
+    while(i>=0 && v.hits.Get(i).id!=id){i-=1;}
+    if(i<0){Panic("Missing hit "+id);}
+    let r=v.hits.Get(i);
+    Assert(r.x>=0 && r.y>=0 && r.x+r.w<=v.width && r.y+r.h<=v.height);
+    return r;
+}
+fn Idle(s:editor.State,v:gui.Ui){
+    Assert(!s.resizing && !v.host.drag_samples && Ptr.CallI64(User("GetCapture"))==0);
+}
+fn Mouse(s:editor.State,v:gui.Ui,msg:int64,x:int64,y:int64){
+    var buttons:int64=1;
+    if(msg==514){buttons=0;}
+    Send(s,v,msg,buttons,(x+65536)%65536+((y+65536)%65536)*65536);
+    if(v.host.x!=x || v.host.y!=y){Panic("Wrong event coordinates for "+ToString(msg)+": "+ToString(v.host.x)+","+ToString(v.host.y)+" instead of "+ToString(x)+","+ToString(y));}
+}
+fn Click(s:editor.State,v:gui.Ui,id:string){
+    let r=Find(v,id);
+    Mouse(s,v,513,r.x+r.w/2,r.y+r.h/2);
+    AssertEq(v.target,id);Idle(s,v);
+    // A normal button releases without pointer capture. wang-gui dispatches
+    // Up to the HWND but only surfaces 514 to the editor during a drag.
+    Assert(Ptr.CallI32(User("PostMessageW"),v.host.hwnd,514,0,v.host.x+v.host.y*65536)!=0);
+}
+fn WindowAction(s:editor.State,v:gui.Ui,name:string){
+    Click(s,v,"menu:Window");AssertEq(s.kind,"Commands");
+    var i:int32=0;
+    while(i<s.tools.actions.Len() && s.tools.actions.Get(i)!=name){i+=1;}
+    Assert(i<s.tools.actions.Len());
+    Click(s,v,"pick"+ToString(i));
+}
+fn Select(s:editor.State,v:gui.Ui,which:int64){
+    Io.Println("Select row "+ToString(which));
+    Click(s,v,"Layout");AssertEq(s.kind,"Layout");AssertEq(s.picker.index.Len(),11);
+    if(which==3){
+        // Keyboard navigation must follow the visible search results.
+        Send(s,v,258,73,1);Send(s,v,258,110,1);Send(s,v,258,115,1);
+        AssertEq(s.picker.query,"Ins");AssertEq(s.picker.index.Len(),1);
+        AssertEq(s.picker.index.Get(0),which);
+        Send(s,v,256,13,1);
+    }else{Click(s,v,"pick"+ToString(which));}
+    if(which>=4 && which<=6 && !sizes.Filled(s.layout.book,which-3)){
+        AssertEq(s.kind,"Layout");Send(s,v,256,27,1);
+    }
+    AssertEq(s.kind,"");
+}
+fn Size(s:editor.State,v:gui.Ui,id:string)->int64{
+    if(id=="ResizeLeft" || id=="ResizeMiddle"){return editor.HierarchyWidth(s,v);}
+    if(id=="ResizeRight"){return editor.InspectorWidth(s,v);}
+    return editor.DockHeight(s,v);
+}
+fn Signature(s:editor.State,v:gui.Ui)->string{
+    return ToString(editor.HierarchyWidth(s,v))+" "+ToString(editor.InspectorWidth(s,v))+" "+ToString(editor.DockHeight(s,v));
+}
+fn Capture(s:editor.State,v:gui.Ui,out:string,name:string){
+    if(name!="boundary"){Assert(v.width>=1920 && v.height>=1080);}
+    v.capture_path=out+"/"+name+".bmp";editor.Draw(s,v);
+    Io.Println("GPU "+name+" "+ToString(v.width)+" "+ToString(v.height)+" "+Signature(s,v));
+}
+fn Divider(s:editor.State,v:gui.Ui,msg:int64,id:string,pixels:int64){
+    if(id=="ResizeLeft"){Mouse(s,v,msg,pixels,175);}
+    else if(id=="ResizeMiddle"){Mouse(s,v,msg,editor.SceneWidth(s,v)+4+pixels,175);}
+    else if(id=="ResizeRight"){Mouse(s,v,msg,v.width-pixels-2,175);}
+    else{Mouse(s,v,msg,140,v.height-pixels);}
+}
+fn Drag(s:editor.State,v:gui.Ui,id:string,preview:int64,release:int64,mode:string){
+    Io.Println(id+" "+mode+" from "+Signature(s,v));
+    Idle(s,v);
+    let before=Signature(s,v);
+    let edge=Find(v,id);
+    var expected:int64=1;
+    if(id=="ResizeDock"){expected=2;}
+    AssertEq(gui.resize_hint(v.zones,v.hits,edge.x+2,edge.y+2),expected);
+    Divider(s,v,513,id,Size(s,v,id));
+    AssertEq(v.target,id);Assert(s.resizing && v.host.drag_samples);
+    Assert(Ptr.CallPtr(User("GetCapture"))==v.host.hwnd);
+    Divider(s,v,512,id,preview);
+    if(!s.resizing){Panic("Drag cancelled: foreground="+ToString(Ptr.CallPtr(User("GetForegroundWindow"))==v.host.hwnd)+" size="+Signature(s,v));}
+    AssertEq(Size(s,v,id),preview);Assert(s.resizing);
+    if(mode=="Esc"){Send(s,v,256,27,1);}
+    else if(mode=="Lost"){Assert(Ptr.CallI32(User("ReleaseCapture"))!=0);Pump(s,v);}
+    else if(mode=="Window"){
+        let w=v.width;let h=v.height;
+        Resize(s,v,w+47,h+52);Idle(s,v);
+        Resize(s,v,w,h);
+    }
+    else if(mode=="Outside"){
+        Divider(s,v,514,id,-11);
+        AssertEq(Size(s,v,id),194);
+    }
+    else{
+        // No second move before Up. The release, not the preview, wins.
+        Assert(preview!=release);Divider(s,v,514,id,release);
+        AssertEq(Size(s,v,id),release);
+    }
+    Idle(s,v);
+    if(mode!="Commit" && mode!="Outside"){AssertEq(Signature(s,v),before);}
+}
+fn Custom(s:editor.State,v:gui.Ui){
+    // Always scale the original Full HD client pixels, rounding half up.
+    AssertEq(editor.HierarchyWidth(s,v),(420*v.width+960)/1920);
+    AssertEq(editor.InspectorWidth(s,v),(547*v.width+960)/1920);
+    AssertEq(editor.DockHeight(s,v),(348*v.height+540)/1080);
+}
+fn Lens(s:editor.State,v:gui.Ui,out:string,index:int64,name:string)->float64{
+    Click(s,v,"Lens");
+    Assert(s.kind=="Lens" && s.picker.index.Len()==3);
+    AssertEq(s.picker.active,s.view.lensMode);
+    Click(s,v,"pick"+ToString(index));
+    Assert(s.kind=="" && !s.game && s.view.perspective && s.view.lensMode==index);
+    Capture(s,v,out,name);
+    return s.view.camera.eye.f;
+}
+fn Grid(s:editor.State,v:gui.Ui,out:string,enabled:bool,name:string){
+    Click(s,v,"Gizmos");
+    var options:int32=3;
+    if(s.p.demo=="demo3d"){options=4;}
+    Assert(s.kind=="Gizmos" && s.picker.index.Len()==options);
+    Click(s,v,"pick0");
+    Assert(s.kind=="" && !s.game && s.view.gridVisible==enabled);
+    Assert(!s.view.labelsVisible && s.view.perspective && s.view.lensMode==0);
+    Capture(s,v,out,name);
+}
+fn DockTabs(s:editor.State,v:gui.Ui,out:string,name:string){
+    let before=Signature(s,v);
+    let assets=Find(v,"Project");
+    let console=Find(v,"Console");
+    let menu=Find(v,"menu:Dock");
+    Assert(assets.y==console.y && console.y==menu.y);
+    Assert(assets.x+assets.w<=console.x && console.x+console.w<=menu.x);
+    Assert(menu.x+menu.w<=v.width-editor.InspectorWidth(s,v)-4);
+    Assert(assets.w>=80 && console.w>=80);
+    Click(s,v,"Console");Assert(!s.browsing && !s.agent && s.current=="");
+    Click(s,v,"menu:Dock");AssertEq(s.tools.actions.Get(3),"Agent");
+    AssertEq(s.tools.actions.Get(4),"BindIDE");AssertEq(s.tools.actions.Get(5),"Identity");
+    Click(s,v,"pick3");Assert(s.agent && !s.browsing);
+    let copy=Find(v,"Copy");let agent=Find(v,"Agent");
+    Assert(copy.y>=agent.y+agent.h || copy.x>=agent.x+agent.w);
+    Click(s,v,"menu:Dock");AssertEq(s.tools.actions.Get(2),"Performance");
+    Click(s,v,"pick2");let perf=Find(v,"Performance");
+    Assert(perf.x+perf.w<=menu.x);
+    Assert(!s.browsing && !s.agent && s.current=="@performance" && s.perf.count==0);
+    let panel=Find(v,"Perf:Panel");
+    Assert(panel.x>=assets.x && panel.y>=perf.y+perf.h && panel.x+panel.w<=v.width-editor.InspectorWidth(s,v));
+    Io.Println("Perf tab "+name+" "+ToString(perf.x)+" "+ToString(perf.y)+" "+ToString(perf.w)+" "+ToString(perf.h));
+    Capture(s,v,out,name);
+    Click(s,v,"Project");Assert(s.browsing && !s.agent && s.current=="");
+    AssertEq(Signature(s,v),before);
+}
+fn SplitFrame(s:editor.State,v:gui.Ui,out:string,name:string){
+    Assert(sizes.Split(s.layout.book));
+    Assert(s.browsing && !s.game && !s.wide);
+    let scene=Find(v,"Scene");
+    let game=Find(v,"Game");
+    let tree=Find(v,"Fold");
+    let assets=Find(v,"Project");
+    let inspector=Find(v,"FoldTransform");
+    Assert(scene.y+scene.h<game.y && game.y>=250 && game.y<v.height-140);
+    Assert(scene.x+scene.w<=tree.x && game.x+game.w<=tree.x);
+    Assert(tree.x+tree.w<=assets.x && assets.x+assets.w<=inspector.x);
+    Assert(assets.y<game.y && inspector.y<game.y);
+    Io.Println("Split regions "+ToString(tree.x)+" "+ToString(assets.x)+" "+ToString(inspector.x)+" "+ToString(game.y));
+    Capture(s,v,out,name);
+}
+fn SplitWorkspace(s:editor.State,v:gui.Ui,out:string){
+    AssertEq(Signature(s,v),"352 428 528");
+    AssertEq(editor.SceneWidth(s,v),834);
+    SplitFrame(s,v,out,"split");
+    Assert(s.browser_view.single && s.view.tool=="Move");
+    let original=s.p.scene.text;
+    Click(s,v,"Orient:Lock");Assert(s.view.rotationLocked);
+    Click(s,v,"Orient:Lock");Assert(!s.view.rotationLocked);
+    Click(s,v,"Orient:Cube");Assert(!s.view.perspective);
+    Click(s,v,"Orient:Cube");Assert(s.view.perspective);
+    Click(s,v,"SnapRotate");Assert(s.kind=="Snap" && s.snapMenu.actions.Len()==6);
+    Send(s,v,256,27,1);AssertEq(s.kind,"");
+    Click(s,v,"SceneGrid");Assert(!s.view.gridVisible);
+    Click(s,v,"SceneGrid");Assert(s.view.gridVisible);
+    AssertEq(s.p.scene.text,original);
+    Click(s,v,"menu:File");Send(s,v,256,39,1);AssertEq(s.menuHeading,"menu:Edit");
+    Send(s,v,256,27,1);AssertEq(s.menuHeading,"");
+    Click(s,v,"InspectorTab");Click(s,v,"InspectorTab");AssertEq(s.panelMax,"Inspector");
+    Send(s,v,256,27,1);AssertEq(s.panelMax,"");
+    Assert(s.view.perspective && s.view.lensMode==0 && s.view.camera.eye.f>0.0);
+    let initial=s.view.camera.eye.f;
+    Click(s,v,"Game");Assert(s.game && !s.wide);
+    Click(s,v,"Scene");Assert(!s.game && !s.wide);
+    Assert(s.view.lensMode==0 && s.view.gridVisible);
+    let natural=Lens(s,v,out,0,"natural");
+    AssertEq(natural,initial);
+    let tele=Lens(s,v,out,1,"tele");
+    let classic=Lens(s,v,out,2,"classic");
+    Assert(tele>natural && natural>classic && classic>0.0);
+    Assert(Lens(s,v,out,0,"returned")==natural);
+    Grid(s,v,out,false,"hidden");
+    Grid(s,v,out,true,"grid");
+    let wasFolded=s.folded;
+    Click(s,v,"Fold");Assert(s.folded!=wasFolded);
+    Click(s,v,"Fold");Assert(s.folded==wasFolded);
+    DockTabs(s,v,out,"splitperf");
+    Select(s,v,0);Assert(!sizes.Split(s.layout.book));
+    Select(s,v,10);Assert(sizes.Split(s.layout.book));
+    Select(s,v,0);Assert(!sizes.Split(s.layout.book));
+}
+fn Create(s:editor.State,v:gui.Ui,out:string){
+    Drag(s,v,"ResizeMiddle",310,330,"Esc");
+    Drag(s,v,"ResizeMiddle",301,328,"Commit");
+    AssertEq(editor.SceneWidth(s,v),834);
+    Select(s,v,9);Select(s,v,10);Select(s,v,6);
+    AssertEq(editor.HierarchyWidth(s,v),328);
+    Click(s,v,"Layout");Send(s,v,256,36,1);
+    for k in 0..6{Send(s,v,256,40,1);}
+    Send(s,v,256,46,1);AssertEq(s.kind,"LayoutDelete");
+    Click(s,v,"pick1");AssertEq(s.kind,"Layout");
+    Assert(!sizes.Filled(s.layout.book,3));Click(s,v,"pick10");
+    SplitWorkspace(s,v,out);
+    let original=Signature(s,v);
+    AssertEq(original,"361 450 409");
+    let stale=panels.Open(s.p.root);
+    Capture(s,v,out,"default");
+    DockTabs(s,v,out,"classicperf");
+    Select(s,v,4);AssertEq(Signature(s,v),original);
+    Select(s,v,5);AssertEq(Signature(s,v),original);
+    Select(s,v,6);AssertEq(Signature(s,v),original);
+    // Signed -11 must clamp to the minimum, not wrap to a huge width.
+    Drag(s,v,"ResizeLeft",351,0,"Outside");
+    Drag(s,v,"ResizeLeft",347,420,"Commit");
+    Drag(s,v,"ResizeRight",475,547,"Commit");
+    Drag(s,v,"ResizeDock",474,348,"Commit");
+    AssertEq(Signature(s,v),"420 547 348");
+    Capture(s,v,out,"custom");
+    Click(s,v,"Layout");AssertEq(s.kind,"Layout");
+    Capture(s,v,out,"menu");
+    AssertEq(v.zones.Len(),0);
+    Send(s,v,256,27,1);AssertEq(s.kind,"");Custom(s,v);
+    Select(s,v,7);
+    Assert(panels.Choose(stale,2));
+    Assert(panels.Persist(stale,s.p.root,false,"saved").Contains("session only"));
+    AssertEq(panels.Open(s.p.root).saved,s.layout.saved);
+    WindowAction(s,v,"Layout");AssertEq(s.kind,"Layout");
+    Send(s,v,256,40,1);Send(s,v,256,13,1);AssertEq(s.kind,"");
+    let scene=Signature(s,v);AssertEq(scene,"269 320 227");
+    Select(s,v,8);
+    Select(s,v,2);let review=Signature(s,v);AssertEq(review,"307 384 540");
+    Capture(s,v,out,"review");
+    Select(s,v,9);
+    Select(s,v,0);Select(s,v,6);AssertEq(Signature(s,v),review);
+    Select(s,v,3);let inspect=Signature(s,v);AssertEq(inspect,"307 614 292");
+    Capture(s,v,out,"inspect");
+    Select(s,v,9);
+    Select(s,v,0);AssertEq(Signature(s,v),original);
+    Select(s,v,5);AssertEq(Signature(s,v),scene);
+    Select(s,v,6);AssertEq(Signature(s,v),inspect);
+    Select(s,v,4);Custom(s,v);
+    Drag(s,v,"ResizeDock",434,0,"Esc");
+    Drag(s,v,"ResizeRight",480,0,"Lost");
+    Drag(s,v,"ResizeLeft",353,0,"Esc");
+    Drag(s,v,"ResizeDock",504,0,"Window");
+    Custom(s,v);
+}
+fn main(){
+    let args=host.Args();
+    Assert((args.Len()==4 || (args.Len()==5 && args.Get(4)=="--wait-foreground")) && host.Safe(args.Get(0)+"/.editor-disposable"));
+    let out=args.Get(2);let stage=args.Get(3);
+    let p=project.Open(args.Get(0),args.Get(1));Assert(p.gameplay && p.demo=="demo3d");
+    // Create with room for non-client chrome, then size the actual HWND client.
+    let v=gui.window("BlackEngine Editor / Layout QA",1984,1180);
+    Assert(gui.typeface(v,"BlackEngine Sans"));
+    let s=editor.Model(p);editor.ProjectView(s);Pump(s,v);
+    let ids=editor.SelectedIds(s).Join(",");
+    // Accept ordinary activation of the disposable window, never impersonate
+    // foreground ownership. Keep the production drag cancellation guard intact.
+    if(args.Len()==5){
+        let until=Time.NowMs()+45000;
+        Io.Println("Waiting for foreground: "+stage);
+        while(Ptr.CallPtr(User("GetForegroundWindow"))!=v.host.hwnd && Time.NowMs()<until){
+            Pump(s,v);Time.SleepMs(30);
+        }
+        if(Ptr.CallPtr(User("GetForegroundWindow"))!=v.host.hwnd){Panic("Layout probe needs foreground");}
+    }
+    if(stage=="scene"){
+        Resize(s,v,1920,1080);SplitWorkspace(s,v,out);
+    }else if(stage=="dock"){
+        Resize(s,v,1920,1080);Assert(sizes.Split(s.layout.book));
+        DockTabs(s,v,out,"splitperf");
+        Select(s,v,0);Assert(!sizes.Split(s.layout.book));
+        DockTabs(s,v,out,"classicperf");
+        Resize(s,v,2560,1440);
+        DockTabs(s,v,out,"wideperf");
+        Select(s,v,10);Assert(sizes.Split(s.layout.book));
+        DockTabs(s,v,out,"quadperf");
+    }else if(stage=="create"){
+        Resize(s,v,1920,1080);Create(s,v,out);
+    }else if(stage=="locked"){
+        // The runner holds an exclusive handle to the prior session's
+        // layout. Fall back safely; edits may still work in this process.
+        Resize(s,v,1920,1080);Assert(sizes.Split(s.layout.book));
+        Select(s,v,0);AssertEq(Signature(s,v),"361 450 409");
+        Drag(s,v,"ResizeLeft",356,408,"Commit");
+        AssertEq(Signature(s,v),"408 450 409");
+        Io.Println("Preference error: "+s.status);
+        Assert(s.status.Contains("session only"));
+        Capture(s,v,out,"locked");
+    }else if(stage=="boundary"){
+        // Independent negative case: force minimum-pane clamping, no edits.
+        Resize(s,v,1110,683);
+        AssertEq(Signature(s,v),"230 320 220");
+        Assert(editor.HierarchyWidth(s,v)>=194 && editor.InspectorWidth(s,v)>=320);
+        Assert(v.width-editor.HierarchyWidth(s,v)-editor.InspectorWidth(s,v)>=560);
+        Assert(editor.DockHeight(s,v)>=208 && v.height-editor.DockHeight(s,v)>=425);
+        Capture(s,v,out,"boundary");
+    }else if(stage=="reopen"){
+        Resize(s,v,2560,1440);Custom(s,v);Capture(s,v,out,"reopened");
+        DockTabs(s,v,out,"wideperf");
+        Resize(s,v,1920,1080);Custom(s,v);
+        Resize(s,v,2560,1440);Custom(s,v);
+        WindowAction(s,v,"ResetLayout");AssertEq(s.kind,"");
+        Assert(sizes.Split(s.layout.book));
+        Assert(s.layout.saved.StartsWith("BEL2\n"));
+        AssertEq(Signature(s,v),"503 571 708");
+        AssertEq(editor.SceneWidth(s,v),1112);
+        SplitFrame(s,v,out,"quadsplit");
+        DockTabs(s,v,out,"quadperf");
+    }else{
+        AssertEq(stage,"reset");
+        Resize(s,v,1920,1080);Assert(sizes.Split(s.layout.book));
+        Select(s,v,4);Custom(s,v);
+        Assert(!sizes.Split(s.layout.book));
+        Capture(s,v,out,"recalled");
+    }
+    Idle(s,v);AssertEq(editor.SelectedIds(s).Join(","),ids);
+    Assert(!editor.Busy(s) && !project.Dirty(p.scene) && !project.Dirty(p.game));
+    Assert(p.scene.history.Len()==1 && p.game.history.Len()==1);
+    editor.Shutdown(s);gui.shutdown(v);
+    Io.Println("Layout HWND PASS "+stage);
+}

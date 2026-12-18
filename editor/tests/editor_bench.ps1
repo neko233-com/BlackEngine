@@ -26,18 +26,18 @@ function New-RecordingBenchmark([string]$Root) {
     & "$editor/tools/stage-canvas.ps1" -Destination $Root
     foreach($folder in 'app/src','app/tests','gui/src'){[void][IO.Directory]::CreateDirectory("$Root/$folder")}
     foreach($file in Get-ChildItem -LiteralPath "$editor/src" -File -Filter '*.wang'){
-        if($file.Name -notin 'main.wang','pointer.wang','view_projection.wang','layout_dialog.wang'){
+        if($file.Name -notin 'main.wang','Pointer.wang','ViewProjection.wang','LayoutDialog.wang'){
             Copy-BenchSource $file.FullName "$app/src/$($file.Name)"
         }
     }
     foreach($name in 'pointer','view_projection','layout_dialog'){
         Copy-BenchSource "$editor/tests/headless/$name.wang" "$app/src/$name.wang"
     }
-    Copy-BenchSource "$PSScriptRoot/editor_bench.wang" "$app/tests/editor_bench.wang"
+    Copy-BenchSource "$PSScriptRoot/EditorBench.wang" "$app/tests/EditorBench.wang"
     foreach($unit in 'gui','viewport','retained','events','tracks','virtual_list','text_flow','dock'){
         Copy-BenchSource "$guiRoot/src/$unit.wang" "$Root/gui/src/$unit.wang"
     }
-    Copy-BenchSource "$editor/tests/headless/backend.wang" "$Root/gui/src/windows.wang"
+    Copy-BenchSource "$editor/tests/headless/Backend.wang" "$Root/gui/src/windows.wang"
     Copy-BenchSource "$guiRoot/wang.toml" "$Root/gui/wang.toml"
     $manifest=Get-Content -LiteralPath "$editor/wang.toml" -Raw
     if(($manifest+(Get-Content "$Root/gui/wang.toml" -Raw)) -match '(?m)^\s*\[build'){throw 'Unexpected package hooks'}
@@ -95,7 +95,7 @@ try{
     }
     Push-Location -LiteralPath $app
     try {
-        $source=if($ImageFrame){'tests/image_frame.wang'}else{'tests/editor_bench.wang'}
+        $source=if($ImageFrame){'tests/ImageFrame.wang'}else{'tests/EditorBench.wang'}
         Invoke-BeProcess $wang @('build-bin',$source,'--backend','native','--no-plugins','-o',"$out/bin") 300 -SlotWaitSeconds 30 | ForEach-Object {
             if($_ -match 'error|failed'){Write-Warning $_}
         }

@@ -14,20 +14,20 @@ if($Gui -and (Get-Item -LiteralPath $Gui).FullName -ne $guiRoot){
 # Additional imports belong to specific editor units only. Keep the standalone
 # library independent of engine sources and of editor-only platform bindings.
 $engineImports=@{
-    'browser.wang'=@('ui/text_field')
-    'canvas_designer.wang'=@('ui/canvas_asset','core/image')
-    'canvas_device.wang'=@('graphics/canvas_gl','ui/world_canvas')
-    'canvas_draft.wang'=@('ui/canvas_asset')
-    'canvas_inspector.wang'=@('core/image','ui/canvas_stage')
-    'panel_storage.wang'=@('ui/canvas_asset')
+    'Browser.wang'=@('ui/text_field')
+    'CanvasDesigner.wang'=@('ui/canvas_asset','core/image')
+    'CanvasDevice.wang'=@('graphics/canvas_gl','ui/world_canvas')
+    'CanvasDraft.wang'=@('ui/canvas_asset')
+    'CanvasInspector.wang'=@('core/image','ui/canvas_stage')
+    'PanelStorage.wang'=@('ui/canvas_asset')
 }
 $editorLibraries=@{
-    'audio_player.wang'='winmm|msvcrt'
-    'host.wang'='ole32'
-    'layout_dialog.wang'='comdlg32'
-    'perf_stream.wang'='msvcrt'
-    'script_ide.wang'='advapi32|comdlg32'
-    'texdecode.wang'='shlwapi|ole32|d3d11|d2d1'
+    'AudioPlayer.wang'='winmm|msvcrt'
+    'Host.wang'='ole32'
+    'LayoutDialog.wang'='comdlg32'
+    'PerfStream.wang'='msvcrt'
+    'ScriptIde.wang'='advapi32|comdlg32'
+    'Texdecode.wang'='shlwapi|ole32|d3d11|d2d1'
 }
 foreach ($root in $guiRoot,$editorRoot) {
     $files=@(Get-ChildItem -LiteralPath "$root/src" -Recurse -Force)
@@ -42,7 +42,7 @@ foreach ($root in $guiRoot,$editorRoot) {
         if ($root -eq $editorRoot -and $unit.DirectoryName -eq (Join-Path $editorRoot 'src')) {
             foreach ($path in $engineImports[$unit.Name]) { $reviewed+="../../src/$path.wang" }
             if ($editorLibraries.ContainsKey($unit.Name)) { $libs+='|'+$editorLibraries[$unit.Name] }
-            if ($unit.Name -ceq 'scene.wang') {
+            if ($unit.Name -ceq 'Scene.wang') {
                 # Existing GL clear-color declaration takes float32 ABI parameters.
                 $source=$source -creplace '(?m)^extern "opengl32\.dll" \{\s*fn glClearColor\(r:float32,g:float32,b:float32,a:float32\);\s*\}', ''
             }
@@ -71,7 +71,7 @@ function Run-Wang {
 $run=New-BeRunCache
 Push-Location -LiteralPath $guiRoot
 try {
-    Run-Wang check src/gui.wang
+    Run-Wang check src/Gui.wang
     Run-Wang test tests
     if (!$IsWindows) { throw 'No verified native non-Windows backend yet' }
     Run-Wang test tests --native
@@ -107,7 +107,7 @@ try {
     # HWND messages and pixel assertions are independent of editor settings.
     foreach($probe in 'multi_window_hwnd','studio_hwnd'){
         $dir=Join-Path $out $probe
-        Run-Wang build-bin "tests/$probe.wang" --backend native --no-plugins -o $dir
+        Run-Wang build-bin "tests/$Probe.wang" --backend native --no-plugins -o $dir
         Invoke-BeProcess "$dir/wang-gui.exe" @("$dir/main.bmp","$dir/second.bmp") 90
         foreach($view in 'main','second'){
             $bmp=[Drawing.Bitmap]::new("$dir/$view.bmp")

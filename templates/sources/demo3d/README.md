@@ -22,7 +22,7 @@
 
 ## 二次元表现
 
-在原有玩法之上加纯软件 cel 渲染（`src/anime3d.wang`）：
+在原有玩法之上加纯软件 cel 渲染（`src/Anime3d.wang`）：
 
 - **Toon ramp**：漫反射量化为 4 级（赛博都市）或 3 级（幻想森林）平涂色阶
 - **描边**：屏幕空间边缘检测（RGB 曼哈顿距离阈值 48），基于快照，顺序无关
@@ -42,14 +42,14 @@
 
 | 本地模块 | 作用 | 与 BlackEngine 的关系 |
 |---|---|---|
-| `src/wmath.wang` | Vec3 / Mat4 / 透视 / look_at | 只读参考 `src/core/bmath.wang`，重写子集 |
-| `src/bits.wang` | 算术 XOR（Wang 无位运算） | 参考 `src/core/png.wang`，本地构建查找表，无全局可变状态 |
-| `src/frame.wang` | RGB8 帧缓冲 + 深度三角形填充 + 色彩工具 | 参考 `src/core/image.wang`，自写最小光栅 |
-| `src/anime3d.wang` | cel 渲染：toon / 描边 / rim / 高光 / 天穹 / 火花 | 新代码，纯计算 |
-| `src/png.wang` | 纯 Wang PNG 编码（stored DEFLATE） | 参考 `src/core/png.wang` |
-| `src/image_io.wang` | `fs.write_bytes` 落盘 | 参考 `src/core/image_io.wang` |
-| `src/shot_check.wang` | PNG 签名 / IHDR / 非黑像素校验 | 参考 `src/tools/visual_verify.wang` |
-| `src/demo3d.wang` | 玩法 + `run_demo` + 渲染接线 | 新代码 |
+| `src/Wmath.wang` | Vec3 / Mat4 / 透视 / look_at | 只读参考 `src/core/Bmath.wang`，重写子集 |
+| `src/Bits.wang` | 算术 XOR（Wang 无位运算） | 参考 `src/core/Png.wang`，本地构建查找表，无全局可变状态 |
+| `src/Frame.wang` | RGB8 帧缓冲 + 深度三角形填充 + 色彩工具 | 参考 `src/core/Image.wang`，自写最小光栅 |
+| `src/Anime3d.wang` | cel 渲染：toon / 描边 / rim / 高光 / 天穹 / 火花 | 新代码，纯计算 |
+| `src/Png.wang` | 纯 Wang PNG 编码（stored DEFLATE） | 参考 `src/core/Png.wang` |
+| `src/ImageIo.wang` | `fs.write_bytes` 落盘 | 参考 `src/core/ImageIo.wang` |
+| `src/ShotCheck.wang` | PNG 签名 / IHDR / 非黑像素校验 | 参考 `src/tools/VisualVerify.wang` |
+| `src/Demo3d.wang` | 玩法 + `run_demo` + 渲染接线 | 新代码 |
 
 未使用 BlackEngine 的 GPU / Vulkan 路径；**无可选 GPU 分支**，因此无需 `vk.linked()` 保护。
 若将来接入 GPU，必须显式保护 `if !vk.linked() { return; }`，且不得静默降级。
@@ -64,8 +64,8 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 & $w build-bin src\main.wang --backend native --no-plugins -o build\demo3d
 & .\build\demo3d\blackengine-demo3d.exe         # native AOT 跑（更快）
 
-& $w test tests\demo_3d.test.wang -j 1           # 解释器套件
-& $w test tests\demo_3d.test.wang -j 1 --native   # native 套件（见限制）
+& $w test tests\Demo3d.test.wang -j 1           # 解释器套件
+& $w test tests\Demo3d.test.wang -j 1 --native   # native 套件（见限制）
 ```
 
 ## 视觉证据

@@ -561,7 +561,7 @@ islands `271C32449590EEE3F6E22A56554760E5B9A108C6DA12A266E054617E8BBAC192`。
 `base.png`、`game-control.png`、`game-pickup.png`、`game-night.png`、`game-camera.png`、
 `game-reset.png`、`game-animate.png` 和 `game-offline.png`；日志见 `build/windows/gameplay/install.log`。
 另在 540×960 的竖屏验证窗口完成 55 次读回，三个目标均可见，证据在
-`build/windows/gameplay/portrait/evidence/`。单独的中文路径工程在 `src/demo3d.wang`
+`build/windows/gameplay/portrait/evidence/`。单独的中文路径工程在 `src/Demo3d.wang`
 将首个目标从 x=2.2 改到 −2.5，重建后相同输入仍到 x=1.92，但得分为 0。此变体走 21 次通用读回，
 验证启动、输入、焦点及更新后的姿势恢复，不强加参考游戏的得分规则；见 `build/windows/gameplay/variant.log`。
 

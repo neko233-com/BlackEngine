@@ -12,7 +12,7 @@ $Wang=(Get-Item -LiteralPath $Wang).FullName
 $root=Split-Path $PSScriptRoot
 $out=[IO.Directory]::CreateDirectory("$root/build/font-ui-"+[guid]::NewGuid().ToString("N")).FullName
 "Evidence: $out"
-$demo="$root/tests/font_ui_demo.wang"
+$demo="$root/tests/FontUiDemo.wang"
 $source=[IO.File]::ReadAllText($demo)
 $metadata=[Collections.Generic.List[object]]::new()
 function Cook([string]$Name,[string]$Prefix,[string]$Family,[int]$Size) {

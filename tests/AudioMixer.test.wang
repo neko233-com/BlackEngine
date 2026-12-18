@@ -1,0 +1,241 @@
+// BlackEngine audio mixer core tests.
+// Pure interpreter check: small capacities and frame counts.
+
+import "../src/audio/Mixer.wang" as mixer;
+
+@Version("1")
+
+fn AssertClose(a: float64, b: float64) {
+    let d = a - b;
+    Assert(Math.Abs(d) < 1e-9);
+}
+
+@test
+fn BusParentChainMultipliesGain() {
+    let m = mixer.MixerNew(4);
+    mixer.BusSetVolume(m, 0, 0.5);
+    mixer.BusSetVolume(m, 1, 0.5);
+    let g = mixer.MixerSnapshot(m);
+    AssertClose(g.Get(1 as int32), 0.25);
+    AssertClose(g.Get(2 as int32), 0.5);
+    AssertClose(g.Get(3 as int32), 0.5);
+}
+
+@test
+fn DeeperBusChainCompounds() {
+    let m = mixer.MixerNew(2);
+    let sub = mixer.BusAdd(m, "voice", 1);
+    mixer.BusSetVolume(m, 0, 0.5);
+    mixer.BusSetVolume(m, 1, 0.5);
+    mixer.BusSetVolume(m, sub, 0.5);
+    AssertClose(mixer.MixerGain(m, sub), 0.125);
+}
+
+@test
+fn MuteZeroesBusAndDescendants() {
+    let m = mixer.MixerNew(4);
+    mixer.BusSetVolume(m, 0, 0.5);
+    mixer.BusSetMute(m, 0, true);
+    let g = mixer.MixerSnapshot(m);
+    AssertClose(g.Get(1 as int32), 0.0);
+    AssertClose(g.Get(2 as int32), 0.0);
+
+    // Child mute only silences that subtree.
+    mixer.BusSetMute(m, 0, false);
+    mixer.BusSetMute(m, 1, true);
+    mixer.MixerSnapshot(m);
+    AssertClose(g.Get(1 as int32), 0.0);
+    AssertClose(g.Get(2 as int32), 0.5);
+}
+
+@test
+fn SoloRuleKeepsSoloedChainAudible() {
+    let m = mixer.MixerNew(4);
+    mixer.BusSetSolo(m, 2, true);
+    let g = mixer.MixerSnapshot(m);
+    AssertClose(g.Get(0 as int32), 1.0); // ancestor of the soloed bus
+    AssertClose(g.Get(1 as int32), 0.0);
+    AssertClose(g.Get(2 as int32), 1.0);
+    AssertClose(g.Get(3 as int32), 0.0);
+
+    // Solo a leaf: its whole parent chain stays audible.
+    let sub = mixer.BusAdd(m, "voice", 1);
+    mixer.BusSetSolo(m, 2, false);
+    mixer.BusSetSolo(m, sub, true);
+    mixer.MixerSnapshot(m);
+    AssertClose(g.Get(0 as int32), 1.0);
+    AssertClose(g.Get(1 as int32), 1.0);
+    AssertClose(g.Get(sub as int32), 1.0);
+    AssertClose(g.Get(3 as int32), 0.0);
+}
+
+@test
+fn MuteWinsOverSolo() {
+    let m = mixer.MixerNew(2);
+    mixer.BusSetSolo(m, 1, true);
+    mixer.BusSetMute(m, 1, true);
+    AssertClose(mixer.MixerGain(m, 1), 0.0);
+}
+
+@test
+fn FadeInCurveIsLinear() {
+    let m = mixer.MixerNew(2);
+    let id = mixer.MixerPlay(m, 1, 7, false);
+    mixer.VoiceFadeIn(m, id, 1.0);
+    AssertClose(mixer.VoiceGain(m, id), 0.0);
+    mixer.MixerUpdate(m, 0.25);
+    AssertClose(mixer.VoiceGain(m, id), 0.25);
+    mixer.MixerUpdate(m, 0.5);
+    AssertClose(mixer.VoiceGain(m, id), 0.75);
+    mixer.MixerUpdate(m, 0.5);
+    AssertClose(mixer.VoiceGain(m, id), 1.0);
+    AssertEq(mixer.VoiceIsPlaying(m, id), true);
+}
+
+@test
+fn FadeOutRecyclesNonLoopVoice() {
+    let m = mixer.MixerNew(2);
+    let id = mixer.MixerPlay(m, 1, 3, false);
+    mixer.VoiceFadeOut(m, id, 1.0);
+    mixer.MixerUpdate(m, 0.5);
+    AssertClose(mixer.VoiceGain(m, id), 0.5);
+    AssertEq(mixer.MixerActive(m), 1);
+    mixer.MixerUpdate(m, 0.5);
+    AssertEq(mixer.VoiceIsStopped(m, id), true);
+    AssertEq(mixer.MixerActive(m), 0);
+    AssertEq(mixer.MixerTotalStopped(m), 1);
+}
+
+@test
+fn LoopingVoiceNeverEndsOnFade() {
+    let m = mixer.MixerNew(2);
+    let id = mixer.MixerPlay(m, 2, 9, true);
+    mixer.VoiceFadeOut(m, id, 1.0);
+    mixer.MixerUpdate(m, 2.0);
+    AssertEq(mixer.VoiceLoop(m, id), true);
+    AssertEq(mixer.VoiceIsStopped(m, id), false);
+    AssertClose(mixer.VoiceGain(m, id), 0.0);
+    AssertEq(mixer.MixerActive(m), 1);
+}
+
+@test
+fn VoicePoolReusesIdsWithoutGrowth() {
+    let m = mixer.MixerNew(2);
+    let voices_len = m.voices.Len();
+    let free_len = m.free.Len();
+    let a = mixer.MixerPlay(m, 1, 1, false);
+    let b = mixer.MixerPlay(m, 1, 2, false);
+    AssertEq(a, 0);
+    AssertEq(b, 1);
+    AssertEq(mixer.MixerPlay(m, 1, 3, false), -1);
+    AssertEq(mixer.MixerActive(m), 2);
+    AssertEq(mixer.MixerPeak(m), 2);
+
+    mixer.VoiceStop(m, a);
+    let c = mixer.MixerPlay(m, 1, 4, false);
+    AssertEq(c, a); // freed slot reused, id recycled
+    AssertEq(mixer.MixerActive(m), 2);
+    AssertEq(mixer.MixerPeak(m), 2);
+    AssertEq(m.voices.Len(), voices_len);
+    AssertEq(m.free.Len(), free_len);
+    AssertEq(mixer.MixerTotalStarted(m), 3);
+    AssertEq(mixer.MixerTotalStopped(m), 1);
+}
+
+@test
+fn UpdateNeverGrowsPool() {
+    let m = mixer.MixerNew(3);
+    let id = mixer.MixerPlay(m, 1, 1, false);
+    let voices_len = m.voices.Len();
+    let free_len = m.free.Len();
+    mixer.VoiceFadeIn(m, id, 0.5);
+    var i: int64 = 0;
+    while i < 100 {
+        mixer.MixerUpdate(m, 0.016);
+        i += 1;
+    }
+    AssertEq(m.voices.Len(), voices_len);
+    AssertEq(m.free.Len(), free_len);
+    AssertEq(mixer.MixerActive(m) <= mixer.MixerCapacity(m), true);
+}
+
+@test
+fn PauseFreezesFadeUntilResume() {
+    let m = mixer.MixerNew(1);
+    let id = mixer.MixerPlay(m, 1, 1, false);
+    mixer.VoiceFadeIn(m, id, 1.0);
+    mixer.MixerUpdate(m, 0.25);
+    mixer.VoicePause(m, id);
+    AssertEq(mixer.VoiceIsPaused(m, id), true);
+    mixer.MixerUpdate(m, 0.5);
+    AssertClose(mixer.VoiceGain(m, id), 0.25);
+    mixer.VoiceResume(m, id);
+    AssertEq(mixer.VoiceIsFading(m, id), true);
+    mixer.MixerUpdate(m, 0.25);
+    AssertClose(mixer.VoiceGain(m, id), 0.5);
+}
+
+@test
+fn VoiceEffectiveGainCombinesBusAndVoice() {
+    let m = mixer.MixerNew(1);
+    mixer.BusSetVolume(m, 0, 0.5);
+    mixer.BusSetVolume(m, 1, 0.5);
+    let id = mixer.MixerPlay(m, 1, 1, false);
+    mixer.VoiceSetVolume(m, id, 0.5);
+    AssertClose(mixer.VoiceEffectiveGain(m, id), 0.125);
+}
+
+@test
+fn PanSplitsLeftAndRight() {
+    let m = mixer.MixerNew(1);
+    let id = mixer.MixerPlay(m, 1, 1, false);
+    mixer.VoiceSetPan(m, id, 0.5);
+    AssertClose(mixer.VoicePanLeft(m, id), 0.5);
+    AssertClose(mixer.VoicePanRight(m, id), 1.0);
+    mixer.VoiceSetPan(m, id, -0.5);
+    AssertClose(mixer.VoicePanLeft(m, id), 1.0);
+    AssertClose(mixer.VoicePanRight(m, id), 0.5);
+}
+
+fn RunScript(m: mixer.Mixer) -> int64 {
+    let a = mixer.MixerPlay(m, 1, 10, false);
+    let b = mixer.MixerPlay(m, 2, 11, true);
+    mixer.VoiceSetVolume(m, a, 0.5);
+    mixer.VoiceSetPan(m, b, -0.25);
+    mixer.VoiceFadeIn(m, a, 1.0);
+    mixer.VoiceFadeOut(m, b, 2.0);
+    var i: int64 = 0;
+    while i < 8 {
+        mixer.MixerUpdate(m, 0.125);
+        i += 1;
+    }
+    mixer.BusSetVolume(m, 1, 0.75);
+    mixer.BusSetSolo(m, 2, true);
+    mixer.MixerSnapshot(m);
+    return a;
+}
+
+@test
+fn TwoRunsAreIdentical() {
+    let ma = mixer.MixerNew(4);
+    let mb = mixer.MixerNew(4);
+    let ia = RunScript(ma);
+    let ib = RunScript(mb);
+    AssertEq(ia, ib);
+    AssertEq(mixer.MixerStats(ma), mixer.MixerStats(mb));
+    let ga = mixer.MixerSnapshot(ma);
+    let gb = mixer.MixerSnapshot(mb);
+    AssertEq(ga.Len(), gb.Len());
+    var i: int64 = 0;
+    while i < ga.Len() {
+        AssertClose(ga.Get(i as int32), gb.Get(i as int32));
+        i += 1;
+    }
+    var v: int64 = 0;
+    while v < mixer.MixerCapacity(ma) {
+        AssertEq(mixer.VoiceState(ma, v), mixer.VoiceState(mb, v));
+        AssertClose(mixer.VoiceGain(ma, v), mixer.VoiceGain(mb, v));
+        AssertClose(mixer.VoicePanLeft(ma, v), mixer.VoicePanLeft(mb, v));
+        v += 1;
+    }
+}

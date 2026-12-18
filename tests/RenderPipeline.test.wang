@@ -1,0 +1,149 @@
+import "../src/core/Bmath.wang" as bmath;
+import "../src/core/Scene.wang" as scene;
+import "../src/core/Image.wang" as image;
+import "../src/render/Pipeline.wang" as pipeline;
+import "../src/render/Backend.wang" as backend;
+import "../src/render/Shadow.wang" as shadow;
+
+@Version("1")
+
+fn OneCubeScene() -> scene.Scene {
+    let sc = scene.SceneNew();
+    let cube = scene.EntityNew(1, "cube", scene.MeshCube(), scene.MatSolid(image.PackRgb(180, 90, 70)));
+    cube.transform.position = bmath.V3(0.0, 0.0, 0.0);
+    scene.SceneAdd(sc, cube);
+    sc.light.dir = bmath.V3Norm(bmath.V3(-0.4, -1.0, -0.3));
+    sc.light.intensity = 1.0;
+    sc.light.casts_shadow = false;
+    sc.ambient = 0.25;
+    return sc;
+}
+
+@test
+fn RenderScenePaintsPixelsAndCountsTriangles() {
+    let sc = OneCubeScene();
+    let cam = scene.CameraDefault();
+    let img = image.ImageNew(64, 48);
+    image.Clear(img, 0, 0, 0);
+    let st = pipeline.RenderStatsNew();
+    pipeline.RenderScene(sc, cam, img, st);
+
+    AssertEq(st.triangles > 0, true);
+    AssertEq(st.pixels > 0, true);
+}
+
+@test
+fn TwoRendersOfSameSceneMatchHash() {
+    let sc = OneCubeScene();
+    let cam = scene.CameraDefault();
+
+    let img1 = image.ImageNew(64, 48);
+    image.Clear(img1, 0, 0, 0);
+    let st1 = pipeline.RenderStatsNew();
+    pipeline.RenderScene(sc, cam, img1, st1);
+    let h1 = image.FrameHash(img1);
+
+    let img2 = image.ImageNew(64, 48);
+    image.Clear(img2, 0, 0, 0);
+    let st2 = pipeline.RenderStatsNew();
+    pipeline.RenderScene(sc, cam, img2, st2);
+    let h2 = image.FrameHash(img2);
+
+    AssertEq(h1, h2);
+}
+
+@test
+fn BackendSelectSoftSucceedsOthersFailLoudly() {
+    let ok = backend.BackendSelect("soft");
+    AssertEq(ok, "");
+
+
+    let vulkan = backend.BackendSelect("vulkan");
+    AssertEq(vulkan == "", false);
+    let metal = backend.BackendSelect("metal");
+    AssertEq(metal == "", false);
+    let webgpu = backend.BackendSelect("webgpu");
+    AssertEq(webgpu == "", false);
+}
+
+@test
+fn ShadowFactorOccludesUnderBoxKeepsOpenGroundLit() {
+    let sc = scene.SceneNew();
+    let ground = scene.EntityNew(0, "ground", scene.MeshPlane(1), scene.MatSolid(image.PackRgb(128, 128, 128)));
+    ground.transform.scale = bmath.V3(6.0, 1.0, 6.0);
+    scene.SceneAdd(sc, ground);
+    let box = scene.EntityNew(1, "box", scene.MeshCube(), scene.MatSolid(image.PackRgb(180, 90, 70)));
+    box.transform.position = bmath.V3(0.0, 0.5, 0.0);
+    scene.SceneAdd(sc, box);
+    sc.light.dir = bmath.V3Norm(bmath.V3(0.0, -1.0, 0.0));
+    sc.light.casts_shadow = true;
+
+    let size: int64 = 64;
+    let vp = shadow.BuildLightVp(sc.light);
+    let depth = shadow.ShadowDepthPass(sc, sc.light, size);
+
+    let under = shadow.ShadowFactor(depth, size, vp, bmath.V3(0.0, 0.0, 0.0));
+    let beside = shadow.ShadowFactor(depth, size, vp, bmath.V3(2.0, 0.0, 0.0));
+
+    AssertEq(under < 0.8, true);
+    AssertEq(beside > 0.95, true);
+}
+
+// Per-fragment path: the ground is one MeshPlane(1) quad whose vertices are at
+// (±3,0,±3). Query interior points that are NOT mesh vertices; the per-fragment
+// interpolated world position must still resolve the shadow correctly.
+@test
+fn LargeQuadInteriorNonVertexPicksUpShadow() {
+    let sc = scene.SceneNew();
+    let ground = scene.EntityNew(0, "ground", scene.MeshPlane(1), scene.MatSolid(image.PackRgb(128, 128, 128)));
+    ground.transform.scale = bmath.V3(6.0, 1.0, 6.0);
+    scene.SceneAdd(sc, ground);
+    let box = scene.EntityNew(1, "box", scene.MeshCube(), scene.MatSolid(image.PackRgb(180, 90, 70)));
+    box.transform.position = bmath.V3(0.0, 0.5, 0.0);
+    scene.SceneAdd(sc, box);
+    sc.light.dir = bmath.V3Norm(bmath.V3(0.0, -1.0, 0.0));
+    sc.light.casts_shadow = true;
+
+    let size: int64 = 64;
+    let vp = shadow.BuildLightVp(sc.light);
+    let depth = shadow.ShadowDepthPass(sc, sc.light, size);
+
+    // Interior, non-vertex: box footprint x,z ∈ [-0.5,0.5]; (0.1,0,0.1) is inside.
+    let under = shadow.ShadowFactor(depth, size, vp, bmath.V3(0.1, 0.0, 0.1));
+    let beside = shadow.ShadowFactor(depth, size, vp, bmath.V3(2.0, 0.0, 1.0));
+
+    AssertEq(under < 0.5, true);
+    AssertEq(beside > 0.95, true);
+}
+
+// 2×2 PCF must produce an intermediate lit fraction at the shadow edge, not a
+// hard 0/1 step. Sample 16 points across the box's +x shadow edge; at least two
+// must land in (0.05, 0.95).
+@test
+fn ShadowEdgeHasPcfIntermediateValues() {
+    let sc = scene.SceneNew();
+    let ground = scene.EntityNew(0, "ground", scene.MeshPlane(1), scene.MatSolid(image.PackRgb(128, 128, 128)));
+    ground.transform.scale = bmath.V3(6.0, 1.0, 6.0);
+    scene.SceneAdd(sc, ground);
+    let box = scene.EntityNew(1, "box", scene.MeshCube(), scene.MatSolid(image.PackRgb(180, 90, 70)));
+    box.transform.position = bmath.V3(0.0, 0.5, 0.0);
+    scene.SceneAdd(sc, box);
+    sc.light.dir = bmath.V3Norm(bmath.V3(0.0, -1.0, 0.0));
+    sc.light.casts_shadow = true;
+
+    let size: int64 = 128;
+    let vp = shadow.BuildLightVp(sc.light);
+    let depth = shadow.ShadowDepthPass(sc, sc.light, size);
+
+    var mid: int64 = 0;
+    var i: int64 = 0;
+    while i < 16 {
+        let wx = -0.9 + (i as float64) * (1.8 / 15.0);
+        let f = shadow.ShadowFactor(depth, size, vp, bmath.V3(wx, 0.0, 0.1));
+        if f > 0.05 && f < 0.95 {
+            mid += 1;
+        }
+        i += 1;
+    }
+    AssertEq(mid >= 2, true);
+}

@@ -9,7 +9,7 @@
 | 任务 ID | 负责人 | 模型 / 版本 | 互斥范围 |
 | --- | --- | --- | --- |
 | ui-shell | Iris | 模型 A v2 | src/menu/layout |
-| ui-action | Kai | 模型 B v1 | src/menu/actions.wang |
+| ui-action | Kai | 模型 B v1 | src/menu/Actions.wang |
 | qa-menu | Lin | 人工 | tests/menu |
 
 在通用任务表单中填写协作信息。模型和实际验收证据由执行人报告，进度由负责人更新。表格不会启动 Agent、调用模型、锁定文件或执行证据中的命令。

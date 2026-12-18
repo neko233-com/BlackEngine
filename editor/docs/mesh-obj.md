@@ -1,9 +1,9 @@
 # 编辑器 OBJ 几何导入
 
-[mesh_obj.wang](../src/mesh_obj.wang) 直接解析 Wavefront OBJ 文本，无需引擎包或图形后端。宿主读取文件后调用 `decode(text)`，返回 [mesh_data.Mesh](../src/mesh_data.wang)。调用者应先检查 `ok`。若解析失败，`error` 给出原因，记录错误附带从 1 开始的行号，两组几何数组都为空。
+[MeshObj.wang](../src/MeshObj.wang) 直接解析 Wavefront OBJ 文本，无需引擎包或图形后端。宿主读取文件后调用 `decode(text)`，返回 [mesh_data.Mesh](../src/MeshData.wang)。调用者应先检查 `ok`。若解析失败，`error` 给出原因，记录错误附带从 1 开始的行号，两组几何数组都为空。
 
 ```wang
-import "mesh_obj.wang" as obj;
+import "MeshObj.wang" as obj;
 @version("1")
 
 fn example()->bool{
@@ -35,4 +35,4 @@ fn example()->bool{
 
 解析器按行扫描字节，复用当前面的索引和投影数组。多边形的工作预算为 8388608。超过三个角点时，先按角点数的平方扣减预算，每次候选耳检查再扣减当前剩余角点数。预算耗尽会拒绝整个网格。三角形只需线性解析和面积检查。
 
-回归用例见 [mesh_obj.test.wang](../tests/mesh_obj.test.wang)，包括正负索引混用、凹面双向绕序和面积守恒、不同投影轴、非法引用、异常数字及超限输入。
+回归用例见 [MeshObj.test.wang](../tests/MeshObj.test.wang)，包括正负索引混用、凹面双向绕序和面积守恒、不同投影轴、非法引用、异常数字及超限输入。

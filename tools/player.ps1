@@ -210,8 +210,8 @@ function Number($value) {
 }
 function Vec($v) { return "m.v3($(Number $v[0]), $(Number $v[1]), $(Number $v[2]))" }
 function Scene-Module {
-    'import "core/bmath.wang" as m;'
-    'import "core/scene.wang" as scene;'
+    'import "core/Bmath.wang" as m;'
+    'import "core/Scene.wang" as scene;'
     '@version("1")'
     'pub fn build_behavior() -> List<float64> {'
     '    let words: List<float64> = List.New();'
@@ -299,15 +299,15 @@ try {
             & "$PSScriptRoot/cook-scene.ps1" -Scene $plan.MainScene -Tint $plan.MainTint -OutFile $asset.MainScene
         }
     } else {
-        Scene-Module | Set-Content -LiteralPath "$stage/src/player_scene.wang" -Encoding utf8NoBOM
+        Scene-Module | Set-Content -LiteralPath "$stage/src/PlayerScene.wang" -Encoding utf8NoBOM
     }
-    $entry = "$stage/src/player_geometry.wang"
+    $entry = "$stage/src/PlayerGeometry.wang"
     if ($Target -eq 'web' -and !$Project) {
         [IO.Directory]::CreateDirectory("$stage/web") | Out-Null
-        Copy-Item -LiteralPath "$root/web/player.wang" -Destination "$stage/web"
-        $entry = "$stage/web/player.wang"
+        Copy-Item -LiteralPath "$root/web/Player.wang" -Destination "$stage/web"
+        $entry = "$stage/web/Player.wang"
     }
-    if ($Target -eq 'windows') { $entry = "$stage/src/windows_player.wang" }
+    if ($Target -eq 'windows') { $entry = "$stage/src/WindowsPlayer.wang" }
     if ($Project) {
         if ($WatchCode) { $before = & "$PSScriptRoot/reload-schema.ps1" -Source "$Project/src" -PackageRoot $Project }
         # All distribution targets use the same generated Wang emitter.
@@ -318,7 +318,7 @@ try {
             $alt="$stage/comparison"
             [void][IO.Directory]::CreateDirectory("$alt/src")
             Copy-Item -LiteralPath "$root/wang.toml" -Destination $alt
-            $other="$alt/src/player_geometry.wang"
+            $other="$alt/src/PlayerGeometry.wang"
             [IO.File]::WriteAllText($other,'@version("1")'+[char]10+'fn main() {}'+[char]10)
             & "$PSScriptRoot/stage-game.ps1" -Project $CompareProject -Stage $alt -Entry $other -Speed $settings.speed -GameplayOnly
             $asset.CompareProject=$CompareProject

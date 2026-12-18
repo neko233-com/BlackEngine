@@ -1,0 +1,135 @@
+import "PlayerScene.wang" as player;
+import "core/Bmath.wang" as m;
+import "core/Scene.wang" as scene;
+
+@Version("1")
+
+fn Vector(a: List<float64>, k: int64) -> m.Vec3 {
+    return m.V3(a.Get(k as int32), a.Get((k + 1) as int32), a.Get((k + 2) as int32));
+}
+
+// Codes are exactly representable as float32. Invalid layers must not alias a
+// different surface through truncation, wrapping or shader-side clamping.
+pub fn MaterialCode(layer: int64, spin: bool, tint: bool) -> int64 {
+    Assert(layer >= 0 && layer <= 64);
+    if (layer == 0 && !spin && !tint) { return 0; }
+    if (layer == 1 && spin && tint) { return 1; }
+    var code = 256 + layer * 4;
+    if (spin) { code += 1; }
+    if (tint) { code += 2; }
+    return code;
+}
+
+pub fn ActorCode(actor: int64, layer: int64, spin: bool, tint: bool) -> int64 {
+    Assert(actor >= 0 && actor <= 16);
+    let code = MaterialCode(layer, spin, tint);
+    if (actor == 0) { return code; }
+    if (code < 2) { return actor * 1024 + 256 + code * 7; }
+    return actor * 1024 + code;
+}
+
+fn EmitEntity(out: List<float64>, e: scene.Entity) {
+    let code = ActorCode(e.actor, e.detail_layer, e.spin, e.tint);
+    let mesh = e.mesh;
+    let t = e.transform;
+    let p = t.position;
+    let model = m.Mat4Trs(p, t.rotation, t.scale);
+    let inv_scale = m.V3(1.0 / t.scale.x, 1.0 / t.scale.y, 1.0 / t.scale.z);
+    let normal = m.Mat4Trs(m.V3(0.0, 0.0, 0.0), t.rotation, inv_scale);
+    let rgb = e.material.albedo;
+    var i: int64 = 0;
+    while (i < mesh.indices.Len()) {
+        let k = mesh.indices.Get(i as int32) * 3;
+        let v = m.Mat4Point(model, Vector(mesh.positions, k));
+        let n = m.V3Norm(m.Mat4Dir(normal, Vector(mesh.normals, k)));
+        out.Push(v.x); out.Push(v.y); out.Push(v.z);
+        out.Push(n.x); out.Push(n.y); out.Push(n.z);
+        out.Push(rgb as float64);
+        out.Push(p.x); out.Push(p.y); out.Push(p.z);
+        out.Push(code as float64);
+        i += 1;
+    }
+}
+
+// Elapsed presentation time only; never drives simulation. One degree per 60 Hz tick.
+pub fn PlayerYaw(ms: int64) -> float64 {
+    let phase = (ms % 6000) * 60 / 1000;
+    return m.Rad(phase as float64);
+}
+
+// One row per native call. Stop on the first deadline: the host must look
+// up the next row before consuming the remainder. No heap state or clock.
+pub fn PlayerStep(cursor: int64, ticks: int64, event: int64, after: int64, next: int64, primary: int64, secondary: int64, speed: int64) -> int64 {
+    Assert(ticks >= 0 && ticks <= 240 && event >= 0 && event <= 2);
+    Assert(event == 0 || ticks == 0);
+    let state = cursor / 360;
+    var id = state / 65536;
+    var age = state % 65536;
+    var phase = cursor % 360;
+    var used = ticks;
+    var target: int64 = 0;
+    if (event == 1) { target = primary; }
+    if (event == 2) { target = secondary; }
+    if (ticks > 0) {
+        if (after > 0 && age + ticks >= after) {
+            used = after - age;
+            if (used < 1) { used = 1; }
+            target = next;
+        }
+        phase = (phase + used * (speed + 360)) % 360;
+        age += used;
+        if (age > 65535) { age = 65535; }
+    }
+    if (target != 0) {
+        id = target;
+        age = 0;
+    }
+    return ((id * 65536 + age) * 360 + phase) * 256 + (ticks - used);
+}
+
+// 21 header floats, optional 99-float behavior, then interleaved vertices.
+pub fn PlayerGeometry() -> List<float64> {
+    return SceneStream(player.BuildScene(), player.BuildCamera(), player.BuildBehavior());
+}
+
+pub fn SceneGeometry(sc: scene.Scene, cam: scene.Camera) -> List<float64> {
+    let empty: List<float64> = List.New();
+    return SceneStream(sc, cam, empty);
+}
+
+pub fn SceneStream(sc: scene.Scene, cam: scene.Camera, behavior: List<float64>) -> List<float64> {
+    Assert(behavior.Len() == 0 || behavior.Len() == 99);
+    var out: List<float64> = List.New();
+    let view = m.Mat4LookAt(cam.position, cam.target, cam.up);
+    let projection = m.Mat4Perspective(m.Rad(cam.fov_deg), 1.0, cam.near, cam.far);
+    let vp = m.Mat4Mul(projection, view);
+    var i: int64 = 0;
+    while (i < 16) {
+        out.Push(vp.m.Get(i as int32));
+        i += 1;
+    }
+    let sun = m.V3Norm(sc.light.dir);
+    let intensity = sc.light.intensity;
+    out.Push(sun.x); out.Push(sun.y); out.Push(sun.z);
+    out.Push(intensity); out.Push(sc.ambient);
+    i = 0;
+    while (i < behavior.Len()) {
+        out.Push(behavior.Get(i as int32));
+        i += 1;
+    }
+    i = 0;
+    while (i < sc.entities.Len()) {
+        let e = sc.entities.Get(i as int32);
+        if (e.visible) {
+            EmitEntity(out, e);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn main() {
+    let data = PlayerGeometry();
+    Io.Println(data.Len());
+    Io.Println(PlayerYaw(0));
+}

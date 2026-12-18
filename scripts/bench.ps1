@@ -34,7 +34,7 @@ try {
 
     # ---- native AOT build ---------------------------------------------------
     "== native AOT build =="
-    Invoke-BeProcess $wang @('build-bin', (Join-Path $root 'benchmarks/bench.wang'), '--backend', 'native',
+    Invoke-BeProcess $wang @('build-bin', (Join-Path $root 'benchmarks/Bench.wang'), '--backend', 'native',
         '--no-plugins', '-o', $benchDir) 600 | ForEach-Object { "  $_" }
 
     $exe = Get-ChildItem -LiteralPath $benchDir -Filter *.exe | Select-Object -First 1
@@ -67,7 +67,7 @@ try {
         if (Test-Path -LiteralPath $interpFile) {
             Remove-Item -LiteralPath $interpFile -Force
         }
-        $interp = Invoke-BeProcess $wang @('run', 'benchmarks/bench.wang', '--', '--interp') 600
+        $interp = Invoke-BeProcess $wang @('run', 'benchmarks/Bench.wang', '--', '--interp') 600
         $interp | ForEach-Object { $lines += "  $_" }
         $interp | Set-Content -LiteralPath $interpFile -Encoding utf8
     }

@@ -69,7 +69,7 @@ try {
     [void][IO.Directory]::CreateDirectory("$stage/src")
     # The plugin has no host renderer or project hooks. The adapter imports
     # gameplay first in both this unit and the initial preview executable.
-    $entry="$stage/src/windows_player.wang"
+    $entry="$stage/src/WindowsPlayer.wang"
     [IO.File]::WriteAllText($entry,'@version("1")'+[char]10+'fn main() {}'+[char]10)
     & "$PSScriptRoot/stage-game.ps1" -Stage $stage -Entry $entry -Speed $session.speed -Project $Project -GameplayOnly
     $copy=& "$PSScriptRoot/reload-schema.ps1" -Source "$stage/src/project" -PackageRoot $stage

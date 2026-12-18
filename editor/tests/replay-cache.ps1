@@ -18,9 +18,9 @@ try {
     foreach ($name in 'app/src','gui/src','bin') { [void][IO.Directory]::CreateDirectory("$base/$name") }
     $manifest=[IO.File]::ReadAllText("$base/inputs/editor/wang.toml")
     [IO.File]::WriteAllText("$base/app/wang.toml",(ConvertTo-BeGuiPath -Manifest $manifest -Path '../gui'))
-    [IO.File]::WriteAllText("$base/gui/wang.toml",'entry = "src/gui.wang"')
+    [IO.File]::WriteAllText("$base/gui/wang.toml",'entry = "src/Gui.wang"')
     $fixture="$editor/tests/headless"
-    Copy-Item -LiteralPath "$fixture/contract/gui.wang","$fixture/backend.wang" -Destination "$base/gui/src"
+    Copy-Item -LiteralPath "$fixture/contract/Gui.wang","$fixture/Backend.wang" -Destination "$base/gui/src"
     Get-ChildItem "$editor/src" -Filter '*.wang' -File | Copy-Item -Destination "$base/app/src"
     foreach ($name in 'replay','pointer','view_projection','layout_dialog') {
         Copy-Item -LiteralPath "$fixture/$name.wang" -Destination $base
@@ -30,8 +30,8 @@ try {
     [IO.File]::WriteAllText($compiler,'compiler')
     $key=Get-BeReplayKey $base $compiler
     if ($key -cnotmatch '^[0-9A-F]{64}$') { throw 'Incomplete fixture closure' }
-    $inputs='app/src/main.wang','recording/src/main.wang','app/wang.toml','gui/src/backend.wang',
-        'src/particles/vfx.wang','src/lib/spine43.wang','packages/damage-motion/src/lib.wang',
+    $inputs='app/src/main.wang','recording/src/main.wang','app/wang.toml','gui/src/Backend.wang',
+        'src/particles/Vfx.wang','src/lib/Spine43.wang','packages/damage-motion/src/Lib.wang',
         'inputs/editor/tools/test-editor-contract.ps1','fixture-compiler'
     foreach ($name in $inputs) {
         $path="$base/$name"

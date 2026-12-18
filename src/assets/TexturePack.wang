@@ -1,0 +1,197 @@
+// Offline KTX 1.0, compressed opaque linear 2D textures. A single packed
+// byte buffer holds the output, including every mip through 1x1.
+import "../core/TextureAstc.wang" as astc;
+import "../core/TextureEtc2.wang" as etc2;
+import "../core/TextureBc7.wang" as bc7;
+@Version("1")
+
+pub class Packed {
+    ok:bool;
+    reason:string;
+    levels:int64;
+    data:bytes;
+}
+
+fn Failure(reason:string)->Packed{
+    return new Packed{ok:false,reason:reason,levels:0,data:Bytes.New(0)};
+}
+
+fn U32(dst:bytes,at:int32,n:int64){
+    var value=n;
+    var i:int32=0;
+    while i<4 {
+        let lane=value%256;
+        dst[at+i]=lane as int32;
+        value=value/256;
+        i+=1;
+    }
+}
+fn Header(dst:bytes,w:int64,h:int64,gl:int64,levels:int64){
+    // KTX 11 identifier, little endian. Compressed textures set glType and
+    // glFormat to 0, glTypeSize to 1. One face, no volume or array layers.
+    U32(dst,0,0x58544bab);U32(dst,4,0xbb313120);U32(dst,8,0x0a1a0a0d);
+    U32(dst,12,0x04030201);U32(dst,20,1);U32(dst,28,gl);
+    if gl==0x9274 {U32(dst,32,0x1907);}else{U32(dst,32,0x1908);}
+    U32(dst,36,w);U32(dst,40,h);U32(dst,52,1);U32(dst,56,levels);
+    // KTXorientation\0S=r,T=d\0 and two padding bytes.
+    U32(dst,60,28);U32(dst,64,22);
+    U32(dst,68,0x6f58544b);U32(dst,72,0x6e656972);U32(dst,76,0x69746174);
+    U32(dst,80,0x53006e6f);U32(dst,84,0x542c723d);U32(dst,88,0x643d);
+}
+
+fn NextSize(n:int64)->int64{
+    if n<=1 {return 1;}
+    return n/2;
+}
+fn LevelSize(w:int64,h:int64,block:int64)->int64{
+    return ((w+3)/4)*((h+3)/4)*block;
+}
+
+// Evaluate the exact box area in integer coordinates, including the partial
+// contribution of odd centre rows and columns. Both channel orders use the
+// same independent filter and retain opaque alpha.
+fn Down(src:bytes,w:int64,h:int64)->bytes{
+    let nw=NextSize(w);
+    let nh=NextSize(h);
+    let count=nw*nh*4;
+    let dst=Bytes.New(count as int32);
+    let area=w*h;
+    var y:int64=0;
+    var to:int32=0;
+    while y<nh {
+        let top=y*h;
+        let bottom=top+h;
+        var x:int64=0;
+        while x<nw {
+            let left=x*w;
+            let right=left+w;
+            var c0:int64=0;var c1:int64=0;var c2:int64=0;
+            var sy=top/nh;
+            while sy*nh<bottom {
+                let dy=Math.Imin((sy+1)*nh,bottom)-Math.Imax(sy*nh,top);
+                var sx=left/nw;
+                while sx*nw<right {
+                    let dx=Math.Imin((sx+1)*nw,right)-Math.Imax(sx*nw,left);
+                    let weight=dx*dy;
+                    let offset=(sy*w+sx)*4;
+                    let i=offset as int32;
+                    c0+=weight*src[i];
+                    c1+=weight*src[i+1];
+                    c2+=weight*src[i+2];
+                    sx+=1;
+                }
+                sy+=1;
+            }
+            let a=(c0+area/2)/area;
+            let b=(c1+area/2)/area;
+            let c=(c2+area/2)/area;
+            dst[to]=a as int32;dst[to+1]=b as int32;dst[to+2]=c as int32;
+            dst[to+3]=255;
+            to+=4;x+=1;
+        }
+        y+=1;
+    }
+    return dst;
+}
+
+fn Encode(px:List<int64>,gl:int64)->List<int64>{
+    if gl==0x93b0 {return astc.AstcEncodeBlock(px);}
+    if gl==0x9274 {return etc2.Etc2EncodeBlock(px);}
+    return bc7.Bc7EncodeBlock(px);
+}
+
+fn Blocks(src:bytes,w:int64,h:int64,red:int32,gl:int64,dst:bytes,start:int32){
+    let blue=2-red;
+    let px:List<int64> = List.New();
+    var at=start;
+    var y:int64=0;
+    // Avoid re-encoding runs of identical flat blocks, common on atlases.
+    var cached:int64=-1;
+    var constant:List<int64> = List.New();
+    while y<h {
+        var x:int64=0;
+        while x<w {
+            px.Clear();
+            var flat=true;
+            var first:int64=-1;
+            var dy:int64=0;
+            while dy<4 {
+                let row=Math.Imin(y+dy,h-1)*w;
+                var dx:int64=0;
+                while dx<4 {
+                    let base=(row+Math.Imin(x+dx,w-1))*4;
+                    let i=base as int32;
+                    let color:int64=src[i+red]*65536+src[i+1]*256+src[i+blue];
+                    if first<0 {first=color;}
+                    if color!=first {flat=false;}
+                    px.Push(color);
+                    dx+=1;
+                }
+                dy+=1;
+            }
+            var compressed=constant;
+            if !flat || cached!=first {
+                compressed=Encode(px,gl);
+                if flat {cached=first;constant=compressed;}
+            }
+            var j:int32=0;
+            while j<compressed.Len(){
+                let value=compressed.Get(j);
+                dst[at]=value as int32;
+                at+=1;j+=1;
+            }
+            x+=4;
+        }
+        y+=4;
+    }
+}
+
+fn Pack(src:bytes,w:int64,h:int64,format:string,red:int32)->Packed{
+    var gl:int64=0;
+    var block:int64=16;
+    if format=="astc" {gl=0x93b0;}
+    else if format=="bc7" {gl=0x8e8c;}
+    else if format=="etc2" {gl=0x9274;block=8;}
+    else {return Failure("unsupported_format");}
+    if w<1 || h<1 || w>8192 || h>8192 {return Failure("invalid_dimensions");}
+    if src.Len()!=w*h*4 {return Failure("invalid_length");}
+    var alpha:int32=3;
+    while alpha<src.Len(){
+        if src[alpha]!=255 {return Failure("non_opaque_alpha");}
+        alpha+=4;
+    }
+
+    var width=w;var height=h;
+    var levels:int64=1;
+    var length:int64=92+4+block;
+    while width>1 || height>1 {
+        length+=4+LevelSize(width,height,block);
+        levels+=1;
+        width=NextSize(width);height=NextSize(height);
+    }
+    let out=Bytes.New(length as int32);
+    Header(out,w,h,gl,levels);
+    width=w;height=h;
+    var pixels=src;
+    var i:int64=0;
+    var at:int32=92;
+    while i<levels {
+        let size=LevelSize(width,height,block);
+        U32(out,at,size);
+        Blocks(pixels,width,height,red,gl,out,at+4);
+        at+=4+(size as int32);
+        i+=1;
+        if i<levels {
+            pixels=Down(pixels,width,height);
+            width=NextSize(width);height=NextSize(height);
+        }
+    }
+    return new Packed{ok:true,reason:"",levels:levels,data:out};
+}
+
+pub fn PackRgba(src:bytes,w:int64,h:int64,format:string)->Packed{
+    return Pack(src,w,h,format,0);
+}
+pub fn PackBgra(src:bytes,w:int64,h:int64,format:string)->Packed{
+    return Pack(src,w,h,format,2);
+}

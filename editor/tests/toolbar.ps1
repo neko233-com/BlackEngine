@@ -18,7 +18,7 @@ try {
     [IO.File]::WriteAllText("$project/.editor-disposable","test")
     Copy-Item -LiteralPath "$root/examples/Editor" -Destination "$project/Editor" -Recurse
     $source=@"
-import "toolbar_api.wang" as ui;
+import "ToolbarApi.wang" as ui;
 fn main(){
     ui.Place("report","gold","Run","Review","报告","left");
     ui.Place("other","green","Run","Count","计数","right");
@@ -27,9 +27,9 @@ fn main(){
     ui.Button("classic","blue","Find","Search","查找");
 }
 "@
-    $file="$project/Editor/toolbar.wang"
+    $file="$project/Editor/Toolbar.wang"
     $catalog="$project/Editor/toolbar.beui"
-    foreach ($id in 'other','extra','invisible') {Copy-Item "$project/Editor/Commands/report.wang" "$project/Editor/Commands/$id.wang"}
+    foreach ($id in 'other','extra','invisible') {Copy-Item "$project/Editor/Commands/Report.wang" "$project/Editor/Commands/$id.wang"}
     Set-Content -LiteralPath $file -Value $source
     & "$engine/tools/editor-tool.ps1" -Project $project -Command Register
     $hash=(Get-FileHash $catalog).Hash
@@ -39,7 +39,7 @@ fn main(){
     catch { if ($_.Exception.Message -notmatch 'Invalid toolbar command'){ throw }; $refused=$true }
     if (!$refused -or $hash -cne (Get-FileHash $catalog).Hash){throw 'Failed registration changed toolbar'}
     Set-Content -LiteralPath $file -Value $source
-    Invoke-BeProcess $w @('build-bin','tests/toolbar.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $w @('build-bin','tests/Toolbar.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     [void][IO.Directory]::CreateDirectory("$out/bin/fonts")
     Copy-Item "$guiRoot/fonts/private/*.ttf" "$out/bin/fonts"
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/profile").FullName

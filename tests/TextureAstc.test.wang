@@ -1,0 +1,445 @@
+// ASTC 2D LDR decode: void-extent vectors, ISE/weights/infill, partition and
+// endpoint decode, full block colour against astcdec oracles.
+
+import "../src/core/TextureAstc.wang" as astc;
+import "../src/core/Image.wang" as image;
+
+@Version("1")
+
+fn Parse(hex: string) -> List<int64> {
+    let digits = "0123456789abcdef";
+    var out: List<int64> = List.New();
+    var k: int64 = 0;
+    while k < hex.Len() / 2 {
+        let hi = digits.IndexOf(hex.Substr((k * 2) as int32, 1));
+        let lo = digits.IndexOf(hex.Substr((k * 2 + 1) as int32, 1));
+        out.Push(hi * 16 + lo);
+        k += 1;
+    }
+    return out;
+}
+
+@test
+fn KnownVectors() {
+    // Wang encode of (255,128,64,255): unorm16 = v*257.
+    let enc = astc.AstcVoidExtentEncode(255, 128, 64, 255);
+    let expected = Parse("fcfdffffffffffffffff80804040ffff");
+    var i: int64 = 0;
+    while i < 16 {
+        AssertEq(enc.Get(i as int32), expected.Get(i as int32));
+        i += 1;
+    }
+    AssertEq(astc.AstcDecodeBlock(enc).Get(0), image.PackRgb(255, 128, 64));
+
+    // Captured from astcenc compressing a Flat (200,100,50) image.
+    let ref = Parse("fcfdffffffffffffc8c864643232ffff");
+    AssertEq(astc.AstcIsVoidExtent(ref), true);
+    AssertEq(astc.AstcDecodeBlock(ref).Get(0), image.PackRgb(200, 100, 50));
+}
+
+@test
+fn HighAlphaDoesNotOverflowInt64() {
+    // a16 = 65535 would overflow a signed 64-bit word if packed naively.
+    let blk = astc.AstcVoidExtentEncode(10, 20, 30, 255);
+    AssertEq(blk.Len(), 16);
+    AssertEq(astc.AstcDecodeBlock(blk).Get(0), image.PackRgb(10, 20, 30));
+}
+
+fn AssertRgbaBlock(hex: string, want: string) {
+    let px = astc.AstcDecodeBlockRgba(Parse(hex));
+    let parts: [string] = want.Split(" ");
+    AssertEq(px.Len(), parts.Len() as int64);
+    var i: int64 = 0;
+    while i < px.Len() {
+        let c: [string] = parts[i].Split(",");
+        let p = px.Get(i as int32);
+        AssertEq(p / 16777216, c[0].ToI64());
+        AssertEq((p / 65536) % 256, c[1].ToI64());
+        AssertEq((p / 256) % 256, c[2].ToI64());
+        AssertEq(p % 256, c[3].ToI64());
+        i += 1;
+    }
+}
+
+@test
+fn RgbaAlphaMatchesAstcenc() {
+    // alpha32 corpus, full RGBA from astcdec d (astcenc U8 decode).
+    AssertRgbaBlock("ae471123280043ff9f4f7eee8e306000",
+        "2,1,0,0 10,1,1,6 17,1,2,12 26,1,3,19 3,8,0,1 11,8,1,7 19,8,2,13 29,8,3,21 4,15,0,1 13,15,1,9 21,15,2,15 30,15,3,22 5,24,0,3 15,24,1,10 24,24,2,17 32,24,4,24");
+    AssertRgbaBlock("2384b70c88006bb269d9317f4b112500",
+        "169,0,0,158 169,0,0,169 169,0,0,175 169,0,0,185 173,7,18,162 173,7,18,169 173,7,18,175 176,11,29,185 177,13,36,162 177,13,36,169 178,15,40,175 181,19,51,185 182,22,57,158 182,22,57,169 185,27,70,175 185,27,70,185");
+}
+
+@test
+fn ErrorBlocksDecodeToAstcencErrorColour() {
+    // astcenc reports ASTCENC_ERR_BAD_BLOCK for these but still fills the
+    // image with the error colour (opaque magenta).
+    // Zero block mode.
+    let b0 = astc.AstcDecodeBlockRgba(Parse("00000000000000000000000000000000"));
+    AssertEq(b0.Get(0), 4278255615);
+    AssertEq(astc.AstcDecodeBlock(Parse("00000000000000000000000000000000")).Get(0), image.PackRgb(255, 0, 255));
+    // Dual plane with four partitions.
+    let b1 = astc.AstcDecodeBlockRgba(Parse("517c56654100110010c41ab828063c40"));
+    AssertEq(b1.Get(0), 4278255615);
+    // F16 constant block in the LDR profile.
+    let b2 = astc.AstcDecodeBlockRgba(Parse("fcffffffffffff0000003c0000003c"));
+    AssertEq(b2.Get(0), 4278255615);
+}
+
+fn AssertRgbBlock(hex: string, want: string) {
+    let px = astc.AstcDecodeBlock(Parse(hex));
+    let parts: [string] = want.Split(" ");
+    AssertEq(px.Len(), parts.Len() as int64);
+    var i: int64 = 0;
+    while i < px.Len() {
+        let c: [string] = parts[i].Split(",");
+        let p = px.Get(i as int32);
+        AssertEq(p / 65536, c[0].ToI64());
+        AssertEq((p / 256) % 256, c[1].ToI64());
+        AssertEq(p % 256, c[2].ToI64());
+        i += 1;
+    }
+}
+
+@test
+fn WeightBlockDecodesColour() {
+    // 4x4 grid, QUANT_16 weights; RGB from astcdec d (astcenc U8 decode).
+    AssertEq(astc.AstcIsVoidExtent(Parse("42020030000000005f0a5f0a5f0a5f0a")), false);
+    AssertRgbBlock("42020030000000005f0a5f0a5f0a5f0a",
+        "0,0,0 7,7,7 16,16,16 24,24,24 0,0,0 7,7,7 16,16,16 24,24,24 0,0,0 7,7,7 16,16,16 24,24,24 0,0,0 7,7,7 16,16,16 24,24,24");
+}
+
+@test
+fn DualPlaneBlockDecodesColour() {
+    // Dual plane, one partition, plane2 component selects a channel.
+    AssertRgbBlock("4304e16003d4520040c0000800940040",
+        "22,0,13 0,0,17 0,0,17 119,187,0 119,0,0 0,0,17 0,73,17 0,0,17 0,0,17 0,73,17 0,73,17 0,0,17 0,0,17 0,0,17 72,0,6 72,114,6");
+}
+
+@test
+fn MultiPartitionBlocksDecodeColour() {
+    // Four partitions with mixed endpoint modes.
+    AssertRgbBlock("517856654100110010c41ab828063c40",
+        "69,0,0 0,69,0 0,69,0 0,0,0 0,0,0 73,118,0 23,0,34 0,0,0 139,0,69 116,186,0 0,0,0 0,0,0 0,0,0 0,69,0 46,0,69 0,0,0");
+    AssertRgbBlock("51e8b1e721307a80b689b13f844d154e",
+        "188,54,107 148,0,13 87,20,80 148,0,13 188,54,107 148,0,13 27,40,148 148,0,13 87,20,80 87,20,80 27,40,148 80,13,0 87,20,80 87,20,80 87,20,80 87,20,80");
+}
+
+@test
+fn ImageEncodeDecodeKeepsShapeAndColour() {
+    let img = image.ImageNew(8, 8);
+    image.Clear(img, 100, 150, 200);
+    let data = astc.AstcEncodeImage(img);
+    AssertEq(data.Len(), astc.AstcSize(8, 8));
+    let back = astc.AstcDecodeImage(data, 8, 8);
+    AssertEq(back.w, 8);
+    AssertEq(back.h, 8);
+    AssertEq(back.rgb.Get(0 as int32), 100);
+    AssertEq(back.rgb.Get(1 as int32), 150);
+    AssertEq(back.rgb.Get(2 as int32), 200);
+}
+
+@test
+fn EncodingIsDeterministic() {
+    let img = image.ImageNew(8, 8);
+    image.Clear(img, 12, 34, 56);
+    let a = astc.AstcEncodeImage(img);
+    let b = astc.AstcEncodeImage(img);
+    AssertEq(a.Len(), b.Len());
+    var i: int64 = 0;
+    while i < a.Len() {
+        AssertEq(a.Get(i as int32), b.Get(i as int32));
+        i += 1;
+    }
+}
+
+
+@test
+fn HeaderMatchesAstcencBlockInfo() {
+    // Vectors captured from astcenc_get_block_info on a compressed gradient.
+    let h0 = astc.AstcHeader(Parse("42901312184a26008080542027272727"));
+    AssertEq(h0.valid, true);
+    AssertEq(h0.is_constant, false);
+    AssertEq(h0.weight_x, 4);
+    AssertEq(h0.weight_y, 4);
+    AssertEq(h0.dual_plane, false);
+
+    let h1 = astc.AstcHeader(Parse("ae2721067094047f31d01feea04f0100"));
+    AssertEq(h1.valid, true);
+    AssertEq(h1.is_constant, false);
+    AssertEq(h1.weight_x, 3);
+    AssertEq(h1.weight_y, 3);
+    AssertEq(h1.dual_plane, true);
+}
+
+// ---------------------------------------------------------------------------
+// ISE and weight-grid Decode (oracle: astcdec built from astcenc)
+// ---------------------------------------------------------------------------
+
+@test
+fn IseBitcountMatchesAstcenc() {
+    AssertEq(astc.AstcIseBitcount(16, 0), 16);
+    AssertEq(astc.AstcIseBitcount(16, 1), 26);
+    AssertEq(astc.AstcIseBitcount(16, 2), 32);
+    AssertEq(astc.AstcIseBitcount(5, 3), 12);
+    AssertEq(astc.AstcIseBitcount(10, 6), 34);
+    AssertEq(astc.AstcIseBitcount(16, 11), 80);
+    AssertEq(astc.AstcIseBitcount(16, 21), 1024);
+}
+
+fn AssertIse(hex: string, off: int64, count: int64, method: int64, want: string) {
+    let vals = astc.AstcIseDecode(Parse(hex), off, count, method);
+    let parts: [string] = want.Split(" ");
+    AssertEq(vals.Len(), parts.Len() as int64);
+    var i: int64 = 0;
+    while i < vals.Len() {
+        AssertEq(vals.Get(i as int32), parts[i].ToI64());
+        i += 1;
+    }
+}
+
+@test
+fn IseDecodeMatchesAstcencVectors() {
+    // astcdec S-mode oracle lines: method count bit_offset hex -> values.
+    AssertIse("c00000000000004080b800000000000000400040004000400000000000400000", 0, 6, 6, "0 4 1 0 0 0");
+    AssertIse("400040808000004080c000004000000000000000000000000000000000000000", 3, 7, 8, "8 0 0 0 8 0 0");
+    AssertIse("c000000000400000408000000000400000000000004080800000000000000000", 1, 13, 9, "0 3 0 0 0 0 0 0 0 0 2 0 0");
+    AssertIse("40004080c0000000000000408000408000004000000040000038000000000000", 5, 10, 4, "2 0 0 0 0 0 2 0 0 0");
+}
+
+fn AssertPlane(plane: List<int64>, want: string) {
+    let parts: [string] = want.Split(" ");
+    AssertEq(plane.Len(), parts.Len() as int64);
+    var i: int64 = 0;
+    while i < plane.Len() {
+        AssertEq(plane.Get(i as int32), parts[i].ToI64());
+        i += 1;
+    }
+}
+
+@test
+fn WeightGridSinglePlaneMatchesAstcenc() {
+    // 4x4 weight grid, one partition, one plane; values are astcenc's
+    // weight_values_plane1 * 4 (the tool prints weight * 64 / 16).
+    let b = astc.AstcDecodeWeights(Parse("42020030000000005f0a5f0a5f0a5f0a"));
+    AssertEq(b.valid, true);
+    AssertEq(b.weight_x, 4);
+    AssertEq(b.weight_y, 4);
+    AssertEq(b.dual_plane, false);
+    AssertEq(b.quant_mode, 8);
+    AssertPlane(b.plane1, "0 21 43 64 0 21 43 64 0 21 43 64 0 21 43 64");
+    AssertEq(b.plane2.Len(), 0);
+}
+
+@test
+fn WeightGridDualPlaneMatchesAstcenc() {
+    // Both planes are the astcenc oracle (weight_values_plane1/2 * 4).
+    let b = astc.AstcDecodeWeights(Parse("4304e16003d4520040c0000800940040"));
+    AssertEq(b.valid, true);
+    AssertEq(b.dual_plane, true);
+    AssertEq(b.quant_mode, 4);
+    AssertPlane(b.plane1, "12 0 0 64 64 0 0 0 0 0 0 0 0 0 39 39");
+    AssertPlane(b.plane2, "0 0 0 64 0 0 25 0 0 25 25 0 0 0 0 39");
+}
+
+@test
+fn WeightGridIgnoresPartitionCount() {
+    // Four partitions: the weight stream is independent of partitioning.
+    let b = astc.AstcDecodeWeights(Parse("517856654100110010c41ab828063c40"));
+    AssertEq(b.valid, true);
+    AssertEq(b.dual_plane, false);
+    AssertPlane(b.plane1, "64 0 0 0 0 0 32 0 64 64 0 0 0 0 64 0");
+}
+
+// The oracle prints only the first weight_x * weight_y texel values of an
+// infilled plane, so compare that prefix.
+fn AssertPlanePrefix(plane: List<int64>, want: string) {
+    let parts: [string] = want.Split(" ");
+    Assert(plane.Len() >= parts.Len() as int64);
+    var i: int64 = 0;
+    while i < parts.Len() {
+        AssertEq(plane.Get(i as int32), parts[i].ToI64());
+        i += 1;
+    }
+}
+
+@test
+fn WeightInfillMatchesAstcenc() {
+    // 4x3 weight grid on a 4x4 block: bilinear infill of the weight grid.
+    let b = astc.AstcDecodeWeights(Parse("3302003000000000f057093d59e13505"));
+    AssertEq(b.valid, true);
+    AssertEq(b.weight_x, 4);
+    AssertEq(b.weight_y, 3);
+    AssertPlanePrefix(astc.AstcInfillWeights(b.plane1, 4, 3, 4, 4),
+                        "0 10 22 30 11 21 33 42 22 31 43 53");
+}
+
+@test
+fn WeightInfillDualPlaneMatchesAstcenc() {
+    // 3x3 weight grid, both planes.
+    let b = astc.AstcDecodeWeights(Parse("ae2721466e930b0f8140ef1e90fff1f0"));
+    AssertEq(b.valid, true);
+    AssertEq(b.dual_plane, true);
+    AssertEq(b.weight_x, 3);
+    AssertEq(b.weight_y, 3);
+    AssertPlanePrefix(astc.AstcInfillWeights(b.plane1, 3, 3, 4, 4), "64 64 64 64 47 45 43 40 29");
+    AssertPlanePrefix(astc.AstcInfillWeights(b.plane2, 3, 3, 4, 4), "0 24 44 64 0 21 41 64 0");
+}
+
+fn AssertHdrBlock(hex: string, want: string) {
+    let words = astc.AstcDecodeBlockHdr16(Parse(hex));
+    let parts: [string] = want.Split(" ");
+    AssertEq(words.Len(), 64);
+    AssertEq(parts.Len(), 64);
+    var i: int64 = 0;
+    while i < words.Len() {
+        AssertEq(words.Get(i as int32), parts[i].ToI64());
+        i += 1;
+    }
+}
+
+@test
+fn HdrBlocksMatchAstcenc() {
+    // astcdec D-mode oracle (FP16 words, texel-major RGBA).
+    AssertHdrBlock("ae672bcc441640ff1309f3190af61400",
+        "9792 7552 8768 15360 10249 7783 9225 15360 10518 8097 9494 15360 10848 8514 9824 15360 9792 8145 8768 15360 10249 8514 9225 15360 10518 8861 9494 15360 10848 9286 9824 15360 9792 8591 8768 15360 10249 9044 9225 15360 10518 9373 9494 15360 10848 9708 9824 15360 9792 9092 8768 15360 10249 9402 9225 15360 10518 9708 9494 15360 10848 10040 9824 15360");
+    AssertHdrBlock("51c809dd0d5c0373a1d3012370fd050a",
+        "23552 0 21952 15360 23552 0 21952 15360 23648 96 22080 15360 23744 192 22208 15360 23552 15456 22368 15360 23552 15456 22368 15360 23552 15456 22368 15360 23552 15456 22368 15360 23600 17024 22576 15360 23600 17024 22576 15360 23600 17024 22576 15360 23600 17024 22576 15360 23648 18624 22720 15360 23648 18624 22720 15360 23648 18624 22720 15360 23648 18624 22720 15360");
+    AssertHdrBlock("510a8918f0091c07307ad84007faf006",
+        "7168 7168 7168 15360 7380 7380 7380 15360 7596 7596 7596 15360 7872 7872 7872 15360 7380 7380 7380 15360 7596 7596 7596 15360 7872 7872 7872 15360 8192 8192 8192 15360 7596 7596 7596 15360 7872 7872 7872 15360 8192 8192 8192 15360 8398 8398 8398 15360 7872 7872 7872 15360 8192 8192 8192 15360 8398 8398 8398 15360 8608 8608 8608 15360");
+    AssertHdrBlock("df43de19b8ae0100f0679ad966c71d07",
+        "1536 1536 1536 15360 6114 6114 6114 15360 9672 9672 9672 15360 14236 14236 14236 15360 7864 7864 7864 15360 12408 12408 12408 15360 16000 16000 16000 15360 19624 19624 19624 15360 13342 13342 13342 15360 17808 17808 17808 15360 21484 21484 21484 15360 25040 25040 25040 15360 18712 18712 18712 15360 23232 23232 23232 15360 26848 26848 26848 15360 30480 30480 30480 15360");
+    AssertHdrBlock("23c435a6d10456b2a87bd4b50fc37b60",
+        "9824 7488 8800 13669 10285 7962 9261 14252 10467 7962 9443 14457 10880 8438 9856 14749 9824 8196 8800 13669 10285 8666 9261 14252 10467 9036 9443 14457 10880 9222 9856 14749 9824 8590 8800 13669 10285 9178 9261 14252 10467 9464 9443 14457 10880 9616 9856 14749 9824 8988 8800 13669 10285 9464 9261 14252 10467 9464 9443 14457 10880 9920 9856 14749");
+}
+
+@test
+fn HdrConstantBlocksMatchAstcenc() {
+    // F16 constant: the stored half words pass through.
+    let f16 = astc.AstcDecodeBlockHdr16(Parse("fcffffffffffffff003c0040003800bc"));
+    AssertEq(f16.Get(0), 15360); // 0x3C00 = 1.0
+    AssertEq(f16.Get(1), 16384); // 0x4000 = 2.0
+    AssertEq(f16.Get(2), 14336); // 0x3800 = 0.5
+    AssertEq(f16.Get(3), 48128); // 0xBC00 = -1.0
+    // UNORM16 constant: unorm16_to_sf16 of each component.
+    let u16 = astc.AstcDecodeBlockHdr16(Parse("fcfdffffffffffff34127856bc9af0de"));
+    AssertEq(u16.Get(0), 11405); // 0x2C8D
+    AssertEq(u16.Get(1), 13671); // 0x3567
+    AssertEq(u16.Get(2), 14549); // 0x38D5
+    AssertEq(u16.Get(3), 15095); // 0x3AF7
+}
+
+@test
+fn HdrErrorBlockDecodesErrorColour() {
+    let words = astc.AstcDecodeBlockHdr16(Parse("00000000000000000000000000000000"));
+    var i: int64 = 0;
+    while i < 64 {
+        AssertEq(words.Get(i as int32), 65535);
+        i += 1;
+    }
+}
+
+@test
+fn HdrFloatApiMatchesHalfValues() {
+    let f = astc.AstcDecodeBlockHdr(Parse("fcffffffffffffff003c0040003800bc"));
+    AssertEq(f.Get(0), 1.0);
+    AssertEq(f.Get(1), 2.0);
+    AssertEq(f.Get(2), 0.5);
+    AssertEq(f.Get(3), -1.0);
+}
+
+// ---------------------------------------------------------------------------
+// encoder: simple one-partition 4x4 weight-grid encoder
+// ---------------------------------------------------------------------------
+
+@test
+fn EncodeFlatBlockIsExact() {
+    var px: List<int64> = List.New();
+    var i: int64 = 0;
+    while i < 16 {
+        px.Push(image.PackRgb(100, 150, 200));
+        i += 1;
+    }
+    let blk = astc.AstcEncodeBlock(px);
+    AssertEq(blk.Len(), 16);
+    AssertEq(astc.AstcIsVoidExtent(blk), true);
+    AssertEq(astc.AstcDecodeBlock(blk).Get(0), image.PackRgb(100, 150, 200));
+}
+
+@test
+fn EncodeBlockRoundtripIsBoundedAndDeterministic() {
+    var px: List<int64> = List.New();
+    var i: int64 = 0;
+    while i < 16 {
+        let x = i % 4;
+        let y = i / 4;
+        px.Push(image.PackRgb(x * 16, y * 16, 128));
+        i += 1;
+    }
+    let blk = astc.AstcEncodeBlock(px);
+    let blk2 = astc.AstcEncodeBlock(px);
+    AssertEq(blk.Len(), 16);
+    AssertEq(astc.AstcIsVoidExtent(blk), false);
+    i = 0;
+    while i < 16 {
+        AssertEq(blk.Get(i as int32), blk2.Get(i as int32));
+        i += 1;
+    }
+    let back = astc.AstcDecodeBlock(blk);
+    var err: int64 = 0;
+    i = 0;
+    while i < 16 {
+        let a = px.Get(i as int32);
+        let b = back.Get(i as int32);
+        var d = a / 65536 - b / 65536;
+        if d < 0 { d = -d; }
+        err += d;
+        d = (a / 256) % 256 - (b / 256) % 256;
+        if d < 0 { d = -d; }
+        err += d;
+        d = a % 256 - b % 256;
+        if d < 0 { d = -d; }
+        err += d;
+        i += 1;
+    }
+    // 48 channels; the min/max endpoint encoder stays well under 16 each.
+    Assert(err / 48 < 16);
+}
+
+@test
+fn EncodeBlockInvalidInputDoesNotCrash() {
+    let empty: List<int64> = List.New();
+    let blk = astc.AstcEncodeBlock(empty);
+    AssertEq(blk.Len(), 16);
+    AssertEq(astc.AstcDecodeBlock(blk).Get(0), 0);
+}
+
+@test
+fn EncodeImageRoundtripMaeBounded() {
+    let img = image.ImageNew(8, 8);
+    var y: int64 = 0;
+    while y < 8 {
+        var x: int64 = 0;
+        while x < 8 {
+            image.Plot(img, x, y, x * 24, y * 24, 100);
+            x += 1;
+        }
+        y += 1;
+    }
+    let data = astc.AstcEncodeImage(img);
+    AssertEq(data.Len(), astc.AstcSize(8, 8));
+    let back = astc.AstcDecodeImage(data, 8, 8);
+    AssertEq(back.w, 8);
+    AssertEq(back.h, 8);
+    var err: int64 = 0;
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while i < img.rgb.Len() {
+        var d = img.rgb.Get(i as int32) - back.rgb.Get(i as int32);
+        if d < 0 { d = -d; }
+        err += d;
+        n += 1;
+        i += 1;
+    }
+    Assert(err / n < 12);
+}

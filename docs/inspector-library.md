@@ -1,10 +1,10 @@
 # Wang Inspector 规则与虚拟选择器
 
-[inspector_library.wang](../src/editor/inspector_library.wang) 提供可嵌入的字段元数据、输入验证、条件规则、按钮令牌和可搜索列表。它只处理模型和交互状态，不依赖特定窗口、GPU 或桌面应用。不是 Odin 插件，不会反射加载任意用户代码，也不替代场景编辑器的保存、冲突处理和撤销栈。
+[InspectorLibrary.wang](../src/editor/InspectorLibrary.wang) 提供可嵌入的字段元数据、输入验证、条件规则、按钮令牌和可搜索列表。它只处理模型和交互状态，不依赖特定窗口、GPU 或桌面应用。不是 Odin 插件，不会反射加载任意用户代码，也不替代场景编辑器的保存、冲突处理和撤销栈。
 
 ## 只声明需要的字段
 
-从引擎根目录运行 [settings.wang](../examples/inspector/settings.wang)。下例中的 `ui` 是导入的 `inspector_library.wang`：
+从引擎根目录运行 [Settings.wang](../examples/inspector/Settings.wang)。下例中的 `ui` 是导入的 `InspectorLibrary.wang`：
 
 ```wang
 let page = ui.inspector_new();
@@ -51,7 +51,7 @@ name.rule = new LocalName {};
 
 ## 搜索与滚动
 
-[devices.wang](../examples/inspector/devices.wang) 直接加载 `templates/devices.json`，把品牌、类别、年份作为关键词。一个标签可关联多个关键词，也可以使用同一控件搜索字段名与分组。
+[Devices.wang](../examples/inspector/Devices.wang) 直接加载 `templates/devices.json`，把品牌、类别、年份作为关键词。一个标签可关联多个关键词，也可以使用同一控件搜索字段名与分组。
 
 ```wang
 let p = ui.picker_new(0.0, 0.0, 320.0, 144.0, 24.0);
@@ -71,10 +71,10 @@ Assert(ui.picker_select(p, "pad-1"));
 ```powershell
 . ./tools/wang.ps1
 $w = Get-Wang
-& $w test tests/inspector_library.test.wang -j 1
-& $w test tests/inspector_library.test.wang -j 1 --native
-& $w run examples/inspector/settings.wang
-& $w run examples/inspector/devices.wang
+& $w test tests/InspectorLibrary.test.wang -j 1
+& $w test tests/InspectorLibrary.test.wang -j 1 --native
+& $w run examples/inspector/Settings.wang
+& $w run examples/inspector/Devices.wang
 ```
 
 本机 Windows x64 解释器及原生测试均通过。10,000 条数据、100 像素高视口、20 像素行高，完整显示 5 行，部分滚动时 6 行，筛选和程序定位后池不超过 6 行。实测设备示例读取 66 条，查询 `Xiaomi tablet` 命中 4 条。两个示例的 Cranelift 与解释器输出一致。桌面 Editor 有自己的界面实现，此处没有声称它已绑定该库。

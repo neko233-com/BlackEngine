@@ -47,8 +47,8 @@ try {
     if ($Arcade) {
         # The optional overlay has independent hashes and never changes the pinned base.
         $rules=ReviewedText "$demo/src/main.wang" 'B887BE73FB8930988D2DC9679F64F5815B68C7AADE007258B6FD946005ECE7CD'
-        $anime=ReviewedText "$demo/src/anime.wang" '7104E03222471A83AF02EA6B8B3E90B95568CBBF5C569687F8455D1CCB4AB412'
-        [IO.File]::WriteAllText("$src/anime.wang",$anime)
+        $anime=ReviewedText "$demo/src/Anime.wang" '7104E03222471A83AF02EA6B8B3E90B95568CBBF5C569687F8455D1CCB4AB412'
+        [IO.File]::WriteAllText("$src/Anime.wang",$anime)
         $arsenal=ReviewedText "$demo/src/arsenal.wang" '2B9FE49592099A301994E54A3D97277E2FF6964647BB88F4A563045AD36B5C76'
         $tests=ReviewedText "$demo/tests/arsenal.test.wang" '131529A0F120964181FB48D99F203DF23ABB9DE1E2CE7CB2EDC018C77703424B'
         $guide=ReviewedText "$demo/docs/arsenal.md" '1EE557EE59906091E8CBCAEF294358FC239AD880CB38EE8EE387732353644BD8'
@@ -164,7 +164,7 @@ pub fn StepWithHits(prev: GameState, inp: InputState, dt: float64, hits: List<fl
     [IO.File]::Copy("$templates/battle-number.wang.in","$src/BattleNumberHelper.wang")
     [IO.File]::Copy("$templates/battle-number.test.wang.in","$work/tests/battle_number.test.wang")
     [IO.File]::Copy("$templates/damage-component.wang.in","$src/BMFontComp233.wang")
-    [IO.File]::Copy("$PSScriptRoot/../packages/damage-motion/src/lib.wang","$src/damage_motion.wang")
+    [IO.File]::Copy("$PSScriptRoot/../packages/damage-motion/src/Lib.wang","$src/damage_motion.wang")
     [IO.File]::Copy("$templates/damage-component.test.wang.in","$work/tests/damage.test.wang")
     [IO.File]::WriteAllText("$work/assets/damage.prefab",'{"format":"blackengine.damage-prefab/1","node":1,"script":"BMFontComp233","enabled":true,"digits":[32,33,34,35,36,37,38,39,40,41],"color":"FFD45C","duration":45,"size":5,"tween":"punch","power":100}')
     $binding=& "$PSScriptRoot/stage-damage-prefab.ps1" -Project $work -SourceDirectory $src

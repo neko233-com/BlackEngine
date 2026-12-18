@@ -27,7 +27,7 @@ function Sample([Drawing.Bitmap]$Bmp,[int]$X,[int]$Y) {
 }
 Push-Location -LiteralPath $root
 try {
-    Invoke-BeProcess $Wang @('build-bin','tests/multiselect.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $Wang @('build-bin','tests/Multiselect.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     & "$Engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $project
     if ($LASTEXITCODE) { throw 'Disposable project creation failed' }

@@ -49,7 +49,7 @@ function New-Probes($template) {
     $plan=& "$root/tools/cook-graph.ps1" -Graph "$project/assets/game.graph.json" -Cache "$dir/cache"
     $stage=[IO.Directory]::CreateDirectory("$dir/stage").FullName
     Copy-Item -LiteralPath "$root/wang.toml","$root/src" -Destination $stage -Recurse
-    $entry="$stage/src/player_geometry.wang"
+    $entry="$stage/src/PlayerGeometry.wang"
     & "$root/tools/stage-game.ps1" -Project $project -Stage $stage -Entry $entry -Speed 1 *> "$dir/stage.log"
     foreach ($mode in 'missing','off','on') {
         Write-Host "Packaging $template $mode"

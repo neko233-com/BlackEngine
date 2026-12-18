@@ -1,0 +1,141 @@
+// Inspector values only: no parent, object identity, selection, geometry,
+// actor-slot offsets, project code or system clipboard text.
+import "Source.wang" as src;
+@Version("1")
+
+pub class Clipboard {
+    kind:string;
+    position:List<string>;
+    scale:List<string>;
+    yaw:string;
+    rgb:string;
+}
+pub fn Empty()->Clipboard{
+    let position:List<string> = List.New();
+    let scale:List<string> = List.New();
+    return new Clipboard{kind:"",position:position,scale:scale,yaw:"",rgb:""};
+}
+fn Channel(field:string)->bool{
+    return field=="position" || field=="yaw" || field=="scale";
+}
+fn Known(field:string)->bool{
+    return field=="transform" || Channel(field) || field=="rgb";
+}
+pub fn Accepts(c:Clipboard,field:string)->bool{
+    return Known(field) && (field==c.kind || (c.kind=="transform" && Channel(field)));
+}
+fn LocalYaw(f:src.Fields)->string{
+    let yaw=src.Field(f,"yaw");
+    if(yaw==""){return "0";}
+    return yaw;
+}
+pub fn Capture(c:Clipboard,text:string,id:string,field:string)->bool{
+    if(!Known(field) || !src.NodeId(id) || text.Len()>65536){return false;}
+    let nodes:List<src.SceneNode> = List.New();
+    if(!src.IndexScene(text,nodes)){return false;}
+    var i:int32=0;
+    while(i<nodes.Len()){
+        let n=nodes.Get(i);
+        if(n.id==id){
+            let f=src.Fields(n.text);
+            if(field=="rgb" && (n.mesh=="empty" || src.Field(f,"material")=="false")){return false;}
+            c.kind=field;
+            c.position=src.Parts(src.Field(f,"position"));
+            c.scale=src.Parts(src.Field(f,"scale"));
+            c.yaw=LocalYaw(f);
+            c.rgb=src.StringValue(src.Field(f,"rgb"));
+            return true;
+        }
+        i+=1;
+    }
+    // Invalid copies never destroy the previous snapshot.
+    return false;
+}
+fn Defaults()->Clipboard{
+    return new Clipboard{kind:"",position:src.Parts("[0,0,0]"),scale:src.Parts("[1,1,1]"),yaw:"0",rgb:"FFFFFF"};
+}
+fn Triple(v:List<string>)->bool{
+    return v.Len()==3 && src.Decimal(v.Get(0)) && src.Decimal(v.Get(1)) && src.Decimal(v.Get(2));
+}
+fn Safe(c:Clipboard,field:string)->bool{
+    if(field=="rgb"){return src.Color(c.rgb)>=0;}
+    if((field=="transform" || field=="position") && !Triple(c.position)){return false;}
+    if((field=="transform" || field=="scale") && !Triple(c.scale)){return false;}
+    if(field=="transform" || field=="yaw"){return src.Decimal(c.yaw);}
+    return true;
+}
+// Compare as in the mixed-value Inspector. A reset of [0.00, 0, -0]
+// must not rewrite the node or add an undo step.
+fn Vector(text:string,key:string,token:string,value:List<string>)->string{
+    let old=src.Parts(token);
+    var i:int32=0;
+    while(i<3){
+        if(ParseF64(old.Get(i))!=ParseF64(value.Get(i))){
+            return src.Set(text,key,"["+value.Join(",")+"]");
+        }
+        i+=1;
+    }
+    return text;
+}
+fn Patch(n:src.SceneNode,c:Clipboard,field:string)->string{
+    let f=src.Fields(n.text);
+    if(field=="rgb"){
+        if(n.mesh=="empty" || src.Field(f,"material")=="false"){return "";}
+        if(src.Color(src.StringValue(src.Field(f,"rgb")))==src.Color(c.rgb)){return n.text;}
+        return src.Set(n.text,"rgb",src.Quote(c.rgb));
+    }
+    var text=n.text;
+    if(field=="transform" || field=="position"){
+        text=Vector(text,"position",src.Field(f,"position"),c.position);
+    }
+    if(field=="transform" || field=="scale"){
+        text=Vector(text,"scale",src.Field(f,"scale"),c.scale);
+    }
+    if((field=="transform" || field=="yaw") && ParseF64(LocalYaw(f))!=ParseF64(c.yaw)){
+        text=src.Set(text,"yaw",c.yaw).Trim();
+    }
+    return text;
+}
+
+// Resolve stable IDs once. Apply to the exact selection, not all descendants.
+// A parent and a selected child may both need editing to be valid together;
+// never validate an intermediate pose or commit a partial group.
+pub fn Edit(c:Clipboard,text:string,ids:List<string>,field:string,reset:bool)->string{
+    if(!Known(field) || text.Len()>65536 || ids.Len()<1 || ids.Len()>4096){return "";}
+    var values=c;
+    if(reset){values=Defaults();}
+    else if(!Accepts(c,field) || !Safe(c,field)){return "";}
+    let selected:Map<string,int32> = Map.New();
+    var i:int32=0;
+    while(i<ids.Len()){
+        let id=ids.Get(i);
+        if(!src.NodeId(id) || selected.Has(id)){return "";}
+        selected.Set(id,1);i+=1;
+    }
+    let nodes:List<src.SceneNode> = List.New();
+    if(!src.IndexScene(text,nodes) || ids.Len()>nodes.Len()){return "";}
+    let parts:List<string> = List.New();
+    var start:int32=0;
+    var found:int32=0;
+    i=0;
+    while(i<nodes.Len()){
+        let n=nodes.Get(i);
+        if(selected.Has(n.id)){
+            found+=1;
+            let changed=Patch(n,values,field);
+            if(changed==""){return "";}
+            if(changed!=n.text){
+                parts.Push(text.Substr(start,n.lo-start));
+                parts.Push(changed);
+                start=n.hi;
+            }
+        }
+        i+=1;
+    }
+    if(found!=ids.Len()){return "";}
+    if(start==0){return text;}
+    parts.Push(text.Substr(start,text.Len()-start));
+    let result=parts.Join("");
+    if(result.Len()>65536 || !src.SceneOk(result)){return "";}
+    return result;
+}

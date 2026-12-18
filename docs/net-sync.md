@@ -1,6 +1,6 @@
 # NetSync — 一等可选联机库（纯 Wang）
 
-文件：`src/lib/net_sync.wang`、`tests/net_sync.test.wang`、本文档。其余仓库文件只读；本车道未改 `physics_core` / `fixed_tick` / `physics2d` / `physics3d` / `interface-lock.md`。
+文件：`src/lib/NetSync.wang`、`tests/NetSync.test.wang`、本文档。其余仓库文件只读；本车道未改 `physics_core` / `fixed_tick` / `physics2d` / `physics3d` / `interface-lock.md`。
 
 目标：**接入联机不改玩法模拟代码**。玩法侧只做两件事——提交定点输入、按 tick 应用；模式选择、延迟、乱序缓冲、重传 id、快照、插值、版本闸门、`frame_hash` 校验、传输替换全在本库。
 
@@ -8,7 +8,7 @@
 
 | 能力 | 标签 | 证据 / 限制 |
 |---|---|---|
-| FrameSync：输入序列化 + 序号 + `frame_hash` | `[implemented]` | `tests/net_sync.test.wang`：两输入序列 hash 一致、乱序补齐、双跑一致 |
+| FrameSync：输入序列化 + 序号 + `frame_hash` | `[implemented]` | `tests/NetSync.test.wang`：两输入序列 hash 一致、乱序补齐、双跑一致 |
 | StateSync：快照 + 定点 blob + 校验 + 缓冲插值 + 回滚/快进 | `[implemented]` | 快照 tick 0/10 插值 tick 5 得中点；版本拒绝有事件 |
 | SinglePlayer（FrameSync 单客户端特例） | `[implemented]` | 两模式同 tick 同 `frame_hash` |
 | 显式重传请求 id（纯模型，不真发网络） | `[implemented]` | `FrameSyncCollect` 产出 `RetransmitRequest`，`RequestEncode` 稳定 |
@@ -30,7 +30,7 @@
 ## 3. 接入步骤
 
 ```wang
-import "../src/lib/net_sync.wang" as net;
+import "../src/lib/NetSync.wang" as net;
 
 // 启动：一次
 let cfg = net.ConfigNew(net.ModeFrameSync(), 60, 1, 0, 0, net.TransportLocalDuplex());
@@ -87,8 +87,8 @@ Assert(view.Tick >= 0);
 
 | 命令 | 结果 |
 |---|---|
-| `wang check src\lib\net_sync.wang` | `ok: 1 module(s), 83 function(s), 14 struct(s)` |
-| `wang test tests\net_sync.test.wang -j 1` | `13 passed, 0 skipped, 0 failed, 13 total` |
-| `wang test tests\net_sync.test.wang -j 1 --native` | `13 passed, 0 failed, 0 unsupported, 1 file(s)` |
+| `wang check src\lib\NetSync.wang` | `ok: 1 module(s), 83 function(s), 14 struct(s)` |
+| `wang test tests\NetSync.test.wang -j 1` | `13 passed, 0 skipped, 0 failed, 13 total` |
+| `wang test tests\NetSync.test.wang -j 1 --native` | `13 passed, 0 failed, 0 unsupported, 1 file(s)` |
 
 AOT 注意：字符串方法（`Contains` / `StartsWith`）的布尔结果用 `Assert(expr)`，不要写 `AssertEq(expr, true)`——后者在本机 native verifier 下触发 `icmp.i64 ... i8` 类型错。

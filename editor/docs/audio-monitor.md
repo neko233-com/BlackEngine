@@ -37,4 +37,4 @@ pwsh -NoProfile -File ./tools/be.ps1 cui mix 'bgm=music.wav' 'voice=alice.wav' '
 
 页面在打开或手动刷新时读取工程快照。缺失、不可读或校验失败时会清除上次数据，并提示工程相对路径。请核对命令中的工程、起始时间和各输入文件的格式后重新生成。
 
-[audio_monitor.wang](../src/audio_monitor.wang) 的 `draw(v,zh,sample,source,timeline)` 接受当前块、宿主的本地化来源短标签和 [audio_snapshot.wang](../src/audio_snapshot.wang) 校验的时间序列。单块使用 `blackengine.audio/1`，多块使用 `blackengine.audio-series/1`。数据由 [diagnostics.wang](../../src/audio/diagnostics.wang) 汇总。`pick(v,timeline)` 返回从 0 开始的命中下标，越界或无时间轴时返回 −1。文件读取、导航及剪贴板操作由工作区处理。
+[AudioMonitor.wang](../src/AudioMonitor.wang) 的 `draw(v,zh,sample,source,timeline)` 接受当前块、宿主的本地化来源短标签和 [AudioSnapshot.wang](../src/AudioSnapshot.wang) 校验的时间序列。单块使用 `blackengine.audio/1`，多块使用 `blackengine.audio-series/1`。数据由 [Diagnostics.wang](../../src/audio/Diagnostics.wang) 汇总。`pick(v,timeline)` 返回从 0 开始的命中下标，越界或无时间轴时返回 −1。文件读取、导航及剪贴板操作由工作区处理。

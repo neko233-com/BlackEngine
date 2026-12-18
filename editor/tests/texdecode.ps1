@@ -72,7 +72,7 @@ try {
 } finally { $io.Dispose() }
 Push-Location -LiteralPath $root
 try {
-    Invoke-BeProcess $Wang @('build-bin','tests/texdecode.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $Wang @('build-bin','tests/Texdecode.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
 } finally { Pop-Location }
 Invoke-BeProcess "$out/bin/BlackEngine-Editor.exe" @($out) 90 | Tee-Object "$out/session.log"
 "Evidence: $out"

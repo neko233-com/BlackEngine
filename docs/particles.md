@@ -7,12 +7,12 @@
 
 | 文件 | 职责 |
 |---|---|
-| `src/particles/pool.wang` | SoA 对象池：定长容量、复用槽位、每帧零分配 |
-| `src/particles/sim.wang` | 重力 / 线性阻力 / 点吸引子 / 平面碰撞（反弹系数）/ 寿命与大小、颜色曲线 |
-| `src/particles/emit.wang` | 发射器：速率、锥形/球形方向、burst；确定性种子 LCG |
-| `src/particles/render.wang` | 存活粒子压成 billboard 四边形，走 `src/ui/batch.wang` 同一批次，一次提交 |
-| `benchmarks/particles_bench.wang` | 10 万粒子 native AOT 基准（P50/P99、分配数、draw call、内存） |
-| `tests/particles.test.wang` | 6 用例：确定性、零分配、池复用、碰撞、曲线回收、单批 |
+| `src/particles/Pool.wang` | SoA 对象池：定长容量、复用槽位、每帧零分配 |
+| `src/particles/Sim.wang` | 重力 / 线性阻力 / 点吸引子 / 平面碰撞（反弹系数）/ 寿命与大小、颜色曲线 |
+| `src/particles/Emit.wang` | 发射器：速率、锥形/球形方向、burst；确定性种子 LCG |
+| `src/particles/Render.wang` | 存活粒子压成 billboard 四边形，走 `src/ui/Batch.wang` 同一批次，一次提交 |
+| `benchmarks/ParticlesBench.wang` | 10 万粒子 native AOT 基准（P50/P99、分配数、draw call、内存） |
+| `tests/Particles.test.wang` | 6 用例：确定性、零分配、池复用、碰撞、曲线回收、单批 |
 
 ## 数据布局（SoA）
 
@@ -52,7 +52,7 @@
 复跑：
 
 ```powershell
-wang build-bin benchmarks\particles_bench.wang --backend native --no-plugins -o build\part-bench
+wang build-bin benchmarks\ParticlesBench.wang --backend native --no-plugins -o build\part-bench
 .\build\part-bench\blackengine.exe --frames 30
 # RESULT: PASS  active=100000 draw_calls=1 pool_allocations=0
 ```
@@ -81,6 +81,6 @@ wang build-bin benchmarks\particles_bench.wang --backend native --no-plugins -o 
 
 ## 边界
 
-- 只改 `src/particles/`、`tests/particles.test.wang`、`benchmarks/particles_bench.wang`、
+- 只改 `src/particles/`、`tests/Particles.test.wang`、`benchmarks/ParticlesBench.wang`、
   本文档与 `docs/unity-parity.md` 粒子格；未碰 `src/graphics/`、`src/ui/`、`src/platform/`。
 - 未 commit / push / tag。

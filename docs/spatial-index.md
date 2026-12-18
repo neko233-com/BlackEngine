@@ -1,7 +1,7 @@
 # spatial-index — 物理 broadphase 空间索引
 
-纯 Wang（`src/physics/spatial_index.wang`），无 webview、无外部依赖。
-公开 API 全部 PascalCase；通过 `import "../src/physics/spatial_index.wang" as spatial;` 使用。
+纯 Wang（`src/physics/SpatialIndex.wang`），无 webview、无外部依赖。
+公开 API 全部 PascalCase；通过 `import "../src/physics/SpatialIndex.wang" as spatial;` 使用。
 
 ## 定点与确定性硬约束
 
@@ -103,7 +103,7 @@ removals, updates, comparisons, pair_count, bounds(6), 每 id 的 active + 6 坐
 
 `k` = 候选对数；`n = 1000` 实测见下。输出归一化用堆排序 O(k log k)，无临时大分配。
 
-## 数字证据（`tests/spatial_index.test.wang`，解释器与 native 逐字相同）
+## 数字证据（`tests/SpatialIndex.test.wang`，解释器与 native 逐字相同）
 
 ```
 quad2d: objects=28 pairs=46 query_pairs=42 nodes=13 splits=3 tree_cmp=346 brute_cmp=378

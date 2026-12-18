@@ -1,4 +1,4 @@
-# Visual verification — tools/visual_verify.wang
+# Visual verification — tools/VisualVerify.wang
 
 统一、可复跑的"视觉验收"工具：读取 `build/shots` 已落盘的 PNG，逐项判定存在性、PNG 合法性、尺寸、非黑与帧指纹，输出确定性文本报告。不重复渲染任何已有功能。
 
@@ -54,14 +54,14 @@ engine-frame 64×48、urp-full 64×48、urp-minimum 64×48、cube 640×360、cub
 ## 旧正交路径历史记录（2026-12-11）
 
 ```
-wang check src/tools/visual_verify.wang
+wang check src/tools/VisualVerify.wang
 ok: 4 module(s), 92 function(s), 9 struct(s)
 ```
 
 native 全绿：
 
 ```
-wang test tests/visual_verify.test.wang -j 1 --native -v
+wang test tests/VisualVerify.test.wang -j 1 --native -v
 OK engine-frame   bytes=9332  w=64 h=48   hash=6260470129440224  nonblack=3072  expect_hash=6260470129440224
 OK urp-full      bytes=9332  w=64 h=48   hash=6707070438384402  nonblack=3072  expect_hash=6707070438384402
 OK urp-minimum   bytes=9332  w=64 h=48   hash=3721466005051650  nonblack=72    expect_hash=3721466005051650
@@ -75,7 +75,7 @@ native: 7 passed, 0 failed, 0 unsupported, 1 file(s)
 解释器全绿：
 
 ```
-wang test tests/visual_verify.test.wang -j 1 -v
+wang test tests/VisualVerify.test.wang -j 1 -v
 OK engine-frame  bytes=9332 w=64 h=48 hash=6260470129440224 nonblack=3072 expect_hash=6260470129440224
 OK urp-full     bytes=9332 w=64 h=48 hash=6707070438384402 nonblack=3072 expect_hash=6707070438384402
 OK urp-minimum  bytes=9332 w=64 h=48 hash=3721466005051650 nonblack=72   expect_hash=3721466005051650
@@ -86,7 +86,7 @@ result: 7 passed, 0 skipped, 0 failed, 7 total
 ## 未验证 / 边界
 
 - **像素内容正确性（颜色/构图/镜头是否正确）：未验证。** 工具只证明存在、结构合法、非黑、可复现；仍须肉眼看图或参考帧比对。
-- **`image_io.load_png`：未验证（本仓库不存在该函数）。** `src/core/image_io.wang` 只有 `save_png` / `save_ppm`；工具改用 `fs.read_bytes` 的 hex 自行解码，不依赖不存在的 API。
+- **`image_io.load_png`：未验证（本仓库不存在该函数）。** `src/core/ImageIo.wang` 只有 `save_png` / `save_ppm`；工具改用 `fs.read_bytes` 的 hex 自行解码，不依赖不存在的 API。
 - 非 stored-DEFLATE / 非零 filter 的 PNG：未验证；工具返回明确 FAIL，不伪装通过。
 - 默认清单中大图（cube/ui/editor/mario×3）的全解码 hash 与非黑：未验证（`expect_hash=0`，测试只做头检查；解释器下全解码 640×360 太慢）。
 - platform-soft 的精确 hash 在解释器下逐项复现：未验证（最终测试为小图集，排除 128×96；native 探针已实测）。

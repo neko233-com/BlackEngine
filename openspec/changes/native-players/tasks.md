@@ -32,7 +32,7 @@ See [local evidence and limitations](../../../docs/players.md). Keep this change
 - [x] 4.4 WebGPU renderer, cache and browser verification (Web: web/, tools/pack-web.ps1, docs/webgpu-web-validation.md)
 - [x] 4.5 Export Metal renderer and iOS feed sources (root: tools/ios/); compilation and signed device validation remain 1.6
 - [x] 4.6 Compare embedded BTX1 for all four packages and verify offline first launch on Windows, MuMu and Edge; iOS source only
-- [x] 4.7 Native and interpreted manifest/lock tests, each 8/8 including disk readback (src/tools/package_manager.wang, tests/package_manager.test.wang; Wang path lookup and removal in sibling repository)
+- [x] 4.7 Native and interpreted manifest/lock tests, each 8/8 including disk readback (src/tools/PackageManager.wang, tests/PackageManager.test.wang; Wang path lookup and removal in sibling repository)
 
 ## 5. Atomic bundle delivery
 
@@ -54,10 +54,10 @@ Evidence by platform: [BE4 verification](../../../docs/bundles.md).
 - [x] 6.3 Android player, MuMu and JVM tests (Android: tools/android/, tools/pack-apk.wang.ps1, docs/android-player.md)
 - [x] 6.4 Web audio, Edge and GPU tests (Web: web/, tools/pack-web.ps1, docs/webgpu-web-validation.md)
 - [x] 6.5 iOS audio host and feed source export (root: tools/ios/); Apple validation remains 1.6
-- [x] 6.6 Wang DSP clip replacement, interpreter and native byte checks (root: src/audio/audio_system.wang, tests/audio_system.test.wang)
+- [x] 6.6 Wang DSP clip replacement, interpreter and native byte checks (root: src/audio/AudioSystem.wang, tests/AudioSystem.test.wang)
 
 ## 7. Native compilation and real GPU regression
 
-- [x] 7.1 Native Vulkan full pipeline readback compared to the interpreter; no device skip (src/tools/native_frame.wang, scripts/verify-native-frame.ps1). RTX 5070 Ti: 4085 scene pixels, 522 colors; PNG and both streams identical.
+- [x] 7.1 Native Vulkan full pipeline readback compared to the interpreter; no device skip (src/tools/NativeFrame.wang, scripts/verify-native-frame.ps1). RTX 5070 Ti: 4085 scene pixels, 522 colors; PNG and both streams identical.
 - [x] 7.2 Resolve previously unsupported Wang pointer, logging and file/process paths with sibling Wang's native-engine-parity change. All BlackEngine native suites passed (3.2); this is not full coverage of the language.
-- [x] 7.3 Fix offset-camera projection, actual vertex Z and mapped matrix writes in GPU probes (src/graphics/gpu_{scene,post,depth,ui}.wang, tests/gpu_scene.test.wang). Three independent pairs of PNGs matched; see docs/visual-verification.md.
+- [x] 7.3 Fix offset-camera projection, actual vertex Z and mapped matrix writes in GPU probes (src/graphics/gpu_{scene,post,depth,ui}.wang, tests/GpuScene.test.wang). Three independent pairs of PNGs matched; see docs/visual-verification.md.

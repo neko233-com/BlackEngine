@@ -32,7 +32,7 @@ try{
     }finally{Pop-Location}
     Push-Location -LiteralPath $root
     try{
-        Invoke-BeProcess $wang @('build-bin','src/tools/check_config.wang','--backend','native','--no-plugins','-o',"$base/engine") 240 | Out-Null
+        Invoke-BeProcess $wang @('build-bin','src/tools/CheckConfig.wang','--backend','native','--no-plugins','-o',"$base/engine") 240 | Out-Null
     }finally{Pop-Location}
     Push-Location -LiteralPath $base
     try{

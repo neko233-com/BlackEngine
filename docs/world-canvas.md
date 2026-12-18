@@ -1,12 +1,12 @@
 # 把 2D UI 放进 3D 场景
 
-[world_canvas.wang](../src/ui/world_canvas.wang) 将现有 [CanvasSystem](../src/ui/canvas_system.wang) 绘制到可复用纹理，再把纹理投影到世界平面。适用于控制台、设备屏幕、角色头顶血条和可点击的空间面板。原有 `CanvasSetOrigin` 仍控制画布内部的二维偏移。空间位置、尺寸与朝向由 `Surface` 设置。
+[WorldCanvas.wang](../src/ui/WorldCanvas.wang) 将现有 [CanvasSystem](../src/ui/CanvasSystem.wang) 绘制到可复用纹理，再把纹理投影到世界平面。适用于控制台、设备屏幕、角色头顶血条和可点击的空间面板。原有 `CanvasSetOrigin` 仍控制画布内部的二维偏移。空间位置、尺寸与朝向由 `Surface` 设置。
 
 ## 接入场景
 
 可选的[硬件画布](gpu-ui.md)先用 `canvas_gl.refresh(d,s)` 提交纹理并同步命中表，成功后用 `world.draw_published(f,s)` 投影。动态粒子由调用方主动刷新。若表面尚未发布或布局已失效，该投影调用返回 −1。投影、遮挡与指针坐标仍使用下述空间规则。
 
-以下片段可放在 `src/tools/` 的 Wang 程序中。引入 `../ui/world_canvas.wang` 为 `world`，`../ui/canvas_system.wang` 为 `ui`，`../ui/canvas.wang` 为 `canvas`，`../core/bmath.wang` 为 `m`。宿主已有场景目标图 `img`、透视相机 `cam` 和屏幕指针 `pointer`。
+以下片段可放在 `src/tools/` 的 Wang 程序中。引入 `../ui/WorldCanvas.wang` 为 `world`，`../ui/CanvasSystem.wang` 为 `ui`，`../ui/Canvas.wang` 为 `canvas`，`../core/Bmath.wang` 为 `m`。宿主已有场景目标图 `img`、透视相机 `cam` 和屏幕指针 `pointer`。
 
 ```wang
 // 初始化一次。17 为游戏分配的稳定表面 ID。
@@ -32,7 +32,7 @@ if hit.surface==17 && hit.target_id==action && hit.kind=="click" {
 
 1. `frame(img)` 绑定固定尺寸的 CPU 图像，宽高各 1 至 4096。改变渲染分辨率时调用 `world.retarget(f,img)`，成功后重新准备相机。旧命中和按下状态会失效。所有权数组按使用过的最大目标复用。若需要释放峰值容量，可在切换场景时更换 Frame。每个目标像素额外保存一个 int64 命中记录。多个空间面板共用这一份记录。
 2. `surface(id,w,h)` 需要非负唯一 ID，纹理宽高各 1 至 2048。每个表面有一个 `sys` 和一张 `texture`。默认宽高按每 100 个纹理像素对应 1 个世界单位换算。画布局部坐标从左上角开始，向右、向下递增。世界单位宽高与纹理比例不同时内容会拉伸。
-3. `begin(f,cam)` 复用 [billboard.prepare](../src/render/billboard.wang) 快照相机参数，并使上一帧的像素记录失效。它不会清除颜色和深度。先清屏、画网格及其他遮挡物，再画世界 UI。所有面板绘制完毕后才能取命中。后续再向同一目标写入网格或对画面做几何扭曲，命中记录不会随之更新。
+3. `begin(f,cam)` 复用 [billboard.prepare](../src/render/Billboard.wang) 快照相机参数，并使上一帧的像素记录失效。它不会清除颜色和深度。先清屏、画网格及其他遮挡物，再画世界 UI。所有面板绘制完毕后才能取命中。后续再向同一目标写入网格或对画面做几何扭曲，命中记录不会随之更新。
 4. 每帧可提交最多 256 块表面，每块只调用一次 `draw`。返回值为本次实际写入的像素数，完全被遮挡或在视野外时为 0，参数错误返回 −1 并设置 `f.error`。后续更近的表面可覆盖先前的像素。
 5. 静态纹理可跨帧复用。首次绘制以及布局失效后自动重绘。直接修改文字、颜色、背景或交互过滤选项后设置 `s.dirty=true`。直接修改锚点、层级等布局数据时还要设置 `s.sys.layout_dirty=true`。自绘图表可先调用 `world.refresh(s)`，随后向 `s.texture` 写入像素。每次刷新都会重新清底并绘制控件，自绘装饰需要随之重画。
 
@@ -65,26 +65,26 @@ Assert(world.draw(f,s)>=0);
 
 覆盖率为零时不改颜色、深度或命中。非零时混合并写深度，低于命中阈值时保留此前的命中。圆角和色键在混合前执行。
 
-`pick(f,x,y)` 返回被看见的表面、局部像素 `x,y` 和最上方可交互控件的 `target_id`。命中背景时表面 ID 仍有效，控件 ID 为 −1。没有命中时两种 ID 和坐标都是 −1。默认只接收 `button`，避免文字遮住按钮。设置 `buttonsOnly=false` 后可命中所有可见控件。局部路由复用 [event.dispatch](../src/ui/event.wang)，遵守层级裁剪和绘制顺序。
+`pick(f,x,y)` 返回被看见的表面、局部像素 `x,y` 和最上方可交互控件的 `target_id`。命中背景时表面 ID 仍有效，控件 ID 为 −1。没有命中时两种 ID 和坐标都是 −1。默认只接收 `button`，避免文字遮住按钮。设置 `buttonsOnly=false` 后可命中所有可见控件。局部路由复用 [event.dispatch](../src/ui/Event.wang)，遵守层级裁剪和绘制顺序。
 
 `route(f,pointer)` 接收渲染目标坐标，通过 `kind` 返回 `hover`、`press`、`drag`、`click` 或 `none`。只有同一表面同一控件内的按下与释放才能触发点击。此便捷入口跟踪一个指针。失焦或控件销毁时调用 `cancel(f)` 清理按下状态。多个触点、窗口缩放和黑边请使用[多指针路由](world-input.md)。不要在一次绘制与其输入处理之间改动表面 ID、纹理尺寸或布局。
 
 ## 无窗口验证
 
-在仓库根目录用 PowerShell 7.7+ 执行。[测试](../tests/world_canvas.test.wang) 覆盖前景网格、面板重叠、色键和圆角、跨帧点击、倾斜平面、双面显示、裁剪和缓冲复用。[样帧程序](../src/tools/world_canvas_shot.wang) 只接收一个 PNG 输出路径，建议指定新文件。
+在仓库根目录用 PowerShell 7.7+ 执行。[测试](../tests/WorldCanvas.test.wang) 覆盖前景网格、面板重叠、色键和圆角、跨帧点击、倾斜平面、双面显示、裁剪和缓冲复用。[样帧程序](../src/tools/WorldCanvasShot.wang) 只接收一个 PNG 输出路径，建议指定新文件。
 
 ```powershell
 #requires -Version 7.7
 $ErrorActionPreference = 'Stop'
 . ./scripts/guard.ps1
 $wang = Get-Wang
-Invoke-BeProcess $wang @('test','tests/world_canvas.test.wang','--strict') 120
-Invoke-BeProcess $wang @('test','tests/world_canvas.test.wang','--strict','--native') 120
+Invoke-BeProcess $wang @('test','tests/WorldCanvas.test.wang','--strict') 120
+Invoke-BeProcess $wang @('test','tests/WorldCanvas.test.wang','--strict','--native') 120
 $run = New-BeRunCache
 try {
     $bin = Join-Path $run.FullName 'bin'
     Invoke-BeProcess $wang @(
-        'build-bin','src/tools/world_canvas_shot.wang','--backend','native','--no-plugins','-o',$bin
+        'build-bin','src/tools/WorldCanvasShot.wang','--backend','native','--no-plugins','-o',$bin
     ) 240
     $exe = @(Get-ChildItem -LiteralPath $bin -File -Filter '*.exe')
     if ($exe.Count -ne 1) { throw 'Expected one native executable' }

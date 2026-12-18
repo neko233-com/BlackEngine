@@ -15,7 +15,7 @@
 - 扁平 golden：三簇注册 → error_limit=500 选中 1 簇；5000 选中 3 簇且 id 升序稳定；双跑 hash 一致。
 - 层级 golden：root(1000) → child(100,500) → grandchild(10) 与独立 root(0)：limit 1000 选 `[10,40]` 5 tris；500 选 `[20,21,40]` 7 tris；50 选 `[21,30,40]` 6 tris；反向相机整树剔除为 0；循环层级与负阈值拒绝；`Render` 非黑且 `frame_hash != 0`。
 - 视锥：aspect=1、tan=0.5 时侧向 20 单位的簇被剔除，aspect=4 时保留；反向相机为 0；方向向量 (3,0,0) 归一化后正常；非正 tan/aspect 拒绝。
-- 双端：`wang test tests/virtual_geometry.test.wang -j 1` 与 `--native` 均 4/4。
+- 双端：`wang test tests/VirtualGeometry.test.wang -j 1` 与 `--native` 均 4/4。
 
 ## 边界
 

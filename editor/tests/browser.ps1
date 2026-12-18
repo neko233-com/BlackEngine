@@ -64,7 +64,7 @@ try {
     for ($i=0;$i -lt 4100;++$i) { [IO.File]::WriteAllText(("$proj/Editor/demo-{0:0000}.wang" -f $i),'') }
     Push-Location -LiteralPath $root
     try {
-        Invoke-BeProcess $Wang @('build-bin','tests/browser.wang','--backend','native','--no-plugins','-o',"$out/bin") 300 -SlotWaitSeconds 30
+        Invoke-BeProcess $Wang @('build-bin','tests/Browser.wang','--backend','native','--no-plugins','-o',"$out/bin") 300 -SlotWaitSeconds 30
     } finally { Pop-Location }
     Invoke-BeProcess "$out/bin/BlackEngine-Editor.exe" @($proj,$out) 120 -SlotWaitSeconds 30 | Tee-Object "$out/session.log"
     Add-Type -AssemblyName System.Drawing

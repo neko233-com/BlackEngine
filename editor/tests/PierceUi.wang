@@ -1,0 +1,209 @@
+// Native Editor surface, real GPU picking and HWND message dispatch. All
+// input goes exclusively to this test window's thread; no global mouse moves.
+import gui;
+import "../src/Host.wang" as host;
+import "../src/Project.wang" as project;
+import "../src/Workspace.wang" as editor;
+import "../src/Scene.wang" as scene;
+@Version("1")
+
+let SIDE:string="9223372036854775807";
+let CTRL:int64=32768;
+let BOTH:int64=32896;
+fn User(name:string)->ptr{return Ptr.Resolve("user32.dll",name);}
+fn Pump(s:editor.State,v:gui.Ui){
+    gui.poll(v);Assert(!v.close);
+    editor.Event(s,v);editor.Tick(s,v,false);
+    Assert(!host.Running(s.task) && !s.duo_running && !s.duo_request);
+    Assert(!s.view.drag && !s.box.active);
+    if(v.dirty){editor.Draw(s,v);}
+}
+fn Send(s:editor.State,v:gui.Ui,msg:int64,wp:int64,lp:int64,mods:int64){
+    let prior=Ptr.Alloc(256);let keys=Ptr.Alloc(256);
+    Assert(Ptr.CallI32(User("GetKeyboardState"),prior)!=0);
+    Ptr.StoreI32(Ptr.Add(keys,16),mods);
+    Assert(Ptr.CallI32(User("PostMessageW"),v.host.hwnd,msg,wp,lp)!=0);
+    var i:int64=0;var seen=false;
+    while(i<80 && !seen){
+        Assert(Ptr.CallI32(User("SetKeyboardState"),keys)!=0);
+        Pump(s,v);
+        Assert(Ptr.CallI32(User("SetKeyboardState"),prior)!=0);
+        seen=v.key==msg || (msg==256 && v.key==wp);i+=1;
+    }
+    Ptr.Free(prior);Ptr.Free(keys);
+    if(!seen){Panic("Missing HWND input "+ToString(msg)+" "+ToString(wp));}
+}
+fn Key(s:editor.State,v:gui.Ui,code:int64){
+    Io.Println("key "+ToString(code));Send(s,v,256,code,1,0);
+}
+fn Find(v:gui.Ui,id:string)->gui.Hit{
+    var i=v.hits.Len()-1;
+    while(i>=0 && v.hits.Get(i).id!=id){i-=1;}
+    if(i<0){Panic("Missing hit: "+id);}
+    let h=v.hits.Get(i);
+    Assert(h.x>=0 && h.y>=0 && h.x+h.w<=v.width && h.y+h.h<=v.height);
+    return h;
+}
+fn Click(s:editor.State,v:gui.Ui,id:string){
+    let h=Find(v,id);
+    Io.Println("click "+id);
+    Send(s,v,513,1,h.x+h.w/2+(h.y+h.h/2)*65536,0);
+    AssertEq(v.target,id);
+}
+fn Capture(s:editor.State,v:gui.Ui,out:string,name:string){
+    v.capture_path=out+"/"+name+".bmp";editor.Draw(s,v);
+    Io.Println("GPU "+name);
+}
+fn Row(v:gui.Ui,name:string,id:string){
+    let h=Find(v,id);
+    Io.Println("ROI "+name+" "+id+" "+ToString(h.x)+" "+ToString(h.y)+" "+ToString(h.w)+" "+ToString(h.h));
+}
+fn Selected(s:editor.State,ids:string){
+    let actual=editor.SelectedIds(s).Join(",");
+    Io.Println("selection ["+actual+"] active="+s.id);
+    AssertEq(actual,ids);Assert(!s.emptySelection && s.choice.members.Has(s.id));
+    AssertEq(s.choice.active,s.id);
+}
+fn Right(s:editor.State,v:gui.Ui,x:int64,y:int64,mods:int64){
+    let xy=x+y*65536;
+    var buttons:int64=8;
+    if(mods==BOTH){buttons=12;}
+    Io.Println("right "+ToString(x)+" "+ToString(y)+" mods="+ToString(mods));
+    Send(s,v,516,buttons+2,xy,mods);
+    AssertEq(v.target,"viewport");
+    Send(s,v,517,buttons,xy,mods);
+}
+fn Layers(s:editor.State,v:gui.Ui,mods:int64,ids:string){
+    let cam=s.view.camera;
+    Right(s,v,cam.cx,cam.cy,mods);
+    Io.Println("menu="+s.kind+" ids="+s.layers.ids.Join(","));
+    if(ids==""){AssertEq(s.kind,"");return;}
+    AssertEq(s.kind,"Pierce");AssertEq(s.layers.ids.Join(","),ids);
+    AssertEq(s.layers.labels.Len(),s.layers.ids.Len());
+    AssertEq(s.picker.query,"");AssertEq(s.picker.index.Len(),s.layers.ids.Len());
+    var i:int32=0;
+    while(i<s.layers.ids.Len()){
+        let id=s.layers.ids.Get(i);
+        let label=s.layers.labels.Get(i);
+        Io.Println("label "+label);
+        Assert(label.Contains("#"+id));
+        if(id=="1"){Assert(label.Contains("Front 前景"));}
+        else{Assert(id=="0" && label.Contains("Back 后景"));}
+        i+=1;
+    }
+}
+fn Pick(s:editor.State,v:gui.Ui,id:string){
+    let cam=s.view.camera;
+    Io.Println("left expected="+id);
+    Send(s,v,513,1,cam.cx+cam.cy*65536,0);
+    AssertEq(v.target,"viewport");AssertEq(s.kind,"");Selected(s,id);
+}
+fn MenuCases(s:editor.State,v:gui.Ui,out:string){
+    Click(s,v,"node"+SIDE);Selected(s,SIDE);
+    let origin=s.view.camera.cx;
+    Io.Println("SCENE "+ToString(origin)+" "+ToString(s.view.camera.cy));
+    Layers(s,v,CTRL,"1,0");Selected(s,SIDE);
+    Capture(s,v,out,"menu");Row(v,"menu","pick0");Row(v,"menu","pick1");
+    Key(s,v,27);AssertEq(s.kind,"");Selected(s,SIDE);
+    Layers(s,v,CTRL,"1,0");
+    Click(s,v,"pick1");AssertEq(s.kind,"");Selected(s,"0");
+    Capture(s,v,out,"back");
+    Layers(s,v,CTRL,"1,0");
+    Click(s,v,"pick0");AssertEq(s.kind,"");Selected(s,"1");
+    Capture(s,v,out,"front");
+    // Filter by case-insensitive name. The first displayed result is
+    // underlying item one; Enter must use that index and not row zero.
+    Layers(s,v,CTRL,"1,0");
+    Send(s,v,258,98,1,0);Send(s,v,258,97,1,0);
+    AssertEq(s.picker.query,"ba");AssertEq(s.picker.index.Len(),1);AssertEq(s.picker.index.Get(0),1);
+    Capture(s,v,out,"search");Row(v,"search","pick1");
+    Key(s,v,13);AssertEq(s.kind,"");Selected(s,"0");
+    // No results means Enter must not commit a candidate.
+    Layers(s,v,CTRL,"1,0");
+    Send(s,v,258,122,1,0);AssertEq(s.picker.index.Len(),0);
+    Key(s,v,13);AssertEq(s.kind,"Pierce");Selected(s,"0");
+    Key(s,v,27);AssertEq(s.kind,"");Selected(s,"0");
+    // Intervening popup activity breaks a Hierarchy double click even
+    // if both row clicks arrive inside the system double-click timeout.
+    Click(s,v,"node"+SIDE);
+    AssertEq(s.view.camera.cx,origin);
+    Layers(s,v,BOTH,"1,0");
+    // The modifiers have been released by the time a row is clicked.
+    Click(s,v,"pick1");AssertEq(s.kind,"");Selected(s,"0,"+SIDE);
+    Layers(s,v,BOTH,"1,0");
+    Send(s,v,258,35,1,0);Send(s,v,258,49,1,0);
+    AssertEq(s.picker.query,"#1");AssertEq(s.picker.index.Len(),1);AssertEq(s.picker.index.Get(0),0);
+    Key(s,v,13);AssertEq(s.kind,"");Selected(s,"0,1,"+SIDE);
+    Capture(s,v,out,"added");
+    let prior=s.id;let anchor=s.choice.anchor;
+    Layers(s,v,CTRL,"1,0");
+    Key(s,v,27);Selected(s,"0,1,"+SIDE);AssertEq(s.id,prior);AssertEq(s.choice.anchor,anchor);
+    // A member can become active without losing either of its companions.
+    Layers(s,v,BOTH,"1,0");
+    Key(s,v,40);Key(s,v,13);Selected(s,"0,1,"+SIDE);AssertEq(s.id,"0");
+    let cam=s.view.camera;
+    let xy=cam.cx+cam.cy*65536;
+    Send(s,v,513,5,xy,128);
+    AssertEq(v.target,"viewport");Selected(s,"0,1,"+SIDE);AssertEq(s.id,"1");
+    Send(s,v,513,9,xy,CTRL);Selected(s,"0,"+SIDE);
+    Send(s,v,513,9,xy,CTRL);Selected(s,"0,1,"+SIDE);AssertEq(s.id,"1");
+    Layers(s,v,CTRL,"1,0");
+    Send(s,v,258,21518,1,0);
+    AssertEq(s.picker.query,"后");AssertEq(s.picker.index.Len(),1);AssertEq(s.picker.index.Get(0),1);
+    Key(s,v,13);Selected(s,"0");
+    // Search metadata remains bilingual even when the caption is compact.
+    Layers(s,v,CTRL,"1,0");
+    Send(s,v,258,26041,1,0);Send(s,v,258,22359,1,0);
+    AssertEq(s.picker.query,"方块");AssertEq(s.picker.index.Len(),2);
+    Key(s,v,27);Selected(s,"0");
+    let side=scene.Project(cam,-2.3,0.0,0.0);
+    Right(s,v,side.x,side.y,CTRL);
+    AssertEq(s.kind,"Pierce");AssertEq(s.layers.ids.Join(","),SIDE);
+    Assert(s.layers.labels.Get(0).Contains("#"+SIDE) && s.layers.labels.Get(0).Contains("Hill"));
+    Key(s,v,13);Selected(s,SIDE);
+}
+fn CycleAndMasks(s:editor.State,v:gui.Ui,out:string){
+    Click(s,v,"node0");
+    Pick(s,v,"1");Pick(s,v,"0");Pick(s,v,"1");
+    // A key without a command should still break the repeat sequence.
+    Key(s,v,119);Pick(s,v,"1");
+    // 2px jitter is still a repeat, a 3px displacement from there is not.
+    let pt=s.view.camera;
+    Send(s,v,513,1,pt.cx+2+pt.cy*65536,0);Selected(s,"0");
+    Pick(s,v,"1");
+    Send(s,v,513,1,pt.cx+3+pt.cy*65536,0);Selected(s,"1");
+    Pick(s,v,"1");
+    Click(s,v,"eye:1");Click(s,v,"eye:1");Pick(s,v,"1");
+    Click(s,v,"eye:1");Layers(s,v,CTRL,"0");
+    Capture(s,v,out,"hidden");Row(v,"hidden","pick0");
+    Key(s,v,27);Pick(s,v,"0");
+    Click(s,v,"eye:1");Pick(s,v,"1");
+    Click(s,v,"hand:1");Layers(s,v,CTRL,"0");
+    Capture(s,v,out,"blocked");Row(v,"blocked","pick0");
+    Key(s,v,27);Pick(s,v,"0");
+    Click(s,v,"eye:0");Layers(s,v,CTRL,"");Selected(s,"0");
+    Click(s,v,"eye:0");Click(s,v,"hand:1");
+    let cam=s.view.camera;
+    Right(s,v,cam.right-45,cam.bottom-60,CTRL);
+    AssertEq(s.kind,"");Selected(s,"0");
+    Pick(s,v,"1");
+}
+fn main(){
+    let args=host.Args();
+    Assert(args.Len()==3 && host.Safe(args.Get(0)+"/.editor-disposable"));
+    let p=project.Open(args.Get(0),args.Get(1));
+    Assert(p.gameplay && p.demo=="demo3d");
+    let original=p.scene.text;
+    let v=gui.window("BlackEngine Editor / Overlap QA",1470,940);
+    Assert(gui.typeface(v,"BlackEngine Sans"));
+    let s=editor.Model(p);
+    editor.Classic(s);editor.ProjectView(s);Pump(s,v);editor.Draw(s,v);
+    Assert(!s.game && s.shapes.Len()==3 && s.ids.Join(",")=="0,1,"+SIDE && s.view.tool=="Move");
+    Key(s,v,81);
+    MenuCases(s,v,args.Get(2));CycleAndMasks(s,v,args.Get(2));
+    Assert(!editor.Busy(s) && !project.Dirty(p.scene) && !project.Dirty(p.game));
+    Assert(p.scene.index==0 && p.scene.history.Len()==1 && p.scene.text==original && p.game.history.Len()==1);
+    AssertEq(project.Read(p.scene.path),original);
+    editor.Shutdown(s);gui.shutdown(v);
+    Io.Println("Pierce HWND PASS");
+}

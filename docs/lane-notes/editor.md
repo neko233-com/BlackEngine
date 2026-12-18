@@ -6,15 +6,15 @@
 
 ## 交付文件
 
-- `src/editor/scene_io.wang` — `Scene` + `Camera` 行式序列化：保存 / 加载 / 按 id 查找；save→load→再 save 字节一致。
-- `src/editor/editor.wang` — 编辑器外壳：工具栏 / Hierarchy / Inspector / Scene 视口 / Console 五区布局，点选、键盘移动、删除、新建 cube、模式与吸附开关，脏标记合批。
-- `src/editor/run_editor.wang` — 无头运行器：脚本化输入序列，落关键帧 PNG，打印耗时、draw call、往返校验结果。
-- `src/editor/hot_reload.wang` — 开发期热更状态契约：保留三元组快照 / 逐位校验 / schema 兼容分类 / 回滚记录 / mtime 轮询钩子。
-- `src/editor/run_hotreload.wang` — 热更契约无头运行器：accept / reject 场景与 schema 分类表。
-- `src/editor/bench_hotreload.wang` — 热更性能基准运行器：单进程 50 轮契约层耗时与分配代理采样。
-- `tests/editor_io.test.wang` — 5 个序列化往返用例。
-- `tests/editor_layout.test.wang` — 7 个布局 / 交互状态用例。
-- `tests/editor_hot_reload.test.wang` — 10 个热更契约用例。
+- `src/editor/SceneIo.wang` — `Scene` + `Camera` 行式序列化：保存 / 加载 / 按 id 查找；save→load→再 save 字节一致。
+- `src/editor/Editor.wang` — 编辑器外壳：工具栏 / Hierarchy / Inspector / Scene 视口 / Console 五区布局，点选、键盘移动、删除、新建 cube、模式与吸附开关，脏标记合批。
+- `src/editor/RunEditor.wang` — 无头运行器：脚本化输入序列，落关键帧 PNG，打印耗时、draw call、往返校验结果。
+- `src/editor/HotReload.wang` — 开发期热更状态契约：保留三元组快照 / 逐位校验 / schema 兼容分类 / 回滚记录 / mtime 轮询钩子。
+- `src/editor/RunHotreload.wang` — 热更契约无头运行器：accept / reject 场景与 schema 分类表。
+- `src/editor/BenchHotreload.wang` — 热更性能基准运行器：单进程 50 轮契约层耗时与分配代理采样。
+- `tests/EditorIo.test.wang` — 5 个序列化往返用例。
+- `tests/EditorLayout.test.wang` — 7 个布局 / 交互状态用例。
+- `tests/EditorHotReload.test.wang` — 10 个热更契约用例。
 - `docs/hot-reload.md` — 引擎侧热更分叉、职责边界、迁移语义与实测记录。
 
 ## 验证记录（本机实跑）
@@ -23,11 +23,11 @@
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\editor\scene_io.wang
+& $w check src\editor\SceneIo.wang
 # ok: 4 module(s), 108 function(s), 16 struct(s)
-& $w check src\editor\editor.wang
+& $w check src\editor\Editor.wang
 # ok: 15 module(s), 231 function(s), 29 struct(s)
-& $w check src\editor\run_editor.wang
+& $w check src\editor\RunEditor.wang
 # ok: 16 module(s), 233 function(s), 29 struct(s)
 & $w test . -j 4
 ```
@@ -43,7 +43,7 @@ result: 94 passed, 0 skipped, 0 failed, 94 total
 ### Native AOT 构建与运行
 
 ```powershell
-& $w build-bin src/editor/run_editor.wang --backend native --no-plugins -o build\editor
+& $w build-bin src/editor/RunEditor.wang --backend native --no-plugins -o build\editor
 .\build\editor\blackengine.exe
 ```
 
@@ -54,7 +54,7 @@ result: 94 passed, 0 skipped, 0 failed, 94 total
 log[0]: editor ready
 log[1]: select Cube
 log[2]: color set Cube
-log[3]: saved build/scene.wang (681 chars)
+log[3]: saved build/Scene.wang (681 chars)
 log[4]: scene text applied
 log[5]: select Cube
 scene: entities=4 viewport=300x276
@@ -87,7 +87,7 @@ shot=build/shots/editor.png
 - 帧尺寸 640×360；视口矩形 300×276。
 - 说明：`frame_ms` = 视口离屏渲染 + 像素拷贝 + 面板合批整段；`panel_ms` 只量面板段。单次测量、debug 构建，Release 会更快；数字用于回归对比，不作为性能承诺。
 
-## 布局常量（`editor.wang`）
+## 布局常量（`Editor.wang`）
 
 - `TOOLBAR_H = 28`，`HIER_W = 160`，`INSP_W = 180`，`CONSOLE_H = 56`。
 - 视口 = 帧宽 − 左右侧栏，帧高 − 工具栏 − Console；640×360 下为 300×276。
@@ -114,7 +114,7 @@ shot=build/shots/editor.png
 | 输入 | 动作 |
 | --- | --- |
 | 鼠标点击工具栏按钮 | Play 切换模式 / Step 单步 / Save 存盘 / Load 读盘 / Snap 切换吸附 |
-| 鼠标点击 Hierarchy 行 | 选中对应实体（命中检测走 `ui/event.wang` 的 `dispatch`） |
+| 鼠标点击 Hierarchy 行 | 选中对应实体（命中检测走 `ui/Event.wang` 的 `dispatch`） |
 | `arrow_left` / `arrow_right` | 选中实体沿 X 移动 ±`snap_step` |
 | `arrow_up` / `arrow_down` | 选中实体沿 Z 移动 ±`snap_step` |
 | `delete` | 删除选中实体，清空选中 |
@@ -134,7 +134,7 @@ pipeline 只接受整张 Image、没有 sub-rect 参数；本车道不改 `src/r
 3. 在离屏 Image 上叠加网格地面线（XZ ±3 网格）与选中实体三轴 gizmo（X 红 / Y 绿 / Z 蓝）；
 4. 逐像素把离屏 Image 拷进主帧视口矩形。
 
-## 序列化格式（`scene_io.wang`）
+## 序列化格式（`SceneIo.wang`）
 
 `\n` 分隔、一行一条记录，`#` 开头为注释。浮点固定 6 位小数，重解析后格式回写同一文本：
 
@@ -181,7 +181,7 @@ json 内置包在 Cranelift native 下的可用性本机未验证；固定行式
 
 ## 测试覆盖
 
-`editor_io.test.wang`：
+`EditorIo.test.wang`：
 
 - 往返字节一致（负位置、负旋转、非整数缩放均覆盖）。
 - 实体字段存活：name / position / rotation / scale / albedo / visible。
@@ -189,7 +189,7 @@ json 内置包在 Cranelift native 下的可用性本机未验证；固定行式
 - 颜色打包 / 解包稳定。
 - 未知 kind 回落 cube（顶点数 24）。
 
-`editor_layout.test.wang`：
+`EditorLayout.test.wang`：
 
 - 新建编辑器默认状态（edit、吸附开、无选中、步长 0.5）。
 - 新建 cube 自动选中新实体。
@@ -204,7 +204,7 @@ json 内置包在 Cranelift native 下的可用性本机未验证；固定行式
 设计与 API 见 `docs/hot-reload.md`。要点：
 
 - **分叉**：编辑器 / 开发期走 VM + `.wanglib` 整包装载换装；发布 Cranelift native 不支持热更，性能优先。
-- **职责**：Wang 层无 spawn / 运行时装库内置入口（已核对内置表）；编译→装载由宿主 / CLI watcher（`wang run -w`）拥有，引擎 `hot_reload.wang` 只做状态快照、逐位校验、schema 兼容分类、回滚记录与轮询钩子。
+- **职责**：Wang 层无 spawn / 运行时装库内置入口（已核对内置表）；编译→装载由宿主 / CLI watcher（`wang run -w`）拥有，引擎 `HotReload.wang` 只做状态快照、逐位校验、schema 兼容分类、回滚记录与轮询钩子。
 - **保留三元组**：`px/py/pz`（float64 三项都比）、`score`（int）、`entity_count`（int）。
 - **迁移**：同名同类型保留；新增字段零值 / `@default`；删除字段打 dropped 记；类型不兼容整包拒绝；改名保守拒绝。
 
@@ -229,11 +229,11 @@ json 内置包在 Cranelift native 下的可用性本机未验证；固定行式
 - RSS（MB）：WorkingSet r10 13.68 / r20 13.89 / r30 13.90 / r40 13.92 / r50 13.92；Private 3.34 / 3.62 / 3.62 / 3.64 / 3.64。末两点持平，未见单调增长。
 - 状态保留：末轮心跳 `score=10 entities=4`，未重置。
 
-**引擎契约层**（`bench_hotreload.wang` 单进程内）：50 轮 × 内层 500 次，accept=25000 reject=0；每轮内层块 P50 242 ms / P99 341 ms；累计快照对象 10000→50000，`gc.collect()` 回收 0（局部对象引用计数即时释放，无循环残留）。
+**引擎契约层**（`BenchHotreload.wang` 单进程内）：50 轮 × 内层 500 次，accept=25000 reject=0；每轮内层块 P50 242 ms / P99 341 ms；累计快照对象 10000→50000，`gc.collect()` 回收 0（局部对象引用计数即时释放，无循环残留）。
 
 **复测踩坑**：首轮 harness 用 temp + `Move-Item`，文件改名瞬间缺失，watcher 轮询读到 `cannot open ... os error 2`，4 轮漏触发（46/50）；直写原文件后 50/50。漏触发判为 harness 文件写竞态，**非装载器缺陷**——旧模块持续服务、无拒绝、无崩溃。
 
-补充：`bench_hotreload.wang` 是性能基准运行器，不是 `*.test.wang`；契约断言仍由 `tests/editor_hot_reload.test.wang` 覆盖。
+补充：`BenchHotreload.wang` 是性能基准运行器，不是 `*.test.wang`；契约断言仍由 `tests/EditorHotReload.test.wang` 覆盖。
 
 ## 未做 / 受限项
 

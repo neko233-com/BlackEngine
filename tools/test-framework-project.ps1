@@ -27,7 +27,7 @@ foreach ($template in 'demo2d','demo3d') {
         }
         Test-Wang tests
     } finally { Pop-Location }
-    $copy="$project/vendor/Framework233-BlackEngine/src/lib.wang"
+    $copy="$project/vendor/Framework233-BlackEngine/src/Lib.wang"
     $original=[IO.File]::ReadAllText($copy)
     $custom=$original.Replace('return input.InputMaskSwap(keys, a, b);','return keys;')
     if ($original -ceq $custom) { throw 'Framework facade changed: update local edit fixture' }
@@ -36,12 +36,12 @@ foreach ($template in 'demo2d','demo3d') {
         if ($change -eq 'custom') { [IO.File]::WriteAllText($copy,$custom) }
         $stage="$root/$template-$change"
         [void][IO.Directory]::CreateDirectory("$stage/src")
-        $entry="$stage/src/player_geometry.wang"
+        $entry="$stage/src/PlayerGeometry.wang"
         [IO.File]::WriteAllText($entry,'')
         & "$PSScriptRoot/stage-game.ps1" -Project $project -Stage $stage -Entry $entry -GameplayOnly
         $op=if ($change -eq 'custom') { '>' } else { '<' }
         $probe=@"
-import "player_geometry.wang" as player;
+import "PlayerGeometry.wang" as player;
 @test
 fn project_copy() {
     let session = player.project_create();

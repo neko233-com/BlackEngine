@@ -3,7 +3,7 @@ function Build-DirectPreview {
     # Exercise the lower-level route used by native performance probes.
     $stage=[IO.Directory]::CreateDirectory("$session/stage").FullName
     Copy-Item -LiteralPath "$root/wang.toml","$root/src" -Destination $stage -Recurse
-    $entry="$stage/src/windows_player.wang"
+    $entry="$stage/src/WindowsPlayer.wang"
     $plan=(& "$root/tools/project-graph.ps1" -Project $project).Selected
     & "$root/tools/stage-game.ps1" -Project $project -Stage $stage -Entry $entry -Speed 1
     $asset=@{BaseScene="$stage/base.bemesh";BaseTexture="$stage/base.betex";BaseAudio="$stage/base.beaudio"}

@@ -1,0 +1,477 @@
+// BlackEngine — 平台目标矩阵 + GPU/shader 能力面（纯 Wang，确定性文本）。
+//
+// 职责边界：本文件只做「矩阵定义 + 解析/序列化 + 校验 + 报告生成」，不启动构建、
+// 不探测 FFI、不读墙钟、不用随机源。build/verify 字段是只读命令引用，指向仓库里
+// 已验证的脚本或上游路径；状态只表达本机已实测事实，未跑过的一律 planned/blocked。
+//
+// 零全局可变状态：顶层 let 均为不可变字面量；每次 DefaultMatrix()/Parse() 都新建
+// 自己的 Target / ShaderBackend / List，AOT 下不依赖跨调用全局。
+//
+// 本机能力面（实测 2026-12-11，Windows x64）：
+//   - java/javac/gradle/keytool/apksigner、xcodebuild/swiftc/ipa 全 MISSING；
+//     JAVA_HOME / ANDROID_HOME / ANDROID_SDK_ROOT 空。
+//   - glslangValidator / spirv-val / naga / dxc / glslc 全 MISSING。
+//   - WiX v7 在 C:\Program Files\WiX Toolset v7.0\bin\wix.exe（不在 PATH）。
+//   - 上游 wang 仓库 scripts\build-apk.ps1 要求 JDK17 + Android SDK platform 35
+//     + build-tools 35.0.0；本机未满足，未产出 APK。
+//   - iOS 只能 macOS + Xcode；本机未产出 IPA。
+
+import os;
+
+@Version("1")
+
+let STATUS_VERIFIED: string = "verified";
+let STATUS_PLANNED: string = "planned";
+let STATUS_BLOCKED: string = "blocked";
+let MATRIX_HEADER: string = "# BlackEngine platform targets v1";
+let SHADER_GATE_NOTE: string = "shader source generation is NOT validator verification; wsc emits WGSL/MSL/SPIR-V bytes; only an offline validator or a real GPU device verifies semantics";
+
+// ---- data --------------------------------------------------------------------
+
+pub class Target {
+    name: string;          // 唯一，稳定顺序即注册顺序
+    build_cmd: string;     // 只读命令引用（已验证脚本/能力路径）
+    verify_cmd: string;    // 只读校验命令引用；空串表示未验证
+    status: string;        // verified | planned | blocked
+    prereqs: List<string>; // 前置工具，顺序即输出顺序
+    block_reason: string;  // status=blocked 时必填
+    note: string;          // 状态说明
+}
+
+pub class ShaderBackend {
+    id: string;            // 唯一
+    status: string;        // verified | planned | blocked
+    note: string;          // 状态说明；blocked 时必填原因
+}
+
+pub class CapabilityMatrix {
+    targets: List<Target>;
+    backends: List<ShaderBackend>;
+    note: string;          // shader 源生成 != validator 验证
+}
+
+pub class ValidationResult {
+    ok: bool;
+    errors: List<string>;
+}
+
+pub class Summary {
+    total: int64;
+    verified: int64;
+    planned: int64;
+    blocked: int64;
+    shader_total: int64;
+    shader_verified: int64;
+    shader_blocked: int64;
+}
+
+// ---- small helpers -----------------------------------------------------------
+
+pub fn IntText(v: int64) -> string {
+    var x = v;
+    var neg = false;
+    if x < 0 {
+        neg = true;
+        x = -x;
+    }
+    if x == 0 { return "0"; }
+    var parts: List<int64> = List.New();
+    while x > 0 {
+        parts.Push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    if neg { out = "-"; }
+    var k = parts.Len() - 1;
+    while k >= 0 {
+        out = out + "0123456789".Substr(parts.Get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
+
+fn Contains(xs: List<string>, s: string) -> bool {
+    var i: int64 = 0;
+    while i < xs.Len() {
+        if xs.Get(i as int32) == s { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn PushUnique(xs: List<string>, s: string) {
+    if s.Len() > 0 && Contains(xs, s) == false { xs.Push(s); }
+}
+
+fn SplitCsv(text: string) -> List<string> {
+    var out: List<string> = List.New();
+    if text.Len() == 0 { return out; }
+    let parts = text.Split(",");
+    var i: int64 = 0;
+    while i < parts.Len() {
+        let p = parts.Get(i as int32).Trim();
+        PushUnique(out, p);
+        i += 1;
+    }
+    return out;
+}
+
+fn JoinCsv(xs: List<string>) -> string {
+    var out = "";
+    var i: int64 = 0;
+    while i < xs.Len() {
+        if i > 0 { out = out + ","; }
+        out = out + xs.Get(i as int32);
+        i += 1;
+    }
+    return out;
+}
+
+// ---- construction ------------------------------------------------------------
+
+pub fn TargetNew(name: string, build_cmd: string, verify_cmd: string, status: string, block_reason: string, note: string) -> Target {
+    return new Target {
+        name: name,
+        build_cmd: build_cmd,
+        verify_cmd: verify_cmd,
+        status: status,
+        prereqs: List.New(),
+        block_reason: block_reason,
+        note: note,
+    };
+}
+
+pub fn TargetAddPrereq(t: Target, p: string) {
+    PushUnique(t.prereqs, p.Trim());
+}
+
+pub fn BackendNew(id: string, status: string, note: string) -> ShaderBackend {
+    return new ShaderBackend { id: id, status: status, note: note };
+}
+
+/// 每次调用都新建全套列表：两个矩阵之间无共享可变状态。
+pub fn DefaultMatrix() -> CapabilityMatrix {
+    var targets: List<Target> = List.New();
+
+    let win = TargetNew("windows-x64", "& .\\tools\\be.ps1 build", "& .\\tools\\be.ps1 test",
+        STATUS_VERIFIED, "", "native AOT build and test verified locally");
+    TargetAddPrereq(win, "wang-cli");
+    TargetAddPrereq(win, "native-aot");
+    targets.Push(win);
+
+    let lin = TargetNew("linux-x64", "wang build-bin src\\main.wang --backend native --no-plugins -o build\\be-linux", "",
+        STATUS_PLANNED, "", "未验证; 本机仅 windows-x64 ready; linux 需构建机或交叉 C 编译器");
+    TargetAddPrereq(lin, "wang-cli");
+    TargetAddPrereq(lin, "linux-cross-c-compiler");
+    targets.Push(lin);
+
+    let and = TargetNew("android-arm64", "pwsh -NoProfile -File tools/pack-apk.wang.ps1",
+        "apksigner verify --verbose <player.apk>", STATUS_BLOCKED,
+        "JAVA_HOME/ANDROID_HOME/ANDROID_SDK_ROOT empty; java, javac, keytool, apksigner MISSING; SDK platform 35 and build-tools 35.0.0 absent",
+        "Android GLES3 player; APK verification requires Android tooling");
+    TargetAddPrereq(and, "JDK17");
+    TargetAddPrereq(and, "Android SDK platform 35");
+    TargetAddPrereq(and, "Android SDK build-tools 35.0.0");
+    TargetAddPrereq(and, "Android NDK");
+    targets.Push(and);
+
+    let ios = TargetNew("ios-arm64", "pwsh -NoProfile -File tools/pack-ios.ps1", "", STATUS_BLOCKED,
+        "xcodebuild, swiftc, ipa MISSING; Windows x64 host has no Apple SDK",
+        "Metal, optional offline WebGPU then WebGL2 for compatible BE2 scenes; Xcode required");
+    TargetAddPrereq(ios, "macOS");
+    TargetAddPrereq(ios, "Xcode + xcodebuild");
+    TargetAddPrereq(ios, "iOS device or simulator");
+    targets.Push(ios);
+
+    let web = TargetNew("web-wasm", "pwsh -NoProfile -File tools/export-web.ps1 -Project <project>",
+        "node web/browser-fallback.test.mjs <proof-dir>", STATUS_PLANNED, "",
+        "WebGPU then WebGL2; Chromium software player verified, hardware coverage pending");
+    TargetAddPrereq(web, "wang-cli with wasm target");
+    TargetAddPrereq(web, "node");
+    targets.Push(web);
+
+    let mac = TargetNew("macos-web", web.build_cmd, "", STATUS_PLANNED, "",
+        "Browser player on macOS; no native Mac application or Apple GPU verification");
+    TargetAddPrereq(mac, "macOS browser with WebGPU or WebGL2");
+    targets.Push(mac);
+    let wx = TargetNew("wechat", "pwsh -NoProfile -File tools/mini-game.ps1 -Platform wechat -GraphicsBackend auto -Project <project>",
+        "pwsh -NoProfile -File tools/wechat-ide-status.ps1", STATUS_PLANNED, "",
+        "First host canvas: WebGPU then WebGL2; no JS Metal bridge; validate in WeChat DevTools");
+    TargetAddPrereq(wx, "WeChat DevTools");
+    targets.Push(wx);
+
+    var backends: List<ShaderBackend> = List.New();
+    backends.Push(BackendNew("vulkan", STATUS_VERIFIED,
+        "Vulkan loader and offscreen triangle/UBO/texture readback verified; SPIR-V inlined into GPU pass; offline validator missing"));
+    backends.Push(BackendNew("webgpu", STATUS_VERIFIED,
+        "Web player WGSL via Chromium SwiftShader; native Wang backend remains unlinked"));
+    backends.Push(BackendNew("webgl2", STATUS_VERIFIED,
+        "Web player GLSL ES via Chromium SwiftShader, 2D, 3D and post-processing"));
+    backends.Push(BackendNew("metal", STATUS_BLOCKED,
+        "no macOS or Xcode device; MSL source generation and syntax self-check only"));
+    backends.Push(BackendNew("dxr", STATUS_VERIFIED,
+        "read-only probe of VK_KHR_ray_tracing_pipeline, VK_KHR_acceleration_structure, VK_KHR_ray_query; no RT pipeline; not D3D12 DXR"));
+    backends.Push(BackendNew("dlss", STATUS_BLOCKED,
+        "proprietary SDK not installed or authorized; no FFI binding; Turing GPU below DLSS 5 feature bar"));
+    backends.Push(BackendNew("spirv-validator", STATUS_BLOCKED,
+        "glslangValidator, spirv-val, naga, dxc, glslc MISSING; magic plus length plus sha256 fingerprint check is not offline validation"));
+
+    return new CapabilityMatrix {
+        targets: targets,
+        backends: backends,
+        note: SHADER_GATE_NOTE,
+    };
+}
+
+// ---- validation --------------------------------------------------------------
+
+fn ValidStatus(s: string) -> bool {
+    if s == STATUS_VERIFIED { return true; }
+    if s == STATUS_PLANNED { return true; }
+    if s == STATUS_BLOCKED { return true; }
+    return false;
+}
+
+/// 目标名唯一、状态取值合法、blocked 必须有原因；后端同理。稳定顺序 = 注册序。
+pub fn Validate(m: CapabilityMatrix) -> ValidationResult {
+    var errors: List<string> = List.New();
+    var i: int64 = 0;
+    while i < m.targets.Len() {
+        let t = m.targets.Get(i as int32);
+        if t.name.Len() == 0 {
+            errors.Push("target name must not be empty");
+        }
+        if ValidStatus(t.status) == false {
+            errors.Push("target has invalid status: " + t.name + " -> " + t.status);
+        }
+        if t.status == STATUS_BLOCKED && t.block_reason.Trim().Len() == 0 {
+            errors.Push("target is blocked but has no reason: " + t.name);
+        }
+        var j: int64 = i + 1;
+        while j < m.targets.Len() {
+            if m.targets.Get(j as int32).name == t.name {
+                errors.Push("duplicate target name: " + t.name);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < m.backends.Len() {
+        let b = m.backends.Get(i as int32);
+        if b.id.Len() == 0 {
+            errors.Push("shader backend id must not be empty");
+        }
+        if ValidStatus(b.status) == false {
+            errors.Push("shader backend has invalid status: " + b.id + " -> " + b.status);
+        }
+        if b.status == STATUS_BLOCKED && b.note.Trim().Len() == 0 {
+            errors.Push("shader backend is blocked but has no reason: " + b.id);
+        }
+        var j: int64 = i + 1;
+        while j < m.backends.Len() {
+            if m.backends.Get(j as int32).id == b.id {
+                errors.Push("duplicate shader backend id: " + b.id);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return new ValidationResult { ok: errors.Len() == 0, errors: errors };
+}
+
+// ---- parse / serialize -------------------------------------------------------
+
+/// 确定性文本子集：# 整行/行尾注释，空行跳过，[target]/[shader]/[note] 分段，
+/// key: value；未知键/段忽略。解析顺序即注册顺序。
+pub fn Parse(text: string) -> CapabilityMatrix {
+    let m = new CapabilityMatrix {
+        targets: List.New(),
+        backends: List.New(),
+        note: "",
+    };
+    var cur_t = TargetNew("", "", "", "", "", "");
+    var cur_b = BackendNew("", "", "");
+    var section = "";
+    let lines = text.Split("\n");
+    var i: int64 = 0;
+    while i < lines.Len() {
+        var line = lines.Get(i as int32).Trim();
+        let hash = line.IndexOf("#");
+        if hash >= 0 { line = line.Substr(0, hash).Trim(); }
+        if line.Len() == 0 { i += 1; continue; }
+        if line.StartsWith("[") && line.EndsWith("]") {
+            section = line.Substr(1, line.Len() - 2).Trim();
+            if section == "target" {
+                cur_t = TargetNew("", "", "", "", "", "");
+                m.targets.Push(cur_t);
+            }
+            if section == "shader" {
+                cur_b = BackendNew("", "", "");
+                m.backends.Push(cur_b);
+            }
+            i += 1;
+            continue;
+        }
+        let colon = line.IndexOf(":");
+        if colon <= 0 { i += 1; continue; }
+        let key = line.Substr(0, colon).Trim();
+        let value = line.Substr(colon + 1, line.Len() - colon - 1).Trim();
+        if section == "target" {
+            if key == "name" { cur_t.name = value; }
+            if key == "build" { cur_t.build_cmd = value; }
+            if key == "verify" { cur_t.verify_cmd = value; }
+            if key == "status" { cur_t.status = value; }
+            if key == "prereq" { TargetAddPrereq(cur_t, value); }
+            if key == "block" { cur_t.block_reason = value; }
+            if key == "note" { cur_t.note = value; }
+        }
+        if section == "shader" {
+            if key == "id" { cur_b.id = value; }
+            if key == "status" { cur_b.status = value; }
+            if key == "note" { cur_b.note = value; }
+        }
+        if section == "note" && key == "gate" { m.note = value; }
+        i += 1;
+    }
+    return m;
+}
+
+/// 规范序列化：固定段序与键序；blocked 才写 block 行。与 parse 往返一致。
+pub fn Serialize(m: CapabilityMatrix) -> string {
+    var s = MATRIX_HEADER + "\n";
+    var i: int64 = 0;
+    while i < m.targets.Len() {
+        let t = m.targets.Get(i as int32);
+        s = s + "\n[target]\n";
+        s = s + "name: " + t.name + "\n";
+        s = s + "build: " + t.build_cmd + "\n";
+        s = s + "verify: " + t.verify_cmd + "\n";
+        s = s + "status: " + t.status + "\n";
+        var k: int64 = 0;
+        while k < t.prereqs.Len() {
+            s = s + "prereq: " + t.prereqs.Get(k as int32) + "\n";
+            k += 1;
+        }
+        if t.status == STATUS_BLOCKED {
+            s = s + "block: " + t.block_reason + "\n";
+        }
+        s = s + "note: " + t.note + "\n";
+        i += 1;
+    }
+    i = 0;
+    while i < m.backends.Len() {
+        let b = m.backends.Get(i as int32);
+        s = s + "\n[shader]\n";
+        s = s + "id: " + b.id + "\n";
+        s = s + "status: " + b.status + "\n";
+        s = s + "note: " + b.note + "\n";
+        i += 1;
+    }
+    s = s + "\n[note]\n";
+    s = s + "gate: " + m.note + "\n";
+    return s;
+}
+
+// ---- query / summary / report -----------------------------------------------
+
+/// 未命中返回 name 为空的哨兵对象（Wang 无 null）。
+pub fn QueryTarget(m: CapabilityMatrix, name: string) -> Target {
+    var i: int64 = 0;
+    while i < m.targets.Len() {
+        let t = m.targets.Get(i as int32);
+        if t.name == name { return t; }
+        i += 1;
+    }
+    return TargetNew("", "", "", "", "", "");
+}
+
+pub fn HasTarget(m: CapabilityMatrix, name: string) -> bool {
+    return QueryTarget(m, name).name.Len() > 0;
+}
+
+pub fn QueryBackend(m: CapabilityMatrix, id: string) -> ShaderBackend {
+    var i: int64 = 0;
+    while i < m.backends.Len() {
+        let b = m.backends.Get(i as int32);
+        if b.id == id { return b; }
+        i += 1;
+    }
+    return BackendNew("", "", "");
+}
+
+pub fn Summary(m: CapabilityMatrix) -> Summary {
+    var s = new Summary {
+        total: m.targets.Len(),
+        verified: 0,
+        planned: 0,
+        blocked: 0,
+        shader_total: m.backends.Len(),
+        shader_verified: 0,
+        shader_blocked: 0,
+    };
+    var i: int64 = 0;
+    while i < m.targets.Len() {
+        let st = m.targets.Get(i as int32).status;
+        if st == STATUS_VERIFIED { s.verified += 1; }
+        if st == STATUS_PLANNED { s.planned += 1; }
+        if st == STATUS_BLOCKED { s.blocked += 1; }
+        i += 1;
+    }
+    i = 0;
+    while i < m.backends.Len() {
+        let st = m.backends.Get(i as int32).status;
+        if st == STATUS_VERIFIED { s.shader_verified += 1; }
+        if st == STATUS_BLOCKED { s.shader_blocked += 1; }
+        i += 1;
+    }
+    return s;
+}
+
+pub fn SummaryText(s: Summary) -> string {
+    var out = "targets=" + IntText(s.total);
+    out = out + " verified=" + IntText(s.verified);
+    out = out + " planned=" + IntText(s.planned);
+    out = out + " blocked=" + IntText(s.blocked);
+    out = out + " shaders=" + IntText(s.shader_total);
+    out = out + " shader_verified=" + IntText(s.shader_verified);
+    out = out + " shader_blocked=" + IntText(s.shader_blocked);
+    return out;
+}
+
+/// 目标能力报告：命令 + 状态 + 阻塞原因 + shader 面 + gate 声明。同输入同字节。
+pub fn ReportText(m: CapabilityMatrix) -> string {
+    var lines: List<string> = List.New();
+    lines.Push("BE-PLATFORM-TARGETS=1");
+    lines.Push("summary: " + SummaryText(Summary(m)));
+    var i: int64 = 0;
+    while i < m.targets.Len() {
+        let t = m.targets.Get(i as int32);
+        lines.Push("target: " + t.name);
+        lines.Push("  build: " + t.build_cmd);
+        lines.Push("  verify: " + t.verify_cmd);
+        lines.Push("  status: " + t.status);
+        lines.Push("  prereq: " + JoinCsv(t.prereqs));
+        if t.status == STATUS_BLOCKED {
+            lines.Push("  block: " + t.block_reason);
+        }
+        lines.Push("  note: " + t.note);
+        i += 1;
+    }
+    lines.Push("shader-backends:");
+    i = 0;
+    while i < m.backends.Len() {
+        let b = m.backends.Get(i as int32);
+        lines.Push("  " + b.id + ": " + b.status + " | " + b.note);
+        i += 1;
+    }
+    lines.Push("gate: " + m.note);
+    return lines.Join("\n");
+}
+
+fn main() {
+    let args = Os.Args();
+    if args.Len() == 0 { return; }            // 被测试 import 时无副作用
+    if args.Get(0 as int32) != "report" { return; }
+    Io.Println(ReportText(DefaultMatrix()));
+}

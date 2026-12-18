@@ -1,0 +1,138 @@
+// Only consume the fixed numeric audio schema. Do not forward arbitrary
+// project fields, path names, raw audio or free-form errors to the clipboard.
+import "Source.wang" as src;
+@Version("1")
+
+fn Integer(f:src.Fields,key:string,low:int64,high:int64)->bool{
+    let raw=src.Field(f,key);
+    if(raw=="-1"){return low<0;}
+    if(raw.Len()<1 || raw.Len()>19){return false;}
+    var n:int64=0;var i:int32=0;
+    while(i<raw.Len()){
+        let digit="0123456789".IndexOf(raw.Substr(i,1));
+        if(digit<0 || n>high/10 || (n==high/10 && digit>high%10)){return false;}
+        n=n*10+digit;i+=1;
+    }
+    return n>=low && n<=high;
+}
+fn Flag(f:src.Fields,key:string)->bool{
+    let value=src.Field(f,key);
+    return value=="true" || value=="false";
+}
+fn Pair(f:src.Fields,key:string,maximum:int64,off:bool)->bool{
+    let t=src.Fields(src.Field(f,key));
+    if(t.names.Len()!=2 || !Integer(t,"left",-1,maximum) || !Integer(t,"right",-1,maximum)){return false;}
+    return (src.Field(t,"left")=="-1")==off && (src.Field(t,"right")=="-1")==off;
+}
+pub fn Valid(text:string)->bool{
+    if(text.Len()>4096 || !src.Valid(text)){return false;}
+    let f=src.Fields(text);
+    if(f.names.Len()!=23 || src.Field(f,"schema")!=src.Quote("blackengine.audio/1") ||
+       !Flag(f,"closed") || !Flag(f,"ducking") || src.Field(f,"rate")!="48000"){return false;}
+    let max:int64=9223372036854775807;
+    if(!Integer(f,"block",0,max)){return false;}
+    if(!Integer(f,"frames",0,4096)){return false;}
+    if(!Integer(f,"active",0,32)){return false;}
+    if(!Integer(f,"local",0,32)){return false;}
+    if(!Integer(f,"remote",0,32)){return false;}
+    if(!Integer(f,"muted",0,32)){return false;}
+    if(!Integer(f,"sending",0,32)){return false;}
+    if(!Integer(f,"talkers",0,32)){return false;}
+    if(!Integer(f,"queued",0,2048)){return false;}
+    if(!Integer(f,"lost",0,max)){return false;}
+    if(!Integer(f,"reordered",0,max)){return false;}
+    if(!Integer(f,"concealed",0,max)){return false;}
+    if(!Integer(f,"rejected",0,max)){return false;}
+    if(!Integer(f,"dropped",0,max)){return false;}
+    if(!Integer(f,"missing",0,max)){return false;}
+    if(!Integer(f,"clipped",0,max)){return false;}
+    if(!Integer(f,"captureErrors",-1,max)){return false;}
+    if(!Integer(f,"outputErrors",-1,max)){return false;}
+    let tracks=src.Fields(src.Field(f,"tracks"));
+    let off=src.Field(src.Fields(src.Field(tracks,"master")),"left")=="-1";
+    if(tracks.names.Len()!=5 || !Pair(tracks,"master",32768,off) || !Pair(tracks,"bgm",2147483647,off) ||
+        !Pair(tracks,"sfx",2147483647,off) || !Pair(tracks,"voice",2147483647,off) ||
+        !Pair(tracks,"narration",2147483647,off)){return false;}
+    let local=ParseI32(src.Field(f,"local"));let remote=ParseI32(src.Field(f,"remote"));
+    if(local+remote>32 || ParseI32(src.Field(f,"sending"))>local ||
+       ParseI32(src.Field(f,"talkers"))>remote || ParseI32(src.Field(f,"muted"))>local+remote){return false;}
+    if(src.Field(f,"closed")=="true"){
+        return off && local+remote==0 && src.Field(f,"frames")=="0" && src.Field(f,"active")=="0";
+    }
+    return off || src.Field(f,"frames")!="0";
+}
+
+pub class Series {
+    rows:List<string>;peaks:List<int64>;over:List<bool>;first:int64;index:int32;
+    pending:List<string>;previous:int64;
+}
+pub fn Empty()->Series{
+    return new Series{pending:List.New(),previous:0,rows:List.New(),peaks:List.New(),over:List.New(),first:0,index:0};
+}
+// Validate the whole bounded sequence before it becomes selectable. Only
+// keep the validated text and summary deltas, never a tree per sample.
+pub fn Begin(text:string)->Series{
+    let s=Empty();
+    if(text.Len()<=4096 && text.IndexOf("blackengine.audio-series/1")<0 && Valid(text)){
+        s.rows.Push(text);return s;
+    }
+    // Only the CLI writes archives. Split at object boundaries before any
+    // per-character scans. Repeated Substr over a long UTF-8 string would
+    // rescan the whole prefix for each token on the native backend.
+    if(text.Len()>393216){return s;}
+    let prefix="\{\"schema\":\"blackengine.audio-series/1\",\"firstMs\":";
+    let trimmed=text.Trim();
+    if(!trimmed.StartsWith(prefix) || !trimmed.EndsWith("]\}")){return s;}
+    let split=trimmed.Split(",\"blocks\":[");
+    if(split.Len()!=2 || split.Get(0).Len()>prefix.Len()+8){return s;}
+    let raw=split.Get(0).Substr(prefix.Len(),split.Get(0).Len()-prefix.Len());
+    if(raw.Len()<1 || (raw.Len()>1 && raw.StartsWith("0"))){return s;}
+    var p:int32=0;
+    while(p<raw.Len()){
+        let digit="0123456789".IndexOf(raw.Substr(p,1));
+        if(digit<0){return s;}
+        s.first=s.first*10+digit;p+=1;
+    }
+    let body=split.Get(1);
+    if(body.Len()<6 || !body.StartsWith("\{") || !body.EndsWith("\}]\}")){return Empty();}
+    let list=body.Substr(1,body.Len()-4).Split("\},\{");
+    if(list.Len()<2 || list.Len()>500){return Empty();}
+    p=0;
+    while(p<list.Len()){
+        s.pending.Push(list.Get(p));p+=1;
+    }
+    return s;
+}
+pub fn Loading(s:Series)->bool{return s.pending.Len()>0;}
+fn Reject(s:Series)->bool{
+    s.rows.Clear();s.peaks.Clear();s.over.Clear();s.pending.Clear();
+    s.previous=0;s.first=0;return false;
+}
+// The caller keeps staging data private until the final slice is validated.
+pub fn Advance(s:Series,budget:int32)->bool{
+    if(budget<1 || !Loading(s)){return false;}
+    let stop=Math.Imin(s.pending.Len(),s.rows.Len()+Math.Imin(budget,500));
+    while(s.rows.Len()<stop){
+        let i=s.rows.Len();
+        let raw=s.pending.Get(i);
+        if(raw.Len()>1024){return Reject(s);}
+        let row="\{"+raw+"\}";
+        if(!Valid(row)){return Reject(s);}
+        let block=Json.Parse(row);
+        if(Json.AsI64(Json.Get(block,"block"))!=i+1 || Json.AsI64(Json.Get(block,"frames"))!=960 ||
+            Json.AsBool(Json.Get(block,"closed"))){return Reject(s);}
+        let master=Json.Get(block,"tracks.master");
+        let l=Json.AsI64(Json.Get(master,"left"));let r=Json.AsI64(Json.Get(master,"right"));
+        let clipped=Json.AsI64(Json.Get(block,"clipped"));
+        if(clipped<s.previous || clipped-s.previous>1920){return Reject(s);}
+        s.rows.Push(row);s.peaks.Push(Math.Imax(l,r));s.over.Push(clipped>s.previous);
+        s.previous=clipped;
+    }
+    if(s.rows.Len()==s.pending.Len()){s.pending.Clear();}
+    return true;
+}
+pub fn Decode(text:string)->Series{
+    let s=Begin(text);
+    if(Loading(s)){Advance(s,500);}
+    return s;
+}

@@ -1,6 +1,6 @@
 # Prefab 与运行时热更
 
-实现：`src/scene/prefab.wang`。状态口径见 `docs/unity-parity.md`。
+实现：`src/scene/Prefab.wang`。状态口径见 `docs/unity-parity.md`。
 
 ## 1. 模型
 
@@ -47,7 +47,7 @@
 
 - 模板顺序决定新增顺序；无墙钟、无随机源。
 - 同一模板重复 apply 是幂等的（第二次 `modified = 0`）。
-- 测试：`tests/prefab.test.wang` 5/5，解释器 + native AOT。
+- 测试：`tests/Prefab.test.wang` 5/5，解释器 + native AOT。
 
 ## 7. 已验收 / 未做
 

@@ -21,7 +21,7 @@
 - Scene 移动手柄：先读 `openspec/changes/scene-move-handles` 和[操作说明](docs/desktop-review.md#移动手柄)。绘制和拾取共用投影，Local 取活动物体世界 yaw，保存只写父级相对值。plane_handles、move_handles、scene 双端测试后串行跑 `pwsh -NoProfile -File tests/move_ui.ps1 -Players`、snapping_ui、grid、perspective、multiselect、parent_ui，再用 `node tests/component_web.mjs <本次证据目录> --move` 检查 WebGPU。打包不等于安装。
 
 - 3D Game 主相机、取景框和 Align to Scene 见 OpenSpec authored-game-camera。修改投影、场景撤销或 Game 工具条后，整组运行 tests/shot_ui.ps1，核对新烘焙 BE2 与实际 GPU 像素，不能把分槽预览当成运行时坐标。
-- 飘字 Tween 见 OpenSpec damage-tween。只用 wang.toml 中 motion 依赖预览，禁止 Inspector 执行工程脚本。MSI 同时打入该包 manifest 与 src/lib.wang，复验 tests/damage_storage.ps1、tests/damage_ui.ps1 -TargetsOnly -Arcade、重建与安装校验。
+- 飘字 Tween 见 OpenSpec damage-tween。只用 wang.toml 中 motion 依赖预览，禁止 Inspector 执行工程脚本。MSI 同时打入该包 manifest 与 src/Lib.wang，复验 tests/damage_storage.ps1、tests/damage_ui.ps1 -TargetsOnly -Arcade、重建与安装校验。
 - 静态材质预览见 OpenSpec scene-material-preview 和独立 wang-gui 的 mesh-shader。Scene 与停止播放的 Game 共用贴图，ID、轮廓、显隐及 Gizmos 切换不能写入项目或污染 Game。GL 资源在窗口上下文内创建及释放。下列材质验收还要核对 changed-pixels.json 的 Scene/Game 顶面与侧面误差、坏图清除、外部恢复和单选轮廓；同步运行 tests/scene_mask_gpu.ps1，修改 GL 接口时加跑 wang-gui 的 tests/mesh_shader_hwnd.wang。
 - 材质见 OpenSpec material-inspector 和 docs/desktop-review.md「3D 材质」。不要将缺省值物化到所有对象，不以 Project 排序替代主包解析，不在每次绘制解码。更改后先集中跑 Wang 双端、tests/material_ui.ps1 -Players、node tests/component_web.mjs <本轮目录> --material，并检查控件和玩家原图。组件键盘菜单用 workspace.poll，改动时复验同级 wang-gui 的 keyboard-context-commands 和 tests/component_ui.ps1；前台拖拽测试失焦不得跳过捕获校验。
 - Inspector 组件值：先读 `openspec/changes/inspector-component-actions` 与[操作说明](docs/desktop-review.md#inspector-组件操作)。源节点局部值是唯一依据；严禁复制显示偏移或世界坐标。更新 component_values / component_menu 时跑同名测试双端，再串行跑 `pwsh -NoProfile -File tests/component_ui.ps1 -Players`、inspector-search、multiselect、parent_ui。用 `node tests/component_web.mjs <本次证据目录>` 复验实际 WebGPU（Edge、playwright-core）。四端导出不等于安装；不得接管用户会话。
@@ -33,17 +33,17 @@
 
 - 子树剪贴板：先读 `openspec/changes/hierarchy-branch-clipboard` 和 [层级与对象](docs/desktop-review.md#层级与对象)。复制捕获已验证 SceneNode 及世界姿态，剪切只暂存当前版本选区；Ctrl+Shift+V 保留局部，World 命令与拖动换父共用 attach_pose。不要用只处理独立根对象的 copy_rows/paste_rows 取代分支入口。运行 branch_structure、branch_clipboard、parent_data、toolbar 双端，串行跑 `pwsh -NoProfile -File tests/branch_ui.ps1 -Players` 和下述层级回归。实装仅用带 .editor-disposable 标记且 ID 唯一的新建 QA 工程，不替换用户常驻实例。
 
-- 父子变换：先读 `openspec/changes/scene-parent-transforms`、[操作指南](docs/desktop-review.md#层级与对象) 与 BlackEngine 接口 §4.71。source.wang 保留局部文本，ancestry.wang 在槽位排布前绑定世界变换。禁止将显示槽位偏移写回。行中央换父、场景头脱离、边缘只移动同级子树；折叠后的可见序号不是文档序号。先跑 parent_data、ancestry、parent_snap 双端，再串行执行 `pwsh -NoProfile -File tests/parent_ui.ps1 -Players`、row_edit_ui、multiselect、snapping_ui。配套引擎需跑 tools/test-scene-parents.ps1 -WebExport。四端包回读和设备安装分别记录。
+- 父子变换：先读 `openspec/changes/scene-parent-transforms`、[操作指南](docs/desktop-review.md#层级与对象) 与 BlackEngine 接口 §4.71。Source.wang 保留局部文本，Ancestry.wang 在槽位排布前绑定世界变换。禁止将显示槽位偏移写回。行中央换父、场景头脱离、边缘只移动同级子树；折叠后的可见序号不是文档序号。先跑 parent_data、ancestry、parent_snap 双端，再串行执行 `pwsh -NoProfile -File tests/parent_ui.ps1 -Players`、row_edit_ui、multiselect、snapping_ui。配套引擎需跑 tools/test-scene-parents.ps1 -WebExport。四端包回读和设备安装分别记录。
 
-- 同级拖动、剪切、复制见 `openspec/changes/hierarchy-reorder-clipboard` 和 [层级与对象](docs/desktop-review.md#层级与对象)。基于文档原始 gap 和稳定 ID，移动不分配新 ID，改序不能重写 Transform。对象剪贴板不读系统文本；Ctrl+X 只暂存，场景变更即取消。行捕获期间不得同步替换源文档。先跑 tests/row_edits.test.wang、row_drag.test.wang、toolbar.test.wang 双端，再串行跑 tests/row_edit_ui.ps1 -Players 及 -Sprites（两条命令）、multiselect、hierarchy_context、marquee_ui、snapping_ui。定向输入按下后须向同一测试 HWND 发对应释放消息。不可接管或关闭用户常驻窗口。
+- 同级拖动、剪切、复制见 `openspec/changes/hierarchy-reorder-clipboard` 和 [层级与对象](docs/desktop-review.md#层级与对象)。基于文档原始 gap 和稳定 ID，移动不分配新 ID，改序不能重写 Transform。对象剪贴板不读系统文本；Ctrl+X 只暂存，场景变更即取消。行捕获期间不得同步替换源文档。先跑 tests/RowEdits.test.wang、RowDrag.test.wang、Toolbar.test.wang 双端，再串行跑 tests/row_edit_ui.ps1 -Players 及 -Sprites（两条命令）、multiselect、hierarchy_context、marquee_ui、snapping_ui。定向输入按下后须向同一测试 HWND 发对应释放消息。不可接管或关闭用户常驻窗口。
 
-- 联机暂停见 `openspec/changes/linked-tick-debugger`。只对 P1 发共同控制命令，两个玩家确认同一 tick 后再分别读回姿态和粒子摘要；不对联机席位发送独立暂停，不重试结果未知的单步。跑 tests/linked_debug.test.wang 双端，并按 docs/desktop-review.md 串行执行 verify-network-duo.ps1（两模式、-Sprites、-LongHold、-Particles）及独立 verify-solo / verify-duo。17841 必须空闲，不能接管其它服务。工作区与两个子窗口分别取证。
+- 联机暂停见 `openspec/changes/linked-tick-debugger`。只对 P1 发共同控制命令，两个玩家确认同一 tick 后再分别读回姿态和粒子摘要；不对联机席位发送独立暂停，不重试结果未知的单步。跑 tests/LinkedDebug.test.wang 双端，并按 docs/desktop-review.md 串行执行 verify-network-duo.ps1（两模式、-Sprites、-LongHold、-Particles）及独立 verify-solo / verify-duo。17841 必须空闲，不能接管其它服务。工作区与两个子窗口分别取证。
 
-- Scene 吸附见 `openspec/changes/scene-transform-snapping`。Ctrl 拖动基于按下时的源变换计算，组拖保留间距，Push 各对象独立对齐，不得烘焙显示槽位偏移。设置仅本次会话有效。跑 tests/snapping.test.wang、tests/snapping_handles.test.wang、tests/snap_panel.test.wang 双端；窗口串行跑 `pwsh -NoProfile -File tests/snapping_ui.ps1 -Players`、tests/grid.ps1、tests/perspective.ps1、多选及显隐回归。改 tests/authored-players.ps1 还要跑 tests/hierarchy_context.ps1 -Players；产物回读不等于实装。
+- Scene 吸附见 `openspec/changes/scene-transform-snapping`。Ctrl 拖动基于按下时的源变换计算，组拖保留间距，Push 各对象独立对齐，不得烘焙显示槽位偏移。设置仅本次会话有效。跑 tests/Snapping.test.wang、tests/SnappingHandles.test.wang、tests/SnapPanel.test.wang 双端；窗口串行跑 `pwsh -NoProfile -File tests/snapping_ui.ps1 -Players`、tests/grid.ps1、tests/perspective.ps1、多选及显隐回归。改 tests/authored-players.ps1 还要跑 tests/hierarchy_context.ps1 -Players；产物回读不等于实装。
 
-- 层级上下文见 `openspec/changes/hierarchy-context-authoring`。F2 只对单选打开行内名称，Inspector 仍走直接字段编辑，右键未选行改为单选，组内保留活动 ID。创建类型只允许现有网格。改动后跑 tests/structure.test.wang、tests/toolbar.test.wang 双端，串行执行 tests/hierarchy_context.ps1、tests/multiselect.ps1、verify-authoring.ps1 和下述工具栏验证。
+- 层级上下文见 `openspec/changes/hierarchy-context-authoring`。F2 只对单选打开行内名称，Inspector 仍走直接字段编辑，右键未选行改为单选，组内保留活动 ID。创建类型只允许现有网格。改动后跑 tests/Structure.test.wang、tests/Toolbar.test.wang 双端，串行执行 tests/hierarchy_context.ps1、tests/multiselect.ps1、verify-authoring.ps1 和下述工具栏验证。
 
-- 项目工具栏见 [分组约定](docs/toolbar.md) 与 openspec/changes/project-toolbar-dropdowns，配套引擎 register-toolbar-dropdowns 和 wang-gui hover-samples。示例只随 MSI 的 Sources 分发，不放进新建工程。改动后跑 tests/toolbar.test.wang 双端，串行跑 tests/toolbar.ps1、tests/toolbar_groups.ps1、verify-review.ps1；更新安装包时检查四份示例文件的摘要与布局。禁止在项目打开、菜单展开或清单变更时执行项目代码。
+- 项目工具栏见 [分组约定](docs/toolbar.md) 与 openspec/changes/project-toolbar-dropdowns，配套引擎 register-toolbar-dropdowns 和 wang-gui hover-samples。示例只随 MSI 的 Sources 分发，不放进新建工程。改动后跑 tests/Toolbar.test.wang 双端，串行跑 tests/toolbar.ps1、tests/toolbar_groups.ps1、verify-review.ps1；更新安装包时检查四份示例文件的摘要与布局。禁止在项目打开、菜单展开或清单变更时执行项目代码。
 
 - Code Live 的本地框架测试见 `openspec/changes/framework-code-live`。串行跑 `pwsh -NoProfile -File tests/framework_code_live.ps1` 和同一命令加 `-Baseline`。只在获授权的测试工程中启动；查看 Console 的 code-accepted 和同一玩家 PID，不能用 code-ready 替代。框架是项目副本，不属于 Editor。
 
@@ -77,8 +77,8 @@ Windows x64 Wang AOT。遵循根 AGENTS.md，只用私有 BlackEngine 的 main�
 字体与 Project 交付检查：见 docs/desktop-review.md。Editor 自绘区只用已锁定 wang-gui 包内 fonts/private 的两种私有字族，应用只打包 TTF 和对应 OFL，不在系统全局安装字体。切换后在英文 UI 复核字形裁剪和目录列；文件与目录显示逻辑字节，不能把无法完整统计当成空目录。改动后跑 tests/browser.ps1、verify-review.ps1、verify-solo.ps1，并确认安装版 release.json 和实际文件哈希一致。
 
 交互基线：Windows 默认最大化（系统可还原），Shift+Space 切换视图放大。Project 内容单击只选择，双击或 Enter 打开；不要在选中时读取内容。相机导航不重建层级树，网格按当前投影视口求范围。新工程读 assets/main.scene，不改写旧工程。业务按钮必须由项目 Editor 代码显式注册，默认不装样例，不自动运行。复验命令见 README 桌面交互回归；更新安装版时要复核实际快捷方式、私有字体与最大化。
-- 粒子预览仅静态引用同级 BlackEngine/packages/player-emitter，不加载工程代码。改动后跑 tests/particle_preview.test.wang（解释器及 --native）、tests/particles.ps1 和 tools/pack-editor.ps1 的源码复建。MSI 内 Sources/BlackEngine 的粒子依赖仅含该包清单、player_emitter.wang 和 vfx.wang。
-- Spine 资源预览见 docs/desktop-review.md。仅显式操作加载，使用同级 BlackEngine/packages/spine43 的 bounded_load，禁止回退到历史绝对姿态入口。MSI 另收录该包清单、src/lib/spine43.wang 和 src/core/{bmath,image,png}.wang，不复制其他引擎或用户项目。变更时跑 rig_panel、rig_stage 双后端、pwsh -NoProfile -File tests/rig_ui.ps1（默认与 -Mesh）、MSI 源码复建；真实前台拖动用 -Drag 单独记录。
+- 粒子预览仅静态引用同级 BlackEngine/packages/player-emitter，不加载工程代码。改动后跑 tests/ParticlePreview.test.wang（解释器及 --native）、tests/particles.ps1 和 tools/pack-editor.ps1 的源码复建。MSI 内 Sources/BlackEngine 的粒子依赖仅含该包清单、PlayerEmitter.wang 和 Vfx.wang。
+- Spine 资源预览见 docs/desktop-review.md。仅显式操作加载，使用同级 BlackEngine/packages/spine43 的 bounded_load，禁止回退到历史绝对姿态入口。MSI 另收录该包清单、src/lib/Spine43.wang 和 src/core/{bmath,image,png}.wang，不复制其他引擎或用户项目。变更时跑 rig_panel、rig_stage 双后端、pwsh -NoProfile -File tests/rig_ui.ps1（默认与 -Mesh）、MSI 源码复建；真实前台拖动用 -Drag 单独记录。
 - Live 粒子见 openspec/changes/live-particle-inspector。仅 Live / 已授权 CodeLive 放开任务锁，提交状态只认完整 committed 行。执行 pwsh -NoProfile -File tests/particles.ps1 -Live 验证同 PID、BPK4 资源复用和玩家像素。不得把检查器预览等同于玩家画面。
 
 - 项目飘字见 `openspec/changes/damage-prefab-inspector`、`damage-prefab-data` 和 [操作与验证](docs/desktop-review.md#伤害飘字与小游戏)。构建只从独立 staging 生成绑定，不能覆写用户脚本。Demo2D 的 Arcade 用 BlackEngine/tools/new-damage-game.ps1 -Arcade 生成，不能偷偷替换模板 gitlink。

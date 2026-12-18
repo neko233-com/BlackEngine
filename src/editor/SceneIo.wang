@@ -1,0 +1,311 @@
+// BlackEngine — editor lane: scene document serialization (pure Wang, no FFI).
+//
+// Stores a Scene + Camera as a strict line-based plain-text format. The format
+// is deterministic on purpose: save -> load -> save must be byte-identical,
+// which is what the editor round-trip test asserts.
+//
+// Why plain text instead of `import json`: the json builtin's Cranelift native
+// availability is unverified on this machine; a fixed line format avoids that
+// dependency and keeps the AOT runner self-contained. See
+// docs/lane-notes/editor.md for the trade-off.
+//
+// Format (`\n` separated, one record per line; `#` starts a comment):
+//
+//   # BlackEngine scene v1
+//   ambient <f>
+//   light <dx,dy,dz> <color> <intensity> <shadow>
+//   camera <px,py,pz> <tx,ty,tz> <ux,uy,uz> <fov> <near> <far>
+//   entity <id> <name> <kind> <visible> <px,py,pz> <rx,ry,rz> <sx,sy,sz> <albedo>
+//
+// Rules:
+//   * floats are fixed-point, 6 decimals; positions survive the snap grid.
+//   * name is a single whitespace token (no spaces) in this revision.
+//   * kind: cube | plane | pyramid; anything else falls back to cube.
+//   * albedo is the packed RGB int64 used by scene.Material.albedo.
+
+import "../core/Scene.wang" as scene;
+import "../core/Bmath.wang" as bmath;
+import fs;
+
+@Version("1")
+
+pub class Doc {
+    sc: scene.Scene;
+    cam: scene.Camera;
+}
+
+// ---------------------------------------------------------------------------
+// color packing helpers
+// ---------------------------------------------------------------------------
+
+pub fn IoPack(r: int64, g: int64, b: int64) -> int64 {
+    var rr = r;
+    var gg = g;
+    var bb = b;
+    if rr < 0 { rr = 0; }
+    if gg < 0 { gg = 0; }
+    if bb < 0 { bb = 0; }
+    if rr > 255 { rr = 255; }
+    if gg > 255 { gg = 255; }
+    if bb > 255 { bb = 255; }
+    return rr * 65536 + gg * 256 + bb;
+}
+
+// Returns [r, g, b] for a packed albedo.
+pub fn IoUnpack(c: int64) -> [int64] {
+    let r = c / 65536 % 256;
+    let g = c / 256 % 256;
+    let b = c % 256;
+    return [r, g, b];
+}
+
+// ---------------------------------------------------------------------------
+// mesh kind resolution
+// ---------------------------------------------------------------------------
+
+pub fn EntityMesh(kind: string) -> scene.Mesh {
+    if kind == "plane" {
+        return scene.MeshPlane(1);
+    }
+    if kind == "pyramid" {
+        return scene.MeshPyramid();
+    }
+    return scene.MeshCube();
+}
+
+pub fn MeshKindOf(m: scene.Mesh) -> string {
+    // Cube: 24 verts; pyramid: 18 verts; Plane(1): 4 verts.
+    let iv = m.positions.Len() / 3;
+    if iv == 18 {
+        return "pyramid";
+    }
+    if iv == 4 {
+        return "plane";
+    }
+    return "cube";
+}
+
+// ---------------------------------------------------------------------------
+// numeric formatting / parsing
+// ---------------------------------------------------------------------------
+
+fn IntText(v: int64) -> string {
+    var x = v;
+    if x < 0 {
+        x = 0;
+    }
+    if x == 0 {
+        return "0";
+    }
+    var parts: List<int64> = List.New();
+    while x > 0 {
+        parts.Push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    var k = parts.Len() - 1;
+    while k >= 0 {
+        let d = parts.Get(k as int32);
+        out = out + "0123456789".Substr(d as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
+
+fn Pad6(v: int64) -> string {
+    var x = v;
+    if x < 0 { x = 0; }
+    if x > 999999 { x = 999999; }
+    var s = IntText(x);
+    while s.Len() < 6 {
+        s = "0" + s;
+    }
+    return s;
+}
+
+// Fixed 6-decimal formatting; the re-parsed value formats back to the same text.
+pub fn FmtF(v: float64) -> string {
+    var neg = false;
+    var x = v;
+    if x < 0.0 {
+        neg = true;
+        x = -x;
+    }
+    var whole: int64 = x as int64;
+    var frac: int64 = ((x - (whole as float64)) * 1000000.0 + 0.5) as int64;
+    if frac == 1000000 { whole += 1; frac = 0; }
+    var s = "";
+    if neg {
+        s = "-";
+    }
+    s = s + IntText(whole) + "." + Pad6(frac);
+    return s;
+}
+
+fn FmtVec(v: bmath.Vec3) -> string {
+    return FmtF(v.x) + "," + FmtF(v.y) + "," + FmtF(v.z);
+}
+
+// Split on sep, trim each token, drop empty strings -> List<string>.
+fn SplitWords(text: string, sep: string) -> List<string> {
+    let raw: [string] = text.Split(sep);
+    let out: List<string> = List.New();
+    var i: int64 = 0;
+    while i < raw.Len() {
+        let tok: string = raw[i].Trim();
+        if tok.Len() > 0 {
+            out.Push(tok);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn ParseVec(s: string) -> bmath.Vec3 {
+    let parts = SplitWords(s, ",");
+    let x = parts.Get(0 as int32).ToF64();
+    let y = parts.Get(1 as int32).ToF64();
+    let z = parts.Get(2 as int32).ToF64();
+    return bmath.V3(x, y, z);
+}
+
+fn ParseBool(s: string) -> bool {
+    return s == "true";
+}
+
+// ---------------------------------------------------------------------------
+// construction
+// ---------------------------------------------------------------------------
+
+pub fn DocNew() -> Doc {
+    let sc = scene.SceneNew();
+    return new Doc { sc: sc, cam: scene.CameraDefault() };
+}
+
+// ---------------------------------------------------------------------------
+// serialize
+// ---------------------------------------------------------------------------
+
+pub fn DocToText(d: Doc) -> string {
+    var out = "# BlackEngine scene v1\n";
+    out = out + "ambient " + FmtF(d.sc.ambient) + "\n";
+
+    let l = d.sc.light;
+    var shadow = "false";
+    if l.casts_shadow {
+        shadow = "true";
+    }
+    out = out + "light " + FmtVec(l.dir) + " " + IntText(l.color) + " " + FmtF(l.intensity) + " " + shadow + "\n";
+
+    let c = d.cam;
+    out = out + "camera " + FmtVec(c.position) + " " + FmtVec(c.target) + " " + FmtVec(c.up) + " "
+        + FmtF(c.fov_deg) + " " + FmtF(c.near) + " " + FmtF(c.far) + "\n";
+
+    var i: int64 = 0;
+    let n = d.sc.entities.Len();
+    while i < n {
+        let e = d.sc.entities.Get(i as int32);
+        let t = e.transform;
+        var vis = "false";
+        if e.visible {
+            vis = "true";
+        }
+        out = out + "entity " + IntText(e.id) + " " + e.name + " " + MeshKindOf(e.mesh) + " " + vis + " "
+            + FmtVec(t.position) + " " + FmtVec(t.rotation) + " " + FmtVec(t.scale) + " "
+            + IntText(e.material.albedo) + "\n";
+        i += 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// deserialize
+// ---------------------------------------------------------------------------
+
+fn ParseEntityLine(toks: List<string>, d: Doc) {
+    let id = toks.Get(1 as int32).ToI64();
+    let name = toks.Get(2 as int32);
+    let kind = toks.Get(3 as int32);
+    let vis = ParseBool(toks.Get(4 as int32));
+    let pos = ParseVec(toks.Get(5 as int32));
+    let rot = ParseVec(toks.Get(6 as int32));
+    let scl = ParseVec(toks.Get(7 as int32));
+    let albedo = toks.Get(8 as int32).ToI64();
+
+    let mat = scene.MatSolid(albedo);
+    let e = scene.EntityNew(id, name, EntityMesh(kind), mat);
+    e.transform.position = pos;
+    e.transform.rotation = rot;
+    e.transform.scale = scl;
+    e.visible = vis;
+    scene.SceneAdd(d.sc, e);
+}
+
+pub fn DocFromText(text: string) -> Doc {
+    let d = DocNew();
+    let lines = SplitWords(text, "\n");
+    var i: int64 = 0;
+    let n = lines.Len();
+    while i < n {
+        let line = lines.Get(i as int32);
+        if line.StartsWith("#") {
+            i += 1;
+            continue;
+        }
+        let toks = SplitWords(line, " ");
+        let head = toks.Get(0 as int32);
+        if head == "ambient" {
+            d.sc.ambient = toks.Get(1 as int32).ToF64();
+        } else if head == "light" {
+            let l = d.sc.light;
+            l.dir = ParseVec(toks.Get(1 as int32));
+            l.color = toks.Get(2 as int32).ToI64();
+            l.intensity = toks.Get(3 as int32).ToF64();
+            l.casts_shadow = ParseBool(toks.Get(4 as int32));
+        } else if head == "camera" {
+            let c = d.cam;
+            c.position = ParseVec(toks.Get(1 as int32));
+            c.target = ParseVec(toks.Get(2 as int32));
+            c.up = ParseVec(toks.Get(3 as int32));
+            c.fov_deg = toks.Get(4 as int32).ToF64();
+            c.near = toks.Get(5 as int32).ToF64();
+            c.far = toks.Get(6 as int32).ToF64();
+        } else if head == "entity" {
+            ParseEntityLine(toks, d);
+        }
+        i += 1;
+    }
+    return d;
+}
+
+// ---------------------------------------------------------------------------
+// file persistence
+// ---------------------------------------------------------------------------
+
+pub fn DocSave(d: Doc, path: string) -> int64 {
+    let text = DocToText(d);
+    fs.write_text(path, text);
+    return text.Len();
+}
+
+pub fn DocLoad(path: string) -> Doc {
+    let text = fs.read_text(path);
+    return DocFromText(text);
+}
+
+// ---------------------------------------------------------------------------
+// entity Lookup (by id; returns index, -1 when absent)
+// ---------------------------------------------------------------------------
+
+pub fn DocFind(d: Doc, id: int64) -> int64 {
+    var i: int64 = 0;
+    let n = d.sc.entities.Len();
+    while i < n {
+        let e = d.sc.entities.Get(i as int32);
+        if e.id == id {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}

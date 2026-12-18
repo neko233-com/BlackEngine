@@ -1,0 +1,135 @@
+import "../src/audio/Diagnostics.wang" as diag;
+import "../src/audio/VoiceSession.wang" as session;
+import "../src/audio/VoiceControls.wang" as voice;
+import "../src/audio/Duplex.wang" as duplex;
+import "../src/audio/AudioSystem.wang" as audio;
+@Version("1")
+
+fn Pair(n:int64)->List<int64>{
+    let data:List<int64> = List.New();data.Push(n);data.Push(n);return data;
+}
+fn Number(data:json,key:string)->int64{
+    Assert(Json.Has(data,key));return Json.AsI64(Json.Get(data,key));
+}
+fn Stereo(data:json,track:string,expected:int64){
+    let tracks=Json.Get(data,"tracks");
+    let levels=Json.Get(tracks,track);
+    AssertEq(Number(levels,"left"),expected);AssertEq(Number(levels,"right"),expected);
+}
+fn Unavailable(data:json){
+    Stereo(data,"voice",-1);Stereo(data,"narration",-1);
+    Stereo(data,"bgm",-1);Stereo(data,"sfx",-1);Stereo(data,"master",-1);
+}
+
+@test
+fn AggregateSnapshotNeverDrainsAudioOrExposesIndividualMicrophones(){
+    let d=duplex.Create(4,4,2);let sys=audio.AudioNew(1,2);
+    let s=session.Create(d,2,2,4,1);let r=s.room;
+    let bgm=duplex.Open(d,1,"bgm",false);
+    let mic=session.Join(s,9123456789,true);
+    let peer=session.Join(s,8123456789,false);let silent=session.Join(s,3,false);
+    Assert(voice.Focus(r,true));Assert(voice.Allow(r,mic,true));Assert(voice.Key(r,mic,true));
+    Assert(voice.Allow(r,peer,true));Assert(voice.Mute(r,silent,true));
+    let g=voice.Epoch(r,peer);let local=voice.Epoch(r,mic);
+    duplex.Metering(d,true);
+    Assert(session.Receive(s,peer,g,10,Pair(100)));
+    Assert(session.Receive(s,peer,g,12,Pair(300)));
+    Assert(session.Receive(s,peer,g,11,Pair(200)));
+    Assert(!session.Receive(s,peer,g,11,Pair(31000)));
+    AssertEq(voice.Write(r,mic,local,1,Pair(30467)),2);
+    AssertEq(duplex.Write(d,bgm,Pair(120)),2);
+    let before=diag.Snapshot(s);Unavailable(before);
+    AssertEq(Number(before,"queued"),3);AssertEq(Number(before,"rejected"),1);
+    AssertEq(duplex.Available(d,mic),2);
+    AssertEq(session.Mix(s,sys).Len(),8);
+    let snap=diag.Snapshot(s);let text=Json.Stringify(snap);
+    AssertEq(Json.Stringify(diag.Snapshot(s)),text);
+    AssertEq(Json.AsString(Json.Get(snap,"schema")),"blackengine.audio/1");
+    Assert(!Json.AsBool(Json.Get(snap,"closed")));Assert(Json.AsBool(Json.Get(snap,"ducking")));
+    AssertEq(Number(snap,"active"),4);AssertEq(Number(snap,"remote"),2);
+    AssertEq(Number(snap,"local"),1);AssertEq(Number(snap,"muted"),1);
+    AssertEq(Number(snap,"sending"),1);AssertEq(Number(snap,"talkers"),1);
+    AssertEq(Number(snap,"queued"),2);AssertEq(Number(snap,"reordered"),1);
+    AssertEq(Number(snap,"rate"),48000);AssertEq(Number(snap,"block"),1);AssertEq(Number(snap,"frames"),2);
+    Stereo(snap,"bgm",60);Stereo(snap,"voice",100);Stereo(snap,"master",160);
+    Stereo(snap,"sfx",0);Stereo(snap,"narration",0);
+    Assert(!text.Contains("9123456789") && !text.Contains("8123456789") && !text.Contains("30467"));
+    Assert(!text.Contains("owner") && !text.Contains("handle") && !text.Contains("grant"));
+    Assert(!text.Contains("pcm") && !text.Contains("device") && !text.Contains("epoch"));
+    let out:List<int64> = List.New();
+    Assert(voice.Take(r,mic,local,r.block,out));AssertEq(out.Get(0),30467);
+    Assert(voice.Focus(r,false));AssertEq(Number(diag.Snapshot(s),"sending"),0);
+    Assert(voice.Mute(r,peer,true));
+    let muted=diag.Snapshot(s);Unavailable(muted);
+    AssertEq(Number(muted,"muted"),2);AssertEq(Number(muted,"queued"),0);
+    AssertEq(Number(muted,"talkers"),0);AssertEq(Number(muted,"reordered"),0);
+    AssertEq(Json.Stringify(snap),text);AssertEq(Number(before,"queued"),3);
+    session.Dispose(s);duplex.Dispose(d);
+}
+
+@test
+fn LostAndConcealedCountsFollowCurrentGrantsWithoutReplayingStaleQueues(){
+    let d=duplex.Create(1,4,2);let sys=audio.AudioNew(1,2);
+    let s=session.Create(d,1,2,4,1);
+    let h=session.Join(s,7,false);Assert(voice.Allow(s.room,h,true));
+    let g=voice.Epoch(s.room,h);
+    Assert(session.Receive(s,h,g,4,Pair(200)));Assert(session.Receive(s,h,g,6,Pair(300)));
+    session.Mix(s,sys);session.Mix(s,sys);
+    let hole=diag.Snapshot(s);
+    AssertEq(Number(hole,"lost"),1);AssertEq(Number(hole,"concealed"),1);
+    AssertEq(Number(hole,"queued"),1);Unavailable(hole);
+    Assert(voice.Allow(s.room,h,false));Assert(voice.Allow(s.room,h,true));
+    Assert(!session.Receive(s,h,g,7,Pair(100)));
+    let revoked=diag.Snapshot(s);
+    AssertEq(Number(revoked,"queued"),0);AssertEq(Number(revoked,"lost"),0);
+    AssertEq(Number(revoked,"concealed"),0);AssertEq(Number(revoked,"rejected"),1);
+    Assert(session.Receive(s,h,voice.Epoch(s.room,h),1,Pair(400)));
+    AssertEq(Number(diag.Snapshot(s),"queued"),1);
+    Assert(session.Leave(s,h));AssertEq(Number(diag.Snapshot(s),"remote"),0);
+    AssertEq(Number(diag.Snapshot(s),"queued"),0);
+    session.Dispose(s);duplex.Dispose(d);
+}
+
+@test
+fn InputOverrunsMissingFramesAndPeakMagnitudesRemainDistinct(){
+    let d=duplex.Create(2,2,2);let sys=audio.AudioNew(1,2);
+    let s=session.Create(d,1,2,4,1);
+    let a=duplex.Open(d,1,"sfx",false);let b=duplex.Open(d,2,"sfx",false);
+    duplex.Metering(d,true);
+    duplex.Write(d,a,Pair(500));duplex.Write(d,a,Pair(30000));duplex.Write(d,b,Pair(30000));
+    session.Mix(s,sys);
+    let loud=diag.Snapshot(s);
+    AssertEq(Number(loud,"dropped"),2);AssertEq(Number(loud,"missing"),0);
+    AssertEq(Number(loud,"clipped"),4);Stereo(loud,"sfx",60000);Stereo(loud,"master",32767);
+    AssertEq(session.Mix(s,audio.AudioNew(1,1)).Len(),0);
+    let failed=diag.Snapshot(s);Unavailable(failed);
+    AssertEq(Number(failed,"frames"),0);AssertEq(Number(failed,"rejected"),1);
+    session.Mix(s,sys);
+    let quiet=diag.Snapshot(s);Stereo(quiet,"master",0);AssertEq(Number(quiet,"missing"),4);
+    duplex.Metering(d,false);Unavailable(diag.Snapshot(s));
+    session.Dispose(s);duplex.Dispose(d);
+}
+
+@test
+fn HostCountersAreOptionalAndClosedSessionsPublishNoOldMeasurements(){
+    let d=duplex.Create(2,4,2);let s=session.Create(d,1,2,4,1);
+    let music=duplex.Open(d,1,"bgm",false);let mic=session.Join(s,2,true);
+    Assert(voice.Volume(s.room,mic,0));
+    AssertEq(voice.Write(s.room,mic,0,1,Pair(88)),-1);
+    let host=diag.SnapshotWithErrors(s,3,7);
+    AssertEq(Number(host,"captureErrors"),3);AssertEq(Number(host,"outputErrors"),7);
+    AssertEq(Number(host,"muted"),1);AssertEq(Number(host,"rejected"),1);
+    AssertEq(Number(diag.SnapshotWithErrors(s,-2,0),"captureErrors"),-1);
+    AssertEq(Number(diag.Snapshot(s),"outputErrors"),-1);
+    duplex.Metering(d,true);duplex.Write(d,music,Pair(77));session.Mix(s,audio.AudioNew(1,2));
+    Stereo(diag.Snapshot(s),"bgm",77);
+    session.Dispose(s);AssertEq(d.active,1);
+    let closed=diag.SnapshotWithErrors(s,3,7);Unavailable(closed);
+    Assert(Json.AsBool(Json.Get(closed,"closed")));Assert(!Json.AsBool(Json.Get(closed,"ducking")));
+    AssertEq(Number(closed,"active"),0);AssertEq(Number(closed,"local"),0);
+    AssertEq(Number(closed,"block"),0);AssertEq(Number(closed,"frames"),0);
+    AssertEq(Number(closed,"captureErrors"),-1);AssertEq(Number(closed,"outputErrors"),-1);
+    AssertEq(Number(closed,"rejected"),0);AssertEq(Number(closed,"rate"),48000);
+    duplex.Dispose(d);
+    AssertEq(Json.Stringify(diag.Snapshot(s)),Json.Stringify(closed));
+}

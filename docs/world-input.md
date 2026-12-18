@@ -1,10 +1,10 @@
 # 世界画布的多指针输入
 
-[world_input.wang](../src/ui/world_input.wang) 为每个窗口保存独立的按下记录。它通过 [world.pick](world-canvas.md) 读取通过深度测试和透明裁剪的像素。鼠标、触笔和多点触控都可使用相同接口，宿主负责分配互不冲突的非负 int64 指针 ID。
+[WorldInput.wang](../src/ui/WorldInput.wang) 为每个窗口保存独立的按下记录。它通过 [world.pick](world-canvas.md) 读取通过深度测试和透明裁剪的像素。鼠标、触笔和多点触控都可使用相同接口，宿主负责分配互不冲突的非负 int64 指针 ID。
 
 ## 接入窗口
 
-在 `src/tools/` 下引入 `../ui/world_input.wang` 为 `input`、`../ui/event.wang` 为 `event`。下面假设已将 800×450 的 `world.Frame` 命名为 `f`。窗口客户区为 1280×800，居中显示为 1280×720，上下各 40 像素黑边。
+在 `src/tools/` 下引入 `../ui/WorldInput.wang` 为 `input`、`../ui/Event.wang` 为 `event`。下面假设已将 800×450 的 `world.Frame` 命名为 `f`。窗口客户区为 1280×800，居中显示为 1280×720，上下各 40 像素黑边。
 
 ```wang
 // 初始化时创建，保留到窗口关闭。
@@ -41,13 +41,13 @@ if release.kind=="click" {
 
 ## 无窗口验证
 
-在仓库根目录用 PowerShell 7.7+ 执行[测试](../tests/world_input.test.wang)。用例使用实际微型 CPU 画布和合成指针事件，覆盖同时按下、乱序释放、容量、取消、帧失效、跨表面、黑边、负偏移及缩放。硬件触摸事件采集由宿主提供。
+在仓库根目录用 PowerShell 7.7+ 执行[测试](../tests/WorldInput.test.wang)。用例使用实际微型 CPU 画布和合成指针事件，覆盖同时按下、乱序释放、容量、取消、帧失效、跨表面、黑边、负偏移及缩放。硬件触摸事件采集由宿主提供。
 
 ```powershell
 #requires -Version 7.7
 $ErrorActionPreference = 'Stop'
 . ./scripts/guard.ps1
 $wang = Get-Wang
-Invoke-BeProcess $wang @('test','tests/world_input.test.wang','--strict') 120
-Invoke-BeProcess $wang @('test','tests/world_input.test.wang','--strict','--native') 120
+Invoke-BeProcess $wang @('test','tests/WorldInput.test.wang','--strict') 120
+Invoke-BeProcess $wang @('test','tests/WorldInput.test.wang','--strict','--native') 120
 ```

@@ -150,7 +150,7 @@ try {
         [IO.File]::WriteAllBytes("$temp/main.bemesh",$mainData)
         $rcLines += '304 RCDATA "main.bemesh"'
     }
-    if (!$Entry) { $Entry = "$root/src/windows_player.wang" }
+    if (!$Entry) { $Entry = "$root/src/WindowsPlayer.wang" }
     try { Invoke-BeProcess $wang @('build-cpp',$Entry,'--mode','app','--no-plugins','--emit-cpp','-o',$temp) 600 }
     catch { throw "Windows player AOT emission failed: $_" }
     $unit = @(Get-ChildItem -LiteralPath $temp -File -Filter '*.cpp')
@@ -194,9 +194,9 @@ try {
         if (!$PreviewOnly) {
             # Reuse the checked BES1 codec, never the opt-in DLL loader. Bind
             # the save to the staged project sources, not a machine path.
-            if ([IO.File]::Exists("$src/duo.wang")) {
+            if ([IO.File]::Exists("$src/Duo.wang")) {
                 if (!(Select-String -LiteralPath $unit[0].FullName -SimpleMatch 'static WValue fn_m0__project_duo(' -Quiet)) {
-                    throw 'Missing Wang project_duo entry for src/duo.wang'
+                    throw 'Missing Wang project_duo entry for src/Duo.wang'
                 }
                 Add-Content -LiteralPath $unit[0].FullName -Encoding ascii -Value '#define BE_PROJECT_DUO 1'
             }

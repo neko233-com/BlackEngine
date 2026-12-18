@@ -13,7 +13,7 @@ $tool="$PSScriptRoot/editor-tool.ps1"
 [package]
 name = "toolbar-test"
 version = "0.1.0"
-entry = "toolbar.wang"
+entry = "Toolbar.wang"
 '@)
 [IO.File]::WriteAllText("$dir/Commands/check.wang",'fn main() { Io.Println("Explicit handler"); }')
 "Evidence: $work"
@@ -22,7 +22,7 @@ $results=[Collections.Generic.List[string]]::new()
 function Register([string]$Case,[string[]]$Rows,[string]$ErrorText='') {
     # All rows are literals from these fixtures. Only emit through Wang stdout.
     $body=foreach ($row in $Rows) { '    Io.Println("'+$row.Replace('|','\t')+'");' }
-    [IO.File]::WriteAllLines("$dir/toolbar.wang",@('fn main() {')+$body+@('}'))
+    [IO.File]::WriteAllLines("$dir/Toolbar.wang",@('fn main() {')+$body+@('}'))
     $before=if (Test-Path -LiteralPath $target) { (Get-FileHash -LiteralPath $target).Hash }
     $errorMessage=''
     try { $status=@(& $tool -Project $project -Command Register) }

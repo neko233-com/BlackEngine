@@ -1,6 +1,6 @@
 # 后处理
 
-实现：`src/render/post.wang`（纯 Wang，CPU，确定性）。状态口径见 `docs/unity-parity.md`。
+实现：`src/render/Post.wang`（纯 Wang，CPU，确定性）。状态口径见 `docs/unity-parity.md`。
 
 ## 1. 链路
 
@@ -22,7 +22,7 @@
 
 | 项 | 状态 | 证据 |
 |---|---|---|
-| tonemap 整数映射 | done | `tests/post.test.wang` 6/6 |
+| tonemap 整数映射 | done | `tests/Post.test.wang` 6/6 |
 | 亮度/对比恒等与偏移 | done | 同上 |
 | vignette 中心比角落亮 | done | 同上 |
 | bloom 扩散且远处不受影响 | done | 同上 |

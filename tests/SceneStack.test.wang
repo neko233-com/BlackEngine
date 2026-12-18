@@ -1,0 +1,192 @@
+// Additive multi-scene stack: optional groups, sync/async loading, budgets,
+// deterministic composition and hot-refresh generations.
+
+import "../src/scene/SceneStack.wang" as stack;
+import "../src/core/Scene.wang" as scene;
+import "../src/core/Bmath.wang" as bmath;
+import "../src/core/Image.wang" as image;
+import "../src/render/Pipeline.wang" as pipeline;
+
+@Version("1")
+
+fn SceneWith(name: string, id: int64) -> scene.Scene {
+    let sc = scene.SceneNew();
+    let e = scene.EntityNew(id, name, scene.MeshCube(), scene.MatSolid(255));
+    scene.SceneAdd(sc, e);
+    return sc;
+}
+
+@test
+fn AdditiveScenesComposeInStableOrderAndGroupsAreOptional() {
+    let st = stack.StackNew(4, 1024);
+    Assert(stack.StackAdd(st, "base", "assets/base.scene", "base", 0, true));
+    Assert(stack.StackAdd(st, "chunk", "assets/chunk.scene", "world", 5, true));
+    Assert(stack.StackAdd(st, "dlc", "assets/dlc.scene", "dlc", 10, false));
+    Assert(!stack.StackAdd(st, "dlc", "assets/other.scene", "", 20, true));
+    AssertEq(stack.StackSlotCount(st), 3);
+    Assert(!stack.StackLoadSync(st, "dlc", SceneWith("dlc", 3), "d0", 10, 1, 11));
+    AssertEq(stack.StackSlotState(st, "dlc"), "unloaded");
+    AssertEq(stack.StackSlotError(st, "dlc"), "disabled");
+    Assert(stack.StackLoadSync(st, "base", SceneWith("base", 1), "b1", 10, 1, 11));
+    Assert(stack.StackLoadSync(st, "chunk", SceneWith("chunk", 2), "c1", 20, 2, 22));
+    AssertEq(stack.StackActiveCount(st), 2);
+    AssertEq(stack.StackTotalBytes(st), 30);
+    let merged = stack.StackCompose(st);
+    AssertEq(merged.entities.Len(), 2);
+    AssertEq(merged.entities.Get(0).name, "base");
+    AssertEq(merged.entities.Get(1).name, "chunk");
+    AssertEq(stack.StackSetGroupEnabled(st, "dlc", true), 1);
+    Assert(stack.StackLoadSync(st, "dlc", SceneWith("dlc", 3), "d1", 30, 3, 33));
+    AssertEq(stack.StackCompose(st).entities.Len(), 3);
+    Assert(stack.StackSetOrder(st, "chunk", 20));
+    let reordered = stack.StackCompose(st);
+    AssertEq(reordered.entities.Get(0).name, "base");
+    AssertEq(reordered.entities.Get(1).name, "dlc");
+    AssertEq(reordered.entities.Get(2).name, "chunk");
+    AssertEq(stack.StackSetGroupEnabled(st, "dlc", false), 1);
+    AssertEq(stack.StackSlotState(st, "dlc"), "unloaded");
+    AssertEq(stack.StackActiveCount(st), 2);
+    AssertEq(stack.StackTotalBytes(st), 30);
+    AssertEq(stack.StackCompose(st).entities.Len(), 2);
+    AssertEq(stack.StackUnloadCount(st), 1);
+}
+
+@test
+fn SyncLoadsRespectActiveCountAndByteBudgets() {
+    let st = stack.StackNew(1, 100);
+    stack.StackAdd(st, "a", "assets/a.scene", "", 0, true);
+    stack.StackAdd(st, "b", "assets/b.scene", "", 1, true);
+    Assert(stack.StackLoadSync(st, "a", SceneWith("a", 1), "a1", 60, 1, 11));
+    Assert(!stack.StackLoadSync(st, "b", SceneWith("b", 2), "b1", 10, 2, 22));
+    AssertEq(stack.StackSlotError(st, "b"), "resident limit");
+    Assert(stack.StackUnload(st, "a"));
+    Assert(!stack.StackLoadSync(st, "b", SceneWith("b", 2), "b1", 150, 2, 22));
+    AssertEq(stack.StackSlotError(st, "b"), "budget");
+    AssertEq(stack.StackActiveCount(st), 0);
+    let st2 = stack.StackNew(4, 100);
+    stack.StackAdd(st2, "a", "assets/a.scene", "", 0, true);
+    Assert(!stack.StackLoadSync(st2, "a", SceneWith("a", 1), "a1", 101, 1, 11));
+    AssertEq(stack.StackSlotError(st2, "a"), "budget");
+}
+
+@test
+fn AsyncRequestsArePriorityDedupedAndCancellable() {
+    let st = stack.StackNew(4, 1000);
+    stack.StackAdd(st, "a", "assets/a.scene", "", 0, true);
+    stack.StackAdd(st, "b", "assets/b.scene", "", 1, true);
+    stack.StackAdd(st, "c", "assets/c.scene", "", 2, false);
+    let rb = stack.StackRequestAsync(st, "b", 1);
+    let ra = stack.StackRequestAsync(st, "a", 5);
+    AssertEq(stack.StackRequestAsync(st, "b", 9), rb);
+    AssertEq(stack.StackRequestAsync(st, "c", 9), -1);
+    AssertEq(stack.StackSlotError(st, "c"), "disabled");
+    AssertEq(stack.StackNextRequest(st), ra);
+    Assert(stack.StackCompleteAsync(st, ra, true, SceneWith("a", 1), "a1", 10, 1, 11, ""));
+    AssertEq(stack.StackSlotState(st, "a"), "loaded");
+    AssertEq(stack.StackSlotGeneration(st, "a"), 1);
+    AssertEq(stack.StackNextRequest(st), rb);
+    Assert(stack.StackCancelAsync(st, rb));
+    AssertEq(stack.StackSlotState(st, "b"), "unloaded");
+    AssertEq(stack.StackNextRequest(st), -1);
+    let rb2 = stack.StackRequestAsync(st, "b", 2);
+    Assert(stack.StackFailAsync(st, rb2, "network"));
+    AssertEq(stack.StackSlotState(st, "b"), "failed");
+    AssertEq(stack.StackSlotError(st, "b"), "network");
+    let rb3 = stack.StackRequestAsync(st, "b", 2);
+    Assert(!stack.StackCompleteAsync(st, rb3, false, SceneWith("x", 0), "", 0, 0, 0, "http 404"));
+    AssertEq(stack.StackSlotState(st, "b"), "failed");
+    AssertEq(stack.StackSlotError(st, "b"), "http 404");
+    AssertEq(stack.StackRequestAsync(st, "a", 0), -1);
+    AssertEq(stack.StackSlotError(st, "a"), "already loaded");
+    let st2 = stack.StackNew(4, 5);
+    stack.StackAdd(st2, "a", "assets/a.scene", "", 0, true);
+    let r = stack.StackRequestAsync(st2, "a", 0);
+    Assert(!stack.StackCompleteAsync(st2, r, true, SceneWith("a", 1), "a1", 10, 1, 11, ""));
+    AssertEq(stack.StackSlotState(st2, "a"), "failed");
+    AssertEq(stack.StackSlotError(st2, "a"), "budget");
+    AssertEq(stack.StackActiveCount(st2), 0);
+}
+
+@test
+fn RefreshKeepsSlotIdentityAndRollsBackOnBudget() {
+    let st = stack.StackNew(4, 100);
+    stack.StackAdd(st, "base", "assets/base.scene", "", 0, true);
+    Assert(stack.StackLoadSync(st, "base", SceneWith("v1", 1), "v1", 10, 1, 11));
+    let gen = stack.StackSlotGeneration(st, "base");
+    let ver = stack.StackVersion(st);
+    // Touch-only Refresh (same revision/hash) updates stamp without reload.
+    Assert(!stack.StackRefreshSync(st, "base", SceneWith("ignored", 1), "v1", 10, 2, 11));
+    AssertEq(stack.StackSlotGeneration(st, "base"), gen);
+    AssertEq(stack.StackSlotBytes(st, "base"), 10);
+    AssertEq(stack.StackCompose(st).entities.Get(0).name, "v1");
+    Assert(stack.StackRefreshSync(st, "base", SceneWith("v2", 1), "v2", 20, 3, 22));
+    AssertEq(stack.StackSlotGeneration(st, "base"), gen + 1);
+    AssertEq(stack.StackSlotBytes(st, "base"), 20);
+    AssertEq(stack.StackTotalBytes(st), 20);
+    AssertEq(stack.StackReloadCount(st), 1);
+    AssertEq(stack.StackVersion(st), ver + 1);
+    AssertEq(stack.StackCompose(st).entities.Get(0).name, "v2");
+    Assert(!stack.StackRefreshSync(st, "base", SceneWith("too big", 1), "v3", 200, 4, 33));
+    AssertEq(stack.StackSlotError(st, "base"), "budget");
+    AssertEq(stack.StackSlotBytes(st, "base"), 20);
+    AssertEq(stack.StackCompose(st).entities.Get(0).name, "v2");
+    Assert(stack.StackUnload(st, "base"));
+    AssertEq(stack.StackActiveCount(st), 0);
+    AssertEq(stack.StackTotalBytes(st), 0);
+    AssertEq(stack.StackCompose(st).entities.Len(), 0);
+    Assert(!stack.StackUnload(st, "base"));
+    AssertEq(stack.StackEventCount(st) > 0, true);
+}
+
+@test
+fn ComposedAdditiveScenesFeedTheRenderPipelineDeterministically() {
+    let st = stack.StackNew(4, 4096);
+    stack.StackAdd(st, "base", "assets/base.scene", "base", 0, true);
+    stack.StackAdd(st, "addon", "assets/addon.scene", "dlc", 10, true);
+    let base = scene.SceneNew();
+    let left = scene.EntityNew(1, "left", scene.MeshCube(), scene.MatSolid(image.PackRgb(220, 48, 48)));
+    left.transform.position = bmath.V3(-0.8, 0.0, 0.0);
+    left.transform.scale = bmath.V3(0.6, 0.6, 0.6);
+    scene.SceneAdd(base, left);
+    base.light.dir = bmath.V3Norm(bmath.V3(-0.4, -1.0, -0.3));
+    base.light.intensity = 1.0;
+    base.light.casts_shadow = false;
+    base.ambient = 0.25;
+    let addon = scene.SceneNew();
+    let right = scene.EntityNew(2, "right", scene.MeshCube(), scene.MatSolid(image.PackRgb(48, 48, 220)));
+    right.transform.position = bmath.V3(0.8, 0.0, 0.0);
+    right.transform.scale = bmath.V3(0.6, 0.6, 0.6);
+    scene.SceneAdd(addon, right);
+    Assert(stack.StackLoadSync(st, "base", base, "b1", 10, 1, 11));
+    Assert(stack.StackLoadSync(st, "addon", addon, "a1", 10, 2, 22));
+    let merged = stack.StackCompose(st);
+    AssertEq(merged.entities.Len(), 2);
+    let cam = scene.CameraDefault();
+    let img1 = image.ImageNew(64, 48);
+    image.Clear(img1, 0, 0, 0);
+    let stats1 = pipeline.RenderStatsNew();
+    pipeline.RenderScene(merged, cam, img1, stats1);
+    Assert(stats1.triangles > 0);
+    Assert(stats1.pixels > 0);
+    let hash1 = image.FrameHash(img1);
+    let img2 = image.ImageNew(64, 48);
+    image.Clear(img2, 0, 0, 0);
+    let stats2 = pipeline.RenderStatsNew();
+    pipeline.RenderScene(stack.StackCompose(st), cam, img2, stats2);
+    AssertEq(image.FrameHash(img2), hash1);
+    Assert(stack.StackUnload(st, "addon"));
+    let only = stack.StackCompose(st);
+    AssertEq(only.entities.Len(), 1);
+    let img3 = image.ImageNew(64, 48);
+    image.Clear(img3, 0, 0, 0);
+    let stats3 = pipeline.RenderStatsNew();
+    pipeline.RenderScene(only, cam, img3, stats3);
+    Assert(stats3.pixels > 0);
+    Assert(image.FrameHash(img3) != hash1);
+    Assert(stack.StackLoadSync(st, "addon", addon, "a2", 10, 3, 33));
+    let img4 = image.ImageNew(64, 48);
+    image.Clear(img4, 0, 0, 0);
+    let stats4 = pipeline.RenderStatsNew();
+    pipeline.RenderScene(stack.StackCompose(st), cam, img4, stats4);
+    AssertEq(image.FrameHash(img4), hash1);
+}

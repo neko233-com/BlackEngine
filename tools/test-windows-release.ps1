@@ -30,7 +30,7 @@ if ($msi.format -cne 'msi' -or $msi.portable -or $msi.install -or !$msi.msi -or
     throw 'Installer must select the same engine, editor and tool inputs'
 }
 foreach ($file in 'BlackEngine-Editor.exe','studio.ps1','scripts/guard.ps1','scripts/editor.ps1',
-    'pm/blackengine-PM.exe','pm/pm.html','tools/asset-library.ps1','packages/asset-library/src/library.wang',
+    'pm/blackengine-PM.exe','pm/pm.html','tools/asset-library.ps1','packages/asset-library/src/Library.wang',
     'packages/ui-presets/wang.assets.json','packages/ui-presets/assets/art/items.png',
     'packages/ui-presets/assets/audio/select.wav','packages/shader2d/wang.toml') {
     if ($file -cnotin $zip.required) { throw "Missing required input $file" }

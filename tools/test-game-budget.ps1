@@ -126,7 +126,7 @@ int main(int argc, char** argv) {
 '@
 function Compile([string]$Project,[string]$Bin,[string]$Dir,$Layout) {
     $null=[IO.Directory]::CreateDirectory("$Dir/src")
-    $entry="$Dir/src/windows_player.wang"
+    $entry="$Dir/src/WindowsPlayer.wang"
     [IO.File]::WriteAllText($entry,'@version("1")'+[char]10+'fn main() {}'+[char]10)
     & "$PSScriptRoot/stage-game.ps1" -Stage $Dir -Entry $entry -Project $Project -Speed 1 -GameplayOnly
     if ((& "$PSScriptRoot/reload-schema.ps1" -Source "$Dir/src/project" -PackageRoot $Dir).Digest -cne $Layout.Digest) {throw 'Source changed'}

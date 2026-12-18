@@ -381,9 +381,9 @@ In single Game view, use the row under the tab for aspect, scale and play focus.
 6. 底栏显示姿态和可选的 VFX 摘要，窗口够宽时两席标题也显示各自的姿态摘要。如果同 tick 的摘要不一致，标题会变红，Console 留下两份数值，并取消队列中剩余单步。此时可以主动继续，不会自动跳过分歧。摘要仅覆盖角色姿态和粒子，不保证整个世界或像素相等。
 7. 联机不读写独立存档。点任一席上方的 **结束双开**，或关闭一个玩家、停止服务，均结束整组。控制命令被拒、等待确认超时也会停止两席，避免重复步进；需使用配套的 Editor 和引擎重新构建。再次按 F6 需重新确认。回到 **Independent / 独立** 恢复原有双开行为。单开不受影响，模式不会写进项目。服务可从 Tools 单独停止，关闭编辑器也会回收。
 
-**项目自定义操作**：未提供 `src/duo.wang` 时，Windows 帧同步默认按位合并两席输入（OR），共同控制同一份模拟。若提供该文件，重新构建后由项目的 `frame(session, tick, p1, p2)` 分别解释两席输入。引擎仓的 `examples/duo/duo.wang` 是 3D 实战示例：P1 操作角色，P2 操作第一颗宝石。请在独立工程副本试用，切换模式本身不会安装示例或修改源码。
+**项目自定义操作**：未提供 `src/Duo.wang` 时，Windows 帧同步默认按位合并两席输入（OR），共同控制同一份模拟。若提供该文件，重新构建后由项目的 `frame(session, tick, p1, p2)` 分别解释两席输入。引擎仓的 `examples/duo/Duo.wang` 是 3D 实战示例：P1 操作角色，P2 操作第一颗宝石。请在独立工程副本试用，切换模式本身不会安装示例或修改源码。
 
-**存档兼容性**：只有联机双开不读写存档。单开和独立双开的存档绑定构建时的工程源码摘要。新增、修改或移除 `src/duo.wang` 等源码会改变摘要，重建后旧档可能被拒绝，即使再切回独立模式也不会自动迁移。请先备份原工程和独立存档。
+**存档兼容性**：只有联机双开不读写存档。单开和独立双开的存档绑定构建时的工程源码摘要。新增、修改或移除 `src/Duo.wang` 等源码会改变摘要，重建后旧档可能被拒绝，即使再切回独立模式也不会自动迁移。请先备份原工程和独立存档。
 
 仅本机 `ws://127.0.0.1:17841/sync` 开发测试，不是远程联机、掉线续局或公共服务。绿色状态表示本窗口服务就绪，不表示两席已经完成握手。看各自 `player.log` 的 `sync-ready` 与同 tick 的 `sync-frame` / `sync-state`，异常查看 `sync-failed` 和 Console。
 
@@ -415,7 +415,7 @@ pwsh -NoProfile -File verify-network-duo.ps1 -Mode state -GraphicsBackend d3d12 
 
 ## 项目业务扩展
 
-复制 [Editor 范例](../examples/Editor/) 到可信工程根目录的 Editor 子目录，保留独立 wang.toml。修改 [toolbar.wang](../examples/Editor/toolbar.wang)，例如：
+复制 [Editor 范例](../examples/Editor/) 到可信工程根目录的 Editor 子目录，保留独立 wang.toml。修改 [Toolbar.wang](../examples/Editor/Toolbar.wang)，例如：
 
 ```wang
 ui.Dropdown("review","green","Review","画面审查","left");
@@ -423,13 +423,13 @@ ui.Item("review","entry","green","Find","Find object","查找对象");
 ui.Item("review","scene","green","Scene","Scene view","场景视图");
 ```
 
-这些是项目示例按钮，不是内置工具。参见[按播放键左右分区、菜单和独立 Wang 命令](toolbar.md)。选择 **Tools → Register toolbar** 并确认。示例分别打开查找和 Scene，不会替换当前场景。编辑器启动只读取生成的 `Editor/toolbar.beui`（BEUI1、制表符分列，1–128 项），不执行项目脚本。使用白名单动作或 Run；后者需再次授权运行对应的独立 Wang 命令，例如 `Editor/Commands/report.wang`。不是 C# asmdef 兼容层。Tools 还可开关本机更新源（HTTP 17840）和同步测试服务（WS 17841/sync）。
+这些是项目示例按钮，不是内置工具。参见[按播放键左右分区、菜单和独立 Wang 命令](toolbar.md)。选择 **Tools → Register toolbar** 并确认。示例分别打开查找和 Scene，不会替换当前场景。编辑器启动只读取生成的 `Editor/toolbar.beui`（BEUI1、制表符分列，1–128 项），不执行项目脚本。使用白名单动作或 Run；后者需再次授权运行对应的独立 Wang 命令，例如 `Editor/Commands/Report.wang`。不是 C# asmdef 兼容层。Tools 还可开关本机更新源（HTTP 17840）和同步测试服务（WS 17841/sync）。
 
 ## 图片和日志
 
 Project 列表与网格显示缩略图；单击图片仅选中，按 Space 在 Inspector 预览，支持 RGB 和单通道检查。`.texture.json` 也可显示缩略图，但工作区将它作为 JSON 文档处理，双击或 Enter 交给外部编辑器。格式和大小上限见 [图片与纹理](browser.md#图片与纹理)。
 
-双击 Project 下 assets 中的 PNG（或选中后按 Enter），或进入 **Assets → Sprite import / 9-slice**。可设四边、Pixels / Unit、轴心千分比、拉伸或平铺、中心填充、点或双线性采样。**Revert** 放弃草稿，**Apply** 检查冲突后写入相邻的 `.sprite.json`，不改原图。编辑器可预览，BlackEngine 提供 `src/ui/slice.wang` 与 `sprite_draw.wang` 软件绘制接口，尚不等于全平台运行时自动取用旁车的 GPU 导入链。
+双击 Project 下 assets 中的 PNG（或选中后按 Enter），或进入 **Assets → Sprite import / 9-slice**。可设四边、Pixels / Unit、轴心千分比、拉伸或平铺、中心填充、点或双线性采样。**Revert** 放弃草稿，**Apply** 检查冲突后写入相邻的 `.sprite.json`，不改原图。编辑器可预览，BlackEngine 提供 `src/ui/Slice.wang` 与 `SpriteDraw.wang` 软件绘制接口，尚不等于全平台运行时自动取用旁车的 GPU 导入链。
 
 Console 支持滚动、搜索、级别过滤与相邻重复折叠。最多保留 4096 行，单行上限 2048。磁盘只记录固定的诊断事件，不镜像 Console。超过 5 MiB 或本地日期变化时，下一次写入前滚动，保留 7 份归档。见 [日志路径与限制](journal.md)。
 

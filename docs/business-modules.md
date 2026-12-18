@@ -1,6 +1,6 @@
 # 业务模块按需启用
 
-`src/business/modules.wang` 提供会话级工厂。每个编辑器预览、游戏实例或测试都可持有独立会话。默认五个模块全关，只创建选项和空集合。通用入口没有 Windows FFI、显卡探测、设备访问或后台线程。
+`src/business/Modules.wang` 提供会话级工厂。每个编辑器预览、游戏实例或测试都可持有独立会话。默认五个模块全关，只创建选项和空集合。通用入口没有 Windows FFI、显卡探测、设备访问或后台线程。
 
 | 选项名 | 启用后取得的对象 | 默认容量 |
 | --- | --- | --- |
@@ -15,8 +15,8 @@
 从 `src/tools/` 编写入口的最小示例
 
 ```wang
-import "../business/modules.wang" as services;
-import "../business/events.wang" as events;
+import "../business/Modules.wang" as services;
+import "../business/Events.wang" as events;
 @version("1")
 
 fn main(){
@@ -38,13 +38,13 @@ fn main(){
 
 ## 业务链路
 
-[集成测试](../tests/business_modules.test.wang) 中的 `hot_reloaded_cue_routes_a_camera_and_audio_together` 将表 `Cues` 从版本 1 更新到 2。实体 4 接到 `focus` 事件后，按别名找到实体 9 的相机，将视野改为 72 度，并从同一条配置读取振幅 64，写入音效轨，验证两帧立体声输出。关闭后事件总线和音频输入失效，热重载与引用组件停用，组件表清空。
+[集成测试](../tests/BusinessModules.test.wang) 中的 `hot_reloaded_cue_routes_a_camera_and_audio_together` 将表 `Cues` 从版本 1 更新到 2。实体 4 接到 `focus` 事件后，按别名找到实体 9 的相机，将视野改为 72 度，并从同一条配置读取振幅 64，写入音效轨，验证两帧立体声输出。关闭后事件总线和音频输入失效，热重载与引用组件停用，组件表清空。
 
 音频输入由宿主提供 48 kHz 单声道 PCM16，`duplex.mix` 返回复用的立体声字节缓冲区。麦克风本地监听和网络发送须分别显式启用，工厂不会打开录音设备或连接网络。
 
 ## 显式接入 Spine GPU
 
-仅在 Windows x64 原生入口引入 `../business/spine_gpu.wang` 和 `../business/spine_provider.wang`。准备好骨架和图集后，在创建会话前注册后端。以下片段使用别名 `gpu`、`adapter` 和 `services`。
+仅在 Windows x64 原生入口引入 `../business/SpineGpu.wang` 和 `../business/SpineProvider.wang`。准备好骨架和图集后，在创建会话前注册后端。以下片段使用别名 `gpu`、`adapter` 和 `services`。
 
 ```wang
 let plan=gpu.prepare(skeleton,sheet,256);
@@ -71,8 +71,8 @@ if(!ok){Panic(error);}
 ```powershell
 . ./scripts/guard.ps1
 $wang = Get-Wang
-Invoke-BeProcess $wang @('test','tests/business_modules.test.wang','-j','1') 120
-Invoke-BeProcess $wang @('test','tests/business_modules.test.wang','-j','1','--native') 300
+Invoke-BeProcess $wang @('test','tests/BusinessModules.test.wang','-j','1') 120
+Invoke-BeProcess $wang @('test','tests/BusinessModules.test.wang','-j','1','--native') 300
 ```
 
 测试用生命周期探针验证设备所有权，无需显卡。真实 WGL 计算由独立硬件基准验证。

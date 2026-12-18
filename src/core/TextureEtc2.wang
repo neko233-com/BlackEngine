@@ -1,0 +1,685 @@
+// BlackEngine - ETC2 RGB block Codec (decode first), pure Wang.
+//
+// Contract: docs/interface-lock.md section 4.9, docs/texture-compression.md.
+//
+// ETC2 (VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK) is the mobile baseline: 4x4 pixels,
+// 64-bit blocks, 2x4 subblocks with a 4-bit base colour, a 3-bit modifier table
+// and a 2-bit selector per pixel. ETC2 adds three modes on top of ETC1:
+// T, H and planar. A block with differential overflow is "invalid" in the
+// reference decoder; we mirror that check in etc2_block_valid and clamp in the
+// pixel decoder (documented divergence).
+//
+// Bit order and pixel order follow the reference implementation (detex):
+// bit 0 of each 32-bit word is the least significant bit of the byte stream,
+// and pixel index i maps to x = i / 4, y = i % 4.
+//
+// Wang has no bitwise operators: masks are division/modulo by powers of two.
+
+import "Image.wang" as image;
+import "Bmath.wang" as bmath;
+
+@Version("1")
+
+fn P2(k: int64) -> int64 {
+    var r: int64 = 1;
+    var i: int64 = 0;
+    while i < k {
+        r = r * 2;
+        i += 1;
+    }
+    return r;
+}
+
+// Bits [lo, hi] of v, inclusive.
+fn Bits(v: int64, hi: int64, lo: int64) -> int64 {
+    let span = hi - lo + 1;
+    return (v / P2(lo)) % P2(span);
+}
+
+fn Clamp255(v: int64) -> int64 {
+    if v < 0 {
+        return 0;
+    }
+    if v > 255 {
+        return 255;
+    }
+    return v;
+}
+
+fn Rep5(x: int64) -> int64 {
+    return x + x / 32;
+}
+
+fn Rep4(x: int64) -> int64 {
+    return x + x / 16;
+}
+
+fn Complement3shifted(x: int64) -> int64 {
+    if x == 0 { return 0; }
+    if x == 1 { return 8; }
+    if x == 2 { return 16; }
+    if x == 3 { return 24; }
+    if x == 4 { return -32; }
+    if x == 5 { return -24; }
+    if x == 6 { return -16; }
+    return -8;
+}
+
+fn Modifier(table: int64, idx: int64) -> int64 {
+    var small: int64 = 2;
+    var large: int64 = 8;
+    if table == 1 { small = 5; large = 17; }
+    else if table == 2 { small = 9; large = 29; }
+    else if table == 3 { small = 13; large = 42; }
+    else if table == 4 { small = 18; large = 60; }
+    else if table == 5 { small = 24; large = 80; }
+    else if table == 6 { small = 33; large = 106; }
+    else if table == 7 { small = 47; large = 183; }
+    if idx == 0 { return small; }
+    if idx == 1 { return large; }
+    if idx == 2 { return -small; }
+    return -large;
+}
+
+fn Etc2Distance(i: int64) -> int64 {
+    if i == 0 { return 3; }
+    if i == 1 { return 6; }
+    if i == 2 { return 11; }
+    if i == 3 { return 16; }
+    if i == 4 { return 23; }
+    if i == 5 { return 32; }
+    if i == 6 { return 41; }
+    return 64;
+}
+
+fn IndexWord(bytes: List<int64>) -> int64 {
+    return bytes.Get(4 as int32) * 16777216 + bytes.Get(5 as int32) * 65536
+        + bytes.Get(6 as int32) * 256 + bytes.Get(7 as int32);
+}
+
+fn Blank16() -> List<int64> {
+    var out: List<int64> = List.New();
+    var i: int64 = 0;
+    while i < 16 {
+        out.Push(0);
+        i += 1;
+    }
+    return out;
+}
+
+fn Put(out: List<int64>, i: int64, r: int64, g: int64, b: int64) {
+    let x = i / 4;
+    let y = i % 4;
+    out.Set((y * 4 + x) as int32, r * 65536 + g * 256 + b);
+}
+
+// ---------------------------------------------------------------------------
+// mode
+// ---------------------------------------------------------------------------
+
+pub fn Etc2Mode(bytes: List<int64>) -> string {
+    let b3 = bytes.Get(3 as int32);
+    if Bits(b3, 1, 1) == 0 {
+        return "individual";
+    }
+    let b0 = bytes.Get(0 as int32);
+    let b1 = bytes.Get(1 as int32);
+    let b2 = bytes.Get(2 as int32);
+    let rr = (b0 / 8) * 8 + Complement3shifted(b0 % 8);
+    if rr < 0 || rr > 255 {
+        return "t";
+    }
+    let gg = (b1 / 8) * 8 + Complement3shifted(b1 % 8);
+    if gg < 0 || gg > 255 {
+        return "h";
+    }
+    let bb = (b2 / 8) * 8 + Complement3shifted(b2 % 8);
+    if bb < 0 || bb > 255 {
+        return "planar";
+    }
+    return "differential";
+}
+
+// Reference decoder's validity: differential base colours must not overflow.
+pub fn Etc2BlockValid(bytes: List<int64>) -> bool {
+    let mode = Etc2Mode(bytes);
+    if mode == "differential" {
+        let b0 = bytes.Get(0 as int32);
+        let b1 = bytes.Get(1 as int32);
+        let b2 = bytes.Get(2 as int32);
+        if (b0 / 8) * 8 + Complement3shifted(b0 % 8) > 255 { return false; }
+        if (b1 / 8) * 8 + Complement3shifted(b1 % 8) > 255 { return false; }
+        if (b2 / 8) * 8 + Complement3shifted(b2 % 8) > 255 { return false; }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// ETC1 Base (individual / differential)
+// ---------------------------------------------------------------------------
+
+fn Etc1Pixels(bytes: List<int64>) -> List<int64> {
+    let b0 = bytes.Get(0 as int32);
+    let b1 = bytes.Get(1 as int32);
+    let b2 = bytes.Get(2 as int32);
+    let b3 = bytes.Get(3 as int32);
+    let diff = Bits(b3, 1, 1) == 1;
+    let flip = b3 % 2;
+    var c1: List<int64> = List.New();
+    var c2: List<int64> = List.New();
+    if diff {
+        c1.Push(Rep5((b0 / 8) * 8));
+        c1.Push(Rep5((b1 / 8) * 8));
+        c1.Push(Rep5((b2 / 8) * 8));
+        c2.Push(Rep5(Clamp255((b0 / 8) * 8 + Complement3shifted(b0 % 8))));
+        c2.Push(Rep5(Clamp255((b1 / 8) * 8 + Complement3shifted(b1 % 8))));
+        c2.Push(Rep5(Clamp255((b2 / 8) * 8 + Complement3shifted(b2 % 8))));
+    } else {
+        c1.Push(Rep4((b0 / 16) * 16));
+        c1.Push(Rep4((b1 / 16) * 16));
+        c1.Push(Rep4((b2 / 16) * 16));
+        c2.Push(Rep4((b0 % 16) * 16));
+        c2.Push(Rep4((b1 % 16) * 16));
+        c2.Push(Rep4((b2 % 16) * 16));
+    }
+    let t1 = Bits(b3, 7, 5);
+    let t2 = Bits(b3, 4, 2);
+    let iw = IndexWord(bytes);
+    let out = Blank16();
+    var i: int64 = 0;
+    while i < 16 {
+        let lo = Bits(iw, i, i);
+        let hi = Bits(iw, 16 + i, 16 + i);
+        let pi = lo + hi * 2;
+        // flip=0: left 2 columns are subblock 1; flip=1: top 2 rows are.
+        var in_first = i < 8;
+        if flip == 1 {
+            in_first = (i % 4) < 2;
+        }
+        var base: List<int64> = c2;
+        var table = t2;
+        if in_first {
+            base = c1;
+            table = t1;
+        }
+        let m = Modifier(table, pi);
+        Put(out, i, Clamp255(base.Get(0 as int32) + m), Clamp255(base.Get(1 as int32) + m), Clamp255(base.Get(2 as int32) + m));
+        i += 1;
+    }
+    return out;
+}
+
+
+// ---------------------------------------------------------------------------
+// ETC2 T / H mode
+// ---------------------------------------------------------------------------
+
+fn Rep6(x: int64) -> int64 {
+    return x * 4 + (x / 16) % 4;
+}
+
+fn Rep7(x: int64) -> int64 {
+    return x * 2 + (x / 64) % 2;
+}
+
+fn EtcThMode(bytes: List<int64>, mode: string) -> List<int64> {
+    let b0 = bytes.Get(0 as int32);
+    let b1 = bytes.Get(1 as int32);
+    let b2 = bytes.Get(2 as int32);
+    let b3 = bytes.Get(3 as int32);
+    var r1: int64 = 0;
+    var g1: int64 = 0;
+    var b1c: int64 = 0;
+    var r2: int64 = 0;
+    var g2: int64 = 0;
+    var b2c: int64 = 0;
+    var dist: int64 = 0;
+    if mode == "t" {
+        let r4 = Bits(b0, 4, 3) * 4 + Bits(b0, 1, 0);
+        r1 = r4 * 17;
+        g1 = Bits(b1, 7, 4) * 17;
+        b1c = Bits(b1, 3, 0) * 17;
+        r2 = Bits(b2, 7, 4) * 17;
+        g2 = Bits(b2, 3, 0) * 17;
+        b2c = Bits(b3, 7, 4) * 17;
+        dist = Etc2Distance(Bits(b3, 3, 2) * 2 + Bits(b3, 0, 0));
+    } else {
+        let r4 = Bits(b0, 6, 3);
+        r1 = r4 * 17;
+        let g4 = Bits(b0, 2, 0) * 2 + Bits(b1, 4, 4);
+        g1 = g4 * 17;
+        let bb4 = Bits(b1, 3, 3) + Bits(b1, 1, 0) * 2 + Bits(b2, 7, 7);
+        b1c = bb4 * 17;
+        r2 = Bits(b2, 6, 3) * 17;
+        let g24 = Bits(b2, 2, 0) * 2 + Bits(b3, 7, 7);
+        g2 = g24 * 17;
+        b2c = Bits(b3, 6, 3) * 17;
+        var bit: int64 = 0;
+        let v1 = r1 * 65536 + g1 * 256 + b1c;
+        let v2 = r2 * 65536 + g2 * 256 + b2c;
+        if v1 >= v2 {
+            bit = 1;
+        }
+        dist = Etc2Distance(Bits(b3, 2, 2) * 4 + Bits(b3, 0, 0) * 2 + bit);
+    }
+    var pr: List<int64> = List.New();
+    var pg: List<int64> = List.New();
+    var pb: List<int64> = List.New();
+    if mode == "t" {
+        // T: base1, base2+d, base2, base2-d
+        pr.Push(r1); pg.Push(g1); pb.Push(b1c);
+        pr.Push(Clamp255(r2 + dist)); pg.Push(Clamp255(g2 + dist)); pb.Push(Clamp255(b2c + dist));
+        pr.Push(r2); pg.Push(g2); pb.Push(b2c);
+        pr.Push(Clamp255(r2 - dist)); pg.Push(Clamp255(g2 - dist)); pb.Push(Clamp255(b2c - dist));
+    } else {
+        // H: base1+d, base1-d, base2+d, base2-d
+        pr.Push(Clamp255(r1 + dist)); pg.Push(Clamp255(g1 + dist)); pb.Push(Clamp255(b1c + dist));
+        pr.Push(Clamp255(r1 - dist)); pg.Push(Clamp255(g1 - dist)); pb.Push(Clamp255(b1c - dist));
+        pr.Push(Clamp255(r2 + dist)); pg.Push(Clamp255(g2 + dist)); pb.Push(Clamp255(b2c + dist));
+        pr.Push(Clamp255(r2 - dist)); pg.Push(Clamp255(g2 - dist)); pb.Push(Clamp255(b2c - dist));
+    }
+
+    let iw = IndexWord(bytes);
+    let out = Blank16();
+    var i: int64 = 0;
+    while i < 16 {
+        let lo = Bits(iw, i, i);
+        let hi = Bits(iw, 16 + i, 16 + i);
+        let pi = lo + hi * 2;
+        Put(out, i, pr.Get(pi as int32), pg.Get(pi as int32), pb.Get(pi as int32));
+        i += 1;
+    }
+    return out;
+}
+
+// Arithmetic >> 2 (floor), unlike Wang's truncating division.
+fn Shr2(v: int64) -> int64 {
+    if v >= 0 {
+        return v / 4;
+    }
+    return -((-v + 3) / 4);
+}
+
+// ---------------------------------------------------------------------------
+// ETC2 planar mode
+// ---------------------------------------------------------------------------
+
+fn EtcPlanar(bytes: List<int64>) -> List<int64> {
+    let b0 = bytes.Get(0 as int32);
+    let b1 = bytes.Get(1 as int32);
+    let b2 = bytes.Get(2 as int32);
+    let b3 = bytes.Get(3 as int32);
+    let b4 = bytes.Get(4 as int32);
+    let b5 = bytes.Get(5 as int32);
+    let b6 = bytes.Get(6 as int32);
+    let b7 = bytes.Get(7 as int32);
+    let ro6 = Bits(b0, 6, 1);
+    let go7 = Bits(b0, 0, 0) * 64 + Bits(b1, 6, 1);
+    let bo6 = Bits(b1, 0, 0) * 32 + Bits(b2, 4, 3) * 8 + Bits(b2, 1, 0) * 2 + Bits(b3, 7, 7);
+    let rh6 = Bits(b3, 6, 2) * 2 + Bits(b3, 0, 0);
+    let gh7 = Bits(b4, 7, 1);
+    let bh6 = Bits(b4, 0, 0) * 32 + Bits(b5, 7, 3);
+    let rv6 = Bits(b5, 2, 0) * 8 + Bits(b6, 7, 5);
+    let gv7 = Bits(b6, 4, 0) * 4 + Bits(b7, 7, 6);
+    let bv6 = Bits(b7, 5, 0);
+    let ro = Rep6(ro6);
+    let go = Rep7(go7);
+    let bo = Rep6(bo6);
+    let rh = Rep6(rh6);
+    let gh = Rep7(gh7);
+    let bh = Rep6(bh6);
+    let rv = Rep6(rv6);
+    let gv = Rep7(gv7);
+    let bv = Rep6(bv6);
+    let out = Blank16();
+    var y: int64 = 0;
+    while y < 4 {
+        var x: int64 = 0;
+        while x < 4 {
+            let rr = Clamp255(Shr2(x * (rh - ro) + y * (rv - ro) + 4 * ro + 2));
+            let gg = Clamp255(Shr2(x * (gh - go) + y * (gv - go) + 4 * go + 2));
+            let bb = Clamp255(Shr2(x * (bh - bo) + y * (bv - bo) + 4 * bo + 2));
+            out.Set((y * 4 + x) as int32, rr * 65536 + gg * 256 + bb);
+            x += 1;
+        }
+        y += 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// public
+// ---------------------------------------------------------------------------
+
+pub fn Etc2DecodeBlock(bytes: List<int64>) -> List<int64> {
+    let mode = Etc2Mode(bytes);
+    if mode == "t" || mode == "h" {
+        return EtcThMode(bytes, mode);
+    }
+    if mode == "planar" {
+        return EtcPlanar(bytes);
+    }
+    return Etc1Pixels(bytes);
+}
+
+pub fn Etc2Size(w: int64, h: int64) -> int64 {
+    let bw = (w + 3) / 4;
+    let bh = (h + 3) / 4;
+    return bw * bh * 8;
+}
+
+pub fn Etc2DecodeImage(bytes: List<int64>, w: int64, h: int64) -> image.Image {
+    let img = image.ImageNew(w, h);
+    let bw = (w + 3) / 4;
+    let bh = (h + 3) / 4;
+    var by: int64 = 0;
+    while by < bh {
+        var bx: int64 = 0;
+        while bx < bw {
+            let off = (by * bw + bx) * 8;
+            var blk: List<int64> = List.New();
+            var k: int64 = 0;
+            while k < 8 {
+                blk.Push(bytes.Get((off + k) as int32));
+                k += 1;
+            }
+            let cols = Etc2DecodeBlock(blk);
+            var y: int64 = 0;
+            while y < 4 {
+                var x: int64 = 0;
+                while x < 4 {
+                    let sx = bx * 4 + x;
+                    let sy = by * 4 + y;
+                    if sx < w && sy < h {
+                        let c = cols.Get((y * 4 + x) as int32);
+                        let base = (sy * w + sx) * 3;
+                        img.rgb.Set(base as int32, c / 65536);
+                        img.rgb.Set((base + 1) as int32, (c / 256) % 256);
+                        img.rgb.Set((base + 2) as int32, c % 256);
+                    }
+                    x += 1;
+                }
+                y += 1;
+            }
+            bx += 1;
+        }
+        by += 1;
+    }
+    return img;
+}
+
+
+// ---------------------------------------------------------------------------
+// encoder (ETC1-style block: individual or differential + best modifier table)
+// ---------------------------------------------------------------------------
+
+class SubEnc {
+    table: int64;
+    r: int64;
+    g: int64;
+    b: int64;
+    err: int64;
+    sels: List<int64>;
+}
+
+fn MembersFor(flip: int64, sub: int64) -> List<int64> {
+    var out: List<int64> = List.New();
+    var i: int64 = 0;
+    while i < 16 {
+        var in_first = i < 8;
+        if flip == 1 {
+            in_first = (i % 4) < 2;
+        }
+        var wanted = false;
+        if in_first {
+            wanted = sub == 0;
+        } else {
+            wanted = sub == 1;
+        }
+        if wanted {
+            // ETC selectors are column-major. Input pixels are row-major.
+            out.Push((i % 4) * 4 + i / 4);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn SubAvg(px: List<int64>, members: List<int64>) -> bmath.Vec3 {
+    var sr: int64 = 0;
+    var sg: int64 = 0;
+    var sb: int64 = 0;
+    var m: int64 = 0;
+    while m < members.Len() {
+        let c = px.Get(members.Get(m as int32) as int32);
+        sr += c / 65536;
+        sg += (c / 256) % 256;
+        sb += c % 256;
+        m += 1;
+    }
+    let n = members.Len();
+    return bmath.V3((sr / n) as float64, (sg / n) as float64, (sb / n) as float64);
+}
+
+// Search all 8 modifier tables for the base colour that fits `members` best.
+fn PickTable(px: List<int64>, members: List<int64>, br: int64, bg: int64, bb: int64) -> SubEnc {
+    var best = new SubEnc { table: 0, r: br, g: bg, b: bb, err: 0 - 1, sels: List.New() };
+    var t: int64 = 0;
+    while t < 8 {
+        var err: int64 = 0;
+        var sels: List<int64> = List.New();
+        var m: int64 = 0;
+        while m < members.Len() {
+            let i = members.Get(m as int32);
+            let c = px.Get(i as int32);
+            let cr = c / 65536;
+            let cg = (c / 256) % 256;
+            let cb = c % 256;
+            var bestk: int64 = 0;
+            var beste: int64 = 0 - 1;
+            var k: int64 = 0;
+            while k < 4 {
+                let md = Modifier(t, k);
+                let rr = Clamp255(br + md) - cr;
+                let gg = Clamp255(bg + md) - cg;
+                let bv = Clamp255(bb + md) - cb;
+                let e = rr * rr + gg * gg + bv * bv;
+                if beste < 0 || e < beste {
+                    beste = e;
+                    bestk = k;
+                }
+                k += 1;
+            }
+            err += beste;
+            sels.Push(bestk);
+            m += 1;
+        }
+        if best.err < 0 || err < best.err {
+            best = new SubEnc { table: t, r: br, g: bg, b: bb, err: err, sels: sels };
+        }
+        t += 1;
+    }
+    return best;
+}
+
+fn RoundDiv(v: int64, d: int64) -> int64 {
+    if v >= 0 {
+        return (v + d / 2) / d;
+    }
+    return -((-v + d / 2) / d);
+}
+
+// One complete 8-byte block for a given flip.
+fn EncodeWithFlip(px: List<int64>, flip: int64) -> List<int64> {
+    let m1 = MembersFor(flip, 0);
+    let m2 = MembersFor(flip, 1);
+    let a1 = SubAvg(px, m1);
+    let a2 = SubAvg(px, m2);
+    let a1r = a1.x as int64;
+    let a1g = a1.y as int64;
+    let a1b = a1.z as int64;
+    let a2r = a2.x as int64;
+    let a2g = a2.y as int64;
+    let a2b = a2.z as int64;
+
+    // individual: 4-bit base, expanded by 17
+    let i1 = PickTable(px, m1, (a1r + 8) / 17 * 17, (a1g + 8) / 17 * 17, (a1b + 8) / 17 * 17);
+    let i2 = PickTable(px, m2, (a2r + 8) / 17 * 17, (a2g + 8) / 17 * 17, (a2b + 8) / 17 * 17);
+    let indiv_err = i1.err + i2.err;
+
+    // differential: 5-bit base for subblock 1, 3-bit signed delta for subblock 2
+    var b5r = RoundDiv(a1r, 8);
+    var b5g = RoundDiv(a1g, 8);
+    var b5b = RoundDiv(a1b, 8);
+    if b5r < 0 { b5r = 0; }
+    if b5g < 0 { b5g = 0; }
+    if b5b < 0 { b5b = 0; }
+    if b5r > 31 { b5r = 31; }
+    if b5g > 31 { b5g = 31; }
+    if b5b > 31 { b5b = 31; }
+    // Component 255 rounds to 32. Overflow would signal a T, H or planar block.
+    var d2r = Math.Imin(31, RoundDiv(a2r, 8)) - b5r;
+    var d2g = Math.Imin(31, RoundDiv(a2g, 8)) - b5g;
+    var d2b = Math.Imin(31, RoundDiv(a2b, 8)) - b5b;
+    if d2r > 3 { d2r = 3; }
+    if d2g > 3 { d2g = 3; }
+    if d2b > 3 { d2b = 3; }
+    if d2r < -4 { d2r = -4; }
+    if d2g < -4 { d2g = -4; }
+    if d2b < -4 { d2b = -4; }
+    let e1r = Rep5(b5r * 8);
+    let e1g = Rep5(b5g * 8);
+    let e1b = Rep5(b5b * 8);
+    let e2r = Rep5((b5r + d2r) * 8);
+    let e2g = Rep5((b5g + d2g) * 8);
+    let e2b = Rep5((b5b + d2b) * 8);
+    let d1 = PickTable(px, m1, e1r, e1g, e1b);
+    let d2 = PickTable(px, m2, e2r, e2g, e2b);
+    let diff_err = d1.err + d2.err;
+
+    var out: List<int64> = List.New();
+    var sel1: List<int64> = List.New();
+    var sel2: List<int64> = List.New();
+    if diff_err < indiv_err {
+        sel1 = d1.sels;
+        sel2 = d2.sels;
+        out.Push((b5r * 8) + ((d2r + 8) % 8));
+        out.Push((b5g * 8) + ((d2g + 8) % 8));
+        out.Push((b5b * 8) + ((d2b + 8) % 8));
+        out.Push(d1.table * 32 + d2.table * 4 + 2 + flip);
+    } else {
+        sel1 = i1.sels;
+        sel2 = i2.sels;
+        out.Push((i1.r / 17) * 16 + (i2.r / 17));
+        out.Push((i1.g / 17) * 16 + (i2.g / 17));
+        out.Push((i1.b / 17) * 16 + (i2.b / 17));
+        out.Push(i1.table * 32 + i2.table * 4 + flip);
+    }
+
+    // index word: LSB plane in bits 0..15, MSB plane in bits 16..31
+    var word: int64 = 0;
+    var i: int64 = 0;
+    while i < 16 {
+        var s: int64 = 0;
+        var selector = i % 8;
+        var first = i < 8;
+        if flip == 1 {
+            first = (i % 4) < 2;
+            selector = (i / 4) * 2 + i % 2;
+        }
+        if first {
+            s = sel1.Get(selector as int32);
+        } else {
+            s = sel2.Get(selector as int32);
+        }
+        word += (s % 2) * P2(i) + (s / 2) * P2(16 + i);
+        i += 1;
+    }
+    out.Push(word / 16777216);
+    out.Push((word / 65536) % 256);
+    out.Push((word / 256) % 256);
+    out.Push(word % 256);
+    return out;
+}
+
+fn BlockErr(px: List<int64>, dec: List<int64>) -> int64 {
+    var err: int64 = 0;
+    var i: int64 = 0;
+    while i < 16 {
+        let a = px.Get(i as int32);
+        let b = dec.Get(i as int32);
+        let dr = a / 65536 - b / 65536;
+        let dg = (a / 256) % 256 - (b / 256) % 256;
+        let db = a % 256 - b % 256;
+        err += dr * dr + dg * dg + db * db;
+        i += 1;
+    }
+    return err;
+}
+
+// Pick the better of the two flip layouts by decoded error.
+pub fn Etc2EncodeBlock(px: List<int64>) -> List<int64> {
+    let a = EncodeWithFlip(px, 0);
+    let b = EncodeWithFlip(px, 1);
+    let ea = BlockErr(px, Etc2DecodeBlock(a));
+    let eb = BlockErr(px, Etc2DecodeBlock(b));
+    if eb < ea {
+        return b;
+    }
+    return a;
+}
+
+pub fn Etc2EncodeImage(img: image.Image) -> List<int64> {
+    let bw = (img.w + 3) / 4;
+    let bh = (img.h + 3) / 4;
+    var out: List<int64> = List.New();
+    var by: int64 = 0;
+    while by < bh {
+        var bx: int64 = 0;
+        while bx < bw {
+            var block: List<int64> = List.New();
+            var y: int64 = 0;
+            while y < 4 {
+                var x: int64 = 0;
+                while x < 4 {
+                    var sx = bx * 4 + x;
+                    var sy = by * 4 + y;
+                    if sx >= img.w { sx = img.w - 1; }
+                    if sy >= img.h { sy = img.h - 1; }
+                    let base = (sy * img.w + sx) * 3;
+                    block.Push(img.rgb.Get(base as int32) * 65536 + img.rgb.Get((base + 1) as int32) * 256 + img.rgb.Get((base + 2) as int32));
+                    x += 1;
+                }
+                y += 1;
+            }
+            let bytes = Etc2EncodeBlock(block);
+            var k: int64 = 0;
+            while k < 8 {
+                out.Push(bytes.Get(k as int32));
+                k += 1;
+            }
+            bx += 1;
+        }
+        by += 1;
+    }
+    return out;
+}
+
+pub fn Etc2ImageMae(a: image.Image, b: image.Image) -> float64 {
+    let n = a.w * a.h * 3;
+    if n == 0 {
+        return 0.0;
+    }
+    var sum: int64 = 0;
+    var i: int64 = 0;
+    while i < n {
+        let d = a.rgb.Get(i as int32) - b.rgb.Get(i as int32);
+        if d < 0 {
+            sum += -d;
+        } else {
+            sum += d;
+        }
+        i += 1;
+    }
+    return (sum as float64) / (n as float64);
+}

@@ -3,9 +3,9 @@
 # host's compile inputs belong here. Never run code from a cache directory.
 function Copy-BeReplayInputs([string]$Base,[string]$Editor) {
     $root=[IO.Path]::GetDirectoryName($Editor)
-    foreach ($relative in 'packages/damage-motion/wang.toml','packages/damage-motion/src/lib.wang',
+    foreach ($relative in 'packages/damage-motion/wang.toml','packages/damage-motion/src/Lib.wang',
         'packages/player-emitter/wang.toml','packages/spine43/wang.toml',
-        'src/particles/player_emitter.wang','src/particles/vfx.wang','src/lib/spine43.wang',
+        'src/particles/PlayerEmitter.wang','src/particles/Vfx.wang','src/lib/Spine43.wang',
         'editor/wang.toml','editor/tools/test-editor-contract.ps1','editor/tools/replay-cache.ps1',
         'editor/tools/resolve-compiler.ps1','editor/tools/stage-canvas.ps1','editor/tools/layout-plan.ps1',
         'scripts/guard.ps1') {

@@ -1,0 +1,285 @@
+// VirtualGeometry - optional official module (UE5 Nanite-style ideas, pure Wang subset).
+// Reference idea: threejs-nanites cluster hierarchy + screen-error LOD.
+// This is NOT UE5 Nanite: no GPU virtual geometry, no cluster shaders, no streaming IO.
+// All authoritative values are int64 Q16 fixed point; no clock, no random, no globals.
+
+import "../core/Image.wang" as image;
+
+@Version("1")
+
+pub class Cluster {
+    id: int64;
+    tri_start: int64;
+    tri_count: int64;
+    min_x: int64; min_y: int64; min_z: int64;
+    max_x: int64; max_y: int64; max_z: int64;
+    error: int64;
+    parent: int64;
+}
+
+pub class VgMesh {
+    clusters: List<Cluster>;
+    tris: List<int64>;
+}
+
+pub class VgCamera {
+    x: int64; y: int64; z: int64;
+    dir_x: int64; dir_y: int64; dir_z: int64;
+    fov: int64;
+    tan_half: int64; aspect: int64;
+}
+
+pub class VgResult {
+    ok: bool;
+    error: string;
+    selected: List<int64>;
+    count: int64;
+    tris: int64;
+    hash: int64;
+}
+
+pub fn QOne() -> int64 { return 65536; }
+
+pub fn MeshNew() -> VgMesh {
+    return new VgMesh { clusters: List.New(), tris: List.New() };
+}
+
+pub fn CameraNew(x: int64, y: int64, z: int64, dx: int64, dy: int64, dz: int64) -> VgCamera {
+    return new VgCamera { x: x, y: y, z: z, dir_x: dx, dir_y: dy, dir_z: dz, fov: 65536, tan_half: 32768, aspect: 65536 };
+}
+
+pub fn CameraSetFrustum(cam: VgCamera, tan_half_q16: int64, aspect_q16: int64) -> bool {
+    if (tan_half_q16 <= 0 || aspect_q16 <= 0 || tan_half_q16 > 65536 * 64 || aspect_q16 > 65536 * 64) { return false; }
+    cam.tan_half = tan_half_q16;
+    cam.aspect = aspect_q16;
+    return true;
+}
+
+fn Isqrt(n: int64) -> int64 {
+    if (n <= 0) { return 0; }
+    var lo: int64 = 0;
+    var hi: int64 = 1;
+    while (hi <= n / hi && hi < 3037000499) { hi = hi * 2; }
+    while (lo + 1 < hi) {
+        let mid = (lo + hi) / 2;
+        if (mid <= n / mid) { lo = mid; } else { hi = mid; }
+    }
+    return lo;
+}
+
+fn VisibleInView(m: VgMesh, cam: VgCamera, c: Cluster, use_frustum: bool) -> bool {
+    let cx = (c.min_x + c.max_x) / 2;
+    let cy = (c.min_y + c.max_y) / 2;
+    let cz = (c.min_z + c.max_z) / 2;
+    let dx = cx - cam.x;
+    let dy = cy - cam.y;
+    let dz = cz - cam.z;
+    let radius = Abs64(c.max_x - c.min_x) + Abs64(c.max_y - c.min_y) + Abs64(c.max_z - c.min_z);
+    if (!use_frustum) {
+        let forward = dx * cam.dir_x + dy * cam.dir_y + dz * cam.dir_z;
+        return forward >= -radius;
+    }
+    let dir2 = cam.dir_x * cam.dir_x + cam.dir_y * cam.dir_y + cam.dir_z * cam.dir_z;
+    if (dir2 <= 0) { return false; }
+    let dir_len = Isqrt(dir2);
+    if (dir_len <= 0) { return false; }
+    let ux = cam.dir_x * QOne() / dir_len;
+    let uy = cam.dir_y * QOne() / dir_len;
+    let uz = cam.dir_z * QOne() / dir_len;
+    let forward = (dx * ux + dy * uy + dz * uz) / QOne();
+    if (forward < -radius) { return false; }
+    let diag = Isqrt(QOne() * QOne() + cam.aspect * cam.aspect);
+    let max_tan = cam.tan_half * diag / QOne();
+    let bound = (forward + radius) * max_tan / QOne() + radius;
+    if (bound > 2000000000) { return true; }
+    let d2 = dx * dx + dy * dy + dz * dz;
+    var lat2 = d2 - forward * forward;
+    if (lat2 < 0) { lat2 = 0; }
+    return lat2 <= bound * bound;
+}
+
+pub fn ClusterAdd(m: VgMesh, id: int64, tri_start: int64, tri_count: int64,
+                  min_x: int64, min_y: int64, min_z: int64,
+                  max_x: int64, max_y: int64, max_z: int64,
+                  err: int64, parent: int64) -> string {
+    if (id < 0 || tri_count <= 0 || err < 0) { return "invalid cluster arguments"; }
+    var i: int64 = 0;
+    while (i < m.clusters.Len()) {
+        if (m.clusters.Get(i as int32).id == id) { return "duplicate cluster id"; }
+        i += 1;
+    }
+    m.clusters.Push(new Cluster {
+        id: id, tri_start: tri_start, tri_count: tri_count,
+        min_x: min_x, min_y: min_y, min_z: min_z,
+        max_x: max_x, max_y: max_y, max_z: max_z,
+        error: err, parent: parent
+    });
+    return "";
+}
+
+pub fn TriAdd(m: VgMesh, x0: int64, y0: int64, x1: int64, y1: int64, x2: int64, y2: int64) {
+    m.tris.Push(x0); m.tris.Push(y0);
+    m.tris.Push(x1); m.tris.Push(y1);
+    m.tris.Push(x2); m.tris.Push(y2);
+}
+
+fn Abs64(v: int64) -> int64 { if (v < 0) { return -v; } return v; }
+
+// Stable id order: no hash iteration, no clock. Visibility is a conservative
+// forward-plane + distance test; occlusion culling is [planned].
+pub fn Select(m: VgMesh, cam: VgCamera, error_limit: int64) -> VgResult {
+    if (error_limit < 0) {
+        return new VgResult { ok: false, error: "negative error limit", selected: List.New(), count: 0, tris: 0, hash: 0 };
+    }
+    var ids: List<int64> = List.New();
+    var total: int64 = 0;
+    var hash: int64 = 1469598103934665603;
+    var i: int64 = 0;
+    while (i < m.clusters.Len()) {
+        let c = m.clusters.Get(i as int32);
+        if (c.error <= error_limit) {
+            let cx = (c.min_x + c.max_x) / 2;
+            let cy = (c.min_y + c.max_y) / 2;
+            let cz = (c.min_z + c.max_z) / 2;
+            let dx = cx - cam.x;
+            let dy = cy - cam.y;
+            let dz = cz - cam.z;
+            let forward = dx * cam.dir_x + dy * cam.dir_y + dz * cam.dir_z;
+            let radius = Abs64(c.max_x - c.min_x) + Abs64(c.max_y - c.min_y) + Abs64(c.max_z - c.min_z);
+            if (forward >= -radius) {
+                ids.Push(c.id);
+                total += c.tri_count;
+                hash = (hash + c.id * 31 + total) % 1000000007;
+            }
+        }
+        i += 1;
+    }
+    // insertion order is cluster registration order; sort by id for stable replay
+    var j: int64 = 1;
+    while (j < ids.Len()) {
+        let key = ids.Get(j as int32);
+        var k = j - 1;
+        while (k >= 0 && ids.Get(k as int32) > key) {
+            if (k + 1 < ids.Len()) { ids.Set((k + 1) as int32, ids.Get(k as int32)); }
+            k -= 1;
+        }
+        ids.Set((k + 1) as int32, key);
+        j += 1;
+    }
+    return new VgResult { ok: true, error: "", selected: ids, count: ids.Len(), tris: total, hash: hash };
+}
+
+fn ClusterIndex(m: VgMesh, id: int64) -> int64 {
+    var i: int64 = 0;
+    while (i < m.clusters.Len()) {
+        if (m.clusters.Get(i as int32).id == id) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn HasChild(m: VgMesh, id: int64) -> bool {
+    var i: int64 = 0;
+    while (i < m.clusters.Len()) {
+        let c = m.clusters.Get(i as int32);
+        if (c.parent == id && c.id != id) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+// Hierarchical cluster Cut (Nanite-style LOD refinement subset):
+// roots whose error <= limit are selected whole; larger parents refine into
+// children, and childless leaves are always selected when visible. Frustum
+// culling uses the conservative forward-plane test; final ids are sorted.
+pub fn SelectHierarchy(m: VgMesh, cam: VgCamera, error_limit: int64) -> VgResult {
+    return SelectHierarchyImpl(m, cam, error_limit, false);
+}
+
+pub fn SelectFrustum(m: VgMesh, cam: VgCamera, error_limit: int64) -> VgResult {
+    return SelectHierarchyImpl(m, cam, error_limit, true);
+}
+
+fn SelectHierarchyImpl(m: VgMesh, cam: VgCamera, error_limit: int64, use_frustum: bool) -> VgResult {
+    if (error_limit < 0) {
+        return new VgResult { ok: false, error: "negative error limit", selected: List.New(), count: 0, tris: 0, hash: 0 };
+    }
+    var ids: List<int64> = List.New();
+    var total: int64 = 0;
+    var hash: int64 = 1469598103934665603;
+    let stack: List<int64> = List.New();
+    var roots: int64 = 0;
+    var i: int64 = 0;
+    while (i < m.clusters.Len()) {
+        let c = m.clusters.Get(i as int32);
+        if (c.parent == 0 || ClusterIndex(m, c.parent) < 0) {
+            stack.Push(i);
+            roots += 1;
+        }
+        i += 1;
+    }
+    if (m.clusters.Len() > 0 && roots == 0) {
+        return new VgResult { ok: false, error: "cluster hierarchy cycle", selected: List.New(), count: 0, tris: 0, hash: 0 };
+    }
+    var steps: int64 = 0;
+    let step_limit = m.clusters.Len() * 4 + 8;
+    while (stack.Len() > 0) {
+        let idx = stack.Pop();
+        steps += 1;
+        if (steps > step_limit) {
+            return new VgResult { ok: false, error: "cluster hierarchy cycle", selected: List.New(), count: 0, tris: 0, hash: 0 };
+        }
+        let c = m.clusters.Get(idx as int32);
+        if (!VisibleInView(m, cam, c, use_frustum)) { continue; }
+        if (c.error > error_limit && HasChild(m, c.id)) {
+            var j: int64 = 0;
+            while (j < m.clusters.Len()) {
+                let k = m.clusters.Get(j as int32);
+                if (k.parent == c.id && k.id != c.id) { stack.Push(j); }
+                j += 1;
+            }
+        } else {
+            ids.Push(c.id);
+            total += c.tri_count;
+            hash = (hash + c.id * 31 + total) % 1000000007;
+        }
+    }
+    var a: int64 = 1;
+    while (a < ids.Len()) {
+        let key = ids.Get(a as int32);
+        var b = a - 1;
+        while (b >= 0 && ids.Get(b as int32) > key) {
+            ids.Set((b + 1) as int32, ids.Get(b as int32));
+            b -= 1;
+        }
+        ids.Set((b + 1) as int32, key);
+        a += 1;
+    }
+    return new VgResult { ok: true, error: "", selected: ids, count: ids.Len(), tris: total, hash: hash };
+}
+
+pub fn Render(m: VgMesh, r: VgResult, img: image.Image) -> int64 {
+    var drawn: int64 = 0;
+    var i: int64 = 0;
+    while (i < r.selected.Len()) {
+        let id = r.selected.Get(i as int32);
+        var j: int64 = 0;
+        while (j < m.clusters.Len()) {
+            let c = m.clusters.Get(j as int32);
+            if (c.id == id) {
+                var x = c.min_x / 65536;
+                var y = c.min_y / 65536;
+                if (x < 0) { x = 0; }
+                if (y < 0) { y = 0; }
+                if (x < img.w && y < img.h) {
+                    image.Plot(img, x, y, 60, 180, 240);
+                    drawn += 1;
+                }
+                break;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return drawn;
+}

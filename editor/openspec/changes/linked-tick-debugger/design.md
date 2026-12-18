@@ -1,5 +1,5 @@
 ## Context
-The local relay carries strict ordered frames or P1 snapshots. Only the producer P1 may gate new ticks. Editor lane: src/workspace.wang, src/duo.wang, src/linked_debug.wang and tests/linked_debug.test.wang. Integration lane: verify-network-duo.ps1 and tests/duo.wang.
+The local relay carries strict ordered frames or P1 snapshots. Only the producer P1 may gate new ticks. Editor lane: src/Workspace.wang, src/Duo.wang, src/LinkedDebug.wang and tests/LinkedDebug.test.wang. Integration lane: verify-network-duo.ps1 and tests/Duo.wang.
 
 ## Goals / Non-Goals
 One network tick per accepted step; neither an offline game pause nor arbitrary time travel.

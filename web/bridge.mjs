@@ -1,8 +1,8 @@
 // BlackEngine - web bridge skeleton (Node or browser), ESM.
 //
 // Mirrors the Wang-side protocols:
-//   src/web/ws_bridge.wang       BridgeEncode / BridgeDecode / WebSocket*
-//   src/web/local_storage.wang   LocalStorageToText / LocalStorageFromText
+//   src/web/WsBridge.wang       BridgeEncode / BridgeDecode / WebSocket*
+//   src/web/LocalStorage.wang   LocalStorageToText / LocalStorageFromText
 //
 // Encode/decode are deterministic and need no browser API. Real
 // WebSocket/localStorage access is optional: when the host does not expose

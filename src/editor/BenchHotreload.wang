@@ -1,0 +1,148 @@
+// BlackEngine — editor lane: dev-path hot-reload in-process contract benchmark.
+//
+// NOTE: Wang has no script-level reload / load-library builtin (verified
+// against the builtin registry), so this runner cannot install a new module
+// by itself. It measures the ENGINE contract layer in one foreground process:
+//   * 50 rounds of capture -> classify -> diff -> bitwise verify / accept
+//   * per-round latency, P50/P99/min/max, accept / reject counts
+//   * allocation-object proxy at rounds 10/20/30/40/50 (no collector: gc.collect removed)
+//
+// The end-to-end real swap (recompile source -> .wanglib -> Vm::load) is driven
+// by the host CLI watcher (`wang run -w`); its P50/P99 and host RSS are sampled
+// separately, see docs/hot-reload.md. Release Cranelift native has no hot swap.
+//
+// Run:
+//   wang run src/editor/BenchHotreload.wang
+//   wang check src/editor/BenchHotreload.wang
+
+import "HotReload.wang" as hr;
+import stopwatch;
+
+@Version("1")
+
+fn IntText(v: int64) -> string {
+    var x = v;
+    if x < 0 {
+        x = 0;
+    }
+    if x == 0 {
+        return "0";
+    }
+    var parts: List<int64> = List.New();
+    while x > 0 {
+        parts.Push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    var k = parts.Len() - 1;
+    while k >= 0 {
+        out = out + "0123456789".Substr(parts.Get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
+
+fn SortAsc(v: List<int64>) -> List<int64> {
+    var n = v.Len();
+    var i: int64 = 1;
+    while i < n {
+        let key = v.Get(i as int32);
+        var j: int64 = i - 1;
+        while j >= 0 && v.Get(j as int32) > key {
+            v.Set((j + 1) as int32, v.Get(j as int32));
+            j -= 1;
+        }
+        v.Set((j + 1) as int32, key);
+        i += 1;
+    }
+    return v;
+}
+
+fn SchemaBase() -> List<hr.FieldSchema> {
+    var out: List<hr.FieldSchema> = List.New();
+    out.Push(new hr.FieldSchema { name: "px", ty: "float64" });
+    out.Push(new hr.FieldSchema { name: "score", ty: "int" });
+    out.Push(new hr.FieldSchema { name: "entity_count", ty: "int" });
+    return out;
+}
+
+// Round r cycles through the three compatible shapes so the contract path
+// exercises body / add-field / drop-field branches, not an empty loop.
+fn SchemaFor(round: int64) -> List<hr.FieldSchema> {
+    let variant = round % 3;
+    if variant == 0 {
+        return SchemaBase();
+    }
+    if variant == 1 {
+        var out = SchemaBase();
+        out.Push(new hr.FieldSchema { name: "lives", ty: "int" });
+        return out;
+    }
+    var dropped: List<hr.FieldSchema> = List.New();
+    dropped.Push(new hr.FieldSchema { name: "score", ty: "int" });
+    dropped.Push(new hr.FieldSchema { name: "entity_count", ty: "int" });
+    return dropped;
+}
+
+fn main() {
+    var rounds: int64 = 50;
+    var inner: int64 = 500;
+
+    let cfg = hr.HotConfigNew(200, "build/Bench.wang");
+    let pre0 = hr.HotSnapshotNew(-1.2, 0.5, 0.3, 10, 4);
+    let st = hr.HotStateNew(cfg, pre0, "v1");
+
+    var lats: List<int64> = List.New();
+    var snapshots: int64 = 0;
+    var proxies: List<string> = List.New();
+
+    Io.Println("== editor hot-reload in-process benchmark ==");
+    Io.Println("rounds=" + IntText(rounds) + " inner=" + IntText(inner));
+
+    var r: int64 = 1;
+    while r <= rounds {
+        let old = SchemaBase();
+        let nw = SchemaFor(r);
+        let sw = stopwatch.start_new();
+        var k: int64 = 0;
+        while k < inner {
+            let pre = hr.HotSnapshotNew(-1.2, 0.5, 0.3, 10, 4);
+            let after = hr.HotSnapshotNew(-1.2, 0.5, 0.3, 10, 4);
+            let c = hr.Classify(old, nw);
+            let reasons = hr.SchemaDiff(old, nw);
+            let ok = hr.HotVerify(st, after, 0);
+            snapshots += 2;
+            k += 1;
+        }
+        sw.stop();
+        lats.Push(sw.elapsed_ms());
+
+        if r % 10 == 0 {
+            let reclaimed: int64 = 0; // no GC: no collector API in this language
+            proxies.Push("r" + IntText(r) + " snapshots=" + IntText(snapshots)
+                + " reclaimed=" + IntText(reclaimed));
+        }
+        r += 1;
+    }
+
+    var sorted = SortAsc(lats);
+    let n = sorted.Len();
+    let p50 = sorted.Get(((n - 1) / 2) as int32);
+    let p99 = sorted.Get(((n - 1) * 99 / 100) as int32);
+    let mn = sorted.Get(0);
+    let mx = sorted.Get((n - 1) as int32);
+
+    Io.Println("summary: rounds=" + IntText(n)
+        + " accept=" + IntText(st.reload_count)
+        + " reject=" + IntText(st.reject_count)
+        + " p50_ms=" + IntText(p50)
+        + " p99_ms=" + IntText(p99)
+        + " min_ms=" + IntText(mn)
+        + " max_ms=" + IntText(mx));
+    Io.Println("alloc-proxy:");
+    var q: int64 = 0;
+    while q < proxies.Len() {
+        Io.Println("  " + proxies.Get(q as int32));
+        q += 1;
+    }
+}

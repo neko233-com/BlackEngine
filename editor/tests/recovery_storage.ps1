@@ -21,7 +21,7 @@ try {
     $original='{"format":"be.game/1","title":"Original","speed":1,"palette":0}'
     [IO.File]::WriteAllText($game,$original)
     Copy-Item "$PSScriptRoot/headless/main.scene" "$root/assets/main.scene"
-    $null=Invoke-BeProcess $wang @('build-bin','tests/recovery_storage.wang','--backend','native','--no-plugins','-o',"$out/bin") 180 -SlotWaitSeconds 30
+    $null=Invoke-BeProcess $wang @('build-bin','tests/RecoveryStorage.wang','--backend','native','--no-plugins','-o',"$out/bin") 180 -SlotWaitSeconds 30
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/local").FullName
     foreach($phase in 'checkpoint','stale','recover'){
         $expected=$original

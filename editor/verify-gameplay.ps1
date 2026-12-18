@@ -47,7 +47,7 @@ try {
         Check
         if ((Get-FileHash -LiteralPath $scene).Hash -ne $row.revision) {throw 'Unexpected write'}
     }
-    Invoke-BeProcess $Wang @('build-bin','tests/ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $Wang @('build-bin','tests/Ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     $argv=@($project,$Engine,$out,'gameplay')
     if ($Sprites) {$argv[3]='sprites'}
     if ($Live) {$argv+='live'}

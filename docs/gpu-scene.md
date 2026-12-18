@@ -1,7 +1,7 @@
 # GPU 场景与后处理
 
-实现：`src/graphics/gpu_scene.wang`（纯 Wang + Vulkan FFI，无 C/C++ 源码）。
-测试：`tests/gpu_scene.test.wang`。本文件只描述会改变行为的事实。
+实现：`src/graphics/GpuScene.wang`（纯 Wang + Vulkan FFI，无 C/C++ 源码）。
+测试：`tests/GpuScene.test.wang`。本文件只描述会改变行为的事实。
 
 ## 1. 语义
 
@@ -14,7 +14,7 @@
    投影交给 GPU 的 UBO）。
 2. `viewProj` 由相机位置、目标、上方向和垂直 FOV、宽高比、近远面生成。使用透视投影，翻转 Y，裁剪空间深度范围为 [0,w]。软件对照先做齐次裁剪、再做透视除法。非法相机返回错误。
    矩阵以 IEEE-754 binary32 位型写入 UBO（`f32_bits`），
-   和 `vulkan.wang` 的 `draw_ubo_probe` 同一手法。
+   和 `Vulkan.wang` 的 `draw_ubo_probe` 同一手法。
 3. 顶点格式 `vec4 pos (location 0) + vec2 uv (location 1)`，stride 24。
    材质 `albedo` 打包成一张 N×1 R8G8B8A8调色板纹理，每个三角形用
    `(index+0.5)/N` 的 u 选中自己的 texel —— 颜色来自材质，不是硬编码。
@@ -30,21 +30,21 @@
    只替换片元函数体生成的内嵌 SPIR-V，入口仍为 `vertex` / `fragment`。
 7. 两张图都 copy 到 host-visible buffer 回读，转成 `image.Image`：
    - 与软件光栅（同场景、同投影、像素中心重心覆盖）比覆盖数与覆盖像素颜色；
-   - 与 `src/render/post.wang` 的 `post.tonemap` 比颜色差异（不要求逐位）。
+   - 与 `src/render/Post.wang` 的 `post.tonemap` 比颜色差异（不要求逐位）。
 
 失败显式：`ok=false` + `error` 写明阶段，不静默降级；
 loader 缺失时 `error` 为 `vk.vulkan_loader_missing()` 原文。
-窗口/交换链创建由 `tests/gpu_scene.test.wang` 用 `swap.wsi_probe` 单独断言；
+窗口/交换链创建由 `tests/GpuScene.test.wang` 用 `swap.wsi_probe` 单独断言；
 渲染本身走离屏路径（任务允许“离屏颜色 image 或 swapchain”）。
 
 ## 2. 命令
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\graphics\gpu_scene.wang
-& $w check tests\gpu_scene.test.wang
-& $w test tests\gpu_scene.test.wang -j 1
-& $w test tests\gpu_scene.test.wang -j 1 --native
+& $w check src\graphics\GpuScene.wang
+& $w check tests\GpuScene.test.wang
+& $w test tests\GpuScene.test.wang -j 1
+& $w test tests\GpuScene.test.wang -j 1 --native
 ```
 
 ## 3. 旧正交路径历史数据（RTX 2080 SUPER / Vulkan 1.4.341，64×48）
@@ -79,7 +79,7 @@ $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 | ≥2 个不同颜色/位置，颜色来自材质 albedo | done | 红/蓝两三角形 + 调色板纹理 |
 | 与软件光栅同场景覆盖/颜色对照 | done | `overlap=union=120`，`color_match=120` |
 | 离屏结果作纹理的全屏 pass + tonemap | done | 内嵌 SPIR-V，`post_nonblack=120` |
-| 与 `post.wang` CPU 结果对比 | done | `avg_diff=0.0`，`max_diff=0` |
+| 与 `Post.wang` CPU 结果对比 | done | `avg_diff=0.0`，`max_diff=0` |
 | `if !vk.linked() { return; }` 保护 | done | 测试中 4 个 GPU 用例 |
 | 窗口/swapchain 创建成功 | done | `gpu_scene_swapchain_ready` |
 | 每个 pass 返回 0、回读非黑 | done | `device/submit/wait=0`，`gpu_pixels>0` |

@@ -6,13 +6,13 @@
 
 ## 1. 交付文件
 
-- `src/game/level.wang` — 关卡数据与场景装配：主平台链、浮空砖块、金币、终点旗、致命坑；每个实体带 AABB 尺寸与颜色。`build_level()` 每次返回全新 `Level`，不依赖全局单例。
-- `src/game/mario.wang` — 玩法：玩家 AABB、重力、可变跳跃高度、水平加速/摩擦、落地与顶头检测、金币拾取、坠坑失败、到旗胜利、第三人称跟随相机、HUD（`text.draw_text`）。模拟是 `(state, input, level, dt)` 的纯函数，不读墙钟、不用随机源。
-- `src/game/run_mario.wang` — 无头运行器：固定 `dt = 1/60`，写死脚本化输入时间线，仅关键帧落 PNG，打印逐帧耗时/金币/状态/位置/`frame_hash`，并内置六项 3D 管线探针。
-- `tests/game_physics.test.wang` — 物理单测 7 例（加速、起跳、松开跳跃截速、坠坑失败、金币拾取、确定性、落地静止）。
-- `tests/game_level.test.wang` — 关卡单测 5 例（三层高度、两处以上断层、金币与旗盒合法、出生点落在实体上、AABB 合法）。
+- `src/game/Level.wang` — 关卡数据与场景装配：主平台链、浮空砖块、金币、终点旗、致命坑；每个实体带 AABB 尺寸与颜色。`build_level()` 每次返回全新 `Level`，不依赖全局单例。
+- `src/game/Mario.wang` — 玩法：玩家 AABB、重力、可变跳跃高度、水平加速/摩擦、落地与顶头检测、金币拾取、坠坑失败、到旗胜利、第三人称跟随相机、HUD（`text.draw_text`）。模拟是 `(state, input, level, dt)` 的纯函数，不读墙钟、不用随机源。
+- `src/game/RunMario.wang` — 无头运行器：固定 `dt = 1/60`，写死脚本化输入时间线，仅关键帧落 PNG，打印逐帧耗时/金币/状态/位置/`frame_hash`，并内置六项 3D 管线探针。
+- `tests/GamePhysics.test.wang` — 物理单测 7 例（加速、起跳、松开跳跃截速、坠坑失败、金币拾取、确定性、落地静止）。
+- `tests/GameLevel.test.wang` — 关卡单测 5 例（三层高度、两处以上断层、金币与旗盒合法、出生点落在实体上、AABB 合法）。
 
-## 2. 坐标系与关卡几何（源码给定，已与 `level.wang` 对齐）
+## 2. 坐标系与关卡几何（源码给定，已与 `Level.wang` 对齐）
 
 - 右手系；forward = +X，up = +Y，lateral = Z。
 - 三层高度：低层顶面 y = 0.5；中层顶面 y = 1.7；高层砖排顶面 y = 3.15。
@@ -62,7 +62,7 @@
 ### 探针 5 采样点
 
 - 遮蔽点 `(8.0, 0.51, 0)`（砖排正下方地面），开阔点 `(0.0, 0.51, 1.2)`。
-- 阴影映射由渲染车道修复：深度 pass 漏乘光空间 view*proj、重心边权重与三顶点顺序环轮换错位两处；修复后盒正下方 `factor=0.0`，盒旁 `factor=1.0`。本车道仅沿用采样点，未改 `src/render/shadow.wang`。
+- 阴影映射由渲染车道修复：深度 pass 漏乘光空间 view*proj、重心边权重与三顶点顺序环轮换错位两处；修复后盒正下方 `factor=0.0`，盒旁 `factor=1.0`。本车道仅沿用采样点，未改 `src/render/Shadow.wang`。
 
 关键帧 PNG（480×270）：`build/shots/mario-1-prejump.png`（帧 8，起跳前）、
 `mario-2-airborne.png`（帧 60，空中）、`mario-3-final.png`（末帧，胜利）。
@@ -77,11 +77,11 @@
 ### 5.2 静态检查 `wang check src\game\*.wang`（逐文件）
 
 ```
-== level.wang ==
+== Level.wang ==
 ok: 6 module(s), 132 function(s), 19 struct(s)
-== mario.wang ==
+== Mario.wang ==
 ok: 8 module(s), 152 function(s), 21 struct(s)
-== run_mario.wang ==
+== RunMario.wang ==
 ok: 15 module(s), 202 function(s), 25 struct(s)
 ```
 
@@ -91,7 +91,7 @@ ok: 15 module(s), 202 function(s), 25 struct(s)
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w build-bin src\game\run_mario.wang --backend native --no-plugins -o build\mario
+& $w build-bin src\game\RunMario.wang --backend native --no-plugins -o build\mario
 .\build\mario\blackengine.exe --frames 240
 ```
 
@@ -128,15 +128,15 @@ result: 77 passed, 0 skipped, 0 failed, 77 total
 本车道用例直跑：
 
 ```
-game_physics.test.wang — result: 7 passed, 0 skipped, 0 failed, 7 total
-game_level.test.wang   — result: 5 passed, 0 skipped, 0 failed, 5 total
+GamePhysics.test.wang — result: 7 passed, 0 skipped, 0 failed, 7 total
+GameLevel.test.wang   — result: 5 passed, 0 skipped, 0 failed, 5 total
 ```
 
 - 物理 7 例：水平加速、起跳上升速度、松开跳跃截速、坠坑判 dead、金币计数、确定性、落地静止。
 - 关卡 5 例：三层高度、两处以上断层、金币与旗盒合法、出生点落在实体上、AABB 合法。
 - `game_level` 断层宽度断言在当前几何下成立：P0→P1 间隙 0.6、P1→P3 间隙 3.4，均 > 0.5。
 
-> 备注：本轮初次复跑曾在 build 阶段报 `fs.wang:96 type mismatch: expected json, found void`，连带卡住所有经 `image.wang → fs.wang` 传递依赖的测试文件。排查结论是 **wang-core 构建陈旧**（只重编了 `wang-cli`，core 未重新编译）；`cargo build -p wang-core` 后再编 CLI，该失配消失，套件转绿。wang 仓库自带 `fs.test.wang` 复测 13/13 通过。
+> 备注：本轮初次复跑曾在 build 阶段报 `fs.wang:96 type mismatch: expected json, found void`，连带卡住所有经 `Image.wang → fs.wang` 传递依赖的测试文件。排查结论是 **wang-core 构建陈旧**（只重编了 `wang-cli`，core 未重新编译）；`cargo build -p wang-core` 后再编 CLI，该失配消失，套件转绿。wang 仓库自带 `fs.test.wang` 复测 13/13 通过。
 
 ## 6. 交付物清单与关键帧路径
 

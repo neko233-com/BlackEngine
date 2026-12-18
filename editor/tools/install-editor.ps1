@@ -83,22 +83,22 @@ foreach ($p in $exe,$link,"$dest/release.json","$dest/SHA256SUMS.txt","$dest/Sou
 $requiredFonts=@('fonts/NotoSansSC-Regular.ttf','fonts/NotoSerifSC-Regular.ttf','fonts/OFL-NotoSansSC.txt','fonts/OFL-NotoSerifSC.txt')
 $requiredEmitter=@(
     'Sources/BlackEngine/packages/player-emitter/wang.toml'
-    'Sources/BlackEngine/src/particles/player_emitter.wang'
-    'Sources/BlackEngine/src/particles/vfx.wang'
+    'Sources/BlackEngine/src/particles/PlayerEmitter.wang'
+    'Sources/BlackEngine/src/particles/Vfx.wang'
 )
 $requiredMotion=@(
     'Sources/BlackEngine/packages/damage-motion/wang.toml'
-    'Sources/BlackEngine/packages/damage-motion/src/lib.wang'
+    'Sources/BlackEngine/packages/damage-motion/src/Lib.wang'
 )
 $requiredSpine=@(
     'Sources/BlackEngine/packages/spine43/wang.toml'
-    'Sources/BlackEngine/src/lib/spine43.wang'
-    'Sources/BlackEngine/src/core/bmath.wang'
-    'Sources/BlackEngine/src/core/image.wang'
-    'Sources/BlackEngine/src/core/png.wang'
+    'Sources/BlackEngine/src/lib/Spine43.wang'
+    'Sources/BlackEngine/src/core/Bmath.wang'
+    'Sources/BlackEngine/src/core/Image.wang'
+    'Sources/BlackEngine/src/core/Png.wang'
 )
 $toolbarRoot='Sources/BlackEngine-Editor/examples/Editor'
-$toolbarFiles=@("$toolbarRoot/wang.toml","$toolbarRoot/toolbar_api.wang","$toolbarRoot/toolbar.wang","$toolbarRoot/Commands/report.wang")
+$toolbarFiles=@("$toolbarRoot/wang.toml","$toolbarRoot/ToolbarApi.wang","$toolbarRoot/Toolbar.wang","$toolbarRoot/Commands/Report.wang")
 foreach ($asset in ($requiredFonts + $requiredEmitter + $requiredSpine + $requiredMotion + $toolbarFiles)) {No-Link (Join-Path $dest $asset)}
 $report=[ordered]@{product=$product;version=$version;exe=$exe;shortcut=$link;arguments=$expected;verified=$false}
 if ($DryRun) {$report | ConvertTo-Json;return}
@@ -136,7 +136,7 @@ foreach ($entry in $manifest.files) {
     $digests.Add("$($entry.sha256)  $($entry.path)")
 }
 foreach ($name in 'BlackEngine-Editor.exe','Sources/BlackEngine-Editor/wang.toml','Sources/BlackEngine-Editor/src/main.wang',
-                  'Sources/wang-gui/wang.toml','Sources/wang-gui/src/gui.wang') {
+                  'Sources/wang-gui/wang.toml','Sources/wang-gui/src/Gui.wang') {
     if (!$known.ContainsKey($name)) {throw "Missing installed component: $name"}
 }
 foreach ($asset in $requiredFonts) {
@@ -147,12 +147,12 @@ foreach ($name in $requiredEmitter) {
     if (!$known.ContainsKey($name)) {throw "Missing installed player-emitter source: $name"}
 }
 $report.emitterSources=Join-Path $dest 'Sources/BlackEngine'
-if ($known.ContainsKey('Sources/BlackEngine-Editor/src/rig_preview.wang') -or @($requiredSpine | Where-Object { $known.ContainsKey($_) }).Count) {
+if ($known.ContainsKey('Sources/BlackEngine-Editor/src/RigPreview.wang') -or @($requiredSpine | Where-Object { $known.ContainsKey($_) }).Count) {
     foreach ($name in $requiredSpine) {
         if (!$known.ContainsKey($name)) { throw "Missing installed Spine source: $name" }
     }
 }
-if ($known.ContainsKey('Sources/BlackEngine-Editor/src/damage_preview.wang') -or @($requiredMotion | Where-Object { $known.ContainsKey($_) }).Count) {
+if ($known.ContainsKey('Sources/BlackEngine-Editor/src/DamagePreview.wang') -or @($requiredMotion | Where-Object { $known.ContainsKey($_) }).Count) {
     foreach ($name in $requiredMotion) {
         if (!$known.ContainsKey($name)) { throw "Missing installed damage animation source: $name" }
     }

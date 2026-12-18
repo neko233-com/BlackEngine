@@ -2,7 +2,7 @@
 
 下文介绍 Wang 加载器。要把 .glb 放进 Player、模板或热更新包，请用[离线静态模型导入](static-models.md)，两条路径支持的子集不同。
 
-实现：`src/scene/obj_loader.wang`。状态口径见 `docs/unity-parity.md`。
+实现：`src/scene/ObjLoader.wang`。状态口径见 `docs/unity-parity.md`。
 
 ## 1. OBJ（首个格式）
 
@@ -25,7 +25,7 @@ Unity 常见模型格式中，OBJ 是纯文本、最容易无依赖实现的；F
 
 | 项 | 状态 | 证据 |
 |---|---|---|
-| 四边形 → 2 三角形、positions/uvs/normals/indices 数量 | done | `tests/obj_loader.test.wang` 6/6 |
+| 四边形 → 2 三角形、positions/uvs/normals/indices 数量 | done | `tests/ObjLoader.test.wang` 6/6 |
 | 负索引解析 | done | 同上 |
 | 无斜杠面的默认 uv/normal | done | 同上 |
 | 共享顶点去重 | done | 同上 |
@@ -36,5 +36,5 @@ Unity 常见模型格式中，OBJ 是纯文本、最容易无依赖实现的；F
 ## 3. 未做
 
 - 骨骼/蒙皮、材质（MTL）、多材质子网格：planned。
-- glTF 2.0 已落地基础网格导入：`scene/gltf_loader.wang`，内置 json 解析 JSON，BIN chunk 以 hex 传入；accessor 支持 FLOAT / UNSIGNED_SHORT / UNSIGNED_INT / UNSIGNED_BYTE 与 SCALAR / VEC2 / VEC3 / VEC4，bufferView 支持紧凑与 `byteStride`；读取第一个 mesh 的第一个 primitive 的 POSITION / NORMAL / TEXCOORD_0 / indices。f32 用算术解码（符号/指数/尾数 + `Math.Pow`）。材质、多个 primitive、稀疏 accessor、Draco 仍 planned。
+- glTF 2.0 已落地基础网格导入：`scene/GltfLoader.wang`，内置 json 解析 JSON，BIN chunk 以 hex 传入；accessor 支持 FLOAT / UNSIGNED_SHORT / UNSIGNED_INT / UNSIGNED_BYTE 与 SCALAR / VEC2 / VEC3 / VEC4，bufferView 支持紧凑与 `byteStride`；读取第一个 mesh 的第一个 primitive 的 POSITION / NORMAL / TEXCOORD_0 / indices。f32 用算术解码（符号/指数/尾数 + `Math.Pow`）。材质、多个 primitive、稀疏 accessor、Draco 仍 planned。
 - FBX：二进制私有格式，暂不计划在本机无 SDK 情况下实现。

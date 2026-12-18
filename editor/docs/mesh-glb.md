@@ -1,8 +1,8 @@
 # 在 Inspector 中读取 GLB 网格
 
-调用 [mesh_glb.decode](../src/mesh_glb.wang) 时传入已有的 `host.Blob` 和从零开始的 `meshes` 数组下标。调用方保证缓冲在整个调用期间可读、内容稳定、长度准确。可以用同一缓冲切换多个网格。最后一次调用返回后，调用方按原有分配方式释放缓冲。
+调用 [mesh_glb.decode](../src/MeshGlb.wang) 时传入已有的 `host.Blob` 和从零开始的 `meshes` 数组下标。调用方保证缓冲在整个调用期间可读、内容稳定、长度准确。可以用同一缓冲切换多个网格。最后一次调用返回后，调用方按原有分配方式释放缓冲。
 
-`decode` 不打开文件、不改写输入，也不向场景资源库注册模型。[models](../src/models.wang) 先在有限的临时空间里解析 JSON，校验选中网格的所有图元，再把位置和索引复制到独立的 [Mesh](../src/mesh_data.wang)。模型切换或资产更新时执行一次即可，绘制时复用返回值。
+`decode` 不打开文件、不改写输入，也不向场景资源库注册模型。[models](../src/Models.wang) 先在有限的临时空间里解析 JSON，校验选中网格的所有图元，再把位置和索引复制到独立的 [Mesh](../src/MeshData.wang)。模型切换或资产更新时执行一次即可，绘制时复用返回值。
 
 - `m.ok` 为真时，`m.xyz` 依次存放局部坐标 X、Y、Z，`m.indices` 每三个元素表示一个三角形。图元按原有顺序追加，即使共用同一位置流也会各自复制。索引加上之前所有图元的顶点数，无索引图元使用顺序编号。保留原有顶点绕序。
 - `m.parts` 是文件中的网格总数。容器解析失败时为 0。单个网格不支持或下标越界时仍返回已解析的总数，便于继续选择。失败时 `m.error` 包含原因，两个数组为空。
@@ -27,6 +27,6 @@
 pwsh -NoProfile -File ./editor/tools/test-editor-contract.ps1 -Mesh
 ```
 
-脚本在有租约的临时目录中构建并运行 [Windows 原生测试入口](../tests/mesh_glb.wang)，不需要外部模型或桌面 GUI 包。本机验证通过，输出包含 `PASS GLB read-only import, mesh selection, primitive merge, bounds and budgets`。
+脚本在有租约的临时目录中构建并运行 [Windows 原生测试入口](../tests/MeshGlb.wang)，不需要外部模型或桌面 GUI 包。本机验证通过，输出包含 `PASS GLB read-only import, mesh selection, primitive merge, bounds and budgets`。
 
 测试在内存中构造两个网格，按四字节边界填充 JSON，将交错位置和三种宽度的索引写进 72 字节的 BIN 块。它将独立分配的页面设为只读，读取两个网格并在释放源页面后检查坐标、索引和包围盒。其他样本覆盖无索引图元、截断、越界、非有限数和合并预算。

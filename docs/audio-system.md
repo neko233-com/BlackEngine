@@ -1,6 +1,6 @@
-# BlackEngine audio system (`src/audio/audio_system.wang`)
+# BlackEngine audio system (`src/audio/AudioSystem.wang`)
 
-Deterministic, fixed-point PCM mixer layered on `src/audio/mixer.wang`.
+Deterministic, fixed-point PCM mixer layered on `src/audio/Mixer.wang`.
 Public API is PascalCase. Mutable state lives only in an `AudioSystem` instance:
 **zero mutable globals**. Module-level `let` bindings are immutable constants.
 
@@ -99,15 +99,15 @@ Backend names are a model only — no backend is opened, no device is queried.
 - 3D model is deliberately minimal: pan from the right-vector dot product, no
   distance attenuation, no HRTF, no reverb, no doppler.
 - Pitch uses nearest-neighbour resampling without interpolation or anti-aliasing.
-- AudioSystem does not chase mixer fades; fades stay a mixer.wang concern and
+- AudioSystem does not chase mixer fades; fades stay a Mixer.wang concern and
   are exposed through the mixer object owned by the system.
 
 ## Verification (this lane, single file only)
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w test tests\audio_system.test.wang          # interpreter
-& $w test tests\audio_system.test.wang --native # native AOT
+& $w test tests\AudioSystem.test.wang          # interpreter
+& $w test tests\AudioSystem.test.wang --native # native AOT
 ```
 
 Test coverage: single/multi source addition, pan routing, pitch (2.0 and 0.5),
@@ -116,4 +116,4 @@ identity, platform matrix, invalid id / duplicate clip / full-pool rejection.
 
 This lane did not run the full `be test` suite and did not touch
 `docs/interface-lock.md` (read-only for this lane); integrator should add the
-`src/audio/audio_system.wang` entry to the frozen API section.
+`src/audio/AudioSystem.wang` entry to the frozen API section.

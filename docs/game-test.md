@@ -1,8 +1,8 @@
 # Game test framework
 
 Lightweight, deterministic test harness for **game logic** (not the Wang
-language itself). Library: `src/tools/game_test.wang`. Reference suite:
-`tests/game_test.test.wang`.
+language itself). Library: `src/tools/GameTest.wang`. Reference suite:
+`tests/GameTest.test.wang`.
 
 It is deliberately small: a suite of named cases, a dispatcher you implement,
 assertions that record messages, and an aggregate result. No runner process, no
@@ -11,7 +11,7 @@ reflection, no exception control flow.
 ## Quick start
 
 ```wang
-import "../src/tools/game_test.wang" as gt;
+import "../src/tools/GameTest.wang" as gt;
 
 class MyDispatcher implements gt.CaseDispatcher {
     fn dispatch(name: string, ctx: gt.CaseCtx) -> void {
@@ -49,7 +49,7 @@ fn main() -> void {
 - `CaseDispatcher` has one method, `dispatch(name, ctx)`. Wang has no function
   pointers, so a case body cannot be stored in the suite. You implement the
   interface and dispatch on the name with an explicit `if` chain - the same
-  pattern as `ToolExecutor` in `src/tools/mcp_registry.wang`.
+  pattern as `ToolExecutor` in `src/tools/McpRegistry.wang`.
 - `suite_run(suite, dispatcher)` runs every registered case in registration
   order and returns a `SuiteResult`. `suite_run_case(dispatcher, name)` runs a
   single case.

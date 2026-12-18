@@ -1,4 +1,4 @@
-# URP 风格管线资产 + 单帧入口（`src/render/urp_pipeline.wang`）
+# URP 风格管线资产 + 单帧入口（`src/render/UrpPipeline.wang`）
 
 纯 Wang、确定性、零全局可变状态。把已验证的切片（engine_frame / camera_stack / post_volume /
 pipeline.render_scene / GPU probes）编排成一条可配置管线。模块内没有顶层 `var`，没有墙钟、随机源。
@@ -72,8 +72,8 @@ pipeline.render_scene / GPU probes）编排成一条可配置管线。模块内�
 - **shadow 只有统计，无颜色遮罩**：GPU shadow 模块不暴露颜色图；本模块只记录 lit/occluded/max_diff，
   不伪造阴影遮罩。
 - **skybox `[blocked]`**：`camera_stack.stack_validate` 明确拒绝 `clear="skybox"`，
-  只支持 `solid|none`（见 `tests/camera_stack.test.wang`）。
-- **GPU volume 通道未接 `[blocked]`**：后处理是 CPU 定点（`post_volume.wang` / `post.wang`），
+  只支持 `solid|none`（见 `tests/CameraStack.test.wang`）。
+- **GPU volume 通道未接 `[blocked]`**：后处理是 CPU 定点（`PostVolume.wang` / `Post.wang`），
   没有 GPU volume UBO / texture 通道；pipeline 不假设存在该能力。
 - **真 SRP 资产序列化未做 `[blocked]`**：`UrpAsset` 是代码内构造的 Wang class，
   没有 YAML/JSON 资产文件、GUID 引用或编辑器序列化。
@@ -93,23 +93,23 @@ pipeline.render_scene / GPU probes）编排成一条可配置管线。模块内�
 
 ## 旧正交路径历史证据
 
-见 `tests/urp_pipeline.test.wang`（自带 `Io.Println` 数字证据）。命令：
+见 `tests/UrpPipeline.test.wang`（自带 `Io.Println` 数字证据）。命令：
 
 ```powershell
 $w = (Resolve-Path ../wang/target/release/wang.exe).Path
-& $w check src\render\urp_pipeline.wang
-& $w test tests\urp_pipeline.test.wang -j 1
-& $w test tests\urp_pipeline.test.wang --native
+& $w check src\render\UrpPipeline.wang
+& $w test tests\UrpPipeline.test.wang -j 1
+& $w test tests\UrpPipeline.test.wang --native
 ```
 
 结果（本车道仅新模块/新测试；全量由整合者负责）：
 
 | 命令 | 结果 |
 |---|---|
-| `& $w check src\render\urp_pipeline.wang` | exit 0 — `ok: 29 module(s), 616 function(s), 73 struct(s)` |
-| `& $w check tests\urp_pipeline.test.wang` | exit 0 — `ok: 30 module(s), 630 function(s), 73 struct(s)` |
-| `& $w test tests\urp_pipeline.test.wang --native` | exit 0 — `native: 12 passed, 0 failed, 0 unsupported, 1 file(s)` |
-| `& $w test tests\urp_pipeline.test.wang -j 1` | exit 0 — `result: 12 passed, 0 skipped, 0 failed, 12 total`（修改后复跑） |
+| `& $w check src\render\UrpPipeline.wang` | exit 0 — `ok: 29 module(s), 616 function(s), 73 struct(s)` |
+| `& $w check tests\UrpPipeline.test.wang` | exit 0 — `ok: 30 module(s), 630 function(s), 73 struct(s)` |
+| `& $w test tests\UrpPipeline.test.wang --native` | exit 0 — `native: 12 passed, 0 failed, 0 unsupported, 1 file(s)` |
+| `& $w test tests\UrpPipeline.test.wang -j 1` | exit 0 — `result: 12 passed, 0 skipped, 0 failed, 12 total`（修改后复跑） |
 
 Vulkan 相关测试全部以 `if !vk.linked() { return; }` 保护；本机 loader 可用时 full 路径实测通过。
 关键数字（解释器 `-j 1 -v` 实跑）：`full determinism hash1=hash2=6707070438384402, nonblack=3072, bright_px=501`；

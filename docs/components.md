@@ -1,6 +1,6 @@
 # Component 挂载模型
 
-状态口径与 `docs/unity-parity.md` 一致。实现：`src/core/component.wang` + `src/camera/camera_component.wang`。
+状态口径与 `docs/unity-parity.md` 一致。实现：`src/core/Component.wang` + `src/camera/CameraComponent.wang`。
 
 ## 1. 设计
 
@@ -34,11 +34,11 @@ Wang 有 `interface` + 动态派发，但**没有类向下转型**，也没有�
 
 | 项 | 状态 | 证据 |
 |---|---|---|
-| attach / replace / detach / query / count / kinds / entities | done | `tests/component.test.wang` 5/5 |
+| attach / replace / detach / query / count / kinds / entities | done | `tests/Component.test.wang` 5/5 |
 | tick 只跑 enabled，顺序确定 | done | 同上 |
 | 快照 → 恢复 → 快照字节一致（热重载） | done | 同上 |
 | 双跑逐位一致 | done | 同上 |
-| 编辑器挂载/同步/删除/tick 接线 | done | `tests/editor_components.test.wang` 3/3 |
+| 编辑器挂载/同步/删除/tick 接线 | done | `tests/EditorComponents.test.wang` 3/3 |
 | 解释器 + native AOT | done | 两个文件均 `--native` 通过 |
 | 属性袋强类型化（每组件专属 getter） | planned | 当前是通用 prop 索引 |
 | archetype / 批量迭代优化 | planned | 当前 O(n) 接口遍历 |

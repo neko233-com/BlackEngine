@@ -11,7 +11,7 @@ pwsh -NoProfile -File ./tools/be.ps1 pack plan msi
 
 ## 历史配置接口
 
-[src/tools/distribution.wang](../src/tools/distribution.wang) 和 [tests/distribution.test.wang](../tests/distribution.test.wang) 保留早期的配置与清单文本接口。下文为旧格式参考，当前 Windows 工具发行由 [windows-release.ps1](../scripts/windows-release.ps1) 生成安装定义。
+[src/tools/Distribution.wang](../src/tools/Distribution.wang) 和 [tests/Distribution.test.wang](../tests/Distribution.test.wang) 保留早期的配置与清单文本接口。下文为旧格式参考，当前 Windows 工具发行由 [windows-release.ps1](../scripts/windows-release.ps1) 生成安装定义。
 
 ## Wang API
 

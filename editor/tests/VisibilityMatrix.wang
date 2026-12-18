@@ -1,0 +1,153 @@
+// Native WGL oracle: each ternary digit describes one real cube, low digit
+// first. 0 = visible/pickable, 1 = visible/locked, 2 = hidden.
+import gui;
+import "../src/Visibility.wang" as vis;
+import "../src/Workspace.wang" as workspace;
+import "../src/Scene.wang" as scene;
+import "../src/Models.wang" as models;
+import "../src/Host.wang" as host;
+@Version("1")
+
+class Rig {
+    v:gui.Ui; nav:scene.Navigation; lib:models.Library; shapes:scene.Primitives;
+    ids:List<string>; nodes:List<scene.Item>; mask:vis.Mask; states:List<int64>;
+    projection:string; middle:int64; empty:ptr; full:ptr; current:ptr;
+    draws:int64; picks:int64; hits:int64; locked:int64; hidden:int64;
+}
+fn Gl(name:string)->ptr{return Ptr.Resolve("opengl32.dll",name);}
+fn Fail(r:Rig,code:int64,i:int64,message:string){
+    Io.Println("FAIL projection="+r.projection+" ternaryIndex="+ToString(code)+" cell="+ToString(i)+" "+message);
+    host.Exit(3);
+}
+fn Render(r:Rig,nodes:List<scene.Item>,pixels:ptr){
+    gui.begin(r.v);
+    scene.Draw(r.v,nodes,r.lib,"",0,0,170,102,0.0,1.0,0,r.shapes,r.nav);
+    Ptr.CallVoid(Gl("glReadPixels"),0,r.v.height-102,170,102,6408,5121,pixels);
+}
+// At zoom 20 the two rows lie on the focal plane, with view-space
+// Coordinates (1.7 * (col-2), +/-1, 0). No projection/pick code supplies
+// the expected screen locations. Compare every RGBA pixel to a composition
+// of two unmodified reference renders, not just hit IDs or center samples.
+fn VerifyPixels(r:Rig,code:int64){
+    Render(r,r.nodes,r.current);
+    var y:int64=0;
+    while(y<102){
+        var cell:int32=0;
+        if(y>=r.middle){cell=5;}
+        var x:int64=0;
+        while(x<170){
+            var expected=r.full;
+            if(r.states.Get(cell)==2){expected=r.empty;}
+            let offset=((101-y)*170+x)*4;
+            var b:int64=0;
+            while(b<136){
+                if(Ptr.LoadI32(Ptr.Add(expected,offset+b))!=Ptr.LoadI32(Ptr.Add(r.current,offset+b))){
+                    Fail(r,code,cell,"RGBA mismatch at "+ToString(x+b/4)+","+ToString(y));
+                }
+                b+=4;
+            }
+            x+=34;cell+=1;
+        }
+        y+=1;
+    }
+    r.draws+=1;
+}
+fn Sample(r:Rig,code:int64){
+    let m=r.mask;
+    AssertEq(vis.Change(m,r.ids,"ShowAll",""),2);
+    AssertEq(vis.Change(m,r.ids,"PickAll",""),2);
+    var k=code;
+    var i:int32=0;
+    var blocked:int64=0;
+    var invisible:int64=0;
+    while(i<10){
+        let digit=k%3;
+        k=k/3;
+        r.states.Set(i,digit);
+        if(digit==1){
+            AssertEq(vis.Change(m,r.ids,"TogglePicking",r.ids.Get(i)),2);
+            blocked+=1;
+        }else if(digit==2){
+            AssertEq(vis.Change(m,r.ids,"ToggleHidden",r.ids.Get(i)),2);
+            invisible+=1;
+        }
+        i+=1;
+    }
+    workspace.ApplyMask(m,r.nodes);
+    if(m.blocked!=blocked || m.hidden!=invisible){Fail(r,code,-1,"wrong totals");}
+    // One representative per distinct eye mask. All visible cubes are locked
+    // in these samples, so a renderer incorrectly omitting locked nodes fails.
+    if(blocked+invisible==10){VerifyPixels(r,code);}
+    i=0;
+    while(i<10){
+        let state=r.states.Get(i);
+        var want="";
+        if(state==0){want=r.ids.Get(i);r.hits+=1;}
+        else if(state==1){r.locked+=1;}
+        else{r.hidden+=1;}
+        r.v.host.x=17+34*(i%5);
+        r.v.host.y=r.middle-20+40*(i/5);
+        let got=scene.Pick(r.v,r.nav,r.nodes,r.lib,r.shapes);
+        if(got!=want){Fail(r,code,i,"expected '"+want+"' got '"+got+"'");}
+        r.picks+=1;
+        i+=1;
+    }
+    let error=Ptr.CallI32(Gl("glGetError"));
+    if(error!=0){Fail(r,code,-1,"OpenGL error "+ToString(error));}
+}
+fn main(){
+    let args=host.Args();
+    let projection=args.Get(0);
+    let start=ParseI64(args.Get(1));
+    let count=ParseI64(args.Get(2));
+    Assert((projection=="ortho" || projection=="perspective") && start>=0 && count>0 && start+count<=59049);
+    let v=gui.window("BlackEngine visibility matrix",256,192);
+    Ptr.CallI32(Ptr.Resolve("user32.dll","ShowWindow"),v.host.hwnd,0);
+    gui.poll(v);
+    Assert(v.width>=170 && v.height>=102);
+    let ids:List<string> = List.New();
+    ids.Push("0");ids.Push("2");ids.Push("5");ids.Push("67");ids.Push("1000");
+    ids.Push("1200");ids.Push("32767");ids.Push("2147483648");ids.Push("9007199254740993");ids.Push("9223372036854775807");
+    let states:List<int64> = List.New();
+    let nodes:List<scene.Item> = List.New();
+    let empty:List<scene.Item> = List.New();
+    let r=new Rig{v:v,nav:scene.Navigation(),lib:models.Empty(),shapes:scene.Primitives(),ids:ids,
+        nodes:nodes,mask:vis.Create(),states:states,projection:projection,middle:60,
+        empty:Ptr.Alloc(69360),full:Ptr.Alloc(69360),current:Ptr.Alloc(69360),
+        draws:0,picks:0,hits:0,locked:0,hidden:0};
+    if(projection=="perspective"){scene.Projection(r.nav,true);r.middle=51;}
+    r.nav.rise=0.6;r.nav.up=0.8;
+    vis.Bind(r.mask,ids);
+    var i:int32=0;
+    while(i<10){
+        let n=scene.Decode("\{\"id\":"+ids.Get(i)+",\"name\":\"test\",\"mesh\":\"cube\",\"position\":[0,0,0],\"scale\":[0.55,0.55,0.55],\"rgb\":\"F59826\"\}");
+        AssertEq(n.id,ids.Get(i));
+        n.px=((i%5-2) as float64)*1.7;
+        n.py=0.8;n.pz=-0.6;
+        if(i>=5){n.py=-0.8;n.pz=0.6;}
+        nodes.Push(n);
+        states.Push(0);
+        i+=1;
+    }
+    Render(r,empty,r.empty);
+    Render(r,nodes,r.full);
+    i=0;
+    while(i<10){
+        let off=((101-r.middle+20-40*(i/5))*170+17+34*(i%5))*4;
+        if(Ptr.LoadI32(Ptr.Add(r.empty,off))==Ptr.LoadI32(Ptr.Add(r.full,off))){Fail(r,-1,i,"no visible cube");}
+        i+=1;
+    }
+    var index=start;
+    while(index<start+count){
+        Sample(r,index);
+        index+=1;
+        if(index%256==0){gui.poll(v);Assert(!v.close);}
+        if(index%4096==0){Io.Println("progress "+projection+" "+ToString(index));}
+    }
+    Ptr.Free(r.empty);Ptr.Free(r.full);Ptr.Free(r.current);
+    scene.Dispose(r.shapes);
+    models.Release(r.lib);
+    gui.shutdown(v);
+    Io.Println("PASS "+projection+" start="+ToString(start)+" cases="+ToString(count)+" picks="+ToString(r.picks)+
+        " hits="+ToString(r.hits)+" locked="+ToString(r.locked)+" hidden="+ToString(r.hidden)+" draws="+ToString(r.draws));
+}

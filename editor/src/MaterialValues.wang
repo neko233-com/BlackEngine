@@ -1,0 +1,159 @@
+// Effective renderer values come from the authored scene, not the preview.
+import "Source.wang" as src;
+@Version("1")
+
+pub class Values {
+    valid:bool;
+    layer:int64; spin:bool; tint:bool;
+    mixedLayer:bool; mixedSpin:bool; mixedTint:bool;
+    canSpin:bool;
+}
+pub fn Empty()->Values{
+    return new Values{valid:false,layer:0,spin:false,tint:false,
+        mixedLayer:false,mixedSpin:false,mixedTint:false,canSpin:false};
+}
+
+class Target {
+    node:src.SceneNode; present:bool;
+    layer:int64; spin:bool; tint:bool;
+    canSpin:bool;
+}
+pub fn Flag(token:string,legacy:bool)->bool{
+    return token=="true" || (token=="" && legacy);
+}
+// Inspector and mesh submission must use identical id=1 defaults.
+pub fn Detail(raw:string,legacy:bool)->int64{
+    if(raw==""){
+        if(legacy){return 1;}
+        return 0;
+    }
+    if(raw=="-0"){return 0;}
+    let layer=src.IndexValue(raw);
+    if(layer>64){return -1;}
+    return layer;
+}
+// Resolve explicit IDs once, in document order. A root with a child is
+// always followed by that child, even when the hierarchy is folded.
+fn Resolve(text:string,ids:List<string>,targets:List<Target>)->bool{
+    if(text.Len()>65536 || ids.Len()<1 || ids.Len()>4096){return false;}
+    let selected:Map<string,int32> = Map.New();
+    var i:int32=0;
+    while(i<ids.Len()){
+        let id=ids.Get(i);
+        if(!src.NodeId(id) || selected.Has(id)){return false;}
+        selected.Set(id,1);
+        i+=1;
+    }
+    let nodes:List<src.SceneNode> = List.New();
+    if(!src.IndexScene(text,nodes) || ids.Len()>nodes.Len()){return false;}
+    i=0;
+    while(i<nodes.Len()){
+        let n=nodes.Get(i);
+        if(selected.Has(n.id)){
+            if(n.mesh=="empty"){return false;}
+            let f=src.Fields(n.text);
+            if(!src.PasteMaterialOk(f)){return false;}
+            let present=src.Field(f,"material")=="";
+            let legacy=present && n.id=="1";
+            let layer=Detail(src.Field(f,"layer"),legacy);
+            let spin=Flag(src.Field(f,"spin"),legacy);
+            let tint=Flag(src.Field(f,"tint"),legacy);
+            let canSpin=n.pose.depth==0 && (i+1==nodes.Len() || nodes.Get(i+1).pose.depth==0);
+            targets.Push(new Target{node:n,present:present,layer:layer,spin:spin,tint:tint,canSpin:canSpin});
+        }
+        i+=1;
+    }
+    return targets.Len()==ids.Len();
+}
+
+pub fn Inspect(text:string,ids:List<string>,active:string)->Values{
+    let targets:List<Target> = List.New();
+    if(!src.NodeId(active) || !Resolve(text,ids,targets)){return Empty();}
+    let first=targets.Get(0);
+    let result=Empty();
+    result.canSpin=true;
+    var i:int32=0;
+    while(i<targets.Len()){
+        let t=targets.Get(i);
+        if(!t.present){return Empty();}
+        if(t.node.id==active){
+            result.valid=true;
+            result.layer=t.layer;
+            result.spin=t.spin;
+            result.tint=t.tint;
+        }
+        if(t.layer!=first.layer){result.mixedLayer=true;}
+        if(t.spin!=first.spin){result.mixedSpin=true;}
+        if(t.tint!=first.tint){result.mixedTint=true;}
+        if(!t.canSpin){result.canSpin=false;}
+        i+=1;
+    }
+    if(!result.valid){return Empty();}
+    return result;
+}
+
+fn Accepted(key:string,token:string,maxLayer:int64)->bool{
+    if(key=="layer"){
+        if(maxLayer<0 || maxLayer>64 || token.Len()>2 || !src.Decimal(token) || token.Contains("-")){return false;}
+        return ParseI64(token)<=maxLayer;
+    }
+    return (key=="spin" || key=="tint") && (token=="true" || token=="false");
+}
+fn Unchanged(t:Target,key:string,token:string)->bool{
+    if(key=="layer"){return ToString(t.layer)==token;}
+    if(key=="spin"){return t.spin==(token=="true");}
+    return t.tint==(token=="true");
+}
+
+// Never materialize omitted defaults or rewrite -0 when the effective value
+// already matches. Expose only a complete candidate to the history owner.
+pub fn Edit(text:string,ids:List<string>,key:string,token:string,maxLayer:int64)->string{
+    let targets:List<Target> = List.New();
+    if(!Accepted(key,token,maxLayer) || !Resolve(text,ids,targets)){return "";}
+    let parts:List<string> = List.New();
+    var start:int32=0;
+    var i:int32=0;
+    while(i<targets.Len()){
+        let t=targets.Get(i);
+        if(!t.present || (key=="spin" && token=="true" && !t.canSpin)){return "";}
+        if(!Unchanged(t,key,token)){
+            let n=t.node;
+            parts.Push(text.Substr(start,n.lo-start));
+            parts.Push(src.Set(n.text,key,token).Trim());
+            start=n.hi;
+        }
+        i+=1;
+    }
+    return Finish(text,parts,start);
+}
+
+// One candidate for the entire explicit selection. Do not patch inherited
+// descendants or reset existing components when adding to a mixed group.
+pub fn SetPresent(text:string,ids:List<string>,present:bool)->string{
+    let targets:List<Target> = List.New();
+    if(!Resolve(text,ids,targets)){return "";}
+    let parts:List<string> = List.New();
+    var start:int32=0;
+    var i:int32=0;
+    while(i<targets.Len()){
+        let t=targets.Get(i);
+        if(t.present!=present){
+            let n=t.node;
+            let updated=src.MaterialRow(n.text,present);
+            if(updated==""){return "";}
+            parts.Push(text.Substr(start,n.lo-start));
+            parts.Push(updated);
+            start=n.hi;
+        }
+        i+=1;
+    }
+    return Finish(text,parts,start);
+}
+
+fn Finish(text:string,parts:List<string>,start:int32)->string{
+    if(start==0){return text;}
+    parts.Push(text.Substr(start,text.Len()-start));
+    let candidate=parts.Join("");
+    if(candidate.Len()>65536 || !src.SceneOk(candidate)){return "";}
+    return candidate;
+}

@@ -1,6 +1,6 @@
 # .asmdef 模块定义与可达性裁剪
 
-`src/tools/asmdef.wang` —— Unity 风格 `.asmdef`，但纯 Wang、不依赖 builtin json。目标：**库不用就能裁掉**，减小首包。
+`src/tools/Asmdef.wang` —— Unity 风格 `.asmdef`，但纯 Wang、不依赖 builtin json。目标：**库不用就能裁掉**，减小首包。
 
 - 模块定义：名字 / root 命名空间 / 必需与可选引用 / define 约束 / 平台 include-exclude / `allowUnsafe`（纯文档）/ `testAssembly`（标记）。
 - 文本格式：确定性子集，固定键序可往返；`#` 注释、`key: value`、逗号列表、`[section]`。
@@ -63,7 +63,7 @@ exclude: web              # 优先于 include
 ## 公开接口（供 docs/interface-lock.md 收录）
 
 ```wang
-// src/tools/asmdef.wang
+// src/tools/Asmdef.wang
 pub class AsmDef { name: string; root: string; references: List<string>; optional_refs: List<string>; define_constraints: List<string>; platforms: List<string>; exclude_platforms: List<string>; allow_unsafe: bool; test_assembly: bool; }
 pub class AsmGraph { defs: List<AsmDef>; }
 pub class ResolveResult { ok: bool; errors: List<string>; }
@@ -99,17 +99,17 @@ pub fn prune_summary(g: AsmGraph, res: PruneResult) -> string
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\tools\asmdef.wang
-& $w test tests\asmdef.test.wang -j 1
-& $w test tests\asmdef.test.wang -j 1 --native
+& $w check src\tools\Asmdef.wang
+& $w test tests\Asmdef.test.wang -j 1
+& $w test tests\Asmdef.test.wang -j 1 --native
 ```
 
 结果（2026-12-11 实测）：
 
 | 命令 | 结果 |
 |---|---|
-| `check src\tools\asmdef.wang` | `ok: 1 module(s), 36 function(s), 6 struct(s)` |
-| `check tests\asmdef.test.wang` | `ok: 2 module(s), 54 function(s), 6 struct(s)` |
+| `check src\tools\Asmdef.wang` | `ok: 1 module(s), 36 function(s), 6 struct(s)` |
+| `check tests\Asmdef.test.wang` | `ok: 2 module(s), 54 function(s), 6 struct(s)` |
 | `test ... -j 1` | `15 passed, 0 skipped, 0 failed, 15 total` |
 | `test ... -j 1 --native` | `native: 15 passed, 0 failed, 0 unsupported, 1 file(s)` |
 

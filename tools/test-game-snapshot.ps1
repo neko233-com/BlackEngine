@@ -281,7 +281,7 @@ foreach ($template in 'demo2d','demo3d') {
         $stage = $work.FullName
         Copy-Item -LiteralPath "$root/wang.toml" -Destination $stage
         Copy-Item -LiteralPath "$root/src" -Destination $stage -Recurse
-        $entry = "$stage/src/player_geometry.wang"
+        $entry = "$stage/src/PlayerGeometry.wang"
         & "$PSScriptRoot/stage-game.ps1" -Project $project -Stage $stage -Entry $entry -Speed 1 -GameplayOnly
         try { Invoke-BeProcess $wang @('build-cpp',$entry,'--mode','app','--no-plugins','--emit-cpp','-o',$stage) 600 }
         catch { throw "Wang generation failed: $_" }

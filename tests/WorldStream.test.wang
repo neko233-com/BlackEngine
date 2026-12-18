@@ -1,0 +1,434 @@
+// World chunk streaming tests: radius sets, budgets, eviction, reuse,
+// hot reload and determinism.
+
+import "../src/scene/WorldStream.wang" as stream;
+import "../src/scene/Prefab.wang" as pref;
+import "../src/core/Scene.wang" as scene;
+import "../src/core/Bmath.wang" as bmath;
+import "../src/assets/Manager.wang" as assets;
+
+@Version("1")
+
+fn At(x: float64, z: float64) -> bmath.Vec3 {
+    return bmath.V3(x, 0.0, z);
+}
+
+fn Cfg(radius: int64) -> stream.StreamConfig {
+    let c = stream.StreamConfigNew(10.0, radius);
+    c.max_queue = 64;
+    c.max_loads = 4;
+    c.max_unloads = 4;
+    c.max_applies = 4;
+    c.evict_delay = 1;
+    return c;
+}
+
+fn Rig(radius: int64) -> stream.WorldStream {
+    return stream.StreamNew(Cfg(radius), scene.SceneNew(), assets.ManagerNew());
+}
+
+fn OneEntityPrefab(x: float64) -> pref.Prefab {
+    let p = pref.PrefabNew("chunk");
+    pref.PrefabAdd(p, 1, "A", scene.MeshCube(), bmath.V3(x, 0.0, 0.0), 10);
+    return p;
+}
+
+// ---------------------------------------------------------------------------
+// selection
+// ---------------------------------------------------------------------------
+
+@test
+fn RectRadiusSetIsSquareAndSorted() {
+    let c = stream.StreamConfigNew(16.0, 2);
+    let ids = stream.StreamNeededIds(c, At(0.0, 0.0));
+    AssertEq(ids.Len(), 25);
+    // distance first, then cx, then cy
+    AssertEq(ids.Get(0 as int32).cx, 0);
+    AssertEq(ids.Get(0 as int32).cy, 0);
+    AssertEq(ids.Get(1 as int32).cx, -1);
+    AssertEq(ids.Get(1 as int32).cy, 0);
+    AssertEq(ids.Get(2 as int32).cx, 0);
+    AssertEq(ids.Get(2 as int32).cy, -1);
+    AssertEq(ids.Get(4 as int32).cx, 1);
+    AssertEq(ids.Get(4 as int32).cy, 0);
+    // same input -> identical order
+    let again = stream.StreamNeededIds(c, At(0.0, 0.0));
+    AssertEq(again.Get(4 as int32).cx, ids.Get(4 as int32).cx);
+}
+
+@test
+fn ChunkCoordFloorsNegativeWorldPositions() {
+    let c = stream.StreamConfigNew(16.0, 1);
+    let ids = stream.StreamNeededIds(c, At(35.0, -5.0));
+    AssertEq(ids.Get(0 as int32).cx, 2);
+    AssertEq(ids.Get(0 as int32).cy, -1);
+}
+
+@test
+fn RingRadiusSetExcludesTheCenter() {
+    let c = stream.StreamConfigNew(16.0, 2);
+    stream.StreamConfigRing(c, 1);
+    let ids = stream.StreamNeededIds(c, At(0.0, 0.0));
+    AssertEq(ids.Len(), 12);
+    var i: int64 = 0;
+    while i < ids.Len() {
+        let id = ids.Get(i as int32);
+        Assert(id.cx != 0 || id.cy != 0);
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// budgets and queue
+// ---------------------------------------------------------------------------
+
+@test
+fn LoadBudgetLimitsPerTick() {
+    let ws = Rig(2);
+    ws.cfg.max_loads = 3;
+    let t1 = stream.StreamTick(ws, At(0.0, 0.0), 0.016);
+    AssertEq(t1.loads, 3);
+    AssertEq(stream.StreamLoadedCount(ws), 3);
+    AssertEq(stream.StreamLoadingCount(ws), 22);
+    let t2 = stream.StreamTick(ws, At(0.0, 0.0), 0.016);
+    AssertEq(t2.loads, 3);
+    AssertEq(stream.StreamTotalLoads(ws), 6);
+}
+
+@test
+fn QueueIsBounded() {
+    let ws = Rig(2);
+    ws.cfg.max_queue = 5;
+    ws.cfg.max_loads = 0;
+    let t = stream.StreamTick(ws, At(0.0, 0.0), 0.016);
+    AssertEq(t.queued, 5);
+    AssertEq(t.dropped, 20);
+    AssertEq(stream.StreamLoadingCount(ws), 5);
+    AssertEq(stream.StreamLoadedCount(ws), 0);
+}
+
+@test
+fn LoadedChunkIsNotLoadedTwice() {
+    let ws = Rig(0);
+    let id = stream.ChunkId(0, 0);
+    stream.StreamTick(ws, At(0.0, 0.0), 0.1);
+    AssertEq(stream.StreamChunkState(ws, id), "loaded");
+    AssertEq(stream.StreamChunkRefs(ws, id), 1);
+    let t = stream.StreamTick(ws, At(0.0, 0.0), 0.1);
+    AssertEq(t.loads, 0);
+    AssertEq(stream.StreamTotalLoads(ws), 1);
+    AssertEq(stream.StreamChunkCount(ws), 1);
+}
+
+// ---------------------------------------------------------------------------
+// eviction and reuse
+// ---------------------------------------------------------------------------
+
+@test
+fn LeavingRadiusEvictsAfterDelayThenReloads() {
+    let ws = Rig(0);
+    let id = stream.ChunkId(0, 0);
+    stream.StreamTick(ws, At(0.0, 0.0), 0.1);
+    AssertEq(stream.StreamChunkState(ws, id), "loaded");
+
+    // evict_delay = 1: the first frame out of range is deferred
+    let t1 = stream.StreamTick(ws, At(1000.0, 0.0), 0.1);
+    AssertEq(t1.unloads, 0);
+    AssertEq(stream.StreamChunkState(ws, id), "loaded");
+
+    let t2 = stream.StreamTick(ws, At(1000.0, 0.0), 0.1);
+    AssertEq(t2.unloads, 1);
+    AssertEq(stream.StreamChunkState(ws, id), "evicted");
+    AssertEq(stream.StreamTotalUnloads(ws), 1);
+
+    let t3 = stream.StreamTick(ws, At(0.0, 0.0), 0.1);
+    AssertEq(t3.loads, 1);
+    AssertEq(stream.StreamChunkState(ws, id), "loaded");
+}
+
+@test
+fn UnloadBudgetLimitsPerTick() {
+    let ws = Rig(1);
+    ws.cfg.max_loads = 32;
+    ws.cfg.max_unloads = 2;
+    ws.cfg.evict_delay = 0;
+    stream.StreamTick(ws, At(0.0, 0.0), 0.1);
+    AssertEq(stream.StreamLoadedCount(ws), 9);
+
+    ws.cfg.max_loads = 0;
+    let t = stream.StreamTick(ws, At(1000.0, 0.0), 0.1);
+    AssertEq(t.unloads, 2);
+    AssertEq(stream.StreamLoadedCount(ws), 7);
+    AssertEq(stream.StreamTotalUnloads(ws), 2);
+}
+
+// ---------------------------------------------------------------------------
+// hot reload
+// ---------------------------------------------------------------------------
+
+@test
+fn SamePathChangeMarksDirtyAndApplies() {
+    let ws = Rig(0);
+    let id = stream.ChunkId(0, 0);
+    stream.StreamSourceSet(ws, "chunks/a.yaml", OneEntityPrefab(0.0));
+    stream.StreamBind(ws, id, "chunks/a.yaml");
+    stream.StreamTick(ws, At(0.0, 0.0), 0.1);
+    AssertEq(ws.sc.entities.Len(), 1);
+    AssertEq(ws.sc.entities.Get(0 as int32).transform.position.x, 0.0);
+
+    stream.StreamSourceSet(ws, "chunks/a.yaml", OneEntityPrefab(5.0));
+    AssertEq(stream.StreamDirtyCount(ws), 1);
+    AssertEq(stream.StreamChunkDirty(ws, id), true);
+    let dirty = stream.StreamDirtyIds(ws);
+    AssertEq(dirty.Len(), 1);
+    AssertEq(dirty.Get(0 as int32).cx, 0);
+
+    let t = stream.StreamTick(ws, At(0.0, 0.0), 0.1);
+    AssertEq(t.applies, 1);
+    AssertEq(t.modified, 1);
+    AssertEq(stream.StreamDirtyCount(ws), 0);
+    AssertEq(stream.StreamTotalApplies(ws), 1);
+    AssertEq(ws.sc.entities.Get(0 as int32).transform.position.x, 5.0);
+}
+
+// ---------------------------------------------------------------------------
+// determinism
+// ---------------------------------------------------------------------------
+
+fn Scenario() -> string {
+    let ws = Rig(2);
+    ws.cfg.max_loads = 3;
+    ws.cfg.max_unloads = 2;
+    stream.StreamSourceSet(ws, "a", OneEntityPrefab(0.0));
+    stream.StreamBind(ws, stream.ChunkId(0, 0), "a");
+    stream.StreamBind(ws, stream.ChunkId(1, 0), "a");
+    var i: int64 = 0;
+    while i < 6 {
+        stream.StreamTick(ws, At(5.0, 5.0), 0.016);
+        i += 1;
+    }
+    i = 0;
+    while i < 3 {
+        stream.StreamTick(ws, At(500.0, 500.0), 0.016);
+        i += 1;
+    }
+    return stream.StreamStats(ws);
+}
+
+@test
+fn TwoRunsAreIdentical() {
+    AssertEq(Scenario(), Scenario());
+}
+
+@test
+fn TeleportReplacesAFullFrontierInTheSameTick() {
+    let ws=Rig(1);
+    ws.cfg.max_queue=2;ws.cfg.max_loads=0;
+    let first=stream.StreamTickGrid(ws,0,0);
+    AssertEq(first.queued,2);AssertEq(first.dropped,7);
+    let jump=stream.StreamTickGrid(ws,500,-500);
+    AssertEq(jump.cancelled,2);AssertEq(jump.queued,2);
+    AssertEq(ws.queue.Get(0).cx,500);AssertEq(ws.queue.Get(0).cy,-500);
+    AssertEq(ws.queue.Get(1).cx,499);AssertEq(ws.queue.Get(1).cy,-500);
+    AssertEq(stream.StreamChunkCount(ws),2);
+    ws.cfg.max_loads=1;
+    stream.StreamTickGrid(ws,499,-500);
+    AssertEq(stream.StreamChunkState(ws,stream.ChunkId(499,-500)),"loaded");
+}
+
+@test
+fn ResidentAndTransferLimitsDelayAJumpWithoutLeakingEntities() {
+    let ws=Rig(0);
+    ws.cfg.max_resident_chunks=1;ws.cfg.max_resident_bytes=128;
+    ws.cfg.max_load_bytes=128;ws.cfg.max_unload_bytes=128;
+    let a=stream.ChunkId(0,0);let b=stream.ChunkId(1,0);
+    let p=OneEntityPrefab(1.0);
+    AssertEq(stream.StreamSourceSetSized(ws,"tile",p,128),1);
+    stream.StreamBind(ws,a,"tile");stream.StreamBind(ws,b,"tile");
+    let first=stream.StreamTickGrid(ws,0,0);
+    AssertEq(first.load_bytes,128);AssertEq(first.resident_chunks,1);
+    let edge=stream.StreamTickGrid(ws,1,0);
+    AssertEq(edge.blocked,1);AssertEq(edge.unloads,0);
+    let back=stream.StreamTickGrid(ws,0,0);
+    AssertEq(back.loads,0);AssertEq(back.cancelled,1);AssertEq(back.unloads,0);
+    stream.StreamTickGrid(ws,1,0);
+    let jump=stream.StreamTickGrid(ws,1,0);
+    AssertEq(jump.load_bytes,128);AssertEq(jump.unload_bytes,128);
+    AssertEq(jump.resident_bytes,128);AssertEq(ws.sc.entities.Len(),1);
+    AssertEq(stream.StreamChunkState(ws,a),"evicted");
+    AssertEq(stream.StreamChunkState(ws,b),"loaded");
+}
+
+@test
+fn BytesLimitThroughputIndependentlyOfChunkCount() {
+    let ws=Rig(1);ws.cfg.evict_delay=0;
+    ws.cfg.max_resident_chunks=5;ws.cfg.max_resident_bytes=192;
+    ws.cfg.max_load_bytes=128;ws.cfg.max_unload_bytes=64;
+    let first=stream.StreamTickGrid(ws,0,0);
+    AssertEq(first.loads,2);AssertEq(first.load_bytes,128);
+    let full=stream.StreamTickGrid(ws,0,0);
+    AssertEq(full.resident_chunks,3);AssertEq(full.resident_bytes,192);
+    AssertEq(full.blocked,6);
+    let jump=stream.StreamTickGrid(ws,40,0);
+    AssertEq(jump.unloads,1);AssertEq(jump.unload_bytes,64);
+    AssertEq(jump.loads,1);AssertEq(jump.resident_bytes,192);
+    AssertEq(stream.StreamChunkState(ws,stream.ChunkId(40,0)),"loaded");
+    AssertEq(stream.StreamChunkState(ws,stream.ChunkId(-1,0)),"evicted");
+}
+
+@test
+fn RejectedReloadPreservesLiveContentUntilItFits() {
+    let ws=Rig(0);
+    ws.cfg.max_resident_bytes=128;
+    let id=stream.ChunkId(0,0);
+    stream.StreamBind(ws,id,"tile");
+    stream.StreamSourceSetSized(ws,"tile",OneEntityPrefab(1.0),80);
+    stream.StreamTickGrid(ws,0,0);
+    AssertEq(stream.StreamSourceSetSized(ws,"tile",OneEntityPrefab(2.0),0),0);
+    AssertEq(stream.StreamSourceVersion(ws,"tile"),1);
+    stream.StreamSourceSetSized(ws,"tile",OneEntityPrefab(3.0),144);
+    let blocked=stream.StreamTickGrid(ws,0,0);
+    AssertEq(blocked.rejected,1);AssertEq(blocked.applies,0);
+    AssertEq(blocked.resident_bytes,80);Assert(stream.StreamChunkDirty(ws,id));
+    AssertEq(ws.sc.entities.Get(0).transform.position.x,1.0);
+    ws.cfg.max_resident_bytes=144;
+    let applied=stream.StreamTickGrid(ws,0,0);
+    AssertEq(applied.applies,1);AssertEq(applied.load_bytes,144);
+    AssertEq(applied.unload_bytes,80);AssertEq(applied.resident_bytes,144);
+    AssertEq(ws.sc.entities.Get(0).transform.position.x,3.0);
+}
+
+@test
+fn InvalidGridAndRadiusFailBeforeAdvancingTheClock() {
+    let ws=Rig(0);
+    stream.StreamTickGrid(ws,0,0);
+    Assert(stream.StreamTickGrid(ws,1000000001,0).error!="");
+    ws.cfg.radius=1000000000;
+    AssertEq(stream.StreamTickGrid(ws,1,0).rejected,1);
+    ws.cfg.radius=0;ws.cfg.chunk_size=0.0;
+    Assert(stream.StreamTick(ws,At(1.0,1.0),0.0).error!="");
+    AssertEq(ws.frame,1);AssertEq(ws.resident_chunks,1);
+    AssertEq(stream.StreamChunkState(ws,stream.ChunkId(0,0)),"loaded");
+}
+
+@test
+fn TravellingAnonymousMetadataIsBounded() {
+    let ws=Rig(0);ws.cfg.evict_delay=0;ws.cfg.max_resident_chunks=1;
+    var i:int64=0;
+    while i<36 {
+        let report=stream.StreamTickGrid(ws,i,-i);
+        AssertEq(report.resident_chunks,1);
+        AssertEq(report.resident_bytes,64);
+        Assert(stream.StreamChunkCount(ws)<=2);
+        i+=1;
+    }
+    AssertEq(ws.total_loads,36);AssertEq(ws.total_unloads,35);
+}
+
+@test
+fn TransferCreditSurvivesSmallerBudgetsAndZeroPauses() {
+    let ws=Rig(0);
+    ws.cfg.max_resident_chunks=1;ws.cfg.max_resident_bytes=128;
+    ws.cfg.evict_delay=0;
+    let a=stream.ChunkId(0,0);
+    Assert(stream.StreamBind(ws,a,"tile"));
+    stream.StreamSourceSetSized(ws,"tile",OneEntityPrefab(1.0),128);
+    ws.cfg.max_load_bytes=48;
+    let start=stream.StreamTickGrid(ws,0,0);
+    AssertEq(start.load_bytes,48);AssertEq(start.loads,0);AssertEq(start.rejected,0);
+    AssertEq(start.queued,1);AssertEq(ws.sc.entities.Len(),0);
+    ws.cfg.max_load_bytes=0;
+    let pause=stream.StreamTickGrid(ws,0,0);
+    AssertEq(pause.load_bytes,0);AssertEq(pause.blocked,1);
+    ws.cfg.max_load_bytes=80;
+    let ready=stream.StreamTickGrid(ws,0,0);
+    AssertEq(ready.load_bytes,80);AssertEq(ready.loads,1);AssertEq(ws.sc.entities.Len(),1);
+    ws.cfg.max_unload_bytes=64;
+    let out=stream.StreamTickGrid(ws,1,0);
+    AssertEq(out.unload_bytes,64);AssertEq(out.unloads,0);
+    AssertEq(out.resident_bytes,128);AssertEq(ws.sc.entities.Len(),1);
+    ws.cfg.max_unload_bytes=0;
+    let stalled=stream.StreamTickGrid(ws,1,0);
+    AssertEq(stalled.unload_bytes,0);AssertEq(stalled.loads,0);
+    ws.cfg.max_unload_bytes=64;
+    let done=stream.StreamTickGrid(ws,1,0);
+    AssertEq(done.unload_bytes,64);AssertEq(done.unloads,1);AssertEq(done.loads,1);
+    AssertEq(done.resident_bytes,64);AssertEq(ws.sc.entities.Len(),0);
+}
+
+@test
+fn CameraReturnCancelsPartialEvictionAndTeleportCancelsPartialLoad() {
+    let ws=Rig(0);ws.cfg.evict_delay=0;ws.cfg.max_resident_chunks=1;
+    ws.cfg.max_load_bytes=32;
+    stream.StreamTickGrid(ws,0,0);
+    let jump=stream.StreamTickGrid(ws,1,0);
+    AssertEq(jump.cancelled,1);AssertEq(jump.loads,0);
+    AssertEq(stream.StreamTickGrid(ws,0,0).loads,0);
+    AssertEq(stream.StreamTickGrid(ws,0,0).loads,1);
+    ws.cfg.max_unload_bytes=32;
+    AssertEq(stream.StreamTickGrid(ws,1,0).unloads,0);
+    let back=stream.StreamTickGrid(ws,0,0);
+    AssertEq(back.loads,0);AssertEq(back.resident_bytes,64);
+    AssertEq(stream.StreamTickGrid(ws,1,0).unloads,0);
+    AssertEq(stream.StreamTickGrid(ws,1,0).unloads,1);
+}
+
+@test
+fn UnpublishedBindingWaitsWithoutConsumingAQueueSlotOrDespawning() {
+    let ws=Rig(0);let id=stream.ChunkId(0,0);
+    Assert(stream.StreamBind(ws,id,"first"));
+    let wait=stream.StreamTickGrid(ws,0,0);
+    AssertEq(wait.waiting,1);AssertEq(wait.queued,0);AssertEq(wait.loads,0);
+    AssertEq(stream.StreamChunkState(ws,id),"waiting");
+    stream.StreamSourceSetSized(ws,"first",OneEntityPrefab(1.0),100);
+    AssertEq(stream.StreamTickGrid(ws,0,0).loads,1);
+    let live=ws.sc.entities.Get(0).id;
+    Assert(stream.StreamBind(ws,id,"next"));
+    let pending=stream.StreamTickGrid(ws,0,0);
+    AssertEq(pending.waiting,1);AssertEq(pending.applies,0);AssertEq(pending.resident_bytes,100);
+    Assert(stream.StreamChunkDirty(ws,id));AssertEq(ws.sc.entities.Get(0).transform.position.x,1.0);
+    ws.cfg.max_load_bytes=60;ws.cfg.max_unload_bytes=50;
+    stream.StreamSourceSetSized(ws,"next",OneEntityPrefab(2.0),120);
+    let partial=stream.StreamTickGrid(ws,0,0);
+    AssertEq(partial.applies,0);AssertEq(partial.load_bytes,60);AssertEq(partial.unload_bytes,50);
+    AssertEq(ws.sc.entities.Get(0).transform.position.x,1.0);
+    ws.cfg.max_load_bytes=0;
+    AssertEq(stream.StreamTickGrid(ws,0,0).unload_bytes,0);
+    ws.cfg.max_load_bytes=60;
+    // A new publication invalidates the credits for the superseded version.
+    stream.StreamSourceSetSized(ws,"next",OneEntityPrefab(3.0),90);
+    AssertEq(stream.StreamTickGrid(ws,0,0).applies,0);
+    let applied=stream.StreamTickGrid(ws,0,0);
+    AssertEq(applied.applies,1);AssertEq(applied.load_bytes,30);AssertEq(applied.unload_bytes,50);
+    AssertEq(applied.resident_bytes,90);AssertEq(ws.sc.entities.Get(0).id,live);
+    AssertEq(ws.sc.entities.Get(0).transform.position.x,3.0);
+    Assert(!stream.StreamChunkDirty(ws,id));
+}
+
+@test
+fn AnonymousPathsCannotPublishToUnboundChunks() {
+    let ws=Rig(0);let p=OneEntityPrefab(1.0);
+    AssertEq(stream.StreamSourceSetSized(ws,"",p,32),0);
+    AssertEq(stream.StreamSourceSet(ws,"  ",p),0);
+    Assert(!stream.StreamBind(ws,stream.ChunkId(0,0),""));
+    AssertEq(ws.sources.Len(),0);AssertEq(ws.chunks.Len(),0);
+    let tk=stream.StreamTickGrid(ws,0,0);
+    AssertEq(tk.resident_bytes,64);AssertEq(ws.sc.entities.Len(),0);
+}
+
+@test
+fn TheViewAndSchedulerClipToTheSameInclusiveWorldBounds() {
+    let ws=Rig(1);ws.cfg.max_loads=9;
+    let ids=stream.StreamNeededIds(ws.cfg,At(10000000005.0,-10000000000.0));
+    AssertEq(ids.Len(),4);
+    AssertEq(ids.Get(0).cx,1000000000);AssertEq(ids.Get(0).cy,-1000000000);
+    Assert(!stream.StreamBind(ws,stream.ChunkId(1000000001,0),"beyond"));
+    Assert(!stream.StreamBind(ws,stream.ChunkId(0,-1000000001),"beyond"));
+    let edge=stream.StreamTickGrid(ws,1000000000,-1000000000);
+    AssertEq(edge.loads,4);AssertEq(stream.StreamChunkCount(ws),4);
+    var i:int32=0;
+    while i<ids.Len() {
+        AssertEq(stream.StreamChunkState(ws,ids.Get(i)),"loaded");
+        i+=1;
+    }
+}

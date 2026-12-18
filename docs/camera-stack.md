@@ -1,6 +1,6 @@
 # camera_stack — URP 风格相机栈（纯 Wang）
 
-文件：`src/render/camera_stack.wang` / `tests/camera_stack.test.wang`。本车道仅新建这三个文件之一组，未改 `interface-lock.md`、`engine_frame.wang`、`gpu_*.wang`、`scene.wang`、`post.wang`、`virtual_camera.wang`。新增 API 不修改任何已冻结签名，故无需更新接口锁；若整合者要冻结本节，需由整合者写入公共契约。
+文件：`src/render/CameraStack.wang` / `tests/CameraStack.test.wang`。本车道仅新建这三个文件之一组，未改 `interface-lock.md`、`EngineFrame.wang`、`gpu_*.wang`、`Scene.wang`、`Post.wang`、`VirtualCamera.wang`。新增 API 不修改任何已冻结签名，故无需更新接口锁；若整合者要冻结本节，需由整合者写入公共契约。
 
 状态：`[implemented]`（solid + none 合成）；skybox `[blocked]`：无天空盒采样源，显式报错不静默降级。
 
@@ -28,10 +28,10 @@
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src/render/camera_stack.wang
-& $w check tests/camera_stack.test.wang
-& $w test tests/camera_stack.test.wang -j 1 -v
-& $w test tests/camera_stack.test.wang -j 1 --native
+& $w check src/render/CameraStack.wang
+& $w check tests/CameraStack.test.wang
+& $w test tests/CameraStack.test.wang -j 1 -v
+& $w test tests/CameraStack.test.wang -j 1 --native
 ```
 
 - `check`：`ok: 13 module(s), 295 function(s), 31 struct(s)`（模块）/ `ok: 14 module(s), 306 function(s), 31 struct(s)`（测试）。

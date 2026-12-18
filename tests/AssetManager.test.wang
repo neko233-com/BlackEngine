@@ -1,0 +1,157 @@
+import "../src/assets/Manager.wang" as mgr;
+
+@Version("1")
+
+@test
+fn RefcountSurvivesUntilLastRelease() {
+    let m = mgr.ManagerNew();
+    let h = mgr.ManagerLoad(m, "tex.png", true, 1024);
+    AssertEq(mgr.ManagerRefs(m, h), 1);
+    mgr.ManagerAcquire(m, h);
+    mgr.ManagerAcquire(m, h);
+    AssertEq(mgr.ManagerRefs(m, h), 3);
+    mgr.ManagerRelease(m, h);
+    mgr.ManagerRelease(m, h);
+    AssertEq(mgr.ManagerRefs(m, h), 1);
+    AssertEq(mgr.ManagerIsLoaded(m, h), true);
+    mgr.ManagerRelease(m, h);
+    AssertEq(mgr.ManagerRefs(m, h), 0);
+    AssertEq(mgr.ManagerIsLoaded(m, h), false);
+}
+
+@test
+fn SecondLoadSamePathDoesNotReadDisk() {
+    let m = mgr.ManagerNew();
+    let h1 = mgr.ManagerLoad(m, "atlas.png", true, 2048);
+    let h2 = mgr.ManagerLoad(m, "atlas.png", true, 2048);
+    AssertEq(h1, h2);
+    AssertEq(mgr.ManagerDiskReads(m), 1);
+}
+
+@test
+fn MissingPathReturnsErrorNotPanic() {
+    let m = mgr.ManagerNew();
+    let h = mgr.ManagerLoad(m, "does-not-exist.png", false, 0);
+    AssertEq(mgr.ManagerIsLoaded(m, h), false);
+    let err = mgr.ManagerError(m, h);
+    AssertEq(err.Len() > 0, true);
+    AssertEq(err.Substr(0 as int32, 8), "missing:");
+}
+
+@test
+fn ReleasedAssetReloadsOnNextAcquire() {
+    let m = mgr.ManagerNew();
+    let h = mgr.ManagerLoad(m, "model.wang", true, 4096);
+    mgr.ManagerRelease(m, h);
+    AssertEq(mgr.ManagerIsLoaded(m, h), false);
+    let before = mgr.ManagerDiskReads(m);
+    let h2 = mgr.ManagerLoad(m, "model.wang", true, 4096);
+    AssertEq(h2, h);
+    AssertEq(mgr.ManagerIsLoaded(m, h), true);
+    AssertEq(mgr.ManagerDiskReads(m) - before, 1);
+}
+
+@test
+fn PathIndexHitsAndGenerations() {
+    let m = mgr.ManagerNew();
+    let a = mgr.ManagerLoad(m, "a.png", true, 100);
+    let b = mgr.ManagerLoad(m, "b.png", true, 200);
+    AssertEq(mgr.ManagerLookup(m, "a.png"), a);
+    AssertEq(mgr.ManagerLookup(m, "b.png"), b);
+    AssertEq(mgr.ManagerLookup(m, "none.png"), -1);
+    let again = mgr.ManagerLoad(m, "a.png", true, 100);
+    AssertEq(again, a);
+    AssertEq(mgr.ManagerHits(m), 1);
+    AssertEq(mgr.ManagerMisses(m), 2);
+    AssertEq(mgr.ManagerDiskReads(m), 2);
+    AssertEq(mgr.ManagerGeneration(m, a), 1);
+    AssertEq(mgr.ManagerPresent(m, a), true);
+}
+
+@test
+fn AsyncRequestsArePriorityDedupedAndExplicit() {
+    let m = mgr.ManagerNew();
+    let r1 = mgr.ManagerRequestAsync(m, "a.png", 1);
+    let r2 = mgr.ManagerRequestAsync(m, "b.png", 5);
+    let r3 = mgr.ManagerRequestAsync(m, "a.png", 9);
+    AssertEq(r3, r1);
+    AssertEq(mgr.ManagerPendingCount(m), 2);
+    AssertEq(mgr.ManagerNextRequest(m), r2);
+    Assert(mgr.ManagerCompleteAsync(m, r2, true, 120, 1000, 555));
+    AssertEq(mgr.ManagerRequestState(m, r2), "done");
+    let hb = mgr.ManagerRequestHandle(m, r2);
+    AssertEq(hb, mgr.ManagerLookup(m, "b.png"));
+    AssertEq(mgr.ManagerRefs(m, hb), 1);
+    AssertEq(mgr.ManagerGeneration(m, hb), 1);
+    AssertEq(mgr.ManagerStamp(m, hb), 1000);
+    AssertEq(mgr.ManagerHash(m, hb), 555);
+    AssertEq(mgr.ManagerNextRequest(m), r1);
+    Assert(mgr.ManagerCancelAsync(m, r1));
+    AssertEq(mgr.ManagerRequestState(m, r1), "cancelled");
+    AssertEq(mgr.ManagerPendingCount(m), 0);
+    Assert(!mgr.ManagerCompleteAsync(m, r1, true, 1, 1, 1));
+    let r4 = mgr.ManagerRequestAsync(m, "c.png", 0);
+    Assert(mgr.ManagerFailAsync(m, r4, "http 500"));
+    AssertEq(mgr.ManagerRequestState(m, r4), "failed");
+    AssertEq(mgr.ManagerRequestError(m, r4), "http 500");
+    AssertEq(mgr.ManagerRequestHandle(m, r4), -1);
+    let r5 = mgr.ManagerRequestAsync(m, "b.png", 0);
+    AssertEq(mgr.ManagerRequestState(m, r5), "done");
+    AssertEq(mgr.ManagerRequestHandle(m, r5), hb);
+    AssertEq(mgr.ManagerRefs(m, hb), 2);
+    let r6 = mgr.ManagerRequestAsync(m, "missing.png", 0);
+    Assert(!mgr.ManagerCompleteAsync(m, r6, false, 0, 0, 0));
+    AssertEq(mgr.ManagerRequestState(m, r6), "failed");
+    AssertEq(mgr.ManagerRequestError(m, r6), "missing: missing.png");
+    AssertEq(mgr.ManagerEventCount(m), 4);
+    AssertEq(mgr.ManagerEvent(m, 0).kind, "loaded");
+    AssertEq(mgr.ManagerEvent(m, 1).kind, "cancelled");
+}
+
+@test
+fn WatcherPollReloadsContentWithoutBreakingHandles() {
+    let m = mgr.ManagerNew();
+    let h = mgr.ManagerLoad(m, "hero.png", true, 10);
+    let gen = mgr.ManagerGeneration(m, h);
+    mgr.ManagerWatch(m, "hero.png", true, 10, 100, 555);
+    Assert(mgr.ManagerWatched(m, h));
+    AssertEq(mgr.ManagerPoll(m, "hero.png", true, 10, 100, 555), 0);
+    AssertEq(mgr.ManagerPoll(m, "hero.png", true, 10, 101, 555), 0);
+    AssertEq(mgr.ManagerStamp(m, h), 101);
+    AssertEq(mgr.ManagerPoll(m, "hero.png", true, 12, 102, 999), 1);
+    Assert(mgr.ManagerIsLoaded(m, h));
+    AssertEq(mgr.ManagerRefs(m, h), 1);
+    AssertEq(mgr.ManagerGeneration(m, h), gen + 1);
+    AssertEq(mgr.ManagerHash(m, h), 999);
+    AssertEq(mgr.ManagerReloadCount(m), 1);
+    AssertEq(mgr.ManagerPoll(m, "hero.png", false, 0, 103, 0), 2);
+    Assert(!mgr.ManagerIsLoaded(m, h));
+    AssertEq(mgr.ManagerError(m, h), "missing: hero.png");
+    AssertEq(mgr.ManagerGeneration(m, h), gen + 2);
+    AssertEq(mgr.ManagerPoll(m, "hero.png", true, 14, 104, 1001), 3);
+    Assert(mgr.ManagerIsLoaded(m, h));
+    AssertEq(mgr.ManagerError(m, h), "");
+    AssertEq(mgr.ManagerGeneration(m, h), gen + 3);
+    AssertEq(mgr.ManagerReloadCount(m), 3);
+    AssertEq(mgr.ManagerPoll(m, "unknown.png", true, 1, 1, 1), -1);
+    AssertEq(mgr.ManagerWatchCount(m), 1);
+    mgr.ManagerWatch(m, "other.png", true, 1, 1, 2);
+    AssertEq(mgr.ManagerWatchCount(m), 2);
+    AssertEq(mgr.ManagerPoll(m, "other.png", true, 2, 3, 4), 1);
+    AssertEq(mgr.ManagerEventCount(m), 4);
+    AssertEq(mgr.ManagerEvent(m, 0).kind, "changed");
+    AssertEq(mgr.ManagerEvent(m, 0).path, "hero.png");
+}
+
+@test
+fn WatcherDetectsSameSizeSameStampContentChange() {
+    let m = mgr.ManagerNew();
+    let h = mgr.ManagerLoad(m, "same.png", true, 16);
+    mgr.ManagerWatch(m, "same.png", true, 16, 500, 111);
+    AssertEq(mgr.ManagerPoll(m, "same.png", true, 16, 500, 111), 0);
+    AssertEq(mgr.ManagerPoll(m, "same.png", true, 16, 500, 222), 1);
+    AssertEq(mgr.ManagerGeneration(m, h), 2);
+    AssertEq(mgr.ManagerHash(m, h), 222);
+    AssertEq(mgr.ManagerRefs(m, h), 1);
+    AssertEq(mgr.ManagerReloadCount(m), 1);
+}

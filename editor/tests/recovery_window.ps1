@@ -19,7 +19,7 @@ try {
     [IO.File]::WriteAllText("$proj/.editor-disposable",'yes')
     $paths=@("$proj/assets/main.scene","$proj/game.settings.json")
     $original=(Get-FileHash -LiteralPath $paths).Hash -join ','
-    $null=Invoke-BeProcess $wang @('build-bin','tests/recovery_window.wang','--backend','native','--no-plugins','-o',"$out/bin") 300 -SlotWaitSeconds 30
+    $null=Invoke-BeProcess $wang @('build-bin','tests/RecoveryWindow.wang','--backend','native','--no-plugins','-o',"$out/bin") 300 -SlotWaitSeconds 30
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/local").FullName
     [void][IO.Directory]::CreateDirectory("$out/bin/fonts")
     foreach($face in (Get-Content "$fonts/manifest.json" -Raw | ConvertFrom-Json)){

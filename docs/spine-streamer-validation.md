@@ -2,7 +2,7 @@
 
 ## 边界与版权
 
-- 本验证**只使用确定性程序化 fixture**：`src/lib/spine_streamer_probe.wang` 内的手写
+- 本验证**只使用确定性程序化 fixture**：`src/lib/SpineStreamerProbe.wang` 内的手写
   Spine 4.3 JSON 字符串 + 自建骨骼/附件/关键帧数据。仓库里没有、也不 vendored 任何
   Spine 官方美术资源（`.json`/`.atlas`/`.png` 导出物）或运行时 SDK。
 - 官方 Spine 美术与 runtime（C/C++/C# 专有 SDK）受版权保护，本机也不存在；
@@ -27,8 +27,8 @@
 ### 为什么没有直接调用 spine43 的 `state_sample` / `render` / `world_matrix`
 
 当前本机 debug 编译器的 AOT 后端缺少 `Math.Floor` / `Math.Abs` / `Math.Cos` /
-`Math.Sin` / `List.Join` / `Fs.Exists` 等内建能力（已实测：`spine43.test.wang`
-与 `core_math.test.wang` 在该编译器下同样报 `unsupported`）。为让本车道双端全绿：
+`Math.Sin` / `List.Join` / `Fs.Exists` 等内建能力（已实测：`Spine43.test.wang`
+与 `CoreMath.test.wang` 在该编译器下同样报 `unsupported`）。为让本车道双端全绿：
 
 - 角度三角函数用 16 项 Taylor 级数 + 整数减法减角，只依赖 `+ - * /`，双端逐位一致；
 - 世界矩阵由本地 `StreamerAffine` 显式合成，不经过 `spine.world_matrix`；
@@ -36,7 +36,7 @@
 - PNG 写入用分块 hex 字符串 + `fs.write_bytes`，不经过 `image_io.save_png`
   （避免 `List.Join`）；PNG 校验直接读 `fs.read_bytes`，不经过 `vv.verify`（避免 `Fs.Exists`）。
 
-`spine43.wang` 保持只读，未改动。它解析出的 `Skeleton/Animation/Channel/Key`
+`Spine43.wang` 保持只读，未改动。它解析出的 `Skeleton/Animation/Channel/Key`
 数据模型仍被本模块复用，所以「Spine 4.3 JSON 子集 + track/关键帧」语义不变。
 
 ### spine43 的能力边界（沿用其文档）
@@ -63,9 +63,9 @@
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\lib\spine_streamer_probe.wang
-& $w test tests\spine_streamer.test.wang -j 1
-& $w test tests\spine_streamer.test.wang -j 1 --native -v
+& $w check src\lib\SpineStreamerProbe.wang
+& $w test tests\SpineStreamer.test.wang -j 1
+& $w test tests\SpineStreamer.test.wang -j 1 --native -v
 ```
 
 `check`：`ok: 5 module(s), 153 function(s), 30 struct(s)`。

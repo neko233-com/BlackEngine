@@ -24,7 +24,7 @@ try {
     # Hit the actual 128-row limit including parents. A second parent and a
     # legacy button interrupt the first group before its final, executable item.
     $source=@'
-import "toolbar_api.wang" as ui;
+import "ToolbarApi.wang" as ui;
 fn main(){
     ui.Dropdown("review","green","Review","审查","top");
     var i:int64=0;
@@ -38,13 +38,13 @@ fn main(){
     ui.Item("review","report","gold","Run","Final checklist","最终报告");
 }
 '@
-    [IO.File]::WriteAllText("$project/Editor/toolbar.wang",$source)
+    [IO.File]::WriteAllText("$project/Editor/Toolbar.wang",$source)
     & "$Engine/tools/editor-tool.ps1" -Project $project -Command Register
     $catalog="$project/Editor/toolbar.beui"
     if ([IO.File]::ReadAllLines($catalog).Length -ne 129) {throw 'Expected 128 registered rows'}
     $guarded=@($catalog,"$project/assets/main.scene","$project/game.settings.json","$project/player.settings.json")
     $before=(Get-FileHash -LiteralPath $guarded).Hash -join ':'
-    Invoke-BeProcess $Wang @('build-bin','tests/toolbar_groups.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $Wang @('build-bin','tests/ToolbarGroups.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/profile").FullName
     & "$out/bin/BlackEngine-Editor.exe" $project $Engine $out | Tee-Object -FilePath "$out/test.log"

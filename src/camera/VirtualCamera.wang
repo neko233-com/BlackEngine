@@ -1,0 +1,443 @@
+// BlackEngine camera framework - VirtualCamera + CameraBrain (Cinemachine-style).
+//
+// Contract: docs/interface-lock.md section 4.5 (appended), docs/virtual-camera.md.
+//
+// Model:
+//   VirtualCamera  a pure-data component: follow target, look-at target, offset,
+//                  per-axis damping, dead zone, lens, impulse. No wall clock, no
+//                  random source: VcamTick(v, dt) is a function of (state, dt).
+//   CameraBrain    owns a list of virtual cameras, picks the highest-priority
+//                  active one, and blends the previous shot into the new one.
+//   Shot           the resolved output (position/look/up/lens) the renderer eats.
+//
+// Memory: classes are heap nodes reused across frames; ticking allocates no
+// lists and no per-frame objects. Damping is the classic critically damped
+// SmoothDamp, so behavior is frame-rate independent and deterministic.
+
+import "../core/Bmath.wang" as bmath;
+import "../core/Scene.wang" as scene;
+
+@Version("1")
+
+// Resolved camera output. Value type: copied, never heap-allocated per frame.
+pub class Shot {
+    position: bmath.Vec3;
+    look: bmath.Vec3;
+    up: bmath.Vec3;
+    fov: float64;
+    near: float64;
+    far: float64;
+    ortho: bool;
+    ortho_size: float64;
+}
+
+// One scalar critically damped spring step result.
+pub class Damp1 {
+    value: float64;
+    velocity: float64;
+}
+
+pub class VirtualCamera {
+    id: int64;
+    name: string;
+    active: bool;
+    priority: int64;
+    // targets
+    follow: bmath.Vec3;
+    look_at: bmath.Vec3;
+    has_follow: bool;
+    has_look: bool;
+    offset: bmath.Vec3;
+    aim_offset: bmath.Vec3;
+    // state
+    pos: bmath.Vec3;
+    look: bmath.Vec3;
+    vel_pos: bmath.Vec3;
+    vel_look: bmath.Vec3;
+    // framing
+    damping: bmath.Vec3;
+    dead_w: float64;
+    dead_h: float64;
+    // lens
+    fov: float64;
+    near: float64;
+    far: float64;
+    ortho: bool;
+    ortho_size: float64;
+    // impulse (additive shake, decays every tick)
+    impulse: bmath.Vec3;
+    impulse_decay: float64;
+}
+
+pub class CameraBrain {
+    vcams: List<VirtualCamera>;
+    active_id: int64;
+    out: Shot;
+    prev: Shot;
+    has_out: bool;
+    has_prev: bool;
+    blend_time: float64;
+    blend_elapsed: float64;
+    blend_style: string; // linear | ease_in | ease_out | smooth
+    switches: int64;
+}
+
+// ---------------------------------------------------------------------------
+// scalar helpers
+// ---------------------------------------------------------------------------
+
+fn Maxf(a: float64, b: float64) -> float64 {
+    if a > b { return a; }
+    return b;
+}
+
+fn Absf(a: float64) -> float64 {
+    if a < 0.0 { return -a; }
+    return a;
+}
+
+// Critically damped spring (Game Programming Gems 4). No exp() needed: the
+// exponential is approximated by a 3rd-order rational term, stable for any dt.
+pub fn SmoothDamp(current: float64, target: float64, velocity: float64, smooth_time: float64, dt: float64) -> Damp1 {
+    if smooth_time <= 0.0 {
+        return new Damp1 { value: target, velocity: 0.0 };
+    }
+    let st = Maxf(0.0001, smooth_time);
+    let omega = 2.0 / st;
+    let x = omega * dt;
+    let x2 = x * x;
+    let exp_term = 1.0 / (1.0 + x + 0.48 * x2 + 0.235 * x2 * x);
+    let change = current - target;
+    let temp = (velocity + omega * change) * dt;
+    let new_vel = (velocity - omega * temp) * exp_term;
+    let out = target + (change + temp) * exp_term;
+    return new Damp1 { value: out, velocity: new_vel };
+}
+
+// Dead-zone axis: inside the band the camera holds; outside it follows so the
+// target sits exactly on the band edge.
+fn DeadZoneAxis(cur: float64, target: float64, dead: float64) -> float64 {
+    let d = target - cur;
+    if d > dead { return target - dead; }
+    if d < -dead { return target + dead; }
+    return cur;
+}
+
+fn Zero3() -> bmath.Vec3 {
+    return bmath.V3(0.0, 0.0, 0.0);
+}
+
+// ---------------------------------------------------------------------------
+// VirtualCamera
+// ---------------------------------------------------------------------------
+
+pub fn VcamNew(id: int64, name: string) -> VirtualCamera {
+    return new VirtualCamera {
+        id: id,
+        name: name,
+        active: true,
+        priority: 0,
+        follow: Zero3(),
+        look_at: Zero3(),
+        has_follow: false,
+        has_look: false,
+        offset: Zero3(),
+        aim_offset: Zero3(),
+        pos: Zero3(),
+        look: Zero3(),
+        vel_pos: Zero3(),
+        vel_look: Zero3(),
+        damping: bmath.V3(0.2, 0.2, 0.2),
+        dead_w: 0.0,
+        dead_h: 0.0,
+        fov: 60.0,
+        near: 0.1,
+        far: 1000.0,
+        ortho: false,
+        ortho_size: 5.0,
+        impulse: Zero3(),
+        impulse_decay: 2.0,
+    };
+}
+
+pub fn VcamSetFollow(v: VirtualCamera, p: bmath.Vec3) {
+    v.follow = p;
+    v.has_follow = true;
+}
+
+pub fn VcamSetLookAt(v: VirtualCamera, p: bmath.Vec3) {
+    v.look_at = p;
+    v.has_look = true;
+}
+
+pub fn VcamSetOffset(v: VirtualCamera, p: bmath.Vec3) {
+    v.offset = p;
+}
+
+pub fn VcamSetAimOffset(v: VirtualCamera, p: bmath.Vec3) {
+    v.aim_offset = p;
+}
+
+pub fn VcamSetDamping(v: VirtualCamera, x: float64, y: float64, z: float64) {
+    v.damping = bmath.V3(x, y, z);
+}
+
+pub fn VcamSetDeadZone(v: VirtualCamera, w: float64, h: float64) {
+    v.dead_w = w;
+    v.dead_h = h;
+}
+
+pub fn VcamSetPriority(v: VirtualCamera, p: int64) {
+    v.priority = p;
+}
+
+pub fn VcamSetActive(v: VirtualCamera, on: bool) {
+    v.active = on;
+}
+
+// Jump the camera to its targets and clear spring velocity (scene load / teleport).
+pub fn VcamSnap(v: VirtualCamera) {
+    v.pos = bmath.V3Add(v.follow, v.offset);
+    v.look = bmath.V3Add(v.look_at, v.aim_offset);
+    v.vel_pos = Zero3();
+    v.vel_look = Zero3();
+}
+
+pub fn VcamAddImpulse(v: VirtualCamera, x: float64, y: float64, z: float64) {
+    v.impulse = bmath.V3Add(v.impulse, bmath.V3(x, y, z));
+}
+
+// One deterministic step. Advances follow/look springs, then decays impulse.
+pub fn VcamTick(v: VirtualCamera, dt: float64) {
+    if v.has_follow {
+        let goal = bmath.V3Add(v.follow, v.offset);
+        let dx = DeadZoneAxis(v.pos.x, goal.x, v.dead_w);
+        let dy = DeadZoneAxis(v.pos.y, goal.y, v.dead_h);
+        let dz = DeadZoneAxis(v.pos.z, goal.z, v.dead_w);
+        let sx = SmoothDamp(v.pos.x, dx, v.vel_pos.x, v.damping.x, dt);
+        let sy = SmoothDamp(v.pos.y, dy, v.vel_pos.y, v.damping.y, dt);
+        let sz = SmoothDamp(v.pos.z, dz, v.vel_pos.z, v.damping.z, dt);
+        v.pos = bmath.V3(sx.value, sy.value, sz.value);
+        v.vel_pos = bmath.V3(sx.velocity, sy.velocity, sz.velocity);
+    }
+    if v.has_look {
+        let aim = bmath.V3Add(v.look_at, v.aim_offset);
+        let lx = SmoothDamp(v.look.x, aim.x, v.vel_look.x, v.damping.x, dt);
+        let ly = SmoothDamp(v.look.y, aim.y, v.vel_look.y, v.damping.y, dt);
+        let lz = SmoothDamp(v.look.z, aim.z, v.vel_look.z, v.damping.z, dt);
+        v.look = bmath.V3(lx.value, ly.value, lz.value);
+        v.vel_look = bmath.V3(lx.velocity, ly.velocity, lz.velocity);
+    }
+    if v.impulse_decay > 0.0 && dt > 0.0 {
+        var k = 1.0 - dt * v.impulse_decay;
+        if k < 0.0 { k = 0.0; }
+        v.impulse = bmath.V3Scale(v.impulse, k);
+    }
+}
+
+// Resolve the current Shot (position includes impulse, look does not).
+pub fn VcamShot(v: VirtualCamera) -> Shot {
+    return new Shot {
+        position: bmath.V3Add(v.pos, v.impulse),
+        look: v.look,
+        up: bmath.V3(0.0, 1.0, 0.0),
+        fov: v.fov,
+        near: v.near,
+        far: v.far,
+        ortho: v.ortho,
+        ortho_size: v.ortho_size,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Shot helpers
+// ---------------------------------------------------------------------------
+
+pub fn ShotLerp(a: Shot, b: Shot, t: float64) -> Shot {
+    let k = bmath.Clampf(t, 0.0, 1.0);
+    return new Shot {
+        position: bmath.V3Lerp(a.position, b.position, k),
+        look: bmath.V3Lerp(a.look, b.look, k),
+        up: bmath.V3Norm(bmath.V3Lerp(a.up, b.up, k)),
+        fov: bmath.Lerpf(a.fov, b.fov, k),
+        near: bmath.Lerpf(a.near, b.near, k),
+        far: bmath.Lerpf(a.far, b.far, k),
+        ortho: b.ortho,
+        ortho_size: bmath.Lerpf(a.ortho_size, b.ortho_size, k),
+    };
+}
+
+// Bridge into the software renderer's camera. Ortho shots keep the perspective
+// Fields (the rasterizer is perspective-only; see docs/virtual-camera.md).
+pub fn ShotToCamera(s: Shot) -> scene.Camera {
+    return new scene.Camera {
+        position: s.position,
+        target: s.look,
+        up: s.up,
+        fov_deg: s.fov,
+        near: s.near,
+        far: s.far,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// CameraBrain
+// ---------------------------------------------------------------------------
+
+pub fn BrainNew() -> CameraBrain {
+    return new CameraBrain {
+        vcams: List.New(),
+        active_id: -1,
+        out: VcamShot(VcamNew(0, "empty")),
+        prev: VcamShot(VcamNew(0, "empty")),
+        has_out: false,
+        has_prev: false,
+        blend_time: 0.5,
+        blend_elapsed: 0.0,
+        blend_style: "smooth",
+        switches: 0,
+    };
+}
+
+pub fn BrainAdd(b: CameraBrain, v: VirtualCamera) {
+    b.vcams.Push(v);
+    if b.active_id < 0 {
+        b.active_id = v.id;
+    }
+}
+
+pub fn BrainFind(b: CameraBrain, id: int64) -> int64 {
+    var i: int64 = 0;
+    while i < b.vcams.Len() {
+        if b.vcams.Get(i as int32).id == id {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn BrainGet(b: CameraBrain, id: int64) -> VirtualCamera {
+    let i = BrainFind(b, id);
+    if i < 0 {
+        return VcamNew(-1, "missing");
+    }
+    return b.vcams.Get(i as int32);
+}
+
+// Highest-priority active camera; first one wins ties.
+fn BrainBest(b: CameraBrain) -> VirtualCamera {
+    var best = b.vcams.Get(0 as int32);
+    var i: int64 = 1;
+    while i < b.vcams.Len() {
+        let c = b.vcams.Get(i as int32);
+        if c.active && c.priority > best.priority {
+            best = c;
+        }
+        i += 1;
+    }
+    return best;
+}
+
+fn Ease(style: string, t: float64) -> float64 {
+    let x = bmath.Clampf(t, 0.0, 1.0);
+    if style == "linear" { return x; }
+    if style == "ease_in" { return x * x; }
+    if style == "ease_out" {
+        let inv = 1.0 - x;
+        return 1.0 - inv * inv;
+    }
+    return x * x * (3.0 - 2.0 * x);
+}
+
+pub fn BrainSetActive(b: CameraBrain, id: int64) {
+    let i = BrainFind(b, id);
+    if i < 0 {
+        return;
+    }
+    let v = b.vcams.Get(i as int32);
+    v.active = true;
+    // force the next tick to treat this as a switch
+    b.active_id = -2;
+    var j: int64 = 0;
+    while j < b.vcams.Len() {
+        let c = b.vcams.Get(j as int32);
+        if c.id != id {
+            c.priority = 0;
+        }
+        j += 1;
+    }
+    v.priority = 1;
+}
+
+// One deterministic frame: select, tick, blend.
+pub fn BrainTick(b: CameraBrain, dt: float64) -> Shot {
+    if b.vcams.Len() == 0 {
+        return b.out;
+    }
+    let best = BrainBest(b);
+    if best.id != b.active_id {
+        if b.has_out {
+            b.prev = b.out;
+            b.has_prev = true;
+        }
+        b.active_id = best.id;
+        b.blend_elapsed = 0.0;
+        b.switches += 1;
+        if b.blend_time <= 0.0 {
+            b.has_prev = false;
+        }
+    }
+    VcamTick(best, dt);
+    let target = VcamShot(best);
+    if b.has_prev && b.blend_elapsed < b.blend_time {
+        b.blend_elapsed += dt;
+        let t = b.blend_elapsed / b.blend_time;
+        b.out = ShotLerp(b.prev, target, Ease(b.blend_style, t));
+        if b.blend_elapsed >= b.blend_time {
+            b.has_prev = false;
+            b.out = target;
+        }
+    } else {
+        b.out = target;
+    }
+    b.has_out = true;
+    return b.out;
+}
+
+pub fn BrainBlending(b: CameraBrain) -> bool {
+    return b.has_prev;
+}
+
+pub fn BrainStats(b: CameraBrain) -> string {
+    var blend = "false";
+    if b.has_prev { blend = "true"; }
+    return "vcams=" + IntStr(b.vcams.Len()) + " active=" + IntStr(b.active_id) + " switches=" + IntStr(b.switches) + " blending=" + blend;
+}
+
+fn IntStr(v: int64) -> string {
+    var x = v;
+    var neg = false;
+    if x < 0 {
+        neg = true;
+        x = -x;
+    }
+    if x == 0 {
+        if neg { return "-0"; }
+        return "0";
+    }
+    let digits = "0123456789";
+    var parts: List<int64> = List.New();
+    while x > 0 {
+        parts.Push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    if neg { out = "-"; }
+    var k = parts.Len() - 1;
+    while k >= 0 {
+        out = out + digits.Substr(parts.Get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}

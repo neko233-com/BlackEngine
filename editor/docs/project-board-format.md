@@ -1,6 +1,6 @@
 # 制作排期与资产标签
 
-独立的 Wang 模型 `project_board.wang` 通过 `ProductionBoard` 管理任务和资产标签。编辑器将它们保存在项目的 `Editor/production.tsv`。模型不读写文件，不解析真实文件位置，也不运行项目脚本。其他宿主可直接使用 TSV 字符串和 JSON 操作对象。
+独立的 Wang 模型 `ProjectBoard.wang` 通过 `ProductionBoard` 管理任务和资产标签。编辑器将它们保存在项目的 `Editor/production.tsv`。模型不读写文件，不解析真实文件位置，也不运行项目脚本。其他宿主可直接使用 TSV 字符串和 JSON 操作对象。
 
 ## 文件格式
 

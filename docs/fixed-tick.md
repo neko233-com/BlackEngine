@@ -1,8 +1,8 @@
 # BlackEngine — 固定 tick / 渲染解耦（fixed-tick）
 
 状态：`[implemented]` — 解释器与 native AOT 双端实测通过，证据见文末。
-实现文件：`src/render/fixed_tick.wang`（纯 Wang，无 import，无顶层 `var`，无浮点）。
-测试文件：`tests/fixed_tick.test.wang`。
+实现文件：`src/render/FixedTick.wang`（纯 Wang，无 import，无顶层 `var`，无浮点）。
+测试文件：`tests/FixedTick.test.wang`。
 公开 API 全部 PascalCase；内置 key 使用新编译器 PascalCase 命名（`List.New`、`AssertEq`、`Io.Println` 等）。
 
 ## 1. 为什么存在
@@ -119,9 +119,9 @@ class FixedStepper {
 
 ```
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check "src\render\fixed_tick.wang"
-& $w test "tests\fixed_tick.test.wang" -j 1 -v
-& $w test "tests\fixed_tick.test.wang" -j 1 -v --native
+& $w check "src\render\FixedTick.wang"
+& $w test "tests\FixedTick.test.wang" -j 1 -v
+& $w test "tests\FixedTick.test.wang" -j 1 -v --native
 ```
 
 实测数字：

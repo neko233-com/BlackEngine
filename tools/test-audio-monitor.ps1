@@ -86,8 +86,8 @@ try{
     }
     $staged=[IO.Directory]::CreateDirectory("$d/check/src").FullName
     Copy-Item -LiteralPath "$root/wang.toml" -Destination "$d/check"
-    Copy-Item -LiteralPath "$root/editor/src/source.wang","$root/editor/src/audio_snapshot.wang" -Destination $staged
-    Copy-Item -LiteralPath "$root/editor/tests/headless/audio_budget.wang" -Destination "$staged/main.wang"
+    Copy-Item -LiteralPath "$root/editor/src/Source.wang","$root/editor/src/AudioSnapshot.wang" -Destination $staged
+    Copy-Item -LiteralPath "$root/editor/tests/headless/AudioBudget.wang" -Destination "$staged/main.wang"
     [IO.File]::WriteAllText("$d/check/large.json",('{"schema":"blackengine.audio-series/1","firstMs":100,"blocks":['+($rows -join ',')+']}'))
     $compiler=Get-Wang
     Push-Location -LiteralPath "$d/check"

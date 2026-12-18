@@ -1,7 +1,7 @@
 # Physics Debug（定点物理调试 / 回放 / NetSync / 无运行预览）
 
-模块：`src/physics/physics_debug.wang`
-测试：`tests/physics_debug.test.wang`
+模块：`src/physics/PhysicsDebug.wang`
+测试：`tests/PhysicsDebug.test.wang`
 产物：`build/shots/physics-debug.png`
 
 公开 API 全部 PascalCase。本车道**不依赖**并行 `physics2d` / `physics3d` 的具体签名：
@@ -112,10 +112,10 @@ cursor**，也不把可变 dt 喂进物理。`WorldDraw` 画出左半幅 2D 俯�
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src/physics/physics_debug.wang
-& $w check tests/physics_debug.test.wang
-& $w test tests/physics_debug.test.wang -j 1
-& $w test tests/physics_debug.test.wang -j 1 --native
+& $w check src/physics/PhysicsDebug.wang
+& $w check tests/PhysicsDebug.test.wang
+& $w test tests/PhysicsDebug.test.wang -j 1
+& $w test tests/PhysicsDebug.test.wang -j 1 --native
 ```
 
 9 个测试覆盖：非黑渲染 + 颜色编码 + hash/PNG；component attach/detach/只读定点 sync；

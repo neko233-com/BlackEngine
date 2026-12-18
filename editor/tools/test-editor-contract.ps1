@@ -455,10 +455,10 @@ try {
 [package]
 name = "headless-gui-contract"
 version = "0.1.0"
-entry = "src/gui.wang"
+entry = "src/Gui.wang"
 '@ | Set-Content -LiteralPath "$base/gui/wang.toml"
-    Copy-Item -LiteralPath "$fixture/contract/gui.wang" -Destination "$base/gui/src/gui.wang"
-    Copy-Item -LiteralPath "$fixture/backend.wang" -Destination "$base/gui/src/backend.wang"
+    Copy-Item -LiteralPath "$fixture/contract/Gui.wang" -Destination "$base/gui/src/Gui.wang"
+    Copy-Item -LiteralPath "$fixture/Backend.wang" -Destination "$base/gui/src/Backend.wang"
     Get-ChildItem -LiteralPath "$editor/src" -File -Filter '*.wang' | Copy-Item -Destination "$app/src"
     # Freeze replay drivers alongside the sources before the dual suite runs.
     if($Replay){
@@ -469,17 +469,17 @@ entry = "src/gui.wang"
     if($Units){$fileCount=Copy-ReviewedUnits $app}
     if($Mesh){
         [void][IO.Directory]::CreateDirectory("$app/tests")
-        Copy-Item -LiteralPath "$editor/tests/mesh_glb.wang" -Destination "$app/tests"
+        Copy-Item -LiteralPath "$editor/tests/MeshGlb.wang" -Destination "$app/tests"
     }
     if($Storage -or $LayoutFiles){
         [void][IO.Directory]::CreateDirectory("$app/tests")
-        Copy-Item -LiteralPath "$editor/tests/layout_file.wang" -Destination "$app/tests"
+        Copy-Item -LiteralPath "$editor/tests/LayoutFile.wang" -Destination "$app/tests"
     }
     if($Storage){
         [void][IO.Directory]::CreateDirectory("$app/tests")
-        Copy-Item -LiteralPath "$editor/tests/panel_storage.wang" -Destination "$app/tests"
-        Copy-Item -LiteralPath "$editor/tests/canvas_storage.wang" -Destination "$app/tests"
-        Copy-Item -LiteralPath "$editor/tests/layout_storage.wang" -Destination "$app/tests"
+        Copy-Item -LiteralPath "$editor/tests/PanelStorage.wang" -Destination "$app/tests"
+        Copy-Item -LiteralPath "$editor/tests/CanvasStorage.wang" -Destination "$app/tests"
+        Copy-Item -LiteralPath "$editor/tests/LayoutStorage.wang" -Destination "$app/tests"
         Copy-Item -LiteralPath "$editor/tests/layout_storage.ps1" -Destination $base
     }
     if ($reuseLayout) {
@@ -499,18 +499,18 @@ entry = "src/gui.wang"
         }
         if($Storage -or $LayoutFiles){
             . "$PSScriptRoot/layout-file-cases.ps1"
-            Invoke-BeProcess $Wang @('build-bin','tests/layout_file.wang','--backend','native','--no-plugins','-o',"$base/layoutfile") 240
+            Invoke-BeProcess $Wang @('build-bin','tests/LayoutFile.wang','--backend','native','--no-plugins','-o',"$base/layoutfile") 240
             Invoke-BeLayoutFileCases $base "$base/layoutfile/BlackEngine-Editor.exe"
         }
         if($Units){Invoke-ReviewedUnits $app $fileCount}
         if($Mesh){
-            Invoke-BeProcess $Wang @('build-bin','tests/mesh_glb.wang','--backend','native','--no-plugins','-o',"$base/meshcheck") 240
+            Invoke-BeProcess $Wang @('build-bin','tests/MeshGlb.wang','--backend','native','--no-plugins','-o',"$base/meshcheck") 240
             Invoke-BeProcess "$base/meshcheck/BlackEngine-Editor.exe" @() 45
         }
         if($Storage){
-            Invoke-BeProcess $Wang @('build-bin','tests/canvas_storage.wang','--backend','native','--no-plugins','-o',"$base/canvastest") 240
+            Invoke-BeProcess $Wang @('build-bin','tests/CanvasStorage.wang','--backend','native','--no-plugins','-o',"$base/canvastest") 240
             Invoke-CanvasStorageCases $base "$base/canvastest/BlackEngine-Editor.exe"
-            Invoke-BeProcess $Wang @('build-bin','tests/panel_storage.wang','--backend','native','--no-plugins','-o',"$base/paneltest") 180
+            Invoke-BeProcess $Wang @('build-bin','tests/PanelStorage.wang','--backend','native','--no-plugins','-o',"$base/paneltest") 180
             $panelExe="$base/paneltest/BlackEngine-Editor.exe"
             $panelRoot="$base/Panel QA 临时工程"
             [void][IO.Directory]::CreateDirectory($panelRoot)
@@ -552,13 +552,13 @@ entry = "src/gui.wang"
                     if($case -eq 'hardlink'){[IO.File]::Delete($path)}
                 }
             }
-            Invoke-BeProcess $Wang @('build-bin','tests/layout_storage.wang','--backend','native','--no-plugins','-o',"$base/bin") 300
+            Invoke-BeProcess $Wang @('build-bin','tests/LayoutStorage.wang','--backend','native','--no-plugins','-o',"$base/bin") 300
             Invoke-BeProcess "$PSHOME/pwsh.exe" @('-NoProfile','-NonInteractive','-File',"$base/layout_storage.ps1",'-RunCases') 180
         }
         if($WaveBudget){
             [void][IO.Directory]::CreateDirectory("$app/tests/headless")
-            Copy-Item -LiteralPath "$fixture/wave_budget.wang" -Destination "$app/tests/headless"
-            Invoke-BeProcess $Wang @('build-bin','tests/headless/wave_budget.wang','--backend','native','--no-plugins','-o',"$base/budget") 180
+            Copy-Item -LiteralPath "$fixture/WaveBudget.wang" -Destination "$app/tests/headless"
+            Invoke-BeProcess $Wang @('build-bin','tests/headless/WaveBudget.wang','--backend','native','--no-plugins','-o',"$base/budget") 180
             Invoke-BeProcess "$base/budget/BlackEngine-Editor.exe" @() 45
         }
         if(!$Replay){return}

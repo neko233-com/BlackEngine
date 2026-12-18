@@ -1,6 +1,6 @@
 # PCM16 波形预览
 
-[waveform.wang](../src/audio/waveform.wang) 将单声道或交错双声道 PCM16 压缩为每个像素列的最小值和最大值，可以直接查询包络，也可以离线画到 [image.Image](../src/core/image.wang)。模块只处理内存中的采样和画布，无需打开音频设备。WAVE 容器解析和 PNG 输出由 [wave_preview.wang](../src/tools/wave_preview.wang) 处理。
+[Waveform.wang](../src/audio/Waveform.wang) 将单声道或交错双声道 PCM16 压缩为每个像素列的最小值和最大值，可以直接查询包络，也可以离线画到 [image.Image](../src/core/Image.wang)。模块只处理内存中的采样和画布，无需打开音频设备。WAVE 容器解析和 PNG 输出由 [WavePreview.wang](../src/tools/WavePreview.wang) 处理。
 
 ## 查看和试听文件
 
@@ -23,9 +23,9 @@ pwsh -NoProfile -File ./tools/test-wave-preview.ps1
 下面的相对路径以 `src/tools/` 为基准。每次改变可见帧范围或像素宽度后，重新构建包络。只改变选区或播放头时直接重绘。
 
 ```wang
-import "../audio/waveform.wang" as wave;
-import "../audio/audio_system.wang" as audio;
-import "../core/image.wang" as image;
+import "../audio/Waveform.wang" as wave;
+import "../audio/AudioSystem.wang" as audio;
+import "../core/Image.wang" as image;
 @version("1")
 
 fn preview(p:wave.Preview,img:image.Image,c:audio.AudioClip)->bool {
@@ -65,13 +65,13 @@ fn preview(p:wave.Preview,img:image.Image,c:audio.AudioClip)->bool {
 
 ## 验证
 
-在仓库根目录通过 PowerShell 7.7+ 运行 [waveform.test.wang](../tests/waveform.test.wang)。测试使用合成采样，检查非整除缩放、极值、左右声道、混音缓冲复用、分块边界、失败回滚、选区像素与重复绘制的图像摘要。
+在仓库根目录通过 PowerShell 7.7+ 运行 [Waveform.test.wang](../tests/Waveform.test.wang)。测试使用合成采样，检查非整除缩放、极值、左右声道、混音缓冲复用、分块边界、失败回滚、选区像素与重复绘制的图像摘要。
 
 ```powershell
 #requires -Version 7.7
 $ErrorActionPreference = 'Stop'
 . ./scripts/guard.ps1
 $wang = Get-Wang
-Invoke-BeProcess $wang @('test','tests/waveform.test.wang','--strict') 120
-Invoke-BeProcess $wang @('test','tests/waveform.test.wang','--strict','--native') 120
+Invoke-BeProcess $wang @('test','tests/Waveform.test.wang','--strict') 120
+Invoke-BeProcess $wang @('test','tests/Waveform.test.wang','--strict','--native') 120
 ```

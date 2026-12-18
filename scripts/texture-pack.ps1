@@ -82,7 +82,7 @@ try {
     $run=New-BeRunCache
     $base=$run.FullName
     $w,$h=Write-BeTexturePixels $png "$base/input.bgra"
-    $entry='src/tools/texture_pack.wang'
+    $entry='src/tools/TexturePack.wang'
     $queue=[Collections.Generic.Queue[string]]::new()
     $queue.Enqueue($entry)
     while($queue.Count){

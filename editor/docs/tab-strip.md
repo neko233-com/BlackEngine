@@ -1,13 +1,13 @@
 # 可收缩标签条
 
-[tab_strip.wang](../src/tab_strip.wang) 为一行标签计算水平位置。宿主负责样式、文字、按键和拖动。绘制、点击和插入标记使用同一组局部像素坐标。
+[TabStrip.wang](../src/TabStrip.wang) 为一行标签计算水平位置。宿主负责样式、文字、按键和拖动。绘制、点击和插入标记使用同一组局部像素坐标。
 
 ## 工作区接入
 
 在面板初始化时创建一次 `let t=tabs.strip();`，每个独立工具组持有自己的对象。布局前先扣除右侧菜单等固定区域。已经扣除的宽度可直接传入 `layout`。
 
 ```wang
-import "tab_strip.wang" as tabs;
+import "TabStrip.wang" as tabs;
 @version("1")
 
 fn arrange(t:tabs.Strip,ids:List<string>,active:string,available:int64)->bool{
@@ -52,4 +52,4 @@ fn arrange(t:tabs.Strip,ids:List<string>,active:string,available:int64)->bool{
 - `marker(t,slot)` 返回插入线的局部横坐标，位于可用区内。隐藏或无效插槽返回 −1。显示时加回面板原点。
 - 在同一列表内移动，若原索引小于插槽索引，删除原项后将目标索引减 1。跨组移动则直接使用目标组的插槽索引。
 
-回归用例见 [tab_strip.test.wang](../tests/tab_strip.test.wang)，包含紧凑布局、溢出导航、拖动目标、手动滚动、选中项恢复和错误回滚。
+回归用例见 [TabStrip.test.wang](../tests/TabStrip.test.wang)，包含紧凑布局、溢出导航、拖动目标、手动滚动、选中项恢复和错误回滚。

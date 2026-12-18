@@ -1,0 +1,136 @@
+// Editor lane: dev-path hot-reload state contract tests. Tiny on purpose.
+
+import "../src/editor/HotReload.wang" as hr;
+
+@Version("1")
+
+fn Schema(a: List<string>, t: List<string>) -> List<hr.FieldSchema> {
+    var out: List<hr.FieldSchema> = List.New();
+    var i: int64 = 0;
+    let n = a.Len();
+    while i < n {
+        out.Push(new hr.FieldSchema { name: a.Get(i as int32), ty: t.Get(i as int32) });
+        i += 1;
+    }
+    return out;
+}
+
+fn ReasonsContain(reasons: List<string>, needle: string) -> bool {
+    var i: int64 = 0;
+    let n = reasons.Len();
+    while i < n {
+        if reasons.Get(i as int32) == needle {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+@test
+fn SnapshotEqualWhenAllFieldsMatch() {
+    let a = hr.HotSnapshotNew(1.5, 2.5, -3.5, 10, 4);
+    let b = hr.HotSnapshotNew(1.5, 2.5, -3.5, 10, 4);
+    Assert(hr.HotStateEq(a, b));
+}
+
+@test
+fn SnapshotDiffersOnAnyField() {
+    let base = hr.HotSnapshotNew(1.5, 2.5, -3.5, 10, 4);
+    Assert(!hr.HotStateEq(base, hr.HotSnapshotNew(9.5, 2.5, -3.5, 10, 4)));
+    Assert(!hr.HotStateEq(base, hr.HotSnapshotNew(1.5, 9.5, -3.5, 10, 4)));
+    Assert(!hr.HotStateEq(base, hr.HotSnapshotNew(1.5, 2.5, 9.5, 10, 4)));
+    Assert(!hr.HotStateEq(base, hr.HotSnapshotNew(1.5, 2.5, -3.5, 11, 4)));
+    Assert(!hr.HotStateEq(base, hr.HotSnapshotNew(1.5, 2.5, -3.5, 10, 5)));
+}
+
+@test
+fn VerifyAcceptIncrementsReloadCount() {
+    let cfg = hr.HotConfigNew(200, "build/Scene.wang");
+    let snap = hr.HotSnapshotNew(-1.2, 0.5, 0.3, 10, 4);
+    let st = hr.HotStateNew(cfg, snap, "v1");
+    let after = hr.HotSnapshotNew(-1.2, 0.5, 0.3, 10, 4);
+    let ok = hr.HotVerify(st, after, 3);
+    Assert(ok);
+    AssertEq(st.reload_count, 1);
+    AssertEq(st.reject_count, 0);
+    AssertEq(st.last_status, "ok");
+}
+
+@test
+fn VerifyRejectKeepsOldSnapshot() {
+    let cfg = hr.HotConfigNew(200, "build/Scene.wang");
+    let snap = hr.HotSnapshotNew(-1.2, 0.5, 0.3, 10, 4);
+    let st = hr.HotStateNew(cfg, snap, "v1");
+    let after = hr.HotSnapshotNew(0.0, 0.5, 0.3, 11, 5);
+    let ok = hr.HotVerify(st, after, 3);
+    Assert(!ok);
+    AssertEq(st.reject_count, 1);
+    AssertEq(st.reload_count, 0);
+    AssertEq(st.last_status, "rejected");
+    // old snapshot and old version are retained
+    AssertEq(st.snap.score, 10);
+    AssertEq(st.snap.entity_count, 4);
+    AssertEq(st.active_version, "v1");
+}
+
+@test
+fn SchemaDiffReportsAddedField() {
+    let old = Schema(["a"], ["int"]);
+    let nw = Schema(["a", "b"], ["int", "f64"]);
+    let reasons = hr.SchemaDiff(old, nw);
+    Assert(ReasonsContain(reasons, "added field b (default)"));
+}
+
+@test
+fn SchemaDiffReportsDroppedField() {
+    let old = Schema(["a", "b"], ["int", "f64"]);
+    let nw = Schema(["a"], ["int"]);
+    let reasons = hr.SchemaDiff(old, nw);
+    Assert(ReasonsContain(reasons, "dropped field b"));
+}
+
+@test
+fn SchemaDiffFlagsTypeMismatch() {
+    let old = Schema(["a"], ["int"]);
+    let nw = Schema(["a"], ["string"]);
+    let reasons = hr.SchemaDiff(old, nw);
+    Assert(ReasonsContain(reasons, "type mismatch: a: expected int, found string"));
+    AssertEq(hr.Classify(old, nw), "incompatible-type");
+    Assert(!hr.SchemaCompatible(old, nw));
+}
+
+@test
+fn ClassifyBodyAddDropAreCompatible() {
+    let body = Schema(["a"], ["int"]);
+    AssertEq(hr.Classify(body, body), "compatible-body");
+
+    let add = Schema(["a", "b"], ["int", "f64"]);
+    AssertEq(hr.Classify(body, add), "compatible-add-field");
+    Assert(hr.SchemaCompatible(body, add));
+
+    let drop = Schema(["a"], ["int"]);
+    AssertEq(hr.Classify(add, drop), "compatible-drop-field");
+    Assert(hr.SchemaCompatible(add, drop));
+}
+
+@test
+fn ClassifyRenameIsIncompatible() {
+    let old = Schema(["a"], ["int"]);
+    let nw = Schema(["b"], ["int"]);
+    AssertEq(hr.Classify(old, nw), "incompatible-rename");
+    Assert(!hr.SchemaCompatible(old, nw));
+}
+
+@test
+fn RejectRecordAccumulatesReasonAndKeepsVersion() {
+    let cfg = hr.HotConfigNew(200, "build/Scene.wang");
+    let snap = hr.HotSnapshotNew(1.0, 2.0, 3.0, 7, 2);
+    let st = hr.HotStateNew(cfg, snap, "v1");
+    hr.HotReject(st, "`score`: expected string, found int; old module kept serving");
+    hr.HotReject(st, "ABI mismatch");
+    AssertEq(st.reject_count, 2);
+    AssertEq(st.active_version, "v1");
+    AssertEq(st.rejects.Len(), 2);
+}
+

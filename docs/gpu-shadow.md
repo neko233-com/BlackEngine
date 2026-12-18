@@ -1,7 +1,7 @@
 # gpu_shadow —— Vulkan D32 深度纹理 + 2×2 PCF 阴影闭环
 
-实现：`src/graphics/gpu_shadow.wang`（纯 Wang + Vulkan FFI，无 C/C++ 源文件）。
-测试：`tests/gpu_shadow.test.wang`。本文件只描述会改变行为的事实。
+实现：`src/graphics/GpuShadow.wang`（纯 Wang + Vulkan FFI，无 C/C++ 源文件）。
+测试：`tests/GpuShadow.test.wang`。本文件只描述会改变行为的事实。
 
 ## 1. 语义
 
@@ -38,7 +38,7 @@ GPU 与软件用同一组 `(nx,ny,lz)` 做逐点对照。
   UBO（binding 1，vec4 = `(1/n, 1/n, REF_LZ, GPU_BIAS)`）传采样步长与基准深度。
 - **回读**：颜色与深度都 copy 到 host-visible buffer；颜色转 `image.Image`；
   深度按位型统计 clear/T0/T1/T2/other；每个非清屏像素与软件
-  `render/shadow.wang` 的 `shadow_sample` 逐点对照。
+  `render/Shadow.wang` 的 `shadow_sample` 逐点对照。
   软件深度图由相同三三角形在相同 NDC 下独立光栅化得到，**z 换算为软件
   `[-1,1]` 口径**（`2*z_gpu-1`），`lz_sw = 2*REF_LZ-1 = -0.2`；
   GPU bias `0.009`（[0,1]）与软件 bias `0.018`（[-1,1]）等价。
@@ -51,10 +51,10 @@ GPU 与软件用同一组 `(nx,ny,lz)` 做逐点对照。
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\graphics\gpu_shadow.wang
-& $w check tests\gpu_shadow.test.wang
-& $w test tests\gpu_shadow.test.wang -j 1
-& $w test tests\gpu_shadow.test.wang -j 1 --native
+& $w check src\graphics\GpuShadow.wang
+& $w check tests\GpuShadow.test.wang
+& $w test tests\GpuShadow.test.wang -j 1
+& $w test tests\GpuShadow.test.wang -j 1 --native
 ```
 
 ## 3. 实测数字（本机 RTX 2080 SUPER，64×64）

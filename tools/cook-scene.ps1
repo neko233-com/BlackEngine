@@ -43,7 +43,7 @@ try {
         try {
             $inputFile = Join-Path $run.FullName 'scene.json'
             $doc | ConvertTo-Json -Compress -Depth 8 | Set-Content -LiteralPath $inputFile -Encoding utf8NoBOM
-            Invoke-BeProcess $wang @('run',"$PSScriptRoot/../src/tools/cook_scene.wang") 300 -InputFile $inputFile | ForEach-Object {
+            Invoke-BeProcess $wang @('run',"$PSScriptRoot/../src/tools/CookScene.wang") 300 -InputFile $inputFile | ForEach-Object {
                 $v = [float]::Parse($_,[Globalization.CultureInfo]::InvariantCulture)
                 if ($prefix -and $stream.BaseStream.Position -eq 84) {
                     if ($v -ne -16777216) { throw 'Missing behavior data' }

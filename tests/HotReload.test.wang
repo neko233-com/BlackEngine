@@ -1,0 +1,182 @@
+// Runtime hot-reload tests: add prefab / modify instance / swap image /
+// snapshot-rollback, with offscreen re-render proof and deterministic hashes.
+
+import "../src/runtime/HotReload.wang" as hr;
+import "../src/core/Image.wang" as image;
+
+@Version("1")
+
+fn SampleColor(st: hr.HotReloadStore, img: image.Image, x: int64, y: int64) -> int64 {
+    hr.Render(st, img);
+    return image.GetPixel(img, x, y);
+}
+
+// ---------------------------------------------------------------------------
+// re-render Proof (the four required assertions)
+// ---------------------------------------------------------------------------
+
+@test
+fn RegisterPrefabIncreasesPixelCount() {
+    let r = hr.RunScenario(false);
+    Assert(r.reg.ok);
+    AssertEq(r.reg.count, 1);
+    Assert(r.added.pixels > r.base.pixels);
+    AssertEq(r.base.pixels, 59);
+    AssertEq(r.added.pixels, 89);
+}
+
+@test
+fn OverrideChangesCoveredArea() {
+    let r = hr.RunScenario(false);
+    Assert(r.ovr.ok);
+    Assert(r.edited.coverage != r.added.coverage);
+    Assert(r.edited.hash != r.added.hash);
+}
+
+@test
+fn SwapTextureChangesColor() {
+    let st = hr.DemoStore();
+    let img = image.ImageNew(24, 12);
+    let before = SampleColor(st, img, 10, 1);
+    let blue = image.ImageNew(6, 4);
+    image.Clear(blue, 40, 60, 220);
+    let res = hr.SwapTexture(st, "tex", blue);
+    Assert(res.ok);
+    let after = SampleColor(st, img, 10, 1);
+    Assert(before != after);
+}
+
+@test
+fn RollbackRestoresBaseFrameHash() {
+    let r = hr.RunScenario(false);
+    Assert(r.rb.ok);
+    AssertEq(r.rolled.hash, r.base.hash);
+    AssertEq(r.rolled.pixels, r.base.pixels);
+    AssertEq(r.rb.restored_label, "base");
+    AssertEq(r.rb.restored_version, 2);
+}
+
+@test
+fn DoubleRunHashesIdentical() {
+    let a = hr.RunScenario(false);
+    let b = hr.RunScenario(false);
+    Assert(a.deterministic);
+    Assert(b.deterministic);
+    AssertEq(a.base.hash, b.base.hash);
+    AssertEq(a.added.hash, b.added.hash);
+    AssertEq(a.edited.hash, b.edited.hash);
+    AssertEq(a.swapped.hash, b.swapped.hash);
+    AssertEq(a.rolled.hash, b.rolled.hash);
+}
+
+// ---------------------------------------------------------------------------
+// explicit semantics: no silent failure, definition vs instance separation
+// ---------------------------------------------------------------------------
+
+@test
+fn OverrideDoesNotTouchPrefabDefinition() {
+    let st = hr.DemoStore();
+    let def_x = st.prefabs.Get(0 as int32).sprites.Get(0 as int32).x;
+    AssertEq(def_x, 1);
+    let res = hr.ApplyOverride(st, 0, 1, "position", 9, 9, 0);
+    Assert(res.ok);
+    AssertEq(res.count, 1);
+    AssertEq(st.prefabs.Get(0 as int32).sprites.Get(0 as int32).x, 1);
+    AssertEq(st.instances.Get(0 as int32).sprites.Get(0 as int32).x, 9);
+}
+
+@test
+fn IdempotentOverrideReportsZeroChanges() {
+    let st = hr.DemoStore();
+    let a = hr.ApplyOverride(st, 0, 1, "position", 5, 5, 0);
+    let b = hr.ApplyOverride(st, 0, 1, "position", 5, 5, 0);
+    AssertEq(a.count, 1);
+    Assert(b.ok);
+    AssertEq(b.count, 0);
+}
+
+@test
+fn DuplicatePrefabRejectedExplicitly() {
+    let st = hr.DemoStore();
+    let dup = hr.PrefabNew("base");
+    hr.PrefabAddSolid(dup, 1, "d", 0, 0, 2, 2, 100);
+    let before = st.version;
+    let res = hr.RegisterPrefab(st, dup);
+    Assert(!res.ok);
+    AssertEq(res.count, 0);
+    AssertEq(res.version, before);
+    AssertEq(res.error, "prefab already registered: base");
+    AssertEq(st.prefabs.Len(), 1);
+}
+
+@test
+fn UnknownOverrideTargetsRejectedExplicitly() {
+    let st = hr.DemoStore();
+    let v = st.version;
+    let a = hr.ApplyOverride(st, 9, 1, "position", 1, 1, 0);
+    let b = hr.ApplyOverride(st, 0, 999, "position", 1, 1, 0);
+    let c = hr.ApplyOverride(st, 0, 1, "bogus", 1, 1, 0);
+    Assert(!a.ok);
+    Assert(!b.ok);
+    Assert(!c.ok);
+    AssertEq(a.error, "instance index out of range");
+    AssertEq(b.error, "sprite not found in instance");
+    AssertEq(c.error, "unknown override field: bogus");
+    AssertEq(st.version, v);
+}
+
+@test
+fn SwapUnknownAssetRejectedExplicitly() {
+    let st = hr.DemoStore();
+    let v = st.version;
+    let img = image.ImageNew(2, 2);
+    image.Clear(img, 1, 2, 3);
+    let res = hr.SwapTexture(st, "missing", img);
+    Assert(!res.ok);
+    AssertEq(res.error, "asset not found: missing");
+    AssertEq(st.version, v);
+}
+
+@test
+fn RollbackWithoutSnapshotIsExplicitError() {
+    let st = hr.StoreNew();
+    let v = st.version;
+    let res = hr.Rollback(st);
+    Assert(!res.ok);
+    AssertEq(res.error, "no snapshot to roll back to");
+    AssertEq(res.restored_version, v);
+    AssertEq(st.prefabs.Len(), 0);
+    AssertEq(st.version, v);
+}
+
+@test
+fn SnapshotsAreLifoAndVersioned() {
+    let st = hr.DemoStore();
+    let v0 = st.version;
+    let s1 = hr.Snapshot(st, "first");
+    Assert(s1.ok);
+    AssertEq(s1.version, v0);
+    let p = hr.PrefabNew("later");
+    hr.PrefabAddSolid(p, 1, "p", 0, 0, 2, 2, 100);
+    hr.RegisterPrefab(st, p);
+    let s2 = hr.Snapshot(st, "second");
+    Assert(s2.ok);
+    AssertEq(s2.version, v0 + 1);
+    let r1 = hr.Rollback(st);
+    Assert(r1.ok);
+    AssertEq(r1.restored_label, "second");
+    let r2 = hr.Rollback(st);
+    Assert(r2.ok);
+    AssertEq(r2.restored_label, "first");
+    AssertEq(r2.restored_version, v0);
+}
+
+@test
+fn RenderReportsPositiveOpCountWithNoWallClock() {
+    let r = hr.RunScenario(true);
+    Assert(r.base.ops > 0);
+    Assert(r.base.pixels > 0);
+    Assert(r.added.ops > r.base.ops);
+    Assert(r.swapped.hash != r.base.hash);
+    AssertEq(r.rolled.hash, r.base.hash);
+}

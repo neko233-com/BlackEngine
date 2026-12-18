@@ -1,0 +1,210 @@
+// Bounded local preferences only. An empty scene key denotes the project
+// layout; nonempty keys are per-scene visibility masks. No input is ever
+// used as a filesystem component. The models own semantic validation.
+import gui;
+import "Host.wang" as host;
+import "Journal.wang" as journal;
+import "Layouts.wang" as layouts;
+@Version("1")
+
+fn K(name:string)->ptr{return Ptr.Resolve("kernel32.dll",name);}
+fn Scope(root:string,scene:string,create:bool)->journal.WriteSet {
+    if(scene==""){return journal.LayoutScope(root,create);}
+    return journal.Scope(root,false,create);
+}
+fn Budget(scene:string)->int64 {
+    // Snapshot cap. Valid() also enforces the version-specific byte limits.
+    if(scene==""){return 1024;}
+    return 100000;
+}
+fn Target(folder:string,root:string,scene:string)->string {
+    var key=root.ToLower().Replace("/","\\");
+    if(scene==""){
+        while(key.Len()>3 && key.EndsWith("\\")){key=key.Substr(0,key.Len()-1);}
+        return folder+"\\"+Crypto.Sha256(key)+".bel";
+    }
+    return folder+"\\"+Crypto.Sha256(key+"\n"+scene)+".bev";
+}
+fn Valid(p:ptr,n:int64,scene:string)->bool {
+    var kind:int64=86; // BEV1
+    if(scene==""){kind=76;} // BEL1 through BEL7; never accept a BEV2 mask.
+    if(n<4 || n>Budget(scene) || Ptr.LoadU8(p)!=66 || Ptr.LoadU8(Ptr.Add(p,1))!=69 ||
+    Ptr.LoadU8(Ptr.Add(p,2))!=kind){return false;}
+    let version=Ptr.LoadU8(Ptr.Add(p,3));
+    if(version!=49 && !(scene=="" && version>=50 && version<=55 && n>5)){return false;}
+    if(scene=="" && ((version<54 && n>512) || (version==54 && n>640))){return false;}
+    if(n>4 && Ptr.LoadU8(Ptr.Add(p,4))!=10){return false;}
+    var i:int64=5;
+    while(i<n){
+        let b=Ptr.LoadU8(Ptr.Add(p,i));
+        let hex=version>=52 && version<=54 && b>=97 && b<=102;
+        let axis=version==54 && (b==88 || b==89);
+        let group=version==55 && (b==45 || (b>=65 && b<=90) || (b>=97 && b<=122));
+        if(b!=10 && (b<48 || b>58) && !hex && !axis && !group){return false;}
+        i+=1;
+    }
+    return true;
+}
+// BEL7 adds letters and '-' only inside the tree field. Check a complete
+// canonical document before accepting the wider alphabet on any I/O path.
+fn Canonical(body:string)->bool {
+    return !body.StartsWith("BEL7\n") || layouts.Encode(layouts.Decode(body))==body;
+}
+fn Snapshot(data:ptr,n:int64,path:string)->string {
+    if(!Valid(data,n,path)){return "";}
+    let body=host.Ascii(data,n);
+    if(!Canonical(body)){return "";}
+    return body;
+}
+
+pub fn Load(root:string,path:string)->string {
+    let w=Scope(root,path,false);
+    var body="";
+    if(w.folder!=""){
+        let dest=Target(w.folder,root,path);
+        let lock=host.Lock(dest);
+        if(!Ptr.IsNull(lock)){
+            let blob=host.BoundedSnapshot(dest,Budget(path),true,4);
+            host.Release(lock);
+            if(!Ptr.IsNull(blob.data)){
+                body=Snapshot(blob.data,blob.size,path);
+                Ptr.Free(blob.data);
+            }
+        }
+    }
+    journal.Release(w);
+    return body;
+}
+
+// Rename by handle, never by reopening a temporary path. FILE_RENAME_INFO
+// on Windows x64: ReplaceIfExists, RootDirectory, byte count, UTF-16 name.
+fn Commit(h:ptr,path:string,missing:bool)->bool {
+    let dest=gui.to_utf16(path);
+    let bytes=Ptr.CallI32(K("lstrlenW"),dest)*2;
+    let info=Ptr.Alloc(24+bytes);
+    Ptr.StoreI64(info,0);
+    if(!missing){Ptr.StoreI32(info,1);}
+    Ptr.StoreI64(Ptr.Add(info,8),0);
+    Ptr.StoreI32(Ptr.Add(info,16),bytes);
+    Ptr.CallPtr(K("lstrcpyW"),Ptr.Add(info,20),dest);
+    let ok=Ptr.CallI32(K("SetFileInformationByHandle"),h,3,info,24+bytes)!=0;
+    Ptr.Free(info);
+    Ptr.Free(dest);
+    return ok;
+}
+fn Write(w:journal.WriteSet,dest:string,p:ptr,n:int64,missing:bool)->bool {
+    let id=host.NewRoom();
+    if(id==""){return false;}
+    let tmp=gui.to_utf16(w.folder+"\\"+id+".tmp");
+    // GENERIC_WRITE | DELETE, exclusive CREATE_NEW, OPEN_REPARSE_POINT.
+    let h=Ptr.CallPtr(K("CreateFileW"),tmp,1073807360,0,0,1,2097280,0);
+    Ptr.Free(tmp);
+    if(Ptr.CallI32(K("GetFileType"),h)!=1){return false;}
+    var ok=false;
+    if(Ptr.CallI32(K("WriteFile"),h,p,n,w.stat,0)!=0 && Ptr.LoadI32(w.stat)==n &&
+    Ptr.CallI32(K("FlushFileBuffers"),h)!=0){
+        if(missing || journal.SingleFile(dest,w.stat)){ok=Commit(h,dest,missing);}
+    }
+    if(!ok){
+        Ptr.StoreI32(w.stat,1);
+        Ptr.CallI32(K("SetFileInformationByHandle"),h,4,w.stat,1);
+    }
+    Ptr.CallI32(K("CloseHandle"),h);
+    return ok;
+}
+
+// Caller owns the destination mutex until the atomic rename completes.
+// An empty snapshot represents absent or corrupt data, not a failed read.
+fn Matches(w:journal.WriteSet,dest:string,path:string,missing:bool,expected:string)->bool {
+    if(missing){return expected=="";}
+    if(!host.Safe(dest)){return false;}
+    let blob=host.BoundedSnapshot(dest,Budget(path),true,4);
+    if(Ptr.IsNull(blob.data)){
+        if(expected!=""){return false;}
+        let size=journal.ReadableSize(dest,w.stat);
+        return size>=0 && (size<4 || size>Budget(path));
+    }
+    let equal=Snapshot(blob.data,blob.size,path)==expected;
+    Ptr.Free(blob.data);
+    return equal;
+}
+fn Store(root:string,path:string,body:string,conditional:bool,expected:string)->bool {
+    if(body.Len()<4 || body.Len()>Budget(path)){return false;}
+    let p=Ptr.ToCstr(body);
+    var ok=false;
+    if(Ptr.CallI32(K("lstrlenA"),p)==body.Len() && Valid(p,body.Len(),path) && Canonical(body)){
+        let w=Scope(root,path,true);
+        if(w.folder!=""){
+            let dest=Target(w.folder,root,path);
+            let lock=host.Lock(dest);
+            if(!Ptr.IsNull(lock)){
+                let missing=host.Absent(dest);
+                if(!conditional || Matches(w,dest,path,missing,expected)){
+                    if(conditional && expected==body){ok=true;}
+                    else{ok=Write(w,dest,p,body.Len(),missing);}
+                }
+                host.Release(lock);
+            }
+        }
+        journal.Release(w);
+    }
+    Ptr.Free(p);
+    return ok;
+}
+
+pub fn Save(root:string,path:string,body:string)->bool {
+    return Store(root,path,body,false,"");
+}
+pub fn Replace(root:string,path:string,expected:string,body:string)->bool {
+    return Store(root,path,body,true,expected);
+}
+
+// Drafts are deliberately separate from preferences and diagnostic logs.
+// A cleared slot contains only the format marker. Never unlink a path.
+fn DraftPath(w:journal.WriteSet,root:string,path:string)->string{
+    let key=root.Replace("/","\\").ToLower()+"\n"+path;
+    return w.folder+"\\"+Crypto.Sha256(key)+".bed";
+}
+fn DraftSupported(path:string)->bool{
+    return path=="game.settings.json" || path=="assets/main.scene" || path=="assets/game.scene.json";
+}
+fn DraftBytes(dest:string)->string{
+    if(host.Absent(dest)){return "";}
+    let blob=host.BoundedSnapshot(dest,262400,true,5);
+    if(Ptr.IsNull(blob.data)){return "!";}
+    let text=host.DecodeText(blob,true);
+    Ptr.Free(blob.data);
+    if(text=="BED1\n"){return "";}
+    if(!text.StartsWith("BED1\n")){return "!";}
+    return text;
+}
+pub fn ReadDraft(root:string,path:string)->string{
+    if(!DraftSupported(path)){return "!";}
+    let w=journal.DraftScope(root,false);
+    var text="";
+    if(w.folder!=""){text=DraftBytes(DraftPath(w,root,path));}
+    journal.Release(w);
+    return text;
+}
+pub fn ReplaceDraft(root:string,path:string,expected:string,text:string)->bool{
+    if(!DraftSupported(path) || expected=="!" || !text.StartsWith("BED1\n")){return false;}
+    let n=text.AsBytes().Len();
+    if(n>262400){return false;}
+    let w=journal.DraftScope(root,true);
+    var ok=false;
+    if(w.folder!=""){
+        let dest=DraftPath(w,root,path);
+        let gate=host.TryLock(dest);
+        if(!Ptr.IsNull(gate)){
+            let missing=host.Absent(dest);
+            if(DraftBytes(dest)==expected){
+                let p=Ptr.ToCstr(text);
+                if(Ptr.CallI32(K("lstrlenA"),p)==n){ok=Write(w,dest,p,n,missing);}
+                Ptr.Free(p);
+            }
+            host.Release(gate);
+        }
+    }
+    journal.Release(w);
+    return ok;
+}

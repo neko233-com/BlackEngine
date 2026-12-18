@@ -89,7 +89,7 @@ function Get-BeEnginePlan([string]$Root,[string[]]$Paths) {
                 $found=$true
                 # FramePool is the only frame animation consumer of ObjectPool.
                 # Any independent change to this suite or its renderer wins.
-                if ($changed -eq 'src/core/object_pool.wang' -and $path -eq 'tests/frame_anim.test.wang') {
+                if ($changed -eq 'src/core/ObjectPool.wang' -and $path -eq 'tests/FrameAnim.test.wang') {
                     if (!$targets.ContainsKey($path)) { $targets[$path]=':frame_pool' }
                 } else { $targets[$path]='' }
             }

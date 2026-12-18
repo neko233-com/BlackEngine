@@ -19,8 +19,8 @@ wall clock, no random source.
 $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 & $w check src\main.wang
 & $w run src\main.wang
-& $w test tests\demo_2d.test.wang -j 1
-& $w test tests\demo_2d.test.wang -j 1 --native
+& $w test tests\Demo2d.test.wang -j 1
+& $w test tests\Demo2d.test.wang -j 1 --native
 ```
 
 `run` / `test` produce three deterministic frames in `build/shots/`:
@@ -46,7 +46,7 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 
 ## Anime rendering
 
-`src/anime.wang` is a pure renderer: `(AnimeScene, AnimePalette) -> AnimeFrame`.
+`src/Anime.wang` is a pure renderer: `(AnimeScene, AnimePalette) -> AnimeFrame`.
 No `fs`, no clock, no RNG, no global mutable state. It provides 3-4 tone cel
 shading, outline dilation (`AnimeOutline`), Q-chibi sprites with faces, sky
 gradient + parallax, particles / speed lines, a pixel-font HUD, and two

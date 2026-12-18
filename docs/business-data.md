@@ -5,8 +5,8 @@
 ## 用可选组件查找相机
 
 ```wang
-import "../src/core/component.wang" as core;
-import "../src/business/auto_reference.wang" as refs;
+import "../src/core/Component.wang" as core;
+import "../src/business/AutoReference.wang" as refs;
 @version("1")
 
 fn connect(reg:core.ComponentRegistry) -> refs.AutoReferenceComponent {
@@ -43,7 +43,7 @@ fn connect(reg:core.ComponentRegistry) -> refs.AutoReferenceComponent {
 ## 业务代码控制更新时机
 
 ```wang
-import "../src/business/config_reload.wang" as cfg;
+import "../src/business/ConfigReload.wang" as cfg;
 @version("1")
 
 fn replace_items(db:cfg.Database, revision:int64, body:string) -> bool {
@@ -77,7 +77,7 @@ pwsh -NoProfile -File ./tools/be.ps1 table ../wang-excel/tests/items.xlsx Items
 ```powershell
 . ./scripts/guard.ps1
 $wang = Get-Wang
-foreach ($file in 'tests/auto_reference.test.wang','tests/config_reload.test.wang') {
+foreach ($file in 'tests/AutoReference.test.wang','tests/ConfigReload.test.wang') {
     Invoke-BeProcess $wang @('test',$file,'-j','1') 90
     Invoke-BeProcess $wang @('test',$file,'-j','1','--native') 90
 }

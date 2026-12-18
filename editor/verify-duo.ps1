@@ -20,7 +20,7 @@ try {
     if ($LASTEXITCODE) {throw 'Create failed'}
     [IO.File]::WriteAllText("$project/.editor-disposable",'yes')
     $app=(Get-Content "$project/player.settings.json" -Raw|ConvertFrom-Json).applicationId
-    Invoke-BeProcess $Wang @('build-bin','tests/duo.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $Wang @('build-bin','tests/Duo.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/profiles").FullName
     $api=$GraphicsBackend.ToLowerInvariant()
     $mode=$CheckBuild ? 'build' : 'pair'

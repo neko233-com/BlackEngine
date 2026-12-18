@@ -1,0 +1,601 @@
+// The host owns the central viewport, gestures and all draft edits.
+// Scroll offsets are DFS positions. Row indices and V2 UIDs are distinct.
+import gui;
+import "Chrome.wang" as chrome;
+import "Local.wang" as lang;
+import "CanvasDraft.wang" as draft;
+import "CanvasGeometry.wang" as geo;
+@Version("1")
+
+let SHELL:int64=0x12151b;
+let BAR:int64=0x1b1f27;
+let CARD:int64=0x20252e;
+let WELL:int64=0x151922;
+let EDGE:int64=0x363e4b;
+let INK:int64=0xf0f4fb;
+let SOFT:int64=0xbac5d6;
+let MUTED:int64=0x93a1b7;
+let SKY:int64=0x8ac4ff;
+let MINT:int64=0x78e4cc;
+let AMBER:int64=0xffca7c;
+let ROSE:int64=0xff9ca7;
+let ROW:int64=36;
+let GRIP:int64=28;
+let TOP:int64=76;
+let FOOT:int64=60;
+let ADD:int64=148;
+
+pub class View {
+    field:string;buffer:string;replace:bool;note:string;warning:bool;confirm:string;
+    scroll:int32;snap:bool;pan:bool;child:bool;
+    dragId:int32;beforeId:int32;after:bool;
+    listX:int64;listY:int64;listW:int64;listH:int64;rows:int32;
+    tick:int64;playing:bool;
+    particleLabel:string;particleValues:List<string>;
+}
+pub fn View()->View{
+    return new View{field:"",buffer:"",replace:false,note:"",warning:false,confirm:"",
+        scroll:0,snap:false,pan:false,child:false,dragId: -1,beforeId: -1,after:false,
+        listX:24,listY:TOP+58,listW:284,listH:0,rows:1,
+        tick:0,playing:false,particleLabel:"",particleValues:List.New()};
+}
+pub fn ClampScroll(u:View,g:geo.View,height:int64){
+    let rows=Math.Imax(1,(height-TOP-FOOT-ADD-70)/ROW);
+    u.rows=rows as int32;u.listH=rows*ROW;
+    if(u.scroll>g.order.Len()-u.rows){u.scroll=g.order.Len()-u.rows;}
+    if(u.scroll<0){u.scroll=0;}
+}
+pub fn Reveal(u:View,g:geo.View,id:int32,height:int64){
+    ClampScroll(u,g,height);
+    var i:int32=0;
+    while(i<g.order.Len()){
+        if(g.order.Get(i)==id){
+            if(i<u.scroll){u.scroll=i;}
+            if(i>=u.scroll+u.rows){u.scroll=i-u.rows+1;}
+            return;
+        }
+        i+=1;
+    }
+}
+pub fn RowAt(u:View,g:geo.View,x:int64,y:int64)->int32{
+    if(x<u.listX || x>=u.listX+u.listW || y<u.listY || y>=u.listY+u.listH ||
+        u.scroll<0 || u.scroll>=g.order.Len()){return -1;}
+    let row=(y-u.listY)/ROW;
+    let i=u.scroll+(row as int32);
+    if(i>=g.order.Len()){return -1;}
+    return g.order.Get(i);
+}
+pub fn LowerHalf(u:View,y:int64)->bool{
+    return y>=u.listY && y<u.listY+u.listH && (y-u.listY)%ROW>=ROW/2;
+}
+fn Selected(d:draft.Draft)->bool{return d.selected>=0 && d.selected<d.rows.Len();}
+fn Emitter(d:draft.Draft)->bool{
+    return Selected(d) && d.rows.Get(d.selected).kind=="particles";
+}
+pub fn ParticleIndex(id:string)->int32{
+    if(id=="blend"){return 0;}
+    if(id=="count"){return 1;}
+    if(id=="size"){return 2;}
+    if(id=="alpha"){return 3;}
+    if(id=="dx"){return 4;}
+    if(id=="dy"){return 5;}
+    if(id=="period"){return 6;}
+    if(id=="seed"){return 7;}
+    return -1;
+}
+pub fn Value(d:draft.Draft,id:string)->string{
+    if(id=="radius"){return ToString(d.radius);}
+    if(id=="background"){return d.background;}
+    if(!Selected(d)){return "";}
+    let r=d.rows.Get(d.selected);
+    if(id=="x"){return ToString(r.x);}
+    if(id=="y"){return ToString(r.y);}
+    if(id=="w"){return ToString(r.w);}
+    if(id=="h"){return ToString(r.h);}
+    if(id=="color"){return r.color;}
+    if(id=="label"){return r.label;}
+    if(r.kind=="particles"){
+        let i=ParticleIndex(id);
+        if(i>=0){
+            let parts=r.label.Split(",");
+            if(parts.Len()==8){return parts.Get(i);}
+        }
+    }
+    return "";
+}
+fn Edited(u:View,d:draft.Draft)->bool{
+    if(u.field==""){return false;}
+    let i=ParticleIndex(u.field);
+    if(i>=0 && u.particleValues.Len()==8){return u.buffer!=u.particleValues.Get(i);}
+    return u.buffer!=Value(d,u.field);
+}
+fn Fill(v:gui.Ui,x:int64,y:int64,w:int64,h:int64,r:int64,color:int64,under:int64){
+    chrome.Fill(v,x,y,w,h,r,color,under,false);
+}
+fn Card(v:gui.Ui,x:int64,y:int64,w:int64,h:int64){
+    Fill(v,x,y,w,h,17,0x303743,SHELL);
+    Fill(v,x+1,y+1,w-2,h-2,16,CARD,0x303743);
+}
+fn Center(v:gui.Ui,x:int64,y:int64,w:int64,s:string,fg:int64,bg:int64){
+    var extent=s.Len()*9;
+    if(s.AsBytes().Len()!=s.Len()){extent=s.Len()*15;}
+    let inset=Math.Imax(6,(w-extent)/2);
+    gui.label(v,x+inset,y,w-inset-5,s,fg,bg);
+}
+fn Action(v:gui.Ui,u:View,id:string,x:int64,y:int64,w:int64,s:string,mode:string,enabled:bool,base:int64){
+    let live=enabled && (u.confirm=="" || id=="yes" || id=="no");
+    let hover=live && chrome.Over(v,x,y,w,36);
+    var bg:int64=0x303845;var fg=INK;
+    if(hover){bg=0x3c485a;}
+    if(mode=="quiet"){bg=base;fg=SOFT;if(hover){bg=0x333d4d;fg=INK;}}
+    if(mode=="on"){bg=0x28476b;fg=0xc6e3ff;if(hover){bg=0x345982;}}
+    if(mode=="save"){bg=SKY;fg=0x10243d;if(hover){bg=0xb4d8ff;}}
+    if(mode=="danger"){bg=0x442c37;fg=ROSE;if(hover){bg=0x603746;}}
+    if(!enabled){bg=base;fg=0x748096;}
+    if(bg!=base){Fill(v,x,y,w,36,10,bg,base);}
+    Center(v,x,y+6,w,s,fg,bg);
+    if(live){gui.hit(v,"cd:"+id,x,y,w,36);}
+}
+fn Toggle(on:bool)->string{if(on){return "on";}return "quiet";}
+fn Title(zh:bool,kind:string)->string{
+    if(kind=="button"){return lang.Pick(zh,"按钮","Button");}
+    if(kind=="text"){return lang.Pick(zh,"文本","Text");}
+    if(kind=="particles"){return lang.Pick(zh,"粒子","Particles");}
+    return lang.Pick(zh,"面板","Panel");
+}
+fn Glyph(v:gui.Ui,x:int64,y:int64,kind:string,bg:int64){
+    if(kind=="text"){
+        gui.box(v,x+1,y+1,14,2,0xc5adff);gui.box(v,x+7,y+3,2,12,0xc5adff);
+        gui.box(v,x+4,y+13,8,2,0xc5adff);
+    }else if(kind=="button"){
+        Fill(v,x-1,y+2,18,12,5,MINT,bg);
+        Fill(v,x+1,y+4,14,8,3,bg,MINT);gui.box(v,x+5,y+7,6,2,MINT);
+    }else if(kind=="particles"){
+        Fill(v,x,y+7,8,8,4,0xffbf80,bg);
+        Fill(v,x+11,y+11,5,5,2,0xff859f,bg);
+        Fill(v,x+1,y,4,4,2,0xfd8c7c,bg);
+        gui.box(v,x+12,y-1,2,9,0xffdfaa);gui.box(v,x+9,y+2,8,2,0xffdfaa);
+    }else{
+        Fill(v,x,y+1,16,14,3,SKY,bg);gui.box(v,x+2,y+5,12,8,bg);
+        gui.box(v,x+6,y+5,1,8,SKY);
+    }
+}
+fn Topbar(v:gui.Ui,u:View,d:draft.Draft,g:geo.View,name:string,zh:bool){
+    gui.box(v,0,0,v.width,63,BAR);gui.box(v,0,63,v.width,1,EDGE);
+    Fill(v,19,12,40,40,12,0x253f5e,BAR);
+    Fill(v,27,21,23,17,4,SKY,0x253f5e);
+    gui.box(v,29,25,19,11,0x172a40);gui.box(v,32,27,5,7,SKY);
+    Fill(v,40,30,12,12,4,MINT,0x172a40);
+    gui.label(v,72,20,162,lang.Pick(zh,"空间 UI 设计器","Canvas designer"),INK,BAR);
+    let middle=(v.width-40)/2;
+    let group=middle-202;
+    let right=v.width-16;
+    let badge=Math.Imin(508,group-282);
+    if(badge>=340){
+        gui.box(v,236,22,1,20,EDGE);
+        gui.label(v,254,20,badge-266,name,SOFT,BAR);
+        var state=lang.Pick(zh,"已保存","Saved");var ink=MINT;
+        if(draft.Dirty(d) || Edited(u,d) || (g.dragging && g.changed)){
+            state=lang.Pick(zh,"未保存","Unsaved");ink=AMBER;
+        }
+        if(!d.valid){state=lang.Pick(zh,"无效","Invalid");ink=ROSE;}
+        Fill(v,badge,17,116,30,15,0x272e39,BAR);
+        Fill(v,badge+12,28,8,8,4,ink,0x272e39);
+        gui.label(v,badge+29,20,78,state,ink,0x272e39);
+        if(d.nextUid>0){
+            Fill(v,badge+128,16,138,32,12,0x1d383a,BAR);
+            Center(v,badge+128,20,138,lang.Pick(zh,"V2  稳定 ID","V2  Stable IDs"),MINT,0x1d383a);
+        }else{
+            Action(v,u,"upgrade",badge+128,14,138,lang.Pick(zh,"升级稳定 ID","Enable UIDs"),"on",d.valid,BAR);
+        }
+    }
+    if(group>=240 && group+406<right-522){
+        Fill(v,group,10,404,44,14,WELL,BAR);
+        Center(v,group+3,20,90,ToString(g.scale*100)+"%",SKY,WELL);
+        gui.box(v,group+94,21,1,22,EDGE);
+        Action(v,u,"fit",group+100,14,76,lang.Pick(zh,"适应","Fit"),Toggle(g.fitted),true,WELL);
+        Action(v,u,"pan",group+180,14,80,lang.Pick(zh,"平移","Pan"),Toggle(u.pan),true,WELL);
+        Action(v,u,"snap",group+264,14,136,lang.Pick(zh,"吸附 4 px","Snap 4 px"),Toggle(u.snap),true,WELL);
+        if(right-512-group-404>=156){
+            Center(v,group+408,20,156,ToString(d.width)+" × "+ToString(d.height)+" px",SOFT,BAR);
+        }
+    }
+    Action(v,u,"undo",right-512,14,76,lang.Pick(zh,"撤销","Undo"),"quiet",draft.UndoCount(d)>0,BAR);
+    Action(v,u,"redo",right-432,14,76,lang.Pick(zh,"重做","Redo"),"quiet",draft.RedoCount(d)>0,BAR);
+    gui.box(v,right-345,21,1,22,EDGE);
+    Action(v,u,"reload",right-332,14,94,lang.Pick(zh,"重新载入","Reload"),"",true,BAR);
+    Action(v,u,"save",right-230,14,126,lang.Pick(zh,"保存  Ctrl+S","Save  Ctrl+S"),"save",d.valid,BAR);
+    Action(v,u,"close",right-96,14,96,lang.Pick(zh,"关闭  Esc","Close  Esc"),"quiet",true,BAR);
+}
+fn Indent(d:draft.Draft,id:int32)->int64{
+    var parent=d.rows.Get(id).parent;var depth:int64=0;
+    while(parent>=0 && depth<6){depth+=1;parent=d.rows.Get(parent).parent;}
+    return depth*15;
+}
+fn Sibling(u:View,d:draft.Draft,id:int32)->bool{
+    return u.dragId>=0 && u.dragId<d.rows.Len() && id>=0 && id<d.rows.Len() &&
+        u.dragId!=id && d.rows.Get(u.dragId).parent==d.rows.Get(id).parent;
+}
+fn Row(v:gui.Ui,u:View,d:draft.Draft,id:int32,y:int64,zh:bool){
+    if(id<0 || id>=d.rows.Len()){return;}
+    let r=d.rows.Get(id);
+    let x=u.listX;let w=u.listW;
+    let chosen=id==d.selected;
+    var bg=CARD;var fg=SOFT;
+    if(u.confirm=="" && chrome.Over(v,x,y,w,ROW)){bg=0x303845;fg=INK;}
+    if(chosen){bg=0x284467;fg=INK;}
+    if(u.dragId>=0){
+        if(id==u.dragId){bg=0x27384d;fg=SKY;}
+        else if(!Sibling(u,d,id)){bg=CARD;fg=0x77859c;}
+        else if(id==u.beforeId){bg=0x213e42;fg=INK;}
+    }
+    if(bg!=CARD){Fill(v,x,y+1,w,ROW-2,9,bg,CARD);}
+    if(chosen){Fill(v,x+4,y+9,3,18,1,SKY,bg);}
+    let left=x+14+Indent(d,id);
+    if(r.parent>=0){
+        gui.box(v,left-11,y+5,1,14,0x607089);
+        gui.box(v,left-10,y+18,6,1,0x607089);
+    }
+    Glyph(v,left,y+10,r.kind,bg);
+    var caption=Title(zh,r.kind);
+    if(r.kind=="text"){caption=r.label;}
+    let grip=x+w-GRIP;
+    gui.label(v,left+26,y+6,grip-left-82,caption,fg,bg);
+    let token=ToString(id);
+    var ink=MUTED;if(chosen){ink=SKY;}
+    gui.label(v,grip-49,y+6,45,"#"+token,ink,bg);
+    var dots:int64=0x738299;
+    if(chosen){dots=SKY;}
+    if(u.confirm=="" && chrome.Over(v,grip,y,GRIP,ROW)){dots=INK;}
+    if(u.dragId==id){dots=MINT;}
+    var i:int64=0;
+    while(i<3){
+        gui.box(v,grip+9,y+11+5*i,3,3,dots);
+        gui.box(v,grip+15,y+11+5*i,3,3,dots);
+        i+=1;
+    }
+    if(u.confirm==""){
+        gui.hit(v,"cd:row:"+token,x,y,w-GRIP,ROW);
+        gui.hit(v,"cd:drag:"+token,grip,y,GRIP,ROW);
+    }
+}
+fn Insertion(v:gui.Ui,u:View,d:draft.Draft,g:geo.View){
+    let target=u.beforeId;
+    if(u.confirm!="" || !Sibling(u,d,target)){return;}
+    var slot=u.scroll;
+    let end=u.scroll+u.rows;
+    while(slot<g.order.Len() && slot<end && g.order.Get(slot)!=target){slot+=1;}
+    if(slot>=g.order.Len() || slot>=end){return;}
+    if(u.after){
+        slot+=1;
+        // A sibling goes after the whole branch. Paint order is DFS, while
+        // document IDs put every parent before its own descendants. At the
+        // next Sibling (or an ancestor's sibling), parent is below target.
+        while(slot<g.order.Len() && slot<=end && d.rows.Get(g.order.Get(slot)).parent>=target){
+            slot+=1;
+        }
+    }
+    let offset=slot-u.scroll;
+    let y=u.listY+Math.Imin(u.listH,(offset as int64)*ROW);
+    let x=u.listX+12+Indent(d,target);
+    let right=u.listX+u.listW-5;
+    gui.box(v,x,y-1,right-x,3,MINT);
+    Fill(v,x-4,y-4,9,9,4,MINT,CARD);
+    if(slot>end){gui.tri(v,right-10,y+3,right,y+3,right-5,y+9,MINT);}
+}
+fn AddButton(v:gui.Ui,u:View,x:int64,y:int64,w:int64,kind:string,enabled:bool,zh:bool){
+    var bg:int64=0x313b4b;
+    if(enabled && u.confirm=="" && chrome.Over(v,x,y,w,62)){bg=0x414f65;}
+    if(!enabled){bg=WELL;}
+    Fill(v,x,y,w,62,11,bg,CARD);
+    Glyph(v,x+w/2-8,y+10,kind,bg);
+    Center(v,x,y+32,w,Title(zh,kind),SOFT,bg);
+    if(enabled && u.confirm==""){gui.hit(v,"cd:"+kind,x,y,w,62);}
+}
+fn Hierarchy(v:gui.Ui,u:View,d:draft.Draft,g:geo.View,zh:bool){
+    let bottom=v.height-FOOT;let h=bottom-TOP-ADD;
+    Card(v,14,TOP,310,h);
+    gui.box(v,33,TOP+21,13,2,SKY);gui.box(v,33,TOP+27,17,2,SKY);gui.box(v,33,TOP+33,9,2,SKY);
+    gui.label(v,61,TOP+16,144,lang.Pick(zh,"层级","Layers"),INK,CARD);
+    let n=g.order.Len();
+    Center(v,214,TOP+16,95,ToString(n)+" / 256",MUTED,CARD);
+    gui.box(v,30,TOP+52,278,1,EDGE);
+    ClampScroll(u,g,v.height);
+    var i=u.scroll;
+    while(i<n && i<u.scroll+u.rows){
+        let offset=i-u.scroll;
+        Row(v,u,d,g.order.Get(i),u.listY+(offset as int64)*ROW,zh);
+        i+=1;
+    }
+    Insertion(v,u,d,g);
+    if(n==0){
+        gui.label(v,34,TOP+82,270,lang.Pick(zh,"从下方添加第一个元素","Add a layer below to begin"),MUTED,CARD);
+    }
+    if(n>u.rows){
+        let maxFirst=n-u.rows;
+        let thumb=Math.Imax(24,u.listH*(u.rows as int64)/(n as int64));
+        let pos=(u.listH-thumb)*(u.scroll as int64)/(maxFirst as int64);
+        Fill(v,315,u.listY+pos,4,thumb,2,0x62728b,CARD);
+    }
+    let y=bottom-136;
+    Card(v,14,y,310,136);
+    gui.label(v,31,y+17,117,lang.Pick(zh,"添加元素","Add layer"),INK,CARD);
+    var caption=lang.Pick(zh,"添加为子元素","Add as child");
+    if(u.child && Selected(d)){caption=lang.Pick(zh,"添加到 #","Child of #")+ToString(d.selected);}
+    Action(v,u,"child",153,y+11,155,caption,Toggle(u.child && Selected(d)),Selected(d),CARD);
+    let enabled=d.valid && d.rows.Len()<256;
+    if(d.nextUid>0){
+        AddButton(v,u,24,y+58,60,"panel",enabled,zh);
+        AddButton(v,u,90,y+58,68,"button",enabled,zh);
+        AddButton(v,u,164,y+58,52,"text",enabled,zh);
+        AddButton(v,u,222,y+58,86,"particles",enabled,zh);
+    }else{
+        AddButton(v,u,29,y+58,88,"panel",enabled,zh);
+        AddButton(v,u,125,y+58,88,"button",enabled,zh);
+        AddButton(v,u,221,y+58,88,"text",enabled,zh);
+    }
+}
+fn Rgb(s:string)->int64{
+    if(s.Len()!=6){return -1;}
+    let code=s.ToLower();
+    var i:int32=0;var color:int64=0;
+    while(i<6){
+        let n="0123456789abcdef".IndexOf(code.Substr(i,1));
+        if(n<0){return -1;}
+        color=color*16+n;i+=1;
+    }
+    return color;
+}
+fn Field(v:gui.Ui,u:View,id:string,x:int64,y:int64,w:int64,prefix:string,current:string){
+    let focused=u.field==id;
+    let color=id=="color" || id=="background";
+    var edge=EDGE;var bg=WELL;var fg=INK;var shown=current;
+    if(u.confirm=="" && chrome.Over(v,x,y,w,40)){edge=0x566c89;}
+    if(focused){
+        shown=u.buffer;edge=SKY;
+        if(u.replace){bg=0x284b72;}
+    }
+    var swatch:int64=0;
+    if(color){swatch=Rgb(shown);if(swatch<0){edge=ROSE;}}
+    Fill(v,x,y,w,40,11,edge,CARD);Fill(v,x+1,y+1,w-2,38,10,bg,edge);
+    var left=x+12;
+    if(color){
+        Fill(v,left,y+8,24,24,7,0x657388,bg);
+        if(swatch>=0){Fill(v,left+1,y+9,22,22,6,swatch,0x657388);}
+        else{gui.box(v,left+5,y+19,14,2,ROSE);}
+        gui.label(v,left+36,y+8,14,"#",MUTED,bg);
+        left+=52;
+    }else if(prefix!=""){
+        var accent=MUTED;
+        if(prefix=="X"){accent=ROSE;}
+        if(prefix=="Y"){accent=MINT;}
+        gui.label(v,left,y+8,18,prefix,accent,bg);
+        gui.box(v,left+23,y+11,1,18,EDGE);
+        left+=35;
+    }
+    if(focused){
+        let room=Math.Imax(1,(x+w-left-42)/12);
+        if(shown.Len()>room){shown="…"+shown.Substr(shown.Len()-(room as int32),room as int32);}
+        if(!u.replace){shown+="│";}else{fg=0xe1eeff;}
+    }
+    gui.label(v,left,y+8,x+w-left-10,shown,fg,bg);
+    if(u.confirm==""){gui.hit(v,"cd:field:"+id,x,y,w,40);}
+}
+fn Transform(v:gui.Ui,u:View,d:draft.Draft,g:geo.View,x:int64,y:int64,zh:bool){
+    let live=g.dragging && g.changed && g.index==d.selected;
+    let r=d.rows.Get(d.selected);
+    var a=r.x;var b=r.y;var w=r.w;var h=r.h;
+    if(live){a=g.rect.x;b=g.rect.y;w=g.rect.w;h=g.rect.h;}
+    gui.label(v,x,y,166,lang.Pick(zh,"位置与尺寸","Transform"),INK,CARD);
+    var note=lang.Pick(zh,"局部像素","Local px");var ink=MUTED;
+    if(live){note=lang.Pick(zh,"拖动中","Dragging");ink=MINT;}
+    gui.label(v,x+227,y,88,note,ink,CARD);
+    Field(v,u,"x",x,y+34,152,"X",ToString(a));
+    Field(v,u,"y",x+162,y+34,152,"Y",ToString(b));
+    Field(v,u,"w",x,y+84,152,"W",ToString(w));
+    Field(v,u,"h",x+162,y+84,152,"H",ToString(h));
+}
+fn ParticleNumber(v:gui.Ui,u:View,id:string,x:int64,y:int64,name:string,limits:string){
+    gui.label(v,x,y,82,name,SOFT,CARD);
+    gui.label(v,x+84,y,68,limits,MUTED,CARD);
+    Field(v,u,id,x,y+26,152,"",u.particleValues.Get(ParticleIndex(id)));
+}
+fn ParticleFields(v:gui.Ui,u:View,x:int64,y:int64,step:int64,zh:bool){
+    if(u.particleValues.Len()!=8){return;}
+    let right=x+162;
+    gui.label(v,x,y,152,lang.Pick(zh,"混合模式","Blending"),SOFT,CARD);
+    let add=u.particleValues.Get(0)=="add";
+    var blend=lang.Pick(zh,"透明  Alpha","Alpha");
+    if(add){blend=lang.Pick(zh,"加色  Add","Additive");}
+    Action(v,u,"blend",x,y+28,152,blend,"on",true,CARD);
+    ParticleNumber(v,u,"count",right,y,lang.Pick(zh,"数量","Count"),"1–128");
+    ParticleNumber(v,u,"size",x,y+step,lang.Pick(zh,"尺寸 px","Size px"),"1–32");
+    ParticleNumber(v,u,"alpha",right,y+step,lang.Pick(zh,"不透明度","Opacity"),"1–255");
+    ParticleNumber(v,u,"dx",x,y+2*step,lang.Pick(zh,"位移 X","Travel X"),"±4096");
+    ParticleNumber(v,u,"dy",right,y+2*step,lang.Pick(zh,"位移 Y","Travel Y"),"±4096");
+    ParticleNumber(v,u,"period",x,y+3*step,lang.Pick(zh,"循环帧数","Frames"),"2–3600");
+    ParticleNumber(v,u,"seed",right,y+3*step,lang.Pick(zh,"种子","Seed"),"0–9999");
+}
+fn Inspector(v:gui.Ui,u:View,d:draft.Draft,g:geo.View,zh:bool){
+    let left=v.width-364;let x=left+18;let bottom=v.height-FOOT;
+    let particles=Emitter(d);
+    var canvasH:int64=212;
+    if(particles && v.height<1040){canvasH=164;}
+    let h=bottom-TOP-canvasH-12;
+    Card(v,left,TOP,350,h);
+    gui.label(v,x,TOP+16,99,lang.Pick(zh,"属性","Inspector"),INK,CARD);
+    Action(v,u,"earlier",x+103,TOP+9,95,lang.Pick(zh,"上移","Move up"),"",Selected(d) && draft.CanMove(d,-1),CARD);
+    Action(v,u,"later",x+204,TOP+9,110,lang.Pick(zh,"下移","Move down"),"",Selected(d) && draft.CanMove(d,1),CARD);
+    gui.box(v,x,TOP+52,314,1,EDGE);
+    var gap=Math.Imax(0,Math.Imin(36,(h-527)/5));
+    if(particles){gap=Math.Imax(0,Math.Imin(22,(h-675)/9));}
+    if(Selected(d)){
+        let r=d.rows.Get(d.selected);
+        let id="#"+ToString(d.selected);
+        let y=TOP+66+gap/2;
+        Fill(v,x,y,314,64,12,0x2b3442,CARD);
+        Fill(v,x+10,y+12,40,40,11,WELL,0x2b3442);
+        Glyph(v,x+22,y+24,r.kind,WELL);
+        var parent=lang.Pick(zh,"父级    画布","Parent    Canvas");
+        if(r.parent>=0){parent=lang.Pick(zh,"父级    #","Parent    #")+ToString(r.parent);}
+        let kind=Title(zh,r.kind)+"   "+id;
+        if(d.nextUid>0){
+            var owner=lang.Pick(zh,"根层级","Canvas");
+            if(r.parent>=0){owner=lang.Pick(zh,"父级 #","Parent #")+ToString(r.parent);}
+            gui.label(v,x+62,y+7,134,kind,INK,0x2b3442);
+            gui.label(v,x+197,y+7,110,owner,SOFT,0x2b3442);
+            gui.label(v,x+62,y+33,238,"UID   "+ToString(r.uid),MINT,0x2b3442);
+        }else{
+            gui.label(v,x+62,y+7,238,kind,INK,0x2b3442);
+            gui.label(v,x+62,y+33,238,parent,SOFT,0x2b3442);
+        }
+        var tools=TOP+h-54;
+        if(particles){
+            Transform(v,u,d,g,x,y+76+gap,zh);
+            let at=y+214+2*gap;
+            gui.label(v,x,at+8,112,lang.Pick(zh,"粒子颜色","Color"),INK,CARD);
+            Field(v,u,"color",x+118,at,196,"",r.color);
+            let step=Math.Imax(66,Math.Imin(70+gap,(tools-at-56-gap)/4));
+            ParticleFields(v,u,x,at+50+gap,step,zh);
+            tools=Math.Imin(tools,at+56+gap+4*step);
+        }else{
+            Transform(v,u,d,g,x,y+80+gap,zh);
+            let at=y+221+2*gap;
+            gui.box(v,x,at,314,1,EDGE);
+            gui.label(v,x,at+16,202,lang.Pick(zh,"元素颜色","Layer color"),INK,CARD);
+            gui.label(v,x+237,at+16,78,"RGB",MUTED,CARD);
+            Field(v,u,"color",x,at+49,314,"",r.color);
+            if(r.kind=="text"){
+                gui.label(v,x,at+103,145,lang.Pick(zh,"文本内容","Text"),INK,CARD);
+                gui.label(v,x+178,at+103,136,"ASCII   /   96",MUTED,CARD);
+                Field(v,u,"label",x,at+135,314,"",r.label);
+            }else{
+                gui.label(v,x,at+110,314,lang.Pick(zh,"要显示标题，请添加子文本。","Add a Text child for a caption."),MUTED,CARD);
+            }
+            tools=Math.Imin(tools,at+192+gap);
+        }
+        Action(v,u,"duplicate",x,tools,186,lang.Pick(zh,"复制  Ctrl+D","Duplicate  Ctrl+D"),"",d.rows.Len()<256,CARD);
+        Action(v,u,"delete",x+196,tools,118,lang.Pick(zh,"删除","Delete"),"danger",true,CARD);
+    }else{
+        gui.label(v,x,TOP+88,314,lang.Pick(zh,"未选中元素","No layer selected"),INK,CARD);
+        gui.label(v,x,TOP+120,314,lang.Pick(zh,"在画布或层级中选择一个元素。","Select a layer in the canvas or list."),MUTED,CARD);
+    }
+    let y=bottom-canvasH;
+    Card(v,left,y,350,canvasH);
+    gui.label(v,x,y+16,130,lang.Pick(zh,"画布","Canvas"),INK,CARD);
+    gui.label(v,x+160,y+16,154,ToString(d.width)+" × "+ToString(d.height)+" px",SKY,CARD);
+    gui.box(v,x,y+52,314,1,EDGE);
+    gui.label(v,x,y+69,115,lang.Pick(zh,"背景色","Background"),SOFT,CARD);
+    gui.label(v,x,y+124,115,lang.Pick(zh,"圆角半径","Radius"),SOFT,CARD);
+    Field(v,u,"background",x+120,y+61,194,"",d.background);
+    Field(v,u,"radius",x+120,y+116,194,"R",ToString(d.radius));
+    if(canvasH>=212){
+        gui.label(v,x,y+171,314,lang.Pick(zh,"圆角范围  0 – ","Radius range   0 – ")+ToString(Math.Imin(d.width,d.height)/2)+" px",MUTED,CARD);
+    }
+}
+fn MoveLabel(u:View,id:int32,zh:bool)->string{
+    let source="#"+ToString(id);let target="#"+ToString(u.beforeId);
+    if(u.after){return lang.Pick(zh,"将 "+source+" 移到 "+target+" 之后","Move "+source+" after "+target);}
+    return lang.Pick(zh,"将 "+source+" 移到 "+target+" 之前","Move "+source+" before "+target);
+}
+fn Playback(v:gui.Ui,u:View,y:int64,zh:bool){
+    let x=v.width-584;
+    Fill(v,x,y+3,568,42,13,WELL,BAR);
+    var ink=MUTED;var label=lang.Pick(zh,"播放","Play");
+    if(u.playing){label=lang.Pick(zh,"暂停","Pause");ink=MINT;}
+    Fill(v,x+13,y+20,8,8,4,ink,WELL);
+    gui.label(v,x+31,y+12,154,lang.Pick(zh,"帧  ","Tick  ")+ToString(u.tick),INK,WELL);
+    gui.box(v,x+188,y+13,1,22,EDGE);
+    Action(v,u,"rewind",x+194,y+6,94,lang.Pick(zh,"回到首帧","Rewind"),"quiet",true,WELL);
+    Action(v,u,"prev",x+292,y+6,84,lang.Pick(zh,"上一帧","Prev"),"",true,WELL);
+    Action(v,u,"play",x+380,y+6,96,label,"save",true,WELL);
+    Action(v,u,"next",x+480,y+6,84,lang.Pick(zh,"下一帧","Next"),"",true,WELL);
+}
+fn Footer(v:gui.Ui,u:View,d:draft.Draft,zh:bool){
+    let y=v.height-48;
+    gui.box(v,0,y,v.width,48,BAR);gui.box(v,0,y,v.width,1,EDGE);
+    if(u.confirm!=""){
+        var message=lang.Pick(zh,"有未保存的改动。放弃改动并关闭设计器？","Discard unsaved changes and close the designer?");
+        var label=lang.Pick(zh,"放弃并关闭","Discard and close");
+        var mode="danger";
+        if(u.confirm=="upgrade"){
+            message=lang.Pick(zh,"升级为 V2？每个元素会获得稳定 UID，并可添加粒子。保存后，仅读取 V1 的工具将无法打开此文件。",
+                "Upgrade to V2 for stable layer UIDs and particles? Once saved, this file will require a V2 reader.");
+            label=lang.Pick(zh,"升级为 V2","Upgrade to V2");mode="save";
+        }else if(u.confirm=="delete"){
+            message=lang.Pick(zh,"删除所选元素及全部子元素？删除将变更后续元素的 ID。","Delete this layer and its children? Following layer IDs will change.");
+            if(d.nextUid>0){
+                message=lang.Pick(zh,"删除所选元素及全部子元素？后续行号会改变，保留元素的 UID 不变。",
+                    "Delete this layer and its children? Later rows will be renumbered. Remaining UIDs stay the same.");
+            }
+            label=lang.Pick(zh,"确认删除","Delete layers");
+        }else if(u.confirm=="earlier" || u.confirm=="later"){
+            var move=lang.Pick(zh,"上移所选元素","Move the selected layer up");
+            if(u.confirm=="later"){move=lang.Pick(zh,"下移所选元素","Move the selected layer down");}
+            if(u.beforeId>=0){move=MoveLabel(u,d.selected,zh);}
+            message=move+lang.Pick(zh,"？子元素会一起移动，受影响的 ID 将改变。本次编辑只提示一次。",
+                "? Children move with their parent. Affected IDs will change. This warning appears once per session.");
+            label=lang.Pick(zh,"确认移动","Confirm move");mode="save";
+        }else if(u.confirm=="reload"){
+            message=lang.Pick(zh,"重新载入磁盘上的画布？未保存的改动将丢失。","Reload the canvas from disk and discard local changes?");
+            label=lang.Pick(zh,"放弃并重新载入","Discard and reload");
+        }
+        Fill(v,20,y+11,5,26,2,AMBER,BAR);
+        gui.label(v,40,y+12,v.width-432,message,AMBER,BAR);
+        Action(v,u,"no",v.width-380,y+6,156,lang.Pick(zh,"取消  Esc","Cancel  Esc"),"",true,BAR);
+        Action(v,u,"yes",v.width-214,y+6,196,label,mode,true,BAR);
+        return;
+    }
+    var message=u.note;var ink=SOFT;
+    if(u.warning){ink=AMBER;}
+    if(message=="" && d.error!=""){message=d.error;ink=ROSE;}
+    if(message==""){
+        message=lang.Pick(zh,"滚轮缩放   ·   方向键移动 1 px   ·   Shift + 方向键移动 10 px","Wheel to zoom    ·    Arrow keys move 1 px    ·    Shift + arrows move 10 px");
+        if(u.pan){message=lang.Pick(zh,"拖动画布平移。再次点击平移工具以编辑元素。","Drag to pan. Turn off Pan to edit layers.");ink=SKY;}
+        if(u.field!=""){message=lang.Pick(zh,"Enter 确认   ·   Esc 取消编辑","Enter to apply    ·    Esc to cancel");ink=SKY;}
+        else if(d.nextUid>0 && chrome.Over(v,v.width-584,y+3,568,42)){
+            message=lang.Pick(zh,"预览画布粒子   ·   用上一帧和下一帧检查运动，回到首帧可重放。",
+                "Preview particles. Use Prev and Next to step through the motion, or Rewind to start over.");
+        }
+        else if(chrome.Over(v,v.width-243,TOP+9,211,36) || chrome.Over(v,u.listX+u.listW-GRIP,u.listY,GRIP,u.listH)){
+            message=lang.Pick(zh,"拖动右侧手柄可在同一父级内调整顺序，子元素将一起移动。",
+                "Drag a grip to reorder siblings. Children move with their parent.");
+        }
+    }
+    if(u.dragId>=0){
+        if(Sibling(u,d,u.beforeId)){
+            message=MoveLabel(u,u.dragId,zh)+
+                lang.Pick(zh,"     ·     Esc 取消","     ·     Esc to cancel");
+            ink=MINT;
+        }else{
+            message=lang.Pick(zh,"拖到同级元素的上半行或下半行。松开可取消无效移动。",
+                "Drag over the upper or lower half of a sibling. Release outside to cancel.");
+            ink=AMBER;
+        }
+    }
+    Fill(v,20,y+20,8,8,4,ink,BAR);
+    if(d.nextUid>0){
+        gui.label(v,40,y+12,v.width-640,message,ink,BAR);
+        Playback(v,u,y,zh);
+    }else{
+        gui.label(v,40,y+12,v.width-572,message,ink,BAR);
+        gui.label(v,v.width-523,y+12,503,lang.Pick(zh,"Ctrl+Z 撤销    Ctrl+Y 重做    Ctrl+D 复制    Ctrl+S 保存","Ctrl+Z Undo    Ctrl+Y Redo    Ctrl+D Duplicate    Ctrl+S Save"),MUTED,BAR);
+    }
+}
+pub fn Draw(v:gui.Ui,u:View,d:draft.Draft,g:geo.View,name:string,zh:bool){
+    // During playback the tick changes every frame, the emitter spec rarely.
+    if(Emitter(d)){
+        let spec=d.rows.Get(d.selected).label;
+        if(spec!=u.particleLabel){
+            u.particleLabel=spec;u.particleValues.Clear();
+            let parts=spec.Split(",");var k:int32=0;
+            while(k<parts.Len()){u.particleValues.Push(parts.Get(k));k+=1;}
+        }
+    }
+    gui.box(v,0,0,v.width,v.height,SHELL);
+    gui.hit(v,"cd:back",0,0,v.width,v.height);
+    Topbar(v,u,d,g,name,zh);
+    Hierarchy(v,u,d,g,zh);
+    Inspector(v,u,d,g,zh);
+    Footer(v,u,d,zh);
+}

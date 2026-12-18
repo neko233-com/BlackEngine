@@ -8,7 +8,7 @@ if (![IO.Path]::IsPathFullyQualified($Project) -or $Command -cnotmatch '\A(?:Reg
 $root=[IO.Path]::GetFullPath($Project)
 $dir=Join-Path $root 'Editor'
 $register=$Command -ceq 'Register'
-$entry=$register ? 'toolbar.wang' : "Commands/$Command.wang"
+$entry=$register ? 'Toolbar.wang' : "Commands/$Command.wang"
 function Physical([string]$Path) {
     $item=Get-Item -Force -LiteralPath $Path
     if ($item.LinkType -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw "Refusing linked entry: $Path"}

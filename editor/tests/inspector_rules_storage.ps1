@@ -20,7 +20,7 @@ function Probe([string]$Mode, [string]$Folder = $project) {
 }
 Push-Location $root
 try {
-    Invoke-BeProcess $Wang @('build-bin','tests/inspector_rules_storage.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $Wang @('build-bin','tests/InspectorRulesStorage.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     Probe missing
     [void][IO.Directory]::CreateDirectory("$project/Editor")
     Probe missing

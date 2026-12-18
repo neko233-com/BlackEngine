@@ -50,9 +50,9 @@ foreach ($face in 'NotoSansSC','NotoSerifSC') {
 }
 $example=[ordered]@{
     ToolbarManifest='wang.toml'
-    ToolbarApi='toolbar_api.wang'
-    ToolbarEntry='toolbar.wang'
-    ToolbarReport='Commands/report.wang'
+    ToolbarApi='ToolbarApi.wang'
+    ToolbarEntry='Toolbar.wang'
+    ToolbarReport='Commands/Report.wang'
 }
 $digests=[ordered]@{}
 function Check([string]$id,[string]$path,[string]$reference) {

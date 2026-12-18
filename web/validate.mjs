@@ -4,7 +4,7 @@
 //   node web/validate.mjs <wasm-build-dir> [checklist.txt]
 //
 // Checklist is the deterministic text emitted by:
-//   wang run src/webgpu/webgpu_probe.wang
+//   wang run src/webgpu/WebgpuProbe.wang
 // Pass it explicitly, or drop it as `web-checklist.txt` inside the build dir.
 // Without it the built-in defaults below are used.
 //

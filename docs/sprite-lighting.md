@@ -10,7 +10,7 @@
 
 - 点光 + 1 sprite：lit>0、pixels 统计、hash 双跑一致、frame_hash != 0。
 - ambient-only：lit=0；非法尺寸/负 ambient 显式拒绝。
-- 双端：`wang test tests/sprite_lighting.test.wang -j 1` 与 `--native` 均 2/2。
+- 双端：`wang test tests/SpriteLighting.test.wang -j 1` 与 `--native` 均 2/2。
 
 ## 边界
 

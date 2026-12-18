@@ -1,6 +1,6 @@
 # Editor shortcuts — 设计 / 契约 / 验证
 
-模块：`src/editor/shortcuts.wang`。测试：`tests/shortcuts.test.wang`。
+模块：`src/editor/Shortcuts.wang`。测试：`tests/Shortcuts.test.wang`。
 
 ## 契约（纯 Wang，显式状态）
 
@@ -84,9 +84,9 @@ pub fn dispatch_text(reg: ShortcutRegistry, text: string, ctx: DispatchContext) 
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\editor\shortcuts.wang
-& $w test tests\shortcuts.test.wang -j 1 -v
-& $w test tests\shortcuts.test.wang -j 1 --native -v
+& $w check src\editor\Shortcuts.wang
+& $w test tests\Shortcuts.test.wang -j 1 -v
+& $w test tests\Shortcuts.test.wang -j 1 --native -v
 ```
 
 结果：
@@ -103,7 +103,7 @@ $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 ## 状态 / 边界
 
 - `[implemented]` 解析、内置表、冲突/覆盖、序列化、dispatch + dry-run build_pack，解释器与 native 全绿。
-- 未接线：本车道只读 `editor.wang` / `build_panel.wang` / `input\actions.wang` / `interface-lock.md`，
+- 未接线：本车道只读 `Editor.wang` / `BuildPanel.wang` / `input\Actions.wang` / `interface-lock.md`，
   没有把快捷键接到真实键盘事件循环；`command_palette/save/undo/redo/play_toggle` 等 id 需编辑器层补 if/else。
   这不是能力阻塞，是本车道文件所有权边界。
 - 未做：持久化到用户配置文件的磁盘读写（本模块只提供确定性文本 serialize/deserialize）。

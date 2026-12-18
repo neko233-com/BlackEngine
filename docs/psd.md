@@ -1,6 +1,6 @@
 # PSD → Wang 预制体
 
-[implemented] 在构建机上读取分层 PSD，生成可读的层级文件和去重的透明 PNG。Wang 的 `src/editor/psd_prefab.wang` 将它转换成 `scene/prefab.wang` 的真实 `Prefab`，用于实例化和热替换。游戏端不需要 Node、浏览器或 Photoshop。
+[implemented] 在构建机上读取分层 PSD，生成可读的层级文件和去重的透明 PNG。Wang 的 `src/editor/PsdPrefab.wang` 将它转换成 `scene/Prefab.wang` 的真实 `Prefab`，用于实例化和热替换。游戏端不需要 Node、浏览器或 Photoshop。
 
 ## 导入
 
@@ -36,10 +36,10 @@ pwsh -NoProfile -File tools/import-psd.ps1 -Psd ./art/menu.psd -OutDir ./build/u
 从 `src/` 下的 Wang 文件导入模块，使用沙箱内相对路径。先检查 error，成功后再替换运行中的对象：
 
 ```wang
-import "editor/psd_prefab.wang" as psd;
-import "scene/prefab.wang" as pref;
-import "core/scene.wang" as scene;
-import "assets/manager.wang" as assets;
+import "editor/PsdPrefab.wang" as psd;
+import "scene/Prefab.wang" as pref;
+import "core/Scene.wang" as scene;
+import "assets/Manager.wang" as assets;
 
 @version("1")
 fn main() {

@@ -1,6 +1,6 @@
 # 独立 PM 的本地存储
 
-[pm_host.wang](../src/pm_host.wang) 只使用 Wang 和 Windows x64 原生接口。它负责命令行、文件、进程和窗口，任务字段与依赖关系由上层校验。命令行参数使用 Windows 的 Unicode 解析器，第 0 项来自当前程序的绝对路径，应用据此查找同目录的 `pm.html`。
+[PmHost.wang](../src/PmHost.wang) 只使用 Wang 和 Windows x64 原生接口。它负责命令行、文件、进程和窗口，任务字段与依赖关系由上层校验。命令行参数使用 Windows 的 Unicode 解析器，第 0 项来自当前程序的绝对路径，应用据此查找同目录的 `pm.html`。
 
 ## 文档与并发保存
 

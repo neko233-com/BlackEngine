@@ -11,7 +11,7 @@
   - `Ptr.ToCstr` 在 native AOT 下**只接受字面量**——本文件所有 DLL 名与函数名均为字面量。
   - 缺库 / 缺符号须显式报错，禁止静默降级。
   - Win64 / Linux x64 / ARM64 三套 ABI 槽位模型有 Rust 单测；仅 Windows x64 双侧实跑通过，其余平台未实跑。
-- 可复用的 Vulkan 设备扩展查询：`src/graphics/swapchain.wang::has_device_extension` 已实测 `vkEnumerateDeviceExtensionProperties`，`VkExtensionProperties` 布局为 `extensionName[256]@0 + specVersion@256`，stride **260**。本探测直接复用该布局（不修改 swapchain.wang）。
+- 可复用的 Vulkan 设备扩展查询：`src/graphics/Swapchain.wang::has_device_extension` 已实测 `vkEnumerateDeviceExtensionProperties`，`VkExtensionProperties` 布局为 `extensionName[256]@0 + specVersion@256`，stride **260**。本探测直接复用该布局（不修改 Swapchain.wang）。
 - 注意：Vulkan 官方入口名是 `vkEnumerateDeviceExtensionProperties`，不存在 `vkGetPhysicalDeviceExtensionProperties`；任务描述中的后者按前者实现。
 
 ## 2. 硬件探测真实输出
@@ -21,9 +21,9 @@
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\graphics\rt_probe.wang
-& $w test tests\rt_probe.test.wang -j 1 -v
-& $w test tests\rt_probe.test.wang -j 1 --native -v
+& $w check src\graphics\RtProbe.wang
+& $w test tests\RtProbe.test.wang -j 1 -v
+& $w test tests\RtProbe.test.wang -j 1 --native -v
 ```
 
 实测输出（来自 `real_extension_query` 的 stdout；interpreter 与 native 双侧一致）：
@@ -59,7 +59,7 @@ rt-probe error:
 
 ### [current] 只到"扩展是否暴露"的探测
 
-- `src/graphics/rt_probe.wang`：`probe()` 返回 `RtProbeResult { linked, device_count, extension_found, error }`。
+- `src/graphics/RtProbe.wang`：`probe()` 返回 `RtProbeResult { linked, device_count, extension_found, error }`。
 - 无全局可变、无墙钟；每次调用创建并销毁自己的 VkInstance；无窗口 / present / draw，headless-safe。
 - 纯逻辑（结果结构、无 loader graceful fail、投影顺序、二次调用一致）可脱离 GPU 测试。
 - 状态：**探测已实现**；低开销光线追踪 `[planned]`；DLSS 5 `[blocked]`。
@@ -68,9 +68,9 @@ rt-probe error:
 
 | 项 | 命令 | 状态 |
 |---|---|---|
-| 语法检查 | `& $w check src\graphics\rt_probe.wang` | 本轮执行，结果见 §5 |
-| 解释器套件 | `& $w test tests\rt_probe.test.wang -j 1` | 本轮执行，结果见 §5 |
-| native AOT 套件 | `& $w test tests\rt_probe.test.wang -j 1 --native` | 本轮执行，结果见 §5 |
+| 语法检查 | `& $w check src\graphics\RtProbe.wang` | 本轮执行，结果见 §5 |
+| 解释器套件 | `& $w test tests\RtProbe.test.wang -j 1` | 本轮执行，结果见 §5 |
+| native AOT 套件 | `& $w test tests\RtProbe.test.wang -j 1 --native` | 本轮执行，结果见 §5 |
 | 全量测试 | 未跑（按要求"不要跑全量"） | 未验证 |
 
 ## 5. 本轮命令与结果

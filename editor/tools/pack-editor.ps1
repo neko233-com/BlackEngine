@@ -78,9 +78,9 @@ foreach ($folder in 'examples','examples/Editor','examples/Editor/Commands') {
 }
 $toolbar=[ordered]@{
     ToolbarManifest='wang.toml'
-    ToolbarApi='toolbar_api.wang'
-    ToolbarEntry='toolbar.wang'
-    ToolbarReport='Commands/report.wang'
+    ToolbarApi='ToolbarApi.wang'
+    ToolbarEntry='Toolbar.wang'
+    ToolbarReport='Commands/Report.wang'
 }
 foreach ($file in $toolbar.GetEnumerator()) {
     $group=if ($file.Key -ceq 'ToolbarReport') {'ToolbarHandlers'} else {'ToolbarProject'}
@@ -95,8 +95,8 @@ foreach ($folder in '.','packages','packages/player-emitter','packages/damage-mo
 }
 $emitter=[ordered]@{
     EmitterManifest='packages/player-emitter/wang.toml'
-    EmitterSource='src/particles/player_emitter.wang'
-    EmitterVfx='src/particles/vfx.wang'
+    EmitterSource='src/particles/PlayerEmitter.wang'
+    EmitterVfx='src/particles/Vfx.wang'
 }
 foreach ($file in $emitter.GetEnumerator()) {
     $group=if ($file.Key -ceq 'EmitterManifest') {'EmitterProject'} else {'EmitterCode'}
@@ -104,10 +104,10 @@ foreach ($file in $emitter.GetEnumerator()) {
 }
 $spine=[ordered]@{
     SpineManifest='packages/spine43/wang.toml'
-    SpineSource='src/lib/spine43.wang'
-    SpineMath='src/core/bmath.wang'
-    SpineImage='src/core/image.wang'
-    SpinePng='src/core/png.wang'
+    SpineSource='src/lib/Spine43.wang'
+    SpineMath='src/core/Bmath.wang'
+    SpineImage='src/core/Image.wang'
+    SpinePng='src/core/Png.wang'
 }
 foreach ($file in $spine.GetEnumerator()) {
     $group=switch ($file.Key) { SpineManifest {'SpineProject'} SpineSource {'SpineLib'} default {'SpineCore'} }
@@ -115,7 +115,7 @@ foreach ($file in $spine.GetEnumerator()) {
 }
 $editorToml=Get-Content -LiteralPath "$stage/Sources/BlackEngine-Editor/wang.toml" -Raw
 Include MotionProject MotionManifest 'Sources/BlackEngine/packages/damage-motion/wang.toml' "$engine/packages/damage-motion/wang.toml"
-Include MotionCode MotionSource 'Sources/BlackEngine/packages/damage-motion/src/lib.wang' "$engine/packages/damage-motion/src/lib.wang"
+Include MotionCode MotionSource 'Sources/BlackEngine/packages/damage-motion/src/Lib.wang' "$engine/packages/damage-motion/src/Lib.wang"
 $motionToml=Get-Content -LiteralPath "$stage/Sources/BlackEngine/packages/damage-motion/wang.toml" -Raw
 if ($editorToml -cnotmatch '(?m)^motion\s*=\s*\{\s*path\s*=\s*"\.\./BlackEngine/packages/damage-motion"\s*\}\s*$' -or
     $motionToml -cnotmatch '(?m)^entry\s*=\s*"src/lib\.wang"\s*$') {

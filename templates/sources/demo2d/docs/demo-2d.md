@@ -3,7 +3,7 @@
 ## Scope
 
 Standalone Git repo (`BlackEngine-Demo2D`). Pure Wang, software raster only.
-Render core (`src/anime.wang`) has **no fs import**; PNG file IO lives only in
+Render core (`src/Anime.wang`) has **no fs import**; PNG file IO lives only in
 the proof runner and tests. No wall clock, no random source, no global mutable
 state, no graphics FFI. Everything is a function of `(state, input, dt)` plus an
 explicit seed carried inside the state.
@@ -27,7 +27,7 @@ explicit seed carried inside the state.
 | death / restart | hp <= 0 -> status `dead`; `Restart(seed)` rebuilds a fresh deterministic run |
 | score | +10 per kill, +2 per gem, +50 per level; also reported: kills, level, survival time |
 
-## Anime / cel rendering (`src/anime.wang`)
+## Anime / cel rendering (`src/Anime.wang`)
 
 - **Q-chibi sprites**: player = radius-5 head + 6x4 body; enemies = radius-4 head + body.
   Each Q character gets face pixels (eyes + smile/frown) drawn after shading.
@@ -98,8 +98,8 @@ From this repo root, with the absolute compiler path:
 $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 & $w check src\main.wang
 & $w run src\main.wang
-& $w test tests\demo_2d.test.wang -j 1
-& $w test tests\demo_2d.test.wang -j 1 --native
+& $w test tests\Demo2d.test.wang -j 1
+& $w test tests\Demo2d.test.wang -j 1 --native
 ```
 
 ## Boundaries
@@ -107,5 +107,5 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - APK / wasm: drive `Step` + `AnimeRenderScene` directly; use `AnimePngEncode`
   only when a byte blob is needed. **Do not call `RunDemo` / `save_png`** —
   those use `fs` and exist only for offline proof generation.
-- PNG saving happens in `main.wang` proof layer and tests, never in `anime.wang`.
+- PNG saving happens in `main.wang` proof layer and tests, never in `Anime.wang`.
 - No Android emulator / adb on this host: on-device and MuMu runs **未验证**.

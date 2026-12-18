@@ -92,7 +92,7 @@ function Test-Live {
 }
 Push-Location -LiteralPath $root
 try {
-    Invoke-BeProcess $Wang @('build-bin','tests/particles.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $Wang @('build-bin','tests/Particles.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     Add-Type -AssemblyName System.Drawing
     if ($Live) { Test-Live; return }

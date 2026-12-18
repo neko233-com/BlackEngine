@@ -29,7 +29,7 @@ function Test-ShaderPixel([int]$X,[int]$Y,[int]$RGB,[int]$Tolerance=0){
 Push-Location $lib
 try {
     foreach($mode in 'interpreter','native'){
-        $argv=@('test','tests/options.test.wang')
+        $argv=@('test','tests/Options.test.wang')
         if($mode -eq 'native'){$argv+='--native'}
         $result=Invoke-BeProcess $wang $argv 120 -SlotWaitSeconds 30
         if(!($result -match '\b2 passed\b')){

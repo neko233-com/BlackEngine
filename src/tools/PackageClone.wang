@@ -1,0 +1,97 @@
+// BlackEngine — PackageManager 真安装编排（解释器侧）。
+//
+// 实际 git 子进程由 `os.exec` 派生，控制台窗口隐藏（CREATE_NO_WINDOW）。
+// 本模块只做 clone / 取 commit / 缓存复用判定；清单与锁文件仍在
+// `PackageManager.wang` 维护。AOT / wasm 宿主不派生进程。
+
+import fs;
+import os;
+
+@Version("1")
+
+/// 解析 git 可执行：先试 PATH 的 `git`，失败回退 Windows 常见安装路径。
+fn GitBin() -> string {
+    let probe = os.exec("git", ["--version"], "");
+    if Json.AsI64(Json.Get(probe, "code")) == 0 {
+        return "git";
+    }
+    return "C:\\Program Files\\Git\\cmd\\git.exe";
+}
+
+fn RunGit(args: List<string>, cwd: string) -> json {
+    return os.exec(GitBin(), args, cwd);
+}
+
+// A failed local clone can leave git-upload-pack alive after git exits on
+// Windows. Check exact local refs before starting that transport. Remote URLs
+// still use one authenticated clone, with no extra connection for discovery.
+fn HasLocalRef(source: string, ref_name: string) -> bool {
+    let r = RunGit(["-C", source, "show-ref", "--verify", "--quiet", ref_name], "");
+    return Json.AsI64(Json.Get(r, "code")) == 0;
+}
+
+/// 读取工作树 HEAD commit；失败返回空串。
+fn HeadCommit(cwd: string) -> string {
+    let args: List<string> = List.New();
+    args.Push("rev-parse");
+    args.Push("HEAD");
+    let r = RunGit(args, cwd);
+    if Json.AsI64(Json.Get(r, "code")) != 0 {
+        return "";
+    }
+    return Json.AsString(Json.Get(r, "stdout")).Trim();
+}
+
+fn Envelope(ok: bool, commit: string, reused: bool, error: string) -> json {
+    let e = Json.Object();
+    Json.Put(e, "ok", Json.FromBool(ok));
+    Json.Put(e, "commit", Json.FromString(commit));
+    Json.Put(e, "reused", Json.FromBool(reused));
+    Json.Put(e, "error", Json.FromString(error));
+    return e;
+}
+
+/// 确保 `<cache_root>/<name>` 已是目标包的浅克隆。
+/// 已存在则复用缓存（`reused=true`），不重复 clone；否则
+/// `git clone --depth 1 [--branch <tag>] <url> <dir>`。
+/// clone 失败清理半成品目录并返回明确错误。
+pub fn EnsureClone(name: string, url: string, tag: string, cache_root: string) -> json {
+    let dir = cache_root + "/" + name;
+    if Fs.Exists(dir) {
+        return Envelope(true, HeadCommit(dir), true, "");
+    }
+    if tag.Len() > 0 && Fs.Exists(url) {
+        if !HasLocalRef(url, "refs/tags/" + tag) && !HasLocalRef(url, "refs/heads/" + tag) {
+            return Envelope(false, "", false, "Cannot resolve local Git tag or branch: " + tag);
+        }
+    }
+
+    var args: List<string> = List.New();
+    args.Push("clone");
+    args.Push("--depth");
+    args.Push("1");
+    if tag.Len() > 0 {
+        args.Push("--branch");
+        args.Push(tag);
+    }
+    args.Push("--");
+    args.Push(url);
+    args.Push(dir);
+
+    let r = RunGit(args, "");
+    if Json.AsI64(Json.Get(r, "code")) != 0 {
+        if Fs.Exists(dir) {
+            fs.remove_all(dir);
+        }
+        let stderr = Json.AsString(Json.Get(r, "stderr")).Trim();
+        let stdout = Json.AsString(Json.Get(r, "stdout")).Trim();
+        var msg = stderr;
+        if msg.Len() == 0 {
+            msg = stdout;
+        }
+        return Envelope(false, "", false, msg);
+    }
+
+    let commit = HeadCommit(dir);
+    return Envelope(true, commit, false, "");
+}

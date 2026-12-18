@@ -1,0 +1,370 @@
+// Read-only Inspector. Never invoke external programs or start playback
+// on selection, refresh, hover, keyboard focus or restoration of a layout.
+import gui;
+import "Browser.wang" as browser;
+import "Host.wang" as host;
+import "AudioPeaks.wang" as peaks;
+import "AudioRange.wang" as range;
+import "AudioPlayer.wang" as player;
+import "Stylesheet.wang" as css;
+import "Chrome.wang" as chrome;
+import "Pointer.wang" as mouse;
+import "Local.wang" as lang;
+@Version("1")
+
+pub class View {
+    path:string;name:string;bytes:int64;stamp:int64;memory:ptr;
+    data:peaks.Index;area:range.View;output:player.Player;
+    paint:css.Style;bars:List<int64>;width:int64;first:int64;last:int64;
+    left:int64;right:int64;screenW:int64;screenH:int64;
+    peakL:int64;peakR:int64;renderHead:int64;
+}
+pub fn View()->View{
+    return new View{path:"",name:"",bytes:0,stamp:0,memory:Ptr.Null(),
+        data:peaks.Empty(),area:range.View(0,0),output:player.Player(),
+        paint:css.Style(),bars:List.New(),width:0,first:0,last:0,
+        left:0,right:0,screenW:0,screenH:0,peakL:0,peakR:0,renderHead:-1};
+}
+pub fn Close(a:View){
+    if(a.path=="" && !a.output.pending){return;}
+    player.Stop(a.output);
+    peaks.Close(a.data);
+    if(!Ptr.IsNull(a.memory)){Ptr.Free(a.memory);a.memory=Ptr.Null();}
+    range.Reset(a.area,0,0);
+    a.path="";a.name="";a.bytes=0;a.stamp=0;a.width=0;a.renderHead= -1;
+    a.peakL=0;a.peakR=0;a.bars.Clear();
+}
+pub fn Select(a:View,b:browser.View,path:string){
+    Close(a);
+    if(!browser.WavPath(path)){return;}
+    let info=browser.WavInfo(b,path);
+    let parts=path.Split("/");
+    a.path=path;a.name=parts.Get(parts.Len()-1);
+    a.bytes=info.bytes;a.stamp=info.stamp;
+    if(info.bytes<44 || info.bytes>33554432){a.data.error="size_or_access";return;}
+    let file=host.BoundedSnapshot(b.root+"/"+path,33554432,true,44);
+    if(Ptr.IsNull(file.data)){a.data.error="snapshot";return;}
+    let after=browser.WavInfo(b,path);
+    if(file.size!=a.bytes || after.bytes!=a.bytes || after.stamp!=a.stamp){
+        Ptr.Free(file.data);a.data.error="file_changed";return;
+    }
+    if(!peaks.Inspect(a.data,file.data,file.size)){Ptr.Free(file.data);return;}
+    a.memory=file.data;
+    range.Reset(a.area,a.data.frames,a.data.rate);
+    peaks.Advance(a.data,512);
+}
+pub fn Refresh(a:View,b:browser.View)->bool{
+    if(a.path=="" || a.area.dragging){return false;}
+    let info=browser.WavInfo(b,a.path);
+    if(info.bytes==a.bytes && info.stamp==a.stamp){return false;}
+    let previous=a.path;Select(a,b,previous);return true;
+}
+pub fn Ready(a:View)->bool{return a.area.ok && a.data.processed==a.data.frames;}
+pub fn Tick(a:View,v:gui.Ui,visible:bool)->bool{
+    let p=a.output;
+    var changed=false;
+    if(p.active || p.pending){
+        let active=p.active;let pending=p.pending;
+        if(active && (!visible || !mouse.Foreground(v))){player.Stop(p);}
+        else{player.Poll(p);}
+        changed=p.active!=active || pending!=p.pending;
+        if(p.active && !p.paused){
+            let x=range.Pixel(a.area,p.position,0,a.width);
+            if(x!=a.renderHead){changed=true;a.renderHead=x;}
+        }
+    }
+    if(a.path!="" && !Ready(a)){
+        let indexed=a.data.processed;
+        if(peaks.Advance(a.data,1024) && (Ready(a) || indexed*100/a.data.frames!=a.data.processed*100/a.data.frames)){
+            changed=true;
+        }
+    }
+    return changed;
+}
+fn Clock(ms:int64)->string{
+    let minutes=ms/60000;let seconds=ms/1000%60;let tail=ms%1000;
+    var result=ToString(minutes)+":";
+    if(seconds<10){result+="0";}
+    result+=ToString(seconds)+".";
+    if(tail<100){result+="0";}if(tail<10){result+="0";}
+    return result+ToString(tail);
+}
+fn ShortRate(rate:int64)->string{
+    if(rate%1000==0){return ToString(rate/1000)+" kHz";}
+    if(rate%100==0){return ToString(rate/1000)+"."+ToString(rate%1000/100)+" kHz";}
+    return ToString(rate)+" Hz";
+}
+fn Button(a:View,v:gui.Ui,sheet:css.Sheet,x:int64,y:int64,w:int64,id:string,name:string,on:bool,enabled:bool){
+    let t=a.paint;
+    let hover=enabled && chrome.Over(v,x,y,w,32);
+    css.Resolve(sheet,t,id,"button audio",hover,on,false,!enabled);
+    chrome.Paint(v,t,x,y,w,32,0x323232,false);
+    // Short transport labels use a fixed two-ideograph or Latin caption.
+    var extent=name.Len()*8;
+    if(name=="−" || name=="×"){extent=10;}
+    if(extent>40 && id!="play" && id!="reload"){extent=32;}
+    let pad=Math.Imax(4,(w-extent)/2);
+    gui.label(v,x+pad,y+5,w-pad-3,name,t.fg,t.bg);
+    if(enabled){gui.hit(v,"wav:"+id,x,y,w,32);}
+}
+fn Label(v:gui.Ui,x:int64,y:int64,w:int64,value:string){
+    gui.label(v,x,y,w,value,0xb9bdc4,0x323232);
+}
+fn Bars(a:View,w:int64){
+    let r=a.area;
+    if(a.width==w && a.first==r.first && a.last==r.last){return;}
+    a.width=w;a.first=r.first;a.last=r.last;
+    a.peakL=0;a.peakR=0;
+    let count=w*a.data.channels*2;
+    while(a.bars.Len()<count){a.bars.Push(0);}
+    var i:int64=0;
+    while(i<w){
+        let lo=range.At(r,i,0,w);
+        let hi=Math.Imax(lo+1,range.At(r,i+1,0,w));
+        var ch:int64=0;
+        while(ch<a.data.channels){
+            let at=(w*ch+i)*2;
+            if(!peaks.Query(a.data,lo,hi,ch)){Panic("WAV envelope outside indexed window");}
+            a.bars.Set(at as int32,a.data.low);
+            let next=at+1;a.bars.Set(next as int32,a.data.high);
+            let magnitude=Math.Imax(-a.data.low,a.data.high);
+            if(ch==0){a.peakL=Math.Imax(a.peakL,magnitude);}
+            else{a.peakR=Math.Imax(a.peakR,magnitude);}
+            ch+=1;
+        }
+        i+=1;
+    }
+}
+fn Trace(a:View,v:gui.Ui,x:int64,y:int64,w:int64,h:int64,ch:int64){
+    let center=y+h/2;let radius=h/2-6;
+    var ink:int64=0x7bc3ff;if(ch==1){ink=0x69d6bb;}
+    gui.box(v,x,center,w,1,0x465365);
+    var i:int64=0;var top=center;var bottom=center;
+    while(i<w){
+        let offset=(ch*w+i)*2;let high=offset+1;
+        let y0=center-a.bars.Get(high as int32)*radius/32768;
+        let y1=center-a.bars.Get(offset as int32)*radius/32768;
+        var from=y0;var to=y1;
+        if(i>0 && y0>bottom){from=bottom;}
+        if(i>0 && y1<top){to=top;}
+        gui.box(v,x+i,from,1,to-from+1,ink);
+        top=y0;bottom=y1;i+=1;
+    }
+}
+fn Graph(a:View,v:gui.Ui,x:int64,y:int64,w:int64,h:int64){
+    let r=a.area;
+    Bars(a,w);
+    chrome.Fill(v,x-8,y-8,w+16,h+16,11,0x1d232c,0x323232,false);
+    if(range.Selected(r)){
+        let start=range.SelectionLeft(r,x,w);let end=range.SelectionRight(r,x,w);
+        if(end>start){
+            gui.box(v,start,y,end-start,h,0x234569);
+            gui.box(v,start,y,1,h,0x5c92cb);
+            gui.box(v,end-1,y,1,h,0x5c92cb);
+        }
+    }
+    var i:int64=1;
+    while(i<8){gui.box(v,x+w*i/8,y,1,h,0x354252);i+=1;}
+    let height=h/a.data.channels;
+    Trace(a,v,x,y,w,height,0);
+    if(a.data.channels==2){gui.box(v,x,y+height,w,1,0x404b58);Trace(a,v,x,y+height,w,height,1);}
+    var head=r.head;if(a.output.active){head=a.output.position;}
+    if(head>=r.first && head<r.last){
+        let at=range.Pixel(r,head,x,w);
+        gui.box(v,at,y,1,h,0xf9d67a);gui.box(v,at-2,y,5,4,0xf9d67a);
+    }
+    gui.hit(v,"wav:wave",x,y,w,h);
+    let top=y+h+18;
+    chrome.Fill(v,x,top,w,6,3,0x202020,0x323232,false);
+    let left=w*r.first/r.frames;
+    let length=Math.Imax(5,w*(r.last-r.first)/r.frames);
+    chrome.Fill(v,x+Math.Imin(w-length,left),top,length,6,3,0x87b7e5,0x323232,false);
+    gui.hit(v,"wav:overview",x,top-5,w,16);
+}
+fn Meter(v:gui.Ui,x:int64,y:int64,w:int64,name:string,peak:int64,color:int64){
+    var ink=color;
+    Label(v,x,y,w/2,name);
+    let percent=ToString(peak*100/32768)+"%";
+    Label(v,x+w-50,y,50,percent);
+    chrome.Fill(v,x,y+26,w,6,3,0x202020,0x323232,false);
+    if(peak>=32767){ink=0xffad75;}
+    chrome.Fill(v,x,y+26,w*peak/32768,6,3,ink,0x202020,false);
+}
+pub fn Draw(a:View,v:gui.Ui,sheet:css.Sheet,zh:bool,x:int64){
+    let w=Math.Imin(8192,v.width-x-15);
+    if(w<180){return;}
+    let r=a.area;let p=a.output;
+    Button(a,v,sheet,x+w-35,57,32,"close","×",false,true);
+    chrome.Fill(v,x,101,44,44,10,0x244467,0x323232,false);
+    var k:int64=0;
+    while(k<7){
+        let h=4+((k*3+2)%7)*3;
+        gui.box(v,x+9+k*4,123-h/2,2,h,0x91d0ff);k+=1;
+    }
+    gui.label(v,x+56,99,w-56,a.name,0xf1f3f7,0x323232);
+    var kind=lang.Pick(zh,"音频剪辑","Audio Clip")+"  /  WAV";
+    if(r.ok && w>=310){kind+="  ·  "+browser.Size(a.bytes);}
+    Label(v,x+56,123,w-56,kind);
+    gui.box(v,x,158,w,1,0x202020);
+    if(!r.ok){
+        gui.label(v,x,176,w,lang.Pick(zh,"无法读取音频","Audio unavailable"),0xffbc85,0x323232);
+        Label(v,x,204,w,a.data.error);
+        Label(v,x,232,w,lang.Pick(zh,"支持单声道或立体声 PCM16 WAV","Use mono or stereo PCM16 WAV"));
+        Label(v,x,258,w,"8 – 384 kHz   /   32 MiB");
+        Button(a,v,sheet,x,304,105,"reload",lang.Pick(zh,"重新载入","Reload"),false,true);
+        return;
+    }
+    var type=lang.Pick(zh,"单声道","Mono");
+    if(a.data.channels==2){type=lang.Pick(zh,"立体声","Stereo");}
+    let duration=Clock(range.Millis(r,r.frames));
+    Label(v,x,172,w-90,ShortRate(r.rate)+"   ·   "+type);
+    Label(v,x+w-84,172,84,duration);
+    if(!Ready(a)){
+        let percent=a.data.processed*100/a.data.frames;
+        Label(v,x,216,w,lang.Pick(zh,"正在建立波形索引","Indexing waveform")+"  "+ToString(percent)+"%");
+        chrome.Fill(v,x,249,w,6,3,0x202020,0x323232,false);
+        chrome.Fill(v,x,249,w*percent/100,6,3,0x79bef6,0x202020,false);
+        return;
+    }
+    let unit=(w-18)/4;
+    var play=lang.Pick(zh,"播放","Play");
+    if(p.active && !p.paused){play=lang.Pick(zh,"暂停","Pause");}
+    if(p.paused){play=lang.Pick(zh,"继续","Resume");}
+    Button(a,v,sheet,x,207,unit,"play",play,true,!p.pending);
+    Button(a,v,sheet,x+unit+6,207,unit,"stop",lang.Pick(zh,"停止","Stop"),false,p.active || p.pending);
+    Button(a,v,sheet,x+2*unit+12,207,unit,"loop",lang.Pick(zh,"循环","Loop"),r.loop,range.Selected(r) && !p.pending);
+    Button(a,v,sheet,x+3*unit+18,207,unit,"fit",lang.Pick(zh,"全览","Fit"),false,true);
+    let h=Math.Imin(320,Math.Imax(124,w*3/5));
+    Label(v,x+6,255,88,Clock(range.Millis(r,r.first)));
+    Label(v,x+w-88,255,88,Clock(range.Millis(r,r.last)));
+    if(w>=318){Label(v,x+w/2-40,255,85,Clock(range.Millis(r,(r.first+r.last)/2)));}
+    Graph(a,v,x+8,288,w-16,h);
+    let y=332+h;
+    Button(a,v,sheet,x,y,unit,"minus","−",false,r.last-r.first<r.frames);
+    Button(a,v,sheet,x+unit+6,y,unit,"plus","+",false,r.last-r.first>1);
+    Button(a,v,sheet,x+2*unit+12,y,unit,"zoom",lang.Pick(zh,"选段","Zoom"),false,range.Selected(r));
+    Button(a,v,sheet,x+3*unit+18,y,unit,"clear",lang.Pick(zh,"清除","Clear"),false,range.Selected(r));
+    gui.box(v,x,y+48,w,1,0x202020);
+    var head=r.head;if(p.active){head=p.position;}
+    Label(v,x,y+62,105,lang.Pick(zh,"播放头","Playhead"));
+    gui.label(v,x+110,y+62,w-110,Clock(range.Millis(r,head)),0xffda8d,0x323232);
+    Label(v,x,y+90,105,lang.Pick(zh,"选择范围","Selection"));
+    var span="—";
+    if(range.Selected(r)){span=ToString(r.end-r.start)+lang.Pick(zh," 帧"," frames");}
+    gui.label(v,x+110,y+90,w-110,span,0xaed6fd,0x323232);
+    if(range.Selected(r)){Label(v,x,y+118,w,Clock(range.Millis(r,r.start))+"  –  "+Clock(range.Millis(r,r.end)));}
+    else{Label(v,x,y+118,w,lang.Pick(zh,"拖动选择音频片段","Drag across the waveform to select"));}
+    Label(v,x,y+156,w,lang.Pick(zh,"可见范围峰值","Visible peaks"));
+    if(a.data.channels==2){
+        Meter(v,x,y+185,(w-20)/2,"L",a.peakL,0x7bc3ff);
+        Meter(v,x+w/2+10,y+185,(w-20)/2,"R",a.peakR,0x69d6bb);
+    }else{Meter(v,x,y+185,w,type,a.peakL,0x7bc3ff);}
+    var message=p.error;if(p.pending){message=p.release_error;}
+    if(message!=""){gui.label(v,x,y+239,w,message,0xffbc85,0x323232);}
+    else{Label(v,x,y+239,w,lang.Pick(zh,"滚轮缩放   ·   Shift + 滚轮平移","Wheel to zoom   ·   Shift + wheel to pan"));}
+    Button(a,v,sheet,x,y+278,100,"reload",lang.Pick(zh,"重新载入","Reload"),false,true);
+}
+
+fn Audition(a:View,b:browser.View){
+    let r=a.area;let p=a.output;
+    if(p.active && !p.paused){player.Pause(p);return;}
+    if(Refresh(a,b) || !Ready(a) || p.pending){return;}
+    if(p.paused){player.Resume(p);return;}
+    player.Play(p,a.data.pcm,a.data.channels,r.rate,r.frames,range.PlayFrom(r),range.PlayUntil(r),range.Looping(r),true);
+}
+pub fn Drag(a:View,v:gui.Ui){
+    let r=a.area;
+    let cancel=v.key==27 || v.key==516 || v.close || !mouse.Owns(v) || !mouse.Foreground(v) ||
+        v.width!=a.screenW || v.height!=a.screenH || (v.key==0 && !mouse.Pressed(1));
+    v.dirty=true;
+    if(!cancel && v.key!=514){
+        if(v.key==512){range.Drag(r,v.host.x,a.left,a.right-a.left);}
+        return;
+    }
+    if(cancel){range.Cancel(r);}else{range.Release(r,v.host.x,a.left,a.right-a.left);}
+    gui.drag_samples(v,false);
+    if(mouse.Owns(v)){mouse.Release();}
+}
+fn Position(a:View,v:gui.Ui,shift:bool){
+    let r=a.area;
+    var i=v.hits.Len()-1;
+    while(i>=0){
+        let hit=v.hits.Get(i);i-=1;
+        if(hit.id!=v.target){continue;}
+        let x=v.host.x;
+        if(v.wheel!=0){
+            if(shift){
+                let amount=Math.Imax(1,(r.last-r.first)/5);
+                if(v.wheel>0){range.Pan(r,-amount);}else{range.Pan(r,amount);}
+            }else{range.Zoom(r,x,hit.x,hit.w,v.wheel>0);}
+        }else if(v.target=="wav:overview"){
+            range.Pan(r,(x-hit.x)*r.frames/hit.w-(r.first+r.last)/2);
+        }else if(range.Begin(r,x,hit.x,hit.w)){
+            if(a.output.active){player.Stop(a.output);}
+            a.left=hit.x;a.right=hit.x+hit.w;a.screenW=v.width;a.screenH=v.height;
+            mouse.Capture(v);
+            if(mouse.Owns(v)){gui.drag_samples(v,true);}else{range.Cancel(r);}
+        }
+        return;
+    }
+}
+pub fn Event(a:View,b:browser.View,v:gui.Ui,focused:bool)->bool{
+    if(a.path==""){return false;}
+    let r=a.area;let p=a.output;
+    let shift=mouse.Pressed(16);
+    if(v.wheel!=0 || v.key==513){
+        let id=v.target;
+        if(!id.StartsWith("wav:")){return false;}
+        if(v.wheel!=0 && id!="wav:wave"){return false;}
+        if(id=="wav:close"){Close(a);return true;}
+        if(id=="wav:reload"){let path=a.path;Select(a,b,path);return true;}
+        if(!Ready(a)){return true;}
+        if(id=="wav:wave" || id=="wav:overview"){Position(a,v,shift);}
+        else if(id=="wav:play"){Audition(a,b);}
+        else if(id=="wav:stop"){player.Stop(p);}
+        else if(id=="wav:loop"){
+            if(range.ToggleLoop(r) && p.active && !player.SetLoop(p,r.loop)){range.ToggleLoop(r);}
+        }
+        else if(id=="wav:fit"){range.Fit(r);}
+        else if(id=="wav:zoom"){range.ZoomSelection(r);}
+        else if(id=="wav:clear"){player.Stop(p);range.Clear(r);}
+        else if(id=="wav:minus" || id=="wav:plus"){range.Zoom(r,1,0,2,id=="wav:plus");}
+        return true;
+    }
+    if(!focused || mouse.Pressed(18)){return false;}
+    if(v.key==27 && (p.active || range.Selected(r))){
+        if(p.active){player.Stop(p);}else{range.Clear(r);}
+        return true;
+    }
+    if(!Ready(a)){return false;}
+    if(v.ctrl && v.key==65){player.Stop(p);range.Select(r,0,r.frames);return true;}
+    if(v.ctrl){return false;}
+    if(v.key==32 && !shift){Audition(a,b);return true;}
+    if(v.key==37 || v.key==39 || v.key==35 || v.key==36){
+        player.Stop(p);
+        var step:int64=1;
+        if(v.key==37){step= -1;}if(v.key==36){step= -r.frames;}if(v.key==35){step=r.frames;}
+        range.Nudge(r,step,shift);return true;
+    }
+    return false;
+}
+pub fn Diagnostics(a:View)->json{
+    let j=Json.Object();let r=a.area;
+    Json.Put(j,"asset",Json.FromString(a.path));
+    Json.Put(j,"ready",Json.FromBool(Ready(a)));
+    Json.Put(j,"error",Json.FromString(a.data.error));
+    Json.Put(j,"frames",Json.FromI64(r.frames));Json.Put(j,"rate",Json.FromI64(r.rate));
+    Json.Put(j,"channels",Json.FromI64(a.data.channels));
+    Json.Put(j,"indexed",Json.FromI64(a.data.processed));
+    Json.Put(j,"first",Json.FromI64(r.first));Json.Put(j,"last",Json.FromI64(r.last));
+    Json.Put(j,"start",Json.FromI64(r.start));Json.Put(j,"end",Json.FromI64(r.end));
+    Json.Put(j,"loop",Json.FromBool(range.Looping(r)));
+    Json.Put(j,"playing",Json.FromBool(a.output.active && !a.output.paused));
+    Json.Put(j,"paused",Json.FromBool(a.output.paused));
+    Json.Put(j,"pending",Json.FromBool(a.output.pending));
+    Json.Put(j,"outputError",Json.FromString(a.output.error));
+    Json.Put(j,"releaseError",Json.FromString(a.output.release_error));
+    var head=r.head;if(a.output.active){head=a.output.position;}
+    Json.Put(j,"head",Json.FromI64(head));
+    return j;
+}

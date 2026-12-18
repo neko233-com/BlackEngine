@@ -1,0 +1,430 @@
+// HWND input for the disposable editor only. Never move the desktop cursor.
+// Run once per stage so loading preferences cannot reuse an in-memory model.
+import gui;
+import spine;
+import "../src/RigPreview.wang" as rig;
+import "../src/Desktop.wang" as desktop;
+import "../src/DamagePrefab.wang" as data;
+import "../src/Host.wang" as host;
+import "../src/Project.wang" as project;
+import "../src/Workspace.wang" as editor;
+import "../src/LayoutSession.wang" as panels;
+import "../src/Layouts.wang" as sizes;
+@Version("1")
+
+fn User(name:string)->ptr{return Ptr.Resolve("user32.dll",name);}
+fn Pump(s:editor.State,v:gui.Ui){
+    gui.poll(v);Assert(!v.close);
+    editor.Event(s,v);editor.Tick(s,v,false);
+    Assert(!s.duo_running && !s.duo_request);
+    if(host.Running(s.task)){Assert(s.action=="wechat" || s.action=="douyin" || s.action=="web" || s.action=="apk" || s.action=="aab" || s.action=="ios");}
+    Assert(!s.view.drag && !s.box.active);
+    if(v.dirty){editor.Draw(s,v);}
+}
+fn Resize(s:editor.State,v:gui.Ui,w:int64,h:int64){
+    let r=Ptr.Alloc(16);
+    Assert(Ptr.CallI32(User("GetWindowRect"),v.host.hwnd,r)!=0);
+    let width=Ptr.LoadI32(Ptr.Add(r,8))-Ptr.LoadI32(r)+w-v.width;
+    let height=Ptr.LoadI32(Ptr.Add(r,12))-Ptr.LoadI32(Ptr.Add(r,4))+h-v.height;
+    Ptr.Free(r);
+    Assert(Ptr.CallI32(User("SetWindowPos"),v.host.hwnd,0,0,0,width,height,22)!=0);
+    Pump(s,v);AssertEq(v.width,w);AssertEq(v.height,h);
+}
+fn Send(s:editor.State,v:gui.Ui,msg:int64,wp:int64,lp:int64){
+    PostKey(s,v,msg,wp,lp,false);
+}
+fn PostKey(s:editor.State,v:gui.Ui,msg:int64,wp:int64,lp:int64,ctrl:bool){
+    let prior=Ptr.Alloc(256);let keys=Ptr.Alloc(256);
+    Assert(Ptr.CallI32(User("GetKeyboardState"),prior)!=0);
+    if(msg==513 || msg==512){Ptr.StoreI32(Ptr.Add(keys,1),128);}
+    if(ctrl){Ptr.StoreI32(Ptr.Add(keys,17),128);}
+    Assert(Ptr.CallI32(User("PostMessageW"),v.host.hwnd,msg,wp,lp)!=0);
+    // Bound move coalescing: activating a QA window can enqueue a real mouse move.
+    if(msg==512){Ptr.CallI32(User("PostMessageW"),v.host.hwnd,0,0,0);}
+    var seen=false;var i:int64=0;
+    while(i<80 && !seen){
+        Assert(Ptr.CallI32(User("SetKeyboardState"),keys)!=0);
+        Pump(s,v);
+        Assert(Ptr.CallI32(User("SetKeyboardState"),prior)!=0);
+        seen=v.key==msg || (msg==256 && v.key==wp);
+        if(msg==512 && (v.host.x!=lp%65536 || v.host.y!=lp/65536)){seen=false;}i+=1;
+    }
+    Ptr.Free(prior);Ptr.Free(keys);
+    if(!seen){Panic("Missing HWND message "+ToString(msg)+" "+ToString(wp));}
+}
+fn Find(v:gui.Ui,id:string)->gui.Hit{
+    var i=v.hits.Len()-1;
+    while(i>=0 && v.hits.Get(i).id!=id){i-=1;}
+    if(i<0){Panic("Missing hit "+id);}
+    let r=v.hits.Get(i);
+    Assert(r.x>=0 && r.y>=0 && r.x+r.w<=v.width && r.y+r.h<=v.height);
+    return r;
+}
+fn Idle(s:editor.State,v:gui.Ui){
+    Assert(!s.resizing && !v.host.drag_samples && Ptr.CallI64(User("GetCapture"))==0);
+}
+fn Mouse(s:editor.State,v:gui.Ui,msg:int64,x:int64,y:int64){
+    var buttons:int64=1;
+    if(msg==514){buttons=0;}
+    Send(s,v,msg,buttons,(x+65536)%65536+((y+65536)%65536)*65536);
+    if(v.host.x!=x || v.host.y!=y){Panic("Wrong event coordinates for "+ToString(msg)+": "+ToString(v.host.x)+","+ToString(v.host.y)+" instead of "+ToString(x)+","+ToString(y));}
+}
+fn Click(s:editor.State,v:gui.Ui,id:string){
+    let r=Find(v,id);
+    Mouse(s,v,513,r.x+r.w/2,r.y+r.h/2);
+    if(v.target!=id){Panic("click "+id+" hit "+v.target);}
+    Idle(s,v);
+    // A normal button releases without pointer capture. wang-gui dispatches
+    // Up to the HWND but only surfaces 514 to the editor during a drag.
+    Assert(Ptr.CallI32(User("PostMessageW"),v.host.hwnd,514,0,v.host.x+v.host.y*65536)!=0);
+}
+fn Row(s:editor.State,path:string)->string{
+    let b=s.browser_view;
+    var i:int32=0;
+    while(i<b.search.index.Len()){
+        let ix=b.search.index.Get(i);
+        if(b.entries.Get(ix as int32).path==path){return "br:row:"+ToString(i);}
+        i+=1;
+    }
+    Panic("Missing Project row "+path);return "";
+}
+fn Drop(s:editor.State,v:gui.Ui,source:string,dest:string,cancel:bool){
+    let a=Find(v,source);let b=Find(v,dest);
+    var x=a.x+a.w/2;var y=a.y+a.h/2;
+    if(source=="Tile"){x=a.x+3*s.cell+s.cell/2;y=a.y+2*s.cell+s.cell/2;}
+    Mouse(s,v,513,x,y);
+    if(s.damage.payload==""){Panic("No drag "+source+" "+v.target);}
+    Mouse(s,v,512,b.x+8,b.y+8);
+    if(s.damage.hover!=dest){Panic("hover "+s.damage.hover+" expected "+dest+" payload "+s.damage.payload+" foreground "+ToString(Ptr.CallPtr(User("GetForegroundWindow"))==v.host.hwnd)+" title "+s.status);}
+    if(cancel){
+        Send(s,v,256,27,0);
+        Ptr.CallI32(User("PostMessageW"),v.host.hwnd,514,0,v.host.x+v.host.y*65536);
+    }else{Mouse(s,v,514,b.x+8,b.y+8);}
+    Idle(s,v);AssertEq(s.damage.payload,"");
+    Io.Println("dropped "+dest+" digit="+ToString(s.damage.doc.value.digits.Get(1))+" status="+s.status);
+}
+fn ExportTarget(s:editor.State,v:gui.Ui,name:string,out:string,run:bool){
+    Click(s,v,"BuildSettings");AssertEq(s.settings.page,"Build");
+    if(name=="apk" || name=="aab"){Click(s,v,"prefs:android");}
+    Click(s,v,"prefs:"+name);AssertEq(s.settings.target,name);Assert(!host.Running(s.task));
+    v.capture_path=out+"/"+name+".bmp";editor.Draw(s,v);
+    if(!run){Click(s,v,"prefs:Close");return;}
+    Click(s,v,"prefs:Build");
+    if(!host.Running(s.task) || s.action!=name){Panic("Export did not launch "+s.status);}
+    let until=Time.NowMs()+360000;
+    while(host.Running(s.task) && Time.NowMs()<until){Pump(s,v);Time.SleepMs(15);}
+    Io.Println(s.task.lines);
+    if(host.Running(s.task)){host.Stop(s.task);Panic("Export timeout");}
+    AssertEq(s.task.status,0);
+    Assert(s.status.Contains("build/"+name+"-"));
+    Click(s,v,"BuildSettings");
+    let copy=Find(v,"prefs:CopyExport");
+    Assert(copy.w>100);
+    v.capture_path=out+"/"+name+"-done.bmp";editor.Draw(s,v);
+    Click(s,v,"prefs:Close");
+}
+fn RigShot(s:editor.State,v:gui.Ui,out:string,name:string){
+    Io.Println("capture "+name);
+    v.capture_path=out+"/"+name+".bmp";editor.Draw(s,v);
+    if(s.rigView.panel.error!=""){Panic(s.rigView.panel.error);}
+    Assert(!host.Running(s.task) && !editor.Busy(s));
+}
+fn FlagPose(s:editor.State,lift:float64){
+    let r=s.rigView;
+    AssertEq(r.drawn,4);AssertEq(r.batch.items.Len(),4);
+    let flag=r.batch.items.Get(1);let tip=r.batch.items.Get(3);
+    AssertEq(flag.indices.Len(),12);AssertEq(tip.indices.Len(),3);
+    // Left edge fixed, right edge follows the tip, center only takes 25%.
+    Assert(Math.Abs(flag.points.Get(0).y-80.0)<0.001);
+    Assert(Math.Abs(flag.points.Get(1).y-80.0-lift)<0.001);
+    Assert(Math.Abs(flag.points.Get(4).y-lift*0.25)<0.001);
+    Assert(Math.Abs(tip.points.Get(1).x-152.0)<0.001);
+    Assert(Math.Abs(tip.points.Get(1).y-lift)<0.001);
+}
+fn FlagError(s:editor.State,v:gui.Ui,out:string,name:string){
+    let r=s.rigView;
+    v.capture_path=out+"/"+name+".bmp";editor.Draw(s,v);
+    Io.Println(name+": "+r.panel.error);
+    Assert(r.panel.error!="" && !r.panel.playing && r.drawn==0);
+    Assert(!host.Running(s.task) && !editor.Busy(s));
+}
+fn FlagSession(s:editor.State,v:gui.Ui,out:string){
+    let r=s.rigView;let p=r.panel;
+    Assert(p.bones.Len()==2 && p.clips.Len()==1 && p.playing);
+    Send(s,v,256,36,0);Click(s,v,"rig:bones");
+    Assert(!p.playing && !p.showBones && p.time==0.0);
+    RigShot(s,v,out,"canvas");FlagPose(s,0.0);
+    let handle=r.texture.image.id;
+    Send(s,v,256,35,0);Assert(!p.playing && p.time==1.0);
+    RigShot(s,v,out,"raised");FlagPose(s,128.0);
+    Click(s,v,"rig:world");Assert(p.world && p.time==1.0);
+    RigShot(s,v,out,"world");FlagPose(s,128.0);
+    Click(s,v,"rig:texture");RigShot(s,v,out,"grid");AssertEq(r.drawn,0);
+    Click(s,v,"rig:texture");Click(s,v,"rig:canvas");
+    Assert(!p.world && p.time==1.0 && r.texture.image.id==handle);
+    RigShot(s,v,out,"restored");FlagPose(s,128.0);
+    Assert(!p.showWire);Click(s,v,"rig:wire");
+    Assert(p.showWire && !p.showBones && p.bone==-1);
+    RigShot(s,v,out,"wire");
+    Click(s,v,"rig:bone:1");Assert(p.showBones && p.bone==1);
+    Click(s,v,"rig:bones");Assert(!p.showBones && p.bone==1 && p.showWire);
+    RigShot(s,v,out,"weights");
+    Click(s,v,"rig:wire");Assert(!p.showWire && !p.playing && p.time==1.0);
+    RigShot(s,v,out,"unwired");FlagPose(s,128.0);
+
+    // Reject a bad index at parse time and a missing binding after PNG upload.
+    rig.Open(r,s.browser_view,"assets/b.spine.json",false);
+    FlagError(s,v,out,"index");Assert(r.texture.width==0 && r.batch.items.Len()==0);
+    rig.Open(r,s.browser_view,"assets/c.spine.json",false);
+    FlagError(s,v,out,"binding");Assert(r.texture.width==0 && r.batch.items.Len()==0);
+    // A valid setup can also become invalid during playback.
+    rig.Open(r,s.browser_view,"assets/d.spine.json",false);
+    Send(s,v,256,36,0);RigShot(s,v,out,"before-overflow");FlagPose(s,0.0);
+    Send(s,v,256,35,0);FlagError(s,v,out,"overflow");
+    Click(s,v,"rig:reload");Send(s,v,256,36,0);
+    RigShot(s,v,out,"reloaded");FlagPose(s,0.0);
+    Send(s,v,256,27,0);Assert(!r.active && r.texture.width==0 && p.file=="");
+}
+fn RigSession(s:editor.State,v:gui.Ui,out:string,drag:bool,mesh:bool){
+    let path="assets/a.spine.json";
+    let r=s.rigView;let p=r.panel;
+    Click(s,v,Row(s,path));
+    Assert(!r.active && p.file=="" && s.browser_view.external=="" && r.texture.width==0);
+    RigShot(s,v,out,"selected");
+    Click(s,v,"PreviewRig");
+    if(!r.active || p.error!=""){Panic("Open rig: "+p.error);}
+    Io.Println("loaded "+p.file+" bones "+ToString(p.bones.Len())+" attachments "+ToString(r.drawn));
+    if(mesh){FlagSession(s,v,out);Io.Println("Rig UI PASS");return;}
+    AssertEq(p.bones.Len(),11);AssertEq(r.batch.items.Len(),10);AssertEq(p.clips.Len(),2);
+    AssertEq(r.drawn,10);Assert(p.playing && p.file==path);
+    let clip=spine.AnimationIndex(r.skel,"salute");Assert(clip>=0);
+    Click(s,v,"rig:clip:"+ToString(clip));
+    Send(s,v,256,36,0);Assert(!p.playing && p.time==0.0);
+    Click(s,v,"rig:bones");Assert(!p.showBones);
+    RigShot(s,v,out,"canvas");
+    Click(s,v,"rig:next");Assert(p.time>0.016 && p.time<0.017);
+    Click(s,v,"rig:prev");Assert(p.time==0.0);
+    Click(s,v,"rig:play");Time.SleepMs(68);Pump(s,v);
+    Assert(p.playing && p.time>0.0);
+    Send(s,v,256,36,0);
+    if(drag){
+        if(Ptr.CallPtr(User("GetForegroundWindow"))!=v.host.hwnd){
+            let deadline=Time.NowMs()+15000;
+            while(Ptr.CallPtr(User("GetForegroundWindow"))!=v.host.hwnd && Time.NowMs()<deadline){Time.SleepMs(30);Pump(s,v);}
+            if(Ptr.CallPtr(User("GetForegroundWindow"))!=v.host.hwnd){Panic("Timeline drag requires the QA window in foreground");}
+        }
+        let bar=Find(v,"rig:track");
+        let mid=bar.x+bar.w/2;let y=bar.y+bar.h/2;
+        Mouse(s,v,513,mid-120,y);AssertEq(p.drag,"track");
+        Mouse(s,v,512,mid,y);
+        if(p.drag!="track"){Panic("Drag cancelled, foreground="+ToString(Ptr.CallPtr(User("GetForegroundWindow"))==v.host.hwnd));}
+        Mouse(s,v,514,mid,y);Idle(s,v);
+    }else{
+        var frame:int64=0;
+        while(frame<30){Send(s,v,256,39,0);frame+=1;}
+    }
+    Assert(p.time>0.499 && p.time<0.501 && !p.playing);
+    RigShot(s,v,out,"salute");
+    let time=p.time;
+    let handle=r.texture.image.id;
+    Click(s,v,"rig:world");Assert(p.world && p.time==time && r.drawn==10);
+    RigShot(s,v,out,"world");
+    Click(s,v,"rig:texture");AssertEq(r.drawn,0);
+    RigShot(s,v,out,"grid");
+    Click(s,v,"rig:texture");Click(s,v,"rig:bone:1");
+    Assert(p.bone==1 && p.showBones && r.drawn==10);
+    Click(s,v,"rig:joint:8");AssertEq(p.bone,8);
+    s.zh=true;RigShot(s,v,out,"bones");
+    Click(s,v,"rig:canvas");Click(s,v,"rig:bones");
+    Assert(!p.world && !p.showBones && p.time==time && r.texture.image.id==handle);
+    RigShot(s,v,out,"restored");
+    Click(s,v,"rig:clip:"+ToString(1-clip));Assert(p.clip!=clip && p.playing);
+    Click(s,v,"rig:double");Assert(p.speed==2.0);
+    Click(s,v,"rig:reload");Assert(p.file==path && r.drawn==10 && p.speed==1.0);
+    Send(s,v,256,27,0);Assert(!r.active && r.texture.width==0 && p.file=="");
+    Time.SleepMs(600);Click(s,v,Row(s,path));Assert(s.browser_view.focused);
+    PostKey(s,v,256,13,0,true);
+    Assert(r.active && p.file==path && r.drawn==10 && s.browser_view.external=="");
+    Send(s,v,256,27,0);Assert(!r.active && r.texture.width==0);
+    rig.Open(r,s.browser_view,"assets/b.spine.json",true);
+    if(p.error!=""){Panic("Missing atlas: "+p.error);}
+    Assert(!p.showTexture && p.showBones && p.notice!="" && p.bones.Len()==11);
+    RigShot(s,v,out,"no-atlas");
+    let cases="c d e f g h i ../a".Split(" ");
+    var n:int32=0;
+    while(n<cases.Len()){
+        let bad=cases.Get(n);n+=1;
+        rig.Open(r,s.browser_view,"assets/"+bad+".spine.json",false);
+        if(p.error==""){Panic("Accepted "+bad);}
+        Assert(r.texture.width==0 && r.batch.items.Len()==0 && !p.playing);
+    }
+    rig.Close(r);Assert(!editor.Busy(s));
+    Io.Println("Rig UI PASS");
+}
+fn TweenProbe(s:editor.State,v:gui.Ui,out:string){
+    let d=s.damage.doc;let player=s.damage.player;
+    AssertEq(d.value.tween,"punch");AssertEq(d.value.power,100);
+    Click(s,v,"dm:fx:play");Assert(player.playing);
+    Click(s,v,"dm:fx:slow");Assert(player.slow);
+    Click(s,v,"dm:fx:seek");AssertEq(player.age,22);Assert(!player.playing);
+    Click(s,v,"dm:fx:step");AssertEq(player.age,23);
+    Click(s,v,"dm:fx:sample");Assert(player.single);
+    Click(s,v,"dm:fx:sample");Click(s,v,"dm:fx:slow");
+    Assert(!player.single && !player.slow && !editor.Busy(s));
+    Click(s,v,"dm:power");Send(s,v,258,49,0);Send(s,v,256,13,0);
+    AssertEq(s.edit,"dm:power");AssertEq(d.value.power,100);Send(s,v,256,27,0);
+    Click(s,v,"dm:power");Send(s,v,258,49,0);Send(s,v,258,53,0);Send(s,v,258,48,0);Send(s,v,256,13,0);
+    AssertEq(d.value.power,150);
+    let choices:List<string> = List.New();
+    choices.Push("rise");choices.Push("arc");choices.Push("bounce");choices.Push("wave");
+    choices.Push("shake");choices.Push("burst");choices.Push("punch");
+    var n:int32=0;
+    while(n<choices.Len()){
+        let preset=choices.Get(n);
+        Click(s,v,"dm:fx:"+preset);
+        Assert(d.value.tween==preset && player.playing && editor.Busy(s));
+        let track=Find(v,"dm:fx:seek");
+        Mouse(s,v,513,track.x+(track.w-1)/8,track.y+5);
+        Assert(!player.playing && player.age>=5 && player.age<=6);
+        v.capture_path=out+"/pose-"+preset+".bmp";editor.Draw(s,v);
+        n+=1;
+    }
+    Click(s,v,"dm:undo");AssertEq(d.value.tween,"burst");
+    Click(s,v,"dm:redo");AssertEq(d.value.tween,"punch");
+    Click(s,v,"dm:fx:wave");Click(s,v,"dm:fx:seek");
+    Click(s,v,"dm:save");if(editor.Busy(s)){Panic(s.status);}
+    let saved=data.Open(s.p.root);
+    Assert(saved.valid && saved.value.tween=="wave" && saved.value.power==150);
+    Click(s,v,"dm:reload");Assert(!s.damage.player.playing && !editor.Busy(s));
+    AssertEq(s.damage.doc.value.tween,"wave");
+    Io.Println("PASS Tween transport, settings and prefab");
+}
+fn main(){
+    let args=host.Args();
+    Assert(args.Len()==4 && host.Safe(args.Get(0)+"/.editor-disposable"));
+    let mobile=args.Get(3)=="mobile";
+    let inspectRig=args.Get(3)=="rig" || args.Get(3)=="rig-drag" || args.Get(3)=="rig-mesh";
+    let browser=args.Get(3)=="browser" || mobile || inspectRig;
+    let p=project.Open(args.Get(0),args.Get(1));Assert(p.gameplay && (p.demo=="demo2d" || (browser && p.demo=="demo3d")));
+    var caption="BlackEngine Editor / Damage QA";
+    if(inspectRig){caption="BlackEngine Editor / Spine QA";}
+    let v=gui.window(caption,1920,1080);
+    if(args.Get(3)=="rig-drag"){Ptr.CallI32(User("ShowWindow"),v.host.hwnd,5);}
+    if((browser && args.Get(3)!="rig-drag") || args.Get(3)=="targets"){Ptr.CallI32(User("ShowWindow"),v.host.hwnd,0);}
+    Assert(gui.typeface(v,"BlackEngine Sans"));
+    let s=editor.Model(p);editor.ProjectView(s);Pump(s,v);
+    Time.SleepMs(450);
+    // Initial outer bounds exclude the client chrome; enforce the same floor as main.
+    if(desktop.Fit(v)){Pump(s,v);}
+    Assert(v.width>=1920 && v.height>=1080);
+    Resize(s,v,1920,1080);Assert(!desktop.Fit(v));
+    if(p.demo=="demo2d"){
+        Assert(!s.view.perspective);
+        Find(v,"Day");Find(v,"Night");
+        var i:int32=0;
+        while(i<v.hits.Len()){Assert(v.hits.Get(i).id!="Projection");i+=1;}
+    }
+    Assert(editor.SplitView(s));
+    if(inspectRig){
+        RigSession(s,v,args.Get(2),args.Get(3)=="rig-drag",args.Get(3)=="rig-mesh");
+        editor.Shutdown(s);gui.shutdown(v);return;
+    }
+    if(browser){
+        Click(s,v,"BuildSettings");Click(s,v,"prefs:D3D12");
+        if(mobile){
+            Click(s,v,"prefs:android");AssertEq(s.settings.target,"apk");
+            Click(s,v,"prefs:aab");Click(s,v,"prefs:ios");Click(s,v,"prefs:android");
+            AssertEq(s.settings.target,"aab");
+        }else{Click(s,v,"prefs:web");}
+        Click(s,v,"prefs:Player");Click(s,v,"prefs:Post");
+        Click(s,v,"prefs:post:cinema");
+        Click(s,v,"prefs:Target");
+        Assert(s.settings.page=="Post" && !host.Running(s.task));
+        Click(s,v,"prefs:post:save");Assert(s.settings.post.message=="saved");
+        Click(s,v,"prefs:Target");Assert((mobile && s.settings.target=="aab") || (!mobile && s.settings.target=="web"));
+        Click(s,v,"prefs:Close");Assert(!host.Running(s.task) && s.action=="");
+        if(p.demo=="demo2d"){
+            Click(s,v,"dm:enabled");Assert(editor.Busy(s));
+            Click(s,v,"BuildSettings");Click(s,v,"prefs:Build");
+            Assert(!host.Running(s.task) && s.action=="" && s.status.Contains("damage.prefab"));
+            Click(s,v,"dm:undo");Assert(!editor.Busy(s));
+        }
+        if(mobile){
+            ExportTarget(s,v,"apk",args.Get(2),true);
+            ExportTarget(s,v,"aab",args.Get(2),true);
+            ExportTarget(s,v,"ios",args.Get(2),true);
+        }else{
+            ExportTarget(s,v,"web",args.Get(2),true);
+            Assert(s.task.lines.Contains("index.html"));
+        }
+        Click(s,v,"BuildSettings");Click(s,v,"prefs:windows");Click(s,v,"prefs:Close");
+        Assert(s.settings.graphics=="d3d12" && !host.Running(s.task));
+        editor.Shutdown(s);gui.shutdown(v);
+        if(mobile){Io.Println("Mobile target PASS");return;}
+        Io.Println("Browser target PASS");return;
+    }
+    Assert(s.damage.active && s.damage.doc.valid);
+    TweenProbe(s,v,args.Get(2));
+    let d=s.damage.doc;
+    if(args.Get(3)=="targets"){
+        // Independent of the foreground-only drag test. Exercise both real
+        // export tasks and assert a dirty prefab prevents dispatch.
+        Click(s,v,"dm:enabled");Assert(editor.Busy(s));
+        Click(s,v,"BuildSettings");Click(s,v,"prefs:wechat");Click(s,v,"prefs:Build");
+        Assert(!host.Running(s.task) && s.action=="" && s.status.Contains("damage.prefab"));
+        Click(s,v,"dm:undo");Assert(!editor.Busy(s));
+        v.capture_path=args.Get(2)+"/damage.bmp";editor.Draw(s,v);
+        ExportTarget(s,v,"wechat",args.Get(2),true);
+        ExportTarget(s,v,"douyin",args.Get(2),true);
+        editor.Shutdown(s);gui.shutdown(v);
+        Io.Println("Mini targets PASS");return;
+    }
+    Io.Println("Atlas");
+    var tries:int32=0;
+    while(Ptr.CallPtr(User("GetForegroundWindow"))!=v.host.hwnd && tries<100){
+        Time.SleepMs(40);Pump(s,v);tries+=1;
+
+    }
+    if(tries==100){Panic("QA window did not gain focus");}
+    Drop(s,v,"Tile","dm:digit1",true);
+    Assert(!editor.Busy(s));
+    Drop(s,v,"Tile","dm:digit1",false);
+    AssertEq(d.value.digits.Get(1),35);Assert(editor.Busy(s));
+    Click(s,v,"dm:undo");AssertEq(d.value.digits.Get(1),33);
+    Click(s,v,"dm:redo");AssertEq(d.value.digits.Get(1),35);
+    Click(s,v,"dm:enabled");Assert(!d.value.enabled);
+    Click(s,v,"dm:enabled");Assert(d.value.enabled);
+    Io.Println("Duration");
+    Click(s,v,"dm:duration");Send(s,v,258,48,0);Send(s,v,256,13,0);
+    AssertEq(s.edit,"dm:duration");AssertEq(d.value.duration,45);
+    Send(s,v,256,27,0);
+    Click(s,v,"dm:duration");Send(s,v,258,54,0);Send(s,v,258,48,0);Send(s,v,256,13,0);
+    AssertEq(d.value.duration,60);
+    Io.Println("Owner");
+    var key=s.ids.Get(0);if(key=="1"){key=s.ids.Get(1);}
+    Drop(s,v,Row(s,"assets/damage.prefab"),"node"+key,false);
+    AssertEq(ToString(d.value.node),key);AssertEq(s.id,key);
+    Click(s,v,"dm:undo");AssertEq(d.value.node,1);
+    Click(s,v,"dm:attach");AssertEq(ToString(d.value.node),key);
+    Io.Println("Script");
+    Click(s,v,"br:up");Click(s,v,Row(s,"src"));Send(s,v,256,13,0);
+    Drop(s,v,Row(s,"src/Custom.wang"),"dm:script",false);
+    AssertEq(d.value.script,"Custom");
+    Click(s,v,"dm:save");
+    if(editor.Busy(s)){Panic(s.status);}
+    let stored=data.Open(p.root);
+    Assert(stored.valid && stored.value.script=="Custom");
+    AssertEq(stored.value.digits.Get(1),35);AssertEq(stored.value.duration,60);
+    AssertEq(ToString(stored.value.node),key);
+    Click(s,v,"dm:enabled");Click(s,v,"dm:reload");
+    Assert(s.damage.discard && editor.Busy(s));
+    Click(s,v,"dm:reload");Assert(!editor.Busy(s) && s.damage.doc.value.enabled);
+    v.capture_path=args.Get(2)+"/damage.bmp";editor.Draw(s,v);
+    let run=args.Get(3)=="export";
+    ExportTarget(s,v,"wechat",args.Get(2),run);
+    ExportTarget(s,v,"douyin",args.Get(2),run);
+    Click(s,v,"BuildSettings");Click(s,v,"prefs:windows");Click(s,v,"prefs:Close");
+    AssertEq(s.settings.target,"windows");
+    editor.Shutdown(s);gui.shutdown(v);
+    Io.Println("Damage HWND PASS");
+}

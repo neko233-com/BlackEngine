@@ -11,7 +11,7 @@ pwsh -NoProfile -File ./tools/be.ps1 studio
 pwsh -NoProfile -File ./tools/be.ps1 studio admin
 pwsh -NoProfile -File ./tools/be.ps1 studio shots
 pwsh -NoProfile -File ./tools/be.ps1 studio smoke
-pwsh -NoProfile -File ./tools/be.ps1 test tests/studio.test.wang tests/desktop.test.wang
+pwsh -NoProfile -File ./tools/be.ps1 test tests/Studio.test.wang tests/Desktop.test.wang
 pwsh -NoProfile -File ./tools/be.ps1 pack
 ```
 
@@ -48,8 +48,8 @@ pwsh -NoProfile -File ./tools/be.ps1 pack
 在 Wang 中保留一个 `panel.Panel`。根节点下可嵌套行列，子节点使用整数像素和剩余空间权重。尺寸变化时调用 `panel.layout` 或由 `panel_view.draw` 负责重排。
 
 ```wang
-import "editor/panel.wang" as panel;
-import "ui/flex.wang" as flex;
+import "editor/Panel.wang" as panel;
+import "ui/Flex.wang" as flex;
 @version("1")
 
 pub fn custom_window() -> panel.Panel {
@@ -68,7 +68,7 @@ pub fn custom_window() -> panel.Panel {
 
 在 `panel.pointer` 传面板局部坐标。用 `panel.key` 处理键盘。返回非零控件 ID 时从 `panel.control(p, id).value` 读取新值。可用 `flex.absolute` 放置叠层，设置 `clip`、`passthrough`、`scroll_x`、`scroll_y` 调整裁切和命中。自绘时可直接使用 `Control.area` 的解算结果与 GDI 绘图函数。颜色均为 `0xRRGGBB`。
 
-在 Studio 内使用 `dock.install` 即可接入 Window 菜单、快捷键、底部标签、布局、绘制、鼠标和键盘导航。参照 [Lighting](../src/editor/lighting_window.wang) 或 [Material](../src/editor/material_window.wang) 实现 `dock.WindowHandler`。例如，在 `studio_new` 中用独立的 owner 和命令 ID 注册第二个材质面板。
+在 Studio 内使用 `dock.install` 即可接入 Window 菜单、快捷键、底部标签、布局、绘制、鼠标和键盘导航。参照 [Lighting](../src/editor/LightingWindow.wang) 或 [Material](../src/editor/MaterialWindow.wang) 实现 `dock.WindowHandler`。例如，在 `studio_new` 中用独立的 owner 和命令 ID 注册第二个材质面板。
 
 ```wang
 let p = material.controls();

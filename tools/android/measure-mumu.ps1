@@ -42,7 +42,7 @@ function Build-Probe {
     $stage = [IO.Directory]::CreateDirectory("$out/stage").FullName
     Copy-Item -LiteralPath "$root/wang.toml" -Destination $stage
     Copy-Item -LiteralPath "$root/src" -Destination $stage -Recurse
-    $entry = "$stage/src/player_geometry.wang"
+    $entry = "$stage/src/PlayerGeometry.wang"
     & "$root/tools/stage-game.ps1" -Project $project -Stage $stage -Entry $entry -Speed $settings.speed
     $options = @{
         Package=$package; Label="Frame probe $kind"; VersionCode=$identity.build; VersionName=$identity.version

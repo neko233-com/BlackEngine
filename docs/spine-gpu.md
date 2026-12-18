@@ -1,6 +1,6 @@
 # Spine 4.3 的可选 GPU 蒙皮
 
-[spine_gpu.wang](../src/business/spine_gpu.wang) 在 Windows x64 上通过 WGL 创建独立的隐藏 OpenGL 上下文。需要支持 OpenGL 4.3、双精度计算着色器和着色器存储缓冲区的硬件驱动。初始化或调度失败会返回错误，调用方可以显示 `device.error`。此模块不会自动转到 CPU。
+[SpineGpu.wang](../src/business/SpineGpu.wang) 在 Windows x64 上通过 WGL 创建独立的隐藏 OpenGL 上下文。需要支持 OpenGL 4.3、双精度计算着色器和着色器存储缓冲区的硬件驱动。初始化或调度失败会返回错误，调用方可以显示 `device.error`。此模块不会自动转到 CPU。
 
 ## 数据流
 
@@ -13,8 +13,8 @@
 下面的片段放在 `src/tools/` 下的 Wang 调用方中，假设已有 `skel`、`sheet` 和已采样的 `pose`。连续播放时将准备和开关设备的步骤放在帧循环之外。
 
 ```wang
-import "../lib/spine43.wang" as spine;
-import "../business/spine_gpu.wang" as gpu;
+import "../lib/Spine43.wang" as spine;
+import "../business/SpineGpu.wang" as gpu;
 ```
 
 ```wang
@@ -44,18 +44,18 @@ gpu.close(device);
 
 ## 验证
 
-仓库根目录用 Windows x64 的 `pwsh 7.7+` 串行执行。三个[单元测试](../tests/spine_gpu.test.wang) 不需要 GPU，覆盖局部数据打包、非法输入、旋转与负缩放。[原生基准](../src/tools/spine_gpu_bench.wang) 通过[业务模块工厂](business-modules.md) 按需创建真实 GPU 上下文，并验证关闭会话后设备和适配器均不可用。
+仓库根目录用 Windows x64 的 `pwsh 7.7+` 串行执行。三个[单元测试](../tests/SpineGpu.test.wang) 不需要 GPU，覆盖局部数据打包、非法输入、旋转与负缩放。[原生基准](../src/tools/SpineGpuBench.wang) 通过[业务模块工厂](business-modules.md) 按需创建真实 GPU 上下文，并验证关闭会话后设备和适配器均不可用。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
 . ./scripts/guard.ps1
 $wang = Get-Wang
-Invoke-BeProcess $wang @('test','tests/spine_gpu.test.wang','-j','1') 120
-Invoke-BeProcess $wang @('test','tests/spine_gpu.test.wang','-j','1','--native') 300
+Invoke-BeProcess $wang @('test','tests/SpineGpu.test.wang','-j','1') 120
+Invoke-BeProcess $wang @('test','tests/SpineGpu.test.wang','-j','1','--native') 300
 $run = New-BeRunCache
 try {
     $bin = Join-Path $run.FullName 'bin'
-    Invoke-BeProcess $wang @('build-bin','src/tools/spine_gpu_bench.wang','--backend','native','--no-plugins','-o',$bin) 300
+    Invoke-BeProcess $wang @('build-bin','src/tools/SpineGpuBench.wang','--backend','native','--no-plugins','-o',$bin) 300
     Invoke-BeProcess "$bin/blackengine.exe" @() 60
 } finally { Close-BeRunCache $run }
 ```

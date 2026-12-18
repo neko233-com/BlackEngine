@@ -19,7 +19,7 @@ pwsh -NoProfile -File tools/test-sync.ps1
 ```powershell
 pwsh -NoProfile -File tools/templates.ps1 -Action Create -Id demo3d -ScenePreset gameplay -Project build/net-demo
 # 可选：仅在新工程中加入双角色示例。省略这一步即由两席共同操作主角。
-Copy-Item -LiteralPath examples/duo/duo.wang -Destination build/net-demo/src/duo.wang
+Copy-Item -LiteralPath examples/duo/Duo.wang -Destination build/net-demo/src/Duo.wang
 pwsh -NoProfile -File tools/templates.ps1 -Action Build -Project build/net-demo -GraphicsBackend d3d12
 New-Item -ItemType Directory build/net-slots
 # 终端 A
@@ -29,7 +29,7 @@ New-Item -ItemType Directory build/net-slots
 ```
 
 - **帧同步（2D、3D）**：只接受按顺序确认的 8 位输入。按位或是默认策略，两席操作同一主角。每对输入推进一次 Wang 玩法，不按系统时间补帧。等待对端时不会反复消费短按。没有预测或回滚，不承诺固定网络帧率。
-- **项目自定义帧同步**：将[双人示例](../examples/duo/duo.wang)复制到新 demo3d gameplay 工程的 `src/duo.wang`，重新构建。P1 移动角色、按空格拾取、R 重置；P2 的 WASD 移动第一颗宝石，已拾取时冻结。回调 `frame(session, tick, p1, p2)` 每次接收同样的两席输入，按键位见[输入约定](player-gamepads.md)。返回 68 个有限数字，不符合约定则中止，不回退到默认合并。此源文件仅在 Windows 目标生成双开入口，不改变单开入口。**修改项目源码会改变独立存档的兼容摘要**，不要拿活跃工程测试。
+- **项目自定义帧同步**：将[双人示例](../examples/duo/Duo.wang)复制到新 demo3d gameplay 工程的 `src/Duo.wang`，重新构建。P1 移动角色、按空格拾取、R 重置；P2 的 WASD 移动第一颗宝石，已拾取时冻结。回调 `frame(session, tick, p1, p2)` 每次接收同样的两席输入，按键位见[输入约定](player-gamepads.md)。返回 68 个有限数字，不符合约定则中止，不回退到默认合并。此源文件仅在 Windows 目标生成双开入口，不改变单开入口。**修改项目源码会改变独立存档的兼容摘要**，不要拿活跃工程测试。
 - **状态同步（仅 3D）**：两条命令均改为 `--sync state`。P1 模拟并发布；P2 仅显示，不运行副本游戏逻辑推进，也不能控制 P1。消息含 69 个 int32：第一个为 `phase | (buttons << 9)`（相位 0..359），其余是 68 个 float32 姿态标量的原始位。接收检查序号、长度、相位、按键、有限性和绝对值上限 10⁶。它不是完整世界同步或异构平台存档。
 - 普通双开仍使用独立存档。联机只使用本次构建，不恢复或写入 `state.bin` 和 `player.json`，不应用可能分歧的账号离线更新。开发工具并非公网认证。端口默认为 17841，手动命令可追加 `--port 1024..65535`。未配对或无进度 30 秒、连接失败、乱序、服务器拒绝或对端退出均中止；重新配对要新开两进程。
 - 诊断：账号目录中的 player.log 记录 sync-ready、sync-frame / sync-state（首次、每 30 tick 或按键变化）和 sync-failed。value 为已处理 tick，renderer 字段承载输入、相位和姿态指纹；2D 的 z 表示平面第二坐标。签名用于本地对照，不能代替画面验收。

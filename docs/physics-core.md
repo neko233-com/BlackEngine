@@ -15,8 +15,8 @@
 
 交付文件（仅此三个；其他文件只读，未执行 git 写操作）：
 
-- `src/physics/physics_core.wang` — 共享核心，公开符号 PascalCase。
-- `tests/physics_core.test.wang` — tick replay、双端固定 frame_hash、编辑器落图画哈希等用例。
+- `src/physics/PhysicsCore.wang` — 共享核心，公开符号 PascalCase。
+- `tests/PhysicsCore.test.wang` — tick replay、双端固定 frame_hash、编辑器落图画哈希等用例。
 - `docs/physics-core.md` — 本文件。
 
 **接口冻结状态**：尚未写入 `docs/interface-lock.md`（本车道无权改）。整合者需在冻结契约新增一节；签名以本文件第 3 节为准。
@@ -137,18 +137,18 @@ solver 车道：从 `ContactPoint.ImpulseN/ImpulseT` 读 warm-start，按 `Solve
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\physics\physics_core.wang
-& $w check tests\physics_core.test.wang
-& $w test tests\physics_core.test.wang -j 2
-& $w test tests\physics_core.test.wang -j 2 --native
+& $w check src\physics\PhysicsCore.wang
+& $w check tests\PhysicsCore.test.wang
+& $w test tests\PhysicsCore.test.wang -j 2
+& $w test tests\PhysicsCore.test.wang -j 2 --native
 ```
 
 （双端跑完后在本节填：用例数、固定 `FrameHash`、`EditorDraw` 的 `image.frame_hash`、双端一致的原始输出。）
 
 ## 6. 最终验收（2026-12-12）
 
-- `wang check src/physics/physics_core.wang` → ok: 3 module(s), 159 function(s), 33 struct(s)
-- `wang test tests/physics_core.test.wang -j 1` → 15 passed, 0 failed
+- `wang check src/physics/PhysicsCore.wang` → ok: 3 module(s), 159 function(s), 33 struct(s)
+- `wang test tests/PhysicsCore.test.wang -j 1` → 15 passed, 0 failed
 - 同上 `--native` → 15 passed, 0 failed, 0 unsupported
 - FrameHash 双端一致 `1234919892`；EditorDraw frame_hash 双端一致 `-2040261809886066`
 - 修复记录：`Integrate` while 循环补 `i += 1`（此前死循环）；`MAX_BODY_ID` 与 `MAX_ID` 拆分；broadphase 排除 static/static；材质组合使用第二材质的 combine 模式；四元数构造不再钳制越界分量。

@@ -1,6 +1,6 @@
 # Agent 接口：MCP 工具面 + CLI + skills
 
-实现：`src/tools/mcp_registry.wang`（协议/注册表）、`src/editor/editor_mcp.wang`（编辑器工具与执行器）、`src/agent_cli.wang`（命令行适配器）。状态口径见 `docs/unity-parity.md`。
+实现：`src/tools/McpRegistry.wang`（协议/注册表）、`src/editor/EditorMcp.wang`（编辑器工具与执行器）、`src/AgentCli.wang`（命令行适配器）。状态口径见 `docs/unity-parity.md`。
 
 ## 1. 为什么是注册表而不是内置 server
 
@@ -35,7 +35,7 @@ JSON-RPC 2.0 信封，已实现方法：
 
 ## 4. stdio transport
 
-`src/tools/mcp_transport.wang` + `src/mcp_server.wang`：
+`src/tools/McpTransport.wang` + `src/McpServer.wang`：
 
 - NDJSON：一行一个 JSON-RPC 请求，一行一个响应。
 - `McpSession` 与传输无关：`session_handle(line) -> line` 可直接接 stdin/stdout、socket 或测试字符串。
@@ -46,7 +46,7 @@ JSON-RPC 2.0 信封，已实现方法：
 实跑（真实进程管道）：
 
 ```powershell
-Get-Content .wang-tmp\mcp_in.ndjson | & $w run src\mcp_server.wang
+Get-Content .wang-tmp\mcp_in.ndjson | & $w run src\McpServer.wang
 ```
 
 ```text
@@ -60,10 +60,10 @@ Get-Content .wang-tmp\mcp_in.ndjson | & $w run src\mcp_server.wang
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w run src\agent_cli.wang -- tools
-& $w run src\agent_cli.wang -- stats
-& $w run src\agent_cli.wang -- call editor.scene.list
-& $w run src\agent_cli.wang -- json '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+& $w run src\AgentCli.wang -- tools
+& $w run src\AgentCli.wang -- stats
+& $w run src\AgentCli.wang -- call editor.scene.list
+& $w run src\AgentCli.wang -- json '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
 实测输出（节选）：
@@ -84,13 +84,13 @@ stats -> tools=5 calls=0 rejected=0
 
 | 项 | 状态 | 证据 |
 |---|---|---|
-| 注册/去重/注销/顺序 | done | `tests/mcp_registry.test.wang` 5/5 |
+| 注册/去重/注销/顺序 | done | `tests/McpRegistry.test.wang` 5/5 |
 | initialize / tools.list / tools.call / ping | done | 同上 |
 | 未知工具 -32602、未知方法 -32601、不进执行器 | done | 同上 |
-| 编辑器 5 工具 + 真实状态修改 | done | `tests/editor_mcp.test.wang` 3/3 |
+| 编辑器 5 工具 + 真实状态修改 | done | `tests/EditorMcp.test.wang` 3/3 |
 | CLI 适配器 | done | `tools` / `stats` / `call` 实跑输出 |
 | 解释器 + native AOT | done | 两个测试文件均 `--native` 通过 |
-| NDJSON stdio transport（真实进程管道） | done | `mcp_transport` 3/3；`Get-Content ... | wang run src\mcp_server.wang` 四个请求四个响应 |
+| NDJSON stdio transport（真实进程管道） | done | `mcp_transport` 3/3；`Get-Content ... | wang run src\McpServer.wang` 四个请求四个响应 |
 | resources/list | done | 同上，2 个资源 |
 | resources/read（实时内容） | done | `mcp_registry` 6/6、`editor_mcp` 4/4、`mcp_transport` 4/4；编辑器 scene 资源返回实时 YAML |
 | MCP resources / prompts / sampling | planned | 本轮只做 tools |

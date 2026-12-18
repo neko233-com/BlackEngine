@@ -1,6 +1,6 @@
 # 游戏界面预设
 
-[blackengine-ui-presets](../packages/ui-presets/wang.toml) 提供小地图、生命与能量条、稀疏背包和可选的 RGB8 绘制函数。库入口 [presets.wang](../packages/ui-presets/src/presets.wang) 不依赖窗口、文件系统或其他包。应用持有各组件的状态，可以直接读取可见范围和投影位置，交给自己的渲染器。
+[blackengine-ui-presets](../packages/ui-presets/wang.toml) 提供小地图、生命与能量条、稀疏背包和可选的 RGB8 绘制函数。库入口 [Presets.wang](../packages/ui-presets/src/Presets.wang) 不依赖窗口、文件系统或其他包。应用持有各组件的状态，可以直接读取可见范围和投影位置，交给自己的渲染器。
 
 ## 在应用中使用
 
@@ -46,7 +46,7 @@ fn track_quest(){
 
 要在窗口中试用地图、点选标记并切换物品，请运行 `pwsh -NoProfile -File ./tools/preview-field-guide.ps1 -Interactive`。资源通过 [Wang 游戏资源库](asset-library.md) 按组导入。
 
-使用 `surface(img.w,img.h,img.rgb)` 借用已有 RGB8 图像，按每像素三个 `int64` 分量排列。保留缓冲区并复用包装对象。源贴图和输出图应分开。示例 [preview.wang](../packages/ui-presets/examples/preview.wang) 通过引擎的 image 和 text 接口组合完整画面。
+使用 `surface(img.w,img.h,img.rgb)` 借用已有 RGB8 图像，按每像素三个 `int64` 分量排列。保留缓冲区并复用包装对象。源贴图和输出图应分开。示例 [Preview.wang](../packages/ui-presets/examples/Preview.wang) 通过引擎的 image 和 text 接口组合完整画面。
 
 | 调用 | 资源或效果 |
 | --- | --- |
@@ -55,7 +55,7 @@ fn track_quest(){
 | `paint_bag(dst,b,icons)` | [items.png](../packages/ui-presets/assets/art/items.png) 为 6 个 24×24 方形图标的横向图集，依次为晶石、药剂、钥匙、草药、地图、剑。只采样可见格，数量文字由应用绘制。 |
 | 选中反馈 | [select.wav](../packages/ui-presets/assets/audio/select.wav) 为 48 kHz 单声道 PCM16 提示音，时长 160 ms。由应用在确认选中后播放。 |
 
-资源清单见 [wang.assets.json](../packages/ui-presets/wang.assets.json)。可分别选择 minimap、inventory、audio 组。示例在内存中调用 [原始绘图代码](../packages/ui-presets/examples/art.wang)，验证脚本另用 [生成器](../packages/ui-presets/examples/generate.wang) 在临时目录重建三份资源，逐个核对 SHA-256。
+资源清单见 [wang.assets.json](../packages/ui-presets/wang.assets.json)。可分别选择 minimap、inventory、audio 组。示例在内存中调用 [原始绘图代码](../packages/ui-presets/examples/Art.wang)，验证脚本另用 [生成器](../packages/ui-presets/examples/Generate.wang) 在临时目录重建三份资源，逐个核对 SHA-256。
 
 ## 本地验证
 
@@ -63,4 +63,4 @@ fn track_quest(){
 pwsh -NoProfile -File ./tools/test-ui-presets.ps1
 ```
 
-脚本执行 [组件测试](../packages/ui-presets/tests/presets.test.wang) 的解释器与 native 两套回归，运行原生示例并校验代表像素和整帧哈希。预览保存在 `build/shots/ui-presets/expedition.png`。固定样本含 131072 个均匀分布的标记和一百万个逻辑背包格，16 倍视口扫描 512 点，筛选后可见 384 点。32 倍视口扫描 128 点，筛选后可见 96 点。这些是离线 CPU 绘制与数据查询结果。窗口交互、GPU 呈现、实际音频播放和移动设备未在此脚本中验证。
+脚本执行 [组件测试](../packages/ui-presets/tests/Presets.test.wang) 的解释器与 native 两套回归，运行原生示例并校验代表像素和整帧哈希。预览保存在 `build/shots/ui-presets/expedition.png`。固定样本含 131072 个均匀分布的标记和一百万个逻辑背包格，16 倍视口扫描 512 点，筛选后可见 384 点。32 倍视口扫描 128 点，筛选后可见 96 点。这些是离线 CPU 绘制与数据查询结果。窗口交互、GPU 呈现、实际音频播放和移动设备未在此脚本中验证。

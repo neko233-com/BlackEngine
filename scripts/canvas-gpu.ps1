@@ -97,7 +97,7 @@ try{
     $wang=Get-Wang
     Push-Location -LiteralPath $root
     try{
-        Invoke-BeProcess $wang @('build-bin','src/tools/canvas_gl_check.wang','--backend','native','--no-plugins','-o',"$base/bin") 240 | Out-Null
+        Invoke-BeProcess $wang @('build-bin','src/tools/CanvasGlCheck.wang','--backend','native','--no-plugins','-o',"$base/bin") 240 | Out-Null
     }finally{Pop-Location}
 
     $stage='hardware'

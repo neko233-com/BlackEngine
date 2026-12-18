@@ -70,7 +70,7 @@ switch ($cmd) {
     'check' { Invoke-Wang @('check', 'src/main.wang') }
     'build' { Invoke-Wang (@('build-bin', (Join-Path $root 'src/main.wang'), '--backend','native','--no-plugins', '-o', 'build/be-cli') + $rest) }
     'test' { & "$root/scripts/test.ps1" }
-    'render' { Invoke-Wang (@('run', 'src/demo_cube.wang') + $rest) }
+    'render' { Invoke-Wang (@('run', 'src/DemoCube.wang') + $rest) }
     'shots' { Invoke-Wang @('run', 'src/main.wang', '--', 'shots') }
     'project' { & pwsh -NoProfile -File "$PSScriptRoot/templates.ps1" @rest; exit $LASTEXITCODE }
     'verify-project' { & pwsh -NoProfile -File "$PSScriptRoot/verify-project-build.ps1" @rest; exit $LASTEXITCODE }

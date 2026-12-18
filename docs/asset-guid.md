@@ -98,17 +98,17 @@ pwsh -NoProfile -File ./tools/be.ps1 asset move PROJECT ASSET NEW_PATH
 
 ## 编辑器 Project 面板
 
-- [asset_guid.wang](../editor/src/asset_guid.wang) 提供纯解析函数：`valid(guid)` 校验 32 位小写 UUIDv4；`parse_meta(text)` 只接受规范单行 `be.asset/1` 侧车（最多 1024 字符，拒绝乱序/额外字段/错误版本/无效 GUID）；`format_meta(guid)`、`reference(guid)` 与 `caption(zh,guid)` 对无效 GUID 返回空字符串。
-- [browser.wang](../editor/src/browser.wang) 新增 `selected_path(b)`（仅当前高亮的非目录项）、`guid_at(b,path)`（沿用目录链固定、单硬链接与 1024 字节上限，从 `assets/...` 读取并解析 `<path>.meta`，缺失/坏文件返回空）与 `copy_guid(b)`（刷新后写入剪贴板并返回 GUID）。Project 面板在列表区底部显示 `GUID <32hex>` 与 Copy 按钮（单列与双列，高度足够时；选中无侧车文件时不占布局），点击 `br:copyguid` 由工作区显示已复制状态。
+- [AssetGuid.wang](../editor/src/AssetGuid.wang) 提供纯解析函数：`valid(guid)` 校验 32 位小写 UUIDv4；`parse_meta(text)` 只接受规范单行 `be.asset/1` 侧车（最多 1024 字符，拒绝乱序/额外字段/错误版本/无效 GUID）；`format_meta(guid)`、`reference(guid)` 与 `caption(zh,guid)` 对无效 GUID 返回空字符串。
+- [Browser.wang](../editor/src/Browser.wang) 新增 `selected_path(b)`（仅当前高亮的非目录项）、`guid_at(b,path)`（沿用目录链固定、单硬链接与 1024 字节上限，从 `assets/...` 读取并解析 `<path>.meta`，缺失/坏文件返回空）与 `copy_guid(b)`（刷新后写入剪贴板并返回 GUID）。Project 面板在列表区底部显示 `GUID <32hex>` 与 Copy 按钮（单列与双列，高度足够时；选中无侧车文件时不占布局），点击 `br:copyguid` 由工作区显示已复制状态。
 - Project 面板重构操作：高亮文件时按 `F2` 打开重命名提示、`Ctrl+Shift+M` 打开移动提示；提示框输入目标（Enter 提交、Esc 取消），`rename_target`/`move_target`/`safe_asset_path` 先做资产路径与文件名校验，非法或相同路径不提交。提交后经 `host.asset_refactor` 仅启动可信引擎固定脚本 `tools/asset-guid.ps1 -Action rename|move -Project ... -Source ... -Target ...`（不执行工程代码），任务成功后刷新 Project 面板并显示状态，失败显示 Console 提示。手输提示不修改工程，确认后才调用既有原子重构命令。
-- 场景预览同步：`source.glb_path` 接受 `guid:<uuid>`；`models.wang` 在加载 GUID 网格时通过 `Sys.FsWalk(root/assets)` 扫描 `.glb.meta` 并用 `host.snapshot(...,1024,true)` 校验规范侧车，保留场景中的 GUID 作为模型键、按解析出的实际 `.glb` 路径读取与计预算，缺失/坏/重复侧车拒绝加载。
+- 场景预览同步：`source.glb_path` 接受 `guid:<uuid>`；`Models.wang` 在加载 GUID 网格时通过 `Sys.FsWalk(root/assets)` 扫描 `.glb.meta` 并用 `host.snapshot(...,1024,true)` 校验规范侧车，保留场景中的 GUID 作为模型键、按解析出的实际 `.glb` 路径读取与计预算，缺失/坏/重复侧车拒绝加载。
 - 无窗口验证（2026-12-18）：
 
 ```text
 wang check src/main.wang -> ok: 175 module(s), 3492 function(s), 315 struct(s)
-wang test tests/asset_guid.test.wang -j 1 -> 4 passed, 0 skipped, 0 failed
-wang test tests/document.test.wang -j 1 -> 8 passed, 0 skipped, 0 failed
-wang test tests/browser.test.wang -j 1 -> 62 passed, 0 skipped, 0 failed
+wang test tests/AssetGuid.test.wang -j 1 -> 4 passed, 0 skipped, 0 failed
+wang test tests/Document.test.wang -j 1 -> 8 passed, 0 skipped, 0 failed
+wang test tests/Browser.test.wang -j 1 -> 62 passed, 0 skipped, 0 failed
 ```
 
 前台窗口像素、剪贴板实际写入、F2/Ctrl+Shift+M 按键路径与提示框真实点击、以及 Editor 内实际重构任务完成刷新未验证（未获前台测试授权）；提示状态/路径校验与 CLI 原子重构分别通过无窗口测试。

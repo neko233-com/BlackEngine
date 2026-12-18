@@ -1,0 +1,119 @@
+import "../src/Project.wang" as project;
+import "../src/Host.wang" as host;
+@Version("1")
+
+fn Require(ok:bool,message:string){
+    if(!ok){Io.Println("document test failed: "+message);host.Exit(1);}
+}
+fn External(path:string,value:string){
+    Require(Json.AsBool(Json.Get(Sys.FsWriteTextAtomic(path,value),"ok")),"fixture write "+path);
+}
+fn Kept(d:project.Document,original:string,edit:string){
+    Require(d.text==edit && d.baseline==original && d.revision==Crypto.Sha256(original),"lost document or baseline");
+    Require(d.index==1 && d.history.Len()==2 && d.history.Get(0)==original && d.history.Get(1)==edit && d.sizes.Len()==2,"lost undo");
+    Require(project.Dirty(d),"lost modified indicator");
+}
+fn Conflict(d:project.Document,original:string,edit:string){
+    Require(project.Stale(d) && !project.Save(d) && d.conflict,"stale save");
+    Require(!project.Reload(d) && d.conflict,"invalid reload");
+    Kept(d,original,edit);
+}
+fn Exercise(p:project.Project){
+    let d=p.scene;
+    let a=d.text;
+    let b=a.Replace("Witness","修改 拾取");
+    let c=a.Replace("Witness","Second");
+    Require(b!=a && c!=a && !project.Stale(d),"initial scene");
+    let preview=project.Doc(p.root,p.root+"/assets/main.scene");
+    Require(preview.text==a && project.Stale(preview) && !project.Save(preview),"absolute preview must be read-only");
+    let other=project.Doc(p.root,d.path);
+    Require(project.Change(d,b) && project.Change(other,c),"two editors");
+    Require(project.Save(d) && !project.Dirty(d) && d.revision==Crypto.Sha256(b),"save scene");
+    Require(!project.Save(other) && other.conflict && project.Read(d.path)==b,"overwrote newer revision");
+    Kept(other,a,c);
+    Require(project.Reload(other) && !other.conflict && !project.Dirty(other) && other.text==b,"explicit reload");
+    Require(other.history.Len()==1 && other.sizes.Len()==1 && other.index==0,"reload history");
+    project.Undo(d,-1);
+    Require(project.Dirty(d) && d.text==a && project.Save(d),"save at older cursor");
+    project.Undo(d,1);
+    Require(project.Dirty(d) && d.text==b,"redo after save");
+    let meta=host.Manifest(p.root);
+    External("blackengine.project.json",meta.Replace("main.scene","other.scene"));
+    Conflict(d,a,b);
+    Require(project.Read(d.path)==a,"redirected scene written");
+    var spaces=" ";
+    while(spaces.Len()<16384){spaces=spaces+spaces;}
+    External("blackengine.project.json",meta+spaces);
+    Require(host.Manifest(p.root)=="","oversized manifest accepted");
+    Conflict(d,a,b);
+    External("blackengine.project.json",meta);
+    External(d.path,a.Replace("be.scene/1","corrupt"));
+    Conflict(d,a,b);
+    External(d.path,a);
+    Require(project.Save(d) && !d.conflict && d.text==b,"retry after repair");
+    let game=p.game;
+    let initial=game.text;
+    let changed=initial.Replace("Original","中文版");
+    Require(project.Change(game,changed) && project.Dirty(game),"game edit");
+    var large=initial;
+    while(large.Len()<16385){large=large+large;}
+    External(game.path,large);
+    Conflict(game,initial,changed);
+    Require(project.Read(game.path)==large,"overwrote oversized file");
+    External(game.path,initial);
+    let control="a".AsBytes();
+    control.Set(0,127);
+    game.text=initial.Replace("Original",control.AsString());
+    Require(!project.Save(game) && project.Read(game.path)==initial,"wrote unreadable text");
+    game.text=changed;
+    Require(project.Save(game) && !game.conflict && !project.Dirty(game),"save game");
+    Require(project.Reload(game) && project.Change(game,initial),"second game edit");
+    Require(Json.AsBool(Json.Get(Sys.FsSetRoot(p.root+"/other"),"ok")),"switch project");
+    Conflict(game,changed,initial);
+    Require(project.Read(game.path)==changed,"wrote another project");
+}
+fn main(){
+    let args=host.Args();
+    Require(args.Len()==2,"arguments");
+    let root=args.Get(0);
+    Require(host.Safe(root+"/.document-storage-fixture"),"test directory");
+    let mode=args.Get(1);
+    if(mode=="exercise"){Exercise(project.Open(root,""));return;}
+    let binding=Sys.FsSetRoot(root);
+    Require(Json.AsBool(Json.Get(binding,"ok")),"test root "+Json.Stringify(binding));
+    // Only the ASCII parent arrives via argv. Construct the Unicode path
+    // in Wang and verify the exact bytes through the Win32 snapshot reader.
+    if(mode=="unicode"){
+        let folder=root+"\\文档";
+        let game=project.Doc(folder,"game.settings.json");
+        Require(game.text.Contains("Original"),"Unicode Win32 snapshot");
+        let prior=Json.AsString(Json.Get(Sys.FsRoot(),"value"));
+        let attempt=Sys.FsSetRoot(folder);
+        if(Json.AsBool(Json.Get(attempt,"ok"))){
+            Require(!project.Stale(game) && project.Save(game),"Unicode root round trip");
+            Io.Println("verified");
+        }else{
+            Require(Json.AsString(Json.Get(attempt,"kind"))=="NotFound","unexpected Unicode binding result "+Json.Stringify(attempt));
+            Require(Json.AsString(Json.Get(Sys.FsRoot(),"value"))==prior && project.Stale(game),"failed root must stay unbound");
+            Io.Println("blocked: Sys.FsSetRoot NotFound");
+        }
+        return;
+    }
+    let path="game.settings.json";
+    let original=project.Read(path);
+    let edit=original.Replace("Original","Pending");
+    let d=project.Doc(root,path);
+    if(mode=="linked"){
+        Require(d.text=="","opened a hard link");
+        // The file now has another link but contains the same bytes as
+        // the saved revision. Byte comparison alone would miss this.
+        let prior=project.Draft(path,original);prior.root=root;
+        Require(project.Change(prior,edit),"linked edit");
+        Conflict(prior,original,edit);
+    }else{
+        Require(mode=="locked" && d.text==original && project.Change(d,edit),"lock fixture");
+        Require(!project.Save(d) && !d.conflict,"expected sharing violation without content conflict");
+        Kept(d,original,edit);
+    }
+    Require(project.Read(path)==original,"failed save changed disk");
+}

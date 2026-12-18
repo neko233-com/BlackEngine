@@ -1,0 +1,297 @@
+// Windows hardware UI target. One host upload record per quad, one draw
+// per contiguous state run. A readback is only required for CPU consumers.
+import "WglContext.wang" as wgl;
+import "../ui/Batch.wang" as batch;
+import "../ui/CanvasSystem.wang" as ui;
+import "../ui/WorldCanvas.wang" as world;
+import "../core/Image.wang" as image;
+@Version("1")
+
+let SSBO:int64=37074;
+let FBO:int64=36160;
+
+pub class Device {
+    ready:bool;error:string;renderer:string;
+    width:int64;height:int64;capacity:int64;
+    calls:int64;quads:int64;uploads:int64;frames:int64;readbacks:int64;
+    window:ptr;dc:ptr;rc:ptr;owner:int64;
+    upload:ptr;pixels:ptr;clearColor:ptr;available:bool;
+    update:ptr;draw:ptr;blend:ptr;clear:ptr;read:ptr;check:ptr;
+    activate:ptr;current:ptr;currentDC:ptr;
+}
+
+// Framebuffer row 0 stores the top row of a Wang Image. Integer pixel
+// edges are shared with the CPU rasterizer, including subpixel truncation.
+// Each glyph stores four rows in mask.x and three rows in mask.y.
+fn Vertex()->string{
+    return r##"#version 430 core
+struct Quad { ivec4 bounds; ivec4 style; };
+Layout(std430,binding=0) readonly buffer Geometry { Quad quads[]; };
+Layout(location=0) uniform ivec2 size;
+flat out vec4 tint;
+flat out ivec2 origin;
+flat out ivec2 mask;
+const ivec2 corners[6]=ivec2[6](ivec2(0,0),ivec2(1,0),ivec2(1,1),ivec2(0,0),ivec2(1,1),ivec2(0,1));
+void main(){
+    Quad q=quads[gl_VertexID / 6];
+    origin=q.bounds.xy;
+    mask=q.style.zw;
+    int rgb=q.style.x;
+    tint=vec4((rgb>>16)&255,(rgb>>8)&255,rgb&255,q.style.y)/255.0;
+    ivec2 xy=origin+(q.bounds.zw-origin)*corners[gl_VertexID % 6];
+    gl_Position=vec4(vec2(xy)*(2.0/vec2(size))-1.0,0.0,1.0);
+}
+"##;
+}
+fn Fragment()->string{
+    return r##"#version 430 core
+flat in vec4 tint;
+flat in ivec2 origin;
+flat in ivec2 mask;
+Layout(location=0) out vec4 outputColor;
+void main(){
+    if(mask.x>=0){
+        ivec2 p=ivec2(gl_FragCoord.xy)-origin;
+        int rows=p.y<4 ? mask.x : mask.y;
+        if(((rows >> (5*(p.y%4)+4-p.x)) & 1)==0) discard;
+    }
+    outputColor=tint;
+}
+"##;
+}
+
+fn Fail(d:Device,reason:string)->bool{
+    d.error="canvas GL: "+reason;return false;
+}
+fn Thread()->int64{
+    let id=Ptr.Resolve("kernel32.dll","GetCurrentThreadId");
+    if(Ptr.IsNull(id)){return 0;}
+    return Ptr.CallI32(id);
+}
+pub fn Close(d:Device){
+    if(d.owner!=Thread()){Fail(d,"close on the owning thread");return;}
+    d.ready=false;d.available=false;
+    wgl.Release(d.window,d.dc,d.rc);
+    d.window=Ptr.Null();d.dc=Ptr.Null();d.rc=Ptr.Null();
+    if(!Ptr.IsNull(d.upload)){Ptr.Free(d.upload);d.upload=Ptr.Null();}
+    if(!Ptr.IsNull(d.pixels)){Ptr.Free(d.pixels);d.pixels=Ptr.Null();}
+    if(!Ptr.IsNull(d.clearColor)){Ptr.Free(d.clearColor);d.clearColor=Ptr.Null();}
+}
+fn Compile(d:Device,kind:int64,src:string,cell:ptr)->int64{
+    let shader=Ptr.CallI32(wgl.Ext("glCreateShader"),kind);
+    let code=Ptr.ToCstr(src);
+    if(Ptr.IsNull(code)){Fail(d,"shader allocation failed");return 0;}
+    Ptr.StorePtr(cell,code);
+    Ptr.CallVoid(wgl.Ext("glShaderSource"),shader,1,cell,Ptr.Null());Ptr.Free(code);
+    Ptr.CallVoid(wgl.Ext("glCompileShader"),shader);
+    Ptr.StoreI32(cell,0);
+    Ptr.CallVoid(wgl.Ext("glGetShaderiv"),shader,35713,cell);
+    if(Ptr.LoadI32(cell)!=1){
+        Ptr.CallVoid(wgl.Ext("glGetShaderInfoLog"),shader,2048,Ptr.Null(),cell);
+        Fail(d,"shader compile failed "+Ptr.ReadCstr(cell));return 0;
+    }
+    return shader;
+}
+fn Setup(d:Device,cell:ptr)->bool{
+    let name=Ptr.CallPtr(wgl.Gl("glGetString"),7937);
+    if(Ptr.IsNull(name)){return Fail(d,"missing renderer");}
+    d.renderer=Ptr.ReadCstr(name);
+    let lower=d.renderer.ToLower();
+    if(lower.Contains("software") || lower.Contains("swiftshader") || lower.Contains("llvmpipe") ||
+       lower.Contains("basic render") || lower.Contains("gdi generic")){return Fail(d,"hardware driver required");}
+    let names=["glCreateShader","glShaderSource","glCompileShader","glGetShaderiv","glGetShaderInfoLog",
+        "glCreateProgram","glAttachShader","glLinkProgram","glGetProgramiv","glGetProgramInfoLog",
+        "glUseProgram","glUniform2i","glGenBuffers","glBindBuffer","glBufferData","glBindBufferBase",
+        "glBufferSubData","glGenVertexArrays","glBindVertexArray","glGenFramebuffers","glBindFramebuffer",
+        "glCheckFramebufferStatus","glFramebufferTexture2D","glTexStorage2D","glClearBufferfv"];
+    var i:int32=0;
+    while(i<names.Len()){
+        if(Ptr.IsNull(wgl.Ext(names.Get(i)))){return Fail(d,"missing "+names.Get(i));}
+        i+=1;
+    }
+    let vs=Compile(d,35633,Vertex(),cell);if(vs==0){return false;}
+    let fs=Compile(d,35632,Fragment(),cell);if(fs==0){return false;}
+    let prog=Ptr.CallI32(wgl.Ext("glCreateProgram"));
+    Ptr.CallVoid(wgl.Ext("glAttachShader"),prog,vs);
+    Ptr.CallVoid(wgl.Ext("glAttachShader"),prog,fs);
+    Ptr.CallVoid(wgl.Ext("glLinkProgram"),prog);
+    Ptr.StoreI32(cell,0);
+    Ptr.CallVoid(wgl.Ext("glGetProgramiv"),prog,35714,cell);
+    if(Ptr.LoadI32(cell)!=1){
+        Ptr.CallVoid(wgl.Ext("glGetProgramInfoLog"),prog,2048,Ptr.Null(),cell);
+        return Fail(d,"shader link failed "+Ptr.ReadCstr(cell));
+    }
+    Ptr.CallVoid(wgl.Ext("glUseProgram"),prog);
+    Ptr.CallVoid(wgl.Ext("glUniform2i"),0,d.width,d.height);
+    Ptr.CallVoid(wgl.Ext("glGenVertexArrays"),1,cell);
+    Ptr.CallVoid(wgl.Ext("glBindVertexArray"),Ptr.LoadI32(cell));
+    Ptr.CallVoid(wgl.Ext("glGenBuffers"),1,cell);
+    let buffer=Ptr.LoadI32(cell);
+    Ptr.CallVoid(wgl.Ext("glBindBuffer"),SSBO,buffer);
+    Ptr.CallVoid(wgl.Ext("glBufferData"),SSBO,d.capacity*32,Ptr.Null(),35048);
+    Ptr.CallVoid(wgl.Ext("glBindBufferBase"),SSBO,0,buffer);
+
+    Ptr.CallVoid(wgl.Gl("glGenTextures"),1,cell);
+    let color=Ptr.LoadI32(cell);
+    Ptr.CallVoid(wgl.Gl("glBindTexture"),3553,color);
+    Ptr.CallVoid(wgl.Ext("glTexStorage2D"),3553,1,32856,d.width,d.height);
+    Ptr.CallVoid(wgl.Ext("glGenFramebuffers"),1,cell);
+    Ptr.CallVoid(wgl.Ext("glBindFramebuffer"),FBO,Ptr.LoadI32(cell));
+    Ptr.CallVoid(wgl.Ext("glFramebufferTexture2D"),FBO,36064,3553,color,0);
+    if(Ptr.CallI32(wgl.Ext("glCheckFramebufferStatus"),FBO)!=36053){return Fail(d,"incomplete RGBA8 framebuffer");}
+    Ptr.CallVoid(wgl.Gl("glViewport"),0,0,d.width,d.height);
+    Ptr.CallVoid(wgl.Gl("glDisable"),3024);
+    Ptr.CallVoid(wgl.Gl("glEnable"),3042);
+    d.update=wgl.Ext("glBufferSubData");d.clear=wgl.Ext("glClearBufferfv");
+    d.read=wgl.Gl("glReadPixels");d.check=wgl.Gl("glGetError");
+    d.draw=wgl.Gl("glDrawArrays");d.blend=wgl.Gl("glBlendFunc");
+    let code=Ptr.CallI32(d.check);
+    if(code!=0){return Fail(d,"initialization failed "+ToString(code));}
+    return true;
+}
+fn Restore(d:Device,dc:ptr,rc:ptr)->bool{
+    if(Ptr.CallI32(d.activate,dc,rc)==0){
+        d.available=false;d.ready=false;return Fail(d,"cannot restore caller context");
+    }
+    return true;
+}
+pub fn Open(width:int64,height:int64,capacity:int64)->Device{
+    let nil=Ptr.Null();
+    let d=new Device{ready:false,error:"",renderer:"",width:width,height:height,capacity:capacity,
+        calls:0,quads:0,uploads:0,frames:0,readbacks:0,window:nil,dc:nil,rc:nil,owner:Thread(),
+        upload:nil,pixels:nil,clearColor:nil,available:false,update:nil,draw:nil,blend:nil,clear:nil,
+        read:nil,check:nil,activate:nil,current:nil,currentDC:nil};
+    if(width<1 || height<1 || width>4096 || height>4096 || width*height>9437184 ||
+        capacity<1 || capacity>262144){Fail(d,"invalid target size or capacity");return d;}
+    let host=wgl.Create();
+    if(host.error!=""){Fail(d,host.error);return d;}
+    d.window=host.window;d.dc=host.dc;d.rc=host.rc;
+    d.activate=wgl.Gl("wglMakeCurrent");d.current=wgl.Gl("wglGetCurrentContext");d.currentDC=wgl.Gl("wglGetCurrentDC");
+    d.clearColor=Ptr.Alloc(16);d.upload=Ptr.Alloc(capacity*32);d.pixels=Ptr.Alloc(width*height*4);
+    let cell=Ptr.Alloc(2048);
+    if(Ptr.IsNull(cell) || Ptr.IsNull(d.upload) || Ptr.IsNull(d.pixels) || Ptr.IsNull(d.clearColor)){
+        Fail(d,"allocation failed");
+    }else{
+        let rc=Ptr.CallPtr(d.current);let dc=Ptr.CallPtr(d.currentDC);
+        if(Ptr.CallI32(d.activate,d.dc,d.rc)==0){Fail(d,"cannot activate device");}
+        else{
+            d.ready=Setup(d,cell);
+            Restore(d,dc,rc);
+        }
+    }
+    if(!Ptr.IsNull(cell)){Ptr.Free(cell);}
+    if(!d.ready){Close(d);}
+    return d;
+}
+
+// IEEE-754 binary32 of an unsigned channel divided by 255.
+fn Channel(value:int64)->int64{
+    if(value==0){return 0;}
+    var n=value;var exponent:int64=127;
+    while(n<255){n*=2;exponent-=1;}
+    return exponent*8388608+((n-255)*8388608+127)/255;
+}
+fn Pack(d:Device,b:batch.BatchBuilder)->bool{
+    if(b.quads.Len()>d.capacity){return Fail(d,"quad capacity exceeded");}
+    if(b.verts.Len()!=b.quads.Len()*4){return Fail(d,"invalid vertex count");}
+    var i:int32=0;var cursor:int64=0;
+    while(i<b.batches.Len()){
+        let run=b.batches.Get(i);i+=1;
+        if(run.start!=cursor || run.count<4 || run.count%4!=0 || run.count>b.verts.Len()-cursor){
+            return Fail(d,"invalid draw range");
+        }
+        cursor+=run.count;
+    }
+    if(cursor!=b.verts.Len()){return Fail(d,"incomplete draw ranges");}
+    i=0;
+    while(i<b.quads.Len()){
+        let q=b.quads.Get(i);
+        if(!(Math.Abs(q.x)<=16777216.0 && Math.Abs(q.y)<=16777216.0 &&
+            Math.Abs(q.w)<=16777216.0 && Math.Abs(q.h)<=16777216.0) ||
+            q.color<0 || q.color>16777215 || q.alpha<0 || q.alpha>255){
+            return Fail(d,"invalid quad");
+        }
+        let p=Ptr.Add(d.upload,i*32);
+        let x=q.x as int64;let y=q.y as int64;
+        var right=(q.x+q.w) as int64;var bottom=(q.y+q.h) as int64;
+        var lo:int64= -1;var hi:int64=0;
+        if(q.glyph>=0){
+            if(q.glyph>=b.atlas.count || q.glyph>=b.atlas.rows.Len()/7){return Fail(d,"invalid glyph");}
+            // Legacy CPU glyphs always occupy one 5 x 7 cell.
+            right=x+5;bottom=y+7;
+            lo=0;var row:int64=6;
+            while(row>=0){
+                let bits=b.atlas.rows.Get((q.glyph*7+row) as int32);
+                if(row<4){lo=lo*32+bits;}else{hi=hi*32+bits;}
+                row-=1;
+            }
+        }
+        Ptr.StoreI32(p,x);Ptr.StoreI32(Ptr.Add(p,4),y);
+        Ptr.StoreI32(Ptr.Add(p,8),Math.Imax(x,right));Ptr.StoreI32(Ptr.Add(p,12),Math.Imax(y,bottom));
+        Ptr.StoreI32(Ptr.Add(p,16),q.color);Ptr.StoreI32(Ptr.Add(p,20),q.alpha);
+        Ptr.StoreI32(Ptr.Add(p,24),lo);Ptr.StoreI32(Ptr.Add(p,28),hi);
+        i+=1;
+    }
+    return true;
+}
+pub fn Submit(d:Device,b:batch.BatchBuilder,background:int64)->bool{
+    if(!d.ready){return Fail(d,"device not ready");}
+    if(d.owner!=Thread()){return Fail(d,"submit on the owning thread");}
+    d.error="";d.available=false;
+    if(background<0 || background>16777215){return Fail(d,"invalid RGB background");}
+    batch.BatchPrepare(b);
+    if(!Pack(d,b)){return false;}
+    let rc=Ptr.CallPtr(d.current);let dc=Ptr.CallPtr(d.currentDC);
+    if(Ptr.CallI32(d.activate,d.dc,d.rc)==0){return Fail(d,"cannot activate device");}
+    let p=d.clearColor;
+    Ptr.StoreI32(p,Channel(background/65536));Ptr.StoreI32(Ptr.Add(p,4),Channel(background/256%256));
+    Ptr.StoreI32(Ptr.Add(p,8),Channel(background%256));Ptr.StoreI32(Ptr.Add(p,12),0x3f800000);
+    Ptr.CallVoid(d.clear,6144,0,p);
+    let n=b.quads.Len();
+    if(n>0){Ptr.CallVoid(d.update,SSBO,0,n*32,d.upload);}
+    var i:int32=0;var last:int64= -1;
+    while(i<b.batches.Len()){
+        let run=b.batches.Get(i);
+        // GL_SRC_ALPHA + GL_ONE_MINUS_SRC_ALPHA or GL_ONE.
+        var dst:int64=771;if(run.additive){dst=1;}
+        if(last!=dst){Ptr.CallVoid(d.blend,770,dst);last=dst;}
+        Ptr.CallVoid(d.draw,4,run.start/4*6,run.count/4*6);
+        i+=1;
+    }
+    let code=Ptr.CallI32(d.check);
+    if(!Restore(d,dc,rc)){return false;}
+    if(code!=0){return Fail(d,"draw error "+ToString(code));}
+    if(n>0){d.uploads+=1;}
+    d.quads=n;d.calls=i;d.frames+=1;d.available=true;
+    return true;
+}
+pub fn Readback(d:Device,img:image.Image)->bool{
+    if(!d.ready || !d.available){return Fail(d,"no complete frame");}
+    if(d.owner!=Thread()){return Fail(d,"read on the owning thread");}
+    if(img.w!=d.width || img.h!=d.height || img.rgb.Len()!=d.width*d.height*3){
+        return Fail(d,"readback size mismatch");
+    }
+    let rc=Ptr.CallPtr(d.current);let dc=Ptr.CallPtr(d.currentDC);
+    if(Ptr.CallI32(d.activate,d.dc,d.rc)==0){return Fail(d,"cannot activate device");}
+    Ptr.CallVoid(d.read,0,0,d.width,d.height,6408,5121,d.pixels);
+    let code=Ptr.CallI32(d.check);
+    if(!Restore(d,dc,rc)){return false;}
+    if(code!=0){return Fail(d,"readback error "+ToString(code));}
+    let rgb=img.rgb;var i:int32=0;var pos:int64=0;
+    while(i<rgb.Len()){
+        rgb.Set(i,Ptr.LoadU8(Ptr.Add(d.pixels,pos)));
+        rgb.Set(i+1,Ptr.LoadU8(Ptr.Add(d.pixels,pos+1)));
+        rgb.Set(i+2,Ptr.LoadU8(Ptr.Add(d.pixels,pos+2)));
+        i+=3;pos+=4;
+    }
+    d.readbacks+=1;d.error="";return true;
+}
+pub fn Refresh(d:Device,s:world.Surface)->bool{
+    if(!d.ready){return Fail(d,"device not ready");}
+    if(d.owner!=Thread()){return Fail(d,"refresh on the owning thread");}
+    s.dirty=true;d.available=false;
+    if(d.width!=s.texture.w || d.height!=s.texture.h){return Fail(d,"surface size mismatch");}
+    ui.CanvasPrepare(s.sys);
+    if(!Submit(d,s.sys.batch,s.background) || !Readback(d,s.texture)){return false;}
+    world.Publish(s);return true;
+}

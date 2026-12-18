@@ -1,0 +1,129 @@
+// MCP registry: registration, JSON-RPC methods, dispatch, error codes.
+
+import "../src/tools/McpRegistry.wang" as mcp;
+
+@Version("1")
+
+class EchoExecutor implements mcp.ToolExecutor {
+    n: int64;
+
+    fn Execute(name: string, args: json) -> json {
+        let r = mcp.ToolOk();
+        Json.Put(r, "tool", Json.FromString(name));
+        Json.Put(r, "a", Json.Get(args, "a"));
+        return r;
+    }
+}
+
+fn Exec() -> EchoExecutor {
+    return new EchoExecutor { n: 0 };
+}
+
+class MapReader implements mcp.ResourceReader {
+    fn Read(uri: string) -> string {
+        return "content:" + uri;
+    }
+}
+
+fn Request(method: string) -> json {
+    let req = Json.Object();
+    Json.Put(req, "jsonrpc", Json.FromString("2.0"));
+    Json.Put(req, "id", Json.FromI64(1));
+    Json.Put(req, "method", Json.FromString(method));
+    return req;
+}
+
+fn CallRequest(name: string) -> json {
+    let req = Request("tools/call");
+    let params = Json.Object();
+    Json.Put(params, "name", Json.FromString(name));
+    let args = Json.Object();
+    Json.Put(args, "a", Json.FromI64(7));
+    Json.Put(params, "arguments", args);
+    Json.Put(req, "params", params);
+    return req;
+}
+
+@test
+fn RegisterDuplicateAndUnregister() {
+    let r = mcp.RegistryNew();
+    AssertEq(mcp.ToolRegister(r, "t.one", "One", "first", mcp.SchemaEmpty()), true);
+    AssertEq(mcp.ToolRegister(r, "t.one", "Dup", "dup", mcp.SchemaEmpty()), false);
+    AssertEq(mcp.ToolCount(r), 1);
+    AssertEq(mcp.ToolFind(r, "t.one"), 0);
+    AssertEq(mcp.ToolNames(r).Get(0 as int32), "t.one");
+    AssertEq(mcp.ToolUnregister(r, "t.one"), true);
+    AssertEq(mcp.ToolUnregister(r, "t.one"), false);
+    AssertEq(mcp.ToolCount(r), 0);
+}
+
+@test
+fn InitializeReportsServer() {
+    let r = mcp.RegistryNew();
+    let resp = mcp.McpHandle(r, Request("initialize"), Exec());
+    AssertEq(Json.AsString(Json.Get(resp, "jsonrpc")), "2.0");
+    AssertEq(Json.AsString(Json.Get(resp, "result.serverInfo.name")), "blackengine");
+    AssertEq(Json.AsI64(Json.Get(resp, "id")), 1);
+}
+
+@test
+fn ToolsListFollowsRegistrationOrder() {
+    let r = mcp.RegistryNew();
+    mcp.ToolRegister(r, "t.one", "One", "first", mcp.SchemaEmpty());
+    mcp.ToolRegister(r, "t.two", "Two", "second", mcp.SchemaEmpty());
+    let resp = mcp.McpHandle(r, Request("tools/list"), Exec());
+    let tools = Json.Get(resp, "result.tools");
+    AssertEq(Json.Len(tools), 2);
+    AssertEq(Json.AsString(Json.Get(tools, "[0].name")), "t.one");
+    AssertEq(Json.AsString(Json.Get(tools, "[1].name")), "t.two");
+}
+
+@test
+fn ToolsCallDispatchesToExecutor() {
+    let r = mcp.RegistryNew();
+    mcp.ToolRegister(r, "t.one", "One", "first", mcp.SchemaEmpty());
+    let resp = mcp.McpHandle(r, CallRequest("t.one"), Exec());
+    AssertEq(Json.AsI64(Json.Get(resp, "result.a")), 7);
+    AssertEq(Json.AsString(Json.Get(resp, "result.tool")), "t.one");
+    AssertEq(r.calls, 1);
+}
+
+fn ReadReq(uri: string) -> json {
+    let req = Request("resources/read");
+    let params = Json.Object();
+    Json.Put(params, "uri", Json.FromString(uri));
+    Json.Put(req, "params", params);
+    return req;
+}
+
+@test
+fn ResourcesReadReturnsRegisteredContent() {
+    let r = mcp.RegistryNew();
+    mcp.ResourceRegister(r, "blackengine://scene", "Scene", "scene", "application/yaml");
+
+    let resp = mcp.McpHandleWith(r, ReadReq("blackengine://scene"), Exec(), new MapReader { });
+    let contents = Json.Get(resp, "result.contents");
+    AssertEq(Json.Len(contents), 1);
+    AssertEq(Json.AsString(Json.Get(contents, "[0].uri")), "blackengine://scene");
+    AssertEq(Json.AsString(Json.Get(contents, "[0].mimeType")), "application/yaml");
+    AssertEq(Json.AsString(Json.Get(contents, "[0].text")), "content:blackengine://scene");
+
+    let bad = mcp.McpHandleWith(r, ReadReq("nope://x"), Exec(), new MapReader { });
+    AssertEq(Json.AsI64(Json.Get(bad, "error.code")), -32602);
+}
+
+@test
+fn UnknownToolAndMethodAreErrors() {
+    let r = mcp.RegistryNew();
+    mcp.ToolRegister(r, "t.one", "One", "first", mcp.SchemaEmpty());
+    let resp = mcp.McpHandle(r, CallRequest("nope"), Exec());
+    AssertEq(Json.AsI64(Json.Get(resp, "error.code")), -32602);
+    AssertEq(r.rejected, 1);
+    AssertEq(r.calls, 0);
+
+    let resp2 = mcp.McpHandle(r, Request("bogus"), Exec());
+    AssertEq(Json.AsI64(Json.Get(resp2, "error.code")), -32601);
+
+    let resp3 = mcp.McpHandle(r, Request("ping"), Exec());
+    AssertEq(Json.Has(resp3, "result"), true);
+}

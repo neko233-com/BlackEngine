@@ -37,7 +37,7 @@
 - 新能力先用 `openspec new change <id>`，明确需求、设计、文件归属和验收；交付前执行 `openspec validate --all --strict --no-interactive` 和实际回归。未验证项不勾选，不提前归档。
 - 只改参考场景时，按稳定 ID 编辑 `assets/player.scene.json` 的目标行，不读写生成代码或二进制；构建与热重载见 `docs/players.md`。
 - [独立应用身份](docs/project-identity.md)：用 `pwsh -NoProfile -File tools/templates.ps1 -Action Info -Project <工程>` 读一行 JSON。player.settings.json 中的 applicationId 只在新建独立产品时确定，禁止猜测、按标题重算或在普通升级中更换。打包输出 dist/projects/<id>/<target>/。不要用版本相同来代替验证实际产品和资源。
-- [Windows 联机双开](docs/test-sync.md)：只显式启用回环测试；独立模式默认不联网。脚本 tools/windows/test-sync-players.ps1 验证实际双进程；-CustomDuo 使用 examples/duo/duo.wang（复制型工程代码，不是系统业务或独立入口），-Sprites 测 2D。协议拒绝路径跑 test-sync-protocol.ps1。
+- [Windows 联机双开](docs/test-sync.md)：只显式启用回环测试；独立模式默认不联网。脚本 tools/windows/test-sync-players.ps1 验证实际双进程；-CustomDuo 使用 examples/duo/Duo.wang（复制型工程代码，不是系统业务或独立入口），-Sprites 测 2D。协议拒绝路径跑 test-sync-protocol.ps1。
 - [Windows 图形策略](docs/windows-graphics.md)：默认 WGL；`tools/player.ps1 windows -GraphicsBackend d3d12` 生成原生 EXE/MSI，`-ReadbackOnly` 另走静态诊断。呈现变更跑 `pwsh -NoProfile -File tools/windows/test-d3d12-player.ps1` 及 WGL 对照。设备恢复跑 tools/windows/test-d3d12-recovery.ps1；[输入到 GPU 回放](docs/windows-replay-matrix.md)按唯一输入统计，跨后端不重复计数。改后端选路跑 `pwsh -NoProfile -File tools/windows/test-graphics.ps1 -Hardware`，不允许把 `-ReadbackOnly` 当作安装验证或性能结论。
 - [Android 离线 A/B](docs/android-code-preview.md)：先跑 `pwsh -NoProfile -File tools/android/test-code-preview.ps1 -Build`，再串行跑 verify-mumu-comparison.ps1 的 2D/3D 正反例。预览包名和输出目录专用，禁止覆盖正式项目；不把 APK 内预编译切换称为远程代码热更。
 - [Android 分包](docs/android-app-bundle.md)：`tools/player.ps1 android -Project P -AppBundle` 导出 AAB，默认仍出 APK；`-Bundle` 只选择 BE4 资源更新。分包实装 `pwsh -NoProfile -File tools/android/test-app-bundle.ps1 -MuMu` 用临时项目 ID，不替换已装游戏。先读 summary.json。禁止把合成的 ARM64 设备描述说成真机。
@@ -85,8 +85,8 @@ $be = ".\tools\be.ps1"
 . ./scripts/guard.ps1
 $w = Get-Wang
 Invoke-BeProcess $w @('check','src/main.wang') 60
-Invoke-BeProcess $w @('run','src/demo_cube.wang') 120
-Invoke-BeProcess $w @('build-bin','src/demo_cube.wang','--backend','native','--no-plugins','-o','build/demo-cube') 300
+Invoke-BeProcess $w @('run','src/DemoCube.wang') 120
+Invoke-BeProcess $w @('build-bin','src/DemoCube.wang','--backend','native','--no-plugins','-o','build/demo-cube') 300
 ```
 
 ## 硬约束
@@ -101,14 +101,14 @@ Invoke-BeProcess $w @('build-bin','src/demo_cube.wang','--backend','native','--n
 ## Wang 语法雷区（实测，踩过的）
 
 - 无 `const` → 顶层 `let NAME: T = ...;`
-- 无位运算 `^ & | << >>` → 用 `%` `/` `*` 或 `core/png.wang` 的 `xor32`
+- 无位运算 `^ & | << >>` → 用 `%` `/` `*` 或 `core/Png.wang` 的 `xor32`
 - 无 `match` / `enum` / `trait` / `null`
 - `(expr) as T` 不允许 → 先 `let n = ...; let i = n as int32;`
 - List 索引 `int32`：`list.Get(i as int32)`；构造 `List.New()`；追加 `push`（无 `add`）
 - `string` 无 `byte_at`；字符串字面量内不能转义引号 → 先绑局部变量
 - 方法无接收者参数，`self` 隐式
 - `@version("1")` 必须在全部 `import` 之后
-- 相对导入按**当前文件目录**解析：`src/core/x.wang` 里写 `import "png.wang" as png;`
+- 相对导入按**当前文件目录**解析：`src/core/x.wang` 里写 `import "Png.wang" as png;`
 - **AOT 不支持顶层 `var` 全局**；`let` 全局持有的可变对象/List 不跨调用持久化 → 状态用局部变量+参数传递，不要全局单例（踩过：全局 XOR 表 lazy 初始化在 native 下每次重建，640×360 PNG 直接挂死）
 
 ## 物理与模拟架构规范（2026-12-11）

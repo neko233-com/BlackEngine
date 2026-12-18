@@ -1,13 +1,13 @@
 # 编辑器 PCM16 选段试听
 
-[audio_player.wang](../src/audio_player.wang) 面向 Windows x64 原生编辑器，由 UI 线程持有一个 `Player`。初始化、浏览文件和切换选区都不会打开音频设备。宿主只在用户明确点击播放时传入授权。模块使用默认 WinMM 输出设备，不申请麦克风权限，不录音。
+[AudioPlayer.wang](../src/AudioPlayer.wang) 面向 Windows x64 原生编辑器，由 UI 线程持有一个 `Player`。初始化、浏览文件和切换选区都不会打开音频设备。宿主只在用户明确点击播放时传入授权。模块使用默认 WinMM 输出设备，不申请麦克风权限，不录音。
 
 ## 宿主接入
 
 在视图初始化时创建一次 `let p=ap.player();`。以下函数只绑定到用户点击事件。源指针指向首个 PCM16LE 样本，须先由宿主验证文件格式、数据块大小和实际可读范围。
 
 ```wang
-import "audio_player.wang" as ap;
+import "AudioPlayer.wang" as ap;
 @version("1")
 
 fn play_clicked(p:ap.Player,pcm:ptr,channels:int64,rate:int64,total:int64,
@@ -41,13 +41,13 @@ fn play_clicked(p:ap.Player,pcm:ptr,channels:int64,rate:int64,total:int64,
 
 ## 静音验证
 
-从仓库根目录用 PowerShell 7.7+ 执行 [audio_player.test.wang](../tests/audio_player.test.wang)。这些测试覆盖参数、无授权与空指针拒绝、空闲状态、计数换算、循环批次和重试门槛。测试不打开设备，实际发声、驱动延迟和设备错误恢复须在获准的 Windows 设备上另行验证。
+从仓库根目录用 PowerShell 7.7+ 执行 [AudioPlayer.test.wang](../tests/AudioPlayer.test.wang)。这些测试覆盖参数、无授权与空指针拒绝、空闲状态、计数换算、循环批次和重试门槛。测试不打开设备，实际发声、驱动延迟和设备错误恢复须在获准的 Windows 设备上另行验证。
 
 ```powershell
 #requires -Version 7.7
 $ErrorActionPreference = 'Stop'
 . ./scripts/guard.ps1
 $wang = Get-Wang
-Invoke-BeProcess $wang @('test','editor/tests/audio_player.test.wang','--strict') 120
-Invoke-BeProcess $wang @('test','editor/tests/audio_player.test.wang','--strict','--native') 120
+Invoke-BeProcess $wang @('test','editor/tests/AudioPlayer.test.wang','--strict') 120
+Invoke-BeProcess $wang @('test','editor/tests/AudioPlayer.test.wang','--strict','--native') 120
 ```

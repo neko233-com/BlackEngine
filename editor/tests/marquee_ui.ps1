@@ -42,7 +42,7 @@ function Sample([string]$name,[int]$left,[int]$top,[int]$right,[int]$bottom,[int
 }
 Push-Location -LiteralPath $root
 try {
-    Invoke-BeProcess $Wang @('build-bin','tests/marquee_ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $Wang @('build-bin','tests/MarqueeUi.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     & "$Engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $project
     if ($LASTEXITCODE) { throw 'Disposable project creation failed' }

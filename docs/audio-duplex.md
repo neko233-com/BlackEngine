@@ -1,6 +1,6 @@
 # 多路 PCM 输入与混音
 
-[duplex.wang](../src/audio/duplex.wang) 接收宿主提供的 **48 kHz 单声道 PCM16**。每个样本用一个 `int64` 承载。处理完输入后，模块调用 [AudioMixOverlay](../src/audio/audio_system.wang) 与现有片段声部相加，最后统一限幅，输出交错的小端立体声字节。未启用该模块的项目仍可直接调用 `AudioMix`。
+[Duplex.wang](../src/audio/Duplex.wang) 接收宿主提供的 **48 kHz 单声道 PCM16**。每个样本用一个 `int64` 承载。处理完输入后，模块调用 [AudioMixOverlay](../src/audio/AudioSystem.wang) 与现有片段声部相加，最后统一限幅，输出交错的小端立体声字节。未启用该模块的项目仍可直接调用 `AudioMix`。
 
 本模块不打开设备、不申请系统权限、不重采样，也不负责回声消除、编码或网络传输。宿主负责取得用户授权，并在同一线程上串行执行输入写入、混音和读取。跨线程采集须在宿主侧排队。
 
@@ -9,8 +9,8 @@
 以下示例以 `src/tools/` 为相对导入目录，使用人工构造的静音输入。实际宿主每 10 毫秒送入 480 个样本。
 
 ```wang
-import "../audio/audio_system.wang" as audio;
-import "../audio/duplex.wang" as duplex;
+import "../audio/AudioSystem.wang" as audio;
+import "../audio/Duplex.wang" as duplex;
 @version("1")
 
 fn main() {

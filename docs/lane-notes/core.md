@@ -5,18 +5,18 @@
 
 ## 交付文件
 
-- `src/core/bmath.wang` — Vec2/Vec3/Vec4/Quat/Mat4/Rect 与标量、矩阵函数。
-- `src/core/scene.wang` — Transform/Mesh/Material/Light/Camera/Entity/Scene 与程序化网格。
-- `tests/core_math.test.wang` — 8 个数学用例。
-- `tests/core_scene.test.wang` — 5 个场景/网格用例。
+- `src/core/Bmath.wang` — Vec2/Vec3/Vec4/Quat/Mat4/Rect 与标量、矩阵函数。
+- `src/core/Scene.wang` — Transform/Mesh/Material/Light/Camera/Entity/Scene 与程序化网格。
+- `tests/CoreMath.test.wang` — 8 个数学用例。
+- `tests/CoreScene.test.wang` — 5 个场景/网格用例。
 
 ## 验证记录（本机实跑）
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\core\bmath.wang
+& $w check src\core\Bmath.wang
 # ok: 1 module(s), 29 function(s), 6 struct(s)
-& $w check src\core\scene.wang
+& $w check src\core\Scene.wang
 # ok: 2 module(s), 43 function(s), 13 struct(s)
 & $w test . -j 4
 ```
@@ -39,7 +39,7 @@ result: 37 passed, 0 skipped, 0 failed, 37 total
 - 程序化平面在 XZ 平面、y = 0，法线 +Y。
 - 三角形绕序为逆时针（CCW），从法线一侧观察；右手系。
 
-## bmath.wang — 已实现清单
+## Bmath.wang — 已实现清单
 
 ### 结构体
 
@@ -87,7 +87,7 @@ result: 37 passed, 0 skipped, 0 failed, 37 total
 - `mat4_point(m, p)` — 点变换，保留 w 供透视除法。
 - `mat4_dir(m, p)` — 方向变换（忽略平移列，w = 0）。
 
-## scene.wang — 已实现清单
+## Scene.wang — 已实现清单
 
 ### 结构体
 

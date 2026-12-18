@@ -1,0 +1,351 @@
+// Test only a fresh move-ui project's own message queue and GPU output.
+import gui;
+import "SceneFocus.wang" as focus;
+import "../src/Host.wang" as host;
+import "../src/Project.wang" as project;
+import "../src/Source.wang" as src;
+import "../src/Scene.wang" as scene;
+import "../src/Workspace.wang" as editor;
+@Version("1")
+
+let CTRL:int64=32768;
+class Probe { s:editor.State; v:gui.Ui; out:string; }
+
+fn User(name:string)->ptr{return Ptr.Resolve("user32.dll",name);}
+fn Pump(t:Probe){
+    editor.Poll(t.v);Assert(!t.v.close);
+    editor.Event(t.s,t.v);editor.Tick(t.s,t.v,false);
+    Assert(!host.Running(t.s.task) && !t.s.duo_request && !t.s.duo_running);
+    if(t.v.dirty){editor.Draw(t.s,t.v);}
+}
+fn Post(t:Probe,msg:int64,wp:int64,lp:int64){
+    Assert(Ptr.CallI32(User("PostMessageW"),t.v.host.hwnd,msg,wp,lp)!=0);
+}
+fn Send(t:Probe,msg:int64,wp:int64,lp:int64,mods:int64){
+    let prev=Ptr.Alloc(256);let keys=Ptr.Alloc(256);
+    Assert(Ptr.CallI32(User("GetKeyboardState"),prev)!=0);
+    Ptr.StoreI32(Ptr.Add(keys,16),mods);
+    if(msg==512 || msg==513){Ptr.StoreI32(Ptr.Add(keys,1),128);}
+    var state=wp;
+    if(mods==CTRL && (msg==513 || msg==512 || msg==514)){state+=8;}
+    Post(t,msg,state,lp);
+    var i:int32=0;
+    while(i<80){
+        Assert(Ptr.CallI32(User("SetKeyboardState"),keys)!=0);
+        Pump(t);
+        Assert(Ptr.CallI32(User("SetKeyboardState"),prev)!=0);
+        if(t.v.key==msg || (msg==256 && t.v.key==wp)){break;}
+        i+=1;
+    }
+    Ptr.Free(prev);Ptr.Free(keys);
+    if(i==80){Panic("Missing event "+ToString(msg)+" "+ToString(wp));}
+}
+fn Key(t:Probe,k:int64,mods:int64){
+    Send(t,256,k,1,mods);
+    Post(t,257,k,3221225473);Pump(t);
+}
+fn Hit(t:Probe,id:string)->int32{
+    var i=t.v.hits.Len()-1;
+    while(i>=0){
+        let h=t.v.hits.Get(i);
+        if(h.id==id && (!id.StartsWith("node") || h.x==0)){return i;}
+        i-=1;
+    }
+    return -1;
+}
+fn Mouse(t:Probe,id:string,mods:int64){
+    let i=Hit(t,id);
+    if(i<0){Panic("Missing "+id+" in menu "+t.s.kind);}
+    let h=t.v.hits.Get(i);
+    Assert(h.x>=0 && h.y>=0 && h.x+h.w<=t.v.width && h.y+h.h<=t.v.height);
+    let point=h.x+h.w/2+(h.y+h.h/2)*65536;
+    Send(t,513,1,point,mods);
+    AssertEq(t.v.target,id);
+    if(t.v.host.drag_samples){Send(t,514,0,point,0);}
+    else{Post(t,514,0,point);Pump(t);}
+    Assert(!t.s.rowDrag.active && !t.s.view.drag && !t.s.box.active && !t.v.host.drag_samples);
+    Assert(Ptr.CallI64(User("GetCapture"))==0);
+}
+fn Click(t:Probe,id:string){Mouse(t,id,0);}
+fn Select(t:Probe,id:string){
+    Click(t,"node"+id);
+    AssertEq(t.s.id,id);
+    AssertEq(editor.SelectedIds(t.s).Join(","),id);
+}
+fn Capture(t:Probe,label:string){
+    t.v.capture_path=t.out+"/"+label+".bmp";
+    editor.Draw(t.s,t.v);
+    Io.Println("GPU "+label+" revision="+ToString(t.s.p.scene.index));
+}
+
+fn Near(x:float64,y:float64){
+    if(!(Math.Abs(x-y)<0.000001)){Panic("Expected "+ToString(y)+" got "+ToString(x));}
+}
+fn Pose(n:scene.Item,x:float64,y:float64,z:float64){
+    Near(n.px,x);Near(n.py,y);Near(n.pz,z);
+}
+fn Idle(t:Probe){
+    Assert(!t.s.view.drag && !t.s.box.active && !t.v.host.drag_samples);
+    Assert(Ptr.CallI64(User("GetCapture"))==0);
+}
+fn Guarded(t:Probe){
+    let s=t.s;
+    Assert(!s.view.localAxes);
+    Click(t,"edit:positionX");Key(t,88,0);
+    Assert(!s.view.localAxes && s.edit=="positionX");Key(t,27,0);
+    Click(t,"TreeSearch");Key(t,88,0);
+    Assert(!s.view.localAxes && s.typing);Key(t,27,0);
+    Click(t,"SnapMenu");Key(t,88,0);
+    Assert(!s.view.localAxes && s.kind=="Snap");Key(t,27,0);
+    Click(t,"Game");Key(t,88,0);
+    Assert(!s.view.localAxes && s.game);Click(t,"Scene");
+    Select(t,"904");Key(t,88,CTRL);
+    Assert(!s.view.localAxes && s.cut.ids.Join(",")=="904");Key(t,27,0);
+    Assert(s.cut.ids.Len()==0);
+    Click(t,"HandleSpace");Assert(s.view.localAxes);
+    Key(t,88,0);Assert(!s.view.localAxes);
+    Assert(s.p.scene.history.Len()==1 && !editor.Busy(s));
+    Io.Println("PASS X guard for edit, tree, menu, Game and Ctrl+X");
+}
+// Find a 5x5-pixel inner target. The native hit test, not a hard-coded
+// expected screen orientation, supplies the point used for the HWND press.
+fn Interior(t:Probe,handle:int64)->int64{
+    let nav=t.s.view;
+    var dy:int64=-50;
+    while(dy<=50){
+        var dx:int64=-50;
+        while(dx<=50){
+            let x=nav.cx+dx;let y=nav.cy+dy;
+            if(scene.PickAxis(nav,x,y)==handle &&
+                scene.PickAxis(nav,x+2,y)==handle && scene.PickAxis(nav,x-2,y)==handle &&
+                scene.PickAxis(nav,x,y+2)==handle && scene.PickAxis(nav,x,y-2)==handle){
+                return x+65536*y;
+            }
+            dx+=2;
+        }
+        dy+=2;
+    }
+    Panic("No exposed plane "+ToString(handle));
+    return 0;
+}
+fn Plane(t:Probe,handle:int64)->int64{
+    let p=Interior(t,handle);
+    Io.Println("Plane "+ToString(handle)+" "+ToString(p%65536)+" "+ToString(p/65536));
+    return p;
+}
+fn Shaft(t:Probe,z:bool)->int64{
+    let nav=t.s.view;let cam=nav.camera;
+    var dx=cam.c;var dy=cam.rise*cam.s;
+    if(z){dx=-cam.s;dy=cam.rise*cam.c;}
+    let k=62.0/Math.Sqrt(dx*dx+dy*dy);
+    let x=nav.cx+(Math.Round(dx*k) as int64);
+    let y=nav.cy+(Math.Round(dy*k) as int64);
+    return x+65536*y;
+}
+// Under parent yaw -pi/2, the child's local +X points along world +Z.
+// Check its actual projected, rendered shaft as well as its event hit code.
+fn Arrow(t:Probe,local:bool)->int64{
+    let p=Shaft(t,local);
+    var label="global";if(local){label="local";}
+    Io.Println("Arrow "+label+" "+ToString(p%65536)+" "+ToString(p/65536));
+    AssertEq(scene.PickAxis(t.s.view,p%65536,p/65536),1);
+    return p;
+}
+// A passive WM_MOUSEMOVE is not a drag sample. Do not inject a mouse
+// button, change the system cursor, or bypass the normal hover dispatch.
+fn Hover(t:Probe,point:int64,want:int64){
+    let v=t.v;let s=t.s;let d=s.p.scene;
+    Idle(t);
+    Post(t,512,0,point);
+    var i:int32=0;
+    while(i<80){
+        editor.Poll(v);editor.Event(s,v);
+        Assert(!v.close && !host.Running(s.task));
+        if(v.host.hover && v.host.hover_x==point%65536 && v.host.hover_y==point/65536){
+            Assert(v.key==0 && v.dirty);
+            AssertEq(s.view.hoverAxis,want);
+            Io.Println("Hover "+ToString(want)+" "+ToString(point%65536)+" "+ToString(point/65536));
+            Capture(t,"hover"+ToString(want));
+            Idle(t);
+            AssertEq(editor.SelectedIds(s).Join(","),"904");
+            Assert(s.id=="904" && s.view.id==s.id && !s.view.localAxes && !s.rowDrag.active);
+            Assert(d.index==0 && d.history.Len()==1 && !editor.Busy(s));
+            return;
+        }
+        if(v.dirty){editor.Draw(s,v);}
+        i+=1;
+    }
+    Panic("Missing passive handle hover "+ToString(want));
+}
+fn Passive(t:Probe){
+    let nav=t.s.view;
+    let center=nav.cx+65536*nav.cy;
+    Hover(t,Shaft(t,false),1);
+    Hover(t,center-62*65536,2);
+    Hover(t,Shaft(t,true),3);
+    Hover(t,Interior(t,4),4);
+    Hover(t,Interior(t,5),5);
+    Hover(t,Interior(t,6),6);
+    Hover(t,center,7);
+    let h=t.v.hits.Get(Hit(t,"HandleSpace"));
+    Hover(t,h.x+h.w/2+(h.y+h.h/2)*65536,0);
+    Io.Println("PASS passive shaft, plane and center hover; toolbar clears highlight");
+}
+fn Begin(t:Probe,point:int64,handle:int64,mods:int64){
+    Idle(t);
+    let nav=t.s.view;
+    AssertEq(nav.id,"904");
+    AssertEq(scene.PickAxis(nav,point%65536,point/65536),handle);
+    Send(t,513,1,point,mods);
+    Assert(nav.drag && nav.axis==handle && nav.field=="position" && !t.s.box.active && t.v.host.drag_samples);
+}
+fn End(t:Probe,point:int64,mods:int64){
+    Send(t,514,0,point,mods);Idle(t);
+}
+fn Cancel(t:Probe,point:int64){
+    Key(t,27,0);Idle(t);
+    Post(t,514,0,point);Pump(t);
+}
+// Project an independent world target using the real camera. Drag a
+// projected distance, not a guessed pixel count or the inverse solver.
+fn Offset(t:Probe,start:int64,dx:float64,dy:float64,dz:float64)->int64{
+    let nav=t.s.view;
+    let dst=scene.Project(nav.camera,1.0+dx,0.75+dy,0.25+dz);
+    return start+dst.x-nav.cx+(dst.y-nav.cy)*65536;
+}
+fn Single(t:Probe,start:int64,handle:int64,dx:float64,dy:float64,dz:float64,mods:int64){
+    let s=t.s;let d=s.p.scene;let base=d.text;
+    let dest=Offset(t,start,dx,dy,dz);
+    Begin(t,start,handle,0);
+    Send(t,512,1,dest,mods);
+    Pose(s.shapes.Get(3),1.0+dx,0.75+dy,0.25+dz);
+    Assert(s.view.drag && d.text==base && d.index==0);
+    End(t,dest,mods);
+    Assert(d.index==1 && d.history.Len()==2 && d.text!=base);
+    Pose(s.shapes.Get(3),1.0+dx,0.75+dy,0.25+dz);
+    // Inverse of parent's horizontal rotation and twofold scale.
+    Pose(scene.Decode(src.Row(d.text,"904")),dz/2.0,0.375+dy/2.0,-dx/2.0);
+    Pose(s.shapes.Get(1),-2.0,0.75,0.25);
+    Key(t,90,CTRL);Assert(d.index==0 && d.text==base && !project.Dirty(d));
+    Pose(s.shapes.Get(3),1.0,0.75,0.25);
+}
+fn Selection(t:Probe){
+    Select(t,"902");Mouse(t,"node904",CTRL);
+    AssertEq(editor.SelectedIds(t.s).Join(","),"902,904");
+    AssertEq(t.s.id,"904");
+}
+fn Both(t:Probe){
+    Pose(t.s.shapes.Get(1),-2.0,1.75,1.25);
+    Pose(t.s.shapes.Get(3),1.0,1.75,1.25);
+}
+fn Saved(t:Probe){
+    let s=t.s;
+    Both(t);
+    Pose(scene.Decode(src.Row(s.p.scene.text,"902")),-1.0,0.875,0.0);
+    Pose(scene.Decode(src.Row(s.p.scene.text,"904")),0.5,0.875,0.0);
+    let p=scene.Project(s.view.camera,-2.0,1.75,1.25);
+    let hits=scene.PickRect(t.v,s.view,s.shapes,s.p.scene.geometry,s.primitives,p.x,p.y,p.x,p.y);
+    Assert(hits.ok);AssertEq(hits.ids.Join(","),"902");
+}
+fn Group(t:Probe,base:string){
+    let s=t.s;let d=s.p.scene;
+    Selection(t);
+    let p=scene.Project(s.view.camera,-2.0,1.75,1.25);
+    Io.Println("Follower "+ToString(p.x)+" "+ToString(p.y));
+    let start=Plane(t,4);
+    let target=Offset(t,start,0.0,0.83,0.83);
+    Begin(t,start,4,CTRL);Send(t,512,1,target,CTRL);Both(t);
+    Cancel(t,target);
+    Assert(d.index==0 && d.text==base && !project.Dirty(d));
+    Pose(s.shapes.Get(1),-2.0,0.75,0.25);Pose(s.shapes.Get(3),1.0,0.75,0.25);
+    Capture(t,"cancel");
+    Begin(t,start,4,0);Send(t,512,1,target,CTRL);Both(t);
+    Assert(d.text==base && d.index==0);Capture(t,"preview");
+    End(t,target,CTRL);Saved(t);
+    Assert(d.index==1 && d.history.Len()==2 && d.text!=base);
+    let changed=d.text;
+    Key(t,90,CTRL);Assert(d.index==0 && d.text==base);
+    Key(t,89,CTRL);Assert(d.index==1 && d.text==changed);
+    AssertEq(editor.SelectedIds(s).Join(","),"902,904");
+    AssertEq(project.Read(d.path),base);
+    Key(t,83,CTRL);
+    Assert(!project.Dirty(d) && project.Read(d.path)==changed);
+    Saved(t);Capture(t,"saved");
+    Io.Println("PASS multi-selection, Esc, isolated preview, local XY across parents, undo/redo and explicit save");
+}
+fn Screen(t:Probe){
+    let nav=t.s.view;let cam=nav.camera;
+    let x=nav.cx;let y=nav.cy;
+    let point=x+65536*y;
+    Begin(t,point,0,128);
+    Assert(nav.screenPlane);
+    // Releasing Shift after initiating a view-plane gesture keeps depth fixed.
+    Send(t,512,1,point-35*65536,0);
+    let n=t.s.shapes.Get(3);
+    let p=scene.Project(cam,n.px,n.py,n.pz);
+    Assert(Math.Iabs(p.x-x)<=1 && Math.Iabs(p.y-y+35)<=1);
+    let toward=cam.up*(cam.s*(n.px-1.0)+cam.c*(n.pz-0.25))+cam.rise*(n.py-0.75);
+    Assert(Math.Abs(toward)<0.001 && n.py>0.75 && n.pz<0.25);
+    Cancel(t,point-35*65536);
+    Pose(t.s.shapes.Get(3),1.0,0.75,0.25);
+    Assert(!project.Dirty(t.s.p.scene));
+    Io.Println("PASS Shift-center screen plane");
+}
+fn Edit(t:Probe){
+    let s=t.s;let nav=s.view;let d=s.p.scene;let base=d.text;
+    Key(t,87,0);AssertEq(nav.tool,"Move");
+    Guarded(t);Screen(t);
+    Passive(t);
+    Capture(t,"global");
+    Single(t,Arrow(t,false),1,1.0,0.0,0.0,CTRL);
+    Key(t,88,0);Assert(nav.localAxes);
+    Capture(t,"local");
+    Single(t,Arrow(t,true),1,0.0,0.0,1.0,CTRL);
+    // Local snap increments measure displacement from a non-grid origin.
+    Click(t,"SnapToggle");Assert(nav.snap.enabled);
+    Single(t,Plane(t,5),5,-1.0,0.0,1.0,0);
+    let start=Plane(t,4);
+    let free=Offset(t,start,0.0,0.68,0.68);
+    Begin(t,start,4,0);Send(t,512,1,free,CTRL);
+    let n=s.shapes.Get(3);
+    Assert(Math.Abs(n.py-1.43)<0.08 && Math.Abs(n.pz-0.93)<0.08);
+    End(t,free,0);Pose(s.shapes.Get(3),1.0,1.75,1.25);
+    Key(t,90,CTRL);AssertEq(d.text,base);
+    Click(t,"SnapToggle");Assert(!nav.snap.enabled);
+    Click(t,"Projection");Assert(nav.perspective && nav.localAxes);
+    Capture(t,"perspective");
+    Single(t,Plane(t,6),6,-1.0,1.0,0.0,CTRL);
+    Click(t,"Projection");Assert(!nav.perspective && nav.localAxes);
+    Io.Println("PASS world and local X, XZ+XY automatic and Ctrl inversion, perspective YZ");
+    Group(t,base);
+}
+fn main(){
+    let args=host.Args();
+    Assert(args.Len()==4 && host.Safe(args.Get(0)+"/.editor-disposable"));
+    let p=project.Open(args.Get(0),args.Get(1));
+    AssertEq(project.Read(".editor-disposable"),"move-ui");
+    let mode=args.Get(3);
+    let v=gui.window("BlackEngine Editor / Move QA",1984,1180);
+    Assert(gui.typeface(v,"BlackEngine Sans"));
+    let s=editor.Model(p);
+    editor.Classic(s);
+    editor.ProjectView(s);editor.Poll(v);editor.Draw(s,v);
+    let t=new Probe{s:s,v:v,out:args.Get(2)};
+    Assert(p.gameplay && p.demo=="demo3d" && !s.game && !editor.Busy(s));
+    Assert(v.width>=1920 && v.height>=1080);
+    if(mode=="edit"){focus.WaitForDrag(s,v);}
+    Click(t,"Projection");Assert(!s.view.perspective);
+    Assert(!s.view.localAxes && !s.view.snap.enabled);
+    Click(t,"TreeSearch");Key(t,13,0);Key(t,36,0);
+    Assert(s.first==0 && s.treeFocus && !s.typing && s.id=="901");
+    Select(t,"904");
+    if(mode=="edit"){Edit(t);}
+    else{
+        AssertEq(mode,"reopen");Assert(p.scene.index==0 && !project.Dirty(p.scene));
+        Selection(t);Key(t,87,0);Key(t,88,0);
+        Assert(s.view.localAxes);Saved(t);Capture(t,"reopen");
+    }
+    Assert(!editor.Busy(s) && !p.scene.conflict && p.game.history.Len()==1);
+    editor.Shutdown(s);gui.shutdown(v);
+    Io.Println("Move HWND PASS "+mode);
+}

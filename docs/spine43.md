@@ -1,6 +1,6 @@
 # Spine 4.3 子集（纯 Wang）
 
-`src/lib/spine43.wang` 是可选的骨骼动画库，提供确定性的 JSON 子集解析、姿态采样、矩阵和软件绘制。它不是官方 Spine Runtime，不声称与完整导出格式兼容。
+`src/lib/Spine43.wang` 是可选的骨骼动画库，提供确定性的 JSON 子集解析、姿态采样、矩阵和软件绘制。它不是官方 Spine Runtime，不声称与完整导出格式兼容。
 
 ## 独立游戏接入
 
@@ -61,7 +61,7 @@ fn preview(json_text: string, atlas_text: string) {
 }
 ```
 
-示例中的 `wave` 来自 [测试骨架](../tests/spine_atlas.test.wang)。无动画时跳过 `state_set_track`，直接 `state_sample` 得到初始姿态。更新轨道时间后重新采样，再调用 `spine.regions_into(rig, state.pose, sheet, batch)`，返回 `bool`，原位复用 `batch.items` 和 `Quad`；保留前一帧数值时要自行复制。没有共享全局缓存。
+示例中的 `wave` 来自 [测试骨架](../tests/SpineAtlas.test.wang)。无动画时跳过 `state_set_track`，直接 `state_sample` 得到初始姿态。更新轨道时间后重新采样，再调用 `spine.regions_into(rig, state.pose, sheet, batch)`，返回 `bool`，原位复用 `batch.items` 和 `Quad`；保留前一帧数值时要自行复制。没有共享全局缓存。
 
 ### 两个加载入口的时间轴语义
 
@@ -188,8 +188,8 @@ cap
 $env:WANG_EXE = (Resolve-Path ../wang/target/release/wang.exe).Path
 . ./tools/wang.ps1
 $w = Get-Wang
-& $w check src/lib/spine43.wang
-foreach ($suite in 'tests/spine43.test.wang','tests/spine_atlas.test.wang','tests/spine_streamer.test.wang','tests/spine_mesh_load.test.wang','tests/spine_mesh.test.wang') {
+& $w check src/lib/Spine43.wang
+foreach ($suite in 'tests/Spine43.test.wang','tests/SpineAtlas.test.wang','tests/SpineStreamer.test.wang','tests/SpineMeshLoad.test.wang','tests/SpineMesh.test.wang') {
     & $w test $suite -j 1
     & $w test $suite -j 1 --native
 }
@@ -211,9 +211,9 @@ try {
 
 ```powershell
 $w = (Resolve-Path ../wang/target/release/wang.exe).Path
-& $w check src\lib\spine43.wang
-& $w test tests\spine43.test.wang -j 1
-& $w test tests\spine43.test.wang -j 1 --native
+& $w check src\lib\Spine43.wang
+& $w test tests\Spine43.test.wang -j 1
+& $w test tests\Spine43.test.wang -j 1 --native
 Push-Location ../BlackEngine-demo-25D
 try {
     & $w test tests/rig.test.wang -j 1

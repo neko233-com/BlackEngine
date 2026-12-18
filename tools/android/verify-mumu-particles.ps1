@@ -40,7 +40,7 @@ function New-Fixture([string]$Mode) {
     $plan=& "$root/tools/cook-graph.ps1" -Graph "$project/assets/game.graph.json" -Cache "$out/cache"
     $stage=[IO.Directory]::CreateDirectory("$out/stage").FullName
     Copy-Item -LiteralPath "$root/wang.toml","$root/src" -Destination $stage -Recurse
-    $entry="$stage/src/player_geometry.wang"
+    $entry="$stage/src/PlayerGeometry.wang"
     & "$root/tools/stage-game.ps1" -Project $project -Stage $stage -Entry $entry -Speed 1
     $signer=[Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::nistP256)
     try {
@@ -94,9 +94,9 @@ function New-Reference {
     # Integer VFX1 hash intentionally excludes the presentation space. Neither
     # the Android projection nor a host-side port computes these expectations.
     $ref=[IO.Directory]::CreateDirectory("$run/reference").FullName
-    Copy-Item -LiteralPath "$root/src/particles/vfx.wang","$root/src/particles/player_emitter.wang" -Destination $ref
+    Copy-Item -LiteralPath "$root/src/particles/Vfx.wang","$root/src/particles/PlayerEmitter.wang" -Destination $ref
     @'
-import "player_emitter.wang" as emitter;
+import "PlayerEmitter.wang" as emitter;
 @version("1")
 fn main() {
     let e = emitter.create(233, false, 24, 48, 48, 0, 1000, 0, 16758861);

@@ -62,7 +62,7 @@ button	return_status	Back to project status	返回项目状态	panel:status
 
 ## 接入与排错
 
-`editor/src/panel_manifest.wang` 只解析文本。宿主负责文件访问、切换语言、取得只读数据和分派允许的动作。
+`editor/src/PanelManifest.wang` 只解析文本。宿主负责文件访问、切换语言、取得只读数据和分派允许的动作。
 
 - `manifest.parse(text)` 返回 `Book`。成功时 `ok` 为真，`panels` 保存所有面板，面板的 `items` 保持文件中的顺序。
 - `manifest.index(book,id)` 返回从 0 开始的面板索引，未找到返回 `-1`。
@@ -76,8 +76,8 @@ button	return_status	Back to project status	返回项目状态	panel:status
 $wang = Get-Wang
 Push-Location editor
 try {
-    Invoke-BeProcess $wang @('test','tests/panel_manifest.test.wang','-j','1') 90
-    Invoke-BeProcess $wang @('test','tests/panel_manifest.test.wang','-j','1','--native') 90
+    Invoke-BeProcess $wang @('test','tests/PanelManifest.test.wang','-j','1') 90
+    Invoke-BeProcess $wang @('test','tests/PanelManifest.test.wang','-j','1','--native') 90
 } finally {
     Pop-Location
 }

@@ -1,0 +1,254 @@
+// Run only from hierarchy_context.ps1 against its disposable demo. Inputs
+// go to our own window, never to the user's Editor or the system clipboard.
+import gui;
+import "../src/Host.wang" as host;
+import "../src/Project.wang" as project;
+import "../src/Source.wang" as src;
+import "../src/Workspace.wang" as editor;
+@Version("1")
+
+let CTRL:int64=32768;
+fn User(name:string)->ptr{return Ptr.Resolve("user32.dll",name);}
+fn Send(s:editor.State,v:gui.Ui,msg:int64,wp:int64,lp:int64,mods:int64){
+    let old=Ptr.Alloc(256);let keys=Ptr.Alloc(256);
+    Assert(Ptr.CallI32(User("GetKeyboardState"),old)!=0);
+    Ptr.StoreI32(Ptr.Add(keys,16),mods);
+    if(msg==513){Ptr.StoreI32(Ptr.Add(keys,1),128);}
+    if(msg==516){Ptr.StoreI32(Ptr.Add(keys,2),128);}
+    Assert(Ptr.CallI32(User("PostMessageW"),v.host.hwnd,msg,wp,lp)!=0);
+    var i:int64=0;
+    while(i<80){
+        Assert(Ptr.CallI32(User("SetKeyboardState"),keys)!=0);
+        gui.poll(v);
+        editor.Event(s,v);
+        Assert(Ptr.CallI32(User("SetKeyboardState"),old)!=0);
+        editor.Tick(s,v,false);
+        Assert(!v.close && !host.Running(s.task) && !s.duo_request && !s.duo_running);
+        if(v.dirty){editor.Draw(s,v);}
+        if(v.key==msg || (msg==256 && v.key==wp)){break;}
+        i+=1;
+    }
+    Ptr.Free(old);Ptr.Free(keys);
+    Assert(i<80);
+}
+fn Key(s:editor.State,v:gui.Ui,k:int64){Send(s,v,256,k,1,0);}
+fn Ctrl(s:editor.State,v:gui.Ui,k:int64){Send(s,v,256,k,1,CTRL);}
+fn Input(s:editor.State,v:gui.Ui,text:string){
+    let w=gui.to_utf16(text);
+    var i:int64=0;
+    while(i<text.Len()){
+        let code=Ptr.LoadU8(Ptr.Add(w,2*i))+256*Ptr.LoadU8(Ptr.Add(w,2*i+1));
+        Send(s,v,258,code,1,0);i+=1;
+    }
+    Ptr.Free(w);
+}
+fn Click(s:editor.State,v:gui.Ui,id:string,right:bool,mods:int64){
+    var i=v.hits.Len()-1;
+    while(i>=0){
+        let h=v.hits.Get(i);
+        if(h.id==id && (!id.StartsWith("node") || h.x==0)){
+            let xy=h.x+h.w/2+(h.y+h.h/2)*65536;
+            if(right){Send(s,v,516,2,xy,mods);}
+            else if(mods==CTRL){Send(s,v,513,9,xy,mods);}
+            else{Send(s,v,513,1,xy,mods);}
+            AssertEq(v.target,id);
+            if(!right && id.StartsWith("node") && v.host.drag_samples){
+                Send(s,v,514,0,xy,mods);
+                Assert(!v.host.drag_samples && Ptr.CallI64(User("GetCapture"))==0);
+            }
+            return;
+        }
+        i-=1;
+    }
+    Panic("No visible control: "+id);
+}
+fn Shot(s:editor.State,v:gui.Ui,out:string,label:string){
+    Io.Println("GPU "+label);
+    v.capture_path=out+"/"+label+".bmp";
+    editor.Draw(s,v);
+}
+fn Selection(s:editor.State,ids:string){
+    AssertEq(editor.SelectedIds(s).Join(","),ids);
+}
+fn Command(s:editor.State,v:gui.Ui,action:string){
+    AssertEq(s.kind,"Commands");
+    Input(s,v,action.ToLower());
+    AssertEq(s.picker.index.Len(),1);
+    AssertEq(s.tools.actions.Get(s.picker.index.Get(0) as int32),action);
+    Key(s,v,13);AssertEq(s.kind,"");
+}
+fn RenameRow(s:editor.State,v:gui.Ui,out:string){
+    let d=s.p.scene;
+    let base=d.text;
+    Click(s,v,"node1",false,0);
+    Shot(s,v,out,"before");
+    Key(s,v,113);
+    Assert(s.rowRename && s.select_all && s.edit=="name" && s.draft=="hero");
+    Input(s,v,"cancel");
+    AssertEq(s.draft,"cancel");
+    Key(s,v,27);
+    Assert(!s.rowRename && s.edit=="" && d.text==base && d.history.Len()==1);
+    Key(s,v,113);Key(s,v,46);Key(s,v,13);
+    Assert(s.rowRename && s.edit=="name" && s.draft=="" && d.text==base);
+    Click(s,v,"node2",true,0);
+    Assert(s.rowRename && s.kind=="" && s.id=="1" && d.text==base);
+    Input(s,v,"英雄 A");
+    AssertEq(s.draft,"英雄 A");
+    Shot(s,v,out,"draft");
+    Key(s,v,13);
+    Assert(!s.rowRename && s.edit=="" && s.id=="1" && d.index==1 && d.history.Len()==2);
+    let after=base.Replace(src.Quote("hero"),src.Quote("英雄 A"));
+    AssertEq(d.text,after);AssertEq(project.Read(d.path),base);
+    Ctrl(s,v,90);AssertEq(d.text,base);
+    Ctrl(s,v,89);AssertEq(d.text,after);AssertEq(project.Read(d.path),base);
+    Ctrl(s,v,83);AssertEq(project.Read(d.path),after);Assert(!project.Dirty(d));
+    Click(s,v,"node2",true,0);Selection(s,"2");
+    Command(s,v,"Rename");
+    Assert(s.rowRename && s.select_all && s.edit=="name" && s.draft=="peak");
+    Key(s,v,27);
+    Click(s,v,"edit:name",false,0);
+    Assert(!s.rowRename && s.edit=="name" && s.draft=="peak");
+    Key(s,v,27);AssertEq(d.text,after);
+    Click(s,v,"TreeSearch",false,0);Input(s,v,"peak");
+    AssertEq(s.tree.index.Len(),1);
+    Click(s,v,"node2",false,0);Key(s,v,113);Key(s,v,13);
+    Assert(!s.rowRename && d.index==1 && d.history.Len()==2);
+    Key(s,v,113);Input(s,v,"Slope");Key(s,v,13);
+    AssertEq(src.Str(src.Row(d.text,"2"),"name"),"Slope");
+    Assert(s.tree.query=="" && s.id=="2" && s.tree.index.Len()==4);
+    Ctrl(s,v,90);AssertEq(d.text,after);
+    Io.Println("PASS inline rename, invalid draft, Escape, undo/redo, explicit save, direct inspector");
+}
+fn Group(s:editor.State,v:gui.Ui,out:string){
+    let d=s.p.scene;
+    let before=d.text;
+    Click(s,v,"node0",false,0);Click(s,v,"node3",false,CTRL);
+    Selection(s,"0,3");Key(s,v,113);
+    Assert(s.edit=="" && !s.rowRename);
+    Click(s,v,"node0",true,0);
+    Selection(s,"0,3");AssertEq(s.id,"3");
+    Assert(s.tools.actions.Join(",").Contains("Empty,EmptyChild,EmptyParent"));
+    Shot(s,v,out,"batch");
+    Command(s,v,"Duplicate");Selection(s,"4,5");
+    Assert(s.shapes.Len()==6 && d.index==2);
+    let copies=d.text;
+    AssertEq(src.Str(src.Row(copies,"4"),"mesh"),"plane");
+    AssertEq(src.Str(src.Row(copies,"5"),"mesh"),"cube");
+    Click(s,v,"node4",true,0);Selection(s,"4,5");
+    Command(s,v,"Delete");
+    AssertEq(src.Rows(d.text).Join("|"),src.Rows(before).Join("|"));
+    Ctrl(s,v,90);Selection(s,"4,5");AssertEq(d.text,copies);
+    Ctrl(s,v,90);Selection(s,"0,3");AssertEq(d.text,before);
+    Click(s,v,"node2",true,0);Selection(s,"2");
+    Command(s,v,"Delete");AssertEq(src.Row(d.text,"2"),"");
+    Assert(s.shapes.Len()==3);
+    Ctrl(s,v,90);AssertEq(d.text,before);
+    AssertEq(project.Read(d.path),before);
+    Io.Println("PASS context targets and undo");
+}
+fn CreateMenu(s:editor.State){
+    AssertEq(s.kind,"Commands");
+    AssertEq(s.tools.actions.Join(","),"Cube,Plane,Pyramid,Empty");
+}
+fn EmptyContext(s:editor.State,v:gui.Ui){
+    let d=s.p.scene;
+    let before=d.text;
+    let prior=d.index;
+    Click(s,v,"Add",false,0);CreateMenu(s);
+    Command(s,v,"Empty");Selection(s,"4");
+    Assert(s.rowRename && s.edit=="name" && s.draft=="GameObject");
+    Key(s,v,27);
+    let root=d.text;
+    let row=src.Row(root,"4");
+    AssertEq(src.Str(row,"mesh"),"empty");
+    Assert(src.Raw(row,"parent")=="" && src.Raw(row,"rgb")=="");
+    Click(s,v,"node4",true,0);
+    Assert(s.tools.actions.Join(",").Contains("Empty,EmptyChild,EmptyParent"));
+    Input(s,v,"empty child");
+    AssertEq(s.picker.index.Len(),1);
+    AssertEq(s.tools.actions.Get(s.picker.index.Get(0) as int32),"EmptyChild");
+    Key(s,v,13);Selection(s,"5");
+    Assert(s.rowRename && d.index==prior+2);
+    Key(s,v,27);
+    AssertEq(src.Raw(src.Row(d.text,"5"),"parent"),"4");
+    Ctrl(s,v,90);AssertEq(d.text,root);
+    Ctrl(s,v,90);AssertEq(d.text,before);
+    AssertEq(project.Read(d.path),before);
+    Io.Println("PASS create menu root, row menu child, cancel rename and undo");
+}
+fn Primitive(s:editor.State,v:gui.Ui,out:string,action:string,id:string,blank:bool){
+    let d=s.p.scene;
+    let old=d.text;
+    let n=d.index;
+    if(blank){
+        // A free row just below the last object within the scrolled list.
+        let y=166+24*s.shapes.Len()+12;
+        Send(s,v,516,2,90+y*65536,0);
+        AssertEq(v.target,"tree");Selection(s,"");
+    }else{Click(s,v,"Add",false,0);}
+    CreateMenu(s);
+    if(blank){Shot(s,v,out,"create");}
+    Command(s,v,action);Selection(s,id);
+    let created=d.text;
+    Assert(d.index==n+1 && s.id==id);
+    AssertEq(src.Str(src.Row(created,id),"name"),action);
+    AssertEq(src.Str(src.Row(created,id),"mesh"),action.ToLower());
+    Ctrl(s,v,90);AssertEq(d.text,old);
+    Ctrl(s,v,89);AssertEq(d.text,created);Selection(s,id);
+    Io.Println("PASS created "+action+" #"+id);
+}
+fn main(){
+    let args=host.Args();
+    Assert(args.Len()==4 && host.Safe(args.Get(0)+"/.editor-disposable"));
+    let p=project.Open(args.Get(0),args.Get(1));
+    let out=args.Get(2);
+    AssertEq(project.Read(".editor-disposable"),"hierarchy-context");
+    let v=gui.window("BlackEngine Editor / Hierarchy QA",1470,940);
+    Assert(gui.typeface(v,"BlackEngine Sans"));
+    let s=editor.Model(p);
+    editor.Classic(s);editor.ProjectView(s);gui.poll(v);editor.Draw(s,v);
+    Assert(!s.zh && !s.game && !editor.Busy(s));
+    if(args.Get(3)=="game"){
+        Assert(p.gameplay && s.shapes.Len()>10);
+        let before=project.Read(p.scene.path);
+        // Start from the last row, even if it is outside the initial page.
+        Click(s,v,"TreeSearch",false,0);
+        Key(s,v,13);Key(s,v,35);
+        ForGame(s,v,out,"Cube");
+        ForGame(s,v,out,"Plane");
+        ForGame(s,v,out,"Pyramid");
+        AssertEq(project.Read(p.scene.path),before);
+        Key(s,v,113);Assert(s.rowRename);
+        Input(s,v,"峰顶 QA");
+        Ctrl(s,v,83);
+        Assert(!s.rowRename && project.Read(p.scene.path)==p.scene.text);
+        Shot(s,v,out,"game-saved");
+    }else if(args.Get(3)=="edit"){
+        Assert(s.shapes.Len()==4);
+        RenameRow(s,v,out);
+        Group(s,v,out);
+        EmptyContext(s,v);
+        let prior=project.Read(p.scene.path);
+        Primitive(s,v,out,"Cube","4",false);
+        Primitive(s,v,out,"Plane","5",true);
+        Primitive(s,v,out,"Pyramid","6",false);
+        AssertEq(project.Read(p.scene.path),prior);
+        Ctrl(s,v,83);AssertEq(project.Read(p.scene.path),p.scene.text);
+    }else{
+        AssertEq(args.Get(3),"reopen");
+        Assert(s.shapes.Len()==7 && p.scene.history.Len()==1);
+        Click(s,v,"node1",false,0);
+        Key(s,v,113);
+        Assert(s.rowRename && s.draft=="英雄 A");
+        Key(s,v,27);
+        Click(s,v,"node6",false,0);Selection(s,"6");
+        AssertEq(src.Str(src.Row(p.scene.text,"6"),"mesh"),"pyramid");
+        Shot(s,v,out,"reopen");
+    }
+    Assert(!editor.Busy(s));
+    editor.Shutdown(s);gui.shutdown(v);
+    Io.Println("Hierarchy HWND PASS "+args.Get(3));
+}
+fn ForGame(s:editor.State,v:gui.Ui,out:string,kind:string){
+    Primitive(s,v,out,kind,src.NextId(s.nodes),false);
+}

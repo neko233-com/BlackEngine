@@ -1,0 +1,290 @@
+// Test only a fresh component-ui project's own message queue and GPU output.
+import gui;
+import "DesktopQa.wang" as qa;
+import "../src/Host.wang" as host;
+import "../src/Project.wang" as project;
+import "../src/Source.wang" as src;
+import "../src/Scene.wang" as scene;
+import "../src/Workspace.wang" as editor;
+@Version("1")
+
+let CTRL:int64=32768;
+class Probe { s:editor.State; v:gui.Ui; out:string; }
+
+fn User(name:string)->ptr{return Ptr.Resolve("user32.dll",name);}
+fn Pump(t:Probe){
+    editor.Poll(t.v);Assert(!t.v.close);
+    editor.Event(t.s,t.v);editor.Tick(t.s,t.v,false);
+    Assert(!host.Running(t.s.task) && !t.s.duo_request && !t.s.duo_running);
+    if(t.v.dirty){editor.Draw(t.s,t.v);}
+}
+fn Post(t:Probe,msg:int64,wp:int64,lp:int64){
+    Assert(Ptr.CallI32(User("PostMessageW"),t.v.host.hwnd,msg,wp,lp)!=0);
+}
+fn Send(t:Probe,msg:int64,wp:int64,lp:int64,mods:int64){
+    let prev=Ptr.Alloc(256);let keys=Ptr.Alloc(256);
+    Assert(Ptr.CallI32(User("GetKeyboardState"),prev)!=0);
+    Ptr.StoreI32(Ptr.Add(keys,16),mods);
+    if(msg==516){Ptr.StoreI32(Ptr.Add(keys,2),128);}
+    if(msg==513){Ptr.StoreI32(Ptr.Add(keys,1),128);}
+    Post(t,msg,wp,lp);
+    var i:int32=0;
+    while(i<80){
+        Assert(Ptr.CallI32(User("SetKeyboardState"),keys)!=0);
+        Pump(t);
+        Assert(Ptr.CallI32(User("SetKeyboardState"),prev)!=0);
+        if(t.v.key==msg || (msg==256 && t.v.key==wp)){break;}
+        i+=1;
+    }
+    Ptr.Free(prev);Ptr.Free(keys);
+    if(i==80){Panic("Missing event "+ToString(msg)+" "+ToString(wp));}
+}
+fn Key(t:Probe,k:int64,mods:int64){
+    Send(t,256,k,1,mods);
+    Post(t,257,k,3221225473);Pump(t);
+}
+fn Hit(t:Probe,id:string)->int32{
+    var i=t.v.hits.Len()-1;
+    while(i>=0){
+        let h=t.v.hits.Get(i);
+        if(h.id==id && (!id.StartsWith("node") || h.x==0)){return i;}
+        i-=1;
+    }
+    return -1;
+}
+fn Mouse(t:Probe,id:string,right:bool,mods:int64){
+    let i=Hit(t,id);
+    if(i<0){Panic("Missing "+id+" in menu "+t.s.kind);}
+    let h=t.v.hits.Get(i);
+    Assert(h.x>=0 && h.y>=0 && h.x+h.w<=t.v.width && h.y+h.h<=t.v.height);
+    let point=h.x+h.w/2+(h.y+h.h/2)*65536;
+    if(right){Send(t,516,2,point,mods);}else{Send(t,513,1,point,mods);}
+    AssertEq(t.v.target,id);
+    if(right){Post(t,517,0,point);Pump(t);}
+    else if(t.v.host.drag_samples){Send(t,514,0,point,0);}
+    else{Post(t,514,0,point);Pump(t);}
+    Assert(!t.s.rowDrag.active && !t.s.view.drag && !t.s.box.active && !t.v.host.drag_samples);
+    Assert(Ptr.CallI64(User("GetCapture"))==0);
+}
+fn Click(t:Probe,id:string){Mouse(t,id,false,0);}
+fn Select(t:Probe,id:string){
+    Click(t,"node"+id);
+    AssertEq(t.s.id,id);
+    AssertEq(editor.SelectedIds(t.s).Join(","),id);
+}
+fn Capture(t:Probe,label:string){
+    t.v.capture_path=t.out+"/"+label+".bmp";
+    editor.Draw(t.s,t.v);
+    Io.Println("GPU "+label+" revision="+ToString(t.s.p.scene.index));
+}
+fn Menu(t:Probe,id:string){
+    let before=t.s.p.scene.text;
+    let selection=editor.SelectedIds(t.s).Join(",");
+    if(id.StartsWith("comp:")){Mouse(t,id,false,0);}else{Mouse(t,id,true,0);}
+    AssertEq(t.s.kind,"Component");AssertEq(t.s.edit,"");
+    AssertEq(t.s.p.scene.text,before);
+    AssertEq(editor.SelectedIds(t.s).Join(","),selection);
+}
+fn Command(t:Probe,id:string,action:string){
+    Menu(t,id);Click(t,"pick"+action);AssertEq(t.s.kind,"");
+}
+// All operations pass through workspace history. The selection is part
+// of the transaction, even if one of the targets already has the value.
+fn Roundtrip(t:Probe,before:string,revision:int32){
+    let d=t.s.p.scene;let after=d.text;
+    let ids=editor.SelectedIds(t.s).Join(",");
+    Assert(d.index==revision && after!=before && d.history.Len()==revision+1);
+    Key(t,90,CTRL);Assert(d.index==revision-1 && d.text==before);
+    AssertEq(editor.SelectedIds(t.s).Join(","),ids);
+    Key(t,89,CTRL);Assert(d.index==revision && d.text==after);
+    AssertEq(editor.SelectedIds(t.s).Join(","),ids);
+    AssertEq(src.Rows(d.text).Join("|"),t.s.nodes.Join("|"));
+}
+fn Enter(t:Probe){
+    Click(t,"TreeSearch");Key(t,13,0);Key(t,36,0);
+    Assert(t.s.first==0 && t.s.id=="901" && t.s.treeFocus && !t.s.typing);
+    Assert(Hit(t,"comp:transform")>=0 && Hit(t,"comp:rgb")<0);
+    Assert(t.s.ids.Join(",").StartsWith("901,902,903,904,905,"));
+}
+fn Navigate(t:Probe){
+    let s=t.s;let original=s.p.scene.text;
+    Select(t,"902");Click(t,"FoldTransform");Assert(s.foldTransform);
+    Menu(t,"FoldTransform");Capture(t,"folded");
+    Key(t,27,0);Assert(s.kind=="" && s.foldTransform);
+    Click(t,"FoldTransform");Assert(!s.foldTransform);
+    Menu(t,"FoldMaterial");Assert(!s.foldMaterial);
+    Click(t,"TreeSearch");Assert(s.kind=="" && !s.typing);
+    Click(t,"edit:positionY");Key(t,121,128);
+    Assert(s.kind=="Component" && s.componentMenu.field=="position");
+    Key(t,27,0);
+    Click(t,"edit:scaleX");Key(t,93,0);
+    Assert(s.kind=="Component" && s.componentMenu.field=="scale");
+    Key(t,27,0);
+    // Invalid field input cannot be silently dropped to open a menu.
+    Click(t,"edit:yaw");Send(t,258,120,1,0);Key(t,121,128);
+    Assert(s.kind=="" && s.edit=="yaw" && s.draft=="x");
+    Key(t,27,0);
+    Menu(t,"comp:transform");
+    Key(t,36,0);Key(t,40,0);AssertEq(s.picker.selected,1);
+    Key(t,13,0);AssertEq(s.kind,"");
+    Assert(s.p.scene.index==0 && s.p.scene.text==original);
+    Io.Println("PASS folded menu, Esc, outside dismissal, keyboard copy");
+}
+fn Pose(t:Probe,expectedColor:string){
+    let n=t.s.shapes.Get(3);
+    AssertEq(n.position,"[0,1,0]");AssertEq(n.scale,"[0.5,0.5,0.5]");
+    AssertEq(n.yaw,"0.5");AssertEq(n.rgb,expectedColor);
+    Assert(n.px==2.0 && n.py==2.0 && n.pz==0.0 && n.sx==0.5 && n.sy==1.0 && n.sz==0.5);
+    AssertEq(src.Raw(t.s.nodes.Get(3),"parent"),"903");
+    let p=scene.Project(t.s.view.camera,2.0,2.0,0.0);
+    let result=scene.PickRect(t.v,t.s.view,t.s.shapes,t.s.p.scene.geometry,t.s.primitives,p.x,p.y,p.x,p.y);
+    Assert(result.ok);AssertEq(result.ids.Join(","),"904");
+}
+fn Resets(t:Probe){
+    let d=t.s.p.scene;let before=d.text;
+    Command(t,"FoldTransform","0");
+    let n=t.s.shapes.Get(3);
+    AssertEq(n.position,"[0,0,0]");AssertEq(n.scale,"[1,1,1]");AssertEq(n.yaw,"0");
+    AssertEq(n.rgb,"89A5FC");
+    Roundtrip(t,before,2);Key(t,90,CTRL);
+    Command(t,"FoldTransform","4");
+    let r=t.s.shapes.Get(3);
+    AssertEq(r.yaw,"0");AssertEq(r.position,"[0,1,0]");AssertEq(r.scale,"[0.5,0.5,0.5]");
+    Roundtrip(t,before,2);Key(t,90,CTRL);
+    Command(t,"edit:scaleY","0");
+    let b=t.s.shapes.Get(3);
+    AssertEq(b.yaw,"0.5");AssertEq(b.position,"[0,1,0]");AssertEq(b.scale,"[1,1,1]");
+    Roundtrip(t,before,2);Key(t,90,CTRL);
+    Command(t,"edit:rgb","0");AssertEq(t.s.shapes.Get(3).rgb,"FFFFFF");
+    Roundtrip(t,before,2);Key(t,90,CTRL);Pose(t,"89A5FC");
+    Command(t,"FoldTransform","3");AssertEq(t.s.shapes.Get(3).position,"[0,0,0]");
+    Roundtrip(t,before,2);Key(t,90,CTRL);
+    Click(t,"Language");Assert(t.s.zh);
+    Menu(t,"comp:transform");
+    Send(t,258,0x7f29,1,0);Send(t,258,0x653e,1,0); // 缩放
+    AssertEq(t.s.picker.index.Len(),1);AssertEq(t.s.picker.index.Get(0),5);
+    Capture(t,"scale-zh");Click(t,"pick5");
+    AssertEq(t.s.shapes.Get(3).scale,"[1,1,1]");
+    Roundtrip(t,before,2);Key(t,90,CTRL);
+    Click(t,"Language");Assert(!t.s.zh);
+    Io.Println("PASS component and property reset, one revision, unaffected fields preserved");
+}
+fn Fields(t:Probe){
+    let d=t.s.p.scene;let before=d.text;
+    Select(t,"905");Command(t,"edit:positionX","1");
+    Select(t,"904");Command(t,"edit:positionZ","2");
+    let n=t.s.shapes.Get(3);
+    AssertEq(n.position,"[1,1.5,0]");AssertEq(n.scale,"[0.5,0.5,0.5]");
+    AssertEq(n.yaw,"0.5");AssertEq(n.rgb,"89A5FC");
+    Roundtrip(t,before,2);Key(t,90,CTRL);
+    Menu(t,"edit:yaw");Capture(t,"incompatible");
+    Key(t,35,0);AssertEq(t.s.picker.index.Get(t.s.picker.selected as int32),2);
+    Key(t,13,0);
+    Assert(d.index==1 && d.text==before);
+    if(t.s.kind!=""){Key(t,27,0);}
+    Io.Println("PASS single vector copy across axes, incompatible paste has no effect");
+}
+fn InvalidGroup(t:Probe){
+    let d=t.s.p.scene;let original=d.text;
+    // Nonuniform horizontal scale is valid at a leaf, never on a parent.
+    // Neither member of the parent/child selection may be changed.
+    Select(t,"905");Command(t,"prop:scale","1");
+    Select(t,"903");Mouse(t,"node904",false,CTRL);
+    AssertEq(editor.SelectedIds(t.s).Join(","),"903,904");
+    Menu(t,"prop:scale");Click(t,"pick2");
+    Assert(d.index==1 && d.text==original);
+    AssertEq(editor.SelectedIds(t.s).Join(","),"903,904");
+    if(t.s.kind!=""){Key(t,27,0);}
+    Io.Println("PASS invalid parent scale rejected for entire selection");
+}
+fn Material(t:Probe){
+    let d=t.s.p.scene;let before=d.text;
+    Select(t,"902");Command(t,"FoldMaterial","1");
+    Select(t,"904");Mouse(t,"node905",false,CTRL);
+    AssertEq(editor.SelectedIds(t.s).Join(","),"904,905");
+    Assert(t.s.mixed.Has("rgb"));Capture(t,"mixed");
+    Menu(t,"comp:rgb");
+    Send(t,258,112,1,0);Send(t,258,97,1,0);
+    AssertEq(t.s.picker.index.Len(),1);AssertEq(t.s.picker.index.Get(0),2);
+    Capture(t,"filtered");
+    Key(t,13,0);AssertEq(t.s.kind,"");
+    AssertEq(editor.SelectedIds(t.s).Join(","),"904,905");
+    Assert(!t.s.mixed.Has("rgb"));
+    AssertEq(t.s.shapes.Get(4).rgb,"FF9C63");Pose(t,"FF9C63");
+    Roundtrip(t,before,2);
+    Command(t,"comp:rgb","2");Assert(d.index==2);
+    Io.Println("PASS filtered material paste updates both objects in one undo, repeat no-op");
+}
+fn Edit(t:Probe){
+    let d=t.s.p.scene;let original=d.text;
+    let p=scene.Project(t.s.view.camera,2.0,2.0,0.0);
+    Io.Println("ComponentROI "+ToString(p.x)+" "+ToString(p.y));
+    Capture(t,"initial");Navigate(t);
+    Select(t,"904");Key(t,67,CTRL);
+    Assert(t.s.copied.Len()==1 && t.s.copied.Get(0).id=="904");
+    // A component snapshot is also a source for one property; the receiver
+    // keeps its own position and dimensions. Undo before the whole paste.
+    Command(t,"edit:yaw","2");
+    let n=t.s.shapes.Get(3);
+    AssertEq(n.yaw,"0.5");AssertEq(n.position,"[0,0.25,0]");AssertEq(n.scale,"[0.25,0.25,0.25]");
+    Roundtrip(t,original,1);Key(t,90,CTRL);
+    Menu(t,"FoldTransform");Capture(t,"transform");
+    Click(t,"pick2");AssertEq(t.s.kind,"");
+    Pose(t,"89A5FC");Roundtrip(t,original,1);
+    // Match initial, saved and reopen selection for the pixel comparison.
+    Select(t,"901");Capture(t,"placed");Select(t,"904");
+    Resets(t);Fields(t);InvalidGroup(t);Material(t);
+    Assert(t.s.copied.Len()==1 && t.s.copied.Get(0).text==src.Row(original,"904"));
+    Select(t,"901");
+    AssertEq(project.Read(d.path),original);
+    Key(t,83,CTRL);Assert(!project.Dirty(d) && d.index==2);
+    AssertEq(project.Read(d.path),d.text);
+    Capture(t,"saved");
+    Io.Println("PASS local paste across parents, GPU pick, draft isolation and explicit save");
+}
+fn External(t:Probe){
+    let d=t.s.p.scene;let saved=d.text;
+    Select(t,"904");Menu(t,"comp:transform");
+    let changed=saved.Replace("Receiver","External");
+    Assert(changed!=saved);
+    // This process is already inside the marked disposable test project.
+    Assert(Json.AsBool(Json.Get(Sys.FsWriteTextAtomic(d.path,changed),"ok")));
+    editor.Tick(t.s,t.v,true);
+    AssertEq(t.s.kind,"");AssertEq(d.text,changed);
+    Assert(!project.Dirty(d) && d.index==0 && !d.conflict);
+    AssertEq(project.Read(d.path),changed);
+    editor.Draw(t.s,t.v);
+    // A second external save can race the action itself, before the next
+    // scheduled poll. It must not land a Reset on either revision.
+    Menu(t,"comp:transform");
+    Assert(Json.AsBool(Json.Get(Sys.FsWriteTextAtomic(d.path,saved),"ok")));
+    Click(t,"pick0");AssertEq(t.s.kind,"");
+    Assert(d.index==0 && !project.Dirty(d) && (d.text==changed || d.text==saved));
+    AssertEq(project.Read(d.path),saved);
+    editor.Tick(t.s,t.v,true);
+    AssertEq(d.text,saved);
+    Io.Println("PASS stale menu cancelled on external revision at poll and dispatch");
+}
+fn main(){
+    let args=host.Args();
+    Assert(args.Len()==4 && host.Safe(args.Get(0)+"/.editor-disposable"));
+    let p=project.Open(args.Get(0),args.Get(1));
+    AssertEq(project.Read(".editor-disposable"),"component-ui");
+    let mode=args.Get(3);
+    let v=qa.Window("BlackEngine Editor / Component QA",true);
+    Assert(gui.typeface(v,"BlackEngine Sans"));
+    let s=editor.Model(p);
+    editor.Classic(s);
+    editor.ProjectView(s);editor.Poll(v);editor.Draw(s,v);
+    Assert(p.gameplay && p.demo=="demo3d" && !s.game && !editor.Busy(s));
+    let t=new Probe{s:s,v:v,out:args.Get(2)};
+    Enter(t);
+    if(mode=="edit"){Edit(t);}
+    else{
+        AssertEq(mode,"reopen");Assert(p.scene.index==0 && !project.Dirty(p.scene));
+        Pose(t,"FF9C63");AssertEq(s.shapes.Get(4).rgb,"FF9C63");
+        Capture(t,"reopen");External(t);
+    }
+    editor.Shutdown(s);gui.shutdown(v);
+    Io.Println("Component HWND PASS "+mode);
+}

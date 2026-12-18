@@ -28,7 +28,7 @@ foreach ($dir in 'primary','alternate') {
     $stage=[IO.Directory]::CreateDirectory("$out/$dir").FullName
     Copy-Item -LiteralPath "$root/wang.toml" -Destination $stage
     Copy-Item -LiteralPath "$root/src" -Destination $stage -Recurse
-    & "$root/tools/stage-game.ps1" -Project $project -Stage $stage -Entry "$stage/src/player_geometry.wang" -Speed 1
+    & "$root/tools/stage-game.ps1" -Project $project -Stage $stage -Entry "$stage/src/PlayerGeometry.wang" -Speed 1
 }
 $source="$out/alternate/src/project/gameplay.wang"
 $text=[IO.File]::ReadAllText($source)
@@ -37,8 +37,8 @@ if ([regex]::Matches($text,'s\.score as float64').Count -ne 1) { throw 'Unknown 
 $opts=@{
     VersionName='1.0.0'
     Package=$package;OutDir=$out;BaseScene=$mesh;BaseTexture=$texture;Game=$true;Sprites=$sprites
-    Entry="$out/primary/src/player_geometry.wang"
-    ProbeVariantEntry="$out/alternate/src/player_geometry.wang"
+    Entry="$out/primary/src/PlayerGeometry.wang"
+    ProbeVariantEntry="$out/alternate/src/PlayerGeometry.wang"
 }
 & "$root/tools/pack-apk.wang.ps1" @opts *> "$out/build.log"
 $apk="$out/blackengine-game.apk"

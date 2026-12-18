@@ -15,8 +15,8 @@ function Invoke-PresetTool([string]$Program,[string[]]$Arguments,[int]$Seconds) 
 try {
     Push-Location -LiteralPath $root
     try {
-        $vm = Invoke-PresetTool $wang @('test','tests/presets.test.wang') 120
-        $native = Invoke-PresetTool $wang @('test','tests/presets.test.wang','--native') 180
+        $vm = Invoke-PresetTool $wang @('test','tests/Presets.test.wang') 120
+        $native = Invoke-PresetTool $wang @('test','tests/Presets.test.wang','--native') 180
         if (($vm -join "`n") -notmatch 'result: ([1-9]\d*) passed') {throw 'Missing interpreter test count'}
         $passed = [int]$Matches[1]
         if (($native -join "`n") -notmatch "native: $passed passed") {throw 'Native test count mismatch'}

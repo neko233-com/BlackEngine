@@ -1,6 +1,6 @@
 # Image View
 
-BlackEngine 可选 Wang 组件。把第二台相机的画面、静态图或暂停时的快照画到另一张 `image.Image`，可用于小地图、监控面板和头像。基础包直接复用仓库的 [RGB 与深度缓冲](../../src/core/image.wang)，不引入窗口依赖。以本地路径引用时保留与引擎源码的相对位置。
+BlackEngine 可选 Wang 组件。把第二台相机的画面、静态图或暂停时的快照画到另一张 `image.Image`，可用于小地图、监控面板和头像。基础包直接复用仓库的 [RGB 与深度缓冲](../../src/core/Image.wang)，不引入窗口依赖。以本地路径引用时保留与引擎源码的相对位置。
 
 ```toml
 [dependencies]
@@ -9,7 +9,7 @@ iv = { path = "../BlackEngine/packages/image-view" }
 
 ## 相机到画面
 
-在初始化时创建 `let feed=iv.camera(256,256);`、`let style=iv.view();` 和 `let stats=pipe.render_stats_new();`，检查 `feed.ok`。把这三个对象保存在应用状态里。以下是刷新和显示代码，`level`、`mapCamera` 是引擎场景与相机，`hud` 是现有的目标图像。完整离线示例见 [island.wang](examples/island.wang)。
+在初始化时创建 `let feed=iv.camera(256,256);`、`let style=iv.view();` 和 `let stats=pipe.render_stats_new();`，检查 `feed.ok`。把这三个对象保存在应用状态里。以下是刷新和显示代码，`level`、`mapCamera` 是引擎场景与相机，`hud` 是现有的目标图像。完整离线示例见 [Island.wang](examples/Island.wang)。
 
 ```wang
 if(iv.wants(feed)){
@@ -45,7 +45,7 @@ if(feed.serial>0){
 
 ## 可选 Windows WGL 纹理
 
-[gpu 子包](gpu/src/texture.wang) 单独依赖锁定的 wang-gui。调用方持有原生窗口 `ui`。在初始化时保留 `let stream=tex.stream();`，在同一窗口的绘制阶段、其它网格或区域批次之外使用。仅当相机帧、样式或上传尺寸变化时调用 `tex.upload(ui,stream,feed.front,style,160,160)`，成功后用 `tex.paint(ui,stream,16,16,160,160)` 重复显示。销毁该窗口前用 `tex.release(ui,stream)` 释放纹理及内存。检查每次布尔返回值。
+[gpu 子包](gpu/src/Texture.wang) 单独依赖锁定的 wang-gui。调用方持有原生窗口 `ui`。在初始化时保留 `let stream=tex.stream();`，在同一窗口的绘制阶段、其它网格或区域批次之外使用。仅当相机帧、样式或上传尺寸变化时调用 `tex.upload(ui,stream,feed.front,style,160,160)`，成功后用 `tex.paint(ui,stream,16,16,160,160)` 重复显示。销毁该窗口前用 `tex.release(ui,stream)` 释放纹理及内存。检查每次布尔返回值。
 
 适配器在 CPU 生成直通 alpha 的 RGBA 数据，复用暂存内存和纹理，同尺寸走 `glTexSubImage2D`。要求 wang-gui 默认的客户内存上传环境，不绑定像素解包缓冲。这里不包含 GPU 离屏相机或零拷贝渲染。
 

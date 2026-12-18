@@ -25,7 +25,7 @@ pwsh -NoProfile -File tools/live-graph.ps1 -Project $p -Launch
 ## 最小编辑路径
 
 - 先读工程的 `blackengine.project.json` 和 `game.settings.json`。有 `gameplay` 声明但入口不存在时拒绝 Build 和 Play，不回退到软件游戏。
-- 玩法：`src/demo3d.wang` 的 initial_state 和 step 决定目标位置、移动和拾取。当前原始玩法使用浮点和 1/60 秒步长，不保证不同架构逐位锁步。改目标时同步改依赖起点和得分的模板测试。
+- 玩法：`src/Demo3d.wang` 的 initial_state 和 step 决定目标位置、移动和拾取。当前原始玩法使用浮点和 1/60 秒步长，不保证不同架构逐位锁步。改目标时同步改依赖起点和得分的模板测试。
 - 数据与代码的连接：`src/gameplay.wang` 的 start 和 frame。slot 1 控制主角，2–4 控制三颗水晶。项目每次创建独立状态和复用的 68 个浮点数。Wang 中返回的不是图像。GPU 每帧更新相机、姿态等少量常量；不逐帧传输静态网格。原游戏的 step 仍会复制小型状态，不声称零分配。
 - 外观：用下列命令定位节点。单独修改颜色、局部变换或 actor 绑定，无需重写模型。Inspector 显示的静态分槽布局不写回源文件，也不是实机位置。位移来自 Wang 时不要重复烘入坐标。actor 0 指静态，1–16 指角色槽；协议见[接口表 §4.55](interface-lock.md)。
 - `game.settings.json` 速度 1–4，每逻辑步长不变；调色板 0 取默认组，1 取 night，命令行 AssetGroup 优先。项目图标 `assets/icon.svg`。默认 1920×1080，可指定 `-Portrait` 或覆盖尺寸，实际绘制随设备像素尺寸变化。

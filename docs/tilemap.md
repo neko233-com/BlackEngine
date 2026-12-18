@@ -1,6 +1,6 @@
 # Tilemap
 
-实现：`src/game/tilemap.wang`。状态口径见 `docs/unity-parity.md`。
+实现：`src/game/Tilemap.wang`。状态口径见 `docs/unity-parity.md`。
 
 ## 1. 模型
 
@@ -10,7 +10,7 @@
 | `TilemapLayer` | 名字、宽高、`w*h` 的 tile id 网格、世界原点、可见性 |
 | `Tilemap` | 一个 tileset + 多层（按层序绘制） |
 
-坐标：y 向下（与 `canvas.wang` 一致）。id 0 = 空。
+坐标：y 向下（与 `Canvas.wang` 一致）。id 0 = 空。
 
 ## 2. 绘制与裁剪
 
@@ -29,7 +29,7 @@ tilemap 是叶子库：`src/main.wang` 不 import 它，所以 hub 产物里没�
 
 | 项 | 状态 | 证据 |
 |---|---|---|
-| 单元格读写 / 越界 / 填充 | done | `tests/tilemap.test.wang` 5/5 |
+| 单元格读写 / 越界 / 填充 | done | `tests/Tilemap.test.wang` 5/5 |
 | world → cell（含负坐标） | done | 同上 |
 | 视口裁剪 quad 数 + 顶点数 | done | 同上 |
 | 隐藏层零绘制 | done | 同上 |

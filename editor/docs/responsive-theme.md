@@ -91,8 +91,8 @@ pwsh -NoProfile -File ./tools/be.ps1 cui styles editor/examples/Styles/Editor ma
 ```powershell
 . ./scripts/guard.ps1
 $wang = Get-Wang
-Invoke-BeProcess $wang @('test','editor/tests/stylesheet.test.wang','-j','1') 120
-Invoke-BeProcess $wang @('test','editor/tests/stylesheet.test.wang','-j','1','--native') 300
+Invoke-BeProcess $wang @('test','editor/tests/Stylesheet.test.wang','-j','1') 120
+Invoke-BeProcess $wang @('test','editor/tests/Stylesheet.test.wang','-j','1','--native') 300
 ```
 
 ## 容器查询与网格

@@ -43,7 +43,7 @@ CLI 遵循 `tools/wang.ps1`，默认从相邻 Wang 仓库读取 `crates/wang-aot
 生成器在项目的临时构建目录复制 `src/`，按模板添加最小 Wang 入口。以
 `build-bin --backend native --no-plugins` 生成 Cranelift 对象，再由 MSVC 将其与配套运行时及临时 Win32 接口链接为独立 PE。
 2D 调用模板的 NewState / Step / ChooseUpgrade / Render；3D 调用 initial_state / step / to_anime_scene / Anime3DRender。
-3D 玩法请修改 `src/demo3d.wang`，而不是离线回放入口。此路径针对这两套模板，不处理任意项目依赖、生命周期钩子或多线程游戏。
+3D 玩法请修改 `src/Demo3d.wang`，而不是离线回放入口。此路径针对这两套模板，不处理任意项目依赖、生命周期钩子或多线程游戏。
 
 当前 Wang freestanding 的临时对象不会自动按帧回收。宿主在单线程中为常驻视图、前后两份模拟快照、单帧光栅数据分别复用 16、2+2、16 MiB 内存区域。每个 tick 必须返回完整、独立的新快照；不得保留上一 tick 的容器、可变对象或字符串引用，也不得将临时渲染数据保存进模拟。2D 适配器额外复制状态字符串。自定义模板需要遵守这些约束；运行时无法检测所有跨区引用。
 

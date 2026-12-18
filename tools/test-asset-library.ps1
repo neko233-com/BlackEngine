@@ -40,11 +40,11 @@ try{
     try{
         $vm=Invoke-AssetTest test tests
         $native=Invoke-AssetTest test tests --native
-        $null=Invoke-AssetTest build-bin examples/inspect.wang --backend native --no-plugins -o $bin
+        $null=Invoke-AssetTest build-bin examples/Inspect.wang --backend native --no-plugins -o $bin
     }finally{Pop-Location}
     Push-Location $game
     try{
-        $check=Invoke-AssetTest run "$lib/examples/inspect.wang" '--' '.'
+        $check=Invoke-AssetTest run "$lib/examples/Inspect.wang" '--' '.'
         $actual=Invoke-BeProcess "$bin/blackengine-asset-library.exe" @('.') 60 -SlotWaitSeconds 30
         if($actual -cne $check -or $check -notmatch 'Wang library PASS'){throw 'Different imported bytes'}
     }finally{Pop-Location}
@@ -52,7 +52,7 @@ try{
     # Only one catalog exists. Reading or enumerating every group would fail.
     $big="$($run.FullName)/bank"
     [void][IO.Directory]::CreateDirectory("$big/assets")
-    [IO.File]::WriteAllText("$big/wang.toml",('[package]','name = "bank"','version = "1.0.0"','entry = "src/lib.wang"') -join [Environment]::NewLine)
+    [IO.File]::WriteAllText("$big/wang.toml",('[package]','name = "bank"','version = "1.0.0"','entry = "src/Lib.wang"') -join [Environment]::NewLine)
     $groups=@(1..8192 | ForEach-Object {"zone$_"})
     [IO.File]::WriteAllText("$big/wang.assets.json",(@{format='wang.assets/1';groups=$groups}|ConvertTo-Json -Compress))
     $asset="$big/assets/选择.wav"
@@ -71,7 +71,7 @@ try{
     # Catalog entries may reference assets through stable GUID sidecars.
     $guidBank="$($run.FullName)/guidbank"
     [void][IO.Directory]::CreateDirectory("$guidBank/assets/audio")
-    [IO.File]::WriteAllText("$guidBank/wang.toml",('[package]','name = "guidbank"','version = "1.0.0"','entry = "src/lib.wang"') -join [Environment]::NewLine)
+    [IO.File]::WriteAllText("$guidBank/wang.toml",('[package]','name = "guidbank"','version = "1.0.0"','entry = "src/Lib.wang"') -join [Environment]::NewLine)
     [IO.File]::WriteAllText("$guidBank/wang.assets.json",(@{format='wang.assets/1';groups=@('group')}|ConvertTo-Json -Compress))
     $guidAsset="$guidBank/assets/audio/选择.wav"
     [IO.File]::Copy("$sample/assets/audio/select.wav",$guidAsset)

@@ -1,0 +1,182 @@
+// Local workspace preferences and scene files live outside the build cache.
+import "Editor.wang" as ed;
+import "SceneIo.wang" as io;
+import "History.wang" as hist;
+import "../ui/Workspace.wang" as ui;
+import "../core/Component.wang" as components;
+import "../camera/CameraComponent.wang" as camera;
+import "../camera/VirtualCamera.wang" as vcam;
+@Version("1")
+
+pub fn SerializeLayout(a: ui.Workspace, b: ui.Workspace) -> string {
+    return "layout1 {a.sidebar} {a.inspector} {a.bottom} {b.sidebar} {b.inspector}";
+}
+
+pub fn RestoreLayout(text: string, a: ui.Workspace, b: ui.Workspace) -> bool {
+    if text.Len() > 100 { return false; }
+    let parts = text.Trim().Split(" ");
+    if parts.Len() != 6 || parts.Get(0) != "layout1" { return false; }
+    for i in 1..6 {
+        let value = parts.Get(i as int32);
+        let n = value.ToI64();
+        if n < 90 || n > 16384 || ToString(n) != value { return false; }
+    }
+    a.sidebar = parts.Get(1).ToI64();
+    a.inspector = parts.Get(2).ToI64();
+    a.bottom = parts.Get(3).ToI64();
+    b.sidebar = parts.Get(4).ToI64();
+    b.inspector = parts.Get(5).ToI64();
+    return true;
+}
+
+fn ValidVector(raw: string) -> bool {
+    let parts = raw.Split(",");
+    if parts.Len() != 3 { return false; }
+    for i in 0..3 {
+        if parts.Get(i as int32).Trim() == "" { return false; }
+    }
+    return true;
+}
+
+// Reject truncated records before passing tokens to the scene parser. The
+// canonical round trip also checks numeric conversions and shape identifiers.
+fn ParseScene(raw: string, registry: components.ComponentRegistry) -> bool {
+    if !raw.StartsWith("# BlackEngine scene v1\n") || !raw.EndsWith("\n") { return false; }
+    let lines = raw.Trim().Split("\n");
+    if lines.Len() < 4 { return false; }
+    var i: int32 = 1;
+    var previous: int64 = -1;
+    var suffix = "";
+    while i < lines.Len() {
+        let fields = lines.Get(i).Split(" ");
+        var k: int32 = 0;
+        while k < fields.Len() {
+            if fields.Get(k).Trim() == "" { return false; }
+            k += 1;
+        }
+        if i == 1 {
+            if fields.Len() != 2 || fields.Get(0) != "ambient" { return false; }
+        } else if i == 2 {
+            if fields.Len() != 5 || fields.Get(0) != "light" || !ValidVector(fields.Get(1)) { return false; }
+        } else if i == 3 {
+            if fields.Len() != 7 || fields.Get(0) != "camera" { return false; }
+            for j in 1..4 { if !ValidVector(fields.Get(j as int32)) { return false; } }
+        } else if fields.Get(0) == "component" {
+            if fields.Len() != 2 || !RestoreCamera(fields.Get(1), registry) { return false; }
+            suffix += lines.Get(i) + "\n";
+        } else {
+            if suffix != "" || fields.Len() != 9 || fields.Get(0) != "entity" { return false; }
+            let id = fields.Get(1).ToI64();
+            if id <= previous { return false; }
+            previous = id;
+            for j in 5..8 { if !ValidVector(fields.Get(j as int32)) { return false; } }
+        }
+        i += 1;
+    }
+    let doc = io.DocFromText(raw);
+    var index: int32 = 0;
+    while index < registry.items.Len() {
+        if io.DocFind(doc, registry.items.Get(index).Entity()) < 0 { return false; }
+        index += 1;
+    }
+    return io.DocToText(doc) + suffix == raw;
+}
+
+// Validate shape and numeric alphabet before the positional camera reader.
+// Canonical re-encoding below catches leading zeros and precision loss.
+fn Numeric(token: string, fixed: bool) -> bool {
+    let n = token.Len();
+    if n == 0 || n > 27 { return false; }
+    var i: int32 = 0;
+    if token.StartsWith("-") { i = 1; }
+    if i == n || (fixed && i >= n - 7) { return false; }
+    while i < n {
+        let ch = token.Substr(i, 1);
+        if fixed && i == n - 7 {
+            if ch != "." { return false; }
+        } else if !"0123456789".Contains(ch) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn RestoreCamera(data: string, registry: components.ComponentRegistry) -> bool {
+    let parts = data.Split("|");
+    if parts.Len() != 14 || parts.Get(0) != "camera" { return false; }
+    if parts.Get(2) != "true" && parts.Get(2) != "false" { return false; }
+    if !Numeric(parts.Get(1), false) || !Numeric(parts.Get(13), false) { return false; }
+    for i in 3..13 {
+        if !Numeric(parts.Get(i as int32), true) { return false; }
+    }
+    let cc = camera.CameraComponentRestore(data);
+    if cc.ent < 0 || components.RegHas(registry, cc.ent, "camera") { return false; }
+    let snapshot: components.Component = cc;
+    if cc.cam.fov <= 0.0 || cc.cam.fov >= 180.0 || snapshot.ToData() != data { return false; }
+    // Match editor_attach_camera. The portable camera record stores the
+    // resolved vectors, but the spring switches and damping are editor policy.
+    vcam.VcamSetFollow(cc.cam, cc.cam.follow);
+    vcam.VcamSetLookAt(cc.cam, cc.cam.look);
+    vcam.VcamSetDamping(cc.cam, 0.1, 0.1, 0.1);
+    components.RegAttach(registry, cc);
+    return true;
+}
+
+pub fn ValidScene(raw: string) -> bool {
+    return ParseScene(raw, components.RegNew());
+}
+
+fn Encode(st: ed.EditorState) -> string {
+    let doc = io.DocToText(st.doc);
+    var text = doc;
+    var i: int32 = 0;
+    while i < st.components.items.Len() {
+        let item = st.components.items.Get(i);
+        if item.Kind() != "camera" { return ""; }
+        let data = item.ToData();
+        if !data.StartsWith("camera|" + ToString(item.Entity()) + "|") || data.Contains("\n") {
+            return "";
+        }
+        text += "component " + data + "\n";
+        i += 1;
+    }
+    return text;
+}
+
+// Use the result envelope rather than aborting the editor on an IO error.
+fn Publish(path: string, text: string) -> bool {
+    let result = Sys.FsWriteTextAtomic(path, text);
+    return Json.AsBool(Json.Get(result, "ok"));
+}
+
+pub fn Store(st: ed.EditorState, path: string) -> bool {
+    let text = Encode(st);
+    if !ValidScene(text) { ed.EditorLog(st, "Cannot serialize scene"); return false; }
+    let prior = Sys.FsReadText(path);
+    if Json.AsBool(Json.Get(prior, "ok")) {
+        let old = Json.AsString(Json.Get(prior, "value"));
+        if old != text && !Publish(path + ".previous", old) {
+            ed.EditorLog(st, "Scene backup failed");
+            return false;
+        }
+    } else if Json.AsString(Json.Get(prior, "kind")) != "NotFound" {
+        ed.EditorLog(st, "Cannot read " + path);
+        return false;
+    }
+    if !Publish(path, text) { ed.EditorLog(st, "Scene write failed"); return false; }
+    ed.EditorLog(st, "Saved " + path);
+    st.dirty = false;
+    return true;
+}
+
+pub fn Load(st: ed.EditorState, path: string) -> bool {
+    let result = Sys.FsReadText(path);
+    if !Json.AsBool(Json.Get(result, "ok")) { ed.EditorLog(st, "Cannot read " + path); return false; }
+    let text = Json.AsString(Json.Get(result, "value"));
+    let registry = components.RegNew();
+    if !ParseScene(text, registry) { ed.EditorLog(st, "Invalid scene: " + path); return false; }
+    ed.EditorLoadText(st, text);
+    st.history = hist.HistoryNew(32);
+    st.components = registry;
+    st.dirty = false;
+    return true;
+}

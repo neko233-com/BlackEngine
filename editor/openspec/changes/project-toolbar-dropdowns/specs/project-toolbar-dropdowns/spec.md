@@ -31,4 +31,4 @@ The Editor MSI SHALL provide a separate, digest-indexed copy of the toolbar exam
 
 #### Scenario: Inspect the packaged example
 - **WHEN** the installer is unpacked
-- **THEN** Sources/BlackEngine-Editor/examples/Editor contains wang.toml, toolbar.wang, toolbar_api.wang and Commands/report.wang without any generated toolbar snapshot or automatic deployment to a project
+- **THEN** Sources/BlackEngine-Editor/examples/Editor contains wang.toml, Toolbar.wang, ToolbarApi.wang and Commands/Report.wang without any generated toolbar snapshot or automatic deployment to a project

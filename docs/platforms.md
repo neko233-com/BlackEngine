@@ -47,9 +47,9 @@ Windows / Android / iOS / Switch 的原生目标不经 wasm。微信和抖音走
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 & $w check src\platform\*.wang
-& $w check src\demo_platform.wang
+& $w check src\DemoPlatform.wang
 & $w test . -j 4
-& $w build-bin src\demo_platform.wang --backend native --no-plugins -o build\demo-platform
+& $w build-bin src\DemoPlatform.wang --backend native --no-plugins -o build\demo-platform
 .\build\demo-platform\blackengine.exe
 ```
 
@@ -66,13 +66,13 @@ $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - 任何被 `[blocked]` / `[partial]` / `[planned]` 标注的后端，open 一律 `ok=false` 并带回显式错误
   文本；不存在静默降级到 `soft` 的路径。
 - 软件回退若将来实现，必须单独立名为 `soft`，不得冒充 vulkan / metal / webgpu。
-- 本层只读 `src/render/pipeline.wang`（软件光栅对接点），不修改 render / core / ui 任何文件。
+- 本层只读 `src/render/Pipeline.wang`（软件光栅对接点），不修改 render / core / ui 任何文件。
 
 ## 5. Win32 窗口与 Vulkan WSI（2026-12-11）
 
-- `src\platform\window_win32.wang`：user32 FFI（RegisterClassW 实测 atom、DefWindowProcW、消息泵、输入翻译）+ 借用窗口回退。
+- `src\platform\WindowWin32.wang`：user32 FFI（RegisterClassW 实测 atom、DefWindowProcW、消息泵、输入翻译）+ 借用窗口回退。
 - **Wang FFI 上限**：`CreateWindowExW` 有 12 个参数，FFI 只支持函数指针后最多 10 个 → 无法调用（实测两条错误文本见测试注释）。因此不伪造自有窗口：优先借控制台窗口，否则借桌面窗口（`owns=false`，绝不 `DestroyWindow` 别人的窗口）。这是 `wang` 侧可修的限制（扩展 FFI 参数上限），不是引擎设计问题。
-- `src\graphics\swapchain.wang`：`VK_KHR_win32_surface` + `vkCreateWin32SurfaceKHR` 实测 `result=0`；RTX 2080 SUPER 上 formats=5（首 B8G8R8A8_UNORM）、presentModes=5（FIFO、MAILBOX）、extent 1920x1080、minImageCount=2、max=8、5 个队列族、present 族=2、`vkGetPhysicalDeviceWin32PresentationSupportKHR`=true。
+- `src\graphics\Swapchain.wang`：`VK_KHR_win32_surface` + `vkCreateWin32SurfaceKHR` 实测 `result=0`；RTX 2080 SUPER 上 formats=5（首 B8G8R8A8_UNORM）、presentModes=5（FIFO、MAILBOX）、extent 1920x1080、minImageCount=2、max=8、5 个队列族、present 族=2、`vkGetPhysicalDeviceWin32PresentationSupportKHR`=true。
 - 交换链本身（image views / present）仍待自有窗口或扩展 FFI 后接线。
 
 ### 深度附件（已修复，2026-12-11）

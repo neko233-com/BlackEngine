@@ -18,21 +18,21 @@
 
 | 模块 | 文件 | 职责 | 状态 |
 |---|---|---|---|
-| core | `bmath.wang` | Vec2/3/4、Mat4（列主序）、Quat、Rect、`mat4_ortho/look_at/perspective/trs/point` | 已实现 |
-| core | `scene.wang` | Transform/Mesh/Material/Light/Camera/Scene + 程序化 `mesh_cube/plane/pyramid` | 已实现 |
-| core | `image.wang` | RGB8 + float64 深度缓冲、rect fill、alpha blend、`frame_hash` | 已实现 |
-| core | `png.wang` | PNG 编码（stored DEFLATE、手写 CRC32/Adler32、无全局状态） | 已实现 |
-| render | `raster.wang` | 重心坐标光栅、1/z 深度、背面剔除、裁剪、`project` | 已实现 |
-| render | `shade.wang` | Lambert + ambient，按亮度缩放 packed RGB | 已实现 |
-| render | `shadow.wang` | 正交光空间深度 pass + 查表 | 已实现（逐片元采样） |
-| render | `pipeline.wang` | `render_scene(scene,cam,img,stats)` + RenderStats | 已实现 |
-| render | `backend.wang` | 后端注册表（soft/vulkan/metal/webgpu；[D3D12 离屏诊断](windows-graphics.md) 不在运行时注册表） | soft 已实现，其余显式拒绝 |
-| ui | `text.wang` `atlas.wang` | 5x7 点阵字体、字形图集 | 已实现 |
-| ui | `batch.wang` | atlas-only + 顶点色合批，几何恒为 1 批 | 已实现 |
-| ui | `canvas.wang` `event.wang` `widgets.wang` | 锚点布局、射线检测、控件集、两遍绘制 | 已实现 |
-| platform | `platform.wang` + 7 后端 | `platform_names/status/caps/open/close/present/poll_events` | 1 实现 / 6 拒绝 |
-| editor | `editor.wang` `scene_io.wang` `run_editor.wang` | 五区布局、脏标记合批、离屏视口、行式场景序列化 | 已实现 |
-| game | `level.wang` `mario.wang` `run_mario.wang` | 3D 平台跳跃：物理、金币、胜负、跟随相机、HUD | 已实现 |
+| core | `Bmath.wang` | Vec2/3/4、Mat4（列主序）、Quat、Rect、`mat4_ortho/look_at/perspective/trs/point` | 已实现 |
+| core | `Scene.wang` | Transform/Mesh/Material/Light/Camera/Scene + 程序化 `mesh_cube/plane/pyramid` | 已实现 |
+| core | `Image.wang` | RGB8 + float64 深度缓冲、rect fill、alpha blend、`frame_hash` | 已实现 |
+| core | `Png.wang` | PNG 编码（stored DEFLATE、手写 CRC32/Adler32、无全局状态） | 已实现 |
+| render | `Raster.wang` | 重心坐标光栅、1/z 深度、背面剔除、裁剪、`project` | 已实现 |
+| render | `Shade.wang` | Lambert + ambient，按亮度缩放 packed RGB | 已实现 |
+| render | `Shadow.wang` | 正交光空间深度 pass + 查表 | 已实现（逐片元采样） |
+| render | `Pipeline.wang` | `render_scene(scene,cam,img,stats)` + RenderStats | 已实现 |
+| render | `Backend.wang` | 后端注册表（soft/vulkan/metal/webgpu；[D3D12 离屏诊断](windows-graphics.md) 不在运行时注册表） | soft 已实现，其余显式拒绝 |
+| ui | `Text.wang` `Atlas.wang` | 5x7 点阵字体、字形图集 | 已实现 |
+| ui | `Batch.wang` | atlas-only + 顶点色合批，几何恒为 1 批 | 已实现 |
+| ui | `Canvas.wang` `Event.wang` `Widgets.wang` | 锚点布局、射线检测、控件集、两遍绘制 | 已实现 |
+| platform | `Platform.wang` + 7 后端 | `platform_names/status/caps/open/close/present/poll_events` | 1 实现 / 6 拒绝 |
+| editor | `Editor.wang` `SceneIo.wang` `RunEditor.wang` | 五区布局、脏标记合批、离屏视口、行式场景序列化 | 已实现 |
+| game | `Level.wang` `Mario.wang` `RunMario.wang` | 3D 平台跳跃：物理、金币、胜负、跟随相机、HUD | 已实现 |
 
 ## 关键设计决定
 

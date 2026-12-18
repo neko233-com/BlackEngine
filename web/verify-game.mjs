@@ -45,7 +45,7 @@ async function authorChange(project,evidence) {
   const alt=join(temp,"夜景 project");
   for (const file of ["assets","src","blackengine.project.json","game.settings.json","player.settings.json","wang.toml"])
     await cp(join(project,file),join(alt,file),{recursive:true});
-  const file=join(alt,"src/demo3d.wang");
+  const file=join(alt,"src/Demo3d.wang");
   const source=await readFile(file,"utf8");
   const changed=source.replace("x: 2.2, y: 0.55","x: -1.4, y: 0.55");
   assert.notEqual(changed,source);

@@ -11,7 +11,7 @@ $vendor='vendor/Framework233-BlackEngine'
 $dep='fw = { path = "vendor/Framework233-BlackEngine" }'
 $package=@('[package]','name = "sample"','version = "1.0.0"','entry = "src/main.wang"')
 $projectManifest=$package+@('[dependencies]',$dep)
-$fwManifest=@('[package]','name = "Framework233-BlackEngine"','version = "0.1.0"','entry = "src/lib.wang"')
+$fwManifest=@('[package]','name = "Framework233-BlackEngine"','version = "0.1.0"','entry = "src/Lib.wang"')
 $count=0
 
 function Run-Stage([string]$Project,[string]$Stage) {
@@ -25,7 +25,7 @@ function Reject([string]$Case,[scriptblock]$Tamper) {
     [void][IO.Directory]::CreateDirectory($s)
     $projectManifest | Set-Content -LiteralPath "$p/wang.toml"
     $fwManifest | Set-Content -LiteralPath "$v/wang.toml"
-    'pub fn example() -> int { return 1; }' | Set-Content -LiteralPath "$v/src/lib.wang"
+    'pub fn example() -> int { return 1; }' | Set-Content -LiteralPath "$v/src/Lib.wang"
     & $Tamper
     $before=if ([IO.File]::Exists("$s/wang.toml")) {(Get-FileHash -LiteralPath "$s/wang.toml").Hash}
     try { & $helper -Project $p -Stage $s }
@@ -63,13 +63,13 @@ try {
     } else {
         [void][IO.Directory]::CreateDirectory("$v/src")
         $fwManifest | Set-Content -LiteralPath "$v/wang.toml"
-        'pub fn example() -> int { return 1; }' | Set-Content -LiteralPath "$v/src/lib.wang"
+        'pub fn example() -> int { return 1; }' | Set-Content -LiteralPath "$v/src/Lib.wang"
         $dep+' # local' | Add-Content -LiteralPath "$p/wang.toml" # [build] only
         Run-Stage $p $s
         if ([IO.Path]::Exists("$s/vendor")) {throw 'Wrong table activated fw'}
         $projectManifest+@('[build]','before = "fw.wang"') | Set-Content -LiteralPath "$p/wang.toml" -Encoding utf8BOM
     }
-    'pub fn LocalEdit() -> int { return 37; }' | Set-Content -LiteralPath "$v/src/local.wang"
+    'pub fn LocalEdit() -> int { return 37; }' | Set-Content -LiteralPath "$v/src/Local.wang"
     'not packaged' | Set-Content -LiteralPath "$v/src/extra.txt","$v/extra.wang"
     $expected=[IO.File]::ReadAllText($engine).TrimEnd()+[char]10+$dep+[char]10
     foreach ($stage in $s,"$base/empty") {
@@ -88,7 +88,7 @@ try {
     if ($Framework) {
         . "$PSScriptRoot/wang.ps1"
         $wang=Get-Wang
-        $entry="$s/src/windows_player.wang"
+        $entry="$s/src/WindowsPlayer.wang"
         @'
 import fw;
 fn main() {
@@ -119,7 +119,7 @@ fn main() {
     Reject multiline { 'description = """' | Add-Content "$p/wang.toml" }
     Reject alias { '"fw" = "another"' | Add-Content "$p/wang.toml" }
     Reject missing { [IO.File]::Delete("$v/wang.toml") }
-    Reject noEntry { [IO.File]::Delete("$v/src/lib.wang") }
+    Reject noEntry { [IO.File]::Delete("$v/src/Lib.wang") }
     Reject hooks { @('[build]','before = "bad.wang"') | Add-Content "$v/wang.toml" }
     Reject transit { @('[dependencies]','evil = "other"') | Add-Content "$v/wang.toml" }
     Reject subdir { [void][IO.Directory]::CreateDirectory("$v/src/subdir") }

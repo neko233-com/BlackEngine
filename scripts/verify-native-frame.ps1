@@ -6,7 +6,7 @@ if (!$IsWindows) { throw 'This probe requires the Windows x64 Vulkan loader' }
 . "$PSScriptRoot/../tools/wang.ps1"
 $wang = Get-Wang
 $root = Split-Path $PSScriptRoot
-$entry = "$root/src/tools/native_frame.wang"
+$entry = "$root/src/tools/NativeFrame.wang"
 function Test-NativeFrame([string]$out) {
     Invoke-BeProcess $wang @('build-bin',$entry,'--backend','native','--no-plugins','-o',"$out/native") 600
     if ((Get-Content -Raw "$out/native/wang.pack.json" | ConvertFrom-Json).target -cne 'bin-aot') {

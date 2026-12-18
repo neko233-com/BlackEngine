@@ -85,4 +85,4 @@ PM 不访问 `proof` 指向的文件，不校验截图或日志内容，也不�
 
 ## 回归
 
-[协议单元测试](../tests/acceptance.test.wang)和[命令行回归](../tests/acceptance.ps1)已接入 `pwsh -NoProfile -File ./pm/tests/verify.ps1`。单独验证命令行时，先执行 `pwsh -NoProfile -File ./pm/build.ps1`，再执行 `pwsh -NoProfile -File ./pm/tests/acceptance.ps1`。合成样本只用于协议回归，不可作为真实项目的验收结论。
+[协议单元测试](../tests/Acceptance.test.wang)和[命令行回归](../tests/acceptance.ps1)已接入 `pwsh -NoProfile -File ./pm/tests/verify.ps1`。单独验证命令行时，先执行 `pwsh -NoProfile -File ./pm/build.ps1`，再执行 `pwsh -NoProfile -File ./pm/tests/acceptance.ps1`。合成样本只用于协议回归，不可作为真实项目的验收结论。

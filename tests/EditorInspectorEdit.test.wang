@@ -1,0 +1,194 @@
+// Editor lane: Inspector inline editing tests. Pure data paths Only (no
+// pixels, no clock): typing, cancel, invalid input, snap stepping, drag, undo
+// bookkeeping and determinism.
+
+import "../src/editor/Editor.wang" as editor;
+import "../src/editor/InspectorEdit.wang" as ie;
+import "../src/editor/History.wang" as history;
+
+@Version("1")
+
+fn Close(a: float64, b: float64) -> bool {
+    return Math.Abs(a - b) < 1e-6;
+}
+
+fn TypeText(ed: ie.InspectorEdit, s: string) {
+    var i: int64 = 0;
+    while i < s.Len() {
+        ie.InspectorTypeChar(ed, s.Substr(i as int32, 1));
+        i += 1;
+    }
+}
+
+fn LinesText(ls: List<string>) -> string {
+    var out = "";
+    var i: int64 = 0;
+    while i < ls.Len() {
+        out = out + ls.Get(i as int32) + "\n";
+        i += 1;
+    }
+    return out;
+}
+
+@test
+fn TypedNumberCommitsAndPushesUndo() {
+    let st = editor.EditorNew(640, 360);
+    editor.EditorSelect(st, 1);
+    let ed = ie.InspectorEditNew();
+    Assert(ie.InspectorFocus(st, ed, "position.x"));
+    ie.InspectorClearBuffer(ed);
+    TypeText(ed, "2.5");
+    let before = history.HistoryUndoCount(st.history);
+    Assert(ie.InspectorCommit(st, ed));
+    Assert(!ed.active);
+    AssertEq(ed.commits, 1);
+
+    let idx = editor.SelectedIndex(st);
+    let e = st.doc.sc.entities.Get(idx as int32);
+    Assert(Close(e.transform.position.x, 2.5));
+    AssertEq(history.HistoryUndoCount(st.history), before + 1);
+
+    // the pushed entry restores the previous transform
+    editor.EditorUndo(st);
+    let e2 = st.doc.sc.entities.Get(idx as int32);
+    Assert(Close(e2.transform.position.x, -1.2));
+}
+
+@test
+fn CancelDiscardsBufferWithoutWriting() {
+    let st = editor.EditorNew(640, 360);
+    editor.EditorSelect(st, 1);
+    let ed = ie.InspectorEditNew();
+    Assert(ie.InspectorFocus(st, ed, "scale.x"));
+    ie.InspectorClearBuffer(ed);
+    TypeText(ed, "9");
+    let before = history.HistoryUndoCount(st.history);
+    Assert(ie.InspectorCancel(ed));
+    Assert(!ed.active);
+    AssertEq(ed.cancels, 1);
+
+    let idx = editor.SelectedIndex(st);
+    let e = st.doc.sc.entities.Get(idx as int32);
+    Assert(Close(e.transform.scale.x, 1.0));
+    AssertEq(history.HistoryUndoCount(st.history), before);
+}
+
+@test
+fn InvalidTextKeepsValueAndSetsError() {
+    let st = editor.EditorNew(640, 360);
+    editor.EditorSelect(st, 1);
+    let ed = ie.InspectorEditNew();
+    Assert(ie.InspectorFocus(st, ed, "position.y"));
+    ie.InspectorClearBuffer(ed);
+    TypeText(ed, "abc");
+
+    let idx = editor.SelectedIndex(st);
+    let e = st.doc.sc.entities.Get(idx as int32);
+    let y0 = e.transform.position.y;
+    Assert(!ie.InspectorCommit(st, ed));
+    Assert(ed.error != "");
+    Assert(ed.active);
+    Assert(Close(e.transform.position.y, y0));
+}
+
+@test
+fn DragAppliesSnapSteps() {
+    let st = editor.EditorNew(640, 360);
+    editor.EditorSelect(st, 1);
+    let ed = ie.InspectorEditNew();
+    Assert(ie.InspectorFocus(st, ed, "scale.x"));
+    Assert(ie.InspectorBeginDrag(ed));
+
+    Assert(ie.InspectorDrag(st, ed, 8.0));
+    AssertEq(ed.buffer, "1.500000");
+    Assert(ie.InspectorDrag(st, ed, 8.0));
+    AssertEq(ed.buffer, "2.000000");
+    Assert(ie.InspectorDrag(st, ed, -8.0));
+    AssertEq(ed.buffer, "1.500000");
+    // sub-notch movement only accumulates
+    Assert(!ie.InspectorDrag(st, ed, 3.0));
+    AssertEq(ed.buffer, "1.500000");
+}
+
+@test
+fn ArrowKeysStepSnappedValue() {
+    let st = editor.EditorNew(640, 360);
+    editor.EditorSelect(st, 1);
+    let ed = ie.InspectorEditNew();
+    Assert(ie.InspectorFocus(st, ed, "position.x"));
+    // -1.2 + 0.5 = -0.7, snapped to the 0.5 grid -> -0.5
+    Assert(ie.InspectorInc(st, ed));
+    AssertEq(ed.buffer, "-0.500000");
+    Assert(ie.InspectorDec(st, ed));
+    AssertEq(ed.buffer, "-1.000000");
+}
+
+@test
+fn VisibleAndColorCommitsPushEntries() {
+    let st = editor.EditorNew(640, 360);
+    editor.EditorSelect(st, 1);
+    let ed = ie.InspectorEditNew();
+    let before = history.HistoryUndoCount(st.history);
+
+    Assert(ie.InspectorFocus(st, ed, "visible"));
+    ie.InspectorClearBuffer(ed);
+    TypeText(ed, "false");
+    Assert(ie.InspectorCommit(st, ed));
+    AssertEq(history.HistoryUndoCount(st.history), before + 1);
+
+    Assert(ie.InspectorFocus(st, ed, "albedo"));
+    ie.InspectorClearBuffer(ed);
+    TypeText(ed, "10,20,30");
+    Assert(ie.InspectorCommit(st, ed));
+    AssertEq(history.HistoryUndoCount(st.history), before + 2);
+
+    let idx = editor.SelectedIndex(st);
+    let e = st.doc.sc.entities.Get(idx as int32);
+    Assert(!e.visible);
+    AssertEq(e.material.albedo, 10 * 65536 + 20 * 256 + 30);
+}
+
+@test
+fn Vec3CommitWritesAllComponents() {
+    let st = editor.EditorNew(640, 360);
+    editor.EditorSelect(st, 1);
+    let ed = ie.InspectorEditNew();
+    Assert(ie.InspectorFocus(st, ed, "position"));
+    ie.InspectorClearBuffer(ed);
+    TypeText(ed, "0.5,1.5,2.5");
+    Assert(ie.InspectorCommit(st, ed));
+
+    let idx = editor.SelectedIndex(st);
+    let e = st.doc.sc.entities.Get(idx as int32);
+    Assert(Close(e.transform.position.x, 0.5));
+    Assert(Close(e.transform.position.y, 1.5));
+    Assert(Close(e.transform.position.z, 2.5));
+}
+
+@test
+fn UnknownFieldFocusFails() {
+    let st = editor.EditorNew(640, 360);
+    editor.EditorSelect(st, 1);
+    let ed = ie.InspectorEditNew();
+    Assert(!ie.InspectorFocus(st, ed, "bogus"));
+    Assert(ed.error != "");
+    Assert(!ed.active);
+}
+
+fn ScenarioLines() -> string {
+    let st = editor.EditorNew(640, 360);
+    editor.EditorSelect(st, 2);
+    let ed = ie.InspectorEditNew();
+    ie.InspectorFocus(st, ed, "position");
+    ie.InspectorClearBuffer(ed);
+    TypeText(ed, "0.5,1.5,2.5");
+    ie.InspectorInc(st, ed);
+    let mid = LinesText(ie.InspectorEditLines(st, ed));
+    ie.InspectorCommit(st, ed);
+    return mid + LinesText(ie.InspectorEditLines(st, ed)) + ed.buffer;
+}
+
+@test
+fn DoubleRunIsIdentical() {
+    AssertEq(ScenarioLines(), ScenarioLines());
+}

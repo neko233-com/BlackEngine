@@ -48,10 +48,10 @@
 在编辑器仓用 PowerShell 7 运行：
 
 ```powershell
-../wang/target/release/wang.exe test tests/particles.test.wang
-../wang/target/release/wang.exe test tests/particles.test.wang --native
-../wang/target/release/wang.exe test tests/particle_preview.test.wang
-../wang/target/release/wang.exe test tests/particle_preview.test.wang --native
+../wang/target/release/wang.exe test tests/Particles.test.wang
+../wang/target/release/wang.exe test tests/Particles.test.wang --native
+../wang/target/release/wang.exe test tests/ParticlePreview.test.wang
+../wang/target/release/wang.exe test tests/ParticlePreview.test.wang --native
 pwsh -NoProfile -File tests/particles.ps1
 ```
 

@@ -9,12 +9,12 @@ $dir=$run.FullName
 Push-Location $PSScriptRoot
 try {
     foreach($mode in 'vm','native'){
-        $options=@('test','tests/local.test.wang','--strict')
+        $options=@('test','tests/Local.test.wang','--strict')
         if($mode -eq 'native'){$options+='--native'}
         $log=Invoke-BeProcess $w $options 90 -SlotWaitSeconds 30
         if(($log -join ' ') -notmatch '2 passed' -or ($log -join ' ') -match '\b[1-9]\d* (unsupported|skipped|failed)'){throw "Incomplete $mode tests. $log"}
     }
-    $null=Invoke-BeProcess $w @('build-bin','tests/decode.wang','--backend','native','--no-plugins','-o',$dir) 180 -SlotWaitSeconds 30
+    $null=Invoke-BeProcess $w @('build-bin','tests/Decode.wang','--backend','native','--no-plugins','-o',$dir) 180 -SlotWaitSeconds 30
     Push-Location $dir
     try {
         $null=Invoke-BeProcess $tool @('-v','error','-nostdin','-f','lavfi','-i','testsrc2=size=96x64:rate=10:duration=1.2,drawbox=x=0:y=0:w=16:h=16:color=red:t=fill,drawbox=x=0:y=48:w=16:h=16:color=blue:t=fill','-pix_fmt','yuv420p','-c:v','libx264','-g','6','sample.mp4') 30 -SlotWaitSeconds 30

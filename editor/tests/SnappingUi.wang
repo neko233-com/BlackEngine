@@ -1,0 +1,288 @@
+// Native probe for snapping_ui.ps1. Only this process's disposable window
+// receives messages. Do not move the desktop pointer or inject global input.
+import gui;
+import "SceneFocus.wang" as focus;
+import "../src/Host.wang" as host;
+import "../src/Project.wang" as project;
+import "../src/Source.wang" as src;
+import "../src/Workspace.wang" as editor;
+import "../src/Scene.wang" as scene;
+@Version("1")
+
+let CTRL:int64=32768;
+fn User(name:string)->ptr{return Ptr.Resolve("user32.dll",name);}
+fn Pump(s:editor.State,v:gui.Ui){
+    gui.poll(v);
+    editor.Event(s,v);
+    editor.Tick(s,v,false);
+    Assert(!v.close && !host.Running(s.task) && !s.duo_request && !s.duo_running);
+    if(v.dirty){editor.Draw(s,v);}
+}
+fn Send(s:editor.State,v:gui.Ui,msg:int64,wp:int64,lp:int64,mods:int64){
+    let old=Ptr.Alloc(256);let keys=Ptr.Alloc(256);
+    Assert(Ptr.CallI32(User("GetKeyboardState"),old)!=0);
+    Ptr.StoreI32(Ptr.Add(keys,16),mods);
+    if(msg==513 || msg==512){Ptr.StoreI32(Ptr.Add(keys,1),128);}
+    var arg=wp;
+    if(mods==CTRL && (msg==513 || msg==512 || msg==514)){arg+=8;}
+    Assert(Ptr.CallI32(User("PostMessageW"),v.host.hwnd,msg,arg,lp)!=0);
+    var i:int64=0;
+    while(i<80){
+        Assert(Ptr.CallI32(User("SetKeyboardState"),keys)!=0);
+        Pump(s,v);
+        Assert(Ptr.CallI32(User("SetKeyboardState"),old)!=0);
+        if(v.key==msg || (msg==256 && v.key==wp)){break;}
+        i+=1;
+    }
+    Ptr.Free(old);Ptr.Free(keys);
+    if(i==80){Panic("Missing HWND input "+ToString(msg)+" / "+ToString(wp));}
+}
+fn Key(s:editor.State,v:gui.Ui,k:int64,mods:int64){
+    Io.Println("key "+ToString(k)+" modifiers="+ToString(mods));
+    Send(s,v,256,k,1,mods);
+}
+fn Click(s:editor.State,v:gui.Ui,id:string,mods:int64){
+    var i=v.hits.Len()-1;
+    while(i>=0){
+        let h=v.hits.Get(i);
+        if(h.id==id && (!id.StartsWith("node") || h.x==0)){
+            Io.Println("click "+id);
+            Assert(h.x>=0 && h.y>=0 && h.x+h.w<=v.width && h.y+h.h<=v.height);
+            Send(s,v,513,1,h.x+h.w/2+(h.y+h.h/2)*65536,mods);
+            AssertEq(v.target,id);
+            if(s.rowDrag.active){Send(s,v,514,0,h.x+h.w/2+(h.y+h.h/2)*65536,0);}
+            return;
+        }
+        i-=1;
+    }
+    Panic("Missing control: "+id);
+}
+fn Shot(s:editor.State,v:gui.Ui,out:string,label:string){
+    v.capture_path=out+"/"+label+".bmp";
+    editor.Draw(s,v);Io.Println("GPU "+label);
+}
+fn Command(s:editor.State,v:gui.Ui,out:string,query:string){
+    Click(s,v,"SnapMenu",0);AssertEq(s.kind,"Snap");
+    Assert(s.picker.index.Len()>12 && s.picker.query=="");
+    if(query=="move 0.5"){Shot(s,v,out,"menu");}
+    Io.Println("search "+query);
+    let w=gui.to_utf16(query);
+    var i:int64=0;
+    while(i<query.Len()){
+        Send(s,v,258,Ptr.LoadU8(Ptr.Add(w,2*i)),1,0);i+=1;
+    }
+    Ptr.Free(w);
+    AssertEq(s.picker.query,query);AssertEq(s.picker.index.Len(),1);
+    if(query=="move 0.5"){
+        Shot(s,v,out,"filtered");
+        Click(s,v,"pick"+ToString(s.picker.index.Get(0)),0);
+    }else{Key(s,v,13,0);}
+    AssertEq(s.kind,"");
+}
+fn Defaults(s:editor.State){
+    let a=s.view.snap;
+    Assert(!a.enabled && a.move==1.0 && a.rotate==15.0 && a.scale==0.1);
+}
+fn Guarded(s:editor.State,v:gui.Ui){
+    Key(s,v,220,0);Key(s,v,221,CTRL);Key(s,v,220,CTRL);
+    Defaults(s);
+    Assert(s.p.scene.history.Len()==1 && s.p.game.history.Len()==1);
+}
+fn Controls(s:editor.State,v:gui.Ui,out:string){
+    Defaults(s);
+    Click(s,v,"node9",0);
+    Click(s,v,"edit:positionY",0);AssertEq(s.edit,"positionY");
+    Guarded(s,v);Key(s,v,27,0);AssertEq(s.edit,"");
+    Click(s,v,"TreeSearch",0);Assert(s.typing);
+    Guarded(s,v);Assert(s.typing);Key(s,v,27,0);Assert(!s.typing && s.tree.query=="");
+    Click(s,v,"SnapMenu",0);Guarded(s,v);AssertEq(s.kind,"Snap");
+    Key(s,v,27,0);AssertEq(s.kind,"");
+    Click(s,v,"Game",0);Assert(s.game);Guarded(s,v);
+    Click(s,v,"Scene",0);Assert(!s.game);
+    Click(s,v,"SnapToggle",0);Assert(s.view.snap.enabled);
+    Key(s,v,220,0);Defaults(s);
+    Key(s,v,219,CTRL);Assert(s.view.snap.move==0.5);
+    Key(s,v,221,CTRL);Defaults(s);
+    Key(s,v,220,0);Key(s,v,221,CTRL);
+    Assert(s.view.snap.enabled && s.view.snap.move==2.0);
+    Command(s,v,out,"reset snapping");Defaults(s);
+    Command(s,v,out,"move 0.5");Assert(s.view.snap.move==0.5);
+    Command(s,v,out,"rotate 45");Assert(s.view.snap.rotate==45.0);
+    Command(s,v,out,"scale 0.25");Assert(s.view.snap.scale==0.25);
+    Assert(!editor.Busy(s) && s.p.scene.history.Len()==1 && s.p.game.history.Len()==1);
+    Click(s,v,"node7",0);Click(s,v,"node9",CTRL);
+    AssertEq(editor.SelectedIds(s).Join(","),"7,9");AssertEq(s.id,"9");
+}
+fn Near(actual:float64,want:float64){
+    if(Math.Abs(actual-want)>0.00011){Panic("Got "+ToString(actual)+" expected "+ToString(want));}
+}
+fn Pose(n:scene.Item,base:scene.Item,dy:float64,turn:float64,scale:float64,display:bool){
+    var offset=0.0;
+    if(display && base.actor==1){offset=0.65;}
+    Near(n.px,base.px);Near(n.py,base.py+dy+offset);Near(n.pz,base.pz);
+    Near(n.sx,scale*base.sx);Near(n.sy,scale*base.sy);Near(n.sz,scale*base.sz);
+    let yaw=ParseF64(base.yaw)+turn;
+    Near(n.s,Math.Sin(yaw));Near(n.c,Math.Cos(yaw));
+}
+fn Check(s:editor.State,original:string,dy:float64,turn:float64,scale:float64,committed:bool){
+    let d=s.p.scene;
+    AssertEq(editor.SelectedIds(s).Join(","),"7,9");AssertEq(s.id,"9");
+    AssertEq(src.Row(d.text,"2"),src.Row(original,"2"));
+    var i:int32=0;
+    while(i<s.shapes.Len()){
+        let n=s.shapes.Get(i);
+        let base=scene.Decode(src.Row(original,n.id));
+        if(n.id=="2"){Pose(n,base,0.0,0.0,1.0,true);}
+        else{
+            Pose(n,base,dy,turn,scale,true);
+            if(committed){Pose(scene.Decode(src.Row(d.text,n.id)),base,dy,turn,scale,false);}
+        }
+        i+=1;
+    }
+    if(committed){Assert(project.Dirty(d) && d.index==1 && d.history.Len()==2);}
+    else{Assert(!project.Dirty(d) && d.index==0 && d.text==original);}
+}
+fn Idle(s:editor.State,v:gui.Ui){
+    Assert(!s.view.drag && !s.box.active && !v.host.drag_samples && Ptr.CallI64(User("GetCapture"))==0);
+}
+fn Begin(s:editor.State,v:gui.Ui,x:int64,y:int64,axis:int64,mods:int64){
+    Idle(s,v);
+    // Drain WM_CHAR translated from the tool key before acquiring capture.
+    var i:int32=0;
+    while(v.key!=0 && i<40){Pump(s,v);i+=1;}
+    Assert(v.key==0 && s.view.id=="9" && scene.PickAxis(s.view,x,y)==axis);
+    Send(s,v,513,1,x+y*65536,mods);
+    Assert(s.view.drag && s.view.axis==axis && !s.box.active && v.host.drag_samples);
+}
+fn Sample(s:editor.State,v:gui.Ui,x:int64,y:int64,mods:int64){
+    Send(s,v,512,1,x+y*65536,mods);
+    Assert(s.view.drag && v.host.x==x && v.host.y==y);
+}
+fn Release(s:editor.State,v:gui.Ui,x:int64,y:int64,mods:int64){
+    Send(s,v,514,0,x+y*65536,mods);
+    Idle(s,v);
+}
+fn Undo(s:editor.State,v:gui.Ui,original:string){
+    AssertEq(project.Read(s.p.scene.path),original);
+    Key(s,v,90,CTRL);Check(s,original,0.0,0.0,1.0,false);
+}
+fn MoveGroup(s:editor.State,v:gui.Ui,out:string,original:string){
+    Key(s,v,87,0);
+    let nav=s.view;
+    AssertEq(nav.tool,"Move");
+    // Ctrl + a stationary center click is still a membership toggle.
+    Begin(s,v,nav.cx,nav.cy,0,CTRL);Release(s,v,nav.cx,nav.cy,CTRL);
+    AssertEq(editor.SelectedIds(s).Join(","),"7");
+    Click(s,v,"node9",CTRL);Check(s,original,0.0,0.0,1.0,false);
+    let x=nav.cx;let y=nav.cy-75;
+    let pixels=Math.Round(0.37*nav.up*nav.units) as int64;
+    let free=(pixels as float64)/(nav.up*nav.units);
+    let end=y-pixels;
+    // Tiny Ctrl travel must not create a document history entry.
+    Begin(s,v,x,y,2,0);
+    Sample(s,v,x,y-5,CTRL);Release(s,v,x,y-5,CTRL);
+    Check(s,original,0.0,0.0,1.0,false);AssertEq(s.p.scene.history.Len(),1);
+    // Switch modifier state mid-gesture and observe the source-based preview.
+    Begin(s,v,x,y,2,0);
+    Sample(s,v,x,end,0);Check(s,original,free,0.0,1.0,false);
+    Sample(s,v,x,end-1,CTRL);Check(s,original,0.5,0.0,1.0,false);
+    Key(s,v,27,0);Idle(s,v);
+    Check(s,original,0.0,0.0,1.0,false);AssertEq(s.p.scene.history.Len(),1);
+    Shot(s,v,out,"cancel");
+    Begin(s,v,x,y,2,CTRL);
+    Sample(s,v,x,end,CTRL);Check(s,original,0.5,0.0,1.0,false);
+    let follower=s.shapes.Get(0);
+    let pt=scene.Project(nav.camera,follower.px,follower.py,follower.pz);
+    Io.Println("Follower "+ToString(pt.x)+" "+ToString(pt.y));
+    Shot(s,v,out,"increment");
+    Release(s,v,x,end,CTRL);Check(s,original,0.5,0.0,1.0,true);
+    Shot(s,v,out,"commit");
+    Undo(s,v,original);
+    // Last modifier wins even if the mouse has not moved since the preview.
+    Begin(s,v,x,y,2,0);
+    Sample(s,v,x,end,CTRL);Check(s,original,0.5,0.0,1.0,false);
+    Release(s,v,x,end,0);Check(s,original,free,0.0,1.0,true);
+    Undo(s,v,original);
+    Key(s,v,220,0);Assert(nav.snap.enabled);
+    Begin(s,v,x,y,2,0);
+    Sample(s,v,x,end,CTRL);Check(s,original,free,0.0,1.0,false);
+    Sample(s,v,x,end-1,0);Check(s,original,0.31,0.0,1.0,false);
+    Shot(s,v,out,"automatic");
+    Release(s,v,x,end,0);Check(s,original,0.31,0.0,1.0,true);
+    Undo(s,v,original);
+    Click(s,v,"SnapToggle",0);Assert(!nav.snap.enabled);
+    Click(s,v,"Projection",0);Assert(nav.perspective);
+    let px=nav.cx;let py=nav.cy-64;
+    let dest=py-(Math.Round(0.37*nav.up*nav.units) as int64);
+    Begin(s,v,px,py,2,0);
+    Sample(s,v,px,dest,CTRL);Check(s,original,0.5,0.0,1.0,false);
+    Shot(s,v,out,"perspective");
+    Release(s,v,px,dest,CTRL);Check(s,original,0.5,0.0,1.0,true);
+    Undo(s,v,original);
+}
+fn RotateScale(s:editor.State,v:gui.Ui,original:string,code:int64,dx:float64,turn:float64,scale:float64){
+    Key(s,v,code,0);
+    let nav=s.view;
+    let x=nav.cx;let y=nav.cy;
+    let dest=x+(Math.Round(dx*nav.units) as int64);
+    Begin(s,v,x,y,0,0);
+    Sample(s,v,dest,y,CTRL);Check(s,original,0.0,turn,scale,false);
+    Key(s,v,27,0);Idle(s,v);Check(s,original,0.0,0.0,1.0,false);
+    Begin(s,v,x,y,0,0);
+    Sample(s,v,dest,y,CTRL);Release(s,v,dest,y,CTRL);
+    Check(s,original,0.0,turn,scale,true);Undo(s,v,original);
+}
+fn Aligned(s:editor.State){
+    let d=s.p.scene;
+    let a=scene.Decode(src.Row(d.text,"7"));
+    let b=scene.Decode(src.Row(d.text,"9"));
+    Near(a.px,-2.5);Near(a.py,0.5);Near(a.pz,0.0);
+    Near(b.px,0.0);Near(b.py,0.0);Near(b.pz,-0.5);
+    AssertEq(b.actor,1);Near(s.shapes.Get(2).py,0.65);
+}
+fn PushGroup(s:editor.State,v:gui.Ui,out:string,original:string){
+    let d=s.p.scene;
+    Command(s,v,out,"push x");
+    let a=scene.Decode(src.Row(d.text,"7"));
+    let b=scene.Decode(src.Row(d.text,"9"));
+    Near(a.px,-2.5);Near(a.py,0.63);Near(a.pz,0.08);
+    Near(b.px,0.0);Near(b.py,0.19);Near(b.pz,-0.34);
+    AssertEq(d.index,1);Undo(s,v,original);
+    Command(s,v,out,"push all");Aligned(s);
+    let pushed=d.text;
+    Undo(s,v,original);
+    Key(s,v,220,CTRL);AssertEq(d.text,pushed);Aligned(s);
+    Key(s,v,220,CTRL);Assert(d.text==pushed && d.history.Len()==2 && d.index==1);
+    Undo(s,v,original);
+    Key(s,v,89,CTRL);AssertEq(d.text,pushed);AssertEq(project.Read(d.path),original);
+    Key(s,v,83,CTRL);Assert(!project.Dirty(d) && project.Read(d.path)==pushed);
+    Shot(s,v,out,"push");
+}
+fn main(){
+    let args=host.Args();
+    Assert(args.Len()==4 && host.Safe(args.Get(0)+"/.editor-disposable"));
+    let p=project.Open(args.Get(0),args.Get(1));
+    let out=args.Get(2);let step=args.Get(3);let original=p.scene.text;
+    Assert(p.gameplay && p.demo=="demo3d" && src.Rows(original).Len()==3);
+    let v=gui.window("BlackEngine Editor / Scene snapping QA",1984,1180);
+    Assert(gui.typeface(v,"BlackEngine Sans"));
+    let s=editor.Model(p);
+    editor.Classic(s);editor.ProjectView(s);Pump(s,v);editor.Draw(s,v);
+    Assert(v.width>=1920 && v.height>=1080);
+    if(step=="edit"){focus.WaitForDrag(s,v);}
+    Click(s,v,"Projection",0);Assert(!s.view.perspective);
+    Assert(!s.game && !s.zh && s.shapes.Len()==3 && s.slots==1);
+    if(step=="edit"){
+        Controls(s,v,out);
+        MoveGroup(s,v,out,original);
+        RotateScale(s,v,original,69,0.56,0.7853981633974483,1.0);
+        RotateScale(s,v,original,82,0.42,0.0,1.5);
+        PushGroup(s,v,out,original);
+    }else{
+        AssertEq(step,"reopen");Defaults(s);Aligned(s);
+        Assert(p.scene.history.Len()==1 && p.scene.index==0);
+    }
+    Assert(!editor.Busy(s) && !p.scene.conflict && p.game.history.Len()==1);
+    editor.Shutdown(s);gui.shutdown(v);
+    Io.Println("Snapping HWND PASS "+step);
+}

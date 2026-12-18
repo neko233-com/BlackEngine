@@ -1,0 +1,353 @@
+// URP pipeline: preset validation, explicit rejects, depth/shadow independence,
+// minimum software path vs reference, deterministic double runs, full GPU path
+// vs engine_frame baseline, camera-stack entry, PNG output. Vulkan guarded.
+
+import "../src/render/UrpPipeline.wang" as urp;
+import "../src/render/EngineFrame.wang" as ef;
+import "../src/render/CameraStack.wang" as camera_stack;
+import "../src/graphics/Vulkan.wang" as vk;
+import "../src/core/Scene.wang" as scene;
+import "../src/core/Bmath.wang" as bmath;
+import "../src/core/Image.wang" as image;
+import fs;
+
+@Version("1")
+
+fn CubeScene() -> scene.Scene {
+    let sc = scene.SceneNew();
+    let red = scene.EntityNew(1, "cube_red", scene.MeshCube(), scene.MatSolid(image.PackRgb(220, 48, 48)));
+    red.transform.position = bmath.V3(-0.8, 0.0, 0.0);
+    red.transform.scale = bmath.V3(0.6, 0.6, 0.6);
+    let blue = scene.EntityNew(2, "cube_blue", scene.MeshCube(), scene.MatSolid(image.PackRgb(48, 48, 220)));
+    blue.transform.position = bmath.V3(0.8, 0.0, 0.0);
+    blue.transform.scale = bmath.V3(0.6, 0.6, 0.6);
+    scene.SceneAdd(sc, red);
+    scene.SceneAdd(sc, blue);
+    sc.light.dir = bmath.V3Norm(bmath.V3(-0.4, -1.0, -0.2));
+    sc.light.intensity = 1.0;
+    sc.light.casts_shadow = false;
+    sc.ambient = 0.25;
+    return sc;
+}
+
+fn SamePixels(a: image.Image, b: image.Image) -> bool {
+    if a.w != b.w || a.h != b.h {
+        return false;
+    }
+    var i: int64 = 0;
+    while i < a.w * a.h * 3 {
+        if a.rgb.Get(i as int32) != b.rgb.Get(i as int32) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+@test("presets validate; only default takes the engine_frame path")
+fn PresetsValidate() {
+    let m = urp.MinimumAsset();
+    AssertEq(urp.UrpValidate(m), "");
+    AssertEq(urp.UrpFullPath(m), false);
+    AssertEq(m.width, 64);
+    AssertEq(m.height, 48);
+    AssertEq(m.tonemap, true);
+    AssertEq(m.post_volume, false);
+    let d = urp.DefaultAsset();
+    AssertEq(urp.UrpValidate(d), "");
+    AssertEq(urp.UrpFullPath(d), true);
+    AssertEq(d.post_volume, true);
+    AssertEq(d.volume.tonemap, true);
+    AssertEq(d.stack.entries.Len(), 1);
+    Io.Println("presets: min=" + ToString(m.width) + "x" + ToString(m.height)
+        + " tonemap=" + ToString(m.tonemap) + " full_path=" + ToString(urp.UrpFullPath(d)));
+}
+
+@test("unsupported combinations and bad parameters are rejected explicitly")
+fn Rejects() {
+    let a = urp.MinimumAsset();
+    a.post_volume = true; // tonemap flag still true -> conflict
+    let e1 = urp.UrpValidate(a);
+    AssertEq(e1, "urp_pipeline: post_volume owns tonemap/bloom/vignette; standalone flags must be false");
+    let f1 = urp.RenderUrp(a, CubeScene(), scene.CameraDefault(), urp.UrpScratchNew(a), "");
+    AssertEq(f1.ok, false);
+    AssertEq(f1.error, e1);
+
+    let b = urp.MinimumAsset();
+    b.tonemap = false;
+    b.bloom = true;
+    let e2 = urp.UrpValidate(b);
+    AssertEq(e2, "urp_pipeline: bloom/vignette require post_volume=true");
+    Io.Println("bloom_solo: " + e2);
+
+    let c = urp.MinimumAsset();
+    c.width = 0;
+    let e3 = urp.UrpValidate(c);
+    AssertEq(e3, "urp_pipeline: render size must be > 0");
+    Io.Println("bad_size: " + e3);
+
+    let d = urp.DefaultAsset();
+    d.volume.brightness = 999;
+    let e4 = urp.UrpValidate(d);
+    Assert(e4 != "");
+    Io.Println("bad_volume: " + e4);
+
+    let g = urp.MinimumAsset();
+    g.stack = camera_stack.StackNew("empty");
+    let e5 = urp.UrpValidate(g);
+    AssertEq(e5, "camera_stack: camera stack supports 1..4 entries, got 0");
+    Io.Println("empty_stack: " + e5);
+
+    let h = urp.MinimumAsset();
+    let wrong = urp.MinimumAsset();
+    wrong.width = 32;
+    let f2 = urp.RenderUrp(h, CubeScene(), scene.CameraDefault(), urp.UrpScratchNew(wrong), "");
+    AssertEq(f2.ok, false);
+    AssertEq(f2.error, "urp_pipeline: scratch dimensions do not match asset render scale");
+    Io.Println("scratch_mismatch: " + f2.error);
+
+    Io.Println("volume_conflict: " + e1);
+}
+
+@test("depth and shadow are independent legal combinations")
+fn DepthShadowIndependent() {
+    let depth_only = urp.DefaultAsset();
+    depth_only.shadow = false;
+    AssertEq(urp.UrpValidate(depth_only), "");
+    AssertEq(urp.UrpFullPath(depth_only), false);
+    let shadow_only = urp.DefaultAsset();
+    shadow_only.depth = false;
+    AssertEq(urp.UrpValidate(shadow_only), "");
+    AssertEq(urp.UrpFullPath(shadow_only), false);
+    let neither = urp.DefaultAsset();
+    neither.depth = false;
+    neither.shadow = false;
+    AssertEq(urp.UrpValidate(neither), "");
+    Io.Println("legal: depth_only/shadow_only/neither all validate; full="
+        + ToString(urp.UrpFullPath(urp.DefaultAsset())));
+
+    if !vk.Linked() {
+        return;
+    }
+    let sc = CubeScene();
+    let cam = scene.CameraDefault();
+    let s1 = urp.UrpScratchNew(depth_only);
+    let f1 = urp.RenderUrp(depth_only, sc, cam, s1, "");
+    Assert(f1.ok);
+    AssertEq(f1.path, "software");
+    AssertEq(f1.depth, true);
+    AssertEq(f1.shadow, false);
+    Assert(f1.depth_diff_pixels >= 0);
+    AssertEq(f1.shadow_lit, 0);
+    let s2 = urp.UrpScratchNew(shadow_only);
+    let f2 = urp.RenderUrp(shadow_only, sc, cam, s2, "");
+    Assert(f2.ok);
+    AssertEq(f2.path, "software");
+    AssertEq(f2.depth, false);
+    AssertEq(f2.shadow, true);
+    AssertEq(f2.depth_diff_pixels, 0);
+    Assert(f2.shadow_lit > 0);
+    Io.Println("independent: depth_diff=" + ToString(f1.depth_diff_pixels)
+        + " shadow_lit=" + ToString(f2.shadow_lit)
+        + " shadow_dark=" + ToString(f2.shadow_occluded));
+}
+
+@test("minimum path scene+tonemap matches raw scene Reinhard exactly")
+fn MinimumMatchesTonemap() {
+    let raw_asset = urp.MinimumAsset();
+    raw_asset.tonemap = false;
+    let tm_asset = urp.MinimumAsset();
+    let sc = CubeScene();
+    let cam = scene.CameraDefault();
+    let raw = urp.RenderUrp(raw_asset, sc, cam, urp.UrpScratchNew(raw_asset), "");
+    let tm = urp.RenderUrp(tm_asset, sc, cam, urp.UrpScratchNew(tm_asset), "");
+    Assert(raw.ok);
+    Assert(tm.ok);
+    Assert(raw.scene_pixels > 0);
+    AssertEq(raw.scene_pixels, tm.scene_pixels);
+    Assert(tm.post_nonblack > 0);
+    Assert(tm.final_nonblack > 0);
+    Assert(tm.final_hash != 0);
+    Assert(tm.final_hash != raw.final_hash);
+    AssertEq(tm.stack_drawn, 1);
+    AssertEq(tm.stack_blit_pixels, 64 * 48);
+    AssertEq(tm.depth, false);
+    AssertEq(tm.shadow, false);
+    AssertEq(tm.ui, false);
+    var i: int64 = 0;
+    while i < 64 * 48 * 3 {
+        let v = raw.final_img.rgb.Get(i as int32);
+        let t = tm.final_img.rgb.Get(i as int32);
+        AssertEq(t, (v * 255) / (v + 255));
+        i += 1;
+    }
+    Io.Println("minimum: scene=" + ToString(tm.scene_pixels)
+        + " post_nb=" + ToString(tm.post_nonblack)
+        + " final_nb=" + ToString(tm.final_nonblack)
+        + " raw_hash=" + ToString(raw.final_hash)
+        + " tonemap_hash=" + ToString(tm.final_hash));
+}
+@test("minimum path double run is bit identical")
+fn MinimumDeterministic() {
+    let a = urp.MinimumAsset();
+    let b = urp.MinimumAsset();
+    let sc = CubeScene();
+    let cam = scene.CameraDefault();
+    let f1 = urp.RenderUrp(a, sc, cam, urp.UrpScratchNew(a), "");
+    let f2 = urp.RenderUrp(b, sc, cam, urp.UrpScratchNew(b), "");
+    Assert(f1.ok);
+    Assert(f2.ok);
+    AssertEq(f1.final_hash, f2.final_hash);
+    AssertEq(f1.final_nonblack, f2.final_nonblack);
+    AssertEq(f1.scene_pixels, f2.scene_pixels);
+    AssertEq(f1.post_nonblack, f2.post_nonblack);
+    Assert(SamePixels(f1.final_img, f2.final_img));
+    Io.Println("minimum determinism: hash1=" + ToString(f1.final_hash)
+        + " hash2=" + ToString(f2.final_hash)
+        + " nonblack=" + ToString(f1.final_nonblack));
+}
+
+@test("minimum path writes a PNG with valid signature")
+fn MinimumPng() {
+    fs.mkdir_all("build/shots");
+    let path = "build/shots/urp-minimum.png";
+    let asset = urp.MinimumAsset();
+    let f = urp.RenderUrp(asset, CubeScene(), scene.CameraDefault(), urp.UrpScratchNew(asset), path);
+    Assert(f.ok);
+    Assert(f.final_nonblack > 0);
+    AssertEq(Fs.Exists(path), true);
+    let bytes = fs.read_bytes(path);
+    Assert(bytes.StartsWith("89504e47"));
+    Io.Println("minimum png: path=" + path + " bytes=" + ToString(bytes.Len())
+        + " nonblack=" + ToString(f.final_nonblack) + " hash=" + ToString(f.final_hash));
+}
+
+@test("camera stack entry viewport clips the composited frame")
+fn StackEntryViewport() {
+    let asset = urp.MinimumAsset();
+    let e = asset.stack.entries.Get(0 as int32);
+    e.viewport = camera_stack.ViewportQuad(0.0, 0.0, 0.5, 0.5);
+    let f = urp.RenderUrp(asset, CubeScene(), scene.CameraDefault(), urp.UrpScratchNew(asset), "");
+    Assert(f.ok);
+    AssertEq(f.stack_drawn, 1);
+    AssertEq(f.stack_blit_pixels, 32 * 24);
+    AssertEq(image.GetPixel(f.final_img, 63, 0), 0); // outside viewport stays black
+    AssertEq(image.GetPixel(f.final_img, 63, 47), 0);
+    Assert(f.final_nonblack > 0);
+    Assert(f.final_nonblack <= 32 * 24);
+    Io.Println("stack entry: blit_px=" + ToString(f.stack_blit_pixels)
+        + " nonblack=" + ToString(f.final_nonblack)
+        + " outside=" + ToString(image.GetPixel(f.final_img, 63, 0))
+        + " hash=" + ToString(f.final_hash));
+}
+
+@test("scratch reused across two assets with different tonemap settings")
+fn ScratchReuse() {
+    let a = urp.MinimumAsset();
+    let b = urp.MinimumAsset();
+    b.tonemap = false;
+    let scratch = urp.UrpScratchNew(a);
+    let sc = CubeScene();
+    let cam = scene.CameraDefault();
+    let f1 = urp.RenderUrp(a, sc, cam, scratch, "");
+    let f2 = urp.RenderUrp(b, sc, cam, scratch, "");
+    Assert(f1.ok);
+    Assert(f2.ok);
+    Assert(f1.final_hash != f2.final_hash);
+    Assert(f1.final_nonblack > 0);
+    Assert(f2.final_nonblack > 0);
+    Io.Println("scratch reuse: tonemap_hash=" + ToString(f1.final_hash)
+        + " raw_hash=" + ToString(f2.final_hash)
+        + " nb=" + ToString(f1.final_nonblack) + "/" + ToString(f2.final_nonblack));
+}
+
+@test("full feature path runs every pass and records statistics")
+fn FullFeaturePath() {
+    if !vk.Linked() {
+        return;
+    }
+    let asset = urp.DefaultAsset();
+    let scratch = urp.UrpScratchNew(asset);
+    let f = urp.RenderUrp(asset, CubeScene(), scene.CameraDefault(), scratch, "");
+    Assert(f.ok);
+    AssertEq(f.error, "");
+    AssertEq(f.path, "full");
+    Assert(f.scene_pixels > 0);
+    AssertEq(f.depth_diff_pixels, 0);
+    Assert(f.shadow_lit > 0);
+    Assert(f.shadow_occluded > 0);
+    AssertEq(f.shadow_max_diff, 0);
+    Assert(f.bloom_bright_px > 0);
+    Assert(f.ui_quads > 0);
+    AssertEq(f.ui_mismatch, 0);
+    AssertEq(f.stack_drawn, 1);
+    Assert(f.final_nonblack > 0);
+    Assert(f.final_hash != 0);
+    AssertEq(f.tonemap, true);
+    Io.Println(urp.UrpDescribe(f));
+}
+
+@test("full feature path double run is bit identical")
+fn FullDeterministic() {
+    if !vk.Linked() {
+        return;
+    }
+    let a = urp.DefaultAsset();
+    let b = urp.DefaultAsset();
+    let sc = CubeScene();
+    let cam = scene.CameraDefault();
+    let f1 = urp.RenderUrp(a, sc, cam, urp.UrpScratchNew(a), "");
+    let f2 = urp.RenderUrp(b, sc, cam, urp.UrpScratchNew(b), "");
+    Assert(f1.ok);
+    Assert(f2.ok);
+    AssertEq(f1.final_hash, f2.final_hash);
+    AssertEq(f1.final_nonblack, f2.final_nonblack);
+    AssertEq(f1.scene_pixels, f2.scene_pixels);
+    AssertEq(f1.bloom_bright_px, f2.bloom_bright_px);
+    Assert(SamePixels(f1.final_img, f2.final_img));
+    Io.Println("full determinism: hash1=" + ToString(f1.final_hash)
+        + " hash2=" + ToString(f2.final_hash)
+        + " nonblack=" + ToString(f1.final_nonblack)
+        + " bright_px=" + ToString(f1.bloom_bright_px));
+}
+
+@test("full path equals engine_frame baseline when volume post is identity")
+fn FullMatchesEngineFrame() {
+    if !vk.Linked() {
+        return;
+    }
+    let asset = urp.DefaultAsset();
+    asset.volume.bloom_strength = 0;
+    asset.volume.vignette_strength = 0;
+    Assert(urp.UrpFullPath(asset));
+    let sc = CubeScene();
+    let cam = scene.CameraDefault();
+    let f = urp.RenderUrp(asset, sc, cam, urp.UrpScratchNew(asset), "");
+    let base = ef.EngineFrame(sc, cam, 64, 48, "");
+    Assert(f.ok);
+    Assert(base.ok);
+    AssertEq(f.final_hash, base.final_hash);
+    AssertEq(f.final_nonblack, base.final_nonblack);
+    Assert(SamePixels(f.final_img, base.final_img));
+    Io.Println("full baseline: urp_hash=" + ToString(f.final_hash)
+        + " ef_hash=" + ToString(base.final_hash)
+        + " nonblack=" + ToString(f.final_nonblack));
+}
+
+@test("full feature path writes a PNG with valid signature")
+fn FullPng() {
+    if !vk.Linked() {
+        return;
+    }
+    fs.mkdir_all("build/shots");
+    let path = "build/shots/urp-full.png";
+    let asset = urp.DefaultAsset();
+    let f = urp.RenderUrp(asset, CubeScene(), scene.CameraDefault(), urp.UrpScratchNew(asset), path);
+    Assert(f.ok);
+    Assert(f.final_nonblack > 0);
+    AssertEq(Fs.Exists(path), true);
+    let bytes = fs.read_bytes(path);
+    Assert(bytes.StartsWith("89504e47"));
+    Io.Println("full png: path=" + path + " bytes=" + ToString(bytes.Len())
+        + " nonblack=" + ToString(f.final_nonblack) + " hash=" + ToString(f.final_hash));
+}

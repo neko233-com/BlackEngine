@@ -198,7 +198,7 @@ try {
 
 ### 资源包元数据
 
-`src/tools/package_manager.wang` 读写资源清单和锁文件统一走 Wang 的 `fs` 包；Windows 原生编译需使用已接通 `Json.Has` 嵌套路径和 `Json.Remove` 的 CLI（修改 AOT 运行时后先重建 runtime 对象及 CLI）。复验命令：`wang test tests/package_manager.test.wang` 和同一命令加 `--native`。两端各 8 项通过，覆盖磁盘重读，不含 git clone、下载或跨包依赖解析。
+`src/tools/PackageManager.wang` 读写资源清单和锁文件统一走 Wang 的 `fs` 包；Windows 原生编译需使用已接通 `Json.Has` 嵌套路径和 `Json.Remove` 的 CLI（修改 AOT 运行时后先重建 runtime 对象及 CLI）。复验命令：`wang test tests/PackageManager.test.wang` 和同一命令加 `--native`。两端各 8 项通过，覆盖磁盘重读，不含 git clone、下载或跨包依赖解析。
 
 本轮双层包校验见[材质验证](material-layers.md)。单图历史对照：`tools/verify-player-texture.ps1 -Installed` 从示例重烘焙，与 PE、安装目录 EXE、APK、iOS 源包和 Web 比对，BTX1 均为 268 字节，SHA-256 为 `0BA9FBBCF04BD11304FF6BD04ED24EEAA0DED93504222FDAC2DA2A811321A336`。这项验证只证明打包字节一致，不代表 Swift/Metal 已编译。
 

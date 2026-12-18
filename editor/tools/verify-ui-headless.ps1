@@ -176,17 +176,17 @@ try {
     & "$PSScriptRoot/stage-canvas.ps1" -Destination $out
     foreach($d in 'app/src','gui/src','profile'){[void][IO.Directory]::CreateDirectory("$out/$d")}
     foreach($file in Get-ChildItem -LiteralPath "$root/src" -File -Filter '*.wang'){
-        if($file.Name -notin 'main.wang','pointer.wang','view_projection.wang','layout_dialog.wang'){Copy-Plain $file.FullName "$app/src/$($file.Name)"}
+        if($file.Name -notin 'main.wang','Pointer.wang','ViewProjection.wang','LayoutDialog.wang'){Copy-Plain $file.FullName "$app/src/$($file.Name)"}
     }
-    Copy-Plain "$root/tests/headless/replay.wang" "$app/src/main.wang"
-    Copy-Plain "$root/tests/headless/view_projection.wang" "$app/src/view_projection.wang"
-    Copy-Plain "$root/tests/headless/pointer.wang" "$app/src/pointer.wang"
-    Copy-Plain "$root/tests/headless/layout_dialog.wang" "$app/src/layout_dialog.wang"
+    Copy-Plain "$root/tests/headless/Replay.wang" "$app/src/main.wang"
+    Copy-Plain "$root/tests/headless/ViewProjection.wang" "$app/src/ViewProjection.wang"
+    Copy-Plain "$root/tests/headless/Pointer.wang" "$app/src/Pointer.wang"
+    Copy-Plain "$root/tests/headless/LayoutDialog.wang" "$app/src/LayoutDialog.wang"
     $guiRoot=Get-BeGuiRoot
     foreach($unit in 'gui','viewport','retained','events','tracks','virtual_list','text_flow','dock'){
         Copy-Plain "$guiRoot/src/$unit.wang" "$out/gui/src/$unit.wang"
     }
-    Copy-Plain "$root/tests/headless/backend.wang" "$out/gui/src/windows.wang"
+    Copy-Plain "$root/tests/headless/Backend.wang" "$out/gui/src/windows.wang"
     Copy-Plain "$guiRoot/wang.toml" "$out/gui/wang.toml"
     $manifest=Get-Content -Raw -LiteralPath "$root/wang.toml"
     if(($manifest+(Get-Content -Raw "$out/gui/wang.toml")) -match '(?m)^\s*\[build'){throw 'Review lifecycle hooks first'}

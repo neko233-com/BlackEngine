@@ -1,0 +1,212 @@
+// BlackEngine UI demo — Unity Inspector-style panel, 200+ controls on screen,
+// merged-batch draw call + dirty-flag benchmarks, PNG dump.
+//
+// Run (native AOT, the UI baseline target):
+//   wang build-bin src/DemoUi.wang --backend native --no-plugins -o build/demo-ui
+//   .\build\demo-ui\blackengine.exe
+//
+// Pure-Wang, no host FFI. Timestamps via os.now_ms.
+
+import "core/Image.wang" as image;
+import "core/ImageIo.wang" as image_io;
+import "core/Bmath.wang" as bmath;
+import "ui/Widgets.wang" as widgets;
+import "ui/Event.wang" as event;
+import "ui/Batch.wang" as batch;
+import "ui/Text.wang" as text;
+import os;
+import fs;
+
+@Version("1")
+
+fn Pack(r: int64, g: int64, b: int64) -> int64 {
+    return image.PackRgb(r, g, b);
+}
+
+fn Rect(x: float64, y: float64, w: float64, h: float64) -> bmath.Rect {
+    return new bmath.Rect { x: x, y: y, w: w, h: h };
+}
+
+fn IntToText(v: int64) -> string {
+    let digits = "0123456789";
+    var x = v;
+    if x < 0 {
+        x = 0;
+    }
+    if x == 0 {
+        return "0";
+    }
+    var parts: List<int64> = List.New();
+    while x > 0 {
+        parts.Push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    var k = parts.Len() - 1;
+    while k >= 0 {
+        out = out + digits.Substr(parts.Get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
+
+// Inspector-style widget scene: title bar, tool buttons, progress bar, list
+// rows, and a right-side details panel. `rows` list entries on the left.
+fn BuildScene(rows: int64) -> List<widgets.Widget> {
+    var ws: List<widgets.Widget> = List.New();
+    var id: int64 = 0;
+
+    // Full-screen background.
+    ws.Push(widgets.WidgetImage(id, Rect(0.0, 0.0, 640.0, 360.0), Pack(16, 17, 22)));
+    id += 1;
+
+    // Title bar.
+    ws.Push(widgets.WidgetImage(id, Rect(0.0, 0.0, 640.0, 26.0), Pack(30, 32, 42)));
+    id += 1;
+    ws.Push(widgets.WidgetText(id, Rect(12.0, 4.0, 260.0, 18.0), Pack(235, 235, 235), "BlackEngine Inspector"));
+    id += 1;
+
+    // Tool row buttons (with labels).
+    ws.Push(widgets.WidgetButton(id, Rect(12.0, 34.0, 84.0, 24.0), Pack(46, 120, 60), "Play"));
+    id += 1;
+    ws.Push(widgets.WidgetButton(id, Rect(104.0, 34.0, 84.0, 24.0), Pack(70, 72, 84), "Save"));
+    id += 1;
+    ws.Push(widgets.WidgetButton(id, Rect(196.0, 34.0, 96.0, 24.0), Pack(70, 72, 84), "Settings"));
+    id += 1;
+
+    // Progress bar: label + track + fill.
+    ws.Push(widgets.WidgetText(id, Rect(12.0, 66.0, 200.0, 12.0), Pack(200, 202, 210), "Compile 62%"));
+    id += 1;
+    ws.Push(widgets.WidgetImage(id, Rect(12.0, 80.0, 380.0, 12.0), Pack(28, 29, 36)));
+    id += 1;
+    ws.Push(widgets.WidgetImage(id, Rect(12.0, 80.0, 236.0, 12.0), Pack(70, 130, 190)));
+    id += 1;
+
+    // Left list header + rows.
+    ws.Push(widgets.WidgetText(id, Rect(12.0, 102.0, 200.0, 12.0), Pack(150, 152, 164), "Hierarchy"));
+    id += 1;
+    var y: float64 = 116.0;
+    var i: int64 = 0;
+    while i < rows {
+        var body = Pack(34, 35, 43);
+        if i % 2 == 0 {
+            body = Pack(40, 41, 50);
+        }
+        var label = "row ";
+        if i < 10 {
+            label = label + "0";
+        }
+        label = label + IntToText(i);
+        ws.Push(widgets.WidgetImage(id, Rect(12.0, y, 380.0, 15.0), body));
+        id += 1;
+        ws.Push(widgets.WidgetText(id, Rect(20.0, y + 3.0, 300.0, 12.0), Pack(200, 202, 210), label));
+        id += 1;
+        y = y + 16.0;
+        i += 1;
+    }
+
+    // Right details panel.
+    ws.Push(widgets.WidgetImage(id, Rect(408.0, 34.0, 220.0, 312.0), Pack(38, 39, 48)));
+    id += 1;
+    ws.Push(widgets.WidgetText(id, Rect(418.0, 42.0, 200.0, 14.0), Pack(235, 235, 235), "Details"));
+    id += 1;
+    var detail_y: float64 = 66.0;
+    var d: int64 = 0;
+    while d < 5 {
+        var line = "prop ";
+        line = line + IntToText(d);
+        ws.Push(widgets.WidgetText(id, Rect(418.0, detail_y, 200.0, 12.0), Pack(190, 192, 200), line));
+        id += 1;
+        detail_y = detail_y + 22.0;
+        d += 1;
+    }
+    return ws;
+}
+
+fn CountText(ws: List<widgets.Widget>) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while i < ws.Len() {
+        if ws.Get(i as int32).text.Len() > 0 {
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+fn BenchBatch(n: int64, img: image.Image) {
+    let ws = BuildScene(n);
+    let b = batch.BatchNew();
+    let count = ws.Len();
+    let ptr = event.PointerNew(0, 0, false, false, false);
+
+    let t0 = os.now_ms();
+    let calls = widgets.WidgetsDraw(b, img, ws, ptr);
+    let t1 = os.now_ms();
+    let cached = batch.BatchFlush(b, img);
+    let t2 = os.now_ms();
+
+    let text_widgets = CountText(ws);
+    let naive = count + text_widgets;
+    var ratio = 0.0;
+    if calls > 0 {
+        ratio = naive as float64 / calls as float64;
+    }
+    Io.Println("batch N={n}: controls={count} geom_calls={b.geom_calls} text_calls={b.text_calls} total_calls={calls} text_widgets={text_widgets} cached_calls={cached} rebuild_ms={t1 - t0} dirty_ms={t2 - t1} naive_calls={naive} merge_ratio={ratio}");
+}
+
+fn BenchScreen(w: int64, h: int64, rows: int64) {
+    let img = image.ImageNew(w, h);
+    let ws = BuildScene(rows);
+    let b = batch.BatchNew();
+    let ptr = event.PointerNew(0, 0, false, false, false);
+    image.Clear(img, 16, 17, 22);
+    let t0 = os.now_ms();
+    let qcalls = widgets.WidgetsDraw(b, img, ws, ptr);
+    let t1 = os.now_ms();
+    Io.Println("screen {w}x{h}: total_ms={t1 - t0} controls={rows} geom={b.geom_calls} text={b.text_calls} total={qcalls}");
+}
+
+// Count pixels inside [x0,y0,x1,y1] that differ from the given background color.
+fn CountNonbg(img: image.Image, x0: int64, y0: int64, x1: int64, y1: int64, r: int64, g: int64, b: int64) -> int64 {
+    let buf = img.rgb;
+    var count: int64 = 0;
+    var y: int64 = y0;
+    while y < y1 {
+        var x: int64 = x0;
+        while x < x1 {
+            let pb = (y * img.w + x) * 3;
+            if buf.Get(pb as int32) != r || buf.Get((pb + 1) as int32) != g || buf.Get((pb + 2) as int32) != b {
+                count += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    return count;
+}
+
+fn main() {
+    fs.mkdir_all("build/shots");
+
+    let probe = image.ImageNew(64, 64);
+    BenchBatch(50, probe);
+    BenchBatch(200, probe);
+    BenchBatch(500, probe);
+
+    BenchScreen(320, 180, 200);
+    BenchScreen(640, 360, 200);
+
+    let img = image.ImageNew(640, 360);
+    let ws = BuildScene(200);
+    let pointer = event.PointerNew(150, 45, false, false, false);
+    image.Clear(img, 16, 17, 22);
+    let calls = widgets.WidgetsDraw(batch.BatchNew(), img, ws, pointer);
+
+    // Title-bar text region: non-background pixel Count (glyph ink evidence).
+    let ink = CountNonbg(img, 12, 4, 272, 22, 30, 32, 42);
+    let hash = image.FrameHash(img);
+    image_io.SavePng(img, "build/shots/ui.png");
+    Io.Println("still: widgets={ws.Len()} draw_calls={calls} title_ink_px={ink} frame_hash={hash} saved=build/shots/ui.png");
+}

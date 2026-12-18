@@ -10,9 +10,9 @@
 ## 1. 本轮改动
 
 **引擎侧（BlackEngine）core 与 fs 解耦：**
-- `src/core/image.wang`、`src/core/png.wang` 改为**纯内存**：只管帧缓冲与 PNG 字节编码，不再 `import fs`、不碰文件系统。
-- 落盘函数 `save_png` / `save_ppm` / PNG 写盘逻辑移到新文件 `src/core/image_io.wang`；`image_io.wang` 是 core 里唯一 `import fs` 的模块。wasm/web 目标只要不装载 `image_io.wang`，core 就没有 fs 依赖。
-- 调用方（`main.wang`、`demo_cube.wang`、`demo_platform.wang`、`demo_ui.wang`、`editor/run_editor.wang`、`game/run_mario.wang`）的落盘调用改为 `image_io.save_png(...)`。
+- `src/core/Image.wang`、`src/core/Png.wang` 改为**纯内存**：只管帧缓冲与 PNG 字节编码，不再 `import fs`、不碰文件系统。
+- 落盘函数 `save_png` / `save_ppm` / PNG 写盘逻辑移到新文件 `src/core/ImageIo.wang`；`ImageIo.wang` 是 core 里唯一 `import fs` 的模块。wasm/web 目标只要不装载 `ImageIo.wang`，core 就没有 fs 依赖。
+- 调用方（`main.wang`、`DemoCube.wang`、`DemoPlatform.wang`、`DemoUi.wang`、`editor/RunEditor.wang`、`game/RunMario.wang`）的落盘调用改为 `image_io.save_png(...)`。
 
 **Wang 侧（上游）：**
 - wasm bundle 模块键归一化为项目根相对路径，剥离 Windows `\\?\` 设备前缀与盘符；未链接包在 loader/checker 阶段立即干净报错（退出 65），不再 CPU 挂起。
@@ -23,7 +23,7 @@
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 # 构建 web bundle（产物：bundle.json + wang_wasm.wasm + index.html + wang.pack.json）
-& $w build src\web\demo_web.wang --target wasm -o build\wasm
+& $w build src\web\DemoWeb.wang --target wasm -o build\wasm
 # Node 无浏览器冒烟（复用 wang 仓 tests/wasm_smoke.mjs 协议；本仓脚本在 src\web\web_smoke.mjs）
 node src\web\web_smoke.mjs build\wasm
 ```
@@ -84,15 +84,15 @@ frame640: 640x360 tris=62 drawn=46 pixels=140452 setup=5ms raster=39ms hash=-726
 | 探针 | 内容 | 结果 | 耗时 |
 |---|---|---|---|
 | hello / tour（wang 仓示例） | 纯 Wang，print / 算术 / json | 退出 0 | 0.23 s |
-| C `c_loop.wang` | 10 万次 while 累加 | 退出 0，`acc=4999950000` | 0.35 s |
-| D `d_list.wang` | 1000 次 List push/get 求和 | 退出 0，`sum=999000` | 0.31 s |
-| G1 `g_stopwatch.wang` | `import stopwatch;` 计时 | 退出 0 | 0.33 s |
-| H `h_main.wang` + `h_lib.wang` | sibling 两本地文件 | 退出 0，`hello from lib` | 0.23 s |
-| F `f_fs.wang` | `import fs;` 未调用 fs 函数 | 退出 0（builtin 已注册，未触达桩） | 0.22 s |
-| K `k_main.wang` → `k_lib.wang` | 本地包装模块 `import fs`，未调用 | 退出 0，`lib` | 0.20 s |
-| G `g_call_fs.wang` | `import fs` 并调用 `fs.write_text` | 退出 1，`Sys.FsWriteText is not available in the WebAssembly runtime`（运行期桩诊断，不挂起） | 0.22 s |
-| N `n_main.wang` | 导入未注册包 `nope` | build/checker 期退出 1，`package \`nope\` is not declared in wang.toml [dependencies]` | 0.10 s |
-| G3 `g_os.wang` | `import os;` 未调用 os 函数 | 退出 0（builtin 已注册，未触达桩） | 0.21 s |
+| C `CLoop.wang` | 10 万次 while 累加 | 退出 0，`acc=4999950000` | 0.35 s |
+| D `DList.wang` | 1000 次 List push/get 求和 | 退出 0，`sum=999000` | 0.31 s |
+| G1 `GStopwatch.wang` | `import stopwatch;` 计时 | 退出 0 | 0.33 s |
+| H `HMain.wang` + `HLib.wang` | sibling 两本地文件 | 退出 0，`hello from lib` | 0.23 s |
+| F `FFs.wang` | `import fs;` 未调用 fs 函数 | 退出 0（builtin 已注册，未触达桩） | 0.22 s |
+| K `KMain.wang` → `KLib.wang` | 本地包装模块 `import fs`，未调用 | 退出 0，`lib` | 0.20 s |
+| G `GCallFs.wang` | `import fs` 并调用 `fs.write_text` | 退出 1，`Sys.FsWriteText is not available in the WebAssembly runtime`（运行期桩诊断，不挂起） | 0.22 s |
+| N `NMain.wang` | 导入未注册包 `nope` | build/checker 期退出 1，`package \`nope\` is not declared in wang.toml [dependencies]` | 0.10 s |
+| G3 `GOs.wang` | `import os;` 未调用 os 函数 | 退出 0（builtin 已注册，未触达桩） | 0.21 s |
 
 探针源码在 `scratch/web-probe/`（中间证据，非交付物）。口径：builtin 包（`fs`/`os`）在 bundle 里已注册，仅 `import` 不报错；**实际调用**其受保护原语时 wasm 桩返回显式 `[Unsupported]` 诊断并退出，不进入宿主原语、不 CPU 挂起；从未注册的第三方包在 checker 阶段即快速失败。
 
@@ -100,7 +100,7 @@ frame640: 640x360 tris=62 drawn=46 pixels=140452 setup=5ms raster=39ms hash=-726
 
 **引擎侧（BlackEngine）**：
 1. wasm 宿主桥：通过 `call_extern` 把帧缓冲 RGB 字节交给 JS（canvas `putImageData` 或回传 base64），替代文件落盘；当前无 canvas present 通道、无输入事件绑定。
-2. WebGPU 桥：adapter/device/swapchain 绑定、着色器提交、渲染目标直连，属后续阶段；`backend_web.wang` 当前 `open()` 显式返回 `partial` + 错误文本，不冒充 GPU 可用。
+2. WebGPU 桥：adapter/device/swapchain 绑定、着色器提交、渲染目标直连，属后续阶段；`BackendWeb.wang` 当前 `open()` 显式返回 `partial` + 错误文本，不冒充 GPU 可用。
 3. wasm 性能：热点光栅/阴影需下沉或降分辨率，才能从"单帧校验"走到实时。
 
 **Wang 侧（上游）**：
@@ -113,4 +113,4 @@ frame640: 640x360 tris=62 drawn=46 pixels=140452 setup=5ms raster=39ms hash=-726
 - wasm 软件帧缓冲闭环（单帧渲染 + 帧哈希对齐 native）：**`[working]`**。
 - 实时动画 / 640×360：**`[blocked]`**（wasm 解释器性能预算不足）。
 - WebGPU / canvas present / 输入：**`[blocked]`**（宿主桥缺失）。
-- `backend_web.wang` 能力表：`partial: wasm software path only; WebGPU bridge absent`。
+- `BackendWeb.wang` 能力表：`partial: wasm software path only; WebGPU bridge absent`。

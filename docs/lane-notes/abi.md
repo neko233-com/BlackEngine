@@ -5,20 +5,20 @@
 
 ## 交付文件
 
-- `src/platform/platform.wang` — 冻结接口：类型、状态码、注册表、`platform_open` /
+- `src/platform/Platform.wang` — 冻结接口：类型、状态码、注册表、`platform_open` /
   `platform_close` / `present` / `poll_events` / `caps` / `platform_status`。
-- `src/platform/backend_soft.wang` — 唯一可运行后端：软件光栅路径包装。
+- `src/platform/BackendSoft.wang` — 唯一可运行后端：软件光栅路径包装。
 - `src/platform/backend_windows.wang` — D3D12 目标，`[blocked]`。
-- `src/platform/backend_android.wang` — Vulkan 目标，`[blocked]`。
-- `src/platform/backend_ios.wang` — Metal 目标，`[blocked]`。
-- `src/platform/backend_web.wang` — WebGPU 目标，`[partial]`（仅 wasm 软件路径）。
-- `src/platform/backend_wechat.wang` — 微信小游戏，`[planned]`。
-- `src/platform/backend_switch.wang` — NX 骨架，`[blocked]`。
-- `src/demo_platform.wang` — 遍历全部后端打印能力表/错误；`soft` 渲染一帧落 PNG。
-- `tests/platform_backends.test.wang` — 11 个断言：未实现后端必须带回预期错误文本，`soft` 成功。
+- `src/platform/BackendAndroid.wang` — Vulkan 目标，`[blocked]`。
+- `src/platform/BackendIos.wang` — Metal 目标，`[blocked]`。
+- `src/platform/BackendWeb.wang` — WebGPU 目标，`[partial]`（仅 wasm 软件路径）。
+- `src/platform/BackendWechat.wang` — 微信小游戏，`[planned]`。
+- `src/platform/BackendSwitch.wang` — NX 骨架，`[blocked]`。
+- `src/DemoPlatform.wang` — 遍历全部后端打印能力表/错误；`soft` 渲染一帧落 PNG。
+- `tests/PlatformBackends.test.wang` — 11 个断言：未实现后端必须带回预期错误文本，`soft` 成功。
 - `docs/platforms.md` — 平台 × 能力矩阵与三列证据。
 
-## 冻结接口（`src/platform/platform.wang`）
+## 冻结接口（`src/platform/Platform.wang`）
 
 ### 类型
 
@@ -77,7 +77,7 @@ poll_events() -> List<PlatformEvent>
 
 Wang 没有 `trait` / `impl` / `enum`，也没有接口类型。"GpuBackend / WindowBackend /
 InputBackend 抽象" 落地为三个能力维度（`has_gpu` / `has_window` / `has_input`）加在同一个
-平台后端上，而不是三个独立对象类型。各后端文件导出同一组函数；`platform.wang` 按名字分发。
+平台后端上，而不是三个独立对象类型。各后端文件导出同一组函数；`Platform.wang` 按名字分发。
 新增后端只需补一个 `backend_*.wang` 并在 `platform_names()` 与分发分支登记。
 
 ### 2. 结构化结果代替异常
@@ -110,11 +110,11 @@ Cranelift native AOT 本轮不持久化可变全局状态，本机实测：
 `close` 为空释放；会话/表面句柄由调用方在局部持有。跨帧的后端会话、表面缓存、事件队列属于
 后续 AOT 全局槽位能力落地后的工作（见未做项）。
 
-### 5. 与 `src/render/backend.wang` 的关系
+### 5. 与 `src/render/Backend.wang` 的关系
 
 render 车道的注册表（`soft | d3d12 | vulkan | metal | webgpu`）是渲染后端选择；本层在其上
 扩展出 `wechat`、`switch`，并把"成功码 / 错误文本 / 能力表"结构化。本层只读
-`render/pipeline.wang` 对接软件光栅，不改 render 车道任何文件。两套注册表并存，命名对齐；
+`render/Pipeline.wang` 对接软件光栅，不改 render 车道任何文件。两套注册表并存，命名对齐；
 后续集成时由 integrator 收敛为一处。
 
 ## 未做项（non-goals，本轮不写成已支持）
@@ -132,9 +132,9 @@ render 车道的注册表（`soft | d3d12 | vulkan | metal | webgpu`）是渲染
 
 ## 已知跨车道观察（非本车道修复）
 
-- **大帧 PNG 编码在 native AOT 下退化**：`src/core/png.wang` 的 XOR 查找表是全局缓存，受决策 4
+- **大帧 PNG 编码在 native AOT 下退化**：`src/core/Png.wang` 的 XOR 查找表是全局缓存，受决策 4
   的 AOT 全局限制，缓存不持久化，CRC 阶段按字节重建表，大帧 IDAT 下耗时急剧上升。本车道 demo
-  验证帧取 128×96，保证 native 产物快速落盘；编码器修复属 core/png.wang 车道。
+  验证帧取 128×96，保证 native 产物快速落盘；编码器修复属 core/Png.wang 车道。
 - **AOT 全局可变状态**：见决策 4；待 wang 运行时提供全局槽位数组与一次性初始化降低后，本层可
   升级为持有会话的有状态后端。
 
@@ -142,10 +142,10 @@ render 车道的注册表（`soft | d3d12 | vulkan | metal | webgpu`）是渲染
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\platform\platform.wang
-& $w check src\demo_platform.wang
+& $w check src\platform\Platform.wang
+& $w check src\DemoPlatform.wang
 & $w test . -j 4
-& $w build-bin src\demo_platform.wang --backend native --no-plugins -o build\demo-platform
+& $w build-bin src\DemoPlatform.wang --backend native --no-plugins -o build\demo-platform
 .\build\demo-platform\blackengine.exe
 ```
 

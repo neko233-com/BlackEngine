@@ -27,15 +27,15 @@ pwsh -NoProfile -File ./tools/test-canvas-gpu.ps1
 
 ## 在运行时提交
 
-1. 用 [canvas_gl.open](../src/graphics/canvas_gl.wang) 创建固定宽、高和四边形容量的设备。每边 1 到 4096，像素总数最多 9,437,184，容量 1 到 262,144。检查 ready 和 error。设备在创建线程使用并关闭，持有自己的隐藏 WGL 上下文、RGBA8 目标和暂存内存。调用结束恢复原上下文。
+1. 用 [canvas_gl.open](../src/graphics/CanvasGl.wang) 创建固定宽、高和四边形容量的设备。每边 1 到 4096，像素总数最多 9,437,184，容量 1 到 262,144。检查 ready 和 error。设备在创建线程使用并关闭，持有自己的隐藏 WGL 上下文、RGBA8 目标和暂存内存。调用结束恢复原上下文。
 2. 调用 CanvasPrepare(sys)，然后 submit(d,sys.batch,background)。背景为 24 位 RGB。每个四边形占 32 字节，非空提交只更新一次存储缓冲。连续的同图集、同混合方式内容共享绘制，不跨越其它批次排序。字形采用 5×7 掩码。图形范围限纯色矩形、位图字形和纯色粒子，未加入任意材质采样。
 3. 需要 CPU 图像时调用 readback(d,img)，尺寸须一致，只写 RGB。提交失败后不可读回旧帧。需要现有空间画布的拾取和投影时用 refresh(d,surface) 完成准备、提交、读回和发布，成功后调用 world_canvas.draw_published。动态效果由调用方决定何时刷新。普通 world_canvas.draw 仍会自动重绘动态内容。
 4. 用 close(d) 释放设备。编辑器 F8 和 [PM 回放](canvas-testing.md) 仅在显式请求时打开硬件。编辑器会读回并编码成窗口绘制命令，成本包含同步和传输。请用实际项目另测吞吐。
 
 ## Vulkan 不透明矩形探针
 
-`src/graphics/gpu_ui.wang::ui_probe(w,h)`：
-1. 用 `src/ui/batch.wang` 的 `batch_new / batch_begin / batch_quad` 生成 3 个矩形 quad；
+`src/graphics/GpuUi.wang::ui_probe(w,h)`：
+1. 用 `src/ui/Batch.wang` 的 `batch_new / batch_begin / batch_quad` 生成 3 个矩形 quad；
 2. `batch_flush(b, sw)` 得软件 UI 基线（1 个合并 draw call）；
 3. 从 `b.verts` 取每 quad 4 顶点，展开为 6 顶点 GPU vertex buffer；
    颜色编码进 uv（palette 纹理 texel），位置从像素坐标转 NDC；

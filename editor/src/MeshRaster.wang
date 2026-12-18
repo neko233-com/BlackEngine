@@ -1,0 +1,225 @@
+// CPU turntable for the Inspector. The camera looks along +Z, as in
+// rig_stage. The caller owns the surface and can keep it across repaints.
+import "MeshData.wang" as data;
+@Version("1")
+
+class Vertex {u:float64;v:float64;z:float64;x:int64;y:int64;ready:bool;}
+class Bounds {left:int32;right:int32;top:int32;bottom:int32;area:int64;}
+pub class Surface {
+    w:int32;h:int32;pixels:List<int64>;hash:int64;covered:int64;error:string;
+    depth:List<float64>;points:List<Vertex>;box:Bounds;
+}
+pub fn Surface()->Surface{
+    return new Surface{w:0,h:0,pixels:List.New(),hash:0,covered:0,error:"",
+        depth:List.New(),points:List.New(),
+        box:new Bounds{left:0,right:0,top:0,bottom:0,area:0}};
+}
+pub fn Invalidate(s:Surface){
+    s.w=0;s.h=0;s.hash=0;s.covered=0;s.error="";
+    s.pixels.Clear();
+}
+fn Fail(s:Surface,message:string)->bool{
+    Invalidate(s);s.error=message;return false;
+}
+fn Clear(s:Surface,w:int32,h:int32){
+    s.w=w;s.h=h;s.error="";s.hash=0;s.covered=0;
+    let n=w*h;
+    while(s.pixels.Len()>n){s.pixels.Pop();}
+    var i:int32=0;
+    while(i<s.pixels.Len()){s.pixels.Set(i,-1);i+=1;}
+    while(i<n){s.pixels.Push(-1);i+=1;}
+    i=0;
+    while(i<n && i<s.depth.Len()){s.depth.Set(i,32.0);i+=1;}
+    while(i<n){s.depth.Push(32.0);i+=1;}
+}
+fn Radians(angle:float64)->float64{
+    return (angle-360.0*Math.Floor(angle/360.0))*0.017453292519943295;
+}
+// Rotate once per indexed vertex. The light uses unrounded view coordinates.
+// Coverage uses a shared 1/256 pixel grid so adjacent triangles agree on edges.
+fn Project(s:Surface,m:data.Mesh,w:int32,h:int32,yaw:float64,pitch:float64,zoom:float64,
+           dx:float64,dy:float64,dz:float64,actorYaw:float64)->bool{
+    let y=Radians(yaw);let p=Radians(pitch);
+    let ca=Math.Cos(y);let sa=Math.Sin(y);let cp=Math.Cos(p);let sp=Math.Sin(p);
+    let turn=Radians(actorYaw);let ct=Math.Cos(turn);let st=Math.Sin(turn);
+    let width=w as float64;let height=h as float64;
+    let scale=0.46*zoom*Math.Min(width,height);
+    let count=m.xyz.Len()/3;
+    var i:int32=0;
+    while(i<count && i<s.points.Len()){s.points.Get(i).ready=false;i+=1;}
+    while(i<count){
+        s.points.Push(new Vertex{u:0.0,v:0.0,z:0.0,x:0,y:0,ready:false});
+        i+=1;
+    }
+    i=0;
+    while(i<m.indices.Len()){
+        let id=m.indices.Get(i);
+        if(id<0 || id>=count){return Fail(s,"mesh index outside vertex buffer");}
+        let a=s.points.Get(id);
+        if(!a.ready){
+            let at=id*3;
+            let x0=(m.xyz.Get(at)-m.cx)/m.radius;
+            let y0=(m.xyz.Get(at+1)-m.cy)/m.radius;
+            let z0=(m.xyz.Get(at+2)-m.cz)/m.radius;
+            if(!(Math.Abs(x0)<=2.0 && Math.Abs(y0)<=2.0 && Math.Abs(z0)<=2.0)){
+                return Fail(s,"invalid mesh bounds");
+            }
+            let x=x0*ct+z0*st+dx;let up=y0+dy;let forward=z0*ct-x0*st+dz;
+            let z=x*sa+forward*ca;
+            a.u=x*ca-forward*sa;a.v=up*cp+z*sp;a.z=z*cp-up*sp;
+            a.x=Math.Round((width*0.5+a.u*scale)*256.0) as int64;
+            a.y=Math.Round((height*0.5-a.v*scale)*256.0) as int64;
+            a.ready=true;
+        }
+        i+=1;
+    }
+    return true;
+}
+fn Edge(a:Vertex,b:Vertex,x:int64,y:int64)->int64{
+    return (b.x-a.x)*(y-a.y)-(b.y-a.y)*(x-a.x);
+}
+fn Bounds(q:Bounds,a:Vertex,b:Vertex,c:Vertex,w:int32,h:int32)->bool{
+    q.area=Edge(a,b,c.x,c.y);
+    if(q.area==0){return false;}
+    let x0=Math.Imax(128,Math.Imin(a.x,Math.Imin(b.x,c.x)));
+    let y0=Math.Imax(128,Math.Imin(a.y,Math.Imin(b.y,c.y)));
+    let x1=Math.Imin(w*256-128,Math.Imax(a.x,Math.Imax(b.x,c.x)));
+    let y1=Math.Imin(h*256-128,Math.Imax(a.y,Math.Imax(b.y,c.y)));
+    if(x1<x0 || y1<y0){return false;}
+    let l=(x0+127)/256;let r=(x1-128)/256;
+    let t=(y0+127)/256;let bottom=(y1-128)/256;
+    q.left=l as int32;q.right=r as int32;q.top=t as int32;q.bottom=bottom as int32;
+    return l<=r && t<=bottom;
+}
+// Preflight before shading. A stack of full-screen overlapping triangles
+// must fail without consuming the complete fragment budget or showing a
+// partial model. The projection pass already checked all vertex indices.
+fn Budget(s:Surface,m:data.Mesh,w:int32,h:int32)->bool{
+    let q=s.box;
+    var checks:int64=0;var i:int32=0;
+    while(i<m.indices.Len()){
+        let a=m.indices.Get(i);let b=m.indices.Get(i+1);let c=m.indices.Get(i+2);
+        if(Bounds(q,s.points.Get(a),s.points.Get(b),s.points.Get(c),w,h)){
+            checks+=(q.right-q.left+1)*(q.bottom-q.top+1);
+            if(checks>2000000){return Fail(s,"mesh exceeds 2000000 pixel checks");}
+        }
+        i+=3;
+    }
+    return true;
+}
+fn Channel(f:float64)->int64{
+    return Math.Round(Math.Max(0.0,Math.Min(255.0,f))) as int64;
+}
+fn Rgb(r:float64,g:float64,b:float64)->int64{
+    return Channel(r)*65536+Channel(g)*256+Channel(b);
+}
+// One colour per face keeps long runs of identical RGB for gui.box.
+fn Shade(a:Vertex,b:Vertex,c:Vertex,mode:int32)->int64{
+    if(mode==1){return 0x1e3042;}
+    let ux=b.u-a.u;let uy=b.v-a.v;let uz=b.z-a.z;
+    let vx=c.u-a.u;let vy=c.v-a.v;let vz=c.z-a.z;
+    var nx=uy*vz-uz*vy;var ny=uz*vx-ux*vz;var nz=ux*vy-uy*vx;
+    let len=Math.Sqrt(nx*nx+ny*ny+nz*nz);
+    if(!(len>0.0)){return -1;}
+    nx=nx/len;ny=ny/len;nz=nz/len;
+    if(mode==2){return Rgb((nx+1.0)*127.5,(ny+1.0)*127.5,(nz+1.0)*127.5);}
+    // Two-sided cool fill, warm upper-left key and a pale grazing rim.
+    if(nz>0.0){nx=0.0-nx;ny=0.0-ny;nz=0.0-nz;}
+    let key=Math.Max(0.0,ny*0.72-nx*0.48-nz*0.50);
+    let fill=Math.Max(0.0,nx*0.84-ny*0.12-nz*0.5);
+    let tilt=1.0+nz;let rim=tilt*tilt;
+    return Rgb(47.0+162.0*key+43.0*fill+38.0*rim,
+               63.0+155.0*key+58.0*fill+51.0*rim,
+               87.0+142.0*key+80.0*fill+63.0*rim);
+}
+fn Thickness(a:Vertex,b:Vertex)->int64{
+    let dx=a.x-b.x;let dy=a.y-b.y;
+    let square=dx*dx+dy*dy;
+    return Math.Round(205.0*Math.Sqrt(square as float64)) as int64;
+}
+// Input winding is normalized only after computing the diagnostic normal.
+// Interpolate view depth at each pixel centre. Edges use exactly the same
+// fragment depth as their face, so a hidden edge cannot shine through it.
+fn Draw(s:Surface,a:Vertex,b:Vertex,c:Vertex,area:int64,color:int64,wire:bool){
+    let q=s.box;
+    var ab:int64=0;var bc:int64=0;var ca:int64=0;
+    if(wire){ab=Thickness(a,b);bc=Thickness(b,c);ca=Thickness(c,a);}
+    let div=area as float64;
+    let db=(b.z-a.z)/div;let dc=(c.z-a.z)/div;
+    let colA=(b.y-c.y)*256;let colB=(c.y-a.y)*256;let colC=(a.y-b.y)*256;
+    let left=q.left*256+128;let top=q.top*256+128;
+    var rowA=Edge(b,c,left,top);var rowB=Edge(c,a,left,top);var rowC=Edge(a,b,left,top);
+    let stepA=(c.x-b.x)*256;let stepB=(a.x-c.x)*256;let stepC=(b.x-a.x)*256;
+    var y=q.top;
+    while(y<=q.bottom){
+        var wa=rowA;var wb=rowB;var wc=rowC;
+        var i=y*s.w+q.left;
+        let end=y*s.w+q.right;
+        while(i<=end){
+            if(wa>=0 && wb>=0 && wc>=0){
+                let z=a.z+(wb as float64)*db+(wc as float64)*dc;
+                let prev=s.depth.Get(i);
+                if(z<=prev){
+                    var tint=color;
+                    if(wire && (wa<=bc || wb<=ca || wc<=ab)){tint=0x84ddff;}
+                    if(z<prev || tint>s.pixels.Get(i)){
+                        s.depth.Set(i,z);s.pixels.Set(i,tint);
+                    }
+                }
+            }
+            wa+=colA;wb+=colB;wc+=colC;i+=1;
+        }
+        rowA+=stepA;rowB+=stepB;rowC+=stepC;y+=1;
+    }
+}
+fn Digest(s:Surface){
+    var hash:int64=17+s.w*65537+s.h;
+    var count:int64=0;var i:int32=0;
+    while(i<s.pixels.Len()){
+        let color=s.pixels.Get(i);
+        if(color>=0){count+=1;}
+        hash=(hash*65537+color+2)%2147483647;
+        i+=1;
+    }
+    s.hash=hash;s.covered=count;
+}
+pub fn Render(s:Surface,m:data.Mesh,w:int32,h:int32,yaw:float64,pitch:float64,zoom:float64,mode:int32)->bool{
+    return RenderPose(s,m,w,h,yaw,pitch,zoom,mode,0.0,0.0,0.0,0.0);
+}
+pub fn RenderPose(s:Surface,m:data.Mesh,w:int32,h:int32,yaw:float64,pitch:float64,zoom:float64,
+                   mode:int32,dx:float64,dy:float64,dz:float64,actorYaw:float64)->bool{
+    if(!m.ok){
+        if(m.error!=""){return Fail(s,m.error);}
+        return Fail(s,"mesh is not ready");
+    }
+    if(w<1 || w>512 || h<1 || h>512){return Fail(s,"mesh preview dimensions must be 1..512");}
+    if(mode<0 || mode>2){return Fail(s,"unknown mesh preview mode");}
+    if(!(zoom>=0.25 && zoom<=4.0 && Math.Abs(yaw)<=1000000000.0 && Math.Abs(pitch)<=1000000000.0)){
+        return Fail(s,"invalid mesh preview angle or zoom");
+    }
+    if(!(Math.Abs(dx)<=4.0 && Math.Abs(dy)<=4.0 && Math.Abs(dz)<=4.0 && Math.Abs(actorYaw)<=1000000000.0)){
+        return Fail(s,"invalid mesh preview pose");
+    }
+    if(m.indices.Len()>196608){return Fail(s,"mesh exceeds 65536 triangles");}
+    if(m.xyz.Len()>196608){return Fail(s,"mesh exceeds 65536 vertices");}
+    if(m.indices.Len()<3 || m.indices.Len()%3!=0 || m.xyz.Len()<9 || m.xyz.Len()%3!=0 ||
+       !(m.radius>0.0 && m.radius<=20000.0)){return Fail(s,"invalid mesh geometry");}
+    if(!Project(s,m,w,h,yaw,pitch,zoom,dx,dy,dz,actorYaw)){return false;}
+    if(!Budget(s,m,w,h)){return false;}
+    Clear(s,w,h);
+    var i:int32=0;
+    while(i<m.indices.Len()){
+        let a=s.points.Get(m.indices.Get(i));let b=s.points.Get(m.indices.Get(i+1));
+        let c=s.points.Get(m.indices.Get(i+2));
+        if(Bounds(s.box,a,b,c,w,h)){
+            let tint=Shade(a,b,c,mode);
+            if(tint>=0){
+                if(s.box.area<0){Draw(s,a,c,b,0-s.box.area,tint,mode==1);}
+                else{Draw(s,a,b,c,s.box.area,tint,mode==1);}
+            }
+        }
+        i+=3;
+    }
+    Digest(s);
+    return true;
+}

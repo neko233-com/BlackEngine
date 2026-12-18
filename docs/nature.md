@@ -1,13 +1,13 @@
 # Nature: skybox / terrain / wind
 
 纯 Wang 软件侧自然模块。无墙钟、无随机源、无 host FFI；全部状态由参数显式传入。
-本车道只写 `src/render/{skybox,terrain,wind}.wang`、`tests/nature.test.wang`、本文件及
+本车道只写 `src/render/{skybox,terrain,wind}.wang`、`tests/Nature.test.wang`、本文件及
 `build/shots/nature-*.png`。签名为新增公共契约：整合者需把 §1 镜像进
 `docs/interface-lock.md`（本车道无权改该文件）。
 
 ## 1. 公开 API（全部 PascalCase）
 
-### skybox.wang
+### Skybox.wang
 
 ```wang
 pub class Skybox {
@@ -35,7 +35,7 @@ pub fn SkyboxImage(s: Skybox) -> image.Image                                // �
 - `SkyboxSetMode("cubemap")` 返回 false 并写 `[blocked]` 错误；`SkyboxRender` 在非 gradient 模式
   返回 0，不静默降级。
 
-### terrain.wang
+### Terrain.wang
 
 ```wang
 pub class Terrain {
@@ -66,7 +66,7 @@ pub fn TerrainRender(t: Terrain, img: image.Image, x0: int64, y0: int64, vw: int
 - `TerrainRender` 是俯视着色高度图（水/草/岩/雪按高度分档 + shade），写入调用方给定的矩形，
   便于与天空/风合成一帧；不是 3D 透视地形。透视地形 + 真实材质 `[planned]`。
 
-### wind.wang
+### Wind.wang
 
 ```wang
 pub class Wind { seed: int64; dir_x: int64; dir_y: int64; strength: int64; ok: bool; error: string; }
@@ -105,11 +105,11 @@ pub fn WindApply(vertices: List<float64>, w: Wind, time: int64) -> WindApplyResu
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\render\skybox.wang
-& $w check src\render\terrain.wang
-& $w check src\render\wind.wang
-& $w test tests\nature.test.wang -j 1 -v
-& $w test tests\nature.test.wang -j 1 --native -v
+& $w check src\render\Skybox.wang
+& $w check src\render\Terrain.wang
+& $w check src\render\Wind.wang
+& $w test tests\Nature.test.wang -j 1 -v
+& $w test tests\Nature.test.wang -j 1 --native -v
 ```
 
 **check**：skybox `ok: 3 module(s), 41 function(s), 2 struct(s)`；terrain

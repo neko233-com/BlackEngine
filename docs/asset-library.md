@@ -50,7 +50,7 @@ fn main(){
 }
 ```
 
-`lib.path` 对未知 ID 返回空串。读取组只载入路径索引，应用按需解码和释放。失败时保留上一个组。音频元数据示例见 [inspect.wang](../packages/asset-library/examples/inspect.wang)。游戏构建仍按各平台[资产图](asset-graph.md)和资源处理规则显式绑定，导入不会自动改写玩家首包或发布配置。
+`lib.path` 对未知 ID 返回空串。读取组只载入路径索引，应用按需解码和释放。失败时保留上一个组。音频元数据示例见 [Inspect.wang](../packages/asset-library/examples/Inspect.wang)。游戏构建仍按各平台[资产图](asset-graph.md)和资源处理规则显式绑定，导入不会自动改写玩家首包或发布配置。
 
 ## 制作自己的素材包
 

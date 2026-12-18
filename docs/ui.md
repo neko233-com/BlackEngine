@@ -35,7 +35,7 @@
 
 ### 2.3 验收（native AOT debug，Windows x64）
 
-探针 `tests/virtual_list_probe.wang`（`wang build-bin --backend native --no-plugins` 后跑产物）；解释器冒烟用例在 `tests/virtual_list.test.wang`。
+探针 `tests/VirtualListProbe.wang`（`wang build-bin --backend native --no-plugins` 后跑产物）；解释器冒烟用例在 `tests/VirtualList.test.wang`。
 
 | # | 项 | 实测 | 结论 |
 |---|---|---|---|
@@ -63,7 +63,7 @@
 | 换行 | 显式 `\n` 强制断行；按最大宽度贪心折行，单行不超宽 |
 | 对齐 | 左 / 中 / 右，按行宽在盒宽内取原点 x |
 | 字距 / 行距 | `tracking` 每字附加间距；`line_gap` 行间距，行高 = 7·size + gap |
-| 颜色 / 透明度 | 沿用 `batch.wang` 顶点 tint，不按颜色切批 |
+| 颜色 / 透明度 | 沿用 `Batch.wang` 顶点 tint，不按颜色切批 |
 | 合批 | 文本 quad 走现有 batch 提交，同材质文本与其余 UI 元素共 1 次 draw call |
 | Text3D | 世界空间文本；billboard（面片面向相机）/ 固定朝向两模式；位置 + 缩放 + 朝向；按距离做屏幕空间尺寸校正（下限 0.25×） |
 
@@ -75,7 +75,7 @@
 
 ### 3.3 验收（解释器套件，Windows x64）
 
-探针 `tests/text.test.wang`（7 用例）：
+探针 `tests/Text.test.wang`（7 用例）：
 
 | # | 项 | 实测 | 结论 |
 |---|---|---|---|

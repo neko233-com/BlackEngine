@@ -1,17 +1,17 @@
 # 远端语音抖动缓冲
 
-[voice_queue.wang](../src/audio/voice_queue.wang) 接收各玩家已经解码的 **48 kHz 单声道 PCM16**，按扩展包序号重排，再按播放节奏投递至 [Duplex](audio-duplex.md)。每个样本由一个 `int64` 承载。队列不读取时钟、不创建线程、不访问麦克风。网络收发、解码、采样率转换和授权由宿主管理。
+[VoiceQueue.wang](../src/audio/VoiceQueue.wang) 接收各玩家已经解码的 **48 kHz 单声道 PCM16**，按扩展包序号重排，再按播放节奏投递至 [Duplex](audio-duplex.md)。每个样本由一个 `int64` 承载。队列不读取时钟、不创建线程、不访问麦克风。网络收发、解码、采样率转换和授权由宿主管理。
 
-使用房间授权和按键通话的项目可直接接入 [voice_session.wang](../src/audio/voice_session.wang)。该模块在 `receive` 和 `mix` 时分别核对授权，代次变化时重建绑定。会话已负责投递和混音，不要再对同一输入调用下文的独立队列流程。
+使用房间授权和按键通话的项目可直接接入 [VoiceSession.wang](../src/audio/VoiceSession.wang)。该模块在 `receive` 和 `mix` 时分别核对授权，代次变化时重建绑定。会话已负责投递和混音，不要再对同一输入调用下文的独立队列流程。
 
 ## 每 10 毫秒混音一次
 
 以下示例使用相对于 `src/tools/` 的导入路径。每个包含 480 个样本，每人分配 8 个包槽位，目标预缓冲为 3 包。将网络回调得到的数据交给宿主，按顺序在同一线程执行收包和混音。
 
 ```wang
-import "../audio/voice_queue.wang" as voice;
-import "../audio/duplex.wang" as duplex;
-import "../audio/audio_system.wang" as audio;
+import "../audio/VoiceQueue.wang" as voice;
+import "../audio/Duplex.wang" as duplex;
+import "../audio/AudioSystem.wang" as audio;
 @version("1")
 
 fn main(){
@@ -83,6 +83,6 @@ fn main(){
 ```powershell
 . ./scripts/guard.ps1
 $wang = Get-Wang
-Invoke-BeProcess $wang @('test','tests/voice_queue.test.wang','--strict') 120
-Invoke-BeProcess $wang @('test','tests/voice_queue.test.wang','--strict','--native') 120
+Invoke-BeProcess $wang @('test','tests/VoiceQueue.test.wang','--strict') 120
+Invoke-BeProcess $wang @('test','tests/VoiceQueue.test.wang','--strict','--native') 120
 ```

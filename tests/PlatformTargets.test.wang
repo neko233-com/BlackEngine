@@ -1,0 +1,237 @@
+// BlackEngine — PlatformTargets.wang contract tests.
+//   wang test tests\PlatformTargets.test.wang -j 1
+//   wang test tests\PlatformTargets.test.wang --native -j 1
+
+import "../src/tools/PlatformTargets.wang" as pt;
+
+@Version("1")
+
+fn TargetNames(m: pt.CapabilityMatrix) -> string {
+    var out = "";
+    var i: int64 = 0;
+    while i < m.targets.Len() {
+        if i > 0 { out = out + ","; }
+        out = out + m.targets.Get(i as int32).name;
+        i += 1;
+    }
+    return out;
+}
+
+fn BackendIds(m: pt.CapabilityMatrix) -> string {
+    var out = "";
+    var i: int64 = 0;
+    while i < m.backends.Len() {
+        if i > 0 { out = out + ","; }
+        out = out + m.backends.Get(i as int32).id;
+        i += 1;
+    }
+    return out;
+}
+
+fn ErrorsContain(v: pt.ValidationResult, needle: string) -> bool {
+    var i: int64 = 0;
+    while i < v.errors.Len() {
+        if v.errors.Get(i as int32).Contains(needle) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+@test
+fn DefaultMatrixHasStableTargetOrder() {
+    let m = pt.DefaultMatrix();
+    AssertEq(TargetNames(m), "windows-x64,linux-x64,android-arm64,ios-arm64,web-wasm,macos-web,wechat");
+    AssertEq(TargetNames(pt.DefaultMatrix()), TargetNames(m));
+}
+
+@test
+fn StatusesCommandsAndPrereqsReflectMachineFacts() {
+    let m = pt.DefaultMatrix();
+    let win = pt.QueryTarget(m, "windows-x64");
+    AssertEq(win.status, "verified");
+    Assert(win.build_cmd.Contains("be.ps1 build"));
+    Assert(win.verify_cmd.Contains("be.ps1 test"));
+    AssertEq(win.prereqs.Len(), 2);
+
+    let lin = pt.QueryTarget(m, "linux-x64");
+    AssertEq(lin.status, "planned");
+    Assert(lin.build_cmd.Contains("build-bin"));
+    Assert(lin.note.Contains("未验证"));
+
+    let and = pt.QueryTarget(m, "android-arm64");
+    AssertEq(and.status, "blocked");
+    Assert(and.build_cmd.Contains("pack-apk.wang.ps1"));
+    Assert(and.verify_cmd.Contains("apksigner verify"));
+    AssertEq(and.prereqs.Len(), 4);
+    Assert(and.block_reason.Contains("JAVA_HOME/ANDROID_HOME/ANDROID_SDK_ROOT empty"));
+    Assert(and.block_reason.Contains("apksigner MISSING"));
+
+    let ios = pt.QueryTarget(m, "ios-arm64");
+    AssertEq(ios.status, "blocked");
+    Assert(ios.block_reason.Contains("xcodebuild"));
+    Assert(ios.block_reason.Contains("Apple SDK"));
+
+    let web = pt.QueryTarget(m, "web-wasm");
+    AssertEq(web.status, "planned");
+    Assert(web.build_cmd.Contains("export-web.ps1"));
+    Assert(web.verify_cmd.Contains("browser-fallback.test.mjs"));
+    Assert(pt.QueryTarget(m,"macos-web").note.Contains("macOS"));
+    Assert(pt.QueryTarget(m,"wechat").build_cmd.Contains("-GraphicsBackend auto"));
+}
+
+@test
+fn DefaultMatrixValidatesClean() {
+    let v = pt.Validate(pt.DefaultMatrix());
+    Assert(v.ok);
+    AssertEq(v.errors.Len(), 0);
+}
+
+@test
+fn SerializeParseRoundtripIsByteIdentical() {
+    let m = pt.DefaultMatrix();
+    let a = pt.Serialize(m);
+    let parsed = pt.Parse(a);
+    let b = pt.Serialize(parsed);
+    AssertEq(a, b);
+    Assert(pt.Validate(parsed).ok);
+    AssertEq(parsed.targets.Len(), 7);
+    AssertEq(parsed.backends.Len(), 7);
+    Assert(parsed.note.Contains("NOT validator verification"));
+    Assert(a.Contains("# BlackEngine platform targets v1"));
+    Assert(a.Contains("[target]"));
+    Assert(a.Contains("[shader]"));
+    Assert(a.Contains("[note]"));
+}
+
+@test
+fn ReportIsDeterministicAndCarriesCommandStatusBlock() {
+    let m = pt.DefaultMatrix();
+    let a = pt.ReportText(m);
+    let b = pt.ReportText(pt.DefaultMatrix());
+    AssertEq(a, b);
+    Assert(a.Contains("BE-PLATFORM-TARGETS=1"));
+    Assert(a.Contains("summary: targets=7 verified=1 planned=4 blocked=2 shaders=7 shader_verified=4 shader_blocked=3"));
+    Assert(a.Contains("target: windows-x64"));
+    Assert(a.Contains("build: & .\\tools\\be.ps1 build"));
+    Assert(a.Contains("status: verified"));
+    Assert(a.Contains("target: android-arm64"));
+    Assert(a.Contains("build: pwsh -NoProfile -File tools/pack-apk.wang.ps1"));
+    Assert(a.Contains("status: blocked"));
+    Assert(a.Contains("block: JAVA_HOME/ANDROID_HOME/ANDROID_SDK_ROOT empty"));
+    Assert(a.Contains("shader-backends:"));
+    Assert(a.Contains("  vulkan: verified |"));
+    Assert(a.Contains("gate: shader source generation is NOT validator verification"));
+}
+
+@test
+fn SummaryCountsAndTextAreStable() {
+    let m = pt.DefaultMatrix();
+    let s = pt.Summary(m);
+    AssertEq(s.total, 7);
+    AssertEq(s.verified, 1);
+    AssertEq(s.planned, 4);
+    AssertEq(s.blocked, 2);
+    AssertEq(s.shader_total, 7);
+    AssertEq(s.shader_verified, 4);
+    AssertEq(s.shader_blocked, 3);
+    AssertEq(pt.SummaryText(s), pt.SummaryText(pt.Summary(pt.DefaultMatrix())));
+    Assert(pt.SummaryText(s).Contains("targets=7"));
+    Assert(pt.SummaryText(s).Contains("shader_blocked=3"));
+}
+
+@test
+fn QueryHitsAndEmptySentinels() {
+    let m = pt.DefaultMatrix();
+    let hit = pt.QueryTarget(m, "ios-arm64");
+    AssertEq(hit.status, "blocked");
+    Assert(hit.block_reason.Contains("xcodebuild"));
+    AssertEq(pt.QueryTarget(m, "dos").name, "");
+    AssertEq(pt.HasTarget(m, "dos"), false);
+    AssertEq(pt.HasTarget(m, "windows-x64"), true);
+    let b = pt.QueryBackend(m, "spirv-validator");
+    AssertEq(b.status, "blocked");
+    Assert(b.note.Contains("spirv-val"));
+    AssertEq(pt.QueryBackend(m, "nope").id, "");
+}
+
+@test
+fn ShaderBackendsCoverRequiredSurface() {
+    let m = pt.DefaultMatrix();
+    AssertEq(BackendIds(m), "vulkan,webgpu,webgl2,metal,dxr,dlss,spirv-validator");
+    AssertEq(pt.QueryBackend(m, "vulkan").status, "verified");
+    Assert(pt.QueryBackend(m, "vulkan").note.Contains("SPIR-V inlined into GPU pass"));
+    let wgpu = pt.QueryBackend(m, "webgpu");
+    AssertEq(wgpu.status, "verified");
+    Assert(wgpu.note.Contains("SwiftShader"));
+    AssertEq(pt.QueryBackend(m,"webgl2").status, "verified");
+    let mtl = pt.QueryBackend(m, "metal");
+    AssertEq(mtl.status, "blocked");
+    Assert(mtl.note.Contains("MSL source generation"));
+    Assert(pt.QueryBackend(m, "dxr").note.Contains("VK_KHR_ray_tracing_pipeline"));
+    AssertEq(pt.QueryBackend(m, "dlss").status, "blocked");
+    Assert(m.note.Contains("NOT validator verification"));
+    Assert(m.note.Contains("offline validator or a real GPU device"));
+}
+
+@test
+fn ValidationRejectsDuplicatesBadStatusAndMissingBlockReason() {
+    let dup = pt.DefaultMatrix();
+    dup.targets.Push(pt.TargetNew("windows-x64", "", "", "planned", "", "dupe"));
+    let v1 = pt.Validate(dup);
+    AssertEq(v1.ok, false);
+    Assert(ErrorsContain(v1, "duplicate target name"));
+
+    let empty = pt.DefaultMatrix();
+    empty.targets.Push(pt.TargetNew("", "", "", "planned", "", "x"));
+    let v2 = pt.Validate(empty);
+    AssertEq(v2.ok, false);
+    Assert(ErrorsContain(v2, "target name must not be empty"));
+
+    let bad_status = pt.DefaultMatrix();
+    bad_status.targets.Push(pt.TargetNew("x", "", "", "shipping", "", "x"));
+    let v3 = pt.Validate(bad_status);
+    AssertEq(v3.ok, false);
+    Assert(ErrorsContain(v3, "invalid status"));
+
+    let no_reason = pt.DefaultMatrix();
+    no_reason.targets.Push(pt.TargetNew("x", "", "", "blocked", "", "x"));
+    let v4 = pt.Validate(no_reason);
+    AssertEq(v4.ok, false);
+    Assert(ErrorsContain(v4, "blocked but has no reason"));
+
+    let dup_backend = pt.DefaultMatrix();
+    dup_backend.backends.Push(pt.BackendNew("vulkan", "planned", "dupe"));
+    let v5 = pt.Validate(dup_backend);
+    AssertEq(v5.ok, false);
+    Assert(ErrorsContain(v5, "duplicate shader backend id"));
+
+    let no_backend_reason = pt.DefaultMatrix();
+    no_backend_reason.backends.Push(pt.BackendNew("x", "blocked", ""));
+    let v6 = pt.Validate(no_backend_reason);
+    AssertEq(v6.ok, false);
+    Assert(ErrorsContain(v6, "shader backend is blocked but has no reason"));
+}
+
+@test
+fn ParseIgnoresCommentsUnknownKeysAndKeepsOrder() {
+    let text = "# header comment\n[unknown]\nkey: ignored\n\n[target]\nname: windows-x64 # inline comment\nbuild: cmd\nstatus: verified\nunknown_key: ignored\n[target]\nname: android-arm64\nstatus: blocked\nblock: reason here\n[note]\ngate: gate text\n";
+    let m = pt.Parse(text);
+    AssertEq(m.targets.Len(), 2);
+    AssertEq(m.targets.Get(0 as int32).name, "windows-x64");
+    AssertEq(m.targets.Get(0 as int32).build_cmd, "cmd");
+    AssertEq(m.targets.Get(1 as int32).name, "android-arm64");
+    AssertEq(m.targets.Get(1 as int32).block_reason, "reason here");
+    AssertEq(m.note, "gate text");
+}
+
+@test
+fn NoGlobalMutableStateBetweenMatrices() {
+    let a = pt.DefaultMatrix();
+    a.targets.Get(0 as int32).name = "mutated";
+    a.targets.Get(0 as int32).prereqs.Push("bogus");
+    let b = pt.DefaultMatrix();
+    AssertEq(pt.QueryTarget(b, "windows-x64").name, "windows-x64");
+    AssertEq(b.targets.Get(0 as int32).prereqs.Len(), 2);
+    AssertEq(pt.HasTarget(b, "mutated"), false);
+    Assert(!pt.ReportText(b).Contains("bogus"));
+}

@@ -2,7 +2,7 @@
 
 要在 Windows 嵌入式 Play 中查看实际游戏帧，请用[原玩家批次回放](player-transport.md#原玩家批次回放)。它在 WGL 或 D3D12 上按清屏、主批、可选粒子批、可选后处理、完整呈现的顺序重绘，不拦截任意 GPU 命令。
 
-本页介绍独立的 `src/tools/frame_debugger.wang`：显式记录一帧的 draw 事件，以纯函数游标逐步定位，软件回放单 draw 并生成确定性文本和 PNG。无需启动游戏，不读墙钟或随机源，不依赖顶层可变全局。
+本页介绍独立的 `src/tools/FrameDebugger.wang`：显式记录一帧的 draw 事件，以纯函数游标逐步定位，软件回放单 draw 并生成确定性文本和 PNG。无需启动游戏，不读墙钟或随机源，不依赖顶层可变全局。
 
 ## 边界（先读）
 
@@ -10,10 +10,10 @@
 |---|---|
 | 引擎侧显式记录 draw（pass / draw id / 顶点数 / 索引数 / pipeline / shader / target image / viewport / scissor / blend / depth / cull） | [implemented] `FrameCapture` |
 | 纯游标导航 StepNext / StepPrev / GotoDraw / FilterByPass / ToggleIsolate / ToggleDraw（返回新状态，不改入参） | [implemented] `FrameDebugger` |
-| 单 draw 软件回放（复用 `render/raster.wang` 的 `draw_triangle`）+ nonblack / frame_hash 对比 | [implemented] `Isolate` / `ProveIsolate` |
+| 单 draw 软件回放（复用 `render/Raster.wang` 的 `draw_triangle`）+ nonblack / frame_hash 对比 | [implemented] `Isolate` / `ProveIsolate` |
 | 确定性报告（逐 draw 一行 + SUMMARY draws/verts/idx/tris/passes/bytes），双跑字节一致 | [implemented] `BuildReport` |
 | 落盘 PNG `build/shots/frame-debugger-isolate.png`，签名 + 非黑 + hash 复核 | [implemented]，见命令 |
-| 真 GPU draw call 拦截（Vulkan queue 录制 / 渲染通道回调注入） | [planned] / [blocked]：本模块只向软件 framebuffer 提交；`graphics/vulkan.wang` 无 queue-submit 回调注册点，Wang 侧无法枚举已录制命令。 |
+| 真 GPU draw call 拦截（Vulkan queue 录制 / 渲染通道回调注入） | [planned] / [blocked]：本模块只向软件 framebuffer 提交；`graphics/Vulkan.wang` 无 queue-submit 回调注册点，Wang 侧无法枚举已录制命令。 |
 | scissor 在回放中的逐像素裁剪 | [partial]：recorded 且回放后按矩形遮黑；viewport 用 target image 尺寸表达，不做透视投影重算。 |
 
 ## 数据模型
@@ -37,23 +37,23 @@ $w = Get-Wang
 自检与双端测试：
 
 ```powershell
-& $w check src\tools\frame_debugger.wang
-& $w check tests\frame_debugger.test.wang
-& $w test tests\frame_debugger.test.wang -j 1 -v
-& $w test tests\frame_debugger.test.wang -j 1 --native -v
+& $w check src\tools\FrameDebugger.wang
+& $w check tests\FrameDebugger.test.wang
+& $w test tests\FrameDebugger.test.wang -j 1 -v
+& $w test tests\FrameDebugger.test.wang -j 1 --native -v
 ```
 
 **Editor 无运行预览**（不启动游戏，只回放 7 号快照；输出逐 draw 一行 + 每 draw 的 isolate hash）：
 
 ```powershell
-& $w test tests\frame_debugger.test.wang preview -j 1 -v
+& $w test tests\FrameDebugger.test.wang preview -j 1 -v
 ```
 
 只看报告 / 只看隔离 PNG：
 
 ```powershell
-& $w test tests\frame_debugger.test.wang report -j 1 -v
-& $w test tests\frame_debugger.test.wang png -j 1 -v
+& $w test tests\FrameDebugger.test.wang report -j 1 -v
+& $w test tests\FrameDebugger.test.wang png -j 1 -v
 ```
 
 PNG 落在 `build/shots/frame-debugger-isolate.png`（64×48，draw id 2）。测试直接读回字节复核 PNG 签名、IHDR（64×48，8-bit RGB）与文件大小；`nonblack=900` / `hash=-7431175640292025` 来自隔离回放本身并由 `ProveIsolate` 对固定期望值断言。未调用 `visual_verify`：其 `Fs.Exists` / `List.Join` 在新编译器 AOT 下不可用（见下）。
@@ -65,16 +65,16 @@ PNG 落在 `build/shots/frame-debugger-isolate.png`（64×48，draw id 2）。�
 检查：
 
 ```
-wang check src\tools\frame_debugger.wang
+wang check src\tools\FrameDebugger.wang
 ok: 15 module(s), 306 function(s), 33 struct(s)
-wang check tests\frame_debugger.test.wang
+wang check tests\FrameDebugger.test.wang
 ok: 17 module(s), 366 function(s), 35 struct(s)
 ```
 
 解释器：
 
 ```
-wang test tests\frame_debugger.test.wang -j 1 -v
+wang test tests\FrameDebugger.test.wang -j 1 -v
 result: 10 passed, 0 skipped, 0 failed, 10 total
 isolate draw=2 nonblack=900 hash=-7431175640292025
 png bytes=9332 nonblack=900 hash=-7431175640292025
@@ -83,7 +83,7 @@ png bytes=9332 nonblack=900 hash=-7431175640292025
 native AOT：
 
 ```
-wang test tests\frame_debugger.test.wang -j 1 --native -v
+wang test tests\FrameDebugger.test.wang -j 1 --native -v
 native: 10 passed, 0 failed, 0 unsupported, 1 file(s)
 isolate draw=2 nonblack=900 hash=-7431175640292025
 png bytes=9332 nonblack=900 hash=-7431175640292025

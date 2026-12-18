@@ -1,0 +1,142 @@
+import "../src/audio/Duplex.wang" as d;
+import "../src/audio/AudioSystem.wang" as audio;
+@Version("1")
+
+fn Pair(a:int64,b:int64)->List<int64> {
+    let pcm:List<int64> = List.New();
+    pcm.Push(a);pcm.Push(b);return pcm;
+}
+fn Signed(bytes:List<int64>,i:int32)->int64 {
+    let raw=bytes.Get(i)+256*bytes.Get(i+1);
+    if raw>=32768 {return raw-65536;}
+    return raw;
+}
+fn Stereo(bytes:List<int64>,first:int64,second:int64) {
+    AssertEq(bytes.Len(),8);
+    AssertEq(Signed(bytes,0),first);AssertEq(Signed(bytes,2),first);
+    AssertEq(Signed(bytes,4),second);AssertEq(Signed(bytes,6),second);
+}
+
+@test
+fn MicrophonesAreIsolatedUntilEachSinkIsEnabled() {
+    let m=d.Create(2,4,2);let s=audio.AudioNew(1,2);
+    let mic=d.Open(m,1,"voice",true);
+    let remote=d.Open(m,2,"voice",false);
+    Assert(mic>0 && remote>0);AssertEq(d.Rate(),48000);
+    Assert(!d.Transmit(m,remote,true));Assert(!d.Monitor(m,remote,true));
+    AssertEq(d.Write(m,mic,Pair(300,-300)),2);
+    d.Write(m,remote,Pair(40,50));
+    Stereo(d.Mix(m,s,2),40,50);
+    AssertEq(d.Energy(m,mic),90000);AssertEq(m.talkers,2);
+    Assert(d.Speaking(m,mic) && d.Speaking(m,remote));
+    AssertEq(d.Sample(m,mic,1),-300);AssertEq(d.Sample(m,remote,1),50);
+    AssertEq(d.NetworkSample(m,mic,1),0);AssertEq(d.NetworkSample(m,remote,1),0);
+    d.Write(m,mic,Pair(11,12));
+    Assert(d.Monitor(m,mic,true));Assert(d.Transmit(m,mic,true));
+    AssertEq(d.NetworkSample(m,mic,1),0);
+    d.Write(m,mic,Pair(13,14));
+    Stereo(d.Mix(m,s,2),0,0);
+    Assert(!m.ducking);AssertEq(d.NetworkSample(m,mic,0),0);
+    Stereo(d.Mix(m,s,2),13,14);
+    Assert(m.ducking);AssertEq(d.NetworkSample(m,mic,1),14);
+    Assert(d.Transmit(m,mic,false));AssertEq(d.NetworkSample(m,mic,0),0);
+    Assert(d.Monitor(m,mic,false));
+    d.Write(m,mic,Pair(1,2));Stereo(d.Mix(m,s,2),0,0);
+}
+
+@test
+fn MeanSquareGateAndMuteDiscardStaleSamples() {
+    let m=d.Create(1,4,2);let s=audio.AudioNew(1,2);
+    let id=d.Open(m,7,"voice",false);
+    Assert(d.SetInput(m,id,16384,100,false));
+    d.Write(m,id,Pair(198,-198));Stereo(d.Mix(m,s,2),0,0);
+    AssertEq(d.Energy(m,id),9801);Assert(!d.Speaking(m,id));
+    AssertEq(d.Sample(m,id,0),0);
+    d.Write(m,id,Pair(200,-200));Stereo(d.Mix(m,s,2),100,-100);
+    Assert(d.Speaking(m,id));AssertEq(d.Energy(m,id),10000);
+    d.Write(m,id,Pair(600,-600));
+    Assert(d.SetInput(m,id,32768,0,true));AssertEq(d.Available(m,id),0);
+    AssertEq(d.Sample(m,id,0),0);AssertEq(d.Energy(m,id),0);
+    AssertEq(d.Write(m,id,Pair(600,600)),0);
+    Assert(d.SetInput(m,id,32768,0,false));Stereo(d.Mix(m,s,2),0,0);
+    AssertEq(m.missing,2);AssertEq(m.talkers,0);
+}
+
+@test
+fn ClipAndStreamTracksDuckMusicWithoutOverwritingSavedGains() {
+    let m=d.Create(4,4,2);let s=audio.AudioNew(2,2);
+    audio.AudioLoadClip(s,1,48000,Pair(800,800));
+    audio.AudioLoadClip(s,2,48000,Pair(60,60));
+    Assert(audio.AudioPlay(s,1,2,true)>=0);
+    Assert(audio.AudioPlay(s,2,1,true)>=0);
+    let bgm=d.Open(m,1,"bgm",false);
+    let sfx=d.Open(m,2,"sfx",false);
+    let actor=d.Open(m,3,"narration",false);
+    let voice=d.Open(m,4,"voice",false);
+    Assert(d.SetTrack(m,"bgm",16384,false));
+    Assert(d.SetTrack(m,"sfx",16384,false));
+    Assert(d.SetDuck(m,8192));
+    d.Write(m,bgm,Pair(160,160));d.Write(m,sfx,Pair(40,40));
+    d.Write(m,actor,Pair(100,100));d.Write(m,voice,Pair(300,300));
+    Stereo(d.Mix(m,s,2),570,570);
+    AssertEq(m.talkers,2);Assert(m.ducking);
+    d.Write(m,voice,Pair(300,300));Assert(d.SetTrack(m,"voice",32768,true));
+    AssertEq(d.Available(m,voice),0);
+    Assert(d.SetTrack(m,"sfx",32768,true));
+    Stereo(d.Mix(m,s,2),400,400);
+    Assert(!m.ducking);AssertEq(m.talkers,0);
+    Stereo(audio.AudioMix(s,2),860,860);
+}
+
+@test
+fn BoundedRingDropsOldestAndPreservesOnlyPostConsentNetworkAudio() {
+    let m=d.Create(1,3,2);let s=audio.AudioNew(1,2);
+    let id=d.Open(m,1,"voice",true);
+    d.Write(m,id,Pair(7,8));
+    d.Transmit(m,id,true);d.Monitor(m,id,true);
+    d.Write(m,id,Pair(9,10));AssertEq(m.dropped,1);AssertEq(d.Available(m,id),3);
+    Stereo(d.Mix(m,s,2),0,9);
+    AssertEq(d.NetworkSample(m,id,0),0);AssertEq(d.NetworkSample(m,id,1),9);
+    AssertEq(d.Sample(m,id,0),8);
+    Stereo(d.Mix(m,s,2),10,0);
+    AssertEq(m.missing,1);AssertEq(d.NetworkSample(m,id,-1),0);
+    AssertEq(d.NetworkSample(m,id,2),0);
+}
+
+@test
+fn MixedHeadroomIsClippedOnlyAfterCombiningAllInputsAndClips() {
+    let m=d.Create(2,2,2);let s=audio.AudioNew(1,2);
+    let a=d.Open(m,1,"voice",false);let b=d.Open(m,2,"voice",false);
+    d.Write(m,a,Pair(40000,-50000));d.Write(m,b,Pair(9000,-9000));
+    AssertEq(m.limited,2);Stereo(d.Mix(m,s,2),32767,-32768);
+    AssertEq(m.clipped,4);AssertEq(audio.AudioClamped(s),4);
+    audio.AudioLoadClip(s,1,48000,Pair(-30000,30000));
+    audio.AudioPlay(s,1,1,false);
+    d.Write(m,a,Pair(30000,-30000));d.Write(m,b,Pair(30000,-30000));
+    Stereo(d.Mix(m,s,2),30000,-30000);AssertEq(m.clipped,4);
+}
+
+@test
+fn SlotReuseCapacityAndBadBlocksAreSafe() {
+    Assert(d.Create(33,4,2).closed);Assert(d.Create(32,96000,2).closed);
+    Assert(d.Create(1,2,3).closed);
+    let m=d.Create(1,2,2);let s=audio.AudioNew(1,2);
+    AssertEq(d.Open(m,1,"sfx",true),0);AssertEq(d.Open(m,0,"voice",true),0);
+    let h=d.Open(m,2,"voice",true);AssertEq(d.Open(m,3,"voice",true),0);
+    Assert(!d.SetInput(m,h,65536,0,false));Assert(!d.SetDuck(m,-1));
+    Assert(!d.SetTrack(m,"unknown",0,true));
+    let oversized=Pair(1,2);oversized.Push(3);
+    AssertEq(d.Write(m,h,oversized),-1);AssertEq(d.Available(m,h),0);
+    d.Write(m,h,Pair(4,5));
+    AssertEq(d.Mix(m,s,3).Len(),0);AssertEq(d.Available(m,h),2);
+    AssertEq(audio.AudioMixCalls(s),0);
+    audio.AudioMix(s,1);
+    AssertEq(audio.AudioMixOverlay(s,2,Pair(1,2),32769,32768).Len(),0);
+    AssertEq(audio.AudioBytesWritten(s),4);AssertEq(audio.AudioMixCalls(s),1);
+    Assert(d.Close(m,h));Assert(!d.Close(m,h));
+    let other=d.Open(m,2,"voice",true);Assert(other>0 && other!=h);
+    AssertEq(d.Write(m,h,Pair(1,2)),-1);Assert(!d.Transmit(m,h,true));
+    AssertEq(d.Available(m,other),0);AssertEq(d.Sample(m,h,0),0);
+    d.Dispose(m);d.Dispose(m);AssertEq(m.active,0);
+    AssertEq(d.Write(m,other,Pair(3,4)),-1);AssertEq(d.Mix(m,s,2).Len(),0);
+}

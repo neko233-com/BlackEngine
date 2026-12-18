@@ -1,0 +1,129 @@
+import "../src/editor/StudioStorage.wang" as storage;
+import "../src/editor/Editor.wang" as ed;
+import "../src/editor/SceneIo.wang" as io;
+import "../src/ui/Workspace.wang" as ui;
+import "../src/core/Component.wang" as components;
+import fs;
+@Version("1")
+
+@test
+fn LayoutRestoreIsAtomicAndVersioned() {
+    let a = ui.Studio();
+    let b = ui.Admin();
+    a.sidebar = 340;
+    b.inspector = 390;
+    let text = storage.SerializeLayout(a, b);
+    a.sidebar = 121;
+    b.inspector = 260;
+    Assert(!storage.RestoreLayout("layout1 330 300 220 220 -1", a, b));
+    AssertEq(a.sidebar, 121);
+    Assert(storage.RestoreLayout(text, a, b));
+    AssertEq(a.sidebar, 340);
+    AssertEq(b.inspector, 390);
+}
+
+@test
+fn LoadRejectsTruncationAndKeepsPreviousSave() {
+    let path = fs.temp_dir("studio-save") + "/sample.scene";
+    let st = ed.EditorNew(640, 360);
+    let before = io.DocToText(st.doc);
+    Assert(storage.Store(st, path));
+    ed.EditorSelect(st, 2);
+    ed.EditorMove(st, 1.0, 0.0, 1.0);
+    let after = io.DocToText(st.doc);
+    Assert(before != after);
+    Assert(storage.Store(st, path));
+    AssertEq(fs.read_text(path + ".previous"), before);
+    Assert(storage.Load(st, path + ".previous"));
+    AssertEq(io.DocToText(st.doc), before);
+    AssertEq(st.history.undo.Len(), 0);
+    fs.write_text(path, after + "entity 2 incomplete\n");
+    Assert(!storage.Load(st, path));
+    AssertEq(io.DocToText(st.doc), before);
+}
+
+@test
+fn CameraRoundtripPreservesOrderSettingsAndFollow() {
+    let path = fs.temp_dir("studio-camera") + "/sample.scene";
+    let st = ed.EditorNew(640, 360);
+    let plain = io.DocToText(st.doc);
+    Assert(storage.Store(st, path));
+    AssertEq(fs.read_text(path), plain);
+    Assert(ed.EditorAttachCamera(st, 3));
+    Assert(ed.EditorAttachCamera(st, 1));
+    let camera = components.RegGet(st.components, 3, "camera");
+    camera.SetEnabled(false);
+    Assert(camera.SetPropF64(3, 43.75));
+    Assert(camera.SetPropF64(4, -7.0));
+    let records = components.RegSnapshot(st.components);
+    Assert(storage.Store(st, path));
+    let text = fs.read_text(path);
+    AssertEq(text, plain + "component " + records.Get(0) + "\ncomponent " + records.Get(1) + "\n");
+    AssertEq(fs.read_text(path + ".previous"), plain);
+    Assert(storage.Load(st, path + ".previous"));
+    AssertEq(st.components.items.Len(), 0);
+    Assert(storage.Load(st, path));
+    AssertEq(st.components.items.Len(), 2);
+    AssertEq(components.RegAt(st.components, 0).ToData(), records.Get(0));
+    AssertEq(components.RegAt(st.components, 1).ToData(), records.Get(1));
+    Assert(storage.Store(st, path));
+    AssertEq(fs.read_text(path), text);
+    let moving = components.RegGet(st.components, 1, "camera");
+    let old_x = moving.PropF64(5);
+    ed.EditorSelect(st, 1);
+    ed.EditorMove(st, 2.0, 0.0, 0.0);
+    ed.EditorTickComponents(st, 0.05);
+    Assert(moving.PropF64(5) > old_x);
+}
+
+@test
+fn RejectBadCameraWithoutApplyingSceneOrDiscardingEdits() {
+    let path = fs.temp_dir("studio-corrupt") + "/broken.scene";
+    let st = ed.EditorNew(640, 360);
+    let plain = io.DocToText(st.doc);
+    Assert(ed.EditorAttachCamera(st, 1));
+    let record = components.RegAt(st.components, 0).ToData();
+    let line = "component " + record + "\n";
+    Assert(storage.ValidScene(plain + line));
+    Assert(!storage.ValidScene(plain + line + line));
+    Assert(!storage.ValidScene(plain + line.Replace("camera|1|", "camera|999|")));
+    Assert(!storage.ValidScene(plain + line.Replace("camera|", "unknown|")));
+    Assert(!storage.ValidScene(plain + line.Replace("|true|", "|maybe|")));
+    Assert(!storage.ValidScene(plain + line.Replace("60.000000", "NaN")));
+    Assert(!storage.ValidScene(plain + line.Replace("60.000000", "180.000000")));
+    Assert(!storage.ValidScene(plain + line.Replace("60.000000", "")));
+    Assert(!storage.ValidScene(plain + "component camera|1|true\n"));
+    ed.EditorSelect(st, 1);
+    ed.EditorMove(st, 2.0, 0.0, 0.0);
+    let updated = io.DocToText(st.doc);
+    let camera = components.RegAt(st.components, 0).ToData();
+    let length = st.history.undo.Len();
+    fs.write_text(path, plain + line + line);
+    Assert(!storage.Load(st, path));
+    AssertEq(st.selected, 1);
+    AssertEq(st.history.undo.Len(), length);
+    AssertEq(io.DocToText(st.doc), updated);
+    AssertEq(components.RegAt(st.components, 0).ToData(), camera);
+    Assert(st.dirty);
+}
+
+@test
+fn FailedCameraStorePreservesSceneAndPreviousVersion() {
+    let path = fs.temp_dir("studio-write") + "/sample.scene";
+    let st = ed.EditorNew(640, 360);
+    Assert(storage.Store(st, path));
+    Assert(ed.EditorAttachCamera(st, 1));
+    Assert(storage.Store(st, path));
+    let before = fs.read_text(path);
+    let backup = fs.read_text(path + ".previous");
+    ed.EditorSelect(st, 1);
+    let c = components.RegAt(st.components, 0);
+    Assert(c.SetPropF64(3, 0.0));
+    Assert(!storage.Store(st, path));
+    Assert(c.SetPropF64(3, 60.0));
+    st.doc.sc.entities.Remove(1);
+    Assert(!storage.Store(st, path));
+    AssertEq(fs.read_text(path), before);
+    AssertEq(fs.read_text(path + ".previous"), backup);
+    Assert(st.dirty);
+}

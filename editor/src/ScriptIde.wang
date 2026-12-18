@@ -1,0 +1,368 @@
+// Windows x64. No PATH search, shell association, command template or
+// project-provided tool. Never pass the workspace itself to the editor.
+import gui;
+import "Host.wang" as host;
+@Version("1")
+
+let USER:int64=-2147483647;
+let MACHINE:int64=-2147483646;
+let PREF:string="Software\\neko233\\BlackEngine-Editor\\Preferences";
+let APPS:string="Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\";
+fn K(name:string)->ptr{return Ptr.Resolve("kernel32.dll",name);}
+fn Reg(name:string)->ptr{return Ptr.Resolve("advapi32.dll",name);}
+fn Parent(path:string)->string{
+    let parts=path.Split("\\");
+    let n=path.Len()-parts.Get(parts.Len()-1).Len()-1;
+    if(n<1){return "";}
+    return path.Substr(0,n);
+}
+fn Component(name:string)->bool{
+    if(name=="" || name.Trim()!=name || name.EndsWith(".") || name.Contains("..") ||
+       name.Contains(":") || name.Contains("\"") || name.Contains("?") || name.Contains("*") ||
+       name.Contains("|") || name.Contains("<") || name.Contains(">")){return false;}
+    let stem=name.Split(".").Get(0).Trim().ToLower();
+    if(stem=="con" || stem=="aux" || stem=="nul" || stem=="prn" || stem=="conin$" || stem=="conout$"){return false;}
+    if(stem.Len()==4 && (stem.StartsWith("com") || stem.StartsWith("lpt")) &&
+       "0123456789¹²³".Contains(stem.Substr(3,1))){return false;}
+    let bytes=Ptr.ToCstr(name);
+    var i:int32=0;
+    while(Ptr.LoadU8(Ptr.Add(bytes,i))>=32){i+=1;}
+    let valid=Ptr.LoadU8(Ptr.Add(bytes,i))==0 && Ptr.ReadCstr(bytes)==name;
+    Ptr.Free(bytes);
+    return valid;
+}
+fn Clean(path:string)->bool{
+    if(path.Len()<4 || path.Len()>1024 || path.Contains("/") || path.EndsWith("\\") ||
+       path.Contains("\\\\") || path.Substr(1,2)!=":\\" ||
+       !"abcdefghijklmnopqrstuvwxyz".Contains(path.Substr(0,1).ToLower())){return false;}
+    let parts=path.Split("\\");
+    var i:int32=1;
+    while(i<parts.Len()){
+        if(!Component(parts.Get(i))){return false;}
+        i+=1;
+    }
+    return true;
+}
+pub fn Supports(path:string)->bool{
+    if(path=="" || path.Len()>512 || path.Contains("\\") || path.Contains("//") || path.StartsWith("/")){return false;}
+    let parts=path.Split("/");
+    var i:int32=0;
+    while(i<parts.Len()){
+        let part=parts.Get(i);
+        if(!Component(part) || part.StartsWith(".")){return false;}
+        i+=1;
+    }
+    let name=parts.Get(parts.Len()-1).ToLower();
+    let ext=name.Split(".");
+    if(ext.Len()<2){return false;}
+    let formats="|wang|json|toml|xml|yaml|yml|ini|txt|md|csv|tsv|cs|js|ts|lua|py|rs|cpp|c|h|hpp|shader|hlsl|glsl|wgsl|vert|frag|";
+    return formats.Contains("|"+ext.Get(ext.Len()-1)+"|");
+}
+// Exposed for deterministic argument tests. Only the project browser's
+// roots are eligible. No relative executable, switch or ADS can appear.
+pub fn Document(root:string,path:string)->string{
+    let base=root.Replace("/","\\");
+    if(!Clean(base) || !Supports(path)){return "";}
+    if(!path.StartsWith("src/") && !path.StartsWith("assets/") && !path.StartsWith("Editor/") &&
+       path!="blackengine.project.json" && path!="game.settings.json" && path!="gamepad.settings.json" &&
+       path!="keyboard.settings.json" && path!="player.settings.json" && path!="wang.toml"){return "";}
+    return base+"\\"+path.Replace("/","\\");
+}
+pub fn EditorPath(root:string,exe:string)->bool{
+    let base=root.Replace("/","\\");
+    if(!Clean(base) || !Clean(exe) || exe.ToLower().StartsWith(base.ToLower()+"\\") || Parent(exe).Len()<4){return false;}
+    let parts=exe.ToLower().Split("\\");
+    let file=parts.Get(parts.Len()-1);
+    return file=="code.exe" || file=="rider64.exe" || file=="code - insiders.exe" || file=="vscodium.exe" ||
+        file=="cursor.exe" || file=="notepad++.exe" || file=="sublime_text.exe" || file=="devenv.exe" ||
+        file=="idea64.exe" || file=="webstorm64.exe" || file=="clion64.exe" || file=="zed.exe";
+}
+pub fn Command(root:string,path:string,exe:string)->string{
+    let file=Document(root,path);
+    if(file=="" || !EditorPath(root,exe)){return "";}
+    return "\""+exe+"\" \""+file+"\"";
+}
+fn CloseAll(pins:List<ptr>){
+    while(pins.Len()>0){Ptr.CallI32(K("CloseHandle"),pins.Pop());}
+}
+// Keep every directory and the final file pinned until CreateProcessW
+// returns. Reject alternate spellings (8.3, SUBST), links and non-disk files.
+fn Pin(pins:List<ptr>,path:string,dir:bool)->bool{
+    let text=gui.to_utf16(path);
+    var flags:int64=2097152;
+    var access:int64=-2147483648;
+    var share:int64=1;
+    if(dir){flags=35651584;access=128;share=3;}
+    let h=Ptr.CallPtr(K("CreateFileW"),text,access,share,0,3,flags,0);
+    Ptr.Free(text);
+    if(Ptr.CallI32(K("GetFileType"),h)!=1){return false;}
+    pins.Push(h);
+    let stat=Ptr.Alloc(56);
+    var ok=Ptr.CallI32(K("GetFileInformationByHandle"),h,stat)!=0;
+    let attr=Ptr.LoadI32(stat);
+    ok=ok && attr/1024%2==0 && (attr/16%2!=0)==dir && (dir || Ptr.LoadI32(Ptr.Add(stat,40))==1);
+    Ptr.Free(stat);
+    if(!ok){return false;}
+    let buf=Ptr.Alloc(8192);
+    let n=Ptr.CallI32(K("GetFinalPathNameByHandleW"),h,buf,4096,0);
+    ok=n>0 && n<4096 && gui.from_utf16(buf).ToLower()=="\\\\?\\"+path.ToLower();
+    Ptr.Free(buf);
+    return ok;
+}
+fn Hold(pins:List<ptr>,path:string,dir:bool)->bool{
+    if(!Clean(path)){return false;}
+    let drive=gui.to_utf16(path.Substr(0,3));
+    let fixed=Ptr.CallI32(K("GetDriveTypeW"),drive)==3;
+    Ptr.Free(drive);
+    if(!fixed){return false;}
+    let parts=path.Split("\\");
+    var part=parts.Get(0);
+    var i:int32=1;
+    while(i<parts.Len()){
+        part+="\\"+parts.Get(i);
+        if(!Pin(pins,part,dir || i+1<parts.Len())){return false;}
+        i+=1;
+    }
+    return true;
+}
+fn Usable(root:string,exe:string)->bool{
+    if(!EditorPath(root,exe) || !host.Safe(exe)){return false;}
+    let pins:List<ptr> = List.New();
+    var ok=Hold(pins,root.Replace("/","\\"),true) && Hold(pins,exe,false);
+    if(ok){
+        let path=gui.to_utf16(exe);
+        let kind=Ptr.Alloc(4);
+        ok=Ptr.CallI32(K("GetBinaryTypeW"),path,kind)!=0 && (Ptr.LoadI32(kind)==0 || Ptr.LoadI32(kind)==6);
+        Ptr.Free(kind);Ptr.Free(path);
+    }
+    CloseAll(pins);
+    return ok;
+}
+fn RegText(hive:int64,key:string,name:string)->string{
+    let path=gui.to_utf16(key);let field=gui.to_utf16(name);
+    let size=Ptr.Alloc(4);let buf=Ptr.Alloc(4096);
+    Ptr.StoreI32(size,4094);
+    var result="";
+    // REG_SZ only; never expand variables or parse DisplayIcon/command lines.
+    if(Ptr.CallI32(Reg("RegGetValueW"),hive,path,field,2,0,buf,size)==0 &&
+       Ptr.LoadI32(size)==2+2*Ptr.CallI32(K("lstrlenW"),buf)){result=gui.from_utf16(buf);}
+    Ptr.Free(buf);Ptr.Free(size);Ptr.Free(field);Ptr.Free(path);
+    return result;
+}
+fn Remember(exe:string)->bool{
+    let key=gui.to_utf16(PREF);let field=gui.to_utf16("ScriptEditor");
+    let path=gui.to_utf16(exe);
+    let bytes=2+2*Ptr.CallI32(K("lstrlenW"),path);
+    let ok=Ptr.CallI32(Reg("RegSetKeyValueW"),USER,key,field,1,path,bytes)==0;
+    Ptr.Free(path);Ptr.Free(field);Ptr.Free(key);
+    return ok;
+}
+fn Folder(id:int64)->string{
+    let path=Ptr.Alloc(1040);
+    var result="";
+    if(Ptr.CallI32(Ptr.Resolve("shell32.dll","SHGetFolderPathW"),0,id,0,0,path)==0){result=gui.from_utf16(path);}
+    Ptr.Free(path);
+    return result;
+}
+// Rider's build.txt is RD-<branch>.<build>.<patch>. Compare components
+// numerically across Toolbox and standalone installs, never lexicographically.
+fn Version(text:string)->List<int64>{
+    let empty:List<int64> = List.New();
+    let parts=text.Split(".");
+    if(parts.Len()<2 || parts.Len()>4 || text.EndsWith(".")){return empty;}
+    let result:List<int64> = List.New();
+    var i:int32=0;
+    while(i<parts.Len()){
+        let part=parts.Get(i);
+        if(part=="" || part.Len()>8){return empty;}
+        var j:int32=0;
+        while(j<part.Len()){
+            if(!"0123456789".Contains(part.Substr(j,1))){return empty;}
+            j+=1;
+        }
+        result.Push(ParseI64(part));i+=1;
+    }
+    while(result.Len()<4){result.Push(0);}
+    return result;
+}
+pub fn Newer(candidate:string,current:string)->bool{
+    let a=Version(candidate);let b=Version(current);
+    if(a.Len()==0){return false;}
+    if(b.Len()==0){return true;}
+    var i:int32=0;
+    while(i<4){
+        if(a.Get(i)!=b.Get(i)){return a.Get(i)>b.Get(i);}
+        i+=1;
+    }
+    return false;
+}
+class Search {root:string;code:string;rider:string;build:string;}
+fn Candidate(s:Search,exe:string){
+    if(s.code!="" || exe==""){return;}
+    let path=exe.ToLower();
+    if(path.EndsWith("\\code.exe")){
+        if(Usable(s.root,exe)){s.code=exe;}
+        return;
+    }
+    if(!path.EndsWith("\\bin\\rider64.exe") || !Usable(s.root,exe)){return;}
+    let build=Parent(Parent(exe))+"\\build.txt";
+    let data=host.BoundedSnapshot(build,128,true,6);
+    if(Ptr.IsNull(data.data)){return;}
+    let text=host.Ascii(data.data,data.size).Trim();
+    Ptr.Free(data.data);
+    if(!text.StartsWith("RD-")){return;}
+    let number=text.Substr(3,text.Len()-3);
+    if(Newer(number,s.build)){s.build=number;s.rider=exe;}
+}
+// Inspect only application registrations; never enumerate a working
+// directory, PATH or the project for executables. Custom installation
+// drives are supported via the registered InstallLocation directory.
+fn Registered(s:Search,hive:int64,key:string){
+    let sub=gui.to_utf16(key);
+    let handle=Ptr.Alloc(8);
+    let opened=Ptr.CallI32(Reg("RegOpenKeyExW"),hive,sub,0,8,handle)==0;
+    Ptr.Free(sub);
+    if(opened){
+        let h=Ptr.LoadPtr(handle);
+        let buf=Ptr.Alloc(1024);let size=Ptr.Alloc(4);
+        var i:int64=0;
+        while(i<4096 && s.code==""){
+            Ptr.StoreI32(size,511);
+            if(Ptr.CallI32(Reg("RegEnumKeyExW"),h,i,buf,size,0,0,0,0)!=0){break;}
+            let path=key+"\\"+gui.from_utf16(buf);
+            let title=RegText(hive,path,"DisplayName");
+            let code=title=="Microsoft Visual Studio Code" || title=="Microsoft Visual Studio Code (User)";
+            if(code || title=="JetBrains Rider" || title.StartsWith("JetBrains Rider 20") || title.StartsWith("Rider 20")){
+                var dir=RegText(hive,path,"InstallLocation");
+                if(dir.EndsWith("\\")){dir=dir.Substr(0,dir.Len()-1);}
+                if(Clean(dir)){
+                    if(code){Candidate(s,dir+"\\Code.exe");}
+                    else{Candidate(s,dir+"\\bin\\rider64.exe");}
+                }
+            }
+            i+=1;
+        }
+        Ptr.Free(size);Ptr.Free(buf);
+        Ptr.CallI32(Reg("RegCloseKey"),h);
+    }
+    Ptr.Free(handle);
+}
+// Depth is fixed: standalone Rider*, Toolbox Rider/ch-*/<build>.
+fn Installed(s:Search,root:string,pattern:string){
+    if(!Clean(root) || !host.Safe(root)){return;}
+    let data=Ptr.Alloc(604);
+    let search=gui.to_utf16(root+"\\"+pattern);
+    let h=Ptr.CallPtr(K("FindFirstFileW"),search,data);
+    Ptr.Free(search);
+    let raw=Ptr.Alloc(8);Ptr.StorePtr(raw,h);
+    let valid=Ptr.LoadI64(raw)!=-1;
+    Ptr.Free(raw);
+    if(valid){
+        var count:int32=0;
+        while(count<128){
+            let name=gui.from_utf16(Ptr.Add(data,44));
+            let attrs=Ptr.LoadI32(data);
+            if(Component(name) && attrs/16%2!=0 && attrs/1024%2==0){
+                let dir=root+"\\"+name;
+                if(pattern=="ch-*"){Installed(s,dir,"*");}
+                else{Candidate(s,dir+"\\bin\\rider64.exe");}
+            }
+            count+=1;
+            if(Ptr.CallI32(K("FindNextFileW"),h,data)==0){break;}
+        }
+        Ptr.CallI32(K("FindClose"),h);
+    }
+    Ptr.Free(data);
+}
+pub fn Resolve(root:string)->string{
+    let manual=RegText(USER,PREF,"ScriptEditor");
+    if(Usable(root,manual)){return manual;}
+    let s=new Search{root:root,code:"",rider:"",build:""};
+    let local=Folder(28);let programs=Folder(38);let x86=Folder(42);
+    Candidate(s,local+"\\Programs\\Microsoft VS Code\\Code.exe");
+    Candidate(s,programs+"\\Microsoft VS Code\\Code.exe");
+    Candidate(s,x86+"\\Microsoft VS Code\\Code.exe");
+    Candidate(s,RegText(USER,APPS+"Code.exe",""));
+    Candidate(s,RegText(MACHINE,APPS+"Code.exe",""));
+    if(s.code!=""){return s.code;}
+    let uninstall="\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+    Registered(s,USER,"Software"+uninstall);
+    Registered(s,MACHINE,"Software"+uninstall);
+    Registered(s,MACHINE,"Software\\WOW6432Node"+uninstall);
+    if(s.code!=""){return s.code;}
+    Candidate(s,RegText(USER,APPS+"rider64.exe",""));
+    Candidate(s,RegText(MACHINE,APPS+"rider64.exe",""));
+    Installed(s,programs+"\\JetBrains","*Rider*");
+    Installed(s,local+"\\Programs","*Rider*");
+    Installed(s,local+"\\Programs\\JetBrains","*Rider*");
+    Installed(s,local+"\\JetBrains\\Toolbox\\apps\\Rider","ch-*");
+    return s.rider;
+}
+pub fn Bind(root:string,owner:ptr,zh:bool)->string{
+    if(Ptr.IsNull(owner)){return "invalid";}
+    // OPENFILENAMEW (x64); do not change the editor's working directory,
+    // dereference shortcuts, or put the selection in the recent list.
+    let form=Ptr.Alloc(152);
+    let file=Ptr.Alloc(4096);
+    let label=gui.to_utf16("Editors (*.exe)");
+    let mask=gui.to_utf16("*.exe");
+    let filter=Ptr.Alloc(64);
+    // A file filter is a series of NUL-terminated label/mask pairs.
+    Ptr.CallPtr(K("lstrcpyW"),filter,label);
+    let offset=2*(Ptr.CallI32(K("lstrlenW"),label)+1);
+    Ptr.CallPtr(K("lstrcpyW"),Ptr.Add(filter,offset),mask);
+    Ptr.StoreI32(Ptr.Add(filter,offset+10),0);
+    Ptr.Free(label);Ptr.Free(mask);
+    var prompt="Select a trusted code editor (.exe)";
+    if(zh){prompt="选择可信的代码编辑器 (.exe)";}
+    let title=gui.to_utf16(prompt);
+    let initial=gui.to_utf16(Folder(38));
+    Ptr.StoreI32(form,152);Ptr.StorePtr(Ptr.Add(form,8),owner);
+    Ptr.StorePtr(Ptr.Add(form,24),filter);Ptr.StoreI32(Ptr.Add(form,44),1);
+    Ptr.StorePtr(Ptr.Add(form,48),file);Ptr.StoreI32(Ptr.Add(form,56),2048);
+    Ptr.StorePtr(Ptr.Add(form,80),initial);Ptr.StorePtr(Ptr.Add(form,88),title);
+    Ptr.StoreI32(Ptr.Add(form,96),0x0218180c);
+    var result="cancelled";
+    if(Ptr.CallI32(Ptr.Resolve("comdlg32.dll","GetOpenFileNameW"),form)!=0){
+        let exe=gui.from_utf16(file);
+        if(!Usable(root,exe)){result="invalid";}
+        else if(!Remember(exe)){result="save-failed";}
+        else{result="bound";}
+    }else if(Ptr.CallI32(Ptr.Resolve("comdlg32.dll","CommDlgExtendedError"))!=0){result="failed";}
+    Ptr.Free(initial);Ptr.Free(title);Ptr.Free(filter);Ptr.Free(file);Ptr.Free(form);
+    return result;
+}
+fn Launch(exe:string,line:string)->bool{
+    let app=gui.to_utf16(exe);let cmd=gui.to_utf16(line);
+    let cwd=gui.to_utf16(Parent(exe));
+    let startup=Ptr.Alloc(104);let info=Ptr.Alloc(24);
+    Ptr.StoreI32(startup,104);
+    let ok=Ptr.CallI32(K("CreateProcessW"),app,cmd,0,0,0,0,0,cwd,startup,info)!=0;
+    if(ok){
+        Ptr.CallI32(K("CloseHandle"),Ptr.LoadPtr(Ptr.Add(info,8)));
+        Ptr.CallI32(K("CloseHandle"),Ptr.LoadPtr(info));
+    }
+    Ptr.Free(info);Ptr.Free(startup);Ptr.Free(cwd);Ptr.Free(cmd);Ptr.Free(app);
+    return ok;
+}
+pub fn Open(root:string,path:string,owner:ptr,zh:bool)->string{
+    let file=Document(root,path);
+    let pins:List<ptr> = List.New();
+    if(file=="" || !Hold(pins,file,false)){CloseAll(pins);return "invalid";}
+    var exe=Resolve(root);
+    if(exe==""){
+        CloseAll(pins);
+        let result=Bind(root,owner,zh);
+        if(result!="bound"){return result;}
+        exe=RegText(USER,PREF,"ScriptEditor");
+        if(!Hold(pins,file,false)){CloseAll(pins);return "invalid";}
+    }
+    let line=Command(root,path,exe);
+    var status="invalid";
+    if(line!="" && Hold(pins,exe,false)){
+        status="failed";
+        if(Launch(exe,line)){status="opened";}
+    }
+    CloseAll(pins);
+    return status;
+}

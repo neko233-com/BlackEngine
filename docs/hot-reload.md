@@ -9,14 +9,14 @@ BlackEngine 编辑器开发期热重载车道说明。规则与语言侧机制�
 | 编辑器 / 开发期 | VM（解释器）+ `.wanglib` 整包装载 / 卸载 | 支持：改代码保存即换装，进程不重启 |
 | 发布产物 | Cranelift native | **不支持**：原生二进制无法原地换代码，性能优先 |
 
-不要给 native 产物加热更逻辑。native 路径的 `hot_reload.wang` 只提供状态契约与校验，不调用任何装载/卸载入口。
+不要给 native 产物加热更逻辑。native 路径的 `HotReload.wang` 只提供状态契约与校验，不调用任何装载/卸载入口。
 
 ## 2. 职责边界（已核对语言侧内置表）
 
 Wang 脚本层**没有**进程 spawn 内置，也**没有**运行时装载 `.wanglib` 的内置入口（已对 `builtins.rs` 内置注册表逐项核对：仅 `os.exit`，无 `exec`/`spawn`/`load_lib`）。因此：
 
 - **宿主 / CLI watcher 拥有**：监视文件变化 → 重新编译出 `.wanglib` → `Vm::load(preserve_hot=true)` → 安全点换装。对应命令：`wang run -w`、`wang run app.wanglib --watch`。
-- **引擎 `src/editor/hot_reload.wang` 拥有**：
+- **引擎 `src/editor/HotReload.wang` 拥有**：
   - 换装前状态快照（保留三元组）；
   - 换装后逐位校验，决定 accept / reject；
   - 字段 schema 兼容分类与回滚记录；
@@ -80,13 +80,13 @@ $w = "...\wang\target\debug\wang.exe"
 # result: 94 passed, 0 skipped, 0 failed, 94 total
 ```
 
-其中热更契约用例 10 个（`tests/editor_hot_reload.test.wang`）：快照等值 / 任一字段漂移 / accept 计数 / reject 保留旧快照 / 增删字段原因 / 类型不兼容 / 改名不兼容 / 拒绝原因累积保留版本。
+其中热更契约用例 10 个（`tests/EditorHotReload.test.wang`）：快照等值 / 任一字段漂移 / accept 计数 / reject 保留旧快照 / 增删字段原因 / 类型不兼容 / 改名不兼容 / 拒绝原因累积保留版本。
 
 无头运行器（VM）输出：
 
 ```
 == editor hot-reload dev harness ==
-config: poll_ms=200 watch=build/scene.wang
+config: poll_ms=200 watch=build/Scene.wang
 pre  : pos=-1.199999,0.500000,0.300000 score=10 entities=4
 post : pos=-1.199999,0.500000,0.300000 score=10 entities=4
 verify accept: ok=true reload=1 reject=0 verify_ms=0
@@ -135,7 +135,7 @@ status: reload=1 reject=1 version=v1 status=rejected
   WorkingSet 前 20 轮涨 0.21 MB 后走平；Private 涨 0.30 MB 后稳定在 3.62–3.64 MB，末两点持平，**未见单调增长**。
 - 换装后状态保留：末轮心跳 `score=10 entities=4`，未被重置；`px/py/pz` 为类型未变的 `hot var`，按字段名迁移保留。
 
-**B. 引擎契约层（单进程内基准 `src/editor/bench_hotreload.wang`）**
+**B. 引擎契约层（单进程内基准 `src/editor/BenchHotreload.wang`）**
 
 - 50 轮 × 每轮 500 次「快照 → classify → diff → 逐位 verify/accept」；accept=25000，reject=0。
 - 每轮（500 次内层）块耗时：P50 242 ms，P99 341 ms，min 191 ms，max 342 ms（这是内层批量块耗时，不是单次换装成本；单次换装成本见 A 层）。
@@ -152,7 +152,7 @@ status: reload=1 reject=1 version=v1 status=rejected
 - 批量 50 次 RSS / P50/P99 已实测（见上节）；样本为 debug 构建、本机单进程，release 与多轮长跑未测。
 ---
 
-## 9. 运行时热更车道（`src/runtime/hot_reload.wang`）
+## 9. 运行时热更车道（`src/runtime/HotReload.wang`）
 
 编辑器 dev-path（第 1–8 节）换的是**代码包**；本节换的是**运行中的游戏数据**：启动后新增 prefab、修改实例字段/变换、替换图片资源。两者互不依赖，可同时存在。
 
@@ -234,13 +234,13 @@ run_scenario(verbose) -> ScenarioReport
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 $be = "C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine"
 
-& $w check "$be\src\runtime\hot_reload.wang"
+& $w check "$be\src\runtime\HotReload.wang"
 # ok: 3 module(s), 54 function(s), 12 struct(s)
 
-& $w test "$be\tests\hot_reload.test.wang" -j 1
+& $w test "$be\tests\HotReload.test.wang" -j 1
 # result: 13 passed, 0 skipped, 0 failed, 13 total
 
-& $w test "$be\tests\hot_reload.test.wang" -j 1 --native
+& $w test "$be\tests\HotReload.test.wang" -j 1 --native
 # native: 13 passed, 0 failed, 0 unsupported, 1 file(s)
 ```
 
@@ -248,8 +248,8 @@ $be = "C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine"
 
 ### 9.6 边界与未做
 
-- **[planned] PNG 落盘**：本车道只产出离屏 `image.Image` 并用 `frame_hash` 验证，未写 PNG。需要肉眼图时由宿主/调用方调 `core/image_io.wang` 导出；当前无新增出图功能。
-- **[planned] 与 `editor/scene_io_yaml.wang` 的 YAML 双向绑定**：本车道接受内存中的 `Prefab`/`image.Image`，未接文件监听或 YAML 解析；YAML 序列化模块只读复用，未修改。
+- **[planned] PNG 落盘**：本车道只产出离屏 `image.Image` 并用 `frame_hash` 验证，未写 PNG。需要肉眼图时由宿主/调用方调 `core/ImageIo.wang` 导出；当前无新增出图功能。
+- **[planned] 与 `editor/SceneIoYaml.wang` 的 YAML 双向绑定**：本车道接受内存中的 `Prefab`/`image.Image`，未接文件监听或 YAML 解析；YAML 序列化模块只读复用，未修改。
 - **[planned] `docs/interface-lock.md` 登记**：本车道纯新增模块，没有改动任何已冻结签名；接口锁文件不属于本车道可写范围，未更新。若整合者决定冻结本节 API，需在同一次改动里补记。
-- **[blocked] 与 `src/scene/prefab.wang` 的 AssetManager 句柄打通**：现有 prefab 模块走 refcount 句柄 + 磁盘读取；本车道资产表直接持有 `image.Image`。两者尚未桥接（本车道不修改既有模块）。
+- **[blocked] 与 `src/scene/Prefab.wang` 的 AssetManager 句柄打通**：现有 prefab 模块走 refcount 句柄 + 磁盘读取；本车道资产表直接持有 `image.Image`。两者尚未桥接（本车道不修改既有模块）。
 - **[未验证] release AOT 构建产物**：当前只验证 debug 解释器与 `--native` 测试通道，未打 release 包实测长跑。

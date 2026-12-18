@@ -83,7 +83,7 @@ try {
 $stage = [IO.Directory]::CreateDirectory("$fixture/player").FullName
 Copy-Item -LiteralPath "$root/wang.toml" -Destination $stage
 Copy-Item -LiteralPath "$root/src" -Destination $stage -Recurse
-$entry = "$stage/src/player_geometry.wang"
+$entry = "$stage/src/PlayerGeometry.wang"
 & "$root/tools/stage-game.ps1" -Project $Project -Stage $stage -Entry $entry -Speed ($Settings ? 2 : 1)
 $component = "$package/com.blackengine.player.PlayerActivity"
 $remote = "/sdcard/Android/data/$package/files/feed"

@@ -59,7 +59,7 @@ pwsh -NoProfile -File tools/android/verify-mumu-comparison.ps1 -Template demo2d 
 
 ### 本机复验（2026-12-13）
 
-24 项入口限制及双 ABI 包内容对照通过：build/comparison-tests/40ac53e624924bbfa803a42402d07c06。两份测试工程均有独立 Editor/toolbar.beui 和 toolbar.wang，普通与预览 APK 均未发现这些文件，DEX 和玩法原生库中也未发现测试标记。以下均为 MuMu 0，Android 15 x86_64，实装摘要匹配，测试后已卸载。每一行对应一次独立的对照运行，不把截图和 tick 计为独立案例。
+24 项入口限制及双 ABI 包内容对照通过：build/comparison-tests/40ac53e624924bbfa803a42402d07c06。两份测试工程均有独立 Editor/toolbar.beui 和 Toolbar.wang，普通与预览 APK 均未发现这些文件，DEX 和玩法原生库中也未发现测试标记。以下均为 MuMu 0，Android 15 x86_64，实装摘要匹配，测试后已卸载。每一行对应一次独立的对照运行，不把截图和 tick 计为独立案例。
 
 | 模板 | 校验结果 | build/comparison-checks/ 下的证据 |
 | --- | --- | --- |

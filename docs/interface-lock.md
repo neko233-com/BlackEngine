@@ -8,13 +8,13 @@ Status labels are mandatory on every capability claim:
 
 ## 编辑器分隔条按比例吸附
 
-- `editor/src/split_steps.wang` 的 `snap(first,total)`、`shifted(first,total,delta,enabled)` 和 `share(first,second)` 使用 int64 客户区像素，enabled 为 bool，返回 int64。share 对非正尺寸返回 -1。
+- `editor/src/SplitSteps.wang` 的 `snap(first,total)`、`shifted(first,total,delta,enabled)` 和 `share(first,second)` 使用 int64 客户区像素，enabled 为 bool，返回 int64。share 对非正尺寸返回 -1。
 - `docktree.resize_step(t:Tree,index:int32,dx:int64,dy:int64,snap:bool)->bool` 与 `layouts.preview_columns_step(p:Plan,b:Book,w:int64,h:int64,edge:string,dx:int64,snap:bool)->bool` 从捕获时的布局求解。现有 resize 和 preview_columns 保持自由拖动。两模块新增 leading_pixels 和 trailing_pixels，参数分别为 (Tree,int32) 或 (Plan,string)，不可用时返回 0。
 - `workspace.divider_share(s:State,v:gui.Ui,edge:string)->int64` 返回实际首侧百分比，分隔条不可用时返回 -1。布局回放保持 blackengine.layout-replay/1，在拖动截图行增加可选 previewShare，见[操作和回读](../editor/docs/layout-replay.md#吸附回放)。
 
 ## 对象池跨帧回收
 
-`src/core/object_pool.wang` 保留原槽号接口。下列签名中 p 为 ObjectPool，id 和 serial 为 int64。
+`src/core/ObjectPool.wang` 保留原槽号接口。下列签名中 p 为 ObjectPool，id 和 serial 为 int64。
 
 - `ObjectSerial(p,id) -> int64` 对活动槽返回池内唯一的正序号，对无效槽返回 0。`used` 数组保存最后发放序号，0 代表从未发放。旧代码检查使用历史时应判断大于 0。
 - `ObjectIsCurrent(p,id,serial) -> bool` 无副作用。`ObjectReleaseCurrent(p,id,serial) -> bool` 对越界返回范围错误，对已释放或序号不匹配返回 `PoolErrStaleCode()`，保留当前载荷和分配状态。序号只在同一池实例中有效。
@@ -45,30 +45,30 @@ AOT gaps found while building this kernel (owned by the `wang` lane, not by engi
 - `@version("1")` must come **after** all `import` lines.
 - String literals have no `\"` escape inside interpolation — bind first.
 - `import "relative/path.wang" as alias;` resolves **relative to the importing file**, so a file in
-  `src/core/` imports its sibling as `import "png.wang" as png;`.
+  `src/core/` imports its sibling as `import "Png.wang" as png;`.
 - Integer division truncates toward zero; keep depth/hash math non-negative.
 
 ## 3. Module map & ownership (one writer per file)
 
 ```
-src/core/png.wang        [LOCKED][done by integrator]  PNG encoder, xor32, write_png, encode
-src/core/image.wang      [LOCKED][done by integrator]  Image, pack_rgb, plot, blend, fill_rect, save_png, save_ppm, frame_hash
-src/core/bmath.wang      lane CORE     Vec2/Vec3/Vec4/Quat/Mat4 + scalar helpers
-src/core/scene.wang      lane CORE     Transform/Entity/Mesh/Material/Light/Camera/Scene
-src/render/raster.wang   lane RENDER   triangle raster, z-buffer, backface cull, line/quad helpers
-src/render/shade.wang    lane RENDER   directional + ambient + specular shading
-src/render/shadow.wang   lane RENDER   light-space depth pass + shadow lookup
-src/render/pipeline.wang lane RENDER   render_scene(scene, camera, image) -> RenderStats
-src/render/backend.wang  lane RENDER   backend registry: soft | vulkan | metal | webgpu（d3d12 已移除）
-src/ui/text.wang         lane UI       built-in 5x7 bitmap font, glyph coverage ASCII 32..126
-src/ui/atlas.wang        lane UI       atlas packing + uv rects + glyph lookup
-src/ui/batch.wang        lane UI       dirty-flag batch builder, draw-call merge, stats
-src/ui/event.wang        lane UI       hit testing, pointer dispatch, hover/press/click
-src/ui/canvas.wang       lane UI       Canvas + RectTransform anchors + layout groups
-src/ui/widgets.wang      lane UI       Image/Text/Button/Panel widgets over batch+canvas
-src/editor/editor.wang   lane EDITOR   editor shell loop, panels, selection, gizm-s free camera
-src/editor/scene_io.wang lane EDITOR   scene save/load through `import json;`
-src/game/mario.wang      lane GAME     3D platformer: physics, level, camera follow, goals
+src/core/Png.wang        [LOCKED][done by integrator]  PNG encoder, xor32, write_png, encode
+src/core/Image.wang      [LOCKED][done by integrator]  Image, pack_rgb, plot, blend, fill_rect, save_png, save_ppm, frame_hash
+src/core/Bmath.wang      lane CORE     Vec2/Vec3/Vec4/Quat/Mat4 + scalar helpers
+src/core/Scene.wang      lane CORE     Transform/Entity/Mesh/Material/Light/Camera/Scene
+src/render/Raster.wang   lane RENDER   triangle raster, z-buffer, backface cull, line/quad helpers
+src/render/Shade.wang    lane RENDER   directional + ambient + specular shading
+src/render/Shadow.wang   lane RENDER   light-space depth pass + shadow lookup
+src/render/Pipeline.wang lane RENDER   render_scene(scene, camera, image) -> RenderStats
+src/render/Backend.wang  lane RENDER   backend registry: soft | vulkan | metal | webgpu（d3d12 已移除）
+src/ui/Text.wang         lane UI       built-in 5x7 bitmap font, glyph coverage ASCII 32..126
+src/ui/Atlas.wang        lane UI       atlas packing + uv rects + glyph lookup
+src/ui/Batch.wang        lane UI       dirty-flag batch builder, draw-call merge, stats
+src/ui/Event.wang        lane UI       hit testing, pointer dispatch, hover/press/click
+src/ui/Canvas.wang       lane UI       Canvas + RectTransform anchors + layout groups
+src/ui/Widgets.wang      lane UI       Image/Text/Button/Panel widgets over batch+canvas
+src/editor/Editor.wang   lane EDITOR   editor shell loop, panels, selection, gizm-s free camera
+src/editor/SceneIo.wang lane EDITOR   scene save/load through `import json;`
+src/game/Mario.wang      lane GAME     3D platformer: physics, level, camera follow, goals
 src/main.wang            integrator    entry: modes `demo|editor|game|bench`
 tools/be.wang            lane TOOLING  CLI: run/render/pack/test/status
 scripts/*.ps1            lane TOOLING  build/test/render/pack, no CI
@@ -79,7 +79,7 @@ If a lane needs a new shared symbol, it writes to `docs/lane-notes/<lane>.md` an
 
 ## 4. Frozen API
 
-### 4.1 `core/bmath.wang`
+### 4.1 `core/Bmath.wang`
 
 ```wang
 pub class Vec2 { x: float64; y: float64; }
@@ -122,12 +122,12 @@ pub fn mat4_dir(m: Mat4, p: Vec3) -> Vec3
 
 `Mat4.m` is column-major so `mat4_mul(a, b)` matches `a * b` in the usual math sense.
 
-### 4.2 `core/scene.wang`
+### 4.2 `core/Scene.wang`
 
 ```wang
 pub class Transform { position: Vec3; rotation: Vec3; scale: Vec3; }
 pub class Mesh { positions: List<float64>; normals: List<float64>; uvs: List<float64>; indices: List<int64>; }
-pub class Material { albedo: int64; emissive: int64; roughness: float64; alpha: int64; texture: Texture; }  // Texture from core/texture.wang
+pub class Material { albedo: int64; emissive: int64; roughness: float64; alpha: int64; texture: Texture; }  // Texture from core/Texture.wang
 pub class Light { dir: Vec3; color: int64; intensity: float64; casts_shadow: bool; }
 pub class Camera { position: Vec3; target: Vec3; up: Vec3; fov_deg: float64; near: float64; far: float64; }
 pub class Entity { id: int64; name: string; transform: Transform; mesh: Mesh; material: Material; visible: bool; detail_layer: int64; spin: bool; tint: bool; }
@@ -149,7 +149,7 @@ pub fn mat_solid(color: int64) -> Material
 ### 4.3 `render/*.wang`
 
 ```wang
-// raster.wang
+// Raster.wang
 pub class Vertex { x: float64; y: float64; z: float64; inv_w: float64; nx: float64; ny: float64; nz: float64; u: float64; v: float64; shade: float64; wx: float64; wy: float64; wz: float64; lx: float64; ly: float64; lz: float64; }
 pub class RasterStats { triangles: int64; drawn: int64; culled: int64; clipped: int64; pixels: int64; }
 pub fn raster_stats_new() -> RasterStats
@@ -159,12 +159,12 @@ pub fn draw_triangle_shadow(img: Image, a: Vertex, b: Vertex, c: Vertex, flat: i
 pub fn draw_line(img: Image, x0: int64, y0: int64, x1: int64, y1: int64, color: int64) -> void
 pub fn project(cam: Camera, vp: Mat4, p: Vec3, w: int64, h: int64) -> Vec4
 
-// shade.wang
+// Shade.wang
 pub fn lambert(n: Vec3, light_dir: Vec3, intensity: float64, ambient: float64) -> float64
 pub fn diffuse(n: Vec3, light_dir: Vec3, intensity: float64) -> float64   // 只算漫反射；ambient 由片元阶段在阴影相乘之后加
 pub fn shade_color(base: int64, k: float64) -> int64
 
-// shadow.wang
+// Shadow.wang
 pub fn build_light_vp(light: Light) -> Mat4
 pub fn shadow_depth_pass(scene: Scene, light: Light, size: int64) -> List<float64>
 pub fn shadow_sample(depth: List<float64>, size: int64, nx: float64, ny: float64, lz: float64) -> float64
@@ -172,7 +172,7 @@ pub fn shadow_factor(depth: List<float64>, size: int64, light_vp: Mat4, world: V
 // shadow_sample 返回 PCF lit 分数 [0,1]（2x2 四点平均），不再是 0/1。uv 越界按 lit 处理。
 // shadow_factor 签名不变，内部委托 shadow_sample（保留给需要世界坐标的调用方）。
 
-// pipeline.wang
+// Pipeline.wang
 pub class RenderStats { triangles: int64; drawn: int64; culled: int64; pixels: int64; shadow_texels: int64; ms_setup: int64; ms_raster: int64; }
 pub fn render_stats_new() -> RenderStats
 pub fn render_scene(scene: Scene, cam: Camera, img: Image, stats: RenderStats) -> void
@@ -180,12 +180,12 @@ pub fn render_ortho(sc: Scene, cam: Camera, img: Image, stats: RenderStats, vert
 // raster.draw_projected takes draw_triangle_textured arguments plus a final ortho:bool.
 // Orthographic vertices use inv_w = 1 and z = signed forward distance.
 
-// backend.wang
+// Backend.wang
 pub fn backend_names() -> List<string>          // ["soft","vulkan","metal","webgpu"]
 pub fn backend_status(name: string) -> string   // "implemented" | "blocked: <reason>"
 pub fn backend_select(name: string) -> string   // "" on success, error text otherwise. Must never silently downgrade.
 
-// graphics/vulkan.wang
+// graphics/Vulkan.wang
 pub class ProbeInfo { available: bool; device_name: string; api_version: int64; vram_mb: float64; reason: string; }
 pub fn probe() -> ProbeInfo                     // real runtime probe: LoadLibraryW("vulkan-1.dll") + vkGetInstanceProcAddr
 pub fn spv_fingerprint(name: string) -> ProbeInfo
@@ -196,19 +196,19 @@ pub fn validate_spv(hex: string, expected_len: int64, expected_hash: string) -> 
 ### 4.4 `ui/*.wang`
 
 ```wang
-// text.wang
+// Text.wang
 pub fn glyph_rows(ch: string) -> List<int64>    // 7 rows, 5 bits each, ASCII 32..126, 0 otherwise
 pub fn text_width(size: int64, s: string) -> int64
 pub fn draw_text(img: Image, x: int64, y: int64, size: int64, color: int64, s: string) -> void
 
-// atlas.wang
+// Atlas.wang
 pub class AtlasEntry { id: int64; x: int64; y: int64; w: int64; h: int64; }
 pub class Atlas { size: int64; entries: List<AtlasEntry>; cursor_x: int64; cursor_y: int64; row_h: int64; }
 pub fn atlas_new(size: int64) -> Atlas
 pub fn atlas_add(atlas: Atlas, id: int64, w: int64, h: int64) -> AtlasEntry
 pub fn atlas_find(atlas: Atlas, id: int64) -> AtlasEntry
 
-// batch.wang
+// Batch.wang
 pub class UiVertex { x: float64; y: float64; u: float64; v: float64; color: int64; alpha: int64; }
 pub class DrawBatch { atlas_id: int64; start: int64; count: int64; additive: bool; }
 pub class BatchBuilder { verts: List<UiVertex>; batches: List<DrawBatch>; dirty: bool; rebuilds: int64; }
@@ -219,20 +219,20 @@ pub fn batch_tinted_quad(b: BatchBuilder, x: float64, y: float64, w: float64, h:
 pub fn batch_flush(b: BatchBuilder, img: Image) -> int64  // adjacent atlas_id + additive runs, start and count in vertices
 pub fn batch_stats(b: BatchBuilder) -> string
 
-// event.wang
+// Event.wang
 pub class Pointer { x: int64; y: int64; down: bool; pressed: bool; released: bool; }
 pub class UiEvent { target_id: int64; kind: string; }   // kind: hover|press|release|click|drag
 pub fn hit_rect(px: int64, py: int64, x: float64, y: float64, w: float64, h: float64) -> bool
 pub fn dispatch(pointer: Pointer, ids: List<int64>, rects: List<Rect>) -> UiEvent
 
-// canvas.wang
+// Canvas.wang
 pub class RectTransform { anchor_min: Vec2; anchor_max: Vec2; offset_min: Vec2; offset_max: Vec2; pivot: Vec2; }
 pub class Canvas { w: int64; h: int64; scale: float64; }
 pub fn rt_fill() -> RectTransform                        // stretch anchors
 pub fn rt_anchored(min: Vec2, max: Vec2, off_min: Vec2, off_max: Vec2) -> RectTransform
 pub fn rt_solve(canvas: Canvas, parent: Rect, rt: RectTransform) -> Rect
 
-// widgets.wang
+// Widgets.wang
 pub class Widget { id: int64; kind: string; rect: Rect; color: int64; text: string; visible: bool; }
 pub fn widget_new(id: int64, kind: string, rect: Rect, color: int64, text: string) -> Widget
 pub fn widget_image(id: int64, rect: Rect, color: int64) -> Widget
@@ -240,7 +240,7 @@ pub fn widget_button(id: int64, rect: Rect, color: int64, text: string) -> Widge
 pub fn widget_text(id: int64, rect: Rect, color: int64, text: string) -> Widget
 pub fn widgets_draw(b: BatchBuilder, img: Image, ws: List<Widget>, pointer: Pointer) -> int64
 
-// virtual_list.wang（native 虚拟化列表；行复用池 + 可见区裁剪 + 索引访问器）
+// VirtualList.wang（native 虚拟化列表；行复用池 + 可见区裁剪 + 索引访问器）
 pub interface VirtualSource { fn count() -> int64; fn label(i: int64) -> string; fn row_height(i: int64) -> float64; }
 pub class VirtualRow { index: int64; rect: Rect; label: string; color: int64; }
 pub class VirtualList { view: Rect; source: VirtualSource; variable: bool; fixed_h: float64; spacing: float64; estimate_h: float64; scroll: float64; velocity: float64; pool: List<VirtualRow>; first: int64; last: int64; cache: List<float64>; first_top: float64; refilled: int64; }
@@ -261,7 +261,7 @@ pub fn vl_step(vl: VirtualList)                               // 一帧：速度
 pub fn vl_draw(vl: VirtualList, b: BatchBuilder)               // 只喂批次，不 flush；与其余 UI 同批
 ```
 
-### 4.5 `camera/virtual_camera.wang`
+### 4.5 `camera/VirtualCamera.wang`
 
 Cinemachine-style virtual cameras. Deterministic: `vcam_tick(v, dt)` reads no wall clock and no random source.
 
@@ -297,21 +297,21 @@ pub fn brain_blending(b: CameraBrain) -> bool
 pub fn brain_stats(b: CameraBrain) -> string
 ```
 
-### 4.6 `editor/scene_io_yaml.wang`
+### 4.6 `editor/SceneIoYaml.wang`
 
 ```wang
-pub fn doc_to_yaml(d: Doc) -> string      // Doc from editor/scene_io.wang
+pub fn doc_to_yaml(d: Doc) -> string      // Doc from editor/SceneIo.wang
 pub fn doc_from_yaml(text: string) -> Doc
 pub fn yaml_save(d: Doc, path: string) -> int64
 pub fn yaml_load(path: string) -> Doc
 ```
 
-Pure Wang writer **and** subset reader; the builtin `Yaml.Parse` is deliberately not used (its AOT runtime is a minimal flat parser, the interpreter's is full serde_yaml). Interpreter and native AOT therefore produce identical results. `editor/scene_io.wang` exports `mesh_kind_of` for this module.
+Pure Wang writer **and** subset reader; the builtin `Yaml.Parse` is deliberately not used (its AOT runtime is a minimal flat parser, the interpreter's is full serde_yaml). Interpreter and native AOT therefore produce identical results. `editor/SceneIo.wang` exports `mesh_kind_of` for this module.
 
-### 4.7 `core/component.wang` + `camera/camera_component.wang`
+### 4.7 `core/Component.wang` + `camera/CameraComponent.wang`
 
 ```wang
-// core/component.wang
+// core/Component.wang
 pub interface Component {
     fn kind() -> string; fn entity() -> int64; fn enabled() -> bool; fn set_enabled(on: bool);
     fn tick(dt: float64);
@@ -339,7 +339,7 @@ pub fn reg_stats(r: ComponentRegistry) -> string
 pub fn fmt6(v: float64) -> string
 pub fn i_text(v: int64) -> string
 
-// camera/camera_component.wang
+// camera/CameraComponent.wang
 pub class CameraComponent implements Component { ent: int64; on: bool; cam: VirtualCamera; }
 pub fn camera_component_new(entity: int64, cam: VirtualCamera) -> CameraComponent
 pub fn camera_attach(r: ComponentRegistry, entity: int64, cam: VirtualCamera) -> int64
@@ -348,7 +348,7 @@ pub fn camera_component_restore(line: string) -> CameraComponent
 
 CameraComponent props: 0-2 `follow_x/y/z` (writable), 3 `fov` (writable), 4 `priority` (writable), 5-7 `x/y/z` resolved position (read-only).
 
-### 4.8 `scene/prefab.wang`
+### 4.8 `scene/Prefab.wang`
 
 ```wang
 pub class PrefabEntity { local_id: int64; name: string; mesh: Mesh; visible: bool; position: Vec3; rotation: Vec3; scale: Vec3; albedo: int64; asset: string; }
@@ -383,10 +383,10 @@ pub fn instance_clear_override(inst: PrefabInstance, local_id: int64, field: str
 
 Asset rule: a non-empty template `asset` path is authoritative (changed path releases the old handle and loads the new one); an empty path means unmanaged, so the instance keeps its current asset.
 
-### 4.9 `core/texture_bc.wang` + `assets/texture.wang`
+### 4.9 `core/TextureBc.wang` + `assets/Texture.wang`
 
 ```wang
-// core/texture_bc.wang - BC1 (DXT1)
+// core/TextureBc.wang - BC1 (DXT1)
 pub fn rgb565(r8: int64, g8: int64, b8: int64) -> int64
 pub fn rgb565_r(c: int64) -> int64
 pub fn rgb565_g(c: int64) -> int64
@@ -402,7 +402,7 @@ pub fn bc1_size(w: int64, h: int64) -> int64
 pub fn raw_size(w: int64, h: int64) -> int64
 pub fn compression_ratio(w: int64, h: int64) -> float64
 
-// assets/texture.wang
+// assets/Texture.wang
 pub class TextureAsset { path: string; w: int64; h: int64; format: string; handle: int64; data: List<int64>; }
 pub class TextureStore { mgr: AssetManager; textures: List<TextureAsset>; }
 pub fn store_new() -> TextureStore
@@ -419,7 +419,7 @@ pub fn tex_release(st: TextureStore, i: int64)
 pub fn tex_swap(st: TextureStore, i: int64, img: Image) -> int64     // keeps path/handle/refcount
 ```
 
-// core/texture.wang - sampled BC1 texture
+// core/Texture.wang - sampled BC1 texture
 ```wang
 pub class Texture { w: int64; h: int64; data: List<int64>; }
 pub fn texture_none() -> Texture
@@ -427,14 +427,14 @@ pub fn texture_from_bc1(w: int64, h: int64, data: List<int64>) -> Texture
 pub fn texture_is_empty(t: Texture) -> bool
 pub fn texture_sample(t: Texture, u: float64, v: float64) -> int64   // nearest, repeat wrap, packed RGB
 
-// render/raster.wang - textured entry added (draw_triangle_shadow unchanged)
+// render/Raster.wang - textured entry added (draw_triangle_shadow unchanged)
 pub fn draw_triangle_textured(img: Image, a: Vertex, b: Vertex, c: Vertex, flat: int64, stats: RasterStats, depth: List<float64>, size: int64, light_vp: Mat4, shadow_on: bool, ambient: float64, tex: Texture) -> void
 
-// graphics/vulkan.wang
+// graphics/Vulkan.wang
 pub fn draw_texture_probe_fmt(width: int64, height: int64, tx_bits: int64, tex_format: int64, tex_data: List<int64>) -> UboProbe
 ```
 
-// core/texture_bc7.wang - BC7 mode 6
+// core/TextureBc7.wang - BC7 mode 6
 pub class BitWriter { bits: List<int64>; }
 pub class BitReader { bits: List<int64>; pos: int64; }
 pub fn bw_new() -> BitWriter
@@ -450,7 +450,7 @@ pub fn bc7_encode_image(img: Image) -> List<int64>
 pub fn bc7_decode_image(bytes: List<int64>, w: int64, h: int64) -> Image
 pub fn bc7_image_mae(a: Image, b: Image) -> float64
 
-// core/texture_etc2.wang
+// core/TextureEtc2.wang
 pub fn etc2_mode(bytes: List<int64>) -> string        // individual|differential|t|h|planar
 pub fn etc2_block_valid(bytes: List<int64>) -> bool
 pub fn etc2_decode_block(bytes: List<int64>) -> List<int64>
@@ -460,10 +460,10 @@ pub fn etc2_encode_block(px: List<int64>) -> List<int64>
 pub fn etc2_encode_image(img: Image) -> List<int64>
 pub fn etc2_image_mae(a: Image, b: Image) -> float64
 
-// core/texture.wang
+// core/Texture.wang
 pub fn texture_from_etc2(w: int64, h: int64, data: List<int64>) -> Texture
 
-// core/texture_astc.wang (void-extent slice)
+// core/TextureAstc.wang (void-extent slice)
 pub fn astc_block_bytes() -> int64
 pub fn astc_size(w: int64, h: int64) -> int64
 pub fn astc_is_void_extent(bytes: List<int64>) -> bool
@@ -478,7 +478,7 @@ pub fn astc_encode_block(px: List<int64>) -> List<int64>        // 16 packed RGB
 pub fn astc_encode_image(img: Image) -> List<int64>
 pub fn astc_infill_weights(wx: int64, wy: int64, plane: List<int64>) -> List<int64>   // weight grid -> 4x4 texel weights
 
-// core/texture.wang
+// core/Texture.wang
 pub fn texture_from_astc(w: int64, h: int64, data: List<int64>) -> Texture        // 16-byte blocks
 
 // ASTC header parsing (foundation for weight-grid modes)
@@ -490,12 +490,12 @@ pub fn astc_weight_value(q: int64, index: int64) -> int64
 pub class AstcWeights { valid: bool; weight_x: int64; weight_y: int64; dual_plane: bool; quant_mode: int64; plane1: List<int64>; plane2: List<int64>; }
 pub fn astc_decode_weights(bytes: List<int64>) -> AstcWeights   // weight-grid order, 0..64, before infill
 
-// core/texture_astc_weights.wang
+// core/TextureAstcWeights.wang
 pub fn weight_levels(q: int64) -> int64              // 2,3,4,5,6,8,10,12,16,20,24,32
 pub fn weight_unquant(q: int64, v: int64) -> int64   // 0..64, exact ASTC table
 ```
 
-### 4.10 `tools/mcp_registry.wang` + `editor/editor_mcp.wang`
+### 4.10 `tools/McpRegistry.wang` + `editor/EditorMcp.wang`
 
 ```wang
 pub interface ToolExecutor { fn execute(name: string, args: json) -> json; }
@@ -528,21 +528,21 @@ pub fn resource_find(r: ToolRegistry, uri: string) -> int64
 pub fn resource_count(r: ToolRegistry) -> int64
 pub fn mcp_resources_list(r: ToolRegistry, id: json) -> json
 
-// tools/mcp_transport.wang - NDJSON framing (transport-agnostic session)
+// tools/McpTransport.wang - NDJSON framing (transport-agnostic session)
 pub class McpSession { registry: ToolRegistry; executor: ToolExecutor; reader: ResourceReader; served: int64; notifications: int64; }
 pub fn session_new(registry: ToolRegistry, executor: ToolExecutor) -> McpSession
 pub fn session_new_with_reader(registry: ToolRegistry, executor: ToolExecutor, reader: ResourceReader) -> McpSession
 pub fn session_handle(s: McpSession, line: string) -> string        // one request line -> one response line ("" for notifications)
 pub fn session_serve_all(s: McpSession, input: string) -> string     // whole NDJSON script -> NDJSON responses
 
-// editor/editor_mcp.wang
+// editor/EditorMcp.wang
 pub class EditorExecutor implements ToolExecutor { st: EditorState; }
 pub fn editor_mcp_tools() -> ToolRegistry
 pub fn editor_executor(st: EditorState) -> EditorExecutor
 ```
 
 Handled methods: `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`. Error codes: -32600 invalid request, -32601 method not found, -32602 invalid params / unknown tool.
-### 4.11 `render/post.wang`
+### 4.11 `render/Post.wang`
 
 ```wang
 pub class PostSettings { bloom_threshold: int64; bloom_strength: float64; bloom_radius: int64; tonemap: bool; vignette: float64; saturation: float64; gamma: float64; }
@@ -557,13 +557,13 @@ pub fn box_blur(img: Image, radius: int64)
 pub fn post_apply(img: Image, scratch: Image, s: PostSettings)   // bloom -> tonemap -> vignette -> saturation -> gamma
 ```
 
-### 4.12 `scene/obj_loader.wang`
+### 4.12 `scene/ObjLoader.wang`
 
 ```wang
 pub fn obj_load_text(text: string) -> scene.Mesh
 pub fn obj_load(path: string) -> scene.Mesh
 
-// scene/gltf_loader.wang
+// scene/GltfLoader.wang
 pub fn hex_to_bytes(hex: string) -> List<int64>
 pub fn f32_at(bytes: List<int64>, off: int64) -> float64
 pub fn u16_at(bytes: List<int64>, off: int64) -> int64
@@ -573,7 +573,7 @@ pub fn gltf_load(json_text: string, bin_hex: string) -> scene.Mesh   // first me
 
 `v/vn/vt`, `f` with `v`, `v/vt`, `v//vn`, `v/vt/vn`, negative indices, polygon fan triangulation, merged objects, `(v,vt,vn)` vertex dedup.
 
-### 4.13 `game/tilemap.wang`
+### 4.13 `game/Tilemap.wang`
 
 ```wang
 pub class Tileset { tile_w: int64; tile_h: int64; colors: List<int64>; }
@@ -594,7 +594,7 @@ pub fn world_to_cell_y(layer: TilemapLayer, ts: Tileset, wy: float64) -> int64
 pub fn tilemap_draw_view(tm: Tilemap, b: BatchBuilder, view: Rect) -> int64
 ```
 
-### 4.14 `graphics/gpu_scene.wang`
+### 4.14 `graphics/GpuScene.wang`
 
 ```wang
 pub class SceneFrame { ... }      // ok, gpu_px, sw_px, overlap, union, color_match, post_diff, hashes
@@ -606,20 +606,20 @@ GPU scene pass (world XYZ + UBO perspective viewProj + albedo palette) and a ful
 ### 4.15 GPU depth / post / UI probes
 
 ```wang
-// graphics/gpu_depth.wang
+// graphics/GpuDepth.wang
 pub class DepthFrame { ok: bool; error: string; device_result: int64; rp_result: int64; pipe_result: int64; submit_result: int64; wait_result: int64; width: int64; height: int64; clear_a: int64; far_a: int64; near_a: int64; other_a: int64; clear_b: int64; far_b: int64; near_b: int64; other_b: int64; diff_pixels: int64; depth_clear: int64; }
 pub fn depth_probe(width: int64, height: int64) -> DepthFrame
 
-// graphics/gpu_post.wang
+// graphics/GpuPost.wang
 pub class PostFrame { ok: bool; error: string; submit_result: int64; wait_result: int64; width: int64; height: int64; gpu_nonblack: int64; cpu_nonblack: int64; avg_diff: float64; max_diff: int64; gpu_img: Image; cpu_img: Image; }
 pub fn post_probe(width: int64, height: int64) -> PostFrame
 
-// graphics/gpu_ui.wang
+// graphics/GpuUi.wang
 pub class UiFrame { ok: bool; error: string; submit_result: int64; wait_result: int64; width: int64; height: int64; quads: int64; batches: int64; gpu_pixels: int64; sw_pixels: int64; match_pixels: int64; mismatch_pixels: int64; gpu_img: Image; sw_img: Image; }
 pub fn ui_probe(width: int64, height: int64) -> UiFrame
 ```
 
-### 4.16 `tools/asmdef.wang`
+### 4.16 `tools/Asmdef.wang`
 
 ```wang
 pub class AsmDef { name: string; root: string; references: List<string>; optional_refs: List<string>; define_constraints: List<string>; platforms: List<string>; exclude_platforms: List<string>; allow_unsafe: bool; test_assembly: bool; }
@@ -653,13 +653,13 @@ pub fn stats_text(s: AsmStats) -> string
 pub fn prune_summary(g: AsmGraph, res: PruneResult) -> string
 ```
 
-### 4.17 `graphics/gpu_shadow.wang`
+### 4.17 `graphics/GpuShadow.wang`
 
 ```wang
 
 ```
 
-### 4.18 `render/engine_frame.wang`
+### 4.18 `render/EngineFrame.wang`
 
 ```wang
 pub class EngineFrame { ok: bool; error: string; width: int64; height: int64; scene_ok: bool; depth_ok: bool; shadow_ok: bool; post_ok: bool; ui_ok: bool; gpu_pixels: int64; sw_pixels: int64; color_match: int64; depth_diff_pixels: int64; shadow_lit: int64; shadow_occluded: int64; shadow_max_diff: int64; ui_quads: int64; ui_mismatch: int64; final_nonblack: int64; final_hash: int64; final_img: Image; }
@@ -667,7 +667,7 @@ pub fn engine_frame(sc: Scene, cam: Camera, w: int64, h: int64, out_path: string
 pub fn describe(f: EngineFrame) -> string
 ```
 
-### 4.19 `render/camera_stack.wang`
+### 4.19 `render/CameraStack.wang`
 
 ```wang
 pub class StackEntry { id: int64; name: string; priority: int64; enabled: bool; viewport: Rect; clear: string; clear_color: int64; order: int64; source: Image; has_target: bool; target: Image; scale: bool; shot: Shot; has_shot: bool; }
@@ -691,7 +691,7 @@ pub fn stack_resolve(scratch: StackScratch, s: CameraStack, main: Image) -> Reso
 pub fn stack_describe(st: ResolveStats) -> string
 ```
 
-### 4.20 `render/post_volume.wang`
+### 4.20 `render/PostVolume.wang`
 
 ```wang
 pub class VolumeParams { brightness: int64; contrast: int64; saturation: int64; vignette_strength: int64; vignette_radius: int64; bloom_threshold: int64; bloom_strength: int64; tonemap: bool; }
@@ -708,7 +708,7 @@ pub fn volume_compare(a: Image, b: Image) -> CompareStats
 pub fn volume_describe(st: VolumeStats) -> string
 ```
 
-### 4.21 `runtime/hot_reload.wang`
+### 4.21 `runtime/HotReload.wang`
 
 ```wang
 pub class Sprite { local_id: int64; name: string; x: int64; y: int64; w: int64; h: int64; color: int64; asset: string; visible: bool; }
@@ -737,7 +737,7 @@ pub fn demo_store() -> HotReloadStore
 pub fn run_scenario(verbose: bool) -> ScenarioReport
 ```
 
-### 4.22 `graphics/rt_probe.wang`
+### 4.22 `graphics/RtProbe.wang`
 
 ```wang
 pub class RtProbeResult { { linked: bool; device_count: int64; extension_found: List<string>; error: string; }
@@ -749,7 +749,7 @@ pub fn has_extension(result: RtProbeResult, name: string) -> bool {
 pub fn probe() -> RtProbeResult {
 ```
 
-### 4.23 `lib/be_stdlib.wang` (engine facade)
+### 4.23 `lib/BeStdlib.wang` (engine facade)
 
 ```wang
 pub fn MathV3(x: float64, y: float64, z: float64) -> bmath.Vec3 {
@@ -928,7 +928,7 @@ pub fn Render(scene: SlScene, img: image.Image) -> SlStats {
 
 ### 附录 Windows Studio 实验工作台
 
-`src/ui/flex.wang` 负责整数布局和命中。节点 ID 为正，0 保留给未命中。注册顺序决定层叠顺序，父节点先注册。修改节点属性后重排。坐标与尺寸以客户区像素计，矩形右边和下边不包含在内。
+`src/ui/Flex.wang` 负责整数布局和命中。节点 ID 为正，0 保留给未命中。注册顺序决定层叠顺序，父节点先注册。修改节点属性后重排。坐标与尺寸以客户区像素计，矩形右边和下边不包含在内。
 
 ```wang
 tree_new(id: int64, axis: string) -> Tree
@@ -1011,19 +1011,19 @@ Studio 场景兼容 v1，末尾可按注册顺序追加 `component ` 和 CameraC
 ### 4.48 玩家场景、参考帧与 GPU 数据（player_scene / player / player_geometry）
 
 ```wang
-// src/player_scene.wang
+// src/PlayerScene.wang
 pub fn build_behavior() -> List<float64>
 pub fn build_scene() -> scene.Scene
 pub fn build_camera() -> scene.Camera
 pub fn render_frame(sc: scene.Scene, cam: scene.Camera, img: image.Image, tick: int64, color: int64) -> void
 
-// src/player.wang
+// src/Player.wang
 pub class Surface { world: scene.Scene; camera: scene.Camera; frame: image.Image; }
 pub fn player_open() -> Surface
 pub fn player_draw(surface: Surface, tick: int64, color: int64) -> List<int64>
 pub fn player_frame(tick: int64, color: int64) -> List<int64>
 
-// src/player_geometry.wang
+// src/PlayerGeometry.wang
 pub fn material_code(layer: int64, spin: bool, tint: bool) -> int64
 pub fn player_geometry() -> List<float64>
 pub fn scene_geometry(sc: scene.Scene, cam: scene.Camera) -> List<float64>
@@ -1059,11 +1059,11 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 播放器 `audio.txt` 指向 `<sha256>.beaudio`。BAK1 为 48 kHz 双声道 PCM16LE，见 [布局及限制](../openspec/changes/native-players/design.md)。独立 Wang DSP 的 `pub fn AudioReplaceClip(s: AudioSystem, id: int64, sample_rate: int64, pcm: List<int64>) -> int64` 与 AudioLoadClip 同样拷贝并钳位单声道样本，仅能在混音调用之间替换已注册 ID；成功返回 ID，不存在/空样本/非法采样率返回 -1，不变更旧片。AudioSource.pcm 引用播放时的样本，停止时归还为 AudioSystem.silence 空列表。采样率元数据不触发重采样。
 
-### 4.52 PSD 图层预制体（src/editor/psd_prefab.wang）
+### 4.52 PSD 图层预制体（src/editor/PsdPrefab.wang）
 
 `Layer` 包含 id/parent/x/y/width/height/opacity:int64、name/asset:string、group/visible/effective_visible:bool。`Document` 包含 width/height:int64、layers:List<Layer>、prefab:pref.Prefab、error:string。公开 `parse(text:string, asset_root:string) -> Document`、`load(folder:string) -> Document`；先检查 error。构建期 `tools/import-psd.ps1 -Psd <file> -OutDir <dir>` 生成 prefab.bepsd 与 layers/<sha256>.png。详见 [PSD](psd.md)。
 
-### 4.53 Inspector 扩展（src/editor/inspector_library.wang）
+### 4.53 Inspector 扩展（src/editor/InspectorLibrary.wang）
 
 `ValueRule.validate(value:string) -> string` 以空串表示通过。公开类型 Field、Inspector、Picker；以下 i:Inspector，p:Picker，未注类型的输入均为 string。
 
@@ -1138,7 +1138,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 ### 4.64 确定性粒子 VFX1
 
-- `src/particles/vfx.wang` 与包 `packages/vfx`：`VfxNew(capacity,seed)`、`VfxSubmit(h,tick,seq,x,y,z,count,life,rgb)`、`VfxStep(h,ticks)`、`VfxHash(h)`、`VfxSnapshot(h)`、`VfxRestore(h,data)`、`VfxCanvas(h,enabled)`、`VfxDraw(h,alpha)`。整数步进，坐标与插值比例千分之一；默认 3D，Canvas 不进入模拟。VFX1 快照为有界 List<int64>，绘制为每粒子 7 × float64，详见[协议与边界](vfx.md)。
+- `src/particles/Vfx.wang` 与包 `packages/vfx`：`VfxNew(capacity,seed)`、`VfxSubmit(h,tick,seq,x,y,z,count,life,rgb)`、`VfxStep(h,ticks)`、`VfxHash(h)`、`VfxSnapshot(h)`、`VfxRestore(h,data)`、`VfxCanvas(h,enabled)`、`VfxDraw(h,alpha)`。整数步进，坐标与插值比例千分之一；默认 3D，Canvas 不进入模拟。VFX1 快照为有界 List<int64>，绘制为每粒子 7 × float64，详见[协议与边界](vfx.md)。
 
 ### 4.65 GPU 工程手柄输入
 
@@ -1154,7 +1154,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - 嵌入窗口调试命令与回执见 [player-transport](player-transport.md)。只有两边都确认同一 tick 才可标记为共同暂停。诊断比较该时刻的 68 项姿态字节及可选粒子哈希；不能据此推断全世界状态、图像或网络预测一致。
 
 - 在 4.63 的普通账号参数后显式追加 `--sync frame|state --room NAME [--port N]`，才启用本机 WebSocket。两席必须同版本、同构建、同房间。新局不恢复/写入 BEPF1，不应用各自缓存，不允许单侧暂停、步进或恢复会话。见[原生回放与协议](test-sync.md)。
-- `frame` 每席传 8 位输入。默认按位或；项目可选实现 `src/duo.wang` 的 `pub fn frame(session: gameplay.Session, tick: int64, p1: int64, p2: int64) -> List<float64>`，每组已确认输入各调用一次，tick 从 1 递增。返回约束同 project_frame。无隐式本地席位、网络对象或序列化的内存地址。3D `state` 用 69 个 int32 传阶段和姿态，不传完整模拟世界。
+- `frame` 每席传 8 位输入。默认按位或；项目可选实现 `src/Duo.wang` 的 `pub fn frame(session: gameplay.Session, tick: int64, p1: int64, p2: int64) -> List<float64>`，每组已确认输入各调用一次，tick 从 1 递增。返回约束同 project_frame。无隐式本地席位、网络对象或序列化的内存地址。3D `state` 用 69 个 int32 传阶段和姿态，不传完整模拟世界。
 
 ### 4.67 Windows gameplay 周期发射器 [partial]
 
@@ -1163,7 +1163,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 ### 4.68 原生移动端与 WebGPU 的粒子批次 [partial]
 
-- 引擎 `packages/player-emitter` 使用 `src/particles/player_emitter.wang`。Windows、Android、iOS 导出和 WebGPU gameplay 从同一份 `assets/particles.json` 编译；未启用时不引入模拟和实例资源。Web 专用 Emscripten 模块与移动端的原生库不混用。协议测试见 [各端粒子验收](player-particles.md)。
+- 引擎 `packages/player-emitter` 使用 `src/particles/PlayerEmitter.wang`。Windows、Android、iOS 导出和 WebGPU gameplay 从同一份 `assets/particles.json` 编译；未启用时不引入模拟和实例资源。Web 专用 Emscripten 模块与移动端的原生库不混用。协议测试见 [各端粒子验收](player-particles.md)。
 - 移动端及 Web 共用生成的 C ABI：`BEParticlesMode` 返回 1 世界、2 Canvas；`Create/Destroy` 的句柄归单个游戏实例，非 GPU 上下文。`BEParticlesAdvance(fx,ticks,buttons,speed,frame)` 仅在玩法采样成功后调用；ticks=0..8，speed=0 恢复编译值，1..4 为倍率，frame=poses[0]（2D 取实际消费帧差）。返回 1 成功，0 失败。
 - `BEParticlesDraw(fx,vp16,width,height,yaw,out32768)` 读取列主序矩阵，输出 0..4096 个实例，失败 −1；实例为 8 个 float：[clip X,Y,Z,W，裁剪空间半宽、半高，RGB24，alpha]。Z 范围为 −W..W，Metal 与 WebGPU 转到 0..W。`BEParticlesTick/Hash` 仅作诊断，不用于反推模拟。iOS 目前仅完成源码和宿主桥接验证。
 
@@ -1176,7 +1176,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 ### 4.70 项目工具栏 BEUI1 注册 [implemented]
 
-- 仅显式调用 `tools/editor-tool.ps1 -Project <绝对路径> -Command Register` 时执行项目 `Editor/toolbar.wang`。输出为 `BEUI1` 首行及 1–128 行声明，UTF-8 无 BOM、LF 换行，字段用制表符分隔：`id / tint / action / en / zh / zone`。全局 ID 不能重复，匹配 `[a-z][a-z0-9_]{0,31}`。旧五列普通按钮等价于 `top`。普通区域还允许 `left`、`right`、`scene`、`game`、`inspector`、`menu`、`hidden`。小写 `scene`、`game` 是视图标题栏位置，`inspector` 是单选对象属性下方的项目按钮位置，不改变动作白名单或执行授权。
+- 仅显式调用 `tools/editor-tool.ps1 -Project <绝对路径> -Command Register` 时执行项目 `Editor/Toolbar.wang`。输出为 `BEUI1` 首行及 1–128 行声明，UTF-8 无 BOM、LF 换行，字段用制表符分隔：`id / tint / action / en / zh / zone`。全局 ID 不能重复，匹配 `[a-z][a-z0-9_]{0,31}`。旧五列普通按钮等价于 `top`。普通区域还允许 `left`、`right`、`scene`、`game`、`inspector`、`menu`、`hidden`。小写 `scene`、`game` 是视图标题栏位置，`inspector` 是单选对象属性下方的项目按钮位置，不改变动作白名单或执行授权。
 - 父行为 `action=Dropdown`，必须显式指定 `top`、`left`、`right`、`scene`、`game` 或 `inspector`。子行以 `zone=group:<父id>` 指向此前声明的父行，允许穿插其他行，保留输出顺序。子项允许动作与普通按钮相同，不能再作父项。父项和子项均计入总行数。空组、前向引用、嵌套、非法项或超限时拒绝整批，校验完成前不替换已有清单。
 - 注册脚本仅发布 `Editor/toolbar.beui`，不自动调度 `Run`。执行另需明确指定 `-Command <id>`，入口固定为 `Editor/Commands/<id>.wang`。用户必须先审查源码；这不是沙箱。引擎侧复验及项目示例见[工程工具](projects.md#可信工程的编辑器工具)，窗口交互由相邻 Editor 仓维护。
 
@@ -1235,43 +1235,43 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - 编辑器预览解码器上传纹理时将当前 WGL 上下文记录到 `image.owner`。无上下文时不生成纹理。释放和使用必须在原上下文执行。[wang-gui 的嵌套停靠 API](https://github.com/neko233-com/wang-gui/blob/v0.2.0/docs/dock.md) 使用独立的 WGD1 格式，现有编辑器工作区继续使用 BEL5。
 - `desktop.capture_size(v)` 仅用于 `--smoke`。最大化客户区不足全高清且显示器可容纳时，切换测试窗口到 1920×1080 无边框客户区，不修改桌面分辨率。无法满足时报告失败。常规启动仍使用工作区最大化。
 - 默认工程入口为 `pwsh -NoProfile -File tools/be.ps1 editor <工程目录>`。应用参数为 `--project absolutePath --engine absolutePath`，可选 `--smoke existingDirectory`。构建目标 `build-all`，临时双工程启动检查 `editor smoke`。`editor/wang.toml` 的 `gui` 指向公开 Git 标签 `v0.2.0`，`editor/wang.lock` 固定提交 `039211c0a94ac6b032eccbdccfa75519390d7b81`。其他引擎包仍使用 `../packages`。首次或缺缓存时从仓根运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。`Get-BeGuiRoot` 只核验本地缓存，缺失或与锁文件不一致时终止构建。编辑器字体来自该包的 `fonts/private`，游戏 [BEF1 字库](font-cook.md) 独立使用引擎 `assets/fonts`。详见[工作区说明](unified-editor.md)。
-- `editor/src/layouts.wang` 暴露 `plan()`、`arrange(plan,book,w,h,right,left,tree,bottom)`、`arrange_size(plan,size,w,h,right,left,tree,bottom)`、`rect(plan,pane)`、`hit(plan,x,y)`、`seam(plan,x,y)`、`drag(plan,edge,dx)`、`move(book,source,target)`。坐标为客户区物理像素，矩形左闭右开。分隔条不属于面板。视图区为 Scene 与 Game，工具区为 Hierarchy、Dock 和 Inspector。ResizeBottom 在原有窗口命中表中对应 ResizeDock。
+- `editor/src/Layouts.wang` 暴露 `plan()`、`arrange(plan,book,w,h,right,left,tree,bottom)`、`arrange_size(plan,size,w,h,right,left,tree,bottom)`、`rect(plan,pane)`、`hit(plan,x,y)`、`seam(plan,x,y)`、`drag(plan,edge,dx)`、`move(book,source,target)`。坐标为客户区物理像素，矩形左闭右开。分隔条不属于面板。视图区为 Scene 与 Game，工具区为 Hierarchy、Dock 和 Inspector。ResizeBottom 在原有窗口命中表中对应 ResizeDock。
 - `workspace.split_plan(state,ui)` 复用 Session.plan，供视图绘制、鼠标拾取、子窗口定位使用。布局缩略图单独使用 Session.thumbnail。BEL5 在 BEL4 的基础上记录每行 order，0–5 表示工具列排列，+6 为视图靠右，+12 为 Game 在上。512 字节上限，读取 BEL1–4。存储仍通过原路径锁与比较交换写入。
-- `editor/src/stylesheet.wang` 提供 `source(name)`、`parse(text)`、`unity()`、`admin()`、`style()`、`resolve(sheet,out,id,classes,hover,active,focus,disabled)`。规则最多 256 条，按特异性和源码顺序层叠。工程 Editor/theme.css 限 48 KiB，读取失败不采用部分规则。host.decode_text(blob,allowCR) 校验 UTF-8，不接管缓冲所有权。chrome.fill/paint/over 使用 GUI 原点和既有点击矩形。
-- `editor/src/flex.wang` 的 `box(direction)`、`item(id,basis,cross)`、`add(box,item)`、`padding(box,top,right,bottom,left)` 与 `layout(box,x,y,width,height)` 使用原地整数布局。百分比使用万分位 basisPoints。最多 256 项，非法配置时返回 false，说明写入 box.error。toolbar() 和 admin() 为可修改的预设。
+- `editor/src/Stylesheet.wang` 提供 `source(name)`、`parse(text)`、`unity()`、`admin()`、`style()`、`resolve(sheet,out,id,classes,hover,active,focus,disabled)`。规则最多 256 条，按特异性和源码顺序层叠。工程 Editor/theme.css 限 48 KiB，读取失败不采用部分规则。host.decode_text(blob,allowCR) 校验 UTF-8，不接管缓冲所有权。chrome.fill/paint/over 使用 GUI 原点和既有点击矩形。
+- `editor/src/Flex.wang` 的 `box(direction)`、`item(id,basis,cross)`、`add(box,item)`、`padding(box,top,right,bottom,left)` 与 `layout(box,x,y,width,height)` 使用原地整数布局。百分比使用万分位 basisPoints。最多 256 项，非法配置时返回 false，说明写入 box.error。toolbar() 和 admin() 为可修改的预设。
 - Item 的 hidden 隐藏且不占间隙，autoStart 和 autoEnd 分配每行伸缩后的主轴余量。三者默认 false。工作区 refresh_theme(state) 仅在修订或可读状态变化时返回 true，错误保留上次有效样式。项目可跨 :root 块覆盖同型变量。分组展开后仍限制 256 条规则。
-- `editor/src/dashboard.wang` 的 board() 创建设置概览，begin(board,v,x,y,w,h,under,title,hint) 复用布局，card(board,v,index,title,value,detail) 绘制卡片，navigate(board,key,target) 返回设置页名或空字符串。只能进入 Player、Build、Identification 和 Editor，构建与保存仍通过原有命令处理。
+- `editor/src/Dashboard.wang` 的 board() 创建设置概览，begin(board,v,x,y,w,h,under,title,hint) 复用布局，card(board,v,index,title,value,detail) 绘制卡片，navigate(board,key,target) 返回设置页名或空字符串。只能进入 Player、Build、Identification 和 Editor，构建与保存仍通过原有命令处理。
 - `Invoke-BeProcess` 新增可选 InputFile 与 ErrorFile，按字节传入 stdin，指定 stderr 文件时使用 CreateNew，保留原有时限及进程树清理语义。编辑器的普通脚本任务按单调时钟限时一小时，交互服务和玩家由其所有者管理。仓库内的离线回放契约不可用于生产构建。
 
 ### 4.80 自定义停靠和诊断
 
-- `editor/src/docktree.wang` 以 tree() 创建五叶四分割的初始树，上限九叶八分割。seed 从旧排列生成，copy(dst,src) 复制。arrange(t,x,y,w,h) 计算物理像素矩形，pane(t,name)、seam(t,index)、horizontal(t,index) 读取结果。move(t,source,target,edge) 接受 left、right、top、bottom、center，resize(t,index,dx,dy) 调整比例。encode(t) 和 decode(t,text) 在默认工具顺序下使用 33 字符的根索引及四条记录，比例分母为 100000。
+- `editor/src/Docktree.wang` 以 tree() 创建五叶四分割的初始树，上限九叶八分割。seed 从旧排列生成，copy(dst,src) 复制。arrange(t,x,y,w,h) 计算物理像素矩形，pane(t,name)、seam(t,index)、horizontal(t,index) 读取结果。move(t,source,target,edge) 接受 left、right、top、bottom、center，resize(t,index,dx,dy) 调整比例。encode(t) 和 decode(t,text) 在默认工具顺序下使用 33 字符的根索引及四条记录，比例分母为 100000。
 - `docktree.transfer(tree,tab,target,edge,before)` 单独拆出工具，或在 edge 为 tab 时插入 before 之前，空串追加。group(0..4)、owner、count、tab_at、active、activate 用于定位和切换。Project 所在组固定为 Dock，其余 Dock1..4 可稀疏，完成移动后重新查询 owner。extended 表示需保留顺序或多组，编码以 T 开头。layouts.live_tree(book) 借用当前树，切换档案后重新获取。seam_id、seam_index 和 divider_rect 映射八条缝。layout_session.propose_tool(session,target,edge,x) 接收标签栏相对坐标。
-- `editor/src/tab_strip.wang` 的 strip() 创建可复用状态，layout(strip,ids,active,width) 安排最多 64 项。at、hit、insertion、marker 共用相对坐标。previous、next 返回相邻隐藏标签。workspace.tool_visible(state,id) 查询具体工具可见性。workspace.select_tool(state,id) 在调用方更新工具状态后同步组内选择和资源浏览器。
+- `editor/src/TabStrip.wang` 的 strip() 创建可复用状态，layout(strip,ids,active,width) 安排最多 64 项。at、hit、insertion、marker 共用相对坐标。previous、next 返回相邻隐藏标签。workspace.tool_visible(state,id) 查询具体工具可见性。workspace.select_tool(state,id) 在调用方更新工具状态后同步组内选择和资源浏览器。
 - layouts.custom(book)、commit_tree(book,tree)、arrange_tree(plan,tree,w,h) 与 layout_session.capture_tree(session,plan)、propose(session,source,target,edge)、resize_tree(session,dx,dy)、finish_tree(session,apply) 区分拖动草稿与实际布局。BEL6 为每条非空 BEL5 行追加树或 0，最多 640 字节。BEL1–5 保留 512 字节限制。BEL7 最多 1024 字节，至少一行包含扩展树，必须能规范重编码。布局存储使用原子比较交换。
 - workspace.diagnostics(state,ui) 按需返回 `blackengine.debug/1` JSON 字符串。sceneRevision 与 gameRevision 表示文档基线，Dirty 表示当前偏离基线。lastTick 为最后的性能样本 tick，无样本时为 -1。分屏下 panels 提供客户区矩形。扩展布局下另有 toolGroups，键为可见组名，值为该组的活动工具 ID。F8 和 Window 菜单使用 Diagnostics 指令。回放另输出每个模板一行 JSON，见[工作流](creation-workflows.md)。
 
 ### 4.81 动画、预览及混合渲染
 
-- `animation/tween.wang` 的 Tween 和 TweenEvent 添加 generation。tween_event_current(pool,i) 判断事件是否属于该槽位的现有实例，tween_recycle_done(pool) 返回回收数量。
-- `animation/sequence.wang` 由 sequence() 创建。append、join、insert 和同名 _vec3 变体传入序列、轨道名、起止值、时长和缓动编号，insert 额外在序列之后接收开始秒数。interval(s,d)、set_loops(s,plays,yoyo)、play、pause、restart、seek(s,seconds)、advance(s,dt) 返回成功状态。value(s,name)、vec3(s,name) 读取，clear(s) 解锁重建。最多 256 条轨道、4096 个片段，同轨禁止重叠，-1 表示无限循环。
-- `render/preview.wang` 提供 stage(w,h)、bind(stage,mesh)、bind_motion(stage,text)、command(stage,cmd)、render(stage)。渲染返回 post.VolumeStats，复用 stage.output。预览时间为毫秒，`blackengine.preview/1` 的帧 hash 用十进制字符串。capture 由 CLI 处理。
-- `render/billboard.wang` 通过 view()、sprite(atlas,mask) 构造，prepare(view,camera,image) 返回有效性，draw(view,image,sprite) 返回像素数，和网格共用深度缓冲。详见 [2.5D](billboards.md)。
-- `scene/world_stream.wang` 增加 stream_source_set_sized(ws,path,prefab,bytes) 与 stream_tick_grid(ws,cx,cy)。StreamConfig 增加 max_resident_chunks、max_resident_bytes、max_load_bytes、max_unload_bytes。StreamTick 报告 resident_chunks、resident_bytes、load_bytes、unload_bytes、blocked、rejected、cancelled、waiting 和 error，见[世界分块](world-streaming.md)。
+- `animation/Tween.wang` 的 Tween 和 TweenEvent 添加 generation。tween_event_current(pool,i) 判断事件是否属于该槽位的现有实例，tween_recycle_done(pool) 返回回收数量。
+- `animation/Sequence.wang` 由 sequence() 创建。append、join、insert 和同名 _vec3 变体传入序列、轨道名、起止值、时长和缓动编号，insert 额外在序列之后接收开始秒数。interval(s,d)、set_loops(s,plays,yoyo)、play、pause、restart、seek(s,seconds)、advance(s,dt) 返回成功状态。value(s,name)、vec3(s,name) 读取，clear(s) 解锁重建。最多 256 条轨道、4096 个片段，同轨禁止重叠，-1 表示无限循环。
+- `render/Preview.wang` 提供 stage(w,h)、bind(stage,mesh)、bind_motion(stage,text)、command(stage,cmd)、render(stage)。渲染返回 post.VolumeStats，复用 stage.output。预览时间为毫秒，`blackengine.preview/1` 的帧 hash 用十进制字符串。capture 由 CLI 处理。
+- `render/Billboard.wang` 通过 view()、sprite(atlas,mask) 构造，prepare(view,camera,image) 返回有效性，draw(view,image,sprite) 返回像素数，和网格共用深度缓冲。详见 [2.5D](billboards.md)。
+- `scene/WorldStream.wang` 增加 stream_source_set_sized(ws,path,prefab,bytes) 与 stream_tick_grid(ws,cx,cy)。StreamConfig 增加 max_resident_chunks、max_resident_bytes、max_load_bytes、max_unload_bytes。StreamTick 报告 resident_chunks、resident_bytes、load_bytes、unload_bytes、blocked、rejected、cancelled、waiting 和 error，见[世界分块](world-streaming.md)。
 
 ### 4.82 可选业务服务
 
-- [modules.wang](../src/business/modules.wang) 提供 options()、set_enabled(options,name,on)、provide_spine(options,provider)、open(options)、status(session,name)、enabled(session,name) 与 close(session)。五项初始均关闭。启动失败记录 failed_module 和 error 并回滚本次会话。bus、registry、reference、database、stream、mixer 只在对应服务运行时借用。
-- [auto_reference.wang](../src/business/auto_reference.wang) 的 auto_reference(entity) 实现 core.Component。bind、bind_self、unbind 修改别名映射。ready、resolve 按实体及组件类型重新查表。restore 校验后替换绑定，不保留目标对象。
-- [events.wang](../src/business/events.wang) 使用 bus(channels,capacity,depth) 和 subscribe(bus,channel,owner,route)。unsubscribe、remove_owner、clear_channel、dispose 负责释放。publish 产生调度票据，next、current、report、finish 逐一处理同步快照，错误通过状态码上报。事件路由与处理逻辑分离。
-- [config_reload.wang](../src/business/config_reload.wang) 提供 database()、set_enabled(db,on)、load 和 reload(db,name,rev,source)。refresh(db,name,rev,body,sha256) 校验摘要再发布。revision、needs_reload、count、contains、kind、value、number、boolean 查询状态。snapshot 与 restore 提供显式全库回滚。每表最多 65536 行、128 列、4 MiB。离线 table 命令使用独立私有 wang-excel，协议见[数据接口](business-data.md)。
-- [spine_gpu.wang](../src/business/spine_gpu.wang) 的 prepare(skeleton,sheet,capacity) 固定拓扑，open(plan) 或 spine_provider.provider(plan) 管理硬件会话。每批调用 reset、push_pose、dispatch，再由 coordinate 取得坐标。释放使用 close 或交由 modules 会话关闭。WGL 计算路径只负责蒙皮，未覆盖整条绘制管线。
+- [Modules.wang](../src/business/Modules.wang) 提供 options()、set_enabled(options,name,on)、provide_spine(options,provider)、open(options)、status(session,name)、enabled(session,name) 与 close(session)。五项初始均关闭。启动失败记录 failed_module 和 error 并回滚本次会话。bus、registry、reference、database、stream、mixer 只在对应服务运行时借用。
+- [AutoReference.wang](../src/business/AutoReference.wang) 的 auto_reference(entity) 实现 core.Component。bind、bind_self、unbind 修改别名映射。ready、resolve 按实体及组件类型重新查表。restore 校验后替换绑定，不保留目标对象。
+- [Events.wang](../src/business/Events.wang) 使用 bus(channels,capacity,depth) 和 subscribe(bus,channel,owner,route)。unsubscribe、remove_owner、clear_channel、dispose 负责释放。publish 产生调度票据，next、current、report、finish 逐一处理同步快照，错误通过状态码上报。事件路由与处理逻辑分离。
+- [ConfigReload.wang](../src/business/ConfigReload.wang) 提供 database()、set_enabled(db,on)、load 和 reload(db,name,rev,source)。refresh(db,name,rev,body,sha256) 校验摘要再发布。revision、needs_reload、count、contains、kind、value、number、boolean 查询状态。snapshot 与 restore 提供显式全库回滚。每表最多 65536 行、128 列、4 MiB。离线 table 命令使用独立私有 wang-excel，协议见[数据接口](business-data.md)。
+- [SpineGpu.wang](../src/business/SpineGpu.wang) 的 prepare(skeleton,sheet,capacity) 固定拓扑，open(plan) 或 spine_provider.provider(plan) 管理硬件会话。每批调用 reset、push_pose、dispatch，再由 coordinate 取得坐标。释放使用 close 或交由 modules 会话关闭。WGL 计算路径只负责蒙皮，未覆盖整条绘制管线。
 
 ### 4.83 多路音频
 
-- [duplex.wang](../src/audio/duplex.wang) 固定 48 kHz。create(inputs,ring,block) 预分配。open(d,source,track,mic) 返回代际句柄，close(d,handle) 释放单路，dispose(d) 关闭会话。write(d,handle,pcm) 接受单声道有符号 PCM16。mix(d,system,frames) 返回复用的交错立体声小端 PCM16 字节。原有 AudioMix 接口不变，AudioMixOverlay(system,frames,mono,music_q15,sfx_q15) 在最终限幅前叠加。
+- [Duplex.wang](../src/audio/Duplex.wang) 固定 48 kHz。create(inputs,ring,block) 预分配。open(d,source,track,mic) 返回代际句柄，close(d,handle) 释放单路，dispose(d) 关闭会话。write(d,handle,pcm) 接受单声道有符号 PCM16。mix(d,system,frames) 返回复用的交错立体声小端 PCM16 字节。原有 AudioMix 接口不变，AudioMixOverlay(system,frames,mono,music_q15,sfx_q15) 在最终限幅前叠加。
 - set_track、set_input、set_duck 使用 Q15 增益。monitor 和 transmit 分别管理本地监听及发送。available、energy、speaking、sample 和 network_sample 读取每路状态及本块内容。麦克风默认不监听、不发送，远端流不可转发。bgm、sfx、narration、voice 分轨，调用方串行驱动。
-- [winmm.wang](../src/audio/winmm.wang) 为 Windows x64 可选模块。plan、count、query 只规划及查询。open_input(stream,index,frames,depth,owner,consent) 必须显式同意。open_output、poll_input、poll_output、close 由宿主管理。close 返回 false 时保留占用的驱动缓冲并检查 release_error 后重试。浏览器独立入口为 [createDuplex](web-duplex.md)，需要用户手势和音频授权。
+- [Winmm.wang](../src/audio/Winmm.wang) 为 Windows x64 可选模块。plan、count、query 只规划及查询。open_input(stream,index,frames,depth,owner,consent) 必须显式同意。open_output、poll_input、poll_output、close 由宿主管理。close 返回 false 时保留占用的驱动缓冲并检查 release_error 后重试。浏览器独立入口为 [createDuplex](web-duplex.md)，需要用户手势和音频授权。
 
 ### 4.84 目标查询
 
@@ -1279,47 +1279,47 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 ### 4.85 编辑器项目面板
 
-- [panel_manifest](../editor/src/panel_manifest.wang) 的 `parse(text)` 返回 Book，`index(book,id)` 未命中返回 -1。版本 BEPANEL1，限制和白名单见[清单格式](../editor/docs/panel-manifest.md)。
-- [extension_panel](../editor/src/extension_panel.wang) 提供 `view()`、`active(view)`、`choose(view,id)`、`refresh(view,root)`、`draw`、`handles` 和 `event`。宿主持有每个工作区独立的 View 和 Info，激活前核对修订。事件返回命令名或空串。workspace.refresh_panels(state) 在修订变化时返回 true。F9 打开面板。blackengine.debug/1 增加 panelCount、panelsValid，面板打开时增加 activePanel。
-- `stylesheet.viewport(sheet,width)` 设置当前客户区宽度。[grid_layout](../editor/src/grid_layout.wang) 的 cards、auto_fit、card 提供自适应等宽布局，box、padding、column、row、px、fr、minmax、percent、item、place、add、clear、layout 提供[二维布局](../editor/docs/grid.md)。几何计算失败保留上次有效结果。
+- [panel_manifest](../editor/src/PanelManifest.wang) 的 `parse(text)` 返回 Book，`index(book,id)` 未命中返回 -1。版本 BEPANEL1，限制和白名单见[清单格式](../editor/docs/panel-manifest.md)。
+- [extension_panel](../editor/src/ExtensionPanel.wang) 提供 `view()`、`active(view)`、`choose(view,id)`、`refresh(view,root)`、`draw`、`handles` 和 `event`。宿主持有每个工作区独立的 View 和 Info，激活前核对修订。事件返回命令名或空串。workspace.refresh_panels(state) 在修订变化时返回 true。F9 打开面板。blackengine.debug/1 增加 panelCount、panelsValid，面板打开时增加 activePanel。
+- `stylesheet.viewport(sheet,width)` 设置当前客户区宽度。[grid_layout](../editor/src/GridLayout.wang) 的 cards、auto_fit、card 提供自适应等宽布局，box、padding、column、row、px、fr、minmax、percent、item、place、add、clear、layout 提供[二维布局](../editor/docs/grid.md)。几何计算失败保留上次有效结果。
 
 ### 4.86 多人语音和波形
 
-- [voice_session](../src/audio/voice_session.wang) 的 create(duplex,peers,frames,window,prefill) 预分配每名远端参与者的窗口。join(session,owner,local) 返回独立句柄。receive(session,handle,grant,seq,pcm) 只接收当前授权的远端单声道 PCM16。mix(session,system) 每次按 frames 推进。leave 和 dispose 只关闭该会话的成员。Duplex.remote_voice(d,h) 检查句柄代次及远端语音标志。
+- [voice_session](../src/audio/VoiceSession.wang) 的 create(duplex,peers,frames,window,prefill) 预分配每名远端参与者的窗口。join(session,owner,local) 返回独立句柄。receive(session,handle,grant,seq,pcm) 只接收当前授权的远端单声道 PCM16。mix(session,system) 每次按 frames 推进。leave 和 dispose 只关闭该会话的成员。Duplex.remote_voice(d,h) 检查句柄代次及远端语音标志。
 - [voice_controls](voice-controls.md) 管理授权、焦点、讲话键、静音、增益和单次取流。[voice_queue](voice-queue.md) 负责解码后乱序包和丢包处理。一个远端输入只能有一个投递者。会话集成时使用 session.room 管理策略，远端通过 session.receive 投递。宿主负责核验身份、编解码及外部队列失效。
 - [waveform](audio-waveform.md) 的 create、begin、push、push_bytes、finish、cancel 支持增量构建。build、build_bytes、clip、mix 从内存构建。low、high、frame_at、column_at、select_range、draw 提供查询和绘制。新增 `be preview audio FILE.wav` 和 `be cui audio FILE.wav`，共享 seek、span 和 capture。blackengine.preview/1 的 audio 帧携带 rate、channels、frames、pcmOffset、first、end、time_ms、span_ms、peakLeft，以及双声道专用 peakRight。
 
 ### 4.87 Inspector 音频剪辑
 
-- Project 通过 [browser.wav_path](../editor/src/browser.wang) 和 wav_info(view,path) 核验相对资产路径。成功时复用 inspect 字段交给 Inspector。匹配 `t:wav` 时仅列 WAV，`t:audio` 与 `t:AudioClip` 仍匹配整个音频分类。
-- [audio_peaks](../editor/src/audio_peaks.wang) 提供 empty、inspect(index,data,size)、advance(index,blocks)、query(index,first,last,channel) 和 close。Index 借用不可变的文件快照指针，只拥有峰值树。查询成功时从 low 和 high 读取有符号极值。先关闭索引再释放源数据。
-- [audio_inspector](../editor/src/audio_inspector.wang) 的 view、select、refresh、tick、draw、event、drag、close 和 diagnostics 由工作区调用。选段和缩放见 [audio_range](../editor/docs/audio-range.md)。WinMM 播放和释放见 [audio_player](../editor/docs/audio-player.md)。`editor/tools/test-editor-contract.ps1 -WaveBudget` 使用纯内存样本验证索引上限。
+- Project 通过 [browser.wav_path](../editor/src/Browser.wang) 和 wav_info(view,path) 核验相对资产路径。成功时复用 inspect 字段交给 Inspector。匹配 `t:wav` 时仅列 WAV，`t:audio` 与 `t:AudioClip` 仍匹配整个音频分类。
+- [audio_peaks](../editor/src/AudioPeaks.wang) 提供 empty、inspect(index,data,size)、advance(index,blocks)、query(index,first,last,channel) 和 close。Index 借用不可变的文件快照指针，只拥有峰值树。查询成功时从 low 和 high 读取有符号极值。先关闭索引再释放源数据。
+- [audio_inspector](../editor/src/AudioInspector.wang) 的 view、select、refresh、tick、draw、event、drag、close 和 diagnostics 由工作区调用。选段和缩放见 [audio_range](../editor/docs/audio-range.md)。WinMM 播放和释放见 [audio_player](../editor/docs/audio-player.md)。`editor/tools/test-editor-contract.ps1 -WaveBudget` 使用纯内存样本验证索引上限。
 - blackengine.debug/1 在音频检查器打开或播放器待释放时提供 audioPreview。asset 是相对路径。rate 单位为 Hz。channels、frames 和 indexed 分别表示声道数、总采样帧和索引进度。first、last 表示可见范围，start、end 表示选段，均为左闭右开采样帧。head 是当前播放头或下次起点。ready、loop、playing、paused 和 pending 表示状态。error、outputError 和 releaseError 分开报告加载、播放和释放错误。
 
 ### 4.88 多轨音频诊断与回放
 
-- [duplex](../src/audio/duplex.wang) 新增 metering(stream,on) 与 peak(stream,track,right)。默认关闭，未启用或读数失效返回 −1，静音返回 0。bgm、sfx、narration、voice 衡量当前块的限幅前峰值，master 为限幅后输出。各轨分别累积左右声道，详见[电平计量](audio-meters.md)。
+- [duplex](../src/audio/Duplex.wang) 新增 metering(stream,on) 与 peak(stream,track,right)。默认关闭，未启用或读数失效返回 −1，静音返回 0。bgm、sfx、narration、voice 衡量当前块的限幅前峰值，master 为限幅后输出。各轨分别累积左右声道，详见[电平计量](audio-meters.md)。
 - audio_system.AudioMixOverlayMetered(system,frames,mono,music_q15,sfx_q15,stems,peaks) 复用调用方缓冲区。stems 为逐帧的四条单声道分轨贡献，peaks 按上述轨道顺序交错十个左右声道值。原混音接口保留。
-- [diagnostics](../src/audio/diagnostics.wang) 的 snapshot(session) 与 snapshot_with_errors(session,captureErrors,outputErrors) 返回 blackengine.audio/1 对象。设备错误 −1 表示没有采样。仅在控制线程按需构造 JSON。字段与隐私边界见[接口说明](audio-diagnostics.md)。
+- [diagnostics](../src/audio/Diagnostics.wang) 的 snapshot(session) 与 snapshot_with_errors(session,captureErrors,outputErrors) 返回 blackengine.audio/1 对象。设备错误 −1 表示没有采样。仅在控制线程按需构造 JSON。字段与隐私边界见[接口说明](audio-diagnostics.md)。
 - `be cui mix` 每 20 ms 输出一个 JSON 对象。active 按连接的 WAV 路数计，立体声算一路。工程内 Editor/audio-monitor.json 为单块对象或 blackengine.audio-series/1 紧凑对象，后者固定顺序为 schema、firstMs、blocks。数组含 2 至 500 个连续块，块号从 1 开始。报告上限 384 KiB，序列每块至多 1024 字节，单块独立报告至多 4096 字节。只允许规定字段。离线命令和时间轴见 [F8 音频诊断](../editor/docs/audio-monitor.md)。
-- [audio_snapshot](../editor/src/audio_snapshot.wang) 提供 valid、begin、loading、advance、decode。workspace.monitor_tick(state) 每次最多校验四块，完整通过后才可见。audio_monitor.draw(ui,zh,sample,source,timeline) 绘制数据，pick(ui,timeline) 返回所选下标或 −1。blackengine.debug/1 中的 audioSnapshot 为当前块，多块报告另含 audioTimeMs 和 audioBlocks。
+- [audio_snapshot](../editor/src/AudioSnapshot.wang) 提供 valid、begin、loading、advance、decode。workspace.monitor_tick(state) 每次最多校验四块，完整通过后才可见。audio_monitor.draw(ui,zh,sample,source,timeline) 绘制数据，pick(ui,timeline) 返回所选下标或 −1。blackengine.debug/1 中的 audioSnapshot 为当前块，多块报告另含 audioTimeMs 和 audioBlocks。
 
 ### 4.89 编辑器可视化面板设计器
 
-- [panel_manifest](../editor/src/panel_manifest.wang) 的 `choices(book,kind)` 从解析器白名单生成指标或按钮目标，按钮可引用本清单的页。音频绑定读取 Info.audio 中已校验的 F8 块。AudioMonitor 仅在正式面板触发显式加载。
-- [panel_draft](../editor/src/panel_draft.wang) 的 `open(text,page)` 返回 Draft。encode、select、move、insert、duplicate、remove、update、title、add_page、audio_page、remove_page、undo、redo、can_undo、can_redo、dirty、saved 的参数和约束见[草稿模型](../editor/docs/panel-draft.md)。音频预设为一次操作。
-- [panel_storage](../editor/src/panel_storage.wang) 的 `read(root)`、`save(root,expected,text)` 返回 Snapshot。只允许固定清单路径，空 expected 表示仅新建。失败保持草稿基线，详见[存储边界](../editor/docs/panel-storage.md)。
-- [panel_designer](../editor/src/panel_designer.wang) 的 `open(root,live)` 返回 Session。工作区只接纳无错误的会话。dirty、draw、event 管理模态编辑，event 返回 true 表示可以关闭。panel_designer_view 的 view、draw、clamp_scroll、reveal、drop_index 提供[视图和拖动几何](../editor/docs/panel-designer.md)。extension_panel 的 preview、pan 仅供独立预览，命中只返回控件序号。
+- [panel_manifest](../editor/src/PanelManifest.wang) 的 `choices(book,kind)` 从解析器白名单生成指标或按钮目标，按钮可引用本清单的页。音频绑定读取 Info.audio 中已校验的 F8 块。AudioMonitor 仅在正式面板触发显式加载。
+- [panel_draft](../editor/src/PanelDraft.wang) 的 `open(text,page)` 返回 Draft。encode、select、move、insert、duplicate、remove、update、title、add_page、audio_page、remove_page、undo、redo、can_undo、can_redo、dirty、saved 的参数和约束见[草稿模型](../editor/docs/panel-draft.md)。音频预设为一次操作。
+- [panel_storage](../editor/src/PanelStorage.wang) 的 `read(root)`、`save(root,expected,text)` 返回 Snapshot。只允许固定清单路径，空 expected 表示仅新建。失败保持草稿基线，详见[存储边界](../editor/docs/panel-storage.md)。
+- [panel_designer](../editor/src/PanelDesigner.wang) 的 `open(root,live)` 返回 Session。工作区只接纳无错误的会话。dirty、draw、event 管理模态编辑，event 返回 true 表示可以关闭。panel_designer_view 的 view、draw、clamp_scroll、reveal、drop_index 提供[视图和拖动几何](../editor/docs/panel-designer.md)。extension_panel 的 preview、pan 仅供独立预览，命中只返回控件序号。
 
 ### 4.90 模型与根节点动画检查器
 
-- [mesh_data](../editor/src/mesh_data.wang) 的 empty、fail、finish 管理独立位置与索引。mesh_obj.decode(text) 和 mesh_glb.decode(blob,index) 返回 Mesh。models.inspect(blob,index,batches) 借用缓冲返回总网格数，失败清空批次。models.index_at(stream,i) 读取经校验的索引。调用者负责释放 Blob。
+- [mesh_data](../editor/src/MeshData.wang) 的 empty、fail、finish 管理独立位置与索引。mesh_obj.decode(text) 和 mesh_glb.decode(blob,index) 返回 Mesh。models.inspect(blob,index,batches) 借用缓冲返回总网格数，失败清空批次。models.index_at(stream,i) 读取经校验的索引。调用者负责释放 Blob。
 - browser.model_path、model_info、model_snapshot 只读 assets 下的 OBJ、GLB 和 clip。mesh_motion.parse(text) 返回 Clip，seek、step、advance 只更新当前预览姿态。mesh_raster.surface、invalidate、render、render_pose 及坐标约定见[离屏转台](../editor/docs/mesh-raster.md)。
 - mesh_inspector.view、select、refresh、draw、tick、event、drag、close、diagnostics 管理独立检查器状态。blackengine.debug/1 的 meshPreview 只在选择模型时出现。字段、示例和限制见[检查器说明](../editor/docs/mesh-inspector.md)。
 
 ### 4.91 制作管理、资产标签与 Agent 读写
 
-- [project_board](../editor/src/project_board.wang) 以 parse、encode、report、apply_json 校验 BEPROD1。ProductionBoard 管理 WorkItem、TaggedFile、ProductionDetail、ResourceFlow、ProductionRevision。[字段和变更协议](../editor/docs/project-board-format.md)为编辑器与 PM 共用契约。
+- [project_board](../editor/src/ProjectBoard.wang) 以 parse、encode、report、apply_json 校验 BEPROD1。ProductionBoard 管理 WorkItem、TaggedFile、ProductionDetail、ResourceFlow、ProductionRevision。[字段和变更协议](../editor/docs/project-board-format.md)为编辑器与 PM 共用契约。
 - panel_storage.read_board(root) 和 save_board(root,expected,text) 仅操作 Editor/production.tsv。browser.inventory(root) 与 advance_inventory(view) 复用有上限的目录遍历，调用者最后执行 browser.close。production.command(root,args,writing,library) 提供 --inspect production、--inspect library 及带 --expect 的 --patch production。
 - [blackengine-PM](../pm/README.md) 提供独立的 Windows 宿主。pm_host.read、save、read_pipe、publish、temp_page、window 的生命周期见[本地存储](../pm/docs/storage.md)。report.html、department_report 只读输出。query.select(board,section,role,owner,id,offset,limit) 只构建指定数据，coordination.report 与 economy.report 返回协作和资源诊断。相同查询使用 --since 复用未变化的结果。字段、分页见[按需查询](../pm/docs/query.md)。--pipe 默认回最简提交摘要，--dry-run 仅回预期版本。
 - Web 的 createBoardModel 和 createPatch 在浏览器导入导出相同格式。历史只能追加。原生写入必须复核版本并重新校验。玩家构建和更新执行[制作文件隔离](production-metadata.md)。
@@ -1327,14 +1327,14 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 ### 4.92 背景下载、镜头与空间 UI
 
 - Web 的 updates.bundleDownloads() 返回当前整组更新控制器或 null。download 支持可选的 AbortSignal。配置、进度、取消和激活时序见[边玩边下](play-while-downloading.md)。
-- [cinematic](../src/render/cinematic.wang) 通过 create、key、add、seek、develop、render、render_timeline 复用 Rig，hfov、vfov、set_fov 的角度单位为度。绝对采样使用毫秒。场景和灯光动画由宿主同时采样。详见[镜头轨](cinematic.md)。
-- [world_canvas](../src/ui/world_canvas.wang) 的 frame(img)、surface(id,w,h) 在初始化时分配缓冲。每帧先用 begin(frame,camera) 准备相机，draw(frame,surface) 写入通过深度和裁剪测试的 UI 像素。refresh、pick、route、cancel 的语义、缓存失效与单指针规则见[世界画布](world-canvas.md)。
+- [cinematic](../src/render/Cinematic.wang) 通过 create、key、add、seek、develop、render、render_timeline 复用 Rig，hfov、vfov、set_fov 的角度单位为度。绝对采样使用毫秒。场景和灯光动画由宿主同时采样。详见[镜头轨](cinematic.md)。
+- [world_canvas](../src/ui/WorldCanvas.wang) 的 frame(img)、surface(id,w,h) 在初始化时分配缓冲。每帧先用 begin(frame,camera) 准备相机，draw(frame,surface) 写入通过深度和裁剪测试的 UI 像素。refresh、pick、route、cancel 的语义、缓存失效与单指针规则见[世界画布](world-canvas.md)。
 
 ### 4.93 停靠、主题变量与按列查询
 
-- [dock_options](../editor/src/dock_options.wang) 用 create 分配一次。prepare(m,base,source,w,h,zh) 从捕获的树生成同序的 rows 和 labels。propose(m,base,result,i,w,h) 使用同一棵基准树、原始行号和客户区尺寸。失败保持结果不变。见[工具组](../editor/docs/layout-groups.md)。
-- [tab_strip](../editor/src/tab_strip.wang) 的 navigate(strip,key) 接收 Left、Right、Home、End，返回工具 ID。drag_direction、drop_slot 使用条内像素，before 将全序列槽位转为插入参照。宿主负责计时、捕获与取消。
-- [layout_history](../editor/src/layout_history.wang) 的 create、record、undo、redo、undo_count、redo_count 管理单个会话的 32 对 BEL 快照。undo 和 redo 在没有记录时返回空字符串。layout_session.persist 记录操作，sync 只同步。工作区诊断增加 layoutUndo 和 layoutRedo 计数。
+- [dock_options](../editor/src/DockOptions.wang) 用 create 分配一次。prepare(m,base,source,w,h,zh) 从捕获的树生成同序的 rows 和 labels。propose(m,base,result,i,w,h) 使用同一棵基准树、原始行号和客户区尺寸。失败保持结果不变。见[工具组](../editor/docs/layout-groups.md)。
+- [tab_strip](../editor/src/TabStrip.wang) 的 navigate(strip,key) 接收 Left、Right、Home、End，返回工具 ID。drag_direction、drop_slot 使用条内像素，before 将全序列槽位转为插入参照。宿主负责计时、捕获与取消。
+- [layout_history](../editor/src/LayoutHistory.wang) 的 create、record、undo、redo、undo_count、redo_count 管理单个会话的 32 对 BEL 快照。undo 和 redo 在没有记录时返回空字符串。layout_session.persist 记录操作，sync 只同步。工作区诊断增加 layoutUndo 和 layoutRedo 计数。
 - stylesheet.parse 和 resolve 保持原签名，变量的类型、引用边界和宽度覆盖见[主题变量](../editor/docs/style-variables.md)。
 - PM 的 query.field_error(fields) 在命中缓存前检查列名。query.project_tasks(b,role,owner,id,offset,limit,fields) 按需构建列。见[只读查询](../pm/docs/query.md)。
 
@@ -1371,7 +1371,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 ### 4.98 单行文本控件、输入事件和项目搜索
 
-- [text_field](../src/ui/text_field.wang) 的 create(limit:int64) 返回 Field，anchor、caret 以 Unicode 标量计数。focus(f,value)、select(f,anchor,caret)、compose(f,text)、insert(f,text)、key(f,token) 返回 bool。cancel(f) 撤销预编辑，blur(f) 同时失去焦点。display(f) 返回预览内容，cursor(f) 返回显示光标，value 只含已提交文本。历史最多 32 步。
+- [text_field](../src/ui/TextField.wang) 的 create(limit:int64) 返回 Field，anchor、caret 以 Unicode 标量计数。focus(f,value)、select(f,anchor,caret)、compose(f,text)、insert(f,text)、key(f,token) 返回 bool。cancel(f) 撤销预编辑，blur(f) 同时失去焦点。display(f) 返回预览内容，cursor(f) 返回显示光标，value 只含已提交文本。历史最多 32 步。
 - text_field_view.draw(surface,f,x,y,w,h,ink,accent) 返回光标的客户区 X。hit(surface,f,x,w,mouseX) 接受绝对坐标并返回正文标量下标。gdi.prepare_line(surface,text) 准备当前文字，line_px 和 line_hit 双向转换，paint_line 按裁剪区域绘制，round_box 绘制圆角矩形。文字缓冲与字体跟随 Surface 释放。
 - window_win32.window_poll 增加 text、preedit、cancel_preedit 事件，key 携带 UTF-8 字符串。composition_events(events,result,preedit,hasResult,hasPreedit) 按先提交再预编辑的顺序追加事件。position_ime(win,x,y) 使用客户区坐标，只有拥有焦点的窗口可定位候选框。
 - studio.text_event(a,kind,value) 向当前搜索框提交输入，end_search(a) 终止编辑。search_view.draw(s,a,x,y,w,h,prompt) 同步 hit 区域与候选框坐标。browser.shortcut_modifiers(b,code,ctrl,shift,text) 保留 shortcut 的无 Shift 调用方式。query_window(b,room) 以完整字符截取可见范围。start_query_drag 与 query_drag 在工作区为 Project 搜索框管理捕获。
@@ -1379,44 +1379,44 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 ### 工作区分隔条与布局回放
 
-- `src/ui/workspace.wang` 的 Workspace 持有单个 SplitGesture。以下接口都返回 bool。split_begin(a,id,x,y) 只接受当前可命中的分隔条，split_move(a,x,y) 按按下时坐标和显示尺寸计算，split_finish(a,commit) 提交或恢复。reset_split(a,id) 在没有活动手势时恢复单条默认值。a 为 Workspace，id、x、y 为 int64，commit 为 bool。arrange 改变视口尺寸会撤销尚未提交的手势。
-- `editor/src/layouts.wang` 的 preview_columns(p:Plan,b:Book,w:int64,h:int64,edge:string,dx:int64) 返回 bool 并写入 Plan 的 leftRequest、rightRequest、middleRequest。commit_columns(p:Plan,b:Book,w:int64,h:int64) 保存变更，reset_divider(b:Book,p:Plan,edge:string) 返回是否发生改变。自定义树可调用 `editor/src/docktree.wang` 的 balance(t:Tree,index:int32) 调整单个分区，返回 bool。布局存储格式不变。
+- `src/ui/Workspace.wang` 的 Workspace 持有单个 SplitGesture。以下接口都返回 bool。split_begin(a,id,x,y) 只接受当前可命中的分隔条，split_move(a,x,y) 按按下时坐标和显示尺寸计算，split_finish(a,commit) 提交或恢复。reset_split(a,id) 在没有活动手势时恢复单条默认值。a 为 Workspace，id、x、y 为 int64，commit 为 bool。arrange 改变视口尺寸会撤销尚未提交的手势。
+- `editor/src/Layouts.wang` 的 preview_columns(p:Plan,b:Book,w:int64,h:int64,edge:string,dx:int64) 返回 bool 并写入 Plan 的 leftRequest、rightRequest、middleRequest。commit_columns(p:Plan,b:Book,w:int64,h:int64) 保存变更，reset_divider(b:Book,p:Plan,edge:string) 返回是否发生改变。自定义树可调用 `editor/src/Docktree.wang` 的 balance(t:Tree,index:int32) 调整单个分区，返回 bool。布局存储格式不变。
 - `blackengine.studio-input/1` 的新记录追加 sidebar、inspector、bottom、selected、tab、mode、gesture、target、pointerX、pointerY。旧报告只支持旧指令。见[原生输入](native-input.md)。
 - `be cui docking STEPS.tsv [matrix]` 使用编辑器录制宿主。每套验收记录采用 `blackengine.layout-replay/1`，包含 template、width、height、planSha256、checks、failedStep、reason、observed、trace、frames。失败返回 1，指令校验或运行错误返回 2。详细格式见[布局回放](../editor/docs/layout-replay.md)。
 
 ### 编辑器主题与录制验收
 
-- `editor/src/stylesheet.wang` 的 `resolve_in(sheet:Sheet,out:Style,parentId:string,parentClasses:string,id:string,classes:string,hover:bool,active:bool,focus:bool,disabled:bool)` 匹配一层逻辑容器。旧 `resolve` 只匹配无容器限定的规则。Style 新增 int64 的 topLeft、topRight、bottomRight、bottomLeft。radius 保留简写首值，单角覆盖以后绘制用四个独立字段。
-- `editor/src/rounded_box.wang` 的 scale(w,h,tl,tr,bl,br) 返回 Q16 比例，fit(value,factor) 返回像素，inset(top,bottom,row,h) 返回 Q8 偏移，mix(ink,under,outside) 返回 RGB。参数及返回值均为 int64。`editor/src/chrome.wang` 新增 fill_corners(v,x,y,w,h,topLeft,topRight,bottomLeft,bottomRight,ink,under) 和 tab_accent(v,t,x,y,w,h)。v 是 gui.Ui，t 是 css.Style，其余参数均为 int64。绘图函数的半径参数按上排、下排传入。
-- `editor/src/project_theme.wang` 的 source(name:string) 返回宿主预设字符串。slot(name:string,sheet:css.Sheet) 返回 Slot，name 取 unity 或 admin。refresh(s:Slot,root:string) 返回 bool，观测值变化或错误恢复时为真。diagnostics(s:Slot) 返回 json。workspace.State 用 workStyle、adminStyle 分别持有，工作区诊断中的 styles.unity 和 styles.admin 均包含 file、generation、applied、observed、error。
+- `editor/src/Stylesheet.wang` 的 `resolve_in(sheet:Sheet,out:Style,parentId:string,parentClasses:string,id:string,classes:string,hover:bool,active:bool,focus:bool,disabled:bool)` 匹配一层逻辑容器。旧 `resolve` 只匹配无容器限定的规则。Style 新增 int64 的 topLeft、topRight、bottomRight、bottomLeft。radius 保留简写首值，单角覆盖以后绘制用四个独立字段。
+- `editor/src/RoundedBox.wang` 的 scale(w,h,tl,tr,bl,br) 返回 Q16 比例，fit(value,factor) 返回像素，inset(top,bottom,row,h) 返回 Q8 偏移，mix(ink,under,outside) 返回 RGB。参数及返回值均为 int64。`editor/src/Chrome.wang` 新增 fill_corners(v,x,y,w,h,topLeft,topRight,bottomLeft,bottomRight,ink,under) 和 tab_accent(v,t,x,y,w,h)。v 是 gui.Ui，t 是 css.Style，其余参数均为 int64。绘图函数的半径参数按上排、下排传入。
+- `editor/src/ProjectTheme.wang` 的 source(name:string) 返回宿主预设字符串。slot(name:string,sheet:css.Sheet) 返回 Slot，name 取 unity 或 admin。refresh(s:Slot,root:string) 返回 bool，观测值变化或错误恢复时为真。diagnostics(s:Slot) 返回 json。workspace.State 用 workStyle、adminStyle 分别持有，工作区诊断中的 styles.unity 和 styles.admin 均包含 file、generation、applied、observed、error。
 - `be preview styles PROJECT/Editor [matrix]` 和 `be cui styles PROJECT/Editor [matrix]` 使用固定的 [TSV](../examples/input/styles.steps.tsv)。布局录制协议追加 styles 字段和 expect styles 判断，capture 接受可选 overview、diagnostics、panels。输出和退出码见[分区主题](../editor/docs/responsive-theme.md)。
 
 ### 工作区外沿和工具组
 
-- `editor/src/docktree.wang` 的 move 与 transfer 增加目标 `Workspace`，边名为 left、right、top、bottom。新增 `merge(t:Tree,source:string,target:string,before:string)->bool` 将非空来源组插入另一个组指定标签前。before 为空时追加。活动标签跟随来源，提交后须按工具名重查组号。
-- `editor/src/dock_options.wang` 的 prepare 可接收非空的 Dock、Dock1 到 Dock4。DockMove.edge 为 merge 时使用 before。每个选择都重新检查窗口尺寸和目标最小尺寸。
-- `editor/src/dock_guides.wang` 的 create() 返回 Guides。prepare(g:Guides,base:dock.Tree,source:string,tool:string,w:int64,h:int64) 更新预分配的四个候选，tool 为空时操作整组或视口。hit(g:Guides,x:int64,y:int64) 返回 int32，左、右、上、下依次为 0 到 3，未命中为 -1。命中禁用项时应取消投放。`editor/src/layout_session.wang` 的 propose_strip(m:Session,source:string,target:string,edge:string,x:int64) 返回 bool。source 非空时尝试整组插入。
+- `editor/src/Docktree.wang` 的 move 与 transfer 增加目标 `Workspace`，边名为 left、right、top、bottom。新增 `merge(t:Tree,source:string,target:string,before:string)->bool` 将非空来源组插入另一个组指定标签前。before 为空时追加。活动标签跟随来源，提交后须按工具名重查组号。
+- `editor/src/DockOptions.wang` 的 prepare 可接收非空的 Dock、Dock1 到 Dock4。DockMove.edge 为 merge 时使用 before。每个选择都重新检查窗口尺寸和目标最小尺寸。
+- `editor/src/DockGuides.wang` 的 create() 返回 Guides。prepare(g:Guides,base:dock.Tree,source:string,tool:string,w:int64,h:int64) 更新预分配的四个候选，tool 为空时操作整组或视口。hit(g:Guides,x:int64,y:int64) 返回 int32，左、右、上、下依次为 0 到 3，未命中为 -1。命中禁用项时应取消投放。`editor/src/LayoutSession.wang` 的 propose_strip(m:Session,source:string,target:string,edge:string,x:int64) 返回 bool。source 非空时尝试整组插入。
 - 分栏诊断和 `blackengine.layout-replay/1` 的每步记录增加 toolTabs 和 toolGroups，分别按组名存储有序工具名列表及活动项。expect edge 记录 edgePane，expect together 记录 firstGroup、secondGroup。见[回放语法](../editor/docs/layout-replay.md)。
 
 ### 跨工程工作区文件
 
-- `editor/src/layouts.wang` 增加 `portable(b:Book)->string`、`portable_valid(body:string)->bool` 和 `import_portable(b:Book,body:string,w:int64,h:int64)->bool`。只读写当前行。有效且相同的布局返回 true。自定义树无法完整排布时返回 false 并保留原值。
-- `editor/src/layout_file.wang` 提供 `read(path:string)->string` 和 `save(path:string,body:string)->bool`。读取失败返回空字符串，仅创建新文件。`layout_dialog.choose(v:gui.Ui,writing:bool,zh:bool)->string` 返回绝对路径，空串代表取消，感叹号代表失败。仅测试替身暴露 `select_path(path:string)`。
-- `editor/src/layout_preview.wang` 通过 `create()->Preview` 创建独立状态，由 `layout_session.Session.incoming` 持有。`prepare(p:Preview,path:string,body:string,w:int64,h:int64)->bool` 用目标窗口计算预览，失败或调用 `clear(p:Preview)` 后确认信息失效。`classic(p:sizes.Plan,w:int64,h:int64,left:int64,right:int64,bottom:int64)` 接收经典模式的三条分界线坐标。`layout_import_view.draw(v:gui.Ui,p:preview.Preview,zh:bool)` 仅绘制审核面板，操作按钮由工作区分发。
+- `editor/src/Layouts.wang` 增加 `portable(b:Book)->string`、`portable_valid(body:string)->bool` 和 `import_portable(b:Book,body:string,w:int64,h:int64)->bool`。只读写当前行。有效且相同的布局返回 true。自定义树无法完整排布时返回 false 并保留原值。
+- `editor/src/LayoutFile.wang` 提供 `read(path:string)->string` 和 `save(path:string,body:string)->bool`。读取失败返回空字符串，仅创建新文件。`layout_dialog.choose(v:gui.Ui,writing:bool,zh:bool)->string` 返回绝对路径，空串代表取消，感叹号代表失败。仅测试替身暴露 `select_path(path:string)`。
+- `editor/src/LayoutPreview.wang` 通过 `create()->Preview` 创建独立状态，由 `layout_session.Session.incoming` 持有。`prepare(p:Preview,path:string,body:string,w:int64,h:int64)->bool` 用目标窗口计算预览，失败或调用 `clear(p:Preview)` 后确认信息失效。`classic(p:sizes.Plan,w:int64,h:int64,left:int64,right:int64,bottom:int64)` 接收经典模式的三条分界线坐标。`layout_import_view.draw(v:gui.Ui,p:preview.Preview,zh:bool)` 仅绘制审核面板，操作按钮由工作区分发。
 - `be preview layout FILE.bel [matrix]` 和 `be cui layout FILE.bel [matrix]` 使用[内置计划](../examples/input/import-layout.steps.tsv)。`blackengine.layout-replay/1` 增加每步 split 和关键帧的 layoutFile、layoutSha256。汇总 runs 中同名字段指向最后一张关键帧的绝对路径和摘要。经典模式下 Scene 和 Game 共享矩形。详见[布局回放](../editor/docs/layout-replay.md)。
 
 ### 容器尺寸、网格与面板验收
 
-- `editor/src/stylesheet.wang` 增加 `resolve_box(sheet:Sheet,out:Style,name:string,w:int64,h:int64,parentId:string,parentClasses:string,id:string,classes:string,hover:bool,active:bool,focus:bool,disabled:bool)`。空的父 ID 和类表示根控件。尺寸按外框，旧 resolve 和 resolve_in 不匹配容器。Style 新增 columns、rowGap、columnGap 三个 int64，旧 gap 返回 rowGap。见[样式范围](../editor/docs/responsive-theme.md#容器查询与网格)。
-- `editor/src/grid_layout.wang` 增加 `fit_columns(c:Cards,x:int64,y:int64,width:int64,minWidth:int64,height:int64,columnGap:int64,rowGap:int64,count:int64,columns:int64)->bool`。columns 为 0 采用自动模式，1 到 12 保留等宽轨道。auto_fit 继续使用原签名。
-- `editor/src/flex.wang` 增加 `admin_layout(b:Box,x:int64,y:int64,w:int64,h:int64,columns:int64,columnGap:int64,rowGap:int64,pad:int64)->bool` 和 `adjacent_line(b:Box,index:int32,delta:int32)->int32`。布局区域不含 66 px 的标题栏。dashboard.Board 的 width、height 为完整容器尺寸，columns 为实际列数，surface 为背景色。
-- `editor/src/panel_viewport.wang` 的 `create()->Size` 创建每次设计会话独有状态。预览调用 `resolve(s:Size,maxW:int64,maxH:int64)`，预设调用 `preset(s:Size,narrow:bool)`。键入走 `edit(s:Size,axis:string)`、`input(s:Size,text:string)`、`erase(s:Size)`、`accept(s:Size)`，axis 为 w 或 h。拖动走 `start(s:Size,handle:string,x:int64,y:int64)`、`drag(s:Size,x:int64,y:int64)`、`finish(s:Size)`，handle 还允许 both，两类交互均可 `cancel(s:Size)`。panel_designer_view.View 的 size 取代 narrow，`grips(v:gui.Ui,u:View,zh:bool,metrics:int64,buttons:int64)` 在预览剪裁区域之外绘制拖动把手。
-- `editor/src/extension_panel.wang` 的 `diagnostics(p:View)->json` 按需返回布局。blackengine.debug/1 和 blackengine.layout-replay/1 增加可选 panelGrid、designerGrid、dashboardGrid。工具 `be preview panels PROJECT/Editor [STEPS.tsv] [matrix]` 和 `be cui panels PROJECT/Editor [STEPS.tsv] [matrix]` 只读面板数据与样式，JSON 汇总新增 manifestSha256 与每例 manifestError。命令语法见[面板设计器](../editor/docs/panel-designer.md#agent-验收)。
+- `editor/src/Stylesheet.wang` 增加 `resolve_box(sheet:Sheet,out:Style,name:string,w:int64,h:int64,parentId:string,parentClasses:string,id:string,classes:string,hover:bool,active:bool,focus:bool,disabled:bool)`。空的父 ID 和类表示根控件。尺寸按外框，旧 resolve 和 resolve_in 不匹配容器。Style 新增 columns、rowGap、columnGap 三个 int64，旧 gap 返回 rowGap。见[样式范围](../editor/docs/responsive-theme.md#容器查询与网格)。
+- `editor/src/GridLayout.wang` 增加 `fit_columns(c:Cards,x:int64,y:int64,width:int64,minWidth:int64,height:int64,columnGap:int64,rowGap:int64,count:int64,columns:int64)->bool`。columns 为 0 采用自动模式，1 到 12 保留等宽轨道。auto_fit 继续使用原签名。
+- `editor/src/Flex.wang` 增加 `admin_layout(b:Box,x:int64,y:int64,w:int64,h:int64,columns:int64,columnGap:int64,rowGap:int64,pad:int64)->bool` 和 `adjacent_line(b:Box,index:int32,delta:int32)->int32`。布局区域不含 66 px 的标题栏。dashboard.Board 的 width、height 为完整容器尺寸，columns 为实际列数，surface 为背景色。
+- `editor/src/PanelViewport.wang` 的 `create()->Size` 创建每次设计会话独有状态。预览调用 `resolve(s:Size,maxW:int64,maxH:int64)`，预设调用 `preset(s:Size,narrow:bool)`。键入走 `edit(s:Size,axis:string)`、`input(s:Size,text:string)`、`erase(s:Size)`、`accept(s:Size)`，axis 为 w 或 h。拖动走 `start(s:Size,handle:string,x:int64,y:int64)`、`drag(s:Size,x:int64,y:int64)`、`finish(s:Size)`，handle 还允许 both，两类交互均可 `cancel(s:Size)`。panel_designer_view.View 的 size 取代 narrow，`grips(v:gui.Ui,u:View,zh:bool,metrics:int64,buttons:int64)` 在预览剪裁区域之外绘制拖动把手。
+- `editor/src/ExtensionPanel.wang` 的 `diagnostics(p:View)->json` 按需返回布局。blackengine.debug/1 和 blackengine.layout-replay/1 增加可选 panelGrid、designerGrid、dashboardGrid。工具 `be preview panels PROJECT/Editor [STEPS.tsv] [matrix]` 和 `be cui panels PROJECT/Editor [STEPS.tsv] [matrix]` 只读面板数据与样式，JSON 汇总新增 manifestSha256 与每例 manifestError。命令语法见[面板设计器](../editor/docs/panel-designer.md#agent-验收)。
 
 ## 2026-12-17 增量接口
 
 - [流式资源包](assetbundle.md) 用 `be assetbundle pack|list|read`。Web 模块 `sealBundle(key,entries,write)`、`openBundle(key,source,signal?)`、`httpBundle(url,size)` 使用字节单位。source 提供 size 和 read(offset,length,signal)，返回精确长度的 Uint8Array。打开结果提供 files、stream(id,{from,to,signal}) 和 openWang(id,policy)。BAB1 与 BE4 分离。
-- [压缩纹理](texture-pack.md) 用 `be cui texture INPUT.png astc|etc2|bc7 NEW.ktx`。src/assets/texture_pack.wang 的 `pack_rgba(src:bytes,w:int64,h:int64,format:string)->Packed` 与 pack_bgra 返回 ok、reason、levels、data。当前只收不透明像素。
+- [压缩纹理](texture-pack.md) 用 `be cui texture INPUT.png astc|etc2|bc7 NEW.ktx`。src/assets/TexturePack.wang 的 `pack_rgba(src:bytes,w:int64,h:int64,format:string)->Packed` 与 pack_bgra 返回 ok、reason、levels、data。当前只收不透明像素。
 - [精灵裁切与 LOD](render-lod.md) 的 `billboard.sprite_lod(atlas:image.Image,mask:List<int64>)->Sprite`、`prepare_lod(s:Sprite)->bool`、`clear_lod(s:Sprite)` 显式管理各精灵的金字塔，level 和 scan_pixels 用于诊断。sprite_mips.build 与 choose 只处理指定子区域和投影尺寸。
 - Web `browserGraphics(canvas,gpu,preferred="auto")` 返回 backend、canvas 和可选 reason。WebGPU 路径还返回 device、format 和 context。网页参数 graphics 可为 auto、webgpu、webgl2。导出回执保留 backend=webgpu，新增 fallback=webgl2，实际选择见 canvas.dataset.graphics。微信小游戏的默认回执 backend=auto，抖音保持 webgpu。参见[小游戏](mini-games.md)和 [iOS 回退](ios-fallback.md)。
 - editor.workspace.State 新增 componentOrder 和 floatConsole。component_order.create、begin、sample、finish、traversal 维护窗口内显示顺序。console_float.panel、open、fit、begin、drag、finish、hide、attach 维护客户区浮窗和归组。共享 Console 缓冲区，只在有效跨组转移后保存布局。见[交互回放](../editor/docs/workspace-tools.md)。
@@ -1449,15 +1449,15 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 - [资产 GUID](asset-guid.md) 侧车 `<资产>.meta` 为 UTF-8 无 BOM 的 `{"format":"be.asset/1","guid":"<32位小写UUIDv4>"}\n`。范围是工程 `assets/` 下全部普通文件，资产路径最长 235。命令 `be asset ensure PROJECT`、`verify PROJECT`、`resolve PROJECT ASSET_OR_GUID`、`refs PROJECT [ASSET_OR_GUID]`、`rename PROJECT ASSET NEW_NAME`、`move PROJECT ASSET NEW_PATH` 输出一行 `blackengine.asset/1` JSON：ensure 含 assets/guids/created/existing；verify 含 assets/guids/references/files；resolve 含 guid/path；refs 含 count/references[{file,field,target,guid,value}]；rename/move 含 guid/from/to/references/files。重构保持 GUID 与侧车字节，原子改写 `blackengine.project.json` 的 entry/scene/graph/preview/gameplay、图的 assets.<id>.scene/texture/audio、图层的 layers[].source、`*.catalog.json` 的 file 与 `be.scene/1` 的 nodes[].mesh 路径并重基被移动文档内部引用；固定启动场景与资源图不可移动；预检失败或写入/复检失败整体回滚。详见 [文档](asset-guid.md)。
 - 资源图 `blackengine.graph/1` 的 scene/texture/audio 叶子、材质层 `be.layers/1` 的 layers[].source、目录清单 `*.catalog.json` 的 file 与场景 `be.scene/1` 的 `.glb` nodes[].mesh 支持 `guid:<32位小写UUIDv4>`；`read-graph.ps1`、`tools/texture-import.mjs`、`tools/asset-library.ps1` 与 `tools/read-scene.ps1` 仅在含 GUID 引用时扫描文档目录资产 `.meta` 侧车并解析为实际路径（分别交给既有 Source-File、layerPath、Get-LibraryFile/SHA-256 与模型路径/预算校验），侧车格式/重复/未知 GUID 与畸形引用显式拒绝，旧路径行为不变。`be asset pin PROJECT [ASSET_OR_GUID]` 输出一行 `blackengine.asset/1` JSON（action=pin, references, files），原子改写图、材质层、目录清单与场景的路径叶子为 GUID 引用，失败回滚；rename/move 不改写 GUID 引用，verify/refs 支持四类 GUID 引用。manifest 保持字面路径合同：`entry`/`scene`/`graph`/`preview`/`gameplay` 中的 `guid:` 值被 `verify` 显式拒绝，`project-graph.ps1` 仍固定 `assets/main.scene` 与 `assets/game.graph.json`。
-- Editor：`editor/src/asset_guid.wang` 提供 `valid(guid)`、`parse_meta(text)`、`format_meta(guid)`、`reference(guid)`、`caption(zh,guid)`、`safe_asset_path(path)`、`rename_target(path,name)`、`move_target(path,path)`；`editor/src/browser.wang` 提供 `selected_path(b)`、`guid_at(b,path)`、`copy_guid(b)`、`begin_rename(b)`、`begin_move(b)`、`prompt_key(b,code,ctrl,shift,text)`、`prompt_submit(b)`、`cancel_prompt(b)`、`clear_refactor(b)`、`refresh_after_refactor(b)`，Project 面板对高亮文件有有效侧车时显示 `GUID <guid>` 与 `br:copyguid`，`F2`/`Ctrl+Shift+M` 打开重命名/移动提示，确认后经 `host.asset_refactor(t,engine,root,action,source,target)` 启动可信 `tools/asset-guid.ps1` 并在任务完成后刷新。无窗口编译、4 项 asset_guid 单测与 62 项 browser 单测通过；前台像素/剪贴板/真实按键与 Editor 内重构完成未验。
-- Editor 场景读取器：`editor/src/source.wang` 的 `glb_path(s)` 接受 `guid:<uuid>`；`editor/src/models.wang` 在加载 GUID 网格时以 `Sys.FsWalk(root/assets)` 查找 `.glb.meta`、经 `host.snapshot(...,1024,true)` 与 `asset_guid.parse_meta` 校验，保留 GUID 作为 `Mesh.path` 键并按解析出的实际 `.glb` 读取/计预算，缺失/坏/重复侧车拒绝。`wang check src/main.wang` 175 模块/3492 函数/315 结构、`document.test.wang` 8/8 通过；可见窗口模型预览未验。
+- Editor：`editor/src/AssetGuid.wang` 提供 `valid(guid)`、`parse_meta(text)`、`format_meta(guid)`、`reference(guid)`、`caption(zh,guid)`、`safe_asset_path(path)`、`rename_target(path,name)`、`move_target(path,path)`；`editor/src/Browser.wang` 提供 `selected_path(b)`、`guid_at(b,path)`、`copy_guid(b)`、`begin_rename(b)`、`begin_move(b)`、`prompt_key(b,code,ctrl,shift,text)`、`prompt_submit(b)`、`cancel_prompt(b)`、`clear_refactor(b)`、`refresh_after_refactor(b)`，Project 面板对高亮文件有有效侧车时显示 `GUID <guid>` 与 `br:copyguid`，`F2`/`Ctrl+Shift+M` 打开重命名/移动提示，确认后经 `host.asset_refactor(t,engine,root,action,source,target)` 启动可信 `tools/asset-guid.ps1` 并在任务完成后刷新。无窗口编译、4 项 asset_guid 单测与 62 项 browser 单测通过；前台像素/剪贴板/真实按键与 Editor 内重构完成未验。
+- Editor 场景读取器：`editor/src/Source.wang` 的 `glb_path(s)` 接受 `guid:<uuid>`；`editor/src/Models.wang` 在加载 GUID 网格时以 `Sys.FsWalk(root/assets)` 查找 `.glb.meta`、经 `host.snapshot(...,1024,true)` 与 `asset_guid.parse_meta` 校验，保留 GUID 作为 `Mesh.path` 键并按解析出的实际 `.glb` 读取/计预算，缺失/坏/重复侧车拒绝。`wang check src/main.wang` 175 模块/3492 函数/315 结构、`Document.test.wang` 8/8 通过；可见窗口模型预览未验。
 
 ## 2026-12-18 异步资产加载、FileWatcher 与多场景
 
 - [资产加载与多场景](asset-loading.md)：
-- `src/assets/texture.wang` 新增 `tex_request_async(st,path,priority)`、`tex_complete_async(st,request,img,ok,exists,bytes,stamp,hash,error)`、`tex_present`、`tex_watch`、`tex_poll(st,i,exists,bytes,stamp,hash,img) -> 0/1/2/3/-1`；内容变化在稳定句柄/引用上重编码，Web `web/player.mjs` 的 `asset(path)` 已通过 `createAssetLoader` 异步拉取并缓存。
+- `src/assets/Texture.wang` 新增 `tex_request_async(st,path,priority)`、`tex_complete_async(st,request,img,ok,exists,bytes,stamp,hash,error)`、`tex_present`、`tex_watch`、`tex_poll(st,i,exists,bytes,stamp,hash,img) -> 0/1/2/3/-1`；内容变化在稳定句柄/引用上重编码，Web `web/player.mjs` 的 `asset(path)` 已通过 `createAssetLoader` 异步拉取并缓存。
 - `web/texture_runtime.mjs` 提供 `createTextureRuntime({upload,destroy,onSwap})` → `swap(decoded,label,notify)`（latest-wins 异步上传、销毁过期/旧纹理、失败保留旧纹理并计数）、`replace(next,label,notify)`、`close()`、`stats()` 与 `current/generation/version`；`web/player.mjs` 用它管理 WebGPU/WebGL2 纹理换代，并支持 `?watch=assets` 每 1s 经 `assetCache.pollWatches()` 拉取 `base.betex` 变化后重新校验/上传替换。
-- `src/assets/manager.wang` 保留原有同步 API，新增 Map 路径索引与统计（`manager_lookup/hits/misses/reload_count/generation/stamp/hash/present/watched`）、宿主驱动异步队列（`manager_request_async`、`manager_next_request`、`manager_complete_async`、`manager_fail_async`、`manager_cancel_async`、`manager_pending_count`、`manager_request_state/error/handle/path`）、事件（`AssetEvent`、`manager_event_count/event`）与监听轮询（`manager_watch`、`manager_poll` 返回 0/1/2/3/-1、`manager_watch_count`）。内容变化保留句柄/引用并递增 generation/reloads；预算/失败不改旧内容。
+- `src/assets/Manager.wang` 保留原有同步 API，新增 Map 路径索引与统计（`manager_lookup/hits/misses/reload_count/generation/stamp/hash/present/watched`）、宿主驱动异步队列（`manager_request_async`、`manager_next_request`、`manager_complete_async`、`manager_fail_async`、`manager_cancel_async`、`manager_pending_count`、`manager_request_state/error/handle/path`）、事件（`AssetEvent`、`manager_event_count/event`）与监听轮询（`manager_watch`、`manager_poll` 返回 0/1/2/3/-1、`manager_watch_count`）。内容变化保留句柄/引用并递增 generation/reloads；预算/失败不改旧内容。
 - `web/asset_cache.mjs` 提供 `createAssetLoader({fetch,maxBytes,maxEntries,now})` → `load(path,{signal,force})`（始终 Promise、单飞去重、LRU）、`getSync/peekSync`（仅缓存、不 I/O）、`refresh`（内容哈希变化才 reload）、`invalidate/clear`、`watch(path,listener)`、`pollWatches({signal})`、`stats()`、`entryAt`；无隐藏定时器，由宿主帧循环驱动。
-- `src/scene/scene_stack.wang` 提供可选附加场景栈：`stack_new(max_active,max_bytes)`、`stack_add(stack,id,path,group,order,enabled)`、`stack_set_enabled/set_group_enabled/set_order`、`stack_load_sync`、`stack_request_async/next_request/complete_async/fail_async/cancel_async`、`stack_refresh_sync`、`stack_unload`、`stack_compose`、`stack_slot_state/error/generation/revision/bytes`、`stack_event_count/event`、`stack_active_count/total_bytes/version`。多场景按 (order, 插入序) 稳定合并，可选组开关自动卸载；大世界分块继续用可选 `src/scene/world_stream.wang`。
+- `src/scene/SceneStack.wang` 提供可选附加场景栈：`stack_new(max_active,max_bytes)`、`stack_add(stack,id,path,group,order,enabled)`、`stack_set_enabled/set_group_enabled/set_order`、`stack_load_sync`、`stack_request_async/next_request/complete_async/fail_async/cancel_async`、`stack_refresh_sync`、`stack_unload`、`stack_compose`、`stack_slot_state/error/generation/revision/bytes`、`stack_event_count/event`、`stack_active_count/total_bytes/version`。多场景按 (order, 插入序) 稳定合并，可选组开关自动卸载；大世界分块继续用可选 `src/scene/WorldStream.wang`。
 

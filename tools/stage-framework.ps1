@@ -87,7 +87,7 @@ foreach ($path in [IO.Directory]::EnumerateFileSystemEntries("$source/src")) {
     if ($total -gt 16MB -or $files.Count -ge 512) {throw 'Framework exceeds import limits'}
     $files.Add($name,$data)
 }
-if ($files.Keys -cnotcontains 'lib.wang') {throw 'Missing framework src/lib.wang'}
+if ($files.Keys -cnotcontains 'Lib.wang') {throw 'Missing framework src/Lib.wang'}
 if ($PSCmdlet.ParameterSetName -eq 'Read') {
     # Fingerprint these exact bytes, not a second traversal of the module tree.
     return [pscustomobject]@{Version=$version;Files=$files;Root="$source/src"}
@@ -110,7 +110,7 @@ if ($profile -cnotmatch '\[dependencies\]\s*\z') {throw 'Expected an empty engin
 $dest="$Stage/$vendor"
 [void][IO.Directory]::CreateDirectory("$dest/src")
 foreach ($name in $files.Keys) { [IO.File]::WriteAllBytes("$dest/src/$name",$files[$name]) }
-$header=@('[package]','name = "Framework233-BlackEngine"',('version = "'+$version+'"'),'entry = "src/lib.wang"')
+$header=@('[package]','name = "Framework233-BlackEngine"',('version = "'+$version+'"'),'entry = "src/Lib.wang"')
 [IO.File]::WriteAllLines("$dest/wang.toml",$header,$utf)
 $dependency='fw = { path = "'+$vendor+'" }'
 [IO.File]::WriteAllText($manifest,$profile.TrimEnd()+[char]10+$dependency+[char]10,$utf)

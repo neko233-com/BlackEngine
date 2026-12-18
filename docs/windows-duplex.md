@@ -1,6 +1,6 @@
 # Windows 音频宿主
 
-[winmm.wang](../src/audio/winmm.wang) 是 Windows x64 原生入口，可选接入 [Duplex 混音](audio-duplex.md)。输入为 48 kHz 单声道 PCM16，输出为 48 kHz 双声道 PCM16。通用业务模块即使启用音频也只提供软件混音，必须由宿主显式调用设备接口。
+[Winmm.wang](../src/audio/Winmm.wang) 是 Windows x64 原生入口，可选接入 [Duplex 混音](audio-duplex.md)。输入为 48 kHz 单声道 PCM16，输出为 48 kHz 双声道 PCM16。通用业务模块即使启用音频也只提供软件混音，必须由宿主显式调用设备接口。
 
 ## 无声检查
 
@@ -10,17 +10,17 @@
 $ErrorActionPreference = 'Stop'
 . ./scripts/guard.ps1
 $wang = Get-Wang
-Invoke-BeProcess $wang @('test','tests/winmm_plan.test.wang','-j','1') 120
-Invoke-BeProcess $wang @('test','tests/winmm_plan.test.wang','-j','1','--native') 300
+Invoke-BeProcess $wang @('test','tests/WinmmPlan.test.wang','-j','1') 120
+Invoke-BeProcess $wang @('test','tests/WinmmPlan.test.wang','-j','1','--native') 300
 $run = New-BeRunCache
 try {
     $bin = Join-Path $run.FullName 'bin'
-    Invoke-BeProcess $wang @('build-bin','src/tools/audio_device_probe.wang','--backend','native','--no-plugins','-o',$bin) 300
+    Invoke-BeProcess $wang @('build-bin','src/tools/AudioDeviceProbe.wang','--backend','native','--no-plugins','-o',$bin) 300
     Invoke-BeProcess "$bin/blackengine.exe" @() 60
 } finally { Close-BeRunCache $run }
 ```
 
-[探针](../src/tools/audio_device_probe.wang) 分别枚举输入和输出索引，调用 [waveInOpen](https://learn.microsoft.com/en-us/windows/win32/api/mmeapi/nf-mmeapi-waveinopen) 和 [waveOutOpen](https://learn.microsoft.com/en-us/windows/win32/api/mmeapi/nf-mmeapi-waveoutopen) 的 `WAVE_FORMAT_QUERY` 模式，句柄接收指针为空。每个方向至少有一个索引返回 0 才通过。正数是系统 `MMRESULT`，负值 -1、-2、-3 分别表示入口不可用、索引不可用、格式内存申请失败。
+[探针](../src/tools/AudioDeviceProbe.wang) 分别枚举输入和输出索引，调用 [waveInOpen](https://learn.microsoft.com/en-us/windows/win32/api/mmeapi/nf-mmeapi-waveinopen) 和 [waveOutOpen](https://learn.microsoft.com/en-us/windows/win32/api/mmeapi/nf-mmeapi-waveoutopen) 的 `WAVE_FORMAT_QUERY` 模式，句柄接收指针为空。每个方向至少有一个索引返回 0 才通过。正数是系统 `MMRESULT`，负值 -1、-2、-3 分别表示入口不可用、索引不可用、格式内存申请失败。
 
 本机解释器和原生纯数据测试均为 3/3 通过。无声探针发现 `waveIn` 为 0 个设备，`waveOut` 为 1 个设备，输出索引 0 的 `WAVE_FORMAT_QUERY` 返回 0。由于没有录音设备，双向探针按预期明确报错 `WinMM input or output format unavailable`。目前只确认了输出格式查询成功。**实际采集与播放未验证**，也无法据此确认录音权限、独占冲突、端到端延迟或音质。
 

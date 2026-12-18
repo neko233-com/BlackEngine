@@ -4,27 +4,27 @@
 
 ## 交付文件
 
-- `src/render/raster.wang` — `Vertex` / `RasterStats` / `draw_triangle`（重心坐标 + 1/z 深度缓冲 + 背面剔除 + 视口/包围盒剪裁）、`draw_line`、`project`。
-- `src/render/shade.wang` — `lambert`（N·L + ambient）、`shade_color`（按亮度缩放 packed 0xRRGGBB）。
-- `src/render/shadow.wang` — 光源方向正交光空间深度 pass（`List<float64>` 深度图）+ `shadow_factor` 查表（带深度偏移）。
-- `src/render/pipeline.wang` — `render_scene(scene, cam, img, stats)`：view*proj、逐实体 TRS、近远裁剪、阴影 pass、逐三角形光栅化，统计 triangles/drawn/culled/pixels/ms_setup/ms_raster。
-- `src/render/backend.wang` — 后端注册表：`soft` 为 `implemented`；`d3d12` / `vulkan` / `metal` / `webgpu` 返回明确错误文本，`backend_select` 不静默降级。
-- `src/demo_cube.wang` — 可独立运行验证程序：地面 + 两盒 + 四棱锥，一盏方向光带阴影，透视相机，640×360 渲染两帧比对 hash，另跑 320×180 帧时间，落 PNG。
-- `tests/render_raster.test.wang` — 光栅化用例（stats 零起点、三角形填内部像素、直线端点、project 前向点 inv_w>0）。
-- `tests/render_pipeline.test.wang` — 管线用例（出像素并计数、同场景两帧 hash 一致、soft 成功其余后端显式失败）。
+- `src/render/Raster.wang` — `Vertex` / `RasterStats` / `draw_triangle`（重心坐标 + 1/z 深度缓冲 + 背面剔除 + 视口/包围盒剪裁）、`draw_line`、`project`。
+- `src/render/Shade.wang` — `lambert`（N·L + ambient）、`shade_color`（按亮度缩放 packed 0xRRGGBB）。
+- `src/render/Shadow.wang` — 光源方向正交光空间深度 pass（`List<float64>` 深度图）+ `shadow_factor` 查表（带深度偏移）。
+- `src/render/Pipeline.wang` — `render_scene(scene, cam, img, stats)`：view*proj、逐实体 TRS、近远裁剪、阴影 pass、逐三角形光栅化，统计 triangles/drawn/culled/pixels/ms_setup/ms_raster。
+- `src/render/Backend.wang` — 后端注册表：`soft` 为 `implemented`；`d3d12` / `vulkan` / `metal` / `webgpu` 返回明确错误文本，`backend_select` 不静默降级。
+- `src/DemoCube.wang` — 可独立运行验证程序：地面 + 两盒 + 四棱锥，一盏方向光带阴影，透视相机，640×360 渲染两帧比对 hash，另跑 320×180 帧时间，落 PNG。
+- `tests/RenderRaster.test.wang` — 光栅化用例（stats 零起点、三角形填内部像素、直线端点、project 前向点 inv_w>0）。
+- `tests/RenderPipeline.test.wang` — 管线用例（出像素并计数、同场景两帧 hash 一致、soft 成功其余后端显式失败）。
 
 ## 验证记录（本机实跑）
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\render\raster.wang
-& $w check src\render\shade.wang
-& $w check src\render\shadow.wang
-& $w check src\render\pipeline.wang
-& $w check src\render\backend.wang
-& $w check src\demo_cube.wang
+& $w check src\render\Raster.wang
+& $w check src\render\Shade.wang
+& $w check src\render\Shadow.wang
+& $w check src\render\Pipeline.wang
+& $w check src\render\Backend.wang
+& $w check src\DemoCube.wang
 & $w test . -j 4
-& $w build-bin src\demo_cube.wang --backend native --no-plugins -o build\demo-cube
+& $w build-bin src\DemoCube.wang --backend native --no-plugins -o build\demo-cube
 .\build\demo-cube\blackengine.exe
 ```
 
@@ -79,7 +79,7 @@ png=build/shots/cube.png
 1. **光空间矩阵提到顶点阶段**：`render_scene` 每顶点一次 `mat4_point(light_vp, world)`，`Vertex` 携带 `lx/ly/lz` 光空间 NDC；光栅器透视校正插值后片元直接查表，不再每片元跑 4×4 矩阵（16 次 List 取值）。光栅化从优化前 47–58 ms 降到稳态 16 ms。
 2. **预模糊方案被实测否决**：曾试深度 pass 后做可分离 3×3 盒模糊、片元单 tap；模糊 pass 额外 16–17 ms setup（262k 纹素 × 邻域读），比保留 4 tap 更慢，已回退。最终为顶点提变换 + 片元 2×2 PCF。
 3. **量化深度未采用**：Wang `List` 元素是装箱 `Value` 枚举（f64/i64 都走同一套 Box+RefCell），改 `List<int64>` 不会去掉装箱访问，收益不确定，故未动。
-4. **demo backbuffer 复用**：`demo_cube.wang` 两个 640 帧共用同一 `Image`（clear 代替 new），对标真实引擎常驻帧缓冲。
+4. **demo backbuffer 复用**：`DemoCube.wang` 两个 640 帧共用同一 `Image`（clear 代替 new），对标真实引擎常驻帧缓冲。
 
 **残留瓶颈与下一轮建议（需 core 车道配合，本车道未改 core）**：
 - 稳态 25 ms 里，无阴影片元主循环仍占 14–17 ms，主因是 Wang `List<Value>` 装箱访问（每次 get/set 走 RefCell 借用 + 枚举拆箱）。下一轮建议由 core 车道为帧缓冲/深度缓冲提供**预分配的类型化连续存储**（typed flat buffer，避免每元素装箱与 Vec 扩容），或在 AOT codegen 把数值列表降到原生 `Vec<f64>`/`Vec<i64>`；这是把片元主循环压下去的关键。
@@ -92,12 +92,12 @@ png=build/shots/cube.png
 
 马里奥车道独立探针在 native 下测得遮挡点与非遮挡点 `shaded_factor=lit_factor=1.0`、`rgb_delta=(0,0,0)`，即阴影查表完全没生效；本车道早期报告的"on/off 全图均值 51 vs 55、差 31404 字节"是**全图均值口径，已被本轮单点证据推翻**，不再作为阴影生效的依据。
 
-### 根因（均在本车道 `src/render/shadow.wang`，未改 `src/core/*`）
+### 根因（均在本车道 `src/render/Shadow.wang`，未改 `src/core/*`）
 
 `shadow_depth_pass` 存在两处独立缺陷，外加一处比较方向/绕序问题：
 
 1. **光空间矩阵漏乘（主因，深度写入侧）**：深度 pass 只把顶点经 `trs` 变到世界坐标，**没有再乘 `build_light_vp` 得到的光空间 view*proj**，直接拿世界坐标当 NDC 算 uv/深度。结果：地面三角形几乎写不进深度图，盒体写入的深度是与顶点 z 无关的常量；查表侧 `shadow_factor` 用的是正确 vp，两侧对不上，遮挡判定失效。修复：先 `trs` 到世界，再 `mat4_point(vp, world)` 取光空间齐次坐标，NDC x/y/z 全部由光空间 q 导出。
-2. **重心边权重在三个顶点间错配**：深度 pass 的三条重心边 `e0/e1/e2` 与 `raster.wang` 的 `w0/w1/w2` 约定错位（环轮换），覆盖测试仍成立，但插值深度被拉到错误顶点，造成系统性**过遮挡**（地面绝大多数点被判 shadowed，stored 比查询点近 0.08 量级）。修复：边公式对齐 raster.wang——`w0` 对 v0、`w1` 对 v1、`w2` 对 v2。
+2. **重心边权重在三个顶点间错配**：深度 pass 的三条重心边 `e0/e1/e2` 与 `Raster.wang` 的 `w0/w1/w2` 约定错位（环轮换），覆盖测试仍成立，但插值深度被拉到错误顶点，造成系统性**过遮挡**（地面绝大多数点被判 shadowed，stored 比查询点近 0.08 量级）。修复：边公式对齐 Raster.wang——`w0` 对 v0、`w1` 对 v1、`w2` 对 v2。
 3. **绕序符号归一与比较方向**：负绕序三角形权重取反、分母取绝对值（与 raster 一致）；遮挡判定改为"查询点 lz 比 stored+bias 更远 → 遮挡"，近光 NDC z 更小；未写入纹素存 1.0（远）读为 lit。
 4. **退化 up 向量**：forward 与世界 up 近平行（点积绝对值 >0.95）时改用 X 轴 up，避免侧向量退化为零。
 
@@ -132,8 +132,8 @@ png=build/shots/cube.png
 
 第二轮逐片元阴影落地后目视不合格：128×128 + 单纹素最近邻导致硬锯齿台阶与零星斑点碎块。本轮三项改动，全部在 `src/render/*`：
 
-1. **分辨率 128 → 512**（`pipeline.wang` 的 `SHADOW_SIZE`）。取 512 而非 screen/2：保证小遮挡体在阴影图里可分辨；硬上限 1024。深度表 512×512 = 262144 纹素。
-2. **2×2 PCF**（`shadow.wang`）：`shadow_factor` 在连续纹素坐标四角各打一次 tap，4 次结果平均，返回 lit 分数 ∈ [0,1]；边缘可出现 0.25 / 0.5 / 0.75 中间值，而非 0/1 跳变。`pcf_tap` 为私有 fn，纹素坐标在 tap 内 clamp 到图内。
+1. **分辨率 128 → 512**（`Pipeline.wang` 的 `SHADOW_SIZE`）。取 512 而非 screen/2：保证小遮挡体在阴影图里可分辨；硬上限 1024。深度表 512×512 = 262144 纹素。
+2. **2×2 PCF**（`Shadow.wang`）：`shadow_factor` 在连续纹素坐标四角各打一次 tap，4 次结果平均，返回 lit 分数 ∈ [0,1]；边缘可出现 0.25 / 0.5 / 0.75 中间值，而非 0/1 跳变。`pcf_tap` 为私有 fn，纹素坐标在 tap 内 clamp 到图内。
 3. **越界按 lit 处理**：`q.w <= 0` 或 `nx/ny` 越出 [-1,1] 直接返回 1.0（受光），**不读边界纹素**（不再把越界点 clamp 到边缘纹素采样，避免边缘拉出伪影条带）。未写入纹素初值 1.0（远）。
 
 **bias 复核**：固定 bias = **0.018 NDC z**（NDC z 尺度与阴影图分辨率无关，正交 near 0.1 / far 30，约 0.26 world-depth 单位）。512 下图素脚注变小，同一 bias 仍可压住凸盒自身面 acne；未做斜率缩放 bias。
@@ -196,7 +196,7 @@ png=build/shots/cube.png
 
 ### 核对结论：core 侧无缺陷
 
-`bmath.wang` 的 `mat4_ortho`（z 行 `-2/(f-n)`、平移 `-(f+n)/(f-n)`）、`mat4_look_at`（标准 gluLookAt）、`mat4_point`（标准 M·p，正交 w=1）参数序与约定均正确；本轮**未改动** `src/core/bmath.wang`、`src/core/scene.wang`，无需其他车道改 core 行。
+`Bmath.wang` 的 `mat4_ortho`（z 行 `-2/(f-n)`、平移 `-(f+n)/(f-n)`）、`mat4_look_at`（标准 gluLookAt）、`mat4_point`（标准 M·p，正交 w=1）参数序与约定均正确；本轮**未改动** `src/core/Bmath.wang`、`src/core/Scene.wang`，无需其他车道改 core 行。
 
 ### 残留限制（如实标注）
 
@@ -205,7 +205,7 @@ png=build/shots/cube.png
 
 ## 能力清单与状态
 
-### raster.wang — `[implemented]`
+### Raster.wang — `[implemented]`
 
 - `Vertex { x, y, z, inv_w, nx, ny, nz, u, v, shade, wx, wy, wz, lx, ly, lz }` — 屏幕/齐次坐标、法线、UV、diffuse 亮度、片元世界坐标、顶点预投影的光空间 NDC 坐标（供片元阴影查表，避免片元再跑光空间矩阵）。
 - `RasterStats { triangles, drawn, culled, clipped, pixels }` — 光栅化计数。
@@ -215,13 +215,13 @@ png=build/shots/cube.png
 - `draw_line(img, x0, y0, x1, y1, color)` — Bresenham 直线，越界像素由 `image.plot` 丢弃。
 - `project(cam, vp, p, w, h)` — view*proj 投影到像素坐标；返回 Vec4（x/y 像素、z=NDC、w=inv_w）；`w<=0` 返回 inv_w=0 的远点。
 
-### shade.wang — `[implemented]`
+### Shade.wang — `[implemented]`
 
 - `lambert(n, light_dir, intensity, ambient)` — `light_dir` 为光线传播方向（朝向场景，如太阳向下向量）；点积取朝向光源反向量；`max(0, N·L)` 漫反射 + ambient 地板，结果夹到 [0,1]；零法线只给 ambient。
 - `diffuse(n, light_dir, intensity)` — 仅漫反射项 `max(0, N·L)·intensity` 夹紧 [0,1]；ambient 在阴影乘法之后再加，供逐片元阴影使用。
 - `shade_color(base, k)` — packed 0xRRGGBB 按 k∈[0,1] 逐通道整数缩放并夹紧到 0..255。
 
-### shadow.wang — `[partial]`
+### Shadow.wang — `[partial]`
 
 - `build_light_vp(light)` — 方向光正交光空间矩阵；光源位于 `-dir·dist`，ortho 盒 ±8。
 - `shadow_depth_pass(scene, light, size)` — 从光视角渲染 `size×size` 深度图（`List<float64>`，存光空间 NDC z，近光更小）；三角形包围盒 + 重心填深度取最小。
@@ -230,14 +230,14 @@ png=build/shots/cube.png
 - **受限**：PCF 仅 2×2 四 tap，无 PCSS / 连续软阴影；正交盒范围固定 ±8，场景超出会被裁；无深度图 Mipmap、无立方体点光源阴影；轮廓台阶仍是光栅覆盖别名。
 - **落地验证**：见第三轮证据——盒下片元 RGB `(25,25,24)`、开阔片元 `(118,118,112)`；边缘 0.5 中间值；三条阴影回归用例通过。早期全图均值口径（51 vs 55、差 31404 字节）已废弃，不作为依据。
 
-### pipeline.wang — `[implemented]`
+### Pipeline.wang — `[implemented]`
 
 - `RenderStats { triangles, drawn, culled, pixels, shadow_texels, ms_setup, ms_raster }`。
 - `render_stats_new()` — 零起点统计。
 - `render_scene(sc, cam, img, stats)` — 构建 view*proj（`mat4_look_at` × `mat4_perspective`）；阴影 pass；逐实体 `mat4_trs`；近平面（clip w≤0）与远平面（NDC z>1）裁剪；视图空间背面剔除 `N·(eye−P)<0`；逐顶点算 diffuse 并预投影光空间坐标，逐片元叠加 ambient × 阴影因子；交光栅化；stopwatch 分段记 setup / raster 毫秒。
 - **统计口径**：`triangles` 为场景参与处理的三角形总数；`culled` 为管线裁剪/背面剔除数；`drawn` 为实际进入光栅化的三角形数；`pixels` 为写入帧缓冲的片元数。
 
-### backend.wang — `[implemented]`（注册表），非 soft 后端 `[blocked]`
+### Backend.wang — `[implemented]`（注册表），非 soft 后端 `[blocked]`
 
 - `backend_names()` — `["soft", "d3d12", "vulkan", "metal", "webgpu"]`。
 - `backend_status(name)` — `soft` → `implemented`；其余返回 `blocked: <reason>`。
@@ -248,7 +248,7 @@ png=build/shots/cube.png
   - `metal` `[blocked]` — 无 Xcode 交叉工具链。
   - `webgpu` `[blocked]` — 需 wasm 宿主 GPU 桥；`wang build --target wasm` 仅带软件路径。
 
-### demo_cube.wang — `[implemented]`
+### DemoCube.wang — `[implemented]`
 
 - 场景：XZ 地面（缩放 6×6）、红盒、绕 Y 旋转 0.5 的蓝盒、四棱锥；方向光 `(-0.45,-1,-0.3)` 单位化，intensity 1.0，ambient 0.22，阴影开启；透视相机 (3.6,2.6,5.6) 看向 (0,0.2,0)，fov 55°，near 0.1，far 100。
 - 640×360 两帧比对 hash，320×180 记帧时间；后端矩阵全量打印；`image.save_png` 落 `build/shots/cube.png`。
@@ -265,5 +265,5 @@ png=build/shots/cube.png
 ## 其他车道边界
 
 - `src/core/*`（bmath/scene/image/png）由 CORE / 整合者车道拥有，本车道只按 §4.1/§4.2/§4.3 签名调用，未改动。
-- `src/platform/backend_*.wang` 由 platform 车道拥有，与本文件 `src/render/backend.wang` 互不相关；`src/ui/*`、`src/game/*`、`src/main.wang` 分属对应车道。
+- `src/platform/backend_*.wang` 由 platform 车道拥有，与本文件 `src/render/Backend.wang` 互不相关；`src/ui/*`、`src/game/*`、`src/main.wang` 分属对应车道。
 - 测试文件 `@version("1")` 位于全部 `import` 之后，符合 §2 语法约定。

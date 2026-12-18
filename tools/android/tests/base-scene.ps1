@@ -29,7 +29,7 @@ Reject "$dir/short.bemesh" 'Invalid base scene'
 Reject "$dir/nan.bemesh" 'Invalid float at 120'
 Reject $mesh 'Missing material layer in base scene'
 Reject $mesh 'Multi-layer scene requires a BE4 bundle' @{ BaseTexture=$texture; DevelopmentFeed=$true }
-Reject '' 'Game requires' @{ Game=$true; Entry="$root/src/player_geometry.wang" }
+Reject '' 'Game requires' @{ Game=$true; Entry="$root/src/PlayerGeometry.wang" }
 Reject $mesh 'Game requires' @{ Game=$true }
 $bad = [IO.File]::ReadAllBytes($mesh)
 $slotFile = "$dir/bad-slot.bemesh"
@@ -43,15 +43,15 @@ foreach ($code in 17664,1025,1540) { # slot 17, compact material on slot 1, mate
 Reject $slotFile 'Mixed material codes at 141'
 Reject $mesh 'Sprites requires' @{ Sprites=$true; BaseTexture=$texture }
 Reject $mesh 'Sprites requires' @{ Game=$true; Sprites=$true }
-Reject $mesh 'Sprite atlas must' @{ Game=$true; Sprites=$true; Entry="$root/src/player_geometry.wang"; BaseTexture=$texture }
+Reject $mesh 'Sprite atlas must' @{ Game=$true; Sprites=$true; Entry="$root/src/PlayerGeometry.wang"; BaseTexture=$texture }
 $atlas = "$dir/wrong-size.betex"
 $payload = [byte[]]::new(1048588)
 [Text.Encoding]::ASCII.GetBytes('BTX1').CopyTo($payload,0)
 [BitConverter]::GetBytes([int]256).CopyTo($payload,4)
 [BitConverter]::GetBytes([int]1024).CopyTo($payload,8)
 [IO.File]::WriteAllBytes($atlas,$payload)
-Reject $mesh 'Sprite atlas must' @{ Game=$true; Sprites=$true; Entry="$root/src/player_geometry.wang"; BaseTexture=$atlas }
-$game = @{ Game=$true; Entry="$root/src/player_geometry.wang"; BaseTexture=$texture }
+Reject $mesh 'Sprite atlas must' @{ Game=$true; Sprites=$true; Entry="$root/src/PlayerGeometry.wang"; BaseTexture=$atlas }
+$game = @{ Game=$true; Entry="$root/src/PlayerGeometry.wang"; BaseTexture=$texture }
 Reject $mesh 'Invalid applicationId' $game
 $game.Package = 'org.example.game'
 Reject $mesh 'Invalid version' $game

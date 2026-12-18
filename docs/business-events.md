@@ -1,13 +1,13 @@
 # 可选业务事件
 
-[events.wang](../src/business/events.wang) 提供单线程同步路由。频道 ID 可由业务消息类型或界面动作映射，发布路径只访问目标频道。应用根据路由 ID 调用普通 Wang 函数，业务状态仍由调用方持有。
+[Events.wang](../src/business/Events.wang) 提供单线程同步路由。频道 ID 可由业务消息类型或界面动作映射，发布路径只访问目标频道。应用根据路由 ID 调用普通 Wang 函数，业务状态仍由调用方持有。
 
 ## 发布示例
 
 以下片段放在 `src/tools/` 下可使用同样的相对导入。频道 0 对应到账事件，两个路由分别更新余额和显示消息。
 
 ```wang
-import "../business/events.wang" as events;
+import "../business/Events.wang" as events;
 @version("1")
 
 fn main() {
@@ -52,13 +52,13 @@ fn main() {
 $ErrorActionPreference = 'Stop'
 . ./scripts/guard.ps1
 $wang = Get-Wang
-Invoke-BeProcess $wang @('test','tests/business_events.test.wang','--strict') 120
-Invoke-BeProcess $wang @('test','tests/business_events.test.wang','--strict','--native') 120
+Invoke-BeProcess $wang @('test','tests/BusinessEvents.test.wang','--strict') 120
+Invoke-BeProcess $wang @('test','tests/BusinessEvents.test.wang','--strict','--native') 120
 $run = New-BeRunCache
 try {
     $bin = Join-Path $run.FullName 'bin'
     Invoke-BeProcess $wang @(
-        'build-bin','src/tools/events_bench.wang','--backend','native','--no-plugins','-o',$bin
+        'build-bin','src/tools/EventsBench.wang','--backend','native','--no-plugins','-o',$bin
     ) 300
     $exe = @(Get-ChildItem -LiteralPath $bin -File -Filter '*.exe')
     if ($exe.Count -ne 1) { throw 'Expected one benchmark executable' }

@@ -20,7 +20,7 @@ step(s, input, dt) -> State    // 纯函数，克隆状态后修改返回
 - `action` 时对每个未拾取目标做 XZ 距离判定，< 0.95 则 `taken=true`、`score+=1`、`flash=0.5`
 - `flash` 按 `dt` 衰减；无墙钟、无随机源
 
-## 二次元渲染（`src/anime3d.wang`）
+## 二次元渲染（`src/Anime3d.wang`）
 
 公开 API（PascalCase）：
 
@@ -61,8 +61,8 @@ step(s, input, dt) -> State    // 纯函数，克隆状态后修改返回
 $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 & $w check src\main.wang
 & $w run src\main.wang
-& $w test tests\demo_3d.test.wang -j 1
-& $w test tests\demo_3d.test.wang -j 1 --native
+& $w test tests\Demo3d.test.wang -j 1
+& $w test tests\Demo3d.test.wang -j 1 --native
 ```
 
 ## 限制
@@ -70,7 +70,7 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - 无真实键盘 / 触摸输入：由宿主把输入映射为 `Input` 传入 `step`
 - 无 GPU / Vulkan / 纹理 / 真实阴影；刻意保持软件路径以保证 APK 可跑
 - 描边是简化屏幕空间边缘检测，不是 inverted hull；无抗锯齿
-- PNG 为 stored DEFLATE（无压缩），只保证像素正确与可解码；只在 `image_io.wang` / `run_demo` 落盘
+- PNG 为 stored DEFLATE（无压缩），只保证像素正确与可解码；只在 `ImageIo.wang` / `run_demo` 落盘
 - 三帧尺寸 96x72：解释器中 PNG CRC 与解码昂贵，刻意小规模
 - native AOT：[blocked] wang 1.0.0 的 AOT 尚不支持内建 `Math.Cos` / `Math.Sin`（实测 `--native`：0 passed, 1 unsupported，文件级 unsupported）；解释器套件为权威证据
 - APK / adb / MuMu：[blocked] 本机未安装、未执行

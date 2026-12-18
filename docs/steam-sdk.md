@@ -2,7 +2,7 @@
 
 ## 0. 一句话边界
 
-`src/lib/steam_sdk.wang` 是**纯 Wang 的 Steam 风格 API 模型 / 占位库**：成就、统计、Rich Presence、
+`src/lib/SteamSdk.wang` 是**纯 Wang 的 Steam 风格 API 模型 / 占位库**：成就、统计、Rich Presence、
 排行榜、Overlay 状态、AppId / 用户句柄、能力探测、序列化全部是确定性离线状态机。
 它**没有**加载 DLL、**没有** FFI、**没有**联网、**没有**云存档、**没有**墙钟/随机、
 **没有**全局可变状态。**不是 Steamworks 接入，也不冒充 Steamworks 接入。**
@@ -35,7 +35,7 @@
 
 ## 2. 公开 API（PascalCase）
 
-导入：`import "../src/lib/steam_sdk.wang" as steam;`
+导入：`import "../src/lib/SteamSdk.wang" as steam;`
 
 | 分组 | 函数 / 类型 |
 |---|---|
@@ -125,7 +125,7 @@ dll_found=0 sdk_path="" ffi_ready=0 status=blocked   // SteamCapabilityText 文�
    $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
    & $w check src\lib\steam_sdk_bindings.wang
    & $w build-bin src\lib\steam_sdk_bindings.wang --backend native --no-plugins -o build\steam-probe
-   & $w test tests\steam_sdk.test.wang -j 1 --native
+   & $w test tests\SteamSdk.test.wang -j 1 --native
    ```
 
    未绑定 extern 必须在 native 构建期显式报错（含函数名），不能生成零返回桩。
@@ -135,10 +135,10 @@ dll_found=0 sdk_path="" ffi_ready=0 status=blocked   // SteamCapabilityText 文�
 
 | 项 | 命令 | 结果 |
 |---|---|---|
-| 库语法 | `& $w check src\lib\steam_sdk.wang` | exit 0：`ok: 1 module(s), 59 function(s), 6 struct(s)` |
-| 测试语法 | `& $w check tests\steam_sdk.test.wang` | exit 0：`ok: 2 module(s), 65 function(s), 6 struct(s)` |
-| 解释器套件 | `& $w test tests\steam_sdk.test.wang -j 1 -v` | exit 0：`6 passed, 0 skipped, 0 failed, 6 total` |
-| native AOT 套件 | `& $w test tests\steam_sdk.test.wang -j 1 --native -v` | exit 0：`native: 6 passed, 0 failed, 0 unsupported, 1 file(s)` |
+| 库语法 | `& $w check src\lib\SteamSdk.wang` | exit 0：`ok: 1 module(s), 59 function(s), 6 struct(s)` |
+| 测试语法 | `& $w check tests\SteamSdk.test.wang` | exit 0：`ok: 2 module(s), 65 function(s), 6 struct(s)` |
+| 解释器套件 | `& $w test tests\SteamSdk.test.wang -j 1 -v` | exit 0：`6 passed, 0 skipped, 0 failed, 6 total` |
+| native AOT 套件 | `& $w test tests\SteamSdk.test.wang -j 1 --native -v` | exit 0：`native: 6 passed, 0 failed, 0 unsupported, 1 file(s)` |
 | 全量测试 | 未跑（按要求"不要跑全量"） | 未验证 |
 
 证据输出（解释器与 native 双侧逐字一致）：
@@ -158,5 +158,5 @@ steam-sdk roundtrip evidence: bytes=221 ach=2 lb=3
 
 - 引擎代码 100% Wang；本库不含 C/C++/C#/Rust，也不把第三方 DLL 放入仓库。
 - 未改 `docs/interface-lock.md`：本库是新增叶子库，未触碰任何冻结签名。
-- 并行纪律：仅新增 `src/lib/steam_sdk.wang`、`tests/steam_sdk.test.wang`、`docs/steam-sdk.md`；
+- 并行纪律：仅新增 `src/lib/SteamSdk.wang`、`tests/SteamSdk.test.wang`、`docs/steam-sdk.md`；
   未做 git 写操作，未跑全量。

@@ -25,7 +25,7 @@ function toPosix(p) {
 }
 
 // Turn every bundle entry into a path relative to the common parent, so the
-// runtime's normalize_relative() can resolve `../core/bmath.wang`-style imports.
+// runtime's normalize_relative() can resolve `../core/Bmath.wang`-style imports.
 function normalizeBundle(bundle) {
   const names = bundle.files.map((f) => toPosix(f.name));
   const isAbsolute = (n) => /^(\/\/\?\/|\/|[A-Za-z]:)/.test(n);

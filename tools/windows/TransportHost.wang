@@ -1,0 +1,221 @@
+// Test only: private Win32 desktop owner, never hooks or sends system input.
+fn U(name:string)->ptr { return Ptr.Resolve("user32.dll",name); }
+fn K(name:string)->ptr { return Ptr.Resolve("kernel32.dll",name); }
+fn Wide(s:string)->ptr {
+    let text=Ptr.ToCstr(s);
+    let buf=Ptr.Alloc(256);
+    Assert(Ptr.CallI32(K("MultiByteToWideChar"),65001,0,text,-1,buf,128)>0);
+    Ptr.Free(text);
+    return buf;
+}
+fn Mount()->ptr {
+    let app=Ptr.CallPtr(K("GetModuleHandleW"),0);
+    let cls=Wide("WangGpuDesktop");
+    let wc=Ptr.Alloc(72);
+    Ptr.StorePtr(Ptr.Add(wc,8),U("DefWindowProcW"));
+    Ptr.StorePtr(Ptr.Add(wc,24),app);
+    Ptr.StorePtr(Ptr.Add(wc,64),cls);
+    Assert(Ptr.CallI32(U("RegisterClassW"),wc)!=0);
+    let parent=Ptr.CallPtr(U("CreateWindowExW"),128,cls,cls,0x80000000,-20000,-20000,640,360,0,0,app,0);
+    Assert(!Ptr.IsNull(parent));
+    Ptr.Free(wc);
+    Ptr.Free(cls);
+    return parent;
+}
+fn Find(pid:string)->ptr {
+    let cls=Wide("BlackEnginePlayer");
+    let slot=Ptr.Alloc(8);
+    let end=Time.NowMs()+30000;
+    while(Time.NowMs()<end) {
+        var hwnd=Ptr.CallPtr(U("FindWindowExW"),0,0,cls,0);
+        while(!Ptr.IsNull(hwnd)) {
+            if(Ptr.CallI32(U("GetWindowThreadProcessId"),hwnd,slot)!=0 && ToString(Ptr.LoadI32(slot))==pid) {
+                Ptr.Free(cls);
+                Ptr.Free(slot);
+                return hwnd;
+            }
+            hwnd=Ptr.CallPtr(U("FindWindowExW"),0,hwnd,cls,0);
+        }
+        Time.SleepMs(25);
+    }
+    Panic("Game HWND not found");
+    return Ptr.Null();
+}
+fn Send(hwnd:ptr,msg:int64,key:int64,data:int64)->int64 {
+    let reply=Ptr.Alloc(8);
+    let ok=Ptr.CallI32(U("SendMessageTimeoutW"),hwnd,msg,key,data,2,4000,reply);
+    Assert(ok!=0);
+    let result=Ptr.LoadI64(reply);
+    Ptr.Free(reply);
+    return result;
+}
+fn Poll(parent:ptr,msg:ptr)->int64 {
+    if(Ptr.CallI32(U("PeekMessageW"),msg,parent,32800,32800,1)==0) {return -1;}
+    return Ptr.LoadI64(Ptr.Add(msg,16));
+}
+fn Hotkeys(parent:ptr,child:ptr) {
+    // SetParent attaches input queues. Change only this test queue's state.
+    Ptr.CallPtr(U("SetFocus"),child);
+    Assert(Ptr.CallPtr(U("GetFocus"))==child);
+    let before=Ptr.Alloc(256);
+    let keys=Ptr.Alloc(256);
+    let msg=Ptr.Alloc(48);
+    Assert(Ptr.CallI32(U("GetKeyboardState"),before)!=0);
+    var action:int64=0;
+    while(action<3) {
+        var bits:int64=32768;
+        if(action==1){bits=32896;}
+        if(action==2){bits=8421376;}
+        Ptr.StoreI32(Ptr.Add(keys,16),bits);
+        Assert(Ptr.CallI32(U("SetKeyboardState"),keys)!=0);
+        var kind:int64=256;
+        if(action==2){kind=260;}
+        Send(child,kind,80,0);
+        Send(child,kind,80,1073741824);
+        Assert(Ptr.CallI32(U("SetKeyboardState"),before)!=0);
+        let value=Poll(parent,msg);
+        Io.Println("shortcut={value}");
+        Assert(value==action);
+        Assert(Ptr.LoadPtr(Ptr.Add(msg,24))==child);
+        Assert(Poll(parent,msg)==-1);
+        action=action+1;
+    }
+    Ptr.Free(msg); Ptr.Free(keys); Ptr.Free(before);
+}
+fn ControlState(parent:ptr,child:ptr) {
+    Assert(Send(child,32799,14,0)==1);
+    Assert(Send(child,32799,17,0)==0);
+    Assert(Send(child,32799,10,1)==0);
+    Assert(Send(child,32799,14,0)==1);
+    let first=Send(child,32799,16,0);
+    Assert(first>=1);
+    Assert(Send(child,32799,10,0)==1);
+    Assert(Send(child,32799,10,0)==1);
+    Assert(Send(child,32799,14,0)==3);
+    Assert(Send(child,32799,12,0)==1);
+    Assert(Send(child,32799,14,0)==7);
+    Hotkeys(parent,child);
+    Assert(Send(child,32799,11,0)==1);
+    Assert(Send(child,32799,14,0)==5);
+    Assert(Send(child,32799,13,0)==1);
+    Assert(Send(child,32799,14,0)==1);
+    // This owner is deliberately off-screen: DXGI may report occlusion.
+    // A positive FPS assertion belongs to the visible Editor probe.
+    let recent=Send(child,32799,15,0);
+    let last=Send(child,32799,16,0);
+    Assert(last>=first && recent>=1 && recent<=last);
+    Ptr.CallI32(U("ShowWindow"),child,0);
+    Time.SleepMs(1200);
+    Assert(Send(child,32799,15,0)==1);
+    let hidden=Send(child,32799,16,0);
+    Time.SleepMs(120);
+    Assert(Send(child,32799,16,0)==hidden);
+    Io.Println("presents tagged first={first} last={last} recent={recent} hidden={hidden}");
+}
+fn PrepareKeys(child:ptr,restore:bool) {
+    Ptr.CallPtr(U("SetFocus"),child);
+    Assert(Ptr.CallPtr(U("GetFocus"))==child);
+    Send(child,256,68,1);
+    Assert(Send(child,32799,10,0)==1);
+    Send(child,257,68,1);
+    Send(child,256,68,1);
+    Assert(Send(child,32799,11,0)==1);
+    // An auto-repeat is not a fresh key press. Never send real desktop input.
+    Send(child,256,68,1073741825);
+    if(restore){
+        Send(child,257,68,1);
+        Send(child,256,68,1);
+    }
+}
+fn ExpectNoStream(pid:string) {
+    let name=Wide("Local\\BlackEngine.Perf.1."+pid);
+    Assert(Ptr.IsNull(Ptr.CallPtr(K("OpenFileMappingW"),4,0,name)));
+    Ptr.Free(name);
+}
+fn AwaitPresents(child:ptr,count:int64) {
+    let end=Time.NowMs()+15000;
+    while(Time.NowMs()<end) {
+        if(Send(child,32799,16,0)>count){return;}
+        Time.SleepMs(20);
+    }
+    Panic("Successful presentations did not reach the required count");
+}
+fn main() {
+    let args=Os.Args();
+    let n=args.Len();
+    Assert(n>=2);
+    let mode=args.Get(n-1);
+    if(mode=="performance"){Ptr.CallI32(U("SetProcessDPIAware"));}
+    let child=Find(args.Get(n-2));
+    let parent=Mount();
+    Assert(Send(child,32799,3,0)==0);
+    Assert(Send(child,32799,2,0)==0);
+    Assert(Send(child,32799,10,0)==0);
+    Assert(Send(child,32799,12,0)==0);
+    Assert(Send(child,32799,15,0)==0);
+    if(mode=="performance"){ExpectNoStream(args.Get(n-2));}
+    Ptr.CallI64(U("SetWindowLongPtrW"),child,-16,1174405120);
+    Ptr.CallPtr(U("SetParent"),child,parent);
+    Assert(Ptr.CallI32(U("IsChild"),parent,child)!=0);
+    Assert(Send(child,32799,14,0)==0);
+    Assert(Send(child,32799,1,0)==1);
+    Assert(Send(child,32799,10,0)==0);
+    Assert(Send(child,32799,14,0)==0);
+    if(mode=="performance"){
+        Time.SleepMs(100);
+        ExpectNoStream(args.Get(n-2));
+    }
+    Assert(Send(child,32799,3,0)==1);
+    Assert(Send(child,32799,4,0)==0);
+    Assert(Send(child,32799,2,1)==0);
+    Assert(Send(child,32799,1,0)==1);
+    Ptr.CallI32(U("MoveWindow"),child,0,0,640,360,1);
+    Ptr.CallI32(U("ShowWindow"),child,4);
+    if(mode=="performance"){
+        // HWND_BOTTOM + SWP_SHOWWINDOW | SWP_NOACTIVATE. DXGI can skip
+        // off-screen frames; stay behind the user's windows on the desktop.
+        Assert(Ptr.CallI32(U("SetWindowPos"),parent,1,32,32,640,360,80)!=0);
+    } else { Ptr.CallI32(U("ShowWindow"),parent,4); }
+    Time.SleepMs(230);
+    if(mode=="performance"){
+        AwaitPresents(child,48);
+        Assert(Send(child,32799,2,0)==1);
+        AwaitPresents(child,270);
+        Ptr.CallI32(U("ShowWindow"),child,0);
+        Time.SleepMs(150);
+        let frames=Send(child,32799,16,0)-1;
+        Io.Println("finalPresents={frames}");
+    }
+    if(mode=="keys") { ControlState(parent,child); }
+    if(mode=="play") {
+        Assert(Send(child,32799,2,0)==1);
+        Time.SleepMs(400);
+        Assert(Send(child,32799,0,0)==1);
+        Time.SleepMs(320);
+        Assert(Send(child,32799,1,0)==1);
+        Time.SleepMs(200);
+    }
+    if(mode=="steps" || mode=="blocked" || mode=="restored"){
+        if(mode!="steps"){PrepareKeys(child,mode=="restored");}
+        var i=0;
+        while(i<13){
+            Assert(Ptr.CallI32(U("PostMessageW"),child,32799,2,0)!=0);
+            i=i+1;
+        }
+        if(mode!="steps"){
+            Time.SleepMs(650);
+            Send(child,257,68,1);
+        }
+    }
+    Assert(Ptr.CallI32(U("PostMessageW"),child,16,0,0)!=0);
+    let end=Time.NowMs()+8000;
+    let msg=Ptr.Alloc(48);
+    while(Ptr.CallI32(U("IsWindow"),child)!=0 && Time.NowMs()<end){
+        Ptr.CallI32(U("PeekMessageW"),msg,0,0,0,0);
+        Time.SleepMs(5);
+    }
+    Assert(Ptr.CallI32(U("IsWindow"),child)==0);
+    Ptr.Free(msg);
+    Ptr.CallI32(U("DestroyWindow"),parent);
+    Io.Println("PASS "+mode);
+}

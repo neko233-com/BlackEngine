@@ -31,7 +31,7 @@
 | x / y / z | 各为 −1000000 到 1000000 的整数，1000 = 1 单位。X 右、Y 上。Canvas 原点为屏幕中心，1000 = 100 像素，忽略 Z |
 | rgb | 六位十六进制 RGB，无 # |
 
-上例在 tick 1、25、49 发射。tick 49 首批已过期，仍有 96 个活跃粒子。世界空间用游戏相机投影、远到近排序、测试不透明物体深度，不写深度。Canvas 按屏幕像素计算大小，不随相机运动，无深度测试。两者均为透明混合的实例化面片。随机、寿命、容量和时钟都由 [Wang 发射器](../src/particles/player_emitter.wang) 与 [VFX1](vfx.md) 负责，不是 GPU compute 模拟。
+上例在 tick 1、25、49 发射。tick 49 首批已过期，仍有 96 个活跃粒子。世界空间用游戏相机投影、远到近排序、测试不透明物体深度，不写深度。Canvas 按屏幕像素计算大小，不随相机运动，无深度测试。两者均为透明混合的实例化面片。随机、寿命、容量和时钟都由 [Wang 发射器](../src/particles/PlayerEmitter.wang) 与 [VFX1](vfx.md) 负责，不是 GPU compute 模拟。
 
 ## 时钟与生效边界
 
@@ -63,8 +63,8 @@ iOS Windows 检查只在 MSVC 运行导出包的 C++ 实现。Mac 可加 `-Requi
 
 ```powershell
 $env:WANG_EXE = (Resolve-Path ../wang/target/release/wang.exe).Path
-& $env:WANG_EXE test tests/player_emitter.test.wang
-& $env:WANG_EXE test tests/player_emitter.test.wang --native
+& $env:WANG_EXE test tests/PlayerEmitter.test.wang
+& $env:WANG_EXE test tests/PlayerEmitter.test.wang --native
 pwsh -NoProfile -File tools/test-particle-settings.ps1
 pwsh -NoProfile -File tools/windows/test-particle-pass.ps1
 pwsh -NoProfile -File tools/windows/test-player-particles.ps1 -GraphicsBackend d3d12

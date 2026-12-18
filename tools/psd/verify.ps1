@@ -14,10 +14,10 @@ try {
     $raw = & "$root/tools/import-psd.ps1" -Psd "$dir/raw.psd" -OutDir "$dir/raw" | ConvertFrom-Json
     if ($raw.written -ne 1) { throw 'Wrong RAW import result' }
     @"
-import "../../src/editor/psd_prefab.wang" as psd;
-import "../../src/scene/prefab.wang" as pref;
-import "../../src/assets/manager.wang" as assets;
-import "../../src/core/scene.wang" as scene;
+import "../../src/editor/PsdPrefab.wang" as psd;
+import "../../src/scene/Prefab.wang" as pref;
+import "../../src/assets/Manager.wang" as assets;
+import "../../src/core/Scene.wang" as scene;
 import fs;
 @version("1")
 @test
@@ -38,7 +38,7 @@ fn consume_real_psd() {
     Assert(raw.layers.Get(0 as int32).id > 4294967295);
 }
 "@ | Set-Content -LiteralPath "$dir/consume.test.wang" -Encoding utf8NoBOM
-    foreach ($suite in 'tests/psd_prefab.test.wang',"$dir/consume.test.wang") {
+    foreach ($suite in 'tests/PsdPrefab.test.wang',"$dir/consume.test.wang") {
         try { Invoke-BeProcess $wang @('test',$suite) 600 }
         catch { throw "Wang interpreter tests failed. $_" }
         try { Invoke-BeProcess $wang @('test',$suite,'--native') 600 | Tee-Object -Variable log }

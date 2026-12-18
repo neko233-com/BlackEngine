@@ -1,6 +1,6 @@
 # F9 面板设计器的项目存储
 
-[panel_storage.wang](../src/panel_storage.wang) 只读写项目根目录下的 `Editor/panels.beui`。面板名称、控件 ID 和内容都不能指定路径。文档为无 BOM 的严格 UTF-8，最大 65536 字节。读取和写入都经过 [panel_manifest.parse](../src/panel_manifest.wang) 校验。存储层保留双语标题、制表符、LF 或 CRLF 以及末尾换行。
+[PanelStorage.wang](../src/PanelStorage.wang) 只读写项目根目录下的 `Editor/panels.beui`。面板名称、控件 ID 和内容都不能指定路径。文档为无 BOM 的严格 UTF-8，最大 65536 字节。读取和写入都经过 [panel_manifest.parse](../src/PanelManifest.wang) 校验。存储层保留双语标题、制表符、LF 或 CRLF 以及末尾换行。
 
 ## 读取和保存
 
@@ -15,7 +15,7 @@
 宿主用 `read` 返回的原文作为编辑基线。文件不存在时可以显示内置模板，但仍将空字符串作为基线。读取、打开设计器及校验失败都不会创建目录。只有显式保存有效的新清单时才会按需创建 `Editor`。
 
 ```wang
-// In editor/src/, import "panel_storage.wang" as storage.
+// In editor/src/, import "PanelStorage.wang" as storage.
 let baseline=storage.read(root);
 if(baseline.ok){
     let saved=storage.save(root,baseline.text,draft);
@@ -42,4 +42,4 @@ Windows 宿主要求现有项目的绝对盘符路径。访问期间持有目标
 pwsh -NoProfile -File ./editor/tools/test-editor-contract.ps1 -Storage
 ```
 
-[无界面探针](../tests/panel_storage.wang) 由脚本编译到独立的受管临时目录，测试工程目录由脚本创建。首次运行验证缺文件读取、首次保存、双语内容、65536 字节边界、过期基线、文件被占用时回滚及释放后重试。另五次分别传入损坏清单、超限文件、非法 UTF-8、硬链接和目录联接，检查读写都被拒绝，文件哈希保持不变。此命令不依赖用户工程或安装包。
+[无界面探针](../tests/PanelStorage.wang) 由脚本编译到独立的受管临时目录，测试工程目录由脚本创建。首次运行验证缺文件读取、首次保存、双语内容、65536 字节边界、过期基线、文件被占用时回滚及释放后重试。另五次分别传入损坏清单、超限文件、非法 UTF-8、硬链接和目录联接，检查读写都被拒绝，文件哈希保持不变。此命令不依赖用户工程或安装包。

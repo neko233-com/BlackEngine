@@ -1,0 +1,439 @@
+// BlackEngine editor — declarative descriptors and a filtered VirtualSource.
+// No IO, callbacks from data, frame clock or control per option.
+import "../core/Bmath.wang" as math;
+import "../ui/VirtualList.wang" as vl;
+
+@Version("1")
+
+// Validators are supplied by trusted Wang code, not by serialized data.
+// Return an empty string for success and a useful message on failure.
+pub interface ValueRule {
+    fn Validate(value: string) -> string;
+}
+
+class Accept implements ValueRule {
+    fn Validate(value: string) -> string { return ""; }
+}
+
+pub class Field {
+    id: string;
+    label: string;
+    kind: string;
+    initial: string;
+    group: string;
+    hint: string;
+    widget: string;
+    required: bool;
+    editable: bool;
+    minimum: float64;
+    maximum: float64;
+    options: List<string>;
+    visible_by: string;
+    visible_value: string;
+    enabled_by: string;
+    enabled_value: string;
+    action: string;
+    rule: ValueRule;
+}
+
+pub class Inspector {
+    fields: List<Field>;
+    index: Map<string, int64>;
+    values: Map<string, string>;
+    allowed: Map<string, bool>;
+    error: string;
+}
+
+pub fn InspectorNew() -> Inspector {
+    return new Inspector {
+        fields: List.New(), index: Map.New(), values: Map.New(), allowed: Map.New(), error: ""
+    };
+}
+
+pub fn FieldNew(id: string, label: string, kind: string, initial: string) -> Field {
+    return new Field {
+        id: id, label: label, kind: kind, initial: initial,
+        group: "", hint: "", widget: "", required: false, editable: true,
+        minimum: -2147483648.0, maximum: 2147483647.0, options: List.New(),
+        visible_by: "", visible_value: "", enabled_by: "", enabled_value: "",
+        action: "", rule: new Accept {}
+    };
+}
+
+pub fn NumberField(id: string, label: string, kind: string, initial: string, minimum: float64, maximum: float64) -> Field {
+    let f = FieldNew(id, label, kind, initial);
+    f.minimum = minimum;
+    f.maximum = maximum;
+    return f;
+}
+
+pub fn ButtonField(id: string, label: string, action: string) -> Field {
+    let f = FieldNew(id, label, "button", "");
+    f.action = action;
+    return f;
+}
+
+// Stable symbolic IDs only. The same hash indexes large option sets without
+// relying on the AOT map implementation's linear search. Always compare IDs.
+fn SymbolHash(id: string) -> int64 {
+    if (id.Len() < 1 || id.Len() > 96) { return -1; }
+    let alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-.";
+    var hash: int64 = 0;
+    var j: int32 = 0;
+    while (j < id.Len()) {
+        let code = alphabet.IndexOf(id.Substr(j, 1));
+        if (code < 0 || (code >= 63 && (j == 0 || j + 1 == id.Len()))) { return -1; }
+        hash = (hash * 131 + code + 1) % 2147483647;
+        j += 1;
+    }
+    return hash;
+}
+
+fn Fail(i: Inspector, reason: string) -> bool {
+    i.error = reason;
+    return false;
+}
+
+// Only the host grants capabilities. Nothing here invokes an action, a
+// filesystem path or a shell; dispatch is an explicit switch at the caller.
+pub fn InspectorAllow(i: Inspector, action: string) -> bool {
+    if (SymbolHash(action) < 0 || action.Contains("..")) { return Fail(i, "invalid action ID"); }
+    i.allowed.Set(action, true);
+    i.error = "";
+    return true;
+}
+
+fn Numeric(f: Field, s: string) -> string {
+    if (!(f.minimum <= f.maximum && f.minimum >= -999999999999999.0 && f.maximum <= 999999999999999.0)) {
+        return "invalid range";
+    }
+    if (s.Len() < 1 || s.Len() > 32) { return "expected decimal"; }
+    var k: int32 = 0;
+    if (s.StartsWith("-")) { k = 1; }
+    var dot = false;
+    var digits: int64 = 0;
+    var whole: int64 = 0;
+    while (k < s.Len()) {
+        let c = s.Substr(k, 1);
+        if (c == "." && f.kind == "float" && !dot && digits > 0) {
+            dot = true;
+            digits = 0;
+        } else {
+            if ("0123456789".IndexOf(c) < 0) { return "expected decimal"; }
+            digits += 1;
+            if (!dot) { whole += 1; }
+        }
+        k += 1;
+    }
+    if (digits == 0 || whole > 15 || digits > 15) { return "expected decimal"; }
+    let v = s.ToF64();
+    if (!(v >= f.minimum && v <= f.maximum)) { return "outside range"; }
+    return "";
+}
+
+fn ValidateField(f: Field, value: string) -> string {
+    if (f.kind == "int" || f.kind == "float") {
+        let reason = Numeric(f, value);
+        if (reason != "") { return reason; }
+    } else if (f.kind == "bool") {
+        if (value != "true" && value != "false") { return "expected true or false"; }
+    } else if (f.kind == "choice") {
+        var found = false;
+        var j: int32 = 0;
+        while (j < f.options.Len()) {
+            if (f.options.Get(j) == value) { found = true; }
+            j += 1;
+        }
+        if (!found) { return "unknown option"; }
+    } else if (f.kind == "rgb") {
+        if (value.Len() != 6) { return "expected RRGGBB"; }
+        var j: int32 = 0;
+        while (j < 6) {
+            if ("0123456789ABCDEFabcdef".IndexOf(value.Substr(j, 1)) < 0) { return "expected RRGGBB"; }
+            j += 1;
+        }
+    } else if (f.kind != "text") {
+        return "not a value field";
+    }
+    if (f.required && value.Trim() == "") { return "required"; }
+    return f.rule.Validate(value);
+}
+
+fn FieldAt(i: Inspector, id: string) -> Field {
+    let j = i.index.Get(id);
+    return i.fields.Get(j as int32);
+}
+
+pub fn InspectorValidate(i: Inspector, id: string, value: string) -> string {
+    if (!i.index.Has(id)) { return "unknown field"; }
+    return ValidateField(FieldAt(i, id), value);
+}
+
+// Conditions can only reference previously registered, non-button fields.
+// This guarantees a DAG; never evaluate arbitrary source expressions.
+fn ValidCondition(i: Inspector, id: string, target: string) -> bool {
+    if (id == "") { return target == ""; }
+    return InspectorValidate(i, id, target) == "";
+}
+
+pub fn InspectorAdd(i: Inspector, f: Field) -> bool {
+    if (SymbolHash(f.id) < 0 || f.label.Trim() == "" || i.index.Has(f.id)) {
+        return Fail(i, "invalid or duplicate field");
+    }
+    if (!ValidCondition(i, f.visible_by, f.visible_value) || !ValidCondition(i, f.enabled_by, f.enabled_value)) {
+        return Fail(i, "invalid dependency");
+    }
+    if (f.kind == "button") {
+        if (f.initial != "" || !i.allowed.Has(f.action)) { return Fail(i, "action not allowed"); }
+    } else {
+        if (f.action != "") { return Fail(i, "unexpected action"); }
+        if (f.kind == "choice") {
+            let seen: Map<string, bool> = Map.New();
+            var j: int32 = 0;
+            while (j < f.options.Len()) {
+                let item = f.options.Get(j);
+                if (item.Trim() == "" || seen.Has(item)) { return Fail(i, "invalid or duplicate option"); }
+                seen.Set(item, true);
+                j += 1;
+            }
+        }
+        let reason = ValidateField(f, f.initial);
+        if (reason != "") { return Fail(i, reason); }
+    }
+    i.index.Set(f.id, i.fields.Len());
+    i.fields.Push(f);
+    i.values.Set(f.id, f.initial);
+    i.error = "";
+    return true;
+}
+
+pub fn InspectorRead(i: Inspector, id: string) -> string {
+    if (!i.values.Has(id)) { return ""; }
+    return i.values.Get(id);
+}
+
+pub fn InspectorVisible(i: Inspector, id: string) -> bool {
+    var key = id;
+    var depth: int64 = 0;
+    while (i.index.Has(key) && depth < i.fields.Len()) {
+        let f = FieldAt(i, key);
+        if (f.visible_by == "") { return true; }
+        if (InspectorRead(i, f.visible_by) != f.visible_value) { return false; }
+        key = f.visible_by;
+        depth += 1;
+    }
+    return false;
+}
+
+pub fn InspectorEnabled(i: Inspector, id: string) -> bool {
+    if (!InspectorVisible(i, id)) { return false; }
+    let f = FieldAt(i, id);
+    if (!f.editable) { return false; }
+    if (f.enabled_by == "") { return true; }
+    return InspectorVisible(i, f.enabled_by) && InspectorRead(i, f.enabled_by) == f.enabled_value;
+}
+
+pub fn InspectorWrite(i: Inspector, id: string, value: string) -> bool {
+    if (!InspectorEnabled(i, id)) { return Fail(i, "not editable"); }
+    let reason = InspectorValidate(i, id, value);
+    if (reason != "") { return Fail(i, reason); }
+    i.values.Set(id, value);
+    i.error = "";
+    return true;
+}
+
+pub fn InspectorAction(i: Inspector, id: string) -> string {
+    if (InspectorEnabled(i, id)) {
+        let f = FieldAt(i, id);
+        if (f.kind == "button" && i.allowed.Has(f.action)) {
+            i.error = "";
+            return f.action;
+        }
+    }
+    i.error = "action not allowed";
+    return "";
+}
+
+// Only matched item indices, not widgets, are retained per result.
+// The hit buffer grows to the high-water mark and is reused across edits.
+pub class PickerSource implements vl.VirtualSource {
+    ids: List<string>;
+    labels: List<string>;
+    terms: List<string>;
+    hits: List<int64>;
+    total: int64;
+    height: float64;
+
+    fn Count() -> int64 { return self.total; }
+    fn RowHeight(i: int64) -> float64 { return self.height; }
+    fn Label(i: int64) -> string {
+        if (i < 0 || i >= self.total) { return ""; }
+        let item = self.hits.Get(i as int32);
+        return self.labels.Get(item as int32);
+    }
+}
+
+pub class Picker {
+    rows: PickerSource;
+    list: vl.VirtualList;
+    hashes: List<int64>;
+    buckets: List<int64>;
+    tokens: [string];
+    query: string;
+    selected: string;
+}
+
+fn EmptyTable(n: int64) -> List<int64> {
+    let table: List<int64> = List.New();
+    var j: int64 = 0;
+    while (j < n) {
+        table.Push(-1);
+        j += 1;
+    }
+    return table;
+}
+
+pub fn PickerNew(x: float64, y: float64, w: float64, h: float64, row_height: float64) -> Picker {
+    Assert(w > 0.0 && h > 0.0 && row_height > 0.0);
+    let viewport = new math.Rect { x: x, y: y, w: w, h: h };
+    let rows = new PickerSource {
+        ids: List.New(), labels: List.New(), terms: List.New(), hits: List.New(),
+        total: 0, height: row_height
+    };
+    return new Picker {
+        rows: rows, list: vl.VlNew(viewport, rows, false, row_height, 0.0, row_height),
+        hashes: List.New(), buckets: EmptyTable(32), tokens: "".Split(" "), query: "", selected: ""
+    };
+}
+
+fn Bucket(p: Picker, hash: int64, id: string) -> int64 {
+    let n = p.buckets.Len();
+    var slot = hash % n;
+    while (p.buckets.Get(slot as int32) >= 0) {
+        let item = p.buckets.Get(slot as int32);
+        if (p.rows.ids.Get(item as int32) == id) { return slot; }
+        slot = (slot + 1) % n;
+    }
+    return slot;
+}
+
+fn GrowIndex(p: Picker) {
+    p.buckets = EmptyTable(p.buckets.Len() * 2);
+    var j: int32 = 0;
+    while (j < p.hashes.Len()) {
+        let slot = Bucket(p, p.hashes.Get(j), p.rows.ids.Get(j));
+        p.buckets.Set(slot as int32, j);
+        j += 1;
+    }
+}
+
+fn MatchItem(p: Picker, row: int64) -> bool {
+    if (p.query != "") {
+        let haystack = p.rows.terms.Get(row as int32);
+        var j: int32 = 0;
+        while (j < p.tokens.Len()) {
+            let token = p.tokens.Get(j);
+            if (token != "" && !haystack.Contains(token)) { return false; }
+            j += 1;
+        }
+    }
+    let rows = p.rows;
+    if (rows.total == rows.hits.Len()) {
+        rows.hits.Push(row);
+    } else {
+        rows.hits.Set(rows.total as int32, row);
+    }
+    rows.total += 1;
+    return true;
+}
+
+pub fn PickerScroll(p: Picker, offset: float64) {
+    let list = p.list;
+    let end = vl.VlMaxOffset(list);
+    var px = offset;
+    if (!(px >= 0.0)) { px = 0.0; }
+    if (px > end) { px = end; }
+    list.velocity = 0.0;
+    list.scroll = px;
+    // Fixed rows: seek directly, rather than walking every skipped row.
+    let target = px / list.fixed_h;
+    list.first = target as int64;
+    list.first_top = (list.first as float64) * list.fixed_h;
+    vl.VlStep(list);
+}
+
+pub fn PickerAdd(p: Picker, id: string, label: string, keywords: string) -> bool {
+    let hash = SymbolHash(id);
+    if (hash < 0 || label.Trim() == "") { return false; }
+    let n = p.rows.ids.Len();
+    if (n * 2 >= p.buckets.Len()) { GrowIndex(p); }
+    let slot = Bucket(p, hash, id);
+    if (p.buckets.Get(slot as int32) >= 0) { return false; }
+    p.buckets.Set(slot as int32, n);
+    p.hashes.Push(hash);
+    let rows = p.rows;
+    rows.ids.Push(id);
+    rows.labels.Push(label);
+    let combined = id + " " + label + " " + keywords;
+    rows.terms.Push(combined.ToLower());
+    let top = (rows.total as float64) * rows.height;
+    if (MatchItem(p, n) && top < p.list.scroll + p.list.view.h) { vl.VlStep(p.list); }
+    return true;
+}
+
+pub fn PickerCount(p: Picker) -> int64 { return p.rows.total; }
+
+pub fn PickerId(p: Picker, index: int64) -> string {
+    if (index < 0 || index >= p.rows.total) { return ""; }
+    let item = p.rows.hits.Get(index as int32);
+    return p.rows.ids.Get(item as int32);
+}
+
+pub fn PickerLabel(p: Picker, index: int64) -> string { return p.rows.Label(index); }
+
+pub fn PickerFilter(p: Picker, query: string) -> int64 {
+    let normalized = query.Trim().ToLower();
+    if (p.query == normalized) { return p.rows.total; }
+    p.query = normalized;
+    p.tokens = normalized.Split(" ");
+    p.rows.total = 0;
+    var row: int64 = 0;
+    while (row < p.rows.ids.Len()) {
+        MatchItem(p, row);
+        row += 1;
+    }
+    // Fixed VirtualList slots are keyed by visible index, not option ID.
+    // Rebind their labels when the same indices now map to different hits.
+    var j: int32 = 0;
+    while (j < p.list.pool.Len()) {
+        let bound = p.list.pool.Get(j);
+        bound.index = -1;
+        j += 1;
+    }
+    PickerScroll(p, 0.0);
+    return p.rows.total;
+}
+
+pub fn PickerSelect(p: Picker, id: string) -> bool {
+    let hash = SymbolHash(id);
+    if (hash < 0) { return false; }
+    let slot = Bucket(p, hash, id);
+    let item = p.buckets.Get(slot as int32);
+    if (item < 0) { return false; }
+    // Matches retain insertion order, so locate this item in O(log m).
+    var lo: int64 = 0;
+    var hi = p.rows.total;
+    while (lo < hi) {
+        let mid = (lo + hi) / 2;
+        if (p.rows.hits.Get(mid as int32) < item) { lo = mid + 1; }
+        else { hi = mid; }
+    }
+    if (lo >= p.rows.total || p.rows.hits.Get(lo as int32) != item) {
+        PickerFilter(p, "");
+        lo = item;
+    }
+    p.selected = id;
+    let center = ((lo as float64) + 0.5) * p.rows.height;
+    PickerScroll(p, center - p.list.view.h / 2.0);
+    return true;
+}

@@ -1,0 +1,201 @@
+// Web bridge: LocalStorage facade + WebSocket message layer.
+// Public API is PascalCase. Internal snake_case helpers and exact-lowercase
+// builtin keys are intentionally not renamed.
+
+import "../src/web/LocalStorage.wang" as storage;
+import "../src/web/WsBridge.wang" as bridge;
+
+@Version("1")
+
+@test
+fn LocalStorageSetGetHitMiss() {
+    let s = storage.LocalStorageNew();
+    let miss = storage.LocalStorageGet(s, "ghost");
+    AssertEq(miss.found, false);
+    AssertEq(miss.value, "");
+    AssertEq(miss.key, "ghost");
+    AssertEq(s.misses, 1);
+
+    AssertEq(storage.LocalStorageSet(s, "b", "2"), true);
+    AssertEq(storage.LocalStorageSet(s, "a", "1"), true);
+    AssertEq(storage.LocalStorageSet(s, "b", "two"), true);
+    AssertEq(storage.LocalStorageSize(s), 2);
+    AssertEq(s.writes, 3);
+
+    let a = storage.LocalStorageGet(s, "a");
+    AssertEq(a.found, true);
+    AssertEq(a.value, "1");
+    let b = storage.LocalStorageGet(s, "b");
+    AssertEq(b.value, "two");
+    AssertEq(s.hits, 2);
+    AssertEq(s.reads, 3);
+
+    AssertEq(storage.LocalStorageRemove(s, "ghost"), false);
+    AssertEq(storage.LocalStorageRemove(s, "a"), true);
+    AssertEq(storage.LocalStorageSize(s), 1);
+    AssertEq(s.removes, 1);
+    AssertEq(storage.LocalStorageGet(s, "a").found, false);
+}
+
+@test
+fn LocalStorageKeysAreSortedCopy() {
+    let s = storage.LocalStorageNew();
+    storage.LocalStorageSet(s, "c", "3");
+    storage.LocalStorageSet(s, "a", "1");
+    storage.LocalStorageSet(s, "bb", "2");
+    storage.LocalStorageSet(s, "aa", "4");
+
+    let ks = storage.LocalStorageKeys(s);
+    AssertEq(ks.Len(), 4);
+    AssertEq(ks.Get(0 as int32), "a");
+    AssertEq(ks.Get(1 as int32), "aa");
+    AssertEq(ks.Get(2 as int32), "bb");
+    AssertEq(ks.Get(3 as int32), "c");
+    // sorting returns a copy: original insertion order still drives text order
+    ks.Clear();
+    AssertEq(storage.LocalStorageSize(s), 4);
+}
+
+@test
+fn LocalStorageTextRoundtripIsByteIdentical() {
+    let s = storage.LocalStorageNew();
+    storage.LocalStorageSet(s, "z", "last");
+    storage.LocalStorageSet(s, "a", "first\nsecond");
+    storage.LocalStorageSet(s, "m", "mid");
+    let text = storage.LocalStorageToText(s);
+
+    let lines: [string] = text.Split("\n");
+    AssertEq(lines.Len(), 3);
+    let first = Json.Parse(lines[0]);
+    AssertEq(Json.AsString(Json.Get(first, "k")), "a");
+    AssertEq(Json.AsString(Json.Get(first, "v")), "first\nsecond");
+
+    let restored = storage.LocalStorageFromText(text);
+    AssertEq(storage.LocalStorageSize(restored), 3);
+    AssertEq(storage.LocalStorageGet(restored, "a").value, "first\nsecond");
+    AssertEq(storage.LocalStorageGet(restored, "z").value, "last");
+    let text2 = storage.LocalStorageToText(restored);
+    AssertEq(text2, text);
+    AssertEq(storage.LocalStorageToText(storage.LocalStorageFromText(text2)), text);
+
+    storage.LocalStorageClear(restored);
+    AssertEq(storage.LocalStorageSize(restored), 0);
+    AssertEq(storage.LocalStorageKeys(restored).Len(), 0);
+    AssertEq(storage.LocalStorageToText(restored), "");
+}
+
+@test
+fn BridgeFrameEncodeDecodeRoundtrip() {
+    let line = bridge.BridgeEncode(7, "msg", "hello");
+    AssertEq(bridge.BridgeEncode(7, "msg", "hello"), line);
+    let f = bridge.BridgeDecode(line);
+    AssertEq(f.ok, true);
+    AssertEq(f.seq, 7);
+    AssertEq(f.t, "msg");
+    AssertEq(f.p, "hello");
+    AssertEq(f.error, "");
+
+    let bad = bridge.BridgeDecode("not json");
+    AssertEq(bad.ok, false);
+    AssertEq(bad.error, "frame: expected a JSON object");
+
+    let o = Json.Object();
+    Json.Put(o, "v", Json.FromI64(9));
+    Json.Put(o, "seq", Json.FromI64(1));
+    Json.Put(o, "t", Json.FromString("x"));
+    Json.Put(o, "p", Json.FromString("y"));
+    let bad2 = bridge.BridgeDecode(Json.Stringify(o));
+    AssertEq(bad2.ok, false);
+    AssertEq(bad2.error, "frame: unsupported version");
+}
+
+@test
+fn BridgeCapabilityBlocksWasmWithoutGuessing() {
+    let reason = bridge.BridgeCapability(false);
+    AssertEq(reason, bridge.WebSocketUnsupportedReason());
+    AssertEq(reason.StartsWith("`WebsocketConnect` is not available in the WebAssembly runtime"), true);
+    AssertEq(bridge.BridgeCapability(true), "");
+
+    let s = bridge.WebSocketNew(false);
+    AssertEq(bridge.WebSocketConnect(s, "ws://localhost"), false);
+    AssertEq(s.status, "unsupported");
+    AssertEq(s.last_error, reason);
+    AssertEq(s.errors, 1);
+    AssertEq(s.connects, 0);
+    AssertEq(bridge.WebSocketSend(s, "msg", "x"), false);
+    AssertEq(bridge.WebSocketReconnect(s), false);
+}
+
+@test
+fn WebsocketConnectSendQueuePollDisconnect() {
+    let s = bridge.WebSocketNew(true);
+    AssertEq(bridge.WebsocketConnect(s, "ws://localhost:9000"), true);  // synonym alias
+    AssertEq(s.status, "open");
+    AssertEq(s.connects, 1);
+    AssertEq(bridge.WebSocketConnect(s, "ws://other"), false);           // explicit error, no silent reset
+    AssertEq(s.status, "open");
+    AssertEq(s.url, "ws://localhost:9000");
+
+    AssertEq(bridge.WebSocketSend(s, "msg", "one"), true);
+    AssertEq(bridge.WebSocketSend(s, "ping", ""), true);
+    AssertEq(s.sent, 2);
+    AssertEq(s.next_seq, 2);
+    let out = bridge.WebSocketDrain(s);
+    let out_lines: [string] = out.Split("\n");
+    AssertEq(out_lines.Len(), 2);
+    let f0 = bridge.BridgeDecode(out_lines[0]);
+    AssertEq(f0.seq, 0);
+    AssertEq(f0.t, "msg");
+    AssertEq(f0.p, "one");
+    let f1 = bridge.BridgeDecode(out_lines[1]);
+    AssertEq(f1.seq, 1);
+    AssertEq(f1.t, "ping");
+    AssertEq(bridge.WebSocketDrain(s), "");
+
+    let wire = bridge.BridgeEncode(11, "pong", "ok");
+    AssertEq(bridge.WebSocketQueue(s, wire), true);
+    AssertEq(bridge.WebSocketQueue(s, "garbage"), false);
+    AssertEq(s.received, 1);
+    let polled = bridge.WebSocketPoll(s);
+    AssertEq(polled.count, 1);
+    AssertEq(polled.text, wire);
+    let pf = polled.frames.Get(0 as int32);
+    AssertEq(pf.ok, true);
+    AssertEq(pf.seq, 11);
+    AssertEq(pf.p, "ok");
+    AssertEq(bridge.WebSocketPoll(s).count, 0);
+
+    AssertEq(bridge.WebSocketDisconnect(s), true);
+    AssertEq(s.status, "closed");
+    AssertEq(s.disconnects, 1);
+    AssertEq(bridge.WebSocketSend(s, "msg", "x"), false);
+    AssertEq(s.last_error.StartsWith("ws: send requires status"), true);
+    AssertEq(bridge.WebSocketDisconnect(s), false);
+    AssertEq(bridge.WebSocketReconnect(s), true);
+    AssertEq(s.status, "open");
+    AssertEq(s.reconnects, 1);
+    AssertEq(s.connects, 2);
+    AssertEq(s.attempts, 1);
+    AssertEq(s.url, "ws://localhost:9000");
+}
+
+fn BridgeScript() -> string {
+    let s = bridge.WebSocketNew(true);
+    bridge.WebsocketConnect(s, "ws://x");
+    bridge.WebSocketSend(s, "msg", "a");
+    bridge.WebSocketSend(s, "msg", "b");
+    bridge.WebSocketQueue(s, bridge.BridgeEncode(3, "pong", "z"));
+    let out = bridge.WebSocketDrain(s);
+    let p = bridge.WebSocketPoll(s);
+    return out + "\n" + p.text + "\n" + s.status;
+}
+
+@test
+fn TwoRunsAreByteIdentical() {
+    AssertEq(BridgeScript(), BridgeScript());
+    AssertEq(BridgeScript().StartsWith("\{"), true);
+    let st = storage.LocalStorageNew();
+    storage.LocalStorageSet(st, "k", "v");
+    let t = storage.LocalStorageToText(st);
+    AssertEq(storage.LocalStorageToText(storage.LocalStorageFromText(t)), t);
+}

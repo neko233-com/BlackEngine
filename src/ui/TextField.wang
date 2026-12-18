@@ -1,0 +1,154 @@
+// Single-line field, with offsets in Unicode scalars (not UTF-16 code units
+// or grapheme clusters). The host translates platform input to text and keys.
+// IME preedit only changes the presentation until a result arrives via insert.
+@Version("1")
+
+class Snapshot {
+    value:string;anchor:int64;caret:int64;
+}
+
+pub class Field {
+    value:string;anchor:int64;caret:int64;limit:int64;
+    preedit:string;composing:bool;focused:bool;
+    scrollX:int64;preview:string;
+    past:List<Snapshot>;future:List<Snapshot>;
+}
+
+pub fn Create(limit:int64)->Field{
+    let bound=Math.Imax(0,Math.Imin(limit,2147483647));
+    return new Field{value:"",anchor:0,caret:0,limit:bound,preedit:"",composing:false,
+        focused:false,scrollX:0,preview:"",past:List.New(),future:List.New()};
+}
+
+// Wang string.Len and Substr use scalar offsets. Inspect the UTF-8 encoding
+// only on input to reject C0, C1, DEL and Unicode line/paragraph separators.
+// Combining marks, variation selectors and emoji joiners remain intact.
+fn Valid(text:string,room:int64)->bool{
+    if(text.Len()>room){return false;}
+    let bytes=text.AsBytes();
+    var i:int32=0;
+    while(i<bytes.Len()){
+        let c=bytes[i];i+=1;
+        if(c<32 || c==127){return false;}
+        if(c==194 && i<bytes.Len() && bytes[i]<160){return false;}
+        if(c==226 && i+1<bytes.Len() && bytes[i]==128 &&
+           (bytes[i+1]==168 || bytes[i+1]==169)){return false;}
+    }
+    return true;
+}
+
+pub fn Cancel(f:Field){
+    f.preedit="";f.composing=false;f.preview="";
+}
+
+pub fn Focus(f:Field,value:string)->bool{
+    if(!Valid(value,f.limit)){return false;}
+    Cancel(f);
+    if(f.value!=value){f.scrollX=0;}
+    f.value=value;f.caret=value.Len();f.anchor=f.caret;
+    f.past.Clear();f.future.Clear();f.focused=true;
+    return true;
+}
+
+pub fn Blur(f:Field){
+    Cancel(f);f.focused=false;
+}
+
+pub fn Select(f:Field,anchor:int64,caret:int64)->bool{
+    let n=f.value.Len();
+    if(!f.focused || anchor<0 || caret<0 || anchor>n || caret>n){return false;}
+    Cancel(f);f.anchor=anchor;f.caret=caret;
+    return true;
+}
+
+pub fn Display(f:Field)->string{
+    if(f.composing){return f.preview;}
+    return f.value;
+}
+
+pub fn Cursor(f:Field)->int64{
+    if(f.composing){return Math.Imin(f.anchor,f.caret)+f.preedit.Len();}
+    return f.caret;
+}
+
+fn Splice(value:string,lo:int64,hi:int64,text:string)->string{
+    let tail=value.Len()-hi;
+    return value.Substr(0,lo as int32)+text+value.Substr(hi as int32,tail as int32);
+}
+
+pub fn Compose(f:Field,text:string)->bool{
+    if(!f.focused){return false;}
+    if(text==""){Cancel(f);return true;}
+    let lo=Math.Imin(f.anchor,f.caret);let hi=Math.Imax(f.anchor,f.caret);
+    if(!Valid(text,f.limit-f.value.Len()+(hi-lo))){return false;}
+    f.preview=Splice(f.value,lo,hi,text);
+    f.preedit=text;f.composing=true;
+    return true;
+}
+
+fn Remember(f:Field,stack:List<Snapshot>){
+    if(stack.Len()==32){
+        var i:int32=1;
+        while(i<32){stack.Set(i-1,stack.Get(i));i+=1;}
+        stack.Pop();
+    }
+    stack.Push(new Snapshot{value:f.value,anchor:f.anchor,caret:f.caret});
+}
+
+fn Restore(f:Field,from:List<Snapshot>,to:List<Snapshot>)->bool{
+    if(from.Len()==0){return false;}
+    let saved=from.Get(from.Len()-1);
+    Remember(f,to);from.Pop();
+    f.value=saved.value;f.anchor=saved.anchor;f.caret=saved.caret;
+    return true;
+}
+
+// One commit, one undo record, even when replacing a backwards selection
+// after multiple composition updates. A failed edit preserves redo and IME.
+fn Replace(f:Field,lo:int64,hi:int64,text:string)->bool{
+    if(!Valid(text,f.limit-f.value.Len()+(hi-lo))){return false;}
+    let next=Splice(f.value,lo,hi,text);
+    if(next!=f.value){
+        Remember(f,f.past);f.future.Clear();f.value=next;
+    }
+    Cancel(f);f.anchor=lo+text.Len();f.caret=f.anchor;
+    return true;
+}
+
+pub fn Insert(f:Field,text:string)->bool{
+    if(!f.focused || text==""){return false;}
+    return Replace(f,Math.Imin(f.anchor,f.caret),Math.Imax(f.anchor,f.caret),text);
+}
+
+pub fn Key(f:Field,token:string)->bool{
+    if(!f.focused || token.Len()>16){return false;}
+    var action=token.ToLower();
+    if(f.composing){
+        if(action=="escape" || action=="esc"){Cancel(f);return true;}
+        return false;
+    }
+    let n=f.value.Len();
+    if(action=="ctrl+a"){return Select(f,0,n);}
+    if(action=="ctrl+z"){return Restore(f,f.past,f.future);}
+    if(action=="ctrl+y" || action=="ctrl+shift+z"){return Restore(f,f.future,f.past);}
+    var lo=Math.Imin(f.anchor,f.caret);var hi=Math.Imax(f.anchor,f.caret);
+    if(action=="backspace" || action=="delete"){
+        if(lo==hi){
+            if(action=="backspace"){if(lo==0){return false;}lo-=1;}
+            else{if(hi==n){return false;}hi+=1;}
+        }
+        return Replace(f,lo,hi,"");
+    }
+    let shift=action.StartsWith("shift+");
+    if(shift){action=action.Substr(6,action.Len()-6);}
+    var to=f.caret;
+    if(action=="home"){to=0;}
+    else if(action=="end"){to=n;}
+    else if(action=="left"){
+        if(!shift && lo!=hi){to=lo;}else if(to>0){to-=1;}
+    }else if(action=="right"){
+        if(!shift && lo!=hi){to=hi;}else if(to<n){to+=1;}
+    }else{return false;}
+    if(shift){return Select(f,f.anchor,to);}
+    return Select(f,to,to);
+}

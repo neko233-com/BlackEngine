@@ -14,7 +14,7 @@ $meta='{"format":"blackengine.project/1","scene":"assets/main.scene"}'
 $scene='{"format":"be.scene/1","nodes":[{"id":1}]}'
 Push-Location -LiteralPath $root
 try {
-    Invoke-BeProcess $Wang @('build-bin','tests/damage_storage.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $Wang @('build-bin','tests/DamageStorage.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
 } finally { Pop-Location }
 
 function New-Game($Label,[switch]$NoAssets) {
@@ -42,7 +42,7 @@ function Probe($Game,$Mode,$Conflict='') {
     if ($backend -eq 'native') { $si.FileName="$out/bin/BlackEngine-Editor.exe" }
     else {
         $si.FileName=$Wang
-        foreach ($arg in 'run','tests/damage_storage.wang','--') { $si.ArgumentList.Add($arg) }
+        foreach ($arg in 'run','tests/DamageStorage.wang','--') { $si.ArgumentList.Add($arg) }
     }
     foreach ($arg in $Game,$Mode) { $si.ArgumentList.Add($arg) }
     $child=[Diagnostics.Process]::Start($si)

@@ -122,7 +122,7 @@ try{
     $w=Get-Wang
     Push-Location -LiteralPath $root
     try{
-        Invoke-BeProcess $w @('build-bin','src/tools/mix_probe.wang','--backend','native','--no-plugins','-o',"$base/bin") 240 | Out-Null
+        Invoke-BeProcess $w @('build-bin','src/tools/MixProbe.wang','--backend','native','--no-plugins','-o',"$base/bin") 240 | Out-Null
     }finally{Pop-Location}
     Push-Location -LiteralPath $base
     try{

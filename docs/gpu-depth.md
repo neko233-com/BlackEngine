@@ -43,7 +43,7 @@
 | 8 | 无 VUID，但颜色全黑 | VkClearColorValue 是 4 个 float32，不是打包 UNORM 字节 | `f32_bits(20/255), f32_bits(30/255), f32_bits(40/255), 1.0` |
 | 9 | runtime `invalid arithmetic result type 'any'` | 纯字面量算术没绑定类型 | 先 `let v: int64 = ...;` 再 store |
 
-仍有 2 条**继承性** shader validation error（来自 gpu_scene.wang 复用的 probetex SPIR-V，NVIDIA 驱动接受、实际出画）：
+仍有 2 条**继承性** shader validation error（来自 GpuScene.wang 复用的 probetex SPIR-V，NVIDIA 驱动接受、实际出画）：
 - `VUID-VkShaderModuleCreateInfo-pCode-08737`：Uniform block 内 mat4 缺 RowMajor/ColMajor Decoration。
 - `VUID-RuntimeSpirv-OpEntryPoint-08743`：fragment Location 0 Input 在 vertex 无对应 Output。
 
@@ -84,10 +84,10 @@ diff=452 depth[clear=3072 far=0 near=0 other=0]
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\graphics\gpu_depth.wang            # ok: 5 modules, 98 functions
-& $w check tests\gpu_depth.test.wang               # ok: 6 modules, 102 functions
-& $w test tests\gpu_depth.test.wang -j 1            # 4 passed, 0 failed
-& $w test tests\gpu_depth.test.wang -j 1 --native  # native: 4 passed, 0 failed
+& $w check src\graphics\GpuDepth.wang            # ok: 5 modules, 98 functions
+& $w check tests\GpuDepth.test.wang               # ok: 6 modules, 102 functions
+& $w test tests\GpuDepth.test.wang -j 1            # 4 passed, 0 failed
+& $w test tests\GpuDepth.test.wang -j 1 --native  # native: 4 passed, 0 failed
 ```
 
 Vulkan 相关测试一律 `if !vk.linked() { return; }` 保护；loader 缺失时 `depth_probe` 返回 `ok=false` + `vk.vulkan_loader_missing()` 原文，不静默降级。

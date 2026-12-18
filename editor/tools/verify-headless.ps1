@@ -61,7 +61,7 @@ function Run-Unit([string]$target,[string]$backend,[string]$nameFilter) {
 
 try {
     $filters=@{}
-    $targets=@('tests/scene.test.wang','tests/perspective_lenses.test.wang','tests/shot.test.wang')
+    $targets=@('tests/Scene.test.wang','tests/PerspectiveLenses.test.wang','tests/Shot.test.wang')
     if($PSBoundParameters.ContainsKey('Only')){
         if($Full){throw 'Choose -Only or -Full'}
         $targets=@(foreach($selector in $Only.Split(',')){

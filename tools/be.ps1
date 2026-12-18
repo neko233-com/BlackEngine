@@ -32,7 +32,7 @@ function Invoke-BeStudio([string]$Mode) {
     $timeout = if ($Mode -in 'shots','smoke') { 60 } else { 28800 }
     Push-Location $root
     try {
-        Invoke-BeProcess (Get-Wang) @('run','src/editor/desktop.wang','--',$Mode) $timeout
+        Invoke-BeProcess (Get-Wang) @('run','src/editor/Desktop.wang','--',$Mode) $timeout
     } finally { Pop-Location }
 }
 switch ($Command.ToLower()) {
@@ -170,7 +170,7 @@ switch ($Command.ToLower()) {
     "maintain" { Invoke-BeCacheMaintenance }
     "verify-shots" {
         Push-Location $root
-        try { Invoke-BeProcess (Get-Wang) @('run','src/tools/verify_shots.wang') 60 }
+        try { Invoke-BeProcess (Get-Wang) @('run','src/tools/VerifyShots.wang') 60 }
         finally { Pop-Location }
     }
     "build" { & (Join-Path $scripts "build.ps1") }
@@ -211,7 +211,7 @@ switch ($Command.ToLower()) {
             }
             $Rest=$plan.tests
         }
-        if (!$Rest.Count) { throw 'Specify related engine tests, e.g. be test tests/object_pool.test.wang' }
+        if (!$Rest.Count) { throw 'Specify related engine tests, e.g. be test tests/ObjectPool.test.wang' }
         if ($Rest.Count -eq 1 -and $Rest[0] -ceq 'all') {
             & (Join-Path $scripts "test.ps1")
         } else {

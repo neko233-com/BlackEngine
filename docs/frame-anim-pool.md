@@ -2,13 +2,13 @@
 
 帧动画池、整数池和图像池共用同一套槽位管理。调用方按需导入模块，自己持有池和载荷。
 
-- `src/core/object_pool.wang` — `ObjectPool` 槽管理器 + `IntPool` / `ImagePool` 两个 SoA 具体包装
-- `src/animation/frame_anim.wang` — `SpriteSheet` / `FrameAnimState` / `FramePool` + 渲染
-- `tests/object_pool.test.wang`
-- `tests/frame_anim.test.wang`
+- `src/core/ObjectPool.wang` — `ObjectPool` 槽管理器 + `IntPool` / `ImagePool` 两个 SoA 具体包装
+- `src/animation/FrameAnim.wang` — `SpriteSheet` / `FrameAnimState` / `FramePool` + 渲染
+- `tests/ObjectPool.test.wang`
+- `tests/FrameAnim.test.wang`
 - `docs/frame-anim-pool.md`（本文件）
 
-公共函数与常量 getter 全部 PascalCase；内部辅助保留 snake_case，字段名沿用仓库既有 snake_case（与 `tween.wang` / `particles/pool.wang` 一致）。未改 `docs/interface-lock.md` 中任何既有签名。
+公共函数与常量 getter 全部 PascalCase；内部辅助保留 snake_case，字段名沿用仓库既有 snake_case（与 `Tween.wang` / `particles/Pool.wang` 一致）。未改 `docs/interface-lock.md` 中任何既有签名。
 
 ## 1. object_pool — 槽复用语义
 

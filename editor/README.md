@@ -8,7 +8,7 @@
 
 本目录是 BlackEngine 仓库的 Windows x64 原生编辑器。编辑器、窗口及 GPU 调用使用 Wang。本地引擎包位于 `../packages`，GUI 使用锁定的 Git 依赖。
 
-**[0.1.0 工作区操作指南](docs/desktop-review.md)** · [Inspector 组件操作](docs/desktop-review.md#inspector-组件操作) · [键盘改键](docs/keyboard.md) · [手柄改键](docs/gamepad.md) · [文件与目录大小](docs/browser.md) · [字体与语言](docs/localization.md) · [业务工具栏示例](examples/Editor/toolbar.wang) · [诊断日志](docs/journal.md)
+**[0.1.0 工作区操作指南](docs/desktop-review.md)** · [Inspector 组件操作](docs/desktop-review.md#inspector-组件操作) · [键盘改键](docs/keyboard.md) · [手柄改键](docs/gamepad.md) · [文件与目录大小](docs/browser.md) · [字体与语言](docs/localization.md) · [业务工具栏示例](examples/Editor/Toolbar.wang) · [诊断日志](docs/journal.md)
 
 **[3D 材质](docs/desktop-review.md#3d-材质)**：选择对象，在 Inspector 中分配贴图层、检查平铺接缝、切换共享配色或自转。也可在 Project 选中已映射的贴图，按 Ctrl+Enter 应用。Scene 和停止播放的 Game 同步显示材质；在 Scene 的 Gizmos 菜单可以切回基础色对比。
 

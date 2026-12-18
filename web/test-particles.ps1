@@ -25,9 +25,9 @@ try {
     # The first world burst starts inside the demo3d deck. Identical Canvas
     # settings project it 23 pixels below center, in front of all geometry.
     $ref=[IO.Directory]::CreateDirectory("$work/reference").FullName
-    Copy-Item -LiteralPath "$root/src/particles/vfx.wang","$root/src/particles/player_emitter.wang" -Destination $ref
+    Copy-Item -LiteralPath "$root/src/particles/Vfx.wang","$root/src/particles/PlayerEmitter.wang" -Destination $ref
     @'
-import "player_emitter.wang" as fx;
+import "PlayerEmitter.wang" as fx;
 @version("1")
 fn main() {
     let e = fx.create(233, false, 24, 48, 48, 0, -230, 0, 16758861);

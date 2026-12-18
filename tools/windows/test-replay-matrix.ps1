@@ -32,7 +32,7 @@ try {
     try {
         $stage=$temp.FullName
         Copy-Item -LiteralPath "$root/wang.toml","$root/src" -Destination $stage -Recurse
-        $entry="$stage/src/windows_player.wang"
+        $entry="$stage/src/WindowsPlayer.wang"
         $asset=@{BaseScene="$stage/base.bemesh";BaseTexture="$stage/base.betex";BaseAudio="$stage/base.beaudio";IconDir="$stage/icons"}
         & "$root/tools/stage-game.ps1" -Project $project -Stage $stage -Entry $entry -Speed $settings.speed *> "$run/build.log"
         & "$root/tools/icon.ps1" -Svg "$project/assets/icon.svg" -OutDir $asset.IconDir *>> "$run/build.log"

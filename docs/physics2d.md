@@ -4,8 +4,8 @@
 `QFromFloat`（夹具录入）与 `QToFloat`（诊断/渲染插值），**不参与模拟决策**。
 无顶层 `var`、无 `gc.collect`、无墙钟、无随机源、无浮点取模。
 
-文件：`src/physics/physics2d.wang`、`tests/physics2d.test.wang`。
-`physics_core.wang` 与 `spatial_index.wang` 在本模块创建时不存在，因此最小
+文件：`src/physics/Physics2d.wang`、`tests/Physics2d.test.wang`。
+`PhysicsCore.wang` 与 `SpatialIndex.wang` 在本模块创建时不存在，因此最小
 AABB 均匀网格 broadphase、数学基元、接触结构均自带；未改动任何只读文件。
 
 ## Q 格式与 tick
@@ -51,8 +51,8 @@ AABB 均匀网格 broadphase、数学基元、接触结构均自带；未改动�
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w test tests\physics2d.test.wang -j 4 -v          # 解释器
-& $w test tests\physics2d.test.wang -j 4 -v --native # native AOT
+& $w test tests\Physics2d.test.wang -j 4 -v          # 解释器
+& $w test tests\Physics2d.test.wang -j 4 -v --native # native AOT
 ```
 
 本机实测（15/15 双端全绿）：

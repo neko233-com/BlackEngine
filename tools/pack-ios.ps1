@@ -1,7 +1,7 @@
 #requires -Version 7.7
 # Export only; archive.ps1 signs on the Mac.
 param(
-    [string]$Entry = "$PSScriptRoot/../src/player_geometry.wang",
+    [string]$Entry = "$PSScriptRoot/../src/PlayerGeometry.wang",
     [string]$OutFile = "$PSScriptRoot/../dist/ios/BlackEngine-iOS.zip",
     [string]$UpdateUrl,
     [string]$PublicKey,

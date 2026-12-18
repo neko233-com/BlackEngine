@@ -1,6 +1,6 @@
 # Inspector 模型转台
 
-[mesh_raster.wang](../src/mesh_raster.wang) 将 [mesh_data.Mesh](../src/mesh_data.wang) 正交投影为离屏 RGB 图像。模块只读取模型和显式传入的视图参数，不依赖窗口、GPU、文件系统或墙钟。
+[MeshRaster.wang](../src/MeshRaster.wang) 将 [mesh_data.Mesh](../src/MeshData.wang) 正交投影为离屏 RGB 图像。模块只读取模型和显式传入的视图参数，不依赖窗口、GPU、文件系统或墙钟。
 
 ## 接入
 
@@ -9,8 +9,8 @@ Inspector 持有一个 `surface()` 返回的缓冲。装载模型后先调用 `d
 以下示例的导入路径相对于 `editor/tests/`。
 
 ```wang
-import "../src/mesh_data.wang" as data;
-import "../src/mesh_raster.wang" as raster;
+import "../src/MeshData.wang" as data;
+import "../src/MeshRaster.wang" as raster;
 @version("1")
 
 fn redraw(s:raster.Surface,m:data.Mesh)->bool{
@@ -47,4 +47,4 @@ fn pose(s:raster.Surface,m:data.Mesh)->bool{
 - 输入无效或超过预算时返回 `false`，`s.error` 给出原因，宽高、哈希和覆盖数归零，像素列表清空。切换素材时可主动调用 `invalidate(s)`，同时清除上一条错误。
 - 深度和变换缓存按已使用的最大尺寸增长。界面重复刷新时复用同一实例。关闭 Inspector 时释放宿主持有的引用即可。
 
-回归用例见 [mesh_raster.test.wang](../tests/mesh_raster.test.wang)，包括交叉深度平面、后层线框遮挡、旋转定焦、朝向独立的世界位移、过量覆盖和无效帧恢复。
+回归用例见 [MeshRaster.test.wang](../tests/MeshRaster.test.wang)，包括交叉深度平面、后层线框遮挡、旋转定焦、朝向独立的世界位移、过量覆盖和无效帧恢复。

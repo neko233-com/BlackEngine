@@ -30,12 +30,12 @@ pwsh -NoProfile -File tools/verify-ui-headless.ps1 -Matrix -Render
 
 默认 1920×1080，`-Matrix` 加 2560×1440、3840×2088 客户区。仅 English。若改动动态切换，按需加一次 `-LanguageSwitch`，只在首个配置结束后切换一次，使用临时偏好。标准输出仅一行 JSON；在 logs 下查看各配置的 replay.log、绘制 .tsv、命中 .hits.tsv 和可选 PNG。五个检查点为 split、removed、stats、layout、default。
 
-脚本在一次性目录编译原生回放，不加载用户工程或插件。复用 gui.wang、workspace 绘制和事件分派；替换窗口后端、指针和投影读回。按控件坐标验证焦点、搜索、场景拾取、右键飞行和 WASDQE、历史、拖动取消、材质删除重开、Project 单击、Game 缩放和统计面板、布局切换。1920 档把重开的临时场景送到实际 cook 并检查顶点。只接受固定的可信测试输入，不是安全沙箱。
+脚本在一次性目录编译原生回放，不加载用户工程或插件。复用 Gui.wang、workspace 绘制和事件分派；替换窗口后端、指针和投影读回。按控件坐标验证焦点、搜索、场景拾取、右键飞行和 WASDQE、历史、拖动取消、材质删除重开、Project 单击、Game 缩放和统计面板、布局切换。1920 档把重开的临时场景送到实际 cook 并检查顶点。只接受固定的可信测试输入，不是安全沙箱。
 
 软件栅格仅验证指定基础网格和界面；不覆盖 GPU 着色、完整深度或轮廓、原生输入捕获、嵌入式玩家或安装后的桌面行为。事件次数不是独立端到端用例数。
 
 ## 前台探针不是后台测试
 
-`tests/` 下的 `snapping_ui`、`move_ui`、`marquee_ui`、`multiselect`、`parent_ui`、`layout_ui`、`perf_ui`、`damage_ui`、`rig_ui` 九个 PowerShell 入口默认拒绝启动。前三项共享 `scene_focus.wang`；Spine 拖拽复用 `damage_ui.wang`。这些探针不再请求切换前台，真实拖动仍要求用户手动激活临时窗口。明确授权前台后，用户本人在交互终端给相应命令追加 `-AllowForeground`，按提示确认当次运行。未确认时在构建或创建测试工程前退出。
+`tests/` 下的 `snapping_ui`、`move_ui`、`marquee_ui`、`multiselect`、`parent_ui`、`layout_ui`、`perf_ui`、`damage_ui`、`rig_ui` 九个 PowerShell 入口默认拒绝启动。前三项共享 `SceneFocus.wang`；Spine 拖拽复用 `DamageUi.wang`。这些探针不再请求切换前台，真实拖动仍要求用户手动激活临时窗口。明确授权前台后，用户本人在交互终端给相应命令追加 `-AllowForeground`，按提示确认当次运行。未确认时在构建或创建测试工程前退出。
 
-其他窗口脚本同样不属于本命令，例如 `web_target.ps1` 也会调用 `damage_ui.wang`。先创建再隐藏窗口仍可能干扰桌面，不能作为无窗口检查。原图、GPU、手动拖拽、玩家和安装结果必须另行验证。
+其他窗口脚本同样不属于本命令，例如 `web_target.ps1` 也会调用 `DamageUi.wang`。先创建再隐藏窗口仍可能干扰桌面，不能作为无窗口检查。原图、GPU、手动拖拽、玩家和安装结果必须另行验证。

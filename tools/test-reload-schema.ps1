@@ -83,12 +83,12 @@ var local = "class var ptr"; /* import xyz; */
     function With-Package([switch]$Quick) {
         & "$PSScriptRoot/reload-schema.ps1" -Source $src -PackageRoot $project -DigestOnly:$Quick
     }
-    $pkg=@('[package]','name = "Framework233-BlackEngine"','version = "0.1.0"','entry = "src/lib.wang"')
+    $pkg=@('[package]','name = "Framework233-BlackEngine"','version = "0.1.0"','entry = "src/Lib.wang"')
     $declaration=@('[package]','name = "game"','version = "0.1.0"','entry = "src/gameplay.wang"','[dependencies]')
     $ref='fw = { path = "vendor/Framework233-BlackEngine" }'
     $declaration | Set-Content $toml
     $pkg | Set-Content "$fw/wang.toml"
-    'import "input.wang" as controls;' | Set-Content "$fw/src/lib.wang"
+    'import "input.wang" as controls;' | Set-Content "$fw/src/Lib.wang"
     $body='pub class Input { held: int64; } pub fn threshold() -> int64 { return 9; }'
     $body | Set-Content $dep
     Write-Source 'pub class Session { speed: int64; }'
@@ -121,7 +121,7 @@ var local = "class var ptr"; /* import xyz; */
     'fn invalid(x: ptr) {}' | Set-Content $dep
     Refuse { With-Package } 'Unsupported reload construct'
     $body | Set-Content $dep
-    Write-Source 'import "../vendor/Framework233-BlackEngine/src/lib.wang";'
+    Write-Source 'import "../vendor/Framework233-BlackEngine/src/Lib.wang";'
     Refuse { With-Package } 'outside project sources'
     Write-Source 'import fw;'
     $declaration+$ref.Replace('vendor/','../') | Set-Content $toml

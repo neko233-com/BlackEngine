@@ -49,7 +49,7 @@ function Invoke-BeFocusedSuite {
 }
 
 function Invoke-BeTestQueue($Compiler,$Queue,$TimeoutSeconds,$Cases) {
-    if (!$Cases.Contains('engine_frame.test.wang') -and !$Cases.Contains('urp_pipeline.test.wang')) {
+    if (!$Cases.Contains('EngineFrame.test.wang') -and !$Cases.Contains('UrpPipeline.test.wang')) {
         $first=$Queue[0].argv
         $Queue.RemoveAt(0)
         Invoke-BeProcess $Compiler $first $TimeoutSeconds -TestQueue $Queue.ToArray()
@@ -66,9 +66,9 @@ function Invoke-BeTestQueue($Compiler,$Queue,$TimeoutSeconds,$Cases) {
 function Test-BeRenderedFrames($Name,$Filter) {
     # Only a selected PNG producer requires a golden comparison.
     foreach ($shot in @(
-        @('engine_frame.test.wang','engine_frame_writes_png','engine-frame'),
-        @('urp_pipeline.test.wang','minimum_png','urp-minimum'),
-        @('urp_pipeline.test.wang','full_png','urp-full')
+        @('EngineFrame.test.wang','engine_frame_writes_png','engine-frame'),
+        @('UrpPipeline.test.wang','minimum_png','urp-minimum'),
+        @('UrpPipeline.test.wang','full_png','urp-full')
     )) {
         if ($Name -ne $shot[0] -or !$shot[1].Contains([string]$Filter)) { continue }
         $png=$shot[2]+'.png'

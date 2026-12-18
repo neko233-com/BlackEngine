@@ -131,7 +131,7 @@ foreach ($mode in $modes) {
         $hostStart.CreateNoWindow=$true
         $hostStart.RedirectStandardOutput=$true
         $hostStart.RedirectStandardError=$true
-        foreach ($arg in 'run',"$PSScriptRoot/transport-host.wang",'--',"$($proc.Id)",$mode) { $hostStart.ArgumentList.Add($arg) }
+        foreach ($arg in 'run',"$PSScriptRoot/TransportHost.wang",'--',"$($proc.Id)",$mode) { $hostStart.ArgumentList.Add($arg) }
         $owner=[Diagnostics.Process]::Start($hostStart)
         try {
             $stdout=$owner.StandardOutput.ReadToEndAsync()

@@ -65,13 +65,13 @@ function Get-BeWindowsReleasePlan {
             'pm/blackengine-PM.exe','pm/pm.html','fonts/NotoSansSC-Regular.ttf','fonts/NotoSerifSC-Regular.ttf',
             'fonts/OFL-NotoSansSC.txt','fonts/OFL-NotoSerifSC.txt','assets/branding/default/app.ico',
             'scripts/editor.ps1','scripts/guard.ps1','tools/be.ps1','tools/templates.ps1','templates/catalog.json',
-            'tools/asset-library.ps1','packages/ui-presets/wang.toml','packages/ui-presets/src/presets.wang',
+            'tools/asset-library.ps1','packages/ui-presets/wang.toml','packages/ui-presets/src/Presets.wang',
             'packages/ui-presets/wang.assets.json','packages/ui-presets/assets/minimap.catalog.json',
             'packages/ui-presets/assets/inventory.catalog.json','packages/ui-presets/assets/audio.catalog.json',
             'packages/ui-presets/assets/art/terrain.png','packages/ui-presets/assets/art/items.png',
             'packages/ui-presets/assets/audio/select.wav','packages/shader2d/wang.toml',
-            'packages/shader2d/src/shader2d.wang','packages/shader2d/wang.lock',
-            'packages/asset-library/wang.toml','packages/asset-library/src/library.wang',
+            'packages/shader2d/src/Shader2d.wang','packages/shader2d/wang.lock',
+            'packages/asset-library/wang.toml','packages/asset-library/src/Library.wang',
             'tools/preview-field-guide.ps1','packages/asset-library/examples/field-guide/wang.toml',
             'packages/asset-library/examples/field-guide/wang.lock','packages/asset-library/examples/field-guide/src/main.wang')
     }
@@ -97,11 +97,11 @@ function Get-BeWindowsPayload($release,[string]$root) {
     if ($LASTEXITCODE -or !$inputs) { throw 'Cannot enumerate engine source inputs' }
     $entries = @(
         @{ Src = "src\main.wang";              Out = "build\pack-main";   Exe = "blackengine.exe" },
-        @{ Src = "src\editor\desktop.wang";    Out = "build\pack-studio"; Exe = "blackengine-studio.exe"; Backend = "vm" }
+        @{ Src = "src\editor\Desktop.wang";    Out = "build\pack-studio"; Exe = "blackengine-studio.exe"; Backend = "vm" }
     )
-    $mario = Join-Path $root "src\game\run_mario.wang"
+    $mario = Join-Path $root "src\game\RunMario.wang"
     if (Test-Path -LiteralPath $mario) {
-        $entries += @{ Src = "src\game\run_mario.wang"; Out = "build\pack-mario"; Exe = "blackengine-mario.exe" }
+        $entries += @{ Src = "src\game\RunMario.wang"; Out = "build\pack-mario"; Exe = "blackengine-mario.exe" }
     }
 
     $payload=@($inputs)+@($entries.Exe)+@('BlackEngine-Editor.exe','studio.ps1','pm/blackengine-PM.exe','pm/pm.html')

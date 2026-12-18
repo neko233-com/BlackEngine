@@ -1,6 +1,6 @@
 # Timeline + Animator（纯 Wang，确定性）
 
-`src/animation/timeline.wang` 与 `src/animation/animator.wang` 是可选叶子库：
+`src/animation/Timeline.wang` 与 `src/animation/Animator.wang` 是可选叶子库：
 `main.wang` 不导入，不使用即零字节进入产物。二者都不依赖时钟、随机源或全局可变变量；
 `(state, dt, input) -> state` 由整数参数完整决定，同一序列双端逐位一致。
 
@@ -44,8 +44,8 @@ Unity Animator 的历史包袱在这里**不存在**，不是"更温和的实现
 ## 使用面
 
 ```wang
-import "../src/animation/timeline.wang" as tl;
-import "../src/animation/animator.wang" as anim;
+import "../src/animation/Timeline.wang" as tl;
+import "../src/animation/Animator.wang" as anim;
 
 // Timeline
 let tr = tl.TrackNew("root.x", [0, 500, 1000], [0, 5000, 10000]);
@@ -71,7 +71,7 @@ let next = anim.NextState(ctrl, input); // 显式可查询
 let pose = anim.AnimatorPose(state);
 ```
 
-2D 与 3D clip fixture 都在 `tests/animator.test.wang` 内嵌（不依赖外部资源）：
+2D 与 3D clip fixture 都在 `tests/Animator.test.wang` 内嵌（不依赖外部资源）：
 2D = `idle/run/jump/attack/climb`，3D = `idle/walk/run/climb/vault/aim/fire`。
 测试逐步断言状态名、播放头、blend 剩余时间、pose 数值。
 
@@ -95,10 +95,10 @@ let pose = anim.AnimatorPose(state);
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\animation\timeline.wang
-& $w check src\animation\animator.wang
-& $w test tests\animator.test.wang -j 1 -v
-& $w test tests\animator.test.wang -j 1 --native -v
+& $w check src\animation\Timeline.wang
+& $w check src\animation\Animator.wang
+& $w test tests\Animator.test.wang -j 1 -v
+& $w test tests\Animator.test.wang -j 1 --native -v
 ```
 
 结果：

@@ -5,19 +5,19 @@
 
 ## 1. 只读确认：Wang FFI 能做什么、不能做什么
 
-参考（只读）：`src/graphics/vulkan.wang`、`src/graphics/gpu_*.wang`、`wang/docs/ffi.md`、`wang/docs/stdlib.md`。
+参考（只读）：`src/graphics/Vulkan.wang`、`src/graphics/gpu_*.wang`、`wang/docs/ffi.md`、`wang/docs/stdlib.md`。
 
 | 能力 | 结论 | 证据 |
 |---|---|---|
-| 解析 DLL 导出函数指针 | 有：`Ptr.Resolve(dll, fn)`；`Ptr.CallI32 / I64 / Ptr / F64 / Void(fn, ...)` 裸调用 | `vulkan.wang` 用 `Ptr.Resolve("vulkan-1.dll", "vkGetInstanceProcAddr")` + `Ptr.CallPtr` |
-| 手工布局结构体 | 有：`Ptr.Alloc / Add / StoreI32 / StorePtr / LoadPtr / ReadCstr`；出参用 `ptr` 缓冲 | `vulkan.wang` 用 `Ptr.StoreI32` 填结构、`Ptr.LoadPtr` 取返回句柄 |
+| 解析 DLL 导出函数指针 | 有：`Ptr.Resolve(dll, fn)`；`Ptr.CallI32 / I64 / Ptr / F64 / Void(fn, ...)` 裸调用 | `Vulkan.wang` 用 `Ptr.Resolve("vulkan-1.dll", "vkGetInstanceProcAddr")` + `Ptr.CallPtr` |
+| 手工布局结构体 | 有：`Ptr.Alloc / Add / StoreI32 / StorePtr / LoadPtr / ReadCstr`；出参用 `ptr` 缓冲 | `Vulkan.wang` 用 `Ptr.StoreI32` 填结构、`Ptr.LoadPtr` 取返回句柄 |
 | DLL / 符号名 | native AOT 下 `Ptr.ToCstr` **只接受字面量** | `ffi.md` §3；本模块所有名字均为字面量 |
 | 裸调用参数上限 | 整型+浮点 ≤ 14，浮点 ≤ 8，checker 越界编译期拒绝 | `ffi.md` §5 |
 | 结构体按值传参/返回 | **不支持**（显式拒绝项） | `ffi.md` §6 |
 | Wang 闭包 → C 回调地址 | **不支持**（当前无转换入口，显式拒绝项） | `ffi.md` §6 |
 | 变参函数 | **不支持** | `ffi.md` §6 |
 | 缺库时的安全探测 | **做不到**：`Ptr.Resolve` 缺库直接 hard fail，退出码 1 | 本轮实测：`Ptr.Resolve("renderdoc.dll", "RENDERDOC_GetAPI")` → `error: runtime error: ffi: cannot open library "renderdoc.dll": 找不到指定的模块。 (os error 126)` |
-| 文件系统探测 DLL | native AOT **不支持** | 本轮实测：`wang build-bin ... --backend native` → `native AOT backend failed: AOT does not support builtin Fs.Exists yet`；`physics_debug.wang` 头部注释亦记录 'no Fs.Exists' |
+| 文件系统探测 DLL | native AOT **不支持** | 本轮实测：`wang build-bin ... --backend native` → `native AOT backend failed: AOT does not support builtin Fs.Exists yet`；`PhysicsDebug.wang` 头部注释亦记录 'no Fs.Exists' |
 
 ### 真实接入的形态（缺的部件）
 
@@ -43,7 +43,7 @@
 
 ### 能力探测
 
-`src/graphics/renderdoc_probe.wang` 公开 API（全 PascalCase）：
+`src/graphics/RenderdocProbe.wang` 公开 API（全 PascalCase）：
 
 - `RenderDocEvidence { DllFound, SymbolFound, ApiTableBound, CallbackBridgeReady }`：外部事实注入容器。
 - `RenderDocCapability { DllFound, ApiReady, Status, Error }`：能力快照。`ApiReady` **恒为 false**（没有任何真实 FFI 调用路径），`Status` 恒为 `'blocked'`。
@@ -84,13 +84,13 @@
    Get-Command renderdoc.dll,renderdoccmd.exe,qrenderdoc.exe | Format-Table
    ```
 2. **确认版本与槽位**：读本机 `renderdoc_app.h` 的 `eRENDERDOC_API_Version_*` 与 `RENDERDOC_API_1_6_0 / 1_7_0` 结构体字段顺序；把序列里的版本占位改成实际值。
-3. **接 FFI 绑定**（新车道，改 `src/graphics/renderdoc_probe.wang` 之前先更新 `docs/interface-lock.md` 签名）：`Ptr.Resolve` 取 `RENDERDOC_GetAPI` → `Ptr.CallI32` 传版本与 `void**` 出参槽 → `Ptr.LoadPtr` 读表 → 按已核对偏移取函数指针 → `Ptr.CallVoid / CallI32` 调用。
+3. **接 FFI 绑定**（新车道，改 `src/graphics/RenderdocProbe.wang` 之前先更新 `docs/interface-lock.md` 签名）：`Ptr.Resolve` 取 `RENDERDOC_GetAPI` → `Ptr.CallI32` 传版本与 `void**` 出参槽 → `Ptr.LoadPtr` 读表 → 按已核对偏移取函数指针 → `Ptr.CallVoid / CallI32` 调用。
 4. **跑本模块双端套件**：
    ```powershell
    $w = 'C:/Users/14170/Desktop/Code/neko233-Projects/wang/target/debug/wang.exe'
-   & $w check src/graphics/renderdoc_probe.wang
-   & $w test tests/renderdoc_probe.test.wang -j 1 -v
-   & $w test tests/renderdoc_probe.test.wang -j 1 --native -v
+   & $w check src/graphics/RenderdocProbe.wang
+   & $w test tests/RenderdocProbe.test.wang -j 1 -v
+   & $w test tests/RenderdocProbe.test.wang -j 1 --native -v
    ```
    接线后必须新增真 FFI 测试：双跑 `capability` 一致、`StartFrameCapture → draw → EndFrameCapture` 返回码、落盘 `*.rdc`、用 qrenderdoc 打开确认有 GPU 捕获内容；缺任一项都仍写 `[blocked]`。
 5. **出图/捕获验收**：PNG 与 `frame_hash` 仍由软件回放车道负责；真捕获以 `.rdc` 文件存在 + qrenderdoc 可打开 + 渲染事件树非空为准。
@@ -108,9 +108,9 @@
 
 | 项 | 命令 | 结果 |
 |---|---|---|
-| 语法检查 | `wang check src/graphics/renderdoc_probe.wang` | exit 0：`ok: 1 module(s), 13 function(s), 4 struct(s)` |
-| 解释器套件 | `wang test tests/renderdoc_probe.test.wang -j 1 -v` | exit 0：`5 passed, 0 skipped, 0 failed, 5 total` |
-| native 套件 | `wang test tests/renderdoc_probe.test.wang -j 1 --native -v` | exit 0：`native: 5 passed, 0 failed, 0 unsupported, 1 file(s)` |
+| 语法检查 | `wang check src/graphics/RenderdocProbe.wang` | exit 0：`ok: 1 module(s), 13 function(s), 4 struct(s)` |
+| 解释器套件 | `wang test tests/RenderdocProbe.test.wang -j 1 -v` | exit 0：`5 passed, 0 skipped, 0 failed, 5 total` |
+| native 套件 | `wang test tests/RenderdocProbe.test.wang -j 1 --native -v` | exit 0：`native: 5 passed, 0 failed, 0 unsupported, 1 file(s)` |
 | 缺库 hard fail 实测 | scratch：`Ptr.Resolve("renderdoc.dll", "RENDERDOC_GetAPI")` | exit 1，`os error 126`（见 §1） |
 | Fs.Exists AOT 实测 | scratch：`wang build-bin ... --backend native` | exit 1：`AOT does not support builtin Fs.Exists yet` |
 | 双端 stdout 证据 | 两套件的 `-v` 输出 | `renderdoc facade rejects: 4` / `renderdoc out-of-range rejects: 2` / `renderdoc sequence steps: 7` / `renderdoc sequence minimal steps: 3`，两端一致 |

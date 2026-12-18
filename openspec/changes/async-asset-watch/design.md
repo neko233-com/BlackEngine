@@ -6,7 +6,7 @@
 - `web/asset_cache.mjs` uses Map insertion order for LRU, an in-flight map for single-flight dedupe, and caller-pumped `pollWatches` without hidden timers.
 
 ## Ownership
-`src/assets/manager.wang` owns generic asset cache/async/watch state. `web/asset_cache.mjs` owns web fetch cache behavior. `src/scene/scene_stack.wang` owns additive scene composition. `docs/asset-loading.md` and `docs/interface-lock.md` define contracts.
+`src/assets/Manager.wang` owns generic asset cache/async/watch state. `web/asset_cache.mjs` owns web fetch cache behavior. `src/scene/SceneStack.wang` owns additive scene composition. `docs/asset-loading.md` and `docs/interface-lock.md` define contracts.
 
 ## Risks
 OS file watching, background fetch threads and rendering/GPU uploads are host responsibilities; player and Editor wiring still needs separate work and foreground/device validation.

@@ -79,13 +79,13 @@ try {
 $stage = [IO.Directory]::CreateDirectory("$fixture/player").FullName
 Copy-Item -LiteralPath "$root/wang.toml" -Destination $stage
 Copy-Item -LiteralPath "$root/src" -Destination $stage -Recurse
-$entry = "$stage/src/player_geometry.wang"
+$entry = "$stage/src/PlayerGeometry.wang"
 & "$root/tools/stage-game.ps1" -Project $Project -Stage $stage -Entry $entry -Speed 1
 
 $component = "$package/com.blackengine.player.PlayerActivity"
 if ($AuthorPortrait) {
     # Change the author's Wang code in the isolated staging tree, not the engine or the original project.
-    $source = "$stage/src/project/demo3d.wang"
+    $source = "$stage/src/project/Demo3d.wang"
     $text = [IO.File]::ReadAllText($source)
     $edited = $text.Replace('Target { x: 2.2,','Target { x: 0.0,')
     if ($text -ceq $edited) { throw 'Expected reference target not found' }

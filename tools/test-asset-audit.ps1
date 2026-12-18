@@ -144,12 +144,12 @@ try{
     }
     Push-Location -LiteralPath $package
     try{
-        $null=Invoke-BeProcess $wang @('build-bin','examples/inspect.wang','--backend','native','--no-plugins','-o',"$work/bin") 180 -SlotWaitSeconds 30
+        $null=Invoke-BeProcess $wang @('build-bin','examples/Inspect.wang','--backend','native','--no-plugins','-o',"$work/bin") 180 -SlotWaitSeconds 30
     } finally {Pop-Location}
     Push-Location -LiteralPath $stage
     try{
         $arguments=@('cn','shop')+$sources
-        $vm=Invoke-BeProcess $wang (@('run',"$package/examples/inspect.wang",'--')+$arguments) 120 -SlotWaitSeconds 30
+        $vm=Invoke-BeProcess $wang (@('run',"$package/examples/Inspect.wang",'--')+$arguments) 120 -SlotWaitSeconds 30
         $native=Invoke-BeProcess "$work/bin/blackengine-asset-audit.exe" $arguments 60 -SlotWaitSeconds 30
         if($native -cne $vm -or $native -cne "verified $($sources.Count) of $($sources.Count) assets, $total bytes"){throw "Reader mismatch: $vm / $native"}
     } finally {Pop-Location}

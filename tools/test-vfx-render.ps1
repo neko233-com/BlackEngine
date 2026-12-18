@@ -48,7 +48,7 @@ function Inspect-Frame([string]$Name) {
 
 Push-Location $root
 try {
-    foreach ($suite in 'tests/vfx.test.wang','tests/vfx-render/render.test.wang') {
+    foreach ($suite in 'tests/Vfx.test.wang','tests/vfx-render/Render.test.wang') {
         try { Invoke-BeProcess $wang @('test',$suite,'-j','1') 600 }
         catch { throw "$suite interpreter failed: $_" }
         try { Invoke-BeProcess $wang @('test',$suite,'-j','1','--native') 600 }

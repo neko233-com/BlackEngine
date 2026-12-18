@@ -37,10 +37,10 @@
 `browser.view()` 创建状态；`browser.open(b, projectRoot)` 读目录；`browser.draw(b,v,zh,right,y)` 在 0..right−4、y..height−28 绘制；`browser.event(b,v)` 消费控件内事件。宿主只在 Project 页可见且无浮层输入时调用，优先于全局快捷键。open 后默认获得键盘焦点，点其他控件自动失焦；宿主通过快捷键切换到其他窗格或进入模态编辑时调用 browser.blur(b)。点击浏览区再次激活。浏览器只消费自己负责的快捷键；聚焦时截住普通文字和场景工具按键，Ctrl+P、Ctrl+Shift+C 等交还宿主。单击行或键盘移动选中项时 b.picked 为 true，用于宿主清除旧预览；下一次事件重置为 false。PNG 双击或 Enter 激活成功后 `b.selected` 为 assets/ 下正斜杠相对路径，宿主使用后重置空字符串。宿主消费 `b.inspect` 和 `b.enlarge` 处理只读预览。绘制只登记可见缓存缺项，每次 `tick` 在帧间同步解码至多一张缩略图，缓存最多 256 项（最长边 128，按路径、长度和修改时间失效）；大图独立保留一张，最长边 1536，换通道重新解码。大文件或慢盘可能阻塞当次操作。切目录或关闭 Project 时释放缩略图，退出前在 GL 上下文存活时释放 Inspector 纹理。
 
 ```powershell
-../wang/target/release/wang.exe test tests/asset-icons.test.wang -j 1 -v
-../wang/target/release/wang.exe test tests/asset-icons.test.wang -j 1 -v --native
-../wang/target/release/wang.exe test tests/browser.test.wang -j 1 -v
-../wang/target/release/wang.exe test tests/browser.test.wang -j 1 -v --native
+../wang/target/release/wang.exe test tests/AssetIcons.test.wang -j 1 -v
+../wang/target/release/wang.exe test tests/AssetIcons.test.wang -j 1 -v --native
+../wang/target/release/wang.exe test tests/Browser.test.wang -j 1 -v
+../wang/target/release/wang.exe test tests/Browser.test.wang -j 1 -v --native
 pwsh -NoProfile -File tests/browser.ps1 -AllowForeground
 pwsh -NoProfile -File tests/texdecode.ps1
 pwsh -NoProfile -File tests/texture-workspace.ps1

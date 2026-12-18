@@ -1,0 +1,366 @@
+// Test only the disposable project's own window, using its native event queue.
+import gui;
+import "DesktopQa.wang" as desktop;
+import "../src/Host.wang" as host;
+import "../src/Project.wang" as project;
+import "../src/Workspace.wang" as editor;
+@Version("1")
+
+let CTRL:int64=32768;
+let MAP:string="gamepad.settings.json";
+
+fn User(name:string)->ptr{return Ptr.Resolve("user32.dll",name);}
+fn Pump(s:editor.State,v:gui.Ui){
+    editor.Poll(v);Assert(!v.close);
+    editor.Event(s,v);editor.Tick(s,v,false);
+    Assert(!host.Running(s.task) && !s.duo_request && !s.duo_running);
+    if(v.dirty){editor.Draw(s,v);}
+}
+fn Send(s:editor.State,v:gui.Ui,msg:int64,wp:int64,lp:int64,mods:int64){
+    let previous=Ptr.Alloc(256);let keys=Ptr.Alloc(256);
+    Assert(Ptr.CallI32(User("GetKeyboardState"),previous)!=0);
+    Ptr.StoreI32(Ptr.Add(keys,16),mods);
+    if(msg==513){Ptr.StoreI32(Ptr.Add(keys,1),128);}
+    Assert(Ptr.CallI32(User("PostMessageW"),v.host.hwnd,msg,wp,lp)!=0);
+    var i:int32=0;
+    while(i<80){
+        Assert(Ptr.CallI32(User("SetKeyboardState"),keys)!=0);
+        Pump(s,v);
+        Assert(Ptr.CallI32(User("SetKeyboardState"),previous)!=0);
+        if(v.key==msg || (msg==256 && v.key==wp)){break;}
+        i+=1;
+    }
+    Ptr.Free(previous);Ptr.Free(keys);
+    var model=s.settings.pad;
+    if(s.settings.page=="Keyboard"){model=s.settings.keyboard;}
+    Io.Println("event "+ToString(msg)+" "+ToString(wp)+" "+v.target+" page="+s.settings.page+" selected="+ToString(model.selected)+" first="+ToString(model.search.first)+" query="+model.search.query);
+    if(i==80){Panic("Missing event "+ToString(msg)+" "+ToString(wp));}
+}
+fn Idle(s:editor.State,v:gui.Ui){
+    Assert(!s.rowDrag.active && !s.view.drag && !s.box.active && !v.host.drag_samples);
+    Assert(Ptr.CallI64(User("GetCapture"))==0);
+}
+fn Release(s:editor.State,v:gui.Ui,p:int64){
+    if(v.host.drag_samples){Send(s,v,514,0,p,0);}
+    else{
+        // Without a capture the GUI host consumes this message itself.
+        Assert(Ptr.CallI32(User("PostMessageW"),v.host.hwnd,514,0,p)!=0);
+        Pump(s,v);
+    }
+    Idle(s,v);
+}
+
+fn Key(s:editor.State,v:gui.Ui,k:int64,mods:int64){
+    Send(s,v,256,k,1,mods);
+    Assert(Ptr.CallI32(User("PostMessageW"),v.host.hwnd,257,k,3221225473)!=0);
+    Pump(s,v);
+}
+fn Hit(v:gui.Ui,id:string)->int32{
+    var i=v.hits.Len()-1;
+    while(i>=0 && v.hits.Get(i).id!=id){i-=1;}
+    return i;
+}
+fn RequireHit(v:gui.Ui,id:string)->int32{
+    let i=Hit(v,id);
+    if(i<0){Panic("Missing control "+id);}
+    return i;
+}
+fn Control(s:editor.State,v:gui.Ui,id:string){
+    let h=v.hits.Get(RequireHit(v,id));
+    let p=h.x+h.w/2+(h.y+h.h/2)*65536;
+    Idle(s,v);
+    Send(s,v,513,1,p,0);
+    AssertEq(v.target,id);
+    Release(s,v,p);
+}
+fn Scroll(s:editor.State,v:gui.Ui,delta:int64){
+    // WM_MOUSEWHEEL is in screen coordinates, unlike mouse buttons.
+    var target="pad:control:south";
+    if(s.settings.page=="Keyboard"){target="pad:control:KeyE";}
+    let h=v.hits.Get(RequireHit(v,target));
+    let pt=v.host.rect;
+    Ptr.StoreI32(pt,h.x+h.w/2);Ptr.StoreI32(Ptr.Add(pt,4),h.y+h.h/2);
+    Assert(Ptr.CallI32(User("ClientToScreen"),v.host.hwnd,pt)!=0);
+    let x=(Ptr.LoadI32(pt)+65536)%65536;
+    let y=(Ptr.LoadI32(Ptr.Add(pt,4))+65536)%65536;
+    Send(s,v,522,((delta+65536)%65536)*65536,x+y*65536,0);
+    AssertEq(v.wheel,delta/120);
+}
+fn Capture(s:editor.State,v:gui.Ui,out:string,label:string){
+    v.capture_path=out+"/"+label+".bmp";
+    editor.Draw(s,v);
+    Io.Println("GPU "+label);
+}
+fn OpenPanel(s:editor.State,v:gui.Ui){
+    Key(s,v,188,CTRL);
+    AssertEq(s.settings.page,"Player");
+    Control(s,v,"prefs:Gamepad");
+    AssertEq(s.settings.page,"Gamepad");
+}
+fn Masks(s:editor.State,south:int64,east:int64,rt:int64){
+    let a=s.settings.pad.values;
+    AssertEq(s.settings.page,"Gamepad");
+    AssertEq(a.Len(),18);
+    Assert(a.Get(0)==1 && a.Get(1)==2 && a.Get(2)==4 && a.Get(3)==8);
+    AssertEq(a.Get(4),south);AssertEq(a.Get(5),east);
+    Assert(a.Get(6)==16 && a.Get(7)==32 && a.Get(8)==16 && a.Get(9)==32);
+    AssertEq(a.Get(10),0);AssertEq(a.Get(11),rt);
+    var i:int32=12;
+    while(i<18){AssertEq(a.Get(i),0);i+=1;}
+}
+fn Navigate(s:editor.State,v:gui.Ui,out:string){
+    Masks(s,64,0,0);
+    Capture(s,v,out,"defaults");
+    Assert(!host.Exists(s.p.root+"/"+MAP));
+    Key(s,v,36,0);
+    Assert(s.settings.pad.selected==0 && Hit(v,"pad:control:left")>=0);
+    Scroll(s,v,-120);
+    Assert(Hit(v,"pad:control:left")<0 && Hit(v,"pad:control:down")>=0);
+    Assert(s.settings.pad.selected==0 && s.settings.pad.search.first==3);
+    Scroll(s,v,120);
+    Assert(Hit(v,"pad:control:left")>=0);
+    Key(s,v,35,0);
+    Assert(s.settings.pad.selected==17 && Hit(v,"pad:control:aimDown")>=0);
+    Key(s,v,38,0);AssertEq(s.settings.pad.selected,16);
+    Key(s,v,40,0);AssertEq(s.settings.pad.selected,17);
+    Key(s,v,33,0);Assert(s.settings.pad.selected<17);
+    Key(s,v,34,0);AssertEq(s.settings.pad.selected,17);
+    Key(s,v,36,0);
+    Control(s,v,"pad:search");
+    Send(s,v,258,101,1,0);Send(s,v,258,97,1,0);
+    Send(s,v,258,115,1,0);Send(s,v,258,116,1,0);
+    Assert(s.settings.pad.selected==5 && Hit(v,"pad:control:east")>=0 && Hit(v,"pad:control:south")<0);
+    Capture(s,v,out,"search");
+    Key(s,v,27,0);
+    Assert(s.settings.page=="Gamepad" && Hit(v,"pad:control:south")>=0);
+    Key(s,v,27,0);
+    AssertEq(s.settings.page,"");
+    Assert(!host.Exists(s.p.root+"/"+MAP));
+    Io.Println("PASS defaults, virtualized rows, wheel, keyboard navigation and filtered search");
+}
+fn History(s:editor.State,v:gui.Ui,out:string){
+    Control(s,v,"pad:control:south");
+    AssertEq(s.settings.pad.selected,4);
+    Control(s,v,"pad:clear");Masks(s,0,0,0);
+    Control(s,v,"pad:default");Masks(s,64,0,0);
+    Control(s,v,"pad:undo");Masks(s,0,0,0);
+    Control(s,v,"pad:redo");Masks(s,64,0,0);
+    Control(s,v,"pad:control:south");
+    Control(s,v,"pad:swap");
+    Control(s,v,"pad:control:east");
+    Masks(s,0,64,0);
+    Key(s,v,90,CTRL);Masks(s,64,0,0);
+    Key(s,v,89,CTRL);Masks(s,0,64,0);
+    Key(s,v,27,0);Masks(s,0,64,0);
+    Control(s,v,"prefs:Close");Masks(s,0,64,0);
+    Control(s,v,"prefs:Player");Masks(s,0,64,0);
+    Capture(s,v,out,"blocked");
+    Assert(!host.Exists(s.p.root+"/"+MAP));
+    Control(s,v,"pad:reload");Masks(s,0,64,0);
+    Assert(s.settings.pad.confirm && s.settings.pad.changed);
+    Control(s,v,"pad:reload");Masks(s,64,0,0);
+    Assert(!s.settings.pad.confirm && !s.settings.pad.changed && s.settings.pad.history.Len()==1);
+    Assert(!host.Exists(s.p.root+"/"+MAP));
+    Io.Println("PASS default/clear, swap in one undo, redo, dirty close/page and reload guards");
+}
+fn Conflict(s:editor.State,v:gui.Ui,out:string){
+    Key(s,v,36,0);
+    Control(s,v,"pad:control:south");Control(s,v,"pad:clear");
+    Control(s,v,"pad:save");Masks(s,0,0,0);
+    Assert(host.Safe(s.p.root+"/"+MAP));
+    let before=project.Read(MAP);
+    Assert(before!="");
+    Control(s,v,"pad:control:east");Control(s,v,"pad:bit:64");
+    Masks(s,0,64,0);AssertEq(project.Read(MAP),before);
+    // External edit on the disposable project, not through the settings model.
+    let other="\{\"format\":\"be.gamepad/1\",\"east\":7\}";
+    let result=Sys.FsWriteTextAtomic(MAP,other);
+    Assert(Json.AsBool(Json.Get(result,"ok")));
+    Key(s,v,83,CTRL);
+    Assert(s.settings.pad.conflict);Masks(s,0,64,0);
+    AssertEq(project.Read(MAP),other);
+    Capture(s,v,out,"conflict");
+    Control(s,v,"pad:reload");Masks(s,0,64,0);
+    Control(s,v,"pad:reload");Masks(s,64,7,0);
+    Assert(!s.settings.pad.conflict);
+    Control(s,v,"pad:reset");Masks(s,64,0,0);
+    Key(s,v,90,CTRL);Masks(s,64,7,0);
+    Key(s,v,89,CTRL);Masks(s,64,0,0);
+    AssertEq(project.Read(MAP),other);
+    Io.Println("PASS save, refuse external conflict, reload and reset transaction");
+}
+fn Remap(s:editor.State,v:gui.Ui,out:string){
+    Key(s,v,36,0);
+    Control(s,v,"pad:control:south");Control(s,v,"pad:clear");
+    Control(s,v,"pad:control:east");Control(s,v,"pad:bit:64");
+    Key(s,v,35,0);Control(s,v,"pad:control:rt");
+    AssertEq(s.settings.pad.selected,11);
+    Assert(Hit(v,"pad:bit:128")<0);
+    Control(s,v,"pad:bit:1");Control(s,v,"pad:bit:2");Control(s,v,"pad:bit:4");
+    Control(s,v,"pad:bit:8");Control(s,v,"pad:bit:16");Control(s,v,"pad:bit:32");Control(s,v,"pad:bit:64");
+    Masks(s,0,64,127);
+    Control(s,v,"pad:clear");
+    Control(s,v,"pad:bit:2");Control(s,v,"pad:bit:16");
+    Masks(s,0,64,18);
+    Key(s,v,90,CTRL);Masks(s,0,64,2);
+    Key(s,v,89,CTRL);Masks(s,0,64,18);
+    Capture(s,v,out,"draft");
+    Key(s,v,83,CTRL);Assert(!s.settings.pad.conflict);
+    Assert(!s.settings.pad.changed);
+    Masks(s,0,64,18);
+    Capture(s,v,out,"saved");
+    Key(s,v,27,0);AssertEq(s.settings.page,"");
+    Io.Println("PASS 7-bit checklist, composite alias and Ctrl+S");
+}
+fn KeyboardMasks(s:editor.State,a:int64,j:int64,k:int64){
+    let m=s.settings.keyboard;
+    AssertEq(s.settings.page,"Keyboard");
+    Assert(m.source.keyboard && m.source.flat==(s.p.demo=="demo2d"));
+    AssertEq(m.values.Len(),50);
+    AssertEq(m.values.Get(0),a);AssertEq(m.values.Get(9),j);AssertEq(m.values.Get(10),k);
+    AssertEq(m.values.Get(45),1);AssertEq(m.values.Get(48),8);
+    if(m.source.flat){
+        Assert(m.values.Get(26)==16 && m.values.Get(38)==64 && m.values.Get(49)==0);
+    }else{
+        Assert(m.values.Get(26)==0 && m.values.Get(38)==0 && m.values.Get(49)==64);
+    }
+    Assert(!s.settings.pad.changed && !s.settings.pad.conflict);
+}
+fn KeyboardWorkflow(s:editor.State,v:gui.Ui,out:string,mode:string){
+    let file="keyboard.settings.json";
+    Key(s,v,188,CTRL);
+    AssertEq(s.settings.page,"Player");
+    Control(s,v,"prefs:Keyboard");
+    let m=s.settings.keyboard;
+    Assert(m.index==0 && !m.changed && !m.conflict);
+    if(mode=="reopen"){
+        Assert(s.zh);
+        KeyboardMasks(s,0,1,18);
+        Control(s,v,"pad:locate");Key(s,v,75,0);
+        AssertEq(m.selected,10);Capture(s,v,out,"reopen-zh");
+        Control(s,v,"pad:search");
+        // WM_CHAR: 小键盘
+        Send(s,v,258,0x5c0f,1,0);Send(s,v,258,0x952e,1,0);Send(s,v,258,0x76d8,1,0);
+        AssertEq(m.search.index.Len(),10);
+        Control(s,v,"pad:control:Numpad3");
+        AssertEq(m.selected,38);Capture(s,v,out,"numpad-zh");
+        Key(s,v,27,0);KeyboardMasks(s,0,1,18);
+        Key(s,v,27,0);AssertEq(s.settings.page,"");
+        return;
+    }
+    Assert(mode=="edit" && !s.zh && !host.Exists(s.p.root+"/"+file));
+    KeyboardMasks(s,1,0,0);
+    Capture(s,v,out,"defaults");
+    Scroll(s,v,-120);
+    Assert(m.search.first==3 && m.selected==0 && Hit(v,"pad:control:KeyA")<0);
+    Scroll(s,v,120);
+    Key(s,v,35,0);
+    Assert(m.selected==49 && Hit(v,"pad:control:Space")>=0 && Hit(v,"pad:control:KeyA")<0);
+    Key(s,v,36,0);AssertEq(m.selected,0);
+    Control(s,v,"pad:search");
+    Send(s,v,258,100,1,0);Send(s,v,258,105,1,0);Send(s,v,258,103,1,0);
+    Assert(m.search.index.Len()==10 && Hit(v,"pad:control:Digit1")>=0);
+    Capture(s,v,out,"search");
+    Control(s,v,"pad:locate");
+    Key(s,v,82,0);
+    Assert(m.locating && m.message=="unsupported" && !m.changed);
+    Capture(s,v,out,"reserved");
+    Key(s,v,27,0);Assert(!m.locating && m.search.query=="dig");
+    Control(s,v,"pad:locate");Key(s,v,65,0);
+    Assert(m.selected==0 && m.search.query=="" && !m.changed);
+    Control(s,v,"pad:clear");KeyboardMasks(s,0,0,0);
+    Control(s,v,"pad:default");KeyboardMasks(s,1,0,0);
+    Control(s,v,"prefs:Gamepad");
+    Assert(s.settings.page=="Gamepad" && Hit(v,"pad:locate")<0);
+    Assert(!host.Exists(s.p.root+"/"+file));
+    Control(s,v,"prefs:Keyboard");
+    Control(s,v,"pad:swap");Control(s,v,"pad:locate");
+    Capture(s,v,out,"swap");
+    Key(s,v,74,0);KeyboardMasks(s,0,1,0);
+    Key(s,v,90,CTRL);KeyboardMasks(s,1,0,0);
+    Key(s,v,89,CTRL);KeyboardMasks(s,0,1,0);
+    Control(s,v,"prefs:Gamepad");KeyboardMasks(s,0,1,0);
+    Key(s,v,27,0);KeyboardMasks(s,0,1,0);
+    Control(s,v,"prefs:Close");KeyboardMasks(s,0,1,0);
+    Assert(editor.Busy(s) && !host.Exists(s.p.root+"/"+file));
+    Capture(s,v,out,"blocked");
+    Control(s,v,"pad:save");Assert(!s.settings.keyboard.changed);
+    let saved=project.Read(file);Assert(saved!="");
+    Control(s,v,"pad:locate");Key(s,v,75,0);
+    Control(s,v,"pad:bit:2");KeyboardMasks(s,0,1,2);
+    // Simulate a concurrent author in this marked disposable project only.
+    let other="\{\"format\":\"be.keyboard/1\",\"KeyK\":7\}";
+    let result=Sys.FsWriteTextAtomic(file,other);
+    Assert(Json.AsBool(Json.Get(result,"ok")));
+    Key(s,v,83,CTRL);KeyboardMasks(s,0,1,2);
+    Assert(s.settings.keyboard.conflict && project.Read(file)==other);
+    Capture(s,v,out,"conflict");
+    Control(s,v,"pad:reload");Assert(s.settings.keyboard.confirm);
+    Control(s,v,"pad:reload");KeyboardMasks(s,1,0,7);
+    Control(s,v,"pad:reset");KeyboardMasks(s,1,0,0);
+    Control(s,v,"pad:undo");KeyboardMasks(s,1,0,7);
+    Control(s,v,"pad:redo");KeyboardMasks(s,1,0,0);
+    Key(s,v,36,0);Control(s,v,"pad:swap");Control(s,v,"pad:locate");Key(s,v,74,0);
+    Control(s,v,"pad:locate");Key(s,v,75,0);
+    Assert(Hit(v,"pad:bit:128")<0);
+    Control(s,v,"pad:bit:2");Control(s,v,"pad:bit:16");
+    KeyboardMasks(s,0,1,18);
+    AssertEq(project.Read(file),other);
+    Capture(s,v,out,"draft");
+    Key(s,v,83,CTRL);KeyboardMasks(s,0,1,18);
+    Assert(!editor.Busy(s) && !s.settings.keyboard.conflict && project.Read(file)!=saved);
+    Capture(s,v,out,"saved");
+    Key(s,v,27,0);AssertEq(s.settings.page,"");
+    Control(s,v,"Language");Assert(s.zh);
+    Io.Println("PASS keyboard lookup, search, swap, independent history, conflict and save");
+}
+fn Unchanged(d:project.Document,original:string){
+    Assert(!project.Dirty(d) && !d.conflict && d.index==0 && d.history.Len()==1);
+    AssertEq(d.text,original);AssertEq(d.history.Get(0),original);
+}
+fn main(){
+    let args=host.Args();
+    Assert(args.Len()==4 && host.Safe(args.Get(0)+"/.editor-disposable"));
+    let p=project.Open(args.Get(0),args.Get(1));
+    let marker=project.Read(".editor-disposable");
+    Assert(marker=="pad-ui" || marker=="keyboard-ui");
+    var device="Gamepad";
+    if(marker=="keyboard-ui"){device="Keyboard";}
+    let out=args.Get(2);let mode=args.Get(3);
+    let v=desktop.Window("BlackEngine Editor / "+device+" QA",false);
+    Assert(gui.typeface(v,"BlackEngine Sans"));
+    let s=editor.Model(p);
+    let scene=p.scene.text;let game=p.game.text;let player=p.player.text;
+    editor.ProjectView(s);editor.Poll(v);editor.Draw(s,v);
+    Assert(p.gameplay && !s.game && !editor.Busy(s));
+    if(device=="Keyboard"){KeyboardWorkflow(s,v,out,mode);}
+    else if(mode=="edit"){
+        OpenPanel(s,v);
+        Assert(!s.zh);
+        Navigate(s,v,out);
+        OpenPanel(s,v);
+        History(s,v,out);
+        Conflict(s,v,out);
+        Remap(s,v,out);
+        Control(s,v,"Language");Assert(s.zh);
+    }else{
+        OpenPanel(s,v);
+        AssertEq(mode,"reopen");
+        Assert(s.zh);
+        Masks(s,0,64,18);
+        Assert(s.settings.pad.index==0 && !s.settings.pad.changed && s.settings.pad.history.Len()==1);
+        Capture(s,v,out,"reopen-zh");
+        Control(s,v,"pad:search");
+        // WM_CHAR: 扳机
+        Send(s,v,258,0x6273,1,0);Send(s,v,258,0x673a,1,0);
+        Assert(Hit(v,"pad:control:lt")>=0 && Hit(v,"pad:control:south")<0);
+        Control(s,v,"pad:control:rt");
+        AssertEq(s.settings.pad.selected,11);
+        Capture(s,v,out,"rt-zh");
+        Key(s,v,27,0);Masks(s,0,64,18);
+        Key(s,v,27,0);AssertEq(s.settings.page,"");
+    }
+    Unchanged(p.scene,scene);Unchanged(p.game,game);AssertEq(p.player.text,player);
+    Idle(s,v);editor.Shutdown(s);gui.shutdown(v);
+    Io.Println(device+" HWND PASS "+mode);
+}

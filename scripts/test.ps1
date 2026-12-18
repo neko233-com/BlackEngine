@@ -136,7 +136,7 @@ try {
                 # Independently compare new renderer outputs with known frames.
                 foreach ($shot in 'engine-frame','urp-full','urp-minimum') {
                     if ($selected.Count) {
-                        $owner = if ($shot -eq 'engine-frame') { 'engine_frame.test.wang' } else { 'urp_pipeline.test.wang' }
+                        $owner = if ($shot -eq 'engine-frame') { 'EngineFrame.test.wang' } else { 'UrpPipeline.test.wang' }
                         if (!$selected.Contains($owner)) { continue }
                     }
                     $expected = Get-FileHash -LiteralPath "tests/fixtures/visual/$shot.png"
@@ -159,7 +159,7 @@ try {
         # Run this after both suites so missing demo toolchain capabilities
         # cannot prevent the engine tests from reporting their own results.
         & "$PSScriptRoot/prepare-shots.ps1" -ProjectRoot $suiteDir.FullName -TimeoutSeconds $TimeoutSeconds
-        Invoke-BeProcess $wang @('run','src/tools/verify_shots.wang') $TimeoutSeconds
+        Invoke-BeProcess $wang @('run','src/tools/VerifyShots.wang') $TimeoutSeconds
     }
     if ($failed -ne 0) { throw "$failed gate(s) failed" }
     if ($SkipNative) { "interpreter passed, native not requested" }

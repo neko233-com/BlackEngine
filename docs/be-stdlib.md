@@ -3,7 +3,7 @@
 一个 import 拿到引擎高频能力。纯 Wang，无 host FFI，无顶层 `var`，AOT 安全。
 
 ```wang
-import "../src/lib/be_stdlib.wang" as be;   // 路径按当前文件目录解析
+import "../src/lib/BeStdlib.wang" as be;   // 路径按当前文件目录解析
 
 @version("1")                                // 必须在所有 import 之后
 
@@ -14,7 +14,7 @@ fn step(state: State, dt: float64) {
 }
 ```
 
-文件：`src/lib/be_stdlib.wang`（实现）、`tests/be_stdlib.test.wang`（12 用例）、本文（边界与证据）。
+文件：`src/lib/BeStdlib.wang`（实现）、`tests/BeStdlib.test.wang`（12 用例）、本文（边界与证据）。
 
 ## 1. 能力面
 
@@ -22,11 +22,11 @@ fn step(state: State, dt: float64) {
 
 | 组 | 代表 API | 来源 |
 |---|---|---|
-| 数学 | `MathV3*` / `MathMat4*` / `MathClamp` / `MathLerp` / `MathRad` / `MathSaturate` / `MathSmoothstep` / `MathIClamp` / `MathIAbs` / `MathIMin` / `MathIMax` | **包装** `src/core/bmath.wang`（签名冻结于 `docs/interface-lock.md §4.1`）+ `math.*` 内建；`Smoothstep`/`Saturate` 为新建 |
+| 数学 | `MathV3*` / `MathMat4*` / `MathClamp` / `MathLerp` / `MathRad` / `MathSaturate` / `MathSmoothstep` / `MathIClamp` / `MathIAbs` / `MathIMin` / `MathIMax` | **包装** `src/core/Bmath.wang`（签名冻结于 `docs/interface-lock.md §4.1`）+ `math.*` 内建；`Smoothstep`/`Saturate` 为新建 |
 | 集合 | `CollSortI64` / `CollSortString` / `CollUniqueSortedI64` / `CollMapKeysSortedI64` / `CollMapKeysSortedString` / `CollScaleI64` / `CollClampF64` / `CollMapI64ToString` / `CollCountAboveI64` | **新建**。Wang 内建只有 `List.where/map`，没有稳定排序/去重；这里用插入排序 + 显式 `out` scratch |
 | 格式化 | `FmtI64` / `FmtHexI64` / `FmtFixed` / `FmtFloat` / `FmtPadLeft` / `FmtVec3` | **新建**。无内建格式化；`FmtFixed` 用整数定点渲染，避开 `ToString(float64)` 的后端差异（解释器给 `1.0`，native 给 `1`） |
 | 序列化 | `SerObject` / `SerArray` / `SerPut*` / `SerPush*` / `SerParse` / `SerDump` / `SerGet*` / `SerLen` / `SerKeys` / `SerToJson` / `SerFromJson` | **新建** YAML 子集读写器 + **包装** `json.*` 值构造/取值。内建 `yaml.*` 未作为主路径（见 §3） |
-| 确定性随机 | `RngNew` / `RngNext` / `RngNextFast` / `RngInt` / `RngFloat` | **新建**。xorshift32（算术移位 + `core/png.wang` 的 `xor32`）与 Park-Miller LCG，状态显式传入 |
+| 确定性随机 | `RngNew` / `RngNext` / `RngNextFast` / `RngInt` / `RngFloat` | **新建**。xorshift32（算术移位 + `core/Png.wang` 的 `xor32`）与 Park-Miller LCG，状态显式传入 |
 | 固定时钟 | `ClockNew` / `ClockNow` / `ClockAdvance` / `ClockNext` | **新建**。只读写注入的 `Clock.t`，不调用 `Time.NowMs` / `os.*` |
 | 日志 | `LogTrace/Debug/Info/Warn/Error` / `LogSetAppender` / `LogSetFormat` / `LogSetClock` | **包装** `log.*`。Wang 无用户变参函数，故 `{}` 占位用转义字面 `be \{\}` 包装单字符串消息 |
 | 路径与 ID | `PathJoin` / `PathBase` / `PathExt` / `IdNew` / `IdNext` | **新建**。纯字符串处理 + 显式 `IdGen.counter` |
@@ -61,7 +61,7 @@ fn step(state: State, dt: float64) {
 
 ## 4. 边界与状态
 
-**包装既有能力**：`Math*` → `bmath.wang` + `math.*`；`Log*` → `log.*`；`SerPut/Get/*` → `json.*` 构造器/取值器；`CollSortI64`、`RngNext` 内部的 XOR → `png.xor32`。
+**包装既有能力**：`Math*` → `Bmath.wang` + `math.*`；`Log*` → `log.*`；`SerPut/Get/*` → `json.*` 构造器/取值器；`CollSortI64`、`RngNext` 内部的 XOR → `png.xor32`。
 
 **新建**：集合助手（排序/去重/批量变换/yaml 读写器）、格式化、xorshift/LCG、固定时钟、路径/ID、bench。
 
@@ -88,13 +88,13 @@ fn step(state: State, dt: float64) {
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\lib\be_stdlib.wang
+& $w check src\lib\BeStdlib.wang
 # ok: 3 module(s), 153 function(s), 11 struct(s)
 
-& $w test tests\be_stdlib.test.wang -j 1
+& $w test tests\BeStdlib.test.wang -j 1
 # running 12 test(s) ... result: 12 passed, 0 skipped, 0 failed, 12 total
 
-& $w test tests\be_stdlib.test.wang -j 1 --native
+& $w test tests\BeStdlib.test.wang -j 1 --native
 # native: 12 passed, 0 failed, 0 unsupported, 1 file(s)
 ```
 

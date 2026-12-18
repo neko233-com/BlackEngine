@@ -7,7 +7,7 @@ $root=(Get-Item -LiteralPath "$tools/..").FullName
 $project="$root/build/windows/gameplay/variant-$([guid]::NewGuid().ToString('N'))/自定义 3D"
 [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($project))
 & "$tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $project
-$source="$project/src/demo3d.wang"
+$source="$project/src/Demo3d.wang"
 $original=[IO.File]::ReadAllText($source)
 $edited=$original.Replace('x: 2.2, y: 0.55','x: -2.5, y: 0.55')
 if ($edited -ceq $original) { throw 'Template no longer has the reference target' }

@@ -97,7 +97,7 @@ pwsh -NoProfile -File web/build-reload.ps1 -Project build/islands -Profile islan
 node web/serve-reload.mjs islands-dev
 ```
 
-在 Edge 打开打印的 `http://127.0.0.1:端口/`，不要关掉这个前台服务器。先移动和拾取，再修改自己工程的玩法函数体。例如在 3D 工程的 `src/demo3d.wang` 改水平移动系数。另一个终端使用同一工具链：
+在 Edge 打开打印的 `http://127.0.0.1:端口/`，不要关掉这个前台服务器。先移动和拾取，再修改自己工程的玩法函数体。例如在 3D 工程的 `src/Demo3d.wang` 改水平移动系数。另一个终端使用同一工具链：
 
 ```powershell
 pwsh -NoProfile -File web/build-reload.ps1 -Project build/islands -Profile islands-dev -Generation 1
@@ -320,7 +320,7 @@ node ./web/verify-published-graph.mjs $dir
 
 ## 实测及边界
 
-仅图元路径的 `web/player.wang` 在浏览器启动时通过 Web 专用 WASM 执行共享的 `src/player_geometry.wang`，从 `src/player_scene.wang` 输出相机矩阵、光照与带法线、颜色、旋转中心的真实几何数据。宿主创建 WebGPU 设备和深度缓冲，由 `player.wgsl` 做旋转、投影、Lambert 着色；每帧只更新 uniform 并提交一次绘制，不逐像素调用解释器。无行为表时点击画布或按空格暂停/恢复，减弱动态效果偏好下初始暂停。无 WebGPU 明确报错，不用软件截图冒充。该通路不是通用的 Wang `graphics/webgpu.wang` 设备绑定；后者仍未链接。
+仅图元路径的 `web/Player.wang` 在浏览器启动时通过 Web 专用 WASM 执行共享的 `src/PlayerGeometry.wang`，从 `src/PlayerScene.wang` 输出相机矩阵、光照与带法线、颜色、旋转中心的真实几何数据。宿主创建 WebGPU 设备和深度缓冲，由 `player.wgsl` 做旋转、投影、Lambert 着色；每帧只更新 uniform 并提交一次绘制，不逐像素调用解释器。无行为表时点击画布或按空格暂停/恢复，减弱动态效果偏好下初始暂停。无 WebGPU 明确报错，不用软件截图冒充。该通路不是通用的 Wang `graphics/Webgpu.wang` 设备绑定；后者仍未链接。
 
 行为基线通过统一入口构建 14 模块，32 个三角形（12 个旋转），4 种颜色，8×8×2 内置数组、两条音效和 3 个行为状态。无头 Edge 158.0.4370.61，NVIDIA Blackwell，非 fallback；1280×720 首尾 2995.9 ms 记录 719 次 GPUQueue.submit，即 239.7 次提交/秒，**不是物理屏幕 FPS 或 GPU 完成时间**。浏览器回归在本机通过：
 
@@ -333,7 +333,7 @@ node ./web/verify-published-graph.mjs $dir
 | Web Audio | 内置两条音效分别为 5952、7296 帧。测试用例给每个声部插入零增益输出，未改系统音量；换库后 AnalyserNode 在静音前同时测得旧声部峰值 0.0625、0.03125 和新声部 0.125，旧声部自然结束。覆盖 8 声部限制、pagehide 事件、设备异常、越界/重复 ID、截断、坏摘要和离线恢复。见 `build/web/web-audio.json`；这不是扬声器实听验证 |
 | 行为输入与 GPU 回读 | 真实点击进入 20、右键进入 30、120 tick 超时恢复 10，空格回到 20。主包 v1 → 夜间 v2 仅传 `97aab011…` 一个场景块；相位均为 6°，着色 34D399 → A855F7，抬升 0.35 → 0.70，其他三处静态样点不变。本次整帧 SHA-256 前八位 63107af0 → 2a9a40db（输入时点影响相位和摘要）。见 `build/web/behavior/webgpu-behavior.json`、`webgpu-behavior-{main,night,cold}.png` |
 | 行为事务与离线 | 11 组已签坏表或空几何、注入 GPU 分配失败，均保留 v2 旧帧。更新源离线重启恢复夜间初态 30、相位 0；减弱动态效果时按 2 仍进入 20。删除当前 ID、改变 key 分别重置到 30、10。独立 BE2 v3 在 BE1/3/5 更新时保留状态 20，拒绝非法目标 v4，回到 10 后使用新 BE1 颜色 010203。见 `build/web/webgpu-behavior-independent.json` |
-| 行为一致性 | Web 执行的完整 BE2 与烘焙结果逐字节相同，主场景 SHA-256 前八位 63ab52d4。真实发布工具签发 v2，main 和 night 各拉取 4 块，断开更新源重启均恢复，见 `build/web/behavior/webgpu-graph-published.json`。Node 全部 14/14，其中行为 6 项；`tests/player_behavior.test.wang` 解释器、原生各 4/4，覆盖共享整数向量 |
+| 行为一致性 | Web 执行的完整 BE2 与烘焙结果逐字节相同，主场景 SHA-256 前八位 63ab52d4。真实发布工具签发 v2，main 和 night 各拉取 4 块，断开更新源重启均恢复，见 `build/web/behavior/webgpu-graph-published.json`。Node 全部 14/14，其中行为 6 项；`tests/PlayerBehavior.test.wang` 解释器、原生各 4/4，覆盖共享整数向量 |
 | BTX2 选择性切换 | BE4 主包 v1 → 夜间 v2 只传一个贴图块。以纯黑/纯白第二层的 GPU 全帧差分作覆盖掩码：22352 个像素变化，全部位于第二层覆盖的 22352 个像素内，掩码外 0。峰顶 RGB 164/79/23 → 31/165/58；主方块、小方块和地面样点不变。整帧 SHA256 前八位 0f5bf9a8 → f50aa5e3，断开更新源重启仍是 f50aa5e3。见 `build/web/layers/webgpu-layers.json`、`webgpu-embedded.png`、`webgpu-layers-night.png` |
 | BTX2 失败与边界 | 9 组签名坏包，包括合法单层图搭配二层场景（BPK1、BPK2）、三角形绑定不一致、保留码、层数/尺寸/长度错误。均保留旧画面且未增加上传次数。故意写入签名有效但配对不符的离线记录，重启拒绝，改用内置值；v4 恢复。另验证第 64 层采样、spin 与 tint 独立、每次提交仅一次 draw、启动拒绝内置缺层或独立源。Node 边界用例含 262 个合法码、总像素上限。经典包另验 BE3 动态装入 64 层后 BE2 仍拒多层场景 |
 | BTX2 真实发布 | 用发布工具签发 `layers.graph.json` v2，实际构建主包和夜间包，加载各自所选的四块资源，重启断开更新源后两包画面均与联网时一致。见 `build/web/layers/webgpu-graph-published.json` 和 `webgpu-published-{main,night}.png` |
@@ -351,7 +351,7 @@ node ./web/verify-published-graph.mjs $dir
 | 发布脚本互操作 | 另以 `tools/cook-scene.ps1`、`tools/cook-texture.ps1` 生成场景和纹理，`tools/publish-player.ps1` 签发 BE5 v41、BE3 v9（8×8）、BE2 v13 及 BE1 v42（颜色 27B7FE），本地 HTTP 服务及带公钥的 HTML 包直接验收，见 `build/web/webgpu-published.png` |
 | 错误分支 | 摘要、长度、签名、末尾换行、版本越界、旧版本和更新源断网均保留 v2 像素；注入断网预期出现 ERR_INTERNET_DISCONNECTED；缓存损坏能阻止降级、恢复可信数据。禁用 navigator.gpu 出现可见错误 |
 
-`tests/player_geometry.test.wang` 解释器 2/2。Wang 补齐 Cranelift 数学函数后 `--native` 也通过 2/2。另用 MSVC + Windows SDK NuGet 运行 `wang build-cpp web/player.wang --mode app --no-plugins`，1077 个浮点数和格式头与解释器 stdout 逐字节相同。
+`tests/PlayerGeometry.test.wang` 解释器 2/2。Wang 补齐 Cranelift 数学函数后 `--native` 也通过 2/2。另用 MSVC + Windows SDK NuGet 运行 `wang build-cpp web/Player.wang --mode app --no-plugins`，1077 个浮点数和格式头与解释器 stdout 逐字节相同。
 
 以下为旧版离线清单探针记录，**不是**上述玩家的验收方式。旧探针仍用于原始 Wang playground 包。
 
@@ -359,8 +359,8 @@ node ./web/verify-published-graph.mjs $dir
 
 | 文件 | 作用 |
 |---|---|
-| `src/webgpu/webgpu_probe.wang` | 纯 Wang，产出确定性 web 验证清单文本；零全局可变状态 |
-| `tests/webgpu_probe.test.wang` | 解释器 + native 双套件契约测试 |
+| `src/webgpu/WebgpuProbe.wang` | 纯 Wang，产出确定性 web 验证清单文本；零全局可变状态 |
+| `tests/WebgpuProbe.test.wang` | 解释器 + native 双套件契约测试 |
 | `web/validate.mjs` | Node 脚本：离线查三件套 + bundle 结构 + wasm 魔数；浏览器可用时查 WebGPU，不可用 SKIP |
 | `docs/webgpu-web-validation.md` | 本文件 |
 
@@ -385,19 +385,19 @@ node ./web/verify-published-graph.mjs $dir
 
 - 上游 `crates/wang-wasm/src/lib.rs` 只声明 `wang_host_print(ptr, len, is_err)` 与 `wang_host_now_ms()` 两个 import。**没有** `navigator.gpu` / `requestAdapter` / `requestDevice` / `GPUDevice` / `GPUCanvasContext` 任何绑定。
 - 上游 README：`wangui` 是独立 Rust crate；Wang 的 wgpu/WebGPU 层标 `[planned]`。
-- BlackEngine 侧 `src/graphics/webgpu.wang`：`linked() == false`，`open_error() == graphics: backend "webgpu" not available in this build`，`host_gpu_bridge_missing()` 写明 `wasm host has no GPU bridge (has_gpu=false)`。
-- `src/platform/backend_web.wang` 标 `[partial]`；`docs/web.md`、`docs/platforms.md` 同为 `[blocked]`。
+- BlackEngine 侧 `src/graphics/Webgpu.wang`：`linked() == false`，`open_error() == graphics: backend "webgpu" not available in this build`，`host_gpu_bridge_missing()` 写明 `wasm host has no GPU bridge (has_gpu=false)`。
+- `src/platform/BackendWeb.wang` 标 `[partial]`；`docs/web.md`、`docs/platforms.md` 同为 `[blocked]`。
 - 全仓 `Select-String` 搜 `WebGPU|webgpu|navigator.gpu|requestAdapter|GPUDevice|GPUCanvasContext`：命中均为文档/后端状态文本，无任何宿主 GPU 桥实现。
 
 结论：浏览器侧 WebGPU 能力只能由 `web/validate.mjs` 在 JS 里探测；Wang 程序本身不能申请 adapter/device。清单里的 `gpu=` 行是**待检查项**，不是"GPU 可用"声明。
 
 ### 2.3 仓库现状
 
-BlackEngine 原先无 `web/` 目录、无 JS 文件（新增 `web/validate.mjs` 后才有）。已有 `src/web/web_smoke.mjs`（Node 无浏览器冒烟）和 `src/web/demo_web.wang`（软件单帧 wasm 入口），本次未改动。
+BlackEngine 原先无 `web/` 目录、无 JS 文件（新增 `web/validate.mjs` 后才有）。已有 `src/web/web_smoke.mjs`（Node 无浏览器冒烟）和 `src/web/DemoWeb.wang`（软件单帧 wasm 入口），本次未改动。
 
 ## 3. 清单格式与契约
 
-`wang run src/webgpu/webgpu_probe.wang` 输出（LF，末行一个换行，共 410 字节）：
+`wang run src/webgpu/WebgpuProbe.wang` 输出（LF，末行一个换行，共 410 字节）：
 
 ```
 BE-WEBGPU-CHECKLIST=1
@@ -431,11 +431,11 @@ Wang 编译器：`C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug
 ### 4.1 静态检查 / 双测试
 
 ```
-& $w check src\webgpu\webgpu_probe.wang
+& $w check src\webgpu\WebgpuProbe.wang
 exit=0
 ok: 1 module(s), 5 function(s), 1 struct(s)
 
-& $w test tests\webgpu_probe.test.wang -j 1
+& $w test tests\WebgpuProbe.test.wang -j 1
 exit=0
 running 6 test(s) with 1 thread(s)
 test checklist_file_contract ... ok (0 ms)
@@ -447,7 +447,7 @@ test no_global_mutable_state ... ok (0 ms)
 
 result: 6 passed, 0 skipped, 0 failed, 6 total
 
-& $w test tests\webgpu_probe.test.wang --native -j 1
+& $w test tests\WebgpuProbe.test.wang --native -j 1
 exit=0
 native: 6 passed, 0 failed, 0 unsupported, 1 file(s)
 
@@ -497,7 +497,7 @@ exit=1
 ## 5. 旧版探针的未验证 / 阻塞 / 计划（历史记录）
 
 - **浏览器真机 WebGPU：未验证。** 本机 `node` v24.19.0；`playwright` / `playwright-core` / `puppeteer` 动态 import 全部 `ERR_MODULE_NOT_FOUND`。`validate.mjs` 走 SKIP 路径，不伪造 PASS/FAIL。OpenCode 内置 browser 工具可用，但本次未启动本地 HTTP 服务并用真浏览器跑 wasm 页面，故不宣称已验证。
-- **真 WebGPU 后端（adapter/device/swapchain/WGSL 提交）：[blocked]** 缺 Wang 运行时 GPU 桥；`backend_web.wang` 为 `[partial]`，`graphics/webgpu.wang` 显式 `linked() == false`。属上游 + 引擎侧后续工作，不在本文件范围。
+- **真 WebGPU 后端（adapter/device/swapchain/WGSL 提交）：[blocked]** 缺 Wang 运行时 GPU 桥；`BackendWeb.wang` 为 `[partial]`，`graphics/Webgpu.wang` 显式 `linked() == false`。属上游 + 引擎侧后续工作，不在本文件范围。
 - **canvas present / 输入事件：[blocked]** 同因宿主桥缺失（见 `docs/web.md` §8）。
 - **wasm 实时动画 / 640×360：[blocked]** 解释器性能预算不足（历史实测 320×180 端到端 17.42 s，见 `docs/web.md` §6）；本任务只做离线清单校验，未跑渲染帧。
 - **`feature=` 项语义：** 报告 adapter 是否暴露该可选 feature；缺失记 SKIP 而非 FAIL，避免把可选能力误判为错误。
@@ -508,16 +508,16 @@ exit=1
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 $out = "$env:TEMP\opencode\be-webgpu-validate"
 
-& $w run src\webgpu\webgpu_probe.wang                       # 看清单
-& $w check src\webgpu\webgpu_probe.wang
-& $w test tests\webgpu_probe.test.wang -j 1
-& $w test tests\webgpu_probe.test.wang --native -j 1
+& $w run src\webgpu\WebgpuProbe.wang                       # 看清单
+& $w check src\webgpu\WebgpuProbe.wang
+& $w test tests\WebgpuProbe.test.wang -j 1
+& $w test tests\WebgpuProbe.test.wang --native -j 1
 node --check web\validate.mjs
 
 & $w build "C:\Users\14170\Desktop\Code\neko233-Projects\wang\examples\hello.wang" --target wasm -o $out
 # 把 wang run 的 stdout 落为 $out\web-checklist.txt（须原始字节，避免 PowerShell UTF-16 重定向）
 & $w build "C:\Users\14170\Desktop\Code\neko233-Projects\wang\examples\hello.wang" --target wasm -o $out
-node -e "const {execFileSync}=require('node:child_process');const fs=require('node:fs');fs.writeFileSync(process.argv[1],execFileSync(process.argv[2],['run','src/webgpu/webgpu_probe.wang']))" "$out\web-checklist.txt" "$w"
+node -e "const {execFileSync}=require('node:child_process');const fs=require('node:fs');fs.writeFileSync(process.argv[1],execFileSync(process.argv[2],['run','src/webgpu/WebgpuProbe.wang']))" "$out\web-checklist.txt" "$w"
 node web\validate.mjs $out "$out\web-checklist.txt"
 node web\validate.mjs $out "$out\missing.txt"              # 内置默认值路径
 ```

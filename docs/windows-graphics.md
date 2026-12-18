@@ -44,8 +44,8 @@ pwsh -NoProfile -File tools/windows/test-graphics.ps1 -Hardware
 
 
 - [策略入口](../tools/windows/graphics.ps1)把 API 名、版本、能力级别、输出表面和操作分开。auto 仅选择发布通路；显式 dx12 与 d3d12 指向同一实现。未注册的 dx13 和跨平台误选均在暂存之前拒绝。项目数据不决定脚本路径。
-- [静态帧](../tools/d3d12/scene.wang)直接读取原 BE2 二进制。用 CPU 做 VP 投影、宽高比和齐次裁剪，跳过行为头；GPU 做三角形光栅、深度及颜色插值。固定 240×180 RGBA8、D32_FLOAT、1024 字节行跨度。只显示静态几何基础色，不执行 actor 位移、贴图采样、灯光或动画，不能代替美术验收。
-- [设备](../tools/d3d12/probe.wang)通过 DXGI 选择首个满足要求的非远程非软件适配器，要求 feature level 12_0。直接调用系统 d3dcompiler_47.dll 编译固定的测试着色器；没有给 Wang Shader 加 HLSL/DXIL 后端。使用独立命令列表、资源屏障、5 秒 fence、GPU 回读及进程超时。每次单帧诊断重建资源，不是循环渲染的性能数据。
+- [静态帧](../tools/d3d12/Scene.wang)直接读取原 BE2 二进制。用 CPU 做 VP 投影、宽高比和齐次裁剪，跳过行为头；GPU 做三角形光栅、深度及颜色插值。固定 240×180 RGBA8、D32_FLOAT、1024 字节行跨度。只显示静态几何基础色，不执行 actor 位移、贴图采样、灯光或动画，不能代替美术验收。
+- [设备](../tools/d3d12/Probe.wang)通过 DXGI 选择首个满足要求的非远程非软件适配器，要求 feature level 12_0。直接调用系统 d3dcompiler_47.dll 编译固定的测试着色器；没有给 Wang Shader 加 HLSL/DXIL 后端。使用独立命令列表、资源屏障、5 秒 fence、GPU 回读及进程超时。每次单帧诊断重建资源，不是循环渲染的性能数据。
 
 ## 后续升级约束
 

@@ -1,15 +1,15 @@
 # 实时语音的按键讲话和逐人控制
 
-[voice_controls.wang](../src/audio/voice_controls.wang) 管理同一条 [Duplex](audio-duplex.md) 上的本地麦克风和远端玩家。它处理 48 kHz 单声道 PCM16，复用现有混音器。设备权限、采集、编解码、身份认证和网络传输由宿主负责。加入房间不会打开麦克风。
+[VoiceControls.wang](../src/audio/VoiceControls.wang) 管理同一条 [Duplex](audio-duplex.md) 上的本地麦克风和远端玩家。它处理 48 kHz 单声道 PCM16，复用现有混音器。设备权限、采集、编解码、身份认证和网络传输由宿主负责。加入房间不会打开麦克风。
 
 ## 最小示例
 
 以下代码使用合成样本，导入路径相对于 `src/tools/`。本地玩家 11 按键发言，玩家 22 的声音按一半音量播放。立体声输出中不包含本机麦克风，待发送的单声道数据中不包含远端声音。
 
 ```wang
-import "../audio/audio_system.wang" as audio;
-import "../audio/duplex.wang" as duplex;
-import "../audio/voice_controls.wang" as voice;
+import "../audio/AudioSystem.wang" as audio;
+import "../audio/Duplex.wang" as duplex;
+import "../audio/VoiceControls.wang" as voice;
 @version("1")
 
 fn main(){
@@ -63,7 +63,7 @@ fn main(){
 
 1. 采集一块数据时记下句柄 `h` 和当时的 `epoch(r,h)`。0 表示不可写。每次新发言窗口都产生新编号。不要在异步回调到达或旧数据出队时补填最新编号。
 2. 顺序输入调用 `write(r,h,grant,sequence,pcm)`。同一授权窗口内使用严格递增的正整数序号，允许跳号。过期句柄、旧授权、重复或倒序数据、空块和超容量块返回 -1，累计到 `r.rejected`。音轨静音时底层可返回 0。
-3. 远端需要乱序处理时，使用 [voice_session.wang](../src/audio/voice_session.wang) 的 `create`、`join`、`receive`、`mix`、`leave` 和 `dispose`。控制事件传入 `session.room`。用 `remote(r,owner)` 查询远端句柄，`valid(r,h,grant)` 校验远端授权，不推进序号。会话在接收和混音时复核授权，分离旧的[抖动队列](../src/audio/voice_queue.wang)，对新授权重新建队。同一路只选择一种输入路径。
+3. 远端需要乱序处理时，使用 [VoiceSession.wang](../src/audio/VoiceSession.wang) 的 `create`、`join`、`receive`、`mix`、`leave` 和 `dispose`。控制事件传入 `session.room`。用 `remote(r,owner)` 查询远端句柄，`valid(r,h,grant)` 校验远端授权，不推进序号。会话在接收和混音时复核授权，分离旧的[抖动队列](../src/audio/VoiceQueue.wang)，对新授权重新建队。同一路只选择一种输入路径。
 4. 使用 `mix(r,system,frames)` 推进音频。返回值是混音器复用的交错小端立体声字节列表。成功时 `r.block` 加一。失败时返回空列表，并使上一次待发送结果失效。
 5. 在下一次混音前调用 `take(r,h,grant,block,out)`，每个本机句柄每块最多成功一次。仅发送返回 `true` 的内容。失败时会清空调用方提供的列表，远端声音、静音块和过期块均不可取。每个发送端应使用自己的输出列表，不能与混音器的列表共用。
 
@@ -76,6 +76,6 @@ fn main(){
 ```powershell
 . ./scripts/guard.ps1
 $wang = Get-Wang
-Invoke-BeProcess $wang @('test','tests/voice_controls.test.wang','-j','1') 120
-Invoke-BeProcess $wang @('test','tests/voice_controls.test.wang','-j','1','--native') 300
+Invoke-BeProcess $wang @('test','tests/VoiceControls.test.wang','-j','1') 120
+Invoke-BeProcess $wang @('test','tests/VoiceControls.test.wang','-j','1','--native') 300
 ```

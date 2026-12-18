@@ -1,13 +1,13 @@
 # 面板设计器的草稿模型
 
-[panel_draft.wang](../src/panel_draft.wang) 管理一份内存草稿，使用[项目数据面板](panel-manifest.md)里的 BEPANEL1 格式。所有编辑都交给运行时使用的 [panel_manifest.wang](../src/panel_manifest.wang) 验证。模型没有 GUI、文件系统、脚本执行或剪贴板依赖。
+[PanelDraft.wang](../src/PanelDraft.wang) 管理一份内存草稿，使用[项目数据面板](panel-manifest.md)里的 BEPANEL1 格式。所有编辑都交给运行时使用的 [PanelManifest.wang](../src/PanelManifest.wang) 验证。模型没有 GUI、文件系统、脚本执行或剪贴板依赖。
 
 ## 从编辑到保存
 
 下面的例子在已有说明下方加入错误计数，再把计数拖到第一行。导入路径相对于 `editor/tests/`。
 
 ```wang
-import "../src/panel_draft.wang" as draft;
+import "../src/PanelDraft.wang" as draft;
 @version("1")
 
 fn main(){
@@ -48,15 +48,15 @@ fn main(){
 
 `dirty(d)` 逐字比较当前 `text` 与 `original`。打开和历史恢复保留原始字节。编辑时保留统一的 CRLF 或 LF 换行，以及末行是否带换行。混用换行符的文档在首次实际修改时统一成 LF。独立的 `encode(book)` 输出 LF 且末行不附加换行，非法对象返回空串。
 
-[模型测试](../tests/panel_draft.test.wang) 覆盖双语编辑、双向排序、身份稳定、跨页引用、错误回滚、历史上限与保存后撤销。可在仓库根目录运行以下受管测试。
+[模型测试](../tests/PanelDraft.test.wang) 覆盖双语编辑、双向排序、身份稳定、跨页引用、错误回滚、历史上限与保存后撤销。可在仓库根目录运行以下受管测试。
 
 ```powershell
 . ./scripts/guard.ps1
 $wang = Get-Wang
 Push-Location editor
 try {
-    Invoke-BeProcess $wang @('test','tests/panel_draft.test.wang','-j','1') 90
-    Invoke-BeProcess $wang @('test','tests/panel_draft.test.wang','-j','1','--native') 90
+    Invoke-BeProcess $wang @('test','tests/PanelDraft.test.wang','-j','1') 90
+    Invoke-BeProcess $wang @('test','tests/PanelDraft.test.wang','-j','1','--native') 90
 } finally {
     Pop-Location
 }

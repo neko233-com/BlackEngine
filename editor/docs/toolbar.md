@@ -4,12 +4,12 @@
 
 ## 使用
 
-将 [范例目录](../examples/Editor) 复制到**可信工程**根目录，保留它的独立 `wang.toml`。本版 Windows MSI 也附带相同的四份源码，在安装目录的 `Sources/BlackEngine-Editor/examples/Editor/`，不会自动复制进项目。已有 Editor 目录时手动合并，不要覆盖业务工具；旧版 [toolbar_api.wang](../examples/Editor/toolbar_api.wang) 需要合并 `Place`、`Dropdown`、`Item`。引擎侧也需要支持 [分组注册](../../BlackEngine/docs/projects.md) 的版本。
+将 [范例目录](../examples/Editor) 复制到**可信工程**根目录，保留它的独立 `wang.toml`。本版 Windows MSI 也附带相同的四份源码，在安装目录的 `Sources/BlackEngine-Editor/examples/Editor/`，不会自动复制进项目。已有 Editor 目录时手动合并，不要覆盖业务工具；旧版 [ToolbarApi.wang](../examples/Editor/ToolbarApi.wang) 需要合并 `Place`、`Dropdown`、`Item`。引擎侧也需要支持 [分组注册](../../BlackEngine/docs/projects.md) 的版本。
 
-下例是项目里的 `Editor/toolbar.wang`，给播放键左侧添加一个审查菜单，右侧放独立的设备按钮。没有 Editor 脚本时不需要占位代码。
+下例是项目里的 `Editor/Toolbar.wang`，给播放键左侧添加一个审查菜单，右侧放独立的设备按钮。没有 Editor 脚本时不需要占位代码。
 
 ```wang
-import "toolbar_api.wang" as ui;
+import "ToolbarApi.wang" as ui;
 
 fn main(){
     ui.Dropdown("review","green","Review","画面审查","left");
@@ -20,15 +20,15 @@ fn main(){
 }
 ```
 
-1. 在 **Tools → Register toolbar** 明确授权运行 `Editor/toolbar.wang`。注册成功才用同目录临时文件替换清单。编辑源代码后需要重新注册。直接更新清单时，编辑器在轮询时重新读取，不执行项目代码。
+1. 在 **Tools → Register toolbar** 明确授权运行 `Editor/Toolbar.wang`。注册成功才用同目录临时文件替换清单。编辑源代码后需要重新注册。直接更新清单时，编辑器在轮询时重新读取，不执行项目代码。
 2. `left`、`right` 分别放在播放控件组两侧；`top` 放在顶端菜单行；`menu` 只列入工具及全局命令菜单；`hidden` 两处均隐藏。每区按声明顺序放置。空间不足时到 **Tools** 找到完整命令；图片导入始终可从 **Window → Sprite import / 9-slice** 打开。
-3. `Run` 只对应 `Editor/Commands/<id>.wang`，上例对应 `Editor/Commands/report.wang`。点按钮或菜单项后先核对路径，再选择 **Trust and run once**。执行一次需确认一次。挂起时如果清单改变，需重选。命令输出进入控制台。注册和命令都执行实际 Wang 代码，**不是沙箱**；请先审核工程与依赖。播放中、已有任务或未保存时须先停止或保存。
+3. `Run` 只对应 `Editor/Commands/<id>.wang`，上例对应 `Editor/Commands/Report.wang`。点按钮或菜单项后先核对路径，再选择 **Trust and run once**。执行一次需确认一次。挂起时如果清单改变，需重选。命令输出进入控制台。注册和命令都执行实际 Wang 代码，**不是沙箱**；请先审核工程与依赖。播放中、已有任务或未保存时须先停止或保存。
 
 ## Scene / Game 视图扩展 · View tools
 
 用 `scene` 把工程按钮或菜单放在场景标题栏，用 `game` 放在游戏标题栏。**位置和动作不同**：小写 `game` 指按钮放在哪里，大写 `Game` 指切换到游戏视图。视图未显示或标题栏放不下完整按钮时，去 **工具 / Tools** 或全局搜索找同一条命令。没有声明就不留空位。
 
-仓库中的[视图范例](../examples/Editor/toolbar_views.wang)是默认范例的可选替代入口，不随 MSI 自动启用。新工程先复制上面的 Editor 范例，保留 `toolbar_api.wang` 和 `Commands/report.wang`，将视图范例内容用作 `Editor/toolbar.wang`。已有工具请合并声明，不要覆盖。注册后，场景里的「布景」可以定位对象、打开资源；游戏里的「设备」打开设备选择，「验收」包含镜头检查和控制台。
+仓库中的[视图范例](../examples/Editor/ToolbarViews.wang)是默认范例的可选替代入口，不随 MSI 自动启用。新工程先复制上面的 Editor 范例，保留 `ToolbarApi.wang` 和 `Commands/Report.wang`，将视图范例内容用作 `Editor/Toolbar.wang`。已有工具请合并声明，不要覆盖。注册后，场景里的「布景」可以定位对象、打开资源；游戏里的「设备」打开设备选择，「验收」包含镜头检查和控制台。
 
 ```wang
 ui.Dropdown("author","green","Author","布景","scene");
@@ -38,13 +38,13 @@ ui.Dropdown("checks","gold","Review","验收","game");
 ui.Item("checks","report","gold","Run","Shot checklist","镜头检查清单");
 ```
 
-**English.** Use lowercase `scene` or `game` as the last argument to `Place` or `Dropdown`. Copy the starter into a trusted project and merge the [view example](../examples/Editor/toolbar_views.wang) into `Editor/toolbar.wang`. Use **Tools → Register toolbar** after reviewing the source. A hidden or narrow view still exposes its actions through **Tools** and global search. Opening the project reads only the manifest; each **Run** requires separate confirmation of `Editor/Commands/<id>.wang`. This is not a sandbox or a per-frame script hook.
+**English.** Use lowercase `scene` or `game` as the last argument to `Place` or `Dropdown`. Copy the starter into a trusted project and merge the [view example](../examples/Editor/ToolbarViews.wang) into `Editor/Toolbar.wang`. Use **Tools → Register toolbar** after reviewing the source. A hidden or narrow view still exposes its actions through **Tools** and global search. Opening the project reads only the manifest; each **Run** requires separate confirmation of `Editor/Commands/<id>.wang`. This is not a sandbox or a per-frame script hook.
 
 编辑器与引擎的注册脚本必须同时支持这两个位置。降级前请改用 `top`、`left`、`right` 并重新注册。
 
 ## Inspector 操作区
 
-项目代码还可把按钮、分组放在对象检查器底部。示例在 `Editor/toolbar.wang` 的 `main` 里注册，配合 [字段分组、条件和只读规则](inspector-rules.md)：
+项目代码还可把按钮、分组放在对象检查器底部。示例在 `Editor/Toolbar.wang` 的 `main` 里注册，配合 [字段分组、条件和只读规则](inspector-rules.md)：
 
 ```wang
 ui.Place("audit","green","Run","Validate","校验","inspector");
@@ -52,7 +52,7 @@ ui.Dropdown("links","blue","Locate","定位","inspector");
 ui.Item("links","assets","neutral","Project","Project assets","项目资源");
 ```
 
-在 Tools 注册后，单选对象且没有过滤、未编辑字段、有可用空间时显示。超出宽度的项仍在 Tools 与全局搜索中。Validate 需要另备 `Editor/Commands/audit.wang`，执行需逐次确认；这是项目命令，不自动传入所选对象，也不会在绘制时执行。没有注册则检查器不显示项目按钮。
+在 Tools 注册后，单选对象且没有过滤、未编辑字段、有可用空间时显示。超出宽度的项仍在 Tools 与全局搜索中。Validate 需要另备 `Editor/Commands/Audit.wang`，执行需逐次确认；这是项目命令，不自动传入所选对象，也不会在绘制时执行。没有注册则检查器不显示项目按钮。
 
 ## 操作
 
@@ -80,8 +80,8 @@ ui.Item("links","assets","neutral","Project","Project assets","项目资源");
 ## 验证
 
 ```powershell
-../wang/target/release/wang.exe test tests/toolbar.test.wang -j 1
-../wang/target/release/wang.exe test tests/toolbar.test.wang --native -j 1
+../wang/target/release/wang.exe test tests/Toolbar.test.wang -j 1
+../wang/target/release/wang.exe test tests/Toolbar.test.wang --native -j 1
 pwsh -NoProfile -File tests/view_tools.ps1
 
 # 以下验证会打开窗口，仅在允许前台测试时运行。

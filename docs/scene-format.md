@@ -4,13 +4,13 @@
 
 ## 1. 行格式 v1（默认，零依赖）
 
-实现：`src/editor/scene_io.wang`。固定行文本，`#` 注释，6 位定点小数。
+实现：`src/editor/SceneIo.wang`。固定行文本，`#` 注释，6 位定点小数。
 优点：最小、启动快、AOT 无任何 builtin 依赖。
 限制：名字不能含空格；扩展字段要改解析器。
 
 ## 2. YAML v1（人/agent 可读可编辑）
 
-实现：`src/editor/scene_io_yaml.wang`。同一 Doc 模型，输出标准块 YAML：
+实现：`src/editor/SceneIoYaml.wang`。同一 Doc 模型，输出标准块 YAML：
 
 ```yaml
 version: 1
@@ -50,11 +50,11 @@ Wang 的 `Yaml.Parse` 在解释器里是完整 serde_yaml，但 AOT 运行时只
 
 | 项 | 状态 | 证据 |
 |---|---|---|
-| 往返字段无损（含带空格名字、负坐标、bool、albedo） | done | `tests/scene_yaml.test.wang` |
+| 往返字段无损（含带空格名字、负坐标、bool、albedo） | done | `tests/SceneYaml.test.wang` |
 | save -> load -> save 字节一致 | done | 同上 |
 | 同 Doc 双跑字节一致 | done | 同上 |
 | 空实体表 `entities: []` | done | 同上 |
-| 解释器 / native AOT 同结果 | done | `wang test tests\scene_yaml.test.wang --native` 4/4 |
+| 解释器 / native AOT 同结果 | done | `wang test tests\SceneYaml.test.wang --native` 4/4 |
 | 编辑器 UI 接入 YAML 存读 | planned | 编辑器仍走行格式 |
 
 ### 性能

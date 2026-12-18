@@ -150,7 +150,7 @@ if ($MeasureFrames) {
     $relative = [IO.Path]::GetRelativePath($root,[IO.Path]::GetFullPath($OutDir)).Replace('\','/')
     if ($relative -cnotmatch '\Abuild/android-frames/[a-f0-9]{32}/demo[23]d\z') { throw 'Unexpected probe output directory' }
 }
-if (!$Entry) { $Entry = Join-Path $root 'src/player_geometry.wang' }
+if (!$Entry) { $Entry = Join-Path $root 'src/PlayerGeometry.wang' }
 if (!$OutDir) { $OutDir = Join-Path $root 'dist' }
 $OutDir=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
 if ($PostProbe) {
@@ -335,7 +335,7 @@ try {
     if ($aot.Count -ne 1 -or
         !(Select-String -LiteralPath $aot[0].FullName -SimpleMatch 'static WValue fn_m0__player_geometry(' -Quiet) -or
         !(Select-String -LiteralPath $aot[0].FullName -SimpleMatch 'static WValue fn_m0__player_step(' -Quiet)) {
-        throw 'Expected Wang AOT player_geometry, player_yaw and player_step (see src/player_geometry.wang)'
+        throw 'Expected Wang AOT player_geometry, player_yaw and player_step (see src/PlayerGeometry.wang)'
     }
     if ($Game) {
         & "$PSScriptRoot/emit-game.ps1" -Unit $aot[0].FullName @gameAbi

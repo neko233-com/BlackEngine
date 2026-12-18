@@ -19,7 +19,7 @@ Both seats SHALL process strictly ordered packets, reject malformed data and sto
 - **THEN** each advances one Wang gameplay tick with identical ordered seats, using the union of the masks unless a project callback is supplied
 
 #### Scenario: Project-owned input routing
-- **WHEN** a Windows gameplay project supplies src/duo.wang
+- **WHEN** a Windows gameplay project supplies src/Duo.wang
 - **THEN** frame mode passes the session, ordered tick, P1 mask and P2 mask separately into its Wang callback and validates all 68 output floats before rendering
 - **AND** invalid callback output fails the session rather than reverting to a shared avatar
 

@@ -1,8 +1,8 @@
 # post_volume — URP 风格后处理体积（纯 Wang）
 
-文件：`src/render/post_volume.wang` / `tests/post_volume.test.wang`。未改 `post.wang`、`interface-lock.md` 或其他只读文件。新增 API 不修改冻结签名。
+文件：`src/render/PostVolume.wang` / `tests/PostVolume.test.wang`。未改 `Post.wang`、`interface-lock.md` 或其他只读文件。新增 API 不修改冻结签名。
 
-状态：`[implemented]`（软件路径）；GPU 路径未验证 / 未实现——本机 GPU 后端受平台矩阵阻塞，本车道只做 CPU 实现。Bloom 与 `post.wang` 的半径单模糊是近似关系，按报告 diff 处理，不声称逐位等价。
+状态：`[implemented]`（软件路径）；GPU 路径未验证 / 未实现——本机 GPU 后端受平台矩阵阻塞，本车道只做 CPU 实现。Bloom 与 `Post.wang` 的半径单模糊是近似关系，按报告 diff 处理，不声称逐位等价。
 
 ## 参数（整数定点，越界显式拒绝）
 
@@ -31,10 +31,10 @@
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src/render/post_volume.wang
-& $w check tests/post_volume.test.wang
-& $w test tests/post_volume.test.wang -j 1 -v
-& $w test tests/post_volume.test.wang -j 1 --native
+& $w check src/render/PostVolume.wang
+& $w check tests/PostVolume.test.wang
+& $w test tests/PostVolume.test.wang -j 1 -v
+& $w test tests/PostVolume.test.wang -j 1 --native
 ```
 
 - `check`：模块 `ok: 4 module(s), 53 function(s), 6 struct(s)`；测试 `ok: 5 module(s), 66 function(s), 6 struct(s)`。
@@ -52,6 +52,6 @@ $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 
 ## 限制
 
-- `[partial]` Bloom：两次 3×3 盒模糊（半径约 2），不等于 `post.wang` 的单次半径 N 模糊；bloom-on 时只报告 diff，不要求逐位一致。
+- `[partial]` Bloom：两次 3×3 盒模糊（半径约 2），不等于 `Post.wang` 的单次半径 N 模糊；bloom-on 时只报告 diff，不要求逐位一致。
 - 未提供 GPU 实现；`[blocked]` 原因：本机 GPU 后端受 §6 平台矩阵阻塞，且本车道只拥有软件模块。
 - 输出为调用方复用 buffer（`volume_render`），不是每次新建 Image；这是刻意的零每帧分配设计。

@@ -80,7 +80,7 @@ if (!$Build) { return }
 foreach ($project in $a,$b) {
     [void][IO.Directory]::CreateDirectory("$project/Editor")
     [IO.File]::WriteAllText("$project/Editor/toolbar.beui","BEUI1`nprivatebar`tgreen`tScene`tPrivateEditorOnlyMarker`t主场景`tleft`n")
-    [IO.File]::WriteAllText("$project/Editor/toolbar.wang",'fn main() { io.println("PrivateEditorOnlyMarker"); }')
+    [IO.File]::WriteAllText("$project/Editor/Toolbar.wang",'fn main() { io.println("PrivateEditorOnlyMarker"); }')
 }
 # A night launch still ships main.scene. B cannot supply even a different, valid scene.
 Copy-Item -LiteralPath "$b/assets/night.scene.json" -Destination "$b/assets/main.scene" -Force

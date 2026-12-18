@@ -82,7 +82,7 @@ $work=$run.FullName
 $clock=[Diagnostics.Stopwatch]::StartNew()
 try {
     Copy-Item -LiteralPath "$root/src","$root/wang.toml" -Destination $work -Recurse
-    $entry="$work/src/player_geometry.wang"
+    $entry="$work/src/PlayerGeometry.wang"
     & "$tools/stage-game.ps1" -Project $Project -Stage $work -Entry $entry -Speed $settings.speed
     $stagedFx=& "$tools/read-particle-settings.ps1" -Project $Project -Sprites:$sprites
     $actual=if ($stagedFx -and $stagedFx.enabled) { $stagedFx | ConvertTo-Json -Compress } else { '' }

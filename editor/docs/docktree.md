@@ -1,13 +1,13 @@
 # 工具标签与停靠树
 
-编辑器使用 `editor/src/docktree.wang` 保存二叉分区。固定窗格是 Scene、Game、Hierarchy、Inspector。工具组名依次是 Dock、Dock1、Dock2、Dock3、Dock4。Dock 始终包含 Project，其余组可以不存在。空组会立即折叠，组号允许跳号。新树的 Dock 按 Project、Console、Performance、Agent、Panels 排列，初始选中 Project。
+编辑器使用 `editor/src/Docktree.wang` 保存二叉分区。固定窗格是 Scene、Game、Hierarchy、Inspector。工具组名依次是 Dock、Dock1、Dock2、Dock3、Dock4。Dock 始终包含 Project，其余组可以不存在。空组会立即折叠，组号允许跳号。新树的 Dock 按 Project、Console、Performance、Agent、Panels 排列，初始选中 Project。
 
 ## 拖拽接入
 
 下面的代码把 Console 单独放到 Scene 下方，再将 Agent 放到 Console 前面。界面可以在按住鼠标期间反复使用同一棵候选树，让拖拽取消或空间不足时的原布局保持完整。
 
 ```wang
-import "../src/docktree.wang" as dock;
+import "../src/Docktree.wang" as dock;
 @version("1")
 
 fn preview(current:dock.Tree,candidate:dock.Tree,w:int64,h:int64)->bool{
@@ -43,7 +43,7 @@ fn preview(current:dock.Tree,candidate:dock.Tree,w:int64,h:int64)->bool{
 - 2 by 3 按当前左右窗格决定重置范围。Scene 对应视图列宽，Inspector 对应属性列宽，Hierarchy 和 Project 共用中间区域比例。水平分隔条恢复自适应高度。
 - 自定义停靠树调用 `balance(t,i)`，把这一处分区的两个子树按 1∶1 分配，保留其他分区的比例。任一子树触及最小尺寸时，实际像素可能不等宽或不等高。
 
-重置沿用布局撤销和重做。已恢复默认值时再次重置不会写文件或消耗历史记录。验证用例见 `editor/tests/layouts.test.wang`。
+重置沿用布局撤销和重做。已恢复默认值时再次重置不会写文件或消耗历史记录。验证用例见 `editor/tests/Layouts.test.wang`。
 
 ## 保存与恢复
 
@@ -60,4 +60,4 @@ fn preview(current:dock.Tree,candidate:dock.Tree,w:int64,h:int64)->bool{
 
 分割记录由 X 或 Y、两个孩子索引、五位十进制比例组成。X 代表左右分割，Y 代表上下分割。比例以十万分之一为单位，允许 00001 至 99999。索引使用 `0123456789ABCDEFG`，0 至 4 沿用旧叶编号，5 至 12 表示分割节点，13 至 16 对应 Dock1 至 Dock4。解码拒绝重复节点、断开或循环的树、缺失的分组、非规范记录和未知字符。
 
-例如 `T05020304165X8650000X2750000X9450000Y0150000Y3D50000` 表示 Console 在 Dock 下方独立成组，Project 与 Console 分别为各自组的选中项。回归用例见 `editor/tests/docktree.test.wang`。
+例如 `T05020304165X8650000X2750000X9450000Y0150000Y3D50000` 表示 Console 在 Dock 下方独立成组，Project 与 Console 分别为各自组的选中项。回归用例见 `editor/tests/Docktree.test.wang`。

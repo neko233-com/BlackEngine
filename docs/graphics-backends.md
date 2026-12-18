@@ -15,10 +15,10 @@
 
 ```
 src/graphics/
-├── device.wang      # GraphicsDevice 接口 + capabilities 数据结构 + 注册表
-├── vulkan.wang      # Vulkan 实现（Windows / Linux / Android）
-├── webgpu.wang      # WebGPU 实现（wasm）
-└── metal.wang       # Metal 实现（Apple）
+├── Device.wang      # GraphicsDevice 接口 + capabilities 数据结构 + 注册表
+├── Vulkan.wang      # Vulkan 实现（Windows / Linux / Android）
+├── Webgpu.wang      # WebGPU 实现（wasm）
+└── Metal.wang       # Metal 实现（Apple）
 ```
 
 单一接口 `GraphicsDevice`，六个方法：
@@ -60,12 +60,12 @@ graphics: backend "metal" not available in this build
 
 1. `vkGetInstanceProcAddr` 运行期真探测；`vkCreateInstance` + 枚举物理设备打通，打印 **GPU 名 + Vulkan 版本 + 显存（MB 2 位）**。本机实测：`NVIDIA GeForce RTX 2080 SUPER api=4211029 vram=7987.00 MB`；VRAM=0 的虚拟适配器（GameViewer 等）跳过。
 2. 离屏 image → clear → 拷贝到 host-visible buffer → map 回读链路打通（B8G8R8A8，transfer 路径）。
-3. **图形管线 / 画三角形回读：`[implemented]`**（本机实测，2026-12-11）。`src/graphics/vulkan.wang` 的
+3. **图形管线 / 画三角形回读：`[implemented]`**（本机实测，2026-12-11）。`src/graphics/Vulkan.wang` 的
    `draw_triangle_probe(width, height)` 走完整链路：instance → device → render pass →
    graphics pipeline → 离屏 `B8G8R8A8_UNORM` image → 清屏 + 3 顶点 → image barrier →
    `vkCmdCopyImageToBuffer` → map 回读。64×48 实测非清屏像素 384 个，中心像素
    `BGRA=(25,204,25,204)`（片元常量色）；320×180 同样通过。测试：
-   `wang test tests\graphics_backends.test.wang vulkan_triangle_probe -j 1`。
+   `wang test tests\GraphicsBackends.test.wang vulkan_triangle_probe -j 1`。
 
    曾经 `vkCreateGraphicsPipelines = -13 (VK_ERROR_UNKNOWN)`，根因按修复顺序：
    1. SPIR-V 入模时按“大端字”拼装，字节序颠倒。`vkCreateShaderModule` 不校验，

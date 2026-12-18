@@ -1,6 +1,6 @@
 #Requires -Version 7.7
 param(
-    [string]$Entry = "$PSScriptRoot/../web/player.wang",
+    [string]$Entry = "$PSScriptRoot/../web/Player.wang",
     [string]$BaseTexture = "",
     [string]$BaseAudio = "",
     [string]$OutDir = "",

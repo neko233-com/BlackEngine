@@ -1,17 +1,17 @@
 # 音频会话诊断快照
 
-[diagnostics.wang](../src/audio/diagnostics.wang) 从 [voice_session.Session](../src/audio/voice_session.wang) 按需生成一份独立的 JSON 对象。宿主在同一条串行控制线程上调用，避开音频回调。每次快照都会创建 JSON 对象，不消耗待播放的包，不触发混音，也不取走待发送的语音。
+[Diagnostics.wang](../src/audio/Diagnostics.wang) 从 [voice_session.Session](../src/audio/VoiceSession.wang) 按需生成一份独立的 JSON 对象。宿主在同一条串行控制线程上调用，避开音频回调。每次快照都会创建 JSON 对象，不消耗待播放的包，不触发混音，也不取走待发送的语音。
 
 ## 生成快照
 
 入口文件放在 `src/tools/` 时，下面的示例只使用合成 PCM。没有设备采集、播放或网络传输。
 
 ```wang
-import "../audio/duplex.wang" as duplex;
-import "../audio/audio_system.wang" as audio;
-import "../audio/voice_session.wang" as session;
-import "../audio/voice_controls.wang" as voice;
-import "../audio/diagnostics.wang" as diagnostics;
+import "../audio/Duplex.wang" as duplex;
+import "../audio/AudioSystem.wang" as audio;
+import "../audio/VoiceSession.wang" as session;
+import "../audio/VoiceControls.wang" as voice;
+import "../audio/Diagnostics.wang" as diagnostics;
 @version("1")
 
 fn main(){
@@ -67,12 +67,12 @@ fn main(){
 
 ## 联调与验证
 
-在仓库根目录运行下列命令。首条使用临时 WAV 做离线回放，逐帧核对输出并测量 500 块报告的校验开销。第二条在临时工程里核对 F8、时间轴、快照 JSON 与命令行。第三条覆盖[会话测试](../tests/audio_diagnostics.test.wang)和[电平测试](../tests/audio_meters.test.wang)。
+在仓库根目录运行下列命令。首条使用临时 WAV 做离线回放，逐帧核对输出并测量 500 块报告的校验开销。第二条在临时工程里核对 F8、时间轴、快照 JSON 与命令行。第三条覆盖[会话测试](../tests/AudioDiagnostics.test.wang)和[电平测试](../tests/AudioMeters.test.wang)。
 
 ```powershell
 pwsh -NoProfile -File ./tools/test-audio-monitor.ps1
 pwsh -NoProfile -File ./editor/tools/test-editor-contract.ps1 -Units -Matrix
-pwsh -NoProfile -File ./tools/be.ps1 test tests/audio_diagnostics.test.wang
+pwsh -NoProfile -File ./tools/be.ps1 test tests/AudioDiagnostics.test.wang
 ```
 
 `be cui mix` 使用离线输入文件作为声源。每个立体声 BGM 或音效文件会占用两个硬声像音源，`active` 仍按一个文件统计。单独的 `snapshot(s)` 仅统计 Duplex 输入。离线命令的 `sending` 表示模拟按键发言状态，没有向外发送数据。

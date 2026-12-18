@@ -22,7 +22,7 @@ try {
     $settings=(Get-FileHash "$project/game.settings.json").Hash
     $app=(Get-FileHash "$project/player.settings.json").Hash
     Copy-Item $scene "$out/original.json"
-    Invoke-BeProcess $Wang @('build-bin','tests/authoring.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $Wang @('build-bin','tests/Authoring.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/local").FullName
     [void][IO.Directory]::CreateDirectory("$out/bin/fonts")
     foreach ($face in (Get-Content "$fonts/manifest.json" -Raw | ConvertFrom-Json)) {

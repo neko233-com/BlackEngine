@@ -1,0 +1,181 @@
+// BlackEngine particle benchmark — 100k CPU particles, single frame P50/P99,
+// zero per-frame pool allocation, one draw call. Native AOT only; the interpreter
+// cannot hold 100k slots.
+//
+// Build / run:
+//   wang build-bin benchmarks\ParticlesBench.wang --backend native --no-plugins -o build\part-bench
+//   .\build\part-bench\blackengine.exe [--frames 30]
+
+import "../src/particles/Pool.wang" as pool;
+import "../src/particles/Sim.wang" as sim;
+import "../src/particles/Emit.wang" as emit;
+import "../src/particles/Render.wang" as render;
+import "../src/core/Image.wang" as image;
+import os;
+
+@Version("1")
+
+let COUNT: int64 = 100000;
+let W: int64 = 640;
+let H: int64 = 360;
+
+fn I64ToStr(v: int64) -> string {
+    var x = v;
+    if x < 0 {
+        x = 0;
+    }
+    if x == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    var parts: List<int64> = List.New();
+    while x > 0 {
+        parts.Push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    var k = parts.Len() - 1;
+    while k >= 0 {
+        out = out + digits.Substr(parts.Get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
+
+fn ParseI64(s: string) -> int64 {
+    let digits = "0123456789";
+    var v: int64 = 0;
+    var i: int64 = 0;
+    while i < s.Len() {
+        let ch = s.Substr(i as int32, 1);
+        let d = digits.IndexOf(ch);
+        if d >= 0 {
+            v = v * 10 + d;
+        }
+        i += 1;
+    }
+    return v;
+}
+
+fn F1(v: float64) -> string {
+    var whole = v as int64;
+    var frac = (v - whole as float64) * 10.0;
+    var fi = frac as int64;
+    if fi < 0 {
+        fi = 0;
+    }
+    if fi > 9 {
+        fi = 9;
+    }
+    return I64ToStr(whole) + "." + I64ToStr(fi);
+}
+
+fn F2(v: float64) -> string {
+    var whole = v as int64;
+    var frac = (v - whole as float64) * 100.0;
+    var fi = frac as int64;
+    if fi < 0 {
+        fi = 0;
+    }
+    if fi > 99 {
+        fi = 99;
+    }
+    var fs = I64ToStr(fi);
+    if fs.Len() < 2 {
+        fs = "0" + fs;
+    }
+    return I64ToStr(whole) + "." + fs;
+}
+
+fn SortAsc(a: List<int64>) {
+    var i: int64 = 1;
+    let n = a.Len();
+    while i < n {
+        let key = a.Get(i as int32);
+        var j: int64 = i - 1;
+        while j >= 0 && a.Get(j as int32) > key {
+            a.Set((j + 1) as int32, a.Get(j as int32));
+            j -= 1;
+        }
+        a.Set((j + 1) as int32, key);
+        i += 1;
+    }
+}
+
+fn main() {
+    let args = Os.Args();
+    var frames: int64 = 30;
+    var k: int64 = 0;
+    while k < args.Len() {
+        let a = args.Get(k as int32);
+        if a == "--frames" && k + 1 < args.Len() {
+            frames = ParseI64(args.Get((k + 1) as int32));
+        }
+        k += 1;
+    }
+
+    let p = pool.PoolNew(COUNT);
+    let e = emit.EmitterNew(
+        320.0, 180.0, 0.0,
+        2000.0, 120.0, 0.8,
+        0.0, 1.0, 0.0,
+        1.5, 3.0,
+        3.0, 1.0,
+        255.0, 180.0, 80.0, 255.0,
+        80.0, 120.0, 255.0, 0.0,
+        1337,
+    );
+    let cfg = sim.SimConfigDefault();
+    cfg.gravity_y = -6.0;
+    cfg.drag = 0.1;
+    cfg.ground_y = 0.0;
+    cfg.bounce = 0.3;
+
+    // Fill the pool once (one-time setup, not counted in frame timing).
+    emit.EmitterBurst(e, p, COUNT);
+
+    let img = image.ImageNew(W, H);
+    let before_px = p.px.Len();
+
+    // Warmup frame.
+    image.Clear(img, 16, 17, 22);
+    sim.SimStep(p, cfg, 0.016);
+    let warm_calls = render.RenderDraw(p, img);
+
+    var samples: List<int64> = List.New();
+    var last_calls: int64 = 0;
+    var f: int64 = 0;
+    while f < frames {
+        image.Clear(img, 16, 17, 22);
+        let t0 = os.now_ms();
+        emit.EmitterUpdate(e, p, 0.016);
+        sim.SimStep(p, cfg, 0.016);
+        last_calls = render.RenderDraw(p, img);
+        let t1 = os.now_ms();
+        samples.Push(t1 - t0);
+        f += 1;
+    }
+
+    SortAsc(samples);
+    let n = samples.Len();
+    let p50 = samples.Get((n / 2) as int32);
+    let p99 = samples.Get(((n * 99) / 100) as int32);
+    let after_px = p.px.Len();
+    let allocations = after_px - before_px;
+
+    Io.Println("BlackEngine particle benchmark — native AOT");
+    Io.Println("particles=" + I64ToStr(COUNT) + " res=" + I64ToStr(W) + "x" + I64ToStr(H) + " frames=" + I64ToStr(frames));
+    Io.Println("active=" + I64ToStr(pool.PoolActive(p)) + " draw_calls=" + I64ToStr(warm_calls) + " last_calls=" + I64ToStr(last_calls));
+    Io.Println("frame_ms P50=" + F1(p50 as float64) + " P99=" + F1(p99 as float64));
+    Io.Println("pool_allocations=" + I64ToStr(allocations) + " slots_per_particle=20 bytes_per_particle=160");
+
+    let bytes_per: float64 = 20.0 * 8.0;
+    let total_mb = bytes_per * COUNT as float64 / 1048576.0;
+    Io.Println("memory: " + I64ToStr(bytes_per as int64) + " B/particle, " + F2(total_mb) + " MB total");
+
+    if warm_calls != 1 || allocations != 0 {
+        Io.Println("RESULT: FAIL");
+        os.exit(1);
+    }
+    Io.Println("RESULT: PASS");
+}

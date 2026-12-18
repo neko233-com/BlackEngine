@@ -41,7 +41,7 @@ function Recipe([string]$Type) {
                 File-Hash (Get-Wang)
                 File-Hash "$PSScriptRoot/read-scene.ps1"
                 File-Hash "$PSScriptRoot/model-import.mjs"
-                Add-Module "$PSScriptRoot/../src/tools/cook_scene.wang" ([HashSet[string]]::new([StringComparer]::Ordinal))
+                Add-Module "$PSScriptRoot/../src/tools/CookScene.wang" ([HashSet[string]]::new([StringComparer]::Ordinal))
             } else {
                 & node --version
                 if ($LASTEXITCODE) { throw 'Node importer unavailable' }

@@ -4,7 +4,7 @@
 
 ```powershell
 pwsh -NoProfile -File ./tools/be.ps1 dev
-pwsh -NoProfile -File ./tools/be.ps1 impact src/core/object_pool.wang
+pwsh -NoProfile -File ./tools/be.ps1 impact src/core/ObjectPool.wang
 pwsh -NoProfile -File ./tools/be.ps1 test object_pool frame_anim:frame_pool
 pwsh -NoProfile -File ./tools/be.ps1 unit tab_strip:drag_scroll docktree:group_merge
 ```

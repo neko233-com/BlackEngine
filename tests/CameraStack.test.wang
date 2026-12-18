@@ -1,0 +1,212 @@
+// Camera stack: stable priority order, viewport crop, offscreen routing,
+// solid clear, explicit reject, VirtualCamera wiring, deterministic hashes.
+
+import "../src/render/CameraStack.wang" as cs;
+import "../src/camera/VirtualCamera.wang" as vcam;
+import "../src/core/Bmath.wang" as bmath;
+import "../src/core/Image.wang" as image;
+
+@Version("1")
+
+fn Solid(w: int64, h: int64, r: int64, g: int64, b: int64) -> image.Image {
+    let img = image.ImageNew(w, h);
+    image.Clear(img, r, g, b);
+    return img;
+}
+
+fn Close(a: float64, b: float64, eps: float64) -> bool {
+    return Math.Abs(a - b) < eps;
+}
+
+@test("stable priority order, ties by registration, disabled skipped")
+fn StableOrder() {
+    let s = cs.StackNew("s");
+    let sc = cs.StackScratchNew();
+    let main = Solid(8, 8, 0, 0, 0);
+    let src = Solid(2, 2, 10, 20, 30);
+    var i: int64 = 0;
+    while i < 4 {
+        let e = cs.EntryNew(i, "c" + ToString(i), 5, src, cs.ViewportFull(), "none", 0);
+        AssertEq(cs.StackAdd(s, e), "");
+        i += 1;
+    }
+    let e3 = s.entries.Get(3 as int32);
+    e3.enabled = false;
+    let r1 = cs.StackResolve(sc, s, main);
+    Assert(r1.ok);
+    AssertEq(r1.error, "");
+    AssertEq(r1.order_text, "0,1,2");
+    AssertEq(r1.enabled, 3);
+    AssertEq(r1.drawn, 3);
+
+    e3.enabled = true;
+    let e2 = s.entries.Get(2 as int32);
+    e2.priority = -1;
+    let r2 = cs.StackResolve(sc, s, main);
+    Assert(r2.ok);
+    AssertEq(r2.order_text, "2,0,1,3");
+    AssertEq(r2.enabled, 4);
+    AssertEq(r2.drawn, 4);
+    Io.Println("stable_order: first=" + r1.order_text + " after_priority=" + r2.order_text + " drawn=" + ToString(r2.drawn));
+}
+
+@test("higher priority overwrites overlap")
+fn HigherPriorityOverwrites() {
+    let s = cs.StackNew("overlap");
+    let sc = cs.StackScratchNew();
+    let main = Solid(8, 8, 0, 0, 0);
+    let low = cs.EntryNew(0, "low", 0, Solid(8, 8, 200, 0, 0), cs.ViewportFull(), "none", 0);
+    let high = cs.EntryNew(1, "high", 10, Solid(8, 8, 0, 0, 200), cs.ViewportFull(), "none", 0);
+    AssertEq(cs.StackAdd(s, low), "");
+    AssertEq(cs.StackAdd(s, high), "");
+    let r = cs.StackResolve(sc, s, main);
+    Assert(r.ok);
+    AssertEq(r.order_text, "0,1");
+    AssertEq(image.GetPixel(main, 4, 4), image.PackRgb(0, 0, 200));
+    AssertEq(r.blit_pixels, 128);
+    Assert(r.frame_hash != 0);
+    AssertEq(r.frame_hash, image.FrameHash(Solid(8, 8, 0, 0, 200)));
+    Io.Println("overlap: blit_px=" + ToString(r.blit_pixels) + " centre=" + ToString(image.GetPixel(main, 4, 4)) + " frame_hash=" + ToString(r.frame_hash));
+}
+
+@test("viewport rect maps bottom-left quadrant with integer pixels")
+fn ViewportCrops() {
+    let vp = cs.ViewportQuad(0.0, 0.0, 0.5, 0.5);
+    let pr = cs.ViewportPixels(vp, 8, 8);
+    AssertEq(pr.x, 0);
+    AssertEq(pr.y, 4);
+    AssertEq(pr.w, 4);
+    AssertEq(pr.h, 4);
+    let s = cs.StackNew("quad");
+    let sc = cs.StackScratchNew();
+    let main = Solid(8, 8, 0, 0, 0);
+    let e = cs.EntryNew(0, "q", 0, Solid(4, 4, 0, 200, 0), vp, "none", 0);
+    AssertEq(cs.StackAdd(s, e), "");
+    let r = cs.StackResolve(sc, s, main);
+    Assert(r.ok);
+    AssertEq(image.GetPixel(main, 0, 7), image.PackRgb(0, 200, 0));
+    AssertEq(image.GetPixel(main, 3, 4), image.PackRgb(0, 200, 0));
+    AssertEq(image.GetPixel(main, 6, 6), 0);
+    AssertEq(image.GetPixel(main, 2, 2), 0);
+    Io.Println("viewport: x=" + ToString(pr.x) + " y=" + ToString(pr.y) + " w=" + ToString(pr.w) + " h=" + ToString(pr.h) + " blit_px=" + ToString(r.blit_pixels));
+}
+
+@test("offscreen target routes away from main")
+fn OffscreenTarget() {
+    let s = cs.StackNew("offscreen");
+    let sc = cs.StackScratchNew();
+    let main = Solid(8, 8, 0, 0, 0);
+    let off = Solid(8, 8, 0, 0, 0);
+    let e = cs.EntryNew(0, "off", 0, Solid(8, 8, 0, 0, 220), cs.ViewportFull(), "none", 0);
+    cs.EntrySetTarget(e, off);
+    AssertEq(cs.StackAdd(s, e), "");
+    let r = cs.StackResolve(sc, s, main);
+    Assert(r.ok);
+    AssertEq(r.screen, 0);
+    AssertEq(r.offscreen, 1);
+    AssertEq(image.GetPixel(main, 4, 4), 0);
+    AssertEq(image.GetPixel(off, 4, 4), image.PackRgb(0, 0, 220));
+    AssertEq(r.frame_hash, image.FrameHash(main));
+    AssertEq(image.FrameHash(off), image.FrameHash(Solid(8, 8, 0, 0, 220)));
+    Io.Println("offscreen: screen=" + ToString(r.screen) + " offscreen=" + ToString(r.offscreen) + " main_hash=" + ToString(r.frame_hash) + " target_hash=" + ToString(image.FrameHash(off)));
+}
+
+@test("solid clear wipes lower priority region before 1:1 blit")
+fn SolidClear() {
+    let s = cs.StackNew("clear");
+    let sc = cs.StackScratchNew();
+    let main = Solid(8, 8, 0, 0, 0);
+    let low = cs.EntryNew(0, "low", 0, Solid(8, 8, 200, 0, 0), cs.ViewportFull(), "none", 0);
+    let high = cs.EntryNew(1, "high", 10, Solid(2, 2, 0, 200, 0), cs.ViewportQuad(0.0, 0.0, 0.5, 0.5), "solid", image.PackRgb(0, 0, 255));
+    high.scale = false;
+    AssertEq(cs.StackAdd(s, low), "");
+    AssertEq(cs.StackAdd(s, high), "");
+    let r = cs.StackResolve(sc, s, main);
+    Assert(r.ok);
+    AssertEq(r.clear_pixels, 16);
+    AssertEq(r.blit_pixels, 68);
+    AssertEq(image.GetPixel(main, 0, 4), image.PackRgb(0, 200, 0));
+    AssertEq(image.GetPixel(main, 3, 4), image.PackRgb(0, 0, 255));
+    AssertEq(image.GetPixel(main, 0, 7), image.PackRgb(0, 0, 255));
+    AssertEq(image.GetPixel(main, 6, 6), image.PackRgb(200, 0, 0));
+    Io.Println("solid_clear: clear_px=" + ToString(r.clear_pixels) + " blit_px=" + ToString(r.blit_pixels) + " cleared_px=" + ToString(image.GetPixel(main, 3, 4)) + " outside_px=" + ToString(image.GetPixel(main, 6, 6)));
+}
+
+@test("skybox clear rejected explicitly")
+fn SkyboxRejected() {
+    let s = cs.StackNew("reject");
+    let sc = cs.StackScratchNew();
+    let main = Solid(4, 4, 0, 0, 0);
+    let e = cs.EntryNew(0, "sky", 0, Solid(4, 4, 1, 2, 3), cs.ViewportFull(), "skybox", 0);
+    AssertEq(cs.StackAdd(s, e), "");
+    let r = cs.StackResolve(sc, s, main);
+    AssertEq(r.ok, false);
+    AssertEq(r.error, "camera_stack: clear mode 'skybox' not Supported (only solid|none)");
+    AssertEq(image.GetPixel(main, 0, 0), 0);
+    Io.Println("skybox: " + r.error);
+}
+
+@test("entry from VirtualCamera keeps id, priority, enabled and shot")
+fn VcamWiring() {
+    let v = vcam.VcamNew(7, "cam7");
+    vcam.VcamSetPriority(v, 12);
+    vcam.VcamSetActive(v, false);
+    vcam.VcamSetFollow(v, bmath.V3(1.0, 2.0, 3.0));
+    vcam.VcamSnap(v);
+    let e = cs.EntryFromVcam(v, Solid(4, 4, 5, 5, 5), cs.ViewportFull(), "none", 0);
+    AssertEq(e.id, 7);
+    AssertEq(e.name, "cam7");
+    AssertEq(e.priority, 12);
+    AssertEq(e.enabled, false);
+    AssertEq(e.has_shot, true);
+    let cam = cs.EntryCamera(e);
+    Assert(Close(cam.position.x, 1.0, 1e-9));
+    Assert(Close(cam.position.y, 2.0, 1e-9));
+    Assert(Close(cam.fov_deg, 60.0, 1e-9));
+    Io.Println("vcam_wiring: id=" + ToString(e.id) + " priority=" + ToString(e.priority) + " enabled=" + ToString(e.enabled) + " cam_x=" + ToString(cam.position.x));
+}
+
+@test("entry count outside 1..4 rejected")
+fn CountRejected() {
+    let sc = cs.StackScratchNew();
+    let main = Solid(4, 4, 0, 0, 0);
+    let s0 = cs.StackNew("empty");
+    let r0 = cs.StackResolve(sc, s0, main);
+    AssertEq(r0.ok, false);
+    AssertEq(r0.error, "camera_stack: camera stack supports 1..4 entries, got 0");
+    let s5 = cs.StackNew("five");
+    var i: int64 = 0;
+    var last = "";
+    while i < 5 {
+        last = cs.StackAdd(s5, cs.EntryNew(i, "c", 0, Solid(4, 4, 1, 1, 1), cs.ViewportFull(), "none", 0));
+        i += 1;
+    }
+    Assert(last != "");
+    AssertEq(last, "camera_stack: camera stack supports 1..4 entries, got 5");
+    AssertEq(s5.entries.Len(), 4);
+    Io.Println("count_reject: " + r0.error + " | " + last);
+}
+
+@test("two runs produce identical frame hashes")
+fn Deterministic() {
+    let s = cs.StackNew("det");
+    let sc = cs.StackScratchNew();
+    var i: int64 = 0;
+    while i < 4 {
+        let vp = cs.ViewportQuad((i as float64) * 0.25, 0.0, 0.25, 1.0);
+        let e = cs.EntryNew(i, "c", 4 - i, Solid(2, 2, (i * 40) as int64, (i * 20) as int64, 255 - i * 30), vp, "none", 0);
+        AssertEq(cs.StackAdd(s, e), "");
+        i += 1;
+    }
+    let a = Solid(8, 8, 0, 0, 0);
+    let b = Solid(8, 8, 0, 0, 0);
+    let r1 = cs.StackResolve(sc, s, a);
+    let r2 = cs.StackResolve(sc, s, b);
+    Assert(r1.ok);
+    Assert(r2.ok);
+    AssertEq(r1.order_text, r2.order_text);
+    AssertEq(r1.frame_hash, r2.frame_hash);
+    Assert(r1.frame_hash != 0);
+    AssertEq(r1.blit_pixels, r2.blit_pixels);
+    Io.Println("camera_stack determinism: order=" + r1.order_text + " blit_px=" + ToString(r1.blit_pixels) + " hash1=" + ToString(r1.frame_hash) + " hash2=" + ToString(r2.frame_hash));
+}

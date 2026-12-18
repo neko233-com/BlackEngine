@@ -26,7 +26,7 @@ try {
     [IO.File]::WriteAllText("$art/Invalid.svg",'<svg width="12" height="12"><script/></svg>')
     $files=@("$art/Atlas.png","$art/Tile.texture.json","$art/Badge.ico","$project/assets/main.scene","$project/game.settings.json")
     $before=(Get-FileHash -LiteralPath $files).Hash -join ':'
-    Invoke-BeProcess $Wang @('build-bin','tests/texture-workspace.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $Wang @('build-bin','tests/TextureWorkspace.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     $mode=if($Build){'build'}else{'inspect'}
     & "$out/bin/BlackEngine-Editor.exe" $project $engine $out $mode | Tee-Object -FilePath "$out/session.log"

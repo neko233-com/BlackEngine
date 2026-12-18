@@ -1,6 +1,6 @@
 # BEF1 游戏 UI 位图字体
 
-`src/ui/font_atlas.wang` 为纯 Wang 运行时，使用离线生成的灰度图集，而不是把非 ASCII 字符交给原有 5×7 接口。它不加载系统字库，不下载资源，不执行工程代码。旧版 `text.wang`、`batch.wang` 的 ASCII 接口不变。
+`src/ui/FontAtlas.wang` 为纯 Wang 运行时，使用离线生成的灰度图集，而不是把非 ASCII 字符交给原有 5×7 接口。它不加载系统字库，不下载资源，不执行工程代码。旧版 `Text.wang`、`Batch.wang` 的 ASCII 接口不变。
 
 ## 生成与绘制
 
@@ -13,8 +13,8 @@ pwsh -STA -NoProfile -File tools/cook-font.ps1 -Corpus build/ui-text.txt -OutDir
 一起分发字体许可。字体名、烘焙参数和源摘要见生成的 font.json；BEF1 只携带渲染数据。由工程负责把 font.befont 作为受信任的 UTF-8 文本读入，并在切换资源时校验来源。不要每帧重新加载。相对 import 按调用文件位置调整：
 
 ```wang
-import "../src/ui/font_atlas.wang" as font;
-import "../src/core/image.wang" as image;
+import "../src/ui/FontAtlas.wang" as font;
+import "../src/core/Image.wang" as image;
 @version("1")
 fn label(text: string, target: image.Image) {
     let face = font.load(text);
@@ -39,4 +39,4 @@ UTF-8 无 BOM，LF 分行，无尾换行，字段为单个 Tab 分隔。头为 B
 
 ## 证据
 
-`wang test tests/font_atlas.test.wang -j 1 -v` 与加 `--native` 各通过 3 项。含中英文、非 BMP、空白、换行、未收录字符、非法输入、透明混合、负偏移和裁剪；固定帧哈希 3184349296114623。另用本地 `build/fonts-probe/cooked.test.wang` 读取实际烘焙的 `Hello 世界中文!`，Sans 223×47、Serif 462×92，两端软件图像哈希分别为 4828541544769901 和 −4433908269158989。此数值对应特定字号及语料，不作为不同字体版本之间的通用基准。
+`wang test tests/FontAtlas.test.wang -j 1 -v` 与加 `--native` 各通过 3 项。含中英文、非 BMP、空白、换行、未收录字符、非法输入、透明混合、负偏移和裁剪；固定帧哈希 3184349296114623。另用本地 `build/fonts-probe/cooked.test.wang` 读取实际烘焙的 `Hello 世界中文!`，Sans 223×47、Serif 462×92，两端软件图像哈希分别为 4828541544769901 和 −4433908269158989。此数值对应特定字号及语料，不作为不同字体版本之间的通用基准。

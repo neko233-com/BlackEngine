@@ -13,7 +13,7 @@ $written='{"format":"be.gamepad/1","south":0,"east":64,"rt":18}'
 $name='gamepad.settings.json'
 Push-Location -LiteralPath $root
 try {
-    Invoke-BeProcess $Wang @('build-bin','tests/pad_storage.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $Wang @('build-bin','tests/PadStorage.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
 } finally { Pop-Location }
 
 function New-Game($Label) {
@@ -28,7 +28,7 @@ function Start-Probe($Game,$Mode) {
     if ($backend -eq 'native') { $si.FileName="$out/bin/BlackEngine-Editor.exe" }
     else {
         $si.FileName=$Wang
-        foreach ($arg in 'run','tests/pad_storage.wang','--') { $si.ArgumentList.Add($arg) }
+        foreach ($arg in 'run','tests/PadStorage.wang','--') { $si.ArgumentList.Add($arg) }
     }
     foreach ($arg in $Game,$Mode) { $si.ArgumentList.Add($arg) }
     [Diagnostics.Process]::Start($si)

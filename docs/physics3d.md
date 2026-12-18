@@ -1,6 +1,6 @@
 # physics3d — int64 定点 3D 刚体物理
 
-单文件模块：`src/physics/physics3d.wang`。测试：`tests/physics3d.test.wang`。其他仓库文件只读；未执行任何 git 写。
+单文件模块：`src/physics/Physics3d.wang`。测试：`tests/Physics3d.test.wang`。其他仓库文件只读；未执行任何 git 写。
 
 ## 权威状态与口径
 
@@ -44,9 +44,9 @@
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\physics\physics3d.wang
-& $w test tests\physics3d.test.wang -j 4 -v
-& $w test tests\physics3d.test.wang -j 4 --native -v
+& $w check src\physics\Physics3d.wang
+& $w test tests\Physics3d.test.wang -j 4 -v
+& $w test tests\Physics3d.test.wang -j 4 --native -v
 ```
 
 | 项 | 解释器 | native AOT |

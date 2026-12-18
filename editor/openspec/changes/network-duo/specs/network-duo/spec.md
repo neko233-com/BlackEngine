@@ -19,7 +19,7 @@ The editor MUST bind two explicitly confirmed players to one fresh local room, w
 - **THEN** launch two native clients with the same mode and room, synchronizing the two input masks in frame mode or mirroring P1 on P2 in state mode
 
 #### Scenario: Project-specific frame semantics
-- **WHEN** a Windows gameplay project supplies `src/duo.wang`
+- **WHEN** a Windows gameplay project supplies `src/Duo.wang`
 - **THEN** describe synchronized inputs without assuming that both seats control one actor; the project may interpret P1 and P2 separately and projects without the entry still use bitwise OR
 - **AND** distinguish memory-only linked sessions from independent saves bound to the staged source digest
 

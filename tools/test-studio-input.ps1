@@ -58,7 +58,7 @@ try {
         [IO.File]::WriteAllText("$path/steps.tsv",$p.body)
         $wang=Get-Wang
         Push-Location $path
-        try { Invoke-BeProcess $wang @('run',"$root/src/editor/desktop.wang",'--','input') 240 | Out-Null } finally { Pop-Location }
+        try { Invoke-BeProcess $wang @('run',"$root/src/editor/Desktop.wang",'--','input') 240 | Out-Null } finally { Pop-Location }
         $other=Get-Content "$path/result.json" -Raw | ConvertFrom-Json
         if (!$other.ok -or !$other.closed -or $other.checks -ne $r.checks -or $other.frames.Count -ne $r.frames.Count) {
             throw 'Incomplete interpreter evidence'

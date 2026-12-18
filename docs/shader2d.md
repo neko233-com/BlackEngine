@@ -1,6 +1,6 @@
 # 2D 精灵着色器
 
-[shader2d](../packages/shader2d/src/shader2d.wang) 提供描边、受击闪色、溶解、乘色和透明度，可在同一次精灵绘制中组合。适用于 Wang 程序已有的 `gui.Ui` 窗口与 `gui.Texture` 图集。实测 Windows x64、WGL 和 GLSL 1.20，使用 wang-gui v0.2.0。未接入游戏玩家、D3D12、WebGPU 或移动端后端。
+[shader2d](../packages/shader2d/src/Shader2d.wang) 提供描边、受击闪色、溶解、乘色和透明度，可在同一次精灵绘制中组合。适用于 Wang 程序已有的 `gui.Ui` 窗口与 `gui.Texture` 图集。实测 Windows x64、WGL 和 GLSL 1.20，使用 wang-gui v0.2.0。未接入游戏玩家、D3D12、WebGPU 或移动端后端。
 
 ## 查看效果
 

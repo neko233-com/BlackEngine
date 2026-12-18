@@ -1,6 +1,6 @@
 # Spine 4.3 动画模块
 
-[Spine.wang](../src/lib/Spine.wang) 是 BlackEngine 内置的 Spine 游戏层模块，与 [spine43.wang](spine43.md) 同层。公开 API 全部 PascalCase，字段沿用仓库 snake_case。底层是纯 Wang 的 `blackengine-spine43` 子集（非官方 Spine Runtime，不依赖 Unity / C# / 官方二进制）。
+[Spine.wang](../src/lib/Spine.wang) 是 BlackEngine 内置的 Spine 游戏层模块，与 [Spine43.wang](spine43.md) 同层。公开 API 全部 PascalCase，字段沿用仓库 snake_case。底层是纯 Wang 的 `blackengine-spine43` 子集（非官方 Spine Runtime，不依赖 Unity / C# / 官方二进制）。
 
 ## 引入
 
@@ -28,7 +28,7 @@ Spine.Collect(player, asset.sheet);
 let batch = Spine.Batch(player);
 ```
 
-包清单 `packages/spine/wang.toml`：`name = "blackengine-spine"`，`version = "1.0.0"`，`entry = "../../src/lib/Spine.wang"`。GPU 蒙皮继续由 [spine_gpu.wang](spine-gpu.md) 负责，本模块不依赖窗口或 GPU。
+包清单 `packages/spine/wang.toml`：`name = "blackengine-spine"`，`version = "1.0.0"`，`entry = "../../src/lib/Spine.wang"`。GPU 蒙皮继续由 [SpineGpu.wang](spine-gpu.md) 负责，本模块不依赖窗口或 GPU。
 
 ## 功能
 

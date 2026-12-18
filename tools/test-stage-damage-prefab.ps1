@@ -28,7 +28,7 @@ function Generate { & $helper -Project $project -SourceDirectory $src -RequireBi
 function Stage([switch]$Only,[switch]$Geometry) {
     $stage="$root/$([guid]::NewGuid().ToString('N'))"
     $null=[IO.Directory]::CreateDirectory("$stage/src")
-    $entry=$Geometry ? "$stage/src/player_geometry.wang" : "$stage/src/windows_player.wang"
+    $entry=$Geometry ? "$stage/src/PlayerGeometry.wang" : "$stage/src/WindowsPlayer.wang"
     Write-Text $entry '@version("1")'
     $null=& "$PSScriptRoot/stage-game.ps1" -Project $project -Stage $stage -Entry $entry -GameplayOnly:$Only
     $stage
@@ -130,7 +130,7 @@ try {
     $motion="$src/damage_motion.wang"
     $marker='// BlackEngine:damage-tween/1'
     Write-Text $prefab $tween
-    [IO.File]::Copy("$PSScriptRoot/../packages/damage-motion/src/lib.wang",$motion)
+    [IO.File]::Copy("$PSScriptRoot/../packages/damage-motion/src/Lib.wang",$motion)
     Refuse 'legacy component with tween' { Stage }
     foreach ($line in " $marker","$marker extra",($marker+'0'),"$marker`n`0",$marker.ToLowerInvariant()) {
         Write-Text $component $line

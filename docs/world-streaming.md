@@ -1,13 +1,13 @@
 # 世界分块调度
 
-[world_stream.wang](../src/scene/world_stream.wang) 按相机所在的 XZ 网格选择分块，控制场景中的预制体实例。每次调用推进一个固定 tick。调度器不读墙钟，`stream_tick` 的 `dt` 参数只保留接口兼容性。
+[WorldStream.wang](../src/scene/WorldStream.wang) 按相机所在的 XZ 网格选择分块，控制场景中的预制体实例。每次调用推进一个固定 tick。调度器不读墙钟，`stream_tick` 的 `dt` 参数只保留接口兼容性。
 
 ## 接入
 
 1. 用 `stream_config_new(chunk_size, radius)` 和 `stream_new(cfg, scene, manager)` 创建流。默认选择边长为 `2 × radius + 1` 的正方形。用 `stream_config_ring(cfg, inner)` 改为按欧氏距离计算的闭圆环。
 2. 将已解析的预制体传给 `stream_source_set_sized(ws, path, prefab, bytes)`，再调用 `stream_bind(ws, chunk_id(cx, cy), path)`。同一路径可供多个分块实例使用。成功发布返回从 1 开始的版本号，空白路径或非正字节数返回 0。
 3. 固定步长回放调用 `stream_tick_grid(ws, cx, cy)`。使用世界坐标可调用 `stream_tick(ws, center, dt)`，其中 X 和 Z 除以块边长后向下取整。两种入口都返回 `StreamTick`。
-4. 重新发布同一路径会标记已加载实例为脏。替换通过 [prefab_apply](../src/scene/prefab.wang) 对账，保留能匹配的实体 ID。卸载时移除实例并释放其资产句柄。
+4. 重新发布同一路径会标记已加载实例为脏。替换通过 [prefab_apply](../src/scene/Prefab.wang) 对账，保留能匹配的实体 ID。卸载时移除实例并释放其资产句柄。
 
 坐标范围是每轴 ±1,000,000,000，边界处裁掉越界邻块。半径为 0 至 32，内半径为 0 至外半径，块边长大于 0 且不超过 10¹⁵。配置非法时 `error` 非空，`rejected=1`，帧号保持不变。
 
@@ -41,7 +41,7 @@
 
 **稀疏范围**只为进入队列或显式绑定的坐标建立记录。未绑定块按 64 字节空模板处理，卸载后其记录保留至下一次调度。显式绑定和已发布源会持续保留，沿途不断注册新路径会扩大目录。当前使用线性查找，目录规模会影响调度耗时。
 
-**I/O 范围**由调用方准备预制体。[资产管理器](../src/assets/manager.wang) 记录路径、模拟读取和引用计数。调度器没有异步读盘、解压或 GPU 上传管线。字节进度用于控制提交时机，无法限制一次实例化的 CPU 耗时。
+**I/O 范围**由调用方准备预制体。[资产管理器](../src/assets/Manager.wang) 记录路径、模拟读取和引用计数。调度器没有异步读盘、解压或 GPU 上传管线。字节进度用于控制提交时机，无法限制一次实例化的 CPU 耗时。
 
 ## 验收
 
@@ -52,13 +52,13 @@
 $ErrorActionPreference = 'Stop'
 . ./scripts/guard.ps1
 $wang = Get-Wang
-Invoke-BeProcess $wang @('test','tests/world_stream.test.wang','--strict') 120
-Invoke-BeProcess $wang @('test','tests/world_stream.test.wang','--strict','--native') 120
+Invoke-BeProcess $wang @('test','tests/WorldStream.test.wang','--strict') 120
+Invoke-BeProcess $wang @('test','tests/WorldStream.test.wang','--strict','--native') 120
 $run = New-BeRunCache
 try {
     $bin = Join-Path $run.FullName 'bin'
     Invoke-BeProcess $wang @(
-        'build-bin','src/tools/world_stress.wang','--backend','native','--no-plugins','-o',$bin
+        'build-bin','src/tools/WorldStress.wang','--backend','native','--no-plugins','-o',$bin
     ) 300
     $exe = @(Get-ChildItem -LiteralPath $bin -File -Filter '*.exe')
     if ($exe.Count -ne 1) { throw 'Expected one native stress executable' }
@@ -68,6 +68,6 @@ try {
 }
 ```
 
-[压力入口](../src/tools/world_stress.wang) 在空白网格上反复跨界并跳转远处，独立运行两轮，每轮 4096 tick。程序逐 tick 断言常驻不超过 6 块及 384 字节、队列不超过 4 项、双向吞吐各不超过 128 字节、记录数不超过 12，并要求两轮摘要完全一致。
+[压力入口](../src/tools/WorldStress.wang) 在空白网格上反复跨界并跳转远处，独立运行两轮，每轮 4096 tick。程序逐 tick 断言常驻不超过 6 块及 384 字节、队列不超过 4 项、双向吞吐各不超过 128 字节、记录数不超过 12，并要求两轮摘要完全一致。
 
 该路线的实测基线为 `ticks=4096 peak_records=10 blocked=22013 checksum=127038620`。这里的峰值统计网格记录数，校验值覆盖调度计数和队列坐标。该结果仅验证这条合成路线的确定性和有界性，真实项目还需单独测试资产读取、场景实体数、帧时间及内存峰值。

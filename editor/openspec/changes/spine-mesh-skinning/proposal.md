@@ -9,4 +9,4 @@ Use ordered textured triangles and regions. No project code execution, player in
 - `spine-mesh-skinning`: Preview bone-weighted meshes on World and Canvas.
 
 ## Impact
-Editor lane owns rig_preview and rig_stage. QA lane owns tests/rig_ui.ps1 and tests/damage_ui.wang rig probes.
+Editor lane owns rig_preview and rig_stage. QA lane owns tests/rig_ui.ps1 and tests/DamageUi.wang rig probes.

@@ -80,13 +80,13 @@ pwsh -NoProfile -File ./tools/be.ps1 editor smoke
 #Apply.button:hover { background: #267bd0; }
 ```
 
-纯 Wang 的 [样式模块](../editor/src/stylesheet.wang) 提供 `unity()` 与 `admin()` 两套预设。任意位置的 `:root` 可以定义颜色和像素变量，后面的块可同类型覆盖前面的值，预设规则会跟随变化。同块重名、类型错误或未知属性会使整次修订失效。支持块注释、逗号分组、单元素的 ID、类和状态组合。可用状态有 hover、active、focus、disabled。样式属性覆盖颜色、背景、边框、圆角和间距。变量缺失时可以使用类型匹配的字面量回退。含预设在内，最多 64 个变量、256 条展开后的选择器规则。
+纯 Wang 的 [样式模块](../editor/src/Stylesheet.wang) 提供 `unity()` 与 `admin()` 两套预设。任意位置的 `:root` 可以定义颜色和像素变量，后面的块可同类型覆盖前面的值，预设规则会跟随变化。同块重名、类型错误或未知属性会使整次修订失效。支持块注释、逗号分组、单元素的 ID、类和状态组合。可用状态有 hover、active、focus、disabled。样式属性覆盖颜色、背景、边框、圆角和间距。变量缺失时可以使用类型匹配的字面量回退。含预设在内，最多 64 个变量、256 条展开后的选择器规则。
 
-[Flex 模块](../editor/src/flex.wang) 提供 `toolbar()` 和 `admin()` 示例。构建一次 Box 与 Item，给 `layout` 传入容器矩形。复用每个 Item 的 x、y、w、h，也可把矩形传给嵌套容器。支持反向、换行、百分比、伸缩、最小最大尺寸和两轴对齐。一个容器最多 256 项。这些功能只覆盖 CSS 的一部分。
+[Flex 模块](../editor/src/Flex.wang) 提供 `toolbar()` 和 `admin()` 示例。构建一次 Box 与 Item，给 `layout` 传入容器矩形。复用每个 Item 的 x、y、w、h，也可把矩形传给嵌套容器。支持反向、换行、百分比、伸缩、最小最大尺寸和两轴对齐。一个容器最多 256 项。这些功能只覆盖 CSS 的一部分。
 
 将 Item 的 `hidden` 设为 true，下一次成功布局会清空几何，跳过该项和它的间隙。恢复时沿用原来的注册位置。`autoStart`、`autoEnd` 在伸缩后、主轴对齐之前按行平分剩余空间，反向排列时方向随之改变。
 
-在项目设置（Ctrl+,）中选择 **Project Overview**，可以查看使用后台管理预设的[工程概览](../editor/src/dashboard.wang)。四张卡片显示当前工程的窗口、构建平台、应用标识和编辑器偏好。点击卡片或用方向键选择后按 Enter 进入相应页面。进入构建设置不会自动发起构建。Esc 返回工作区。
+在项目设置（Ctrl+,）中选择 **Project Overview**，可以查看使用后台管理预设的[工程概览](../editor/src/Dashboard.wang)。四张卡片显示当前工程的窗口、构建平台、应用标识和编辑器偏好。点击卡片或用方向键选择后按 Enter 进入相应页面。进入构建设置不会自动发起构建。Esc 返回工作区。
 
 ## 音频检查器
 
@@ -107,7 +107,7 @@ pwsh -NoProfile -File ./tools/be.ps1 editor smoke
 ## 复验
 
 ```powershell
-pwsh -NoProfile -File ./tools/be.ps1 test tests/editor_layout.test.wang tests/editor_ui.test.wang
+pwsh -NoProfile -File ./tools/be.ps1 test tests/EditorLayout.test.wang tests/EditorUi.test.wang
 pwsh -NoProfile -File ./scripts/guard.test.ps1
 pwsh -NoProfile -File ./tools/test-templates.ps1 -CreateOnly
 pwsh -NoProfile -File ./editor/tools/test-editor-contract.ps1 -Units -Matrix

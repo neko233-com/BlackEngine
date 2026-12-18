@@ -5,7 +5,7 @@ param([Parameter(Mandatory)][string]$Stage,[Parameter(Mandatory)][string]$Id)
 $ErrorActionPreference = 'Stop'
 if ([IO.Path]::GetFileName($Stage) -cnotmatch '^\.be-create-[a-f0-9]{32}$') { throw 'Expected a new template staging directory' }
 if ($Id -ne 'demo2d') { return }
-$file = Join-Path $Stage 'src/anime.wang'
+$file = Join-Path $Stage 'src/Anime.wang'
 $text = [IO.File]::ReadAllText($file).Replace("`r`n","`n")
 $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text)))
 if ($hash -ne '298BD8F2AD4148B566F38E3B8DCD65B7739117D504AC45ECEF0F904C62E36749') {

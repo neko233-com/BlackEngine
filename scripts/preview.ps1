@@ -16,11 +16,11 @@ $root=Split-Path $PSScriptRoot
 $Mode=$Mode.ToLowerInvariant()
 if($DataOnly -and (!$JsonLines -or $Mode -ne 'canvas')){throw 'DataOnly requires canvas and JsonLines'}
 if($Commands.Count -gt 256){throw 'Maximum 256 preview commands'}
-$entry='src/tools/preview_cli.wang'
+$entry='src/tools/PreviewCli.wang'
 $staged='preview.obj'
 $limit=4MB
-if($Mode -eq 'audio'){$entry='src/tools/wave_preview.wang';$staged='preview.wav';$limit=32MB}
-if($Mode -eq 'canvas'){$entry='src/tools/canvas_preview.wang';$staged='preview.canvas';$limit=32KB}
+if($Mode -eq 'audio'){$entry='src/tools/WavePreview.wang';$staged='preview.wav';$limit=32MB}
+if($Mode -eq 'canvas'){$entry='src/tools/CanvasPreview.wang';$staged='preview.canvas';$limit=32KB}
 if($Mode -ne 'material'){
     $ext=[IO.Path]::GetExtension($staged)
     if(!$Model){throw "Specify a $ext file after $Mode"}

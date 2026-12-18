@@ -67,7 +67,7 @@ if ($status.rows.Count) {
 
 `query.project_tasks(b,role,owner,id,offset,limit,fields)` 直接从看板生成指定列，使用 `query.field_error(fields)` 可在读取缓存前校验列名，空字符串返回值表示通过。
 
-在 PM 源码中导入 [query.wang](../src/query.wang) 并调用 `query.select(b, section, role, owner, id, offset, limit)`。前三个筛选字符串 `role`、`owner`、`id` 传空串表示不筛选，`offset` 和 `limit` 为 `int64`。接口接受非负偏移，调用方传入的偏移超过总数时直接返回空页。摘要和诊断也传入默认参数 `0,16`。非法看板、未知分区、无效筛选或越界分页参数返回 `ok=false` 和 `error`。纯查询不添加项目名和修订号，由 CLI 在成功结果上附加修订号。
+在 PM 源码中导入 [Query.wang](../src/Query.wang) 并调用 `query.select(b, section, role, owner, id, offset, limit)`。前三个筛选字符串 `role`、`owner`、`id` 传空串表示不筛选，`offset` 和 `limit` 为 `int64`。接口接受非负偏移，调用方传入的偏移超过总数时直接返回空页。摘要和诊断也传入默认参数 `0,16`。非法看板、未知分区、无效筛选或越界分页参数返回 `ok=false` 和 `error`。纯查询不添加项目名和修订号，由 CLI 在成功结果上附加修订号。
 
 ## 轮询与提交预检
 

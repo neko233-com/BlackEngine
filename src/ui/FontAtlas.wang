@@ -1,0 +1,245 @@
+// BEF1 grayscale bitmap atlas. No runtime font files, system text calls or
+// implicit fallback to the legacy 5x7 ASCII font. Keep one Face per size.
+import "../core/Image.wang" as image;
+@Version("1")
+
+pub class Glyph {
+    ch: string;
+    x: int64; y: int64; w: int64; h: int64;
+    dx: int64; dy: int64; advance: int64;
+}
+pub class Face {
+    valid: bool; error: string;
+    size: int64; width: int64; height: int64; line_height: int64; baseline: int64;
+    glyphs: List<Glyph>; index: Map<string, int64>; rows: List<string>;
+}
+pub class Positioned {
+    x: int64; y: int64; glyph: Glyph;
+}
+pub class Run {
+    width: int64; height: int64; lines: int64; missing: int64;
+    glyphs: List<Positioned>;
+}
+
+fn Reject(reason: string) -> Face {
+    return new Face {
+        valid: false, error: reason, size: 0, width: 0, height: 0, line_height: 0, baseline: 0,
+        glyphs: List.New(), index: Map.New(), rows: List.New(),
+    };
+}
+
+// Parse decimal metrics strictly rather than accepting a numeric prefix.
+// All legal magnitudes are <= 16384, so the sentinel cannot be a metric.
+fn Number(s: string) -> int64 {
+    if (s.Len() == 0 || s.Len() > 5) { return 999999; }
+    var sign: int64 = 1;
+    var i: int32 = 0;
+    if (s.StartsWith("-")) { sign = -1; i = 1; }
+    if (i >= s.Len() || (s.Substr(i, 1) == "0" && s != "0")) { return 999999; }
+    var value: int64 = 0;
+    while (i < s.Len()) {
+        let d = "0123456789".IndexOf(s.Substr(i, 1));
+        if (d < 0) { return 999999; }
+        value = value * 10 + d;
+        i += 1;
+    }
+    return value * sign;
+}
+
+// UTF-8 bytes (unsigned, big-endian) preserve Unicode scalar ordering.
+// Ptr.ToCstr owns its buffer; no FFI, locale or platform comparison.
+fn Key(ch: string) -> int64 {
+    if (ch.Len() != 1) { return -1; }
+    let p = Ptr.ToCstr(ch);
+    var value: int64 = Ptr.LoadU8(p);
+    var i: int64 = 1;
+    while (i < 4 && Ptr.LoadU8(Ptr.Add(p, i)) != 0) {
+        value = value * 256 + Ptr.LoadU8(Ptr.Add(p, i));
+        i += 1;
+    }
+    Ptr.Free(p);
+    if (value < 32 || value == 127) { return -1; }
+    return value;
+}
+
+fn ReadGlyph(f: Face, line: string, previous: int64) -> int64 {
+    if (line.Len() > 80) { return -1; }
+    let parts = line.Split("\t");
+    if (parts.Len() != 8) { return -1; }
+    let ch = parts.Get(0);
+    let order = Key(ch);
+    if (order <= previous || order < 32) { return -1; }
+    let g = new Glyph {
+        ch: ch, x: Number(parts.Get(1)), y: Number(parts.Get(2)),
+        w: Number(parts.Get(3)), h: Number(parts.Get(4)),
+        dx: Number(parts.Get(5)), dy: Number(parts.Get(6)), advance: Number(parts.Get(7)),
+    };
+    if (g.x < 0 || g.y < 0 || g.w < 0 || g.h < 0 || g.w > 512 || g.h > 512 ||
+        g.x + g.w > f.width || g.y + g.h > f.height ||
+        g.dx < -256 || g.dx > 256 || g.dy < -256 || g.dy > 256 ||
+        g.advance < 0 || g.advance > 256) { return -1; }
+    if (g.w == 0 || g.h == 0) {
+        if (g.w != 0 || g.h != 0 || g.x != 0 || g.y != 0 || g.dx != 0 || g.dy != 0 || ch == "?") { return -1; }
+    }
+    if (ch == " " && (g.w != 0 || g.advance == 0)) { return -1; }
+    f.index.Set(ch, f.glyphs.Len());
+    f.glyphs.Push(g);
+    return order;
+}
+
+fn LowercaseHex(row: string) -> bool {
+    let digits = "0123456789abcdef";
+    var s = row;
+    var i: int32 = 0;
+    while (i < 16 && s != "") {
+        s = s.Replace(digits.Substr(i, 1), "");
+        i += 1;
+    }
+    return s == "";
+}
+
+pub fn Load(text: string) -> Face {
+    if (text.Len() < 20 || text.Len() > 35000000 || text.IndexOf("\r") >= 0 ||
+        text.Len() - text.Replace("\n", "").Len() > 20480) { return Reject("size or line endings"); }
+    let lines = text.Split("\n");
+    if (lines.Len() < 4 || lines.Get(0).Len() > 80) { return Reject("missing rows"); }
+    let header = lines.Get(0).Split("\t");
+    if (header.Len() != 7 || header.Get(0) != "BEF1") { return Reject("header"); }
+    let f = Reject("");
+    f.size = Number(header.Get(1));
+    f.width = Number(header.Get(2));
+    f.height = Number(header.Get(3));
+    f.line_height = Number(header.Get(4));
+    f.baseline = Number(header.Get(5));
+    let count = Number(header.Get(6));
+    if (f.size < 8 || f.size > 96 || f.width < 1 || f.width > 4096 || f.height < 1 || f.height > 4096 ||
+        f.line_height < 1 || f.line_height > 256 || f.baseline < 1 || f.baseline > f.line_height ||
+        count < 2 || count > 16384 || lines.Len() != 1 + count + f.height) { return Reject("metrics"); }
+    var i: int64 = 1;
+    var previous: int64 = 0;
+    while (i <= count) {
+        previous = ReadGlyph(f, lines.Get(i as int32), previous);
+        if (previous < 0) { return Reject("glyph " + ToString(i)); }
+        i += 1;
+    }
+    if (!f.index.Has(" ") || !f.index.Has("?")) { return Reject("fallback"); }
+    while (i < lines.Len()) {
+        let row = lines.Get(i as int32);
+        if (row.Len() != f.width * 2 || !LowercaseHex(row)) { return Reject("coverage"); }
+        f.rows.Push(row);
+        i += 1;
+    }
+    f.valid = true;
+    return f;
+}
+
+// One scalar per glyph. UTF-8, not a byte-indexed ASCII loop. Advance and
+// logical line height are independent of ink bounds and overhanging glyphs.
+pub fn Layout(f: Face, text: string, max_width: int64) -> Run {
+    let run = new Run { width: 0, height: 0, lines: 0, missing: 0, glyphs: List.New() };
+    if (!f.valid || text == "" || text.Len() > 65536 || max_width < 0) { return run; }
+    let chars = text.Replace("\r\n", "\n").Replace("\r", "\n").Split("");
+    run.lines = 1;
+    var pen: int64 = 0;
+    var i: int32 = 0;
+    while (i < chars.Len()) {
+        var ch = chars.Get(i);
+        i += 1;
+        if (ch == "\n") {
+            pen = 0;
+            run.lines += 1;
+            continue;
+        }
+        var spaces: int64 = 1;
+        if (ch == "\t") { ch = " "; spaces = 4; }
+        if (!f.index.Has(ch)) {
+            ch = "?";
+            run.missing += 1;
+        }
+        let g = f.glyphs.Get(f.index.Get(ch) as int32);
+        let advance = g.advance * spaces;
+        if (max_width > 0 && pen > 0 && pen + advance > max_width) {
+            pen = 0;
+            run.lines += 1;
+        }
+        if (g.w > 0) {
+            run.glyphs.Push(new Positioned { x: pen + g.dx, y: (run.lines - 1) * f.line_height + g.dy, glyph: g });
+        }
+        pen += advance;
+        if (pen > run.width) { run.width = pen; }
+    }
+    run.height = run.lines * f.line_height;
+    return run;
+}
+
+fn Nibble(v: int64) -> int64 {
+    if (v <= 57) { return v - 48; }
+    return v - 87;
+}
+
+// R8 in row order for a GPU upload. Keep only one unpacked scanline if desired.
+pub fn Row(f: Face, y: int64) -> List<int64> {
+    let out: List<int64> = List.New();
+    if (!f.valid || y < 0 || y >= f.height) { return out; }
+    let p = Ptr.ToCstr(f.rows.Get(y as int32));
+    var i: int64 = 0;
+    while (i < f.width * 2) {
+        out.Push(16 * Nibble(Ptr.LoadU8(Ptr.Add(p, i))) + Nibble(Ptr.LoadU8(Ptr.Add(p, i + 1))));
+        i += 2;
+    }
+    Ptr.Free(p);
+    return out;
+}
+
+pub fn Quads(f: Face, run: Run, x: int64, y: int64) -> List<float64> {
+    let out: List<float64> = List.New();
+    if (!f.valid) { return out; }
+    var i: int32 = 0;
+    while (i < run.glyphs.Len()) {
+        let p = run.glyphs.Get(i);
+        let g = p.glyph;
+        out.Push((x + p.x) as float64);
+        out.Push((y + p.y) as float64);
+        out.Push(g.w as float64);
+        out.Push(g.h as float64);
+        out.Push((g.x as float64) / (f.width as float64));
+        out.Push((g.y as float64) / (f.height as float64));
+        out.Push(((g.x + g.w) as float64) / (f.width as float64));
+        out.Push(((g.y + g.h) as float64) / (f.height as float64));
+        i += 1;
+    }
+    return out;
+}
+
+pub fn Draw(f: Face, run: Run, img: image.Image, x: int64, y: int64, rgb: int64) -> int64 {
+    if (!f.valid || rgb < 0 || rgb > 16777215) { return 0; }
+    let red = rgb / 65536;
+    let green = rgb / 256 % 256;
+    let blue = rgb % 256;
+    var i: int32 = 0;
+    while (i < run.glyphs.Len()) {
+        let q = run.glyphs.Get(i);
+        let g = q.glyph;
+        if (g.x < 0 || g.y < 0 || g.x + g.w > f.width || g.y + g.h > f.height) { return 0; }
+        let left = x + q.x;
+        let top = y + q.y;
+        let start = Math.Imax(0, -left);
+        let stop = Math.Imin(g.w, img.w - left);
+        var yy = Math.Imax(0, -top);
+        let bottom = Math.Imin(g.h, img.h - top);
+        while (yy < bottom && start < stop) {
+            let p = Ptr.ToCstr(f.rows.Get((g.y + yy) as int32));
+            var xx = start;
+            while (xx < stop) {
+                let at = (g.x + xx) * 2;
+                let a = 16 * Nibble(Ptr.LoadU8(Ptr.Add(p, at))) + Nibble(Ptr.LoadU8(Ptr.Add(p, at + 1)));
+                if (a != 0) { image.Blend(img, left + xx, top + yy, red, green, blue, a); }
+                xx += 1;
+            }
+            Ptr.Free(p);
+            yy += 1;
+        }
+        i += 1;
+    }
+    return run.glyphs.Len() as int64;
+}

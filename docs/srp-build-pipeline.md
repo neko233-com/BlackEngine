@@ -1,4 +1,4 @@
-# SRP-style 构建流水线（`src/tools/srp.wang`）
+# SRP-style 构建流水线（`src/tools/Srp.wang`）
 
 对标 Unity SRP / 可编程 build pipeline：用户声明步骤（id / kind / enabled / deps / params），
 引擎负责依赖排序、循环检测、处理器派发、报告与确定性文本。纯 Wang，公开 API PascalCase。
@@ -11,7 +11,7 @@
 - `[blocked]`：Android APK/NDK、iOS Xcode codesign 在本机/本车道缺工具链，显式报错，不静默降级。
 - 无全局可变状态：顶层只有不可变字符串字面量；所有状态经参数/返回值传递（AOT 安全）。
 - 无墙钟、无随机源。字节数来自 `(name, platform)` 的 SHA256 派生hash + 固定系数，不是真实文件大小。
-- 只读参考：`src/tools/distribution.wang`、`tools/be.ps1`、`scripts/pack.ps1` 未修改；
+- 只读参考：`src/tools/Distribution.wang`、`tools/be.ps1`、`scripts/pack.ps1` 未修改；
   未接入 `main.wang` / CLI；未改 `docs/interface-lock.md`（本车道只新增 API，不改既有签名）。
 
 ## 数据流
@@ -142,13 +142,13 @@ params:
 新编译器：`C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe`
 
 ```
-wang check src\tools\srp.wang
+wang check src\tools\Srp.wang
   ok: 2 module(s), 93 function(s), 10 struct(s)
 
-wang test tests\srp.test.wang
+wang test tests\Srp.test.wang
   result: 10 passed, 0 skipped, 0 failed, 10 total
 
-wang test tests\srp.test.wang --native
+wang test tests\Srp.test.wang --native
   native: 10 passed, 0 failed, 0 unsupported, 1 file(s)
 ```
 

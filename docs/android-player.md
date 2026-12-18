@@ -1,6 +1,6 @@
 # Android 原生 Player
 
-支持 BlackEngine 参考场景和实现游戏 ABI 的 Wang 工程打包为原生 APK 或 [Android App Bundle](android-app-bundle.md)，不是任意 Android 项目的通用导出器。入口 `src/player_geometry.wang` 提供 `player_geometry()`、`player_yaw(ms)` 和 `player_step(...)`。Wang AOT 负责基础几何生成、动画角度和行为状态转换，含 GLB 的场景在构建时预烘焙为 BE2；Android 宿主负责生命周期、输入、AudioTrack 播放、GLES 3.0 呈现和资源更新。3D 普通帧只更新 uniform，创建 GL 上下文或切换场景时上传顶点缓冲；2D 每帧上传项目给出的精灵实例。无 WebView、HTML、Wasm 或 JS 依赖。未使用 Unity Player 或 Unity 运行库。
+支持 BlackEngine 参考场景和实现游戏 ABI 的 Wang 工程打包为原生 APK 或 [Android App Bundle](android-app-bundle.md)，不是任意 Android 项目的通用导出器。入口 `src/PlayerGeometry.wang` 提供 `player_geometry()`、`player_yaw(ms)` 和 `player_step(...)`。Wang AOT 负责基础几何生成、动画角度和行为状态转换，含 GLB 的场景在构建时预烘焙为 BE2；Android 宿主负责生命周期、输入、AudioTrack 播放、GLES 3.0 呈现和资源更新。3D 普通帧只更新 uniform，创建 GL 上下文或切换场景时上传顶点缓冲；2D 每帧上传项目给出的精灵实例。无 WebView、HTML、Wasm 或 JS 依赖。未使用 Unity Player 或 Unity 运行库。
 
 ## 本机构建与验证
 

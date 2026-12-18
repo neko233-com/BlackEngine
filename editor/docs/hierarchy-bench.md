@@ -1,6 +1,6 @@
 # Hierarchy 行索引与性能复验
 
-[工作区](../src/workspace.wang) 在场景文档变化、行重新解码和父子关系绑定后调用一次 [hierarchy_rows.bind](../src/hierarchy_rows.wang)。缓存由每个工作区独立持有。切换相机、移动鼠标、滚动和选中对象复用当前索引。
+[工作区](../src/Workspace.wang) 在场景文档变化、行重新解码和父子关系绑定后调用一次 [hierarchy_rows.bind](../src/HierarchyRows.wang)。缓存由每个工作区独立持有。切换相机、移动鼠标、滚动和选中对象复用当前索引。
 
 - **定位**。按稳定 ID 进入哈希桶，并检查完整 ID。找不到旧 ID 时仍回到首行。反向索引把源行映射到当前可见位置，命中前核对可见列表，避免折叠或过滤后的旧位置指向其他对象。
 - **折叠**。从后向前记录每个先序子树的结束位置。空查询遇到已折叠分支时，直接跳到下一个兄弟或祖先的后续节点。实际绘制仍只处理滚动窗口中的行。
@@ -17,7 +17,7 @@ pwsh -NoProfile -File ./tools/be.ps1 unit hierarchy-rows
 pwsh -NoProfile -File ./editor/tests/hierarchy_bench.ps1
 ```
 
-[单元测试](../tests/hierarchy-rows.test.wang) 覆盖哈希冲突、重命名、筛选、嵌套折叠、反向定位和滚动。另有 [native 对照程序](../tests/hierarchy_bench.wang)，在同一个进程中对同一份 4096 行合成数据运行两条路径。每 64 行包含一个根和 63 个子项。旧路径保留逐项查 ID、`gui.filter`、`ancestry.visible` 和 `gui.select_index`。新路径复用行索引。程序逐项核对代表性搜索及折叠结果，每轮校验两条路径的返回值摘要。先预热一次，再交替先后顺序测量五轮。脚本分别取两组耗时中位数。
+[单元测试](../tests/HierarchyRows.test.wang) 覆盖哈希冲突、重命名、筛选、嵌套折叠、反向定位和滚动。另有 [native 对照程序](../tests/HierarchyBench.wang)，在同一个进程中对同一份 4096 行合成数据运行两条路径。每 64 行包含一个根和 63 个子项。旧路径保留逐项查 ID、`gui.filter`、`ancestry.visible` 和 `gui.select_index`。新路径复用行索引。程序逐项核对代表性搜索及折叠结果，每轮校验两条路径的返回值摘要。先预热一次，再交替先后顺序测量五轮。脚本分别取两组耗时中位数。
 
 ## 一次 Windows x64 本机记录
 

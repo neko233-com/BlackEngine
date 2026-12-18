@@ -11,7 +11,7 @@ Wang 内置 `Log.*`（PascalCase builtin）可用，但：
 - native AOT 对 `Log.InfoFields` / `Log.Event` 报 unsupported（`wang/docs/logging.md`）；
 - 没有按 level/module/substring 的路由与显式 sink 列表。
 
-`src/core/engine_log.wang` 不依赖内置 `Log`：logger 由 `LogCreate` 返回，状态全部挂在实例上；
+`src/core/EngineLog.wang` 不依赖内置 `Log`：logger 由 `LogCreate` 返回，状态全部挂在实例上；
 时钟由调用方注入；sink 回调用显式 id + if 链分发，无函数指针、无全局可变、无墙钟、无随机源。
 
 ## 2. 公开 API（全部 PascalCase）
@@ -66,10 +66,10 @@ Wang 内置 `Log.*`（PascalCase builtin）可用，但：
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\core\engine_log.wang            # ok: 1 module(s), 60 function(s), 3 struct(s)
-& $w check tests\engine_log.test.wang          # ok: 2 module(s), 70 function(s), 3 struct(s)
-& $w test tests\engine_log.test.wang -j 1 -v          # 9 passed, 0 skipped, 0 failed
-& $w test tests\engine_log.test.wang -j 1 --native -v # native: 9 passed, 0 failed, 0 unsupported
+& $w check src\core\EngineLog.wang            # ok: 1 module(s), 60 function(s), 3 struct(s)
+& $w check tests\EngineLog.test.wang          # ok: 2 module(s), 70 function(s), 3 struct(s)
+& $w test tests\EngineLog.test.wang -j 1 -v          # 9 passed, 0 skipped, 0 failed
+& $w test tests\EngineLog.test.wang -j 1 --native -v # native: 9 passed, 0 failed, 0 unsupported
 ```
 
 双跑用例 `double_run_is_byte_identical_and_sha256_matches` 从全新 logger 各跑一遍相同操作序列，

@@ -1,15 +1,15 @@
 # 2.5D 像素精灵与 3D 网格混合渲染
 
-[Billboard](../src/render/billboard.wang) 把图集中的一块像素图放在透视或正交相机前，与 [3D 软件管线](../src/render/pipeline.wang) 共用同一张 `image.Image` 的 RGB 和深度缓冲。[示例场景](../src/tools/billboard_shot.wang) 用网格搭出石台，用锁定世界 Y 轴的精灵画树，用平行于画面的精灵画悬浮晶体。
+[Billboard](../src/render/Billboard.wang) 把图集中的一块像素图放在透视或正交相机前，与 [3D 软件管线](../src/render/Pipeline.wang) 共用同一张 `image.Image` 的 RGB 和深度缓冲。[示例场景](../src/tools/BillboardShot.wang) 用网格搭出石台，用锁定世界 Y 轴的精灵画树，用平行于画面的精灵画悬浮晶体。
 
 ## 接入一帧
 
 以下片段适用于 `src/tools/` 下的 Wang 文件。准备好相机 `cam`、场景 `sc`、目标图 `dst`、图集 `atlas` 和透明度列表 `mask` 后，初始化一次视图、精灵和渲染统计对象。
 
 ```wang
-import "../core/image.wang" as image;
-import "../render/pipeline.wang" as pipeline;
-import "../render/billboard.wang" as bb;
+import "../core/Image.wang" as image;
+import "../render/Pipeline.wang" as pipeline;
+import "../render/Billboard.wang" as bb;
 ```
 
 ```wang
@@ -62,18 +62,18 @@ Assert(bb.draw(view, dst, tree) >= 0);
 
 ## 双端测试与小场景出图
 
-在仓库根目录用 Windows x64 的 `pwsh 7.7+` 运行。[测试文件](../tests/billboard.test.wang) 中的 5 个基础用例覆盖图集裁剪与镜像、网格遮挡、距离 1 和 0.5 时的反向绘制顺序、相机裁剪与像素对齐、直立精灵部分穿过近裁剪面。另有 3 个回归用例检查网格完全越界、部分穿过近面或远面、同时跨过两面时的遮挡与插值。两套测试串行执行，出图只跑一次原生程序。示例的 640×360 RGB 帧指纹为 `frame_hash=-6324858937898588`。
+在仓库根目录用 Windows x64 的 `pwsh 7.7+` 运行。[测试文件](../tests/Billboard.test.wang) 中的 5 个基础用例覆盖图集裁剪与镜像、网格遮挡、距离 1 和 0.5 时的反向绘制顺序、相机裁剪与像素对齐、直立精灵部分穿过近裁剪面。另有 3 个回归用例检查网格完全越界、部分穿过近面或远面、同时跨过两面时的遮挡与插值。两套测试串行执行，出图只跑一次原生程序。示例的 640×360 RGB 帧指纹为 `frame_hash=-6324858937898588`。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
 . ./scripts/guard.ps1
 $wang = Get-Wang
-Invoke-BeProcess $wang @('test','tests/billboard.test.wang','-j','1') 120
-Invoke-BeProcess $wang @('test','tests/billboard.test.wang','-j','1','--native') 300
+Invoke-BeProcess $wang @('test','tests/Billboard.test.wang','-j','1') 120
+Invoke-BeProcess $wang @('test','tests/Billboard.test.wang','-j','1','--native') 300
 $run = New-BeRunCache
 try {
     $bin = Join-Path $run.FullName 'bin'
-    Invoke-BeProcess $wang @('build-bin','src/tools/billboard_shot.wang','--backend','native','--no-plugins','-o',$bin) 300
+    Invoke-BeProcess $wang @('build-bin','src/tools/BillboardShot.wang','--backend','native','--no-plugins','-o',$bin) 300
     Push-Location -LiteralPath $run.FullName
     try {
         $log = Invoke-BeProcess "$bin/blackengine.exe" @() 60

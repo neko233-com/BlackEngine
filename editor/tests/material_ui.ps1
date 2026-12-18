@@ -196,7 +196,7 @@ Push-Location -LiteralPath $root
 $oldWang=$env:WANG_EXE
 try {
     $env:WANG_EXE=$Wang
-    Invoke-BeProcess $Wang @('build-bin','tests/material_ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $Wang @('build-bin','tests/MaterialUi.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     & "$Engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $app
     if ($LASTEXITCODE) { throw 'Cannot create disposable gameplay project' }

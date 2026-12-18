@@ -1,0 +1,126 @@
+// Borrow a pinned, immutable RIFF snapshot. The index owns its peak tree only.
+// Each leaf contains the exact extrema of 64 frames per channel. A query
+// scans at most two partial leaves and merges full subtrees in between.
+@Version("1")
+
+pub class Index {
+    pcm:ptr;tree:ptr;channels:int64;rate:int64;frames:int64;
+    leaves:int64;processed:int64;offset:int64;error:string;
+    low:int64;high:int64;
+}
+pub fn Empty()->Index{
+    return new Index{pcm:Ptr.Null(),tree:Ptr.Null(),channels:0,rate:0,frames:0,
+        leaves:0,processed:0,offset:0,error:"",low:0,high:0};
+}
+pub fn Close(p:Index){
+    if(!Ptr.IsNull(p.tree)){Ptr.Free(p.tree);}
+    p.tree=Ptr.Null();p.pcm=Ptr.Null();p.channels=0;p.frames=0;p.rate=0;
+    p.leaves=0;p.processed=0;p.offset=0;p.low=0;p.high=0;p.error="";
+}
+fn Reject(p:Index,reason:string)->bool{
+    Close(p);p.error=reason;return false;
+}
+fn Word(data:ptr,at:int64)->int64{
+    return Ptr.LoadU8(Ptr.Add(data,at))+256*Ptr.LoadU8(Ptr.Add(data,at+1));
+}
+fn Dword(data:ptr,at:int64)->int64{
+    return Word(data,at)+65536*Word(data,at+2);
+}
+// This matches the PCM16 subset used by the command-line preview. Never
+// reopen the file by name after acquiring the bounded single-link snapshot.
+pub fn Inspect(p:Index,data:ptr,n:int64)->bool{
+    Close(p);
+    if(Ptr.IsNull(data) || n<44 || n>33554432){return Reject(p,"size");}
+    if(Dword(data,0)!=0x46464952 || Dword(data,4)!=n-8 || Dword(data,8)!=0x45564157){
+        return Reject(p,"invalid_riff");
+    }
+    var at:int64=12;var count:int64=0;
+    while(at<n){
+        if(count>=256 || n-at<8){return Reject(p,"chunk_header");}
+        let tag=Dword(data,at);let size=Dword(data,at+4);at+=8;count+=1;
+        if(size>n-at){return Reject(p,"truncated_chunk");}
+        if(tag==0x20746d66){
+            if(p.channels!=0 || (size!=16 && size!=18)){return Reject(p,"invalid_fmt");}
+            if(size==18 && Word(data,at+16)!=0){return Reject(p,"format_extension");}
+            p.channels=Word(data,at+2);p.rate=Dword(data,at+4);
+            if(Word(data,at)!=1 || Word(data,at+14)!=16 || p.channels<1 || p.channels>2){
+                return Reject(p,"expected_pcm16");
+            }
+            if(p.rate<8000 || p.rate>384000){return Reject(p,"invalid_rate");}
+            if(Word(data,at+12)!=2*p.channels || Dword(data,at+8)!=2*p.channels*p.rate){
+                return Reject(p,"invalid_alignment");
+            }
+        }else if(tag==0x61746164){
+            if(p.channels==0 || p.offset!=0 || size==0 || size%(2*p.channels)!=0){return Reject(p,"invalid_data");}
+            p.offset=at;p.frames=size/(2*p.channels);
+        }
+        at+=size;
+        if(size%2!=0){
+            if(at>=n || Ptr.LoadU8(Ptr.Add(data,at))!=0){return Reject(p,"invalid_padding");}
+            at+=1;
+        }
+    }
+    if(p.frames==0){return Reject(p,"missing_data");}
+    p.pcm=Ptr.Add(data,p.offset);
+    p.leaves=1;
+    while(p.leaves*64<p.frames){p.leaves*=2;}
+    p.tree=Ptr.Alloc(16*p.channels*p.leaves);
+    if(Ptr.IsNull(p.tree)){return Reject(p,"allocation");}
+    return true;
+}
+fn Span(p:Index,first:int64,last:int64,ch:int64){
+    var at=2*(first*p.channels+ch);let stop=2*last*p.channels;
+    let step=2*p.channels;
+    var low=p.low;var high=p.high;
+    while(at<stop){
+        var sample=Word(p.pcm,at);
+        if(sample>=32768){sample-=65536;}
+        if(sample<low){low=sample;}
+        if(sample>high){high=sample;}
+        at+=step;
+    }
+    p.low=low;p.high=high;
+}
+fn Node(p:Index,i:int64,ch:int64)->ptr{return Ptr.Add(p.tree,8*(p.channels*i+ch));}
+fn Merge(p:Index,i:int64,ch:int64){
+    let mem=Node(p,i,ch);
+    p.low=Math.Imin(p.low,Ptr.LoadI32(mem));p.high=Math.Imax(p.high,Ptr.LoadI32(Ptr.Add(mem,4)));
+}
+fn Store(p:Index,i:int64,ch:int64){
+    let mem=Node(p,i,ch);
+    Ptr.StoreI32(mem,p.low);Ptr.StoreI32(Ptr.Add(mem,4),p.high);
+}
+// Only publish completed leaves. A right child completes its parent.
+pub fn Advance(p:Index,blocks:int64)->bool{
+    if(blocks<=0 || p.frames==0 || p.processed>=p.frames){return false;}
+    var remaining=Math.Imin(2048,blocks);
+    while(remaining>0 && p.processed<p.frames){
+        let last=Math.Imin(p.frames,p.processed+64);
+        var ch:int64=0;
+        while(ch<p.channels){
+            var i=p.leaves+p.processed/64;
+            p.low=32767;p.high= -32768;
+            Span(p,p.processed,last,ch);Store(p,i,ch);
+            while(i>1 && i%2==1){Merge(p,i-1,ch);i=i/2;Store(p,i,ch);}
+            ch+=1;
+        }
+        remaining-=1;p.processed=last;
+    }
+    return true;
+}
+// Results are returned in p.low and p.high to avoid per-column allocations.
+pub fn Query(p:Index,first:int64,last:int64,ch:int64)->bool{
+    p.low=0;p.high=0;
+    if(first<0 || first>=last || last>p.processed || ch<0 || ch>=p.channels){return false;}
+    var a=(first+63)/64;var b=last/64;
+    p.low=32767;p.high= -32768;
+    if(a>=b){Span(p,first,last,ch);return true;}
+    Span(p,first,a*64,ch);Span(p,b*64,last,ch);
+    a+=p.leaves;b+=p.leaves;
+    while(a<b){
+        if(a%2==1){Merge(p,a,ch);a+=1;}
+        if(b%2==1){b-=1;Merge(p,b,ch);}
+        a=a/2;b=b/2;
+    }
+    return true;
+}

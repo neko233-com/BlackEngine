@@ -1,7 +1,7 @@
 # EditorUI — declarative custom EditorWindow framework
 
-Files owned by this lane: `src/editor/editor_ui.wang`, `tests/editor_ui.test.wang`, this doc.
-`editor.wang`, `layout.wang`, `ui/**`, `input/actions.wang` and `interface-lock.md` are read-only here.
+Files owned by this lane: `src/editor/EditorUi.wang`, `tests/EditorUi.test.wang`, this doc.
+`Editor.wang`, `Layout.wang`, `ui/**`, `input/Actions.wang` and `interface-lock.md` are read-only here.
 
 ## Why
 
@@ -12,7 +12,7 @@ singleton (native AOT does not keep `let` globals holding objects across calls).
 
 ## The 10-line declaration
 
-From `easiest_demo()` in `src/editor/editor_ui.wang`:
+From `easiest_demo()` in `src/editor/EditorUi.wang`:
 
 ```wang
 let ui = ui_new(320, 180);
@@ -100,7 +100,7 @@ return `true` when the value changed. Buttons return `clicked` directly.
   promotes to a fresh top `z`. `begin_frame` selection-sorts visible windows by
   `z` ascending and feeds their background quads first. Deterministic; ties
   never occur because `z` is monotonic.
-- **layout.wang read-only**: `ui_bind_panel` copies `layout.layout_panel(...)`
+- **Layout.wang read-only**: `ui_bind_panel` copies `layout.layout_panel(...)`
   into the window rect. No `layout_*` mutator is called; panel rects are never
   written by EditorUI.
 - **Events**: `event.UiEvent` is consumed read-only. Supported kinds:
@@ -122,9 +122,9 @@ return `true` when the value changed. Buttons return `clicked` directly.
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\editor\editor_ui.wang
-& $w test tests\editor_ui.test.wang -j 1
-& $w test tests\editor_ui.test.wang -j 1 --native
+& $w check src\editor\EditorUi.wang
+& $w test tests\EditorUi.test.wang -j 1
+& $w test tests\EditorUi.test.wang -j 1 --native
 ```
 
 `run_demo_sized` exists so the interpreter suite can prove determinism on a
@@ -143,9 +143,9 @@ string.
 
 | Command | Result |
 |---|---|
-| `& $w check src\editor\editor_ui.wang` | `ok: 10 module(s), 218 function(s), 29 struct(s)` |
-| `& $w test tests\editor_ui.test.wang -j 1` | `9 passed, 0 failed, 9 total` (double hash 4.9 s) |
-| `& $w test tests\editor_ui.test.wang -j 1 --native` | `9 passed, 0 failed, 0 unsupported, 1 file(s)` |
+| `& $w check src\editor\EditorUi.wang` | `ok: 10 module(s), 218 function(s), 29 struct(s)` |
+| `& $w test tests\EditorUi.test.wang -j 1` | `9 passed, 0 failed, 9 total` (double hash 4.9 s) |
+| `& $w test tests\EditorUi.test.wang -j 1 --native` | `9 passed, 0 failed, 0 unsupported, 1 file(s)` |
 | `run_demo_sized(..., 48, 32)` frame hash | `-272553695604456` on **both** backends; `draws=1`, `controls=8`, `rejected=0` |
 | `run_demo_sized(..., 320, 180)` PNG | `build/shots/editor_ui.png`, 173058 bytes, hash `5577937857193895` |
 

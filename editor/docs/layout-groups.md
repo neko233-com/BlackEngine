@@ -32,7 +32,7 @@
 
 ## 变更和命中
 
-用 [docktree.wang](../src/docktree.wang) 的 `transfer` 把标签拖到面板边缘，或用 `"tab"` 合并到目标组。最后一个参数指定插入点之前的目标标签，空字符串表示追加。边缘拆分时传空字符串。先在候选树上试排，只有新布局能容纳所有面板的最小尺寸时才提交。
+用 [Docktree.wang](../src/Docktree.wang) 的 `transfer` 把标签拖到面板边缘，或用 `"tab"` 合并到目标组。最后一个参数指定插入点之前的目标标签，空字符串表示追加。边缘拆分时传空字符串。先在候选树上试排，只有新布局能容纳所有面板的最小尺寸时才提交。
 
 ```wang
 let candidate=docking.tree();
@@ -47,7 +47,7 @@ if(docking.transfer(candidate,"Console","Hierarchy","bottom","") &&
 
 此示例适用于已有自定义树的工作区。普通列布局切换到自定义布局前，先用 `docking.seed` 传入当前列顺序和实际宽高。`layout.live_tree(book)` 借用当前行中的树，切换预设、保存尺寸或载入槽位后须重新获取。需要独立快照时使用 `layout.resolve`。使用 `owner` 查标签所在组，`count` 和 `tab_at` 获取组内顺序，`active` 和 `activate` 读取和切换活动标签。
 
-[layouts.wang](../src/layouts.wang) 的 `Plan` 复用所有面板和分隔线矩形。`rect(p,name)` 返回面板范围，`hit(p,x,y)` 返回所命中的面板名。分隔线不属于任何面板，用 `seam(p,x,y)` 命中。以下索引用于自定义树的 `seam_id`、`seam_index` 和 `divider_rect`。
+[Layouts.wang](../src/Layouts.wang) 的 `Plan` 复用所有面板和分隔线矩形。`rect(p,name)` 返回面板范围，`hit(p,x,y)` 返回所命中的面板名。分隔线不属于任何面板，用 `seam(p,x,y)` 命中。以下索引用于自定义树的 `seam_id`、`seam_index` 和 `divider_rect`。
 
 | 索引 | 标识 |
 | --- | --- |

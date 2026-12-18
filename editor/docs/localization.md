@@ -17,7 +17,7 @@ pwsh -NoProfile -File "$b/tools/templates.ps1" -Action Create -Id demo3d -SceneP
 [IO.File]::WriteAllText("$o\Green\.editor-disposable","yes")
 & $w test tests
 & $w test tests --native
-& $w build-bin tests/local-window.wang --backend native --no-plugins -o "$o\bin"
+& $w build-bin tests/LocalWindow.wang --backend native --no-plugins -o "$o\bin"
 $old=$env:LOCALAPPDATA
 try {
     $env:LOCALAPPDATA="$o\prefs"

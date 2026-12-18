@@ -11,7 +11,7 @@ if ($Start+$Count -gt 131072) { throw 'Start + Count exceeds the permutation per
 $w=Get-Wang
 $out=[IO.Directory]::CreateDirectory("$root/build/scene-matrix/$([guid]::NewGuid().ToString('N'))").FullName
 "Scene matrix: $out"
-$src="$root/tests/scene_matrix.wang"
+$src="$root/tests/SceneMatrix.wang"
 $assetPath="$root/assets/player.scene.json"
 Push-Location $root
 try {

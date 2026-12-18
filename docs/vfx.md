@@ -2,7 +2,7 @@
 
 在实际游戏中使用请先看 [各端 Player 粒子配置、检查器与验证](player-particles.md)。下文介绍底层 API 和独立演示。
 
-引擎内引入 `src/particles/vfx.wang`。外部项目可在 wang.toml 的 `[dependencies]` 声明 `vfx = { path = "../BlackEngine/packages/vfx" }` 后 `import vfx;`。框架项目直接使用 fw 入口，不同时加载镜像。经典 `particles/sim.wang` 仍是浮点可变 dt 模拟，不参与此协议。
+引擎内引入 `src/particles/Vfx.wang`。外部项目可在 wang.toml 的 `[dependencies]` 声明 `vfx = { path = "../BlackEngine/packages/vfx" }` 后 `import vfx;`。框架项目直接使用 fw 入口，不同时加载镜像。经典 `particles/Sim.wang` 仍是浮点可变 dt 模拟，不参与此协议。
 
 ```wang
 import vfx;
@@ -24,11 +24,11 @@ fn main() {
 - `VfxSnapshot(h)` 返回独立 List<int64>：魔数 1447450673（VFX1）、容量、种子、tick、命令链、按键排序的 8 元组（参数同 Submit，存活粒子 count 已裁剪）、末尾校验值。最大 36870 个元素。只传给同协议、容量、种子的 `VfxRestore(h,data)`。校验失败不修改世界，成功也不更改本地 Canvas。网络来源需业务层自行鉴权。
 - `VfxDraw(h,alpha)` 不推进模拟，alpha 为前帧 0 到当前帧 1000 的定点插值因子，越界返回空列表。每个粒子输出七个 float64：`[space,x,y,z,diameter,rgb24,opacity]`。默认 0 为世界 3D，Y 向上，接摄像机朝向四边形批次；勾选 Canvas 时调用 `VfxCanvas(h,true)`，space=1，X/Y 是相对调用方锚点的局部像素，Y 向下，100 px/单位，Z=0，直径换算为像素。关闭时 false。此 API 只生成绘制流，渲染器负责相机、锚点、排序、材质与 GPU 提交，不会自动显示。按需调用以避免无用的列表分配。
 
-验证：`wang test tests/vfx.test.wang -j 1 -v` 和同命令加 `--native`。两端 3/3，乱序、截断、快照回放与单步/批量到达 tick 13 都得到 2010254607；运动样本 (1.021,2.152,-2.993)，切换空间不改哈希。这组测试只覆盖模拟，不包含网络传输和终端显示。
+验证：`wang test tests/Vfx.test.wang -j 1 -v` 和同命令加 `--native`。两端 3/3，乱序、截断、快照回放与单步/批量到达 tick 13 都得到 2010254607；运动样本 (1.021,2.152,-2.993)，切换空间不改哈希。这组测试只覆盖模拟，不包含网络传输和终端显示。
 
 ## 从绘制流到屏幕
 
-同级工程还可在 `[dependencies]` 声明 `fx = { path = "../BlackEngine/packages/vfx-render" }`，用 `import fx;` 接收同一绘制流。无窗口依赖，直接消费列表，不需要改模拟或快照。完整示例在 [原生窗口](../tests/vfx-render/demo/src/main.wang) 和 [WGL 提交](../tests/vfx-render/demo/src/wgl.wang)。
+同级工程还可在 `[dependencies]` 声明 `fx = { path = "../BlackEngine/packages/vfx-render" }`，用 `import fx;` 接收同一绘制流。无窗口依赖，直接消费列表，不需要改模拟或快照。完整示例在 [原生窗口](../tests/vfx-render/demo/src/main.wang) 和 [WGL 提交](../tests/vfx-render/demo/src/Wgl.wang)。
 
 ```wang
 let view = fx.VfxView(1280, 720);
@@ -48,7 +48,7 @@ if (fx.VfxPrepare(view, vfx.VfxDraw(h, 750))) {
 
 - 世界流使用引擎右手相机，按中心深度裁掉 near/far 外的粒子，用垂直视角和深度把直径投影成像素，最小 1 px；从远到近稳定排序。Canvas 流仅加锚点（默认中心），不再次翻转 Y 或换算单位，按原顺序绘制。多层按调用顺序提交。
 - 宽高分别 1..16384，裁剪为视口内的半开矩形 `left,top,right,bottom`。视角 1..179°、0.001 ≤ near < far ≤ 10⁹，相机方向与上向量不能共线。每批最多 4096 个同空间粒子，坐标绝对值 ≤ 10⁹、直径 (0,16384]、颜色为 RGB24 整数、不透明度 [0,1]。空流成功清空；非法流返回 false，保留上次批次。四边形及内部列表按峰值复用，视为只读，不跨下次成功准备持有。
-- 纯 Wang 参考绘制：`fx.VfxPaint(view, target, false)` 对同尺寸 `core/image.wang` 的 Image 作 source-over，传 true 作饱和加色。返回包括重叠的绘制像素数，尺寸不符返回 −1。只写 RGB，不读写场景深度。示例为屏幕朝向纯色方片，没有纹理、实体遮挡、跨平台宿主自动接入或网络传输。
+- 纯 Wang 参考绘制：`fx.VfxPaint(view, target, false)` 对同尺寸 `core/Image.wang` 的 Image 作 source-over，传 true 作饱和加色。返回包括重叠的绘制像素数，尺寸不符返回 −1。只写 RGB，不读写场景深度。示例为屏幕朝向纯色方片，没有纹理、实体遮挡、跨平台宿主自动接入或网络传输。
 
 ### 复验
 

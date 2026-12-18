@@ -1,0 +1,135 @@
+import "../src/core/Image.wang" as image;
+import "../src/ui/Batch.wang" as batch;
+import "../src/ui/Canvas.wang" as canvas;
+import "../src/ui/CanvasSystem.wang" as ui;
+import "../src/ui/Text.wang" as text;
+@Version("1")
+
+@test
+fn PrepareWithoutTargetKeepsOneFlushPending() {
+    let b = batch.BatchNew();
+    batch.BatchQuad(b, 0.0, 0.0, 1.0, 1.0, 0x123456, 7);
+    Assert(b.dirty);
+    AssertEq(batch.BatchPrepare(b), 1);
+    Assert(!b.dirty);
+    AssertEq(batch.BatchPrepare(b), 1);
+    AssertEq(b.rebuilds, 1);
+    AssertEq(b.batches.Get(0).atlas_id, 7);
+    AssertEq(b.batches.Get(0).count, 4);
+    let img = image.ImageNew(1, 1);
+    AssertEq(batch.BatchFlush(b, img), 1);
+    AssertEq(image.GetPixel(img, 0, 0), 0x123456);
+    image.Clear(img, 1, 2, 3);
+    AssertEq(batch.BatchPrepare(b), 1);
+    AssertEq(batch.BatchFlush(b, img), 1);
+    AssertEq(image.GetPixel(img, 0, 0), 0x010203);
+    AssertEq(b.rebuilds, 1);
+}
+
+@test
+fn ReplayBlendsAgainOnSameOrDifferentTargetsWithoutRebuild() {
+    let b = batch.BatchNew();
+    let small = image.ImageNew(1, 1);
+    let wide = image.ImageNew(2, 1);
+    image.Clear(small, 0, 0, 0);
+    image.Clear(wide, 0, 0, 255);
+    batch.BatchBegin(b);
+    batch.BatchTintedQuad(b, 0.0, 0.0, 2.0, 1.0, 0xff0000, 2, 128, false);
+    AssertEq(batch.BatchReplay(b, small), 1);
+    AssertEq(image.GetPixel(small, 0, 0), 0x800000);
+    AssertEq(batch.BatchFlush(b, small), 1);
+    AssertEq(image.GetPixel(small, 0, 0), 0x800000);
+    AssertEq(batch.BatchReplay(b, small), 1);
+    AssertEq(image.GetPixel(small, 0, 0), 0xc00000);
+    AssertEq(batch.BatchReplay(b, wide), 1);
+    AssertEq(image.GetPixel(wide, 1, 0), 0x80007f);
+    AssertEq(b.rebuilds, 1);
+}
+
+@test
+fn AppendRebuildsAdjacentRunsAfterPrepareAndFlush() {
+    let b = batch.BatchNew();
+    batch.BatchBegin(b);
+    batch.BatchQuad(b, 0.0, 0.0, 5.0, 7.0, 0x345678, -1);
+    AssertEq(batch.BatchPrepare(b), 1);
+    batch.BatchTintedQuad(b, 0.0, 0.0, 5.0, 7.0, 0x123456, 0, 0, true);
+    Assert(!b.dirty);
+    batch.BatchGlyphQuad(b, 0.0, 0.0, 5.0, 7.0, 0xffffff, text.GlyphIndexOf("A"));
+    Assert(b.dirty);
+    let img = image.ImageNew(5, 7);
+    AssertEq(batch.BatchFlush(b, img), 1);
+    AssertEq(b.batches.Get(0).count, 8);
+    AssertEq(b.text_calls, 1);
+    AssertEq(b.rebuilds, 2);
+    batch.BatchTintedQuad(b, 0.0, 0.0, 5.0, 7.0, 0x000001, -1, 255, true);
+    batch.BatchQuad(b, 0.0, 0.0, 5.0, 7.0, 0x998877, -1);
+    Assert(b.dirty);
+    AssertEq(batch.BatchPrepare(b), 3);
+    AssertEq(b.geom_calls, 3);
+    AssertEq(b.text_calls, 1);
+    Assert(b.batches.Get(1).additive);
+    AssertEq(b.batches.Get(1).start, 8);
+    AssertEq(b.batches.Get(2).start, 12);
+    AssertEq(batch.BatchReplay(b, img), 3);
+    AssertEq(image.GetPixel(img, 2, 3), 0x998877);
+    AssertEq(b.rebuilds, 3);
+}
+
+@test
+fn EmptyFrameDiscardsPendingDrawWithoutWalkingPooledQuads() {
+    let b = batch.BatchNew();
+    let img = image.ImageNew(1, 1);
+    image.Clear(img, 1, 2, 3);
+    AssertEq(batch.BatchReplay(b, img), 0);
+    AssertEq(b.rebuilds, 0);
+    batch.BatchQuad(b, 0.0, 0.0, 1.0, 1.0, 0xffffff, 1);
+    batch.BatchQuad(b, 0.0, 0.0, 1.0, 1.0, 0x445566, 2);
+    AssertEq(batch.BatchPrepare(b), 2);
+    let run = b.batches.Get(0);
+    batch.BatchBegin(b);
+    AssertEq(batch.BatchPrepare(b), 0);
+    AssertEq(batch.BatchReplay(b, img), 0);
+    AssertEq(image.GetPixel(img, 0, 0), 0x010203);
+    AssertEq(b.geom_calls, 0);
+    AssertEq(b.text_calls, 0);
+    AssertEq(b.rebuilds, 2);
+    batch.BatchQuad(b, 0.0, 0.0, 1.0, 1.0, 0x223344, 9);
+    AssertEq(batch.BatchFlush(b, img), 1);
+    AssertEq(image.GetPixel(img, 0, 0), 0x223344);
+    AssertEq(run.atlas_id, 9);
+    AssertEq(b.batch_pool.Len(), 2);
+    AssertEq(b.quad_pool.Len(), 2);
+    AssertEq(b.vertex_pool.Len(), 8);
+}
+
+@test
+fn CanvasCollectsCurrentStylesAndVisibilityForBothBackends() {
+    let sys = ui.CanvasNew(12, 9, 1.0, 0, "ScreenSpaceOverlay");
+    let root = ui.CanvasAddElement(sys, 0, -1, canvas.RtFill(), "panel", 0x223344, "", true);
+    ui.CanvasAddElement(sys, 0, root, canvas.RtFill(), "text", 0xffffff, "A", true);
+    AssertEq(ui.CanvasPrepare(sys), 1);
+    AssertEq(sys.last_calls, 1);
+    AssertEq(sys.last_drawn, 2);
+    AssertEq(sys.batch.geom_calls, 1);
+    AssertEq(sys.batch.text_calls, 1);
+    AssertEq(sys.batch.verts.Len(), 8);
+    Assert(!sys.batch.dirty && !sys.layout_dirty);
+    let img = image.ImageNew(12, 9);
+    AssertEq(batch.BatchFlush(sys.batch, img), 1);
+    AssertEq(image.GetPixel(img, 0, 0), 0x223344);
+    let expected = image.FrameHash(img);
+    image.Clear(img, 0, 0, 0);
+    AssertEq(ui.CanvasRender(sys, img), 1);
+    AssertEq(image.FrameHash(img), expected);
+    AssertEq(sys.batch.rebuilds, 2);
+    sys.elements.Get(root as int32).color = 0x8899aa;
+    AssertEq(ui.CanvasRender(sys, img), 1);
+    AssertEq(image.GetPixel(img, 0, 0), 0x8899aa);
+    ui.CanvasSetVisible(sys, root, false);
+    AssertEq(ui.CanvasPrepare(sys), 0);
+    AssertEq(sys.last_drawn, 0);
+    AssertEq(sys.batch.verts.Len(), 0);
+    image.Clear(img, 1, 2, 3);
+    AssertEq(batch.BatchReplay(sys.batch, img), 0);
+    AssertEq(image.GetPixel(img, 0, 0), 0x010203);
+}

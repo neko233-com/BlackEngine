@@ -38,7 +38,7 @@ try {
     Check 2
     & $exe --project $project --patch game --applicationId com.other.app --expect (Get-FileHash -LiteralPath $watched[0]).Hash | Out-Host
     Check 2
-    Invoke-BeProcess $Wang @('build-bin','tests/ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $Wang @('build-bin','tests/Ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     function Smoke([string]$case,[switch]$Valid) {
         $dir=[IO.Directory]::CreateDirectory("$out/$case").FullName
         $argv=@($project,$Engine,$dir,'identity')

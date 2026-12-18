@@ -1,0 +1,224 @@
+// Native driver for toolbar_groups.ps1. All input is sent to this process's
+// own HWND; the test never synthesizes global keystrokes or moves the pointer.
+import "../src/Project.wang" as project;
+import "../src/Workspace.wang" as editor;
+import "../src/Host.wang" as host;
+import gui;
+import "DesktopQa.wang" as qa;
+@Version("1")
+
+fn User(name:string)->ptr{return Ptr.Resolve("user32.dll",name);}
+fn Send(s:editor.State,v:gui.Ui,msg:int64,wp:int64,lp:int64){
+    Assert(!host.Running(s.task));
+    let old=Ptr.Alloc(256);let keys=Ptr.Alloc(256);
+    Assert(Ptr.CallI32(User("GetKeyboardState"),old)!=0);
+    Assert(Ptr.CallI32(User("PostMessageW"),v.host.hwnd,msg,wp,lp)!=0);
+    var i:int32=0;
+    while(i<80){
+        Assert(Ptr.CallI32(User("SetKeyboardState"),keys)!=0);
+        gui.poll(v);editor.Event(s,v);
+        Assert(Ptr.CallI32(User("SetKeyboardState"),old)!=0);
+        Assert(!v.close && !s.duo_running && !s.duo_request);
+        if(v.dirty){editor.Draw(s,v);}
+        if(v.key==msg || (msg==256 && v.key==wp)){break;}
+        i+=1;
+    }
+    Ptr.Free(old);Ptr.Free(keys);Assert(i<80);
+}
+fn Key(s:editor.State,v:gui.Ui,k:int64){Send(s,v,256,k,1);}
+fn Input(s:editor.State,v:gui.Ui,text:string){
+    let wide=gui.to_utf16(text);
+    var i:int64=0;
+    while(i<text.Len()){
+        let code=Ptr.LoadU8(Ptr.Add(wide,2*i))+256*Ptr.LoadU8(Ptr.Add(wide,2*i+1));
+        Send(s,v,258,code,1);i+=1;
+    }
+    Ptr.Free(wide);
+}
+fn Index(v:gui.Ui,id:string)->int32{
+    var i=v.hits.Len()-1;
+    while(i>=0 && v.hits.Get(i).id!=id){i-=1;}
+    return i;
+}
+fn Find(v:gui.Ui,id:string)->gui.Hit{
+    let i=Index(v,id);
+    if(i<0){Panic("Missing hit "+id);}
+    let r=v.hits.Get(i);
+    Assert(r.x>=0 && r.y>=0 && r.x+r.w<=v.width && r.y+r.h<=v.height);
+    return r;
+}
+fn Click(s:editor.State,v:gui.Ui,id:string){
+    let r=Find(v,id);
+    Send(s,v,513,1,r.x+r.w/2+(r.y+r.h/2)*65536);
+    AssertEq(v.target,id);
+}
+// Idle WM_MOUSEMOVE is folded into host.hover rather than emitted as a
+// keystroke. Test the real hardware-window path without setting cursor state.
+fn Hover(s:editor.State,v:gui.Ui,item:int64,expected:int64){
+    Assert(s.picker.selected!=expected && !v.host.drag_samples);
+    Assert(v.zones.Len()==0 && v.sample_hover);
+    let r=Find(v,"pick"+ToString(item));
+    let x=r.x+r.w/2;let y=r.y+r.h/2;
+    Assert(Ptr.CallI32(User("PostMessageW"),v.host.hwnd,512,0,x+y*65536)!=0);
+    var i:int32=0;
+    while(i<80){
+        gui.poll(v);editor.Event(s,v);
+        Assert(!v.close && s.commandGroup=="group:review" && !host.Running(s.task));
+        if(v.host.hover && v.host.hover_x==x && v.host.hover_y==y){
+            AssertEq(s.picker.selected,expected);
+            AssertEq(s.picker.index.Get(expected as int32),item);
+            Assert(v.dirty);editor.Draw(s,v);
+            return;
+        }
+        if(v.dirty){editor.Draw(s,v);}
+        i+=1;
+    }
+    Panic("Missing idle hover for pick"+ToString(item));
+}
+fn Capture(s:editor.State,v:gui.Ui,out:string,name:string){
+    v.capture_path=out+"/"+name+".bmp";editor.Draw(s,v);
+    var id="TrustTool";
+    if(name=="closed"){id="group:review";}
+    if(s.kind=="Commands"){id="pick"+ToString(s.picker.index.Get(s.picker.selected as int32));}
+    let r=Find(v,id);
+    Io.Println("GPU "+name+" "+ToString(r.x)+" "+ToString(r.y)+" "+ToString(r.w)+" "+ToString(r.h)+" selected="+ToString(s.picker.selected)+" first="+ToString(s.picker.first)+" query="+s.picker.query);
+}
+fn Idle(s:editor.State,v:gui.Ui){
+    Assert(!host.Running(s.task) && s.kind=="" && s.tools.pending=="" && Index(v,"TrustTool")<0);
+}
+fn Opened(s:editor.State,v:gui.Ui){
+    Click(s,v,"group:review");
+    AssertEq(s.kind,"Commands");AssertEq(s.commandGroup,"group:review");
+    AssertEq(s.menuX,578);AssertEq(s.menuY,22);
+    AssertEq(s.tools.actions.Len(),124);AssertEq(s.picker.index.Len(),124);
+    AssertEq(s.tools.actions.Get(123),"execute:report");
+    AssertEq(s.picker.query,"");AssertEq(s.picker.first,0);
+    Assert(Index(v,"pick0")>=0 && Index(v,"pick11")>=0 && Index(v,"pick12")<0 && Index(v,"pick123")<0);
+    Assert(s.tools.pending=="" && !host.Running(s.task));
+}
+fn FilterLast(s:editor.State,v:gui.Ui){
+    Opened(s,v);Input(s,v,"FiNaL");
+    AssertEq(s.picker.query,"FiNaL");AssertEq(s.picker.index.Len(),1);
+    AssertEq(s.picker.index.Get(0),123);
+    Assert(Index(v,"pick0")<0 && Index(v,"pick123")>=0);
+}
+fn Pending(s:editor.State,v:gui.Ui){
+    Assert(s.kind=="" && s.tools.pending=="report" && Index(v,"TrustTool")>=0);
+    Assert(!host.Running(s.task) && !s.log.Contains("Review tools / shot checklist"));
+}
+fn Publish(s:editor.State,v:gui.Ui,text:string,poll:bool){
+    let path="Editor/toolbar.beui";
+    Assert(project.Read(".editor-disposable")=="toolbar groups");
+    Assert(host.Safe(s.p.root+"/"+path));
+    let result=Sys.FsWriteTextAtomic(path,text);
+    Assert(Json.AsBool(Json.Get(result,"ok")) && project.Read(path)==text);
+    if(poll){
+        editor.Tick(s,v,true);
+        Assert(v.dirty);editor.Draw(s,v);
+        Idle(s,v);
+    }
+}
+fn main(){
+    let args=host.Args();
+    Assert(args.Len()==3 && host.Safe(args.Get(0)+"/.editor-disposable"));
+    let p=project.Open(args.Get(0),args.Get(1));
+    let out=args.Get(2);
+    let original=project.Read("Editor/toolbar.beui");
+    let changed=original.Replace("Final checklist","Revised checklist");
+    Assert(changed!=original && project.Read(".editor-disposable")=="toolbar groups");
+    let s=editor.Model(p);
+    let v=qa.Window("BlackEngine Editor / Project dropdowns",false);
+    gui.poll(v);Assert(gui.typeface(v,"BlackEngine Sans"));
+    s.zh=false;editor.ProjectView(s);editor.Draw(s,v);
+    Idle(s,v);
+    AssertEq(s.tools.items.Len(),128);
+    Assert(Index(v,"execute:report")<0 && Index(v,"Find")>=0);
+    Opened(s,v);Capture(s,v,out,"open");
+    Hover(s,v,3,3);Capture(s,v,out,"hover");
+    Key(s,v,40);AssertEq(s.picker.selected,4);
+    gui.poll(v);editor.Event(s,v);editor.Tick(s,v,false);
+    Assert(!v.host.hover && v.key==0 && s.picker.selected==4);
+    Capture(s,v,out,"keyboard");
+    Input(s,v,"Audit 10");AssertEq(s.picker.index.Len(),11);
+    Hover(s,v,104,5);Capture(s,v,out,"matches");
+    Key(s,v,27);Idle(s,v);
+    Assert(!v.sample_hover && s.commandGroup=="" && Index(v,"pick104")<0 && Index(v,"search")<0);
+    Capture(s,v,out,"closed");
+    Opened(s,v);
+    let first=Find(v,"pick0");
+    Assert(first.x>=578 && first.x<598 && first.y>=22 && first.y<118);
+    let pt=Ptr.Alloc(8);
+    Ptr.StoreI32(pt,first.x+30);Ptr.StoreI32(Ptr.Add(pt,4),first.y+4);
+    Assert(Ptr.CallI32(User("ClientToScreen"),v.host.hwnd,pt)!=0);
+    let x=(Ptr.LoadI32(pt)+65536)%65536;let y=(Ptr.LoadI32(Ptr.Add(pt,4))+65536)%65536;
+    Ptr.Free(pt);
+    Send(s,v,522,-120*65536,x+y*65536);
+    Assert(s.picker.selected>0);
+    var i:int32=0;
+    while(i<11){Key(s,v,34);i+=1;}
+    AssertEq(s.picker.selected,123);
+    Assert(Index(v,"pick0")<0 && Index(v,"pick123")>=0);
+    Hover(s,v,115,115);Key(s,v,35);AssertEq(s.picker.selected,123);
+    Io.Println("PASS passive hover without resize zones on visible, filtered and scrolled rows; idle frame retains keyboard selection");
+    Key(s,v,38);AssertEq(s.picker.selected,122);
+    Key(s,v,40);AssertEq(s.picker.selected,123);
+    Capture(s,v,out,"tail");
+    Key(s,v,36);Assert(s.picker.first==0 && s.picker.selected==0);
+    Key(s,v,35);Assert(s.picker.selected==123 && Index(v,"pick123")>=0);
+    Click(s,v,"group:review");Idle(s,v);
+    Opened(s,v);Input(s,v,"最终");
+    Assert(!s.zh && s.picker.index.Len()==1 && s.picker.index.Get(0)==123);
+    Key(s,v,27);Idle(s,v);
+    Opened(s,v);Input(s,v,"missing");
+    AssertEq(s.picker.index.Len(),0);
+    Key(s,v,13);Assert(s.kind=="Commands" && s.tools.pending=="");
+    Key(s,v,27);Idle(s,v);
+
+    Click(s,v,"group:panels");
+    Assert(s.kind=="Commands" && s.menuX==168 && s.menuY==52);
+    Assert(s.tools.actions.Len()==1 && s.tools.actions.Get(0)=="Console");
+    Assert(s.browsing);Click(s,v,"pick0");Assert(!s.browsing);Idle(s,v);
+    FilterLast(s,v);Capture(s,v,out,"filtered");
+    Key(s,v,13);Pending(s,v);Capture(s,v,out,"pending");
+    Key(s,v,27);Idle(s,v);
+    Io.Println("PASS wheel, paging, arrows, Home/End, toggle, bilingual and empty search, keyboard selection and Escape");
+
+    // Updating a caption, without changing the command ID, still invalidates
+    // a visible result or pending confirmation. Also hit the pre-poll race.
+    FilterLast(s,v);Publish(s,v,changed,true);
+    Assert(s.tools.usable);
+    Opened(s,v);Input(s,v,"revised");AssertEq(s.picker.index.Len(),1);
+    Publish(s,v,original,false);Key(s,v,13);Idle(s,v);
+    FilterLast(s,v);Publish(s,v,changed,true);
+    Opened(s,v);Input(s,v,"revised");AssertEq(s.picker.index.Len(),1);
+    Click(s,v,"pick123");Pending(s,v);Publish(s,v,original,true);
+    FilterLast(s,v);Click(s,v,"pick123");Pending(s,v);
+    Publish(s,v,changed,false);Click(s,v,"TrustTool");Idle(s,v);
+    Publish(s,v,original.Replace("group:review","group:missing"),true);
+    Assert(!s.tools.usable && s.tools.items.Len()==128 && Index(v,"group:review")<0);
+    Assert(Index(v,"group:panels")<0 && Index(v,"Find")<0);
+    Publish(s,v,original,true);
+    Io.Println("PASS stale popup, changed-on-Enter, pending confirmation and changed-on-confirmation were discarded");
+
+    Click(s,v,"menu:Tools");Input(s,v,"Final");
+    AssertEq(s.picker.index.Len(),1);
+    Assert(s.tools.labels.Get(s.picker.index.Get(0) as int32).Contains("Review"));
+    Key(s,v,27);Idle(s,v);
+    Click(s,v,"Language");Assert(s.zh);
+    Opened(s,v);Input(s,v,"最终");AssertEq(s.picker.index.Len(),1);
+    Capture(s,v,out,"chinese");Click(s,v,"pick123");Pending(s,v);
+    Click(s,v,"TrustTool");Assert(host.Running(s.task));
+    let start=Time.NowMs();
+    while(host.Running(s.task) && Time.NowMs()-start<20000){
+        gui.poll(v);editor.Tick(s,v,false);Time.SleepMs(10);
+    }
+    Io.Println(s.log);
+    Assert(!host.Running(s.task) && s.task.status==0 && s.log.Contains("Review tools / shot checklist"));
+    editor.Draw(s,v);Idle(s,v);
+    Opened(s,v);Input(s,v,"最终");Key(s,v,13);
+    Assert(!host.Running(s.task) && s.tools.pending=="report");
+    Key(s,v,27);Idle(s,v);
+    Assert(!project.Dirty(p.scene) && !project.Dirty(p.game));
+    editor.Shutdown(s);gui.shutdown(v);
+    Io.Println("Toolbar groups HWND PASS");
+}

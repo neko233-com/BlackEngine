@@ -1,6 +1,6 @@
 # 多 pass 引擎帧
 
-实现：`src/render/engine_frame.wang`。状态口径见 `docs/unity-parity.md`。
+实现：`src/render/EngineFrame.wang`。状态口径见 `docs/unity-parity.md`。
 
 ## 1. 链路
 
@@ -19,7 +19,7 @@
 
 | 项 | 状态 | 证据 |
 |---|---|---|
-| 五 pass 全部成功 | done | `tests/engine_frame.test.wang` 4/4（解释器 + native AOT） |
+| 五 pass 全部成功 | done | `tests/EngineFrame.test.wang` 4/4（解释器 + native AOT） |
 | GPU/软件场景覆盖、颜色一致 | done | `color_match > 0`，scene pass 独立 100% 对照 |
 | depth diff = 0 | done | 断言 `depth_diff_pixels == 0` |
 | shadow 与软件零误差 | done | `shadow_max_diff == 0` |

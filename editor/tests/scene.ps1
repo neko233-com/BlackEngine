@@ -10,7 +10,7 @@ $out=[IO.Directory]::CreateDirectory("$root/build/scene-$([guid]::NewGuid().ToSt
 "Scene probe: $out"
 Push-Location $root
 try {
-    Invoke-BeProcess $Wang @('build-bin','tests/scene.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $Wang @('build-bin','tests/Scene.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     [void][IO.Directory]::CreateDirectory("$out/bin/fonts")
     foreach ($file in 'NotoSansSC-Regular.ttf','NotoSerifSC-Regular.ttf') {
         Copy-Item -LiteralPath "$guiRoot/fonts/private/$file" -Destination "$out/bin/fonts"

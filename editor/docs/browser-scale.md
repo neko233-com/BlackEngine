@@ -20,7 +20,7 @@ pwsh -NoProfile -File ./editor/tests/browser_scale.ps1
 pwsh -NoProfile -File ./tools/be.ps1 unit browser
 ```
 
-[规模探针](../tests/browser_scale.wang)创建的工作负载含 4,000 个单字节文件，每四个有一个 Wang 文件，其余为 JSON。native 程序打开 assets，连续调用 tick 直至第一轮统计完整，检查每个文件的大小和状态。随后用真实键盘处理函数执行 16 组路径、类型和逐字收窄查询，核对每组命中数。最后进行 32 轮 Home 和 200 次 Page Down，验证选中末行、视口偏移和没有内容请求。
+[规模探针](../tests/BrowserScale.wang)创建的工作负载含 4,000 个单字节文件，每四个有一个 Wang 文件，其余为 JSON。native 程序打开 assets，连续调用 tick 直至第一轮统计完整，检查每个文件的大小和状态。随后用真实键盘处理函数执行 16 组路径、类型和逐字收窄查询，核对每组命中数。最后进行 32 轮 Home 和 200 次 Page Down，验证选中末行、视口偏移和没有内容请求。
 
 同一台 Windows 机器的两次单次测量，单位为毫秒。计时不含编译、准备文件、绘制和进程启动。
 

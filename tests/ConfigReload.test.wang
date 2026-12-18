@@ -1,0 +1,93 @@
+import "../src/business/ConfigReload.wang" as cfg;
+@Version("1")
+
+@test
+fn InitialLoadAndRevisionReloadChangeOnlyTheRequestedTable(){
+    let db=cfg.Database();
+    let items=r#"[{"id":"01","label":"铁剑","cost":12.5,"trade":true},{"id":"02","cost":4,"trade":false,"label":"布衣"}]"#;
+    let next=r#"[{"id":"02","label":"布衣","cost":8.25,"trade":true}]"#;
+    Assert(cfg.Load(db,"Items",2,items));Assert(!cfg.Load(db,"Items",2,items));
+    Assert(cfg.Load(db,"Heroes",7,r#"[{"id":"01","hp":20}]"#));
+    AssertEq(cfg.Count(db,"Items"),2);Assert(!cfg.Contains(db,"Items","1"));
+    AssertEq(cfg.Value(db,"Items","01","label",""),"铁剑");
+    AssertEq(cfg.Number(db,"Items","01","cost",0.0),12.5);
+    Assert(!cfg.Boolean(db,"Items","02","trade",true));
+    AssertEq(cfg.Number(db,"Items","02","label",-1.0),-1.0);
+    Assert(!cfg.NeedsReload(db,"Items",3));Assert(!cfg.Reload(db,"Items",3,next));
+    cfg.SetEnabled(db,true);
+    Assert(cfg.NeedsReload(db,"Items",3));Assert(!cfg.NeedsReload(db,"Items",2));
+    Assert(cfg.Reload(db,"Items",2,items));AssertEq(db.changes,2);
+    Assert(!cfg.Reload(db,"Items",2,next));Assert(!cfg.Reload(db,"Items",1,next));
+    Assert(cfg.Reload(db,"Items",3,next));AssertEq(db.changes,3);
+    Assert(!cfg.Contains(db,"Items","01"));AssertEq(cfg.Revision(db,"Heroes"),7);
+    AssertEq(cfg.Number(db,"Items","02","cost",0.0),8.25);
+    AssertEq(cfg.Number(db,"Heroes","01","hp",0.0),20.0);
+}
+
+@test
+fn InvalidRowsAndSchemaDriftPreserveTheLastGoodRevision(){
+    let db=cfg.Database();cfg.SetEnabled(db,true);
+    Assert(cfg.Load(db,"Rates",1,r#"[{"id":"a","n":12}]"#));
+    let bad=["","[]","[","[null]",r#"[{"id":"a","n":1},]"#,r#"[{"id":1,"n":2}]"#,
+        r#"[{"id":"","n":1}]"#,r#"[{"id":" a","n":1}]"#,r#"[{"id":"a","n":1},{"id":"a","n":2}]"#,
+        r#"[{"id":"a","n":1,"n":3}]"#,r#"[{"id":"a","n":1},{"id":"b"}]"#,
+        r#"[{"id":"x","n":1},{"id":"y","n":"2"}]"#,r#"[{"id":"x","n":null}]"#,
+        r#"[{"id":"x","n":01}]"#,r#"[{"id":"x","n":1.}]"#,r#"[{"id":"x","n":2e}]"#,
+        r#"[{"id":"x","n":"2"}]"#,r#"[{"id":"x","v":2}]"#,r#"[{"id":"x","n":1}]bad"#,
+        r#"[{"id":"\ud800","n":2}]"#,r#"[{"id":"x","n":{}}]"#];
+    var i:int32=0;
+    while(i<bad.Len()){
+        Assert(!cfg.Reload(db,"Rates",2,bad.Get(i)));
+        Assert(db.error!="");AssertEq(cfg.Revision(db,"Rates"),1);
+        AssertEq(cfg.Number(db,"Rates","a","n",0.0),12.0);
+        i+=1;
+    }
+    Assert(cfg.Reload(db,"Rates",2,r#"[{"id":"a","n":-2.25}]"#));
+    AssertEq(db.error,"");AssertEq(db.changes,2);
+}
+
+@test
+fn IndependentSnapshotsRestoreAllTablesOrNone(){
+    let db=cfg.Database();
+    Assert(cfg.Load(db,"A",1,r#"[{"id":"x","label":"\u94c1\u5251","price":9007199254740993}]"#));
+    Assert(cfg.Load(db,"B",1,r#"[{"id":"k","visible":true}]"#));
+    AssertEq(cfg.Value(db,"A","x","label",""),"铁剑");
+    AssertEq(cfg.Value(db,"A","x","price",""),"9007199254740993");
+    let saved=cfg.Snapshot(db);
+    cfg.SetEnabled(db,true);
+    Assert(cfg.Reload(db,"A",2,r#"[{"id":"x","label":"new","price":3}]"#));
+    let invalid=cfg.Snapshot(db);
+    invalid.tables.Get(1).body="invalid";
+    Assert(cfg.Restore(db,saved));Assert(db.enabled);
+    AssertEq(cfg.Revision(db,"A"),1);
+    Assert(!cfg.Restore(db,invalid));AssertEq(cfg.Revision(db,"A"),1);
+    Assert(cfg.Boolean(db,"B","k","visible",false));
+    saved.tables.Get(0).body="";
+    AssertEq(cfg.Value(db,"A","x","label",""),"铁剑");
+}
+
+@test
+fn DigestAndStableIndexSurviveGrowthAndReplacement(){
+    let db=cfg.Database();let lines:List<string> = List.New();
+    var i:int32=0;
+    while(i<97){
+        let key=ToString(i);
+        lines.Push(r#"{"id":"item"# + key + r#"","score":"# + key + "}");
+        i+=1;
+    }
+    let body="["+lines.Join(",")+"]";
+    Assert(!cfg.Refresh(db,"Items",1,body,Crypto.Sha256("other")));
+    AssertEq(cfg.Count(db,"Items"),0);
+    Assert(cfg.Refresh(db,"Items",1,body,Crypto.Sha256(body)));
+    i=0;while(i<97){
+        let key=ToString(i);AssertEq(cfg.Value(db,"Items","item"+key,"score",""),key);i+=1;
+    }
+    cfg.SetEnabled(db,true);
+    let next=r#"[{"id":"item15","score":200}]"#;
+    Assert(!cfg.Refresh(db,"Items",2,next,Crypto.Sha256(body)));
+    AssertEq(cfg.Count(db,"Items"),97);
+    Assert(cfg.Refresh(db,"Items",2,next,Crypto.Sha256(next)));
+    AssertEq(cfg.Count(db,"Items"),1);
+    AssertEq(cfg.Value(db,"Items","item15","score",""),"200");
+    Assert(!cfg.Contains(db,"Items","item96"));
+}

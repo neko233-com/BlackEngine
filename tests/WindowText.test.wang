@@ -1,0 +1,119 @@
+// Only owned, hidden HWNDs. No keyboard injection, focus changes or desktop
+// IME selection. Clause ordering uses the same helper as WM_IME_COMPOSITION.
+import "../src/platform/WindowWin32.wang" as win;
+import "../src/input/Actions.wang" as input;
+@Version("1")
+
+fn Post(w:win.Win32Window,kind:int64,wp:int64,lp:int64){
+    Assert(Ptr.CallI32(Ptr.Resolve("user32.dll","PostMessageW"),w.hwnd,kind,wp,lp)!=0);
+}
+fn Count(events:List<win.Win32Event>,kind:string,key:string)->int32{
+    var i:int32=0;var n:int32=0;
+    while(i<events.Len()){
+        let e=events.Get(i);
+        if(e.kind==kind && e.key==key){n+=1;}
+        i+=1;
+    }
+    return n;
+}
+
+@test
+fn ImeResultPrecedesNextClause(){
+    let events:List<win.Win32Event> = List.New();
+    win.CompositionEvents(events,"ignored","ignored",false,false);
+    AssertEq(events.Len(),0);
+    win.CompositionEvents(events,"","ni",false,true);
+    win.CompositionEvents(events,"你好","shi",true,true);
+    win.CompositionEvents(events,"","",false,true);
+    win.CompositionEvents(events,"世界","ignored",true,false);
+    win.CompositionEvents(events,"","",true,false);
+    AssertEq(events.Len(),6);
+    Assert(events.Get(0).kind=="preedit" && events.Get(0).key=="ni");
+    Assert(events.Get(1).kind=="text" && events.Get(1).key=="你好");
+    Assert(events.Get(2).kind=="preedit" && events.Get(2).key=="shi");
+    Assert(events.Get(3).kind=="preedit" && events.Get(3).key=="");
+    Assert(events.Get(4).kind=="text" && events.Get(4).key=="世界");
+    AssertEq(events.Get(5).kind,"cancel_preedit");
+}
+
+@test
+fn TranslatedSpaceKeepsPhysicalKeyEvents(){
+    if(!win.Win32Linked()){return;}
+    let w=win.WindowCreate("Translate",320,160);
+    let m=input.MapNew("translate");
+    // WM_KEYUP requires both previous-state and transition bits set.
+    Post(w,256,32,1);Post(w,257,32,3221225473);
+    Assert(win.PostNullMessage());
+    let events=win.WindowPoll(w,m);
+    win.WindowClose(w);
+    AssertEq(Count(events,"key_down","Space"),1);
+    AssertEq(Count(events,"key_up","Space"),1);
+    AssertEq(Count(events,"text"," "),1);
+    AssertEq(w.keys.Len(),0);
+    Assert(w.messages>=4);
+}
+
+@test
+fn Utf16IsPerWindowAndSpansPolls(){
+    if(!win.Win32Linked()){return;}
+    let a=win.WindowCreate("Text A",320,160);
+    let b=win.WindowCreate("Text B",320,160);
+    let ma=input.MapNew("A");let mb=input.MapNew("B");
+    Post(a,258,55357,1); // U+1F600 high
+    Post(b,258,56832,1); // orphan low
+    Post(b,258,20320,1);
+    let first=win.WindowPoll(a,ma);
+    let other=win.WindowPoll(b,mb);
+    Post(a,258,56832,1);Post(a,258,65,1);
+    let last=win.WindowPoll(a,ma);
+    win.WindowClose(a);win.WindowClose(b);
+    AssertEq(Count(first,"text","你"),0);
+    AssertEq(Count(first,"text","�"),0);
+    AssertEq(Count(other,"text","😀"),0);
+    AssertEq(Count(other,"text","你"),1);
+    AssertEq(Count(last,"text","😀"),1);
+    AssertEq(Count(last,"text","A"),1);
+    AssertEq(Count(last,"text","你"),0);
+}
+
+@test
+fn ControlsAndUnpairedUnitsNeverCommit(){
+    if(!win.Win32Linked()){return;}
+    let w=win.WindowCreate("Control",320,160);
+    let m=input.MapNew("control");
+    Post(w,258,0,1);Post(w,258,9,1);Post(w,258,13,1);Post(w,258,8,1);
+    Post(w,258,127,1);Post(w,258,159,1);
+    Post(w,258,55357,1);Post(w,258,65,1);Post(w,258,56832,1);
+    let events=win.WindowPoll(w,m);
+    win.WindowClose(w);
+    var i:int32=0;var n:int32=0;
+    while(i<events.Len()){
+        if(events.Get(i).kind=="text"){AssertEq(events.Get(i).key,"A");n+=1;}
+        i+=1;
+    }
+    AssertEq(n,1);
+}
+
+@test
+fn PreeditEndsOnceAndBlurClearsSurrogate(){
+    if(!win.Win32Linked()){return;}
+    let w=win.WindowCreate("Composition",320,160);
+    let m=input.MapNew("composition");
+    Assert(!win.PositionIme(w,-1,20));
+    Post(w,269,0,0);Post(w,271,0,0);Post(w,270,0,0);
+    Post(w,269,0,0);Post(w,270,0,0);
+    // No focused HWND. Ignore stale result/preedit flags without polling
+    // any other window's default input context.
+    Post(w,269,0,0);Post(w,271,0,2056);Post(w,270,0,0);
+    Post(w,269,0,0);Post(w,258,55357,1);Post(w,8,0,0);
+    Post(w,258,56832,1);Post(w,270,0,0);
+    let events=win.WindowPoll(w,m);
+    win.WindowClose(w);
+    Assert(!win.PositionIme(w,8,24));
+    AssertEq(w.error,"");
+    AssertEq(Count(events,"preedit",""),4);
+    AssertEq(Count(events,"cancel_preedit",""),4);
+    AssertEq(Count(events,"blur",""),1);
+    AssertEq(Count(events,"text","😀"),0);
+    Assert(!w.composing && w.high==0);
+}

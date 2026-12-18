@@ -23,7 +23,7 @@ function New-RecoveryFixture {
     $graph=& "$root/tools/cook-graph.ps1" -Graph "$project/assets/game.graph.json" -Cache "$run/cook"
     $stage=[IO.Directory]::CreateDirectory("$run/stage").FullName
     Copy-Item -LiteralPath "$root/wang.toml","$root/src" -Destination $stage -Recurse
-    $entry="$stage/src/windows_player.wang"
+    $entry="$stage/src/WindowsPlayer.wang"
     & "$root/tools/stage-game.ps1" -Project $project -Stage $stage -Entry $entry -Speed 1
     $assets=@{
         BaseTexture=$graph.Assets[$graph.Slots.main.texture].Path

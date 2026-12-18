@@ -1,0 +1,147 @@
+// Standalone bounded shard. Each input goes through the real scene text
+// encoder, decoder, visible-entity traversal and BE2 vertex emitter.
+import "../src/editor/SceneIo.wang" as codec;
+import "../src/core/Bmath.wang" as m;
+import "../src/core/Scene.wang" as sc;
+import "../src/PlayerGeometry.wang" as gpu;
+@Version("1")
+
+fn Vector(j:json)->m.Vec3 {
+    return m.V3(Json.AsString(Json.Get(j,"[0]")).ToF64(),Json.AsString(Json.Get(j,"[1]")).ToF64(),Json.AsString(Json.Get(j,"[2]")).ToF64());
+}
+fn Rgb(text:string)->int64 {
+    AssertEq(text.Len(),6);
+    var i:int32=0;
+    var value:int64=0;
+    while(i<6){
+        let digit="0123456789ABCDEF".IndexOf(text.Substr(i,1));
+        Assert(digit>=0);
+        value=value*16+digit;
+        i+=1;
+    }
+    return value;
+}
+fn Load(root:json)->codec.Doc {
+    let d=codec.DocNew();
+    d.cam.position=Vector(Json.Get(root,"camera.eye"));
+    d.cam.target=Vector(Json.Get(root,"camera.target"));
+    d.cam.fov_deg=Json.AsString(Json.Get(root,"camera.fov")).ToF64();
+    d.sc.light.dir=Vector(Json.Get(root,"sun.direction"));
+    d.sc.light.intensity=Json.AsString(Json.Get(root,"sun.intensity")).ToF64();
+    d.sc.ambient=Json.AsString(Json.Get(root,"sun.ambient")).ToF64();
+    let nodes=Json.Get(root,"nodes");
+    AssertEq(Json.Len(nodes),4);
+    var i:int64=0;
+    while(i<4){
+        let node=Json.Get(nodes,"[{i}]");
+        let mesh=codec.EntityMesh(Json.AsString(Json.Get(node,"mesh")));
+        let e=sc.EntityNew(Json.AsI64(Json.Get(node,"id")),Json.AsString(Json.Get(node,"name")),mesh,sc.MatSolid(Rgb(Json.AsString(Json.Get(node,"rgb")))));
+        e.transform.position=Vector(Json.Get(node,"position"));
+        e.transform.scale=Vector(Json.Get(node,"scale"));
+        if(Json.Has(node,"yaw")){e.transform.rotation.y=Json.AsString(Json.Get(node,"yaw")).ToF64();}
+        sc.SceneAdd(d.sc,e);
+        i+=1;
+    }
+    return d;
+}
+fn Same(a:m.Vec3,b:m.Vec3){
+    Assert(Math.Abs(a.x-b.x)<0.00000101 && Math.Abs(a.y-b.y)<0.00000101 && Math.Abs(a.z-b.z)<0.00000101);
+}
+// Scalar XYZ Euler rotation, independent of engine matrix construction.
+fn Check(out:List<float64>,base:int32,x:float64,y:float64,z:float64,t:sc.Transform,normal:bool){
+    let r=t.rotation;
+    let y1=Math.Cos(r.x)*y-Math.Sin(r.x)*z;
+    let z1=Math.Sin(r.x)*y+Math.Cos(r.x)*z;
+    let x2=Math.Cos(r.y)*x+Math.Sin(r.y)*z1;
+    var z2=Math.Cos(r.y)*z1-Math.Sin(r.y)*x;
+    var x3=Math.Cos(r.z)*x2-Math.Sin(r.z)*y1;
+    var y3=Math.Sin(r.z)*x2+Math.Cos(r.z)*y1;
+    if(normal){
+        let length=Math.Sqrt(x*x+y*y+z*z);
+        x3=x3/length;y3=y3/length;z2=z2/length;
+    }else{
+        x3+=t.position.x;y3+=t.position.y;z2+=t.position.z;
+    }
+    Assert(Math.Abs(out.Get(base)-x3)<0.0000001);
+    Assert(Math.Abs(out.Get(base+1)-y3)<0.0000001);
+    Assert(Math.Abs(out.Get(base+2)-z2)<0.0000001);
+}
+fn Sample(src:codec.Doc,k:int64)->int64 {
+    let original=src.sc.entities.Get((k%4) as int32);
+    let d=codec.DocNew();
+    d.cam.position=src.cam.position;
+    d.cam.target=src.cam.target;
+    d.cam.fov_deg=src.cam.fov_deg+((k%41) as float64);
+    d.sc.light.dir=src.sc.light.dir;
+    d.sc.light.intensity=src.sc.light.intensity;
+    d.sc.ambient=src.sc.ambient;
+    let color=(original.material.albedo+k*8191)%16777216;
+    let item=sc.EntityNew(original.id,original.name,original.mesh,sc.MatSolid(color));
+    let seed=original.transform;
+    let t=item.transform;
+    // Exactly representable, distinct X for every input, independent of codec truncation.
+    t.position=m.V3(((k-65536) as float64)/64.0,seed.position.y+((k%103) as float64)/8.0,seed.position.z-((k%47) as float64)/4.0);
+    t.rotation=m.V3(((k%179-89) as float64)/32.0,seed.rotation.y+((k%193-96) as float64)/32.0,((k%199-99) as float64)/32.0);
+    t.scale=m.V3(seed.scale.x+((k%17) as float64)/8.0,seed.scale.y+((k%13) as float64)/4.0,seed.scale.z+((k%11) as float64)/2.0);
+    sc.SceneAdd(d.sc,item);
+    let doc=codec.DocFromText(codec.DocToText(d));
+    AssertEq(doc.sc.entities.Len(),1);
+    let e=doc.sc.entities.Get(0);
+    Assert(e.id==original.id && e.name==original.name && e.visible && e.material.albedo==color);
+    Same(t.position,e.transform.position);Same(t.rotation,e.transform.rotation);Same(t.scale,e.transform.scale);
+    Same(d.cam.position,doc.cam.position);Same(d.cam.target,doc.cam.target);Same(d.sc.light.dir,doc.sc.light.dir);
+    AssertEq(d.cam.fov_deg,doc.cam.fov_deg);
+    // The v1 document doesn't store these fields. Bind them only after decode.
+    e.actor=k%17;e.detail_layer=k/17%65;
+    let flags=k/1105%4;
+    e.spin=flags%2==1;e.tint=flags>=2;
+    let data=gpu.SceneGeometry(doc.sc,doc.cam);
+    let mesh=original.mesh;
+    let n=mesh.indices.Len() as int64;
+    AssertEq(data.Len(),21+11*n);
+    let target=d.cam.target;
+    Assert(Math.Abs(data.Get(0)*target.x+data.Get(4)*target.y+data.Get(8)*target.z+data.Get(12))<0.00001);
+    Assert(Math.Abs(data.Get(1)*target.x+data.Get(5)*target.y+data.Get(9)*target.z+data.Get(13))<0.00001);
+    Assert(Math.Abs(data.Get(19)-d.sc.light.intensity)<0.00000101 && Math.Abs(data.Get(20)-d.sc.ambient)<0.00000101);
+    let scale=e.transform.scale;
+    let pos=e.transform.position;
+    var i:int64=0;
+    while(i<n){
+        let at=(21+11*i) as int32;
+        let j=(mesh.indices.Get(i as int32)*3) as int32;
+        let p=mesh.positions;
+        Check(data,at,p.Get(j)*scale.x,p.Get(j+1)*scale.y,p.Get(j+2)*scale.z,e.transform,false);
+        let a=mesh.normals;
+        Check(data,at+3,a.Get(j)/scale.x,a.Get(j+1)/scale.y,a.Get(j+2)/scale.z,e.transform,true);
+        Assert(data.Get(at+6)==(color as float64));
+        Assert(data.Get(at+7)==pos.x && data.Get(at+8)==pos.y && data.Get(at+9)==pos.z);
+        let raw=data.Get(at+10);
+        let code=raw as int64;
+        AssertEq(raw,code as float64);
+        AssertEq(code/1024,e.actor);
+        var low=code%1024;
+        if(low==0 || low==1){AssertEq(e.actor,0);low=256+low*7;}
+        Assert(low>=256 && (low-256)/4==e.detail_layer && low%4==flags);
+        i+=1;
+    }
+    return n;
+}
+fn main(){
+    let lines=Json.AsString(Json.Get(Sys.FsReadText("matrix.input"),"value")).Split("\n");
+    let args=lines.Get(0).Split(" ");
+    let first=ParseI64(args.Get(0));
+    let end=first+ParseI64(args.Get(1));
+    let seed=ParseI64(args.Get(2));
+    Assert(first>=0 && first<end && end<=131072 && seed>=0 && seed<131072);
+    let doc=Load(Json.Parse(lines.Get(1)));
+    AssertEq(doc.sc.entities.Get(3).transform.scale.z,0.9);AssertEq(doc.sc.entities.Get(0).transform.scale.x,5.2);var i=first;
+    var total:int64=0;
+    var sum:int64=0;
+    while(i<end){
+        let k=(i*40503+seed)%131072;
+        total+=Sample(doc,k);
+        sum+=k;
+        i+=1;
+    }
+    Io.Println("PASS {first} {end} {total} {sum}");
+}

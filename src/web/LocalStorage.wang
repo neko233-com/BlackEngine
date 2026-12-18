@@ -1,0 +1,189 @@
+// BlackEngine - LocalStorage facade (pure Wang, deterministic).
+//
+// This is a Wang-side key/value abstraction, NOT the browser's localStorage.
+// No `fs`, `os`, `net`, `ws`, `time` or `random` import: the whole module is a
+// pure (state, input) -> state transition, identical on interpreter and native
+// AOT. State is passed explicitly; there is no global singleton.
+//
+// Missing keys are an explicit Result (`StorageGet.found == false`), never a
+// silent empty string. Callers MUST check `.found`.
+//
+// Text persistence is caller-driven: LocalStorageToText -> caller writes it
+// (native `Fs.WriteString`, or web/bridge.mjs localStorage.setItem);
+// LocalStorageFromText rebuilds a store. Malformed JSON inside braces is a
+// documented Limit (Wang has no try/catch; Json.Parse errors are fatal), so
+// only feed back text produced by LocalStorageToText.
+//
+// Public API is PascalCase. Internal helpers stay snake_case; builtin names
+// (`json.*`, `list.*`) are exact lowercase keys and are not renamed.
+
+@Version("1")
+
+pub class LocalStore {
+    keys: List<string>;
+    values: List<string>;
+    reads: int64;
+    writes: int64;
+    removes: int64;
+    hits: int64;
+    misses: int64;
+}
+
+pub class StorageGet {
+    found: bool;
+    key: string;
+    value: string;
+}
+
+fn IndexOf(s: LocalStore, key: string) -> int64 {
+    var i: int64 = 0;
+    while i < s.keys.Len() {
+        if s.keys.Get(i as int32) == key {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn ValueOf(s: LocalStore, key: string) -> string {
+    let i = IndexOf(s, key);
+    if i < 0 {
+        return "";
+    }
+    return s.values.Get(i as int32);
+}
+
+fn PutRaw(s: LocalStore, key: string, value: string) {
+    let i = IndexOf(s, key);
+    if i >= 0 {
+        s.values.Set(i as int32, value);
+        return;
+    }
+    s.keys.Push(key);
+    s.values.Push(value);
+}
+
+fn SelectionSort(a: List<string>) {
+    let n = a.Len();
+    var i: int64 = 0;
+    while i < n - 1 {
+        var best: int64 = i;
+        var j: int64 = i + 1;
+        while j < n {
+            if a.Get(j as int32) < a.Get(best as int32) {
+                best = j;
+            }
+            j += 1;
+        }
+        if best != i {
+            let tmp = a.Get(i as int32);
+            a.Set(i as int32, a.Get(best as int32));
+            a.Set(best as int32, tmp);
+        }
+        i += 1;
+    }
+}
+
+pub fn LocalStorageNew() -> LocalStore {
+    return new LocalStore {
+        keys: List.New(),
+        values: List.New(),
+        reads: 0,
+        writes: 0,
+        removes: 0,
+        hits: 0,
+        misses: 0,
+    };
+}
+
+pub fn LocalStorageSet(s: LocalStore, key: string, value: string) -> bool {
+    PutRaw(s, key, value);
+    s.writes += 1;
+    return true;
+}
+
+pub fn LocalStorageGet(s: LocalStore, key: string) -> StorageGet {
+    s.reads += 1;
+    let i = IndexOf(s, key);
+    if i < 0 {
+        s.misses += 1;
+        return new StorageGet { found: false, key: key, value: "" };
+    }
+    s.hits += 1;
+    return new StorageGet { found: true, key: key, value: s.values.Get(i as int32) };
+}
+
+pub fn LocalStorageRemove(s: LocalStore, key: string) -> bool {
+    let i = IndexOf(s, key);
+    if i < 0 {
+        return false;
+    }
+    s.keys.Remove(i as int32);
+    s.values.Remove(i as int32);
+    s.removes += 1;
+    return true;
+}
+
+// Sorted copy. Insertion order inside the store is untouched.
+pub fn LocalStorageKeys(s: LocalStore) -> List<string> {
+    let out: List<string> = List.New();
+    var i: int64 = 0;
+    while i < s.keys.Len() {
+        out.Push(s.keys.Get(i as int32));
+        i += 1;
+    }
+    SelectionSort(out);
+    return out;
+}
+
+pub fn LocalStorageClear(s: LocalStore) {
+    s.keys.Clear();
+    s.values.Clear();
+}
+
+pub fn LocalStorageSize(s: LocalStore) -> int64 {
+    return s.keys.Len();
+}
+
+// Deterministic NDJSON: one {"k":<key>,"v":<value>} line per entry,
+// sorted by key. Newlines/quotes inside values are escaped by Json.Stringify,
+// so splitting the result on "\n" is unambiguous.
+pub fn LocalStorageToText(s: LocalStore) -> string {
+    let ks = LocalStorageKeys(s);
+    var out = "";
+    var i: int64 = 0;
+    while i < ks.Len() {
+        let k = ks.Get(i as int32);
+        let o = Json.Object();
+        Json.Put(o, "k", Json.FromString(k));
+        Json.Put(o, "v", Json.FromString(ValueOf(s, k)));
+        if out.Len() > 0 {
+            out = out + "\n";
+        }
+        out = out + Json.Stringify(o);
+        i += 1;
+    }
+    return out;
+}
+
+// Expects output of LocalStorageToText. Blank/non-object lines are skipped;
+// deeply malformed JSON inside braces is a documented fatal limit.
+pub fn LocalStorageFromText(text: string) -> LocalStore {
+    let s = LocalStorageNew();
+    let lines: [string] = text.Split("\n");
+    var i: int64 = 0;
+    while i < lines.Len() {
+        let line = lines[i].Trim();
+        if line.Len() > 0 && line.StartsWith("\{") {
+            let o = Json.Parse(line);
+            if Json.Has(o, "k") && Json.Has(o, "v") {
+                let k = Json.AsString(Json.Get(o, "k"));
+                let v = Json.AsString(Json.Get(o, "v"));
+                PutRaw(s, k, v);
+            }
+        }
+        i += 1;
+    }
+    return s;
+}

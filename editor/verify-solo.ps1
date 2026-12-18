@@ -55,7 +55,7 @@ try {
         $options=@('--aspects',$phone[0].width,$phone[0].height)
         $before=ProjectContent $project
     }
-    Invoke-BeProcess $Wang @('build-bin','tests/solo.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $Wang @('build-bin','tests/Solo.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/profiles").FullName
     & "$out/bin/BlackEngine-Editor.exe" $project $Engine $out @options | Tee-Object -FilePath "$out/session.log"

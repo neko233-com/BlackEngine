@@ -9,7 +9,7 @@ $out=[IO.Directory]::CreateDirectory("$root/build/grid-$([guid]::NewGuid().ToStr
 "Grid probe: $out"
 Push-Location $root
 try {
-    Invoke-BeProcess $Wang @('build-bin','tests/grid.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $Wang @('build-bin','tests/Grid.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
     Copy-Item -LiteralPath "$root/../assets/gameplay.scene.json" -Destination "$out/sample.json"
     & "$out/bin/BlackEngine-Editor.exe" $out | Tee-Object "$out/grid.log"
     if ($LASTEXITCODE) { throw "Grid probe failed $LASTEXITCODE" }

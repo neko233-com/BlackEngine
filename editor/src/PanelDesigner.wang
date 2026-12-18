@@ -1,0 +1,307 @@
+// One session owns an isolated draft. No activation can escape the preview.
+import gui;
+import "Pointer.wang" as mouse;
+import "Local.wang" as lang;
+import "Stylesheet.wang" as css;
+import "PanelDraft.wang" as draft;
+import "PanelManifest.wang" as manifest;
+import "PanelDesignerView.wang" as ui;
+import "PanelStorage.wang" as storage;
+import "PanelViewport.wang" as viewport;
+import "ExtensionPanel.wang" as extension;
+@Version("1")
+
+pub class Session {
+    root:string;expected:string;doc:draft.Draft;form:ui.View;preview:extension.View;
+    width:int64;height:int64;published:bool;grabX:int64;grabY:int64;
+}
+fn Bind(s:Session){
+    let d=s.doc;let u=s.form;let p=s.preview;
+    let page=d.book.panels.Get(d.page);
+    let item=page.items.Get(d.selected);
+    u.en=item.en;u.zh=item.zh;u.value=item.value;
+    if(u.title){u.en=page.en;u.zh=page.zh;u.value="";}
+    u.editing="";u.pending=false;u.replace=false;u.message="";d.error="";
+    if(extension.Active(p)!=page.id){p.offset=0;}
+    p.book=d.book;p.page=d.page;p.width= -1;p.focus=d.selected;
+    extension.UnfoldPath(p,d.selected);
+    u.visible.Clear();
+    var row:int32=0;
+    while(row<page.items.Len()){
+        u.visible.Push(row);
+        let a=page.items.Get(row);
+        if(a.kind=="group" && extension.Folded(p,a.id)){row=a.subtreeEnd;}
+        else{row+=1;}
+    }
+    ui.Reveal(d,u);
+}
+pub fn Open(root:string,live:extension.View)->Session{
+    let snapshot=storage.Read(root);
+    let u=ui.View();
+    var text=snapshot.text;
+    if(snapshot.missing){text=draft.Encode(live.book);}
+    let d=draft.Open(text,live.page);
+    let s=new Session{root:root,expected:snapshot.text,doc:d,form:u,preview:extension.View(),
+        width:0,height:0,published:false,grabX:0,grabY:0};
+    if(!snapshot.ok){d.error=snapshot.error;return s;}
+    var revision="";
+    if(!snapshot.missing){revision=Crypto.Sha256(text);}
+    if(revision!=live.revision || !live.usable){d.error="Panel file changed. Reopen the designer.";return s;}
+    if(d.book.ok){s.preview.info=live.info;Bind(s);}
+    return s;
+}
+pub fn Dirty(s:Session)->bool{return s.form.pending || draft.Dirty(s.doc);}
+pub fn Draw(s:Session,v:gui.Ui,zh:bool,theme:css.Sheet){
+    let u=s.form;
+    ui.Draw(v,zh,s.doc,u);
+    if(u.w<=0 || u.h<=0){return;}
+    gui.origin(v,u.x,u.y);
+    extension.Preview(s.preview,v,theme,zh,u.w,u.h);
+    gui.origin(v,0,0);
+    ui.Grips(v,u,zh,s.preview.metricColumns,s.preview.buttonColumns);
+}
+fn Apply(s:Session)->bool{
+    let u=s.form;let d=s.doc;
+    if(!u.pending && u.editing==""){return true;}
+    if(u.pending){
+        if(u.title){draft.Title(d,u.en,u.zh);}
+        else{draft.Update(d,u.en,u.zh,u.value);}
+        if(d.error!=""){u.message="";return false;}
+    }
+    Bind(s);return true;
+}
+fn Save(s:Session,zh:bool){
+    if(!Apply(s)){return;}
+    let result=storage.Save(s.root,s.expected,s.doc.text);
+    if(!result.ok){s.doc.error=result.error;return;}
+    s.expected=result.text;s.published=true;draft.Saved(s.doc);
+    s.form.message=lang.Pick(zh,"已保存  ","Saved  ")+"Editor/panels.beui";
+}
+fn Cycle(s:Session,delta:int32){
+    let u=s.form;let d=s.doc;
+    let kind=d.book.panels.Get(d.page).items.Get(d.selected).kind;
+    if(u.title || (kind!="button" && kind!="metric")){return;}
+    let values=manifest.Choices(d.book,kind);
+    var i:int32=0;
+    while(i<values.Len()){
+        if(values.Get(i)==u.value){
+            u.value=values.Get((i+delta+values.Len())%values.Len());u.pending=true;Apply(s);return;
+        }
+        i+=1;
+    }
+}
+fn Input(s:Session,v:gui.Ui){
+    let u=s.form;let d=s.doc;
+    if(v.ctrl && v.key==65){u.replace=true;return;}
+    if(v.key==13){Apply(s);return;}
+    if(v.key==9){
+        if(u.editing=="en"){u.editing="zh";}else{u.editing="en";}
+        u.replace=false;return;
+    }
+    var value=u.en;
+    if(u.editing=="zh"){value=u.zh;}
+    if(u.replace){value="";}
+    if(v.key==8 || (v.key==46 && u.replace)){
+        if(!u.replace && value.Len()>0){value=value.Substr(0,value.Len()-1);}
+    }else{
+        var more="";
+        if(v.key==258){more=v.text;}
+        else if(v.ctrl && v.key==86){more=gui.paste();}
+        if(more==""){return;}
+        if(more.Len()>64-value.Len() || more.Contains("\t") || more.Contains("\n") || more.Contains("\r")){
+            d.error="Use a single line of up to 64 characters";return;
+        }
+        value+=more;
+    }
+    if(u.editing=="zh"){u.zh=value;}else{u.en=value;}
+    let page=d.book.panels.Get(d.page);let item=page.items.Get(d.selected);
+    if(u.title){u.pending=u.en!=page.en || u.zh!=page.zh;}
+    else{u.pending=u.en!=item.en || u.zh!=item.zh || u.value!=item.value;}
+    u.replace=false;d.error="";u.message="";
+}
+fn InList(u:ui.View,x:int64,y:int64)->bool{
+    return x>=u.listX && x<u.listX+u.listW && y>=u.listY && y<u.listY+u.listH;
+}
+fn Drag(s:Session,v:gui.Ui){
+    let u=s.form;
+    let abort=v.key==27 || v.key==516 || v.close || !mouse.Owns(v) || !mouse.Foreground(v) ||
+        s.width!=v.width || s.height!=v.height || (v.key==0 && !mouse.Pressed(1));
+    if(!abort && v.key!=512 && v.key!=514 && v.wheel==0){return;}
+    if(v.wheel!=0){u.first-=v.wheel as int32;ui.ClampScroll(u,u.visible.Len());}
+    u.drop= -1;
+    let dx=v.host.x-s.grabX;let dy=v.host.y-s.grabY;
+    if(!abort && (dx>=4 || dx<= -4 || dy>=4 || dy<= -4) && InList(u,v.host.x,v.host.y)){
+        u.drop=ui.DropIndex(s.doc,u,v.host.y);
+    }
+    v.dirty=true;
+    if(!abort && v.key!=514){return;}
+    gui.drag_samples(v,false);if(mouse.Owns(v)){mouse.Release();}
+    u.dragging=false;
+    if(u.drop>=0){
+        var moved=false;
+        if(u.into){moved=draft.Into(s.doc,u.drop);}
+        else{moved=draft.Move(s.doc,u.drop);}
+        if(moved){Bind(s);}
+    }
+    u.drop= -1;u.into=false;u.dropSlot= -1;
+}
+fn SelectRow(s:Session,v:gui.Ui,id:string){
+    let d=s.doc;let u=s.form;
+    var i:int32=0;
+    while(i<d.book.panels.Get(d.page).items.Len()){
+        let n=ToString(i);
+        if(id=="pd:fold:"+n){
+            let item=d.book.panels.Get(d.page).items.Get(i);
+            if(item.kind=="group" && item.subtreeEnd>i+1){
+                extension.Fold(s.preview,i,!extension.Folded(s.preview,item.id));
+                draft.Select(d,d.page,i);u.title=false;Bind(s);
+            }
+            return;
+        }
+        let handle=id=="pd:drag:"+n || id=="pd:select:"+n;
+        if(handle || id=="pd:preview:"+n){
+            draft.Select(d,d.page,i);u.title=false;Bind(s);
+            if(handle && mouse.Pressed(1)){
+                mouse.Capture(v);
+                if(mouse.Owns(v)){
+                    s.width=v.width;s.height=v.height;
+                    s.grabX=v.host.x;s.grabY=v.host.y;
+                    gui.drag_samples(v,true);u.dragging=true;u.drop= -1;u.into=false;
+                }
+            }
+            return;
+        }
+        i+=1;
+    }
+}
+fn Command(s:Session,v:gui.Ui,id:string,zh:bool){
+    let d=s.doc;let u=s.form;
+    if(id=="pd:save"){Save(s,zh);return;}
+    if(id=="pd:en" || id=="pd:zh"){
+        u.editing=id.Substr(3,2);u.replace=false;u.message="";return;
+    }
+    if(id=="pd:narrow" || id=="pd:wide"){viewport.Preset(u.size,id=="pd:narrow");return;}
+    if(id=="pd:undo" && u.pending){Bind(s);return;}
+    if(id=="" || id=="pd:panel" || id=="pd:backdrop" || !Apply(s)){return;}
+    if(id=="pd:apply"){return;}
+    if(id=="pd:prevvalue" || id=="pd:nextvalue"){
+        if(id=="pd:prevvalue"){Cycle(s,-1);}else{Cycle(s,1);}return;
+    }
+    if(id=="pd:title" || id=="pd:item"){u.title=id=="pd:title";Bind(s);return;}
+    if(id.StartsWith("pd:select:") || id.StartsWith("pd:drag:") || id.StartsWith("pd:preview:") || id.StartsWith("pd:fold:")){
+        SelectRow(s,v,id);return;
+    }
+    if(id=="pd:undo"){draft.Undo(d);}
+    else if(id=="pd:redo"){draft.Redo(d);}
+    else if(id=="pd:newpage"){draft.AddPage(d);}
+    else if(id=="pd:audio"){draft.AudioPage(d);}
+    else if(id=="pd:delpage"){draft.RemovePage(d);}
+    else if(id=="pd:next" || id=="pd:prev"){
+        let count=d.book.panels.Len();var delta:int32=1;if(id=="pd:prev"){delta= -1;}
+        draft.Select(d,(d.page+count+delta)%count,0);
+    }else if(id=="pd:up" || id=="pd:down"){
+        let target=ui.Sibling(d,id=="pd:up");
+        if(target>=0){draft.Move(d,target);}
+    }
+    else if(id=="pd:indent"){draft.Indent(d);}
+    else if(id=="pd:outdent"){draft.Outdent(d);}
+    else if(id=="pd:duplicate"){draft.Duplicate(d);}
+    else if(id=="pd:delete"){draft.Remove(d);}
+    else if(id.StartsWith("pd:add:")){draft.Insert(d,id.Substr(7,id.Len()-7));}
+    else{return;}
+    if(d.error==""){u.title=id=="pd:newpage";Bind(s);}
+}
+// Size changes are local to this designer and never apply a pending text
+// edit, change the document selection or enter its undo journal.
+fn Resizing(s:Session,v:gui.Ui){
+    let box=s.form.size;
+    let abort=v.key==27 || v.key==516 || v.close || !mouse.Owns(v) || !mouse.Foreground(v) ||
+        s.width!=v.width || s.height!=v.height || (v.key==0 && !mouse.Pressed(1));
+    if(!abort && v.key!=512 && v.key!=514){return;}
+    v.dirty=true;
+    if(!abort){viewport.Drag(box,v.host.x,v.host.y);}
+    if(!abort && v.key!=514){return;}
+    gui.drag_samples(v,false);
+    if(mouse.Owns(v)){mouse.Release();}
+    if(abort){viewport.Cancel(box);}else{viewport.Finish(box);}
+}
+fn SizeEvent(s:Session,v:gui.Ui,id:string)->bool{
+    let box=s.form.size;
+    if(box.axis!=""){
+        if(v.close || v.key==513){viewport.Cancel(box);}
+        else{
+            if(v.key==27 || v.key==516){viewport.Cancel(box);}
+            else if(v.key==13){viewport.Accept(box);}
+            else if(v.key==9){
+                var other="w";if(box.axis=="w"){other="h";}
+                viewport.Accept(box);viewport.Edit(box,other);
+            }else if(v.key==8 || (v.key==46 && box.replace)){viewport.Erase(box);}
+            else if(v.ctrl && v.key==65){box.replace=true;}
+            else if(v.key==258){viewport.Input(box,v.text);}
+            return true;
+        }
+    }
+    if(id=="pd:size:w" || id=="pd:size:h"){
+        s.form.editing="";s.form.replace=false;viewport.Edit(box,id.Substr(8,1));return true;
+    }
+    if(id=="pd:resize:w" || id=="pd:resize:h" || id=="pd:resize:both"){
+        if(mouse.Pressed(1)){
+            mouse.Capture(v);
+            if(mouse.Owns(v)){
+                s.width=v.width;s.height=v.height;
+                viewport.Start(box,id.Substr(10,id.Len()-10),v.host.x,v.host.y);
+                gui.drag_samples(v,true);
+            }
+        }
+        return true;
+    }
+    return false;
+}
+// Only an explicit close of a clean draft or confirmed discard ends a session.
+pub fn Event(s:Session,v:gui.Ui,zh:bool)->bool{
+    let u=s.form;let d=s.doc;
+    if(u.dragging){Drag(s,v);return false;}
+    if(u.size.handle!=""){Resizing(s,v);return false;}
+    if(v.key==0 && v.wheel==0 && !v.close){return false;}
+    v.dirty=true;
+    var id="";if(v.key==513){id=v.target;}
+    if(u.confirm){
+        if(id=="pd:cancel" || v.key==27){u.confirm=false;}
+        return id=="pd:discard";
+    }
+    if(SizeEvent(s,v,id)){return false;}
+    if(!v.close && v.key==27 && u.editing!=""){Bind(s);return false;}
+    if(v.close || v.key==27 || id=="pd:close"){
+        u.confirm=Dirty(s);return !u.confirm;
+    }
+    if(!d.book.ok || u.visible.Len()==0){return false;}
+    if(v.wheel!=0){
+        if(InList(u,v.host.x,v.host.y)){
+            u.first-=v.wheel as int32;ui.ClampScroll(u,u.visible.Len());
+        }else if(v.host.x>=u.x && v.host.x<u.x+u.w && v.host.y>=u.y && v.host.y<u.y+u.h){
+            extension.Pan(s.preview,v.wheel);
+        }
+        return false;
+    }
+    if(v.ctrl && v.key==83){id="pd:save";}
+    else if(v.ctrl && v.key==90){id="pd:undo";}
+    else if(v.ctrl && v.key==89){id="pd:redo";}
+    else if(u.editing!="" && v.key!=513){Input(s,v);return false;}
+    else if(v.ctrl && v.key==68){id="pd:duplicate";}
+    else if(v.ctrl && v.key==71){id="pd:add:group";}
+    else if(v.ctrl && v.key==37){id="pd:outdent";}
+    else if(v.ctrl && v.key==39){id="pd:indent";}
+    else if(v.key==46){id="pd:delete";}
+    else if(v.key==37){id="pd:prev";}
+    else if(v.key==39){id="pd:next";}
+    else if(v.key==38 || v.key==40){
+        if(v.ctrl){if(v.key==38){id="pd:up";}else{id="pd:down";}}
+        else{
+            var delta:int32=1;if(v.key==38){delta= -1;}
+            let i=ui.Adjacent(d,u,delta);
+            if(i>=0){id="pd:select:"+ToString(i);}
+        }
+    }
+    Command(s,v,id,zh);
+    return false;
+}

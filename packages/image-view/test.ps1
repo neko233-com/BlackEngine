@@ -20,12 +20,12 @@ function Test-ViewSuite([string]$Directory,[string]$Target,[int]$Count) {
         }
     } finally {Pop-Location}
 }
-Test-ViewSuite $PSScriptRoot 'tests/view.test.wang' 4
+Test-ViewSuite $PSScriptRoot 'tests/View.test.wang' 4
 $count=4
 if($WithWglStaging){
     . "$PSScriptRoot/../../tools/resolve-gui.ps1"
     $null=Get-BeGuiRoot "$PSScriptRoot/gpu"
-    Test-ViewSuite "$PSScriptRoot/gpu" 'tests/texture.test.wang' 1
+    Test-ViewSuite "$PSScriptRoot/gpu" 'tests/Texture.test.wang' 1
     $count++
 }
 $run=New-BeRunCache
@@ -33,7 +33,7 @@ $out=$run.FullName
 try {
     Push-Location -LiteralPath $PSScriptRoot
     try {
-        $null=Invoke-BeProcess $wang @('build-bin','examples/island.wang','--backend','native','--no-plugins','-o',$out) 180 -SlotWaitSeconds 30
+        $null=Invoke-BeProcess $wang @('build-bin','examples/Island.wang','--backend','native','--no-plugins','-o',$out) 180 -SlotWaitSeconds 30
     } finally {Pop-Location}
     Push-Location -LiteralPath $out
     try {

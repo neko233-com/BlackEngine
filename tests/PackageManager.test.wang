@@ -1,0 +1,131 @@
+// PackageManager 纯逻辑测试：清单 / 锁 / 冲突 / 路径 / clone 规格。
+// 不依赖外网：url 用本地 file:// 形式的字符串，clone 由脚本层在真实环境执行。
+
+import fs;
+import "../src/tools/PackageManager.wang" as pm;
+
+@Version("1")
+
+@test
+fn RepoNameStripsGitAndPath() {
+    AssertEq(pm.RepoNameFromUrl("https://github.com/neko233-com/wang-ui.git"), "wang-ui");
+    AssertEq(pm.RepoNameFromUrl("git@github.com:neko233-com/ctrl.git"), "ctrl");
+    AssertEq(pm.RepoNameFromUrl("file:///D:/libs/engine-assets/"), "engine-assets");
+}
+
+@test
+fn AddThenListContainsName() {
+    let m = pm.DefaultManifest();
+    let res = pm.AddPackage(m, "wang-ui", "https://github.com/x/wang-ui.git", "v1.0.0");
+    AssertEq(Json.AsBool(Json.Get(res, "ok")), true);
+
+    let names = pm.ListPackages(m);
+    AssertEq(names.Len(), 1);
+    AssertEq(names.Get(0 as int32), "wang-ui");
+
+    let e = pm.ManifestEntry(m, "wang-ui");
+    AssertEq(Json.AsString(Json.Get(e, "git")), "https://github.com/x/wang-ui.git");
+    AssertEq(Json.AsString(Json.Get(e, "tag")), "v1.0.0");
+}
+
+@test
+fn DuplicateAddErrorsWithoutOverwrite() {
+    let m = pm.DefaultManifest();
+    pm.AddPackage(m, "dup", "https://github.com/x/dup.git", "v1.0.0");
+    let second = pm.AddPackage(m, "dup", "https://github.com/y/dup2.git", "v2.0.0");
+    AssertEq(Json.AsBool(Json.Get(second, "ok")), false);
+
+    // 原条目未被覆盖。
+    let e = pm.ManifestEntry(m, "dup");
+    AssertEq(Json.AsString(Json.Get(e, "git")), "https://github.com/x/dup.git");
+}
+
+@test
+fn UpdateChangesTagAndLockCommitBackfillSlot() {
+    let dir = fs.temp_dir("pm-update");
+    let mp = fs.join(dir, "manifest.json");
+    let lp = fs.join(dir, "lock.json");
+
+    let m = pm.LoadManifest(mp);
+    pm.AddPackage(m, "toolkit", "https://github.com/x/toolkit.git", "v1.0.0");
+    pm.SaveManifest(mp, m);
+
+    let l = pm.LoadLock(lp);
+    pm.RecordLock(l, "toolkit", "https://github.com/x/toolkit.git", "v1.0.0", "");
+    pm.SaveLock(lp, l);
+
+    let upd = pm.UpdatePackage(m, "toolkit", "v1.2.0");
+    AssertEq(Json.AsBool(Json.Get(upd, "ok")), true);
+    pm.SaveManifest(mp, m);
+
+    let e = pm.ManifestEntry(m, "toolkit");
+    AssertEq(Json.AsString(Json.Get(e, "tag")), "v1.2.0");
+    let saved = pm.ManifestEntry(pm.LoadManifest(mp), "toolkit");
+    AssertEq(Json.AsString(Json.Get(saved, "tag")), "v1.2.0");
+
+    // 无 tag 默认分支时锁里 commit 为空串，等 clone 后回写。
+    AssertEq(pm.LockCommit(l, "toolkit"), "");
+}
+
+@test
+fn RemoveClearsManifestAndLock() {
+    let dir = fs.temp_dir("pm-remove");
+    let mp = fs.join(dir, "manifest.json");
+    let lp = fs.join(dir, "lock.json");
+
+    let m = pm.LoadManifest(mp);
+    pm.AddPackage(m, "gone", "https://github.com/x/gone.git", "v1.0.0");
+    pm.SaveManifest(mp, m);
+
+    let l = pm.LoadLock(lp);
+    pm.RecordLock(l, "gone", "https://github.com/x/gone.git", "v1.0.0", "abc123");
+    pm.SaveLock(lp, l);
+    AssertEq(pm.LockCommit(pm.LoadLock(lp), "gone"), "abc123");
+
+    let res = pm.RemovePackage(m, "gone");
+    AssertEq(Json.AsBool(Json.Get(res, "ok")), true);
+    pm.RemoveLock(l, "gone");
+    AssertEq(pm.ListPackages(m).Len(), 0);
+    AssertEq(pm.LockCommit(l, "gone"), "");
+
+    let miss = pm.RemovePackage(m, "gone");
+    AssertEq(Json.AsBool(Json.Get(miss, "ok")), false);
+}
+
+@test
+fn CrossSystemConflictDetectsSameName() {
+    var engine: List<string> = List.New();
+    engine.Push("shared-lib");
+    let toml = "[dependencies]\nshared-lib = \"1.0.0\"\n";
+
+    let hits = pm.ConflictNames(engine, toml);
+    AssertEq(hits.Len(), 1);
+    AssertEq(hits.Get(0 as int32), "shared-lib");
+
+    var other: List<string> = List.New();
+    other.Push("engine-only");
+    let clean = pm.ConflictNames(other, toml);
+    AssertEq(clean.Len(), 0);
+
+    // 信封形式同样给出 ok=false。
+    let envelope = pm.CrossConflicts(engine, toml);
+    AssertEq(Json.AsBool(Json.Get(envelope, "ok")), false);
+}
+
+@test
+fn CachePathReusesSameNameAndDiffersPerName() {
+    AssertEq(pm.CachePath("Packages/.cache", "ui"), pm.CachePath("Packages/.cache", "ui"));
+    Assert(pm.CachePath("Packages/.cache", "ui") != pm.CachePath("Packages/.cache", "net"));
+    AssertEq(pm.InstallPath("Assets/Plugins", "ui"), "Assets/Plugins/ui");
+}
+
+@test
+fn CloneSpecRecordsBranchForTagOrDefault() {
+    let tagged = pm.CloneSpec("https://github.com/x/p.git", "v2.1.0");
+    AssertEq(Json.AsString(Json.Get(tagged, "branch")), "v2.1.0");
+    AssertEq(Json.AsString(Json.Get(tagged, "name")), "p");
+
+    let head = pm.CloneSpec("file:///D:/libs/head", "");
+    AssertEq(Json.AsString(Json.Get(head, "branch")), "default");
+    AssertEq(Json.AsString(Json.Get(head, "name")), "head");
+}

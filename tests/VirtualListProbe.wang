@@ -1,0 +1,241 @@
+// Virtual list measurement Probe (not a *.test.wang case; run with `wang run`).
+// Prints the acceptance numbers behind docs/ui.md section 2.3.
+//   wang run tests\VirtualListProbe.wang
+
+import os;
+import "../src/ui/VirtualList.wang" as virtual_list;
+import "../src/ui/Batch.wang" as batch;
+import "../src/core/Bmath.wang" as bmath;
+import "../src/core/Image.wang" as image;
+
+@Version("1")
+
+fn I64ToStr(v: int64) -> string {
+    var x = v;
+    if x < 0 {
+        x = 0;
+    }
+    if x == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    var parts: List<int64> = List.New();
+    while x > 0 {
+        parts.Push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    var k = parts.Len() - 1;
+    while k >= 0 {
+        out = out + digits.Substr(parts.Get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
+
+fn F2(v: float64) -> string {
+    var x = v;
+    if x < 0.0 {
+        x = 0.0;
+    }
+    let whole = x as int64;
+    var frac = (x - whole as float64) * 100.0;
+    var fi = frac as int64;
+    if fi < 0 {
+        fi = 0;
+    }
+    if fi > 99 {
+        fi = 99;
+    }
+    var fs = I64ToStr(fi);
+    while fs.Len() < 2 {
+        fs = "0" + fs;
+    }
+    return I64ToStr(whole) + "." + fs;
+}
+
+class FixedSource implements virtual_list.VirtualSource {
+    n: int64;
+    h: float64;
+
+    fn Count() -> int64 {
+        return self.n;
+    }
+
+    fn Label(i: int64) -> string {
+        return "row " + I64ToStr(i);
+    }
+
+    fn RowHeight(i: int64) -> float64 {
+        return self.h;
+    }
+}
+
+class VarSource implements virtual_list.VirtualSource {
+    n: int64;
+
+    fn Count() -> int64 {
+        return self.n;
+    }
+
+    fn Label(i: int64) -> string {
+        return "row " + I64ToStr(i);
+    }
+
+    fn RowHeight(i: int64) -> float64 {
+        if i % 2 == 0 {
+            return 12.0;
+        }
+        return 20.0;
+    }
+}
+
+fn SortInt64(xs: List<int64>) {
+    var i: int64 = 1;
+    while i < xs.Len() {
+        let key = xs.Get(i as int32);
+        var j = i - 1;
+        while j >= 0 && xs.Get(j as int32) > key {
+            xs.Set((j + 1) as int32, xs.Get(j as int32));
+            j -= 1;
+        }
+        xs.Set((j + 1) as int32, key);
+        i += 1;
+    }
+}
+
+// Residency + retained-size probe at 640x360, `frames` scroll frames.
+fn Residency(n: int64, frames: int64) {
+    let view = new bmath.Rect { x: 0.0, y: 0.0, w: 640.0, h: 360.0 };
+    let src = new FixedSource { n: n, h: 16.0 };
+    let vl = virtual_list.VlNew(view, src, false, 16.0, 2.0, 16.0);
+    var f: int64 = 0;
+    while f < frames {
+        virtual_list.VlSetVelocity(vl, 18.0);
+        virtual_list.VlStep(vl);
+        f += 1;
+    }
+    let bound = virtual_list.VlBoundCount(vl);
+    let pool = virtual_list.VlPoolSize(vl);
+    let bytes = virtual_list.VlRetainedBytes(vl);
+    let mb = bytes as float64 / 1048576.0;
+    Io.Println("residency items=" + I64ToStr(n) + " bound=" + I64ToStr(bound) + " pool=" + I64ToStr(pool) + " retained_bytes=" + I64ToStr(bytes) + " retained_MB=" + F2(mb));
+}
+
+// Per-frame scroll timing at 640x360: rebuild + feed batch + flush.
+fn Timing(n: int64) {
+    let view = new bmath.Rect { x: 0.0, y: 0.0, w: 640.0, h: 360.0 };
+    let src = new FixedSource { n: n, h: 16.0 };
+    let vl = virtual_list.VlNew(view, src, false, 16.0, 2.0, 16.0);
+    let img = image.ImageNew(640, 360);
+    image.Clear(img, 16, 17, 22);
+
+    // warmup
+    var w: int64 = 0;
+    while w < 5 {
+        virtual_list.VlSetVelocity(vl, 18.0);
+        virtual_list.VlStep(vl);
+        let b = batch.BatchNew();
+        batch.BatchBegin(b);
+        virtual_list.VlDraw(vl, b);
+        batch.BatchFlush(b, img);
+        w += 1;
+    }
+
+    let kloop: int64 = 5;
+    let samples: List<int64> = List.New();
+    var s: int64 = 0;
+    while s < 10 {
+        let t0 = os.now_ms();
+        var k: int64 = 0;
+        while k < kloop {
+            virtual_list.VlSetVelocity(vl, 18.0);
+            virtual_list.VlStep(vl);
+            let b = batch.BatchNew();
+            batch.BatchBegin(b);
+            virtual_list.VlDraw(vl, b);
+            batch.BatchFlush(b, img);
+            k += 1;
+        }
+        let t1 = os.now_ms();
+        // per-frame ms, kept as integer hundredths? clock is ms: store batch ms.
+        samples.Push(t1 - t0);
+        s += 1;
+    }
+    SortInt64(samples);
+    let half = samples.Len() / 2;
+    let p50_batch = samples.Get(half as int32);
+    let p99_batch = samples.Get((samples.Len() - 1) as int32);
+    let p50 = p50_batch as float64 / kloop as float64;
+    let p99 = p99_batch as float64 / kloop as float64;
+    Io.Println("timing 640x360 items=" + I64ToStr(n) + " kloop=" + I64ToStr(kloop) + " P50_ms=" + F2(p50) + " P99_ms=" + F2(p99));
+}
+
+fn Alignment() {
+    let view = new bmath.Rect { x: 10.0, y: 20.0, w: 300.0, h: 180.0 };
+    let src = new FixedSource { n: 200, h: 16.0 };
+    let vl = virtual_list.VlNew(view, src, false, 16.0, 2.0, 16.0);
+
+    virtual_list.VlScrollToIndex(vl, 80, "top");
+    let rt = virtual_list.VlRowRect(vl, 80);
+    let err_top = rt.y - view.y;
+
+    virtual_list.VlScrollToIndex(vl, 80, "center");
+    let rc = virtual_list.VlRowRect(vl, 80);
+    let err_center = (rc.y + rc.h / 2.0) - (view.y + view.h / 2.0);
+
+    virtual_list.VlScrollToIndex(vl, 80, "bottom");
+    let rb = virtual_list.VlRowRect(vl, 80);
+    let err_bottom = (rb.y + rb.h) - (view.y + view.h);
+
+    Io.Println("align errors px: top=" + F2(err_top) + " center=" + F2(err_center) + " bottom=" + F2(err_bottom));
+}
+
+fn BatchCheck() {
+    let img = image.ImageNew(640, 360);
+    image.Clear(img, 16, 17, 22);
+    let b = batch.BatchNew();
+    batch.BatchBegin(b);
+    batch.BatchQuad(b, 0.0, 0.0, 640.0, 24.0, image.PackRgb(40, 41, 50), -1);
+    let view = new bmath.Rect { x: 0.0, y: 24.0, w: 640.0, h: 336.0 };
+    let src = new FixedSource { n: 1000, h: 16.0 };
+    let vl = virtual_list.VlNew(view, src, false, 16.0, 2.0, 16.0);
+    virtual_list.VlStep(vl);
+    virtual_list.VlDraw(vl, b);
+    let calls = batch.BatchFlush(b, img);
+    Io.Println("batch draw calls (list + other UI) = " + I64ToStr(calls));
+}
+
+fn VariableMonotonic() {
+    let view = new bmath.Rect { x: 0.0, y: 0.0, w: 640.0, h: 360.0 };
+    let src = new VarSource { n: 10000 };
+    let vl = virtual_list.VlNew(view, src, true, 16.0, 2.0, 16.0);
+    var prev: int64 = 0;
+    var ok = true;
+    var f: int64 = 0;
+    while f < 100 {
+        virtual_list.VlSetVelocity(vl, 14.0);
+        virtual_list.VlStep(vl);
+        let cur = virtual_list.VlFirst(vl);
+        if cur < prev {
+            ok = false;
+        }
+        prev = cur;
+        f += 1;
+    }
+    var okstr = "yes";
+    if !ok {
+        okstr = "no";
+    }
+    Io.Println("variable 10k first-index last=" + I64ToStr(prev) + " monotonic=" + okstr);
+}
+
+fn main() {
+    Residency(100000, 100);
+    Residency(1000000, 100);
+    Timing(100000);
+    Timing(1000000);
+    Alignment();
+    BatchCheck();
+    VariableMonotonic();
+}

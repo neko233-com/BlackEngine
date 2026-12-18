@@ -1,0 +1,91 @@
+// 端到端：本地临时 git 仓上跑真 clone / 缓存复用 / 幂等 / 失败清理。
+// 不依赖外网；git 由 os.exec 隐藏窗口派生。
+
+import fs;
+import os;
+import "../src/tools/PackageClone.wang" as pc;
+
+@Version("1")
+
+// os.exec waits for Git, but Windows can retire the hidden console host
+// later. Give it one bounded grace period before the native image exits.
+// Wang's Job check still fails the file for any surviving descendant.
+fn FinishGitFixture() {
+    Time.SleepMs(300);
+}
+
+fn GitResolve() -> string {
+    let probe = os.exec("git", ["--version"], "");
+    if Json.AsI64(Json.Get(probe, "code")) == 0 {
+        return "git";
+    }
+    return "C:\\Program Files\\Git\\cmd\\git.exe";
+}
+
+fn BuildSourceRepo() -> string {
+    let dir = fs.temp_dir("be-pm-src");
+    fs.write_text(dir + "/hello.txt", "hi\n");
+    let g = GitResolve();
+    os.exec(g, ["init", "-b", "main"], dir);
+    os.exec(g, ["add", "hello.txt"], dir);
+    os.exec(g, ["-c", "user.name=t", "-c", "user.email=t@x", "commit", "-m", "init"], dir);
+    os.exec(g, ["tag", "v1.0.0"], dir);
+    return dir;
+}
+
+fn SourceCommit(dir: string) -> string {
+    let r = os.exec(GitResolve(), ["rev-parse", "HEAD"], dir);
+    return Json.AsString(Json.Get(r, "stdout")).Trim();
+}
+
+@test
+fn CloneTwiceReusesCacheAndKeepsCommit() {
+    let src = BuildSourceRepo();
+    let expect = SourceCommit(src);
+    let cache = fs.temp_dir("be-pm-cache");
+
+    let first = pc.EnsureClone("demo", src, "v1.0.0", cache);
+    Assert(Json.AsBool(Json.Get(first, "ok")));
+    Assert(Json.AsBool(Json.Get(first, "reused")) == false);
+    Assert(Json.AsString(Json.Get(first, "commit")) == expect);
+
+    let second = pc.EnsureClone("demo", src, "v1.0.0", cache);
+    Assert(Json.AsBool(Json.Get(second, "ok")));
+    Assert(Json.AsBool(Json.Get(second, "reused")));
+    Assert(Json.AsString(Json.Get(second, "commit")) == expect);
+
+    Assert(Fs.Exists(cache + "/demo"));
+    FinishGitFixture();
+}
+
+@test
+fn BadLocalTagFailsBeforeStartingTransport() {
+    let src = BuildSourceRepo();
+    let cache = fs.temp_dir("be-pm-cache-bad");
+
+    let res = pc.EnsureClone("bad", src, "v9.9.9", cache);
+    Assert(Json.AsBool(Json.Get(res, "ok")) == false);
+    Assert(Json.AsString(Json.Get(res, "error")) == "Cannot resolve local Git tag or branch: v9.9.9");
+    Assert(Fs.Exists(cache + "/bad") == false);
+    FinishGitFixture();
+}
+
+@test
+fn LocalBranchCanBeCloned() {
+    let src = BuildSourceRepo();
+    let cache = fs.temp_dir("be-pm-cache-branch");
+    let res = pc.EnsureClone("demo", src, "main", cache);
+    Assert(Json.AsBool(Json.Get(res, "ok")));
+    Assert(Json.AsString(Json.Get(res, "commit")) == SourceCommit(src));
+    FinishGitFixture();
+}
+
+@test
+fn FailedCloneLeavesNoPackageDirectory() {
+    let cache = fs.temp_dir("be-pm-cache-missing");
+    let res = pc.EnsureClone("missing", cache + "/absent.git", "", cache);
+    Assert(Json.AsBool(Json.Get(res, "ok")) == false);
+    Assert(Json.AsString(Json.Get(res, "error")).Len() > 0);
+    Assert(Fs.Exists(cache + "/missing") == false);
+    FinishGitFixture();
+}

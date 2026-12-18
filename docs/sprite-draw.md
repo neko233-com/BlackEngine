@@ -1,13 +1,13 @@
 # 软件 UI：九宫格精灵
 
-`src/ui/sprite_draw.wang` 直接把 `src/ui/slice.wang` 的九宫格几何绘制到 `image.Image`。目标为 RGB8 软件帧缓冲；只混合颜色，不修改深度。设置可由编辑器导出的 `be.sprite/1` 旁车读取，图片 RGB 和可选透明度来自调用方。
+`src/ui/SpriteDraw.wang` 直接把 `src/ui/Slice.wang` 的九宫格几何绘制到 `image.Image`。目标为 RGB8 软件帧缓冲；只混合颜色，不修改深度。设置可由编辑器导出的 `be.sprite/1` 旁车读取，图片 RGB 和可选透明度来自调用方。
 
 ## 用法
 
 ```wang
-import "../src/ui/sprite_draw.wang" as sprite;
-import "../src/ui/slice.wang" as slice;
-import "../src/core/image.wang" as image;
+import "../src/ui/SpriteDraw.wang" as sprite;
+import "../src/ui/Slice.wang" as slice;
+import "../src/core/Image.wang" as image;
 @version("1")
 
 fn panel(dst: image.Image, source: image.Image, sprite_json: string, opacity8: List<int64>) {
@@ -36,7 +36,7 @@ foreach ($test in 'slice','sprite_draw') {
     & $w test "tests/$test.test.wang" -j 1 -v
     & $w test "tests/$test.test.wang" -j 1 -v --native
 }
-$demo = (Get-Item tests/sprite_draw_demo.wang).FullName
+$demo = (Get-Item tests/SpriteDrawDemo.wang).FullName
 $out = [IO.Directory]::CreateDirectory("$PWD/build/sprite-proof-$([guid]::NewGuid().ToString('N'))").FullName
 pwsh -STA -NoProfile -File tools/cook-font.ps1 -Corpus $demo -OutDir "$out/font" -Size 19
 Push-Location -LiteralPath $out

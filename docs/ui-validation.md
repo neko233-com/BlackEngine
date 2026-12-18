@@ -1,17 +1,17 @@
 # UI 2D 验证：超长聊天 + RPG 战斗
 
-新增文件仅三处：`src/ui/ui_validation_probe.wang`、`tests/ui_validation.test.wang`、本文档。
-PNG 仅落 `build/shots/ui-validation-*.png`。其他源码（含 `virtual_list.wang` /
-`widgets.wang` / `batch.wang` / `canvas_system.wang`）只读，未改动；无 git 写操作。
+新增文件仅三处：`src/ui/UiValidationProbe.wang`、`tests/UiValidation.test.wang`、本文档。
+PNG 仅落 `build/shots/ui-validation-*.png`。其他源码（含 `VirtualList.wang` /
+`Widgets.wang` / `Batch.wang` / `CanvasSystem.wang`）只读，未改动；无 git 写操作。
 
 ## 1. 状态
 
 | 能力 | 状态 | 证据 |
 |---|---|---|
-| ChatProbe：10 万条确定性聊天 + 20 行驻留 | [implemented] | `wang test tests/ui_validation.test.wang -j 1` / `--native`，records=100000 resident=20 |
+| ChatProbe：10 万条确定性聊天 + 20 行驻留 | [implemented] | `wang test tests/UiValidation.test.wang -j 1` / `--native`，records=100000 resident=20 |
 | RpgBattleProbe：Button/Image/List/VirtualList | [implemented] | 同上，hp/mp/turn/cooldown/hits 数字 |
 | UiValidationProbe：双帧渲染 + 非黑 + 双跑 hash | [implemented] | 同上，双跑 hash 逐位相等；native 6/6、解释器 6/6 |
-| PNG 落盘 + 签名校验（解释器） | [implemented] | `wang run src/ui/ui_validation_probe.wang`，两张 PNG 签名/IHDR 校验通过 |
+| PNG 落盘 + 签名校验（解释器） | [implemented] | `wang run src/ui/UiValidationProbe.wang`，两张 PNG 签名/IHDR 校验通过 |
 | PNG 落盘（native AOT） | [blocked] | `image_io.save_png` 调用 `List.Join`，AOT 报 `AOT does not support List.Join yet`。内存帧与 hash 在 native 下全绿 |
 | 真网络聊天（真实消息源 / 连接） | [planned] | 本探针用显式 seed 的确定性生成器，未接网络 |
 | 真 RPG 资源（真 sprite / 图集 / 音频） | [planned] | 头像与条用纯色 Image 代理，未加载外部资源 |
@@ -106,9 +106,9 @@ rpg : png_sig=true verdict=PASS
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w test tests\ui_validation.test.wang -j 1 --native -v   # 6 passed, 0 failed, 0 unsupported
-& $w test tests\ui_validation.test.wang -j 1 -v            # 6 passed, 0 failed, 6 total
-& $w run src/ui/ui_validation_probe.wang                    # 生成两张 PNG + 打印数字（本机解释器约 1344 s）
+& $w test tests\UiValidation.test.wang -j 1 --native -v   # 6 passed, 0 failed, 0 unsupported
+& $w test tests\UiValidation.test.wang -j 1 -v            # 6 passed, 0 failed, 6 total
+& $w run src/ui/UiValidationProbe.wang                    # 生成两张 PNG + 打印数字（本机解释器约 1344 s）
 ```
 
 原生 6/6 与解释器 6/6 的公开数字（两端口径一致）：

@@ -1,0 +1,231 @@
+// Exercise the same hit list, HWND event path, render pass and one-pixel
+// picking pass as the Editor. No global cursor, input or project commands.
+import gui;
+import "../src/Host.wang" as host;
+import "../src/Project.wang" as project;
+import "../src/Workspace.wang" as editor;
+import "../src/Scene.wang" as scene;
+import "MenuQa.wang" as menus;
+import "DesktopQa.wang" as qa;
+@Version("1")
+
+let SIDE:string="9223372036854775807";
+fn User(name:string)->ptr{return Ptr.Resolve("user32.dll",name);}
+fn Pump(s:editor.State,v:gui.Ui){
+    gui.poll(v);Assert(!v.close);
+    editor.Event(s,v);editor.Tick(s,v,false);
+    Assert(!host.Running(s.task) && !s.duo_running && !s.duo_request && !s.view.drag);
+    if(v.dirty){editor.Draw(s,v);}
+}
+fn Send(s:editor.State,v:gui.Ui,msg:int64,wp:int64,lp:int64,shift:bool){
+    let prior=Ptr.Alloc(256);let keys=Ptr.Alloc(256);
+    Assert(Ptr.CallI32(User("GetKeyboardState"),prior)!=0);
+    if(shift){Ptr.StoreI32(Ptr.Add(keys,16),128);}
+    Assert(Ptr.CallI32(User("PostMessageW"),v.host.hwnd,msg,wp,lp)!=0);
+    var seen=false;var i:int64=0;
+    while(i<80 && !seen){
+        Assert(Ptr.CallI32(User("SetKeyboardState"),keys)!=0);
+        Pump(s,v);
+        Assert(Ptr.CallI32(User("SetKeyboardState"),prior)!=0);
+        seen=v.key==msg || (msg==256 && v.key==wp);i+=1;
+    }
+    Ptr.Free(prior);Ptr.Free(keys);
+    if(!seen){Panic("Missing HWND input "+ToString(msg)+" "+ToString(wp));}
+}
+fn Key(s:editor.State,v:gui.Ui,code:int64){
+    Io.Println("key "+ToString(code));
+    Send(s,v,256,code,1,false);
+}
+fn ShiftH(s:editor.State,v:gui.Ui){
+    Io.Println("Shift+H");
+    Send(s,v,256,72,1,true);
+}
+fn Command(s:editor.State,v:gui.Ui,group:string,id:string){
+    Click(s,v,"menu:"+group);
+    Click(s,v,menus.Row(s,id));
+    AssertEq(s.kind,"");
+}
+fn Click(s:editor.State,v:gui.Ui,id:string){
+    var i=v.hits.Len()-1;
+    while(i>=0 && v.hits.Get(i).id!=id){i-=1;}
+    if(i<0){Panic("Missing control: "+id);}
+    let h=v.hits.Get(i);
+    Assert(h.x>=0 && h.y>=0 && h.x+h.w<=v.width && h.y+h.h<=v.height);
+    Io.Println("click "+id);
+    Send(s,v,513,1,h.x+h.w/2+(h.y+h.h/2)*65536,false);
+    if(v.target!=id){Panic("Expected "+id+" but got "+v.target);}
+}
+fn Selected(s:editor.State,id:string){
+    Assert(!s.emptySelection);
+    AssertEq(s.id,id);
+}
+fn Pick(s:editor.State,v:gui.Ui,id:string){
+    let cam=s.view.camera;
+    Io.Println("Scene geometry target="+id);
+    Send(s,v,513,1,cam.cx+cam.cy*65536,false);
+    AssertEq(v.target,"viewport");
+    if(id==""){Assert(s.emptySelection);}
+    else{Selected(s,id);}
+}
+fn Flags(s:editor.State,hidden:string,blocked:string){
+    var i:int32=0;
+    var a="";var b="";
+    while(i<s.shapes.Len()){
+        let n=s.shapes.Get(i);
+        if(n.hidden){a=a+"1";}else{a=a+"0";}
+        if(n.unpickable){b=b+"1";}else{b=b+"0";}
+        i+=1;
+    }
+    AssertEq(a,hidden);AssertEq(b,blocked);
+}
+fn Capture(s:editor.State,v:gui.Ui,out:string,name:string){
+    v.capture_path=out+"/"+name+".bmp";
+    editor.Draw(s,v);
+    Io.Println("GPU "+name);
+}
+fn Clean(s:editor.State,original:string){
+    let d=s.p.scene;
+    Assert(d.index==0 && d.history.Len()==1 && d.text==original && !editor.Busy(s));
+    Assert(!d.conflict && !project.Dirty(s.p.game) && s.p.game.history.Len()==1);
+}
+fn Visibility(s:editor.State,v:gui.Ui,out:string){
+    let cam=s.view.camera;
+    let side=scene.Project(cam,-2.3,0.0,0.0);
+    Io.Println("ROI "+ToString(cam.cx)+" "+ToString(cam.cy)+" "+ToString(side.x)+" "+ToString(side.y));
+    Click(s,v,"node"+SIDE);Pick(s,v,"1");
+    Capture(s,v,out,"front");
+    Key(s,v,72);Selected(s,"1");Flags(s,"100","000");
+    Assert(s.view.id=="");
+    Capture(s,v,out,"hidden");
+    Key(s,v,72);Selected(s,"1");Flags(s,"000","000");
+    Capture(s,v,out,"restored");
+    // Hidden selections have no transform handle even under the Move tool.
+    Key(s,v,87);Assert(s.view.tool=="Move" && s.view.id=="1");
+    Click(s,v,"eye:1");Flags(s,"100","000");Assert(s.view.id=="");
+    Key(s,v,81);Pick(s,v,"0");
+    Click(s,v,"Visibility");Flags(s,"000","000");
+    ShiftH(s,v);Flags(s,"101","000");Selected(s,"0");
+    Capture(s,v,out,"isolated");
+    Click(s,v,"eye:"+SIDE);Flags(s,"100","000");Selected(s,"0");
+    ShiftH(s,v);Flags(s,"000","000");
+    // Entered isolation with the visibility override off. Both its mode
+    // and the original hidden set have to survive temporary edits.
+    Click(s,v,"Visibility");Flags(s,"100","000");
+    ShiftH(s,v);Flags(s,"101","000");
+    Click(s,v,"Isolate");Flags(s,"100","000");
+    Click(s,v,"Visibility");Flags(s,"000","000");
+    Click(s,v,"eye:"+SIDE);Flags(s,"101","000");Selected(s,"0");
+    Click(s,v,"eye:all");Flags(s,"000","000");
+    Click(s,v,"eye:all");Flags(s,"111","000");
+    Capture(s,v,out,"none");
+    Click(s,v,"Game");Assert(s.game);
+    Capture(s,v,out,"game");Flags(s,"111","000");
+    Click(s,v,"Scene");Assert(!s.game);Flags(s,"111","000");
+    Click(s,v,"eye:all");Flags(s,"000","000");Selected(s,"0");
+}
+fn Picking(s:editor.State,v:gui.Ui,out:string){
+    Pick(s,v,"1");
+    Click(s,v,"hand:1");Flags(s,"000","100");Selected(s,"1");
+    Capture(s,v,out,"unpickable");
+    Pick(s,v,"0");
+    // Ignoring the front object for picking must not remove its pixels.
+    Capture(s,v,out,"through");
+    Click(s,v,"node1");Selected(s,"1");
+    Key(s,v,87);Assert(s.view.id=="1");
+    Click(s,v,"hand:all");Flags(s,"000","000");
+    Click(s,v,"hand:all");Flags(s,"000","111");
+    Click(s,v,"node"+SIDE);Selected(s,SIDE);
+    Pick(s,v,"");
+    Click(s,v,"hand:all");Flags(s,"000","000");
+    Key(s,v,81);Pick(s,v,"1");
+}
+fn Edits(s:editor.State,v:gui.Ui,original:string){
+    // The real WM_KEYDOWN goes through TranslateMessage. The following
+    // printable WM_CHAR belongs to the active text field, not a shortcut.
+    Click(s,v,"TreeSearch");Assert(s.typing);
+    Key(s,v,72);
+    var i:int32=0;
+    while(i<20 && s.tree.query==""){Pump(s,v);i+=1;}
+    Assert(s.tree.query.Len()==1);
+    Flags(s,"000","000");
+    Key(s,v,27);Assert(!s.typing && s.tree.query=="");
+    Click(s,v,"edit:name");AssertEq(s.edit,"name");
+    ShiftH(s,v);
+    i=0;
+    while(i<20 && s.select_all){Pump(s,v);i+=1;}
+    Assert(!s.select_all && s.draft.Len()==1 && s.edit=="name");
+    Flags(s,"000","000");
+    // View controls must neither commit nor cancel an active Inspector draft.
+    let pending=s.draft;
+    Click(s,v,"eye:"+SIDE);Click(s,v,"hand:0");Flags(s,"001","010");
+    Assert(s.edit=="name" && s.draft==pending && s.p.scene.history.Len()==1 && s.p.scene.text==original);
+    Click(s,v,"eye:all");Click(s,v,"hand:all");Flags(s,"000","000");
+    Assert(s.edit=="name" && s.draft==pending);Key(s,v,27);
+    Clean(s,original);
+    Click(s,v,"eye:"+SIDE);Click(s,v,"hand:0");
+    Flags(s,"001","010");Selected(s,"1");
+    Click(s,v,"edit:name");Send(s,v,258,90,1,false);Key(s,v,13);
+    let d=s.p.scene;
+    Assert(project.Dirty(d) && d.history.Len()==2 && d.index==1);
+    let draft=d.text;
+    Flags(s,"001","010");
+    Key(s,v,72);Flags(s,"101","010");
+    ShiftH(s,v);ShiftH(s,v);Flags(s,"101","010");
+    Assert(d.text==draft && d.history.Len()==2 && d.index==1);
+    Command(s,v,"Edit","Undo");Flags(s,"101","010");
+    Assert(d.text==original && !project.Dirty(d) && d.index==0);
+    Command(s,v,"Edit","Redo");Flags(s,"101","010");
+    Assert(d.text==draft && d.index==1);
+    Command(s,v,"Edit","Undo");Click(s,v,"eye:all");Click(s,v,"hand:all");
+    Flags(s,"000","000");
+    Assert(d.text==original && d.index==0 && d.history.Len()==2 && !editor.Busy(s));
+}
+fn main(){
+    let args=host.Args();
+    Assert(args.Len()==4 && host.Safe(args.Get(0)+"/.editor-disposable"));
+    let p=project.Open(args.Get(0),args.Get(1));
+    Assert(p.gameplay && p.demo=="demo3d");
+    let original=p.scene.text;
+    let v=qa.Window("BlackEngine Editor / Scene visibility QA",false);
+    Assert(gui.typeface(v,"BlackEngine Sans"));
+    let s=editor.Model(p);
+    editor.Classic(s);editor.ProjectView(s);Pump(s,v);editor.Draw(s,v);
+    Assert(!s.game && s.shapes.Len()==3 && s.shapes.Get(0).id=="1" &&
+        s.shapes.Get(1).id=="0" && s.shapes.Get(2).id==SIDE && s.view.tool=="Move");
+    Key(s,v,81);
+    let mode=args.Get(3);
+    if(mode=="prune"){
+        Flags(s,"101","010");
+        Click(s,v,"node1");Key(s,v,46);
+        Assert(s.shapes.Len()==2 && project.Dirty(p.scene));
+        Command(s,v,"File","Save");
+        Assert(!project.Dirty(p.scene) && project.Read(p.scene.path)==p.scene.text);
+        Command(s,v,"Edit","Undo");Flags(s,"001","010");
+        Command(s,v,"File","Save");
+        Assert(!project.Dirty(p.scene));
+    }else if(mode=="main"){
+        Flags(s,"000","000");Clean(s,original);
+        Visibility(s,v,args.Get(2));Clean(s,original);
+        Picking(s,v,args.Get(2));Clean(s,original);
+        Edits(s,v,original);
+        // Quit with temporary changes in force. Only persistent flags
+        // should be observed on a fresh Editor launch.
+        Click(s,v,"eye:1");Click(s,v,"eye:"+SIDE);Click(s,v,"hand:0");
+        Flags(s,"101","010");Selected(s,"1");
+        ShiftH(s,v);Flags(s,"011","010");
+        Click(s,v,"eye:0");Flags(s,"001","010");
+    }else{
+        if(mode=="restore"){
+            Flags(s,"101","010");
+            Capture(s,v,args.Get(2),"restore");
+            Click(s,v,"node0");Selected(s,"0");
+        }else{
+            Assert(mode=="corrupt" || mode=="other");
+            Flags(s,"000","000");Pick(s,v,"1");
+        }
+        Clean(s,original);
+    }
+    AssertEq(project.Read(p.scene.path),original);
+    editor.Shutdown(s);gui.shutdown(v);
+    Io.Println("Scene visibility HWND PASS");
+}

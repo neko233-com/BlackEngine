@@ -7,4 +7,4 @@
 
 ## Verification
 
-`wang test tests/layouts.test.wang --strict` and its `--native` variant each passed 14 cases; zero skips, failures or unsupported files. Static `wang check` covered main, layout_ui and duo. The change passed strict OpenSpec validation. No editor or player window was opened; rendered appearance and drag behavior remain unverified for this change.
+`wang test tests/Layouts.test.wang --strict` and its `--native` variant each passed 14 cases; zero skips, failures or unsupported files. Static `wang check` covered main, layout_ui and duo. The change passed strict OpenSpec validation. No editor or player window was opened; rendered appearance and drag behavior remain unverified for this change.

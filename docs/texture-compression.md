@@ -1,6 +1,6 @@
 # 纹理压缩
 
-实现：`src/core/texture_bc.wang`（BC1 编解码）+ `src/assets/texture.wang`（AssetManager 接线）。
+实现：`src/core/TextureBc.wang`（BC1 编解码）+ `src/assets/Texture.wang`（AssetManager 接线）。
 状态口径见 `docs/unity-parity.md`。
 
 ## 1. 平台格式口径
@@ -37,10 +37,10 @@
 
 ## 5. 软件光栅采样
 
-- `core/texture.wang`: `Texture { w, h, format, data }` + 最近邻采样、repeat 环绕；`format` 为 `bc1`（8 B/块）或 `bc7`（16 B/块），采样按格式选解码器。
-- `assets/texture.wang`: `tex_load_as(..., "bc7")` 可把 BC7 块装进 TextureStore；`tex_decode`/`tex_swap` 跟随条目格式。
+- `core/Texture.wang`: `Texture { w, h, format, data }` + 最近邻采样、repeat 环绕；`format` 为 `bc1`（8 B/块）或 `bc7`（16 B/块），采样按格式选解码器。
+- `assets/Texture.wang`: `tex_load_as(..., "bc7")` 可把 BC7 块装进 TextureStore；`tex_decode`/`tex_swap` 跟随条目格式。
 - `scene.Material.texture`: 材质携带纹理；`mat_solid` 为 `texture_none()`，`mat_textured(color, tex)` 显式挂纹理。
-- `render/raster.wang`: 新增 `draw_triangle_textured`；u/v 从 `Mesh.uvs` 取、按 1/w 透视校正插值，片元阶段采样纹理替代 albedo，再乘光照亮度。原 `draw_triangle` / `draw_triangle_shadow` 签名不变（内部委托空纹理）。
+- `render/Raster.wang`: 新增 `draw_triangle_textured`；u/v 从 `Mesh.uvs` 取、按 1/w 透视校正插值，片元阶段采样纹理替代 albedo，再乘光照亮度。原 `draw_triangle` / `draw_triangle_shadow` 签名不变（内部委托空纹理）。
 - 未做：mipmap、双线性、各向异性、GPU 采样器；每像素解码所在 BC1 块，正确优先。
 
 ## 6. BC7（mode 6）
@@ -62,23 +62,23 @@ pixel 15 -> (128,128,100) Wang -> (128,128,100)
 
 该校验器只存在于临时目录，不入库（仓库禁止 C/C++）。
 
-第二层校验走 GPU 硬件解码器：`draw_texture_probe_fmt(64, 48, 0, 145, data)` 把 Wang 编码的 BC7 块上传为 `VK_FORMAT_BC7_UNORM_BLOCK` 纹理并采样，四个象限回读与软件 `texture_sample` 逐位一致（`tests/graphics_backends.test.wang`）。硬件解码器与独立软件解码器同时一致，才算 BC7 编码可用。
+第二层校验走 GPU 硬件解码器：`draw_texture_probe_fmt(64, 48, 0, 145, data)` 把 Wang 编码的 BC7 块上传为 `VK_FORMAT_BC7_UNORM_BLOCK` 纹理并采样，四个象限回读与软件 `texture_sample` 逐位一致（`tests/GraphicsBackends.test.wang`）。硬件解码器与独立软件解码器同时一致，才算 BC7 编码可用。
 
 ## 7. ETC2
 
-`src/core/texture_etc2.wang`，64-bit 块 / 4×4 像素，解码覆盖 ETC1 基（individual / differential）+ ETC2 扩展 T / H / planar 三种模式。
+`src/core/TextureEtc2.wang`，64-bit 块 / 4×4 像素，解码覆盖 ETC1 基（individual / differential）+ ETC2 扩展 T / H / planar 三种模式。
 
 - 位与像素顺序对齐参考实现 detex（bit i → x = i/4, y = i%4）。
 - 无位运算：掩码统一用 2 的幂除法/取模。
 - differential 溢出：参考实现判为无效；`etc2_block_valid` 镜像该判断，`etc2_decode_block` 做 clamp（已文档化的分歧）。
 - 交叉验证：用 detex 的参考解码器对 **64×64 官方测试纹理** 的全部 256 个块逐像素对比（模式分布 individual 132 / h 27 / planar 84 / t 13），最终 **0 mismatch**。过程中修出两个真实移植错误：T/H 低半字节基色应按 `v*17` 展开；H 模式的四个 paint 条目是 `base1±d, base2±d`（不是 T 模式的布局）。
-- 已知向量来自 detex 输出，写入 `tests/texture_etc2.test.wang`（4 模式各取一块，断言像素 0/5/9/15）。
+- 已知向量来自 detex 输出，写入 `tests/TextureEtc2.test.wang`（4 模式各取一块，断言像素 0/5/9/15）。
 - 编码器已实现：每个 2×4 子块比较 individual（4-bit 基色 ×17）与 differential（5-bit 基色 + 3-bit 有符号差）两种基色，并对 8 张 modifier 表逐一搜索最优选择子；flip 两种布局按解码误差择优。
 - 编码验收：32×32 渐变 MAE = 6.62；编码块全部为合法 ETC2 块；64 个编码块交给 detex 解码与 Wang 解码逐像素一致（0 mismatch）；双跑字节一致。
 
 ## 8. ASTC
 
-`src/core/texture_astc.wang`：128-bit 块。
+`src/core/TextureAstc.wang`：128-bit 块。
 
 | 能力 | 状态 |
 |---|---|
@@ -87,8 +87,8 @@ pixel 15 -> (128,128,100) Wang -> (128,128,100)
 | 16-bit 颜色字段直接按字节读写（避免有符号 int64 溢出） | done |
 | astcenc 双向交叉验证 | done：Wang 块被 astcenc 解码为 `(200,100,50)`；astcenc 压缩出的 void-extent 块被 Wang 解码为 `(200,100,50)` |
 | block header 解析（权重网格维度 / dual-plane / 有效性） | done：与 `astcenc_get_block_info` 在 32×32 压缩渐变上 64/64 一致 |
-| 权重反量化表（12 档 / 142 项） | done：与 astcenc `quant_to_unquant` 全量一致（`tests/texture_astc_weights.test.wang`，解释器 + native） |
-| 权重 ISE + 单 partition 权重解码 | done：ISE 51/51 与 astcenc 一致；128/128 个 4×4 权重网格块与 oracle 一致；bitcount 192/192。`tests/texture_astc.test.wang` 11/11（解释器 + native） |
+| 权重反量化表（12 档 / 142 项） | done：与 astcenc `quant_to_unquant` 全量一致（`tests/TextureAstcWeights.test.wang`，解释器 + native） |
+| 权重 ISE + 单 partition 权重解码 | done：ISE 51/51 与 astcenc 一致；128/128 个 4×4 权重网格块与 oracle 一致；bitcount 192/192。`tests/TextureAstc.test.wang` 11/11（解释器 + native） |
 | plane2 权重 | done：8/8 dual 块与 `weight_values_plane2` 一致 |
 | decimation infill | done：265/265 texel 与 oracle 一致（4x3 / 3x4 / 3x3 / 4x4，含 dual） |
 | Texture / TextureStore 接线 | done：`texture_from_astc`、`tex_load_as(..., "astc")`、采样按 16 字节块 |
@@ -113,12 +113,12 @@ pixel 15 -> (128,128,100) Wang -> (128,128,100)
 
 | 项 | 状态 | 证据 |
 |---|---|---|
-| BC1 编解码 + 已知块向量 | done | `tests/texture_bc.test.wang` 7/7 |
+| BC1 编解码 + 已知块向量 | done | `tests/TextureBc.test.wang` 7/7 |
 | 往返误差界 + 奇尺寸 + 确定性 | done | 同上 |
-| 纹理 asset 路径缓存 / 引用计数 / 换图 | done | `tests/texture_asset.test.wang` 5/5 |
+| 纹理 asset 路径缓存 / 引用计数 / 换图 | done | `tests/TextureAsset.test.wang` 5/5 |
 | 解释器 + native AOT | done | 两个文件均 `--native` 通过 |
 | BC1 透明/alpha 编码 | partial | 解码支持索引 3 透明；编码器只出不透明模式 |
-| BC7 mode 6 编解码 | done | `tests/texture_bc7.test.wang` 6/6，解释器 + native；已知向量经 bc7decomp 与 GPU 硬件 BC7 解码器双重校验 |
+| BC7 mode 6 编解码 | done | `tests/TextureBc7.test.wang` 6/6，解释器 + native；已知向量经 bc7decomp 与 GPU 硬件 BC7 解码器双重校验 |
 | BC7 其余模式 / ASTC | planned | 需官方位布局 + 外部校验器；本轮未做 |
 | ETC2 解码（全部 4 模式） | done | 与 detex 参考解码器 256 块逐像素一致；`texture_etc2` 4/4，解释器 + native |
 | ETC2 编码（individual/differential + 表搜索） | done | 渐变 MAE 6.62；编码块经 detex 解码 64/64 一致；`texture_etc2` 6/6，解释器 + native |

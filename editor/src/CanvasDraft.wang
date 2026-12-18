@@ -1,0 +1,401 @@
+// BECANVAS1/2 transactions. Keep source and selection in history, never a
+// texture, layout, or live reference into an older hierarchy.
+import "../../src/ui/CanvasAsset.wang" as asset;
+@Version("1")
+
+pub class Row {
+    kind:string;parent:int32;x:int64;y:int64;w:int64;h:int64;color:string;label:string;uid:int64;
+}
+class Revision {body:string;selected:int32;}
+pub class Draft {
+    body:string;saved:string;error:string;selected:int32;rows:List<Row>;
+    width:int64;height:int64;radius:int64;background:string;nextUid:int64;
+    // The allocation floor survives undo, even across a reverted upgrade.
+    // The serialized nextUid still belongs to the exact revision on screen.
+    uidFloor:int64;
+    valid:bool;lines:List<string>;endings:List<string>;past:List<Revision>;future:List<Revision>;
+    order:List<int32>;positions:List<int32>;
+}
+
+fn Reject(d:Draft,reason:string)->bool {d.error=reason;return false;}
+fn SelectedRow(d:Draft)->bool {
+    if(!d.valid){return false;}
+    if(d.selected<0 || d.selected>=d.rows.Len()){return Reject(d,"Select a canvas element");}
+    return true;
+}
+
+// Only called on a validated string or a snapshot of one. The line ending
+// belongs to its own source line, including a possible unterminated last row.
+fn Publish(d:Draft,body:string,selected:int32){
+    let parts=body.Split("\n");
+    var n=parts.Len();
+    if(parts.Get(n-1)==""){n-=1;}
+    d.lines.Clear();d.endings.Clear();d.rows.Clear();
+    var i:int32=0;
+    while(i<n){
+        var line=parts.Get(i);
+        var ending="\n";
+        if(line.EndsWith("\r")){line=line.Substr(0,line.Len()-1);ending="\r\n";}
+        else if(i+1==n && !body.EndsWith("\n")){ending="";}
+        d.lines.Push(line);d.endings.Push(ending);
+        let f=line.Split("\t");
+        if(i==0){
+            d.width=ParseI64(f.Get(1));d.height=ParseI64(f.Get(2));
+            d.radius=ParseI64(f.Get(3));d.background=f.Get(4);
+            d.nextUid=0;
+            if(f.Get(0)=="BECANVAS2"){
+                d.nextUid=ParseI64(f.Get(5));
+                d.uidFloor=Math.Imax(d.uidFloor,d.nextUid);
+            }
+        }else{
+            let parent=ParseI64(f.Get(1));
+            var uid:int64=0;
+            if(d.nextUid>0){uid=ParseI64(f.Get(8));}
+            d.rows.Push(new Row{kind:f.Get(0),parent:parent as int32,
+                x:ParseI64(f.Get(2)),y:ParseI64(f.Get(3)),w:ParseI64(f.Get(4)),h:ParseI64(f.Get(5)),
+                color:f.Get(6),label:f.Get(7),uid:uid});
+        }
+        i+=1;
+    }
+    d.valid=true;d.body=body;d.selected=selected;d.error="";
+    if(d.rows.Len()==0){d.selected= -1;}
+}
+pub fn Open(text:string)->Draft {
+    let d=new Draft{body:text,saved:text,error:"",selected: -1,rows:List.New(),valid:false,
+        width:0,height:0,radius:0,background:"",nextUid:0,uidFloor:1,lines:List.New(),endings:List.New(),
+        past:List.New(),future:List.New(),order:List.New(),positions:List.New()};
+    let reason=asset.Decode(text).error;
+    if(reason!=""){d.error=reason;return d;}
+    Publish(d,text,0);return d;
+}
+pub fn Resolve(d:Draft,uid:int64)->int32 {
+    if(!d.valid || uid<=0 || uid>=d.nextUid){return -1;}
+    var i:int32=0;
+    while(i<d.rows.Len()){
+        if(d.rows.Get(i).uid==uid){return i;}
+        i+=1;
+    }
+    return -1;
+}
+pub fn Dirty(d:Draft)->bool {return d.body!=d.saved;}
+pub fn UndoCount(d:Draft)->int32 {return d.past.Len();}
+pub fn RedoCount(d:Draft)->int32 {return d.future.Len();}
+
+fn Remember(stack:List<Revision>,d:Draft){
+    if(stack.Len()==32){
+        var i:int32=1;
+        while(i<32){stack.Set(i-1,stack.Get(i));i+=1;}
+        stack.Pop();
+    }
+    stack.Push(new Revision{body:d.body,selected:d.selected});
+}
+fn Restore(d:Draft,from:List<Revision>,to:List<Revision>)->bool {
+    if(!d.valid || from.Len()==0){return false;}
+    let rev=from.Get(from.Len()-1);
+    Remember(to,d);from.Pop();
+    Publish(d,rev.body,rev.selected);return true;
+}
+pub fn Undo(d:Draft)->bool {return Restore(d,d.past,d.future);}
+pub fn Redo(d:Draft)->bool {return Restore(d,d.future,d.past);}
+
+fn Commit(d:Draft,text:string,selected:int32)->bool {
+    // Swapping identical siblings can change only the selected row.
+    if(text==d.body && selected==d.selected){d.error="";return false;}
+    let reason=asset.Decode(text).error;
+    if(reason!=""){return Reject(d,reason);}
+    Remember(d.past,d);d.future.Clear();
+    Publish(d,text,selected);return true;
+}
+
+// Preserve every token outside [first,end), including case and spaces.
+fn Patch(line:string,first:int32,end:int32,value:string)->string {
+    let fields=line.Split("\t");let out:List<string> = List.New();
+    var i:int32=0;
+    while(i<fields.Len()){
+        if(i==first){out.Push(value);}
+        if(i<first || i>=end){out.Push(fields.Get(i));}
+        i+=1;
+    }
+    return out.Join("\t");
+}
+fn BranchHeader(d:Draft,line:string)->string {
+    if(d.nextUid==0 || d.uidFloor==d.nextUid){return line;}
+    return Patch(line,5,6,ToString(d.uidFloor));
+}
+// Prepare a write without changing the document or undo history. A failed
+// compare-and-swap must still leave the initial V1 upgrade reversible.
+pub fn SaveText(d:Draft)->string {
+    if(!d.valid){return "";}
+    if(d.nextUid==0 || d.uidFloor==d.nextUid){return d.body;}
+    let header=d.lines.Get(0);
+    let text=BranchHeader(d,header)+d.body.Substr(header.Len(),d.body.Len()-header.Len());
+    if(text.Len()>32768){
+        Reject(d,"Canvas file exceeds 32768 bytes");return "";
+    }
+    return text;
+}
+pub fn Saved(d:Draft){
+    let text=SaveText(d);
+    if(text==""){return;}
+    if(text!=d.body){Publish(d,text,d.selected);}
+    d.saved=text;
+    if(d.nextUid==0){return;}
+    // A published V2 document can already have external UID references.
+    // Never let undo strip them. Keep all edits since the upgrade.
+    var kept:int32=0;var i:int32=0;
+    while(i<d.past.Len()){
+        let rev=d.past.Get(i);
+        if(rev.body.StartsWith("BECANVAS2\t")){
+            if(i!=kept){d.past.Set(kept,rev);}
+            kept+=1;
+        }
+        i+=1;
+    }
+    while(d.past.Len()>kept){d.past.Pop();}
+}
+pub fn Upgrade(d:Draft)->bool {
+    if(!d.valid){return false;}
+    if(d.nextUid!=0){d.error="";return false;}
+    let next=d.uidFloor+d.rows.Len();
+    if(next>2147483647){return Reject(d,"Canvas UID space exhausted");}
+    let out:List<string> = List.New();
+    out.Push(Patch(d.lines.Get(0),0,1,"BECANVAS2")+"\t"+ToString(next));
+    out.Push(d.endings.Get(0));
+    var i:int32=0;
+    while(i<d.rows.Len()){
+        out.Push(d.lines.Get(i+1)+"\t"+ToString(d.uidFloor+i));
+        out.Push(d.endings.Get(i+1));i+=1;
+    }
+    return Commit(d,out.Join(""),d.selected);
+}
+fn Edit(d:Draft,line:int32,first:int32,end:int32,value:string)->bool {
+    let replacement=Patch(d.lines.Get(line),first,end,value);
+    if(replacement==d.lines.Get(line)){d.error="";return false;}
+    let out:List<string> = List.New();var i:int32=0;
+    while(i<d.lines.Len()){
+        var row=d.lines.Get(i);
+        if(i==line){row=replacement;}
+        if(i==0){row=BranchHeader(d,row);}
+        out.Push(row);
+        out.Push(d.endings.Get(i));i+=1;
+    }
+    return Commit(d,out.Join(""),d.selected);
+}
+// Reject delimiters before encoding: a field must not inject another valid row.
+fn Field(s:string,limit:int64)->bool {
+    return s.Len()<=limit && !s.Contains("\r") && !s.Contains("\n") && !s.Contains("\t");
+}
+fn Rect(x:int64,y:int64,w:int64,h:int64)->string {
+    return ToString(x)+"\t"+ToString(y)+"\t"+ToString(w)+"\t"+ToString(h);
+}
+pub fn SetRect(d:Draft,x:int64,y:int64,w:int64,h:int64)->bool {
+    if(!SelectedRow(d)){return false;}
+    return Edit(d,d.selected+1,2,6,Rect(x,y,w,h));
+}
+pub fn SetStyle(d:Draft,color:string,label:string)->bool {
+    if(!SelectedRow(d)){return false;}
+    if(!Field(color,6) || !Field(label,96)){return Reject(d,"Invalid canvas style field");}
+    return Edit(d,d.selected+1,6,8,color+"\t"+label);
+}
+pub fn SetCanvas(d:Draft,radius:int64,background:string)->bool {
+    if(!d.valid){return false;}
+    if(!Field(background,6)){return Reject(d,"Invalid canvas background");}
+    return Edit(d,0,3,5,ToString(radius)+"\t"+background);
+}
+
+// A subtree is allocated in a single transaction. Only publish advances
+// the UID floor, so validation failures cannot consume IDs or truncate redo.
+fn Extend(d:Draft,lines:List<string>,copied:bool)->bool {
+    let count=d.rows.Len();
+    if(count+lines.Len()>256){return Reject(d,"Canvas supports at most 256 elements");}
+    var base=d.body;
+    if(d.nextUid>0){
+        let next=d.uidFloor+lines.Len();
+        if(next>2147483647){return Reject(d,"Canvas UID space exhausted");}
+        let header=d.lines.Get(0);
+        base=Patch(header,5,6,ToString(next))+d.body.Substr(header.Len(),d.body.Len()-header.Len());
+        var i:int32=0;
+        while(i<lines.Len()){
+            let uid=ToString(d.uidFloor+i);
+            if(copied){lines.Set(i,Patch(lines.Get(i),8,9,uid));}
+            else{lines.Set(i,lines.Get(i)+"\t"+uid);}
+            i+=1;
+        }
+    }
+    let ending=d.endings.Get(count);
+    var sep=ending;
+    if(sep=="" && count>0){sep=d.endings.Get(count-1);}
+    if(sep==""){sep="\n";}
+    var prefix="";
+    if(ending==""){prefix=sep;}
+    return Commit(d,base+prefix+lines.Join(sep)+ending,count);
+}
+pub fn Append(d:Draft,kind:string,parent:int32)->bool {
+    if(!d.valid){return false;}
+    if(parent< -1 || parent>=d.rows.Len()){return Reject(d,"Invalid canvas parent");}
+    var pw=d.width;var ph=d.height;
+    if(parent>=0){let p=d.rows.Get(parent);pw=p.w;ph=p.h;}
+    var w:int64=160;var h:int64=80;var color="27374D";var label="-";
+    if(kind=="button"){w=104;h=28;color="347BD5";}
+    else if(kind=="text"){w=88;h=18;color="EAF2FF";label="Label";}
+    else if(kind=="particles"){
+        if(d.nextUid==0){return Reject(d,"Upgrade to BECANVAS2 before adding particles");}
+        color="FFD166";label="add,24,4,255,0,-24,90,42";
+    }
+    else if(kind!="panel"){return Reject(d,"Unknown canvas element kind");}
+    w=Math.Imin(w,pw);h=Math.Imin(h,ph);
+    let extra:List<string> = List.New();
+    extra.Push(kind+"\t"+ToString(parent)+"\t"+Rect((pw-w)/2,(ph-h)/2,w,h)+"\t"+color+"\t"+label);
+    return Extend(d,extra,false);
+}
+
+fn Sibling(d:Draft,delta:int32)->int32 {
+    if(!d.valid || d.selected<0 || d.selected>=d.rows.Len() || (delta!= -1 && delta!=1)){return -1;}
+    let parent=d.rows.Get(d.selected).parent;
+    var i=d.selected+delta;
+    while(i>=0 && i<d.rows.Len()){
+        if(d.rows.Get(i).parent==parent){return i;}
+        i+=delta;
+    }
+    return -1;
+}
+fn Digits(id:int32)->int64 {
+    if(id<10){return 1;}
+    if(id<100){return 2;}
+    return 3;
+}
+// The renderer visits sibling subtrees in source order. Moving a parent
+// earlier is always safe. Moving it later must carry every descendant
+// crossed by the destination gap, even when other branches intervene.
+// Keep later rows in place to avoid renumbering unrelated nodes.
+fn PlanMove(d:Draft,gap:int32)->bool {
+    let n=d.rows.Len();
+    d.positions.Clear();d.order.Clear();
+    var i:int32=0;
+    while(i<n){
+        let p=d.rows.Get(i).parent;
+        var carry:int32=0;
+        if(i==d.selected || (i<gap && p>=0 && d.positions.Get(p)==1)){carry=1;}
+        d.positions.Push(carry);i+=1;
+    }
+    i=0;
+    while(i<=n){
+        if(i==gap){
+            var j=d.selected;
+            while(j<n){
+                if(d.positions.Get(j)==1){d.order.Push(j);}
+                j+=1;
+            }
+        }
+        if(i<n && d.positions.Get(i)==0){d.order.Push(i);}
+        i+=1;
+    }
+    // Replace the temporary carry flags with the inverse permutation.
+    i=0;
+    while(i<n){d.positions.Set(d.order.Get(i),i);i+=1;}
+    var bytes=d.body.Len()+BranchGrowth(d);
+    if(bytes+2*n<=32768){return true;}
+    i=0;
+    while(i<n){
+        let p=d.rows.Get(i).parent;
+        if(p>=0){bytes+=Digits(d.positions.Get(p))-Digits(p);}
+        i+=1;
+    }
+    return bytes<=32768;
+}
+fn BranchGrowth(d:Draft)->int64 {
+    if(d.nextUid==0 || d.uidFloor==d.nextUid){return 0;}
+    return ToString(d.uidFloor).Len()-ToString(d.nextUid).Len();
+}
+pub fn CanMove(d:Draft,delta:int32)->bool {
+    var gap=Sibling(d,delta);
+    if(gap<0){return false;}
+    if(d.body.Len()+2*d.rows.Len()+9<=32768){return true;}
+    if(delta>0){gap+=1;}
+    return PlanMove(d,gap);
+}
+pub fn MoveTo(d:Draft,target:int32,after:bool)->bool {
+    if(!SelectedRow(d)){return false;}
+    let n=d.rows.Len();
+    if(target<0 || target>=n || d.rows.Get(target).parent!=d.rows.Get(d.selected).parent){
+        return Reject(d,"Choose a sibling of the selected element");
+    }
+    d.error="";
+    if(target==d.selected || (after && Sibling(d,-1)==target) || (!after && Sibling(d,1)==target)){
+        return false;
+    }
+    var gap=target;
+    if(after){gap+=1;}
+    if(!PlanMove(d,gap)){return Reject(d,"Canvas file exceeds 32768 bytes");}
+    let out:List<string> = List.New();
+    out.Push(BranchHeader(d,d.lines.Get(0)));out.Push(d.endings.Get(0));
+    var i:int32=0;
+    while(i<n){
+        let id=d.order.Get(i);
+        let p=d.rows.Get(id).parent;
+        var line=d.lines.Get(id+1);
+        if(p>=0 && p!=d.positions.Get(p)){line=Patch(line,1,2,ToString(d.positions.Get(p)));}
+        out.Push(line);
+        // Preserve each row's own terminator. If the old final row had
+        // none, exchange its terminator with the new final row's.
+        var ending=d.endings.Get(id+1);
+        if(d.endings.Get(n)==""){
+            if(i+1==n){ending="";}
+            else if(id+1==n){ending=d.endings.Get(d.order.Get(n-1)+1);}
+        }
+        out.Push(ending);i+=1;
+    }
+    return Commit(d,out.Join(""),d.positions.Get(d.selected));
+}
+pub fn MoveSibling(d:Draft,delta:int32)->bool {
+    let target=Sibling(d,delta);
+    if(target<0){return false;}
+    return MoveTo(d,target,delta>0);
+}
+
+// Parents always precede children. A single forward pass discovers every
+// descendant, including children interleaved with unrelated siblings.
+pub fn Duplicate(d:Draft)->bool {
+    if(!SelectedRow(d)){return false;}
+    let copy:List<int32> = List.New();let extra:List<string> = List.New();
+    var i:int32=0;
+    while(i<d.rows.Len()){
+        let parent=d.rows.Get(i).parent;
+        var id:int32= -1;
+        if(i==d.selected || (parent>=0 && copy.Get(parent)>=0)){
+            id=d.rows.Len()+extra.Len();
+            var line=d.lines.Get(i+1);
+            if(i!=d.selected){line=Patch(line,1,2,ToString(copy.Get(parent)));}
+            extra.Push(line);
+        }
+        copy.Push(id);i+=1;
+    }
+    return Extend(d,extra,true);
+}
+pub fn Remove(d:Draft)->bool {
+    if(!SelectedRow(d)){return false;}
+    let remap:List<int32> = List.New();
+    let out:List<string> = List.New();out.Push(BranchHeader(d,d.lines.Get(0)));
+    var ending=d.endings.Get(0);
+    var count:int32=0;var i:int32=0;
+    while(i<d.rows.Len()){
+        let parent=d.rows.Get(i).parent;
+        if(i==d.selected || (parent>=0 && remap.Get(parent)<0)){
+            remap.Push(-1);
+        }else{
+            var line=d.lines.Get(i+1);
+            if(parent>=0 && parent!=remap.Get(parent)){
+                line=Patch(line,1,2,ToString(remap.Get(parent)));
+            }
+            out.Push(ending);out.Push(line);ending=d.endings.Get(i+1);
+            remap.Push(count);count+=1;
+        }
+        i+=1;
+    }
+    if(d.body.EndsWith("\n")){out.Push(ending);}
+    let parent=d.rows.Get(d.selected).parent;
+    var next=d.selected;
+    if(parent>=0){next=remap.Get(parent);}
+    else if(next>=count){next=count-1;}
+    return Commit(d,out.Join(""),next);
+}

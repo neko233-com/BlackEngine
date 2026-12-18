@@ -2,14 +2,14 @@
 
 ## 闭环
 
-`src/graphics/gpu_post.wang::post_probe(w,h)`：
+`src/graphics/GpuPost.wang::post_probe(w,h)`：
 1. CPU 生成梯度源图 `r=(x*4)%256, g=(y*5)%256, b=((x+y)*3)%256`；
-2. 只读调用 `src/render/post.wang::post.tonemap()` 得 CPU 基线；
+2. 只读调用 `src/render/Post.wang::post.tonemap()` 得 CPU 基线；
 3. 源图上传为 R8G8B8A8 纹理，全屏 6 顶点 quad 经 GPU fragment 做 `c/(c+1)`；
 4. `vkCmdCopyImageToBuffer` 回读，与 CPU 基线逐通道比较。
 
 复用 gpu_depth / gpu_ui 已验证的 Vulkan helper（device、image、buffer、descriptor、全屏 quad 管线）。
-`shader_hex()` 用的是 gpu_scene.wang 的 `tonemap_hex()`（已验证 shader），没有改动 gpu_scene。
+`shader_hex()` 用的是 GpuScene.wang 的 `tonemap_hex()`（已验证 shader），没有改动 gpu_scene。
 
 ## 实测数字（64×48）
 
@@ -35,10 +35,10 @@ gpu_post: 64x48 gpu_px=3071 cpu_px=3071 avg_diff=0.4959852430555556 max_diff=1
 ## 测试
 
 ```
-wang check src/graphics/gpu_post.wang        # ok
-wang check tests/gpu_post.test.wang           # ok
-wang test tests/gpu_post.test.wang -j 1        # 3 passed
-wang test tests/gpu_post.test.wang -j 1 --native # native: 3 passed
+wang check src/graphics/GpuPost.wang        # ok
+wang check tests/GpuPost.test.wang           # ok
+wang test tests/GpuPost.test.wang -j 1        # 3 passed
+wang test tests/GpuPost.test.wang -j 1 --native # native: 3 passed
 ```
 
 无 loader 时返回 `ok=false` + `vk.vulkan_loader_missing()`；测试用 `if !vk.linked() { return; }` 保护。

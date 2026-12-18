@@ -40,7 +40,7 @@ pwsh -NoProfile -File ./tools/be.ps1 preview canvas ./examples/preview/Signal.ca
 
 在设计器按 F8，选择「使用 GPU」。同一尺寸下修改文字、移动图层、保存和重新载入会复用设备。只有内容或后端变化时才重新绘制。选择「使用 CPU」、更换纹理尺寸或关闭会话会释放当前设备。GPU 出错时清空预览并显示错误，保留草稿。可显式切回 CPU。
 
-从诊断 JSON 的 `render` 读取批次数 `batches` 和四边形数 `quads`。硬件模式另有 `drawCalls`、设备名、会话累计帧数和设备创建次数。上传与读回计数按当前设备统计。参见[硬件画布与逐像素检查](gpu-ui.md)。V2 可把纯色方片发射器保存在画布里。验证见 `tests/canvas_particles.test.wang`、`tests/ui_batch_blend.test.wang` 和[自动化验收](canvas-testing.md)。
+从诊断 JSON 的 `render` 读取批次数 `batches` 和四边形数 `quads`。硬件模式另有 `drawCalls`、设备名、会话累计帧数和设备创建次数。上传与读回计数按当前设备统计。参见[硬件画布与逐像素检查](gpu-ui.md)。V2 可把纯色方片发射器保存在画布里。验证见 `tests/CanvasParticles.test.wang`、`tests/UiBatchBlend.test.wang` 和[自动化验收](canvas-testing.md)。
 
 ## 对比同一资产的多个视角
 
@@ -79,7 +79,7 @@ pwsh -NoProfile -File ./tools/be.ps1 cui canvas ./examples/preview/Station.canva
 - 按文件顺序从 0 给控件编号，−1 表示画布根节点。只允许引用已经定义的父节点。左上角为局部原点，偏移范围 ±4,096，宽高范围 1 至 4,096。父节点裁剪子节点。全部控件裁剪后累计面积上限为 1,048,576 像素。
 - 按钮的文字应单独放在子节点中。默认仅按钮响应点击，文字不抢占命中。调整行顺序后需同步更新父 ID，按钮编号也可能变化。
 
-游戏宿主通过 [canvas_asset.decode(text)](../src/ui/canvas_asset.wang) 得到 Asset。先检查 `error` 为空，再使用 `panel`。多份实例需要各自设置稳定且唯一的表面 ID。可用 [world.pin](world-canvas.md) 对齐屏幕矩形，或直接设置三维位置、朝向与世界尺寸。宿主负责保存自己的业务 ID 映射和响应按钮。
+游戏宿主通过 [canvas_asset.decode(text)](../src/ui/CanvasAsset.wang) 得到 Asset。先检查 `error` 为空，再使用 `panel`。多份实例需要各自设置稳定且唯一的表面 ID。可用 [world.pin](world-canvas.md) 对齐屏幕矩形，或直接设置三维位置、朝向与世界尺寸。宿主负责保存自己的业务 ID 映射和响应按钮。
 
 ### BECANVAS2 字段
 

@@ -17,7 +17,7 @@ foreach ($id in 'demo2d','demo3d') {
         $plan=& $resolve -Project $project
         if ($meta.scene -cne 'assets/main.scene' -or $plan.Selected.scene -cne $plan.MainScene -or
             (Test-Path "$project/assets/game.scene.json") -or (Test-Path "$project/Editor/toolbar.beui") -or
-            (Test-Path "$project/Editor/toolbar.wang") -or (Test-Path "$project/Editor/ExtraUnityPlayBar.wang")) {
+            (Test-Path "$project/Editor/Toolbar.wang") -or (Test-Path "$project/Editor/ExtraUnityPlayBar.wang")) {
             throw "Unexpected default scene or project toolbar: $id/$preset"
         }
         "OK $id/$preset"

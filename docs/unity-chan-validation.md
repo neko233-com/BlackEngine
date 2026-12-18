@@ -10,7 +10,7 @@
   姿势切换、确定性帧哈希、PNG 落盘与回读校验。
 - **不代表真资产兼容**：通过本验证不能推出真 Unity-chan 的 FBX/skinning/材质在该引擎上
   已接通；它只证明用确定性几何/骨架 fixture 走的同一条软件 3D 管线是可复现且非黑的。
-- **[planned] 真 skeletal mesh / skinning 接线**：只读参考 `src\render\skin.wang`
+- **[planned] 真 skeletal mesh / skinning 接线**：只读参考 `src\render\Skin.wang`
   （`Skeleton` / `Skin` / `SkinnedMesh` / `deform()`）。需要真实模型与许可到位后，
   把本 fixture 的骨骼段替换为 skinned mesh，再做一次等价验收。本次不修改该文件。
 
@@ -18,8 +18,8 @@
 
 | 文件 | 作用 |
 |---|---|
-| `src\graphics\unity_chan_probe.wang` | `UcCharacter` / `UcRenderer` 逻辑 / `UcProbe` 全部公开 API（PascalCase） |
-| `tests\unity_chan_probe.test.wang` | 双端测试（解释器 + native AOT） |
+| `src\graphics\UnityChanProbe.wang` | `UcCharacter` / `UcRenderer` 逻辑 / `UcProbe` 全部公开 API（PascalCase） |
+| `tests\UnityChanProbe.test.wang` | 双端测试（解释器 + native AOT） |
 | `build\shots\unitychan-idle.png` | idle 姿势参考帧 |
 | `build\shots\unitychan-walk.png` | walk 姿势参考帧 |
 | `build\shots\unitychan-victory.png` | victory 姿势参考帧 |
@@ -37,7 +37,7 @@
 - **二次元风格占位**：校服蓝上衣、红色下装、深色头发、肤色四肢；没有复制任何角色的
   美术资源。
 - **表情纹理占位**：运行时生成 4×4 图像（肤色 + 双眼 + 嘴），经 `texture_bc.encode_image`
-  编成 BC1，再由 `render/raster.wang` 的 textured 路径采样。这是纯程序化占位纹理。
+  编成 BC1，再由 `render/Raster.wang` 的 textured 路径采样。这是纯程序化占位纹理。
 - **toon ramp**：`shade.lambert` → 三档量化（0.38 / 0.70 / 1.0）；ambient 0.2 由 raster
   在阴影乘算后加回。
 - **描边**：先画放大 0.035 的 12 条盒边线（暗色），再画受光面；边缘外的线保留为轮廓。
@@ -55,7 +55,7 @@
 每个姿势：清屏为纯黑 → 渲染 → `image.frame_hash`（第一跑）→ 重新清屏渲染 →
 第二跑 hash；`save_png=true` 时把第一跑写入 `build\shots\unitychan-<pose>.png`，
 并回读校验：PNG 签名/IHDR、8-bit RGB、非黑、以及解码后 `frame_hash` 与第一跑 hash
-完全一致。回读器只使用 `fs.read_bytes`（`visual_verify.wang` 依赖 native AOT 不支持的
+完全一致。回读器只使用 `fs.read_bytes`（`VisualVerify.wang` 依赖 native AOT 不支持的
 `Fs.Exists`，所以本模块自带等价解码器）。任一不符即 `png_ok=false` / `hash_stable=false`。
 本车道只让 idle/walk/victory 三个姿势落盘；jump 只做内存验证。
 
@@ -65,10 +65,10 @@
 $wang = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 cd "C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine"
 
-& $wang check src\graphics\unity_chan_probe.wang
-& $wang check tests\unity_chan_probe.test.wang
-& $wang test tests\unity_chan_probe.test.wang -j 1 -v          # 解释器
-& $wang test tests\unity_chan_probe.test.wang -j 1 -v --native # native AOT
+& $wang check src\graphics\UnityChanProbe.wang
+& $wang check tests\UnityChanProbe.test.wang
+& $wang test tests\UnityChanProbe.test.wang -j 1 -v          # 解释器
+& $wang test tests\UnityChanProbe.test.wang -j 1 -v --native # native AOT
 ```
 
 Vulkan 不需要：fixture 走纯软件光栅，没有窗口与 present。

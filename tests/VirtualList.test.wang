@@ -1,0 +1,223 @@
+// UI framework virtual list tests.
+// Pure interpreter check: small viewport, visible-window sized loops only.
+
+import "../src/ui/VirtualList.wang" as virtual_list;
+import "../src/ui/Batch.wang" as batch;
+import "../src/core/Bmath.wang" as bmath;
+import "../src/core/Image.wang" as image;
+
+@Version("1")
+
+fn Close(a: float64, b: float64) -> bool {
+    let d = a - b;
+    return Math.Abs(d) < 1e-9;
+}
+
+fn AssertClose(a: float64, b: float64) {
+    Assert(Close(a, b));
+}
+
+fn I64ToStr(v: int64) -> string {
+    var x = v;
+    if x < 0 {
+        x = 0;
+    }
+    if x == 0 {
+        return "0";
+    }
+    let digits = "0123456789";
+    var parts: List<int64> = List.New();
+    while x > 0 {
+        parts.Push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    var k = parts.Len() - 1;
+    while k >= 0 {
+        out = out + digits.Substr(parts.Get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
+
+class FixedSource implements virtual_list.VirtualSource {
+    n: int64;
+    h: float64;
+
+    fn Count() -> int64 {
+        return self.n;
+    }
+
+    fn Label(i: int64) -> string {
+        return "row " + I64ToStr(i);
+    }
+
+    fn RowHeight(i: int64) -> float64 {
+        return self.h;
+    }
+}
+
+class VarSource implements virtual_list.VirtualSource {
+    n: int64;
+
+    fn Count() -> int64 {
+        return self.n;
+    }
+
+    fn Label(i: int64) -> string {
+        return "row " + I64ToStr(i);
+    }
+
+    fn RowHeight(i: int64) -> float64 {
+        if i % 2 == 0 {
+            return 12.0;
+        }
+        return 20.0;
+    }
+}
+
+class Probe {
+    bound: int64;
+    pool: int64;
+    bytes: int64;
+    first: int64;
+}
+
+fn ProbeFixed(n: int64, frames: int64, dx: float64) -> Probe {
+    let view = new bmath.Rect { x: 0.0, y: 0.0, w: 160.0, h: 90.0 };
+    let src = new FixedSource { n: n, h: 12.0 };
+    let vl = virtual_list.VlNew(view, src, false, 12.0, 0.0, 12.0);
+    var f: int64 = 0;
+    while f < frames {
+        virtual_list.VlSetVelocity(vl, dx);
+        virtual_list.VlStep(vl);
+        f += 1;
+    }
+    return new Probe {
+        bound: virtual_list.VlBoundCount(vl),
+        pool: virtual_list.VlPoolSize(vl),
+        bytes: virtual_list.VlRetainedBytes(vl),
+        first: virtual_list.VlFirst(vl),
+    };
+}
+
+fn MemDelta(a: int64, b: int64) -> float64 {
+    var hi = a;
+    if b > hi {
+        hi = b;
+    }
+    if hi <= 0 {
+        return 0.0;
+    }
+    var diff = a - b;
+    if diff < 0 {
+        diff = -diff;
+    }
+    return diff as float64 / hi as float64;
+}
+
+@test
+fn PoolAndMemoryScaleWithVisibleRowsNotTotal() {
+    let a = ProbeFixed(100000, 100, 14.0);
+    let b = ProbeFixed(1000000, 100, 14.0);
+    Io.Println("virtual-list 100k: bound=" + I64ToStr(a.bound) + " pool=" + I64ToStr(a.pool) + " bytes=" + I64ToStr(a.bytes));
+    Io.Println("virtual-list 1M : bound=" + I64ToStr(b.bound) + " pool=" + I64ToStr(b.pool) + " bytes=" + I64ToStr(b.bytes));
+    AssertEq(a.bound, b.bound);
+    AssertEq(a.pool, b.pool);
+    Assert(MemDelta(a.bytes, b.bytes) <= 0.05);
+}
+
+@test
+fn ScrollToIndexAlignmentsHaveZeroError() {
+    let view = new bmath.Rect { x: 10.0, y: 20.0, w: 140.0, h: 90.0 };
+    let src = new FixedSource { n: 50, h: 12.0 };
+    let vl = virtual_list.VlNew(view, src, false, 12.0, 0.0, 12.0);
+
+    virtual_list.VlScrollToIndex(vl, 30, "top");
+    let rt = virtual_list.VlRowRect(vl, 30);
+    AssertClose(rt.y, view.y);
+
+    virtual_list.VlScrollToIndex(vl, 30, "center");
+    let rc = virtual_list.VlRowRect(vl, 30);
+    AssertClose(rc.y + rc.h / 2.0, view.y + view.h / 2.0);
+
+    virtual_list.VlScrollToIndex(vl, 30, "bottom");
+    let rb = virtual_list.VlRowRect(vl, 30);
+    AssertClose(rb.y + rb.h, view.y + view.h);
+}
+
+@test
+fn VariableHeightFirstIndexNeverGoesBackward() {
+    let view = new bmath.Rect { x: 0.0, y: 0.0, w: 160.0, h: 90.0 };
+    let src = new VarSource { n: 10000 };
+    let vl = virtual_list.VlNew(view, src, true, 12.0, 2.0, 12.0);
+    var prev: int64 = 0;
+    var f: int64 = 0;
+    while f < 100 {
+        virtual_list.VlSetVelocity(vl, 10.0);
+        virtual_list.VlStep(vl);
+        let cur = virtual_list.VlFirst(vl);
+        Assert(cur >= prev);
+        prev = cur;
+        f += 1;
+    }
+}
+
+@test
+fn EmptyAndShortListsHideScrollbarAndFillTop() {
+    let view = new bmath.Rect { x: 0.0, y: 0.0, w: 160.0, h: 120.0 };
+
+    let empty = new FixedSource { n: 0, h: 12.0 };
+    let ve = virtual_list.VlNew(view, empty, false, 12.0, 0.0, 12.0);
+    AssertEq(virtual_list.VlBoundCount(ve), 0);
+    Assert(!virtual_list.VlScrollbarVisible(ve));
+
+    let few = new FixedSource { n: 3, h: 12.0 };
+    let vf = virtual_list.VlNew(view, few, false, 12.0, 0.0, 12.0);
+    AssertEq(virtual_list.VlBoundCount(vf), 3);
+    Assert(!virtual_list.VlScrollbarVisible(vf));
+    AssertClose(virtual_list.VlMaxOffset(vf), 0.0);
+}
+
+fn RunHash(frames: int64) -> int64 {
+    let view = new bmath.Rect { x: 0.0, y: 0.0, w: 160.0, h: 90.0 };
+    let src = new VarSource { n: 2000 };
+    let vl = virtual_list.VlNew(view, src, true, 12.0, 2.0, 12.0);
+    var f: int64 = 0;
+    while f < frames {
+        virtual_list.VlSetVelocity(vl, 9.0);
+        virtual_list.VlStep(vl);
+        f += 1;
+    }
+    let img = image.ImageNew(64, 48);
+    image.Clear(img, 16, 17, 22);
+    let b = batch.BatchNew();
+    batch.BatchBegin(b);
+    virtual_list.VlDraw(vl, b);
+    batch.BatchFlush(b, img);
+    return image.FrameHash(img);
+}
+
+@test
+fn DoubleRunSameInputHashesEqual() {
+    let h1 = RunHash(40);
+    let h2 = RunHash(40);
+    AssertEq(h1, h2);
+}
+
+@test
+fn VirtualListFoldsIntoOneBatchWithRestOfUi() {
+    let img = image.ImageNew(64, 48);
+    image.Clear(img, 16, 17, 22);
+    let b = batch.BatchNew();
+    batch.BatchBegin(b);
+    // Other UI control outside the list.
+    batch.BatchQuad(b, 0.0, 0.0, 64.0, 10.0, image.PackRgb(40, 41, 50), -1);
+    let view = new bmath.Rect { x: 0.0, y: 10.0, w: 64.0, h: 38.0 };
+    let src = new FixedSource { n: 100, h: 8.0 };
+    let vl = virtual_list.VlNew(view, src, false, 8.0, 0.0, 8.0);
+    virtual_list.VlStep(vl);
+    virtual_list.VlDraw(vl, b);
+    let calls = batch.BatchFlush(b, img);
+    AssertEq(calls, 1);
+}

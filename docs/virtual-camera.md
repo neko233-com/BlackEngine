@@ -6,14 +6,14 @@
 
 | 能力 | 状态 | 证据 |
 |---|---|---|
-| 跟随 + 每轴阻尼（临界阻尼 SmoothDamp） | done | `tests/virtual_camera.test.wang` 6/6（解释器 + native AOT） |
+| 跟随 + 每轴阻尼（临界阻尼 SmoothDamp） | done | `tests/VirtualCamera.test.wang` 6/6（解释器 + native AOT） |
 | 帧率无关（30 fps 一步 vs 60 fps 两步） | done | 测试 `smooth_damp_converges_and_is_frame_rate_independent`，误差 < 0.01 |
 | Dead zone（目标在框内相机不动，出框贴边跟随） | done | 同上 6 用例之一 |
 | 优先级切换 + 时间混合（smoothstep/linear/ease in/out） | done | 优先级 0→10 切换，t=0.5 时位置恰为中点 |
 | Impulse 抖动（叠加 + 确定性衰减） | done | `impulse_is_additive_and_decays` |
 | 双跑逐位一致 | done | `two_runs_are_bit_identical`（60 帧 float 累加完全相等） |
 | 正交相机输出 | partial | `Shot.ortho/ortho_size` 已带；软件光栅器只有透视，`shot_to_camera` 保留透视字段 |
-| 与编辑器/游戏接线 | planned | 库已可用，尚未替换 `game/mario.wang` 的跟随相机 |
+| 与编辑器/游戏接线 | planned | 库已可用，尚未替换 `game/Mario.wang` 的跟随相机 |
 | Noise / ClearShot / StateDriven / Timeline | planned | Cinemachine 其余模块面 |
 
 ## 2. 语义
@@ -28,7 +28,7 @@
 ## 3. 用法
 
 ```wang
-import "camera/virtual_camera.wang" as vcam;
+import "camera/VirtualCamera.wang" as vcam;
 
 let b = vcam.brain_new();
 let follow = vcam.vcam_new(1, "Follow");

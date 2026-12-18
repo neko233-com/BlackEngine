@@ -1,7 +1,7 @@
 # Performance Debugger — 纯 Wang 操作计数 Profiler
 
 状态：`[implemented]`（本机双端验证，证据见文末）。
-模块：`src/tools/perf_debugger.wang` · 测试：`tests/perf_debugger.test.wang`。
+模块：`src/tools/PerfDebugger.wang` · 测试：`tests/PerfDebugger.test.wang`。
 
 要查看 Windows 工程玩家的主线程阶段、进程私有内存、实际提交量及异步 GPU 时间戳，请看[单人 Play 性能流](player-transport.md#单人-play-性能与绘制事件)。下表的能力状态只描述纯 Wang 计数模块，不代表 Windows 玩家宿主。
 
@@ -47,7 +47,7 @@ Unity Profiler 的**操作计数等价物**，给非程序人员看热点：哪�
 3. `Record` 只给**当前最内层** scope 加 self 计数；全部父 scope 的 total 在 `ReportBuild` 时由其 self + 后代累加得出。
 4. 环形满时覆盖最旧槽，`Dropped += 1`；`ProfilerFrameAt(p, 0)` 永远是最旧保留帧。
 5. 排序键：`SelfOps` 降序，`SelfOps` 相等时 `RegIndex` 升序。与哈希遍历顺序无关。
-6. `frame_hash` 只对 `Canonical` 做 FNV 风格折叠（`core/png.wang` 的算术 XOR），不含注入 wall-ms、不含 hash 行自身。
+6. `frame_hash` 只对 `Canonical` 做 FNV 风格折叠（`core/Png.wang` 的算术 XOR），不含注入 wall-ms、不含 hash 行自身。
 
 ## 3. 公开 API（全部 PascalCase）
 
@@ -112,9 +112,9 @@ frame_hash=5663604525547511
 ```powershell
 . ./tools/wang.ps1
 $w = Get-Wang
-& $w check src/tools/perf_debugger.wang
-& $w test tests/perf_debugger.test.wang -v
-& $w test tests/perf_debugger.test.wang -v --native
+& $w check src/tools/PerfDebugger.wang
+& $w test tests/PerfDebugger.test.wang -v
+& $w test tests/PerfDebugger.test.wang -v --native
 ```
 
 结果：

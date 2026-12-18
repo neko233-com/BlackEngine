@@ -1,6 +1,6 @@
 # Text Animation Component · 文字动画组件
 
-`blackengine-text-animation` 是可选的纯 Wang 包。适合对白、任务提示和战斗文字。包入口 [src/lib.wang](src/lib.wang) 没有引擎、窗口、字体或时钟依赖，其他宿主可直接用本地路径依赖。在与 `text-animation` 并列的工程中，给 `wang.toml` 添加以下条目。
+`blackengine-text-animation` 是可选的纯 Wang 包。适合对白、任务提示和战斗文字。包入口 [src/Lib.wang](src/Lib.wang) 没有引擎、窗口、字体或时钟依赖，其他宿主可直接用本地路径依赖。在与 `text-animation` 并列的工程中，给 `wang.toml` 添加以下条目。
 
 ```toml
 [dependencies]
@@ -54,7 +54,7 @@ fn main(){
 
 `register(c,name,id)` 使用业务指定的正整数 ID，跨组件保持同一约定即可。名称和参数名用小写英文字母开头，只包含小写字母、数字和下划线，最多 32 个字符。名称或 ID 冲突、内置标签重名均返回 `false`。自定义参数支持带负号的十进制整数，由宿主校验业务范围。
 
-每个自定义标签按打开顺序生成一组记录，组内按簇索引递增。`call.index` 是全局索引，`local` 是标签内零基索引，`count` 为该组簇数。`tick` 是当前绝对时间，`age` 是相对原计划揭示时刻的非负时间。跳过时若要让自定义效果直接进入终态，可读取 `c.skipped`。在每次 `sample` 后执行扩展，使用 `param(call,name,fallback)` 读取参数。示例 [sheet.wang](examples/sheet.wang) 实现了交替上下移动的 `zigzag`。
+每个自定义标签按打开顺序生成一组记录，组内按簇索引递增。`call.index` 是全局索引，`local` 是标签内零基索引，`count` 为该组簇数。`tick` 是当前绝对时间，`age` 是相对原计划揭示时刻的非负时间。跳过时若要让自定义效果直接进入终态，可读取 `c.skipped`。在每次 `sample` 后执行扩展，使用 `param(call,name,fallback)` 读取参数。示例 [Sheet.wang](examples/Sheet.wang) 实现了交替上下移动的 `zigzag`。
 
 单次输入最多 8192 个 Unicode 标量，含标签。最多嵌套 16 层，每个标签最多 16 个参数。组件将常用组合音标、变体选择符、肤色修饰符、ZWJ 序列、成对区域指示符和 CRLF 合并，禁止标签切断这些簇。完整 Unicode 字素分割、复杂文字塑形、双向布局和字体回退仍需宿主提供。示例的 BlackEngine 5×7 字体仅覆盖 ASCII，中文分簇由测试验证。
 
@@ -65,7 +65,7 @@ fn main(){
 ```powershell
 . ./scripts/guard.ps1
 $w=Get-Wang
-$test='packages/text-animation/tests/component.test.wang'
+$test='packages/text-animation/tests/Component.test.wang'
 Invoke-BeProcess $w @('test',$test) 180 -SlotWaitSeconds 30
 Invoke-BeProcess $w @('test',$test,'--native') 180 -SlotWaitSeconds 30
 $shots=(New-Item -ItemType Directory -Force build/shots).FullName
@@ -73,7 +73,7 @@ $cache=New-BeRunCache
 Push-Location packages/text-animation
 try {
     $out=$cache.FullName
-    Invoke-BeProcess $w @('build-bin','examples/sheet.wang','--backend','native','--no-plugins','-o',$out) 240 -SlotWaitSeconds 30
+    Invoke-BeProcess $w @('build-bin','examples/Sheet.wang','--backend','native','--no-plugins','-o',$out) 240 -SlotWaitSeconds 30
     Set-Location $shots
     Invoke-BeProcess "$out/blackengine-text-animation.exe" @() 60 -SlotWaitSeconds 30
 } finally {

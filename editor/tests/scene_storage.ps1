@@ -16,7 +16,7 @@ $digest=[Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(
 $file="$cache/$([Convert]::ToHexStringLower($digest)).bev"
 Push-Location -LiteralPath $root
 try {
-    Invoke-BeProcess $Wang @('build-bin','tests/scene_storage.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $Wang @('build-bin','tests/SceneStorage.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
 } finally { Pop-Location }
 
 function Start-Probe($Mode,$Body,$Path,$Game,$Folder) {

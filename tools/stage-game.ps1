@@ -22,7 +22,7 @@ function Copy-GameSource($src,$dst) {
 }
 $dir = (Get-Item -LiteralPath "$Stage/src").FullName
 $unit = Get-Item -LiteralPath $Entry
-if ($unit.DirectoryName -ne $dir -or $unit.Name -cnotin 'player_geometry.wang','windows_player.wang' -or $unit.LinkType) { throw 'Invalid staged player entry' }
+if ($unit.DirectoryName -ne $dir -or $unit.Name -cnotin 'PlayerGeometry.wang','WindowsPlayer.wang' -or $unit.LinkType) { throw 'Invalid staged player entry' }
 if ([IO.Path]::Exists("$dir/project")) { throw 'Project already staged' }
 Copy-GameSource "$Project/src" "$dir/project"
 if (![IO.File]::Exists("$dir/project/gameplay.wang")) { throw 'Project requires src/gameplay.wang' }
@@ -59,8 +59,8 @@ pub fn project_sprites(session: gameplay.Session, width: int64, height: int64) -
 }
 '@
 }
-if ($unit.Name -ceq 'windows_player.wang' -and [IO.File]::Exists("$dir/project/duo.wang")) {
-    $imports = 'import "project/duo.wang" as duo;' + [char]10 + $imports
+if ($unit.Name -ceq 'WindowsPlayer.wang' -and [IO.File]::Exists("$dir/project/Duo.wang")) {
+    $imports = 'import "project/Duo.wang" as duo;' + [char]10 + $imports
     $source += @'
 
 pub fn project_duo(session: gameplay.Session, tick: int64, p1: int64, p2: int64) -> List<float64> {
@@ -72,7 +72,7 @@ if (!$GameplayOnly) {
     $fx=& "$PSScriptRoot/read-particle-settings.ps1" -Project $Project -Sprites:($projectInfo.template -ceq 'demo2d')
     if ($fx -and $fx.enabled) {
         $canvas=if ($fx.canvas) { 'true' } else { 'false' }
-        $imports += 'import "particles/player_emitter.wang" as emitter;' + [char]10
+        $imports += 'import "particles/PlayerEmitter.wang" as emitter;' + [char]10
         $source += @"
 
 pub fn project_vfx_defaults() -> List<int64> {

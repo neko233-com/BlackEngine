@@ -51,7 +51,7 @@ foreach ($name in 'demo3d','demo2d') {
     Write-Host "Development: $name"
     Compile $name 0
     $sprites=$name -eq 'demo2d'
-    $file=$sprites ? "$p/src/main.wang" : "$p/src/demo3d.wang"
+    $file=$sprites ? "$p/src/main.wang" : "$p/src/Demo3d.wang"
     $src=[IO.File]::ReadAllText($file)
     $pattern=$sprites ? 'dx * MOVE_SPEED * dt' : 'inp.dx * 4.8 * dt'
     if (!$src.Contains($pattern)) { throw 'Unexpected template movement code' }

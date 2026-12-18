@@ -27,7 +27,7 @@ pwsh -NoProfile -File tools/templates.ps1 -Action Play -Project $game
 
 项目内的 `blackengine.project.json` 记录模板、版本和相对入口。游戏的[应用 ID 和发行版本](project-identity.md) 单独保存在 `player.settings.json`。Agent 先读 `AGENTS.md`，用 `tools/templates.ps1 -Action Info -Project <目录>` 获取摘要，检查磁盘修订后再写。Check 检查源码；Replay 在独立临时目录生成三张离线 PNG；Test 先重新生成并校验帧，再跑解释器和 native。Build、Play、Verify 对应编译、启动和验证 [Windows 交互游戏](demo-player.md)。不要把回放图当做实时渲染。
 
-**GPU 实战**：选 2D 或 3D → GPU 实战，或在创建时加 `-ScenePreset gameplay`。Play 和 Live 都会编译项目里的 src/gameplay.wang。[2D 生存竞技场](sprite-gameplay.md) 运行 src/main.wang 并热换图集，[3D 浮空遗迹](project-gameplay.md) 运行 src/demo3d.wang 并热换关卡。构建不同平台用 `tools/player.ps1 <target> -Project <目录>`。
+**GPU 实战**：选 2D 或 3D → GPU 实战，或在创建时加 `-ScenePreset gameplay`。Play 和 Live 都会编译项目里的 src/gameplay.wang。[2D 生存竞技场](sprite-gameplay.md) 运行 src/main.wang 并热换图集，[3D 浮空遗迹](project-gameplay.md) 运行 src/Demo3d.wang 并热换关卡。构建不同平台用 `tools/player.ps1 <target> -Project <目录>`。
 
 标准模板：CLI 创建时加 `-ScenePreset models` 可将[静态模型示例](static-models.md)连同依赖复制进工程，省略时仍为行为示例。模板游戏本身不受此参数影响。
 
@@ -63,12 +63,12 @@ pwsh -NoProfile -File tools/editor-tool.ps1 -Project $game -Command Register
 pwsh -NoProfile -File tools/editor-tool.ps1 -Project $game -Command report
 ```
 
-`Register` 执行 `Editor/toolbar.wang`，校验全部声明后原子写入 `Editor/toolbar.beui`；`report` 单独执行 `Editor/Commands/report.wang`。注册表不是执行权限清单，路径和格式检查也不是代码沙箱。需要本机联机测试时另行启动[双人测试房间](test-sync.md)，不会随打开工程启动。
+`Register` 执行 `Editor/Toolbar.wang`，校验全部声明后原子写入 `Editor/toolbar.beui`；`report` 单独执行 `Editor/Commands/Report.wang`。注册表不是执行权限清单，路径和格式检查也不是代码沙箱。需要本机联机测试时另行启动[双人测试房间](test-sync.md)，不会随打开工程启动。
 
-要把多个项目命令放到播放键左侧的同一个下拉菜单，用支持分组的 Editor、`toolbar_api.wang` 与本仓注册脚本，在项目的 `Editor/toolbar.wang` 中声明并重新注册：
+要把多个项目命令放到播放键左侧的同一个下拉菜单，用支持分组的 Editor、`ToolbarApi.wang` 与本仓注册脚本，在项目的 `Editor/Toolbar.wang` 中声明并重新注册：
 
 ```wang
-import "toolbar_api.wang" as ui;
+import "ToolbarApi.wang" as ui;
 fn main(){
     ui.Dropdown("review","blue","Review tools","审查工具","left");
     ui.Item("review","report","gold","Run","Review","审查报告");

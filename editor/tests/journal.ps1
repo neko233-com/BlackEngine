@@ -11,7 +11,7 @@ $logs="$profile/BlackEngine/Editor/logs"
 $log="$logs/editor.log"
 Push-Location -LiteralPath $root
 try {
-    Invoke-BeProcess $Wang @('build-bin','tests/journal.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeProcess $Wang @('build-bin','tests/Journal.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
 } finally { Pop-Location }
 function Start-Probe([string]$Event,[string]$Folder=$profile) {
     $si=[Diagnostics.ProcessStartInfo]::new("$out/bin/BlackEngine-Editor.exe")

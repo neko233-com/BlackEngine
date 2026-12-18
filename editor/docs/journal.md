@@ -12,8 +12,8 @@
 - Windows x64 AOT 已测。其他系统未实测。诊断目录应只允许当前受信任开发账号写入；文件摘要、任意本地用户身份验证不在此协议内。
 
 ```powershell
-../wang/target/release/wang.exe test tests/journal.test.wang -j 1 -v
-../wang/target/release/wang.exe test tests/journal.test.wang -j 1 -v --native
+../wang/target/release/wang.exe test tests/Journal.test.wang -j 1 -v
+../wang/target/release/wang.exe test tests/Journal.test.wang -j 1 -v --native
 pwsh -NoProfile -File tests/journal.ps1
 ```
 

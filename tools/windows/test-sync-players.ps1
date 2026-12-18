@@ -25,10 +25,10 @@ if ($Particles) {
     # both players against it as well as comparing their whole common prefix.
     . "$root/tools/wang.ps1"
     $refDir=[IO.Directory]::CreateDirectory("$run/reference").FullName
-    Copy-Item -LiteralPath "$root/src/particles/vfx.wang","$root/src/particles/player_emitter.wang" -Destination $refDir
+    Copy-Item -LiteralPath "$root/src/particles/Vfx.wang","$root/src/particles/PlayerEmitter.wang" -Destination $refDir
     $canvas=$Sprites ? 'true' : 'false'
     @"
-import "player_emitter.wang" as emitter;
+import "PlayerEmitter.wang" as emitter;
 @version("1")
 fn main() {
     let e = emitter.create(233, $canvas, 24, 48, 48, 0, 1000, 0, $([Convert]::ToInt32('FFB84D',16)));
@@ -46,7 +46,7 @@ fn main() {
     $vfxHashes | Set-Content -LiteralPath "$refDir/hashes.txt" -Encoding ascii
 }
 if ($CustomDuo) {
-    Copy-Item -LiteralPath "$root/examples/duo/duo.wang" -Destination "$project/src/duo.wang"
+    Copy-Item -LiteralPath "$root/examples/duo/Duo.wang" -Destination "$project/src/Duo.wang"
     # Space also triggers a local sound cue. Silence only the disposable
     # project's synthesized tones, never the machine or another app.
     $cues="$project/assets/player.audio.json"
