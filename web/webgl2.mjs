@@ -73,10 +73,9 @@ out vec2 uv;
 flat out ivec2 origin;
 flat out int hdLayer;
 flat out vec4 tint;
-const vec2 corners[6]=vec2[6](vec2(0,0),vec2(1,0),vec2(0,1),
-                              vec2(0,1),vec2(1,0),vec2(1,1));
 void main() {
-  uv=corners[gl_VertexID];
+  int i=gl_VertexID;
+  uv=vec2((i==1||i==4||i==5)?1.0:0.0,(i==2||i==3||i==5)?1.0:0.0);
   vec2 delta=(uv-0.5)*abs(rect.zw)*viewport;
   float c=cos(style.w), s=sin(style.w);
   vec2 center=rect.xy+mat2(c,s,-s,c)*delta/viewport;
@@ -99,7 +98,7 @@ uniform sampler2DArray hdMap;
 out vec4 result;
 void main() {
   if (hdLayer>=0) {
-    result=texture(hdMap,vec3(uv,float(hdLayer)))*tint;
+    result=textureLod(hdMap,vec3(uv,float(hdLayer)),0.0)*tint;
     return;
   }
   ivec2 p=clamp(ivec2(floor(uv*32.0+1.0/8192.0)),ivec2(0),ivec2(31));
@@ -111,10 +110,9 @@ layout(location=0) in vec4 center;
 layout(location=1) in vec4 style;
 out vec2 corner;
 flat out vec4 tint;
-const vec2 corners[6]=vec2[6](vec2(-1,-1),vec2(1,-1),vec2(1,1),
-                              vec2(-1,-1),vec2(1,1),vec2(-1,1));
 void main() {
-  corner=corners[gl_VertexID];
+  int i=gl_VertexID;
+  corner=vec2((i==0||i==3)?-1.0:1.0,(i<=1||i==3)?-1.0:1.0);
   gl_Position=vec4(center.xy+corner*style.xy,center.zw);
   tint=vec4(unpackRGB(uint(style.z)),style.w);
 }`;
@@ -310,6 +308,58 @@ export function createWebGL2(canvas,sprites,fail,volume=null) {
     } catch (error) { dispose();throw error; }
   }
 
+  // Allocate an empty 2D texture array so HD layers can be uploaded lazily.
+  // Used by the mini-game runtime; browser player still uploads in one call.
+  function createArrayTexture({width,height,layers}) {
+    available();
+    if (![width,height,layers].every(Number.isInteger) || width<1 || height<1 || width>limit || height>limit ||
+        layers<1 || layers>64) throw Error("Invalid WebGL2 HD layer texture");
+    const maxLayers=gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS);
+    if (typeof maxLayers==="number" && maxLayers>0 && layers>maxLayers)
+      throw Error("WebGL2 HD layer count exceeds MAX_ARRAY_TEXTURE_LAYERS");
+    const handle=alloc(gl.createTexture());
+    const dispose=own(()=>gl.deleteTexture(handle));
+    const loadedLayers=new Set();
+    try {
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY,handle);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,false);
+      gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL,gl.NONE);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+      gl.texImage3D(gl.TEXTURE_2D_ARRAY,0,gl.RGBA8,width,height,layers,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+      check("HD texture allocation");
+      return {
+        texture:{handle,destroy:dispose},width,height,layers,
+        loaded(){return loadedLayers.size;},
+        setLayer(index,source) {
+          available();
+          if (!Number.isInteger(index) || index<0 || index>=layers) throw Error("Invalid HD layer index");
+          if (!source || typeof source!=="object") throw Error("Invalid HD layer source");
+          if (source.image) {
+            if (source.image.width!==width || source.image.height!==height)
+              throw Error("Invalid HD layer image size");
+          } else if (!ArrayBuffer.isView(source.pixels) || source.pixels.BYTES_PER_ELEMENT!==1 ||
+                     source.pixels.length!==width*height*4) {
+            throw Error("Invalid HD layer pixels");
+          }
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY,handle);
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
+          gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,false);
+          gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL,gl.NONE);
+          if (source.image)
+            gl.texSubImage3D(gl.TEXTURE_2D_ARRAY,0,0,0,index,width,height,1,gl.RGBA,gl.UNSIGNED_BYTE,source.image);
+          else
+            gl.texSubImage3D(gl.TEXTURE_2D_ARRAY,0,0,0,index,width,height,1,gl.RGBA,gl.UNSIGNED_BYTE,source.pixels);
+          check("HD layer upload");
+          loadedLayers.add(index);
+        }
+      };
+    } catch (error) { dispose();throw error; }
+  }
+
   let base,viewport,hdLocation,hdFallback,camera,instances,particlePass,stream,post,bounds,frame,color,depth;
   let cached=0,fw=0,fh=0;
   function setupPost() {
@@ -450,6 +500,6 @@ export function createWebGL2(canvas,sprites,fail,volume=null) {
     }
     if (volume?.enabled) setupPost();
     check("setup");
-    return {limit,upload,uploadTexture,uploadArray,draw,destroy};
+    return {limit,upload,uploadTexture,uploadArray,createArrayTexture,draw,destroy};
   } catch (error) { destroy();throw error; }
 }

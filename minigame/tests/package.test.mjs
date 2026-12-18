@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
+import vm from 'node:vm';
 import {assemble, inspect} from '../package.mjs';
 
 const wxId = 'wx0123456789abcdef';
@@ -101,18 +102,21 @@ test('auto subpackages split oversized main package and rewrite paths/boot', () 
     const game = JSON.parse(readFileSync(join(fixture.out, 'game.json'), 'utf8'));
     assert.deepEqual(game.subpackages, [{name: 'pkg1', root: 'pkg1/'}]);
     const entry = readFileSync(join(fixture.out, 'game.js'), 'utf8');
-    assert.match(entry, /loadSubpackage\(\{name,success:resolve,fail:reject\}\)/);
-    assert.match(entry, /\.then\(\(\)=>loadPackage\('pkg1'\)\)/);
-    assert.match(entry, /require\('\.\/pkg1\/gameplay\.js'\)/);
-    assert.equal(existsSync(join(fixture.out, 'gameplay.js')), false);
-    assert.equal(existsSync(join(fixture.out, 'pkg1', 'gameplay.js')), true);
-    assert.equal(existsSync(join(fixture.out, 'pkg1', 'assets', 'sprites.png')), true);
+    assert.match(entry, /function createLoader\(names\)/);
+    assert.match(entry, /loadSubpackage\(\{name:name,success:/);
+    assert.match(entry, /attempts<2/);
+    assert.match(entry, /showLoading\(\{title:'加载中',mask:true\}\)/);
+    assert.match(entry, /Promise\.all\(\["pkg1"\]\.map\(function\(name\)\{ return loader\.load\(name\); \}\)\)/);
+    assert.match(entry, /require\('\.\/gameplay\.js'\)/);
+    assert.equal(existsSync(join(fixture.out, 'gameplay.js')), true);
+    assert.equal(existsSync(join(fixture.out, 'pkg1', 'gameplay.js')), false);
+    assert.equal(existsSync(join(fixture.out, 'assets', 'sprites.png')), true);
     assert.equal(existsSync(join(fixture.out, 'pkg1', 'assets', 'sprites.bin')), true);
-    assert.equal(existsSync(join(fixture.out, 'assets', 'sprites.png')), false);
     const line = entry.match(/^const config=(.+);$/m);
     const config = JSON.parse(line[1]);
-    assert.equal(config.atlas, 'pkg1/assets/sprites.png');
+    assert.equal(config.atlas, 'assets/sprites.png');
     assert.equal(config.atlasBytes, 'pkg1/assets/sprites.bin');
+    assert.deepEqual(config.subpackages, {core: ['pkg1'], loading: 'lazy', prefetch: true});
     assert.deepEqual(inspect(fixture.out, 'wechat'), summary);
   } finally {
     rmSync(fixture.root, {recursive: true, force: true});
@@ -121,14 +125,24 @@ test('auto subpackages split oversized main package and rewrite paths/boot', () 
 
 test('subpackage planner honors package limit, package count and mode off', () => {
   {
-    const fixture = stageDir({subpackages: {mode: 'auto', mainLimitMB: 1, packageLimitMB: 1, maxPackages: 2}});
+    const fixture = stageDir({subpackages: {mode: 'auto', mainLimitMB: 0.6, packageLimitMB: 1, maxPackages: 2}});
+    writeFileSync(join(fixture.stage, 'gameplay.js'), gameplay + '\n//' + 'x'.repeat(650000) + '\n');
     try {
       const summary = assemble(fixture.stage, fixture.out);
       assert.equal(summary.subpackages, 2);
+      assert(summary.mainBytes < 0.6 * 1024 * 1024);
       const game = JSON.parse(readFileSync(join(fixture.out, 'game.json'), 'utf8'));
       assert.deepEqual(game.subpackages.map(p => p.name), ['pkg1', 'pkg2']);
       const entry = readFileSync(join(fixture.out, 'game.js'), 'utf8');
-      assert.match(entry, /loadPackage\('pkg1'\)[\s\S]*loadPackage\('pkg2'\)/);
+      assert.match(entry, /createLoader\(\["pkg1","pkg2"\]\)/);
+      assert.match(entry, /require\('\.\/pkg2\/gameplay\.js'\)/);
+      const config = JSON.parse(entry.match(/^const config=(.+);$/m)[1]);
+      assert.equal(config.atlas, 'assets/sprites.png');
+      assert.equal(config.atlasBytes, 'pkg1/assets/sprites.bin');
+      assert.deepEqual(config.subpackages.core, ['pkg1', 'pkg2']);
+      assert.equal(existsSync(join(fixture.out, 'pkg1', 'assets', 'sprites.bin')), true);
+      assert.equal(existsSync(join(fixture.out, 'pkg2', 'gameplay.js')), true);
+      assert.deepEqual(inspect(fixture.out, 'wechat'), summary);
     } finally {
       rmSync(fixture.root, {recursive: true, force: true});
     }
@@ -159,6 +173,66 @@ test('subpackage planner honors package limit, package count and mode off', () =
     } finally {
       rmSync(fixture.root, {recursive: true, force: true});
     }
+  }
+});
+
+test('generated boot loader retries, reports progress, hides once and falls back when loadSubpackage is missing', async () => {
+  const fixture = stageDir({backend: 'webgl2', subpackages: {mode: 'auto', mainLimitMB: 0.6, packageLimitMB: 1, maxPackages: 2}});
+  writeFileSync(join(fixture.stage, 'gameplay.js'), gameplay + '\n//' + 'y'.repeat(650000) + '\n');
+  try {
+    assemble(fixture.stage, fixture.out);
+    const entry = readFileSync(join(fixture.out, 'game.js'), 'utf8');
+    const attempts = [], loading = [], hidden = [], modals = [], required = [], starts = [];
+    const wx = {
+      showLoading: option => loading.push(option),
+      hideLoading: () => hidden.push(1),
+      showModal: option => modals.push(option),
+      loadSubpackage({name, success, fail}) {
+        attempts.push(name);
+        if (name === 'pkg1' && attempts.filter(x => x === 'pkg1').length === 1) fail({errMsg: 'network'});
+        else success();
+      }
+    };
+    const requireStub = id => {
+      required.push(id);
+      if (/^\.\/(?:pkg[1-9][0-9]?\/)?gameplay\.js$/.test(id)) return () => ({game: true});
+      if (id === './webgl2.js') return {createWebGL2() { return {limit: 4096}; }};
+      if (id === './runtime.js') return {start: (api, game, config, fallback, loader) => {
+        starts.push({api, game, config, fallback, loader});
+        return Promise.resolve({session: true});
+      }};
+      throw Error('unexpected require ' + id);
+    };
+    const context = {require: requireStub, wx, console, console, Promise, setTimeout, clearTimeout, GameGlobal: {}};
+    vm.runInNewContext(entry, context);
+    for (let i = 0; i < 4; i++) await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(loading.length, 1);
+    assert.deepEqual({...loading[0]}, {title: '加载中', mask: true});
+    assert.deepEqual(attempts, ['pkg1', 'pkg1', 'pkg2']);
+    assert.equal(modals.length, 0);
+    assert.deepEqual(context.GameGlobal.BlackEngine, {session: true});
+    assert.equal(starts.length, 1);
+    const loader = starts[0].loader;
+    assert.deepEqual([...loader.packages], ['pkg1', 'pkg2']);
+    assert.deepEqual([...loader.loaded()], ['pkg1', 'pkg2']);
+    assert.equal(loader.isLoaded('pkg1'), true);
+    assert.equal(hidden.length, 0);
+    loader.hide(); loader.hide();
+    assert.equal(hidden.length, 1);
+    assert.match(required.join(' '), /pkg2\/gameplay\.js/);
+    await assert.rejects(loader.load('pkgX'), /Unknown subpackage/);
+
+    const legacy = {showLoading: wx.showLoading, hideLoading: wx.hideLoading, unknown: true};
+    let legacyStarts = 0;
+    const legacyContext = {require: id => id === './runtime.js'
+      ? {start: () => { legacyStarts++; return Promise.resolve({legacy: true}); }}
+      : requireStub(id), wx: legacy, console, Promise, setTimeout, clearTimeout, GameGlobal: {}};
+    vm.runInNewContext(entry, legacyContext);
+    for (let i = 0; i < 4; i++) await new Promise(resolve => setTimeout(resolve, 0));
+    assert.equal(legacyStarts, 1);
+    assert.deepEqual(legacyContext.GameGlobal.BlackEngine, {legacy: true});
+  } finally {
+    rmSync(fixture.root, {recursive: true, force: true});
   }
 });
 

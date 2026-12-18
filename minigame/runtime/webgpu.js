@@ -117,7 +117,7 @@ async function createRenderer(api,canvas,image,width,height,onError,volume,hd=nu
 
   let closed=false,ready=false,lost=false,configured=false,failure;
   let view,instances,viewport,atlas,hdTexture,hdSampler,bindGroup,pipeline,post,sceneView;
-  let draws=0,uploads=0,batchSize=0;
+  let draws=0,uploads=0,hdLoaded=0,batchSize=0;
   let interrupt;
   const interrupted=new Promise(resolve=>{interrupt=resolve;});
   const cleanup=[()=>device.destroy()];
@@ -144,7 +144,8 @@ async function createRenderer(api,canvas,image,width,height,onError,volume,hd=nu
     return resource;
   }
   function stats() {
-    return {backend:'webgpu',source,draws,uploads,lost,postDraws:post ? draws : 0,hdLayers:hd ? hd.layers : 0};
+    return {backend:'webgpu',source,draws,uploads,lost,postDraws:post ? draws : 0,
+      hdLayers:hd ? hd.layers : 0,hdLoaded};
   }
   try {
     // A lost device invalidates every resource, including the cached batch.
@@ -187,17 +188,13 @@ async function createRenderer(api,canvas,image,width,height,onError,volume,hd=nu
     hdSampler=device.createSampler({label:'BlackEngine HD layers',
       magFilter:'linear',minFilter:'linear',addressModeU:'clamp-to-edge',addressModeV:'clamp-to-edge'});
     if (hd) {
+      if (![hd.width,hd.height,hd.layers].every(n=>Number.isInteger(n) && n>0) ||
+          hd.width>limit || hd.height>limit || hd.layers<1 || hd.layers>64)
+        throw Error('Invalid mini-game HD layer table');
       hdTexture=keep(device.createTexture({label:'BlackEngine HD layers',size:[hd.width,hd.height,hd.layers],
         format:'rgba8unorm',usage:textureUsage.TEXTURE_BINDING|textureUsage.COPY_DST|textureUsage.RENDER_ATTACHMENT}));
       if (typeof device.queue.copyExternalImageToTexture!=='function')
         throw Error('Mini-game WebGPU image upload unavailable');
-      for (let i=0;i<hd.layers;i++) {
-        const frame=hd.images[i];
-        if (!frame || frame.width!==hd.width || frame.height!==hd.height)
-          throw Error('Invalid mini-game HD layer image');
-        device.queue.copyExternalImageToTexture({source:frame,flipY:false},
-          {texture:hdTexture,origin:[0,0,i],premultipliedAlpha:false},[hd.width,hd.height,1]);
-      }
     } else {
       hdTexture=keep(device.createTexture({label:'BlackEngine HD fallback',size:[1,1,1],
         format:'rgba8unorm',usage:textureUsage.TEXTURE_BINDING|textureUsage.COPY_DST}));
@@ -276,8 +273,43 @@ async function createRenderer(api,canvas,image,width,height,onError,volume,hd=nu
       device.queue.submit([encoder.finish()]);
       draws++;
     }
+    async function setHdLayer(layer,source) {
+      checkOpen();
+      if (!hd || !hdTexture) throw Error('No HD layer table');
+      if (!Number.isInteger(layer) || layer<0 || layer>=hd.layers) throw Error('Invalid HD layer index');
+      if (!source || typeof source!=='object') throw Error('Invalid HD layer source');
+      if (source.image) {
+        if (source.image.width!==hd.width || source.image.height!==hd.height)
+          throw Error('Invalid mini-game HD layer image');
+      } else if (!ArrayBuffer.isView(source.pixels) || source.pixels.BYTES_PER_ELEMENT!==1 ||
+                 source.pixels.length!==hd.width*hd.height*4) {
+        throw Error('Invalid mini-game HD layer pixels');
+      }
+      const scoped=device.pushErrorScope && device.popErrorScope;
+      if (scoped) device.pushErrorScope('validation');
+      if (source.image) {
+        device.queue.copyExternalImageToTexture({source:source.image,flipY:false},
+          {texture:hdTexture,origin:[0,0,layer],premultipliedAlpha:false},[hd.width,hd.height,1]);
+      } else {
+        let bytes=source.pixels,bytesPerRow=hd.width*4;
+        if (bytesPerRow%256) {
+          const stride=Math.ceil(bytesPerRow/256)*256;
+          const padded=new Uint8Array(stride*hd.height);
+          for (let y=0;y<hd.height;y++) padded.set(bytes.subarray(y*bytesPerRow,(y+1)*bytesPerRow),y*stride);
+          bytes=padded;bytesPerRow=stride;
+        }
+        device.queue.writeTexture({texture:hdTexture,origin:[0,0,layer]},bytes,
+          {bytesPerRow,rowsPerImage:hd.height},[hd.width,hd.height,1]);
+      }
+      if (scoped) {
+        const error=await Promise.race([device.popErrorScope(),interrupted]);
+        checkOpen();
+        if (error) throw Error('HD layer upload failed: '+(error.message||error));
+      }
+      hdLoaded++;
+    }
     ready=true;
-    return {resize,draw,close,stats};
+    return {resize,draw,setHdLayer,close,stats};
   } catch (error) {
     close();
     throw failure || error;

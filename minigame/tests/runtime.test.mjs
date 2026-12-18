@@ -40,7 +40,7 @@ function fixture(options) {
       return this.batch ? this.batch.length/8 : 1;
     }
   };
-  return {host,game,frames,run:(extra,gl)=>runtime.start(host.api,game,{...config,...extra},gl)};
+  return {host,game,frames,run:(extra,gl,loader)=>runtime.start(host.api,game,{...config,...extra},gl,loader)};
 }
 function requireFailure(app,game,host) {
   const stats=app.stats();
@@ -508,6 +508,7 @@ test('invalid batch, pose, frame or submission stops the loop',async()=>{
   }
 });
 
+const flush=()=>new Promise(resolve=>setTimeout(resolve,0));
 const pngHeader=(width,height)=>{
   const b=Buffer.alloc(24);
   b.set([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);
@@ -528,37 +529,89 @@ function hdImage(path) {
   throw Error('missing '+path);
 }
 
-test('WebGPU uploads ordered HD layers and binds their sampler',async()=>{
+test('WebGPU loads and uploads HD layers on demand',async()=>{
   const {host,game,run}=fixture({load:hdImage});
+  game.batch=new Float32Array([.5,.5,1,1,4097,0,1,0]); // HD layer 1
   const app=await run({hd:hdPack});
   host.pump(0);
-  assert.equal(host.atlases.length,1);
+  assert.equal(host.hdLayers.length,0);
+  await flush();
+  assert.equal(host.hdLayers.length,1);
   assert.deepEqual(host.hdLayers.map(x=>({layer:x.layer,w:x.source.width,h:x.source.height})),
-    [{layer:0,w:16,h:8},{layer:1,w:16,h:8},{layer:2,w:16,h:8}]);
+    [{layer:1,w:16,h:8}]);
   assert.equal(app.stats().gpu.hdLayers,3);
+  assert.equal(app.stats().gpu.hdLoaded,1);
+  host.pump(1);
+  assert.equal(host.atlases.length,1);
   assert.equal(host.shaders.length,1);
+  // Background warming uploads the remaining layers across frames.
+  for (let i=0;i<4;i++) { await flush();host.pump(2+i); }
+  assert.deepEqual(host.hdLayers.map(x=>x.layer).sort(),[0,1,2]);
+  assert.equal(app.stats().gpu.hdLoaded,3);
   app.close();host.clean();
 });
 
-test('WebGL2 uploads decoded HD layers and passes them to draw',async()=>{
-  let seen=null;
+test('WebGL2 lazily uploads HD layers and can fall back to decoded pixels',async()=>{
+  let seen=null,uploaded=new Map(),rejected=0,destroyed=0;
   const gl=()=>({
     limit:4096,
     uploadTexture(){return 'atlas';},
-    uploadArray({width,height,layers,images}){
-      assert.deepEqual([width,height,layers,images.length],[16,8,3,3]);
-      assert.deepEqual(images.map(i=>[i.width,i.height]),[[16,8],[16,8],[16,8]]);
-      return 'hd';
+    createArrayTexture({width,height,layers}){
+      assert.deepEqual([width,height,layers],[16,8,3]);
+      attachment= {uploaded,rejected:()=>rejected++};
+      return {
+        texture:{handle:'hd',destroy(){}},
+        width,height,layers,
+        loaded(){return uploaded.size;},
+        setLayer(index,source){
+          if (index===0 && source.image) {
+            assert.deepEqual([source.image.width,source.image.height],[16,8]);
+            throw Error('array image upload unsupported');
+          }
+          if (source.image) assert.deepEqual([source.image.width,source.image.height],[16,8]);
+          else {
+            assert.equal(source.pixels.length,16*8*4);
+            assert.equal(source.pixels.constructor,Uint8Array);
+          }
+          uploaded.set(index,source.image ? 'image' : 'pixels');
+        }
+      };
     },
     draw(args){seen=args;},
-    destroy(){},
+    destroy(){destroyed++;},
   });
-  const {host,run}=fixture({load:hdImage});
+  let attachment=null;
+  const {host,game,run}=fixture({load:hdImage});
+  game.batch=new Float32Array([.5,.5,1,1,4096,0,1,0]); // HD layer 0
+  // Fake a mini-game 2D canvas for the pixel decode fallback.
+  host.api.createOffscreenCanvas=({width,height})=>{
+    assert.deepEqual([width,height],[16,8]);
+    return {getContext(name){assert.equal(name,'2d');return {
+      clearRect(){},
+      drawImage(){},
+      getImageData(x,y,w,h){
+        assert.deepEqual([x,y,w,h],[0,0,16,8]);
+        return {data:new Uint8ClampedArray(16*8*4).fill(127)};
+      }
+    };}};
+  };
   const app=await run({backend:'webgl2',hd:hdPack},gl);
   host.pump(0);
-  assert.equal(seen.detail,'atlas');assert.equal(seen.hd,'hd');
+  await flush();
+  assert.equal(seen,null);
+  host.pump(1);
+  assert.equal(seen.detail,'atlas');assert.equal(seen.hd.texture.handle,'hd');
   assert.equal(app.stats().gpu.hdLayers,3);
-  app.close();host.clean();
+  assert.equal(app.stats().gpu.hdLoaded,1);
+  assert.equal(uploaded.get(0),'pixels');
+  // Warm the remaining image-uploadable layers.
+  for (let i=0;i<4;i++) { await flush();host.pump(2+i); }
+  assert.equal(app.stats().gpu.hdLoaded,3);
+  assert.equal(uploaded.get(1),'image');
+  assert.equal(uploaded.get(2),'image');
+  app.close();
+  assert.equal(destroyed,1);
+  host.clean();
 });
 
 test('HD tables validate before canvas creation and image failures are explicit',async()=>{
@@ -577,14 +630,22 @@ test('HD tables validate before canvas creation and image failures are explicit'
     assert.deepEqual(host.contexts,[]);host.clean();
   }
   {
-    const {host,run}=fixture({load:path=>path==='atlas.png'?pngHeader(512,512):pngHeader(8,8)});
-    await assert.rejects(run({hd:hdPack}),/Expected a 16x8 HD layer/);
+    const {host,game,run}=fixture({load:path=>path==='atlas.png'?pngHeader(512,512):pngHeader(8,8)});
+    game.batch=new Float32Array([.5,.5,1,1,4096,0,1,0]);
+    const app=await run({hd:hdPack});
+    host.pump(0);await flush();
+    assert.match(app.stats().failure,/Expected a 16x8 HD layer/);
+    assert.equal(app.stats().closed,true);
     host.clean();
   }
   {
-    const {host,run}=fixture({load:path=>{if(path==='atlas.png')return pngHeader(512,512);
-      if(path===hdFiles[0])return pngHeader(16,8);throw Error('missing');}});
-    await assert.rejects(run({hd:hdPack}),/missing|Cannot load HD layer/);
+    const {host,game,run}=fixture({load:path=>{if(path==='atlas.png')return pngHeader(512,512);
+      throw Error('missing');}});
+    game.batch=new Float32Array([.5,.5,1,1,4096,0,1,0]);
+    const app=await run({hd:hdPack});
+    host.pump(0);await flush();
+    assert.match(app.stats().failure,/missing|Cannot load HD layer/);
+    assert.equal(app.stats().closed,true);
     host.clean();
   }
 });
@@ -641,5 +702,141 @@ test('invalid ui touch policy rejects startup before creating graphics',async()=
     delete host.api.createCanvas;
     await assert.rejects(run({ui}),/ui|touch zone/);
     assert.deepEqual(host.contexts,[]);host.clean();
+  }
+});
+
+function fakeLoader(names, failing=new Set()) {
+  const state=new Map(),done=new Set();
+  const loader={
+    packages:names.slice(),calls:[],prefetchCalls:[],hideCalls:0,
+    isLoaded:name=>done.has(name),
+    loaded:()=>names.filter(name=>done.has(name)),
+    hide(){loader.hideCalls++;},
+    prefetch(concurrency){loader.prefetchCalls.push(concurrency);return Promise.resolve();},
+    load(name){
+      loader.calls.push(name);
+      if(!names.includes(name)) return Promise.reject(Error('Unknown subpackage: '+name));
+      if(state.has(name)) return state.get(name);
+      const task=Promise.resolve().then(()=>{
+        if(failing.has(name)) throw Error('download failed: '+name);
+        done.add(name);
+      });
+      state.set(name,task);
+      return task;
+    }
+  };
+  return loader;
+}
+const wavBytes=()=>{const b=Buffer.alloc(12);b.write('RIFF',0,'ascii');b.write('WAVE',8,'ascii');return b;};
+
+test('lazy subpackages load the core atlas first and fetch HD/audio on demand',async()=>{
+  const loader=fakeLoader(['pkg1','pkg2','pkg3']);
+  const {host,game,run}=fixture({load:path=>{
+    if(path.endsWith('sprites.png')) return pngHeader(512,512);
+    if(path.endsWith('.png')) return pngHeader(16,8);
+    if(path.endsWith('.wav')) return wavBytes();
+    throw Error('unexpected '+path);
+  }});
+  game.batch=new Float32Array([.5,.5,1,1,4096,0,1,0]);
+  const app=await run({
+    backend:'webgpu',
+    atlas:'pkg1/assets/sprites.png',
+    hd:{width:16,height:8,files:['pkg2/assets/hd/0.png']},
+    audio:{2:'pkg3/assets/back.wav'},
+    subpackages:{core:['pkg1'],loading:'lazy',prefetch:false}
+  },undefined,loader);
+  assert.deepEqual(loader.calls,['pkg1']);
+  assert.equal(loader.hideCalls,0);
+  host.pump(0); // waits for HD package pkg2 before the first draw
+  assert.deepEqual(loader.calls,['pkg1','pkg2']);
+  assert.equal(host.draws.length,0);
+  await flush();
+  host.pump(1);
+  assert.equal(host.draws.length,1);
+  assert.equal(loader.hideCalls,1);
+  assert.deepEqual(loader.prefetchCalls,[]); // prefetch disabled
+  assert.deepEqual(loader.loaded(),['pkg1','pkg2']);
+  const state=app.stats();
+  assert.deepEqual(state.packages,{loaded:['pkg1','pkg2'],total:['pkg1','pkg2','pkg3']});
+  assert.equal(state.gpu.hdLayers,1);
+  assert.equal(state.gpu.hdLoaded,1);
+  // Menu touch requests audio in pkg3, which loads lazily before playing.
+  host.touch('Start',780,80);host.touch('End',780,80);
+  assert.ok(loader.calls.includes('pkg3'));
+  await flush();
+  assert.equal(app.stats().audio.requested,1);
+  assert.deepEqual(host.played,['pkg3/assets/back.wav']);
+  app.close();host.clean();
+});
+
+test('lazy subpackages prefetch non-core packages after the first frame',async()=>{
+  const loader=fakeLoader(['pkg1','pkg2']);
+  const {host,run}=fixture({load:path=>{
+    if(path.endsWith('sprites.png')) return pngHeader(512,512);
+    throw Error('unexpected '+path);
+  }});
+  const app=await run({
+    backend:'webgpu',
+    atlas:'pkg1/assets/sprites.png',
+    subpackages:{core:['pkg1'],loading:'lazy',prefetch:true}
+  },undefined,loader);
+  assert.deepEqual(loader.calls,['pkg1']);
+  assert.deepEqual(loader.prefetchCalls,[]);
+  host.pump(0);
+  assert.equal(loader.hideCalls,1);
+  assert.deepEqual(loader.prefetchCalls,[2]);
+  app.close();host.clean();
+});
+
+test('subpackage startup failures and invalid loaders reject before graphics',async()=>{
+  {
+    const loader=fakeLoader(['pkg1'],new Set(['pkg1']));
+    const {host,run}=fixture();
+    await assert.rejects(run({atlas:'pkg1/assets/sprites.png'},undefined,loader),/download failed: pkg1/);
+    assert.deepEqual(loader.calls,['pkg1']);
+    assert.equal(loader.hideCalls,1);
+    host.clean();
+  }
+  {
+    const {host,run}=fixture();
+    delete host.api.createCanvas;
+    await assert.rejects(run({},undefined,{}),/Invalid subpackage loader/);
+    await assert.rejects(run({subpackages:{core:['bad'],loading:'lazy',prefetch:true}}),/Invalid subpackage metadata/);
+    assert.deepEqual(host.contexts,[]);host.clean();
+  }
+});
+
+test('lazy HD layer waits cover multi-layer frames and reject invalid tiles',async()=>{
+  const loader=fakeLoader(['pkg1']);
+  const {host,game,run}=fixture({load:path=>{
+    if(path.endsWith('sprites.png')) return pngHeader(512,512);
+    if(path.endsWith('.png')) return pngHeader(16,8);
+    throw Error('unexpected '+path);
+  }});
+  game.batch=new Float32Array([
+    .5,.5,1,1,4096,0,1,0,
+    .2,.2,1,1,4097,0,1,0
+  ]);
+  const app=await run({
+    backend:'webgpu',
+    atlas:'pkg1/assets/sprites.png',
+    hd:{width:16,height:8,files:['pkg1/assets/hd/0.png','pkg1/assets/hd/1.png']},
+    subpackages:{core:['pkg1'],loading:'eager',prefetch:false}
+  },undefined,loader);
+  host.pump(0);
+  await flush();
+  host.pump(1);
+  assert.equal(host.hdLayers.length,2);
+  assert.deepEqual(host.hdLayers.map(x=>x.layer).sort(),[0,1]);
+  assert.equal(app.stats().gpu.hdLoaded,2);
+  app.close();host.clean();
+  {
+    const bad=fixture({load:path=>path==='atlas.png'?pngHeader(512,512):pngHeader(16,8)});
+    bad.game.batch=new Float32Array([.5,.5,1,1,4098,0,1,0]); // layer out of range
+    const app2=await bad.run({backend:'webgpu',
+      hd:{width:16,height:8,files:['assets/hd/0.png','assets/hd/1.png']}});
+    assert.throws(()=>bad.host.pump(0),/Invalid Wang HD layer/);
+    assert.equal(app2.stats().closed,true);
+    bad.host.clean();
   }
 });

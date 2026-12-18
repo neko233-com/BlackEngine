@@ -109,7 +109,20 @@ function hdConfig(hd) {
   });
   return {width:hd.width,height:hd.height,files};
 }
-function gameConfig({platform,width,height,post=null,backend=platform==='wechat'?'auto':'webgpu',ui=null},audio={},hd=null,paths={}) {
+function normalizeSubpackageMeta(meta) {
+  check(meta && typeof meta==='object' && !Array.isArray(meta) &&
+    Object.keys(meta).length===3 &&
+    Object.prototype.hasOwnProperty.call(meta,'core') &&
+    Object.prototype.hasOwnProperty.call(meta,'loading') &&
+    Object.prototype.hasOwnProperty.call(meta,'prefetch'),'Invalid subpackage metadata');
+  check(Array.isArray(meta.core) && meta.core.length<=64 &&
+    meta.core.every((name,index)=>typeof name==='string' && /^pkg[1-9][0-9]?$/.test(name) &&
+      meta.core.indexOf(name)===index),'Invalid subpackage metadata');
+  check(meta.loading==='lazy' || meta.loading==='eager','Invalid subpackage metadata');
+  check(typeof meta.prefetch==='boolean','Invalid subpackage metadata');
+  return {core:[...meta.core],loading:meta.loading,prefetch:meta.prefetch};
+}
+function gameConfig({platform,width,height,post=null,backend=platform==='wechat'?'auto':'webgpu',ui=null},audio={},hd=null,paths={},subpackages=null) {
   const actualBackend=backend===null||backend===undefined ? (platform==='wechat'?'auto':'webgpu') : backend;
   check(actualBackend==='webgpu' || (platform==='wechat' && ['auto','webgl2'].includes(actualBackend)),
     'Unsupported mini-game host backend');
@@ -124,6 +137,7 @@ function gameConfig({platform,width,height,post=null,backend=platform==='wechat'
   const uiPolicy=normalizeUi(ui);
   if (uiPolicy !== null) config.ui=uiPolicy;
   if (hd!==null) config.hd=hdConfig(hd);
+  if (subpackages!==null && subpackages!==undefined) config.subpackages=normalizeSubpackageMeta(subpackages);
   return config;
 }
 
@@ -145,16 +159,68 @@ function boot(platform,config,layout={}) {
     'const config='+JSON.stringify(config)+';',
   ];
   if (!packages.length) {
+    check(config.subpackages===undefined,'Unexpected subpackage metadata');
     lines.push("Promise.resolve().then(()=>require('./gameplay.js')())");
   } else {
+    check(config.subpackages,'Missing subpackage metadata');
     for (const name of packages) check(typeof name==='string' && /^pkg[1-9][0-9]?$/.test(name),'Invalid subpackage name');
-    lines.push('function loadPackage(name){return new Promise((resolve,reject)=>{');
-    lines.push("  if (typeof "+api+".loadSubpackage!=='function') { resolve(); return; }");
-    lines.push('  '+api+'.loadSubpackage({name,success:resolve,fail:reject});');
-    lines.push('});}');
-    lines.push('Promise.resolve()');
-    for (const name of packages) lines.push("  .then(()=>loadPackage('"+name+"'))");
+    const meta=normalizeSubpackageMeta(config.subpackages);
+    for (const name of meta.core) check(packages.includes(name),'Core subpackage is not declared');
+    const initial=meta.loading==='eager' ? packages : meta.core;
+    lines.push('function createLoader(names){');
+    lines.push('  const state=Object.create(null),done=Object.create(null);');
+    lines.push('  if (names.length && typeof '+api+".showLoading==='function') { try {"+api+".showLoading({title:'加载中',mask:true});} catch(error){} }");
+    lines.push('  let hidden=false;');
+    lines.push('  function hide(){ if (hidden) return; hidden=true; if (typeof '+api+".hideLoading==='function') { try {"+api+'.hideLoading();} catch(error){} } }');
+    lines.push('  function load(name){');
+    lines.push("    if (names.indexOf(name)<0) return Promise.reject(Error('Unknown subpackage: '+name));");
+    lines.push('    if (state[name]) return state[name];');
+    lines.push('    state[name]=new Promise(function(resolve,reject){');
+    lines.push("      if (typeof "+api+".loadSubpackage!=='function') { done[name]=true; resolve(); return; }");
+    lines.push('      let attempts=0,settled=false;');
+    lines.push('      function attempt(){');
+    lines.push('        attempts++; let pending=true;');
+    lines.push('        try {');
+    lines.push('          '+api+'.loadSubpackage({name:name,success:function(){ if (settled) return; settled=true; done[name]=true; resolve(); },fail:function(error){ if (!pending||settled) return; pending=false; if (attempts<2) { attempt(); return; } settled=true; reject(Error(\'Cannot load subpackage \'+name+\': \'+String(error&&(error.errMsg||error)||\'failed\'))); }});');
+    lines.push('        } catch(error) {');
+    lines.push('          if (!pending||settled) return; pending=false; if (attempts<2) { attempt(); return; } settled=true; reject(error);');
+    lines.push('        }');
+    lines.push('      }');
+    lines.push('      attempt();');
+    lines.push('    });');
+    lines.push('    state[name].catch(function(){ delete state[name]; });');
+    lines.push('    return state[name];');
+    lines.push('  }');
+    lines.push('  load.load=load;');
+    lines.push('  load.packages=names.slice();');
+    lines.push('  load.loaded=function(){ return names.filter(function(name){ return !!done[name]; }); };');
+    lines.push('  load.isLoaded=function(name){ return !!done[name]; };');
+    lines.push('  load.hide=hide;');
+    lines.push('  load.prefetch=function(concurrency){');
+    lines.push('    const queue=names.filter(function(name){ return !state[name]; });');
+    lines.push('    const count=Math.max(1,Math.min(concurrency||2,queue.length));');
+    lines.push('    function worker(){ const name=queue.shift(); if (!name) return Promise.resolve();');
+    lines.push('      return load(name).catch(function(){ return undefined; }).then(worker); }');
+    lines.push('    const workers=[]; for (let i=0;i<count;i++) workers.push(worker());');
+    lines.push('    return Promise.all(workers);');
+    lines.push('  };');
+    lines.push('  return load;');
+    lines.push('}');
+    lines.push('const loader=createLoader('+JSON.stringify(packages)+');');
+    lines.push('Promise.all('+JSON.stringify(initial)+'.map(function(name){ return loader.load(name); }))');
     lines.push("  .then(()=>Promise.resolve().then(()=>require('./"+gameplay+"')()))");
+    lines.push("  .then(game=>require('./runtime.js').start("+api+",game,config"+fallback+",loader))");
+    lines.push("  .then(session=>{GameGlobal.BlackEngine=session;})");
+    lines.push("  .catch(error=>{");
+    lines.push("    loader.hide();");
+    lines.push("    const message=String(error);");
+    lines.push("    GameGlobal.BlackEngineError=message;");
+    lines.push("    console.error('BlackEngine startup failed',message);");
+    lines.push("    if (typeof "+api+".showModal==='function') "+api+".showModal({title:'BlackEngine',content:message,showCancel:false});");
+    lines.push("    throw error;");
+    lines.push("  });");
+    lines.push('');
+    return lines.join('\n');
   }
   lines.push(
     "  .then(game=>require('./runtime.js').start("+api+",game,config"+fallback+"))",
@@ -258,7 +324,18 @@ export function inspect(dir,platform) {
   const config=gameConfig({platform,width,height,post,backend,ui:parsed.ui},audio,
     hd===undefined ? null : hd,
     {atlas:parsed.atlas===undefined ? 'assets/sprites.png' : parsed.atlas,
-     atlasBytes:parsed.atlasBytes===undefined ? 'assets/sprites.bin' : parsed.atlasBytes});
+     atlasBytes:parsed.atlasBytes===undefined ? 'assets/sprites.bin' : parsed.atlasBytes},
+    parsed.subpackages);
+  if (!packages.length) {
+    check(parsed.subpackages===undefined,'Unexpected subpackage metadata');
+  } else {
+    check(config.subpackages,'Missing subpackage metadata');
+    const corePaths=[config.atlas,config.atlasBytes,gameplayPath];
+    const coreDerived=packages.filter(name=>corePaths.some(path=>packageOf(path)===name));
+    check(config.subpackages.core.length===coreDerived.length &&
+      config.subpackages.core.every((name,index)=>name===coreDerived[index]),
+      'Invalid subpackage core list');
+  }
   check(entry===boot(platform,config,{packages,gameplay:gameplayPath}),
     'Entry does not match host or resource references');
   const projectConfig=(projectMeta.libVersion!==undefined || projectMeta.setting!==undefined)
@@ -354,12 +431,34 @@ function measureFiles(files) {
   }
   return {bytes,mainBytes:bytes-subBytes,packageSizes};
 }
-function planSubpackages(entries,limits) {
+function planSubpackages(entries,limits,fixedBytes) {
   const movable=entries.filter(entry=>entry.movable);
   if (!movable.length) throw Error('No movable files for subpackages');
-  const sorted=[...movable].sort((a,b)=>b.data.length-a.data.length || a.path.localeCompare(b.path));
+  const mainLimit=limits.mainBytes-4096; // reserve room for package metadata and boot code growth
+  const totalMovable=movable.reduce((sum,entry)=>sum+entry.data.length,0);
+  const moved=[];
+  let mainBytes=fixedBytes+totalMovable;
+  // Optional assets leave the main package first: core gameplay/atlas stay local
+  // until their own size makes that impossible.
+  for (const entry of movable.filter(entry=>entry.kind==='optional')) {
+    moved.push(entry);
+    mainBytes-=entry.data.length;
+  }
+  if (mainBytes>mainLimit) {
+    const core=movable.filter(entry=>entry.kind==='core')
+      .sort((a,b)=>b.data.length-a.data.length || a.path.localeCompare(b.path));
+    for (const entry of core) {
+      if (mainBytes<=mainLimit) break;
+      moved.push(entry);
+      mainBytes-=entry.data.length;
+    }
+  }
+  check(mainBytes<=mainLimit,
+    `Mini-game main package ${mib(mainBytes)} exceeds limit ${mib(limits.mainBytes)} even after moving all movable resources`);
+  const sorted=[...moved].sort((a,b)=>b.data.length-a.data.length || a.path.localeCompare(b.path));
   const binned=[];
   const placement={};
+  const corePackages=new Set();
   for (const item of sorted) {
     check(item.data.length<=limits.packageBytes,
       `Mini-game file ${item.path} (${mib(item.data.length)}) exceeds subpackage limit ${mib(limits.packageBytes)}`);
@@ -372,8 +471,10 @@ function planSubpackages(entries,limits) {
     }
     bin.load+=item.data.length;
     placement[item.key]=bin.name+'/'+item.path;
+    if (item.kind==='core') corePackages.add(bin.name);
   }
-  return {placement,packages:binned.map(bin=>bin.name)};
+  return {placement,packages:binned.map(bin=>bin.name),
+    corePackages:binned.map(bin=>bin.name).filter(name=>corePackages.has(name))};
 }
 function checkPackageLimits(measured,limits,platform) {
   check(measured.bytes<=limits.totalBytes,
@@ -400,11 +501,11 @@ export function assemble(stage,dir) {
   if (existsSync(hdStage) && opts.hd===false) throw Error('HD layer pack conflicts with disabled hd setting');
   const entries=[];
   const atlas=read(join(stage,'atlas.betex'));
-  entries.push({key:'atlas',path:'assets/sprites.png',data:encodeAtlas(atlas),movable:true});
-  entries.push({key:'atlasBytes',path:'assets/sprites.bin',data:Buffer.from(atlas.subarray(12)),movable:true});
+  entries.push({key:'atlas',path:'assets/sprites.png',data:encodeAtlas(atlas),movable:true,kind:'core'});
+  entries.push({key:'atlasBytes',path:'assets/sprites.bin',data:Buffer.from(atlas.subarray(12)),movable:true,kind:'core'});
   entries.push({key:'scene',path:'assets/main.scene.json',data:read(join(stage,'main.scene')),movable:false});
   entries.push({key:'gameplay',path:'gameplay.js',
-    data:Buffer.from(factory(utf8.decode(read(join(stage,'gameplay.js'))))),movable:true});
+    data:Buffer.from(factory(utf8.decode(read(join(stage,'gameplay.js'))))),movable:true,kind:'core'});
   const audioKeys=[];
   const bank=join(stage,'audio.beaudio');
   if (existsSync(bank)) {
@@ -414,7 +515,7 @@ export function assemble(stage,dir) {
       const length=clip.left.length*4;
       const key='audio:'+clip.id;
       entries.push({key,path:'assets/'+clip.id+'.wav',
-        data:Buffer.concat([waveHeader(length),raw.subarray(offset+8,offset+8+length)]),movable:true});
+        data:Buffer.concat([waveHeader(length),raw.subarray(offset+8,offset+8+length)]),movable:true,kind:'optional'});
       audioKeys.push({id:clip.id,key});
       offset+=8+length;
     }
@@ -439,7 +540,7 @@ export function assemble(stage,dir) {
         check(dims.width===manifest.width && dims.height===manifest.height,'HD layer dimensions mismatch: '+name);
       }
       const key='hd:'+i;
-      entries.push({key,path:'assets/hd/'+i+name.slice(name.indexOf('.')),data:bytes,movable:true});
+      entries.push({key,path:'assets/hd/'+i+name.slice(name.indexOf('.')),data:bytes,movable:true,kind:'optional'});
       keys.push(key);
     }
     hdBase={width:manifest.width,height:manifest.height,keys};
@@ -454,12 +555,13 @@ export function assemble(stage,dir) {
     entryPaths.add(entry.path);
   }
   const byKey=new Map(entries.map(entry=>[entry.key,entry]));
-  function realize(placement,packages) {
+  function realize(placement,packages,corePackages) {
     const pathOf=key=>placement[key] || byKey.get(key).path;
     const audio={};
     for (const item of audioKeys) audio[item.id]=pathOf(item.key);
     const hd=hdBase ? {width:hdBase.width,height:hdBase.height,files:hdBase.keys.map(pathOf)} : null;
-    const config=gameConfig(opts,audio,hd,{atlas:pathOf('atlas'),atlasBytes:pathOf('atlasBytes')});
+    const subMeta=packages.length ? {core:corePackages,loading:plan.loading,prefetch:plan.prefetch} : null;
+    const config=gameConfig(opts,audio,hd,{atlas:pathOf('atlas'),atlasBytes:pathOf('atlasBytes')},subMeta);
     const {project,game}=options({...opts,packages});
     const files=new Map();
     const add=(path,data)=>{
@@ -473,7 +575,7 @@ export function assemble(stage,dir) {
     return files;
   }
   let packages=[];
-  let files=realize({},packages);
+  let files=realize({},packages,[]);
   let measured=measureFiles(files);
   check(measured.bytes<=budget,'Mini-game export exceeds 16 MiB raw budget');
   check(measured.bytes<=plan.totalBytes,
@@ -482,9 +584,10 @@ export function assemble(stage,dir) {
     if (plan.mode==='off' || !entries.some(entry=>entry.movable)) {
       throw Error(`Mini-game main package ${mib(measured.mainBytes)} exceeds limit ${mib(plan.mainBytes)}; enable subpackages or raise mainLimitMB`);
     }
-    const planned=planSubpackages(entries,plan);
+    const fixedBytes=measured.mainBytes-entries.reduce((sum,entry)=>sum+entry.data.length,0);
+    const planned=planSubpackages(entries,plan,fixedBytes);
     packages=planned.packages;
-    files=realize(planned.placement,packages);
+    files=realize(planned.placement,packages,planned.corePackages);
     measured=measureFiles(files);
     check(measured.bytes<=budget,'Mini-game export exceeds 16 MiB raw budget');
     checkPackageLimits(measured,plan,platform);

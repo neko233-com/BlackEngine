@@ -29,7 +29,7 @@ pwsh -NoProfile -File tools/mini-game.ps1 -Project "$pwd/build/island" -Platform
 | `projectConfig` | 仅微信 | `libVersion`（字母数字点线，1..32 位）与 `setting` 布尔白名单：`es6`（默认 false）、`enhance`、`postcss`、`minified`、`urlCheck`、`uglifyFileName`、`compileHotReLoad`、`uploadWithSourceMap`、`ignoreUploadUnusedFiles`、`checkInvalidKey`、`lazyloadPlaceholderEnable` |
 | `hd` | 两者 | 布尔值，默认 `true`；`false` 时跳过 `assets/hd/mini` 且不打包 HD 层 |
 | `ui` | 两者 | 运行时输入/触摸策略，写入 `game.js` 的 `config.ui` |
-| `subpackages` | 两者 | 分包策略：`"auto"`（默认）、`"off"`，或对象 `{mode:"auto"\|"off",mainLimitMB,totalLimitMB,packageLimitMB,maxPackages}`；不得高于平台硬限 |
+| `subpackages` | 两者 | 分包策略：`"auto"`（默认）、`"off"`，或对象 `{mode:"auto"\|"off",loading:"lazy"\|"eager",prefetch:boolean,mainLimitMB,totalLimitMB,packageLimitMB,maxPackages}`；不得高于平台硬限 |
 
 `ui` 当前支持 `input: "touch"` 与 `touch` 策略：`tap`（轻点映射确认键 J）、`drag`（按住拖动映射方向键）、`menu`（右上角保留 G 菜单）、`choice`（`thirds` 按屏幕左中右映射 J/K/L，或 `off` 关闭）、`zones`（1..8 个归一化触控区域 `{key,x,y,w,h,label?}`，坐标 0..1 且不越界）。`key` 取 `J/K/L/G/U` 或 `left/right/up/down`；命中区域时按下并保持对应键位，结束释放，不触发普通轻点。多指可同时按住多个区域。
 
@@ -42,7 +42,7 @@ pwsh -NoProfile -File tools/mini-game.ps1 -Project "$pwd/build/island" -Platform
     "showStatusBar": false,
     "resizable": false,
     "hd": true,
-    "subpackages": "auto",
+    "subpackages": { "mode": "auto", "loading": "lazy", "prefetch": true },
     "ui": {
       "input": "touch",
       "touch": {
@@ -67,15 +67,18 @@ pwsh -NoProfile -File tools/mini-game.ps1 -Project "$pwd/build/island" -Platform
 
 `zones` 坐标相对实际绘制视口（已扣除黑边）；右上角 `u >= 0.86 && v <= 0.14` 在 `menu: true` 时优先作为 G 菜单。`inspect` 会逐字节重建 `project.config.json`、`game.json` 与入口配置，任何未支持的手写键都会被视为包配置不匹配。
 
-## 分包（普通分包）
+## 分包（普通分包，按需加载）
 
-微信小游戏限制主包 ≤ 4 MB、总包 ≤ 30 MB；抖音主包 ≤ 4 MB、总包 ≤ 20 MB。`subpackages` 默认 `"auto"`：
+微信小游戏限制主包 ≤ 4 MB、总包 ≤ 30 MB；抖音主包 ≤ 4 MB、总包 ≤ 20 MB。`subpackages` 默认 `{mode:"auto",loading:"lazy",prefetch:true}`：
 
 - 主包不超过限制时保持旧的单包布局，不生成分包。
-- 主包超限且 `mode: "auto"` 时，导出器把可移动资源（图集、音效、HD 层、`gameplay.js`）按大小降序 FFD 装箱到 `pkg1..pkgN`，默认每包目标 4 MB；不超过配置的 `mainLimitMB` / `totalLimitMB` / `packageLimitMB` / `maxPackages`，也不得超过平台硬限（微信 4/30/30，抖音 4/20/20，包数上限 64，默认 16）。
-- 产物在 `game.json` 写入 `subpackages: [{name:"pkgN",root:"pkgN/"}]`；入口 `config` 的 `atlas`、`atlasBytes`、`audio[id]`、`hd.files` 与 `gameplay` 路径同步改写为 `pkgN/...`。`game.js` 启动时依次 `wx/tt.loadSubpackage({name})` 加载全部普通分包，再 `require` 分包内的 `gameplay.js` 并启动运行时；宿主缺少 `loadSubpackage` 时按本地整包兼容继续。
-- `mode: "off"` 且主包超限、总包超限、包数超限或单文件超过 `packageLimitMB` 时导出直接报错，不写产物。`inspect` 会解析 `game.json.subpackages`，校验入口路径前缀、文件树与各包/主包大小。
-- 尚未支持独立分包（`independent: true`）、按需/延迟加载、远程 CDN 资源与远程代码；当前启动时一次加载全部分包。微信代码包后缀白名单仍生效（HD 只用 PNG/JPEG）。
+- 主包超限且 `mode: "auto"` 时，先把可选资源（音效、HD 层）移出主包；如果主包仍超限，再按文件从大到小移出核心文件（`gameplay.js`、`atlasBytes`、`atlas`）。因此小图集、场景、运行时尽量留在主包，`gameplay.js` 单独进分包，避免把核心文件和可选资源混装。
+- 移出的文件按大小降序 FFD 装箱到 `pkg1..pkgN`，默认每包目标 4 MB；不超过配置的 `mainLimitMB` / `totalLimitMB` / `packageLimitMB` / `maxPackages`，也不得超过平台硬限（微信 4/30/30，抖音 4/20/20，包数上限 64，默认 16）。
+- 产物在 `game.json` 写入 `subpackages: [{name:"pkgN",root:"pkgN/"}]`；入口 `config` 的 `atlas`、`atlasBytes`、`audio[id]`、`hd.files` 与 `gameplay` 路径同步改写为 `pkgN/...`，并写入 `config.subpackages: {core:[包含 gameplay/atlas 的包],loading,prefetch}`。
+- `game.js` 自动生成加载器：带 `wx/tt.showLoading` 遮罩、`loadSubpackage` 失败重试 1 次、未知包拒绝、`hide()` 幂等；宿主没有 `loadSubpackage`（旧基础库整包兼容）时直接 resolve。`loading:"lazy"` 只先加载核心包再 `require` 分包内的 `gameplay.js`；`loading:"eager"` 先加载全部分包再启动。首帧真正绘制后才隐藏加载遮罩。
+- 运行时按需加载：启动只读主包/核心包里的图集；HD 层在首次用到的帧前按 `hd.files` 所属包 `loadSubpackage` 并上传，加载完成前不绘制缺层帧（不闪黑/不画错层），之后逐帧预热剩余层；音效在首次播放前加载所属包。`prefetch:false` 关闭首帧后的后台预取，完全按需；默认首帧后以并发 2 预取其余包。
+- `mode: "off"` 且主包超限、总包超限、包数超限或单文件超过 `packageLimitMB` 时导出直接报错，不写产物。`inspect` 会解析 `game.json.subpackages`，校验入口路径前缀、文件树、核心包列表与各包/主包大小。
+- 微信/抖音小游戏没有多入口页面，因此导出器仍是单入口普通分包；独立分包（`independent: true`）与远程 CDN 资源/远程代码不在本工具范围（需要独立启动页或额外域名、上传与缓存策略）。微信代码包后缀白名单仍生效（HD 只用 PNG/JPEG）。
 
 ## 微信开发者工具：检查与打开
 
@@ -114,9 +117,10 @@ pwsh -NoProfile -File tools/wechat-ide.ps1 -Export $pkg.output -Sha256 $pkg.sha2
 
 - 不直接打包 250 MB 原始 RGBA，也不使用 `.webp`：微信代码包后缀白名单不含 webp，且真机 `wx.createImage` 对本地 webp 解码不可靠，只用白名单内的 PNG/JPEG。
 - 导出时 `mini-game.ps1` 把 `assets/hd/mini/` 复制进包的 `assets/hd/`，`game.js` 的 `config.hd` 列出各层路径；若工程存在 `assets/hd/hd.bin` 却没有烘焙包，导出直接报错，不再生成缺图的黑屏包。
-- 运行时协议与 WGL/GLES/Metal 一致：`tile >= 4096` 取第 `tile - 4096` 层，线性过滤另存一张 `TEXTURE_2D_ARRAY`（`hdMap`，WebGL2 `texImage3D` + 逐层 `texSubImage3D`；WebGPU `copyExternalImageToTexture` 写数组层），最多 64 层、单边 8..4096。没有 HD 包时绑定 1×1 白色占位层，着色器与旧包不变。
-- 导出预算仍为 16 MiB 原始总量；微信主包 4 MB / 总包 30 MB 限制由 `subpackages` 自动拆包处理，见上节。远程资源/独立分包不在当前范围。`GameGlobal.BlackEngine.stats().gpu.hdLayers` 为实际载入的 HD 层数。
-- 仅支持符合引擎受信任 gameplay 源码扫描约束的项目，使用固定本地导入和可选的项目内 Framework233 副本。不支持 3D、GLB、启用的粒子发射器或平台支付；分包仅支持普通分包（不支持独立分包、按需加载）。原始导出总量不得超过 16 MiB，这是本工具的保守预算，不等同于平台压缩后限额。
+- 运行时协议与 WGL/GLES/Metal 一致：`tile >= 4096` 取第 `tile - 4096` 层，线性过滤另存一张 `TEXTURE_2D_ARRAY`（`hdMap`，WebGL2 `texImage3D` 先分配空层 + 按需 `texSubImage3D`；WebGPU 按需 `copyExternalImageToTexture`/`writeTexture` 写数组层），最多 64 层、单边 8..4096。没有 HD 包时绑定 1×1 白色占位层，着色器与旧包不变。
+- 微信 WebGL2 渲染兜底：精灵/粒子顶点着色器不再对常量数组做动态下标，HD 采样用 `textureLod(...,0.0)`；HD 层或图集直接用 `Image` 上传失败时，自动用 2D 离屏 Canvas `drawImage`+`getImageData` 解码为 RGBA 字节再上传（`wx.createOffscreenCanvas`，缺失时回退离屏 `createCanvas`）；窗口信息读取 `getWindowInfo` 失败回退 `getSystemInfoSync`；加载期间显示原生 `showLoading` 并在首帧后隐藏。
+- 导出预算仍为 16 MiB 原始总量；微信主包 4 MB / 总包 30 MB 限制由 `subpackages` 自动拆包处理，见上节。`GameGlobal.BlackEngine.stats()` 新增 `packages`（已加载/全部包）、`gpu.hdLoaded`（已上传 HD 层数）；`gpu.hdLayers` 为配置的 HD 总层数。
+- 仅支持符合引擎受信任 gameplay 源码扫描约束的项目，使用固定本地导入和可选的项目内 Framework233 副本。不支持 3D、GLB、启用的粒子发射器或平台支付；分包仅支持单入口普通分包（不支持独立分包、远程 CDN）。原始导出总量不得超过 16 MiB，这是本工具的保守预算，不等同于平台压缩后限额。
 - 只发布固定目录和文件，拒绝链接、非法路径与意外加载器。导出工程中包含生成代码和场景数据，不要把私钥、口令等写入游戏逻辑和场景。
 
 ## 验证
@@ -124,6 +128,8 @@ pwsh -NoProfile -File tools/wechat-ide.ps1 -Export $pkg.output -Sha256 $pkg.sha2
 ```powershell
 node --test minigame/tests/settings.test.mjs minigame/tests/package.test.mjs minigame/tests/runtime.test.mjs
 pwsh -NoProfile -File tools/test-mini-game.ps1
+# 本机 wang CLI 缺少 --emit-cpp 时，先跑三套 Node 测试（当前 70/70 PASS）：
+node --test minigame/tests/settings.test.mjs minigame/tests/package.test.mjs minigame/tests/runtime.test.mjs
 # $results 为上一条生成的 build/mini-games/<id>/results.json
 node minigame/tests/verify-post.mjs $results
 node minigame/package.mjs --inspect <输出目录> wechat

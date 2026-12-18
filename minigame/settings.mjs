@@ -243,20 +243,28 @@ function normalizeProjectConfig(value) {
 export function normalizeSubpackages(value, platform) {
   if (!PLATFORMS.includes(platform)) throw Error('Unknown mini-game platform');
   const hard = PLATFORM_LIMITS[platform];
-  if (value === undefined || value === null) return {mode: 'auto'};
+  if (value === undefined || value === null) return {mode: 'auto', loading: 'lazy', prefetch: true};
   let raw;
   if (typeof value === 'string') raw = {mode: value};
   else if (plain(value)) raw = value;
   else throw Error('Invalid subpackages setting');
   if (!Object.keys(raw).length) throw Error('Invalid subpackages setting');
-  const allowed = ['mode', 'mainLimitMB', 'totalLimitMB', 'packageLimitMB', 'maxPackages'];
+  const allowed = ['mode', 'loading', 'prefetch', 'mainLimitMB', 'totalLimitMB', 'packageLimitMB', 'maxPackages'];
   for (const key of Object.keys(raw)) {
     if (!allowed.includes(key)) throw Error('Unknown subpackages setting: ' + key);
   }
-  const out = {mode: 'auto'};
+  const out = {mode: 'auto', loading: 'lazy', prefetch: true};
   if (own(raw, 'mode')) {
     if (raw.mode !== 'auto' && raw.mode !== 'off') throw Error('Invalid subpackages.mode');
     out.mode = raw.mode;
+  }
+  if (own(raw, 'loading')) {
+    if (raw.loading !== 'lazy' && raw.loading !== 'eager') throw Error('Invalid subpackages.loading');
+    out.loading = raw.loading;
+  }
+  if (own(raw, 'prefetch')) {
+    if (typeof raw.prefetch !== 'boolean') throw Error('Invalid subpackages.prefetch');
+    out.prefetch = raw.prefetch;
   }
   for (const [key, hardMax] of [['mainLimitMB', hard.mainMB], ['totalLimitMB', hard.totalMB], ['packageLimitMB', hard.packageMB]]) {
     if (!own(raw, key)) continue;
@@ -280,12 +288,14 @@ export function subpackagePlanLimits(policy, platform) {
   if (!PLATFORMS.includes(platform)) throw Error('Unknown mini-game platform');
   const hard = PLATFORM_LIMITS[platform];
   const normalized = policy === undefined || policy === null
-    ? {mode: 'auto'}
+    ? {mode: 'auto', loading: 'lazy', prefetch: true}
     : normalizeSubpackages(policy, platform);
   const totalMB = normalized.totalLimitMB ?? hard.totalMB;
   const packageMB = normalized.packageLimitMB ?? Math.min(hard.defaultPackageMB, totalMB);
   return {
     mode: normalized.mode,
+    loading: normalized.loading,
+    prefetch: normalized.prefetch,
     mainBytes: Math.floor((normalized.mainLimitMB ?? hard.mainMB) * 1024 * 1024),
     totalBytes: Math.floor(totalMB * 1024 * 1024),
     packageBytes: Math.floor(packageMB * 1024 * 1024),
@@ -308,7 +318,8 @@ function defaultProfile() {
   return {
     appid: null, title: null, backend: null, orientation: null,
     showStatusBar: null, resizable: null, networkTimeout: null,
-    projectConfig: null, ui: null, hd: true, subpackages: {mode: 'auto'}
+    projectConfig: null, ui: null, hd: true,
+    subpackages: {mode: 'auto', loading: 'lazy', prefetch: true}
   };
 }
 

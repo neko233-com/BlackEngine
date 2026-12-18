@@ -4,6 +4,10 @@ const {validatePost}=require('./post.js');
 
 // The package entry supplies wx or tt and a ready, local Wang module.
 // No browser globals, downloaded code, hidden canvas or synthetic gameplay.
+function pkgOf(path) {
+  const match=typeof path==='string' ? /^(pkg[1-9][0-9]?)\//.exec(path) : null;
+  return match ? match[1] : null;
+}
 function loadImage(api,path,width,height,label) {
   return new Promise((resolve,reject)=>{
     const image=api.createImage();
@@ -21,6 +25,23 @@ function loadImage(api,path,width,height,label) {
     }
     image.src=path;
   });
+}
+function decodeImagePixels(api,image,width,height) {
+  let canvas;
+  if (typeof api.createOffscreenCanvas==='function')
+    canvas=api.createOffscreenCanvas({type:'2d',width,height});
+  else if (typeof api.createCanvas==='function')
+    canvas=api.createCanvas();
+  if (!canvas || typeof canvas.getContext!=='function') throw Error('Mini-game 2D canvas unavailable');
+  canvas.width=width; canvas.height=height;
+  const ctx=canvas.getContext('2d');
+  if (!ctx || typeof ctx.drawImage!=='function' || typeof ctx.getImageData!=='function')
+    throw Error('Mini-game 2D canvas context unavailable');
+  if (typeof ctx.clearRect==='function') ctx.clearRect(0,0,width,height);
+  ctx.drawImage(image,0,0,width,height);
+  const data=ctx.getImageData(0,0,width,height).data;
+  if (!data || data.length!==width*height*4) throw Error('Invalid 2D image readback');
+  return new Uint8Array(data.buffer.slice(data.byteOffset,data.byteOffset+data.byteLength));
 }
 
 function loadAtlas(api,path) {
@@ -67,31 +88,44 @@ function readAtlas(api,config) {
   });
 }
 
-function sounds(api,bank) {
+function sounds(api,bank,loader) {
   const voices=new Map();
-  let played=0,failed=0;
+  let played=0,failed=0,disposed=false;
   function report(error) {
     failed++;
     console.warn('Mini-game audio:',error && (error.errMsg || error.message || error));
   }
+  function playNow(id,path) {
+    if (disposed) return;
+    try {
+      let voice=voices.get(id);
+      if (!voice) {
+        voice=api.createInnerAudioContext();
+        voices.set(id,voice);
+        if (voice.onError) voice.onError(report);
+        voice.src=path;
+      } else voice.stop();
+      voice.play(); played++;
+    } catch (error) { report(error); }
+  }
   return {
     play(id) {
       if (!bank || !bank[id]) return;
-      try {
-        let voice=voices.get(id);
-        if (!voice) {
-          voice=api.createInnerAudioContext();
-          voices.set(id,voice);
-          if (voice.onError) voice.onError(report);
-          voice.src=bank[id];
-        } else voice.stop();
-        voice.play(); played++;
-      } catch (error) { report(error); }
+      const path=bank[id], pkg=pkgOf(path);
+      if (!pkg || !loader || typeof loader.load!=='function' ||
+          (typeof loader.isLoaded==='function' && loader.isLoaded(pkg))) {
+        playNow(id,path);
+        return;
+      }
+      let pending;
+      try { pending=loader.load(pkg); } catch (error) { report(error); return; }
+      Promise.resolve(pending).then(()=>playNow(id,path),report);
     },
     stop() {
       voices.forEach(voice=>{try {voice.stop();} catch(error) {report(error);}});
     },
     close() {
+      disposed=true;
       voices.forEach(voice=>{try {voice.destroy();} catch(error) {report(error);}});
       voices.clear();
     },
@@ -101,15 +135,24 @@ function sounds(api,bank) {
 
 // The shared browser renderer owns all GL objects. Keep only a reusable
 // descriptor here, never a view of a Wang heap between frames.
-function spriteGL(createWebGL2,canvas,image,width,height,stop,volume,hd) {
+async function spriteGL(createWebGL2,canvas,image,width,height,stop,volume,hd,decodePixels) {
   let lost=false,draws=0,uploads=0;
   const gl=createWebGL2(canvas,true,error=>{lost=true;stop(error);},volume);
   try {
-    const atlas={width:512,height:512,layers:1};
-    if (ArrayBuffer.isView(image)) atlas.pixels=image;
-    else atlas.image=image;
-    const detail=gl.uploadTexture(atlas);
-    const layers=hd ? gl.uploadArray({width:hd.width,height:hd.height,layers:hd.layers,images:hd.images}) : null;
+    let detail;
+    try {
+      const atlas={width:512,height:512,layers:1};
+      if (ArrayBuffer.isView(image)) atlas.pixels=image;
+      else atlas.image=image;
+      detail=gl.uploadTexture(atlas);
+    } catch (error) {
+      if (ArrayBuffer.isView(image) || typeof decodePixels!=='function') throw error;
+      let pixels;
+      try { pixels=decodePixels(image,512,512); }
+      catch (decodeError) { throw Error(String(error)+'; decode fallback failed: '+String(decodeError)); }
+      detail=gl.uploadTexture({width:512,height:512,layers:1,pixels});
+    }
+    const layers=hd ? gl.createArrayTexture({width:hd.width,height:hd.height,layers:hd.files.length}) : null;
     const frame={width,height,detail,hd:layers,view:null,batch:null,start:0,count:0};
     return {
       resize(info) {
@@ -128,9 +171,14 @@ function spriteGL(createWebGL2,canvas,image,width,height,stop,volume,hd) {
         if (refresh) uploads++;
         draws++;
       },
+      setHdLayer(index,source) {
+        if (!layers) throw Error('No HD layer table');
+        layers.setLayer(index,source);
+      },
       close(){gl.destroy();},
       stats(){return {backend:'webgl2',source:'canvas.getContext',draws,uploads,lost,
-        postDraws:volume && volume.enabled ? draws : 0,hdLayers:hd ? hd.layers : 0};}
+        postDraws:volume && volume.enabled ? draws : 0,
+        hdLayers:hd ? hd.files.length : 0,hdLoaded:layers ? layers.loaded() : 0};}
     };
   } catch (error) { gl.destroy(); throw error; }
 }
@@ -175,7 +223,7 @@ function validateUi(ui) {
   return Object.freeze(out);
 }
 
-async function start(api,game,config,createWebGL2) {
+async function start(api,game,config,createWebGL2,loader) {
   const {width,height}=config;
   const requested=config.backend===undefined ? 'webgpu' : config.backend;
   if (requested!=='webgpu' && (!(requested==='auto' || requested==='webgl2') || typeof createWebGL2!=='function'))
@@ -183,18 +231,99 @@ async function start(api,game,config,createWebGL2) {
   const volume=config.post==null ? null : validatePost(config.post);
   const hdTable=validateHd(config.hd);
   const policy=validateUi(config.ui);
+  const subMeta=config.subpackages===undefined || config.subpackages===null ? null : config.subpackages;
+  if (subMeta!==null) {
+    if (typeof subMeta!=='object' || Array.isArray(subMeta) || Object.keys(subMeta).length!==3 ||
+        !Array.isArray(subMeta.core) || subMeta.core.length>64 ||
+        !subMeta.core.every(name=>typeof name==='string' && /^pkg[1-9][0-9]?$/.test(name)) ||
+        (subMeta.loading!=='lazy' && subMeta.loading!=='eager') ||
+        typeof subMeta.prefetch!=='boolean') throw Error('Invalid subpackage metadata');
+  }
+  if (loader!==undefined && loader!==null &&
+      (typeof loader.load!=='function' || !Array.isArray(loader.packages)))
+    throw Error('Invalid subpackage loader');
   if (![width,height].every(n=>Number.isInteger(n) && n>0 && n<=65536))
     throw Error('Invalid game design resolution');
   if (game._BEParticlesMode!==undefined) throw Error('Mini-game particle rendering is unavailable');
   for (const method of ['_BEGameInit','_BEGameCreate','_BEGameFrame','_BEGameSprites','_BEGameDestroy','_malloc','_free'])
     if (typeof game[method]!=='function') throw Error('Missing Wang sprite ABI: '+method);
 
-  const audio=sounds(api,config.audio), pose=new Float32Array(68);
+  const audio=sounds(api,config.audio,loader), pose=new Float32Array(68);
   const removals=[];
   let hidden=false,closed=false,ready=false,instance=0,ptr=0,renderer,view;
   let request=null,last,carry=0,frames=0,count=0,buttons=0,drag,held=0,pending=0;
-  let zoneTouches=new Map(),zoneHeld=0;
+  let zoneTouches=new Map(),zoneHeld=0,firstDrawn=false;
   let failure='',backend='webgpu',fallbackReason='';
+  const hdLoaded=new Set();
+  const hdState=hdTable ? {width:hdTable.width,height:hdTable.height,files:hdTable.files,
+    pending:new Map(),warm:new Set()} : null;
+  let hdUploadChain=Promise.resolve();
+  function hideLoading() {
+    if (loader && typeof loader.hide==='function') { try { loader.hide(); } catch (error) {} }
+  }
+  function ensurePackage(path) {
+    const name=pkgOf(path);
+    if (!name || !loader) return Promise.resolve();
+    return loader.load(name);
+  }
+  function ensureHdLayer(index) {
+    if (!hdState) return Promise.reject(Error('No HD layer table'));
+    if (hdLoaded.has(index)) return Promise.resolve();
+    if (hdState.pending.has(index)) return hdState.pending.get(index);
+    const task=(async()=>{
+      const path=hdState.files[index];
+      await ensurePackage(path);
+      const image=await loadImage(api,path,hdState.width,hdState.height,'HD layer');
+      await uploadHdLayer(index,image);
+      hdLoaded.add(index);
+    })().then(value=>{
+      hdState.pending.delete(index);
+      return value;
+    },error=>{
+      hdState.pending.delete(index);
+      throw error;
+    });
+    hdState.pending.set(index,task);
+    return task;
+  }
+  function uploadHdLayer(index,image) {
+    const run=hdUploadChain.then(async()=>{
+      if (closed) throw Error('Mini-game closed');
+      try {
+        await renderer.setHdLayer(index,{image});
+      } catch (error) {
+        let pixels;
+        try { pixels=decodeImagePixels(api,image,hdState.width,hdState.height); }
+        catch (decodeError) {
+          throw Error('HD layer upload failed: '+String(error)+'; '+String(decodeError));
+        }
+        await renderer.setHdLayer(index,{pixels});
+      }
+    });
+    hdUploadChain=run.then(()=>{},()=>{});
+    return run;
+  }
+  function missingHdLayers(heap,base,count) {
+    const missing=[];
+    for (let i=0;i<count;i++) {
+      const tile=heap[base+i*8+4];
+      if (!Number.isFinite(tile) || tile<0 || tile>4096+63) throw Error('Invalid Wang sprite tile');
+      if (tile<4096) continue;
+      const layer=tile-4096;
+      if (!Number.isInteger(layer) || layer>=hdState.files.length) throw Error('Invalid Wang HD layer');
+      if (!hdLoaded.has(layer) && !missing.includes(layer)) missing.push(layer);
+    }
+    return missing;
+  }
+  function warmNextHd() {
+    if (!hdState || (subMeta && subMeta.prefetch===false)) return;
+    for (let i=0;i<hdState.files.length;i++) {
+      if (hdLoaded.has(i) || hdState.pending.has(i) || hdState.warm.has(i)) continue;
+      hdState.warm.add(i);
+      ensureHdLayer(i).catch(()=>{});
+      return;
+    }
+  }
   function listen(name,fn) {
     const off='off'+name,on='on'+name;
     if (typeof api[on]!=='function' || typeof api[off]!=='function')
@@ -204,7 +333,12 @@ async function start(api,game,config,createWebGL2) {
   }
   function resetInput() { drag=null; held=pending=buttons=0; zoneTouches.clear(); zoneHeld=0; }
   function zoneMask() { let mask=0; for (const zone of zoneTouches.values()) mask|=zone.bit; return mask; }
-  function windowInfo() { return api.getWindowInfo ? api.getWindowInfo() : api.getSystemInfoSync(); }
+  function windowInfo() {
+    if (typeof api.getWindowInfo==='function') {
+      try { const info=api.getWindowInfo(); if (info) return info; } catch (error) {}
+    }
+    return api.getSystemInfoSync();
+  }
   function resize() {
     if (!renderer || closed) return;
     try {
@@ -231,6 +365,7 @@ async function start(api,game,config,createWebGL2) {
   function close() {
     if (closed) return;
     closed=true;
+    hideLoading();
     pause();
     while (removals.length) removals.pop()();
     audio.close();
@@ -241,7 +376,8 @@ async function start(api,game,config,createWebGL2) {
   function stats() {
     return {backend,requested,fallbackReason,gpu:renderer?renderer.stats():null,
       frames,buttons,hidden,closed,failure,sprites:count,pose:Array.from(pose.subarray(0,19)),
-      viewport:Object.assign({},view),audio:audio.stats()};
+      viewport:Object.assign({},view),audio:audio.stats(),
+      packages:loader?{loaded:(typeof loader.loaded==='function'?loader.loaded():[]),total:loader.packages.slice()}:null};
   }
   function touch(event,phase) {
     if (hidden || !ready || closed) return;
@@ -303,6 +439,12 @@ async function start(api,game,config,createWebGL2) {
     if (!heap || ptr/4+68>heap.length) throw Error('Invalid Wang pose buffer');
     pose.set(heap.subarray(ptr/4,ptr/4+68));
   }
+  function frameFailed(error) {
+    if (closed) return;
+    failure=String(error);
+    try { close(); } catch (cleanupError) {}
+    console.error('BlackEngine frame stopped:',failure);
+  }
   function frame(now) {
     request=null;
     if (closed || hidden) return;
@@ -323,8 +465,26 @@ async function start(api,game,config,createWebGL2) {
         if (!Number.isInteger(count) || count<1 || count>1024 || ptr/4+count*8>game.HEAPF32.length)
           throw Error('Invalid Wang sprite batch');
       }
+      if (hdState && refresh) {
+        const missing=missingHdLayers(game.HEAPF32,ptr/4,count);
+        if (missing.length) {
+          last=undefined; carry=0; count=0;
+          Promise.all(missing.map(ensureHdLayer)).then(()=>{
+            if (!closed && !hidden) schedule();
+          },error=>frameFailed(error));
+          return;
+        }
+      }
       renderer.draw(game.HEAPF32,ptr/4,count,refresh);
       frames++;
+      if (!firstDrawn) {
+        firstDrawn=true;
+        hideLoading();
+        if (loader && (!subMeta || subMeta.prefetch!==false) && typeof loader.prefetch==='function') {
+          try { loader.prefetch(2); } catch (error) {}
+        }
+      }
+      warmNextHd();
       schedule();
     } catch (error) {
       failure=String(error); close(); throw error;
@@ -337,17 +497,20 @@ async function start(api,game,config,createWebGL2) {
     listen('TouchStart',e=>touch(e,'start')); listen('TouchMove',e=>touch(e,'move'));
     listen('TouchEnd',e=>touch(e,'end')); listen('TouchCancel',e=>touch(e,'cancel'));
     if (api.onWindowResize && api.offWindowResize) listen('WindowResize',resize);
+    await ensurePackage(config.atlasBytes || config.atlas);
+    if (config.atlasBytes && config.atlas !== config.atlasBytes) await ensurePackage(config.atlas);
     const image=await readAtlas(api,config);
-    const hd=hdTable ? await loadHd(api,hdTable) : null;
     function stop(error) {
       if (closed) return;
       failure=String(error);
       close();
       console.error('BlackEngine '+backend+' stopped:',failure);
     }
+    const decodePixels=(img,w,h)=>decodeImagePixels(api,img,w,h);
+    const hdMeta=hdTable ? {width:hdTable.width,height:hdTable.height,layers:hdTable.files.length} : null;
     if (requested!=='webgl2') {
       try {
-        renderer=await createRenderer(api,canvas,image,width,height,stop,volume,hd);
+        renderer=await createRenderer(api,canvas,image,width,height,stop,volume,hdMeta);
         if (closed) throw Error(failure || 'Mini-game closed during WebGPU startup');
         view=renderer.resize(windowInfo());
       } catch (error) {
@@ -361,7 +524,7 @@ async function start(api,game,config,createWebGL2) {
     if (!renderer) {
       backend='webgl2';
       try {
-        renderer=spriteGL(createWebGL2,canvas,image,width,height,stop,volume,hd);
+        renderer=await spriteGL(createWebGL2,canvas,image,width,height,stop,volume,hdTable,decodePixels);
         if (closed) {renderer.close();throw Error(failure || 'Mini-game closed during WebGL2 startup');}
         view=renderer.resize(windowInfo());
       } catch (error) {
