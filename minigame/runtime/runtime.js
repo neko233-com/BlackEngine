@@ -36,8 +36,8 @@ function validateHd(hd) {
       hd.files.length<1 || hd.files.length>64)
     throw Error('Invalid HD layer table');
   hd.files.forEach((file,index)=>{
-    if (typeof file!=='string' || !/^assets\/hd\/[0-9]+\.(png|jpg)$/.test(file) ||
-        file.split('/')[2].split('.')[0]!==String(index))
+    const match=typeof file==='string' ? /^(?:pkg[1-9][0-9]?\/)?assets\/hd\/([0-9]+)\.(png|jpg)$/.exec(file) : null;
+    if (!match || match[1]!==String(index))
       throw Error('Invalid HD layer path: '+file);
   });
   return hd;

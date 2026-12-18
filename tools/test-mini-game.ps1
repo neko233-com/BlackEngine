@@ -62,9 +62,10 @@ $sourceHash=(Get-FileHash -LiteralPath "$project/src/gameplay.wang").Hash
 $ids="$project/minigame.settings.json"
 foreach ($inputText in '{"wechat":"wrong"}','{"douyin":"wrong"}','{"unknown":"other"}','{"wechat":false}',
     '{"wechat":{"extra":1}}','{"wechat":{"ui":{"touch":{"zones":[{"key":"X","x":0,"y":0,"w":1,"h":1}]}}}}',
+    '{"wechat":{"subpackages":{"mainLimitMB":5}}}','{"wechat":{"subpackages":{"mode":"lazy"}}}',
     '{"wechat":"wx0123456789abcdef","wechat":"wx0123456789abcdef"}') {
     [IO.File]::WriteAllText($ids,$inputText)
-    Reject 'AppId|unexpected|Unknown|Duplicate|touch zone|GetString'
+    Reject 'AppId|unexpected|Unknown|Duplicate|touch zone|subpackages|GetString'
 }
 [IO.File]::WriteAllText($ids,('{}').PadRight(8193))
 Reject 'Oversize'
@@ -90,7 +91,7 @@ if ($IsWindows) {
     }
 }
 $wx=Check-Export wechat landscape
-[IO.File]::WriteAllText($ids,'{"wechat":{"showStatusBar":true,"resizable":false,"networkTimeout":{"request":10000},"ui":{"input":"touch","touch":{"choice":"off","zones":[{"key":"K","x":0.7,"y":0.7,"w":0.15,"h":0.2,"label":"返回"}]}},"projectConfig":{"libVersion":"3.8.10","setting":{"es6":false,"enhance":true,"minified":true}}},"douyin":{"showStatusBar":false}}')
+[IO.File]::WriteAllText($ids,'{"wechat":{"showStatusBar":true,"resizable":false,"networkTimeout":{"request":10000},"subpackages":"auto","ui":{"input":"touch","touch":{"choice":"off","zones":[{"key":"K","x":0.7,"y":0.7,"w":0.15,"h":0.2,"label":"返回"}]}},"projectConfig":{"libVersion":"3.8.10","setting":{"es6":false,"enhance":true,"minified":true}}},"douyin":{"showStatusBar":false}}')
 $wxProfile=Check-Export wechat landscape
 $config=Get-Content -LiteralPath "$($wxProfile.output)/project.config.json" -Raw | ConvertFrom-Json -AsHashtable
 $game=Get-Content -LiteralPath "$($wxProfile.output)/game.json" -Raw | ConvertFrom-Json

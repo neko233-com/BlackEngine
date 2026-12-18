@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {resolveProfile, buildPlatformFiles, MAX_SETTINGS_BYTES} from '../settings.mjs';
+import {resolveProfile, buildPlatformFiles, subpackagePlanLimits, platformHardLimits, MAX_SETTINGS_BYTES} from '../settings.mjs';
 
 const base = {title: '小岛 Game', width: 1920, height: 1080};
 const wxId = 'wx0123456789abcdef';
@@ -17,6 +17,7 @@ test('legacy string AppIds keep canonical output unchanged', () => {
   assert.equal(resolved.orientation, 'landscape');
   assert.equal(resolved.hd, true);
   assert.equal(resolved.ui, null);
+  assert.deepEqual(resolved.subpackages, {mode: 'auto'});
   const files = buildPlatformFiles({platform: 'wechat', title: base.title, width: 1920, height: 1080, appid: wxId});
   assert.deepEqual(files.project, {projectname: base.title, setting: {es6: false}, compileType: 'game', appid: wxId});
   assert.deepEqual(files.game, {deviceOrientation: 'landscape'});
@@ -68,17 +69,20 @@ test('rich platform profile canonicalizes every supported parameter', () => {
         zones: [{key: 'K', x: 0.7, y: 0.7, w: 0.15, h: 0.2, label: '返回'}]
       }
     },
-    hd: false
+    hd: false,
+    subpackages: {mode: 'auto'}
   });
-  const files = buildPlatformFiles({platform: 'wechat', ...resolved});
+  const files = buildPlatformFiles({platform: 'wechat', ...resolved, packages: ['pkg1', 'pkg2']});
   assert.deepEqual(Object.keys(files.project), ['projectname', 'setting', 'compileType', 'libVersion', 'appid']);
+  assert.deepEqual(files.game.subpackages, [{name: 'pkg1', root: 'pkg1/'}, {name: 'pkg2', root: 'pkg2/'}]);
   assert.deepEqual(Object.keys(files.project.setting), ['es6', 'enhance', 'minified']);
   assert.deepEqual(files.project.setting, {es6: true, enhance: true, minified: true});
   assert.deepEqual(files.game, {
     deviceOrientation: 'landscapeLeft',
     showStatusBar: true,
     resizable: false,
-    networkTimeout: {request: 10000, downloadFile: 20000}
+    networkTimeout: {request: 10000, downloadFile: 20000},
+    subpackages: [{name: 'pkg1', root: 'pkg1/'}, {name: 'pkg2', root: 'pkg2/'}]
   });
 });
 
@@ -139,6 +143,32 @@ test('ui touch policy validates input, flags, choices and zone geometry', () => 
   rejects('{"wechat":{"ui":{"touch":{"zones":[{"key":"K","x":0,"y":0,"w":1,"h":1,"label":""}]}}}}', 'wechat', base, /zone 0 label/);
   const nine = Array.from({length: 9}, () => ({key: 'K', x: 0, y: 0, w: 0.1, h: 0.1}));
   rejects(JSON.stringify({wechat: {ui: {touch: {zones: nine}}}}), 'wechat', base, /zones/);
+});
+
+test('subpackage policy validates platform limits and canonicalizes targets', () => {
+  assert.deepEqual(resolveProfile('{"wechat":{"subpackages":"off"}}', 'wechat', base).subpackages, {mode: 'off'});
+  assert.deepEqual(resolveProfile('{"wechat":{"subpackages":{"mainLimitMB":3,"totalLimitMB":25,"packageLimitMB":2,"maxPackages":8}}}', 'wechat', base).subpackages,
+    {mode: 'auto', mainLimitMB: 3, totalLimitMB: 25, packageLimitMB: 2, maxPackages: 8});
+  assert.equal(resolveProfile('{"douyin":{"subpackages":{"totalLimitMB":20}}}', 'douyin', base).subpackages.totalLimitMB, 20);
+  rejects('{"wechat":{"subpackages":{}}}', 'wechat', base, /subpackages/);
+  rejects('{"wechat":{"subpackages":{"mode":"manual"}}}', 'wechat', base, /subpackages\.mode/);
+  rejects('{"wechat":{"subpackages":{"extra":1}}}', 'wechat', base, /Unknown subpackages/);
+  rejects('{"wechat":{"subpackages":{"mainLimitMB":5}}}', 'wechat', base, /mainLimitMB.*limit/);
+  rejects('{"wechat":{"subpackages":{"totalLimitMB":31}}}', 'wechat', base, /totalLimitMB.*limit/);
+  rejects('{"douyin":{"subpackages":{"totalLimitMB":21}}}', 'douyin', base, /totalLimitMB.*limit/);
+  rejects('{"wechat":{"subpackages":{"packageLimitMB":31}}}', 'wechat', base, /packageLimitMB.*limit/);
+  rejects('{"wechat":{"subpackages":{"maxPackages":1}}}', 'wechat', base, /maxPackages/);
+  rejects('{"wechat":{"subpackages":{"maxPackages":65}}}', 'wechat', base, /maxPackages/);
+  rejects('{"wechat":{"subpackages":{"totalLimitMB":2,"mainLimitMB":3}}}', 'wechat', base, /mainLimitMB/);
+  rejects('{"wechat":{"subpackages":{"totalLimitMB":2,"mainLimitMB":1,"packageLimitMB":3}}}', 'wechat', base, /packageLimitMB/);
+  assert.equal(subpackagePlanLimits('auto', 'wechat').mainBytes, 4 * 1024 * 1024);
+  assert.equal(subpackagePlanLimits('auto', 'wechat').totalBytes, 30 * 1024 * 1024);
+  assert.equal(subpackagePlanLimits('auto', 'wechat').packageBytes, 4 * 1024 * 1024);
+  assert.equal(subpackagePlanLimits('auto', 'douyin').totalBytes, 20 * 1024 * 1024);
+  assert.equal(subpackagePlanLimits({mode: 'auto', mainLimitMB: 2, totalLimitMB: 10, packageLimitMB: 3, maxPackages: 8}, 'wechat').packageBytes, 3 * 1024 * 1024);
+  assert.equal(subpackagePlanLimits({mode: 'auto', mainLimitMB: 1, totalLimitMB: 2}, 'wechat').packageBytes, 2 * 1024 * 1024);
+  assert.equal(platformHardLimits('wechat').totalBytes, 30 * 1024 * 1024);
+  assert.equal(platformHardLimits('douyin').totalBytes, 20 * 1024 * 1024);
 });
 
 test('CLI overrides fail on conflict and win when the profile omits them', () => {

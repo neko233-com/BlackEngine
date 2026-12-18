@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {assemble, inspect} from '../package.mjs';
@@ -89,6 +89,76 @@ test('minimal export without ui keeps the original entry config shape', () => {
     assert.match(entry, /^const config=\{"width":1920,"height":1080,"backend":"auto".*\};$/m);
   } finally {
     rmSync(fixture.root, {recursive: true, force: true});
+  }
+});
+
+test('auto subpackages split oversized main package and rewrite paths/boot', () => {
+  const fixture = stageDir({subpackages: {mode: 'auto', mainLimitMB: 1, packageLimitMB: 2}});
+  try {
+    const summary = assemble(fixture.stage, fixture.out);
+    assert.equal(summary.subpackages, 1);
+    assert(summary.mainBytes < 1024 * 1024);
+    const game = JSON.parse(readFileSync(join(fixture.out, 'game.json'), 'utf8'));
+    assert.deepEqual(game.subpackages, [{name: 'pkg1', root: 'pkg1/'}]);
+    const entry = readFileSync(join(fixture.out, 'game.js'), 'utf8');
+    assert.match(entry, /loadSubpackage\(\{name,success:resolve,fail:reject\}\)/);
+    assert.match(entry, /\.then\(\(\)=>loadPackage\('pkg1'\)\)/);
+    assert.match(entry, /require\('\.\/pkg1\/gameplay\.js'\)/);
+    assert.equal(existsSync(join(fixture.out, 'gameplay.js')), false);
+    assert.equal(existsSync(join(fixture.out, 'pkg1', 'gameplay.js')), true);
+    assert.equal(existsSync(join(fixture.out, 'pkg1', 'assets', 'sprites.png')), true);
+    assert.equal(existsSync(join(fixture.out, 'pkg1', 'assets', 'sprites.bin')), true);
+    assert.equal(existsSync(join(fixture.out, 'assets', 'sprites.png')), false);
+    const line = entry.match(/^const config=(.+);$/m);
+    const config = JSON.parse(line[1]);
+    assert.equal(config.atlas, 'pkg1/assets/sprites.png');
+    assert.equal(config.atlasBytes, 'pkg1/assets/sprites.bin');
+    assert.deepEqual(inspect(fixture.out, 'wechat'), summary);
+  } finally {
+    rmSync(fixture.root, {recursive: true, force: true});
+  }
+});
+
+test('subpackage planner honors package limit, package count and mode off', () => {
+  {
+    const fixture = stageDir({subpackages: {mode: 'auto', mainLimitMB: 1, packageLimitMB: 1, maxPackages: 2}});
+    try {
+      const summary = assemble(fixture.stage, fixture.out);
+      assert.equal(summary.subpackages, 2);
+      const game = JSON.parse(readFileSync(join(fixture.out, 'game.json'), 'utf8'));
+      assert.deepEqual(game.subpackages.map(p => p.name), ['pkg1', 'pkg2']);
+      const entry = readFileSync(join(fixture.out, 'game.js'), 'utf8');
+      assert.match(entry, /loadPackage\('pkg1'\)[\s\S]*loadPackage\('pkg2'\)/);
+    } finally {
+      rmSync(fixture.root, {recursive: true, force: true});
+    }
+  }
+  {
+    const fixture = stageDir({subpackages: {mode: 'off', mainLimitMB: 1}});
+    try {
+      assert.throws(() => assemble(fixture.stage, fixture.out), /main package .* exceeds limit/);
+      assert.deepEqual(readdirSync(fixture.out), []);
+    } finally {
+      rmSync(fixture.root, {recursive: true, force: true});
+    }
+  }
+  {
+    const fixture = stageDir({subpackages: {mode: 'auto', mainLimitMB: 0.5, totalLimitMB: 0.8, packageLimitMB: 0.5}});
+    try {
+      assert.throws(() => assemble(fixture.stage, fixture.out), /total package .* exceeds/);
+      assert.deepEqual(readdirSync(fixture.out), []);
+    } finally {
+      rmSync(fixture.root, {recursive: true, force: true});
+    }
+  }
+  {
+    const fixture = stageDir({subpackages: {mode: 'auto', mainLimitMB: 0.5, packageLimitMB: 0.5}});
+    try {
+      assert.throws(() => assemble(fixture.stage, fixture.out), /exceeds subpackage limit/);
+      assert.deepEqual(readdirSync(fixture.out), []);
+    } finally {
+      rmSync(fixture.root, {recursive: true, force: true});
+    }
   }
 });
 

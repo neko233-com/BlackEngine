@@ -1,13 +1,13 @@
 // Build host only (Node 22+). Never evaluate or import the generated game.
 import {lstatSync, readdirSync, readFileSync, mkdirSync, writeFileSync, existsSync} from 'node:fs';
-import {join} from 'node:path';
+import {dirname, join} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {Script} from 'node:vm';
 import {crc32, deflateSync} from 'node:zlib';
 import {createHash} from 'node:crypto';
 import {fromPng} from '../tools/texture-import.mjs';
 import {decodeBank} from '../web/audio.mjs';
-import {buildPlatformFiles, normalizeUi} from './settings.mjs';
+import {buildPlatformFiles, normalizeUi, subpackagePlanLimits, platformHardLimits} from './settings.mjs';
 import postFX from './runtime/post.js';
 
 const budget = 16 * 1024 * 1024; // Engine policy, conservative raw size before IDE processing.
@@ -92,10 +92,10 @@ function jpegSize(data) {
   }
   throw Error('Missing JPEG layer frame header');
 }
-function hdFile(path) {
-  check(typeof path==='string' && /^assets\/hd\/[0-9]+\.(png|jpg)$/.test(path),'Invalid HD layer path');
-  return path;
-}
+const packageOf = path => {
+  const match=/^(pkg[1-9][0-9]?)\//.exec(path);
+  return match ? match[1] : null;
+};
 function hdConfig(hd) {
   check(hd && typeof hd==='object' && !Array.isArray(hd) && Object.keys(hd).length===3 &&
     Object.prototype.hasOwnProperty.call(hd,'width') && Object.prototype.hasOwnProperty.call(hd,'height') &&
@@ -103,16 +103,23 @@ function hdConfig(hd) {
   for (const side of [hd.width,hd.height]) check(Number.isInteger(side) && side>=8 && side<=4096,'Invalid HD layer size');
   check(Array.isArray(hd.files) && hd.files.length>=1 && hd.files.length<=64,'Invalid HD layer count');
   const files=hd.files.map((path,index)=>{
-    check(hdFile(path) && path.split('/')[2].split('.')[0]===String(index),'Invalid HD layer path');
+    const match=typeof path==='string' ? /^(?:pkg[1-9][0-9]?\/)?assets\/hd\/([0-9]+)\.(png|jpg)$/.exec(path) : null;
+    check(match && match[1]===String(index),'Invalid HD layer path');
     return path;
   });
   return {width:hd.width,height:hd.height,files};
 }
-function gameConfig({platform,width,height,post=null,backend=platform==='wechat'?'auto':'webgpu',ui=null},audio={},hd=null) {
+function gameConfig({platform,width,height,post=null,backend=platform==='wechat'?'auto':'webgpu',ui=null},audio={},hd=null,paths={}) {
   const actualBackend=backend===null||backend===undefined ? (platform==='wechat'?'auto':'webgpu') : backend;
   check(actualBackend==='webgpu' || (platform==='wechat' && ['auto','webgl2'].includes(actualBackend)),
     'Unsupported mini-game host backend');
-  const config={width,height,backend:actualBackend,atlas:'assets/sprites.png',atlasBytes:'assets/sprites.bin',audio,
+  const atlas=paths.atlas===undefined ? 'assets/sprites.png' : paths.atlas;
+  const atlasBytes=paths.atlasBytes===undefined ? 'assets/sprites.bin' : paths.atlasBytes;
+  check(typeof atlas==='string' && /^(?:pkg[1-9][0-9]?\/)?assets\/sprites\.png$/.test(atlas),
+    'Invalid atlas resource references');
+  check(typeof atlasBytes==='string' && /^(?:pkg[1-9][0-9]?\/)?assets\/sprites\.bin$/.test(atlasBytes),
+    'Invalid atlas resource references');
+  const config={width,height,backend:actualBackend,atlas,atlasBytes,audio,
     post:post===null ? null : postFX.validatePost(post)};
   const uiPolicy=normalizeUi(ui);
   if (uiPolicy !== null) config.ui=uiPolicy;
@@ -127,13 +134,29 @@ function glModule() {
   return "'use strict';\n"+source.replace(signature,'function createWebGL2(')+'\nmodule.exports={createWebGL2};\n';
 }
 
-function boot(platform,config) {
+function boot(platform,config,layout={}) {
   const api=platform==='wechat'?'wx':'tt';
   const fallback=config.backend==='webgpu'?'':",require('./webgl2.js').createWebGL2";
-  return [
+  const packages=layout.packages || [];
+  const gameplay=layout.gameplay || 'gameplay.js';
+  check(/^(?:pkg[1-9][0-9]?\/)?gameplay\.js$/.test(gameplay),'Invalid gameplay path');
+  const lines=[
     "'use strict';",
     'const config='+JSON.stringify(config)+';',
-    "Promise.resolve().then(()=>require('./gameplay.js')())",
+  ];
+  if (!packages.length) {
+    lines.push("Promise.resolve().then(()=>require('./gameplay.js')())");
+  } else {
+    for (const name of packages) check(typeof name==='string' && /^pkg[1-9][0-9]?$/.test(name),'Invalid subpackage name');
+    lines.push('function loadPackage(name){return new Promise((resolve,reject)=>{');
+    lines.push("  if (typeof "+api+".loadSubpackage!=='function') { resolve(); return; }");
+    lines.push('  '+api+'.loadSubpackage({name,success:resolve,fail:reject});');
+    lines.push('});}');
+    lines.push('Promise.resolve()');
+    for (const name of packages) lines.push("  .then(()=>loadPackage('"+name+"'))");
+    lines.push("  .then(()=>Promise.resolve().then(()=>require('./"+gameplay+"')()))");
+  }
+  lines.push(
     "  .then(game=>require('./runtime.js').start("+api+",game,config"+fallback+"))",
     "  .then(session=>{GameGlobal.BlackEngine=session;})",
     "  .catch(error=>{",
@@ -144,7 +167,8 @@ function boot(platform,config) {
     "    throw error;",
     "  });",
     ''
-  ].join('\n');
+  );
+  return lines.join('\n');
 }
 function factory(generated) {
   // The IDE may expose GameGlobal without globalThis or a browser performance API.
@@ -157,15 +181,39 @@ function exactFiles(dir,expected) {
   const names=readdirSync(dir);
   check(names.length===expected.length && names.every(n=>expected.includes(n)), 'Missing or unexpected package files: '+dir);
 }
+function walkFiles(dir) {
+  const out=[];
+  function walk(abs,rel) {
+    const info=lstatSync(abs);
+    check(!info.isSymbolicLink() && (info.isDirectory() || (info.isFile() && info.nlink===1)),
+      'Invalid or linked package path: '+(rel || dir));
+    if (info.isDirectory()) {
+      for (const name of readdirSync(abs)) {
+        check(name && name!=='.' && name!=='..' && !name.includes('\\'),'Invalid package path: '+name);
+        walk(join(abs,name),rel ? rel+'/'+name : name);
+      }
+    } else out.push(rel);
+  }
+  walk(dir,'');
+  return out.sort();
+}
 const json = obj=>JSON.stringify(obj,null,2)+'\n';
+const mib = bytes => (bytes/1048576).toFixed(2)+' MiB';
 
 // Check a pristine export before IDE import (the IDE may then add its own private files).
 export function inspect(dir,platform) {
-  check(lstatSync(dir).isDirectory(),'Expected plain directory: '+dir);
+  check(platform==='wechat' || platform==='douyin','Unknown mini-game platform');
+  const root=lstatSync(dir);
+  check(root.isDirectory() && !root.isSymbolicLink(),'Expected plain directory: '+dir);
   let bytes=0,files=0;
   const hash=createHash('sha256');
+  const loaded=new Map();
   function load(name) {
+    check(typeof name==='string' && name && !name.startsWith('/') && !name.includes('\\') &&
+      !name.split('/').includes('..'),'Invalid package path: '+name);
+    check(!loaded.has(name),'Duplicate package file: '+name);
     const data=read(join(dir,name));
+    loaded.set(name,data.length);
     bytes+=data.length;
     check(bytes<=budget,'Mini-game export exceeds 16 MiB raw budget');
     files++;
@@ -182,75 +230,195 @@ export function inspect(dir,platform) {
   check(line,'Missing entry config');
   const parsed=JSON.parse(line[1]);
   const {width,height,post,audio,backend,hd}=parsed;
-  const config=gameConfig({platform,width,height,post,backend,ui:parsed.ui},audio,hd===undefined ? null : hd);
-  check(entry===boot(platform,config),'Entry does not match host or resource references');
-  const gl=config.backend!=='webgpu';
-  exactFiles(dir,['assets','project.config.json','game.json','game.js','gameplay.js',...hosts,
-    ...(gl?['webgl2.js']:[])]);
-  if (gl) check(script('webgl2.js')===glModule(),'Unexpected runtime: webgl2.js');
   const metadata=utf8.decode(load('project.config.json'));
   const projectMeta=JSON.parse(metadata);
   const gameMetadata=utf8.decode(load('game.json'));
   const gameMeta=JSON.parse(gameMetadata);
   check(projectMeta && typeof projectMeta==='object' && !Array.isArray(projectMeta),'Invalid project configuration');
   check(gameMeta && typeof gameMeta==='object' && !Array.isArray(gameMeta),'Invalid game configuration');
+  let packages=[];
+  if (gameMeta.subpackages!==undefined) {
+    check(Array.isArray(gameMeta.subpackages) && gameMeta.subpackages.length>=1 && gameMeta.subpackages.length<=64,
+      'Invalid game configuration');
+    packages=gameMeta.subpackages.map(p=>{
+      check(p && typeof p==='object' && !Array.isArray(p) && Object.keys(p).length===2 &&
+        typeof p.name==='string' && /^pkg[1-9][0-9]?$/.test(p.name) && p.root===p.name+'/','Invalid game configuration');
+      return p.name;
+    });
+    check(new Set(packages).size===packages.length,'Invalid game configuration');
+  }
+  let gameplayPath='gameplay.js';
+  if (!existsSync(join(dir,'gameplay.js'))) {
+    gameplayPath=null;
+    for (const name of packages) {
+      if (existsSync(join(dir,name,'gameplay.js'))) { gameplayPath=name+'/gameplay.js'; break; }
+    }
+    check(gameplayPath,'Missing gameplay.js');
+  }
+  const config=gameConfig({platform,width,height,post,backend,ui:parsed.ui},audio,
+    hd===undefined ? null : hd,
+    {atlas:parsed.atlas===undefined ? 'assets/sprites.png' : parsed.atlas,
+     atlasBytes:parsed.atlasBytes===undefined ? 'assets/sprites.bin' : parsed.atlasBytes});
+  check(entry===boot(platform,config,{packages,gameplay:gameplayPath}),
+    'Entry does not match host or resource references');
   const projectConfig=(projectMeta.libVersion!==undefined || projectMeta.setting!==undefined)
     ? {...(projectMeta.libVersion!==undefined ? {libVersion:projectMeta.libVersion} : {}),
        ...(projectMeta.setting!==undefined ? {setting:projectMeta.setting} : {})}
     : undefined;
   const {game,project}=options({platform,title:projectMeta.projectname,appid:projectMeta.appid,
     width,height,orientation:gameMeta.deviceOrientation,showStatusBar:gameMeta.showStatusBar,
-    resizable:gameMeta.resizable,networkTimeout:gameMeta.networkTimeout,projectConfig});
+    resizable:gameMeta.resizable,networkTimeout:gameMeta.networkTimeout,projectConfig,packages});
   check(metadata===json(project) && gameMetadata===json(game),'Invalid project/game configuration');
+  const gl=config.backend!=='webgpu';
+  if (gl) check(script('webgl2.js')===glModule(),'Unexpected runtime: webgl2.js');
   for (const name of hosts) {
     check(script(name)===utf8.decode(read(join(runtime,name))), 'Unexpected runtime: '+name);
   }
-  const code=script('gameplay.js');
+  const code=script(gameplayPath);
   for (const symbol of ['createBlackEngineGame','_BEGameInit','_BEGameCreate','_BEGameFrame','_BEGameSprites','_BEGameDestroy','HEAPF32']) {
     check(code.includes(symbol),'Missing gameplay symbol: '+symbol);
   }
   check(!/\b(?:require|eval|import)\s*\(|\bnew\s+Function\s*\(/.test(code),'External or dynamic loader in generated gameplay');
+  const expected=new Set(['project.config.json','game.json','game.js',...hosts,gameplayPath]);
+  if (gl) expected.add('webgl2.js');
+  function registered(path,label) {
+    const pkg=packageOf(path);
+    check(!pkg || packages.includes(pkg),label);
+    expected.add(path);
+  }
   check(audio && typeof audio==='object' && !Array.isArray(audio) && Object.keys(audio).length<=64, 'Invalid audio table');
-  check(lstatSync(join(dir,'assets')).isDirectory(), 'Expected plain assets directory');
-  const assets=['main.scene.json','sprites.png','sprites.bin'];
   for (const [id,path] of Object.entries(audio)) {
-    check(/^[1-9][0-9]{0,4}$/.test(id) && Number(id)<=65535 && path==='assets/'+id+'.wav','Invalid cue reference');
-    assets.push(id+'.wav');
+    check(/^[1-9][0-9]{0,4}$/.test(id) && Number(id)<=65535 && typeof path==='string' &&
+      new RegExp('^(?:pkg[1-9][0-9]?\\/)?assets/'+id+'\\.wav$').test(path),'Invalid cue reference');
+    registered(path,'Invalid cue reference');
     const clip=load(path);
     check(clip.length>=48 && clip.length%4===0 && waveHeader(clip.length-44).equals(clip.subarray(0,44)), 'Invalid WAV cue: '+id);
   }
+  const scenePath='assets/main.scene.json';
+  registered(scenePath,'Invalid scene reference');
+  const scene=JSON.parse(utf8.decode(load(scenePath)));
+  check(scene?.format==='be.scene/1' && scene.nodes?.length>0, 'Missing main scene');
   if (config.hd) {
-    assets.push('hd');
-    const hdAssets=[];
     for (const file of config.hd.files) {
+      registered(file,'Invalid HD layer path');
       const data=load(file);
-      const name=file.split('/')[2];
+      const name=file.split('/').pop();
       const dims=name.endsWith('.png')
         ? (()=>{const png=fromPng(data);return {width:png.readUInt32LE(4),height:png.readUInt32LE(8)};})()
         : jpegSize(data);
       check(dims.width===config.hd.width && dims.height===config.hd.height,'HD layer dimensions mismatch: '+file);
-      hdAssets.push(name);
     }
-    exactFiles(join(dir,'assets/hd'),hdAssets);
   }
-  exactFiles(join(dir,'assets'),assets);
-  const scene=JSON.parse(utf8.decode(load('assets/main.scene.json')));
-  check(scene?.format==='be.scene/1' && scene.nodes?.length>0, 'Missing main scene');
+  registered(config.atlas,'Invalid atlas resource references');
+  registered(config.atlasBytes,'Invalid atlas resource references');
   const atlas=fromPng(load(config.atlas));
   check(atlas.readUInt32LE(4)===512 && atlas.readUInt32LE(8)===512,'Invalid atlas dimensions');
   check(load(config.atlasBytes).equals(atlas.subarray(12)),'RGBA atlas mismatch');
+  const usedPackages=new Set();
+  for (const path of expected) {
+    const pkg=packageOf(path);
+    if (pkg) usedPackages.add(pkg);
+  }
+  for (const name of packages) check(usedPackages.has(name),'Empty subpackage: '+name);
+  const actual=walkFiles(dir);
+  const expectedList=[...expected].sort();
+  check(actual.length===expectedList.length && actual.every((name,index)=>name===expectedList[index]),
+    'Missing or unexpected package files: '+dir);
+  check(expectedList.length===loaded.size && expectedList.every(name=>loaded.has(name)),
+    'Incomplete package inspection');
+  const hard=platformHardLimits(platform);
+  const packageSizes=new Map();
+  let subBytes=0;
+  for (const [name,size] of loaded) {
+    const pkg=packageOf(name);
+    if (pkg) { packageSizes.set(pkg,(packageSizes.get(pkg)||0)+size); subBytes+=size; }
+  }
+  const mainBytes=bytes-subBytes;
+  check(bytes<=hard.totalBytes, `Mini-game total package ${mib(bytes)} exceeds ${platform} limit ${mib(hard.totalBytes)}`);
+  check(mainBytes<=hard.mainBytes, `Mini-game main package ${mib(mainBytes)} exceeds ${platform} limit ${mib(hard.mainBytes)}`);
+  check(packages.length<=hard.maxPackages, `Mini-game subpackage count ${packages.length} exceeds ${platform} limit ${hard.maxPackages}`);
+  for (const [name,size] of packageSizes) {
+    check(size<=hard.packageBytes, `Mini-game subpackage ${name} ${mib(size)} exceeds ${platform} limit ${mib(hard.packageBytes)}`);
+  }
   return {platform,backend:config.backend,post,localOnly:!projectMeta.appid,files,bytes,sha256:hash.digest('hex'),
-    hdLayers:config.hd?config.hd.files.length:0};
+    hdLayers:config.hd?config.hd.files.length:0,subpackages:packages.length,mainBytes};
+}
+
+function measureFiles(files) {
+  const packageSizes=new Map();
+  let bytes=0,subBytes=0;
+  for (const [path,data] of files) {
+    bytes+=data.length;
+    const pkg=packageOf(path);
+    if (pkg) { packageSizes.set(pkg,(packageSizes.get(pkg)||0)+data.length); subBytes+=data.length; }
+  }
+  return {bytes,mainBytes:bytes-subBytes,packageSizes};
+}
+function planSubpackages(entries,limits) {
+  const movable=entries.filter(entry=>entry.movable);
+  if (!movable.length) throw Error('No movable files for subpackages');
+  const sorted=[...movable].sort((a,b)=>b.data.length-a.data.length || a.path.localeCompare(b.path));
+  const binned=[];
+  const placement={};
+  for (const item of sorted) {
+    check(item.data.length<=limits.packageBytes,
+      `Mini-game file ${item.path} (${mib(item.data.length)}) exceeds subpackage limit ${mib(limits.packageBytes)}`);
+    let bin=binned.find(candidate=>candidate.load+item.data.length<=limits.packageBytes);
+    if (!bin) {
+      check(binned.length<limits.maxPackages,
+        `Mini-game subpackage count ${binned.length+1} exceeds limit ${limits.maxPackages}`);
+      bin={name:'pkg'+(binned.length+1),load:0};
+      binned.push(bin);
+    }
+    bin.load+=item.data.length;
+    placement[item.key]=bin.name+'/'+item.path;
+  }
+  return {placement,packages:binned.map(bin=>bin.name)};
+}
+function checkPackageLimits(measured,limits,platform) {
+  check(measured.bytes<=limits.totalBytes,
+    `Mini-game total package ${mib(measured.bytes)} exceeds ${platform} limit ${mib(limits.totalBytes)}`);
+  check(measured.mainBytes<=limits.mainBytes,
+    `Mini-game main package ${mib(measured.mainBytes)} exceeds limit ${mib(limits.mainBytes)}`);
+  check(measured.packageSizes.size<=limits.maxPackages,
+    `Mini-game subpackage count ${measured.packageSizes.size} exceeds limit ${limits.maxPackages}`);
+  for (const [name,size] of measured.packageSizes) {
+    check(size<=limits.packageBytes, `Mini-game subpackage ${name} ${mib(size)} exceeds limit ${mib(limits.packageBytes)}`);
+  }
 }
 
 export function assemble(stage,dir) {
   exactFiles(dir,[]);
   const opts=JSON.parse(utf8.decode(read(join(stage,'export.json'),16384)));
-  const {project,game}=options(opts);
   const {platform}=opts;
-  let hd=null;
+  check(platform==='wechat' || platform==='douyin','Unknown mini-game platform');
+  options(opts);
+  const baseConfig=gameConfig(opts,{},null);
+  const plan=subpackagePlanLimits(opts.subpackages,platform);
+  let hdBase=null;
   const hdStage=join(stage,'hd');
-  if (existsSync(hdStage) && opts.hd === false) throw Error('HD layer pack conflicts with disabled hd setting');
+  if (existsSync(hdStage) && opts.hd===false) throw Error('HD layer pack conflicts with disabled hd setting');
+  const entries=[];
+  const atlas=read(join(stage,'atlas.betex'));
+  entries.push({key:'atlas',path:'assets/sprites.png',data:encodeAtlas(atlas),movable:true});
+  entries.push({key:'atlasBytes',path:'assets/sprites.bin',data:Buffer.from(atlas.subarray(12)),movable:true});
+  entries.push({key:'scene',path:'assets/main.scene.json',data:read(join(stage,'main.scene')),movable:false});
+  entries.push({key:'gameplay',path:'gameplay.js',
+    data:Buffer.from(factory(utf8.decode(read(join(stage,'gameplay.js'))))),movable:true});
+  const audioKeys=[];
+  const bank=join(stage,'audio.beaudio');
+  if (existsSync(bank)) {
+    const raw=read(bank);
+    let offset=12;
+    for (const clip of decodeBank(raw)) {
+      const length=clip.left.length*4;
+      const key='audio:'+clip.id;
+      entries.push({key,path:'assets/'+clip.id+'.wav',
+        data:Buffer.concat([waveHeader(length),raw.subarray(offset+8,offset+8+length)]),movable:true});
+      audioKeys.push({id:clip.id,key});
+      offset+=8+length;
+    }
+  }
   if (existsSync(hdStage)) {
     const manifest=JSON.parse(utf8.decode(read(join(hdStage,'manifest.json'),4096)));
     check(manifest && manifest.format==='be.hdmini/1' && Object.keys(manifest).length===5 &&
@@ -258,56 +426,74 @@ export function assemble(stage,dir) {
       Number.isInteger(manifest.width) && Number.isInteger(manifest.height) &&
       manifest.width>=8 && manifest.height>=8 && manifest.width<=4096 && manifest.height<=4096 &&
       Array.isArray(manifest.files) && manifest.files.length===manifest.layers,'Invalid HD layer manifest');
-    const files=[];
+    exactFiles(hdStage,[...manifest.files,'manifest.json']);
+    const keys=[];
     for (let i=0;i<manifest.layers;i++) {
       const name=manifest.files[i];
       check(typeof name==='string' && /^[0-9]+\.(png|jpg)$/.test(name) &&
         name.split('.')[0]===String(i),'Invalid HD layer file name');
-      files.push('assets/hd/'+i+name.slice(name.indexOf('.')));
-    }
-    hd={width:manifest.width,height:manifest.height,files};
-  }
-  const config=gameConfig(opts,{},hd);
-  const put=(name,data)=>writeFileSync(join(dir,name),data,{flag:'wx'});
-  mkdirSync(join(dir,'assets'));
-  const atlas=read(join(stage,'atlas.betex'));
-  put(config.atlas,encodeAtlas(atlas));
-  put(config.atlasBytes,atlas.subarray(12));
-  put('assets/main.scene.json',read(join(stage,'main.scene')));
-  const bank=join(stage,'audio.beaudio');
-  if (existsSync(bank)) {
-    const raw=read(bank);
-    let offset=12;
-    for (const clip of decodeBank(raw)) {
-      const length=clip.left.length*4;
-      const path='assets/'+clip.id+'.wav';
-      config.audio[clip.id]=path;
-      offset+=8;
-      put(path,Buffer.concat([waveHeader(length),raw.subarray(offset,offset+length)]));
-      offset+=length;
-    }
-  }
-  if (hd) {
-    mkdirSync(join(dir,'assets','hd'));
-    const manifest=JSON.parse(utf8.decode(read(join(hdStage,'manifest.json'),4096)));
-    for (let i=0;i<hd.files.length;i++) {
-      const name=manifest.files[i];
       const bytes=read(join(hdStage,name));
       if (name.endsWith('.png')) fromPng(bytes);
       else {
         const dims=jpegSize(bytes);
-        check(dims.width===hd.width && dims.height===hd.height,'HD layer dimensions mismatch: '+name);
+        check(dims.width===manifest.width && dims.height===manifest.height,'HD layer dimensions mismatch: '+name);
       }
-      put(hd.files[i],bytes);
+      const key='hd:'+i;
+      entries.push({key,path:'assets/hd/'+i+name.slice(name.indexOf('.')),data:bytes,movable:true});
+      keys.push(key);
     }
-    exactFiles(hdStage,[...manifest.files,'manifest.json']);
+    hdBase={width:manifest.width,height:manifest.height,keys};
   }
-  put('game.json',json(game));
-  put('project.config.json',json(project));
-  put('game.js',boot(platform,config));
-  for (const name of hosts) put(name,read(join(runtime,name)));
-  if (config.backend!=='webgpu') put('webgl2.js',glModule());
-  put('gameplay.js',factory(utf8.decode(read(join(stage,'gameplay.js')))));
+  for (const name of hosts) entries.push({key:'host:'+name,path:name,data:read(join(runtime,name)),movable:false});
+  if (baseConfig.backend!=='webgpu') entries.push({key:'gl',path:'webgl2.js',data:Buffer.from(glModule()),movable:false});
+  const keys=new Set(),entryPaths=new Set();
+  for (const entry of entries) {
+    check(!keys.has(entry.key),'Duplicate resource key: '+entry.key);
+    check(!entryPaths.has(entry.path),'Duplicate resource path: '+entry.path);
+    keys.add(entry.key);
+    entryPaths.add(entry.path);
+  }
+  const byKey=new Map(entries.map(entry=>[entry.key,entry]));
+  function realize(placement,packages) {
+    const pathOf=key=>placement[key] || byKey.get(key).path;
+    const audio={};
+    for (const item of audioKeys) audio[item.id]=pathOf(item.key);
+    const hd=hdBase ? {width:hdBase.width,height:hdBase.height,files:hdBase.keys.map(pathOf)} : null;
+    const config=gameConfig(opts,audio,hd,{atlas:pathOf('atlas'),atlasBytes:pathOf('atlasBytes')});
+    const {project,game}=options({...opts,packages});
+    const files=new Map();
+    const add=(path,data)=>{
+      check(!files.has(path),'Duplicate package path: '+path);
+      files.set(path,data);
+    };
+    for (const entry of entries) add(pathOf(entry.key),entry.data);
+    add('project.config.json',Buffer.from(json(project)));
+    add('game.json',Buffer.from(json(game)));
+    add('game.js',Buffer.from(boot(platform,config,{packages,gameplay:pathOf('gameplay')})));
+    return files;
+  }
+  let packages=[];
+  let files=realize({},packages);
+  let measured=measureFiles(files);
+  check(measured.bytes<=budget,'Mini-game export exceeds 16 MiB raw budget');
+  check(measured.bytes<=plan.totalBytes,
+    `Mini-game total package ${mib(measured.bytes)} exceeds ${platform} limit ${mib(plan.totalBytes)}`);
+  if (measured.mainBytes>plan.mainBytes) {
+    if (plan.mode==='off' || !entries.some(entry=>entry.movable)) {
+      throw Error(`Mini-game main package ${mib(measured.mainBytes)} exceeds limit ${mib(plan.mainBytes)}; enable subpackages or raise mainLimitMB`);
+    }
+    const planned=planSubpackages(entries,plan);
+    packages=planned.packages;
+    files=realize(planned.placement,packages);
+    measured=measureFiles(files);
+    check(measured.bytes<=budget,'Mini-game export exceeds 16 MiB raw budget');
+    checkPackageLimits(measured,plan,platform);
+  }
+  for (const [path,data] of files) {
+    const target=join(dir,path);
+    mkdirSync(dirname(target),{recursive:true});
+    writeFileSync(target,data,{flag:'wx'});
+  }
   return inspect(dir,platform);
 }
 

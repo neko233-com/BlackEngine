@@ -29,6 +29,7 @@ pwsh -NoProfile -File tools/mini-game.ps1 -Project "$pwd/build/island" -Platform
 | `projectConfig` | 仅微信 | `libVersion`（字母数字点线，1..32 位）与 `setting` 布尔白名单：`es6`（默认 false）、`enhance`、`postcss`、`minified`、`urlCheck`、`uglifyFileName`、`compileHotReLoad`、`uploadWithSourceMap`、`ignoreUploadUnusedFiles`、`checkInvalidKey`、`lazyloadPlaceholderEnable` |
 | `hd` | 两者 | 布尔值，默认 `true`；`false` 时跳过 `assets/hd/mini` 且不打包 HD 层 |
 | `ui` | 两者 | 运行时输入/触摸策略，写入 `game.js` 的 `config.ui` |
+| `subpackages` | 两者 | 分包策略：`"auto"`（默认）、`"off"`，或对象 `{mode:"auto"\|"off",mainLimitMB,totalLimitMB,packageLimitMB,maxPackages}`；不得高于平台硬限 |
 
 `ui` 当前支持 `input: "touch"` 与 `touch` 策略：`tap`（轻点映射确认键 J）、`drag`（按住拖动映射方向键）、`menu`（右上角保留 G 菜单）、`choice`（`thirds` 按屏幕左中右映射 J/K/L，或 `off` 关闭）、`zones`（1..8 个归一化触控区域 `{key,x,y,w,h,label?}`，坐标 0..1 且不越界）。`key` 取 `J/K/L/G/U` 或 `left/right/up/down`；命中区域时按下并保持对应键位，结束释放，不触发普通轻点。多指可同时按住多个区域。
 
@@ -41,6 +42,7 @@ pwsh -NoProfile -File tools/mini-game.ps1 -Project "$pwd/build/island" -Platform
     "showStatusBar": false,
     "resizable": false,
     "hd": true,
+    "subpackages": "auto",
     "ui": {
       "input": "touch",
       "touch": {
@@ -64,6 +66,16 @@ pwsh -NoProfile -File tools/mini-game.ps1 -Project "$pwd/build/island" -Platform
 ```
 
 `zones` 坐标相对实际绘制视口（已扣除黑边）；右上角 `u >= 0.86 && v <= 0.14` 在 `menu: true` 时优先作为 G 菜单。`inspect` 会逐字节重建 `project.config.json`、`game.json` 与入口配置，任何未支持的手写键都会被视为包配置不匹配。
+
+## 分包（普通分包）
+
+微信小游戏限制主包 ≤ 4 MB、总包 ≤ 30 MB；抖音主包 ≤ 4 MB、总包 ≤ 20 MB。`subpackages` 默认 `"auto"`：
+
+- 主包不超过限制时保持旧的单包布局，不生成分包。
+- 主包超限且 `mode: "auto"` 时，导出器把可移动资源（图集、音效、HD 层、`gameplay.js`）按大小降序 FFD 装箱到 `pkg1..pkgN`，默认每包目标 4 MB；不超过配置的 `mainLimitMB` / `totalLimitMB` / `packageLimitMB` / `maxPackages`，也不得超过平台硬限（微信 4/30/30，抖音 4/20/20，包数上限 64，默认 16）。
+- 产物在 `game.json` 写入 `subpackages: [{name:"pkgN",root:"pkgN/"}]`；入口 `config` 的 `atlas`、`atlasBytes`、`audio[id]`、`hd.files` 与 `gameplay` 路径同步改写为 `pkgN/...`。`game.js` 启动时依次 `wx/tt.loadSubpackage({name})` 加载全部普通分包，再 `require` 分包内的 `gameplay.js` 并启动运行时；宿主缺少 `loadSubpackage` 时按本地整包兼容继续。
+- `mode: "off"` 且主包超限、总包超限、包数超限或单文件超过 `packageLimitMB` 时导出直接报错，不写产物。`inspect` 会解析 `game.json.subpackages`，校验入口路径前缀、文件树与各包/主包大小。
+- 尚未支持独立分包（`independent: true`）、按需/延迟加载、远程 CDN 资源与远程代码；当前启动时一次加载全部分包。微信代码包后缀白名单仍生效（HD 只用 PNG/JPEG）。
 
 ## 微信开发者工具：检查与打开
 
@@ -103,9 +115,8 @@ pwsh -NoProfile -File tools/wechat-ide.ps1 -Export $pkg.output -Sha256 $pkg.sha2
 - 不直接打包 250 MB 原始 RGBA，也不使用 `.webp`：微信代码包后缀白名单不含 webp，且真机 `wx.createImage` 对本地 webp 解码不可靠，只用白名单内的 PNG/JPEG。
 - 导出时 `mini-game.ps1` 把 `assets/hd/mini/` 复制进包的 `assets/hd/`，`game.js` 的 `config.hd` 列出各层路径；若工程存在 `assets/hd/hd.bin` 却没有烘焙包，导出直接报错，不再生成缺图的黑屏包。
 - 运行时协议与 WGL/GLES/Metal 一致：`tile >= 4096` 取第 `tile - 4096` 层，线性过滤另存一张 `TEXTURE_2D_ARRAY`（`hdMap`，WebGL2 `texImage3D` + 逐层 `texSubImage3D`；WebGPU `copyExternalImageToTexture` 写数组层），最多 64 层、单边 8..4096。没有 HD 包时绑定 1×1 白色占位层，着色器与旧包不变。
-- 导出预算仍为 16 MiB 原始总量；微信正式上传还受主包 4 MB / 总包 30 MB 限制，超限时需拆分包或参考 Unity 微信小游戏 SDK 的首包 + CDN 远程资源方式，本地开发者工具导入不受此限。
-- `GameGlobal.BlackEngine.stats().gpu.hdLayers` 为实际载入的 HD 层数。
-- 仅支持符合引擎受信任 gameplay 源码扫描约束的项目，使用固定本地导入和可选的项目内 Framework233 副本。不支持 3D、GLB、启用的粒子发射器、分包、远程更新或平台支付。原始导出总量不得超过 16 MiB，这是本工具的保守预算，不等同于平台压缩后限额。
+- 导出预算仍为 16 MiB 原始总量；微信主包 4 MB / 总包 30 MB 限制由 `subpackages` 自动拆包处理，见上节。远程资源/独立分包不在当前范围。`GameGlobal.BlackEngine.stats().gpu.hdLayers` 为实际载入的 HD 层数。
+- 仅支持符合引擎受信任 gameplay 源码扫描约束的项目，使用固定本地导入和可选的项目内 Framework233 副本。不支持 3D、GLB、启用的粒子发射器或平台支付；分包仅支持普通分包（不支持独立分包、按需加载）。原始导出总量不得超过 16 MiB，这是本工具的保守预算，不等同于平台压缩后限额。
 - 只发布固定目录和文件，拒绝链接、非法路径与意外加载器。导出工程中包含生成代码和场景数据，不要把私钥、口令等写入游戏逻辑和场景。
 
 ## 验证

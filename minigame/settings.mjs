@@ -5,6 +5,10 @@ import {pathToFileURL} from 'node:url';
 
 export const PLATFORMS = Object.freeze(['wechat', 'douyin']);
 export const MAX_SETTINGS_BYTES = 8192;
+export const PLATFORM_LIMITS = Object.freeze({
+  wechat: Object.freeze({mainMB: 4, totalMB: 30, packageMB: 30, defaultPackageMB: 4, defaultMaxPackages: 16, maxPackagesCap: 64}),
+  douyin: Object.freeze({mainMB: 4, totalMB: 20, packageMB: 20, defaultPackageMB: 4, defaultMaxPackages: 16, maxPackagesCap: 64})
+});
 export const KEY_BITS = Object.freeze({
   J: 16, K: 32, L: 64, G: 128, U: 256,
   left: 1, right: 2, up: 4, down: 8
@@ -236,11 +240,75 @@ function normalizeProjectConfig(value) {
   return out;
 }
 
+export function normalizeSubpackages(value, platform) {
+  if (!PLATFORMS.includes(platform)) throw Error('Unknown mini-game platform');
+  const hard = PLATFORM_LIMITS[platform];
+  if (value === undefined || value === null) return {mode: 'auto'};
+  let raw;
+  if (typeof value === 'string') raw = {mode: value};
+  else if (plain(value)) raw = value;
+  else throw Error('Invalid subpackages setting');
+  if (!Object.keys(raw).length) throw Error('Invalid subpackages setting');
+  const allowed = ['mode', 'mainLimitMB', 'totalLimitMB', 'packageLimitMB', 'maxPackages'];
+  for (const key of Object.keys(raw)) {
+    if (!allowed.includes(key)) throw Error('Unknown subpackages setting: ' + key);
+  }
+  const out = {mode: 'auto'};
+  if (own(raw, 'mode')) {
+    if (raw.mode !== 'auto' && raw.mode !== 'off') throw Error('Invalid subpackages.mode');
+    out.mode = raw.mode;
+  }
+  for (const [key, hardMax] of [['mainLimitMB', hard.mainMB], ['totalLimitMB', hard.totalMB], ['packageLimitMB', hard.packageMB]]) {
+    if (!own(raw, key)) continue;
+    const n = raw[key];
+    if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) throw Error('Invalid subpackages.' + key);
+    if (n > hardMax + 1e-9) throw Error('subpackages.' + key + ' exceeds ' + platform + ' limit ' + hardMax + ' MB');
+    out[key] = n;
+  }
+  if (own(raw, 'maxPackages')) {
+    const n = raw.maxPackages;
+    if (!Number.isInteger(n) || n < 2 || n > hard.maxPackagesCap) throw Error('Invalid subpackages.maxPackages');
+    out.maxPackages = n;
+  }
+  const totalMB = out.totalLimitMB ?? hard.totalMB;
+  if ((out.mainLimitMB ?? hard.mainMB) > totalMB) throw Error('subpackages.mainLimitMB exceeds totalLimitMB');
+  if (out.packageLimitMB !== undefined && out.packageLimitMB > totalMB) throw Error('subpackages.packageLimitMB exceeds totalLimitMB');
+  return out;
+}
+
+export function subpackagePlanLimits(policy, platform) {
+  if (!PLATFORMS.includes(platform)) throw Error('Unknown mini-game platform');
+  const hard = PLATFORM_LIMITS[platform];
+  const normalized = policy === undefined || policy === null
+    ? {mode: 'auto'}
+    : normalizeSubpackages(policy, platform);
+  const totalMB = normalized.totalLimitMB ?? hard.totalMB;
+  const packageMB = normalized.packageLimitMB ?? Math.min(hard.defaultPackageMB, totalMB);
+  return {
+    mode: normalized.mode,
+    mainBytes: Math.floor((normalized.mainLimitMB ?? hard.mainMB) * 1024 * 1024),
+    totalBytes: Math.floor(totalMB * 1024 * 1024),
+    packageBytes: Math.floor(packageMB * 1024 * 1024),
+    maxPackages: normalized.maxPackages ?? hard.defaultMaxPackages
+  };
+}
+
+export function platformHardLimits(platform) {
+  if (!PLATFORMS.includes(platform)) throw Error('Unknown mini-game platform');
+  const hard = PLATFORM_LIMITS[platform];
+  return {
+    mainBytes: hard.mainMB * 1024 * 1024,
+    totalBytes: hard.totalMB * 1024 * 1024,
+    packageBytes: hard.packageMB * 1024 * 1024,
+    maxPackages: hard.maxPackagesCap
+  };
+}
+
 function defaultProfile() {
   return {
     appid: null, title: null, backend: null, orientation: null,
     showStatusBar: null, resizable: null, networkTimeout: null,
-    projectConfig: null, ui: null, hd: true
+    projectConfig: null, ui: null, hd: true, subpackages: {mode: 'auto'}
   };
 }
 
@@ -259,7 +327,7 @@ export function resolveProfile(text, platform, defaults = {}) {
   else throw Error('Invalid ' + platform + ' settings: expected AppId string or object');
 
   const allowed = ['appid', 'title', 'backend', 'orientation', 'showStatusBar', 'resizable',
-    'networkTimeout', 'ui', 'hd', ...(platform === 'wechat' ? ['projectConfig'] : [])];
+    'networkTimeout', 'ui', 'hd', 'subpackages', ...(platform === 'wechat' ? ['projectConfig'] : [])];
   for (const key of Object.keys(source)) {
     if (key === 'projectConfig' && platform !== 'wechat') throw Error('projectConfig is only supported on wechat');
     if (!allowed.includes(key)) throw Error('Unknown ' + platform + ' setting: ' + key);
@@ -307,6 +375,7 @@ export function resolveProfile(text, platform, defaults = {}) {
     out.projectConfig = normalizeProjectConfig(source.projectConfig);
   }
   if (own(source, 'ui')) out.ui = normalizeUi(source.ui);
+  if (own(source, 'subpackages')) out.subpackages = normalizeSubpackages(source.subpackages, platform);
 
   return {
     appid: out.appid,
@@ -320,7 +389,8 @@ export function resolveProfile(text, platform, defaults = {}) {
     networkTimeout: out.networkTimeout,
     projectConfig: out.projectConfig,
     ui: out.ui,
-    hd: out.hd
+    hd: out.hd,
+    subpackages: out.subpackages
   };
 }
 
@@ -355,6 +425,17 @@ export function buildPlatformFiles(input) {
   }
   if (input.networkTimeout !== undefined && input.networkTimeout !== null)
     game.networkTimeout = normalizeNetworkTimeout(input.networkTimeout);
+  if (input.packages !== undefined && input.packages !== null) {
+    if (!Array.isArray(input.packages) || input.packages.length > 64)
+      throw Error('Invalid subpackage list');
+    const seen = new Set();
+    if (input.packages.length) game.subpackages = input.packages.map(name => {
+      if (typeof name !== 'string' || !/^pkg[1-9][0-9]?$/.test(name) || seen.has(name))
+        throw Error('Invalid subpackage name');
+      seen.add(name);
+      return {name, root: name + '/'};
+    });
+  }
   return {project, game, orientation};
 }
 
