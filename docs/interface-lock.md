@@ -1199,7 +1199,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 ### 4.72 be.scene/1 空物体
 
-- `mesh:"empty"` 是仅有变换的节点。必填 id、name、position、scale，可选 yaw、parent、actor、active；禁止出现 material、rgb、layer、tint、spin、meshIndex（含 null）。ID 1 也不生成渲染默认值。与几何节点一样计入 4096 个节点和 32 层连接限制，遵循 §4.71；actor 仅限制允许连接的父子关系。
+- `mesh:"empty"` 是仅有变换的节点。必填 id、name、position、scale，可选 yaw、parent、actor、active；禁止出现 material、rgb、layer、tint、spin、meshIndex（含 null）。ID 1 也不生成渲染默认值。与几何节点一样计入 16384 个节点和 32 层连接限制，遵循 §4.71；actor 仅限制允许连接的父子关系。
 - 普通及 `-WorldSpace` 读取均保留空物体。`-InspectActors` 和 `-InspectModels` 只列真实网格绑定。整树计算世界位姿后、拆批前排除空物体；不占 BE2 顶点、材质层或运行时角色槽。只含空物体的文档允许读取，烘焙与玩家构建拒绝并提示 `Scene requires at least one renderable node`。见[用例](players.md#空物体)。
 
 ### 4.73 be.scene/1 层级启用状态

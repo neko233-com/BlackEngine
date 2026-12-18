@@ -193,7 +193,7 @@ if ($doc.Contains('behavior')) {
     $authored = $doc.behavior
     $doc.behavior = Behavior-Words $authored
 }
-if ($doc.format -isnot [string] -or $doc.format -cne 'be.scene/1' -or $doc.nodes -isnot [array] -or $doc.nodes.Count -lt 1 -or $doc.nodes.Count -gt 4096) { throw 'Expected be.scene/1 with 1..4096 nodes' }
+if ($doc.format -isnot [string] -or $doc.format -cne 'be.scene/1' -or $doc.nodes -isnot [array] -or $doc.nodes.Count -lt 1 -or $doc.nodes.Count -gt 16384) { throw 'Expected be.scene/1 with 1..16384 nodes' }
 Check-Fields $doc.camera @('eye','target','fov')
 Check-Fields $doc.sun @('direction','intensity','ambient')
 Check-Vector $doc.camera.eye
