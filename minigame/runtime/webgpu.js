@@ -5,14 +5,18 @@ const {createPost}=require('./post.js');
 // shader asset loader: embed web/sprites.wgsl directly in the CommonJS module.
 const shader=`// Ordered, straight-alpha quads. All atlas IDs, placements, animation,
 // tint and HUD primitives are emitted by the project, not the host.
+// tile >= 4096 selects a full-resolution HD layer from hdMap.
 @group(0) @binding(0) var<uniform> viewport: vec2f;
 @group(0) @binding(1) var atlas: texture_2d<f32>;
+@group(0) @binding(2) var hdMap: texture_2d_array<f32>;
+@group(0) @binding(3) var hdSampler: sampler;
 
 struct Sprite {
   @builtin(position) position: vec4f,
   @location(0) uv: vec2f,
   @location(1) @interpolate(flat) origin: vec2i,
   @location(2) @interpolate(flat) tint: vec4f,
+  @location(3) @interpolate(flat) hdLayer: i32,
 }
 
 @vertex fn vertex(@builtin(vertex_index) index: u32,
@@ -30,11 +34,15 @@ struct Sprite {
   out.position = vec4f(center*vec2f(2,-2)+vec2f(-1,1),0,1);
   out.uv = vec2f(select(uv.x,1.0-uv.x,rect.z<0.0),uv.y);
   out.origin = vec2i(tile%16,tile/16)*32;
+  out.hdLayer = select(-1,tile-4096,tile>=4096);
   out.tint = vec4f(vec3f(f32(rgb>>16u),f32((rgb>>8u)&255u),f32(rgb&255u))/255.0, style.z);
   return out;
 }
 
 @fragment fn fragment(in: Sprite) -> @location(0) vec4f {
+  if (in.hdLayer>=0) {
+    return textureSampleLevel(hdMap,hdSampler,in.uv,in.hdLayer,0.0)*in.tint;
+  }
   let p = clamp(vec2i(floor(in.uv*32.0+vec2f(1.0/8192.0))),vec2i(0),vec2i(31));
   return textureLoad(atlas,in.origin+p,0) * in.tint;
 }
@@ -92,7 +100,7 @@ function spritePipeline(device,format) {
     ? device.createRenderPipelineAsync(descriptor) : device.createRenderPipeline(descriptor);
 }
 
-async function createRenderer(api,canvas,image,width,height,onError,volume) {
+async function createRenderer(api,canvas,image,width,height,onError,volume,hd=null) {
   const bytes=ArrayBuffer.isView(image) && image.BYTES_PER_ELEMENT===1;
   if (bytes ? image.byteLength!==512*512*4 : !image || image.width!==512 || image.height!==512)
     throw Error('Expected a 512x512 sprite atlas');
@@ -108,7 +116,7 @@ async function createRenderer(api,canvas,image,width,height,onError,volume) {
   if (!device) throw Error('Mini-game WebGPU device unavailable');
 
   let closed=false,ready=false,lost=false,configured=false,failure;
-  let view,instances,viewport,atlas,bindGroup,pipeline,post,sceneView;
+  let view,instances,viewport,atlas,hdTexture,hdSampler,bindGroup,pipeline,post,sceneView;
   let draws=0,uploads=0,batchSize=0;
   let interrupt;
   const interrupted=new Promise(resolve=>{interrupt=resolve;});
@@ -136,7 +144,7 @@ async function createRenderer(api,canvas,image,width,height,onError,volume) {
     return resource;
   }
   function stats() {
-    return {backend:'webgpu',source,draws,uploads,lost,postDraws:post ? draws : 0};
+    return {backend:'webgpu',source,draws,uploads,lost,postDraws:post ? draws : 0,hdLayers:hd ? hd.layers : 0};
   }
   try {
     // A lost device invalidates every resource, including the cached batch.
@@ -174,9 +182,32 @@ async function createRenderer(api,canvas,image,width,height,onError,volume) {
       device.queue.copyExternalImageToTexture({source:image,flipY:false},
         {texture:atlas,premultipliedAlpha:false},size);
     }
+    if (typeof device.createSampler!=='function')
+      throw Error('Mini-game WebGPU sampler unavailable');
+    hdSampler=device.createSampler({label:'BlackEngine HD layers',
+      magFilter:'linear',minFilter:'linear',addressModeU:'clamp-to-edge',addressModeV:'clamp-to-edge'});
+    if (hd) {
+      hdTexture=keep(device.createTexture({label:'BlackEngine HD layers',size:[hd.width,hd.height,hd.layers],
+        format:'rgba8unorm',usage:textureUsage.TEXTURE_BINDING|textureUsage.COPY_DST|textureUsage.RENDER_ATTACHMENT}));
+      if (typeof device.queue.copyExternalImageToTexture!=='function')
+        throw Error('Mini-game WebGPU image upload unavailable');
+      for (let i=0;i<hd.layers;i++) {
+        const frame=hd.images[i];
+        if (!frame || frame.width!==hd.width || frame.height!==hd.height)
+          throw Error('Invalid mini-game HD layer image');
+        device.queue.copyExternalImageToTexture({source:frame,flipY:false},
+          {texture:hdTexture,origin:[0,0,i],premultipliedAlpha:false},[hd.width,hd.height,1]);
+      }
+    } else {
+      hdTexture=keep(device.createTexture({label:'BlackEngine HD fallback',size:[1,1,1],
+        format:'rgba8unorm',usage:textureUsage.TEXTURE_BINDING|textureUsage.COPY_DST}));
+      device.queue.writeTexture({texture:hdTexture},new Uint8Array([255,255,255,255]),{bytesPerRow:4,rowsPerImage:1},[1,1,1]);
+    }
     bindGroup=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
       {binding:0,resource:{buffer:viewport}},
-      {binding:1,resource:atlas.createView()}
+      {binding:1,resource:atlas.createView()},
+      {binding:2,resource:hdTexture.createView({dimension:'2d-array'})},
+      {binding:3,resource:hdSampler}
     ]});
     if (volume && volume.enabled) {
       // Loss can win the race before async pipeline creation completes.

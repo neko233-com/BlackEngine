@@ -114,6 +114,40 @@ try {
         foreach ($dep in $deps) { Check-Path $dep }
     }
     [IO.File]::Copy($plan.MainScene,"$stage/main.scene")
+    # Optional cooked HD art layers (tile >= 4096) for this mini-game host.
+    # The cooked pack is committed beside the project's source HD art so
+    # exports stay deterministic and need no image encoder at build time.
+    $hdMini="$Project/assets/hd/mini"
+    $hdManifest="$hdMini/manifest.json"
+    if (Test-Path -LiteralPath $hdManifest -PathType Leaf) {
+        Check-Path $hdManifest
+        if ((Get-Item -LiteralPath $hdManifest).Length -gt 4096) { throw 'Oversize mini-game HD manifest' }
+        $manifest=Get-Content -LiteralPath $hdManifest -Raw | ConvertFrom-Json -AsHashtable -DateKind String
+        if ($manifest['format'] -cne 'be.hdmini/1' -or
+            $manifest['width'] -isnot [long] -or $manifest['height'] -isnot [long] -or $manifest['layers'] -isnot [long] -or
+            $manifest['width'] -lt 8 -or $manifest['height'] -lt 8 -or $manifest['width'] -gt 4096 -or $manifest['height'] -gt 4096 -or
+            $manifest['layers'] -lt 1 -or $manifest['layers'] -gt 64 -or
+            !$manifest.Contains('files') -or @($manifest['files']).Count -ne $manifest['layers']) {
+            throw 'Invalid mini-game HD manifest'
+        }
+        $hdStage="$stage/hd"
+        $null=[IO.Directory]::CreateDirectory($hdStage)
+        $index=0
+        foreach ($name in @($manifest['files'])) {
+            if ($name -isnot [string] -or $name -cnotmatch '^[0-9]+\.(png|jpg)$' -or $name -cnotmatch "^$index\.") {
+                throw 'Invalid mini-game HD file name'
+            }
+            $src="$hdMini/$name"
+            Check-Path $src
+            $item=Get-Item -LiteralPath $src
+            if ($item.PSIsContainer -or $item.Length -le 0 -or $item.Length -gt 8MB) { throw 'Invalid mini-game HD layer file' }
+            Copy-Item -LiteralPath $src -Destination "$hdStage/$name"
+            $index++
+        }
+        [IO.File]::Copy($hdManifest,"$hdStage/manifest.json")
+    } elseif (Test-Path -LiteralPath "$Project/assets/hd/hd.bin" -PathType Leaf) {
+        throw 'HD layers need a cooked mini-game pack: create assets/hd/mini/manifest.json (be.hdmini/1 PNG/JPEG layers) first'
+    }
     $options=[ordered]@{platform=$Platform;backend=$GraphicsBackend;appid=$AppId;title=$identity.title;width=$settings.width;height=$settings.height;post=$post}
     [IO.File]::WriteAllText("$stage/export.json",($options | ConvertTo-Json -Compress))
     $compile=& "$engine/web/compile-game.ps1" -Wang (Get-Wang -CppEmitter) -Stage $stage -Entry $entry -Sprites -MiniGame

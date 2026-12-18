@@ -75,11 +75,49 @@ function waveHeader(length) {
   return header;
 }
 
-function gameConfig({platform,width,height,post=null,backend=platform==='wechat'?'auto':'webgpu'},audio={}) {
+function jpegSize(data) {
+  check(data.length>=20 && data[0]===0xff && data[1]===0xd8,'Invalid JPEG layer');
+  for (let p=2;p+4<=data.length;) {
+    check(data[p]===0xff,'Invalid JPEG layer');
+    while (p<data.length && data[p]===0xff) p++;
+    const marker=data[p++];
+    if (marker===0xd9 || marker===0xda) break;
+    check(p+2<=data.length,'Truncated JPEG layer');
+    const length=data.readUInt16BE(p);
+    check(length>=2 && p+length<=data.length,'Invalid JPEG layer');
+    if ([0xc0,0xc1,0xc2,0xc3,0xc5,0xc6,0xc7,0xc9,0xca,0xcb,0xcd,0xce,0xcf].includes(marker)) {
+      check(length>=7,'Truncated JPEG layer');
+      const height=data.readUInt16BE(p+3),width=data.readUInt16BE(p+5);
+      check(width>0 && height>0,'Invalid JPEG layer size');
+      return {width,height};
+    }
+    p+=length;
+  }
+  throw Error('Missing JPEG layer frame header');
+}
+function hdFile(path) {
+  check(typeof path==='string' && /^assets\/hd\/[0-9]+\.(png|jpg)$/.test(path),'Invalid HD layer path');
+  return path;
+}
+function hdConfig(hd) {
+  check(hd && typeof hd==='object' && !Array.isArray(hd) && Object.keys(hd).length===3 &&
+    Object.prototype.hasOwnProperty.call(hd,'width') && Object.prototype.hasOwnProperty.call(hd,'height') &&
+    Object.prototype.hasOwnProperty.call(hd,'files'),'Invalid HD layer table');
+  for (const side of [hd.width,hd.height]) check(Number.isInteger(side) && side>=8 && side<=4096,'Invalid HD layer size');
+  check(Array.isArray(hd.files) && hd.files.length>=1 && hd.files.length<=64,'Invalid HD layer count');
+  const files=hd.files.map((path,index)=>{
+    check(hdFile(path) && path.split('/')[2].split('.')[0]===String(index),'Invalid HD layer path');
+    return path;
+  });
+  return {width:hd.width,height:hd.height,files};
+}
+function gameConfig({platform,width,height,post=null,backend=platform==='wechat'?'auto':'webgpu'},audio={},hd=null) {
   check(backend==='webgpu' || (platform==='wechat' && ['auto','webgl2'].includes(backend)),
     'Unsupported mini-game host backend');
-  return {width,height,backend,atlas:'assets/sprites.png',atlasBytes:'assets/sprites.bin',audio,
+  const config={width,height,backend,atlas:'assets/sprites.png',atlasBytes:'assets/sprites.bin',audio,
     post:post===null ? null : postFX.validatePost(post)};
+  if (hd!==null) config.hd=hdConfig(hd);
+  return config;
 }
 
 function glModule() {
@@ -142,11 +180,12 @@ export function inspect(dir,platform) {
   const entry=script('game.js');
   const line=entry.match(/^const config=(.+);$/m);
   check(line,'Missing entry config');
-  const {width,height,post,audio,backend}=JSON.parse(line[1]);
-  const config=gameConfig({platform,width,height,post,backend},audio);
+  const {width,height,post,audio,backend,hd}=JSON.parse(line[1]);
+  const config=gameConfig({platform,width,height,post,backend},audio,hd===undefined ? null : hd);
   check(entry===boot(platform,config),'Entry does not match host or resource references');
   const gl=config.backend!=='webgpu';
-  exactFiles(dir,['assets','project.config.json','game.json','game.js','gameplay.js',...hosts,...(gl?['webgl2.js']:[])]);
+  exactFiles(dir,['assets','project.config.json','game.json','game.js','gameplay.js',...hosts,
+    ...(gl?['webgl2.js']:[])]);
   if (gl) check(script('webgl2.js')===glModule(),'Unexpected runtime: webgl2.js');
   const metadata=utf8.decode(load('project.config.json'));
   const {projectname:title,appid}=JSON.parse(metadata);
@@ -169,13 +208,28 @@ export function inspect(dir,platform) {
     const clip=load(path);
     check(clip.length>=48 && clip.length%4===0 && waveHeader(clip.length-44).equals(clip.subarray(0,44)), 'Invalid WAV cue: '+id);
   }
+  if (config.hd) {
+    assets.push('hd');
+    const hdAssets=[];
+    for (const file of config.hd.files) {
+      const data=load(file);
+      const name=file.split('/')[2];
+      const dims=name.endsWith('.png')
+        ? (()=>{const png=fromPng(data);return {width:png.readUInt32LE(4),height:png.readUInt32LE(8)};})()
+        : jpegSize(data);
+      check(dims.width===config.hd.width && dims.height===config.hd.height,'HD layer dimensions mismatch: '+file);
+      hdAssets.push(name);
+    }
+    exactFiles(join(dir,'assets/hd'),hdAssets);
+  }
   exactFiles(join(dir,'assets'),assets);
   const scene=JSON.parse(utf8.decode(load('assets/main.scene.json')));
   check(scene?.format==='be.scene/1' && scene.nodes?.length>0, 'Missing main scene');
   const atlas=fromPng(load(config.atlas));
   check(atlas.readUInt32LE(4)===512 && atlas.readUInt32LE(8)===512,'Invalid atlas dimensions');
   check(load(config.atlasBytes).equals(atlas.subarray(12)),'RGBA atlas mismatch');
-  return {platform,backend:config.backend,post,localOnly:!appid,files,bytes,sha256:hash.digest('hex')};
+  return {platform,backend:config.backend,post,localOnly:!appid,files,bytes,sha256:hash.digest('hex'),
+    hdLayers:config.hd?config.hd.files.length:0};
 }
 
 function assemble(stage,dir) {
@@ -183,7 +237,25 @@ function assemble(stage,dir) {
   const opts=JSON.parse(utf8.decode(read(join(stage,'export.json'),4096)));
   const {project,game}=options(opts);
   const {platform}=opts;
-  const config=gameConfig(opts);
+  let hd=null;
+  const hdStage=join(stage,'hd');
+  if (existsSync(hdStage)) {
+    const manifest=JSON.parse(utf8.decode(read(join(hdStage,'manifest.json'),4096)));
+    check(manifest && manifest.format==='be.hdmini/1' && Object.keys(manifest).length===5 &&
+      Number.isInteger(manifest.layers) && manifest.layers>=1 && manifest.layers<=64 &&
+      Number.isInteger(manifest.width) && Number.isInteger(manifest.height) &&
+      manifest.width>=8 && manifest.height>=8 && manifest.width<=4096 && manifest.height<=4096 &&
+      Array.isArray(manifest.files) && manifest.files.length===manifest.layers,'Invalid HD layer manifest');
+    const files=[];
+    for (let i=0;i<manifest.layers;i++) {
+      const name=manifest.files[i];
+      check(typeof name==='string' && /^[0-9]+\.(png|jpg)$/.test(name) &&
+        name.split('.')[0]===String(i),'Invalid HD layer file name');
+      files.push('assets/hd/'+i+name.slice(name.indexOf('.')));
+    }
+    hd={width:manifest.width,height:manifest.height,files};
+  }
+  const config=gameConfig(opts,{},hd);
   const put=(name,data)=>writeFileSync(join(dir,name),data,{flag:'wx'});
   mkdirSync(join(dir,'assets'));
   const atlas=read(join(stage,'atlas.betex'));
@@ -202,6 +274,21 @@ function assemble(stage,dir) {
       put(path,Buffer.concat([waveHeader(length),raw.subarray(offset,offset+length)]));
       offset+=length;
     }
+  }
+  if (hd) {
+    mkdirSync(join(dir,'assets','hd'));
+    const manifest=JSON.parse(utf8.decode(read(join(hdStage,'manifest.json'),4096)));
+    for (let i=0;i<hd.files.length;i++) {
+      const name=manifest.files[i];
+      const bytes=read(join(hdStage,name));
+      if (name.endsWith('.png')) fromPng(bytes);
+      else {
+        const dims=jpegSize(bytes);
+        check(dims.width===hd.width && dims.height===hd.height,'HD layer dimensions mismatch: '+name);
+      }
+      put(hd.files[i],bytes);
+    }
+    exactFiles(hdStage,[...manifest.files,'manifest.json']);
   }
   put('game.json',json(game));
   put('project.config.json',json(project));

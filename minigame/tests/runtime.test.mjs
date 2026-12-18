@@ -507,3 +507,84 @@ test('invalid batch, pose, frame or submission stops the loop',async()=>{
     requireFailure(app,game,host);
   }
 });
+
+const pngHeader=(width,height)=>{
+  const b=Buffer.alloc(24);
+  b.set([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]);
+  b.writeUInt32BE(13,8);b.write('IHDR',12,'latin1');b.writeUInt32BE(width,16);b.writeUInt32BE(height,20);
+  return b;
+};
+const hdFiles=['assets/hd/0.png','assets/hd/1.png','assets/hd/2.jpg'];
+const hdPack={width:16,height:8,files:hdFiles};
+const jpegHeader=(width,height)=>{
+  const b=Buffer.alloc(20);b.set([0xff,0xd8,0xff,0xc0,0x00,0x0b,0x08],0);
+  b.writeUInt16BE(height,7);b.writeUInt16BE(width,9);b.set([0x03,0,0,0,0,0,0],11);
+  return b;
+};
+function hdImage(path) {
+  if (path==='atlas.png') return pngHeader(512,512);
+  if (path.endsWith('.jpg')) return jpegHeader(16,8);
+  if (hdFiles.includes(path)) return pngHeader(16,8);
+  throw Error('missing '+path);
+}
+
+test('WebGPU uploads ordered HD layers and binds their sampler',async()=>{
+  const {host,game,run}=fixture({load:hdImage});
+  const app=await run({hd:hdPack});
+  host.pump(0);
+  assert.equal(host.atlases.length,1);
+  assert.deepEqual(host.hdLayers.map(x=>({layer:x.layer,w:x.source.width,h:x.source.height})),
+    [{layer:0,w:16,h:8},{layer:1,w:16,h:8},{layer:2,w:16,h:8}]);
+  assert.equal(app.stats().gpu.hdLayers,3);
+  assert.equal(host.shaders.length,1);
+  app.close();host.clean();
+});
+
+test('WebGL2 uploads decoded HD layers and passes them to draw',async()=>{
+  let seen=null;
+  const gl=()=>({
+    limit:4096,
+    uploadTexture(){return 'atlas';},
+    uploadArray({width,height,layers,images}){
+      assert.deepEqual([width,height,layers,images.length],[16,8,3,3]);
+      assert.deepEqual(images.map(i=>[i.width,i.height]),[[16,8],[16,8],[16,8]]);
+      return 'hd';
+    },
+    draw(args){seen=args;},
+    destroy(){},
+  });
+  const {host,run}=fixture({load:hdImage});
+  const app=await run({backend:'webgl2',hd:hdPack},gl);
+  host.pump(0);
+  assert.equal(seen.detail,'atlas');assert.equal(seen.hd,'hd');
+  assert.equal(app.stats().gpu.hdLayers,3);
+  app.close();host.clean();
+});
+
+test('HD tables validate before canvas creation and image failures are explicit',async()=>{
+  const bad=[
+    {width:16,height:8,files:['assets/hd/1.png','assets/hd/0.png']},
+    {width:16,height:8,files:['assets/hd/0.webp']},
+    {width:16,height:8,files:[]},
+    {width:16,height:8,files:Array.from({length:65},(_,i)=>'assets/hd/'+i+'.png')},
+    {width:4,height:4,files:['assets/hd/0.png']},
+    {width:16,height:8,files:['assets/hd/0.png'],extra:1},
+  ];
+  for (const hd of bad) {
+    const {host,run}=fixture();
+    delete host.api.createCanvas;
+    await assert.rejects(run({hd}),/HD layer/);
+    assert.deepEqual(host.contexts,[]);host.clean();
+  }
+  {
+    const {host,run}=fixture({load:path=>path==='atlas.png'?pngHeader(512,512):pngHeader(8,8)});
+    await assert.rejects(run({hd:hdPack}),/Expected a 16x8 HD layer/);
+    host.clean();
+  }
+  {
+    const {host,run}=fixture({load:path=>{if(path==='atlas.png')return pngHeader(512,512);
+      if(path===hdFiles[0])return pngHeader(16,8);throw Error('missing');}});
+    await assert.rejects(run({hd:hdPack}),/missing|Cannot load HD layer/);
+    host.clean();
+  }
+});

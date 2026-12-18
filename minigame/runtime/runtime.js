@@ -4,14 +4,14 @@ const {validatePost}=require('./post.js');
 
 // The package entry supplies wx or tt and a ready, local Wang module.
 // No browser globals, downloaded code, hidden canvas or synthetic gameplay.
-function loadAtlas(api,path) {
+function loadImage(api,path,width,height,label) {
   return new Promise((resolve,reject)=>{
     const image=api.createImage();
     const loaded=()=>{
-      if (image.width!==512 || image.height!==512) reject(Error('Expected a 512x512 sprite atlas'));
+      if (image.width!==width || image.height!==height) reject(Error('Expected a '+width+'x'+height+' '+label+': '+path));
       else resolve(image);
     };
-    const failed=()=>reject(Error('Cannot load sprite atlas: '+path));
+    const failed=()=>reject(Error('Cannot load '+label+': '+path));
     if (image.addEventListener) {
       image.addEventListener('load',loaded);
       image.addEventListener('error',failed);
@@ -21,6 +21,33 @@ function loadAtlas(api,path) {
     }
     image.src=path;
   });
+}
+
+function loadAtlas(api,path) {
+  return loadImage(api,path,512,512,'sprite atlas');
+}
+
+function validateHd(hd) {
+  if (hd===undefined || hd===null) return null;
+  if (typeof hd!=='object' || Array.isArray(hd) || Object.keys(hd).length!==3 ||
+      !Object.prototype.hasOwnProperty.call(hd,'width') || !Object.prototype.hasOwnProperty.call(hd,'height') ||
+      !Object.prototype.hasOwnProperty.call(hd,'files') || !Array.isArray(hd.files) ||
+      ![hd.width,hd.height].every(n=>Number.isInteger(n) && n>=8 && n<=4096) ||
+      hd.files.length<1 || hd.files.length>64)
+    throw Error('Invalid HD layer table');
+  hd.files.forEach((file,index)=>{
+    if (typeof file!=='string' || !/^assets\/hd\/[0-9]+\.(png|jpg)$/.test(file) ||
+        file.split('/')[2].split('.')[0]!==String(index))
+      throw Error('Invalid HD layer path: '+file);
+  });
+  return hd;
+}
+
+async function loadHd(api,hd) {
+  const images=[];
+  for (let i=0;i<hd.files.length;i++)
+    images.push(await loadImage(api,hd.files[i],hd.width,hd.height,'HD layer'));
+  return {width:hd.width,height:hd.height,layers:images.length,images};
 }
 
 function readAtlas(api,config) {
@@ -74,14 +101,16 @@ function sounds(api,bank) {
 
 // The shared browser renderer owns all GL objects. Keep only a reusable
 // descriptor here, never a view of a Wang heap between frames.
-function spriteGL(createWebGL2,canvas,image,width,height,stop,volume) {
+function spriteGL(createWebGL2,canvas,image,width,height,stop,volume,hd) {
   let lost=false,draws=0,uploads=0;
   const gl=createWebGL2(canvas,true,error=>{lost=true;stop(error);},volume);
   try {
     const atlas={width:512,height:512,layers:1};
     if (ArrayBuffer.isView(image)) atlas.pixels=image;
     else atlas.image=image;
-    const frame={width,height,detail:gl.uploadTexture(atlas),view:null,batch:null,start:0,count:0};
+    const detail=gl.uploadTexture(atlas);
+    const layers=hd ? gl.uploadArray({width:hd.width,height:hd.height,layers:hd.layers,images:hd.images}) : null;
+    const frame={width,height,detail,hd:layers,view:null,batch:null,start:0,count:0};
     return {
       resize(info) {
         const v=fit(info,width,height,Math.min(4096,gl.limit));
@@ -101,7 +130,7 @@ function spriteGL(createWebGL2,canvas,image,width,height,stop,volume) {
       },
       close(){gl.destroy();},
       stats(){return {backend:'webgl2',source:'canvas.getContext',draws,uploads,lost,
-        postDraws:volume && volume.enabled ? draws : 0};}
+        postDraws:volume && volume.enabled ? draws : 0,hdLayers:hd ? hd.layers : 0};}
     };
   } catch (error) { gl.destroy(); throw error; }
 }
@@ -112,6 +141,7 @@ async function start(api,game,config,createWebGL2) {
   if (requested!=='webgpu' && (!(requested==='auto' || requested==='webgl2') || typeof createWebGL2!=='function'))
     throw Error('Invalid backend or package requires WebGPU');
   const volume=config.post==null ? null : validatePost(config.post);
+  const hdTable=validateHd(config.hd);
   if (![width,height].every(n=>Number.isInteger(n) && n>0 && n<=65536))
     throw Error('Invalid game design resolution');
   if (game._BEParticlesMode!==undefined) throw Error('Mini-game particle rendering is unavailable');
@@ -246,6 +276,7 @@ async function start(api,game,config,createWebGL2) {
     listen('TouchEnd',e=>touch(e,'end')); listen('TouchCancel',e=>touch(e,'cancel'));
     if (api.onWindowResize && api.offWindowResize) listen('WindowResize',resize);
     const image=await readAtlas(api,config);
+    const hd=hdTable ? await loadHd(api,hdTable) : null;
     function stop(error) {
       if (closed) return;
       failure=String(error);
@@ -254,7 +285,7 @@ async function start(api,game,config,createWebGL2) {
     }
     if (requested!=='webgl2') {
       try {
-        renderer=await createRenderer(api,canvas,image,width,height,stop,volume);
+        renderer=await createRenderer(api,canvas,image,width,height,stop,volume,hd);
         if (closed) throw Error(failure || 'Mini-game closed during WebGPU startup');
         view=renderer.resize(windowInfo());
       } catch (error) {
@@ -268,7 +299,7 @@ async function start(api,game,config,createWebGL2) {
     if (!renderer) {
       backend='webgl2';
       try {
-        renderer=spriteGL(createWebGL2,canvas,image,width,height,stop,volume);
+        renderer=spriteGL(createWebGL2,canvas,image,width,height,stop,volume,hd);
         if (closed) {renderer.close();throw Error(failure || 'Mini-game closed during WebGL2 startup');}
         view=renderer.resize(windowInfo());
       } catch (error) {

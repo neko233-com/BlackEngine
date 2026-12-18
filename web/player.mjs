@@ -166,6 +166,18 @@ async function start() {
   const sampler = sprites || gl ? null : device.createSampler({
     addressModeU: "repeat", addressModeV: "repeat", magFilter: "linear", minFilter: "linear",
   });
+  // sprites.wgsl always declares HD layer bindings; browsers without HD packs
+  // bind a 1x1 white layer so the sampler stays complete.
+  let hdSampler = null, hdFallback = null;
+  if (sprites && !gl) {
+    hdSampler = device.createSampler({
+      addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge", magFilter: "linear", minFilter: "linear",
+    });
+    hdFallback = device.createTexture({size: [1, 1, 1], format: "rgba8unorm",
+      usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.TEXTURE_BINDING});
+    device.queue.writeTexture({texture: hdFallback}, new Uint8Array([255, 255, 255, 255]),
+      {bytesPerRow: 4, rowsPerImage: 1}, [1, 1, 1]);
+  }
   function uploadTexture({width, height, layers, pixels}) {
     if (sprites) checkAtlas({width,height,layers});
     if (gl) return gl.uploadTexture({width,height,layers,pixels});
@@ -178,7 +190,10 @@ async function start() {
         const group = device.createBindGroup({layout: pipeline.getBindGroupLayout(0), entries: [
           {binding: 0, resource: {buffer: ubo}},
           {binding: 1, resource: texture.createView({dimension:sprites ? "2d" : "2d-array"})},
-          ...(sprites ? [] : [{binding: 2, resource: sampler}]),
+          ...(sprites
+            ? [{binding: 2, resource: hdFallback.createView({dimension: "2d-array"})},
+               {binding: 3, resource: hdSampler}]
+            : [{binding: 2, resource: sampler}]),
         ]});
         return {texture, group};
       },

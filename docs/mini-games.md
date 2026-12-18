@@ -44,6 +44,16 @@ pwsh -NoProfile -File tools/wechat-ide.ps1 -Export $pkg.output -Sha256 $pkg.sha2
 - 可选 [后处理](windows-post-volume.md)从 `assets/post.json` 读取，构建时固定。仅作用于实际画面；旋屏重新计算暗角中心，辉光采样不越过黑边。关闭时不分配中间纹理。查看 `GameGlobal.BlackEngine.stats().gpu.postDraws` 核对累计提交；它不是 GPU 完成时间。
 - 读取 `game.settings.json` 中的分辨率、速度与日夜调色板。两个资源组都必须绑定 `assets/main.scene` 才能切换。校验后的场景随包写成 `assets/main.scene.json`；画面由 Wang 项目的精灵批次生成，并不把场景里的 3D 网格转换成精灵。
 - 只带选中组的 512×512 图集和可选的本地音效。BTX1 同时写出 RGBA8 原始数据（1 MiB，直接上传）和 PNG（仅供没有文件系统接口的宿主）；检查器逐字节比对像素。二进制读取失败不静默换图。BAK1 的每个 cue 保留编号，写为 48 kHz 立体声 PCM16 WAV。音频格式能否在特定客户端播放需实测。
+
+### 高清图层（tile >= 4096）
+
+使用 `assets/hd/hd.bin`（HDA1，整屏 RGBA 分层）的项目需要一份预先烘好的小游戏 HD 包：`assets/hd/mini/manifest.json`（`format:"be.hdmini/1"`，`width`、`height`、`layers`、`files`）和按层编号的 `0.png|jpg …`。推荐 1280×720：透明层（立绘/UI）存 PNG，整屏不透明层存 JPEG，30 层约 7.5 MB。
+
+- 不直接打包 250 MB 原始 RGBA，也不使用 `.webp`：微信代码包后缀白名单不含 webp，且真机 `wx.createImage` 对本地 webp 解码不可靠，只用白名单内的 PNG/JPEG。
+- 导出时 `mini-game.ps1` 把 `assets/hd/mini/` 复制进包的 `assets/hd/`，`game.js` 的 `config.hd` 列出各层路径；若工程存在 `assets/hd/hd.bin` 却没有烘焙包，导出直接报错，不再生成缺图的黑屏包。
+- 运行时协议与 WGL/GLES/Metal 一致：`tile >= 4096` 取第 `tile - 4096` 层，线性过滤另存一张 `TEXTURE_2D_ARRAY`（`hdMap`，WebGL2 `texImage3D` + 逐层 `texSubImage3D`；WebGPU `copyExternalImageToTexture` 写数组层），最多 64 层、单边 8..4096。没有 HD 包时绑定 1×1 白色占位层，着色器与旧包不变。
+- 导出预算仍为 16 MiB 原始总量；微信正式上传还受主包 4 MB / 总包 30 MB 限制，超限时需拆分包或参考 Unity 微信小游戏 SDK 的首包 + CDN 远程资源方式，本地开发者工具导入不受此限。
+- `GameGlobal.BlackEngine.stats().gpu.hdLayers` 为实际载入的 HD 层数。
 - 仅支持符合引擎受信任 gameplay 源码扫描约束的项目，使用固定本地导入和可选的项目内 Framework233 副本。不支持 3D、GLB、启用的粒子发射器、分包、远程更新或平台支付。原始导出总量不得超过 16 MiB，这是本工具的保守预算，不等同于平台压缩后限额。
 - 只发布固定目录和文件，拒绝链接、非法路径与意外加载器。导出工程中包含生成代码和场景数据，不要把私钥、口令等写入游戏逻辑和场景。
 
