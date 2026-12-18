@@ -1243,6 +1243,8 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - Editor 使用成功报告中的 platform（web / wechat / douyin）、backend（webgpu）及 output（工程内 build/<平台>-<32 位小写十六进制> 的绝对路径）。应用标识 applicationId 和平台 AppID 不混用。post 为 null 或完整 be.post/1。失败不能替换上次成功导出。
 - [后处理](webgpu-web-validation.md#工程后处理)只读取工程 assets/post.json，启用时对合成结果增加一次渲染。小游戏实际绘制区域由整数 left/top/vw/vh（物理像素）定义。统计 gpu.postDraws 是已提交的后处理批次数。后处理参数不进入更新包、存档或代码候选。
 - 证据层级：[小游戏](mini-games.md)在模拟平台服务与 Edge 硬件上校验包内渲染；不是官方工具或真机运行证明。
+- 小游戏平台 profile 支持 `remote`（CDN `baseUrl` 为不带查询/片段的 HTTPS，或显式回环 HTTP `127.0.0.1`/`localhost`/`[::1]`；默认 `cache:true` 与三类资源）与 `devServer`（`true`/`false` 或 `{enabled,port}`）；`devServer.enabled` 时导出要求 `remote`，入口 `config.remote` 强制改写为 `http://127.0.0.1:<port>` 且 `cache:false`，`-Serve [-ServePort N]` 导出成功后启动内置服务器托管 `<输出>/remote`。发布配置不得保留 devServer 或非回环 HTTP。
+- 内置 `tools/hot-server.mjs`/`hot-server.ps1`（`be.ps1 serve`/`be-cli.ps1 serve`）只服务显式物理挂载目录：`feed` 保持热更白名单与 GET-only，`cdn`/`static` 提供 MIME/CORS/HEAD/OPTIONS/ETag/可选 `MaxAge`，`auto` 两者自动路由；默认仅绑定回环，非回环需显式 `-AllowLan`；支持 `-Certificate`/`-PrivateKeyFile` HTTPS、`-Mount [mode:]PREFIX=DIR` 多挂载与 `-OwnerPid` 退出监控。旧 `serve-feed.ps1`/`.mjs` 行为不变。
 
 ### 4.77 移动端本地导出 [partial]
 

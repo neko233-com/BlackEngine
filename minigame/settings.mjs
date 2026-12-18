@@ -251,10 +251,12 @@ export function normalizeRemote(value) {
     throw Error('Invalid remote.baseUrl');
   let url;
   try { url = new URL(value.baseUrl); } catch { throw Error('Invalid remote.baseUrl'); }
-  if (url.protocol !== 'https:' || !url.hostname || url.username || url.password || url.search || url.hash)
-    throw Error('remote.baseUrl must be an https URL without query or fragment');
+  const localHttp = url.protocol === 'http:' &&
+    (url.hostname === '127.0.0.1' || url.hostname === 'localhost' || url.hostname === '[::1]' || url.hostname === '::1');
+  if ((url.protocol !== 'https:' && !localHttp) || !url.hostname || url.username || url.password || url.search || url.hash)
+    throw Error('remote.baseUrl must be an https URL (or loopback http for local dev) without query or fragment');
   const baseUrl = value.baseUrl.replace(/\/+$/, '');
-  if (!/^https:\/\/[^/]+(?:\/[A-Za-z0-9._~-]+)*$/.test(baseUrl)) throw Error('Invalid remote.baseUrl path');
+  if (!/^https?:\/\/[^/]+(?:\/[A-Za-z0-9._~-]+)*$/.test(baseUrl)) throw Error('Invalid remote.baseUrl path');
   const out = {baseUrl, cache: true, assets: [...REMOTE_ASSETS]};
   if (own(value, 'cache')) {
     if (typeof value.cache !== 'boolean') throw Error('Invalid remote.cache');
@@ -269,6 +271,28 @@ export function normalizeRemote(value) {
       seen.add(asset);
     }
     out.assets = REMOTE_ASSETS.filter(asset => seen.has(asset));
+  }
+  return out;
+}
+
+// Local dev server switch. true/false or {enabled, port}; null when absent.
+export function normalizeDevServer(value) {
+  if (value === undefined || value === null) return null;
+  let raw;
+  if (typeof value === 'boolean') raw = {enabled: value};
+  else if (plain(value) && Object.keys(value).length) raw = value;
+  else throw Error('Invalid devServer setting');
+  for (const key of Object.keys(raw)) {
+    if (!['enabled', 'port'].includes(key)) throw Error('Unknown devServer setting: ' + key);
+  }
+  const out = {enabled: true, port: 17890};
+  if (own(raw, 'enabled')) {
+    if (typeof raw.enabled !== 'boolean') throw Error('Invalid devServer.enabled');
+    out.enabled = raw.enabled;
+  }
+  if (own(raw, 'port')) {
+    if (!Number.isInteger(raw.port) || raw.port < 1024 || raw.port > 65535) throw Error('Invalid devServer.port');
+    out.port = raw.port;
   }
   return out;
 }
@@ -358,7 +382,7 @@ function defaultProfile() {
   return {
     appid: null, title: null, backend: null, orientation: null,
     showStatusBar: null, resizable: null, networkTimeout: null,
-    projectConfig: null, ui: null, hd: true, remote: null,
+    projectConfig: null, ui: null, hd: true, remote: null, devServer: null,
     subpackages: {mode: 'auto', loading: 'lazy', prefetch: true, independent: false}
   };
 }
@@ -378,7 +402,7 @@ export function resolveProfile(text, platform, defaults = {}) {
   else throw Error('Invalid ' + platform + ' settings: expected AppId string or object');
 
   const allowed = ['appid', 'title', 'backend', 'orientation', 'showStatusBar', 'resizable',
-    'networkTimeout', 'ui', 'hd', 'remote', 'subpackages', ...(platform === 'wechat' ? ['projectConfig'] : [])];
+    'networkTimeout', 'ui', 'hd', 'remote', 'devServer', 'subpackages', ...(platform === 'wechat' ? ['projectConfig'] : [])];
   for (const key of Object.keys(source)) {
     if (key === 'projectConfig' && platform !== 'wechat') throw Error('projectConfig is only supported on wechat');
     if (!allowed.includes(key)) throw Error('Unknown ' + platform + ' setting: ' + key);
@@ -427,6 +451,7 @@ export function resolveProfile(text, platform, defaults = {}) {
   }
   if (own(source, 'ui')) out.ui = normalizeUi(source.ui);
   if (own(source, 'remote')) out.remote = normalizeRemote(source.remote);
+  if (own(source, 'devServer')) out.devServer = normalizeDevServer(source.devServer);
   if (own(source, 'subpackages')) out.subpackages = normalizeSubpackages(source.subpackages, platform);
 
   return {
@@ -443,6 +468,7 @@ export function resolveProfile(text, platform, defaults = {}) {
     ui: out.ui,
     hd: out.hd,
     remote: out.remote,
+    devServer: out.devServer,
     subpackages: out.subpackages
   };
 }

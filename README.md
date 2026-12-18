@@ -19,7 +19,7 @@ BlackEngine 是用 Wang 开发的 2D / 3D 引擎和 Windows 编辑器。引擎�
 - [粒子检查器与各端打包](docs/player-particles.md)：按逻辑帧发射，3D 使用场景深度，也可切换 Canvas；2D 固定 Canvas。
 - [2D/3D 帧预算](docs/frame-budget.md)：一条命令在 Windows、MuMu 与 Edge 顺序采样，查看尾延迟、内存和 GPU 证据。
 - [项目身份与独立安装](docs/project-identity.md)：两个游戏可在 Windows、MuMu 并存。升级一款保留另一款的安装和缓存；Web 支持同源缓存分离。
-- [按应用签名热更](docs/project-signed-updates.md)：五种更新签名绑定应用 ID，即使误用同一把密钥也会拒绝其他游戏的资源。
+- [按应用签名热更](docs/project-signed-updates.md)：五种更新签名绑定应用 ID，即使误用同一把密钥也会拒绝其他游戏的资源。内置[本地热更/CDN 服务器](docs/hot-server.md)可通过 `tools/be.ps1 serve` 快速联调热更、HTTPS、CORS/缓存与小游戏 `remote/` 资源。
 - [运行中调整倍率与配色](docs/live-game-settings.md)：在 Game 检查器保存或用 Agent 做局部修改；同一游戏进程保留进度。只改倍率无需重新下载资源块。
 - [GPU 实战：从项目源码到安装包](docs/project-gameplay.md)：Hub 新建 [2D 生存竞技场](docs/sprite-gameplay.md) 或 3D 浮空遗迹，Wang 驱动移动、拾取与得分，能在游戏运行中替换关卡资源。Windows、MuMu、Edge 已验证；iOS 仅导出源码。
 - [项目手柄改键](docs/player-gamepads.md)：可选 `gamepad.settings.json` 为 18 个输入槽指定动作、组合或禁用。不改键盘和触控，重新构建后生效。

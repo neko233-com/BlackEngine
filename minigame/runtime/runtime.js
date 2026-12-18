@@ -14,7 +14,9 @@ function isRemote(path) {
 function validateRemote(remote) {
   if (remote===undefined || remote===null) return null;
   if (typeof remote!=='object' || Array.isArray(remote) || Object.keys(remote).length!==3 ||
-      typeof remote.baseUrl!=='string' || !/^https:\/\/[^/]+(?:\/[A-Za-z0-9._~-]+)*$/.test(remote.baseUrl) ||
+      typeof remote.baseUrl!=='string' ||
+      !(/^https:\/\/[^/]+(?:\/[A-Za-z0-9._~-]+)*$/.test(remote.baseUrl) ||
+        /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?(?:\/[A-Za-z0-9._~-]+)*$/.test(remote.baseUrl)) ||
       typeof remote.cache!=='boolean' || !Array.isArray(remote.assets) || remote.assets.length<1 ||
       remote.assets.length>3 || !remote.assets.every(a=>a==='atlas'||a==='audio'||a==='hd') ||
       new Set(remote.assets).size!==remote.assets.length)

@@ -901,6 +901,18 @@ test('remote configuration and missing assets fail before graphics',async()=>{
   }
   {
     const {host,run}=fixture();
+    await assert.rejects(run({backend:'webgpu',remote:{baseUrl:'http://192.168.1.20:17890'}}),/Invalid remote configuration/);
+    host.clean();
+  }
+  {
+    const {host,run}=fixture();
+    const app=await run({backend:'webgpu',
+      remote:{baseUrl:'http://127.0.0.1:17890',cache:false,assets:['atlas']}});
+    assert.deepEqual(app.stats().remote,{downloads:0,errors:0});
+    app.close();host.clean();
+  }
+  {
+    const {host,run}=fixture();
     await assert.rejects(run({backend:'webgpu',atlas:'remote/assets/sprites.png'}),/Remote asset/);
     host.clean();
   }

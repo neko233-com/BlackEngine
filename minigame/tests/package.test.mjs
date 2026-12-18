@@ -310,6 +310,58 @@ test('remote CDN assets move out of package budget and publish upload files', ()
   }
 });
 
+test('remote-only main over 4 MiB still moves local gameplay into a subpackage', () => {
+  const fixture = stageDir({remote: {baseUrl: 'https://cdn.example.com/game'}});
+  writeFileSync(join(fixture.stage, 'gameplay.js'), gameplay + '\n//' + 'z'.repeat(4_130_000));
+  try {
+    const summary = assemble(fixture.stage, fixture.out);
+    assert.equal(summary.subpackages, 1);
+    assert(summary.mainBytes < 4 * 1024 * 1024);
+    assert.equal(existsSync(join(fixture.out, 'pkg1', 'gameplay.js')), true);
+    assert.equal(existsSync(join(fixture.out, 'remote', 'assets', 'sprites.png')), true);
+    assert.deepEqual(inspect(fixture.out, 'wechat'), summary);
+  } finally {
+    rmSync(fixture.root, {recursive: true, force: true});
+  }
+});
+
+test('devServer forces loopback CDN base and disables remote cache', () => {
+  const fixture = stageDir({
+    remote: {baseUrl: 'https://cdn.example.com/game/'},
+    devServer: {enabled: true, port: 17901},
+    subpackages: {mode: 'auto', independent: true, loading: 'lazy', prefetch: true}
+  });
+  try {
+    const summary = assemble(fixture.stage, fixture.out);
+    assert.equal(summary.independent, true);
+    const entry = readFileSync(join(fixture.out, 'game.js'), 'utf8');
+    const config = JSON.parse(entry.match(/^const config=(.+);$/m)[1]);
+    assert.deepEqual(config.remote, {
+      baseUrl: 'http://127.0.0.1:17901', cache: false, assets: ['atlas', 'audio', 'hd']
+    });
+    const indep = readFileSync(join(fixture.out, 'indep', 'game.js'), 'utf8');
+    const indepConfig = JSON.parse(indep.match(/^const config=(.+);$/m)[1]);
+    assert.deepEqual(indepConfig.remote, config.remote);
+    assert.deepEqual(inspect(fixture.out, 'wechat'), summary);
+  } finally {
+    rmSync(fixture.root, {recursive: true, force: true});
+  }
+  const missing = stageDir({devServer: true});
+  try {
+    assert.throws(() => assemble(missing.stage, missing.out), /devServer requires remote/);
+    assert.deepEqual(readdirSync(missing.out), []);
+  } finally {
+    rmSync(missing.root, {recursive: true, force: true});
+  }
+  const bad = stageDir({devServer: {port: 70000}});
+  try {
+    assert.throws(() => assemble(bad.stage, bad.out), /devServer/);
+    assert.deepEqual(readdirSync(bad.out), []);
+  } finally {
+    rmSync(bad.root, {recursive: true, force: true});
+  }
+});
+
 test('independent subpackage rejects local payloads over the 4 MiB cap without publishing', () => {
   const fixture = stageDir({subpackages: {mode: 'auto', independent: true, mainLimitMB: 1, packageLimitMB: 4}});
   writeFileSync(join(fixture.stage, 'gameplay.js'), gameplay + '\n//' + 'z'.repeat(3.2 * 1024 * 1024) + '\n');

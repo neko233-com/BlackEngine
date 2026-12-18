@@ -71,6 +71,7 @@ test('rich platform profile canonicalizes every supported parameter', () => {
     },
     hd: false,
     remote: null,
+    devServer: null,
     subpackages: {mode: 'auto', loading: 'lazy', prefetch: true, independent: false}
   });
   const files = buildPlatformFiles({platform: 'wechat', ...resolved, packages: ['pkg1', 'pkg2']});
@@ -222,4 +223,24 @@ test('remote CDN and independent subpackage profiles validate and canonicalize',
   assert.equal(subpackagePlanLimits({independent: true}, 'wechat').independent, true);
   assert.equal(subpackagePlanLimits({independent: true}, 'wechat').independentBytes, 4 * 1024 * 1024);
   assert.equal(platformHardLimits('douyin').independentBytes, 4 * 1024 * 1024);
+});
+
+test('devServer switch and loopback HTTP remote base validate', () => {
+  const local = resolveProfile(JSON.stringify({wechat: {
+    remote: {baseUrl: 'http://127.0.0.1:17890/'},
+    devServer: {enabled: true, port: 17901}
+  }}), 'wechat', base);
+  assert.deepEqual(local.remote, {baseUrl: 'http://127.0.0.1:17890', cache: true, assets: ['atlas', 'audio', 'hd']});
+  assert.deepEqual(local.devServer, {enabled: true, port: 17901});
+  assert.deepEqual(resolveProfile(JSON.stringify({wechat: {devServer: true}}), 'wechat', base).devServer, {enabled: true, port: 17890});
+  assert.deepEqual(resolveProfile(JSON.stringify({wechat: {devServer: false}}), 'wechat', base).devServer, {enabled: false, port: 17890});
+  for (const host of ['http://localhost:8080/game', 'http://[::1]:8080/game']) {
+    assert.equal(resolveProfile(JSON.stringify({wechat: {remote: {baseUrl: host}}}), 'wechat', base).remote.baseUrl, host);
+  }
+  for (const remote of [{baseUrl: 'http://192.168.1.20:8080/game'}, {baseUrl: 'http://cdn.example.com'}]) {
+    rejects(JSON.stringify({wechat: {remote}}), 'wechat', base, /remote/);
+  }
+  for (const devServer of [{}, {port: 70000}, {port: '17890'}, {enabled: 'yes'}, {enabled: true, extra: 1}, []]) {
+    rejects(JSON.stringify({wechat: {devServer}}), 'wechat', base, /devServer/);
+  }
 });

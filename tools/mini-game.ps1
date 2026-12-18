@@ -1,9 +1,13 @@
 #requires -Version 7.5
 # Export a trusted project into a NEW local IDE folder. Never upload or invoke IDE hooks.
+# -Serve (or platform devServer.enabled) rewrites remote.baseUrl to loopback, disables
+# remote cache and starts the built-in CDN server for <out>/remote after export.
 param([Parameter(Mandatory)][string]$Project,
       [Parameter(Mandatory)][ValidateSet('wechat','douyin')][string]$Platform,
       [string]$OutDir,[string]$AppId,
-      [ValidateSet('auto','webgpu','webgl2')][string]$GraphicsBackend)
+      [ValidateSet('auto','webgpu','webgl2')][string]$GraphicsBackend,
+      [switch]$Serve,
+      [ValidateRange(0,65535)][int]$ServePort=0)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/wang.ps1"
@@ -62,6 +66,10 @@ if ($PSBoundParameters.ContainsKey('GraphicsBackend')) { $defaults.backend=$Grap
 $profile=Resolve-MiniProfile "$Project/minigame.settings.json" $Platform $defaults
 $AppId=$profile['appid']
 $GraphicsBackend=$profile['backend']
+$devServer=$profile['devServer']
+$serveEnabled=[bool]$Serve -or $ServePort -gt 0 -or ($null -ne $devServer -and [bool]$devServer['enabled'])
+$servePortValue=if ($ServePort -gt 0) { $ServePort } elseif ($null -ne $devServer -and $devServer['port']) { [int]$devServer['port'] } else { 17890 }
+if ($serveEnabled -and $null -eq $profile['remote']) { throw 'devServer/-Serve requires platform remote assets configuration' }
 
 $build=[IO.Path]::Combine($Project,'build')
 if (!$PSBoundParameters.ContainsKey('OutDir')) {
@@ -141,6 +149,7 @@ try {
         if ($null -ne $value) { $options[$key]=$value }
     }
     if ($profile['hd'] -eq $false) { $options['hd']=$false }
+    if ($serveEnabled) { $options['devServer']=@{enabled=$true;port=$servePortValue} }
     [IO.File]::WriteAllText("$stage/export.json",($options | ConvertTo-Json -Compress -Depth 8))
     $compile=& "$engine/web/compile-game.ps1" -Wang (Get-Wang -CppEmitter) -Stage $stage -Entry $entry -Sprites -MiniGame
     if ($LASTEXITCODE) { throw "Mini-game compile failed: $compile" }
@@ -159,7 +168,18 @@ try {
         if ($finalDigest -cne $postDigest) { throw 'assets/post.json changed during mini-game export' }
         Assert-BePlayerTree $bundle.FullName
         [IO.Directory]::Move($bundle.FullName,$dest)
+        if ($serveEnabled -and !(Test-Path -LiteralPath (Join-Path $dest 'remote') -PathType Container)) {
+            throw 'devServer/-Serve requires exported remote/ assets'
+        }
         $report
+        if ($serveEnabled) {
+            $remoteDir=Join-Path $dest 'remote'
+            $url="http://127.0.0.1:$servePortValue/"
+            Write-Host ''
+            Write-Host "Serving exported remote assets for local CDN checks: $url"
+            Write-Host 'Set remote.baseUrl to this URL and disable domain validation in WeChat devtools. Ctrl+C stops the server.'
+            & "$PSScriptRoot/hot-server.ps1" -Root $remoteDir -Port $servePortValue -Mode cdn
+        }
     } finally {
         if ([IO.Directory]::Exists($bundle.FullName)) { Remove-Scratch $bundle $parent }
     }

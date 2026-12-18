@@ -7,7 +7,7 @@ import {crc32, deflateSync} from 'node:zlib';
 import {createHash} from 'node:crypto';
 import {fromPng} from '../tools/texture-import.mjs';
 import {decodeBank} from '../web/audio.mjs';
-import {buildPlatformFiles, normalizeUi, normalizeRemote, subpackagePlanLimits, platformHardLimits} from './settings.mjs';
+import {buildPlatformFiles, normalizeUi, normalizeRemote, normalizeDevServer, subpackagePlanLimits, platformHardLimits} from './settings.mjs';
 import postFX from './runtime/post.js';
 
 const budget = 16 * 1024 * 1024; // Engine policy, conservative raw size before IDE processing.
@@ -29,6 +29,7 @@ function options(opts) {
   check(platform === 'wechat' || platform === 'douyin', 'Unknown mini-game platform');
   if (opts.hd !== undefined && opts.hd !== null && typeof opts.hd !== 'boolean') throw Error('Invalid hd setting');
   if (opts.remote !== undefined && opts.remote !== null) normalizeRemote(opts.remote);
+  if (opts.devServer !== undefined && opts.devServer !== null) normalizeDevServer(opts.devServer);
   const {project, game} = buildPlatformFiles({...opts, independent: opts.independent === true});
   return {project, game};
 }
@@ -127,7 +128,7 @@ function normalizeSubpackageMeta(meta) {
   check(typeof meta.prefetch==='boolean','Invalid subpackage metadata');
   return {core:[...meta.core],loading:meta.loading,prefetch:meta.prefetch};
 }
-function gameConfig({platform,width,height,post=null,backend=platform==='wechat'?'auto':'webgpu',ui=null},audio={},hd=null,paths={},subpackages=null,remote=null) {
+function gameConfig({platform,width,height,post=null,backend=platform==='wechat'?'auto':'webgpu',ui=null,devServer=null},audio={},hd=null,paths={},subpackages=null,remote=null) {
   const actualBackend=backend===null||backend===undefined ? (platform==='wechat'?'auto':'webgpu') : backend;
   check(actualBackend==='webgpu' || (platform==='wechat' && ['auto','webgl2'].includes(actualBackend)),
     'Unsupported mini-game host backend');
@@ -142,7 +143,13 @@ function gameConfig({platform,width,height,post=null,backend=platform==='wechat'
   const uiPolicy=normalizeUi(ui);
   if (uiPolicy !== null) config.ui=uiPolicy;
   if (hd!==null) config.hd=hdConfig(hd);
-  if (remote!==null && remote!==undefined) config.remote=normalizeRemote(remote);
+  let effectiveRemote=remote!==null && remote!==undefined ? normalizeRemote(remote) : null;
+  const dev=devServer===null || devServer===undefined ? null : normalizeDevServer(devServer);
+  if (dev && dev.enabled) {
+    check(effectiveRemote,'devServer requires remote assets configuration');
+    effectiveRemote={...effectiveRemote,baseUrl:'http://127.0.0.1:'+dev.port,cache:false};
+  }
+  if (effectiveRemote!==null) config.remote=effectiveRemote;
   if (subpackages!==null && subpackages!==undefined) config.subpackages=normalizeSubpackageMeta(subpackages);
   return config;
 }
@@ -582,9 +589,9 @@ export function assemble(stage,dir) {
   const {platform}=opts;
   check(platform==='wechat' || platform==='douyin','Unknown mini-game platform');
   options(opts);
-  const baseConfig=gameConfig(opts,{},null);
-  const plan=subpackagePlanLimits(opts.subpackages,platform);
   const remote=opts.remote===undefined || opts.remote===null ? null : normalizeRemote(opts.remote);
+  const baseConfig=gameConfig(opts,{},null,{},null,remote);
+  const plan=subpackagePlanLimits(opts.subpackages,platform);
   let hdBase=null;
   const hdStage=join(stage,'hd');
   if (existsSync(hdStage) && opts.hd===false) throw Error('HD layer pack conflicts with disabled hd setting');
@@ -691,7 +698,9 @@ export function assemble(stage,dir) {
     if (plan.mode==='off' || !localEntries.some(entry=>entry.movable)) {
       throw Error(`Mini-game main package ${mib(measured.mainBytes)} exceeds limit ${mib(plan.mainBytes)}; enable subpackages or raise mainLimitMB`);
     }
-    const fixedBytes=measured.mainBytes-localEntries.reduce((sum,entry)=>sum+entry.data.length,0);
+    // Non-movable local entries (scene, runtime hosts, gl) also stay in main.
+    const movableBytes=localEntries.filter(entry=>entry.movable).reduce((sum,entry)=>sum+entry.data.length,0);
+    const fixedBytes=measured.mainBytes-movableBytes;
     const planned=planSubpackages(localEntries,plan,fixedBytes);
     placement=planned.placement;
     packages=planned.packages;
