@@ -14,12 +14,12 @@ if($Gui -and (Get-Item -LiteralPath $Gui).FullName -ne $guiRoot){
 # Additional imports belong to specific editor units only. Keep the standalone
 # library independent of engine sources and of editor-only platform bindings.
 $engineImports=@{
-    'Browser.wang'=@('ui/text_field')
-    'CanvasDesigner.wang'=@('ui/canvas_asset','core/image')
-    'CanvasDevice.wang'=@('graphics/canvas_gl','ui/world_canvas')
-    'CanvasDraft.wang'=@('ui/canvas_asset')
-    'CanvasInspector.wang'=@('core/image','ui/canvas_stage')
-    'PanelStorage.wang'=@('ui/canvas_asset')
+    'Browser.wang'=@('ui/TextField')
+    'CanvasDesigner.wang'=@('ui/CanvasAsset','core/Image')
+    'CanvasDevice.wang'=@('graphics/CanvasGl','ui/WorldCanvas')
+    'CanvasDraft.wang'=@('ui/CanvasAsset')
+    'CanvasInspector.wang'=@('core/Image','ui/CanvasStage')
+    'PanelStorage.wang'=@('ui/CanvasAsset')
 }
 $editorLibraries=@{
     'AudioPlayer.wang'='winmm|msvcrt'
@@ -44,7 +44,7 @@ foreach ($root in $guiRoot,$editorRoot) {
             if ($editorLibraries.ContainsKey($unit.Name)) { $libs+='|'+$editorLibraries[$unit.Name] }
             if ($unit.Name -ceq 'Scene.wang') {
                 # Existing GL clear-color declaration takes float32 ABI parameters.
-                $source=$source -creplace '(?m)^extern "opengl32\.dll" \{\s*fn glClearColor\(r:float32,g:float32,b:float32,a:float32\);\s*\}', ''
+                $source=$source -creplace '(?m)^extern "opengl32\.dll" \{\s*fn GlClearColor\(r:float32,g:float32,b:float32,a:float32\);\s*\}', ''
             }
         }
         if ($source -match '(?m)^\s*(?:pub\s+)?extern\b') {throw "Foreign declaration: $unit"}

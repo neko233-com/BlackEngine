@@ -4,11 +4,11 @@
 param([Parameter(Mandatory)][string]$Destination)
 $ErrorActionPreference='Stop'
 $modules=@{
-    'core'='bmath image png scene texture texture_astc texture_astc_weights texture_astc_color texture_bc texture_bc7 texture_etc2'
-    'render'='pipeline raster shade shadow billboard sprite_mips'
-    'particles'='pool sim'
-    'graphics'='canvas_gl wgl_context'
-    'ui'='canvas_asset canvas_emitter canvas_stage canvas_system canvas world_canvas event batch text text_field'
+    'core'='Bmath Image Png Scene Texture TextureAstc TextureAstcWeights TextureAstcColor TextureBc TextureBc7 TextureEtc2'
+    'render'='Pipeline Raster Shade Shadow Billboard SpriteMips'
+    'particles'='Pool Sim'
+    'graphics'='CanvasGl WglContext'
+    'ui'='CanvasAsset CanvasEmitter CanvasStage CanvasSystem Canvas WorldCanvas Event Batch Text TextField'
 }
 $base=Get-Item -LiteralPath $Destination
 if(!$base.PSIsContainer -or $base.LinkType -or (Test-Path -LiteralPath "$Destination/src")){throw 'Expected fresh staging root'}

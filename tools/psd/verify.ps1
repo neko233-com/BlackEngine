@@ -19,20 +19,20 @@ import "../../src/scene/Prefab.wang" as pref;
 import "../../src/assets/Manager.wang" as assets;
 import "../../src/core/Scene.wang" as scene;
 import fs;
-@version("1")
+@Version("1")
 @test
 fn consume_real_psd() {
-    let doc = psd.load("$dir/cooked");
+    let doc = psd.Load("$dir/cooked");
     AssertEq(doc.error, "");
     AssertEq(doc.layers.Len(), 3);
-    let sc = scene.scene_new();
-    let mgr = assets.manager_new();
-    let inst = pref.prefab_instantiate(doc.prefab, sc, mgr, 200);
+    let sc = scene.SceneNew();
+    let mgr = assets.ManagerNew();
+    let inst = pref.PrefabInstantiate(doc.prefab, sc, mgr, 200);
     AssertEq(inst.entries.Len(), 2);
     AssertEq(sc.entities.Get(1 as int32).name, "按钮 改");
     Assert(!sc.entities.Get(1 as int32).visible);
-    Assert(fs.exists(pref.prefab_asset(doc.prefab, 55)));
-    let raw = psd.load("$dir/raw");
+    Assert(fs.exists(pref.PrefabAsset(doc.prefab, 55)));
+    let raw = psd.Load("$dir/raw");
     AssertEq(raw.error, "");
     AssertEq(raw.layers.Get(0 as int32).name, "RGB");
     Assert(raw.layers.Get(0 as int32).id > 4294967295);

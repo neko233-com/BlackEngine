@@ -54,6 +54,7 @@
 ## 关联工程
 
 - [工程边界](docs/projects.md) 以同一私有仓库为准。`editor/` 是原生编辑器，`editor/wang.toml` 声明 `wang-gui` 的 Git 标签，`editor/wang.lock` 固定提交。首次或缺缓存时从仓根运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。日常构建通过 `Get-BeGuiRoot` 本地核验，禁止隐式下载、改用同级源码、手写其他语言 GUI 桥或使用 WebView。升级按[工作区指南](docs/unified-editor.md#升级编辑器-gui-依赖)核验标签和锁文件。开发验收只需编译、启动和测试。不要自动打包、安装或替换现有实例。
+- 引擎源码与测试文件名是 PascalCase；锁定 `wang-gui` v0.2.0 和编辑器 `editor/tests/headless/Backend.wang` 导出保持 snake_case。改模块清单或引擎文件时同步 `editor/tools/stage-canvas.ps1`、`tools/test-wang-gui.ps1` 的 engineImports、`templates/sources/*.sha256` 与 `tools/templates.ps1` 的 manifest 引脚；改后跑 `pwsh -NoProfile -File ./editor/tests/editor_bench.ps1 -Headless`。编辑器完善按阶段提交/push，阶段与未验证项记在 `docs/editor-production.md` 和 OpenSpec。
 - 2D 和 3D 模板在 templates/sources，使用 templates/catalog.json 和 SHA-256 校验，在受管临时副本执行 tools/test-templates.ps1。不要初始化外部子模块。
 - [图标与尺寸](docs/creator.md)：源图 assets/branding/app.svg 或项目 assets/icon.svg。编辑源 SVG，不编辑 PNG / ICO。设备清单 templates/devices.json，非系统模拟器。PSD 先看 docs/psd.md；扩展字段先看 docs/inspector-library.md。
 

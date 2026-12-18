@@ -37,6 +37,10 @@ pwsh -NoProfile -File ./editor/tests/editor_bench.ps1 -AllowForeground
 
 在第一个计时帧前和最后一个计时帧后读取进程工作集与句柄数。WGL 从 277.77 增至 443.91 MiB，句柄均为 364。录制从 114.36 增至 164.55 MiB，句柄均为 164。**两条路径的工作集均有增长**。两次快照无法判断缓存、分配器和泄漏各自的影响。长时稳定性、大场景整窗和交互延迟均未验证。大规模层级行 CPU 测量另见[层级基准](hierarchy-bench.md)。
 
+## 工作集归因（2026-12-18）
+
+录制后端复测 121.50 → 174.71 MiB（+53.21 MB / 100 帧，约 545 KB/帧，句柄 183 不变）。临时探针拆分：只 Tick 约 13 KB/帧，只 Draw 约 515 KB/帧；Draw 内游戏视口约 75、加场景视口约 110、再加停靠面板与层级约 230、再加 Inspector 约 100 KB/帧，与每帧命中区/动态字符串数近似线性。微探针：丢弃 `"node"+ToString(i)` 20000 次增长约 4.46 MB（约 223 B/个），与 Wang AOT 的 WangStr 不回收一致。修复方向与状态见 [生产验证差距](../../docs/editor-production.md#本机性能)。
+
 ## 动态图片首帧
 
 仅获前台首帧测量授权后运行 `pwsh -NoProfile -File ./editor/tests/editor_bench.ps1 -ImageFrame -AllowForeground`。在临时 demo3d 编辑器绘制首帧后，复用同一 WGL 上下文，测量两个合成相机帧传入 128×128 纹理的成本。第一帧使用圆形遮罩，第二帧叠加对角透明区域。要求 GL ID 不变、六个后缓冲像素符合两幅图的前景及透明区域颜色、释放后 ID 归零。截图保留在 `build/shots/editor-image.png`。

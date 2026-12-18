@@ -209,7 +209,7 @@ function Number($value) {
     if ($v -notmatch '[.eE]') { return "$v.0" }
     return $v
 }
-function Vec($v) { return "m.v3($(Number $v[0]), $(Number $v[1]), $(Number $v[2]))" }
+function Vec($v) { return "m.V3($(Number $v[0]), $(Number $v[1]), $(Number $v[2]))" }
 function Scene-Module {
     'import "core/Bmath.wang" as m;'
     'import "core/Scene.wang" as scene;'
@@ -222,16 +222,16 @@ function Scene-Module {
     '    return words;'
     '}'
     'pub fn build_camera() -> scene.Camera {'
-    '    let cam = scene.camera_default();'
+    '    let cam = scene.CameraDefault();'
     "    cam.position = $(Vec $doc.camera.eye);"
     "    cam.target = $(Vec $doc.camera.target);"
     "    cam.fov_deg = $(Number $doc.camera.fov);"
     '    return cam;'
     '}'
     'pub fn build_scene() -> scene.Scene {'
-    '    let sc = scene.scene_new();'
+    '    let sc = scene.SceneNew();'
     '    let sun = sc.light;'
-    "    sun.dir = m.v3_norm($(Vec $doc.sun.direction));"
+    "    sun.dir = m.V3Norm($(Vec $doc.sun.direction));"
     "    sun.intensity = $(Number $doc.sun.intensity);"
     '    sun.casts_shadow = false;'
     "    sc.ambient = $(Number $doc.sun.ambient);"
@@ -242,12 +242,12 @@ function Scene-Module {
         if ($i%32 -eq 0) { "fn batch_$i(sc: scene.Scene) {" }
         $node = $doc.nodes[$i]
         $mesh = switch -CaseSensitive ($node.mesh) {
-            'plane' { 'scene.mesh_plane(1)' }
-            'cube' { 'scene.mesh_cube()' }
-            'pyramid' { 'scene.mesh_pyramid()' }
+            'plane' { 'scene.MeshPlane(1)' }
+            'cube' { 'scene.MeshCube()' }
+            'pyramid' { 'scene.MeshPyramid()' }
             default { throw 'Unknown primitive' }
         }
-        '    let e{0} = scene.entity_new({1}, "node-{1}", {2}, scene.mat_solid({3}));' -f $i,$node.id,$mesh,$node.color
+        '    let e{0} = scene.EntityNew({1}, "node-{1}", {2}, scene.MatSolid({3}));' -f $i,$node.id,$mesh,$node.color
         "    e$i.detail_layer = $($node.layer);"
         if ($node.Contains('actor')) { "    e$i.actor = $($node.actor);" }
         "    e$i.spin = $($node.spin.ToString().ToLowerInvariant());"
@@ -255,8 +255,8 @@ function Scene-Module {
         "    let t$i = e$i.transform;"
         "    t$i.position = $(Vec $node.position);"
         "    t$i.scale = $(Vec $node.scale);"
-        if ($node.Contains('yaw')) { "    t$i.rotation = m.v3(0.0, $(Number $node.yaw), 0.0);" }
-        "    scene.scene_add(sc, e$i);"
+        if ($node.Contains('yaw')) { "    t$i.rotation = m.V3(0.0, $(Number $node.yaw), 0.0);" }
+        "    scene.SceneAdd(sc, e$i);"
         if ($i%32 -eq 31 -or $i+1 -eq $doc.nodes.Count) { '}' }
     }
 }

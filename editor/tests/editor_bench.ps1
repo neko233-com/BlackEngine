@@ -30,7 +30,7 @@ function New-RecordingBenchmark([string]$Root) {
             Copy-BenchSource $file.FullName "$app/src/$($file.Name)"
         }
     }
-    foreach($name in 'pointer','view_projection','layout_dialog'){
+    foreach($name in 'Pointer','ViewProjection','LayoutDialog'){
         Copy-BenchSource "$editor/tests/headless/$name.wang" "$app/src/$name.wang"
     }
     Copy-BenchSource "$PSScriptRoot/EditorBench.wang" "$app/tests/EditorBench.wang"
