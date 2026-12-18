@@ -79,6 +79,19 @@ let v = slot.Value();
 
 底层自由函数（`TweenToF64`、`TweenToVec3`、`TweenSeek`、`TweenSetLoops`…）仍然公开，编辑器与工具链按需直接调用；`Slot` 只是它们之上的链式壳。
 
+三维走 `VecSlot`，一条缓动同时插值 x/y/z：
+
+```wang
+let move = tw.VecSlotOf(pool)
+    .From(bmath.V3(0.0, 0.0, 0.0))
+    .To(bmath.V3(2.0, 0.0, -4.0))
+    .Duration(0.4).Ease("out_cubic")
+    .Play();
+let pos = move.Value(); // bmath.Vec3
+```
+
+`VecSlot` 与 `Slot` 同壳同语义：池满 `Ok()` 为 `false`，`Kill()` 立即归还。
+
 ## 缓动表
 
 `EaseCount()` 共 22 种，0 → 0、1 → 1，名字由 `EaseKind(name)` 解析：
