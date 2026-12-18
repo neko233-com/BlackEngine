@@ -46,6 +46,35 @@ if (res.ok) {
 - `Pack` 在所有页中全局选最优（Best Short Side Fit，依次比较 `page, y, x`，同分优先不旋转）。
 - `error` 取值：`invalid_page_size`（需 1..16384）、`invalid_padding`、`invalid_border`、`invalid_max_pages`、`border_too_large`、`invalid_item`、`duplicate_id`。
 
+## 合成与导出（`src/ui/AtlasImage.wang`）
+
+`AtlasPack` 只算矩形；`AtlasImage` 负责把 RGBA 源位图按打包结果画进整页缓冲，并导出 PNG 字节与 Spine 4.x `.atlas` 文本。纯函数，无文件系统访问。
+
+```wang
+import "src/ui/AtlasImage.wang" as atlasImg;
+
+let build = atlasImg.Compose(res, sprites);        // sprites: List<SpriteBitmap>
+if (build.ok) {
+    let pngBytes = atlasImg.PagePng(build.pages.Get(0));
+    let text = atlasImg.SpineAtlasText(res, names); // names: ["page0.png"]
+}
+```
+
+| 符号 | 说明 |
+| --- | --- |
+| `SpriteBitmapNew(id, w, h, rgba)` | 源位图，非预乘 RGBA，`rgba.Len() == w*h*4`，行主序顶行在前 |
+| `Compose(res, sprites)` | 返回 `AtlasBuild`；按 `rect.page` 生成整页缓冲，背景透明；旋转矩形按顺时针 90° 摆放：`dest(dx,dy) = src(sy, sh-1-dx)` |
+| `PagePng(page)` | 输出 RGBA PNG 字节流（`Png.EncodeRgba`，color type 6，存储型 DEFLATE） |
+| `SpineAtlasText(res, pageNames)` | 输出 Spine 4.x atlas 文本；多页以空行分隔；区域名 `s<id>` |
+| `RegionName(id)` | `"s" + ToString(id)` |
+
+`Compose` 的错误码（`ok=false` 时）：`res.error` 原样返回、`invalid_sprite:<id>`、`duplicate_source:<id>`、`missing_source:<id>`、`size_mismatch:<id>`、`invalid_page:<id>`、`out_of_bounds:<id>`。
+
+`SpineAtlasText` 只输出引擎 `Spine43.AtlasLoad` 能解析的子集：单页、不旋转、`size:`/`filter:`/`pma: false`/`bounds:`。有旋转矩形返回 `rotated_region_unsupported:<id>`，页名非法返回 `unsafe_page_name`，页数不匹配 `page_name_count`，边长超过 8192 返回 `page_exceeds_spine_limit`，空结果返回 `empty`。
+
 ## 测试
 
-`tests/AtlasPack.test.wang`：10 个用例覆盖单页布局、padding/border 间距、旋转开关、多页与 `maxPages`、超大物品不占页、非法参数与重复 id、空输入、输入顺序无关、JSON 确定性、120 件压力无重叠与利用率。解释器与 native 均需通过。
+- `tests/AtlasPack.test.wang`：10 个用例覆盖单页布局、padding/border 间距、旋转开关、多页与 `maxPages`、超大物品不占页、非法参数与重复 id、空输入、输入顺序无关、JSON 确定性、120 件压力无重叠与利用率。
+- `tests/AtlasImage.test.wang`：8 个用例覆盖像素写入、顺时针旋转映射、多页合成、各类错误码、确定性、RGBA PNG 头部、`SpineAtlasText` 经 `Spine43.AtlasLoad` 回读、拒绝旋转/非法页名/超限。
+
+解释器与 native 均需通过。

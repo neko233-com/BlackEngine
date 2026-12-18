@@ -219,6 +219,20 @@ pub fn PackFind(res: PackResult, id: int64) -> PackedRect          // missing ->
 pub fn PackUtilization(res: PackResult) -> float64
 pub fn PackToJson(res: PackResult) -> string
 
+// AtlasImage.wang (optional; compose RGBA pages + Spine atlas text; docs/atlas-pack.md)
+pub class SpriteBitmap { id: int64; w: int64; h: int64; rgba: List<int64>; }
+pub fn SpriteBitmapNew(id: int64, w: int64, h: int64, rgba: List<int64>) -> SpriteBitmap
+pub class PageBitmap { w: int64; h: int64; rgba: List<int64>; }
+pub class AtlasBuild { ok: bool; error: string; res: PackResult; pages: List<PageBitmap>; }
+pub fn Compose(res: PackResult, sprites: List<SpriteBitmap>) -> AtlasBuild
+pub fn PagePng(page: PageBitmap) -> List<int64>             // RGBA PNG bytes (color type 6)
+pub fn RegionName(id: int64) -> string                       // "s<id>"
+pub class AtlasTextResult { ok: bool; error: string; text: string; }
+pub fn SpineAtlasText(res: PackResult, pageNames: List<string>) -> AtlasTextResult
+
+// Png.wang
+pub fn EncodeRgba(width: int64, height: int64, rgba: List<int64>) -> List<int64>  // color type 6, non-premultiplied
+
 // Batch.wang
 pub class UiVertex { x: float64; y: float64; u: float64; v: float64; color: int64; alpha: int64; }
 pub class DrawBatch { atlas_id: int64; start: int64; count: int64; additive: bool; }

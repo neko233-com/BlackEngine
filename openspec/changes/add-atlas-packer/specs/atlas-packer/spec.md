@@ -48,3 +48,30 @@
 #### Scenario: Large mixed set stays separated
 - **WHEN** 120 mixed-size items are packed into 256x256 pages with padding 2, border 2 and rotation enabled
 - **THEN** all 120 are placed within 4 pages, no same-page rectangles overlap, and utilization is within (0, 1]
+
+### Requirement: Page composition and Spine atlas export
+`AtlasImage` SHALL compose packed rectangles from RGBA sprite bitmaps into transparent page buffers, encode RGBA PNG bytes, and emit Spine 4.x atlas text accepted by `Spine43.AtlasLoad` or a structured error.
+
+#### Scenario: Compose RGBA pixels into pages
+- **WHEN** packed rectangles are composed with matching RGBA sprite bitmaps across one or more pages
+- **THEN** each rectangle's pixels appear at its page coordinates, untouched background stays transparent, and repeated runs produce identical page bytes
+
+#### Scenario: Rotated sprite mapping
+- **WHEN** a rectangle is packed rotated into a page too narrow for the unrotated sprite
+- **THEN** the composed page stores the sprite rotated 90 degrees clockwise with dest(dx, dy) = src(sy, sh - 1 - dx)
+
+#### Scenario: Compose rejects invalid input
+- **WHEN** the pack result is invalid, a sprite is missing, duplicated, has wrong byte length, or wrong dimensions
+- **THEN** `Compose` returns `ok=false` with the matching error code such as `missing_source:<id>` or `size_mismatch:<id>`
+
+#### Scenario: Spine atlas text round trip
+- **WHEN** an unrotated single-page pack is exported with `SpineAtlasText` and parsed by `Spine43.AtlasLoad`
+- **THEN** the sheet is valid with the page name, page size and `s<id>` region bounds equal to the packed rectangles
+
+#### Scenario: Unsupported atlas text rejected
+- **WHEN** the pack has rotated rectangles, empty results, mismatched page names, unsafe page names or page sides above 8192
+- **THEN** `SpineAtlasText` returns `ok=false` with the matching error code (`rotated_region_unsupported:<id>`, `empty`, `page_name_count`, `unsafe_page_name`, `page_exceeds_spine_limit`)
+
+#### Scenario: RGBA PNG page header
+- **WHEN** a composed page is encoded with `PagePng`
+- **THEN** the bytes start with the PNG signature and IHDR reports bit depth 8 and color type 6 with the page dimensions

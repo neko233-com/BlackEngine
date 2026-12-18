@@ -1,0 +1,239 @@
+// BlackEngine UI — atlas page compositor and Spine atlas text export.
+//
+// Pairs with AtlasPack.wang: pack rectangles first, then blit RGBA source
+// bitmaps into full page buffers, encode page PNGs and emit Spine 4.x atlas
+// text that src/lib/Spine43.wang `AtlasLoad` accepts (single page, unrotated).
+//
+// Pure module: no filesystem access. Callers write PagePng output to disk.
+
+import "AtlasPack.wang" as pack;
+import "../core/Png.wang" as png;
+
+@Version("1")
+
+// RGBA source bitmap, non-premultiplied, row-major, top row first.
+pub class SpriteBitmap {
+    id: int64;
+    w: int64;
+    h: int64;
+    rgba: List<int64>;
+}
+
+pub fn SpriteBitmapNew(id: int64, w: int64, h: int64, rgba: List<int64>) -> SpriteBitmap {
+    return new SpriteBitmap { id: id, w: w, h: h, rgba: rgba };
+}
+
+// Composed atlas page: transparent background, RGBA bytes.
+pub class PageBitmap {
+    w: int64;
+    h: int64;
+    rgba: List<int64>;
+}
+
+pub class AtlasBuild {
+    ok: bool;
+    error: string;
+    res: pack.PackResult;
+    pages: List<PageBitmap>;
+}
+
+fn FailBuild(res: pack.PackResult, error: string) -> AtlasBuild {
+    return new AtlasBuild { ok: false, error: error, res: res, pages: List.New() };
+}
+
+fn FindSpriteIndex(sprites: List<SpriteBitmap>, id: int64) -> int32 {
+    var i: int32 = 0;
+    while (i < sprites.Len()) {
+        if (sprites.Get(i).id == id) {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn ValidateSprites(sprites: List<SpriteBitmap>) -> string {
+    var i: int32 = 0;
+    while (i < sprites.Len()) {
+        let s = sprites.Get(i);
+        if (s.w < 1 || s.h < 1 || s.rgba.Len() != s.w * s.h * 4) {
+            return "invalid_sprite:" + ToString(s.id);
+        }
+        var j: int32 = i + 1;
+        while (j < sprites.Len()) {
+            if (sprites.Get(j).id == s.id) {
+                return "duplicate_source:" + ToString(s.id);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return "";
+}
+
+// Compose packed rectangles into RGBA pages. Rotated rectangles are rotated
+// 90 degrees clockwise on the page: dest(dx, dy) = src(sy, sh - 1 - dx).
+pub fn Compose(res: pack.PackResult, sprites: List<SpriteBitmap>) -> AtlasBuild {
+    if (!res.ok) {
+        return FailBuild(res, res.error);
+    }
+    let spriteIssue = ValidateSprites(sprites);
+    if (spriteIssue != "") {
+        return FailBuild(res, spriteIssue);
+    }
+    var pages: List<PageBitmap> = List.New();
+    let pageBytes = res.pageWidth * res.pageHeight * 4;
+    var p: int64 = 0;
+    while (p < res.pageCount) {
+        var px: List<int64> = List.New();
+        var k: int64 = 0;
+        while (k < pageBytes) {
+            px.Push(0);
+            k += 1;
+        }
+        pages.Push(new PageBitmap { w: res.pageWidth, h: res.pageHeight, rgba: px });
+        p += 1;
+    }
+    var r: int32 = 0;
+    while (r < res.rects.Len()) {
+        let rect = res.rects.Get(r);
+        let si = FindSpriteIndex(sprites, rect.id);
+        if (si < 0) {
+            return FailBuild(res, "missing_source:" + ToString(rect.id));
+        }
+        let src = sprites.Get(si);
+        var expectW = src.w;
+        var expectH = src.h;
+        if (rect.rotated) {
+            expectW = src.h;
+            expectH = src.w;
+        }
+        if (rect.w != expectW || rect.h != expectH) {
+            return FailBuild(res, "size_mismatch:" + ToString(rect.id));
+        }
+        if (rect.page < 0 || rect.page >= pages.Len()) {
+            return FailBuild(res, "invalid_page:" + ToString(rect.id));
+        }
+        if (rect.x < 0 || rect.y < 0 || rect.x + rect.w > res.pageWidth || rect.y + rect.h > res.pageHeight) {
+            return FailBuild(res, "out_of_bounds:" + ToString(rect.id));
+        }
+        let page = pages.Get(rect.page as int32);
+        var dy: int64 = 0;
+        while (dy < rect.h) {
+            var dx: int64 = 0;
+            while (dx < rect.w) {
+                var sx = dx;
+                var sy = dy;
+                if (rect.rotated) {
+                    sx = dy;
+                    sy = src.h - 1 - dx;
+                }
+                let dstBase = ((rect.y + dy) * page.w + (rect.x + dx)) * 4;
+                let srcBase = (sy * src.w + sx) * 4;
+                page.rgba.Set(dstBase as int32, src.rgba.Get(srcBase as int32));
+                page.rgba.Set((dstBase + 1) as int32, src.rgba.Get((srcBase + 1) as int32));
+                page.rgba.Set((dstBase + 2) as int32, src.rgba.Get((srcBase + 2) as int32));
+                page.rgba.Set((dstBase + 3) as int32, src.rgba.Get((srcBase + 3) as int32));
+                dx += 1;
+            }
+            dy += 1;
+        }
+        r += 1;
+    }
+    return new AtlasBuild { ok: true, error: "", res: res, pages: pages };
+}
+
+// Encode one composed page as an RGBA PNG byte stream (color type 6).
+pub fn PagePng(page: PageBitmap) -> List<int64> {
+    return png.EncodeRgba(page.w, page.h, page.rgba);
+}
+
+// Stable Spine region name for an item id: `s<id>`.
+pub fn RegionName(id: int64) -> string {
+    return "s" + ToString(id);
+}
+
+fn SafePageName(name: string) -> bool {
+    if (name.Len() < 5 || name.Len() > 128) {
+        return false;
+    }
+    if (!name.EndsWith(".png") || name.StartsWith(".") || name.Contains("..")) {
+        return false;
+    }
+    let valid = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-";
+    var i: int64 = 0;
+    while (i < name.Len()) {
+        if (!valid.Contains(name.Substr(i as int32, 1))) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+pub class AtlasTextResult {
+    ok: bool;
+    error: string;
+    text: string;
+}
+
+fn FailText(error: string) -> AtlasTextResult {
+    return new AtlasTextResult { ok: false, error: error, text: "" };
+}
+
+// Spine 4.x atlas text, one page block per page, separated by a blank line.
+// Matches the subset accepted by src/lib/Spine43.wang `AtlasLoad`: a single
+// page, unrotated regions, `bounds: x,y,w,h`, `size: W,H`, `filter`, `pma: false`.
+// Rotated packed rects are rejected explicitly instead of emitting text the
+// engine parser refuses.
+pub fn SpineAtlasText(res: pack.PackResult, pageNames: List<string>) -> AtlasTextResult {
+    if (!res.ok) {
+        return FailText(res.error);
+    }
+    if (res.rects.Len() == 0 || res.pageCount == 0) {
+        return FailText("empty");
+    }
+    if (pageNames.Len() != res.pageCount) {
+        return FailText("page_name_count");
+    }
+    if (res.pageWidth < 1 || res.pageHeight < 1 || res.pageWidth > 8192 || res.pageHeight > 8192) {
+        return FailText("page_exceeds_spine_limit");
+    }
+    var n: int32 = 0;
+    while (n < pageNames.Len()) {
+        if (!SafePageName(pageNames.Get(n))) {
+            return FailText("unsafe_page_name");
+        }
+        n += 1;
+    }
+    var r: int32 = 0;
+    while (r < res.rects.Len()) {
+        let rect = res.rects.Get(r);
+        if (rect.rotated) {
+            return FailText("rotated_region_unsupported:" + ToString(rect.id));
+        }
+        r += 1;
+    }
+    var lines: List<string> = List.New();
+    var p: int64 = 0;
+    while (p < res.pageCount) {
+        if (p > 0) {
+            lines.Push("");
+        }
+        lines.Push(pageNames.Get(p as int32));
+        lines.Push("size: " + ToString(res.pageWidth) + "," + ToString(res.pageHeight));
+        lines.Push("filter: Linear,Linear");
+        lines.Push("pma: false");
+        var i: int32 = 0;
+        while (i < res.rects.Len()) {
+            let rect = res.rects.Get(i);
+            if (rect.page == p) {
+                lines.Push(RegionName(rect.id));
+                lines.Push("bounds: " + ToString(rect.x) + "," + ToString(rect.y) + "," + ToString(rect.w) + "," + ToString(rect.h));
+            }
+            i += 1;
+        }
+        p += 1;
+    }
+    return new AtlasTextResult { ok: true, error: "", text: lines.Join("\n") + "\n" };
+}
