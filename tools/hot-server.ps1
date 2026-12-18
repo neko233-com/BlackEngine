@@ -2,9 +2,10 @@
 # BlackEngine built-in local hot-update / CDN HTTP(S) server (loopback by default).
 param(
     [Alias('Directory')][string]$Root,
+    [string]$Project,
     [string[]]$Mount=@(),
     [ValidateSet('auto','feed','cdn','static')][string]$Mode='auto',
-    [ValidateRange(1024,65535)][int]$Port=17890,
+    [ValidateRange(1024,65535)][int]$Port=6570,
     [string]$Bind='127.0.0.1',
     [string]$Certificate,
     [string]$PrivateKeyFile,
@@ -29,6 +30,7 @@ if ($CliArgs.Count) {
         if ($token -cnotmatch '^--?([A-Za-z][A-Za-z0-9]*)$') { throw "Unknown serve argument: $token" }
         switch ($Matches[1].ToLowerInvariant()) {
             { $_ -in 'root','directory' } { $bound.Root=Read-Next $token }
+            'project' { $bound.Project=Read-Next $token }
             'mount' { $mountList += Read-Next $token }
             'mode' { $bound.Mode=Read-Next $token }
             'port' { $bound.Port=[int](Read-Next $token) }
@@ -47,7 +49,13 @@ if ($CliArgs.Count) {
     return
 }
 if ([bool]$Certificate -ne [bool]$PrivateKeyFile) { throw 'Specify both -Certificate and -PrivateKeyFile or neither' }
-if (!$Root -and !$Mount.Count) { throw 'Specify -Root or at least one -Mount [mode:]PREFIX=DIR' }
+if (!$Root -and !$Mount.Count -and $Project) {
+    $proj=Get-Item -LiteralPath $Project -Force
+    if (!$proj.PSIsContainer -or $proj.LinkType) { throw "Expected a physical project directory: $Project" }
+    $Root=Join-Path $proj.FullName '.local-cdn-server'
+    if (!(Test-Path -LiteralPath $Root -PathType Container)) { [void](New-Item -ItemType Directory -Path $Root) }
+}
+if (!$Root -and !$Mount.Count) { throw 'Specify -Project, -Root or at least one -Mount [mode:]PREFIX=DIR' }
 $cli=@("$PSScriptRoot/hot-server.mjs")
 if ($Root) {
     $item=Get-Item -LiteralPath $Root -Force

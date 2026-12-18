@@ -285,7 +285,7 @@ export function normalizeDevServer(value) {
   for (const key of Object.keys(raw)) {
     if (!['enabled', 'port'].includes(key)) throw Error('Unknown devServer setting: ' + key);
   }
-  const out = {enabled: true, port: 17890};
+  const out = {enabled: true, port: 6570};
   if (own(raw, 'enabled')) {
     if (typeof raw.enabled !== 'boolean') throw Error('Invalid devServer.enabled');
     out.enabled = raw.enabled;

@@ -31,7 +31,7 @@ Built-in commands:
   player    windows|android|ios|web [-Graph assets/player.graph.json] [-AssetGroup main] [-VerifyInstall] [-Bundle -UpdateUrl url -PublicKey key.der]
             Without -Graph: [-Scene path] [-Texture palette.json|image.png] [-Audio bank.json|clip.wav]
   live      -Scene path [-Launch]   rebuild changed scenes only
-  serve     -Root DIR [-Mode feed|cdn|auto|static] [-Port 17890] [-Mount [mode:]PREFIX=DIR ...]
+  serve     -Project DIR | -Root DIR [-Mode feed|cdn|auto|static] [-Port 6570] [-Mount [mode:]PREFIX=DIR ...]
             built-in local hot-update / CDN server (loopback by default)
   asset     ensure|verify|resolve|refs|pin|rename|move ...  stable GUID sidecars and refactor
   doctor    verify pwsh version, wang.exe, JDK/SDK/adb availability

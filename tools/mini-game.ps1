@@ -1,7 +1,8 @@
 #requires -Version 7.5
 # Export a trusted project into a NEW local IDE folder. Never upload or invoke IDE hooks.
 # -Serve (or platform devServer.enabled) rewrites remote.baseUrl to loopback, disables
-# remote cache and starts the built-in CDN server for <out>/remote after export.
+# remote cache and starts the built-in CDN server for <project>/.local-cdn-server.
+# Exported remote assets are synchronized into <project>/.local-cdn-server (the project CDN root).
 param([Parameter(Mandatory)][string]$Project,
       [Parameter(Mandatory)][ValidateSet('wechat','douyin')][string]$Platform,
       [string]$OutDir,[string]$AppId,
@@ -39,6 +40,21 @@ function Remove-Scratch([IO.DirectoryInfo]$Dir,[string]$Parent) {
         $actual.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected mini-game scratch path' }
     $actual.Delete($true)
 }
+function Sync-LocalCdn([string]$Source,[string]$Root) {
+    if (!(Test-Path -LiteralPath $Root -PathType Container)) {
+        [void][IO.Directory]::CreateDirectory($Root)
+    }
+    $dir=Get-Item -LiteralPath $Root -Force
+    if (!$dir.PSIsContainer -or $dir.LinkType -or $dir.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Project CDN root must be a physical directory: $Root"
+    }
+    # Preserve hidden editor/server settings (for example .server.json); refresh served assets.
+    Get-ChildItem -LiteralPath $Root -Force | Where-Object { !$_.Name.StartsWith('.') } |
+        Remove-Item -Recurse -Force
+    Get-ChildItem -LiteralPath $Source -Force | Where-Object { !$_.Name.StartsWith('.') } | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination $Root -Recurse -Force
+    }
+}
 
 $Project=(Get-Item -LiteralPath $Project -Force).FullName
 Check-Path $Project
@@ -68,8 +84,9 @@ $AppId=$profile['appid']
 $GraphicsBackend=$profile['backend']
 $devServer=$profile['devServer']
 $serveEnabled=[bool]$Serve -or $ServePort -gt 0 -or ($null -ne $devServer -and [bool]$devServer['enabled'])
-$servePortValue=if ($ServePort -gt 0) { $ServePort } elseif ($null -ne $devServer -and $devServer['port']) { [int]$devServer['port'] } else { 17890 }
+$servePortValue=if ($ServePort -gt 0) { $ServePort } elseif ($null -ne $devServer -and $devServer['port']) { [int]$devServer['port'] } else { 6570 }
 if ($serveEnabled -and $null -eq $profile['remote']) { throw 'devServer/-Serve requires platform remote assets configuration' }
+$cdnRoot=Join-Path $Project '.local-cdn-server'
 
 $build=[IO.Path]::Combine($Project,'build')
 if (!$PSBoundParameters.ContainsKey('OutDir')) {
@@ -168,17 +185,20 @@ try {
         if ($finalDigest -cne $postDigest) { throw 'assets/post.json changed during mini-game export' }
         Assert-BePlayerTree $bundle.FullName
         [IO.Directory]::Move($bundle.FullName,$dest)
-        if ($serveEnabled -and !(Test-Path -LiteralPath (Join-Path $dest 'remote') -PathType Container)) {
+        $remoteDir=Join-Path $dest 'remote'
+        if (Test-Path -LiteralPath $remoteDir -PathType Container) {
+            Sync-LocalCdn $remoteDir $cdnRoot
+        }
+        if ($serveEnabled -and !(Test-Path -LiteralPath $remoteDir -PathType Container)) {
             throw 'devServer/-Serve requires exported remote/ assets'
         }
         $report
         if ($serveEnabled) {
-            $remoteDir=Join-Path $dest 'remote'
             $url="http://127.0.0.1:$servePortValue/"
             Write-Host ''
-            Write-Host "Serving exported remote assets for local CDN checks: $url"
+            Write-Host "Serving project CDN root for local CDN checks: $url ($cdnRoot)"
             Write-Host 'Set remote.baseUrl to this URL and disable domain validation in WeChat devtools. Ctrl+C stops the server.'
-            & "$PSScriptRoot/hot-server.ps1" -Root $remoteDir -Port $servePortValue -Mode cdn
+            & "$PSScriptRoot/hot-server.ps1" -Project $Project -Port $servePortValue -Mode cdn
         }
     } finally {
         if ([IO.Directory]::Exists($bundle.FullName)) { Remove-Scratch $bundle $parent }

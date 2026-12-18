@@ -4,7 +4,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import {lstat, open, realpath} from 'node:fs/promises';
-import {readFileSync} from 'node:fs';
+import {readFileSync, mkdirSync, statSync} from 'node:fs';
 import {resolve, join, relative, isAbsolute} from 'node:path';
 import {pipeline} from 'node:stream/promises';
 import {pathToFileURL} from 'node:url';
@@ -17,6 +17,8 @@ const MIME=Object.freeze({
   '.m4a':'audio/mp4','.json':'application/json','.txt':'text/plain; charset=utf-8'
 });
 const MODES=new Set(['auto','feed','cdn','static']);
+const DEFAULT_PORT=6570;
+const LOCAL_CDN_DIR='.local-cdn-server';
 const MAX_FILE=64*1024*1024;
 const LOOPBACK=new Set(['127.0.0.1','::1','localhost']);
 
@@ -90,10 +92,19 @@ export async function createHotServer(options={}) {
     throw Error('Hot server binds loopback only; pass --allow-lan to bind '+host);
   const maxAge=options.maxAge===undefined ? 0 : Number(options.maxAge);
   if (!Number.isInteger(maxAge) || maxAge<0 || maxAge>31536000) throw Error('Invalid maxAge');
-  const port=options.port===undefined ? 17890 : Number(options.port);
+  const port=options.port===undefined ? DEFAULT_PORT : Number(options.port);
   if (!Number.isInteger(port) || port<0 || port>65535) throw Error('Invalid port');
+  let rootDir=options.root;
+  if (!rootDir && options.project) {
+    const project=resolve(String(options.project));
+    const info=statSync(project,{throwIfNoEntry:false});
+    if (!info || !info.isDirectory()) throw Error('Project directory not found: '+options.project);
+    rootDir=join(project,LOCAL_CDN_DIR);
+    try { mkdirSync(rootDir); }
+    catch (error) { if (!error || error.code!=='EEXIST') throw error; }
+  }
   const rawMounts=[];
-  if (options.root) rawMounts.push({prefix:'', dir:String(options.root), mode});
+  if (rootDir) rawMounts.push({prefix:'', dir:String(rootDir), mode});
   if (Array.isArray(options.mounts)) {
     for (const spec of options.mounts) {
       if (typeof spec==='string') rawMounts.push(parseMountSpec(spec,mode));
@@ -104,7 +115,7 @@ export async function createHotServer(options={}) {
       } else throw Error('Invalid mount');
     }
   }
-  if (!rawMounts.length) throw Error('Specify --root or --mount');
+  if (!rawMounts.length) throw Error('Specify --project, --root or --mount');
   const seen=new Set();
   for (const m of rawMounts) {
     if (seen.has(m.prefix)) throw Error('Duplicate mount prefix: '+(m.prefix||'/'));
@@ -258,7 +269,7 @@ export async function createHotServer(options={}) {
 }
 
 export function parseArgs(argv) {
-  const options={root:null,mounts:[],mode:'auto',port:17890,host:'127.0.0.1',
+  const options={root:null,project:null,mounts:[],mode:'auto',port:DEFAULT_PORT,host:'127.0.0.1',
     cert:null,key:null,maxAge:0,owner:0,quiet:false,allowLan:false};
   const mountSpecs=[];
   const value=name=>{
@@ -269,6 +280,7 @@ export function parseArgs(argv) {
   for (;i<argv.length;i++) {
     const a=argv[i];
     if (a==='--root') options.root=value(a);
+    else if (a==='--project') options.project=value(a);
     else if (a==='--mount') mountSpecs.push(value(a));
     else if (a==='--mode') options.mode=value(a).toLowerCase();
     else if (a==='--port') options.port=Number(value(a));
@@ -285,7 +297,15 @@ export function parseArgs(argv) {
   if (!Number.isInteger(options.port) || options.port<0 || options.port>65535) throw Error('Invalid port');
   if (!Number.isInteger(options.maxAge) || options.maxAge<0 || options.maxAge>31536000) throw Error('Invalid max-age');
   if (!Number.isInteger(options.owner) || options.owner<0) throw Error('Invalid owner PID');
-  if (!options.root && !mountSpecs.length) throw Error('Specify --root or --mount');
+  if (!options.root && !mountSpecs.length && options.project) {
+    const project=resolve(options.project);
+    const info=statSync(project,{throwIfNoEntry:false});
+    if (!info || !info.isDirectory()) throw Error('Project directory not found: '+options.project);
+    options.root=join(project,LOCAL_CDN_DIR);
+    try { mkdirSync(options.root); }
+    catch (error) { if (!error || error.code!=='EEXIST') throw error; }
+  }
+  if (!options.root && !mountSpecs.length) throw Error('Specify --project, --root or --mount');
   for (const spec of mountSpecs) options.mounts.push(parseMountSpec(spec,options.mode));
   return options;
 }

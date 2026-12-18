@@ -232,8 +232,8 @@ test('devServer switch and loopback HTTP remote base validate', () => {
   }}), 'wechat', base);
   assert.deepEqual(local.remote, {baseUrl: 'http://127.0.0.1:17890', cache: true, assets: ['atlas', 'audio', 'hd']});
   assert.deepEqual(local.devServer, {enabled: true, port: 17901});
-  assert.deepEqual(resolveProfile(JSON.stringify({wechat: {devServer: true}}), 'wechat', base).devServer, {enabled: true, port: 17890});
-  assert.deepEqual(resolveProfile(JSON.stringify({wechat: {devServer: false}}), 'wechat', base).devServer, {enabled: false, port: 17890});
+  assert.deepEqual(resolveProfile(JSON.stringify({wechat: {devServer: true}}), 'wechat', base).devServer, {enabled: true, port: 6570});
+  assert.deepEqual(resolveProfile(JSON.stringify({wechat: {devServer: false}}), 'wechat', base).devServer, {enabled: false, port: 6570});
   for (const host of ['http://localhost:8080/game', 'http://[::1]:8080/game']) {
     assert.equal(resolveProfile(JSON.stringify({wechat: {remote: {baseUrl: host}}}), 'wechat', base).remote.baseUrl, host);
   }

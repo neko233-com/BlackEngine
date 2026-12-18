@@ -30,7 +30,7 @@ pwsh -NoProfile -File tools/mini-game.ps1 -Project "$pwd/build/island" -Platform
 | `hd` | 两者 | 布尔值，默认 `true`；`false` 时跳过 `assets/hd/mini` 且不打包 HD 层 |
 | `ui` | 两者 | 运行时输入/触摸策略，写入 `game.js` 的 `config.ui` |
 | `remote` | 两者 | 可选 CDN 配置 `{baseUrl:"https://...",cache:boolean,assets:["atlas"\|"audio"\|"hd"]}`；`baseUrl` 必须为不带查询/片段的 https 地址（本地联调可显式使用 `http://127.0.0.1` / `localhost` / `[::1]` 回环地址），默认缓存并搬运三类资源 |
-| `devServer` | 两者 | 本地联调开关：`true`/`false` 或 `{enabled:boolean,port:1024..65535}`；启用后要求已配置 `remote`，导出时把 CDN 地址改写为 `http://127.0.0.1:<port>` 且 `cache:false`，并自动启动内置 CDN 服务器托管 `<输出>/remote`，详见 [hot-server.md](hot-server.md) |
+| `devServer` | 两者 | 本地联调开关：`true`/`false` 或 `{enabled:boolean,port:1024..65535}`；启用后要求已配置 `remote`，导出时把 CDN 地址改写为 `http://127.0.0.1:<port>` 且 `cache:false`，并自动启动内置 CDN 服务器托管 `<项目>/.local-cdn-server`（导出时从 `<输出>/remote` 同步），详见 [hot-server.md](hot-server.md) |
 | `subpackages` | 两者 | 分包策略：`"auto"`（默认）、`"off"`，或对象 `{mode:"auto"\|"off",loading:"lazy"\|"eager",prefetch:boolean,independent:boolean,mainLimitMB,totalLimitMB,packageLimitMB,maxPackages}`；不得高于平台硬限 |
 
 `ui` 当前支持 `input: "touch"` 与 `touch` 策略：`tap`（轻点映射确认键 J）、`drag`（按住拖动映射方向键）、`menu`（右上角保留 G 菜单）、`choice`（`thirds` 按屏幕左中右映射 J/K/L，或 `off` 关闭）、`zones`（1..8 个归一化触控区域 `{key,x,y,w,h,label?}`，坐标 0..1 且不越界）。`key` 取 `J/K/L/G/U` 或 `left/right/up/down`；命中区域时按下并保持对应键位，结束释放，不触发普通轻点。多指可同时按住多个区域。
@@ -82,7 +82,7 @@ pwsh -NoProfile -File tools/mini-game.ps1 -Project "$pwd/build/island" -Platform
 - `mode: "off"` 且主包超限、总包超限、包数超限或单文件超过 `packageLimitMB` 时导出直接报错，不写产物。`inspect` 会解析 `game.json.subpackages`，校验入口路径前缀、文件树、核心包列表与各包/主包大小。
 - 独立分包：`independent: true` 会在 `indep/` 生成完整可独立启动的副本（自有 `game.js`、运行时、gameplay、本地场景/图集/音效/HD），并在 `game.json.subpackages` 末尾追加 `{name:"indep",root:"indep/",independent:true}`；启动路径进入 `indep/` 时不依赖主包或普通分包。独立副本硬限 4 MB（平台官方限制），本地总资源超限时导出直接拒绝，此时可把 `atlas`/`audio`/`hd` 配到 `remote` 缩小本地包再开启。`inspect` 会校验独立入口配置、文件树、4 MB 上限，以及每个文件与主包/普通分包同源字节一致。
 - 远程 CDN：`remote` 将选定资源移到输出根目录的 `remote/` 并改写入口路径为 `remote/...`，同时在 `config.remote` 写入 `{baseUrl,cache,assets}`；`project.config.json` 通过 `packOptions.ignore` 忽略 `remote/`，不计入本地包限额与 16 MiB 预算，需自行把 `remote/` 内容上传到 `baseUrl` 对应的 CDN 目录（URL = `baseUrl + 去掉 remote/ 前缀的路径`）。运行时用 `wx/tt.downloadFile`（15 秒超时、失败重试 1 次、并发去重）下载；`cache: true` 时断言存在并缓存到 `USER_DATA_PATH`，音效/HD 仍按需触发，图集在启动阶段下载，失败会显示原生加载遮罩/错误弹窗。远程只搬运资源，不下载或执行远程代码。独立分包内的远程资源仍共享 CDN 路径。微信代码包后缀白名单仍生效（HD 只用 PNG/JPEG）。
-- 本地热更与 CDN 验证：引擎内置 `tools/hot-server.ps1` / `tools/be.ps1 serve`，可单挂或同时挂载热更 feed 与 CDN 资源目录，支持 MIME/CORS/缓存头/ETag/HTTPS；小游戏可在 `minigame.settings.json` 设 `devServer: {enabled:true,port:17890}` 或导出时加 `-Serve [-ServePort N]`，导出包自动把 `remote.baseUrl` 指向 `http://127.0.0.1:<port>`（仅回环开发特例、强制 `cache:false`）并启动服务器托管 `<输出>/remote`。发布前关闭 `devServer` 并恢复 HTTPS CDN。详见 [hot-server.md](hot-server.md)。
+- 本地热更与 CDN 验证：引擎内置 `tools/hot-server.ps1` / `tools/be.ps1 serve`，可单挂或同时挂载热更 feed 与 CDN 资源目录，支持 MIME/CORS/缓存头/ETag/HTTPS；小游戏可在 `minigame.settings.json` 设 `devServer: {enabled:true,port:6570}` 或导出时加 `-Serve [-ServePort N]`，导出包自动把 `remote.baseUrl` 指向 `http://127.0.0.1:<port>`（仅回环开发特例、强制 `cache:false`）并启动服务器托管 `<项目>/.local-cdn-server`（导出时从 `<输出>/remote` 同步）。发布前关闭 `devServer` 并恢复 HTTPS CDN。详见 [hot-server.md](hot-server.md)。
 
 ## 微信开发者工具：检查与打开
 
@@ -152,3 +152,4 @@ node minigame/tests/verify-package.mjs <输出目录> wechat --webgpu
 - 右上角轻点：映射 `G`（bit 128）菜单；选项态（`pose[2] === 1`）按屏幕左/中/右三分之一映射 `J/K/L`。
 
 以上行为均可由 `minigame.settings.json` 的平台 `ui.touch` 策略覆盖：`choice:"off"` 关闭三分区选择，`tap:false`/`drag:false`/`menu:false` 分别关闭对应手势，`zones` 可给手机端补充任意自定义按钮热区（例如把 K/L 映射到右下角区域）。触摸和暂停恢复会清空热区状态。
+

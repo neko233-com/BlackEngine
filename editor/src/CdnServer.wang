@@ -1,0 +1,476 @@
+// Engine built-in local hot-update / CDN server controller for the editor.
+// Project convention: <project>/.local-cdn-server is the CDN root; default HTTP port 6570.
+import gui;
+import "Local.wang" as lang;
+import "Host.wang" as host;
+@Version("1")
+
+let DEFAULT_PORT:int64=6570;
+let CONFIG_NAME:string=".server.json";
+let INK:int64=0xe6e6e6;
+let MUTED:int64=0xaab2bb;
+let BODY:int64=0x252525;
+let CARD:int64=0x303030;
+let FIELD:int64=0x1b1b1b;
+let PANEL:int64=0x3a3a3a;
+let HEAD:int64=0x4a4a4a;
+let ACCENT:int64=0x31516e;
+let PRIMARY:int64=0x2f6fb3;
+let SUCCESS:int64=0x4cc38a;
+let WARN:int64=0xe3b341;
+let DANGER:int64=0xf85149;
+let IDLE:int64=0x6e7681;
+let LINK:int64=0x86bde4;
+
+pub class Session {
+    engine:string; project:string; root:string;
+    port:int64; mode:string;
+    running:bool; starting:bool; failed:bool; error:string;
+    task:host.TaskHandle; readyUrl:string; clearAt:int64;
+    editing:bool; draft:string; replace:bool; focused:bool;
+    message:string;
+}
+pub fn Create(engine:string,project:string)->Session{
+    var proj=project.Replace("/","\\");
+    while(proj.Len()>3 && proj.EndsWith("\\")){proj=proj.Substr(0,proj.Len()-1);}
+    var root="";
+    if(proj!=""){root=proj+"\\.local-cdn-server";}
+    let s=new Session{engine:engine,project:proj,root:root,port:DEFAULT_PORT,mode:"auto",
+        running:false,starting:false,failed:false,error:"",task:host.Task(),readyUrl:"",clearAt:0,
+        editing:false,draft:ToString(DEFAULT_PORT),replace:false,focused:false,message:""};
+    LoadConfig(s);
+    s.draft=ToString(s.port);
+    return s;
+}
+pub fn PortText(s:Session)->string{return ToString(s.port);}
+pub fn Url(s:Session)->string{return "http://127.0.0.1:"+ToString(s.port)+"/";}
+pub fn Root(s:Session)->string{return s.root;}
+pub fn Mode(s:Session)->string{return s.mode;}
+pub fn Running(s:Session)->bool{return s.running;}
+pub fn Color(s:Session)->int64{
+    if(s.running){return SUCCESS;}
+    if(s.starting){return WARN;}
+    if(s.failed){return DANGER;}
+    return IDLE;
+}
+pub fn Status(s:Session)->int32{
+    if(s.running){return 2;}
+    if(s.starting){return 1;}
+    if(s.failed){return 3;}
+    return 0;
+}
+pub fn ValidMode(mode:string)->bool{
+    return mode=="auto" || mode=="cdn" || mode=="feed" || mode=="static";
+}
+pub fn DigitsOnly(text:string)->string{
+    var out="";
+    var i:int32=0;
+    while(i<text.Len() && out.Len()<5){
+        let c=text.Substr(i,1);
+        if("0123456789".IndexOf(c)>=0){out=out+c;}
+        i+=1;
+    }
+    return out;
+}
+pub fn ParsePort(text:string)->int64{
+    if(text=="" || text.Len()>5){return -1;}
+    var i:int32=0;
+    while(i<text.Len()){
+        if("0123456789".IndexOf(text.Substr(i,1))<0){return -1;}
+        i+=1;
+    }
+    let n=ParseI64(text);
+    if(n<1024 || n>65535){return -1;}
+    return n;
+}
+fn K(name:string)->ptr{return Ptr.Resolve("kernel32.dll",name);}
+fn DirOk(path:string)->bool{
+    let name=gui.to_utf16(path);
+    let attr=Ptr.CallI32(K("GetFileAttributesW"),name);
+    Ptr.Free(name);
+    return attr!=-1 && attr/16%2==1;
+}
+fn EnsureDir(path:string)->bool{
+    if(DirOk(path)){return true;}
+    let name=gui.to_utf16(path);
+    let ok=Ptr.CallI32(K("CreateDirectoryW"),name,0)!=0;
+    Ptr.Free(name);
+    return ok && DirOk(path);
+}
+fn Encode(s:Session)->string{
+    return "\{\n  \"format\": \"be.localcdn/1\",\n  \"port\": "+ToString(s.port)+",\n  \"mode\": \""+s.mode+"\"\n\}\n";
+}
+fn LoadConfig(s:Session){
+    if(s.project=="" || !host.Safe(s.project+"/.local-cdn-server/"+CONFIG_NAME)){return;}
+    let blob=host.BoundedSnapshot(s.project+"/.local-cdn-server/"+CONFIG_NAME,4096,true,1);
+    if(Ptr.IsNull(blob.data)){return;}
+    let text=host.Ascii(blob.data,blob.size);
+    Ptr.Free(blob.data);
+    let trimmed=text.Trim();
+    if(!trimmed.StartsWith("\{") || !trimmed.EndsWith("\}")){return;}
+    let data=Json.Parse(trimmed);
+    if(Json.AsString(Json.Get(data,"format"))!="be.localcdn/1"){return;}
+    let port=Json.AsI64(Json.Get(data,"port"));
+    let mode=Json.AsString(Json.Get(data,"mode"));
+    if(port>=1024 && port<=65535){s.port=port;}
+    if(ValidMode(mode)){s.mode=mode;}
+}
+fn SaveConfig(s:Session)->bool{
+    if(s.project=="" || !host.Safe(s.project)){return false;}
+    if(!EnsureDir(s.root)){return false;}
+    let id=host.NewRoom();
+    if(id==""){return false;}
+    let path=s.root+"\\"+CONFIG_NAME;
+    let tmp=s.root+"\\.server."+id+".tmp";
+    let text=Encode(s);
+    let tmpName=gui.to_utf16(tmp);
+    // GENERIC_WRITE, CREATE_NEW, FILE_ATTRIBUTE_NORMAL.
+    let h=Ptr.CallPtr(K("CreateFileW"),tmpName,1073741824,0,0,1,128,0);
+    Ptr.Free(tmpName);
+    if(Ptr.CallI32(K("GetFileType"),h)!=1){return false;}
+    let bytes=Ptr.ToCstr(text);
+    let stat=Ptr.Alloc(8);
+    let wrote=Ptr.CallI32(K("WriteFile"),h,bytes,text.Len(),stat,0)!=0 &&
+        Ptr.LoadI32(stat)==text.Len() && Ptr.CallI32(K("FlushFileBuffers"),h)!=0;
+    Ptr.CallI32(K("CloseHandle"),h);
+    Ptr.Free(bytes);Ptr.Free(stat);
+    if(!wrote){
+        let failedName=gui.to_utf16(tmp);
+        Ptr.CallI32(K("DeleteFileW"),failedName);
+        Ptr.Free(failedName);
+        return false;
+    }
+    let from=gui.to_utf16(tmp);
+    let to=gui.to_utf16(path);
+    let moved=Ptr.CallI32(K("MoveFileExW"),from,to,9)!=0;
+    Ptr.Free(from);Ptr.Free(to);
+    if(!moved){
+        let cleanup=gui.to_utf16(tmp);
+        Ptr.CallI32(K("DeleteFileW"),cleanup);
+        Ptr.Free(cleanup);
+    }
+    return moved;
+}
+fn Endpoint(s:Session,port:int64)->string{
+    return "http://127.0.0.1:"+ToString(port)+"/";
+}
+pub fn ReadyIn(text:string)->string{
+    let lines=text.Split("\n");
+    var i:int32=0;
+    while(i<lines.Len()){
+        let line=lines.Get(i).Trim();
+        let prefix="Hot server ready: ";
+        if(line.StartsWith(prefix)){
+            return line.Substr(prefix.Len(),line.Len()-prefix.Len());
+        }
+        i+=1;
+    }
+    return "";
+}
+pub fn LastMessage(text:string)->string{
+    let lines=text.Split("\n");
+    var last="";
+    var weak="";
+    var strong="";
+    var i:int32=0;
+    while(i<lines.Len()){
+        let line=lines.Get(i).Trim();
+        if(line!=""){
+            last=line;
+            if(line.Contains("Error") || line.Contains("error") || line.Contains("Exception") ||
+                line.Contains("EADDRINUSE") || line.Contains("Cannot") || line.Contains("not recognized") ||
+                line.Contains("already in use")){
+                strong=line;
+            }else if(line.Contains("failed") || line.Contains("FAILED")){
+                weak=line;
+            }
+        }
+        i+=1;
+    }
+    var picked=last;
+    if(weak!=""){picked=weak;}
+    if(strong!=""){picked=strong;}
+    if(picked.Len()>220){picked=picked.Substr(0,220);}
+    return picked;
+}
+pub fn Tick(s:Session)->bool{
+    if(!host.Running(s.task)){return false;}
+    var changed=host.Update(s.task);
+    if(!host.Running(s.task)){
+        if(s.starting || s.running){
+            s.starting=false;s.running=false;s.failed=true;
+            var reason=LastMessage(s.task.lines);
+            if(reason==""){reason="Server exited unexpectedly";}
+            s.error=reason;changed=true;
+        }
+        return changed;
+    }
+    if(s.starting){
+        let ready=ReadyIn(s.task.lines);
+        if(ready!=""){
+            s.readyUrl=ready;s.running=true;s.starting=false;s.failed=false;s.error="";changed=true;
+        }
+    }
+    return changed;
+}
+fn StopServer(s:Session){
+    if(host.Running(s.task)){host.Stop(s.task);}
+    s.running=false;s.starting=false;s.failed=false;s.error="";s.message="stopped";
+}
+fn StartServer(s:Session){
+    if(host.Running(s.task)){return;}
+    s.running=false;s.starting=true;s.failed=false;s.error="";s.readyUrl="";
+    s.clearAt=0;s.focused=true;s.message="";
+    if(!host.LocalCdn(s.task,s.engine,s.project,s.port,s.mode)){
+        s.starting=false;s.failed=true;
+        s.error="Unable to launch built-in hot server (check engine tools/hot-server.ps1)";
+    }
+}
+fn ApplyDraft(s:Session)->bool{
+    let port=ParsePort(s.draft);
+    if(port<0){s.message="invalid";return false;}
+    s.port=port;s.editing=false;s.replace=false;s.draft=ToString(port);
+    s.message="saved";
+    if(!SaveConfig(s)){s.message="config_failed";}
+    return true;
+}
+pub fn Start(s:Session){StartServer(s);}
+pub fn Stop(s:Session){StopServer(s);}
+pub fn Save(s:Session)->bool{return SaveConfig(s);}
+pub fn Shutdown(s:Session){
+    if(host.Running(s.task)){host.Stop(s.task);}
+    Ptr.Free(s.task.scratch);
+    s.running=false;s.starting=false;
+}
+
+pub fn Input(s:Session,v:gui.Ui,zh:bool)->bool{
+    if(v.key==513){
+        s.focused=true;
+        let target=v.target;
+        if(s.editing && target!="Cdn:Port"){
+            s.editing=false;s.draft=ToString(s.port);s.replace=false;
+        }
+        if(target=="Cdn:Toggle"){
+            if(s.running || s.starting){
+                StopServer(s);
+            }else{
+                if(s.editing && !ApplyDraft(s)){return true;}
+                StartServer(s);
+            }
+            return true;
+        }
+        if(target=="Cdn:Port"){
+            if(s.running || s.starting){s.message="busy";}
+            else{
+                s.editing=true;s.draft=ToString(s.port);s.replace=true;s.message="";
+            }
+            return true;
+        }
+        if(target=="Cdn:CopyUrl"){
+            s.message="copy_failed";
+            if(gui.copy(Url(s))){s.message="copied";}
+            return true;
+        }
+        if(target=="Cdn:CopyRoot"){
+            s.message="copy_failed";
+            if(s.root!="" && gui.copy(s.root)){s.message="copied";}
+            return true;
+        }
+        if(target=="Cdn:ClearLog"){
+            s.clearAt=s.task.lines.Len();
+            return true;
+        }
+        if(target.StartsWith("Cdn:Mode:")){
+            if(s.running || s.starting){s.message="busy";}
+            else{
+                let mode=target.Substr(9,target.Len()-9);
+                if(ValidMode(mode)){
+                    s.mode=mode;s.message="saved";
+                    if(!SaveConfig(s)){s.message="config_failed";}
+                }
+            }
+            return true;
+        }
+        return true;
+    }
+    if(!s.editing){return false;}
+    if(v.key==27){
+        s.editing=false;s.draft=ToString(s.port);s.replace=false;s.message="";return true;
+    }
+    if(v.key==13 || v.key==9){ApplyDraft(s);return true;}
+    if(v.ctrl && v.key==65){s.replace=true;return true;}
+    if(v.key==8){
+        if(s.replace){s.draft="";s.replace=false;}
+        else if(s.draft.Len()>0){s.draft=s.draft.Substr(0,s.draft.Len()-1);}
+        s.message="";return true;
+    }
+    var more="";
+    if(v.key==258){more=v.text;}
+    else if(v.ctrl && v.key==86){more=gui.paste();}
+    if(more!=""){
+        let digits=DigitsOnly(more);
+        if(digits!=""){
+            if(s.replace){s.draft="";s.replace=false;}
+            if(s.draft.Len()+digits.Len()<=5){s.draft=s.draft+digits;}
+            s.message="";
+        }
+        return true;
+    }
+    return v.key!=0;
+}
+fn Hover(v:gui.Ui,x:int64,y:int64,w:int64,h:int64)->bool{
+    return v.host.hover_x>=x && v.host.hover_x<x+w && v.host.hover_y>=y && v.host.hover_y<y+h;
+}
+fn Button(v:gui.Ui,id:string,x:int64,y:int64,w:int64,h:int64,title:string,bg:int64,ink:int64,enabled:bool){
+    var fill=bg;
+    var inkColor=ink;
+    if(enabled && Hover(v,x,y,w,h)){fill=HEAD;}
+    if(!enabled){fill=0x343434;inkColor=0x777777;}
+    gui.box(v,x,y,w,h,fill);
+    gui.label(v,x+10,y+(h-18)/2,w-16,title,inkColor,fill);
+    if(enabled){gui.hit(v,id,x,y,w,h);}
+}
+fn ModeTitle(mode:string)->string{
+    if(mode=="cdn"){return "CDN";}
+    if(mode=="feed"){return "Feed";}
+    if(mode=="static"){return "Static";}
+    return "Auto";
+}
+fn ModeHint(s:Session,zh:bool)->string{
+    if(s.mode=="cdn"){return lang.Pick(zh,"仅提供 CDN 白名单资源","Serve whitelisted CDN assets only");}
+    if(s.mode=="feed"){return lang.Pick(zh,"仅提供热更 feed 文件","Serve hot-update feed files only");}
+    if(s.mode=="static"){return lang.Pick(zh,"提供 CDN 根目录全部文件","Serve all files under the CDN root");}
+    return lang.Pick(zh,"同时提供热更 feed 与 CDN 资源","Serve hot-update feed and CDN assets together");
+}
+fn MessageText(s:Session,zh:bool)->string{
+    if(s.message=="saved"){return lang.Pick(zh,"已保存","Saved");}
+    if(s.message=="invalid"){return lang.Pick(zh,"端口需为 1024-65535","Port must be 1024-65535");}
+    if(s.message=="busy"){return lang.Pick(zh,"请先停止服务器再修改设置","Stop the server before changing settings");}
+    if(s.message=="stopped"){return lang.Pick(zh,"已停止","Stopped");}
+    if(s.message=="copied"){return lang.Pick(zh,"已复制到剪贴板","Copied to clipboard");}
+    if(s.message=="copy_failed"){return lang.Pick(zh,"复制失败","Copy failed");}
+    if(s.message=="config_failed"){return lang.Pick(zh,"写入保存失败","Could not save settings");}
+    return "";
+}
+fn LogSource(s:Session)->string{
+    let text=s.task.lines;
+    if(s.clearAt<=0){return text;}
+    if(s.clearAt>=text.Len()){return "";}
+    return text.Substr(s.clearAt as int32,(text.Len()-s.clearAt) as int32);
+}
+pub fn Draw(s:Session,v:gui.Ui,zh:bool){
+    let cw=Math.Imin(880,Math.Imax(360,v.width-60));
+    var x=(v.width-cw)/2;
+    if(x<12){x=12;}
+    let y:int64=56;
+    let color=Color(s);
+    // Status card.
+    gui.box(v,x,y,cw,98,CARD);
+    gui.box(v,x,y,4,98,color);
+    gui.box(v,x+18,y+22,14,14,color);
+    var title=lang.Pick(zh,"已停止","Stopped");
+    if(s.running){title=lang.Pick(zh,"运行中","Running");}
+    else if(s.starting){title=lang.Pick(zh,"启动中…","Starting...");}
+    else if(s.failed){title=lang.Pick(zh,"启动失败","Start failed");}
+    gui.label(v,x+44,y+18,cw-64,title,INK,CARD);
+    gui.label(v,x+44,y+40,cw-64,lang.Pick(zh,"端点  ","Endpoint  ")+Endpoint(s,s.port),LINK,CARD);
+    if(s.error!=""){
+        gui.label(v,x+44,y+64,cw-64,s.error,DANGER,CARD);
+    }else if(s.failed){
+        gui.label(v,x+44,y+64,cw-64,lang.Pick(zh,"查看下方日志","See server log below"),WARN,CARD);
+    }else{
+        var tip=lang.Pick(zh,"项目 CDN 根目录  ","Project CDN root  ")+s.root;
+        gui.label(v,x+44,y+64,cw-64,tip,MUTED,CARD);
+    }
+    // Primary controls.
+    let ry=y+108;
+    if(s.running || s.starting){
+        Button(v,"Cdn:Toggle",x,ry,112,32,lang.Pick(zh,"停止","Stop"),0x5a3030,INK,true);
+    }else{
+        Button(v,"Cdn:Toggle",x,ry,112,32,lang.Pick(zh,"启动","Start"),PRIMARY,0xffffff,true);
+    }
+    Button(v,"Cdn:CopyUrl",x+120,ry,108,32,lang.Pick(zh,"复制 URL","Copy URL"),PANEL,INK,true);
+    Button(v,"Cdn:CopyRoot",x+236,ry,108,32,lang.Pick(zh,"复制根目录","Copy root"),PANEL,INK,s.root!="");
+    let state=MessageText(s,zh);
+    if(state!=""){
+        var ink=MUTED;
+        if(s.message=="invalid" || s.message=="config_failed" || s.message=="copy_failed"){ink=DANGER;}
+        else if(s.message=="busy"){ink=WARN;}
+        else if(s.message=="saved" || s.message=="copied"){ink=SUCCESS;}
+        gui.label(v,x+356,ry+7,cw-360,state,ink,BODY);
+    }
+    // Configuration card.
+    let cy=ry+46;
+    gui.box(v,x,cy,cw,200,CARD);
+    gui.label(v,x+16,cy+12,cw-32,lang.Pick(zh,"项目 CDN 根目录（仓库内 .local-cdn-server/）","Project CDN root (.local-cdn-server in the repository)"),MUTED,CARD);
+    gui.box(v,x+16,cy+32,cw-32,30,FIELD);
+    var rootText=s.root;
+    if(rootText==""){rootText=lang.Pick(zh,"未打开项目","No project open");}
+    gui.label(v,x+24,cy+38,cw-48,rootText,INK,FIELD);
+    gui.label(v,x+16,cy+82,104,lang.Pick(zh,"HTTP 端口","HTTP port"),INK,CARD);
+    var fieldBg=FIELD;
+    if(s.editing){fieldBg=0x1d2c3a;}
+    gui.box(v,x+124,cy+76,112,30,fieldBg);
+    if(s.editing){gui.box(v,x+124,cy+105,112,1,LINK);}
+    var portText=ToString(s.port);
+    if(s.editing){portText=s.draft;}
+    gui.label(v,x+132,cy+82,96,portText,INK,fieldBg);
+    if(!(s.running || s.starting)){gui.hit(v,"Cdn:Port",x+124,cy+76,112,30);}
+    gui.label(v,x+248,cy+82,Math.Imin(300,cw-260),lang.Pick(zh,"1024-65535 · 默认 6570","1024-65535 · default 6570"),MUTED,CARD);
+    gui.label(v,x+16,cy+124,104,lang.Pick(zh,"模式","Mode"),INK,CARD);
+    let modes:List<string> = List.New();
+    modes.Push("auto");modes.Push("cdn");modes.Push("feed");modes.Push("static");
+    let locked=s.running || s.starting;
+    var mi:int32=0;
+    while(mi<4){
+        let mode=modes.Get(mi);
+        var fill=PANEL;
+        if(mode==s.mode){fill=ACCENT;}
+        let bx=x+124+mi*76;
+        if(!locked && Hover(v,bx,cy+118,70,30)){fill=HEAD;}
+        if(locked){fill=0x343434;}
+        gui.box(v,bx,cy+118,70,30,fill);
+        var mink=INK;
+        if(locked){mink=0x777777;}
+        gui.label(v,bx+8,cy+124,60,ModeTitle(mode),mink,fill);
+        if(!locked){gui.hit(v,"Cdn:Mode:"+mode,bx,cy+118,70,30);}
+        mi+=1;
+    }
+    gui.label(v,x+16,cy+164,cw-32,ModeHint(s,zh),MUTED,CARD);
+    // Log panel.
+    let ly=cy+214;
+    gui.label(v,x,ly,cw-120,lang.Pick(zh,"服务器日志","Server log"),INK,BODY);
+    Button(v,"Cdn:ClearLog",x+cw-96,ly-3,96,24,lang.Pick(zh,"清空","Clear"),PANEL,INK,true);
+    let boxY=ly+28;
+    let boxH=Math.Imax(90,v.height-boxY-34);
+    gui.box(v,x,boxY,cw,boxH,FIELD);
+    let raw=LogSource(s);
+    let rows=Math.Imax(1,(boxH-16)/18);
+    var shown:int32=0;
+    if(raw.Trim()==""){
+        gui.label(v,x+12,boxY+9,cw-24,lang.Pick(zh,"暂无输出，点击“启动”运行内置服务器","No output yet. Click Start to launch the built-in server."),MUTED,FIELD);
+    }else{
+        let lines=raw.Split("\n");
+        var n:int32=lines.Len();
+        if(n>0 && lines.Get(n-1).Trim()==""){n-=1;}
+        let start=Math.Imax(0,n-rows) as int32;
+        var i:int32=start;
+        while(i<n && shown<rows){
+            let line=lines.Get(i).Trim();
+            if(line!=""){
+                var ink=MUTED;
+                if(line.StartsWith("Hot server ready:")){ink=SUCCESS;}
+                else if(line.Contains("Error") || line.Contains("error") || line.Contains("failed") ||
+                    line.Contains("Exception") || line.Contains("EADDRINUSE")){ink=DANGER;}
+                else if(line.StartsWith("Mount ") || line.StartsWith("GET ") || line.StartsWith("HEAD ")){ink=INK;}
+                gui.label(v,x+12,boxY+9+shown*18,cw-24,line,ink,FIELD);
+                shown+=1;
+            }
+            i+=1;
+        }
+        if(shown==0){
+            gui.label(v,x+12,boxY+9,cw-24,lang.Pick(zh,"暂无输出","No output yet"),MUTED,FIELD);
+        }
+    }
+    gui.label(v,x,v.height-22,cw,lang.Pick(zh,"仅监听 127.0.0.1 回环地址 · Enter 应用端口 · Esc 取消编辑","Loopback 127.0.0.1 only · Enter applies port · Esc cancels edit"),MUTED,BODY);
+}

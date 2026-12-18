@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import {mkdtempSync, mkdirSync, writeFileSync, rmSync, linkSync, symlinkSync} from 'node:fs';
+import {mkdtempSync, mkdirSync, writeFileSync, rmSync, linkSync, symlinkSync, statSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawn} from 'node:child_process';
@@ -159,7 +159,7 @@ test('hot server rejects linked mounts, bad options and non-loopback binds unles
     await assert.rejects(createHotServer({root:join(ws.root,'missing')}),/ENOENT|no such file/);
     await assert.rejects(createHotServer({root:ws.feed,host:'0.0.0.0'}),/loopback only/);
     await assert.rejects(createHotServer({root:ws.feed,cert:'a.pem'}),/both cert and key/);
-    await assert.rejects(createHotServer({mode:'auto'}),/Specify --root or --mount/);
+    await assert.rejects(createHotServer({mode:'auto'}),/Specify --(project, )?--root or --mount/);
     await assert.rejects(createHotServer({mounts:[{prefix:'/x',dir:ws.feed},{prefix:'/x',dir:ws.cdn}]}),/Duplicate mount prefix/);
     const lan=await createHotServer({root:ws.feed,mode:'feed',host:'0.0.0.0',allowLan:true,quiet:true});
     await lan.close();
@@ -189,11 +189,16 @@ test('hot server arguments and CLI ready line work', async () => {
   ]);
   assert.equal(parsed.mode,'auto');
   assert.equal(parsed.maxAge,5);
+  assert.equal(parseArgs(['--root','x']).port,6570);
   assert.throws(()=>parseArgs(['--root','x','--port','70000']),/Invalid port/);
   assert.throws(()=>parseArgs(['--root','x','--unknown']),/Unknown option/);
   assert.throws(()=>parseArgs(['--root','x','--mode','bogus']),/Unknown server mode/);
   const ws=workspace();
   try {
+    const byProject=parseArgs(['--project',ws.root]);
+    assert.equal(byProject.port,6570);
+    assert.equal(byProject.root,join(ws.root,'.local-cdn-server'));
+    assert.equal(statSync(byProject.root).isDirectory(),true);
     const child=spawn(process.execPath,[script,'--root',ws.feed,'--mode','feed','--port','0','--quiet'],{
       stdio:['ignore','pipe','pipe']
     });
