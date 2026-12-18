@@ -53,7 +53,7 @@ if ($RunChild) {
 }
 
 function Get-Wang {
-    # The pinned workflows executable has no build-cpp command. Only
+    # The pinned workflows executable has no native `build` command. Only
     # generated native hosts and reload DLLs need the emitter toolchain.
     param([switch]$CppEmitter)
     if ($env:WANG_EXE) {

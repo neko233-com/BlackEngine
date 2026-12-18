@@ -151,7 +151,7 @@ try {
         $rcLines += '304 RCDATA "main.bemesh"'
     }
     if (!$Entry) { $Entry = "$root/src/WindowsPlayer.wang" }
-    try { Invoke-BeProcess $wang @('build-cpp',$Entry,'--mode','app','--no-plugins','--emit-cpp','-o',$temp) 600 }
+    try { Invoke-BeProcess $wang @('build',$Entry,'--mode','app','--no-plugins','--emit-cpp','-o',$temp) 600 }
     catch { throw "Windows player AOT emission failed: $_" }
     $unit = @(Get-ChildItem -LiteralPath $temp -File -Filter '*.cpp')
     if ($unit.Count -ne 1) { throw 'Expected a single Wang translation unit' }

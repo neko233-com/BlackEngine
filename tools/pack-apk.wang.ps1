@@ -330,7 +330,7 @@ function New-DevelopmentSignature([string]$dir) {
 $run = New-BeRunCache
 try {
     $work = [IO.Directory]::CreateDirectory((Join-Path $run.FullName 'android')).FullName
-    Invoke-BeProcess $wang @('build-cpp', $Entry, '--emit-cpp', '--mode', 'app', '--no-plugins', '-o', $work) 600
+    Invoke-BeProcess $wang @('build', $Entry, '--emit-cpp', '--mode', 'app', '--no-plugins', '-o', $work) 600
     $aot = @(Get-ChildItem -LiteralPath $work -Filter '*.cpp')
     if ($aot.Count -ne 1 -or
         !(Select-String -LiteralPath $aot[0].FullName -SimpleMatch 'static WValue fn_m0__player_geometry(' -Quiet) -or
@@ -463,7 +463,7 @@ Java_com_blackengine_player_PlayerActivity_yaw(JNIEnv* env, jclass, jlong elapse
 "@
     if ($variantEntry) {
         $alternateDir = [IO.Directory]::CreateDirectory("$work/variant").FullName
-        Invoke-BeProcess $wang @('build-cpp',$variantEntry,'--emit-cpp','--mode','app','--no-plugins','-o',$alternateDir) 600
+        Invoke-BeProcess $wang @('build',$variantEntry,'--emit-cpp','--mode','app','--no-plugins','-o',$alternateDir) 600
         $alt = @(Get-ChildItem -LiteralPath $alternateDir -Filter '*.cpp')
         if ($alt.Count -ne 1) { throw 'Expected one alternate unit' }
         & "$PSScriptRoot/emit-game.ps1" -Unit $alt[0].FullName @gameAbi

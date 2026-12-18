@@ -37,7 +37,7 @@ function Invoke-WebCompiler([string]$Compiler,[string[]]$Options) {
 function Build-WebGameplay([string]$Scratch) {
     # += inside a function would otherwise shadow the outer defaults.
     $flags=$baseFlags.Clone()
-    try { Invoke-BeProcess $Wang @('build-cpp',$Entry,'--emit-cpp','-o',$Scratch) 600 }
+    try { Invoke-BeProcess $Wang @('build',$Entry,'--emit-cpp','-o',$Scratch) 600 }
     catch { throw "Wang C++ generation failed: $_" }
     $units=@(Get-ChildItem -LiteralPath $Scratch -File -Filter '*.cpp')
     if ($units.Count -ne 1) {throw 'Expected one Wang translation unit'}

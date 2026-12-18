@@ -130,7 +130,7 @@ function Compile([string]$Project,[string]$Bin,[string]$Dir,$Layout) {
     [IO.File]::WriteAllText($entry,'@version("1")'+[char]10+'fn main() {}'+[char]10)
     & "$PSScriptRoot/stage-game.ps1" -Stage $Dir -Entry $entry -Project $Project -Speed 1 -GameplayOnly
     if ((& "$PSScriptRoot/reload-schema.ps1" -Source "$Dir/src/project" -PackageRoot $Dir).Digest -cne $Layout.Digest) {throw 'Source changed'}
-    & $Bin build-cpp $entry --mode app --no-plugins --emit-cpp -o $Dir
+    & $Bin build $entry --mode app --no-plugins --emit-cpp -o $Dir
     if ($LASTEXITCODE) {throw 'Wang compilation failed'}
     $unit=(Get-ChildItem -LiteralPath $Dir -File -Filter '*.cpp').FullName
     $source=[IO.File]::ReadAllText($unit)

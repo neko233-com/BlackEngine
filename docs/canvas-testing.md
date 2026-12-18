@@ -95,7 +95,7 @@ foreach ($backend in 'wgl','d3d12') {
 
 ## 代码热重载
 
-Windows 玩家构建和热重载 DLL 通过 `Get-Wang -CppEmitter` 选择带 build-cpp 的编译器。未明确指定 WANG_EXE 时使用本机经散列核对的 build/toolchain/wang.exe。常规引擎测试继续用 workflows 版本。Windows 测试还依赖图标构建工具，若未安装，先执行 `npm ci --prefix tools/icons --ignore-scripts --no-audit --no-fund`。
+Windows 玩家构建和热重载 DLL 通过 `Get-Wang -CppEmitter` 选择带 `--emit-cpp` 原生后端的编译器（默认 `wang build`）。未明确指定 WANG_EXE 时使用本机经散列核对的 build/toolchain/wang.exe。常规引擎测试继续用 workflows 版本。Windows 测试还依赖图标构建工具，若未安装，先执行 `npm ci --prefix tools/icons --ignore-scripts --no-audit --no-fund`。
 
 工程脚本热重载使用独立的 Windows 游戏逻辑 DLL 管道，必须看到玩家接受新一代代码并保持同一进程。以下测试在临时官方模板上核对代码、资源更新、旧包拒绝、帧状态、模块释放与恢复。3D 额外检查粒子时钟和颜色。查看证据目录中 renderer.txt 的 CODE accepted 和 CODE rejected，以及 frames.json 中的进程号与状态。测试退出后仅保留证据及目录归属标记。
 

@@ -135,7 +135,7 @@ try {
         } finally { $key.Dispose() }
         @{ url=$uri.AbsoluteUri; spki=[Convert]::ToBase64String($der); bundle=[bool]$Bundle; assetGroup=$AssetGroup } | ConvertTo-Json | Set-Content "$player/updates.json"
     }
-    try { Invoke-BeProcess $wang @('build-cpp',$Entry,'--no-plugins','--emit-cpp','--mode','app','-o',$player) 600 }
+    try { Invoke-BeProcess $wang @('build',$Entry,'--no-plugins','--emit-cpp','--mode','app','-o',$player) 600 }
     catch { throw "Wang AOT export failed: $_" }
     $units = @(Get-ChildItem $player -Filter '*.cpp')
     if ($units.Count -ne 1) { throw 'Expected one generated player translation unit' }
