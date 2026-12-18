@@ -208,6 +208,17 @@ pub fn atlas_new(size: int64) -> Atlas
 pub fn atlas_add(atlas: Atlas, id: int64, w: int64, h: int64) -> AtlasEntry
 pub fn atlas_find(atlas: Atlas, id: int64) -> AtlasEntry
 
+// AtlasPack.wang (optional, multi-page MaxRects/BSSF; docs/atlas-pack.md)
+pub class PackItem { id: int64; w: int64; h: int64; }
+pub class PackedRect { id: int64; page: int64; x: int64; y: int64; w: int64; h: int64; rotated: bool; }
+pub class PackOptions { width: int64; height: int64; padding: int64; border: int64; allowRotate: bool; maxPages: int64; }
+pub class PackResult { ok: bool; error: string; rects: List<PackedRect>; unplacedIds: List<int64>; pageCount: int64; usedArea: int64; capacityArea: int64; pageWidth: int64; pageHeight: int64; }
+pub fn PackOptionsNew(width: int64, height: int64) -> PackOptions   // padding=1, border=0, allowRotate=true, maxPages=1
+pub fn Pack(items: List<PackItem>, opts: PackOptions) -> PackResult
+pub fn PackFind(res: PackResult, id: int64) -> PackedRect          // missing -> id=-1, page=-1
+pub fn PackUtilization(res: PackResult) -> float64
+pub fn PackToJson(res: PackResult) -> string
+
 // Batch.wang
 pub class UiVertex { x: float64; y: float64; u: float64; v: float64; color: int64; alpha: int64; }
 pub class DrawBatch { atlas_id: int64; start: int64; count: int64; additive: bool; }

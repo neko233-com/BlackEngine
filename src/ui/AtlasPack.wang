@@ -1,0 +1,381 @@
+// BlackEngine UI — production sprite atlas packer.
+//
+// MaxRects / Best Short Side Fit per page, optional 90 degree rotation,
+// padding between items, border around the page, multi-page output and a
+// deterministic order independent of input order.
+//
+// The frozen row packer in Atlas.wang (docs/interface-lock.md 4.4) is not
+// touched; this module is additive and uses its own PackItem/PackedRect types.
+//
+// Conventions:
+//   - page coordinates are top-left origin, +y down.
+//   - x/y/w/h in PackedRect are the placed rectangle AFTER rotation; when
+//     rotated is true the source image is turned 90 degrees clockwise and its
+//     placed size is (source h, source w).
+//   - padding is reserved on the right and bottom of every item; two items are
+//     therefore at least padding pixels apart. border is the outer margin of
+//     every page.
+//   - options are validated before any item is placed; a rejected pack returns
+//     ok=false with a reason and empty lists.
+
+@Version("1")
+
+pub class PackItem {
+    id: int64;
+    w: int64;
+    h: int64;
+}
+
+pub class PackedRect {
+    id: int64;
+    page: int64;
+    x: int64;
+    y: int64;
+    w: int64;
+    h: int64;
+    rotated: bool;
+}
+
+pub class PackOptions {
+    width: int64;
+    height: int64;
+    padding: int64;
+    border: int64;
+    allowRotate: bool;
+    maxPages: int64;
+}
+
+pub class PackResult {
+    ok: bool;
+    error: string;
+    rects: List<PackedRect>;
+    unplacedIds: List<int64>;
+    pageCount: int64;
+    usedArea: int64;
+    capacityArea: int64;
+    pageWidth: int64;
+    pageHeight: int64;
+}
+
+class FreeRect {
+    x: int64;
+    y: int64;
+    w: int64;
+    h: int64;
+}
+
+class PageState {
+    free: List<FreeRect>;
+}
+
+class Choice {
+    ok: bool;
+    page: int32;
+    x: int64;
+    y: int64;
+    w: int64;
+    h: int64;
+    rotated: bool;
+    s1: int64;
+    s2: int64;
+}
+
+pub fn PackOptionsNew(width: int64, height: int64) -> PackOptions {
+    // padding 1 matches the legacy one pixel gap; rotation on; one page.
+    return new PackOptions {
+        width: width, height: height, padding: 1, border: 0,
+        allowRotate: true, maxPages: 1,
+    };
+}
+
+fn EmptyResult(ok: bool, reason: string) -> PackResult {
+    let rects: List<PackedRect> = List.New();
+    let unplaced: List<int64> = List.New();
+    return new PackResult {
+        ok: ok, error: reason, rects: rects, unplacedIds: unplaced,
+        pageCount: 0, usedArea: 0, capacityArea: 0, pageWidth: 0, pageHeight: 0,
+    };
+}
+
+fn MaxInt(a: int64, b: int64) -> int64 {
+    if (a > b) { return a; }
+    return b;
+}
+
+fn MinInt(a: int64, b: int64) -> int64 {
+    if (a < b) { return a; }
+    return b;
+}
+
+fn Before(a: PackItem, b: PackItem) -> bool {
+    let ma = MaxInt(a.w, a.h);
+    let mb = MaxInt(b.w, b.h);
+    if (ma != mb) { return ma > mb; }
+    let aa = a.w * a.h;
+    let ab = b.w * b.h;
+    if (aa != ab) { return aa > ab; }
+    return a.id < b.id;
+}
+
+fn SortedItems(items: List<PackItem>) -> List<PackItem> {
+    let order: List<PackItem> = List.New();
+    var i: int32 = 0;
+    while (i < items.Len()) {
+        order.Push(items.Get(i));
+        i += 1;
+    }
+    var j: int32 = 1;
+    while (j < order.Len()) {
+        let key = order.Get(j);
+        var k: int32 = j - 1;
+        while (k >= 0 && Before(key, order.Get(k))) {
+            order.Set(k + 1, order.Get(k));
+            k -= 1;
+        }
+        order.Set(k + 1, key);
+        j += 1;
+    }
+    return order;
+}
+
+fn Better(a: Choice, b: Choice) -> bool {
+    if (!b.ok) { return true; }
+    if (a.s1 != b.s1) { return a.s1 < b.s1; }
+    if (a.s2 != b.s2) { return a.s2 < b.s2; }
+    if (a.page != b.page) { return a.page < b.page; }
+    if (a.y != b.y) { return a.y < b.y; }
+    if (a.x != b.x) { return a.x < b.x; }
+    if (a.rotated != b.rotated) { return !a.rotated; }
+    return false;
+}
+
+fn Consider(best: Choice, page: int32, f: FreeRect, w: int64, h: int64, rotated: bool) -> Choice {
+    var cur = best;
+    if (f.w >= w && f.h >= h) {
+        let lw = f.w - w;
+        let lh = f.h - h;
+        let c = new Choice {
+            ok: true, page: page, x: f.x, y: f.y, w: w, h: h, rotated: rotated,
+            s1: MinInt(lw, lh), s2: MaxInt(lw, lh),
+        };
+        if (Better(c, cur)) { cur = c; }
+    }
+    return cur;
+}
+
+fn BestInPage(page: int32, free: List<FreeRect>, pw: int64, ph: int64, allowRotate: bool) -> Choice {
+    var best = new Choice {
+        ok: false, page: page, x: 0, y: 0, w: 0, h: 0, rotated: false, s1: 0, s2: 0,
+    };
+    var i: int32 = 0;
+    while (i < free.Len()) {
+        let f = free.Get(i);
+        best = Consider(best, page, f, pw, ph, false);
+        if (allowRotate && pw != ph) {
+            best = Consider(best, page, f, ph, pw, true);
+        }
+        i += 1;
+    }
+    return best;
+}
+
+fn FindBest(pages: List<PageState>, pw: int64, ph: int64, allowRotate: bool) -> Choice {
+    var best = new Choice {
+        ok: false, page: 0, x: 0, y: 0, w: 0, h: 0, rotated: false, s1: 0, s2: 0,
+    };
+    var p: int32 = 0;
+    while (p < pages.Len()) {
+        let c = BestInPage(p, pages.Get(p).free, pw, ph, allowRotate);
+        if (Better(c, best)) { best = c; }
+        p += 1;
+    }
+    return best;
+}
+
+fn Contains(outer: FreeRect, inner: FreeRect) -> bool {
+    return inner.x >= outer.x && inner.y >= outer.y &&
+        inner.x + inner.w <= outer.x + outer.w &&
+        inner.y + inner.h <= outer.y + outer.h;
+}
+
+fn Prune(list: List<FreeRect>) -> List<FreeRect> {
+    let out: List<FreeRect> = List.New();
+    var i: int32 = 0;
+    while (i < list.Len()) {
+        let a = list.Get(i);
+        var drop = false;
+        var j: int32 = 0;
+        while (j < list.Len()) {
+            if (j != i) {
+                let b = list.Get(j);
+                if (Contains(b, a)) {
+                    let same = a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h;
+                    if (!same || j < i) { drop = true; }
+                }
+            }
+            j += 1;
+        }
+        if (!drop) { out.Push(a); }
+        i += 1;
+    }
+    return out;
+}
+
+fn Intersects(f: FreeRect, x: int64, y: int64, w: int64, h: int64) -> bool {
+    return !(x >= f.x + f.w || x + w <= f.x || y >= f.y + f.h || y + h <= f.y);
+}
+
+fn SplitFree(free: List<FreeRect>, x: int64, y: int64, w: int64, h: int64) -> List<FreeRect> {
+    let next: List<FreeRect> = List.New();
+    var i: int32 = 0;
+    while (i < free.Len()) {
+        let f = free.Get(i);
+        i += 1;
+        if (!Intersects(f, x, y, w, h)) {
+            next.Push(f);
+            continue;
+        }
+        if (x > f.x) {
+            next.Push(new FreeRect { x: f.x, y: f.y, w: x - f.x, h: f.h });
+        }
+        if (x + w < f.x + f.w) {
+            next.Push(new FreeRect { x: x + w, y: f.y, w: f.x + f.w - (x + w), h: f.h });
+        }
+        if (y > f.y) {
+            next.Push(new FreeRect { x: f.x, y: f.y, w: f.w, h: y - f.y });
+        }
+        if (y + h < f.y + f.h) {
+            next.Push(new FreeRect { x: f.x, y: y + h, w: f.w, h: f.y + f.h - (y + h) });
+        }
+    }
+    return Prune(next);
+}
+
+fn FitsEmpty(pw: int64, ph: int64, innerW: int64, innerH: int64, allowRotate: bool) -> bool {
+    if (pw <= innerW && ph <= innerH) { return true; }
+    if (allowRotate && ph <= innerW && pw <= innerH) { return true; }
+    return false;
+}
+
+pub fn Pack(items: List<PackItem>, opts: PackOptions) -> PackResult {
+    if (opts.width < 1 || opts.height < 1 || opts.width > 16384 || opts.height > 16384) {
+        return EmptyResult(false, "invalid_page_size");
+    }
+    if (opts.padding < 0) { return EmptyResult(false, "invalid_padding"); }
+    if (opts.border < 0) { return EmptyResult(false, "invalid_border"); }
+    if (opts.maxPages < 1) { return EmptyResult(false, "invalid_max_pages"); }
+    let innerW = opts.width - opts.border * 2;
+    let innerH = opts.height - opts.border * 2;
+    if (innerW < 1 || innerH < 1) { return EmptyResult(false, "border_too_large"); }
+
+    let seen: Map<int64, bool> = Map.New();
+    var idx: int32 = 0;
+    while (idx < items.Len()) {
+        let it = items.Get(idx);
+        if (it.w < 1 || it.h < 1) { return EmptyResult(false, "invalid_item"); }
+        if (seen.Has(it.id)) { return EmptyResult(false, "duplicate_id"); }
+        seen.Set(it.id, true);
+        idx += 1;
+    }
+
+    let outRects: List<PackedRect> = List.New();
+    let outUnplaced: List<int64> = List.New();
+    let pages: List<PageState> = List.New();
+    var usedArea: int64 = 0;
+
+    let order = SortedItems(items);
+    var oi: int32 = 0;
+    while (oi < order.Len()) {
+        let it = order.Get(oi);
+        oi += 1;
+        let pw = it.w + opts.padding;
+        let ph = it.h + opts.padding;
+        var best = FindBest(pages, pw, ph, opts.allowRotate);
+        if (!best.ok && pages.Len() < opts.maxPages && FitsEmpty(pw, ph, innerW, innerH, opts.allowRotate)) {
+            let full: List<FreeRect> = List.New();
+            full.Push(new FreeRect { x: 0, y: 0, w: innerW, h: innerH });
+            pages.Push(new PageState { free: full });
+            best = BestInPage(pages.Len() - 1, full, pw, ph, opts.allowRotate);
+        }
+        if (!best.ok) {
+            outUnplaced.Push(it.id);
+            continue;
+        }
+        let ps = pages.Get(best.page);
+        ps.free = SplitFree(ps.free, best.x, best.y, best.w, best.h);
+        // best.w/best.h carry the padding; the reported rectangle is the item itself.
+        var rw = it.w;
+        var rh = it.h;
+        if (best.rotated) {
+            rw = it.h;
+            rh = it.w;
+        }
+        outRects.Push(new PackedRect {
+            id: it.id, page: best.page as int64,
+            x: opts.border + best.x, y: opts.border + best.y,
+            w: rw, h: rh, rotated: best.rotated,
+        });
+        usedArea += it.w * it.h;
+    }
+
+    let pageCount = pages.Len() as int64;
+    let capacity = pageCount * opts.width * opts.height;
+    return new PackResult {
+        ok: true, error: "", rects: outRects, unplacedIds: outUnplaced,
+        pageCount: pageCount, usedArea: usedArea, capacityArea: capacity,
+        pageWidth: opts.width, pageHeight: opts.height,
+    };
+}
+
+pub fn PackFind(res: PackResult, id: int64) -> PackedRect {
+    var i: int32 = 0;
+    while (i < res.rects.Len()) {
+        let r = res.rects.Get(i);
+        if (r.id == id) { return r; }
+        i += 1;
+    }
+    return new PackedRect { id: -1, page: -1, x: 0, y: 0, w: 0, h: 0, rotated: false };
+}
+
+pub fn PackUtilization(res: PackResult) -> float64 {
+    if (res.capacityArea <= 0) { return 0.0; }
+    return (res.usedArea as float64) / (res.capacityArea as float64);
+}
+
+// Deterministic atlas manifest for tools and runtimes. Every number is an
+// integer; the only floats are absent on purpose so the text is byte-stable.
+pub fn PackToJson(res: PackResult) -> string {
+    let lb = r##"{"##;
+    let rb = r##"}"##;
+    var s = lb + r##""version":1"##;
+    s = s + r##","pageWidth":"## + ToString(res.pageWidth);
+    s = s + r##","pageHeight":"## + ToString(res.pageHeight);
+    s = s + r##","pageCount":"## + ToString(res.pageCount);
+    s = s + r##","usedArea":"## + ToString(res.usedArea);
+    s = s + r##","capacityArea":"## + ToString(res.capacityArea);
+    s = s + r##","sprites":["##;
+    var i: int32 = 0;
+    while (i < res.rects.Len()) {
+        let r = res.rects.Get(i);
+        if (i > 0) { s = s + ","; }
+        s = s + lb + r##""id":"## + ToString(r.id);
+        s = s + r##","page":"## + ToString(r.page);
+        s = s + r##","x":"## + ToString(r.x);
+        s = s + r##","y":"## + ToString(r.y);
+        s = s + r##","w":"## + ToString(r.w);
+        s = s + r##","h":"## + ToString(r.h);
+        s = s + r##","rotated":"##;
+        if (r.rotated) { s = s + "true"; } else { s = s + "false"; }
+        s = s + rb;
+        i += 1;
+    }
+    s = s + r##"],"unplaced":["##;
+    var u: int32 = 0;
+    while (u < res.unplacedIds.Len()) {
+        if (u > 0) { s = s + ","; }
+        s = s + ToString(res.unplacedIds.Get(u));
+        u += 1;
+    }
+    s = s + "]" + rb;
+    return s;
+}

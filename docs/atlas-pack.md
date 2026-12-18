@@ -1,0 +1,51 @@
+# AtlasPack —— 生产级多页图集合图
+
+`src/ui/AtlasPack.wang` 是可选模块，不改 `src/ui/Atlas.wang` 的冻结契约（行式 shelf 打包仍可用于简单场景与旧测试）。AtlasPack 用 MaxRects + Best Short Side Fit 做确定性的多页矩形装箱，适合离线/运行时把散图或 Spine 附件尺寸表打成图集。
+
+## 用法
+
+```wang
+import "src/ui/AtlasPack.wang" as pack;
+
+let items: List<pack.PackItem> = List.New();
+items.Push(new pack.PackItem { id: 1, w: 48, h: 12 });
+items.Push(new pack.PackItem { id: 2, w: 32, h: 32 });
+
+let opts = pack.PackOptionsNew(1024, 1024);   // padding=1, border=0, allowRotate=true, maxPages=1
+let res = pack.Pack(items, opts);
+if (res.ok) {
+    let r = pack.PackFind(res, 1);
+    let json = pack.PackToJson(res);
+}
+```
+
+## 契约
+
+| 符号 | 说明 |
+| --- | --- |
+| `PackOptionsNew(width, height)` | 默认 `padding=1, border=0, allowRotate=true, maxPages=1` |
+| `Pack(items, opts)` | 返回 `PackResult`；校验失败 `ok=false` 且 `error` 给出原因 |
+| `PackFind(res, id)` | 命中返回 `PackedRect`；未找到 `id=-1, page=-1` |
+| `PackUtilization(res)` | `usedArea / capacityArea`，容量为 0 时 `0.0` |
+| `PackToJson(res)` | 确定性 JSON 清单，可直接作为打包工具输出 |
+
+### 坐标与尺寸
+
+- 页面内区 = `width - 2*border` × `height - 2*border`，输出坐标已加回 `border`。
+- `padding` 记在每个矩形右侧与下方：打包时按 `(w+padding, h+padding)` 占位，输出 `PackedRect.w/h` 仍是原始尺寸（旋转时交换）。
+- `usedArea` 只计原始 `w*h`，`capacityArea = pageCount * width * height`。
+- `rotated=true` 表示顺时针旋转 90°，此时 `w/h` 是旋转后的尺寸。
+
+### 排序与确定性
+
+物品排序：`max(w,h)` 降序 → 面积降序 → `id` 升序。输入顺序不影响结果；相同输入得到逐字节相同的 `PackToJson`。
+
+### 多页与失败
+
+- 页按需惰性创建：只有某物品能放进空页时才新增页，超大物品只进 `unplacedIds`，不产生空页。
+- `Pack` 在所有页中全局选最优（Best Short Side Fit，依次比较 `page, y, x`，同分优先不旋转）。
+- `error` 取值：`invalid_page_size`（需 1..16384）、`invalid_padding`、`invalid_border`、`invalid_max_pages`、`border_too_large`、`invalid_item`、`duplicate_id`。
+
+## 测试
+
+`tests/AtlasPack.test.wang`：10 个用例覆盖单页布局、padding/border 间距、旋转开关、多页与 `maxPages`、超大物品不占页、非法参数与重复 id、空输入、输入顺序无关、JSON 确定性、120 件压力无重叠与利用率。解释器与 native 均需通过。
