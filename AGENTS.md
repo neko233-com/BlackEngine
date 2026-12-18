@@ -63,7 +63,7 @@
 - Windows 工具和编辑器按[发行说明](docs/windows-release.md)默认只出免安装 ZIP，MSI 开关默认关闭。日常验证用 `pack plan`、`pack plan msi` 和 `tools/test-windows-release.ps1`，不创建发行包、不安装。游戏 Player 独立发布。
 - [Wang 素材库](docs/asset-library.md)、[UI 预设](docs/ui-presets.md)和[2D Shader](docs/shader2d.md)分别运行 tools/test-asset-library.ps1、tools/test-ui-presets.ps1 和 tools/test-shader2d.ps1。组合示例用 tools/preview-field-guide.ps1。资源导入不执行包代码，不向系统模板添加业务依赖。
 
-``powershell
+```powershell
 $be = ".\tools\be.ps1"
 
 & $be editor                    # Windows 原生编辑器，选择 2D/3D 工程
@@ -78,17 +78,17 @@ $be = ".\tools\be.ps1"
 & $be render demo               # 跑产物（demo|editor|game|bench|shots）
 & $be shots                     # 渲染参考帧到 build\shots
 & $be pack                      # 出 dist\blackengine-<ver>-windows-x64.zip + SHA256SUMS
-``
+```
 
 单文件调试：
 
-``powershell
+```powershell
 . ./scripts/guard.ps1
 $w = Get-Wang
 Invoke-BeProcess $w @('check','src/main.wang') 60
 Invoke-BeProcess $w @('run','src/DemoCube.wang') 120
 Invoke-BeProcess $w @('build-bin','src/DemoCube.wang','--backend','native','--no-plugins','-o','build/demo-cube') 300
-``
+```
 
 ## 硬约束
 
