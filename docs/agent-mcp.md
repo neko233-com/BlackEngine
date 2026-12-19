@@ -136,7 +136,7 @@ stats -> tools=17 calls=0 rejected=0
 | CLI 适配器 | done | `tools` / `stats` / `call` / `json` / `pack` / `pack text` / usage；`tests/AgentCli.test.wang` 7/7（VM + native）+ 独立 native AOT 二进制实跑 |
 | 上下文包（ContextPack） | done | `tests/ContextPack.test.wang` 4/4（VM + native），两次构建字节一致 |
 | 解释器（VM）+ native AOT 测试后端 | done | 五个测试文件 `wang test --strict --quiet` 与 `--native` 均通过，0 unsupported |
-| NDJSON stdio transport（真实进程管道） | done | `tests/McpTransport.test.wang` 7/7；`wang run src/McpServer.wang` 管道多请求多响应，通知不回包；`LineBuffer` 分块/Flush 用例 |
+| NDJSON stdio transport（真实进程管道） | done | `tests/McpTransport.test.wang` 7/7；`wang run src/McpServer.wang` 管道多请求多响应，通知不回包；`LineBuffer` 分块/Flush 用例；上游补 AOT stdin 分派后 `build-bin src/McpServer.wang --no-plugins` 原生产物管道回包正常（Linux x64，见 docs/mcp-aot.md） |
 | CRLF 行尾裁剪 | done | `tests/McpTransport.test.wang` CRLF 回归用例，响应无残留 `\r` |
 | resources/list | done | 2 个资源，stdio 实跑返回 |
 | resources/read（实时内容） | done | `editor_mcp` scene 资源返回实时 YAML；registry/transport 用例覆盖 |
@@ -173,20 +173,7 @@ stats -> tools=17 calls=0 rejected=0
 
 ### 8.2 未验证项与已知限制
 
-- **McpServer 独立 native AOT 未通过（已确认阻塞，未冒充解决）**：最小复现
-
-  ```bash
-  "$WANG_EXE" build-bin src/McpServer.wang -o build/aot-mcp --no-plugins
-  # native AOT backend failed: AOT does not support builtin `Io.ReadLine` yet
-  # hint: use `--backend vm` only if you want an interpreter bundle
-  ```
-
-  本轮排查过的纯 Wang 替代路径，均不可用：
-  - `Io.ReadBytes`：AOT 后端未分派该内建（同样 unsupported），且需要已注册的 IO 句柄。
-  - `Fs.open_reader("/dev/stdin")`（或 `/proc/self/fd/0`）：VM 沙箱 containment 直接拒绝，`path escapes the sandbox root`；AOT 的 SysState 走同一套 containment，绕不开。
-  - Wang stdlib/内建里没有按 fd=0 打开 stdin 的读取 API。
-
-  未改 C 桥；临时绕过是解释器包（`--backend vm`），其 stdio 管道已实跑通过。要解除阻塞，需要编译器侧补 AOT stdin 读取内建，或放开沙箱对 stdin 伪文件的 containment。
+- **McpServer 独立 native AOT：已解除阻塞（上游 wang 补 AOT stdin 分派）**。修复前 `wang build-bin src/McpServer.wang -o build/aot-mcp --no-plugins` 报 `AOT does not support builtin Io.ReadLine yet`；根因、上游补丁落点与实测记录见 [`docs/mcp-aot.md`](mcp-aot.md)。上游 wang main 工作树补齐 `wang_read_line` C 原语 + `Io.ReadLine` AOT 分派后，Linux x64 上 `build-bin` 出 35 模块原生产物，真实管道 `initialize` / `tools/list` 回包正常；Windows/macOS/ARM 未复跑。修复前排查过的纯 Wang 替代路径当时均不可用：`Io.ReadBytes` AOT 未分派；`Fs.open_reader("/dev/stdin")` 被沙箱 containment 拒绝；内建无 fd=0 读取入口。
 
 - **空行 / EOF 歧义**：`Io.ReadLine()` 对 EOF 与空行都返回空串，Wang 标准库不暴露 EOF 标志；`McpServer` 循环在空串时退出，因此注入的空行/纯空白行会终止 stdio 会话。进程内 `SessionHandle` 忽略空行，两种用法在此点存在差异，属运行时层限制。
 - **Socket / HTTP / SSE 传输未实现**：会话层与 `LineBuffer` 设计上与传输解耦，但仓库内只有 stdin/stdout 循环；TCP / Unix socket / HTTP / SSE 均无代码，未验证。
