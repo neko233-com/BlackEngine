@@ -139,7 +139,8 @@ BuildWorld 服务端的流水线格式校验端点：`POST /api/pipeline-validat
 - `verify-buildworld.ps1 -ServerUrl http://127.0.0.1:18765`：**108 checks / 0 failed**；真实 BuildWorld 校验 8/8 条流水线 `valid=true`（common/windows/android/ios/web/linux/hot-update 各 2 stages 2 steps，release 7 stages 7 steps）。
 - `plan-buildworld.ps1`：24 项目 dry-run 全绿（`projects=24, failed=0`），含 3 个 release 编排器 7 阶段。
 - `ci/test-ci.ps1`：**180 passed / 0 failed**（Linux x64 VM / pwsh 7.7.1）。
-- 真实 builtin 执行（待记录）：注册项目后通过 `POST /api/projects/{id}/builds` 实跑 Linux 阶段（见下节更新）。
+- 真实 builtin 执行：`register-projects.ps1 -ServerUrl http://127.0.0.1:18765 -Platform linux -Env dev` 创建 `BlackEngine-linux-dev`（SCM 检出并 `POST /api/projects/{id}/validate` 返回 `validated=true, stages=2, steps=2`）；`POST /api/projects/1/builds` 传 `LINUX_STAGE=shader-lint, DEPLOY_ENV=dev` 后构建 **#7 成功**（1m6.88s）：`host-check`（`host=Ubuntu 22.04.5 LTS arch=X64 pwsh 7.7.1`）→ `ci/dispatcher`（`shader-lint`: `lint ok=true errors=0 warnings=0`，写入 `build/ci/ci-report-shader-lint.json`）→ `Saved 1 artifact(s)`。服务端运行前提：`PATH` 含 `pwsh`、`HOME` 含 `~/.wang` 包缓存（`packages/shader2d/examples/diagnose` 依赖 `wang-gui v0.3.3` git 包）。
+- 全量注册演练：`register-projects.ps1 -ServerUrl ... -SkipValidate` 创建 24 个项目（23 created + 1 updated，重复执行幂等），每个项目写入项目级 `DEPLOY_ENV`；`BlackEngine-release-dev` 触发空选择（6 个 `RUN_*` 全 false）构建 **#8 按预期失败**在 `validate-selection`（中文报错“至少选择 RUN_WINDOWS / ... / RUN_LINUX 之一”），验证 release 编排参数门槛。
 - 既有热更验证：`tools/verify-hot-update.ps1` Linux 全量（`-IncludeLive -IncludeSchema`）7/7 passed（127.31s，2026-12-19）；macOS arm64 为既有 4/4 记录。
 
 ## 8. 未验证清单（不勾选）
