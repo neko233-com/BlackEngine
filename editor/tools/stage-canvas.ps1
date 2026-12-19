@@ -4,7 +4,7 @@
 param([Parameter(Mandatory)][string]$Destination)
 $ErrorActionPreference='Stop'
 $modules=@{
-    'core'='Bmath Image Png Scene Texture TextureAstc TextureAstcWeights TextureAstcColor TextureBc TextureBc7 TextureEtc2'
+    'core'='Bmath Deflate Image Png Scene Texture TextureAstc TextureAstcWeights TextureAstcColor TextureBc TextureBc7 TextureEtc2'
     'render'='Pipeline Raster Shade Shadow Billboard SpriteMips'
     'particles'='Pool Sim'
     'graphics'='CanvasGl WglContext'

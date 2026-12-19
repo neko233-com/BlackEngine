@@ -27,8 +27,8 @@ function New-BeReplayStage([string]$Base) {
     }
     $manifest=[IO.File]::ReadAllText("$Base/app/wang.toml")
     [IO.File]::WriteAllText("$app/wang.toml",$manifest.Replace('"BlackEngine-Editor"','"EditorReplay"'))
-    foreach ($name in 'replay','pointer','view_projection','layout_dialog') {
-        $target=if ($name -eq 'replay') { 'main' } else { $name }
+    foreach ($name in 'Replay','Pointer','ViewProjection','LayoutDialog') {
+        $target=if ($name -eq 'Replay') { 'main' } else { $name }
         [IO.File]::Copy("$Base/$name.wang","$app/src/$target.wang",$true)
     }
 }
@@ -85,6 +85,7 @@ function Get-BeReplayEntries {
 }
 
 function Open-BeReplayCopy([string]$Base,[string]$Key) {
+    if (!$IsWindows) { return }
     if (!$Key) { return }
     foreach ($dir in Get-BeReplayEntries) {
         if ($dir.LastWriteTimeUtc -lt [datetime]::UtcNow.AddHours(-24)) { continue }
@@ -131,6 +132,7 @@ function Open-BeReplayCopy([string]$Base,[string]$Key) {
 }
 
 function Save-BeReplayCopy([string]$Base,[string]$Key) {
+    if (!$IsWindows) { return $false }
     if (!$Key) { return $false }
     $run=New-BeRunCache
     $ready=$false
