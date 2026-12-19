@@ -1,0 +1,230 @@
+import "ImportQueue.wang" as work;
+// Persistent incremental asset index. Entries are kept sorted by path so
+// paging is stable across scans, unchanged files are skipped, and every
+// mutation bumps a revision used to invalidate downstream caches.
+@Version("1")
+
+pub class Entry {
+    path:string;
+    hash:string;
+    size:int64;
+    stamp:int64;
+    kind:string;
+}
+
+pub class Delta {
+    added:int64;
+    updated:int64;
+    unchanged:int64;
+    removed:int64;
+}
+
+pub class Index {
+    entries:List<Entry>;
+    revision:int64;
+    updated_at:int64;
+}
+
+pub fn New()->Index{
+    return new Index{entries:List.New(),revision:0,updated_at:0};
+}
+
+fn LowerPath(p:string)->string{
+    return p.Replace("\\","/").ToLower();
+}
+
+fn IndexOf(ix:Index,path:string)->int32{
+    let key=LowerPath(path);
+    var lo:int32=0;var hi:int32=ix.entries.Len()-1;
+    while(lo<=hi){
+        let mid:int32=lo+(hi-lo)/2;
+        let cur=LowerPath(ix.entries.Get(mid).path);
+        if(cur==key){return mid;}
+        if(cur<key){lo=mid+1;}else{hi=mid-1;}
+    }
+    return -1;
+}
+
+fn Same(a:Entry,b:Entry)->bool{
+    return a.hash==b.hash && a.size==b.size && a.stamp==b.stamp && a.kind==b.kind;
+}
+
+pub fn Len(ix:Index)->int32{return ix.entries.Len();}
+pub fn Revision(ix:Index)->int64{return ix.revision;}
+pub fn UpdatedAt(ix:Index)->int64{return ix.updated_at;}
+pub fn Get(ix:Index,path:string)->Entry{
+    let at=IndexOf(ix,path);
+    if(at<0){return new Entry{path:"",hash:"",size:0,stamp:0,kind:""};}
+    return ix.entries.Get(at);
+}
+pub fn Has(ix:Index,path:string)->bool{return IndexOf(ix,path)>=0;}
+
+// Returns "added", "updated" or "unchanged". Revision advances only on change.
+pub fn Upsert(ix:Index,path:string,hash:string,size:int64,stamp:int64,kind:string)->string{
+    if(path==""){return "rejected";}
+    let e=new Entry{path:path,hash:hash,size:size,stamp:stamp,kind:kind};
+    let at=IndexOf(ix,path);
+    if(at>=0){
+        let old=ix.entries.Get(at);
+        if(Same(old,e)){return "unchanged";}
+        ix.entries.Set(at,e);
+        ix.revision+=1;
+        return "updated";
+    }
+    var pos:int32=0;
+    let key=LowerPath(path);
+    while(pos<ix.entries.Len() && LowerPath(ix.entries.Get(pos).path)<key){pos+=1;}
+    ix.entries.Insert(pos,e);
+    ix.revision+=1;
+    return "added";
+}
+
+pub fn Remove(ix:Index,path:string)->bool{
+    let at=IndexOf(ix,path);
+    if(at<0){return false;}
+    ix.entries.Remove(at);
+    ix.revision+=1;
+    return true;
+}
+
+// Applies a fresh scan. Missing paths are deleted, unchanged files skip work,
+// and new/changed files update in place; returns counts for diagnostics.
+pub fn Apply(ix:Index,scan:List<Entry>,now:int64)->Delta{
+    let seen:Map<string,bool> = Map.New();
+    var added:int64=0;var updated:int64=0;var unchanged:int64=0;
+    var i:int32=0;
+    while(i<scan.Len()){
+        let e=scan.Get(i);
+        if(e.path!=""){
+            let key=LowerPath(e.path);
+            if(!seen.Has(key)){
+                seen.Set(key,true);
+                let status=Upsert(ix,e.path,e.hash,e.size,e.stamp,e.kind);
+                if(status=="added"){added+=1;}else if(status=="updated"){updated+=1;}else if(status=="unchanged"){unchanged+=1;}
+            }
+        }
+        i+=1;
+    }
+    var removed:int64=0;
+    var j:int32=ix.entries.Len()-1;
+    while(j>=0){
+        let path=ix.entries.Get(j).path;
+        if(!seen.Has(LowerPath(path))){
+            ix.entries.Remove(j);
+            ix.revision+=1;
+            removed+=1;
+        }
+        j-=1;
+    }
+    ix.updated_at=now;
+    return new Delta{added:added,updated:updated,unchanged:unchanged,removed:removed};
+}
+
+pub fn Matches(e:Entry,query:string,kind:string)->bool{
+    if(kind!="" && e.kind!=kind){return false;}
+    if(query=="" ){return true;}
+    return LowerPath(e.path).Contains(LowerPath(query));
+}
+
+// Stable paged read over the sorted index. limit is clamped to 1..1000.
+pub class Page {
+    items:List<Entry>;
+    offset:int32;
+    limit:int32;
+    total:int32;
+    has_more:bool;
+}
+
+pub fn PageOf(ix:Index,offset:int32,limit:int32)->Page{
+    var off=offset;var lim=limit;
+    if(off<0){off=0;}
+    if(lim<1){lim=1;}
+    if(lim>1000){lim=1000;}
+    let items:List<Entry> = List.New();
+    var i:int32=off;
+    while(i<ix.entries.Len() && items.Len()<lim){items.Push(ix.entries.Get(i));i+=1;}
+    return new Page{items:items,offset:off,limit:lim,total:ix.entries.Len(),has_more:off+items.Len()<ix.entries.Len()};
+}
+
+pub fn Search(ix:Index,query:string,kind:string,offset:int32,limit:int32)->Page{
+    var off=offset;var lim=limit;
+    if(off<0){off=0;}
+    if(lim<1){lim=1;}
+    if(lim>1000){lim=1000;}
+    let items:List<Entry> = List.New();
+    var seen:int32=0;
+    var total:int32=0;
+    var i:int32=0;
+    while(i<ix.entries.Len()){
+        let e=ix.entries.Get(i);
+        if(Matches(e,query,kind)){
+            if(seen>=off && items.Len()<lim){items.Push(e);}
+            total+=1;
+            seen+=1;
+        }
+        i+=1;
+    }
+    return new Page{items:items,offset:off,limit:lim,total:total,has_more:total>off+items.Len()};
+}
+
+fn EntryJson(e:Entry)->json{
+    let o=Json.Object();
+    Json.Put(o,"path",Json.FromString(e.path));
+    Json.Put(o,"hash",Json.FromString(e.hash));
+    Json.Put(o,"size",Json.FromI64(e.size));
+    Json.Put(o,"stamp",Json.FromI64(e.stamp));
+    Json.Put(o,"kind",Json.FromString(e.kind));
+    return o;
+}
+
+pub fn Encode(ix:Index)->string{
+    let root=Json.Object();
+    Json.Put(root,"version",Json.FromI64(1));
+    Json.Put(root,"revision",Json.FromI64(ix.revision));
+    Json.Put(root,"updated_at",Json.FromI64(ix.updated_at));
+    let arr=Json.Array();
+    var i:int32=0;
+    while(i<ix.entries.Len()){Json.Push(arr,EntryJson(ix.entries.Get(i)));i+=1;}
+    Json.Put(root,"entries",arr);
+    return Json.Stringify(root);
+}
+
+pub fn Decode(text:string)->Index{
+    let ix=New();
+    if(text=="" || !text.StartsWith("\{")){return ix;}
+    let parsed=Json.Parse(text);
+    if(Json.Type(parsed)!="object"){return ix;}
+    ix.revision=Json.AsI64(Json.Get(parsed,"revision"));
+    ix.updated_at=Json.AsI64(Json.Get(parsed,"updated_at"));
+    let arr=Json.Get(parsed,"entries");
+    let n=Json.Len(arr);
+    var i:int64=0;
+    while(i<n){
+        let row=Json.Get(arr,"["+ToString(i)+"]");
+        let e=new Entry{
+            path:Json.AsString(Json.Get(row,"path")),
+            hash:Json.AsString(Json.Get(row,"hash")),
+            size:Json.AsI64(Json.Get(row,"size")),
+            stamp:Json.AsI64(Json.Get(row,"stamp")),
+            kind:Json.AsString(Json.Get(row,"kind"))
+        };
+        if(e.path!="" && !Has(ix,e.path)){
+            ix.entries.Push(e);
+        }
+        i+=1;
+    }
+    return ix;
+}
+
+// Applies a fresh scan and feeds changed entries to the import queue.
+// Unchanged completed jobs are skipped by the queue via matching content hash.
+pub fn EnqueueChanged(q: work.Queue, ix: Index, scan: List<Entry>, now:int64, max_attempts:int64) -> Delta{
+    let delta=Apply(ix,scan,now);
+    var i:int32=0;
+    while(i<scan.Len()){
+        let e=scan.Get(i);
+        if(e.path!=""){work.Enqueue(q,e.path,e.hash,max_attempts);}
+        i+=1;
+    }
+    return delta;
+}

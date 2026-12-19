@@ -82,3 +82,4 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - `tests/Threading.test.wang` VM 5/5、native 5/5；文档 `docs/threading.md`，`docs/architecture.md` 增加链接。当前是确定性单线程执行 + 车道契约，OS 线程绑定留给宿主后续接入。
 - 2026-12-19: 新增编辑器 `ImportQueue` 模块（去重在途、同哈希跳过、有限重试、取消、显式缓存失效），测试 VM/native 4/4；Writer 未接入全窗口 UI 压力，2.5 仍未关闭。
 - 2026-12-19: Threading 新增跨平台 `Profile`/`Detect`/`PlanTasks`/`SplitChunks`：桌面按 CPU×2 上限 192 预留交互线程，Android/iOS 预留主线程并 paired、worker 上限 6，WebGL/wasm 强制 solo 单块串行；VM/native 8/8。
+- 2026-12-19: 编辑器新增 `AssetIndex`（增量差异、稳定分页/搜索、JSON 持久化、与 ImportQueue 联动），测试 VM/native 6/6；全窗口接入/压力仍待做。

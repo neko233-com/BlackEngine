@@ -1,0 +1,117 @@
+import "../src/AssetIndex.wang" as index;
+@Version("1")
+
+fn scan(items:List<index.Entry>,p1:string,h1:string,s1:int64,p2:string,h2:string)->List<index.Entry>{
+    items.Push(new index.Entry{path:p1,hash:h1,size:s1,stamp:s1,kind:"texture"});
+    if(p2!=""){items.Push(new index.Entry{path:p2,hash:h2,size:10,stamp:10,kind:"model"});}
+    return items;
+}
+
+@Test
+fn apply_tracks_added_updated_unchanged_removed(){
+    let ix=index.New();
+    let first=scan(List.New(),"Assets/Hero.png","h1",100,"Assets/Map.glb","m1");
+    let d1=index.Apply(ix,first,1000);
+    AssertEq(d1.added,2);AssertEq(d1.updated,0);AssertEq(d1.unchanged,0);AssertEq(d1.removed,0);
+    Assert(index.Len(ix)==2 && index.Revision(ix)==2);
+    Assert(index.Has(ix,"assets/hero.png"));
+    let d2=index.Apply(ix,first,2000);
+    AssertEq(d2.added,0);AssertEq(d2.updated,0);AssertEq(d2.unchanged,2);AssertEq(d2.removed,0);
+    AssertEq(index.Revision(ix),2);
+    let second=scan(List.New(),"assets/hero.png","h2",100,"","");
+    let d3=index.Apply(ix,second,3000);
+    AssertEq(d3.updated,1);AssertEq(d3.removed,1);AssertEq(d3.unchanged,0);
+    AssertEq(index.Get(ix,"assets/hero.png").hash,"h2");
+    AssertEq(index.UpdatedAt(ix),3000);
+}
+
+@Test
+fn upsert_keeps_sorted_order_and_rejects_empty(){
+    let ix=index.New();
+    AssertEq(index.Upsert(ix,"","h",1,1,"x"),"rejected");
+    AssertEq(index.Upsert(ix,"b.png","b",1,1,"texture"),"added");
+    AssertEq(index.Upsert(ix,"a.png","a",1,1,"texture"),"added");
+    AssertEq(index.Upsert(ix,"c.png","c",1,1,"texture"),"added");
+    AssertEq(ix.entries.Get(0).path,"a.png");
+    AssertEq(ix.entries.Get(1).path,"b.png");
+    AssertEq(ix.entries.Get(2).path,"c.png");
+    AssertEq(index.Upsert(ix,"B.PNG","b2",2,2,"texture"),"updated");
+    Assert(index.Remove(ix,"a.png"));
+    Assert(!index.Remove(ix,"a.png"));
+}
+
+@Test
+fn paging_is_stable_and_clamped(){
+    let ix=index.New();
+    var i:int64=0;
+    while(i<25){
+        let n=ToString(i);
+        let pad="00";
+        var name=n;
+        if(n.Len()<2){name="0"+n;}
+        index.Upsert(ix,"assets/file_"+name+".png","h"+name,1,1,"texture");
+        i+=1;
+    }
+    let p1=index.PageOf(ix,0,10);
+    Assert(p1.items.Len()==10 && p1.has_more && p1.total==25);
+    let p2=index.PageOf(ix,10,10);
+    Assert(p2.items.Len()==10 && p2.has_more);
+    let p3=index.PageOf(ix,20,10);
+    Assert(p3.items.Len()==5 && !p3.has_more);
+    AssertEq(p1.items.Get(0).path,"assets/file_00.png");
+    AssertEq(p3.items.Get(4).path,"assets/file_24.png");
+    AssertEq(index.PageOf(ix,-5,5000).limit,1000);
+}
+
+@Test
+fn search_filters_by_query_and_kind_with_exact_metadata(){
+    let ix=index.New();
+    index.Upsert(ix,"assets/hero.png","h",1,1,"texture");
+    index.Upsert(ix,"assets/hero.glb","m",1,1,"model");
+    index.Upsert(ix,"assets/Hero_ui.png","u",1,1,"texture");
+    let p=index.Search(ix,"hero","texture",0,1);
+    Assert(p.items.Len()==1 && p.total==2 && p.has_more);
+    AssertEq(p.items.Get(0).path,"assets/hero.png");
+    let rest=index.Search(ix,"hero","texture",1,10);
+    Assert(rest.items.Len()==1 && rest.total==2 && !rest.has_more);
+    AssertEq(rest.items.Get(0).path,"assets/Hero_ui.png");
+    AssertEq(index.Search(ix,"","model",0,10).total,1);
+}
+
+@Test
+fn json_roundtrip_preserves_entries_and_revision(){
+    let ix=index.New();
+    index.Upsert(ix,"assets/hero.png","h1",100,111,"texture");
+    index.Upsert(ix,"assets/map.glb","m1",200,222,"model");
+    let text=index.Encode(ix);
+    let back=index.Decode(text);
+    Assert(back.entries.Len()==2);
+    AssertEq(back.revision,index.Revision(ix));
+    AssertEq(back.updated_at,index.UpdatedAt(ix));
+    AssertEq(index.Get(back,"assets/hero.png").hash,"h1");
+    AssertEq(index.Get(back,"assets/map.glb").size,200);
+    Assert(index.Decode("").entries.Len()==0);
+    Assert(index.Decode("[]").entries.Len()==0);
+}
+
+import "../src/ImportQueue.wang" as work;
+
+@Test
+fn index_scan_feeds_import_queue_without_rework_for_unchanged() {
+    let ix=index.New();
+    let q=work.Queue();
+    let scan1=scan(List.New(),"assets/hero.png","h1",100,"","");
+    let d1=index.EnqueueChanged(q,ix,scan1,1000,2);
+    AssertEq(d1.added,1);
+    AssertEq(work.State(q,"assets/hero.png"),"pending");
+    work.Complete(q,work.Next(q));
+    AssertEq(work.State(q,"assets/hero.png"),"done");
+    let d2=index.EnqueueChanged(q,ix,scan1,2000,2);
+    AssertEq(d2.unchanged,1);
+    AssertEq(work.State(q,"assets/hero.png"),"done");
+    AssertEq(q.skipped,1);
+    let scan2=scan(List.New(),"assets/hero.png","h2",101,"","");
+    let d3=index.EnqueueChanged(q,ix,scan2,3000,2);
+    AssertEq(d3.updated,1);
+    AssertEq(work.State(q,"assets/hero.png"),"pending");
+}
