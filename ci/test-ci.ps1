@@ -30,7 +30,7 @@ function Invoke-Json([string[]]$Arguments) {
 $r = Invoke-Json @('self-test')
 Check 'self-test exits 0' ($r.ExitCode -eq 0) $r.Text
 Check 'self-test ok' ($r.Json -and $r.Json.ok -eq $true) $r.Text
-Check 'self-test knew 17 stages' ($r.Json -and $r.Json.stages -eq 17)
+Check 'self-test knew 21 stages' ($r.Json -and $r.Json.stages -eq 21)
 
 $r = Invoke-Json @('plan', '-Stage', 'windows-release', '-Project', 'build/garden', '-Version', '0.3.1', '-UpdateUrl', 'https://feed.invalid/', '-PublicKey', 'abcd', '-Env', 'staging')
 Check 'plan windows-release exits 0' ($r.ExitCode -eq 0) $r.Text
@@ -89,6 +89,85 @@ Check 'unknown stage fails' ($r.ExitCode -ne 0) $r.Text
 
 $r = Invoke-Json @('doctor')
 Check 'doctor reports host fields' ($r.ExitCode -eq 0 -and $r.Json.schema -eq 1 -and $r.Json.dispatcher -eq 'ci/blackengine-ci.ps1') $r.Text
+
+# ---- shader2d diagnose stages (offline lint / probe / GPU verify) ----
+$r = Invoke-Json @('plan', '-Stage', 'shader-lint')
+Check 'shader-lint exits 0' ($r.ExitCode -eq 0) $r.Text
+Check 'shader-lint tool shader2d.ps1' ($r.Json.steps.Count -eq 1 -and $r.Json.steps[0].tool -eq 'tools/shader2d.ps1') $r.Text
+Check 'shader-lint action lint' ($r.Json.steps[0].arguments -contains 'lint')
+
+$r = Invoke-Json @('plan', '-Stage', 'shader-verify', '-RequireGpu')
+Check 'shader-verify exits 0' ($r.ExitCode -eq 0) $r.Text
+Check 'shader-verify action verify' ($r.Json.steps[0].arguments -contains 'verify')
+Check 'shader-verify carries RequireGpu' ($r.Json.steps[0].arguments -contains '-RequireGpu')
+
+$r = Invoke-Json @('plan', '-Stage', 'shader-probe')
+Check 'shader-probe exits 0' ($r.ExitCode -eq 0) $r.Text
+Check 'shader-probe without RequireGpu omits flag' (-not ($r.Json.steps[0].arguments -contains '-RequireGpu'))
+
+$r = Invoke-Json @('plan', '-Stage', 'hot', '-Project', 'build/garden')
+Check 'hot calls verify-hot-update' ($r.Json.steps[0].tool -eq 'tools/verify-hot-update.ps1')
+Check 'hot carries project' ($r.Json.steps[0].arguments -contains 'build/garden')
+Check 'hot writes under ci/hot' (($r.Json.steps[0].arguments -join ' ') -match 'build/ci/hot')
+
+$r = Invoke-Json @('plan', '-Stage', 'gate', '-Env', 'staging')
+$gateNames = @($r.Json.steps | ForEach-Object name)
+Check 'gate expands to check+test+shader-lint+visual' (($gateNames -join ',') -eq 'environment,tests,shader2d-lint,verify-shots') ($gateNames -join ',')
+Check 'plan records env' ($r.Json.env -eq 'staging')
+
+$shaderDry = Join-Path $out 'shader-dry.json'
+$r = Invoke-Json @('run', '-Stage', 'shader-lint', '-DryRun', '-ReportPath', $shaderDry)
+Check 'shader dry-run exits 0' ($r.ExitCode -eq 0) $r.Text
+$rep = Get-Content -LiteralPath $shaderDry -Raw | ConvertFrom-Json -AsHashtable
+Check 'shader dry-run planned' ($rep.status -eq 'planned' -and $rep.steps[0].status -eq 'planned')
+
+Check 'shader2d.ps1 target exists' (Test-Path -LiteralPath (Join-Path $root 'tools/shader2d.ps1'))
+
+# ---- Jenkinsfile static audit: dispatcher stage names stay in sync ----
+$dispatcherText = Get-Content -LiteralPath $ci -Raw
+$known = @()
+if ($dispatcherText -match "\`$known = '([^']+)'") {
+    $known = ($Matches[1] -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }
+}
+Check 'parsed dispatcher known stages' ($known.Count -ge 20) ($known -join ',')
+
+$jenkinsDir = Join-Path $root 'ci/jenkins'
+$jenkinsFiles = @(Get-ChildItem -LiteralPath $jenkinsDir -Filter 'Jenkinsfile.*' | Sort-Object Name)
+Check 'found Jenkinsfiles' ($jenkinsFiles.Count -ge 8) "count=$($jenkinsFiles.Count)"
+$envWhitelist = @('dev', 'staging', 'prod', 'wechat', 'douyin')
+foreach ($jf in $jenkinsFiles) {
+    $text = Get-Content -LiteralPath $jf.FullName -Raw
+    $isRelease = $jf.Name -eq 'Jenkinsfile.release'
+    if (-not $isRelease) {
+        Check "$($jf.Name) calls dispatcher" ($text -match 'ci/blackengine-ci\.ps1')
+    }
+    Check "$($jf.Name) declares DEPLOY_ENV" ($text -match 'DEPLOY_ENV')
+    foreach ($m in [regex]::Matches($text, "choices:\s*\[([^\]]+)\]")) {
+        $tokens = [regex]::Matches($m.Groups[1].Value, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value }
+        foreach ($t in $tokens) {
+            if ($envWhitelist -contains $t) { continue }
+            Check "$($jf.Name) choice '$t' is a dispatcher stage" ($known -contains $t)
+        }
+    }
+}
+
+$linuxFile = Join-Path $jenkinsDir 'Jenkinsfile.linux'
+Check 'Jenkinsfile.linux exists' (Test-Path -LiteralPath $linuxFile)
+if (Test-Path -LiteralPath $linuxFile) {
+    $linuxText = Get-Content -LiteralPath $linuxFile -Raw
+    Check 'linux gate defaults be-linux label' ($linuxText -match 'be-linux')
+    Check 'linux gate exposes gate stage' ($linuxText -match "'gate'")
+    Check 'linux gate archives build/ci' ($linuxText -match "build/ci/\*\*")
+}
+
+# ---- pure pwsh + Wang rule: no banned interpreter in CI sources ----
+$ciSources = @((Join-Path $root 'ci/blackengine-ci.ps1')) + @($jenkinsFiles.FullName)
+foreach ($src in $ciSources) {
+    $srcText = Get-Content -LiteralPath $src -Raw
+    $name = [IO.Path]::GetFileName($src)
+    $banned = [regex]::IsMatch($srcText, '(^|[\s;&|])(python3|python\.exe|python)(\s|$)', 'Multiline')
+    Check "$name has no banned interpreter" (-not $banned)
+}
 
 Write-Host "result: $script:passed passed, $script:failed failed"
 if ($script:failed -gt 0) { exit 1 }

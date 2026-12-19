@@ -20,7 +20,11 @@
       web         tools/player.ps1 web (dist/web/index.html)
       minigame    tools/mini-game.ps1 -Platform wechat|douyin
       hot         tools/verify-hot-update.ps1 (local signed update loop)
-      all         check + test + visual + pack
+      shader-lint  tools/shader2d.ps1 -Action lint (offline contract lint, no GPU)
+      shader-probe tools/shader2d.ps1 -Action probe (live GLSL compile/link diagnostics)
+      shader-verify tools/shader2d.ps1 -Action verify (full 10 VM + 10 native + pixel suite)
+      gate        check + test + shader-lint + visual (cross-platform, no pack)
+      all         check + test + visual + pack (Windows host pack gate)
       smoke       dispatcher self check (used by ci/test-ci.ps1)
       windows-release / android-release / ios-release / web-release / pack-release:
                   release umbrella stages: platform stage + pack + manifest
@@ -49,6 +53,7 @@ param(
     [string]$MiniGamePlatform = 'wechat',
     [switch]$AppBundle,
     [switch]$RequireNativeCoverage,
+    [switch]$RequireGpu,
     [switch]$DryRun
 )
 
@@ -140,6 +145,22 @@ function Get-StageSteps([string]$Name) {
             if ($Project) { $a += @('-Project', $Project) }
             return @(New-Step 'hot-update-loop' 'tools/verify-hot-update.ps1' $a)
         }
+        'shader-lint' {
+            return @(New-Step 'shader2d-lint' 'tools/shader2d.ps1' @('-Action', 'lint'))
+        }
+        'shader-probe' {
+            $a = @('-Action', 'probe')
+            if ($RequireGpu) { $a += '-RequireGpu' }
+            return @(New-Step 'shader2d-probe' 'tools/shader2d.ps1' $a)
+        }
+        'shader-verify' {
+            $a = @('-Action', 'verify')
+            if ($RequireGpu) { $a += '-RequireGpu' }
+            return @(New-Step 'shader2d-verify' 'tools/shader2d.ps1' $a)
+        }
+        'gate' {
+            return @(Get-StageSteps 'check') + @(Get-StageSteps 'test') + @(Get-StageSteps 'shader-lint') + @(Get-StageSteps 'visual')
+        }
         'smoke' {
             $payload = '{"ok":true,"stage":"smoke"}'
             return @(New-Step 'smoke' '-' @('-Command', "Write-Output '$payload'"))
@@ -153,7 +174,7 @@ function Get-StageSteps([string]$Name) {
         'web-release' { return @(Get-StageSteps 'web') }
         'pack-release' { return @(Get-StageSteps 'pack') }
         default {
-            $known = 'check,test,visual,render,pack,windows,android,ios,web,minigame,hot,all,windows-release,android-release,ios-release,web-release,pack-release,smoke'
+            $known = 'check,test,visual,render,pack,windows,android,ios,web,minigame,hot,shader-lint,shader-probe,shader-verify,gate,all,windows-release,android-release,ios-release,web-release,pack-release,smoke'
             if ($Name -match '^(dev|staging|prod)\.') { return (Get-StageSteps ($Name -replace '^[^.]+\.', '')) }
             throw "unknown stage '$Name' (known: $known)"
         }
@@ -217,7 +238,8 @@ if ($Command -eq 'plan') {
 
 if ($Command -eq 'self-test') {
     # Structural checks that need no child processes: every stage resolves to >= 1 step.
-    $names = 'check', 'test', 'visual', 'render', 'pack', 'windows', 'android', 'ios', 'web', 'hot', 'all',
+    $names = 'check', 'test', 'visual', 'render', 'pack', 'windows', 'android', 'ios', 'web', 'hot',
+        'shader-lint', 'shader-probe', 'shader-verify', 'gate', 'all',
         'windows-release', 'android-release', 'ios-release', 'web-release', 'pack-release', 'smoke'
     $errors = [System.Collections.Generic.List[string]]::new()
     foreach ($n in $names) {
