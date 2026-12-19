@@ -1,0 +1,248 @@
+// WBC v1 two-pass verifier (pure Wang, VM-executable subset).
+//
+// Alignment with ../wang: crates/wang-core/src/hybrid/bytecode.rs `verify_unit`.
+// This slice implements the checks that are feasible over a decoded CodeUnit
+// on the reference VM; the full fixed-point register type lattice is NOT
+// landed (see docs/wanglib.md "未落地项").
+//
+// Pass 1 — structural / bounds:
+//   * method count, instruction count, register count within limits
+//   * param / return register tags in the RegType range
+//   * pool entry tags valid
+//   * opcode in the slice-known set
+//   * register operands (a/b/c) inside `num_regs`
+//   * constant-pool index in range (Const64)
+//   * branch / local-call targets in range; local-call argc matches callee params
+//   * Ret flag b ∈ {0,1}
+//   * final instruction is a terminator (Ret / Jmp / Throw / Halt)
+//
+// Pass 2 — define-before-use + register window:
+//   * a source register must be a parameter or written earlier in linear order
+//   * highest register referenced must fit `num_regs`; reported as `max_regs`
+//
+// Stack-map cross-check (VerifyWithMaps): map count == method count; each
+// safepoint pc is a valid instruction index; its slot window fits num_regs.
+
+import "./CodeUnit.wang" as codeunit;
+import "./StackMap.wang" as stackmap;
+
+@Version("1")
+
+pub let MAX_REGS: int64 = 256;
+
+pub let MAX_CALL_DEPTH: int64 = 64;
+
+pub class VerifyResult {
+    ok: bool;
+    error: string;
+    max_regs: int64;
+}
+
+fn VFail(msg: string) -> VerifyResult {
+    return new VerifyResult { ok: false, error: msg, max_regs: 0 };
+}
+
+// ---------------------------------------------------------------------------
+// opcode classification
+// ---------------------------------------------------------------------------
+
+fn IsKnownOp(op: int64) -> bool {
+    return op >= codeunit.OP_NOP && op <= codeunit.OP_NE_I64;
+}
+
+fn IsTerminator(op: int64) -> bool {
+    return op == codeunit.OP_RET || op == codeunit.OP_JMP ||
+        op == codeunit.OP_THROW || op == codeunit.OP_HALT;
+}
+
+fn IsBranch(op: int64) -> bool {
+    return op == codeunit.OP_JMP || op == codeunit.OP_JZ || op == codeunit.OP_JNZ;
+}
+
+// Instruction writes register a.
+fn WritesA(op: int64) -> bool {
+    if (op == codeunit.OP_MOV || op == codeunit.OP_CONST32 || op == codeunit.OP_CONST64) { return true; }
+    if (op == codeunit.OP_ADD_I32 || op == codeunit.OP_SUB_I32 || op == codeunit.OP_MUL_I32 || op == codeunit.OP_DIV_I32) { return true; }
+    if (op == codeunit.OP_ADD_I64 || op == codeunit.OP_SUB_I64 || op == codeunit.OP_MUL_I64 || op == codeunit.OP_DIV_I64) { return true; }
+    if (op == codeunit.OP_ADD_F64 || op == codeunit.OP_SUB_F64 || op == codeunit.OP_MUL_F64 || op == codeunit.OP_DIV_F64) { return true; }
+    if (op == codeunit.OP_EQ_I64 || op == codeunit.OP_LT_I64 || op == codeunit.OP_LE_I64 || op == codeunit.OP_GT_I64 || op == codeunit.OP_GE_I64) { return true; }
+    if (op == codeunit.OP_EQ_I32 || op == codeunit.OP_LT_I32) { return true; }
+    if (op == codeunit.OP_CALL_LOCAL || op == codeunit.OP_CALL_NATIVE || op == codeunit.OP_NEW_OBJ || op == codeunit.OP_GET_FIELD || op == codeunit.OP_IS_NULL) { return true; }
+    if (op == codeunit.OP_NEG_I64 || op == codeunit.OP_NOT_I64 || op == codeunit.OP_MOD_I64 || op == codeunit.OP_AND_I64 || op == codeunit.OP_OR_I64) { return true; }
+    if (op == codeunit.OP_WRAP_I64 || op == codeunit.OP_INC_I64 || op == codeunit.OP_NE_I64) { return true; }
+    return false;
+}
+
+// Instruction reads register b.
+fn ReadsB(op: int64) -> bool {
+    if (op == codeunit.OP_MOV) { return true; }
+    if (op == codeunit.OP_ADD_I32 || op == codeunit.OP_SUB_I32 || op == codeunit.OP_MUL_I32 || op == codeunit.OP_DIV_I32) { return true; }
+    if (op == codeunit.OP_ADD_I64 || op == codeunit.OP_SUB_I64 || op == codeunit.OP_MUL_I64 || op == codeunit.OP_DIV_I64) { return true; }
+    if (op == codeunit.OP_ADD_F64 || op == codeunit.OP_SUB_F64 || op == codeunit.OP_MUL_F64 || op == codeunit.OP_DIV_F64) { return true; }
+    if (op == codeunit.OP_EQ_I64 || op == codeunit.OP_LT_I64 || op == codeunit.OP_LE_I64 || op == codeunit.OP_GT_I64 || op == codeunit.OP_GE_I64) { return true; }
+    if (op == codeunit.OP_EQ_I32 || op == codeunit.OP_LT_I32) { return true; }
+    if (op == codeunit.OP_CALL_LOCAL || op == codeunit.OP_CALL_NATIVE || op == codeunit.OP_GET_FIELD || op == codeunit.OP_SET_FIELD || op == codeunit.OP_IS_NULL || op == codeunit.OP_THROW) { return true; }
+    if (op == codeunit.OP_NEG_I64 || op == codeunit.OP_NOT_I64 || op == codeunit.OP_MOD_I64 || op == codeunit.OP_AND_I64 || op == codeunit.OP_OR_I64 || op == codeunit.OP_WRAP_I64 || op == codeunit.OP_NE_I64) { return true; }
+    return false;
+}
+
+// Instruction reads register c (second source / argc).
+fn ReadsC(op: int64) -> bool {
+    if (op == codeunit.OP_ADD_I32 || op == codeunit.OP_SUB_I32 || op == codeunit.OP_MUL_I32 || op == codeunit.OP_DIV_I32) { return true; }
+    if (op == codeunit.OP_ADD_I64 || op == codeunit.OP_SUB_I64 || op == codeunit.OP_MUL_I64 || op == codeunit.OP_DIV_I64) { return true; }
+    if (op == codeunit.OP_ADD_F64 || op == codeunit.OP_SUB_F64 || op == codeunit.OP_MUL_F64 || op == codeunit.OP_DIV_F64) { return true; }
+    if (op == codeunit.OP_EQ_I64 || op == codeunit.OP_LT_I64 || op == codeunit.OP_LE_I64 || op == codeunit.OP_GT_I64 || op == codeunit.OP_GE_I64) { return true; }
+    if (op == codeunit.OP_EQ_I32 || op == codeunit.OP_LT_I32) { return true; }
+    if (op == codeunit.OP_CALL_LOCAL || op == codeunit.OP_CALL_NATIVE) { return true; }
+    if (op == codeunit.OP_MOD_I64 || op == codeunit.OP_AND_I64 || op == codeunit.OP_OR_I64 || op == codeunit.OP_NE_I64) { return true; }
+    return false;
+}
+
+fn ValidRegTag(tag: int64) -> bool {
+    return tag >= codeunit.REG_VOID && tag <= codeunit.REG_REF;
+}
+
+// ---------------------------------------------------------------------------
+// per-method verification
+// ---------------------------------------------------------------------------
+
+fn RegOk(regs: int64, r: int64) -> bool {
+    return r >= 0 && r < regs;
+}
+
+fn VerifyMethod(unit: codeunit.CodeUnit, method: int64, mc: codeunit.MethodCode) -> VerifyResult {
+    let n = mc.code.Len();
+    if (n == 0) { return VFail("empty method"); }
+    if (n > codeunit.MAX_INSTRUCTIONS) { return VFail("too many instructions"); }
+    if (mc.num_regs > MAX_REGS) { return VFail("too many registers"); }
+    if (mc.params.Len() > mc.num_regs) { return VFail("param count exceeds registers"); }
+    if (mc.params.Len() > MAX_REGS) { return VFail("too many params"); }
+    if (!ValidRegTag(mc.ret)) { return VFail("bad return register tag"); }
+
+    var p: int64 = 0;
+    while (p < mc.params.Len()) {
+        if (!ValidRegTag(mc.params.Get(p as int32))) { return VFail("bad param register tag"); }
+        p += 1;
+    }
+
+    var c: int64 = 0;
+    while (c < mc.pool.Len()) {
+        let tag = mc.pool.Get(c as int32).tag;
+        if (tag != 0 && tag != 1) { return VFail("bad pool tag"); }
+        c += 1;
+    }
+
+    var regs = mc.num_regs;
+    var max_seen: int64 = 0;
+
+    // Pass 1: structural / bounds over a linear scan.
+    var i: int64 = 0;
+    while (i < n) {
+        let ins = mc.code.Get(i as int32);
+        if (!IsKnownOp(ins.op)) { return VFail("unknown opcode"); }
+
+        if (WritesA(ins.op) && !RegOk(regs, ins.a)) { return VFail("register a out of range"); }
+        if (ReadsB(ins.op) && !RegOk(regs, ins.b)) { return VFail("register b out of range"); }
+        if (ReadsC(ins.op) && !RegOk(regs, ins.c)) { return VFail("register c out of range"); }
+
+        if (ins.op == codeunit.OP_CONST64) {
+            if (ins.imm < 0 || ins.imm >= mc.pool.Len()) { return VFail("pool index out of range"); }
+        }
+
+        if (IsBranch(ins.op)) {
+            if (ins.imm < 0 || ins.imm >= n) { return VFail("jump target out of range"); }
+            if (ins.op == codeunit.OP_JZ || ins.op == codeunit.OP_JNZ) {
+                if (!RegOk(regs, ins.a)) { return VFail("register a out of range"); }
+            }
+        }
+
+        if (ins.op == codeunit.OP_CALL_LOCAL) {
+            if (!RegOk(regs, ins.b)) { return VFail("arg base out of range"); }
+            if (ins.b + ins.c > regs) { return VFail("arg window out of range"); }
+            if (ins.imm < 0 || ins.imm >= unit.methods.Len()) { return VFail("unknown local callee"); }
+            let callee = unit.methods.Get(ins.imm as int32);
+            if (callee.params.Len() != ins.c) { return VFail("local argc mismatch"); }
+        }
+
+        if (ins.op == codeunit.OP_CALL_NATIVE) {
+            if (!RegOk(regs, ins.b)) { return VFail("arg base out of range"); }
+            if (ins.b + ins.c > regs) { return VFail("arg window out of range"); }
+        }
+
+        if (ins.op == codeunit.OP_RET) {
+            if (ins.b > 1) { return VFail("bad ret flag"); }
+            if (ins.b == 1 && !RegOk(regs, ins.a)) { return VFail("ret register out of range"); }
+        }
+
+        // track highest register referenced for the register-window check.
+        if (WritesA(ins.op) || ReadsB(ins.op) || ReadsC(ins.op)) {
+            if (ins.a > max_seen) { max_seen = ins.a; }
+            if (ins.b > max_seen) { max_seen = ins.b; }
+            if (ins.c > max_seen) { max_seen = ins.c; }
+        }
+        i += 1;
+    }
+
+    let last = mc.code.Get((n - 1) as int32);
+    if (!IsTerminator(last.op)) { return VFail("method has no terminator"); }
+
+    // Pass 2: define-before-use in linear order. Parameters are pre-defined.
+    var defined: List<bool> = List.New();
+    var r: int64 = 0;
+    while (r < regs) {
+        defined.Push(r < mc.params.Len());
+        r += 1;
+    }
+
+    var j: int64 = 0;
+    while (j < n) {
+        let ins = mc.code.Get(j as int32);
+        if (ReadsB(ins.op) && !defined.Get(ins.b as int32)) { return VFail("read uninitialized register b"); }
+        if (ReadsC(ins.op) && !defined.Get(ins.c as int32)) { return VFail("read uninitialized register c"); }
+        if (ins.op == codeunit.OP_INC_I64) {
+            if (!defined.Get(ins.a as int32)) { return VFail("read uninitialized register a"); }
+        }
+        if (WritesA(ins.op)) {
+            defined.Set(ins.a as int32, true);
+        }
+        j += 1;
+    }
+
+    return new VerifyResult { ok: true, error: "", max_regs: max_seen + 1 };
+}
+
+// Verify a whole unit.
+pub fn VerifyUnit(unit: codeunit.CodeUnit) -> VerifyResult {
+    if (unit.methods.Len() > codeunit.MAX_METHODS) { return VFail("too many methods"); }
+    var m: int64 = 0;
+    var max_regs: int64 = 0;
+    while (m < unit.methods.Len()) {
+        let res = VerifyMethod(unit, m, unit.methods.Get(m as int32));
+        if (!res.ok) { return res; }
+        if (res.max_regs > max_regs) { max_regs = res.max_regs; }
+        m += 1;
+    }
+    return new VerifyResult { ok: true, error: "", max_regs: max_regs };
+}
+
+// Verify a unit together with its per-method stack maps (safepoint pc / slot
+// window consistency). Map count must equal method count.
+pub fn VerifyWithMaps(unit: codeunit.CodeUnit, maps: List<stackmap.StackMap>) -> VerifyResult {
+    let base = VerifyUnit(unit);
+    if (!base.ok) { return base; }
+    if (maps.Len() != unit.methods.Len()) { return VFail("stackmap count mismatch"); }
+    var m: int64 = 0;
+    while (m < unit.methods.Len()) {
+        let mc = unit.methods.Get(m as int32);
+        let map = maps.Get(m as int32);
+        var s: int64 = 0;
+        while (s < map.safepoints.Len()) {
+            let sp = map.safepoints.Get(s as int32);
+            if (sp.pc < 0 || sp.pc >= mc.code.Len()) { return VFail("stackmap pc out of range"); }
+            if (sp.slots.Len() > mc.num_regs) { return VFail("stackmap slot window exceeds registers"); }
+            s += 1;
+        }
+        m += 1;
+    }
+    return base;
+}

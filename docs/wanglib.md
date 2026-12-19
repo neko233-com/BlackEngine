@@ -20,6 +20,8 @@ AOT 三模式均已实跑通过。它不冒充内嵌 VM、Cranelift WyABI 入口
 | `packages/wanglib/src/Meta.wang` | `image.rs` | `WANGMETA` 魔数 / v1；TypeRef 标签 0..15；TypeKind 0 Struct/1 Class/2 Enum/3 Interface；FieldDef/TypeDef/MethodDef/ExportEntry/ImportRequirement 线格式；`layout_hash` 走 `wang.layout.v1` 规范缓冲；`validate()` 重复 id、owner 存在、export 存在、布局哈希重算比对；MethodKey = (image, owner, FNV1a64(name), 签名哈希) |
 | `packages/wanglib/src/StackMap.wang` | `stackmap.rs` | 栈图 v1；slot 代码 0 Dead / 1 Scalar / 2+i Ref(局部类型表)；pc 严格递增、去重、帧长 ≤ 4096；`scan_roots` 只取 Ref 槽 |
 | `packages/wanglib/src/CodeUnit.wang` | `bytecode.rs` | 指令 `op|a|b|c|imm` 8 字节小端；RegType 0 Void/1 I32/2 I64/3 F64/4 Bool/5 Ref；常量池 tag + u64 bits；方法/指令数上限；解码边界检查 |
+| `packages/wanglib/src/Verifier.wang` | `bytecode.rs::verify_unit` | WBC 两遍校验（VM 可行子集）：方法/指令/寄存器数上限、参数/返回寄存器标签合法、池条目 tag 合法、opcode 已知、寄存器操作数在 `num_regs` 内、常量池索引/跳转目标/局部调用索引越界、Ret 标志位、末指令为终止符；第二遍线性 define-before-use；`VerifyWithMaps` 额外核对栈图数==方法数、safepoint pc 合法、槽位窗口 ≤ 寄存器数 |
+| `packages/wanglib/src/Interpreter.wang` | `bytecode.rs::run_body` | 最小寄存器解释器：Const32/Const64/Mov、i64/i32 整数算术、i64 比较、Neg/Not/Inc/Mod、条件/无条件分支、Ret/Halt；步数上限防死循环；F64/对象/字段/调用/位运算窄化未落地 |
 | `packages/wanglib/src/Container.wang` | `container.rs` | 魔数 `WANGLIB\x02`（v1 拒绝 UnsupportedVersion）；header = 魔数 + ABI u32 + target str；段 META=1 / CODE=2 / STACKMAP=3 / SOURCE=4，段头 id/u32 长度/sha256[32]/payload；尾部 32 字节整包摘要；解析顺序 魔数→整包摘要→ABI→target→段（重复/未知/缺失）→镜像校验→栈图数==方法数→尾部残留；`peek_version` |
 | `packages/wanglib/src/MethodTable.wang` | `abi.rs` | MethodKey；MethodImpl 0 Unresolved / 1 Native / 2 Interpreted；首绑写 generation 1；rebind 要求代际严格更大；旧代际实现留 `history` 供旧帧解析 |
 | `packages/wanglib/src/HandleTable.wang` | `abi.rs` | Handle = index:32 | generation:32；槽复用 bump 代际防 ABA；begin_gc / mark / sweep 回收未标记槽 |
@@ -55,6 +57,8 @@ packages/wanglib/src/Container.wang
 packages/wanglib/src/MethodTable.wang
 packages/wanglib/src/HandleTable.wang
 packages/wanglib/src/Boundary.wang
+packages/wanglib/src/Verifier.wang
+packages/wanglib/src/Interpreter.wang
 packages/wanglib/src/Sample.wang
 packages/wanglib/examples/RoundTrip.wang
 src/runtime/WanglibRuntime.wang
@@ -62,8 +66,15 @@ tests/WanglibContainer.test.wang
 tests/WanglibMeta.test.wang
 tests/WanglibAbi.test.wang
 tests/WanglibCompat.test.wang
+tests/WanglibVerify.test.wang
+tests/WanglibInterp.test.wang
+tests/WanglibRuntimeExec.test.wang
 docs/wanglib.md
 ```
+
+运行时合流（`src/runtime/WanglibRuntime.wang`）：
+- `InstallCandidate` 在任何代际状态变更前先跑 `verifier.VerifyWithMaps`，校验失败即拒绝并保留旧代数与旧镜像；成功后把当前镜像存入 `current`。
+- `Invoke(rt, handle, args)` 按方法句柄在当前镜像解析代码槽并交解释器执行；`ActiveGeneration / BoundCount / LastError / HasCurrent` 提供显式状态查询。
 
 未改动任何既有文件；`AGENTS.md`、`tools/**`、`ci/**`、`src/platform`、
 `src/runtime/HotReload.wang`、`src/runtime/Threading.wang`、`packages/shader2d`、
@@ -84,14 +95,26 @@ wang test tests/WanglibAbi.test.wang --strict --quiet
   → result: 4 passed, 0 skipped, 0 failed, 4 total
 wang test tests/WanglibCompat.test.wang --strict --quiet
   → result: 7 passed, 0 skipped, 0 failed, 7 total
+wang test tests/WanglibRuntime.test.wang --strict --quiet
+  → result: 9 passed, 0 skipped, 0 failed, 9 total
+wang test tests/WanglibVerify.test.wang --strict --quiet
+  → result: 12 passed, 0 skipped, 0 failed, 12 total
+wang test tests/WanglibInterp.test.wang --strict --quiet
+  → result: 10 passed, 0 skipped, 0 failed, 10 total
+wang test tests/WanglibRuntimeExec.test.wang --strict --quiet
+  → result: 4 passed, 0 skipped, 0 failed, 4 total
 ```
 
-合计 26 passed / 0 failed。覆盖：容器往返、整包/段摘要篡改拒绝、截断拒绝、
+合计 61 passed / 0 failed。覆盖：容器往返、整包/段摘要篡改拒绝、截断拒绝、
 v1 魔数拒绝、坏魔数拒绝、栈图数不符拒绝；镜像确定性编码、字段往返、字段名/
 偏移导致布局哈希变化、篡改布局哈希拒绝、ABI 不符拒绝、export 缺失拒绝、
 owner 缺失拒绝；FNV 参考向量、首绑/重复绑/代际回退/旧代际解析、HandleTable
 ABA 与 GC sweep；迁移兼容放行/布局变更拒绝/代际回退拒绝/exports 白名单门/
-非导出方法拒绝/运行时代际链/布局不兼容升级拒绝。
+非导出方法拒绝/运行时代际链/布局不兼容升级拒绝；校验器未知 opcode/寄存器越界/
+池越界/跳转越界/空方法/缺终止符/未初始化寄存器/栈图数与槽位窗口拒绝；解释器
+常量返回、自加两倍、加减乘除模、负/非/自增、比较、条件分支、参数不符、除零、
+不支持 opcode、死循环步数上限；运行时安装后执行片段、未安装调用失败、拒绝保留
+旧代数与旧镜像、坏代码拒绝停在 0 代。
 
 ### 4.2 Native（`--native`）
 
@@ -104,6 +127,14 @@ wang test tests/WanglibAbi.test.wang --native --strict --quiet
   → native: 4 passed, 0 failed, 0 unsupported
 wang test tests/WanglibCompat.test.wang --native --strict --quiet
   → native: 7 passed, 0 failed, 0 unsupported
+wang test tests/WanglibRuntime.test.wang --native --strict --quiet
+  → native: 9 passed, 0 failed, 0 unsupported
+wang test tests/WanglibVerify.test.wang --native --strict --quiet
+  → native: 12 passed, 0 failed, 0 unsupported
+wang test tests/WanglibInterp.test.wang --native --strict --quiet
+  → native: 10 passed, 0 failed, 0 unsupported
+wang test tests/WanglibRuntimeExec.test.wang --native --strict --quiet
+  → native: 4 passed, 0 failed, 0 unsupported
 ```
 
 ### 4.3 AOT（Cranelift native，`--no-plugins`）
@@ -133,10 +164,16 @@ AOT 可执行文件 118016 字节（0.11 MB）。`build/` 在 `.gitignore` 内�
 
 ## 5. 未落地项（不冒充完成）
 
-1. **内嵌 WangVM**：CodeUnit 只做线格式编解码与解码边界检查，没有 WBC v1
-   指令解释执行；`IMPL_INTERPRETED` 当前不跑字节码。
-2. **WBC 两遍校验器**：类型检查、分支目标边界、常量池引用、寄存器/参数类型
-   一致性未做；`bytecode.rs` 的 `verify` 对标本切片尚未实现。
+1. **解释执行器（最小子集已落地，完整 VM 未落地）**：`Interpreter.wang` 已能在 VM
+   上真实执行常量、局部寄存器、i64/i32 算术、比较、Neg/Not/Inc/Mod、分支与
+   返回，带步数上限；但尚不支持 F64 寄存器、对象分配/字段访问、CallLocal/
+   CallNative 调用、位运算 And/Or 与宽度窄化。`IMPL_INTERPRETED` 经 `Invoke` 跑
+   字节码，其余原生入口仍未接。
+2. **WBC 校验器（边界子集已落地，类型格未落地）**：`Verifier.wang` 已做方法/
+   指令/寄存器上限、寄存器标签与池 tag 合法、opcode 已知、寄存器/池/跳转/局部
+   调用索引越界、Ret 标志、终止符、线性 define-before-use，以及栈图数==方法数、
+   safepoint pc 与槽位窗口一致性；未做 Rust `verify` 的不动点寄存器类型格
+   （初始化/类型 mismatch 的路径敏感合并）。
 3. **Cranelift WyABI native 入口**：`IMPL_NATIVE` 只记录 entry 槽位，没有
    从镜像/AbiSignature 生成或绑定真实 native 函数；AOT 驱动本身走 Cranelift
    后端，但镜像方法不产 WyABI 入口。

@@ -1,0 +1,218 @@
+// Minimum WBC v1 reference interpreter (pure Wang, VM-executable subset).
+//
+// Alignment with ../wang: crates/wang-core/src/hybrid/bytecode.rs `run_body`.
+// This slice executes a decoded CodeUnit on i64 registers; it is a real
+// register machine (no hard-coded return), guarded by a step limit so a
+// looping fragment cannot hang the VM.
+//
+// Supported fragment: constants (Const32/Const64), moves, i64/i32 integer
+// arithmetic, i64 comparisons, neg/not/inc/mod, conditional/unconditional
+// branches, Ret and Halt. F64 values, object allocation, field access,
+// local/native calls and bitwise And/Or/Width-wrap are NOT landed here (see
+// docs/wanglib.md "未落地项"); encountering one returns an error result.
+
+import "./CodeUnit.wang" as codeunit;
+
+@Version("1")
+
+pub let MAX_STEPS: int64 = 1000000;
+
+pub class ExecResult {
+    ok: bool;
+    error: string;
+    value: int64;
+    halted: bool;
+    steps: int64;
+}
+
+// Per-step outcome emitted by a family helper.
+//   kind 0 = continue at pc+1, 1 = return `value`, 2 = halt,
+//   3 = branch to `target`, 4 = error `err`.
+class StepOutcome {
+    kind: int64;
+    target: int64;
+    value: int64;
+    err: string;
+}
+
+fn EFail(msg: string) -> ExecResult {
+    return new ExecResult { ok: false, error: msg, value: 0, halted: false, steps: 0 };
+}
+
+// Public error constructor for engine callers that do not run Invoke directly.
+pub fn FailExec(msg: string) -> ExecResult {
+    return EFail(msg);
+}
+
+fn OutCont() -> StepOutcome { return new StepOutcome { kind: 0, target: 0, value: 0, err: "" }; }
+fn OutReturn(v: int64) -> StepOutcome { return new StepOutcome { kind: 1, target: 0, value: v, err: "" }; }
+fn OutHalt() -> StepOutcome { return new StepOutcome { kind: 2, target: 0, value: 0, err: "" }; }
+fn OutBranch(t: int64) -> StepOutcome { return new StepOutcome { kind: 3, target: t, value: 0, err: "" }; }
+fn OutErr(msg: string) -> StepOutcome { return new StepOutcome { kind: 4, target: 0, value: 0, err: msg }; }
+
+fn WrapI32(v: int64) -> int64 {
+    var x = v % 4294967296;
+    if (x < 0) { x = x + 4294967296; }
+    if (x >= 2147483648) { x = x - 4294967296; }
+    return x;
+}
+
+fn SignExtendI32(imm: int64) -> int64 {
+    if (imm >= 2147483648) { return imm - 4294967296; }
+    return imm;
+}
+
+// const / move family
+fn StepConst(mc: codeunit.MethodCode, regs: List<int64>, ins: codeunit.Instruction) -> StepOutcome {
+    if (ins.op == codeunit.OP_MOV) {
+        regs.Set(ins.a as int32, regs.Get(ins.b as int32));
+        return OutCont();
+    }
+    if (ins.op == codeunit.OP_CONST32) {
+        regs.Set(ins.a as int32, SignExtendI32(ins.imm));
+        return OutCont();
+    }
+    if (ins.imm < 0 || ins.imm >= mc.pool.Len()) { return OutErr("pool index out of range"); }
+    let pc0 = mc.pool.Get(ins.imm as int32);
+    if (pc0.tag != 0) { return OutErr("f64 pool constant unsupported in slice interpreter"); }
+    regs.Set(ins.a as int32, pc0.bits);
+    return OutCont();
+}
+
+fn StepArithI32(regs: List<int64>, ins: codeunit.Instruction) -> StepOutcome {
+    let x = regs.Get(ins.b as int32);
+    let y = regs.Get(ins.c as int32);
+    var v: int64 = 0;
+    if (ins.op == codeunit.OP_ADD_I32) { v = x + y; }
+    else if (ins.op == codeunit.OP_SUB_I32) { v = x - y; }
+    else if (ins.op == codeunit.OP_MUL_I32) { v = x * y; }
+    else {
+        if (y == 0) { return OutErr("divide by zero"); }
+        v = x / y;
+    }
+    regs.Set(ins.a as int32, WrapI32(v));
+    return OutCont();
+}
+
+fn StepArithI64(regs: List<int64>, ins: codeunit.Instruction) -> StepOutcome {
+    let x = regs.Get(ins.b as int32);
+    let y = regs.Get(ins.c as int32);
+    var v: int64 = 0;
+    if (ins.op == codeunit.OP_ADD_I64) { v = x + y; }
+    else if (ins.op == codeunit.OP_SUB_I64) { v = x - y; }
+    else if (ins.op == codeunit.OP_MUL_I64) { v = x * y; }
+    else if (ins.op == codeunit.OP_MOD_I64) {
+        if (y == 0) { return OutErr("divide by zero"); }
+        v = x % y;
+    } else {
+        if (y == 0) { return OutErr("divide by zero"); }
+        v = x / y;
+    }
+    regs.Set(ins.a as int32, v);
+    return OutCont();
+}
+
+fn StepUnary(regs: List<int64>, ins: codeunit.Instruction) -> StepOutcome {
+    if (ins.op == codeunit.OP_NEG_I64) {
+        regs.Set(ins.a as int32, -regs.Get(ins.b as int32));
+        return OutCont();
+    }
+    if (ins.op == codeunit.OP_NOT_I64) {
+        if (regs.Get(ins.b as int32) == 0) { regs.Set(ins.a as int32, 1); } else { regs.Set(ins.a as int32, 0); }
+        return OutCont();
+    }
+    regs.Set(ins.a as int32, regs.Get(ins.a as int32) + 1);
+    return OutCont();
+}
+
+fn StepCompare(regs: List<int64>, ins: codeunit.Instruction) -> StepOutcome {
+    let x = regs.Get(ins.b as int32);
+    let y = regs.Get(ins.c as int32);
+    var held: bool = false;
+    if (ins.op == codeunit.OP_EQ_I64 || ins.op == codeunit.OP_EQ_I32) { held = x == y; }
+    else if (ins.op == codeunit.OP_NE_I64) { held = x != y; }
+    else if (ins.op == codeunit.OP_LT_I64 || ins.op == codeunit.OP_LT_I32) { held = x < y; }
+    else if (ins.op == codeunit.OP_LE_I64) { held = x <= y; }
+    else if (ins.op == codeunit.OP_GT_I64) { held = x > y; }
+    else { held = x >= y; }
+    if (held) { regs.Set(ins.a as int32, 1); } else { regs.Set(ins.a as int32, 0); }
+    return OutCont();
+}
+
+fn StepBranch(ins: codeunit.Instruction, truthy: bool) -> StepOutcome {
+    if (ins.op == codeunit.OP_JMP) { return OutBranch(ins.imm); }
+    var take: bool = false;
+    if (ins.op == codeunit.OP_JZ) { take = !truthy; } else { take = truthy; }
+    if (take) { return OutBranch(ins.imm); }
+    return OutCont();
+}
+
+// Interpret method `entry` of `unit` with the given argument values.
+pub fn Invoke(unit: codeunit.CodeUnit, entry: int64, args: List<int64>) -> ExecResult {
+    if (entry < 0 || entry >= unit.methods.Len()) { return EFail("entry out of range"); }
+    let mc = unit.methods.Get(entry as int32);
+    if (args.Len() != mc.params.Len()) { return EFail("arg count mismatch"); }
+
+    var regs: List<int64> = List.New();
+    var r: int64 = 0;
+    while (r < mc.num_regs) {
+        regs.Push(0);
+        r += 1;
+    }
+    var ai: int64 = 0;
+    while (ai < args.Len()) {
+        regs.Set(ai as int32, args.Get(ai as int32));
+        ai += 1;
+    }
+
+    var pc: int64 = 0;
+    var steps: int64 = 0;
+    var done: bool = false;
+    var result: int64 = 0;
+    var halted: bool = false;
+
+    while (!done) {
+        if (steps >= MAX_STEPS) { return EFail("step limit exceeded"); }
+        if (pc < 0 || pc >= mc.code.Len()) { return EFail("pc out of range"); }
+        let ins = mc.code.Get(pc as int32);
+        steps += 1;
+        var next: int64 = pc + 1;
+        var oc: StepOutcome = OutCont();
+
+        if (ins.op == codeunit.OP_NOP) {
+            oc = OutCont();
+        } else if (ins.op == codeunit.OP_MOV || ins.op == codeunit.OP_CONST32 || ins.op == codeunit.OP_CONST64) {
+            oc = StepConst(mc, regs, ins);
+        } else if (ins.op >= codeunit.OP_ADD_I32 && ins.op <= codeunit.OP_DIV_I32) {
+            oc = StepArithI32(regs, ins);
+        } else if ((ins.op >= codeunit.OP_ADD_I64 && ins.op <= codeunit.OP_DIV_I64) || ins.op == codeunit.OP_MOD_I64) {
+            oc = StepArithI64(regs, ins);
+        } else if (ins.op == codeunit.OP_NEG_I64 || ins.op == codeunit.OP_NOT_I64 || ins.op == codeunit.OP_INC_I64) {
+            oc = StepUnary(regs, ins);
+        } else if ((ins.op >= codeunit.OP_EQ_I64 && ins.op <= codeunit.OP_GE_I64) || ins.op == codeunit.OP_EQ_I32 || ins.op == codeunit.OP_LT_I32 || ins.op == codeunit.OP_NE_I64) {
+            oc = StepCompare(regs, ins);
+        } else if (ins.op == codeunit.OP_JMP || ins.op == codeunit.OP_JZ || ins.op == codeunit.OP_JNZ) {
+            oc = StepBranch(ins, regs.Get(ins.a as int32) != 0);
+        } else if (ins.op == codeunit.OP_RET) {
+            done = true;
+            if (ins.b == 1) { result = regs.Get(ins.a as int32); } else { result = 0; }
+            oc = OutReturn(result);
+        } else if (ins.op == codeunit.OP_HALT) {
+            done = true;
+            halted = true;
+            oc = OutHalt();
+        } else if (ins.op == codeunit.OP_THROW) {
+            return EFail("thrown");
+        } else {
+            return EFail("opcode unsupported in slice interpreter");
+        }
+
+        if (oc.kind == 4) { return EFail(oc.err); }
+        if (oc.kind == 3) { next = oc.target; }
+        if (oc.kind == 1) { done = true; result = oc.value; }
+        if (oc.kind == 2) { done = true; halted = true; }
+        pc = next;
+    }
+
+    return new ExecResult { ok: true, error: "", value: result, halted: halted, steps: steps };
+}
