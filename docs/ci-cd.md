@@ -55,7 +55,7 @@ pwsh -NoProfile -File ci\blackengine-ci.ps1 doctor
 | `ios` | `tools/player.ps1 ios -OutDir build/ci/artifacts/ios [...]` | Xcode 源包；签名归档由 Jenkinsfile 追加 stage 调 `tools/ios/archive.ps1` |
 | `web` | `tools/player.ps1 web -OutDir build/ci/artifacts/web [...]` | WebGPU 单目标 |
 | `minigame` | `tools/mini-game.ps1 -Platform wechat\|douyin -Project P -OutDir ...` | 必须传 `-Project` |
-| `hot` | `tools/verify-hot-update.ps1 -OutDir build/ci/hot [-Project P]` | 热更本地全流程：native hot-reload 测试、项目签名 HTTPS 回环（安装/篡改拒绝/升级/离线重建/错 applicationId 拒绝）、`tools/test-bundle.ps1`、`tools/test-project-signatures.ps1`；脚本另支持 `-IncludeLive` / `-IncludeSchema` 可选套件（dispatcher `hot` 阶段默认不转发） |
+| `hot` | `tools/verify-hot-update.ps1 -OutDir build/ci/hot [-Project P]` | 热更本地全流程：native hot-reload 测试（HotReload 13 + EditorHotReload 10 + WanglibRuntime 9）、项目签名 HTTPS 回环（安装/篡改拒绝/升级/离线重建/错 applicationId 拒绝）、`tools/test-bundle.ps1`、`tools/test-project-signatures.ps1`；设 `BE_HOT_FULL=1` 追加 `-IncludeLive -IncludeSchema` 两个套件（Linux x64 实测 7/7 约 127s），默认保持 4 阶段 |
 | `shader-lint` | `tools/shader2d.ps1 -Action lint` | 离线 shader2d 契约 lint（无 GPU/窗口）：内置 GLSL 契约与 diagnose CLI 静态检查 |
 | `shader-probe` | `tools/shader2d.ps1 -Action probe [-RequireGpu]` | 实时 GLSL compile/link 探针：valid / broken-vertex / broken-fragment / varying-mismatch / offline-contract 五类用例；无宿主后端时输出 `gpu=unavailable`，`-RequireGpu` 时直接失败 |
 | `shader-verify` | `tools/shader2d.ps1 -Action verify [-RequireGpu]` | 完整 shader2d 套件：10 VM + 10 native 单测、AOT diagnose lint/probe、16 像素图集校验 |
@@ -96,7 +96,7 @@ pwsh -NoProfile -File ci\blackengine-ci.ps1 run -Stage smoke -ReportPath build\c
 ```
 
 `ci/test-ci.ps1` 实测：126 passed, 0 failed（Linux x64 VM / pwsh 7.7.1，2026-12-19；历史记录：Windows / pwsh 7.6.4，macOS arm64、Linux x64 / pwsh 7.7.1）。本轮另在 Linux x64 VM 真实跑通 `check` 与 `shader-lint` 阶段；`test` / `visual` / `shader-probe` / `shader-verify` / `hot` 的真实执行仍按既有平台记录为准。
-`tools/verify-hot-update.ps1` 实测：4/4 passed（macOS arm64、Linux x64 / pwsh 7.7.1，2026-12-19）。
+`tools/verify-hot-update.ps1` 实测：默认 4/4 passed；Linux x64 全量（`-IncludeLive -IncludeSchema`）7/7 passed（127.31s，2026-12-19）；macOS arm64 为既有 4/4 记录。
 
 ## 7. 未验证清单（不勾选）
 

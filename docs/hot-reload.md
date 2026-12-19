@@ -264,4 +264,4 @@ $be = "C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine"
 - 代数必须严格递增；回退代数直接拒绝，旧模块继续服务。
 - 旧类型的 id / 名字 / `layout_hash` 必须一致；字段名 / 偏移 / 大小 / 类型变化导致布局哈希不一致时拒绝迁移，不静默冷启。
 
-验证记录（Linux x64 VM / pwsh 7.7.1 / wang release，2026-12-19）：`tests/WanglibRuntime.test.wang` 5 用例，VM 与 `--native` 通道均 5/5 通过——首装落代数 1、兼容二代重绑、代数回退拒绝并保留旧代数、布局哈希不一致拒绝并保留旧代数、HandleTable 存取回环。`tools/verify-hot-update.ps1` 的 runtime 阶段同时跑 `HotReload` / `EditorHotReload` / `WanglibRuntime` 三套 `.test.wang`（`--native`）。
+验证记录（Linux x64 VM / pwsh 7.7.1 / wang release，2026-12-19）：`tests/WanglibRuntime.test.wang` 9 用例，VM 与 `--native` 通道均 9/9 通过——首装落代数 1、兼容二代重绑、代数回退拒绝并保留旧代数、布局哈希不一致拒绝并保留旧代数、HandleTable 存取回环、`InstallBytes` 按魔数分流并拒绝 wanglib/1 与未知流、`HotInstall` 记录 accept/reject 与 active version（`WanglibHotState`）。`tools/verify-hot-update.ps1` 的 runtime 阶段同时跑 `HotReload`（13）/ `EditorHotReload`（10）/ `WanglibRuntime`（9）三套 `.test.wang`（`--native`）；`tools/be.ps1 hot` 与 CI `hot` 阶段（`BE_HOT_FULL=1` 全量 7/7）已接入同一脚本。`tools/player.ps1` 打包时经 `tools/build-wanglib.ps1` 把 staged gameplay 归档为 `<applicationId>-gameplay.wanglib`（默认 format 1；`BE_WANGLIB_FORMAT=2` 时探测 CLI `--format`，不支持则明确警告并回退 1）。

@@ -4,6 +4,7 @@
 #   be sync | impact [src/file.wang ...] | dev [test selectors ...]
 #   be test auto | name[:function] ... | tests/name.test.wang ...
 #   be shader [verify|lint|sources|probe] [-RequireGpu]   2D shader suite / diagnostics (host-routed)
+#   be hot [-IncludeLive] [-IncludeSchema] [-Project P]   local signed hot-update verification loop
 #   be unit tab_strip:drag_scroll,docktree:group_merge    reviewed editor units
 #   be render   run the packed binary: demo | editor | game | bench
 #   be pack [plan] [msi]     portable ZIP by default, plan creates no artifacts
@@ -223,6 +224,29 @@ switch ($Command.ToLower()) {
             $summary | ConvertTo-Json -Compress
         }
     }
+    "hot" {
+        $opts=@{}
+        $i=0
+        while($i -lt $Rest.Count){
+            $token=$Rest[$i]
+            if($token -in '-IncludeLive','--include-live'){$opts.IncludeLive=$true}
+            elseif($token -in '-IncludeSchema','--include-schema'){$opts.IncludeSchema=$true}
+            elseif($token -in '-KeepWork','--keep-work'){$opts.KeepWork=$true}
+            elseif($token -in '-SkipRuntimeTests','--skip-runtime-tests'){$opts.SkipRuntimeTests=$true}
+            elseif($token -in '-SkipBundleSuite','--skip-bundle-suite'){$opts.SkipBundleSuite=$true}
+            elseif($token -in '-SkipSignatureSuite','--skip-signature-suite'){$opts.SkipSignatureSuite=$true}
+            elseif($token -in '-OutDir','--out-dir'){
+                $i+=1; if($i -ge $Rest.Count){throw 'Usage: be hot [-IncludeLive] [-IncludeSchema] [-Project P] [-OutDir DIR]'}; $opts.OutDir=$Rest[$i]
+            }
+            elseif($token -in '-Project','--project'){
+                $i+=1; if($i -ge $Rest.Count){throw 'Usage: be hot [-IncludeLive] [-IncludeSchema] [-Project P] [-OutDir DIR]'}; $opts.Project=$Rest[$i]
+            }
+            else{throw "Unknown hot option: $token"}
+            $i+=1
+        }
+        & "$root/tools/verify-hot-update.ps1" @opts
+        return
+    }
     "shader" {
         $usage='Usage: be shader [verify|lint|sources|probe] [-RequireGpu]'
         $action=if($Rest.Count -ge 1){$Rest[0]}else{'verify'}
@@ -272,6 +296,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <audit check PROJECT REGION/VENDOR|audit stage PROJECT REGION/VENDOR NEW_DIRECTORY|library list|verify|import ...|assetbundle pack|list|read ...|serve -Project DIR [-Mode feed|cdn|auto|static] [-Port 6570]|-Root DIR [-Port 6570]|pm [build|test|open PROJECT]|goals [open|all|json|pending|report]|table WORKBOOK.xlsx SHEET|cui texture INPUT.png FORMAT NEW.ktx|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|sync|push|impact [SOURCE ...]|dev [SELECTOR ...]|unit SELECTOR ...|test auto/SELECTOR ...|shader [verify|lint|sources|probe]|render [mode]|pack [plan] [msi]|shots|verify-shots|status>"
+        "usage: be <audit check PROJECT REGION/VENDOR|audit stage PROJECT REGION/VENDOR NEW_DIRECTORY|library list|verify|import ...|assetbundle pack|list|read ...|serve -Project DIR [-Mode feed|cdn|auto|static] [-Port 6570]|-Root DIR [-Port 6570]|pm [build|test|open PROJECT]|goals [open|all|json|pending|report]|table WORKBOOK.xlsx SHEET|cui texture INPUT.png FORMAT NEW.ktx|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|sync|push|impact [SOURCE ...]|dev [SELECTOR ...]|unit SELECTOR ...|test auto/SELECTOR ...|shader [verify|lint|sources|probe]|hot [-IncludeLive] [-IncludeSchema] [-Project P]|render [mode]|pack [plan] [msi]|shots|verify-shots|status>"
     }
 }

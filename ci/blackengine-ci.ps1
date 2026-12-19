@@ -143,6 +143,9 @@ function Get-StageSteps([string]$Name) {
         'hot' {
             $a = @('-OutDir', "$artifactBase/hot")
             if ($Project) { $a += @('-Project', $Project) }
+            # Default keeps the 4-phase loop; BE_HOT_FULL=1 opts into the
+            # live-settings and reload-schema phases (Linux x64 verified 7/7).
+            if ($env:BE_HOT_FULL -eq '1') { $a += @('-IncludeLive', '-IncludeSchema') }
             return @(New-Step 'hot-update-loop' 'tools/verify-hot-update.ps1' $a)
         }
         'shader-lint' {
