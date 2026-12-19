@@ -27,7 +27,8 @@ function Invoke-BeLayoutFileCases([string]$Base,[string]$Exe) {
     $junction="$root/redirect"
     New-Item -ItemType HardLink -Path $hard -Target $saved -ErrorAction Stop | Out-Null
     try {
-        New-Item -ItemType Junction -Path $junction -Target "$root/target" -ErrorAction Stop | Out-Null
+        if ($IsWindows) { New-Item -ItemType Junction -Path $junction -Target "$root/target" -ErrorAction Stop | Out-Null }
+        else { New-Item -ItemType SymbolicLink -Path $junction -Target "$root/target" -ErrorAction Stop | Out-Null }
         try {
             Invoke-BeProcess $Exe @($root,'reject') 45
         } finally {
