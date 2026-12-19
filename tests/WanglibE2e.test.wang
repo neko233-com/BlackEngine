@@ -1,0 +1,122 @@
+// End-to-end HotReload boundary over a real `wang build-lib --format 2` archive.
+//
+// Chain under test:
+//   1. debug wang CLI produces a WANGLIB\x02 mirror + WBC v1 code unit + stackmaps;
+//   2. WanglibRuntime.InstallBytes decodes the container (whole-body + section
+//      digests, image validate, stackmap/count checks) and binds the exported,
+//      hot-updatable method;
+//   3. Invoke runs the lowered WBC fragment through the embedded slice interpreter
+//      and returns the expected scalar;
+//   4. the second published generation rebinds the same stable slot: the active
+//      generation advances, the new fragment returns the new value, and a stale
+//      frame still resolves the generation-1 implementation.
+//
+// The second archive's release stamp (image.generation) is assigned by the
+// publisher packaging step on the wang side; this suite bumps the decoded mirror
+// to generation 2 as the stand-in for that next published revision.
+
+import "../src/runtime/WanglibRuntime.wang" as rt;
+import "../packages/wanglib/src/Container.wang" as wl;
+import fs;
+
+@Version("1")
+
+let GEN1_PATH: string = "scratch/wanglib-e2e/build/gen1.wanglib";
+let GEN2_PATH: string = "scratch/wanglib-e2e/build/gen2.wanglib";
+
+fn LoadBytes(path: string) -> List<int64> {
+    let hex = fs.read_bytes(path);
+    let raw = Crypto.HexDecodeBytes(hex);
+    var out: List<int64> = List.New();
+    var i: int64 = 0;
+    while (i < raw.Len()) {
+        out.Push(raw[i] % 256);
+        i += 1;
+    }
+    return out;
+}
+
+fn Args(v: int64) -> List<int64> {
+    var a: List<int64> = List.New();
+    a.Push(v);
+    return a;
+}
+
+// Locate the exported public method handle inside the installed image.
+fn ExportHandle(r: rt.WanglibRuntime) -> int64 {
+    var e: int64 = 0;
+    while (e < r.current.image.exports.Len()) {
+        let ex = r.current.image.exports.Get(e as int32);
+        if (ex.kind == 1) { return ex.handle; }
+        e += 1;
+    }
+    return -1;
+}
+
+@Test
+fn RealFormat2ArchiveInstallsAndInvokes() {
+    let r = rt.NewRuntime();
+    let raw = LoadBytes(GEN1_PATH);
+    let res = rt.InstallBytes(r, raw);
+    Assert(res.ok);
+    AssertEq(res.generation, 1);
+    AssertEq(res.bound, 1);
+    AssertEq(res.format, 2);
+
+    let handle = ExportHandle(r);
+    Assert(handle >= 0);
+    let e = rt.Invoke(r, handle, Args(21));
+    Assert(e.ok);
+    AssertEq(e.value, 42);
+    AssertEq(rt.ActiveGeneration(r), 1);
+    AssertEq(rt.BoundCount(r), 1);
+}
+
+@Test
+fn RealFormat2SecondGenerationRebindsKeepsOldFrame() {
+    let r = rt.NewRuntime();
+    let first = rt.InstallBytes(r, LoadBytes(GEN1_PATH));
+    Assert(first.ok);
+    let handle1 = ExportHandle(r);
+    let oldRun = rt.Invoke(r, handle1, Args(21));
+    Assert(oldRun.ok);
+    AssertEq(oldRun.value, 42);
+
+    let decoded = wl.Decode(LoadBytes(GEN2_PATH));
+    Assert(decoded.ok);
+    // Stand-in for the publisher release stamp: next published revision = 2.
+    decoded.lib.image.generation = 2;
+    let res = rt.InstallCandidate(r, decoded.lib);
+    Assert(res.ok);
+    AssertEq(res.generation, 2);
+    AssertEq(res.bound, 1);
+
+    let handle2 = ExportHandle(r);
+    AssertEq(handle2, handle1);
+    let newer = rt.Invoke(r, handle2, Args(21));
+    Assert(newer.ok);
+    AssertEq(newer.value, 43);
+
+    // Old frame still resolves the generation-1 slot; active slot is generation 2.
+    // This install binds one method, so the table's bound slot is slot 0.
+    let stale = rt.Resolve(r, 0, 1);
+    Assert(stale.ok);
+    AssertEq(stale.generation, 1);
+    let active = rt.Resolve(r, 0, 2);
+    Assert(active.ok);
+    AssertEq(active.generation, 2);
+}
+
+@Test
+fn RealFormat2TamperedArchiveRejected() {
+    let r = rt.NewRuntime();
+    var bytes = LoadBytes(GEN1_PATH);
+    // Flip a payload byte (toggle the low bit by arithmetic; Wang has no bitwise XOR).
+    var flipped = bytes.Get(40 as int32) % 256;
+    if (flipped % 2 == 1) { flipped = flipped - 1; } else { flipped = flipped + 1; }
+    bytes.Set(40 as int32, flipped);
+    let res = rt.InstallBytes(r, bytes);
+    Assert(!res.ok);
+    AssertEq(rt.ActiveGeneration(r), 0);
+    Assert(!rt.HasCurrent(r));
+}

@@ -256,7 +256,9 @@ $be = "C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine"
 
 ## 10. wanglib/2 运行时边界（`src/runtime/WanglibRuntime.wang`）
 
-代码热更车道的引擎侧闭环（语言侧 `packages/wanglib` 切片）：接收解码后的 `Lib2Image` 候选 → 按 ABI / 代数 / 布局历史判定兼容 → 只把导出白名单内、带 `HOT_UPDATABLE` 标记的方法绑进新代数 MethodTable，旧代数保留给旧帧；跨边界引用走每代数独立的 HandleTable。引擎侧不内嵌 WangVM，也不发 Cranelift WyABI 入口（未落地）。
+代码热更车道的引擎侧闭环（语言侧 `packages/wanglib` 切片）：接收解码后的 `Lib2Image` 候选 → 按 ABI / 代数 / 布局历史判定兼容 → 只把导出白名单内、带 `HOT_UPDATABLE` 标记的方法绑进新代数 MethodTable，旧代数保留给旧帧；跨边界引用走每代数独立的 HandleTable。
+
+最终版热更方案（AGENTS §0.1）：引擎/运行时走 Cranelift AOT 原生，玩法走 `wanglib/2` 由内嵌切片 WangVM 解释执行；Hybrid AOT/WangLib 是唯一正式热更路径，原生优先。不存在「第二代/二代热更」。完整 WangVM 能力（F64、对象/字段、局部/原生调用、位运算窄化）与 Cranelift WyABI 原生入口仍未落地。
 
 边界规则（AGENTS §0.1）：
 
@@ -264,4 +266,6 @@ $be = "C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine"
 - 代数必须严格递增；回退代数直接拒绝，旧模块继续服务。
 - 旧类型的 id / 名字 / `layout_hash` 必须一致；字段名 / 偏移 / 大小 / 类型变化导致布局哈希不一致时拒绝迁移，不静默冷启。
 
-验证记录（Linux x64 VM / pwsh 7.7.1 / wang release，2026-12-19）：`tests/WanglibRuntime.test.wang` 9 用例，VM 与 `--native` 通道均 9/9 通过——首装落代数 1、兼容二代重绑、代数回退拒绝并保留旧代数、布局哈希不一致拒绝并保留旧代数、HandleTable 存取回环、`InstallBytes` 按魔数分流并拒绝 wanglib/1 与未知流、`HotInstall` 记录 accept/reject 与 active version（`WanglibHotState`）。`tools/verify-hot-update.ps1` 的 runtime 阶段同时跑 `HotReload`（13）/ `EditorHotReload`（10）/ `WanglibRuntime`（9）三套 `.test.wang`（`--native`）；`tools/be.ps1 hot` 与 CI `hot` 阶段（`BE_HOT_FULL=1` 全量 7/7）已接入同一脚本。`tools/player.ps1` 打包时经 `tools/build-wanglib.ps1` 把 staged gameplay 归档为 `<applicationId>-gameplay.wanglib`（默认 format 1；`BE_WANGLIB_FORMAT=2` 时探测 CLI `--format`，不支持则明确警告并回退 1）。
+验证记录（Linux x64 VM，wang debug CLI，2026-12-20）：`tests/WanglibRuntime.test.wang` 9 用例，VM 与 `--native` 通道均 9/9 通过——首装落代数 1、兼容新代数 rebind、代数回退拒绝并保留旧代数、布局哈希不一致拒绝并保留旧代数、HandleTable 存取回环、`InstallBytes` 按魔数分流并拒绝 wanglib/1 与未知流、`HotInstall` 记录 accept/reject 与 active version（`WanglibHotState`）。`tests/WanglibE2e.test.wang` 3 用例在 VM 通道通过：真实 `wang build-lib --format 2` 产物经 `InstallBytes` 解码/校验/解释执行返回期望值（`twice(21)=42`），第二代数 rebind 后返回 `43`，旧代数槽位仍解析到 gen1 实现；整包摘要篡改被拒绝。`--native` 通道对真实 Rust 产出包的摘要校验受 wang AOT host helper 256 字节 hex 解码上限阻塞，见 `docs/wanglib.md` §5.4。
+
+`tools/verify-hot-update.ps1` 的 runtime 阶段同时跑 `HotReload`（13）/ `EditorHotReload`（10）/ `WanglibRuntime`（9）三套 `.test.wang`（`--native`）；`tools/be.ps1 hot` 与 CI `hot` 阶段（`BE_HOT_FULL=1` 全量 7/7）已接入同一脚本。`tools/player.ps1` 打包时经 `tools/build-wanglib.ps1` 把 staged gameplay 归档为 `<applicationId>-gameplay.wanglib`（默认 format 1；`BE_WANGLIB_FORMAT=2` 时探测 CLI `--format`，不支持则明确警告并回退 1）。

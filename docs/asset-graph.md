@@ -76,7 +76,7 @@ node --test web/catalog.test.mjs
 ```
 
 - 作者侧：512 节点共享依赖、19 个拒绝用例、缓存修复、仅重烘被改场景及同大小同时间戳 WAV。iOS 检查两种导出包内的选择器、内置资产、Swift 文件哈希及 AOT/Metal 源码，**未编译或真机运行**。
-- [Windows](windows-player.md)：MSI 安装验证 105 组读回；另用安装版同进程验证正常→坏编辑保持→night→恢复，GPU 读回首尾一致。第二代重烘 tile，复用场景与音效，只补颜色和贴图共 271 字节。262144 字节目录可离线恢复，262145 字节拒绝。
+- [Windows](windows-player.md)：MSI 安装验证 105 组读回；另用安装版同进程验证正常→坏编辑保持→night→恢复，GPU 读回首尾一致。第二次重烘 tile，复用场景与音效，只补颜色和贴图共 271 字节。262144 字节目录可离线恢复，262145 字节拒绝。
 - [Android](android-player.md)：MuMu Android 15 x86_64 安装与离线冷启；quiet 取 3 块，默认 main 切 night 复用 3 块补 1 块。真实 ARM64 设备未验。
 - [Web](webgpu-web-validation.md)：Edge 实际 WebGPU 读回、选择器隔离和断网恢复。未覆盖全部浏览器或公网 CDN。
 

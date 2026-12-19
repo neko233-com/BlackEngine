@@ -39,10 +39,11 @@ AOT 三模式均已实跑通过。它不冒充内嵌 VM、Cranelift WyABI 入口
   `ModuleState` 队列与 `ChangeResult`；**没有** 代际 MethodTable、HandleTable、
   布局哈希兼容判定或 exports 白名单边界。本切片在其旁边新增 wanglib/2 层，
   未改动 `HotReload.wang` 既有路径。
-- CLI 现状（实跑 `wang build-lib --help`）：`build-lib` 产出的是源码型
-  `.wanglib` 解释归档，选项只有 `--out / --target / --provenance`，**没有**
-  `--format 2` 或等价 wanglib/2 二进制产物流。因此切片内的容器编码器按
-  Rust `container.rs` 规格用纯 Wang 自行实现；CLI 打包链路属未落地项。
+- CLI 现状（实跑 `wang build-lib --help`，wang main）：`build-lib --format 2`
+  已可产出 `WANGLIB\x02` 二进制镜像（WBC v1 代码单元 + stackmap 区段），并打印
+  lowered / aot-only / skipped 计数；`--format 1` 仍产出源码型 `.wanglib`。
+  本车道切片按 `container.rs` 规格用纯 Wang 解码 format 2 容器。发布序号
+  （image.generation）盖章、多镜像链接与 Player 运行时装载仍属未落地项。
 
 ## 3. 新增文件
 
@@ -69,6 +70,7 @@ tests/WanglibCompat.test.wang
 tests/WanglibVerify.test.wang
 tests/WanglibInterp.test.wang
 tests/WanglibRuntimeExec.test.wang
+tests/WanglibE2e.test.wang
 docs/wanglib.md
 ```
 
@@ -103,9 +105,11 @@ wang test tests/WanglibInterp.test.wang --strict --quiet
   → result: 10 passed, 0 skipped, 0 failed, 10 total
 wang test tests/WanglibRuntimeExec.test.wang --strict --quiet
   → result: 4 passed, 0 skipped, 0 failed, 4 total
+wang test tests/WanglibE2e.test.wang --strict --quiet
+  → result: 3 passed, 0 skipped, 0 failed, 3 total
 ```
 
-合计 61 passed / 0 failed。覆盖：容器往返、整包/段摘要篡改拒绝、截断拒绝、
+合计 64 passed / 0 failed。覆盖：容器往返、整包/段摘要篡改拒绝、截断拒绝、
 v1 魔数拒绝、坏魔数拒绝、栈图数不符拒绝；镜像确定性编码、字段往返、字段名/
 偏移导致布局哈希变化、篡改布局哈希拒绝、ABI 不符拒绝、export 缺失拒绝、
 owner 缺失拒绝；FNV 参考向量、首绑/重复绑/代际回退/旧代际解析、HandleTable
@@ -115,6 +119,20 @@ ABA 与 GC sweep；迁移兼容放行/布局变更拒绝/代际回退拒绝/expo
 常量返回、自加两倍、加减乘除模、负/非/自增、比较、条件分支、参数不符、除零、
 不支持 opcode、死循环步数上限；运行时安装后执行片段、未安装调用失败、拒绝保留
 旧代数与旧镜像、坏代码拒绝停在 0 代。
+
+端到端 format 2 链路（`tests/WanglibE2e.test.wang`）：`wang build-lib --format 2`
+产出真实 `.wanglib` → `InstallBytes` 整包/区段摘要校验 + 镜像校验 → 解释执行导出
+方法返回期望值（`twice(21)=42`）→ 第二代数 rebind 后返回 `43`，旧代数槽位仍解析
+gen1 实现；整包摘要篡改被拒绝。样例工程在 `scratch/wanglib-e2e/`（`build/` 不入库）。
+
+重生成夹具（仓库根目录，wang debug CLI）：
+
+```
+# 1. src/main.wang: `pub fn twice(x: int) -> int { return x + x; }`
+$WANG build-lib scratch/wanglib-e2e --format 2 -o scratch/wanglib-e2e/build/gen1.wanglib
+# 2. 改主体为 `return x + x + 1;`，再出第二包
+$WANG build-lib scratch/wanglib-e2e --format 2 -o scratch/wanglib-e2e/build/gen2.wanglib
+```
 
 ### 4.2 Native（`--native`）
 
@@ -136,6 +154,11 @@ wang test tests/WanglibInterp.test.wang --native --strict --quiet
 wang test tests/WanglibRuntimeExec.test.wang --native --strict --quiet
   → native: 4 passed, 0 failed, 0 unsupported
 ```
+
+`WanglibE2e.test.wang` 的 `--native` 通道当前被 wang AOT host helper 的摘要路径
+阻塞：`wang_sha256_hex_bytes` 用 256 字节栈缓冲做 hex 解码，真实包 body 超过
+128 字节即解码返回 -1，摘要对不上而拒绝装载（VM 通道走 Rust `sha2` 内建，无此
+上限）。该 helper 在 wang 并行车道内，本车道只读参考未改；复验见 §5.4。
 
 ### 4.3 AOT（Cranelift native，`--no-plugins`）
 
@@ -177,13 +200,20 @@ AOT 可执行文件 118016 字节（0.11 MB）。`build/` 在 `.gitignore` 内�
 3. **Cranelift WyABI native 入口**：`IMPL_NATIVE` 只记录 entry 槽位，没有
    从镜像/AbiSignature 生成或绑定真实 native 函数；AOT 驱动本身走 Cranelift
    后端，但镜像方法不产 WyABI 入口。
-4. **CLI 生产链路**：`wang build-lib --format 2` 不存在；没有从 Wang 源码
-   工程产出 wanglib/2 容器的命令。`tools/build-wanglib.ps1` 已作为统一包装：
-   默认 `-Format 1` 调现有 `wang build-lib`（`-o/--target/--provenance`），
-   `-Format 2`（或 `BE_WANGLIB_FORMAT=2`）先探测 CLI 是否支持 `--format`，
-   不支持时明确警告并回退 format 1；`tools/player.ps1` 在 staging 后把
-   gameplay 归档为 `<applicationId>-gameplay.wanglib` 放到产物目录，尚未由
-   Player 运行时装载 wanglib/2。
+4. **CLI 生产链路（部分落地）**：`wang build-lib --format 2` 已能从 Wang 源码
+   工程产出 `WANGLIB\x02` 容器；`tools/build-wanglib.ps1` 是统一包装：默认
+   `-Format 1` 调现有 `wang build-lib`（`-o/--target/--provenance`），`-Format 2`
+   （或 `BE_WANGLIB_FORMAT=2`）先探测 CLI 是否支持 `--format`，不支持时明确
+   警告并回退 format 1；`--provenance` 只在 format 1 下发。`tools/player.ps1`
+   在 staging 后把 gameplay 归档为 `<applicationId>-gameplay.wanglib` 放到产物
+   目录，尚未由 Player 运行时装载 wanglib/2。发布盖章（`image.generation` 随
+   发布序号递增）仍在 wang 侧打包链路补齐；当前样例第二代数在解码镜像上把代际
+   置 2 作为发布盖章的占位。
+   - **[blocked, wang 并行车道] native 摘要路径**：wang AOT host helper
+     `wang_sha256_hex_bytes`（`runtime_types.c`）用 256 字节栈缓冲 hex 解码，
+     body >128 字节即失败；真实 format 2 包在 `--native` 下过不了整包/区段摘要
+     校验。VM 通道不受影响。待 wang helper 改堆缓冲后，复跑：
+     `wang test tests/WanglibE2e.test.wang --native --strict --quiet`。
 5. **跨镜像 ImportRequirement 解析**：镜像可声明 import 需求，但没有在多个
    已加载镜像间做名字/签名解析与链接。
 6. **TypeRef 嵌套**：Array / FixedArray 的内层 TypeRef 只记录标签，内层载荷

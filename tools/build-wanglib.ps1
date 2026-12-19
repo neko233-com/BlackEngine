@@ -14,7 +14,9 @@ param(
     [Parameter(Mandatory)][string]$Source,
     [string]$Out,
     [ValidateRange(1, 2)][int]$Format = $(if ($env:BE_WANGLIB_FORMAT) { [int]$env:BE_WANGLIB_FORMAT } else { 1 }),
-    [ValidateSet('server', 'android', 'ios', 'app')][string]$Target = 'server',
+    # build-lib CLI accepts only server/android/ios (app is a self-contained VM
+    # archive role, not a library target); keep the gate in step with the CLI.
+    [ValidateSet('server', 'android', 'ios')][string]$Target = 'server',
     [switch]$Provenance,
     [switch]$DryRun,
     [string]$WangExe
@@ -27,7 +29,8 @@ function New-BuildLibArgv([int]$Effective, [bool]$WithFormat) {
     $list = @('build-lib', $Source)
     if ($Out) { $list += @('-o', $Out) }
     $list += @('--target', $Target)
-    if ($Provenance) { $list += '--provenance' }
+    # --provenance is only valid on the source archive (format 1); never forward it to format 2.
+    if ($Provenance -and -not $WithFormat) { $list += '--provenance' }
     if ($WithFormat) { $list += @('--format', "$Effective") }
     return ,$list
 }
