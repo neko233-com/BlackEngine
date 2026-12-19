@@ -1,0 +1,583 @@
+// BlackEngine — complete headless visual gallery.
+//
+// Renders one deterministic PNG per software-renderable subsystem into
+// build/shots/gallery-*.png. Pure software path: no window, no GPU, no input
+// capture, no wall clock and no random source, so it can run on a machine that
+// is in use without stealing focus or disturbing the desktop.
+//
+//   wang build-bin src/tools/visual_gallery.wang --backend native --no-plugins -o build/gallery
+//   build/gallery/blackengine.exe [--out build/shots]
+//
+// Every panel writes its own frame_hash and non-black count to stdout so the
+// run is self-describing. See docs/visual-verification.md.
+
+import "../core/image.wang" as image;
+import "../core/image_io.wang" as image_io;
+import "../core/bmath.wang" as bmath;
+import "../render/post_volume.wang" as pv;
+import "../render/camera_stack.wang" as cs;
+import "../render/sprite_lighting.wang" as sl;
+import "../render/dynamic_gi.wang" as gi;
+import "../graphics/virtual_geometry.wang" as vg;
+import "../particles/pool.wang" as pool;
+import "../particles/emit.wang" as emit;
+import "../particles/sim.wang" as sim;
+import "../particles/render.wang" as prender;
+import "../game/tilemap.wang" as tilemap;
+import "../game/trail.wang" as trail;
+import "../ui/batch.wang" as batch;
+import "../ui/text.wang" as text;
+import fs;
+import os;
+
+@version("1")
+
+let DIGITS: string = "0123456789";
+
+fn imin(a: int64, b: int64) -> int64 {
+    if a < b { return a; }
+    return b;
+}
+
+fn imax(a: int64, b: int64) -> int64 {
+    if a > b { return a; }
+    return b;
+}
+
+fn iabs(a: int64) -> int64 {
+    if a < 0 { return 0 - a; }
+    return a;
+}
+
+fn clamp8(v: int64) -> int64 {
+    if v < 0 { return 0; }
+    if v > 255 { return 255; }
+    return v;
+}
+
+fn count_nonblack(img: image.Image) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = 0;
+    let rgb = img.rgb;
+    while i < rgb.Len() {
+        if rgb.Get(i as int32) != 0 || rgb.Get((i + 1) as int32) != 0 || rgb.Get((i + 2) as int32) != 0 {
+            n += 1;
+        }
+        i += 3;
+    }
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// 1. Post volume: procedural sunset passed through bloom + tonemap + contrast +
+//    vignette. Split image: left = raw, right = graded, so both sides are
+//    visible for a one-glance visual check.
+// ---------------------------------------------------------------------------
+fn sunset(w: int64, h: int64) -> image.Image {
+    let img = image.image_new(w, h);
+    let horizon = h * 2 / 3;
+    var y: int64 = 0;
+    while y < h {
+        var x: int64 = 0;
+        while x < w {
+            var r: int64 = 0; var g: int64 = 0; var b: int64 = 0;
+            if y < horizon {
+                let t = y * 256 / horizon;
+                r = 24 + (250 - 24) * t / 256;
+                g = 36 + (150 - 36) * t / 256;
+                b = 92 + (110 - 92) * t / 256;
+                // Sun disc + halo at (w*3/4, horizon - 32).
+                let sx = w * 3 / 4;
+                let sy = horizon - 34;
+                let dx = x - sx;
+                let dy = y - sy;
+                let d2 = dx * dx + dy * dy;
+                if d2 <= 256 {
+                    r = 255; g = 242; b = 196;
+                } else if d2 <= 1024 {
+                    let f = (1024 - d2) * 120 / 768;
+                    r = clamp8(r + f); g = clamp8(g + f); b = clamp8(b + f / 3);
+                }
+            } else {
+                let t = (y - horizon) * 256 / (h - horizon);
+                r = 20 - 12 * t / 256;
+                g = 58 - 34 * t / 256;
+                b = 104 - 50 * t / 256;
+                // Sun reflection column with ripples.
+                let sx = w * 3 / 4;
+                let spread = 6 + t / 8;
+                let dx = iabs(x - sx);
+                if dx <= spread && ((y + (dx / 2)) % 5) < 3 {
+                    let k = (spread - dx) * 200 / spread;
+                    r = clamp8(r + k); g = clamp8(g + k * 3 / 4); b = clamp8(b + k / 3);
+                }
+            }
+            image.plot(img, x, y, r, g, b);
+            x += 1;
+        }
+        y += 1;
+    }
+    // Two bright lantern pixels over the water to exercise bloom threshold.
+    image.fill_rect(img, 42, horizon + 18, 4, 4, 255, 210, 120);
+    image.fill_rect(img, 74, horizon + 42, 3, 3, 255, 200, 110);
+    return img;
+}
+
+fn panel_post(out_dir: string) {
+    let w: int64 = 320;
+    let h: int64 = 180;
+    let src = sunset(w, h);
+    let out = image.image_new(w, h);
+    image.clear(out, 0, 0, 0);
+    let p = pv.volume_default();
+    p.brightness = 26;
+    p.bloom_threshold = 190;
+    p.bloom_strength = 200;
+    p.tonemap = true;
+    p.contrast = 272;
+    p.saturation = 256;
+    p.vignette_strength = 130;
+    p.vignette_radius = 90;
+    let st = pv.volume_render(src, pv.volume_scratch_new(w, h), out, p);
+    // Stitch raw left half + graded right half.
+    var y: int64 = 0;
+    while y < h {
+        var x: int64 = 0;
+        while x < w {
+            if x < w / 2 {
+                let c = image.get_pixel(src, x, y);
+                image.plot(out, x, y, c / 65536, (c / 256) % 256, c % 256);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    image.fill_rect(out, w / 2 - 1, 0, 2, h, 255, 255, 255);
+    text.draw_text(out, 6, 6, 1, 0xffffff, "RAW");
+    text.draw_text(out, w / 2 + 6, 6, 1, 0xffffff, "POST VOLUME");
+    let name = "gallery-post-volume.png";
+    let nb = count_nonblack(out);
+    image_io.save_png(out, out_dir + "/" + name);
+    Io.Println("PANEL {name} {w}x{h} nonblack={nb} hash={image.frame_hash(out)} ok={st.ok} bright={st.bright_px} png={name}");
+}
+
+// ---------------------------------------------------------------------------
+// 2. Camera stack: full-screen world + two picture-in-picture cameras with
+//    solid clear + priority order. Shows viewport crop, border clear and
+//    stable priority compositing.
+// ---------------------------------------------------------------------------
+fn world_panel(w: int64, h: int64) -> image.Image {
+    let img = image.image_new(w, h);
+    var y: int64 = 0;
+    while y < h {
+        var x: int64 = 0;
+        while x < w {
+            let t = y * 256 / h;
+            var r = 30 + 40 * t / 256;
+            var g = 90 + 80 * t / 256;
+            var b = 170 - 40 * t / 256;
+            // Hills.
+            let hill1 = h * 2 / 3 + iabs(((x * 3) % 90) - 45) / 3;
+            let hill2 = h * 3 / 4 + iabs(((x + 40) * 2) % 70 - 35) / 2;
+            if y > hill1 { r = 40; g = 96; b = 70; }
+            if y > hill2 { r = 28; g = 70; b = 54; }
+            // Grid marker on the ground so viewport cropping is visible.
+            if x % 32 == 0 || y % 32 == 0 {
+                r = imin(255, r + 24); g = imin(255, g + 24); b = imin(255, b + 24);
+            }
+            image.plot(img, x, y, r, g, b);
+            x += 1;
+        }
+        y += 1;
+    }
+    // A red reference square near the right-bottom to check the overlay covers it.
+    image.fill_rect(img, w - 92, h - 70, 64, 48, 220, 70, 60);
+    return img;
+}
+
+fn pip_radar(w: int64, h: int64) -> image.Image {
+    let img = image.image_new(w, h);
+    var y: int64 = 0;
+    while y < h {
+        var x: int64 = 0;
+        while x < w {
+            let dx = x - w / 2;
+            let dy = y - h / 2;
+            let d = iabs(dx) + iabs(dy);
+            var r: int64 = 12; var g: int64 = 20; var b: int64 = 26;
+            if d % 12 == 0 && d < imin(w, h) { r = 40; g = 150; b = 120; }
+            if dx == 0 || dy == 0 { r = 60; g = 90; b = 80; }
+            image.plot(img, x, y, r, g, b);
+            x += 1;
+        }
+        y += 1;
+    }
+    return img;
+}
+
+fn pip_status(w: int64, h: int64) -> image.Image {
+    let img = image.image_new(w, h);
+    image.clear(img, 30, 22, 34);
+    var row: int64 = 0;
+    while row < 4 {
+        let y = 8 + row * 10;
+        image.fill_rect(img, 8, y, 24 + row * 18, 4, 230, 140, 80);
+        row += 1;
+    }
+    image.fill_rect(img, 8, h - 18, w - 16, 4, 90, 200, 220);
+    return img;
+}
+
+fn panel_camera_stack(out_dir: string) {
+    let w: int64 = 320;
+    let h: int64 = 180;
+    let main = world_panel(w, h);
+    let stack = cs.stack_new("gallery");
+    let scratch = cs.stack_scratch_new();
+    let e0 = cs.entry_new(0, "world", 0, main, cs.viewport_full(), "none", 0);
+    let e1 = cs.entry_new(1, "radar", 10, pip_radar(128, 128), cs.viewport_quad(0.55, 0.50, 0.42, 0.42), "solid", image.pack_rgb(20, 40, 44));
+    let e2 = cs.entry_new(2, "status", 20, pip_status(128, 64), cs.viewport_quad(0.55, 0.06, 0.42, 0.40), "solid", image.pack_rgb(18, 14, 22));
+    cs.stack_add(stack, e0);
+    cs.stack_add(stack, e1);
+    cs.stack_add(stack, e2);
+    let r = cs.stack_resolve(scratch, stack, main);
+    let name = "gallery-camera-stack.png";
+    let nb = count_nonblack(main);
+    image_io.save_png(main, out_dir + "/" + name);
+    Io.Println("PANEL {name} {w}x{h} nonblack={nb} hash={image.frame_hash(main)} ok={r.ok} order={r.order_text} drawn={r.drawn}");
+}
+
+// ---------------------------------------------------------------------------
+// 3. 2D sprite lighting: brick cavern with a warm campfire point light, cool
+//    moon directional light and emissive crystal sprites. Explicit order.
+// ---------------------------------------------------------------------------
+fn panel_sprite_lighting(out_dir: string) {
+    let w: int64 = 320;
+    let h: int64 = 180;
+    let img = image.image_new(w, h);
+    image.clear(img, 8, 10, 16);
+    let s = sl.SceneNew(38);
+    // Back wall bricks (normal faces the camera).
+    var row: int64 = 0;
+    while row < 6 {
+        var col: int64 = 0;
+        while col < 10 {
+            let bx = col * 32 + (row % 2) * 16 - 16;
+            let by = 16 + row * 22;
+            sl.AddSprite(s, row * 16 + col, bx, by, 30, 20, 150, 142, 156, 0, -256);
+            col += 1;
+        }
+        row += 1;
+    }
+    // Floor stones.
+    var fx: int64 = 0;
+    while fx < 10 {
+        sl.AddSprite(s, 900 + fx, fx * 32, 148, 30, 26, 120, 112, 124, 0, -256);
+        fx += 1;
+    }
+    // Crystal shards along the floor.
+    sl.AddSprite(s, 300, 32, 96, 14, 52, 110, 220, 255, 0, -256);
+    sl.AddSprite(s, 301, 46, 110, 10, 38, 90, 200, 250, 0, -256);
+    sl.AddSprite(s, 302, 264, 104, 16, 44, 255, 120, 190, 0, -256);
+    // Hero block (faces both lights) in the middle.
+    sl.AddSprite(s, 400, 140, 112, 40, 36, 230, 220, 200, -256, 0);
+    // Warm campfire (left-center), cool moon fill (from upper-left), green
+    // crystal glow (right).
+    sl.AddPointLight(s, 92, 132, 150, 300, 255, 168, 84);
+    sl.AddPointLight(s, 272, 118, 120, 240, 90, 210, 255);
+    sl.AddPointLight(s, 110, 150, 60, 256, 255, 220, 120);
+    let st = sl.Render(s, img);
+    // Draw the light cores as bright pixels on top (emissive).
+    image.fill_rect(img, 88, 128, 8, 8, 255, 240, 190);
+    image.fill_rect(img, 268, 114, 8, 8, 190, 245, 255);
+    let name = "gallery-sprite-lighting.png";
+    let nb = count_nonblack(img);
+    image_io.save_png(img, out_dir + "/" + name);
+    Io.Println("PANEL {name} {w}x{h} nonblack={nb} hash={image.frame_hash(img)} ok={st.ok} sprites={st.sprites} lights={st.lights} lit={st.lit}");
+}
+
+// ---------------------------------------------------------------------------
+// 4. Dynamic GI: 80x45 probe grid, staggered baked (40 bounces), applied to a
+//    tiled crypt interior. Left wall lit warm, right wall lit cyan, green
+//    centre lamp.
+// ---------------------------------------------------------------------------
+fn panel_dynamic_gi(out_dir: string) {
+    let w: int64 = 80;
+    let h: int64 = 45;
+    let world = gi.GiNew(w, h, 40);
+    gi.GiSetSource(world, 8, 12, 255, 150, 60);
+    gi.GiSetSource(world, 8, 13, 255, 180, 90);
+    gi.GiSetSource(world, 72, 16, 70, 190, 255);
+    gi.GiSetSource(world, 72, 17, 110, 210, 255);
+    gi.GiSetSource(world, 40, 6, 120, 255, 140);
+    let gs = gi.GiBake(world);
+    let img = image.image_new(w, h);
+    // Stone tile albedo.
+    var y: int64 = 0;
+    while y < h {
+        var x: int64 = 0;
+        while x < w {
+            let brick = ((y / 6) % 2) * 4;
+            let mortar = x % 8 == brick || y % 6 == 0;
+            var c: int64 = 190;
+            if mortar { c = 130; }
+            if y > 34 { c = c * 3 / 4; }
+            image.plot(img, x, y, c, c * 9 / 10, c * 8 / 10);
+            x += 1;
+        }
+        y += 1;
+    }
+    gi.GiApply(img, world);
+    // Emissive cores on top.
+    image.fill_rect(img, 7, 11, 4, 4, 255, 220, 140);
+    image.fill_rect(img, 70, 15, 4, 4, 170, 240, 255);
+    image.fill_rect(img, 39, 5, 3, 3, 150, 255, 170);
+    // Upscale 4x to 320x180 (nearest) for readable inspection.
+    let big = image.image_new(w * 4, h * 4);
+    y = 0;
+    while y < h * 4 {
+        var x: int64 = 0;
+        while x < w * 4 {
+            let c = image.get_pixel(img, x / 4, y / 4);
+            image.plot(big, x, y, c / 65536, (c / 256) % 256, c % 256);
+            x += 1;
+        }
+        y += 1;
+    }
+    let name = "gallery-dynamic-gi.png";
+    let nb = count_nonblack(big);
+    image_io.save_png(big, out_dir + "/" + name);
+    Io.Println("PANEL {name} {big.w}x{big.h} nonblack={nb} hash={image.frame_hash(big)} ok={gs.ok} lit={gs.lit} probes={gs.probes}");
+}
+
+// ---------------------------------------------------------------------------
+// 5. Virtual geometry: cluster selection at three camera distances. Each
+//    selected cluster is drawn as its AABB (color = hierarchy, brightness =
+//    error/LOD), unselected clusters as dim grey outlines.
+// ---------------------------------------------------------------------------
+fn vg_mesh() -> vg.VgMesh {
+    let m = vg.MeshNew();
+    // Cluster 1 root (id 1, error 0), 4 children (ids 2..5, error 100), each with
+    // 2 leaf clusters (ids 6..13, error 600). World unit = 1 << 16.
+    var c: int64 = 0;
+    vg.ClusterAdd(m, 1, 0, 16, 0, 0, 0, 15 * 65536, 8 * 65536, 0, 0, 0);
+    while c < 4 {
+        let id = 2 + c;
+        let bx = (c % 2) * 7 * 65536;
+        let by = (c / 2) * 4 * 65536;
+        vg.ClusterAdd(m, id, 0, 8, bx, by, 0, bx + 8 * 65536, by + 4 * 65536, 0, 100, 1);
+        var k: int64 = 0;
+        while k < 2 {
+            let lid = 6 + c * 2 + k;
+            let lx = bx + k * 4 * 65536;
+            vg.ClusterAdd(m, lid, 0, 4, lx, by, 0, lx + 4 * 65536, by + 4 * 65536, 0, 600, id);
+            k += 1;
+        }
+        c += 1;
+    }
+    return m;
+}
+
+fn panel_virtual_geometry(out_dir: string) {
+    let w: int64 = 320;
+    let h: int64 = 180;
+    let img = image.image_new(w, h);
+    image.clear(img, 12, 14, 22);
+    // Three viewports: near (right, large), mid (center), far (left, small).
+    let m = vg_mesh();
+    var col: int64 = 0;
+    while col < 3 {
+        var limit: int64 = 0;
+        var scale_div: int64 = 0;
+        if col == 0 { limit = 50; scale_div = 5; }       // near: only root (error 0 <= 50)
+        if col == 1 { limit = 200; scale_div = 12; }     // mid: root + 4 children
+        if col == 2 { limit = 700; scale_div = 24; }     // far: all 13 leaves/clusters
+        let res = vg.Select(m, vg.CameraNew(4 * 65536, 4 * 65536, 20 * 65536, 0, 0, 0 - 65536), limit);
+        // Viewport frame.
+        let vx = col * 106 + 2;
+        image.fill_rect(img, vx, 28, 102, 124, 22, 26, 38);
+        image.fill_rect(img, vx, 28, 102, 1, 260 % 256, 110, 90);
+        image.fill_rect(img, vx, 151, 102, 1, 90, 110, 140);
+        // Selected clusters.
+        var i: int64 = 0;
+        while i < m.clusters.Len() {
+            let cl = m.clusters.Get(i as int32);
+            let sx = vx + 4 + cl.min_x / 65536 * 102 / (15 * scale_div / 4);
+            let sy = 34 + cl.min_y / 65536 * 108 / (8 * scale_div / 4);
+            let sw = (cl.max_x - cl.min_x) / 65536 * 102 / (15 * scale_div / 4);
+            let sh = (cl.max_y - cl.min_y) / 65536 * 108 / (8 * scale_div / 4);
+            var sel = false;
+            var j: int64 = 0;
+            while j < res.selected.Len() {
+                if res.selected.Get(j as int32) == cl.id { sel = true; }
+                j += 1;
+            }
+            var rr = 40; var gg = 44; var bb = 56;
+            if sel {
+                if cl.error <= 10 { rr = 240; gg = 200; bb = 90; }
+                else if cl.error <= 150 { rr = 90; gg = 190; bb = 240; }
+                else { rr = 110; gg = 230; bb = 140; }
+            }
+            if sw > 3 && sh > 3 {
+                if sel {
+                    image.fill_rect_alpha(img, sx, sy, sw, sh, rr, gg, bb, 150);
+                }
+                // Outline.
+                var k: int64 = 0;
+                while k < sw {
+                    image.plot(img, sx + k, sy, rr, gg, bb);
+                    image.plot(img, sx + k, sy + sh - 1, rr, gg, bb);
+                    k += 1;
+                }
+                k = 0;
+                while k < sh {
+                    image.plot(img, sx, sy + k, rr, gg, bb);
+                    image.plot(img, sx + sw - 1, sy + k, rr, gg, bb);
+                    k += 1;
+                }
+            }
+            i += 1;
+        }
+        // Label.
+        var label = "NEAR";
+        if col == 1 { label = "MID"; }
+        if col == 2 { label = "FAR"; }
+        text.draw_text(img, vx + 6, 8 + 12, 1, 0xf0f4ff, label);
+        var cnt = "sel " + image.int_text(res.count, DIGITS);
+        text.draw_text(img, vx + 6, 158, 1, 0xa0b4cc, cnt);
+        col += 1;
+    }
+    let name = "gallery-virtual-geometry.png";
+    let nb = count_nonblack(img);
+    image_io.save_png(img, out_dir + "/" + name);
+    Io.Println("PANEL {name} {w}x{h} nonblack={nb} hash={image.frame_hash(img)}");
+}
+
+// ---------------------------------------------------------------------------
+// 6. Particle system: one emitter bursting into a single batch call, simulated
+//    45 frames. Shows size/colour-over-life curves and ground bounce.
+// ---------------------------------------------------------------------------
+fn panel_particles(out_dir: string) {
+    let w: int64 = 320;
+    let h: int64 = 180;
+    let img = image.image_new(w, h);
+    // Vertical night-sky gradient.
+    var y: int64 = 0;
+    while y < h {
+        var x: int64 = 0;
+        while x < w {
+            let t = y * 256 / h;
+            image.plot(img, x, y, 12 + t / 32, 14 + t / 16, 30 + t / 8);
+            x += 1;
+        }
+        y += 1;
+    }
+    let p = pool.pool_new(400);
+    let e = emit.emitter_new(
+        160.0, 150.0, 0.0,
+        220.0, 110.0, 0.7,
+        0.0, -1.0, 0.0,
+        1.4, 2.8,
+        2.0, 8.0,
+        255.0, 220.0, 120.0, 255.0,
+        200.0, 60.0, 120.0, 0.0,
+        2333,
+    );
+    let cfg = sim.sim_config_default();
+    cfg.gravity_y = -45.0;
+    cfg.drag = 0.5;
+    var f: int64 = 0;
+    while f < 52 {
+        emit.emitter_update(e, p, 0.016);
+        sim.sim_step(p, cfg, 0.016);
+        f += 1;
+    }
+    let calls = prender.render_draw(p, img);
+    let name = "gallery-particles.png";
+    let nb = count_nonblack(img);
+    image_io.save_png(img, out_dir + "/" + name);
+    Io.Println("PANEL {name} {w}x{h} nonblack={nb} hash={image.frame_hash(img)} calls={calls} active={pool.pool_active(p)}");
+}
+
+// ---------------------------------------------------------------------------
+// 7. 2D tilemap + trail + text all folded into one UI batch (single flush).
+// ---------------------------------------------------------------------------
+fn panel_tilemap_trail(out_dir: string) {
+    let w: int64 = 320;
+    let h: int64 = 180;
+    let img = image.image_new(w, h);
+    image.clear(img, 10, 12, 18);
+    let ts = tilemap.tileset_new(16, 16);
+    let grass = tilemap.tileset_add(ts, image.pack_rgb(74, 152, 86));
+    let dirt = tilemap.tileset_add(ts, image.pack_rgb(140, 96, 62));
+    let stone = tilemap.tileset_add(ts, image.pack_rgb(120, 132, 156));
+    let water = tilemap.tileset_add(ts, image.pack_rgb(52, 112, 196));
+    let gold = tilemap.tileset_add(ts, image.pack_rgb(232, 186, 72));
+    let tm = tilemap.tilemap_new(ts);
+    let bg = tilemap.layer_new("bg", 20, 11);
+    let fg = tilemap.layer_new("fg", 20, 11);
+    // Background: sky rows empty, water bottom rows, grass strip.
+    var x: int64 = 0;
+    while x < 20 {
+        tilemap.layer_set(bg, x, 10, dirt);
+        tilemap.layer_set(bg, x, 9, grass);
+        if x >= 13 { tilemap.layer_set(bg, x, 10, water); tilemap.layer_set(bg, x, 9, water); }
+        x += 1;
+    }
+    // Foreground: platform and pillars.
+    x = 2;
+    while x < 7 { tilemap.layer_set(fg, x, 6, stone); x += 1; }
+    x = 9;
+    while x < 12 { tilemap.layer_set(fg, x, 4, gold); x += 1; }
+    tilemap.layer_set(fg, 4, 5, stone);
+    tilemap.layer_set(fg, 4, 4, stone);
+    tilemap.layer_set(fg, 15, 5, stone);
+    tilemap.layer_set(fg, 15, 6, stone);
+    tilemap.layer_set(fg, 15, 7, stone);
+    tilemap.tilemap_add_layer(tm, bg);
+    tilemap.tilemap_add_layer(tm, fg);
+    let b = batch.batch_new();
+    batch.batch_begin(b);
+    let view = new bmath.Rect { x: 0.0, y: 0.0, w: 320.0, h: 180.0 };
+    let tiles = tilemap.tilemap_draw_view(tm, b, view);
+    // Golden trail arcing over the scene.
+    let tr = trail.trail_new(64);
+    trail.trail_set_life(tr, 100.0);
+    trail.trail_set_min_dist(tr, 0.0);
+    trail.trail_set_style(tr, 7.0, image.pack_rgb(255, 210, 90));
+    var step: int64 = 0;
+    while step < 30 {
+        let px = 24 + step * 9;
+        let py = 120 - iabs(step - 15) * 4 - 20;
+        trail.trail_update_styled(tr, 100.0 / 30.0, px as float64, py as float64, 7.0, image.pack_rgb(255, 210, 90));
+        step += 1;
+    }
+    let trail_pts = trail.trail_draw_into(tr, b);
+    let calls = batch.batch_flush(b, img);
+    text.draw_text(img, 8, 4, 2, 0xfff2c8, "TILEMAP + TRAIL + TEXT");
+    let name = "gallery-tilemap-trail.png";
+    let nb = count_nonblack(img);
+    image_io.save_png(img, out_dir + "/" + name);
+    Io.Println("PANEL {name} {w}x{h} nonblack={nb} hash={image.frame_hash(img)} tiles={tiles} trail={trail_pts} calls={calls}");
+}
+
+fn main() {
+    let args = Os.Args();
+    var out_dir = "build/shots";
+    var i: int64 = 0;
+    while i < args.Len() {
+        let a = args.Get(i as int32);
+        if a == "--out" && i + 1 < args.Len() {
+            out_dir = args.Get((i + 1) as int32);
+        }
+        i += 1;
+    }
+    fs.mkdir_all(out_dir);
+    panel_post(out_dir);
+    panel_camera_stack(out_dir);
+    panel_sprite_lighting(out_dir);
+    panel_dynamic_gi(out_dir);
+    panel_virtual_geometry(out_dir);
+    panel_particles(out_dir);
+    panel_tilemap_trail(out_dir);
+}

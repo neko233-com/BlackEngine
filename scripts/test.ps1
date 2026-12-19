@@ -1,7 +1,8 @@
 # BlackEngine test gate: interpreter suite + native AOT smoke. No CI.
 param(
     [int]$Jobs = 4,
-    [switch]$SkipNative
+    [switch]$SkipNative,
+    [switch]$SkipVisual
 )
 
 $ErrorActionPreference = "Stop"
@@ -32,6 +33,13 @@ try {
     }
 
     if ($failed -ne 0) { throw "$failed gate(s) failed" }
+
+    if ($IsWindows -and !$SkipNative -and !$SkipVisual) {
+        "== visual gallery gate =="
+        & "$root/tools/visual-gallery.ps1" -SkipFixtures 2>&1 | ForEach-Object { "  $_" }
+        if ($LASTEXITCODE -ne 0) { $failed += 1 }
+        if ($failed -ne 0) { throw "$failed gate(s) failed" }
+    }
     "all gates green"
 }
 finally {
