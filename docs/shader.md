@@ -109,4 +109,6 @@ shader Lit {
 ## 8. 当前真实状态
 
 口径定案 `done`；W1 前端在跑；W3 SPIR-V 未开工；真 GPU 出图 `[blocked]` 需 P0；预览图 `planned`。
+
+GLSL 1.20 运行时（`packages/shader2d`）的离线契约检查、驱动编译/链接日志探针与 CLI 见 [shader2d 调试与诊断](shader2d.md#调试与诊断)。
 **别把"架构写好了"当成"能用了"。**

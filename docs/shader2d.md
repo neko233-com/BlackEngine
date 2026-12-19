@@ -1,6 +1,6 @@
 # 2D 精灵着色器
 
-[shader2d](../packages/shader2d/src/Shader2d.wang) 提供描边、受击闪色、溶解、乘色和透明度，可在同一次精灵绘制中组合。适用于 Wang 程序已有的 `gui.Ui` 窗口与 `gui.Texture` 图集。实测 Windows x64（WGL）、macOS arm64（Apple M4 / OpenGL）与 Linux x64（X11 / llvmpipe），使用 wang-gui v0.3.3，GLSL 1.20。未接入游戏玩家、D3D12、WebGPU 或移动端后端。
+[shader2d](../packages/shader2d/src/Shader2d.wang) 提供描边、受击闪色、溶解、乘色和透明度，可在同一次精灵绘制中组合。适用于 Wang 程序已有的 `gui.Ui` 窗口与 `gui.Texture` 图集。实测 Windows x64（WGL）、macOS arm64（Apple M4 / OpenGL）与 Linux x64（X11 / llvmpipe），使用 wang-gui v0.3.3，GLSL 1.20。未接入游戏玩家、D3D12、WebGPU 或移动端后端。离线契约检查与实机编译/链接错误探针见下文“调试与诊断”（Linux x64 / llvmpipe 已实测）。
 
 ## 查看效果
 
@@ -54,3 +54,56 @@ fn example(v:gui.Ui,t:gui.Texture){
 `draw(v,s,t,o,sx,sy,sw,sh,x,y,w,h)` 使用左上角原点。前四个整数指定图集内的源像素矩形，后四个指定当前 GUI 原点下的目标像素矩形，宽高均须为正。点采样，沿用当前裁剪。越界源矩形、参数错误、已释放或其他窗口的资源返回 false。零透明度和完全溶解返回 true 并跳过提交。
 
 轮廓只在源矩形内部绘制，不读取相邻图块。素材边缘请留足透明像素，半径 2 时每侧至少留 2 个源像素。半径越大，透明区邻域采样越多。溶解按图块内纹素坐标计算，移动时保持图案。调用方控制动画时间，库不读取墙钟或随机数。
+
+## 调试与诊断
+
+库源码 `src/Shader2d.wang` 暴露源码与离线诊断；独立消费者 `examples/diagnose` 提供纯 Wang CLI 探针。全部确定性输出，不读墙钟、不用随机源。
+
+| 接口 | 输入 | 返回 | 作用 |
+| --- | --- | --- | --- |
+| `VertexSource()` / `FragmentSource()` | — | `string` | 返回实际提交给驱动的 GLSL 1.20 源码 |
+| `UniformNames()` | — | `List<string>` | `atlas,crop,sheet,ink,stroke,hit,fire`，即采样与 `Draw` 上传的 uniform 契约 |
+| `Inspect(vertex, fragment)` | 两段 GLSL | `Report{ok,errors,warnings,issues}` | 离线契约检查，不需要窗口或 GPU |
+| `Check(v, vertex, fragment)` | 窗口 Ui + 两段 GLSL | `Probe{ok,error}` | 在活窗口上下文编译并链接，失败时原样返回驱动日志 |
+
+`Inspect` 只检查 shader2d 契约，不解析完整 GLSL 语法或语义：
+- `empty`：源码为空（每阶段独立报）。
+- `missing-version`（error）：首行（去注释后）不是 `#version ...`；`version-mismatch`（warning）：不是 `#version 120`。
+- `missing-main`：找不到 `main`。
+- `missing-atlas`：片元未声明 `uniform sampler2D atlas`。
+- `missing-uniform`：`Draw` 会以 `vec4` 上传的 `crop/sheet/ink/stroke/hit/fire` 有缺项。
+- `varying-mismatch`：顶点与片元的 `varying` 名字或类型不一致（双向都报）。
+- 注释里的声明不计入；逗号声明串（`uniform vec4 crop, sheet, ...;`）按声明逐个解析。
+
+`Check` 调用 `gui.mesh_shader`（wang-gui 锁定版）拿驱动日志，成功即释放程序对象。窗口未激活时返回 `shader2d: window is not active; create and poll the window first`。`Create` 激活失败时也返回同一错误文本，不再只有 `not initialized`。
+
+### CLI：`packages/shader2d/examples/diagnose`
+
+在 `examples/diagnose` 目录（消费者与库使用同一 wang-gui 标签/锁文件）：
+
+```powershell
+wang run src/main.wang -- sources                      # 打印顶点/片元 GLSL 与 uniform 契约
+wang run src/main.wang -- lint                         # 离线检查内建源码
+wang run src/main.wang -- lint vertex.glsl fragment.glsl   # 离线检查自定义源码；路径需在沙箱工作目录内
+wang run src/main.wang -- probe                        # 实机窗口编译/链接正反例探针
+```
+
+- `lint` 输出 `lint ok=... errors=... warnings=...` 与逐条 `issue stage=... severity=... code=... detail=...`；有 error 时退出码 1。
+- `probe` 依次验证：内建源码离线通过且实机编译成功；顶点语法错误、片元语法错误、varying 类型不匹配三类坏源码均被 `Check` 捕获并带驱动日志，且离线 `Inspect` 捕获契约错误。全线通过输出 `probe ok=true`，否则退出码 1。
+
+### 实测（2026-12-19，Linux x64，Xvfb + llvmpipe）
+
+```text
+$ pwsh -NoProfile -File ./tools/test-shader2d.ps1
+{"scope":"shader2d","interpreter":10,"native":10,"diagnostics":"lint+probe","pixels":16,"renderer":"llvmpipe (LLVM 15.0.7, 256 bits)","png":"/home/user/Projects/BlackEngine-dev/build/shots/shader2d.png","ms":28661}
+```
+
+- 单元测试 10 项（Options 2 + Diagnostics 8）VM 解释器与 `--native` 均为 10 passed；`examples/diagnose` 经 `build-bin` AOT 构建后直跑 `lint` 与 `probe`。
+- `probe` 实测驱动诊断文本（llvmpipe 原文节选）：
+  - 合法源码：`probe valid ok=true error=`
+  - 顶点错误：``vertex failed: 0:4(16): error: `undeclaredSymbol' undeclared``
+  - 片元错误：``fragment failed: 0:6(22): error: `alsoUndeclared' undeclared ...``
+  - 链接错误：``link failed: error: vertex shader output `uv' declared as type `vec2', but fragment shader input declared as type `vec3'``
+- `lint` 对缺少 uniform 的坏源码实测 `lint ok=false errors=7`（缺 atlas + 6 个 vec4）并退出码 1。
+- 未验证项：本轮未在 Windows WGL / macOS 重新跑 diagnose 探针（此前 shader2d 像素路径在 Windows/macOS 已验证）；离线 `Inspect` 不捕获 GLSL 语法或未声明标识符错误，这类只有 `Check` 的实机驱动日志能发现。
+

@@ -12,6 +12,7 @@ $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot
 $lib="$root/packages/shader2d"
 $gallery="$lib/examples/gallery"
+$diagnose="$lib/examples/diagnose"
 $guiRoot=Get-BeGuiRoot $lib
 if(!$guiRoot.Equals((Get-BeGuiRoot $gallery),[StringComparison]::OrdinalIgnoreCase)){
     throw 'Shader library and consumer require the same wang-gui pin'
@@ -31,24 +32,48 @@ function Test-ShaderPixel([int]$X,[int]$Y,[int]$RGB,[int]$Tolerance=0){
 
 Push-Location $lib
 try {
+    $unitTotal=0
     foreach($mode in 'interpreter','native'){
-        $argv=@('test','tests/Options.test.wang')
+        $argv=@('test','tests')
         if($mode -eq 'native'){$argv+='--native'}
         $result=Invoke-BeProcess $wang $argv 120 -SlotWaitSeconds 30
-        if(!($result -match '\b2 passed\b')){
-            throw "Missing $mode test result: $result"
+        $resultText=@($result) -join "`n"
+        if(!($resultText -match '\b(\d+) passed\b')){
+            throw "Missing $mode test result: $resultText"
         }
-        if($result -match '\b[1-9]\d* (skipped|unsupported|failed)\b'){throw "Incomplete $mode suite: $result"}
+        $unitTotal=[int]$Matches[1]
+        if($unitTotal -ne 10){throw "Expected 10 $mode unit tests, got ${unitTotal}: $resultText"}
+        if($resultText -match '\b[1-9]\d* (skipped|unsupported|failed)\b'){throw "Incomplete $mode suite: $resultText"}
     }
+    # Offline shader2d contract lint runs everywhere, with or without a GPU host.
+    Push-Location $diagnose
+    try {
+        $lint=@(Invoke-BeProcess $wang @('run','src/main.wang','--','lint') 120 -SlotWaitSeconds 30) -join "`n"
+        if(!($lint -match 'lint ok=true errors=0 warnings=0')){
+            throw "Diagnose lint failed: $lint"
+        }
+    } finally { Pop-Location }
     $hostPlatform = Get-BeHostPlatform
     if (!(Test-BeWangGuiHostBackend -GuiRoot $guiRoot -Platform $hostPlatform)) {
         if ($RequireGpu) { throw "GPU shader probe unavailable: locked wang-gui has no '$hostPlatform' host backend" }
-        [ordered]@{scope='shader2d';platform=$hostPlatform;interpreter=2;native=2;pixels=0;gpu='unavailable';reason="wang-gui lock has no $hostPlatform host backend";png='';ms=$watch.ElapsedMilliseconds} | ConvertTo-Json -Compress
+        [ordered]@{scope='shader2d';platform=$hostPlatform;interpreter=$unitTotal;native=$unitTotal;diagnostics='lint';pixels=0;gpu='unavailable';reason="wang-gui lock has no $hostPlatform host backend";png='';ms=$watch.ElapsedMilliseconds} | ConvertTo-Json -Compress
         return
     }
-    Set-Location $gallery
     $cache=New-BeRunCache
     $out=$cache.FullName
+    # AOT diagnostics CLI: offline lint plus live compile/link error probes
+    # (valid shader, broken vertex, broken fragment, varying type mismatch).
+    Set-Location $diagnose
+    $diagOut="$out/diag"
+    $null=Invoke-BeProcess $wang @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',$diagOut) 300 -SlotWaitSeconds 30
+    $diagExe="$diagOut/$(Get-BeExecutableName 'Shader2dDiagnose')"
+    $diagLint=@(Invoke-BeProcess $diagExe @('lint') 60 -SlotWaitSeconds 30) -join "`n"
+    if(!($diagLint -match 'lint ok=true errors=0 warnings=0')){throw "AOT diagnose lint failed: $diagLint"}
+    $diagProbe=@(Invoke-BeProcess $diagExe @('probe') 90 -SlotWaitSeconds 30) -join "`n"
+    foreach($needle in 'probe valid ok=true','probe broken-vertex detected=true','probe broken-fragment detected=true','probe varying-mismatch detected=true','probe offline-contract detected=true','probe ok=true'){
+        if(!($diagProbe -match [regex]::Escape($needle))){throw "Diagnose probe missing '$needle': $diagProbe"}
+    }
+    Set-Location $gallery
     $null=Invoke-BeProcess $wang @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',$out) 300 -SlotWaitSeconds 30
     $log=Invoke-BeProcess "$out/$(Get-BeExecutableName 'ShaderGallery')" @("$root/assets/sprites.png","$out/probe.bmp","$out/gallery.bmp","$Outline","$Flash","$Dissolve") 90 -SlotWaitSeconds 30
     $renderer=(@($log) -match '^wang-gui OpenGL: ' -join '') -replace '^wang-gui OpenGL: ',''
@@ -79,7 +104,7 @@ try {
     $probePng="$shots/shader2d-probe.png"
     if (!(Convert-BeBmpToPng "$out/gallery.bmp" $framePng)) { $framePng="$shots/shader2d.bmp"; Copy-Item -LiteralPath "$out/gallery.bmp" -Destination $framePng -Force }
     if (!(Convert-BeBmpToPng "$out/probe.bmp" $probePng)) { $probePng="$shots/shader2d-probe.bmp"; Copy-Item -LiteralPath "$out/probe.bmp" -Destination $probePng -Force }
-    [ordered]@{scope='shader2d';interpreter=2;native=2;pixels=16;renderer=$renderer;png=$framePng;ms=$watch.ElapsedMilliseconds} | ConvertTo-Json -Compress
+    [ordered]@{scope='shader2d';interpreter=$unitTotal;native=$unitTotal;diagnostics='lint+probe';pixels=16;renderer=$renderer;png=$framePng;ms=$watch.ElapsedMilliseconds} | ConvertTo-Json -Compress
 } finally {
     Pop-Location
     if($cache){Close-BeRunCache $cache}
