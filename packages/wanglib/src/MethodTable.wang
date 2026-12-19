@@ -1,0 +1,132 @@
+// Method slot table with hot-update generations (WyABI v1).
+//
+// Alignment with ../wang: crates/wang-core/src/hybrid/abi.rs
+//   * MethodKey = (image, owner TypeHandle, FNV1a64(name), signature hash)
+//   * MethodImpl: 0 Unresolved, 1 Native{entry}, 2 Interpreted{unit,method}
+//   * bind() first install writes generation 1; rebind() requires a strictly
+//     greater generation; old frames resolve the old generation via history.
+
+import "./Digest.wang" as digest;
+
+@Version("1")
+
+pub let IMPL_UNRESOLVED: int64 = 0;
+pub let IMPL_NATIVE: int64 = 1;
+pub let IMPL_INTERPRETED: int64 = 2;
+
+pub class MethodKey {
+    image: int64;
+    owner: int64;
+    name_hash: int64;
+    sig_hash: int64;
+}
+
+pub fn KeyNew(image: int64, owner: int64, name: string, sig_hash: int64) -> MethodKey {
+    return new MethodKey {
+        image: image, owner: owner, name_hash: digest.Fnv1a64(name), sig_hash: sig_hash,
+    };
+}
+
+fn KeyEqual(a: MethodKey, b: MethodKey) -> bool {
+    return a.image == b.image && a.owner == b.owner && a.name_hash == b.name_hash && a.sig_hash == b.sig_hash;
+}
+
+pub class MethodEntry {
+    key: MethodKey;
+    generation: int64;
+    impl_kind: int64;
+    entry: int64;
+    unit: int64;
+    method: int64;
+}
+
+pub class MethodTable {
+    entries: List<MethodEntry>;
+    history: List<MethodEntry>;
+}
+
+pub fn NewTable() -> MethodTable {
+    return new MethodTable { entries: List.New(), history: List.New() };
+}
+
+pub class TableResult {
+    ok: bool;
+    error: string;
+    handle: int64;
+    generation: int64;
+    impl_kind: int64;
+    entry: int64;
+    unit: int64;
+    method: int64;
+}
+
+fn TFail(msg: string) -> TableResult { return new TableResult { ok: false, error: msg, handle: -1, generation: 0, impl_kind: 0, entry: 0, unit: 0, method: 0 }; }
+
+fn KeyIndex(t: MethodTable, key: MethodKey) -> int64 {
+    var i: int64 = 0;
+    while (i < t.entries.Len()) {
+        if (KeyEqual(t.entries.Get(i as int32).key, key)) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+// Declare a stable slot for the key; idempotent.
+pub fn Declare(t: MethodTable, key: MethodKey) -> int64 {
+    let existing = KeyIndex(t, key);
+    if (existing >= 0) { return existing; }
+    t.entries.Push(new MethodEntry {
+        key: key, generation: 0, impl_kind: IMPL_UNRESOLVED, entry: 0, unit: 0, method: 0,
+    });
+    return t.entries.Len() - 1;
+}
+
+pub fn HandleOf(t: MethodTable, key: MethodKey) -> int64 { return KeyIndex(t, key); }
+
+fn EntryAt(t: MethodTable, handle: int64) -> MethodEntry {
+    return t.entries.Get(handle as int32);
+}
+
+// First bind: slot must be Unresolved; writes generation 1.
+pub fn Bind(t: MethodTable, handle: int64, impl_kind: int64, entry: int64, unit: int64, method: int64) -> TableResult {
+    if (handle < 0 || handle >= t.entries.Len()) { return TFail("invalid handle"); }
+    if (impl_kind == IMPL_UNRESOLVED) { return TFail("unbound method"); }
+    let e = EntryAt(t, handle);
+    if (e.impl_kind != IMPL_UNRESOLVED) { return TFail("duplicate key"); }
+    t.entries.Set(handle as int32, new MethodEntry {
+        key: e.key, generation: 1, impl_kind: impl_kind, entry: entry, unit: unit, method: method,
+    });
+    return new TableResult { ok: true, error: "", handle: handle, generation: 1, impl_kind: impl_kind, entry: entry, unit: unit, method: method };
+}
+
+// Hot rebind: generation must be strictly greater than the current one.
+// The previous implementation is retained in `history` for old frames.
+pub fn Rebind(t: MethodTable, handle: int64, generation: int64, impl_kind: int64, entry: int64, unit: int64, method: int64) -> TableResult {
+    if (handle < 0 || handle >= t.entries.Len()) { return TFail("invalid handle"); }
+    if (impl_kind == IMPL_UNRESOLVED) { return TFail("unbound method"); }
+    let e = EntryAt(t, handle);
+    if (generation <= e.generation) { return TFail("stale generation"); }
+    t.history.Push(e);
+    t.entries.Set(handle as int32, new MethodEntry {
+        key: e.key, generation: generation, impl_kind: impl_kind, entry: entry, unit: unit, method: method,
+    });
+    return new TableResult { ok: true, error: "", handle: handle, generation: generation, impl_kind: impl_kind, entry: entry, unit: unit, method: method };
+}
+
+// Resolve a slot at a specific generation: old frames keep running the old
+// implementation; newer frames read the current entry.
+pub fn Resolve(t: MethodTable, handle: int64, generation: int64) -> TableResult {
+    if (handle < 0 || handle >= t.entries.Len()) { return TFail("invalid handle"); }
+    var i: int64 = 0;
+    while (i < t.history.Len()) {
+        let h = t.history.Get(i as int32);
+        if (h.key.image == t.entries.Get(handle as int32).key.image && h.generation == generation) {
+            return new TableResult { ok: true, error: "", handle: handle, generation: h.generation, impl_kind: h.impl_kind, entry: h.entry, unit: h.unit, method: h.method };
+        }
+        i += 1;
+    }
+    let e = EntryAt(t, handle);
+    return new TableResult { ok: true, error: "", handle: handle, generation: e.generation, impl_kind: e.impl_kind, entry: e.entry, unit: e.unit, method: e.method };
+}
+
+pub fn Len(t: MethodTable) -> int64 { return t.entries.Len(); }

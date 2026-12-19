@@ -1,0 +1,178 @@
+// Safepoint stack maps for wanglib/2 (GC root descriptions).
+//
+// Alignment with ../wang: crates/wang-core/src/hybrid/stackmap.rs
+//   * STACKMAP_VERSION = 1; slot codes 0 Dead, 1 Scalar, 2+i Ref(local type i)
+//   * every safepoint carries its own small type table
+//   * validate(): version, pc strictly increasing, no duplicate pc, frame words
+//     within MAX_FRAME_WORDS (4096)
+//   * scan_roots() returns only Ref slots for the given frame words
+
+import "./Wire.wang" as wire;
+
+@Version("1")
+
+pub let STACKMAP_VERSION: int64 = 1;
+pub let MAX_FRAME_WORDS: int64 = 4096;
+
+pub let SLOT_DEAD: int64 = 0;
+pub let SLOT_SCALAR: int64 = 1;
+pub let SLOT_REF: int64 = 2;
+
+pub class Slot {
+    kind: int64;
+    type_handle: int64;
+}
+
+pub fn SlotDead() -> Slot { return new Slot { kind: SLOT_DEAD, type_handle: 0 }; }
+pub fn SlotScalar() -> Slot { return new Slot { kind: SLOT_SCALAR, type_handle: 0 }; }
+pub fn SlotRef(handle: int64) -> Slot { return new Slot { kind: SLOT_REF, type_handle: handle }; }
+
+pub class Safepoint {
+    pc: int64;
+    slots: List<Slot>;
+}
+
+pub class StackMap {
+    version: int64;
+    safepoints: List<Safepoint>;
+}
+
+pub fn NewStackMap() -> StackMap {
+    return new StackMap { version: STACKMAP_VERSION, safepoints: List.New() };
+}
+
+pub class MapResult {
+    ok: bool;
+    error: string;
+}
+
+fn Fail(msg: string) -> MapResult { return new MapResult { ok: false, error: msg }; }
+
+pub fn Validate(map: StackMap) -> MapResult {
+    if (map.version != STACKMAP_VERSION) { return Fail("bad stackmap version"); }
+    var prev: int64 = -1;
+    var i: int64 = 0;
+    while (i < map.safepoints.Len()) {
+        let sp = map.safepoints.Get(i as int32);
+        if (sp.slots.Len() > MAX_FRAME_WORDS) { return Fail("frame too large"); }
+        if (prev >= 0) {
+            if (sp.pc == prev) { return Fail("duplicate pc"); }
+            if (sp.pc < prev) { return Fail("pc out of order"); }
+        }
+        prev = sp.pc;
+        i += 1;
+    }
+    return new MapResult { ok: true, error: "" };
+}
+
+pub fn Encode(map: StackMap) -> List<int64> {
+    let w = wire.BufNew();
+    wire.PutU32(w, map.version);
+    wire.PutU32(w, map.safepoints.Len());
+    wire.PutU32(w, 0); // reserved top-level shared type table (Rust: 0)
+    var i: int64 = 0;
+    while (i < map.safepoints.Len()) {
+        let sp = map.safepoints.Get(i as int32);
+        wire.PutU32(w, sp.pc);
+        wire.PutU32(w, sp.slots.Len());
+        var types: List<int64> = List.New();
+        var s: int64 = 0;
+        while (s < sp.slots.Len()) {
+            let slot = sp.slots.Get(s as int32);
+            if (slot.kind == SLOT_REF) {
+                var idx: int64 = -1;
+                var t: int64 = 0;
+                while (t < types.Len()) {
+                    if (types.Get(t as int32) == slot.type_handle) { idx = t; }
+                    t += 1;
+                }
+                if (idx < 0) {
+                    idx = types.Len();
+                    types.Push(slot.type_handle);
+                }
+                wire.PutU16(w, SLOT_REF + idx);
+            } else {
+                wire.PutU16(w, slot.kind);
+            }
+            s += 1;
+        }
+        wire.PutU16(w, types.Len());
+        var t: int64 = 0;
+        while (t < types.Len()) {
+            wire.PutU32(w, types.Get(t as int32));
+            t += 1;
+        }
+        i += 1;
+    }
+    return w.bytes;
+}
+
+pub fn Decode(data: List<int64>) -> StackMap {
+    let r = wire.ReaderNew(data);
+    let version = wire.GetU32(r);
+    let count = wire.GetU32(r);
+    let _reserved = wire.GetU32(r);
+    let map = new StackMap { version: version, safepoints: List.New() };
+    var i: int64 = 0;
+    while (i < count) {
+        let pc = wire.GetU32(r);
+        let words = wire.GetU32(r);
+        var codes: List<int64> = List.New();
+        var w: int64 = 0;
+        while (w < words) {
+            codes.Push(wire.GetU16(r));
+            w += 1;
+        }
+        let type_count = wire.GetU16(r);
+        var types: List<int64> = List.New();
+        var t: int64 = 0;
+        while (t < type_count) {
+            types.Push(wire.GetU32(r));
+            t += 1;
+        }
+        var slots: List<Slot> = List.New();
+        var c: int64 = 0;
+        while (c < codes.Len()) {
+            let code = codes.Get(c as int32);
+            if (code == SLOT_DEAD) { slots.Push(SlotDead()); }
+            else if (code == SLOT_SCALAR) { slots.Push(SlotScalar()); }
+            else {
+                let idx = code - SLOT_REF;
+                var th: int64 = 0;
+                if (idx >= 0 && idx < types.Len()) { th = types.Get(idx as int32); }
+                slots.Push(SlotRef(th));
+            }
+            c += 1;
+        }
+        map.safepoints.Push(new Safepoint { pc: pc, slots: slots });
+        i += 1;
+    }
+    return map;
+}
+
+// Exact safepoint match; -1 when not on a safepoint.
+pub fn At(map: StackMap, pc: int64) -> int64 {
+    var i: int64 = 0;
+    while (i < map.safepoints.Len()) {
+        if (map.safepoints.Get(i as int32).pc == pc) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+// Return the live reference slot values at `pc`; non-Ref slots are ignored.
+pub fn ScanRoots(map: StackMap, pc: int64, frame_words: List<int64>) -> List<int64> {
+    let out: List<int64> = List.New();
+    let idx = At(map, pc);
+    if (idx < 0) { return out; }
+    let sp = map.safepoints.Get(idx as int32);
+    var s: int64 = 0;
+    while (s < sp.slots.Len()) {
+        let slot = sp.slots.Get(s as int32);
+        if (slot.kind == SLOT_REF && s < frame_words.Len()) {
+            out.Push(frame_words.Get(s as int32));
+        }
+        s += 1;
+    }
+    return out;
+}

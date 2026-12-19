@@ -1,0 +1,161 @@
+# wanglib/2 最小可验证切片（Hybrid AOT 边界）
+
+落地范围对应 AGENTS.md §0.1：引擎/运行时走 Cranelift AOT native；玩法走
+`wanglib/2`（完整 wangmeta 镜像 + WBC v1 字节码 + safepoint 栈图）由内嵌
+WangVM 执行；热更只覆盖镜像 `exports` 的 WangLib 公共 API；跨边界引用只经
+HandleTable；模型/玩法数据布局哈希变化必须拒绝迁移，不允许静默冷启。
+
+本切片是 **BlackEngine 侧纯 Wang 最小闭环**，VM / `--native` / Cranelift
+AOT 三模式均已实跑通过。它不冒充内嵌 VM、Cranelift WyABI 入口或 CLI 打包链
+路已经完成（见文末「未落地项」）。
+
+## 1. 规格对照（BlackEngine 切片 ← ../wang Rust P0）
+
+参考仓：`/home/user/Projects/wang/crates/wang-core/src/hybrid/`（只读，未修改）。
+
+| 切片文件 | Rust 对照 | 对齐点 |
+| --- | --- | --- |
+| `packages/wanglib/src/Wire.wang` | `wire.rs` | u8/u16/u32/u64 小端；str = u32 长度 + UTF-8；越界读翻转 `ok` |
+| `packages/wanglib/src/Digest.wang` | `container.rs` / `image.rs` / `abi.rs` | SHA-256 摘要（host builtin `Crypto.Sha256Hex`，与 Rust `sha2` 同算法）；FNV-1a 64，basis `0xcbf29ce484222325`，prime `0x100000001b3`，XOR-then-mul 64 位回绕 |
+| `packages/wanglib/src/Meta.wang` | `image.rs` | `WANGMETA` 魔数 / v1；TypeRef 标签 0..15；TypeKind 0 Struct/1 Class/2 Enum/3 Interface；FieldDef/TypeDef/MethodDef/ExportEntry/ImportRequirement 线格式；`layout_hash` 走 `wang.layout.v1` 规范缓冲；`validate()` 重复 id、owner 存在、export 存在、布局哈希重算比对；MethodKey = (image, owner, FNV1a64(name), 签名哈希) |
+| `packages/wanglib/src/StackMap.wang` | `stackmap.rs` | 栈图 v1；slot 代码 0 Dead / 1 Scalar / 2+i Ref(局部类型表)；pc 严格递增、去重、帧长 ≤ 4096；`scan_roots` 只取 Ref 槽 |
+| `packages/wanglib/src/CodeUnit.wang` | `bytecode.rs` | 指令 `op|a|b|c|imm` 8 字节小端；RegType 0 Void/1 I32/2 I64/3 F64/4 Bool/5 Ref；常量池 tag + u64 bits；方法/指令数上限；解码边界检查 |
+| `packages/wanglib/src/Container.wang` | `container.rs` | 魔数 `WANGLIB\x02`（v1 拒绝 UnsupportedVersion）；header = 魔数 + ABI u32 + target str；段 META=1 / CODE=2 / STACKMAP=3 / SOURCE=4，段头 id/u32 长度/sha256[32]/payload；尾部 32 字节整包摘要；解析顺序 魔数→整包摘要→ABI→target→段（重复/未知/缺失）→镜像校验→栈图数==方法数→尾部残留；`peek_version` |
+| `packages/wanglib/src/MethodTable.wang` | `abi.rs` | MethodKey；MethodImpl 0 Unresolved / 1 Native / 2 Interpreted；首绑写 generation 1；rebind 要求代际严格更大；旧代际实现留 `history` 供旧帧解析 |
+| `packages/wanglib/src/HandleTable.wang` | `abi.rs` | Handle = index:32 | generation:32；槽复用 bump 代际防 ABA；begin_gc / mark / sweep 回收未标记槽 |
+| `packages/wanglib/src/Boundary.wang` | design.md §3.1 / §4；`abi.rs` MethodFlags | 热更门：方法在 `exports` 列出 **且** 带 `HOT_UPDATABLE`；迁移兼容：ABI 一致、新代际严格更大、旧类型按 id 保留同名且 `layout_hash` 相等，否则拒绝 |
+| `src/runtime/WanglibRuntime.wang` | 切片运行时粘合 | 候选安装：兼容检查→代际递增→仅白名单方法绑定；旧帧按代际解析；跨边界引用走 HandleTable |
+
+### 已固化的参考向量（VM 实跑核对）
+
+- FNV-1a 64：`Fnv1a64("") = -3750763034362895579`（basis 回绕）；`Fnv1a64("Add") = -455176813119354444`。
+- SHA-256 空串：`e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`。
+
+## 2. 既有代码审计结论
+
+- `src/runtime/HotReload.wang` 现有热更路径按源路径跟踪可重载模块，维护
+  `ModuleState` 队列与 `ChangeResult`；**没有** 代际 MethodTable、HandleTable、
+  布局哈希兼容判定或 exports 白名单边界。本切片在其旁边新增 wanglib/2 层，
+  未改动 `HotReload.wang` 既有路径。
+- CLI 现状（实跑 `wang build-lib --help`）：`build-lib` 产出的是源码型
+  `.wanglib` 解释归档，选项只有 `--out / --target / --provenance`，**没有**
+  `--format 2` 或等价 wanglib/2 二进制产物流。因此切片内的容器编码器按
+  Rust `container.rs` 规格用纯 Wang 自行实现；CLI 打包链路属未落地项。
+
+## 3. 新增文件
+
+```
+packages/wanglib/wang.toml
+packages/wanglib/src/Wire.wang
+packages/wanglib/src/Digest.wang
+packages/wanglib/src/Meta.wang
+packages/wanglib/src/StackMap.wang
+packages/wanglib/src/CodeUnit.wang
+packages/wanglib/src/Container.wang
+packages/wanglib/src/MethodTable.wang
+packages/wanglib/src/HandleTable.wang
+packages/wanglib/src/Boundary.wang
+packages/wanglib/src/Sample.wang
+packages/wanglib/examples/RoundTrip.wang
+src/runtime/WanglibRuntime.wang
+tests/WanglibContainer.test.wang
+tests/WanglibMeta.test.wang
+tests/WanglibAbi.test.wang
+tests/WanglibCompat.test.wang
+docs/wanglib.md
+```
+
+未改动任何既有文件；`AGENTS.md`、`tools/**`、`ci/**`、`src/platform`、
+`src/runtime/HotReload.wang`、`src/runtime/Threading.wang`、`packages/shader2d`、
+`src/AgentCli.wang`、`src/McpServer.wang` 均未触碰。
+
+## 4. 实测命令与结果
+
+环境：Linux x64 VM，`WANG_EXE=/home/user/Projects/wang/target/release/wang`。
+
+### 4.1 VM 解释器
+
+```
+wang test tests/WanglibContainer.test.wang --strict --quiet
+  → result: 7 passed, 0 skipped, 0 failed, 7 total
+wang test tests/WanglibMeta.test.wang --strict --quiet
+  → result: 8 passed, 0 skipped, 0 failed, 8 total
+wang test tests/WanglibAbi.test.wang --strict --quiet
+  → result: 4 passed, 0 skipped, 0 failed, 4 total
+wang test tests/WanglibCompat.test.wang --strict --quiet
+  → result: 7 passed, 0 skipped, 0 failed, 7 total
+```
+
+合计 26 passed / 0 failed。覆盖：容器往返、整包/段摘要篡改拒绝、截断拒绝、
+v1 魔数拒绝、坏魔数拒绝、栈图数不符拒绝；镜像确定性编码、字段往返、字段名/
+偏移导致布局哈希变化、篡改布局哈希拒绝、ABI 不符拒绝、export 缺失拒绝、
+owner 缺失拒绝；FNV 参考向量、首绑/重复绑/代际回退/旧代际解析、HandleTable
+ABA 与 GC sweep；迁移兼容放行/布局变更拒绝/代际回退拒绝/exports 白名单门/
+非导出方法拒绝/运行时代际链/布局不兼容升级拒绝。
+
+### 4.2 Native（`--native`）
+
+```
+wang test tests/WanglibContainer.test.wang --native --strict --quiet
+  → native: 7 passed, 0 failed, 0 unsupported
+wang test tests/WanglibMeta.test.wang --native --strict --quiet
+  → native: 8 passed, 0 failed, 0 unsupported
+wang test tests/WanglibAbi.test.wang --native --strict --quiet
+  → native: 4 passed, 0 failed, 0 unsupported
+wang test tests/WanglibCompat.test.wang --native --strict --quiet
+  → native: 7 passed, 0 failed, 0 unsupported
+```
+
+### 4.3 AOT（Cranelift native，`--no-plugins`）
+
+```
+wang build-bin packages/wanglib/examples/RoundTrip.wang --backend native --no-plugins -o build/wanglib-driver
+  → wang-aot: wrote build/wanglib-driver/blackengine-wanglib (13 module(s), plugins off)
+./build/wanglib-driver/blackengine-wanglib; echo exit=$?
+```
+
+实跑输出：
+
+```
+encode: ok, bytes=483
+decode: target=server type=Hero
+decode: method=Twice exports=Hero.Twice
+decode: methods=1 maps=1
+tamper: rejected
+install gen1: generation=1 bound=1
+install gen2: generation=2 bound=1
+resolve old frame: generation=1
+wanglib slice AOT driver: ok
+exit=0
+```
+
+AOT 可执行文件 118016 字节（0.11 MB）。`build/` 在 `.gitignore` 内，不入库。
+
+## 5. 未落地项（不冒充完成）
+
+1. **内嵌 WangVM**：CodeUnit 只做线格式编解码与解码边界检查，没有 WBC v1
+   指令解释执行；`IMPL_INTERPRETED` 当前不跑字节码。
+2. **WBC 两遍校验器**：类型检查、分支目标边界、常量池引用、寄存器/参数类型
+   一致性未做；`bytecode.rs` 的 `verify` 对标本切片尚未实现。
+3. **Cranelift WyABI native 入口**：`IMPL_NATIVE` 只记录 entry 槽位，没有
+   从镜像/AbiSignature 生成或绑定真实 native 函数；AOT 驱动本身走 Cranelift
+   后端，但镜像方法不产 WyABI 入口。
+4. **CLI 生产链路**：`wang build-lib --format 2` 不存在；没有从 Wang 源码
+   工程产出 wanglib/2 容器的命令。
+5. **跨镜像 ImportRequirement 解析**：镜像可声明 import 需求，但没有在多个
+   已加载镜像间做名字/签名解析与链接。
+6. **TypeRef 嵌套**：Array / FixedArray 的内层 TypeRef 只记录标签，内层载荷
+   未完整编解码；本切片样本使用 Void/I32/I64/U64/F64/Ref/Generic。
+7. **SOURCE 段字符串**：往返按 ASCII 标识符处理；非 ASCII 字节经 hex 解码
+   回退，未做完整 UTF-8 重建。
+8. **F64 常量池位模式**：池条目只存 u64 bits，未做 f64 位重解释。
+9. **栈图根扫描与引擎 GC 接线**：`ScanRoots` 可用，但尚未接入 BlackEngine
+   既有 GC/对象生命周期。
+
+## 6. 已知限制
+
+- 切片内哈希依赖 host builtin `Crypto.Sha256Hex / HexDecodeBytes / HexDecode`；
+  与仓库既有 `Crypto` 用法一致（`src/graphics/Vulkan.wang` 等），未引入
+  Python/JS/C++/Rust 桥。
+- Wang 语言无位运算符：位标志用算术和取模判定，XOR 按字节算术/表实现；
+  64 位乘法按两补码回绕，与 Rust `wrapping_mul` 位模式一致。

@@ -1,0 +1,304 @@
+// `wanglib/2` container: wangmeta mirror + WBC v1 code + stack maps + source.
+//
+// Alignment with ../wang: crates/wang-core/src/hybrid/container.rs
+//   * magic `WANGLIB\x02` (8 bytes); v1 magic `WANGLIB\x01` is rejected as
+//     UnsupportedVersion
+//   * header: magic | abi_version:u32 | target tag:str
+//   * sections: META=1, CODE=2, STACKMAP=3, SOURCE=4; each
+//     id:u8 | len:u32 | sha256[32] | payload
+//   * trailer: 32-byte whole-body SHA-256; any tamper / truncation rejected
+//   * decode order: magic -> whole digest -> ABI -> target -> sections
+//     (duplicate / unknown / missing) -> image validate -> stackmap count ==
+//     method count -> trailing check
+
+import "./Wire.wang" as wire;
+import "./Digest.wang" as digest;
+import "./Meta.wang" as meta;
+import "./CodeUnit.wang" as codeunit;
+import "./StackMap.wang" as stackmap;
+
+@Version("1")
+
+pub let SECTION_META: int64 = 1;
+pub let SECTION_CODE: int64 = 2;
+pub let SECTION_STACKMAP: int64 = 3;
+pub let SECTION_SOURCE: int64 = 4;
+
+pub let VERSION_UNKNOWN: int64 = 0;
+pub let VERSION_V1: int64 = 1;
+pub let VERSION_V2: int64 = 2;
+
+pub class Lib2Image {
+    target: string;
+    image: meta.WangImage;
+    code: codeunit.CodeUnit;
+    stackmaps: List<stackmap.StackMap>;
+    source: string;
+}
+
+pub class LibResult {
+    ok: bool;
+    error: string;
+    lib: Lib2Image;
+    bytes: List<int64>;
+}
+
+fn LFail(msg: string) -> LibResult {
+    return new LibResult {
+        ok: false, error: msg, bytes: List.New(),
+        lib: new Lib2Image { target: "", image: meta.NewImage(0, 0, 0), code: codeunit.NewUnit(), stackmaps: List.New(), source: "" },
+    };
+}
+
+fn MagicBytes() -> List<int64> {
+    var m: List<int64> = List.New();
+    var tag = "WANGLIB";
+    var i: int64 = 0;
+    while (i < tag.AsBytes().Len()) {
+        m.Push(tag.AsBytes()[i] % 256);
+        i += 1;
+    }
+    m.Push(2);
+    return m;
+}
+
+// Peek the archive version from the first 8 bytes without parsing the body.
+pub fn PeekVersion(bytes: List<int64>) -> int64 {
+    if (bytes.Len() < 8) { return VERSION_UNKNOWN; }
+    var tag = "WANGLIB";
+    var i: int64 = 0;
+    while (i < 7) {
+        if (bytes.Get(i as int32) != tag.AsBytes()[i]) { return VERSION_UNKNOWN; }
+        i += 1;
+    }
+    let v = bytes.Get(7 as int32);
+    if (v == 1) { return VERSION_V1; }
+    if (v == 2) { return VERSION_V2; }
+    return VERSION_UNKNOWN;
+}
+
+fn ValidTarget(tag: string) -> bool {
+    return tag == "app" || tag == "server" || tag == "android" || tag == "ios";
+}
+
+fn SectionPayload(sections: List<List<int64>>, ids: List<int64>, want: int64) -> List<int64> {
+    var i: int64 = 0;
+    while (i < ids.Len()) {
+        if (ids.Get(i as int32) == want) { return sections.Get(i as int32); }
+        i += 1;
+    }
+    var empty: List<int64> = List.New();
+    return empty;
+}
+
+fn HasSection(ids: List<int64>, want: int64) -> bool {
+    var i: int64 = 0;
+    while (i < ids.Len()) {
+        if (ids.Get(i as int32) == want) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn Encode(lib: Lib2Image) -> LibResult {
+    let v = meta.Validate(lib.image);
+    if (!v.ok) { return LFail("image: " + v.error); }
+    var s: int64 = 0;
+    while (s < lib.stackmaps.Len()) {
+        let mv = stackmap.Validate(lib.stackmaps.Get(s as int32));
+        if (!mv.ok) { return LFail("stackmap: " + mv.error); }
+        s += 1;
+    }
+    if (lib.stackmaps.Len() != lib.code.methods.Len()) { return LFail("stackmap count mismatch"); }
+    if (!ValidTarget(lib.target)) { return LFail("bad target"); }
+
+    let w = wire.BufNew();
+    var magic = MagicBytes();
+    var mi: int64 = 0;
+    while (mi < magic.Len()) {
+        w.bytes.Push(magic.Get(mi as int32));
+        mi += 1;
+    }
+    wire.PutU32(w, lib.image.abi_version);
+    wire.PutStr(w, lib.target);
+
+    var sections: List<List<int64>> = List.New();
+    var ids: List<int64> = List.New();
+
+    sections.Push(meta.Encode(lib.image));
+    ids.Push(SECTION_META);
+    sections.Push(codeunit.Encode(lib.code));
+    ids.Push(SECTION_CODE);
+
+    let sm = wire.BufNew();
+    wire.PutU32(sm, lib.stackmaps.Len());
+    var x: int64 = 0;
+    while (x < lib.stackmaps.Len()) {
+        var body = stackmap.Encode(lib.stackmaps.Get(x as int32));
+        wire.PutU32(sm, body.Len());
+        var b: int64 = 0;
+        while (b < body.Len()) {
+            sm.bytes.Push(body.Get(b as int32));
+            b += 1;
+        }
+        x += 1;
+    }
+    sections.Push(sm.bytes);
+    ids.Push(SECTION_STACKMAP);
+
+    if (lib.source.Len() > 0) {
+        var src: List<int64> = List.New();
+        var si: int64 = 0;
+        while (si < lib.source.AsBytes().Len()) {
+            src.Push(lib.source.AsBytes()[si] % 256);
+            si += 1;
+        }
+        sections.Push(src);
+        ids.Push(SECTION_SOURCE);
+    }
+
+    var i: int64 = 0;
+    while (i < sections.Len()) {
+        let payload = sections.Get(i as int32);
+        wire.PutU8(w, ids.Get(i as int32));
+        wire.PutU32(w, payload.Len());
+        let digest = digest.Sha256Hex(payload);
+        let dh = Crypto.HexDecodeBytes(digest);
+        var bi: int64 = 0;
+        while (bi < 32) {
+            w.bytes.Push(dh[bi] % 256);
+            bi += 1;
+        }
+        var p: int64 = 0;
+        while (p < payload.Len()) {
+            w.bytes.Push(payload.Get(p as int32));
+            p += 1;
+        }
+        i += 1;
+    }
+
+    let whole = digest.Sha256Hex(w.bytes);
+    let wh = Crypto.HexDecodeBytes(whole);
+    var wi: int64 = 0;
+    while (wi < 32) {
+        w.bytes.Push(wh[wi] % 256);
+        wi += 1;
+    }
+
+    return new LibResult { ok: true, error: "", lib: lib, bytes: w.bytes };
+}
+
+pub fn Decode(bytes: List<int64>) -> LibResult {
+    if (bytes.Len() < 8 + 4 + 32) { return LFail("truncated"); }
+
+    var tag = "WANGLIB";
+    var i: int64 = 0;
+    var looks: bool = true;
+    while (i < 7) {
+        if (bytes.Get(i as int32) != tag.AsBytes()[i]) { looks = false; }
+        i += 1;
+    }
+    if (!looks) { return LFail("bad magic"); }
+    let version_byte = bytes.Get(7 as int32);
+    if (version_byte == 1) { return LFail("unsupported v1"); }
+    if (version_byte != 2) { return LFail("bad magic"); }
+
+    var body: List<int64> = List.New();
+    var b: int64 = 0;
+    while (b < bytes.Len() - 32) {
+        body.Push(bytes.Get(b as int32));
+        b += 1;
+    }
+    var trailer: List<int64> = List.New();
+    var t: int64 = bytes.Len() - 32;
+    while (t < bytes.Len()) {
+        trailer.Push(bytes.Get(t as int32));
+        t += 1;
+    }
+    if (digest.Sha256Hex(body) != digest.BytesToHex(trailer)) { return LFail("digest mismatch"); }
+
+    let r = wire.ReaderNew(body);
+    wire.Take(r, 8); // magic
+    let abi_version = wire.GetU32(r);
+    let target = wire.GetStr(r);
+    if (!r.ok) { return LFail("truncated header"); }
+    if (!ValidTarget(target)) { return LFail("bad target"); }
+    if (abi_version != meta.WY_ABI_VERSION) { return LFail("abi mismatch"); }
+
+    var sections: List<List<int64>> = List.New();
+    var ids: List<int64> = List.New();
+    var seen: List<bool> = List.New();
+    var s: int64 = 0;
+    while (s < 5) {
+        seen.Push(false);
+        s += 1;
+    }
+
+    while (wire.Remaining(r) > 0) {
+        let id = wire.GetU8(r);
+        if (!r.ok) { return LFail("truncated section"); }
+        if (id == 0 || id >= 5) { return LFail("unknown section"); }
+        if (seen.Get(id as int32)) { return LFail("duplicate section"); }
+        seen.Set(id as int32, true);
+        let len = wire.GetU32(r);
+        let stored = wire.Take(r, 32);
+        let payload = wire.Take(r, len);
+        if (!r.ok) { return LFail("truncated section"); }
+        if (digest.Sha256Hex(payload) != digest.BytesToHex(stored)) { return LFail("section hash mismatch"); }
+        sections.Push(payload);
+        ids.Push(id);
+    }
+
+    if (!HasSection(ids, SECTION_META)) { return LFail("missing meta"); }
+    if (!HasSection(ids, SECTION_CODE)) { return LFail("missing code"); }
+    if (!HasSection(ids, SECTION_STACKMAP)) { return LFail("missing stackmap"); }
+
+    let image = meta.Decode(SectionPayload(sections, ids, SECTION_META));
+    let iv = meta.Validate(image);
+    if (!iv.ok) { return LFail("image: " + iv.error); }
+    if (image.abi_version != abi_version) { return LFail("image abi mismatch"); }
+
+    let code = codeunit.Decode(SectionPayload(sections, ids, SECTION_CODE));
+    if (code.methods.Len() == 0 && SectionPayload(sections, ids, SECTION_CODE).Len() > 0) {
+        return LFail("code decode failed");
+    }
+
+    let sm_reader = wire.ReaderNew(SectionPayload(sections, ids, SECTION_STACKMAP));
+    let map_count = wire.GetU32(sm_reader);
+    if (!sm_reader.ok) { return LFail("stackmap truncated"); }
+    if (map_count != code.methods.Len()) { return LFail("stackmap count mismatch"); }
+    var stackmaps: List<stackmap.StackMap> = List.New();
+    var m: int64 = 0;
+    while (m < map_count) {
+        let map_len = wire.GetU32(sm_reader);
+        let map_bytes = wire.Take(sm_reader, map_len);
+        let map = stackmap.Decode(map_bytes);
+        let mv = stackmap.Validate(map);
+        if (!mv.ok) { return LFail("stackmap: " + mv.error); }
+        stackmaps.Push(map);
+        m += 1;
+    }
+    if (wire.Remaining(sm_reader) != 0) { return LFail("stackmap trailing"); }
+
+    var source: string = "";
+    if (HasSection(ids, SECTION_SOURCE)) {
+        let src = SectionPayload(sections, ids, SECTION_SOURCE);
+        var si: int64 = 0;
+        while (si < src.Len()) {
+            source = source + CharByte(src.Get(si as int32));
+            si += 1;
+        }
+    }
+
+    let lib = new Lib2Image {
+        target: target, image: image, code: code, stackmaps: stackmaps, source: source,
+    };
+    return new LibResult { ok: true, error: "", lib: lib, bytes: bytes };
+}
+
+fn CharByte(v: int64) -> string {
+    var x = v % 256;
+    if (x < 0) { x = x + 256; }
+    let hex = "0123456789abcdef".Substr((x / 16) as int32, 1) + "0123456789abcdef".Substr((x % 16) as int32, 1);
+    return Crypto.HexDecode(hex);
+}

@@ -1,0 +1,624 @@
+// `wangmeta` type mirror for wanglib/2.
+//
+// Alignment with ../wang: crates/wang-core/src/hybrid/image.rs
+//   * WANGMETA_MAGIC = "WANGMETA", WANGMETA_VERSION = 1
+//   * TypeRef / TypeKind / AbiType / FieldDef / TypeDef / MethodDef /
+//     ExportEntry / ImportRequirement wire tags match the Rust encoders
+//   * layout_hash = SHA-256 over the canonical `wang.layout.v1` buffer;
+//     validate() recomputes it and rejects LayoutHashMismatch
+//   * MethodKey = (image, owner TypeHandle, FNV1a64(name), signature hash)
+//
+// Slice limitation: nested Array / FixedArray TypeRefs are recorded by tag
+// only; the sample mirror uses Void/I32/I64/U64/F64/Ref/Generic.
+
+import "./Wire.wang" as wire;
+import "./Digest.wang" as digest;
+
+@Version("1")
+
+pub let WY_ABI_VERSION: int64 = 1;
+pub let WANGMETA_VERSION: int64 = 1;
+
+pub let KIND_STRUCT: int64 = 0;
+pub let KIND_CLASS: int64 = 1;
+pub let KIND_ENUM: int64 = 2;
+pub let KIND_INTERFACE: int64 = 3;
+
+pub let FLAG_STATIC: int64 = 1;
+pub let FLAG_VIRTUAL: int64 = 2;
+pub let FLAG_HOT_UPDATABLE: int64 = 4;
+pub let FLAG_EXPORTED: int64 = 8;
+
+pub let EXPORT_TYPE: int64 = 0;
+pub let EXPORT_METHOD: int64 = 1;
+
+// ---------------------------------------------------------------------------
+// type references
+// ---------------------------------------------------------------------------
+
+pub class TypeRef {
+    tag: int64;
+    handle: int64;
+    generic: int64;
+    fixed: int64;
+}
+
+pub fn RefVoid() -> TypeRef { return new TypeRef { tag: 0, handle: 0, generic: 0, fixed: 0 }; }
+pub fn RefBool() -> TypeRef { return new TypeRef { tag: 1, handle: 0, generic: 0, fixed: 0 }; }
+pub fn RefI8() -> TypeRef { return new TypeRef { tag: 2, handle: 0, generic: 0, fixed: 0 }; }
+pub fn RefI16() -> TypeRef { return new TypeRef { tag: 3, handle: 0, generic: 0, fixed: 0 }; }
+pub fn RefI32() -> TypeRef { return new TypeRef { tag: 4, handle: 0, generic: 0, fixed: 0 }; }
+pub fn RefI64() -> TypeRef { return new TypeRef { tag: 5, handle: 0, generic: 0, fixed: 0 }; }
+pub fn RefU8() -> TypeRef { return new TypeRef { tag: 6, handle: 0, generic: 0, fixed: 0 }; }
+pub fn RefU16() -> TypeRef { return new TypeRef { tag: 7, handle: 0, generic: 0, fixed: 0 }; }
+pub fn RefU32() -> TypeRef { return new TypeRef { tag: 8, handle: 0, generic: 0, fixed: 0 }; }
+pub fn RefU64() -> TypeRef { return new TypeRef { tag: 9, handle: 0, generic: 0, fixed: 0 }; }
+pub fn RefF32() -> TypeRef { return new TypeRef { tag: 10, handle: 0, generic: 0, fixed: 0 }; }
+pub fn RefF64() -> TypeRef { return new TypeRef { tag: 11, handle: 0, generic: 0, fixed: 0 }; }
+pub fn RefHandle(handle: int64) -> TypeRef { return new TypeRef { tag: 12, handle: handle, generic: 0, fixed: 0 }; }
+pub fn RefGeneric(i: int64) -> TypeRef { return new TypeRef { tag: 13, handle: 0, generic: i, fixed: 0 }; }
+
+fn WriteTypeRef(w: wire.Buf, t: TypeRef) {
+    wire.PutU8(w, t.tag);
+    if (t.tag == 12) { wire.PutU32(w, t.handle); }
+    else if (t.tag == 13) { wire.PutU16(w, t.generic); }
+    else if (t.tag == 15) { wire.PutU32(w, t.fixed); }
+}
+
+fn ReadTypeRef(r: wire.Reader) -> TypeRef {
+    let tag = wire.GetU8(r);
+    if (tag == 12) { return new TypeRef { tag: 12, handle: wire.GetU32(r), generic: 0, fixed: 0 }; }
+    if (tag == 13) { return new TypeRef { tag: 13, handle: 0, generic: wire.GetU16(r), fixed: 0 }; }
+    if (tag == 15) {
+        let n = wire.GetU32(r);
+        return new TypeRef { tag: 15, handle: 0, generic: 0, fixed: n };
+    }
+    return new TypeRef { tag: tag, handle: 0, generic: 0, fixed: 0 };
+}
+
+// ---------------------------------------------------------------------------
+// ABI types (abi.rs encode_abi_type)
+// ---------------------------------------------------------------------------
+
+pub class AbiType {
+    tag: int64;      // 0 Void, 1 Scalar, 2 Ref, 3 Aggregate
+    scalar: int64;  // scalar tag when tag == 1
+    size: int64;
+    align: int64;
+}
+
+pub fn AbiVoid() -> AbiType { return new AbiType { tag: 0, scalar: 0, size: 0, align: 0 }; }
+pub fn AbiScalar(scalar: int64) -> AbiType { return new AbiType { tag: 1, scalar: scalar, size: 0, align: 0 }; }
+pub fn AbiRef() -> AbiType { return new AbiType { tag: 2, scalar: 0, size: 0, align: 0 }; }
+pub fn AbiAggregate(size: int64, align: int64) -> AbiType { return new AbiType { tag: 3, scalar: 0, size: size, align: align }; }
+
+pub let SCALAR_BOOL: int64 = 0;
+pub let SCALAR_I8: int64 = 1;
+pub let SCALAR_I16: int64 = 2;
+pub let SCALAR_I32: int64 = 3;
+pub let SCALAR_I64: int64 = 4;
+pub let SCALAR_U8: int64 = 5;
+pub let SCALAR_U16: int64 = 6;
+pub let SCALAR_U32: int64 = 7;
+pub let SCALAR_U64: int64 = 8;
+pub let SCALAR_F32: int64 = 9;
+pub let SCALAR_F64: int64 = 10;
+
+fn WriteAbiType(w: wire.Buf, t: AbiType) {
+    wire.PutU8(w, t.tag);
+    if (t.tag == 1) { wire.PutU8(w, t.scalar); }
+    else if (t.tag == 3) {
+        wire.PutU32(w, t.size);
+        wire.PutU32(w, t.align);
+    }
+}
+
+fn ReadAbiType(r: wire.Reader) -> AbiType {
+    let tag = wire.GetU8(r);
+    if (tag == 1) { return new AbiType { tag: 1, scalar: wire.GetU8(r), size: 0, align: 0 }; }
+    if (tag == 3) {
+        let size = wire.GetU32(r);
+        let align = wire.GetU32(r);
+        return new AbiType { tag: 3, scalar: 0, size: size, align: align };
+    }
+    return new AbiType { tag: tag, scalar: 0, size: 0, align: 0 };
+}
+
+// ---------------------------------------------------------------------------
+// mirror records
+// ---------------------------------------------------------------------------
+
+pub class FieldDef {
+    name: string;
+    ty: TypeRef;
+    offset: int64;
+    size: int64;
+}
+
+pub class TypeDef {
+    id: int64;
+    name: string;
+    kind: int64;
+    scalar: int64;
+    generic_params: int64;
+    fields: List<FieldDef>;
+    interfaces: List<int64>;
+    size_bytes: int64;
+    align_bytes: int64;
+    ref_offsets: List<int64>;
+    layout_hash: string;
+}
+
+pub class MethodDef {
+    handle: int64;
+    owner: int64;
+    name: string;
+    params: List<TypeRef>;
+    ret: TypeRef;
+    flags: int64;
+    has_code: bool;
+    unit: int64;
+    method: int64;
+    abi_params: List<AbiType>;
+    abi_ret: AbiType;
+    name_hash: int64;
+    sig_hash: int64;
+}
+
+pub class ExportEntry {
+    name: string;
+    kind: int64;
+    handle: int64;
+}
+
+pub class ImportReq {
+    image: int64;
+    owner: int64;
+    name_hash: int64;
+    sig_hash: int64;
+}
+
+pub class WangImage {
+    image_id: int64;
+    generation: int64;
+    abi_version: int64;
+    compiler_abi: int64;
+    types: List<TypeDef>;
+    methods: List<MethodDef>;
+    exports: List<ExportEntry>;
+    imports: List<ImportReq>;
+}
+
+pub fn NewImage(image_id: int64, generation: int64, compiler_abi: int64) -> WangImage {
+    return new WangImage {
+        image_id: image_id,
+        generation: generation,
+        abi_version: WY_ABI_VERSION,
+        compiler_abi: compiler_abi,
+        types: List.New(),
+        methods: List.New(),
+        exports: List.New(),
+        imports: List.New(),
+    };
+}
+
+// Canonical buffer behind layout_hash (image.rs::layout_hash).
+fn LayoutHashBuffer(name: string, kind: int64, scalar: int64, size: int64, align: int64, refs: List<int64>, fields: List<FieldDef>) -> List<int64> {
+    let w = wire.BufNew();
+    var magic: List<int64> = List.New();
+    var m: int64 = 0;
+    let tag = "wang.layout.v1";
+    while (m < tag.AsBytes().Len()) {
+        magic.Push(tag.AsBytes()[m]);
+        m += 1;
+    }
+    wire.PutBytes(w, magic);
+    wire.PutStr(w, name);
+    wire.PutU8(w, kind);
+    if (kind == KIND_ENUM) { wire.PutU8(w, scalar); }
+    wire.PutU32(w, size);
+    wire.PutU32(w, align);
+    wire.PutU32(w, refs.Len());
+    var i: int64 = 0;
+    while (i < refs.Len()) {
+        wire.PutU32(w, refs.Get(i as int32));
+        i += 1;
+    }
+    wire.PutU32(w, fields.Len());
+    var f: int64 = 0;
+    while (f < fields.Len()) {
+        let fd = fields.Get(f as int32);
+        wire.PutStr(w, fd.name);
+        WriteTypeRef(w, fd.ty);
+        wire.PutU32(w, fd.offset);
+        wire.PutU32(w, fd.size);
+        f += 1;
+    }
+    return w.bytes;
+}
+
+pub fn ComputeLayoutHash(name: string, kind: int64, scalar: int64, size: int64, align: int64, refs: List<int64>, fields: List<FieldDef>) -> string {
+    return digest.Sha256Hex(LayoutHashBuffer(name, kind, scalar, size, align, refs, fields));
+}
+
+pub fn AddType(img: WangImage, id: int64, name: string, kind: int64, scalar: int64, generic_params: int64, fields: List<FieldDef>, interfaces: List<int64>, size: int64, align: int64, refs: List<int64>) -> TypeDef {
+    let hash = ComputeLayoutHash(name, kind, scalar, size, align, refs, fields);
+    let t = new TypeDef {
+        id: id, name: name, kind: kind, scalar: scalar, generic_params: generic_params,
+        fields: fields, interfaces: interfaces, size_bytes: size, align_bytes: align,
+        ref_offsets: refs, layout_hash: hash,
+    };
+    img.types.Push(t);
+    return t;
+}
+
+fn AbiCanonical(params: List<AbiType>, ret: AbiType) -> List<int64> {
+    let w = wire.BufNew();
+    wire.PutU32(w, WY_ABI_VERSION);
+    wire.PutU32(w, params.Len());
+    var i: int64 = 0;
+    while (i < params.Len()) {
+        WriteAbiType(w, params.Get(i as int32));
+        i += 1;
+    }
+    WriteAbiType(w, ret);
+    return w.bytes;
+}
+
+pub fn AddMethod(img: WangImage, handle: int64, owner: int64, name: string, params: List<TypeRef>, ret: TypeRef, flags: int64, has_code: bool, unit: int64, method: int64, abi_params: List<AbiType>, abi_ret: AbiType) -> MethodDef {
+    let name_hash = digest.Fnv1a64(name);
+    let sig_hash = digest.DigestLeU64(digest.Sha256Hex(AbiCanonical(abi_params, abi_ret)));
+    let m = new MethodDef {
+        handle: handle, owner: owner, name: name, params: params, ret: ret,
+        flags: flags, has_code: has_code, unit: unit, method: method,
+        abi_params: abi_params, abi_ret: abi_ret, name_hash: name_hash, sig_hash: sig_hash,
+    };
+    img.methods.Push(m);
+    return m;
+}
+
+pub fn AddExport(img: WangImage, name: string, kind: int64, handle: int64) {
+    img.exports.Push(new ExportEntry { name: name, kind: kind, handle: handle });
+}
+
+pub fn AddImport(img: WangImage, image: int64, owner: int64, name_hash: int64, sig_hash: int64) {
+    img.imports.Push(new ImportReq { image: image, owner: owner, name_hash: name_hash, sig_hash: sig_hash });
+}
+
+// ---------------------------------------------------------------------------
+// validation (image.rs::WangImage::validate)
+// ---------------------------------------------------------------------------
+
+pub class ValidateResult {
+    ok: bool;
+    error: string;
+}
+
+fn VFail(msg: string) -> ValidateResult {
+    return new ValidateResult { ok: false, error: msg };
+}
+
+pub fn Validate(img: WangImage) -> ValidateResult {
+    if (img.abi_version != WY_ABI_VERSION) {
+        return VFail("abi version mismatch");
+    }
+    var i: int64 = 0;
+    while (i < img.types.Len()) {
+        let t = img.types.Get(i as int32);
+        var d: int64 = 0;
+        while (d < img.types.Len()) {
+            if (d != i && img.types.Get(d as int32).id == t.id) {
+                return VFail("duplicate type");
+            }
+            d += 1;
+        }
+        let expect = ComputeLayoutHash(t.name, t.kind, t.scalar, t.size_bytes, t.align_bytes, t.ref_offsets, t.fields);
+        if (expect != t.layout_hash) {
+            return VFail("layout hash mismatch");
+        }
+        var f: int64 = 0;
+        while (f < t.fields.Len()) {
+            let fd = t.fields.Get(f as int32);
+            if (fd.offset + fd.size > t.size_bytes) {
+                return VFail("field overflow");
+            }
+            f += 1;
+        }
+        i += 1;
+    }
+    var m: int64 = 0;
+    while (m < img.methods.Len()) {
+        let meth = img.methods.Get(m as int32);
+        var d: int64 = 0;
+        while (d < img.methods.Len()) {
+            if (d != m && img.methods.Get(d as int32).handle == meth.handle) {
+                return VFail("duplicate method");
+            }
+            d += 1;
+        }
+        var found: bool = false;
+        var t: int64 = 0;
+        while (t < img.types.Len()) {
+            if (img.types.Get(t as int32).id == meth.owner) { found = true; }
+            t += 1;
+        }
+        if (!found) { return VFail("method owner missing"); }
+        m += 1;
+    }
+    var e: int64 = 0;
+    while (e < img.exports.Len()) {
+        let ex = img.exports.Get(e as int32);
+        var found: bool = false;
+        if (ex.kind == EXPORT_TYPE) {
+            var t: int64 = 0;
+            while (t < img.types.Len()) {
+                if (img.types.Get(t as int32).id == ex.handle) { found = true; }
+                t += 1;
+            }
+        } else {
+            var x: int64 = 0;
+            while (x < img.methods.Len()) {
+                if (img.methods.Get(x as int32).handle == ex.handle) { found = true; }
+                x += 1;
+            }
+        }
+        if (!found) { return VFail("export missing"); }
+        e += 1;
+    }
+    return new ValidateResult { ok: true, error: "" };
+}
+
+// ---------------------------------------------------------------------------
+// wire encode / decode
+// ---------------------------------------------------------------------------
+
+fn PushMagic(w: wire.Buf, tag: string) {
+    var mi: int64 = 0;
+    while (mi < tag.AsBytes().Len()) {
+        w.bytes.Push(tag.AsBytes()[mi] % 256);
+        mi += 1;
+    }
+}
+
+pub fn Encode(img: WangImage) -> List<int64> {
+    let w = wire.BufNew();
+    PushMagic(w, "WANGMETA");
+    wire.PutU32(w, WANGMETA_VERSION);
+    wire.PutU32(w, img.abi_version);
+    wire.PutU32(w, img.image_id);
+    wire.PutU32(w, img.generation);
+    wire.PutU32(w, img.compiler_abi);
+
+    wire.PutU32(w, img.types.Len());
+    var i: int64 = 0;
+    while (i < img.types.Len()) {
+        let t = img.types.Get(i as int32);
+        wire.PutU32(w, t.id);
+        wire.PutStr(w, t.name);
+        wire.PutU8(w, t.kind);
+        if (t.kind == KIND_ENUM) { wire.PutU8(w, t.scalar); }
+        wire.PutU16(w, t.generic_params);
+        wire.PutU32(w, t.fields.Len());
+        var f: int64 = 0;
+        while (f < t.fields.Len()) {
+            let fd = t.fields.Get(f as int32);
+            wire.PutStr(w, fd.name);
+            WriteTypeRef(w, fd.ty);
+            wire.PutU32(w, fd.offset);
+            wire.PutU32(w, fd.size);
+            f += 1;
+        }
+        wire.PutU32(w, t.interfaces.Len());
+        var x: int64 = 0;
+        while (x < t.interfaces.Len()) {
+            wire.PutU32(w, t.interfaces.Get(x as int32));
+            x += 1;
+        }
+        wire.PutU32(w, t.size_bytes);
+        wire.PutU32(w, t.align_bytes);
+        wire.PutU32(w, t.ref_offsets.Len());
+        var r: int64 = 0;
+        while (r < t.ref_offsets.Len()) {
+            wire.PutU32(w, t.ref_offsets.Get(r as int32));
+            r += 1;
+        }
+        // layout_hash stored as 32 raw bytes; hex decode via host builtin.
+        let hx = Crypto.HexDecodeBytes(t.layout_hash);
+        var bi: int64 = 0;
+        while (bi < hx.Len()) {
+            w.bytes.Push(hx[bi] % 256);
+            bi += 1;
+        }
+        i += 1;
+    }
+
+    wire.PutU32(w, img.methods.Len());
+    var m: int64 = 0;
+    while (m < img.methods.Len()) {
+        let meth = img.methods.Get(m as int32);
+        wire.PutU32(w, meth.handle);
+        wire.PutU32(w, meth.owner);
+        wire.PutStr(w, meth.name);
+        wire.PutU32(w, meth.params.Len());
+        var p: int64 = 0;
+        while (p < meth.params.Len()) {
+            WriteTypeRef(w, meth.params.Get(p as int32));
+            p += 1;
+        }
+        WriteTypeRef(w, meth.ret);
+        wire.PutU32(w, meth.flags);
+        if (meth.has_code) {
+            wire.PutU8(w, 1);
+            wire.PutU32(w, meth.unit);
+            wire.PutU32(w, meth.method);
+        } else {
+            wire.PutU8(w, 0);
+        }
+        wire.PutU32(w, meth.abi_params.Len());
+        var a: int64 = 0;
+        while (a < meth.abi_params.Len()) {
+            WriteAbiType(w, meth.abi_params.Get(a as int32));
+            a += 1;
+        }
+        WriteAbiType(w, meth.abi_ret);
+        m += 1;
+    }
+
+    wire.PutU32(w, img.exports.Len());
+    var e: int64 = 0;
+    while (e < img.exports.Len()) {
+        let ex = img.exports.Get(e as int32);
+        wire.PutStr(w, ex.name);
+        wire.PutU8(w, ex.kind);
+        wire.PutU32(w, ex.handle);
+        e += 1;
+    }
+
+    wire.PutU32(w, img.imports.Len());
+    var im: int64 = 0;
+    while (im < img.imports.Len()) {
+        let ir = img.imports.Get(im as int32);
+        wire.PutU32(w, ir.image);
+        wire.PutU32(w, ir.owner);
+        wire.PutU64(w, ir.name_hash);
+        wire.PutU64(w, ir.sig_hash);
+        im += 1;
+    }
+    return w.bytes;
+}
+
+pub fn Decode(data: List<int64>) -> WangImage {
+    let r = wire.ReaderNew(data);
+    var magic: List<int64> = List.New();
+    var mi: int64 = 0;
+    let mg = "WANGMETA";
+    while (mi < 8) {
+        magic.Push(wire.GetU8(r));
+        mi += 1;
+    }
+    var m_ok: bool = r.ok && magic.Len() == 8;
+    var mx: int64 = 0;
+    while (mx < 8) {
+        if (magic.Get(mx as int32) != mg.AsBytes()[mx]) { m_ok = false; }
+        mx += 1;
+    }
+    if (!m_ok) { return NewImage(0, 0, 0); }
+    let version = wire.GetU32(r);
+    if (version != WANGMETA_VERSION) { return NewImage(0, 0, 0); }
+    let abi_version = wire.GetU32(r);
+    let image_id = wire.GetU32(r);
+    let generation = wire.GetU32(r);
+    let compiler_abi = wire.GetU32(r);
+    let img = NewImage(image_id, generation, compiler_abi);
+    img.abi_version = abi_version;
+
+    let type_count = wire.GetU32(r);
+    var i: int64 = 0;
+    while (i < type_count) {
+        let id = wire.GetU32(r);
+        let name = wire.GetStr(r);
+        let kind = wire.GetU8(r);
+        var scalar: int64 = 0;
+        if (kind == KIND_ENUM) { scalar = wire.GetU8(r); }
+        let generic_params = wire.GetU16(r);
+        let field_count = wire.GetU32(r);
+        var fields: List<FieldDef> = List.New();
+        var f: int64 = 0;
+        while (f < field_count) {
+            let fn_ = wire.GetStr(r);
+            let ty = ReadTypeRef(r);
+            let off = wire.GetU32(r);
+            let sz = wire.GetU32(r);
+            fields.Push(new FieldDef { name: fn_, ty: ty, offset: off, size: sz });
+            f += 1;
+        }
+        let iface_count = wire.GetU32(r);
+        var interfaces: List<int64> = List.New();
+        var x: int64 = 0;
+        while (x < iface_count) {
+            interfaces.Push(wire.GetU32(r));
+            x += 1;
+        }
+        let size_bytes = wire.GetU32(r);
+        let align_bytes = wire.GetU32(r);
+        let ref_count = wire.GetU32(r);
+        var refs: List<int64> = List.New();
+        var rr: int64 = 0;
+        while (rr < ref_count) {
+            refs.Push(wire.GetU32(r));
+            rr += 1;
+        }
+        let hash_bytes = wire.Take(r, 32);
+        let layout_hash = digest.BytesToHex(hash_bytes);
+        img.types.Push(new TypeDef {
+            id: id, name: name, kind: kind, scalar: scalar, generic_params: generic_params,
+            fields: fields, interfaces: interfaces, size_bytes: size_bytes,
+            align_bytes: align_bytes, ref_offsets: refs, layout_hash: layout_hash,
+        });
+        i += 1;
+    }
+
+    let method_count = wire.GetU32(r);
+    var m: int64 = 0;
+    while (m < method_count) {
+        let handle = wire.GetU32(r);
+        let owner = wire.GetU32(r);
+        let name = wire.GetStr(r);
+        let param_count = wire.GetU32(r);
+        var params: List<TypeRef> = List.New();
+        var p: int64 = 0;
+        while (p < param_count) {
+            params.Push(ReadTypeRef(r));
+            p += 1;
+        }
+        let ret = ReadTypeRef(r);
+        let flags = wire.GetU32(r);
+        let code_tag = wire.GetU8(r);
+        var has_code: bool = false;
+        var unit: int64 = 0;
+        var meth_idx: int64 = 0;
+        if (code_tag == 1) {
+            has_code = true;
+            unit = wire.GetU32(r);
+            meth_idx = wire.GetU32(r);
+        }
+        let abi_param_count = wire.GetU32(r);
+        var abi_params: List<AbiType> = List.New();
+        var a: int64 = 0;
+        while (a < abi_param_count) {
+            abi_params.Push(ReadAbiType(r));
+            a += 1;
+        }
+        let abi_ret = ReadAbiType(r);
+        let name_hash = digest.Fnv1a64(name);
+        let sig_hash = digest.DigestLeU64(digest.Sha256Hex(AbiCanonical(abi_params, abi_ret)));
+        img.methods.Push(new MethodDef {
+            handle: handle, owner: owner, name: name, params: params, ret: ret,
+            flags: flags, has_code: has_code, unit: unit, method: meth_idx,
+            abi_params: abi_params, abi_ret: abi_ret, name_hash: name_hash, sig_hash: sig_hash,
+        });
+        m += 1;
+    }
+
+    let export_count = wire.GetU32(r);
+    var e: int64 = 0;
+    while (e < export_count) {
+        let en = wire.GetStr(r);
+        let ek = wire.GetU8(r);
+        let eh = wire.GetU32(r);
+        img.exports.Push(new ExportEntry { name: en, kind: ek, handle: eh });
+        e += 1;
+    }
+
+    let import_count = wire.GetU32(r);
+    var im: int64 = 0;
+    while (im < import_count) {
+        let ii = wire.GetU32(r);
+        let io = wire.GetU32(r);
+        let inh = wire.GetU64(r);
+        let ish = wire.GetU64(r);
+        img.imports.Push(new ImportReq { image: ii, owner: io, name_hash: inh, sig_hash: ish });
+        im += 1;
+    }
+    return img;
+}
