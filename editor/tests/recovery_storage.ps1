@@ -20,20 +20,25 @@ try {
     $game="$root/game.settings.json"
     $original='{"format":"be.game/1","title":"Original","speed":1,"palette":0}'
     [IO.File]::WriteAllText($game,$original)
+    $post="$root/assets/post.json"
+    $originalPost='{"format": "be.post/1", "enabled": false, "brightness": 0, "contrast": 256, "saturation": 256, "vignette_strength": 0, "vignette_radius": 256, "bloom_threshold": 190, "bloom_strength": 0, "tonemap": false}' + "`n"
+    [IO.File]::WriteAllText($post,$originalPost)
     Copy-Item "$PSScriptRoot/headless/main.scene" "$root/assets/main.scene"
     $null=Invoke-BeProcess $wang @('build-bin','tests/RecoveryStorage.wang','--backend','native','--no-plugins','-o',"$out/bin") 180 -SlotWaitSeconds 30
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/local").FullName
     foreach($phase in 'checkpoint','stale','recover'){
         $expected=$original
-        if($phase -eq 'stale'){$expected=$original.Replace('Original','External')}
-        if($phase -ne 'checkpoint'){[IO.File]::WriteAllText($game,$expected)}
+        $expectedPost=$originalPost
+        if($phase -eq 'stale'){$expected=$original.Replace('Original','External');$expectedPost=$originalPost.Replace('"contrast": 256','"contrast": 128')}
+        if($phase -ne 'checkpoint'){[IO.File]::WriteAllText($game,$expected);[IO.File]::WriteAllText($post,$expectedPost)}
         $result=Invoke-BeProcess "$out/bin/BlackEngine-Editor.exe" @($root,$phase) 45 -SlotWaitSeconds 30
         if($phase -eq 'recover'){
             if($result -notcontains 'PASS'){throw 'Incomplete recovery'}
             $expected=$original.Replace('Original','第二版')
         }
         if([IO.File]::ReadAllText($game) -cne $expected){throw "Settings changed during $phase"}
+        if($phase -ne 'recover' -and [IO.File]::ReadAllText($post) -cne $expectedPost){throw "Asset settings changed during $phase"}
         if((Get-FileHash "$root/assets/main.scene").Hash -ne (Get-FileHash "$PSScriptRoot/headless/main.scene").Hash){throw 'Scene changed'}
     }
-    @{ok=$true;scope='recovery-storage';processes=3;documents=2} | ConvertTo-Json -Compress
+    @{ok=$true;scope='recovery-storage';processes=3;documents=2;settings=2} | ConvertTo-Json -Compress
 } finally {$env:LOCALAPPDATA=$old;Pop-Location;Close-BeRunCache $run}
