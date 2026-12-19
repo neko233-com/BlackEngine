@@ -1,0 +1,161 @@
+// Deterministic asset import queue: deduplicates pending work, skips unchanged
+// completed hashes, retries failures with a bounded budget, and invalidates
+// cached completions when the source content changes.
+pub class Job {
+    path:string;
+    hash:string;
+    state:string;
+    attempts:int64;
+    max_attempts:int64;
+    error:string;
+    revision:int64;
+}
+
+pub class Queue {
+    jobs:List<Job>;
+    revision:int64;
+    completed:int64;
+    skipped:int64;
+    retried:int64;
+    current:int64;
+}
+
+pub fn Queue()->Queue{
+    return new Queue{jobs:List.New(),revision:0,completed:0,skipped:0,retried:0,current:-1};
+}
+
+fn Find(q:Queue,path:string)->int64{
+    var i:int64=0;
+    while(i<q.jobs.Len()){
+        if(q.jobs.Get(i as int32).path==path){return i;}
+        i+=1;
+    }
+    return -1;
+}
+
+pub fn Enqueue(q:Queue,path:string,hash:string,max_attempts:int64)->bool{
+    if(path==""){return false;}
+    var budget=max_attempts;
+    if(budget<1){budget=1;}
+    let at=Find(q,path);
+    if(at<0){
+        let job=new Job{path:path,hash:hash,state:"pending",attempts:0,max_attempts:budget,error:"",revision:0};
+        q.jobs.Push(job);
+        return true;
+    }
+    let job=q.jobs.Get(at as int32);
+    if(job.state=="pending" || job.state=="running"){
+        // Coalesce duplicates while work is in flight; keep the newest content hash.
+        if(job.hash!=hash){job.hash=hash;job.revision+=1;}
+        return false;
+    }
+    if(job.state=="done" && job.hash==hash){
+        q.skipped+=1;
+        return false;
+    }
+    job.hash=hash;
+    job.attempts=0;
+    job.max_attempts=budget;
+    job.error="";
+    job.state="pending";
+    job.revision+=1;
+    q.revision+=1;
+    return true;
+}
+
+pub fn Next(q:Queue)->int64{
+    if(q.current>=0){return q.current;}
+    var i:int64=0;
+    while(i<q.jobs.Len()){
+        let job=q.jobs.Get(i as int32);
+        if(job.state=="pending"){
+            job.state="running";
+            job.attempts+=1;
+            q.current=i;
+            return i;
+        }
+        i+=1;
+    }
+    return -1;
+}
+
+pub fn Complete(q:Queue,index:int64)->bool{
+    if(index<0 || index>=q.jobs.Len()){return false;}
+    let job=q.jobs.Get(index as int32);
+    if(job.state!="running"){return false;}
+    job.state="done";
+    job.error="";
+    job.revision+=1;
+    q.completed+=1;
+    q.revision+=1;
+    if(q.current==index){q.current=-1;}
+    return true;
+}
+
+pub fn Fail(q:Queue,index:int64,error:string)->bool{
+    if(index<0 || index>=q.jobs.Len()){return false;}
+    let job=q.jobs.Get(index as int32);
+    if(job.state!="running"){return false;}
+    job.error=error;
+    if(job.attempts<job.max_attempts){
+        job.state="pending";
+        q.retried+=1;
+    }else{
+        job.state="failed";
+    }
+    q.revision+=1;
+    if(q.current==index){q.current=-1;}
+    return job.state=="pending";
+}
+
+pub fn Cancel(q:Queue,index:int64)->bool{
+    if(index<0 || index>=q.jobs.Len()){return false;}
+    let job=q.jobs.Get(index as int32);
+    if(job.state=="done"){return false;}
+    job.state="cancelled";
+    q.revision+=1;
+    if(q.current==index){q.current=-1;}
+    return true;
+}
+
+// Force a completed item back into the queue (for example after an importer
+// or dependency change). Returns false when the path is unknown or not done.
+pub fn Invalidate(q:Queue,path:string)->bool{
+    let at=Find(q,path);
+    if(at<0){return false;}
+    let job=q.jobs.Get(at as int32);
+    if(job.state!="done"){return false;}
+    job.state="pending";
+    job.attempts=0;
+    job.error="";
+    job.revision+=1;
+    q.revision+=1;
+    return true;
+}
+
+pub fn State(q:Queue,path:string)->string{
+    let at=Find(q,path);
+    if(at<0){return "";}
+    return q.jobs.Get(at as int32).state;
+}
+
+pub fn Job(q:Queue,path:string)->Job{
+    let at=Find(q,path);
+    if(at<0){return new Job{path:"",hash:"",state:"",attempts:0,max_attempts:0,error:"",revision:0};}
+    return q.jobs.Get(at as int32);
+}
+
+pub fn Count(q:Queue,state:string)->int64{
+    var n:int64=0;
+    var i:int64=0;
+    while(i<q.jobs.Len()){
+        if(q.jobs.Get(i as int32).state==state){n+=1;}
+        i+=1;
+    }
+    return n;
+}
+
+pub fn Reset(q:Queue){
+    q.jobs.Clear();
+    q.current=-1;
+}

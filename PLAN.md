@@ -80,3 +80,4 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 ## 2026-12-19 多线程逻辑车道基础
 - 实现 `src/runtime/Threading.wang`：Game/Render/RHI 三逻辑线程，solo/paired/split 拓扑，StartFrame→SubmitRender→SubmitRhi→EndFrame 统一协议，WebGL 三车道共用单一物理线程且对调用方透明；有界跨车道队列。
 - `tests/Threading.test.wang` VM 5/5、native 5/5；文档 `docs/threading.md`，`docs/architecture.md` 增加链接。当前是确定性单线程执行 + 车道契约，OS 线程绑定留给宿主后续接入。
+- 2026-12-19: 新增编辑器 `ImportQueue` 模块（去重在途、同哈希跳过、有限重试、取消、显式缓存失效），测试 VM/native 4/4；Writer 未接入全窗口 UI 压力，2.5 仍未关闭。
