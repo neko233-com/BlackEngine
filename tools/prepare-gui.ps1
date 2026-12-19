@@ -17,7 +17,7 @@ if(![IO.Directory]::Exists($slot)){
     $before=$env:PATH
     $run=New-BeRunCache
     try {
-        $env:PATH="$(Split-Path $git);$before"
+        $env:PATH="$(Split-Path $git)$([IO.Path]::PathSeparator)$before"
         # The probe has no build scripts, local dependencies or game sources.
         # Isolate --update so even a moved tag cannot rewrite the project lock.
         $app=$run.FullName

@@ -37,6 +37,10 @@ try {
         }
         if($result -match '\b[1-9]\d* (skipped|unsupported|failed)\b'){throw "Incomplete $mode suite: $result"}
     }
+    if(!$IsWindows){
+        [ordered]@{scope='shader2d';interpreter=2;native=2;pixels=0;gpu='unavailable-wgl';png='';ms=$watch.ElapsedMilliseconds} | ConvertTo-Json -Compress
+        return
+    }
     Set-Location $gallery
     $cache=New-BeRunCache
     $out=$cache.FullName

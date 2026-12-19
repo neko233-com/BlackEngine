@@ -49,11 +49,14 @@ function Get-BeGuiSlot($Pin) {
 }
 
 function Get-BeGuiGit {
-    foreach($cmd in Get-Command git.exe -All -CommandType Application){
-        $version = "$(& $cmd.Source --version)"
-        if($version -clike 'git version *' -or $version -clike 'git-next version *'){return $cmd.Source}
+    $names=if ($IsWindows) { @('git.exe') } else { @('git') }
+    foreach($name in $names){
+        foreach($cmd in (Get-Command $name -All -CommandType Application -ErrorAction SilentlyContinue)){
+            $version = "$(& $cmd.Source --version)"
+            if($version -clike 'git version *' -or $version -clike 'git-next version *'){return $cmd.Source}
+        }
     }
-    throw 'Git for Windows or git-next is required for the pinned GUI dependency.'
+    throw 'Git is required for the pinned GUI dependency.'
 }
 
 function Get-BeGuiRoot([string]$Editor="$PSScriptRoot/../editor") {
