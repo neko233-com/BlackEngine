@@ -69,3 +69,7 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 ## 2026-12-19 · PostSettings 资产草稿
 - `editor/src/PostSettings.wang`: `Checkpoint`/`DraftAvailable`/`RestoreDraft` 通过 `Recovery` 文本槽保存 `assets/post.json` 未保存修改，key `draft/asset/post.json`，baseline 绑定已保存文件 revision；`Open` 自动恢复，Workspace 900ms checkpoint 接入。
 - `wang check src/main.wang` ok: 178 modules / 3582 functions / 318 structs。
+
+## 2026-12-19 · 设备设置草稿
+- `PadEditor`: 手柄/键盘映射新增 guarded draft（`draft/device/gamepad`、`draft/device/keyboard/<flat>`），基线绑定已保存 revision，`Open` 自动恢复，`Reload` 清理草稿，Workspace 900ms checkpoint 接入。
+- 测试：`PadEditor.test.wang` 9/9、`PostSettings.test.wang` 8/8；`wang check src/main.wang` ok 178 modules / 3587 functions。
