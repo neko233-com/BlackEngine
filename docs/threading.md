@@ -41,4 +41,13 @@ without changing engine gameplay/render code.
 | Android / iOS | 同上 | paired（Render+RHI 合并） | `min(6, CPU×2) - 1`，最低 1 | 预留主/UI 线程，控制发热和核心占用 |
 | WebGL / WebGPU / wasm | 同上（协议不变） | solo（三车道共享唯一线程） | 1 | `PlanTasks/SplitChunks` 退化为串行单块 |
 
-`PlanTasks(profile, n)` 与 `SplitChunks(profile, total, min_chunk)` 输出 `workers/tasks/serial/chunk`，任何宿主都不能超过其 worker 预算；单线程/Web 宿主始终 `serial=true`、`workers=1`。测试：`tests/Threading.test.wang` VM/native 8/8。
+`PlanTasks(profile, n)` 与 `SplitChunks(profile, total, min_chunk)` 输出 `workers/tasks/serial/chunk`，任何宿主都不能超过其 worker 预算；单线程/Web 宿主始终 `serial=true`、`workers=1`。测试：`tests/Threading.test.wang`。
+
+## Linux x64 实测（2026-12-19）
+
+- VM（解释器）：`wang test tests/Threading.test.wang -q` → 8 passed, 0 failed。
+- native（`--native` 测试宿主编译出的 AOT 二进制）：`wang test tests/Threading.test.wang -q --native` → 8 passed, 0 failed, 0 unsupported。
+- 独立 AOT：`wang build-bin <driver> --backend native --no-plugins` 生成 Cranelift 可执行文件后直跑，profile/plan 断言全部通过。
+- `Detect()` 在本机返回 `os=linux arch=x86_64 target=x86_64-unknown-linux-gnu logical=4 mode=split max_workers=8 compute_workers=7`，与桌面档规则一致。
+
+未验证：真实 OS 线程绑定/优先级、移动与浏览器宿主的 `Thread.AvailableParallelism` 取值、跨进程线程竞争；本层只做逻辑车道与预算计算，不启动物理线程。
