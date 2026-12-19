@@ -1,0 +1,166 @@
+// BlackEngine logical thread lanes. Three logical lanes (Game / Render / RHI)
+// execute the same protocol on every target. The host chooses a topology:
+//   solo   - one physical thread owns all three lanes (WebGL/WebGPU/wasm)
+//   paired - Render and RHI share a physical thread (RHI merged into render)
+//   split  - Game, Render and RHI have distinct physical threads
+// Engine code only uses logical lanes and frame barriers, so it cannot tell
+// whether three physical threads or one are behind the API.
+@Version("1")
+
+pub fn Game()->int32{return 0;}
+pub fn Render()->int32{return 1;}
+pub fn Rhi()->int32{return 2;}
+pub fn LogicalCount()->int32{return 3;}
+
+pub fn Name(lane:int32)->string{
+    if(lane==0){return "game";}
+    if(lane==1){return "render";}
+    if(lane==2){return "rhi";}
+    return "invalid";
+}
+
+pub fn ModeAuto()->string{
+    let n=Thread.AvailableParallelism();
+    if(n<=1){return "solo";}
+    if(n==2){return "paired";}
+    return "split";
+}
+
+pub fn ValidMode(mode:string)->bool{
+    return mode=="solo" || mode=="paired" || mode=="split";
+}
+
+fn Resolve(mode:string)->string{
+    if(mode=="auto" || mode==""){return ModeAuto();}
+    if(ValidMode(mode)){return mode;}
+    return "solo";
+}
+
+pub fn ActualThreads(mode:string)->int32{
+    let m=Resolve(mode);
+    if(m=="split"){return 3;}
+    if(m=="paired"){return 2;}
+    return 1;
+}
+
+pub fn Physical(mode:string,lane:int32)->int32{
+    let m=Resolve(mode);
+    if(lane<0 || lane>=3){return -1;}
+    if(m=="split"){return lane;}
+    if(m=="paired"){
+        if(lane==0){return 0;}
+        return 1;
+    }
+    return 0;
+}
+
+pub fn Shares(mode:string,a:int32,b:int32)->bool{
+    if(a<0 || a>=3 || b<0 || b>=3){return false;}
+    return Physical(mode,a)==Physical(mode,b);
+}
+
+pub fn Concurrent(mode:string,a:int32,b:int32)->bool{
+    if(a<0 || a>=3 || b<0 || b>=3){return false;}
+    return !Shares(mode,a,b);
+}
+
+pub class State {
+    mode:string; actual:int32; lane:int32; physical:int32;
+    phase:int32; frame:int64; transitions:int64; rejected:int32;
+}
+
+// phase: 3 between frames, 0 game, 1 render, 2 rhi.
+pub fn New(mode:string)->State{
+    let m=Resolve(mode);
+    let p=Physical(m,0);
+    return new State{mode:m,actual:ActualThreads(m),lane:0,physical:p,phase:3,frame:0,transitions:0,rejected:0};
+}
+
+pub fn Active(s:State)->int32{return s.lane;}
+pub fn ActiveName(s:State)->string{return Name(s.lane);}
+pub fn ActivePhysical(s:State)->int32{return s.physical;}
+pub fn Mode(s:State)->string{return s.mode;}
+pub fn Actual(s:State)->int32{return s.actual;}
+pub fn Frame(s:State)->int64{return s.frame;}
+pub fn Transitions(s:State)->int64{return s.transitions;}
+pub fn Rejected(s:State)->int32{return s.rejected;}
+
+fn Accept(s:State,want:int32)->bool{
+    if(s.lane==want){return true;}
+    s.rejected+=1;
+    return false;
+}
+
+fn Move(s:State,next:int32){
+    s.lane=next;
+    s.physical=Physical(s.mode,next);
+    s.transitions+=1;
+}
+
+pub fn StartFrame(s:State)->bool{
+    if(!Accept(s,0) || s.phase!=3){return false;}
+    s.frame+=1;
+    s.phase=0;
+    return true;
+}
+
+pub fn SubmitRender(s:State)->bool{
+    if(!Accept(s,0) || s.phase!=0){return false;}
+    s.phase=1;
+    Move(s,1);
+    return true;
+}
+
+pub fn SubmitRhi(s:State)->bool{
+    if(!Accept(s,1) || s.phase!=1){return false;}
+    s.phase=2;
+    Move(s,2);
+    return true;
+}
+
+pub fn EndFrame(s:State)->bool{
+    if(!Accept(s,2) || s.phase!=2){return false;}
+    s.phase=3;
+    Move(s,0);
+    return true;
+}
+
+// Host-level lane switch when a platform drives lanes separately. A split or
+// paired host must still respect frame barriers; solo hosts call the same API.
+pub fn Enter(s:State,lane:int32)->bool{
+    if(lane<0 || lane>=3){s.rejected+=1;return false;}
+    Move(s,lane);
+    return true;
+}
+
+// Frame-boundary command queue. Producers enqueue from any lane; the target
+// lane drains a bounded batch at its safe point. Bounded capacity prevents a
+// slow lane from growing memory without limit.
+pub class Queue {
+    lane:int32; limit:int32; items:List<string>; dropped:int64;
+}
+pub fn QueueNew(lane:int32,limit:int32)->Queue{
+    let items:List<string> = List.New();
+    return new Queue{lane:lane,limit:limit,items:items,dropped:0};
+}
+pub fn QueueLane(q:Queue)->int32{return q.lane;}
+pub fn QueueLen(q:Queue)->int32{return q.items.Len();}
+pub fn QueueDropped(q:Queue)->int64{return q.dropped;}
+pub fn QueuePush(q:Queue,message:string)->bool{
+    if(q.limit<=0 || message==""){return false;}
+    if(q.items.Len()>=q.limit){q.dropped+=1;return false;}
+    q.items.Push(message);
+    return true;
+}
+pub fn QueueDrain(q:Queue,budget:int32)->List<string>{
+    let batch:List<string> = List.New();
+    if(budget<=0 || q.items.Len()==0){return batch;}
+    let take=(Math.Imin(budget,q.items.Len())) as int32;
+    var i:int32=0;
+    while(i<take){batch.Push(q.items.Get(i));i+=1;}
+    let remain:List<string> = List.New();
+    var j:int32=take;
+    while(j<q.items.Len()){remain.Push(q.items.Get(j));j+=1;}
+    q.items=remain;
+    return batch;
+}

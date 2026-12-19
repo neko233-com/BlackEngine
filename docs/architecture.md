@@ -76,3 +76,7 @@ BlackEngine 是 Wang 的第一个真实消费者，本轮反向推动了 8 处�
 - 输入设备层（键鼠/触摸/手柄统一事件泵）——当前事件是内存队列，未接宿主窗口
 - `.wanglib` 热更插件宿主接线（语言侧已具备 `hot var` 字段级迁移）
 - 编辑器可交互编辑（Inspector 只读、gizmo 不可拖拽、Play 不跑模拟，均为 `[planned]`）
+
+## Threading
+
+See [threading.md](threading.md): logical Game/Render/RHI lanes with solo/paired/split physical topologies and WebGL single-thread transparency.

@@ -77,3 +77,6 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 ## 2026-12-19 基础底层继续推进（Mac mini / 最新 Wang）
 - 官方库最新构建全量回归进行中：VM 27/27、native 27/27 通过（jobs=20），AOT 进行中。
 - BlackEngine 2.4：`RecoveryStorage.wang` 与 `recovery_storage.ps1` 扩展到资产设置（`assets/post.json`）与手柄设置（`gamepad.settings.json`）真实磁盘草稿的 checkpoint/stale/recover 验证；`wang check tests/RecoveryStorage.wang` 通过（65 modules / 1652 functions / 145 structs），`PostSettings.test.wang` 8/8、`PadEditor.test.wang` 9/9。
+## 2026-12-19 多线程逻辑车道基础
+- 实现 `src/runtime/Threading.wang`：Game/Render/RHI 三逻辑线程，solo/paired/split 拓扑，StartFrame→SubmitRender→SubmitRhi→EndFrame 统一协议，WebGL 三车道共用单一物理线程且对调用方透明；有界跨车道队列。
+- `tests/Threading.test.wang` VM 5/5、native 5/5；文档 `docs/threading.md`，`docs/architecture.md` 增加链接。当前是确定性单线程执行 + 车道契约，OS 线程绑定留给宿主后续接入。
