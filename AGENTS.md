@@ -8,6 +8,13 @@
 - **超快编译、并行与 SIMD**：优先并行构建（`WANG_BUILD_JOBS`）、Cranelift fast-compile 路径优化、SSE2/NEON/AVX2 等真实 SIMD；性能改动必须记录前后实测。
 - **100% 落地 PLAN 与最新引擎能力**，不保留 legacy 写法，不提前宣称完成。
 
+## 0.1 Wang 语言位置与混合 AOT 规范（2026-12-19）
+
+- **Wang 语言一定在兄弟目录 `../wang`**：不存在就浅克隆 `git clone --depth 1 https://github.com/neko233-com/wang.git ../wang`（官方库用 `../wang/scripts/sync-libraries.sh` 浅克隆同步）；禁止把语言源码复制或嵌入 BlackEngine。
+- **打包形态**：引擎/运行时走 Cranelift AOT native；玩法走 `wanglib/2`（完整 `wangmeta` 镜像 + WBC v1 字节码 + safepoint 栈图）由内嵌 WangVM 执行，规范见 `../wang/openspec/changes/wanglib-hybrid-aot/design.md` 与 `../wang/AGENTS.md §0.1`。
+- **边界**：热更只覆盖镜像 `exports` 的 WangLib 公共 API，不承诺任意引擎 native 方法可热更；跨边界引用只经 `HandleTable`；模型/玩法数据布局哈希变化必须拒绝迁移而不是静默冷启。
+- **持续开发节奏**：不写「强制一小时」。单轮执行不足 10 分钟就继续做到至少 10 分钟；多任务连续推进，不做一个就停；每项须有验收标准和收敛条件。
+
 ## 快速开发入口
 
 - 开工运行 `pwsh -NoProfile -File ./tools/be.ps1 dev`，仅同步私有 main 并按本地引擎改动选择测试。只同步用 `sync`。同步失败先看错误，不清理用户修改，不切分支。循环内不重复联网。
