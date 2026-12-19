@@ -8,15 +8,14 @@ if ($Id -ne 'demo2d') { return }
 $file = Join-Path $Stage 'src/Anime.wang'
 $text = [IO.File]::ReadAllText($file).Replace("`r`n","`n")
 $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text)))
-if ($hash -ne '298BD8F2AD4148B566F38E3B8DCD65B7739117D504AC45ECEF0F904C62E36749') {
+if ($hash -ne '3AA376EAF920BA1EA161C50216B7756DA37002DD42D09826DB595CF14C9EE26D') {
     throw 'Review the Demo2D PNG encoder before updating the template revision'
 }
 $text = $text.Replace('alpha.IndexOf(ch) + 97','alpha.IndexOf(ch) + 65')
-$text = $text.Replace('chan_r(f.rgb.Get(base as int32)) % 256','f.rgb.Get(base as int32)')
 foreach ($item in 'g1','b2') {
     $channel = $item[0]
     $offset = $item[1]
     $value = "f.rgb.Get((base + $offset) as int32)"
-    $text = $text.Replace("chan_$channel($value) % 256",$value)
+    $text = $text.Replace("Chan$($channel.ToString().ToUpper())($value) % 256",$value)
 }
 [IO.File]::WriteAllText($file,$text)
