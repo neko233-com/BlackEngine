@@ -83,3 +83,4 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - 2026-12-19: 新增编辑器 `ImportQueue` 模块（去重在途、同哈希跳过、有限重试、取消、显式缓存失效），测试 VM/native 4/4；Writer 未接入全窗口 UI 压力，2.5 仍未关闭。
 - 2026-12-19: Threading 新增跨平台 `Profile`/`Detect`/`PlanTasks`/`SplitChunks`：桌面按 CPU×2 上限 192 预留交互线程，Android/iOS 预留主线程并 paired、worker 上限 6，WebGL/wasm 强制 solo 单块串行；VM/native 8/8。
 - 2026-12-19: 编辑器新增 `AssetIndex`（增量差异、稳定分页/搜索、JSON 持久化、与 ImportQueue 联动），测试 VM/native 6/6；全窗口接入/压力仍待做。
+- 2026-12-19: `AssetIndex.Upsert` 插入改为二分找位，`ImportQueue` 增加 path→index Map 定位；新增 `AssetIndexStress.test.wang` 3000 项压力（首扫入队/全部完成/二次扫描 0 重排/12 页稳定分页/搜索精确 total/100 更新+100 删除/JSON 持久化往返+队列失效），VM/native 1/1，耗时由 VM 2m13s 降到 29s（native 2.2s）。Workspace 全窗口 UI 接入仍未关闭。

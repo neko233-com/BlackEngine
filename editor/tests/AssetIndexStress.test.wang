@@ -1,0 +1,76 @@
+import "../src/AssetIndex.wang" as index;
+import "../src/ImportQueue.wang" as work;
+@Version("1")
+
+fn Name(i:int64)->string{
+    var n=ToString(i);
+    while(n.Len()<4){n="0"+n;}
+    return "assets/chunk_"+n+".png";
+}
+
+@Test
+fn large_incremental_index_paging_roundtrip_and_queue_invalidation(){
+    let count:int64=3000;
+    let ix=index.New();
+    let q=work.Queue();
+    let scan:List<index.Entry> = List.New();
+    var i:int64=0;
+    while(i<count){
+        scan.Push(new index.Entry{path:Name(i),hash:"h"+ToString(i),size:100+i,stamp:i,kind:"texture"});
+        i+=1;
+    }
+    let d1=index.EnqueueChanged(q,ix,scan,1000,4);
+    AssertEq(d1.added,count);
+    AssertEq(index.Len(ix),count);
+    AssertEq(work.Count(q,"pending"),count);
+    // Complete queued jobs, then re-scan unchanged: no new work or revision bump.
+    var guard:int64=0;
+    while(guard<count){let n=work.Next(q);if(n<0){break;}work.Complete(q,n);guard+=1;}
+    let rev=index.Revision(ix);
+    let d2=index.EnqueueChanged(q,ix,scan,2000,4);
+    AssertEq(d2.unchanged,count);
+    AssertEq(index.Revision(ix),rev);
+    AssertEq(q.skipped,count);
+    // Iterate every page and check stable sorted order.
+    var off:int32=0;
+    var pages:int64=0;
+    var prev:string="";
+    while(off<count){
+        let p=index.PageOf(ix,off,257);
+        Assert(p.items.Len()>0);
+        var j:int32=0;
+        while(j<p.items.Len()){
+            let path=p.items.Get(j).path;
+            if(prev!=""){Assert(prev<path);}
+            prev=path;
+            j+=1;
+        }
+        off+=p.items.Len();
+        pages+=1;
+    }
+    AssertEq(pages,12);
+    let search=index.Search(ix,"chunk_29","texture",0,1000);
+    AssertEq(search.total,100);
+    // Mutate 100 files and remove 100; revision tracks each change and queue requeues changed only.
+    let scan2:List<index.Entry> = List.New();
+    i=100;
+    while(i<count){
+        var h="h"+ToString(i);
+        if(i<200){h="h2-"+ToString(i);}
+        scan2.Push(new index.Entry{path:Name(i),hash:h,size:100+i,stamp:i,kind:"texture"});
+        i+=1;
+    }
+    let d3=index.EnqueueChanged(q,ix,scan2,3000,4);
+    AssertEq(d3.updated,100);
+    AssertEq(d3.removed,100);
+    AssertEq(d3.unchanged,2800);
+    AssertEq(index.Len(ix),2900);
+    Assert(index.Revision(ix)>rev);
+    // Persist and reload; paging and lookup remain exact.
+    let encoded=index.Encode(ix);
+    let back=index.Decode(encoded);
+    AssertEq(index.Len(back),2900);
+    AssertEq(index.Get(back,"assets/chunk_0100.png").hash,"h2-100");
+    Assert(!index.Has(back,"assets/chunk_0000.png"));
+    AssertEq(index.PageOf(back,2899,10).items.Len(),1);
+}
