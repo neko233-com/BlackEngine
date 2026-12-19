@@ -66,3 +66,6 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 
 - 当前 `tools/pack-apk.wang.ps1` 产出的是 WebView 承载 wasm bundle 的可安装 APK（BE 自有包名/标签、启动自动运行），已真机验证；但这**不是**用户期望的“Unity 式原生游戏 APK”。
 - 目标路线：wang AOT 交叉编译 `aarch64-linux-android` 原生产物 + Android NDK 链接，BE 生成原生 Activity 壳直接加载 native library，不走 wasm/WebView。当前缺 NDK 交叉工具链 → `[blocked]`，待安装 Android NDK 后实做。
+## 2026-12-19 · PostSettings 资产草稿
+- `editor/src/PostSettings.wang`: `Checkpoint`/`DraftAvailable`/`RestoreDraft` 通过 `Recovery` 文本槽保存 `assets/post.json` 未保存修改，key `draft/asset/post.json`，baseline 绑定已保存文件 revision；`Open` 自动恢复，Workspace 900ms checkpoint 接入。
+- `wang check src/main.wang` ok: 178 modules / 3582 functions / 318 structs。
