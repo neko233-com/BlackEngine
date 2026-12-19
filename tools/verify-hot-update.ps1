@@ -12,6 +12,7 @@
       3. tools/test-bundle.ps1 (signed BE4 feed, rollout, resume, GC, HTTPS/HTTP)
       4. tools/test-project-signatures.ps1 (BEP1 domains, 95 rejection matrix)
       5. optional -IncludeLive: live game settings / live particle settings suites
+    6. optional -IncludeSchema: code-reload schema guards (layout-hash rejection, fw boundary)
 
     All child processes are hidden (no console window). Loopback only: 127.0.0.1.
     Report JSON is written to <OutDir>/hot-verify-report.json; raw server stdout/stderr
@@ -27,7 +28,11 @@
     Skip the named phase (useful while iterating on one layer).
 
 .PARAMETER IncludeLive
-    Also run test-live-game-settings.ps1 and test-live-particle-settings.ps1.
+    Also run test-live-game-settings.ps1 and test-particle-settings.ps1.
+
+.PARAMETER IncludeSchema
+    Also run test-reload-schema.ps1: layout/import/class fingerprint rejection
+    and the installed framework (fw) boundary guards for the code-reload lane.
 
 .PARAMETER KeepWork
     Keep the temporary work folder (feed, CA, caches) even on success.
@@ -41,6 +46,7 @@ param(
     [switch]$SkipBundleSuite,
     [switch]$SkipSignatureSuite,
     [switch]$IncludeLive,
+    [switch]$IncludeSchema,
     [switch]$KeepWork
 )
 $ErrorActionPreference = 'Stop'
@@ -177,15 +183,19 @@ try {
         Run-Step 'runtime-hot-reload-tests' {
             . "$PSScriptRoot/wang.ps1"
             $wang = Get-Wang
-            $testFile = @('tests/HotReload.test.wang', 'tests/hot_reload.test.wang') |
-                ForEach-Object { Join-Path $engineRoot $_ } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-            if (!$testFile) { throw 'HotReload test file not found under tests/' }
-            $global:LASTEXITCODE = 0
-            $out = & $wang test $testFile -j 1 --native 2>&1 | Out-String
-            if ($LASTEXITCODE -ne 0) { throw "wang test exited $LASTEXITCODE" }
-            $line = @($out -split "`r?`n" | Where-Object { $_ -match '\d+ passed' -and $_ -match '0 failed' } | Select-Object -Last 1)
-            if ($line.Count -eq 0) { throw "unexpected wang test result: $($out.Trim())" }
-            return $line[0].Trim()
+            $files = @('tests/HotReload.test.wang', 'tests/EditorHotReload.test.wang', 'tests/WanglibRuntime.test.wang', 'tests/hot_reload.test.wang') |
+                ForEach-Object { Join-Path $engineRoot $_ } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -Unique
+            if (!$files) { throw 'HotReload test file not found under tests/' }
+            $summary = @()
+            foreach ($testFile in $files) {
+                $global:LASTEXITCODE = 0
+                $out = & $wang test $testFile -j 1 --native 2>&1 | Out-String
+                if ($LASTEXITCODE -ne 0) { throw "wang test $(Split-Path -Leaf $testFile) exited $LASTEXITCODE" }
+                $line = @($out -split "`r?`n" | Where-Object { $_ -match '\d+ passed' -and $_ -match '0 failed' } | Select-Object -Last 1)
+                if ($line.Count -eq 0) { throw "unexpected wang test result: $($out.Trim())" }
+                $summary += (Split-Path -Leaf $testFile) + ': ' + $line[0].Trim()
+            }
+            return ($summary -join '; ')
         }
     }
 
@@ -331,7 +341,12 @@ try {
     # 5) optional live settings suites
     if ($IncludeLive) {
         Run-Step 'live-game-settings' { Run-Script "$PSScriptRoot/test-live-game-settings.ps1" | Out-Null; 'passed' }
-        Run-Step 'live-particle-settings' { Run-Script "$PSScriptRoot/test-live-particle-settings.ps1" | Out-Null; 'passed' }
+        Run-Step 'live-particle-settings' { Run-Script "$PSScriptRoot/test-particle-settings.ps1" | Out-Null; 'passed' }
+    }
+
+    # 6) optional code-reload schema guard (layout/import/class fingerprint rejection, fw boundary)
+    if ($IncludeSchema) {
+        Run-Step 'reload-schema-guards' { Run-Script "$PSScriptRoot/test-reload-schema.ps1" | Out-Null; 'passed' }
     }
 } catch {
     $script:failed = $true

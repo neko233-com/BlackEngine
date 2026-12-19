@@ -253,3 +253,15 @@ $be = "C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine"
 - **[planned] `docs/interface-lock.md` 登记**：本车道纯新增模块，没有改动任何已冻结签名；接口锁文件不属于本车道可写范围，未更新。若整合者决定冻结本节 API，需在同一次改动里补记。
 - **[blocked] 与 `src/scene/Prefab.wang` 的 AssetManager 句柄打通**：现有 prefab 模块走 refcount 句柄 + 磁盘读取；本车道资产表直接持有 `image.Image`。两者尚未桥接（本车道不修改既有模块）。
 - **[未验证] release AOT 构建产物**：当前只验证 debug 解释器与 `--native` 测试通道，未打 release 包实测长跑。
+
+## 10. wanglib/2 运行时边界（`src/runtime/WanglibRuntime.wang`）
+
+代码热更车道的引擎侧闭环（语言侧 `packages/wanglib` 切片）：接收解码后的 `Lib2Image` 候选 → 按 ABI / 代数 / 布局历史判定兼容 → 只把导出白名单内、带 `HOT_UPDATABLE` 标记的方法绑进新代数 MethodTable，旧代数保留给旧帧；跨边界引用走每代数独立的 HandleTable。引擎侧不内嵌 WangVM，也不发 Cranelift WyABI 入口（未落地）。
+
+边界规则（AGENTS §0.1）：
+
+- 热更只覆盖镜像 `exports` 的 WangLib 公共 API；未导出或未标记热更的方法不绑入新代数。
+- 代数必须严格递增；回退代数直接拒绝，旧模块继续服务。
+- 旧类型的 id / 名字 / `layout_hash` 必须一致；字段名 / 偏移 / 大小 / 类型变化导致布局哈希不一致时拒绝迁移，不静默冷启。
+
+验证记录（Linux x64 VM / pwsh 7.7.1 / wang release，2026-12-19）：`tests/WanglibRuntime.test.wang` 5 用例，VM 与 `--native` 通道均 5/5 通过——首装落代数 1、兼容二代重绑、代数回退拒绝并保留旧代数、布局哈希不一致拒绝并保留旧代数、HandleTable 存取回环。`tools/verify-hot-update.ps1` 的 runtime 阶段同时跑 `HotReload` / `EditorHotReload` / `WanglibRuntime` 三套 `.test.wang`（`--native`）。

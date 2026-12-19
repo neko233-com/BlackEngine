@@ -66,7 +66,7 @@ $Project=(Get-Item -LiteralPath $Project -Force).FullName
 if (!(Uses-Framework "$Project/wang.toml")) {return}
 $source="$Project/$vendor"
 $package=$utf.GetString((Read-Local "$source/wang.toml" 4MB))
-if ($package -cnotmatch '\A(?:\uFEFF)?\s*\[package\]\s+name\s*=\s*"Framework233-BlackEngine"\s+version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"\s+entry\s*=\s*"src/lib\.wang"\s*\z') {
+if ($package -cnotmatch '\A(?:\uFEFF)?\s*\[package\]\s+name\s*=\s*"Framework233-BlackEngine"\s+version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"\s+entry\s*=\s*"src/Lib\.wang"\s*\z') {
     throw 'Expected a hook-free, dependency-free Framework233-BlackEngine package'
 }
 $version=$Matches[1]
