@@ -164,3 +164,104 @@ pub fn QueueDrain(q:Queue,budget:int32)->List<string>{
     q.items=remain;
     return batch;
 }
+
+// Host capability profile. Logical lanes stay identical, while the physical
+// plan adapts to desktop, mobile and browser targets:
+//   web/wasm   : one physical worker, all lanes share it (WebGL/WebGPU rules)
+//   android/iOS: reserve the UI/main thread, keep Render+RHI paired, cap workers
+//   desktop    : scale compute workers up to min(192, CPU*2), reserve one lane
+pub class Profile {
+    os:string; arch:string; target:string;
+    logical:int32; memory_bytes:int64;
+    web:bool; mobile:bool;
+    mode:string; actual_threads:int32;
+    max_workers:int32; compute_workers:int32;
+    reserve_main:bool;
+}
+
+fn ResolveMode(logical:int32,web:bool,mobile:bool)->string{
+    if(web || logical<=1){return "solo";}
+    if(mobile){return "paired";}
+    if(logical==2){return "paired";}
+    return "split";
+}
+
+// Pure profile builder so tests and hosts can exercise every platform tier
+// without needing that hardware.
+pub fn Create(os:string,arch:string,target:string,logical:int32,memory_bytes:int64)->Profile{
+    let lo=target.ToLower();
+    let web=os.ToLower()=="web" || lo.Contains("wasm") || lo.Contains("emscripten") || lo.Contains("webgl");
+    let mobile=os.ToLower()=="android" || os.ToLower()=="ios" || lo.Contains("android") || lo.Contains("apple-ios") || lo.Contains("iphoneos");
+    var cpus=logical;
+    if(cpus<1){cpus=1;}
+    var limit=cpus*2;
+    if(limit>192){limit=192;}
+    var max_workers=limit;
+    var compute=max_workers;
+    var reserve=false;
+    if(web){
+        cpus=1;
+        max_workers=1;
+        compute=1;
+        reserve=false;
+    }else if(mobile){
+        reserve=true;
+        max_workers=Math.Imin(6,limit) as int32;
+        compute=max_workers-1;
+        if(compute<1){compute=1;}
+    }else{
+        reserve=true;
+        compute=max_workers-1;
+        if(compute<1){compute=1;}
+    }
+    let mode=ResolveMode(cpus,web,mobile);
+    let actual=ActualThreads(mode);
+    return new Profile{
+        os:os,arch:arch,target:target,logical:cpus,memory_bytes:memory_bytes,
+        web:web,mobile:mobile,mode:mode,actual_threads:actual,
+        max_workers:max_workers,compute_workers:compute,reserve_main:reserve
+    };
+}
+
+pub fn Detect()->Profile{
+    let platform=Runtime.Platform();
+    let cpu=Runtime.Cpu();
+    let mem=Runtime.Memory();
+    let os=Json.AsString(Json.Get(platform,"os"));
+    let arch=Json.AsString(Json.Get(platform,"arch"));
+    let target=Json.AsString(Json.Get(platform,"target"));
+    let logical=Json.AsI64(Json.Get(cpu,"logical_cores")) as int32;
+    let mem_bytes=Json.AsI64(Json.Get(mem,"total_bytes"));
+    return Create(os,arch,target,logical,mem_bytes);
+}
+
+pub fn IsWeb(p:Profile)->bool{return p.web;}
+pub fn IsMobile(p:Profile)->bool{return p.mobile;}
+pub fn ModeFor(p:Profile)->string{return p.mode;}
+pub fn Workers(p:Profile)->int32{return p.max_workers;}
+pub fn ComputeWorkers(p:Profile)->int32{return p.compute_workers;}
+pub fn CanParallel(p:Profile)->bool{return p.compute_workers>1;}
+
+// Parallel-for plan: never launch more tasks than workers, and on single-thread
+// hosts return one serial chunk covering the whole range.
+pub class Plan {
+    workers:int32; tasks:int32; serial:bool; chunk:int32;
+}
+pub fn PlanTasks(p:Profile,tasks:int32)->Plan{
+    var n=tasks;
+    if(n<0){n=0;}
+    if(!CanParallel(p) || n<=1){return new Plan{workers:1,tasks:n,serial:true,chunk:n};}
+    let workers=Math.Imin(p.compute_workers,n) as int32;
+    return new Plan{workers:workers,tasks:n,serial:false,chunk:1};
+}
+
+pub fn SplitChunks(p:Profile,total:int32,min_chunk:int32)->Plan{
+    var n=total;
+    if(n<0){n=0;}
+    var mc=min_chunk;
+    if(mc<1){mc=1;}
+    if(!CanParallel(p) || n<=mc){return new Plan{workers:1,tasks:n,serial:true,chunk:n};}
+    var workers=Math.Imin(p.compute_workers,(n+mc-1)/mc) as int32;
+    var chunk=(n+workers-1)/workers;
+    return new Plan{workers:workers,tasks:n,serial:false,chunk:chunk as int32};
+}

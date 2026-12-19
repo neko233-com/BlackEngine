@@ -30,3 +30,15 @@ frame-boundary mailbox for cross-lane commands; overflow increments `Dropped`.
 This layer establishes the logical lane/barrier contract and deterministic single
 thread execution. Native hosts can bind each physical lane to an OS thread later
 without changing engine gameplay/render code.
+
+## 平台能力与并行预算
+
+`Threading.Create(os, arch, target, logical, memory_bytes)` 生成纯数据 `Profile`；`Threading.Detect()` 从 `Runtime.Platform/Cpu/Memory` 探测。
+
+| 平台 | 逻辑车道 | 物理线程 | 计算 worker | 说明 |
+|---|---|---|---|---|
+| 桌面（Windows/macOS/Linux） | Game/Render/RHI | split（≥3 核）/ paired（2 核）/ solo（1 核） | `min(192, CPU×2) - 1`，预留 1 个交互线程 | 计算任务按 worker 上限切分 |
+| Android / iOS | 同上 | paired（Render+RHI 合并） | `min(6, CPU×2) - 1`，最低 1 | 预留主/UI 线程，控制发热和核心占用 |
+| WebGL / WebGPU / wasm | 同上（协议不变） | solo（三车道共享唯一线程） | 1 | `PlanTasks/SplitChunks` 退化为串行单块 |
+
+`PlanTasks(profile, n)` 与 `SplitChunks(profile, total, min_chunk)` 输出 `workers/tasks/serial/chunk`，任何宿主都不能超过其 worker 预算；单线程/Web 宿主始终 `serial=true`、`workers=1`。测试：`tests/Threading.test.wang` VM/native 8/8。
