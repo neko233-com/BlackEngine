@@ -1,6 +1,6 @@
 # 2D 精灵着色器
 
-[shader2d](../packages/shader2d/src/Shader2d.wang) 提供描边、受击闪色、溶解、乘色和透明度，可在同一次精灵绘制中组合。适用于 Wang 程序已有的 `gui.Ui` 窗口与 `gui.Texture` 图集。实测 Windows x64、WGL 与 macOS arm64（Apple M4）、OpenGL 和 GLSL 1.20，使用 wang-gui v0.3.2；Linux 宿主已实现但未在实机运行。未接入游戏玩家、D3D12、WebGPU 或移动端后端。
+[shader2d](../packages/shader2d/src/Shader2d.wang) 提供描边、受击闪色、溶解、乘色和透明度，可在同一次精灵绘制中组合。适用于 Wang 程序已有的 `gui.Ui` 窗口与 `gui.Texture` 图集。实测 Windows x64（WGL）、macOS arm64（Apple M4 / OpenGL）与 Linux x64（X11 / llvmpipe），使用 wang-gui v0.3.3，GLSL 1.20。未接入游戏玩家、D3D12、WebGPU 或移动端后端。
 
 ## 查看效果
 
@@ -11,7 +11,7 @@ pwsh -NoProfile -File ./tools/test-shader2d.ps1
 pwsh -NoProfile -File ./tools/test-shader2d.ps1 -Outline 2 -Flash 132 -Dissolve 72
 ```
 
-脚本运行两项单元测试的解释器和 native 版本，再按当前主机平台检查锁定的 wang-gui 是否有对应原生后端：有后端时以独立消费者身份编译[示例](../packages/shader2d/examples/gallery/src/main.wang)，在真实窗口绘制[参考图集](../assets/sprites.png)，第一帧取 16 个固定像素，检查图集边界、透明区域、描边、闪色、溶解的三个区间、混合、原点与裁剪、后续普通绘制；第二帧按命令行参数显示四组对照，并覆盖 `build/shots/shader2d-probe.png` 和 `build/shots/shader2d.png`。当前 wang-gui 锁定版在 Windows（WGL）与 macOS arm64（Cocoa/NSOpenGL）实机验证通过；Linux 宿主已实现但尚未实机运行。无对应宿主后端的主机会跳过 GPU 像素阶段，仍执行 2+2 单元测试并输出 `platform` 与 `gpu=unavailable` 原因；传入 `-RequireGpu` 可在无后端主机上直接失败。
+脚本运行两项单元测试的解释器和 native 版本，再按当前主机平台检查锁定的 wang-gui 是否有对应原生后端：有后端时以独立消费者身份编译[示例](../packages/shader2d/examples/gallery/src/main.wang)，在真实窗口绘制[参考图集](../assets/sprites.png)，第一帧取 16 个固定像素，检查图集边界、透明区域、描边、闪色、溶解的三个区间、混合、原点与裁剪、后续普通绘制；第二帧按命令行参数显示四组对照，并覆盖 `build/shots/shader2d-probe.png` 和 `build/shots/shader2d.png`。当前 wang-gui 锁定版在 Windows（WGL）、macOS arm64（Cocoa/NSOpenGL）与 Linux x64（X11/GLX）实机验证通过。无对应宿主后端的主机会跳过 GPU 像素阶段，仍执行 2+2 单元测试并输出 `platform` 与 `gpu=unavailable` 原因；传入 `-RequireGpu` 可在无后端主机上直接失败。
 
 ## 接入其他 Wang 工程
 

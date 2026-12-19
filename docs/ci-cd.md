@@ -1,7 +1,7 @@
 # CI/CD（Jenkins 多平台 × 多环境）
 
 > 口径：仓库**不**使用 GitHub Actions；流水线全部走 Jenkins（Pipeline script from SCM），但实际命令只写在 `ci/blackengine-ci.ps1`，Groovy 只做检出、环境选择、参数转发、归档与调度。
-> 状态：`ci/blackengine-ci.ps1`、`ci/test-ci.ps1` 已在 Windows（pwsh 7.6.4）与 macOS arm64（pwsh 7.7.1）实跑通过（平台默认 `auto`，由 `scripts/platform.ps1` 解析当前主机）；`tools/verify-hot-update.ps1` 在 macOS arm64 实跑 4/4 通过（native 热更 13 passed、项目签名回环、BE4 套件、BEP1 95 拒绝矩阵）。Jenkinsfile 尚未在真实 Jenkins 控制器/agent 上实跑（下称 `[未实跑]`），只做了静态结构检查。
+> 状态：`ci/blackengine-ci.ps1`、`ci/test-ci.ps1` 已在 Windows（pwsh 7.6.4）、macOS arm64（pwsh 7.7.1）与 Linux x64（pwsh 7.7.1）实跑通过（平台默认 `auto`，由 `scripts/platform.ps1` 解析当前主机）；`tools/verify-hot-update.ps1` 在 macOS arm64 与 Linux x64 实跑 4/4 通过（native 热更 13 passed、项目签名回环、BE4 套件、BEP1 95 拒绝矩阵）。Jenkinsfile 尚未在真实 Jenkins 控制器/agent 上实跑（下称 `[未实跑]`），只做了静态结构检查。
 
 ## 1. 目录
 
@@ -89,8 +89,8 @@ pwsh -NoProfile -File ci\blackengine-ci.ps1 self-test
 pwsh -NoProfile -File ci\blackengine-ci.ps1 run -Stage smoke -ReportPath build\ci\test-smoke.json
 ```
 
-`ci/test-ci.ps1` 实测：33 passed, 0 failed（Windows / pwsh 7.6.4；macOS arm64 / pwsh 7.7.1）。
-`tools/verify-hot-update.ps1` 实测：4/4 passed（macOS arm64 / pwsh 7.7.1，2026-12-19）。
+`ci/test-ci.ps1` 实测：33 passed, 0 failed（Windows / pwsh 7.6.4；macOS arm64、Linux x64 / pwsh 7.7.1）。
+`tools/verify-hot-update.ps1` 实测：4/4 passed（macOS arm64、Linux x64 / pwsh 7.7.1，2026-12-19）。
 
 ## 7. 未验证清单（不勾选）
 
