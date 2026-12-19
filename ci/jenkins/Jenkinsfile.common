@@ -1,0 +1,87 @@
+// BlackEngine — 公共门禁流水线（Windows / Linux / macOS 通用，需 pwsh 7.5+）
+// 所有实际构建命令都在 ci/blackengine-ci.ps1，Groovy 只负责编排。
+pipeline {
+  agent { label "${params.AGENT_LABEL}" }
+  options {
+    disableConcurrentBuilds()
+    timeout(time: 90, unit: 'MINUTES')
+    skipDefaultCheckout(true)
+    buildDiscarder(logRotator(numToKeepStr: '40'))
+  }
+  parameters {
+    choice(name: 'DEPLOY_ENV', choices: ['dev', 'staging', 'prod'], description: '目标环境，透传 ci/blackengine-ci.ps1 -Env')
+    choice(name: 'STAGE', choices: ['all', 'check', 'test', 'visual', 'render', 'pack'], description: '执行阶段')
+    string(name: 'AGENT_LABEL', defaultValue: 'be-windows', description: 'Jenkins agent 标签')
+    string(name: 'PROJECT_DIR', defaultValue: '', description: '可选项目目录（相对仓库根）')
+    string(name: 'JOBS', defaultValue: '4', description: '测试并行度')
+    string(name: 'VERSION', defaultValue: '', description: '可选版本号（pack 阶段）')
+    booleanParam(name: 'SKIP_VISUAL', defaultValue: false, description: '跳过出图门禁')
+    booleanParam(name: 'FULL_VISUAL', defaultValue: false, description: '出图门禁补齐夹具')
+    string(name: 'GIT_COMMIT', defaultValue: '', description: '可选：检出后必须匹配的提交（空则用任务配置分支）')
+    booleanParam(name: 'CLEAN_WORKSPACE', defaultValue: false, description: '归档后清理工作区')
+  }
+  stages {
+    stage('host-check') {
+      steps {
+        script {
+          if (isUnix()) {
+            sh '''set -eu
+uname -sm
+command -v pwsh >/dev/null 2>&1 || { echo "pwsh 7.5+ required on PATH" >&2; exit 1; }
+pwsh -NoProfile -NonInteractive -Command '$v=[version]$PSVersionTable.PSVersion; Write-Host ("pwsh " + $v); if ($v -lt [version]"7.5") { Write-Error "pwsh >= 7.5 required"; exit 1 }'
+'''
+          } else {
+            bat '''pwsh -NoProfile -NonInteractive -Command "$v=[version]$PSVersionTable.PSVersion; Write-Host ('pwsh ' + $v); if ($v -lt [version]'7.5') { Write-Error 'pwsh >= 7.5 required'; exit 1 }"
+where pwsh
+'''
+          }
+        }
+      }
+    }
+    stage('checkout') {
+      steps {
+        checkout scm
+        script {
+          def commit = params.GIT_COMMIT?.trim()
+          if (commit) {
+            if (isUnix()) {
+              sh "git checkout --detach '${commit}' && test \"\$(git rev-parse HEAD)\" = '${commit}'"
+            } else {
+              bat "git checkout --detach ${commit} && for /f %%i in ('git rev-parse HEAD') do if not \"%%i\"==\"${commit}\" exit /b 1"
+            }
+          }
+          if (isUnix()) { sh 'git rev-parse HEAD && git rev-parse --abbrev-ref HEAD' }
+          else { bat 'git rev-parse HEAD && git rev-parse --abbrev-ref HEAD' }
+        }
+      }
+    }
+    stage('ci') {
+      steps {
+        script {
+          def args = ['run', '-Stage', params.STAGE, '-Env', params.DEPLOY_ENV, '-Jobs', params.JOBS]
+          if (params.PROJECT_DIR?.trim()) { args += ['-Project', params.PROJECT_DIR.trim()] }
+          if (params.VERSION?.trim()) { args += ['-Version', params.VERSION.trim()] }
+          if (params.SKIP_VISUAL) { args += '-SkipVisual' }
+          if (params.FULL_VISUAL) { args += '-FullVisual' }
+          def tokens = args.collect { it.toString().contains(' ') ? '"' + it.toString() + '"' : it.toString() }
+          if (isUnix()) {
+            sh "pwsh -NoProfile -NonInteractive -File ci/blackengine-ci.ps1 ${tokens.join(' ')}"
+          } else {
+            bat "pwsh -NoProfile -NonInteractive -File ci/blackengine-ci.ps1 ${tokens.join(' ')}"
+          }
+        }
+      }
+    }
+  }
+  post {
+    always {
+      archiveArtifacts artifacts: 'build/ci/**', fingerprint: true, allowEmptyArchive: true
+      script {
+        if (currentBuild.currentResult == 'FAILURE') {
+          echo "BlackEngine CI failed: env=${params.DEPLOY_ENV} stage=${params.STAGE} agent=${params.AGENT_LABEL}"
+        }
+        if (params.CLEAN_WORKSPACE) { cleanWs() }
+      }
+    }
+  }
+}

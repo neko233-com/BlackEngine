@@ -1,0 +1,88 @@
+#requires -Version 7.5
+# Offline checks for ci/blackengine-ci.ps1. Never runs a heavy build stage.
+param([string]$OutDir = 'build/ci/test')
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$ci = Join-Path $root 'ci/blackengine-ci.ps1'
+$pwsh = if ([Environment]::ProcessPath) { [Environment]::ProcessPath } else { (Get-Process -Id $PID).Path }
+$out = if ([IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $root $OutDir }
+New-Item -ItemType Directory -Path $out -Force | Out-Null
+
+$script:passed = 0
+$script:failed = 0
+function Check([string]$Name, [bool]$Condition, [string]$Detail = '') {
+    if ($Condition) { $script:passed++; Write-Host "PASS $Name" }
+    else { $script:failed++; Write-Host "FAIL $Name $Detail" }
+}
+function Invoke-Ci([string[]]$Arguments) {
+    $text = (& $pwsh -NoProfile -NonInteractive -File $ci @Arguments 2>&1 | Out-String)
+    return [pscustomobject]@{ ExitCode = $LASTEXITCODE; Text = $text }
+}
+function Invoke-Json([string[]]$Arguments) {
+    $r = Invoke-Ci $Arguments
+    $parsed = $null
+    try { $parsed = $r.Text | ConvertFrom-Json -Depth 12 } catch { }
+    return [pscustomobject]@{ ExitCode = $r.ExitCode; Text = $r.Text; Json = $parsed }
+}
+
+$r = Invoke-Json @('self-test')
+Check 'self-test exits 0' ($r.ExitCode -eq 0) $r.Text
+Check 'self-test ok' ($r.Json -and $r.Json.ok -eq $true) $r.Text
+Check 'self-test knew 17 stages' ($r.Json -and $r.Json.stages -eq 17)
+
+$r = Invoke-Json @('plan', '-Stage', 'windows-release', '-Project', 'build/garden', '-Version', '0.3.1', '-UpdateUrl', 'https://feed.invalid/', '-PublicKey', 'abcd', '-Env', 'staging')
+Check 'plan windows-release exits 0' ($r.ExitCode -eq 0) $r.Text
+$names = @($r.Json.steps | ForEach-Object name)
+Check 'windows-release has player + pack' (($names -join ',') -eq 'player-windows,pack-engine') ($names -join ',')
+$win = $r.Json.steps[0]
+Check 'windows stage carries project' ($win.arguments -contains 'build/garden')
+Check 'windows stage carries update url' ($win.arguments -contains 'https://feed.invalid/')
+Check 'windows stage carries public key' ($win.arguments -contains 'abcd')
+Check 'windows stage writes under ci artifacts' ($win.arguments -contains 'build/ci/artifacts/windows')
+Check 'pack stage carries version' ($r.Json.steps[1].arguments -contains '0.3.1')
+
+$r = Invoke-Json @('plan', '-Stage', 'all', '-Env', 'prod', '-Jobs', '6', '-SkipVisual')
+$names = @($r.Json.steps | ForEach-Object name)
+Check 'all expands to 4 stages' (($names -join ',') -eq 'environment,tests,visual-gallery,pack-engine') ($names -join ',')
+Check 'all test stage keeps jobs=6' ($r.Json.steps[1].arguments -contains '6')
+Check 'all test stage honors SkipVisual' ($r.Json.steps[1].arguments -contains '-SkipVisual')
+Check 'all visual stage skips fixtures' ($r.Json.steps[2].arguments -contains '-SkipFixtures')
+
+$r = Invoke-Json @('plan', '-Stage', 'visual', '-FullVisual')
+Check 'visual -FullVisual drops SkipFixtures' (-not ($r.Json.steps[0].arguments -contains '-SkipFixtures'))
+
+$r = Invoke-Json @('plan', '-Stage', 'windows-release', '-Env', 'staging')
+Check 'relative artifacts base stays inside workspace' ($r.Json.outDir -replace '\\', '/' -match '/BlackEngine/build/ci$')
+
+$smokeReport = Join-Path $out 'smoke-report.json'
+$r = Invoke-Json @('run', '-Stage', 'smoke', '-ReportPath', $smokeReport, '-Env', 'dev', '-Platform', 'windows')
+Check 'smoke run exits 0' ($r.ExitCode -eq 0) $r.Text
+Check 'smoke report exists' (Test-Path -LiteralPath $smokeReport)
+$rep = Get-Content -LiteralPath $smokeReport -Raw | ConvertFrom-Json -AsHashtable
+Check 'report status succeeded' ($rep.status -eq 'succeeded') "$($rep.status)"
+Check 'report env recorded' ($rep.env -eq 'dev')
+Check 'report platform recorded' ($rep.platform -eq 'windows')
+Check 'report has git commit' ([string]$rep.git.commit -match '^[0-9a-f]{40}$') "$($rep.git.commit)"
+Check 'report has one ok step' ($rep.steps.Count -eq 1 -and $rep.steps[0].status -eq 'ok' -and $rep.steps[0].exitCode -eq 0)
+Check 'report has host version' ($rep.host.pwsh -match '^\d+\.\d+')
+
+$dryReport = Join-Path $out 'pack-dry.json'
+$r = Invoke-Json @('run', '-Stage', 'pack', '-DryRun', '-Version', '9.9.9', '-ReportPath', $dryReport)
+Check 'dry-run exits 0' ($r.ExitCode -eq 0) $r.Text
+$rep = Get-Content -LiteralPath $dryReport -Raw | ConvertFrom-Json -AsHashtable
+Check 'dry-run report planned' ($rep.status -eq 'planned' -and $rep.steps[0].status -eq 'planned')
+Check 'dry-run did not build dist zip 9.9.9' (-not (Test-Path -LiteralPath (Join-Path $root 'dist/blackengine-9.9.9-windows-x64.zip')))
+
+$r = Invoke-Ci @('run', '-Stage', 'minigame')
+Check 'minigame without Project fails' ($r.ExitCode -ne 0) $r.Text
+Check 'minigame error explains Project' ($r.Text -match 'requires -Project')
+
+$r = Invoke-Ci @('plan', '-Stage', 'nope-stage')
+Check 'unknown stage fails' ($r.ExitCode -ne 0) $r.Text
+
+$r = Invoke-Json @('doctor')
+Check 'doctor reports host fields' ($r.ExitCode -eq 0 -and $r.Json.schema -eq 1 -and $r.Json.dispatcher -eq 'ci/blackengine-ci.ps1') $r.Text
+
+Write-Host "result: $script:passed passed, $script:failed failed"
+if ($script:failed -gt 0) { exit 1 }
+exit 0

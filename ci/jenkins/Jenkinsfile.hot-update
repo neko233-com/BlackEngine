@@ -1,0 +1,79 @@
+// BlackEngine — 热更本地全流程验证（tools/verify-hot-update.ps1）+ 多环境签名更新演练。
+// 不依赖任何线上服务：本地 HTTPS 回环、临时密钥、隔离缓存；产物与报告归档到 build/ci。
+pipeline {
+  agent { label "${params.AGENT_LABEL}" }
+  options {
+    disableConcurrentBuilds()
+    timeout(time: 60, unit: 'MINUTES')
+    skipDefaultCheckout(true)
+    buildDiscarder(logRotator(numToKeepStr: '30'))
+  }
+  parameters {
+    choice(name: 'HOT_STAGE', choices: ['hot', 'test', 'check'], description: 'hot=完整热更验证；test=引擎测试')
+    choice(name: 'DEPLOY_ENV', choices: ['dev', 'staging', 'prod'], description: '目标环境（记录到报告，隔离产物目录）')
+    string(name: 'AGENT_LABEL', defaultValue: 'be-windows', description: 'agent 标签')
+    string(name: 'PROJECT_DIR', defaultValue: '', description: '可选：指定项目做 signed update 演练（空则用内置夹具）')
+    string(name: 'JOBS', defaultValue: '4', description: 'test 阶段并行度')
+    booleanParam(name: 'SKIP_VISUAL', defaultValue: false, description: 'test 阶段跳过出图门禁')
+    string(name: 'GIT_COMMIT', defaultValue: '', description: '可选：检出后必须匹配的提交')
+    booleanParam(name: 'CLEAN_WORKSPACE', defaultValue: false, description: '归档后清理工作区')
+  }
+  stages {
+    stage('host-check') {
+      steps {
+        script {
+          if (isUnix()) {
+            sh '''set -eu
+uname -sm
+command -v pwsh >/dev/null 2>&1 || { echo "pwsh 7.5+ required on PATH" >&2; exit 1; }
+pwsh -NoProfile -NonInteractive -Command '$v=[version]$PSVersionTable.PSVersion; Write-Host ("pwsh " + $v); if ($v -lt [version]"7.5") { Write-Error "pwsh >= 7.5 required"; exit 1 }'
+command -v node >/dev/null 2>&1 || { echo "Node 22+ required for local HTTPS feed"; exit 1; }
+'''
+          } else {
+            bat '''pwsh -NoProfile -NonInteractive -Command "$v=[version]$PSVersionTable.PSVersion; Write-Host ('pwsh ' + $v); if (-not $IsWindows) { Write-Error 'Windows agent required'; exit 1 }; if ($v -lt [version]'7.5') { Write-Error 'pwsh >= 7.5 required'; exit 1 }"
+where node || (echo Node 22+ required for local HTTPS feed & exit /b 1)
+'''
+          }
+        }
+      }
+    }
+    stage('checkout') {
+      steps {
+        checkout scm
+        script {
+          def commit = params.GIT_COMMIT?.trim()
+          if (isUnix()) {
+            if (commit) { sh "git checkout --detach '${commit}' && test \"\$(git rev-parse HEAD)\" = '${commit}'" }
+            sh 'git rev-parse HEAD && git rev-parse --abbrev-ref HEAD'
+          } else {
+            if (commit) { bat "git checkout --detach ${commit} && for /f %%i in ('git rev-parse HEAD') do if not \"%%i\"==\"${commit}\" exit /b 1" }
+            bat 'git rev-parse HEAD && git rev-parse --abbrev-ref HEAD'
+          }
+        }
+      }
+    }
+    stage('ci') {
+      steps {
+        script {
+          def args = ['run', '-Stage', params.HOT_STAGE, '-Env', params.DEPLOY_ENV, '-Jobs', params.JOBS, '-OutDir', "build/ci/${params.DEPLOY_ENV}"]
+          if (params.PROJECT_DIR?.trim()) { args += ['-Project', params.PROJECT_DIR.trim()] }
+          if (params.SKIP_VISUAL) { args += '-SkipVisual' }
+          def tokens = args.collect { it.toString().contains(' ') ? '"' + it.toString() + '"' : it.toString() }
+          def line = "pwsh -NoProfile -NonInteractive -File ci/blackengine-ci.ps1 ${tokens.join(' ')}"
+          if (isUnix()) { sh line } else { bat line }
+        }
+      }
+    }
+  }
+  post {
+    always {
+      archiveArtifacts artifacts: 'build/ci/**', fingerprint: true, allowEmptyArchive: true
+      script {
+        if (currentBuild.currentResult == 'FAILURE') {
+          echo "BlackEngine hot-update failed: env=${params.DEPLOY_ENV} stage=${params.HOT_STAGE}"
+        }
+        if (params.CLEAN_WORKSPACE) { cleanWs() }
+      }
+    }
+  }
+}

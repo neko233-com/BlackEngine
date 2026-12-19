@@ -1,0 +1,97 @@
+// BlackEngine — iOS 源包 / 签名归档。ios* 阶段要求 macOS arm64 + pwsh 7.5+ + Xcode；
+// 设置 APPLE_TEAM_ID 后追加 tools/ios/archive.ps1（真机签名归档，必须由持有证书的 macOS 构建机执行）。
+pipeline {
+  agent { label "${params.AGENT_LABEL}" }
+  options {
+    disableConcurrentBuilds()
+    timeout(time: 180, unit: 'MINUTES')
+    skipDefaultCheckout(true)
+    buildDiscarder(logRotator(numToKeepStr: '40'))
+  }
+  parameters {
+    choice(name: 'IOS_STAGE', choices: ['ios-release', 'ios', 'test', 'pack-release', 'check'], description: 'iOS 阶段')
+    choice(name: 'DEPLOY_ENV', choices: ['dev', 'staging', 'prod'], description: '目标环境，透传 -Env')
+    string(name: 'AGENT_LABEL', defaultValue: 'be-macos-arm64', description: 'macOS arm64 agent 标签')
+    string(name: 'PROJECT_DIR', defaultValue: '', description: '可选项目目录')
+    string(name: 'VERSION', defaultValue: '', description: '可选版本号（pack 阶段）')
+    string(name: 'JOBS', defaultValue: '4', description: 'test 阶段并行度')
+    string(name: 'UPDATE_URL', defaultValue: '', description: '可选热更源 URL')
+    string(name: 'PUBLIC_KEY', defaultValue: '', description: '可选热更验签公钥')
+    string(name: 'APPLE_TEAM_ID', defaultValue: '', description: '可选：10 位 Apple Team ID；空则只出源包不签名归档')
+    string(name: 'IOS_EXPORT_OPTIONS_PLIST', defaultValue: '', description: '可选：ExportOptions.plist 相对仓库根路径')
+    booleanParam(name: 'SKIP_VISUAL', defaultValue: false, description: 'test 阶段跳过出图门禁')
+    string(name: 'GIT_COMMIT', defaultValue: '', description: '可选：检出后必须匹配的提交')
+    booleanParam(name: 'CLEAN_WORKSPACE', defaultValue: false, description: '归档后清理工作区')
+  }
+  stages {
+    stage('host-check') {
+      steps {
+        script {
+          sh '''set -eu
+sm="$(uname -sm)"
+echo "host: $sm"
+command -v pwsh >/dev/null 2>&1 || { echo "pwsh 7.5+ required on PATH" >&2; exit 1; }
+pwsh -NoProfile -NonInteractive -Command '$v=[version]$PSVersionTable.PSVersion; Write-Host ("pwsh " + $v); if ($v -lt [version]"7.5") { Write-Error "pwsh >= 7.5 required"; exit 1 }'
+case "''' + params.IOS_STAGE + '''" in
+  ios*)
+    if [ "$sm" != "Darwin arm64" ]; then echo "iOS packaging requires a macOS arm64 agent, got: $sm" >&2; exit 1; fi
+    for cmd in xcodebuild xcrun plutil; do command -v "$cmd" >/dev/null 2>&1 || { echo "Xcode tool missing: $cmd" >&2; exit 1; }; done
+    ;;
+esac
+'''
+        }
+      }
+    }
+    stage('checkout') {
+      steps {
+        checkout scm
+        script {
+          def commit = params.GIT_COMMIT?.trim()
+          if (commit) {
+            sh "git checkout --detach '${commit}' && test \"\$(git rev-parse HEAD)\" = '${commit}'"
+          }
+          sh 'git rev-parse HEAD && git rev-parse --abbrev-ref HEAD'
+        }
+      }
+    }
+    stage('ci') {
+      steps {
+        script {
+          def args = ['run', '-Stage', params.IOS_STAGE, '-Env', params.DEPLOY_ENV, '-Jobs', params.JOBS]
+          if (params.PROJECT_DIR?.trim()) { args += ['-Project', params.PROJECT_DIR.trim()] }
+          if (params.VERSION?.trim()) { args += ['-Version', params.VERSION.trim()] }
+          if (params.UPDATE_URL?.trim()) { args += ['-UpdateUrl', params.UPDATE_URL.trim()] }
+          if (params.PUBLIC_KEY?.trim()) { args += ['-PublicKey', params.PUBLIC_KEY.trim()] }
+          if (params.SKIP_VISUAL) { args += '-SkipVisual' }
+          def tokens = args.collect { it.toString().contains(' ') ? '"' + it.toString() + '"' : it.toString() }
+          sh "pwsh -NoProfile -NonInteractive -File ci/blackengine-ci.ps1 ${tokens.join(' ')}"
+        }
+      }
+    }
+    stage('signed-archive') {
+      when {
+        expression { params.APPLE_TEAM_ID != null && params.APPLE_TEAM_ID.trim() != '' && params.IOS_STAGE.startsWith('ios') }
+      }
+      steps {
+        script {
+          def team = params.APPLE_TEAM_ID.trim()
+          def plist = params.IOS_EXPORT_OPTIONS_PLIST?.trim()
+          def cmd = "pwsh -NoProfile -NonInteractive -File tools/ios/archive.ps1 -Team '${team}'"
+          if (plist) { cmd += " -ExportOptions '${plist}'" }
+          sh cmd
+        }
+      }
+    }
+  }
+  post {
+    always {
+      archiveArtifacts artifacts: 'build/ci/**, tools/ios/**/*.ipa, tools/ios/Payload/**', fingerprint: true, allowEmptyArchive: true
+      script {
+        if (currentBuild.currentResult == 'FAILURE') {
+          echo "BlackEngine iOS failed: env=${params.DEPLOY_ENV} stage=${params.IOS_STAGE}"
+        }
+        if (params.CLEAN_WORKSPACE) { cleanWs() }
+      }
+    }
+  }
+}

@@ -44,7 +44,9 @@
 - 仅 demos/BlackEngine-Demo2D 与 demos/BlackEngine-Demo3D 是独立一级 gitlink，禁止递归拉取和回写。模板从 templates/catalog.json 固定提交创建；维护预览、pin 和适配脚本后执行 tools/test-templates.ps1。不要把 demo 源码或旧 build 拷贝进引擎。新工程可移动，不依赖子模块。
 - [图标与尺寸](docs/creator.md)：源图 assets/branding/app.svg 或项目 assets/icon.svg。编辑源 SVG，不编辑 PNG / ICO。设备清单 templates/devices.json，非系统模拟器。PSD 先看 docs/psd.md；扩展字段先看 docs/inspector-library.md。
 
-## 命令（全部本地 PowerShell，无 CI、无 GitHub Actions）
+## 命令（本地 PowerShell；CI 走 Jenkins，无 GitHub Actions）
+
+- [CI/CD](docs/ci-cd.md)：统一入口 `ci/blackengine-ci.ps1`（`plan/run/doctor/self-test`），平台流水线在 `ci/jenkins/Jenkinsfile.*`。改动 CI 后跑 `pwsh -NoProfile -File ci/test-ci.ps1`；Jenkinsfile 未在真实 Jenkins 实跑前不得勾选验证项。
 
 ```powershell
 $be = ".\tools\be.ps1"

@@ -1,0 +1,76 @@
+// BlackEngine — Windows x64 Player（MSI + 源包 + 引擎包），agent 需 Windows + pwsh 7.5+
+pipeline {
+  agent { label "${params.AGENT_LABEL}" }
+  options {
+    disableConcurrentBuilds()
+    timeout(time: 120, unit: 'MINUTES')
+    skipDefaultCheckout(true)
+    buildDiscarder(logRotator(numToKeepStr: '40'))
+  }
+  parameters {
+    choice(name: 'WINDOWS_STAGE', choices: ['windows-release', 'windows', 'pack-release', 'test', 'all', 'check', 'visual', 'render'], description: 'Windows 阶段')
+    choice(name: 'DEPLOY_ENV', choices: ['dev', 'staging', 'prod'], description: '目标环境，透传 -Env')
+    string(name: 'AGENT_LABEL', defaultValue: 'be-windows', description: 'Windows agent 标签')
+    string(name: 'PROJECT_DIR', defaultValue: '', description: '可选项目目录（缺省打引擎默认场景）')
+    string(name: 'VERSION', defaultValue: '', description: '可选版本号（pack 阶段）')
+    string(name: 'JOBS', defaultValue: '4', description: '测试并行度')
+    string(name: 'UPDATE_URL', defaultValue: '', description: '可选热更源 URL（写入玩家）')
+    string(name: 'PUBLIC_KEY', defaultValue: '', description: '可选热更验签公钥（DER/base64）')
+    booleanParam(name: 'VERIFY_INSTALL', defaultValue: false, description: 'MSI 安装并卸载回读（需要本机可写 Program Files）')
+    booleanParam(name: 'SKIP_VISUAL', defaultValue: false, description: 'test 阶段跳过出图门禁')
+    booleanParam(name: 'FULL_VISUAL', defaultValue: false, description: 'test 阶段出图门禁补齐夹具')
+    string(name: 'GIT_COMMIT', defaultValue: '', description: '可选：检出后必须匹配的提交')
+    booleanParam(name: 'CLEAN_WORKSPACE', defaultValue: false, description: '归档后清理工作区')
+  }
+  stages {
+    stage('host-check') {
+      steps {
+        bat '''pwsh -NoProfile -NonInteractive -Command "$v=[version]$PSVersionTable.PSVersion; Write-Host ('pwsh ' + $v); if (-not $IsWindows) { Write-Error 'Windows agent required'; exit 1 }; if ($v -lt [version]'7.5') { Write-Error 'pwsh >= 7.5 required'; exit 1 }"
+'''
+      }
+    }
+    stage('checkout') {
+      steps {
+        checkout scm
+        script {
+          def commit = params.GIT_COMMIT?.trim()
+          if (commit) {
+            bat "git checkout --detach ${commit} && for /f %%i in ('git rev-parse HEAD') do if not \"%%i\"==\"${commit}\" exit /b 1"
+          }
+          bat 'git rev-parse HEAD && git rev-parse --abbrev-ref HEAD'
+        }
+      }
+    }
+    stage('ci') {
+      steps {
+        script {
+          def args = ['run', '-Stage', params.WINDOWS_STAGE, '-Env', params.DEPLOY_ENV, '-Jobs', params.JOBS]
+          if (params.PROJECT_DIR?.trim()) { args += ['-Project', params.PROJECT_DIR.trim()] }
+          if (params.VERSION?.trim()) { args += ['-Version', params.VERSION.trim()] }
+          if (params.UPDATE_URL?.trim()) { args += ['-UpdateUrl', params.UPDATE_URL.trim()] }
+          if (params.PUBLIC_KEY?.trim()) { args += ['-PublicKey', params.PUBLIC_KEY.trim()] }
+          if (params.SKIP_VISUAL) { args += '-SkipVisual' }
+          if (params.FULL_VISUAL) { args += '-FullVisual' }
+          def tokens = args.collect { it.toString().contains(' ') ? '"' + it.toString() + '"' : it.toString() }
+          def line = "pwsh -NoProfile -NonInteractive -File ci/blackengine-ci.ps1 ${tokens.join(' ')}"
+          if (params.VERIFY_INSTALL && (params.WINDOWS_STAGE == 'windows' || params.WINDOWS_STAGE == 'windows-release')) {
+            bat "set \"BE_VERIFY_INSTALL=1\" && ${line}"
+          } else {
+            bat line
+          }
+        }
+      }
+    }
+  }
+  post {
+    always {
+      archiveArtifacts artifacts: 'build/ci/**', fingerprint: true, allowEmptyArchive: true
+      script {
+        if (currentBuild.currentResult == 'FAILURE') {
+          echo "BlackEngine Windows failed: env=${params.DEPLOY_ENV} stage=${params.WINDOWS_STAGE}"
+        }
+        if (params.CLEAN_WORKSPACE) { cleanWs() }
+      }
+    }
+  }
+}
