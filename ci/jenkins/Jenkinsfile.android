@@ -1,0 +1,99 @@
+// BlackEngine — Android Player（APK / 可选 AAB），agent 需 Windows + pwsh 7.5+ + Android SDK/NDK + JDK
+// 发布签名：KEYSTORE_CREDENTIALS_ID 指向 Jenkins Secret file（keystore），KEY_ALIAS/KEY_ALIAS_CREDENTIALS_ID
+// 提供 key alias。注意 tools/pack-apk.wang.ps1 约定发布签名只能交互式终端输入口令（脚本不接收/不转发口令），
+// 因此无 TTY 的 CI agent 默认只产出开发证书包；正式签名请把 KEYSTORE_CREDENTIALS_ID 留空或改用带交互终端的构建机。
+pipeline {
+  agent { label "${params.AGENT_LABEL}" }
+  options {
+    disableConcurrentBuilds()
+    timeout(time: 180, unit: 'MINUTES')
+    skipDefaultCheckout(true)
+    buildDiscarder(logRotator(numToKeepStr: '40'))
+  }
+  parameters {
+    choice(name: 'ANDROID_STAGE', choices: ['android-release', 'android', 'test', 'check'], description: 'Android 阶段')
+    choice(name: 'DEPLOY_ENV', choices: ['dev', 'staging', 'prod'], description: '目标环境，透传 -Env')
+    string(name: 'AGENT_LABEL', defaultValue: 'be-android', description: 'Android 构建 agent 标签')
+    string(name: 'PROJECT_DIR', defaultValue: '', description: '可选项目目录')
+    string(name: 'VERSION', defaultValue: '', description: '可选版本号（pack 阶段）')
+    string(name: 'JOBS', defaultValue: '4', description: 'test 阶段并行度')
+    string(name: 'UPDATE_URL', defaultValue: '', description: '可选热更源 URL')
+    string(name: 'PUBLIC_KEY', defaultValue: '', description: '可选热更验签公钥')
+    booleanParam(name: 'APP_BUNDLE', defaultValue: false, description: '同时产出 AAB（需 bundletool）')
+    string(name: 'ANDROID_SDK', defaultValue: '', description: '可选：覆盖 ANDROID_HOME')
+    string(name: 'ANDROID_NDK', defaultValue: '', description: '可选：覆盖 ANDROID_NDK_HOME')
+    string(name: 'KEYSTORE_CREDENTIALS_ID', defaultValue: '', description: '可选：Jenkins Secret file 凭据 ID（release keystore）')
+    string(name: 'KEY_ALIAS', defaultValue: '', description: '可选：keystore key alias（非机密，配 KEYSTORE_CREDENTIALS_ID）')
+    string(name: 'KEY_ALIAS_CREDENTIALS_ID', defaultValue: '', description: '可选：Jenkins Secret text 凭据 ID（key alias，优先于 KEY_ALIAS）')
+    string(name: 'GIT_COMMIT', defaultValue: '', description: '可选：检出后必须匹配的提交')
+    booleanParam(name: 'CLEAN_WORKSPACE', defaultValue: false, description: '归档后清理工作区')
+  }
+  stages {
+    stage('host-check') {
+      steps {
+        bat '''pwsh -NoProfile -NonInteractive -Command "$v=[version]$PSVersionTable.PSVersion; Write-Host ('pwsh ' + $v); if (-not $IsWindows) { Write-Error 'Windows agent required for Android packer'; exit 1 }; if ($v -lt [version]'7.5') { Write-Error 'pwsh >= 7.5 required'; exit 1 }"
+'''
+      }
+    }
+    stage('checkout') {
+      steps {
+        checkout scm
+        script {
+          def commit = params.GIT_COMMIT?.trim()
+          if (commit) {
+            bat "git checkout --detach ${commit} && for /f %%i in ('git rev-parse HEAD') do if not \"%%i\"==\"${commit}\" exit /b 1"
+          }
+          bat 'git rev-parse HEAD && git rev-parse --abbrev-ref HEAD'
+        }
+      }
+    }
+    stage('ci') {
+      steps {
+        script {
+          def args = ['run', '-Stage', params.ANDROID_STAGE, '-Env', params.DEPLOY_ENV, '-Jobs', params.JOBS]
+          if (params.PROJECT_DIR?.trim()) { args += ['-Project', params.PROJECT_DIR.trim()] }
+          if (params.VERSION?.trim()) { args += ['-Version', params.VERSION.trim()] }
+          if (params.UPDATE_URL?.trim()) { args += ['-UpdateUrl', params.UPDATE_URL.trim()] }
+          if (params.PUBLIC_KEY?.trim()) { args += ['-PublicKey', params.PUBLIC_KEY.trim()] }
+          if (params.APP_BUNDLE) { args += '-AppBundle' }
+          def tokens = args.collect { it.toString().contains(' ') ? '"' + it.toString() + '"' : it.toString() }
+          def line = "pwsh -NoProfile -NonInteractive -File ci/blackengine-ci.ps1 ${tokens.join(' ')}"
+
+          def envPairs = []
+          if (params.ANDROID_SDK?.trim()) { envPairs += "ANDROID_HOME=${params.ANDROID_SDK.trim()}" }
+          if (params.ANDROID_NDK?.trim()) { envPairs += "ANDROID_NDK_HOME=${params.ANDROID_NDK.trim()}" }
+          if (params.KEY_ALIAS?.trim() && !params.KEY_ALIAS_CREDENTIALS_ID?.trim()) { envPairs += "BE_KEY_ALIAS=${params.KEY_ALIAS.trim()}" }
+
+          def bindings = []
+          if (params.KEYSTORE_CREDENTIALS_ID?.trim()) {
+            bindings += file(credentialsId: params.KEYSTORE_CREDENTIALS_ID.trim(), variable: 'BE_KEYSTORE')
+          }
+          if (params.KEY_ALIAS_CREDENTIALS_ID?.trim()) {
+            bindings += string(credentialsId: params.KEY_ALIAS_CREDENTIALS_ID.trim(), variable: 'BE_KEY_ALIAS')
+          }
+
+          if (bindings.size() > 0 && envPairs.size() > 0) {
+            withCredentials(bindings) { withEnv(envPairs) { bat line } }
+          } else if (bindings.size() > 0) {
+            withCredentials(bindings) { bat line }
+          } else if (envPairs.size() > 0) {
+            withEnv(envPairs) { bat line }
+          } else {
+            bat line
+          }
+        }
+      }
+    }
+  }
+  post {
+    always {
+      archiveArtifacts artifacts: 'build/ci/**', fingerprint: true, allowEmptyArchive: true
+      script {
+        if (currentBuild.currentResult == 'FAILURE') {
+          echo "BlackEngine Android failed: env=${params.DEPLOY_ENV} stage=${params.ANDROID_STAGE}"
+        }
+        if (params.CLEAN_WORKSPACE) { cleanWs() }
+      }
+    }
+  }
+}

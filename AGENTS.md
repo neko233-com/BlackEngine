@@ -66,7 +66,9 @@
 - 2D 和 3D 模板在 templates/sources，使用 templates/catalog.json 和 SHA-256 校验，在受管临时副本执行 tools/test-templates.ps1。不要初始化外部子模块。
 - [图标与尺寸](docs/creator.md)：源图 assets/branding/app.svg 或项目 assets/icon.svg。编辑源 SVG，不编辑 PNG / ICO。设备清单 templates/devices.json，非系统模拟器。PSD 先看 docs/psd.md；扩展字段先看 docs/inspector-library.md。
 
-## 命令（全部本地 PowerShell，无 CI、无 GitHub Actions）
+## 命令（本地 PowerShell + Jenkins 流水线，无 GitHub Actions）
+
+- CI/CD 入口是 `ci/blackengine-ci.ps1`（plan/run/doctor/self-test，阶段定义见 `docs/ci-cd.md`）与 `ci/jenkins/Jenkinsfile.*`（多平台 × dev/staging/prod 环境，`Jenkinsfile.release` 编排下游任务）；`ci/test-ci.ps1` 为 31 项静态/干跑断言。热更本地全流程验证用 `tools/verify-hot-update.ps1`。
 
 - Windows 工具和编辑器按[发行说明](docs/windows-release.md)默认只出免安装 ZIP，MSI 开关默认关闭。日常验证用 `pack plan`、`pack plan msi` 和 `tools/test-windows-release.ps1`，不创建发行包、不安装。游戏 Player 独立发布。
 - [Wang 素材库](docs/asset-library.md)、[UI 预设](docs/ui-presets.md)和[2D Shader](docs/shader2d.md)分别运行 tools/test-asset-library.ps1、tools/test-ui-presets.ps1 和 tools/test-shader2d.ps1。组合示例用 tools/preview-field-guide.ps1。资源导入不执行包代码，不向系统模板添加业务依赖。
