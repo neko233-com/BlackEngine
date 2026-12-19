@@ -81,7 +81,7 @@ Windows Studio 预览的功能状态见下表。运行时和其他平台以各�
 | PackageManager | `partial` | 清单 / 锁 / 同名冲突 / 路径 / clone 规格在 Wang 层落地；`os.exec` 隐藏窗口真 clone（`--depth 1 --branch <tag>`）+ `rev-parse HEAD` 回写锁、缓存复用、幂等、失败清目录，本地临时仓端到端测试全绿（`tests/PackageClone.test.wang` 2 用例）；禁 submodule；与 `wang.toml` 同名即报错。缺口：`Sys.Exec` 仅解释器宿主，AOT/wasm 未派生；native `Json.Remove` 点分嵌套删除未递归；缓存到 Plugins 落盘未做。见 `docs/package-manager.md` |
 | Build 面板 | `partial` | 面板与 CLI 共用 `build_plan()` / `build_run()`（`src/tools/BuildPlan.wang` + `src/editor/BuildPanel.wang`）；同参数两路径产物 SHA256 一致 `717d77c7865a331042c4cb28a3b29fd49b55cfb52b8a521bf291e6aba9c74f75`；旧面板本身不生成 web / wechat 包，独立导出分别走 `tools/player.ps1 web` 和 `tools/mini-game.ps1`，android / ios 后端 partial；真实 native 打包走默认 `wang build` / `build-bin` |
 | 设备模拟器 `be-simulator` | `planned` | 本轮承诺项，独立仓库，走 PackageManager 装 |
-| Agent 接口（MCP 工具面 / CLI / skills） | `partial` | MCP 形状 JSON-RPC 注册表 + 编辑器 5 工具 + `agent_cli` 适配器；8 测试（解释器 + native）；stdio/HTTP transport、resources/prompts/sampling `planned`。skills 走项目级 `.opencode/` |
+| Agent 接口（MCP 工具面 / CLI / skills） | `partial` | MCP 形状 JSON-RPC 注册表 + 编辑器 12 工具 + `agent_cli` 适配器；10 测试（解释器 + native）；stdio/HTTP transport、resources/prompts/sampling `planned`。skills 走项目级 `.opencode/` |
 | 分析器 / Profiler | `partial` | `benchmarks/Bench.wang` + 4 条不变式断言；帧级火焰图 `planned` |
 | 热更 CDN / 差量更新 | `partial` | [分块下载、复用和回滚](bundles.md)；公网生产 CDN 未验收 |
 | 托管运行时（CLR/Mono/IL2CPP 等价物） | `not-planned` | 全链路无托管运行时是硬约束；脚本层就是 Wang 本身 |
