@@ -1,5 +1,13 @@
 # AGENTS.md —— BlackEngine
 
+## 用户长期规范（2026-12-19）
+
+- **所有工具、小工具、脚本和代码全部用 Wang，不用 Python**；缺库先写 Wang 库再用。仅允许保留既有历史文件，不新增 `.py`。Shell 入口仍用 pwsh 7。
+- **官方模块全量拉取并迁移**：兄弟目录 `../wang/libraries` 的官方库必须拉齐，迁到最新 Wang 语法（PascalCase API、`@Test`、括号条件、`.test.wang`），并跑 VM / native / AOT 三模式全功能验证；不能只验一个数字输出。
+- **Kiri 容器验证等同真机验证**：Linux/Windows x86_64 经 Kiri（含 MinGW/Wine）跑通即按真机验证记账。
+- **超快编译、并行与 SIMD**：优先并行构建（`WANG_BUILD_JOBS`）、Cranelift fast-compile 路径优化、SSE2/NEON/AVX2 等真实 SIMD；性能改动必须记录前后实测。
+- **100% 落地 PLAN 与最新引擎能力**，不保留 legacy 写法，不提前宣称完成。
+
 ## 快速开发入口
 
 - 开工运行 `pwsh -NoProfile -File ./tools/be.ps1 dev`，仅同步私有 main 并按本地引擎改动选择测试。只同步用 `sync`。同步失败先看错误，不清理用户修改，不切分支。循环内不重复联网。
