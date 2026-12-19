@@ -11,7 +11,7 @@
 param(
     [int]$Frames = 3,
     [switch]$SkipInterp,
-    [string]$Out = "build\bench.txt"
+    [string]$Out = "build/bench.txt"
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,7 +23,7 @@ $wang = Get-Wang
 Push-Location $root
 try {
     # ---- clean prior artifacts (idempotent) --------------------------------
-    $benchDir = Join-Path $root "build\bench"
+    $benchDir = Join-Path $root "build/bench"
     if (Test-Path -LiteralPath $benchDir) {
         Remove-Item -LiteralPath $benchDir -Recurse -Force
     }
@@ -37,9 +37,9 @@ try {
     Invoke-BeProcess $wang @('build-bin', (Join-Path $root 'benchmarks/Bench.wang'), '--backend', 'native',
         '--no-plugins', '-o', $benchDir) 600 | ForEach-Object { "  $_" }
 
-    $exe = Get-ChildItem -LiteralPath $benchDir -Filter *.exe | Select-Object -First 1
+    $exe = Get-BeBuiltExecutable $benchDir
     if (-not $exe) {
-        throw "build-bin reported success but no .exe in $benchDir"
+        throw "build-bin reported success but no executable in $benchDir"
     }
     $mb = [math]::Round($exe.Length / 1MB, 2)
     if ($mb -lt 0.01) { $mb = 0.01 }
@@ -63,7 +63,7 @@ try {
     if (-not $SkipInterp) {
         $lines += ""
         $lines += "== interpreter附注 (--interp, reduced workload; NOT a native number) =="
-        $interpFile = Join-Path $root "build\bench-interp.txt"
+        $interpFile = Join-Path $root "build/bench-interp.txt"
         if (Test-Path -LiteralPath $interpFile) {
             Remove-Item -LiteralPath $interpFile -Force
         }

@@ -32,7 +32,7 @@ $checks=[regex]::Replace($checks,'(play\.frame\(\w+, \d+, )(2|37)\);',{
 $spawn=if ($Template -eq 'demo3d') { '0.0' } else { '64.0' }
 $checks+=@"
 
-@test
+@Test
 fn mirrored_controls() {
     let p = play.start(1);
     Assert(play.frame(p, 1, 2).Get(4) < $spawn);

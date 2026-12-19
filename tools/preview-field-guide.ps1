@@ -4,6 +4,7 @@ param([switch]$Interactive)
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/wang.ps1"
 . "$PSScriptRoot/resolve-gui.ps1"
+. "$PSScriptRoot/../scripts/bmp.ps1"
 $root=Split-Path $PSScriptRoot
 $guide="$root/packages/asset-library/examples/field-guide"
 if((Get-BeGuiRoot $guide) -ne (Get-BeGuiRoot "$root/packages/shader2d")){throw 'Different GUI versions'}
@@ -22,20 +23,19 @@ try{
     } finally {Pop-Location}
     Push-Location $project
     try{
-        if($Interactive){Invoke-BeProcess "$output/FieldGuide.exe" @() 28800 -SlotWaitSeconds 30;return}
-        $log=Invoke-BeProcess "$output/FieldGuide.exe" @("$output/map.bmp") 90 -SlotWaitSeconds 30
+        $exe=Get-BeExecutableName 'FieldGuide'
+        if($Interactive){Invoke-BeProcess "$output/$exe" @() 28800 -SlotWaitSeconds 30;return}
+        $log=Invoke-BeProcess "$output/$exe" @("$output/map.bmp") 90 -SlotWaitSeconds 30
     }finally{Pop-Location}
-    Add-Type -AssemblyName System.Drawing
-    $frame=[Drawing.Bitmap]::new("$output/map.bmp")
-    try{
-        if(($frame.GetPixel(512,110).ToArgb() -band 0xffffff) -ne 0xffca73){throw 'Missing selected cell'}
-        $terrain=[Collections.Generic.HashSet[int]]::new()
-        for($x=24;$x -lt 472;$x+=7){
-            for($y=72;$y -lt 520;$y+=7){[void]$terrain.Add($frame.GetPixel($x,$y).ToArgb())}
-        }
-        if($terrain.Count -lt 12){throw 'Terrain not visible'}
-        $dir=[IO.Directory]::CreateDirectory("$root/build/shots/ui-presets").FullName
-        $frame.Save("$dir/guide.png",[Drawing.Imaging.ImageFormat]::Png)
-        [ordered]@{ok=$true;gpu="$log";colors=$terrain.Count;png="$dir/guide.png"}|ConvertTo-Json -Compress
-    }finally{$frame.Dispose()}
+    $frame=Read-BeBmpInfo "$output/map.bmp"
+    if((Get-BeBmpPixel $frame 512 110) -ne 0xffca73){throw 'Missing selected cell'}
+    $terrain=[Collections.Generic.HashSet[int]]::new()
+    for($x=24;$x -lt 472;$x+=7){
+        for($y=72;$y -lt 520;$y+=7){[void]$terrain.Add((Get-BeBmpPixel $frame $x $y))}
+    }
+    if($terrain.Count -lt 12){throw 'Terrain not visible'}
+    $dir=[IO.Directory]::CreateDirectory("$root/build/shots/ui-presets").FullName
+    $png="$dir/guide.png"
+    if (!(Convert-BeBmpToPng "$output/map.bmp" $png)) { $png="$dir/guide.bmp"; Copy-Item -LiteralPath "$output/map.bmp" -Destination $png -Force }
+    [ordered]@{ok=$true;gpu="$log";colors=$terrain.Count;png=$png}|ConvertTo-Json -Compress
 }finally{Close-BeRunCache $run}

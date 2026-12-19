@@ -12,8 +12,8 @@ $cache = "$tmp/cache"
 $active = "$cache/active.bepack"
 $accepted = "$cache/bundle/accepted.be4"
 $sign = [ECDsa]::Create([ECCurve+NamedCurves]::nistP256)
-$caKey = [RSA]::Create(2048)
-$serverKey = [RSA]::Create(2048)
+$caKey = $null
+$serverKey = $null
 $server = $anchor = $leaf = $null
 function Server-Reply {
     $read = $server.StandardOutput.ReadLineAsync()
@@ -43,7 +43,8 @@ function Test-ExplicitHTTP {
     $probe.Start()
     $port=$probe.LocalEndpoint.Port
     $probe.Stop()
-    $start=[Diagnostics.ProcessStartInfo]::new("$PSHOME/pwsh.exe")
+    $pwshExe = if ($IsWindows) { Join-Path $PSHOME 'pwsh.exe' } else { [Environment]::ProcessPath }
+    $start=[Diagnostics.ProcessStartInfo]::new($pwshExe)
     $start.UseShellExecute=$false
     $start.CreateNoWindow=$true
     $start.RedirectStandardOutput=$true
@@ -115,21 +116,50 @@ function Check-Active([int]$Version,[string]$Rgb,[string]$Image,[string]$Sound) 
     } finally { $sha.Dispose() }
 }
 try {
-    $now = [DateTimeOffset]::UtcNow
-    $ca = [CertificateRequest]::new('CN=BlackEngine local test root',$caKey,[HashAlgorithmName]::SHA256,[RSASignaturePadding]::Pkcs1)
-    $ca.CertificateExtensions.Add([X509BasicConstraintsExtension]::new($true,$false,0,$true))
-    $ca.CertificateExtensions.Add([X509KeyUsageExtension]::new([X509KeyUsageFlags]::KeyCertSign,$true))
-    $anchor = $ca.CreateSelfSigned($now.AddMinutes(-5),$now.AddHours(1))
-    [IO.File]::WriteAllBytes("$tmp/ca.cer",$anchor.RawData)
-    $csr = [CertificateRequest]::new('CN=127.0.0.1',$serverKey,[HashAlgorithmName]::SHA256,[RSASignaturePadding]::Pkcs1)
-    $names = [SubjectAlternativeNameBuilder]::new()
-    $names.AddIpAddress([Net.IPAddress]::Loopback)
-    $csr.CertificateExtensions.Add($names.Build())
-    $csr.CertificateExtensions.Add([X509BasicConstraintsExtension]::new($false,$false,0,$true))
-    $oids = [OidCollection]::new()
-    [void]$oids.Add([Oid]::new('1.3.6.1.5.5.7.3.1'))
-    $csr.CertificateExtensions.Add([X509EnhancedKeyUsageExtension]::new($oids,$false))
-    $leaf = $csr.Create($anchor,$now.AddMinutes(-2),$now.AddMinutes(30),[RandomNumberGenerator]::GetBytes(16))
+    $leafPem = ''; $keyB64 = ''
+    $openssl = if ($IsWindows) { $null } else { Get-Command openssl -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 }
+    if ($openssl) {
+        # .NET CertificateRequest.Create(ca, ...) blocks in the macOS sandbox keychain path.
+        $caCnf="$tmp/ca.cnf"; $leafCnf="$tmp/leaf.cnf"; $caKeyPem="$tmp/ca-key.pem"; $caCertPem="$tmp/ca-cert.pem"
+        $leafFile="$tmp/leaf.pem"; $keyDer="$tmp/server-key.der"; $csr="$tmp/server.csr"
+        [IO.File]::WriteAllText($caCnf,"[req]`ndistinguished_name=dn`nx509_extensions=v3_ca`nprompt=no`n[dn]`nCN=BlackEngine local test root`n[v3_ca]`nbasicConstraints=critical,CA:TRUE`nkeyUsage=critical,keyCertSign`n")
+        [IO.File]::WriteAllText($leafCnf,"subjectAltName=IP:127.0.0.1`nextendedKeyUsage=serverAuth`nbasicConstraints=CA:FALSE`n")
+        $opensslSteps=@(
+            @('req','-x509','-newkey','rsa:2048','-nodes','-keyout',$caKeyPem,'-out',$caCertPem,'-days','1','-config',$caCnf,'-sha256'),
+            @('genpkey','-algorithm','RSA','-pkeyopt','rsa_keygen_bits:2048','-out',"$tmp/server-key.pem"),
+            @('req','-new','-key',"$tmp/server-key.pem",'-out',$csr,'-subj','/CN=127.0.0.1'),
+            @('x509','-req','-in',$csr,'-CA',$caCertPem,'-CAkey',$caKeyPem,'-CAcreateserial','-out',$leafFile,'-days','1','-sha256','-extfile',$leafCnf),
+            @('x509','-in',$caCertPem,'-outform','DER','-out',"$tmp/ca.cer"),
+            @('pkcs8','-topk8','-nocrypt','-in',"$tmp/server-key.pem",'-outform','DER','-out',$keyDer)
+        )
+        foreach ($step in $opensslSteps) {
+            $global:LASTEXITCODE = 0
+            $null = & $openssl.Source @step 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "openssl $($step[0]) failed (exit $LASTEXITCODE)" }
+        }
+        $leafPem = [IO.File]::ReadAllText($leafFile)
+        $keyB64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($keyDer))
+    } else {
+        $now = [DateTimeOffset]::UtcNow
+        $caKey = [RSA]::Create(2048)
+        $serverKey = [RSA]::Create(2048)
+        $ca = [CertificateRequest]::new('CN=BlackEngine local test root',$caKey,[HashAlgorithmName]::SHA256,[RSASignaturePadding]::Pkcs1)
+        $ca.CertificateExtensions.Add([X509BasicConstraintsExtension]::new($true,$false,0,$true))
+        $ca.CertificateExtensions.Add([X509KeyUsageExtension]::new([X509KeyUsageFlags]::KeyCertSign,$true))
+        $anchor = $ca.CreateSelfSigned($now.AddMinutes(-5),$now.AddHours(1))
+        [IO.File]::WriteAllBytes("$tmp/ca.cer",$anchor.RawData)
+        $csr = [CertificateRequest]::new('CN=127.0.0.1',$serverKey,[HashAlgorithmName]::SHA256,[RSASignaturePadding]::Pkcs1)
+        $names = [SubjectAlternativeNameBuilder]::new()
+        $names.AddIpAddress([Net.IPAddress]::Loopback)
+        $csr.CertificateExtensions.Add($names.Build())
+        $csr.CertificateExtensions.Add([X509BasicConstraintsExtension]::new($false,$false,0,$true))
+        $oids = [OidCollection]::new()
+        [void]$oids.Add([Oid]::new('1.3.6.1.5.5.7.3.1'))
+        $csr.CertificateExtensions.Add([X509EnhancedKeyUsageExtension]::new($oids,$false))
+        $leaf = $csr.Create($anchor,$now.AddMinutes(-2),$now.AddMinutes(30),[RandomNumberGenerator]::GetBytes(16))
+        $leafPem = $leaf.ExportCertificatePem()
+        $keyB64 = [Convert]::ToBase64String($serverKey.ExportPkcs8PrivateKey())
+    }
     $start = [Diagnostics.ProcessStartInfo]::new((Get-Command node -CommandType Application | Select-Object -First 1).Source)
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
@@ -139,8 +169,8 @@ try {
     $start.ArgumentList.Add($feed)
     $server = [Diagnostics.Process]::Start($start)
     $server.StandardInput.WriteLine((@{
-        leaf = $leaf.ExportCertificatePem()
-        key = [Convert]::ToBase64String($serverKey.ExportPkcs8PrivateKey())
+        leaf = $leafPem
+        key = $keyB64
     } | ConvertTo-Json -Compress))
     [IO.File]::WriteAllBytes("$tmp/key.der",$sign.ExportSubjectPublicKeyInfo())
     $base = "https://127.0.0.1:$(Server-Reply)"

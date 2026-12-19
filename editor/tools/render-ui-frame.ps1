@@ -9,7 +9,19 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/../../tools/resolve-gui.ps1"
-if (!$IsWindows) {throw 'UI frame replay requires Windows System.Drawing'}
+if (!$IsWindows) {
+    $node=(Get-Command node -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if (!$node) { throw 'Missing Node.js for cross-platform UI frame replay' }
+    $source=Get-Item -LiteralPath $Trace
+    if ($source.PSIsContainer -or $source.LinkType -or $source.Length -gt 64MB) {throw 'Expected a regular trace file up to 64 MiB'}
+    $path=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
+    if ([IO.Path]::GetExtension($path) -ine '.png' -or (Test-Path -LiteralPath $path)) {throw 'Use a fresh .png output path'}
+    $argsList=@("$PSScriptRoot/render-ui-frame.mjs",$source.FullName,$path)
+    if ($ContractFonts) {$argsList+='-ContractFonts'}
+    & $node.Source @argsList
+    if ($LASTEXITCODE -ne 0) {throw "Cross-platform UI frame replay failed (exit $LASTEXITCODE)"}
+    return
+}
 Add-Type -AssemblyName System.Drawing
 
 $source=Get-Item -LiteralPath $Trace

@@ -90,7 +90,7 @@ try {
         # and junk up to the native import boundary and require a failure frame.
         $plan=Read-BeLayoutPlan "$root/examples/input/import-layout.steps.tsv" -ImportLayout
         [IO.File]::WriteAllBytes($sampleFile,[Text.Encoding]::ASCII.GetBytes("BEL1`n100:100:0:0:0`n0`n0`n0`0extra"))
-        $out=& "$PSHOME/pwsh.exe" -NoProfile -File "$root/tools/be.ps1" cui layout $sampleFile
+        $out=& ([Environment]::ProcessPath) -NoProfile -File "$root/tools/be.ps1" cui layout $sampleFile
         if ($LASTEXITCODE -ne 1) {throw "Expected an invalid file, got $LASTEXITCODE $out"}
         $proof=$out | ConvertFrom-Json
         if ($proof.ok -or $proof.runs.Count -ne 2) {throw 'Missing invalid file results'}
@@ -98,7 +98,7 @@ try {
     } elseif ($Negative) {
         [IO.File]::WriteAllText($file,"resize`tResizeMiddle`t24`nexpect`tauto`tmiddle`ttrue`ncapture")
         $plan=Read-BeLayoutPlan $file
-        $out=& "$PSHOME/pwsh.exe" -NoProfile -File "$root/tools/be.ps1" cui docking $file
+        $out=& ([Environment]::ProcessPath) -NoProfile -File "$root/tools/be.ps1" cui docking $file
         if ($LASTEXITCODE -ne 1) {throw "Expected a layout assertion failure, got $LASTEXITCODE $out"}
         $proof=$out | ConvertFrom-Json
         if ($proof.ok -or $proof.runs.Count -ne 2) { throw 'Missing negative results' }

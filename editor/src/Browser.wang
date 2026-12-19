@@ -146,12 +146,18 @@ pub fn Directory(path:string)->bool {
 }
 fn Full(b:View,part:string)->string{
     if(part==""){return b.root;}
+    if(!host.IsWindows()){return b.root+"/"+part;}
     return b.root+"\\"+part.Replace("/","\\");
 }
 fn Release(pins:List<ptr>){
+    if(!host.IsWindows()){pins.Clear();return;}
     while(pins.Len()>0){Ptr.CallI32(K("CloseHandle"),pins.Pop());}
 }
 fn Pin(path:string,folder:bool,pins:List<ptr>)->bool{
+    if(!host.IsWindows()){
+        if(folder){return host.DirExists(path);}
+        return host.Exists(path) && !host.DirExists(path);
+    }
     var mode:int64=2097152;
     var access:int64=-2147483648;
     var sharing:int64=1;
@@ -170,6 +176,7 @@ fn Pin(path:string,folder:bool,pins:List<ptr>)->bool{
 }
 fn LockPath(b:View,dir:string,pins:List<ptr>)->bool {
     if(!Directory(dir) || !host.Safe(b.root)){return false;}
+    if(!host.IsWindows()){return host.DirExists(Full(b,dir));}
     let path=Full(b,dir);
     var i:int32=3;
     while(i<path.Len()){
@@ -181,6 +188,17 @@ fn LockPath(b:View,dir:string,pins:List<ptr>)->bool {
 
 fn Add(b:View,item:Item){b.entries.Push(item);b.labels.Push(item.name);}
 fn Folder(b:View,name:string){
+    if(!host.IsWindows()){
+        if(!host.Safe(Full(b,name)) || !host.DirExists(Full(b,name))){return;}
+        b.tree.Push(name);
+        if(b.path==""){Add(b,Entry(name,name,true,0));}
+        if(!b.path.StartsWith(name+"/")){return;}
+        let parts=b.path.Split("/");
+        var prefix=name;
+        var i:int32=1;
+        while(i<parts.Len()){prefix=Join(prefix,parts.Get(i));b.tree.Push(prefix);i+=1;}
+        return;
+    }
     if(!host.Safe(Full(b,name))){return;}
     let path=gui.to_utf16(Full(b,name));
     let attrs=Ptr.CallI32(K("GetFileAttributesW"),path);
@@ -201,6 +219,31 @@ fn Folder(b:View,name:string){
 // WIN32_FIND_DATAW: DWORD attributes, three FILETIMEs, size high/low,
 // reserved fields, then WCHAR cFileName[260]. Never descend into a result.
 fn Enumerate(b:View) {
+    if(!host.IsWindows()){
+        let rows=host.ListDir(Full(b,b.path));
+        var i:int32=0;
+        while(i<rows.Len()){
+            let cols=rows.Get(i).Split("\t");
+            if(cols.Len()==3){
+                let dir=cols.Get(0)=="1";
+                var size:int64=0;
+                let name=cols.Get(2);
+                if(!dir){size=ParseI64(cols.Get(1));}
+                let rel=Join(b.path,name);
+                if(Allowed(name) && rel.Len()<=240){
+                    if(dir){
+                        if(b.path!="" && Directory(rel)){Add(b,Entry(name,rel,true,0));}
+                    }else if(b.path!="" || Manifest(name)){
+                        let item=Entry(name,rel,false,size);
+                        item.stamp=host.LStatStamp(Full(b,rel));
+                        Add(b,item);
+                    }
+                }
+            }
+            i+=1;
+        }
+        return;
+    }
     let files:List<Item> = List.New();
     let name=gui.to_utf16(Full(b,b.path)+"\\*");
     let data=Ptr.Alloc(604);
@@ -251,6 +294,7 @@ fn LogicalSize(stat:ptr,offset:int64)->int64{
     return hi*4294967296+lo;
 }
 fn Timestamp(path:string)->int64{
+    if(!host.IsWindows()){return 0;}
     let data=Ptr.Alloc(40);
     let file=gui.to_utf16(path);
     var stamp:int64=0;
@@ -353,6 +397,13 @@ fn BatchParent(b:View,s:Scan,dir:string)->bool{
 }
 fn Step(b:View,s:Scan)->bool{
     let item=b.entries.Get(s.index);
+    if(!host.IsWindows()){
+        var changed=!item.ready || item.incomplete;
+        item.ready=true;item.incomplete=false;
+        if(item.stamp==0 && !item.folder){item.stamp=host.LStatStamp(Full(b,item.path));changed=true;}
+        s.index+=1;s.total=0;s.skipped=false;s.counted=0;s.directories=0;s.hash=0;
+        return changed;
+    }
     if(!item.folder){
         let dir=Up(item.path);
         if(item.path==Join(dir,item.name) && Allowed(item.name) && (dir!="" || Manifest(item.name)) &&
@@ -418,8 +469,65 @@ fn ResetLookup(b:View){
         b.listed=-1;
     }
 }
+fn PosixLookupAdd(b:View,item:Item){
+    Add(b,item);
+    if(Matches(b,b.entries.Len()-1)){
+        b.search.index.Push((b.entries.Len()-1) as int64);
+        if(b.awaiting==item.path){
+            b.awaiting="";
+            b.search.active=b.entries.Len()-1;
+            b.search.selected=b.search.index.Len()-1;
+        }
+    }
+}
+fn PosixLookup(b:View){
+    let queue:List<string> = List.New();
+    var i:int32=0;
+    let base=b.entries.Len();
+    while(i<base){
+        let item=b.entries.Get(i);
+        if(item.folder && item.path!="" && Directory(item.path) && Branch(b,item.path)<0){queue.Push(item.path);}
+        i+=1;
+    }
+    var directories:int64=queue.Len();
+    var scanned:int64=0;
+    while(queue.Len()>0 && b.entries.Len()<TreeLimit() && scanned<StepLimit()){
+        let dir=queue.Pop();
+        let rows=host.ListDir(Full(b,dir));
+        var j:int32=0;
+        while(j<rows.Len()){
+            let cols=rows.Get(j).Split("\t");
+            if(cols.Len()==3){
+                let isDir=cols.Get(0)=="1";
+                let name=cols.Get(2);
+                let rel=Join(dir,name);
+                if(Allowed(name) && rel.Len()<=240 && (!isDir || Directory(rel))){
+                    var bytes:int64=0;
+                    if(!isDir){bytes=ParseI64(cols.Get(1));}
+                    let item=Entry(name,rel,isDir,bytes);
+                    item.ready=true;
+                    item.stamp=host.LStatStamp(Full(b,rel));
+                    if(isDir){
+                        if(b.entries.Len()<TreeLimit() && directories<DirectoryLimit()){queue.Push(rel);directories+=1;}
+                        else{b.truncated=true;}
+                    }
+                    PosixLookupAdd(b,item);
+                }
+            }
+            scanned+=1;j+=1;
+        }
+    }
+    if(queue.Len()>0 || b.entries.Len()>=TreeLimit()){b.truncated=true;}
+}
 fn StartLookup(b:View){
     if(!b.single || b.listed>=0 || b.root==""){return;}
+    if(!host.IsWindows()){
+        b.more=false;b.truncated=false;b.awaiting="";
+        b.listed=b.entries.Len();
+        PosixLookup(b);
+        b.awaiting="";
+        return;
+    }
     ReleaseScan(b.scan);b.scan=Scanner();
     b.listed=b.entries.Len();
     let s=b.lookup;
@@ -554,8 +662,11 @@ fn Refresh(b:View,dir:string){
 }
 // A dock switch drops file handles and textures, not the user's place.
 pub fn Resume(b:View,root:string){
-    var path=root.Replace("/","\\");
-    if(path.EndsWith("\\")){path=path.Substr(0,path.Len()-1);}
+    var path=root;
+    var sep="\\";
+    if(!host.IsWindows()){sep="/";}
+    if(host.IsWindows()){path=root.Replace("/","\\");}
+    if(path.EndsWith(sep)){path=path.Substr(0,path.Len()-1);}
     if(b.root=="" || b.root!=path || !host.Safe(path)){Open(b,root);return;}
     b.focused=true;
     if(b.single){RefreshTree(b);return;}
@@ -568,8 +679,9 @@ pub fn Open(b:View,root:string){
     if(b.single){b.mode=b.priorMode;}
     b.single=false;b.expanded.Clear();
     b.focused=true;
-    b.root=root.Replace("/","\\");
-    if(b.root.EndsWith("\\")){b.root=b.root.Substr(0,b.root.Len()-1);}
+    var sep="\\";
+    if(!host.IsWindows()){sep="/";b.root=root;}else{b.root=root.Replace("/","\\");}
+    if(b.root.EndsWith(sep)){b.root=b.root.Substr(0,b.root.Len()-1);}
     if(!host.Safe(b.root)){b.root="";}
     if(b.root!="" && host.Safe(Full(b,"assets"))){Refresh(b,"assets");}
     else{Refresh(b,"");}
@@ -628,6 +740,15 @@ fn PinAsset(b:View,path:string,pins:List<ptr>,kind:string)->PictureInfo{
     let dir=Up(path);
     if(dir=="" || !Allowed(name) || path!=Join(dir,name) ||
        !LockPath(b,dir,pins) || !Pin(Full(b,path),false,pins)){return info;}
+    if(!host.IsWindows()){
+        var budget:int64=32768;
+        if(kind=="model"){budget=ModelBudget(path);}
+        else if(kind=="wav"){budget=33554432;}
+        else if(kind!="canvas"){budget=td.Budget(name);}
+        let blob=host.BoundedSnapshot(Full(b,path),budget,true,1);
+        if(!Ptr.IsNull(blob.data)){info.bytes=blob.size;info.stamp=host.LStatStamp(Full(b,path));Ptr.Free(blob.data);}
+        return info;
+    }
     let file=pins.Get(pins.Len()-1);
     let stat=Ptr.Alloc(56);
     if(Ptr.CallI32(K("GetFileInformationByHandle"),file,stat)!=0){
@@ -733,7 +854,7 @@ fn UploadNext(b:View)->bool{
 }
 fn Decode(buf:ptr,n:int64)->string{
     if(n==0){return "";}
-    if(Ptr.CallI32(K("MultiByteToWideChar"),65001,8,buf,n,0,0)==0){return "";}
+    if(!host.Utf8Valid(buf,n)){return "";}
     var i:int64=0;
     while(i<n){
         let c=Ptr.LoadU8(Ptr.Add(buf,i));
@@ -1459,10 +1580,13 @@ fn RowClick(b:View,v:gui.Ui,row:int64){
     let now=Time.NowMs();
     let x=v.host.x;
     let y=v.host.y;
-    let metrics=Ptr.Resolve("user32.dll","GetSystemMetrics");
-    let dx=Ptr.CallI32(metrics,36)/2;
-    let dy=Ptr.CallI32(metrics,37)/2;
-    if(b.lastPath==item.path && now>=b.lastClick && now-b.lastClick<=Ptr.CallI32(Ptr.Resolve("user32.dll","GetDoubleClickTime")) &&
+    var dx:int64=2;var dy:int64=2;
+    if(host.IsWindows()){
+        let metrics=Ptr.Resolve("user32.dll","GetSystemMetrics");
+        dx=Ptr.CallI32(metrics,36)/2;
+        dy=Ptr.CallI32(metrics,37)/2;
+    }
+    if(b.lastPath==item.path && now>=b.lastClick && now-b.lastClick<=host.DoubleClickMs() &&
        x>=b.lastX-dx && x<=b.lastX+dx && y>=b.lastY-dy && y<=b.lastY+dy){
         b.lastPath="";b.picked=false;
         Choose(b,b.search.active);
@@ -1607,6 +1731,7 @@ pub fn Size(n:int64)->string{
     return Units(n,1073741824," GB");
 }
 fn Extent(v:gui.Ui,text:string)->int64{
+    if(!host.IsWindows()){return Math.Imax(1,text.Len()*8);}
     let name=gui.to_utf16(text);
     let measure=Ptr.Alloc(8);
     let chars=Ptr.CallI32(K("lstrlenW"),name);
@@ -1934,6 +2059,11 @@ fn QueryWidths(b:View,v:gui.Ui){
     b.queryText=text;b.queryFace=v.host.typeface;
     widths.Clear();widths.Push(0);
     if(text==""){return;}
+    if(!host.IsWindows()){
+        var i0:int32=0;var w0:int64=0;
+        while(i0<text.Len()){w0+=8;widths.Push(w0);i0+=1;}
+        return;
+    }
     let raw=gui.to_utf16(text);let size=Ptr.Alloc(8);
     let measure=Ptr.Resolve("gdi32.dll","GetTextExtentPoint32W");
     var units:int64=0;var width:int64=0;var i:int32=0;var total:int64=0;

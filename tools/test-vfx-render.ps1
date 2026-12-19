@@ -2,6 +2,7 @@
 param([switch]$Gpu)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/wang.ps1"
+. "$PSScriptRoot/../scripts/bmp.ps1"
 $wang = Get-Wang
 $root = Split-Path $PSScriptRoot
 
@@ -31,18 +32,17 @@ function Inspect-Frame([string]$Name) {
         }
         $margin = [Convert]::ToHexString($border.GetHashAndReset())
     } finally { $border.Dispose() }
-    $bmp = [Drawing.Bitmap]::new($path)
-    try {
-        $changed = 0
-        $base = $bmp.GetPixel(0,0).ToArgb() -band 0xffffff
-        if ($base -ne 0x0b1226) { throw "$Name background mismatch" }
-        for ($y=0; $y -lt $h; $y+=4) {
-            for ($x=0; $x -lt $w; $x+=4) {
-                if (($bmp.GetPixel($x,$y).ToArgb() -band 0xffffff) -ne $base) { $changed++ }
-            }
+    $bmp = Read-BeBmpInfo $path
+    $changed = 0
+    $base = Get-BeBmpPixel $bmp 0 0
+    if ($base -ne 0x0b1226) { throw "$Name background mismatch" }
+    for ($y=0; $y -lt $h; $y+=4) {
+        for ($x=0; $x -lt $w; $x+=4) {
+            if ((Get-BeBmpPixel $bmp $x $y) -ne $base) { $changed++ }
         }
-        $bmp.Save((Join-Path $out "$Name.png"), [Drawing.Imaging.ImageFormat]::Png)
-    } finally { $bmp.Dispose() }
+    }
+    $png=Join-Path $out "$Name.png"
+    if (!(Convert-BeBmpToPng $path $png)) { $png=Join-Path $out "$Name.bmp" }
     [pscustomobject]@{ name=$Name; width=$w; height=$h; changedEvery4px=$changed; border=$margin; sha256=(Get-FileHash $path).Hash }
 }
 
@@ -55,8 +55,9 @@ try {
         catch { throw "$suite native failed: $_" }
     }
     if (!$Gpu) { return }
-    if (!$IsWindows) { throw '-Gpu needs Windows and a visible OpenGL desktop.' }
-    Add-Type -AssemblyName System.Drawing
+    $hostPlatform=Get-BeHostPlatform
+    $guiRoot=Resolve-Path "$root/../wang-gui" -ErrorAction SilentlyContinue
+    if (!$guiRoot -or !(Test-BeWangGuiHostBackend -GuiRoot $guiRoot -Platform $hostPlatform)) { throw "-Gpu needs a wang-gui host backend on $hostPlatform" }
     $out = [IO.Directory]::CreateDirectory("$root/build/vfx-render/$([guid]::NewGuid().ToString('N'))").FullName
     Set-Location tests/vfx-render/demo
     try { Invoke-BeProcess $wang @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',$out) 600 }
@@ -65,7 +66,8 @@ try {
     $old = $env:BE_VFX_PROBE
     try {
         $env:BE_VFX_PROBE = '1'
-        try { Invoke-BeProcess "$out/VfxDemo.exe" @() 120 | Tee-Object "$out/draw.log" }
+        $exe=Get-BeExecutableName 'VfxDemo'
+        try { Invoke-BeProcess "$out/$exe" @() 120 | Tee-Object "$out/draw.log" }
         catch { throw "VfxDemo probe failed: $_" }
     } finally { $env:BE_VFX_PROBE = $old }
     $frames = [ordered]@{}

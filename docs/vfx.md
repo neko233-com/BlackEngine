@@ -57,6 +57,6 @@ $env:WANG_EXE = (Resolve-Path ../wang/target/release/wang.exe).Path
 pwsh -NoProfile -File tools/test-vfx-render.ps1 -Gpu
 ```
 
-不加 `-Gpu` 只执行模拟 3 项及绘制 4 项，解释器与 native 均通过。加开关需要 Windows 交互桌面、OpenGL 和同级 wang-gui。脚本原生编译，在独立的 `build/vfx-render/<id>/` 写入 draw.log、result.json、BMP 和 PNG。直接运行该目录的 VfxDemo.exe 以 60 Hz 固定步演示，C 切换空间，A 切换混合，R 重放，Esc 退出。
+不加 `-Gpu` 只执行模拟 3 项及绘制 4 项，解释器与 native 均通过。加开关需要当前主机的 wang-gui 原生 OpenGL 宿主与可用显示（Windows 桌面 / macOS / Linux X11）。脚本原生编译，在独立的 `build/vfx-render/<id>/` 写入 draw.log、result.json、BMP 和 PNG。直接运行该目录的 VfxDemo（Windows 为 VfxDemo.exe）以 60 Hz 固定步演示，C 切换空间，A 切换混合，R 重放，Esc 退出。
 
 本机 RTX 5070 Ti：种子 233，tick 9 含待触发事件的快照推进到 24，模拟哈希 198589997。世界与 Canvas 分别提交 1300 / 1390 个方片，每隔 4 像素采样，非背景点分别为 7693 / 2802。恢复后逐步重放 15 次，两种空间读回 BMP 的 SHA-256 分别与各自首帧相同（前缀 C1420705、16D0B17D）；加色帧 9C83FCDC，与普通 Canvas 不同。tick 33 画面变化，tick 133 归零；逐字节校验全部帧裁剪区外与空帧一致。只比较同次运行的读回，不承诺不同驱动之间像素一致。

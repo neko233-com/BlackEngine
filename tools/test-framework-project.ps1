@@ -42,7 +42,7 @@ foreach ($template in 'demo2d','demo3d') {
         $op=if ($change -eq 'custom') { '>' } else { '<' }
         $probe=@"
 import "PlayerGeometry.wang" as player;
-@test
+@Test
 fn project_copy() {
     let session = player.project_create();
     AssertEq(player.project_frame(session, 0, 0).Get(4), $spawn);

@@ -32,6 +32,13 @@ JSON-RPC 2.0 信封，已实现方法：
 | `editor.entity.get` | `id:int` | 单个实体完整 transform/material |
 | `editor.select` | `id:int` | 选中（真实修改编辑器状态） |
 | `editor.move` | `dx,dy,dz:number` | 移动选中实体（编辑器吸附生效） |
+| `editor.entity.add` | — | 添加 Cube 并选中（可撤销） |
+| `editor.entity.delete` | `id:int` | 按 id 删除实体（可撤销） |
+| `editor.entity.duplicate` | — | 复制选中实体并选中副本 |
+| `editor.color.set` | `r,g,b:int` | 设置选中实体 albedo |
+| `editor.play.toggle` | — | 进入/退出 Play 模式（退出恢复基线） |
+| `editor.gizmo.set` | `mode:string` | 切换 gizmo：translate/rotate/scale |
+| `editor.save` | `path:string` | 保存当前场景文档 |
 
 ## 4. stdio transport
 
@@ -87,7 +94,7 @@ stats -> tools=5 calls=0 rejected=0
 | 注册/去重/注销/顺序 | done | `tests/McpRegistry.test.wang` 5/5 |
 | initialize / tools.list / tools.call / ping | done | 同上 |
 | 未知工具 -32602、未知方法 -32601、不进执行器 | done | 同上 |
-| 编辑器 5 工具 + 真实状态修改 | done | `tests/EditorMcp.test.wang` 3/3 |
+| 编辑器 12 工具 + 真实状态修改 | done | `tests/EditorMcp.test.wang` 5/5（VM + native） |
 | CLI 适配器 | done | `tools` / `stats` / `call` 实跑输出 |
 | 解释器 + native AOT | done | 两个测试文件均 `--native` 通过 |
 | NDJSON stdio transport（真实进程管道） | done | `mcp_transport` 3/3；`Get-Content ... | wang run src\McpServer.wang` 四个请求四个响应 |

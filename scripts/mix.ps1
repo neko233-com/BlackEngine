@@ -16,7 +16,7 @@ function Assert-AudioDirectory([IO.DirectoryInfo]$Directory) {
 }
 function Get-AudioProject([string]$Path){
     $dir=Get-Item -LiteralPath $Path -Force
-    if($dir -isnot [IO.DirectoryInfo] -or $dir.FullName -notmatch '^[a-zA-Z]:\\'){throw 'Expected a local BlackEngine project directory'}
+    if($dir -isnot [IO.DirectoryInfo] -or $dir.FullName.StartsWith('\\')){throw 'Expected a local BlackEngine project directory'}
     Assert-AudioDirectory $dir
     $manifest=Get-Item -LiteralPath (Join-Path $dir.FullName 'blackengine.project.json') -Force
     if($manifest -isnot [IO.FileInfo] -or $manifest.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint) -or $manifest.Length -gt 16384){
@@ -81,7 +81,7 @@ foreach($arg in $Commands){
     }
     if($arg -cmatch '^out=(.+)$' -and !$outputPath){
         $outputPath=[IO.Path]::GetFullPath($Matches[1],$PWD.Path)
-        if($outputPath -notmatch '^[a-zA-Z]:\\[^:]+\.wav$' -or (Test-Path -LiteralPath $outputPath)){
+        if($outputPath.StartsWith('\\') -or $outputPath -notmatch '\.wav$' -or (Test-Path -LiteralPath $outputPath)){
             throw 'Supply a new local .wav output path'
         }
         Assert-AudioDirectory ([IO.DirectoryInfo]::new([IO.Path]::GetDirectoryName($outputPath)))
@@ -128,7 +128,8 @@ try{
     try{
         $argv=@('--mix',$seek,"$blocks",$mode)+$tracks.ToArray()
         $stderr="$base/mix.err"
-        try{$lines=@(Invoke-BeProcess "$base/bin/blackengine.exe" $argv 120 -ErrorFile $stderr)}
+        $probe=if($IsWindows){"$base/bin/blackengine.exe"}else{"$base/bin/blackengine"}
+        try{$lines=@(Invoke-BeProcess $probe $argv 120 -ErrorFile $stderr)}
         catch{
             $detail=Get-Content -LiteralPath $stderr -TotalCount 4 -ErrorAction SilentlyContinue
             if($detail){throw "Audio probe failed. $($detail -join ' ')"}
