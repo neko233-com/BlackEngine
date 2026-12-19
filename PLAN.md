@@ -73,3 +73,7 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 ## 2026-12-19 · 设备设置草稿
 - `PadEditor`: 手柄/键盘映射新增 guarded draft（`draft/device/gamepad`、`draft/device/keyboard/<flat>`），基线绑定已保存 revision，`Open` 自动恢复，`Reload` 清理草稿，Workspace 900ms checkpoint 接入。
 - 测试：`PadEditor.test.wang` 9/9、`PostSettings.test.wang` 8/8；`wang check src/main.wang` ok 178 modules / 3587 functions。
+
+## 2026-12-19 基础底层继续推进（Mac mini / 最新 Wang）
+- 官方库最新构建全量回归进行中：VM 27/27、native 27/27 通过（jobs=20），AOT 进行中。
+- BlackEngine 2.4：`RecoveryStorage.wang` 与 `recovery_storage.ps1` 扩展到资产设置（`assets/post.json`）与手柄设置（`gamepad.settings.json`）真实磁盘草稿的 checkpoint/stale/recover 验证；`wang check tests/RecoveryStorage.wang` 通过（65 modules / 1652 functions / 145 structs），`PostSettings.test.wang` 8/8、`PadEditor.test.wang` 9/9。
