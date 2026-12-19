@@ -234,7 +234,9 @@ fn Enumerate(b:View) {
                     if(dir){
                         if(b.path!="" && Directory(rel)){Add(b,Entry(name,rel,true,0));}
                     }else if(b.path!="" || Manifest(name)){
-                        Add(b,Entry(name,rel,false,size));
+                        let item=Entry(name,rel,false,size);
+                        item.stamp=host.LStatStamp(Full(b,rel));
+                        Add(b,item);
                     }
                 }
             }
@@ -396,8 +398,9 @@ fn BatchParent(b:View,s:Scan,dir:string)->bool{
 fn Step(b:View,s:Scan)->bool{
     let item=b.entries.Get(s.index);
     if(!host.IsWindows()){
-        let changed=!item.ready || item.bytes!=0 || item.incomplete || item.stamp!=0;
-        item.ready=true;item.incomplete=false;item.stamp=0;
+        var changed=!item.ready || item.incomplete;
+        item.ready=true;item.incomplete=false;
+        if(item.stamp==0 && !item.folder){item.stamp=host.LStatStamp(Full(b,item.path));changed=true;}
         s.index+=1;s.total=0;s.skipped=false;s.counted=0;s.directories=0;s.hash=0;
         return changed;
     }
@@ -466,9 +469,65 @@ fn ResetLookup(b:View){
         b.listed=-1;
     }
 }
+fn PosixLookupAdd(b:View,item:Item){
+    Add(b,item);
+    if(Matches(b,b.entries.Len()-1)){
+        b.search.index.Push((b.entries.Len()-1) as int64);
+        if(b.awaiting==item.path){
+            b.awaiting="";
+            b.search.active=b.entries.Len()-1;
+            b.search.selected=b.search.index.Len()-1;
+        }
+    }
+}
+fn PosixLookup(b:View){
+    let queue:List<string> = List.New();
+    var i:int32=0;
+    let base=b.entries.Len();
+    while(i<base){
+        let item=b.entries.Get(i);
+        if(item.folder && item.path!="" && Directory(item.path) && Branch(b,item.path)<0){queue.Push(item.path);}
+        i+=1;
+    }
+    var directories:int64=queue.Len();
+    var scanned:int64=0;
+    while(queue.Len()>0 && b.entries.Len()<TreeLimit() && scanned<StepLimit()){
+        let dir=queue.Pop();
+        let rows=host.ListDir(Full(b,dir));
+        var j:int32=0;
+        while(j<rows.Len()){
+            let cols=rows.Get(j).Split("\t");
+            if(cols.Len()==3){
+                let isDir=cols.Get(0)=="1";
+                let name=cols.Get(2);
+                let rel=Join(dir,name);
+                if(Allowed(name) && rel.Len()<=240 && (!isDir || Directory(rel))){
+                    var bytes:int64=0;
+                    if(!isDir){bytes=ParseI64(cols.Get(1));}
+                    let item=Entry(name,rel,isDir,bytes);
+                    item.ready=true;
+                    item.stamp=host.LStatStamp(Full(b,rel));
+                    if(isDir){
+                        if(b.entries.Len()<TreeLimit() && directories<DirectoryLimit()){queue.Push(rel);directories+=1;}
+                        else{b.truncated=true;}
+                    }
+                    PosixLookupAdd(b,item);
+                }
+            }
+            scanned+=1;j+=1;
+        }
+    }
+    if(queue.Len()>0 || b.entries.Len()>=TreeLimit()){b.truncated=true;}
+}
 fn StartLookup(b:View){
     if(!b.single || b.listed>=0 || b.root==""){return;}
-    if(!host.IsWindows()){b.more=false;b.awaiting="";return;}
+    if(!host.IsWindows()){
+        b.more=false;b.truncated=false;b.awaiting="";
+        b.listed=b.entries.Len();
+        PosixLookup(b);
+        b.awaiting="";
+        return;
+    }
     ReleaseScan(b.scan);b.scan=Scanner();
     b.listed=b.entries.Len();
     let s=b.lookup;
@@ -687,7 +746,7 @@ fn PinAsset(b:View,path:string,pins:List<ptr>,kind:string)->PictureInfo{
         else if(kind=="wav"){budget=33554432;}
         else if(kind!="canvas"){budget=td.Budget(name);}
         let blob=host.BoundedSnapshot(Full(b,path),budget,true,1);
-        if(!Ptr.IsNull(blob.data)){info.bytes=blob.size;info.stamp=0;Ptr.Free(blob.data);}
+        if(!Ptr.IsNull(blob.data)){info.bytes=blob.size;info.stamp=host.LStatStamp(Full(b,path));Ptr.Free(blob.data);}
         return info;
     }
     let file=pins.Get(pins.Len()-1);

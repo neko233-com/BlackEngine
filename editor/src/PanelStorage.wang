@@ -45,7 +45,7 @@ fn Current(path:string)->Snapshot{
     if(host.Absent(path)){return Found("");}
     let text=Raw(path);
     if(text==""){return Failed("Unsafe, unreadable, empty or oversized editor document");}
-    if(path.EndsWith("\\production.tsv")){
+    if(path.EndsWith("production.tsv")){
         let data=board.Parse(text);
         if(!data.ok){return Failed(data.error);}
         return Found(text);
@@ -171,6 +171,7 @@ fn LockedCanvas(handles:List<ptr>,buf:ptr,project:string,path:string,relative:st
     return Found(text);
 }
 fn Access(root:string,writing:bool,expected:string,text:string,production:bool,asset:string)->Snapshot{
+    if(!host.IsWindows()){return PosixAccess(root,writing,expected,text,production,asset);}
     var project=root.Replace("/","\\");
     while(project.Len()>3 && project.EndsWith("\\")){project=project.Substr(0,project.Len()-1);}
     if(project.Len()<4 || !"abcdefghijklmnopqrstuvwxyz".Contains(project.Substr(0,1).ToLower()) ||
@@ -187,6 +188,91 @@ fn Access(root:string,writing:bool,expected:string,text:string,production:bool,a
     let result=Locked(handles,buf,project,folder,path,asset,writing,expected,text);
     while(handles.Len()>0){Ptr.CallI32(K("CloseHandle"),handles.Pop());}
     Ptr.Free(buf);host.Release(gate);
+    return result;
+}
+fn PosixWrite(path:string,expected:string,text:string)->bool{
+    if(expected!="" && Raw(path)!=expected){return false;}
+    let temp=path+"."+host.NewRoom()+".tmp";
+    if(!host.CreateExclusive(temp,text)){return false;}
+    if(!host.RenamePath(temp,path)){
+        host.RemovePath(temp);
+        return false;
+    }
+    return true;
+}
+fn PosixExact(path:string,part:string)->bool{
+    var slash:int32=path.Len()-1;
+    while(slash>0 && path.Substr(slash,1)!="/"){slash-=1;}
+    if(slash<=0){return false;}
+    let rows=host.ListDir(path.Substr(0,slash));
+    var i:int32=0;
+    while(i<rows.Len()){
+        let cols=rows.Get(i).Split("\t");
+        if(cols.Len()==3 && cols.Get(2)==part){return true;}
+        i+=1;
+    }
+    return false;
+}
+fn PosixLockedCanvas(project:string,path:string,relative:string,writing:bool,expected:string,text:string)->Snapshot{
+    let parts=relative.Split("/");
+    var entry=project;
+    var i:int32=0;
+    while(i<parts.Len()){
+        let part=parts.Get(i);
+        entry=entry+"/"+part;
+        let kind=host.LStatKind(entry);
+        if(!PosixExact(entry,part)){return Failed("Missing, unsafe or aliased canvas path");}
+        if(i+1<parts.Len()){
+            if(kind!="dir"){return Failed("Missing, unsafe or aliased canvas path");}
+        }else{
+            if(kind!="file"){return Failed("Missing, unsafe or aliased canvas path");}
+        }
+        i+=1;
+    }
+    if(entry!=path){return Failed("Invalid canvas path");}
+    let before=Raw(path);
+    if(before==""){return Failed("Unreadable, linked, empty or oversized canvas");}
+    if(writing && before!=expected){return Failed("Canvas changed externally");}
+    let parsed=canvas_asset.Decode(before);
+    if(parsed.error!=""){return Failed(parsed.error);}
+    if(!writing || text==before){return Found(before);}
+    if(!PosixWrite(path,before,text)){return Failed("Cannot replace canvas or file changed");}
+    return Found(text);
+}
+fn PosixAccess(root:string,writing:bool,expected:string,text:string,production:bool,asset:string)->Snapshot{
+    var project=root;
+    while(project.Len()>2 && project.EndsWith("/")){project=project.Substr(0,project.Len()-1);}
+    if(project.Len()<2 || !project.StartsWith("/") || !host.Safe(project)){return Failed("Invalid project root");}
+    let folder=project+"/Editor";
+    var path=folder+"/panels.beui";
+    if(production){path=folder+"/production.tsv";}
+    if(asset!=""){path=project+"/"+asset;}
+    let gate=host.Lock(path);
+    if(Ptr.IsNull(gate)){return Failed("Editor document is busy");}
+    var result=Failed("");
+    if(asset!=""){
+        result=PosixLockedCanvas(project,path,asset,writing,expected,text);
+    }else{
+        if(host.Absent(folder)){
+            if(!writing){result=Found("");host.Release(gate);return result;}
+            if(expected!=""){host.Release(gate);return Failed("Editor document was removed");}
+            if(!host.EnsureDir(folder)){host.Release(gate);return Failed("Cannot create Editor directory");}
+        }
+        if(host.LStatKind(folder)!="dir"){host.Release(gate);return Failed("Unsafe or inaccessible Editor directory");}
+        let before=Current(path);
+        if(!before.ok || !writing){
+            result=before;
+        }else if(before.text!=expected){
+            result=Failed("Editor document changed externally");
+        }else if(text==expected){
+            result=before;
+        }else if(!PosixWrite(path,expected,text)){
+            result=Failed("Cannot commit Editor document or file changed");
+        }else{
+            result=Found(text);
+        }
+    }
+    host.Release(gate);
     return result;
 }
 pub fn Read(root:string)->Snapshot{
