@@ -89,7 +89,8 @@ try {
         # Never treat a native panic as JSON or publish a partial stream.
         $stderr="$base/render.err"
         try {
-            $lines=@(Invoke-BeProcess "$base/bin/blackengine.exe" $argv 180 -ErrorFile $stderr)
+            $exe=Join-Path "$base/bin" (Get-BeExecutableName 'blackengine')
+            $lines=@(Invoke-BeProcess $exe $argv 180 -ErrorFile $stderr)
         }catch{
             if(Test-Path -LiteralPath $stderr){
                 $detail=Get-Content -LiteralPath $stderr -TotalCount 8

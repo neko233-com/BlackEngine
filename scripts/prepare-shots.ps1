@@ -44,7 +44,7 @@ try {
         } else {
             $out = Join-Path $work.FullName "build/shot-$(Split-Path $name -Leaf)"
             Invoke-BeProcess $wang @('build-bin', "src/$name.wang", '--backend', 'native', '--no-plugins', '-o', $out) $TimeoutSeconds
-            Invoke-BeProcess (Join-Path $out 'blackengine.exe') -TimeoutSeconds $TimeoutSeconds
+            Invoke-BeProcess (Join-Path $out (Get-BeExecutableName 'blackengine')) -TimeoutSeconds $TimeoutSeconds
         }
         foreach ($path in $paths) {
             if (!(Test-Path -LiteralPath "build/shots/$path" -PathType Leaf)) { throw "Missing shot $path" }

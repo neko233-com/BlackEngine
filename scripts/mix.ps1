@@ -128,7 +128,7 @@ try{
     try{
         $argv=@('--mix',$seek,"$blocks",$mode)+$tracks.ToArray()
         $stderr="$base/mix.err"
-        $probe=if($IsWindows){"$base/bin/blackengine.exe"}else{"$base/bin/blackengine"}
+        $probe=Join-Path "$base/bin" (Get-BeExecutableName 'blackengine')
         try{$lines=@(Invoke-BeProcess $probe $argv 120 -ErrorFile $stderr)}
         catch{
             $detail=Get-Content -LiteralPath $stderr -TotalCount 4 -ErrorAction SilentlyContinue

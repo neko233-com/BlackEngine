@@ -37,8 +37,8 @@ try{
     Push-Location -LiteralPath $base
     try{
         try{
-            $timing=Invoke-BeProcess "$base/xlsx/wang-excel.exe" @('source.xlsx','--sheet-file','items.json') 180 -ErrorFile "$base/import.err"
-            $data=Invoke-BeProcess "$base/engine/blackengine.exe" @() 180 -ErrorFile "$base/check.err"
+            $timing=Invoke-BeProcess (Join-Path "$base/xlsx" (Get-BeExecutableName 'wang-excel')) @('source.xlsx','--sheet-file','items.json') 180 -ErrorFile "$base/import.err"
+            $data=Invoke-BeProcess (Join-Path "$base/engine" (Get-BeExecutableName 'blackengine')) @() 180 -ErrorFile "$base/check.err"
         }catch{
             $message=foreach($f in 'import.err','check.err'){
                 if(Test-Path -LiteralPath $f){Get-Content -LiteralPath $f -TotalCount 6}

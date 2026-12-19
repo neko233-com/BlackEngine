@@ -69,7 +69,8 @@ function New-BeInputRunner([string]$Bin) {
     Push-Location -LiteralPath $root
     try {
         Invoke-BeProcess (Get-Wang) @('build-bin','src/editor/Desktop.wang','--backend','native','--no-plugins','-o',$Bin) 240 | Out-Null
-        return (Get-Item -LiteralPath "$Bin/blackengine.exe").FullName
+        $exe=Join-Path $Bin (Get-BeExecutableName 'blackengine')
+        return (Get-Item -LiteralPath $exe).FullName
     } finally { Pop-Location }
 }
 
