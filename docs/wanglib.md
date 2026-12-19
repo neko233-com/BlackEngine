@@ -141,7 +141,12 @@ AOT 可执行文件 118016 字节（0.11 MB）。`build/` 在 `.gitignore` 内�
    从镜像/AbiSignature 生成或绑定真实 native 函数；AOT 驱动本身走 Cranelift
    后端，但镜像方法不产 WyABI 入口。
 4. **CLI 生产链路**：`wang build-lib --format 2` 不存在；没有从 Wang 源码
-   工程产出 wanglib/2 容器的命令。
+   工程产出 wanglib/2 容器的命令。`tools/build-wanglib.ps1` 已作为统一包装：
+   默认 `-Format 1` 调现有 `wang build-lib`（`-o/--target/--provenance`），
+   `-Format 2`（或 `BE_WANGLIB_FORMAT=2`）先探测 CLI 是否支持 `--format`，
+   不支持时明确警告并回退 format 1；`tools/player.ps1` 在 staging 后把
+   gameplay 归档为 `<applicationId>-gameplay.wanglib` 放到产物目录，尚未由
+   Player 运行时装载 wanglib/2。
 5. **跨镜像 ImportRequirement 解析**：镜像可声明 import 需求，但没有在多个
    已加载镜像间做名字/签名解析与链接。
 6. **TypeRef 嵌套**：Array / FixedArray 的内层 TypeRef 只记录标签，内层载荷

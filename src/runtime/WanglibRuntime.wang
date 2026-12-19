@@ -23,6 +23,7 @@ pub class InstallResult {
     error: string;
     generation: int64;
     bound: int64;
+    format: int64;
 }
 
 pub class WanglibRuntime {
@@ -48,7 +49,7 @@ pub fn NewRuntime() -> WanglibRuntime {
 }
 
 fn IFail(msg: string) -> InstallResult {
-    return new InstallResult { ok: false, error: msg, generation: 0, bound: 0 };
+    return new InstallResult { ok: false, error: msg, generation: 0, bound: 0, format: 0 };
 }
 
 // Install a decoded candidate. First install seeds generation 1; later
@@ -99,7 +100,29 @@ pub fn InstallCandidate(rt: WanglibRuntime, lib: wl.Lib2Image) -> InstallResult 
     rt.has_old = true;
     rt.old_image = img;
     rt.last_error = "";
-    return new InstallResult { ok: true, error: "", generation: new_generation, bound: bound };
+    return new InstallResult { ok: true, error: "", generation: new_generation, bound: bound, format: 2 };
+}
+
+// Install a raw archive byte stream. The archive format/version is detected
+// first; the container (whole-body + section digests, sections, image mirror,
+// stack-map counts) is validated before any method is bound. Non-wanglib/2
+// archives are rejected explicitly, never silently cold-started.
+pub fn InstallBytes(rt: WanglibRuntime, bytes: List<int64>) -> InstallResult {
+    let version = wl.PeekVersion(bytes);
+    if (version == wl.VERSION_V1) {
+        rt.last_error = "unsupported wanglib v1 archive (wanglib/2 required)";
+        return IFail("unsupported wanglib v1 archive (wanglib/2 required)");
+    }
+    if (version != wl.VERSION_V2) {
+        rt.last_error = "unknown or unrecognized wanglib archive";
+        return IFail("unknown or unrecognized wanglib archive");
+    }
+    let decoded = wl.Decode(bytes);
+    if (!decoded.ok) {
+        rt.last_error = "wanglib decode rejected: " + decoded.error;
+        return IFail("wanglib decode rejected: " + decoded.error);
+    }
+    return InstallCandidate(rt, decoded.lib);
 }
 
 // Resolve an implementation at a specific generation (old frames keep the
@@ -120,4 +143,67 @@ pub fn PutHandle(rt: WanglibRuntime, value: int64, ty: int64) -> int64 {
 
 pub fn GetHandle(rt: WanglibRuntime, handle: int64) -> int64 {
     return ht.Get(rt.handles, handle);
+}
+
+// ---------------------------------------------------------------------------
+// HotReload.wang bridge
+//
+// Mirrors the editor HotReload.wang HotState contract: accepted-install /
+// reject counters, active version, last status and error. The state stays an
+// explicit argument; there is no hot-reload singleton (the native AOT backend
+// does not keep mutable globals alive across calls).
+// ---------------------------------------------------------------------------
+
+pub class WanglibHotState {
+    reload_count: int64;
+    reject_count: int64;
+    active_version: string;
+    last_status: string;
+    last_error: string;
+}
+
+pub fn HotStateNew() -> WanglibHotState {
+    return new WanglibHotState {
+        reload_count: 0,
+        reject_count: 0,
+        active_version: "",
+        last_status: "idle",
+        last_error: "",
+    };
+}
+
+// Install through the HotReload state: an accepted install advances the
+// active version; a rejection keeps the old module and the old version, and
+// records the reason on the state.
+pub fn HotInstall(st: WanglibHotState, rt: WanglibRuntime, bytes: List<int64>) -> InstallResult {
+    let res = InstallBytes(rt, bytes);
+    if (res.ok) {
+        st.reload_count += 1;
+        st.active_version = "gen-" + IntText(res.generation);
+        st.last_status = "ok";
+        st.last_error = "";
+    } else {
+        st.reject_count += 1;
+        st.last_status = "rejected";
+        st.last_error = res.error;
+    }
+    return res;
+}
+
+fn IntText(v: int64) -> string {
+    var x = v;
+    if (x < 0) { x = 0; }
+    if (x == 0) { return "0"; }
+    var parts: List<int64> = List.New();
+    while (x > 0) {
+        parts.Push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    var k = parts.Len() - 1;
+    while (k >= 0) {
+        out = out + "0123456789".Substr(parts.Get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
 }
