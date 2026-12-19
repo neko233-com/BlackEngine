@@ -123,7 +123,7 @@ Check 'shader dry-run planned' ($rep.status -eq 'planned' -and $rep.steps[0].sta
 
 Check 'shader2d.ps1 target exists' (Test-Path -LiteralPath (Join-Path $root 'tools/shader2d.ps1'))
 
-# ---- Jenkinsfile static audit: dispatcher stage names stay in sync ----
+# ---- BuildWorld pipeline static audit: registry, dry-run plan, dispatcher stage sync ----
 $dispatcherText = Get-Content -LiteralPath $ci -Raw
 $known = @()
 if ($dispatcherText -match "\`$known = '([^']+)'") {
@@ -131,37 +131,71 @@ if ($dispatcherText -match "\`$known = '([^']+)'") {
 }
 Check 'parsed dispatcher known stages' ($known.Count -ge 20) ($known -join ',')
 
-$jenkinsDir = Join-Path $root 'ci/jenkins'
-$jenkinsFiles = @(Get-ChildItem -LiteralPath $jenkinsDir -Filter 'Jenkinsfile.*' | Sort-Object Name)
-Check 'found Jenkinsfiles' ($jenkinsFiles.Count -ge 8) "count=$($jenkinsFiles.Count)"
+$buildworldDir = Join-Path $root 'ci/buildworld'
+$registryPath = Join-Path $buildworldDir 'projects.json'
+Check 'buildworld registry exists' (Test-Path -LiteralPath $registryPath)
+$bwRegistry = $null
+if (Test-Path -LiteralPath $registryPath) { $bwRegistry = Get-Content -LiteralPath $registryPath -Raw | ConvertFrom-Json -AsHashtable }
+Check 'buildworld registry schema 1' ($bwRegistry -and $bwRegistry.schema -eq 1)
+$bwProjects = if ($bwRegistry) { @($bwRegistry.projects) } else { @() }
+Check 'buildworld registry has 24 projects (8 platforms x 3 envs)' ($bwProjects.Count -eq 24) "count=$($bwProjects.Count)"
+$bwPlatforms = @($bwProjects | ForEach-Object { $_.platform } | Select-Object -Unique | Sort-Object)
+Check 'buildworld registry covers 8 platforms' ($bwPlatforms.Count -eq 8) ($bwPlatforms -join ',')
+$bwEnvs = @($bwProjects | ForEach-Object { $_.env } | Select-Object -Unique | Sort-Object)
+Check 'buildworld registry covers dev/staging/prod' (($bwEnvs -join ',') -eq 'dev,prod,staging') ($bwEnvs -join ',')
+$pipelinePaths = @($bwProjects | ForEach-Object { $_.pipeline_scm_path } | Select-Object -Unique | Sort-Object)
+Check 'buildworld registry references 8 pipelines' ($pipelinePaths.Count -eq 8) ($pipelinePaths -join ',')
+
+$legacyName = 'ci/' + 'jen' + 'kins'
+Check 'legacy CI directory removed' (-not (Test-Path -LiteralPath (Join-Path $root $legacyName)))
+$legacyFiles = @(Get-ChildItem -LiteralPath (Join-Path $root 'ci') -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like ('Jen' + 'kinsfile.*') })
+Check 'no legacy pipeline files under ci' ($legacyFiles.Count -eq 0) "count=$($legacyFiles.Count)"
+
 $envWhitelist = @('dev', 'staging', 'prod', 'wechat', 'douyin')
-foreach ($jf in $jenkinsFiles) {
-    $text = Get-Content -LiteralPath $jf.FullName -Raw
-    $isRelease = $jf.Name -eq 'Jenkinsfile.release'
-    if (-not $isRelease) {
-        Check "$($jf.Name) calls dispatcher" ($text -match 'ci/blackengine-ci\.ps1')
-    }
-    Check "$($jf.Name) declares DEPLOY_ENV" ($text -match 'DEPLOY_ENV')
+$pipelineFiles = @()
+foreach ($rel in $pipelinePaths) {
+    $full = Join-Path $root $rel
+    Check "buildworld pipeline exists: $rel" (Test-Path -LiteralPath $full)
+    if (-not (Test-Path -LiteralPath $full)) { continue }
+    $pipelineFiles += Get-Item -LiteralPath $full
+    $text = Get-Content -LiteralPath $full -Raw
+    Check "$rel calls dispatcher" ($text -match 'ci/blackengine-ci\.ps1')
+    Check "$rel declares DEPLOY_ENV" ($text -match 'DEPLOY_ENV')
+    Check "$rel uses pwsh steps" ($text -match "'pwsh'")
+    Check "$rel has no legacy CI reference" ($text -notmatch ('Jen' + 'kins'))
     foreach ($m in [regex]::Matches($text, "choices:\s*\[([^\]]+)\]")) {
         $tokens = [regex]::Matches($m.Groups[1].Value, "'([^']+)'") | ForEach-Object { $_.Groups[1].Value }
         foreach ($t in $tokens) {
             if ($envWhitelist -contains $t) { continue }
-            Check "$($jf.Name) choice '$t' is a dispatcher stage" ($known -contains $t)
+            Check "$rel choice '$t' is a dispatcher stage" ($known -contains $t)
         }
     }
 }
-
-$linuxFile = Join-Path $jenkinsDir 'Jenkinsfile.linux'
-Check 'Jenkinsfile.linux exists' (Test-Path -LiteralPath $linuxFile)
-if (Test-Path -LiteralPath $linuxFile) {
-    $linuxText = Get-Content -LiteralPath $linuxFile -Raw
-    Check 'linux gate defaults be-linux label' ($linuxText -match 'be-linux')
-    Check 'linux gate exposes gate stage' ($linuxText -match "'gate'")
-    Check 'linux gate archives build/ci' ($linuxText -match "build/ci/\*\*")
+$commonText = ($pipelineFiles | Where-Object { $_.Name -eq 'blackengine-common.pipeline.ts' } | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw })
+Check 'common declares BE_HOT_FULL' ($commonText -match "parameter\('BE_HOT_FULL', 'boolean'")
+foreach ($stageName in @('check', 'test', 'gate', 'all', 'pack', 'shader-lint', 'shader-probe', 'shader-verify', 'hot')) {
+    Check "common exposes stage $stageName" ($commonText -match "'$stageName'")
 }
+$releaseText = ($pipelineFiles | Where-Object { $_.Name -eq 'blackengine-release.pipeline.ts' } | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw })
+foreach ($flag in @('RUN_WINDOWS', 'RUN_ANDROID', 'RUN_IOS', 'RUN_WEB', 'RUN_HOT_UPDATE', 'RUN_LINUX', 'BE_HOT_FULL')) {
+    Check "release declares $flag" ($releaseText -match "parameter\('$flag', 'boolean'")
+}
+Check 'release RUN_LINUX defaults false' ($releaseText -match "parameter\('RUN_LINUX', 'boolean', \{ default: false")
+
+$bwPlanFile = Join-Path $out 'buildworld-plan.json'
+$bwPlanText = (& $pwsh -NoProfile -NonInteractive -File (Join-Path $buildworldDir 'plan-buildworld.ps1') -OutFile $bwPlanFile 2>&1 | Out-String)
+Check 'buildworld dry-run plan exits 0' ($LASTEXITCODE -eq 0) $bwPlanText
+if (Test-Path -LiteralPath $bwPlanFile) {
+    $bwPlan = Get-Content -LiteralPath $bwPlanFile -Raw | ConvertFrom-Json -AsHashtable
+    Check 'buildworld dry-run plans 24 projects' ($bwPlan.ok -eq $true -and $bwPlan.projects -eq 24 -and $bwPlan.failed -eq 0) "projects=$($bwPlan.projects) failed=$($bwPlan.failed)"
+    $orchestrator = @($bwPlan.plan | Where-Object { $_.orchestrator -eq $true })
+    Check 'buildworld dry-run covers 3 release orchestrators' ($orchestrator.Count -eq 3) "count=$($orchestrator.Count)"
+}
+$bwStaticText = (& $pwsh -NoProfile -NonInteractive -File (Join-Path $buildworldDir 'verify-buildworld.ps1') -StaticOnly 2>&1 | Out-String)
+Check 'buildworld static verification exits 0' ($LASTEXITCODE -eq 0) $bwStaticText
 
 # ---- pure pwsh + Wang rule: no banned interpreter in CI sources ----
-$ciSources = @((Join-Path $root 'ci/blackengine-ci.ps1')) + @($jenkinsFiles.FullName)
+$ciSources = @((Join-Path $root 'ci/blackengine-ci.ps1')) + @($pipelineFiles.FullName) + @((Join-Path $buildworldDir 'buildworld-common.ps1'), (Join-Path $buildworldDir 'register-projects.ps1'), (Join-Path $buildworldDir 'verify-buildworld.ps1'), (Join-Path $buildworldDir 'plan-buildworld.ps1'))
 foreach ($src in $ciSources) {
     $srcText = Get-Content -LiteralPath $src -Raw
     $name = [IO.Path]::GetFileName($src)

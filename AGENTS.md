@@ -8,10 +8,11 @@
 - **超快编译、并行与 SIMD**：优先并行构建（`WANG_BUILD_JOBS`）、Cranelift fast-compile 路径优化、SSE2/NEON/AVX2 等真实 SIMD；性能改动必须记录前后实测。
 - **100% 落地 PLAN 与最新引擎能力**，不保留 legacy 写法，不提前宣称完成。
 
-## 0.1 Wang 语言位置与混合 AOT 规范（2026-12-19）
+## 0.1 Wang 语言位置与混合 AOT 规范（2026-12-19，最终版热更方案）
 
+- **最终版热更方案**：AOT 原生（Cranelift）+ 内嵌 WangVM 解释执行 `wanglib/2` 就是最终版热更，Hybrid AOT/WangLib 是唯一正式热更路径，原生优先、按最高性能设计；不存在「第二代/二代热更」的说法，文档、脚本、测试与运行时命名统一用「Hybrid AOT / WangLib」。
 - **Wang 语言一定在兄弟目录 `../wang`**：不存在就浅克隆 `git clone --depth 1 https://github.com/neko233-com/wang.git ../wang`（官方库用 `../wang/scripts/sync-libraries.sh` 浅克隆同步）；禁止把语言源码复制或嵌入 BlackEngine。
-- **打包形态**：引擎/运行时走 Cranelift AOT native；玩法走 `wanglib/2`（完整 `wangmeta` 镜像 + WBC v1 字节码 + safepoint 栈图）由内嵌 WangVM 执行，规范见 `../wang/openspec/changes/wanglib-hybrid-aot/design.md` 与 `../wang/AGENTS.md §0.1`。
+- **打包形态**：引擎/运行时走 Cranelift AOT native；玩法走 `wanglib/2`（完整 `wangmeta` 镜像 + WBC v1 字节码 + safepoint 栈图）由内嵌 WangVM 解释执行，规范见 `../wang/openspec/changes/wanglib-hybrid-aot/design.md` 与 `../wang/AGENTS.md §0.1`。
 - **边界**：热更只覆盖镜像 `exports` 的 WangLib 公共 API，不承诺任意引擎 native 方法可热更；跨边界引用只经 `HandleTable`；模型/玩法数据布局哈希变化必须拒绝迁移而不是静默冷启。
 - **持续开发节奏**：不写「强制一小时」。单轮执行不足 10 分钟就继续做到至少 10 分钟；多任务连续推进，不做一个就停；每项须有验收标准和收敛条件。
 
@@ -73,9 +74,9 @@
 - 2D 和 3D 模板在 templates/sources，使用 templates/catalog.json 和 SHA-256 校验，在受管临时副本执行 tools/test-templates.ps1。不要初始化外部子模块。
 - [图标与尺寸](docs/creator.md)：源图 assets/branding/app.svg 或项目 assets/icon.svg。编辑源 SVG，不编辑 PNG / ICO。设备清单 templates/devices.json，非系统模拟器。PSD 先看 docs/psd.md；扩展字段先看 docs/inspector-library.md。
 
-## 命令（本地 PowerShell + Jenkins 流水线，无 GitHub Actions）
+## 命令（本地 PowerShell + BuildWorld 流水线，无 GitHub Actions）
 
-- CI/CD 入口是 `ci/blackengine-ci.ps1`（plan/run/doctor/self-test，阶段定义见 `docs/ci-cd.md`）与 `ci/jenkins/Jenkinsfile.*`（多平台 × dev/staging/prod 环境，`Jenkinsfile.release` 编排下游任务）；`ci/test-ci.ps1` 为 31 项静态/干跑断言。热更本地全流程验证用 `tools/verify-hot-update.ps1`。
+- CI/CD 入口是 `ci/blackengine-ci.ps1`（plan/run/doctor/self-test，阶段定义见 `docs/ci-cd.md`）与 `ci/buildworld/pipelines/*.pipeline.ts`（BuildWorld 多平台 × dev/staging/prod，注册表 `ci/buildworld/projects.json` 共 24 个项目，`blackengine-release.pipeline.ts` 按 `RUN_*` 参数编排平台阶段）；校验/干跑用 `ci/buildworld/plan-buildworld.ps1`、`verify-buildworld.ps1`、`register-projects.ps1`，`ci/test-ci.ps1` 为离线静态/干跑断言（当前 180 项）。热更本地全流程验证用 `tools/verify-hot-update.ps1`。
 
 - Windows 工具和编辑器按[发行说明](docs/windows-release.md)默认只出免安装 ZIP，MSI 开关默认关闭。日常验证用 `pack plan`、`pack plan msi` 和 `tools/test-windows-release.ps1`，不创建发行包、不安装。游戏 Player 独立发布。
 - [Wang 素材库](docs/asset-library.md)、[UI 预设](docs/ui-presets.md)和[2D Shader](docs/shader2d.md)分别运行 tools/test-asset-library.ps1、tools/test-ui-presets.ps1 和 tools/test-shader2d.ps1。组合示例用 tools/preview-field-guide.ps1。资源导入不执行包代码，不向系统模板添加业务依赖。

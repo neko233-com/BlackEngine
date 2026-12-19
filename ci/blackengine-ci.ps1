@@ -1,12 +1,13 @@
 #requires -Version 7.5
 <#
 .SYNOPSIS
-    BlackEngine CI/CD dispatcher. One entry point for Jenkins agents and local runs.
+    BlackEngine CI/CD dispatcher. One entry point for BuildWorld pipelines and local runs.
 
 .DESCRIPTION
-    Every platform pipeline calls `ci/blackengine-ci.ps1 run -Stage <stage>` instead of
-    duplicating commands inside Groovy. `-DryRun` prints the resolved steps without
-    touching the workspace, so a Jenkinsfile change can be reviewed locally.
+    Every platform pipeline (ci/buildworld/pipelines/*.pipeline.ts) calls
+    `ci/blackengine-ci.ps1 run -Stage <stage>` instead of duplicating commands inside
+    the pipeline DSL. `-DryRun` prints the resolved steps without touching the workspace,
+    so a BuildWorld pipeline change can be reviewed locally with `plan` or `run -DryRun`.
 
     Stages:
       check       environment report (tools/be.ps1 status)
