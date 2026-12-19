@@ -27,7 +27,9 @@ try {
         if($Browser){
             $browserArgs=@("$root/web/verify-wave-preview.mjs",$full.path,$path)
             if($BrowserExecutable){$browserArgs+=$BrowserExecutable}
-            Invoke-BeProcess (Get-Command node.exe).Source $browserArgs 45 | Write-Host
+            $nodeCmd=if ($IsWindows) { Get-Command node.exe -ErrorAction SilentlyContinue | Select-Object -First 1 } else { Get-Command node -ErrorAction SilentlyContinue | Select-Object -First 1 }
+            if (!$nodeCmd) { throw 'node is required for the browser preview' }
+            Invoke-BeProcess $nodeCmd.Source $browserArgs 45 | Write-Host
         }
         [pscustomobject]@{channels=$channels;hash=$full.hash;rangeHash=$part.hash} | ConvertTo-Json -Compress
     }

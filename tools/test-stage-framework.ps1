@@ -103,7 +103,7 @@ fn main() {
         if ($vm -cne 'fw-input-ok') {throw 'Interpreter fw import failed'}
         try { Invoke-BeProcess $wang @('build-bin',$entry,'--backend','native','--no-plugins','-o',"$s/bin") 600 }
         catch { throw "Native fw import failed: $_" }
-        try { $native=Invoke-BeProcess "$s/bin/blackengine.exe" @() 120 }
+        try { $fwExe=Get-BeExecutableName 'blackengine'; $native=Invoke-BeProcess "$s/bin/$fwExe" @() 120 }
         catch { throw "Native fw output differs: $_" }
         if ($native -cne $vm) {throw 'Native fw output differs'}
     }

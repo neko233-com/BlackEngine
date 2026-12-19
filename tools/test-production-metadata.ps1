@@ -26,7 +26,7 @@ $savedWang=$env:WANG_EXE
 $run=New-BeRunCache
 try {
     $base=$run.FullName
-    $env:WANG_EXE="$base/never-start-wang.exe"
+    $env:WANG_EXE="$base/never-start-wang"
     $project="$base/Game"
     $null=& "$PSScriptRoot/templates.ps1" -Action Create -Id demo3d -Project $project -ScenePreset gameplay
     [void][IO.Directory]::CreateDirectory("$project/Editor")

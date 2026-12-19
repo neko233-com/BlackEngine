@@ -17,7 +17,7 @@ Push-Location $root
 try {
     & $w build-bin $src --backend native --no-plugins -o "$out/bin"
     if ($LASTEXITCODE) { throw 'Native scene harness build failed' }
-    $exe=(Get-Item "$out/bin/blackengine.exe").FullName
+    $exe=(Get-Item (Join-Path "$out/bin" (Get-BeExecutableName 'blackengine'))).FullName
     # Preserve decimal literals across the release CLI native JSON integer path.
     $a=gc assets/player.scene.json -Raw|ConvertFrom-Json
     function Decimal([double]$x){$x.ToString('R',[Globalization.CultureInfo]::InvariantCulture)}

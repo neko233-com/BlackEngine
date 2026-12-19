@@ -19,7 +19,7 @@ Windows / Android / iOS / Switch 的原生目标不经 wasm。微信和抖音走
 
 | 后端 | 目标 / GPU API | 状态 | 编译需要什么 | 运行需要什么 | 本机能否实跑 |
 |---|---|---|---|---|---|
-| `soft` | Windows x64，软件光栅（纯 Wang） | 实测通过 | Wang 工具链（解释器或 Cranelift native AOT） | 无厂商运行时；帧缓冲为纯 Wang 列表，PNG 由内置编码器落盘 | 实测通过：`build-bin --backend native` 产物跑通，落 `build/shots/platform-soft.png` |
+| `soft` | 纯 Wang 软件光栅（Linux / Windows x64） | 实测通过 | Wang 工具链（解释器或 Cranelift native AOT） | 无厂商运行时；帧缓冲为纯 Wang 列表，PNG 由内置编码器落盘 | 实测通过：Linux VM 解释器 + native AOT 契约通过（§3.1）；Windows native 产物落 `build/shots/platform-soft.png` |
 
 | `vulkan` | Windows / Linux / Android，Vulkan（SPIR-V） | `[partial]` FFI 真探测 + 物理设备 + 离屏 clear 回读 + **图形管线与三角形回读实测通过**（64×48，384 个非清屏像素）；描述符集 / UBO / sampler / 深度附件 / 交换链未接 | Wang CLI（FFI 已通）+ 可选 Vulkan SDK；Android 另需 NDK | 系统 `vulkan-1.dll` / `libvulkan.so`（驱动提供） | 实测通过（回读）：RTX 2080 SUPER；缺驱动时报 `graphics: Vulkan loader not found (vulkan-1.dll). Install current GPU drivers.` |
 | `metal` | iOS / iPadOS / macOS，Metal（MSL） | `[blocked]` 需 FFI + macOS 设备；MSL 源可全平台生成 | Xcode `metal`（仅 iOS 路线①预编译 `metallib`；默认运行时编译则不需要） | Metal 系统框架 | **未验证（缺 macOS 设备）**：仅 MSL 源生成 + 语法自检 |
@@ -43,6 +43,54 @@ Windows / Android / iOS / Switch 的原生目标不经 wasm。微信和抖音走
 | `switch` | 未验证 | `[blocked]` 缺 NDA SDK | `[blocked]` 缺 NDA SDK | `[blocked]` 缺 NDA SDK | `[blocked]` 缺 NDA SDK | `[blocked]` 缺 NDA SDK |
 
 ## 3. 验证记录（本机实跑）
+
+### 3.1 Linux x64 VM（2026-12-19，Cranelift native AOT）
+
+环境：Linux x64 虚拟机，`WANG_EXE=…/wang/target/release/wang`，`DISPLAY=:99.0`（llvmpipe 软件 GL），pwsh 7.5。
+
+```powershell
+# Wang 平台契约（VM 解释器 + native AOT 各跑一遍）
+$w = $env:WANG_EXE
+& $w test tests/PlatformBackends.test.wang -j 1
+& $w test tests/PlatformBackends.test.wang --native -j 1
+& $w test tests/PlatformTargets.test.wang -j 1
+& $w test tests/PlatformTargets.test.wang --native -j 1
+```
+
+- `PlatformBackends`：VM `10 passed, 0 failed`；native `10 passed, 0 failed`。
+- `PlatformTargets`：VM `11 passed, 0 failed`；native `11 passed, 0 failed`。
+- 平台选择辅助函数干跑：`Get-BeHostPlatform=linux`、`Get-BeHostArchitecture=x64`、triple `linux-x64`；`Get-BeExecutableName blackengine` 在 Linux 返回 `blackengine`（不带 `.exe`），Windows 才补 `.exe`。
+
+Linux 实跑通过的工具链/校验脚本（pwsh 7.5，解释器 + native 双后端）：
+
+| 脚本 | 结果 |
+|---|---|
+| `tools/test-gui-lock.ps1` | v1/v2 lock 校验通过 |
+| `tools/test-production-metadata.ps1` | 19 rejected，边界通过 |
+| `tools/test-reload-schema.ps1` | 44 refusals，schema 指纹通过 |
+| `tools/test-stage-damage-prefab.ps1` | 66 refusals，阶段隔离通过 |
+| `tools/test-post-settings.ps1` | 1 missing / 6 valid / 118 rejected |
+| `tools/test-project-signatures.ps1` | BEP1/BE1..5 签名与离线修复通过 |
+| `tools/test-export-staging.ps1` | 本地导出守卫通过 |
+| `tools/test-ui-presets.ps1` | VM 6 + native 6，帧 hash 一致 |
+| `tools/test-scene-matrix.ps1 -Count 4096` | VM/native 双后端一致；native 产物名 `blackengine`（无 `.exe`） |
+| `tools/test-stage-framework.ps1` | 21 rejected（未带 `-Framework`） |
+| `tools/test-bundle.ps1` | 回环 TLS、续传、签名失败、离线修复、剪枝通过 |
+| `tools/test-wang-gui.ps1` | gui VM 53 + native 53；hello/mesh 经 llvmpipe GL 回读，深度与 UI 遮罩断言通过；HWND 探针在 linux 按分支跳过 |
+| `tools/test-vfx-render.ps1` | VM 4 + native 4 |
+| `tools/test-asset-library.ps1` | VM 2 + native 2；native 产物 `blackengine-asset-library` 回读与 VM 一致 |
+
+Linux 未验证 / 被环境卡住（不冒充通过）：
+
+- `tools/test-export-web.ps1`、`tools/test-mini-game.ps1`：本机 wang 缺少 `--emit-cpp`（C++ emitter），web/wasm 导出在 `web/compile-game.ps1` 前置检查被拒；需带 C++ emitter 的 wang 工具链复测。
+- `tools/test-wave-preview.ps1`：`scripts/preview.ps1` 仍写死 `bin/blackengine.exe`（该脚本不在本次审计范围），Linux 产物无 `.exe` 后缀，未跑到浏览器预览段。
+- `tools/test-audio-monitor.ps1`： staged native 构建在上游缺引擎源文件处失败，未到达本次修复的 native 二进制段；待上游补齐暂存源后复测。
+- `tools/test-asset-audit.ps1`：`nested` 路径拒绝用例在上游被接受（路径越界判断差异），发生在 native 构建之前；非本次脚本改名问题。
+- `tools/test-framework-project.ps1`：缺少外部 `Framework233-BlackEngine` checkout，本机无法运行。
+- Windows 专用探针（本机无 Windows 实机，本轮未验证）：`test-apple-bridge.ps1`、`test-game-budget.ps1`、`test-game-snapshot.ps1`、`test-code-watch.ps1`、`test-damage-game.ps1`、`test-hit-flash.ps1`、`test-live-graph.ps1`、`test-font-ui.ps1`、`test-windows-msi.ps1`、`test-windows-msi-install.ps1`、`test-windows-release.ps1`。
+- macOS / iOS / Metal：无设备，全部 `未验证`。
+
+### 3.2 Windows x64（历史记录）
 
 ```powershell
 $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"

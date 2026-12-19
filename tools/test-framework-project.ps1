@@ -4,7 +4,8 @@
 param([string]$FrameworkRoot="$PSScriptRoot/../../Framework233-BlackEngine")
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
-$cli=if ($env:WANG_EXE) { $env:WANG_EXE } else { "$PSScriptRoot/../../wang/target/release/wang.exe" }
+$wangName=if ($IsWindows) { 'wang.exe' } else { 'wang' }
+$cli=if ($env:WANG_EXE) { $env:WANG_EXE } else { "$PSScriptRoot/../../wang/target/release/$wangName" }
 $root=[IO.Directory]::CreateDirectory("$PSScriptRoot/../build/framework-project/$([guid]::NewGuid().ToString('N'))").FullName
 function Test-Wang([string]$Path) {
     & $cli test $Path

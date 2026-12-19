@@ -74,7 +74,8 @@ function Get-BeGuiRoot([string]$Editor="$PSScriptRoot/../editor") {
         $commits=@($head,$tagCommit)
         $changes=@(& $git -C $root status --porcelain --untracked-files=all -- wang.toml src fonts)
     }else{
-        $options=@('--no-optional-locks','-C',$root,'-c','core.fsmonitor=false','-c','core.hooksPath=NUL')
+        $nullDevice=if($IsWindows){'NUL'}else{'/dev/null'}
+        $options=@('--no-optional-locks','-C',$root,'-c','core.fsmonitor=false',"-c","core.hooksPath=$nullDevice")
         $url=& $git @options remote get-url origin
         if($LASTEXITCODE -or $url -cne $pin.Git){throw 'Unexpected wang-gui cache origin'}
         $commits=@(& $git @options rev-parse HEAD "refs/tags/$($pin.Tag)^{commit}")

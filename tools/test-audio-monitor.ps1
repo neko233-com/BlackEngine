@@ -93,7 +93,8 @@ try{
     Push-Location -LiteralPath "$d/check"
     try{
         Invoke-BeProcess $compiler @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',"$d/check/bin") 120 | Out-Null
-        Invoke-BeProcess "$d/check/bin/blackengine.exe" @() 30
+        $beExe=Get-BeExecutableName 'blackengine'
+        Invoke-BeProcess "$d/check/bin/$beExe" @() 30
     }finally{Pop-Location}
     "PASS 25 blocks, 24000 exact stereo frames, $asymmetric asymmetric peaks, 2 isolated mic routes, 5 rejected runs, silent padding"
 }finally{Close-BeRunCache $lease}

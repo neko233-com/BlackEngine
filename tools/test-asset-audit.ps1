@@ -150,7 +150,8 @@ try{
     try{
         $arguments=@('cn','shop')+$sources
         $vm=Invoke-BeProcess $wang (@('run',"$package/examples/Inspect.wang",'--')+$arguments) 120 -SlotWaitSeconds 30
-        $native=Invoke-BeProcess "$work/bin/blackengine-asset-audit.exe" $arguments 60 -SlotWaitSeconds 30
+        $nativeExe=Get-BeExecutableName 'blackengine-asset-audit'
+        $native=Invoke-BeProcess "$work/bin/$nativeExe" $arguments 60 -SlotWaitSeconds 30
         if($native -cne $vm -or $native -cne "verified $($sources.Count) of $($sources.Count) assets, $total bytes"){throw "Reader mismatch: $vm / $native"}
     } finally {Pop-Location}
     [ordered]@{audit='ok';mapped=$result.count;graph=$selected.Audit.replaced;rejections=$rejections.Count;

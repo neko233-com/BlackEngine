@@ -44,8 +44,9 @@ try{
     }finally{Pop-Location}
     Push-Location $game
     try{
+        $libExe=Get-BeExecutableName 'blackengine-asset-library'
         $check=Invoke-AssetTest run "$lib/examples/Inspect.wang" '--' '.'
-        $actual=Invoke-BeProcess "$bin/blackengine-asset-library.exe" @('.') 60 -SlotWaitSeconds 30
+        $actual=Invoke-BeProcess "$bin/$libExe" @('.') 60 -SlotWaitSeconds 30
         if($actual -cne $check -or $check -notmatch 'Wang library PASS'){throw 'Different imported bytes'}
     }finally{Pop-Location}
 
@@ -65,7 +66,7 @@ try{
     if($large.entries -ne $Entries -or $large.copied -ne 1 -or $large.objects -ne 1){throw 'Group did not reuse shared bytes'}
     Push-Location $game
     try {
-        $resolved=Invoke-BeProcess "$bin/blackengine-asset-library.exe" @('.',"$Entries") 90 -SlotWaitSeconds 30
+        $resolved=Invoke-BeProcess "$bin/$libExe" @('.',"$Entries") 90 -SlotWaitSeconds 30
         if($resolved -cne "Resolved aliases $Entries"){throw 'Failed to resolve aliases in Wang'}
     }finally{Pop-Location}
     # Catalog entries may reference assets through stable GUID sidecars.
