@@ -20,7 +20,7 @@ import "../../src/assets/Manager.wang" as assets;
 import "../../src/core/Scene.wang" as scene;
 import fs;
 @Version("1")
-@test
+@Test
 fn consume_real_psd() {
     let doc = psd.Load("$dir/cooked");
     AssertEq(doc.error, "");

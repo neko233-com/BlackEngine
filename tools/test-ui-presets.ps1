@@ -25,7 +25,7 @@ try {
             $null = Invoke-PresetTool $wang @('build-bin',"examples/$example.wang",'--backend','native','--no-plugins','-o',$out) 180
             Push-Location -LiteralPath $out
             try {
-                $result = Invoke-PresetTool "$out/blackengine-ui-presets.exe" @() 90
+                $result = Invoke-PresetTool "$out/$(Get-BeExecutableName 'blackengine-ui-presets')" @() 90
                 if ($example -eq 'generate') {
                     foreach ($file in 'art/items.png','art/terrain.png','audio/select.wav') {
                         $expected = Get-FileHash -LiteralPath "$root/assets/$file" -Algorithm SHA256

@@ -87,3 +87,21 @@ function Test-BeWangCppEmitter {
     $script:BeWangCppEmitterCache[$key] = $has
     return $has
 }
+
+function Test-BeWangGuiHostBackend {
+    param([string]$GuiRoot,[string]$Platform='auto')
+    $resolved=Resolve-BePlatform $Platform
+    if(Test-Path -LiteralPath (Join-Path $GuiRoot "src/$resolved.wang") -PathType Leaf){return $true}
+    # Current wang-gui keeps all OS boundaries in src/windows.wang while the
+    # public module keeps its historical name. Detect the host implementation
+    # before declaring the native backend unavailable.
+    $single=Join-Path $GuiRoot 'src/windows.wang'
+    if(!(Test-Path -LiteralPath $single -PathType Leaf)){return $false}
+    $source=[IO.File]::ReadAllText($single)
+    switch($resolved){
+        'windows' { return $source -match 'CreateWindowExW' }
+        'macos' { return $source -match '(?m)^fn mac_open\(' }
+        'linux' { return $source -match '(?m)^fn linux_open\(' }
+    }
+    return $false
+}
