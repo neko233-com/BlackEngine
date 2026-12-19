@@ -13,7 +13,7 @@ $rules=$rules.Replace('    enemies: List<Enemy>;', "    enemies: List<Enemy>;`n 
 $rules=$rules.Replace('        enemies: none,', "        enemies: none,`n        flashes: List.New(),")
 $rules=$rules.Replace('enemies: es, bullets: bs, gems: gs, choices:', 'enemies: es, flashes: ghosts, bullets: bs, gems: gs, choices:')
 $rules=$rules.Replace('hp_max: eh, cd: 0 }','hp_max: eh, cd: 0, flash: 0, uid: s.frames * 3 + n + 1 }')
-$rules=$rules.Replace('fn copy_state(prev: GameState) -> GameState {',@'
+$rules=$rules.Replace('fn CopyState(prev: GameState) -> GameState {',@'
 fn CloneEnemy(e: Enemy, advance: bool) -> Enemy {
     var flash = e.flash;
     if (advance && flash > 0) { flash -= 1; }
@@ -30,8 +30,8 @@ fn CopyState(prev: GameState, step: bool) -> GameState {
         j += 1;
     }
 '@)
+$rules=$rules.Replace('es.Push(new Enemy { x: e.x, y: e.y, kind: e.kind, hp: e.hp, hp_max: e.hp_max, cd: e.cd });','es.Push(CloneEnemy(e, advance));')
 $rules=$rules.Replace("CopyState(prev);`n    if (s.status != `"play`"", "CopyState(prev, true);`n    if (s.status != `"play`"").Replace('CopyState(prev);','CopyState(prev, false);')
-$rules=$rules.Replace("copy_state(prev);`n    if s.status != `"play`"", "copy_state(prev, true);`n    if s.status != `"play`"").Replace('copy_state(prev);','copy_state(prev, false);')
 $rules=$rules.Replace('    let e = s.enemies.Get(ei as int32);\n    e.hp = e.hp - dmg;',@'
     if (e.hp <= 0 || dmg <= 0) { return; }
     e.flash = 6;

@@ -247,8 +247,10 @@ try {
         try {
             $dest = [IO.Directory]::CreateDirectory("$($work.FullName)/replay").FullName
             Invoke-Wang @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',$dest)
-            $exe = @(Get-ChildItem -LiteralPath $dest -Filter '*.exe' -File)
-            if ($exe.Count -ne 1) { throw 'Expected one native replay executable' }
+            $exe = @(if ($IsWindows) { Get-ChildItem -LiteralPath $dest -Filter '*.exe' -File } else {
+                Get-ChildItem -LiteralPath $dest -File | Where-Object { $_.Extension -eq '' }
+            })
+            if ($exe.Count -ne 1) { throw "Expected one native replay executable, found $($exe.Count)" }
             [void][IO.Directory]::CreateDirectory("$dest/build/shots")
             Push-Location -LiteralPath $dest
             try {
