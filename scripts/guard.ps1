@@ -77,13 +77,15 @@ function Get-Wang {
     }
     foreach ($repo in @("$PSScriptRoot/../../wang", "$HOME/Desktop/Code/neko233-Projects/wang")) {
         foreach ($profile in 'release', 'debug') {
-            $candidate = Join-Path $repo "target/$profile/wang.exe"
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-                return (Get-Item -LiteralPath $candidate).FullName
+            foreach ($name in 'wang.exe', 'wang') {
+                $candidate = Join-Path $repo "target/$profile/$name"
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                    return (Get-Item -LiteralPath $candidate).FullName
+                }
             }
         }
     }
-    throw 'wang.exe not found. Set WANG_EXE to the compiler executable.'
+    throw 'wang not found. Set WANG_EXE to the compiler executable.'
 }
 
 function Get-BeCacheRoot {
@@ -264,7 +266,8 @@ function Invoke-BeProcess {
         [ValidateRange(0, 30)][int]$SlotWaitSeconds = 0
     )
     $ErrorActionPreference = 'Stop'
-    if (!$IsWindows) { throw 'BlackEngine process guard requires Windows and pwsh 7.7+' }
+    if ($PSVersionTable.PSVersion -lt [version]'7.7') { throw 'BlackEngine process guard requires pwsh 7.7+' }
+    if (!$IsWindows -and !$IsMacOS -and !$IsLinux) { throw 'BlackEngine process guard supports Windows, macOS and Linux' }
     if ($TestQueue) {
         if ($InputFile -or $TestQueue.Count -gt 31 -or !$ArgumentList.Count -or $ArgumentList[0] -cne 'test') {
             throw 'Expected up to 32 test commands without stdin'
@@ -307,7 +310,8 @@ function Invoke-BeProcess {
         if ($drive.AvailableFreeSpace -lt $MinFreeMiB * 1MB) { throw "Less than $MinFreeMiB MiB free on $drive" }
         $run = New-BeRunCache
 
-        $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
+        $pwshHost = Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })
+        $info = [Diagnostics.ProcessStartInfo]::new($pwshHost)
         foreach ($arg in '-NoProfile', '-NonInteractive', '-File', "$PSScriptRoot/guard.ps1", '-RunChild') {
             $info.ArgumentList.Add($arg)
         }

@@ -55,7 +55,9 @@ try {
     $env:WANG_EXE = $wang
     # git-next currently creates a partial clone on --depth 1 --branch.
     # Package tests require full Git for Windows, scoped to these child processes.
-    $gitExe = Get-Command git.exe -All | Where-Object { $_.FileVersionInfo.ProductName -eq 'Git' -or $_.FileVersionInfo.FileDescription -eq 'Git for Windows' } | Select-Object -First 1
+    $gitExe = if ($IsWindows) {
+        Get-Command git.exe -All -ErrorAction SilentlyContinue | Where-Object { $_.FileVersionInfo.ProductName -eq 'Git' -or $_.FileVersionInfo.FileDescription -eq 'Git for Windows' } | Select-Object -First 1
+    } else { $null }
     if ($gitExe) {
         $gitDir=Split-Path $gitExe.Source
         # Prefer the actual binary over the cmd launcher. The package test
