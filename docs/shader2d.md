@@ -77,6 +77,23 @@ fn example(v:gui.Ui,t:gui.Texture){
 
 `Check` 调用 `gui.mesh_shader`（wang-gui 锁定版）拿驱动日志，成功即释放程序对象。窗口未激活时返回 `shader2d: window is not active; create and poll the window first`。`Create` 激活失败时也返回同一错误文本，不再只有 `not initialized`。
 
+### 统一入口（BlackEngine 工具链）
+
+仓根旧 PowerShell 入口按当前主机平台自动选路，不要求调用方拼 wang-gui 参数：
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 shader                 # 同 verify：10 VM + 10 native 单测 + AOT diagnose lint/probe + 16 像素
+pwsh -NoProfile -File ./tools/be.ps1 shader lint            # 离线契约检查（无需 GPU/窗口，任意主机平台）
+pwsh -NoProfile -File ./tools/be.ps1 shader sources         # 打印内建 GLSL 与 uniform 契约（无需 GPU）
+pwsh -NoProfile -File ./tools/be.ps1 shader probe           # 实机编译/链接诊断（按主机平台选 wang-gui 宿主后端）
+pwsh -NoProfile -File ./tools/shader2d.ps1 -Action probe -Json    # 机器可读一行 JSON
+```
+
+- `tools/be.ps1 shader ...` 转发到 `tools/shader2d.ps1`；`verify` 再调用 `tools/test-shader2d.ps1`。
+- 选路口径：`Get-BeHostPlatform`（windows/linux/macos）→ 锁定 wang-gui 是否实现该平台宿主后端（`Test-BeWangGuiHostBackend`，检查 `src/<platform>.wang` 或单文件 `src/windows.wang` 的 `CreateWindowExW`/`mac_open`/`linux_open`）。无宿主后端时 `lint`/`sources` 仍可用；`probe`/`verify` 的 GPU 阶段输出 `gpu=unavailable` 与原因并跳过，`-RequireGpu` 直接失败，不静默降级。
+- 库与 diagnose 消费者必须使用同一 wang-gui 标签/锁提交，否则入口直接报错。
+- diagnose 的 `lint`/`probe` 走 `build-bin --backend native --no-plugins`（AOT）；`sources`/`lint` 默认 VM 解释器即可。Linux x64 实测 `be shader lint/sources/probe/verify` 全部通过；Windows/macOS 复用同一入口，本轮未在对应真机重跑（仅锁定 wang-gui 已有对应宿主后端的既有验证记录）。
+
 ### CLI：`packages/shader2d/examples/diagnose`
 
 在 `examples/diagnose` 目录（消费者与库使用同一 wang-gui 标签/锁文件）：
