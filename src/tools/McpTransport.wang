@@ -3,14 +3,15 @@
 // Contract: docs/interface-lock.md section 4.10, docs/agent-mcp.md.
 //
 // The session is transport-agnostic: session_handle takes one NDJSON line and
-// returns one response Line ("" for notifications and blank lines), so the same
-// code drives stdin/stdout, a socket, or a test string. src/McpServer.wang is
-// the stdin/stdout loop.
+// returns one response Line ("" for notifications and blank lines), so the
+// same code drives stdin/stdout, a socket, or a test string. src/McpServer.wang
+// is the stdin/stdout loop.
 //
 // Notifications (requests without "id", e.g. notifications/initialized) never
 // get a response. JSON that does not even start with "{" is answered with
-// -32700; deeply malformed JSON inside braces is a documented Limit (Wang has
-// no try/catch, so Json.Parse errors are fatal).
+// -32700; a leading "[" is a JSON-RPC batch array, answered with -32600.
+// Deeply malformed JSON inside braces is a documented Limit (Wang has no
+// try/catch, so Json.Parse errors are fatal).
 
 import "McpRegistry.wang" as mcp;
 
@@ -22,6 +23,7 @@ pub class McpSession {
     reader: mcp.ResourceReader;
     served: int64;
     notifications: int64;
+    malformed: int64;
 }
 
 pub fn SessionNew(registry: mcp.ToolRegistry, executor: mcp.ToolExecutor) -> McpSession {
@@ -29,7 +31,7 @@ pub fn SessionNew(registry: mcp.ToolRegistry, executor: mcp.ToolExecutor) -> Mcp
 }
 
 pub fn SessionNewWithReader(registry: mcp.ToolRegistry, executor: mcp.ToolExecutor, reader: mcp.ResourceReader) -> McpSession {
-    return new McpSession { registry: registry, executor: executor, reader: reader, served: 0, notifications: 0 };
+    return new McpSession { registry: registry, executor: executor, reader: reader, served: 0, notifications: 0, malformed: 0 };
 }
 
 fn ParseErrorLine() -> string {
@@ -43,6 +45,10 @@ pub fn SessionHandle(s: McpSession, line: string) -> string {
         return "";
     }
     if (!t.StartsWith("\{")) {
+        s.malformed += 1;
+        if (t.StartsWith("[")) {
+            return Json.Stringify(mcp.RpcError(Json.Null(), -32600, "invalid request: batch arrays are not supported"));
+        }
         return ParseErrorLine();
     }
     let req = Json.Parse(t);
@@ -71,4 +77,41 @@ pub fn SessionServeAll(s: McpSession, input: string) -> string {
         i += 1;
     }
     return out;
+}
+
+// Chunked NDJSON line splitter. Transport-agnostic: feed raw stdin/socket
+// chunks through PushChunk, drain completed lines, and call Flush at EOF.
+// Pure string state, no clock/IO, deterministic and testable.
+pub class LineBuffer {
+    tail: string;
+}
+
+pub fn LineBufferNew() -> LineBuffer {
+    return new LineBuffer { tail: "" };
+}
+
+// Append a chunk and return every completed line (trimmed, no trailing LF).
+pub fn PushChunk(b: LineBuffer, chunk: string) -> List<string> {
+    b.tail = b.tail + chunk;
+    let out: List<string> = List.New();
+    var nl = b.tail.IndexOf("\n");
+    while (nl >= 0) {
+        let line = b.tail.Substr(0, nl);
+        b.tail = b.tail.Substr(nl + 1, b.tail.Len() - nl - 1);
+        out.Push(line.Trim());
+        nl = b.tail.IndexOf("\n");
+    }
+    return out;
+}
+
+// Buffered but unterminated text (no EOF yet).
+pub fn LineTail(b: LineBuffer) -> string {
+    return b.tail;
+}
+
+// EOF: return the last unterminated line, if any, and clear the buffer.
+pub fn Flush(b: LineBuffer) -> string {
+    let t = b.tail.Trim();
+    b.tail = "";
+    return t;
 }

@@ -149,20 +149,8 @@ pub fn McpResourcesRead(r: ToolRegistry, id: json, uri: string, reader: Resource
 }
 
 pub fn McpResourcesList(r: ToolRegistry, id: json) -> json {
-    let arr = Json.Array();
-    var i: int64 = 0;
-    while (i < r.resources.Len()) {
-        let res = r.resources.Get(i as int32);
-        let o = Json.Object();
-        Json.Put(o, "uri", Json.FromString(res.uri));
-        Json.Put(o, "name", Json.FromString(res.name));
-        Json.Put(o, "description", Json.FromString(res.description));
-        Json.Put(o, "mimeType", Json.FromString(res.mime_type));
-        Json.Push(arr, o);
-        i += 1;
-    }
     let result = Json.Object();
-    Json.Put(result, "resources", arr);
+    Json.Put(result, "resources", ResourceDescriptors(r));
     return RpcResult(id, result);
 }
 
@@ -273,6 +261,13 @@ pub fn McpInitialize(r: ToolRegistry, id: json) -> json {
 }
 
 pub fn McpToolsList(r: ToolRegistry, id: json) -> json {
+    let result = Json.Object();
+    Json.Put(result, "tools", ToolDescriptors(r));
+    return RpcResult(id, result);
+}
+
+// Raw descriptor array (no RPC envelope) for context packs and adapters.
+pub fn ToolDescriptors(r: ToolRegistry) -> json {
     let arr = Json.Array();
     var i: int64 = 0;
     while (i < r.tools.Len()) {
@@ -285,9 +280,24 @@ pub fn McpToolsList(r: ToolRegistry, id: json) -> json {
         Json.Push(arr, o);
         i += 1;
     }
-    let result = Json.Object();
-    Json.Put(result, "tools", arr);
-    return RpcResult(id, result);
+    return arr;
+}
+
+// Raw resource descriptor array (no RPC envelope).
+pub fn ResourceDescriptors(r: ToolRegistry) -> json {
+    let arr = Json.Array();
+    var i: int64 = 0;
+    while (i < r.resources.Len()) {
+        let res = r.resources.Get(i as int32);
+        let o = Json.Object();
+        Json.Put(o, "uri", Json.FromString(res.uri));
+        Json.Put(o, "name", Json.FromString(res.name));
+        Json.Put(o, "description", Json.FromString(res.description));
+        Json.Put(o, "mimeType", Json.FromString(res.mime_type));
+        Json.Push(arr, o);
+        i += 1;
+    }
+    return arr;
 }
 
 // Full JSON-RPC request -> response. The transport layer just moves strings.
@@ -297,32 +307,54 @@ pub fn McpHandle(r: ToolRegistry, req: json, exec: ToolExecutor) -> json {
 
 pub fn McpHandleWith(r: ToolRegistry, req: json, exec: ToolExecutor, reader: ResourceReader) -> json {
     let id = IdOf(req);
+    // Envelope guards: the request must be a JSON object, method must be a
+    // string, and params/arguments (when present) must be objects. Non-object
+    // requests (JSON-RPC batches are arrays) are -32600, not a dispatch crash.
+    if (Json.Type(req) != "object") {
+        return RpcError(id, -32600, "invalid request: expected a JSON object");
+    }
+    if (Json.Has(req, "jsonrpc")) {
+        let v = Json.Get(req, "jsonrpc");
+        if (Json.Type(v) != "string" || Json.AsString(v) != "2.0") {
+            return RpcError(id, -32600, "invalid request: jsonrpc must be \"2.0\"");
+        }
+    }
     if (!Json.Has(req, "method")) {
         return RpcError(id, -32600, "invalid request: missing method");
     }
-    let method = Json.AsString(Json.Get(req, "method"));
-    if (method == "initialize") {
+    let method = Json.Get(req, "method");
+    if (Json.Type(method) != "string") {
+        return RpcError(id, -32600, "invalid request: method must be a string");
+    }
+    let mname = Json.AsString(method);
+    var params = Json.Null();
+    if (Json.Has(req, "params")) {
+        params = Json.Get(req, "params");
+        let pt = Json.Type(params);
+        if (pt != "object" && pt != "null") {
+            return RpcError(id, -32602, "invalid params: params must be an object");
+        }
+    }
+    if (mname == "initialize") {
         return McpInitialize(r, id);
     }
-    if (method == "ping") {
+    if (mname == "ping") {
         return RpcResult(id, Json.Object());
     }
-    if (method == "tools/list") {
+    if (mname == "tools/list") {
         return McpToolsList(r, id);
     }
-    if (method == "resources/list") {
+    if (mname == "resources/list") {
         return McpResourcesList(r, id);
     }
-    if (method == "resources/read") {
-        let params = Json.Get(req, "params");
+    if (mname == "resources/read") {
         if (!Json.Has(params, "uri")) {
             return RpcError(id, -32602, "invalid params: missing uri");
         }
         let uri = Json.AsString(Json.Get(params, "uri"));
         return McpResourcesRead(r, id, uri, reader);
     }
-    if (method == "tools/call") {
-        let params = Json.Get(req, "params");
+    if (mname == "tools/call") {
         if (!Json.Has(params, "name")) {
             return RpcError(id, -32602, "invalid params: missing tool name");
         }
@@ -333,12 +365,17 @@ pub fn McpHandleWith(r: ToolRegistry, req: json, exec: ToolExecutor, reader: Res
         }
         var args = Json.Object();
         if (Json.Has(params, "arguments")) {
-            args = Json.Get(params, "arguments");
+            let a = Json.Get(params, "arguments");
+            if (Json.Type(a) != "object") {
+                r.rejected += 1;
+                return RpcError(id, -32602, "invalid params: arguments must be an object");
+            }
+            args = a;
         }
         r.calls += 1;
         return RpcResult(id, exec.Execute(name, args));
     }
-    return RpcError(id, -32601, "method not found: " + method);
+    return RpcError(id, -32601, "method not found: " + mname);
 }
 
 pub fn RegistryStats(r: ToolRegistry) -> string {
