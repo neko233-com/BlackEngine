@@ -188,18 +188,13 @@ pub fn WriteText(path:string,text:string)->bool{
     var slash:int32=path.Len()-1;
     while(slash>0 && path.Substr(slash,1)!="/"){slash-=1;}
     if(slash<=0 || !PosixExists(path.Substr(0,slash))){return false;}
-    let lib=PosixLib();
-    let c=Ptr.ToCstr(path);
-    let mode=Ptr.ToCstr("wb");
-    let fp=Ptr.CallPtr(Ptr.Resolve(lib,"fopen"),c,mode);
-    Ptr.Free(c);Ptr.Free(mode);
-    if(Ptr.IsNull(fp)){return false;}
-    let data=Ptr.ToCstr(text);
-    let len=text.AsBytes().Len() as int64;
-    let got=Ptr.CallI64(Ptr.Resolve(lib,"fwrite"),data,1,len,fp);
-    Ptr.Free(data);
-    Ptr.CallI32(Ptr.Resolve(lib,"fclose"),fp);
-    return got==len;
+    let temp=path+"."+NewRoom()+".tmp";
+    if(!CreateExclusive(temp,text)){return false;}
+    if(!RenamePath(temp,path)){
+        RemovePath(temp);
+        return false;
+    }
+    return true;
 }
 pub fn Exit(code:int64){
     if(!IsWindows()){os.exit(code);return;}
@@ -298,12 +293,39 @@ pub fn Engine(arg:string)->string {
     }
     return "";
 }
+fn PosixLock(path:string,timeout:int64)->ptr{
+    if(path=="" || IsWindows()){return Ptr.Null();}
+    let lib=PosixLib();
+    let name="/tmp/BlackEngineEdit-"+Crypto.Sha256(path.ToLower().Replace("\\","/"));
+    let c=Ptr.ToCstr(name);
+    var flags:int64=66;
+    if(os.platform()=="macos"){flags=514;}
+    let fd=Ptr.CallI32(Ptr.Resolve(lib,"open"),c,flags,384);
+    Ptr.Free(c);
+    if(fd<0){return Ptr.Null();}
+    Ptr.CallI32(Ptr.Resolve(lib,"fchmod"),fd,384);
+    var tries:int32=1;
+    if(timeout>0){tries=1000;}
+    var attempt:int32=0;
+    while(attempt<tries){
+        if(Ptr.CallI32(Ptr.Resolve(lib,"flock"),fd,6)==0){
+            let h=Ptr.Alloc(4);
+            if(Ptr.IsNull(h)){Ptr.CallI32(Ptr.Resolve(lib,"flock"),fd,8);Ptr.CallI32(Ptr.Resolve(lib,"close"),fd);return Ptr.Null();}
+            Ptr.StoreI32(h,fd);
+            return h;
+        }
+        attempt+=1;
+        if(attempt<tries){Ptr.CallI32(Ptr.Resolve(lib,"usleep"),2000);}
+    }
+    Ptr.CallI32(Ptr.Resolve(lib,"close"),fd);
+    return Ptr.Null();
+}
 pub fn Lock(path:string)->ptr{
-    if(!IsWindows()){if(path==""){return Ptr.Null();}return Ptr.Alloc(1);}
+    if(!IsWindows()){return PosixLock(path,2000);}
     return Acquire(path,2000);
 }
 pub fn TryLock(path:string)->ptr{
-    if(!IsWindows()){if(path==""){return Ptr.Null();}return Ptr.Alloc(1);}
+    if(!IsWindows()){return PosixLock(path,0);}
     return Acquire(path,0);
 }
 fn Acquire(path:string,timeout:int64)->ptr{
@@ -317,7 +339,13 @@ fn Acquire(path:string,timeout:int64)->ptr{
     return Ptr.Null();
 }
 pub fn Release(handle:ptr){
-    if(!IsWindows()){if(!Ptr.IsNull(handle)){Ptr.Free(handle);}return;}
+    if(!IsWindows()){
+        if(!Ptr.IsNull(handle)){
+            let fd=Ptr.LoadI32(handle);Ptr.Free(handle);
+            if(fd>=0){let lib=PosixLib();Ptr.CallI32(Ptr.Resolve(lib,"flock"),fd,8);Ptr.CallI32(Ptr.Resolve(lib,"close"),fd);}
+        }
+        return;
+    }
     Ptr.CallI32(Kernel("ReleaseMutex"),handle);
     Ptr.CallI32(Kernel("CloseHandle"),handle);
 }
@@ -719,7 +747,10 @@ fn PosixSnapshot(path:string,budget:int64,minimum:int64)->Blob{
 }
 pub fn BoundedSnapshot(path:string,budget:int64,single_link:bool,minimum:int64)->Blob{
     let blob=new Blob{data:Ptr.Null(),size:0};
-    if(!IsWindows()){return PosixSnapshot(path,budget,minimum);}
+    if(!IsWindows()){
+        if(single_link && (LStatKind(path)!="file" || LStatNlink(path)!=1)){return blob;}
+        return PosixSnapshot(path,budget,minimum);
+    }
     if(!Safe(path)){return blob;}
     let file=gui.to_utf16(path);
     let h=Ptr.CallPtr(Kernel("CreateFileW"),file,-2147483648,1,0,3,2097280,0);

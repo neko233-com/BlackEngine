@@ -10,7 +10,8 @@ if(!$RunCases){
         $out=$run.FullName
         Invoke-BeProcess $Wang @('build-bin','tests/LayoutStorage.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
         Copy-Item -LiteralPath $PSCommandPath -Destination "$out/layout_storage.ps1"
-        Invoke-BeProcess "$PSHOME/pwsh.exe" @('-NoProfile','-NonInteractive','-File',"$out/layout_storage.ps1",'-RunCases') 180
+        $pwsh=Join-Path $PSHOME $(if($IsWindows){'pwsh.exe'}else{'pwsh'})
+        Invoke-BeProcess $pwsh @('-NoProfile','-NonInteractive','-File',"$out/layout_storage.ps1",'-RunCases') 180
     } finally {Pop-Location;Close-BeRunCache $run}
     return
 }
@@ -30,8 +31,9 @@ $file="$cache/$([Convert]::ToHexStringLower($digest)).bel"
 $first="BEL1`n100:100:0:0:0`n0`n0`n0"
 $other="BEL1`n200:200:0:0:0`n0`n0`n0"
 $split="BEL2`n1440:900:0:0:0:1`n100:100:0:0:0:0`n0`n0"
+$exe=Join-Path "$out/bin" $(if($IsWindows){'BlackEngine-Editor.exe'}else{'BlackEngine-Editor'})
 function Start-Probe($Mode,$Body,$Game,$Folder,$Snapshot='') {
-    $si=[Diagnostics.ProcessStartInfo]::new("$out/bin/BlackEngine-Editor.exe")
+    $si=[Diagnostics.ProcessStartInfo]::new($exe)
     $si.Environment['LOCALAPPDATA']=$Folder
     $si.UseShellExecute=$false
     $si.KillOnParentExit=$true
@@ -138,26 +140,28 @@ foreach ($bad in ($invalid + @("BEL1`n1:2`0",$badRow,$plain7,$badTitle))) {
     Replace-Probe '' $first
     Check-File $first
 }
-# Allow rename but not reads. A failed snapshot is not a missing layout,
-# even if the bytes would have been invalid had they been readable.
-foreach ($prior in $first,'',($limit+'1')) {
-    [IO.File]::WriteAllText($file,$prior)
-    $unreadable=[IO.File]::Open($file,'Open','Write','Delete')
-    try { Replace-Probe '' $other 5 }
-    finally { $unreadable.Dispose() }
-    Check-File $prior
-}
-Replace-Probe '' $first
-Check-File $first
+if($IsWindows){
+    # Allow rename but not reads. A failed snapshot is not a missing layout,
+    # even if the bytes would have been invalid had they been readable.
+    foreach ($prior in $first,'',($limit+'1')) {
+        [IO.File]::WriteAllText($file,$prior)
+        $unreadable=[IO.File]::Open($file,'Open','Write','Delete')
+        try { Replace-Probe '' $other 5 }
+        finally { $unreadable.Dispose() }
+        Check-File $prior
+    }
+    Replace-Probe '' $first
+    Check-File $first
 
-# Deny delete/rename while a reader holds the original. A retry after closing must succeed.
-$busy=[IO.File]::Open($file,'Open','Read','Read')
-try {
-    Probe save $other 3
-    Replace-Probe $first $other 5
-    Replace-Probe $first $first
+    # Deny delete/rename while a reader holds the original. A retry after closing must succeed.
+    $busy=[IO.File]::Open($file,'Open','Read','Read')
+    try {
+        Probe save $other 3
+        Replace-Probe $first $other 5
+        Replace-Probe $first $first
+    }
+    finally { $busy.Dispose() }
 }
-finally { $busy.Dispose() }
 Check-File $first
 $watch=[IO.FileSystemWatcher]::new($cache)
 $eventKey='layout-swap-'+[guid]::NewGuid().ToString('N')
@@ -166,7 +170,7 @@ try {
     $watch.EnableRaisingEvents=$true
     Probe save $other
     $swap=(Wait-Event -SourceIdentifier $eventKey -Timeout 3).SourceEventArgs
-    if ($swap.Name -cne [IO.Path]::GetFileName($file) -or $swap.OldName -cnotmatch '\A[a-f0-9]{32}\.tmp\z') {
+    if ($swap.Name -cne [IO.Path]::GetFileName($file) -or ($IsWindows -and $swap.OldName -cnotmatch '\A[a-f0-9]{32}\.tmp\z')) {
         throw 'Did not observe same-directory atomic replacement'
     }
 } finally {
@@ -183,7 +187,8 @@ $nested=[IO.Directory]::CreateDirectory("$project/cache").FullName
 Probe save $first 3 -Folder $nested
 Probe save $first 3 -Folder $project
 $redirect=[IO.Directory]::CreateDirectory("$out/redirect/BlackEngine/Editor").FullName
-$null=New-Item -ItemType Junction -Path "$redirect/layouts" -Target $cache
+if($IsWindows){$null=New-Item -ItemType Junction -Path "$redirect/layouts" -Target $cache}
+else{$null=New-Item -ItemType SymbolicLink -Path "$redirect/layouts" -Target $cache}
 try {
     Probe save $first 3 -Folder "$out/redirect"
     Probe load '' -Folder "$out/redirect"
@@ -198,10 +203,14 @@ Probe load $last
 Check-File $last
 
 # Start twelve editors from a common disk snapshot. Queue them on the same
-# named mutex, then verify exactly one return code and that winner's bytes.
+# named mutex (Windows) or advisory flock (POSIX), then verify exactly one
+# return code and that winner's bytes.
 $key=[IO.Path]::GetFullPath($file).ToLowerInvariant()
 $hash=[Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($key))
-$gate=[Threading.Mutex]::new($true,"Local\BlackEngineEdit$([Convert]::ToHexStringLower($hash))")
+$gate=$null
+if($IsWindows){
+    $gate=[Threading.Mutex]::new($true,"Local\BlackEngineEdit$([Convert]::ToHexStringLower($hash))")
+}
 try {
     $race=@(1..12 | ForEach-Object {
         $payload="BEL1`n100:100:$($_):0:0`n0`n0`n0"
@@ -209,8 +218,7 @@ try {
         @{p=$child;body=$payload}
     })
 } finally {
-    $gate.ReleaseMutex()
-    $gate.Dispose()
+    if($gate){$gate.ReleaseMutex();$gate.Dispose()}
 }
 $winners=@(foreach ($r in $race) {
     $p=$r.p

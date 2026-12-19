@@ -191,7 +191,7 @@ function Invoke-CanvasStorageCases([string]$Base,[string]$Exe){
                 'oversize' {[IO.File]::WriteAllText($path,('x'*32769))}
                 'encoding' {[IO.File]::WriteAllBytes($path,[byte[]](0xff,0xfe,0x80))}
                 'hardlink' {New-Item -ItemType HardLink -Path $path -Target $saved | Out-Null}
-                'junction' {New-Item -ItemType Junction -Path "$root/assets/UI" -Target "$good/assets/UI" | Out-Null}
+                'junction' {if($IsWindows){New-Item -ItemType Junction -Path "$root/assets/UI" -Target "$good/assets/UI" | Out-Null}else{New-Item -ItemType SymbolicLink -Path "$root/assets/UI" -Target "$good/assets/UI" | Out-Null}}
             }
             $missing=$case -in 'missing-folder','missing-file'
             if(!$missing){$before=(Get-FileHash -LiteralPath $path).Hash}
@@ -542,7 +542,7 @@ entry = "src/Gui.wang"
                     'oversize' {[IO.File]::WriteAllText($path,('x'*65537))}
                     'encoding' {[IO.File]::WriteAllBytes($path,[byte[]](0xff,0xfe,0x80))}
                     'hardlink' {New-Item -ItemType HardLink -Path $path -Target $saved | Out-Null}
-                    'junction' {New-Item -ItemType Junction -Path "$root/Editor" -Target "$panelRoot/Editor" | Out-Null}
+                    'junction' {if($IsWindows){New-Item -ItemType Junction -Path "$root/Editor" -Target "$panelRoot/Editor" | Out-Null}else{New-Item -ItemType SymbolicLink -Path "$root/Editor" -Target "$panelRoot/Editor" | Out-Null}}
                 }
                 try {
                     $old=(Get-FileHash -LiteralPath $path).Hash
