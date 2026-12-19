@@ -3,6 +3,8 @@
 param([string]$OutDir = 'build/ci/test')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $root 'scripts/platform.ps1')
+$hostPlatform = Get-BeHostPlatform
 $ci = Join-Path $root 'ci/blackengine-ci.ps1'
 $pwsh = if ([Environment]::ProcessPath) { [Environment]::ProcessPath } else { (Get-Process -Id $PID).Path }
 $out = if ([IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $root $OutDir }
@@ -55,16 +57,21 @@ $r = Invoke-Json @('plan', '-Stage', 'windows-release', '-Env', 'staging')
 Check 'relative artifacts base stays inside workspace' ((($r.Json.outDir -replace '\\', '/')) -eq ((Join-Path $root 'build/ci') -replace '\\', '/')) "$($r.Json.outDir)"
 
 $smokeReport = Join-Path $out 'smoke-report.json'
-$r = Invoke-Json @('run', '-Stage', 'smoke', '-ReportPath', $smokeReport, '-Env', 'dev', '-Platform', 'windows')
+$r = Invoke-Json @('run', '-Stage', 'smoke', '-ReportPath', $smokeReport, '-Env', 'dev', '-Platform', 'auto')
 Check 'smoke run exits 0' ($r.ExitCode -eq 0) $r.Text
 Check 'smoke report exists' (Test-Path -LiteralPath $smokeReport)
 $rep = Get-Content -LiteralPath $smokeReport -Raw | ConvertFrom-Json -AsHashtable
 Check 'report status succeeded' ($rep.status -eq 'succeeded') "$($rep.status)"
 Check 'report env recorded' ($rep.env -eq 'dev')
-Check 'report platform recorded' ($rep.platform -eq 'windows')
+Check 'report auto resolves host platform' ($rep.platform -eq $hostPlatform -and $rep.hostPlatform -eq $hostPlatform) "$($rep.platform)/$($rep.hostPlatform) vs $hostPlatform"
 Check 'report has git commit' ([string]$rep.git.commit -match '^[0-9a-f]{40}$') "$($rep.git.commit)"
 Check 'report has one ok step' ($rep.steps.Count -eq 1 -and $rep.steps[0].status -eq 'ok' -and $rep.steps[0].exitCode -eq 0)
 Check 'report has host version' ($rep.host.pwsh -match '^\d+\.\d+')
+
+$r = Invoke-Json @('plan', '-Stage', 'check', '-Platform', 'windows')
+Check 'explicit platform override preserved' ($r.ExitCode -eq 0 -and $r.Json.platform -eq 'windows') $r.Text
+$r = Invoke-Json @('doctor')
+Check 'doctor platform auto resolves host' ($r.ExitCode -eq 0 -and $r.Json.platform -eq $hostPlatform -and $r.Json.hostPlatform -eq $hostPlatform) $r.Text
 
 $dryReport = Join-Path $out 'pack-dry.json'
 $r = Invoke-Json @('run', '-Stage', 'pack', '-DryRun', '-Version', '9.9.9', '-ReportPath', $dryReport)

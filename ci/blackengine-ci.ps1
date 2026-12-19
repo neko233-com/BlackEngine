@@ -54,6 +54,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
+. (Join-Path $Root 'scripts/platform.ps1')
+$HostPlatform = Get-BeHostPlatform
+$Platform = Resolve-BePlatform $Platform
 $Pwsh = if ([Environment]::ProcessPath) { [Environment]::ProcessPath } else { (Get-Process -Id $PID).Path }
 
 function Quote-Arg([string]$Value) {
@@ -91,7 +94,6 @@ function Get-StageSteps([string]$Name) {
     if ($Project) { $playerCommon += @('-Project', $Project) }
     if ($UpdateUrl) { $playerCommon += @('-UpdateUrl', $UpdateUrl) }
     if ($PublicKey) { $playerCommon += @('-PublicKey', $PublicKey) }
-    $platformTarget = if ($Platform -ne 'auto') { $Platform } else { $env:CI_PLATFORM }
     switch ($Name.ToLowerInvariant()) {
         'check' { return @(New-Step 'environment' 'tools/be.ps1' @('status')) }
         'test' {
@@ -179,6 +181,7 @@ if ($Command -eq 'doctor') {
         isWindows = $IsWindows
         isMacOS = $IsMacOS
         isLinux = $IsLinux
+        hostPlatform = $HostPlatform
         env = $Env
         platform = $Platform
         git = $git
@@ -195,6 +198,7 @@ if ($Command -eq 'plan') {
         stage = $Stage
         env = $Env
         platform = $Platform
+        hostPlatform = $HostPlatform
         project = $Project
         jobs = $Jobs
         outDir = $artifactBase
@@ -245,6 +249,7 @@ $report = [ordered]@{
     stage = $Stage
     env = $Env
     platform = $Platform
+    hostPlatform = $HostPlatform
     project = $Project
     jobs = $Jobs
     version = $Version

@@ -59,6 +59,9 @@ if ($PSBoundParameters.ContainsKey('MainScene')) {
     $mainData = & "$PSScriptRoot/read-main-mesh.ps1" -BaseScene $BaseScene -MainScene $MainScene
 }
 $wang = Get-Wang -CppEmitter
+if (!(Test-BeWangCppEmitter $wang)) {
+    throw "Current Wang compiler lacks --emit-cpp; iOS packaging requires a compiler with the C++ emitter (set WANG_EXE)."
+}
 $dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutFile)
 if (!$dest.EndsWith('.zip')) { throw 'Expected a .zip destination' }
 [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest)) | Out-Null

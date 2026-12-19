@@ -78,17 +78,24 @@ $new.build=9999
 $new|ConvertTo-Json|Set-Content $file
 $checked=& $resolve -Project $dir
 if ($checked.applicationId -cne $app.applicationId -or $checked.version -cne $new.version -or $checked.build -ne 9999) { throw 'Upper bound' }
-$null=& "$PSScriptRoot/player.ps1" ios -Project $dir -OutDir "$out/export" -Portrait
-$zip=[IO.Compression.ZipFile]::OpenRead("$out/export/BlackEngine-iOS.zip")
-try {
-    $reader=[IO.StreamReader]::new($zip.GetEntry('project.yml').Open())
-    try { $spec=$reader.ReadToEnd() } finally { $reader.Dispose() }
-    if (!$spec.Contains('PRODUCT_BUNDLE_IDENTIFIER: "org.example.moongarden"') -or
-        !$spec.Contains('MARKETING_VERSION: "255.255.65535"') -or !$spec.Contains('CURRENT_PROJECT_VERSION: "9999"') -or
-        !$spec.Contains('UIInterfaceOrientationPortrait')) { throw 'iOS identity or orientation missing' }
-    $title=[regex]::Match($spec,'INFOPLIST_KEY_CFBundleDisplayName: (.*)').Groups[1].Value|ConvertFrom-Json
-    if (![string]::Equals($title,$game.title,[StringComparison]::Ordinal)) { throw 'Title mismatch' }
-} finally { $zip.Dispose() }
+. "$PSScriptRoot/wang.ps1"
+$iosExport = 'passed'
+if (Test-BeWangCppEmitter (Get-Wang -CppEmitter)) {
+    $null=& "$PSScriptRoot/player.ps1" ios -Project $dir -OutDir "$out/export" -Portrait
+    $zip=[IO.Compression.ZipFile]::OpenRead("$out/export/BlackEngine-iOS.zip")
+    try {
+        $reader=[IO.StreamReader]::new($zip.GetEntry('project.yml').Open())
+        try { $spec=$reader.ReadToEnd() } finally { $reader.Dispose() }
+        if (!$spec.Contains('PRODUCT_BUNDLE_IDENTIFIER: "org.example.moongarden"') -or
+            !$spec.Contains('MARKETING_VERSION: "255.255.65535"') -or !$spec.Contains('CURRENT_PROJECT_VERSION: "9999"') -or
+            !$spec.Contains('UIInterfaceOrientationPortrait')) { throw 'iOS identity or orientation missing' }
+        $title=[regex]::Match($spec,'INFOPLIST_KEY_CFBundleDisplayName: (.*)').Groups[1].Value|ConvertFrom-Json
+        if (![string]::Equals($title,$game.title,[StringComparison]::Ordinal)) { throw 'Title mismatch' }
+    } finally { $zip.Dispose() }
+} else {
+    $iosExport = 'skipped:compiler-lacks-cpp-emitter'
+    Write-Host 'SKIP iOS zip export: current Wang compiler lacks --emit-cpp (host capability gate)'
+}
 $game.title='$(PRODUCT_NAME)'
 $game | ConvertTo-Json | Set-Content -LiteralPath "$dir/game.settings.json"
 Reject { & "$PSScriptRoot/player.ps1" ios -Project $dir -OutDir "$out/rejected" } 'build setting substitutions'
@@ -100,4 +107,4 @@ if ($Installed) {
     if ($garden.product -eq $islands.product -or $garden.identity.applicationId -eq $islands.identity.applicationId -or
         $garden.assets.texture.copies -ne 5 -or $islands.assets.texture.copies -ne 5) { throw 'Expected two complete independent builds' }
 }
-"PASS project identity: $rejected rejections; distinct projects, explicit migration, rename, iOS settings and display title round trip. installed=$Installed; $out"
+"PASS project identity: $rejected rejections; distinct projects, explicit migration, rename, iOS export=$iosExport. installed=$Installed; $out"

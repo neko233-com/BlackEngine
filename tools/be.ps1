@@ -69,7 +69,8 @@ switch ($Command.ToLower()) {
     }
     "assetbundle" {
         if(!$Rest.Count -or $Rest[0] -cnotin @('pack','list','read')){throw 'Expected assetbundle pack, list or read'}
-        Invoke-BeProcess (Get-Command node.exe).Source (@("$root/tools/assetbundle.mjs") + $Rest) 600
+        $node = (Get-Command (Get-BeExecutableName 'node'), 'node' -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+        Invoke-BeProcess $node (@("$root/tools/assetbundle.mjs") + $Rest) 600
     }
     "pm" {
         switch ($Rest[0]) {
@@ -229,9 +230,10 @@ switch ($Command.ToLower()) {
         & "$scripts/pack.ps1" -Plan:($Rest -contains 'plan') -Msi:($Rest -contains 'msi')
     }
     "shots" {
-        $exe = Join-Path $root "build\be\blackengine.exe"
-        if (-not (Test-Path -LiteralPath $exe)) { & (Join-Path $scripts "build.ps1") | Out-Null }
-        Invoke-BeProcess $exe @("--mode","shots","--out",(Join-Path $root "build\shots"))
+        $beDir = Join-Path $root "build/be"
+        $exe = Get-BeBuiltExecutable $beDir 'blackengine'
+        if (-not $exe) { & (Join-Path $scripts "build.ps1") | Out-Null; $exe = Get-BeBuiltExecutable $beDir 'blackengine' }
+        Invoke-BeProcess $exe.FullName @("--mode","shots","--out",(Join-Path $root "build/shots"))
     }
     "serve" {
         & "$root/tools/hot-server.ps1" -CliArgs $Rest
@@ -241,10 +243,11 @@ switch ($Command.ToLower()) {
         if ($Rest.Count -and $Rest[0] -eq "admin") { Invoke-BeStudio 'admin'; return }
         if ($Rest.Count -and $Rest[0] -eq "editor") { & "$scripts/editor.ps1" ($Rest | Select-Object -Skip 1 -First 1); return }
         $mode = if ($Rest.Count -ge 1) { $Rest[0] } else { "demo" }
-        $exe = Join-Path $root "build\be\blackengine.exe"
-        if (-not (Test-Path -LiteralPath $exe)) { & (Join-Path $scripts "build.ps1") | Out-Null }
+        $beDir = Join-Path $root "build/be"
+        $exe = Get-BeBuiltExecutable $beDir 'blackengine'
+        if (-not $exe) { & (Join-Path $scripts "build.ps1") | Out-Null; $exe = Get-BeBuiltExecutable $beDir 'blackengine' }
         $extra = @("--mode", $mode) + ($Rest | Select-Object -Skip 1)
-        Invoke-BeProcess $exe $extra
+        Invoke-BeProcess $exe.FullName $extra
     }
     "status" {
         $wang = Get-Wang
@@ -255,7 +258,7 @@ switch ($Command.ToLower()) {
         (Invoke-BeProcess $wang @("targets") 20) | Select-Object -First 4 | ForEach-Object { "  $_" }
         "sources   : " + ((Get-ChildItem (Join-Path $root "src") -Recurse -Filter *.wang | Measure-Object).Count) + " .wang files"
         "last shot : "
-        Get-ChildItem (Join-Path $root "build\shots") -Filter *.png -ErrorAction SilentlyContinue |
+        Get-ChildItem (Join-Path $root "build/shots") -Filter *.png -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending | Select-Object -First 5 |
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }

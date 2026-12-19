@@ -1,8 +1,8 @@
 # BlackEngine build entry — native AOT, no CI, no MSVC needed for the Cranelift path.
 # Idempotent: safe to re-run. Exits non-zero on any failure.
 param(
-    [string]$Entry = "src\main.wang",
-    [string]$Out = "build\be",
+    [string]$Entry = "src/main.wang",
+    [string]$Out = "build/be",
     [switch]$Quiet,
     [ValidateRange(1, 86400)][int]$TimeoutSeconds = 600
 )
@@ -23,8 +23,9 @@ try {
         'build-bin', $entryPath, '--backend', 'native', '--no-plugins', '-o', $outPath
     ) | ForEach-Object { if (!$Quiet) { "  $_" } }
 
-    $exe = Get-ChildItem -LiteralPath $outPath -Filter *.exe | Select-Object -First 1
-    if (-not $exe) { throw "build-bin reported success but no .exe in $outPath" }
+    $exe = Get-BeBuiltExecutable $outPath 'blackengine'
+    if (-not $exe) { $exe = Get-BeBuiltExecutable $outPath }
+    if (-not $exe) { throw "build-bin reported success but no executable in $outPath" }
 
     $sw.Stop()
     $mb = [math]::Round($exe.Length / 1MB, 2)

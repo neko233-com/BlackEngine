@@ -52,6 +52,8 @@ if ($RunChild) {
     }
 }
 
+. (Join-Path $PSScriptRoot 'platform.ps1')
+
 function Get-Wang {
     # The pinned workflows executable has no native `build` command. Only
     # generated native hosts and reload DLLs need the emitter toolchain.

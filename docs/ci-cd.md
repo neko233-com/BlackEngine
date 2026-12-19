@@ -1,14 +1,14 @@
 # CI/CD（Jenkins 多平台 × 多环境）
 
 > 口径：仓库**不**使用 GitHub Actions；流水线全部走 Jenkins（Pipeline script from SCM），但实际命令只写在 `ci/blackengine-ci.ps1`，Groovy 只做检出、环境选择、参数转发、归档与调度。
-> 状态：`ci/blackengine-ci.ps1`、`ci/test-ci.ps1` 已在 Windows（pwsh 7.6.4）与 macOS arm64（pwsh 7.7.1）实跑通过；`tools/verify-hot-update.ps1` 在 macOS arm64 实跑 4/4 通过（native 热更 13 passed、项目签名回环、BE4 套件、BEP1 95 拒绝矩阵）。Jenkinsfile 尚未在真实 Jenkins 控制器/agent 上实跑（下称 `[未实跑]`），只做了静态结构检查。
+> 状态：`ci/blackengine-ci.ps1`、`ci/test-ci.ps1` 已在 Windows（pwsh 7.6.4）与 macOS arm64（pwsh 7.7.1）实跑通过（平台默认 `auto`，由 `scripts/platform.ps1` 解析当前主机）；`tools/verify-hot-update.ps1` 在 macOS arm64 实跑 4/4 通过（native 热更 13 passed、项目签名回环、BE4 套件、BEP1 95 拒绝矩阵）。Jenkinsfile 尚未在真实 Jenkins 控制器/agent 上实跑（下称 `[未实跑]`），只做了静态结构检查。
 
 ## 1. 目录
 
 | 文件 | 用途 |
 |---|---|
 | `ci/blackengine-ci.ps1` | 唯一命令入口：`plan` / `run` / `doctor` / `self-test`。`-DryRun` 只解析步骤并写报告。 |
-| `ci/test-ci.ps1` | 离线测试：计划展开、参数透传、dry-run、失败路径、报告字段（31 项断言）。 |
+| `ci/test-ci.ps1` | 离线测试：计划展开、参数透传、dry-run、失败路径、报告字段、主机平台自适应（33 项断言）。 |
 | `ci/jenkins/Jenkinsfile.common` | 公共门禁（check/test/visual/render/pack，Windows/Linux/macOS 通用）。 |
 | `ci/jenkins/Jenkinsfile.windows` | Windows x64 Player：`windows-release` = MSI + 源包 + 引擎 zip。 |
 | `ci/jenkins/Jenkinsfile.android` | Android：`android-release` = APK（可选 AAB）+ 引擎 zip。 |
@@ -58,13 +58,13 @@ pwsh -NoProfile -File ci\blackengine-ci.ps1 doctor
 | `<平台>-release` | 平台 stage（仅 `windows-release` 追加 `pack`） | 发布用组合阶段 |
 | `smoke` | 内置 PowerShell 打印 JSON | dispatcher 自测用 |
 
-`-UpdateUrl` / `-PublicKey` 对所有平台 stage 透传（目标脚本自行校验是否支持）。产物统一落在 `-OutDir`（默认 `build/ci`）下的 `artifacts/<平台>/`。
+`-Platform auto`（默认）解析为当前主机平台（windows / macos / linux）；显式 `-Platform windows|macos|linux|ios|android|web` 保留为报告目标标签。`-UpdateUrl` / `-PublicKey` 对所有平台 stage 透传（目标脚本自行校验是否支持）。产物统一落在 `-OutDir`（默认 `build/ci`）下的 `artifacts/<平台>/`。
 
 ## 4. 报告与归档
 
 每次 `run` 写一份 JSON（默认 `build/ci/ci-report-<stage>.json`），字段：
 
-- `schema`=1、`command`（`run`/`dryRun`）、`stage`、`env`、`platform`、`project`、`jobs`、`version`
+- `schema`=1、`command`（`run`/`dryRun`）、`stage`、`env`、`platform`（显式目标或 `auto` 解析后的当前主机）、`hostPlatform`、`project`、`jobs`、`version`
 - `startedAt` / `finishedAt`（UTC ISO-8601）、`durationSec`
 - `status`：`succeeded` / `failed` / `planned`
 - `host`：pwsh 版本、OS 描述、架构、`isWindows/isMacOS/isLinux`
@@ -89,7 +89,7 @@ pwsh -NoProfile -File ci\blackengine-ci.ps1 self-test
 pwsh -NoProfile -File ci\blackengine-ci.ps1 run -Stage smoke -ReportPath build\ci\test-smoke.json
 ```
 
-`ci/test-ci.ps1` 实测：31 passed, 0 failed（Windows / pwsh 7.6.4；macOS arm64 / pwsh 7.7.1）。
+`ci/test-ci.ps1` 实测：33 passed, 0 failed（Windows / pwsh 7.6.4；macOS arm64 / pwsh 7.7.1）。
 `tools/verify-hot-update.ps1` 实测：4/4 passed（macOS arm64 / pwsh 7.7.1，2026-12-19）。
 
 ## 7. 未验证清单（不勾选）

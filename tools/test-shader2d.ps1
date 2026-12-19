@@ -2,7 +2,8 @@
 param(
     [ValidateRange(0,4)][int]$Outline=1,
     [ValidateRange(0,255)][int]$Flash=190,
-    [ValidateRange(0,255)][int]$Dissolve=103
+    [ValidateRange(0,255)][int]$Dissolve=103,
+    [switch]$RequireGpu
 )
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/wang.ps1"
@@ -10,7 +11,8 @@ $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot
 $lib="$root/packages/shader2d"
 $gallery="$lib/examples/gallery"
-if(!(Get-BeGuiRoot $lib).Equals((Get-BeGuiRoot $gallery),[StringComparison]::OrdinalIgnoreCase)){
+$guiRoot=Get-BeGuiRoot $lib
+if(!$guiRoot.Equals((Get-BeGuiRoot $gallery),[StringComparison]::OrdinalIgnoreCase)){
     throw 'Shader library and consumer require the same wang-gui pin'
 }
 $wang=Get-Wang
@@ -37,15 +39,18 @@ try {
         }
         if($result -match '\b[1-9]\d* (skipped|unsupported|failed)\b'){throw "Incomplete $mode suite: $result"}
     }
-    if(!$IsWindows){
-        [ordered]@{scope='shader2d';interpreter=2;native=2;pixels=0;gpu='unavailable-wgl';png='';ms=$watch.ElapsedMilliseconds} | ConvertTo-Json -Compress
+    $hostPlatform = if ($IsWindows) { 'windows' } elseif ($IsMacOS) { 'macos' } else { 'linux' }
+    $hostBackend = Join-Path $guiRoot "src/$hostPlatform.wang"
+    if (!(Test-Path -LiteralPath $hostBackend -PathType Leaf)) {
+        if ($RequireGpu) { throw "GPU shader probe unavailable: locked wang-gui has no '$hostPlatform' host backend" }
+        [ordered]@{scope='shader2d';platform=$hostPlatform;interpreter=2;native=2;pixels=0;gpu='unavailable';reason="wang-gui lock has no $hostPlatform host backend";png='';ms=$watch.ElapsedMilliseconds} | ConvertTo-Json -Compress
         return
     }
     Set-Location $gallery
     $cache=New-BeRunCache
     $out=$cache.FullName
     $null=Invoke-BeProcess $wang @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',$out) 300 -SlotWaitSeconds 30
-    $log=Invoke-BeProcess "$out/ShaderGallery.exe" @("$root/assets/sprites.png","$out/probe.bmp","$out/gallery.bmp","$Outline","$Flash","$Dissolve") 90 -SlotWaitSeconds 30
+    $log=Invoke-BeProcess "$out/$(Get-BeExecutableName 'ShaderGallery')" @("$root/assets/sprites.png","$out/probe.bmp","$out/gallery.bmp","$Outline","$Flash","$Dissolve") 90 -SlotWaitSeconds 30
     $renderer=(@($log) -match '^wang-gui OpenGL: ' -join '') -replace '^wang-gui OpenGL: ',''
     if(!$renderer){throw 'Missing WGL renderer identity'}
     Add-Type -AssemblyName System.Drawing

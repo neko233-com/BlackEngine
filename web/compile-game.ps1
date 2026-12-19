@@ -37,6 +37,7 @@ function Invoke-WebCompiler([string]$Compiler,[string[]]$Options) {
 function Build-WebGameplay([string]$Scratch) {
     # += inside a function would otherwise shadow the outer defaults.
     $flags=$baseFlags.Clone()
+    if (!(Test-BeWangCppEmitter $Wang)) { throw 'Current Wang compiler lacks --emit-cpp; web gameplay export requires the C++ emitter.' }
     try { Invoke-BeProcess $Wang @('build',$Entry,'--emit-cpp','-o',$Scratch) 600 }
     catch { throw "Wang C++ generation failed: $_" }
     $units=@(Get-ChildItem -LiteralPath $Scratch -File -Filter '*.cpp')

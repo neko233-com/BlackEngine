@@ -47,7 +47,10 @@ function Test-TemplateProject([string]$root,$row) {
     foreach ($inputPath in $plan.Inputs.Keys) {
         if (![IO.Path]::IsPathFullyQualified($inputPath) -or ![IO.Path]::GetRelativePath($model,$inputPath).Replace('\','/').StartsWith('assets/')) { throw 'External template input' }
     }
-    foreach ($action in 'Check','Test','Verify') {
+    $actions = @('Check','Test')
+    if (Test-BeHostPlatform 'windows') { $actions += 'Verify' }
+    else { Write-Host "SKIP $($row.id) Verify: native demo player requires Windows x64 (host $(Get-BeHostPlatform))" }
+    foreach ($action in $actions) {
         & $cli -Action $action -Project $dir
         if ($LASTEXITCODE) { throw "$action failed" }
     }

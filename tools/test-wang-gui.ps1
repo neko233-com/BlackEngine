@@ -56,7 +56,12 @@ foreach ($root in $guiRoot,$editorRoot) {
         }
         $calls=[regex]::Matches($source,'Ptr\s*\.\s*Resolve\s*\(')
         $allowed=[regex]::Matches($source,('Ptr\s*\.\s*Resolve\s*\(\s*"(?:'+$libs+')\.dll"\s*,'))
-        if ($calls.Count -ne $allowed.Count) { throw "Review non-system FFI in $unit" }
+        # Host.wang is the reviewed POSIX bridge: its dynamic Resolve targets
+        # PosixLib() (libSystem.B.dylib on macOS, libc.so.6 on Linux) or a
+        # local `lib` alias. No other editor unit may resolve non-literal libs.
+        $posix=[regex]::Matches($source,'Ptr\s*\.\s*Resolve\s*\(\s*(?:PosixLib\(\)|lib)\s*,')
+        if ($root -ne $editorRoot -or $unit.Name -cne 'Host.wang') { $posix=@() }
+        if ($calls.Count -ne ($allowed.Count + $posix.Count)) { throw "Review non-system FFI in $unit" }
     }
     "Source boundary: $root ($(@($files | Where-Object { !$_.PSIsContainer }).Count) Wang units)"
 }
@@ -73,7 +78,10 @@ Push-Location -LiteralPath $guiRoot
 try {
     Run-Wang check src/Gui.wang
     Run-Wang test tests
-    if (!$IsWindows) { throw 'No verified native non-Windows backend yet' }
+    $hostPlatform = if ($IsWindows) { 'windows' } elseif ($IsMacOS) { 'macos' } else { 'linux' }
+    if (!(Test-Path -LiteralPath (Join-Path $guiRoot "src/$hostPlatform.wang") -PathType Leaf)) {
+        throw "wang-gui native backend unavailable for host platform '$hostPlatform'"
+    }
     Run-Wang test tests --native
     $out=$run.FullName
     $shots=[IO.Directory]::CreateDirectory("$PSScriptRoot/../build/shots/gui").FullName

@@ -11,7 +11,7 @@ pwsh -NoProfile -File ./tools/test-shader2d.ps1
 pwsh -NoProfile -File ./tools/test-shader2d.ps1 -Outline 2 -Flash 132 -Dissolve 72
 ```
 
-脚本运行两项单元测试的解释器和 native 版本，再以独立消费者身份编译[示例](../packages/shader2d/examples/gallery/src/main.wang)，在真实窗口绘制[参考图集](../assets/sprites.png)。第一帧取 16 个固定像素，检查图集边界、透明区域、描边、闪色、溶解的三个区间、混合、原点与裁剪、后续普通绘制。第二帧按命令行参数显示四组对照。每次运行覆盖 `build/shots/shader2d-probe.png` 和 `build/shots/shader2d.png`。测试需可用的 Windows 硬件桌面。
+脚本运行两项单元测试的解释器和 native 版本，再按当前主机平台检查锁定的 wang-gui 是否有对应原生后端：有后端时以独立消费者身份编译[示例](../packages/shader2d/examples/gallery/src/main.wang)，在真实窗口绘制[参考图集](../assets/sprites.png)，第一帧取 16 个固定像素，检查图集边界、透明区域、描边、闪色、溶解的三个区间、混合、原点与裁剪、后续普通绘制；第二帧按命令行参数显示四组对照，并覆盖 `build/shots/shader2d-probe.png` 和 `build/shots/shader2d.png`。当前 wang-gui 锁定版仅提供 Windows WGL 后端，macOS/Linux 主机自动跳过 GPU 像素阶段，仍执行 2+2 单元测试并输出 `platform` 与 `gpu=unavailable` 原因；传入 `-RequireGpu` 可在无后端主机上直接失败。
 
 ## 接入其他 Wang 工程
 
