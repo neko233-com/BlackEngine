@@ -6,6 +6,7 @@
 - **官方模块全量拉取并迁移**：兄弟目录 `../wang/libraries` 的官方库必须拉齐，迁到最新 Wang 语法（PascalCase API、`@Test`、括号条件、`.test.wang`），并跑 VM / native / AOT 三模式全功能验证；不能只验一个数字输出。
 - **Kiri 容器验证等同真机验证**：Linux/Windows x86_64 经 Kiri（含 MinGW/Wine）跑通即按真机验证记账。
 - **超快编译、并行与 SIMD**：优先并行构建（`WANG_BUILD_JOBS`）、Cranelift fast-compile 路径优化、SSE2/NEON/AVX2 等真实 SIMD；性能改动必须记录前后实测。
+- **三平台开发宿主（2026-12-20）**：Windows / macOS / Linux 都是正式开发宿主，不限制在 Windows；macOS/Linux 通过 `tools/cross-windows.ps1` + Kiri（MinGW/Wine）交叉编译并运行 Windows x86_64 PE，Kiri Linux/Windows 验证仍等同真机。新增脚本、工具与平台相关代码必须跨三平台可运行。
 - **100% 落地 PLAN 与最新引擎能力**，不保留 legacy 写法，不提前宣称完成。
 
 ## 0.1 Wang 语言位置与混合 AOT 规范（2026-12-19，最终版热更方案）
@@ -34,14 +35,28 @@
 ## 仓库与进程
 
 - BlackEngine 保持私有，独立库 `neko233-com/wang-gui` 公开维护。两仓都直接在现有 `main` 开发，不建工作树。推送前分别核对远端、可见性与默认分支。GUI 发布只包含独立库文件，验收后发布新标签。BlackEngine 通过 Git 标签和锁文件升级，不维护 GUI 源码副本。
-- Windows 开发入口用 pwsh 7.7+。启动 Wang/warm、测试和编辑器时使用 `scripts/guard.ps1` 的 `Invoke-BeProcess`，指定期限，不按进程名批量终止。
+- Windows / macOS / Linux 三个开发宿主统一用 pwsh 7.7+，不要求本机安装 Windows 编译器。启动 Wang/warm、测试和编辑器时使用 `scripts/guard.ps1` 的 `Invoke-BeProcess`，指定期限，不按进程名批量终止。
 - 仅清理本工作区有归属标记且已释放的临时目录。场景、用户素材和其他版本的发布包不得当作缓存清除。
 
 ## Shell 规范（2026-12-11）
 
 - 所有命令、脚本、文档一律使用 **pwsh（PowerShell 7）**，不使用 Windows PowerShell 5.1 的 `powershell.exe`。
-- 本机已实测 `pwsh 7.7.1`；缺失时安装：`winget install --id Microsoft.PowerShell --source winget`。
+- 本机已实测 `pwsh 7.7.1`；Windows 缺失时安装：`winget install --id Microsoft.PowerShell --source winget`；macOS 可用 `brew install --cask powershell`。脚本统一用跨平台 `$IsWindows` / `$IsMacOS` / `$IsLinux`、`Join-Path`、`[IO.Path]` 与仓库相对路径，不写死盘符、反斜杠或系统临时目录。
 - 调用脚本统一用 `pwsh -NoProfile -File ./path/script.ps1`；内联命令用 `pwsh -NoProfile -Command "..."`。
+
+## 跨平台开发与三平台构建（2026-12-20）
+
+- **开发宿主**：Windows、macOS、Linux 三端均为正式开发环境；同一份 Wang 源码、pwsh 工具与测试在任一宿主可开发、构建、验证，不把 macOS/Linux 当只读查看机。
+- **目标平台记账**：桌面三平台为 Windows x86_64、Linux x86_64、macOS（Darwin）；移动端、Web 与小游戏继续按各自文档分别记录，不用导出包或模拟宿主冒充真机。某平台未实测时写“未验证”，不得用另一平台结果替代。
+- **macOS/Linux 交叉编译 Windows 目标**：使用 `tools/cross-windows.ps1`（Kiri `blackengine-kiri-windows:local` + MinGW + Wine，`TARGET_CC=x86_64-w64-mingw32-gcc`、`--target x86_64-pc-windows-msvc --no-plugins`），产物在 `build/cross-windows/<entry>/blackengine.exe`；Wine 执行结果按 Kiri 规则等价 Windows x86_64 验证记账，但不冒充真实 Win32 GUI 窗口/安装包验收。
+- **常用命令**：
+```powershell
+pwsh -NoProfile -File ./tools/cross-windows.ps1 -Entry src/main.wang -Run -RunArgs version
+pwsh -NoProfile -File ./tools/cross-windows.ps1 -Entry scripts/kiri/windows-smoke.wang -Run
+pwsh -NoProfile -File ./tools/test-aseprite-windows.ps1
+```
+- `tools/cross-windows.ps1` 支持 `-Kiri`、`-WangLinux`、`-Image`、`-NoBuild`、`-FastCompile`、`-AllowRunFailure`；自动发现 `kiri` 与 Linux x86_64 Wang CLI（`WANG_LINUX_EXE` / `$HOME/Projects/wang-bin/wang-linux-x64` / `build/wang-linux-x64`）。`-RunArgs` 只允许仓库内相对路径或普通参数，禁止把宿主仓库外路径传入容器。
+- **Linux x86_64 验证**：走 `scripts/verify-kiri.ps1 -Scope Linux` 或 Kiri Linux 容器 agent stage，使用 Linux x86_64 Wang CLI；**macOS 目标** 在 Mac 宿主用本地 Wang 编译器 native 构建并实跑（如 `tools/test-aseprite-import.ps1`、`be` 测试）。三平台脚本改动分别跑对应可用端，并在交付里写清命令与结果。
 
 ## OpenSpec
 
