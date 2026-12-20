@@ -37,6 +37,15 @@ pub class Damp1 {
     velocity: float64;
 }
 
+// Deterministic procedural shake profile. Value noise per axis; no wall clock,
+// no RNG: the offset for (profile, t) is a pure function of the stored seed.
+pub class NoiseProfile {
+    enabled: bool;
+    amplitude: bmath.Vec3;
+    frequency: bmath.Vec3;
+    seed: int64;
+}
+
 pub class VirtualCamera {
     id: int64;
     name: string;
@@ -67,6 +76,9 @@ pub class VirtualCamera {
     // impulse (additive shake, decays every tick)
     impulse: bmath.Vec3;
     impulse_decay: float64;
+    // deterministic procedural shake (disabled by default)
+    noise: NoiseProfile;
+    noise_time: float64;
 }
 
 pub class CameraBrain {
@@ -157,6 +169,8 @@ pub fn VcamNew(id: int64, name: string) -> VirtualCamera {
         ortho_size: 5.0,
         impulse: Zero3(),
         impulse_decay: 2.0,
+        noise: NoiseNew(0),
+        noise_time: 0.0,
     };
 }
 
@@ -233,12 +247,14 @@ pub fn VcamTick(v: VirtualCamera, dt: float64) {
         if (k < 0.0) { k = 0.0; }
         v.impulse = bmath.V3Scale(v.impulse, k);
     }
+    v.noise_time += dt;
 }
 
-// Resolve the current Shot (position includes impulse, look does not).
+// Resolve the current Shot (position includes impulse + noise, look does not).
 pub fn VcamShot(v: VirtualCamera) -> Shot {
+    let n = NoiseSample(v.noise, v.noise_time);
     return new Shot {
-        position: bmath.V3Add(v.pos, v.impulse),
+        position: bmath.V3Add(bmath.V3Add(v.pos, v.impulse), n),
         look: v.look,
         up: bmath.V3(0.0, 1.0, 0.0),
         fov: v.fov,
@@ -440,4 +456,224 @@ fn IntStr(v: int64) -> string {
         k -= 1;
     }
     return out;
+}
+
+// ---------------------------------------------------------------------------
+// Noise (deterministic value-noise shake)
+// ---------------------------------------------------------------------------
+
+pub fn NoiseNew(seed: int64) -> NoiseProfile {
+    return new NoiseProfile {
+        enabled: false,
+        amplitude: bmath.V3(0.2, 0.2, 0.2),
+        frequency: bmath.V3(1.0, 1.0, 1.0),
+        seed: seed,
+    };
+}
+
+pub fn NoiseSetEnabled(n: NoiseProfile, on: bool) {
+    n.enabled = on;
+}
+
+pub fn NoiseSetAmplitude(n: NoiseProfile, x: float64, y: float64, z: float64) {
+    n.amplitude = bmath.V3(x, y, z);
+}
+
+pub fn NoiseSetFrequency(n: NoiseProfile, x: float64, y: float64, z: float64) {
+    n.frequency = bmath.V3(x, y, z);
+}
+
+// Deterministic lattice hash in [0, 1). Multiplicative, masked to 31 bits.
+fn NoiseLattice(ix: int64, seed: int64) -> float64 {
+    var h = (ix * 374761393 + seed * 668265263) % 2147483647;
+    h = (h * 1274126177) % 2147483647;
+    if (h < 0) { h = -h; }
+    return (h as float64) / 2147483647.0;
+}
+
+fn ValueNoise1(x: float64, seed: int64) -> float64 {
+    let ix = Math.Floor(x) as int64;
+    let fx = x - Math.Floor(x);
+    let u = fx * fx * (3.0 - 2.0 * fx);
+    let a = NoiseLattice(ix, seed);
+    let b = NoiseLattice(ix + 1, seed);
+    return bmath.Lerpf(a, b, u);
+}
+
+// Shake offset for time t; zero when disabled. Bounded by amplitude per axis.
+pub fn NoiseSample(n: NoiseProfile, t: float64) -> bmath.Vec3 {
+    if (!n.enabled) { return Zero3(); }
+    let nx = (ValueNoise1(t * n.frequency.x, n.seed) - 0.5) * 2.0;
+    let ny = (ValueNoise1(t * n.frequency.y, n.seed + 101) - 0.5) * 2.0;
+    let nz = (ValueNoise1(t * n.frequency.z, n.seed + 202) - 0.5) * 2.0;
+    return bmath.V3(nx * n.amplitude.x, ny * n.amplitude.y, nz * n.amplitude.z);
+}
+
+// ---------------------------------------------------------------------------
+// ClearShot: pure timed blend from one shot to another (interruptible)
+// ---------------------------------------------------------------------------
+
+pub class ClearShot {
+    from: Shot;
+    to: Shot;
+    elapsed: float64;
+    duration: float64;
+    style: string;
+    active: bool;
+}
+
+pub fn ClearShotNew(from: Shot) -> ClearShot {
+    return new ClearShot {
+        from: from,
+        to: from,
+        elapsed: 0.0,
+        duration: 0.0,
+        style: "smooth",
+        active: false,
+    };
+}
+
+// Restart the blend from an explicit current shot. Calling mid-blend interrupts
+// the previous one: pass the currently visible shot as `from` to resume there.
+pub fn ClearShotStart(c: ClearShot, from: Shot, to: Shot, duration: float64, style: string) {
+    c.from = from;
+    c.to = to;
+    c.elapsed = 0.0;
+    c.duration = duration;
+    c.style = style;
+    c.active = true;
+    if (duration <= 0.0) { c.active = false; }
+}
+
+// Advance the blend; returns the current shot. Pure function of (state, dt).
+pub fn ClearShotUpdate(c: ClearShot, dt: float64) -> Shot {
+    if (!c.active) { return c.to; }
+    c.elapsed += dt;
+    if (c.elapsed >= c.duration) {
+        c.active = false;
+        return c.to;
+    }
+    let k = c.elapsed / c.duration;
+    return ShotLerp(c.from, c.to, Ease(c.style, k));
+}
+
+pub fn ClearShotBlending(c: ClearShot) -> bool {
+    return c.active;
+}
+
+// ---------------------------------------------------------------------------
+// StateDrivenCamera: shot per state key with explicit fallback
+// ---------------------------------------------------------------------------
+
+pub class StateDrivenCamera {
+    cams: Map<string, VirtualCamera>;
+    fallback: VirtualCamera;
+    current: string;
+    has_current: bool;
+}
+
+pub fn StateDrivenNew(fallback: VirtualCamera) -> StateDrivenCamera {
+    return new StateDrivenCamera {
+        cams: Map.New(),
+        fallback: fallback,
+        current: "",
+        has_current: false,
+    };
+}
+
+pub fn StateDrivenRegister(s: StateDrivenCamera, key: string, v: VirtualCamera) {
+    s.cams.Set(key, v);
+}
+
+// Switch to a registered key. An unknown key drops to the explicit missing
+// state: Active() then resolves to the fallback camera.
+pub fn StateDrivenSelect(s: StateDrivenCamera, key: string) {
+    if (s.cams.Has(key)) {
+        s.current = key;
+        s.has_current = true;
+    } else {
+        s.current = "";
+        s.has_current = false;
+    }
+}
+
+pub fn StateDrivenActive(s: StateDrivenCamera) -> VirtualCamera {
+    if (s.has_current && s.cams.Has(s.current)) {
+        return s.cams.Get(s.current);
+    }
+    return s.fallback;
+}
+
+pub fn StateDrivenShot(s: StateDrivenCamera) -> Shot {
+    return VcamShot(StateDrivenActive(s));
+}
+
+// ---------------------------------------------------------------------------
+// Timeline: keyframed shot sequence sampled by timestamp
+// ---------------------------------------------------------------------------
+
+pub class TimelineKey {
+    time: float64;
+    shot: Shot;
+}
+
+pub class Timeline {
+    keys: List<TimelineKey>;
+    style: string;
+    sorted: bool;
+}
+
+pub fn TimelineNew(style: string) -> Timeline {
+    return new Timeline { keys: List.New(), style: style, sorted: true };
+}
+
+pub fn TimelineAdd(t: Timeline, time: float64, shot: Shot) {
+    var k = new TimelineKey { time: time, shot: shot };
+    t.keys.Push(k);
+    t.sorted = false;
+}
+
+fn TimelineEnsureSorted(t: Timeline) {
+    if (t.sorted) { return; }
+    let n = t.keys.Len();
+    var i: int64 = 1;
+    while (i < n) {
+        let key = t.keys.Get(i as int32);
+        var j: int64 = i - 1;
+        while (j >= 0 && t.keys.Get(j as int32).time > key.time) {
+            t.keys.Set((j + 1) as int32, t.keys.Get(j as int32));
+            j -= 1;
+        }
+        t.keys.Set((j + 1) as int32, key);
+        i += 1;
+    }
+    t.sorted = true;
+}
+
+// Sample at time t. Out-of-range clamps to the first/last key; any timestamp
+// replays deterministically (monotonic step or random jump both recompute the
+// same shot). Equal timestamps keep insertion order (stable sort).
+pub fn TimelineSample(t: Timeline, time: float64) -> Shot {
+    if (t.keys.Len() == 0) {
+        return VcamShot(VcamNew(0, "empty"));
+    }
+    TimelineEnsureSorted(t);
+    let n = t.keys.Len();
+    let first = t.keys.Get(0 as int32);
+    let last = t.keys.Get((n - 1) as int32);
+    if (time <= first.time) { return first.shot; }
+    if (time >= last.time) { return last.shot; }
+    var i: int64 = 0;
+    while (i < n - 1) {
+        let a = t.keys.Get(i as int32);
+        let b = t.keys.Get((i + 1) as int32);
+        if (time >= a.time && time <= b.time) {
+            let span = b.time - a.time;
+            var k = 0.0;
+            if (span > 0.0) { k = (time - a.time) / span; }
+            return ShotLerp(a.shot, b.shot, Ease(t.style, k));
+        }
+        i += 1;
+    }
+    return last.shot;
 }
