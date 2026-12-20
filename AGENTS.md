@@ -10,7 +10,7 @@
 
 ## 0.1 Wang 语言位置与混合 AOT 规范（2026-12-19，最终版热更方案）
 
-- **最终版热更方案**：AOT 原生（Cranelift）+ 内嵌 WangVM 解释执行 `wanglib/2` 就是最终版热更，Hybrid AOT/WangLib 是唯一正式热更路径，原生优先、按最高性能设计；不存在「第二代/二代热更」的说法，文档、脚本、测试与运行时命名统一用「Hybrid AOT / WangLib」。
+- **最终版热更方案**：AOT 原生（Cranelift）+ 内嵌 WangVM 解释执行 `wanglib/2` 就是最终版热更，Hybrid AOT/WangLib 是唯一正式热更路径，原生优先、按最高性能设计；`wanglib/2` 的 `/2` 仅为二进制容器线格式版本号（magic `WANGLIB\x02`，与旧 `WANGLIB\x01` 源码归档区分），不是“第二代方案”。对外统一表述为「Hybrid AOT/WangLib（最终版热更，容器格式 v2）」，不存在「第二代/二代热更」的说法。
 - **Wang 语言一定在兄弟目录 `../wang`**：不存在就浅克隆 `git clone --depth 1 https://github.com/neko233-com/wang.git ../wang`（官方库用 `../wang/scripts/sync-libraries.sh` 浅克隆同步）；禁止把语言源码复制或嵌入 BlackEngine。
 - **打包形态**：引擎/运行时走 Cranelift AOT native；玩法走 `wanglib/2`（完整 `wangmeta` 镜像 + WBC v1 字节码 + safepoint 栈图）由内嵌 WangVM 解释执行，规范见 `../wang/openspec/changes/wanglib-hybrid-aot/design.md` 与 `../wang/AGENTS.md §0.1`。
 - **边界**：热更只覆盖镜像 `exports` 的 WangLib 公共 API，不承诺任意引擎 native 方法可热更；跨边界引用只经 `HandleTable`；模型/玩法数据布局哈希变化必须拒绝迁移而不是静默冷启。
