@@ -39,9 +39,9 @@ pwsh -NoProfile -File tools/test-cross-linux.ps1
 pwsh -NoProfile -File tools/test-cross-windows.ps1
 ```
 
-实测（2026-12-20）：`wang-lz4` 5/5、`wang-protobuf` 5/5、`wang-crypto` 6/6、`wang-mongo` 2/2、`wang-tiled` 2/2、`wang-obj` 4/4，VM+native 全通过；根 `OfficialLibraries.test.wang` 6/6 VM+native。
+实测（2026-12-20）：`wang-lz4` 5/5、`wang-protobuf` 5/5、`wang-crypto` 6/6、`wang-mongo` 2/2、`wang-tiled` 4/4、`wang-obj` 6/6，VM+native 全通过；根 `OfficialLibraries.test.wang` 8/8 VM+native。
 
-边界：`wang-mongo` 仅明文 OP_MSG，无 TLS/SCRAM；`wang-crypto` 无 AES-GCM/ChaCha20；`wang-protobuf` 不含 schema/descriptor 生成与浮点位转换；`wang-tiled` 仅 JSON tile arrays，不含 TMX/.tsx/chunked infinite；`wang-obj` 不含 MTL 材质。LZ4 目前是离线工具与官方库能力，尚未接入 `.assetbundle` 流压缩（该路径当前由 JS 端 gzip/自定义容器负责）。
+边界：`wang-mongo` 仅明文 OP_MSG，无 TLS/SCRAM；`wang-crypto` 无 AES-GCM/ChaCha20；`wang-protobuf` 不含 schema/descriptor 生成与浮点位转换；`wang-tiled` 支持 Tiled JSON（数组/CSV data）与 TMX XML 子集（csv/内联 tile/objectgroup 基础对象），不含 tileset/terrain/base64 deflate-zlib/chunked infinite/polygon；`wang-obj` 支持 OBJ/MTL 常用子集，不含贴图/bump/反射。LZ4 目前是离线工具与官方库能力，尚未接入 `.assetbundle` 流压缩（该路径当前由 JS 端 gzip/自定义容器负责）。
 
 ## 资产 CLI：OBJ / Tiled
 
@@ -50,9 +50,9 @@ pwsh -NoProfile -File ./tools/be.ps1 asset obj PROJECT assets/models/hero.obj
 pwsh -NoProfile -File ./tools/be.ps1 asset tiled PROJECT assets/maps/level.json
 ```
 
-- `asset obj`：调用 vendored `wang-obj` 的 `ObjInspect` native 工具，输出 `blackengine.obj/1`（vertices/texCoords/normals/faces/triangles 与 AABB min/max XYZ），校验通过后补 `.meta` GUID 侧车；无顶点 OBJ 拒绝。
-- `asset tiled`：调用 vendored `wang-tiled` 的 `TiledInspect` native 工具，输出 `blackengine.tiled/1`（width/height/tileWidth/tileHeight/orientation/infinite/tileLayers/objectLayers/tiles/usedTiles/objects），缺尺寸或非法 JSON 拒绝且不写 `.meta`。
-- 两者与 `asset gltf` 共用项目根校验、链接/`..`/`~`/64 MiB 上限规则；`tools/test-text-asset.ps1` 实测 2 资产/2 GUID、OBJ 2 三角形、Tiled 4 格/3 使用格/2 对象、11 项拒绝通过。
+- `asset obj`：调用 vendored `wang-obj` 的 `ObjInspect` native 工具，输出 `blackengine.obj/1`（vertices/texCoords/normals/faces/triangles、AABB min/max XYZ、`materials`、`mtlFiles`、`mtlMaterials`、`missingMtlFiles`、`undefinedMaterials`、`materialData`），读取同目录 `mtllib` 指定的 `.mtl`（拒绝路径穿越/绝对路径/非法名字），校验通过后补 `.meta` GUID 侧车；无顶点 OBJ 拒绝。
+- `asset tiled`：调用 vendored `wang-tiled` 的 `TiledInspect` native 工具，输出 `blackengine.tiled/1`（width/height/tileWidth/tileHeight/orientation/renderOrder/infinite/tileLayers/objectLayers/tiles/usedTiles/objects），缺尺寸或非法 JSON 拒绝且不写 `.meta`。
+- 两者与 `asset gltf` 共用项目根校验、链接/`..`/`~`/64 MiB 上限规则；`tools/test-text-asset.ps1` 实测 4 资产/4 GUID、OBJ MTL 2 材质（含缺失 MTL/未定义材质报告）、Tiled 4 格/3 使用格/2 对象、12 项拒绝通过。
 
 ## 存档编解码 CLI：SaveCodec
 

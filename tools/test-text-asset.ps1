@@ -26,19 +26,31 @@ $run = New-BeRunCache
 try {
     $p = $run.FullName
     Write-Utf8 "$p/blackengine.project.json" '{"format":"blackengine.project/1","name":"text-asset-test"}'
-    $obj = "v 0 0 0`nv 2 0 0`nv 2 1 0`nv 0 1 0`nvt 0 0`nvt 1 0`nvt 1 1`nvt 0 1`nvn 0 0 1`nf 1/1/1 2/2/1 3/3/1 4/4/1`n"
+    $obj = "mtllib quad.mtl`nv 0 0 0`nv 2 0 0`nv 2 1 0`nv 0 1 0`nvt 0 0`nvt 1 0`nvt 1 1`nvt 0 1`nvn 0 0 1`nusemtl Wall`nf 1/1/1 2/2/1 3/3/1 4/4/1`nusemtl Ghost`n"
+    $mtl = "newmtl Wall`nKa 0.1 0.1 0.1`nKd 0.8 0.2 0.2`nKs 0.3 0.3 0.3`nNs 96`nd 0.95`nillum 2`nnewmtl Floor`nKd 0.5`n"
     Write-Utf8 "$p/assets/models/quad.obj" $obj
+    Write-Utf8 "$p/assets/models/quad.mtl" $mtl
+    $missingMtlObj = "mtllib gone.mtl`nv 0 0 0`nv 1 0 0`nv 0 1 0`nusemtl Wall`nf 1 2 3`n"
+    Write-Utf8 "$p/assets/models/missing-mtl.obj" $missingMtlObj
     $map = '{"width":2,"height":2,"tilewidth":16,"tileheight":16,"orientation":"orthogonal","infinite":false,"layers":[{"type":"tilelayer","name":"ground","width":2,"height":2,"data":[1,2,0,3]},{"type":"objectgroup","name":"spawn","objects":[{"id":7,"name":"player","type":"spawn","x":32,"y":48.5,"width":16,"height":16},{"id":8,"name":"marker","class":"waypoint","x":1,"y":2,"point":true}]}]}'
     Write-Utf8 "$p/assets/maps/level.json" $map
 
     $o = Invoke-Be @('asset', 'obj', $p, 'assets/models/quad.obj')
     Assert-True ($o.format -ceq 'blackengine.obj/1' -and $o.action -ceq 'inspect' -and $o.asset -ceq 'assets/models/quad.obj' -and
         $o.container -ceq 'obj' -and $o.vertices -eq 4 -and $o.texCoords -eq 4 -and $o.normals -eq 1 -and $o.faces -eq 1 -and $o.triangles -eq 2 -and
+        $o.materials -eq 2 -and $o.mtlFiles.Count -eq 1 -and $o.mtlFiles[0] -ceq 'quad.mtl' -and $o.mtlMaterials -eq 2 -and
+        $o.missingMtlFiles.Count -eq 0 -and $o.undefinedMaterials.Count -eq 1 -and $o.undefinedMaterials[0] -ceq 'Ghost' -and
+        $o.materialData.Count -eq 2 -and $o.materialData[0].name -ceq 'Wall' -and $o.materialData[0].kd[0] -eq 0.8 -and
+        $o.materialData[0].ns -eq 96 -and $o.materialData[0].d -eq 0.95 -and $o.materialData[0].illum -eq 2 -and
         $o.minX -eq 0 -and $o.minY -eq 0 -and $o.minZ -eq 0 -and $o.maxX -eq 2 -and $o.maxY -eq 1 -and $o.maxZ -eq 0 -and
         $o.bytes -eq (Get-Item -LiteralPath "$p/assets/models/quad.obj").Length -and
         $o.sha256 -ceq (Get-FileHash -LiteralPath "$p/assets/models/quad.obj" -Algorithm SHA256).Hash.ToLowerInvariant() -and
         $o.guid -cmatch '\A[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}\z') "Wrong OBJ inspect result: $($o | ConvertTo-Json -Compress)"
     Assert-True (Test-Path -LiteralPath "$p/assets/models/quad.obj.meta" -PathType Leaf) 'OBJ .meta missing'
+    $mo = Invoke-Be @('asset', 'obj', $p, 'assets/models/missing-mtl.obj')
+    Assert-True ($mo.mtlFiles.Count -eq 1 -and $mo.mtlFiles[0] -ceq 'gone.mtl' -and $mo.mtlMaterials -eq 0 -and
+        $mo.missingMtlFiles.Count -eq 1 -and $mo.missingMtlFiles[0] -ceq 'gone.mtl' -and
+        $mo.undefinedMaterials.Count -eq 1 -and $mo.undefinedMaterials[0] -ceq 'Wall') "Wrong missing MTL result: $($mo | ConvertTo-Json -Compress)"
 
     $t = Invoke-Be @('asset', 'tiled', $p, 'assets/maps/level.json')
     Assert-True ($t.format -ceq 'blackengine.tiled/1' -and $t.action -ceq 'inspect' -and $t.asset -ceq 'assets/maps/level.json' -and
@@ -50,7 +62,7 @@ try {
     Assert-True (Test-Path -LiteralPath "$p/assets/maps/level.json.meta" -PathType Leaf) 'Tiled .meta missing'
 
     $verify = Invoke-Be @('asset', 'verify', $p)
-    Assert-True ($verify.assets -eq 2 -and $verify.guids -eq 2) "Verify counts wrong: $($verify | ConvertTo-Json -Compress)"
+    Assert-True ($verify.assets -eq 4 -and $verify.guids -eq 4) "Verify counts wrong: $($verify | ConvertTo-Json -Compress)"
     $o2 = Invoke-Be @('asset', 'obj', $p, 'assets/models/quad.obj')
     Assert-True ($o2.guid -ceq $o.guid -and $o2.sha256 -ceq $o.sha256) 'Repeat OBJ inspect changed identity or digest'
 
@@ -65,6 +77,9 @@ try {
     Write-Utf8 "$p/assets/models/bad.obj" "# no vertices`n"
     Assert-Fails { Invoke-Be @('asset', 'obj', $p, 'assets/models/bad.obj') } 'Invalid OBJ|failed|exit'
     Assert-True (!(Test-Path -LiteralPath "$p/assets/models/bad.obj.meta")) 'Rejected OBJ created a .meta sidecar'
+    Write-Utf8 "$p/assets/models/unsafe-mtl.obj" "mtllib ../evil.mtl`nv 0 0 0`nv 1 0 0`nv 0 1 0`nf 1 2 3`n"
+    Assert-Fails { Invoke-Be @('asset', 'obj', $p, 'assets/models/unsafe-mtl.obj') } 'Invalid OBJ mtllib|failed|exit'
+    Assert-True (!(Test-Path -LiteralPath "$p/assets/models/unsafe-mtl.obj.meta")) 'Unsafe mtllib OBJ created a .meta sidecar'
     Write-Utf8 "$p/assets/maps/bad.json" '{"layers":[]}'
     Assert-Fails { Invoke-Be @('asset', 'tiled', $p, 'assets/maps/bad.json') } 'Invalid Tiled map|failed|exit'
     Assert-True (!(Test-Path -LiteralPath "$p/assets/maps/bad.json.meta")) 'Rejected Tiled map created a .meta sidecar'

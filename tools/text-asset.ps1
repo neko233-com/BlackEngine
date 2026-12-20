@@ -64,4 +64,4 @@ $result = [ordered]@{
     container = $summary.container
 }
 foreach ($prop in $summary.PSObject.Properties) { if ($prop.Name -notin @('format','ok','container')) { $result[$prop.Name] = $prop.Value } }
-$result | ConvertTo-Json -Compress
+$result | ConvertTo-Json -Compress -Depth 10
