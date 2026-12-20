@@ -54,7 +54,7 @@ pwsh -NoProfile -File ci\blackengine-ci.ps1 doctor
 | Stage | 实际调用 | 说明 |
 |---|---|---|
 | `check` | `tools/be.ps1 status` | 环境/能力面自检 |
-| `test` | `scripts/test.ps1 -Jobs N [-RequireNativeCoverage]` | 解释器 + native 套件；`-RequireNativeCoverage` 要求 native 覆盖。非 Windows 宿主自动跳过并报告标明 `host-only: Windows` 的 FFI/GPU 测试文件（不删测试；`-IncludeHostOnly` 可强制），隔离 suite 一并复制 `packages/wanglib` 与 `tests/fixtures` |
+| `test` | `scripts/test.ps1 -Jobs N [-RequireNativeCoverage]` | 解释器 + native 套件；`-RequireNativeCoverage` 要求 native 覆盖。非 Windows 宿主自动跳过并报告标明 `host-only: Windows` 的 FFI/GPU 测试文件（不删测试；`-IncludeHostOnly` 可强制），隔离 suite 一并复制 `packages/` 整树与 `tests/fixtures` |
 | `agent` | `scripts/test-agent.ps1` | 引擎 CLI 验收：`tools/be.ps1 agent` 实跑 `tools/resources/resource/stats/call/batch/pack`，写 `build/ci/agent-cli.json` |
 | `kiri` | `scripts/verify-kiri.ps1 -Scope All -OutFile build/ci/kiri-verify.json` | opt-in Kiri 真实容器验证：preflight + pull/uname smoke + `ci/kiri/Dockerfile.linux-x86` 内跑 `agent` 阶段 + `ci/kiri/Dockerfile.windows-x86` 内 MinGW 交叉编译 `scripts/kiri/windows-smoke.wang` 并用 Wine 执行；宿主缺前提时 `status=blocked` 并 exit 1；不在 gate。已在 Mac mini Kiri 全量实跑通过，详见 `docs/kiri.md` |
 | `visual` | `tools/be.ps1 verify-shots`（`src/tools/VerifyShots.wang`） | 截图视觉验证门禁 |

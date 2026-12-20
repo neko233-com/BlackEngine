@@ -109,9 +109,11 @@ try {
         foreach ($item in 'src','tests') {
             Copy-Item -LiteralPath (Join-Path $root $item) -Destination $suiteDir.FullName -Recurse
         }
-        # Engine tests import packages/wanglib (wanglib/2 runtime tests included).
-        $suitePackages = New-Item -ItemType Directory -Path (Join-Path $suiteDir.FullName 'packages') -Force
-        Copy-Item -LiteralPath (Join-Path $root 'packages/wanglib') -Destination $suitePackages.FullName -Recurse
+        # Engine tests import external packages (wanglib/2, wang-aseprite, ...):
+        # copy the whole packages tree into the isolated suite.
+        if (Test-Path -LiteralPath (Join-Path $root 'packages')) {
+            Copy-Item -LiteralPath (Join-Path $root 'packages') -Destination $suiteDir.FullName -Recurse
+        }
     }
     # Host-only files stay in the repository for real Windows hosts, but are
     # excluded from this host's isolated suite so a green run is not masked.
