@@ -41,8 +41,7 @@ HandleTable；模型/玩法数据布局哈希变化必须拒绝迁移，不允�
   未改动 `HotReload.wang` 既有路径。
 - CLI 现状（实跑 `wang build-lib --help`，wang main）：`build-lib --format 2`
   已可产出 `WANGLIB\x02` 二进制镜像（WBC v1 代码单元 + stackmap 区段），并打印
-  lowered / aot-only / skipped 计数；`--format 1` 仍产出源码型 `.wanglib`。
-  本车道切片按 `container.rs` 规格用纯 Wang 解码 format 2 容器。发布序号
+  lowered / aot-only / skipped 计数；上游原始 CLI 的 `--format` 默认值仍为 1，因此 BlackEngine 所有工具统一显式传 `--format 2`，不依赖上游默认值。BlackEngine 侧唯一支持 wanglib/2：不做 format 1 生成或回退，`--format 1` 归档在 `Container`/`WanglibRuntime` 被显式拒绝。发布序号
   （image.generation）盖章、多镜像链接与 Player 运行时装载仍属未落地项。
 
 ## 3. 新增文件
@@ -134,15 +133,16 @@ CallLocal 签名核对；运行时安装后执行片段、未安装调用失败�
 端到端 format 2 链路（`tests/WanglibE2e.test.wang`）：`wang build-lib --format 2`
 产出真实 `.wanglib` → `InstallBytes` 整包/区段摘要校验 + 镜像校验 → 解释执行导出
 方法返回期望值（`twice(21)=42`）→ 第二代数 rebind 后返回 `43`，旧代数槽位仍解析
-gen1 实现；整包摘要篡改被拒绝。样例工程在 `scratch/wanglib-e2e/`（`build/` 不入库）。
+gen1 实现；整包摘要篡改被拒绝。样例工程在 `scratch/wanglib-e2e/`（`build/` 不入库），
+测试夹具版本化在 `tests/fixtures/wanglib-e2e/{gen1,gen2}.wanglib`，隔离 suite 直接复制。
 
 重生成夹具（仓库根目录，wang debug CLI）：
 
 ```
 # 1. src/main.wang: `pub fn twice(x: int) -> int { return x + x; }`
-$WANG build-lib scratch/wanglib-e2e --format 2 -o scratch/wanglib-e2e/build/gen1.wanglib
+$WANG build-lib scratch/wanglib-e2e --format 2 -o tests/fixtures/wanglib-e2e/gen1.wanglib
 # 2. 改主体为 `return x + x + 1;`，再出第二包
-$WANG build-lib scratch/wanglib-e2e --format 2 -o scratch/wanglib-e2e/build/gen2.wanglib
+$WANG build-lib scratch/wanglib-e2e --format 2 -o tests/fixtures/wanglib-e2e/gen2.wanglib
 ```
 
 ### 4.2 Native（`--native`）
@@ -207,19 +207,22 @@ AOT 可执行文件约 0.20 MB，同时产出 `blackengine-wanglib.whm`（WHM1 +
 1. **解释执行器（WBC 0..52 已全覆盖）**：`Interpreter.wang` 已覆盖全部 53 个 opcode（含 ObjectHost 对象操作、位运算、Wrap/Trunc/Widen、i32 扩展算术、Throw 异常 `thrown+exception` 跨栈传播）。限制：`ExecResult` 异常仅单一 int64 值，不含堆栈轨迹；i64 Add/Sub/Mul 仍按 Wang 64 位语义回绕而不抛溢出（i32 溢出检查已加）；解释器不做运行时类型检查，依赖 Verifier 先行校验。
 2. **WBC 校验器（全 opcode + 类型格）**：`Verifier.wang` 已做结构/边界 + 路径敏感不动点寄存器类型格（I32/I64/F64/Ref/ANY、汇合冲突拒绝、CallLocal 签名核对）+ 确定赋值（AND 汇合）+ 栈图窗口一致性。限制：Wang 切片没有 native 签名表，CallNative 结果与 GetField 结果记 ANY；不跟踪运行时对象类型/字段类型。
 3. **WyABI 自动入口（WHM1 解码 + MethodTable 自动绑定已落地）**：`AotEntry.wang` 解码真实 `wang build-bin` 产出的 WHM1/WYA1/WSM1；`InstallAotMetadata(rt, bytes)` 自动声明并绑定 MethodTable 槽（ToInterpreter→解释器槽，DirectNative/ToNative→native 槽与 entry offset/native entry，保留代际、拒绝代际回退），WSM1 栈图可直接驱动 `GcCollectAot`。限制：纯 Wang 代码不能直接调用原始 native 代码地址，native 槽实际调用仍经宿主 `BindNativeEntry` 注册的 `NativeEntry` 句柄分派；未把 `.whm` 自动装载进 CLI/Player 启动流程。
-4. **CLI 生产链路（部分落地）**：`wang build-lib --format 2` 已能从 Wang 源码
-   工程产出 `WANGLIB\x02` 容器；`tools/build-wanglib.ps1` 是统一包装：默认
-   `-Format 1` 调现有 `wang build-lib`（`-o/--target/--provenance`），`-Format 2`
-   （或 `BE_WANGLIB_FORMAT=2`）先探测 CLI 是否支持 `--format`，不支持时明确
-   警告并回退 format 1；`--provenance` 只在 format 1 下发。`tools/player.ps1`
+4. **CLI 生产链路（wanglib/2 唯一默认）**：`wang build-lib --format 2` 可从 Wang 源码
+   工程产出 `WANGLIB\x02` 容器；`tools/build-wanglib.ps1` 是统一包装，**只支持
+   format 2**：默认 `-Format 2`，始终显式传 `--format 2`，`-Format 1` 被参数校验拒绝，
+   `BE_WANGLIB_FORMAT` 非 `2` 直接抛错；旧 CLI 缺 `--format` 或构建失败均为硬错误，
+   已移除 format 1 回退与 `--provenance` 路径。`tests/` 与 `tools/player.ps1` 默认走
+   wanglib/2，`InstallBytes`/`HotInstall` 显式拒绝 `WANGLIB\x01` 与未知流。`tools/player.ps1`
    在 staging 后把 gameplay 归档为 `<applicationId>-gameplay.wanglib` 放到产物
    目录，尚未由 Player 运行时装载 wanglib/2。发布盖章（`image.generation` 随
    发布序号递增）仍在 wang 侧打包链路补齐；当前样例第二代数在解码镜像上把代际
    置 2 作为发布盖章的占位。
+   - 上游编译器硬边界：`wang build-lib --help` 仍把 `--format` 默认列为 1（上游无
+     硬阻塞可显式传 2）；BlackEngine wrapper 不依赖该默认值，始终传 `--format 2`。
    - **native 摘要路径（已复跑通过）**：新版 release 编译器下
      `wang test tests/WanglibE2e.test.wang --native --strict --quiet` 实跑
-     3 passed / 0 failed / 0 unsupported；全部 10 个 `Wanglib*.test.wang`
-     native 合计 75/0，VM 同样 75/0。
+     3 passed / 0 failed / 0 unsupported；全部 11 个 `Wanglib*.test.wang`
+     native 合计 87/0，VM 同样 87/0。
 5. **跨镜像 ImportRequirement 解析**：镜像可声明 import 需求，但没有在多个
    已加载镜像间做名字/签名解析与链接。
 6. **TypeRef 嵌套**：Array / FixedArray 的内层 TypeRef 只记录标签，内层载荷

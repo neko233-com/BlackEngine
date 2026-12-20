@@ -313,13 +313,12 @@ try {
         if ($WatchCode) { $before = & "$PSScriptRoot/reload-schema.ps1" -Source "$Project/src" -PackageRoot $Project }
         # All distribution targets use the same generated Wang emitter.
         & "$PSScriptRoot/stage-game.ps1" -Project $Project -Stage $stage -Entry $entry -Speed $settings.speed
-        # Archive the staged gameplay as a hot-reloadable .wanglib next to the
-        # player package. Format defaults to 1 (source archive); BE_WANGLIB_FORMAT=2
-        # opts into wanglib/2. The wrapper probes CLI support and falls back to 1.
+        # Archive the staged gameplay as a hot-reloadable wanglib/2 .wanglib next to
+        # the player package (format 2 only; format 1 fallback removed).
         $libTarget = if ($Target -in 'android', 'ios') { $Target } else { 'server' }
         $libOut = Join-Path $dest ($identity.applicationId + '-gameplay.wanglib')
         [void][IO.Directory]::CreateDirectory($dest)
-        & "$PSScriptRoot/build-wanglib.ps1" -Source $stage -Out $libOut -Target $libTarget | Out-Null
+        & "$PSScriptRoot/build-wanglib.ps1" -Source $stage -Out $libOut -Target $libTarget -Format 2 | Out-Null
         if ($comparison) {
             # Compile B as a second gameplay-only module. A owns the GPU, assets,
             # particle emitter, input history and project settings for both sides.

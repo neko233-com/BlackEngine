@@ -216,6 +216,24 @@ if (Test-Path -LiteralPath $bwPlanFile) {
 $bwStaticText = (& $pwsh -NoProfile -NonInteractive -File (Join-Path $buildworldDir 'verify-buildworld.ps1') -StaticOnly 2>&1 | Out-String)
 Check 'buildworld static verification exits 0' ($LASTEXITCODE -eq 0) $bwStaticText
 
+# ---- wanglib/2 only: wrapper defaults, no format-1 fallback, v1 archives rejected ----
+$buildLibText = Get-Content -LiteralPath (Join-Path $root 'tools/build-wanglib.ps1') -Raw
+Check 'build-wanglib Format defaults to 2 only' ($buildLibText -match 'ValidateSet\(2\)\]\[int\]\$Format\s*=\s*2') $buildLibText.Substring(0, [Math]::Min(200, $buildLibText.Length))
+Check 'build-wanglib always forwards --format 2' ($buildLibText -match "'--format',\s*'2'")
+Check 'build-wanglib rejects non-2 BE_WANGLIB_FORMAT' ($buildLibText -match 'BE_WANGLIB_FORMAT.*-ne\s+''2''')
+Check 'build-wanglib has no format-1 fallback or provenance' ($buildLibText -notmatch '--provenance|Fallback\s*=|\$argvList.*''--format'',\s*''1''')
+$playerText = Get-Content -LiteralPath (Join-Path $root 'tools/player.ps1') -Raw
+Check 'player invokes build-wanglib with explicit Format 2' ($playerText -match 'build-wanglib\.ps1.*-Format 2')
+$containerText = Get-Content -LiteralPath (Join-Path $root 'packages/wanglib/src/Container.wang') -Raw
+Check 'Container defines WANGLIB v1 as rejected version' ($containerText -match 'VERSION_V1' -and $containerText -match 'WANGLIB\\x02')
+$containerTestText = Get-Content -LiteralPath (Join-Path $root 'tests/WanglibContainer.test.wang') -Raw
+Check 'tests assert v1 magic rejected' ($containerTestText -match 'V1MagicRejected')
+$runtimeTestText = Get-Content -LiteralPath (Join-Path $root 'tests/WanglibRuntime.test.wang') -Raw
+Check 'tests assert InstallBytes rejects v1 archive' ($runtimeTestText -match 'InstallBytesRejectsV1Archive')
+Check 'real wanglib/2 e2e fixtures tracked' ((Test-Path -LiteralPath (Join-Path $root 'tests/fixtures/wanglib-e2e/gen1.wanglib')) -and (Test-Path -LiteralPath (Join-Path $root 'tests/fixtures/wanglib-e2e/gen2.wanglib')))
+$wanglibDoc = Get-Content -LiteralPath (Join-Path $root 'docs/wanglib.md') -Raw
+Check 'wanglib doc no longer describes format-1 default' ($wanglibDoc -notmatch '默认\s*`-Format 1`')
+
 # ---- pure pwsh + Wang rule: no banned interpreter in CI sources ----
 $ciSources = @((Join-Path $root 'ci/blackengine-ci.ps1'), (Join-Path $root 'scripts/test-agent.ps1'), (Join-Path $root 'scripts/verify-kiri.ps1')) + @($pipelineFiles.FullName) + @((Join-Path $buildworldDir 'buildworld-common.ps1'), (Join-Path $buildworldDir 'register-projects.ps1'), (Join-Path $buildworldDir 'verify-buildworld.ps1'), (Join-Path $buildworldDir 'plan-buildworld.ps1'))
 foreach ($src in $ciSources) {
