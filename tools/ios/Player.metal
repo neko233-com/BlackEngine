@@ -80,3 +80,19 @@ fragment float4 spriteFragment(SpriteVertex v [[stage_in]], texture2d_array<floa
     uint2 pixel = uint2(v.tile % 16, (v.tile / 16) & 15u) * 32u + uint2(clamp(floor(v.uv * 32.f + 1.f/8192.f), 0.f, 31.f));
     return atlas.read(pixel, 0, 0) * v.tint;
 }
+
+struct OverlayVertex { float4 position [[position]]; float2 uv; };
+
+vertex OverlayVertex overlayVertex(uint vid [[vertex_id]]) {
+    const float2 corners[3] = { {-1.0f, -1.0f}, {3.0f, -1.0f}, {-1.0f, 3.0f} };
+    const float2 p = corners[vid];
+    OverlayVertex v;
+    v.position = float4(p, 0.0f, 1.0f);
+    v.uv = float2((p.x + 1.0f) * 0.5f, 1.0f - (p.y + 1.0f) * 0.5f);
+    return v;
+}
+
+fragment float4 overlayFragment(OverlayVertex v [[stage_in]], texture2d<float> overlayMap [[texture(0)]]) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    return overlayMap.sample(s, v.uv);
+}

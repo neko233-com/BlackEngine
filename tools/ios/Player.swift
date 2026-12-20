@@ -12,6 +12,11 @@ final class App: UIResponder, UIApplicationDelegate {
     }
 }
 
+final class PlayerViewController: UIViewController {
+    override var prefersStatusBarHidden: Bool { true }
+    override var prefersHomeIndicatorAutoHidden: Bool { true }
+}
+
 final class PlayerScene: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
     private var renderer: Renderer?
@@ -25,7 +30,7 @@ final class PlayerScene: UIResponder, UIWindowSceneDelegate {
         guard let windowScene = scene as? UIWindowScene else { return }
         let screen = UIWindow(windowScene: windowScene)
         window = screen
-        let vc = UIViewController()
+        let vc = PlayerViewController()
         screen.rootViewController = vc
         screen.makeKeyAndVisible()
         do {
@@ -114,12 +119,16 @@ final class PlayerView: MTKView {
     private var keys: [UITouch: Int32] = [:]
     private var taps: Int32 = 0
     var spriteStatus: Int32 = 0
+    var overlayTapHandler: ((CGPoint) -> Bool)?
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
             let p = touch.location(in: self)
+            if let handler = overlayTapHandler, handler(p) { continue }
             if BESpritesEnabled() == 1 {
                 if p.x > bounds.width * 0.86 && p.y < safeAreaInsets.top + 64 {
+                    taps |= 128
+                } else if spriteStatus == 2 {
                     taps |= 128
                 } else if spriteStatus == 1 {
                     taps |= 16 << min(2, max(0, Int(p.x * 3 / max(1, bounds.width))))
@@ -303,6 +312,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var paused = false
     private let sound = PlayerAudio()
     private var hd: MTLTexture?
+    private var overlay: OverlayRenderer?
+    private var safeAreaKey: [Int32] = []
 
     init(_ view: PlayerView, _ gpu: MTLDevice) throws {
         self.view = view
@@ -346,8 +357,12 @@ final class Renderer: NSObject, MTKViewDelegate {
         queue = q
         depth = z
         super.init()
+        view.overlayTapHandler = { [weak self] point in self?.handleOverlayTap(point) ?? false }
         hd = Self.loadHD(gpu)
         if sprites {
+            guard let library = library else { throw PlayerError.geometry }
+            overlay = try OverlayRenderer(gpu: gpu, library: library, colorFormat: view.colorPixelFormat,
+                                          depthFormat: view.depthStencilPixelFormat)
             for _ in 0..<inFlightFrames {
                 guard let batch = gpu.makeBuffer(length: 8192 * MemoryLayout<Float>.stride, options: .storageModeShared)
                     else { throw PlayerError.metal }
@@ -573,6 +588,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
 #endif
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
+        syncSafeArea()
         let now = DispatchTime.now().uptimeNanoseconds
         if let last, now >= last {
             guard stepProject(now - last) else {
@@ -624,6 +640,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             return
         }
 #endif
+        if let overlay, let game {
+            overlay.encode(gameHandle: game.handle, encoder: encoder)
+        }
         encoder.endEncoding()
 #if BE_POST
         guard post.encode(command, output: drawable.texture) else {
@@ -639,6 +658,33 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         command.present(drawable)
         command.commit()
+    }
+
+    private func syncSafeArea() {
+        guard let game, let overlay else { return }
+        let bounds = view.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let sx = CGFloat(overlay.designWidth) / bounds.width
+        let sy = CGFloat(overlay.designHeight) / bounds.height
+        let inset = view.safeAreaInsets
+        let key: [Int32] = [
+            Int32((inset.top * sy).rounded()), Int32((inset.bottom * sy).rounded()),
+            Int32((inset.left * sx).rounded()), Int32((inset.right * sx).rounded())
+        ]
+        guard key != safeAreaKey else { return }
+        safeAreaKey = key
+        _ = BEGameLayout(game.handle, key[0], key[1], key[2], key[3], 0, 0, 0, 0)
+    }
+
+    private func handleOverlayTap(_ point: CGPoint) -> Bool {
+        guard let overlay else { return false }
+        let bounds = view.bounds
+        guard bounds.width > 0, bounds.height > 0 else { return false }
+        let design = CGPoint(x: point.x / bounds.width * CGFloat(overlay.designWidth),
+                             y: point.y / bounds.height * CGFloat(overlay.designHeight))
+        guard overlay.hitLanguage(design) else { return false }
+        overlay.toggleLanguage()
+        return true
     }
 
     private func encodeScene(_ encoder: MTLRenderCommandEncoder, width: Int, height: Int) {

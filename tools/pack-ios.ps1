@@ -125,7 +125,7 @@ try {
         $spec = $pattern.Replace($spec,[Text.RegularExpressions.MatchEvaluator]{ param($match) "        ${field}: $value" })
     }
     $app | ConvertTo-Json | Set-Content -LiteralPath "$temp/player-identity.json" -Encoding utf8NoBOM
-    foreach ($name in 'Player.metal','Player.swift','PadState.swift','AppleGamepad.swift','PlayerAudio.swift','Behavior.swift','Feed.swift','BundleFeed.swift','UpdateSignature.swift') { Copy-Item -LiteralPath "$PSScriptRoot/ios/$name" -Destination $player }
+    foreach ($name in 'Player.metal','Player.swift','PlayerUI.swift','PadState.swift','AppleGamepad.swift','PlayerAudio.swift','Behavior.swift','Feed.swift','BundleFeed.swift','UpdateSignature.swift') { Copy-Item -LiteralPath "$PSScriptRoot/ios/$name" -Destination $player }
     if ($UpdateUrl -or $PublicKey) {
         $uri = [uri]$UpdateUrl
         if (!$PublicKey -or !$uri.IsAbsoluteUri -or !$uri.Host -or $uri.Scheme -ne 'https' -or $uri.UserInfo -or $uri.Query -or $uri.Fragment) {
@@ -171,6 +171,8 @@ int32_t BEGameSpeed(void *game, int32_t speed);
 int32_t BEGameFrame(void *game, int32_t ticks, int32_t buttons, float *out68);
 int32_t BESpritesEnabled(void);
 int32_t BEGameSprites(void *game, int32_t width, int32_t height, float *out8192);
+int32_t BEGameTexts(void *game, int32_t width, int32_t height, float *out, int32_t capacity);
+int32_t BEGameLayout(void *game, int32_t top, int32_t bottom, int32_t left, int32_t right, int32_t capLeft, int32_t capTop, int32_t capRight, int32_t capBottom);
 float *BEGeometry(int32_t *count);
 void BEFree(float *ptr);
 float BEYaw(int64_t elapsed);
@@ -207,6 +209,8 @@ int32_t BEGameSpeed(void *game, int32_t speed);
 int32_t BEGameFrame(void *game, int32_t ticks, int32_t buttons, float *out68);
 int32_t BESpritesEnabled(void);
 int32_t BEGameSprites(void *game, int32_t width, int32_t height, float *out8192);
+int32_t BEGameTexts(void *game, int32_t width, int32_t height, float *out, int32_t capacity);
+int32_t BEGameLayout(void *game, int32_t top, int32_t bottom, int32_t left, int32_t right, int32_t capLeft, int32_t capTop, int32_t capRight, int32_t capBottom);
 float *BEGeometry(int32_t *count);
 void BEFree(float *ptr);
 float BEYaw(int64_t elapsed);
@@ -295,6 +299,10 @@ int32_t BESpritesEnabled(void) { return 1; }
 int32_t BESpritesEnabled(void) { return 0; }
 int32_t BEGameSprites(void *, int32_t, int32_t, float *) { return -1; }
 #endif
+'@
+    Add-Content -LiteralPath $units[0].FullName -Value @'
+int32_t BEGameTexts(void *, int32_t, int32_t, float *, int32_t) { return 0; }
+int32_t BEGameLayout(void *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) { return 0; }
 '@
     if (& "$PSScriptRoot/ios/stage-fallback.ps1" -Root $temp -Spec ([ref]$spec) -Inputs $PSBoundParameters -Mode $WebFallback) {
         $conditions += 'BE_WEB_FALLBACK'

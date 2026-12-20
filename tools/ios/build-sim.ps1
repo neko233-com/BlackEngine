@@ -33,7 +33,7 @@ $args = @(
     '-import-objc-header',(Join-Path $player 'Bridge.h')
 ) + $sources + @(
     '-L',$player,'-lwang_embed',
-    '-framework','UIKit','-framework','Metal','-framework','MetalKit','-framework','QuartzCore',
+    '-framework','UIKit','-framework','Metal','-framework','MetalKit','-framework','QuartzCore','-framework','CoreText','-framework','CoreGraphics',
     '-framework','GameController','-framework','AVFoundation','-framework','Foundation',
     '-framework','CryptoKit','-framework','Security','-lresolv',
     '-o',(Join-Path $app 'BlackEngine')

@@ -104,6 +104,42 @@ private final class WangGameState {
         return Int32(len / 8)
     }
 
+    func textBatch(width: Int32, height: Int32, out: UnsafeMutablePointer<Float>, capacity: Int32) -> Int32 {
+        guard let e = engine, capacity > 0, capacity % 10 == 0 else { return -1 }
+        let w = designWidth > 0 ? designWidth : Int64(width)
+        let hgt = designHeight > 0 ? designHeight : Int64(height)
+        var s = WangValue(); s.kind = Int32(WANG_KIND_HANDLE.rawValue); s.u = session
+        var wv = WangValue(); wv.kind = Int32(WANG_KIND_INT.rawValue); wv.i = w
+        var hv = WangValue(); hv.kind = Int32(WANG_KIND_INT.rawValue); hv.i = hgt
+        guard call("gameplay", "texts", [s, wv, hv]) != nil else { return -1 }
+        let h = wang_embed_result_handle(e)
+        guard h != 0 else { return -1 }
+        defer { _ = wang_embed_value_release(e, h) }
+        var len: Int = 0
+        guard wang_embed_value_len(e, h, &len) == Int32(WANG_OK.rawValue) else { return -1 }
+        guard len == 0 || (len <= Int(capacity) && len % 10 == 0) else { return -1 }
+        for i in 0..<len {
+            var v = WangValue()
+            guard wang_embed_value_get_index(e, h, i, &v) == Int32(WANG_OK.rawValue) else { return -1 }
+            out[i] = Float(v.f)
+        }
+        return Int32(len / 10)
+    }
+
+    func layout(top: Int32, bottom: Int32, left: Int32, right: Int32,
+               capLeft: Int32, capTop: Int32, capRight: Int32, capBottom: Int32) -> Int32 {
+        guard engine != nil else { return 0 }
+        var s = WangValue(); s.kind = Int32(WANG_KIND_HANDLE.rawValue); s.u = session
+        let ints = [top, bottom, left, right, capLeft, capTop, capRight, capBottom]
+        var args: [WangValue] = [s]
+        for value in ints {
+            var v = WangValue(); v.kind = Int32(WANG_KIND_INT.rawValue); v.i = Int64(value)
+            args.append(v)
+        }
+        guard let result = call("gameplay", "layout", args), result.kind == Int32(WANG_KIND_INT.rawValue) else { return 0 }
+        return Int32(result.i)
+    }
+
     func setSpeed(_ value: Int32) -> Int32 {
         guard let e = engine else { return 0 }
         var v = WangValue(); v.kind = Int32(WANG_KIND_INT.rawValue); v.i = Int64(value)
@@ -153,6 +189,23 @@ public func BEGameSprites(_ game: UnsafeMutableRawPointer?, _ width: Int32, _ he
                           _ out: UnsafeMutablePointer<Float>?) -> Int32 {
     guard let game, let out else { return -1 }
     return Unmanaged<WangGameState>.fromOpaque(game).takeUnretainedValue().spriteBatch(width: width, height: height, out: out)
+}
+
+@_cdecl("BEGameTexts")
+public func BEGameTexts(_ game: UnsafeMutableRawPointer?, _ width: Int32, _ height: Int32,
+                        _ out: UnsafeMutablePointer<Float>?, _ capacity: Int32) -> Int32 {
+    guard let game, let out else { return -1 }
+    return Unmanaged<WangGameState>.fromOpaque(game).takeUnretainedValue()
+        .textBatch(width: width, height: height, out: out, capacity: capacity)
+}
+
+@_cdecl("BEGameLayout")
+public func BEGameLayout(_ game: UnsafeMutableRawPointer?, _ top: Int32, _ bottom: Int32, _ left: Int32, _ right: Int32,
+                         _ capLeft: Int32, _ capTop: Int32, _ capRight: Int32, _ capBottom: Int32) -> Int32 {
+    guard let game else { return 0 }
+    return Unmanaged<WangGameState>.fromOpaque(game).takeUnretainedValue()
+        .layout(top: top, bottom: bottom, left: left, right: right,
+                capLeft: capLeft, capTop: capTop, capRight: capRight, capBottom: capBottom)
 }
 
 @_cdecl("BEGeometry")
