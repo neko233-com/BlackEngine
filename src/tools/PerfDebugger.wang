@@ -743,3 +743,96 @@ pub fn ReportHasInjectedWall(r: PerfReport) -> bool { return r.HasInjectedWall; 
 pub fn ReportFrames(r: PerfReport) -> int64 { return r.Frames; }
 pub fn ReportDropped(r: PerfReport) -> int64 { return r.Dropped; }
 pub fn ReportTotalSelfOps(r: PerfReport) -> int64 { return r.TotalSelfOps; }
+
+// ---- frame-level flame graph ------------------------------------------------
+// Deterministic, operation-count only (no sampling stacks or timers). The
+// input to FlameFolded is standard folded-stack text (stack;stack value) which
+// third-party flame graph tools can consume; FlameGraph renders a bounded
+// ASCII bar view of the last retained frame.
+
+fn MetricSelf(s: PerfSample, which: int64) -> int64 {
+    if (which == 1) { return s.Bytes; }
+    if (which == 2) { return s.Allocs; }
+    if (which == 3) { return s.Calls; }
+    return s.Ops;
+}
+
+fn FlameFoldedWalk(s: PerfSample, path: string, which: int64) -> string {
+    var out = "";
+    let self = MetricSelf(s, which);
+    if (self > 0) {
+        out = out + path + " " + IntText(self) + "\n";
+    }
+    var i: int64 = 0;
+    while (i < s.ChildCount) {
+        let c = SampleAt(s, i);
+        var id = c.ScopeId;
+        if (id.Len() == 0) { id = "(anon)"; }
+        out = out + FlameFoldedWalk(c, path + ";" + id, which);
+        i += 1;
+    }
+    return out;
+}
+
+pub fn FlameFolded(p: PerfProfiler, which: int64) -> string {
+    if (p.FrameCount == 0) { return ""; }
+    let root = FrameAt(p, p.FrameCount - 1).Root;
+    var name = root.ScopeId;
+    if (name.Len() == 0) { name = "(frame)"; }
+    return FlameFoldedWalk(root, name, which);
+}
+
+class FlameWalk {
+    left: int64;
+    width: int64;
+    total: int64;
+    text: string;
+}
+
+fn FlameAscii(s: PerfSample, depth: int64, st: FlameWalk) -> string {
+    if (st.left <= 0) { return ""; }
+    st.left -= 1;
+    let total = SubtreeSum(s, 0);
+    var bar: int64 = 0;
+    if (st.total > 0) {
+        bar = total * st.width / st.total;
+        if (bar < 0) { bar = 0; }
+    }
+    var name = s.ScopeId;
+    if (name.Len() == 0) { name = "(frame)"; }
+    var hashes = "";
+    var k: int64 = 0;
+    while (k < bar) {
+        hashes = hashes + "#";
+        k += 1;
+    }
+    var out = IndentText(depth) + name
+        + " self=" + IntText(s.Ops)
+        + " total=" + IntText(total)
+        + " |" + hashes + "|\n";
+    var i: int64 = 0;
+    while (i < s.ChildCount) {
+        out = out + FlameAscii(SampleAt(s, i), depth + 1, st);
+        i += 1;
+    }
+    return out;
+}
+
+pub fn FlameGraph(p: PerfProfiler, width: int64, maxRows: int64) -> string {
+    var w = width;
+    if (w < 1) { w = 1; }
+    if (w > 80) { w = 80; }
+    var rows = maxRows;
+    if (rows < 1) { rows = 1; }
+    if (p.FrameCount == 0) {
+        return "flame v1 frames=0 metric=ops\n";
+    }
+    let root = FrameAt(p, p.FrameCount - 1).Root;
+    let total = SubtreeSum(root, 0);
+    let st = new FlameWalk { left: rows, width: w, total: total, text: "" };
+    let body = FlameAscii(root, 0, st);
+    return "flame v1 frames=" + IntText(p.FrameCount)
+        + " tick=" + IntText(FrameAt(p, p.FrameCount - 1).Tick)
+        + " metric=ops width=" + IntText(w) + " rows=" + IntText(rows)
+        + " total_ops=" + IntText(total) + "\n" + body;
+}

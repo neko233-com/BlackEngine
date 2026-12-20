@@ -138,3 +138,10 @@ $w = Get-Wang
 - `Merge` 把来源帧按最旧→最新追加到目标环，注册序合并去重；目标满则照常计 dropped。
 - 百分比是整数定点 1/10000（如 42.85% = 4285 bps），不做浮点；文本里的 `pct=xx.yy%` 只是该定点的展示。
 - 注入 wall-ms 是**报告装饰**：不要把它当性能结论，也不要写进任何模拟判定；本模型没有真实时间分辨率。
+
+## 7. 帧级火焰图（`FlameFolded` / `FlameGraph`）
+
+- `FlameFolded(p, which)`：把最近保留帧的样本树输出为标准 folded-stack 文本（`Frame;Physics 10` 每行一条，`which` 0/1/2/3 = ops/bytes/allocs/calls，仅输出 self > 0 的节点）；无帧时返回空串。确定性、无随机/墙钟，可被外部火焰图工具消费。
+- `FlameGraph(p, width, maxRows)`：最近一帧的有界 ASCII 火焰条（`width` 夹到 1–80、`maxRows >= 1`），每行 `缩进 + scope self= total= |####|`；根为合成 `(frame)`，超过 `maxRows` 截断。无帧返回 `flame v1 frames=0 metric=ops\n`。
+- 这是**计数火焰图**，不是采样/CPU 计时栈；`PerfCapability` 的 `cpu-timer/gpu-timer/sampling-stack=[planned]` 仍保持诚实。
+- 测试：`tests/PerfDebugger.test.wang` **9/9**（解释器 + native），新增 `FlameGraphFoldedAndAsciiAreDeterministicAndBounded` 覆盖 folded 各 metric、ASCII 行/宽度/行数上限、空帧与双跑逐字节一致。
