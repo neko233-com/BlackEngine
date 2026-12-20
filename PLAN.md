@@ -140,3 +140,4 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - 下一步优先级与收益：P0 编辑器 `.aseprite` 自动发现/热转换（收益高，需 Windows GUI 验收）；P1 把 `GltfInspect`/CheckConfig 摘要写入导入报告/资产审计（收益中）；P1 双平台交叉更多工具（收益中）；P2 Windows 真机全量 PowerShell 回归（收益中）。
 - 安全加固：`GltfInspect` 拒绝外部 buffer URI 绝对路径/盘符/`..`/反斜杠分段/空段（`Invalid glTF buffer uri`），WiX 无关；坏 URI fixture 已入交叉 suite 和 `test-gltf-asset.ps1`（10 项拒绝）；三条平台输出保持一致（Windows 811,639 B / Linux 143,784 B）。
 - 下一步优先级与收益：P0 编辑器 `.aseprite` 自动发现/热转换（收益高，需 Windows GUI 验收）；P1 将 glTF 外部 buffer 链接/大小检查纳入 `be asset gltf`（收益中，封堵链接绕过）；P1 双平台交叉更多工具（收益中）；P2 Windows 真机全量 PowerShell 回归（收益中）。
+- 外部 buffer 校验：`GltfInspect` 增加 `externalBuffers` 计数；`be asset gltf` 校验外部 buffer 位于 `assets/`、普通文件无链接、路径/段合法、单文件与合计 ≤64 MiB，GLB 带外部 buffer 拒绝；交叉 suite 断言 gltf externalBuffers=1 / glb=0（Windows 812,183 B、Linux 143,824 B）。另修正上一行 PLAN 的笔误：无 WiX 相关事项。

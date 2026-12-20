@@ -35,7 +35,7 @@ try {
     Assert-True ($gltf.format -ceq 'blackengine.gltf/1' -and $gltf.action -ceq 'inspect' -and $gltf.asset -ceq 'assets/models/tri.gltf' -and
         $gltf.container -ceq 'gltf' -and $gltf.version -ceq '2.0' -and $gltf.generator -ceq 'be-gltf-inspect-test' -and
         $gltf.scene -eq 0 -and $gltf.scenes -eq 1 -and $gltf.nodes -eq 1 -and $gltf.meshes -eq 1 -and $gltf.primitives -eq 1 -and
-        $gltf.vertices -eq 3 -and $gltf.triangles -eq 1 -and $gltf.accessors -eq 2 -and $gltf.buffers -eq 1 -and
+        $gltf.vertices -eq 3 -and $gltf.triangles -eq 1 -and $gltf.accessors -eq 2 -and $gltf.buffers -eq 1 -and $gltf.externalBuffers -eq 1 -and
         $gltf.bytes -eq (Get-Item -LiteralPath "$p/assets/models/tri.gltf").Length -and
         $gltf.sha256 -ceq (Get-FileHash -LiteralPath "$p/assets/models/tri.gltf" -Algorithm SHA256).Hash.ToLowerInvariant() -and
         $gltf.guid -cmatch '\A[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}\z') "Wrong glTF inspect result: $($gltf | ConvertTo-Json -Compress)"
@@ -43,7 +43,7 @@ try {
 
     $glb = Invoke-Be @('asset', 'gltf', $p, 'assets/models/tri.glb')
     Assert-True ($glb.format -ceq 'blackengine.gltf/1' -and $glb.container -ceq 'glb' -and $glb.generator -ceq 'be-gltf-inspect-glb' -and
-        $glb.vertices -eq 3 -and $glb.triangles -eq 1 -and
+        $glb.vertices -eq 3 -and $glb.triangles -eq 1 -and $glb.externalBuffers -eq 0 -and
         (Test-Path -LiteralPath "$p/assets/models/tri.glb.meta" -PathType Leaf)) "Wrong GLB inspect result: $($glb | ConvertTo-Json -Compress)"
 
     $verify = Invoke-Be @('asset', 'verify', $p)

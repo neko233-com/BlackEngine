@@ -41,6 +41,37 @@ if ($inputItem.Length -gt 64MB) { throw 'glTF asset exceeds 64 MiB' }
 Assert-NoLinks (Split-Path -Parent $inputFull) 'asset directory'
 
 $summary = Invoke-GltfInspect $inputFull
+if ($summary.externalBuffers -gt 0) {
+    if ($rel.EndsWith('.glb', [StringComparison]::OrdinalIgnoreCase)) { throw "GLB external buffers are not supported: $rel" }
+    $text = [IO.File]::ReadAllText($inputFull, [Text.UTF8Encoding]::new($false, $true))
+    $json = $text | ConvertFrom-Json -AsHashtable -Depth 64 -NoEnumerate -DateKind String
+    $assetsRoot = [IO.Path]::GetFullPath([IO.Path]::Combine($root, 'assets')) + [IO.Path]::DirectorySeparatorChar
+    $baseDir = Split-Path -Parent $inputFull
+    $totalExternal = 0L
+    $seenExternal = 0
+    foreach ($buf in @($json.buffers)) {
+        if ($buf -isnot [Collections.IDictionary] -or !$buf.Contains('uri')) { continue }
+        $uri = $buf['uri']
+        if ($uri -isnot [string] -or $uri -eq '' -or $uri.StartsWith('data:', [StringComparison]::Ordinal)) { continue }
+        if ($uri.Contains('\') -or $uri.Contains(':') -or $uri.StartsWith('/')) { throw "Invalid glTF external buffer: $uri" }
+        $segments = $uri.Split('/')
+        foreach ($part in $segments) {
+            if (!$part -or $part -eq '.' -or $part -eq '..' -or $part.EndsWith('~', [StringComparison]::Ordinal)) {
+                throw "Invalid glTF external buffer: $uri"
+            }
+        }
+        $targetFull = [IO.Path]::GetFullPath([IO.Path]::Combine($baseDir, ($segments -join [IO.Path]::DirectorySeparatorChar)))
+        if (!$targetFull.StartsWith($assetsRoot, [StringComparison]::Ordinal)) { throw "glTF external buffer outside assets: $uri" }
+        if (![IO.File]::Exists($targetFull)) { throw "glTF external buffer missing: $uri" }
+        $targetItem = Get-Item -LiteralPath $targetFull -Force
+        if ($targetItem.PSIsContainer -or ($targetItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Linked glTF external buffer: $uri" }
+        Assert-NoLinks (Split-Path -Parent $targetFull) 'external buffer directory'
+        $totalExternal += $targetItem.Length
+        if ($targetItem.Length -gt 64MB -or $totalExternal -gt 64MB) { throw 'glTF external buffer budget exceeded' }
+        $seenExternal++
+    }
+    if ($seenExternal -ne $summary.externalBuffers) { throw "glTF external buffer count mismatch: $rel" }
+}
 $null = @(& "$PSScriptRoot/asset-guid.ps1" -Action ensure -Project $root)
 $meta = Get-Content -LiteralPath ($inputFull + '.meta') -Raw | ConvertFrom-Json -DateKind String
 $result = [ordered]@{
@@ -69,5 +100,6 @@ $result = [ordered]@{
     cameras = $summary.cameras
     accessors = $summary.accessors
     buffers = $summary.buffers
+    externalBuffers = $summary.externalBuffers
 }
 ConvertTo-Json -InputObject $result -Compress

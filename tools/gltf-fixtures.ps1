@@ -63,12 +63,14 @@ function Assert-GltfInspectSummary([string]$Json, [string]$Container, [string]$G
     $line = ($Json -split "`n" | Where-Object { $_ -match '^\{"format":"blackengine\.gltf-inspect/1"' } | Select-Object -Last 1)
     if (!$line) { throw "Missing glTF inspect JSON line: $Json" }
     $o = $line.Trim() | ConvertFrom-Json -DateKind String
+    $expectedExternal = if ($Container -ceq 'gltf') { 1 } else { 0 }
     if ($o.format -cne 'blackengine.gltf-inspect/1' -or !$o.ok -or $o.container -cne $Container -or
         $o.version -cne '2.0' -or $o.generator -cne $Generator -or $o.scene -ne 0 -or
         $o.scenes -ne 1 -or $o.nodes -ne 1 -or $o.meshes -ne 1 -or $o.primitives -ne 1 -or
         $o.vertices -ne 3 -or $o.triangles -ne 1 -or $o.materials -ne 0 -or
         $o.textures -ne 0 -or $o.images -ne 0 -or $o.samplers -ne 0 -or $o.animations -ne 0 -or
-        $o.skins -ne 0 -or $o.cameras -ne 0 -or $o.accessors -ne 2 -or $o.buffers -ne 1) {
+        $o.skins -ne 0 -or $o.cameras -ne 0 -or $o.accessors -ne 2 -or $o.buffers -ne 1 -or
+        $o.externalBuffers -ne $expectedExternal) {
         throw "Unexpected glTF inspect summary: $Json"
     }
 }
