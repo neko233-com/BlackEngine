@@ -122,6 +122,12 @@ Assert-GltfInspectSummary $glbRun.runOutput 'glb' 'be-gltf-inspect-glb'
 $badRun = Invoke-Cross @{ Entry = 'src/tools/GltfInspect.wang'; OutDir = 'build/cross-linux/gltf-inspect'; NoBuild = $true; Run = $true; AllowRunFailure = $true; RunArgs = @($fx.Bad) }
 Assert-True ($badRun.runExitCode -ne 0 -and $badRun.runOutput -match 'Invalid glTF') "Linux glTF invalid input accepted: $($badRun | ConvertTo-Json -Compress)"
 
+. (Join-Path $PSScriptRoot 'checkconfig-fixtures.ps1')
+$ccFx = New-CheckConfigFixture $root
+$ccRun = Invoke-Cross @{ Entry = 'src/tools/CheckConfig.wang'; OutDir = 'build/cross-linux/check-config'; WorkingDir = $ccFx.Dir; Run = $true }
+Assert-True ($ccRun.ok -and $ccRun.runExitCode -eq 0) "Linux CheckConfig failed: $($ccRun | ConvertTo-Json -Compress)"
+Assert-CheckConfigSummary $ccRun.runOutput $ccFx.Sha256
+
 [ordered]@{
     format = 'blackengine.cross-linux-suite/1'
     ok = $true
@@ -140,4 +146,6 @@ Assert-True ($badRun.runExitCode -ne 0 -and $badRun.runOutput -match 'Invalid gl
     gltfExeBytes = $gltfRun.exeBytes
     gltfTriangles = 1
     gltfRejections = 1
+    checkConfigExeBytes = $ccRun.exeBytes
+    checkConfigSha256 = $ccFx.Sha256
 } | ConvertTo-Json -Compress

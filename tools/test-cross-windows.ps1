@@ -70,6 +70,15 @@ $badRun = Invoke-JsonScript $cross (Add-Common @{
 })
 Assert-True ($badRun.runExitCode -ne 0 -and $badRun.runOutput -match 'Invalid glTF') "Windows glTF invalid input accepted: $($badRun | ConvertTo-Json -Compress)"
 
+. (Join-Path $PSScriptRoot 'checkconfig-fixtures.ps1')
+$ccFx = New-CheckConfigFixture $root
+$ccRun = Invoke-JsonScript $cross (Add-Common @{
+    Entry = 'src/tools/CheckConfig.wang'; OutDir = 'build/cross-windows/check-config';
+    WorkingDir = $ccFx.Dir; Run = $true
+})
+Assert-True ($ccRun.ok -and $ccRun.runExitCode -eq 0) "Windows CheckConfig failed: $($ccRun | ConvertTo-Json -Compress)"
+Assert-CheckConfigSummary $ccRun.runOutput $ccFx.Sha256
+
 [ordered]@{
     format = 'blackengine.cross-windows-suite/1'
     ok = $true
@@ -89,4 +98,6 @@ Assert-True ($badRun.runExitCode -ne 0 -and $badRun.runOutput -match 'Invalid gl
     gltfExeBytes = $gltfRun.exeBytes
     gltfTriangles = 1
     gltfRejections = 1
+    checkConfigExeBytes = $ccRun.exeBytes
+    checkConfigSha256 = $ccFx.Sha256
 } | ConvertTo-Json -Compress

@@ -136,3 +136,5 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - 下一步优先级与收益：P0 编辑器 `.aseprite` 自动发现/热转换（收益高）；P1 把 `GltfInspect` 摘要接入 `read-scene`/场景导入预算校验（收益中高，提前拦截超预算模型）；P1 双平台交叉编译更多原生探针/构建工具（收益中）；P2 Windows 真机全量 PowerShell 回归（收益中）。
 - `read-scene.ps1 -InspectGltf` 接入场景预算校验（默认总 2M 顶点 / 4M 三角形，可调参数），`cook-scene.ps1` 透传；`test-gltf-asset.ps1` 9 项拒绝通过（含顶点/三角形超预算与坏 GLB），`assets/models.scene.json` 烘焙通过。
 - 下一步优先级与收益：P0 编辑器 `.aseprite` 自动发现/热转换（收益高，需 GUI 接入）；P1 把 `GltfInspect` 摘要写入导入报告/资产审计（收益中）；P1 双平台交叉编译更多原生探针/构建工具（收益中）；P2 Windows 真机全量 PowerShell 回归（收益中）。
+- 交叉 suite 追加 `CheckConfig.wang`（cwd `items.json` 单行表、`Crypto.Sha256`、ConfigReload 行数）：Windows PE 758,960 B（0.72 MB）、Linux ELF 94,120 B（0.09 MB）均输出 `schema=blackengine.table/1 rows=1 sha256=985db5c8…`，与宿主 PowerShell 文件 SHA-256 一致；`tools/checkconfig-fixtures.ps1` 共享 fixture。
+- 下一步优先级与收益：P0 编辑器 `.aseprite` 自动发现/热转换（收益高，需 Windows GUI 验收）；P1 把 `GltfInspect`/CheckConfig 摘要写入导入报告/资产审计（收益中）；P1 双平台交叉更多工具（收益中）；P2 Windows 真机全量 PowerShell 回归（收益中）。
