@@ -155,9 +155,9 @@ $pipelinePaths = @($bwProjects | ForEach-Object { $_.pipeline_scm_path } | Selec
 Check 'buildworld registry references 8 pipelines' ($pipelinePaths.Count -eq 8) ($pipelinePaths -join ',')
 
 $legacyName = 'ci/' + 'jen' + 'kins'
-Check 'legacy CI directory removed' (-not (Test-Path -LiteralPath (Join-Path $root $legacyName)))
+Check 'CI directory uses BuildWorld layout' (-not (Test-Path -LiteralPath (Join-Path $root $legacyName)) -and (Test-Path -LiteralPath $buildworldDir -PathType Container))
 $legacyFiles = @(Get-ChildItem -LiteralPath (Join-Path $root 'ci') -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like ('Jen' + 'kinsfile.*') })
-Check 'no legacy pipeline files under ci' ($legacyFiles.Count -eq 0) "count=$($legacyFiles.Count)"
+Check 'CI pipeline files live under BuildWorld directory' ($legacyFiles.Count -eq 0 -and @(Get-ChildItem -LiteralPath (Join-Path $buildworldDir 'pipelines') -Filter '*.pipeline.ts' -File).Count -eq 8) "legacy=$($legacyFiles.Count)"
 
 # ---- MCP convergence: engine CLI only, no standalone server/transport ----
 foreach ($removed in @('src/McpServer.wang', 'src/tools/McpTransport.wang', 'tests/McpTransport.test.wang', 'tests/McpReadLine.repro.wang', 'docs/mcp-aot.md', 'docs/agent-mcp.md')) {

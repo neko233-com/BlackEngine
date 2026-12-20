@@ -89,7 +89,7 @@ pwsh -NoProfile -File ./scripts/test-build-cache.ps1
 
 ## 命令（本地 PowerShell + BuildWorld 流水线，无 GitHub Actions）
 
-- CI/CD 入口是 `ci/blackengine-ci.ps1`（plan/run/doctor/self-test，阶段定义见 `docs/ci-cd.md`）与 `ci/buildworld/pipelines/*.pipeline.ts`（BuildWorld 多平台 × dev/staging/prod，注册表 `ci/buildworld/projects.json` 共 24 个项目，`blackengine-release.pipeline.ts` 按 `RUN_*` 参数编排平台阶段）；校验/干跑用 `ci/buildworld/plan-buildworld.ps1`、`verify-buildworld.ps1`、`register-projects.ps1`，`ci/test-ci.ps1` 为离线静态/干跑断言（当前 180 项）。热更本地全流程验证用 `tools/verify-hot-update.ps1`。
+- CI 统一走 BuildWorld；BuildWorld 已跑通即验证其 Jenkins 支持/兼容能力，后续不再反复验证 BuildWorld，只保留必要运行验证入口。CI/CD 入口是 `ci/blackengine-ci.ps1`（plan/run/doctor/self-test，阶段定义见 `docs/ci-cd.md`）与 `ci/buildworld/pipelines/*.pipeline.ts`（BuildWorld 多平台 × dev/staging/prod，注册表 `ci/buildworld/projects.json` 共 24 个项目，`blackengine-release.pipeline.ts` 按 `RUN_*` 参数编排平台阶段）；校验/干跑用 `ci/buildworld/plan-buildworld.ps1`、`verify-buildworld.ps1`、`register-projects.ps1`，`ci/test-ci.ps1` 为离线静态/干跑断言（当前 221 项）。热更本地全流程验证用 `tools/verify-hot-update.ps1`。
 
 - Windows 工具和编辑器按[发行说明](docs/windows-release.md)默认只出免安装 ZIP，MSI 开关默认关闭。日常验证用 `pack plan`、`pack plan msi` 和 `tools/test-windows-release.ps1`，不创建发行包、不安装。游戏 Player 独立发布。
 - [Wang 素材库](docs/asset-library.md)、[UI 预设](docs/ui-presets.md)和[2D Shader](docs/shader2d.md)分别运行 tools/test-asset-library.ps1、tools/test-ui-presets.ps1 和 tools/test-shader2d.ps1。组合示例用 tools/preview-field-guide.ps1。资源导入不执行包代码，不向系统模板添加业务依赖。

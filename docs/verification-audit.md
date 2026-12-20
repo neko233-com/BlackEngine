@@ -21,10 +21,10 @@ Linux 上 `scripts/test.ps1` 自动跳过并列出 15 个 `host-only: Windows` �
 - 引擎 CLI 新增 `wanglib [whm|lib|probe|callout|invoke-native]`，启动自动装载 `.whm`/gameplay `.wanglib`；`docs/agent-cli.md`、`docs/wanglib.md`、`docs/hot-reload.md` 已同步计数与命令。
 - 旧 `build-lib --format` 默认 1 / 显式 `--format 2` hack 文案已清理：上游 wang 默认 2、`tools/build-wanglib.ps1` 不再传 `--format 2` 并校验 help 默认值 2、`tools/player.ps1` 去掉显式 `-Format 2`。`docs/ci-cd.md` 中 `hot` 阶段 runtime 测试数同步为 `WanglibRuntime 9`、11 个 Wanglib 文件合计 92。
 
-## 4. BuildWorld 一次性验证与 Jenkins 支持口径
+## 4. BuildWorld 运行验证与 Jenkins 支持/兼容口径
 
-- **Jenkins 支持口径**：本仓库**不支持、不维护、不新增 Jenkins**；`ci/jenkins/Jenkinsfile.*` 与 Jenkins 任务配置已全部删除，仓库无任何可运行 Jenkins 流水线。CI/CD 唯一支持路径是 `neko233-com/buildworld` + `ci/buildworld/pipelines/*.pipeline.ts` + `ci/blackengine-ci.ps1`。旧 Jenkins 仅作为历史迁移来源出现在 `docs/production-backlog.md`/弃用说明，不再兼容。
-- **BuildWorld 一次性验证（已执行，不再重复验证）**：2026-12-20 在 `/home/user/Projects/buildworld` 真实构建 `bin/buildworld` 与隔离 smoke 服务端（独立 SQLite/工作区，端口 18765），完成 `bin/buildworld --help/version`、`GET /api/health`、登录、`verify-buildworld.ps1 -ServerUrl`（8/8 流水线 `valid=true`、108 checks/0 failed）、`plan-buildworld.ps1`（24 项目 0 failed，3 个 release 编排器）、24 项目幂等注册、`BlackEngine-linux-dev` 真实 builtin build 成功（shader-lint 1m6.88s）与 release 空选择按预期失败。长期生产实例/分布式 Worker/Windows/macOS/iOS/Android 真机调度属外部环境项（见 `docs/ci-cd.md` §8），不重跑本 VM 一次性验证。
+- **Jenkins 支持/兼容口径**：CI 统一走 `neko233-com/buildworld` + `ci/buildworld/pipelines/*.pipeline.ts` + `ci/blackengine-ci.ps1`。BuildWorld 已实际跑通，即验证了 Jenkins 支持/兼容能力；后续不再反复验证 BuildWorld，只保留必要的运行验证入口（`ci/buildworld/verify-buildworld.ps1`、`plan-buildworld.ps1`、`register-projects.ps1` 与 `ci/test-ci.ps1` 静态审计）。原 `ci/jenkins/Jenkinsfile.*` 已迁移为 BuildWorld 流水线，仅保留为历史记录。
+- **BuildWorld 运行验证（已执行，不再反复验证）**：2026-12-20 在 `/home/user/Projects/buildworld` 真实构建 `bin/buildworld` 与隔离 smoke 服务端（独立 SQLite/工作区，端口 18765），完成 `bin/buildworld --help/version`、`GET /api/health`、登录、`verify-buildworld.ps1 -ServerUrl`（8/8 流水线 `valid=true`、108 checks/0 failed）、`plan-buildworld.ps1`（24 项目 0 failed，3 个 release 编排器）、24 项目幂等注册、`BlackEngine-linux-dev` 真实 builtin build 成功（shader-lint 1m6.88s）与 release 空选择按预期失败。长期生产实例/分布式 Worker/Windows/macOS/iOS/Android 真机调度属外部环境项（见 `docs/ci-cd.md` §8），不重跑本 VM 一次性验证。
 
 ## 5. 最终复跑记录（2026-12-20，`wang` release `ea821cc`）
 

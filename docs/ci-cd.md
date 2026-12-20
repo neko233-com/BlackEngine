@@ -1,7 +1,7 @@
 # CI/CD（BuildWorld 多平台 × 多环境）
 
 > 口径：仓库**不**使用 GitHub Actions；CI/CD 全部走 [neko233-com/buildworld](https://github.com/neko233-com/buildworld)（Go 版 Jenkins）。流水线定义在 `ci/buildworld/pipelines/*.pipeline.ts`（BuildWorld 受限 TypeScript DSL，按数据解析、不执行 JS），实际命令只写在 `ci/blackengine-ci.ps1`，BuildWorld 负责检出、参数注入、阶段编排、日志与制品收集。
-> 迁移说明（已弃用）：原 `ci/jenkins/Jenkinsfile.*` 及 Jenkins 流水线/任务配置已全部移除；本仓库**不支持、不维护、不新增 Jenkins**，不存在可运行的 Jenkins 支持路径，CI/CD 唯一支持 `neko233-com/buildworld`。旧 Jenkins 仅作历史迁移记录。完整口径与 BuildWorld 一次性验证记录见 [`verification-audit.md`](verification-audit.md)。
+> CI 口径：CI 统一走 `neko233-com/buildworld`。BuildWorld 已实际跑通，即验证了它对 Jenkins 的支持/兼容能力；后续不再反复验证 BuildWorld，只保留必要的 BuildWorld 运行验证入口（`verify-buildworld.ps1`/`plan-buildworld.ps1`/`register-projects.ps1` 与 `ci/test-ci.ps1` 静态审计）。完整验证记录见 [`verification-audit.md`](verification-audit.md)。
 
 ## 1. 目录
 
