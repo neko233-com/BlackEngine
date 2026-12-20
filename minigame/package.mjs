@@ -699,7 +699,7 @@ export function assemble(stage,dir) {
   if (explicitPlan) {
     // Explicit blackengine.assetplan/1 overrides auto FFD placement and is
     // validated against remote config and every movable export resource.
-    const forced=placementFor(explicitPlan, localEntries, remoteKeys);
+    const forced=placementFor(explicitPlan, entries, remoteKeys);
     placement=forced.placement;
     packages=forced.packages;
     corePackages=forced.corePackages;

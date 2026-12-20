@@ -91,3 +91,11 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - 新增 `packages/asset-library/src/SmartPack.wang`：确定性智能分包，依赖图校验、按 (Kind, Group) 聚合与超限拆分、FFD 打包、主包/独立包/子包/远程包预算、流式 `StreamOrder`、跨 bundle 依赖、微信 4/4/30MB 与抖音 4/4/20MB 默认配置、`PlanJson`。
 - 测试：`Manager.test.wang` 5/5 VM+native，`SmartPack.test.wang` 4/4 VM+native，原 `Library.test.wang` 2/2 VM+native，目录合计 11/11 VM；文档 `docs/asset-manager.md` 与 README 入口已补。
 - 下一步优先级与收益：P0 在导出器（mini-game/asset bundle tool）接线 SmartPack 与 Manager 状态机，让真实导出物读 `PlanJson` 并写微信 `subpackages`（收益最高，当前仅模型与测试通过）；P1 补 glTF/ASEprite 资源解析库；P2 微信开发者工具/真机热更断网验收。
+
+## 2026-12-20 · 资产体系 P0–P2 收口
+
+- P0 导出器接线：`minigame/asset-plan.mjs` 消费 `SmartPack.PlanJson`（`blackengine.assetplan/1`），校验 remote 双向一致与所有可移动资源覆盖；`minigame/package.mjs` 用计划分配覆盖默认 FFD；`tools/mini-game.ps1` 自动读取项目 `assets/asset-plan.json`（1 MiB 上限、拒绝链接）写入 `export.json.assetPlan`。
+- P1 官方库：Wang 新增 `wang-gltf`（glTF 2.0 JSON/scene/node/mesh/material/animation/skin/camera/accessor/data URI/TRS world matrix；4/4 VM+native+AOT smoke）与 `wang-aseprite`（frames/layers/raw+zlib/linked cels/tags/palette/slices + RGBA8 合成；3/3 VM+native+AOT smoke），均为 `v0.1.0` 本地独立仓、`local_only:true`。
+- P2 验收：新增 `minigame/tests/verify-hot-update.mjs` 与 `hot-update.test.mjs`。真实导出（显式计划把 atlas/atlasBytes/hd 放 remote）+ 本地 HTTP：首启注入 HD 503 后重试 1 次、缓存 atlas bin 与 HD PNG、正常绘制；断网重启 0 下载仍绘制成功；空缓存断网启动明确报 `Cannot download`。minigame 全量 Node 测试 83/83 通过。
+- 未做/边界：未运行微信开发者工具真机（本机无微信 IDE/真机）；`tools/mini-game.ps1` 改动未在 PowerShell 下执行（macOS 无 pwsh）；wang-gltf 不解析 `.glb`/sparse，wang-aseprite 不支持 tilemap cel/自定义 blend。
+- 下一步优先级与收益：P0 在 Windows 真机跑 `tools/mini-game.ps1` 接 `assets/asset-plan.json` 的导出回归（收益高，验证 PowerShell 接线）；P1 `wang-gltf` `.glb` + 外部 buffer host helper（收益中，覆盖主流 glTF 分发）；P1 `wang-aseprite` tilemap cel（收益中，覆盖 Tiled 工作流）；P2 小游戏远端资源版本清单/SHA-256 校验与 CDN 热更新（收益高，当前缓存不过期）。
