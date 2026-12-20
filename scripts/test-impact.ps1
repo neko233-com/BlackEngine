@@ -7,7 +7,7 @@ function Get-BeImports([string]$Root,[string]$Path) {
     foreach ($hit in [regex]::Matches($body,'(?m)^[ \t]*import\s+"([^"\r\n]+\.wang)"')) {
         $full=[IO.Path]::GetFullPath($hit.Groups[1].Value,[IO.Path]::GetDirectoryName($file))
         $rel=[IO.Path]::GetRelativePath($Root,$full).Replace('\','/')
-        if ($rel -cnotmatch '^(src|tests)/') { throw "Import outside engine inputs in $Path" }
+        if ($rel -cnotmatch '^(src|tests|packages/wanglib)/') { throw "Import outside engine inputs in $Path" }
         $rel
     }
 }

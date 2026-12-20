@@ -8,12 +8,30 @@ param(
     [ValidateRange(1, 86400)][int]$TimeoutSeconds = 3200,
     [switch]$RequireNativeCoverage,
     [switch]$VerifyDemoShots,
+    [switch]$IncludeHostOnly,
     [string[]]$TestFile
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 . "$PSScriptRoot/guard.ps1"
+
+function Get-BeHostOnlyPlatform([string]$Path) {
+    foreach ($line in Get-Content -LiteralPath $Path -TotalCount 8) {
+        if ($line -match '^\s*//\s*host-only:\s*([A-Za-z]+)') { return $Matches[1].ToLowerInvariant() }
+    }
+    return ''
+}
+function Test-BeHostOnlySkip([string]$platform) {
+    if (!$platform) { return $false }
+    switch ($platform) {
+        'windows' { return !$IsWindows }
+        'linux' { return !$IsLinux }
+        'macos' { return !$IsMacOS }
+        default { return $false }
+    }
+}
+$hostPlatform = if ($IsWindows) { 'Windows' } elseif ($IsLinux) { 'Linux' } elseif ($IsMacOS) { 'macOS' } else { 'unknown' }
 if ($NativeOnly -and $VerifyDemoShots) { throw 'Demo verification requires both suites' }
 if ($SkipNative -and ($RequireNativeCoverage -or $VerifyDemoShots -or $NativeOnly)) {
     throw 'Native coverage and external demo rendering require the native toolchain'
@@ -34,6 +52,10 @@ if ($PSBoundParameters.ContainsKey('TestFile')) {
         if ($file -cnotmatch '\Atests/(?:[\w-]+/)*[\w.-]+\.test\.wang\z' -or
             !(Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf)) {
             throw "Expected an existing tests/*.test.wang file: $name"
+        }
+        $hostOnly = Get-BeHostOnlyPlatform (Join-Path $root $file)
+        if ((Test-BeHostOnlySkip $hostOnly) -and !$IncludeHostOnly) {
+            throw "Host-only test ($hostOnly) cannot run on ${hostPlatform}: $file (use -IncludeHostOnly to force)"
         }
         $key=$file.Substring(6)
         if (!$selected.Add($key)) { throw "Duplicate test file: $key" }
@@ -87,6 +109,33 @@ try {
         foreach ($item in 'src','tests') {
             Copy-Item -LiteralPath (Join-Path $root $item) -Destination $suiteDir.FullName -Recurse
         }
+        # Engine tests import packages/wanglib (wanglib/2 runtime tests included).
+        $suitePackages = New-Item -ItemType Directory -Path (Join-Path $suiteDir.FullName 'packages') -Force
+        Copy-Item -LiteralPath (Join-Path $root 'packages/wanglib') -Destination $suitePackages.FullName -Recurse
+    }
+    # Host-only files stay in the repository for real Windows hosts, but are
+    # excluded from this host's isolated suite so a green run is not masked.
+    $hostOnlySkipped = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    if (!$IncludeHostOnly) {
+        $suiteTests = Join-Path $suiteDir.FullName 'tests'
+        $opts = [IO.EnumerationOptions]::new()
+        $opts.RecurseSubdirectories = $true
+        $opts.AttributesToSkip = [IO.FileAttributes]::ReparsePoint
+        foreach ($file in [IO.Directory]::EnumerateFiles($suiteTests, '*.test.wang', $opts)) {
+            $platform = Get-BeHostOnlyPlatform $file
+            if (Test-BeHostOnlySkip $platform) {
+                [void]$hostOnlySkipped.Add([IO.Path]::GetRelativePath($suiteTests, $file).Replace('\','/'))
+                [IO.File]::Delete($file)
+            }
+        }
+        if ($hostOnlySkipped.Count) {
+            Write-Warning "Skipping $($hostOnlySkipped.Count) host-only test file(s) on ${hostPlatform}: $(($hostOnlySkipped | Sort-Object) -join ', ')"
+        }
+    }
+    if ($selected.Count -and !$IncludeHostOnly) {
+        foreach ($skipped in $hostOnlySkipped) {
+            if ($selected.Contains($skipped)) { throw "Host-only test excluded on ${hostPlatform}: $skipped" }
+        }
     }
     Push-Location $suiteDir.FullName
     $entered = $true
@@ -137,10 +186,9 @@ try {
                 if ($pending.Count) { throw "Unexecuted test files: $($pending -join ', ')" }
                 # Independently compare new renderer outputs with known frames.
                 foreach ($shot in 'engine-frame','urp-full','urp-minimum') {
-                    if ($selected.Count) {
-                        $owner = if ($shot -eq 'engine-frame') { 'EngineFrame.test.wang' } else { 'UrpPipeline.test.wang' }
-                        if (!$selected.Contains($owner)) { continue }
-                    }
+                    $owner = if ($shot -eq 'engine-frame') { 'EngineFrame.test.wang' } else { 'UrpPipeline.test.wang' }
+                    if ($hostOnlySkipped.Contains($owner)) { continue }
+                    if ($selected.Count -and !$selected.Contains($owner)) { continue }
                     $expected = Get-FileHash -LiteralPath "tests/fixtures/visual/$shot.png"
                     $rendered = Get-FileHash -LiteralPath "build/shots/$shot.png"
                     if ($expected.Hash -ne $rendered.Hash) { throw "Renderer changed: $shot" }
