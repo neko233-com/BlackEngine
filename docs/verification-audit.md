@@ -66,3 +66,15 @@ Linux 上 `scripts/test.ps1` 自动跳过并列出 15 个 `host-only: Windows` �
 - **PackageManager 安装落盘（`3dcc56d`）**：`PublishInstall` 将缓存纯 Wang 复制到 `Assets/Plugins/<name>`（跳过 `.git`、1024 文件/64 MiB 预算、符号链接/非法名拒绝、同根 staging+rename/backup 原子替换、失败清理）；`Cli.wang` add/update/remove 接入并修复 `ArgValue` 类型；`tests/PackageManager.test.wang` 8/8、`tests/PackageInstall.test.wang` 8/8、`PackageClone` 4/4 VM+native；`docs/package-manager.md`/`docs/unity-parity.md` 同步。
 - **最终回归**：`scripts/test.ps1 -Jobs 4` all gates green（interpreter **1277 passed / 0 skipped / 0 failed**；native **1277 passed / 0 failed / 0 unsupported**，182 files）；`ci/test-ci.ps1` **221/0**；`scripts/test-agent.ps1` **13/0**；日志 `build/ci/final6-full.out`、`final6-ci.out`、`final6-agent.out`。并行车道 `00b24d7`（SmartPack plan 自动生成 / 小游戏 runtime Manager / importer 摘要）已合并入远端并纳入本轮回归。
 - **未验证/外部项**：Windows/macOS 原生宿主与 GUI 整窗、真机 GPU、Kiri 需可写 cgroup2、Android/iOS 工具链；SRP 真实签名/平台 SDK 与 strip 仍 blocked/planned；Gesture 尚未接主输入管线（标未验证）。
+## 9. 第四批增量验证（2026-12-20 晚）
+
+- **Perf 火焰图（`616eb05`）**：`tests/PerfDebugger.test.wang` 9/9 VM+native；折叠栈 4 个 metric 正确、ASCII 宽度 20/行数 10 条精确条形、`width=999→80`、`maxRows=2` 截断、空 profiler 稳定输出、双跑逐字节一致。
+- **AssetBundle（`17a62bb`）**：`tests/AssetBundle.test.wang` 6/6 VM+native；Wang 编码 demo 向量 = JS 编码 372 字节完全一致；JS 向量经 `AbParse/AbRead` 2 条正确；Wang 产物经 `minigame/runtime/asset-bundle.js` `openAssetBundle().verify()` 通过；拒绝坏名/坏路径/重复/截断/坏魔数/版本 2/超头长/篡改 payload/多余尾字节/坏 JSON/缺字段。
+- **BC1（`329f95b`）**：`TextureBc.test.wang` 13/13、`TexturePack.test.wang` 10/10 VM+native；覆盖全不透明/全透明/混合 punchthrough/阈值边界/双色调分类/双跑确定与 bc1 alpha mip 链。
+- **VirtualCamera（`a30f609`）**：`VirtualCamera.test.wang` 16/16 VM+native；Noise 关闭归零/限幅/seed 差异、ClearShot 中点/中断续接/零时长瞬移、StateDriven 注册切换未知键回退、Timeline clamp/跳转重算/空表、30 帧扩展双跑逐位一致。
+- **WAV（`f0f8e5d`）**：`AudioWav.test.wang` 11/11 VM+native；8/16/24/32-bit 单/双声道 Q15 精确值、L/R 交错、坏 magic/截断/float/坏位深拒绝、文件往返、双跑一致；现有 Audio* 回归 43/43。
+- **Component（`6381dee`）**：`Component.test.wang` 7/7 VM+native；签名排序/去重/计数/实体列表、detach 后签名刷新、强类型 Camera getter 与属性袋同步。
+- **PNG（`782a3d5`）**：`PngLoad.test.wang` 13/13、`ImageIo.test.wang` 2/2、`VisualVerify.test.wang` 8/8、`UiValidation.test.wang` 6/6 VM+native；stored/真实 DEFLATE RGBA 往返、缺失/非 PNG/截断坏 CRC/预算/负预算、type-2 明确拒绝、Image RGB 转换。
+- **文档对账**：`HierarchyRows.test.wang` 8/8、`Console.test.wang` 1/1、`ConsoleInteractions.test.wang` 7/7、`Selection.test.wang` 7/7、`Marquee.test.wang` 5/5、`Trail.test.wang` 7/7（VM）核对后更新表格。
+- **最终回归**：`scripts/test.ps1 -Jobs 4` interpreter **1329 passed / 0 skipped / 0 failed**，native **1329 passed / 0 failed / 0 unsupported**（185 files）；`ci/test-ci.ps1` **221/0**；`scripts/test-agent.ps1` **13/0**；minigame **98/98**；日志 `build/ci/final7-full.out`、`final7-ci.out`、`final7-agent.out`。
+- **未验证/外部项**：Windows/macOS 原生宿主与 GUI 整窗、真机 GPU/Vulkan/WebGPU、Kiri 可写 cgroup2、iOS/Android 工具链、微信开发者工具真机、生产 CDN、原生玩家 PNG/AssetBundle 接线；`../wang` 并行车道仍有活跃改动，待稳定后收编。

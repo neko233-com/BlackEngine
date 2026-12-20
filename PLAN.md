@@ -210,3 +210,16 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - **P2 微信 AssetBundle**：新增 `BEAB`/`be.assetbundle/1` 容器（`minigame/asset-bundle.mjs` + `minigame/runtime/asset-bundle.js`），`remote.bundle:true` 按 SmartPack remote bundle 产出 `remote/bundles/*.assetbundle`，manifest 记录 bundle 元数据；运行时整包校验缓存 + 成员级 SHA-256 解包 + 离线缓存恢复；`inspect` 复验归档；minigame 全量 98/98。
 - **P2 Android Headless**：新增 `tools/android/verify-headless.ps1`（一次性 AVD、无窗口、TCG 回退、可选文件推入 SHA-256 校验、`finally` 强制停止并删除全部 AVD/缓存）；本机实测 `android-30;aosp_atd;x86_64` 在无 KVM 下 TCG 启动并完成 `adb shell`（约数分钟）。
 - **仍需真实外部环境**：微信开发者工具真机/云真机断网热更、iOS 真机、实体 Android 设备与 CDN 回源压测；Windows 原生宿主实跑仍只由脚本探测/历史运行覆盖，不在本 Linux 环回。
+
+## 2026-12-20 · 第四批增量开发（PNG/WAV/AssetBundle/BC1 alpha/VirtualCamera/Component/Perf 火焰图）
+
+- **PerfDebugger 帧级火焰图（`616eb05`）**：`FlameFolded(p,which)` 输出标准折叠栈（ops/bytes/allocs/calls，仅 self>0，无帧返回空串）；`FlameGraph(p,width,maxRows)` 输出有界 ASCII 火焰条（width 1–80、maxRows≥1、双跑逐字节一致）；`tests/PerfDebugger.test.wang` 9/9 VM+native；CPU/GPU 采样计时栈仍 planned。
+- **纯 Wang AssetBundle（`17a62bb`）**：`src/assets/AssetBundle.wang` 实现 `AbEncode/AbParse/AbHas/AbRead`（`be.assetbundle/1` BEAB 容器），与 `minigame/asset-bundle.mjs` 固定向量 372 字节逐字节一致；严格校验魔法/版本/头长/ASCII JSON 语法/路径安全/排序连续 offset/无未引用字节/汇总 hash/逐条 SHA-256，坏输入 `ok=false` 不 panic；`tests/AssetBundle.test.wang` 6/6 VM+native；Wang 产物经 JS `openAssetBundle(...).verify()` 通过。
+- **BC1 透明编码/烹饪（`329f95b`）**：`TextureBc` 新增 `PackRgba/EncodeBc1BlockRgba(Threshold)/DecodeBc1BlockRgba`，混合/全透明块走三色调色板 + 索引 3 透明槽（修复 RGBA 分量提取 bug）；`TexturePack` 新增 `bc1` 烹饪（8 B/block、GL 0x83F1、alpha mip 链）；`tests/TextureBc.test.wang` 13/13 + `tests/TexturePack.test.wang` 10/10 VM+native；运行时 RGBA 采样/软件双线性仍 planned。
+- **VirtualCamera 扩展（`a30f609`）**：确定性 Noise（value noise，seed/幅度/频率三轴）、ClearShot 可中断平滑混合、StateDrivenCamera 状态键→vcam+fallback、Timeline 时间戳 keyframe（稳定排序/clamp/可重算）；`tests/VirtualCamera.test.wang` 16/16 VM+native；Mario 接线/正交主渲染/编辑器面板仍 planned。
+- **WAV PCM 解码（`f0f8e5d`）**：新增 `src/audio/Wav.wang`（`WavDecode/WavDecodeFile/WavLoadClip`），支持 RIFF/WAVE PCM fmt 1 的 8/16/24/32-bit、单/双声道 → Q15，显式错误码不 panic、上限 16,777,216 采样；`tests/AudioWav.test.wang` 11/11 VM+native；mp3/ogg/FLAC/ADPCM、真实声卡仍 planned。
+- **Component archetype/强类型 getter（`6381dee`）**：`RegSignature/RegSignatures/RegArchetypeCount/RegArchetypeEntities` 确定性签名查询；`CameraCompFov/SetFov/Priority/SetPriority/Follow/SetFollow/Pos` 强类型持有侧访问器；`tests/Component.test.wang` 7/7 VM+native；SoA 批量迭代优化仍不做。
+- **PNG 解码（`782a3d5`）**：`ImageIo.LoadPng`（`png_compressed.decode_rgba8`，8-bit RGBA8，预算/错误码显式）与 `LoadPngImage`（转 RGB Image，alpha 直通丢弃）；`tests/PngLoad.test.wang` 13/13 VM+native；RGB/灰度/调色板/16-bit 仍 `unsupported_format`，GPU/原生玩家接线仍 planned。
+- **文档对账（`c9416ee`、`870c6ab`、`646d8e8`）**：Core 编辑器 Hierarchy 嵌套/Console 搜索/框选多选、`Trail`、Perf 火焰图、Prefab 嵌套+override、Animator bone 轨道按代码/测试实录更新，未实现的变体资产/面板、蒙皮、采样栈保持 planned/partial。
+- **最终回归**：`scripts/test.ps1 -Jobs 4` all gates green（interpreter **1329 passed / 0 skipped / 0 failed**；native **1329 passed / 0 failed / 0 unsupported**，185 files）；`ci/test-ci.ps1` **221/0**；`scripts/test-agent.ps1` **13/0**；`node --test minigame/tests/*.test.mjs` **98/98**；日志 `build/ci/final7-*.out`。
+- **未验证/外部项**：Windows/macOS 原生宿主与 GUI 整窗、真机 GPU、Kiri 可写 cgroup2、iOS/Android 工具链、微信开发者工具真机、CDN 生产；`../wang` 并行车道仍有活跃未提交改动，待稳定后单独收编。
