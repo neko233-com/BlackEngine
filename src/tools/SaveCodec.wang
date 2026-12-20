@@ -1,0 +1,79 @@
+// Save-file codec: LZ4 raw block + AES-256-CBC (PKCS#7) + HMAC-SHA256.
+// Usage: save-codec <encrypt|decrypt> <keyHex> <input> <output>
+import fs;
+import "../../packages/wang-lz4/src/lib.wang" as lz4;
+import "../../packages/wang-crypto/src/lib.wang" as wc;
+@Version("1")
+
+fn MagicHex() -> string { return "4245535631"; }
+fn InfoEnc() -> string { return "426c61636b456e67696e652e736176652e76312e656e63"; }
+fn InfoMac() -> string { return "426c61636b456e67696e652e736176652e76312e6d6163"; }
+fn MaxPlain() -> int64 { return 67108864; }
+fn HexOf(data: bytes) -> string { return Crypto.HexEncode(data); }
+
+fn IsHex(s: string) -> bool {
+    if (s.Len() % 2 != 0) { return false; }
+    return AllHex(s);
+}
+fn AllHex(s: string) -> bool {
+    var i = 0;
+    while (i < s.Len()) {
+        let c = s.Substr(i, 1);
+        if ("0123456789abcdefABCDEF".IndexOf(c) < 0) { return false; }
+        i += 1;
+    }
+    return true;
+}
+fn HmacSha256Hex(keyHex: string, msgHex: string) -> string { return Crypto.HmacSha256Hex(keyHex, msgHex); }
+
+fn main() {
+    let args = Os.Args();
+    if (args.Len() < 4) { Panic("Usage: save-codec <encrypt|decrypt> <keyHex> <input> <output>"); }
+    let action = args.Get(0);
+    let key = args.Get(1);
+    let input = args.Get(2);
+    let output = args.Get(3);
+    if (key.Len() != 64 || !IsHex(key)) { Panic("Invalid key: expected 64 hex chars"); }
+    let data = fs.read_byte_buf(input);
+    if (action == "encrypt") {
+        if (data.Len() as int64 > MaxPlain()) { Panic("Save input exceeds 64 MiB"); }
+        let packed = lz4.Compress(data);
+        let salt = wc.RandomHex(16);
+        let iv = wc.RandomHex(16);
+        let encKey = wc.HkdfSha256Hex(salt, key, InfoEnc(), 32);
+        let macKey = wc.HkdfSha256Hex(salt, key, InfoMac(), 32);
+        let ct = wc.AesCbcEncryptHex(encKey, iv, HexOf(packed));
+        let head = MagicHex() + salt + iv + ct;
+        let seal = head + HmacSha256Hex(macKey, head);
+        let bytes = Crypto.HexDecodeBytes(seal);
+        fs.write_byte_buf(output, bytes);
+        Io.Println("\{\"format\":\"blackengine.save-codec/1\",\"ok\":true,\"action\":\"encrypt\",\"inputBytes\":" +
+            ToString(data.Len() as int64) + ",\"outputBytes\":" + ToString(bytes.Len() as int64) +
+            ",\"sha256\":\"" + Crypto.Sha256Hex(HexOf(bytes)) + "\"}");
+        return;
+    }
+    if (action == "decrypt") {
+        let hex = HexOf(data);
+        if (hex.Len() < 10 + 32 + 32 + 64 + 32 || !IsHex(hex) || hex.Substr(0, 10) != MagicHex()) {
+            Panic("Invalid save file header");
+        }
+        let salt = hex.Substr(10, 32);
+        let iv = hex.Substr(42, 32);
+        let head = hex.Substr(0, hex.Len() - 64);
+        let tag = hex.Substr(hex.Len() - 64, 64);
+        let macKey = wc.HkdfSha256Hex(salt, key, InfoMac(), 32);
+        if (!wc.EqualHex(HmacSha256Hex(macKey, head), tag)) { Panic("Save file authentication failed"); }
+        let ct = hex.Substr(74, hex.Len() - 74 - 64);
+        let encKey = wc.HkdfSha256Hex(salt, key, InfoEnc(), 32);
+        let packedHex = wc.AesCbcDecryptHex(encKey, iv, ct);
+        let packed = Crypto.HexDecodeBytes(packedHex);
+        let decoded = lz4.Decompress(packed, MaxPlain());
+        if (!decoded.Ok) { Panic("Invalid save payload at " + ToString(decoded.ErrorAt)); }
+        fs.write_byte_buf(output, decoded.Bytes);
+        Io.Println("\{\"format\":\"blackengine.save-codec/1\",\"ok\":true,\"action\":\"decrypt\",\"inputBytes\":" +
+            ToString(data.Len() as int64) + ",\"outputBytes\":" + ToString(decoded.Bytes.Len() as int64) +
+            ",\"sha256\":\"" + Crypto.Sha256Hex(HexOf(decoded.Bytes)) + "\"}");
+        return;
+    }
+    Panic("Unknown action: " + action);
+}

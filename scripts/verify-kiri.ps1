@@ -158,6 +158,8 @@ Add-Check 'obj-inspect-tool' (Test-Path -LiteralPath (Join-Path $root 'src/tools
 Add-Check 'tiled-inspect-tool' (Test-Path -LiteralPath (Join-Path $root 'src/tools/TiledInspect.wang')) 'TiledInspect.wang'
 Add-Check 'text-asset-cli' (Test-Path -LiteralPath (Join-Path $root 'tools/text-asset.ps1')) 'text-asset.ps1'
 Add-Check 'text-asset-test' (Test-Path -LiteralPath (Join-Path $root 'tools/test-text-asset.ps1')) 'test-text-asset.ps1'
+Add-Check save-codec-tool (Test-Path -LiteralPath (Join-Path $root src/tools/SaveCodec.wang)) SaveCodec.wang
+Add-Check save-codec-test (Test-Path -LiteralPath (Join-Path $root tools/test-save-codec.ps1)) test-save-codec.ps1
 
 if (-not $WangExe) {
     if ($env:WANG_EXE) { $WangExe = $env:WANG_EXE }

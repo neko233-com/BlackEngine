@@ -53,3 +53,14 @@ pwsh -NoProfile -File ./tools/be.ps1 asset tiled PROJECT assets/maps/level.json
 - `asset obj`：调用 vendored `wang-obj` 的 `ObjInspect` native 工具，输出 `blackengine.obj/1`（vertices/texCoords/normals/faces/triangles 与 AABB min/max XYZ），校验通过后补 `.meta` GUID 侧车；无顶点 OBJ 拒绝。
 - `asset tiled`：调用 vendored `wang-tiled` 的 `TiledInspect` native 工具，输出 `blackengine.tiled/1`（width/height/tileWidth/tileHeight/orientation/infinite/tileLayers/objectLayers/tiles/usedTiles/objects），缺尺寸或非法 JSON 拒绝且不写 `.meta`。
 - 两者与 `asset gltf` 共用项目根校验、链接/`..`/`~`/64 MiB 上限规则；`tools/test-text-asset.ps1` 实测 2 资产/2 GUID、OBJ 2 三角形、Tiled 4 格/3 使用格/2 对象、11 项拒绝通过。
+
+## 存档编解码 CLI：SaveCodec
+
+`src/tools/SaveCodec.wang` 组合 `wang-lz4` + `wang-crypto`：LZ4 压缩 → AES-256-CBC（PKCS#7，HKDF-SHA256 派生 enc/mac 子密钥，随机 16B salt + 16B IV）→ HMAC-SHA256（覆盖 magic+salt+iv+ciphertext）。文件头 magic `BESV1`，密钥参数为 64 位 hex；解密先常量时间校验 MAC，失败不写输出。
+
+```powershell
+pwsh -NoProfile -File ./tools/test-save-codec.ps1
+```
+
+- 实测：640 B JSON → 149 B 密文，往返 SHA-256 一致；错误密钥、篡改密文、非法密钥 hex 3 项拒绝且不写输出；native 宿主工具 0.24 MB。
+- 顺带修复官方 `wang-crypto` 的 `RandomHex` 会带入 UUID 连字符的问题（上游 `c252e2b`，vendored 同步，测试改为逐字符校验仅含 hex）。
