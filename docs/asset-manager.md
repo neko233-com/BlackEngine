@@ -58,3 +58,11 @@ if (plan.Ok) { let json = pack.PlanJson(plan); }
 - **确定性 JSON**：`PlanJson` 输出 `blackengine.assetplan/1`，含 packages、bundles、deps、assets 与 streamOrder，可交给工程导出器生成微信 `game.json.subpackages`、CDN 上传清单和按需加载表。
 
 实测：`Manager.test.wang` 5/5 VM+native，`SmartPack.test.wang` 4/4 VM+native，原 `Library.test.wang` 2/2 VM+native；合计 11/11。真实微信开发者工具 / CDN 断网重试仍需在工程导出器中接线后验证，本模块不冒充真机结果。
+## 导出器接线（微信小游戏）
+
+`minigame/asset-plan.mjs` 消费 `PackPlanJson` 的 `blackengine.assetplan/1`：
+
+- 项目根放 `assets/asset-plan.json`，`tools/mini-game.ps1` 会校验为普通文件、限制 1 MiB，并写入 `stage/export.json` 的 `assetPlan`。
+- `minigame/package.mjs` 一旦读到 `assetPlan`，使用计划内 `pkgN/main/remote` 分配覆盖默认 FFD；导出 key 映射：`atlas`、`atlasBytes`、`gameplay`、`scene` → 同名地址，`audio:<id>` → `audio/<id>`，`hd:<i>` → `hd/<i>`，`host:<name>` → `host/<name>`。
+- 计划必须覆盖所有可移动导出资源；`remote` 配置与计划 `package=remote` 双向一致，否则导出直接失败。`wechatSubpackages()` 可生成 `game.json.subpackages`，`streamSchedule()` 给出 `streamOrder` 的边玩边下顺序。
+- 回归：`node --test minigame/tests/asset-plan.test.mjs minigame/tests/package.test.mjs`，当前 minigame 全量 82/82 通过。

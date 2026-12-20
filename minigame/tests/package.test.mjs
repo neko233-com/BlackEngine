@@ -372,3 +372,40 @@ test('independent subpackage rejects local payloads over the 4 MiB cap without p
     rmSync(fixture.root, {recursive: true, force: true});
   }
 });
+
+test('explicit blackengine asset plan overrides FFD placement', () => {
+  const fixture = stageDir();
+  const asset = (address, bundle, pkg, kind = 'core') => ({address, bundle, package: pkg, kind, size: 10, streamOrder: 0});
+  const assetPlan = {
+    ok: true, format: 'blackengine.assetplan/1', mainBytes: 30, localBytes: 50, remoteBytes: 0,
+    packages: 2, streamOrder: [],
+    bundles: [
+      {name: 'core_boot', package: 'main', kind: 'core', size: 10, assets: ['gameplay'], deps: []},
+      {name: 'tex_a', package: 'pkg1', kind: 'core', size: 10, assets: ['atlas'], deps: []},
+      {name: 'tex_b', package: 'pkg2', kind: 'core', size: 10, assets: ['atlasBytes'], deps: []},
+    ],
+    assets: [
+      asset('gameplay', 'core_boot', 'main'),
+      asset('atlas', 'tex_a', 'pkg1'),
+      asset('atlasBytes', 'tex_b', 'pkg2'),
+    ],
+  };
+  fixture.exportOptions.assetPlan = assetPlan;
+  writeFileSync(join(fixture.stage, 'export.json'), JSON.stringify(fixture.exportOptions));
+  try {
+    const summary = assemble(fixture.stage, fixture.out);
+    assert.equal(summary.subpackages, 2);
+    const game = JSON.parse(readFileSync(join(fixture.out, 'game.json'), 'utf8'));
+    assert.deepEqual(game.subpackages, [{name: 'pkg1', root: 'pkg1/'}, {name: 'pkg2', root: 'pkg2/'}]);
+    const entry = readFileSync(join(fixture.out, 'game.js'), 'utf8');
+    const config = JSON.parse(entry.match(/^const config=(.+);$/m)[1]);
+    assert.equal(config.atlas, 'pkg1/assets/sprites.png');
+    assert.equal(config.atlasBytes, 'pkg2/assets/sprites.bin');
+    assert.equal(existsSync(join(fixture.out, 'gameplay.js')), true);
+    assert.equal(existsSync(join(fixture.out, 'pkg1', 'assets', 'sprites.png')), true);
+    assert.equal(existsSync(join(fixture.out, 'pkg2', 'assets', 'sprites.bin')), true);
+    assert.deepEqual(inspect(fixture.out, 'wechat'), summary);
+  } finally {
+    rmSync(fixture.root, {recursive: true, force: true});
+  }
+});

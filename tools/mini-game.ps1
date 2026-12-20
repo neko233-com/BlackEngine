@@ -167,7 +167,13 @@ try {
     }
     if ($profile['hd'] -eq $false) { $options['hd']=$false }
     if ($serveEnabled) { $options['devServer']=@{enabled=$true;port=$servePortValue} }
-    [IO.File]::WriteAllText("$stage/export.json",($options | ConvertTo-Json -Compress -Depth 8))
+    $assetPlanFile=Join-Path $Project 'assets/asset-plan.json'
+    if (Test-Path -LiteralPath $assetPlanFile -PathType Leaf) {
+        Check-Path $assetPlanFile
+        if ((Get-Item -LiteralPath $assetPlanFile).Length -gt 1048576) { throw 'Oversize asset-plan.json' }
+        $options['assetPlan']=Get-Content -LiteralPath $assetPlanFile -Raw | ConvertFrom-Json -AsHashtable -Depth 32
+    }
+    [IO.File]::WriteAllText("$stage/export.json",($options | ConvertTo-Json -Compress -Depth 16))
     $compile=& "$engine/web/compile-game.ps1" -Wang (Get-Wang -CppEmitter) -Stage $stage -Entry $entry -Sprites -MiniGame
     if ($LASTEXITCODE) { throw "Mini-game compile failed: $compile" }
     Check-Path $parent

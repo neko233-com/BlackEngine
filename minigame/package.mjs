@@ -8,6 +8,7 @@ import {createHash} from 'node:crypto';
 import {fromPng} from '../tools/texture-import.mjs';
 import {decodeBank} from '../web/audio.mjs';
 import {buildPlatformFiles, normalizeUi, normalizeRemote, normalizeDevServer, subpackagePlanLimits, platformHardLimits} from './settings.mjs';
+import {placementFor, parseAssetPlan} from './asset-plan.mjs';
 import postFX from './runtime/post.js';
 
 const budget = 16 * 1024 * 1024; // Engine policy, conservative raw size before IDE processing.
@@ -694,7 +695,18 @@ export function assemble(stage,dir) {
   check(measured.bytes<=budget,'Mini-game export exceeds 16 MiB raw budget');
   check(measured.bytes<=plan.totalBytes,
     `Mini-game total package ${mib(measured.bytes)} exceeds ${platform} limit ${mib(plan.totalBytes)}`);
-  if (measured.mainBytes>plan.mainBytes) {
+  const explicitPlan=opts.assetPlan!==undefined && opts.assetPlan!==null ? parseAssetPlan(opts.assetPlan) : null;
+  if (explicitPlan) {
+    // Explicit blackengine.assetplan/1 overrides auto FFD placement and is
+    // validated against remote config and every movable export resource.
+    const forced=placementFor(explicitPlan, localEntries, remoteKeys);
+    placement=forced.placement;
+    packages=forced.packages;
+    corePackages=forced.corePackages;
+    files=realize(placement,packages,corePackages,false);
+    measured=measureFiles(files);
+    check(measured.bytes<=budget,'Mini-game export exceeds 16 MiB raw budget');
+  } else if (measured.mainBytes>plan.mainBytes) {
     if (plan.mode==='off' || !localEntries.some(entry=>entry.movable)) {
       throw Error(`Mini-game main package ${mib(measured.mainBytes)} exceeds limit ${mib(plan.mainBytes)}; enable subpackages or raise mainLimitMB`);
     }
