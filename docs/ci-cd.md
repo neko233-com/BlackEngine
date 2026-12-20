@@ -56,7 +56,7 @@ pwsh -NoProfile -File ci\blackengine-ci.ps1 doctor
 | `check` | `tools/be.ps1 status` | 环境/能力面自检 |
 | `test` | `scripts/test.ps1 -Jobs N [-RequireNativeCoverage]` | 解释器 + native 套件；`-RequireNativeCoverage` 要求 native 覆盖 |
 | `agent` | `scripts/test-agent.ps1` | 引擎 CLI 验收：`tools/be.ps1 agent` 实跑 `tools/resources/resource/stats/call/batch/pack`，写 `build/ci/agent-cli.json` |
-| `kiri` | `scripts/verify-kiri.ps1 -OutFile build/ci/kiri-verify.json` | opt-in Kiri 容器探针/smoke：检查 `kiri`/`docker`/cgroup2，拉镜像并跑 `linux/amd64` `uname -sm`；宿主缺前提时 `status=blocked` 并 exit 1；不在 gate。详见 `docs/kiri.md` |
+| `kiri` | `scripts/verify-kiri.ps1 -Scope All -OutFile build/ci/kiri-verify.json` | opt-in Kiri 真实容器验证：preflight + pull/uname smoke + `ci/kiri/Dockerfile.linux-x86` 内跑 `agent` 阶段 + `ci/kiri/Dockerfile.windows-x86` 内 MinGW 交叉编译 `scripts/kiri/windows-smoke.wang` 并用 Wine 执行；宿主缺前提时 `status=blocked` 并 exit 1；不在 gate。已在 Mac mini Kiri 全量实跑通过，详见 `docs/kiri.md` |
 | `visual` | `tools/be.ps1 verify-shots`（`src/tools/VerifyShots.wang`） | 截图视觉验证门禁 |
 | `render` | `tools/be.ps1 render demo` | 跑 native 产物 |
 | `pack` | `scripts/pack.ps1 [-Version V]` | 引擎 zip + SHA256SUMS（仅 Windows x64 host） |
@@ -153,4 +153,5 @@ BuildWorld 服务端的流水线格式校验端点：`POST /api/pipeline-validat
 - [ ] `ios` 的 `tools/ios/archive.ps1` 签名归档（缺 Mac/Xcode 环境）。
 - [ ] Android 发布 keystore 在 BuildWorld secret 环境变量下的非交互签名（受交互终端限制，未实装）。
 - [ ] Linux 上 `tools/player.ps1 web` 与 `tools/pack-web.ps1` 实跑（dispatcher 已跨平台，但 `pack-web` 仅本机 Windows 实跑过）。
-- [ ] Kiri 容器内执行 BuildWorld 流水线阶段与跨平台验证（Linux x86 / Windows x86 MinGW+Wine）：本机沙箱 cgroup2 只读、宿主根 overlay 禁止嵌套 overlay、无 `/dev/kvm`，Kiri 镜像可拉取但容器启动失败；脚本与 BuildWorld `kiri` 阶段已接入，待具备可写 cgroup2 的宿主实跑。详见 `docs/kiri.md`。
+- [x] Kiri 容器内跨平台验证（Linux x86 `agent` 阶段 / Windows x86 MinGW+Wine）：Mac mini（macOS arm64，Kiri 0.3.3 Linux VM）全量实跑 `status=passed`；`buildworld` 仓已加 `Config.executor=kiri` executor adapter 并通过 Go 单测。详见 `docs/kiri.md`。
+- [ ] 在 Linux 宿主（可写 cgroup2）上经 BuildWorld 服务端实跑 `kiri` stage（云主机 VM 为只读 cgroup2，Kiri 容器启动阻塞；已用 `-DryRun` 和 `ci/test-ci.ps1` 校验接线）。

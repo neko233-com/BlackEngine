@@ -1,41 +1,88 @@
-# Kiri 容器验证（BuildWorld 可选阶段）
+# Kiri 容器验证（Linux x86 + Windows x86 MinGW/Wine）
 
-Kiri 是轻量容器引擎（Docker 替代），仓库为 [`libracoder/kiri`](https://github.com/libracoder/kiri)（v0.3.3，Apache-2.0；用户提到的 `neko233-com/kiri` 在 GitHub 不存在）。`AGENTS.md` 约定：Linux/Windows x86_64 经 Kiri（含 MinGW/Wine）跑通即按真机验证记账。
+Kiri 是轻量容器引擎（Docker 替代），仓库为 [`libracoder/kiri`](https://github.com/libracoder/kiri)（v0.3.3，Apache-2.0；`neko233-com/kiri` 不存在）。`AGENTS.md` 约定：Linux/Windows x86_64 经 Kiri 容器（含 MinGW/Wine）跑通即按真机验证记账。
 
 ## 入口
 
 ```pwsh
-# 探针 + 容器 smoke（严格模式：任何 blocked/failed 都 exit 1）
-pwsh -NoProfile -File scripts/verify-kiri.ps1 -OutFile build/ci/kiri-verify.json
+# 全量：宿主 preflight + pull/uname smoke + Linux x86 引擎 agent 阶段 + Windows x86 MinGW/Wine
+pwsh -NoProfile -File scripts/verify-kiri.ps1 -Scope All `
+  -DockerContext kiri -WangExe /path/to/wang-linux-x64 -OutFile build/ci/kiri-verify.json
 
-# 记录宿主能力缺口，仍 exit 0（只用于诚实记账，不代表验证通过）
-pwsh -NoProfile -File scripts/verify-kiri.ps1 -AllowBlocked -OutFile build/ci/kiri-verify.json
+# 单独 scope
+pwsh -NoProfile -File scripts/verify-kiri.ps1 -Scope Linux   -DockerContext kiri -WangExe ./wang-linux-x64
+pwsh -NoProfile -File scripts/verify-kiri.ps1 -Scope Windows -DockerContext kiri -WangExe ./wang-linux-x64
 
-# 经 CI dispatcher / BuildWorld（opt-in stage，不在 gate）
+# 静态/干跑（不触碰容器；校验 Dockerfile、smoke 源码、Wang 二进制并记录计划命令）
+pwsh -NoProfile -File scripts/verify-kiri.ps1 -Scope All -DryRun -OutFile build/ci/kiri-dryrun.json
+
+# CI dispatcher / BuildWorld（opt-in stage，不在 gate；等效 Scope All）
 pwsh -NoProfile -File ci/blackengine-ci.ps1 plan -Stage kiri
 pwsh -NoProfile -File ci/blackengine-ci.ps1 run  -Stage kiri
 ```
 
-BuildWorld 的 `blackengine-common` 与 `blackengine-linux` 流水线已把 `kiri` 加入 stage choices（默认仍是 `gate`），不会自动进入门禁；`ci/buildworld/verify-buildworld.ps1` 仍校验全部流水线定义。
+- `-AllowBlocked`：把宿主前提缺失记为 `status=blocked` 并 exit 0（仅诚实记账，不代表通过）。
+- 结果 JSON：`scope`、`dryRun`、`status`（`passed`/`blocked`/`failed`）、`checks`、`blockedReasons`、`failedReasons`、`commands`、`versions`、`dockerMode`、`wangExe`。
+- 宿主要求：`kiri` CLI、`docker` CLI（默认 context `kiri`，可用 `-DockerContext` 覆盖）；Linux 宿主还要求 `/sys/fs/cgroup` 为可写 `cgroup2`。macOS/Windows 宿主由 Kiri 自带 Linux VM 承接，不检查宿主 cgroup。
 
-脚本步骤：`kiri --version`、`docker version`（direct 失败自动回退 `sudo -n`）、读取 `/proc/mounts` 检查 `/sys/fs/cgroup` 是否 `cgroup2 rw`、然后 `docker pull IMAGE` + `docker run --rm --platform linux/amd64 IMAGE uname -sm`，要求输出 `Linux x86_64`。结果 JSON 字段：`status`（`passed`/`blocked`/`failed`）、`checks`、`blockedReasons`、`failedReasons`、`versions`。
+## 镜像与验证内容
 
-## 本机（Linux x64 沙箱 VM）实测与阻塞
+| 文件 | 内容 |
+| --- | --- |
+| `ci/kiri/Dockerfile.linux-x86` | `ubuntu:22.04` + curl/xz/libicu70/libssl3 等运行时依赖 + PowerShell 7.7.1 linux-x64；用于容器内跑真实引擎 dispatcher |
+| `ci/kiri/Dockerfile.windows-x86` | `ubuntu:22.04` + `gcc-mingw-w64-x86-64` + `binutils-mingw-w64-x86-64` + `wine64`；用于交叉编译并 Wine 执行 |
+| `scripts/kiri/windows-smoke.wang` | Windows smoke 源码：循环求和并打印 `kiri-wine-ok total = 45` |
 
-环境：Ubuntu 22.04.5，Kata sandbox kernel 6.6.95.bck，根文件系统 overlay，`/sys/fs/cgroup` 只读挂载 `cgroup2 ro,...`，无 `/dev/kvm`。
+**Linux x86 scope**：构建 `blackengine-kiri-linux:local`，`--mount type=bind` 把仓库挂到 `/work`、Linux Wang 二进制目录挂到 `/opt/wang`（只读），设置 `WANG_EXE` 后在容器内执行：
 
-已实跑：
-- 下载 `kiri_0.3.3_amd64.deb` + SHA256 校验并安装；`kiri --version` = `kiri 0.3.3`，docker client/server = `27.5.1`。
-- `sudo kiri host-access user`；无 systemd，手工启动 `sudo env KIRI_SOCKET_GROUP=kiri kiri daemon`，socket `/run/kiri/docker.sock` 就绪。
-- 镜像拉取成功：`ubuntu:22.04`（29.9 MB，1 layer）；daemon image list 可见。
-- 首次容器启动失败：`mount .../containers/<id>/rootfs: Invalid argument (os error 22)` —— 宿主根为 overlay，沙箱内核禁止 overlay-on-overlay；把 `/var/lib/kiri` 换成 tmpfs 后该步通过。
-- 随后容器启动失败：`No such file or directory (os error 2)`，对应 Kiri 打开 `/sys/fs/cgroup/kiri/<id>` 失败：沙箱把 cgroup2 挂成只读，`mount -o remount,rw /sys/fs/cgroup` 与新建 cgroup2 挂载均 `permission denied`。
-- `scripts/verify-kiri.ps1 -AllowBlocked` 实跑：`status=blocked`，`blockedReasons` 记录只读 cgroup2；报告 `build/ci/stage3-kiri-verify.json`。
+```
+pwsh -NoProfile -File ci/blackengine-ci.ps1 run -Stage agent -OutDir build/ci/kiri-linux-x86
+```
 
-结论：**本沙箱 VM 无法启动 Kiri 容器**，因此 Linux x86 容器阶段、Windows x86 MinGW+Wine 容器阶段均未验证，不能记为真机通过。Kiri 验证脚本/BuildWorld 阶段已接入，可在满足下列前提的宿主直接运行。
+断言容器 `uname -sm` 为 `Linux x86_64`、命令 rc=0、`build/ci/kiri-linux-x86/ci-report-agent.json` 状态为 `succeeded`。
 
-## Kiri 真实能力与前提
+**Windows x86 scope**：构建 `blackengine-kiri-windows:local`，容器内设 `TARGET_CC=x86_64-w64-mingw32-gcc` 执行：
 
-- Linux 宿主（root daemon）：直接用宿主内核跑容器，需要可写 cgroup2（通常在 systemd 主机正常）、root 权限、可用的 overlayfs 数据目录（数据目录不能在禁止嵌套 overlay 的只读/受限 overlay 上）。`docker --context kiri` 或默认 socket `/run/kiri/docker.sock`。
-- macOS/Windows 宿主：Kiri 启动自己的 Linux VM；容器内跑 Linux x86_64 二进制。Windows x86 MinGW 交叉编译 + Wine 验证应在 Kiri 的 Linux 容器内准备 `mingw-w64` 与 `wine`/`wine64`，属容器流水线步骤，不是 Kiri 自带开关；当前未接入镜像构建。
-- BuildWorld 真实任务：`buildworld-server-smoke` 在本机运行中，live 校验见 `ci/buildworld/verify-buildworld.ps1`；`kiri` 仅是 dispatcher 可选阶段，尚未在真实 Kiri 可运行宿主上跑过 BuildWorld 任务。
+```
+wang build-bin scripts/kiri/windows-smoke.wang --target x86_64-pc-windows-msvc --no-plugins -o build/ci/kiri-windows-x86
+```
+
+用 `file` 断言 `PE32+ executable (console) x86-64, for MS Windows`，再用 `wine64-stable`（兼容查找 `wine64`/`wine`/`/usr/lib/wine/wine64`）以 `WINEPREFIX=/tmp/wine WINEARCH=win64 WINEDEBUG=-all` 执行，断言 stdout 含 `kiri-wine-ok total = 45`。
+
+## 实测记录
+
+### Mac mini（macOS 15.6 arm64，Kiri Linux VM）— 全量通过
+
+环境：`kiri 0.3.3`、`docker 27.5.1`（context `kiri`，server `linux/aarch64`，通过 x86 模拟运行 `linux/amd64` 容器）、`pwsh 7.7.1`；Linux Wang CLI 为 19.75 MB ELF x86_64（按 20 MB 计）。
+
+```bash
+pwsh -NoProfile -File scripts/verify-kiri.ps1 -Scope All \
+  -DockerContext kiri -WangExe /Users/solarisneko/Projects/wang-bin/wang-linux-x64 \
+  -OutFile build/ci/kiri-macmini-all.json
+# [kiri] status=passed scope=All mode=direct -> .../build/ci/kiri-macmini-all.json
+```
+
+结果：
+- `pull`：`ubuntu:22.04` 拉取成功（digest `sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f`）。
+- `run-linux-amd64`：`uname -sm` = `Linux x86_64`。
+- `linux-image-build`：BuildKit 构建 `Dockerfile.linux-x86` 成功。
+- `linux-x86-agent-stage`：容器内 `agent` 阶段 **13 passed, 0 failed**，dispatcher `succeeded in 16.34s`，报告 `/work/build/ci/kiri-linux-x86/ci-report-agent.json`。
+- `windows-image-build`：BuildKit 构建 `Dockerfile.windows-x86` 成功。
+- `windows-x86-mingw-wine`：交叉编译产物 `build/ci/kiri-windows-x86/blackengine.exe` 为 `PE32+ executable (console) x86-64, for MS Windows`；Wine 6.0.3 `wine64-stable` 执行输出 `kiri-wine-ok total = 45`（rc=0）。
+
+### 云主机 VM（Ubuntu 22.04 x64，Kata sandbox）— 宿主权限阻塞
+
+- `/sys/fs/cgroup` 为 `cgroup2 ro,...`；`mount -o remount,rw` 与新建 cgroup2 挂载均 `permission denied`；无 `/dev/kvm`。
+- 宿主根为 overlay，Kiri 首次 `mount rootfs` 报 `Invalid argument (os error 22)`；临时把数据目录换 tmpfs 后仍需写 `/sys/fs/cgroup/kiri/<id>`，容器启动报 `No such file or directory (os error 2)`。
+- 因此 VM 上 `verify-kiri.ps1 -Scope All` 输出 `status=blocked`（记录 `cgroup2` 只读等），exit 1；严格不记为通过。VM 仍可执行 `-DryRun` 静态校验与 `ci/test-ci.ps1` 全量断言。
+
+## BuildWorld 集成
+
+1. **流水线 stage**：`blackengine-common` 与 `blackengine-linux` 的 stage choices 已含 `kiri`（默认仍为 `gate`，不进入门禁）。`ci/blackengine-ci.ps1` 的 `kiri` 阶段调用 `scripts/verify-kiri.ps1 -Scope All -OutFile build/ci/kiri-verify.json`；`ci/buildworld/verify-buildworld.ps1` live 校验流水线定义。
+2. **Kiri executor adapter（BuildWorld 仓 `neko233-com/buildworld`）**：`Step.Config` 设置 `executor: kiri` 时，BuildWorld 的 built-in executor 把 shell/pwsh/python 步骤包进 `docker --context kiri run --rm --platform linux/amd64`：
+   - workspace bind mount 到 `/work`，步骤工作目录（`Config["working-directory"]`）映射为容器 workdir，越界目录直接拒绝；
+   - `Config` 可覆盖 `context`（默认 env `KIRI_DOCKER_CONTEXT` 或 `kiri`）、`image`（默认 `ubuntu:22.04`）、`platform`（默认 `linux/amd64`）、`docker_exe`；
+   - 环境变量只把变量名用 `-e NAME` 传入 docker CLI（值走进程环境），避免 secret 出现在 argv；重复 key 去重且步骤值后写覆盖。
+   - 相关文件：`internal/engine/kiri.go`、`internal/engine/kiri_test.go`、`internal/engine/runner.go`；`go test ./internal/engine -count=1` 全量通过（48.55s）。
+
+前提：Kiri 宿主要能启动容器（Linux 需可写 cgroup2；macOS/Windows 用 Kiri 自带 Linux VM）。

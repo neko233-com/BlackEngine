@@ -162,7 +162,7 @@ if ($wangResolved) {
         run = $linuxRunArgs
         expect = 'Linux x86_64 + agent stage rc=0'
     }
-    $innerWin = "set -e; export TARGET_CC=x86_64-w64-mingw32-gcc; export PATH='/opt/wang:/usr/local/bin:/usr/bin:/bin'; mkdir -p build/ci/kiri-windows-x86; /opt/wang/$wangName build-bin scripts/kiri/windows-smoke.wang --target x86_64-pc-windows-msvc --no-plugins -o build/ci/kiri-windows-x86; EXE=`$(find build/ci/kiri-windows-x86 -name '*.exe' | head -1); test -n `"`$EXE`"; file `"`$EXE`"; WINE=`$(command -v wine64 || command -v wine); command -v `"`$WINE`" || true; export WINEDEBUG=-all WINEPREFIX=/tmp/wine WINEARCH=win64; `"`$WINE`" `"`$EXE`""
+    $innerWin = "set -e; export TARGET_CC=x86_64-w64-mingw32-gcc; export PATH='/opt/wang:/usr/local/bin:/usr/bin:/bin'; mkdir -p build/ci/kiri-windows-x86; /opt/wang/$wangName build-bin scripts/kiri/windows-smoke.wang --target x86_64-pc-windows-msvc --no-plugins -o build/ci/kiri-windows-x86; EXE=`$(find build/ci/kiri-windows-x86 -name '*.exe' | head -1); test -n `"`$EXE`"; file `"`$EXE`"; WINE=`$(command -v wine64-stable || command -v wine64 || command -v wine || echo /usr/lib/wine/wine64); test -x `"`$WINE`"; export WINEDEBUG=-all WINEPREFIX=/tmp/wine WINEARCH=win64; `"`$WINE`" `"`$EXE`""
     $winRunArgs = @('run', '--rm', '--platform', 'linux/amd64', '-w', '/work') + $baseMounts + @('blackengine-kiri-windows:local', 'sh', '-lc', $innerWin)
     $plan.windows = [ordered]@{
         dockerfile = 'ci/kiri/Dockerfile.windows-x86'
