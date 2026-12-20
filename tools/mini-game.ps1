@@ -8,7 +8,7 @@ param([Parameter(Mandatory)][string]$Project,
       [string]$OutDir,[string]$AppId,
       [ValidateSet('auto','webgpu','webgl2')][string]$GraphicsBackend,
       [switch]$Serve,
-      [switch]$WriteAssetPlan,
+      [switch]$WriteAssetPlan = $true,
       [ValidateRange(0,65535)][int]$ServePort=0)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
@@ -169,6 +169,12 @@ try {
     if ($profile['hd'] -eq $false) { $options['hd']=$false }
     if ($serveEnabled) { $options['devServer']=@{enabled=$true;port=$servePortValue} }
     $assetPlanFile=Join-Path $Project 'assets/asset-plan.json'
+    $assetGraphFile=Join-Path $Project 'assets/asset-plan.graph.json'
+    if (Test-Path -LiteralPath $assetGraphFile -PathType Leaf) {
+        Check-Path $assetGraphFile
+        if ((Get-Item -LiteralPath $assetGraphFile).Length -gt 1048576) { throw 'Oversize asset-plan.graph.json' }
+        $options['assetPlanGraph']=Get-Content -LiteralPath $assetGraphFile -Raw | ConvertFrom-Json -AsHashtable -Depth 32
+    }
     if (!$WriteAssetPlan -and (Test-Path -LiteralPath $assetPlanFile -PathType Leaf)) {
         Check-Path $assetPlanFile
         if ((Get-Item -LiteralPath $assetPlanFile).Length -gt 1048576) { throw 'Oversize asset-plan.json' }

@@ -86,8 +86,16 @@ $null=& "$PSScriptRoot/templates.ps1" -Action Create -Id demo3d -ScenePreset gam
 Refuse { & $builder -Platform wechat -Project $other -OutDir $report } 'demo2d'
 if ($IsWindows -and !$SkipHardLinkProbe) {
     foreach ($file in 'src/gameplay.wang','assets/main.scene','assets/sprites.png','assets/player.audio.json') {
-        $null=New-Item -ItemType HardLink -Path "$root/alias" -Target "$project/$file"
-        try { Reject 'Linked' } finally { [IO.File]::Delete("$root/alias") }
+        $target="$project/$file"
+        $null=New-Item -ItemType HardLink -Path "$root/alias" -Target $target
+        try { Reject 'Linked' } finally {
+            $bytes=if ((Get-Item -LiteralPath $target).LinkType) { [IO.File]::ReadAllBytes($target) } else { $null }
+            [IO.File]::Delete("$root/alias")
+            if ($null -ne $bytes) {
+                [IO.File]::Delete($target)
+                [IO.File]::WriteAllBytes($target,$bytes)
+            }
+        }
     }
 }
 $wx=Check-Export wechat landscape

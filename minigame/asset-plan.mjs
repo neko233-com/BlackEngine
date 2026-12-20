@@ -122,6 +122,182 @@ export function buildAssetPlan(entries, remoteKeys = new Set(), placement = {}, 
   return plan;
 }
 
+// Build a deterministic SmartPack-style plan directly from the export asset
+// list plus an optional dependency graph (assets/asset-plan.graph.json).
+// Graph entry: {address|key, group, kind, order, deps}. Core assets go to the
+// main package while they fit, dlc/stream groups are FFD-packed into pkgN,
+// remote/hot go to remote, independent goes to indep, and deps become bundle
+// dependency edges. Without a graph, deterministic defaults are derived from
+// the exporter resource keys.
+export function buildSmartPlan(entries, remoteKeys = new Set(), options = {}) {
+  const graphRaw = options.graph || {};
+  const graphAssets = Array.isArray(graphRaw) ? graphRaw : Array.isArray(graphRaw.assets) ? graphRaw.assets : [];
+  const byAddress = new Map();
+  for (const item of graphAssets) {
+    check(isObject(item), 'Invalid asset graph entry');
+    const address = item.address || addressForKey(item.key || '');
+    check(safeName(address) && !byAddress.has(address), 'Invalid or duplicate asset graph address');
+    const kind = item.kind || 'dlc';
+    check(['core','dlc','stream','hot','remote','independent'].includes(kind), 'Invalid asset graph kind: '+address);
+    const group = item.group || address.split('/')[0] || 'misc';
+    check(/^[A-Za-z0-9_.-]{1,40}$/.test(group), 'Invalid asset graph group: '+address);
+    const order = item.order === undefined ? 0 : item.order;
+    check(Number.isInteger(order) && order >= 0, 'Invalid asset graph order: '+address);
+    const deps = Array.isArray(item.deps) ? item.deps.map(d => typeof d === 'string' && d.includes(':') ? addressForKey(d) : d) : [];
+    for (const dep of deps) check(safeName(dep), 'Invalid asset graph dependency: '+address);
+    byAddress.set(address, {address, kind, group, order, deps});
+  }
+  const specs = [];
+  const movable = entries.filter(entry => entry.movable);
+  for (const entry of movable) {
+    const address = addressForKey(entry.key);
+    check(address, 'Asset plan unsupported resource key: '+entry.key);
+    check(!specs.some(s => s.address === address), 'Duplicate asset plan address: '+address);
+    const size = Number.isInteger(entry.size) ? entry.size
+      : Number.isInteger(entry.data?.length) ? entry.data.length : 0;
+    check(size >= 0, 'Invalid asset plan resource size: '+entry.key);
+    const remote = remoteKeys.has(entry.key);
+    const item = byAddress.get(address);
+    if (item) {
+      check(remote === (item.kind === 'remote' || item.kind === 'hot'),
+        'Asset graph package conflicts with remote config: '+address);
+      specs.push({...item, size});
+    } else {
+      const core = address === 'atlas' || address === 'atlasBytes' || address === 'gameplay';
+      const kind = remote ? 'remote' : core ? 'core' : 'dlc';
+      const group = core ? 'boot' : address.startsWith('audio/') ? 'audio' : address.startsWith('hd/') ? 'hd' : address.split('/')[0] || 'misc';
+      specs.push({address, kind, group, order: 0, deps: [], size});
+    }
+  }
+  check(specs.length > 0, 'Asset plan has no movable resources');
+  if (byAddress.size) {
+    const addresses = new Set(specs.map(spec => spec.address));
+    for (const address of byAddress.keys()) check(addresses.has(address), 'Asset graph unknown asset: '+address);
+    for (const address of addresses) check(byAddress.has(address), 'Asset graph missing asset: '+address);
+  }
+  const specByAddress = new Map(specs.map(spec => [spec.address, spec]));
+  const visiting = new Set(), visited = new Set();
+  const visit = address => {
+    if (visited.has(address)) return;
+    check(!visiting.has(address), 'Asset graph has a cyclic dependency: '+address);
+    visiting.add(address);
+    for (const dep of specByAddress.get(address).deps) {
+      check(specByAddress.has(dep), 'Asset graph unknown dependency: '+dep);
+      visit(dep);
+    }
+    visiting.delete(address);
+    visited.add(address);
+  };
+  for (const spec of specs) visit(spec.address);
+  const mainLimit = Number.isInteger(options.mainBytes) ? options.mainBytes : 4 * 1024 * 1024;
+  const packageLimit = Number.isInteger(options.packageBytes) ? options.packageBytes : 4 * 1024 * 1024;
+  const maxPackages = Number.isInteger(options.maxPackages) ? options.maxPackages : 4;
+  const groups = new Map();
+  for (const spec of specs) {
+    const key = spec.kind + '\u0000' + spec.group;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(spec);
+  }
+  const chunks = [];
+  const groupKeys = [...groups.keys()].sort();
+  for (const key of groupKeys) {
+    const list = groups.get(key).sort((a, b) => a.address.localeCompare(b.address));
+    const kind = list[0].kind, group = list[0].group;
+    let chunk = {kind, group, size: 0, specs: []};
+    for (const spec of list) {
+      check(spec.size <= packageLimit, 'Asset package limit exceeded: '+spec.address);
+      if (chunk.specs.length && chunk.size + spec.size > packageLimit) {
+        chunks.push(chunk);
+        chunk = {kind, group, size: 0, specs: []};
+      }
+      chunk.specs.push(spec);
+      chunk.size += spec.size;
+    }
+    if (chunk.specs.length) chunks.push(chunk);
+  }
+  let mainUsed = 0;
+  const bins = [];
+  const bundleCounts = new Map();
+  const assigned = [];
+  for (const chunk of chunks) {
+    let pkg;
+    if (chunk.kind === 'remote' || chunk.kind === 'hot') pkg = 'remote';
+    else if (chunk.kind === 'independent') pkg = 'indep';
+    else if (chunk.kind === 'core' && mainUsed + chunk.size <= mainLimit) { pkg = 'main'; mainUsed += chunk.size; }
+    else {
+      check(mainUsed + chunk.size > mainLimit || chunk.kind !== 'core', 'Main package limit exceeded');
+      let bin = bins.find(candidate => candidate.size + chunk.size <= packageLimit);
+      if (!bin) {
+        check(bins.length < maxPackages, 'Asset plan too many packages');
+        bin = {name: 'pkg' + (bins.length + 1), size: 0};
+        bins.push(bin);
+      }
+      bin.size += chunk.size;
+      pkg = bin.name;
+    }
+    const base = (chunk.kind + '_' + chunk.group).replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 110);
+    const count = (bundleCounts.get(base) || 0) + 1;
+    bundleCounts.set(base, count);
+    const name = count === 1 ? base : base + '_' + count;
+    check(safeName(name), 'Invalid generated bundle name: '+name);
+    assigned.push({chunk, pkg, bundle: name});
+  }
+  const bundleMap = new Map();
+  for (const item of assigned) {
+    bundleMap.set(item.bundle, {name: item.bundle, package: item.pkg, kind: item.chunk.kind === 'hot' ? 'remote' : item.chunk.kind,
+      size: item.chunk.size, assets: item.chunk.specs.map(spec => spec.address), deps: []});
+  }
+  for (const spec of specs) {
+    const bundle = assigned.find(item => item.chunk.specs.includes(spec)).bundle;
+    spec.bundle = bundle;
+    spec.package = bundleMap.get(bundle).package;
+  }
+  for (const item of assigned) {
+    const deps = new Set();
+    for (const spec of item.chunk.specs) {
+      for (const dep of spec.deps) {
+        const target = specByAddress.get(dep).bundle;
+        if (target && target !== item.bundle) deps.add(target);
+      }
+    }
+    bundleMap.get(item.bundle).deps = [...deps].sort();
+  }
+  const streamSpecs = specs.filter(spec => spec.kind === 'stream')
+    .sort((a, b) => a.order - b.order || a.address.localeCompare(b.address));
+  const streamOrder = streamSpecs.map(spec => spec.address);
+  const streamIndex = new Map(streamOrder.map((address, index) => [address, index + 1]));
+  const assets = [...specs].sort((a, b) => a.address.localeCompare(b.address)).map(spec => ({
+    address: spec.address,
+    bundle: spec.bundle,
+    package: spec.package,
+    kind: spec.kind === 'hot' ? 'remote' : spec.kind,
+    size: spec.size,
+    streamOrder: streamIndex.get(spec.address) || 0
+  }));
+  const bundles = [...bundleMap.values()].sort((a, b) => {
+    const order = ['main','pkg','indep','remote'];
+    const rank = name => name === 'main' ? 0 : name === 'indep' ? 2 : name === 'remote' ? 3 : 1;
+    return rank(a.package) - rank(b.package) || a.name.localeCompare(b.name);
+  }).map(bundle => ({...bundle, assets: [...bundle.assets].sort()}));
+  const sum = pkg => assets.filter(asset => asset.package === pkg).reduce((total, asset) => total + asset.size, 0);
+  const packageCount = new Set(assets.map(asset => asset.package)
+    .filter(name => /^pkg[1-9][0-9]?$/.test(name) || name === 'indep')).size;
+  check(packageCount <= maxPackages, 'Asset plan too many packages');
+  const plan = {
+    ok: true,
+    format: 'blackengine.assetplan/1',
+    mainBytes: sum('main') + (options.independent === true ? 0 : sum('indep')),
+    localBytes: assets.filter(asset => asset.package !== 'remote').reduce((total, asset) => total + asset.size, 0),
+    remoteBytes: sum('remote'),
+    packages: packageCount,
+    streamOrder,
+    bundles,
+    assets
+  };
+  parseAssetPlan(plan);
+  return plan;
+}
+
 // entries: [{key,path,movable,kind}]; all movable local entries must be assigned
 // by the plan. remoteKeys is the set selected by remote configuration.
 export function placementFor(planInput, entries, remoteKeys = new Set()) {

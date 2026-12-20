@@ -62,10 +62,17 @@ if (plan.Ok) { let json = pack.PlanJson(plan); }
 
 `minigame/asset-plan.mjs` 消费 `PackPlanJson` 的 `blackengine.assetplan/1`：
 
-- 项目根放 `assets/asset-plan.json`，`tools/mini-game.ps1` 会校验为普通文件、限制 1 MiB，并写入 `stage/export.json` 的 `assetPlan`。也可以给 `tools/mini-game.ps1` 传 `-WriteAssetPlan`，让导出器先调用 `minigame/package.mjs --write-plan` 按当前资源布局自动生成并回写项目根 `assets/asset-plan.json`（已存在则重新生成，校验 round-trip 一致性）。
+- 项目根放 `assets/asset-plan.json`，`tools/mini-game.ps1` 会校验为普通文件、限制 1 MiB，并写入 `stage/export.json` 的 `assetPlan`。默认 `-WriteAssetPlan` 开启：导出器先按依赖图生成 SmartPack 计划并回写 `assets/asset-plan.json`，同时用于本次导出（round-trip digest 不变）。
+- 依赖图放项目 `assets/asset-plan.graph.json`（可选，≤1 MiB 普通文件），条目为 `{address, group, kind, order, deps}`；`buildSmartPlan` 校验地址、重复、未知依赖和环，按 `(kind, group)` 聚合、超包上限切 chunk、FFD 装入 `pkgN`，`core` 优先进 `main`，`remote/hot` 进 `remote`，`independent` 进 `indep`，并输出稳定 `streamOrder` 与 bundle `deps`。
 - `minigame/package.mjs` 一旦读到 `assetPlan`，使用计划内 `pkgN/main/remote` 分配覆盖默认 FFD；导出 key 映射：`atlas`、`atlasBytes`、`gameplay`、`scene` → 同名地址，`audio:<id>` → `audio/<id>`，`hd:<i>` → `hd/<i>`，`host:<name>` → `host/<name>`。
 - 计划必须覆盖所有可移动导出资源；`remote` 配置与计划 `package=remote` 双向一致，否则导出直接失败。`wechatSubpackages()` 可生成 `game.json.subpackages`，`streamSchedule()` 给出 `streamOrder` 的边玩边下顺序。
-- 回归：`node --test minigame/tests/asset-plan.test.mjs minigame/tests/package.test.mjs`，当前 minigame 全量 87/87 通过。
+- 回归：`node --test minigame/tests/*.test.mjs`，当前 minigame 全量 95/95 通过；`tools/test-mini-game.ps1` Windows 实跑通过（26 项拒绝用例，含默认自动生成 plan 摘要一致校验）。
+
+## 小游戏运行时 Manager（JS 桥接）
+
+- `minigame/runtime/asset-manager.js`：`packages/asset-library/src/Manager.wang` 的 JS 对应实现，导出 `createManager/compareVersion/normalizeManifest/PLAY_MODES`；支持四种 PlayMode、`be.remote-manifest/1` 与扩展 manifest、版本比较、Pending/CommitPending、bundle 依赖闭包与引用计数、标签下载器（并发/重试/大小+SHA-256 校验）、RawFile、事件日志、`MarkFileReady/MarkFileInvalid` 宿主桥。
+- 已接入 `minigame/runtime/runtime.js`：`createRemote` 创建 Manager，清单加载时初始化，缓存命中/下载成功后 `MarkFileReady`，校验失败/过期 `MarkFileInvalid`；`start()` 返回对象新增 `manager` 字段（`stats()` 保持原形状兼容）。
+- 已随 `hosts` 打包到导出包，`minigame/tests/asset-manager.test.mjs` 覆盖 7 项单测；`verify-package.mjs` 白名单同步允许 `asset-manager.js` 与 `pkgN/assets` 音频。
 
 ## 小游戏远端清单与 CDN 热更新（P2 增强）
 

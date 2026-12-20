@@ -8,12 +8,12 @@ import {createHash} from 'node:crypto';
 import {fromPng} from '../tools/texture-import.mjs';
 import {decodeBank} from '../web/audio.mjs';
 import {buildPlatformFiles, normalizeUi, normalizeRemote, normalizeDevServer, subpackagePlanLimits, platformHardLimits} from './settings.mjs';
-import {buildAssetPlan, placementFor, parseAssetPlan} from './asset-plan.mjs';
+import {buildAssetPlan, buildSmartPlan, placementFor, parseAssetPlan} from './asset-plan.mjs';
 import postFX from './runtime/post.js';
 
 const budget = 16 * 1024 * 1024; // Engine policy, conservative raw size before IDE processing.
 const runtime = fileURLToPath(new URL('./runtime/', import.meta.url));
-const hosts = ['runtime.js', 'sha256.js', 'webgpu.js', 'post.js'];
+const hosts = ['runtime.js', 'sha256.js', 'asset-manager.js', 'webgpu.js', 'post.js'];
 const utf8 = new TextDecoder('utf-8', {fatal:true});
 function check(ok, message) {
   if (!ok) throw Error(message);
@@ -738,10 +738,20 @@ export function assemble(stage,dir,outputOptions={}) {
   check(measured.bytes<=plan.totalBytes,
     `Mini-game total package ${mib(measured.bytes)} exceeds ${platform} limit ${mib(plan.totalBytes)}`);
   const explicitPlan=opts.assetPlan!==undefined && opts.assetPlan!==null ? parseAssetPlan(opts.assetPlan) : null;
-  if (explicitPlan) {
+  // When no handwritten plan is present, generate a SmartPack plan directly
+  // from the export asset list and optional dependency graph, then use it as
+  // the authoritative placement before writing anything.
+  const generatedSmartPlan=!explicitPlan && outputOptions.writePlan!==undefined && outputOptions.writePlan!==null
+    ? buildSmartPlan(entries,remoteKeys,{
+        graph:opts.assetPlanGraph,independent:plan.independent===true,
+        mainBytes:plan.mainBytes,packageBytes:plan.packageBytes,maxPackages:plan.maxPackages
+      })
+    : null;
+  const activePlan=explicitPlan || (generatedSmartPlan ? parseAssetPlan(generatedSmartPlan) : null);
+  if (activePlan) {
     // Explicit blackengine.assetplan/1 overrides auto FFD placement and is
     // validated against remote config and every movable export resource.
-    const forced=placementFor(explicitPlan, entries, remoteKeys);
+    const forced=placementFor(activePlan, entries, remoteKeys);
     placement=forced.placement;
     packages=forced.packages;
     corePackages=forced.corePackages;
@@ -770,7 +780,7 @@ export function assemble(stage,dir,outputOptions={}) {
   }
   checkPackageLimits(measured,plan,platform);
   if (outputOptions.writePlan!==undefined && outputOptions.writePlan!==null) {
-    const generated=buildAssetPlan(entries,remoteKeys,placement,{independent:plan.independent===true});
+    const generated=generatedSmartPlan || buildAssetPlan(entries,remoteKeys,placement,{independent:plan.independent===true});
     const roundtrip=placementFor(parseAssetPlan(generated),entries,remoteKeys);
     const expectedPlacement={};
     for (const entry of entries) {

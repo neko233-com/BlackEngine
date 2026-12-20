@@ -17,14 +17,18 @@ try {
   cpSync(dir,scratch,{recursive:true});
   // Round-trip the cue files through the engine audio importer.
   const doc=JSON.parse(readFileSync(bank,'utf8'));
+  const configMatch=/const config=(\{.*?\});/.exec(readFileSync(join(dir,'game.js'),'utf8'));
+  assert(configMatch,'game.js config missing');
+  const config=JSON.parse(configMatch[1]);
+  assert(config.audio && config.audio['1'],'audio cue path missing');
   const recipe=join(scratch,'cues.json');
-  writeFileSync(recipe,JSON.stringify({format:doc.format,clips:doc.clips.map(({id})=>({id,wav:'assets/'+id+'.wav'}))}));
+  writeFileSync(recipe,JSON.stringify({format:doc.format,clips:doc.clips.map(({id})=>({id,wav:config.audio[id]||('assets/'+id+'.wav')}))}));
   assert.deepEqual(cook(recipe),cook(bank));
   assert.throws(()=>inspect(scratch,platform),/unexpected package files/);
   rmSync(recipe);
   for (const [path,edit,pattern] of [
     ['game.js',data=>data.toString().replace('assets/sprites.png','../sprites.png'),/resource references/],
-    ['game.js',data=>data.toString().replace('assets/1.wav','../1.wav'),/cue reference/],
+    ['game.js',data=>data.toString().replace(config.audio['1'],'../1.wav'),/cue reference/],
     ['game.js',data=>data.toString().replace('"backend":"'+expected.backend+'"','"backend":"webgl"'),/host backend/],
     ...(expected.backend!=='webgpu' ? [['webgl2.js',()=>Buffer.from('throw Error()'),/Unexpected runtime/]] : []),
     ['game.js',data=>data.toString().replace('assets/sprites.bin','../sprites.bin'),/resource references/],
@@ -36,9 +40,9 @@ try {
       ['game.js',data=>data.toString().replace('"brightness":','"brightness":12,"brightness":'),/resource references/],
     ] : []),
     ['assets/sprites.bin',data=>{const copy=Buffer.from(data);copy[42]^=1;return copy;},/RGBA atlas mismatch/],
-    ['game.json',()=>Buffer.from('{}'),/configuration/],
+    ['game.json',()=>Buffer.from('{}'),/configuration|subpackage/],
     ['project.config.json',()=>Buffer.from('{}'),/title/],
-    ['assets/1.wav',()=>Buffer.from('RIFF'),/Invalid WAV/],
+    [''+config.audio['1'],()=>Buffer.from('RIFF'),/Invalid WAV/],
     ['assets/sprites.png',()=>Buffer.from('not PNG'),/signature/],
     ['runtime.js',()=>Buffer.from('throw Error()'),/Unexpected runtime/],
     ['gameplay.js',()=>Buffer.from('function broken('),SyntaxError],

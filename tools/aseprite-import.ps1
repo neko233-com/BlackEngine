@@ -63,8 +63,10 @@ try {
     $lines = Invoke-BeProcess $tool @($inputFull, $tmp, [string]$Frame) 60
     $okLine = (@($lines) -join "`n").Trim()
     if (!(Test-Path -LiteralPath $tmp -PathType Leaf)) { throw 'Aseprite import produced no PNG' }
-    if ($okLine -notmatch '\AOK (\d+)x(\d+) frames=(\d+) layers=(\d+)\z') { throw "Unexpected aseprite importer output: $okLine" }
+    if ($okLine -notmatch '\AOK (\d+)x(\d+) frames=(\d+) layers=(\d+)(?: tilemapCels=(\d+) tiles=(\d+))?\z') { throw "Unexpected aseprite importer output: $okLine" }
     $width = [int]$Matches[1]; $height = [int]$Matches[2]; $frames = [int]$Matches[3]; $layers = [int]$Matches[4]
+    $tilemapCels = if ($Matches[5]) { [int]$Matches[5] } else { 0 }
+    $tiles = if ($Matches[6]) { [int]$Matches[6] } else { 0 }
     if ($width -lt 1 -or $height -lt 1 -or $frames -lt 1) { throw 'Invalid aseprite dimensions' }
     [IO.File]::Move($tmp, $outFull, $true)
 } finally {
@@ -84,6 +86,8 @@ $result = [ordered]@{
     height = $height
     frames = $frames
     layers = $layers
+    tilemapCels = $tilemapCels
+    tiles = $tiles
     bytes = $bytes
     sha256 = (Get-FileHash -LiteralPath $outFull -Algorithm SHA256).Hash.ToLowerInvariant()
     guid = $meta.guid

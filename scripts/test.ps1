@@ -162,6 +162,12 @@ try {
         if ($suite -eq 'native') {
             if ($SkipNative) { break }
             $arguments += '--native'
+            $nativeCache = Join-Path $root 'build/native-test-cache'
+            [void][IO.Directory]::CreateDirectory($nativeCache)
+            $nativeHelp = & $wang test --help 2>&1 | Out-String
+            if ($nativeHelp -match '--native-cache-dir') {
+                $arguments += @('--native-cache-dir', $nativeCache)
+            }
         }
         "== $suite suite =="
         try {

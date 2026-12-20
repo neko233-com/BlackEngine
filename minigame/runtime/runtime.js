@@ -2,6 +2,7 @@
 const {createRenderer,fit}=require('./webgpu.js');
 const {validatePost}=require('./post.js');
 const {sha256Hex,toBytes}=require('./sha256.js');
+const {createManager}=require('./asset-manager.js');
 
 // The package entry supplies wx or tt and a ready, local Wang module.
 // No browser globals, downloaded code, hidden canvas or synthetic gameplay.
@@ -53,6 +54,12 @@ function createRemote(api,remote) {
   let downloads=0,errors=0,cacheHits=0,updated=0,manifestOffline=false;
   let manifest=null,manifestTask=null;
   const manifestEnabled=!!(remote && remote.manifest);
+  const playMode=remote ? 'HostPlay' : 'OfflinePlay';
+  const manager=createManager(playMode);
+  let managerReady=false;
+  function initManager(parsed) {
+    if (!managerReady && manager.Initialize(null,null,parsed)) managerReady=true;
+  }
   const userData=api.env && typeof api.env.USER_DATA_PATH==='string' ? api.env.USER_DATA_PATH : '';
   function cachePath(path) {
     if (!userData) return null;
@@ -153,6 +160,7 @@ function createRemote(api,remote) {
           const parsed=parseRemoteManifest(utf8Decode(bytes));
           persist(temp,dest);
           manifest=parsed;
+          initManager(parsed);
           return parsed;
         } catch (error) { fetchError=error; }
       }
@@ -161,6 +169,7 @@ function createRemote(api,remote) {
           const bytes=await readFileBytes(dest);
           const parsed=parseRemoteManifest(utf8Decode(bytes));
           manifest=parsed;
+          initManager(parsed);
           manifestOffline=true;
           return parsed;
         } catch (error) { if (!fetchError) fetchError=error; }
@@ -198,11 +207,18 @@ function createRemote(api,remote) {
     const dest=remote.cache ? cachePath(path) : null;
     const hadCache=!!(dest && exists(dest));
     if (hadCache) {
-      if (await cachedMatches(dest,entry)) { cacheHits++; return dest; }
+      if (await cachedMatches(dest,entry)) {
+        if (managerReady) manager.MarkFileReady(rel);
+        cacheHits++; return dest;
+      }
+      if (managerReady) manager.MarkFileInvalid(rel);
     }
-    const temp=await downloadVerified(rel,entry);
-    if (!dest) return temp;
+    let temp;
+    try { temp=await downloadVerified(rel,entry); }
+    catch (error) { if (managerReady) manager.MarkFileInvalid(rel); throw error; }
+    if (!dest) { if (managerReady) manager.MarkFileReady(rel); return temp; }
     const saved=persist(temp,dest);
+    if (managerReady && saved===dest) manager.MarkFileReady(rel);
     if (hadCache) updated++;
     return saved;
   }
@@ -225,7 +241,7 @@ function createRemote(api,remote) {
     if (!manifestEnabled) return {downloads,errors};
     return {downloads,errors,manifestVersion:manifest?manifest.version:null,manifestOffline,cacheHits,updated};
   }
-  return {materialize,stats};
+  return {materialize,stats,manager};
 }
 function loadImage(api,path,width,height,label) {
   return new Promise((resolve,reject)=>{
@@ -781,8 +797,8 @@ async function start(api,game,config,createWebGL2,loader) {
     if (!ptr || ptr%4) throw Error('Wang sprite allocation failed');
     ready=true;
     schedule();
-    return {close,stats};
+    return {close,stats,manager:remoteIO.manager};
   } catch (error) { close(); throw error; }
 }
 
-module.exports={start};
+module.exports={start,createRemote};

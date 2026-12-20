@@ -14,7 +14,7 @@ if (process.argv.length>(gl?6:5) || !root || !['wechat','douyin'].includes(targe
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const dir=resolve(root);
 function load(file) {
-  assert(/^(?:game(?:play)?\.js|runtime\.js|sha256\.js|webgpu\.js|webgl2\.js|post\.js|assets\/(?:sprites\.(?:png|bin)|[0-9]+\.wav))$/.test(file),file);
+  assert(/^(?:game(?:play)?\.js|runtime\.js|sha256\.js|asset-manager\.js|webgpu\.js|webgl2\.js|post\.js|assets\/(?:sprites\.(?:png|bin)|[0-9]+\.wav)|pkg[1-9][0-9]?\/assets\/[0-9]+\.wav)$/.test(file),file);
   return readFileSync(join(dir,file));
 }
 const wx=target==='wechat';
@@ -29,7 +29,7 @@ vm.runInContext('globalThis.WebAssembly=undefined;',context);
 const cache=new Map();
 
 function localRequire(name) {
-  assert(/^\.\/(?:game(?:play)?|runtime|sha256|webgpu|webgl2|post)\.js$/.test(name),'unexpected require: '+name);
+  assert(/^\.\/(?:game(?:play)?|runtime|sha256|asset-manager|webgpu|webgl2|post)\.js$/.test(name),'unexpected require: '+name);
   if (cache.has(name)) return cache.get(name).exports;
   const mod={exports:{}};
   cache.set(name,mod);
@@ -39,7 +39,8 @@ function localRequire(name) {
   return mod.exports;
 }
 
-const {post}=JSON.parse(load('game.js').toString('utf8').match(/^const config=(.+);$/m)[1]);
+const config=JSON.parse(load('game.js').toString('utf8').match(/^const config=(.+);$/m)[1]);
+const {post}=config;
 localRequire('./game.js');
 const waitStart=Date.now();
 while(!context.GameGlobal.BlackEngine && !logs.length && Date.now()-waitStart<10000)
@@ -86,7 +87,7 @@ try {
   hit('Start',.95,.05,view);hit('End',.95,.05,view);
   const reset=step(30017);
   assert.equal(reset.buttons,128);assert.deepEqual(reset.pose,start.pose);
-  assert.deepEqual(host.played,['assets/2.wav']);
+  assert.deepEqual(host.played,[config.audio['2']]);
   assert.equal(reset.audio.errors,0);
   assert.equal(step(30034).buttons,0);
   report={target,host:'simulated',backend:start.backend,gameplay:sha(load('gameplay.js')),atlas:sha(load('assets/sprites.png')),

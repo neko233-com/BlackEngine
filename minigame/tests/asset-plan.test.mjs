@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {buildAssetPlan, parseAssetPlan, placementFor, wechatSubpackages, streamSchedule} from '../asset-plan.mjs';
+import {buildAssetPlan, buildSmartPlan, parseAssetPlan, placementFor, wechatSubpackages, streamSchedule} from '../asset-plan.mjs';
 
 const bundle = (name, pkg, assets, kind = 'dlc', deps = [], size = 10) => ({name, package: pkg, kind, size, assets, deps});
 const asset = (address, b, pkg, kind = 'dlc', size = 10, streamOrder = 0) => ({address, bundle: b, package: pkg, kind, size, streamOrder});
@@ -101,4 +101,47 @@ test('buildAssetPlan mirrors exporter placement and round-trips', () => {
   const independent = buildAssetPlan(entries, remote, {}, {independent: true});
   assert.equal(independent.assets.filter(a => a.package === 'indep').length, 4);
   assert.equal(independent.packages, 1);
+});
+
+test('buildSmartPlan generates dependency-aware packages from asset graph', () => {
+  const entries = [
+    {key: 'atlas', path: 'assets/sprites.png', size: 20, movable: true},
+    {key: 'atlasBytes', path: 'assets/sprites.bin', size: 30, movable: true},
+    {key: 'gameplay', path: 'gameplay.js', size: 40, movable: true},
+    {key: 'audio:1', path: 'assets/1.wav', size: 50, movable: true},
+    {key: 'audio:2', path: 'assets/2.wav', size: 50, movable: true},
+    {key: 'hd:0', path: 'assets/hd/0.png', size: 10, movable: true},
+    {key: 'audio:3', path: 'assets/3.wav', size: 90, movable: true},
+  ];
+  const graph = {assets: [
+    {address: 'atlas', group: 'boot', kind: 'core'},
+    {address: 'atlasBytes', group: 'boot', kind: 'core'},
+    {address: 'gameplay', group: 'boot', kind: 'core', deps: ['hd/0']},
+    {address: 'audio/1', group: 'dlc', kind: 'dlc', deps: ['atlas']},
+    {address: 'audio/2', group: 'dlc', kind: 'dlc'},
+    {address: 'hd/0', group: 'world', kind: 'stream', order: 2},
+    {address: 'audio/3', group: 'cdn', kind: 'remote'},
+  ]};
+  const remote = new Set(['audio:3']);
+  const plan = buildSmartPlan(entries, remote, {graph, mainBytes: 100, packageBytes: 100, maxPackages: 4});
+  assert.equal(plan.mainBytes, 90);
+  assert.equal(plan.remoteBytes, 90);
+  assert.deepEqual(plan.streamOrder, ['hd/0']);
+  const parsed = parseAssetPlan(plan);
+  assert.equal(parsed.assets.get('audio/1').package, 'pkg1');
+  assert.equal(parsed.assets.get('audio/2').package, 'pkg1');
+  assert.equal(parsed.assets.get('hd/0').package, 'pkg2');
+  assert.equal(parsed.assets.get('audio/3').package, 'remote');
+  assert.deepEqual(parsed.assets.get('hd/0').streamOrder, 1);
+  const boot = plan.bundles.find(b => b.name === 'core_boot');
+  assert.deepEqual(boot.deps, ['stream_world']);
+  assert.throws(() => buildSmartPlan(entries, remote, {graph: {assets: [
+    {address: 'atlas', group: 'boot', kind: 'core', deps: ['audio/1']},
+    {address: 'audio/1', group: 'boot', kind: 'core', deps: ['atlas']},
+    {address: 'atlasBytes', group: 'boot', kind: 'core'},
+    {address: 'gameplay', group: 'boot', kind: 'core'},
+    {address: 'audio/2', group: 'dlc', kind: 'dlc'},
+    {address: 'hd/0', group: 'world', kind: 'stream', order: 2},
+    {address: 'audio/3', group: 'cdn', kind: 'remote'},
+  ]}}), /cyclic/);
 });
