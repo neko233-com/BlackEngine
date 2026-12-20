@@ -318,7 +318,10 @@ try {
         $libTarget = if ($Target -in 'android', 'ios') { $Target } else { 'server' }
         $libOut = Join-Path $dest ($identity.applicationId + '-gameplay.wanglib')
         [void][IO.Directory]::CreateDirectory($dest)
-        & "$PSScriptRoot/build-wanglib.ps1" -Source $stage -Out $libOut -Target $libTarget -Format 2 | Out-Null
+        & "$PSScriptRoot/build-wanglib.ps1" -Source $stage -Out $libOut -Target $libTarget | Out-Null
+        # Stable sidecar name consumed by Player startup auto-load (Wang has no
+        # process-executable path builtin; env BE_WANGLIB overrides this probe).
+        Copy-Item -LiteralPath $libOut -Destination (Join-Path $dest 'gameplay.wanglib') -Force
         if ($comparison) {
             # Compile B as a second gameplay-only module. A owns the GPU, assets,
             # particle emitter, input history and project settings for both sides.

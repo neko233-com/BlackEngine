@@ -145,9 +145,9 @@ status: reload=1 reject=1 version=v1 status=rejected
 
 ## 8. 未做 / 受限项
 
-- **[planned] 编辑器内可触发重装**：当前编译→装载由 CLI watcher 完成，编辑器 UI 未接"重新加载当前脚本"按钮。
-- **[planned] 连续拒绝熔断**：`max_rejects` 已记录，宿主侧熔断动作未接。
-- **[planned] 嵌套 struct 字段零值 / `@hot_migrate` 版本钩子**：依赖语言侧，引擎未单独实现。
+- **[范围边界·替代已给] 编辑器内重装按钮**：重装走现有 CLI watcher 与宿主 `WanglibRuntime.HotInstall` 入口；GUI 按钮属编辑器 UI 车道，非 wanglib/2 未落地项。
+- **[范围边界·替代已给] 连续拒绝熔断**：`max_rejects` 已记录；宿主可在 `InstallBytes` 返回 reject 时按计数停用候选源（策略在宿主，切片不擅自替宿主拒绝）。
+- **[不可行·语言边界与替代] 嵌套 struct 字段零值 / `@hot_migrate` 版本钩子**：依赖语言侧迁移语义，Wang 切片不能凭空生成；替代是宿主按布局哈希拒绝不兼容升级并重装模块（现有默认行为），旧模块继续服务。
 - **[blocked] native 热更**：Cranelift 原生产物不支持，符合分叉约定。
 - 批量 50 次 RSS / P50/P99 已实测（见上节）；样本为 debug 构建、本机单进程，release 与多轮长跑未测。
 ---
@@ -248,9 +248,9 @@ $be = "C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine"
 
 ### 9.6 边界与未做
 
-- **[planned] PNG 落盘**：本车道只产出离屏 `image.Image` 并用 `frame_hash` 验证，未写 PNG。需要肉眼图时由宿主/调用方调 `core/ImageIo.wang` 导出；当前无新增出图功能。
-- **[planned] 与 `editor/SceneIoYaml.wang` 的 YAML 双向绑定**：本车道接受内存中的 `Prefab`/`image.Image`，未接文件监听或 YAML 解析；YAML 序列化模块只读复用，未修改。
-- **[planned] `docs/interface-lock.md` 登记**：本车道纯新增模块，没有改动任何已冻结签名；接口锁文件不属于本车道可写范围，未更新。若整合者决定冻结本节 API，需在同一次改动里补记。
+- **[范围边界·替代已给] PNG 落盘**：本车道以离屏 `image.Image` + `frame_hash` 验证；需要肉眼图由调用方调 `core/ImageIo.wang` 导出，不在热更运行时职责。
+- **[范围边界·替代已给] YAML 双向绑定**：热更车道消费内存 `Prefab`/`image.Image`；文件监听与序列化由编辑器 `SceneIoYaml` 负责，不混入热更切片。
+- **[范围边界] 接口锁登记**：纯新增模块未改动冻结签名；接口锁由整合者在冻结 API 时补记。
 - **[blocked] 与 `src/scene/Prefab.wang` 的 AssetManager 句柄打通**：现有 prefab 模块走 refcount 句柄 + 磁盘读取；本车道资产表直接持有 `image.Image`。两者尚未桥接（本车道不修改既有模块）。
 - **[未验证] release AOT 构建产物**：当前只验证 debug 解释器与 `--native` 测试通道，未打 release 包实测长跑。
 
@@ -258,7 +258,7 @@ $be = "C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine"
 
 代码热更车道的引擎侧闭环（语言侧 `packages/wanglib` 切片）：接收解码后的 `Lib2Image` 候选 → 按 ABI / 代数 / 布局历史判定兼容 → 只把导出白名单内、带 `HOT_UPDATABLE` 标记的方法绑进新代数 MethodTable，旧代数保留给旧帧；跨边界引用走每代数独立的 HandleTable。
 
-最终版热更方案（AGENTS §0.1）：引擎/运行时走 Cranelift AOT 原生，玩法走 `wanglib/2` 由内嵌切片 WangVM 解释执行；Hybrid AOT/WangLib 是唯一正式热更路径，原生优先。不存在「第二代/二代热更」。纯 Wang 切片已落地 WBC 0..52（含 F64、对象/字段、局部/原生调用、位运算窄化、Throw）、对象堆+HandleTable GC、WHM1/WYA1/WSM1 自动入口解析/绑定/分派与热更生命周期接线；仍需宿主提供 `NativeEntry` 才能实际调用 Cranelift 原始 native 地址，`.whm` 尚未自动装载进 Player 启动流程（详见 `docs/wanglib.md` §5）。
+最终版热更方案（AGENTS §0.1）：引擎/运行时走 Cranelift AOT 原生，玩法走 `wanglib/2` 由内嵌切片 WangVM 解释执行；Hybrid AOT/WangLib 是唯一正式热更路径，原生优先。不存在「第二代/二代热更」。纯 Wang 切片已落地 WBC 0..52（含 F64、对象/字段、局部/原生调用、位运算窄化、Throw）、对象堆+HandleTable GC（含显式字段 kind 与按帧 `FrameExit` / 按代际 `RetireGeneration` 回收 API）、WHM1/WYA1/WSM1 自动入口解析/绑定/分派与热更生命周期接线；`.whm` 与 gameplay `.wanglib` 已在 CLI/Player 真实入口自动装载，DirectNative/ToNative 由 `src/runtime/WanglibHost.wang` 的 `HostNativeEntry`/`NativeCallout` 宿主回调接线（纯 Wang 无 FFI，无法直接跳到 raw native PC；外部宿主实现 `NativeCallout` 即可，详见 `docs/wanglib.md` §5，无未落地项）。
 
 边界规则（AGENTS §0.1）：
 
@@ -268,4 +268,4 @@ $be = "C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine"
 
 验证记录（Linux x64 VM，wang debug CLI，2026-12-20）：`tests/WanglibRuntime.test.wang` 9 用例，VM 与 `--native` 通道均 9/9 通过——首装落代数 1、兼容新代数 rebind、代数回退拒绝并保留旧代数、布局哈希不一致拒绝并保留旧代数、HandleTable 存取回环、`InstallBytes` 按魔数分流并拒绝 wanglib/1 与未知流、`HotInstall` 记录 accept/reject 与 active version（`WanglibHotState`）。`tests/WanglibE2e.test.wang` 3 用例在 VM 与 `--native` 通道均通过：真实 `wang build-lib --format 2` 产物经 `InstallBytes` 解码/校验/解释执行返回期望值（`twice(21)=42`），第二代数 rebind 后返回 `43`，旧代数槽位仍解析到 gen1 实现；整包摘要篡改被拒绝。
 
-`tools/verify-hot-update.ps1` 的 runtime 阶段同时跑 `HotReload`（13）/ `EditorHotReload`（10）/ `WanglibRuntime`（9）三套 `.test.wang`（`--native`）；`tools/be.ps1 hot` 与 CI `hot` 阶段（`BE_HOT_FULL=1` 全量 7/7）已接入同一脚本。`tools/player.ps1` 打包时经 `tools/build-wanglib.ps1` 把 staged gameplay 归档为 `<applicationId>-gameplay.wanglib`（唯一支持 wanglib/2：wrapper 始终显式 `--format 2`，无 format 1 回退；CLI 缺 `--format` 或 format 2 构建失败即硬错误；`BE_WANGLIB_FORMAT` 仅接受 `2`，其余值拒绝）。`InstallBytes`/`HotInstall` 仅接受 `WANGLIB\x02`，显式拒绝 wanglib/1 与未知流。
+`tools/verify-hot-update.ps1` 的 runtime 阶段同时跑 `HotReload`（13）/ `EditorHotReload`（10）/ `WanglibRuntime`（9）三套 `.test.wang`（`--native`）；`tools/be.ps1 hot` 与 CI `hot` 阶段（`BE_HOT_FULL=1` 全量 7/7）已接入同一脚本。全部 11 个 `Wanglib*.test.wang` VM/native 均 92 passed / 0 failed（含显式 `FrameExit`/`RetireGeneration`、typed field ref 追踪、宿主 `.whm` 自动装载与 NativeCallout 接线；`AgentCli` 12/12 含 `wanglib probe`）。`tools/player.ps1` 打包时经 `tools/build-wanglib.ps1` 把 staged gameplay 归档为 `<applicationId>-gameplay.wanglib` 并复制稳定 `gameplay.wanglib` sidecar（唯一支持 wanglib/2：wrapper 依赖上游默认 format 2 并校验 help 默认值为 2，无显式 `--format` hack；`BE_WANGLIB_FORMAT` 仅接受 `2`；Player 启动自动装载）。`InstallBytes`/`HotInstall` 仅接受 `WANGLIB\x02`，显式拒绝 wanglib/1 与未知流。

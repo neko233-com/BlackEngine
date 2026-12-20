@@ -219,11 +219,12 @@ Check 'buildworld static verification exits 0' ($LASTEXITCODE -eq 0) $bwStaticTe
 # ---- wanglib/2 only: wrapper defaults, no format-1 fallback, v1 archives rejected ----
 $buildLibText = Get-Content -LiteralPath (Join-Path $root 'tools/build-wanglib.ps1') -Raw
 Check 'build-wanglib Format defaults to 2 only' ($buildLibText -match 'ValidateSet\(2\)\]\[int\]\$Format\s*=\s*2') $buildLibText.Substring(0, [Math]::Min(200, $buildLibText.Length))
-Check 'build-wanglib always forwards --format 2' ($buildLibText -match "'--format',\s*'2'")
+Check 'build-wanglib verifies upstream default format 2' ($buildLibText.Contains('default:\s*2'))
+Check 'build-wanglib has no explicit --format hack' ($buildLibText -notmatch '\$argvList.*--format')
 Check 'build-wanglib rejects non-2 BE_WANGLIB_FORMAT' ($buildLibText -match 'BE_WANGLIB_FORMAT.*-ne\s+''2''')
 Check 'build-wanglib has no format-1 fallback or provenance' ($buildLibText -notmatch '--provenance|Fallback\s*=|\$argvList.*''--format'',\s*''1''')
 $playerText = Get-Content -LiteralPath (Join-Path $root 'tools/player.ps1') -Raw
-Check 'player invokes build-wanglib with explicit Format 2' ($playerText -match 'build-wanglib\.ps1.*-Format 2')
+Check 'player invokes build-wanglib using default format 2' (($playerText -match 'build-wanglib\.ps1.*-Source') -and ($playerText -notmatch 'build-wanglib\.ps1.*-Format 2'))
 $containerText = Get-Content -LiteralPath (Join-Path $root 'packages/wanglib/src/Container.wang') -Raw
 Check 'Container defines WANGLIB v1 as rejected version' ($containerText -match 'VERSION_V1' -and $containerText -match 'WANGLIB\\x02')
 $containerTestText = Get-Content -LiteralPath (Join-Path $root 'tests/WanglibContainer.test.wang') -Raw

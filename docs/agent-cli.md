@@ -23,6 +23,9 @@
 "$WANG_EXE" run src/AgentCli.wang -- batch '[{"tool":"editor.entity.add","args":{}},{"tool":"editor.stats","args":{}}]'
 "$WANG_EXE" run src/AgentCli.wang -- pack        # 上下文包 JSON
 "$WANG_EXE" run src/AgentCli.wang -- pack text   # 上下文包纯文本
+"$WANG_EXE" run src/AgentCli.wang -- wanglib     # 自动装载状态 JSON
+"$WANG_EXE" run src/AgentCli.wang -- wanglib whm tests/fixtures/wanglib-e2e/wyabi_probe.whm
+"$WANG_EXE" run src/AgentCli.wang -- wanglib probe tests/fixtures/wanglib-e2e/wyabi_probe.whm 77
 ```
 
 PowerShell 包装：`pwsh -NoProfile -File tools/be.ps1 agent tools`（其余参数原样透传）。
@@ -34,6 +37,7 @@ PowerShell 包装：`pwsh -NoProfile -File tools/be.ps1 agent tools`（其余参
 - `batch <json-array>` 依次执行 `{"tool":"...","args":{...}}`，返回结果 JSON 数组；同一批次共享一个 `EditorState`。
 - `resource <uri>` 经 `ResourceReader` 读取实时内容，返回 `{"ok":true,"uri","mimeType","text"}`。
 - `stats` 输出 `tools=<n> calls=<n> rejected=<n>`；`pack text` 与 usage 为纯文本。
+- 启动时 `src/runtime/WanglibHost.wang` 的 `AutoLoadFromEnv()` 自动装载可选 `.whm`/`.wanglib` sidecar（`BE_WHM`/`BE_WANGLIB` 优先）并把 DirectNative/ToNative 绑定到宿主 `NativeCallout`；`wanglib` 子命令：默认返回状态 JSON，`whm <path>`/`lib <path>` 重置并装载，`callout <value>` 重绑宿主回调，`probe <whm> <value>` 一次完成装载+回调+经真实运行时分派调用首个 native 入口，`invoke-native` 调当前宿主已加载入口。
 - 输出为单行 `Json.Stringify`（键排序），可逐字节断言；纯入口 `CliRun(args) -> string` 可被测试直接调用，`main` 只负责打印。
 
 ## 3. 编辑器工具（共 17 个）
@@ -102,8 +106,8 @@ PowerShell 包装：`pwsh -NoProfile -File tools/be.ps1 agent tools`（其余参
 "$WANG_EXE" test tests/EditorTools.test.wang --strict --quiet -j 4 --native  # 6 passed, 0 unsupported
 "$WANG_EXE" test tests/ContextPack.test.wang --strict --quiet -j 4           # 4 passed
 "$WANG_EXE" test tests/ContextPack.test.wang --strict --quiet -j 4 --native  # 4 passed, 0 unsupported
-"$WANG_EXE" test tests/AgentCli.test.wang --strict --quiet -j 4              # 11 passed
-"$WANG_EXE" test tests/AgentCli.test.wang --strict --quiet -j 4 --native     # 11 passed, 0 unsupported
+"$WANG_EXE" test tests/AgentCli.test.wang --strict --quiet -j 4              # 12 passed
+"$WANG_EXE" test tests/AgentCli.test.wang --strict --quiet -j 4 --native     # 12 passed, 0 unsupported
 
 "$WANG_EXE" build-bin src/AgentCli.wang -o build/aot-cli --no-plugins        # 36 modules
 ./build/aot-cli/blackengine tools
@@ -113,7 +117,7 @@ PowerShell 包装：`pwsh -NoProfile -File tools/be.ps1 agent tools`（其余参
 pwsh -NoProfile -File tools/be.ps1 agent tools
 pwsh -NoProfile -File scripts/test-agent.ps1                                 # 13 passed, 0 failed
 pwsh -NoProfile -File ci/blackengine-ci.ps1 run -Stage agent                 # succeeded 23.01s
-pwsh -NoProfile -File ci/test-ci.ps1                                         # 195 passed, 0 failed
+pwsh -NoProfile -File ci/test-ci.ps1                                         # 221 passed, 0 failed
 ```
 
 ## 7. 边界与限制

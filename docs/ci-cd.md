@@ -1,7 +1,7 @@
 # CI/CD（BuildWorld 多平台 × 多环境）
 
 > 口径：仓库**不**使用 GitHub Actions；CI/CD 全部走 [neko233-com/buildworld](https://github.com/neko233-com/buildworld)（Go 版 Jenkins）。流水线定义在 `ci/buildworld/pipelines/*.pipeline.ts`（BuildWorld 受限 TypeScript DSL，按数据解析、不执行 JS），实际命令只写在 `ci/blackengine-ci.ps1`，BuildWorld 负责检出、参数注入、阶段编排、日志与制品收集。
-> 迁移说明（已弃用）：原 `ci/jenkins/Jenkinsfile.*` 及 Jenkins 流水线/任务配置已全部移除，仓库不再保留可运行的 Jenkins 流水线；本文件仅保留此弃用说明。
+> 迁移说明（已弃用）：原 `ci/jenkins/Jenkinsfile.*` 及 Jenkins 流水线/任务配置已全部移除；本仓库**不支持、不维护、不新增 Jenkins**，不存在可运行的 Jenkins 支持路径，CI/CD 唯一支持 `neko233-com/buildworld`。旧 Jenkins 仅作历史迁移记录。完整口径与 BuildWorld 一次性验证记录见 [`verification-audit.md`](verification-audit.md)。
 
 ## 1. 目录
 
@@ -65,7 +65,7 @@ pwsh -NoProfile -File ci\blackengine-ci.ps1 doctor
 | `ios` | `tools/player.ps1 ios -OutDir build/ci/artifacts/ios [...]` | Xcode 源包；`APPLE_TEAM_ID` 非空时同阶段追加 `tools/ios/archive.ps1` 签名归档 |
 | `web` | `tools/player.ps1 web -OutDir build/ci/artifacts/web [...]` | WebGPU 单目标 |
 | `minigame` | `tools/mini-game.ps1 -Platform wechat\|douyin -Project P -OutDir ...` | 必须传 `-Project` |
-| `hot` | `tools/verify-hot-update.ps1 -OutDir build/ci/hot [-Project P]` | 热更本地全流程：native hot-reload 测试（HotReload 13 + EditorHotReload 10 + WanglibRuntime 5）、项目签名 HTTPS 回环、`tools/test-bundle.ps1`、`tools/test-project-signatures.ps1`；`BE_HOT_FULL=1`（BuildWorld 参数 `BE_HOT_FULL=true` 会映射为环境变量 `BE_HOT_FULL=1`）追加 `-IncludeLive -IncludeSchema` 两个套件（Linux x64 实测 7/7 约 127s），默认保持 4 阶段 |
+| `hot` | `tools/verify-hot-update.ps1 -OutDir build/ci/hot [-Project P]` | 热更本地全流程：native hot-reload 测试（HotReload 13 + EditorHotReload 10 + WanglibRuntime 9）、项目签名 HTTPS 回环、`tools/test-bundle.ps1`、`tools/test-project-signatures.ps1`；`BE_HOT_FULL=1`（BuildWorld 参数 `BE_HOT_FULL=true` 会映射为环境变量 `BE_HOT_FULL=1`）追加 `-IncludeLive -IncludeSchema` 两个套件（Linux x64 实测 7/7 约 127s），默认保持 4 阶段 |
 | `shader-lint` | `tools/shader2d.ps1 -Action lint` | 离线 shader2d 契约 lint（无 GPU/窗口）：内置 GLSL 契约与 diagnose CLI 静态检查 |
 | `shader-probe` | `tools/shader2d.ps1 -Action probe [-RequireGpu]` | 实时 GLSL compile/link 探针：valid / broken-vertex / broken-fragment / varying-mismatch / offline-contract 五类用例；无宿主后端时输出 `gpu=unavailable`，`-RequireGpu` 时直接失败 |
 | `shader-verify` | `tools/shader2d.ps1 -Action verify [-RequireGpu]` | 完整 shader2d 套件：10 VM + 10 native 单测、AOT diagnose lint/probe、16 像素图集校验 |
@@ -140,18 +140,18 @@ BuildWorld 服务端的流水线格式校验端点：`POST /api/pipeline-validat
 - 真实命令：`bin/buildworld --help`、`bin/buildworld version`（`buildworld dev`）；用 `BUILDWORLD_SMOKE_PORT=18765` 启动隔离服务端（独立 SQLite/工作区，不复用系统 8080），`GET /api/health`、`POST /api/auth/login` 可用。
 - `verify-buildworld.ps1 -ServerUrl http://127.0.0.1:18765`：**108 checks / 0 failed**；真实 BuildWorld 校验 8/8 条流水线 `valid=true`（common/windows/android/ios/web/linux/hot-update 各 2 stages 2 steps，release 7 stages 7 steps）。
 - `plan-buildworld.ps1`：24 项目 dry-run 全绿（`projects=24, failed=0`），含 3 个 release 编排器 7 阶段。
-- `ci/test-ci.ps1`：**180 passed / 0 failed**（Linux x64 VM / pwsh 7.7.1）。
+- `ci/test-ci.ps1`：**221 passed / 0 failed**（Linux x64 VM / pwsh 7.7.1，2026-12-20 复跑）。
 - 真实 builtin 执行：`register-projects.ps1 -ServerUrl http://127.0.0.1:18765 -Platform linux -Env dev` 创建 `BlackEngine-linux-dev`（SCM 检出并 `POST /api/projects/{id}/validate` 返回 `validated=true, stages=2, steps=2`）；`POST /api/projects/1/builds` 传 `LINUX_STAGE=shader-lint, DEPLOY_ENV=dev` 后构建 **#7 成功**（1m6.88s）：`host-check`（`host=Ubuntu 22.04.5 LTS arch=X64 pwsh 7.7.1`）→ `ci/dispatcher`（`shader-lint`: `lint ok=true errors=0 warnings=0`，写入 `build/ci/ci-report-shader-lint.json`）→ `Saved 1 artifact(s)`。服务端运行前提：`PATH` 含 `pwsh`、`HOME` 含 `~/.wang` 包缓存（`packages/shader2d/examples/diagnose` 依赖 `wang-gui v0.3.3` git 包）。
 - 全量注册演练：`register-projects.ps1 -ServerUrl ... -SkipValidate` 创建 24 个项目（23 created + 1 updated，重复执行幂等），每个项目写入项目级 `DEPLOY_ENV`；`BlackEngine-release-dev` 触发空选择（6 个 `RUN_*` 全 false）构建 **#8 按预期失败**在 `validate-selection`（中文报错“至少选择 RUN_WINDOWS / ... / RUN_LINUX 之一”），验证 release 编排参数门槛。
 - 既有热更验证：`tools/verify-hot-update.ps1` Linux 全量（`-IncludeLive -IncludeSchema`）7/7 passed（127.31s，2026-12-19）；macOS arm64 为既有 4/4 记录。
 
 ## 8. 未验证清单（不勾选）
 
-- [ ] 真实 Windows / macOS / Android / iOS 构建机上经 BuildWorld 调度执行对应平台流水线（本机仅有 Linux x64 VM；平台 host-check 与命令映射只做了静态/VM 校验）。
-- [ ] BuildWorld 分布式 Worker 多平台调度（`agentRequirements` 与 worker 注册；本轮按 BuildWorld 默认 builtin 单机约定未配置）。
-- [ ] `BlackEngine-*-<env>` 24 个项目在长期运行的 BuildWorld 生产实例上的 SCM 检出与 Webhook 触发（本轮在隔离端口 smoke 服务端验证 API 校验与排队执行）。
-- [ ] `ios` 的 `tools/ios/archive.ps1` 签名归档（缺 Mac/Xcode 环境）。
-- [ ] Android 发布 keystore 在 BuildWorld secret 环境变量下的非交互签名（受交互终端限制，未实装）。
-- [ ] Linux 上 `tools/player.ps1 web` 与 `tools/pack-web.ps1` 实跑（dispatcher 已跨平台，但 `pack-web` 仅本机 Windows 实跑过）。
+- [ ] 真实 Windows / macOS / Android / iOS 构建机上经 BuildWorld 调度执行对应平台流水线（外部真机环境项；本机仅有 Linux x64 VM；平台 host-check 与命令映射只做了静态/VM 校验）。
+- [ ] BuildWorld 分布式 Worker 多平台调度（外部服务部署项；`agentRequirements` 与 worker 注册；本轮按 BuildWorld 默认 builtin 单机约定未配置）。
+- [ ] 24 个项目在长期运行的 BuildWorld 生产实例上的 SCM 检出与 Webhook 触发（外部生产实例项；隔离 smoke 服务端一次性验证已完成，见 §7 与 `verification-audit.md` §4，不再重复跑）。
+- [ ] `ios` 的 `tools/ios/archive.ps1` 签名归档（外部环境项：缺 Mac/Xcode）。
+- [ ] Android 发布 keystore 在 BuildWorld secret 环境变量下的非交互签名（外部签名终端约束，脚本不接收口令；无 TTY 时用开发证书）。
+- [ ] Linux 上 `tools/player.ps1 web` 与 `tools/pack-web.ps1` 实跑（外部 Web/Node 宿主项；dispatcher 已跨平台，`pack-web` 仅 Windows 实跑过）。
 - [x] Kiri 容器内跨平台验证（Linux x86 `agent` 阶段 / Windows x86 MinGW+Wine）：Mac mini（macOS arm64，Kiri 0.3.3 Linux VM）全量实跑 `status=passed`；`buildworld` 仓已加 `Config.executor=kiri` executor adapter 并通过 Go 单测。详见 `docs/kiri.md`。
-- [ ] 在 Linux 宿主（可写 cgroup2）上经 BuildWorld 服务端实跑 `kiri` stage（云主机 VM 为只读 cgroup2，Kiri 容器启动阻塞；已用 `-DryRun` 和 `ci/test-ci.ps1` 校验接线）。
+- [ ] 在 Linux 宿主（可写 cgroup2）上经 BuildWorld 服务端实跑 `kiri` stage（外部宿主权限项：云主机 VM 为只读 cgroup2 且嵌套 userns，Kiri 容器启动阻塞；已用 `-DryRun` 和 `ci/test-ci.ps1` 校验接线，Mac mini Kiri Linux VM 全量已有通过记录）。host-only Windows 测试替代与 wang-gui 审计见 `verification-audit.md`。

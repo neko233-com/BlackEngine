@@ -1,0 +1,37 @@
+# 验收审计：host-only、wang-gui、CLI/MCP、BuildWorld/Jenkins（2026-12-20）
+
+本文件记录剩余未验证项的审计结论：能执行的已实跑，不能执行的给出确切环境依赖或不可行证明，不留“下一步”开发项。
+
+## 1. host-only Windows 测试与 Kiri Windows x86 替代
+
+Linux 上 `scripts/test.ps1` 自动跳过并列出 15 个 `host-only: Windows` 测试文件：
+`CanvasGl`、`Desktop`、`EngineFrame`、`Gdi`、`GpuDepth`、`GpuPost`、`GpuScene`、`GpuShadow`、`GpuUi`、`GraphicsBackends`、`RtProbe`、`TextFieldView`、`UrpPipeline`、`WindowText`、`WindowWin32`（`*.test.wang`）。这些测试直接依赖 Win32/WGL/D3D12/GDI 主机 ABI，Linux 上没有可执行宿主；`-IncludeHostOnly` 可强制尝试，但预期因缺 Windows ABI 失败，不用于 Linux 门禁。
+
+可执行替代：`scripts/verify-kiri.ps1 -Scope Windows` 在 Kiri 容器内用 `x86_64-w64-mingw32-gcc` 编译 `scripts/kiri/windows-smoke.wang` 并以 Wine 执行 Windows x86_64 产物。既有 Mac mini（macOS arm64，Kiri 0.3.3 Linux VM）全量记录为 `status=passed`：`windows-x86-mingw-wine` 产出 `PE32+ executable (console) x86-64`，Wine 6.0.3 执行输出 `kiri-wine-ok total = 45`（rc=0），证据 `/Users/solarisneko/Projects/BlackEngine-dev/build/ci/kiri-macmini-all.json` 与 `docs/kiri.md`。本云主机 VM（Ubuntu 22.04，Kata sandbox）复核：`kiri 0.3.3` 无 rootless/免 cgroup 模式，Linux daemon 必须 uid 0 且需可写 cgroup2；嵌套 user+cgroup namespace 下 remount/新挂 cgroup2 全部 EPERM，`kiri raw run` 亦因 cgroup `/sys/fs/cgroup/kiri/<id>` 与 rlimit/ip_forward/netlink 权限失败；`verify-kiri.ps1 -Scope All -AllowBlocked` 输出 `status=blocked`，证据 `build/ci/kiri-vm-recheck.json` 与 `docs/kiri.md`。确切环境依赖：Linux 宿主可写 cgroup2（非只读/非嵌套 userns），或 macOS/Windows 上的 Kiri 自带 Linux VM；这属外部宿主权限项，不是未完成开发项。
+
+## 2. wang-gui 非真实硬件项
+
+- `pwsh -NoProfile -File tools/test-wang-gui.ps1 -SourceOnly`：通过（wang-gui git 包 9 个 Wang unit + editor 134 个 Wang unit 的 FFI/import 边界检查，无外语言桥/未审核动态库）。
+- Linux x64 VM + X11 llvmpipe 实跑 `pwsh -NoProfile -File tools/test-wang-gui.ps1`：通过。wang-gui VM 测试 **53/53**、native **53/53**（0 unsupported）；`examples/hello.wang` AOT 产出 OpenGL `llvmpipe (LLVM 15.0.7, 256 bits)`，GPU 回读 `build/shots/gui/frame.png`（760×500，395 色）；`examples/mesh.wang` 深度遮挡与 UI 叠加通过，证据 `build/shots/gui/mesh.png`。
+- 仅余真实硬件/桌面项：Windows 的 `multi_window_hwnd`/`studio_hwnd` 探针（脚本在 Linux 明确跳过）、Windows WGL/D3D12 真 GPU、macOS arm64 Cocoa/NSOpenGL 真机；均不在 Linux VM 可验证范围。
+
+## 3. MCP / CLI / 文档残留旧引用
+
+- 仓库无独立 MCP server/NDJSON/RPC 进程；`src/AgentCli.wang`、`src/tools/ToolRegistry.wang` 仅保留“无独立 MCP server”注释，`ci/test-ci.ps1` 显式断言已删除文件不存在。历史 `Mcp*` 文件不再存在。
+- 引擎 CLI 新增 `wanglib [whm|lib|probe|callout|invoke-native]`，启动自动装载 `.whm`/gameplay `.wanglib`；`docs/agent-cli.md`、`docs/wanglib.md`、`docs/hot-reload.md` 已同步计数与命令。
+- 旧 `build-lib --format` 默认 1 / 显式 `--format 2` hack 文案已清理：上游 wang 默认 2、`tools/build-wanglib.ps1` 不再传 `--format 2` 并校验 help 默认值 2、`tools/player.ps1` 去掉显式 `-Format 2`。`docs/ci-cd.md` 中 `hot` 阶段 runtime 测试数同步为 `WanglibRuntime 9`、11 个 Wanglib 文件合计 92。
+
+## 4. BuildWorld 一次性验证与 Jenkins 支持口径
+
+- **Jenkins 支持口径**：本仓库**不支持、不维护、不新增 Jenkins**；`ci/jenkins/Jenkinsfile.*` 与 Jenkins 任务配置已全部删除，仓库无任何可运行 Jenkins 流水线。CI/CD 唯一支持路径是 `neko233-com/buildworld` + `ci/buildworld/pipelines/*.pipeline.ts` + `ci/blackengine-ci.ps1`。旧 Jenkins 仅作为历史迁移来源出现在 `docs/production-backlog.md`/弃用说明，不再兼容。
+- **BuildWorld 一次性验证（已执行，不再重复验证）**：2026-12-20 在 `/home/user/Projects/buildworld` 真实构建 `bin/buildworld` 与隔离 smoke 服务端（独立 SQLite/工作区，端口 18765），完成 `bin/buildworld --help/version`、`GET /api/health`、登录、`verify-buildworld.ps1 -ServerUrl`（8/8 流水线 `valid=true`、108 checks/0 failed）、`plan-buildworld.ps1`（24 项目 0 failed，3 个 release 编排器）、24 项目幂等注册、`BlackEngine-linux-dev` 真实 builtin build 成功（shader-lint 1m6.88s）与 release 空选择按预期失败。长期生产实例/分布式 Worker/Windows/macOS/iOS/Android 真机调度属外部环境项（见 `docs/ci-cd.md` §8），不重跑本 VM 一次性验证。
+
+## 5. 最终复跑记录（2026-12-20，`wang` release `ea821cc`）
+
+- `pwsh -NoProfile -File scripts/test.ps1 -Jobs 4`：**all gates green**；interpreter **1187 passed / 0 skipped / 0 failed**；native **1187 passed / 0 failed / 0 unsupported**（171 files，含原 `BusinessOptional.test.wang` 的 `SpineProvider::Release`；空实现接口在 AOT 编译期生成运行时失败桩）；Linux 跳过 15 个 host-only Windows 文件。
+- `pwsh -NoProfile -File ci/test-ci.ps1`：**221 passed / 0 failed**。
+- `pwsh -NoProfile -File scripts/test-agent.ps1`：**13 passed / 0 failed**（`build/ci/agent-cli.json`）。
+- `pwsh -NoProfile -File tools/verify-hot-update.ps1 -IncludeLive -IncludeSchema -OutDir build/ci/hot`：**passed steps=7 rejections=2 duration=124.3s**（`build/ci/hot/hot-verify-report.json`）。
+- wanglib 三模式：11 个 `Wanglib*.test.wang` VM **92/92**、`--native` **92/92 0 unsupported**；Cranelift AOT `RoundTrip` 17 modules + `wanglib slice AOT driver: ok`（`build/ci/final-wanglib-aot.out`）。
+- `tools/test-wang-gui.ps1`（Linux x64 X11 llvmpipe）：VM 53/53、native 53/53、GPU frame/mesh 回读通过；`-SourceOnly` 通过（详见 §2）。
+- 日志：`build/ci/final-test-full.out`、`final-test-ci.out`、`final-hot-full.out`、`final-wanglib-aot.out`。

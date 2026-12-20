@@ -2,10 +2,11 @@
 # Build a hot-reloadable wanglib/2 (`.wanglib`, `WANGLIB\x02`) archive for a
 # staged gameplay package.
 #
-# wanglib/2 is the only supported archive format. The wrapper always forwards
-# `--format 2` to `wang build-lib`; legacy format 1 (source archive) and its
-# fallback path are removed. A compiler without `--format` support or a failed
-# format-2 build is a hard error, never a silent downgrade.
+# wanglib/2 is the only supported archive format and is now the upstream
+# `wang build-lib` default (`--format 2`; format 1 is deprecated/rejected by
+# BlackEngine). The wrapper no longer forwards an explicit `--format 2` hack;
+# it verifies the CLI help advertises default 2 and fails hard otherwise.
+# Legacy format 1 (source archive) and its fallback path are removed.
 #
 # The CLI default output (`build/<name>.wanglib`) is preserved unless -Out is
 # given. No Python; child processes stay hidden via the shared process guard.
@@ -31,17 +32,18 @@ if ($env:BE_WANGLIB_FORMAT -and $env:BE_WANGLIB_FORMAT -ne '2') {
 
 $wang = if ($WangExe) { $WangExe } else { Get-Wang }
 
-# Probe whether this CLI build knows `--format`; old CLIs are a hard error.
+# Probe that this CLI build defaults `build-lib --format` to 2; old CLIs
+# (default 1) are a hard error so we never silently emit a legacy archive.
 $help = ''
 try { $help = (& $wang build-lib --help 2>&1 | Out-String) } catch { $help = '' }
-$supportsFormat = $help -match '--format'
+$supportsFormat = ($help -match '--format') -and ($help -match 'default:\s*2')
 if (-not $supportsFormat) {
-    throw 'wang CLI lacks build-lib --format; wanglib/2 is required and no format-1 fallback exists'
+    throw 'wang CLI build-lib --format does not default to 2; upgrade the compiler (format 1 is not supported)'
 }
 
 $argvList = @('build-lib', $Source)
 if ($Out) { $argvList += @('-o', $Out) }
-$argvList += @('--target', $Target, '--format', '2')
+$argvList += @('--target', $Target)
 
 if ($DryRun) {
     return [pscustomobject]@{
