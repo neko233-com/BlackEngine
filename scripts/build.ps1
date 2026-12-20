@@ -1,9 +1,12 @@
 # BlackEngine build entry — native AOT, no CI, no MSVC needed for the Cranelift path.
-# Idempotent: safe to re-run. Exits non-zero on any failure.
+# Idempotent and incrementally safe: content-keyed cache reuses only verified
+# executables whose compiler, flags, config and module graph are unchanged.
 param(
     [string]$Entry = "src/main.wang",
     [string]$Out = "build/be",
     [switch]$Quiet,
+    [switch]$Force,
+    [switch]$NoCache,
     [ValidateRange(1, 86400)][int]$TimeoutSeconds = 600
 )
 
@@ -12,26 +15,16 @@ $root = Split-Path -Parent $PSScriptRoot
 . "$PSScriptRoot/guard.ps1"
 $wang = Get-Wang
 
-Push-Location $root
-try {
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    $entryPath = Join-Path $root $Entry
-    $outPath = Join-Path $root $Out
-    if (-not $Quiet) { "build: $Entry -> $Out" }
+$entryPath = if ([IO.Path]::IsPathRooted($Entry)) { $Entry } else { Join-Path $root $Entry }
+$outPath = if ([IO.Path]::IsPathRooted($Out)) { $Out } else { Join-Path $root $Out }
+if (-not $Quiet) { "build: $Entry -> $Out" }
 
-    Invoke-BeProcess -FilePath $wang -TimeoutSeconds $TimeoutSeconds -ArgumentList @(
-        'build-bin', $entryPath, '--backend', 'native', '--no-plugins', '-o', $outPath
-    ) | ForEach-Object { if (!$Quiet) { "  $_" } }
+$result = Invoke-BeBuildBin -Wang $wang -Entry $entryPath -OutDir $outPath -Root $root `
+    -ExtraArgs @('--backend', 'native', '--no-plugins') -TimeoutSeconds $TimeoutSeconds -Force:$Force -NoCache:$NoCache
+if (-not $Quiet -and $result.Lines.Count) { $result.Lines | ForEach-Object { "  $_" } }
+if (-not $Quiet -and $result.Cached) { "  cached: key $($result.Key.Substring(0, 12))  ($($result.KeyMs) ms key, $($result.PublishMs) ms publish)" }
 
-    $exe = Get-BeBuiltExecutable $outPath 'blackengine'
-    if (-not $exe) { $exe = Get-BeBuiltExecutable $outPath }
-    if (-not $exe) { throw "build-bin reported success but no executable in $outPath" }
-
-    $sw.Stop()
-    $mb = [math]::Round($exe.Length / 1MB, 2)
-    if ($mb -lt 0.01) { $mb = 0.01 }
-    "ok: $($exe.FullName)  $mb MB  $([int]$sw.Elapsed.TotalMilliseconds) ms"
-}
-finally {
-    Pop-Location
-}
+$mb = [math]::Round($result.Bytes / 1MB, 2)
+if ($mb -lt 0.01) { $mb = 0.01 }
+$mode = if ($result.Cached) { 'cached' } else { 'compiled' }
+"ok: $($result.Exe.FullName)  $mb MB  $mode  $($result.ElapsedMs) ms  (key=$($result.KeyMs) compile=$($result.CompileMs) publish=$($result.PublishMs))"

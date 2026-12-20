@@ -4,9 +4,9 @@
 
 - **所有工具、小工具、脚本和代码全部用 Wang，不用 Python**；缺库先写 Wang 库再用。仅允许保留既有历史文件，不新增 `.py`。Shell 入口仍用 pwsh 7。
 - **官方模块全量拉取并迁移**：兄弟目录 `../wang/libraries` 的官方库必须拉齐，迁到最新 Wang 语法（PascalCase API、`@Test`、括号条件、`.test.wang`），并跑 VM / native / AOT 三模式全功能验证；不能只验一个数字输出。
-- **Kiri 容器验证等同真机验证**：Linux/Windows x86_64 经 Kiri（含 MinGW/Wine）跑通即按真机验证记账。
+- **原生本机构建优先**：Windows / macOS / Linux 各自在宿主仓库当前目录原生编译、直接运行验收，不依赖 Kiri 或容器；Kiri 脚本仅作历史可选交叉目标工具，不再是默认验证路径。
 - **超快编译、并行与 SIMD**：优先并行构建（`WANG_BUILD_JOBS`）、Cranelift fast-compile 路径优化、SSE2/NEON/AVX2 等真实 SIMD；性能改动必须记录前后实测。
-- **三平台开发宿主（2026-12-20）**：Windows / macOS / Linux 都是正式开发宿主，不限制在 Windows；macOS/Linux 通过 `tools/cross-windows.ps1` + Kiri（MinGW/Wine）交叉编译并运行 Windows x86_64 PE，Kiri Linux/Windows 验证仍等同真机。新增脚本、工具与平台相关代码必须跨三平台可运行。
+- **三平台开发宿主（2026-12-20）**：Windows / macOS / Linux 都是正式开发宿主；在哪个宿主就在仓库当前目录原生编译/运行/验证（`scripts/build.ps1` 与 `Invoke-BeBuildBin` 默认走跨平台内容寻址增量缓存），不做历史备份、不用 Kiri。新增脚本、工具与平台相关代码必须跨三平台可运行。
 - **100% 落地 PLAN 与最新引擎能力**，不保留 legacy 写法，不提前宣称完成。
 
 ## 0.1 Wang 语言位置与混合 AOT 规范（2026-12-19，最终版热更方案）
@@ -35,7 +35,7 @@
 ## 仓库与进程
 
 - BlackEngine 保持私有，独立库 `neko233-com/wang-gui` 公开维护。两仓都直接在现有 `main` 开发，不建工作树。推送前分别核对远端、可见性与默认分支。GUI 发布只包含独立库文件，验收后发布新标签。BlackEngine 通过 Git 标签和锁文件升级，不维护 GUI 源码副本。
-- Windows / macOS / Linux 三个开发宿主统一用 pwsh 7.7+，不要求本机安装 Windows 编译器。启动 Wang/warm、测试和编辑器时使用 `scripts/guard.ps1` 的 `Invoke-BeProcess`，指定期限，不按进程名批量终止。
+- Windows / macOS / Linux 三个开发宿主统一用 pwsh 7.7+，各自用本机 Wang 编译器原生构建。启动 Wang/warm、测试和编辑器时使用 `scripts/guard.ps1` 的 `Invoke-BeProcess`，指定期限，不按进程名批量终止；`Invoke-BeBuildBin` 默认复用通过哈希校验的增量构建产物（`-Force` 强制重编，`-NoCache` 绕过）。
 - 仅清理本工作区有归属标记且已释放的临时目录。场景、用户素材和其他版本的发布包不得当作缓存清除。
 
 ## Shell 规范（2026-12-11）
@@ -44,23 +44,18 @@
 - 本机已实测 `pwsh 7.7.1`；Windows 缺失时安装：`winget install --id Microsoft.PowerShell --source winget`；macOS 可用 `brew install --cask powershell`。脚本统一用跨平台 `$IsWindows` / `$IsMacOS` / `$IsLinux`、`Join-Path`、`[IO.Path]` 与仓库相对路径，不写死盘符、反斜杠或系统临时目录。
 - 调用脚本统一用 `pwsh -NoProfile -File ./path/script.ps1`；内联命令用 `pwsh -NoProfile -Command "..."`。
 
-## 跨平台开发与三平台构建（2026-12-20）
+## 跨平台开发与三平台构建（2026-12-20 原生增量版）
 
-- **开发宿主**：Windows、macOS、Linux 三端均为正式开发环境；同一份 Wang 源码、pwsh 工具与测试在任一宿主可开发、构建、验证，不把 macOS/Linux 当只读查看机。
-- **目标平台记账**：桌面三平台为 Windows x86_64、Linux x86_64、macOS（Darwin）；移动端、Web 与小游戏继续按各自文档分别记录，不用导出包或模拟宿主冒充真机。某平台未实测时写“未验证”，不得用另一平台结果替代。
-- **macOS/Linux 交叉编译 Windows 目标**：使用 `tools/cross-windows.ps1`（Kiri `blackengine-kiri-windows:local` + MinGW + Wine，`TARGET_CC=x86_64-w64-mingw32-gcc`、`--target x86_64-pc-windows-msvc --no-plugins`），产物在 `build/cross-windows/<entry>/blackengine.exe`；Wine 执行结果按 Kiri 规则等价 Windows x86_64 验证记账，但不冒充真实 Win32 GUI 窗口/安装包验收。
-- **macOS/Windows 交叉编译 Linux 目标**：使用 `tools/cross-linux.ps1`（Kiri `blackengine-kiri-linux:local` + gcc，`TARGET_CC=cc`、`--target x86_64-unknown-linux-gnu --no-plugins`），产物在 `build/cross-linux/<entry>/blackengine`，`-Run` 直接在 Linux 容器执行。
-- **常用命令**：
+- **默认路径：本机原生编译**。Windows、macOS、Linux 每个宿主直接在仓库当前目录用本机 Wang 编译器构建、实跑和验收；跨平台编译不再要求 Kiri，不做任何历史备份。同一份 Wang 源码、pwsh 工具与测试在任一宿主可开发、构建、验证。
+- **增量安全编译**：`scripts/build.ps1`、`tools/be.ps1 build` 与 `Invoke-BeBuildBin` 默认启用内容寻址缓存，键覆盖编译器二进制哈希、宿主/目标、参数、`wang.toml`/`wang.lock` 和 `wang package-graph` 的全部本地模块内容；命中前重算产物 SHA-256，损坏/陈旧缓存自动丢弃重编，编译在私有 stage 完成并原子发布，缓存有界 LRU 清理。`be build -Force` 强制重编，`be build -NoCache` 绕过缓存。
+- **快速命令**（在对应宿主当前仓库目录）：
 ```powershell
-pwsh -NoProfile -File ./tools/cross-windows.ps1 -Entry src/main.wang -Run -RunArgs version
-pwsh -NoProfile -File ./tools/cross-windows.ps1 -Entry scripts/kiri/windows-smoke.wang -Run
-pwsh -NoProfile -File ./tools/test-cross-windows.ps1
-pwsh -NoProfile -File ./tools/cross-linux.ps1 -Entry src/main.wang -Run -RunArgs version
-pwsh -NoProfile -File ./tools/test-cross-linux.ps1
+pwsh -NoProfile -File ./scripts/build.ps1
+pwsh -NoProfile -File ./tools/be.ps1 build
+pwsh -NoProfile -File ./scripts/test-build-cache.ps1
 ```
-- `tools/cross-windows.ps1` / `tools/cross-linux.ps1` 支持 `-Kiri`、`-WangLinux`、`-Image`、`-NoBuild`、`-FastCompile`、`-AllowRunFailure`、`-WorkingDir`；自动发现 `kiri` 与 Linux x86_64 Wang CLI（`WANG_LINUX_EXE` / `$HOME/Projects/wang-bin/wang-linux-x64` / `build/wang-linux-x64`）。`-RunArgs` 只允许仓库内相对路径或普通参数，禁止把宿主仓库外路径传入容器。
-- **Linux x86_64 验证**：走 `scripts/verify-kiri.ps1 -Scope Linux`（Linux agent stage 与 `tools/test-cross-linux.ps1` 交叉 suite）或 Kiri Linux 容器；**macOS 目标** 在 Mac 宿主用本地 Wang 编译器 native 构建并实跑（如 `tools/test-aseprite-import.ps1`、`be` 测试）。三平台脚本改动分别跑对应可用端，并在交付里写清命令与结果。
-
+- **目标平台记账**：桌面三平台为 Windows x86_64、Linux x86_64、macOS（Darwin）；移动端、Web 与小游戏继续按各自文档分别记录。某平台未实测时写“未验证”，不得用另一平台结果替代。
+- **历史交叉工具**：`tools/cross-windows.ps1`、`tools/cross-linux.ps1`、`scripts/verify-kiri.ps1` 保留为可选工具（仅在需要从非目标宿主生成异平台预览时显式使用），不作为日常构建或验收默认路径。
 ## OpenSpec
 
 - [技能训练场](docs/skill-game.md)：只用 tools/new-skill-game.ps1 创建新工程，不改默认模板。玩法改动先跑 tools/test-skill-project.ps1，再分平台验证；131072 是同一套输入向量，不是装机次数。导出 ABI 在 Windows 运行不能记成 Apple 实机。

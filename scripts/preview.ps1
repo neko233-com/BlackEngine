@@ -78,10 +78,8 @@ try {
             try {$source.CopyTo($copy)} finally {$copy.Dispose()}
         } finally {$source.Dispose()}
     }
-    Push-Location -LiteralPath $root
-    try {
-        Invoke-BeProcess $wang @('build-bin',$entry,'--backend','native','--no-plugins','-o',"$base/bin") 240 | Out-Null
-    } finally {Pop-Location}
+    $build = Invoke-BeBuildBin -Wang $wang -Entry (Join-Path $root $entry) -OutDir "$base/bin" -Root $root `
+        -ExtraArgs @('--backend', 'native', '--no-plugins') -TimeoutSeconds 240
     Push-Location -LiteralPath $base
     try {
         $argv=@('--preview',$Mode)+$Commands

@@ -34,13 +34,11 @@ try {
 
     # ---- native AOT build ---------------------------------------------------
     "== native AOT build =="
-    Invoke-BeProcess $wang @('build-bin', (Join-Path $root 'benchmarks/Bench.wang'), '--backend', 'native',
-        '--no-plugins', '-o', $benchDir) 600 | ForEach-Object { "  $_" }
-
-    $exe = Get-BeBuiltExecutable $benchDir
-    if (-not $exe) {
-        throw "build-bin reported success but no executable in $benchDir"
-    }
+    $build = Invoke-BeBuildBin -Wang $wang -Entry (Join-Path $root 'benchmarks/Bench.wang') -OutDir $benchDir `
+        -ExtraArgs @('--backend', 'native', '--no-plugins') -TimeoutSeconds 600 -Root $root
+    $build.Lines | ForEach-Object { "  $_" }
+    if ($build.Cached) { "  cached: $($build.Key.Substring(0, 12))  $($build.ElapsedMs) ms" }
+    $exe = $build.Exe
     $mb = [math]::Round($exe.Length / 1MB, 2)
     if ($mb -lt 0.01) { $mb = 0.01 }
 

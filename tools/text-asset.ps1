@@ -18,41 +18,12 @@ function Assert-NoLinks([string]$Path, [string]$Label) {
     }
 }
 function Get-InspectTool([string]$Engine, [string]$Kind) {
-    $entry = 'src/tools/ObjInspect.wang'; $pkgName = 'wang-obj'
-    if ($Kind -eq 'tiled') { $entry = 'src/tools/TiledInspect.wang'; $pkgName = 'wang-tiled' }
+    $entry = 'src/tools/ObjInspect.wang'
+    if ($Kind -eq 'tiled') { $entry = 'src/tools/TiledInspect.wang' }
     $binDir = [IO.Path]::Combine($Engine, 'build', "$Kind-inspect")
-    $bin = [IO.Path]::Combine($binDir, (Get-BeExecutableName 'blackengine'))
-    $sources = [Collections.Generic.List[IO.FileInfo]]::new()
-    $sources.Add((Get-Item -LiteralPath ([IO.Path]::Combine($Engine, $entry)) -Force))
-    $pkg = [IO.Path]::Combine($Engine, 'packages', $pkgName, 'src')
-    if (![IO.Directory]::Exists($pkg)) { throw "Missing vendored $pkgName package" }
-    foreach ($file in [IO.Directory]::EnumerateFiles($pkg, '*.wang', [IO.SearchOption]::AllDirectories)) {
-        $sources.Add((Get-Item -LiteralPath $file -Force))
-    }
-    $needsBuild = ![IO.File]::Exists($bin)
-    if (!$needsBuild) {
-        $stamp = [IO.File]::GetLastWriteTimeUtc($bin)
-        foreach ($source in $sources) { if ($source.LastWriteTimeUtc -gt $stamp) { $needsBuild = $true; break } }
-    }
-    if ($needsBuild) {
-        $lease = New-BeRunCache
-        try {
-            $stage = [IO.Path]::Combine($lease.FullName, "$Kind-inspect")
-            Push-Location -LiteralPath $Engine
-            try {
-                Invoke-BeProcess (Get-Wang) @('build-bin', $entry, '--backend', 'native', '--no-plugins', '-o', $stage) 300 | Out-Null
-            } finally { Pop-Location }
-            $built = [IO.Path]::Combine($stage, (Get-BeExecutableName 'blackengine'))
-            if (![IO.File]::Exists($built)) { throw "$Kind inspector build produced no executable" }
-            if (![IO.Directory]::Exists($binDir)) { [void][IO.Directory]::CreateDirectory($binDir) }
-            $dirItem = Get-Item -LiteralPath $binDir -Force
-            if (!$dirItem.PSIsContainer -or ($dirItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid inspector tool cache' }
-            $tmp = $bin + '.tmp-' + [guid]::NewGuid().ToString('N')
-            try { [IO.File]::Copy($built, $tmp, $true); [IO.File]::Move($tmp, $bin, $true) }
-            finally { if ([IO.File]::Exists($tmp)) { try { [IO.File]::Delete($tmp) } catch { } } }
-        } finally { Close-BeRunCache $lease }
-    }
-    return $bin
+    $built = Invoke-BeBuildBin -Wang (Get-Wang) -Entry (Join-Path $Engine $entry) -OutDir $binDir `
+        -ExtraArgs @('--backend', 'native', '--no-plugins') -TimeoutSeconds 300 -Root $Engine
+    return $built.Exe.FullName
 }
 function Invoke-Inspect([string]$Kind, [string]$Path) {
     $tool = Get-InspectTool (Split-Path -Parent $PSScriptRoot) $Kind

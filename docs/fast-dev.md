@@ -24,3 +24,7 @@ pwsh -NoProfile -File ./tools/be.ps1 unit tab_strip:drag_scroll docktree:group_m
 检查本次差异、验证相关改动并提交后，在用户已授权时运行 `pwsh -NoProfile -File ./tools/be.ps1 push`。要求工作区干净。再次核验远端并同步，只推本地已提交的 main 到远端 main，回读 GitHub 默认分支、私有状态和提交 SHA。若网络中断，先回读远端再决定是否重试。
 
 同步规则的离线测试见 `scripts/sync-main.test.ps1`。选例、依赖复制、基准图和空筛选的回归见 `scripts/test-focused.test.ps1`。
+
+## 原生增量构建
+
+`be build` 与 `scripts/build.ps1` 默认走内容寻址增量安全缓存，不再依赖 Kiri 或历史备份。编译器/源码/参数/依赖图任一变化才重编；命中前校验产物 SHA-256，损坏或陈旧条目自动重编，缓存有界（48 项 / 1 GiB）LRU 清理。`be build -Force` 强制重编，`-NoCache` 绕过缓存；细节与实测见 [原生本机构建与增量安全缓存](native-build.md)。

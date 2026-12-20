@@ -6,11 +6,9 @@ Set-StrictMode -Version Latest
 . "$PSScriptRoot/lz4-fixtures.ps1"
 $root = Split-Path -Parent $PSScriptRoot
 $wang = Get-Wang
-$out = Join-Path $root 'build/lz4-tool-host/blackengine'
-if ($IsWindows) { $out += '.exe' }
-$env:WANG_BUILD_JOBS = $env:WANG_BUILD_JOBS
-& $wang build-bin (Join-Path $root 'src/tools/Lz4Codec.wang') --no-plugins -o (Split-Path -Parent $out) | Out-Host
-if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $out -PathType Leaf)) { throw 'Failed to build Lz4Codec' }
+$build = Invoke-BeBuildBin -Wang $wang -Entry (Join-Path $root 'src/tools/Lz4Codec.wang') `
+    -OutDir (Join-Path $root 'build/lz4-tool-host') -ExtraArgs @('--backend','native','--no-plugins') -Root $root
+$out = $build.Exe.FullName
 $fx = New-Lz4Fixture $root
 $compress = @(& $out compress $fx.InputRel $fx.PackedRel 2>&1) -join "`n"
 if ($LASTEXITCODE -ne 0) { throw "LZ4 compress failed: $compress" }

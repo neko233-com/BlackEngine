@@ -63,10 +63,10 @@ try {
         # A native build error must never cause another entry to change backend.
         $backend = $e.Backend ?? 'native'
         "  $($e.Src) backend=$backend"
-        Invoke-BeProcess $wang @('build-bin', $src, '--backend', $backend, '--no-plugins', '-o', $out) 600 |
-            ForEach-Object { "  $_" }
-        $exe = Get-ChildItem -LiteralPath $out -Filter *.exe | Select-Object -First 1
-        if (-not $exe) { throw "no exe produced for $($e.Src)" }
+        $build = Invoke-BeBuildBin -Wang $wang -Entry $src -OutDir $out -Root $root `
+            -ExtraArgs @('--backend', $backend, '--no-plugins') -TimeoutSeconds 600
+        $build.Lines | ForEach-Object { "  $_" }
+        $exe = $build.Exe
         Copy-Item -LiteralPath $exe.FullName -Destination (Join-Path $stage $e.Exe)
         "  built $($e.Exe)"
     }

@@ -5,10 +5,9 @@ Set-StrictMode -Version Latest
 . "$PSScriptRoot/wang.ps1"
 $root = Split-Path -Parent $PSScriptRoot
 $wang = Get-Wang
-$out = Join-Path $root 'build/save-codec-host/blackengine'
-if ($IsWindows) { $out += '.exe' }
-& $wang build-bin (Join-Path $root 'src/tools/SaveCodec.wang') --no-plugins -o (Split-Path -Parent $out) | Out-Host
-if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $out -PathType Leaf)) { throw 'Failed to build SaveCodec' }
+$build = Invoke-BeBuildBin -Wang $wang -Entry (Join-Path $root 'src/tools/SaveCodec.wang') `
+    -OutDir (Join-Path $root 'build/save-codec-host') -ExtraArgs @('--backend','native','--no-plugins') -Root $root
+$out = $build.Exe.FullName
 $dir = Join-Path $root 'build/save-codec-fixture'
 if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
 [void][IO.Directory]::CreateDirectory($dir)

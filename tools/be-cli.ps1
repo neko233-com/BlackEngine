@@ -70,7 +70,12 @@ switch ($cmd) {
         Write-Output '  wechat / douyin: tools/mini-game.ps1 -Platform wechat|douyin -Project <path> (local demo2d gameplay export, no active emitters; docs/mini-games.md)'
     }
     'check' { Invoke-Wang @('check', 'src/main.wang') }
-    'build' { Invoke-Wang (@('build-bin', (Join-Path $root 'src/main.wang'), '--backend','native','--no-plugins', '-o', 'build/be-cli') + $rest) }
+    'build' {
+        $b = Invoke-BeBuildBin -Wang (Get-Wang) -Entry (Join-Path $root 'src/main.wang') -OutDir (Join-Path $root 'build/be-cli') `
+            -ExtraArgs (@('--backend','native','--no-plugins') + $rest) -Root $root
+        $b.Lines | ForEach-Object { Write-Output $_ }
+        Write-Output "ok: $($b.Exe.FullName)  $([math]::Round($b.Bytes / 1MB, 2)) MB  $(if ($b.Cached) { 'cached' } else { 'compiled' })  $($b.ElapsedMs) ms"
+    }
     'test' { & "$root/scripts/test.ps1" }
     'render' { Invoke-Wang (@('run', 'src/DemoCube.wang') + $rest) }
     'shots' { Invoke-Wang @('run', 'src/main.wang', '--', 'shots') }

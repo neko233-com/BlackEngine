@@ -195,7 +195,26 @@ switch ($Command.ToLower()) {
         try { Invoke-BeProcess (Get-Wang) @('run','src/tools/VerifyShots.wang') 60 }
         finally { Pop-Location }
     }
-    "build" { & (Join-Path $scripts "build.ps1") }
+    "build" {
+        $opts = @{}
+        $i = 0
+        while ($i -lt $Rest.Count) {
+            $token = $Rest[$i]
+            switch -Regex ($token) {
+                '^(?i)-(Quiet|Force|NoCache)$' { $opts[$Matches[1]] = $true; $i++ }
+                '^(?i)-(Entry|Output)$' {
+                    if ($i + 1 -ge $Rest.Count) { throw "Missing value for $token" }
+                    $name = if ($Matches[1] -ieq 'Output') { 'Out' } else { $Matches[1] }; $opts[$name] = $Rest[$i + 1]; $i += 2
+                }
+                '^(?i)-TimeoutSeconds$' {
+                    if ($i + 1 -ge $Rest.Count) { throw 'Missing value for -TimeoutSeconds' }
+                    $opts['TimeoutSeconds'] = [int]$Rest[$i + 1]; $i += 2
+                }
+                default { throw "Unknown be build option: $token" }
+            }
+        }
+        & (Join-Path $scripts "build.ps1") @opts
+    }
     "push" {
         if ($Rest.Count) { throw 'Usage: be push' }
         & "$scripts/push-main.ps1"

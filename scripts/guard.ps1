@@ -373,3 +373,5 @@ function Invoke-BeProcess {
         }
     }
 }
+
+. (Join-Path $PSScriptRoot 'build-cache.ps1')
