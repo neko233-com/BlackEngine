@@ -47,7 +47,7 @@
 
 - 模板顺序决定新增顺序；无墙钟、无随机源。
 - 同一模板重复 apply 是幂等的（第二次 `modified = 0`）。
-- 测试：`tests/Prefab.test.wang` 5/5，解释器 + native AOT。
+- 测试：`tests/Prefab.test.wang` 13/13，解释器 + native AOT。
 
 ## 7. 已验收 / 未做
 
@@ -58,11 +58,11 @@
 | 新增 / 删除对账 | done | `apply_adds_and_removes` |
 | 图片资源替换（引用计数） | done | `asset_swap_goes_through_the_manager` |
 | YAML 源编辑 -> 活实例热更 | done | `yaml_edit_hot_reloads_live_instances` |
-| native AOT | done | `--native` 5/5 |
+| native AOT | done | `--native` 13/13 |
 | 嵌套 Prefab 展开 / 子模板热更 / 删除 | done | `nested_prefab_expands_with_namespaced_keys`、`nested_child_edit_hot_reloads`、`nested_child_removal_despawns` |
 | 单实例 override（位置/旋转/缩放/albedo/可见） | done | `override_wins_over_template_then_clears`、`override_is_dropped_with_its_entity` |
 | 编辑器 UI 接入 Prefab 面板 | planned | 目前是库 + 测试 |
-| YAML 持久化 asset 字段 | planned | asset 目前由 API 设置，YAML 不承载 |
+| YAML 持久化 asset 字段 | done | `yaml_asset_round_trips_escaped_path`（转义往返无损、空值不输出 asset 行、长度越界容错）、`yaml_asset_drives_prefab_instantiate_and_swap`（实例化引用计数、swap 旧 refs=0/新 refs=1、重复 apply 幂等） |
 
 ## 8. 边界
 
