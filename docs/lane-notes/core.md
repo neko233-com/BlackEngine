@@ -8,6 +8,7 @@
 - `src/core/Bmath.wang` — Vec2/Vec3/Vec4/Quat/Mat4/Rect 与标量、矩阵函数。
 - `src/core/Scene.wang` — Transform/Mesh/Material/Light/Camera/Entity/Scene 与程序化网格。
 - `tests/CoreMath.test.wang` — 8 个数学用例。
+- `tests/QuatMath.test.wang` — 12 个四元数用例。
 - `tests/CoreScene.test.wang` — 5 个场景/网格用例。
 
 ## 验证记录（本机实跑）
@@ -29,6 +30,19 @@ result: 37 passed, 0 skipped, 0 failed, 37 total
 
 `cargo test -p wang-core` 全量通过（lib 17 + language 52 + 其余集成测试），检查器改动无回归。
 
+### 四元数补充验证（本机实跑，VM + native AOT）
+
+```bash
+$w check src/core/Bmath.wang
+# ok: 1 module(s), 43 function(s), 6 struct(s)
+$w test tests/QuatMath.test.wang --quiet
+# result: 12 passed, 0 skipped, 0 failed, 12 total
+$w test tests/QuatMath.test.wang --native --quiet
+# native: 12 passed, 0 failed, 0 unsupported, 1 file(s)
+```
+
+既有 `tests/CoreMath.test.wang` 回归：VM 8 passed；native 8 passed, 0 unsupported。
+
 ## 数学约定（下游车道必须遵守）
 
 - **Mat4 列主序**：`m` 为 16 元素 `List<float64>`，索引 `col * 4 + row`，col/row 均 ∈ [0, 3]。
@@ -46,7 +60,7 @@ result: 37 passed, 0 skipped, 0 failed, 37 total
 - `Vec2 { x, y }` — 二维向量。
 - `Vec3 { x, y, z }` — 三维向量，数学层主力类型。
 - `Vec4 { x, y, z, w }` — 齐次向量，矩阵点变换返回类型。
-- `Quat { x, y, z, w }` — 四元数骨架（运算见未做项）。
+- `Quat { x, y, z, w }` — 四元数，右手系、列向量；运算见下「四元数」清单。
 - `Mat4 { m: List<float64> }` — 4×4 列主序矩阵，16 元素。
 - `Rect { x, y, w, h }` — 二维矩形，供 UI/碰撞复用。
 
@@ -87,6 +101,22 @@ result: 37 passed, 0 skipped, 0 failed, 37 total
 - `mat4_point(m, p)` — 点变换，保留 w 供透视除法。
 - `mat4_dir(m, p)` — 方向变换（忽略平移列，w = 0）。
 
+### 四元数
+
+- `QuatIdentity()` — 单位四元数 (0, 0, 0, 1)。
+- `QuatFromAxisAngle(axis, angle_rad)` — 轴角；内部单位化轴，零轴返回单位四元数。
+- `QuatFromEuler(e)` — Euler Z-Y-X，`q = qz · qy · qx`，弧度；与 `mat4_trs` 同一顺序。
+- `QuatMul(a, b)` — 四元数积 `a · b`；列向量下 b 先作用于向量，再由 a 作用。
+- `QuatConj(q)` — 共轭。
+- `QuatLen(q)` — 模长。
+- `QuatDot(a, b)` — 点积。
+- `QuatNorm(q)` — 单位化；近零（len² < 1e-12）回退单位四元数，不产生 NaN。
+- `QuatInverse(q)` — 逆（共轭 / len²）；近零回退单位四元数，与 `QuatNorm` 同一安全规则。
+- `QuatRotateVec(q, v)` — 旋转向量；调用方应传入单位四元数。
+- `QuatToMat4(q)` — 纯旋转 4×4，列主序，布局对齐 `mat4_rotate_x/y/z`。
+- `Mat4ToQuat(m)` — 取矩阵旋转部分；平移列/缩放忽略，输入假定为正交旋转阵。
+- `QuatSlerp(a, b, t)` — 最短弧球面插值；t 夹取到 [0, 1]；近平行退化为归一化线性插值；q 与 -q 视为同一朝向，反平行情形解析为 a。
+
 ## Scene.wang — 已实现清单
 
 ### 结构体
@@ -123,10 +153,11 @@ result: 37 passed, 0 skipped, 0 failed, 37 total
 - 零向量单位化返回零，不产生 NaN；非零向量 (3,4,0) → (0.6,0.8)。
 - 网格索引全部落在顶点范围内；每三角形 `cross(e1,e2)` 与存储法线同向（CCW）；法线长度为 1。
 - 默认值与场景装配：相机 fov、投影光、纯色材质、实体可见性、场景追加计数。
+- 四元数：单位元中性；乘法结合律；绕 X/Y/Z 90° 旋转向量与 `mat4_rotate_x/y/z` 矩阵逐元素对齐；Euler 与 `mat4_trs` 旋转部分一致；归一化后模长为 1、零/近零回退单位；取逆复合回到单位、向量旋转可还原；slerp 端点/中点（π/4 绕 Z）/反平行；Mat4↔Quat 旋转往返；零长度逆与零轴角安全。
 
 ## 未做 / 受限项
 
-- **[planned] 四元数运算**：`Quat` 类骨架已预留，未实现四元数乘法、归一化、slerp、与矩阵互转；当前旋转路径为 Euler → Mat4。需要时由本车道补，签名不动。
+- **[done] 四元数运算**：`Quat` 乘法、共轭、归一化、点积、逆、向量旋转、矩阵互转、slerp 已在 `Bmath.wang` 实现（见上「四元数」清单）；Euler ↔ Quat ↔ Mat4 旋转路径互通。
 - **[planned] 网格扩展通道**：切线/副切线、骨骼权重与关节索引、形变目标（morph target）、LOD 与 16-bit 索引压缩，均未实现。
 - **[planned] 网格序列化**：Mesh 尚不支持存盘/读盘；JSON 装载由 editor 车道 `scene_io` 对接。
 - **[planned] 变换层级**：当前 `Transform` 为本地扁平变换，未实现父子层级与世界矩阵递推；世界矩阵组装留给 render 车道。

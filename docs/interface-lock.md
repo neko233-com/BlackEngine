@@ -118,9 +118,26 @@ pub fn mat4_look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4
 pub fn mat4_trs(pos: Vec3, rot_euler: Vec3, scale: Vec3) -> Mat4
 pub fn mat4_point(m: Mat4, p: Vec3) -> Vec4      // transform, w kept for perspective divide
 pub fn mat4_dir(m: Mat4, p: Vec3) -> Vec3
+
+// Quat — (x, y, z, w), right-handed, column vectors; QuatMul(a, b) = a · b,
+// so b rotates the vector first, then a. Code uses PascalCase naming.
+pub fn QuatIdentity() -> Quat
+pub fn QuatFromAxisAngle(axis: Vec3, angle_rad: float64) -> Quat   // axis normalized; zero axis -> identity
+pub fn QuatFromEuler(e: Vec3) -> Quat                              // Z-Y-X, q = qz · qy · qx, radians; matches Mat4Trs
+pub fn QuatMul(a: Quat, b: Quat) -> Quat
+pub fn QuatConj(q: Quat) -> Quat
+pub fn QuatLen(q: Quat) -> float64
+pub fn QuatDot(a: Quat, b: Quat) -> float64
+pub fn QuatNorm(q: Quat) -> Quat                                   // near-zero (len² < 1e-12) -> identity, no NaN
+pub fn QuatInverse(q: Quat) -> Quat                                // near-zero -> identity (same safety rule as QuatNorm)
+pub fn QuatRotateVec(q: Quat, v: Vec3) -> Vec3                     // expects a normalized quaternion
+pub fn QuatToMat4(q: Quat) -> Mat4                                 // rotation-only, column-major
+pub fn Mat4ToQuat(m: Mat4) -> Quat                                 // rotation part only; translation/scale ignored
+pub fn QuatSlerp(a: Quat, b: Quat, t: float64) -> Quat             // shortest arc; t clamped to [0, 1]; near-parallel -> nlerp
 ```
 
 `Mat4.m` is column-major so `mat4_mul(a, b)` matches `a * b` in the usual math sense.
+`QuatFromEuler` uses the same Z-Y-X order as `mat4_trs`: `R = Rz · Ry · Rx` on column vectors.
 
 ### 4.2 `core/Scene.wang`
 
