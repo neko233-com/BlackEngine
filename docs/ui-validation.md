@@ -12,7 +12,7 @@ PNG 仅落 `build/shots/ui-validation-*.png`。其他源码（含 `VirtualList.w
 | RpgBattleProbe：Button/Image/List/VirtualList | [implemented] | 同上，hp/mp/turn/cooldown/hits 数字 |
 | UiValidationProbe：双帧渲染 + 非黑 + 双跑 hash | [implemented] | 同上，双跑 hash 逐位相等；native 6/6、解释器 6/6 |
 | PNG 落盘 + 签名校验（解释器） | [implemented] | `wang run src/ui/UiValidationProbe.wang`，两张 PNG 签名/IHDR 校验通过 |
-| PNG 落盘（native AOT） | [blocked] | `image_io.save_png` 调用 `List.Join`，AOT 报 `AOT does not support List.Join yet`。内存帧与 hash 在 native 下全绿 |
+| PNG 落盘（native AOT） | [implemented] | `ImageIo.SavePng` 改为平衡递归拼接（无 `List.Join`）；`tests/ImageIo.test.wang` VM 2/2、native 2/2，PNG 签名/可重复编码通过；`build/shots/image-io-aot.png` 656 B |
 | 真网络聊天（真实消息源 / 连接） | [planned] | 本探针用显式 seed 的确定性生成器，未接网络 |
 | 真 RPG 资源（真 sprite / 图集 / 音频） | [planned] | 头像与条用纯色 Image 代理，未加载外部资源 |
 | 触摸手势（拖拽/长按/惯性手势） | [planned] / 未验证 | 只实现点击命中与列表惯性步进，无触摸手势实现 |
