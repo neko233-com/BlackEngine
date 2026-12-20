@@ -1,0 +1,131 @@
+// Editor project-library catalog: persists AssetIndex and feeds changed files
+// into ImportQueue. Used by Production --inspect library and by Workspace's
+// live Project browser scan (full-window UI path).
+import "AssetIndex.wang" as index;
+import "ImportQueue.wang" as queue;
+import "AssetIcons.wang" as icons;
+import "Browser.wang" as browser;
+import "Host.wang" as host;
+@Version("1")
+
+pub class Session {
+    ix:index.Index;
+    q:queue.Queue;
+    loaded:bool;
+    persisted:bool;
+    signature:string;
+    added:int64;
+    updated:int64;
+    unchanged:int64;
+    removed:int64;
+    error:string;
+}
+pub fn Create()->Session{
+    return new Session{ix:index.New(),q:queue.Queue(),loaded:false,persisted:false,signature:"",added:0,updated:0,unchanged:0,removed:0,error:""};
+}
+fn Kind(name:string)->string{
+    let k=icons.Kind(name);
+    if(k=="audio"){return "audio";}
+    if(k=="model" || k=="fbx"){return "3d";}
+    if(k=="image" || k=="sprite" || k=="texture" || k=="layers" || k=="vector"){return "2d";}
+    if(k=="animation" || k=="rig"){return "motion";}
+    if(k=="shader" || k=="material"){return "surface";}
+    return "other";
+}
+fn IndexPath(root:string)->string{return root+"/Editor/asset-index.json";}
+fn Load(root:string)->Session{
+    let s=Create();
+    if(root!="" && host.Exists(IndexPath(root))){
+        let blob=host.Binary(IndexPath(root),8388608);
+        if(!Ptr.IsNull(blob.data)){
+            let text=host.DecodeText(blob,true);
+            Ptr.Free(blob.data);
+            if(text!=""){s.ix=index.Decode(text);}
+        }
+    }
+    s.loaded=true;return s;
+}
+fn Persist(s:Session,root:string)->bool{
+    if(root==""){return false;}
+    if(!host.Exists(root+"/Editor")){return false;}
+    var ok=false;
+    if(!host.IsWindows()){
+        ok=host.WriteText(IndexPath(root),index.Encode(s.ix));
+    }else{
+        let binding=Sys.FsSetRoot(root);
+        if(Json.AsBool(Json.Get(binding,"ok"))){
+            let result=Sys.FsWriteTextAtomic("Editor/asset-index.json",index.Encode(s.ix));
+            ok=Json.AsBool(Json.Get(result,"ok"));
+        }
+    }
+    s.persisted=ok;
+    if(!ok){s.error="cannot persist asset index";}
+    return ok;
+}
+pub fn Entry(item:browser.Item)->index.Entry{
+    return new index.Entry{path:item.path,hash:Crypto.Sha256(item.path+"\n"+ToString(item.bytes)+"\n"+ToString(item.stamp)),
+        size:item.bytes,stamp:item.stamp,kind:Kind(item.name)};
+}
+fn Signature(scan:List<index.Entry>)->string{
+    var text="";
+    var i:int32=0;
+    while(i<scan.Len()){
+        let e=scan.Get(i);
+        text=text+e.path+"="+e.hash+"\n";
+        i+=1;
+    }
+    return Crypto.Sha256(text);
+}
+// One incremental catalog pass. EnqueueChanged applies index delta and feeds
+// every scan row to ImportQueue; unchanged completed rows are skipped there.
+pub fn Stage(s:Session,root:string,scan:List<index.Entry>,now:int64)->bool{
+    let sig=Signature(scan);
+    if(s.signature==sig){return false;}
+    let d=index.EnqueueChanged(s.q,s.ix,scan,now,3);
+    s.added=d.added;s.updated=d.updated;s.unchanged=d.unchanged;s.removed=d.removed;
+    s.signature=sig;s.error="";
+    s.persisted=Persist(s,root);
+    return true;
+}
+// Convert a live Browser view into an AssetIndex scan and stage it. This is
+// the Workspace Project-panel path; Production uses FromView too before JSON.
+pub fn FromView(root:string,b:browser.View,now:int64,usePersisted:bool)->Session{
+    var s=Create();
+    if(usePersisted){s=Load(root);}
+    let scan:List<index.Entry> = List.New();
+    var i:int32=0;
+    while(i<b.entries.Len()){
+        let item=b.entries.Get(i);i+=1;
+        if(item.folder || item.path=="" || item.path=="/" || item.path.StartsWith("Editor/")){continue;}
+        scan.Push(Entry(item));
+    }
+    Stage(s,root,scan,now);
+    return s;
+}
+// Stage the current browser rows into an existing live Workspace session.
+pub fn Feed(s:Session,root:string,b:browser.View,now:int64)->bool{
+    let scan:List<index.Entry> = List.New();
+    var i:int32=0;
+    while(i<b.entries.Len()){
+        let item=b.entries.Get(i);i+=1;
+        if(item.folder || item.path=="" || item.path=="/" || item.path.StartsWith("Editor/")){continue;}
+        scan.Push(Entry(item));
+    }
+    return Stage(s,root,scan,now);
+}
+pub fn Pending(s:Session)->int64{
+    return queue.Count(s.q,"pending");
+}
+pub fn Summary(s:Session)->json{
+    let j=Json.Object();
+    Json.Put(j,"entries",Json.FromI64(s.ix.entries.Len() as int64));
+    Json.Put(j,"revision",Json.FromI64(index.Revision(s.ix)));
+    Json.Put(j,"added",Json.FromI64(s.added));
+    Json.Put(j,"updated",Json.FromI64(s.updated));
+    Json.Put(j,"unchanged",Json.FromI64(s.unchanged));
+    Json.Put(j,"removed",Json.FromI64(s.removed));
+    Json.Put(j,"pending",Json.FromI64(Pending(s)));
+    Json.Put(j,"persisted",Json.FromBool(s.persisted));
+    Json.Put(j,"error",Json.FromString(s.error));
+    return j;
+}

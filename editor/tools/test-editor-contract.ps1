@@ -500,18 +500,18 @@ entry = "src/Gui.wang"
         }
         if($Storage -or $LayoutFiles){
             . "$PSScriptRoot/layout-file-cases.ps1"
-            Invoke-BeProcess $Wang @('build-bin','tests/LayoutFile.wang','--backend','native','--no-plugins','-o',"$base/layoutfile") 240
+            Invoke-BeBuildBin -Wang $Wang -Entry 'tests/LayoutFile.wang' -OutDir "$base/layoutfile" -Root $app -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 240
             Invoke-BeLayoutFileCases $base "$base/layoutfile/BlackEngine-Editor$beExeSuffix"
         }
         if($Units){Invoke-ReviewedUnits $app $fileCount}
         if($Mesh){
-            Invoke-BeProcess $Wang @('build-bin','tests/MeshGlb.wang','--backend','native','--no-plugins','-o',"$base/meshcheck") 240
+            Invoke-BeBuildBin -Wang $Wang -Entry 'tests/MeshGlb.wang' -OutDir "$base/meshcheck" -Root $app -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 240
             Invoke-BeProcess "$base/meshcheck/BlackEngine-Editor$beExeSuffix" @() 45
         }
         if($Storage){
-            Invoke-BeProcess $Wang @('build-bin','tests/CanvasStorage.wang','--backend','native','--no-plugins','-o',"$base/canvastest") 240
+            Invoke-BeBuildBin -Wang $Wang -Entry 'tests/CanvasStorage.wang' -OutDir "$base/canvastest" -Root $app -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 240
             Invoke-CanvasStorageCases $base "$base/canvastest/BlackEngine-Editor$beExeSuffix"
-            Invoke-BeProcess $Wang @('build-bin','tests/PanelStorage.wang','--backend','native','--no-plugins','-o',"$base/paneltest") 180
+            Invoke-BeBuildBin -Wang $Wang -Entry 'tests/PanelStorage.wang' -OutDir "$base/paneltest" -Root $app -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 180
             $panelExe="$base/paneltest/BlackEngine-Editor$beExeSuffix"
             $panelRoot="$base/Panel QA 临时工程"
             [void][IO.Directory]::CreateDirectory($panelRoot)
@@ -523,6 +523,7 @@ entry = "src/Gui.wang"
             $inventory=@(Invoke-BeProcess $panelExe @($catalog,'library') 45 | ConvertFrom-Json)
             $report=$inventory[-1]
             if($inventory.Count -ne 2 -or $report.partial -or $report.files.Count -ne 3 -or
+                $report.index.entries -ne 3 -or $report.index.added -ne 3 -or $report.index.pending -lt 1 -or
                 ($report.files | Where-Object kind -eq 'audio').tags -ne '音乐,片头' -or
                 '2d' -notin $report.files.kind -or '3d' -notin $report.files.kind){
                 throw "Incorrect production library: $($report.files | ConvertTo-Json -Compress)"
@@ -553,13 +554,13 @@ entry = "src/Gui.wang"
                     if($case -eq 'hardlink'){[IO.File]::Delete($path)}
                 }
             }
-            Invoke-BeProcess $Wang @('build-bin','tests/LayoutStorage.wang','--backend','native','--no-plugins','-o',"$base/bin") 300
+            Invoke-BeBuildBin -Wang $Wang -Entry 'tests/LayoutStorage.wang' -OutDir "$base/bin" -Root $app -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
             Invoke-BeProcess ([Environment]::ProcessPath) @('-NoProfile','-NonInteractive','-File',"$base/layout_storage.ps1",'-RunCases') 180
         }
         if($WaveBudget){
             [void][IO.Directory]::CreateDirectory("$app/tests/headless")
             Copy-Item -LiteralPath "$fixture/WaveBudget.wang" -Destination "$app/tests/headless"
-            Invoke-BeProcess $Wang @('build-bin','tests/headless/WaveBudget.wang','--backend','native','--no-plugins','-o',"$base/budget") 180
+            Invoke-BeBuildBin -Wang $Wang -Entry 'tests/headless/WaveBudget.wang' -OutDir "$base/budget" -Root $app -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 180
             Invoke-BeProcess "$base/budget/BlackEngine-Editor$beExeSuffix" @() 45
         }
         if(!$Replay){return}
@@ -574,7 +575,7 @@ entry = "src/Gui.wang"
                     Copy-Item -LiteralPath "$base/$name.wang" -Destination "$app/src/$target.wang"
                 }
             }
-            Invoke-BeProcess $Wang @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',"$base/bin") 300
+            Invoke-BeBuildBin -Wang $Wang -Entry 'src/main.wang' -OutDir "$base/bin" -Root $app -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
             if ($reuseLayout -and $replayKey) {
                 try {
                     if ($replayKey -ceq (Get-BeReplayKey $base $Wang) -and (Save-BeReplayCopy $base $replayKey)) {
