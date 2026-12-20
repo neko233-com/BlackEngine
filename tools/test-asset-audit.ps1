@@ -142,16 +142,13 @@ try{
     foreach($path in $originals.Keys){
         if((Get-TestDigest "$game/$path") -cne $originals[$path]){throw "Modified project input: $path"}
     }
-    Push-Location -LiteralPath $package
-    try{
-        $null=Invoke-BeProcess $wang @('build-bin','examples/Inspect.wang','--backend','native','--no-plugins','-o',"$work/bin") 180 -SlotWaitSeconds 30
-    } finally {Pop-Location}
+    $build = Invoke-BeBuildBin -Wang $wang -Entry (Join-Path $package 'examples/Inspect.wang') -OutDir "$work/bin" `
+        -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 180 -SlotWaitSeconds 30 -Root $package
     Push-Location -LiteralPath $stage
     try{
         $arguments=@('cn','shop')+$sources
         $vm=Invoke-BeProcess $wang (@('run',"$package/examples/Inspect.wang",'--')+$arguments) 120 -SlotWaitSeconds 30
-        $nativeExe=Get-BeExecutableName 'blackengine-asset-audit'
-        $native=Invoke-BeProcess "$work/bin/$nativeExe" $arguments 60 -SlotWaitSeconds 30
+        $native=Invoke-BeProcess $build.Exe.FullName $arguments 60 -SlotWaitSeconds 30
         if($native -cne $vm -or $native -cne "verified $($sources.Count) of $($sources.Count) assets, $total bytes"){throw "Reader mismatch: $vm / $native"}
     } finally {Pop-Location}
     [ordered]@{audit='ok';mapped=$result.count;graph=$selected.Audit.replaced;rejections=$rejections.Count;

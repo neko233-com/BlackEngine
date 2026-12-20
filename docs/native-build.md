@@ -54,3 +54,6 @@ $r = Invoke-BeBuildBin -Wang (Get-Wang) -Entry (Join-Path $root 'src/tools/Tool.
 - 原生当前目录编译：冷编译 7.57 s；独立进程缓存命中 352–375 ms（key 256–278 ms + publish 66 ms），约 21x。
 - 同进程回归命中 90 ms；`scripts/test-build-cache.ps1` 通过（firstMs 6785 / hitMs 90）。
 - 缓存根默认 `<root>/build/.be-build-cache`；`Invoke-BeBuildBin -CacheRoot <dir>` 可隔离测试缓存。
+
+- `Invoke-BeBuildBin` 自动识别 `build-bin` 实际输出名（不再固定 `blackengine`），缓存清单记录 exe 名；新增 `-SlotWaitSeconds` 透传编译槽等待。
+- 已接入更多验证脚本：`test-scene-matrix.ps1`、`test-shader2d.ps1`、`test-ui-presets.ps1`、`test-vfx-render.ps1`、`test-audio-monitor.ps1`、`test-asset-audit.ps1`。

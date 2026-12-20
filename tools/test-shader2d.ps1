@@ -65,8 +65,9 @@ try {
     # (valid shader, broken vertex, broken fragment, varying type mismatch).
     Set-Location $diagnose
     $diagOut="$out/diag"
-    $null=Invoke-BeProcess $wang @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',$diagOut) 300 -SlotWaitSeconds 30
-    $diagExe="$diagOut/$(Get-BeExecutableName 'Shader2dDiagnose')"
+    $diagBuild = Invoke-BeBuildBin -Wang $wang -Entry (Join-Path (Get-Location).Path 'src/main.wang') -OutDir $diagOut `
+        -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300 -SlotWaitSeconds 30 -Root (Get-Location).Path
+    $diagExe=$diagBuild.Exe.FullName
     $diagLint=@(Invoke-BeProcess $diagExe @('lint') 60 -SlotWaitSeconds 30) -join "`n"
     if(!($diagLint -match 'lint ok=true errors=0 warnings=0')){throw "AOT diagnose lint failed: $diagLint"}
     $diagProbe=@(Invoke-BeProcess $diagExe @('probe') 90 -SlotWaitSeconds 30) -join "`n"
@@ -74,8 +75,9 @@ try {
         if(!($diagProbe -match [regex]::Escape($needle))){throw "Diagnose probe missing '$needle': $diagProbe"}
     }
     Set-Location $gallery
-    $null=Invoke-BeProcess $wang @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',$out) 300 -SlotWaitSeconds 30
-    $log=Invoke-BeProcess "$out/$(Get-BeExecutableName 'ShaderGallery')" @("$root/assets/sprites.png","$out/probe.bmp","$out/gallery.bmp","$Outline","$Flash","$Dissolve") 90 -SlotWaitSeconds 30
+    $galleryBuild = Invoke-BeBuildBin -Wang $wang -Entry (Join-Path (Get-Location).Path 'src/main.wang') -OutDir $out `
+        -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300 -SlotWaitSeconds 30 -Root (Get-Location).Path
+    $log=Invoke-BeProcess $galleryBuild.Exe.FullName @("$root/assets/sprites.png","$out/probe.bmp","$out/gallery.bmp","$Outline","$Flash","$Dissolve") 90 -SlotWaitSeconds 30
     $renderer=(@($log) -match '^wang-gui OpenGL: ' -join '') -replace '^wang-gui OpenGL: ',''
     if(!$renderer){throw 'Missing OpenGL renderer identity'}
     $probe=Read-BeBmpInfo "$out/probe.bmp"

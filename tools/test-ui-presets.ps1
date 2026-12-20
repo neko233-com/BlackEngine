@@ -22,10 +22,11 @@ try {
         if (($native -join "`n") -notmatch "native: $passed passed") {throw 'Native test count mismatch'}
         foreach ($example in 'Generate','Preview') {
             $out = Join-Path $run.FullName $example
-            $null = Invoke-PresetTool $wang @('build-bin',"examples/$example.wang",'--backend','native','--no-plugins','-o',$out) 180
+            $build = Invoke-BeBuildBin -Wang $wang -Entry (Join-Path $root "examples/$example.wang") -OutDir $out `
+                -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 180 -SlotWaitSeconds 30 -Root $root
             Push-Location -LiteralPath $out
             try {
-                $result = Invoke-PresetTool "$out/$(Get-BeExecutableName 'blackengine-ui-presets')" @() 90
+                $result = Invoke-PresetTool $build.Exe.FullName @() 90
                 if ($example -eq 'Generate') {
                     foreach ($file in 'art/items.png','art/terrain.png','audio/select.wav') {
                         $expected = Get-FileHash -LiteralPath "$root/assets/$file" -Algorithm SHA256

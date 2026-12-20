@@ -60,14 +60,15 @@ try {
     if (!$guiRoot -or !(Test-BeWangGuiHostBackend -GuiRoot $guiRoot -Platform $hostPlatform)) { throw "-Gpu needs a wang-gui host backend on $hostPlatform" }
     $out = [IO.Directory]::CreateDirectory("$root/build/vfx-render/$([guid]::NewGuid().ToString('N'))").FullName
     Set-Location tests/vfx-render/demo
-    try { Invoke-BeProcess $wang @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',$out) 600 }
-    catch { throw "VfxDemo native build failed: $_" }
+    try {
+        $build = Invoke-BeBuildBin -Wang $wang -Entry (Join-Path (Get-Location).Path 'src/main.wang') -OutDir $out `
+            -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 600 -Root (Get-Location).Path
+    } catch { throw "VfxDemo native build failed: $_" }
     Set-Location $out
     $old = $env:BE_VFX_PROBE
     try {
         $env:BE_VFX_PROBE = '1'
-        $exe=Get-BeExecutableName 'VfxDemo'
-        try { Invoke-BeProcess "$out/$exe" @() 120 | Tee-Object "$out/draw.log" }
+        try { Invoke-BeProcess $build.Exe.FullName @() 120 | Tee-Object "$out/draw.log" }
         catch { throw "VfxDemo probe failed: $_" }
     } finally { $env:BE_VFX_PROBE = $old }
     $frames = [ordered]@{}

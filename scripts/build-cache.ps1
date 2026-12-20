@@ -7,8 +7,10 @@
 #   - compile happens in a private stage dir and publishes atomically;
 #   - no historical backups: stale keys are pruned by a small bounded LRU.
 
-function Get-BeSha256File([string]$Path) {
-    $sha = [Security.Cryptography.SHA256]::Create()
+function Get-BeSha256File([string]$Path, $Hasher = $null) {
+    $own = $null
+    $sha = $Hasher
+    if (!$sha) { $own = [Security.Cryptography.SHA256]::Create(); $sha = $own }
     try {
         $info = [IO.FileInfo]::new($Path)
         if ($info.Length -le 4194304) {
@@ -18,7 +20,7 @@ function Get-BeSha256File([string]$Path) {
         try {
             return [Convert]::ToHexString($sha.ComputeHash($stream)).ToLowerInvariant()
         } finally { $stream.Dispose() }
-    } finally { $sha.Dispose() }
+    } finally { if ($own) { $own.Dispose() } }
 }
 
 function Get-BeSha256Text([string]$Text) {
@@ -136,20 +138,23 @@ function Get-BeIndexedBuildKey {
         $rootPrefix = $Root.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
         $parts = [Collections.Generic.List[string]]::new()
         foreach ($p in $CommonParts) { $parts.Add($p) }
-        for ($i = 3; $i -lt $lines.Length; $i++) {
-            $line = $lines[$i]
-            $tab = $line.IndexOf("`t")
-            if ($tab -le 0) { return $null }
-            $rel = $line.Substring(0, $tab)
-            $want = $line.Substring($tab + 1)
-            if ([IO.Path]::IsPathRooted($rel)) { return $null }
-            $full = [IO.Path]::GetFullPath($rel, $Root)
-            if (!$full.StartsWith($rootPrefix, [StringComparison]::Ordinal)) { return $null }
-            if (![IO.File]::Exists($full)) { return $null }
-            $sha = Get-BeSha256File $full
-            if ($sha -cne $want) { return $null }
-            $parts.Add('module=' + $rel + ':' + $sha)
-        }
+        $hasher = [Security.Cryptography.SHA256]::Create()
+        try {
+            for ($i = 3; $i -lt $lines.Length; $i++) {
+                $line = $lines[$i]
+                $tab = $line.IndexOf("`t")
+                if ($tab -le 0) { return $null }
+                $rel = $line.Substring(0, $tab)
+                $want = $line.Substring($tab + 1)
+                if ([IO.Path]::IsPathRooted($rel)) { return $null }
+                $full = [IO.Path]::GetFullPath($rel, $Root)
+                if (!$full.StartsWith($rootPrefix, [StringComparison]::Ordinal)) { return $null }
+                if (![IO.File]::Exists($full)) { return $null }
+                $sha = Get-BeSha256File $full $hasher
+                if ($sha -cne $want) { return $null }
+                $parts.Add('module=' + $rel + ':' + $sha)
+            }
+        } finally { $hasher.Dispose() }
         $key = Get-BeSha256Text ($parts -join "`n")
         if ($key -cne $expectedKey) { return $null }
         return $key
@@ -208,19 +213,21 @@ function Read-BeBuildManifest([string]$Path) {
     } catch { return $null }
 }
 
-function Test-BeCachedBuild([string]$CacheRoot, [string]$Key, [string]$ExeName) {
+function Test-BeCachedBuild([string]$CacheRoot, [string]$Key, [string]$ExeName = '') {
     $entryDir = Join-Path $CacheRoot "entries/$Key"
     if (![IO.Directory]::Exists($entryDir)) { return $null }
     Test-BeCachePath $entryDir
-    $exePath = Join-Path $entryDir $ExeName
     $manifest = Read-BeBuildManifest (Join-Path $entryDir 'manifest.tsv')
-    if (!$manifest -or $manifest.exe -cne $ExeName -or !$manifest.key) { return $null }
+    if (!$manifest -or !$manifest.key) { return $null }
+    if ($manifest.exe -notmatch '^[A-Za-z0-9._-]+$') { return $null }
+    if ($ExeName -and $manifest.exe -cne $ExeName) { return $null }
+    $exePath = Join-Path $entryDir $manifest.exe
     if (![IO.File]::Exists($exePath)) { return $null }
     $info = [IO.FileInfo]::new($exePath)
     if (($info.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $info.Length -ne $manifest.bytes) { return $null }
     $sha = Get-BeSha256File $exePath
     if ($sha -cne $manifest.sha256) { return $null }
-    return [pscustomobject]@{ Exe = $exePath; Sha256 = $sha; Bytes = $info.Length; Manifest = $manifest }
+    return [pscustomobject]@{ Exe = $exePath; ExeName = $manifest.exe; Sha256 = $sha; Bytes = $info.Length; Manifest = $manifest }
 }
 
 function Publish-BeBuildFile([string]$Source, [string]$Destination) {
@@ -313,6 +320,7 @@ function Invoke-BeBuildBin {
         [Parameter(Mandatory)][string]$OutDir,
         [string[]]$ExtraArgs = @(),
         [ValidateRange(1, 86400)][int]$TimeoutSeconds = 600,
+        [ValidateRange(0, 30)][int]$SlotWaitSeconds = 0,
         [string]$Root = '',
         [string]$CacheRoot = '',
         [switch]$Force,
@@ -324,7 +332,7 @@ function Invoke-BeBuildBin {
     if (!$entryPath) { $entryPath = Resolve-BeRegularFile $Entry $projectRoot }
     if (!$entryPath) { throw "Build entry not found: $Entry" }
     $outAbs = if ([IO.Path]::IsPathRooted($OutDir)) { [IO.Path]::GetFullPath($OutDir) } else { [IO.Path]::GetFullPath($OutDir, $PWD.Path) }
-    $exeName = Get-BeExecutableName 'blackengine'
+    $exeName = ''
     $overrideCacheRoot = $CacheRoot
     $cacheRoot = $null
     $key = $null
@@ -363,9 +371,10 @@ function Invoke-BeBuildBin {
             }
             if (!$Force) {
                 $t1 = [Diagnostics.Stopwatch]::StartNew()
-                $cached = Test-BeCachedBuild -CacheRoot $cacheRoot -Key $key -ExeName $exeName
+                $cached = Test-BeCachedBuild -CacheRoot $cacheRoot -Key $key
                 $t1.Stop(); $publishMs = [int]$t1.ElapsedMilliseconds
                 if ($cached) {
+                    $exeName = $cached.ExeName
                     $t2 = [Diagnostics.Stopwatch]::StartNew()
                     $dest = Publish-BeBuildFile $cached.Exe (Join-Path $outAbs $exeName)
                     $t2.Stop(); $publishMs += [int]$t2.ElapsedMilliseconds
@@ -389,7 +398,7 @@ function Invoke-BeBuildBin {
         $lines = [Collections.Generic.List[string]]::new()
         $tCompile = [Diagnostics.Stopwatch]::StartNew()
         try {
-            Invoke-BeProcess -FilePath $Wang -ArgumentList $args -TimeoutSeconds $TimeoutSeconds | ForEach-Object {
+            Invoke-BeProcess -FilePath $Wang -ArgumentList $args -TimeoutSeconds $TimeoutSeconds -SlotWaitSeconds $SlotWaitSeconds | ForEach-Object {
                 $lines.Add([string]$_)
             }
         } catch {
@@ -397,9 +406,9 @@ function Invoke-BeBuildBin {
             throw
         }
         $tCompile.Stop(); $compileMs = [int]$tCompile.ElapsedMilliseconds
-        $built = Get-BeBuiltExecutable $stageOut 'blackengine'
-        if (!$built) { $built = Get-BeBuiltExecutable $stageOut }
+        $built = Get-BeBuiltExecutable $stageOut
         if (!$built) { throw "build-bin reported success but no executable in $stageOut" }
+        $exeName = $built.Name
         $sha = Get-BeSha256File $built.FullName
         $bytes = $built.Length
         if ($bytes -le 0) { throw 'build-bin produced an empty executable' }
