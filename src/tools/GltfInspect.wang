@@ -1,0 +1,142 @@
+// Offline glTF 2.0 / GLB inspector built on the official wang-gltf package.
+// Usage: gltf-inspect <input.gltf|input.glb>
+// Prints one deterministic JSON summary; exits non-zero on invalid input,
+// malformed GLB containers, missing external buffers or invalid buffer sizes.
+import os;
+import fs;
+import "../../packages/wang-gltf/src/lib.wang" as gltf;
+@Version("1")
+
+class Loaded {
+    Doc: gltf.Document;
+    Bin: bytes;
+    Container: string;
+}
+
+fn JoinDir(input: string, uri: string) -> string {
+    if (uri.StartsWith("/")) { return uri; }
+    var slash: int32 = -1;
+    var i: int32 = 0;
+    while (i < input.Len()) {
+        if (input.Substr(i, 1) == "/") { slash = i; }
+        i += 1;
+    }
+    if (slash < 0) { return uri; }
+    return input.Substr(0, slash + 1) + uri;
+}
+
+fn Load(input: string) -> Loaded {
+    let bytes = fs.read_byte_buf(input);
+    let isGlb = bytes.Len() >= 4 && bytes[0] == 0x67 && bytes[1] == 0x6c && bytes[2] == 0x54 && bytes[3] == 0x46;
+    if (isGlb) {
+        let glb = gltf.ParseGlb(bytes);
+        if (!glb.Ok) { Panic("Invalid GLB: " + glb.Error); }
+        return new Loaded { Doc: glb.Document, Bin: glb.Bin, Container: "glb" };
+    }
+    let text = fs.read_text(input);
+    let doc = gltf.Parse(text);
+    if (!doc.Ok) { Panic("Invalid glTF: " + doc.Error); }
+    return new Loaded { Doc: doc, Bin: Bytes.New(0), Container: "gltf" };
+}
+
+fn PrimitiveStat(doc: gltf.Document, prim: gltf.Primitive) -> int64 {
+    var count: int64 = 0;
+    if (prim.Indices >= 0) {
+        let ai = prim.Indices;
+        if (ai >= doc.Accessors.Len() as int64) { Panic("Invalid glTF: bad_indices_accessor"); }
+        count = doc.Accessors.Get(ai as int32).Count;
+    } else if (prim.Attributes.Has("POSITION")) {
+        let ai = prim.Attributes.Get("POSITION");
+        if (ai < 0 || ai >= doc.Accessors.Len() as int64) { Panic("Invalid glTF: bad_position_accessor"); }
+        count = doc.Accessors.Get(ai as int32).Count;
+    } else {
+        return 0;
+    }
+    if (count < 0) { Panic("Invalid glTF: bad_accessor_count"); }
+    var mode = prim.Mode;
+    if (mode < 0) { mode = 4; }
+    if (mode == 4) { return count / 3; }
+    if (mode == 5 || mode == 6) {
+        if (count < 3) { return 0; }
+        return count - 2;
+    }
+    if (mode == 1 || mode == 2 || mode == 3) { return count / 2; }
+    return 0;
+}
+
+fn Esc(s: string) -> string {
+    var out = "";
+    var i: int32 = 0;
+    while (i < s.Len()) {
+        let c = s.Substr(i, 1);
+        if (c == "\"") { out = out + "\\\""; }
+        else if (c == "\\") { out = out + "\\\\"; }
+        else { out = out + c; }
+        i += 1;
+    }
+    return out;
+}
+
+fn main() {
+    let args = Os.Args();
+    if (args.Len() < 1) {
+        Panic("Usage: gltf-inspect <input.gltf|input.glb>");
+    }
+    let input = args.Get(0);
+    let loaded = Load(input);
+    let doc = loaded.Doc;
+    let external: List<bytes> = List.New();
+    var bi: int32 = 0;
+    while (bi < doc.Buffers.Len()) {
+        let uri = doc.Buffers.Get(bi).Uri;
+        var data = Bytes.New(0);
+        if (uri != "" && !uri.StartsWith("data:")) {
+            data = fs.read_byte_buf(JoinDir(input, uri));
+        }
+        external.Push(data);
+        bi += 1;
+    }
+    let resolved = gltf.ResolveBuffers(doc, loaded.Bin, external);
+    if (!resolved.Ok) { Panic("Invalid glTF buffers: " + resolved.Error); }
+
+    var primitives: int64 = 0;
+    var vertices: int64 = 0;
+    var triangles: int64 = 0;
+    var mi: int32 = 0;
+    while (mi < doc.Meshes.Len()) {
+        let mesh = doc.Meshes.Get(mi);
+        var pi: int32 = 0;
+        while (pi < mesh.Primitives.Len()) {
+            let prim = mesh.Primitives.Get(pi);
+            primitives += 1;
+            if (prim.Attributes.Has("POSITION")) {
+                let ai = prim.Attributes.Get("POSITION");
+                if (ai < 0 || ai >= doc.Accessors.Len() as int64) { Panic("Invalid glTF: bad_position_accessor"); }
+                vertices += doc.Accessors.Get(ai as int32).Count;
+            }
+            triangles += PrimitiveStat(doc, prim);
+            pi += 1;
+        }
+        mi += 1;
+    }
+    let out = "\{\"format\":\"blackengine.gltf-inspect/1\",\"ok\":true,\"input\":\"" + Esc(input) +
+        "\",\"container\":\"" + loaded.Container +
+        "\",\"version\":\"" + Esc(doc.Version) + "\",\"generator\":\"" + Esc(doc.Generator) +
+        "\",\"scene\":" + ToString(doc.Scene as int64) +
+        ",\"scenes\":" + ToString(doc.Scenes.Len() as int64) +
+        ",\"nodes\":" + ToString(doc.Nodes.Len() as int64) +
+        ",\"meshes\":" + ToString(doc.Meshes.Len() as int64) +
+        ",\"primitives\":" + ToString(primitives) +
+        ",\"vertices\":" + ToString(vertices) +
+        ",\"triangles\":" + ToString(triangles) +
+        ",\"materials\":" + ToString(doc.Materials.Len() as int64) +
+        ",\"textures\":" + ToString(doc.Textures.Len() as int64) +
+        ",\"images\":" + ToString(doc.Images.Len() as int64) +
+        ",\"samplers\":" + ToString(doc.Samplers.Len() as int64) +
+        ",\"animations\":" + ToString(doc.Animations.Len() as int64) +
+        ",\"skins\":" + ToString(doc.Skins.Len() as int64) +
+        ",\"cameras\":" + ToString(doc.Cameras.Len() as int64) +
+        ",\"accessors\":" + ToString(doc.Accessors.Len() as int64) +
+        ",\"buffers\":" + ToString(doc.Buffers.Len() as int64) + "}";
+    Io.Println(out);
+}

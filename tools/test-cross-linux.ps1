@@ -111,6 +111,17 @@ $ktxBytes = [IO.File]::ReadAllBytes($ktxFull)
 $ktxSha = (Get-FileHash -LiteralPath $ktxFull -Algorithm SHA256).Hash.ToLowerInvariant()
 Assert-True ($ktxBytes.Length -eq 152 -and $ktxSha -ceq 'e2ba2882dada8e2d3ac2770935a7e3928f94d36c7ef1c8f9d0d60b949f872a6c') "Wrong Linux KTX: bytes=$($ktxBytes.Length) sha=$ktxSha"
 
+. (Join-Path $PSScriptRoot 'gltf-fixtures.ps1')
+$fx = New-GltfInspectFixtures $root
+$gltfRun = Invoke-Cross @{ Entry = 'src/tools/GltfInspect.wang'; OutDir = 'build/cross-linux/gltf-inspect'; Run = $true; RunArgs = @($fx.Gltf) }
+Assert-True ($gltfRun.ok -and $gltfRun.runExitCode -eq 0) "Linux glTF inspect failed: $($gltfRun | ConvertTo-Json -Compress)"
+Assert-GltfInspectSummary $gltfRun.runOutput 'gltf' 'be-gltf-inspect-test'
+$glbRun = Invoke-Cross @{ Entry = 'src/tools/GltfInspect.wang'; OutDir = 'build/cross-linux/gltf-inspect'; NoBuild = $true; Run = $true; RunArgs = @($fx.Glb) }
+Assert-True ($glbRun.ok -and $glbRun.runExitCode -eq 0) "Linux GLB inspect failed: $($glbRun | ConvertTo-Json -Compress)"
+Assert-GltfInspectSummary $glbRun.runOutput 'glb' 'be-gltf-inspect-glb'
+$badRun = Invoke-Cross @{ Entry = 'src/tools/GltfInspect.wang'; OutDir = 'build/cross-linux/gltf-inspect'; NoBuild = $true; Run = $true; AllowRunFailure = $true; RunArgs = @($fx.Bad) }
+Assert-True ($badRun.runExitCode -ne 0 -and $badRun.runOutput -match 'Invalid glTF') "Linux glTF invalid input accepted: $($badRun | ConvertTo-Json -Compress)"
+
 [ordered]@{
     format = 'blackengine.cross-linux-suite/1'
     ok = $true
@@ -126,4 +137,7 @@ Assert-True ($ktxBytes.Length -eq 152 -and $ktxSha -ceq 'e2ba2882dada8e2d3ac2770
     textureExeBytes = $tex.exeBytes
     textureKtxBytes = $ktxBytes.Length
     textureSha256 = $ktxSha
+    gltfExeBytes = $gltfRun.exeBytes
+    gltfTriangles = 1
+    gltfRejections = 1
 } | ConvertTo-Json -Compress

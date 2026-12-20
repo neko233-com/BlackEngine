@@ -125,3 +125,10 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - 新增 `tools/test-cross-linux.ps1` 和扩充 `tools/test-cross-windows.ps1`：两端全套回归覆盖 smoke、main version、AsepriteImport（86 B PNG、SHA-256 `4ff93496…`、非法帧拒绝且不改写）、AtlasBuild（64×64 三输出哈希与三平台一致）、TexturePack（KTX 152 B、SHA-256 `e2ba2882…`）。Linux 实测：smoke 22,032 B、main 283,256 B、Aseprite 128,544 B、Atlas 210,144 B、Texture 161,016 B；Windows 实测：731,225 / 962,198 / 813,194 / 885,498 / 826,745 B。
 - `scripts/verify-kiri.ps1` 自动发现 `kiri`/`docker` 并接入：`-Scope Windows` 运行 `tools/test-cross-windows.ps1`，`-Scope Linux` 运行 Linux agent stage 与 `tools/test-cross-linux.ps1`；Mac mini 实测两 scope 均 `status=passed`（`build/ci/kiri-windows-verify.json`、`build/ci/kiri-linux-verify.json`）。`AGENTS.md`、`docs/kiri.md` 已更新三宿主构建规则。
 - 下一步优先级与收益：P0 编辑器 `.aseprite` 自动发现/热转换（收益高，资产管线从 CLI 延伸进编辑器日常流）；P1 `wang-gltf` 接入资产导入/导出工具链（收益高，覆盖 3D 模型）；P1 双平台交叉编译 `AudioDeviceProbe`/`MixProbe` 等原生探针或 `BuildPlan` 工具（收益中）；P2 Windows 真机同步新编译器后跑全量 PowerShell 回归（收益中，确认真机与 Kiri/Wine 一致）。
+
+## 2026-12-20 · 官方 wang-gltf 接入资产工具链
+
+- 将官方 `neko233-com/wang-gltf` v0.3.0（tag `9fb5739`）vendoring 到 `packages/wang-gltf`（保留 README/测试），根测试新增 `tests/GltfOfficialPackage.test.wang` 8/8 VM+native 通过；官方包测试 VM 8/8、native 8/8。
+- 新增 `src/tools/GltfInspect.wang`：识别 `.gltf`/`.glb`，解析外部 `.bin`/data URI/GLB BIN 缓冲，输出确定性 `blackengine.gltf-inspect/1` 摘要（scene/node/mesh/primitive/vertex/triangle/material/texture/animation/skin/camera/accessor/buffer 计数）；坏 glTF 明确 `Invalid glTF` 非零退出。
+- 新增 `tools/gltf-fixtures.ps1` 生成外部 `.bin` glTF 与嵌 BIN `.glb` fixture（3 顶点/1 三角形/2 accessors/1 buffer）及坏文件；接入 `tools/test-cross-windows.ps1` 与 `tools/test-cross-linux.ps1`，两端均验证 glTF/GLB 成功与坏文件拒绝。实测产物：Windows PE 810,196 B（0.77 MB）、Linux ELF 143,200 B（0.14 MB）、macOS Mach-O arm64 272,232 B（0.26 MB）三端摘要一致。
+- 下一步优先级与收益：P0 编辑器 `.aseprite` 自动发现/热转换（收益高，资产日常流）；P1 将 `GltfInspect` 接入 `be`/资产 CLI 与 `.meta` 导入管线（收益中高，把摘要/校验前置到导入）；P1 双平台交叉编译更多原生探针/构建工具（收益中）；P2 Windows 真机全量回归（收益中）。

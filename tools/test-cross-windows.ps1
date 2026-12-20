@@ -53,6 +53,23 @@ $export = Invoke-JsonScript $exportTest (Add-Common @{})
 Assert-True ($export.ok -and $export.atlasPngBytes -gt 8 -and $export.textureKtxBytes -eq 152 -and
     $export.textureSha256 -ceq 'e2ba2882dada8e2d3ac2770935a7e3928f94d36c7ef1c8f9d0d60b949f872a6c') "Windows export tools failed: $($export | ConvertTo-Json -Compress)"
 
+. (Join-Path $PSScriptRoot 'gltf-fixtures.ps1')
+$fx = New-GltfInspectFixtures $root
+$gltfRun = Invoke-JsonScript $cross (Add-Common @{
+    Entry = 'src/tools/GltfInspect.wang'; OutDir = 'build/cross-windows/gltf-inspect'; Run = $true; RunArgs = @($fx.Gltf)
+})
+Assert-True ($gltfRun.ok -and $gltfRun.runExitCode -eq 0) "Windows glTF inspect failed: $($gltfRun | ConvertTo-Json -Compress)"
+Assert-GltfInspectSummary $gltfRun.runOutput 'gltf' 'be-gltf-inspect-test'
+$glbRun = Invoke-JsonScript $cross (Add-Common @{
+    Entry = 'src/tools/GltfInspect.wang'; OutDir = 'build/cross-windows/gltf-inspect'; NoBuild = $true; Run = $true; RunArgs = @($fx.Glb)
+})
+Assert-True ($glbRun.ok -and $glbRun.runExitCode -eq 0) "Windows GLB inspect failed: $($glbRun | ConvertTo-Json -Compress)"
+Assert-GltfInspectSummary $glbRun.runOutput 'glb' 'be-gltf-inspect-glb'
+$badRun = Invoke-JsonScript $cross (Add-Common @{
+    Entry = 'src/tools/GltfInspect.wang'; OutDir = 'build/cross-windows/gltf-inspect'; NoBuild = $true; Run = $true; AllowRunFailure = $true; RunArgs = @($fx.Bad)
+})
+Assert-True ($badRun.runExitCode -ne 0 -and $badRun.runOutput -match 'Invalid glTF') "Windows glTF invalid input accepted: $($badRun | ConvertTo-Json -Compress)"
+
 [ordered]@{
     format = 'blackengine.cross-windows-suite/1'
     ok = $true
@@ -69,4 +86,7 @@ Assert-True ($export.ok -and $export.atlasPngBytes -gt 8 -and $export.textureKtx
     textureExeBytes = $export.textureExeBytes
     textureKtxBytes = $export.textureKtxBytes
     textureSha256 = $export.textureSha256
+    gltfExeBytes = $gltfRun.exeBytes
+    gltfTriangles = 1
+    gltfRejections = 1
 } | ConvertTo-Json -Compress
