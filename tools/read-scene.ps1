@@ -1,6 +1,8 @@
 #requires -Version 7.5
 param([Parameter(Mandatory,Position=0)][string]$Scene,[ValidateRange(1,65535)][int]$StateId,
-      [ref]$Dependencies, [switch]$InspectModels, [switch]$InspectActors, [switch]$WorldSpace)
+      [ref]$Dependencies, [switch]$InspectModels, [switch]$InspectActors, [switch]$WorldSpace,
+      [switch]$InspectGltf, [ValidateRange(1,100000000)][long]$GltfMaxVertices = 2000000,
+      [ValidateRange(1,100000000)][long]$GltfMaxTriangles = 4000000)
 $ErrorActionPreference = 'Stop'
 function Check-Number($n, $min, $max) {
     if ($n -isnot [long] -and $n -isnot [double] -or ![double]::IsFinite($n) -or $n -lt $min -or $n -gt $max) {
@@ -276,6 +278,26 @@ foreach ($node in $doc.nodes) {
     $node.color = [Convert]::ToInt32($node.rgb,16)
 }
 if ($hasParentField) { Resolve-SceneParents $doc.nodes }
+if ($InspectGltf) {
+    . "$PSScriptRoot/gltf-tool.ps1"
+    $totalVertices = 0L
+    $totalTriangles = 0L
+    foreach ($modelRel in $models.Keys) {
+        try { $summary = Invoke-GltfInspect $models[$modelRel] }
+        catch { throw "GLB geometry inspect failed: $modelRel`n$($_.Exception.Message)" }
+        if ($summary.vertices -isnot [long] -or $summary.vertices -lt 0 -or $summary.triangles -isnot [long] -or $summary.triangles -lt 0) {
+            throw "Invalid GLB geometry summary: $modelRel"
+        }
+        $totalVertices += $summary.vertices
+        $totalTriangles += $summary.triangles
+        if ($totalVertices -gt $GltfMaxVertices) {
+            throw "GLB geometry budget exceeded: vertices $totalVertices > $GltfMaxVertices"
+        }
+        if ($totalTriangles -gt $GltfMaxTriangles) {
+            throw "GLB geometry budget exceeded: triangles $totalTriangles > $GltfMaxTriangles"
+        }
+    }
+}
 if ($null -ne $Dependencies) { $Dependencies.Value = [string[]]$models.Values }
 if ($InspectActors) {
     $rows = @(foreach ($node in $doc.nodes) {

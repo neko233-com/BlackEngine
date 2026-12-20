@@ -61,6 +61,19 @@ try {
     Assert-Fails { Invoke-Be @('asset', 'gltf', $p, 'assets/models/bad.gltf') } 'Invalid glTF|failed|exit'
     Assert-True (!(Test-Path -LiteralPath "$p/assets/models/bad.gltf.meta")) 'Rejected glTF created a .meta sidecar'
 
+    Copy-Item -LiteralPath "$p/assets/models/tri.glb" -Destination "$p/assets/models/tri2.glb"
+    $sceneHead = '{"format":"be.scene/1","camera":{"eye":[0,0,5],"target":[0,0,0],"fov":60},"sun":{"direction":[0,-1,0],"intensity":1,"ambient":0.2},"nodes":['
+    $node1 = '{"id":1,"name":"Model","mesh":"models/tri.glb","rgb":"FFFFFF","position":[0,0,0],"scale":[1,1,1]}'
+    $node2 = '{"id":2,"name":"Model2","mesh":"models/tri2.glb","rgb":"FFFFFF","position":[2,0,0],"scale":[1,1,1]}'
+    Write-Utf8 "$p/assets/main.scene" ($sceneHead + $node1 + ']}')
+    $null = & "$PSScriptRoot/read-scene.ps1" -Scene "$p/assets/main.scene" -InspectGltf
+    Assert-Fails { & "$PSScriptRoot/read-scene.ps1" -Scene "$p/assets/main.scene" -InspectGltf -GltfMaxVertices 2 } 'GLB geometry budget exceeded: vertices 3 > 2'
+    Write-Utf8 "$p/assets/main.scene" ($sceneHead + $node1 + ',' + $node2 + ']}')
+    Assert-Fails { & "$PSScriptRoot/read-scene.ps1" -Scene "$p/assets/main.scene" -InspectGltf -GltfMaxTriangles 1 } 'GLB geometry budget exceeded: triangles 2 > 1'
+    Copy-Item -LiteralPath "$p/assets/models/bad.gltf" -Destination "$p/assets/models/bad.glb"
+    Write-Utf8 "$p/assets/main.scene" ($sceneHead + '{"id":1,"name":"Bad","mesh":"models/bad.glb","rgb":"FFFFFF","position":[0,0,0],"scale":[1,1,1]}' + ']}')
+    Assert-Fails { & "$PSScriptRoot/read-scene.ps1" -Scene "$p/assets/main.scene" -InspectGltf } 'GLB geometry inspect failed|Invalid glTF'
+
     [ordered]@{ format = 'blackengine.gltf-asset-test/1'; ok = $true; gltfTriangles = $gltf.triangles; glbTriangles = $glb.triangles;
         gltfBytes = $gltf.bytes; guid = $gltf.guid; rejections = $rejections } | ConvertTo-Json -Compress
 } finally {

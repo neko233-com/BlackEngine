@@ -134,3 +134,5 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - 下一步优先级与收益：P0 编辑器 `.aseprite` 自动发现/热转换（收益高，资产日常流）；P1 将 `GltfInspect` 接入 `be`/资产 CLI 与 `.meta` 导入管线（收益中高，把摘要/校验前置到导入）；P1 双平台交叉编译更多原生探针/构建工具（收益中）；P2 Windows 真机全量回归（收益中）。
 - `be asset gltf PROJECT ASSET` 接入（`tools/gltf-asset.ps1`）：校验 assets/ 下 `.gltf/.glb`、拒绝链接/`..`/`~` 结尾/超 64 MiB，自动构建并缓存 `GltfInspect` native AOT，成功补齐 `.meta` 并输出 `blackengine.gltf/1` JSON，失败不写 `.meta`。`tools/test-gltf-asset.ps1` 实测 3 资产/3 GUID、重复检查稳定、6 项拒绝通过；文档 `docs/gltf-import.md`、README 已补。
 - 下一步优先级与收益：P0 编辑器 `.aseprite` 自动发现/热转换（收益高）；P1 把 `GltfInspect` 摘要接入 `read-scene`/场景导入预算校验（收益中高，提前拦截超预算模型）；P1 双平台交叉编译更多原生探针/构建工具（收益中）；P2 Windows 真机全量 PowerShell 回归（收益中）。
+- `read-scene.ps1 -InspectGltf` 接入场景预算校验（默认总 2M 顶点 / 4M 三角形，可调参数），`cook-scene.ps1` 透传；`test-gltf-asset.ps1` 9 项拒绝通过（含顶点/三角形超预算与坏 GLB），`assets/models.scene.json` 烘焙通过。
+- 下一步优先级与收益：P0 编辑器 `.aseprite` 自动发现/热转换（收益高，需 GUI 接入）；P1 把 `GltfInspect` 摘要写入导入报告/资产审计（收益中）；P1 双平台交叉编译更多原生探针/构建工具（收益中）；P2 Windows 真机全量 PowerShell 回归（收益中）。

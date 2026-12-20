@@ -4,6 +4,7 @@ param(
     [string]$OutFile = "$PSScriptRoot/../build/player.bemesh",
     [switch]$Independent,
     [ref]$Dependencies,
+    [switch]$InspectGltf,
     [ValidatePattern('\A[0-9A-Fa-f]{6}\z')][string]$Tint
 )
 $ErrorActionPreference = 'Stop'
@@ -11,7 +12,7 @@ $ErrorActionPreference = 'Stop'
 $wang = Get-Wang
 $deps = @()
 # Resolve the complete tree before splitting primitives and GLB instances.
-$doc = & "$PSScriptRoot/read-scene.ps1" -Scene $Scene -Dependencies ([ref]$deps) -WorldSpace
+$doc = & "$PSScriptRoot/read-scene.ps1" -Scene $Scene -Dependencies ([ref]$deps) -WorldSpace -InspectGltf:$InspectGltf
 # Inactive GLBs still need source/mesh checks, but no geometry or material slots.
 $allNodes = @($doc.nodes.Where({ $_.mesh -cne 'empty' }))
 $doc.nodes = @($allNodes.Where({ $_.activeInHierarchy }))
