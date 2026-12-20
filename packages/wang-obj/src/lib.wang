@@ -1,5 +1,6 @@
 // wang-obj — Wavefront OBJ geometry loader in pure Wang.
-// Supports v/vt/vn/f with positive and negative indices; ignores materials and groups.
+// Supports v/vt/vn/f with positive and negative indices; ignores groups.
+// Also parses the common subset of companion Wavefront MTL material files.
 
 pub class Vec2 {
     X: float64;
@@ -19,11 +20,23 @@ pub class Face {
     Vn: List<int32>;
 }
 
+pub class MtlMaterial {
+    Name: string;
+    Ka: Vec3;
+    Kd: Vec3;
+    Ks: Vec3;
+    Ns: float64;
+    D: float64;
+    Illum: int64;
+}
+
 pub class Model {
     Positions: List<Vec3>;
     TexCoords: List<Vec2>;
     Normals: List<Vec3>;
     Faces: List<Face>;
+    // Distinct `usemtl` names referenced by the OBJ (material selection slots).
+    MtlReferences: List<string>;
 }
 
 fn Tokens(line: string) -> List<string> {
@@ -45,11 +58,78 @@ fn ResolveIndex(text: string, currentCount: int32) -> int32 {
     return (currentCount as int64 + raw) as int32;
 }
 
+fn ParseColor(toks: List<string>, start: int32) -> Vec3 {
+    let empty = new Vec3 { X: 0.0, Y: 0.0, Z: 0.0 };
+    if (toks.Len() <= start) { return empty; }
+    if (toks.Len() - start >= 3) {
+        return new Vec3 { X: toks.Get(start).ToF64(), Y: toks.Get(start + 1).ToF64(), Z: toks.Get(start + 2).ToF64() };
+    }
+    let gray = toks.Get(start).ToF64();
+    return new Vec3 { X: gray, Y: gray, Z: gray };
+}
+
+fn NewMaterial(name: string) -> MtlMaterial {
+    return new MtlMaterial {
+        Name: name,
+        Ka: new Vec3 { X: 0.0, Y: 0.0, Z: 0.0 },
+        Kd: new Vec3 { X: 0.0, Y: 0.0, Z: 0.0 },
+        Ks: new Vec3 { X: 0.0, Y: 0.0, Z: 0.0 },
+        Ns: 0.0,
+        D: 1.0,
+        Illum: 0,
+    };
+}
+
+// Parse a Wavefront `.mtl` material file. Unknown directives (texture maps,
+// bump, reflection, comments, ...) are skipped; malformed tokens fall back
+// to safe defaults instead of aborting the whole file.
+pub fn ParseMtl(text: string) -> List<MtlMaterial> {
+    let out: List<MtlMaterial> = List.New();
+    var current: MtlMaterial = NewMaterial("");
+    var active = false;
+    let lines = text.Split("\n");
+    var li: int32 = 0;
+    while (li < lines.Len()) {
+        let line = lines.Get(li).Trim();
+        let toks = Tokens(line);
+        if (toks.Len() > 0 && !line.StartsWith("#")) {
+            let tag = toks.Get(0);
+            if (tag == "newmtl") {
+                if (active) { out.Push(current); }
+                var mname = "";
+                if (toks.Len() >= 2) { mname = toks.Get(1); }
+                current = NewMaterial(mname);
+                active = true;
+            } else if (!active) {
+                // Directive before the first newmtl: ignore.
+            } else if (tag == "Ka") {
+                current.Ka = ParseColor(toks, 1);
+            } else if (tag == "Kd") {
+                current.Kd = ParseColor(toks, 1);
+            } else if (tag == "Ks") {
+                current.Ks = ParseColor(toks, 1);
+            } else if (tag == "Ns") {
+                if (toks.Len() >= 2) { current.Ns = toks.Get(1).ToF64(); }
+            } else if (tag == "d") {
+                if (toks.Len() >= 2) { current.D = toks.Get(1).ToF64(); }
+            } else if (tag == "illum") {
+                if (toks.Len() >= 2) { current.Illum = toks.Get(1).ToI64(); }
+            }
+            // map_Kd / map_Ka / map_Ks / bump / normal / reflection / Tr /
+            // Ni / sharpness / opt 等未在常用子集内的指令一律忽略。
+        }
+        li += 1;
+    }
+    if (active) { out.Push(current); }
+    return out;
+}
+
 pub fn Parse(text: string) -> Model {
     let positions: List<Vec3> = List.New();
     let texcoords: List<Vec2> = List.New();
     let normals: List<Vec3> = List.New();
     let faces: List<Face> = List.New();
+    let refs: List<string> = List.New();
     let lines = text.Split("\n");
     var li: int32 = 0;
     while (li < lines.Len()) {
@@ -77,11 +157,31 @@ pub fn Parse(text: string) -> Model {
                 }
                 let face = new Face { V: vi, Vt: ti, Vn: ni };
                 faces.Push(face);
+            } else if (tag == "usemtl" && toks.Len() >= 2) {
+                var found = false;
+                var r: int32 = 0;
+                while (r < refs.Len()) {
+                    if (refs.Get(r) == toks.Get(1)) { found = true; }
+                    r += 1;
+                }
+                if (!found) { refs.Push(toks.Get(1)); }
             }
+            // o / g / s / mtllib / usemtl 之外的未知指令忽略。
         }
         li += 1;
     }
-    return new Model { Positions: positions, TexCoords: texcoords, Normals: normals, Faces: faces };
+    return new Model {
+        Positions: positions,
+        TexCoords: texcoords,
+        Normals: normals,
+        Faces: faces,
+        MtlReferences: refs,
+    };
+}
+
+// Number of distinct material slots referenced by this OBJ (`usemtl` names).
+pub fn MaterialCount(model: Model) -> int64 {
+    return model.MtlReferences.Len();
 }
 
 pub fn TriangleCount(model: Model) -> int64 {

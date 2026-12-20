@@ -1,5 +1,7 @@
-// wang-tiled — Tiled JSON map parser in pure Wang.
-// Reads tile layers (decoded or CSV data arrays) and object layers.
+// wang-tiled — Tiled map loader in pure Wang.
+// Reads Tiled JSON (tile arrays or CSV string data) and the common TMX/XML
+// subset: orthogonal/staggered/hex maps, CSV or XML tile layer data, and basic
+// objectgroup objects.
 
 pub class TileLayer {
     Name: string;
@@ -30,10 +32,57 @@ pub class Map {
     TileWidth: int64;
     TileHeight: int64;
     Orientation: string;
+    RenderOrder: string;
     Infinite: bool;
     TileLayers: List<TileLayer>;
     ObjectLayers: List<ObjectLayer>;
 }
+
+// ---------------------------------------------------------------------------
+// Shared attribute / CSV helpers
+// ---------------------------------------------------------------------------
+
+fn AttrStr(a: Map<string, string>, k: string, fb: string) -> string {
+    if (!a.Has(k)) { return fb; }
+    return a.Get(k);
+}
+
+fn AttrI64(a: Map<string, string>, k: string, fb: int64) -> int64 {
+    if (!a.Has(k)) { return fb; }
+    let v = a.Get(k).Trim();
+    if (v == "") { return fb; }
+    return v.ToI64();
+}
+
+fn AttrF64(a: Map<string, string>, k: string, fb: float64) -> float64 {
+    if (!a.Has(k)) { return fb; }
+    let v = a.Get(k).Trim();
+    if (v == "") { return fb; }
+    return v.ToF64();
+}
+
+fn AttrBool(a: Map<string, string>, k: string, fb: bool) -> bool {
+    if (!a.Has(k)) { return fb; }
+    let v = a.Get(k).Trim().ToLower();
+    return v == "1" || v == "true" || v == "yes";
+}
+
+fn ParseCsvInts(text: string) -> List<int32> {
+    let out: List<int32> = List.New();
+    let flat = text.Replace("\r", " ").Replace("\n", ",").Replace(" ", "");
+    let parts = flat.Split(",");
+    var i: int32 = 0;
+    while (i < parts.Len()) {
+        let p = parts.Get(i).Trim();
+        if (p != "") { out.Push(p.ToI64() as int32); }
+        i += 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// JSON path (existing API; extended with CSV string `data`)
+// ---------------------------------------------------------------------------
 
 fn JsonI64(obj: json, key: string, fallback: int64) -> int64 {
     if (!Json.Has(obj, key)) { return fallback; }
@@ -65,7 +114,26 @@ fn JsonBool(obj: json, key: string, fallback: bool) -> bool {
     return Json.AsBool(v);
 }
 
-pub fn Parse(text: string) -> Map {
+fn JsonLayerData(layer: json) -> List<int32> {
+    let dataList: List<int32> = List.New();
+    if (!Json.Has(layer, "data")) { return dataList; }
+    let data = Json.Get(layer, "data");
+    let ty = Json.Type(data);
+    if (ty == "string") {
+        return ParseCsvInts(Json.AsString(data));
+    }
+    let n = Json.Len(data);
+    var j: int32 = 0;
+    while (j < n) {
+        let cell = Json.Get(layer, "data[" + ToString(j) + "]");
+        let ct = Json.Type(cell);
+        if (ct == "int" || ct == "float") { dataList.Push(Json.AsI64(cell) as int32); } else { dataList.Push(0); }
+        j += 1;
+    }
+    return dataList;
+}
+
+fn ParseJson(text: string) -> Map {
     let root = Json.Parse(text);
     let tileLayers: List<TileLayer> = List.New();
     let objectLayers: List<ObjectLayer> = List.New();
@@ -79,23 +147,11 @@ pub fn Parse(text: string) -> Map {
             let kind = JsonStr(layer, "type", "");
             let lname = JsonStr(layer, "name", "");
             if (kind == "tilelayer") {
-                let dataList: List<int32> = List.New();
-                if (Json.Has(layer, "data")) {
-                    let data = Json.Get(layer, "data");
-                    let n = Json.Len(data);
-                    var j: int32 = 0;
-                    while (j < n) {
-                        let cell = Json.Get(layer, "data[" + ToString(j) + "]");
-                        let ct = Json.Type(cell);
-                        if (ct == "int" || ct == "float") { dataList.Push(Json.AsI64(cell) as int32); } else { dataList.Push(0); }
-                        j += 1;
-                    }
-                }
                 tileLayers.Push(new TileLayer {
                     Name: lname,
                     Width: JsonI64(layer, "width", 0),
                     Height: JsonI64(layer, "height", 0),
-                    Data: dataList,
+                    Data: JsonLayerData(layer),
                 });
             } else if (kind == "objectgroup") {
                 let objs: List<TiledObject> = List.New();
@@ -130,10 +186,279 @@ pub fn Parse(text: string) -> Map {
         TileWidth: JsonI64(root, "tilewidth", 0),
         TileHeight: JsonI64(root, "tileheight", 0),
         Orientation: JsonStr(root, "orientation", ""),
+        RenderOrder: JsonStr(root, "renderorder", ""),
         Infinite: JsonBool(root, "infinite", false),
         TileLayers: tileLayers,
         ObjectLayers: objectLayers,
     };
+}
+
+// ---------------------------------------------------------------------------
+// Minimal TMX/XML subset parser
+// ---------------------------------------------------------------------------
+
+class XmlTag {
+    Name: string;
+    Attrs: Map<string, string>;
+    SelfClose: bool;
+    Close: bool;
+    Start: int32;
+    End: int32;
+}
+
+fn IndexOfFrom(text: string, needle: string, from: int32) -> int32 {
+    var start = from;
+    if (start < 0) { start = 0; }
+    if (start >= text.Len()) { return -1; }
+    let hay = text.Substr(start, text.Len() - start);
+    let r = hay.IndexOf(needle);
+    if (r < 0) { return -1; }
+    return (start + r) as int32;
+}
+
+fn StripProlog(xml: string) -> string {
+    var s = xml;
+    while (true) {
+        let a = s.IndexOf("<?");
+        if (a < 0) { break; }
+        let b = IndexOfFrom(s, "?>", a);
+        if (b < 0) { break; }
+        s = s.Substr(0, a) + s.Substr(b + 2, s.Len() - b - 2);
+    }
+    while (true) {
+        let a = s.IndexOf("<!--");
+        if (a < 0) { break; }
+        let b = IndexOfFrom(s, "-->", a);
+        if (b < 0) { break; }
+        s = s.Substr(0, a) + s.Substr(b + 3, s.Len() - b - 3);
+    }
+    return s;
+}
+
+fn ParseAttrs(rest: string) -> Map<string, string> {
+    let attrs: Map<string, string> = Map.New();
+    var i: int32 = 0;
+    let n = rest.Len();
+    while (i < n) {
+        while (i < n && rest.Substr(i, 1) == " ") { i += 1; }
+        if (i >= n) { break; }
+        // Resolve `=` relative to the current cursor by scanning forward.
+        let eq = IndexOfFrom(rest, "=", i);
+        if (eq < 0) { break; }
+        let name = rest.Substr(i, eq - i).Trim();
+        i = eq + 1;
+        while (i < n && rest.Substr(i, 1) == " ") { i += 1; }
+        if (i >= n) { break; }
+        let q = rest.Substr(i, 1);
+        var value = "";
+        if (q == "\"" || q == "'") {
+            i += 1;
+            let close = IndexOfFrom(rest, q, i);
+            if (close < 0) { break; }
+            value = rest.Substr(i, close - i);
+            i = close + 1;
+        } else {
+            var j = i;
+            while (j < n && rest.Substr(j, 1) != " ") { j += 1; }
+            value = rest.Substr(i, j - i);
+            i = j;
+        }
+        if (name != "") { attrs.Set(name, value); }
+    }
+    return attrs;
+}
+
+fn Tokenize(xml: string) -> List<XmlTag> {
+    let tags: List<XmlTag> = List.New();
+    var i: int32 = 0;
+    let n = xml.Len();
+    while (i < n) {
+        let lt = IndexOfFrom(xml, "<", i);
+        if (lt < 0) { break; }
+        let gt = IndexOfFrom(xml, ">", lt);
+        if (gt < 0) { break; }
+        let inner = xml.Substr(lt + 1, gt - lt - 1).Trim();
+        var close = false;
+        var selfClose = false;
+        var body = inner;
+        if (body.StartsWith("/")) {
+            close = true;
+            body = body.Substr(1, body.Len() - 1).Trim();
+        }
+        if (body.EndsWith("/")) {
+            selfClose = true;
+            body = body.Substr(0, body.Len() - 1).Trim();
+        }
+        var name = body;
+        var attrsText = "";
+        let sp = body.IndexOf(" ");
+        if (sp >= 0) {
+            name = body.Substr(0, sp);
+            attrsText = body.Substr(sp + 1, body.Len() - sp - 1);
+        }
+        tags.Push(new XmlTag {
+            Name: name,
+            Attrs: ParseAttrs(attrsText),
+            SelfClose: selfClose,
+            Close: close,
+            Start: lt,
+            End: gt,
+        });
+        i = gt + 1;
+    }
+    return tags;
+}
+
+fn BuildLayer(open: XmlTag, tags: List<XmlTag>, from: int32, to: int32, clean: string) -> TileLayer {
+    let name = AttrStr(open.Attrs, "name", "");
+    let w = AttrI64(open.Attrs, "width", 0);
+    let h = AttrI64(open.Attrs, "height", 0);
+    var data: List<int32> = List.New();
+    var d: int32 = from;
+    while (d <= to) {
+        let u = tags.Get(d);
+        if (u.Name == "data" && !u.Close) {
+            let encoding = AttrStr(u.Attrs, "encoding", "");
+            if (encoding == "csv") {
+                var close = d + 1;
+                while (close <= to && tags.Get(close).Name != "data") { close += 1; }
+                if (close <= to) {
+                    let inner = clean.Substr(u.End + 1, tags.Get(close).Start - u.End - 1);
+                    data = ParseCsvInts(inner);
+                }
+            } else {
+                // encoding "xml", empty, or unknown: read inline <tile gid/> children.
+                var c: int32 = d + 1;
+                while (c <= to && tags.Get(c).Name != "data") {
+                    let v = tags.Get(c);
+                    if (v.Name == "tile") { data.Push(AttrI64(v.Attrs, "gid", 0) as int32); }
+                    c += 1;
+                }
+            }
+            break;
+        }
+        d += 1;
+    }
+    return new TileLayer { Name: name, Width: w, Height: h, Data: data };
+}
+
+fn BuildObjectGroup(open: XmlTag, tags: List<XmlTag>, from: int32, to: int32) -> ObjectLayer {
+    let name = AttrStr(open.Attrs, "name", "");
+    let objs: List<TiledObject> = List.New();
+    var c: int32 = from;
+    while (c <= to) {
+        let v = tags.Get(c);
+        if (v.Name == "object" && !v.Close) {
+            var otype = AttrStr(v.Attrs, "type", "");
+            if (otype == "" && v.Attrs.Has("class")) { otype = AttrStr(v.Attrs, "class", ""); }
+            var point = AttrBool(v.Attrs, "point", false);
+            if (!v.SelfClose) {
+                var cc = c + 1;
+                while (cc <= to && tags.Get(cc).Name != "object") {
+                    if (tags.Get(cc).Name == "point") { point = true; }
+                    cc += 1;
+                }
+            }
+            objs.Push(new TiledObject {
+                Id: AttrI64(v.Attrs, "id", 0),
+                Name: AttrStr(v.Attrs, "name", ""),
+                Type: otype,
+                X: AttrF64(v.Attrs, "x", 0.0),
+                Y: AttrF64(v.Attrs, "y", 0.0),
+                Width: AttrF64(v.Attrs, "width", 0.0),
+                Height: AttrF64(v.Attrs, "height", 0.0),
+                Point: point,
+            });
+        }
+        c += 1;
+    }
+    return new ObjectLayer { Name: name, Objects: objs };
+}
+
+fn MatchClose(tags: List<XmlTag>, openIdx: int32, tag: string) -> int32 {
+    var depth = 1;
+    var j: int32 = openIdx + 1;
+    while (j < tags.Len()) {
+        let u = tags.Get(j);
+        if (u.Name == tag) {
+            if (u.Close) { depth -= 1; } else if (!u.SelfClose) { depth += 1; }
+            if (depth == 0) { return j; }
+        }
+        j += 1;
+    }
+    return tags.Len() - 1;
+}
+
+fn ParseTmx(xml: string) -> Map {
+    let clean = StripProlog(xml);
+    let tags = Tokenize(clean);
+    let tileLayers: List<TileLayer> = List.New();
+    let objectLayers: List<ObjectLayer> = List.New();
+    var width: int64 = 0;
+    var height: int64 = 0;
+    var tw: int64 = 0;
+    var th: int64 = 0;
+    var orientation = "";
+    var renderOrder = "";
+    var infinite = false;
+
+    var i: int32 = 0;
+    while (i < tags.Len()) {
+        let t = tags.Get(i);
+        if (t.Name == "map" && !t.Close) {
+            width = AttrI64(t.Attrs, "width", 0);
+            height = AttrI64(t.Attrs, "height", 0);
+            tw = AttrI64(t.Attrs, "tilewidth", 0);
+            th = AttrI64(t.Attrs, "tileheight", 0);
+            orientation = AttrStr(t.Attrs, "orientation", "");
+            renderOrder = AttrStr(t.Attrs, "renderorder", "");
+            infinite = AttrBool(t.Attrs, "infinite", false);
+            i += 1;
+            continue;
+        }
+        if (t.Name == "layer" && !t.Close) {
+            if (t.SelfClose) {
+                tileLayers.Push(new TileLayer { Name: AttrStr(t.Attrs, "name", ""), Width: AttrI64(t.Attrs, "width", 0), Height: AttrI64(t.Attrs, "height", 0), Data: List.New() });
+            } else {
+                let close = MatchClose(tags, i, "layer");
+                tileLayers.Push(BuildLayer(t, tags, i + 1, close, clean));
+                i = close;
+            }
+            i += 1;
+            continue;
+        }
+        if (t.Name == "objectgroup" && !t.Close) {
+            if (t.SelfClose) {
+                objectLayers.Push(new ObjectLayer { Name: AttrStr(t.Attrs, "name", ""), Objects: List.New() });
+            } else {
+                let close = MatchClose(tags, i, "objectgroup");
+                objectLayers.Push(BuildObjectGroup(t, tags, i + 1, close));
+                i = close;
+            }
+            i += 1;
+            continue;
+        }
+        // tileset / image / chunk / properties 等其它子集元素忽略。
+        i += 1;
+    }
+    return new Map {
+        Width: width,
+        Height: height,
+        TileWidth: tw,
+        TileHeight: th,
+        Orientation: orientation,
+        RenderOrder: renderOrder,
+        Infinite: infinite,
+        TileLayers: tileLayers,
+        ObjectLayers: objectLayers,
+    };
+}
+
+// Auto-detect: `<...>` is treated as TMX/XML, everything else as Tiled JSON.
+pub fn Parse(text: string) -> Map {
+    let t = text.Trim();
+    if (t.StartsWith("<")) { return ParseTmx(text); }
+    return ParseJson(text);
 }
 
 pub fn TileGid(layer: TileLayer, x: int32, y: int32) -> int32 {
