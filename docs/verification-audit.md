@@ -35,3 +35,11 @@ Linux 上 `scripts/test.ps1` 自动跳过并列出 15 个 `host-only: Windows` �
 - wanglib 三模式：11 个 `Wanglib*.test.wang` VM **92/92**、`--native` **92/92 0 unsupported**；Cranelift AOT `RoundTrip` 17 modules + `wanglib slice AOT driver: ok`（`build/ci/final-wanglib-aot.out`）。
 - `tools/test-wang-gui.ps1`（Linux x64 X11 llvmpipe）：VM 53/53、native 53/53、GPU frame/mesh 回读通过；`-SourceOnly` 通过（详见 §2）。
 - 日志：`build/ci/final-test-full.out`、`final-test-ci.out`、`final-hot-full.out`、`final-wanglib-aot.out`。
+
+## 6. 增量开发验证（2026-12-20 晚，build-cache 迁移 / 资产库 / alpha 纹理 / 编辑器资源索引）
+
+- **build-cache 迁移（P0）**：上游 `31c4676` 让缓存自动识别任意 `build-bin` 输出名、恢复 `-SlotWaitSeconds` 并迁移 6 个工具脚本；本提交 `74c1c54` 再迁移 75 个 host ps1（scripts 7、tools 9、editor 59），`editor/tools/test-editor-contract.ps1` 随 `aacd520` 迁移；`tools/demo-player/build.ps1` 因 `--mode app` 产出 MSVC 对象 `game.obj` 保留直调。Linux VM 实测：`scripts/test-build-cache.ps1` PASS（`firstMs=6228` / `hitMs=116`，源码/参数失效、损坏修复、Force/NoCache、LRU prune 全过）；`tools/test-scene-matrix.ps1 -Count 1024` PASS（560ms）；`tools/test-asset-library.ps1` PASS（VM 11/11、native 11/11、`png=196947 audio_frames=7680`）；全仓 452 个 ps1 AST 解析 0 bad。Windows/GPU 专属脚本仅静态 AST 核对。
+- **官方资产库（P1）**：`wang-obj` MTL + `materials` 输出、`wang-tiled` TMX/CSV + `renderOrder` 输出；wang-obj 6/6、wang-tiled 4/4、根 `OfficialLibraries.test.wang` 8/8（均 VM+native）；AOT smoke 与 `tools/test-text-asset.ps1`（`ok:true rejections:11`）通过。未覆盖格式边界（纹理贴图映射、tileset/base64/polygon、XML DTD）已在 `packages/*/README.md` 明示。
+- **纹理/网格**：`tests/TextureBc7.test.wang` 8/8、`tests/TexturePack.test.wang` 7/7、`tests/MeshSimplify.test.wang` 3/3（均 VM+native）；AOT smoke BC7 RGBA `tex_ok=true bytes=112`、MeshSimplify `mesh_ok=true tri=1`。设备侧质量预算校准属外部真机项。
+- **编辑器资源索引接线**：`editor/tests/LibraryIndex.test.wang` 3/3 VM+native；`wang check editor/src/main.wang` ok（186 modules / 3898 funcs / 345 structs）；Linux 持久化/重启加载探针 `persisted:true entries:3 revision:3`；`editor/tools/test-editor-contract.ps1` 增加 index 断言但 Windows 整窗未在本 VM 实跑；Linux `Sys.FsSetRoot` 在 VM 路径返回 `SandboxViolation`，故持久化在 Linux 走 `host.WriteText`，Windows 原子分支待真机验证。
+- **最终回归**：`scripts/test.ps1 -Jobs 4` all gates green（interpreter 1210 passed / 0 skipped / 0 failed；native 1210 passed / 0 failed / 0 unsupported，174 files）；`ci/test-ci.ps1` 221/0；`scripts/test-agent.ps1` 13/0。日志 `build/ci/final2-*.out`。
