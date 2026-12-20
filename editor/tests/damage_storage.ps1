@@ -14,7 +14,7 @@ $meta='{"format":"blackengine.project/1","scene":"assets/main.scene"}'
 $scene='{"format":"be.scene/1","nodes":[{"id":1}]}'
 Push-Location -LiteralPath $root
 try {
-    Invoke-BeProcess $Wang @('build-bin','tests/DamageStorage.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeBuildBin -Wang $Wang -Entry 'tests/DamageStorage.wang' -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
 } finally { Pop-Location }
 
 function New-Game($Label,[switch]$NoAssets) {

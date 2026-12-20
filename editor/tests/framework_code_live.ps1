@@ -25,7 +25,7 @@ function Snapshot([string]$Path) {
 Push-Location -LiteralPath $root
 try {
     $env:WANG_EXE=$Wang
-    Invoke-BeProcess $Wang @('build-bin','tests/Ui.wang','--backend','native','--no-plugins','-o',"$base/bin") 300
+    Invoke-BeBuildBin -Wang $Wang -Entry 'tests/Ui.wang' -OutDir "$base/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
     Copy-Item -LiteralPath "$guiRoot/fonts/private" -Destination "$base/bin/fonts" -Recurse
     Add-Type -AssemblyName System.Drawing
     foreach ($template in 'demo3d','demo2d') {

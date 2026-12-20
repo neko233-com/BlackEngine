@@ -39,7 +39,7 @@ fn main(){
     catch { if ($_.Exception.Message -notmatch 'Invalid toolbar command'){ throw }; $refused=$true }
     if (!$refused -or $hash -cne (Get-FileHash $catalog).Hash){throw 'Failed registration changed toolbar'}
     Set-Content -LiteralPath $file -Value $source
-    Invoke-BeProcess $w @('build-bin','tests/Toolbar.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeBuildBin -Wang $w -Entry 'tests/Toolbar.wang' -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
     [void][IO.Directory]::CreateDirectory("$out/bin/fonts")
     Copy-Item "$guiRoot/fonts/private/*.ttf" "$out/bin/fonts"
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/profile").FullName

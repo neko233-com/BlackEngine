@@ -23,7 +23,7 @@ try {
     Invoke-BeProcess $Wang @('test','tests','--strict','-j','4') 900
     Invoke-BeProcess $Wang @('test','tests','--strict','-j','4','--native') 900
     $session=[IO.Directory]::CreateDirectory("$PSScriptRoot/build/verify-$([guid]::NewGuid().ToString('N'))").FullName
-    Invoke-BeProcess $Wang @('build-bin','tests/Ui.wang','--backend','native','--no-plugins','-o',"$session/bin") 300
+    Invoke-BeBuildBin -Wang $Wang -Entry 'tests/Ui.wang' -OutDir "$session/bin" -Root $PSScriptRoot -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
     Add-Type -AssemblyName System.Drawing
     foreach ($demo in 'demo2d','demo3d') {
         if ($Id -notin 'all',$demo) {continue}

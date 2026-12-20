@@ -19,7 +19,7 @@ try{
     }
     Push-Location $guide
     try {
-        $null=Invoke-BeProcess $wang @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',$output) 180 -SlotWaitSeconds 30
+        $null=Invoke-BeBuildBin -Wang $wang -Entry 'src/main.wang' -OutDir $output -Root $guide -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 180
     } finally {Pop-Location}
     Push-Location $project
     try{

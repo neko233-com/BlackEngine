@@ -91,7 +91,7 @@ try {
     $out=$run.FullName
     $shots=[IO.Directory]::CreateDirectory("$PSScriptRoot/../build/shots/gui").FullName
     $exe=Get-BeExecutableName 'wang-gui'
-    Run-Wang build-bin examples/hello.wang --backend native --no-plugins -o $out
+    Invoke-BeBuildBin -Wang $wang -Entry 'examples/hello.wang' -OutDir $out -Root $guiRoot -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 900
     Invoke-BeProcess "$out/$exe" @("$out/frame.bmp") 90
     $bmp=Read-BeBmpInfo "$out/frame.bmp"
     $colors=Get-BeBmpSampleColors $bmp 3
@@ -100,7 +100,7 @@ try {
     if (!(Convert-BeBmpToPng "$out/frame.bmp" $framePng)) { $framePng="$shots/frame.bmp"; Copy-Item -LiteralPath "$out/frame.bmp" -Destination $framePng -Force }
     "GPU evidence: $framePng ($($bmp.Width)x$($bmp.Height), sampled $colors colors)"
     # A near surface must occlude a later far draw, but not the UI overlay.
-    Run-Wang build-bin examples/mesh.wang --backend native --no-plugins -o "$out/mesh"
+    Invoke-BeBuildBin -Wang $wang -Entry 'examples/mesh.wang' -OutDir "$out/mesh" -Root $guiRoot -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 900
     Invoke-BeProcess "$out/mesh/$exe" @("$out/mesh.bmp") 90
     $bmp=Read-BeBmpInfo "$out/mesh.bmp"
     $near=Get-BeBmpPixel $bmp 121 121
@@ -115,7 +115,7 @@ try {
     if ($IsWindows) {
         foreach($probe in 'multi_window_hwnd','studio_hwnd'){
             $dir=Join-Path $out $probe
-            Run-Wang build-bin "tests/$Probe.wang" --backend native --no-plugins -o $dir
+            Invoke-BeBuildBin -Wang $wang -Entry "tests/$Probe.wang" -OutDir $dir -Root $guiRoot -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 900
             Invoke-BeProcess "$dir/$exe" @("$dir/main.bmp","$dir/second.bmp") 90
             foreach($view in 'main','second'){
                 $bmp=Read-BeBmpInfo "$dir/$view.bmp"

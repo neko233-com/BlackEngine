@@ -18,7 +18,7 @@ try {
     [IO.File]::WriteAllText("$project/.editor-disposable",'yes')
     $files=@("$project/game.settings.json","$project/player.settings.json","$project/assets/main.scene")
     $before=(Get-FileHash -LiteralPath $files).Hash -join ':'
-    Invoke-BeProcess $Wang @('build-bin','tests/InspectorSearch.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeBuildBin -Wang $Wang -Entry 'tests/InspectorSearch.wang' -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
     Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/local").FullName
     & "$out/bin/BlackEngine-Editor.exe" $project $Engine $out | Tee-Object -FilePath "$out/session.log"

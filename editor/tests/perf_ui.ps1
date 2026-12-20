@@ -264,7 +264,7 @@ $oldLocal=$env:LOCALAPPDATA
 Push-Location $root
 try {
     $env:WANG_EXE=$Wang
-    Invoke-BeProcess $Wang @('build-bin','tests/PerfUi.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeBuildBin -Wang $Wang -Entry 'tests/PerfUi.wang' -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
     Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     $pacingFailures=@()
     foreach ($demo in 'demo2d','demo3d') {

@@ -8,7 +8,7 @@ $wang = Get-Wang
 $root = Split-Path $PSScriptRoot
 $entry = "$root/src/tools/NativeFrame.wang"
 function Test-NativeFrame([string]$out) {
-    Invoke-BeProcess $wang @('build-bin',$entry,'--backend','native','--no-plugins','-o',"$out/native") 600
+    Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir "$out/native" -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 600
     if ((Get-Content -Raw "$out/native/wang.pack.json" | ConvertFrom-Json).target -cne 'bin-aot') {
         throw 'Missing native AOT build'
     }

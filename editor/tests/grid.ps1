@@ -9,7 +9,7 @@ $out=[IO.Directory]::CreateDirectory("$root/build/grid-$([guid]::NewGuid().ToStr
 "Grid probe: $out"
 Push-Location $root
 try {
-    Invoke-BeProcess $Wang @('build-bin','tests/Grid.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeBuildBin -Wang $Wang -Entry 'tests/Grid.wang' -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
     Copy-Item -LiteralPath "$root/../assets/gameplay.scene.json" -Destination "$out/sample.json"
     & "$out/bin/BlackEngine-Editor.exe" $out | Tee-Object "$out/grid.log"
     if ($LASTEXITCODE) { throw "Grid probe failed $LASTEXITCODE" }

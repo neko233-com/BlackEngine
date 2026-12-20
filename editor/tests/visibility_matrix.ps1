@@ -9,7 +9,7 @@ $out=[IO.Directory]::CreateDirectory("$root/build/visibility-matrix-$([guid]::Ne
 "Visibility matrix: $out"
 Push-Location -LiteralPath $root
 try {
-    Invoke-BeProcess $Wang @('build-bin','tests/VisibilityMatrix.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeBuildBin -Wang $Wang -Entry 'tests/VisibilityMatrix.wang' -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
 } finally { Pop-Location }
 
 # Each process owns one hidden WGL context and one contiguous range. Short

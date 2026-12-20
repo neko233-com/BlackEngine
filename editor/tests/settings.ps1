@@ -18,11 +18,11 @@ try {
     [IO.File]::WriteAllText("$project/.editor-disposable",'yes')
     $files=@("$project/game.settings.json","$project/player.settings.json","$project/assets/main.scene")
     $before=(Get-FileHash -LiteralPath $files).Hash -join ':'
-    Invoke-BeProcess $Wang @('build-bin','tests/Settings.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeBuildBin -Wang $Wang -Entry 'tests/Settings.wang' -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
     Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     & "$out/bin/BlackEngine-Editor.exe" $project $Engine $out | Tee-Object "$out/session.log"
     if ($LASTEXITCODE -or !(Select-String -LiteralPath "$out/session.log" -SimpleMatch 'Settings PASS')) {throw "Settings probe failed in $out"}
-    Invoke-BeProcess $Wang @('build-bin','tests/SettingsWorkspace.wang','--backend','native','--no-plugins','-o',"$out/workspace") 300
+    Invoke-BeBuildBin -Wang $Wang -Entry 'tests/SettingsWorkspace.wang' -OutDir "$out/workspace" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
     Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/workspace/fonts"
     & "$out/workspace/BlackEngine-Editor.exe" $project $Engine $out | Tee-Object "$out/workspace.log"
     if ($LASTEXITCODE -or !(Select-String -LiteralPath "$out/workspace.log" -SimpleMatch 'Settings workspace PASS')) {throw "Settings workspace probe failed in $out"}

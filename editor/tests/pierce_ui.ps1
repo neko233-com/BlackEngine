@@ -41,7 +41,7 @@ function ReadRow([Drawing.Bitmap]$Bitmap,[int]$X,[int]$Y,[int]$W,[int]$H) {
 Push-Location -LiteralPath $root
 try {
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/local").FullName
-    Invoke-BeProcess $Wang @('build-bin','tests/PierceUi.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeBuildBin -Wang $Wang -Entry 'tests/PierceUi.wang' -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
     Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     & "$Engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $project
     if ($LASTEXITCODE) { throw 'Disposable project creation failed' }

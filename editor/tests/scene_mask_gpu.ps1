@@ -10,7 +10,7 @@ $out=[IO.Directory]::CreateDirectory("$root/build/scene-mask-$([guid]::NewGuid()
 "Scene masks: $out"
 Push-Location $root
 try {
-    Invoke-BeProcess $Wang @('build-bin','tests/SceneMaskGpu.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeBuildBin -Wang $Wang -Entry 'tests/SceneMaskGpu.wang' -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
     [void][IO.Directory]::CreateDirectory("$out/bin/fonts")
     foreach ($file in 'NotoSansSC-Regular.ttf','NotoSerifSC-Regular.ttf') {
         Copy-Item -LiteralPath "$guiRoot/fonts/private/$file" -Destination "$out/bin/fonts"

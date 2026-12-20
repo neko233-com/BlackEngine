@@ -20,7 +20,7 @@ function Probe([string]$Mode, [string]$Folder = $project) {
 }
 Push-Location $root
 try {
-    Invoke-BeProcess $Wang @('build-bin','tests/InspectorRulesStorage.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeBuildBin -Wang $Wang -Entry 'tests/InspectorRulesStorage.wang' -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
     Probe missing
     [void][IO.Directory]::CreateDirectory("$project/Editor")
     Probe missing

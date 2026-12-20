@@ -46,7 +46,7 @@ try {
     $reference=@(Invoke-BeProcess $Wang @('run',$demo) 300)
     $reference | Set-Content -LiteralPath "$out/interpreter.log"
     if ($reference.Count -ne 2) {throw 'Interpreter probe failed'}
-    Invoke-BeProcess $Wang @('build-bin',$demo,'--backend','native','--no-plugins','-o',$bin) 600
+    Invoke-BeBuildBin -Wang $Wang -Entry $demo -OutDir $bin -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 600
 
     [IO.File]::WriteAllText("$out/render.full",'1')
     $native=@(Invoke-BeProcess "$bin/blackengine.exe" @() 120)

@@ -25,7 +25,7 @@ try {
     [void][IO.Directory]::CreateDirectory("$broken/Editor")
     $text=[IO.File]::ReadAllText($catalog)
     [IO.File]::WriteAllText("$broken/Editor/toolbar.beui",$text.Replace("`tgame`n","`tGame`n"))
-    Invoke-BeProcess $Wang @('build-bin','tests/ViewTools.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeBuildBin -Wang $Wang -Entry 'tests/ViewTools.wang' -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
     & "$out/bin/BlackEngine-Editor.exe" $project $broken | Tee-Object -FilePath "$out/probe.log"
     if ($LASTEXITCODE -or !(Select-String -LiteralPath "$out/probe.log" -SimpleMatch 'PASS project view tools')) {
         throw 'Native view tools probe failed'

@@ -193,7 +193,7 @@ try {
     $packages=[IO.Path]::GetRelativePath($app,"$root/../packages").Replace('\','/')
     $manifest=ConvertTo-BeGuiPath -Manifest $manifest -Path '../gui'
     $manifest.Replace('"BlackEngine-Editor"','"EditorReplay"').Replace('../packages/',"$packages/")|Set-Content "$app/wang.toml"
-    Run-Local $Wang $app @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',"$out/bin") "$out/compile.log" "$out/profile"
+    Invoke-BeBuildBin -Wang $Wang -Entry 'src/main.wang' -OutDir "$out/bin" -Root $app -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
     if($Render){Test-Raster}
     Replay 1920 1080
     if($Matrix){Replay 2560 1440;Replay 3840 2088}

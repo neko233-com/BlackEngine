@@ -246,7 +246,7 @@ try {
         $work = New-BeRunCache
         try {
             $dest = [IO.Directory]::CreateDirectory("$($work.FullName)/replay").FullName
-            Invoke-Wang @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',$dest)
+            Invoke-BeBuildBin -Wang $wang -Entry 'src/main.wang' -OutDir $dest -Root $path -ExtraArgs @('--backend','native','--no-plugins')
             $exe = @(if ($IsWindows) { Get-ChildItem -LiteralPath $dest -Filter '*.exe' -File } else {
                 Get-ChildItem -LiteralPath $dest -File | Where-Object { $_.Extension -eq '' }
             })

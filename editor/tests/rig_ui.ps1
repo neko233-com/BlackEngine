@@ -175,7 +175,7 @@ $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/local").FullName
 Push-Location -LiteralPath $root
 try {
     Add-Type -AssemblyName System.Drawing
-    Invoke-BeProcess $Wang @('build-bin','tests/DamageUi.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeBuildBin -Wang $Wang -Entry 'tests/DamageUi.wang' -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
     Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     $null=& "$Engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $project
     [IO.File]::WriteAllText("$project/.editor-disposable",'yes')

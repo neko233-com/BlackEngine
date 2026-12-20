@@ -47,7 +47,7 @@ try {
         Check
         if ((Get-FileHash -LiteralPath $scene).Hash -ne $row.revision) {throw 'Unexpected write'}
     }
-    Invoke-BeProcess $Wang @('build-bin','tests/Ui.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeBuildBin -Wang $Wang -Entry 'tests/Ui.wang' -OutDir "$out/bin" -Root $PSScriptRoot -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
     $argv=@($project,$Engine,$out,'gameplay')
     if ($Sprites) {$argv[3]='sprites'}
     if ($Live) {$argv+='live'}

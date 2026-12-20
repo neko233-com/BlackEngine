@@ -40,7 +40,7 @@ try{
     try{
         $vm=Invoke-AssetTest test tests
         $native=Invoke-AssetTest test tests --native
-        $null=Invoke-AssetTest build-bin examples/Inspect.wang --backend native --no-plugins -o $bin
+        $null=Invoke-BeBuildBin -Wang $wang -Entry 'examples/Inspect.wang' -OutDir $bin -Root $lib -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 180
     }finally{Pop-Location}
     Push-Location $game
     try{

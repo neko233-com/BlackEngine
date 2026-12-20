@@ -24,7 +24,7 @@ try {
     $originalPost='{"format": "be.post/1", "enabled": false, "brightness": 0, "contrast": 256, "saturation": 256, "vignette_strength": 0, "vignette_radius": 256, "bloom_threshold": 190, "bloom_strength": 0, "tonemap": false}' + "`n"
     [IO.File]::WriteAllText($post,$originalPost)
     Copy-Item "$PSScriptRoot/headless/main.scene" "$root/assets/main.scene"
-    $null=Invoke-BeProcess $wang @('build-bin','tests/RecoveryStorage.wang','--backend','native','--no-plugins','-o',"$out/bin") 180 -SlotWaitSeconds 30
+    $null=Invoke-BeBuildBin -Wang $wang -Entry 'tests/RecoveryStorage.wang' -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 180
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/local").FullName
     foreach($phase in 'checkpoint','stale','recover'){
         $expected=$original

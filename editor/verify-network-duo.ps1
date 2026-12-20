@@ -94,7 +94,7 @@ try {
         } | ConvertTo-Json -Compress | Set-Content -LiteralPath $paths[-1] -Encoding utf8NoBOM
     }
     $before=(Get-FileHash -LiteralPath $paths).Hash -join ':'
-    Invoke-BeProcess $Wang @('build-bin','tests/Duo.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeBuildBin -Wang $Wang -Entry 'tests/Duo.wang' -OutDir "$out/bin" -Root $PSScriptRoot -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
     Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     $argv=@($project,$Engine,$out,$api,($UIOnly ? 'ui' : $Mode))
     $option=''

@@ -31,7 +31,7 @@ try {
     } finally {$g.Dispose();$bmp.Dispose()}
     $hash=(Get-FileHash $png).Hash
     if ((Get-FileHash "$Engine/src/ui/Slice.wang").Hash -ne (Get-FileHash src/Slice.wang).Hash) {throw 'Runtime and editor geometry drift'}
-    Invoke-BeProcess $Wang @('build-bin','tests/Review.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeBuildBin -Wang $Wang -Entry 'tests/Review.wang' -OutDir "$out/bin" -Root $PSScriptRoot -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
     Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     & "$out/bin/BlackEngine-Editor.exe" $project $Engine $out |Tee-Object -FilePath "$out/report.log"
     if ($LASTEXITCODE -or !(Select-String -LiteralPath "$out/report.log" -SimpleMatch 'Review PASS')){throw 'UI validation failed'}

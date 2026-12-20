@@ -10,7 +10,7 @@ $run=New-BeRunCache
 Push-Location $root
 try {
     $out=$run.FullName
-    $null=Invoke-BeProcess $compiler @('build-bin','tests/BrowserScale.wang','--backend','native','--no-plugins','-o',"$out/bin") 300 -SlotWaitSeconds 30
+    $null=Invoke-BeBuildBin -Wang $compiler -Entry 'tests/BrowserScale.wang' -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
     $proj="$out/临时项目"
     [void][IO.Directory]::CreateDirectory("$proj/assets")
     for($i=3999;$i -ge 0;$i--){

@@ -61,7 +61,7 @@ try {
     try {
         $out=$cache.FullName
         $bin="$out/diagnose"
-        $null=Invoke-BeProcess $wang @('build-bin','src/main.wang','--backend','native','--no-plugins','-o',$bin) 300 -SlotWaitSeconds 30
+        $null=Invoke-BeBuildBin -Wang $wang -Entry 'src/main.wang' -OutDir $bin -Root $diagnose -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
         $exe="$bin/$(Get-BeExecutableName 'Shader2dDiagnose')"
         if(!(Test-Path -LiteralPath $exe)){throw "Missing diagnose binary: $exe"}
         $probe=@(Invoke-BeProcess $exe @('probe') 90 -SlotWaitSeconds 30) -join "`n"

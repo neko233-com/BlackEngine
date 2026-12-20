@@ -13,7 +13,7 @@ $written='{"format":"be.gamepad/1","south":0,"east":64,"rt":18}'
 $name='gamepad.settings.json'
 Push-Location -LiteralPath $root
 try {
-    Invoke-BeProcess $Wang @('build-bin','tests/PadStorage.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeBuildBin -Wang $Wang -Entry 'tests/PadStorage.wang' -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
 } finally { Pop-Location }
 
 function New-Game($Label) {

@@ -96,7 +96,7 @@ try{
     Push-Location -LiteralPath $app
     try {
         $source=if($ImageFrame){'tests/ImageFrame.wang'}else{'tests/EditorBench.wang'}
-        Invoke-BeProcess $wang @('build-bin',$source,'--backend','native','--no-plugins','-o',"$out/bin") 300 -SlotWaitSeconds 30 | ForEach-Object {
+        Invoke-BeBuildBin -Wang $wang -Entry $source -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300 | ForEach-Object {
             if($_ -match 'error|failed'){Write-Warning $_}
         }
     } finally {Pop-Location}

@@ -27,7 +27,7 @@ try {
     [IO.File]::WriteAllText($scene,$original)
     Push-Location -LiteralPath "$PSScriptRoot/.."
     try {
-        $build=Invoke-BeProcess $Wang @('build-bin','tests/DocumentStorage.wang','--backend','native','--no-plugins','-o',"$out/bin") 300 -SlotWaitSeconds 30
+        $build=Invoke-BeBuildBin -Wang $Wang -Entry 'tests/DocumentStorage.wang' -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
         $exe="$out/bin/BlackEngine-Editor.exe"
         $stream=[IO.File]::Open($game,'Open','Read','Read')
         try { Invoke-BeProcess $exe @($project,'locked') 60 -SlotWaitSeconds 30 }

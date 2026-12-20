@@ -95,7 +95,7 @@ try {
     [IO.File]::Copy("$root/wang.toml","$base/wang.toml")
     Push-Location $base
     try{
-        Invoke-BeProcess $compiler @('build-bin',$entry,'--backend','native','--no-plugins','-o','bin') 120 | Out-Null
+        Invoke-BeBuildBin -Wang $compiler -Entry $entry -OutDir 'bin' -Root $base -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 120 | Out-Null
         $exe=@(Get-ChildItem ./bin -File -Filter '*.exe')
         if($exe.Count -ne 1){throw 'Texture tool build incomplete'}
         $result=Invoke-BeProcess $exe[0].FullName @($Format,"$w","$h") 240 | ConvertFrom-Json

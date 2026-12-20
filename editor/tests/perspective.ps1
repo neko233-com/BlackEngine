@@ -10,7 +10,7 @@ $out=[IO.Directory]::CreateDirectory("$root/build/perspective-$([guid]::NewGuid(
 "Perspective probe: $out"
 Push-Location $root
 try {
-    Invoke-BeProcess $Wang @('build-bin','tests/Perspective.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+    Invoke-BeBuildBin -Wang $Wang -Entry 'tests/Perspective.wang' -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
     [void][IO.Directory]::CreateDirectory("$out/bin/fonts")
     foreach ($file in 'NotoSansSC-Regular.ttf','NotoSerifSC-Regular.ttf') {
         Copy-Item -LiteralPath "$guiRoot/fonts/private/$file" -Destination "$out/bin/fonts"

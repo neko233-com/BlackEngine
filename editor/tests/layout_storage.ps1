@@ -8,7 +8,7 @@ if(!$RunCases){
     Push-Location -LiteralPath "$PSScriptRoot/.."
     try {
         $out=$run.FullName
-        Invoke-BeProcess $Wang @('build-bin','tests/LayoutStorage.wang','--backend','native','--no-plugins','-o',"$out/bin") 300
+        Invoke-BeBuildBin -Wang $Wang -Entry 'tests/LayoutStorage.wang' -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
         Copy-Item -LiteralPath $PSCommandPath -Destination "$out/layout_storage.ps1"
         $pwsh=Join-Path $PSHOME $(if($IsWindows){'pwsh.exe'}else{'pwsh'})
         Invoke-BeProcess $pwsh @('-NoProfile','-NonInteractive','-File',"$out/layout_storage.ps1",'-RunCases') 180

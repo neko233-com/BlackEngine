@@ -10,7 +10,7 @@ $timer=[Diagnostics.Stopwatch]::StartNew()
 $run=New-BeRunCache
 Push-Location -LiteralPath "$PSScriptRoot/.."
 try {
-    $null=Invoke-BeProcess $wang @('build-bin','tests/HierarchyBench.wang','--backend','native','--no-plugins','-o',$run.FullName) 180 -SlotWaitSeconds 30
+    $null=Invoke-BeBuildBin -Wang $wang -Entry 'tests/HierarchyBench.wang' -OutDir $run.FullName -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 180
     $raw=Invoke-BeProcess "$($run.FullName)/BlackEngine-Editor.exe" @() 120 -SlotWaitSeconds 30
     $results=[ordered]@{scope='hierarchy';backend='native';rows=4096;rounds=5}
     $samples=@{focus=@();search=@();fold=@()}

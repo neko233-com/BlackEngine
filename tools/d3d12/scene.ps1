@@ -13,7 +13,7 @@ $mesh="$dir/scene.bemesh"
 $cook=@{Scene=$Scene;OutFile=$mesh}
 if ($Tint) { $cook.Tint=$Tint }
 & "$PSScriptRoot/../cook-scene.ps1" @cook
-try { Invoke-BeProcess $wang @('build-bin',"$PSScriptRoot/Scene.wang",'--backend','native','--no-plugins','-o',$dir) 600 }
+try { Invoke-BeBuildBin -Wang $wang -Entry "$PSScriptRoot/Scene.wang" -OutDir $dir -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 600 }
 catch { throw "D3D12 scene AOT build failed: $_" }
 $exe="$dir/blackengine.exe"
 $p=Start-Process -FilePath $exe -WorkingDirectory $dir -WindowStyle Hidden -PassThru -RedirectStandardOutput "$dir/stdout.log" -RedirectStandardError "$dir/stderr.log"

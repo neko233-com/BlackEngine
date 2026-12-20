@@ -43,7 +43,7 @@ try {
             Invoke-BeProcess $wang @('run', "src/$name.wang") $TimeoutSeconds
         } else {
             $out = Join-Path $work.FullName "build/shot-$(Split-Path $name -Leaf)"
-            Invoke-BeProcess $wang @('build-bin', "src/$name.wang", '--backend', 'native', '--no-plugins', '-o', $out) $TimeoutSeconds
+            Invoke-BeBuildBin -Wang $wang -Entry "src/$name.wang" -OutDir $out -Root $work.FullName -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds $TimeoutSeconds
             Invoke-BeProcess (Join-Path $out (Get-BeExecutableName 'blackengine')) -TimeoutSeconds $TimeoutSeconds
         }
         foreach ($path in $paths) {

@@ -11,7 +11,7 @@ $out=[IO.Directory]::CreateDirectory("$root/build/d3d12-$([guid]::NewGuid().ToSt
 $report=[ordered]@{format='be.d3d12/1';status='failed';backend='Direct3D 12';featureLevelRequested='12_0';timeoutMs=5000}
 Push-Location $out
 try {
-    try { Invoke-BeProcess $Wang @('build-bin',"$PSScriptRoot/Probe.wang",'--backend','native','--no-plugins','-o',$out) 600 }
+    try { Invoke-BeBuildBin -Wang $Wang -Entry "$PSScriptRoot/Probe.wang" -OutDir $out -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 600 }
     catch { throw "D3D12 native compile failed: $_" }
     $p=Start-Process -FilePath "$out/blackengine.exe" -WorkingDirectory $out -WindowStyle Hidden -PassThru -RedirectStandardOutput "$out/stdout.log" -RedirectStandardError "$out/stderr.log"
     if (!$p.WaitForExit(30000)) { $p.Kill(); $p.WaitForExit();throw 'D3D12 process timed out' }

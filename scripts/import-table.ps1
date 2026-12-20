@@ -28,11 +28,11 @@ try{
     # directory. Neither the project nor the workbook supplies executable code.
     Push-Location -LiteralPath $ExcelRoot
     try{
-        Invoke-BeProcess $wang @('build-bin','tools/export.wang','--backend','native','--no-plugins','-o',"$base/xlsx") 240 | Out-Null
+        Invoke-BeBuildBin -Wang $wang -Entry 'tools/export.wang' -OutDir "$base/xlsx" -Root $ExcelRoot -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 240 | Out-Null
     }finally{Pop-Location}
     Push-Location -LiteralPath $root
     try{
-        Invoke-BeProcess $wang @('build-bin','src/tools/CheckConfig.wang','--backend','native','--no-plugins','-o',"$base/engine") 240 | Out-Null
+        Invoke-BeBuildBin -Wang $wang -Entry 'src/tools/CheckConfig.wang' -OutDir "$base/engine" -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 240 | Out-Null
     }finally{Pop-Location}
     Push-Location -LiteralPath $base
     try{
