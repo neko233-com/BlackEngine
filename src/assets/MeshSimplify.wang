@@ -1,0 +1,167 @@
+// Deterministic pure-Wang mesh simplification using vertex clustering.
+// Suitable for offline LOD / target-device triangle budgets; no C/JS bridge.
+import "../core/Scene.wang" as scene;
+import "../core/Bmath.wang" as bm;
+@Version("1")
+
+pub class Result {
+    ok:bool;
+    reason:string;
+    mesh:scene.Mesh;
+    source_vertices:int64;
+    vertices:int64;
+    triangles:int64;
+    grid:int64;
+}
+
+fn Empty()->scene.Mesh{
+    return new scene.Mesh{positions:List.New(),normals:List.New(),uvs:List.New(),indices:List.New()};
+}
+fn Failed(reason:string,src:int64)->Result{
+    return new Result{ok:false,reason:reason,mesh:Empty(),source_vertices:src,vertices:0,triangles:0,grid:0};
+}
+fn Copy(src:scene.Mesh)->scene.Mesh{
+    let out=Empty();
+    var i:int32=0;
+    while(i<src.positions.Len()){out.positions.Push(src.positions.Get(i));i+=1;}
+    i=0;while(i<src.normals.Len()){out.normals.Push(src.normals.Get(i));i+=1;}
+    i=0;while(i<src.uvs.Len()){out.uvs.Push(src.uvs.Get(i));i+=1;}
+    i=0;while(i<src.indices.Len()){out.indices.Push(src.indices.Get(i));i+=1;}
+    return out;
+}
+pub fn TriangleCount(m:scene.Mesh)->int64{
+    return (m.indices.Len() as int64)/3;
+}
+fn ClampCell(v:float64,lo:float64,size:float64,grid:int64)->int64{
+    if(size<=0.000000001){return 0;}
+    var c=((v-lo)/size) as int64;
+    if(c<0){c=0;}
+    if(c>=grid){c=grid-1;}
+    return c;
+}
+fn ZeroList(n:int64,v:int64)->List<int64>{
+    let out:List<int64> = List.New();
+    var i:int64=0;while(i<n){out.Push(v);i+=1;}
+    return out;
+}
+fn ZeroFloats(n:int64)->List<float64>{
+    let out:List<float64> = List.New();
+    var i:int64=0;while(i<n){out.Push(0.0);i+=1;}
+    return out;
+}
+fn Cluster(src:scene.Mesh,grid:int64,sourceV:int64)->Result{
+    var mnx:float64=src.positions.Get(0);var mxx:float64=mnx;
+    var mny:float64=src.positions.Get(1);var mxy:float64=mny;
+    var mnz:float64=src.positions.Get(2);var mxz:float64=mnz;
+    var vi:int32=0;
+    while(vi<sourceV){
+        let x=src.positions.Get(vi*3);let y=src.positions.Get(vi*3+1);let z=src.positions.Get(vi*3+2);
+        if(x<mnx){mnx=x;}if(x>mxx){mxx=x;}
+        if(y<mny){mny=y;}if(y>mxy){mxy=y;}
+        if(z<mnz){mnz=z;}if(z>mxz){mxz=z;}
+        vi+=1;
+    }
+    let sx=(mxx-mnx)/ (grid as float64);let sy=(mxy-mny)/ (grid as float64);let sz=(mxz-mnz)/ (grid as float64);
+    let cells=grid*grid*grid;
+    let cellMap=ZeroList(cells,0-1);
+    let vcell=ZeroList(sourceV as int64,0);
+    let hasNormals=src.normals.Len()==sourceV*3;
+    let hasUvs=src.uvs.Len()==sourceV*2;
+    var clusters:int64=0;
+    let sumP:List<float64> = List.New();
+    let sumN:List<float64> = List.New();
+    let sumU:List<float64> = List.New();
+    let counts:List<int64> = List.New();
+    vi=0;
+    while(vi<sourceV){
+        let x=src.positions.Get(vi*3);let y=src.positions.Get(vi*3+1);let z=src.positions.Get(vi*3+2);
+        let gx=ClampCell(x,mnx,sx,grid);let gy=ClampCell(y,mny,sy,grid);let gz=ClampCell(z,mnz,sz,grid);
+        let key=gx+grid*(gy+grid*gz);
+        var cid=cellMap.Get(key as int32);
+        if(cid<0){
+            cid=clusters;clusters+=1;cellMap.Set(key as int32,cid);
+            sumP.Push(0.0);sumP.Push(0.0);sumP.Push(0.0);
+            sumN.Push(0.0);sumN.Push(0.0);sumN.Push(0.0);
+            sumU.Push(0.0);sumU.Push(0.0);
+            counts.Push(0);
+        }
+        vcell.Set(vi,cid);
+        let o=(cid*3) as int32;
+        sumP.Set(o,sumP.Get(o)+x);sumP.Set(o+1,sumP.Get(o+1)+y);sumP.Set(o+2,sumP.Get(o+2)+z);
+        if(hasNormals){sumN.Set(o,sumN.Get(o)+src.normals.Get(vi*3));sumN.Set(o+1,sumN.Get(o+1)+src.normals.Get(vi*3+1));sumN.Set(o+2,sumN.Get(o+2)+src.normals.Get(vi*3+2));}
+        if(hasUvs){let u=(cid*2) as int32;sumU.Set(u,sumU.Get(u)+src.uvs.Get(vi*2));sumU.Set(u+1,sumU.Get(u+1)+src.uvs.Get(vi*2+1));}
+        counts.Set(cid as int32,counts.Get(cid as int32)+1);
+        vi+=1;
+    }
+    let rawIdx:List<int64> = List.New();
+    var ti:int32=0;
+    while(ti<src.indices.Len()){
+        let a=vcell.Get(src.indices.Get(ti) as int32);let b=vcell.Get(src.indices.Get(ti+1) as int32);let c=vcell.Get(src.indices.Get(ti+2) as int32);
+        if(a!=b && b!=c && a!=c){rawIdx.Push(a);rawIdx.Push(b);rawIdx.Push(c);}
+        ti+=3;
+    }
+    let out=Empty();
+    let compact=ZeroList(clusters,0-1);
+    // Two-pass compaction: assign compact ids in first-use order, then emit.
+    var nextId:int64=0;
+    ti=0;
+    while(ti<rawIdx.Len()){
+        var k:int32=0;
+        while(k<3){
+            let cid=rawIdx.Get(ti+k);
+            var nid=compact.Get(cid as int32);
+            if(nid<0){
+                nid=nextId;nextId+=1;compact.Set(cid as int32,nid);
+                let cnt=counts.Get(cid as int32) as float64;
+                let o=(cid*3) as int32;let u=(cid*2) as int32;
+                out.positions.Push(sumP.Get(o)/cnt);out.positions.Push(sumP.Get(o+1)/cnt);out.positions.Push(sumP.Get(o+2)/cnt);
+                if(hasNormals){
+                    let n=bm.V3Norm(bm.V3(sumN.Get(o)/cnt,sumN.Get(o+1)/cnt,sumN.Get(o+2)/cnt));
+                    out.normals.Push(n.x);out.normals.Push(n.y);out.normals.Push(n.z);
+                }
+                if(hasUvs){out.uvs.Push(sumU.Get(u)/cnt);out.uvs.Push(sumU.Get(u+1)/cnt);}
+            }
+            out.indices.Push(nid);
+            k+=1;
+        }
+        ti+=3;
+    }
+    return new Result{ok:true,reason:"",mesh:out,source_vertices:sourceV,vertices:(out.positions.Len() as int64)/3,triangles:TriangleCount(out),grid:grid};
+}
+pub fn Simplify(src:scene.Mesh,targetTriangles:int64)->Result{
+    let sourceV=(src.positions.Len() as int64)/3;
+    if(src.positions.Len()%3!=0 || src.indices.Len()%3!=0){return Failed("invalid_mesh",sourceV);}
+    if(targetTriangles<1){return Failed("invalid_target",sourceV);}
+    if(src.positions.Len()==0 || src.indices.Len()==0){return Failed("empty_mesh",sourceV);}
+    var i:int32=0;
+    while(i<src.indices.Len()){
+        let idx=src.indices.Get(i);
+        if(idx<0 || idx>=sourceV){return Failed("invalid_index",sourceV);}
+        i+=1;
+    }
+    let sourceT=TriangleCount(src);
+    if(sourceT<=targetTriangles){
+        let copy=Copy(src);
+        return new Result{ok:true,reason:"",mesh:copy,source_vertices:sourceV,vertices:sourceV,triangles:sourceT,grid:0};
+    }
+    var best:Result=Failed("cannot_reach_target",sourceV);
+    var grid:int64=1;
+    while(grid<=64){
+        let r=Cluster(src,grid,sourceV);
+        if(r.triangles>targetTriangles){break;}
+        if(r.triangles>0){best=r;}
+        grid+=1;
+    }
+    return best;
+}
+
+pub fn Encode(r:Result)->string{
+    let o=Json.Object();
+    Json.Put(o,"ok",Json.FromBool(r.ok));
+    Json.Put(o,"reason",Json.FromString(r.reason));
+    Json.Put(o,"source_vertices",Json.FromI64(r.source_vertices));
+    Json.Put(o,"vertices",Json.FromI64(r.vertices));
+    Json.Put(o,"triangles",Json.FromI64(r.triangles));
+    Json.Put(o,"grid",Json.FromI64(r.grid));
+    return Json.Stringify(o);
+}

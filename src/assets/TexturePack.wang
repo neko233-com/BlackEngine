@@ -1,5 +1,6 @@
-// Offline KTX 1.0, compressed opaque linear 2D textures. A single packed
-// byte buffer holds the output, including every mip through 1x1.
+// Offline KTX 1.0 compressed linear 2D textures. Opaque textures use
+// ASTC/ETC2/BC7; BC7 mode 6 also preserves alpha with alpha-weighted mips.
+// A single packed byte buffer holds the output, including every mip to 1x1.
 import "../core/TextureAstc.wang" as astc;
 import "../core/TextureEtc2.wang" as etc2;
 import "../core/TextureBc7.wang" as bc7;
@@ -47,9 +48,9 @@ fn LevelSize(w:int64,h:int64,block:int64)->int64{
     return ((w+3)/4)*((h+3)/4)*block;
 }
 
-// Evaluate the exact box area in integer coordinates, including the partial
-// contribution of odd centre rows and columns. Both channel orders use the
-// same independent filter and retain opaque alpha.
+// Exact box downsample with premultiplied (alpha-weighted) colour. Opaque
+// inputs reduce to the previous integer box filter; transparent texels do not
+// bleed black into soft edges, and a fully transparent box stays (0,0,0,0).
 fn Down(src:bytes,w:int64,h:int64)->bytes{
     let nw=NextSize(w);
     let nh=NextSize(h);
@@ -65,7 +66,7 @@ fn Down(src:bytes,w:int64,h:int64)->bytes{
         while (x<nw) {
             let left=x*w;
             let right=left+w;
-            var c0:int64=0;var c1:int64=0;var c2:int64=0;
+            var c0:int64=0;var c1:int64=0;var c2:int64=0;var ca:int64=0;
             var sy=top/nh;
             while (sy*nh<bottom) {
                 let dy=Math.Imin((sy+1)*nh,bottom)-Math.Imax(sy*nh,top);
@@ -75,18 +76,25 @@ fn Down(src:bytes,w:int64,h:int64)->bytes{
                     let weight=dx*dy;
                     let offset=(sy*w+sx)*4;
                     let i=offset as int32;
-                    c0+=weight*src[i];
-                    c1+=weight*src[i+1];
-                    c2+=weight*src[i+2];
+                    let alpha=src[i+3];
+                    let wa=weight*alpha;
+                    c0+=wa*src[i];
+                    c1+=wa*src[i+1];
+                    c2+=wa*src[i+2];
+                    ca+=wa;
                     sx+=1;
                 }
                 sy+=1;
             }
-            let a=(c0+area/2)/area;
-            let b=(c1+area/2)/area;
-            let c=(c2+area/2)/area;
-            dst[to]=a as int32;dst[to+1]=b as int32;dst[to+2]=c as int32;
-            dst[to+3]=255;
+            let a=(ca+area/2)/area;
+            var r0:int64=0;var r1:int64=0;var r2:int64=0;
+            if(ca>0){
+                r0=(c0+ca/2)/ca;
+                r1=(c1+ca/2)/ca;
+                r2=(c2+ca/2)/ca;
+            }
+            dst[to]=r0 as int32;dst[to+1]=r1 as int32;dst[to+2]=r2 as int32;
+            dst[to+3]=a as int32;
             to+=4;x+=1;
         }
         y+=1;
@@ -146,6 +154,51 @@ fn Blocks(src:bytes,w:int64,h:int64,red:int32,gl:int64,dst:bytes,start:int32){
     }
 }
 
+fn BlocksRgba(src:bytes,w:int64,h:int64,red:int32,dst:bytes,start:int32){
+    let blue=2-red;
+    let px:List<int64> = List.New();
+    var at=start;
+    var y:int64=0;
+    var cached:int64=-1;
+    var constant:List<int64> = List.New();
+    while (y<h) {
+        var x:int64=0;
+        while (x<w) {
+            px.Clear();
+            var flat=true;
+            var first:int64=-1;
+            var dy:int64=0;
+            while (dy<4) {
+                let row=Math.Imin(y+dy,h-1)*w;
+                var dx:int64=0;
+                while (dx<4) {
+                    let base=(row+Math.Imin(x+dx,w-1))*4;
+                    let i=base as int32;
+                    let color=(src[i+red] as int64)*16777216+(src[i+1] as int64)*65536+(src[i+blue] as int64)*256+(src[i+3] as int64);
+                    if (first<0) {first=color;}
+                    if (color!=first) {flat=false;}
+                    px.Push(color);
+                    dx+=1;
+                }
+                dy+=1;
+            }
+            var compressed=constant;
+            if (!flat || cached!=first) {
+                compressed=bc7.Bc7EncodeBlockRgba(px);
+                if (flat) {cached=first;constant=compressed;}
+            }
+            var j:int32=0;
+            while (j<compressed.Len()){
+                let value=compressed.Get(j);
+                dst[at]=value as int32;
+                at+=1;j+=1;
+            }
+            x+=4;
+        }
+        y+=4;
+    }
+}
+
 fn Pack(src:bytes,w:int64,h:int64,format:string,red:int32)->Packed{
     var gl:int64=0;
     var block:int64=16;
@@ -155,11 +208,15 @@ fn Pack(src:bytes,w:int64,h:int64,format:string,red:int32)->Packed{
     else {return Failure("unsupported_format");}
     if (w<1 || h<1 || w>8192 || h>8192) {return Failure("invalid_dimensions");}
     if (src.Len()!=w*h*4) {return Failure("invalid_length");}
+    var hasAlpha=false;
     var alpha:int32=3;
     while (alpha<src.Len()){
-        if (src[alpha]!=255) {return Failure("non_opaque_alpha");}
+        if (src[alpha]!=255) {hasAlpha=true;}
         alpha+=4;
     }
+    // BC7 mode 6 carries independent RGBA endpoints; ASTC/ETC2 encoders in
+    // this slice remain opaque-only and reject non-opaque input explicitly.
+    if (hasAlpha && format!="bc7") {return Failure("non_opaque_alpha");}
 
     var width=w;var height=h;
     var levels:int64=1;
@@ -178,7 +235,8 @@ fn Pack(src:bytes,w:int64,h:int64,format:string,red:int32)->Packed{
     while (i<levels) {
         let size=LevelSize(width,height,block);
         U32(out,at,size);
-        Blocks(pixels,width,height,red,gl,out,at+4);
+        if (format=="bc7" && hasAlpha) {BlocksRgba(pixels,width,height,red,out,at+4);}
+        else {Blocks(pixels,width,height,red,gl,out,at+4);}
         at+=4+(size as int32);
         i+=1;
         if (i<levels) {

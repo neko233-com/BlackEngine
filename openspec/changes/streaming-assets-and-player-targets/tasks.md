@@ -10,4 +10,4 @@
 - [ ] 2.1 Validate iOS Swift and Metal on Xcode, macOS player and Android device decoding.
 - [ ] 2.2 Exercise WeChat DevTools and a documented native Metal provider where available.
 - [ ] 2.3 Integrate and test the trusted Wang publisher host, external key distribution and signed bundle release policy on each player.
-- [ ] 2.4 Add mesh simplification and alpha-capable texture cooking with target-device quality budgets.
+- [ ] 2.4 Add mesh simplification and alpha-capable texture cooking with target-device quality budgets. Progress 2026-12-20: BC7 mode-6 RGBA alpha cooking + premultiplied alpha-weighted mips in `TexturePack` (VM/native `TexturePack` 7/7, `TextureBc7` 8/8) and pure-Wang deterministic vertex-clustering `MeshSimplify` with triangle budgets (`MeshSimplify.test.wang` VM/native 3/3) landed; device-specific mesh/texture budget calibration on target hardware remains external.

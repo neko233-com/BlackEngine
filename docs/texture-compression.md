@@ -48,7 +48,8 @@
 - 单 subset RGBA 模式：7-bit mode 前缀 + 8 个 7-bit 端点分量（R0 R1 G0 G1 B0 B1 A0 A1）+ 每端点 1 个 p-bit + 16 个 4-bit 索引（锚点 texel 0 省掉最高位）= **128 bit = 16 字节**。
 - 端点 8-bit 值 = 7-bit 值 × 2 + p-bit；4-bit 索引权重为官方 16 级表 `0,4,9,13,17,21,26,30,34,38,43,47,51,55,60,64`（分母 64），插值带 +32 舍入。
 - 锚点约束：texel 0 的索引最高位被省略；编码器在锚点最优索引 > 7 时交换端点并把全部索引取补（`interp(e0,e1,w) == interp(e1,e0,64-w)`，数学等价）。
-- 编码器：通道包围盒端点 → p-bit 按 4 通道总误差选 → 16 级最近索引。
+- 编码器：通道包围盒端点 → p-bit 按奇偶可表示误差选（p=0 精确偶数、p=1 精确奇数）→ 16 级最近索引。
+- RGBA：`Bc7EncodeBlockRgba`/`Bc7DecodeBlockRgba` 编解码 RGBA mode 6（独立 alpha 端点）；`TexturePack` 对 BC7 非不透明输入输出 alpha 感知权重 mip（预乘 alpha 下采样，全透明块保持 (0,0,0,0)）。ASTC/ETC2 编码器当前仍仅不透明，收到非不透明 alpha 显式拒绝 `non_opaque_alpha`。
 
 **外部校验**（不是自己验证自己）：用 MSVC 编译 bc7enc_rdo 的 `bc7decomp` 参考解码器为临时校验器，同一 block 两边解码逐像素比对：
 
@@ -118,7 +119,8 @@ pixel 15 -> (128,128,100) Wang -> (128,128,100)
 | 纹理 asset 路径缓存 / 引用计数 / 换图 | done | `tests/TextureAsset.test.wang` 5/5 |
 | 解释器 + native AOT | done | 两个文件均 `--native` 通过 |
 | BC1 透明/alpha 编码 | partial | 解码支持索引 3 透明；编码器只出不透明模式 |
-| BC7 mode 6 编解码 | done | `tests/TextureBc7.test.wang` 6/6，解释器 + native；已知向量经 bc7decomp 与 GPU 硬件 BC7 解码器双重校验 |
+| BC7 mode 6 编解码（RGB + RGBA alpha） | done | `tests/TextureBc7.test.wang` 8/8（含 RGBA 参考向量、alpha 梯度），解释器 + native；已知 RGB 向量经 bc7decomp 与 GPU 硬件 BC7 解码器双重校验 |
+| BC7 alpha 纹理烹饪 + alpha 加权 mip | done | `tests/TexturePack.test.wang` 7/7，解释器 + native；`TexturePack` BC7 支持透明输入，ASTC/ETC2 仍拒绝非不透明 alpha |
 | BC7 其余模式 / ASTC | planned | 需官方位布局 + 外部校验器；本轮未做 |
 | ETC2 解码（全部 4 模式） | done | 与 detex 参考解码器 256 块逐像素一致；`texture_etc2` 4/4，解释器 + native |
 | ETC2 编码（individual/differential + 表搜索） | done | 渐变 MAE 6.62；编码块经 detex 解码 64/64 一致；`texture_etc2` 6/6，解释器 + native |
