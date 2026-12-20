@@ -30,7 +30,7 @@ function Invoke-Json([string[]]$Arguments) {
 $r = Invoke-Json @('self-test')
 Check 'self-test exits 0' ($r.ExitCode -eq 0) $r.Text
 Check 'self-test ok' ($r.Json -and $r.Json.ok -eq $true) $r.Text
-Check 'self-test knew 22 stages' ($r.Json -and $r.Json.stages -eq 22)
+Check 'self-test knew 23 stages' ($r.Json -and $r.Json.stages -eq 23)
 
 $r = Invoke-Json @('plan', '-Stage', 'windows-release', '-Project', 'build/garden', '-Version', '0.3.1', '-UpdateUrl', 'https://feed.invalid/', '-PublicKey', 'abcd', '-Env', 'staging')
 Check 'plan windows-release exits 0' ($r.ExitCode -eq 0) $r.Text
@@ -55,6 +55,10 @@ Check 'visual stage is be verify-shots' ($r.ExitCode -eq 0 -and $r.Json.steps.Co
 
 $r = Invoke-Json @('plan', '-Stage', 'agent')
 Check 'agent stage runs test-agent.ps1' ($r.ExitCode -eq 0 -and $r.Json.steps.Count -eq 1 -and $r.Json.steps[0].tool -eq 'scripts/test-agent.ps1') $r.Text
+
+$r = Invoke-Json @('plan', '-Stage', 'kiri', '-OutDir', 'build/ci/kiri-plan')
+Check 'kiri stage runs verify-kiri.ps1' ($r.ExitCode -eq 0 -and $r.Json.steps.Count -eq 1 -and $r.Json.steps[0].tool -eq 'scripts/verify-kiri.ps1') $r.Text
+Check 'kiri stage writes own report' (($r.Json.steps[0].arguments -join ' ') -match 'kiri-verify\.json') ($r.Json.steps[0].arguments -join ' ')
 
 $r = Invoke-Json @('plan', '-Stage', 'windows-release', '-Env', 'staging')
 Check 'relative artifacts base stays inside workspace' ((($r.Json.outDir -replace '\\', '/')) -eq ((Join-Path $root 'build/ci') -replace '\\', '/')) "$($r.Json.outDir)"
@@ -162,6 +166,8 @@ Check 'engine CLI doc exists' (Test-Path -LiteralPath (Join-Path $root 'docs/age
 Check 'tool registry module exists' (Test-Path -LiteralPath (Join-Path $root 'src/tools/ToolRegistry.wang'))
 Check 'editor tools module exists' (Test-Path -LiteralPath (Join-Path $root 'src/editor/EditorTools.wang'))
 Check 'agent CLI test script exists' (Test-Path -LiteralPath (Join-Path $root 'scripts/test-agent.ps1'))
+Check 'kiri verification script exists' (Test-Path -LiteralPath (Join-Path $root 'scripts/verify-kiri.ps1'))
+Check 'kiri verification doc exists' (Test-Path -LiteralPath (Join-Path $root 'docs/kiri.md'))
 
 $envWhitelist = @('dev', 'staging', 'prod', 'wechat', 'douyin')
 $pipelineFiles = @()
@@ -185,7 +191,7 @@ foreach ($rel in $pipelinePaths) {
 }
 $commonText = ($pipelineFiles | Where-Object { $_.Name -eq 'blackengine-common.pipeline.ts' } | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw })
 Check 'common declares BE_HOT_FULL' ($commonText -match "parameter\('BE_HOT_FULL', 'boolean'")
-foreach ($stageName in @('check', 'test', 'agent', 'gate', 'all', 'pack', 'shader-lint', 'shader-probe', 'shader-verify', 'hot')) {
+foreach ($stageName in @('check', 'test', 'agent', 'kiri', 'gate', 'all', 'pack', 'shader-lint', 'shader-probe', 'shader-verify', 'hot')) {
     Check "common exposes stage $stageName" ($commonText -match "'$stageName'")
 }
 $releaseText = ($pipelineFiles | Where-Object { $_.Name -eq 'blackengine-release.pipeline.ts' } | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw })
@@ -207,7 +213,7 @@ $bwStaticText = (& $pwsh -NoProfile -NonInteractive -File (Join-Path $buildworld
 Check 'buildworld static verification exits 0' ($LASTEXITCODE -eq 0) $bwStaticText
 
 # ---- pure pwsh + Wang rule: no banned interpreter in CI sources ----
-$ciSources = @((Join-Path $root 'ci/blackengine-ci.ps1'), (Join-Path $root 'scripts/test-agent.ps1')) + @($pipelineFiles.FullName) + @((Join-Path $buildworldDir 'buildworld-common.ps1'), (Join-Path $buildworldDir 'register-projects.ps1'), (Join-Path $buildworldDir 'verify-buildworld.ps1'), (Join-Path $buildworldDir 'plan-buildworld.ps1'))
+$ciSources = @((Join-Path $root 'ci/blackengine-ci.ps1'), (Join-Path $root 'scripts/test-agent.ps1'), (Join-Path $root 'scripts/verify-kiri.ps1')) + @($pipelineFiles.FullName) + @((Join-Path $buildworldDir 'buildworld-common.ps1'), (Join-Path $buildworldDir 'register-projects.ps1'), (Join-Path $buildworldDir 'verify-buildworld.ps1'), (Join-Path $buildworldDir 'plan-buildworld.ps1'))
 foreach ($src in $ciSources) {
     $srcText = Get-Content -LiteralPath $src -Raw
     $name = [IO.Path]::GetFileName($src)

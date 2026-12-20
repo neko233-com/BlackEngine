@@ -13,6 +13,7 @@
       check       environment report (tools/be.ps1 status)
       test        scripts/test.ps1 (-Jobs, optional -RequireNativeCoverage)
       agent       scripts/test-agent.ps1 (engine CLI tool surface: tools/call/batch/pack)
+      kiri        scripts/verify-kiri.ps1 (opt-in Kiri container runtime probe/smoke; not in gate)
       visual      tools/be.ps1 verify-shots (src/tools/VerifyShots.wang)
       render      tools/be.ps1 render demo
       pack        scripts/pack.ps1 (engine zip + SHA256SUMS; Windows x64 host only)
@@ -111,6 +112,9 @@ function Get-StageSteps([string]$Name) {
         'agent' {
             return @(New-Step 'agent-cli' 'scripts/test-agent.ps1' @())
         }
+        'kiri' {
+            return @(New-Step 'kiri-verify' 'scripts/verify-kiri.ps1' @('-OutFile', "$artifactBase/kiri-verify.json"))
+        }
         'visual' {
             return @(New-Step 'verify-shots' 'tools/be.ps1' @('verify-shots'))
         }
@@ -182,7 +186,7 @@ function Get-StageSteps([string]$Name) {
         'web-release' { return @(Get-StageSteps 'web') }
         'pack-release' { return @(Get-StageSteps 'pack') }
         default {
-            $known = 'check,test,agent,visual,render,pack,windows,android,ios,web,minigame,hot,shader-lint,shader-probe,shader-verify,gate,all,windows-release,android-release,ios-release,web-release,pack-release,smoke'
+            $known = 'check,test,agent,kiri,visual,render,pack,windows,android,ios,web,minigame,hot,shader-lint,shader-probe,shader-verify,gate,all,windows-release,android-release,ios-release,web-release,pack-release,smoke'
             if ($Name -match '^(dev|staging|prod)\.') { return (Get-StageSteps ($Name -replace '^[^.]+\.', '')) }
             throw "unknown stage '$Name' (known: $known)"
         }
@@ -246,7 +250,7 @@ if ($Command -eq 'plan') {
 
 if ($Command -eq 'self-test') {
     # Structural checks that need no child processes: every stage resolves to >= 1 step.
-    $names = 'check', 'test', 'agent', 'visual', 'render', 'pack', 'windows', 'android', 'ios', 'web', 'hot',
+    $names = 'check', 'test', 'agent', 'kiri', 'visual', 'render', 'pack', 'windows', 'android', 'ios', 'web', 'hot',
         'shader-lint', 'shader-probe', 'shader-verify', 'gate', 'all',
         'windows-release', 'android-release', 'ios-release', 'web-release', 'pack-release', 'smoke'
     $errors = [System.Collections.Generic.List[string]]::new()

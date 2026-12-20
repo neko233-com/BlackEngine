@@ -8,9 +8,9 @@
 | 文件 | 用途 |
 |---|---|
 | `ci/blackengine-ci.ps1` | 唯一命令入口：`plan` / `run` / `doctor` / `self-test`。`-DryRun` 只解析步骤并写报告。 |
-| `ci/test-ci.ps1` | 离线测试：dispatcher 计划/参数透传/dry-run/失败路径/报告字段/主机平台自适应 + BuildWorld 配置静态审计、24 项目离线 dry-run plan、`verify-buildworld.ps1 -StaticOnly`（180 项断言）。 |
+| `ci/test-ci.ps1` | 离线测试：dispatcher 计划/参数透传/dry-run/失败路径/报告字段/主机平台自适应 + BuildWorld 配置静态审计、24 项目离线 dry-run plan、`verify-buildworld.ps1 -StaticOnly`（203 项断言）。 |
 | `ci/buildworld/projects.json` | 24 个 BuildWorld 项目注册表：8 平台 × `dev`/`staging`/`prod`，每项声明 SCM 流水线路径与项目级 `DEPLOY_ENV`。 |
-| `ci/buildworld/pipelines/blackengine-common.pipeline.ts` | 公共门禁（gate/check/test/agent/visual/render/pack/shader-*/hot/smoke，Windows/Linux/macOS 通用）。 |
+| `ci/buildworld/pipelines/blackengine-common.pipeline.ts` | 公共门禁（gate/check/test/agent/kiri/visual/render/pack/shader-*/hot/smoke，Windows/Linux/macOS 通用）；`kiri` 为 opt-in 容器验证，不在 gate。 |
 | `ci/buildworld/pipelines/blackengine-windows.pipeline.ts` | Windows x64 Player：`windows-release` = MSI + 源包 + 引擎 zip。 |
 | `ci/buildworld/pipelines/blackengine-android.pipeline.ts` | Android：`android-release` = APK（可选 AAB）+ 引擎 zip。 |
 | `ci/buildworld/pipelines/blackengine-ios.pipeline.ts` | iOS：源包；设置 `APPLE_TEAM_ID` 时在 macOS arm64 追加 `tools/ios/archive.ps1` 签名归档。 |
@@ -56,6 +56,7 @@ pwsh -NoProfile -File ci\blackengine-ci.ps1 doctor
 | `check` | `tools/be.ps1 status` | 环境/能力面自检 |
 | `test` | `scripts/test.ps1 -Jobs N [-RequireNativeCoverage]` | 解释器 + native 套件；`-RequireNativeCoverage` 要求 native 覆盖 |
 | `agent` | `scripts/test-agent.ps1` | 引擎 CLI 验收：`tools/be.ps1 agent` 实跑 `tools/resources/resource/stats/call/batch/pack`，写 `build/ci/agent-cli.json` |
+| `kiri` | `scripts/verify-kiri.ps1 -OutFile build/ci/kiri-verify.json` | opt-in Kiri 容器探针/smoke：检查 `kiri`/`docker`/cgroup2，拉镜像并跑 `linux/amd64` `uname -sm`；宿主缺前提时 `status=blocked` 并 exit 1；不在 gate。详见 `docs/kiri.md` |
 | `visual` | `tools/be.ps1 verify-shots`（`src/tools/VerifyShots.wang`） | 截图视觉验证门禁 |
 | `render` | `tools/be.ps1 render demo` | 跑 native 产物 |
 | `pack` | `scripts/pack.ps1 [-Version V]` | 引擎 zip + SHA256SUMS（仅 Windows x64 host） |
@@ -152,3 +153,4 @@ BuildWorld 服务端的流水线格式校验端点：`POST /api/pipeline-validat
 - [ ] `ios` 的 `tools/ios/archive.ps1` 签名归档（缺 Mac/Xcode 环境）。
 - [ ] Android 发布 keystore 在 BuildWorld secret 环境变量下的非交互签名（受交互终端限制，未实装）。
 - [ ] Linux 上 `tools/player.ps1 web` 与 `tools/pack-web.ps1` 实跑（dispatcher 已跨平台，但 `pack-web` 仅本机 Windows 实跑过）。
+- [ ] Kiri 容器内执行 BuildWorld 流水线阶段与跨平台验证（Linux x86 / Windows x86 MinGW+Wine）：本机沙箱 cgroup2 只读、宿主根 overlay 禁止嵌套 overlay、无 `/dev/kvm`，Kiri 镜像可拉取但容器启动失败；脚本与 BuildWorld `kiri` 阶段已接入，待具备可写 cgroup2 的宿主实跑。详见 `docs/kiri.md`。

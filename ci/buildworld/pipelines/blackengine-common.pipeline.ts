@@ -17,7 +17,7 @@ export default definePipeline({
       description: '目标环境，透传 ci/blackengine-ci.ps1 -Env',
     }),
     parameter('STAGE', 'choice', {
-      choices: ['gate', 'all', 'check', 'test', 'agent', 'visual', 'render', 'pack', 'shader-lint', 'shader-probe', 'shader-verify', 'hot', 'smoke'],
+      choices: ['gate', 'all', 'check', 'test', 'agent', 'kiri', 'visual', 'render', 'pack', 'shader-lint', 'shader-probe', 'shader-verify', 'hot', 'smoke'],
       default: 'gate',
       required: true,
       description: '执行阶段',

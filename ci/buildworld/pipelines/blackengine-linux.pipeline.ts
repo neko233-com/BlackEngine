@@ -11,7 +11,7 @@ export default definePipeline({
   disableConcurrent: true,
   parameters: [
     parameter('LINUX_STAGE', 'choice', {
-      choices: ['gate', 'check', 'test', 'agent', 'shader-lint', 'shader-probe', 'shader-verify', 'visual', 'hot', 'smoke'],
+      choices: ['gate', 'check', 'test', 'agent', 'kiri', 'shader-lint', 'shader-probe', 'shader-verify', 'visual', 'hot', 'smoke'],
       default: 'gate',
       required: true,
       description: 'Linux 门禁阶段；gate = check + test + agent + shader-lint + visual',
