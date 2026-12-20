@@ -1,0 +1,754 @@
+// wang-aseprite — binary .ase/.aseprite sprite parser in pure Wang.
+// Parses the 128-byte header, frames, layer chunks (0x2004), cel chunks
+// (0x2005, raw or zlib-compressed; linked cels resolved at composite time),
+// tags (0x2018), palettes (0x2019) and slices (0x2022). Tilemap cels are
+// decoded with tile IDs/flip flags; tileset image lookup stays host-side.
+// CompositeFrame applies Aseprite separable blend modes (normal/multiply/
+// screen/overlay/darken/lighten/dodge/burn/hard-light/soft-light/difference/
+// exclusion/addition/subtract/divide) into an RGBA8 canvas.
+
+import binary;
+import zlib;
+
+pub class Layer {
+    Name: string;
+    Flags: int64;
+    Type: int64;
+    ChildLevel: int64;
+    DefaultWidth: int64;
+    DefaultHeight: int64;
+    BlendMode: int64;
+    Opacity: int64;
+    Visible: bool;
+    Group: bool;
+}
+
+pub class Tile {
+    ID: int64;
+    XFlip: bool;
+    YFlip: bool;
+    DiagonalFlip: bool;
+}
+
+pub class Cel {
+    LayerIndex: int64;
+    X: int64;
+    Y: int64;
+    Opacity: int64;
+    Type: int64;
+    ZIndex: int64;
+    Width: int64;
+    Height: int64;
+    LinkFrame: int64;
+    Pixels: bytes;
+    PixelsOk: bool;
+    Tiles: List<Tile>;
+    TilesOk: bool;
+    Error: string;
+}
+
+pub class PaletteEntry {
+    R: int64;
+    G: int64;
+    B: int64;
+    A: int64;
+    Name: string;
+}
+
+pub class Tag {
+    Name: string;
+    From: int64;
+    To: int64;
+    Direction: int64;
+    Repeat: int64;
+    ColorR: int64;
+    ColorG: int64;
+    ColorB: int64;
+}
+
+pub class Slice {
+    Name: string;
+    X: int64;
+    Y: int64;
+    Width: int64;
+    Height: int64;
+    HasNinePatch: bool;
+    CenterX: int64;
+    CenterY: int64;
+    CenterWidth: int64;
+    CenterHeight: int64;
+}
+
+pub class Frame {
+    DurationMs: int64;
+    Layers: List<Layer>;
+    Cels: List<Cel>;
+    Tags: List<Tag>;
+    Slices: List<Slice>;
+    Palette: List<PaletteEntry>;
+}
+
+pub class Document {
+    Ok: bool;
+    Error: string;
+    Width: int64;
+    Height: int64;
+    ColorDepth: int64;
+    Frames: List<Frame>;
+    // Convenience views from frame 0 (layers/tags/slices/palette are global
+    // metadata in practice and repeated or emitted once in the first frame).
+    Layers: List<Layer>;
+    Tags: List<Tag>;
+    Slices: List<Slice>;
+    Palette: List<PaletteEntry>;
+}
+
+pub class Composite {
+    Ok: bool;
+    Error: string;
+    Width: int64;
+    Height: int64;
+    Pixels: bytes;
+}
+
+fn U16(d: bytes, p: int32) -> int64 { return binary.read_le(d, p, 2); }
+fn I16(d: bytes, p: int32) -> int64 { return binary.read_signed_le(d, p, 2); }
+fn U32(d: bytes, p: int32) -> int64 { return binary.read_le(d, p, 4); }
+fn U8(d: bytes, p: int32) -> int64 { return binary.read_le(d, p, 1); }
+
+fn ReadString(d: bytes, p: int32, end: int32, next: List<int32>) -> string {
+    if (p + 2 > end) { next[0] = -1; return ""; }
+    let n = U16(d, p) as int32;
+    if (p + 2 + n > end) { next[0] = -1; return ""; }
+    next[0] = p + 2 + n;
+    if (n == 0) { return ""; }
+    return d.Slice(p + 2, p + 2 + n).AsString();
+}
+
+fn BadDoc(err: string) -> Document {
+    return new Document {
+        Ok: false, Error: err, Width: 0, Height: 0, ColorDepth: 0,
+        Frames: List.New(), Layers: List.New(), Tags: List.New(),
+        Slices: List.New(), Palette: List.New()
+    };
+}
+
+fn BytesPerPixel(depth: int64) -> int64 {
+    if (depth == 8) { return 1; }
+    if (depth == 16) { return 2; }
+    if (depth == 32) { return 4; }
+    return 0;
+}
+
+fn DefaultPalette() -> List<PaletteEntry> {
+    let p: List<PaletteEntry> = List.New();
+    var i: int32 = 0;
+    while (i < 256) {
+        p.Push(new PaletteEntry {
+            R: i, G: i, B: i, A: 255, Name: ""
+        });
+        i += 1;
+    }
+    return p;
+}
+
+fn ParseLayer(d: bytes, p: int32, end: int32) -> Layer {
+    if (p + 18 > end) { return new Layer {
+        Name: "", Flags: 0, Type: 0, ChildLevel: 0, DefaultWidth: 0,
+        DefaultHeight: 0, BlendMode: 0, Opacity: 0, Visible: false, Group: false
+    }; }
+    let flags = U16(d, p + 0);
+    let ltype = U16(d, p + 2);
+    let child = U16(d, p + 4);
+    let dw = U16(d, p + 6);
+    let dh = U16(d, p + 8);
+    let blend = U16(d, p + 10);
+    let opacity = U8(d, p + 12);
+    let next: List<int32> = List.New();
+    next.Push(-1);
+    let name = ReadString(d, p + 16, end, next);
+    return new Layer {
+        Name: name, Flags: flags, Type: ltype, ChildLevel: child,
+        DefaultWidth: dw, DefaultHeight: dh, BlendMode: blend,
+        Opacity: opacity, Visible: (flags % 2) == 1, Group: ltype == 1
+    };
+}
+
+fn BadCel(layer: int64, err: string) -> Cel {
+    return new Cel {
+        LayerIndex: layer, X: 0, Y: 0, Opacity: 0, Type: 0, ZIndex: 0,
+        Width: 0, Height: 0, LinkFrame: -1, Pixels: Bytes.New(0),
+        PixelsOk: false, Tiles: List.New(), TilesOk: false, Error: err
+    };
+}
+
+fn ParseCel(d: bytes, p: int32, end: int32, depth: int64) -> Cel {
+    if (p + 16 > end) { return BadCel(-1, "truncated_cel_header"); }
+    let layer = U16(d, p);
+    let x = I16(d, p + 2);
+    let y = I16(d, p + 4);
+    let opacity = U8(d, p + 6);
+    let ctype = U16(d, p + 7);
+    let z = I16(d, p + 9);
+    if (ctype == 1) {
+        if (p + 18 > end) { return BadCel(layer, "truncated_linked_cel"); }
+        return new Cel {
+            LayerIndex: layer, X: x, Y: y, Opacity: opacity, Type: ctype,
+            ZIndex: z, Width: 0, Height: 0, LinkFrame: U16(d, p + 16),
+            Pixels: Bytes.New(0), PixelsOk: false, Tiles: List.New(), TilesOk: false, Error: ""
+        };
+    }
+    let bpp = BytesPerPixel(depth);
+    if (ctype == 3) { return ParseTilemapCel(d, p, end, layer, x, y, opacity, z); }
+    if (ctype != 0 && ctype != 2) { return BadCel(layer, "unknown_cel_type"); }
+    if (p + 20 > end) { return BadCel(layer, "truncated_cel_size"); }
+    let w = U16(d, p + 16);
+    let h = U16(d, p + 18);
+    if (bpp == 0) { return BadCel(layer, "bad_color_depth"); }
+    let expected64 = w * h * bpp;
+    if (expected64 > 1073741824) { return BadCel(layer, "cel_too_large"); }
+    let expected = expected64 as int32;
+    let rawStart = p + 20;
+    if (ctype == 0) {
+        if (rawStart + expected > end) { return BadCel(layer, "truncated_raw_cel"); }
+        return new Cel {
+            LayerIndex: layer, X: x, Y: y, Opacity: opacity, Type: ctype,
+            ZIndex: z, Width: w, Height: h, LinkFrame: -1,
+            Pixels: d.Slice(rawStart, rawStart + expected),
+            PixelsOk: true, Tiles: List.New(), TilesOk: false, Error: ""
+        };
+    }
+    let compressedLen = end - rawStart;
+    if (compressedLen < 0) { return BadCel(layer, "truncated_compressed_cel"); }
+    let work = (expected64 * 8) + (compressedLen as int64) * 4 + 1048576;
+    let decoded = zlib.decode_window(d, rawStart, compressedLen, compressedLen, expected, work);
+    if (!decoded.ok) {
+        return new Cel {
+            LayerIndex: layer, X: x, Y: y, Opacity: opacity, Type: ctype,
+            ZIndex: z, Width: w, Height: h, LinkFrame: -1,
+            Pixels: Bytes.New(0), PixelsOk: false, Tiles: List.New(), TilesOk: false, Error: decoded.code
+        };
+    }
+    if (decoded.data.Len() != expected) {
+        return new Cel {
+            LayerIndex: layer, X: x, Y: y, Opacity: opacity, Type: ctype,
+            ZIndex: z, Width: w, Height: h, LinkFrame: -1,
+            Pixels: Bytes.New(0), PixelsOk: false, Tiles: List.New(), TilesOk: false, Error: "decompressed_size_mismatch"
+        };
+    }
+    return new Cel {
+        LayerIndex: layer, X: x, Y: y, Opacity: opacity, Type: ctype,
+        ZIndex: z, Width: w, Height: h, LinkFrame: -1,
+        Pixels: decoded.data, PixelsOk: true, Tiles: List.New(), TilesOk: false, Error: ""
+    };
+}
+
+fn BadTilemapCel(layer: int64, x: int64, y: int64, opacity: int64, z: int64, err: string) -> Cel {
+    return new Cel {
+        LayerIndex: layer, X: x, Y: y, Opacity: opacity, Type: 3, ZIndex: z,
+        Width: 0, Height: 0, LinkFrame: -1, Pixels: Bytes.New(0),
+        PixelsOk: false, Tiles: List.New(), TilesOk: false, Error: err
+    };
+}
+
+fn TileRawWord(d: bytes, at: int32, count: int32) -> int64 {
+    var v: int64 = 0;
+    var mul: int64 = 1;
+    var i: int32 = 0;
+    while (i < count) {
+        v += (d[at + i] as int64) * mul;
+        mul *= 256;
+        i += 1;
+    }
+    return v;
+}
+
+fn BitAnd(raw: int64, mask: int64) -> int64 {
+    var x = raw;
+    var m = mask;
+    var bit: int64 = 1;
+    var out: int64 = 0;
+    while (m > 0) {
+        if ((m % 2) == 1 && (x % 2) == 1) { out += bit; }
+        m = m / 2;
+        x = x / 2;
+        bit *= 2;
+    }
+    return out;
+}
+
+// Tilemap cel (type 3): 16-byte cel header + WORD w + WORD h + BYTE bitsPerTile
+// + DWORD tileIDMask + DWORD xFlipMask + DWORD yFlipMask + DWORD diagonalFlipMask
+// + 10 reserved bytes, followed by zlib-compressed tile words (ceil(bits/8) bytes each).
+fn ParseTilemapCel(d: bytes, p: int32, end: int32, layer: int64, x: int64, y: int64,
+                   opacity: int64, z: int64) -> Cel {
+    if (p + 47 > end) { return BadTilemapCel(layer, x, y, opacity, z, "truncated_tilemap_cel"); }
+    let w = U16(d, p + 16);
+    let h = U16(d, p + 18);
+    let bits = U8(d, p + 20);
+    var bpt: int32 = 4;
+    if (bits > 0) { bpt = ((bits as int32) + 7) / 8; }
+    if (bits > 32 || bpt < 1 || bpt > 4) {
+        return BadTilemapCel(layer, x, y, opacity, z, "bad_bits_per_tile");
+    }
+    let idMask = U32(d, p + 21);
+    let xMask = U32(d, p + 25);
+    let yMask = U32(d, p + 29);
+    let dMask = U32(d, p + 33);
+    let expected64 = w * h * (bpt as int64);
+    if (expected64 > 1073741824) {
+        return BadTilemapCel(layer, x, y, opacity, z, "tilemap_too_large");
+    }
+    let expected = expected64 as int32;
+    let rawStart = p + 47;
+    let compressedLen = end - rawStart;
+    if (compressedLen < 0) {
+        return BadTilemapCel(layer, x, y, opacity, z, "truncated_tilemap_data");
+    }
+    let work = (expected64 * 8) + (compressedLen as int64) * 4 + 1048576;
+    let decoded = zlib.decode_window(d, rawStart, compressedLen, compressedLen, expected, work);
+    if (!decoded.ok) {
+        return BadTilemapCel(layer, x, y, opacity, z, decoded.code);
+    }
+    if (decoded.data.Len() != expected) {
+        return BadTilemapCel(layer, x, y, opacity, z, "decompressed_size_mismatch");
+    }
+    let tiles: List<Tile> = List.New();
+    let count = (w * h) as int32;
+    var i: int32 = 0;
+    while (i < count) {
+        let raw = TileRawWord(decoded.data, i * bpt, bpt);
+        tiles.Push(new Tile {
+            ID: BitAnd(raw, idMask),
+            XFlip: BitAnd(raw, xMask) != 0,
+            YFlip: BitAnd(raw, yMask) != 0,
+            DiagonalFlip: BitAnd(raw, dMask) != 0
+        });
+        i += 1;
+    }
+    return new Cel {
+        LayerIndex: layer, X: x, Y: y, Opacity: opacity, Type: 3, ZIndex: z,
+        Width: w, Height: h, LinkFrame: -1, Pixels: Bytes.New(0),
+        PixelsOk: false, Tiles: tiles, TilesOk: true, Error: ""
+    };
+}
+
+fn ParseTags(d: bytes, p: int32, end: int32) -> List<Tag> {
+    let out: List<Tag> = List.New();
+    if (p + 10 > end) { return out; }
+    let count = U16(d, p) as int32;
+    var cur = p + 10;
+    var i: int32 = 0;
+    while (i < count && cur + 17 <= end) {
+        let from = U16(d, cur);
+        let to = U16(d, cur + 2);
+        let dir = U8(d, cur + 4);
+        let repeat = U16(d, cur + 5);
+        let r = U8(d, cur + 13);
+        let g = U8(d, cur + 14);
+        let b = U8(d, cur + 15);
+        let next: List<int32> = List.New();
+        next.Push(-1);
+        let name = ReadString(d, cur + 17, end, next);
+        if (next[0] < 0) { return out; }
+        out.Push(new Tag {
+            Name: name, From: from, To: to, Direction: dir,
+            Repeat: repeat, ColorR: r, ColorG: g, ColorB: b
+        });
+        cur = next[0];
+        i += 1;
+    }
+    return out;
+}
+
+fn ParsePalette(d: bytes, p: int32, end: int32) -> List<PaletteEntry> {
+    let out: List<PaletteEntry> = List.New();
+    if (p + 20 > end) { return out; }
+    let count = U32(d, p) as int32;
+    var cur = p + 20;
+    var i: int32 = 0;
+    while (i < count && cur + 6 <= end) {
+        let flags = U16(d, cur);
+        let r = U8(d, cur + 2);
+        let g = U8(d, cur + 3);
+        let b = U8(d, cur + 4);
+        let a = U8(d, cur + 5);
+        var name = "";
+        cur += 6;
+        if ((flags % 2) == 1) {
+            let next: List<int32> = List.New();
+            next.Push(-1);
+            name = ReadString(d, cur, end, next);
+            if (next[0] < 0) { return out; }
+            cur = next[0];
+        }
+        out.Push(new PaletteEntry { R: r, G: g, B: b, A: a, Name: name });
+        i += 1;
+    }
+    return out;
+}
+
+fn ParseSlices(d: bytes, p: int32, end: int32) -> List<Slice> {
+    let out: List<Slice> = List.New();
+    if (p + 12 > end) { return out; }
+    let count = U32(d, p) as int32;
+    let flags = U32(d, p + 4);
+    let nine = (flags % 2) == 1;
+    var cur = p + 12;
+    var i: int32 = 0;
+    while (i < count && cur + 18 <= end) {
+        let next: List<int32> = List.New();
+        next.Push(-1);
+        let name = ReadString(d, cur, end, next);
+        if (next[0] < 0) { return out; }
+        cur = next[0];
+        if (cur + 16 > end) { return out; }
+        let x = U32(d, cur);
+        let y = U32(d, cur + 4);
+        let w = U32(d, cur + 8);
+        let h = U32(d, cur + 12);
+        cur += 16;
+        var cx: int64 = 0;
+        var cy: int64 = 0;
+        var cw: int64 = 0;
+        var ch: int64 = 0;
+        if (nine) {
+            if (cur + 16 > end) { return out; }
+            cx = U32(d, cur);
+            cy = U32(d, cur + 4);
+            cw = U32(d, cur + 8);
+            ch = U32(d, cur + 12);
+            cur += 16;
+        }
+        out.Push(new Slice {
+            Name: name, X: x, Y: y, Width: w, Height: h,
+            HasNinePatch: nine, CenterX: cx, CenterY: cy,
+            CenterWidth: cw, CenterHeight: ch
+        });
+        i += 1;
+    }
+    return out;
+}
+
+pub fn Parse(data: bytes) -> Document {
+    if (data.Len() < 128) { return BadDoc("file_too_short"); }
+    let magic = U16(data, 4);
+    if (magic != 0xA5E0) { return BadDoc("bad_magic"); }
+    let sizeHi = U32(data, 0);
+    let framesCount = U16(data, 6);
+    let width = U16(data, 8);
+    let height = U16(data, 10);
+    let depth = U16(data, 12);
+    if (BytesPerPixel(depth) == 0) { return BadDoc("bad_color_depth"); }
+    if (width <= 0 || height <= 0) { return BadDoc("bad_dimensions"); }
+    if (sizeHi > data.Len() as int64) { return BadDoc("file_size_overflow"); }
+    let frames: List<Frame> = List.New();
+    var pos = 128;
+    var fi: int32 = 0;
+    while (fi < framesCount) {
+        if (pos + 16 > data.Len()) { return BadDoc("truncated_frame_header"); }
+        let frameSize = U32(data, pos);
+        if (frameSize < 16 || pos + frameSize > data.Len() as int64) {
+            return BadDoc("bad_frame_size");
+        }
+        if (U16(data, pos + 4) != 0xF1FA) { return BadDoc("bad_frame_magic"); }
+        let oldChunks = U16(data, pos + 6) as int32;
+        let duration = U16(data, pos + 8);
+        let newChunks = U32(data, pos + 12) as int32;
+        var chunkCount = oldChunks;
+        if (oldChunks == 65535) { chunkCount = newChunks; }
+        let frameEnd = (pos + frameSize) as int32;
+        var cp = pos + 16;
+        let layers: List<Layer> = List.New();
+        let cels: List<Cel> = List.New();
+        var tags: List<Tag> = List.New();
+        var slices: List<Slice> = List.New();
+        var palette: List<PaletteEntry> = List.New();
+        var ci: int32 = 0;
+        while (ci < chunkCount && cp + 6 <= frameEnd) {
+            let chunkSize = U32(data, cp);
+            if (chunkSize < 6 || cp + chunkSize > frameEnd as int64) {
+                return BadDoc("bad_chunk_size");
+            }
+            let ctype = U16(data, cp + 4);
+            let payload = cp + 6;
+            let cend = (cp + chunkSize) as int32;
+            if (ctype == 0x2004) {
+                layers.Push(ParseLayer(data, payload, cend));
+            } else if (ctype == 0x2005) {
+                cels.Push(ParseCel(data, payload, cend, depth));
+            } else if (ctype == 0x2018) {
+                tags = ParseTags(data, payload, cend);
+            } else if (ctype == 0x2019) {
+                palette = ParsePalette(data, payload, cend);
+            } else if (ctype == 0x2022) {
+                slices = ParseSlices(data, payload, cend);
+            }
+            cp = cend;
+            ci += 1;
+        }
+        frames.Push(new Frame {
+            DurationMs: duration, Layers: layers, Cels: cels,
+            Tags: tags, Slices: slices, Palette: palette
+        });
+        pos = frameEnd;
+        fi += 1;
+    }
+    if (frames.Len() == 0) { return BadDoc("no_frames"); }
+    let f0 = frames.Get(0);
+    var gLayers = f0.Layers;
+    var gTags = f0.Tags;
+    var gSlices = f0.Slices;
+    var gPalette = f0.Palette;
+    if (gPalette.Len() == 0) {
+        // Later frames may carry the palette in some editors.
+        var k: int32 = 1;
+        while (k < frames.Len() && gPalette.Len() == 0) {
+            gPalette = frames.Get(k).Palette;
+            k += 1;
+        }
+        if (gPalette.Len() == 0) { gPalette = DefaultPalette(); }
+    }
+    return new Document {
+        Ok: true, Error: "", Width: width, Height: height, ColorDepth: depth,
+        Frames: frames, Layers: gLayers, Tags: gTags, Slices: gSlices,
+        Palette: gPalette
+    };
+}
+
+fn CelForLayer(frame: Frame, layerIndex: int32) -> Cel {
+    var i: int32 = 0;
+    while (i < frame.Cels.Len()) {
+        let c = frame.Cels.Get(i);
+        if (c.LayerIndex as int32 == layerIndex) { return c; }
+        i += 1;
+    }
+    return BadCel(layerIndex, "no_cel");
+}
+
+// Resolve linked cel chains across frames with a bounded depth.
+fn ResolvedCel(doc: Document, frameIndex: int32, layerIndex: int32) -> Cel {
+    var fi = frameIndex;
+    var steps: int32 = 0;
+    while (steps < 64) {
+        let frame = doc.Frames.Get(fi);
+        let c = CelForLayer(frame, layerIndex);
+        if (c.Type != 1) { return c; }
+        if (c.LinkFrame < 0 || c.LinkFrame >= doc.Frames.Len() as int64) {
+            return BadCel(layerIndex, "bad_link_frame");
+        }
+        fi = c.LinkFrame as int32;
+        steps += 1;
+    }
+    return BadCel(layerIndex, "linked_cel_cycle");
+}
+
+fn PixelRGBA(doc: Document, frame: Frame, cel: Cel, idx: int32) -> List<int64> {
+    let out: List<int64> = List.New();
+    out.Push(0); out.Push(0); out.Push(0); out.Push(0);
+    let px = cel.Pixels;
+    if (doc.ColorDepth == 32) {
+        let at = idx * 4;
+        out[0] = px[at + 2] as int64; // R
+        out[1] = px[at + 1] as int64; // G
+        out[2] = px[at] as int64;     // B
+        out[3] = px[at + 3] as int64; // A
+        return out;
+    }
+    if (doc.ColorDepth == 16) {
+        let at = idx * 2;
+        let gray = px[at] as int64;
+        out[0] = gray; out[1] = gray; out[2] = gray;
+        out[3] = px[at + 1] as int64;
+        return out;
+    }
+    let index = px[idx] as int32;
+    var pal = doc.Palette;
+    if (frame.Palette.Len() > 0) { pal = frame.Palette; }
+    if (index < pal.Len()) {
+        let e = pal.Get(index);
+        out[0] = e.R; out[1] = e.G; out[2] = e.B; out[3] = e.A;
+    }
+    return out;
+}
+
+
+fn ClampByte(v: int64) -> int64 {
+    if (v < 0) { return 0; }
+    if (v > 255) { return 255; }
+    return v;
+}
+
+// Whether a layer blend mode is supported by CompositeFrame. Aseprite codes:
+// 0 normal, 1 multiply, 2 screen, 3 overlay, 4 darken, 5 lighten,
+// 6 color dodge, 7 color burn, 8 hard light, 9 soft light, 10 difference,
+// 11 exclusion, 16 addition, 17 subtract, 18 divide. HSL modes 12-15 are
+// rejected explicitly instead of silently treated as normal.
+pub fn BlendModeSupported(mode: int64) -> bool {
+    return (mode >= 0 && mode <= 11) || (mode >= 16 && mode <= 18);
+}
+
+// Blend one 0..255 channel against a 0..255 backdrop. Separable modes only.
+pub fn BlendChannel(mode: int64, d: int64, s: int64) -> int64 {
+    if (mode == 1) { return (d * s) / 255; }
+    if (mode == 2) { return 255 - ((255 - d) * (255 - s)) / 255; }
+    if (mode == 3) {
+        if (d < 128) { return (2 * d * s) / 255; }
+        return 255 - (2 * (255 - d) * (255 - s)) / 255;
+    }
+    if (mode == 4) {
+        if (d < s) { return d; }
+        return s;
+    }
+    if (mode == 5) {
+        if (d > s) { return d; }
+        return s;
+    }
+    if (mode == 6) {
+        if (s >= 255) { return 255; }
+        return ClampByte((d * 255) / (255 - s));
+    }
+    if (mode == 7) {
+        if (s <= 0) { return 0; }
+        return 255 - ClampByte(((255 - d) * 255) / s);
+    }
+    if (mode == 8) {
+        if (s < 128) { return (2 * d * s) / 255; }
+        return 255 - (2 * (255 - d) * (255 - s)) / 255;
+    }
+    if (mode == 9) {
+        let cb = (d as float64) / 255.0;
+        let cs = (s as float64) / 255.0;
+        var r = 0.0;
+        if (cs <= 0.5) {
+            r = cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb);
+        } else {
+            var dd = 0.0;
+            if (cb <= 0.25) { dd = ((16.0 * cb - 12.0) * cb + 3.0) * cb; }
+            else { dd = Math.Sqrt(cb); }
+            r = cb + (2.0 * cs - 1.0) * (dd - cb);
+        }
+        return ClampByte((r * 255.0) as int64);
+    }
+    if (mode == 10) {
+        if (d > s) { return d - s; }
+        return s - d;
+    }
+    if (mode == 11) { return ClampByte(d + s - (2 * d * s) / 255); }
+    if (mode == 16) { return ClampByte(d + s); }
+    if (mode == 17) { return ClampByte(d - s); }
+    if (mode == 18) {
+        if (s <= 0) {
+            if (d <= 0) { return 0; }
+            return 255;
+        }
+        return ClampByte((d * 255) / s);
+    }
+    return s;
+}
+
+// Composite one frame into RGBA8 using layer blend modes in layer order.
+// Group layers carry no cels; non-visible layers are skipped.
+pub fn CompositeFrame(doc: Document, frameIndex: int64) -> Composite {
+    if (!doc.Ok) { return BadComposite(doc.Error); }
+    if (frameIndex < 0 || frameIndex >= doc.Frames.Len() as int64) {
+        return BadComposite("bad_frame_index");
+    }
+    let frame = doc.Frames.Get(frameIndex as int32);
+    var layers = doc.Layers;
+    if (frame.Layers.Len() > 0) { layers = frame.Layers; }
+    let w = doc.Width as int32;
+    let h = doc.Height as int32;
+    let total = (w as int64) * (h as int64) * 4;
+    if (total <= 0 || total > 1073741824) { return BadComposite("canvas_too_large"); }
+    let pixels = Bytes.New(total as int32);
+    var li: int32 = 0;
+    while (li < layers.Len()) {
+        let layer = layers.Get(li);
+        if (layer.Visible && !layer.Group) {
+            if (!BlendModeSupported(layer.BlendMode)) { return BadComposite("unsupported_blend_mode"); }
+            let cel = ResolvedCel(doc, frameIndex as int32, li);
+            if (cel.PixelsOk && cel.Width > 0 && cel.Height > 0) {
+                var cy: int32 = 0;
+                while (cy < cel.Height as int32) {
+                    let dy = (cel.Y as int32) + cy;
+                    if (dy >= 0 && dy < h) {
+                        var cx: int32 = 0;
+                        while (cx < cel.Width as int32) {
+                            let dx = (cel.X as int32) + cx;
+                            if (dx >= 0 && dx < w) {
+                                let src = PixelRGBA(doc, frame, cel, cy * (cel.Width as int32) + cx);
+                                let sa0 = src.Get(3);
+                                if (sa0 > 0) {
+                                    var sa = (sa0 * cel.Opacity * layer.Opacity) / (255 * 255);
+                                    if (sa > 255) { sa = 255; }
+                                    let mode = layer.BlendMode;
+                                    let at = (dy * w + dx) * 4;
+                                    let da = pixels[at + 3] as int64;
+                                    let sr = src.Get(0);
+                                    let sg = src.Get(1);
+                                    let sb = src.Get(2);
+                                    if (da == 0) {
+                                        pixels[at] = sr as int32;
+                                        pixels[at + 1] = sg as int32;
+                                        pixels[at + 2] = sb as int32;
+                                        pixels[at + 3] = sa as int32;
+                                    } else if (sa >= 255) {
+                                        if (mode == 0) {
+                                            pixels[at] = sr as int32;
+                                            pixels[at + 1] = sg as int32;
+                                            pixels[at + 2] = sb as int32;
+                                        } else {
+                                            pixels[at] = BlendChannel(mode, pixels[at] as int64, sr) as int32;
+                                            pixels[at + 1] = BlendChannel(mode, pixels[at + 1] as int64, sg) as int32;
+                                            pixels[at + 2] = BlendChannel(mode, pixels[at + 2] as int64, sb) as int32;
+                                        }
+                                        pixels[at + 3] = 255;
+                                    } else {
+                                        let denom = sa * 255 + da * (255 - sa);
+                                        if (denom > 0) {
+                                            let br = BlendChannel(mode, pixels[at] as int64, sr);
+                                            let bg = BlendChannel(mode, pixels[at + 1] as int64, sg);
+                                            let bb = BlendChannel(mode, pixels[at + 2] as int64, sb);
+                                            let nr = sr * sa * (255 - da) + br * sa * da + (pixels[at] as int64) * da * (255 - sa);
+                                            let ng = sg * sa * (255 - da) + bg * sa * da + (pixels[at + 1] as int64) * da * (255 - sa);
+                                            let nb = sb * sa * (255 - da) + bb * sa * da + (pixels[at + 2] as int64) * da * (255 - sa);
+                                            pixels[at] = (nr / denom) as int32;
+                                            pixels[at + 1] = (ng / denom) as int32;
+                                            pixels[at + 2] = (nb / denom) as int32;
+                                            pixels[at + 3] = (denom / 255) as int32;
+                                        }
+                                    }
+                                }
+                            }
+                            cx += 1;
+                        }
+                    }
+                    cy += 1;
+                }
+            }
+        }
+        li += 1;
+    }
+    return new Composite {
+        Ok: true, Error: "", Width: doc.Width, Height: doc.Height, Pixels: pixels
+    };
+}
+
+fn BadComposite(err: string) -> Composite {
+    return new Composite {
+        Ok: false, Error: err, Width: 0, Height: 0, Pixels: Bytes.New(0)
+    };
+}
+
+pub fn TagByName(doc: Document, name: string) -> Tag {
+    var i: int32 = 0;
+    while (i < doc.Tags.Len()) {
+        if (doc.Tags.Get(i).Name == name) { return doc.Tags.Get(i); }
+        i += 1;
+    }
+    return new Tag {
+        Name: "", From: -1, To: -1, Direction: 0, Repeat: 0,
+        ColorR: 0, ColorG: 0, ColorB: 0
+    };
+}
