@@ -1,24 +1,17 @@
-// Minimum WBC v1 reference interpreter (pure Wang, VM-executable subset).
+// WBC v1 reference interpreter (pure Wang, full WBC opcode set 0..52).
 //
 // Alignment with ../wang: crates/wang-core/src/hybrid/bytecode.rs `run_body`.
-// This slice executes a decoded CodeUnit on int64 registers; it is a real
-// register machine (no hard-coded return), guarded by a step limit so a
-// looping fragment cannot hang the VM.
+// Registers are int64 words; i32 values are kept sign-extended, f64 values and
+// f64 pool constants are IEEE-754 bit patterns (Math.Float64FromBits/ToBits).
 //
-// Supported fragment: constants (Const32/Const64, i64 and f64 pool bits),
-// moves, i64/i32 integer arithmetic, f64 arithmetic, i64/i32 comparisons,
-// neg/not/inc/mod, conditional/unconditional branches, CallLocal recursion
-// (call depth + shared step budget), CallNative through a NativeHost
-// interface, Ret and Halt. Object allocation, field access, bitwise
-// And/Or/Width-wrap and exceptions are NOT landed here (see docs/wanglib.md
-// "未落地项"); encountering one returns an error result.
-//
-// F64 registers carry raw IEEE-754 bits in int64, matching CodeUnit pool
-// entries (tag 1 = f64 bits); arithmetic converts with
-// Math.Float64FromBits / Math.Float64ToBits. Callers of Invoke read an f64
-// result with Math.Float64FromBits(result.value).
+// Supported: constants/moves, i32/i64/f64 arithmetic and comparisons, bitwise
+// And/Or (8-bit chunk arithmetic), width wrap/trunc/widen, neg/not/inc/mod,
+// branches, CallLocal recursion (depth + shared step budget), CallNative via
+// NativeHost, object allocation/field access via ObjectHost, IsNull, Throw
+// (propagates as ExecResult.thrown/exception through local frames), Ret, Halt.
 
 import "./CodeUnit.wang" as codeunit;
+import "./ObjectHeap.wang" as obheap;
 
 @Version("1")
 
@@ -30,6 +23,8 @@ pub class ExecResult {
     value: int64;
     halted: bool;
     steps: int64;
+    thrown: bool;
+    exception: int64;
 }
 
 // Host-side native callable used by CallNative. The handle is the MethodHandle
@@ -39,10 +34,37 @@ pub interface NativeHost {
     fn Call(handle: int64, args: List<int64>) -> ExecResult;
 }
 
+// Host-side object heap used by NewObj/GetField/SetField.
+pub interface ObjectHost {
+    fn Alloc(ty: int64) -> obheap.OpResult;
+    fn Get(ref: int64, field: int64) -> obheap.OpResult;
+    fn Set(ref: int64, field: int64, value: int64) -> obheap.OpResult;
+}
+
 class NoNativeHost implements NativeHost {
     fn Call(handle: int64, args: List<int64>) -> ExecResult {
         return FailExec("native call unsupported without host");
     }
+}
+
+class NoObjectHost implements ObjectHost {
+    fn Alloc(ty: int64) -> obheap.OpResult {
+        return obheap.OpFail("object heap unavailable");
+    }
+    fn Get(ref: int64, field: int64) -> obheap.OpResult {
+        return obheap.OpFail("object heap unavailable");
+    }
+    fn Set(ref: int64, field: int64, value: int64) -> obheap.OpResult {
+        return obheap.OpFail("object heap unavailable");
+    }
+}
+
+// Concrete ObjectHost backed by the pure-Wang ObjectHeap.
+pub class HeapObjectHost implements ObjectHost {
+    heap: obheap.ObjectHeap;
+    fn Alloc(ty: int64) -> obheap.OpResult { return obheap.Alloc(self.heap, ty); }
+    fn Get(ref: int64, field: int64) -> obheap.OpResult { return obheap.Get(self.heap, ref, field); }
+    fn Set(ref: int64, field: int64, value: int64) -> obheap.OpResult { return obheap.Set(self.heap, ref, field, value); }
 }
 
 // Per-step outcome emitted by a family helper.
@@ -56,7 +78,7 @@ class StepOutcome {
 }
 
 fn EFail(msg: string) -> ExecResult {
-    return new ExecResult { ok: false, error: msg, value: 0, halted: false, steps: 0 };
+    return new ExecResult { ok: false, error: msg, value: 0, halted: false, steps: 0, thrown: false, exception: 0 };
 }
 
 // Public error constructor for engine callers that do not run Invoke directly.
@@ -65,7 +87,11 @@ pub fn FailExec(msg: string) -> ExecResult {
 }
 
 fn FailAt(msg: string, counter: List<int64>) -> ExecResult {
-    return new ExecResult { ok: false, error: msg, value: 0, halted: false, steps: counter.Get(0) };
+    return new ExecResult { ok: false, error: msg, value: 0, halted: false, steps: counter.Get(0), thrown: false, exception: 0 };
+}
+
+fn FailThrown(value: int64, counter: List<int64>) -> ExecResult {
+    return new ExecResult { ok: false, error: "thrown", value: 0, halted: false, steps: counter.Get(0), thrown: true, exception: value };
 }
 
 fn OutCont() -> StepOutcome { return new StepOutcome { kind: 0, target: 0, value: 0, err: "" }; }
@@ -86,6 +112,120 @@ fn SignExtendI32(imm: int64) -> int64 {
     return imm;
 }
 
+fn WrapI8(v: int64) -> int64 {
+    var x = v % 256;
+    if (x < 0) { x = x + 256; }
+    if (x >= 128) { x = x - 256; }
+    return x;
+}
+
+fn WrapI16(v: int64) -> int64 {
+    var x = v % 65536;
+    if (x < 0) { x = x + 65536; }
+    if (x >= 32768) { x = x - 65536; }
+    return x;
+}
+
+fn WrapU8(v: int64) -> int64 {
+    var x = v % 256;
+    if (x < 0) { x = x + 256; }
+    return x;
+}
+
+fn WrapU16(v: int64) -> int64 {
+    var x = v % 65536;
+    if (x < 0) { x = x + 65536; }
+    return x;
+}
+
+fn WrapU32(v: int64) -> int64 {
+    var x = v % 4294967296;
+    if (x < 0) { x = x + 4294967296; }
+    return x;
+}
+
+fn WrapI64Width(v: int64, imm: int64) -> int64 {
+    if (imm == 0) { return WrapI8(v); }
+    if (imm == 1) { return WrapI16(v); }
+    if (imm == 2) { return WrapI32(v); }
+    if (imm == 3) { return WrapU8(v); }
+    if (imm == 4) { return WrapU16(v); }
+    if (imm == 5) { return WrapU32(v); }
+    return v;
+}
+
+fn WrapI32Width(v: int64, imm: int64) -> int64 {
+    if (imm == 0) { return WrapI8(v); }
+    if (imm == 1) { return WrapI16(v); }
+    return WrapI32(v);
+}
+
+// Bitwise helpers. Wang has no bit operators; operate on 8-bit chunks using
+// two's-complement byte extraction (floor division by 256).
+fn BitAnd8(a: int64, b: int64) -> int64 {
+    var x = a % 256;
+    var y = b % 256;
+    if (x < 0) { x = x + 256; }
+    if (y < 0) { y = y + 256; }
+    var out: int64 = 0;
+    var p: int64 = 1;
+    var i: int64 = 0;
+    while (i < 8) {
+        if ((x / p) % 2 == 1 && (y / p) % 2 == 1) { out = out + p; }
+        p = p * 2;
+        i += 1;
+    }
+    return out;
+}
+
+fn BitOr8(a: int64, b: int64) -> int64 {
+    var x = a % 256;
+    var y = b % 256;
+    if (x < 0) { x = x + 256; }
+    if (y < 0) { y = y + 256; }
+    return x + y - BitAnd8(x, y);
+}
+
+pub fn BitAnd64(a: int64, b: int64) -> int64 {
+    var x = a;
+    var y = b;
+    var out: int64 = 0;
+    var p: int64 = 1;
+    var i: int64 = 0;
+    while (i < 8) {
+        var xb = x % 256;
+        var yb = y % 256;
+        if (xb < 0) { xb = xb + 256; }
+        if (yb < 0) { yb = yb + 256; }
+        out = out + BitAnd8(xb, yb) * p;
+        x = (x - xb) / 256;
+        y = (y - yb) / 256;
+        if (i < 7) { p = p * 256; }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn BitOr64(a: int64, b: int64) -> int64 {
+    var x = a;
+    var y = b;
+    var out: int64 = 0;
+    var p: int64 = 1;
+    var i: int64 = 0;
+    while (i < 8) {
+        var xb = x % 256;
+        var yb = y % 256;
+        if (xb < 0) { xb = xb + 256; }
+        if (yb < 0) { yb = yb + 256; }
+        out = out + BitOr8(xb, yb) * p;
+        x = (x - xb) / 256;
+        y = (y - yb) / 256;
+        if (i < 7) { p = p * 256; }
+        i += 1;
+    }
+    return out;
+}
+
 // const / move family
 fn StepConst(mc: codeunit.MethodCode, regs: List<int64>, ins: codeunit.Instruction) -> StepOutcome {
     if (ins.op == codeunit.OP_MOV) {
@@ -104,14 +244,25 @@ fn StepConst(mc: codeunit.MethodCode, regs: List<int64>, ins: codeunit.Instructi
 }
 
 fn StepArithI32(regs: List<int64>, ins: codeunit.Instruction) -> StepOutcome {
-    let x = regs.Get(ins.b as int32);
-    let y = regs.Get(ins.c as int32);
+    let x = WrapI32(regs.Get(ins.b as int32));
+    let y = WrapI32(regs.Get(ins.c as int32));
     var v: int64 = 0;
-    if (ins.op == codeunit.OP_ADD_I32) { v = x + y; }
-    else if (ins.op == codeunit.OP_SUB_I32) { v = x - y; }
-    else if (ins.op == codeunit.OP_MUL_I32) { v = x * y; }
-    else {
+    if (ins.op == codeunit.OP_ADD_I32) {
+        v = x + y;
+        if (v < -2147483648 || v > 2147483647) { return OutErr("integer overflow"); }
+    } else if (ins.op == codeunit.OP_SUB_I32) {
+        v = x - y;
+        if (v < -2147483648 || v > 2147483647) { return OutErr("integer overflow"); }
+    } else if (ins.op == codeunit.OP_MUL_I32) {
+        v = x * y;
+        if (v < -2147483648 || v > 2147483647) { return OutErr("integer overflow"); }
+    } else if (ins.op == codeunit.OP_MOD_I32) {
         if (y == 0) { return OutErr("divide by zero"); }
+        if (x == -2147483648 && y == -1) { return OutErr("integer overflow"); }
+        v = x % y;
+    } else {
+        if (y == 0) { return OutErr("divide by zero"); }
+        if (x == -2147483648 && y == -1) { return OutErr("integer overflow"); }
         v = x / y;
     }
     regs.Set(ins.a as int32, WrapI32(v));
@@ -125,11 +276,15 @@ fn StepArithI64(regs: List<int64>, ins: codeunit.Instruction) -> StepOutcome {
     if (ins.op == codeunit.OP_ADD_I64) { v = x + y; }
     else if (ins.op == codeunit.OP_SUB_I64) { v = x - y; }
     else if (ins.op == codeunit.OP_MUL_I64) { v = x * y; }
+    else if (ins.op == codeunit.OP_AND_I64) { v = BitAnd64(x, y); }
+    else if (ins.op == codeunit.OP_OR_I64) { v = BitOr64(x, y); }
     else if (ins.op == codeunit.OP_MOD_I64) {
         if (y == 0) { return OutErr("divide by zero"); }
+        if (x == -9223372036854775807 - 1 && y == -1) { return OutErr("integer overflow"); }
         v = x % y;
     } else {
         if (y == 0) { return OutErr("divide by zero"); }
+        if (x == -9223372036854775807 - 1 && y == -1) { return OutErr("integer overflow"); }
         v = x / y;
     }
     regs.Set(ins.a as int32, v);
@@ -157,21 +312,65 @@ fn StepUnary(regs: List<int64>, ins: codeunit.Instruction) -> StepOutcome {
         if (regs.Get(ins.b as int32) == 0) { regs.Set(ins.a as int32, 1); } else { regs.Set(ins.a as int32, 0); }
         return OutCont();
     }
+    if (ins.op == codeunit.OP_NEG_I32) {
+        regs.Set(ins.a as int32, WrapI32(-WrapI32(regs.Get(ins.b as int32))));
+        return OutCont();
+    }
+    if (ins.op == codeunit.OP_INC_I32) {
+        regs.Set(ins.a as int32, WrapI32(WrapI32(regs.Get(ins.a as int32)) + 1));
+        return OutCont();
+    }
     regs.Set(ins.a as int32, regs.Get(ins.a as int32) + 1);
     return OutCont();
 }
 
-fn StepCompare(regs: List<int64>, ins: codeunit.Instruction) -> StepOutcome {
+fn StepWrap(regs: List<int64>, ins: codeunit.Instruction) -> StepOutcome {
     let x = regs.Get(ins.b as int32);
-    let y = regs.Get(ins.c as int32);
+    if (ins.op == codeunit.OP_WRAP_I64) { regs.Set(ins.a as int32, WrapI64Width(x, ins.imm)); }
+    else if (ins.op == codeunit.OP_WRAP_I32) { regs.Set(ins.a as int32, WrapI32Width(WrapI32(x), ins.imm)); }
+    else if (ins.op == codeunit.OP_TRUNC_I64_TO_I32) { regs.Set(ins.a as int32, WrapI32(x)); }
+    else { regs.Set(ins.a as int32, WrapI32(x)); }
+    return OutCont();
+}
+
+fn StepCompare(regs: List<int64>, ins: codeunit.Instruction) -> StepOutcome {
+    var x = regs.Get(ins.b as int32);
+    var y = regs.Get(ins.c as int32);
+    if (ins.op == codeunit.OP_EQ_I32 || ins.op == codeunit.OP_NE_I32 || ins.op == codeunit.OP_LT_I32 ||
+        ins.op == codeunit.OP_LE_I32 || ins.op == codeunit.OP_GT_I32 || ins.op == codeunit.OP_GE_I32) {
+        x = WrapI32(x);
+        y = WrapI32(y);
+    }
     var held: bool = false;
     if (ins.op == codeunit.OP_EQ_I64 || ins.op == codeunit.OP_EQ_I32) { held = x == y; }
-    else if (ins.op == codeunit.OP_NE_I64) { held = x != y; }
+    else if (ins.op == codeunit.OP_NE_I64 || ins.op == codeunit.OP_NE_I32) { held = x != y; }
     else if (ins.op == codeunit.OP_LT_I64 || ins.op == codeunit.OP_LT_I32) { held = x < y; }
-    else if (ins.op == codeunit.OP_LE_I64) { held = x <= y; }
-    else if (ins.op == codeunit.OP_GT_I64) { held = x > y; }
+    else if (ins.op == codeunit.OP_LE_I64 || ins.op == codeunit.OP_LE_I32) { held = x <= y; }
+    else if (ins.op == codeunit.OP_GT_I64 || ins.op == codeunit.OP_GT_I32) { held = x > y; }
     else { held = x >= y; }
     if (held) { regs.Set(ins.a as int32, 1); } else { regs.Set(ins.a as int32, 0); }
+    return OutCont();
+}
+
+fn StepObject(regs: List<int64>, ins: codeunit.Instruction, objects: ObjectHost) -> StepOutcome {
+    if (ins.op == codeunit.OP_NEW_OBJ) {
+        let r = objects.Alloc(ins.imm);
+        if (!r.ok) { return OutErr(r.error); }
+        regs.Set(ins.a as int32, r.value);
+        return OutCont();
+    }
+    if (ins.op == codeunit.OP_GET_FIELD) {
+        let r = objects.Get(regs.Get(ins.b as int32), ins.imm);
+        if (!r.ok) { return OutErr(r.error); }
+        regs.Set(ins.a as int32, r.value);
+        return OutCont();
+    }
+    if (ins.op == codeunit.OP_SET_FIELD) {
+        let r = objects.Set(regs.Get(ins.a as int32), ins.imm, regs.Get(ins.b as int32));
+        if (!r.ok) { return OutErr(r.error); }
+        return OutCont();
+    }
+    if (regs.Get(ins.b as int32) == 0) { regs.Set(ins.a as int32, 1); } else { regs.Set(ins.a as int32, 0); }
     return OutCont();
 }
 
@@ -193,7 +392,7 @@ fn CallArgs(regs: List<int64>, base: int64, count: int64) -> List<int64> {
     return out;
 }
 
-fn RunBody(unit: codeunit.CodeUnit, entry: int64, args: List<int64>, host: NativeHost, depth: int64, counter: List<int64>) -> ExecResult {
+fn RunBody(unit: codeunit.CodeUnit, entry: int64, args: List<int64>, host: NativeHost, objects: ObjectHost, depth: int64, counter: List<int64>) -> ExecResult {
     if (depth > 64) { return FailAt("call depth exceeded", counter); }
     if (entry < 0 || entry >= unit.methods.Len()) { return FailAt("entry out of range", counter); }
     let mc = unit.methods.Get(entry as int32);
@@ -228,15 +427,26 @@ fn RunBody(unit: codeunit.CodeUnit, entry: int64, args: List<int64>, host: Nativ
             oc = OutCont();
         } else if (ins.op == codeunit.OP_MOV || ins.op == codeunit.OP_CONST32 || ins.op == codeunit.OP_CONST64) {
             oc = StepConst(mc, regs, ins);
-        } else if (ins.op >= codeunit.OP_ADD_I32 && ins.op <= codeunit.OP_DIV_I32) {
+        } else if (ins.op >= codeunit.OP_ADD_I32 && ins.op <= codeunit.OP_DIV_I32 || ins.op == codeunit.OP_MOD_I32) {
             oc = StepArithI32(regs, ins);
-        } else if ((ins.op >= codeunit.OP_ADD_I64 && ins.op <= codeunit.OP_DIV_I64) || ins.op == codeunit.OP_MOD_I64) {
+        } else if ((ins.op >= codeunit.OP_ADD_I64 && ins.op <= codeunit.OP_DIV_I64) || ins.op == codeunit.OP_MOD_I64 ||
+                   ins.op == codeunit.OP_AND_I64 || ins.op == codeunit.OP_OR_I64) {
             oc = StepArithI64(regs, ins);
         } else if (ins.op >= codeunit.OP_ADD_F64 && ins.op <= codeunit.OP_DIV_F64) {
             oc = StepArithF64(regs, ins);
-        } else if (ins.op == codeunit.OP_NEG_I64 || ins.op == codeunit.OP_NOT_I64 || ins.op == codeunit.OP_INC_I64) {
+        } else if (ins.op == codeunit.OP_NEG_I64 || ins.op == codeunit.OP_NOT_I64 || ins.op == codeunit.OP_INC_I64 ||
+                   ins.op == codeunit.OP_NEG_I32 || ins.op == codeunit.OP_INC_I32) {
             oc = StepUnary(regs, ins);
-        } else if ((ins.op >= codeunit.OP_EQ_I64 && ins.op <= codeunit.OP_GE_I64) || ins.op == codeunit.OP_EQ_I32 || ins.op == codeunit.OP_LT_I32 || ins.op == codeunit.OP_NE_I64) {
+        } else if (ins.op == codeunit.OP_WRAP_I64 || ins.op == codeunit.OP_WRAP_I32 ||
+                   ins.op == codeunit.OP_TRUNC_I64_TO_I32 || ins.op == codeunit.OP_WIDEN_I32_TO_I64) {
+            oc = StepWrap(regs, ins);
+        } else if (ins.op == codeunit.OP_NEW_OBJ || ins.op == codeunit.OP_GET_FIELD ||
+                   ins.op == codeunit.OP_SET_FIELD || ins.op == codeunit.OP_IS_NULL) {
+            oc = StepObject(regs, ins, objects);
+        } else if ((ins.op >= codeunit.OP_EQ_I64 && ins.op <= codeunit.OP_GE_I64) ||
+                   ins.op == codeunit.OP_EQ_I32 || ins.op == codeunit.OP_LT_I32 || ins.op == codeunit.OP_NE_I32 ||
+                   ins.op == codeunit.OP_LE_I32 || ins.op == codeunit.OP_GT_I32 || ins.op == codeunit.OP_GE_I32 ||
+                   ins.op == codeunit.OP_NE_I64) {
             oc = StepCompare(regs, ins);
         } else if (ins.op == codeunit.OP_JMP || ins.op == codeunit.OP_JZ || ins.op == codeunit.OP_JNZ) {
             oc = StepBranch(ins, regs.Get(ins.a as int32) != 0);
@@ -244,14 +454,19 @@ fn RunBody(unit: codeunit.CodeUnit, entry: int64, args: List<int64>, host: Nativ
             if (ins.imm < 0 || ins.imm >= unit.methods.Len()) { return FailAt("local callee out of range", counter); }
             let callee = unit.methods.Get(ins.imm as int32);
             let call_args = CallArgs(regs, ins.b, ins.c);
-            let sub = RunBody(unit, ins.imm, call_args, host, depth + 1, counter);
+            let sub = RunBody(unit, ins.imm, call_args, host, objects, depth + 1, counter);
             if (!sub.ok) { return sub; }
             if (callee.ret != codeunit.REG_VOID) { regs.Set(ins.a as int32, sub.value); }
             oc = OutCont();
         } else if (ins.op == codeunit.OP_CALL_NATIVE) {
             let call_args = CallArgs(regs, ins.b, ins.c);
             let sub = host.Call(ins.imm, call_args);
-            if (!sub.ok) { return FailAt(sub.error, counter); }
+            if (!sub.ok) {
+                if (sub.thrown) {
+                    return new ExecResult { ok: false, error: sub.error, value: 0, halted: false, steps: counter.Get(0), thrown: true, exception: sub.exception };
+                }
+                return FailAt(sub.error, counter);
+            }
             regs.Set(ins.a as int32, sub.value);
             oc = OutCont();
         } else if (ins.op == codeunit.OP_RET) {
@@ -263,7 +478,7 @@ fn RunBody(unit: codeunit.CodeUnit, entry: int64, args: List<int64>, host: Nativ
             halted = true;
             oc = OutHalt();
         } else if (ins.op == codeunit.OP_THROW) {
-            return FailAt("thrown", counter);
+            return FailThrown(regs.Get(ins.a as int32), counter);
         } else {
             return FailAt("opcode unsupported in slice interpreter", counter);
         }
@@ -275,7 +490,7 @@ fn RunBody(unit: codeunit.CodeUnit, entry: int64, args: List<int64>, host: Nativ
         pc = next;
     }
 
-    return new ExecResult { ok: true, error: "", value: result, halted: halted, steps: counter.Get(0) };
+    return new ExecResult { ok: true, error: "", value: result, halted: halted, steps: counter.Get(0), thrown: false, exception: 0 };
 }
 
 // Interpret method `entry` of `unit` with the given arguments and a host for
@@ -283,7 +498,19 @@ fn RunBody(unit: codeunit.CodeUnit, entry: int64, args: List<int64>, host: Nativ
 pub fn InvokeWithHost(unit: codeunit.CodeUnit, entry: int64, args: List<int64>, host: NativeHost) -> ExecResult {
     var counter: List<int64> = List.New();
     counter.Push(0);
-    return RunBody(unit, entry, args, host, 0, counter);
+    return RunBody(unit, entry, args, host, new NoObjectHost { }, 0, counter);
+}
+
+// Interpret with a native host plus an explicit object heap.
+pub fn InvokeWithHostAndHeap(unit: codeunit.CodeUnit, entry: int64, args: List<int64>, host: NativeHost, heap: obheap.ObjectHeap) -> ExecResult {
+    var counter: List<int64> = List.New();
+    counter.Push(0);
+    return RunBody(unit, entry, args, host, new HeapObjectHost { heap: heap }, 0, counter);
+}
+
+// Interpret with an object heap and no native host.
+pub fn InvokeWithHeap(unit: codeunit.CodeUnit, entry: int64, args: List<int64>, heap: obheap.ObjectHeap) -> ExecResult {
+    return InvokeWithHostAndHeap(unit, entry, args, new NoNativeHost { }, heap);
 }
 
 // Interpret method `entry` of `unit` without a native host.

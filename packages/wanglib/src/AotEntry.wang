@@ -1,0 +1,246 @@
+// Wang AOT hybrid metadata decoder (WHM1 + WYA1 + WSM1), pure Wang.
+//
+// Alignment with ../wang: crates/wang-aot/src/aot_hybrid.rs / aot_entry.rs /
+// aot_stackmap.rs. `wang build-bin` emits `<stem>.whm` next to the executable;
+// the runtime consumes it to auto-bind MethodTable slots and to use AOT
+// safepoint stack maps as GC roots.
+//
+// Wire layout:
+//   WHM1: magic "WHM1", version u32(1), entry_len u32, WYA1 bytes,
+//         stackmap_len u32, WSM1 bytes; no trailing bytes.
+//   WYA1: magic "WYA1", abi version u32(1), count u32, entries...
+//         entry: handle u32, key(image u32, owner u32, name_hash u64,
+//         signature_hash u64), generation u32, trampoline(tag u8: 0 direct,
+//         1 + unit u32 + method u32, 2 + entry u64), entry_offset u64,
+//         signature(params_len u32, params types, ret type), call plan.
+//   WSM1: magic "WSM1", version u32(1), count u32, per entry:
+//         handle u32, map_len u32, StackMap bytes.
+
+import "./Wire.wang" as wire;
+import "./StackMap.wang" as stackmap;
+
+@Version("1")
+
+pub let TRAMP_DIRECT_NATIVE: int64 = 0;
+pub let TRAMP_TO_INTERPRETER: int64 = 1;
+pub let TRAMP_TO_NATIVE: int64 = 2;
+
+pub class AotEntry {
+    handle: int64;
+    image: int64;
+    owner: int64;
+    name_hash: int64;
+    sig_hash: int64;
+    generation: int64;
+    trampoline: int64;
+    unit: int64;
+    method: int64;
+    native_entry: int64;
+    entry_offset: int64;
+    param_count: int64;
+    ret_type_tag: int64;
+    ret_location: int64;
+    gpr_used: int64;
+    fpr_used: int64;
+    stack_bytes: int64;
+    total_arg_slots: int64;
+}
+
+pub class AotStackMapEntry {
+    handle: int64;
+    map: stackmap.StackMap;
+}
+
+pub class AotHybridMeta {
+    ok: bool;
+    error: string;
+    entries: List<AotEntry>;
+    stackmaps: List<AotStackMapEntry>;
+}
+
+class EntryDecode {
+    ok: bool;
+    error: string;
+    entries: List<AotEntry>;
+}
+
+fn EmptyEntry() -> AotEntry {
+    return new AotEntry {
+        handle: 0, image: 0, owner: 0, name_hash: 0, sig_hash: 0,
+        generation: 0, trampoline: 0, unit: 0, method: 0, native_entry: 0,
+        entry_offset: 0, param_count: 0, ret_type_tag: 0, ret_location: 0,
+        gpr_used: 0, fpr_used: 0, stack_bytes: 0, total_arg_slots: 0,
+    };
+}
+
+pub fn AotEntryDefault() -> AotEntry {
+    return EmptyEntry();
+}
+
+fn ReadMagic(r: wire.Reader, c0: int64, c1: int64, c2: int64, c3: int64) -> bool {
+    let a = wire.GetU8(r);
+    let b = wire.GetU8(r);
+    let c = wire.GetU8(r);
+    let d = wire.GetU8(r);
+    return r.ok && a == c0 && b == c1 && c == c2 && d == c3;
+}
+
+fn FailEntry(msg: string) -> EntryDecode {
+    return new EntryDecode { ok: false, error: msg, entries: List.New() };
+}
+
+// Skip one AbiType, returning its tag (0 Void, 1 Scalar, 2 Ref, 3 Aggregate).
+fn ReadType(r: wire.Reader) -> int64 {
+    let tag = wire.GetU8(r);
+    if (tag == 1) {
+        let scalar = wire.GetU8(r);
+        if (scalar > 10) { r.ok = false; r.err = "bad scalar tag"; }
+    } else if (tag == 3) {
+        let _size = wire.GetU32(r);
+        let _align = wire.GetU32(r);
+    } else if (tag != 0 && tag != 2) {
+        r.ok = false; r.err = "bad abi type tag";
+    }
+    return tag;
+}
+
+fn SkipLocation(r: wire.Reader) {
+    let tag = wire.GetU8(r);
+    if (tag == 0 || tag == 1) {
+        let _n = wire.GetU8(r);
+    } else if (tag == 2) {
+        let _off = wire.GetU32(r);
+    } else if (tag == 3) {
+        let sub = wire.GetU8(r);
+        if (sub == 0) { let _n = wire.GetU8(r); }
+        else if (sub == 1) { let _off = wire.GetU32(r); }
+        else { r.ok = false; r.err = "bad indirect location"; }
+    } else {
+        r.ok = false; r.err = "bad location tag";
+    }
+}
+
+fn DecodeEntries(bytes: List<int64>) -> EntryDecode {
+    let r = wire.ReaderNew(bytes);
+    if (!ReadMagic(r, 87, 89, 65, 49)) { return FailEntry("WYA1 bad magic"); }
+    let version = wire.GetU32(r);
+    if (version != 1) { return FailEntry("WYA1 bad version"); }
+    let count = wire.GetU32(r);
+    if (!r.ok || count < 0 || count > 65536) { return FailEntry("WYA1 bad count"); }
+    var entries: List<AotEntry> = List.New();
+    var i: int64 = 0;
+    while (i < count) {
+        var e = EmptyEntry();
+        e.handle = wire.GetU32(r);
+        e.image = wire.GetU32(r);
+        e.owner = wire.GetU32(r);
+        e.name_hash = wire.GetU64(r);
+        e.sig_hash = wire.GetU64(r);
+        e.generation = wire.GetU32(r);
+        e.trampoline = wire.GetU8(r);
+        if (e.trampoline == TRAMP_TO_INTERPRETER) {
+            e.unit = wire.GetU32(r);
+            e.method = wire.GetU32(r);
+        } else if (e.trampoline == TRAMP_TO_NATIVE) {
+            e.native_entry = wire.GetU64(r);
+        } else if (e.trampoline != TRAMP_DIRECT_NATIVE) {
+            return FailEntry("bad trampoline tag");
+        }
+        e.entry_offset = wire.GetU64(r);
+        e.param_count = wire.GetU32(r);
+        if (!r.ok || e.param_count < 0 || e.param_count > 1024) { return FailEntry("bad param count"); }
+        var p: int64 = 0;
+        while (p < e.param_count) {
+            let _tag = ReadType(r);
+            p += 1;
+        }
+        e.ret_type_tag = ReadType(r);
+        let loc_count = wire.GetU32(r);
+        if (!r.ok || loc_count < 0 || loc_count > 1024) { return FailEntry("bad call plan locations"); }
+        var li: int64 = 0;
+        while (li < loc_count) {
+            SkipLocation(r);
+            li += 1;
+        }
+        e.ret_location = wire.GetU8(r);
+        if (e.ret_location > 5) { return FailEntry("bad return location"); }
+        e.gpr_used = wire.GetU8(r);
+        e.fpr_used = wire.GetU8(r);
+        e.stack_bytes = wire.GetU32(r);
+        e.total_arg_slots = wire.GetU32(r);
+        if (!r.ok) { return FailEntry("WYA1 truncated"); }
+        entries.Push(e);
+        i += 1;
+    }
+    if (wire.Remaining(r) != 0) { return FailEntry("WYA1 trailing bytes"); }
+    return new EntryDecode { ok: true, error: "", entries: entries };
+}
+
+class MapDecode {
+    ok: bool;
+    error: string;
+    maps: List<AotStackMapEntry>;
+}
+
+fn DecodeStackMaps(bytes: List<int64>) -> MapDecode {
+    let r = wire.ReaderNew(bytes);
+    if (!ReadMagic(r, 87, 83, 77, 49)) {
+        return new MapDecode { ok: false, error: "WSM1 bad magic", maps: List.New() };
+    }
+    let version = wire.GetU32(r);
+    if (version != 1) { return new MapDecode { ok: false, error: "WSM1 bad version", maps: List.New() }; }
+    let count = wire.GetU32(r);
+    if (!r.ok || count < 0 || count > 65536) { return new MapDecode { ok: false, error: "WSM1 bad count", maps: List.New() }; }
+    var maps: List<AotStackMapEntry> = List.New();
+    var i: int64 = 0;
+    while (i < count) {
+        let handle = wire.GetU32(r);
+        let len = wire.GetU32(r);
+        if (!r.ok || len < 0) { return new MapDecode { ok: false, error: "WSM1 truncated", maps: List.New() }; }
+        let map_bytes = wire.Take(r, len);
+        if (!r.ok) { return new MapDecode { ok: false, error: "WSM1 truncated map", maps: List.New() }; }
+        let map = stackmap.Decode(map_bytes);
+        let valid = stackmap.Validate(map);
+        if (!valid.ok) { return new MapDecode { ok: false, error: "WSM1 map invalid: " + valid.error, maps: List.New() }; }
+        maps.Push(new AotStackMapEntry { handle: handle, map: map });
+        i += 1;
+    }
+    if (wire.Remaining(r) != 0) { return new MapDecode { ok: false, error: "WSM1 trailing bytes", maps: List.New() }; }
+    return new MapDecode { ok: true, error: "", maps: maps };
+}
+
+fn FailMeta(msg: string) -> AotHybridMeta {
+    return new AotHybridMeta { ok: false, error: msg, entries: List.New(), stackmaps: List.New() };
+}
+
+// Decode one `<stem>.whm` byte stream into WYA1 entries + WSM1 stack maps.
+pub fn DecodeHybrid(bytes: List<int64>) -> AotHybridMeta {
+    let r = wire.ReaderNew(bytes);
+    if (!ReadMagic(r, 87, 72, 77, 49)) { return FailMeta("WHM1 bad magic"); }
+    let version = wire.GetU32(r);
+    if (version != 1) { return FailMeta("WHM1 bad version"); }
+    let entry_len = wire.GetU32(r);
+    if (!r.ok || entry_len < 0) { return FailMeta("WHM1 truncated entry length"); }
+    let entry_bytes = wire.Take(r, entry_len);
+    if (!r.ok) { return FailMeta("WHM1 truncated entries"); }
+    let decoded_entries = DecodeEntries(entry_bytes);
+    if (!decoded_entries.ok) { return FailMeta(decoded_entries.error); }
+    let sm_len = wire.GetU32(r);
+    if (!r.ok || sm_len < 0) { return FailMeta("WHM1 truncated stackmap length"); }
+    let sm_bytes = wire.Take(r, sm_len);
+    if (!r.ok) { return FailMeta("WHM1 truncated stackmaps"); }
+    let decoded_maps = DecodeStackMaps(sm_bytes);
+    if (!decoded_maps.ok) { return FailMeta(decoded_maps.error); }
+    if (wire.Remaining(r) != 0) { return FailMeta("WHM1 trailing bytes"); }
+    return new AotHybridMeta { ok: true, error: "", entries: decoded_entries.entries, stackmaps: decoded_maps.maps };
+}
+
+pub fn FindMap(meta: AotHybridMeta, handle: int64) -> AotStackMapEntry {
+    var i: int64 = 0;
+    while (i < meta.stackmaps.Len()) {
+        let m = meta.stackmaps.Get(i as int32);
+        if (m.handle == handle) { return m; }
+        i += 1;
+    }
+    return new AotStackMapEntry { handle: -1, map: stackmap.NewStackMap() };
+}

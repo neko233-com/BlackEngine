@@ -3,6 +3,7 @@
 
 import "../packages/wanglib/src/Interpreter.wang" as interpreter;
 import "../packages/wanglib/src/CodeUnit.wang" as codeunit;
+import "../packages/wanglib/src/ObjectHeap.wang" as obheap;
 
 @Version("1")
 
@@ -10,7 +11,7 @@ class IncNative implements interpreter.NativeHost {
     fn Call(handle: int64, args: List<int64>) -> interpreter.ExecResult {
         if (handle != 7) { return interpreter.FailExec("bad native handle"); }
         if (args.Len() != 1) { return interpreter.FailExec("bad native argc"); }
-        return new interpreter.ExecResult { ok: true, error: "", value: args.Get(0) + 1, halted: false, steps: 0 };
+        return new interpreter.ExecResult { ok: true, error: "", value: args.Get(0) + 1, halted: false, steps: 0, thrown: false, exception: 0 };
     }
 }
 
@@ -218,6 +219,155 @@ fn CallLocalRecursesAndReturns() {
     let r = interpreter.Invoke(u, 0, Args(21));
     Assert(r.ok);
     AssertEq(r.value, 42);
+}
+
+class ThrowNative implements interpreter.NativeHost {
+    fn Call(handle: int64, args: List<int64>) -> interpreter.ExecResult {
+        return new interpreter.ExecResult { ok: false, error: "thrown", value: 0, halted: false, steps: 0, thrown: true, exception: 99 };
+    }
+}
+
+fn RunBinary(op: int64, a: int64, b: int64) -> interpreter.ExecResult {
+    var code: List<codeunit.Instruction> = List.New();
+    code.Push(codeunit.Insn(codeunit.OP_CONST64, 1, 0, 0, 0));
+    code.Push(codeunit.Insn(codeunit.OP_CONST64, 2, 0, 0, 1));
+    code.Push(codeunit.Insn(op, 3, 1, 2, 0));
+    code.Push(codeunit.Insn(codeunit.OP_RET, 3, 1, 0, 0));
+    var pool: List<codeunit.PoolConst> = List.New();
+    pool.Push(codeunit.PoolI64(a));
+    pool.Push(codeunit.PoolI64(b));
+    return Run(code, 4, NoParams(), pool, NoParams());
+}
+
+fn RunUnary(op: int64, a: int64, imm: int64) -> interpreter.ExecResult {
+    var code: List<codeunit.Instruction> = List.New();
+    code.Push(codeunit.Insn(codeunit.OP_CONST64, 1, 0, 0, 0));
+    if (op == codeunit.OP_INC_I32) {
+        // IncI32 is read-modify-write on register a.
+        code.Push(codeunit.Insn(op, 1, 0, 0, imm));
+        code.Push(codeunit.Insn(codeunit.OP_RET, 1, 1, 0, 0));
+    } else {
+        code.Push(codeunit.Insn(op, 2, 1, 0, imm));
+        code.Push(codeunit.Insn(codeunit.OP_RET, 2, 1, 0, 0));
+    }
+    var pool: List<codeunit.PoolConst> = List.New();
+    pool.Push(codeunit.PoolI64(a));
+    return Run(code, 3, NoParams(), pool, NoParams());
+}
+
+@Test
+fn BitwiseAndOr64() {
+    let a = RunBinary(codeunit.OP_AND_I64, 240, 15);
+    Assert(a.ok); AssertEq(a.value, 0);
+    let b = RunBinary(codeunit.OP_AND_I64, -1, 4660);
+    Assert(b.ok); AssertEq(b.value, 4660);
+    let c = RunBinary(codeunit.OP_OR_I64, 240, 15);
+    Assert(c.ok); AssertEq(c.value, 255);
+    let d = RunBinary(codeunit.OP_OR_I64, -1, 0);
+    Assert(d.ok); AssertEq(d.value, -1);
+    let e = RunBinary(codeunit.OP_AND_I64, -16, 255);
+    Assert(e.ok); AssertEq(e.value, 240);
+}
+
+@Test
+fn WidthWrapTruncWiden() {
+    let i8 = RunUnary(codeunit.OP_WRAP_I64, 130, 0);
+    Assert(i8.ok); AssertEq(i8.value, -126);
+    let u8 = RunUnary(codeunit.OP_WRAP_I64, -1, 3);
+    Assert(u8.ok); AssertEq(u8.value, 255);
+    let u16 = RunUnary(codeunit.OP_WRAP_I64, -1, 4);
+    Assert(u16.ok); AssertEq(u16.value, 65535);
+    let u32 = RunUnary(codeunit.OP_WRAP_I64, -1, 5);
+    Assert(u32.ok); AssertEq(u32.value, 4294967295);
+    let i32v = RunUnary(codeunit.OP_WRAP_I64, 4294967295, 2);
+    Assert(i32v.ok); AssertEq(i32v.value, -1);
+    let w32 = RunUnary(codeunit.OP_WRAP_I32, 130, 0);
+    Assert(w32.ok); AssertEq(w32.value, -126);
+    let tr = RunUnary(codeunit.OP_TRUNC_I64_TO_I32, 4294967295, 0);
+    Assert(tr.ok); AssertEq(tr.value, -1);
+    let wi = RunUnary(codeunit.OP_WIDEN_I32_TO_I64, -1, 0);
+    Assert(wi.ok); AssertEq(wi.value, -1);
+}
+
+@Test
+fn I32ExtendedArithmeticAndComparisons() {
+    let m = RunBinary(codeunit.OP_MOD_I32, 10, 3);
+    Assert(m.ok); AssertEq(m.value, 1);
+    Assert(RunBinary(codeunit.OP_NE_I32, 4, 5).value == 1);
+    Assert(RunBinary(codeunit.OP_NE_I32, 5, 5).value == 0);
+    Assert(RunBinary(codeunit.OP_LE_I32, 5, 5).value == 1);
+    Assert(RunBinary(codeunit.OP_GT_I32, 6, 5).value == 1);
+    Assert(RunBinary(codeunit.OP_GE_I32, 4, 5).value == 0);
+    let neg = RunUnary(codeunit.OP_NEG_I32, -2147483648, 0);
+    Assert(neg.ok); AssertEq(neg.value, -2147483648);
+    let inc = RunUnary(codeunit.OP_INC_I32, 2147483647, 0);
+    Assert(inc.ok); AssertEq(inc.value, -2147483648);
+    let dz = RunBinary(codeunit.OP_MOD_I32, 10, 0);
+    Assert(!dz.ok);
+    let ov = RunBinary(codeunit.OP_DIV_I32, -2147483648, -1);
+    Assert(!ov.ok);
+}
+
+@Test
+fn ObjectAllocSetGetAndIsNull() {
+    let heap = obheap.NewHeap();
+    var code: List<codeunit.Instruction> = List.New();
+    code.Push(codeunit.Insn(codeunit.OP_NEW_OBJ, 1, 0, 0, 7));
+    code.Push(codeunit.Insn(codeunit.OP_CONST32, 2, 0, 0, 42));
+    code.Push(codeunit.Insn(codeunit.OP_SET_FIELD, 1, 2, 0, 3));
+    code.Push(codeunit.Insn(codeunit.OP_GET_FIELD, 3, 1, 0, 3));
+    code.Push(codeunit.Insn(codeunit.OP_IS_NULL, 4, 1, 0, 0));
+    code.Push(codeunit.Insn(codeunit.OP_IS_NULL, 5, 2, 0, 0));
+    code.Push(codeunit.Insn(codeunit.OP_ADD_I64, 6, 3, 4, 0));
+    code.Push(codeunit.Insn(codeunit.OP_ADD_I64, 6, 6, 5, 0));
+    code.Push(codeunit.Insn(codeunit.OP_RET, 6, 1, 0, 0));
+    let u = codeunit.NewUnit();
+    u.methods.Push(new codeunit.MethodCode { params: NoParams(), ret: codeunit.REG_I64, num_regs: 7, code: code, pool: EmptyPool() });
+    let r = interpreter.InvokeWithHeap(u, 0, NoParams(), heap);
+    Assert(r.ok);
+    // 42 + not-null(0) + scalar-as-ref(0) = 42
+    AssertEq(r.value, 42);
+    AssertEq(obheap.Live(heap), 1);
+
+    var null_code: List<codeunit.Instruction> = List.New();
+    null_code.Push(codeunit.Insn(codeunit.OP_CONST32, 0, 0, 0, 0));
+    null_code.Push(codeunit.Insn(codeunit.OP_GET_FIELD, 1, 0, 0, 3));
+    null_code.Push(codeunit.Insn(codeunit.OP_RET, 1, 1, 0, 0));
+    let u2 = codeunit.NewUnit();
+    u2.methods.Push(new codeunit.MethodCode { params: NoParams(), ret: codeunit.REG_I64, num_regs: 2, code: null_code, pool: EmptyPool() });
+    let nr = interpreter.InvokeWithHeap(u2, 0, NoParams(), heap);
+    Assert(!nr.ok);
+    AssertEq(nr.error, "null reference");
+}
+
+@Test
+fn ThrowPropagatesFromLocalCalleeAndNativeHost() {
+    var c0: List<codeunit.Instruction> = List.New();
+    c0.Push(codeunit.Insn(codeunit.OP_CALL_LOCAL, 0, 0, 0, 1));
+    c0.Push(codeunit.Insn(codeunit.OP_RET, 0, 1, 0, 0));
+    var c1: List<codeunit.Instruction> = List.New();
+    c1.Push(codeunit.Insn(codeunit.OP_CONST64, 0, 0, 0, 0));
+    c1.Push(codeunit.Insn(codeunit.OP_THROW, 0, 0, 0, 0));
+    var pool: List<codeunit.PoolConst> = List.New();
+    pool.Push(codeunit.PoolI64(77));
+    let u = codeunit.NewUnit();
+    u.methods.Push(new codeunit.MethodCode { params: NoParams(), ret: codeunit.REG_I64, num_regs: 2, code: c0, pool: EmptyPool() });
+    u.methods.Push(new codeunit.MethodCode { params: NoParams(), ret: codeunit.REG_I64, num_regs: 1, code: c1, pool: pool });
+    let r = interpreter.Invoke(u, 0, NoParams());
+    Assert(!r.ok);
+    Assert(r.thrown);
+    AssertEq(r.exception, 77);
+    AssertEq(r.error, "thrown");
+
+    var ncode: List<codeunit.Instruction> = List.New();
+    ncode.Push(codeunit.Insn(codeunit.OP_CALL_NATIVE, 0, 0, 0, 7));
+    ncode.Push(codeunit.Insn(codeunit.OP_RET, 0, 1, 0, 0));
+    let nu = codeunit.NewUnit();
+    nu.methods.Push(new codeunit.MethodCode { params: NoParams(), ret: codeunit.REG_I64, num_regs: 1, code: ncode, pool: EmptyPool() });
+    let nr = interpreter.InvokeWithHost(nu, 0, NoParams(), new ThrowNative { });
+    Assert(!nr.ok);
+    Assert(nr.thrown);
+    AssertEq(nr.exception, 99);
 }
 
 @Test

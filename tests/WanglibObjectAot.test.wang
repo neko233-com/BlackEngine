@@ -1,0 +1,253 @@
+// Object heap + runtime GC lifecycle + Cranelift WyABI WHM1 automatic entries.
+
+import "../src/runtime/WanglibRuntime.wang" as rt;
+import "../packages/wanglib/src/ObjectHeap.wang" as obheap;
+import "../packages/wanglib/src/AotEntry.wang" as aot;
+import "../packages/wanglib/src/MethodTable.wang" as mt;
+import "../packages/wanglib/src/CodeUnit.wang" as codeunit;
+import "../packages/wanglib/src/StackMap.wang" as stackmap;
+import "../packages/wanglib/src/Wire.wang" as wire;
+import "../packages/wanglib/src/Sample.wang" as sample;
+
+@Version("1")
+
+fn PutMagic(b: wire.Buf, c0: int64, c1: int64, c2: int64, c3: int64) {
+    wire.PutU8(b, c0); wire.PutU8(b, c1); wire.PutU8(b, c2); wire.PutU8(b, c3);
+}
+
+fn PutScalarI64(b: wire.Buf) {
+    wire.PutU8(b, 1);
+    wire.PutU8(b, 4);
+}
+
+fn PutEntry0(b: wire.Buf) {
+    // ToInterpreter unit=0 method=4, image=2 owner=1, name_hash=12345, sig_hash=67890
+    wire.PutU32(b, 5);
+    wire.PutU32(b, 2);
+    wire.PutU32(b, 1);
+    wire.PutU64(b, 12345);
+    wire.PutU64(b, 67890);
+    wire.PutU32(b, 0); // generation 0 -> runtime normalizes to 1
+    wire.PutU8(b, 1); // ToInterpreter
+    wire.PutU32(b, 0);
+    wire.PutU32(b, 4);
+    wire.PutU64(b, 4096);
+    wire.PutU32(b, 1); // one i64 param
+    PutScalarI64(b);
+    PutScalarI64(b); // ret i64
+    wire.PutU32(b, 1); // one Gpr(0) location
+    wire.PutU8(b, 0); wire.PutU8(b, 0);
+    wire.PutU8(b, 1); // return in Gpr
+    wire.PutU8(b, 1); // gpr_used
+    wire.PutU8(b, 0); // fpr_used
+    wire.PutU32(b, 0); // stack_bytes
+    wire.PutU32(b, 1); // total_arg_slots
+}
+
+fn PutEntry1(b: wire.Buf) {
+    // ToNative entry=999888, generation=2, image=2 owner=1, name_hash=222 sig_hash=333
+    wire.PutU32(b, 6);
+    wire.PutU32(b, 2);
+    wire.PutU32(b, 1);
+    wire.PutU64(b, 222);
+    wire.PutU64(b, 333);
+    wire.PutU32(b, 2);
+    wire.PutU8(b, 2); // ToNative
+    wire.PutU64(b, 999888);
+    wire.PutU64(b, 8192);
+    wire.PutU32(b, 0); // no params
+    wire.PutU8(b, 0); // Void ret
+    wire.PutU32(b, 0); // no locations
+    wire.PutU8(b, 0); // Void return location
+    wire.PutU8(b, 0);
+    wire.PutU8(b, 0);
+    wire.PutU32(b, 0);
+    wire.PutU32(b, 0);
+}
+
+fn BuildWhm() -> List<int64> {
+    let eb = wire.BufNew();
+    PutMagic(eb, 87, 89, 65, 49); // WYA1
+    wire.PutU32(eb, 1);
+    wire.PutU32(eb, 2);
+    PutEntry0(eb);
+    PutEntry1(eb);
+
+    let sm = stackmap.NewStackMap();
+    var slots: List<stackmap.Slot> = List.New();
+    slots.Push(stackmap.SlotScalar());
+    slots.Push(stackmap.SlotRef(1));
+    slots.Push(stackmap.SlotDead());
+    slots.Push(stackmap.SlotDead());
+    sm.safepoints.Push(new stackmap.Safepoint { pc: 4, slots: slots });
+    let map_bytes = stackmap.Encode(sm);
+
+    let sb = wire.BufNew();
+    PutMagic(sb, 87, 83, 77, 49); // WSM1
+    wire.PutU32(sb, 1);
+    wire.PutU32(sb, 1);
+    wire.PutU32(sb, 5); // handle
+    wire.PutU32(sb, map_bytes.Len());
+    var i: int64 = 0;
+    while (i < map_bytes.Len()) {
+        wire.PutU8(sb, map_bytes.Get(i as int32));
+        i += 1;
+    }
+
+    let w = wire.BufNew();
+    PutMagic(w, 87, 72, 77, 49); // WHM1
+    wire.PutU32(w, 1);
+    wire.PutU32(w, eb.bytes.Len());
+    wire.PutBytesRaw(w, eb.bytes);
+    wire.PutU32(w, sb.bytes.Len());
+    wire.PutBytesRaw(w, sb.bytes);
+    return w.bytes;
+}
+
+fn Args(v: int64) -> List<int64> {
+    var a: List<int64> = List.New();
+    a.Push(v);
+    return a;
+}
+
+@Test
+fn DecodeWhm1EntriesAndStackMaps() {
+    let bytes = BuildWhm();
+    let meta = aot.DecodeHybrid(bytes);
+    Assert(meta.ok);
+    AssertEq(meta.entries.Len(), 2);
+    AssertEq(meta.stackmaps.Len(), 1);
+    let e0 = meta.entries.Get(0);
+    AssertEq(e0.handle, 5);
+    AssertEq(e0.image, 2);
+    AssertEq(e0.owner, 1);
+    AssertEq(e0.name_hash, 12345);
+    AssertEq(e0.sig_hash, 67890);
+    AssertEq(e0.trampoline, aot.TRAMP_TO_INTERPRETER);
+    AssertEq(e0.unit, 0);
+    AssertEq(e0.method, 4);
+    AssertEq(e0.entry_offset, 4096);
+    AssertEq(e0.param_count, 1);
+    AssertEq(e0.ret_location, 1);
+    let e1 = meta.entries.Get(1);
+    AssertEq(e1.handle, 6);
+    AssertEq(e1.trampoline, aot.TRAMP_TO_NATIVE);
+    AssertEq(e1.native_entry, 999888);
+    AssertEq(e1.generation, 2);
+    let found = aot.FindMap(meta, 5);
+    AssertEq(found.handle, 5);
+    AssertEq(found.map.safepoints.Len(), 1);
+    AssertEq(found.map.safepoints.Get(0).pc, 4);
+
+    // corrupt / truncated / trailing metadata must be rejected, not panic
+    var bad = BuildWhm();
+    bad.Set(0, 90);
+    Assert(!aot.DecodeHybrid(bad).ok);
+    var trunc = BuildWhm();
+    trunc.Truncate(trunc.Len() - 3);
+    Assert(!aot.DecodeHybrid(trunc).ok);
+    var trailing = BuildWhm();
+    trailing.Push(1);
+    Assert(!aot.DecodeHybrid(trailing).ok);
+}
+
+@Test
+fn RuntimeInstallsAotMetadataAndBindsTable() {
+    let r = rt.NewRuntime();
+    let res = rt.InstallAotMetadata(r, BuildWhm());
+    Assert(res.ok);
+    AssertEq(res.entries, 2);
+    AssertEq(res.bound, 2);
+    AssertEq(res.interpreted, 1);
+    AssertEq(res.native, 1);
+    AssertEq(rt.AotEntryCount(r), 2);
+    AssertEq(rt.AotStackMapCount(r), 1);
+
+    let key0 = mt.KeyRaw(2, 1, 12345, 67890);
+    let h0 = mt.HandleOf(r.table, key0);
+    Assert(h0 >= 0);
+    let r0 = mt.Resolve(r.table, h0, 0);
+    Assert(r0.ok);
+    AssertEq(r0.impl_kind, mt.IMPL_INTERPRETED);
+    AssertEq(r0.unit, 0);
+    AssertEq(r0.method, 4);
+
+    let key1 = mt.KeyRaw(2, 1, 222, 333);
+    let h1 = mt.HandleOf(r.table, key1);
+    Assert(h1 >= 0);
+    let r1 = mt.Resolve(r.table, h1, 0);
+    Assert(r1.ok);
+    AssertEq(r1.impl_kind, mt.IMPL_NATIVE);
+    AssertEq(r1.entry, 999888);
+    AssertEq(r1.generation, 2);
+
+    // reinstall same generation must fail the precheck and keep runtime intact
+    let again = rt.InstallAotMetadata(r, BuildWhm());
+    Assert(!again.ok);
+    AssertEq(rt.LastError(r).Len() > 0, true);
+}
+
+@Test
+fn AotStackMapDrivesObjectAndHandleGc() {
+    let r = rt.NewRuntime();
+    Assert(rt.InstallAotMetadata(r, BuildWhm()).ok);
+    let root = rt.AllocObject(r, 7);
+    Assert(root.ok);
+    let child = rt.AllocObject(r, 8);
+    Assert(child.ok);
+    Assert(rt.ObjectSet(r, root.value, 1, child.value).ok);
+    let dead = rt.AllocObject(r, 9);
+    Assert(dead.ok);
+    AssertEq(rt.ObjectCount(r), 3);
+
+    let hroot = rt.PutHandle(r, root.value, 1);
+    let hdead = rt.PutHandle(r, dead.value, 1);
+    AssertEq(rt.HandleCount(r), 2);
+
+    var frame: List<int64> = List.New();
+    frame.Push(0);        // slot 0 scalar
+    frame.Push(hroot); // slot 1 ref root
+    frame.Push(0); frame.Push(0);
+    // AOT handle 5 map pc 4: [Scalar, Ref, Dead, Dead]
+    let freed = rt.GcCollectAot(r, 5, 4, frame);
+    AssertEq(freed, 1);
+    AssertEq(rt.HandleCount(r), 1);
+    // root + child reachable via field kept, dead object swept
+    AssertEq(rt.ObjectCount(r), 2);
+    Assert(rt.ObjectIsValid(r, root.value));
+    Assert(rt.ObjectIsValid(r, child.value));
+    Assert(!rt.ObjectIsValid(r, dead.value));
+    let got = rt.ObjectGet(r, root.value, 1);
+    Assert(got.ok);
+    AssertEq(got.value, child.value);
+    AssertEq(rt.GcCollectAot(r, 999, 0, frame), -1);
+
+    // No roots -> both handles/objects reclaimed, including transitive child.
+    var empty_frame: List<int64> = List.New();
+    empty_frame.Push(0); empty_frame.Push(0); empty_frame.Push(0); empty_frame.Push(0);
+    AssertEq(rt.GcCollectAot(r, 5, 4, empty_frame), 1);
+    AssertEq(rt.HandleCount(r), 0);
+    AssertEq(rt.ObjectCount(r), 0);
+}
+
+@Test
+fn RuntimeInvokeUsesObjectHeapAllocSetGet() {
+    let r = rt.NewRuntime();
+    let lib = sample.BuildSample(1, "hp", 0);
+    var insns: List<codeunit.Instruction> = List.New();
+    insns.Push(codeunit.Insn(codeunit.OP_NEW_OBJ, 1, 0, 0, 1));
+    insns.Push(codeunit.Insn(codeunit.OP_SET_FIELD, 1, 0, 0, 1));
+    insns.Push(codeunit.Insn(codeunit.OP_GET_FIELD, 2, 1, 0, 1));
+    insns.Push(codeunit.Insn(codeunit.OP_RET, 2, 1, 0, 0));
+    var cparams: List<int64> = List.New();
+    cparams.Push(codeunit.REG_I64);
+    lib.code.methods.Set(0, new codeunit.MethodCode {
+        params: cparams, ret: codeunit.REG_I64, num_regs: 3, code: insns, pool: List.New(),
+    });
+    let res = rt.InstallCandidate(r, lib);
+    Assert(res.ok);
+    let e = rt.Invoke(r, 0, Args(21));
+    Assert(e.ok);
+    AssertEq(e.value, 21);
+    AssertEq(rt.ObjectCount(r), 1);
+}

@@ -19,6 +19,8 @@ import "../../packages/wanglib/src/CodeUnit.wang" as codeunit;
 import "../../packages/wanglib/src/Verifier.wang" as verifier;
 import "../../packages/wanglib/src/Interpreter.wang" as interpreter;
 import "../../packages/wanglib/src/StackMap.wang" as stackmap;
+import "../../packages/wanglib/src/ObjectHeap.wang" as obheap;
+import "../../packages/wanglib/src/AotEntry.wang" as aot;
 
 @Version("1")
 
@@ -61,6 +63,9 @@ pub class WanglibRuntime {
     current: wl.Lib2Image;
     last_error: string;
     natives: List<NativeSlot>;
+    objects: obheap.ObjectHeap;
+    aot_entries: List<aot.AotEntry>;
+    aot_stackmaps: List<aot.AotStackMapEntry>;
 }
 
 fn EmptyLib() -> wl.Lib2Image {
@@ -81,6 +86,9 @@ pub fn NewRuntime() -> WanglibRuntime {
         current: EmptyLib(),
         last_error: "",
         natives: List.New(),
+        objects: obheap.NewHeap(),
+        aot_entries: List.New(),
+        aot_stackmaps: List.New(),
     };
 }
 
@@ -206,7 +214,44 @@ pub fn GcCollect(rt: WanglibRuntime, map: stackmap.StackMap, pc: int64, frame_wo
         ht.Mark(rt.handles, roots.Get(i as int32));
         i += 1;
     }
+    // Handle slots marked from stack roots become roots for the object heap;
+    // raw frame refs are also accepted. Field tracing then closes object graphs.
+    let root_values = ht.MarkedValues(rt.handles);
+    obheap.BeginGc(rt.objects);
+    i = 0;
+    while (i < roots.Len()) {
+        obheap.Mark(rt.objects, roots.Get(i as int32));
+        i += 1;
+    }
+    i = 0;
+    while (i < root_values.Len()) {
+        obheap.Mark(rt.objects, root_values.Get(i as int32));
+        i += 1;
+    }
+    obheap.MarkTransitive(rt.objects);
+    obheap.Sweep(rt.objects);
     return ht.Sweep(rt.handles);
+}
+
+// Object heap lifecycle exposed through the runtime (pure Wang objects).
+pub fn AllocObject(rt: WanglibRuntime, ty: int64) -> obheap.OpResult {
+    return obheap.Alloc(rt.objects, ty);
+}
+
+pub fn ObjectGet(rt: WanglibRuntime, ref: int64, field: int64) -> obheap.OpResult {
+    return obheap.Get(rt.objects, ref, field);
+}
+
+pub fn ObjectSet(rt: WanglibRuntime, ref: int64, field: int64, value: int64) -> obheap.OpResult {
+    return obheap.Set(rt.objects, ref, field, value);
+}
+
+pub fn ObjectCount(rt: WanglibRuntime) -> int64 {
+    return obheap.Live(rt.objects);
+}
+
+pub fn ObjectIsValid(rt: WanglibRuntime, ref: int64) -> bool {
+    return obheap.IsValidRef(rt.objects, ref);
 }
 
 // Number of live handle slots (after installs and any GcCollect).
@@ -272,7 +317,121 @@ pub fn Invoke(rt: WanglibRuntime, handle: int64, args: List<int64>) -> interpret
     if (meth.method < 0 || meth.method >= rt.current.code.methods.Len()) {
         return interpreter.FailExec("code slot out of range");
     }
-    return interpreter.Invoke(rt.current.code, meth.method, args);
+    return interpreter.InvokeWithHeap(rt.current.code, meth.method, args, rt.objects);
+}
+
+// ---------------------------------------------------------------------------
+// Cranelift WyABI automatic entries (WHM1 metadata) + AOT stack-map GC
+// ---------------------------------------------------------------------------
+
+pub class AotInstallResult {
+    ok: bool;
+    error: string;
+    entries: int64;
+    bound: int64;
+    native: int64;
+    interpreted: int64;
+}
+
+fn AotFail(msg: string) -> AotInstallResult {
+    return new AotInstallResult { ok: false, error: msg, entries: 0, bound: 0, native: 0, interpreted: 0 };
+}
+
+// Decode `<stem>.whm` (WHM1/WYA1/WSM1) and automatically declare/rebind every
+// WyABI entry in the runtime MethodTable: ToInterpreter entries bind the
+// interpreted unit/method, DirectNative/ToNative entries bind IMPL_NATIVE with
+// their AOT entry offset/native entry. Metadata is also retained so AOT
+// safepoint stack maps can drive GC (`GcCollectAot`).
+pub fn InstallAotMetadata(rt: WanglibRuntime, bytes: List<int64>) -> AotInstallResult {
+    let meta = aot.DecodeHybrid(bytes);
+    if (!meta.ok) {
+        rt.last_error = "aot metadata rejected: " + meta.error;
+        return AotFail("aot metadata rejected: " + meta.error);
+    }
+    // Precheck generations before mutating the MethodTable.
+    var i: int64 = 0;
+    while (i < meta.entries.Len()) {
+        let e = meta.entries.Get(i as int32);
+        let key = mt.KeyRaw(e.image, e.owner, e.name_hash, e.sig_hash);
+        let existing = mt.HandleOf(rt.table, key);
+        if (existing >= 0) {
+            let probe = mt.Resolve(rt.table, existing, 0);
+            var gen = e.generation;
+            if (gen <= 0) { gen = 1; }
+            if (probe.impl_kind != mt.IMPL_UNRESOLVED && gen <= probe.generation) {
+                rt.last_error = "aot entry generation regression";
+                return AotFail("aot entry generation regression at handle " + IntText(e.handle));
+            }
+        }
+        i += 1;
+    }
+    var bound: int64 = 0;
+    var native_count: int64 = 0;
+    var interp_count: int64 = 0;
+    i = 0;
+    while (i < meta.entries.Len()) {
+        let e = meta.entries.Get(i as int32);
+        let key = mt.KeyRaw(e.image, e.owner, e.name_hash, e.sig_hash);
+        let handle = mt.Declare(rt.table, key);
+        let probe = mt.Resolve(rt.table, handle, 0);
+        var gen = e.generation;
+        if (gen <= 0) { gen = 1; }
+        var res = new mt.TableResult { ok: false, error: "", handle: -1, generation: 0, impl_kind: 0, entry: 0, unit: 0, method: 0 };
+        if (e.trampoline == aot.TRAMP_TO_INTERPRETER) {
+            if (probe.impl_kind == mt.IMPL_UNRESOLVED) {
+                res = mt.BindGeneration(rt.table, handle, gen, mt.IMPL_INTERPRETED, 0, e.unit, e.method);
+            } else {
+                res = mt.Rebind(rt.table, handle, gen, mt.IMPL_INTERPRETED, 0, e.unit, e.method);
+            }
+            interp_count += 1;
+        } else {
+            var entry_value = e.entry_offset;
+            if (e.trampoline == aot.TRAMP_TO_NATIVE) { entry_value = e.native_entry; }
+            if (probe.impl_kind == mt.IMPL_UNRESOLVED) {
+                res = mt.BindGeneration(rt.table, handle, gen, mt.IMPL_NATIVE, entry_value, 0, 0);
+            } else {
+                res = mt.Rebind(rt.table, handle, gen, mt.IMPL_NATIVE, entry_value, 0, 0);
+            }
+            native_count += 1;
+        }
+        if (!res.ok) {
+            rt.last_error = "aot entry bind rejected: " + res.error;
+            return AotFail("aot entry bind rejected: " + res.error);
+        }
+        bound += 1;
+        i += 1;
+    }
+    rt.aot_entries = meta.entries;
+    rt.aot_stackmaps = meta.stackmaps;
+    rt.last_error = "";
+    return new AotInstallResult {
+        ok: true, error: "", entries: meta.entries.Len(), bound: bound,
+        native: native_count, interpreted: interp_count,
+    };
+}
+
+pub fn AotEntryCount(rt: WanglibRuntime) -> int64 { return rt.aot_entries.Len(); }
+pub fn AotStackMapCount(rt: WanglibRuntime) -> int64 { return rt.aot_stackmaps.Len(); }
+
+pub fn AotEntryAt(rt: WanglibRuntime, index: int64) -> aot.AotEntry {
+    if (index < 0 || index >= rt.aot_entries.Len()) {
+        return aot.AotEntryDefault();
+    }
+    return rt.aot_entries.Get(index as int32);
+}
+
+// GC using the AOT method's WSM1 stack map for `aot_handle`. Returns reclaimed
+// handle slots, or -1 when no AOT stack map exists for the handle.
+pub fn GcCollectAot(rt: WanglibRuntime, aot_handle: int64, pc: int64, frame_words: List<int64>) -> int64 {
+    var i: int64 = 0;
+    while (i < rt.aot_stackmaps.Len()) {
+        let m = rt.aot_stackmaps.Get(i as int32);
+        if (m.handle == aot_handle) {
+            return GcCollect(rt, m.map, pc, frame_words);
+        }
+        i += 1;
+    }
+    return -1;
 }
 
 // State query accessors (explicit state, no singleton).
