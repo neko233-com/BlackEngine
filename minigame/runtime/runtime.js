@@ -231,13 +231,14 @@ function createRemote(api,remote) {
     return new Promise((resolve,reject)=>{
       const fs=fsManager();
       if (!fs) { reject(Error('File system unavailable: '+dest)); return; }
+      const data=bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength);
       if (typeof fs.writeFileSync==='function') {
-        try { fs.writeFileSync(dest,bytes); resolve(dest); return; } catch (error) {}
+        try { fs.writeFileSync(dest,data); resolve(dest); return; } catch (error) {}
       }
       if (typeof fs.writeFile==='function') {
         let called=false;
         try {
-          fs.writeFile({filePath:dest,data:bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength),
+          fs.writeFile({filePath:dest,data,
             success(){ if (called) return; called=true; resolve(dest); },
             fail(error){ if (called) return; called=true; reject(error); }});
         } catch (error) { reject(error); }
