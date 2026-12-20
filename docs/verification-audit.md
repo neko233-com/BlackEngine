@@ -43,3 +43,12 @@ Linux 上 `scripts/test.ps1` 自动跳过并列出 15 个 `host-only: Windows` �
 - **纹理/网格**：`tests/TextureBc7.test.wang` 8/8、`tests/TexturePack.test.wang` 7/7、`tests/MeshSimplify.test.wang` 3/3（均 VM+native）；AOT smoke BC7 RGBA `tex_ok=true bytes=112`、MeshSimplify `mesh_ok=true tri=1`。设备侧质量预算校准属外部真机项。
 - **编辑器资源索引接线**：`editor/tests/LibraryIndex.test.wang` 3/3 VM+native；`wang check editor/src/main.wang` ok（186 modules / 3898 funcs / 345 structs）；Linux 持久化/重启加载探针 `persisted:true entries:3 revision:3`；`editor/tools/test-editor-contract.ps1` 增加 index 断言但 Windows 整窗未在本 VM 实跑；Linux `Sys.FsSetRoot` 在 VM 路径返回 `SandboxViolation`，故持久化在 Linux 走 `host.WriteText`，Windows 原子分支待真机验证。
 - **最终回归**：`scripts/test.ps1 -Jobs 4` all gates green（interpreter 1210 passed / 0 skipped / 0 failed；native 1210 passed / 0 failed / 0 unsupported，174 files）；`ci/test-ci.ps1` 221/0；`scripts/test-agent.ps1` 13/0。日志 `build/ci/final2-*.out`。
+
+## 7. 第二批增量验证（2026-12-20 深夜）
+
+- **Quat（`b02767f`）**：`tests/QuatMath.test.wang` 12/12 VM+native；`tests/CoreMath.test.wang` 8/8 回归；覆盖单位元/结合律、X/Y/Z 90° 与 Mat4 对齐、Euler↔Mat4Trs、归一化/逆、slerp 端点/中点/反平行、Mat4↔Quat 往返、零轴/零长度安全。
+- **asmdef CLI（`9d030ac`）**：`tools/test-asmdef.ps1` `ok:true modules:4 rejections:10`；`tests/AsmdefCli.test.wang` 4/4 VM+native；`tests/Asmdef.test.wang` 15/15 VM+native；坏目录/未知动作/缺参/门禁拒绝 non-zero 实测。
+- **OBJ MTL（`fa3cd9d`）**：`tools/test-text-asset.ps1` `ok:true objTriangles:2 tiledUsed:3 rejections:12`；读取同目录 MTL 并报告材质/缺失/未定义，拒绝 `../` 路径；4 资产/4 GUID。
+- **UI 字形缓存（`eed27d1`）**：`tests/UiGlyphCache.test.wang` 6/6 VM+native、`UiBatch` 9/9、`UiText` 3/3、`CanvasSystem` 11/11；`scripts/bench.ps1 -SkipInterp -Frames 3` 5000 项约 -10~15%，1000 项噪声区间重叠；软件像素写入未消除、GPU 文字 mesh 合批仍 blocked。
+- **最终回归**：`scripts/test.ps1 -Jobs 4` interpreter **1232 passed / 0 skipped / 0 failed**，native **1232 passed / 0 failed / 0 unsupported**（177 files）；`ci/test-ci.ps1` **221/0**；`scripts/test-agent.ps1` **13/0**；日志 `build/ci/final4-full.out`、`final4-text.out`、`final4-asmdef.out`、`final4-ci.out`、`final4-agent.out`。
+- **外部/后续项**：Windows 原生宿主与 GUI 整窗、macOS arm64 真机、Kiri/Windows 交叉套件只在外部容器；UI 缩放/alpha 字形与 GPU 合批需真机 GPU；`.assetbundle` LZ4、小游戏 runtime Manager、`asset-plan.json` 自动生成仍为后续开发项。

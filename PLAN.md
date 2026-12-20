@@ -177,3 +177,14 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
   4. **P1 增量缓存补完**：原生 Windows PowerShell 实跑（当前执行通道缺 PowerShell）；`wang test --native` 产物缓存需上游编译器支持输出目录/缓存开关。
   5. **P2 真机验收**：微信开发者工具/Android/iOS 热更断网验收；`wang-gltf` sparse 与 `wang-aseprite` 自定义 blend。
 - 未关闭外部项：Windows 原生宿主实跑（当前 Windows 环境无 PowerShell 执行通道）；`wang test --native` 缓存需上游编译器支持；Kiri/cross 容器脚本保留为可选兼容。
+
+## 2026-12-20 · 第二批增量开发（Quat / asmdef CLI / UI 字形缓存 / OBJ MTL 解析）
+
+- **四元数核心（`b02767f`）**：`src/core/Bmath.wang` 补齐 `QuatIdentity/FromAxisAngle/FromEuler/Mul/Conj/Len/Dot/Norm/Inverse/RotateVec/ToMat4`、`Mat4ToQuat`、`QuatSlerp`（Z-Y-X 与 `Mat4Trs` 对齐、近零/零轴安全、最短弧 slerp 夹取 t∈[0,1]）；新增 `tests/QuatMath.test.wang` 12 用例 VM+native 全过；`docs/interface-lock.md` §4.1、`docs/lane-notes/core.md` 已同步。
+- **`.asmdef` CLI（`9d030ac`）**：新增纯 Wang `src/tools/AsmdefCli.wang`、`tools/asmdef.ps1`（`Invoke-BeBuildBin` 缓存原生工具）与 `be asmdef validate|prune`，只读扫描目录输出 `blackengine.asmdef/1`；`tests/AsmdefCli.test.wang` 4/4 VM+native，`tests/Asmdef.test.wang` 15/15 VM+native，端到端 `tools/test-asmdef.ps1` `ok:true modules:4 rejections:10`；`docs/asmdef.md`、`docs/unity-parity.md` 已更新。
+- **OBJ MTL inspector（`fa3cd9d`）**：`src/tools/ObjInspect.wang` 读取同目录 `mtllib` 指定的 `.mtl`（拒绝目录/穿越/绝对路径/非法名字），输出 `mtlFiles/missingMtlFiles/undefinedMaterials/mtlMaterials/materialData`；`tools/text-asset.ps1` 输出深度修正为 10；`tools/test-text-asset.ps1` `ok:true objTriangles:2 tiledUsed:3 rejections:12`（4 资产/4 GUID，含缺失 MTL、未定义材质、非法 mtllib 拒绝）。
+- **UI 字形缓存（`eed27d1`）**：`src/ui/Batch.wang` 新增实例级 glyph sprite 缓存（按字形/字体/尺寸/着色策略 key，保存 5×7 墨点偏移，跨控件命中免掩码解码），保持既有 frame_hash/批次统计兼容；`tests/UiGlyphCache.test.wang` 6/6 VM+native，UI batch/text/CanvasSystem 回归全绿；基准 1000/5000 项文字列表 5000 项约降 10–15%，1000 项因 ms 量化噪声区间重叠；软件后端逐像素写帧缓冲与真 GPU 文字 mesh 合批仍属后续/真机项，`docs/bench.md`/`docs/ui.md` 已记录。
+- **wang 并行车道收口**：`../wang` 工作树已验证并分阶段提交推送至 `81892da`（SIMD float32 Min/Max `1b6dec1`、memview bounds traps `5b4dc27`、CLI refs/bench/schema-diff `81892da`，含并行车道文档改动）；工作树已清空该批改动。后续新出现的并行改动不属本批。
+- **最终回归**：`scripts/test.ps1 -Jobs 4` all gates green（interpreter 1232 passed / 0 skipped / 0 failed；native 1232 passed / 0 unsupported，177 files）；`tools/test-text-asset.ps1`、`tools/test-asmdef.ps1`、`ci/test-ci.ps1` 221/0、`scripts/test-agent.ps1` 13/0 全过；日志 `build/ci/final4-*.out`。
+- **下一步优先级（可落地）**：P0 `asset-plan.json` 自动生成与校验共用；P0 小游戏 `Manager.wang` 接入 runtime 导出物；P1 导入器统一消费 glTF/ASEprite 新能力；P1 `scripts/test.ps1` native 产物缓存（需上游）；P1 进一步 UI 字形渲染缓存覆盖缩放/alpha 与真 GPU 合批（需真机）。
+- **仅外部项**：Windows 原生 PowerShell/GUI 整窗、HWND/WGL/D3D12；macOS arm64 Cocoa/NSOpenGL；Kiri cgroup2/BuildWorld 生产；iOS/Android 工具链；真机资源包/设备预算校准。
