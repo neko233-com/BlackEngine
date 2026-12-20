@@ -1,6 +1,6 @@
 #requires -Version 7.5
 # Disposable project. No IDE login, uploads, existing exports or user projects.
-param()
+param([switch]$SkipHardLinkProbe)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $root=[IO.Directory]::CreateDirectory("$PSScriptRoot/../build/mini-games/$([guid]::NewGuid().ToString('N'))").FullName
@@ -84,7 +84,7 @@ Reject 'enabled particle'
 $other="$root/3D"
 $null=& "$PSScriptRoot/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $other
 Refuse { & $builder -Platform wechat -Project $other -OutDir $report } 'demo2d'
-if ($IsWindows) {
+if ($IsWindows -and !$SkipHardLinkProbe) {
     foreach ($file in 'src/gameplay.wang','assets/main.scene','assets/sprites.png','assets/player.audio.json') {
         $null=New-Item -ItemType HardLink -Path "$root/alias" -Target "$project/$file"
         try { Reject 'Linked' } finally { [IO.File]::Delete("$root/alias") }
