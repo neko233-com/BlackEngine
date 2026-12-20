@@ -16,7 +16,7 @@ pwsh -NoProfile -File ./scripts/test-build-cache.ps1      # 缓存回归
 ## 缓存安全模型
 
 - **完整内容键**：编译器二进制 SHA-256、宿主/架构/运行时平台、root、入口、全部 `build-bin` 参数、相关环境变量（`TARGET_CC`/`CC`/`CFLAGS`/`WANG_TARGET`/`WANG_FEATURES`）、`wang.toml`/`wang.lock` 内容哈希，以及 `wang package-graph` 报告的全部本地模块内容哈希。
-- **快速依赖索引**：首次构建把模块清单与哈希写入 `build/.be-build-cache/index/<base>.json`。后续仍逐模块重算 SHA-256；只有全部一致才直接得到缓存键，否则重新跑 `wang package-graph` 生成新键。无源码变更时跳过 package-graph 子进程（实测键计算 167 ms → 83–87 ms，命中总耗时 185 ms → 98–102 ms）。
+- **快速依赖索引**：首次构建把模块清单与哈希写入 `build/.be-build-cache/index/<base>.idx`（TSV，避免 PowerShell JSON 冷启动开销）。后续仍逐模块重算 SHA-256；只有全部一致才直接得到缓存键，否则重新跑 `wang package-graph` 生成新键。无源码变更时跳过 package-graph 子进程（实测键计算 167 ms → 83–87 ms，命中总耗时 185 ms → 98–102 ms）。
 - **命中校验**：读取缓存可执行文件后重新计算 SHA-256 与字节数，与 manifest 不一致就丢弃并重编，不把损坏文件当缓存命中。
 - **原子发布**：编译输出写到缓存根下的私有 `tmp-*` 目录，确认可执行文件非空并计算哈希后再写 manifest、原子移动到输出目录（同卷临时文件 + 覆盖移动）；Unix 产物显式设置可执行位。
 - **并发互斥**：按 key 使用 `locks/<key>.lock` 跨进程互斥，等待者拿到锁后重新检查缓存；锁文件保留以免 Unix 上删除 inode 破坏互斥。
@@ -48,3 +48,9 @@ $r = Invoke-BeBuildBin -Wang (Get-Wang) -Entry (Join-Path $root 'src/tools/Tool.
 ```
 
 返回对象含 `Cached`、`Exe`、`Key`、`ElapsedMs`、`KeyMs`、`CompileMs`、`PublishMs`、`Bytes`、`Sha256`、`Lines`。
+
+## Linux 宿主实测（2026-12-20）
+
+- 原生当前目录编译：冷编译 7.57 s；独立进程缓存命中 352–375 ms（key 256–278 ms + publish 66 ms），约 21x。
+- 同进程回归命中 90 ms；`scripts/test-build-cache.ps1` 通过（firstMs 6785 / hitMs 90）。
+- 缓存根默认 `<root>/build/.be-build-cache`；`Invoke-BeBuildBin -CacheRoot <dir>` 可隔离测试缓存。

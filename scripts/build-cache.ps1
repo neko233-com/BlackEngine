@@ -10,10 +10,13 @@
 function Get-BeSha256File([string]$Path) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
+        $info = [IO.FileInfo]::new($Path)
+        if ($info.Length -le 4194304) {
+            return [Convert]::ToHexString($sha.ComputeHash([IO.File]::ReadAllBytes($Path))).ToLowerInvariant()
+        }
         $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
         try {
-            $hash = $sha.ComputeHash($stream)
-            return [Convert]::ToHexString($hash).ToLowerInvariant()
+            return [Convert]::ToHexString($sha.ComputeHash($stream)).ToLowerInvariant()
         } finally { $stream.Dispose() }
     } finally { $sha.Dispose() }
 }
@@ -29,8 +32,7 @@ function Resolve-BeRegularFile([string]$Path, [string]$Base) {
     if (!$Path) { return $null }
     $full = if ([IO.Path]::IsPathRooted($Path)) { [IO.Path]::GetFullPath($Path) } else { [IO.Path]::GetFullPath($Path, $Base) }
     if (![IO.File]::Exists($full)) { return $null }
-    $item = Get-Item -LiteralPath $full -Force
-    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing linked build input: $full" }
+    if (([IO.File]::GetAttributes($full) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Refusing linked build input: $full" }
     return $full
 }
 
@@ -124,23 +126,32 @@ function Get-BeIncrementalBuildInfo {
 
 function Get-BeIndexedBuildKey {
     param([string]$CacheRoot, [string]$BaseKey, [string[]]$CommonParts, [string]$Root)
-    $path = Join-Path $CacheRoot "index/$BaseKey.json"
+    $path = Join-Path $CacheRoot "index/$BaseKey.idx"
     if (![IO.File]::Exists($path)) { return $null }
     try {
         Test-BeCachePath (Join-Path $CacheRoot 'index')
-        $idx = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json -ErrorAction Stop
-        if ($idx.schema -cne 'be-build-index-v1' -or $idx.base -cne $BaseKey -or !$idx.key -or $idx.modules.Count -eq 0) { return $null }
+        $lines = [IO.File]::ReadAllLines($path)
+        if ($lines.Length -lt 4 -or $lines[0] -cne 'be-build-index-v2' -or $lines[1] -cne $BaseKey -or !$lines[2]) { return $null }
+        $expectedKey = $lines[2]
+        $rootPrefix = $Root.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
         $parts = [Collections.Generic.List[string]]::new()
         foreach ($p in $CommonParts) { $parts.Add($p) }
-        foreach ($m in $idx.modules) {
-            $full = [IO.Path]::GetFullPath([string]$m.path, $Root)
+        for ($i = 3; $i -lt $lines.Length; $i++) {
+            $line = $lines[$i]
+            $tab = $line.IndexOf("`t")
+            if ($tab -le 0) { return $null }
+            $rel = $line.Substring(0, $tab)
+            $want = $line.Substring($tab + 1)
+            if ([IO.Path]::IsPathRooted($rel)) { return $null }
+            $full = [IO.Path]::GetFullPath($rel, $Root)
+            if (!$full.StartsWith($rootPrefix, [StringComparison]::Ordinal)) { return $null }
             if (![IO.File]::Exists($full)) { return $null }
             $sha = Get-BeSha256File $full
-            if ($sha -cne $m.sha) { return $null }
-            $parts.Add('module=' + $m.path + ':' + $sha)
+            if ($sha -cne $want) { return $null }
+            $parts.Add('module=' + $rel + ':' + $sha)
         }
         $key = Get-BeSha256Text ($parts -join "`n")
-        if ($key -cne $idx.key) { return $null }
+        if ($key -cne $expectedKey) { return $null }
         return $key
     } catch { return $null }
 }
@@ -151,24 +162,26 @@ function Save-BeBuildIndex([string]$CacheRoot, $Info) {
         $dir = Join-Path $CacheRoot 'index'
         if (Test-Path -LiteralPath $dir) { Test-BeCachePath $dir }
         [void][IO.Directory]::CreateDirectory($dir)
-        $path = Join-Path $dir "$($Info.BaseKey).json"
-        $json = [ordered]@{ schema='be-build-index-v1'; base=$Info.BaseKey; key=$Info.Key; modules=@($Info.Modules) } | ConvertTo-Json -Compress -Depth 6
+        $path = Join-Path $dir "$($Info.BaseKey).idx"
+        $lines = [Collections.Generic.List[string]]::new()
+        $lines.Add('be-build-index-v2'); $lines.Add($Info.BaseKey); $lines.Add($Info.Key)
+        foreach ($m in $Info.Modules) { $lines.Add([string]$m.path + "`t" + [string]$m.sha) }
         $tmp = $path + '.tmp-' + [Guid]::NewGuid().ToString('N')
-        [IO.File]::WriteAllText($tmp, $json, [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllLines($tmp, $lines, [Text.UTF8Encoding]::new($false))
         [IO.File]::Move($tmp, $path, $true)
     } catch {}
 }
 function Test-BeCachePath([string]$Path) {
-    if (!(Test-Path -LiteralPath $Path)) { return }
-    $item = Get-Item -LiteralPath $Path -Force
-    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing linked build cache path: $Path" }
+    if (![IO.Directory]::Exists($Path) -and ![IO.File]::Exists($Path)) { return }
+    if (([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Refusing linked build cache path: $Path" }
 }
 
-function Get-BeBuildCacheRoot([string]$Root) {
-    $cache = Join-Path $Root 'build/.be-build-cache'
-    foreach ($dir in @((Join-Path $Root 'build'), $cache, (Join-Path $cache 'entries'), (Join-Path $cache 'locks'))) {
-        if (Test-Path -LiteralPath $dir) { Test-BeCachePath $dir }
-        [void][IO.Directory]::CreateDirectory($dir)
+function Get-BeBuildCacheRoot([string]$Root, [string]$Override = '') {
+    $cache = if ($Override) { [IO.Path]::GetFullPath($Override) } else { Join-Path $Root 'build/.be-build-cache' }
+    $base = if ($Override) { $cache } else { Join-Path $Root 'build' }
+    foreach ($dir in @($base, $cache, (Join-Path $cache 'entries'), (Join-Path $cache 'locks'))) {
+        if ([IO.Directory]::Exists($dir)) { Test-BeCachePath $dir }
+        else { [void][IO.Directory]::CreateDirectory($dir) }
     }
     return $cache
 }
@@ -176,35 +189,48 @@ function Get-BeBuildCacheRoot([string]$Root) {
 function Read-BeBuildManifest([string]$Path) {
     try {
         if (![IO.File]::Exists($Path)) { return $null }
-        $m = Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json -ErrorAction Stop
-        if ($m.schema -cne 'be-build-cache-v1' -or !$m.sha256 -or !$m.exe -or $m.bytes -le 0) { return $null }
-        return $m
+        $lines = [IO.File]::ReadAllLines($Path)
+        if ($lines.Length -lt 5 -or $lines[0] -cne 'be-build-cache-v2') { return $null }
+        $fields = @{}
+        for ($i = 1; $i -lt $lines.Length; $i++) {
+            $eq = $lines[$i].IndexOf('=')
+            if ($eq -le 0) { return $null }
+            $fields[$lines[$i].Substring(0, $eq)] = $lines[$i].Substring($eq + 1)
+        }
+        $bytes = [long]0
+        if (!$fields.ContainsKey('bytes') -or !$fields.ContainsKey('sha256') -or !$fields.ContainsKey('exe')) { return $null }
+        if (![long]::TryParse($fields['bytes'], [ref]$bytes) -or $bytes -le 0) { return $null }
+        if ($fields['sha256'] -notmatch '^[0-9a-f]{64}$' -or !$fields['exe']) { return $null }
+        return [pscustomobject]@{
+            schema = 'be-build-cache-v2'; key = [string]$fields['key']; exe = [string]$fields['exe']
+            sha256 = [string]$fields['sha256']; bytes = $bytes
+        }
     } catch { return $null }
 }
 
 function Test-BeCachedBuild([string]$CacheRoot, [string]$Key, [string]$ExeName) {
     $entryDir = Join-Path $CacheRoot "entries/$Key"
-    if (!(Test-Path -LiteralPath $entryDir -PathType Container)) { return $null }
+    if (![IO.Directory]::Exists($entryDir)) { return $null }
     Test-BeCachePath $entryDir
     $exePath = Join-Path $entryDir $ExeName
-    $manifest = Read-BeBuildManifest (Join-Path $entryDir 'manifest.json')
-    if (!$manifest -or (Resolve-Path -LiteralPath $exePath -ErrorAction SilentlyContinue | ForEach-Object { $_.Path }) -ne (Join-Path (Resolve-Path -LiteralPath $entryDir).Path $ExeName)) { return $null }
+    $manifest = Read-BeBuildManifest (Join-Path $entryDir 'manifest.tsv')
+    if (!$manifest -or $manifest.exe -cne $ExeName -or !$manifest.key) { return $null }
     if (![IO.File]::Exists($exePath)) { return $null }
-    $info = Get-Item -LiteralPath $exePath -Force
-    if (($info.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $info.Length -ne $manifest.bytes) { return $null }
+    $info = [IO.FileInfo]::new($exePath)
+    if (($info.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or $info.Length -ne $manifest.bytes) { return $null }
     $sha = Get-BeSha256File $exePath
     if ($sha -cne $manifest.sha256) { return $null }
     return [pscustomobject]@{ Exe = $exePath; Sha256 = $sha; Bytes = $info.Length; Manifest = $manifest }
 }
 
 function Publish-BeBuildFile([string]$Source, [string]$Destination) {
-    $dir = Split-Path -Parent $Destination
-    if (!(Test-Path -LiteralPath $dir)) { [void][IO.Directory]::CreateDirectory($dir) }
+    $dir = [IO.Path]::GetDirectoryName($Destination)
+    if (![IO.Directory]::Exists($dir)) { [void][IO.Directory]::CreateDirectory($dir) }
     $existing = $null
     if ([IO.File]::Exists($Destination)) {
-        $existing = Get-Item -LiteralPath $Destination -Force
-        if ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing to overwrite linked build output: $Destination" }
-        if ($existing.Length -eq (Get-Item -LiteralPath $Source).Length -and (Get-BeSha256File $existing.FullName) -ceq (Get-BeSha256File $Source)) { return $Destination }
+        $existing = [IO.FileInfo]::new($Destination)
+        if (($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Refusing to overwrite linked build output: $Destination" }
+        if ($existing.Length -eq ([IO.FileInfo]::new($Source)).Length -and (Get-BeSha256File $existing.FullName) -ceq (Get-BeSha256File $Source)) { return $Destination }
     }
     $tmp = Join-Path $dir ('.be-publish-' + [Guid]::NewGuid().ToString('N'))
     try {
@@ -221,9 +247,9 @@ function Publish-BeBuildFile([string]$Source, [string]$Destination) {
 
 function Remove-BeBuildCacheEntry([string]$CacheRoot, [string]$Key) {
     $entryDir = Join-Path $CacheRoot "entries/$Key"
-    if (!(Test-Path -LiteralPath $entryDir)) { return }
+    if (![IO.Directory]::Exists($entryDir)) { return }
     Test-BeCachePath $entryDir
-    try { Remove-Item -LiteralPath $entryDir -Recurse -Force } catch {}
+    try { [IO.Directory]::Delete($entryDir, $true) } catch {}
 }
 
 function Invoke-BeBuildCachePrune([string]$CacheRoot, [string]$KeepKey = '', [int]$MaxEntries = 48, [long]$MaxBytes = 1073741824) {
@@ -232,7 +258,7 @@ function Invoke-BeBuildCachePrune([string]$CacheRoot, [string]$KeepKey = '', [in
     $rows = @()
     foreach ($dir in Get-ChildItem -LiteralPath $entriesDir -Directory -Force) {
         if ($dir.Name -cmatch '^[0-9a-f]{64}$') {
-            $manifest = Read-BeBuildManifest (Join-Path $dir.FullName 'manifest.json')
+            $manifest = Read-BeBuildManifest (Join-Path $dir.FullName 'manifest.tsv')
             $bytes = if ($manifest) { [long]$manifest.bytes } else { 0 }
             $rows += [pscustomobject]@{ Name = $dir.Name; FullName = $dir.FullName; Bytes = $bytes; LastWriteUtc = $dir.LastWriteTimeUtc }
         } elseif (!$dir.Name.StartsWith('tmp-')) {
@@ -261,9 +287,11 @@ function Invoke-BeBuildCachePrune([string]$CacheRoot, [string]$KeepKey = '', [in
         foreach ($d in Get-ChildItem -LiteralPath $entriesDir -Directory -Force) { $live[$d.Name] = $true }
         $idxRows = @()
         foreach ($f in Get-ChildItem -LiteralPath $indexDir -File -Force) {
-            if ($f.Name -like '*.json.tmp-*' -or $f.Name -like '*.tmp-*') { try { [IO.File]::Delete($f.FullName) } catch {}; continue }
+            if ($f.Name -like '*.tmp-*') { try { [IO.File]::Delete($f.FullName) } catch {}; continue }
             $keep = $false
-            try { $idx = Get-Content -Raw -LiteralPath $f.FullName | ConvertFrom-Json -ErrorAction Stop; $keep = $idx.key -and $live.ContainsKey([string]$idx.key) } catch {}
+            if ($f.Extension -ceq '.idx') {
+                try { $ls = [IO.File]::ReadAllLines($f.FullName); $keep = $ls.Length -ge 3 -and $ls[0] -ceq 'be-build-index-v2' -and $live.ContainsKey([string]$ls[2]) } catch {}
+            }
             if ($keep) { $idxRows += $f } else { try { [IO.File]::Delete($f.FullName) } catch {} }
         }
         if ($idxRows.Count -gt $MaxEntries) {
@@ -286,6 +314,7 @@ function Invoke-BeBuildBin {
         [string[]]$ExtraArgs = @(),
         [ValidateRange(1, 86400)][int]$TimeoutSeconds = 600,
         [string]$Root = '',
+        [string]$CacheRoot = '',
         [switch]$Force,
         [switch]$NoCache
     )
@@ -296,12 +325,13 @@ function Invoke-BeBuildBin {
     if (!$entryPath) { throw "Build entry not found: $Entry" }
     $outAbs = if ([IO.Path]::IsPathRooted($OutDir)) { [IO.Path]::GetFullPath($OutDir) } else { [IO.Path]::GetFullPath($OutDir, $PWD.Path) }
     $exeName = Get-BeExecutableName 'blackengine'
+    $overrideCacheRoot = $CacheRoot
     $cacheRoot = $null
     $key = $null
     $graphMs = 0; $keyMs = 0; $compileMs = 0; $publishMs = 0
     if (!$NoCache) {
         $t0 = [Diagnostics.Stopwatch]::StartNew()
-        $cacheRoot = Get-BeBuildCacheRoot $projectRoot
+        $cacheRoot = Get-BeBuildCacheRoot $projectRoot $overrideCacheRoot
         $common = Get-BeBuildKeyParts -Wang $Wang -EntryPath $entryPath -Root $projectRoot -ExtraArgs $ExtraArgs
         # Fast path: dependency list from the last successful graph scan, verified
         # module-by-module by content hash. Any edit forces a fresh package-graph.
@@ -341,7 +371,7 @@ function Invoke-BeBuildBin {
                     $t2.Stop(); $publishMs += [int]$t2.ElapsedMilliseconds
                     $sw.Stop()
                     return [pscustomobject]@{
-                        Cached = $true; Exe = (Get-Item -LiteralPath $dest); Key = $key
+                        Cached = $true; Exe = [IO.FileInfo]::new($dest); Key = $key
                         ElapsedMs = [int]$sw.ElapsedMilliseconds; KeyMs = $keyMs; CompileMs = 0; PublishMs = $publishMs
                         Bytes = $cached.Bytes; Sha256 = $cached.Sha256; Lines = @()
                     }
@@ -380,14 +410,15 @@ function Invoke-BeBuildBin {
             [void][IO.Directory]::CreateDirectory($entryDir)
             $cacheExe = Join-Path $entryDir $exeName
             [IO.File]::Copy($built.FullName, $cacheExe, $true)
-            $manifest = [ordered]@{
-                schema = 'be-build-cache-v1'; key = $key; exe = $exeName; sha256 = $sha; bytes = $bytes
-                createdAt = [DateTime]::UtcNow.ToString('o'); entry = [IO.Path]::GetRelativePath($projectRoot, $entryPath).Replace('\','/')
-                args = @($ExtraArgs); compileMs = $compileMs
-            } | ConvertTo-Json -Compress -Depth 5
-            $manifestTmp = Join-Path $entryDir 'manifest.json.tmp'
-            [IO.File]::WriteAllText($manifestTmp, $manifest, [Text.UTF8Encoding]::new($false))
-            [IO.File]::Move($manifestTmp, (Join-Path $entryDir 'manifest.json'), $true)
+            $manifest = [Collections.Generic.List[string]]::new()
+            $manifest.Add('be-build-cache-v2'); $manifest.Add('key=' + $key); $manifest.Add('exe=' + $exeName)
+            $manifest.Add('sha256=' + $sha); $manifest.Add('bytes=' + $bytes)
+            $manifest.Add('createdAt=' + [DateTime]::UtcNow.ToString('o'))
+            $manifest.Add('compileMs=' + $compileMs)
+            $manifest.Add('entry=' + [IO.Path]::GetRelativePath($projectRoot, $entryPath).Replace('\','/'))
+            $manifestTmp = Join-Path $entryDir 'manifest.tsv.tmp'
+            [IO.File]::WriteAllLines($manifestTmp, $manifest, [Text.UTF8Encoding]::new($false))
+            [IO.File]::Move($manifestTmp, (Join-Path $entryDir 'manifest.tsv'), $true)
             $sourceForPublish = $cacheExe
             $tPub.Stop(); $publishMs = [int]$tPub.ElapsedMilliseconds
         } else {
@@ -400,7 +431,7 @@ function Invoke-BeBuildBin {
         if ($key) { try { Invoke-BeBuildCachePrune -CacheRoot $cacheRoot -KeepKey $key | Out-Null } catch {} }
         $sw.Stop()
         return [pscustomobject]@{
-            Cached = $false; Exe = (Get-Item -LiteralPath $dest); Key = $key
+            Cached = $false; Exe = [IO.FileInfo]::new($dest); Key = $key
             ElapsedMs = [int]$sw.ElapsedMilliseconds; KeyMs = $keyMs; CompileMs = $compileMs; PublishMs = $publishMs
             Bytes = $bytes; Sha256 = $sha; Lines = @($lines)
         }

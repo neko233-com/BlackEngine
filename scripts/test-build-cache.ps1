@@ -11,6 +11,7 @@ if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -For
 [void][IO.Directory]::CreateDirectory($work)
 $entry = Join-Path $work 'app.wang'
 $out = Join-Path $work 'out'
+$cacheRoot = Join-Path $work '.be-build-cache'
 $utf8 = [Text.UTF8Encoding]::new($false)
 function Write-App([string]$Version) {
     [IO.File]::WriteAllText($entry, "@Version(`"1`")`nfn main() { Io.Println(`"cache-$Version`"); }`n", $utf8)
@@ -22,37 +23,37 @@ function Assert-True([bool]$Ok, [string]$Message) { if (!$Ok) { throw $Message }
 try {
     Write-App 'v1'
     $args0 = @('--backend', 'native', '--no-plugins')
-    $r1 = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir $out -ExtraArgs $args0 -Root $root -TimeoutSeconds 120
+    $r1 = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir $out -ExtraArgs $args0 -Root $work -CacheRoot $cacheRoot -TimeoutSeconds 120
     Assert-True (!$r1.Cached -and $r1.Exe.Length -gt 0) 'first build must compile'
     Assert-True ((Invoke-App $r1.Exe.FullName) -ceq 'cache-v1') "unexpected v1 output"
-    $r2 = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir $out -ExtraArgs $args0 -Root $root -TimeoutSeconds 120
+    $r2 = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir $out -ExtraArgs $args0 -Root $work -CacheRoot $cacheRoot -TimeoutSeconds 120
     Assert-True ($r2.Cached -and $r2.Sha256 -ceq $r1.Sha256) 'second build must reuse verified cache'
     Assert-True ((Invoke-App $r2.Exe.FullName) -ceq 'cache-v1') "unexpected cached output"
     # Source content change must invalidate, even with same mtime.
     [IO.File]::SetLastWriteTimeUtc($entry, [IO.File]::GetLastWriteTimeUtc($entry))
     Write-App 'v2'
-    $r3 = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir $out -ExtraArgs $args0 -Root $root -TimeoutSeconds 120
+    $r3 = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir $out -ExtraArgs $args0 -Root $work -CacheRoot $cacheRoot -TimeoutSeconds 120
     Assert-True (!$r3.Cached -and $r3.Key -cne $r1.Key) 'source change must miss'
     Assert-True ((Invoke-App $r3.Exe.FullName) -ceq 'cache-v2') "unexpected v2 output"
     # Flag change must produce a distinct key (fast-compile changes codegen).
-    $r4 = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir $out -ExtraArgs @('--backend', 'native', '--no-plugins', '--fast-compile') -Root $root -TimeoutSeconds 120
+    $r4 = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir $out -ExtraArgs @('--backend', 'native', '--no-plugins', '--fast-compile') -Root $work -CacheRoot $cacheRoot -TimeoutSeconds 120
     Assert-True (!$r4.Cached -and $r4.Key -cne $r3.Key) 'flag change must miss'
     # Corrupt cached executable -> recompile, never reuse; output must be valid again.
     $cachedExe = $r4.Exe.FullName
-    $r5 = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir $out -ExtraArgs @('--backend', 'native', '--no-plugins', '--fast-compile') -Root $root -TimeoutSeconds 120
+    $r5 = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir $out -ExtraArgs @('--backend', 'native', '--no-plugins', '--fast-compile') -Root $work -CacheRoot $cacheRoot -TimeoutSeconds 120
     Assert-True $r5.Cached 'fast-compile second build must hit'
-    $cacheExe = Join-Path $root "build/.be-build-cache/entries/$($r5.Key)/blackengine"
+    $cacheExe = Join-Path $cacheRoot "entries/$($r5.Key)/blackengine"
     if ($IsWindows) { $cacheExe += '.exe' }
     $raw = [IO.File]::ReadAllBytes($cacheExe)
     $raw[[int]($raw.Length / 2)] = $raw[[int]($raw.Length / 2)] -bxor 0xff
     [IO.File]::WriteAllBytes($cacheExe, $raw)
-    $r6 = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir $out -ExtraArgs @('--backend', 'native', '--no-plugins', '--fast-compile') -Root $root -TimeoutSeconds 120
+    $r6 = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir $out -ExtraArgs @('--backend', 'native', '--no-plugins', '--fast-compile') -Root $work -CacheRoot $cacheRoot -TimeoutSeconds 120
     Assert-True (!$r6.Cached -and $r6.Sha256 -ceq $r5.Sha256) 'corrupt cache must be recompiled to original hash'
     Assert-True ((Invoke-App $r6.Exe.FullName) -ceq 'cache-v2') 'repaired output runs'
     # Force rebuilds; NoCache bypasses cache storage.
-    $r7 = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir $out -ExtraArgs @('--backend', 'native', '--no-plugins', '--fast-compile') -Root $root -TimeoutSeconds 120 -Force
+    $r7 = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir $out -ExtraArgs @('--backend', 'native', '--no-plugins', '--fast-compile') -Root $work -CacheRoot $cacheRoot -TimeoutSeconds 120 -Force
     Assert-True (!$r7.Cached -and $r7.Sha256 -ceq $r5.Sha256) 'force must compile'
-    $r8 = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir (Join-Path $work 'out-nocache') -ExtraArgs @('--backend', 'native', '--no-plugins') -Root $root -TimeoutSeconds 120 -NoCache
+    $r8 = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir (Join-Path $work 'out-nocache') -ExtraArgs @('--backend', 'native', '--no-plugins') -Root $work -CacheRoot $cacheRoot -TimeoutSeconds 120 -NoCache
     Assert-True (!$r8.Cached -and !$r8.Key -and $r8.Sha256 -ceq $r3.Sha256) 'no-cache must compile without cache key'
     # Prune keeps bounded entries and drops malformed directories.
     $fake = Join-Path $work 'fake-cache'
@@ -62,7 +63,7 @@ try {
         $name = ('{0:x64}' -f $i)
         $d = Join-Path $entries $name
         [void][IO.Directory]::CreateDirectory($d)
-        [IO.File]::WriteAllText((Join-Path $d 'manifest.json'), (ConvertTo-Json -Compress @{ schema='be-build-cache-v1'; exe='blackengine'; sha256=('a'*64); bytes=10; key=$name }), $utf8)
+        [IO.File]::WriteAllLines((Join-Path $d 'manifest.tsv'), [string[]]@('be-build-cache-v2', 'key=' + $name, 'exe=blackengine', 'sha256=' + ('a'*64), 'bytes=10'), $utf8)
         [IO.File]::WriteAllBytes((Join-Path $d 'x.bin'), [byte[]]::new(10))
         [IO.Directory]::SetLastWriteTimeUtc($d, [DateTime]::UtcNow.AddMinutes(-$i))
     }
@@ -79,7 +80,8 @@ try {
     } | ConvertTo-Json -Compress
 } finally {
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
-    foreach ($key in @($r1, $r2, $r3, $r4, $r5, $r6, $r7)) {
-        if ($key -and $key.Key) { Remove-BeBuildCacheEntry -CacheRoot (Join-Path $root 'build/.be-build-cache') -Key $key.Key }
+    foreach ($varName in @('r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7')) {
+        $key = Get-Variable -Name $varName -ValueOnly -ErrorAction SilentlyContinue
+        if ($key -and $key.Key) { Remove-BeBuildCacheEntry -CacheRoot $cacheRoot -Key $key.Key }
     }
 }
