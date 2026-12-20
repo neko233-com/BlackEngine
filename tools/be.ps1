@@ -9,7 +9,7 @@
 #   be render   run the packed binary: demo | editor | game | bench
 #   be pack [plan] [msi]     portable ZIP by default, plan creates no artifacts
 #   be library list PACKAGE | verify PACKAGE GROUP | import PACKAGE GROUP PROJECT
-#   be asset ensure PROJECT | verify PROJECT | resolve PROJECT ID | refs PROJECT [ID] | pin PROJECT [ID] | rename PROJECT ASSET NAME | move PROJECT ASSET PATH | aseprite PROJECT ASSET [FRAME]
+#   be asset ensure PROJECT | verify PROJECT | resolve PROJECT ID | refs PROJECT [ID] | pin PROJECT [ID] | rename PROJECT ASSET NAME | move PROJECT ASSET PATH | aseprite PROJECT ASSET [FRAME] | gltf PROJECT ASSET
 #   be shots    render reference frames into build\shots
 #   be serve -Project DIR | -Root DIR [-Mode feed|cdn|auto|static] [-Port 6570] | -Mount [mode:]PREFIX=DIR ...   local hot-update/CDN server
 #   be agent tools|resources|resource URI|stats|call TOOL [JSON]|batch JSON|pack [text]   engine automation CLI
@@ -58,14 +58,19 @@ switch ($Command.ToLower()) {
         & "$root/tools/asset-library.ps1" @options
     }
     "asset" {
-        $usage='Usage: be asset ensure PROJECT | verify PROJECT | resolve PROJECT ASSET_OR_GUID | refs PROJECT [ASSET_OR_GUID] | pin PROJECT [ASSET_OR_GUID] | rename PROJECT ASSET NEW_NAME | move PROJECT ASSET NEW_PATH | aseprite PROJECT ASSET [FRAME]'
-        if(!$Rest.Count -or $Rest[0] -cnotin @('ensure','verify','resolve','refs','pin','rename','move','aseprite')){throw $usage}
+        $usage='Usage: be asset ensure PROJECT | verify PROJECT | resolve PROJECT ASSET_OR_GUID | refs PROJECT [ASSET_OR_GUID] | pin PROJECT [ASSET_OR_GUID] | rename PROJECT ASSET NEW_NAME | move PROJECT ASSET NEW_PATH | aseprite PROJECT ASSET [FRAME] | gltf PROJECT ASSET'
+        if(!$Rest.Count -or $Rest[0] -cnotin @('ensure','verify','resolve','refs','pin','rename','move','aseprite','gltf')){throw $usage}
         $action=$Rest[0]
         if($action -ceq 'aseprite'){
             if($Rest.Count -notin 3,4){throw $usage}
             $options=@{Project=$Rest[1];Asset=$Rest[2]}
             if($Rest.Count -eq 4){$options.Frame=[int]$Rest[3]}
             & "$root/tools/aseprite-import.ps1" @options
+            return
+        }
+        if($action -ceq 'gltf'){
+            if($Rest.Count -ne 3){throw $usage}
+            & "$root/tools/gltf-asset.ps1" -Project $Rest[1] -Asset $Rest[2]
             return
         }
         $expected=@{ensure=2;verify=2;resolve=3;refs=2;pin=2;rename=4;move=4}[$action]

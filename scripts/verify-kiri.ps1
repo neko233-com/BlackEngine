@@ -146,6 +146,8 @@ Add-Check 'cross-linux-suite' (Test-Path -LiteralPath $linuxCrossSuite) $linuxCr
 Add-Check 'gltf-official-package' (Test-Path -LiteralPath (Join-Path $root 'packages/wang-gltf/src/lib.wang')) 'packages/wang-gltf'
 Add-Check 'gltf-inspect-tool' (Test-Path -LiteralPath (Join-Path $root 'src/tools/GltfInspect.wang')) 'GltfInspect.wang'
 Add-Check 'gltf-inspect-fixtures' (Test-Path -LiteralPath (Join-Path $root 'tools/gltf-fixtures.ps1')) 'gltf-fixtures.ps1'
+Add-Check 'gltf-asset-cli' (Test-Path -LiteralPath (Join-Path $root 'tools/gltf-asset.ps1')) 'gltf-asset.ps1'
+Add-Check 'gltf-asset-test' (Test-Path -LiteralPath (Join-Path $root 'tools/test-gltf-asset.ps1')) 'test-gltf-asset.ps1'
 
 if (-not $WangExe) {
     if ($env:WANG_EXE) { $WangExe = $env:WANG_EXE }
