@@ -92,11 +92,14 @@ pwsh -NoProfile -File tools/cross-windows.ps1 -Entry scripts/kiri/windows-smoke.
 
 # ASEprite 导入器 Windows 全链路回归
 pwsh -NoProfile -File tools/test-aseprite-windows.ps1
+
+# 引擎主入口交叉编译为 Windows PE 并用 Wine 跑 version
+pwsh -NoProfile -File tools/cross-windows.ps1 -Entry src/main.wang -OutDir build/cross-windows/blackengine -Run -RunArgs version
 ```
 
 - 自动发现 `kiri` 与 Linux x86_64 Wang CLI（`WANG_LINUX_EXE`、`build/wang-linux-x64`、`~/Projects/wang-bin/wang-linux-x64`，可显式 `-Kiri` / `-WangLinux` / `-Image`）。
 - 编译参数固定 `TARGET_CC=x86_64-w64-mingw32-gcc`、`--target x86_64-pc-windows-msvc --no-plugins`；运行参数使用 `WINEDEBUG=-all WINEPREFIX=/tmp/wine WINEARCH=win64`，`-RunArgs` 只允许仓库内相对路径（挂载 `/work`）。
-- 实测（2026-12-20 Mac mini）：`scripts/kiri/windows-smoke.wang` 交叉编译 731,225 B（0.70 MB）并 Wine 输出 `kiri-wine-ok total = 45`；`src/tools/AsepriteImport.wang` 813,194 B（0.78 MB）生成 86 B PNG，SHA-256 与 macOS native 一致，非法帧拒绝通过。
+- 实测（2026-12-20 Mac mini）：`scripts/kiri/windows-smoke.wang` 交叉编译 731,225 B（0.70 MB）并 Wine 输出 `kiri-wine-ok total = 45`；`src/tools/AsepriteImport.wang` 813,194 B（0.78 MB）生成 86 B PNG，SHA-256 与 macOS native 一致，非法帧拒绝通过；引擎主入口 `src/main.wang` 交叉编译 962,198 B（0.92 MB）PE，Wine 运行输出 `blackengine 0.4.0-preview.1`。
 - 本机 Windows 上的 `wang` 若处于旧 detached 分支缺 runtime 符号，可改用此 Kiri/Wine 交叉验证路径；宿主 Windows 真机回归仍适用于 `tools/test-mini-game.ps1` 等 PowerShell 链路。
 
 ## BuildWorld 集成

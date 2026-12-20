@@ -113,6 +113,7 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 ## 2026-12-20 · macOS 交叉开发/编译 Windows 工具（Kiri + MinGW + Wine）
 
 - 新增 `tools/cross-windows.ps1`：自动发现 Kiri 与 Linux x86_64 Wang CLI，在 `blackengine-kiri-windows:local` 容器中用 MinGW 交叉编译任意 Wang 入口为 `x86_64-pc-windows-msvc` PE（`build/cross-windows/<entry>/blackengine.exe`），`-Run` 直接在 Wine 执行，`-NoBuild` 复用、`-FastCompile` 透传、`-AllowRunFailure` 供失败路径测试。
+- 引擎主入口 `src/main.wang` 已实测 Mac 交叉编译 Windows PE（962,198 B / 0.92 MB），Wine 运行 `version` 输出 `blackengine 0.4.0-preview.1`；`scripts/kiri/windows-smoke.wang` Wine 输出 `kiri-wine-ok total = 45`。
 - 新增 `tools/test-aseprite-windows.ps1`：把 `AsepriteImport.wang` 从 Mac 交叉编译为 Windows PE（813,194 B / 0.78 MB）并在 Wine 跑真实 fixture，输出 86 B PNG、SHA-256 `4ff93496…` 与 macOS native 完全一致；重复导入幂等，非法帧 9 返回非零且不改写 PNG。
 - `src/tools/AsepriteImport.wang` 失败诊断补充 `doc.Error`（如 `bad_frame_size`），不再只报泛化错误；Mac `tools/test-aseprite-import.ps1` 回归 4 项拒绝通过。
 - 文档：`docs/aseprite-import.md`、`docs/kiri.md` 增加 macOS/Linux 交叉编译 Windows 工具入口与实测记录。
