@@ -50,6 +50,7 @@ pwsh -NoProfile -File ./tools/be.ps1 goals pending
 | 入口 | 可复用内容 |
 | --- | --- |
 | [Wang 游戏资源库](docs/asset-library.md) | 代码、图片和音效随库维护，按组导入，校验 SHA-256 并复用已有文件。 |
+| [blackengine-asset Manager](docs/asset-manager.md) | YooAsset 3.0.7 风格清单/版本/依赖/下载/缓存/参考计数管理器，以及微信小游戏智能分包与边玩边下规划。 |
 | [UI 预设](docs/ui-presets.md) | 可缩放小地图、标记筛选与命中、生命和能量条、稀疏背包与物品拆分。 |
 | [2D Shader](docs/shader2d.md) | Windows WGL 图集绘制、描边、受击闪色、溶解、乘色和透明度。 |
 

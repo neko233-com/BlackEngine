@@ -1,0 +1,60 @@
+# blackengine-asset Manager
+
+`packages/asset-library/src/Manager.wang` 是纯 Wang、宿主驱动的 YooAsset 3.0.7 风格资源包管理器；`SmartPack.wang` 是确定性的智能分包 / AB 包规划器。模块不偷偷做 I/O、网络、线程或读时钟，方便 VM、native AOT、WebGL 单线程宿主和微信小游戏共用同一套协议。
+
+## 管理器（`Manager.wang`）
+
+```wang
+import "packages/asset-library/src/Manager.wang" as asset;
+
+let mgr = asset.Create("HostPlay"); // EditorSimulate / OfflinePlay / HostPlay / WebPlay
+if (!asset.Initialize(mgr, builtinManifest, cachedManifest, remoteManifest)) { ... }
+let h = asset.LoadAsset(mgr, "scenes/main");
+let dl = asset.CreateDownloader(mgr, "https://cdn.example/game", "dlc", 4, 2);
+while (true) {
+    let task = asset.DownloaderNextTask(mgr, dl);
+    if (task < 0) { break; }
+    // 宿主下载 asset.DownloaderTaskUrl(mgr, dl, task)，成功后：
+    asset.FinishDownload(mgr, dl, task, true, bytesDone, sha256, "");
+}
+if (asset.CommitPending(mgr)) {
+    // 下一次 LoadAsset 使用新版本；旧句柄在 Release 前保持旧代版本。
+}
+```
+
+覆盖范围：
+
+| YooAsset 3.0.7 场景 | Manager API |
+| --- | --- |
+| 四种运行模式 | `Create` + `Initialize`；编辑器/离线/主机/Web 选择不同清单 |
+| 版本清单与更新 | `CompareVersion`、`CheckRemote`、`ActiveVersion`、`PendingVersion`、`NeedsUpdate`、`CommitPending` |
+| 资源清单与依赖图 | `AddBundle` / `AddAsset`、`ValidateManifest`（重复、缺失依赖、成环、哈希校验） |
+| 加载与引用计数 | `LoadAsset`、`ReleaseAsset`、`IsLoaded`、`RefCount`、bundle 闭包引用与 `UnloadUnused` |
+| 标签筛选与下载 | `CreateDownloader(urlBase, tag, maxConcurrent, retry)`、`DownloaderNextTask`、`DownloaderProgress`、`CancelDownloader` |
+| 网络重试与完整性 | 失败按 `retry` 重新入队；成功校验 SHA-256 与字节大小；`InvalidateBundle` 标记损坏 |
+| 缓存与修复 | `MarkBundleReady`、`InvalidateBundle`、`ClearCache(keepBuiltin)`；坏包重新创建 downloader 即可修复 |
+| 原始文件（RawFile） | `AddRawFile`、`RawFileCount`、`RawFilePath`、`RawFileBundle`、`RawFileReady` |
+| 事件与诊断 | `EventCount` / `Event`：初始化、资源加载释放、bundle 就绪/损坏、下载完成/失败、清单提交 |
+| 原子更新边界 | 新清单 `Pending` 期间旧清单继续可加载；所有 pending bundle 就绪后才 `CommitPending` |
+
+边界：SHA-256 与文件读取由宿主提供（`FinishDownload` 的 `actualHash` / `MarkBundleReady`），管理器不假装访问磁盘；HTTP/TLS/CDN 重定向与断点续传字节偏移由宿主 downloader 负责。PlayMode 中没有真机运行库加载器调用，`LoadAsset` 返回稳定句柄，由宿主绑定实际 GPU/音频对象。
+
+## 智能分包（`SmartPack.wang`）
+
+```wang
+import "packages/asset-library/src/SmartPack.wang" as pack;
+
+let cfg = pack.DefaultWeChatConfig(); // Main 4 MB / 单包 4 MB / 总包 30 MB / 最多 16 包
+let plan = pack.Plan(specs, cfg);
+if (plan.Ok) { let json = pack.PlanJson(plan); }
+```
+
+- 输入 `AssetSpec { Address, Size, Group, Kind, Order, Deps, Tags }`；`Kind` 为 `core | dlc | stream | hot | remote | independent`。
+- **依赖校验**：重复地址、缺失依赖、依赖环、非法名称统一拒绝；跨 bundle 依赖生成 `Deps` 闭包。
+- **自动 AB 分包**：按 `(Kind, Group)` 聚合，超过 `BundleLimit` 自动拆成多个 bundle；普通 DLC/Stream 用 FFD 稳定装入 `pkg1..pkgN`，单包不超 `PackageLimit`。
+- **首包与独立包**：`core` 只进 `main` 且不得超过 `MainLimit`；`independent` 独立成 `indep` 包并受首包上限约束。
+- **边玩边下**：`stream` 资源输出 `StreamOrder`（按 `Order` 升序、地址稳定排序），导出/宿主可按 `plan.StreamOrder` 逐块预热；`hot` / `remote` 进远程包，不计入本地总包体积。
+- **平台预算**：`DefaultWeChatConfig`（4/4/30 MB）、`DefaultDouyinConfig`（4/4/20 MB）、`DefaultWebConfig`、`DefaultDesktopConfig`；任意超限在 `Plan.Ok=false` 时带稳定错误，不生成半成品。
+- **确定性 JSON**：`PlanJson` 输出 `blackengine.assetplan/1`，含 packages、bundles、deps、assets 与 streamOrder，可交给工程导出器生成微信 `game.json.subpackages`、CDN 上传清单和按需加载表。
+
+实测：`Manager.test.wang` 5/5 VM+native，`SmartPack.test.wang` 4/4 VM+native，原 `Library.test.wang` 2/2 VM+native；合计 11/11。真实微信开发者工具 / CDN 断网重试仍需在工程导出器中接线后验证，本模块不冒充真机结果。

@@ -1,0 +1,1056 @@
+// blackengine-asset Manager — YooAsset 3.0.7 style host-driven package manager.
+//
+// Pure deterministic Wang: no hidden I/O, threads or wall clock. The host
+// supplies manifests, network transfers, cache scans and hash results; Manager
+// owns version selection, bundle dependency closure, readiness, reference
+// counts, retries, verification and commit boundaries.
+//
+// Modes (same four play modes as YooAsset):
+//   EditorSimulate / OfflinePlay / HostPlay / WebPlay
+
+pub class AssetDef {
+    Address: string;
+    Bundle: string;
+    Size: int64;
+    Hash: string;
+    Tags: [string];
+}
+
+pub class BundleDef {
+    Name: string;
+    Size: int64;
+    Hash: string;
+    Kind: string; // builtin / core / hot / remote / sub / independent
+    Deps: [string];
+}
+
+pub class RawFileDef {
+    Address: string;
+    Path: string;
+    Bundle: string;
+    Size: int64;
+    Hash: string;
+    Tags: [string];
+}
+
+pub class PackageManifest {
+    Version: string;
+    Assets: List<AssetDef>;
+    Bundles: List<BundleDef>;
+    RawFiles: List<RawFileDef>;
+    AssetIndex: Map<string, int64>;
+    BundleIndex: Map<string, int64>;
+    RawIndex: Map<string, int64>;
+}
+
+pub fn NewManifest() -> PackageManifest {
+    return new PackageManifest {
+        Version: "",
+        Assets: List.New(),
+        Bundles: List.New(),
+        RawFiles: List.New(),
+        AssetIndex: Map.New(),
+        BundleIndex: Map.New(),
+        RawIndex: Map.New(),
+    };
+}
+
+fn LowerHex64(s: string) -> bool {
+    if (s.Len() != 64) { return false; }
+    var i: int32 = 0;
+    while (i < 64) {
+        let c = s.Substr(i, 1);
+        if (!((c >= "0" && c <= "9") || (c >= "a" && c <= "f"))) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn Contains(list: List<int64>, value: int64) -> bool {
+    var i: int32 = 0;
+    while (i < list.Len()) {
+        if (list.Get(i) == value) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn SafeName(s: string) -> bool {
+    if (s.Len() < 1 || s.Len() > 128) { return false; }
+    let b = s.AsBytes();
+    var i: int32 = 0;
+    while (i < b.Len()) {
+        let c = b[i] as int32;
+        let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) ||
+            (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 47 || c == 95;
+        if (!ok) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+pub fn AddBundle(m: PackageManifest, name: string, size: int64, hash: string, kind: string, deps: [string]) -> bool {
+    if (!SafeName(name) || size < 0 || m.BundleIndex.Has(name)) { return false; }
+    if (hash != "" && !LowerHex64(hash)) { return false; }
+    if (!(kind == "builtin" || kind == "core" || kind == "hot" || kind == "remote" || kind == "sub" || kind == "independent")) { return false; }
+    var i: int32 = 0;
+    while (i < deps.Len()) {
+        if (!SafeName(deps[i]) || deps[i] == name) { return false; }
+        i += 1;
+    }
+    m.Bundles.Push(new BundleDef { Name: name, Size: size, Hash: hash, Kind: kind, Deps: deps });
+    m.BundleIndex.Set(name, m.Bundles.Len() as int64 - 1);
+    return true;
+}
+
+pub fn AddAsset(m: PackageManifest, address: string, bundle: string, size: int64, hash: string, tags: [string]) -> bool {
+    if (!SafeName(address) || !SafeName(bundle) || size < 0 || m.AssetIndex.Has(address) || !m.BundleIndex.Has(bundle)) { return false; }
+    if (hash != "" && !LowerHex64(hash)) { return false; }
+    m.Assets.Push(new AssetDef { Address: address, Bundle: bundle, Size: size, Hash: hash, Tags: tags });
+    m.AssetIndex.Set(address, m.Assets.Len() as int64 - 1);
+    return true;
+}
+
+pub fn AddRawFile(m: PackageManifest, address: string, path: string, bundle: string, size: int64, hash: string, tags: [string]) -> bool {
+    if (!SafeName(address) || !SafeName(path) || !SafeName(bundle) || size < 0 || !m.BundleIndex.Has(bundle) || m.RawIndex.Has(address)) { return false; }
+    if (hash != "" && !LowerHex64(hash)) { return false; }
+    m.RawFiles.Push(new RawFileDef { Address: address, Path: path, Bundle: bundle, Size: size, Hash: hash, Tags: tags });
+    m.RawIndex.Set(address, m.RawFiles.Len() as int64 - 1);
+    return true;
+}
+
+fn VisitBundle(m: PackageManifest, idx: int64, colors: List<int32>) -> bool {
+    let c = colors.Get(idx as int32);
+    if (c == 1) { return false; }
+    if (c == 2) { return true; }
+    colors.Set(idx as int32, 1);
+    let b = m.Bundles.Get(idx as int32);
+    var i: int32 = 0;
+    while (i < b.Deps.Len()) {
+        if (!m.BundleIndex.Has(b.Deps[i])) { return false; }
+        let di = m.BundleIndex.Get(b.Deps[i]);
+        if (!VisitBundle(m, di, colors)) { return false; }
+        i += 1;
+    }
+    colors.Set(idx as int32, 2);
+    return true;
+}
+
+// Validate references, duplicate names, hashes and dependency acyclicity.
+pub fn ValidateManifest(m: PackageManifest) -> bool {
+    if (m.Version == "") { return false; }
+    var i: int32 = 0;
+    while (i < m.Bundles.Len()) {
+        let b = m.Bundles.Get(i);
+        if (!SafeName(b.Name) || b.Size < 0 || (b.Hash != "" && !LowerHex64(b.Hash))) { return false; }
+        var j: int32 = 0;
+        while (j < b.Deps.Len()) {
+            if (!m.BundleIndex.Has(b.Deps[j]) || b.Deps[j] == b.Name) { return false; }
+            j += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i < m.Assets.Len()) {
+        let a = m.Assets.Get(i);
+        if (!SafeName(a.Address) || !m.BundleIndex.Has(a.Bundle) || a.Size < 0) { return false; }
+        if (a.Hash != "" && !LowerHex64(a.Hash)) { return false; }
+        i += 1;
+    }
+    i = 0;
+    while (i < m.RawFiles.Len()) {
+        let r = m.RawFiles.Get(i);
+        if (!SafeName(r.Address) || !SafeName(r.Path) || !m.BundleIndex.Has(r.Bundle) || r.Size < 0) { return false; }
+        if (r.Hash != "" && !LowerHex64(r.Hash)) { return false; }
+        i += 1;
+    }
+    let colors: List<int32> = List.New();
+    i = 0;
+    while (i < m.Bundles.Len()) { colors.Push(0); i += 1; }
+    i = 0;
+    while (i < m.Bundles.Len()) {
+        if (!VisitBundle(m, i as int64, colors)) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn Digits(s: string) -> bool {
+    if (s == "") { return false; }
+    var i: int32 = 0;
+    while (i < s.Len()) {
+        let c = s.Substr(i, 1);
+        if (c < "0" || c > "9") { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// Compare dotted numeric versions: -1 / 0 / 1. Missing segments are zero.
+pub fn CompareVersion(a: string, b: string) -> int32 {
+    let pa: [string] = a.Split(".");
+    let pb: [string] = b.Split(".");
+    var n = pa.Len();
+    if (pb.Len() > n) { n = pb.Len(); }
+    var i: int32 = 0;
+    while (i < n) {
+        var x: int64 = 0;
+        var y: int64 = 0;
+        if (i < pa.Len() && Digits(pa[i])) { x = pa[i].ToInt() as int64; }
+        if (i < pb.Len() && Digits(pb[i])) { y = pb[i].ToInt() as int64; }
+        if (x < y) { return -1; }
+        if (x > y) { return 1; }
+        i += 1;
+    }
+    return 0;
+}
+
+class BundleState {
+    Key: string;
+    Name: string;
+    Hash: string;
+    Kind: string;
+    Loaded: bool;
+    Refs: int64;
+}
+
+class LoadedAsset {
+    Address: string;
+    Handle: int64;
+    Bundle: string;
+    Refs: int64;
+    Loaded: bool;
+    Error: string;
+}
+
+class DownloadTask {
+    Id: int64;
+    Bundle: string;
+    Hash: string;
+    Size: int64;
+    Url: string;
+    State: string; // pending / running / done / failed / cancelled
+    Attempts: int64;
+    BytesDone: int64;
+    Error: string;
+}
+
+class Downloader {
+    Id: int64;
+    Tag: string;
+    UrlBase: string;
+    MaxConcurrent: int32;
+    Retry: int32;
+    Tasks: List<DownloadTask>;
+    State: string; // Running / Succeeded / Failed / Cancelled
+    NextTaskId: int64;
+}
+
+class ManagerEvent {
+    Kind: string;
+    Detail: string;
+    Version: string;
+}
+
+pub class Manager {
+    Mode: string;
+    State: string;
+    Version: string;
+    Builtin: PackageManifest;
+    Cached: PackageManifest;
+    Remote: PackageManifest;
+    Active: PackageManifest;
+    Pending: PackageManifest;
+    UpdateAvailable: bool;
+    BundleStates: List<BundleState>;
+    BundleStateIndex: Map<string, int64>;
+    ReadyKeys: Map<string, string>;
+    Assets: List<LoadedAsset>;
+    AssetIndex: Map<string, int64>;
+    NextHandle: int64;
+    Downloaders: List<Downloader>;
+    NextDownloader: int64;
+    Events: List<ManagerEvent>;
+    LastError: string;
+    LoadCount: int64;
+    ReleaseCount: int64;
+    CacheHits: int64;
+    DownloadSuccess: int64;
+    DownloadFailure: int64;
+}
+
+pub fn Create(mode: string) -> Manager {
+    var state = "Uninitialized";
+    var err = "";
+    if (!(mode == "EditorSimulate" || mode == "OfflinePlay" || mode == "HostPlay" || mode == "WebPlay")) {
+        state = "Failed";
+        err = "invalid play mode: " + mode;
+    }
+    return new Manager {
+        Mode: mode,
+        State: state,
+        Version: "",
+        Builtin: NewManifest(),
+        Cached: NewManifest(),
+        Remote: NewManifest(),
+        Active: NewManifest(),
+        Pending: NewManifest(),
+        UpdateAvailable: false,
+        BundleStates: List.New(),
+        BundleStateIndex: Map.New(),
+        ReadyKeys: Map.New(),
+        Assets: List.New(),
+        AssetIndex: Map.New(),
+        NextHandle: 1,
+        Downloaders: List.New(),
+        NextDownloader: 1,
+        Events: List.New(),
+        LastError: err,
+        LoadCount: 0,
+        ReleaseCount: 0,
+        CacheHits: 0,
+        DownloadSuccess: 0,
+        DownloadFailure: 0,
+    };
+}
+
+fn HasManifest(m: PackageManifest) -> bool {
+    return m.Version != "";
+}
+
+fn PushEvent(mgr: Manager, kind: string, detail: string) {
+    mgr.Events.Push(new ManagerEvent { Kind: kind, Detail: detail, Version: mgr.Version });
+}
+
+fn Key(name: string, hash: string) -> string {
+    return name + "@" + hash;
+}
+
+fn EnsureBundleState(mgr: Manager, b: BundleDef) -> int64 {
+    let k = Key(b.Name, b.Hash);
+    if (mgr.BundleStateIndex.Has(k)) { return mgr.BundleStateIndex.Get(k); }
+    mgr.BundleStates.Push(new BundleState {
+        Key: k, Name: b.Name, Hash: b.Hash, Kind: b.Kind, Loaded: false, Refs: 0,
+    });
+    let idx = mgr.BundleStates.Len() as int64 - 1;
+    mgr.BundleStateIndex.Set(k, idx);
+    return idx;
+}
+
+fn EnsureManifestStates(mgr: Manager, m: PackageManifest) {
+    var i: int32 = 0;
+    while (i < m.Bundles.Len()) {
+        EnsureBundleState(mgr, m.Bundles.Get(i));
+        i += 1;
+    }
+}
+
+fn IsBuiltinReady(mgr: Manager, b: BundleDef) -> bool {
+    if (mgr.Mode == "EditorSimulate" || mgr.Mode == "OfflinePlay") { return true; }
+    return b.Kind == "builtin";
+}
+
+fn IsBundleReady(mgr: Manager, b: BundleDef) -> bool {
+    if (IsBuiltinReady(mgr, b)) { return true; }
+    return mgr.ReadyKeys.Has(Key(b.Name, b.Hash));
+}
+
+fn PickNewest(a: PackageManifest, b: PackageManifest) -> PackageManifest {
+    if (!HasManifest(a)) { return b; }
+    if (!HasManifest(b)) { return a; }
+    if (CompareVersion(b.Version, a.Version) > 0) { return b; }
+    return a;
+}
+
+// Select active manifest by play mode and compute update state.
+// Empty manifests are represented by Version=="".
+pub fn Initialize(mgr: Manager, builtin: PackageManifest, cached: PackageManifest, remote: PackageManifest) -> bool {
+    if (mgr.State == "Failed") { return false; }
+    mgr.Builtin = builtin;
+    mgr.Cached = cached;
+    mgr.Remote = remote;
+    var chosen = NewManifest();
+    var update = false;
+    var pending = NewManifest();
+
+    if (HasManifest(builtin) && !ValidateManifest(builtin)) { return FailInit(mgr, "invalid builtin manifest"); }
+    if (HasManifest(cached) && !ValidateManifest(cached)) { return FailInit(mgr, "invalid cache manifest"); }
+    if (HasManifest(remote) && !ValidateManifest(remote)) { return FailInit(mgr, "invalid remote manifest"); }
+
+    if (mgr.Mode == "EditorSimulate") {
+        if (HasManifest(remote)) { chosen = remote; }
+        else if (HasManifest(cached)) { chosen = cached; }
+        else if (HasManifest(builtin)) { chosen = builtin; }
+    } else if (mgr.Mode == "OfflinePlay") {
+        if (HasManifest(builtin)) { chosen = builtin; }
+    } else if (mgr.Mode == "HostPlay") {
+        var local = PickNewest(builtin, cached);
+        if (HasManifest(remote) && (!HasManifest(local) || CompareVersion(remote.Version, local.Version) > 0)) {
+            pending = remote;
+            update = true;
+            if (HasManifest(local)) {
+                chosen = local;
+            } else {
+                chosen = remote;
+                update = false;
+                pending = NewManifest();
+            }
+        } else {
+            chosen = PickNewest(local, remote);
+        }
+    } else {
+        // WebPlay: host fetches manifests; newest remote is immediately active.
+        chosen = PickNewest(PickNewest(builtin, cached), remote);
+    }
+
+    if (!HasManifest(chosen) || !ValidateManifest(chosen)) {
+        return FailInit(mgr, "no usable manifest for " + mgr.Mode);
+    }
+    mgr.Active = chosen;
+    mgr.Version = chosen.Version;
+    mgr.Pending = pending;
+    mgr.UpdateAvailable = update;
+    mgr.State = "Ready";
+    mgr.LastError = "";
+    mgr.ReadyKeys = Map.New();
+    EnsureManifestStates(mgr, chosen);
+    if (update) { EnsureManifestStates(mgr, pending); }
+    PushEvent(mgr, "initialized", mgr.Mode + ":" + mgr.Version);
+    if (update) { PushEvent(mgr, "update_available", pending.Version); }
+    return true;
+}
+
+fn FailInit(mgr: Manager, error: string) -> bool {
+    mgr.State = "Failed";
+    mgr.LastError = error;
+    PushEvent(mgr, "initialize_failed", error);
+    return false;
+}
+
+pub fn State(mgr: Manager) -> string { return mgr.State; }
+pub fn ActiveVersion(mgr: Manager) -> string { return mgr.Version; }
+pub fn NeedsUpdate(mgr: Manager) -> bool { return mgr.UpdateAvailable; }
+pub fn PendingVersion(mgr: Manager) -> string { return mgr.Pending.Version; }
+pub fn LastError(mgr: Manager) -> string { return mgr.LastError; }
+
+// Pending manifest bundles must all be ready and hash-verified before commit.
+pub fn CommitPending(mgr: Manager) -> bool {
+    if (!mgr.UpdateAvailable || !HasManifest(mgr.Pending)) {
+        mgr.LastError = "no pending update";
+        return false;
+    }
+    var i: int32 = 0;
+    while (i < mgr.Pending.Bundles.Len()) {
+        let b = mgr.Pending.Bundles.Get(i);
+        if (!IsBundleReady(mgr, b)) {
+            mgr.LastError = "bundle not ready: " + b.Name;
+            return false;
+        }
+        i += 1;
+    }
+    mgr.Active = mgr.Pending;
+    mgr.Version = mgr.Pending.Version;
+    mgr.Pending = NewManifest();
+    mgr.UpdateAvailable = false;
+    mgr.Cached = mgr.Active;
+    mgr.State = "Ready";
+    mgr.LastError = "";
+    EnsureManifestStates(mgr, mgr.Active);
+    PushEvent(mgr, "manifest_committed", mgr.Version);
+    return true;
+}
+
+// Register a host-verified bundle file. actualHash "" skips hash verification.
+pub fn MarkBundleReady(mgr: Manager, name: string, actualHash: string) -> bool {
+    var hash = "";
+    var found = false;
+    if (mgr.Active.BundleIndex.Has(name)) {
+        hash = mgr.Active.Bundles.Get(mgr.Active.BundleIndex.Get(name) as int32).Hash;
+        found = true;
+    }
+    if (mgr.UpdateAvailable && mgr.Pending.BundleIndex.Has(name)) {
+        hash = mgr.Pending.Bundles.Get(mgr.Pending.BundleIndex.Get(name) as int32).Hash;
+        found = true;
+    }
+    if (!found) { mgr.LastError = "unknown bundle: " + name; return false; }
+    if (actualHash != "" && hash != "" && actualHash != hash) {
+        mgr.LastError = "bundle hash mismatch: " + name;
+        PushEvent(mgr, "bundle_corrupt", name);
+        return false;
+    }
+    mgr.ReadyKeys.Set(Key(name, hash), "1");
+    mgr.LastError = "";
+    PushEvent(mgr, "bundle_ready", name);
+    return true;
+}
+
+// Mark a cached bundle corrupt and remove it from the ready set.
+pub fn InvalidateBundle(mgr: Manager, name: string) -> bool {
+    if (!mgr.Active.BundleIndex.Has(name)) { return false; }
+    let b = mgr.Active.Bundles.Get(mgr.Active.BundleIndex.Get(name) as int32);
+    let k = Key(name, b.Hash);
+    if (!mgr.ReadyKeys.Has(k)) { return false; }
+    mgr.ReadyKeys.Remove(k);
+    PushEvent(mgr, "bundle_invalidated", name);
+    return true;
+}
+
+pub fn ClearCache(mgr: Manager, keepBuiltin: bool) -> int64 {
+    let next: Map<string, string> = Map.New();
+    var removed: int64 = 0;
+    var i: int32 = 0;
+    let m = mgr.Active;
+    while (i < m.Bundles.Len()) {
+        let b = m.Bundles.Get(i);
+        let k = Key(b.Name, b.Hash);
+        if (mgr.ReadyKeys.Has(k)) {
+            if (keepBuiltin && b.Kind == "builtin") { next.Set(k, "1"); }
+            else { removed += 1; }
+        }
+        i += 1;
+    }
+    mgr.ReadyKeys = next;
+    if (removed > 0) { PushEvent(mgr, "cache_cleared", ToString(removed)); }
+    return removed;
+}
+
+fn AcquireBundleKey(mgr: Manager, m: PackageManifest, name: string, delta: int64) {
+    let idx = m.BundleIndex.Get(name);
+    let b = m.Bundles.Get(idx as int32);
+    let si = EnsureBundleState(mgr, b);
+    let st = mgr.BundleStates.Get(si as int32);
+    if (delta > 0) {
+        st.Refs += delta;
+        st.Loaded = true;
+    } else {
+        st.Refs -= (0 - delta);
+        if (st.Refs < 0) { st.Refs = 0; }
+        if (st.Refs == 0) { st.Loaded = false; }
+    }
+    // Dependencies are acquired/released recursively by graph walk below.
+    var i: int32 = 0;
+    while (i < b.Deps.Len()) {
+        AcquireBundleKey(mgr, m, b.Deps[i], delta);
+        i += 1;
+    }
+}
+
+fn CheckBundleClosure(mgr: Manager, m: PackageManifest, name: string) -> bool {
+    let idx = m.BundleIndex.Get(name);
+    let b = m.Bundles.Get(idx as int32);
+    if (!IsBundleReady(mgr, b)) {
+        mgr.LastError = "bundle not ready: " + b.Name;
+        return false;
+    }
+    var i: int32 = 0;
+    while (i < b.Deps.Len()) {
+        if (!CheckBundleClosure(mgr, m, b.Deps[i])) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+pub fn LoadAsset(mgr: Manager, address: string) -> int64 {
+    if (mgr.State != "Ready") { mgr.LastError = "manager not ready"; return -1; }
+    if (!mgr.Active.AssetIndex.Has(address)) { mgr.LastError = "missing asset: " + address; return -1; }
+    let a = mgr.Active.Assets.Get(mgr.Active.AssetIndex.Get(address) as int32);
+    if (!CheckBundleClosure(mgr, mgr.Active, a.Bundle)) { return -1; }
+    if (mgr.AssetIndex.Has(address)) {
+        let li = mgr.AssetIndex.Get(address);
+        let loaded = mgr.Assets.Get(li as int32);
+        loaded.Refs += 1;
+        loaded.Loaded = true;
+        loaded.Error = "";
+        mgr.LoadCount += 1;
+        mgr.CacheHits += 1;
+        AcquireBundleKey(mgr, mgr.Active, a.Bundle, 1);
+        return loaded.Handle;
+    }
+    let h = mgr.NextHandle;
+    mgr.NextHandle += 1;
+    mgr.Assets.Push(new LoadedAsset {
+        Address: address, Handle: h, Bundle: a.Bundle, Refs: 1, Loaded: true, Error: "",
+    });
+    mgr.AssetIndex.Set(address, mgr.Assets.Len() as int64 - 1);
+    mgr.LoadCount += 1;
+    AcquireBundleKey(mgr, mgr.Active, a.Bundle, 1);
+    PushEvent(mgr, "asset_loaded", address);
+    return h;
+}
+
+pub fn ReleaseAsset(mgr: Manager, handle: int64) -> bool {
+    var i: int32 = 0;
+    while (i < mgr.Assets.Len()) {
+        let a = mgr.Assets.Get(i);
+        if (a.Handle == handle) {
+            if (a.Refs <= 0) { return false; }
+            a.Refs -= 1;
+            mgr.ReleaseCount += 1;
+            AcquireBundleKey(mgr, mgr.Active, a.Bundle, -1);
+            if (a.Refs == 0) {
+                a.Loaded = false;
+                PushEvent(mgr, "asset_released", a.Address);
+            }
+            return true;
+        }
+        i += 1;
+    }
+    mgr.LastError = "invalid handle";
+    return false;
+}
+
+pub fn IsLoaded(mgr: Manager, handle: int64) -> bool {
+    var i: int32 = 0;
+    while (i < mgr.Assets.Len()) {
+        let a = mgr.Assets.Get(i);
+        if (a.Handle == handle) { return a.Loaded; }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn RefCount(mgr: Manager, handle: int64) -> int64 {
+    var i: int32 = 0;
+    while (i < mgr.Assets.Len()) {
+        let a = mgr.Assets.Get(i);
+        if (a.Handle == handle) { return a.Refs; }
+        i += 1;
+    }
+    return 0;
+}
+
+pub fn HandleFor(mgr: Manager, address: string) -> int64 {
+    if (!mgr.AssetIndex.Has(address)) { return -1; }
+    return mgr.Assets.Get(mgr.AssetIndex.Get(address) as int32).Handle;
+}
+
+pub fn BundleNameFor(mgr: Manager, address: string) -> string {
+    if (!mgr.Active.AssetIndex.Has(address)) { return ""; }
+    return mgr.Active.Assets.Get(mgr.Active.AssetIndex.Get(address) as int32).Bundle;
+}
+
+pub fn BundleLoaded(mgr: Manager, name: string) -> bool {
+    if (!mgr.Active.BundleIndex.Has(name)) { return false; }
+    let b = mgr.Active.Bundles.Get(mgr.Active.BundleIndex.Get(name) as int32);
+    let k = Key(b.Name, b.Hash);
+    if (!mgr.BundleStateIndex.Has(k)) { return false; }
+    return mgr.BundleStates.Get(mgr.BundleStateIndex.Get(k) as int32).Loaded;
+}
+
+pub fn BundleRefs(mgr: Manager, name: string) -> int64 {
+    if (!mgr.Active.BundleIndex.Has(name)) { return 0; }
+    let b = mgr.Active.Bundles.Get(mgr.Active.BundleIndex.Get(name) as int32);
+    let k = Key(b.Name, b.Hash);
+    if (!mgr.BundleStateIndex.Has(k)) { return 0; }
+    return mgr.BundleStates.Get(mgr.BundleStateIndex.Get(k) as int32).Refs;
+}
+
+pub fn UnloadUnused(mgr: Manager) -> int64 {
+    var n: int64 = 0;
+    var i: int32 = 0;
+    while (i < mgr.BundleStates.Len()) {
+        let s = mgr.BundleStates.Get(i);
+        if (s.Loaded && s.Refs == 0) {
+            s.Loaded = false;
+            n += 1;
+        }
+        i += 1;
+    }
+    if (n > 0) { PushEvent(mgr, "unload_unused", ToString(n)); }
+    return n;
+}
+
+fn TargetManifest(mgr: Manager) -> PackageManifest {
+    if (mgr.UpdateAvailable && HasManifest(mgr.Pending)) { return mgr.Pending; }
+    return mgr.Active;
+}
+
+fn TagMatches(a: AssetDef, tag: string) -> bool {
+    if (tag == "" || tag == "all") { return true; }
+    var i: int32 = 0;
+    while (i < a.Tags.Len()) {
+        if (a.Tags[i] == tag) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn RawTagMatches(r: RawFileDef, tag: string) -> bool {
+    var i: int32 = 0;
+    while (i < r.Tags.Len()) {
+        if (r.Tags[i] == tag) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn AddTaskIfMissing(dl: Downloader, b: BundleDef, urlBase: string) -> bool {
+    var i: int32 = 0;
+    while (i < dl.Tasks.Len()) {
+        let t = dl.Tasks.Get(i);
+        if (t.Bundle == b.Name && t.Hash == b.Hash) { return false; }
+        i += 1;
+    }
+    dl.Tasks.Push(new DownloadTask {
+        Id: dl.NextTaskId, Bundle: b.Name, Hash: b.Hash, Size: b.Size,
+        Url: urlBase + "/" + b.Name, State: "pending", Attempts: 0,
+        BytesDone: 0, Error: "",
+    });
+    dl.NextTaskId += 1;
+    return true;
+}
+
+fn CollectDownloadBundles(mgr: Manager, dl: Downloader, m: PackageManifest, name: string, visited: Map<string, string>) {
+    let idx = m.BundleIndex.Get(name);
+    let b = m.Bundles.Get(idx as int32);
+    let k = Key(b.Name, b.Hash);
+    if (visited.Has(k)) { return; }
+    visited.Set(k, "1");
+    if (!IsBundleReady(mgr, b)) { AddTaskIfMissing(dl, b, dl.UrlBase); }
+    var i: int32 = 0;
+    while (i < b.Deps.Len()) {
+        CollectDownloadBundles(mgr, dl, m, b.Deps[i], visited);
+        i += 1;
+    }
+}
+
+// Create a downloader for bundles needed by assets matching tag (includes deps).
+// Missing/corrupt bundles are re-enqueued, covering cache repair.
+pub fn CreateDownloader(mgr: Manager, urlBase: string, tag: string, maxConcurrent: int32, retry: int32) -> int64 {
+    if (mgr.State != "Ready") { mgr.LastError = "manager not ready"; return -1; }
+    var mc: int32 = maxConcurrent;
+    if (mc < 1) { mc = 1; }
+    var rt: int32 = retry;
+    if (rt < 0) { rt = 0; }
+    let m = TargetManifest(mgr);
+    let dl = new Downloader {
+        Id: mgr.NextDownloader, Tag: tag, UrlBase: urlBase,
+        MaxConcurrent: mc, Retry: rt,
+        Tasks: List.New(), State: "Running", NextTaskId: 1,
+    };
+    mgr.NextDownloader += 1;
+    let visited: Map<string, string> = Map.New();
+    var i: int32 = 0;
+    while (i < m.Assets.Len()) {
+        let a = m.Assets.Get(i);
+        if (TagMatches(a, tag)) {
+            CollectDownloadBundles(mgr, dl, m, a.Bundle, visited);
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i < m.RawFiles.Len()) {
+        let r = m.RawFiles.Get(i);
+        if (tag == "" || tag == "all" || RawTagMatches(r, tag)) {
+            CollectDownloadBundles(mgr, dl, m, r.Bundle, visited);
+        }
+        i += 1;
+    }
+    if (dl.Tasks.Len() == 0) { dl.State = "Succeeded"; }
+    mgr.Downloaders.Push(dl);
+    PushEvent(mgr, "downloader_created", ToString(dl.Id));
+    return dl.Id;
+}
+
+fn FindDownloader(mgr: Manager, id: int64) -> int64 {
+    var i: int32 = 0;
+    while (i < mgr.Downloaders.Len()) {
+        if (mgr.Downloaders.Get(i).Id == id) { return i as int64; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn RunningCount(dl: Downloader) -> int32 {
+    var n: int32 = 0;
+    var i: int32 = 0;
+    while (i < dl.Tasks.Len()) {
+        if (dl.Tasks.Get(i).State == "running") { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+fn RefreshDownloaderState(dl: Downloader) {
+    if (dl.State == "Cancelled") { return; }
+    var pending = 0;
+    var running = 0;
+    var failed = 0;
+    var done = 0;
+    var i: int32 = 0;
+    while (i < dl.Tasks.Len()) {
+        let s = dl.Tasks.Get(i).State;
+        if (s == "pending") { pending += 1; }
+        else if (s == "running") { running += 1; }
+        else if (s == "failed") { failed += 1; }
+        else if (s == "done") { done += 1; }
+        i += 1;
+    }
+    if (pending == 0 && running == 0) {
+        if (failed > 0) { dl.State = "Failed"; }
+        else { dl.State = "Succeeded"; }
+    }
+}
+
+// Return next task id, or -1 when concurrency is saturated / none pending.
+pub fn DownloaderNextTask(mgr: Manager, dlId: int64) -> int64 {
+    let di = FindDownloader(mgr, dlId);
+    if (di < 0) { return -1; }
+    let dl = mgr.Downloaders.Get(di as int32);
+    if (dl.State != "Running") { return -1; }
+    if (RunningCount(dl) >= dl.MaxConcurrent) { return -1; }
+    var i: int32 = 0;
+    while (i < dl.Tasks.Len()) {
+        let t = dl.Tasks.Get(i);
+        if (t.State == "pending") {
+            t.State = "running";
+            t.Attempts += 1;
+            return t.Id;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn FinishTaskFailure(dl: Downloader, t: DownloadTask, error: string) {
+    t.Error = error;
+    if (t.Attempts <= dl.Retry) {
+        t.State = "pending";
+    } else {
+        t.State = "failed";
+    }
+}
+
+// Complete the host I/O for a task. Success verifies actualHash (if present)
+// against the manifest bundle hash; retries are re-queued up to dl.Retry.
+pub fn FinishDownload(mgr: Manager, dlId: int64, taskId: int64, ok: bool, bytesDone: int64, actualHash: string, error: string) -> bool {
+    let di = FindDownloader(mgr, dlId);
+    if (di < 0) { return false; }
+    let dl = mgr.Downloaders.Get(di as int32);
+    var ti: int32 = 0;
+    while (ti < dl.Tasks.Len()) {
+        let t = dl.Tasks.Get(ti);
+        if (t.Id == taskId) {
+            if (t.State != "running") { return false; }
+            if (!ok) {
+                mgr.DownloadFailure += 1;
+                FinishTaskFailure(dl, t, error);
+                RefreshDownloaderState(dl);
+                PushEvent(mgr, "download_failed", t.Bundle);
+                return false;
+            }
+            if (actualHash != "" && t.Hash != "" && actualHash != t.Hash) {
+                mgr.DownloadFailure += 1;
+                FinishTaskFailure(dl, t, "hash mismatch");
+                RefreshDownloaderState(dl);
+                PushEvent(mgr, "download_corrupt", t.Bundle);
+                return false;
+            }
+            if (t.Size > 0 && bytesDone > 0 && bytesDone != t.Size) {
+                mgr.DownloadFailure += 1;
+                FinishTaskFailure(dl, t, "size mismatch");
+                RefreshDownloaderState(dl);
+                PushEvent(mgr, "download_size_mismatch", t.Bundle);
+                return false;
+            }
+            t.BytesDone = bytesDone;
+            t.Error = "";
+            t.State = "done";
+            let key = Key(t.Bundle, t.Hash);
+            mgr.ReadyKeys.Set(key, "1");
+            mgr.DownloadSuccess += 1;
+            RefreshDownloaderState(dl);
+            PushEvent(mgr, "download_done", t.Bundle);
+            return true;
+        }
+        ti += 1;
+    }
+    return false;
+}
+
+pub fn DownloaderState(mgr: Manager, dlId: int64) -> string {
+    let di = FindDownloader(mgr, dlId);
+    if (di < 0) { return "Missing"; }
+    return mgr.Downloaders.Get(di as int32).State;
+}
+
+pub fn DownloaderTaskCount(mgr: Manager, dlId: int64) -> int64 {
+    let di = FindDownloader(mgr, dlId);
+    if (di < 0) { return 0; }
+    return mgr.Downloaders.Get(di as int32).Tasks.Len() as int64;
+}
+
+fn FindTask(dl: Downloader, taskId: int64) -> int64 {
+    var i: int32 = 0;
+    while (i < dl.Tasks.Len()) {
+        if (dl.Tasks.Get(i).Id == taskId) { return i as int64; }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn DownloaderTaskState(mgr: Manager, dlId: int64, taskId: int64) -> string {
+    let di = FindDownloader(mgr, dlId);
+    if (di < 0) { return "Missing"; }
+    let dl = mgr.Downloaders.Get(di as int32);
+    let ti = FindTask(dl, taskId);
+    if (ti < 0) { return "Missing"; }
+    return dl.Tasks.Get(ti as int32).State;
+}
+
+pub fn DownloaderTaskError(mgr: Manager, dlId: int64, taskId: int64) -> string {
+    let di = FindDownloader(mgr, dlId);
+    if (di < 0) { return "Missing"; }
+    let dl = mgr.Downloaders.Get(di as int32);
+    let ti = FindTask(dl, taskId);
+    if (ti < 0) { return "Missing"; }
+    return dl.Tasks.Get(ti as int32).Error;
+}
+
+pub fn DownloaderTaskUrl(mgr: Manager, dlId: int64, taskId: int64) -> string {
+    let di = FindDownloader(mgr, dlId);
+    if (di < 0) { return ""; }
+    let dl = mgr.Downloaders.Get(di as int32);
+    let ti = FindTask(dl, taskId);
+    if (ti < 0) { return ""; }
+    return dl.Tasks.Get(ti as int32).Url;
+}
+
+pub fn DownloaderProgress(mgr: Manager, dlId: int64) -> int64 {
+    let di = FindDownloader(mgr, dlId);
+    if (di < 0) { return 0; }
+    let dl = mgr.Downloaders.Get(di as int32);
+    var total: int64 = 0;
+    var done: int64 = 0;
+    var i: int32 = 0;
+    while (i < dl.Tasks.Len()) {
+        let t = dl.Tasks.Get(i);
+        total += t.Size;
+        done += t.BytesDone;
+        i += 1;
+    }
+    if (total <= 0) { return 10000; }
+    return (done * 10000) / total;
+}
+
+pub fn CancelDownloader(mgr: Manager, dlId: int64) -> bool {
+    let di = FindDownloader(mgr, dlId);
+    if (di < 0) { return false; }
+    let dl = mgr.Downloaders.Get(di as int32);
+    var i: int32 = 0;
+    while (i < dl.Tasks.Len()) {
+        let t = dl.Tasks.Get(i);
+        if (t.State == "pending" || t.State == "running") { t.State = "cancelled"; }
+        i += 1;
+    }
+    dl.State = "Cancelled";
+    PushEvent(mgr, "download_cancelled", ToString(dlId));
+    return true;
+}
+
+// Compare remote manifest against active version; on newer manifest mark it
+// pending but keep old resources active until CommitPending succeeds.
+pub fn CheckRemote(mgr: Manager, remote: PackageManifest) -> bool {
+    if (mgr.State != "Ready") { mgr.LastError = "manager not ready"; return false; }
+    if (!HasManifest(remote) || !ValidateManifest(remote)) {
+        mgr.LastError = "invalid remote manifest";
+        return false;
+    }
+    if (CompareVersion(remote.Version, mgr.Version) <= 0) {
+        mgr.LastError = "remote version is not newer";
+        return false;
+    }
+    mgr.Pending = remote;
+    mgr.UpdateAvailable = true;
+    mgr.LastError = "";
+    EnsureManifestStates(mgr, remote);
+    PushEvent(mgr, "update_available", remote.Version);
+    return true;
+}
+
+pub fn RawFileCount(mgr: Manager) -> int64 { return mgr.Active.RawFiles.Len() as int64; }
+
+pub fn RawFilePath(mgr: Manager, address: string) -> string {
+    if (!mgr.Active.RawIndex.Has(address)) { return ""; }
+    return mgr.Active.RawFiles.Get(mgr.Active.RawIndex.Get(address) as int32).Path;
+}
+
+pub fn RawFileBundle(mgr: Manager, address: string) -> string {
+    if (!mgr.Active.RawIndex.Has(address)) { return ""; }
+    return mgr.Active.RawFiles.Get(mgr.Active.RawIndex.Get(address) as int32).Bundle;
+}
+
+pub fn RawFileReady(mgr: Manager, address: string) -> bool {
+    if (!mgr.Active.RawIndex.Has(address)) { return false; }
+    let r = mgr.Active.RawFiles.Get(mgr.Active.RawIndex.Get(address) as int32);
+    return CheckBundleClosure(mgr, mgr.Active, r.Bundle);
+}
+
+pub fn AssetCount(mgr: Manager) -> int64 {
+    return mgr.Active.Assets.Len() as int64;
+}
+
+pub fn BundleCount(mgr: Manager) -> int64 {
+    return mgr.Active.Bundles.Len() as int64;
+}
+
+pub fn HasTag(mgr: Manager, address: string, tag: string) -> bool {
+    if (!mgr.Active.AssetIndex.Has(address)) { return false; }
+    return TagMatches(mgr.Active.Assets.Get(mgr.Active.AssetIndex.Get(address) as int32), tag);
+}
+
+// Total bytes of not-yet-ready bundles needed by tag (raw files included).
+pub fn DownloadSize(mgr: Manager, tag: string) -> int64 {
+    if (mgr.State != "Ready") { return 0; }
+    let m = TargetManifest(mgr);
+    let dl = new Downloader { Id: 0, Tag: tag, UrlBase: "", MaxConcurrent: 1, Retry: 0, Tasks: List.New(), State: "Running", NextTaskId: 1 };
+    let visited: Map<string, string> = Map.New();
+    var i: int32 = 0;
+    while (i < m.Assets.Len()) {
+        let a = m.Assets.Get(i);
+        if (TagMatches(a, tag)) { CollectDownloadBundles(mgr, dl, m, a.Bundle, visited); }
+        i += 1;
+    }
+    i = 0;
+    while (i < m.RawFiles.Len()) {
+        let r = m.RawFiles.Get(i);
+        if (tag == "" || tag == "all" || RawTagMatches(r, tag)) {
+            CollectDownloadBundles(mgr, dl, m, r.Bundle, visited);
+        }
+        i += 1;
+    }
+    var total: int64 = 0;
+    i = 0;
+    while (i < dl.Tasks.Len()) { total += dl.Tasks.Get(i).Size; i += 1; }
+    return total;
+}
+
+pub fn EventCount(mgr: Manager) -> int64 { return mgr.Events.Len() as int64; }
+
+pub fn Event(mgr: Manager, i: int64) -> ManagerEvent {
+    if (i < 0 || i >= mgr.Events.Len()) {
+        return new ManagerEvent { Kind: "", Detail: "", Version: "" };
+    }
+    return mgr.Events.Get(i as int32);
+}
+
+pub fn ReadyAssetCount(mgr: Manager) -> int64 {
+    var n: int64 = 0;
+    var i: int32 = 0;
+    while (i < mgr.Active.Assets.Len()) {
+        let a = mgr.Active.Assets.Get(i);
+        if (CheckBundleClosure(mgr, mgr.Active, a.Bundle)) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+pub fn TotalBytes(mgr: Manager) -> int64 {
+    var total: int64 = 0;
+    var i: int32 = 0;
+    while (i < mgr.Active.Bundles.Len()) {
+        total += mgr.Active.Bundles.Get(i).Size;
+        i += 1;
+    }
+    return total;
+}

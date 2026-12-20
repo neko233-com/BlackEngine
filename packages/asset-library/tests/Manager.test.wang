@@ -1,0 +1,196 @@
+import "../src/Manager.wang" as m;
+
+fn NoDeps() -> [string] { return []; }
+fn Dep(a: string) -> [string] { let x: [string] = [a]; return x; }
+fn NoTags() -> [string] { return []; }
+fn Tag(a: string) -> [string] { let x: [string] = [a]; return x; }
+fn HashA() -> string { return "1111111111111111111111111111111111111111111111111111111111111111"; }
+fn HashB() -> string { return "2222222222222222222222222222222222222222222222222222222222222222"; }
+fn HashC() -> string { return "3333333333333333333333333333333333333333333333333333333333333333"; }
+
+fn V1() -> m.PackageManifest {
+    let x = m.NewManifest();
+    x.Version = "1.0.0";
+    Assert(m.AddBundle(x, "core", 100, HashA(), "builtin", NoDeps()));
+    Assert(m.AddBundle(x, "ui", 50, HashB(), "builtin", Dep("core")));
+    Assert(m.AddAsset(x, "scenes/main", "ui", 20, HashA(), NoTags()));
+    return x;
+}
+
+fn V2() -> m.PackageManifest {
+    let x = m.NewManifest();
+    x.Version = "1.1.0";
+    Assert(m.AddBundle(x, "core", 100, HashA(), "builtin", NoDeps()));
+    Assert(m.AddBundle(x, "ui", 50, HashB(), "builtin", Dep("core")));
+    Assert(m.AddBundle(x, "chapter2", 400, HashC(), "hot", Dep("ui")));
+    Assert(m.AddAsset(x, "scenes/main", "ui", 20, HashA(), NoTags()));
+    Assert(m.AddAsset(x, "scenes/chapter2", "chapter2", 300, HashC(), Tag("dlc")));
+    Assert(m.AddRawFile(x, "docs/readme", "readme.txt", "chapter2", 10, HashC(), Tag("raw")));
+    return x;
+}
+
+fn Empty() -> m.PackageManifest { return m.NewManifest(); }
+
+@Test
+fn manifest_validation_and_versions() {
+    let good = V2();
+    Assert(m.ValidateManifest(good));
+    AssertEq(m.CompareVersion("1.0.0", "1.0.0"), 0);
+    AssertEq(m.CompareVersion("1.10.0", "1.9.9"), 1);
+    AssertEq(m.CompareVersion("1.2", "1.2.0"), 0);
+    AssertEq(m.CompareVersion("0.9.9", "1.0.0"), -1);
+    let badHash = m.NewManifest();
+    badHash.Version = "1";
+    Assert(!m.AddBundle(badHash, "x", 1, "ABC", "core", NoDeps()));
+    let cyc = m.NewManifest();
+    cyc.Version = "1";
+    Assert(m.AddBundle(cyc, "a", 1, HashA(), "core", Dep("b")));
+    Assert(m.AddBundle(cyc, "b", 1, HashB(), "core", Dep("a")));
+    AssertEq(m.ValidateManifest(cyc), false);
+    let missing = m.NewManifest();
+    missing.Version = "1";
+    Assert(m.AddBundle(missing, "a", 1, HashA(), "core", Dep("nope")));
+    AssertEq(m.ValidateManifest(missing), false);
+    let dup = m.NewManifest();
+    dup.Version = "1";
+    Assert(m.AddBundle(dup, "a", 1, HashA(), "core", NoDeps()));
+    Assert(!m.AddBundle(dup, "a", 1, HashA(), "core", NoDeps()));
+}
+
+@Test
+fn offline_play_load_release_dependency_closure() {
+    let mgr = m.Create("OfflinePlay");
+    Assert(m.Initialize(mgr, V1(), Empty(), Empty()));
+    AssertEq(m.ActiveVersion(mgr), "1.0.0");
+    AssertEq(m.NeedsUpdate(mgr), false);
+    let h = m.LoadAsset(mgr, "scenes/main");
+    Assert(h > 0);
+    Assert(m.IsLoaded(mgr, h));
+    AssertEq(m.RefCount(mgr, h), 1);
+    AssertEq(m.BundleRefs(mgr, "ui"), 1);
+    AssertEq(m.BundleRefs(mgr, "core"), 1);
+    Assert(m.BundleLoaded(mgr, "ui"));
+    Assert(m.BundleLoaded(mgr, "core"));
+    let h2 = m.LoadAsset(mgr, "scenes/main");
+    AssertEq(h, h2);
+    AssertEq(m.RefCount(mgr, h), 2);
+    AssertEq(m.BundleRefs(mgr, "core"), 2);
+    AssertEq(m.HandleFor(mgr, "scenes/main"), h);
+    Assert(m.ReleaseAsset(mgr, h));
+    Assert(m.IsLoaded(mgr, h));
+    AssertEq(m.BundleRefs(mgr, "core"), 1);
+    Assert(m.ReleaseAsset(mgr, h));
+    Assert(!m.IsLoaded(mgr, h));
+    AssertEq(m.BundleRefs(mgr, "ui"), 0);
+    AssertEq(m.BundleRefs(mgr, "core"), 0);
+    Assert(!m.BundleLoaded(mgr, "core"));
+    AssertEq(m.LoadAsset(mgr, "missing/asset"), -1);
+    Assert(m.LastError(mgr).Contains("missing asset"));
+    AssertEq(m.UnloadUnused(mgr), 0);
+}
+
+@Test
+fn host_update_retry_hash_verify_and_commit() {
+    let mgr = m.Create("HostPlay");
+    Assert(m.Initialize(mgr, V1(), Empty(), V2()));
+    AssertEq(m.ActiveVersion(mgr), "1.0.0");
+    Assert(m.NeedsUpdate(mgr));
+    AssertEq(m.PendingVersion(mgr), "1.1.0");
+    Assert(!m.CommitPending(mgr));
+    let h1 = m.LoadAsset(mgr, "scenes/main");
+    Assert(h1 > 0);
+    AssertEq(m.AssetCount(mgr), 1);
+    AssertEq(m.BundleCount(mgr), 2);
+    Assert(m.HasTag(mgr, "scenes/main", "anything") == false);
+    AssertEq(m.DownloadSize(mgr, "dlc"), 400);
+    AssertEq(m.DownloadSize(mgr, "raw"), 400);
+    AssertEq(m.RawFilePath(mgr, "docs/readme"), "");
+
+    let dl = m.CreateDownloader(mgr, "https://cdn.example/game", "all", 1, 1);
+    Assert(dl > 0);
+    AssertEq(m.DownloaderTaskCount(mgr, dl), 1);
+    let t = m.DownloaderNextTask(mgr, dl);
+    Assert(t > 0);
+    AssertEq(m.DownloaderTaskUrl(mgr, dl, t), "https://cdn.example/game/chapter2");
+    AssertEq(m.DownloaderNextTask(mgr, dl), -1);
+    // First failure is retried.
+    Assert(!m.FinishDownload(mgr, dl, t, false, 0, "", "network reset"));
+    AssertEq(m.DownloaderTaskState(mgr, dl, t), "pending");
+    AssertEq(m.DownloaderState(mgr, dl), "Running");
+    let t2 = m.DownloaderNextTask(mgr, dl);
+    AssertEq(t2, t);
+    Assert(!m.FinishDownload(mgr, dl, t, true, 400, HashA(), ""));
+    AssertEq(m.DownloaderTaskState(mgr, dl, t), "failed");
+    // Recreate downloader (repair) and succeed with verified hash.
+    let dl2 = m.CreateDownloader(mgr, "https://cdn.example/game", "dlc", 2, 0);
+    let t3 = m.DownloaderNextTask(mgr, dl2);
+    Assert(t3 > 0);
+    Assert(m.FinishDownload(mgr, dl2, t3, true, 400, HashC(), ""));
+    AssertEq(m.DownloaderState(mgr, dl2), "Succeeded");
+    AssertEq(m.DownloaderProgress(mgr, dl2), 10000);
+    Assert(m.CommitPending(mgr));
+    AssertEq(m.ActiveVersion(mgr), "1.1.0");
+    AssertEq(m.NeedsUpdate(mgr), false);
+    let h2 = m.LoadAsset(mgr, "scenes/chapter2");
+    Assert(h2 > 0);
+    AssertEq(m.BundleNameFor(mgr, "scenes/chapter2"), "chapter2");
+    AssertEq(m.RawFileCount(mgr), 1);
+    AssertEq(m.RawFilePath(mgr, "docs/readme"), "readme.txt");
+    AssertEq(m.RawFileBundle(mgr, "docs/readme"), "chapter2");
+    Assert(m.RawFileReady(mgr, "docs/readme"));
+    AssertEq(m.DownloadSize(mgr, "all"), 0);
+    Assert(m.ReleaseAsset(mgr, h2));
+    Assert(m.ReleaseAsset(mgr, h1));
+}
+
+@Test
+fn concurrency_cap_cancel_and_corrupt_readiness() {
+    let x = m.NewManifest();
+    x.Version = "2";
+    Assert(m.AddBundle(x, "a", 10, HashA(), "hot", NoDeps()));
+    Assert(m.AddBundle(x, "b", 20, HashB(), "hot", NoDeps()));
+    Assert(m.AddAsset(x, "a/1", "a", 10, HashA(), NoTags()));
+    Assert(m.AddAsset(x, "b/1", "b", 20, HashB(), NoTags()));
+    let mgr = m.Create("HostPlay");
+    Assert(m.Initialize(mgr, Empty(), Empty(), x));
+    Assert(!m.MarkBundleReady(mgr, "a", HashB()));
+    let dl = m.CreateDownloader(mgr, "http://x", "", 1, 0);
+    AssertEq(m.DownloaderTaskCount(mgr, dl), 2);
+    let t1 = m.DownloaderNextTask(mgr, dl);
+    Assert(t1 > 0);
+    AssertEq(m.DownloaderNextTask(mgr, dl), -1);
+    Assert(m.FinishDownload(mgr, dl, t1, true, 10, HashA(), ""));
+    let t2 = m.DownloaderNextTask(mgr, dl);
+    Assert(t2 > 0);
+    Assert(m.CancelDownloader(mgr, dl));
+    AssertEq(m.DownloaderState(mgr, dl), "Cancelled");
+    AssertEq(m.DownloaderNextTask(mgr, dl), -1);
+
+    let y = m.NewManifest();
+    y.Version = "3";
+    Assert(m.AddBundle(y, "a", 10, HashA(), "hot", NoDeps()));
+    Assert(m.AddAsset(y, "a/1", "a", 10, HashA(), NoTags()));
+    let mgr2 = m.Create("WebPlay");
+    Assert(m.Initialize(mgr2, Empty(), Empty(), y));
+    AssertEq(m.LoadAsset(mgr2, "a/1"), -1);
+    Assert(m.LastError(mgr2).Contains("bundle not ready"));
+    Assert(m.MarkBundleReady(mgr2, "a", ""));
+    Assert(m.LoadAsset(mgr2, "a/1") > 0);
+    AssertEq(m.ClearCache(mgr2, true), 1);
+
+    let mgr3 = m.Create("EditorSimulate");
+    Assert(m.Initialize(mgr3, V1(), Empty(), V2()));
+    AssertEq(m.ActiveVersion(mgr3), "1.1.0");
+    AssertEq(m.LoadAsset(mgr3, "scenes/chapter2") > 0, true);
+}
+
+@Test
+fn check_remote_guard() {
+    let mgr = m.Create("OfflinePlay");
+    Assert(m.Initialize(mgr, V1(), Empty(), Empty()));
+    Assert(!m.CheckRemote(mgr, V1()));
+    Assert(m.LastError(mgr).Contains("not newer"));
+    Assert(m.CheckRemote(mgr, V2()));
+    AssertEq(m.PendingVersion(mgr), "1.1.0");
+    Assert(m.NeedsUpdate(mgr));
+}

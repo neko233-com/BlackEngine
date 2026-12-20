@@ -84,3 +84,10 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - 2026-12-19: Threading 新增跨平台 `Profile`/`Detect`/`PlanTasks`/`SplitChunks`：桌面按 CPU×2 上限 192 预留交互线程，Android/iOS 预留主线程并 paired、worker 上限 6，WebGL/wasm 强制 solo 单块串行；VM/native 8/8。
 - 2026-12-19: 编辑器新增 `AssetIndex`（增量差异、稳定分页/搜索、JSON 持久化、与 ImportQueue 联动），测试 VM/native 6/6；全窗口接入/压力仍待做。
 - 2026-12-19: `AssetIndex.Upsert` 插入改为二分找位，`ImportQueue` 增加 path→index Map 定位；新增 `AssetIndexStress.test.wang` 3000 项压力（首扫入队/全部完成/二次扫描 0 重排/12 页稳定分页/搜索精确 total/100 更新+100 删除/JSON 持久化往返+队列失效），VM/native 1/1，耗时由 VM 2m13s 降到 29s（native 2.2s）。Workspace 全窗口 UI 接入仍未关闭。
+
+## 2026-12-20 · blackengine-asset Manager 与智能分包
+
+- 新增 `packages/asset-library/src/Manager.wang`：YooAsset 3.0.7 风格纯 Wang 管理器，四 PlayMode（EditorSimulate/OfflinePlay/HostPlay/WebPlay）、清单版本比较与 Pending 原子提交、bundle 依赖闭包与校验、资源加载/引用计数/递归 bundle 引用、标签下载器（并发上限/重试/大小与 SHA-256 校验/取消/进度）、缓存清理与坏包重下、RawFile 查询、事件日志。
+- 新增 `packages/asset-library/src/SmartPack.wang`：确定性智能分包，依赖图校验、按 (Kind, Group) 聚合与超限拆分、FFD 打包、主包/独立包/子包/远程包预算、流式 `StreamOrder`、跨 bundle 依赖、微信 4/4/30MB 与抖音 4/4/20MB 默认配置、`PlanJson`。
+- 测试：`Manager.test.wang` 5/5 VM+native，`SmartPack.test.wang` 4/4 VM+native，原 `Library.test.wang` 2/2 VM+native，目录合计 11/11 VM；文档 `docs/asset-manager.md` 与 README 入口已补。
+- 下一步优先级与收益：P0 在导出器（mini-game/asset bundle tool）接线 SmartPack 与 Manager 状态机，让真实导出物读 `PlanJson` 并写微信 `subpackages`（收益最高，当前仅模型与测试通过）；P1 补 glTF/ASEprite 资源解析库；P2 微信开发者工具/真机热更断网验收。

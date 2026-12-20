@@ -1,0 +1,788 @@
+// blackengine-asset SmartPack — deterministic dependency-aware bundling and
+// package planner for streaming (play-while-downloading) and WeChat mini-game
+// AB subpackages. Pure model: returns a plan; export tools write the files.
+
+pub class AssetSpec {
+    Address: string;
+    Size: int64;
+    Group: string;
+    Kind: string; // core / dlc / stream / hot / remote / independent
+    Order: int64;
+    Deps: List<string>;
+    Tags: List<string>;
+}
+
+pub class PackConfig {
+    Platform: string;       // wechat / douyin / web / desktop
+    MainLimit: int64;
+    PackageLimit: int64;
+    TotalLimit: int64;
+    MaxPackages: int32;
+    BundleLimit: int64;
+}
+
+pub class PlannedAsset {
+    Address: string;
+    Bundle: string;
+    Package: string;
+    Kind: string;
+    Size: int64;
+    StreamOrder: int64;
+}
+
+pub class PlannedBundle {
+    Name: string;
+    Package: string;
+    Kind: string;
+    Size: int64;
+    Assets: List<string>;
+    Deps: List<string>;
+}
+
+pub class BundlePlan {
+    Ok: bool;
+    Error: string;
+    Bundles: List<PlannedBundle>;
+    Assets: List<PlannedAsset>;
+    AssetIndex: Map<string, int64>;
+    MainBytes: int64;
+    LocalBytes: int64;
+    RemoteBytes: int64;
+    PackageCount: int32;
+    StreamOrder: List<string>;
+}
+
+class GroupWork {
+    Key: string;
+    Group: string;
+    Kind: string;
+    Size: int64;
+    Assets: List<AssetSpec>;
+}
+
+class BundleWork {
+    Name: string;
+    Package: string;
+    Kind: string;
+    Size: int64;
+    Assets: List<AssetSpec>;
+    Deps: List<string>;
+}
+
+class BinWork {
+    Name: string;
+    Size: int64;
+    Items: List<int64>;
+}
+
+class PlanState {
+    Ok: bool;
+    Error: string;
+    Groups: List<GroupWork>;
+    GroupIndex: Map<string, int64>;
+    Bundles: List<BundleWork>;
+    BundleIndex: Map<string, int64>;
+    CoreBytes: int64;
+    IndependentBytes: int64;
+    RemoteBytes: int64;
+    LocalBytes: int64;
+    PackageCount: int32;
+}
+
+pub fn NewSpec(address: string, size: int64, group: string, kind: string, order: int64) -> AssetSpec {
+    var g = group;
+    if (g == "") { g = "default"; }
+    return new AssetSpec {
+        Address: address, Size: size, Group: g, Kind: kind,
+        Order: order, Deps: List.New(), Tags: List.New(),
+    };
+}
+
+pub fn SpecAddDep(spec: AssetSpec, dep: string) {
+    spec.Deps.Push(dep);
+}
+
+pub fn SpecAddTag(spec: AssetSpec, tag: string) {
+    spec.Tags.Push(tag);
+}
+
+fn SafeName(s: string) -> bool {
+    if (s.Len() < 1 || s.Len() > 128) { return false; }
+    let b = s.AsBytes();
+    var i: int32 = 0;
+    while (i < b.Len()) {
+        let c = b[i] as int32;
+        let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) ||
+            (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95;
+        if (!ok) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn SafeAddress(s: string) -> bool {
+    if (!SafeName(s)) {
+        var i: int32 = 0;
+        while (i < s.Len()) {
+            let c = s.Substr(i, 1);
+            if (c != "/" && !SafeName(c)) { return false; }
+            i += 1;
+        }
+        return s.Len() > 0 && s.Len() <= 128;
+    }
+    return true;
+}
+
+fn ValidKind(kind: string) -> bool {
+    return kind == "core" || kind == "dlc" || kind == "stream" ||
+        kind == "hot" || kind == "remote" || kind == "independent";
+}
+
+pub fn DefaultWeChatConfig() -> PackConfig {
+    return new PackConfig {
+        Platform: "wechat",
+        MainLimit: 4 * 1024 * 1024,
+        PackageLimit: 4 * 1024 * 1024,
+        TotalLimit: 30 * 1024 * 1024,
+        MaxPackages: 16,
+        BundleLimit: 2 * 1024 * 1024,
+    };
+}
+
+pub fn DefaultDouyinConfig() -> PackConfig {
+    return new PackConfig {
+        Platform: "douyin",
+        MainLimit: 4 * 1024 * 1024,
+        PackageLimit: 4 * 1024 * 1024,
+        TotalLimit: 20 * 1024 * 1024,
+        MaxPackages: 16,
+        BundleLimit: 2 * 1024 * 1024,
+    };
+}
+
+pub fn DefaultWebConfig() -> PackConfig {
+    return new PackConfig {
+        Platform: "web",
+        MainLimit: 8 * 1024 * 1024,
+        PackageLimit: 8 * 1024 * 1024,
+        TotalLimit: 64 * 1024 * 1024,
+        MaxPackages: 64,
+        BundleLimit: 4 * 1024 * 1024,
+    };
+}
+
+pub fn DefaultDesktopConfig() -> PackConfig {
+    return new PackConfig {
+        Platform: "desktop",
+        MainLimit: 64 * 1024 * 1024,
+        PackageLimit: 64 * 1024 * 1024,
+        TotalLimit: 256 * 1024 * 1024,
+        MaxPackages: 64,
+        BundleLimit: 8 * 1024 * 1024,
+    };
+}
+
+fn FailPlan(error: string) -> BundlePlan {
+    return new BundlePlan {
+        Ok: false, Error: error,
+        Bundles: List.New(), Assets: List.New(), AssetIndex: Map.New(),
+        MainBytes: 0, LocalBytes: 0, RemoteBytes: 0,
+        PackageCount: 0, StreamOrder: List.New(),
+    };
+}
+
+fn ContainsString(list: List<string>, value: string) -> bool {
+    var i: int32 = 0;
+    while (i < list.Len()) {
+        if (list.Get(i) == value) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn ListContains(list: List<int64>, value: int64) -> bool {
+    var i: int32 = 0;
+    while (i < list.Len()) {
+        if (list.Get(i) == value) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn SpecIndex(specs: List<AssetSpec>, address: string) -> int64 {
+    var i: int32 = 0;
+    while (i < specs.Len()) {
+        if (specs.Get(i).Address == address) { return i as int64; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn VisitSpec(specs: List<AssetSpec>, idx: int64, colors: List<int32>) -> bool {
+    let c = colors.Get(idx as int32);
+    if (c == 1) { return false; }
+    if (c == 2) { return true; }
+    colors.Set(idx as int32, 1);
+    let deps = specs.Get(idx as int32).Deps;
+    var i: int32 = 0;
+    while (i < deps.Len()) {
+        let di = SpecIndex(specs, deps.Get(i));
+        if (di < 0) { return false; }
+        if (!VisitSpec(specs, di, colors)) { return false; }
+        i += 1;
+    }
+    colors.Set(idx as int32, 2);
+    return true;
+}
+
+fn ValidateSpecs(specs: List<AssetSpec>) -> string {
+    if (specs.Len() == 0) { return "no assets"; }
+    let seen: Map<string, string> = Map.New();
+    var i: int32 = 0;
+    while (i < specs.Len()) {
+        let a = specs.Get(i);
+        if (!SafeAddress(a.Address)) { return "invalid address: " + a.Address; }
+        if (seen.Has(a.Address)) { return "duplicate address: " + a.Address; }
+        seen.Set(a.Address, "1");
+        if (a.Size < 0) { return "negative size: " + a.Address; }
+        if (!SafeName(a.Group)) { return "invalid group: " + a.Group; }
+        if (!ValidKind(a.Kind)) { return "invalid kind: " + a.Kind; }
+        i += 1;
+    }
+    let colors: List<int32> = List.New();
+    i = 0;
+    while (i < specs.Len()) { colors.Push(0); i += 1; }
+    i = 0;
+    while (i < specs.Len()) {
+        if (!VisitSpec(specs, i as int64, colors)) { return "invalid or cyclic dependency at " + specs.Get(i).Address; }
+        i += 1;
+    }
+    return "";
+}
+
+// Insert into list sorted by size descending, then name ascending.
+fn InsertWorkSorted(list: List<BundleWork>, item: BundleWork) {
+    var pos: int32 = 0;
+    while (pos < list.Len()) {
+        let cur = list.Get(pos);
+        if (item.Size > cur.Size || (item.Size == cur.Size && item.Name < cur.Name)) { break; }
+        pos += 1;
+    }
+    list.Push(item);
+    var i: int32 = list.Len() - 1;
+    while (i > pos) {
+        list.Set(i, list.Get(i - 1));
+        i -= 1;
+    }
+    if (list.Len() > 0) { list.Set(pos, item); }
+}
+
+fn InsertSpecSize(list: List<AssetSpec>, item: AssetSpec) {
+    var pos: int32 = 0;
+    while (pos < list.Len()) {
+        let cur = list.Get(pos);
+        if (item.Size > cur.Size || (item.Size == cur.Size && item.Address < cur.Address)) { break; }
+        pos += 1;
+    }
+    list.Push(item);
+    var i: int32 = list.Len() - 1;
+    while (i > pos) {
+        list.Set(i, list.Get(i - 1));
+        i -= 1;
+    }
+    list.Set(pos, item);
+}
+
+fn InsertGroup(list: List<GroupWork>, item: GroupWork) {
+    var pos: int32 = 0;
+    while (pos < list.Len() && list.Get(pos).Key < item.Key) { pos += 1; }
+    list.Push(item);
+    var i: int32 = list.Len() - 1;
+    while (i > pos) {
+        list.Set(i, list.Get(i - 1));
+        i -= 1;
+    }
+    list.Set(pos, item);
+}
+
+fn UniqueBundleName(used: Map<string, string>, kind: string, group: string, suffix: string) -> string {
+    var base = kind + "_" + group + suffix;
+    var name = base;
+    var n: int32 = 2;
+    while (used.Has(name)) {
+        name = base + "_" + ToString(n);
+        n += 1;
+    }
+    used.Set(name, "1");
+    return name;
+}
+
+fn SplitGroup(work: GroupWork, cfg: PackConfig, used: Map<string, string>, state: PlanState) -> bool {
+    if (work.Size <= cfg.BundleLimit) {
+        let name = UniqueBundleName(used, work.Kind, work.Group, "");
+        state.Bundles.Push(new BundleWork {
+            Name: name, Package: "", Kind: work.Kind, Size: work.Size,
+            Assets: work.Assets, Deps: List.New(),
+        });
+        return true;
+    }
+    let sorted: List<AssetSpec> = List.New();
+    var i: int32 = 0;
+    while (i < work.Assets.Len()) {
+        InsertSpecSize(sorted, work.Assets.Get(i));
+        i += 1;
+    }
+    var part: int32 = 1;
+    var current: List<AssetSpec> = List.New();
+    var currentSize: int64 = 0;
+    i = 0;
+    while (i < sorted.Len()) {
+        let a = sorted.Get(i);
+        if (a.Size > cfg.BundleLimit && work.Kind != "remote" && work.Kind != "hot" && a.Size > cfg.PackageLimit) {
+            state.Error = "asset exceeds package limit: " + a.Address;
+            state.Ok = false;
+            return false;
+        }
+        if (current.Len() > 0 && currentSize + a.Size > cfg.BundleLimit) {
+            let name = UniqueBundleName(used, work.Kind, work.Group, "_part" + ToString(part));
+            state.Bundles.Push(new BundleWork {
+                Name: name, Package: "", Kind: work.Kind, Size: currentSize,
+                Assets: current, Deps: List.New(),
+            });
+            current = List.New();
+            currentSize = 0;
+            part += 1;
+        }
+        current.Push(a);
+        currentSize += a.Size;
+        i += 1;
+    }
+    if (current.Len() > 0) {
+        let name = UniqueBundleName(used, work.Kind, work.Group, "_part" + ToString(part));
+        state.Bundles.Push(new BundleWork {
+            Name: name, Package: "", Kind: work.Kind, Size: currentSize,
+            Assets: current, Deps: List.New(),
+        });
+    }
+    return true;
+}
+
+fn AssignPackage(state: PlanState, bundle: BundleWork, package: string) {
+    bundle.Package = package;
+}
+
+fn FindBundleWork(bundles: List<BundleWork>, name: string) -> int64 {
+    var i: int32 = 0;
+    while (i < bundles.Len()) {
+        if (bundles.Get(i).Name == name) { return i as int64; }
+        i += 1;
+    }
+    return -1;
+}
+
+// Deterministic smart planner. Failure returns Ok=false with a stable error.
+pub fn Plan(specs: List<AssetSpec>, cfg: PackConfig) -> BundlePlan {
+    let invalid = ValidateSpecs(specs);
+    if (invalid != "") { return FailPlan(invalid); }
+    if (cfg.MainLimit <= 0 || cfg.PackageLimit <= 0 || cfg.BundleLimit <= 0 || cfg.MaxPackages < 1) {
+        return FailPlan("invalid pack config");
+    }
+    if (cfg.BundleLimit > cfg.PackageLimit) { cfg.BundleLimit = cfg.PackageLimit; }
+
+    let state = new PlanState {
+        Ok: true, Error: "", Groups: List.New(), GroupIndex: Map.New(),
+        Bundles: List.New(), BundleIndex: Map.New(),
+        CoreBytes: 0, IndependentBytes: 0, RemoteBytes: 0,
+        LocalBytes: 0, PackageCount: 0,
+    };
+
+    // 1. Group candidate assets by (kind, group).
+    var i: int32 = 0;
+    while (i < specs.Len()) {
+        let a = specs.Get(i);
+        let key = a.Kind + "\t" + a.Group;
+        if (state.GroupIndex.Has(key)) {
+            let gi = state.GroupIndex.Get(key);
+            let g = state.Groups.Get(gi as int32);
+            g.Size += a.Size;
+            g.Assets.Push(a);
+        } else {
+            let assets: List<AssetSpec> = List.New();
+            assets.Push(a);
+            let g = new GroupWork { Key: key, Group: a.Group, Kind: a.Kind, Size: a.Size, Assets: assets };
+            InsertGroup(state.Groups, g);
+            state.GroupIndex.Set(key, state.Groups.Len() as int64 - 1);
+        }
+        i += 1;
+    }
+    // Fix group indexes after insertion sort.
+    state.GroupIndex = Map.New();
+    i = 0;
+    while (i < state.Groups.Len()) {
+        state.GroupIndex.Set(state.Groups.Get(i).Key, i as int64);
+        i += 1;
+    }
+
+    // 2. Split groups into bundles respecting BundleLimit.
+    let used: Map<string, string> = Map.New();
+    i = 0;
+    while (i < state.Groups.Len()) {
+        if (!SplitGroup(state.Groups.Get(i), cfg, used, state)) { return FailPlan(state.Error); }
+        i += 1;
+    }
+
+    // 3. Core -> main; independent -> indep; hot/remote -> remote; others -> subpackages.
+    let core: List<BundleWork> = List.New();
+    let indep: List<BundleWork> = List.New();
+    let remote: List<BundleWork> = List.New();
+    let local: List<BundleWork> = List.New();
+    i = 0;
+    while (i < state.Bundles.Len()) {
+        let b = state.Bundles.Get(i);
+        if (b.Kind == "core") {
+            state.CoreBytes += b.Size;
+            core.Push(b);
+        } else if (b.Kind == "independent") {
+            state.IndependentBytes += b.Size;
+            indep.Push(b);
+        } else if (b.Kind == "remote" || b.Kind == "hot") {
+            state.RemoteBytes += b.Size;
+            remote.Push(b);
+        } else {
+            InsertWorkSorted(local, b);
+        }
+        i += 1;
+    }
+    if (state.CoreBytes > cfg.MainLimit) { return FailPlan("main package exceeds limit"); }
+    if (state.IndependentBytes > cfg.MainLimit) { return FailPlan("independent package exceeds limit"); }
+
+    var mainCount: int32 = 0;
+    i = 0;
+    while (i < core.Len()) {
+        AssignPackage(state, core.Get(i), "main");
+        mainCount = 1;
+        i += 1;
+    }
+    var packageCount: int32 = mainCount;
+    var totalBytes: int64 = state.CoreBytes;
+    if (indep.Len() > 0) {
+        packageCount += 1;
+        totalBytes += state.IndependentBytes;
+        i = 0;
+        while (i < indep.Len()) {
+            AssignPackage(state, indep.Get(i), "indep");
+            i += 1;
+        }
+    }
+    if (packageCount > cfg.MaxPackages) { return FailPlan("too many packages"); }
+
+    // First-fit decreasing into subpackages of PackageLimit.
+    let bins: List<BinWork> = List.New();
+    let maxSub = cfg.MaxPackages - packageCount;
+    i = 0;
+    while (i < local.Len()) {
+        let b = local.Get(i);
+        if (b.Size > cfg.PackageLimit) { return FailPlan("bundle exceeds package limit: " + b.Name); }
+        var placed = false;
+        var bi: int32 = 0;
+        while (bi < bins.Len()) {
+            let bin = bins.Get(bi);
+            if (bin.Size + b.Size <= cfg.PackageLimit) {
+                bin.Size += b.Size;
+                bin.Items.Push(i as int64);
+                AssignPackage(state, b, bin.Name);
+                placed = true;
+                break;
+            }
+            bi += 1;
+        }
+        if (!placed) {
+            if (packageCount >= cfg.MaxPackages || bins.Len() >= maxSub) {
+                return FailPlan("too many packages");
+            }
+            packageCount += 1;
+            let bin = new BinWork {
+                Name: "pkg" + ToString(bins.Len() + 1),
+                Size: b.Size,
+                Items: List.New(),
+            };
+            bin.Items.Push(i as int64);
+            bins.Push(bin);
+            AssignPackage(state, b, bin.Name);
+        }
+        i += 1;
+    }
+    var subBytes: int64 = 0;
+    i = 0;
+    while (i < bins.Len()) {
+        subBytes += bins.Get(i).Size;
+        i += 1;
+    }
+    totalBytes += subBytes;
+    if (cfg.TotalLimit > 0 && totalBytes > cfg.TotalLimit) { return FailPlan("total local package size exceeds limit"); }
+
+    i = 0;
+    while (i < remote.Len()) {
+        AssignPackage(state, remote.Get(i), "remote");
+        i += 1;
+    }
+
+    // 4. Cross-bundle dependency edges from asset dependency graph.
+    let assetBundle: Map<string, string> = Map.New();
+    i = 0;
+    while (i < state.Bundles.Len()) {
+        let b = state.Bundles.Get(i);
+        var j: int32 = 0;
+        while (j < b.Assets.Len()) {
+            assetBundle.Set(b.Assets.Get(j).Address, b.Name);
+            j += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i < state.Bundles.Len()) {
+        let b = state.Bundles.Get(i);
+        var j: int32 = 0;
+        while (j < b.Assets.Len()) {
+            let deps = b.Assets.Get(j).Deps;
+            var k: int32 = 0;
+            while (k < deps.Len()) {
+                let depBundle = assetBundle.Get(deps.Get(k));
+                if (depBundle != b.Name && !ContainsString(b.Deps, depBundle)) {
+                    b.Deps.Push(depBundle);
+                }
+                k += 1;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+
+    // 5. Stream-order: streaming assets sorted by Order then Address.
+    let streamSpecs: List<AssetSpec> = List.New();
+    let assetLookup: Map<string, int64> = Map.New();
+    i = 0;
+    while (i < specs.Len()) {
+        let a = specs.Get(i);
+        assetLookup.Set(a.Address, i as int64);
+        if (a.Kind == "stream") { streamSpecs.Push(a); }
+        i += 1;
+    }
+    // insertion sort streamSpecs by Order asc, Address asc
+    var si: int32 = 1;
+    while (si < streamSpecs.Len()) {
+        let cur = streamSpecs.Get(si);
+        var sj: int32 = si - 1;
+        while (sj >= 0) {
+            let prev = streamSpecs.Get(sj);
+            if (prev.Order < cur.Order || (prev.Order == cur.Order && prev.Address <= cur.Address)) { break; }
+            streamSpecs.Set(sj + 1, prev);
+            sj -= 1;
+        }
+        streamSpecs.Set(sj + 1, cur);
+        si += 1;
+    }
+
+    let plan = new BundlePlan {
+        Ok: true, Error: "",
+        Bundles: List.New(), Assets: List.New(), AssetIndex: Map.New(),
+        MainBytes: state.CoreBytes, LocalBytes: totalBytes, RemoteBytes: state.RemoteBytes,
+        PackageCount: packageCount, StreamOrder: List.New(),
+    };
+
+    // 6. Emit bundles in deterministic package order: main, pkgN, indep, remote.
+    let pkgOrder: List<string> = List.New();
+    if (mainCount > 0) { pkgOrder.Push("main"); }
+    i = 0;
+    while (i < bins.Len()) { pkgOrder.Push(bins.Get(i).Name); i += 1; }
+    if (indep.Len() > 0) { pkgOrder.Push("indep"); }
+    pkgOrder.Push("remote");
+
+    i = 0;
+    while (i < state.Bundles.Len()) {
+        let b = state.Bundles.Get(i);
+        // emit only when its package is the current pass; 4 stable passes
+        var p: int32 = 0;
+        while (p < pkgOrder.Len()) {
+            if (b.Package == pkgOrder.Get(p)) {
+                let pb = new PlannedBundle {
+                    Name: b.Name, Package: b.Package, Kind: b.Kind, Size: b.Size,
+                    Assets: List.New(), Deps: List.New(),
+                };
+                state.BundleIndex.Set(b.Name, plan.Bundles.Len() as int64);
+                var j: int32 = 0;
+                while (j < b.Assets.Len()) {
+                    pb.Assets.Push(b.Assets.Get(j).Address);
+                    j += 1;
+                }
+                j = 0;
+                while (j < b.Deps.Len()) {
+                    pb.Deps.Push(b.Deps.Get(j));
+                    j += 1;
+                }
+                plan.Bundles.Push(pb);
+            }
+            p += 1;
+        }
+        i += 1;
+    }
+
+    // 7. Emit asset map with package/bundle and stream order.
+    var order: int64 = 0;
+    while (order < streamSpecs.Len()) {
+        let a = streamSpecs.Get(order as int32);
+        plan.StreamOrder.Push(a.Address);
+        order += 1;
+    }
+    i = 0;
+    while (i < specs.Len()) {
+        let a = specs.Get(i);
+        let bundle = assetBundle.Get(a.Address);
+        let bw = FindBundleWork(state.Bundles, bundle);
+        var streamOrder: int64 = 0;
+        if (a.Kind == "stream") {
+            var q: int32 = 0;
+            while (q < plan.StreamOrder.Len()) {
+                if (plan.StreamOrder.Get(q) == a.Address) { streamOrder = q as int64 + 1; break; }
+                q += 1;
+            }
+        }
+        plan.Assets.Push(new PlannedAsset {
+            Address: a.Address, Bundle: bundle,
+            Package: state.Bundles.Get(bw as int32).Package,
+            Kind: a.Kind, Size: a.Size, StreamOrder: streamOrder,
+        });
+        plan.AssetIndex.Set(a.Address, plan.Assets.Len() as int64 - 1);
+        i += 1;
+    }
+    return ValidatePlan(plan, specs, cfg);
+}
+
+pub fn PackageOf(plan: BundlePlan, address: string) -> string {
+    if (!plan.AssetIndex.Has(address)) { return ""; }
+    return plan.Assets.Get(plan.AssetIndex.Get(address) as int32).Package;
+}
+
+pub fn BundleOf(plan: BundlePlan, address: string) -> string {
+    if (!plan.AssetIndex.Has(address)) { return ""; }
+    return plan.Assets.Get(plan.AssetIndex.Get(address) as int32).Bundle;
+}
+
+pub fn StreamOrderOf(plan: BundlePlan, address: string) -> int64 {
+    if (!plan.AssetIndex.Has(address)) { return 0; }
+    return plan.Assets.Get(plan.AssetIndex.Get(address) as int32).StreamOrder;
+}
+
+pub fn BundleCount(plan: BundlePlan) -> int64 { return plan.Bundles.Len() as int64; }
+
+pub fn FindBundle(plan: BundlePlan, name: string) -> PlannedBundle {
+    var i: int32 = 0;
+    while (i < plan.Bundles.Len()) {
+        if (plan.Bundles.Get(i).Name == name) { return plan.Bundles.Get(i); }
+        i += 1;
+    }
+    return new PlannedBundle { Name: "", Package: "", Kind: "", Size: 0, Assets: List.New(), Deps: List.New() };
+}
+
+fn PlanPackageBytes(plan: BundlePlan, package: string) -> int64 {
+    var total: int64 = 0;
+    var i: int32 = 0;
+    while (i < plan.Bundles.Len()) {
+        let b = plan.Bundles.Get(i);
+        if (b.Package == package) { total += b.Size; }
+        i += 1;
+    }
+    return total;
+}
+
+// Re-check size limits, package mapping and dependency closure integrity.
+pub fn ValidatePlan(plan: BundlePlan, specs: List<AssetSpec>, cfg: PackConfig) -> BundlePlan {
+    if (!plan.Ok) { return plan; }
+    if (PlanPackageBytes(plan, "main") > cfg.MainLimit) { return FailPlan("planned main exceeds limit"); }
+    if (PlanPackageBytes(plan, "main") != plan.MainBytes) { return FailPlan("main byte accounting mismatch"); }
+    var i: int32 = 0;
+    while (i < plan.Bundles.Len()) {
+        let b = plan.Bundles.Get(i);
+        if (b.Package == "remote") {
+            if (b.Size < 0) { return FailPlan("negative bundle size"); }
+        } else {
+            if (b.Package == "main") {
+                if (b.Size > cfg.MainLimit) { return FailPlan("main bundle exceeds limit"); }
+            } else if (b.Package == "indep") {
+                if (b.Size > cfg.MainLimit) { return FailPlan("independent bundle exceeds limit"); }
+            } else {
+                if (b.Size > cfg.PackageLimit) { return FailPlan("subpackage bundle exceeds limit"); }
+            }
+        }
+        var j: int32 = 0;
+        while (j < b.Deps.Len()) {
+            var found = false;
+            var k: int32 = 0;
+            while (k < plan.Bundles.Len()) {
+                if (plan.Bundles.Get(k).Name == b.Deps.Get(j)) { found = true; break; }
+                k += 1;
+            }
+            if (!found) { return FailPlan("missing bundle dependency: " + b.Deps.Get(j)); }
+            j += 1;
+        }
+        i += 1;
+    }
+    if (cfg.TotalLimit > 0 && plan.LocalBytes > cfg.TotalLimit) { return FailPlan("planned local bytes exceed total limit"); }
+    if (plan.PackageCount > cfg.MaxPackages) { return FailPlan("planned package count exceeds limit"); }
+    i = 0;
+    while (i < specs.Len()) {
+        let a = specs.Get(i);
+        if (!plan.AssetIndex.Has(a.Address)) { return FailPlan("missing planned asset: " + a.Address); }
+        let pa = plan.Assets.Get(plan.AssetIndex.Get(a.Address) as int32);
+        if (pa.Size != a.Size) { return FailPlan("planned asset size mismatch: " + a.Address); }
+        i += 1;
+    }
+    return plan;
+}
+
+fn JsonArray(items: List<string>) -> string {
+    var out = "[";
+    var i: int32 = 0;
+    while (i < items.Len()) {
+        if (i > 0) { out = out + ","; }
+        out = out + "\"" + items.Get(i) + "\"";
+        i += 1;
+    }
+    return out + "]";
+}
+
+// Deterministic plan JSON consumed by mini-game/python-free exporters.
+// Identifiers are validated SafeName, so no JSON escaping is required.
+pub fn PlanJson(plan: BundlePlan) -> string {
+    if (!plan.Ok) { return "\{\"ok\":false,\"error\":\"" + plan.Error + "\"\}"; }
+    var out = "\{\"ok\":true,\"format\":\"blackengine.assetplan/1\"";
+    out = out + ",\"mainBytes\":" + ToString(plan.MainBytes);
+    out = out + ",\"localBytes\":" + ToString(plan.LocalBytes);
+    out = out + ",\"remoteBytes\":" + ToString(plan.RemoteBytes);
+    out = out + ",\"packages\":" + ToString(plan.PackageCount);
+    out = out + ",\"streamOrder\":" + JsonArray(plan.StreamOrder);
+    out = out + ",\"bundles\":[";
+    var i: int32 = 0;
+    while (i < plan.Bundles.Len()) {
+        let b = plan.Bundles.Get(i);
+        if (i > 0) { out = out + ","; }
+        var row = "\{\"name\":\"" + b.Name + "\",\"package\":\"" + b.Package;
+        row = row + "\",\"kind\":\"" + b.Kind + "\",\"size\":" + ToString(b.Size);
+        row = row + ",\"assets\":" + JsonArray(b.Assets) + ",\"deps\":" + JsonArray(b.Deps) + "\}";
+        out = out + row;
+        i += 1;
+    }
+    out = out + "],\"assets\":[";
+    i = 0;
+    while (i < plan.Assets.Len()) {
+        let a = plan.Assets.Get(i);
+        if (i > 0) { out = out + ","; }
+        var row = "\{\"address\":\"" + a.Address + "\",\"bundle\":\"" + a.Bundle;
+        row = row + "\",\"package\":\"" + a.Package + "\",\"kind\":\"" + a.Kind;
+        row = row + "\",\"size\":" + ToString(a.Size) + ",\"streamOrder\":" + ToString(a.StreamOrder) + "\}";
+        out = out + row;
+        i += 1;
+    }
+    out = out + "]\}";
+    return out;
+}
