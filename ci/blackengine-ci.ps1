@@ -13,7 +13,7 @@
       check       environment report (tools/be.ps1 status)
       test        scripts/test.ps1 (-Jobs, optional -RequireNativeCoverage)
       agent       scripts/test-agent.ps1 (engine CLI tool surface: tools/call/batch/pack)
-      kiri        scripts/verify-kiri.ps1 (opt-in Kiri container runtime probe/smoke; not in gate)
+      kiri        scripts/verify-kiri.ps1 -Scope All (real Kiri Linux x86 agent stage + Windows x86 MinGW+Wine; not in gate)
       visual      tools/be.ps1 verify-shots (src/tools/VerifyShots.wang)
       render      tools/be.ps1 render demo
       pack        scripts/pack.ps1 (engine zip + SHA256SUMS; Windows x64 host only)
@@ -113,7 +113,7 @@ function Get-StageSteps([string]$Name) {
             return @(New-Step 'agent-cli' 'scripts/test-agent.ps1' @())
         }
         'kiri' {
-            return @(New-Step 'kiri-verify' 'scripts/verify-kiri.ps1' @('-OutFile', "$artifactBase/kiri-verify.json"))
+            return @(New-Step 'kiri-verify' 'scripts/verify-kiri.ps1' @('-Scope', 'All', '-OutFile', "$artifactBase/kiri-verify.json"))
         }
         'visual' {
             return @(New-Step 'verify-shots' 'tools/be.ps1' @('verify-shots'))

@@ -59,6 +59,7 @@ Check 'agent stage runs test-agent.ps1' ($r.ExitCode -eq 0 -and $r.Json.steps.Co
 $r = Invoke-Json @('plan', '-Stage', 'kiri', '-OutDir', 'build/ci/kiri-plan')
 Check 'kiri stage runs verify-kiri.ps1' ($r.ExitCode -eq 0 -and $r.Json.steps.Count -eq 1 -and $r.Json.steps[0].tool -eq 'scripts/verify-kiri.ps1') $r.Text
 Check 'kiri stage writes own report' (($r.Json.steps[0].arguments -join ' ') -match 'kiri-verify\.json') ($r.Json.steps[0].arguments -join ' ')
+Check 'kiri stage runs full Linux+Windows scope' (($r.Json.steps[0].arguments -join ' ') -match '-Scope\s+All') ($r.Json.steps[0].arguments -join ' ')
 
 $r = Invoke-Json @('plan', '-Stage', 'windows-release', '-Env', 'staging')
 Check 'relative artifacts base stays inside workspace' ((($r.Json.outDir -replace '\\', '/')) -eq ((Join-Path $root 'build/ci') -replace '\\', '/')) "$($r.Json.outDir)"
@@ -168,6 +169,9 @@ Check 'editor tools module exists' (Test-Path -LiteralPath (Join-Path $root 'src
 Check 'agent CLI test script exists' (Test-Path -LiteralPath (Join-Path $root 'scripts/test-agent.ps1'))
 Check 'kiri verification script exists' (Test-Path -LiteralPath (Join-Path $root 'scripts/verify-kiri.ps1'))
 Check 'kiri verification doc exists' (Test-Path -LiteralPath (Join-Path $root 'docs/kiri.md'))
+Check 'kiri Linux Dockerfile exists' (Test-Path -LiteralPath (Join-Path $root 'ci/kiri/Dockerfile.linux-x86'))
+Check 'kiri Windows Dockerfile exists' (Test-Path -LiteralPath (Join-Path $root 'ci/kiri/Dockerfile.windows-x86'))
+Check 'kiri Windows smoke source exists' (Test-Path -LiteralPath (Join-Path $root 'scripts/kiri/windows-smoke.wang'))
 
 $envWhitelist = @('dev', 'staging', 'prod', 'wechat', 'douyin')
 $pipelineFiles = @()

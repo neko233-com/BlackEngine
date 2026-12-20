@@ -1,40 +1,46 @@
 #requires -Version 7.5
 <#
 .SYNOPSIS
-    Probe the local Kiri container runtime and run a smoke container.
+    Verify the engine inside real Kiri containers (Linux x86_64, Windows MinGW+Wine).
 
 .DESCRIPTION
     Kiri (https://github.com/libracoder/kiri) is the container engine used for
-    Linux/Windows x86_64 verification (see AGENTS.md). This script is the
-    opt-in BuildWorld/CI `kiri` stage: it never runs in the default `gate`.
+    Linux/Windows x86_64 verification (see AGENTS.md and docs/kiri.md).
 
-    It records a JSON report with four kinds of facts:
-      - tooling: kiri/docker binaries and versions;
-      - host: cgroup2 mount and kernel facts that Kiri needs on Linux;
-      - runtime: image pull + `docker run --rm --platform linux/amd64 IMAGE uname -sm`;
-      - outcome: passed / blocked / failed.
+    Scopes:
+      Smoke   - tooling + cgroup preflight + pull + uname smoke container
+      Linux   - build ci/kiri/Dockerfile.linux-x86 and run the real engine
+                dispatcher `agent` stage inside the Linux x86_64 container
+                (repo + Linux wang binary bind-mounted)
+      Windows - build ci/kiri/Dockerfile.windows-x86, cross-compile
+                scripts/kiri/windows-smoke.wang with MinGW and execute the
+                PE32+ x86-64 binary under Wine inside the container
+      All     - preflight smoke + Linux + Windows
 
-    `blocked` means the host is known not to provide a prerequisite Kiri needs
-    (for example a read-only cgroup2 mount inside a sandbox VM). By default a
-    blocked probe exits 1 so CI cannot silently claim container verification;
-    pass -AllowBlocked to record the environment gap and exit 0.
+    -DryRun validates the static Dockerfiles/smoke source/wang binary and
+    records the exact planned docker commands without touching a container.
+    -AllowBlocked records a host prerequisite gap (for example read-only cgroup2)
+    as status=blocked and exits 0; strict default exits 1.
 
 .EXAMPLE
-    pwsh -NoProfile -File scripts/verify-kiri.ps1 -OutFile build/ci/kiri-verify.json
-.EXAMPLE
-    pwsh -NoProfile -File scripts/verify-kiri.ps1 -AllowBlocked -OutFile build/ci/kiri-verify.json
+    pwsh -NoProfile -File scripts/verify-kiri.ps1 -Scope All -DockerContext kiri -WangExe ./build/wang-linux-x64 -OutFile build/ci/kiri-verify.json
 #>
 param(
+    [ValidateSet('Smoke', 'Linux', 'Windows', 'All')]
+    [string]$Scope = 'Smoke',
     [string]$Image = 'ubuntu:22.04',
     [string]$DockerContext = '',
     [ValidateSet('auto', 'direct', 'sudo')]
     [string]$DockerMode = 'auto',
-    [switch]$AllowBlocked,
-    [string]$OutFile = 'build/ci/kiri-verify.json'
+    [string]$WangExe = '',
+    [string]$RepoDir = '',
+    [string]$OutFile = 'build/ci/kiri-verify.json',
+    [switch]$DryRun,
+    [switch]$AllowBlocked
 )
 
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $PSScriptRoot
+$root = if ($RepoDir) { (Resolve-Path -LiteralPath $RepoDir).Path } else { (Resolve-Path (Join-Path $PSScriptRoot '..')).Path }
 $out = if ([IO.Path]::IsPathRooted($OutFile)) { $OutFile } else { Join-Path $root $OutFile }
 $outDir = Split-Path -Parent $out
 if ($outDir -and !(Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
@@ -42,6 +48,7 @@ if ($outDir -and !(Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directo
 $checks = [System.Collections.Generic.List[object]]::new()
 $blockedReasons = [System.Collections.Generic.List[string]]::new()
 $failedReasons = [System.Collections.Generic.List[string]]::new()
+$commands = [System.Collections.Generic.List[object]]::new()
 
 function Add-Check([string]$Name, [bool]$Ok, [string]$Detail) {
     $checks.Add([ordered]@{ name = $Name; ok = $Ok; detail = $Detail })
@@ -51,16 +58,45 @@ function Add-Blocked([string]$Name, [string]$Detail) {
     $checks.Add([ordered]@{ name = $Name; ok = $false; blocked = $true; detail = $Detail })
     $script:blockedReasons.Add("${Name}: $Detail")
 }
-function Invoke-Capture([string]$Exe, [string[]]$Arguments) {
+function Add-Planned([string]$Exe, [string[]]$Arguments) {
+    $commands.Add([ordered]@{ exe = $Exe; args = @($Arguments) })
+}
+function Invoke-Capture([string]$Exe, [string[]]$Arguments, [int]$TimeoutMs = 0) {
     $global:LASTEXITCODE = 0
-    $text = (& $Exe @Arguments 2>&1 | Out-String).Trim()
-    $code = if ($null -eq $LASTEXITCODE) { 0 } else { $LASTEXITCODE }
-    return [pscustomobject]@{ ExitCode = $code; Text = $text }
+    if ($TimeoutMs -le 0) {
+        $text = (& $Exe @Arguments 2>&1 | Out-String).Trim()
+        $code = if ($null -eq $LASTEXITCODE) { 0 } else { $LASTEXITCODE }
+        return [pscustomobject]@{ ExitCode = $code; Text = $text }
+    }
+    $psi = [System.Diagnostics.ProcessStartInfo]::new($Exe)
+    foreach ($a in $Arguments) { $psi.ArgumentList.Add($a) }
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $stdout = $p.StandardOutput.ReadToEndAsync()
+    $stderr = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit($TimeoutMs)) {
+        try { $p.Kill($true) } catch { }
+        return [pscustomobject]@{ ExitCode = 124; Text = "timeout after ${TimeoutMs}ms" }
+    }
+    $p.WaitForExit()
+    return [pscustomobject]@{ ExitCode = $p.ExitCode; Text = (($stdout.Result + $stderr.Result).Trim()) }
+}
+
+$script:dockerPrefix = @()
+$script:ctxArgs = @()
+function Invoke-Docker([string[]]$DockerArgs, [int]$TimeoutMs = 0) {
+    $all = @($script:dockerPrefix | Select-Object -Skip 1) + $script:ctxArgs + $DockerArgs
+    Add-Planned -Exe $script:dockerPrefix[0] -Arguments $all
+    return Invoke-Capture -Exe $script:dockerPrefix[0] -Arguments $all -TimeoutMs $TimeoutMs
 }
 
 $result = [ordered]@{
     schema = 1
     tool = 'kiri'
+    scope = $Scope
+    dryRun = [bool]$DryRun
     status = 'failed'
     image = $Image
     host = [ordered]@{
@@ -72,49 +108,124 @@ $result = [ordered]@{
     }
     versions = [ordered]@{ kiri = ''; docker = '' }
     dockerMode = ''
+    wangExe = ''
     checks = @()
     blockedReasons = @()
     failedReasons = @()
+    commands = @()
     startedAt = (Get-Date).ToUniversalTime().ToString('o')
     finishedAt = ''
+}
+
+# ---- static manifest / image definitions ----
+$linuxDockerfile = Join-Path $root 'ci/kiri/Dockerfile.linux-x86'
+$winDockerfile = Join-Path $root 'ci/kiri/Dockerfile.windows-x86'
+$winSource = Join-Path $root 'scripts/kiri/windows-smoke.wang'
+Add-Check 'dockerfile-linux' (Test-Path -LiteralPath $linuxDockerfile) $linuxDockerfile
+Add-Check 'dockerfile-windows' (Test-Path -LiteralPath $winDockerfile) $winDockerfile
+Add-Check 'windows-smoke-source' (Test-Path -LiteralPath $winSource) $winSource
+
+if (-not $WangExe) {
+    if ($env:WANG_EXE) { $WangExe = $env:WANG_EXE }
+    elseif (Test-Path -LiteralPath '/home/user/Projects/wang/target/release/wang') { $WangExe = '/home/user/Projects/wang/target/release/wang' }
+}
+$wangResolved = ''
+if ($WangExe) {
+    if (Test-Path -LiteralPath $WangExe -PathType Leaf) { $wangResolved = (Resolve-Path -LiteralPath $WangExe).Path }
+    else { $WangExe = '' }
+}
+if (-not $wangResolved) {
+    $wc = Get-Command wang -ErrorAction SilentlyContinue
+    if ($wc) { $wangResolved = $wc.Path }
+}
+$result.wangExe = $wangResolved
+if ($Scope -in @('Linux', 'Windows', 'All')) {
+    Add-Check 'wang-linux-binary' ([bool]$wangResolved) $(if ($wangResolved) { $wangResolved } else { 'set -WangExe or WANG_EXE to a Linux x86_64 wang CLI' })
+}
+
+# Build the planned container commands (used by both -DryRun and real runs).
+$plan = [ordered]@{ linux = $null; windows = $null }
+if ($wangResolved) {
+    $wangDir = Split-Path -Parent $wangResolved
+    $wangName = Split-Path -Leaf $wangResolved
+    $baseMounts = @(
+        '--mount', "type=bind,source=$root,target=/work",
+        '--mount', "type=bind,source=$wangDir,target=/opt/wang,readonly"
+    )
+    $innerLinux = "uname -sm; export WANG_EXE='/opt/wang/$wangName'; export PATH='/opt/wang:/usr/local/bin:/usr/bin:/bin'; pwsh -NoProfile -File ci/blackengine-ci.ps1 run -Stage agent -OutDir build/ci/kiri-linux-x86"
+    $linuxRunArgs = @('run', '--rm', '--platform', 'linux/amd64', '-w', '/work') + $baseMounts + @('blackengine-kiri-linux:local', 'sh', '-lc', $innerLinux)
+    $plan.linux = [ordered]@{
+        dockerfile = 'ci/kiri/Dockerfile.linux-x86'
+        context = 'ci/kiri'
+        image = 'blackengine-kiri-linux:local'
+        build = @('build', '--platform', 'linux/amd64', '--load', '-f', $linuxDockerfile, '-t', 'blackengine-kiri-linux:local', (Join-Path $root 'ci/kiri'))
+        run = $linuxRunArgs
+        expect = 'Linux x86_64 + agent stage rc=0'
+    }
+    $innerWin = "set -e; export TARGET_CC=x86_64-w64-mingw32-gcc; export PATH='/opt/wang:/usr/local/bin:/usr/bin:/bin'; mkdir -p build/ci/kiri-windows-x86; /opt/wang/$wangName build-bin scripts/kiri/windows-smoke.wang --target x86_64-pc-windows-msvc --no-plugins -o build/ci/kiri-windows-x86; EXE=`$(find build/ci/kiri-windows-x86 -name '*.exe' | head -1); test -n `"`$EXE`"; file `"`$EXE`"; WINE=`$(command -v wine64 || command -v wine); command -v `"`$WINE`" || true; export WINEDEBUG=-all WINEPREFIX=/tmp/wine WINEARCH=win64; `"`$WINE`" `"`$EXE`""
+    $winRunArgs = @('run', '--rm', '--platform', 'linux/amd64', '-w', '/work') + $baseMounts + @('blackengine-kiri-windows:local', 'sh', '-lc', $innerWin)
+    $plan.windows = [ordered]@{
+        dockerfile = 'ci/kiri/Dockerfile.windows-x86'
+        context = 'ci/kiri'
+        image = 'blackengine-kiri-windows:local'
+        build = @('build', '--platform', 'linux/amd64', '--load', '-f', $winDockerfile, '-t', 'blackengine-kiri-windows:local', (Join-Path $root 'ci/kiri'))
+        run = $winRunArgs
+        expect = 'PE32+ x86-64 + kiri-wine-ok total = 45'
+    }
+} else {
+    $plan.linux = [ordered]@{ dockerfile = 'ci/kiri/Dockerfile.linux-x86'; context = 'ci/kiri'; image = 'blackengine-kiri-linux:local'; expect = 'Linux x86_64 + agent stage rc=0' }
+    $plan.windows = [ordered]@{ dockerfile = 'ci/kiri/Dockerfile.windows-x86'; context = 'ci/kiri'; image = 'blackengine-kiri-windows:local'; expect = 'PE32+ x86-64 + kiri-wine-ok total = 45' }
+}
+
+if ($DryRun) {
+    $result.status = if ($failedReasons.Count -eq 0) { 'passed' } else { 'failed' }
+    $result.checks = @($checks)
+    $result.failedReasons = @($failedReasons)
+    $result.commands = @($commands)
+    $result.finishedAt = (Get-Date).ToUniversalTime().ToString('o')
+    $json = $result | ConvertTo-Json -Depth 10
+    Set-Content -LiteralPath $out -Value $json -Encoding utf8NoBOM
+    Write-Host "[kiri] dry-run status=$($result.status) scope=$Scope -> $out"
+    foreach ($f in $failedReasons) { Write-Host "[kiri] FAILED $f" }
+    if ($result.status -eq 'passed') { exit 0 } else { exit 1 }
 }
 
 # ---- tooling ----
 $kiriCmd = Get-Command kiri -ErrorAction SilentlyContinue
 if ($kiriCmd) {
-    $r = Invoke-Capture $kiriCmd.Path @('--version')
+    $r = Invoke-Capture -Exe $kiriCmd.Path -Arguments @('--version')
     $result.versions.kiri = $r.Text
     Add-Check 'kiri-cli' ($r.ExitCode -eq 0 -and $r.Text -match 'kiri') $r.Text
 } else {
-    Add-Check 'kiri-cli' $false 'kiri binary not found in PATH'
+    Add-Blocked 'kiri-cli' 'kiri binary not found in PATH'
 }
 
 $dockerCmd = Get-Command docker -ErrorAction SilentlyContinue
 $dockerExe = if ($dockerCmd) { $dockerCmd.Path } else { '' }
-$dockerPrefix = @()
 if (-not $dockerExe) {
-    Add-Check 'docker-cli' $false 'docker client not found in PATH'
+    Add-Blocked 'docker-cli' 'docker client not found in PATH'
 } else {
-    $ctxArgs = @()
-    if ($DockerContext) { $ctxArgs = @('--context', $DockerContext) }
+    if ($DockerContext) { $script:ctxArgs = @('--context', $DockerContext) }
     $modes = @(switch ($DockerMode) {
         'direct' { 'direct' }
         'sudo' { 'sudo' }
         default { 'direct', 'sudo' }
     })
     $serverText = ''
+    $selected = $false
     foreach ($mode in $modes) {
         $prefix = @(if ($mode -eq 'sudo') { 'sudo', '-n', $dockerExe } else { $dockerExe })
-        $r = Invoke-Capture -Exe $prefix[0] -Arguments (@($prefix | Select-Object -Skip 1) + $ctxArgs + @('version', '--format', '{{.Server.Version}}'))
+        $all = @($prefix | Select-Object -Skip 1) + $script:ctxArgs + @('version', '--format', '{{.Server.Version}}')
+        $r = Invoke-Capture -Exe $prefix[0] -Arguments $all
+        $serverText = $r.Text
         if ($r.ExitCode -eq 0) {
-            $dockerPrefix = $prefix
+            $script:dockerPrefix = $prefix
             $result.dockerMode = $mode
-            $serverText = $r.Text
+            $selected = $true
             break
         }
-        $serverText = $r.Text
     }
-    if ($dockerPrefix.Count -eq 0) {
+    if (-not $selected) {
         Add-Blocked 'docker-daemon' "docker client cannot reach a daemon: $serverText"
     } else {
         $result.versions.docker = $serverText
@@ -122,58 +233,96 @@ if (-not $dockerExe) {
     }
 }
 
-# ---- host prerequisite: writable cgroup2 (Linux host engine) ----
-$cgroupLine = ''
+# ---- host prerequisite: writable cgroup2 on Linux host engines ----
+$cgroupRo = $false
 if ($IsLinux) {
     $cgroupLine = @(Get-Content -LiteralPath '/proc/mounts' -ErrorAction SilentlyContinue | Where-Object {
         $cols = $_ -split '\s+'
         $cols.Count -ge 4 -and $cols[1] -eq '/sys/fs/cgroup' -and $cols[2] -eq 'cgroup2'
     } | Select-Object -First 1)
-} else {
-    $cgroupLine = 'not-linux'
-}
-$cgroupRo = $false
-if ($IsLinux) {
     if (-not $cgroupLine) {
         $cgroupRo = $true
-        Add-Blocked 'cgroup2' 'no cgroup2 mount at /sys/fs/cgroup (Kiri on Linux needs writable cgroup2)'
+        Add-Blocked 'cgroup2' 'no cgroup2 mount at /sys/fs/cgroup (Kiri Linux engine needs writable cgroup2)'
     } else {
         $opts = (($cgroupLine -split '\s+')[3] -split ',')
         $cgroupRo = $opts -contains 'ro'
         if ($cgroupRo) {
-            Add-Blocked 'cgroup2' "/sys/fs/cgroup mounted read-only ($($opts -join ',')); Kiri Linux engine needs writable cgroup2 (container start fails ENOENT at cgroup open)"
+            Add-Blocked 'cgroup2' "/sys/fs/cgroup mounted read-only ($($opts -join ',')); Kiri Linux engine needs writable cgroup2"
         } else {
             Add-Check 'cgroup2' $true '/sys/fs/cgroup cgroup2 is rw'
         }
     }
 } else {
-    Add-Check 'cgroup2' $true 'not applicable outside Linux host engine'
+    Add-Check 'cgroup2' $true 'not applicable (macOS/Windows host VM engine)'
 }
 
-# ---- runtime smoke (only when prerequisites look usable) ----
-if ($dockerPrefix.Count -gt 0 -and -not $cgroupRo) {
-    $ctxArgs = @()
-    if ($DockerContext) { $ctxArgs = @('--context', $DockerContext) }
-    $pull = Invoke-Capture -Exe $dockerPrefix[0] -Arguments (@($dockerPrefix | Select-Object -Skip 1) + $ctxArgs + @('pull', $Image))
+# ---- runtime smoke + scope verification ----
+if ($script:dockerPrefix.Count -gt 0 -and -not $cgroupRo) {
+    $pull = Invoke-Docker -DockerArgs @('pull', $Image) -TimeoutMs 180000
     Add-Check 'pull' ($pull.ExitCode -eq 0) $pull.Text
     if ($pull.ExitCode -eq 0) {
-        $run = Invoke-Capture -Exe $dockerPrefix[0] -Arguments (@($dockerPrefix | Select-Object -Skip 1) + $ctxArgs + @('run', '--rm', '--platform', 'linux/amd64', $Image, 'uname', '-sm'))
+        $run = Invoke-Docker -DockerArgs @('run', '--rm', '--platform', 'linux/amd64', $Image, 'uname', '-sm') -TimeoutMs 120000
         $ok = $run.ExitCode -eq 0 -and $run.Text -match 'Linux\s+x86_64'
         if ($ok) {
             Add-Check 'run-linux-amd64' $true $run.Text
         } elseif ($run.Text -match 'Invalid argument \(os error 22\)' -or $run.Text -match 'Read-only file system|No such file or directory \(os error 2\)') {
-            Add-Blocked 'run-linux-amd64' "container start failed in this sandbox: $($run.Text)"
+            Add-Blocked 'run-linux-amd64' "container start failed in this host: $($run.Text)"
         } else {
             Add-Check 'run-linux-amd64' $false $run.Text
         }
     }
+
+    $runLinux = $Scope -in @('Linux', 'All')
+    $runWindows = $Scope -in @('Windows', 'All')
+    if ($runLinux -and $failedReasons.Count -eq 0 -and $blockedReasons.Count -eq 0) {
+        if ($plan.linux -and $plan.linux.build) {
+            $b = Invoke-Docker -DockerArgs $plan.linux.build -TimeoutMs 600000
+            Add-Check 'linux-image-build' ($b.ExitCode -eq 0) ($b.Text.Substring(0, [Math]::Min(600, $b.Text.Length)))
+            if ($b.ExitCode -eq 0) {
+                $rr = Invoke-Docker -DockerArgs $plan.linux.run -TimeoutMs 300000
+                $outText = $rr.Text
+                $ok = $rr.ExitCode -eq 0 -and $outText -match 'Linux\s+x86_64'
+                if ($ok) {
+                    $reportPath = Join-Path $root 'build/ci/kiri-linux-x86/ci-report-agent.json'
+                    if (Test-Path -LiteralPath $reportPath) {
+                        try {
+                            $rep = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
+                            if ($rep.status -and $rep.status -ne 'succeeded') { $ok = $false }
+                        } catch { $ok = $false; $outText = $outText + "`n(report parse failed)" }
+                    }
+                }
+                if ($ok) { Add-Check 'linux-x86-agent-stage' $true ($outText.Substring(0, [Math]::Min(1500, $outText.Length))) }
+                elseif ($rr.Text -match 'Invalid argument \(os error 22\)') { Add-Blocked 'linux-x86-agent-stage' "container start failed: $($rr.Text)" }
+                else { Add-Check 'linux-x86-agent-stage' $false ($outText.Substring(0, [Math]::Min(1500, $outText.Length))) }
+            }
+        } else {
+            Add-Check 'linux-x86-agent-stage' $false 'Linux container plan unavailable (missing Wang binary)'
+        }
+    }
+    if ($runWindows -and $failedReasons.Count -eq 0 -and $blockedReasons.Count -eq 0) {
+        if ($plan.windows -and $plan.windows.build) {
+            $b = Invoke-Docker -DockerArgs $plan.windows.build -TimeoutMs 900000
+            Add-Check 'windows-image-build' ($b.ExitCode -eq 0) ($b.Text.Substring(0, [Math]::Min(600, $b.Text.Length)))
+            if ($b.ExitCode -eq 0) {
+                $rr = Invoke-Docker -DockerArgs $plan.windows.run -TimeoutMs 300000
+                $outText = $rr.Text
+                $ok = $rr.ExitCode -eq 0 -and $outText -match 'PE32\+ executable' -and $outText -match 'kiri-wine-ok total = 45'
+                if ($ok) { Add-Check 'windows-x86-mingw-wine' $true ($outText.Substring(0, [Math]::Min(1500, $outText.Length))) }
+                elseif ($rr.Text -match 'Invalid argument \(os error 22\)') { Add-Blocked 'windows-x86-mingw-wine' "container start failed: $($rr.Text)" }
+                else { Add-Check 'windows-x86-mingw-wine' $false ($outText.Substring(0, [Math]::Min(1500, $outText.Length))) }
+            }
+        } else {
+            Add-Check 'windows-x86-mingw-wine' $false 'Windows container plan unavailable (missing Wang binary)'
+        }
+    }
 } else {
-    Add-Blocked 'runtime-skipped' 'container smoke not attempted: prerequisites missing/blocked'
+    Add-Blocked 'runtime-skipped' 'container verification not attempted: prerequisites missing/blocked'
 }
 
 $result.checks = @($checks)
 $result.blockedReasons = @($blockedReasons)
 $result.failedReasons = @($failedReasons)
+$result.commands = @($commands)
 if ($blockedReasons.Count -gt 0 -and $failedReasons.Count -eq 0) {
     $result.status = 'blocked'
 } elseif ($failedReasons.Count -gt 0) {
@@ -182,9 +331,9 @@ if ($blockedReasons.Count -gt 0 -and $failedReasons.Count -eq 0) {
     $result.status = 'passed'
 }
 $result.finishedAt = (Get-Date).ToUniversalTime().ToString('o')
-$json = $result | ConvertTo-Json -Depth 8
+$json = $result | ConvertTo-Json -Depth 10
 Set-Content -LiteralPath $out -Value $json -Encoding utf8NoBOM
-Write-Host "[kiri] status=$($result.status) mode=$($result.dockerMode) -> $out"
+Write-Host "[kiri] status=$($result.status) scope=$Scope mode=$($result.dockerMode) -> $out"
 foreach ($b in $blockedReasons) { Write-Host "[kiri] BLOCKED $b" }
 foreach ($f in $failedReasons) { Write-Host "[kiri] FAILED $f" }
 if ($result.status -eq 'passed') { exit 0 }
