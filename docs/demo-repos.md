@@ -1,0 +1,59 @@
+# 演示仓库拉取与平台验证
+
+`tools/demo-repos.ps1` 统一克隆/更新 `neko233-com` 下的公开 BlackEngine demo 仓库，按仓库类型执行源码检查，并把单工程多平台演示导出到抖音/微信小游戏、Android 与 iOS 源包。默认根目录是 BlackEngine 的父目录（与本机 `../wang`、`../BlackEngine` 同级）。
+
+## 演示仓库
+
+| 仓库 | 类型 | 用途/平台 |
+| --- | --- | --- |
+| `BlackEngine-Demo2D` | 纯 Wang | 确定性 2D cel 渲染离线软件光栅演示 |
+| `BlackEngine-Demo3D` | 纯 Wang | 确定性 3D 二次元渲染离线软件光栅演示 |
+| `BlackEngine-demo-NetSync` | 纯 Wang | 固定 tick、本地服务端模型的联机同步演示 |
+| `BlackEngine-demo-MiniGame-WX` | 纯 Wang | 历史微信小游戏打包演示 |
+| `BlackEngine-demo-ios` | BlackEngine 工程 | **单工程多平台**：同一项目导出微信小游戏、抖音小游戏、Android APK/AAB、iOS 源码包 |
+
+`BlackEngine-demo-ios` 使用 `demo2d` gameplay 工程（`src/gameplay.wang` + `assets/main.scene`，竖屏 750x1624）；不再为 iOS 单独复制一份工程。iOS 导出结果是 `BlackEngine-iOS.zip` 源码包（AOT 单元 + Swift UIScene + Metal + XcodeGen 描述），不是 IPA，真机编译/签名/运行需在 Xcode 环境另行验收。
+
+## 命令
+
+在 BlackEngine 根目录执行：
+
+```powershell
+# 列出仓库与本机是否已拉取
+pwsh -NoProfile -File tools/demo-repos.ps1 -Action List
+
+# 克隆缺失仓库 / 对已有仓库 git pull --ff-only（默认动作）
+pwsh -NoProfile -File tools/demo-repos.ps1 -Action Pull
+
+# 只同步某一个或多个仓库
+pwsh -NoProfile -File tools/demo-repos.ps1 -Action Pull -Repos BlackEngine-demo-ios
+
+# 源码检查；加 -Test 跑各纯 Wang 仓库的 tests/*.test.wang
+pwsh -NoProfile -File tools/demo-repos.ps1 -Action Check -Test
+pwsh -NoProfile -File tools/demo-repos.ps1 -Action Check -Test -Native
+
+# 单工程导出四端（默认全部平台，也可 -Platforms wechat,douyin,android,ios）
+pwsh -NoProfile -File tools/demo-repos.ps1 -Action Export -Repos BlackEngine-demo-ios
+```
+
+### 参数
+
+| 参数 | 说明 |
+| --- | --- |
+| `-Action` | `List` / `Pull`（默认）/ `Check` / `Export` |
+| `-Root` | demo 仓库父目录，默认 BlackEngine 的父目录 |
+| `-Repos` | 仓库名白名单，例如 `BlackEngine-demo-ios`；未知名称直接报错 |
+| `-Platforms` | `Export` 用，`wechat,douyin,android,ios` 的子集 |
+| `-Wang` | Wang CLI 路径；默认 `WANG_EXE`、`../wang/target/release|debug/wang`、`PATH` |
+| `-Test` | `Check` 时额外运行各纯 Wang 仓库测试 |
+| `-Native` | 配合 `-Test` 使用 `--native` |
+
+> 说明：历史纯 Wang 仓库（Demo2D/Demo3D/NetSync/MiniGame-WX）保留旧版 Wang 语法快照，使用当前编译器执行 `Action Check` 会报语法错误，直到各自迁移；四端平台验证以 `BlackEngine-demo-ios` 为准。
+
+### 行为与产物
+
+- `Pull`：缺失则 `git clone`，已存在则 `git pull --ff-only --prune`；目录存在但不是 Git 仓库时直接报错，不覆盖用户文件。
+- `Check`：纯 Wang 仓库跑 `wang check src/main.wang`；`BlackEngine-demo-ios` 走 `tools/templates.ps1 -Action Check -Project`，校验工程清单、资源图和 `src/main.wang` + `src/gameplay.wang`。
+- `Export`：每个平台输出到 demo 仓库的 `build/export/<platform>-<时间戳>/`，逐项汇报 `SizeMB` 与输出路径，任一平台失败则汇总后以非零退出。
+- 小游戏导出走 `tools/mini-game.ps1`；Android/iOS 走 `tools/player.ps1`，默认 `dist/projects/<applicationId>/<target>/`。平台工具需要 `pwsh 7.5+`、Wang CLI、Node 22+；小游戏还需要 Emscripten，Android 需要 NDK/JDK/SDK。
+- 导出只生成本地包，不登录、不上传、不提交商店；小游戏 IDE、Android 模拟器/真机、iOS Xcode 归档与真机必须分别验收。未配置 AppID 时小游戏导出为 `localOnly`，不要向仓库写入密钥或令牌。
