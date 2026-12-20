@@ -1,12 +1,15 @@
 // BlackEngine — SRP-style programmable build Pipeline (pure Wang).
 //
-// Scope: deterministic orchestration only. Processors record and estimate
-// artifacts in memory; real compression, signing and platform SDK calls are
-// NOT performed ([planned] / [blocked]). No wall clock, no random source,
-// no global mutable state: every result is passed through arguments/returns.
-// Public API PascalCase so a build script reads like Unity SRP script code.
+// Scope: deterministic orchestration. `copy` reads/writes real files on live
+// runs; `compress` wraps artifact payloads in a real raw LZ4 (wang-lz4)
+// `BE-LZ4-1` envelope; `strip` is an explicit [blocked] refusal (no PE/ELF
+// format writer in this lane). Signing / web-wasm / platform SDK calls remain
+// [planned] / [blocked]. No wall clock, no random source, no global mutable
+// state: every result is passed through arguments/returns. Public API
+// PascalCase so a build script reads like Unity SRP script code.
 
 import fs;
+import "../../packages/wang-lz4/src/lib.wang" as lz4;
 
 @Version("1")
 
@@ -50,6 +53,8 @@ pub class Artifact {
     bytes: int64;
     producer: string;
     note: string;
+    raw: bytes;   // original payload carried in memory (copy/manifest); empty in dry-run
+    packed: bytes; // BE-LZ4-1 envelope after compress; empty until compressed
 }
 
 pub class BuildReport {
@@ -208,7 +213,8 @@ fn SrpHash(s: string) -> int64 {
     return v % 1000003;
 }
 
-/// Synthetic byte estimate. Real file sizes/codec output are [planned].
+/// Synthetic byte estimate used only in dry-run (no disk access); live copy
+/// records real file length and live compress records real envelope length.
 fn SrpByteEstimate(name: string, platform: string) -> int64 {
     let base = 4096 + name.Len() * 64;
     return base + SrpHash(name + "|" + platform) % 4096;
@@ -220,6 +226,21 @@ fn SrpBaseName(path: string) -> string {
     return parts.Get((parts.Len() - 1) as int32);
 }
 
+/// Lexical parent of `path`; "." when there is no directory component.
+fn SrpDirName(path: string) -> string {
+    let s = path.Replace("\\", "/");
+    let parts = s.Split("/");
+    if (parts.Len() <= 1) { return "."; }
+    var out = "";
+    var i: int64 = 0;
+    while (i < parts.Len() - 1) {
+        if (i > 0) { out = out + "/"; }
+        out = out + parts.Get(i as int32);
+        i += 1;
+    }
+    return out;
+}
+
 fn SrpTotalBytes(xs: List<Artifact>) -> int64 {
     var total: int64 = 0;
     var i: int64 = 0;
@@ -228,6 +249,95 @@ fn SrpTotalBytes(xs: List<Artifact>) -> int64 {
         i += 1;
     }
     return total;
+}
+
+// ---- BE-LZ4-1 deterministic envelope ---------------------------------------
+//
+// Layout (ASCII text header, fixed order, no wall clock / no random):
+//   "BE-LZ4-1\n" + <origLen decimal> + "\n" + <packedLen decimal> + "\n" +
+//   <raw LZ4 block bytes>
+// The payload round-trips through wang-lz4; origLen guards the decoder cap.
+
+pub class SrpLz4Result {
+    ok: bool;
+    bytes: bytes;
+    error_at: int64;
+    orig_len: int64;
+    packed_len: int64;
+}
+
+fn SrpLz4Fail(at: int64) -> SrpLz4Result {
+    return new SrpLz4Result { ok: false, bytes: Bytes.New(0), error_at: at, orig_len: 0, packed_len: 0 };
+}
+
+fn SrpBytesFromText(text: string) -> bytes {
+    return Bytes.FromString(text);
+}
+
+fn SrpAppendBytes(dst: bytes, dst_len: int64, src: bytes, offset: int64) -> int64 {
+    var i: int64 = 0;
+    while (i < src.Len()) {
+        dst[(offset + i) as int32] = src.Get(i as int32);
+        i += 1;
+    }
+    return dst_len + src.Len();
+}
+
+/// Wrap a raw payload in the BE-LZ4-1 envelope. Empty payload is rejected by
+/// the caller; Compress itself keeps an empty raw block.
+pub fn SrpLz4Wrap(raw: bytes) -> bytes {
+    let packed = lz4.Compress(raw);
+    let header = "BE-LZ4-1\n" + SrpIntText(raw.Len()) + "\n" + SrpIntText(packed.Len()) + "\n";
+    let hb = SrpBytesFromText(header);
+    let out = Bytes.New(hb.Len() + packed.Len());
+    SrpAppendBytes(out, 0, hb, 0);
+    SrpAppendBytes(out, hb.Len(), packed, hb.Len());
+    return out;
+}
+
+fn SrpParseDec(data: bytes, start: int64, end: int64) -> int64 {
+    var v: int64 = 0;
+    var i = start;
+    while (i < end) {
+        let c = data.Get(i as int32);
+        if (c < 48 || c > 57) { return -1; }
+        v = v * 10 + (c - 48);
+        i += 1;
+    }
+    return v;
+}
+
+/// Unwrap and verify a BE-LZ4-1 envelope; decompresses back to the original.
+pub fn SrpLz4Unwrap(env: bytes) -> SrpLz4Result {
+    let n = env.Len();
+    let magic = SrpBytesFromText("BE-LZ4-1");
+    if (n < magic.Len()) { return SrpLz4Fail(0); }
+    var m: int64 = 0;
+    while (m < magic.Len()) {
+        if (env.Get(m as int32) != magic.Get(m as int32)) { return SrpLz4Fail(m); }
+        m += 1;
+    }
+    // locate the three header newlines
+    var nl1: int64 = -1;
+    var nl2: int64 = -1;
+    var nl3: int64 = -1;
+    var i: int64 = magic.Len();
+    while (i < n && nl3 < 0) {
+        if (env.Get(i as int32) == 10) {
+            if (nl1 < 0) { nl1 = i; } else if (nl2 < 0) { nl2 = i; } else { nl3 = i; }
+        }
+        i += 1;
+    }
+    if (nl1 < 0 || nl2 < 0 || nl3 < 0) { return SrpLz4Fail(n); }
+    let origLen = SrpParseDec(env, nl1 + 1, nl2);
+    let packedLen = SrpParseDec(env, nl2 + 1, nl3);
+    if (origLen < 0 || packedLen < 0) { return SrpLz4Fail(nl2); }
+    if (nl3 + 1 + packedLen != n) { return SrpLz4Fail(nl3); }
+    let payload = env.Slice((nl3 + 1) as int32, n as int32);
+    let decoded = lz4.Decompress(payload, origLen);
+    if (decoded.Ok == false) { return SrpLz4Fail(decoded.ErrorAt); }
+    if (decoded.Bytes.Len() != origLen) { return SrpLz4Fail(nl3); }
+    return new SrpLz4Result { ok: true, bytes: decoded.Bytes, error_at: -1, orig_len: origLen, packed_len: packedLen };
 }
 
 // ---- construction -----------------------------------------------------------
@@ -331,31 +441,31 @@ pub fn SrpCapability(platform: string) -> PlatformCapability {
         cap.known = true;
         cap.can_copy = true;
         cap.can_compress = true;
-        cap.can_strip = true;
+        cap.can_strip = false;
         cap.can_prune = true;
         cap.can_rename = true;
         cap.can_manifest = true;
         cap.can_package = true;
-        cap.note = "windows x64 native package; real Authenticode signing [planned]";
+        cap.note = "windows x64 native package; Authenticode signing [planned]; PE symbol/debug strip [blocked]";
         return cap;
     }
     if (platform == "linux") {
         cap.known = true;
         cap.can_copy = true;
         cap.can_compress = true;
-        cap.can_strip = true;
+        cap.can_strip = false;
         cap.can_prune = true;
         cap.can_rename = true;
         cap.can_manifest = true;
         cap.can_package = true;
-        cap.note = "linux x64 native package; real signing [planned]";
+        cap.note = "linux x64 native package; signing [planned]; ELF symbol/debug strip [blocked]";
         return cap;
     }
     if (platform == "android") {
         cap.known = true;
         cap.can_copy = true;
         cap.can_compress = true;
-        cap.can_strip = true;
+        cap.can_strip = false;
         cap.can_prune = true;
         cap.can_rename = true;
         cap.can_manifest = true;
@@ -366,7 +476,7 @@ pub fn SrpCapability(platform: string) -> PlatformCapability {
         cap.known = true;
         cap.can_copy = true;
         cap.can_compress = true;
-        cap.can_strip = true;
+        cap.can_strip = false;
         cap.can_prune = true;
         cap.can_rename = true;
         cap.can_manifest = true;
@@ -377,7 +487,7 @@ pub fn SrpCapability(platform: string) -> PlatformCapability {
         cap.known = true;
         cap.can_copy = true;
         cap.can_compress = true;
-        cap.can_strip = true;
+        cap.can_strip = false;
         cap.can_prune = true;
         cap.can_rename = true;
         cap.can_manifest = true;
@@ -508,6 +618,9 @@ fn SrpResultNew(step: BuildStep, before: int64) -> StepResult {
     };
 }
 
+/// Largest payload this lane will read into memory on a live copy.
+let SRP_MAX_INPUT_BYTES: int64 = 1048576;
+
 fn SrpProcCopy(step: BuildStep, ctx: BuildContext, artifacts: List<Artifact>, before: int64) -> StepResult {
     var r = SrpResultNew(step, before);
     let src = SrpParamGet(step, "src");
@@ -516,33 +629,105 @@ fn SrpProcCopy(step: BuildStep, ctx: BuildContext, artifacts: List<Artifact>, be
         r.note = "srp: step `" + step.id + "` (copy) missing required param `src`";
         return r;
     }
-    var name = SrpParamGet(step, "dst");
-    if (name.Len() == 0) { name = SrpBaseName(src); }
+    let baseDir = SrpDirName(ctx.input);
+    let srcVp = fs.virtual_path(src);
+    if (srcVp.ok == false) {
+        r.status = "failed";
+        r.note = "srp: step `" + step.id + "` (copy) invalid source path `" + src + "`: " + srcVp.code;
+        return r;
+    }
+    let dstParam = SrpParamGet(step, "dst");
+    var dstName = dstParam;
+    if (dstName.Len() == 0) { dstName = SrpBaseName(srcVp.value); }
+    let dstVp = fs.virtual_path(dstName);
+    if (dstVp.ok == false) {
+        r.status = "failed";
+        r.note = "srp: step `" + step.id + "` (copy) invalid destination name `" + dstName + "`: " + dstVp.code;
+        return r;
+    }
+    if (ctx.dry_run) {
+        // dry-run: no disk read, no disk write; deterministic in-memory estimate.
+        artifacts.Push(new Artifact {
+            name: dstVp.value,
+            bytes: SrpByteEstimate(dstVp.value, ctx.platform),
+            producer: step.id,
+            note: "[dry-run] source not read; deterministic estimate",
+            raw: Bytes.New(0),
+            packed: Bytes.New(0),
+        });
+        r.note = "copy " + src + " -> " + dstVp.value + " (dry-run, no disk access)";
+        return r;
+    }
+    let srcPath = fs.join(baseDir, srcVp.value);
+    if (fs.exists(srcPath) == false) {
+        r.status = "failed";
+        r.note = "srp: step `" + step.id + "` (copy) source file not found: " + srcPath;
+        return r;
+    }
+    let meta = fs.stat(srcPath, true);
+    if (Json.AsBool(Json.Get(meta, "is_dir"))) {
+        r.status = "failed";
+        r.note = "srp: step `" + step.id + "` (copy) source is a directory, not a file: " + srcPath;
+        return r;
+    }
+    let data = fs.read_byte_buf(srcPath);
+    if (data.Len() == 0) {
+        r.status = "failed";
+        r.note = "srp: step `" + step.id + "` (copy) source file is empty: " + srcPath;
+        return r;
+    }
+    if (data.Len() > SRP_MAX_INPUT_BYTES) {
+        r.status = "failed";
+        r.note = "srp: step `" + step.id + "` (copy) source exceeds " + ToString(SRP_MAX_INPUT_BYTES) + " byte limit: " + srcPath;
+        return r;
+    }
     artifacts.Push(new Artifact {
-        name: name,
-        bytes: SrpByteEstimate(name, ctx.platform),
+        name: dstVp.value,
+        bytes: data.Len(),
         producer: step.id,
-        note: "[planned] copy recorded in memory; no file read",
+        note: "[live] copied real bytes",
+        raw: data,
+        packed: Bytes.New(0),
     });
-    r.note = "copy " + src + " -> " + name + " (in memory)";
+    r.note = "copy " + srcPath + " -> " + dstVp.value + " (" + ToString(data.Len()) + " bytes)";
     return r;
 }
 
-fn SrpProcCompress(step: BuildStep, artifacts: List<Artifact>, before: int64) -> StepResult {
+fn SrpProcCompress(step: BuildStep, ctx: BuildContext, artifacts: List<Artifact>, before: int64) -> StepResult {
     var r = SrpResultNew(step, before);
     if (artifacts.Len() == 0) {
         r.status = "failed";
         r.note = "srp: step `" + step.id + "` (compress) has no artifacts";
         return r;
     }
+    var produced: int64 = 0;
     var i: int64 = 0;
     while (i < artifacts.Len()) {
         let a = artifacts.Get(i as int32);
-        a.bytes = (a.bytes * 3) / 4;
-        a.note = a.note + ",[planned] compressed 3/4 (no real codec)";
+        if (a.producer == "input") { i += 1; continue; } // seed input is not a build product
+        if (ctx.dry_run) {
+            a.bytes = SrpByteEstimate(a.name, ctx.platform);
+            a.note = a.note + ",[dry-run] payload not read; deterministic estimate";
+        } else {
+            if (a.raw.Len() == 0) {
+                r.status = "failed";
+                r.note = "srp: step `" + step.id + "` (compress) artifact `" + a.name + "` has no payload to compress";
+                return r;
+            }
+            let env = SrpLz4Wrap(a.raw);
+            a.packed = env;
+            a.bytes = env.Len();
+            a.note = a.note + ",[live] BE-LZ4-1 envelope (" + ToString(a.raw.Len()) + " -> " + ToString(env.Len()) + " bytes)";
+        }
+        produced += 1;
         i += 1;
     }
-    r.note = "compression estimate applied to " + ToString(artifacts.Len()) + " artifact(s)";
+    if (produced == 0) {
+        r.status = "failed";
+        r.note = "srp: step `" + step.id + "` (compress) has no producible artifacts";
+        return r;
+    }
+    r.note = "compressed " + ToString(produced) + " artifact(s) with BE-LZ4-1";
     return r;
 }
 
@@ -553,14 +738,10 @@ fn SrpProcStrip(step: BuildStep, artifacts: List<Artifact>, before: int64) -> St
         r.note = "srp: step `" + step.id + "` (strip) has no artifacts";
         return r;
     }
-    var i: int64 = 0;
-    while (i < artifacts.Len()) {
-        let a = artifacts.Get(i as int32);
-        a.bytes = (a.bytes * 9) / 10;
-        a.note = a.note + ",[planned] symbol strip 9/10";
-        i += 1;
-    }
-    r.note = "strip estimate applied to " + ToString(artifacts.Len()) + " artifact(s)";
+    // [blocked]: this lane has no PE/ELF format-aware symbol/debug writer.
+    // Refuse explicitly instead of shrinking a fabricated byte ratio.
+    r.status = "failed";
+    r.note = "[blocked] srp: step `" + step.id + "` (strip) not implemented: no PE/ELF symbol/debug strip writer in this lane";
     return r;
 }
 
@@ -627,14 +808,23 @@ fn SrpProcManifest(step: BuildStep, ctx: BuildContext, artifacts: List<Artifact>
     var r = SrpResultNew(step, before);
     var name = SrpParamGet(step, "name");
     if (name.Len() == 0) { name = "build.srp-manifest.txt"; }
+    let nameVp = fs.virtual_path(name);
+    if (nameVp.ok == false) {
+        r.status = "failed";
+        r.note = "srp: step `" + step.id + "` (manifest) invalid name `" + name + "`: " + nameVp.code;
+        return r;
+    }
     let text = SrpArtifactsText(ctx, artifacts);
+    let raw = text.AsBytes();
     artifacts.Push(new Artifact {
-        name: name,
-        bytes: text.Len(),
+        name: nameVp.value,
+        bytes: raw.Len(),
         producer: step.id,
-        note: "[planned] manifest text generated in memory",
+        note: "[live] manifest text generated in memory",
+        raw: raw,
+        packed: Bytes.New(0),
     });
-    r.note = "manifest `" + name + "` generated (" + ToString(text.Len()) + " chars)";
+    r.note = "manifest `" + nameVp.value + "` generated (" + ToString(raw.Len()) + " bytes)";
     return r;
 }
 
@@ -652,6 +842,8 @@ fn SrpProcSign(step: BuildStep, ctx: BuildContext, cap: PlatformCapability, arti
         bytes: 256,
         producer: step.id,
         note: "[planned] signature marker only; no platform SDK call",
+        raw: Bytes.New(0),
+        packed: Bytes.New(0),
     });
     r.note = "signature marker `" + name + "` recorded (planned, no SDK call)";
     return r;
@@ -669,7 +861,7 @@ fn SrpApplyStep(step: BuildStep, ctx: BuildContext, cap: PlatformCapability, art
     if (step.kind == "copy") {
         r = SrpProcCopy(step, ctx, artifacts, before);
     } else if (step.kind == "compress") {
-        r = SrpProcCompress(step, artifacts, before);
+        r = SrpProcCompress(step, ctx, artifacts, before);
     } else if (step.kind == "strip") {
         r = SrpProcStrip(step, artifacts, before);
     } else if (step.kind == "prune") {
@@ -783,15 +975,9 @@ pub fn SrpExecute(pipeline: SrpPipeline, ctx: BuildContext) -> BuildReport {
         }
         return report;
     }
-    // virtual input artifact: deterministic estimate, no file read
-    let seed_name = SrpBaseName(ctx.input);
-    report.artifacts.Push(new Artifact {
-        name: seed_name,
-        bytes: SrpByteEstimate(ctx.input, ctx.platform),
-        producer: "input",
-        note: "input stub; no file bytes read",
-    });
-    report.bytes_in = SrpTotalBytes(report.artifacts);
+    // virtual input: deterministic estimate for bytes_in only; it is not a
+    // build product and never enters the artifact list / manifest / output.
+    report.bytes_in = SrpByteEstimate(ctx.input, ctx.platform);
 
     var oi: int64 = 0;
     while (oi < order.Len() && report.ok) {
@@ -832,18 +1018,44 @@ pub fn SrpExecute(pipeline: SrpPipeline, ctx: BuildContext) -> BuildReport {
     }
     report.bytes_out = SrpTotalBytes(report.artifacts);
 
-    // dry-run never touches disk. Live run writes only a manifest text file;
-    // real codec/signature/platform SDK calls remain [planned]/[blocked].
+    // dry-run never touches disk. Live run materializes every produced
+    // artifact under ctx.output (packed envelope where compressed, raw
+    // payload otherwise), then writes the deterministic report manifest.
     if (report.ok && ctx.dry_run == false) {
         if (cap.can_package == false) {
             report.ok = false;
             report.errors.Push("srp: platform `" + ctx.platform + "` cannot materialize artifacts: " + cap.note);
         } else {
             fs.mkdir_all(ctx.output);
-            let path = fs.join(ctx.output, "build.srp-manifest.txt");
-            fs.write_text(path, SrpManifestText(report));
-            report.wrote = true;
-            report.output_file = path;
+            var mi: int64 = 0;
+            while (mi < report.artifacts.Len()) {
+                let a = report.artifacts.Get(mi as int32);
+                if (a.producer == "input") { mi += 1; continue; }
+                let safe = fs.virtual_path(a.name);
+                if (safe.ok == false) {
+                    report.ok = false;
+                    report.errors.Push("srp: unsafe artifact name `" + a.name + "`: " + safe.code);
+                    break;
+                }
+                var payload = a.packed;
+                if (payload.Len() == 0) { payload = a.raw; }
+                if (payload.Len() == 0) {
+                    report.ok = false;
+                    report.errors.Push("srp: artifact `" + safe.value + "` has no payload to write");
+                    break;
+                }
+                let parent = SrpDirName(safe.value);
+                if (parent != ".") { fs.mkdir_all(fs.join(ctx.output, parent)); }
+                let outPath = fs.join(ctx.output, safe.value);
+                fs.write_byte_buf(outPath, payload);
+                mi += 1;
+            }
+            if (report.ok) {
+                let path = fs.join(ctx.output, "build.srp-manifest.txt");
+                fs.write_text(path, SrpManifestText(report));
+                report.wrote = true;
+                report.output_file = path;
+            }
         }
     }
     return report;
