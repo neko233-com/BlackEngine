@@ -29,6 +29,13 @@ try {
     $r2 = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir $out -ExtraArgs $args0 -Root $work -CacheRoot $cacheRoot -TimeoutSeconds 120
     Assert-True ($r2.Cached -and $r2.Sha256 -ceq $r1.Sha256) 'second build must reuse verified cache'
     Assert-True ((Invoke-App $r2.Exe.FullName) -ceq 'cache-v1') "unexpected cached output"
+    # Non-executable build artifacts (demo-player MSVC game.obj on Windows, .o on Unix).
+    $objName = if ($IsWindows) { 'blackengine.obj' } else { 'blackengine.o' }
+    $objArgs = @('--mode','app','--backend','native','--no-plugins')
+    $r2a = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir (Join-Path $work 'out-obj') -ExtraArgs $objArgs -ArtifactName $objName -Root $work -CacheRoot $cacheRoot -TimeoutSeconds 120
+    Assert-True (!$r2a.Cached -and $r2a.Exe.Name -ceq $objName -and (Test-Path -LiteralPath (Join-Path $work "out-obj/$objName"))) 'artifact build must publish named object'
+    $r2b = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir (Join-Path $work 'out-obj') -ExtraArgs $objArgs -ArtifactName $objName -Root $work -CacheRoot $cacheRoot -TimeoutSeconds 120
+    Assert-True ($r2b.Cached -and $r2b.Sha256 -ceq $r2a.Sha256 -and $r2b.Exe.Name -ceq $objName) 'artifact build must hit cache'
     # Source content change must invalidate, even with same mtime.
     [IO.File]::SetLastWriteTimeUtc($entry, [IO.File]::GetLastWriteTimeUtc($entry))
     Write-App 'v2'
@@ -76,11 +83,11 @@ try {
         format = 'blackengine.build-cache-test/1'; ok = $true
         firstMs = $r1.ElapsedMs; hitMs = $r2.ElapsedMs; compileMs = $r1.CompileMs; cachedCompileMs = $r2.CompileMs
         exeBytes = $r1.Bytes; sourceInvalidated = $true; flagInvalidated = $true
-        corruptRepaired = $true; forceRebuilt = $true; noCacheBypassed = $true; pruneKept = $left
+        corruptRepaired = $true; forceRebuilt = $true; noCacheBypassed = $true; artifactCached = $true; pruneKept = $left
     } | ConvertTo-Json -Compress
 } finally {
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
-    foreach ($varName in @('r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7')) {
+    foreach ($varName in @('r1', 'r2', 'r2a', 'r2b', 'r3', 'r4', 'r5', 'r6', 'r7')) {
         $key = Get-Variable -Name $varName -ValueOnly -ErrorAction SilentlyContinue
         if ($key -and $key.Key) { Remove-BeBuildCacheEntry -CacheRoot $cacheRoot -Key $key.Key }
     }

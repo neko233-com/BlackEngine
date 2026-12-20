@@ -57,3 +57,5 @@ $r = Invoke-BeBuildBin -Wang (Get-Wang) -Entry (Join-Path $root 'src/tools/Tool.
 
 - `Invoke-BeBuildBin` 自动识别 `build-bin` 实际输出名（不再固定 `blackengine`），缓存清单记录 exe 名；新增 `-SlotWaitSeconds` 透传编译槽等待。
 - 已接入更多验证脚本：`test-scene-matrix.ps1`、`test-shader2d.ps1`、`test-ui-presets.ps1`、`test-vfx-render.ps1`、`test-audio-monitor.ps1`、`test-asset-audit.ps1`。
+
+- `Invoke-BeBuildBin -ArtifactName` 支持缓存非可执行构建产物（如 Windows `--mode app` 的 `game.obj`）；`tools/demo-player/build.ps1` 改用固定 stage + 项目内对象缓存。

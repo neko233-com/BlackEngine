@@ -42,7 +42,13 @@ foreach ($path in $build,$folder) {
     if ([IO.Path]::Exists($path)) { $null=Plain-Path $path }
     $null=[IO.Directory]::CreateDirectory($path)
 }
-$stage=[IO.Directory]::CreateDirectory("$build/be-game-$([guid]::NewGuid().ToString('N'))").FullName
+$stagePath="$build/be-game"
+if ([IO.Path]::Exists($stagePath)) {
+    $null=Plain-Path $stagePath
+    Remove-Item -LiteralPath $stagePath -Recurse -Force
+}
+$stage=[IO.Directory]::CreateDirectory($stagePath).FullName
+$objectCacheRoot="$build/.be-build-cache"
 try {
     $svg="$projectPath/assets/icon.svg"
     $icons="$PSScriptRoot/../../assets/branding/default"
@@ -84,8 +90,11 @@ fn main() {
 '@
     try { Invoke-BeProcess $wang @('check',"$stage/src/main.wang") 120 }
     catch { throw "Wang game check failed: $_" }
-    try { Invoke-BeProcess $wang @('build-bin',"$stage/adapter.wang",'--mode','app','--backend','native','--no-plugins','-o',"$stage/obj") 600 }
-    catch { throw "Wang native object emission failed: $_" }
+    try {
+        $objectBuild=Invoke-BeBuildBin -Wang $wang -Entry "$stage/adapter.wang" -OutDir "$stage/obj" `
+            -ExtraArgs @('--mode','app','--backend','native','--no-plugins') -TimeoutSeconds 600 `
+            -ArtifactName 'game.obj' -Root $stage -CacheRoot $objectCacheRoot
+    } catch { throw "Wang native object emission failed: $_" }
     if (![IO.File]::Exists("$stage/obj/game.obj")) { throw 'Wang native object emission failed' }
     # Only validated integers are emitted, including the UTF-16 title.
     $units=($title.ToCharArray() | ForEach-Object {[int]$_}) -join ','
@@ -127,6 +136,6 @@ fn main() {
     "Game=$dest native=Cranelift-x64 template=$Id speed=$speed palette=$palette size=$($width)x$height sha256=$((Get-FileHash -LiteralPath $dest).Hash)"
 } finally {
     $owned=Plain-Path $stage
-    if ($owned.Parent.FullName -ne $build -or $owned.Name -notmatch '^be-game-[a-f0-9]{32}$') { throw 'Unexpected staging directory' }
+    if ($owned.Parent.FullName -ne $build -or $owned.Name -ne 'be-game') { throw 'Unexpected staging directory' }
     Remove-Item -LiteralPath $owned.FullName -Recurse -Force
 }

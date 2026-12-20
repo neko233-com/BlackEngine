@@ -185,7 +185,7 @@ foreach ($p in $Path) {
         $targets.Add($full)
     }
     else {
-        throw ("target not found: {0}  (build it first: wang build-bin src\main.wang --backend native --no-plugins -o build\be)" -f $p)
+        throw ("target not found: {0}  (build it first: pwsh -File scripts/build.ps1)" -f $p)
     }
 }
 

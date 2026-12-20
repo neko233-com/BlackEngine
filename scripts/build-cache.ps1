@@ -80,7 +80,8 @@ function Get-BeBuildKeyParts {
         [Parameter(Mandatory)][string]$Wang,
         [Parameter(Mandatory)][string]$EntryPath,
         [Parameter(Mandatory)][string]$Root,
-        [string[]]$ExtraArgs = @()
+        [string[]]$ExtraArgs = @(),
+        [string]$ArtifactName = ''
     )
     $parts = [Collections.Generic.List[string]]::new()
     $parts.Add('be-build-cache-v1')
@@ -88,6 +89,7 @@ function Get-BeBuildKeyParts {
     $parts.Add('platform=' + [Runtime.InteropServices.RuntimeInformation]::OSDescription + '|' + [Runtime.InteropServices.RuntimeInformation]::OSArchitecture + '|' + [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture)
     $parts.Add('root=' + $Root)
     $parts.Add('entry=' + [IO.Path]::GetRelativePath($Root, $EntryPath).Replace('\','/'))
+    if ($ArtifactName) { $parts.Add('artifact=' + $ArtifactName) }
     foreach ($arg in $ExtraArgs) { $parts.Add('arg=' + [string]$arg) }
     foreach ($envName in @('TARGET_CC','CC','CFLAGS','WANG_TARGET','WANG_FEATURES')) {
         $val = [Environment]::GetEnvironmentVariable($envName)
@@ -105,9 +107,10 @@ function Get-BeIncrementalBuildInfo {
         [Parameter(Mandatory)][string]$Wang,
         [Parameter(Mandatory)][string]$EntryPath,
         [Parameter(Mandatory)][string]$Root,
-        [string[]]$ExtraArgs = @()
+        [string[]]$ExtraArgs = @(),
+        [string]$ArtifactName = ''
     )
-    $common = Get-BeBuildKeyParts -Wang $Wang -EntryPath $EntryPath -Root $Root -ExtraArgs $ExtraArgs
+    $common = Get-BeBuildKeyParts -Wang $Wang -EntryPath $EntryPath -Root $Root -ExtraArgs $ExtraArgs -ArtifactName $ArtifactName
     $graphModules = Get-BePackageGraphModules -Wang $Wang -EntryPath $EntryPath -Root $Root
     if (!$graphModules) { return $null }
     $parts = [Collections.Generic.List[string]]::new()
@@ -321,6 +324,7 @@ function Invoke-BeBuildBin {
         [string[]]$ExtraArgs = @(),
         [ValidateRange(1, 86400)][int]$TimeoutSeconds = 600,
         [ValidateRange(0, 30)][int]$SlotWaitSeconds = 0,
+        [string]$ArtifactName = '',
         [string]$Root = '',
         [string]$CacheRoot = '',
         [switch]$Force,
@@ -332,6 +336,7 @@ function Invoke-BeBuildBin {
     if (!$entryPath) { $entryPath = Resolve-BeRegularFile $Entry $projectRoot }
     if (!$entryPath) { throw "Build entry not found: $Entry" }
     $outAbs = if ([IO.Path]::IsPathRooted($OutDir)) { [IO.Path]::GetFullPath($OutDir) } else { [IO.Path]::GetFullPath($OutDir, $PWD.Path) }
+    if ($ArtifactName -and $ArtifactName -notmatch '^[A-Za-z0-9._-]+$') { throw "Invalid build artifact name: $ArtifactName" }
     $exeName = ''
     $overrideCacheRoot = $CacheRoot
     $cacheRoot = $null
@@ -340,12 +345,12 @@ function Invoke-BeBuildBin {
     if (!$NoCache) {
         $t0 = [Diagnostics.Stopwatch]::StartNew()
         $cacheRoot = Get-BeBuildCacheRoot $projectRoot $overrideCacheRoot
-        $common = Get-BeBuildKeyParts -Wang $Wang -EntryPath $entryPath -Root $projectRoot -ExtraArgs $ExtraArgs
+        $common = Get-BeBuildKeyParts -Wang $Wang -EntryPath $entryPath -Root $projectRoot -ExtraArgs $ExtraArgs -ArtifactName $ArtifactName
         # Fast path: dependency list from the last successful graph scan, verified
         # module-by-module by content hash. Any edit forces a fresh package-graph.
         $key = Get-BeIndexedBuildKey -CacheRoot $cacheRoot -BaseKey $common.BaseKey -CommonParts $common.Parts -Root $projectRoot
         if (!$key) {
-            $info = Get-BeIncrementalBuildInfo -Wang $Wang -EntryPath $entryPath -Root $projectRoot -ExtraArgs $ExtraArgs
+            $info = Get-BeIncrementalBuildInfo -Wang $Wang -EntryPath $entryPath -Root $projectRoot -ExtraArgs $ExtraArgs -ArtifactName $ArtifactName
             if ($info) {
                 $key = $info.Key
                 Save-BeBuildIndex -CacheRoot $cacheRoot -Info $info
@@ -406,8 +411,13 @@ function Invoke-BeBuildBin {
             throw
         }
         $tCompile.Stop(); $compileMs = [int]$tCompile.ElapsedMilliseconds
-        $built = Get-BeBuiltExecutable $stageOut
-        if (!$built) { throw "build-bin reported success but no executable in $stageOut" }
+        if ($ArtifactName) {
+            if (![IO.File]::Exists((Join-Path $stageOut $ArtifactName))) { throw "build-bin reported success but no $ArtifactName in $stageOut" }
+            $built = [IO.FileInfo]::new((Join-Path $stageOut $ArtifactName))
+        } else {
+            $built = Get-BeBuiltExecutable $stageOut
+            if (!$built) { throw "build-bin reported success but no executable in $stageOut" }
+        }
         $exeName = $built.Name
         $sha = Get-BeSha256File $built.FullName
         $bytes = $built.Length
