@@ -1,0 +1,44 @@
+# 官方 Wang 库（BlackEngine vendoring）
+
+BlackEngine 以纯源码 vendoring 方式接入 `github.com/neko233-com` 官方库，不引入外部运行时或 C 依赖；每个官方库都保留自身 README、`wang.toml` 与上游测试，包内测试 VM + native（Cranelift AOT）双模式通过。
+
+| 库 | 版本 / commit | 用途 | 接入点 |
+| --- | --- | --- | --- |
+| `packages/wang-lz4` | v0.1.0 `7467c07` | 纯 Wang LZ4 raw block 压缩/解压（严格边界、输出上限） | `src/tools/Lz4Codec.wang`、`be` 离线工具链 |
+| `packages/wang-protobuf` | v0.1.0 `49bb117` | Protocol Buffers proto3 wire 编解码（varint/zigzag/fixed/packed/未知字段跳过） | 待网络协议层使用 |
+| `packages/wang-crypto` | v0.1.0 `621229c` | AES-128/192/256 ECB/CBC/CTR + PKCS#7、HKDF-SHA256、常量时间 hex 比较 | 待存档/网络加密层使用 |
+| `packages/wang-mongo` | v0.1.0 `b7e35f6` | BSON 编解码 + MongoDB OP_MSG 明文 TCP 客户端（Ping/Hello/Insert/Find/Count/DeleteOne） | 待服务端工具/运营工具使用 |
+| `packages/wang-tiled` | v0.1.0 `2979950` | Tiled JSON 地图加载（tilelayer/objectgroup/GID/对象） | 待 2D 关卡导入 |
+| `packages/wang-obj` | v0.1.0 `063d15a` | Wavefront OBJ 解析（v/vt/vn/f、负索引、三角化、包围盒） | 待模型导入兜底 |
+| `packages/wang-gltf` | v0.3.0 `9fb5739` | glTF 2.0 / GLB 解析与 buffer 处理 | `src/tools/GltfInspect.wang`、`be asset gltf` |
+| `packages/wang-aseprite` | v0.3.0 `afe7753` | `.aseprite` 解析（帧/图层/cel/tag/palette/slice/tilemap）与 RGBA 合成 | `AsepriteImport`、编辑器 `.aseprite` 预览 |
+
+## LZ4 离线 CLI
+
+```bash
+wang build-bin src/tools/Lz4Codec.wang --no-plugins -o build/lz4-tool
+./build/lz4-tool/blackengine compress input.bin out.lz4
+./build/lz4-tool/blackengine decompress out.lz4 restored.bin 1048576
+```
+
+- 输出单行 JSON `blackengine.lz4/1`，包含 action、inputBytes、outputBytes、sha256。
+- 解压默认上限 64 MiB，可传 `[maxOutput]`；坏块报 `Invalid LZ4 block at <offset>` 且不写输出文件。
+- 实测 fixture（124 B 文本）：压缩 74 B，SHA-256 `8303d0d4…a19ec4`；解压回 124 B，SHA-256 `e927069a…79edb2`；坏块拒绝 1 项。
+- 三平台产物：macOS Mach-O 210,056 B（0.20 MB）、Linux ELF 79,152 B（0.08 MB）、Windows PE 745,187 B（0.71 MB），三端输出摘要一致。
+
+## 测试
+
+```powershell
+# 根冒烟（6 库各 1–2 组用例）
+wang test tests/OfficialLibraries.test.wang -j 2
+wang test tests/OfficialLibraries.test.wang -j 2 --native
+# 包内上游测试
+cd packages/wang-lz4 && wang test tests -j 2 --native
+# 交叉 suite 已包含 LZ4 压缩/解压/坏块拒绝
+pwsh -NoProfile -File tools/test-cross-linux.ps1
+pwsh -NoProfile -File tools/test-cross-windows.ps1
+```
+
+实测（2026-12-20）：`wang-lz4` 5/5、`wang-protobuf` 5/5、`wang-crypto` 6/6、`wang-mongo` 2/2、`wang-tiled` 2/2、`wang-obj` 4/4，VM+native 全通过；根 `OfficialLibraries.test.wang` 6/6 VM+native。
+
+边界：`wang-mongo` 仅明文 OP_MSG，无 TLS/SCRAM；`wang-crypto` 无 AES-GCM/ChaCha20；`wang-protobuf` 不含 schema/descriptor 生成与浮点位转换；`wang-tiled` 仅 JSON tile arrays，不含 TMX/.tsx/chunked infinite；`wang-obj` 不含 MTL 材质。LZ4 目前是离线工具与官方库能力，尚未接入 `.assetbundle` 流压缩（该路径当前由 JS 端 gzip/自定义容器负责）。

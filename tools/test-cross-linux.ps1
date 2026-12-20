@@ -130,6 +130,25 @@ $ccRun = Invoke-Cross @{ Entry = 'src/tools/CheckConfig.wang'; OutDir = 'build/c
 Assert-True ($ccRun.ok -and $ccRun.runExitCode -eq 0) "Linux CheckConfig failed: $($ccRun | ConvertTo-Json -Compress)"
 Assert-CheckConfigSummary $ccRun.runOutput $ccFx.Sha256
 
+. (Join-Path $PSScriptRoot 'lz4-fixtures.ps1')
+$lzFx = New-Lz4Fixture $root
+$lzPack = Invoke-Cross @{ Entry = 'src/tools/Lz4Codec.wang'; OutDir = 'build/cross-linux/lz4-codec'; Run = $true;
+    RunArgs = @('compress', $lzFx.InputRel, $lzFx.PackedRel) }
+Assert-True ($lzPack.ok -and $lzPack.runExitCode -eq 0) "Linux LZ4 compress failed: $($lzPack | ConvertTo-Json -Compress)"
+Assert-Lz4PackedSummary $lzPack.runOutput $lzFx
+$lzPackedSha = (Get-FileHash -LiteralPath (Join-Path $root $lzFx.PackedRel) -Algorithm SHA256).Hash.ToLowerInvariant()
+Assert-True ($lzPackedSha -ceq $lzFx.PackedSha256) "Linux LZ4 packed digest mismatch: $lzPackedSha"
+$lzDecode = Invoke-Cross @{ Entry = 'src/tools/Lz4Codec.wang'; OutDir = 'build/cross-linux/lz4-codec'; NoBuild = $true; Run = $true;
+    RunArgs = @('decompress', $lzFx.PackedRel, $lzFx.DecodedRel, '1048576') }
+Assert-True ($lzDecode.ok -and $lzDecode.runExitCode -eq 0) "Linux LZ4 decompress failed: $($lzDecode | ConvertTo-Json -Compress)"
+Assert-Lz4DecodedSummary $lzDecode.runOutput $lzFx
+$lzDecodedSha = (Get-FileHash -LiteralPath (Join-Path $root $lzFx.DecodedRel) -Algorithm SHA256).Hash.ToLowerInvariant()
+Assert-True ($lzDecodedSha -ceq $lzFx.InputSha256) "Linux LZ4 roundtrip digest mismatch: $lzDecodedSha"
+$lzBad = Invoke-Cross @{ Entry = 'src/tools/Lz4Codec.wang'; OutDir = 'build/cross-linux/lz4-codec'; NoBuild = $true; Run = $true;
+    AllowRunFailure = $true; RunArgs = @('decompress', $lzFx.InputRel, $lzFx.BadOutRel, '1048576') }
+Assert-True ($lzBad.runExitCode -ne 0 -and $lzBad.runOutput -match 'Invalid LZ4 block') "Linux invalid LZ4 block accepted: $($lzBad | ConvertTo-Json -Compress)"
+Assert-True (!(Test-Path -LiteralPath (Join-Path $root $lzFx.BadOutRel))) 'Linux invalid LZ4 decode wrote output'
+
 [ordered]@{
     format = 'blackengine.cross-linux-suite/1'
     ok = $true
@@ -150,4 +169,8 @@ Assert-CheckConfigSummary $ccRun.runOutput $ccFx.Sha256
     gltfRejections = 1
     checkConfigExeBytes = $ccRun.exeBytes
     checkConfigSha256 = $ccFx.Sha256
+    lz4ExeBytes = $lzPack.exeBytes
+    lz4PackedBytes = $lzFx.PackedBytes
+    lz4PackedSha256 = $lzFx.PackedSha256
+    lz4InputSha256 = $lzFx.InputSha256
 } | ConvertTo-Json -Compress

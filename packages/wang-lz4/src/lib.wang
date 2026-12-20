@@ -1,0 +1,179 @@
+// wang-lz4 — pure Wang LZ4 raw block codec (no frame/SKIP/xxhash layer).
+// Blocks are compatible with LZ4_decompress_safe; hex helpers are provided
+// for asset manifests and command-line fixtures.
+
+pub class Decoded {
+    Ok: bool;
+    Bytes: bytes;
+    ErrorAt: int64;
+}
+
+fn Fail(at: int64) -> Decoded {
+    return new Decoded { Ok: false, Bytes: Bytes.New(0), ErrorAt: at };
+}
+
+fn Hash4(data: bytes, i: int32) -> int64 {
+    let b0 = data[i] as int64;
+    let b1 = data[i + 1] as int64;
+    let b2 = data[i + 2] as int64;
+    let b3 = data[i + 3] as int64;
+    return (b0 * 17 + b1 * 193 + b2 * 7919 + b3 * 31337) % 65521;
+}
+
+fn Same4(data: bytes, a: int32, b: int32) -> bool {
+    return data[a] == data[b] && data[a + 1] == data[b + 1] &&
+        data[a + 2] == data[b + 2] && data[a + 3] == data[b + 3];
+}
+
+fn PushByte(out: List<int32>, value: int32) {
+    out.Push(value % 256);
+}
+
+fn PushLength(out: List<int32>, value: int32) {
+    var left = value;
+    while (left >= 255) {
+        out.Push(255);
+        left -= 255;
+    }
+    out.Push(left);
+}
+
+fn EmitLiterals(out: List<int32>, data: bytes, start: int32, count: int32) {
+    var i: int32 = 0;
+    while (i < count) {
+        PushByte(out, data[start + i] as int32);
+        i += 1;
+    }
+}
+
+fn ToBytes(items: List<int32>) -> bytes {
+    let out = Bytes.New(items.Len());
+    var i: int32 = 0;
+    while (i < items.Len()) {
+        out[i] = items.Get(i);
+        i += 1;
+    }
+    return out;
+}
+
+// Compress a raw byte block. Empty input yields the empty raw block.
+pub fn Compress(data: bytes) -> bytes {
+    let n = data.Len();
+    if (n == 0) { return Bytes.New(0); }
+    let out: List<int32> = List.New();
+    let table: Map<int64, int64> = Map.New();
+    var anchor: int32 = 0;
+    var i: int32 = 0;
+    while (i + 12 <= n) {
+        let h = Hash4(data, i);
+        var matchStart: int32 = -1;
+        if (table.Has(h)) {
+            let p = table.Get(h) as int32;
+            if (p >= 0 && p < i && i - p <= 65535 && Same4(data, p, i)) {
+                matchStart = p;
+            }
+        }
+        if (matchStart < 0) {
+            table.Set(h, i as int64);
+            i += 1;
+            continue;
+        }
+        var matchEnd = i + 4;
+        while (matchEnd < n - 5 && data[matchStart + (matchEnd - i)] == data[matchEnd]) {
+            matchEnd += 1;
+        }
+        let litLen = i - anchor;
+        let matchLen = matchEnd - (i + 4);
+        var tokenHi = litLen;
+        if (tokenHi >= 15) { tokenHi = 15; }
+        var tokenLo = matchLen;
+        if (tokenLo >= 15) { tokenLo = 15; }
+        out.Push(tokenHi * 16 + tokenLo);
+        if (litLen >= 15) { PushLength(out, litLen - 15); }
+        EmitLiterals(out, data, anchor, litLen);
+        let realOffset = i - matchStart;
+        PushByte(out, realOffset % 256);
+        PushByte(out, realOffset / 256);
+        if (matchLen >= 15) { PushLength(out, matchLen - 15); }
+        table.Set(h, i as int64);
+        anchor = matchEnd;
+        i = matchEnd;
+        if (i >= 4 && i + 4 <= n) { table.Set(Hash4(data, i - 1), (i - 1) as int64); }
+    }
+    let tail = n - anchor;
+    var tailHi = tail;
+    if (tailHi >= 15) { tailHi = 15; }
+    out.Push(tailHi * 16);
+    if (tail >= 15) { PushLength(out, tail - 15); }
+    EmitLiterals(out, data, anchor, tail);
+    return ToBytes(out);
+}
+
+// Decompress a raw LZ4 block; rejects malformed input, invalid offsets,
+// truncated sequences and output larger than maxOutput.
+pub fn Decompress(data: bytes, maxOutput: int64) -> Decoded {
+    if (maxOutput < 0) { return Fail(0); }
+    let n = data.Len();
+    if (n == 0) { return new Decoded { Ok: true, Bytes: Bytes.New(0), ErrorAt: -1 }; }
+    let out: List<int32> = List.New();
+    var pos: int32 = 0;
+    while (pos < n) {
+        let tokenStart = pos;
+        let token = data[pos] as int32;
+        pos += 1;
+        var litLen = token / 16;
+        if (litLen == 15) {
+            var cont = true;
+            while (cont) {
+                if (pos >= n) { return Fail(tokenStart); }
+                let extra = data[pos] as int32;
+                pos += 1;
+                litLen += extra;
+                if (extra != 255) { cont = false; }
+            }
+        }
+        if (pos + litLen > n) { return Fail(tokenStart); }
+        var k: int32 = 0;
+        while (k < litLen) {
+            if (out.Len() as int64 + 1 > maxOutput) { return Fail(tokenStart); }
+            out.Push(data[pos + k] as int32);
+            k += 1;
+        }
+        pos += litLen;
+        if (pos == n) { break; }
+        if (pos + 2 > n) { return Fail(tokenStart); }
+        let lo = data[pos] as int32;
+        let hi = data[pos + 1] as int32;
+        pos += 2;
+        let offset = lo + hi * 256;
+        if (offset <= 0 || offset > out.Len()) { return Fail(tokenStart); }
+        var matchLen = token % 16;
+        if (matchLen == 15) {
+            var cont = true;
+            while (cont) {
+                if (pos >= n) { return Fail(tokenStart); }
+                let extra = data[pos] as int32;
+                pos += 1;
+                matchLen += extra;
+                if (extra != 255) { cont = false; }
+            }
+        }
+        matchLen += 4;
+        if (out.Len() as int64 + matchLen > maxOutput) { return Fail(tokenStart); }
+        k = 0;
+        while (k < matchLen) {
+            let source = out.Len() - offset;
+            out.Push(out.Get(source));
+            k += 1;
+        }
+    }
+    return new Decoded { Ok: true, Bytes: ToBytes(out), ErrorAt: -1 };
+}
+
+pub fn CompressHex(hex: string) -> string {
+    return Crypto.HexEncode(Compress(Crypto.HexDecodeBytes(hex)));
+}
+
+pub fn DecompressHex(hex: string, maxOutput: int64) -> Decoded {
+    return Decompress(Crypto.HexDecodeBytes(hex), maxOutput);
+}

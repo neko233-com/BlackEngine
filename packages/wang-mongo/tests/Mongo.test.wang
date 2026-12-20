@@ -1,0 +1,108 @@
+import "../src/lib.wang" as mongo;
+
+@Test
+fn bson_encodes_reference_document_and_roundtrips_types() {
+    let d = mongo.NewDoc();
+    mongo.SetString(d, "hello", "world");
+    AssertEq(mongo.Encode(d), "160000000268656c6c6f0006000000776f726c640000");
+    let back = mongo.Decode(mongo.Encode(d));
+    AssertEq(mongo.GetString(back, "hello"), "world");
+
+    let x = mongo.NewDoc();
+    mongo.SetDouble(x, "d", 1.0);
+    mongo.SetInt32(x, "i32", 7);
+    mongo.SetInt64(x, "i64", 9000000000);
+    mongo.SetBool(x, "b", true);
+    mongo.SetNull(x, "n");
+    mongo.SetDate(x, "when", 1700000000000);
+    mongo.SetOid(x, "_id", "0123456789abcdef01234567");
+    mongo.SetBinaryHex(x, "bin", "00ff10");
+    let sub = mongo.NewDoc(); mongo.SetString(sub, "k", "v");
+    mongo.SetDoc(x, "sub", sub);
+    let arr = mongo.NewArray(); mongo.PushInt32(arr, 1); mongo.PushString(arr, "two");
+    mongo.SetDoc(x, "arr", arr);
+    let y = mongo.Decode(mongo.Encode(x));
+    AssertEq(mongo.GetDouble(y, "d"), 1.0);
+    AssertEq(mongo.GetInt(y, "i32"), 7);
+    AssertEq(mongo.GetInt(y, "i64"), 9000000000);
+    Assert(mongo.GetBool(y, "b"));
+    AssertEq(mongo.Find(y, "n").Kind, "null");
+    AssertEq(mongo.GetInt(y, "when"), 1700000000000);
+    AssertEq(mongo.Find(y, "_id").Hex, "0123456789abcdef01234567");
+    AssertEq(mongo.Find(y, "bin").Hex, "00ff10");
+    AssertEq(mongo.GetString(mongo.GetDoc(y, "sub"), "k"), "v");
+    AssertEq(mongo.GetArray(y, "arr").Children.Len(), 2);
+    AssertEq(mongo.GetString(mongo.GetArray(y, "arr").Children.Get(1), "x"), "");
+    AssertEq(mongo.GetArray(y, "arr").Children.Get(1).Str, "two");
+}
+
+fn mongo_mock(addr: Channel<string>, seen: Channel<string>, done: Channel<int>) {
+    let listener = Net.TcpListen("127.0.0.1:0");
+    addr.Send(Net.LocalAddr(listener));
+    let h: int64 = Net.TcpAccept(listener);
+    Net.SetTimeout(h, 5000);
+    var run: int64 = 0;
+    while (run < 3) {
+        let head: string = Net.TcpRecvHex(h, 16);
+        if (head.Len() < 32) { break; }
+        let length: int64 = mongo.ReadLEPub(head, 0, 4);
+        let body: string = Net.TcpRecvHex(h, (length - 16) as int32);
+        let req: mongo.Node = mongo.Decode(body.Substr(10, body.Len() - 10));
+        let req_id: int64 = mongo.ReadLEPub(head, 8, 4);
+        let reply = mongo.NewDoc();
+        let name: string = "";
+        if (mongo.Has(req, "ping")) {
+            mongo.SetDouble(reply, "ok", 1.0);
+            seen.Send("ping");
+        } else if (mongo.Has(req, "insert")) {
+            seen.Send("insert:" + mongo.GetString(req, "insert") + ":" + ToString(mongo.GetArray(req, "documents").Children.Len()));
+            mongo.SetInt32(reply, "ok", 1);
+            mongo.SetInt32(reply, "n", 1);
+        } else {
+            seen.Send("find:" + mongo.GetString(req, "find"));
+            mongo.SetInt32(reply, "ok", 1);
+            let cursor = mongo.NewDoc();
+            let batch = mongo.NewArray();
+            let doc = mongo.NewDoc(); mongo.SetString(doc, "name", "王");
+            mongo.PushDoc(batch, doc);
+            mongo.SetDoc(cursor, "firstBatch", batch);
+            mongo.SetDoc(reply, "cursor", cursor);
+        }
+        let bson = mongo.Encode(reply);
+        let total: int64 = 16 + 4 + 1 + bson.Len() / 2;
+        let out = mongo.LeHexPub(total, 4) + "00000000" + mongo.LeHexPub(req_id, 4) + "dd070000" + "00000000" + "00" + bson;
+        Net.TcpSendHex(h, out);
+        run += 1;
+    }
+    Net.Close(h); Net.Close(listener); done.Send(1);
+}
+
+@Test
+fn op_msg_client_ping_insert_find_loopback() {
+    let addr: Channel<string> = Channel.Create(1);
+    let seen: Channel<string> = Channel.Create(1);
+    let done: Channel<int> = Channel.Create(1);
+    wang func mongo_mock(addr, seen, done);
+    let host: string = addr.Receive();
+    var hp: string = host;
+    let colon: int64 = hp.IndexOf(":");
+    let h: string = hp.Substr(0, colon as int32);
+    let port: string = hp.Substr((colon + 1) as int32, (hp.Len() - colon - 1) as int32);
+    let c = mongo.Connect(h, port.ToI64(), "testdb");
+    let p = c.Ping();
+    Assert(p.Ok && p.Reply.Children.Len() >= 1);
+    AssertEq(seen.Receive(), "ping");
+    let docs: List<mongo.Node> = List.New();
+    let d = mongo.NewDoc(); mongo.SetString(d, "name", "王"); docs.Push(d);
+    let ins = c.Insert("heroes", docs);
+    Assert(ins.Ok && mongo.GetInt(ins.Reply, "n") == 1);
+    AssertEq(seen.Receive(), "insert:heroes:1");
+    let f = c.Find("heroes", mongo.NewDoc(), 10);
+    Assert(f.Ok);
+    AssertEq(seen.Receive(), "find:heroes");
+    let batch = mongo.GetArray(mongo.GetDoc(f.Reply, "cursor"), "firstBatch");
+    AssertEq(batch.Children.Len(), 1);
+    AssertEq(mongo.GetString(batch.Children.Get(0), "name"), "王");
+    c.Close();
+    AssertEq(done.Receive(), 1);
+}

@@ -1,0 +1,443 @@
+// wang-crypto — pure Wang AES block modes and HKDF-SHA256.
+// Binary inputs and outputs are lowercase hex strings; no host crypto needed,
+// so VM, native and AOT execute identical code.
+
+pub class KeyInfo {
+    Valid: bool;
+    Bits: int64;
+    Rounds: int64;
+}
+
+fn IsEven(n: int64) -> bool { return n % 2 == 0; }
+
+fn XorTable() -> bytes {
+    let table = Bytes.New(256);
+    var i: int32 = 1;
+    while (i < 256) {
+        let left = i / 16;
+        let right = i % 16;
+        let prev = (left / 2) * 16 + right / 2;
+        var value = (table[prev] as int32) * 2;
+        if (left % 2 != right % 2) { value += 1; }
+        table[i] = value;
+        i += 1;
+    }
+    return table;
+}
+
+fn Xor8(t: bytes, a: int32, b: int32) -> int32 {
+    let hi = t[(a / 16) * 16 + (b / 16)] as int32;
+    let lo = t[(a % 16) * 16 + (b % 16)] as int32;
+    return hi * 16 + lo;
+}
+
+fn Xtime(t: bytes, a: int32) -> int32 {
+    let doubled = a * 2;
+    if (doubled < 256) { return doubled; }
+    return Xor8(t, doubled % 256, 27);
+}
+
+fn GfMul(t: bytes, a: int32, b: int32) -> int32 {
+    var x = a;
+    var y = b;
+    var result = 0;
+    while (y > 0) {
+        if (y % 2 != 0) { result = Xor8(t, result, x); }
+        x = Xtime(t, x);
+        y = y / 2;
+    }
+    return result;
+}
+
+fn Sbox() -> bytes {
+    return Crypto.HexDecodeBytes("637c777bf26b6fc53001672bfed7ab76ca82c97dfa5947f0add4a2af9ca472c0b7fd9326363ff7cc34a5e5f171d8311504c723c31896059a071280e2eb27b27509832c1a1b6e5aa0523bd6b329e32f8453d100ed20fcb15b6acbbe394a4c58cfd0efaafb434d338545f9027f503c9fa851a3408f929d38f5bcb6da2110fff3d2cd0c13ec5f974417c4a77e3d645d197360814fdc222a908846eeb814de5e0bdbe0323a0a4906245cc2d3ac629195e479e7c8376d8dd54ea96c56f4ea657aae08ba78252e1ca6b4c6e8dd741f4bbd8b8a703eb5664803f60e613557b986c11d9ee1f8981169d98e949b1e87e9ce5528df8ca1890dbfe6426841992d0fb054bb16");
+}
+
+fn InvSbox(sbox: bytes) -> bytes {
+    let inv = Bytes.New(256);
+    var i: int32 = 0;
+    while (i < 256) {
+        inv[sbox[i] as int32] = i;
+        i += 1;
+    }
+    return inv;
+}
+
+class MulTables {
+    Xor: bytes;
+    Mul2: bytes;
+    Mul3: bytes;
+    Mul9: bytes;
+    Mul11: bytes;
+    Mul13: bytes;
+    Mul14: bytes;
+}
+
+fn BuildMul(t: bytes, c: int32) -> bytes {
+    let out = Bytes.New(256);
+    var i: int32 = 0;
+    while (i < 256) {
+        out[i] = GfMul(t, i, c);
+        i += 1;
+    }
+    return out;
+}
+
+fn MakeTables() -> MulTables {
+    let t = XorTable();
+    return new MulTables {
+        Xor: t,
+        Mul2: BuildMul(t, 2),
+        Mul3: BuildMul(t, 3),
+        Mul9: BuildMul(t, 9),
+        Mul11: BuildMul(t, 11),
+        Mul13: BuildMul(t, 13),
+        Mul14: BuildMul(t, 14),
+    };
+}
+
+pub fn KeyInfo(keyHex: string) -> KeyInfo {
+    let n = keyHex.Len();
+    if (!IsEven(n)) { return new KeyInfo { Valid: false, Bits: 0, Rounds: 0 }; }
+    let bytesCount = n / 2;
+    if (bytesCount != 16 && bytesCount != 24 && bytesCount != 32) {
+        return new KeyInfo { Valid: false, Bits: 0, Rounds: 0 };
+    }
+    return new KeyInfo { Valid: true, Bits: bytesCount * 8, Rounds: bytesCount / 4 + 6 };
+}
+
+fn ExpandKey(key: bytes, sbox: bytes, t: bytes) -> bytes {
+    let nk = key.Len() / 4;
+    let nr = nk + 6;
+    let total = 4 * (nr + 1);
+    let rk = Bytes.New(total * 4);
+    var k: int32 = 0;
+    while (k < key.Len()) { rk[k] = key[k]; k += 1; }
+    var i: int32 = nk;
+    var rcon: int32 = 1;
+    let temp = Bytes.New(4);
+    while (i < total) {
+        var j: int32 = 0;
+        while (j < 4) {
+            temp[j] = rk[(i - 1) * 4 + j];
+            j += 1;
+        }
+        if (i % nk == 0) {
+            let first = temp[0];
+            temp[0] = sbox[temp[1] as int32];
+            temp[1] = sbox[temp[2] as int32];
+            temp[2] = sbox[temp[3] as int32];
+            temp[3] = sbox[first as int32];
+            temp[0] = Xor8(t, temp[0] as int32, rcon);
+            rcon = Xtime(t, rcon);
+        } else if (nk > 6 && i % nk == 4) {
+            j = 0;
+            while (j < 4) { temp[j] = sbox[temp[j] as int32]; j += 1; }
+        }
+        j = 0;
+        while (j < 4) {
+            rk[i * 4 + j] = Xor8(t, rk[(i - nk) * 4 + j] as int32, temp[j] as int32);
+            j += 1;
+        }
+        i += 1;
+    }
+    return rk;
+}
+
+fn AddRoundKey(state: bytes, rk: bytes, offset: int32, t: bytes) {
+    var j: int32 = 0;
+    while (j < 16) {
+        state[j] = Xor8(t, state[j] as int32, rk[offset + j] as int32);
+        j += 1;
+    }
+}
+
+fn SubBytes(state: bytes, box: bytes) {
+    var j: int32 = 0;
+    while (j < 16) {
+        state[j] = box[state[j] as int32];
+        j += 1;
+    }
+}
+
+fn ShiftRows(state: bytes, inverse: bool) {
+    let copy = Bytes.New(16);
+    var j: int32 = 0;
+    while (j < 16) { copy[j] = state[j]; j += 1; }
+    var r: int32 = 1;
+    while (r < 4) {
+        var c: int32 = 0;
+        while (c < 4) {
+            var src = (c + r) % 4;
+            if (inverse) { src = (c - r + 4) % 4; }
+            state[r + 4 * c] = copy[r + 4 * src];
+            c += 1;
+        }
+        r += 1;
+    }
+}
+
+fn MixColumns(state: bytes, mt: MulTables, inverse: bool) {
+    let t = mt.Xor;
+    var c: int32 = 0;
+    while (c < 4) {
+        let o = c * 4;
+        let a0 = state[o] as int32;
+        let a1 = state[o + 1] as int32;
+        let a2 = state[o + 2] as int32;
+        let a3 = state[o + 3] as int32;
+        var r0 = 0;
+        var r1 = 0;
+        var r2 = 0;
+        var r3 = 0;
+        if (inverse) {
+            r0 = Xor8(t, Xor8(t, mt.Mul14[a0] as int32, mt.Mul11[a1] as int32), Xor8(t, mt.Mul13[a2] as int32, mt.Mul9[a3] as int32));
+            r1 = Xor8(t, Xor8(t, mt.Mul9[a0] as int32, mt.Mul14[a1] as int32), Xor8(t, mt.Mul11[a2] as int32, mt.Mul13[a3] as int32));
+            r2 = Xor8(t, Xor8(t, mt.Mul13[a0] as int32, mt.Mul9[a1] as int32), Xor8(t, mt.Mul14[a2] as int32, mt.Mul11[a3] as int32));
+            r3 = Xor8(t, Xor8(t, mt.Mul11[a0] as int32, mt.Mul13[a1] as int32), Xor8(t, mt.Mul9[a2] as int32, mt.Mul14[a3] as int32));
+        } else {
+            r0 = Xor8(t, Xor8(t, mt.Mul2[a0] as int32, mt.Mul3[a1] as int32), Xor8(t, a2, a3));
+            r1 = Xor8(t, Xor8(t, a0, mt.Mul2[a1] as int32), Xor8(t, mt.Mul3[a2] as int32, a3));
+            r2 = Xor8(t, Xor8(t, a0, a1), Xor8(t, mt.Mul2[a2] as int32, mt.Mul3[a3] as int32));
+            r3 = Xor8(t, Xor8(t, mt.Mul3[a0] as int32, a1), Xor8(t, a2, mt.Mul2[a3] as int32));
+        }
+        state[o] = r0; state[o + 1] = r1; state[o + 2] = r2; state[o + 3] = r3;
+        c += 1;
+    }
+}
+
+fn HasValidKey(key: bytes) -> bool {
+    let n = key.Len();
+    return n == 16 || n == 24 || n == 32;
+}
+
+fn EncryptBlockRaw(key: bytes, block: bytes, sbox: bytes, mt: MulTables) -> bytes {
+    let rk = ExpandKey(key, sbox, mt.Xor);
+    let nr = key.Len() / 4 + 6;
+    let state = Bytes.New(16);
+    var i: int32 = 0;
+    while (i < 16) { state[i] = block[i]; i += 1; }
+    AddRoundKey(state, rk, 0, mt.Xor);
+    var round = 1;
+    while (round <= nr) {
+        SubBytes(state, sbox);
+        ShiftRows(state, false);
+        if (round < nr) { MixColumns(state, mt, false); }
+        AddRoundKey(state, rk, round * 16, mt.Xor);
+        round += 1;
+    }
+    return state;
+}
+
+fn DecryptBlockRaw(key: bytes, block: bytes, sbox: bytes, mt: MulTables) -> bytes {
+    let inv = InvSbox(sbox);
+    let rk = ExpandKey(key, sbox, mt.Xor);
+    let nr = key.Len() / 4 + 6;
+    let state = Bytes.New(16);
+    var i: int32 = 0;
+    while (i < 16) { state[i] = block[i]; i += 1; }
+    AddRoundKey(state, rk, nr * 16, mt.Xor);
+    var round = nr - 1;
+    while (round >= 1) {
+        ShiftRows(state, true);
+        SubBytes(state, inv);
+        AddRoundKey(state, rk, round * 16, mt.Xor);
+        MixColumns(state, mt, true);
+        round -= 1;
+    }
+    ShiftRows(state, true);
+    SubBytes(state, inv);
+    AddRoundKey(state, rk, 0, mt.Xor);
+    return state;
+}
+
+pub fn AesEncryptBlockHex(keyHex: string, blockHex: string) -> string {
+    let key = Crypto.HexDecodeBytes(keyHex);
+    let block = Crypto.HexDecodeBytes(blockHex);
+    if (!HasValidKey(key) || block.Len() != 16) { return ""; }
+    return Crypto.HexEncode(EncryptBlockRaw(key, block, Sbox(), MakeTables()));
+}
+
+pub fn AesDecryptBlockHex(keyHex: string, blockHex: string) -> string {
+    let key = Crypto.HexDecodeBytes(keyHex);
+    let block = Crypto.HexDecodeBytes(blockHex);
+    if (!HasValidKey(key) || block.Len() != 16) { return ""; }
+    return Crypto.HexEncode(DecryptBlockRaw(key, block, Sbox(), MakeTables()));
+}
+
+fn XorBytesInto(out: bytes, outOffset: int32, a: bytes, b: bytes, t: bytes) {
+    var i: int32 = 0;
+    while (i < 16) {
+        out[outOffset + i] = Xor8(t, a[i] as int32, b[i] as int32);
+        i += 1;
+    }
+}
+
+pub fn AesCbcEncryptRawHex(keyHex: string, ivHex: string, dataHex: string) -> string {
+    let key = Crypto.HexDecodeBytes(keyHex);
+    let iv = Crypto.HexDecodeBytes(ivHex);
+    let data = Crypto.HexDecodeBytes(dataHex);
+    if (!HasValidKey(key) || iv.Len() != 16 || data.Len() % 16 != 0) { return ""; }
+    let sbox = Sbox();
+    let mt = MakeTables();
+    let out = Bytes.New(data.Len());
+    let prev = Bytes.New(16);
+    var i: int32 = 0;
+    while (i < 16) { prev[i] = iv[i]; i += 1; }
+    let block = Bytes.New(16);
+    var pos: int32 = 0;
+    while (pos < data.Len()) {
+        var j: int32 = 0;
+        while (j < 16) { block[j] = Xor8(mt.Xor, data[pos + j] as int32, prev[j] as int32); j += 1; }
+        let enc = EncryptBlockRaw(key, block, sbox, mt);
+        j = 0;
+        while (j < 16) { out[pos + j] = enc[j]; prev[j] = enc[j]; j += 1; }
+        pos += 16;
+    }
+    return Crypto.HexEncode(out);
+}
+
+pub fn AesCbcDecryptRawHex(keyHex: string, ivHex: string, dataHex: string) -> string {
+    let key = Crypto.HexDecodeBytes(keyHex);
+    let iv = Crypto.HexDecodeBytes(ivHex);
+    let data = Crypto.HexDecodeBytes(dataHex);
+    if (!HasValidKey(key) || iv.Len() != 16 || data.Len() % 16 != 0) { return ""; }
+    let sbox = Sbox();
+    let mt = MakeTables();
+    let out = Bytes.New(data.Len());
+    let prev = Bytes.New(16);
+    var i: int32 = 0;
+    while (i < 16) { prev[i] = iv[i]; i += 1; }
+    let block = Bytes.New(16);
+    var pos: int32 = 0;
+    while (pos < data.Len()) {
+        var j: int32 = 0;
+        while (j < 16) { block[j] = data[pos + j]; j += 1; }
+        let dec = DecryptBlockRaw(key, block, sbox, mt);
+        j = 0;
+        while (j < 16) {
+            out[pos + j] = Xor8(mt.Xor, dec[j] as int32, prev[j] as int32);
+            prev[j] = block[j];
+            j += 1;
+        }
+        pos += 16;
+    }
+    return Crypto.HexEncode(out);
+}
+
+pub fn AesCbcEncryptHex(keyHex: string, ivHex: string, plainHex: string) -> string {
+    let key = Crypto.HexDecodeBytes(keyHex);
+    if (!HasValidKey(key)) { return ""; }
+    let plain = Crypto.HexDecodeBytes(plainHex);
+    let pad = 16 - (plain.Len() % 16);
+    let padded = Bytes.New(plain.Len() + pad);
+    var i: int32 = 0;
+    while (i < plain.Len()) { padded[i] = plain[i]; i += 1; }
+    while (i < padded.Len()) { padded[i] = pad; i += 1; }
+    return AesCbcEncryptRawHex(keyHex, ivHex, Crypto.HexEncode(padded));
+}
+
+pub fn AesCbcDecryptHex(keyHex: string, ivHex: string, cipherHex: string) -> string {
+    let key = Crypto.HexDecodeBytes(keyHex);
+    if (!HasValidKey(key)) { return ""; }
+    let cipher = Crypto.HexDecodeBytes(cipherHex);
+    if (cipher.Len() == 0 || cipher.Len() % 16 != 0) { return ""; }
+    let rawHex = AesCbcDecryptRawHex(keyHex, ivHex, cipherHex);
+    if (rawHex == "") { return ""; }
+    let raw = Crypto.HexDecodeBytes(rawHex);
+    let pad = raw[raw.Len() - 1] as int32;
+    if (pad < 1 || pad > 16 || pad > raw.Len()) { return ""; }
+    var i: int32 = raw.Len() - pad;
+    while (i < raw.Len()) {
+        if ((raw[i] as int32) != pad) { return ""; }
+        i += 1;
+    }
+    let limit = raw.Len() - pad;
+    let out = Bytes.New(limit);
+    i = 0;
+    while (i < limit) { out[i] = raw[i]; i += 1; }
+    return Crypto.HexEncode(out);
+}
+
+pub fn AesCtrHex(keyHex: string, counterHex: string, dataHex: string) -> string {
+    let key = Crypto.HexDecodeBytes(keyHex);
+    let counter = Crypto.HexDecodeBytes(counterHex);
+    let data = Crypto.HexDecodeBytes(dataHex);
+    if (!HasValidKey(key) || counter.Len() != 16) { return ""; }
+    let sbox = Sbox();
+    let mt = MakeTables();
+    let out = Bytes.New(data.Len());
+    let ctr = Bytes.New(16);
+    var i: int32 = 0;
+    while (i < 16) { ctr[i] = counter[i]; i += 1; }
+    var pos: int32 = 0;
+    while (pos < data.Len()) {
+        let stream = EncryptBlockRaw(key, ctr, sbox, mt);
+        var j: int32 = 0;
+        while (j < 16 && pos + j < data.Len()) {
+            out[pos + j] = Xor8(mt.Xor, data[pos + j] as int32, stream[j] as int32);
+            j += 1;
+        }
+        var k: int32 = 15;
+        var carry = true;
+        while (k >= 0 && carry) {
+            let v = (ctr[k] as int32) + 1;
+            if (v < 256) { ctr[k] = v; carry = false; } else { ctr[k] = 0; k -= 1; }
+        }
+        pos += 16;
+    }
+    return Crypto.HexEncode(out);
+}
+
+fn HexByte(v: int32) -> string {
+    let b = Bytes.New(1);
+    b[0] = v;
+    return Crypto.HexEncode(b);
+}
+
+// RFC 5869 HKDF-Extract with HMAC-SHA256; salt/ikm are hex bytes.
+pub fn HkdfExtractSha256Hex(saltHex: string, ikmHex: string) -> string {
+    return Crypto.HmacSha256Hex(saltHex, ikmHex);
+}
+
+// RFC 5869 HKDF-Expand; length is output bytes, up to 255*32.
+pub fn HkdfExpandSha256Hex(prkHex: string, infoHex: string, length: int64) -> string {
+    if (length <= 0 || length > 8160) { return ""; }
+    let blocks = (length + 31) / 32;
+    var outHex = "";
+    var prevHex = "";
+    var i: int64 = 1;
+    while (i <= blocks) {
+        let msgHex = prevHex + infoHex + HexByte(i as int32);
+        prevHex = Crypto.HmacSha256Hex(prkHex, msgHex);
+        outHex = outHex + prevHex;
+        i += 1;
+    }
+    return outHex.Substr(0, (length * 2) as int32);
+}
+
+// One-shot HKDF-SHA256 convenience wrapper.
+pub fn HkdfSha256Hex(saltHex: string, ikmHex: string, infoHex: string, length: int64) -> string {
+    return HkdfExpandSha256Hex(HkdfExtractSha256Hex(saltHex, ikmHex), infoHex, length);
+}
+
+// Constant-time comparison for equal-length hex strings.
+pub fn EqualHex(a: string, b: string) -> bool {
+    if (a.Len() != b.Len()) { return false; }
+    var diff: int64 = 0;
+    var i: int64 = 0;
+    while (i < a.Len()) {
+        if (a.Substr(i as int32, 1) != b.Substr(i as int32, 1)) { diff += 1; }
+        i += 1;
+    }
+    return diff == 0;
+}
+
+pub fn RandomHex(byteLength: int64) -> string {
+    if (byteLength <= 0) { return ""; }
+    var outHex = "";
+    while ((outHex.Len() / 2) < byteLength) {
+        outHex = outHex + Uuid.New();
+    }
+    return outHex.Substr(0, (byteLength * 2) as int32);
+}

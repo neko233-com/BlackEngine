@@ -1,0 +1,458 @@
+// wang-mongo — BSON codec and MongoDB OP_MSG (2013) client over plaintext TCP.
+// Scope: BSON documents/arrays/primitives, hello/ping/insert/find/count/delete.
+
+pub class Node {
+    Kind: string;
+    Key: string;
+    Str: string;
+    I: int64;
+    F: float64;
+    B: bool;
+    Hex: string;
+    Children: List<Node>;
+}
+
+fn Nodes() -> List<Node> { return List.New(); }
+
+pub fn NewDoc() -> Node {
+    return new Node { Kind: "doc", Key: "", Str: "", I: 0, F: 0.0, B: false, Hex: "", Children: Nodes() };
+}
+
+pub fn NewArray() -> Node {
+    return new Node { Kind: "array", Key: "", Str: "", I: 0, F: 0.0, B: false, Hex: "", Children: Nodes() };
+}
+
+fn Child(kind: string, key: string) -> Node {
+    return new Node { Kind: kind, Key: key, Str: "", I: 0, F: 0.0, B: false, Hex: "", Children: Nodes() };
+}
+
+pub fn SetString(d: Node, key: string, v: string) -> Node {
+    let n = Child("string", key); n.Str = v; d.Children.Push(n); return d;
+}
+pub fn SetInt32(d: Node, key: string, v: int64) -> Node {
+    let n = Child("int32", key); n.I = v; d.Children.Push(n); return d;
+}
+pub fn SetInt64(d: Node, key: string, v: int64) -> Node {
+    let n = Child("int64", key); n.I = v; d.Children.Push(n); return d;
+}
+pub fn SetDouble(d: Node, key: string, v: float64) -> Node {
+    let n = Child("double", key); n.F = v; d.Children.Push(n); return d;
+}
+pub fn SetBool(d: Node, key: string, v: bool) -> Node {
+    let n = Child("bool", key); n.B = v; d.Children.Push(n); return d;
+}
+pub fn SetNull(d: Node, key: string) -> Node {
+    let n = Child("null", key); d.Children.Push(n); return d;
+}
+pub fn SetBinaryHex(d: Node, key: string, data_hex: string) -> Node {
+    let n = Child("binary", key); n.Hex = data_hex.ToLower(); d.Children.Push(n); return d;
+}
+pub fn SetOid(d: Node, key: string, oid_hex: string) -> Node {
+    let n = Child("oid", key); n.Hex = oid_hex.ToLower(); d.Children.Push(n); return d;
+}
+pub fn SetDate(d: Node, key: string, ms: int64) -> Node {
+    let n = Child("date", key); n.I = ms; d.Children.Push(n); return d;
+}
+pub fn SetDoc(d: Node, key: string, sub: Node) -> Node {
+    var n = Child("doc", key);
+    if (sub.Kind == "array") { n = Child("array", key); }
+    var i: int64 = 0;
+    while (i < sub.Children.Len()) { n.Children.Push(sub.Children.Get(i as int32)); i += 1; }
+    d.Children.Push(n); return d;
+}
+pub fn PushDoc(a: Node, sub: Node) -> Node {
+    let n = Child("doc", ""); n.Key = ToString(a.Children.Len());
+    var i: int64 = 0;
+    while (i < sub.Children.Len()) { n.Children.Push(sub.Children.Get(i as int32)); i += 1; }
+    a.Children.Push(n); return n;
+}
+pub fn PushString(a: Node, v: string) -> Node {
+    let n = Child("string", ""); n.Key = ToString(a.Children.Len()); n.Str = v; a.Children.Push(n); return n;
+}
+pub fn PushInt32(a: Node, v: int64) -> Node {
+    let n = Child("int32", ""); n.Key = ToString(a.Children.Len()); n.I = v; a.Children.Push(n); return n;
+}
+pub fn PushInt64(a: Node, v: int64) -> Node {
+    let n = Child("int64", ""); n.Key = ToString(a.Children.Len()); n.I = v; a.Children.Push(n); return n;
+}
+pub fn PushBool(a: Node, v: bool) -> Node {
+    let n = Child("bool", ""); n.Key = ToString(a.Children.Len()); n.B = v; a.Children.Push(n); return n;
+}
+pub fn PushDouble(a: Node, v: float64) -> Node {
+    let n = Child("double", ""); n.Key = ToString(a.Children.Len()); n.F = v; a.Children.Push(n); return n;
+}
+pub fn PushNull(a: Node) -> Node {
+    let n = Child("null", ""); n.Key = ToString(a.Children.Len()); a.Children.Push(n); return n;
+}
+
+pub fn Find(d: Node, key: string) -> Node {
+    var i: int64 = 0;
+    while (i < d.Children.Len()) {
+        let n = d.Children.Get(i as int32);
+        if (n.Key == key) { return n; }
+        i += 1;
+    }
+    return Child("missing", key);
+}
+pub fn Has(d: Node, key: string) -> bool { return Find(d, key).Kind != "missing"; }
+pub fn GetString(d: Node, key: string) -> string { let n = Find(d, key); if (n.Kind == "string") { return n.Str; } return ""; }
+pub fn GetInt(d: Node, key: string) -> int64 {
+    let n = Find(d, key);
+    if (n.Kind == "int32" || n.Kind == "int64" || n.Kind == "date") { return n.I; }
+    if (n.Kind == "double") { return n.F as int64; }
+    return 0;
+}
+pub fn GetDouble(d: Node, key: string) -> float64 {
+    let n = Find(d, key);
+    if (n.Kind == "double") { return n.F; }
+    if (n.Kind == "int32" || n.Kind == "int64") { return n.I as float64; }
+    return 0.0;
+}
+pub fn GetBool(d: Node, key: string) -> bool { let n = Find(d, key); if (n.Kind == "bool") { return n.B; } return false; }
+pub fn GetDoc(d: Node, key: string) -> Node { let n = Find(d, key); if (n.Kind == "doc") { return n; } return NewDoc(); }
+pub fn GetArray(d: Node, key: string) -> Node { let n = Find(d, key); if (n.Kind == "array") { return n; } return NewArray(); }
+
+// ---- BSON codec ----
+
+fn HexByte(v: int64) -> string {
+    let digits: string = "0123456789abcdef";
+    let n: int64 = v % 256;
+    let hi: int64 = (n - n % 16) / 16;
+    let lo: int64 = n % 16;
+    return digits.Substr(hi as int32, 1) + digits.Substr(lo as int32, 1);
+}
+
+fn HexVal(c: string) -> int64 {
+    if (c >= "0" && c <= "9") { return c.ToI64(); }
+    if (c == "a" || c == "A") { return 10; }
+    if (c == "b" || c == "B") { return 11; }
+    if (c == "c" || c == "C") { return 12; }
+    if (c == "d" || c == "D") { return 13; }
+    if (c == "e" || c == "E") { return 14; }
+    if (c == "f" || c == "F") { return 15; }
+    return 0;
+}
+
+fn LeHex(v: int64, width: int64) -> string {
+    var out: string = "";
+    var x: int64 = v;
+    var i: int64 = 0;
+    while (i < width) { out += HexByte(x % 256); x = x / 256; i += 1; }
+    return out;
+}
+
+fn ReadLE(hex: string, pos: int64, width: int64) -> int64 {
+    var v: int64 = 0;
+    var i: int64 = width - 1;
+    while (i >= 0) {
+        let hi: int64 = HexVal(hex.Substr((pos + i * 2) as int32, 1));
+        let lo: int64 = HexVal(hex.Substr((pos + i * 2 + 1) as int32, 1));
+        v = v * 256 + hi * 16 + lo;
+        i -= 1;
+    }
+    return v;
+}
+
+fn TypeCode(kind: string) -> string {
+    if (kind == "double") { return "01"; }
+    if (kind == "string") { return "02"; }
+    if (kind == "doc") { return "03"; }
+    if (kind == "array") { return "04"; }
+    if (kind == "binary") { return "05"; }
+    if (kind == "oid") { return "07"; }
+    if (kind == "bool") { return "08"; }
+    if (kind == "date") { return "09"; }
+    if (kind == "null") { return "0a"; }
+    if (kind == "int32") { return "10"; }
+    if (kind == "int64") { return "12"; }
+    return "0a";
+}
+
+fn CStringHex(text: string) -> string { return Crypto.HexEncode(text) + "00"; }
+
+fn EncodeNode(d: Node) -> string {
+    var body: string = "";
+    var i: int64 = 0;
+    while (i < d.Children.Len()) {
+        let n = d.Children.Get(i as int32);
+        var key: string = n.Key;
+        if (d.Kind == "array") { key = ToString(i); }
+        body += TypeCode(n.Kind) + CStringHex(key);
+        if (n.Kind == "double") {
+            body += LeHex((Math.Float64ToBits(n.F)) as int64, 8);
+        } else if (n.Kind == "string") {
+            let text_hex: string = Crypto.HexEncode(n.Str);
+            body += LeHex(text_hex.Len() / 2 + 1, 4) + text_hex + "00";
+        } else if (n.Kind == "doc") {
+            body += EncodeNode(n);
+        } else if (n.Kind == "array") {
+            body += EncodeNode(n);
+        } else if (n.Kind == "binary") {
+            body += LeHex(n.Hex.Len() / 2, 4) + "00" + n.Hex;
+        } else if (n.Kind == "oid") {
+            body += n.Hex;
+        } else if (n.Kind == "bool") {
+            if (n.B) { body += "01"; } else { body += "00"; }
+        } else if (n.Kind == "date") {
+            body += LeHex(n.I, 8);
+        } else if (n.Kind == "int32") {
+            body += LeHex(n.I, 4);
+        } else if (n.Kind == "int64") {
+            body += LeHex(n.I, 8);
+        }
+        i += 1;
+    }
+    let total: int64 = 4 + body.Len() / 2 + 1;
+    return LeHex(total, 4) + body + "00";
+}
+
+pub fn Encode(d: Node) -> string { return EncodeNode(d); }
+pub fn LeHexPub(v: int64, width: int64) -> string { return LeHex(v, width); }
+pub fn ReadLEPub(hex: string, pos: int64, width: int64) -> int64 { return ReadLE(hex, pos, width); }
+
+class Parser {
+    Hex: string;
+    Pos: int64;
+}
+
+fn ParseCString(p: Parser) -> string {
+    var hex: string = "";
+    while (p.Pos + 2 <= p.Hex.Len()) {
+        let b: string = p.Hex.Substr(p.Pos as int32, 2);
+        p.Pos += 2;
+        if (b == "00") { break; }
+        hex += b;
+    }
+    return Crypto.HexDecode(hex);
+}
+
+fn ParseNode(p: Parser, kind: string, key: string) -> Node {
+    let n = Child(kind, key);
+    if (kind == "double") {
+        n.F = Math.Float64FromBits((ReadLE(p.Hex, p.Pos, 8)) as uint64);
+        p.Pos += 16;
+    } else if (kind == "string") {
+        let len: int64 = ReadLE(p.Hex, p.Pos, 4);
+        p.Pos += 8;
+        var payload: int64 = len - 1;
+        if (payload < 0) { payload = 0; }
+        n.Str = Crypto.HexDecode(p.Hex.Substr(p.Pos as int32, (payload * 2) as int32));
+        p.Pos += len * 2;
+    } else if (kind == "doc" || kind == "array") {
+        let sub: Node = ParseDocAt(p);
+        n.Children = sub.Children;
+    } else if (kind == "binary") {
+        let len: int64 = ReadLE(p.Hex, p.Pos, 4);
+        p.Pos += 8;
+        let subtype: string = p.Hex.Substr(p.Pos as int32, 2);
+        p.Pos += 2;
+        n.Hex = p.Hex.Substr(p.Pos as int32, (len * 2) as int32).ToLower();
+        n.Str = subtype;
+        p.Pos += len * 2;
+    } else if (kind == "oid") {
+        n.Hex = p.Hex.Substr(p.Pos as int32, 24).ToLower();
+        p.Pos += 24;
+    } else if (kind == "bool") {
+        let b: string = p.Hex.Substr(p.Pos as int32, 2);
+        p.Pos += 2;
+        n.B = b != "00";
+    } else if (kind == "date" || kind == "int64") {
+        n.I = ReadLE(p.Hex, p.Pos, 8);
+        p.Pos += 16;
+    } else if (kind == "int32") {
+        n.I = ReadLE(p.Hex, p.Pos, 4);
+        p.Pos += 8;
+    } else if (kind == "null") {
+        n.Kind = "null";
+    } else {
+        // Unknown/unsupported BSON type: retain null marker.
+        n.Kind = "unsupported";
+    }
+    return n;
+}
+
+fn ParseDocAt(p: Parser) -> Node {
+    let root = NewDoc();
+    let start: int64 = p.Pos;
+    let total: int64 = ReadLE(p.Hex, p.Pos, 4);
+    p.Pos += 8;
+    let end: int64 = start + total * 2;
+    while (p.Pos + 2 <= p.Hex.Len() && p.Pos < end - 2) {
+        let code: string = p.Hex.Substr(p.Pos as int32, 2);
+        p.Pos += 2;
+        if (code == "00") { break; }
+        let key: string = ParseCString(p);
+        var kind: string = "unsupported";
+        if (code == "01") { kind = "double"; }
+        else if (code == "02") { kind = "string"; }
+        else if (code == "03") { kind = "doc"; }
+        else if (code == "04") { kind = "array"; }
+        else if (code == "05") { kind = "binary"; }
+        else if (code == "07") { kind = "oid"; }
+        else if (code == "08") { kind = "bool"; }
+        else if (code == "09") { kind = "date"; }
+        else if (code == "0a") { kind = "null"; }
+        else if (code == "10") { kind = "int32"; }
+        else if (code == "12") { kind = "int64"; }
+        // Skip unsupported BSON values conservatively.
+        if (kind == "unsupported") { break; }
+        let node = ParseNode(p, kind, key);
+        root.Children.Push(node);
+    }
+    p.Pos = end;
+    return root;
+}
+
+pub fn Decode(hex: string) -> Node {
+    let p = new Parser { Hex: hex.ToLower(), Pos: 0 };
+    return ParseDocAt(p);
+}
+
+// ---- OP_MSG client ----
+
+fn RecvExactHex(h: int64, n: int64) -> string {
+    var out: string = "";
+    while (out.Len() < n * 2) {
+        let part: string = Net.TcpRecvHex(h, (n - out.Len() / 2) as int32);
+        if (part == "") { break; }
+        out += part;
+    }
+    return out;
+}
+
+pub class CommandResult {
+    Ok: bool;
+    Reply: Node;
+    Error: string;
+    RequestId: int64;
+}
+
+pub class Client {
+    handle: int64;
+    host: string;
+    port: int64;
+    request_id: int64;
+    database: string;
+    connected: bool;
+
+    pub fn Connect(host: string, port: int64, database: string) -> Client {
+        let h: int64 = Net.TcpConnect(host + ":" + ToString(port));
+        if (h < 0) { Panic("mongo: connect failed"); }
+        Net.SetTimeout(h, 5000);
+        var db: string = database;
+        if (db == "") { db = "test"; }
+        return new Client { handle: h, host: host, port: port, request_id: 0, database: db, connected: true };
+    }
+
+    fn Command(cmd: Node) -> CommandResult {
+        let d = NewDoc();
+        var i: int64 = 0;
+        while (i < cmd.Children.Len()) { d.Children.Push(cmd.Children.Get(i as int32)); i += 1; }
+        SetString(d, "$db", self.database);
+        let bson: string = Encode(d);
+        self.request_id += 1;
+        let body_len: int64 = 4 + 1 + bson.Len() / 2;
+        let total: int64 = 16 + body_len;
+        let frame: string = LeHex(total, 4) + LeHex(self.request_id, 4) + "00000000" + "dd070000" + "00000000" + "00" + bson;
+        Net.TcpSendHex(self.handle, frame);
+        let header: string = RecvExactHex(self.handle, 16);
+        if (header.Len() < 32) {
+            return new CommandResult { Ok: false, Reply: NewDoc(), Error: "connection_closed", RequestId: 0 };
+        }
+        let length: int64 = ReadLE(header, 0, 4);
+        let resp_to: int64 = ReadLE(header, 16, 4);
+        let op: int64 = ReadLE(header, 24, 4);
+        if (length < 21 || length > 48000000) {
+            return new CommandResult { Ok: false, Reply: NewDoc(), Error: "bad_message_length", RequestId: resp_to };
+        }
+        let rest: string = RecvExactHex(self.handle, length - 16);
+        if (rest.Len() != (length - 16) * 2) {
+            return new CommandResult { Ok: false, Reply: NewDoc(), Error: "truncated_message", RequestId: resp_to };
+        }
+        if (op != 2013) {
+            return new CommandResult { Ok: false, Reply: NewDoc(), Error: "unexpected_opcode:" + ToString(op), RequestId: resp_to };
+        }
+        // Skip flagBits (4 bytes); expect section kind 0 (body).
+        var pos: int64 = 8;
+        while (pos + 2 <= rest.Len()) {
+            let kind: string = rest.Substr(pos as int32, 2);
+            pos += 2;
+            if (kind == "00") {
+                let reply: Node = Decode(rest.Substr(pos as int32, rest.Len() - pos as int32));
+                let ok_v: float64 = GetDouble(reply, "ok");
+                let ok_i: int64 = GetInt(reply, "ok");
+                let good: bool = ok_v == 1.0 || ok_i == 1;
+                var err: string = "";
+                if (!good) { err = GetString(reply, "errmsg"); if (err == "") { err = "command_failed"; } }
+                return new CommandResult { Ok: good, Reply: reply, Error: err, RequestId: resp_to };
+            }
+            if (kind == "01") {
+                // Skip document sequence section: int32 size includes size itself.
+                let size: int64 = ReadLE(rest, pos, 4);
+                pos += size * 2;
+            } else {
+                break;
+            }
+        }
+        return new CommandResult { Ok: false, Reply: NewDoc(), Error: "missing_body_section", RequestId: resp_to };
+    }
+
+    pub fn Ping() -> CommandResult {
+        let cmd = NewDoc();
+        SetInt32(cmd, "ping", 1);
+        return self.Command(cmd);
+    }
+
+    pub fn Hello() -> CommandResult {
+        let cmd = NewDoc();
+        SetInt32(cmd, "hello", 1);
+        return self.Command(cmd);
+    }
+
+    pub fn Insert(collection: string, docs: List<Node>) -> CommandResult {
+        let cmd = NewDoc();
+        SetString(cmd, "insert", collection);
+        let arr = NewArray();
+        var i: int64 = 0;
+        while (i < docs.Len()) { PushDoc(arr, docs.Get(i as int32)); i += 1; }
+        SetDoc(cmd, "documents", arr);
+        SetBool(cmd, "ordered", true);
+        return self.Command(cmd);
+    }
+
+    pub fn Find(collection: string, filter: Node, limit: int64) -> CommandResult {
+        let cmd = NewDoc();
+        SetString(cmd, "find", collection);
+        SetDoc(cmd, "filter", filter);
+        if (limit > 0) { SetInt64(cmd, "limit", limit); }
+        return self.Command(cmd);
+    }
+
+    pub fn Count(collection: string, filter: Node) -> CommandResult {
+        let cmd = NewDoc();
+        SetString(cmd, "count", collection);
+        SetDoc(cmd, "query", filter);
+        return self.Command(cmd);
+    }
+
+    pub fn DeleteOne(collection: string, filter: Node) -> CommandResult {
+        let cmd = NewDoc();
+        SetString(cmd, "delete", collection);
+        let arr = NewArray();
+        let spec = NewDoc();
+        SetDoc(spec, "q", filter);
+        SetInt32(spec, "limit", 1);
+        PushDoc(arr, spec);
+        SetDoc(cmd, "deletes", arr);
+        return self.Command(cmd);
+    }
+
+    pub fn Close() -> void {
+        if (self.connected) { Net.Close(self.handle); self.connected = false; }
+    }
+}
+
+pub fn Connect(host: string, port: int64, database: string) -> Client {
+    let c = new Client { handle: 0, host: host, port: port, request_id: 0, database: database, connected: false };
+    return c.Connect(host, port, database);
+}

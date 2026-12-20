@@ -52,6 +52,7 @@ pwsh -NoProfile -File ./tools/be.ps1 goals pending
 | [Wang 游戏资源库](docs/asset-library.md) | 代码、图片和音效随库维护，按组导入，校验 SHA-256 并复用已有文件。 |
 | [blackengine-asset Manager](docs/asset-manager.md) | YooAsset 3.0.7 风格清单/版本/依赖/下载/缓存/参考计数管理器，以及微信小游戏智能分包与边玩边下规划。 |
 | [glTF/GLB 资产导入校验](docs/gltf-import.md) | Vendored 官方 `wang-gltf` v0.3.0：`be asset gltf` / `GltfInspect` 校验 glTF/GLB、外部 buffer 与 `.meta` 侧车，三平台交叉一致。 |
+| [官方 Wang 库](docs/official-libraries.md) | Vendored `wang-lz4` / `wang-protobuf` / `wang-crypto` / `wang-mongo` / `wang-tiled` / `wang-obj` / `wang-gltf` / `wang-aseprite`；LZ4 离线 CLI 与三平台交叉回归。 |
 | [UI 预设](docs/ui-presets.md) | 可缩放小地图、标记筛选与命中、生命和能量条、稀疏背包与物品拆分。 |
 | [2D Shader](docs/shader2d.md) | Windows WGL 图集绘制、描边、受击闪色、溶解、乘色和透明度。 |
 
