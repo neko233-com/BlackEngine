@@ -18,8 +18,30 @@ import "../../packages/wanglib/src/Boundary.wang" as boundary;
 import "../../packages/wanglib/src/CodeUnit.wang" as codeunit;
 import "../../packages/wanglib/src/Verifier.wang" as verifier;
 import "../../packages/wanglib/src/Interpreter.wang" as interpreter;
+import "../../packages/wanglib/src/StackMap.wang" as stackmap;
 
 @Version("1")
+
+// WyABI native-entry trampoline: hosts implement this interface and bind it to
+// a MethodTable slot via BindNativeEntry. This is the Wang-side entry hook;
+// emitting native code (Cranelift) remains in the Wang compiler (see docs).
+pub interface NativeEntry {
+    fn Call(args: List<int64>) -> interpreter.ExecResult;
+}
+
+// Concrete fallback implementation so AOT builds that import this module but
+// register no native entry still have a dispatchable implementation.
+pub class UnboundNativeEntry implements NativeEntry {
+    fn Call(args: List<int64>) -> interpreter.ExecResult {
+        return interpreter.FailExec("native entry unbound");
+    }
+}
+
+pub class NativeSlot {
+    handle: int64;
+    generation: int64;
+    entry: NativeEntry;
+}
 
 pub class InstallResult {
     ok: bool;
@@ -38,6 +60,7 @@ pub class WanglibRuntime {
     old_image: meta.WangImage;
     current: wl.Lib2Image;
     last_error: string;
+    natives: List<NativeSlot>;
 }
 
 fn EmptyLib() -> wl.Lib2Image {
@@ -57,6 +80,7 @@ pub fn NewRuntime() -> WanglibRuntime {
         old_image: meta.NewImage(0, 0, 0),
         current: EmptyLib(),
         last_error: "",
+        natives: List.New(),
     };
 }
 
@@ -167,10 +191,74 @@ pub fn GetHandle(rt: WanglibRuntime, handle: int64) -> int64 {
     return ht.Get(rt.handles, handle);
 }
 
+// ---------------------------------------------------------------------------
+// GC wiring: stack-map roots -> HandleTable mark -> sweep.
+// ---------------------------------------------------------------------------
+
+// Reclaim handle slots not reachable from the Ref slots at safepoint `pc`.
+// `frame_words` holds the int64 word values at that pc (same order as slots).
+// Returns the number of reclaimed handle slots; live roots stay valid.
+pub fn GcCollect(rt: WanglibRuntime, map: stackmap.StackMap, pc: int64, frame_words: List<int64>) -> int64 {
+    let roots = stackmap.ScanRoots(map, pc, frame_words);
+    ht.BeginGc(rt.handles);
+    var i: int64 = 0;
+    while (i < roots.Len()) {
+        ht.Mark(rt.handles, roots.Get(i as int32));
+        i += 1;
+    }
+    return ht.Sweep(rt.handles);
+}
+
+// Number of live handle slots (after installs and any GcCollect).
+pub fn HandleCount(rt: WanglibRuntime) -> int64 {
+    return ht.Live(rt.handles);
+}
+
+// ---------------------------------------------------------------------------
+// WyABI native entry
+// ---------------------------------------------------------------------------
+
+// Bind a native entry to a MethodKey. First bind seeds generation 1; a later
+// bind requires a strictly larger generation and hot-rebinds the slot.
+pub fn BindNativeEntry(rt: WanglibRuntime, key: mt.MethodKey, generation: int64, entry: NativeEntry) -> mt.TableResult {
+    let handle = mt.Declare(rt.table, key);
+    let probe = mt.Resolve(rt.table, handle, 0);
+    var res = new mt.TableResult { ok: false, error: "", handle: -1, generation: 0, impl_kind: 0, entry: 0, unit: 0, method: 0 };
+    if (probe.impl_kind == mt.IMPL_UNRESOLVED) {
+        res = mt.Bind(rt.table, handle, mt.IMPL_NATIVE, 0, 0, 0);
+    } else {
+        res = mt.Rebind(rt.table, handle, generation, mt.IMPL_NATIVE, 0, 0, 0);
+    }
+    if (!res.ok) { rt.last_error = res.error; return res; }
+    var found: bool = false;
+    var i: int64 = 0;
+    while (i < rt.natives.Len()) {
+        let s = rt.natives.Get(i as int32);
+        if (s.handle == handle) {
+            rt.natives.Set(i as int32, new NativeSlot { handle: handle, generation: res.generation, entry: entry });
+            found = true;
+        }
+        i += 1;
+    }
+    if (!found) {
+        rt.natives.Push(new NativeSlot { handle: handle, generation: res.generation, entry: entry });
+    }
+    return res;
+}
+
 // Interpret the installed image's method bound to `handle` with the given
 // argument values. Resolves through the current generation's code unit; the
-// fragment was already verified at install time.
+// fragment was already verified at install time. Native-bound slots dispatch
+// through their registered NativeEntry instead.
 pub fn Invoke(rt: WanglibRuntime, handle: int64, args: List<int64>) -> interpreter.ExecResult {
+    var ni: int64 = 0;
+    while (ni < rt.natives.Len()) {
+        let slot = rt.natives.Get(ni as int32);
+        if (slot.handle == handle) {
+            return slot.entry.Call(args);
+        }
+        ni += 1;
+    }
     if (!rt.has_old) { return interpreter.FailExec("no installed image"); }
     var idx: int64 = -1;
     var m: int64 = 0;

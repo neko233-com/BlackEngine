@@ -1,15 +1,22 @@
 // Minimum WBC v1 reference interpreter (pure Wang, VM-executable subset).
 //
 // Alignment with ../wang: crates/wang-core/src/hybrid/bytecode.rs `run_body`.
-// This slice executes a decoded CodeUnit on i64 registers; it is a real
+// This slice executes a decoded CodeUnit on int64 registers; it is a real
 // register machine (no hard-coded return), guarded by a step limit so a
 // looping fragment cannot hang the VM.
 //
-// Supported fragment: constants (Const32/Const64), moves, i64/i32 integer
-// arithmetic, i64 comparisons, neg/not/inc/mod, conditional/unconditional
-// branches, Ret and Halt. F64 values, object allocation, field access,
-// local/native calls and bitwise And/Or/Width-wrap are NOT landed here (see
-// docs/wanglib.md "未落地项"); encountering one returns an error result.
+// Supported fragment: constants (Const32/Const64, i64 and f64 pool bits),
+// moves, i64/i32 integer arithmetic, f64 arithmetic, i64/i32 comparisons,
+// neg/not/inc/mod, conditional/unconditional branches, CallLocal recursion
+// (call depth + shared step budget), CallNative through a NativeHost
+// interface, Ret and Halt. Object allocation, field access, bitwise
+// And/Or/Width-wrap and exceptions are NOT landed here (see docs/wanglib.md
+// "未落地项"); encountering one returns an error result.
+//
+// F64 registers carry raw IEEE-754 bits in int64, matching CodeUnit pool
+// entries (tag 1 = f64 bits); arithmetic converts with
+// Math.Float64FromBits / Math.Float64ToBits. Callers of Invoke read an f64
+// result with Math.Float64FromBits(result.value).
 
 import "./CodeUnit.wang" as codeunit;
 
@@ -23,6 +30,19 @@ pub class ExecResult {
     value: int64;
     halted: bool;
     steps: int64;
+}
+
+// Host-side native callable used by CallNative. The handle is the MethodHandle
+// encoded in the instruction `imm`; the host decides how to dispatch it.
+// Results are scalars encoded as int64 (f64 results use their f64 bits).
+pub interface NativeHost {
+    fn Call(handle: int64, args: List<int64>) -> ExecResult;
+}
+
+class NoNativeHost implements NativeHost {
+    fn Call(handle: int64, args: List<int64>) -> ExecResult {
+        return FailExec("native call unsupported without host");
+    }
 }
 
 // Per-step outcome emitted by a family helper.
@@ -42,6 +62,10 @@ fn EFail(msg: string) -> ExecResult {
 // Public error constructor for engine callers that do not run Invoke directly.
 pub fn FailExec(msg: string) -> ExecResult {
     return EFail(msg);
+}
+
+fn FailAt(msg: string, counter: List<int64>) -> ExecResult {
+    return new ExecResult { ok: false, error: msg, value: 0, halted: false, steps: counter.Get(0) };
 }
 
 fn OutCont() -> StepOutcome { return new StepOutcome { kind: 0, target: 0, value: 0, err: "" }; }
@@ -74,7 +98,7 @@ fn StepConst(mc: codeunit.MethodCode, regs: List<int64>, ins: codeunit.Instructi
     }
     if (ins.imm < 0 || ins.imm >= mc.pool.Len()) { return OutErr("pool index out of range"); }
     let pc0 = mc.pool.Get(ins.imm as int32);
-    if (pc0.tag != 0) { return OutErr("f64 pool constant unsupported in slice interpreter"); }
+    // tag 0 = i64 value, tag 1 = f64 bits; both live as raw int64 bits.
     regs.Set(ins.a as int32, pc0.bits);
     return OutCont();
 }
@@ -109,6 +133,18 @@ fn StepArithI64(regs: List<int64>, ins: codeunit.Instruction) -> StepOutcome {
         v = x / y;
     }
     regs.Set(ins.a as int32, v);
+    return OutCont();
+}
+
+fn StepArithF64(regs: List<int64>, ins: codeunit.Instruction) -> StepOutcome {
+    let x = Math.Float64FromBits(regs.Get(ins.b as int32) as uint64);
+    let y = Math.Float64FromBits(regs.Get(ins.c as int32) as uint64);
+    var v: float64 = 0.0;
+    if (ins.op == codeunit.OP_ADD_F64) { v = x + y; }
+    else if (ins.op == codeunit.OP_SUB_F64) { v = x - y; }
+    else if (ins.op == codeunit.OP_MUL_F64) { v = x * y; }
+    else { v = x / y; }
+    regs.Set(ins.a as int32, Math.Float64ToBits(v) as int64);
     return OutCont();
 }
 
@@ -147,11 +183,21 @@ fn StepBranch(ins: codeunit.Instruction, truthy: bool) -> StepOutcome {
     return OutCont();
 }
 
-// Interpret method `entry` of `unit` with the given argument values.
-pub fn Invoke(unit: codeunit.CodeUnit, entry: int64, args: List<int64>) -> ExecResult {
-    if (entry < 0 || entry >= unit.methods.Len()) { return EFail("entry out of range"); }
+fn CallArgs(regs: List<int64>, base: int64, count: int64) -> List<int64> {
+    var out: List<int64> = List.New();
+    var k: int64 = 0;
+    while (k < count) {
+        out.Push(regs.Get((base + k) as int32));
+        k += 1;
+    }
+    return out;
+}
+
+fn RunBody(unit: codeunit.CodeUnit, entry: int64, args: List<int64>, host: NativeHost, depth: int64, counter: List<int64>) -> ExecResult {
+    if (depth > 64) { return FailAt("call depth exceeded", counter); }
+    if (entry < 0 || entry >= unit.methods.Len()) { return FailAt("entry out of range", counter); }
     let mc = unit.methods.Get(entry as int32);
-    if (args.Len() != mc.params.Len()) { return EFail("arg count mismatch"); }
+    if (args.Len() != mc.params.Len()) { return FailAt("arg count mismatch", counter); }
 
     var regs: List<int64> = List.New();
     var r: int64 = 0;
@@ -166,16 +212,15 @@ pub fn Invoke(unit: codeunit.CodeUnit, entry: int64, args: List<int64>) -> ExecR
     }
 
     var pc: int64 = 0;
-    var steps: int64 = 0;
     var done: bool = false;
     var result: int64 = 0;
     var halted: bool = false;
 
     while (!done) {
-        if (steps >= MAX_STEPS) { return EFail("step limit exceeded"); }
-        if (pc < 0 || pc >= mc.code.Len()) { return EFail("pc out of range"); }
+        if (counter.Get(0) >= MAX_STEPS) { return FailAt("step limit exceeded", counter); }
+        if (pc < 0 || pc >= mc.code.Len()) { return FailAt("pc out of range", counter); }
         let ins = mc.code.Get(pc as int32);
-        steps += 1;
+        counter.Set(0, counter.Get(0) + 1);
         var next: int64 = pc + 1;
         var oc: StepOutcome = OutCont();
 
@@ -187,12 +232,28 @@ pub fn Invoke(unit: codeunit.CodeUnit, entry: int64, args: List<int64>) -> ExecR
             oc = StepArithI32(regs, ins);
         } else if ((ins.op >= codeunit.OP_ADD_I64 && ins.op <= codeunit.OP_DIV_I64) || ins.op == codeunit.OP_MOD_I64) {
             oc = StepArithI64(regs, ins);
+        } else if (ins.op >= codeunit.OP_ADD_F64 && ins.op <= codeunit.OP_DIV_F64) {
+            oc = StepArithF64(regs, ins);
         } else if (ins.op == codeunit.OP_NEG_I64 || ins.op == codeunit.OP_NOT_I64 || ins.op == codeunit.OP_INC_I64) {
             oc = StepUnary(regs, ins);
         } else if ((ins.op >= codeunit.OP_EQ_I64 && ins.op <= codeunit.OP_GE_I64) || ins.op == codeunit.OP_EQ_I32 || ins.op == codeunit.OP_LT_I32 || ins.op == codeunit.OP_NE_I64) {
             oc = StepCompare(regs, ins);
         } else if (ins.op == codeunit.OP_JMP || ins.op == codeunit.OP_JZ || ins.op == codeunit.OP_JNZ) {
             oc = StepBranch(ins, regs.Get(ins.a as int32) != 0);
+        } else if (ins.op == codeunit.OP_CALL_LOCAL) {
+            if (ins.imm < 0 || ins.imm >= unit.methods.Len()) { return FailAt("local callee out of range", counter); }
+            let callee = unit.methods.Get(ins.imm as int32);
+            let call_args = CallArgs(regs, ins.b, ins.c);
+            let sub = RunBody(unit, ins.imm, call_args, host, depth + 1, counter);
+            if (!sub.ok) { return sub; }
+            if (callee.ret != codeunit.REG_VOID) { regs.Set(ins.a as int32, sub.value); }
+            oc = OutCont();
+        } else if (ins.op == codeunit.OP_CALL_NATIVE) {
+            let call_args = CallArgs(regs, ins.b, ins.c);
+            let sub = host.Call(ins.imm, call_args);
+            if (!sub.ok) { return FailAt(sub.error, counter); }
+            regs.Set(ins.a as int32, sub.value);
+            oc = OutCont();
         } else if (ins.op == codeunit.OP_RET) {
             done = true;
             if (ins.b == 1) { result = regs.Get(ins.a as int32); } else { result = 0; }
@@ -202,17 +263,30 @@ pub fn Invoke(unit: codeunit.CodeUnit, entry: int64, args: List<int64>) -> ExecR
             halted = true;
             oc = OutHalt();
         } else if (ins.op == codeunit.OP_THROW) {
-            return EFail("thrown");
+            return FailAt("thrown", counter);
         } else {
-            return EFail("opcode unsupported in slice interpreter");
+            return FailAt("opcode unsupported in slice interpreter", counter);
         }
 
-        if (oc.kind == 4) { return EFail(oc.err); }
+        if (oc.kind == 4) { return FailAt(oc.err, counter); }
         if (oc.kind == 3) { next = oc.target; }
         if (oc.kind == 1) { done = true; result = oc.value; }
         if (oc.kind == 2) { done = true; halted = true; }
         pc = next;
     }
 
-    return new ExecResult { ok: true, error: "", value: result, halted: halted, steps: steps };
+    return new ExecResult { ok: true, error: "", value: result, halted: halted, steps: counter.Get(0) };
+}
+
+// Interpret method `entry` of `unit` with the given arguments and a host for
+// CallNative instructions.
+pub fn InvokeWithHost(unit: codeunit.CodeUnit, entry: int64, args: List<int64>, host: NativeHost) -> ExecResult {
+    var counter: List<int64> = List.New();
+    counter.Push(0);
+    return RunBody(unit, entry, args, host, 0, counter);
+}
+
+// Interpret method `entry` of `unit` without a native host.
+pub fn Invoke(unit: codeunit.CodeUnit, entry: int64, args: List<int64>) -> ExecResult {
+    return InvokeWithHost(unit, entry, args, new NoNativeHost { });
 }

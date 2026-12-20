@@ -154,3 +154,90 @@ fn StackMapSlotWindowFitsRegisters() {
     let good = verifier.VerifyWithMaps(UnitOf(Method(code, 3, EmptyParams(), EmptyPool())), maps);
     Assert(good.ok);
 }
+
+@Test
+fn TypeMismatchRejected() {
+    // Const32 gives r0 the I32 type; ADD_I64 requires I64.
+    var code: List<codeunit.Instruction> = List.New();
+    code.Push(codeunit.Insn(codeunit.OP_CONST32, 0, 0, 0, 7));
+    code.Push(codeunit.Insn(codeunit.OP_ADD_I64, 1, 0, 0, 0));
+    code.Push(codeunit.Insn(codeunit.OP_RET, 1, 1, 0, 0));
+    let res = verifier.VerifyUnit(UnitOf(Method(code, 3, EmptyParams(), EmptyPool())));
+    Assert(!res.ok);
+}
+
+@Test
+fn F64TypeLatticeFlow() {
+    // f64 pool consts are REG_F64; ADD_F64 result feeds RET with f64 ret tag.
+    var code: List<codeunit.Instruction> = List.New();
+    code.Push(codeunit.Insn(codeunit.OP_CONST64, 0, 0, 0, 0));
+    code.Push(codeunit.Insn(codeunit.OP_CONST64, 1, 0, 0, 1));
+    code.Push(codeunit.Insn(codeunit.OP_ADD_F64, 2, 0, 1, 0));
+    code.Push(codeunit.Insn(codeunit.OP_RET, 2, 1, 0, 0));
+    var pool: List<codeunit.PoolConst> = List.New();
+    pool.Push(codeunit.PoolF64Bits(Math.Float64ToBits(1.5) as int64));
+    pool.Push(codeunit.PoolF64Bits(Math.Float64ToBits(2.0) as int64));
+    let mc = new codeunit.MethodCode { params: EmptyParams(), ret: codeunit.REG_F64, num_regs: 3, code: code, pool: pool };
+    Assert(verifier.VerifyUnit(UnitOf(mc)).ok);
+    // Passing an I32 into ADD_F64 is rejected.
+    var bad: List<codeunit.Instruction> = List.New();
+    bad.Push(codeunit.Insn(codeunit.OP_CONST32, 0, 0, 0, 1));
+    bad.Push(codeunit.Insn(codeunit.OP_ADD_F64, 1, 0, 0, 0));
+    bad.Push(codeunit.Insn(codeunit.OP_RET, 1, 1, 0, 0));
+    let mc_bad = new codeunit.MethodCode { params: EmptyParams(), ret: codeunit.REG_F64, num_regs: 2, code: bad, pool: EmptyPool() };
+    Assert(!verifier.VerifyUnit(UnitOf(mc_bad)).ok);
+}
+
+@Test
+fn JoinTypeConflictRejected() {
+    // Branch 1 writes const32 (I32) into r1; branch 2 writes const64 (I64).
+    // Both reach pc4 where RET expects I64 -> lattice join conflict.
+    var code: List<codeunit.Instruction> = List.New();
+    code.Push(codeunit.Insn(codeunit.OP_JZ, 0, 0, 0, 3));
+    code.Push(codeunit.Insn(codeunit.OP_CONST32, 1, 0, 0, 7));
+    code.Push(codeunit.Insn(codeunit.OP_JMP, 0, 0, 0, 4));
+    code.Push(codeunit.Insn(codeunit.OP_CONST64, 1, 0, 0, 0));
+    code.Push(codeunit.Insn(codeunit.OP_RET, 1, 1, 0, 0));
+    var pool: List<codeunit.PoolConst> = List.New();
+    pool.Push(codeunit.PoolI64(9));
+    var params: List<int64> = List.New();
+    params.Push(codeunit.REG_I64);
+    let res = verifier.VerifyUnit(UnitOf(Method(code, 3, params, pool)));
+    Assert(!res.ok);
+}
+
+@Test
+fn UninitializedOnOneBranchRejected() {
+    // r1 is written only on the fall-through branch; RET is reached from both.
+    var code: List<codeunit.Instruction> = List.New();
+    code.Push(codeunit.Insn(codeunit.OP_JZ, 0, 0, 0, 3));
+    code.Push(codeunit.Insn(codeunit.OP_CONST64, 1, 0, 0, 0));
+    code.Push(codeunit.Insn(codeunit.OP_JMP, 0, 0, 0, 4));
+    code.Push(codeunit.Insn(codeunit.OP_NOP, 0, 0, 0, 0));
+    code.Push(codeunit.Insn(codeunit.OP_RET, 1, 1, 0, 0));
+    var pool: List<codeunit.PoolConst> = List.New();
+    pool.Push(codeunit.PoolI64(5));
+    var params: List<int64> = List.New();
+    params.Push(codeunit.REG_I64);
+    let res = verifier.VerifyUnit(UnitOf(Method(code, 3, params, pool)));
+    Assert(!res.ok);
+}
+
+@Test
+fn CallLocalSignatureChecked() {
+    // Callee expects f64; caller passes i64 const -> rejected.
+    var call: List<codeunit.Instruction> = List.New();
+    call.Push(codeunit.Insn(codeunit.OP_CONST64, 0, 0, 0, 0));
+    call.Push(codeunit.Insn(codeunit.OP_CALL_LOCAL, 1, 0, 1, 1));
+    call.Push(codeunit.Insn(codeunit.OP_RET, 1, 1, 0, 0));
+    var callee_code: List<codeunit.Instruction> = List.New();
+    callee_code.Push(codeunit.Insn(codeunit.OP_RET, 0, 1, 0, 0));
+    var p_i64: List<int64> = List.New(); p_i64.Push(codeunit.REG_I64);
+    var p_f64: List<int64> = List.New(); p_f64.Push(codeunit.REG_F64);
+    var pool: List<codeunit.PoolConst> = List.New();
+    pool.Push(codeunit.PoolI64(3));
+    let u = codeunit.NewUnit();
+    u.methods.Push(new codeunit.MethodCode { params: EmptyParams(), ret: codeunit.REG_I64, num_regs: 3, code: call, pool: pool });
+    u.methods.Push(new codeunit.MethodCode { params: p_f64, ret: codeunit.REG_F64, num_regs: 1, code: callee_code, pool: EmptyPool() });
+    Assert(!verifier.VerifyUnit(u).ok);
+}

@@ -1,0 +1,87 @@
+// Runtime GC wiring (StackMap -> HandleTable) and WyABI native entry binding.
+
+import "../src/runtime/WanglibRuntime.wang" as rt;
+import "../packages/wanglib/src/StackMap.wang" as stackmap;
+import "../packages/wanglib/src/MethodTable.wang" as mt;
+import "../packages/wanglib/src/Interpreter.wang" as interpreter;
+
+@Version("1")
+
+class AddTen implements rt.NativeEntry {
+    fn Call(args: List<int64>) -> interpreter.ExecResult {
+        return new interpreter.ExecResult { ok: true, error: "", value: args.Get(0) + 10, halted: false, steps: 0 };
+    }
+}
+
+class AddTwenty implements rt.NativeEntry {
+    fn Call(args: List<int64>) -> interpreter.ExecResult {
+        return new interpreter.ExecResult { ok: true, error: "", value: args.Get(0) + 20, halted: false, steps: 0 };
+    }
+}
+
+fn Args(v: int64) -> List<int64> {
+    var a: List<int64> = List.New();
+    a.Push(v);
+    return a;
+}
+
+@Test
+fn GcReclaimsUnmarkedHandles() {
+    let r = rt.NewRuntime();
+    let root = rt.PutHandle(r, 111, 1);
+    let dead = rt.PutHandle(r, 222, 1);
+    AssertEq(rt.HandleCount(r), 2);
+    let map = stackmap.NewStackMap();
+    var slots: List<stackmap.Slot> = List.New();
+    slots.Push(stackmap.SlotRef(root));
+    slots.Push(stackmap.SlotScalar());
+    map.safepoints.Push(new stackmap.Safepoint { pc: 4, slots: slots });
+    var frame: List<int64> = List.New();
+    frame.Push(root);
+    frame.Push(0);
+    let freed = rt.GcCollect(r, map, 4, frame);
+    AssertEq(freed, 1);
+    AssertEq(rt.HandleCount(r), 1);
+    AssertEq(rt.GetHandle(r, root), 111);
+    AssertEq(rt.GetHandle(r, dead), 0);
+}
+
+@Test
+fn GcOffSafepointReclaimsNothingMarked() {
+    let r = rt.NewRuntime();
+    let h = rt.PutHandle(r, 7, 1);
+    let map = stackmap.NewStackMap();
+    var slots: List<stackmap.Slot> = List.New();
+    slots.Push(stackmap.SlotRef(h));
+    map.safepoints.Push(new stackmap.Safepoint { pc: 9, slots: slots });
+    var frame: List<int64> = List.New();
+    frame.Push(h);
+    // Wrong pc (no safepoint match) -> root set empty -> handle reclaimed.
+    let freed = rt.GcCollect(r, map, 3, frame);
+    AssertEq(freed, 1);
+    AssertEq(rt.HandleCount(r), 0);
+}
+
+@Test
+fn NativeEntryBindInvokeAndRebind() {
+    let r = rt.NewRuntime();
+    let key = mt.KeyNew(1, 0, "ping", 7);
+    let res = rt.BindNativeEntry(r, key, 1, new AddTen { });
+    Assert(res.ok);
+    AssertEq(res.generation, 1);
+    AssertEq(res.impl_kind, mt.IMPL_NATIVE);
+    let e = rt.Invoke(r, res.handle, Args(5));
+    Assert(e.ok);
+    AssertEq(e.value, 15);
+
+    let res2 = rt.BindNativeEntry(r, key, 2, new AddTwenty { });
+    Assert(res2.ok);
+    AssertEq(res2.generation, 2);
+    let e2 = rt.Invoke(r, res2.handle, Args(5));
+    Assert(e2.ok);
+    AssertEq(e2.value, 25);
+
+    // Stale generation cannot rebind.
+    let stale = rt.BindNativeEntry(r, key, 2, new AddTen { });
+    Assert(!stale.ok);
+}
