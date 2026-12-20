@@ -31,7 +31,7 @@
 | narrowphase 接触生成 | `[planned]` 仅 id 与 if 链 | 实现 `NP_SAT`（2D）/ `NP_GJK_EPA`（3D） | — |
 | 冲量求解 | `[planned]` 仅配置与 `ImpulseN/T` 缓存 | 实现 `SOLVER_SEQUENTIAL_IMPULSE` / `SOLVER_TGS_SOFT` | — |
 | 线性积分 / 2D 角度积分 / 逐体 sleep | `[implemented]` | 不重复实现 | — |
-| 3D 四元数角速度积分 / slerp | `[planned]` | 可按需补 | — |
+| 3D 四元数角速度积分 / 插值 | `[partial]` | `Physics3d.QuatIntegrate` 一阶积分 + 归一化；`PhysicsCore.QuatFixedNlerp` 最短弧 nlerp（`tests/PhysicsCore.test.wang` 16/16 双端）；真 slerp `[planned]` |
 | Mesh 几何 | 只登记 `MeshRef3` 句柄 | 从句柄取几何做碰撞 | asset / scene 拥有原始数据 |
 | 渲染侧 accumulator + alpha | `[implemented]` `RenderAdvanceSeconds` | 用 `Interpolate` 画插值帧 | render 车道绘制 |
 | 网络传输 | loopback `[implemented]`；`[planned]` 本地双实例 / socket | 业务只依赖 tick、输入序列、frame_hash | NetSync 车道接传输 |
@@ -53,8 +53,9 @@ if 链名称解析：`BroadphaseId/NarrowphaseId/SolverIdOf/TransportId(name)`�
 ### 3.2 刚体与插值
 
 `Rot2 { Angle }`（Q 弧度，按 `2πQ` 整数归一）；`QuatFixed { X,Y,Z,W }`（Q 定点四元数，`|q|² ≈ Q²`）。
+`QuatFixedNormalize(q)`（整数 isqrt 归一化，零向量显式退化为 identity）、`QuatFixedNlerp(a, b, alphaQ)`（最短弧，点积为负时翻转 b，端点 0/Q 保持逐位原值）。
 `RigidBody` 显式字段：`Id, BodyType, Dim, Mass, InvMass, Inertia, InvInertia`；2D `Position2X/Y, Angle, Velocity2X/Y, AngularVelocity2, Force2X/Y, Torque2`；3D `Position3X/Y/Z, Rotation3, Velocity3X/Y/Z, AngularVelocity3X/Y/Z, Force3X/Y/Z, Torque3X/Y/Z`；共享 `Sleeping, SleepTimer, Ccd, ShapeId, MaterialId`（后两者 `-1` 表示未绑定）。
-函数：`BodyNew/BodySetMass/BodyValidate/BodyClone/BodyHash`、`Interpolate(a, b, alphaQ)`（整数 lerp，供渲染在两快照间插值）。
+函数：`BodyNew/BodySetMass/BodyValidate/BodyClone/BodyHash`、`Interpolate(a, b, alphaQ)`（整数 lerp，供渲染在两快照间插值；位置/速度线性，`Rotation3` 走最短弧 `QuatFixedNlerp` 并归一化，修复中点非单位四元数与反向端点对消）。
 
 ### 3.3 形状
 
