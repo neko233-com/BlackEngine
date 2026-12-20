@@ -98,7 +98,7 @@ if (plan.Ok) { let json = pack.PlanJson(plan); }
 `tools/android/verify-headless.ps1` 用一次性 AVD 启动无窗口模拟器，完成启动后检查 `ro.build.version.release/sdk/abi`，可用 `-PackagePath` 推送文件并比对设备端 SHA-256；`finally` 中始终 `adb emu kill`、终止进程、删除 AVD/临时缓存，无 `-Keep` 选项。
 
 ```powershell
-pwsh -NoProfile -File ./tools/android/verify-headless.ps1 -SdkRoot D:/android-sdk -SystemImage 'system-images;android-30;aosp_atd;x86_64' -PackagePath ./dist/game.zip
+pwsh -NoProfile -File ./tools/android/verify-headless.ps1 -SdkRoot /path/to/android-sdk -SystemImage 'system-images;android-30;aosp_atd;x86_64' -PackagePath ./dist/game.zip
 ```
 
 Linux 无 `/dev/kvm` 时自动设置 `ANDROID_I_WANT_MY_TCG=yes -accel off`（软件 TCG 冷启动约数分钟）；如项目文件系统不支持 QEMU 写锁，请用 `-TempRoot /tmp/<ext4目录>`，脚本仍会清空该目录。结果仅证明模拟器启动、ADB/ABI 与文件完整性，不冒充微信开发者工具或 iOS 真机验收。

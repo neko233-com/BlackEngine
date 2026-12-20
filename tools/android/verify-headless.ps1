@@ -71,6 +71,9 @@ function Invoke-Adb([string[]]$Arguments, [switch]$AllowFail) {
 
 try {
     New-Item -ItemType Directory -Force -Path $avdHome, $tmpDir | Out-Null
+    if (!$JavaHome -and (Test-Path (Join-Path $SdkRoot 'jre17/bin/java'))) {
+        $JavaHome = Join-Path $SdkRoot 'jre17'
+    }
     if ($JavaHome) {
         $env:JAVA_HOME = (Resolve-Path $JavaHome).Path
         $env:PATH = (Join-Path $env:JAVA_HOME 'bin') + [IO.Path]::PathSeparator + $env:PATH
