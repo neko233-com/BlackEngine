@@ -18,6 +18,9 @@ Status labels follow `docs/interface-lock.md`.
   list, cleared and refilled per mix) plus counters.
 - Platform capability table for windows / linux / android / ios / web.
 - Rejection of invalid clip / bus / voice ids with explicit code + message.
+- Uncompressed WAV PCM decode (8/16/24/32-bit, mono/stereo) into Q15 clips,
+  see [audio-wav.md](audio-wav.md). Device capture/playback and compressed
+  codecs are still out of scope.
 
 ## Fixed-point conventions
 
@@ -70,6 +73,10 @@ Supporting PascalCase API: `AudioSourceSetVolume`, `AudioSourceSetPitch`,
 `AudioPlayed`, `AudioStopped`, constant getters (`AudioPcmOne`, `AudioPcmMin`,
 `AudioPcmMax`, `AudioPosOne`) and error-code getters.
 
+WAV file wiring lives in `Wav.wang`: `WavDecode(bytes)`, `WavDecodeFile(path,
+max_bytes)`, `WavLoadClip(s, path, id, max_bytes)` — details in
+[audio-wav.md](audio-wav.md).
+
 `AudioNew` preallocates the source table, bus gains and a byte buffer of
 `max_frames * 4` bytes. `AudioMix` never grows them; `frames > max_frames` is
 clamped and reported through `AudioLastCode`. `AudioLoadClip` copies PCM, so
@@ -87,12 +94,15 @@ caller mutations cannot change a loaded clip.
 | anything else | none | `[blocked]` | no entry in audio capability table |
 
 Backend names are a model only — no backend is opened, no device is queried.
+Offline WAV PCM decoding lives in `Wav.wang` ([audio-wav.md](audio-wav.md));
+the table above describes device backends, none of which is opened here.
 
 ## Honest boundaries
 
 - Real audio device output: `[planned]` everywhere; not implemented, not verified.
-- mp3 / ogg / any compressed decode: `[planned]`; not implemented. Only caller
-  supplied PCM fragments are accepted.
+- mp3 / ogg / FLAC / AAC / any compressed decode: `[planned]`; not implemented.
+  Uncompressed WAV PCM is decoded by `Wav.wang` (see [audio-wav.md](audio-wav.md));
+  everything else must arrive as caller-supplied Q15 PCM fragments.
 - Platform audio APIs (WASAPI / PulseAudio / ALSA / AAudio / AudioUnit /
   WebAudio): `[planned]` or `[blocked]` as tabled above; no FFI, no SDK, no
   wasm bridge in this build.
@@ -113,6 +123,11 @@ $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 Test coverage: single/multi source addition, pan routing, pitch (2.0 and 0.5),
 loop wrap, positive and negative clamp, bus gain, 3D listener pan, two-run byte
 identity, platform matrix, invalid id / duplicate clip / full-pool rejection.
+
+WAV decoder coverage: `tests/AudioWav.test.wang` 11/11 on the VM and native
+AOT (16/24/32/8-bit mono and stereo decode, exact Q15 values, interleaving
+order, explicit rejection of bad magic / truncation / float tag / bad depth,
+file round trip, double-run byte identity).
 
 This lane did not run the full `be test` suite and did not touch
 `docs/interface-lock.md` (read-only for this lane); integrator should add the

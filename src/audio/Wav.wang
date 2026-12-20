@@ -1,0 +1,233 @@
+// BlackEngine - WAV (PCM) loader, pure Wang.
+//
+// Decodes RIFF/WAVE PCM chunks into the engine's Q15 fixed-point sample list.
+// No float, no bitwise ops, no codec, no device I/O. Deterministic: identical
+// input bytes always yield the same Q15 list on the VM and under native AOT.
+//
+// Supported:
+//   - format tag 1 (PCM)
+//   - 8-bit unsigned (center 128, mapped (b - 128) * 256)
+//   - 16-bit signed little-endian (pass-through)
+//   - 24-bit signed little-endian (sign-extended, scaled >> 8; low 8 bits discarded)
+//   - 32-bit signed little-endian (scaled >> 16)
+//   - mono (1 channel) and stereo (2 channels), interleaved
+//
+// Rejected explicitly (no panic): non-RIFF, non-WAVE, missing fmt/data chunk,
+// truncated chunks, unknown format tag (extensible / IEEE float / ADPCM /
+// μ-law / A-law), unsupported channel count or bit depth, invalid sample rate,
+// empty data, data size mismatched to block alignment, sample count over cap.
+//
+// Output `pcm` is interleaved Q15 in [-32768, 32767]; frames = pcm.Len /
+// channels. The AudioSystem clip model keeps one sample per frame, so a stereo
+// clip's channel split / downmix is the host's responsibility; this module
+// only preserves the source L/R interleaving.
+
+import "AudioSystem.wang" as audio;
+import fs;
+
+@Version("1")
+
+// Hard cap on decoded samples (frames * channels) to bound memory on hostile
+// input. 16M samples ≈ 186 s stereo at 44.1 kHz.
+let WAV_MAX_SAMPLES: int64 = 16777216;
+
+pub class WavResult {
+    ok: bool;
+    error: string;
+    sample_rate: int64;
+    channels: int64;
+    bits: int64;
+    frames: int64;
+    pcm: List<int64>;
+}
+
+fn Fail(msg: string) -> WavResult {
+    return new WavResult {
+        ok: false,
+        error: msg,
+        sample_rate: 0,
+        channels: 0,
+        bits: 0,
+        frames: 0,
+        pcm: List.New(),
+    };
+}
+
+fn Magic(b: List<int64>, o: int64, a: int64, c: int64, d: int64, e: int64) -> bool {
+    if (o < 0 || o + 3 >= b.Len()) { return false; }
+    return b.Get(o as int32) == a
+        && b.Get((o + 1) as int32) == c
+        && b.Get((o + 2) as int32) == d
+        && b.Get((o + 3) as int32) == e;
+}
+
+fn U16LE(b: List<int64>, o: int64) -> int64 {
+    return b.Get(o as int32) + b.Get((o + 1) as int32) * 256;
+}
+
+fn U32LE(b: List<int64>, o: int64) -> int64 {
+    return b.Get(o as int32)
+        + b.Get((o + 1) as int32) * 256
+        + b.Get((o + 2) as int32) * 65536
+        + b.Get((o + 3) as int32) * 16777216;
+}
+
+fn ClampQ15(v: int64) -> int64 {
+    if (v < -32768) { return -32768; }
+    if (v > 32767) { return 32767; }
+    return v;
+}
+
+// Decode a caller-supplied RIFF/WAVE byte list into Q15 PCM.
+pub fn WavDecode(bytes: List<int64>) -> WavResult {
+    if (bytes.Len() < 12) { return Fail("wav: file too short for RIFF header"); }
+    // "RIFF"
+    if (!Magic(bytes, 0, 82, 73, 70, 70)) { return Fail("wav: not a RIFF file"); }
+    // "WAVE"
+    if (!Magic(bytes, 8, 87, 65, 86, 69)) { return Fail("wav: RIFF form is not WAVE"); }
+
+    var fmt_found: bool = false;
+    var format_tag: int64 = 0;
+    var channels: int64 = 0;
+    var sample_rate: int64 = 0;
+    var bits: int64 = 0;
+    var data_off: int64 = -1;
+    var data_len: int64 = 0;
+
+    var pos: int64 = 12;
+    while (pos + 8 <= bytes.Len()) {
+        let id0 = bytes.Get(pos as int32);
+        let id1 = bytes.Get((pos + 1) as int32);
+        let id2 = bytes.Get((pos + 2) as int32);
+        let id3 = bytes.Get((pos + 3) as int32);
+        let csize = U32LE(bytes, pos + 4);
+        if (csize < 0 || pos + 8 + csize > bytes.Len()) {
+            return Fail("wav: truncated or oversized chunk");
+        }
+        // "fmt "
+        if (id0 == 102 && id1 == 109 && id2 == 116 && id3 == 32) {
+            if (csize < 16) { return Fail("wav: fmt chunk too short"); }
+            format_tag = U16LE(bytes, pos + 8);
+            channels = U16LE(bytes, pos + 10);
+            sample_rate = U32LE(bytes, pos + 12);
+            bits = U16LE(bytes, pos + 22);
+            fmt_found = true;
+        } else if (id0 == 100 && id1 == 97 && id2 == 116 && id3 == 97) {
+            // "data"
+            data_off = pos + 8;
+            data_len = csize;
+        }
+        var pad: int64 = 0;
+        if (csize % 2 != 0) { pad = 1; }
+        pos = pos + 8 + csize + pad;
+    }
+
+    if (!fmt_found) { return Fail("wav: missing fmt chunk"); }
+    if (data_off < 0) { return Fail("wav: missing data chunk"); }
+    if (format_tag != 1) {
+        return Fail("wav: unsupported format tag " + ToString(format_tag));
+    }
+    if (channels != 1 && channels != 2) {
+        return Fail("wav: unsupported channel count " + ToString(channels));
+    }
+    if (bits != 8 && bits != 16 && bits != 24 && bits != 32) {
+        return Fail("wav: unsupported bit depth " + ToString(bits));
+    }
+    if (sample_rate <= 0 || sample_rate > 384000) {
+        return Fail("wav: invalid sample rate " + ToString(sample_rate));
+    }
+    if (data_len <= 0) { return Fail("wav: empty data chunk"); }
+
+    let bytes_per_sample = bits / 8;
+    let block_align = channels * bytes_per_sample;
+    if (data_len < block_align || data_len % block_align != 0) {
+        return Fail("wav: data size does not match channel/block alignment");
+    }
+    let frames = data_len / block_align;
+    if (frames * channels > WAV_MAX_SAMPLES) {
+        return Fail("wav: sample count exceeds cap");
+    }
+    if (data_off + data_len > bytes.Len()) {
+        return Fail("wav: data chunk truncated");
+    }
+
+    var pcm: List<int64> = List.New();
+    var f: int64 = 0;
+    while (f < frames) {
+        var ch: int64 = 0;
+        while (ch < channels) {
+            let off = data_off + f * block_align + ch * bytes_per_sample;
+            var s: int64 = 0;
+            if (bits == 8) {
+                let u = bytes.Get(off as int32);
+                s = (u - 128) * 256;
+            } else if (bits == 16) {
+                let lo = bytes.Get(off as int32);
+                let hi = bytes.Get((off + 1) as int32);
+                var v = lo + hi * 256;
+                if (v >= 32768) { v = v - 65536; }
+                s = v;
+            } else if (bits == 24) {
+                let b0 = bytes.Get(off as int32);
+                let b1 = bytes.Get((off + 1) as int32);
+                let b2 = bytes.Get((off + 2) as int32);
+                var v = b0 + b1 * 256 + b2 * 65536;
+                if (v >= 8388608) { v = v - 16777216; }
+                s = v / 256; // arithmetic scale to Q15; low 8 bits discarded
+            } else {
+                let b0 = bytes.Get(off as int32);
+                let b1 = bytes.Get((off + 1) as int32);
+                let b2 = bytes.Get((off + 2) as int32);
+                let b3 = bytes.Get((off + 3) as int32);
+                var v = b0 + b1 * 256 + b2 * 65536 + b3 * 16777216;
+                if (v >= 2147483648) { v = v - 4294967296; }
+                s = v / 65536; // arithmetic scale to Q15
+            }
+            pcm.Push(ClampQ15(s));
+            ch += 1;
+        }
+        f += 1;
+    }
+
+    return new WavResult {
+        ok: true,
+        error: "",
+        sample_rate: sample_rate,
+        channels: channels,
+        bits: bits,
+        frames: frames,
+        pcm: pcm,
+    };
+}
+
+// Read a file (bounded by max_bytes) and decode it. max_bytes <= 0 falls back
+// to the default 16 MiB read limit. Missing files and oversized reads fail
+// explicitly; the read path uses the proven hex round trip (read_bytes +
+// Crypto.HexDecodeBytes) for VM / native AOT parity.
+pub fn WavDecodeFile(path: string, max_bytes: int64) -> WavResult {
+    var limit = max_bytes;
+    if (limit <= 0) { limit = 16777216; }
+    if (!fs.exists(path)) { return Fail("wav: file not found"); }
+    let hex = fs.read_bytes(path);
+    var bytes: List<int64> = List.New();
+    if (hex.Len() > 0) {
+        let raw = Crypto.HexDecodeBytes(hex);
+        var i: int64 = 0;
+        while (i < raw.Len()) {
+            bytes.Push(raw[i as int32] % 256);
+            i += 1;
+        }
+    }
+    if (bytes.Len() > limit) { return Fail("wav: file exceeds byte limit"); }
+    return WavDecode(bytes);
+}
+
+// Wiring entry: decode a WAV file and register it as a clip in the AudioSystem.
+// Returns the clip id on success, -1 on failure. Does not change
+// AudioLoadClip's signature; decode errors are surfaced through the returned
+// code and can be re-inspected with WavDecodeFile.
+pub fn WavLoadClip(s: audio.AudioSystem, path: string, id: int64, max_bytes: int64) -> int64 {
+    let w = WavDecodeFile(path, max_bytes);
+    if (!w.ok) { return -1; }
+    return audio.AudioLoadClip(s, id, w.sample_rate, w.pcm);
+}

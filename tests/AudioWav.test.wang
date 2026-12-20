@@ -1,0 +1,348 @@
+// BlackEngine WAV PCM decoder tests.
+//
+// Builds synthetic RIFF/WAVE byte lists in Wang, decodes them through
+// src/audio/Wav.wang, wires the Q15 PCM into the AudioSystem clip/mix path,
+// and checks exact values, channel/frame layout, explicit rejection of bad
+// input, and bit-identical double runs. Small frame counts keep the VM fast.
+
+import "../src/audio/Wav.wang" as wav;
+import "../src/audio/AudioSystem.wang" as audio;
+import fs;
+
+@Version("1")
+
+fn Append(dst: List<int64>, src: List<int64>) {
+    var i: int64 = 0;
+    while (i < src.Len()) {
+        dst.Push(src.Get(i as int32));
+        i += 1;
+    }
+}
+
+fn U16(n: int64) -> List<int64> {
+    let out: List<int64> = List.New();
+    out.Push(n % 256);
+    out.Push((n / 256) % 256);
+    return out;
+}
+
+fn U32(n: int64) -> List<int64> {
+    let out: List<int64> = List.New();
+    out.Push(n % 256);
+    out.Push((n / 256) % 256);
+    out.Push((n / 65536) % 256);
+    out.Push((n / 16777216) % 256);
+    return out;
+}
+
+// Encode one signed raw word to little-endian bytes for the given depth.
+// Test words stay inside the source depth range.
+fn EncodeSample(bits: int64, sample: int64) -> List<int64> {
+    let out: List<int64> = List.New();
+    if (bits == 8) {
+        out.Push(sample + 128);
+    } else if (bits == 16) {
+        var v = sample;
+        if (v < 0) { v = v + 65536; }
+        Append(out, U16(v));
+    } else if (bits == 24) {
+        var v = sample;
+        if (v < 0) { v = v + 16777216; }
+        out.Push(v % 256);
+        out.Push((v / 256) % 256);
+        out.Push((v / 65536) % 256);
+    } else {
+        var v = sample;
+        if (v < 0) { v = v + 4294967296; }
+        out.Push(v % 256);
+        out.Push((v / 256) % 256);
+        out.Push((v / 65536) % 256);
+        out.Push((v / 16777216) % 256);
+    }
+    return out;
+}
+
+// words are interleaved signed raw words (frame-major, channel order).
+fn BuildWav(bits: int64, channels: int64, sample_rate: int64, words: List<int64>) -> List<int64> {
+    let data: List<int64> = List.New();
+    var i: int64 = 0;
+    while (i < words.Len()) {
+        Append(data, EncodeSample(bits, words.Get(i as int32)));
+        i += 1;
+    }
+    let block_align = channels * bits / 8;
+    let out: List<int64> = List.New();
+    // RIFF header
+    out.Push(82); out.Push(73); out.Push(70); out.Push(70); // "RIFF"
+    Append(out, U32(4 + 16 + 8 + data.Len()));
+    out.Push(87); out.Push(65); out.Push(86); out.Push(69); // "WAVE"
+    // fmt chunk
+    out.Push(102); out.Push(109); out.Push(116); out.Push(32); // "fmt "
+    Append(out, U32(16));
+    Append(out, U16(1)); // PCM format tag
+    Append(out, U16(channels));
+    Append(out, U32(sample_rate));
+    Append(out, U32(sample_rate * block_align));
+    Append(out, U16(block_align));
+    Append(out, U16(bits));
+    // data chunk
+    out.Push(100); out.Push(97); out.Push(116); out.Push(97); // "data"
+    Append(out, U32(data.Len()));
+    Append(out, data);
+    return out;
+}
+
+fn SameList(a: List<int64>, b: List<int64>) -> bool {
+    if (a.Len() != b.Len()) { return false; }
+    var i: int64 = 0;
+    while (i < a.Len()) {
+        if (a.Get(i as int32) != b.Get(i as int32)) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn AnyNonZero(b: List<int64>) -> bool {
+    var i: int64 = 0;
+    while (i < b.Len()) {
+        if (b.Get(i as int32) != 0) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn ToBytes(xs: List<int64>) -> bytes {
+    let b = Bytes.New(xs.Len());
+    var i: int64 = 0;
+    while (i < xs.Len()) {
+        b[i as int32] = xs.Get(i as int32) as int32;
+        i += 1;
+    }
+    return b;
+}
+
+@Test
+fn Decode16BitMonoExactAndMix() {
+    let words: List<int64> = List.New();
+    words.Push(1000);
+    words.Push(0 - 1000);
+    words.Push(3000);
+    let w = wav.WavDecode(BuildWav(16, 1, 44100, words));
+    Assert(w.ok);
+    AssertEq(w.sample_rate, 44100);
+    AssertEq(w.channels, 1);
+    AssertEq(w.bits, 16);
+    AssertEq(w.frames, 3);
+    let expect: List<int64> = List.New();
+    expect.Push(1000);
+    expect.Push(0 - 1000);
+    expect.Push(3000);
+    Assert(SameList(w.pcm, expect));
+
+    let s = audio.AudioNew(2, 4);
+    AssertEq(audio.AudioLoadClip(s, 1, w.sample_rate, w.pcm), 1);
+    audio.AudioPlay(s, 1, 1, false);
+    let bytes = audio.AudioMix(s, 3);
+    AssertEq(bytes.Len(), 12);
+    // Frame 0 = 1000 -> 0x03E8, little-endian, both channels.
+    AssertEq(bytes.Get(0), 232);
+    AssertEq(bytes.Get(1), 3);
+    AssertEq(bytes.Get(2), 232);
+    AssertEq(bytes.Get(3), 3);
+    Assert(AnyNonZero(bytes));
+}
+
+@Test
+fn Decode8BitMonoUnsignedCenter128() {
+    let words: List<int64> = List.New();
+    words.Push(0 - 128);
+    words.Push(0);
+    words.Push(127);
+    let w = wav.WavDecode(BuildWav(8, 1, 22050, words));
+    Assert(w.ok);
+    AssertEq(w.bits, 8);
+    AssertEq(w.frames, 3);
+    let expect: List<int64> = List.New();
+    expect.Push(0 - 32768);
+    expect.Push(0);
+    expect.Push(32512); // 127 * 256
+    Assert(SameList(w.pcm, expect));
+}
+
+@Test
+fn Decode24BitStereoInterleaved() {
+    let words: List<int64> = List.New();
+    words.Push(8388607);   // L0 max positive
+    words.Push(0 - 8388608); // R0 max negative
+    words.Push(0);          // L1
+    words.Push(4194304);    // R1 half positive
+    let w = wav.WavDecode(BuildWav(24, 2, 48000, words));
+    Assert(w.ok);
+    AssertEq(w.channels, 2);
+    AssertEq(w.frames, 2);
+    AssertEq(w.pcm.Len(), 4);
+    let expect: List<int64> = List.New();
+    expect.Push(32767);
+    expect.Push(0 - 32768);
+    expect.Push(0);
+    expect.Push(16384); // 4194304 / 256
+    Assert(SameList(w.pcm, expect));
+}
+
+@Test
+fn Decode32BitMonoScaledToQ15() {
+    let words: List<int64> = List.New();
+    words.Push(2147483647);
+    words.Push(0 - 2147483648);
+    words.Push(1073741824);
+    let w = wav.WavDecode(BuildWav(32, 1, 44100, words));
+    Assert(w.ok);
+    AssertEq(w.bits, 32);
+    AssertEq(w.frames, 3);
+    let expect: List<int64> = List.New();
+    expect.Push(32767);
+    expect.Push(0 - 32768);
+    expect.Push(16384); // 1073741824 / 65536
+    Assert(SameList(w.pcm, expect));
+}
+
+@Test
+fn Decode16BitStereoMixesNonSilent() {
+    let words: List<int64> = List.New();
+    words.Push(1000);  // L0
+    words.Push(2000);  // R0
+    words.Push(0 - 1000); // L1
+    words.Push(0 - 2000); // R1
+    let w = wav.WavDecode(BuildWav(16, 2, 44100, words));
+    Assert(w.ok);
+    AssertEq(w.channels, 2);
+    AssertEq(w.frames, 2);
+    // Interleaved L/R order preserved.
+    AssertEq(w.pcm.Get(0), 1000);
+    AssertEq(w.pcm.Get(1), 2000);
+    AssertEq(w.pcm.Get(2), 0 - 1000);
+    AssertEq(w.pcm.Get(3), 0 - 2000);
+
+    let s = audio.AudioNew(2, 4);
+    AssertEq(audio.AudioLoadClip(s, 1, w.sample_rate, w.pcm), 1);
+    audio.AudioPlay(s, 1, 1, false);
+    let bytes = audio.AudioMix(s, 2);
+    Assert(AnyNonZero(bytes));
+}
+
+@Test
+fn RejectBadRiffMagic() {
+    let words: List<int64> = List.New();
+    words.Push(1000);
+    let bad = BuildWav(16, 1, 44100, words);
+    bad.Set(0, 88);
+    bad.Set(1, 88);
+    bad.Set(2, 88);
+    bad.Set(3, 88);
+    let w = wav.WavDecode(bad);
+    Assert(!w.ok);
+    Assert(w.error.Contains("RIFF"));
+}
+
+@Test
+fn RejectTruncatedDataChunk() {
+    let words: List<int64> = List.New();
+    words.Push(1000);
+    words.Push(2000);
+    let bytes = BuildWav(16, 1, 44100, words);
+    // Overstate the data chunk size so the declared payload runs past EOF.
+    var i: int64 = 0;
+    while (i < bytes.Len()) {
+        if (bytes.Get(i as int32) == 100 && bytes.Get((i + 1) as int32) == 97
+            && bytes.Get((i + 2) as int32) == 116 && bytes.Get((i + 3) as int32) == 97) {
+            bytes.Set((i + 4) as int32, 200);
+            bytes.Set((i + 5) as int32, 0);
+            bytes.Set((i + 6) as int32, 0);
+            bytes.Set((i + 7) as int32, 0);
+        }
+        i += 1;
+    }
+    let w = wav.WavDecode(bytes);
+    Assert(!w.ok);
+    Assert(w.error.Contains("truncated"));
+}
+
+@Test
+fn RejectFloatFormatTag() {
+    // Hand-build a fmt chunk with format tag 3 (IEEE float), no data payload.
+    let out: List<int64> = List.New();
+    out.Push(82); out.Push(73); out.Push(70); out.Push(70);
+    Append(out, U32(36));
+    out.Push(87); out.Push(65); out.Push(86); out.Push(69);
+    out.Push(102); out.Push(109); out.Push(116); out.Push(32);
+    Append(out, U32(16));
+    Append(out, U16(3)); // float
+    Append(out, U16(1));
+    Append(out, U32(44100));
+    Append(out, U32(44100));
+    Append(out, U16(4));
+    Append(out, U16(32));
+    out.Push(100); out.Push(97); out.Push(116); out.Push(97);
+    Append(out, U32(0));
+    let w = wav.WavDecode(out);
+    Assert(!w.ok);
+    Assert(w.error.Contains("format tag"));
+}
+
+@Test
+fn RejectUnsupportedBitDepth() {
+    let words: List<int64> = List.New();
+    words.Push(1000);
+    let w = wav.WavDecode(BuildWav(12, 1, 44100, words));
+    Assert(!w.ok);
+    Assert(w.error.Contains("bit depth"));
+}
+
+@Test
+fn DoubleRunDecodeAndMixIsByteIdentical() {
+    let words: List<int64> = List.New();
+    words.Push(1500);
+    words.Push(0 - 2500);
+    words.Push(3500);
+    let input = BuildWav(16, 1, 44100, words);
+    let a = wav.WavDecode(input);
+    let b = wav.WavDecode(input);
+    Assert(a.ok);
+    Assert(SameList(a.pcm, b.pcm));
+
+    let s1 = audio.AudioNew(2, 4);
+    audio.AudioLoadClip(s1, 1, a.sample_rate, a.pcm);
+    audio.AudioPlay(s1, 1, 1, false);
+    let mix1 = audio.AudioMix(s1, 3);
+
+    let s2 = audio.AudioNew(2, 4);
+    audio.AudioLoadClip(s2, 1, b.sample_rate, b.pcm);
+    audio.AudioPlay(s2, 1, 1, false);
+    let mix2 = audio.AudioMix(s2, 3);
+    Assert(SameList(mix1, mix2));
+}
+
+@Test
+fn WavDecodeFileRoundTripAndWavLoadClip() {
+    fs.mkdir_all("build/scratch");
+    let words: List<int64> = List.New();
+    words.Push(1200);
+    words.Push(0 - 1200);
+    let input = BuildWav(16, 1, 44100, words);
+    let path = "build/scratch/audio-wav-roundtrip.wav";
+    fs.write_byte_buf(path, ToBytes(input));
+
+    let w = wav.WavDecodeFile(path, 1048576);
+    Assert(w.ok);
+    AssertEq(w.sample_rate, 44100);
+    AssertEq(w.frames, 2);
+    AssertEq(w.pcm.Get(0), 1200);
+
+    let s = audio.AudioNew(2, 4);
+    AssertEq(wav.WavLoadClip(s, path, 5, 1048576), 5);
+    AssertEq(audio.AudioClipSampleRate(s, 5), 44100);
+    AssertEq(audio.AudioClipLength(s, 5), 2);
+
+    let missing = wav.WavDecodeFile("build/scratch/does-not-exist.wav", 1048576);
+    Assert(!missing.ok);
+}
