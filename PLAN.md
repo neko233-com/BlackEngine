@@ -163,3 +163,9 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - **P0 编辑器 AssetIndex/ImportQueue 接线**：新增 `editor/src/LibraryIndex.wang`（Stage/Load/Feed/Summary/Pending，SHA-256 指纹，`Editor/asset-index.json` 持久化；Linux 用 `host.WriteText`，Windows 分支走 `Sys.FsWriteTextAtomic`）；`Production --inspect library` 追加 `index` 摘要；`Workspace` 在 Project 工具可见时把浏览行送入索引并更新状态栏 `Assets indexed N`；修复 `Host.CreateExclusive` Linux 误用 macOS open flags。`editor/tests/LibraryIndex.test.wang` 3/3 VM+native；Linux 持久化实测 `persisted:true entries:3 revision:3`、重启加载 `loaded_entries=3 rev=3`；`wang check editor/src/main.wang` ok（186 modules / 3898 funcs / 345 structs）。
 - **最终回归**：`scripts/test.ps1 -Jobs 4` all gates green（interpreter 1210 passed / 0 skipped / 0 failed；native 1210 passed / 0 failed / 0 unsupported，174 files）；`ci/test-ci.ps1` 221/0；`scripts/test-agent.ps1` 13/0；日志 `build/ci/final2-*.out`。
 - **仅外部真机/环境项**：Windows 整窗编辑器 contract/UI 长时压力及 `Sys.FsSetRoot` 原子写分支；Windows HWND/WGL/D3D12、macOS arm64 Cocoa/NSOpenGL 真 GPU；Kiri Linux stage 需可写 cgroup2；BuildWorld 生产实例/多 Worker；iOS Xcode archive、Android keystore；设备侧网格/纹理质量预算与玩家资源包实机上传校准；`tools/demo-player` MSVC 对象链接路径独立于缓存迁移。
+
+## 2026-12-20 · P2 增量缓存收口
+
+- `Invoke-BeBuildBin` 新增 `-ArtifactName` 支持非可执行产物缓存；`tools/demo-player/build.ps1` 改为固定 stage + 项目内 `.be-build-cache` 缓存 `game.obj`；`scripts/verify_runtime.ps1` 过期提示改为 `scripts/build.ps1`。当前全仓仅 `scripts/build-cache.ps1` 与 Kiri/cross 容器兼容脚本保留 `build-bin` 文本，宿主脚本全部走缓存。
+- 回归：`scripts/test-build-cache.ps1` 新增 `--mode app` 对象产物 miss→hit 断言，Linux/macOS 均通过（mac hit 51ms，Linux hit 117ms）；Mac `test-audio-monitor` / `test-asset-audit` 通过；Linux 两项亦通过（audit 16 rejections）。
+- 下一步：Windows 原生宿主实跑（当前 Windows 环境无 PowerShell 执行通道）；`scripts/test.ps1` 的 `wang test --native` 缓存需上游编译器支持；Kiri/cross 容器脚本保留为可选兼容。
