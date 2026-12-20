@@ -70,11 +70,17 @@ pwsh -NoProfile -File scripts/verify-kiri.ps1 -Scope All \
 - `windows-image-build`：BuildKit 构建 `Dockerfile.windows-x86` 成功。
 - `windows-x86-mingw-wine`：交叉编译产物 `build/ci/kiri-windows-x86/blackengine.exe` 为 `PE32+ executable (console) x86-64, for MS Windows`；Wine 6.0.3 `wine64-stable` 执行输出 `kiri-wine-ok total = 45`（rc=0）。
 
-### 云主机 VM（Ubuntu 22.04 x64，Kata sandbox）— 宿主权限阻塞
+### 云主机 VM（Ubuntu 22.04 x64，Kata sandbox）— 宿主权限阻塞（2026-12-20 复核）
 
-- `/sys/fs/cgroup` 为 `cgroup2 ro,...`；`mount -o remount,rw` 与新建 cgroup2 挂载均 `permission denied`；无 `/dev/kvm`。
-- 宿主根为 overlay，Kiri 首次 `mount rootfs` 报 `Invalid argument (os error 22)`；临时把数据目录换 tmpfs 后仍需写 `/sys/fs/cgroup/kiri/<id>`，容器启动报 `No such file or directory (os error 2)`。
-- 因此 VM 上 `verify-kiri.ps1 -Scope All` 输出 `status=blocked`（记录 `cgroup2` 只读等），exit 1；严格不记为通过。VM 仍可执行 `-DryRun` 静态校验与 `ci/test-ci.ps1` 全量断言。
+可复现环境：`kiri 0.3.3`（缓存包 `/home/user/Projects/kiri/local-install/kiri_0.3.3_amd64.deb`，`sudo dpkg -i` 安装到 `/usr/bin/kiri`；亦可用 `/home/user/Projects/kiri/local-install/extracted/usr/bin/kiri`）、`docker 27.5.1`，`sudo -n` 可用。
+
+- 模式确认：源码无 rootless / 免 cgroup 开关。Linux daemon 必须以 uid 0 运行；`crates/kiri-init/src/linux/mod.rs` 的 `cgroup2_root()` 只接受可写 cgroup2（`/sys/fs/cgroup` 或其它 rw cgroup2 挂载），否则尝试 `mount("cgroup2")`；`crates/kiri/src/guest.rs` 的 `linux_agent_data()` 在 Linux 直接用宿主 `/var/lib/kiri`（没有独立 Linux VM 后端，`kiri raw run` 也走同一 `kiri-init`）。
+- 当前进程处于嵌套 user namespace + cgroup namespace（`/proc/self/uid_map` = `0 0 65536`，PID 1 = `0 0 4294967295`；cgroup ns inode 不同），`CapEff` 全量但无 init userns 权限：`mount -o remount,rw /sys/fs/cgroup`、`mount -t cgroup2 none <dir>`、`unshare -Ur -m` 内挂载均 `permission denied`；`/sys/fs/cgroup` 为 `ro,nosuid,nodev,noexec,relatime,nsdelegate,memory_recursiveprot`；无 `/dev/kvm`。`/sys/fs/cgroup/cgroup.controllers` 只读存在，`/sys/fs/cgroup/kiri` 不存在且无法 `mkdir`。
+- 实际启动：`sudo -n kiri daemon` 可起 daemon；`sudo -n docker --context default run --rm ubuntu:22.04 uname -sm`：
+  - 默认存储：`mount rootfs ... on /var/lib/kiri/containers/...` 报 `Invalid argument (os error 22)`（宿主 `/var/lib/kiri` 在 nested overlay 上）；
+  - `sudo mount --bind /dev/shm/kiri-agent /var/lib/kiri` 换成 tmpfs 后 rootfs mount 通过，但 `kiri-init` 写 `/sys/fs/cgroup/kiri/<id>` 失败（目录无法创建），容器启动报 `kiri: run <id>: No such file or directory (os error 2)`；
+  - `sudo -n kiri raw run ubuntu:22.04 uname -sm` 同样失败，并先报 `kiri-init: resource limits: error setting rlimit type 4: operation not permitted`、`write /proc/sys/net/ipv4/ip_forward: Read-only file system`、`netlink bind: Operation not permitted`，最后同一 cgroup `ENOENT`。
+- 当前记录：`pwsh -NoProfile -File scripts/verify-kiri.ps1 -Scope All -AllowBlocked -OutFile build/ci/kiri-vm-recheck.json` 输出 `status=blocked`（`cgroup2: /sys/fs/cgroup mounted read-only ...` + `runtime-skipped`），不冒充通过；`-DryRun` 静态校验通过。Linux x86 容器真实验证仍以 Mac mini Kiri Linux VM 的记录为准，本轮不重复跑 BuildWorld。
 
 ## BuildWorld 集成
 
