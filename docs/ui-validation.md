@@ -15,7 +15,8 @@ PNG 仅落 `build/shots/ui-validation-*.png`。其他源码（含 `VirtualList.w
 | PNG 落盘（native AOT） | [implemented] | `ImageIo.SavePng` 改为平衡递归拼接（无 `List.Join`）；`tests/ImageIo.test.wang` VM 2/2、native 2/2，PNG 签名/可重复编码通过；`build/shots/image-io-aot.png` 656 B |
 | 真网络聊天（真实消息源 / 连接） | [planned] | 本探针用显式 seed 的确定性生成器，未接网络 |
 | 真 RPG 资源（真 sprite / 图集 / 音频） | [planned] | 头像与条用纯色 Image 代理，未加载外部资源 |
-| 触摸手势（拖拽/长按/惯性手势） | [planned] / 未验证 | 只实现点击命中与列表惯性步进，无触摸手势实现 |
+| 触摸手势：tap / long-press / drag / pinch 缩放 / 双指旋转 | [implemented] | `wang test tests/Gesture.test.wang --quiet` 15/15；`--native --quiet` 15/15，0 unsupported |
+| 惯性（release 速度 / 橡皮筋回弹） | [implemented]（复用 ScrollView） | 由 `ScrollView.SvStep` 覆盖：释放保留速度、速度衰减与越界回弹；Gesture 状态机不重复实现惯性 |
 | 与 UI 框架接线（CanvasSystem / 主入口 / 输入） | 未验证 | 由整合者完成；本车道不碰这些文件 |
 
 ## 2. 公开 API（PascalCase）
@@ -43,6 +44,18 @@ UiValidationFrame(seed, chat_count, log_count, scale) -> ValidationFrame
 UiValidationHashes(seed, chat_count, log_count, scale) -> ValidationReport  // 纯内存，双端
 UiValidationDump(seed, chat_count, log_count, w, h) -> ValidationReport    // 解释器落盘
 PngVerify(path, w, h) -> bool / NonBlack(img, r, g, b) -> int64
+
+// Gesture（src/ui/Gesture.wang，确定性状态机：时间/坐标全部调用方注入，不读墙钟）
+Gesture / GestureEvent
+GestureNew(tap_slop, long_press_sec, drag_slop) -> Gesture
+GestureBegin(g, id, x, y, t) -> GestureEvent   // 指针按下
+GestureMove(g, id, x, y, t) -> GestureEvent
+GestureEnd(g, id, x, y, t) -> GestureEvent     // 指针抬起
+GestureStep(g, t) -> GestureEvent              // 轮询长按阈值
+GestureCancel(g) / GestureCount(g) -> int32 / GesturePhase(g) -> string
+// Event.kind: tap | long_press | drag | pinch | none
+// drag: tx/ty 相对按下点累计位移，dx/dy 相对上一事件增量
+// pinch: scale = 当前双指距离 / 基线距离；rotation = 当前夹角 - 基线夹角（rad，[-pi, pi]）
 ```
 
 ## 3. ChatProbe
@@ -102,6 +115,27 @@ rpg : png_sig=true verdict=PASS
 
 两张 PNG 均 691678 B，签名与 640×360 IHDR 校验通过，肉眼非黑（聊天末尾 20 行 / 战斗栏与按钮）。
 
+## 5b. Gesture 触摸手势状态机
+
+- 纯确定性：`t`（单调时钟，秒）与坐标全部由调用方经 Begin / Move / End / Step 注入；
+  不读墙钟、无随机源、无顶层 `var`。
+- 相位：idle（无指针）→ single（单指）→ two（双指）；第三指按下被忽略。
+- 手势判定：
+  - tap：抬起时位移在 slop 内且时长未达长按阈值；
+  - long_press：`GestureStep` 轮询，时长 ≥ 阈值且位移 ≤ slop，只触发一次；触发后再移动按 drag 上报；
+  - drag：位移越过 slop，`tx/ty` 为相对按下点累计位移，`dx/dy` 为相邻事件增量；
+  - pinch：双指 `scale = 当前距离 / 基线距离`，`rotation = 当前夹角 - 基线夹角`（rad，包裹到 [-pi, pi]），
+    另附质心相对基线位移 `tx/ty`。
+- 多指顺序：第二指进入 two 相位；抬起后回到 single。曾进入 two 的手势，剩余手指抬起不再
+  产生 tap；`GestureCancel` 清空全部捕获回到 idle。
+- 惯性不在此重复实现：pan / scroll 目标的释放速度、衰减与橡皮筋回弹由
+  `ScrollView.SvStep` 覆盖。
+
+测试覆盖（`tests/Gesture.test.wang`，15 例）：tap 与 slop 边界内 / 外、长按阈值边界
+（0.499 s 不触发、0.5 s 触发一次）、长按被移动取消、长按后转 drag、drag 累计 / 增量、
+pinch 缩放 ×2、旋转 45°、质心平移、双指抬起不 tap、第三指忽略、cancel 复位、
+双跑确定性（kind / id / 位移 / scale / rotation 逐位一致）。
+
 ## 6. 验证命令（未跑全量）
 
 ```powershell
@@ -109,6 +143,8 @@ $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 & $w test tests\UiValidation.test.wang -j 1 --native -v   # 6 passed, 0 failed, 0 unsupported
 & $w test tests\UiValidation.test.wang -j 1 -v            # 6 passed, 0 failed, 6 total
 & $w run src/ui/UiValidationProbe.wang                    # 生成两张 PNG + 打印数字（本机解释器约 1344 s）
+& $w test tests/Gesture.test.wang --quiet                  # 15 passed, 0 failed
+& $w test tests/Gesture.test.wang --native --quiet          # native 15 passed, 0 failed, 0 unsupported
 ```
 
 原生 6/6 与解释器 6/6 的公开数字（两端口径一致）：

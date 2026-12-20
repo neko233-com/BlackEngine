@@ -1,0 +1,371 @@
+// BlackEngine UI — touch gesture state machine.
+//
+// Pure deterministic state: (state, event, t) -> state. No wall clock, no
+// random source, no top-level var. Coordinates and timestamps are injected by
+// the caller; t is an arbitrary monotonic clock in seconds and only compared
+// against values passed through the same call path.
+//
+// Phases:
+//   idle   — no pointer down
+//   single — one finger tracked
+//   two    — two fingers tracked (pinch / rotate)
+//
+// Public API (PascalCase):
+//   GestureNew(tap_slop, long_press_sec, drag_slop) -> Gesture
+//   GestureBegin(g, id, x, y, t) -> GestureEvent   // pointer down
+//   GestureMove(g, id, x, y, t) -> GestureEvent
+//   GestureEnd(g, id, x, y, t) -> GestureEvent     // pointer up
+//   GestureStep(g, t) -> GestureEvent              // long-press polling
+//   GestureCancel(g)                                // drop every capture
+//   GestureCount(g) -> int32
+//   GesturePhase(g) -> string
+//
+// GestureEvent fields:
+//   kind      one of tap | long_press | drag | pinch | none
+//   id        pointer id that produced the event
+//   x, y      pointer position of the producing finger (centroid for pinch)
+//   dx, dy    displacement since the previous drag event
+//   tx, ty    total displacement from that finger's down point
+//             (pinch: centroid displacement from the pinch baseline)
+//   scale     pinch: current finger distance / baseline distance; 1.0 otherwise
+//   rotation  pinch: current angle - baseline angle, radians, wrapped to
+//             [-pi, pi]; 0.0 otherwise
+//
+// Rules:
+//   - The second finger transitions to phase two; lifting it returns to
+//     single tracking. A gesture that reached phase two never produces a tap
+//     when the remaining finger lifts.
+//   - Long-press is detected in GestureStep: elapsed >= long_press_sec and
+//     travel <= slop. It fires once. After it fires, further movement is
+//     reported as drag until release.
+//   - Inertia is not repeated here: ScrollView.SvStep already carries release
+//     velocity and spring settle for pan / scroll targets.
+
+import "../core/Bmath.wang" as bmath;
+
+@Version("1")
+
+pub class GestureEvent {
+    kind: string;
+    id: int64;
+    x: float64;
+    y: float64;
+    dx: float64;
+    dy: float64;
+    tx: float64;
+    ty: float64;
+    scale: float64;
+    rotation: float64;
+}
+
+class Slot {
+    id: int64;
+    x: float64;
+    y: float64;
+    down_x: float64;
+    down_y: float64;
+    down_t: float64;
+    last_x: float64;
+    last_y: float64;
+    drag_fired: bool;
+    lp_fired: bool;
+}
+
+pub class Gesture {
+    slots: List<Slot>;
+    count: int32;
+    phase: int64;
+    slop: float64;
+    long_press: float64;
+    drag_slop: float64;
+    pinch_d0: float64;
+    pinch_a0: float64;
+    pinch_cx0: float64;
+    pinch_cy0: float64;
+    was_two: bool;
+}
+
+// Phase codes (module-level constants above would use `const`, which this
+// Wang build only accepts inside embedded GLSL; keep plain literals here).
+//   0 idle · 1 single · 2 two
+
+// ---------------------------------------------------------------------------
+// construction
+// ---------------------------------------------------------------------------
+
+pub fn GestureNew(tap_slop: float64, long_press_sec: float64, drag_slop: float64) -> Gesture {
+    let g = new Gesture {
+        slots: List.New(),
+        count: 0,
+        phase: 0,
+        slop: tap_slop,
+        long_press: long_press_sec,
+        drag_slop: drag_slop,
+        pinch_d0: 1.0,
+        pinch_a0: 0.0,
+        pinch_cx0: 0.0,
+        pinch_cy0: 0.0,
+        was_two: false,
+    };
+    while (g.slots.Len() < 2) {
+        g.slots.Push(new Slot {
+            id: -1,
+            x: 0.0,
+            y: 0.0,
+            down_x: 0.0,
+            down_y: 0.0,
+            down_t: 0.0,
+            last_x: 0.0,
+            last_y: 0.0,
+            drag_fired: false,
+            lp_fired: false,
+        });
+    }
+    return g;
+}
+
+pub fn GestureCount(g: Gesture) -> int32 {
+    return g.count;
+}
+
+pub fn GesturePhase(g: Gesture) -> string {
+    if (g.phase == 1) {
+        return "single";
+    }
+    if (g.phase == 2) {
+        return "two";
+    }
+    return "idle";
+}
+
+// ---------------------------------------------------------------------------
+// internal helpers
+// ---------------------------------------------------------------------------
+
+fn MakeEvent(kind: string, id: int64, x: float64, y: float64) -> GestureEvent {
+    return new GestureEvent {
+        kind: kind,
+        id: id,
+        x: x,
+        y: y,
+        dx: 0.0,
+        dy: 0.0,
+        tx: 0.0,
+        ty: 0.0,
+        scale: 1.0,
+        rotation: 0.0,
+    };
+}
+
+fn FindSlot(g: Gesture, id: int64) -> int32 {
+    var i: int32 = 0;
+    while (i < g.count) {
+        if (g.slots.Get(i).id == id) {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn Dist(x0: float64, y0: float64, x1: float64, y1: float64) -> float64 {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    return Math.Sqrt(dx * dx + dy * dy);
+}
+
+// Angle of the segment p0 -> p1, radians.
+fn SegmentAngle(x0: float64, y0: float64, x1: float64, y1: float64) -> float64 {
+    return Math.Atan2(y1 - y0, x1 - x0);
+}
+
+// Wrap an angle delta to [-pi, pi].
+fn WrapAngle(d: float64) -> float64 {
+    var v = d;
+    let two_pi = 2.0 * Math.Pi();
+    while (v > Math.Pi()) {
+        v -= two_pi;
+    }
+    while (v < -Math.Pi()) {
+        v += two_pi;
+    }
+    return v;
+}
+
+// Drop the slot at index i, compacting the remaining entries.
+fn RemoveSlot(g: Gesture, i: int32) {
+    g.count -= 1;
+    if (i != g.count) {
+        let dst = g.slots.Get(i);
+        let last = g.slots.Get(g.count);
+        dst.id = last.id;
+        dst.x = last.x;
+        dst.y = last.y;
+        dst.down_x = last.down_x;
+        dst.down_y = last.down_y;
+        dst.down_t = last.down_t;
+        dst.last_x = last.last_x;
+        dst.last_y = last.last_y;
+        dst.drag_fired = last.drag_fired;
+        dst.lp_fired = last.lp_fired;
+    }
+}
+
+// Snapshot the two-finger baseline: distance, angle, centroid.
+fn PinchBaseline(g: Gesture) {
+    let a = g.slots.Get(0);
+    let b = g.slots.Get(1);
+    g.pinch_d0 = Dist(a.x, a.y, b.x, b.y);
+    if (g.pinch_d0 < 0.0001) {
+        g.pinch_d0 = 0.0001;
+    }
+    g.pinch_a0 = SegmentAngle(a.x, a.y, b.x, b.y);
+    g.pinch_cx0 = (a.x + b.x) * 0.5;
+    g.pinch_cy0 = (a.y + b.y) * 0.5;
+}
+
+// ---------------------------------------------------------------------------
+// events
+// ---------------------------------------------------------------------------
+
+// Pointer down. A third simultaneous pointer is ignored.
+pub fn GestureBegin(g: Gesture, id: int64, x: float64, y: float64, t: float64) -> GestureEvent {
+    if (FindSlot(g, id) >= 0) {
+        return MakeEvent("none", id, x, y);
+    }
+    if (g.count >= 2) {
+        return MakeEvent("none", id, x, y);
+    }
+    let s = g.slots.Get(g.count);
+    s.id = id;
+    s.x = x;
+    s.y = y;
+    s.down_x = x;
+    s.down_y = y;
+    s.down_t = t;
+    s.last_x = x;
+    s.last_y = y;
+    s.drag_fired = false;
+    s.lp_fired = false;
+    g.count += 1;
+
+    if (g.count == 1) {
+        g.phase = 1;
+        g.was_two = false;
+    } else {
+        g.phase = 2;
+        PinchBaseline(g);
+    }
+    return MakeEvent("none", id, x, y);
+}
+
+// Pointer move. Emits drag in single phase, pinch in two phase.
+pub fn GestureMove(g: Gesture, id: int64, x: float64, y: float64, t: float64) -> GestureEvent {
+    let i = FindSlot(g, id);
+    if (i < 0) {
+        return MakeEvent("none", id, x, y);
+    }
+    let s = g.slots.Get(i);
+    s.x = x;
+    s.y = y;
+
+    if (g.phase == 1) {
+        let tdx = x - s.down_x;
+        let tdy = y - s.down_y;
+        let travel = Dist(s.down_x, s.down_y, x, y);
+        if (!s.drag_fired && travel > g.drag_slop) {
+            s.drag_fired = true;
+        }
+        if (s.drag_fired) {
+            let e = MakeEvent("drag", id, x, y);
+            e.dx = x - s.last_x;
+            e.dy = y - s.last_y;
+            e.tx = tdx;
+            e.ty = tdy;
+            s.last_x = x;
+            s.last_y = y;
+            return e;
+        }
+        s.last_x = x;
+        s.last_y = y;
+        return MakeEvent("none", id, x, y);
+    }
+
+    // phase two: pinch scale + rotation, centroid pan.
+    let a = g.slots.Get(0);
+    let b = g.slots.Get(1);
+    let d = Dist(a.x, a.y, b.x, b.y);
+    let ang = SegmentAngle(a.x, a.y, b.x, b.y);
+    let cx = (a.x + b.x) * 0.5;
+    let cy = (a.y + b.y) * 0.5;
+    let e = MakeEvent("pinch", id, cx, cy);
+    e.scale = d / g.pinch_d0;
+    e.rotation = WrapAngle(ang - g.pinch_a0);
+    e.tx = cx - g.pinch_cx0;
+    e.ty = cy - g.pinch_cy0;
+    return e;
+}
+
+// Pointer up. Single-finger release produces a tap only when the gesture
+// never left the slop and never fired long-press.
+pub fn GestureEnd(g: Gesture, id: int64, x: float64, y: float64, t: float64) -> GestureEvent {
+    let i = FindSlot(g, id);
+    if (i < 0) {
+        return MakeEvent("none", id, x, y);
+    }
+    let s = g.slots.Get(i);
+
+    var release_tap = false;
+    if (g.phase == 1 && !g.was_two && !s.drag_fired && !s.lp_fired) {
+        let elapsed = t - s.down_t;
+        if (elapsed < g.long_press) {
+            release_tap = true;
+        }
+    }
+
+    RemoveSlot(g, i);
+
+    if (g.count == 0) {
+        g.phase = 0;
+        g.was_two = false;
+    } else if (g.phase == 2) {
+        g.phase = 1;
+        g.was_two = true;
+    }
+
+    if (release_tap) {
+        let e = MakeEvent("tap", id, x, y);
+        e.tx = x - s.down_x;
+        e.ty = y - s.down_y;
+        return e;
+    }
+    return MakeEvent("none", id, x, y);
+}
+
+// Poll the long-press timer. Fires "long_press" once when elapsed >=
+// long_press_sec and travel stays within slop. Returns "none" otherwise.
+pub fn GestureStep(g: Gesture, t: float64) -> GestureEvent {
+    if (g.phase != 1) {
+        return MakeEvent("none", -1, 0.0, 0.0);
+    }
+    let s = g.slots.Get(0);
+    let elapsed = t - s.down_t;
+    let travel = Dist(s.down_x, s.down_y, s.x, s.y);
+    if (!s.lp_fired && !s.drag_fired && elapsed >= g.long_press && travel <= g.slop) {
+        s.lp_fired = true;
+        let e = MakeEvent("long_press", s.id, s.x, s.y);
+        return e;
+    }
+    return MakeEvent("none", -1, 0.0, 0.0);
+}
+
+// Drop every capture and return to idle.
+pub fn GestureCancel(g: Gesture) {
+    g.count = 0;
+    g.phase = 0;
+    g.was_two = false;
+    g.pinch_d0 = 1.0;
+    g.pinch_a0 = 0.0;
+    g.pinch_cx0 = 0.0;
+    g.pinch_cy0 = 0.0;
+}
