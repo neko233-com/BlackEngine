@@ -21,7 +21,7 @@ Wang 有 `interface` + 动态派发，但**没有类向下转型**，也没有�
 
 - `reg_tick` 单遍遍历，无分配；每帧只做接口派发与已有对象的字段更新。
 - `reg_attach` / `reg_detach` 是稀有操作，允许 O(n) 列表操作。
-- 不做 archetype / SoA 重排：那是下一步（当前接口派发已经够用，先保正确性与热重载）。
+- 确定性 archetype 签名视图：`RegSignature`（每实体 kinds 排序逗号连接）、`RegSignatures`（全局唯一签名排序）、`RegArchetypeCount/Entities`；不做 SoA 重排，tick 仍按 attach 顺序。
 
 ## 4. 编辑器接线
 
@@ -34,16 +34,16 @@ Wang 有 `interface` + 动态派发，但**没有类向下转型**，也没有�
 
 | 项 | 状态 | 证据 |
 |---|---|---|
-| attach / replace / detach / query / count / kinds / entities | done | `tests/Component.test.wang` 5/5 |
+| attach / replace / detach / query / count / kinds / entities | done | `tests/Component.test.wang` 7/7 |
 | tick 只跑 enabled，顺序确定 | done | 同上 |
 | 快照 → 恢复 → 快照字节一致（热重载） | done | 同上 |
 | 双跑逐位一致 | done | 同上 |
 | 编辑器挂载/同步/删除/tick 接线 | done | `tests/EditorComponents.test.wang` 3/3 |
 | 解释器 + native AOT | done | 两个文件均 `--native` 通过 |
-| 属性袋强类型化（每组件专属 getter） | planned | 当前是通用 prop 索引 |
-| archetype / 批量迭代优化 | planned | 当前 O(n) 接口遍历 |
+| 强类型 getter/setter | done | `CameraComponent.cam` 字段 + `CameraCompFov/SetFov/Priority/SetPriority/Follow/SetFollow/Pos`，与属性袋索引同步（`tests/Component.test.wang` 7/7 VM+native） |
+| archetype 签名查询 | done | `RegSignature/RegSignatures/RegArchetypeCount/RegArchetypeEntities`；SoA 批量迭代优化仍未做 |
 
 ## 6. 边界
 
-- 注册表恢复后只有接口视图，拿不回具体类型（无向下转型）；需要强类型时由拥有者保留具体引用。
+- 注册表恢复后只有接口视图，拿不回具体类型（无向下转型）；强类型 getter/setter 由持有 `CameraComponent` 的调用方使用，或先 `CameraComponentRestore` 得到具体实例。
 - 接口方法默认私有于具体类，外部通过接口值调用（测试里 `reg_get(...).set_enabled(...)`）。
