@@ -1,0 +1,209 @@
+// BlackEngine tool — .asmdef 模块定义目录扫描 / 校验 / 可达性裁剪 CLI。
+//
+// Usage (from any directory):
+//   wang run src/tools/AsmdefCli.wang -- validate <dir> [--platform P] [--define D,D]
+//   wang run src/tools/AsmdefCli.wang -- prune <dir> --entries a,b [--disabled x,y]
+//
+// 扫描 <dir> 下所有 *.asmdef（递归，按相对路径排序，确定性），解析注册后：
+//   validate：门禁 —— 注册错误 + 平台不匹配 + define 约束不满足，逐条列出。
+//   prune  ：入口集合 BFS 可达性裁剪，输出 retained / excluded / disabledHits / stats。
+//
+// 只读不写：本工具不创建、修改或删除任何文件。
+// 输出一行 JSON（format: blackengine.asmdef/1）；输入缺失 / 未知参数 / 注册或校验失败
+// 时 ok=false 并以非零退出码退出。
+
+import os;
+import fs;
+import "./Asmdef.wang" as ad;
+
+@Version("1")
+
+// ---- pure helpers -------------------------------------------------------------
+
+/// 逗号列表：逐项 trim、丢弃空项。
+pub fn SplitCsvList(v: string) -> List<string> {
+    var out: List<string> = List.New();
+    let parts = v.Split(",");
+    var i: int64 = 0;
+    while (i < parts.Len()) {
+        let p = parts.Get(i as int32).Trim();
+        if (p.Len() > 0) { out.Push(p); }
+        i += 1;
+    }
+    return out;
+}
+
+fn StringArray(items: List<string>) -> json {
+    let arr = Json.Array();
+    var i: int64 = 0;
+    while (i < items.Len()) {
+        Json.Push(arr, Json.FromString(items.Get(i as int32)));
+        i += 1;
+    }
+    return arr;
+}
+
+fn ErrorJson(message: string) -> string {
+    let o = Json.Object();
+    Json.Put(o, "format", Json.FromString("blackengine.asmdef/1"));
+    Json.Put(o, "ok", Json.FromBool(false));
+    Json.Put(o, "error", Json.FromString(message));
+    return Json.Stringify(o);
+}
+
+// ---- scanning / registration --------------------------------------------------
+
+/// 递归扫描 dir 下 *.asmdef，逐个读入并注册到 g。
+/// 读文件失败 / 空名 / 重复名记入 errors（带相对路径前缀），不中断其余文件。
+/// 返回扫描到的 .asmdef 文件数。
+fn ScanAndRegister(dir: string, g: ad.AsmGraph, errors: List<string>) -> int64 {
+    var count: int64 = 0;
+    let walked = fs.walk(dir);
+    var w: int64 = 0;
+    while (w < walked.Len()) {
+        let rel = walked.Get(w as int32);
+        let lower = rel.ToLower();
+        if (lower.EndsWith(".asmdef") == false) { w += 1; continue; }
+        let path = fs.join(dir, rel);
+        let res = fs.read_text_result(path);
+        if (Json.AsBool(Json.Get(res, "ok")) == false) {
+            let msg = Json.AsString(Json.Get(res, "message"));
+            errors.Push(rel + ": " + msg);
+            w += 1;
+            continue;
+        }
+        let text = Json.AsString(Json.Get(res, "value"));
+        let err = ad.RegisterText(g, text);
+        if (err.Len() > 0) {
+            errors.Push(rel + ": " + err);
+        } else {
+            count += 1;
+        }
+        w += 1;
+    }
+    return count;
+}
+
+// ---- command runners ----------------------------------------------------------
+
+fn RunValidate(dir: string, platform: string, defines: List<string>) -> string {
+    if (fs.exists(dir) == false) { return ErrorJson("directory not found: " + dir); }
+    let g = ad.GraphNew();
+    var errors: List<string> = List.New();
+    let files = ScanAndRegister(dir, g, errors);
+
+    let v = ad.Validate(g, platform, defines);
+    var i: int64 = 0;
+    while (i < v.errors.Len()) {
+        errors.Push(v.errors.Get(i as int32));
+        i += 1;
+    }
+
+    let o = Json.Object();
+    Json.Put(o, "format", Json.FromString("blackengine.asmdef/1"));
+    Json.Put(o, "action", Json.FromString("validate"));
+    Json.Put(o, "dir", Json.FromString(dir));
+    Json.Put(o, "ok", Json.FromBool(errors.Len() == 0));
+    Json.Put(o, "files", Json.FromI64(files));
+    Json.Put(o, "modules", Json.FromI64(ad.DefCount(g)));
+    Json.Put(o, "errors", StringArray(errors));
+    return Json.Stringify(o);
+}
+
+fn RunPrune(dir: string, entries: List<string>, disabled: List<string>) -> string {
+    if (entries.Len() == 0) { return ErrorJson("prune requires --entries a,b"); }
+    if (fs.exists(dir) == false) { return ErrorJson("directory not found: " + dir); }
+    let g = ad.GraphNew();
+    var errors: List<string> = List.New();
+    let files = ScanAndRegister(dir, g, errors);
+    if (errors.Len() > 0) {
+        var joined = errors.Get(0 as int32);
+        var i: int64 = 1;
+        while (i < errors.Len()) {
+            joined = joined + "; " + errors.Get(i as int32);
+            i += 1;
+        }
+        return ErrorJson("registration failed: " + joined);
+    }
+
+    let p = ad.Prune(g, entries, disabled);
+    let stats = ad.PruneStats(g, p);
+
+    let st = Json.Object();
+    Json.Put(st, "total", Json.FromI64(stats.total));
+    Json.Put(st, "retained", Json.FromI64(stats.retained));
+    Json.Put(st, "excluded", Json.FromI64(stats.excluded));
+    Json.Put(st, "disabled", Json.FromI64(stats.disabled));
+
+    let o = Json.Object();
+    Json.Put(o, "format", Json.FromString("blackengine.asmdef/1"));
+    Json.Put(o, "action", Json.FromString("prune"));
+    Json.Put(o, "dir", Json.FromString(dir));
+    Json.Put(o, "ok", Json.FromBool(true));
+    Json.Put(o, "files", Json.FromI64(files));
+    Json.Put(o, "entries", StringArray(entries));
+    Json.Put(o, "disabled", StringArray(disabled));
+    Json.Put(o, "retained", StringArray(p.retained));
+    Json.Put(o, "excluded", StringArray(p.excluded));
+    Json.Put(o, "disabledHits", StringArray(p.disabled_hits));
+    Json.Put(o, "stats", st);
+    return Json.Stringify(o);
+}
+
+// ---- entry --------------------------------------------------------------------
+
+/// 纯入口：参数 -> 一行 JSON。便于测试与宿主复用；不直接退出进程。
+pub fn Run(args: List<string>) -> string {
+    if (args.Len() < 2) {
+        return ErrorJson("usage: asmdef validate <dir> [--platform P] [--define D,D] | asmdef prune <dir> --entries a,b [--disabled x,y]");
+    }
+    let action = args.Get(0 as int32);
+    let dir = args.Get(1 as int32);
+
+    var platform = "";
+    var defines: List<string> = List.New();
+    var entries: List<string> = List.New();
+    var disabled: List<string> = List.New();
+
+    var i: int64 = 2;
+    while (i < args.Len()) {
+        let tok = args.Get(i as int32);
+        if (tok == "--platform") {
+            i += 1;
+            if (i >= args.Len()) { return ErrorJson("missing value: --platform"); }
+            platform = args.Get(i as int32);
+        } else if (tok == "--define") {
+            i += 1;
+            if (i >= args.Len()) { return ErrorJson("missing value: --define"); }
+            defines = SplitCsvList(args.Get(i as int32));
+        } else if (tok == "--entries") {
+            i += 1;
+            if (i >= args.Len()) { return ErrorJson("missing value: --entries"); }
+            entries = SplitCsvList(args.Get(i as int32));
+        } else if (tok == "--disabled") {
+            i += 1;
+            if (i >= args.Len()) { return ErrorJson("missing value: --disabled"); }
+            disabled = SplitCsvList(args.Get(i as int32));
+        } else {
+            return ErrorJson("unknown argument: " + tok);
+        }
+        i += 1;
+    }
+
+    if (action == "validate") {
+        return RunValidate(dir, platform, defines);
+    }
+    if (action == "prune") {
+        return RunPrune(dir, entries, disabled);
+    }
+    return ErrorJson("unknown action: " + action + " (expected validate | prune)");
+}
+
+fn main() {
+    let line = Run(os.args());
+    Io.Println(line);
+    let doc = Json.Parse(line);
+    if (Json.AsBool(Json.Get(doc, "ok")) == false) {
+        os.exit(1);
+    }
+}

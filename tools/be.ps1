@@ -13,6 +13,7 @@
 #   be shots    render reference frames into build\shots
 #   be serve -Project DIR | -Root DIR [-Mode feed|cdn|auto|static] [-Port 6570] | -Mount [mode:]PREFIX=DIR ...   local hot-update/CDN server
 #   be agent tools|resources|resource URI|stats|call TOOL [JSON]|batch JSON|pack [text]   engine automation CLI
+#   be asmdef validate DIR [--platform P] [--define D,D] | prune DIR --entries a,b [--disabled x,y]   .asmdef scan / validate gate / reachability prune
 #   be cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]    hardware UI readback
 #   be preview input STEPS.tsv | be cui input STEPS.tsv    hidden Win32 text + pointer replay
 #   be cui layout FILE.bel [matrix]   preview and verify a portable workspace
@@ -91,6 +92,9 @@ switch ($Command.ToLower()) {
         if(!$Rest.Count -or $Rest[0] -cnotin @('pack','list','read')){throw 'Expected assetbundle pack, list or read'}
         $node = (Get-Command (Get-BeExecutableName 'node'), 'node' -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
         Invoke-BeProcess $node (@("$root/tools/assetbundle.mjs") + $Rest) 600
+    }
+    "asmdef" {
+        & "$root/tools/asmdef.ps1" @Rest
     }
     "pm" {
         switch ($Rest[0]) {
@@ -337,6 +341,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <audit check PROJECT REGION/VENDOR|audit stage PROJECT REGION/VENDOR NEW_DIRECTORY|library list|verify|import ...|assetbundle pack|list|read ...|serve -Project DIR [-Mode feed|cdn|auto|static] [-Port 6570]|-Root DIR [-Port 6570]|pm [build|test|open PROJECT]|goals [open|all|json|pending|report]|table WORKBOOK.xlsx SHEET|cui texture INPUT.png FORMAT NEW.ktx|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|sync|push|impact [SOURCE ...]|dev [SELECTOR ...]|unit SELECTOR ...|test auto/SELECTOR ...|shader [verify|lint|sources|probe]|hot [-IncludeLive] [-IncludeSchema] [-Project P]|agent tools|resources|resource URI|stats|call TOOL [JSON]|batch JSON|pack [text]|render [mode]|pack [plan] [msi]|shots|verify-shots|status>"
+        "usage: be <audit check PROJECT REGION/VENDOR|audit stage PROJECT REGION/VENDOR NEW_DIRECTORY|library list|verify|import ...|assetbundle pack|list|read ...|serve -Project DIR [-Mode feed|cdn|auto|static] [-Port 6570]|-Root DIR [-Port 6570]|pm [build|test|open PROJECT]|goals [open|all|json|pending|report]|table WORKBOOK.xlsx SHEET|cui texture INPUT.png FORMAT NEW.ktx|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|sync|push|impact [SOURCE ...]|dev [SELECTOR ...]|unit SELECTOR ...|test auto/SELECTOR ...|shader [verify|lint|sources|probe]|hot [-IncludeLive] [-IncludeSchema] [-Project P]|agent tools|resources|resource URI|stats|call TOOL [JSON]|batch JSON|pack [text]|asmdef validate DIR [--platform P] [--define D,D]|asmdef prune DIR --entries a,b [--disabled x,y]|render [mode]|pack [plan] [msi]|shots|verify-shots|status>"
     }
 }

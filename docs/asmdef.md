@@ -60,6 +60,36 @@ exclude: web              # 优先于 include
 
 另有：`app -> tilemap, tween`，`tilemap -> be_math`，禁用 `[tilemap]` → `retained = [app, tween]`，`excluded = [tilemap, be_math]`，`disabled_hits = [tilemap]`；即使 `tilemap` 被 `app` 引用，仍被手动关掉，其依赖 `be_math` 也未被传递拉入。
 
+## 命令行（`be asmdef`）
+
+`src/tools/AsmdefCli.wang` 是纯 Wang 入口，经 `tools/asmdef.ps1` 走内容寻址构建缓存编译为原生二进制；`tools/be.ps1` 注册 `asmdef` 子命令。CLI 只读：不创建、修改或删除扫描目录下的任何文件。
+
+```
+be asmdef validate <dir> [--platform P] [--define D,D]
+be asmdef prune    <dir> --entries a,b [--disabled x,y]
+```
+
+- 递归扫描 `<dir>` 下所有 `*.asmdef`（按相对路径排序，确定性），逐个解析注册。
+- `validate`：门禁。注册错误（空名 / 重复名）+ `resolve` 错误（缺失必需引用 / 循环依赖）+ 平台不匹配 + define 约束不满足，逐条写入 `errors`；`ok=false` 时退出码 1。
+- `prune`：入口集合 BFS 可达性裁剪。输出 `retained` / `excluded` / `disabledHits` 与 `stats { total, retained, excluded, disabled }`。平台 / define 过滤不参与 prune（职责属 validate 门禁）。
+- 未知动作、未知参数、缺失目录、缺失必需参数、注册失败：输出 `ok:false` 信封并以非零退出码退出；全程不写盘。
+
+输出为一行 JSON（`format: blackengine.asmdef/1`）。validate 信封：
+
+```json
+{ "action":"validate", "dir":"...", "ok":true, "files":4, "modules":4, "errors":[] }
+```
+
+prune 信封：
+
+```json
+{ "action":"prune", "dir":"...", "ok":true, "entries":["app"], "disabled":["tilemap"],
+  "retained":["app","tween"], "excluded":["tilemap","be_math"], "disabledHits":["tilemap"],
+  "stats":{ "total":4, "retained":2, "excluded":2, "disabled":1 } }
+```
+
+失败信封：`{ "format":"blackengine.asmdef/1", "ok":false, "error":"..." }`。
+
 ## 公开接口（供 docs/interface-lock.md 收录）
 
 ```wang
@@ -93,31 +123,47 @@ pub fn prune(g: AsmGraph, entries: List<string>, disabled: List<string>) -> Prun
 pub fn prune_stats(g: AsmGraph, res: PruneResult) -> AsmStats
 pub fn stats_text(s: AsmStats) -> string
 pub fn prune_summary(g: AsmGraph, res: PruneResult) -> string
+
+// src/tools/AsmdefCli.wang（CLI 入口）
+pub fn split_csv_list(v: string) -> List<string>
+pub fn run(args: List<string>) -> string   // 纯入口：参数 -> 一行 JSON 信封
 ```
 
 ## 验证
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+# 纯逻辑模块 + CLI 入口 + CLI 纯函数测试
 & $w check src\tools\Asmdef.wang
+& $w check src\tools\AsmdefCli.wang
 & $w test tests\Asmdef.test.wang -j 1
 & $w test tests\Asmdef.test.wang -j 1 --native
+& $w test tests\AsmdefCli.test.wang -j 1
+& $w test tests\AsmdefCli.test.wang -j 1 --native
+
+# 端到端（Linux VM，pwsh 7.7）：fixture 覆盖 validate 正常 / 平台与 include-exclude /
+# define 约束 / 缺失引用 / 循环 / prune 保留-排除-禁用截断 / 坏文件拒绝 / 未知输入
+pwsh -File tools\test-asmdef.ps1
 ```
 
-结果（2026-12-11 实测）：
+结果（2026-12-20 Linux VM 实测）：
 
 | 命令 | 结果 |
 |---|---|
-| `check src\tools\Asmdef.wang` | `ok: 1 module(s), 36 function(s), 6 struct(s)` |
-| `check tests\Asmdef.test.wang` | `ok: 2 module(s), 54 function(s), 6 struct(s)` |
-| `test ... -j 1` | `15 passed, 0 skipped, 0 failed, 15 total` |
-| `test ... -j 1 --native` | `native: 15 passed, 0 failed, 0 unsupported, 1 file(s)` |
+| `check src/tools/Asmdef.wang` | `ok: 1 module(s), 36 function(s), 6 struct(s)` |
+| `check src/tools/AsmdefCli.wang` | `ok: 4 module(s), 117 function(s), 12 struct(s)` |
+| `check tests/AsmdefCli.test.wang` | `ok: 5 module(s), 121 function(s), 12 struct(s)` |
+| `test tests/Asmdef.test.wang -j 1` | `15 passed, 0 skipped, 0 failed, 15 total` |
+| `test tests/Asmdef.test.wang -j 1 --native` | `native: 15 passed, 0 failed, 0 unsupported, 1 file(s)` |
+| `test tests/AsmdefCli.test.wang -j 1` | `4 passed, 0 skipped, 0 failed, 4 total` |
+| `test tests/AsmdefCli.test.wang -j 1 --native` | `native: 4 passed, 0 failed, 0 unsupported, 1 file(s)` |
+| `test-asmdef.ps1` 端到端 | `ok: true, modules=4, rejections=10`（15 个 fixture 文件，无副作用落盘） |
 
-15 个用例：解析往返、注释/段/逗号解析、重复名、空名、缺失引用、可选缺失放行、循环、自环、平台 include/exclude、define 正负约束、`validate` 三类错误齐报、BFS 传递依赖、禁用优先且截断传递、禁用入口、未引用叶子排除、双跑一致。
+纯逻辑 15 个用例：解析往返、注释/段/逗号解析、重复名、空名、缺失引用、可选缺失放行、循环、自环、平台 include/exclude、define 正负约束、`validate` 三类错误齐报、BFS 传递依赖、禁用优先且截断传递、禁用入口、未引用叶子排除、双跑一致。CLI 4 个用例：CSV 拆分 trim/丢空、未知动作 / 缺参 / 未知参数失败信封。
 
 ## 边界 / 未验证
 
-- 本车道只交付纯逻辑模块与测试；未接 CLI（`tools/be.ps1` 未改，无写权限），因此 `be` 命令行的裁剪入口 `[planned]`。
-- 未把清单落盘为实际 `.asmdef` 文件（无 `fs` 依赖，文本由调用方传入）。
-- `docs/interface-lock.md` 未更新（本车道无写权限）；上方已列全量签名，整合者需追加。
-- 未跑 `& $be test` 全仓套件（单文件验证已覆盖；全仓整合由主 agent 执行）。
+- CLI 只做目录扫描与内存内图运算；不写盘（无 sidecar、无清单落盘、不生成 `.asmdef`）。
+- `--platform` 取单个值；`--define` / `--entries` / `--disabled` 均为逗号分隔列表。
+- 传入路径是文件而非目录、或目录不可读时由宿主 IO 报错；CLI 内未做 stat 类型预判。
+- `docs/interface-lock.md` 未在本车道更新；上方已列全量签名，整合者需追加。
+- 未跑 `be test` 全仓套件（单文件 VM + native 与端到端已覆盖；全仓整合由主 agent 执行）。
