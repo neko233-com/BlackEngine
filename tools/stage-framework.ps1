@@ -11,6 +11,9 @@ $vendor='vendor/Framework233-BlackEngine'
 
 function Check-Local([string]$Path) {
     for ($p=$Path; $p; $p=[IO.Path]::GetDirectoryName($p)) {
+        # macOS system aliases (/var -> /private/var, /tmp, /etc) are normal
+        # OS symlinks, not project-controlled reparse points.
+        if (!$IsWindows -and $p -in @('/var','/tmp','/etc')) { continue }
         if ([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReparsePoint) {
             throw "Linked framework path: $p"
         }

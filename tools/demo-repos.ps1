@@ -6,13 +6,24 @@ param(
     [ValidateSet('List','Pull','Check','Export')][string]$Action='Pull',
     [string]$Root,
     [string[]]$Repos,
-    [ValidateSet('wechat','douyin','android','ios')][string[]]$Platforms=@('wechat','douyin','android','ios'),
+    [string[]]$Platforms=@('wechat','douyin','android','ios'),
     [string]$Wang,
     [switch]$Test,
     [switch]$Native
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
+
+# `pwsh -File ... -Platforms wechat,douyin` passes one comma-joined string;
+# normalize both that form and PowerShell array binding.
+$validPlatforms = @('wechat','douyin','android','ios')
+$platformList = @($Platforms | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+if (!$platformList.Count) { $platformList = $validPlatforms }
+foreach ($platform in $platformList) {
+    if ($platform -notin $validPlatforms) {
+        throw "Unknown platform '$platform'; expected one or more of: $($validPlatforms -join ', ')"
+    }
+}
 
 $engine = Split-Path $PSScriptRoot -Parent
 if ([string]::IsNullOrWhiteSpace($Root)) { $Root = Split-Path $engine -Parent }
@@ -157,7 +168,7 @@ if ($Action -eq 'Export') {
         }
         $exportRoot = Join-Path $dir 'build/export'
         [void][IO.Directory]::CreateDirectory($exportRoot)
-        foreach ($platform in $Platforms) {
+        foreach ($platform in $platformList) {
             if ($repo.Platforms -notcontains $platform) { continue }
             $out = Join-Path $exportRoot "$platform-$stamp"
             try {
