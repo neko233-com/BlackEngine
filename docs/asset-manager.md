@@ -102,3 +102,10 @@ pwsh -NoProfile -File ./tools/android/verify-headless.ps1 -SdkRoot /path/to/andr
 ```
 
 Linux 无 `/dev/kvm` 时自动设置 `ANDROID_I_WANT_MY_TCG=yes -accel off`（软件 TCG 冷启动约数分钟）；如项目文件系统不支持 QEMU 写锁，请用 `-TempRoot /tmp/<ext4目录>`，脚本仍会清空该目录。结果仅证明模拟器启动、ADB/ABI 与文件完整性，不冒充微信开发者工具或 iOS 真机验收。
+
+### 纯 Wang 容器 API（`src/assets/AssetBundle.wang`）
+
+- `AbEncode(name, List<AbInput>) -> AbEncodeResult{ok,error,data}`：纯 Wang 生成与 `minigame/asset-bundle.mjs` 逐字节一致的 BEAB 归档；强制安全 `name`/`path`（拒绝 `/abs`、`..`、`a//b`、`.`、反斜杠、空格）、路径排序去重、1–4096 条、上限 4 MB 头。
+- `AbParse(bytes) -> AbBundle{ok,error,name,hash,header_len,payload_at,data,entries}`：严格校验魔数/u32 版本 1/头长度/ASCII JSON/排序条目/offset 连续/size 无越界/无未引用尾字节/汇总 hash 与每条 SHA-256；坏输入返回 `ok=false`（自带 JSON 语法预检，不 panic）。
+- `AbHas` / `AbRead`：按路径查询与解出（解出时复算 SHA-256）；`AbFile(path,data)` 构造输入；`AbHexToBytes` / `AbBytesToHex` 为测试/工具辅助。
+- 实测：`tests/AssetBundle.test.wang` 6/6 解释器 + native AOT；编码结果与 JS 固定向量 372 字节完全一致；Wang 产物经 `minigame/runtime/asset-bundle.js` `openAssetBundle(...).verify()` 验证通过。
