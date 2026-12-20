@@ -91,6 +91,14 @@ if ($IsWindows) {
     }
 }
 $wx=Check-Export wechat landscape
+$planFile="$project/assets/asset-plan.json"
+[IO.File]::WriteAllText($planFile,'{"stale":true}')
+$planned=(& $builder -Platform wechat -Project $project -WriteAssetPlan) | ConvertFrom-Json
+if ($LASTEXITCODE -or $planned.sha256 -cne $wx.sha256) { throw 'WriteAssetPlan changed export digest' }
+$plan=Get-Content -LiteralPath $planFile -Raw | ConvertFrom-Json -AsHashtable
+if ($plan['ok'] -ne $true -or $plan['format'] -cne 'blackengine.assetplan/1' -or !$plan['bundles'] -or
+    $plan['bundles'].Count -lt 1 -or $plan['assets'].Count -lt 1) { throw 'WriteAssetPlan did not regenerate asset-plan.json' }
+[IO.File]::Delete($planFile)
 [IO.File]::WriteAllText($ids,'{"wechat":{"showStatusBar":true,"resizable":false,"networkTimeout":{"request":10000},"subpackages":"auto","ui":{"input":"touch","touch":{"choice":"off","zones":[{"key":"K","x":0.7,"y":0.7,"w":0.15,"h":0.2,"label":"返回"}]}},"projectConfig":{"libVersion":"3.8.10","setting":{"es6":false,"enhance":true,"minified":true}}},"douyin":{"showStatusBar":false}}')
 $wxProfile=Check-Export wechat landscape
 $config=Get-Content -LiteralPath "$($wxProfile.output)/project.config.json" -Raw | ConvertFrom-Json -AsHashtable
