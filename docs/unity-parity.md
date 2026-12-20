@@ -77,7 +77,7 @@ Windows Studio 预览的功能状态见下表。运行时和其他平台以各�
 | Web (wasm) | `partial` | 软件帧缓冲单帧 hash 与 native 逐位一致，**17.42 s/帧不可实时**；WebGPU 桥缺失 |
 | 微信 / 抖音小游戏 | `partial` | [2D WebGPU 工程导出与本地探针](mini-games.md)，不含 IDE 发布或真机验收 |
 | Switch | `not-planned` | 需 Nintendo NDA SDK，公开仓库拿不到头文件与工具链 |
-| 模块定义 `.asmdef` | `planned` | D2 承诺项；`prune_modules` 已可用（可达性 BFS + 符号证据） |
+| 模块定义 `.asmdef` | `done` | D2 承诺项：库 `src/tools/Asmdef.wang`（注册/解析/validate/prune BFS+符号证据）已接入 `be asmdef validate|prune`（纯 Wang CLI `src/tools/AsmdefCli.wang`），输出 `blackengine.asmdef/1`，Linux 端到端 `tools/test-asmdef.ps1` 与 VM+native 测试全绿；不含构建系统自动 include 重写 |
 | PackageManager | `partial` | 清单 / 锁 / 同名冲突 / 路径 / clone 规格在 Wang 层落地；`os.exec` 隐藏窗口真 clone（`--depth 1 --branch <tag>`）+ `rev-parse HEAD` 回写锁、缓存复用、幂等、失败清目录，本地临时仓端到端测试全绿（`tests/PackageClone.test.wang` 2 用例）；禁 submodule；与 `wang.toml` 同名即报错。缺口：`Sys.Exec` 仅解释器宿主，AOT/wasm 未派生；native `Json.Remove` 点分嵌套删除未递归；缓存到 Plugins 落盘未做。见 `docs/package-manager.md` |
 | Build 面板 | `partial` | 面板与 CLI 共用 `build_plan()` / `build_run()`（`src/tools/BuildPlan.wang` + `src/editor/BuildPanel.wang`）；同参数两路径产物 SHA256 一致 `717d77c7865a331042c4cb28a3b29fd49b55cfb52b8a521bf291e6aba9c74f75`；旧面板本身不生成 web / wechat 包，独立导出分别走 `tools/player.ps1 web` 和 `tools/mini-game.ps1`，android / ios 后端 partial；真实 native 打包走默认 `wang build` / `build-bin` |
 | 设备模拟器 `be-simulator` | `planned` | 本轮承诺项，独立仓库，走 PackageManager 装 |
