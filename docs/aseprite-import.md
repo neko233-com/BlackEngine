@@ -1,6 +1,6 @@
 # ASEprite 资产导入
 
-`packages/wang-aseprite` 是官方 `neko233-com/wang-aseprite` v0.3.0 的 vendored 副本（纯 Wang，依赖内建 `binary`/`zlib` 包），支持 `.aseprite` 的帧/图层/cel/tag/调色板/slice 解析、tilemap cel flip flags，以及 separable blend mode 合成。
+`packages/wang-aseprite` 是官方 `neko233-com/wang-aseprite` v0.3.0 的 vendored 副本（纯 Wang，依赖内建 `binary`/`zlib` 包，并随包附带 `src/Zlib.wang` 本地实现以兼容未内置 zlib 的编译器），支持 `.aseprite` 的帧/图层/cel/tag/调色板/slice 解析、tilemap cel flip flags，以及 separable blend mode 合成。
 
 离线核心工具：`src/tools/AsepriteImport.wang`
 
