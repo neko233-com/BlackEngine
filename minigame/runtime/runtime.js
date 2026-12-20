@@ -3,6 +3,7 @@ const {createRenderer,fit}=require('./webgpu.js');
 const {validatePost}=require('./post.js');
 const {sha256Hex,toBytes}=require('./sha256.js');
 const {createManager}=require('./asset-manager.js');
+const {openAssetBundle}=require('./asset-bundle.js');
 
 // The package entry supplies wx or tt and a ready, local Wang module.
 // No browser globals, downloaded code, hidden canvas or synthetic gameplay.
@@ -16,14 +17,15 @@ function isRemote(path) {
 function validateRemote(remote) {
   if (remote===undefined || remote===null) return null;
   const keys=remote && typeof remote==='object' && !Array.isArray(remote) ? Object.keys(remote) : [];
-  if (keys.length<3 || keys.length>4 || !keys.every(k=>k==='baseUrl'||k==='cache'||k==='assets'||k==='manifest') ||
+  if (keys.length<3 || keys.length>5 || !keys.every(k=>k==='baseUrl'||k==='cache'||k==='assets'||k==='manifest'||k==='bundle') ||
       typeof remote.baseUrl!=='string' ||
       !(/^https:\/\/[^/]+(?:\/[A-Za-z0-9._~-]+)*$/.test(remote.baseUrl) ||
         /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?(?:\/[A-Za-z0-9._~-]+)*$/.test(remote.baseUrl)) ||
       typeof remote.cache!=='boolean' || !Array.isArray(remote.assets) || remote.assets.length<1 ||
       remote.assets.length>3 || !remote.assets.every(a=>a==='atlas'||a==='audio'||a==='hd') ||
       new Set(remote.assets).size!==remote.assets.length ||
-      (remote.manifest!==undefined && typeof remote.manifest!=='boolean'))
+      (remote.manifest!==undefined && typeof remote.manifest!=='boolean') ||
+      (remote.bundle!==undefined && typeof remote.bundle!=='boolean'))
     throw Error('Invalid remote configuration');
   return remote;
 }
@@ -47,10 +49,35 @@ function parseRemoteManifest(text) {
       throw Error('Invalid remote manifest entry: '+name);
     files[name]={size:entry.size,sha256:entry.sha256};
   }
-  return {format:data.format, version:data.version, files};
+  const bundles=[], bundleByFile=new Map();
+  if (data.bundles!==undefined) {
+    if (!Array.isArray(data.bundles) || data.bundles.length<1 || data.bundles.length>64)
+      throw Error('Invalid remote manifest bundles');
+    const names=new Set();
+    for (const row of data.bundles) {
+      if (!row || typeof row!=='object' || Array.isArray(row) ||
+          typeof row.name!=='string' || !/^[A-Za-z0-9_.-]{1,80}$/.test(row.name) || names.has(row.name) ||
+          typeof row.path!=='string' || !/^bundles\/[A-Za-z0-9_.-]{1,80}\.assetbundle$/.test(row.path) ||
+          !Number.isInteger(row.size) || row.size<=0 ||
+          typeof row.sha256!=='string' || !/^[0-9a-f]{64}$/.test(row.sha256) ||
+          !Array.isArray(row.files) || row.files.length<1 || row.files.length>4096)
+        throw Error('Invalid remote manifest bundle');
+      names.add(row.name);
+      const listed=[];
+      for (const rel of row.files) {
+        if (typeof rel!=='string' || !Object.prototype.hasOwnProperty.call(files,rel) || bundleByFile.has(rel))
+          throw Error('Invalid remote manifest bundle file: '+String(rel));
+        listed.push(rel);
+      }
+      const bundle={name:row.name,path:row.path,size:row.size,sha256:row.sha256,files:listed};
+      bundles.push(bundle);
+      for (const rel of listed) bundleByFile.set(rel,bundle);
+    }
+  }
+  return {format:data.format, version:data.version, files, bundles, bundleByFile};
 }
 function createRemote(api,remote) {
-  const pending=new Map();
+  const pending=new Map(), bundleTasks=new Map();
   let downloads=0,errors=0,cacheHits=0,updated=0,manifestOffline=false;
   let manifest=null,manifestTask=null;
   const manifestEnabled=!!(remote && remote.manifest);
@@ -200,6 +227,89 @@ function createRemote(api,remote) {
     errors++;
     throw lastError;
   }
+  function writeBytes(dest,bytes) {
+    return new Promise((resolve,reject)=>{
+      const fs=fsManager();
+      if (!fs) { reject(Error('File system unavailable: '+dest)); return; }
+      if (typeof fs.writeFileSync==='function') {
+        try { fs.writeFileSync(dest,bytes); resolve(dest); return; } catch (error) {}
+      }
+      if (typeof fs.writeFile==='function') {
+        let called=false;
+        try {
+          fs.writeFile({filePath:dest,data:bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength),
+            success(){ if (called) return; called=true; resolve(dest); },
+            fail(error){ if (called) return; called=true; reject(error); }});
+        } catch (error) { reject(error); }
+        return;
+      }
+      reject(Error('File writing unavailable: '+dest));
+    });
+  }
+  async function ensureBundleArchive(bundle) {
+    const key='remote/'+bundle.path;
+    if (bundleTasks.has(bundle.name)) return bundleTasks.get(bundle.name);
+    const task=(async()=>{
+      const dest=remote.cache ? cachePath(key) : null;
+      if (dest && exists(dest)) {
+        try {
+          const bytes=await readFileBytes(dest);
+          if (bytes.length===bundle.size && sha256Hex(bytes)===bundle.sha256) return dest;
+        } catch (error) {}
+      }
+      let temp;
+      try { temp=await downloadVerified(bundle.path,bundle); }
+      catch (error) { throw Error('Cannot download assetbundle '+key+': '+String(error&&(error.errMsg||error.message||error)||'failed')); }
+      if (!dest) return temp;
+      const saved=persist(temp,dest);
+      if (saved!==dest) throw Error('Cannot cache assetbundle '+key);
+      return dest;
+    })().then(value=>{ bundleTasks.delete(bundle.name); return value; },
+      error=>{ bundleTasks.delete(bundle.name); throw error; });
+    bundleTasks.set(bundle.name,task);
+    return task;
+  }
+  async function materializeBundled(path,rel,entry,bundle,m) {
+    const dest=remote.cache ? cachePath(path) : null;
+    const hadCache=!!(dest && exists(dest));
+    if (hadCache && await cachedMatches(dest,entry)) {
+      if (managerReady) manager.MarkFileReady(rel);
+      cacheHits++; return dest;
+    }
+    if (hadCache && managerReady) manager.MarkFileInvalid(rel);
+    let archivePath;
+    try { archivePath=await ensureBundleArchive(bundle); }
+    catch (error) { if (managerReady) manager.MarkFileInvalid(rel); throw error; }
+    let member;
+    try {
+      const archive=openAssetBundle(await readFileBytes(archivePath));
+      if (archive.name!==bundle.name) throw Error('Remote bundle name mismatch: '+bundle.path);
+      member=archive.read(rel);
+    } catch (error) {
+      errors++;
+      if (managerReady) manager.MarkFileInvalid(rel);
+      throw Error('Cannot decode assetbundle '+bundle.path+': '+String(error&&error.message||error));
+    }
+    if (member.length!==entry.size || sha256Hex(member)!==entry.sha256) {
+      errors++;
+      if (managerReady) manager.MarkFileInvalid(rel);
+      throw Error('Remote checksum mismatch: '+rel);
+    }
+    let target=dest;
+    if (!target) {
+      if (!userData) { errors++; throw Error('No writable path for assetbundle member: '+rel); }
+      target=userData+'/be_tmp_'+rel.replace(/[^A-Za-z0-9._-]/g,'_');
+    }
+    try { await writeBytes(target,member); }
+    catch (error) {
+      errors++;
+      if (managerReady) manager.MarkFileInvalid(rel);
+      throw Error('Cannot extract assetbundle member '+rel+': '+String(error&&error.message||error));
+    }
+    if (managerReady) manager.MarkFileReady(rel);
+    if (hadCache) updated++;
+    return target;
+  }
   async function materializeManifest(path,m) {
     const rel=path.slice(7);
     const entry=m.files[rel];
@@ -232,7 +342,10 @@ function createRemote(api,remote) {
     if (!remote) return Promise.reject(Error('Remote asset without remote configuration: '+path));
     if (typeof api.downloadFile!=='function') return Promise.reject(Error('Mini-game downloadFile unavailable'));
     if (pending.has(path)) return pending.get(path);
-    const task=(manifestEnabled ? ensureManifest().then(m=>materializeManifest(path,m)) : materializeLegacy(path))
+    const task=(manifestEnabled ? ensureManifest().then(m=>{
+      const rel=path.slice(7), bundle=m.bundleByFile.get(rel);
+      return bundle ? materializeBundled(path,rel,m.files[rel],bundle,m) : materializeManifest(path,m);
+    }) : materializeLegacy(path))
       .then(value=>{ pending.delete(path); return value; },error=>{ pending.delete(path); throw error; });
     pending.set(path,task);
     return task;

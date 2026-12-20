@@ -203,3 +203,10 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - **并行车道 `00b24d7`**：SmartPack plan 自动生成、小游戏 runtime Manager JS 桥与 importer 摘要已合入远端并纳入本轮全量回归。
 - **最终回归**：`scripts/test.ps1 -Jobs 4` all gates green（interpreter **1277 passed / 0 skipped / 0 failed**；native **1277 passed / 0 failed / 0 unsupported**，182 files）；`ci/test-ci.ps1` **221/0**；`scripts/test-agent.ps1` **13/0**；日志 `build/ci/final6-*.out`。
 - **未验证/外部项**：Windows/macOS 原生宿主/GUI 整窗、真机 GPU、Kiri cgroup2、iOS/Android 工具链；SRP strip/签名/平台 SDK 仍 blocked/planned；Gesture 接主输入管线待整合；`../wang` 工作树若再有新并行改动继续审计后提交推送。
+
+## 2026-12-20 · 第四批增量（小游戏 AB 包 / native 缓存 / Android headless）
+
+- **P0/P1 收口**：`asset-plan.json` 自动生成、`Manager` JS 运行时接入、glTF 材质摘要 + ASEprite tilemap 摘要、`scripts/test.ps1` native 缓存探测均已在 Windows 实跑并通过；本轮补上上游 `wang test --native --native-cache-dir`（源码/依赖/编译器/过滤/profile 哈希缓存 test exe，Linux 实测 miss 4.00s → hit 0.10s，改动源文件 3.69s 重新编译）。
+- **P2 微信 AssetBundle**：新增 `BEAB`/`be.assetbundle/1` 容器（`minigame/asset-bundle.mjs` + `minigame/runtime/asset-bundle.js`），`remote.bundle:true` 按 SmartPack remote bundle 产出 `remote/bundles/*.assetbundle`，manifest 记录 bundle 元数据；运行时整包校验缓存 + 成员级 SHA-256 解包 + 离线缓存恢复；`inspect` 复验归档；minigame 全量 98/98。
+- **P2 Android Headless**：新增 `tools/android/verify-headless.ps1`（一次性 AVD、无窗口、TCG 回退、可选文件推入 SHA-256 校验、`finally` 强制停止并删除全部 AVD/缓存）；本机实测 `android-30;aosp_atd;x86_64` 在无 KVM 下 TCG 启动并完成 `adb shell`（约数分钟）。
+- **仍需真实外部环境**：微信开发者工具真机/云真机断网热更、iOS 真机、实体 Android 设备与 CDN 回源压测；Windows 原生宿主实跑仍只由脚本探测/历史运行覆盖，不在本 Linux 环回。

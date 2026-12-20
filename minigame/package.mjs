@@ -5,15 +5,19 @@ import {fileURLToPath, pathToFileURL} from 'node:url';
 import {Script} from 'node:vm';
 import {crc32, deflateSync} from 'node:zlib';
 import {createHash} from 'node:crypto';
+import {createRequire} from 'node:module';
+import {encodeAssetBundle} from './asset-bundle.mjs';
 import {fromPng} from '../tools/texture-import.mjs';
 import {decodeBank} from '../web/audio.mjs';
 import {buildPlatformFiles, normalizeUi, normalizeRemote, normalizeDevServer, subpackagePlanLimits, platformHardLimits} from './settings.mjs';
-import {buildAssetPlan, buildSmartPlan, placementFor, parseAssetPlan} from './asset-plan.mjs';
+import {buildAssetPlan, buildSmartPlan, placementFor, parseAssetPlan, addressForKey} from './asset-plan.mjs';
+const requireRuntime = createRequire(import.meta.url);
+const {openAssetBundle} = requireRuntime('./runtime/asset-bundle.js');
 import postFX from './runtime/post.js';
 
 const budget = 16 * 1024 * 1024; // Engine policy, conservative raw size before IDE processing.
 const runtime = fileURLToPath(new URL('./runtime/', import.meta.url));
-const hosts = ['runtime.js', 'sha256.js', 'asset-manager.js', 'webgpu.js', 'post.js'];
+const hosts = ['runtime.js', 'sha256.js', 'asset-manager.js', 'asset-bundle.js', 'webgpu.js', 'post.js'];
 const utf8 = new TextDecoder('utf-8', {fatal:true});
 function check(ok, message) {
   if (!ok) throw Error(message);
@@ -279,8 +283,9 @@ function walkFiles(dir) {
 }
 const json = obj=>JSON.stringify(obj,null,2)+'\n';
 // Deterministic manifest for remote assets. Keys are relative to remote/ and
-// sorted; version is the SHA-256 of all path/size/hash lines.
-export function buildRemoteManifest(files) {
+// sorted; version is the SHA-256 of all path/size/hash lines plus any BEAB
+// bundle archive rows, so publishing a new bundle invalidates the old manifest.
+export function buildRemoteManifest(files, bundleRows=[]) {
   const entries=[...files.entries()]
     .filter(([path])=>isRemotePath(path) && path!=='remote/manifest.json')
     .map(([path,data])=>[path.slice(7),Buffer.isBuffer(data)?data:Buffer.from(data)])
@@ -293,7 +298,79 @@ export function buildRemoteManifest(files) {
     out[rel]={size:data.length,sha256};
     version.update(rel+'\0'+data.length+'\0'+sha256+'\n');
   }
-  return {format:'be.remote-manifest/1',version:version.digest('hex'),files:out};
+  const bundles=(bundleRows||[]).map(row=>({
+    name:row.name,path:row.path,size:row.size,sha256:row.sha256,files:[...row.files].sort()
+  })).sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0);
+  const seen=new Set();
+  for (const row of bundles) {
+    check(/^[A-Za-z0-9_.-]{1,80}$/.test(row.name) && !seen.has(row.name) &&
+      /^bundles\/[A-Za-z0-9_.-]{1,80}\.assetbundle$/.test(row.path) &&
+      Number.isInteger(row.size) && row.size>0 &&
+      typeof row.sha256==='string' && /^[0-9a-f]{64}$/.test(row.sha256) &&
+      Array.isArray(row.files) && row.files.length>=1,'Invalid remote bundle metadata');
+    seen.add(row.name);
+    for (const rel of row.files) check(Object.prototype.hasOwnProperty.call(out,rel),'Remote bundle unknown file: '+rel);
+    version.update('bundle\0'+row.name+'\0'+row.path+'\0'+row.size+'\0'+row.sha256+'\0'+row.files.join('\0')+'\n');
+  }
+  const manifest={format:'be.remote-manifest/1',version:version.digest('hex'),files:out};
+  if (bundles.length) manifest.bundles=bundles;
+  return manifest;
+}
+
+// Pack remote logical files into WeChat-compatible BEAB AssetBundle archives.
+// Runtime keeps the logical remote paths in config; manifest.bundles maps each
+// path to its downloadable archive, which is verified and extracted once.
+function applyRemoteBundles(files, entries, remoteKeys, activePlan) {
+  const logical=new Map();
+  for (const [path,data] of files) {
+    if (isRemotePath(path) && path!=='remote/manifest.json') logical.set(path,Buffer.isBuffer(data)?data:Buffer.from(data));
+  }
+  if (!logical.size) return files;
+  const groups=new Map(), assigned=new Set();
+  const entryByAddress=new Map();
+  for (const entry of entries) {
+    if (!remoteKeys.has(entry.key)) continue;
+    const address=addressForKey(entry.key);
+    if (address) entryByAddress.set(address,entry);
+  }
+  if (activePlan) {
+    for (const bundle of activePlan.bundles.values()) {
+      if (bundle.package!=='remote') continue;
+      const members=[];
+      for (const address of bundle.assets) {
+        const entry=entryByAddress.get(address);
+        if (!entry) continue;
+        const path='remote/'+entry.path;
+        if (logical.has(path) && !assigned.has(path)) { members.push(path); assigned.add(path); }
+      }
+      if (members.length) {
+        const base=bundle.name.replace(/[^A-Za-z0-9_.-]/g,'_').slice(0,64) || 'remote';
+        let name=base;
+        for (let i=2;groups.has(name);i++) name=base.slice(0,60)+'_'+i;
+        groups.set(name,members.sort());
+      }
+    }
+  }
+  const extra=[...logical.keys()].filter(path=>!assigned.has(path)).sort();
+  if (extra.length) {
+    let name='remote_bundle';
+    for (let i=2;groups.has(name);i++) name='remote_bundle_'+i;
+    groups.set(name,extra);
+  }
+  const out=new Map(files);
+  const rows=[];
+  for (const [name,paths] of [...groups.entries()].sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0)) {
+    const members=new Map();
+    for (const path of paths) { members.set(path.slice(7),logical.get(path)); out.delete(path); }
+    const archive=encodeAssetBundle(name,members);
+    const localPath='remote/bundles/'+name+'.assetbundle';
+    out.set(localPath,archive);
+    rows.push({name,path:'bundles/'+name+'.assetbundle',size:archive.length,
+      sha256:createHash('sha256').update(archive).digest('hex'),files:[...members.keys()].sort()});
+  }
+  const manifest=buildRemoteManifest(logical,rows);
+  out.set('remote/manifest.json',Buffer.from(json(manifest)));
+  return out;
 }
 const mib = bytes => (bytes/1048576).toFixed(2)+' MiB';
 
@@ -304,10 +381,11 @@ export function inspect(dir,platform) {
   check(root.isDirectory() && !root.isSymbolicLink(),'Expected plain directory: '+dir);
   let bytes=0,files=0,indepBytes=0,remoteBytes=0;
   const hash=createHash('sha256');
-  const loaded=new Map();
+  const loaded=new Map(), logicalRemote=new Map();
   function load(name) {
     check(typeof name==='string' && name && !name.startsWith('/') && !name.includes('\\') &&
       !name.split('/').includes('..'),'Invalid package path: '+name);
+    if (logicalRemote.has(name)) return logicalRemote.get(name);
     check(!loaded.has(name),'Duplicate package file: '+name);
     const data=read(join(dir,name));
     loaded.set(name,data);
@@ -391,6 +469,46 @@ export function inspect(dir,platform) {
     resizable:gameMeta.resizable,networkTimeout:gameMeta.networkTimeout,projectConfig:platform==='wechat'?projectConfig:undefined,packages,independent,
     remote:parsed.remote});
   check(metadata===json(project) && gameMetadata===json(game),'Invalid project/game configuration');
+  let remoteManifest=null, remoteBundlePaths=new Set();
+  if (config.remote && existsSync(join(dir,'remote','manifest.json'))) {
+    const raw=load('remote/manifest.json');
+    try { remoteManifest=JSON.parse(utf8.decode(raw)); } catch (error) { check(false,'Invalid remote manifest JSON'); }
+    check(remoteManifest && remoteManifest.format==='be.remote-manifest/1' &&
+      typeof remoteManifest.version==='string' && /^[0-9a-f]{64}$/.test(remoteManifest.version) &&
+      remoteManifest.files && typeof remoteManifest.files==='object' && !Array.isArray(remoteManifest.files),
+      'Invalid remote manifest');
+    if (remoteManifest.bundles!==undefined) {
+      check(Array.isArray(remoteManifest.bundles) && remoteManifest.bundles.length>=1 &&
+        remoteManifest.bundles.length<=64,'Invalid remote bundle metadata');
+      const seenNames=new Set(), seenFiles=new Set();
+      for (const row of remoteManifest.bundles) {
+        check(row && typeof row==='object' && !Array.isArray(row) &&
+          /^[A-Za-z0-9_.-]{1,80}$/.test(String(row.name||'')) && !seenNames.has(row.name) &&
+          /^bundles\/[A-Za-z0-9_.-]{1,80}\.assetbundle$/.test(String(row.path||'')) &&
+          Number.isInteger(row.size) && row.size>0 &&
+          typeof row.sha256==='string' && /^[0-9a-f]{64}$/.test(row.sha256) &&
+          Array.isArray(row.files) && row.files.length>=1,'Invalid remote bundle metadata');
+        seenNames.add(row.name);
+        const local='remote/'+row.path;
+        check(!remoteBundlePaths.has(local),'Duplicate remote bundle path: '+local);
+        remoteBundlePaths.add(local);
+        const archive=load(local);
+        check(archive.length===row.size,'Remote bundle size mismatch: '+row.path);
+        check(createHash('sha256').update(archive).digest('hex')===row.sha256,'Remote bundle checksum mismatch: '+row.path);
+        const bundle=openAssetBundle(archive);
+        check(bundle.name===row.name && bundle.files.length===row.files.length,'Remote bundle metadata mismatch: '+row.name);
+        const byPath=new Map(bundle.files.map(f=>[f.path,f]));
+        for (const rel of row.files) {
+          check(!seenFiles.has(rel) && byPath.has(rel),'Remote bundle file membership mismatch: '+rel);
+          seenFiles.add(rel);
+          const meta=remoteManifest.files[rel], entry=byPath.get(rel);
+          check(meta && meta.size===entry.size && meta.sha256===entry.sha256,
+            'Remote bundle file manifest mismatch: '+rel);
+          logicalRemote.set('remote/'+rel,bundle.read(rel));
+        }
+      }
+    }
+  }
   const gl=config.backend!=='webgpu';
   if (gl) check(script('webgl2.js')===glModule(),'Unexpected runtime: webgl2.js');
   for (const name of hosts) {
@@ -404,6 +522,7 @@ export function inspect(dir,platform) {
   check(!/\b(?:require|eval|import)\s*\(|\bnew\s+Function\s*\(/.test(code),'External or dynamic loader in generated gameplay');
   const expected=new Set(['project.config.json','game.json','game.js',...hosts,gameplayPath]);
   if (gl) expected.add('webgl2.js');
+  const expectedRemotePhysical=new Set(remoteBundlePaths);
   const remoteFiles=new Set();
   function register(path,label) {
     check(typeof path==='string' && path && !path.startsWith('/') && !path.includes('\\') &&
@@ -450,24 +569,32 @@ export function inspect(dir,platform) {
   if (config.remote && remoteFiles.size>0) {
     const manifestPath='remote/manifest.json';
     expected.add(manifestPath);
-    const raw=load(manifestPath);
-    let manifest=null;
-    try { manifest=JSON.parse(utf8.decode(raw)); } catch (error) { check(false,'Invalid remote manifest JSON'); }
+    check(remoteManifest,'Missing remote manifest');
     const localRemote=new Map();
     for (const path of remoteFiles) {
-      const data=loaded.get(path);
+      const data=logicalRemote.has(path) ? logicalRemote.get(path) : loaded.get(path);
       check(data && data.length>0,'Missing remote asset for manifest: '+path);
       localRemote.set(path,data);
     }
-    const expectedManifest=buildRemoteManifest(localRemote);
-    const files=manifest && manifest.files;
-    check(manifest && manifest.format===expectedManifest.format && manifest.version===expectedManifest.version &&
-      files && typeof files==='object' && !Array.isArray(files) &&
-      Object.keys(files).length===Object.keys(expectedManifest.files).length &&
-      Object.keys(expectedManifest.files).every(name=>files[name] &&
-        files[name].size===expectedManifest.files[name].size &&
-        files[name].sha256===expectedManifest.files[name].sha256),
-      'Remote manifest does not match remote assets');
+    const bundles=remoteManifest.bundles!==undefined ? remoteManifest.bundles : [];
+    if (bundles.length) {
+      for (const local of expectedRemotePhysical) expected.add(local);
+      const expectedManifest=buildRemoteManifest(localRemote,bundles);
+      check(remoteManifest.format===expectedManifest.format && remoteManifest.version===expectedManifest.version &&
+        JSON.stringify(remoteManifest.files)===JSON.stringify(expectedManifest.files) &&
+        JSON.stringify(remoteManifest.bundles)===JSON.stringify(expectedManifest.bundles),
+        'Remote manifest does not match remote assets');
+    } else {
+      const expectedManifest=buildRemoteManifest(localRemote);
+      const files=remoteManifest.files;
+      check(remoteManifest.format===expectedManifest.format && remoteManifest.version===expectedManifest.version &&
+        files && typeof files==='object' && !Array.isArray(files) &&
+        Object.keys(files).length===Object.keys(expectedManifest.files).length &&
+        Object.keys(expectedManifest.files).every(name=>files[name] &&
+          files[name].size===expectedManifest.files[name].size &&
+          files[name].sha256===expectedManifest.files[name].sha256),
+        'Remote manifest does not match remote assets');
+    }
   }
   const usedPackages=new Set();
   for (const path of expected) {
@@ -522,7 +649,7 @@ export function inspect(dir,platform) {
     }
     check(!/\b(?:require|eval|import)\s*\(|\bnew\s+Function\s*\(/.test(indCode),'External or dynamic loader in independent gameplay');
   }
-  const expectedAll=new Set([...expected,...remoteFiles,...indExpected]);
+  const expectedAll=new Set([...expected,...(remoteManifest && remoteManifest.bundles ? [] : remoteFiles),...indExpected]);
   const actual=walkFiles(dir);
   const expectedList=[...expectedAll].sort();
   check(actual.length===expectedList.length && actual.every((name,index)=>name===expectedList[index]),
@@ -775,6 +902,11 @@ export function assemble(stage,dir,outputOptions={}) {
   }
   if (plan.independent) {
     files=realize(placement,packages,corePackages,true);
+    measured=measureFiles(files);
+    check(measured.bytes<=budget,'Mini-game export exceeds 16 MiB raw budget');
+  }
+  if (remote && remote.bundle===true) {
+    files=applyRemoteBundles(files,entries,remoteKeys,activePlan);
     measured=measureFiles(files);
     check(measured.bytes<=budget,'Mini-game export exceeds 16 MiB raw budget');
   }

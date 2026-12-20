@@ -66,7 +66,7 @@ if (plan.Ok) { let json = pack.PlanJson(plan); }
 - 依赖图放项目 `assets/asset-plan.graph.json`（可选，≤1 MiB 普通文件），条目为 `{address, group, kind, order, deps}`；`buildSmartPlan` 校验地址、重复、未知依赖和环，按 `(kind, group)` 聚合、超包上限切 chunk、FFD 装入 `pkgN`，`core` 优先进 `main`，`remote/hot` 进 `remote`，`independent` 进 `indep`，并输出稳定 `streamOrder` 与 bundle `deps`。
 - `minigame/package.mjs` 一旦读到 `assetPlan`，使用计划内 `pkgN/main/remote` 分配覆盖默认 FFD；导出 key 映射：`atlas`、`atlasBytes`、`gameplay`、`scene` → 同名地址，`audio:<id>` → `audio/<id>`，`hd:<i>` → `hd/<i>`，`host:<name>` → `host/<name>`。
 - 计划必须覆盖所有可移动导出资源；`remote` 配置与计划 `package=remote` 双向一致，否则导出直接失败。`wechatSubpackages()` 可生成 `game.json.subpackages`，`streamSchedule()` 给出 `streamOrder` 的边玩边下顺序。
-- 回归：`node --test minigame/tests/*.test.mjs`，当前 minigame 全量 95/95 通过；`tools/test-mini-game.ps1` Windows 实跑通过（26 项拒绝用例，含默认自动生成 plan 摘要一致校验）。
+- 回归：`node --test minigame/tests/*.test.mjs`，当前 minigame 全量 98/98 通过；`tools/test-mini-game.ps1` Windows 实跑通过（26 项拒绝用例，含默认自动生成 plan 摘要一致校验）。
 
 ## 小游戏运行时 Manager（JS 桥接）
 
@@ -80,3 +80,25 @@ if (plan.Ok) { let json = pack.PlanJson(plan); }
 - `minigame/package.mjs`：导出时在 `remote/manifest.json` 生成 `be.remote-manifest/1`（`version` 为全部文件 `path\0size\0sha256\n` 的 SHA-256，`files[name] = {size, sha256}`）；`inspect` 强制校验清单与远端文件逐一匹配，漂移/缺漏即拒绝。
 - `minigame/runtime/runtime.js` + `runtime/sha256.js`（纯 JS，无 Node/WebCrypto 依赖）：启动先取 `manifest.json`（失败时回退本地缓存的上一版清单并标记 `manifestOffline`），资源按 `entry.sha256` 校验缓存命中；命中直接复用，过期/损坏则带 `?v=<hash前12位>` 重新下载并做大小+SHA-256 双重校验（不一致重试一次后失败），写回缓存并统计 `updated/cacheHits/downloads/errors/manifestVersion/manifestOffline`。`manifest:false` 保持旧逻辑与旧统计形状；历史 `{baseUrl,cache,assets}` 三键配置仍兼容。
 - 验收 `minigame/tests/verify-hot-update.mjs`：在线 503 重试 → 断网重启 0 下载（仅尝试清单，回退离线缓存）→ 发布新版 HD + 新清单后 CDN 热更新（atlas 缓存命中、HD 重新下载校验）→ 篡改资源哈希被拒绝 → 空缓存断网失败。`node --test minigame/tests/*.test.mjs` 87/87。
+
+
+## 微信 AssetBundle（BEAB / `be.assetbundle/1`）
+
+`remote.bundle: true` 时导出器把远端逻辑文件封成 WeChat 小游戏可直接下载的 `.assetbundle`（无 WebCrypto / CompressionStream / Node 依赖）：
+
+- 格式：`BEAB` 魔数 + u32 版本 1 + u32 头长度 + ASCII JSON 头 + 拼接 payload；头内按路径排序记录 `offset/size/sha256`，`hash` 为 `path\0size\0sha256\n` 的 SHA-256，解析时立即复算并拒绝篡改、越界、重复或未引用字节。
+- `minigame/asset-bundle.mjs` 负责打包；`minigame/runtime/asset-bundle.js` 纯 JS 运行时解析/校验/按条读取，并随 `hosts` 自动进入导出物。
+- 导出：按 SmartPack 的 `remote` bundle 分别产出 `remote/bundles/<bundle>.assetbundle`（无 plan 时合并为 `remote_bundle`），`remote/manifest.json` 仍保留逻辑 `files` 并新增 `bundles:[{name,path,size,sha256,files}]`；`version` 同时覆盖归档摘要，发布新归档即失效旧清单。`inspect` 离线复核归档大小、SHA-256、条目与清单一致。
+- 运行时：`runtime.js` 按清单定位成员所在 AB，先缓存/下载并校验整个归档（同包并发只下一次），再按成员 SHA-256 解出到用户目录供图片/音频使用；成员缓存命中跳过解包；归档或成员损坏自动重下/重解，断网可用已缓存归档恢复缺失成员。`stats().remote` 形状保持兼容，下载计数按归档计一次。
+- 子包/边玩边下：本地分包继续走 `wx.loadSubpackage(pkgN)`，远端与 AB 共用同一 manifest 和 Manager；`remote.cache:false` 仍支持解到临时用户目录。
+- 回归：`minigame/tests/asset-bundle.test.mjs` 覆盖格式确定性/篡改拒绝、导出与 `inspect` round-trip、在线一次下载 + 离线缓存重启；全量 `node --test minigame/tests/*.test.mjs` 98/98。
+
+## Android Headless 验证（每次自清理）
+
+`tools/android/verify-headless.ps1` 用一次性 AVD 启动无窗口模拟器，完成启动后检查 `ro.build.version.release/sdk/abi`，可用 `-PackagePath` 推送文件并比对设备端 SHA-256；`finally` 中始终 `adb emu kill`、终止进程、删除 AVD/临时缓存，无 `-Keep` 选项。
+
+```powershell
+pwsh -NoProfile -File ./tools/android/verify-headless.ps1 -SdkRoot D:/android-sdk -SystemImage 'system-images;android-30;aosp_atd;x86_64' -PackagePath ./dist/game.zip
+```
+
+Linux 无 `/dev/kvm` 时自动设置 `ANDROID_I_WANT_MY_TCG=yes -accel off`（软件 TCG 冷启动约数分钟）；如项目文件系统不支持 QEMU 写锁，请用 `-TempRoot /tmp/<ext4目录>`，脚本仍会清空该目录。结果仅证明模拟器启动、ADB/ABI 与文件完整性，不冒充微信开发者工具或 iOS 真机验收。

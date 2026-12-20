@@ -245,7 +245,7 @@ export function normalizeRemote(value) {
   if (value === undefined || value === null) return null;
   if (!plain(value) || !Object.keys(value).length) throw Error('Invalid remote setting');
   for (const key of Object.keys(value)) {
-    if (!['baseUrl', 'cache', 'assets', 'manifest'].includes(key)) throw Error('Unknown remote setting: ' + key);
+    if (!['baseUrl', 'cache', 'assets', 'manifest', 'bundle'].includes(key)) throw Error('Unknown remote setting: ' + key);
   }
   if (!own(value, 'baseUrl') || typeof value.baseUrl !== 'string' || value.baseUrl.length < 9 || value.baseUrl.length > 512)
     throw Error('Invalid remote.baseUrl');
@@ -265,6 +265,10 @@ export function normalizeRemote(value) {
   if (own(value, 'manifest')) {
     if (typeof value.manifest !== 'boolean') throw Error('Invalid remote.manifest');
     out.manifest = value.manifest;
+  }
+  if (own(value, 'bundle')) {
+    if (typeof value.bundle !== 'boolean') throw Error('Invalid remote.bundle');
+    out.bundle = value.bundle;
   }
   if (own(value, 'assets')) {
     if (!Array.isArray(value.assets) || value.assets.length < 1 || value.assets.length > REMOTE_ASSETS.length)

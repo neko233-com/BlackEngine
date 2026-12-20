@@ -16,7 +16,7 @@ import {buildRemoteManifest} from '../package.mjs';
 
 const MIME={'.png':'image/png','.jpg':'image/jpeg','.bin':'application/octet-stream','.wav':'audio/wav'};
 
-function configOf(exportDir) {
+export function configOf(exportDir) {
   const entry=readFileSync(join(exportDir,'game.js'),'utf8');
   const line=entry.match(/^const config=(.+);$/m);
   assert(line,'game.js missing config line');
@@ -52,7 +52,15 @@ function makeVirtualFs(cacheDir, tmpDir) {
   };
   const fs=()=>({
     accessSync(p){ if (!existsSync(real(p))) throw Error('ENOENT '+p); },
+    unlinkSync(p){ const file=real(p); if (existsSync(file)) { rmSync(file,{force:true}); } },
+    writeFileSync(p,data){ mkdirSync(dirname(real(p)),{recursive:true}); writeFileSync(real(p),Buffer.from(data)); },
     copyFileSync(from,to){ mkdirSync(dirname(real(to)),{recursive:true}); writeFileSync(real(to),readFileSync(real(from))); },
+    writeFile({filePath,data,success,fail}){
+      queueMicrotask(()=>{
+        try { mkdirSync(dirname(real(filePath)),{recursive:true}); writeFileSync(real(filePath),Buffer.from(data)); success(); }
+        catch (error) { fail(error); }
+      });
+    },
     readFile({filePath,success,fail}){
       queueMicrotask(()=>{
         try {
@@ -65,7 +73,7 @@ function makeVirtualFs(cacheDir, tmpDir) {
   return {fs,real};
 }
 
-async function flushUntil(predicate, timeoutMs=4000) {
+export async function flushUntil(predicate, timeoutMs=4000) {
   const deadline=Date.now()+timeoutMs;
   while (Date.now()<deadline) {
     if (predicate()) return;
@@ -74,7 +82,7 @@ async function flushUntil(predicate, timeoutMs=4000) {
   assert(predicate(),'timed out waiting for acceptance condition');
 }
 
-async function launch({config, remoteDir, cacheDir, tmpDir, offline, failFirst, requestLog}) {
+export async function launch({config, remoteDir, cacheDir, tmpDir, offline, failFirst, requestLog}) {
   mkdirSync(cacheDir,{recursive:true}); mkdirSync(tmpDir,{recursive:true});
   const loaded=new Map();
   const server=createServer((req,res)=>{
