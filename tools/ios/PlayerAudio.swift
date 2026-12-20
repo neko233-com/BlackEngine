@@ -78,6 +78,10 @@ final class PlayerAudio {
     }
 
     func play(_ id: Int) {
+#if targetEnvironment(simulator)
+        _ = id
+        return
+#else
         guard let pcm = bank[id] else { return }
         if !engine.isRunning {
             suspend()
@@ -112,6 +116,7 @@ final class PlayerAudio {
             }
         }
         if !node.isPlaying { node.play() }
+#endif
     }
 
     func suspend() {

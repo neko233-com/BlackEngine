@@ -47,6 +47,7 @@ struct SpriteVertex {
     float4 position [[position]];
     float2 uv;
     uint tile [[flat]];
+    uint hdLayer [[flat]];
     float4 tint [[flat]];
 };
 
@@ -63,12 +64,19 @@ vertex SpriteVertex spriteVertex(uint vid [[vertex_id]], uint iid [[instance_id]
     SpriteVertex v;
     v.position = float4(point * float2(2,-2) + float2(-1,1), 0, 1);
     v.uv = float2(s.rect.z < 0 ? 1 - corner.x : corner.x, corner.y);
-    v.tile = uint(s.paint.x);
+    uint tile = uint(s.paint.x);
+    v.tile = tile;
+    v.hdLayer = tile >= 4096u ? tile - 4096u : 0xFFFFFFFFu;
     v.tint = float4(float3(color >> 16, (color >> 8) & 255u, color & 255u) / 255.f, s.paint.z);
     return v;
 }
 
-fragment float4 spriteFragment(SpriteVertex v [[stage_in]], texture2d_array<float, access::read> atlas [[texture(0)]]) {
-    uint2 pixel = uint2(v.tile % 16, v.tile / 16) * 32u + uint2(clamp(floor(v.uv * 32.f + 1.f/8192.f), 0.f, 31.f));
+fragment float4 spriteFragment(SpriteVertex v [[stage_in]], texture2d_array<float, access::read> atlas [[texture(0)]],
+                                texture2d_array<float> hdMap [[texture(1)]]) {
+    if (v.hdLayer != 0xFFFFFFFFu) {
+        constexpr sampler hdSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+        return hdMap.sample(hdSampler, v.uv, v.hdLayer, level(0.0f)) * v.tint;
+    }
+    uint2 pixel = uint2(v.tile % 16, (v.tile / 16) & 15u) * 32u + uint2(clamp(floor(v.uv * 32.f + 1.f/8192.f), 0.f, 31.f));
     return atlas.read(pixel, 0, 0) * v.tint;
 }

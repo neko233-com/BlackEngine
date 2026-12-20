@@ -1,0 +1,100 @@
+param(
+    [Parameter(Mandatory)][string]$Package,
+    [string]$Out,
+    [switch]$Launch,
+    [string]$Udid = ''
+)
+$ErrorActionPreference = 'Stop'
+$Package = (Resolve-Path -LiteralPath $Package).Path
+if (!$Out) { $Out = Join-Path (Split-Path -Parent $Package) 'ios-simulator' }
+if (!(Test-Path -LiteralPath '/Applications/Xcode.app/Contents/Developer') -and !$env:DEVELOPER_DIR) {
+    throw 'Set DEVELOPER_DIR to an Xcode installation.'
+}
+if (!$env:DEVELOPER_DIR) { $env:DEVELOPER_DIR = '/Applications/Xcode.app/Contents/Developer' }
+$Out = [IO.Path]::GetFullPath($Out)
+$work = Join-Path $Out 'work'
+$app = Join-Path $Out 'BlackEngine.app'
+if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
+if (Test-Path -LiteralPath $app) { Remove-Item -LiteralPath $app -Recurse -Force }
+$null = [IO.Directory]::CreateDirectory($Out)
+Expand-Archive -LiteralPath $Package -DestinationPath $work -Force
+$player = Join-Path $work 'Player'
+$null = [IO.Directory]::CreateDirectory($app)
+
+$scene = Get-Content -LiteralPath (Join-Path $player 'SceneBuild.swift') -Raw
+$appId = if ($scene -match 'applicationID = "([^"]+)"') { $Matches[1] } else { 'com.neko233.blackengine.player' }
+$sdk = (& xcrun --sdk iphonesimulator --show-sdk-path).Trim()
+if ($LASTEXITCODE -ne 0 -or !$sdk) { throw 'xcrun iphonesimulator SDK not found' }
+
+$sources = @(Get-ChildItem -LiteralPath $player -Filter '*.swift' | Sort-Object Name | ForEach-Object FullName)
+$args = @(
+    '--sdk','iphonesimulator','swiftc','-target','arm64-apple-ios16.0-simulator','-sdk',$sdk,
+    '-O','-whole-module-optimization','-module-name','BlackEngine',
+    '-import-objc-header',(Join-Path $player 'Bridge.h')
+) + $sources + @(
+    '-L',$player,'-lwang_embed',
+    '-framework','UIKit','-framework','Metal','-framework','MetalKit','-framework','QuartzCore',
+    '-framework','GameController','-framework','AVFoundation','-framework','Foundation',
+    '-framework','CryptoKit','-framework','Security','-lresolv',
+    '-o',(Join-Path $app 'BlackEngine')
+)
+& xcrun @args
+if ($LASTEXITCODE -ne 0) { throw 'Swift simulator compilation failed' }
+
+foreach ($name in 'default.bemesh','default.betex','default.beaudio','gameplay.wanglib','Player.metal','game.json') {
+    $src = Join-Path $player $name
+    if (Test-Path -LiteralPath $src -PathType Leaf) { Copy-Item -LiteralPath $src -Destination $app -Force }
+}
+$hd = Join-Path $player 'hd'
+if (Test-Path -LiteralPath (Join-Path $hd 'manifest.json') -PathType Leaf) {
+    Copy-Item -LiteralPath $hd -Destination (Join-Path $app 'hd') -Recurse -Force
+}
+
+$plist = @"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleExecutable</key><string>BlackEngine</string>
+  <key>CFBundleIdentifier</key><string>$appId</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>BlackEngine</string>
+  <key>CFBundleDisplayName</key><string>BlackEngine Demo iOS</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleSupportedPlatforms</key><array><string>iPhoneSimulator</string></array>
+  <key>DTPlatformName</key><string>iphonesimulator</string>
+  <key>LSRequiresIPhoneOS</key><true/>
+  <key>MinimumOSVersion</key><string>16.0</string>
+  <key>UIDeviceFamily</key><array><integer>1</integer></array>
+  <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
+  <key>UILaunchScreen</key><dict/>
+  <key>UIRequiresFullScreen</key><true/>
+  <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
+  <key>GCSupportsControllerUserInteraction</key><true/>
+  <key>GCSupportedGameControllers</key><array><dict><key>ProfileName</key><string>ExtendedGamepad</string></dict></array>
+</dict>
+</plist>
+"@
+Set-Content -LiteralPath (Join-Path $app 'Info.plist') -Value $plist -Encoding utf8NoBOM
+Set-Content -LiteralPath (Join-Path $app 'PkgInfo') -Value 'APPL????' -Encoding ascii -NoNewline
+& codesign --force --sign - --timestamp=none $app
+if ($LASTEXITCODE -ne 0) { throw 'codesign failed' }
+"simulator-app=$app"
+
+if ($Launch) {
+    if (!$Udid) {
+        $booted = (& xcrun simctl list devices booted) -match '\(([0-9A-F-]{36})\)'
+        if ($booted -and $booted -match '\(([0-9A-F-]{36})\)') { $Udid = $Matches[1] }
+    }
+    if (!$Udid) { throw 'No booted simulator; pass -Udid' }
+    & xcrun simctl boot $Udid 2>$null
+    & xcrun simctl bootstatus $Udid -b | Out-Null
+    & xcrun simctl terminate $Udid $appId 2>$null
+    & xcrun simctl install $Udid $app
+    if ($LASTEXITCODE -ne 0) { throw 'simctl install failed' }
+    & xcrun simctl launch $Udid $appId
+    if ($LASTEXITCODE -ne 0) { throw 'simctl launch failed' }
+}

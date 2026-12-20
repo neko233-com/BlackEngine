@@ -1,0 +1,174 @@
+import Foundation
+
+// Native iOS game host backed by the Wang interpreter (wang-embed).
+// The retired C++ emitter is not required: the project's pure-Wang gameplay
+// archive (`gameplay.wanglib`, legacy source archive) is loaded at startup.
+
+private final class WangGameState {
+    var engine: OpaquePointer?
+    var session: UInt64 = 0
+    var designWidth: Int64 = 0
+    var designHeight: Int64 = 0
+
+    init?() {
+        guard let url = Bundle.main.url(forResource: "gameplay", withExtension: "wanglib"),
+              let bytes = try? Data(contentsOf: url) else { return nil }
+        if let cfgURL = Bundle.main.url(forResource: "game", withExtension: "json"),
+           let cfgData = try? Data(contentsOf: cfgURL),
+           let cfg = (try? JSONSerialization.jsonObject(with: cfgData)) as? [String: Any] {
+            designWidth = (cfg["width"] as? NSNumber)?.int64Value ?? 0
+            designHeight = (cfg["height"] as? NSNumber)?.int64Value ?? 0
+        }
+        var config = WangConfig()
+        config.single_thread = 1
+        guard let e = wang_embed_init(&config) else { return nil }
+        engine = e
+        let status: Int32 = bytes.withUnsafeBytes { buf in
+            guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return Int32(WANG_ERR_NULL.rawValue) }
+            return wang_embed_load_bytecode(e, base, buf.count)
+        }
+        guard status == Int32(WANG_OK.rawValue) else {
+            wang_embed_shutdown(e)
+            engine = nil
+            return nil
+        }
+        var speed = WangValue()
+        speed.kind = Int32(WANG_KIND_INT.rawValue)
+        speed.i = 1
+        guard let started = call("gameplay", "start", [speed]),
+              wang_embed_result_handle(e) != 0 else {
+            wang_embed_shutdown(e)
+            engine = nil
+            return nil
+        }
+        _ = started
+        session = wang_embed_result_handle(e)
+    }
+
+    deinit {
+        if let e = engine { wang_embed_shutdown(e) }
+    }
+
+    private func call(_ module: String, _ name: String, _ args: [WangValue]) -> WangValue? {
+        guard let e = engine else { return nil }
+        var out = WangValue()
+        let rc: Int32 = module.withCString { m in
+            name.withCString { fn in
+                args.withUnsafeBufferPointer { buf in
+                    wang_embed_call(e, m, strlen(m), fn, strlen(fn), buf.baseAddress, buf.count, &out)
+                }
+            }
+        }
+        return rc == Int32(WANG_OK.rawValue) ? out : nil
+    }
+
+    func frame(steps: Int32, keys: Int32, pose: UnsafeMutablePointer<Float>) -> Int32 {
+        guard let e = engine else { return 0 }
+        var s = WangValue(); s.kind = Int32(WANG_KIND_HANDLE.rawValue); s.u = session
+        var t = WangValue(); t.kind = Int32(WANG_KIND_INT.rawValue); t.i = Int64(steps)
+        var k = WangValue(); k.kind = Int32(WANG_KIND_INT.rawValue); k.i = Int64(keys)
+        guard call("gameplay", "frame", [s, t, k]) != nil else { return 0 }
+        let h = wang_embed_result_handle(e)
+        guard h != 0 else { return 0 }
+        defer { _ = wang_embed_value_release(e, h) }
+        var len: Int = 0
+        guard wang_embed_value_len(e, h, &len) == Int32(WANG_OK.rawValue), len >= 68 else { return 0 }
+        for i in 0..<68 {
+            var v = WangValue()
+            guard wang_embed_value_get_index(e, h, i, &v) == Int32(WANG_OK.rawValue) else { return 0 }
+            pose[i] = Float(v.f)
+        }
+        return 1
+    }
+
+    func spriteBatch(width: Int32, height: Int32, out: UnsafeMutablePointer<Float>) -> Int32 {
+        guard let e = engine else { return -1 }
+        // Sprite games work in the project's fixed design resolution
+        // (game.settings.json); the Metal viewport stretches normalized output.
+        let w = designWidth > 0 ? designWidth : Int64(width)
+        let hgt = designHeight > 0 ? designHeight : Int64(height)
+        var s = WangValue(); s.kind = Int32(WANG_KIND_HANDLE.rawValue); s.u = session
+        var wv = WangValue(); wv.kind = Int32(WANG_KIND_INT.rawValue); wv.i = w
+        var hv = WangValue(); hv.kind = Int32(WANG_KIND_INT.rawValue); hv.i = hgt
+        guard call("gameplay", "sprites", [s, wv, hv]) != nil else { return -1 }
+        let h = wang_embed_result_handle(e)
+        guard h != 0 else { return -1 }
+        defer { _ = wang_embed_value_release(e, h) }
+        var len: Int = 0
+        guard wang_embed_value_len(e, h, &len) == Int32(WANG_OK.rawValue), len > 0, len <= 8192, len % 8 == 0 else { return -1 }
+        for i in 0..<len {
+            var v = WangValue()
+            guard wang_embed_value_get_index(e, h, i, &v) == Int32(WANG_OK.rawValue) else { return -1 }
+            out[i] = Float(v.f)
+        }
+        return Int32(len / 8)
+    }
+
+    func setSpeed(_ value: Int32) -> Int32 {
+        guard let e = engine else { return 0 }
+        var v = WangValue(); v.kind = Int32(WANG_KIND_INT.rawValue); v.i = Int64(value)
+        let rc = "speed".withCString { p in
+            wang_embed_value_set_key(e, session, p, strlen(p), &v)
+        }
+        return rc == Int32(WANG_OK.rawValue) ? 1 : 0
+    }
+}
+
+@_cdecl("BEPrepare")
+public func BEPrepare() -> Int32 { 1 }
+
+@_cdecl("BEGameEnabled")
+public func BEGameEnabled() -> Int32 { 1 }
+
+@_cdecl("BEGameCreate")
+public func BEGameCreate() -> UnsafeMutableRawPointer? {
+    guard let state = WangGameState() else { return nil }
+    return Unmanaged.passRetained(state).toOpaque()
+}
+
+@_cdecl("BEGameDestroy")
+public func BEGameDestroy(_ game: UnsafeMutableRawPointer?) {
+    guard let game else { return }
+    Unmanaged<WangGameState>.fromOpaque(game).release()
+}
+
+@_cdecl("BEGameSpeed")
+public func BEGameSpeed(_ game: UnsafeMutableRawPointer?, _ speed: Int32) -> Int32 {
+    guard let game else { return 0 }
+    return Unmanaged<WangGameState>.fromOpaque(game).takeUnretainedValue().setSpeed(speed)
+}
+
+@_cdecl("BEGameFrame")
+public func BEGameFrame(_ game: UnsafeMutableRawPointer?, _ ticks: Int32, _ buttons: Int32,
+                        _ out: UnsafeMutablePointer<Float>?) -> Int32 {
+    guard let game, let out else { return 0 }
+    return Unmanaged<WangGameState>.fromOpaque(game).takeUnretainedValue().frame(steps: ticks, keys: buttons, pose: out)
+}
+
+@_cdecl("BESpritesEnabled")
+public func BESpritesEnabled() -> Int32 { 1 }
+
+@_cdecl("BEGameSprites")
+public func BEGameSprites(_ game: UnsafeMutableRawPointer?, _ width: Int32, _ height: Int32,
+                          _ out: UnsafeMutablePointer<Float>?) -> Int32 {
+    guard let game, let out else { return -1 }
+    return Unmanaged<WangGameState>.fromOpaque(game).takeUnretainedValue().spriteBatch(width: width, height: height, out: out)
+}
+
+@_cdecl("BEGeometry")
+public func BEGeometry(_ count: UnsafeMutablePointer<Int32>?) -> UnsafeMutablePointer<Float>? {
+    count?.pointee = 0
+    return nil
+}
+
+@_cdecl("BEFree")
+public func BEFree(_ ptr: UnsafeMutablePointer<Float>?) {
+    free(ptr)
+}
+
+@_cdecl("BEYaw")
+public func BEYaw(_ elapsed: Int64) -> Float { 0 }
+
+@_cdecl("BEStep")
+public func BEStep(_ cursor: Int64, _ ticks: Int64, _ event: Int64, _ after: Int64,
+                   _ next: Int64, _ primary: Int64, _ secondary: Int64, _ speed: Int64) -> Int64 { 0 }

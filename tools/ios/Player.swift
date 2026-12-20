@@ -302,6 +302,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var last: UInt64?
     private var paused = false
     private let sound = PlayerAudio()
+    private var hd: MTLTexture?
 
     init(_ view: PlayerView, _ gpu: MTLDevice) throws {
         self.view = view
@@ -310,7 +311,16 @@ final class Renderer: NSObject, MTKViewDelegate {
         view.clearColor = MTLClearColorMake(21/255, 33/255, 56/255, 1)
         view.preferredFramesPerSecond = 60
         let desc = MTLRenderPipelineDescriptor()
-        let library = gpu.makeDefaultLibrary()
+        // Prefer a bundled .metallib; fall back to compiling Player.metal when
+        // the offline Metal toolchain is unavailable (for example on simulator hosts).
+        let library: MTLLibrary?
+        if let metal = Bundle.main.url(forResource: "Player", withExtension: "metal"),
+           let source = try? String(contentsOf: metal, encoding: .utf8),
+           let compiled = try? gpu.makeLibrary(source: source, options: nil) {
+            library = compiled
+        } else {
+            library = gpu.makeDefaultLibrary()
+        }
 #if BE_POST
         post = try PostPass(gpu, library: library, color: view.colorPixelFormat)
 #endif
@@ -336,6 +346,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         queue = q
         depth = z
         super.init()
+        hd = Self.loadHD(gpu)
         if sprites {
             for _ in 0..<inFlightFrames {
                 guard let batch = gpu.makeBuffer(length: 8192 * MemoryLayout<Float>.stride, options: .storageModeShared)
@@ -467,6 +478,44 @@ final class Renderer: NSObject, MTKViewDelegate {
         activeSpeed = value
     }
 
+    private static func loadHD(_ gpu: MTLDevice) -> MTLTexture? {
+        guard let url = Bundle.main.url(forResource: "manifest", withExtension: "json", subdirectory: "hd"),
+              let data = try? Data(contentsOf: url),
+              let manifest = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let width = manifest["width"] as? Int, let height = manifest["height"] as? Int,
+              let layers = manifest["layers"] as? Int, let files = manifest["files"] as? [String],
+              width > 0, height > 0, layers > 0, layers <= 64, files.count == layers else { return nil }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width,
+                                                            height: height, mipmapped: false)
+        desc.textureType = .type2DArray
+        desc.arrayLength = layers
+        desc.storageMode = .shared
+        desc.usage = .shaderRead
+        guard let texture = gpu.makeTexture(descriptor: desc) else { return nil }
+        let dir = url.deletingLastPathComponent()
+        let space = CGColorSpaceCreateDeviceRGB()
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        for (layer, name) in files.enumerated() {
+            guard let image = UIImage(contentsOfFile: dir.appendingPathComponent(name).path)?.cgImage else { return nil }
+            pixels = [UInt8](repeating: 0, count: width * height * 4)
+            pixels.withUnsafeMutableBytes { raw in
+                guard let ctx = CGContext(data: raw.baseAddress, width: width, height: height,
+                                          bitsPerComponent: 8, bytesPerRow: width * 4, space: space,
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return }
+                ctx.interpolationQuality = .high
+                // CGImage draws bottom-up in a bitmap context; flip to texture top-left UV origin.
+                ctx.translateBy(x: 0, y: CGFloat(height))
+                ctx.scaleBy(x: 1, y: -1)
+                ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            }
+            pixels.withUnsafeBytes { raw in
+                texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, slice: layer,
+                                withBytes: raw.baseAddress!, bytesPerRow: width * 4, bytesPerImage: width * height * 4)
+            }
+        }
+        return texture
+    }
+
     private func stepProject(_ delta: UInt64) -> Bool {
         guard let game else { return true }
         carry += min(delta, 250_000_000) * 60
@@ -561,6 +610,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             encoder.setVertexBuffer(batch, offset: 0, index: 0)
             encoder.setVertexBytes(&size, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
             encoder.setFragmentTexture(detail, index: 0)
+            encoder.setFragmentTexture(hd, index: 1)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: Int(count))
         } else {
             encodeScene(encoder, width: width, height: height)

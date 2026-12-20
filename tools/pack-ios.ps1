@@ -58,9 +58,11 @@ $mainData = $null
 if ($PSBoundParameters.ContainsKey('MainScene')) {
     $mainData = & "$PSScriptRoot/read-main-mesh.ps1" -BaseScene $BaseScene -MainScene $MainScene
 }
-$wang = Get-Wang -CppEmitter
-if (!(Test-BeWangCppEmitter $wang)) {
-    throw "Current Wang compiler lacks --emit-cpp; iOS packaging requires a compiler with the C++ emitter (set WANG_EXE)."
+$wang = Get-Wang
+$cppEmitter = Test-BeWangCppEmitter $wang
+$embedGame = $Game -and $Sprites -and !$cppEmitter
+if (!$cppEmitter -and !$embedGame) {
+    throw "Current Wang compiler lacks --emit-cpp; iOS packaging requires a C++ emitter or a sprites project with wang-embed (set WANG_EXE / BE_WANG_EMBED_LIB)."
 }
 $dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutFile)
 if (!$dest.EndsWith('.zip')) { throw 'Expected a .zip destination' }
@@ -138,6 +140,53 @@ try {
         } finally { $key.Dispose() }
         @{ url=$uri.AbsoluteUri; spki=[Convert]::ToBase64String($der); bundle=[bool]$Bundle; assetGroup=$AssetGroup } | ConvertTo-Json | Set-Content "$player/updates.json"
     }
+    $conditions = @()
+    if ($embedGame) {
+        $embedLib = $env:BE_WANG_EMBED_LIB
+        if (!$embedLib) {
+            $candidate = Join-Path (Split-Path (Split-Path $wang)) 'aarch64-apple-ios-sim/release/libwang_embed.a'
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { $embedLib = $candidate }
+        }
+        if (!$embedLib -or !(Test-Path -LiteralPath $embedLib -PathType Leaf)) {
+            throw 'BE_WANG_EMBED_LIB must point to libwang_embed.a built for iOS (wang-embed).'
+        }
+        Copy-Item -LiteralPath "$PSScriptRoot/ios/WangGame.swift" -Destination $player
+        Copy-Item -LiteralPath "$PSScriptRoot/ios/WangEmbed.h" -Destination $player
+        Copy-Item -LiteralPath $embedLib -Destination "$player/libwang_embed.a"
+        & $wang build-lib "$Project/src/gameplay.wang" --format 1 --target ios -o "$player/gameplay.wanglib" | Out-Null
+        if (Test-Path -LiteralPath "$Project/assets/hd/mini/manifest.json" -PathType Leaf) {
+            Copy-Item -LiteralPath "$Project/assets/hd/mini" -Destination "$player/hd" -Recurse
+        }
+        if (Test-Path -LiteralPath "$Project/game.settings.json" -PathType Leaf) {
+            Copy-Item -LiteralPath "$Project/game.settings.json" -Destination "$player/game.json"
+        }
+        @'
+#include "WangEmbed.h"
+#include <stdint.h>
+int32_t BEPrepare(void);
+int32_t BEGameEnabled(void);
+void *BEGameCreate(void);
+void BEGameDestroy(void *game);
+int32_t BEGameSpeed(void *game, int32_t speed);
+int32_t BEGameFrame(void *game, int32_t ticks, int32_t buttons, float *out68);
+int32_t BESpritesEnabled(void);
+int32_t BEGameSprites(void *game, int32_t width, int32_t height, float *out8192);
+float *BEGeometry(int32_t *count);
+void BEFree(float *ptr);
+float BEYaw(int64_t elapsed);
+int64_t BEStep(int64_t cursor, int64_t ticks, int64_t event, int64_t after,
+               int64_t next, int64_t primary, int64_t secondary, int64_t speed);
+'@ | Set-Content "$player/Bridge.h"
+        $spec = $spec.Replace('    betex:
+      buildPhase: resources', '    betex:
+      buildPhase: resources
+    wanglib:
+      buildPhase: resources')
+        $anchor = '        OTHER_LDFLAGS: "$(inherited) -lc++"'
+        if (!$spec.Contains($anchor)) { throw 'Missing iOS linker setting' }
+        $spec = $spec.Replace($anchor, '        LIBRARY_SEARCH_PATHS: "$(inherited) $(PROJECT_DIR)/Player"
+        OTHER_LDFLAGS: "$(inherited) -lwang_embed -lresolv -framework Security"')
+    } else {
     try { Invoke-BeProcess $wang @('build',$Entry,'--no-plugins','--emit-cpp','--mode','app','-o',$player) 600 }
     catch { throw "Wang AOT export failed: $_" }
     $units = @(Get-ChildItem $player -Filter '*.cpp')
@@ -249,6 +298,7 @@ int32_t BEGameSprites(void *, int32_t, int32_t, float *) { return -1; }
 '@
     if (& "$PSScriptRoot/ios/stage-fallback.ps1" -Root $temp -Spec ([ref]$spec) -Inputs $PSBoundParameters -Mode $WebFallback) {
         $conditions += 'BE_WEB_FALLBACK'
+    }
     }
     if ($conditions.Count) {
         $anchor = '        SWIFT_OBJC_BRIDGING_HEADER: Player/Bridge.h'
