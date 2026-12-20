@@ -8,6 +8,7 @@ param([Parameter(Mandatory)][string]$Project,
       [string]$OutDir,[string]$AppId,
       [ValidateSet('auto','webgpu','webgl2')][string]$GraphicsBackend,
       [switch]$Serve,
+      [switch]$WriteAssetPlan,
       [ValidateRange(0,65535)][int]$ServePort=0)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
@@ -168,7 +169,7 @@ try {
     if ($profile['hd'] -eq $false) { $options['hd']=$false }
     if ($serveEnabled) { $options['devServer']=@{enabled=$true;port=$servePortValue} }
     $assetPlanFile=Join-Path $Project 'assets/asset-plan.json'
-    if (Test-Path -LiteralPath $assetPlanFile -PathType Leaf) {
+    if (!$WriteAssetPlan -and (Test-Path -LiteralPath $assetPlanFile -PathType Leaf)) {
         Check-Path $assetPlanFile
         if ((Get-Item -LiteralPath $assetPlanFile).Length -gt 1048576) { throw 'Oversize asset-plan.json' }
         $options['assetPlan']=Get-Content -LiteralPath $assetPlanFile -Raw | ConvertFrom-Json -AsHashtable -Depth 32
@@ -179,7 +180,12 @@ try {
     Check-Path $parent
     $bundle=New-Item -ItemType Directory -Path (Join-Path $parent ('be-mini-'+[guid]::NewGuid().ToString('N')))
     try {
-        $summary=& node "$engine/minigame/package.mjs" $stage $bundle.FullName
+        $generatedPlan=Join-Path $stage 'generated-asset-plan.json'
+        $summary=if ($WriteAssetPlan) {
+            & node "$engine/minigame/package.mjs" --write-plan $stage $bundle.FullName $generatedPlan
+        } else {
+            & node "$engine/minigame/package.mjs" $stage $bundle.FullName
+        }
         if ($LASTEXITCODE) { throw 'Mini-game assembly failed' }
         $result=$summary | ConvertFrom-Json -AsHashtable
         if ($result.backend -cne $GraphicsBackend) { throw "Expected mini-game graphics policy $GraphicsBackend" }
@@ -191,6 +197,12 @@ try {
         if ($finalDigest -cne $postDigest) { throw 'assets/post.json changed during mini-game export' }
         Assert-BePlayerTree $bundle.FullName
         [IO.Directory]::Move($bundle.FullName,$dest)
+        if ($WriteAssetPlan) {
+            $assetsDir=Split-Path -Parent $assetPlanFile
+            if (Test-Path -LiteralPath $assetsDir) { Check-Path $assetsDir }
+            if (Test-Path -LiteralPath $assetPlanFile -PathType Leaf) { Check-Path $assetPlanFile }
+            [IO.File]::WriteAllText($assetPlanFile,[IO.File]::ReadAllText($generatedPlan))
+        }
         $remoteDir=Join-Path $dest 'remote'
         if (Test-Path -LiteralPath $remoteDir -PathType Container) {
             Sync-LocalCdn $remoteDir $cdnRoot

@@ -8,7 +8,7 @@ import {createHash} from 'node:crypto';
 import {fromPng} from '../tools/texture-import.mjs';
 import {decodeBank} from '../web/audio.mjs';
 import {buildPlatformFiles, normalizeUi, normalizeRemote, normalizeDevServer, subpackagePlanLimits, platformHardLimits} from './settings.mjs';
-import {placementFor, parseAssetPlan} from './asset-plan.mjs';
+import {buildAssetPlan, placementFor, parseAssetPlan} from './asset-plan.mjs';
 import postFX from './runtime/post.js';
 
 const budget = 16 * 1024 * 1024; // Engine policy, conservative raw size before IDE processing.
@@ -623,7 +623,7 @@ function checkPackageLimits(measured,limits,platform) {
     `Mini-game independent package ${mib(measured.indepBytes)} exceeds ${platform} limit ${mib(limits.independentBytes)}; enable remote assets to shrink the local game`);
 }
 
-export function assemble(stage,dir) {
+export function assemble(stage,dir,outputOptions={}) {
   exactFiles(dir,[]);
   const opts=JSON.parse(utf8.decode(read(join(stage,'export.json'),16384)));
   const {platform}=opts;
@@ -769,6 +769,22 @@ export function assemble(stage,dir) {
     check(measured.bytes<=budget,'Mini-game export exceeds 16 MiB raw budget');
   }
   checkPackageLimits(measured,plan,platform);
+  if (outputOptions.writePlan!==undefined && outputOptions.writePlan!==null) {
+    const generated=buildAssetPlan(entries,remoteKeys,placement,{independent:plan.independent===true});
+    const roundtrip=placementFor(parseAssetPlan(generated),entries,remoteKeys);
+    const expectedPlacement={};
+    for (const entry of entries) {
+      if (!entry.movable || remoteKeys.has(entry.key)) continue;
+      expectedPlacement[entry.key]=placement[entry.key] || entry.path;
+    }
+    const placementKeys=Object.keys(roundtrip.placement);
+    check(placementKeys.length===Object.keys(expectedPlacement).length &&
+      placementKeys.every(key=>roundtrip.placement[key]===expectedPlacement[key]) &&
+      JSON.stringify(roundtrip.packages)===JSON.stringify(packages) &&
+      JSON.stringify(roundtrip.corePackages)===JSON.stringify(corePackages),
+      'Generated asset plan does not match export placement');
+    writeFileSync(outputOptions.writePlan,json(generated),{flag:'wx'});
+  }
   for (const [path,data] of files) {
     const target=join(dir,path);
     mkdirSync(dirname(target),{recursive:true});
@@ -778,6 +794,7 @@ export function assemble(stage,dir) {
 }
 
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
-  const [first,second,third]=process.argv.slice(2);
-  console.log(JSON.stringify(first==='--inspect' ? inspect(second,third) : assemble(first,second)));
+  const [first,second,third,fourth]=process.argv.slice(2);
+  console.log(JSON.stringify(first==='--inspect' ? inspect(second,third)
+    : first==='--write-plan' ? assemble(second,third,{writePlan:fourth}) : assemble(first,second)));
 }

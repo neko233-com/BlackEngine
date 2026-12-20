@@ -62,14 +62,14 @@ if (plan.Ok) { let json = pack.PlanJson(plan); }
 
 `minigame/asset-plan.mjs` 消费 `PackPlanJson` 的 `blackengine.assetplan/1`：
 
-- 项目根放 `assets/asset-plan.json`，`tools/mini-game.ps1` 会校验为普通文件、限制 1 MiB，并写入 `stage/export.json` 的 `assetPlan`。
+- 项目根放 `assets/asset-plan.json`，`tools/mini-game.ps1` 会校验为普通文件、限制 1 MiB，并写入 `stage/export.json` 的 `assetPlan`。也可以给 `tools/mini-game.ps1` 传 `-WriteAssetPlan`，让导出器先调用 `minigame/package.mjs --write-plan` 按当前资源布局自动生成并回写项目根 `assets/asset-plan.json`（已存在则重新生成，校验 round-trip 一致性）。
 - `minigame/package.mjs` 一旦读到 `assetPlan`，使用计划内 `pkgN/main/remote` 分配覆盖默认 FFD；导出 key 映射：`atlas`、`atlasBytes`、`gameplay`、`scene` → 同名地址，`audio:<id>` → `audio/<id>`，`hd:<i>` → `hd/<i>`，`host:<name>` → `host/<name>`。
 - 计划必须覆盖所有可移动导出资源；`remote` 配置与计划 `package=remote` 双向一致，否则导出直接失败。`wechatSubpackages()` 可生成 `game.json.subpackages`，`streamSchedule()` 给出 `streamOrder` 的边玩边下顺序。
-- 回归：`node --test minigame/tests/asset-plan.test.mjs minigame/tests/package.test.mjs`，当前 minigame 全量 82/82 通过。
+- 回归：`node --test minigame/tests/asset-plan.test.mjs minigame/tests/package.test.mjs`，当前 minigame 全量 87/87 通过。
 
 ## 小游戏远端清单与 CDN 热更新（P2 增强）
 
 - `minigame/settings.mjs`：`remote` 新增 `manifest` 布尔项，默认 `true`；导出配置写入 `{baseUrl, cache, assets, manifest}`。
 - `minigame/package.mjs`：导出时在 `remote/manifest.json` 生成 `be.remote-manifest/1`（`version` 为全部文件 `path\0size\0sha256\n` 的 SHA-256，`files[name] = {size, sha256}`）；`inspect` 强制校验清单与远端文件逐一匹配，漂移/缺漏即拒绝。
 - `minigame/runtime/runtime.js` + `runtime/sha256.js`（纯 JS，无 Node/WebCrypto 依赖）：启动先取 `manifest.json`（失败时回退本地缓存的上一版清单并标记 `manifestOffline`），资源按 `entry.sha256` 校验缓存命中；命中直接复用，过期/损坏则带 `?v=<hash前12位>` 重新下载并做大小+SHA-256 双重校验（不一致重试一次后失败），写回缓存并统计 `updated/cacheHits/downloads/errors/manifestVersion/manifestOffline`。`manifest:false` 保持旧逻辑与旧统计形状；历史 `{baseUrl,cache,assets}` 三键配置仍兼容。
-- 验收 `minigame/tests/verify-hot-update.mjs`：在线 503 重试 → 断网重启 0 下载（仅尝试清单，回退离线缓存）→ 发布新版 HD + 新清单后 CDN 热更新（atlas 缓存命中、HD 重新下载校验）→ 篡改资源哈希被拒绝 → 空缓存断网失败。`node --test minigame/tests/*.test.mjs` 83/83。
+- 验收 `minigame/tests/verify-hot-update.mjs`：在线 503 重试 → 断网重启 0 下载（仅尝试清单，回退离线缓存）→ 发布新版 HD + 新清单后 CDN 热更新（atlas 缓存命中、HD 重新下载校验）→ 篡改资源哈希被拒绝 → 空缓存断网失败。`node --test minigame/tests/*.test.mjs` 87/87。

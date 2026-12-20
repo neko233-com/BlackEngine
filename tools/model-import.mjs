@@ -75,24 +75,60 @@ function decode(bytes) {
     const key=indices+':'+id;
     const a=item(accessors,id);
     if(cache.has(key)) return cache.get(key);
-    check(!('sparse' in a) && (a.normalized===false || a.normalized===undefined),'sparse/normalized accessor');
-    const {view,start,len}=views[uint(a.bufferView,views.length-1)];
-    const offset=uint(a.byteOffset===undefined?0:a.byteOffset);
+    check(a.normalized===false || a.normalized===undefined,'normalized accessor');
     const count=uint(a.count,196608);
     const width=indices ? new Map([[5121,1],[5123,2],[5125,4]]).get(a.componentType) : 12;
-    check(count && width && (indices ? a.type==='SCALAR' && view.byteStride===undefined :
+    check(count && width && (indices ? a.type==='SCALAR' :
       a.componentType===5126 && a.type==='VEC3'),'unsupported layout');
-    const align=indices?width:4;
-    const stride=view.byteStride===undefined?width:uint(view.byteStride,252);
-    check(stride>=width && stride%align===0 && offset%align===0 && (start+offset)%align===0 &&
-      offset+(count-1)*stride+width<=len,'misaligned or truncated accessor');
-    check(view.target===undefined || view.target===(indices?34963:34962),'view target mismatch');
-    const read=indices ? (i=>bin.readUIntLE(start+offset+i*stride,width)) : (i=>{
+    const sparse='sparse' in a;
+    let view=null,start=0,len=0,offset=0,stride=width;
+    if(a.bufferView!==undefined || !sparse){
+      const v=views[uint(a.bufferView,views.length-1)];
+      view=v.view; start=v.start; len=v.len;
+      offset=uint(a.byteOffset===undefined?0:a.byteOffset);
+      const align=indices?width:4;
+      stride=view.byteStride===undefined?width:uint(view.byteStride,252);
+      check(stride>=width && stride%align===0 && offset%align===0 && (start+offset)%align===0 &&
+        offset+(count-1)*stride+width<=len,'misaligned or truncated accessor');
+      check(view.target===undefined || view.target===(indices?34963:34962),'view target mismatch');
+    }
+    const overrides=new Map();
+    if(sparse){
+      const sp=item([a.sparse],0);
+      const sc=uint(sp.count,count);
+      check(sc>0,'empty sparse');
+      const si=item([sp.indices],0), sv=item([sp.values],0);
+      const iw=new Map([[5121,1],[5123,2],[5125,4]]).get(si.componentType);
+      check(iw && (sv.componentType===undefined || sv.componentType===a.componentType),'unsupported sparse layout');
+      const iv=views[uint(si.bufferView,views.length-1)];
+      const vv=views[uint(sv.bufferView,views.length-1)];
+      check(iv.view.byteStride===undefined && vv.view.byteStride===undefined,'strided sparse view');
+      const io=uint(si.byteOffset===undefined?0:si.byteOffset);
+      const vo=uint(sv.byteOffset===undefined?0:sv.byteOffset);
+      check(io%iw===0 && vo%(indices?width:4)===0 && (iv.start+io)%iw===0 &&
+        (vv.start+vo)%(indices?width:4)===0,'misaligned sparse');
+      check(io+sc*iw<=iv.len && vo+sc*width<=vv.len,'truncated sparse');
+      let prev=-1;
+      for(let k=0;k<sc;k++){
+        const at=bin.readUIntLE(iv.start+io+k*iw,iw);
+        check(at>prev && at<count,'invalid sparse index');
+        prev=at;
+        if(indices) overrides.set(at,bin.readUIntLE(vv.start+vo+k*width,width));
+        else {
+          const b=vv.start+vo+k*width;
+          const v=[bin.readFloatLE(b),bin.readFloatLE(b+4),bin.readFloatLE(b+8)];
+          check(v.every(Number.isFinite),'non-finite sparse attribute');
+          overrides.set(at,v);
+        }
+      }
+    }
+    const baseRead=view ? (indices ? (i=>bin.readUIntLE(start+offset+i*stride,width)) : (i=>{
       const b=start+offset+i*stride;
       const v=[bin.readFloatLE(b),bin.readFloatLE(b+4),bin.readFloatLE(b+8)];
       check(v.every(Number.isFinite),'non-finite attribute');
       return v;
-    });
+    })) : (indices ? (()=>0) : (()=>[0,0,0]));
+    const read=overrides.size ? (i=>overrides.has(i)?overrides.get(i):baseRead(i)) : baseRead;
     const result={count,read,width};
     cache.set(key,result);
     return result;

@@ -137,3 +137,25 @@ for(const [name,edit] of Object.entries(bad)) test('reject '+name,()=>{
   edit(f.doc,f.doc.meshes[0].primitives[0],f.bin);
   assert.throws(()=>run(pack(f)),/GLB:/);
 });
+test('sparse accessors and sparse-only indices are applied before cooking',()=>{
+  const bin=Buffer.alloc(64);
+  [[0,2,0],[1,0,0],[0,1,0]].forEach((p,i)=>p.forEach((x,j)=>bin.writeFloatLE(x,i*12+j*4)));
+  bin.writeUInt8(1,36);
+  [3,5,0].forEach((x,j)=>bin.writeFloatLE(x,40+j*4));
+  bin.writeUInt8(0,52); bin.writeUInt8(1,53); bin.writeUInt8(2,54);
+  bin.writeUInt16LE(0,56); bin.writeUInt16LE(1,58); bin.writeUInt16LE(2,60);
+  const doc={asset:{version:'2.0'},buffers:[{byteLength:64}],
+    bufferViews:[{buffer:0,byteOffset:0,byteLength:36},{buffer:0,byteOffset:36,byteLength:3},
+      {buffer:0,byteOffset:40,byteLength:12},{buffer:0,byteOffset:52,byteLength:3},
+      {buffer:0,byteOffset:56,byteLength:6}],
+    accessors:[{bufferView:0,componentType:5126,type:'VEC3',count:3,min:[0,0,0],max:[1,5,0],
+      sparse:{count:1,indices:{bufferView:1,componentType:5121},values:{bufferView:2}}},
+      {componentType:5123,type:'SCALAR',count:3,
+      sparse:{count:3,indices:{bufferView:3,componentType:5121},values:{bufferView:4}}}],
+    meshes:[{primitives:[{attributes:{POSITION:0},indices:1}]}]};
+  const out=run(pack({doc,bin}),[{...node,position:[0,0,0],scale:[1,1,1],yaw:0}]);
+  assert.equal(out.length,216);
+  const fs=[]; for(let i=84;i<out.length;i+=4) fs.push(out.readFloatLE(i));
+  assert(fs.some((v,i)=>v===3 && fs[i+1]===5 && fs[i+2]===0),'sparse position override');
+  assert.throws(()=>run(pack({doc:{...doc,accessors:[{...doc.accessors[0],sparse:{...doc.accessors[0].sparse,count:2}}],meshes:doc.meshes},bin}),/GLB:/));
+});

@@ -38,8 +38,8 @@ Editor 的 Scene 视图由纯 Wang 的 wang-gui 直接绘制带深度的三角�
 ```
 
 - 这里使用 [Khronos glTF 2.0](https://registry.khronos.org/glTF/specs/2.0/glTF-2.0.html) 的**静态几何子集**，并非完整验证器。mesh 指向相对场景文件的 .glb，路径分隔符为 /，禁止绝对路径、上跳、链接及外部 URI。单文件 ≤32 MiB，元数据 ≤2 MiB，单场景 ≤64 个不同模型且总计 ≤64 MiB。容器只接受一个 JSON 和一个内嵌 BIN。
-- meshIndex 为 0..4095 的整数，缺省 0；不可用于内置图元。选择源 meshes 中的局部网格，导入其所有 TRIANGLES 图元；POSITION / 可选 NORMAL 为 float32 VEC3，支持交错步长、非索引和 uint8/16/32 索引。缺失法线按面生成，法线经逆转置后归一化。由场景指定正缩放、绕 Y 轴的 yaw（弧度）、位移和旋转中心。
-- 不转换 glTF 节点层级或源变换、源 UV、顶点色、贴图和 PBR 材质；使用 BlackEngine 的 rgb / layer 和[平面贴图](material-layers.md)。需要提前烘焙原节点变换。动画、骨骼、变形目标、稀疏访问器、必需扩展及依赖压缩的图元不在支持范围。只校验导入所需的布局和数据，不认证无关字段。通用导入器不替代 [Wang 独立加载器](model-import.md)。
+- meshIndex 为 0..4095 的整数，缺省 0；不可用于内置图元。选择源 meshes 中的局部网格，导入其所有 TRIANGLES 图元；POSITION / 可选 NORMAL 为 float32 VEC3，支持交错步长、非索引、uint8/16/32 索引以及 glTF sparse accessor（属性与索引均可稀疏替换，含无 base bufferView 的稀疏索引）。缺失法线按面生成，法线经逆转置后归一化。由场景指定正缩放、绕 Y 轴的 yaw（弧度）、位移和旋转中心。
+- 不转换 glTF 节点层级或源变换、源 UV、顶点色、贴图和 PBR 材质；使用 BlackEngine 的 rgb / layer 和[平面贴图](material-layers.md)。需要提前烘焙原节点变换。动画、骨骼、变形目标、normalized 整数属性、必需扩展及依赖压缩的图元不在支持范围。只校验导入所需的布局和数据，不认证无关字段。通用导入器不替代 [Wang 独立加载器](model-import.md)。
 - 含模型时，Wang 生成相机、灯光、行为和图元；离线工具按节点顺序将几何写入 BE2，避免生成成千上万行源码。总三角形上限 65,536，含行为表时 65,533。运行时直接校验封装的 BE2 并上传 GPU，不重新解析 GLB。原生玩家执行 Wang AOT，不嵌 WebView。Web 使用 WebGPU；预烘焙模型路径不需 Wasm，旧图元 Web 路径另有 Wang Wasm 模块。
 - 不把本地 SHA-256 当作发行签名。Windows 用 RCDATA 303，Android 为 assets/base.bemesh，Web 为 base.bemesh，iOS 为 Player/default.bemesh。显式给出 BaseScene 时，缺失或损坏必须拒绝。更新走已有的签名资源验证。
 

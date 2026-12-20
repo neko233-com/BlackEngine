@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {parseAssetPlan, placementFor, wechatSubpackages, streamSchedule} from '../asset-plan.mjs';
+import {buildAssetPlan, parseAssetPlan, placementFor, wechatSubpackages, streamSchedule} from '../asset-plan.mjs';
 
 const bundle = (name, pkg, assets, kind = 'dlc', deps = [], size = 10) => ({name, package: pkg, kind, size, assets, deps});
 const asset = (address, b, pkg, kind = 'dlc', size = 10, streamOrder = 0) => ({address, bundle: b, package: pkg, kind, size, streamOrder});
@@ -74,4 +74,31 @@ test('asset plan rejects malformed, misbound and conflicting inputs', () => {
   assert.throws(() => placementFor(fixture(), [
     {key: 'audio:2', path: 'assets/2.wav', movable: true},
   ], new Set()), /places resource in remote/);
+});
+test('buildAssetPlan mirrors exporter placement and round-trips', () => {
+  const entries = [
+    {key: 'atlas', path: 'assets/sprites.png', size: 20, movable: true},
+    {key: 'atlasBytes', path: 'assets/sprites.bin', size: 30, movable: true},
+    {key: 'gameplay', path: 'gameplay.js', size: 40, movable: true},
+    {key: 'audio:1', path: 'assets/1.wav', size: 10, movable: true},
+    {key: 'audio:2', path: 'assets/2.wav', size: 15, movable: true},
+    {key: 'scene', path: 'assets/main.scene.json', size: 5, movable: false},
+  ];
+  const remote = new Set(['audio:2']);
+  const placement = {'audio:1': 'pkg1/assets/1.wav'};
+  const plan = buildAssetPlan(entries, remote, placement);
+  const parsed = parseAssetPlan(plan);
+  assert.equal(parsed.assets.size, 5);
+  assert.equal(parsed.bundles.size, 3);
+  assert.equal(plan.mainBytes, 90);
+  assert.equal(plan.remoteBytes, 15);
+  assert.equal(plan.localBytes, 100);
+  assert.equal(plan.packages, 1);
+  const placed = placementFor(parsed, entries, remote);
+  assert.deepEqual(placed.placement, {...placement, atlas: 'assets/sprites.png', atlasBytes: 'assets/sprites.bin', gameplay: 'gameplay.js'});
+  assert.deepEqual(placed.packages, ['pkg1']);
+  assert.deepEqual(placed.corePackages, []);
+  const independent = buildAssetPlan(entries, remote, {}, {independent: true});
+  assert.equal(independent.assets.filter(a => a.package === 'indep').length, 4);
+  assert.equal(independent.packages, 1);
 });

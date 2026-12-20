@@ -67,6 +67,61 @@ export function addressForKey(key) {
   return '';
 }
 
+// Build a deterministic blackengine.assetplan/1 from the exporter's final
+// placement. Package names come from placement paths (main/pkgN/indep/remote).
+export function buildAssetPlan(entries, remoteKeys = new Set(), placement = {}, options = {}) {
+  const bundles = new Map();
+  const assets = [];
+  for (const entry of entries) {
+    if (!entry.movable) continue;
+    const address = addressForKey(entry.key);
+    check(address, 'Asset plan unsupported resource key: '+entry.key);
+    let pkg = 'main';
+    if (remoteKeys.has(entry.key)) pkg = 'remote';
+    else if (options.independent === true) pkg = 'indep';
+    else {
+      const path = placement[entry.key];
+      if (typeof path === 'string') {
+        if (path.startsWith('indep/')) pkg = 'indep';
+        else if (/^pkg[1-9][0-9]?\//.test(path)) pkg = path.slice(0, path.indexOf('/'));
+      }
+    }
+    const size = Number.isInteger(entry.size) ? entry.size
+      : Number.isInteger(entry.data?.length) ? entry.data.length : 0;
+    check(size >= 0, 'Invalid asset plan resource size: '+entry.key);
+    const kind = pkg === 'main' || pkg === 'indep' ? 'core' : pkg === 'remote' ? 'remote' : 'dlc';
+    const bundleName = pkg === 'main' ? 'core_boot' : pkg + '_content';
+    check(safeName(bundleName), 'Invalid generated bundle name: '+bundleName);
+    if (!bundles.has(bundleName)) {
+      bundles.set(bundleName, {name: bundleName, package: pkg, kind, size: 0, assets: [], deps: []});
+    }
+    const bundle = bundles.get(bundleName);
+    check(bundle.package === pkg && bundle.kind === kind, 'Asset plan package conflict: '+bundleName);
+    bundle.assets.push(address);
+    bundle.size += size;
+    assets.push({address, bundle: bundleName, package: pkg, kind, size, streamOrder: 0});
+  }
+  check(assets.length > 0, 'Asset plan has no movable resources');
+  const bundleList = [...bundles.values()];
+  const sum = pkg => assets.filter(asset => asset.package === pkg).reduce((total, asset) => total + asset.size, 0);
+  const localBytes = assets.filter(asset => asset.package !== 'remote').reduce((total, asset) => total + asset.size, 0);
+  const packageCount = new Set(assets.map(asset => asset.package)
+    .filter(name => /^pkg[1-9][0-9]?$/.test(name) || name === 'indep')).size;
+  const plan = {
+    ok: true,
+    format: 'blackengine.assetplan/1',
+    mainBytes: sum('main') + (options.independent === true ? 0 : sum('indep')),
+    localBytes,
+    remoteBytes: sum('remote'),
+    packages: packageCount,
+    streamOrder: [],
+    bundles: bundleList,
+    assets
+  };
+  parseAssetPlan(plan);
+  return plan;
+}
+
 // entries: [{key,path,movable,kind}]; all movable local entries must be assigned
 // by the plan. remoteKeys is the set selected by remote configuration.
 export function placementFor(planInput, entries, remoteKeys = new Set()) {

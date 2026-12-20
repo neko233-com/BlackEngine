@@ -433,3 +433,26 @@ test('explicit blackengine asset plan overrides FFD placement', () => {
     rmSync(fixture.root, {recursive: true, force: true});
   }
 });
+
+test('assemble --write-plan emits a reusable asset plan matching the export', () => {
+  const fixture = stageDir({remote: {baseUrl: 'https://cdn.example.com/plan/', assets: ['atlas']}});
+  try {
+    const planPath = join(fixture.root, 'asset-plan.json');
+    const writeWithPlan = (stage, out, extra = {}, planOut = planPath) => {
+      const opts = {...fixture.exportOptions, ...extra};
+      writeFileSync(join(stage, 'export.json'), JSON.stringify(opts));
+      return assemble(stage, out, {writePlan: planOut});
+    };
+    const first = writeWithPlan(fixture.stage, fixture.out);
+    const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+    assert.equal(plan.format, 'blackengine.assetplan/1');
+    assert.equal(plan.assets.find(a => a.address === 'atlas').package, 'remote');
+    assert.equal(plan.assets.find(a => a.address === 'atlasBytes').package, 'remote');
+    const out2 = join(fixture.root, 'out2'); mkdirSync(out2);
+    const second = writeWithPlan(fixture.stage, out2, {assetPlan: plan}, join(fixture.root, 'asset-plan-2.json'));
+    assert.equal(second.sha256, first.sha256);
+    assert.equal(second.bytes, first.bytes);
+  } finally {
+    rmSync(fixture.root, {recursive: true, force: true});
+  }
+});
