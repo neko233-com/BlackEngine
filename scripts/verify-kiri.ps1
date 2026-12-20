@@ -154,6 +154,10 @@ foreach ($lib in @('wang-lz4','wang-protobuf','wang-crypto','wang-mongo','wang-t
 Add-Check 'lz4-tool' (Test-Path -LiteralPath (Join-Path $root 'src/tools/Lz4Codec.wang')) 'Lz4Codec.wang'
 Add-Check 'lz4-fixtures' (Test-Path -LiteralPath (Join-Path $root 'tools/lz4-fixtures.ps1')) 'lz4-fixtures.ps1'
 Add-Check 'lz4-tool-test' (Test-Path -LiteralPath (Join-Path $root 'tools/test-lz4-tool.ps1')) 'test-lz4-tool.ps1'
+Add-Check 'obj-inspect-tool' (Test-Path -LiteralPath (Join-Path $root 'src/tools/ObjInspect.wang')) 'ObjInspect.wang'
+Add-Check 'tiled-inspect-tool' (Test-Path -LiteralPath (Join-Path $root 'src/tools/TiledInspect.wang')) 'TiledInspect.wang'
+Add-Check 'text-asset-cli' (Test-Path -LiteralPath (Join-Path $root 'tools/text-asset.ps1')) 'text-asset.ps1'
+Add-Check 'text-asset-test' (Test-Path -LiteralPath (Join-Path $root 'tools/test-text-asset.ps1')) 'test-text-asset.ps1'
 
 if (-not $WangExe) {
     if ($env:WANG_EXE) { $WangExe = $env:WANG_EXE }

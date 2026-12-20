@@ -58,8 +58,8 @@ switch ($Command.ToLower()) {
         & "$root/tools/asset-library.ps1" @options
     }
     "asset" {
-        $usage='Usage: be asset ensure PROJECT | verify PROJECT | resolve PROJECT ASSET_OR_GUID | refs PROJECT [ASSET_OR_GUID] | pin PROJECT [ASSET_OR_GUID] | rename PROJECT ASSET NEW_NAME | move PROJECT ASSET NEW_PATH | aseprite PROJECT ASSET [FRAME] | gltf PROJECT ASSET'
-        if(!$Rest.Count -or $Rest[0] -cnotin @('ensure','verify','resolve','refs','pin','rename','move','aseprite','gltf')){throw $usage}
+        $usage='Usage: be asset ensure PROJECT | verify PROJECT | resolve PROJECT ASSET_OR_GUID | refs PROJECT [ASSET_OR_GUID] | pin PROJECT [ASSET_OR_GUID] | rename PROJECT ASSET NEW_NAME | move PROJECT ASSET NEW_PATH | aseprite PROJECT ASSET [FRAME] | gltf PROJECT ASSET | obj PROJECT ASSET | tiled PROJECT ASSET'
+        if(!$Rest.Count -or $Rest[0] -cnotin @('ensure','verify','resolve','refs','pin','rename','move','aseprite','gltf','obj','tiled')){throw $usage}
         $action=$Rest[0]
         if($action -ceq 'aseprite'){
             if($Rest.Count -notin 3,4){throw $usage}
@@ -71,6 +71,11 @@ switch ($Command.ToLower()) {
         if($action -ceq 'gltf'){
             if($Rest.Count -ne 3){throw $usage}
             & "$root/tools/gltf-asset.ps1" -Project $Rest[1] -Asset $Rest[2]
+            return
+        }
+        if($action -cin @('obj','tiled')){
+            if($Rest.Count -ne 3){throw $usage}
+            & "$root/tools/text-asset.ps1" -Kind $action -Project $Rest[1] -Asset $Rest[2]
             return
         }
         $expected=@{ensure=2;verify=2;resolve=3;refs=2;pin=2;rename=4;move=4}[$action]
