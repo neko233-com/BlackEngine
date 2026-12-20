@@ -142,6 +142,7 @@ try {
         if (!$proc.HasExited) { try { $proc.Kill($true) } catch { try { $proc.Kill() } catch {} } }
     }
     if ($serial) { Invoke-Adb @('-s', $serial, 'wait-for-disconnect') -AllowFail | Out-Null }
+    Invoke-Adb @('kill-server') -AllowFail | Out-Null
     for ($attempt = 0; $attempt -lt 5 -and (Test-Path $TempRoot); $attempt++) {
         try { Remove-Item -Recurse -Force -LiteralPath $TempRoot -ErrorAction Stop }
         catch { Start-Sleep -Milliseconds 500 }
