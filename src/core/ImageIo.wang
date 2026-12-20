@@ -10,6 +10,7 @@
 import "Image.wang" as image;
 import "Png.wang" as png;
 import fs;
+import png_compressed;
 
 @Version("1")
 
@@ -75,4 +76,99 @@ fn HexPair(v: int64) -> string {
     let hi = digits.Substr((x / 16) as int32, 1);
     let lo = digits.Substr((x % 16) as int32, 1);
     return hi + lo;
+}
+
+// ---------------------------------------------------------------------------
+// PNG load (8-bit RGBA8 only)
+//
+// Decoding goes through the builtin `png_compressed.decode_rgba8` decoder,
+// which handles real zlib/DEFLATE IDAT streams and enforces byte, output and
+// work budgets. Restrictions inherited from that decoder:
+//   * bit depth 8, color type 6 (RGBA); RGB / gray / palette / 16-bit PNGs are
+//     rejected with `unsupported_format`;
+//   * no GPU upload, no gamma / color-profile handling.
+// On any failure the result is `ok = false` with a plain `error` code and an
+// empty pixel list; malformed input must not panic.
+
+// Decoded PNG. rgba = w*h*4 bytes, R,G,B,A, row-major, top row first; empty on
+// failure.
+pub class PngImage {
+    ok: bool;
+    error: string;
+    w: int64;
+    h: int64;
+    rgba: List<int64>;
+}
+
+fn FailPng(error: string) -> PngImage {
+    return new PngImage { ok: false, error: error, w: 0, h: 0, rgba: List.New() };
+}
+
+// Read `path` and decode an 8-bit RGBA8 PNG.
+//   max_bytes: cap on the accepted on-disk file size;
+//   max_output_bytes: cap on the decoded pixel buffer (RGBA bytes);
+//   max_work: budget of decode work units (container scan + filtering + inflate).
+// Negative budgets (or budgets outside int32 range) are `invalid_limit`.
+// Decoder failure codes are forwarded verbatim in `error`.
+pub fn LoadPng(path: string, max_bytes: int64, max_output_bytes: int64, max_work: int64) -> PngImage {
+    if (max_bytes < 0 || max_output_bytes < 0 || max_work < 0) {
+        return FailPng("invalid_limit");
+    }
+    if (max_bytes > 2147483647 || max_output_bytes > 2147483647) {
+        return FailPng("invalid_limit");
+    }
+    if (fs.exists(path) == false) {
+        return FailPng("file_missing");
+    }
+    let data = fs.read_byte_buf(path);
+    if ((data.Len() as int64) > max_bytes) {
+        return FailPng("byte_limit");
+    }
+    let dec = png_compressed.decode_rgba8(
+        data, 0, data.Len(),
+        max_bytes as int32, max_output_bytes as int32, max_work);
+    if (dec.ok == false) {
+        return FailPng(dec.code);
+    }
+    // bytes -> List<int64> by loop only: no List.Join / bulk conversion that
+    // the native AOT runtime does not implement.
+    var rgba: List<int64> = List.New();
+    var k: int32 = 0;
+    while (k < dec.data.Len()) {
+        rgba.Push(dec.data[k] as int64);
+        k += 1;
+    }
+    return new PngImage {
+        ok: true, error: "",
+        w: dec.width as int64, h: dec.height as int64, rgba: rgba,
+    };
+}
+
+// Image result of LoadPngImage. On failure `img` is a zero-sized empty Image.
+pub class LoadedImage {
+    ok: bool;
+    error: string;
+    img: image.Image;
+}
+
+// Decode a PNG and copy it into an `image.Image` RGB framebuffer.
+// Alpha is dropped straight through: non-opaque pixels are NOT composited onto
+// white (or any background); the stored RGB triplet is kept as-is.
+pub fn LoadPngImage(path: string, max_bytes: int64, max_output_bytes: int64, max_work: int64) -> LoadedImage {
+    let decoded = LoadPng(path, max_bytes, max_output_bytes, max_work);
+    if (decoded.ok == false) {
+        return new LoadedImage { ok: false, error: decoded.error, img: image.ImageNew(0, 0) };
+    }
+    let img = image.ImageNew(decoded.w, decoded.h);
+    var i: int64 = 0;
+    let total = decoded.w * decoded.h;
+    while (i < total) {
+        let src = i * 4;
+        let dst = i * 3;
+        img.rgb.Set(dst as int32, decoded.rgba.Get(src as int32));
+        img.rgb.Set((dst + 1) as int32, decoded.rgba.Get((src + 1) as int32));
+        img.rgb.Set((dst + 2) as int32, decoded.rgba.Get((src + 2) as int32));
+        i += 1;
+    }
+    return new LoadedImage { ok: true, error: "", img: img };
 }

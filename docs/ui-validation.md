@@ -12,9 +12,9 @@ PNG 仅落 `build/shots/ui-validation-*.png`。其他源码（含 `VirtualList.w
 | RpgBattleProbe：Button/Image/List/VirtualList | [implemented] | 同上，hp/mp/turn/cooldown/hits 数字 |
 | UiValidationProbe：双帧渲染 + 非黑 + 双跑 hash | [implemented] | 同上，双跑 hash 逐位相等；native 6/6、解释器 6/6 |
 | PNG 落盘 + 签名校验（解释器） | [implemented] | `wang run src/ui/UiValidationProbe.wang`，两张 PNG 签名/IHDR 校验通过 |
-| PNG 落盘（native AOT） | [implemented] | `ImageIo.SavePng` 改为平衡递归拼接（无 `List.Join`）；`tests/ImageIo.test.wang` VM 2/2、native 2/2，PNG 签名/可重复编码通过；`build/shots/image-io-aot.png` 656 B |
+| PNG 落盘（native AOT） | [implemented] | `ImageIo.SavePng` 改为平衡递归拼接（无 `List.Join`）；`tests/ImageIo.test.wang` VM 2/2、native 2/2，PNG 签名/可重复编码通过；`build/shots/image-io-aot.png` 656 B。PNG 回读解码见 `tests/PngLoad.test.wang`（VM 13/13、native 13/13，8-bit RGBA8） |
 | 真网络聊天（真实消息源 / 连接） | [planned] | 本探针用显式 seed 的确定性生成器，未接网络 |
-| 真 RPG 资源（真 sprite / 图集 / 音频） | [planned] | 头像与条用纯色 Image 代理，未加载外部资源 |
+| 真 RPG 资源（真 sprite / 图集 / 音频） | [planned] | 头像与条用纯色 Image 代理，未加载外部资源；`ImageIo.LoadPng` 已可解码 8-bit RGBA8 外部 PNG（`tests/PngLoad.test.wang` 13/13 双端），但本探针未接线外部资源加载 |
 | 触摸手势：tap / long-press / drag / pinch 缩放 / 双指旋转 | [implemented] | `wang test tests/Gesture.test.wang --quiet` 15/15；`--native --quiet` 15/15，0 unsupported |
 | 惯性（release 速度 / 橡皮筋回弹） | [implemented]（复用 ScrollView） | 由 `ScrollView.SvStep` 覆盖：释放保留速度、速度衰减与越界回弹；Gesture 状态机不重复实现惯性 |
 | 与 UI 框架接线（CanvasSystem / 主入口 / 输入） | 未验证 | 由整合者完成；本车道不碰这些文件 |
@@ -99,6 +99,8 @@ tick×3 后冷却归零可再次释放、未知 id 与未命中均被拒。
 - PNG：`build/shots/ui-validation-chat.png`、`build/shots/ui-validation-battle.png`。
 - `PngVerify` 用 `fs.read_bytes` 读回真实字节，校验 PNG signature
   `89504e470d0a1a0a`、IHDR chunk 与 640×360 宽高字；非黑用 `NonBlack` 逐像素计数。
+  这里只做签名/头检查：探针落盘的是 RGB type-2 帧，`ImageIo.LoadPng` 仅接受 RGBA8
+  type 6，故探针未在落盘路径上解码像素。
 - 双跑 hash：同一 seed/记录数/scale 两次独立构建的帧指纹逐位相等。
   指纹是**8× 降采样**后的 `image.frame_hash`（640×360 → 80×45 采样网格），
   目的是让解释器预算可控：整幅 `frame_hash` 每字节约 32 步算术，实测单帧超过 2 分钟。

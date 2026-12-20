@@ -86,8 +86,8 @@ result: 7 passed, 0 skipped, 0 failed, 7 total
 ## 未验证 / 边界
 
 - **像素内容正确性（颜色/构图/镜头是否正确）：未验证。** 工具只证明存在、结构合法、非黑、可复现；仍须肉眼看图或参考帧比对。
-- **`image_io.load_png`：未验证（本仓库不存在该函数）。** `src/core/ImageIo.wang` 只有 `save_png` / `save_ppm`；工具改用 `fs.read_bytes` 的 hex 自行解码，不依赖不存在的 API。
-- 非 stored-DEFLATE / 非零 filter 的 PNG：未验证；工具返回明确 FAIL，不伪装通过。
+- **`ImageIo.LoadPng` / `LoadPngImage`：已实现并双端验证（8-bit RGBA8，color type 6）。** `src/core/ImageIo.wang` 经内置 `png_compressed.decode_rgba8` 解码真实 zlib/DEFLATE IDAT，带 `max_bytes` / `max_output_bytes` / `max_work` 显式限流；失败返回 `ok=false` + 错误码，不 panic。`tests/PngLoad.test.wang` 13/13（解释器 + native AOT）：stored 与压缩 zlib 两条路径往返逐像素一致、1×1 黑/彩、截断/坏 CRC/超 `max_bytes`/超 `max_work`/缺失文件/负预算显式拒绝，`LoadPngImage` 转 `image.Image` RGB 往返一致。**限制**：仅 8-bit RGBA（type 6）；RGB/灰度/调色板/16-bit 拒绝为 `unsupported_format`；alpha 直通丢弃、不做白底合成；不上传 GPU、不做 gamma/色彩管理。本验证器自身仍用私有 RGB 解码（提交的 fixture 是 type-2 RGB），未替换该私有路径。
+- **验证器私有解码**（非 ImageIo.LoadPng）：非 stored-DEFLATE / 非零 filter 的 PNG 未验证；工具返回明确 FAIL，不伪装通过。`ImageIo.LoadPng` 路径支持真实 DEFLATE 与全部 5 种行滤波，但只限 RGBA8 type 6。
 - 默认清单中大图（cube/ui/editor/mario×3）的全解码 hash 与非黑：未验证（`expect_hash=0`，测试只做头检查；解释器下全解码 640×360 太慢）。
 - platform-soft 的精确 hash 在解释器下逐项复现：未验证（最终测试为小图集，排除 128×96；native 探针已实测）。
 - `write_report` 未调用，未实际落盘任何报告文件；报告由 `report_text` 在测试中以 stdout 打印证明。

@@ -1,0 +1,260 @@
+// BlackEngine PNG load tests (src/core/ImageIo.wang LoadPng / LoadPngImage).
+//
+// Builds synthetic 8-bit RGBA8 PNGs in Wang (stored and real DEFLATE zlib),
+// writes them through fs.write_byte_buf, and decodes via ImageIo.LoadPng.
+// Covers exact pixel round-trip, 1x1/black frames, explicit rejection of
+// non-PNG / truncated / CRC-corrupted / over-limit input, and the
+// image.Image conversion. Runs on both the interpreter and native AOT.
+
+import "../src/core/Image.wang" as image;
+import "../src/core/ImageIo.wang" as image_io;
+import "../src/core/Png.wang" as png;
+import fs;
+
+@Version("1")
+
+fn ToBytes(xs: List<int64>) -> bytes {
+    let b = Bytes.New(xs.Len());
+    var i: int64 = 0;
+    while (i < xs.Len()) {
+        b[i as int32] = xs.Get(i as int32) as int32;
+        i += 1;
+    }
+    return b;
+}
+
+fn WritePng(path: string, data: List<int64>) {
+    fs.write_byte_buf(path, ToBytes(data));
+}
+
+// Deterministic RGB for pixel (x, y); alpha fixed at 255.
+fn PixelR(x: int64, y: int64) -> int64 { return (x * 17 + 3) % 256; }
+fn PixelG(x: int64, y: int64) -> int64 { return (y * 31 + 7) % 256; }
+fn PixelB(x: int64, y: int64) -> int64 { return (x * 13 + y * 7 + 11) % 256; }
+
+fn MakeRgba(w: int64, h: int64) -> List<int64> {
+    var rgba: List<int64> = List.New();
+    var y: int64 = 0;
+    while (y < h) {
+        var x: int64 = 0;
+        while (x < w) {
+            rgba.Push(PixelR(x, y));
+            rgba.Push(PixelG(x, y));
+            rgba.Push(PixelB(x, y));
+            rgba.Push(255);
+            x += 1;
+        }
+        y += 1;
+    }
+    return rgba;
+}
+
+// Generous budgets for the small synthetic fixtures here.
+fn BigBytes() -> int64 { return 1048576; }
+fn BigWork() -> int64 { return 1000000000; }
+
+fn AssertRgbaMatches(rgba: List<int64>, w: int64, h: int64) {
+    AssertEq(rgba.Len(), w * h * 4);
+    var y: int64 = 0;
+    while (y < h) {
+        var x: int64 = 0;
+        while (x < w) {
+            let at = (y * w + x) * 4;
+            AssertEq(rgba.Get(at as int32), PixelR(x, y));
+            AssertEq(rgba.Get((at + 1) as int32), PixelG(x, y));
+            AssertEq(rgba.Get((at + 2) as int32), PixelB(x, y));
+            AssertEq(rgba.Get((at + 3) as int32), 255);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+@Test
+fn roundtrip_stored_rgba8_png_exact_pixels() {
+    fs.mkdir_all("build/shots");
+    let w: int64 = 16;
+    let h: int64 = 12;
+    let rgba = MakeRgba(w, h);
+    WritePng("build/shots/png-load-stored.png", png.EncodeRgba(w, h, rgba));
+    let dec = image_io.LoadPng("build/shots/png-load-stored.png", BigBytes(), BigBytes(), BigWork());
+    AssertEq(dec.ok, true);
+    AssertEq(dec.error, "");
+    AssertEq(dec.w, w);
+    AssertEq(dec.h, h);
+    AssertRgbaMatches(dec.rgba, w, h);
+}
+
+@Test
+fn roundtrip_compressed_zlib_png_exact_pixels() {
+    fs.mkdir_all("build/shots");
+    let w: int64 = 20;
+    let h: int64 = 16;
+    let rgba = MakeRgba(w, h);
+    // Real DEFLATE (zlib) compressed IDAT; exercises the inflate decode path.
+    WritePng("build/shots/png-load-compressed.png", png.EncodeRgbaCompressed(w, h, rgba));
+    let dec = image_io.LoadPng("build/shots/png-load-compressed.png", BigBytes(), BigBytes(), BigWork());
+    AssertEq(dec.ok, true);
+    AssertEq(dec.error, "");
+    AssertEq(dec.w, w);
+    AssertEq(dec.h, h);
+    AssertRgbaMatches(dec.rgba, w, h);
+}
+
+@Test
+fn single_pixel_black_and_color_decode() {
+    fs.mkdir_all("build/shots");
+    var black: List<int64> = List.New();
+    black.Push(0); black.Push(0); black.Push(0); black.Push(255);
+    WritePng("build/shots/png-load-1x1-black.png", png.EncodeRgba(1, 1, black));
+    let d0 = image_io.LoadPng("build/shots/png-load-1x1-black.png", BigBytes(), BigBytes(), BigWork());
+    AssertEq(d0.ok, true);
+    AssertEq(d0.w, 1);
+    AssertEq(d0.h, 1);
+    AssertEq(d0.rgba.Len(), 4);
+    AssertEq(d0.rgba.Get(0 as int32), 0);
+    AssertEq(d0.rgba.Get(1 as int32), 0);
+    AssertEq(d0.rgba.Get(2 as int32), 0);
+    AssertEq(d0.rgba.Get(3 as int32), 255);
+
+    var color: List<int64> = List.New();
+    color.Push(200); color.Push(90); color.Push(40); color.Push(255);
+    WritePng("build/shots/png-load-1x1-color.png", png.EncodeRgba(1, 1, color));
+    let d1 = image_io.LoadPng("build/shots/png-load-1x1-color.png", BigBytes(), BigBytes(), BigWork());
+    AssertEq(d1.ok, true);
+    AssertEq(d1.rgba.Get(0 as int32), 200);
+    AssertEq(d1.rgba.Get(1 as int32), 90);
+    AssertEq(d1.rgba.Get(2 as int32), 40);
+    AssertEq(d1.rgba.Get(3 as int32), 255);
+}
+
+@Test
+fn missing_file_is_explicit_failure_no_panic() {
+    let dec = image_io.LoadPng("build/shots/__png_load_missing__.png", BigBytes(), BigBytes(), BigWork());
+    AssertEq(dec.ok, false);
+    AssertEq(dec.error, "file_missing");
+    AssertEq(dec.w, 0);
+    AssertEq(dec.h, 0);
+    AssertEq(dec.rgba.Len(), 0);
+}
+
+@Test
+fn non_png_file_rejected() {
+    fs.mkdir_all("build/shots");
+    fs.write_text("build/shots/png-load-notpng.txt", "this is plain text, not a png");
+    let dec = image_io.LoadPng("build/shots/png-load-notpng.txt", BigBytes(), BigBytes(), BigWork());
+    AssertEq(dec.ok, false);
+    Assert(dec.error != "");
+    AssertEq(dec.rgba.Len(), 0);
+}
+
+@Test
+fn truncated_png_rejected() {
+    fs.mkdir_all("build/shots");
+    let w: int64 = 8;
+    let h: int64 = 8;
+    let full = png.EncodeRgba(w, h, MakeRgba(w, h));
+    var half: List<int64> = List.New();
+    var i: int64 = 0;
+    while (i < full.Len() / 2) {
+        half.Push(full.Get(i as int32));
+        i += 1;
+    }
+    WritePng("build/shots/png-load-truncated.png", half);
+    let dec = image_io.LoadPng("build/shots/png-load-truncated.png", BigBytes(), BigBytes(), BigWork());
+    AssertEq(dec.ok, false);
+    Assert(dec.error != "");
+    AssertEq(dec.rgba.Len(), 0);
+}
+
+@Test
+fn bad_crc_rejected() {
+    fs.mkdir_all("build/shots");
+    let w: int64 = 8;
+    let h: int64 = 8;
+    var bad = png.EncodeRgba(w, h, MakeRgba(w, h));
+    // Flip one payload byte inside the single IDAT chunk; its CRC no longer matches.
+    bad.Set(53 as int32, (bad.Get(53 as int32) + 1) % 256);
+    WritePng("build/shots/png-load-badcrc.png", bad);
+    let dec = image_io.LoadPng("build/shots/png-load-badcrc.png", BigBytes(), BigBytes(), BigWork());
+    AssertEq(dec.ok, false);
+    AssertEq(dec.error, "checksum_mismatch");
+}
+
+@Test
+fn exceeding_max_bytes_is_rejected() {
+    fs.mkdir_all("build/shots");
+    let w: int64 = 12;
+    let h: int64 = 10;
+    WritePng("build/shots/png-load-limit-bytes.png", png.EncodeRgba(w, h, MakeRgba(w, h)));
+    let dec = image_io.LoadPng("build/shots/png-load-limit-bytes.png", 16, BigBytes(), BigWork());
+    AssertEq(dec.ok, false);
+    AssertEq(dec.error, "byte_limit");
+}
+
+@Test
+fn exceeding_max_work_is_rejected() {
+    fs.mkdir_all("build/shots");
+    let w: int64 = 12;
+    let h: int64 = 10;
+    WritePng("build/shots/png-load-limit-work.png", png.EncodeRgba(w, h, MakeRgba(w, h)));
+    let dec = image_io.LoadPng("build/shots/png-load-limit-work.png", BigBytes(), BigBytes(), 8);
+    AssertEq(dec.ok, false);
+    AssertEq(dec.error, "work_limit");
+}
+
+@Test
+fn negative_budget_is_invalid_limit() {
+    let dec = image_io.LoadPng("build/shots/png-load-never-written.png", -1, BigBytes(), BigWork());
+    AssertEq(dec.ok, false);
+    AssertEq(dec.error, "invalid_limit");
+}
+
+// SavePng writes an 8-bit RGB (color type 2) frame; the RGBA8 decoder only
+// accepts color type 6, so the two pipelines are split. The RGB file must be
+// refused explicitly, not decoded as RGBA.
+@Test
+fn save_png_rgb_type2_is_rejected_by_rgba8_loader() {
+    fs.mkdir_all("build/shots");
+    let img = image.ImageNew(12, 10);
+    image.Clear(img, 30, 120, 220);
+    image_io.SavePng(img, "build/shots/png-load-save-rgb.png");
+    let dec = image_io.LoadPng("build/shots/png-load-save-rgb.png", BigBytes(), BigBytes(), BigWork());
+    AssertEq(dec.ok, false);
+    AssertEq(dec.error, "unsupported_format");
+}
+
+@Test
+fn load_png_image_roundtrip_rgb_pixels() {
+    fs.mkdir_all("build/shots");
+    let w: int64 = 16;
+    let h: int64 = 12;
+    WritePng("build/shots/png-load-image.png", png.EncodeRgba(w, h, MakeRgba(w, h)));
+    let loaded = image_io.LoadPngImage("build/shots/png-load-image.png", BigBytes(), BigBytes(), BigWork());
+    AssertEq(loaded.ok, true);
+    AssertEq(loaded.error, "");
+    AssertEq(loaded.img.w, w);
+    AssertEq(loaded.img.h, h);
+    var y: int64 = 0;
+    while (y < h) {
+        var x: int64 = 0;
+        while (x < w) {
+            let at = (y * w + x) * 3;
+            AssertEq(loaded.img.rgb.Get(at as int32), PixelR(x, y));
+            AssertEq(loaded.img.rgb.Get((at + 1) as int32), PixelG(x, y));
+            AssertEq(loaded.img.rgb.Get((at + 2) as int32), PixelB(x, y));
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+@Test
+fn load_png_image_failure_returns_empty_image() {
+    let loaded = image_io.LoadPngImage("build/shots/__png_load_image_missing__.png", BigBytes(), BigBytes(), BigWork());
+    AssertEq(loaded.ok, false);
+    AssertEq(loaded.error, "file_missing");
+    AssertEq(loaded.img.w, 0);
+    AssertEq(loaded.img.h, 0);
+    AssertEq(loaded.img.rgb.Len(), 0);
+}
