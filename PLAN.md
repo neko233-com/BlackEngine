@@ -169,4 +169,11 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - `Invoke-BeBuildBin` 新增 `-ArtifactName` 支持非可执行产物缓存；`tools/demo-player/build.ps1` 改为固定 stage + 项目内 `.be-build-cache` 缓存 `game.obj`；`scripts/verify_runtime.ps1` 过期提示改为 `scripts/build.ps1`。当前全仓仅 `scripts/build-cache.ps1` 与 Kiri/cross 容器兼容脚本保留 `build-bin` 文本，宿主脚本全部走缓存。
 - 回归：`scripts/test-build-cache.ps1` 新增 `--mode app` 对象产物 miss→hit 断言，Linux/macOS 均通过（mac hit 51ms，Linux hit 117ms）；Mac `test-audio-monitor` / `test-asset-audit` 通过；Linux 两项亦通过（audit 16 rejections）。
 - Kiri/Windows 交叉验证（Docker/Kiri + MinGW + Wine，非原生 Windows 宿主）：临时下载 Linux x86_64 `wang` 到 `build/wang-linux-x64` 后，`tools/test-cross-windows.ps1 -Kiri /opt/homebrew/bin/kiri -WangLinux build/wang-linux-x64` 全绿（`ok:true`，main 0.4.0-preview.1、Aseprite/atlas/texture/glTF/CheckConfig/LZ4/OBJ/Tiled/SaveCodec 全部通过，EXIT 0）。该路径验证 Windows PE 编译与 Wine 运行行为，不覆盖原生 Windows PowerShell/路径/文件锁/ACL。
-- 下一步：Windows 原生宿主实跑（当前 Windows 环境无 PowerShell 执行通道）；`scripts/test.ps1` 的 `wang test --native` 缓存需上游编译器支持；Kiri/cross 容器脚本保留为可选兼容。
+- P2 缓存隔离：`Invoke-BeBuildBin` 新增 `-CacheScope <scope>`（或 `BE_BUILD_CACHE_SCOPE`），在共享 `-CacheRoot` 下按平台/项目追加隔离目录，合法字符 `[A-Za-z0-9._-]`；非法 scope 拒绝，不同 scope 不复用条目。`scripts/test-build-cache.ps1` 新增 scope miss→hit→跨 scope miss 与非法 scope 断言，Mac 实测通过（firstMs 1575 / hitMs 53 / scopeIsolated true）；`docs/native-build.md` 已记录。P2 增量缓存项全部落地。
+- 下一步计划（按收益排序）：
+  1. **P0 自动生成 `asset-plan.json`**：从资产索引/依赖图直接产出 SmartPack 计划，消除手写计划漂移；导出器与校验共用同一份。
+  2. **P0 Manager 接入小游戏运行时**：`Manager.wang` 目前是纯 Wang 状态机模型/测试；把同一清单、依赖闭包、引用计数、标签下载与四 PlayMode 接进 `minigame/runtime`，让智能分包和边玩边下真正跑在导出物里。
+  3. **P1 导入器消费官方库新能力**：glTF/ASEprite 导入器接 `.glb`/tilemap/材质摘要，减少与 `GltfInspect`/Aseprite 工具链的口径分叉。
+  4. **P1 增量缓存补完**：原生 Windows PowerShell 实跑（当前执行通道缺 PowerShell）；`wang test --native` 产物缓存需上游编译器支持输出目录/缓存开关。
+  5. **P2 真机验收**：微信开发者工具/Android/iOS 热更断网验收；`wang-gltf` sparse 与 `wang-aseprite` 自定义 blend。
+- 未关闭外部项：Windows 原生宿主实跑（当前 Windows 环境无 PowerShell 执行通道）；`wang test --native` 缓存需上游编译器支持；Kiri/cross 容器脚本保留为可选兼容。

@@ -184,9 +184,19 @@ function Test-BeCachePath([string]$Path) {
     if (([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Refusing linked build cache path: $Path" }
 }
 
-function Get-BeBuildCacheRoot([string]$Root, [string]$Override = '') {
-    $cache = if ($Override) { [IO.Path]::GetFullPath($Override) } else { Join-Path $Root 'build/.be-build-cache' }
-    $base = if ($Override) { $cache } else { Join-Path $Root 'build' }
+function Get-BeBuildCacheRoot([string]$Root, [string]$Override = '', [string]$Scope = '') {
+    $baseOverride = ''
+    if ($Override) {
+        $baseOverride = [IO.Path]::GetFullPath($Override)
+        Test-BeCachePath $baseOverride
+        if (![IO.Directory]::Exists($baseOverride)) { [void][IO.Directory]::CreateDirectory($baseOverride) }
+    }
+    $cache = if ($Override) { $baseOverride } else { Join-Path $Root 'build/.be-build-cache' }
+    if ($Scope) {
+        if ($Scope -notmatch '^[A-Za-z0-9._-]+$') { throw "Invalid build cache scope: $Scope" }
+        $cache = Join-Path $cache $Scope
+    }
+    $base = if ($Override) { $baseOverride } else { Join-Path $Root 'build' }
     foreach ($dir in @($base, $cache, (Join-Path $cache 'entries'), (Join-Path $cache 'locks'))) {
         if ([IO.Directory]::Exists($dir)) { Test-BeCachePath $dir }
         else { [void][IO.Directory]::CreateDirectory($dir) }
@@ -327,6 +337,7 @@ function Invoke-BeBuildBin {
         [string]$ArtifactName = '',
         [string]$Root = '',
         [string]$CacheRoot = '',
+        [string]$CacheScope = '',
         [switch]$Force,
         [switch]$NoCache
     )
@@ -344,7 +355,8 @@ function Invoke-BeBuildBin {
     $graphMs = 0; $keyMs = 0; $compileMs = 0; $publishMs = 0
     if (!$NoCache) {
         $t0 = [Diagnostics.Stopwatch]::StartNew()
-        $cacheRoot = Get-BeBuildCacheRoot $projectRoot $overrideCacheRoot
+        $scope = if ($CacheScope) { $CacheScope } elseif ($env:BE_BUILD_CACHE_SCOPE) { $env:BE_BUILD_CACHE_SCOPE } else { '' }
+        $cacheRoot = Get-BeBuildCacheRoot $projectRoot $overrideCacheRoot $scope
         $common = Get-BeBuildKeyParts -Wang $Wang -EntryPath $entryPath -Root $projectRoot -ExtraArgs $ExtraArgs -ArtifactName $ArtifactName
         # Fast path: dependency list from the last successful graph scan, verified
         # module-by-module by content hash. Any edit forces a fresh package-graph.

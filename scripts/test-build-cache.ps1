@@ -62,6 +62,17 @@ try {
     Assert-True (!$r7.Cached -and $r7.Sha256 -ceq $r5.Sha256) 'force must compile'
     $r8 = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir (Join-Path $work 'out-nocache') -ExtraArgs @('--backend', 'native', '--no-plugins') -Root $work -CacheRoot $cacheRoot -TimeoutSeconds 120 -NoCache
     Assert-True (!$r8.Cached -and !$r8.Key -and $r8.Sha256 -ceq $r3.Sha256) 'no-cache must compile without cache key'
+    # Optional cache scope isolates platforms/projects sharing one cache root.
+    $scopeRoot = Join-Path $work '.be-build-cache-shared'
+    $r9a = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir $out -ExtraArgs $args0 -Root $work -CacheRoot $scopeRoot -CacheScope 'macos-arm64' -TimeoutSeconds 120
+    Assert-True (!$r9a.Cached -and (Test-Path -LiteralPath (Join-Path $scopeRoot "macos-arm64/entries/$($r9a.Key)"))) 'scoped cache must store under scope dir'
+    $r9b = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir $out -ExtraArgs $args0 -Root $work -CacheRoot $scopeRoot -CacheScope 'macos-arm64' -TimeoutSeconds 120
+    Assert-True ($r9b.Cached -and $r9b.Sha256 -ceq $r9a.Sha256) 'same scope must hit cache'
+    $r9c = Invoke-BeBuildBin -Wang $wang -Entry $entry -OutDir $out -ExtraArgs $args0 -Root $work -CacheRoot $scopeRoot -CacheScope 'windows-x64' -TimeoutSeconds 120
+    Assert-True (!$r9c.Cached) 'different scope must not share cache entry'
+    $scopeRejected = $false
+    try { Get-BeBuildCacheRoot $work $scopeRoot 'bad/scope' | Out-Null } catch { $scopeRejected = $true }
+    Assert-True $scopeRejected 'invalid cache scope must be rejected'
     # Prune keeps bounded entries and drops malformed directories.
     $fake = Join-Path $work 'fake-cache'
     $entries = Join-Path $fake 'entries'
@@ -83,7 +94,7 @@ try {
         format = 'blackengine.build-cache-test/1'; ok = $true
         firstMs = $r1.ElapsedMs; hitMs = $r2.ElapsedMs; compileMs = $r1.CompileMs; cachedCompileMs = $r2.CompileMs
         exeBytes = $r1.Bytes; sourceInvalidated = $true; flagInvalidated = $true
-        corruptRepaired = $true; forceRebuilt = $true; noCacheBypassed = $true; artifactCached = $true; pruneKept = $left
+        corruptRepaired = $true; forceRebuilt = $true; noCacheBypassed = $true; artifactCached = $true; pruneKept = $left; scopeIsolated = $true
     } | ConvertTo-Json -Compress
 } finally {
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
