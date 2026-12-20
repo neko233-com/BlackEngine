@@ -7,8 +7,11 @@
 //     generation MethodTable; previous generations are retained for old frames
 //   * cross-boundary references live in the generation HandleTable
 //
-// It does NOT embed a WangVM or emit Cranelift WyABI entries; those remain
-// unlanded (see docs/wanglib.md).
+// It embeds the pure-Wang wanglib/2 runtime slice: WBC interpreter with an
+// object heap, handle-table GC roots, WHM1/WYA1/WSM1 automatic WyABI entries
+// and explicit runtime lifecycle (hot install accept/reject, GC, shutdown).
+// Raw Cranelift native code addresses still dispatch through a host-provided
+// `NativeEntry` (pure Wang cannot call an arbitrary native pointer).
 
 import "../../packages/wanglib/src/Container.wang" as wl;
 import "../../packages/wanglib/src/Meta.wang" as meta;
@@ -66,6 +69,7 @@ pub class WanglibRuntime {
     objects: obheap.ObjectHeap;
     aot_entries: List<aot.AotEntry>;
     aot_stackmaps: List<aot.AotStackMapEntry>;
+    codes: List<codeunit.CodeUnit>;   // per accepted generation, index = generation - 1
 }
 
 fn EmptyLib() -> wl.Lib2Image {
@@ -89,6 +93,7 @@ pub fn NewRuntime() -> WanglibRuntime {
         objects: obheap.NewHeap(),
         aot_entries: List.New(),
         aot_stackmaps: List.New(),
+        codes: List.New(),
     };
 }
 
@@ -153,6 +158,7 @@ pub fn InstallCandidate(rt: WanglibRuntime, lib: wl.Lib2Image) -> InstallResult 
     rt.has_old = true;
     rt.old_image = img;
     rt.current = lib;
+    rt.codes.Push(lib.code);
     rt.last_error = "";
     return new InstallResult { ok: true, error: "", generation: new_generation, bound: bound, format: 2 };
 }
@@ -263,61 +269,95 @@ pub fn HandleCount(rt: WanglibRuntime) -> int64 {
 // WyABI native entry
 // ---------------------------------------------------------------------------
 
-// Bind a native entry to a MethodKey. First bind seeds generation 1; a later
-// bind requires a strictly larger generation and hot-rebinds the slot.
+// Bind a native entry to a MethodKey. First bind seeds the requested generation
+// (default 1) and writes it to the MethodTable; a later bind requires a
+// strictly larger generation and hot-rebinds the slot. Old NativeSlot rows are
+// retained for old frames (`InvokeAtGeneration`).
 pub fn BindNativeEntry(rt: WanglibRuntime, key: mt.MethodKey, generation: int64, entry: NativeEntry) -> mt.TableResult {
     let handle = mt.Declare(rt.table, key);
     let probe = mt.Resolve(rt.table, handle, 0);
+    var gen = generation;
+    if (gen <= 0) { gen = 1; }
     var res = new mt.TableResult { ok: false, error: "", handle: -1, generation: 0, impl_kind: 0, entry: 0, unit: 0, method: 0 };
     if (probe.impl_kind == mt.IMPL_UNRESOLVED) {
-        res = mt.Bind(rt.table, handle, mt.IMPL_NATIVE, 0, 0, 0);
+        res = mt.BindGeneration(rt.table, handle, gen, mt.IMPL_NATIVE, 0, 0, 0);
     } else {
         res = mt.Rebind(rt.table, handle, generation, mt.IMPL_NATIVE, 0, 0, 0);
     }
     if (!res.ok) { rt.last_error = res.error; return res; }
-    var found: bool = false;
-    var i: int64 = 0;
-    while (i < rt.natives.Len()) {
-        let s = rt.natives.Get(i as int32);
-        if (s.handle == handle) {
-            rt.natives.Set(i as int32, new NativeSlot { handle: handle, generation: res.generation, entry: entry });
-            found = true;
-        }
-        i += 1;
-    }
-    if (!found) {
-        rt.natives.Push(new NativeSlot { handle: handle, generation: res.generation, entry: entry });
-    }
+    rt.natives.Push(new NativeSlot { handle: handle, generation: res.generation, entry: entry });
     return res;
 }
 
-// Interpret the installed image's method bound to `handle` with the given
-// argument values. Resolves through the current generation's code unit; the
-// fragment was already verified at install time. Native-bound slots dispatch
-// through their registered NativeEntry instead.
-pub fn Invoke(rt: WanglibRuntime, handle: int64, args: List<int64>) -> interpreter.ExecResult {
-    var ni: int64 = 0;
-    while (ni < rt.natives.Len()) {
-        let slot = rt.natives.Get(ni as int32);
-        if (slot.handle == handle) {
-            return slot.entry.Call(args);
+// Dispatch a resolved MethodTable slot at its recorded generation:
+//   * IMPL_INTERPRETED -> retained code unit for that generation
+//   * IMPL_NATIVE      -> exact-generation host NativeEntry
+// Missing native callbacks fail explicitly; raw pointer calls stay in host.
+pub fn DispatchResolved(rt: WanglibRuntime, res: mt.TableResult, args: List<int64>) -> interpreter.ExecResult {
+    if (!res.ok) { return interpreter.FailExec(res.error); }
+    if (res.impl_kind == mt.IMPL_UNRESOLVED) { return interpreter.FailExec("method slot unresolved"); }
+    if (res.impl_kind == mt.IMPL_NATIVE) {
+        var i: int64 = 0;
+        while (i < rt.natives.Len()) {
+            let slot = rt.natives.Get(i as int32);
+            if (slot.handle == res.handle && slot.generation == res.generation) {
+                return slot.entry.Call(args);
+            }
+            i += 1;
         }
-        ni += 1;
+        return interpreter.FailExec("native WyABI entry unbound: handle=" + IntText(res.handle) +
+            " generation=" + IntText(res.generation) + " entry=" + IntText(res.entry));
     }
-    if (!rt.has_old) { return interpreter.FailExec("no installed image"); }
-    var idx: int64 = -1;
-    var m: int64 = 0;
-    while (m < rt.current.image.methods.Len()) {
-        if (rt.current.image.methods.Get(m as int32).handle == handle) { idx = m; }
-        m += 1;
+    let code_idx = res.generation - 1;
+    if (code_idx < 0 || code_idx >= rt.codes.Len()) {
+        return interpreter.FailExec("WyABI code generation not retained: generation=" + IntText(res.generation));
     }
-    if (idx < 0) { return interpreter.FailExec("method handle not found"); }
-    let meth = rt.current.image.methods.Get(idx as int32);
-    if (!meth.has_code) { return interpreter.FailExec("method has no code"); }
-    if (meth.method < 0 || meth.method >= rt.current.code.methods.Len()) {
+    if (res.unit != 0) {
+        return interpreter.FailExec("WyABI code unit not retained: unit=" + IntText(res.unit));
+    }
+    let unit = rt.codes.Get(code_idx as int32);
+    if (res.method < 0 || res.method >= unit.methods.Len()) {
         return interpreter.FailExec("code slot out of range");
     }
-    return interpreter.InvokeWithHeap(rt.current.code, meth.method, args, rt.objects);
+    return interpreter.InvokeWithHeap(unit, res.method, args, rt.objects);
+}
+
+// Invoke a MethodTable slot at an explicit generation. New frames pass the
+// current generation; old frames keep resolving their old implementation.
+pub fn InvokeAtGeneration(rt: WanglibRuntime, handle: int64, generation: int64, args: List<int64>) -> interpreter.ExecResult {
+    return DispatchResolved(rt, mt.Resolve(rt.table, handle, generation), args);
+}
+
+// Interpret the installed image's method bound to `handle` with the given
+// argument values. Image export handles route through the current MethodTable
+// slot (honouring native rebinds); MethodTable handles from BindNativeEntry are
+// accepted directly. Native slots require a bound NativeEntry.
+pub fn Invoke(rt: WanglibRuntime, handle: int64, args: List<int64>) -> interpreter.ExecResult {
+    if (rt.has_old) {
+        var idx: int64 = -1;
+        var m: int64 = 0;
+        while (m < rt.current.image.methods.Len()) {
+            if (rt.current.image.methods.Get(m as int32).handle == handle) { idx = m; }
+            m += 1;
+        }
+        if (idx >= 0) {
+            let meth = rt.current.image.methods.Get(idx as int32);
+            if (!meth.has_code) { return interpreter.FailExec("method has no code"); }
+            let key = mt.KeyNew(rt.current.image.image_id, meth.owner, meth.name, meth.sig_hash);
+            let th = mt.HandleOf(rt.table, key);
+            if (th >= 0) {
+                let tr = mt.Resolve(rt.table, th, rt.generation);
+                if (tr.ok && tr.impl_kind != mt.IMPL_UNRESOLVED) { return DispatchResolved(rt, tr, args); }
+            }
+            if (meth.method < 0 || meth.method >= rt.current.code.methods.Len()) {
+                return interpreter.FailExec("code slot out of range");
+            }
+            return interpreter.InvokeWithHeap(rt.current.code, meth.method, args, rt.objects);
+        }
+    }
+    let res = mt.Resolve(rt.table, handle, 0);
+    if (res.ok && res.impl_kind != mt.IMPL_UNRESOLVED) { return DispatchResolved(rt, res, args); }
+    return interpreter.FailExec("method handle not found");
 }
 
 // ---------------------------------------------------------------------------
@@ -420,6 +460,58 @@ pub fn AotEntryAt(rt: WanglibRuntime, index: int64) -> aot.AotEntry {
     return rt.aot_entries.Get(index as int32);
 }
 
+fn TableFail(msg: string) -> mt.TableResult {
+    return new mt.TableResult { ok: false, error: msg, handle: -1, generation: 0, impl_kind: 0, entry: 0, unit: 0, method: 0 };
+}
+
+fn AotIndexByHandle(rt: WanglibRuntime, aot_handle: int64) -> int64 {
+    var i: int64 = 0;
+    while (i < rt.aot_entries.Len()) {
+        if (rt.aot_entries.Get(i as int32).handle == aot_handle) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+// Resolve a WHM1 WyABI entry handle to its current MethodTable slot.
+pub fn ResolveAot(rt: WanglibRuntime, aot_handle: int64) -> mt.TableResult {
+    let idx = AotIndexByHandle(rt, aot_handle);
+    if (idx < 0) { return TableFail("unknown AOT handle"); }
+    let e = rt.aot_entries.Get(idx as int32);
+    let key = mt.KeyRaw(e.image, e.owner, e.name_hash, e.sig_hash);
+    let h = mt.HandleOf(rt.table, key);
+    if (h < 0) { return TableFail("AOT entry is not in MethodTable"); }
+    return mt.Resolve(rt.table, h, 0);
+}
+
+// Attach a host NativeEntry callback to an auto-bound native WyABI slot.
+// The metadata's generation is kept; the callback is usable by InvokeAot.
+pub fn BindAotNativeEntry(rt: WanglibRuntime, aot_handle: int64, entry: NativeEntry) -> mt.TableResult {
+    let res = ResolveAot(rt, aot_handle);
+    if (!res.ok) { rt.last_error = res.error; return res; }
+    if (res.impl_kind != mt.IMPL_NATIVE) {
+        rt.last_error = "AOT entry is not a native slot";
+        return TableFail("AOT entry is not a native slot");
+    }
+    rt.natives.Push(new NativeSlot { handle: res.handle, generation: res.generation, entry: entry });
+    rt.last_error = "";
+    return res;
+}
+
+// Invoke a WHM1 automatic entry through the runtime: ToInterpreter executes
+// the retained code unit, native slots call the exact-generation NativeEntry
+// attached via BindAotNativeEntry (or fail explicitly when unbound).
+pub fn InvokeAot(rt: WanglibRuntime, aot_handle: int64, args: List<int64>) -> interpreter.ExecResult {
+    return DispatchResolved(rt, ResolveAot(rt, aot_handle), args);
+}
+
+// Invoke a WHM1 automatic entry at an explicit generation (old frames).
+pub fn InvokeAotAtGeneration(rt: WanglibRuntime, aot_handle: int64, generation: int64, args: List<int64>) -> interpreter.ExecResult {
+    let cur = ResolveAot(rt, aot_handle);
+    if (!cur.ok) { return interpreter.FailExec(cur.error); }
+    return DispatchResolved(rt, mt.Resolve(rt.table, cur.handle, generation), args);
+}
+
 // GC using the AOT method's WSM1 stack map for `aot_handle`. Returns reclaimed
 // handle slots, or -1 when no AOT stack map exists for the handle.
 pub fn GcCollectAot(rt: WanglibRuntime, aot_handle: int64, pc: int64, frame_words: List<int64>) -> int64 {
@@ -452,6 +544,10 @@ pub fn HasCurrent(rt: WanglibRuntime) -> bool { return rt.has_old; }
 pub class WanglibHotState {
     reload_count: int64;
     reject_count: int64;
+    aot_install_count: int64;
+    gc_runs: int64;
+    gc_freed_handles: int64;
+    gc_freed_objects: int64;
     active_version: string;
     last_status: string;
     last_error: string;
@@ -461,6 +557,10 @@ pub fn HotStateNew() -> WanglibHotState {
     return new WanglibHotState {
         reload_count: 0,
         reject_count: 0,
+        aot_install_count: 0,
+        gc_runs: 0,
+        gc_freed_handles: 0,
+        gc_freed_objects: 0,
         active_version: "",
         last_status: "idle",
         last_error: "",
@@ -483,6 +583,80 @@ pub fn HotInstall(st: WanglibHotState, rt: WanglibRuntime, bytes: List<int64>) -
         st.last_error = res.error;
     }
     return res;
+}
+
+// Runtime lifecycle: run a stack-map-rooted GC and accumulate state counters.
+pub fn HotCollect(st: WanglibHotState, rt: WanglibRuntime, map: stackmap.StackMap, pc: int64, frame_words: List<int64>) -> int64 {
+    let before = ObjectCount(rt);
+    let freed = GcCollect(rt, map, pc, frame_words);
+    let after = ObjectCount(rt);
+    st.gc_runs += 1;
+    st.gc_freed_handles += freed;
+    if (before > after) { st.gc_freed_objects += before - after; }
+    return freed;
+}
+
+pub fn HotCollectAot(st: WanglibHotState, rt: WanglibRuntime, aot_handle: int64, pc: int64, frame_words: List<int64>) -> int64 {
+    let before = ObjectCount(rt);
+    let freed = GcCollectAot(rt, aot_handle, pc, frame_words);
+    if (freed < 0) {
+        st.last_error = "no AOT stack map for handle " + IntText(aot_handle);
+        return -1;
+    }
+    let after = ObjectCount(rt);
+    st.gc_runs += 1;
+    st.gc_freed_handles += freed;
+    if (before > after) { st.gc_freed_objects += before - after; }
+    return freed;
+}
+
+// Accepted hot install collects garbage with the new image's safepoint map;
+// a rejected install does not touch the heap or GC counters.
+pub fn HotInstallWithGc(st: WanglibHotState, rt: WanglibRuntime, bytes: List<int64>,
+                        map: stackmap.StackMap, pc: int64, frame_words: List<int64>) -> InstallResult {
+    let res = HotInstall(st, rt, bytes);
+    if (res.ok) { HotCollect(st, rt, map, pc, frame_words); }
+    return res;
+}
+
+// Install WHM1/WYA1/WSM1 metadata through the hot state.
+pub fn HotInstallMetadata(st: WanglibHotState, rt: WanglibRuntime, bytes: List<int64>) -> AotInstallResult {
+    let res = InstallAotMetadata(rt, bytes);
+    if (res.ok) {
+        st.aot_install_count += 1;
+        st.last_status = "aot-ok";
+        st.last_error = "";
+    } else {
+        st.reject_count += 1;
+        st.last_status = "aot-rejected";
+        st.last_error = res.error;
+    }
+    return res;
+}
+
+// Full runtime shutdown: release heap objects, handles, code units, native
+// callbacks and AOT metadata (engine teardown after all frames have exited).
+pub fn CloseRuntime(rt: WanglibRuntime) {
+    rt.table = mt.NewTable();
+    rt.handles = ht.NewHandles();
+    rt.generation = 0;
+    rt.exports = List.New();
+    rt.has_old = false;
+    rt.old_image = meta.NewImage(0, 0, 0);
+    rt.current = EmptyLib();
+    rt.last_error = "";
+    rt.natives = List.New();
+    rt.objects = obheap.NewHeap();
+    rt.aot_entries = List.New();
+    rt.aot_stackmaps = List.New();
+    rt.codes = List.New();
+}
+
+pub fn HotShutdown(st: WanglibHotState, rt: WanglibRuntime) {
+    CloseRuntime(rt);
+    st.active_version = "";
+    st.last_status = "stopped";
+    st.last_error = "";
 }
 
 fn IntText(v: int64) -> string {

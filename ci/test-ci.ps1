@@ -231,6 +231,10 @@ Check 'tests assert v1 magic rejected' ($containerTestText -match 'V1MagicReject
 $runtimeTestText = Get-Content -LiteralPath (Join-Path $root 'tests/WanglibRuntime.test.wang') -Raw
 Check 'tests assert InstallBytes rejects v1 archive' ($runtimeTestText -match 'InstallBytesRejectsV1Archive')
 Check 'real wanglib/2 e2e fixtures tracked' ((Test-Path -LiteralPath (Join-Path $root 'tests/fixtures/wanglib-e2e/gen1.wanglib')) -and (Test-Path -LiteralPath (Join-Path $root 'tests/fixtures/wanglib-e2e/gen2.wanglib')))
+Check 'real Cranelift WHM1 fixture tracked' (Test-Path -LiteralPath (Join-Path $root 'tests/fixtures/wanglib-e2e/wyabi_probe.whm'))
+$wanglibRuntimeText = Get-Content -LiteralPath (Join-Path $root 'src/runtime/WanglibRuntime.wang') -Raw
+Check 'runtime exposes WHM1 auto-entry dispatch' ($wanglibRuntimeText -match 'pub fn InvokeAot' -and $wanglibRuntimeText -match 'pub fn BindAotNativeEntry' -and $wanglibRuntimeText -match 'pub fn DispatchResolved')
+Check 'runtime exposes hot GC lifecycle and shutdown' ($wanglibRuntimeText -match 'pub fn HotInstallWithGc' -and $wanglibRuntimeText -match 'pub fn HotCollectAot' -and $wanglibRuntimeText -match 'pub fn HotShutdown')
 $wanglibDoc = Get-Content -LiteralPath (Join-Path $root 'docs/wanglib.md') -Raw
 Check 'wanglib doc no longer describes format-1 default' ($wanglibDoc -notmatch '默认\s*`-Format 1`')
 

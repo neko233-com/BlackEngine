@@ -258,7 +258,7 @@ $be = "C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine"
 
 代码热更车道的引擎侧闭环（语言侧 `packages/wanglib` 切片）：接收解码后的 `Lib2Image` 候选 → 按 ABI / 代数 / 布局历史判定兼容 → 只把导出白名单内、带 `HOT_UPDATABLE` 标记的方法绑进新代数 MethodTable，旧代数保留给旧帧；跨边界引用走每代数独立的 HandleTable。
 
-最终版热更方案（AGENTS §0.1）：引擎/运行时走 Cranelift AOT 原生，玩法走 `wanglib/2` 由内嵌切片 WangVM 解释执行；Hybrid AOT/WangLib 是唯一正式热更路径，原生优先。不存在「第二代/二代热更」。完整 WangVM 能力（F64、对象/字段、局部/原生调用、位运算窄化）与 Cranelift WyABI 原生入口仍未落地。
+最终版热更方案（AGENTS §0.1）：引擎/运行时走 Cranelift AOT 原生，玩法走 `wanglib/2` 由内嵌切片 WangVM 解释执行；Hybrid AOT/WangLib 是唯一正式热更路径，原生优先。不存在「第二代/二代热更」。纯 Wang 切片已落地 WBC 0..52（含 F64、对象/字段、局部/原生调用、位运算窄化、Throw）、对象堆+HandleTable GC、WHM1/WYA1/WSM1 自动入口解析/绑定/分派与热更生命周期接线；仍需宿主提供 `NativeEntry` 才能实际调用 Cranelift 原始 native 地址，`.whm` 尚未自动装载进 Player 启动流程（详见 `docs/wanglib.md` §5）。
 
 边界规则（AGENTS §0.1）：
 

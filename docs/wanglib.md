@@ -5,7 +5,7 @@
 WangVM 执行；热更只覆盖镜像 `exports` 的 WangLib 公共 API；跨边界引用只经
 HandleTable；模型/玩法数据布局哈希变化必须拒绝迁移，不允许静默冷启。
 
-本切片是 **BlackEngine 侧纯 Wang 闭环**：WBC v1 全指令集 0..52（含对象分配/字段访问、位运算 And/Or、宽度窄化、i32 扩展算术、Throw 异常传播）、对象堆 mark/sweep GC 与 HandleTable 生命周期联动、Cranelift WyABI WHM1 自动入口/栈图解码与运行时自动绑定，VM / `--native` / Cranelift AOT 三模式均已实跑通过。仍需诚实保留的边界见文末「未落地项」。
+本切片是 **BlackEngine 侧纯 Wang 闭环**：WBC v1 全指令集 0..52（含对象分配/字段访问、位运算 And/Or、宽度窄化、i32 扩展算术、Throw 异常传播）、对象堆 mark/sweep GC 与 HandleTable 生命周期联动、Cranelift WyABI WHM1 自动入口/栈图解码/自动绑定与自动分派（`InvokeAot`）、热更生命周期 GC/关闭接线，VM / `--native` / Cranelift AOT 三模式均已实跑通过。仍需诚实保留的边界见文末「未落地项」。
 
 ## 1. 规格对照（BlackEngine 切片 ← ../wang Rust P0）
 
@@ -26,7 +26,7 @@ HandleTable；模型/玩法数据布局哈希变化必须拒绝迁移，不允�
 | `packages/wanglib/src/MethodTable.wang` | `abi.rs` | MethodKey；MethodImpl 0 Unresolved / 1 Native / 2 Interpreted；首绑写 generation 1；rebind 要求代际严格更大；旧代际实现留 `history` 供旧帧解析 |
 | `packages/wanglib/src/HandleTable.wang` | `abi.rs` | Handle = index:32 | generation:32；槽复用 bump 代际防 ABA；begin_gc / mark / sweep 回收未标记槽 |
 | `packages/wanglib/src/Boundary.wang` | design.md §3.1 / §4；`abi.rs` MethodFlags | 热更门：方法在 `exports` 列出 **且** 带 `HOT_UPDATABLE`；迁移兼容：ABI 一致、新代际严格更大、旧类型按 id 保留同名且 `layout_hash` 相等，否则拒绝 |
-| `src/runtime/WanglibRuntime.wang` | 切片运行时粘合 | 候选安装：兼容检查→代际递增→仅白名单方法绑定；旧帧按代际解析；跨边界引用走 HandleTable；对象堆 API（AllocObject/ObjectGet/ObjectSet/ObjectCount/ObjectIsValid）；`GcCollect` 栈图根→HandleTable mark→存活句柄值/裸 ref 作为对象根→对象字段传递闭包→HandleTable+ObjectHeap 双 sweep；`GcCollectAot` 直接按 WHM1 方法栈图回收；`NativeEntry/BindNativeEntry`；`InstallAotMetadata` 解码 WHM1 并自动声明/绑定 MethodTable 槽（ToInterpreter→IMPL_INTERPRETED，DirectNative/ToNative→IMPL_NATIVE，保留代际并拒绝代际回退） |
+| `src/runtime/WanglibRuntime.wang` | 切片运行时粘合 | 候选安装：兼容检查→代际递增→仅白名单方法绑定，保留每代代码单元（`codes`）供旧帧解释执行；旧帧按代际解析；跨边界引用走 HandleTable；对象堆 API（AllocObject/ObjectGet/ObjectSet/ObjectCount/ObjectIsValid）；`GcCollect` 栈图根→HandleTable mark→存活句柄值/裸 ref 作为对象根→对象字段传递闭包→HandleTable+ObjectHeap 双 sweep；`GcCollectAot` 直接按 WHM1 方法栈图回收；`NativeEntry/BindNativeEntry` 首绑写入请求代际并保留历史回调；`DispatchResolved/InvokeAtGeneration` 统一解释槽/native 槽分派；`InstallAotMetadata` 解码 WHM1 并自动声明/绑定 MethodTable 槽（ToInterpreter→IMPL_INTERPRETED，DirectNative/ToNative→IMPL_NATIVE，保留代际并拒绝代际回退）；`ResolveAot/InvokeAot/InvokeAotAtGeneration/BindAotNativeEntry` 让 WHM1 自动入口可直接分派；`WanglibHotState` 增加 `HotCollect/HotCollectAot/HotInstallWithGc/HotInstallMetadata/HotShutdown/CloseRuntime` 生命周期接线与 GC 计数 |
 
 ### 已固化的参考向量（VM 实跑核对）
 
@@ -63,6 +63,8 @@ packages/wanglib/src/ObjectHeap.wang
 packages/wanglib/src/AotEntry.wang
 packages/wanglib/src/Sample.wang
 packages/wanglib/examples/RoundTrip.wang
+packages/wanglib/examples/WyAbiProbe.wang
+tests/fixtures/wanglib-e2e/wyabi_probe.whm
 src/runtime/WanglibRuntime.wang
 tests/WanglibContainer.test.wang
 tests/WanglibMeta.test.wang
@@ -79,7 +81,7 @@ docs/wanglib.md
 
 运行时合流（`src/runtime/WanglibRuntime.wang`）：
 - `InstallCandidate` 在任何代际状态变更前先跑 `verifier.VerifyWithMaps`，校验失败即拒绝并保留旧代数与旧镜像；成功后把当前镜像存入 `current`。
-- `Invoke(rt, handle, args)`：native 槽经 `NativeEntry.Call(args)` 分派；解释槽交解释器执行并注入运行时对象堆；`ActiveGeneration / BoundCount / LastError / HasCurrent` 显式状态查询；`GcCollect(rt, map, pc, frame_words)` 以栈图根同时回收 HandleTable 与 ObjectHeap（含字段传递引用），`GcCollectAot(rt, aot_handle, pc, frame_words)` 直接查 WSM1 栈图；`InstallAotMetadata(rt, whm_bytes)` 自动绑定 WyABI 入口。
+- `Invoke(rt, handle, args)`：镜像导出句柄经当前 MethodTable 槽解析后分派（尊重 native rebind），MethodTable 槽句柄直接分派；native 槽经精确代际的 `NativeEntry.Call(args)` 分派，解释槽按该代际保留的代码单元交解释器执行并注入运行时对象堆；`InvokeAtGeneration` 供旧帧解析旧代际；`ActiveGeneration / BoundCount / LastError / HasCurrent` 显式状态查询；`GcCollect(rt, map, pc, frame_words)` 以栈图根同时回收 HandleTable 与 ObjectHeap（含字段传递引用），`GcCollectAot(rt, aot_handle, pc, frame_words)` 直接查 WSM1 栈图；`InstallAotMetadata(rt, whm_bytes)` 自动绑定 WyABI 入口；`ResolveAot/InvokeAot/InvokeAotAtGeneration` 按 WHM1 自动入口分派，`BindAotNativeEntry` 给自动绑定的 native 槽接宿主回调；`HotCollect/HotCollectAot/HotInstallWithGc/HotInstallMetadata/HotShutdown` 完成热更生命周期 GC/卸载接线（accept 后按其栈图回收，reject 不改堆与 GC 计数，shutdown 释放堆/句柄/代码/native/AOT 元数据）。
 
 未改动任何既有文件；`AGENTS.md`、`tools/**`、`ci/**`、`src/platform`、
 `src/runtime/HotReload.wang`、`src/runtime/Threading.wang`、`packages/shader2d`、
@@ -107,7 +109,7 @@ wang test tests/WanglibVerify.test.wang --strict --quiet
 wang test tests/WanglibInterp.test.wang --strict --quiet
   → result: 18 passed, 0 skipped, 0 failed, 18 total
 wang test tests/WanglibObjectAot.test.wang --strict --quiet
-  → result: 4 passed, 0 skipped, 0 failed, 4 total
+  → result: 7 passed, 0 skipped, 0 failed, 7 total
 wang test tests/WanglibRuntimeExec.test.wang --strict --quiet
   → result: 4 passed, 0 skipped, 0 failed, 4 total
 wang test tests/WanglibRuntimeGc.test.wang --strict --quiet
@@ -116,7 +118,7 @@ wang test tests/WanglibE2e.test.wang --strict --quiet
   → result: 3 passed, 0 skipped, 0 failed, 3 total
 ```
 
-合计 87 passed / 0 failed（VM 与 `--native` 均 87/0，0 unsupported）。新增覆盖：位运算 And/Or（含负数补码）、WrapI64 全宽度/I32 Wrap/Trunc/Widen、Mod/Ne/Le/Gt/GeI32、Neg/IncI32 边界回绕、i32 除零与 min/-1 溢出、对象 NewObj/SetField/GetField/IsNull、空引用/缺字段错误、Throw 从本地 callee 与 NativeHost 传播（thrown+exception）、校验器新 op 合法与类型/赋值边界拒绝、WHM1 真实格式解码/损坏拒绝、AOT 元数据自动绑定 MethodTable（含 ToInterpreter 与 ToNative、代际保留与回归拒绝）、AOT 栈图驱动 HandleTable+ObjectHeap 双 GC（含字段传递闭包与对象槽复用）、Runtime.Invoke 对象堆闭环。另用纯 Wang 解码器实跑解码 `build/aot-cli/blackengine.whm`（真实 build-bin 产物）通过。
+合计 90 passed / 0 failed（VM 与 `--native` 均 90/0，0 unsupported）。新增覆盖：位运算 And/Or（含负数补码）、WrapI64 全宽度/I32 Wrap/Trunc/Widen、Mod/Ne/Le/Gt/GeI32、Neg/IncI32 边界回绕、i32 除零与 min/-1 溢出、对象 NewObj/SetField/GetField/IsNull、空引用/缺字段错误、Throw 从本地 callee 与 NativeHost 传播（thrown+exception）、校验器新 op 合法与类型/赋值边界拒绝、WHM1 真实格式解码/损坏拒绝、AOT 元数据自动绑定 MethodTable（含 ToInterpreter 与 ToNative、代际保留与回归拒绝）、AOT 栈图驱动 HandleTable+ObjectHeap 双 GC（含字段传递闭包与对象槽复用）、Runtime.Invoke 对象堆闭环、WHM1 自动入口直接分派（ToInterpreter 解释执行 + ToNative 未绑回调显式失败 + `BindAotNativeEntry` 绑定后调用 + 未知句柄拒绝）、真实 Cranelift WHM 夹具自动安装/解析/重复代际拒绝、热更生命周期 GC（accept 后回收、reject 不动堆与计数、AOT 栈图 GC、shutdown 释放堆/句柄/代码/AOT 元数据）、旧代际 native 回调解析。另用纯 Wang 解码器实跑解码 `build/aot-cli/blackengine.whm`（真实 build-bin 产物）通过。
 v1 魔数拒绝、坏魔数拒绝、栈图数不符拒绝；镜像确定性编码、字段往返、字段名/
 偏移导致布局哈希变化、篡改布局哈希拒绝、ABI 不符拒绝、export 缺失拒绝、
 owner 缺失拒绝；FNV 参考向量、首绑/重复绑/代际回退/旧代际解析、HandleTable
@@ -163,7 +165,7 @@ wang test tests/WanglibVerify.test.wang --native --strict --quiet
 wang test tests/WanglibInterp.test.wang --native --strict --quiet
   → native: 18 passed, 0 failed, 0 unsupported
 wang test tests/WanglibObjectAot.test.wang --native --strict --quiet
-  → native: 4 passed, 0 failed, 0 unsupported
+  → native: 7 passed, 0 failed, 0 unsupported
 wang test tests/WanglibRuntimeExec.test.wang --native --strict --quiet
   → native: 4 passed, 0 failed, 0 unsupported
 wang test tests/WanglibRuntimeGc.test.wang --native --strict --quiet
@@ -172,7 +174,7 @@ wang test tests/WanglibE2e.test.wang --native --strict --quiet
   → native: 3 passed, 0 failed, 0 unsupported
 ```
 
-全部 11 个 `Wanglib*.test.wang` native 合计 87 passed / 0 failed / 0 unsupported；旧摘要路径阻塞已在当前 release 编译器消除。
+全部 11 个 `Wanglib*.test.wang` native 合计 90 passed / 0 failed / 0 unsupported；旧摘要路径阻塞已在当前 release 编译器消除。
 
 ### 4.3 AOT（Cranelift native，`--no-plugins`）
 
@@ -193,6 +195,7 @@ tamper: rejected
 install gen1: generation=1 bound=1
 install gen2: generation=2 bound=1
 resolve old frame: generation=1
+lifecycle: gc_runs=1 shutdown=stopped
 bitwise: ok
 object heap: type=5 field=42 live=1
 throw: propagated exception=77
@@ -206,7 +209,7 @@ AOT 可执行文件约 0.20 MB，同时产出 `blackengine-wanglib.whm`（WHM1 +
 
 1. **解释执行器（WBC 0..52 已全覆盖）**：`Interpreter.wang` 已覆盖全部 53 个 opcode（含 ObjectHost 对象操作、位运算、Wrap/Trunc/Widen、i32 扩展算术、Throw 异常 `thrown+exception` 跨栈传播）。限制：`ExecResult` 异常仅单一 int64 值，不含堆栈轨迹；i64 Add/Sub/Mul 仍按 Wang 64 位语义回绕而不抛溢出（i32 溢出检查已加）；解释器不做运行时类型检查，依赖 Verifier 先行校验。
 2. **WBC 校验器（全 opcode + 类型格）**：`Verifier.wang` 已做结构/边界 + 路径敏感不动点寄存器类型格（I32/I64/F64/Ref/ANY、汇合冲突拒绝、CallLocal 签名核对）+ 确定赋值（AND 汇合）+ 栈图窗口一致性。限制：Wang 切片没有 native 签名表，CallNative 结果与 GetField 结果记 ANY；不跟踪运行时对象类型/字段类型。
-3. **WyABI 自动入口（WHM1 解码 + MethodTable 自动绑定已落地）**：`AotEntry.wang` 解码真实 `wang build-bin` 产出的 WHM1/WYA1/WSM1；`InstallAotMetadata(rt, bytes)` 自动声明并绑定 MethodTable 槽（ToInterpreter→解释器槽，DirectNative/ToNative→native 槽与 entry offset/native entry，保留代际、拒绝代际回退），WSM1 栈图可直接驱动 `GcCollectAot`。限制：纯 Wang 代码不能直接调用原始 native 代码地址，native 槽实际调用仍经宿主 `BindNativeEntry` 注册的 `NativeEntry` 句柄分派；未把 `.whm` 自动装载进 CLI/Player 启动流程。
+3. **WyABI 自动入口（WHM1 解码 + 自动绑定 + 自动分派已落地）**：`AotEntry.wang` 解码真实 `wang build-bin` 产出的 WHM1/WYA1/WSM1；`InstallAotMetadata(rt, bytes)` 自动声明并绑定 MethodTable 槽（ToInterpreter→解释器槽，DirectNative/ToNative→native 槽与 entry offset/native entry，保留代际、拒绝代际回退），WSM1 栈图可直接驱动 `GcCollectAot`；`ResolveAot/InvokeAot/InvokeAotAtGeneration` 按 WHM1 自动入口直接分派，`BindAotNativeEntry` 为自动绑定的 native 槽接入精确代际的宿主 `NativeEntry` 回调。真实 Cranelift 产物夹具 `tests/fixtures/wanglib-e2e/wyabi_probe.whm`（`packages/wanglib/examples/WyAbiProbe.wang` 经 `wang build-bin --backend native --no-plugins` 生成，373 B，WHM1/WYA1 3 entries + WSM1）已由 `WanglibObjectAot` 自动安装并全部 `ResolveAot` 通过。限制：纯 Wang 代码不能直接调用原始 native 代码地址，DirectNative/ToNative 的实际执行仍需宿主注册 `NativeEntry`；未把 `.whm` 自动装载进 CLI/Player 启动流程。
 4. **CLI 生产链路（wanglib/2 唯一默认）**：`wang build-lib --format 2` 可从 Wang 源码
    工程产出 `WANGLIB\x02` 容器；`tools/build-wanglib.ps1` 是统一包装，**只支持
    format 2**：默认 `-Format 2`，始终显式传 `--format 2`，`-Format 1` 被参数校验拒绝，
@@ -222,7 +225,7 @@ AOT 可执行文件约 0.20 MB，同时产出 `blackengine-wanglib.whm`（WHM1 +
    - **native 摘要路径（已复跑通过）**：新版 release 编译器下
      `wang test tests/WanglibE2e.test.wang --native --strict --quiet` 实跑
      3 passed / 0 failed / 0 unsupported；全部 11 个 `Wanglib*.test.wang`
-     native 合计 87/0，VM 同样 87/0。
+     native 合计 90/0，VM 同样 90/0。
 5. **跨镜像 ImportRequirement 解析**：镜像可声明 import 需求，但没有在多个
    已加载镜像间做名字/签名解析与链接。
 6. **TypeRef 嵌套**：Array / FixedArray 的内层 TypeRef 只记录标签，内层载荷
@@ -232,13 +235,18 @@ AOT 可执行文件约 0.20 MB，同时产出 `blackengine-wanglib.whm`（WHM1 +
 8. **F64 常量池位模式（解释器/校验器已接，其它消费方未接）**：池条目存 u64
    bits；解释器用 Math.Float64FromBits/ToBits 做 f64 算术，校验器把 tag=1 常量
    记为 REG_F64；其它工具/解码消费方仍把池值视为原始 i64 bits。
-9. **栈图根扫描与引擎 GC 接线（对象堆已接）**：
+9. **栈图根扫描与引擎 GC/对象堆生命周期接线（已接切片运行时）**：
    `WanglibRuntime.GcCollect(rt, map, pc, frame_words)` 把栈图根接到
    HandleTable mark/sweep，同时将根值与存活句柄值作为 ObjectHeap 根、
    对已标记对象字段做保守传递闭包后双 sweep；`GcCollectAot` 直接按 WSM1
-   方法栈图执行。对象堆为纯 Wang `ObjectHeap.wang`（packed ref 代际防 ABA、
-   SetField 缺字段追加、槽复用），字段引用追踪因无类型表而保守（字段值命中
-   存活对象 ref 即标记）；尚未与引擎 C#/外部宿主对象或原生分配器共享堆。
+   方法栈图执行。`WanglibHotState` 已接线 `HotCollect`/`HotCollectAot`/
+   `HotInstallWithGc`（接受热更后按新镜像栈图回收，拒绝不动堆与计数）/
+   `HotInstallMetadata`/`HotShutdown`（清空堆/句柄/代码/native/AOT 元数据）；
+   对象堆为纯 Wang `ObjectHeap.wang`（packed ref 代际防 ABA、SetField 缺字段
+   追加、槽复用）。限制：字段引用追踪因无类型表而保守（字段值命中存活对象
+   ref 即标记）；尚未与引擎 C#/外部宿主对象或原生分配器共享堆，也没有分代/
+   增量或后台 GC；每代代码单元与旧 native 回调随代际保留、尚无按帧退出显式
+   回收代际的 API。
 
 ## 6. 已知限制
 

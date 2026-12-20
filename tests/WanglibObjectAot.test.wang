@@ -8,6 +8,8 @@ import "../packages/wanglib/src/CodeUnit.wang" as codeunit;
 import "../packages/wanglib/src/StackMap.wang" as stackmap;
 import "../packages/wanglib/src/Wire.wang" as wire;
 import "../packages/wanglib/src/Sample.wang" as sample;
+import "../packages/wanglib/src/Interpreter.wang" as interpreter;
+import fs;
 
 @Version("1")
 
@@ -104,10 +106,28 @@ fn BuildWhm() -> List<int64> {
     return w.bytes;
 }
 
+class AddHundred implements rt.NativeEntry {
+    fn Call(args: List<int64>) -> interpreter.ExecResult {
+        return new interpreter.ExecResult { ok: true, error: "", value: args.Get(0) + 100, halted: false, steps: 0, thrown: false, exception: 0 };
+    }
+}
+
 fn Args(v: int64) -> List<int64> {
     var a: List<int64> = List.New();
     a.Push(v);
     return a;
+}
+
+fn LoadWhm(path: string) -> List<int64> {
+    let hex = fs.read_bytes(path);
+    let raw = Crypto.HexDecodeBytes(hex);
+    var out: List<int64> = List.New();
+    var i: int64 = 0;
+    while (i < raw.Len()) {
+        out.Push(raw[i] % 256);
+        i += 1;
+    }
+    return out;
 }
 
 @Test
@@ -250,4 +270,164 @@ fn RuntimeInvokeUsesObjectHeapAllocSetGet() {
     Assert(e.ok);
     AssertEq(e.value, 21);
     AssertEq(rt.ObjectCount(r), 1);
+}
+
+@Test
+fn AotAutoEntryDispatchesInterpreterAndBoundNative() {
+    let r = rt.NewRuntime();
+    let st = rt.HotStateNew();
+    // Install a real code unit; extend it to method slot 4 which echoes arg0.
+    let lib = sample.BuildSample(1, "hp", 0);
+    var m: int64 = 0;
+    while (m < 4) {
+        var echo: List<codeunit.Instruction> = List.New();
+        echo.Push(codeunit.Insn(codeunit.OP_RET, 0, 1, 0, 0));
+        var params: List<int64> = List.New();
+        params.Push(codeunit.REG_I64);
+        lib.code.methods.Push(new codeunit.MethodCode {
+            params: params, ret: codeunit.REG_I64, num_regs: 2, code: echo, pool: List.New(),
+        });
+        lib.stackmaps.Push(stackmap.NewStackMap());
+        m += 1;
+    }
+    Assert(rt.InstallCandidate(r, lib).ok);
+    let mres = rt.HotInstallMetadata(st, r, BuildWhm());
+    Assert(mres.ok);
+    AssertEq(st.aot_install_count, 1);
+    AssertEq(st.last_status, "aot-ok");
+
+    // WHM1 handle 5 -> ToInterpreter method 4 (auto-bound, no manual callback).
+    let r5 = rt.ResolveAot(r, 5);
+    Assert(r5.ok);
+    AssertEq(r5.impl_kind, mt.IMPL_INTERPRETED);
+    AssertEq(r5.method, 4);
+    let ires = rt.InvokeAot(r, 5, Args(41));
+    Assert(ires.ok);
+    AssertEq(ires.value, 41);
+
+    // WHM1 handle 6 -> ToNative generation 2; unbound fails explicitly, then
+    // BindAotNativeEntry supplies the host callback at the metadata generation.
+    let before = rt.InvokeAot(r, 6, Args(5));
+    Assert(!before.ok);
+    Assert(before.error.Len() > 0);
+    let bound = rt.BindAotNativeEntry(r, 6, new AddHundred { });
+    Assert(bound.ok);
+    AssertEq(bound.generation, 2);
+    let nres = rt.InvokeAot(r, 6, Args(5));
+    Assert(nres.ok);
+    AssertEq(nres.value, 105);
+
+    // Unknown AOT handle is rejected.
+    Assert(!rt.InvokeAot(r, 999, Args(0)).ok);
+    rt.HotShutdown(st, r);
+    AssertEq(rt.AotEntryCount(r), 0);
+}
+
+@Test
+fn HotLifecycleCollectsOnAcceptAndShutdownReleasesHeap() {
+    let st = rt.HotStateNew();
+    let r = rt.NewRuntime();
+    let root = rt.AllocObject(r, 1);
+    let dead = rt.AllocObject(r, 2);
+    Assert(root.ok);
+    Assert(dead.ok);
+    let hroot = rt.PutHandle(r, root.value, 1);
+    let hdead = rt.PutHandle(r, dead.value, 1);
+    AssertEq(rt.ObjectCount(r), 2);
+    AssertEq(rt.HandleCount(r), 2);
+
+    var map = stackmap.NewStackMap();
+    var slots: List<stackmap.Slot> = List.New();
+    slots.Push(stackmap.SlotRef(hroot));
+    slots.Push(stackmap.SlotDead());
+    map.safepoints.Push(new stackmap.Safepoint { pc: 0, slots: slots });
+    var frame: List<int64> = List.New();
+    frame.Push(hroot);
+    frame.Push(0);
+
+    let gen1 = sample.EncodeSample(1, "hp", 0);
+    let ok1 = rt.HotInstallWithGc(st, r, gen1.bytes, map, 0, frame);
+    Assert(ok1.ok);
+    AssertEq(st.reload_count, 1);
+    AssertEq(st.gc_runs, 1);
+    AssertEq(st.gc_freed_handles, 1);
+    AssertEq(st.gc_freed_objects, 1);
+    AssertEq(rt.ObjectCount(r), 1);
+    AssertEq(rt.HandleCount(r), 1);
+    Assert(rt.ObjectIsValid(r, root.value));
+    Assert(!rt.ObjectIsValid(r, dead.value));
+
+    let gen2 = sample.EncodeSample(2, "hp", 0);
+    let ok2 = rt.HotInstallWithGc(st, r, gen2.bytes, map, 0, frame);
+    Assert(ok2.ok);
+    AssertEq(st.active_version, "gen-2");
+    AssertEq(st.gc_runs, 2);
+
+    // Accepted metadata install, then AOT stack-map GC through the hot state.
+    Assert(rt.HotInstallMetadata(st, r, BuildWhm()).ok);
+    let dead2 = rt.AllocObject(r, 3);
+    let hdead2 = rt.PutHandle(r, dead2.value, 1);
+    var aot_frame: List<int64> = List.New();
+    aot_frame.Push(0);
+    aot_frame.Push(hroot);
+    aot_frame.Push(0);
+    aot_frame.Push(0);
+    AssertEq(rt.HotCollectAot(st, r, 5, 4, aot_frame), 1);
+    AssertEq(st.gc_runs, 3);
+    AssertEq(st.gc_freed_handles, 2);
+    AssertEq(st.gc_freed_objects, 2);
+    AssertEq(rt.HotCollectAot(st, r, 999, 0, aot_frame), -1);
+    AssertEq(st.gc_runs, 3);
+
+    // Rejected install leaves heap and GC counters untouched.
+    var empty: List<int64> = List.New();
+    let bad = rt.HotInstallWithGc(st, r, empty, map, 0, frame);
+    Assert(!bad.ok);
+    AssertEq(st.reject_count, 1);
+    AssertEq(st.gc_runs, 3);
+    AssertEq(rt.ObjectCount(r), 1);
+
+    rt.HotShutdown(st, r);
+    AssertEq(st.last_status, "stopped");
+    AssertEq(st.active_version, "");
+    AssertEq(rt.ObjectCount(r), 0);
+    AssertEq(rt.HandleCount(r), 0);
+    AssertEq(rt.ActiveGeneration(r), 0);
+    Assert(!rt.HasCurrent(r));
+    AssertEq(rt.AotStackMapCount(r), 0);
+}
+
+@Test
+fn RealCraneliftWhmAutoInstallsAndResolves() {
+    // Produced by: wang build-bin packages/wanglib/examples/WyAbiProbe.wang
+    //              --backend native --no-plugins -o build/aot-probe
+    let bytes = LoadWhm("tests/fixtures/wanglib-e2e/wyabi_probe.whm");
+    let meta = aot.DecodeHybrid(bytes);
+    Assert(meta.ok);
+    AssertEq(meta.entries.Len(), 3);
+    Assert(meta.stackmaps.Len() >= 1);
+
+    let st = rt.HotStateNew();
+    let r = rt.NewRuntime();
+    let res = rt.HotInstallMetadata(st, r, bytes);
+    Assert(res.ok);
+    AssertEq(res.entries, 3);
+    AssertEq(res.bound, 3);
+    AssertEq(st.aot_install_count, 1);
+    AssertEq(rt.AotEntryCount(r), 3);
+
+    var i: int64 = 0;
+    while (i < meta.entries.Len()) {
+        let e = meta.entries.Get(i as int32);
+        let slot = rt.ResolveAot(r, e.handle);
+        Assert(slot.ok);
+        Assert(slot.impl_kind != mt.IMPL_UNRESOLVED);
+        Assert(slot.generation > 0);
+        i += 1;
+    }
+    // Reinstall of the same metadata generation is rejected and keeps slots.
+    let again = rt.HotInstallMetadata(st, r, bytes);
+    Assert(!again.ok);
+    AssertEq(st.reject_count, 1);
+    AssertEq(st.aot_install_count, 1);
 }
