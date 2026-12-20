@@ -137,6 +137,21 @@ Assert-TiledInspectSummary $tiledRun.runOutput
 $badTiled = Invoke-Cross @{ Entry = 'src/tools/TiledInspect.wang'; OutDir = 'build/cross-linux/tiled-inspect'; NoBuild = $true; Run = $true; AllowRunFailure = $true; RunArgs = @($txFx.BadTiled) }
 Assert-True ($badTiled.runExitCode -ne 0 -and $badTiled.runOutput -match 'Invalid Tiled map') "Linux bad Tiled map accepted: $($badTiled | ConvertTo-Json -Compress)"
 
+. (Join-Path $PSScriptRoot 'save-fixtures.ps1')
+$svFx = New-SaveCodecFixture $root
+$svEnc = Invoke-Cross @{ Entry = 'src/tools/SaveCodec.wang'; OutDir = 'build/cross-linux/save-codec'; Run = $true; RunArgs = @('encrypt', $svFx.Key, $svFx.Input, $svFx.Sealed) }
+Assert-True ($svEnc.ok -and $svEnc.runExitCode -eq 0) "Linux SaveCodec encrypt failed: $($svEnc | ConvertTo-Json -Compress)"
+$svSealedBytes = (Get-Item -LiteralPath (Join-Path $root $svFx.Sealed)).Length
+$svSealedSha = (Get-FileHash -LiteralPath (Join-Path $root $svFx.Sealed) -Algorithm SHA256).Hash.ToLowerInvariant()
+Assert-SaveCodecSummary $svEnc.runOutput 'encrypt' $svSealedBytes $svSealedSha
+$svDec = Invoke-Cross @{ Entry = 'src/tools/SaveCodec.wang'; OutDir = 'build/cross-linux/save-codec'; NoBuild = $true; Run = $true; RunArgs = @('decrypt', $svFx.Key, $svFx.Sealed, $svFx.Decoded) }
+Assert-True ($svDec.ok -and $svDec.runExitCode -eq 0) "Linux SaveCodec decrypt failed: $($svDec | ConvertTo-Json -Compress)"
+Assert-SaveCodecSummary $svDec.runOutput 'decrypt' $svFx.InputBytes $svFx.InputSha
+if ((Get-FileHash -LiteralPath (Join-Path $root $svFx.Decoded) -Algorithm SHA256).Hash.ToLowerInvariant() -cne $svFx.InputSha) { throw 'Linux save roundtrip digest mismatch' }
+$svBad = Invoke-Cross @{ Entry = 'src/tools/SaveCodec.wang'; OutDir = 'build/cross-linux/save-codec'; NoBuild = $true; Run = $true; AllowRunFailure = $true; RunArgs = @('decrypt', $svFx.WrongKey, $svFx.Sealed, $svFx.BadOut) }
+Assert-True ($svBad.runExitCode -ne 0 -and $svBad.runOutput -match 'authentication failed') "Linux wrong save key accepted: $($svBad | ConvertTo-Json -Compress)"
+if (Test-Path -LiteralPath (Join-Path $root $svFx.BadOut)) { throw 'Linux wrong save key wrote output' }
+
 . (Join-Path $PSScriptRoot 'checkconfig-fixtures.ps1')
 $ccFx = New-CheckConfigFixture $root
 $ccRun = Invoke-Cross @{ Entry = 'src/tools/CheckConfig.wang'; OutDir = 'build/cross-linux/check-config'; WorkingDir = $ccFx.Dir; Run = $true }
@@ -188,4 +203,6 @@ Assert-True (!(Test-Path -LiteralPath (Join-Path $root $lzFx.BadOutRel))) 'Linux
     lz4InputSha256 = $lzFx.InputSha256
     objExeBytes = $objRun.exeBytes
     tiledExeBytes = $tiledRun.exeBytes
+    saveCodecExeBytes = $svEnc.exeBytes
+    saveSealedBytes = $svSealedBytes
 } | ConvertTo-Json -Compress
