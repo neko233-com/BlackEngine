@@ -55,7 +55,28 @@ Wang 的 `Yaml.Parse` 在解释器里是完整 serde_yaml，但 AOT 运行时只
 | 同 Doc 双跑字节一致 | done | 同上 |
 | 空实体表 `entities: []` | done | 同上 |
 | 解释器 / native AOT 同结果 | done | `wang test tests\SceneYaml.test.wang --native` 4/4 |
-| 编辑器 UI 接入 YAML 存读 | planned | 编辑器仍走行格式 |
+| 编辑器 UI 接入 YAML 存读 | done | `tests/EditorYaml.test.wang` 5/5，VM 与 `--native` 双模式全过；`EditorSave`/`EditorLoad` 按扩展名分派，`EditorLoadText` 按内容分派 |
+
+### 编辑器接入规则
+
+编辑器层（`src/editor/Editor.wang`）不直接选序列化器，统一走
+`SceneIoYaml.wang` 的分派 API：
+
+- **按扩展名**：`.yaml` / `.yml`（大小写不敏感，如 `SCENE.YAML`）写 YAML；
+  其它扩展名（`.scene` 等）仍写默认行格式。
+- **按内容**：`EditorLoadText` 面对无文件名的内存文本时，跳过空行与 `#`
+  注释，首个非注释行以 `version:` 开头或含 `:` 即判为 YAML，否则走行格式。
+- 写出口径不变：`EditorSave` 返回字符数，YAML 输出仍由写侧固定 schema
+  拼装，保持确定性。
+
+边界与未覆盖项：
+
+- 行格式记录的名字若手工带了 `:`，内容检测会把它当成 YAML；写侧从不产出
+  这种名字，仅影响手改的历史文件。
+- YAML 读侧只接受写侧产出的子集（见上一节），不解析任意通用 YAML。
+- `StudioStorage`（Workspace 偏好/存档严格校验）仍只认行格式，本车道未改；
+  它经 `EditorLoadText` 加载，但上游 `ParseScene` 先拒绝 YAML。
+- 性能尚未做正式 benchmark。
 
 ### 性能
 
