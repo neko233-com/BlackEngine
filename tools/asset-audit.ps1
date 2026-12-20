@@ -143,7 +143,8 @@ if($Action -eq 'stage'){
     $parent=Split-Path $dest
     Assert-AuditRoot $parent
     Assert-AuditName ([IO.Path]::GetFileName($dest))
-    if([IO.Path]::Exists($dest) -or $dest.StartsWith("$root\",[StringComparison]::OrdinalIgnoreCase)){throw 'Expected a new output outside the project'}
+    $rootPrefix=$root+[IO.Path]::DirectorySeparatorChar
+    if([IO.Path]::Exists($dest) -or $dest.StartsWith($rootPrefix,[StringComparison]::OrdinalIgnoreCase)){throw 'Expected a new output outside the project'}
     $tmp=[IO.Directory]::CreateDirectory("$parent/.be-audit-$([guid]::NewGuid().ToString('N'))").FullName
     $marker=Join-Path $tmp '.be-audit-stage'
     [IO.File]::WriteAllText($marker,'pending')

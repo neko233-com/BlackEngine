@@ -134,11 +134,13 @@ try{
     $alias=New-Item -ItemType HardLink -Path "$work/alias.png" -Target "$game/$texture"
     try { Assert-AuditRejection hardlink $check 'linked|hard link' }
     finally { Remove-Item -LiteralPath $alias.FullName }
-    $junction=New-Item -ItemType Junction -Path "$game/assets/alias" -Target "$game/assets/sp"
+    $aliasDir="$game/assets/alias"
+    if ($IsWindows) { $null=New-Item -ItemType Junction -Path $aliasDir -Target "$game/assets/sp" }
+    else { [void][IO.Directory]::CreateSymbolicLink($aliasDir,"$game/assets/sp") }
     try {
         Set-TestProfile @() @('assets/alias')
         Assert-AuditRejection junction $check 'linked'
-    } finally { [IO.Directory]::Delete($junction.FullName,$false) }
+    } finally { [IO.Directory]::Delete($aliasDir,$false) }
     foreach($path in $originals.Keys){
         if((Get-TestDigest "$game/$path") -cne $originals[$path]){throw "Modified project input: $path"}
     }
