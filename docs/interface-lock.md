@@ -588,7 +588,8 @@ pub fn hex_to_bytes(hex: string) -> List<int64>
 pub fn f32_at(bytes: List<int64>, off: int64) -> float64
 pub fn u16_at(bytes: List<int64>, off: int64) -> int64
 pub fn u32_at(bytes: List<int64>, off: int64) -> int64
-pub fn gltf_load(json_text: string, bin_hex: string) -> scene.Mesh   // first mesh, first primitive
+pub fn gltf_load(json_text: string, bin_hex: string) -> scene.Mesh   // first mesh, first primitive, sparse accessors supported
+pub fn gltf_load_glb(glb_hex: string) -> scene.Mesh                 // GLB 2.0 container -> first mesh
 ```
 
 `v/vn/vt`, `f` with `v`, `v/vt`, `v//vn`, `v/vt/vn`, negative indices, polygon fan triangulation, merged objects, `(v,vt,vn)` vertex dedup.

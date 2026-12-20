@@ -139,48 +139,111 @@ fn ElemStride(root: json, a: json) -> int64 {
     return packed;
 }
 
-// Reads a VECn of floats into out (n = 2 or 3).
+// Reads a VECn of floats into out (n = 2 or 3), applying sparse substitution.
+fn ApplySparseFloats(root: json, bin: List<int64>, a: json, n: int64, out: List<float64>, start: int64) {
+    let sp = Json.Get(a, "sparse");
+    let count = I64Or(sp, "count", 0);
+    if (count <= 0) { return; }
+    let si = Json.Get(sp, "indices");
+    let sv = Json.Get(sp, "values");
+    let ibv_i = I64Or(si, "bufferView", -1);
+    let vbv_i = I64Or(sv, "bufferView", -1);
+    if (ibv_i < 0 || vbv_i < 0) { return; }
+    let ibv = BufferView(root, ibv_i);
+    let vbv = BufferView(root, vbv_i);
+    let io = I64Or(ibv, "byteOffset", 0) + I64Or(si, "byteOffset", 0);
+    let vo = I64Or(vbv, "byteOffset", 0) + I64Or(sv, "byteOffset", 0);
+    let icomp = I64Or(si, "componentType", 5123);
+    let iw = CompSize(icomp);
+    let acc_count = I64Or(a, "count", 0);
+    var k: int64 = 0;
+    while (k < count) {
+        let idx = ReadScalar(bin, io + k * iw, icomp);
+        if (idx >= 0 && idx < acc_count) {
+            var c: int64 = 0;
+            while (c < n) {
+                out.Set((start + idx * n + c) as int32, F32At(bin, vo + (k * n + c) * 4));
+                c += 1;
+            }
+        }
+        k += 1;
+    }
+}
+
 fn ReadFloats(root: json, bin: List<int64>, acc_i: int64, n: int64, out: List<float64>) {
     let a = Accessor(root, acc_i);
     let base = BaseOffset(root, a);
-    if (base < 0) {
-        return;
-    }
     let stride = ElemStride(root, a);
     let count = I64Or(a, "count", 0);
+    let start = out.Len() as int64;
     var i: int64 = 0;
     while (i < count) {
-        var off = base + i * stride;
         var k: int64 = 0;
         while (k < n) {
-            out.Push(F32At(bin, off));
-            off += 4;
+            var v = 0.0;
+            if (base >= 0) { v = F32At(bin, base + i * stride + k * 4); }
+            out.Push(v);
             k += 1;
         }
         i += 1;
+    }
+    if (Json.Has(a, "sparse")) {
+        ApplySparseFloats(root, bin, a, n, out, start);
+    }
+}
+
+fn ReadScalar(bin: List<int64>, off: int64, comp: int64) -> int64 {
+    if (comp == 5125) { return U32At(bin, off); }
+    if (comp == 5123) { return U16At(bin, off); }
+    return ByteAt(bin, off);
+}
+
+fn ApplySparseIndices(root: json, bin: List<int64>, a: json, out: List<int64>, start: int64) {
+    let sp = Json.Get(a, "sparse");
+    let count = I64Or(sp, "count", 0);
+    if (count <= 0) { return; }
+    let si = Json.Get(sp, "indices");
+    let sv = Json.Get(sp, "values");
+    let ibv_i = I64Or(si, "bufferView", -1);
+    let vbv_i = I64Or(sv, "bufferView", -1);
+    if (ibv_i < 0 || vbv_i < 0) { return; }
+    let ibv = BufferView(root, ibv_i);
+    let vbv = BufferView(root, vbv_i);
+    let io = I64Or(ibv, "byteOffset", 0) + I64Or(si, "byteOffset", 0);
+    let vo = I64Or(vbv, "byteOffset", 0) + I64Or(sv, "byteOffset", 0);
+    let icomp = I64Or(si, "componentType", 5123);
+    let iw = CompSize(icomp);
+    let comp = I64Or(a, "componentType", 5123);
+    let vw = CompSize(comp);
+    let acc_count = I64Or(a, "count", 0);
+    var k: int64 = 0;
+    while (k < count) {
+        let idx = ReadScalar(bin, io + k * iw, icomp);
+        if (idx >= 0 && idx < acc_count) {
+            out.Set((start + idx) as int32, ReadScalar(bin, vo + k * vw, comp));
+        }
+        k += 1;
     }
 }
 
 fn ReadIndices(root: json, bin: List<int64>, acc_i: int64, out: List<int64>) {
     let a = Accessor(root, acc_i);
     let base = BaseOffset(root, a);
-    if (base < 0) {
-        return;
-    }
     let comp = I64Or(a, "componentType", 5123);
     let stride = ElemStride(root, a);
     let count = I64Or(a, "count", 0);
+    let start = out.Len() as int64;
     var i: int64 = 0;
     while (i < count) {
-        let off = base + i * stride;
-        if (comp == 5125) {
-            out.Push(U32At(bin, off));
-        } else if (comp == 5123) {
-            out.Push(U16At(bin, off));
+        if (base >= 0) {
+            out.Push(ReadScalar(bin, base + i * stride, comp));
         } else {
-            out.Push(ByteAt(bin, off));
+            out.Push(0);
         }
         i += 1;
+    }
+    if (Json.Has(a, "sparse")) {
+        ApplySparseIndices(root, bin, a, out, start);
     }
 }
 
@@ -210,4 +273,31 @@ pub fn GltfLoad(json_text: string, bin_hex: string) -> scene.Mesh {
         }
     }
     return m;
+}
+
+fn EmptyGltf() -> scene.Mesh {
+    let o = Json.Object();
+    Json.Put(o, "meshes", Json.Array());
+    return GltfLoad(Json.Stringify(o), "");
+}
+
+pub fn GltfLoadGlb(glb_hex: string) -> scene.Mesh {
+    let total = glb_hex.Len() / 2;
+    if (total < 20) { return EmptyGltf(); }
+    let head = HexToBytes(glb_hex.Substr(0, 40));
+    let json_len = U32At(head, 12);
+    let pos = 20 + json_len;
+    if (U32At(head, 0) != 1179937895 || U32At(head, 4) != 2 || U32At(head, 16) != 1313821514 || json_len <= 0 || pos > total) {
+        return EmptyGltf();
+    }
+    let json_text = Crypto.HexDecodeBytes(glb_hex.Substr(40, (json_len * 2) as int32)).AsString();
+    var bin_hex = "";
+    if (pos + 8 <= total) {
+        let ch = HexToBytes(glb_hex.Substr((pos * 2) as int32, 16));
+        let bin_len = U32At(ch, 0);
+        if (U32At(ch, 4) == 5130562 && pos + 8 + bin_len <= total) {
+            bin_hex = glb_hex.Substr(((pos + 8) * 2) as int32, (bin_len * 2) as int32);
+        }
+    }
+    return GltfLoad(json_text, bin_hex);
 }
