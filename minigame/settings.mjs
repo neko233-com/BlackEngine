@@ -245,7 +245,7 @@ export function normalizeRemote(value) {
   if (value === undefined || value === null) return null;
   if (!plain(value) || !Object.keys(value).length) throw Error('Invalid remote setting');
   for (const key of Object.keys(value)) {
-    if (!['baseUrl', 'cache', 'assets'].includes(key)) throw Error('Unknown remote setting: ' + key);
+    if (!['baseUrl', 'cache', 'assets', 'manifest'].includes(key)) throw Error('Unknown remote setting: ' + key);
   }
   if (!own(value, 'baseUrl') || typeof value.baseUrl !== 'string' || value.baseUrl.length < 9 || value.baseUrl.length > 512)
     throw Error('Invalid remote.baseUrl');
@@ -257,10 +257,14 @@ export function normalizeRemote(value) {
     throw Error('remote.baseUrl must be an https URL (or loopback http for local dev) without query or fragment');
   const baseUrl = value.baseUrl.replace(/\/+$/, '');
   if (!/^https?:\/\/[^/]+(?:\/[A-Za-z0-9._~-]+)*$/.test(baseUrl)) throw Error('Invalid remote.baseUrl path');
-  const out = {baseUrl, cache: true, assets: [...REMOTE_ASSETS]};
+  const out = {baseUrl, cache: true, assets: [...REMOTE_ASSETS], manifest: true};
   if (own(value, 'cache')) {
     if (typeof value.cache !== 'boolean') throw Error('Invalid remote.cache');
     out.cache = value.cache;
+  }
+  if (own(value, 'manifest')) {
+    if (typeof value.manifest !== 'boolean') throw Error('Invalid remote.manifest');
+    out.manifest = value.manifest;
   }
   if (own(value, 'assets')) {
     if (!Array.isArray(value.assets) || value.assets.length < 1 || value.assets.length > REMOTE_ASSETS.length)

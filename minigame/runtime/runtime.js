@@ -1,6 +1,7 @@
 'use strict';
 const {createRenderer,fit}=require('./webgpu.js');
 const {validatePost}=require('./post.js');
+const {sha256Hex,toBytes}=require('./sha256.js');
 
 // The package entry supplies wx or tt and a ready, local Wang module.
 // No browser globals, downloaded code, hidden canvas or synthetic gameplay.
@@ -13,32 +14,97 @@ function isRemote(path) {
 }
 function validateRemote(remote) {
   if (remote===undefined || remote===null) return null;
-  if (typeof remote!=='object' || Array.isArray(remote) || Object.keys(remote).length!==3 ||
+  const keys=remote && typeof remote==='object' && !Array.isArray(remote) ? Object.keys(remote) : [];
+  if (keys.length<3 || keys.length>4 || !keys.every(k=>k==='baseUrl'||k==='cache'||k==='assets'||k==='manifest') ||
       typeof remote.baseUrl!=='string' ||
       !(/^https:\/\/[^/]+(?:\/[A-Za-z0-9._~-]+)*$/.test(remote.baseUrl) ||
         /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?(?:\/[A-Za-z0-9._~-]+)*$/.test(remote.baseUrl)) ||
       typeof remote.cache!=='boolean' || !Array.isArray(remote.assets) || remote.assets.length<1 ||
       remote.assets.length>3 || !remote.assets.every(a=>a==='atlas'||a==='audio'||a==='hd') ||
-      new Set(remote.assets).size!==remote.assets.length)
+      new Set(remote.assets).size!==remote.assets.length ||
+      (remote.manifest!==undefined && typeof remote.manifest!=='boolean'))
     throw Error('Invalid remote configuration');
   return remote;
 }
+function utf8Decode(bytes) {
+  if (typeof TextDecoder==='function') return new TextDecoder('utf-8').decode(bytes);
+  let out='';
+  for (let i=0;i<bytes.length;i++) out+=String.fromCharCode(bytes[i]);
+  return out;
+}
+function parseRemoteManifest(text) {
+  let data;
+  try { data=JSON.parse(text); } catch (error) { throw Error('Invalid remote manifest JSON'); }
+  if (!data || data.format!=='be.remote-manifest/1' || typeof data.version!=='string' ||
+      !/^[0-9a-f]{64}$/.test(data.version) || !data.files || typeof data.files!=='object' || Array.isArray(data.files))
+    throw Error('Invalid remote manifest');
+  const files={};
+  for (const [name,entry] of Object.entries(data.files)) {
+    if (!name || name.startsWith('/') || name.includes('\\') || name.split('/').includes('..') ||
+        !entry || typeof entry!=='object' || !Number.isInteger(entry.size) || entry.size<0 ||
+        typeof entry.sha256!=='string' || !/^[0-9a-f]{64}$/.test(entry.sha256))
+      throw Error('Invalid remote manifest entry: '+name);
+    files[name]={size:entry.size,sha256:entry.sha256};
+  }
+  return {format:data.format, version:data.version, files};
+}
 function createRemote(api,remote) {
   const pending=new Map();
-  let downloads=0,errors=0;
+  let downloads=0,errors=0,cacheHits=0,updated=0,manifestOffline=false;
+  let manifest=null,manifestTask=null;
+  const manifestEnabled=!!(remote && remote.manifest);
   const userData=api.env && typeof api.env.USER_DATA_PATH==='string' ? api.env.USER_DATA_PATH : '';
   function cachePath(path) {
     if (!userData) return null;
     return userData+'/be_remote_'+path.slice(7).replace(/[^A-Za-z0-9._-]/g,'_');
   }
+  function fsManager() {
+    return typeof api.getFileSystemManager==='function' ? api.getFileSystemManager() : null;
+  }
   function exists(path) {
-    if (!path || typeof api.getFileSystemManager!=='function') return false;
-    const fs=api.getFileSystemManager();
+    if (!path) return false;
+    const fs=fsManager();
     if (!fs || typeof fs.accessSync!=='function') return false;
     try { fs.accessSync(path); return true; } catch (error) { return false; }
   }
-  function download(path) {
-    const url=remote.baseUrl+'/'+path.slice(7);
+  function readFileBytes(path) {
+    return new Promise((resolve,reject)=>{
+      const fs=fsManager();
+      if (!fs) { reject(Error('File system unavailable: '+path)); return; }
+      if (typeof fs.readFileSync==='function') {
+        try { resolve(toBytes(fs.readFileSync(path))); return; } catch (error) {}
+      }
+      if (typeof fs.readFile==='function') {
+        let called=false;
+        try {
+          fs.readFile({
+            filePath:path,
+            success(res){
+              if (called) return; called=true;
+              try { resolve(toBytes(res && res.data)); } catch (error) { reject(error); }
+            },
+            fail(error){ if (called) return; called=true; reject(error); }
+          });
+        } catch (error) { reject(error); }
+        return;
+      }
+      reject(Error('File reading unavailable: '+path));
+    });
+  }
+  function persist(temp,dest) {
+    if (!dest) return temp;
+    const fs=fsManager();
+    if (!fs || typeof fs.copyFileSync!=='function') return temp;
+    try {
+      if (exists(dest) && typeof fs.unlinkSync==='function') { try { fs.unlinkSync(dest); } catch (error) {} }
+      fs.copyFileSync(temp,dest);
+      if (exists(dest)) return dest;
+    } catch (error) {}
+    return temp;
+  }
+  function download(rel,query,soft) {
+    const path='remote/'+rel;
+    const url=remote.baseUrl+'/'+rel+(query||'');
     return new Promise((resolve,reject)=>{
       let attempts=0,settled=false;
       function attempt() {
@@ -48,7 +114,7 @@ function createRemote(api,remote) {
           if (considered() || settled) return;
           called=true;
           if (attempts<2) { attempt(); return; }
-          settled=true; errors++;
+          settled=true; if (!soft) errors++;
           reject(Error('Cannot download '+path+': '+String(error&&(error.errMsg||error.message||error)||'failed')));
         };
         const considered=()=>called;
@@ -60,7 +126,7 @@ function createRemote(api,remote) {
               called=true;
               if (!res || (res.statusCode!==undefined && res.statusCode!==200) || typeof res.tempFilePath!=='string' || !res.tempFilePath) {
                 if (attempts<2) { attempt(); return; }
-                settled=true; errors++;
+                settled=true; if (!soft) errors++;
                 reject(Error('Cannot download '+path+': HTTP '+String(res&&res.statusCode)));
                 return;
               }
@@ -74,27 +140,92 @@ function createRemote(api,remote) {
       attempt();
     });
   }
+  async function ensureManifest() {
+    if (manifest) return manifest;
+    if (manifestTask) return manifestTask;
+    manifestTask=(async()=>{
+      const dest=remote.cache ? cachePath('remote/manifest.json') : null;
+      let fetchError=null,temp=null;
+      try { temp=await download('manifest.json','',true); } catch (error) { fetchError=error; }
+      if (temp!==null) {
+        try {
+          const bytes=await readFileBytes(temp);
+          const parsed=parseRemoteManifest(utf8Decode(bytes));
+          persist(temp,dest);
+          manifest=parsed;
+          return parsed;
+        } catch (error) { fetchError=error; }
+      }
+      if (dest && exists(dest)) {
+        try {
+          const bytes=await readFileBytes(dest);
+          const parsed=parseRemoteManifest(utf8Decode(bytes));
+          manifest=parsed;
+          manifestOffline=true;
+          return parsed;
+        } catch (error) { if (!fetchError) fetchError=error; }
+      }
+      throw fetchError || Error('Cannot download remote/manifest.json');
+    })().catch(error=>{ manifestTask=null; throw error; });
+    return manifestTask;
+  }
+  async function cachedMatches(dest,entry) {
+    if (!exists(dest)) return false;
+    try {
+      const bytes=await readFileBytes(dest);
+      return bytes.length===entry.size && sha256Hex(bytes)===entry.sha256;
+    } catch (error) { return false; }
+  }
+  async function downloadVerified(rel,entry) {
+    let lastError=null;
+    for (let attempt=0;attempt<2;attempt++) {
+      let temp;
+      try { temp=await download(rel,'?v='+entry.sha256.slice(0,12)); } catch (error) { throw error; }
+      try {
+        const bytes=await readFileBytes(temp);
+        if (bytes.length!==entry.size) { lastError=Error('Remote size mismatch: '+rel); continue; }
+        if (sha256Hex(bytes)!==entry.sha256) { lastError=Error('Remote checksum mismatch: '+rel); continue; }
+        return temp;
+      } catch (error) { lastError=Error('Cannot verify remote asset '+rel+': '+String(error&&error.message||error)); }
+    }
+    errors++;
+    throw lastError;
+  }
+  async function materializeManifest(path,m) {
+    const rel=path.slice(7);
+    const entry=m.files[rel];
+    if (!entry) throw Error('Remote manifest missing '+rel);
+    const dest=remote.cache ? cachePath(path) : null;
+    const hadCache=!!(dest && exists(dest));
+    if (hadCache) {
+      if (await cachedMatches(dest,entry)) { cacheHits++; return dest; }
+    }
+    const temp=await downloadVerified(rel,entry);
+    if (!dest) return temp;
+    const saved=persist(temp,dest);
+    if (hadCache) updated++;
+    return saved;
+  }
+  function materializeLegacy(path) {
+    const dest=remote.cache ? cachePath(path) : null;
+    if (dest && exists(dest)) return Promise.resolve(dest);
+    return download(path.slice(7),'').then(temp=>dest ? persist(temp,dest) : temp);
+  }
   function materialize(path) {
     if (!isRemote(path)) return Promise.resolve(path);
     if (!remote) return Promise.reject(Error('Remote asset without remote configuration: '+path));
     if (typeof api.downloadFile!=='function') return Promise.reject(Error('Mini-game downloadFile unavailable'));
     if (pending.has(path)) return pending.get(path);
-    const dest=remote.cache ? cachePath(path) : null;
-    if (dest && exists(dest)) return Promise.resolve(dest);
-    const task=download(path).then(temp=>{
-      if (!dest) return temp;
-      try {
-        const fs=typeof api.getFileSystemManager==='function' ? api.getFileSystemManager() : null;
-        if (fs && typeof fs.copyFileSync==='function') {
-          try { fs.copyFileSync(temp,dest); if (exists(dest)) return dest; } catch (error) {}
-        }
-      } catch (error) {}
-      return temp;
-    }).then(value=>{ pending.delete(path); return value; },error=>{ pending.delete(path); throw error; });
+    const task=(manifestEnabled ? ensureManifest().then(m=>materializeManifest(path,m)) : materializeLegacy(path))
+      .then(value=>{ pending.delete(path); return value; },error=>{ pending.delete(path); throw error; });
     pending.set(path,task);
     return task;
   }
-  return {materialize,stats(){return {downloads,errors};}};
+  function stats() {
+    if (!manifestEnabled) return {downloads,errors};
+    return {downloads,errors,manifestVersion:manifest?manifest.version:null,manifestOffline,cacheHits,updated};
+  }
+  return {materialize,stats};
 }
 function loadImage(api,path,width,height,label) {
   return new Promise((resolve,reject)=>{

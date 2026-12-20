@@ -273,6 +273,7 @@ test('remote CDN assets move out of package budget and publish upload files', ()
     assert(summary.bytes < 1024 * 1024);
     assert.equal(existsSync(join(fixture.out, 'remote', 'assets', 'sprites.png')), true);
     assert.equal(existsSync(join(fixture.out, 'remote', 'assets', 'sprites.bin')), true);
+    assert.equal(existsSync(join(fixture.out, 'remote', 'manifest.json')), true);
     assert.equal(existsSync(join(fixture.out, 'indep', 'game.js')), true);
     assert.equal(existsSync(join(fixture.out, 'indep', 'assets', 'sprites.png')), false);
     assert.equal(existsSync(join(fixture.out, 'indep', 'assets', 'main.scene.json')), true);
@@ -285,7 +286,7 @@ test('remote CDN assets move out of package budget and publish upload files', ()
     assert.equal(config.atlas, 'remote/assets/sprites.png');
     assert.equal(config.atlasBytes, 'remote/assets/sprites.bin');
     assert.deepEqual(config.remote, {
-      baseUrl: 'https://cdn.example.com/game', cache: true, assets: ['atlas', 'audio', 'hd']
+      baseUrl: 'https://cdn.example.com/game', cache: true, assets: ['atlas', 'audio', 'hd'], manifest: true
     });
     assert.equal(config.subpackages, undefined);
     const indep = readFileSync(join(fixture.out, 'indep', 'game.js'), 'utf8');
@@ -302,9 +303,19 @@ test('remote CDN assets move out of package budget and publish upload files', ()
     // Remote staging files must match the local atlas pair.
     const remote = join(fixture.out, 'remote', 'assets', 'sprites.bin');
     const bin = readFileSync(remote);
+    const originalBin = Buffer.from(bin);
     bin[0] ^= 0xff;
     writeFileSync(remote, bin);
     assert.throws(() => inspect(fixture.out, 'wechat'), /RGBA atlas mismatch/);
+    writeFileSync(remote, bin.subarray(0,1)); // now mismatch manifest size/hash (atlas also fails)
+    const manifestPath=join(fixture.out,'remote','manifest.json');
+    const originalManifest=readFileSync(manifestPath);
+    const manifest=JSON.parse(originalManifest.toString('utf8'));
+    manifest.version='0'.repeat(64);
+    writeFileSync(manifestPath,JSON.stringify(manifest));
+    writeFileSync(remote,originalBin);
+    assert.throws(() => inspect(fixture.out, 'wechat'), /Remote manifest does not match/);
+    writeFileSync(manifestPath,originalManifest);
   } finally {
     rmSync(fixture.root, {recursive: true, force: true});
   }
@@ -337,7 +348,7 @@ test('devServer forces loopback CDN base and disables remote cache', () => {
     const entry = readFileSync(join(fixture.out, 'game.js'), 'utf8');
     const config = JSON.parse(entry.match(/^const config=(.+);$/m)[1]);
     assert.deepEqual(config.remote, {
-      baseUrl: 'http://127.0.0.1:17901', cache: false, assets: ['atlas', 'audio', 'hd']
+      baseUrl: 'http://127.0.0.1:17901', cache: false, assets: ['atlas', 'audio', 'hd'], manifest: true
     });
     const indep = readFileSync(join(fixture.out, 'indep', 'game.js'), 'utf8');
     const indepConfig = JSON.parse(indep.match(/^const config=(.+);$/m)[1]);

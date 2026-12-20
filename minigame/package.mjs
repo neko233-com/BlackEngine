@@ -13,7 +13,7 @@ import postFX from './runtime/post.js';
 
 const budget = 16 * 1024 * 1024; // Engine policy, conservative raw size before IDE processing.
 const runtime = fileURLToPath(new URL('./runtime/', import.meta.url));
-const hosts = ['runtime.js', 'webgpu.js', 'post.js'];
+const hosts = ['runtime.js', 'sha256.js', 'webgpu.js', 'post.js'];
 const utf8 = new TextDecoder('utf-8', {fatal:true});
 function check(ok, message) {
   if (!ok) throw Error(message);
@@ -278,6 +278,23 @@ function walkFiles(dir) {
   return out.sort();
 }
 const json = obj=>JSON.stringify(obj,null,2)+'\n';
+// Deterministic manifest for remote assets. Keys are relative to remote/ and
+// sorted; version is the SHA-256 of all path/size/hash lines.
+export function buildRemoteManifest(files) {
+  const entries=[...files.entries()]
+    .filter(([path])=>isRemotePath(path) && path!=='remote/manifest.json')
+    .map(([path,data])=>[path.slice(7),Buffer.isBuffer(data)?data:Buffer.from(data)])
+    .sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0);
+  const out={};
+  const version=createHash('sha256');
+  for (const [rel,data] of entries) {
+    check(rel && !rel.startsWith('/') && !rel.includes('\\') && !rel.split('/').includes('..'),'Invalid remote file path: '+rel);
+    const sha256=createHash('sha256').update(data).digest('hex');
+    out[rel]={size:data.length,sha256};
+    version.update(rel+'\0'+data.length+'\0'+sha256+'\n');
+  }
+  return {format:'be.remote-manifest/1',version:version.digest('hex'),files:out};
+}
 const mib = bytes => (bytes/1048576).toFixed(2)+' MiB';
 
 // Check a pristine export before IDE import (the IDE may then add its own private files).
@@ -430,6 +447,28 @@ export function inspect(dir,platform) {
   const atlas=fromPng(load(config.atlas));
   check(atlas.readUInt32LE(4)===512 && atlas.readUInt32LE(8)===512,'Invalid atlas dimensions');
   check(load(config.atlasBytes).equals(atlas.subarray(12)),'RGBA atlas mismatch');
+  if (config.remote && remoteFiles.size>0) {
+    const manifestPath='remote/manifest.json';
+    expected.add(manifestPath);
+    const raw=load(manifestPath);
+    let manifest=null;
+    try { manifest=JSON.parse(utf8.decode(raw)); } catch (error) { check(false,'Invalid remote manifest JSON'); }
+    const localRemote=new Map();
+    for (const path of remoteFiles) {
+      const data=loaded.get(path);
+      check(data && data.length>0,'Missing remote asset for manifest: '+path);
+      localRemote.set(path,data);
+    }
+    const expectedManifest=buildRemoteManifest(localRemote);
+    const files=manifest && manifest.files;
+    check(manifest && manifest.format===expectedManifest.format && manifest.version===expectedManifest.version &&
+      files && typeof files==='object' && !Array.isArray(files) &&
+      Object.keys(files).length===Object.keys(expectedManifest.files).length &&
+      Object.keys(expectedManifest.files).every(name=>files[name] &&
+        files[name].size===expectedManifest.files[name].size &&
+        files[name].sha256===expectedManifest.files[name].sha256),
+      'Remote manifest does not match remote assets');
+  }
   const usedPackages=new Set();
   for (const path of expected) {
     const pkg=packageOf(path);
@@ -685,6 +724,9 @@ export function assemble(stage,dir) {
         {atlas:relocalize(config.atlas),atlasBytes:relocalize(config.atlasBytes)},null,remote);
       for (const entry of entries) if (!remoteKeys.has(entry.key)) add('indep/'+entry.path,entry.data);
       add('indep/game.js',Buffer.from(boot(platform,indConfig,{packages:[],gameplay:'gameplay.js'})));
+    }
+    if (config.remote && [...files.keys()].some(isRemotePath)) {
+      add('remote/manifest.json',Buffer.from(json(buildRemoteManifest(files))));
     }
     return files;
   }

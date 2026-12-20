@@ -4,12 +4,15 @@
 // 2) offline relaunch -> zero network requests, cached assets still render;
 // 3) offline launch with empty cache -> fails cleanly.
 import assert from 'node:assert/strict';
-import {existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, statSync} from 'node:fs';
+import {cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, statSync} from 'node:fs';
+import {crc32, deflateSync} from 'node:zlib';
 import {dirname, join, resolve} from 'node:path';
 import {createServer, get as httpGetRaw} from 'node:http';
 import {tmpdir} from 'node:os';
 import {platform} from './host.mjs';
 import runtime from '../runtime/runtime.js';
+import {sha256Hex} from '../runtime/sha256.js';
+import {buildRemoteManifest} from '../package.mjs';
 
 const MIME={'.png':'image/png','.jpg':'image/jpeg','.bin':'application/octet-stream','.wav':'audio/wav'};
 
@@ -145,13 +148,53 @@ function httpGet(url, timeout, onDone, onError) {
   return req;
 }
 
+function pngChunk(tag,data) {
+  const out=Buffer.alloc(12+data.length);
+  out.writeUInt32BE(data.length,0);
+  out.write(tag,4,'latin1');
+  data.copy(out,8);
+  out.writeUInt32BE(crc32(out.subarray(4,8+data.length))>>>0,8+data.length);
+  return out;
+}
+function solidPng(width,height,rgba) {
+  const ihdr=Buffer.alloc(13);
+  ihdr.writeUInt32BE(width,0); ihdr.writeUInt32BE(height,4);
+  ihdr[8]=8; ihdr[9]=6;
+  const rows=Buffer.alloc((1+width*4)*height);
+  for (let y=0;y<height;y++) {
+    const at=y*(1+width*4)+1;
+    for (let x=0;x<width;x++) {
+      rows[at+x*4]=rgba[0]; rows[at+x*4+1]=rgba[1]; rows[at+x*4+2]=rgba[2]; rows[at+x*4+3]=rgba[3];
+    }
+  }
+  return Buffer.concat([
+    Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]),
+    pngChunk('IHDR',ihdr), pngChunk('IDAT',deflateSync(rows)), pngChunk('IEND',Buffer.alloc(0))
+  ]);
+}
+function manifestFromDir(dir) {
+  const files=new Map();
+  function walk(sub) {
+    for (const name of readdirSync(join(dir,sub))) {
+      const rel=sub ? sub+'/'+name : name;
+      if (rel==='manifest.json') continue;
+      const full=join(dir,rel);
+      if (statSync(full).isDirectory()) walk(rel);
+      else files.set('remote/'+rel,readFileSync(full));
+    }
+  }
+  walk('');
+  return buildRemoteManifest(files);
+}
+
 export async function runHotUpdateAcceptance(exportDir) {
+  assert.equal(sha256Hex(new Uint8Array([97,98,99])),'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
   exportDir=resolve(exportDir);
   const config=configOf(exportDir);
   assert(config.remote,'export has no remote configuration');
   const remoteDir=join(exportDir,'remote');
   const root=mkdtempSync(join(tmpdir(),'be-hot-update-'));
-  let online,offline,cold;
+  let online,offline,hot,bad,cold;
   try {
     const requests=[];
     const failFirst=new Map([['assets/hd/0.png',1]]);
@@ -185,9 +228,47 @@ export async function runHotUpdateAcceptance(exportDir) {
     const second=offline.app.stats();
     assert.equal(second.remote.downloads,0);
     assert.equal(second.remote.errors,0);
-    assert.equal(requests.length,offlineRequestsStart);
+    assert(second.remote.manifestOffline===true);
+    const offlineRequests=requests.slice(offlineRequestsStart);
+    assert(offlineRequests.every(r=>r.path==='manifest.json'));
     assert(second.gpu.draws>=1);
     await offline.close();
+    // CDN hot update: publish a new HD image + manifest; the cached atlas stays
+    // intact (cache hit) while the changed HD layer is re-downloaded and verified.
+    const hotRemote=join(root,'remote-hot');
+    cpSync(remoteDir,hotRemote,{recursive:true});
+    const hdRel=config.hd.files[0].slice('remote/'.length);
+    writeFileSync(join(hotRemote,hdRel),solidPng(config.hd.width,config.hd.height,[200,32,48,255]));
+    writeFileSync(join(hotRemote,'manifest.json'),JSON.stringify(manifestFromDir(hotRemote),null,2)+'\n');
+    hot=await launch({
+      config,remoteDir:hotRemote,cacheDir:join(root,'cache-online'),tmpDir:join(root,'tmp-hot'),
+      offline:false,failFirst:new Map(),requestLog:requests
+    });
+    assert(!hot.error,'hot-update startup failed: '+hot.error);
+    hot.host.pump(0);
+    await flushUntil(()=>hot.app.stats().remote.updated>=1);
+    await new Promise(r=>setTimeout(r,20));
+    hot.host.pump(1);
+    const third=hot.app.stats();
+    assert.equal(third.remote.errors,0);
+    assert(third.remote.updated>=1);
+    assert(third.remote.cacheHits>=1);
+    assert.notEqual(third.remote.manifestVersion,first.remote.manifestVersion);
+    assert(third.gpu.draws>=1);
+    await hot.close();
+    // Tampered CDN file (manifest hash unchanged) must fail SHA-256 verification.
+    const badRemote=join(root,'remote-bad');
+    cpSync(remoteDir,badRemote,{recursive:true});
+    writeFileSync(join(badRemote,hdRel),solidPng(config.hd.width,config.hd.height,[8,9,10,255]));
+    bad=await launch({
+      config,remoteDir:badRemote,cacheDir:join(root,'cache-bad'),tmpDir:join(root,'tmp-bad'),
+      offline:false,failFirst:new Map(),requestLog:requests
+    });
+    assert(!bad.error,'tampered startup should reach frame loop: '+bad.error);
+    bad.host.pump(0);
+    await flushUntil(()=>/checksum mismatch/.test(bad.app.stats().failure));
+    assert.match(String(bad.app.stats().failure),/checksum mismatch/);
+    await bad.close();
     cold=await launch({
       config,remoteDir,cacheDir:join(root,'cache-cold'),tmpDir:join(root,'tmp-cold'),
       offline:true,failFirst,requestLog:requests
@@ -198,12 +279,13 @@ export async function runHotUpdateAcceptance(exportDir) {
     return {
       ok:true, format:'be.hotupdate.acceptance/1', exportDir,
       config:{atlas:config.atlas,atlasBytes:config.atlasBytes,hd:config.hd,remote:config.remote},
-      online:{downloads:first.remote.downloads,errors:first.remote.errors,draws:first.gpu.draws},
-      offline:{downloads:second.remote.downloads,errors:second.remote.errors,draws:second.gpu.draws},
-      coldError:String(cold.error),cached
+      online:{downloads:first.remote.downloads,errors:first.remote.errors,draws:first.gpu.draws,manifestVersion:first.remote.manifestVersion},
+      offline:{downloads:second.remote.downloads,errors:second.remote.errors,draws:second.gpu.draws,manifestOffline:second.remote.manifestOffline},
+      hot:{downloads:third.remote.downloads,errors:third.remote.errors,updated:third.remote.updated,cacheHits:third.remote.cacheHits,manifestVersion:third.remote.manifestVersion,draws:third.gpu.draws},
+      tamperedError:String(bad.app.stats().failure),coldError:String(cold.error),cached
     };
   } finally {
-    for (const session of [online,offline,cold]) {
+    for (const session of [online,offline,hot,bad,cold]) {
       if (session) await session.close().catch(()=>{});
     }
     rmSync(root,{recursive:true,force:true});

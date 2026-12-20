@@ -194,7 +194,7 @@ test('remote CDN and independent subpackage profiles validate and canonicalize',
     subpackages: {independent: true, loading: 'eager'}
   }}), 'wechat', base);
   assert.deepEqual(resolved.remote, {
-    baseUrl: 'https://cdn.example.com/game', cache: true, assets: ['atlas', 'hd']
+    baseUrl: 'https://cdn.example.com/game', cache: true, assets: ['atlas', 'hd'], manifest: true
   });
   assert.equal(resolved.subpackages.independent, true);
   assert.equal(resolved.subpackages.loading, 'eager');
@@ -215,6 +215,7 @@ test('remote CDN and independent subpackage profiles validate and canonicalize',
     {baseUrl: 'https://cdn.example.com/game', assets: []},
     {baseUrl: 'https://cdn.example.com/game', assets: ['atlas', 'atlas']},
     {baseUrl: 'https://cdn.example.com/game', assets: ['scene']},
+    {baseUrl: 'https://cdn.example.com/game', manifest: 'yes'},
     {baseUrl: 'https://cdn.example.com/game', extra: true}
   ]) {
     rejects(JSON.stringify({wechat: {remote}}), 'wechat', base, /remote/);
@@ -230,7 +231,7 @@ test('devServer switch and loopback HTTP remote base validate', () => {
     remote: {baseUrl: 'http://127.0.0.1:17890/'},
     devServer: {enabled: true, port: 17901}
   }}), 'wechat', base);
-  assert.deepEqual(local.remote, {baseUrl: 'http://127.0.0.1:17890', cache: true, assets: ['atlas', 'audio', 'hd']});
+  assert.deepEqual(local.remote, {baseUrl: 'http://127.0.0.1:17890', cache: true, assets: ['atlas', 'audio', 'hd'], manifest: true});
   assert.deepEqual(local.devServer, {enabled: true, port: 17901});
   assert.deepEqual(resolveProfile(JSON.stringify({wechat: {devServer: true}}), 'wechat', base).devServer, {enabled: true, port: 6570});
   assert.deepEqual(resolveProfile(JSON.stringify({wechat: {devServer: false}}), 'wechat', base).devServer, {enabled: false, port: 6570});

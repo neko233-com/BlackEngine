@@ -94,7 +94,15 @@ test('WeChat export with SmartPack plan passes online retry and offline cache ac
     assert(result.online.draws>=1);
     assert.equal(result.offline.downloads,0);
     assert.equal(result.offline.errors,0);
+    assert.equal(result.offline.manifestOffline,true);
     assert(result.offline.draws>=1);
+    assert(result.online.manifestVersion);
+    assert.notEqual(result.hot.manifestVersion,result.online.manifestVersion);
+    assert(result.hot.updated>=1);
+    assert(result.hot.cacheHits>=1);
+    assert.equal(result.hot.errors,0);
+    assert(result.hot.draws>=1);
+    assert.match(result.tamperedError,/checksum mismatch/);
     assert.match(result.coldError,/Cannot download/);
   } finally {
     rmSync(fixture.root,{recursive:true,force:true});
