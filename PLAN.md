@@ -168,4 +168,5 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 
 - `Invoke-BeBuildBin` 新增 `-ArtifactName` 支持非可执行产物缓存；`tools/demo-player/build.ps1` 改为固定 stage + 项目内 `.be-build-cache` 缓存 `game.obj`；`scripts/verify_runtime.ps1` 过期提示改为 `scripts/build.ps1`。当前全仓仅 `scripts/build-cache.ps1` 与 Kiri/cross 容器兼容脚本保留 `build-bin` 文本，宿主脚本全部走缓存。
 - 回归：`scripts/test-build-cache.ps1` 新增 `--mode app` 对象产物 miss→hit 断言，Linux/macOS 均通过（mac hit 51ms，Linux hit 117ms）；Mac `test-audio-monitor` / `test-asset-audit` 通过；Linux 两项亦通过（audit 16 rejections）。
+- Kiri/Windows 交叉验证（Docker/Kiri + MinGW + Wine，非原生 Windows 宿主）：临时下载 Linux x86_64 `wang` 到 `build/wang-linux-x64` 后，`tools/test-cross-windows.ps1 -Kiri /opt/homebrew/bin/kiri -WangLinux build/wang-linux-x64` 全绿（`ok:true`，main 0.4.0-preview.1、Aseprite/atlas/texture/glTF/CheckConfig/LZ4/OBJ/Tiled/SaveCodec 全部通过，EXIT 0）。该路径验证 Windows PE 编译与 Wine 运行行为，不覆盖原生 Windows PowerShell/路径/文件锁/ACL。
 - 下一步：Windows 原生宿主实跑（当前 Windows 环境无 PowerShell 执行通道）；`scripts/test.ps1` 的 `wang test --native` 缓存需上游编译器支持；Kiri/cross 容器脚本保留为可选兼容。
