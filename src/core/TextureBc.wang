@@ -14,6 +14,13 @@
 // Encoder: per-block per-channel bounding box, endpoints quantized to 565,
 // ordered so c0 >= c1 (opaque mode), then nearest-palette index per pixel.
 // Deterministic: same pixels -> same bytes, no clock, no randomness.
+//
+// RGBA surface (punchthrough / mode 3): the *Rgba variants encode blocks with
+// binary alpha. Pixels with alpha below the threshold are stored as index 3
+// in the transparent (c0 <= c1) 3-colour palette; opaque pixels keep the
+// existing bounding-box quality. A fully transparent block stores endpoints 0
+// and all index 3. DecodeBc1BlockRgba returns alpha 0 only for that index;
+// opaque mode (c0 > c1) index 3 is the fourth interpolated colour.
 
 import "Image.wang" as image;
 import "Bmath.wang" as bmath;
@@ -168,6 +175,159 @@ pub fn EncodeBlock(px: List<int64>) -> List<int64> {
     out.Push((bits / 256) % 256);
     out.Push((bits / 65536) % 256);
     out.Push((bits / 16777216) % 256);
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// RGBA punchthrough mode
+// ---------------------------------------------------------------------------
+
+// Default binary-alpha threshold: alpha < threshold marks a texel transparent.
+let BC1_ALPHA_THRESHOLD: int64 = 128;
+
+pub fn PackRgba(r: int64, g: int64, b: int64, a: int64) -> int64 {
+    var rr = r;
+    var gg = g;
+    var bb = b;
+    var aa = a;
+    if (rr < 0) { rr = 0; }
+    if (gg < 0) { gg = 0; }
+    if (bb < 0) { bb = 0; }
+    if (aa < 0) { aa = 0; }
+    if (rr > 255) { rr = 255; }
+    if (gg > 255) { gg = 255; }
+    if (bb > 255) { bb = 255; }
+    if (aa > 255) { aa = 255; }
+    return rr * 16777216 + gg * 65536 + bb * 256 + aa;
+}
+
+fn ColA(c: int64) -> int64 { return c % 256; }
+fn RgbaR(c: int64) -> int64 { return c / 16777216; }
+fn RgbaG(c: int64) -> int64 { return (c / 65536) % 256; }
+fn RgbaB(c: int64) -> int64 { return (c / 256) % 256; }
+
+// Nearest palette index among the opaque entries 0..2 (index 3 is the
+// transparent slot and must not win by RGB distance against black).
+fn NearestOpaque(pal: List<int64>, c: int64) -> int64 {
+    var best: int64 = 0;
+    var best_d = Dist2(pal.Get(0 as int32), c);
+    var i: int64 = 1;
+    while (i < 3) {
+        let d = Dist2(pal.Get(i as int32), c);
+        if (d < best_d) {
+            best_d = d;
+            best = i;
+        }
+        i += 1;
+    }
+    return best;
+}
+
+// 16 packed RGBA -> 8 bytes, explicit alpha threshold (alpha < threshold =
+// punchthrough transparent). Fully opaque blocks take the existing encoder
+// unchanged; a mixed or fully transparent block takes the c0 <= c1 palette.
+pub fn EncodeBc1BlockRgbaThreshold(px: List<int64>, threshold: int64) -> List<int64> {
+    var has_trans = false;
+    var opaque: int64 = 0;
+    var mnr: int64 = 255;
+    var mng: int64 = 255;
+    var mnb: int64 = 255;
+    var mxr: int64 = 0;
+    var mxg: int64 = 0;
+    var mxb: int64 = 0;
+    var i: int64 = 0;
+    while (i < 16) {
+        let c = px.Get(i as int32);
+        let a = ColA(c);
+        if (a < threshold) {
+            has_trans = true;
+        } else {
+            opaque += 1;
+            let r = RgbaR(c);
+            let g = RgbaG(c);
+            let b = RgbaB(c);
+            if (r < mnr) { mnr = r; }
+            if (g < mng) { mng = g; }
+            if (b < mnb) { mnb = b; }
+            if (r > mxr) { mxr = r; }
+            if (g > mxg) { mxg = g; }
+            if (b > mxb) { mxb = b; }
+        }
+        i += 1;
+    }
+    if (!has_trans) {
+        var rgb: List<int64> = List.New();
+        i = 0;
+        while (i < 16) {
+            let c = px.Get(i as int32);
+            rgb.Push(Pack3(RgbaR(c), RgbaG(c), RgbaB(c)));
+            i += 1;
+        }
+        return EncodeBlock(rgb);
+    }
+    var c0: int64 = 0;
+    var c1: int64 = 0;
+    if (opaque > 0) {
+        // Punchthrough requires c0 <= c1: min endpoint first, max endpoint
+        // second. Channel-wise bounds keep the packed 565 order consistent.
+        c0 = Rgb565(mnr, mng, mnb);
+        c1 = Rgb565(mxr, mxg, mxb);
+    }
+    let pal = BlockPalette(c0, c1);
+    var bits: int64 = 0;
+    var weight: int64 = 1;
+    i = 0;
+    while (i < 16) {
+        let c = px.Get(i as int32);
+        var idx: int64 = 3;
+        if (ColA(c) >= threshold) {
+            idx = NearestOpaque(pal, Pack3(RgbaR(c), RgbaG(c), RgbaB(c)));
+        }
+        bits += idx * weight;
+        weight *= 4;
+        i += 1;
+    }
+    var out: List<int64> = List.New();
+    out.Push(c0 % 256);
+    out.Push(c0 / 256);
+    out.Push(c1 % 256);
+    out.Push(c1 / 256);
+    out.Push(bits % 256);
+    out.Push((bits / 256) % 256);
+    out.Push((bits / 65536) % 256);
+    out.Push((bits / 16777216) % 256);
+    return out;
+}
+
+// 16 packed RGBA -> 8 bytes, default threshold BC1_ALPHA_THRESHOLD (128).
+pub fn EncodeBc1BlockRgba(px: List<int64>) -> List<int64> {
+    return EncodeBc1BlockRgbaThreshold(px, BC1_ALPHA_THRESHOLD);
+}
+
+// 8 bytes -> 16 packed RGBA. Index 3 in a c0 <= c1 punchthrough block decodes
+// to (0,0,0,0); every other entry keeps alpha 255. In opaque mode (c0 > c1)
+// index 3 is the fourth interpolated colour and stays opaque.
+pub fn DecodeBc1BlockRgba(bytes: List<int64>) -> List<int64> {
+    let c0 = bytes.Get(0 as int32) + bytes.Get(1 as int32) * 256;
+    let c1 = bytes.Get(2 as int32) + bytes.Get(3 as int32) * 256;
+    let bits = bytes.Get(4 as int32) + bytes.Get(5 as int32) * 256
+        + bytes.Get(6 as int32) * 65536 + bytes.Get(7 as int32) * 16777216;
+    let pal = BlockPalette(c0, c1);
+    let transparent_mode = c0 <= c1;
+    var out: List<int64> = List.New();
+    var weight: int64 = 1;
+    var i: int64 = 0;
+    while (i < 16) {
+        let idx = (bits / weight) % 4;
+        if (transparent_mode && idx == 3) {
+            out.Push(PackRgba(0, 0, 0, 0));
+        } else {
+            let rgb = pal.Get(idx as int32);
+            out.Push(PackRgba(ColR(rgb), ColG(rgb), ColB(rgb), 255));
+        }
+        weight *= 4;
+        i += 1;
+    }
     return out;
 }
 

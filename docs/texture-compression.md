@@ -21,6 +21,8 @@
 
 编码器：每块按通道包围盒取端点 → 量化到 565 → 排序保证 `c0 >= c1`（不透明模式）→ 逐像素最近调色板索引。确定性，无墙钟/随机。
 
+RGBA punchthrough（mode 3，二进制 alpha）：`EncodeBc1BlockRgba` / `EncodeBc1BlockRgbaThreshold` 输入 16 个 packed RGBA（`r*16777216+g*65536+b*256+a`）。alpha < 阈值（默认 `BC1_ALPHA_THRESHOLD = 128`，可显式传参）的 texel 存为索引 3，端点按不透明 texel 的通道包围盒取 565 并排成 `c0 <= c1` 三色调色板；不透明 texel 在索引 0..2 中取最近，不参与透明槽的 RGB 距离比较。全透明块端点 0、全索引 3。`DecodeBc1BlockRgba` 仅对透明模式（`c0 <= c1`）索引 3 输出 `(0,0,0,0)`，其余条目 alpha 255；不透明模式（`c0 > c1`）索引 3 是第四插值色，保持不透明。透明像素的 RGB 不做往返断言（契约上只要求 alpha==0）。
+
 ## 3. 已知向量（测试固定）
 
 | 输入 | 字节 | 解码 |
@@ -41,7 +43,11 @@
 - `assets/Texture.wang`: `tex_load_as(..., "bc7")` 可把 BC7 块装进 TextureStore；`tex_decode`/`tex_swap` 跟随条目格式。
 - `scene.Material.texture`: 材质携带纹理；`mat_solid` 为 `texture_none()`，`mat_textured(color, tex)` 显式挂纹理。
 - `render/Raster.wang`: 新增 `draw_triangle_textured`；u/v 从 `Mesh.uvs` 取、按 1/w 透视校正插值，片元阶段采样纹理替代 albedo，再乘光照亮度。原 `draw_triangle` / `draw_triangle_shadow` 签名不变（内部委托空纹理）。
-- 未做：mipmap、双线性、各向异性、GPU 采样器；每像素解码所在 BC1 块，正确优先。
+- 运行时 `Texture` 采样：最近邻 + repeat 环绕，只取 level 0；无双线性过滤、无 mip 级别选择，每像素解码所在压缩块，正确优先。
+- mip 链现状（两处已落地，均不在 `Texture` 运行时采样路径上）：
+  - `render/SpriteMips.wang`：图集精灵绑定期按足迹建 alpha 加权 box 降采样链到 1×1，`Choose` 按绘制尺寸选级别（`Billboard.wang` 接入）。
+  - `assets/TexturePack.wang`：离线 KTX 1.0 烹饪输出全 mip 链到 1×1， premultiplied alpha 加权降采样（全透明块保持 `(0,0,0,0)`）。
+- 未做：软件双线性 / 各向异性过滤；GPU 侧 mip 链与线性采样器（现有 Vulkan 采样器为 NEAREST、无 mips）。
 
 ## 6. BC7（mode 6）
 
@@ -114,18 +120,20 @@ pixel 15 -> (128,128,100) Wang -> (128,128,100)
 
 | 项 | 状态 | 证据 |
 |---|---|---|
-| BC1 编解码 + 已知块向量 | done | `tests/TextureBc.test.wang` 7/7 |
+| BC1 编解码 + 已知块向量 | done | `tests/TextureBc.test.wang` 13/13 |
 | 往返误差界 + 奇尺寸 + 确定性 | done | 同上 |
-| 纹理 asset 路径缓存 / 引用计数 / 换图 | done | `tests/TextureAsset.test.wang` 5/5 |
-| 解释器 + native AOT | done | 两个文件均 `--native` 通过 |
-| BC1 透明/alpha 编码 | partial | 解码支持索引 3 透明；编码器只出不透明模式 |
+| 纹理 asset 路径缓存 / 引用计数 / 换图 | done | `tests/TextureAsset.test.wang` 11/11 |
+| 解释器 + native AOT | done | 相关文件均 `--native` 通过 |
+| BC1 透明/alpha 编码（punchthrough mode 3） | done | `tests/TextureBc.test.wang` 13/13（全不透明/全透明/混合块、阈值边界、双色调 alpha 分类、双跑确定），解释器 + native；不透明块继续走原包围盒编码器不回退 |
 | BC7 mode 6 编解码（RGB + RGBA alpha） | done | `tests/TextureBc7.test.wang` 8/8（含 RGBA 参考向量、alpha 梯度），解释器 + native；已知 RGB 向量经 bc7decomp 与 GPU 硬件 BC7 解码器双重校验 |
-| BC7 alpha 纹理烹饪 + alpha 加权 mip | done | `tests/TexturePack.test.wang` 7/7，解释器 + native；`TexturePack` BC7 支持透明输入，ASTC/ETC2 仍拒绝非不透明 alpha |
+| BC7 / BC1 alpha 纹理烹饪 + alpha 加权 mip | done | `tests/TexturePack.test.wang` 10/10，解释器 + native；`TexturePack` BC7（连续 alpha）与 BC1（二进制 punchthrough）支持透明输入，ASTC/ETC2 仍拒绝非不透明 alpha |
 | BC7 其余模式 / ASTC | planned | 需官方位布局 + 外部校验器；本轮未做 |
 | ETC2 解码（全部 4 模式） | done | 与 detex 参考解码器 256 块逐像素一致；`texture_etc2` 4/4，解释器 + native |
 | ETC2 编码（individual/differential + 表搜索） | done | 渐变 MAE 6.62；编码块经 detex 解码 64/64 一致；`texture_etc2` 6/6，解释器 + native |
-| 软件光栅采样（UV 插值 + repeat，BC1/BC7） | done | `texture_sample` 3/3、`render_texture` 3/3（含 BC7 采样）、`texture_asset` 6/6，解释器 + native；`build/shots/texture-demo.png` 57788 B，PNG 签名有效 |
-| mipmap / 双线性 / GPU 采样器 | planned | 当前最近邻、每像素解码块 |
+| 软件光栅采样（UV 插值 + repeat，BC1/BC7） | done | `texture_sample` 7/7、`render_texture` 3/3（含 BC7 采样）、`texture_asset` 11/11，解释器 + native；`build/shots/texture-demo.png` 57788 B，PNG 签名有效 |
+| mipmap（图集绑定期 + 离线烹饪链） | partial | `SpriteMips` 绑定期 alpha 加权链、`TexturePack` 离线全链到 1×1 已落地；`Texture` 运行时采样仍只取 level 0 |
+| 软件双线性 / 各向异性 | planned | 当前软件路径最近邻，无过滤 |
+| GPU mip 链 / 线性采样器 | planned/blocked | 现有 Vulkan 采样器 NEAREST、无 mips；未接入 GPU 端 mip 选择与线性过滤 |
 
 ## 7. 边界
 
