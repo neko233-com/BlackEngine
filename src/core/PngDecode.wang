@@ -1,0 +1,214 @@
+// BlackEngine core — pure Wang 8-bit PNG fallback decoder.
+//
+// The builtin png_compressed.decode_rgba8 path handles color type 6 (RGBA)
+// with strict budgets. This module fills the gap for stdlib-unsupported
+// non-interlaced 8-bit PNGs: color types 0 (gray), 2 (RGB), 3 (palette),
+// 4 (gray+alpha), 6 (RGBA). It validates signature, chunk CRCs, IHDR fields,
+// zlib inflate, scanline filters (0..4) and output/work budgets.
+
+import "Png.wang" as png;
+import "Inflate.wang" as inflate;
+
+@Version("1")
+
+pub class PngDecResult {
+    ok: bool;
+    error: string;
+    w: int64;
+    h: int64;
+    rgba: List<int64>;
+}
+
+fn FailPngDec(msg: string) -> PngDecResult {
+    return new PngDecResult { ok: false, error: msg, w: 0, h: 0, rgba: List.New() };
+}
+
+fn U32BE(data: bytes, at: int64) -> int64 {
+    return (data[at as int32] as int64) * 16777216
+        + (data[(at + 1) as int32] as int64) * 65536
+        + (data[(at + 2) as int32] as int64) * 256
+        + (data[(at + 3) as int32] as int64);
+}
+
+fn Crc32(data: bytes, start: int64, len: int64) -> int64 {
+    var crc: int64 = 4294967295;
+    var i: int64 = 0;
+    while (i < len) {
+        crc = png.Xor32(crc, data[(start + i) as int32] as int64);
+        var k: int64 = 0;
+        while (k < 8) {
+            if (crc % 2 == 1) {
+                crc = png.Xor32(crc / 2, 3988292384);
+            } else {
+                crc = crc / 2;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    return png.Xor32(crc, 4294967295);
+}
+
+fn Paeth(a: int64, b: int64, c: int64) -> int64 {
+    let p = a + b - c;
+    let pa = Math.Iabs(p - a);
+    let pb = Math.Iabs(p - b);
+    let pc = Math.Iabs(p - c);
+    if (pa <= pb && pa <= pc) { return a; }
+    if (pb <= pc) { return b; }
+    return c;
+}
+
+pub fn Decode(data: bytes, max_output: int64, max_work: int64) -> PngDecResult {
+    let total = data.Len() as int64;
+    if (total < 8) { return FailPngDec("truncated"); }
+    let sig = [137, 80, 78, 71, 13, 10, 26, 10];
+    var si: int64 = 0;
+    while (si < 8) {
+        if ((data[si as int32] as int64) != sig.Get(si as int32)) {
+            return FailPngDec("bad_signature");
+        }
+        si += 1;
+    }
+    var w: int64 = 0;
+    var h: int64 = 0;
+    var depth: int64 = 0;
+    var ctype: int64 = -1;
+    var interlace: int64 = 0;
+    var saw_ihdr = false;
+    var saw_iend = false;
+    var idat: List<int64> = List.New();
+    var plte: List<int64> = List.New();
+    var pos: int64 = 8;
+    while (pos + 12 <= total) {
+        let len = U32BE(data, pos);
+        if (len < 0 || pos + 12 + len > total) { return FailPngDec("truncated"); }
+        let tp = pos + 4;
+        let dp = pos + 8;
+        let kind = (data[(tp + 0) as int32] as int64) * 16777216
+            + (data[(tp + 1) as int32] as int64) * 65536
+            + (data[(tp + 2) as int32] as int64) * 256
+            + (data[(tp + 3) as int32] as int64);
+        let stored = U32BE(data, dp + len);
+        let actual = Crc32(data, tp, 4 + len);
+        if (stored != actual) { return FailPngDec("checksum_mismatch"); }
+        if (kind == 1229472850) {
+            if (len != 13) { return FailPngDec("bad_ihdr"); }
+            w = U32BE(data, dp);
+            h = U32BE(data, dp + 4);
+            depth = data[(dp + 8) as int32] as int64;
+            ctype = data[(dp + 9) as int32] as int64;
+            let comp = data[(dp + 10) as int32] as int64;
+            let filt = data[(dp + 11) as int32] as int64;
+            interlace = data[(dp + 12) as int32] as int64;
+            if (comp != 0 || filt != 0) { return FailPngDec("unsupported_format"); }
+            if (depth != 8 || interlace != 0) { return FailPngDec("unsupported_format"); }
+            if (ctype != 0 && ctype != 2 && ctype != 3 && ctype != 4 && ctype != 6) {
+                return FailPngDec("unsupported_format");
+            }
+            saw_ihdr = true;
+        } else if (kind == 1347179589) {
+            var i: int64 = 0;
+            while (i < len) {
+                plte.Push(data[(dp + i) as int32] as int64);
+                i += 1;
+            }
+        } else if (kind == 1229209940) {
+            var i: int64 = 0;
+            while (i < len) {
+                idat.Push(data[(dp + i) as int32] as int64);
+                i += 1;
+            }
+        } else if (kind == 1229278788) {
+            saw_iend = true;
+            pos = pos + 12 + len;
+            break;
+        }
+        pos = pos + 12 + len;
+    }
+    if (!saw_ihdr || !saw_iend) { return FailPngDec("truncated"); }
+    if (w <= 0 || h <= 0 || w > 1048576 || h > 1048576) { return FailPngDec("invalid_dimensions"); }
+    if (idat.Len() == 0) { return FailPngDec("truncated"); }
+    var ch: int64 = 1;
+    if (ctype == 2) { ch = 3; }
+    else if (ctype == 3) { ch = 1; }
+    else if (ctype == 4) { ch = 2; }
+    else if (ctype == 6) { ch = 4; }
+    let stride = w * ch;
+    let raw_len = h * (stride + 1);
+    if (raw_len > 1073741824) { return FailPngDec("invalid_dimensions"); }
+    if (w * h * 4 > max_output) { return FailPngDec("output_limit"); }
+    if (max_work < raw_len) { return FailPngDec("work_limit"); }
+    let inf = inflate.ZlibDecompress(idat, raw_len + 1);
+    if (!inf.ok) { return FailPngDec("decode_error"); }
+    if (inf.data.Len() != raw_len as int32) { return FailPngDec("truncated"); }
+    // Unfilter into contiguous pixel bytes (no filter byte per row).
+    var pix: List<int64> = List.New();
+    var py: int64 = 0;
+    while (py < h) {
+        let rowAt = py * (stride + 1);
+        let ft = inf.data.Get(rowAt as int32);
+        if (ft < 0 || ft > 4) { return FailPngDec("bad_filter"); }
+        var px: int64 = 0;
+        while (px < stride) {
+            let x = inf.data.Get((rowAt + 1 + px) as int32);
+            var lft: int64 = 0;
+            if (px >= ch) { lft = pix.Get((py * stride + px - ch) as int32); }
+            var upv: int64 = 0;
+            if (py > 0) { upv = pix.Get((py * stride + px - stride) as int32); }
+            var ul: int64 = 0;
+            if (py > 0 && px >= ch) { ul = pix.Get((py * stride + px - stride - ch) as int32); }
+            var v = x;
+            if (ft == 1) { v = x + lft; }
+            else if (ft == 2) { v = x + upv; }
+            else if (ft == 3) { v = x + (lft + upv) / 2; }
+            else if (ft == 4) { v = x + Paeth(lft, upv, ul); }
+            pix.Push(v % 256);
+            px += 1;
+        }
+        py += 1;
+    }
+    var rgba: List<int64> = List.New();
+    let npix = w * h;
+    var i: int64 = 0;
+    while (i < npix) {
+        let base = i * ch;
+        if (ctype == 0) {
+            let g = pix.Get(base as int32);
+            rgba.Push(g); rgba.Push(g); rgba.Push(g); rgba.Push(255);
+        } else if (ctype == 2) {
+            rgba.Push(pix.Get(base as int32));
+            rgba.Push(pix.Get((base + 1) as int32));
+            rgba.Push(pix.Get((base + 2) as int32));
+            rgba.Push(255);
+        } else if (ctype == 3) {
+            let idx = pix.Get(base as int32);
+            if (idx * 3 + 2 >= plte.Len() as int64) { return FailPngDec("bad_palette"); }
+            rgba.Push(plte.Get((idx * 3) as int32));
+            rgba.Push(plte.Get((idx * 3 + 1) as int32));
+            rgba.Push(plte.Get((idx * 3 + 2) as int32));
+            rgba.Push(255);
+        } else if (ctype == 4) {
+            let g = pix.Get(base as int32);
+            rgba.Push(g); rgba.Push(g); rgba.Push(g);
+            rgba.Push(pix.Get((base + 1) as int32));
+        } else {
+            rgba.Push(pix.Get(base as int32));
+            rgba.Push(pix.Get((base + 1) as int32));
+            rgba.Push(pix.Get((base + 2) as int32));
+            rgba.Push(pix.Get((base + 3) as int32));
+        }
+        i += 1;
+    }
+    return new PngDecResult { ok: true, error: "", w: w, h: h, rgba: rgba };
+}
+
+// Minimal palette/gray/RGB/gray-alpha helper for `Png.wang` output validation.
+pub fn ColorTypeName(ctype: int64) -> string {
+    if (ctype == 0) { return "gray"; }
+    if (ctype == 2) { return "rgb"; }
+    if (ctype == 3) { return "palette"; }
+    if (ctype == 4) { return "gray_alpha"; }
+    if (ctype == 6) { return "rgba"; }
+    return "unknown";
+}
