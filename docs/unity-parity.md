@@ -28,7 +28,7 @@ Windows Studio 预览的功能状态见下表。运行时和其他平台以各�
 | Gizmo 拖拽 | `partial` | W/E/R 实时预览，手柄可锁定单轴。尚缺局部坐标系和多选 |
 | 拖拽赋引用 | `planned` | — |
 | 右键菜单 / 框选 / 多选 | `done` | 多选数据结构 + Scene 框选（replace/add/toggle/subtract）与 Workspace 接线；`Selection.test.wang` 7/7、`Marquee.test.wang` 5/5；右键菜单命令组在 Workspace 已接线 |
-| Prefab / 变体 | `planned` | — |
+| Prefab / 变体 | `partial` | `scene/Prefab.wang` 嵌套 Prefab（`NestedPrefab`/`PrefabFlatten`）、逐实例 override（position/rotation/scale/albedo/visible）、模板/实例/嵌套/热重载测试均落地；`runtime/HotReload.wang` 版本快照回滚；独立 `.prefab` 变体资产与编辑器 Prefab 面板 `planned` |
 | 场景视图烘焙光照 | `not-planned` | 无 GPU compute 通道前无意义 |
 | 编辑器扩展 API | `partial` | Wang 菜单、快捷键、Inspector 操作和可注册的窗口。Lighting 与 Material 共用输入和绘制通道。未兼容 Unity C# 插件 |
 
@@ -45,7 +45,7 @@ Windows Studio 预览的功能状态见下表。运行时和其他平台以各�
 | UI framework（Canvas/锚点/图集/合批/事件/虚拟列表） | `done` | 基础控件 200 个 640×360 整屏批次 = 1；虚拟列表 native AOT 实测：10 万/100 万驻留同为 20 行，640×360 P50 1.60 / P99 2.39 ms，`scroll_to_index` 三对齐落点 0 px，整屏批次仍 = 1；宿主 RSS 未测（引擎记账留存口径） |
 | Text / Text3D（点阵 + 排版） | `partial` | 内置 5×7 ASCII 32–126 点阵；`\n` 换行 / 最大宽度折行 / 左中右对齐 / 行距字距；Text3D billboard（面向相机）与固定朝向两模式，距离尺寸校正；同材质文本与其余 UI 合批，100 文本图元提交 1 次 draw call；SDF 矢量字形与真 GPU 实例化 `planned` |
 | 3D 模型导入（OBJ） | `partial` | `scene/obj_load_text`：v/vn/vt、四种 f 索引写法、负索引、扇形三角化、顶点去重；6 测试（解释器 + native）。glTF 基础网格已落地；FBX/骨骼 `planned` |
-| 骨骼动画 / 蒙皮 | `planned` | — |
+| 骨骼动画 / 蒙皮 | `partial` | `src/animation/Animator.wang` 已有 bone/property 轨道、固定点 pose 混合、clip/play 状态；蒙皮网格/骨骼层级求解/GPU 线性混合蒙皮 `planned` |
 | 粒子系统 | `partial` | CPU 模拟（重力/阻力/吸引子/平面碰撞/寿命与大小颜色曲线）+ SoA 零分配池 + 软件单批 billboard 提交；10 万粒子 640×360 native AOT P50 103.0 / P99 115.0 ms，池分配 0，draw call 1，160 B/粒子 ≈15.26 MB；另有 [VFX1 实例化绘制](player-particles.md)，D3D12 / WGL、Android GLES、WebGPU 世界与 Canvas，iOS Metal 仅导出待验，最多 4096 个；经典模拟器的 GPU compute 与实例化仍 `planned`，详见 `docs/particles.md` |
 | Shader（Wang Shader `*.wshader` → SPIR-V / WGSL / MSL） | `partial` | 口径定案：**不兼容 HLSL，重设计自有语言 Wang Shader**（替代品不是方言）；自研 `wsc`（纯 Wang，独立仓库 `wang-shader-compiler`），SPIR-V / WGSL / MSL 三发射器，**无 DXIL/DXC 发射器**。W1 前端（词法/语法/AST/语义/注解/std140/format）在跑；W2 IR+反射 JSON / W3 SPIR-V / W4 WGSL+MSL / W5 真 GPU 联调全部 `planned`；内建 shader 预览图 `planned`。详见 `docs/shader.md` |
 | 后处理（Bloom/AA/色调映射） | `partial` | CPU 软件链路：Reinhard tonemap、bloom、vignette、saturation、gamma（6 测试，解释器 + native）；`render/PostVolume.wang` 加整数定点 brightness/contrast/saturation/vignette/bloom + tonemap，7 项越界拒绝、scratch 复用、双跑 hash 稳定（10 测试双端），与 CPU 基线 avg_diff=0.1393/max_diff=1；FXAA/LUT/景深与 GPU volume 通道 `planned` |
