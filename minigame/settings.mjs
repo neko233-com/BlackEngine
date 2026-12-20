@@ -392,12 +392,22 @@ function defaultProfile() {
 }
 
 // Validate and canonicalize one platform section plus CLI overrides.
-export function resolveProfile(text, platform, defaults = {}) {
+export function resolveProfile(text, platform, defaults = {}, internal = {}) {
   if (!PLATFORMS.includes(platform)) throw Error('Unknown mini-game platform');
   const root = text.trim() ? parseStrictJson(text) : {};
   if (!plain(root)) throw Error('Invalid minigame.settings.json');
   for (const key of Object.keys(root)) {
     if (!PLATFORMS.includes(key)) throw Error('Unexpected mini-game platform: ' + key);
+  }
+  if (!internal.crossChecked) {
+    for (const key of Object.keys(root)) {
+      if (key === platform) continue;
+      const otherDefaults = {};
+      for (const field of ['title', 'width', 'height']) {
+        if (own(defaults, field)) otherDefaults[field] = defaults[field];
+      }
+      resolveProfile(JSON.stringify({[key]: root[key]}), key, otherDefaults, {crossChecked: true});
+    }
   }
   const raw = own(root, platform) ? root[platform] : {};
   let source;

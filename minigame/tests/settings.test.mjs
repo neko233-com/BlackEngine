@@ -245,3 +245,15 @@ test('devServer switch and loopback HTTP remote base validate', () => {
     rejects(JSON.stringify({wechat: {devServer}}), 'wechat', base, /devServer/);
   }
 });
+
+test('cross-platform settings sections are validated without leaking wechat-only options', () => {
+  rejects(JSON.stringify({douyin: 'wrong'}), 'wechat', base, /AppId/);
+  rejects(JSON.stringify({wechat: 'wrong'}), 'douyin', base, /AppId/);
+  rejects(JSON.stringify({wechat: {}, douyin: {projectConfig: {setting: {es6: false}}}}), 'wechat', base, /projectConfig.*wechat/);
+  const resolved = resolveProfile(JSON.stringify({
+    wechat: {projectConfig: {libVersion: '3.8.10', setting: {es6: false}}, showStatusBar: true},
+    douyin: {showStatusBar: false}
+  }), 'douyin', base);
+  assert.equal(resolved.projectConfig, null);
+  assert.equal(resolved.showStatusBar, false);
+});

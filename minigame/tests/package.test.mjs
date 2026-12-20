@@ -80,6 +80,19 @@ test('assemble and inspect carry per-platform packaging and ui policy', () => {
   }
 });
 
+test('douyin export inspects with default non-wechat project settings', () => {
+  const fixture = stageDir({platform: 'douyin', backend: 'webgpu', appid: 'ttABCDEFGHIJKLMNOPQRSTUVWX'});
+  try {
+    const summary = assemble(fixture.stage, fixture.out);
+    assert.equal(summary.platform, 'douyin');
+    assert.equal(summary.backend, 'webgpu');
+    assert.deepEqual(inspect(fixture.out, 'douyin'), summary);
+    assert.throws(() => inspect(fixture.out, 'wechat'), /host/);
+  } finally {
+    rmSync(fixture.root, {recursive: true, force: true});
+  }
+});
+
 test('minimal export without ui keeps the original entry config shape', () => {
   const fixture = stageDir();
   try {

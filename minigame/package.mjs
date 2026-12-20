@@ -388,7 +388,7 @@ export function inspect(dir,platform) {
     : undefined;
   const {game,project}=options({platform,title:projectMeta.projectname,appid:projectMeta.appid,
     width,height,orientation:gameMeta.deviceOrientation,showStatusBar:gameMeta.showStatusBar,
-    resizable:gameMeta.resizable,networkTimeout:gameMeta.networkTimeout,projectConfig,packages,independent,
+    resizable:gameMeta.resizable,networkTimeout:gameMeta.networkTimeout,projectConfig:platform==='wechat'?projectConfig:undefined,packages,independent,
     remote:parsed.remote});
   check(metadata===json(project) && gameMetadata===json(game),'Invalid project/game configuration');
   const gl=config.backend!=='webgpu';

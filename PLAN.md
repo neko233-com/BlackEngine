@@ -99,3 +99,13 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - P2 验收：新增 `minigame/tests/verify-hot-update.mjs` 与 `hot-update.test.mjs`。真实导出（显式计划把 atlas/atlasBytes/hd 放 remote）+ 本地 HTTP：首启注入 HD 503 后重试 1 次、缓存 atlas bin 与 HD PNG、正常绘制；断网重启 0 下载仍绘制成功；空缓存断网启动明确报 `Cannot download`。minigame 全量 Node 测试 83/83 通过。
 - 未做/边界：未运行微信开发者工具真机（本机无微信 IDE/真机）；`tools/mini-game.ps1` 改动未在 PowerShell 下执行（macOS 无 pwsh）；wang-gltf 不解析 `.glb`/sparse，wang-aseprite 不支持 tilemap cel/自定义 blend。
 - 下一步优先级与收益：P0 在 Windows 真机跑 `tools/mini-game.ps1` 接 `assets/asset-plan.json` 的导出回归（收益高，验证 PowerShell 接线）；P1 `wang-gltf` `.glb` + 外部 buffer host helper（收益中，覆盖主流 glTF 分发）；P1 `wang-aseprite` tilemap cel（收益中，覆盖 Tiled 工作流）；P2 小游戏远端资源版本清单/SHA-256 校验与 CDN 热更新（收益高，当前缓存不过期）。
+
+## 2026-12-20 · 优先级 1–4 收口（Windows 真机回归 + GLB/tilemap + 远端清单热更）
+
+- ① Windows 真机导出回归：`POKO-WINDOWS-DE` + pwsh 7.7.1，运行 `tools/mini-game.ps1 -Platform wechat` 消费显式 `assets/asset-plan.json`（`core_boot` main、`audio_pack` pkg1、`remote_atlas` remote）成功：15 文件、1,487,089 B（1.42 MB）、main 1,463,237 B、remote 1,061,327 B、`pkg1/` 子包、`remote/manifest.json`；`node minigame/package.mjs --inspect` exit 0，`game.js` 指向 `remote/assets/sprites.png`、`audio.1 -> pkg1/assets/1.wav`、`audio.2 -> assets/2.wav`，`game.json` 含 `pkg1/` 子包。
+- Windows 回归修出的真实缺陷：`minigame/package.json`（`type=module`）与 `minigame/runtime/package.json`（`type=commonjs`）固定模块边界（父目录存在 `type=module` 时不再误判）；`settings.mjs::resolveProfile` 交叉校验其他平台配置段；`package.mjs::inspect` 不再向非微信平台传 `projectConfig`；`verify-package.mjs` 本地加载白名单补 `sha256.js`。新增 `douyin` 导出 inspect 回归与跨平台配置段回归测试。
+- 测试：`node --test minigame/tests/*.test.mjs` 85/85 通过。官方 `tools/test-mini-game.ps1` 在当前沙箱仅 hardlink 用例受环境拦截（删除别名被移入回收站仍保留链接），跳过该环境受限用例的本地副本完整通过（EXIT=0，rejected=22）；导出、inspect、wechat/douyin 模拟宿主均通过。
+- ② `wang-gltf` v0.2.0：新增 `.glb` 容器解析（12B 头、JSON/BIN chunk、4B 对齐、截断/坏 magic/坏版本拒绝）与 buffer 解析（data URI / GLB BIN / 外部 buffer、byteLength 校验）；测试 6/6 VM+native，AOT smoke PASS。
+- ③ `wang-aseprite` v0.2.0：新增 tilemap cel 解析（tile ID + x/y/diagonal flip，zlib 瓦片数据，位运算用 `BitAnd` 实现）；合成显式跳过 tilemap cel；测试 4/4 VM+native，AOT smoke PASS。
+- ④ 小游戏远端资源热更：`remote.manifest` 默认启用（`be.remote-manifest/1`，`version=sha256(...)`，逐文件 size+SHA-256 校验，纯 JS `runtime/sha256.js` 无 WebCrypto 依赖）；缓存过期/损坏带版本参数重下并二次校验，下载失败可软回退离线缓存并标记 `manifestOffline`；`--inspect` 强制校验清单；热更测试覆盖 503 重试→离线缓存→发布新 HD 热更→篡改拒载→空缓存离线失败。
+- 下一步优先级与收益：P0 在真实微信开发者工具 / Android / iOS 真机跑小游戏导出与热更（收益最高，当前只到模拟宿主与真机导出物）；P1 将 `wang-gltf`/`wang-aseprite` 推到 `github.com/neko233-com` 并让 BlackEngine 导入器消费新能力（收益高，打通官方库到资产管线）；P1 用小游戏计划器自动生成 `asset-plan.json`（当前由项目手写，减少重复劳动）；P2 补 wang-gltf sparse 与 wang-aseprite 自定义 blend（收益中，格式覆盖更全）。

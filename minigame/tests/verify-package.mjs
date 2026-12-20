@@ -14,7 +14,7 @@ if (process.argv.length>(gl?6:5) || !root || !['wechat','douyin'].includes(targe
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const dir=resolve(root);
 function load(file) {
-  assert(/^(?:game(?:play)?\.js|runtime\.js|webgpu\.js|webgl2\.js|post\.js|assets\/(?:sprites\.(?:png|bin)|[0-9]+\.wav))$/.test(file),file);
+  assert(/^(?:game(?:play)?\.js|runtime\.js|sha256\.js|webgpu\.js|webgl2\.js|post\.js|assets\/(?:sprites\.(?:png|bin)|[0-9]+\.wav))$/.test(file),file);
   return readFileSync(join(dir,file));
 }
 const wx=target==='wechat';
@@ -29,7 +29,7 @@ vm.runInContext('globalThis.WebAssembly=undefined;',context);
 const cache=new Map();
 
 function localRequire(name) {
-  assert(/^\.\/(?:game(?:play)?|runtime|webgpu|webgl2|post)\.js$/.test(name),'unexpected require: '+name);
+  assert(/^\.\/(?:game(?:play)?|runtime|sha256|webgpu|webgl2|post)\.js$/.test(name),'unexpected require: '+name);
   if (cache.has(name)) return cache.get(name).exports;
   const mod={exports:{}};
   cache.set(name,mod);
