@@ -188,3 +188,18 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - **最终回归**：`scripts/test.ps1 -Jobs 4` all gates green（interpreter 1232 passed / 0 skipped / 0 failed；native 1232 passed / 0 unsupported，177 files）；`tools/test-text-asset.ps1`、`tools/test-asmdef.ps1`、`ci/test-ci.ps1` 221/0、`scripts/test-agent.ps1` 13/0 全过；日志 `build/ci/final4-*.out`。
 - **下一步优先级（可落地）**：P0 `asset-plan.json` 自动生成与校验共用；P0 小游戏 `Manager.wang` 接入 runtime 导出物；P1 导入器统一消费 glTF/ASEprite 新能力；P1 `scripts/test.ps1` native 产物缓存（需上游）；P1 进一步 UI 字形渲染缓存覆盖缩放/alpha 与真 GPU 合批（需真机）。
 - **仅外部项**：Windows 原生 PowerShell/GUI 整窗、HWND/WGL/D3D12；macOS arm64 Cocoa/NSOpenGL；Kiri cgroup2/BuildWorld 生产；iOS/Android 工具链；真机资源包/设备预算校准。
+
+## 2026-12-20 · 第三批增量开发（AOT PNG / Gesture / Prefab YAML asset / Editor YAML / SRP 真处理器 / BVH / Package 落盘）
+
+- **ImageIo AOT PNG（`1576b60`）**：`SavePng` 用平衡递归 `JoinRange` 去 `List.Join`；`tests/ImageIo.test.wang` 2/2 VM+native；AOT PNG 落盘样本 656 B / 72 B / 268 B；`docs/ui-validation.md` blocker 改 implemented。
+- **wang 并行车道（`d3847bb`、`404340e`、`4731b50`）**：递归 generic class 拒绝、能力门禁 backstop、确定性 replay 摘要、analysis/profiler 归因与多包契约测试已测试并推送；工作树后续新改动继续按同口径核对收编。
+- **UI Gesture（`0d439ec`）**：纯 Wang 确定性手势状态机（tap/long-press/drag/pinch/rotate，调用方注入时间/坐标，惯性复用 ScrollView）；`tests/Gesture.test.wang` 15/15 VM+native；未接 CanvasSystem 输入管线仍标未验证。
+- **Prefab YAML asset（`f227a70`）**：`Doc.assets` + `SceneIoYaml` 非空 `asset:` 转义行 + `PrefabFromDoc` 驱动实例化/换资源；`tests/Prefab.test.wang` 13/13、`SceneYaml` 4/4、`EditorIo` 5/5 VM+native；`docs/prefab.md` done。
+- **PhysicsCore 四元数插值（`8a83544`）**：`QuatFixedNormalize` + 最短弧 `QuatFixedNlerp`；`Interpolate` 不再产生非单位中点或反向端点对消；`tests/PhysicsCore.test.wang` 16/16 VM+native。
+- **Editor YAML 存读（`5091e4b`）**：`EditorSave/EditorLoad/EditorLoadText` 支持 `.yaml/.yml` 与内容自动分派，行格式默认不变；`tests/EditorYaml.test.wang` 5/5 VM+native；`docs/scene-format.md` done。
+- **SRP 真处理器（`5b0da4d`）**：live `copy` 真读源文件并落盘；`compress` 用 `wang-lz4` 真压缩封 `BE-LZ4-1` 头；`strip` 改诚实 blocked，去除 ×9/10 假算；`Srp` 11/11 + `SrpLive` 6/6 VM+native；`docs/srp-build-pipeline.md` 更新。
+- **SpatialIndex BVH（`26d8d3f`）**：确定性 BVH 后端接入 Broadphase/Snapshot；`tests/SpatialIndex.test.wang` 15/15 VM+native；1000 对象 2D comparisons=31527 vs brute 499500；`docs/spatial-index.md` done。
+- **PackageManager 落盘（`3dcc56d`）**：缓存纯 Wang 复制到 `Assets/Plugins/<name>`（跳过 `.git`、预算/链接/名非法拒绝、staging+rename 原子替换）；`PackageManager` 8/8、`PackageInstall` 8/8、`PackageClone` 4/4 VM+native；`Cli.wang` 接入并修 `ArgValue`；`docs/package-manager.md` 更新。
+- **并行车道 `00b24d7`**：SmartPack plan 自动生成、小游戏 runtime Manager JS 桥与 importer 摘要已合入远端并纳入本轮全量回归。
+- **最终回归**：`scripts/test.ps1 -Jobs 4` all gates green（interpreter **1277 passed / 0 skipped / 0 failed**；native **1277 passed / 0 failed / 0 unsupported**，182 files）；`ci/test-ci.ps1` **221/0**；`scripts/test-agent.ps1` **13/0**；日志 `build/ci/final6-*.out`。
+- **未验证/外部项**：Windows/macOS 原生宿主/GUI 整窗、真机 GPU、Kiri cgroup2、iOS/Android 工具链；SRP strip/签名/平台 SDK 仍 blocked/planned；Gesture 接主输入管线待整合；`../wang` 工作树若再有新并行改动继续审计后提交推送。
