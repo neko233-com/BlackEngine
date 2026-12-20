@@ -82,7 +82,7 @@ Windows Studio 预览的功能状态见下表。运行时和其他平台以各�
 | Build 面板 | `partial` | 面板与 CLI 共用 `build_plan()` / `build_run()`（`src/tools/BuildPlan.wang` + `src/editor/BuildPanel.wang`）；同参数两路径产物 SHA256 一致 `717d77c7865a331042c4cb28a3b29fd49b55cfb52b8a521bf291e6aba9c74f75`；旧面板本身不生成 web / wechat 包，独立导出分别走 `tools/player.ps1 web` 和 `tools/mini-game.ps1`，android / ios 后端 partial；真实 native 打包走默认 `wang build` / `build-bin` |
 | 设备模拟器 `be-simulator` | `planned` | 本轮承诺项，独立仓库，走 PackageManager 装 |
 | Agent 接口（引擎 CLI / 内置工具面 / skills） | `partial` | 引擎内置 `ToolRegistry`/`ToolExecutor` + 编辑器 17 工具 + 确定性上下文包（`src/agent/ContextPack.wang`）+ 引擎 CLI `src/AgentCli.wang`（`tools/resources/resource/stats/call/batch/pack/wanglib`，`tools/be.ps1 agent` 包装；`wanglib` 含 `.whm` 自动装载与宿主 NativeCallout 回调）；独立 MCP server/NDJSON 传输已删除，统一走 CLI。`tests/ToolRegistry.test.wang` / `EditorTools.test.wang` / `ContextPack.test.wang` / `AgentCli.test.wang` VM + native，`scripts/test-agent.ps1` + BuildWorld `agent` 阶段；AgentCli 独立 AOT 通过；Linux x64 已实跑（AgentCli 12/12 VM+native）；Windows/macOS 真机复跑与常驻编辑器 socket 会话为外部真机/后续交互形态项。skills 走项目级 `.opencode/` |
-| 分析器 / Profiler | `partial` | `benchmarks/Bench.wang` + 4 条不变式断言；帧级火焰图 `planned` |
+| 分析器 / Profiler | `partial` | `benchmarks/Bench.wang` + 4 条不变式断言；`PerfDebugger` 帧级折叠栈 `FlameFolded`（ops/bytes/allocs/calls）与有界 ASCII 火焰条 `FlameGraph(width 1-80,maxRows)` 确定性双跑一致（`tests/PerfDebugger.test.wang` 9/9 VM+native）；CPU/GPU 采样计时栈仍 `planned` |
 | 热更 CDN / 差量更新 | `partial` | [分块下载、复用和回滚](bundles.md)；公网生产 CDN 未验收 |
 | 托管运行时（CLR/Mono/IL2CPP 等价物） | `not-planned` | 全链路无托管运行时是硬约束；脚本层就是 Wang 本身 |
 
