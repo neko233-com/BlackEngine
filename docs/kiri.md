@@ -82,6 +82,23 @@ pwsh -NoProfile -File scripts/verify-kiri.ps1 -Scope All \
   - `sudo -n kiri raw run ubuntu:22.04 uname -sm` 同样失败，并先报 `kiri-init: resource limits: error setting rlimit type 4: operation not permitted`、`write /proc/sys/net/ipv4/ip_forward: Read-only file system`、`netlink bind: Operation not permitted`，最后同一 cgroup `ENOENT`。
 - 当前记录：`pwsh -NoProfile -File scripts/verify-kiri.ps1 -Scope All -AllowBlocked -OutFile build/ci/kiri-vm-recheck.json` 输出 `status=blocked`（`cgroup2: /sys/fs/cgroup mounted read-only ...` + `runtime-skipped`），不冒充通过；`-DryRun` 静态校验通过。Linux x86 容器真实验证仍以 Mac mini Kiri Linux VM 的记录为准，本轮不重复跑 BuildWorld。
 
+## 跨平台 Windows 工具开发（macOS/Linux 宿主）
+
+macOS/Linux 开发机不需要本机 Windows 编译器：`tools/cross-windows.ps1` 把任意 Wang 入口在 Kiri 的 `blackengine-kiri-windows:local` 容器内交叉编译为 `x86_64-pc-windows-msvc` PE，并可在同一镜像用 Wine 直接执行验证。
+
+```powershell
+# 任意入口（默认输出 build/cross-windows/<entry>/blackengine.exe）
+pwsh -NoProfile -File tools/cross-windows.ps1 -Entry scripts/kiri/windows-smoke.wang -Run
+
+# ASEprite 导入器 Windows 全链路回归
+pwsh -NoProfile -File tools/test-aseprite-windows.ps1
+```
+
+- 自动发现 `kiri` 与 Linux x86_64 Wang CLI（`WANG_LINUX_EXE`、`build/wang-linux-x64`、`~/Projects/wang-bin/wang-linux-x64`，可显式 `-Kiri` / `-WangLinux` / `-Image`）。
+- 编译参数固定 `TARGET_CC=x86_64-w64-mingw32-gcc`、`--target x86_64-pc-windows-msvc --no-plugins`；运行参数使用 `WINEDEBUG=-all WINEPREFIX=/tmp/wine WINEARCH=win64`，`-RunArgs` 只允许仓库内相对路径（挂载 `/work`）。
+- 实测（2026-12-20 Mac mini）：`scripts/kiri/windows-smoke.wang` 交叉编译 731,225 B（0.70 MB）并 Wine 输出 `kiri-wine-ok total = 45`；`src/tools/AsepriteImport.wang` 813,194 B（0.78 MB）生成 86 B PNG，SHA-256 与 macOS native 一致，非法帧拒绝通过。
+- 本机 Windows 上的 `wang` 若处于旧 detached 分支缺 runtime 符号，可改用此 Kiri/Wine 交叉验证路径；宿主 Windows 真机回归仍适用于 `tools/test-mini-game.ps1` 等 PowerShell 链路。
+
 ## BuildWorld 集成
 
 1. **流水线 stage**：`blackengine-common` 与 `blackengine-linux` 的 stage choices 已含 `kiri`（默认仍为 `gate`，不进入门禁）。`ci/blackengine-ci.ps1` 的 `kiri` 阶段调用 `scripts/verify-kiri.ps1 -Scope All -OutFile build/ci/kiri-verify.json`；`ci/buildworld/verify-buildworld.ps1` live 校验流水线定义。

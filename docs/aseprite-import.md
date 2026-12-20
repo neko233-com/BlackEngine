@@ -32,3 +32,17 @@ pwsh -NoProfile -File ./tools/test-aseprite-import.ps1
 ```
 
 2026-12-20 macOS：真实 native AOT 导入 2×2 indexed fixture，输出 86 B PNG；重复导入摘要/GUID 不变，`be asset verify` 通过，非法帧/扩展名/路径穿越/`~` 路径 4 项拒绝。Wang 单测 `tests/AsepritePackage.test.wang` 覆盖 vendored 包解析与合成（VM + native 1/1）。
+
+## macOS/Linux 交叉编译 Windows（Kiri + MinGW + Wine）
+
+```powershell
+# 通用：把任意 Wang 入口交叉编译为 Windows x86_64 PE，可选在 Wine 跑
+pwsh -NoProfile -File ./tools/cross-windows.ps1 -Entry scripts/kiri/windows-smoke.wang -Run
+
+# ASEprite 全链路：交叉编译 AsepriteImport.wang 并在 Wine 校验 PNG/拒绝路径
+pwsh -NoProfile -File ./tools/test-aseprite-windows.ps1
+```
+
+- `tools/cross-windows.ps1` 默认自动发现 `kiri` 与 Linux Wang CLI（`WANG_LINUX_EXE` / `build/wang-linux-x64` / `~/Projects/wang-bin/wang-linux-x64`，也可 `-Kiri` / `-WangLinux` 指定）；在 `blackengine-kiri-windows:local` 容器（`TARGET_CC=x86_64-w64-mingw32-gcc`）中执行 `wang build-bin ... --target x86_64-pc-windows-msvc --no-plugins`，产物写入 `build/cross-windows/<entry>/blackengine.exe`。
+- `-Run` 会在 `WINEPREFIX=/tmp/wine WINEARCH=win64` 下用 Wine 执行 PE；`-NoBuild` 复用已编译 exe；`-FastCompile` 透传快速编译；`-AllowRunFailure` 用于失败路径测试。
+- `tools/test-aseprite-windows.ps1` 实测：Windows PE（813,194 B / 0.78 MB）在 Wine 输出 `OK 2x2 frames=1 layers=1`，生成的 86 B PNG SHA-256 `4ff93496…` 与 macOS native 完全一致；重复导入不变，非法帧 9 返回非零且不改写 PNG。

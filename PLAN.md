@@ -109,3 +109,11 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - ③ `wang-aseprite` v0.2.0：新增 tilemap cel 解析（tile ID + x/y/diagonal flip，zlib 瓦片数据，位运算用 `BitAnd` 实现）；合成显式跳过 tilemap cel；测试 4/4 VM+native，AOT smoke PASS。
 - ④ 小游戏远端资源热更：`remote.manifest` 默认启用（`be.remote-manifest/1`，`version=sha256(...)`，逐文件 size+SHA-256 校验，纯 JS `runtime/sha256.js` 无 WebCrypto 依赖）；缓存过期/损坏带版本参数重下并二次校验，下载失败可软回退离线缓存并标记 `manifestOffline`；`--inspect` 强制校验清单；热更测试覆盖 503 重试→离线缓存→发布新 HD 热更→篡改拒载→空缓存离线失败。
 - 下一步优先级与收益：P0 在真实微信开发者工具 / Android / iOS 真机跑小游戏导出与热更（收益最高，当前只到模拟宿主与真机导出物）；P1 将 `wang-gltf`/`wang-aseprite` 推到 `github.com/neko233-com` 并让 BlackEngine 导入器消费新能力（收益高，打通官方库到资产管线）；P1 用小游戏计划器自动生成 `asset-plan.json`（当前由项目手写，减少重复劳动）；P2 补 wang-gltf sparse 与 wang-aseprite 自定义 blend（收益中，格式覆盖更全）。
+
+## 2026-12-20 · macOS 交叉开发/编译 Windows 工具（Kiri + MinGW + Wine）
+
+- 新增 `tools/cross-windows.ps1`：自动发现 Kiri 与 Linux x86_64 Wang CLI，在 `blackengine-kiri-windows:local` 容器中用 MinGW 交叉编译任意 Wang 入口为 `x86_64-pc-windows-msvc` PE（`build/cross-windows/<entry>/blackengine.exe`），`-Run` 直接在 Wine 执行，`-NoBuild` 复用、`-FastCompile` 透传、`-AllowRunFailure` 供失败路径测试。
+- 新增 `tools/test-aseprite-windows.ps1`：把 `AsepriteImport.wang` 从 Mac 交叉编译为 Windows PE（813,194 B / 0.78 MB）并在 Wine 跑真实 fixture，输出 86 B PNG、SHA-256 `4ff93496…` 与 macOS native 完全一致；重复导入幂等，非法帧 9 返回非零且不改写 PNG。
+- `src/tools/AsepriteImport.wang` 失败诊断补充 `doc.Error`（如 `bad_frame_size`），不再只报泛化错误；Mac `tools/test-aseprite-import.ps1` 回归 4 项拒绝通过。
+- 文档：`docs/aseprite-import.md`、`docs/kiri.md` 增加 macOS/Linux 交叉编译 Windows 工具入口与实测记录。
+- 下一步优先级与收益：P0 把 `tools/cross-windows.ps1` 接入 `scripts/verify-kiri.ps1`/CI 可选 stage 并覆盖 Windows 平台 PowerShell 回归（收益高，防跨平台回退）；P1 交叉编译更多导出类工具（模型/纹理打包）并 Wine 跑测试（收益中）；P1 Windows 真机同步仓库后用新 AOT 编译器重跑 `test-aseprite-import.ps1`（收益中）；P2 编辑器 `.aseprite` 自动发现/热转换（收益中，需 GUI 接入）。
