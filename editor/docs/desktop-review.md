@@ -486,3 +486,9 @@ Ctrl+Shift+B → WeChat Mini Game 或 Douyin Mini Game → Export Mini Game。�
 - File 管保存、从磁盘重载和构建；Edit 管撤销/重做；Assets 管精灵与九宫格；Tools 管检查、测试、验证、回放、热更与停止任务。Component 复用选中对象的变换和基础色上下文菜单及属性搜索，不提供任意脚本组件的自动加载。
 - Hierarchy 默认名称单列，标题右侧 ⋮ 切换 ID、类型、角色列，隐藏后仍可按这些字段搜索。3D Scene 的相机与辅助显示在页签右侧，工具手柄在视口左侧。2D 图集独立，不把透视设置套到 Game。
 - 新工程没有内置的业务工具。项目自定义入口看 [视图与 Inspector 命令](toolbar.md)、[属性规则](inspector-rules.md)。无窗口验证看 [headless](headless.md)。
+
+## `.aseprite` 预览与 `~` 忽略（2026-12-20）
+
+- 精灵导入扫描同时收录 `assets/` 下的 `.png` 与 `.aseprite`；以 `~` 结尾或在路径中带 `~` 目录段的名称按 Unity 习惯忽略。
+- 选中 `.aseprite` 时，编辑器使用 `packages/wang-aseprite` 解出第 0 帧、`src/core/Png.wang` 编码 PNG，并原子写入 `build/editor-aseprite/<sha256(asset)>.png` 后交给现有 `gui.texture` 预览；每次重新选中都会重写缓存，源 `.aseprite` 不被修改，`.sprite.json` 侧车规则不变。
+- 运行 `cd editor && wang check src/main.wang` 通过；VM 测试 `cd editor && wang run tests/AsepritePreview.test.wang -- <disposable-root>` 输出 PNG 86 字节且 SHA-256 与 `aseprite-import` 一致（`4ff93496...ecec723`）。Windows GUI 验收仍待桌面真机。

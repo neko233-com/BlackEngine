@@ -3,6 +3,8 @@ import "Slice.wang" as slice;
 import "Project.wang" as project;
 import "Local.wang" as lang;
 import gui;
+import "../../packages/wang-aseprite/src/lib.wang" as ase;
+import "../../src/core/Png.wang" as png;
 @Version("1")
 pub class View {
     active:bool; image:gui.Texture; setting:slice.Settings; file:string; original:string; baseline:string;
@@ -11,6 +13,62 @@ pub class View {
 pub fn View()->View{
     let a:List<string> = List.New();
     return new View{active:false,image:gui.blank(),setting:slice.Defaults(),file:"",original:"",baseline:"",files:a,sx:0,sy:0,sw:0,sh:0,zoom:100};
+}
+fn Ignored(name:string)->bool{
+    return name.EndsWith("~") || name.IndexOf("~/")>=0 || name.IndexOf("~\\")>=0 || name.IndexOf("\\~")>=0;
+}
+fn EnsureCacheDir(path:string)->bool{
+    if(host.DirExists(path)){return true;}
+    if(!host.IsWindows()){return host.EnsureDir(path);}
+    let name=gui.to_utf16(path);
+    let att=Ptr.CallI32(Ptr.Resolve("kernel32.dll","GetFileAttributesW"),name);
+    if(att>=0 && att/16%2==1){Ptr.Free(name);return true;}
+    let ok=Ptr.CallI32(Ptr.Resolve("kernel32.dll","CreateDirectoryW"),name,0);
+    Ptr.Free(name);
+    return ok!=0 || host.DirExists(path);
+}
+fn BlobToBytes(data:ptr,n:int64)->bytes{
+    let out=Bytes.New(n as int32);
+    var i:int64=0;
+    while(i<n){
+        out[i as int32]=Ptr.LoadU8(Ptr.Add(data,i)) as int32;
+        i+=1;
+    }
+    return out;
+}
+// Convert an .aseprite source to a cached PNG for GUI preview.
+pub fn AsepritePreview(root:string,file:string)->string{
+    let source=root+"/"+file;
+    if(!host.Safe(source)){return "";}
+    if(!host.IsWindows() && (host.LStatKind(source)!="file" || host.LStatNlink(source)!=1)){return "";}
+    let blob=host.Snapshot(source,16777216,true);
+    if(Ptr.IsNull(blob.data)){return "";}
+    let raw=BlobToBytes(blob.data,blob.size);
+    Ptr.Free(blob.data);
+    let doc=ase.Parse(raw);
+    if(!doc.Ok){return "";}
+    let comp=ase.CompositeFrame(doc,0);
+    if(!comp.Ok){return "";}
+    var rgba:List<int64> = List.New();
+    var pi:int32=0;
+    while(pi<comp.Pixels.Len()){
+        rgba.Push(comp.Pixels[pi] as int64);
+        pi+=1;
+    }
+    let encoded=png.EncodeRgba(doc.Width,doc.Height,rgba);
+    let out=Bytes.New(encoded.Len());
+    var bi:int32=0;
+    while(bi<encoded.Len()){
+        out[bi]=encoded.Get(bi) as int32;
+        bi+=1;
+    }
+    let build=root+"/build";
+    let cache=build+"/editor-aseprite";
+    if(!EnsureCacheDir(build) || !EnsureCacheDir(cache)){return "";}
+    let target=cache+"/"+Crypto.Sha256(file)+".png";
+    let result=Sys.FsWriteByteBufAtomic(target,out);
+    if(!Json.AsBool(Json.Get(result,"ok"))){return "";}
+    return target;
 }
 pub fn Scan(m:View,root:string){
     m.files.Clear();
@@ -22,7 +80,8 @@ pub fn Scan(m:View,root:string){
     var i:int64=0;
     while(i<n && i<32768){
         let name=Json.AsString(Json.Get(rows,"["+ToString(i)+"]"));
-        if(name.ToLower().EndsWith(".png")){m.files.Push("assets/"+name);}
+        let lower=name.ToLower();
+        if(!Ignored(name) && (lower.EndsWith(".png") || lower.EndsWith(".aseprite"))){m.files.Push("assets/"+name);}
         i+=1;
     }
 }
@@ -47,11 +106,16 @@ pub fn Metadata(root:string,file:string)->slice.Settings{
     return slice.Decode(original);
 }
 pub fn Select(m:View,root:string,file:string)->bool{
-    if(Dirty(m) || !file.StartsWith("assets/") || !file.ToLower().EndsWith(".png") || !host.Safe(root+"/"+file)){return false;}
+    let lower=file.ToLower();
+    let isPng=lower.EndsWith(".png");
+    let isAse=lower.EndsWith(".aseprite");
+    if(Dirty(m) || !file.StartsWith("assets/") || Ignored(file) || (!isPng && !isAse) || !host.Safe(root+"/"+file)){return false;}
     let original=ReadMeta(root,file+".sprite.json");
     var settings=slice.Defaults();
     if(original!=""){settings=slice.Decode(original);}
-    let img=gui.texture(root+"/"+file);
+    var texturePath=root+"/"+file;
+    if(isAse){texturePath=AsepritePreview(root,file);if(texturePath==""){return false;}}
+    let img=gui.texture(texturePath);
     if(!slice.Valid(settings,img.width,img.height)){gui.release_texture(img);return false;}
     gui.release_texture(m.image);
     m.active=true;m.image=img;m.setting=settings;m.file=file;m.original=original;m.baseline=slice.Encode(settings);
@@ -90,7 +154,9 @@ pub fn Inspector(m:View,v:gui.Ui,zh:bool,x:int64){
     gui.box(v,x-15,56,320,v.height-84,0x282828);
     gui.label(v,x,63,288,lang.Pick(zh,"检查器    /    精灵导入","Inspector    /    Sprite import"),0xeeeeee,0x282828);
     gui.label(v,x,99,288,m.file,0x81cbff,0x282828);
-    gui.label(v,x,127,288,ToString(m.image.width)+" × "+ToString(m.image.height)+"    PNG     /    RGBA",0xacacac,0x282828);
+    var kind="PNG";
+    if(m.file.ToLower().EndsWith(".aseprite")){kind="ASEPRITE";}
+    gui.label(v,x,127,288,ToString(m.image.width)+" × "+ToString(m.image.height)+"    "+kind+"     /    RGBA",0xacacac,0x282828);
     Pair(v,x,165,lang.Pick(zh,"左边距","Left"),"l",q.left);
     Pair(v,x,198,lang.Pick(zh,"上边距","Top"),"t",q.top);
     Pair(v,x,231,lang.Pick(zh,"右边距","Right"),"r",q.right);
@@ -173,5 +239,5 @@ pub fn Preview(m:View,v:gui.Ui,zh:bool,x:int64,w:int64,bottom:int64){
     gui.box(v,sx,sy+s.top*sh/img.height,sw,1,0x56ef96);
     gui.box(v,sx,sy+sh-1-s.bottom*sh/img.height,sw,1,0x56ef96);
     gui.box(v,sx+sw*s.pivot_x/1000-4,sy+sh*(1000-s.pivot_y)/1000-4,9,9,0x4abaff);
-    gui.label(v,x+12,bottom-37,w-26,ToString(pieces.Len())+lang.Pick(zh," 块    /    Ctrl 加减 ×10    ·    不修改原图"," quads    /    Ctrl ± for 10×    ·    Source PNG is never modified"),0xcccccc,0x1b1b1b);
+    gui.label(v,x+12,bottom-37,w-26,ToString(pieces.Len())+lang.Pick(zh," 块    /    Ctrl 加减 ×10    ·    不修改原图"," quads    /    Ctrl ± for 10×    ·    Source file is never modified"),0xcccccc,0x1b1b1b);
 }
