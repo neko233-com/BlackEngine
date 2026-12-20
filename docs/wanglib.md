@@ -80,7 +80,7 @@ docs/wanglib.md
 
 未改动任何既有文件；`AGENTS.md`、`tools/**`、`ci/**`、`src/platform`、
 `src/runtime/HotReload.wang`、`src/runtime/Threading.wang`、`packages/shader2d`、
-`src/AgentCli.wang`、`src/McpServer.wang` 均未触碰。
+`src/AgentCli.wang` 均未触碰。
 
 ## 4. 实测命令与结果
 

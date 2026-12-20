@@ -521,53 +521,47 @@ pub fn weight_levels(q: int64) -> int64              // 2,3,4,5,6,8,10,12,16,20,
 pub fn weight_unquant(q: int64, v: int64) -> int64   // 0..64, exact ASTC table
 ```
 
-### 4.10 `tools/McpRegistry.wang` + `editor/EditorMcp.wang`
+### 4.10 `tools/ToolRegistry.wang` + `editor/EditorTools.wang` + `AgentCli.wang`
+
+引擎内置工具面，AI/编辑器自动化统一走引擎 CLI（`docs/agent-cli.md`）；无独立 MCP server / transport 进程。
 
 ```wang
-pub interface ToolExecutor { fn execute(name: string, args: json) -> json; }
-pub interface ResourceReader { fn read(uri: string) -> string; }
-pub class NullResourceReader implements ResourceReader { }
+pub interface ToolExecutor { fn Execute(name: string, args: json) -> json; }
+pub interface ResourceReader { fn Read(uri: string) -> string; }
 pub class ToolDef { name: string; title: string; description: string; input_schema: json; }
 pub class ResourceDef { uri: string; name: string; description: string; mime_type: string; }
 pub class ToolRegistry { tools: List<ToolDef>; resources: List<ResourceDef>; calls: int64; rejected: int64; }
-pub fn registry_new() -> ToolRegistry
-pub fn tool_register(r: ToolRegistry, name: string, title: string, description: string, schema: json) -> bool
-pub fn tool_unregister(r: ToolRegistry, name: string) -> bool
-pub fn tool_find(r: ToolRegistry, name: string) -> int64
-pub fn tool_count(r: ToolRegistry) -> int64
-pub fn tool_names(r: ToolRegistry) -> List<string>
-pub fn prop_int(desc: string) -> json                     // also prop_num / prop_str / prop_bool
-pub fn schema_object(props: json, required: json) -> json
-pub fn schema_empty() -> json
-pub fn tool_ok() -> json
-pub fn tool_error(message: string) -> json
-pub fn rpc_result(id: json, result: json) -> json
-pub fn rpc_error(id: json, code: int64, message: string) -> json
-pub fn mcp_initialize(r: ToolRegistry, id: json) -> json
-pub fn mcp_tools_list(r: ToolRegistry, id: json) -> json
-pub fn mcp_handle(r: ToolRegistry, req: json, exec: ToolExecutor) -> json   // NullResourceReader
-pub fn mcp_handle_with(r: ToolRegistry, req: json, exec: ToolExecutor, reader: ResourceReader) -> json
-pub fn mcp_resources_read(r: ToolRegistry, id: json, uri: string, reader: ResourceReader) -> json
-pub fn registry_stats(r: ToolRegistry) -> string
-pub fn resource_register(r: ToolRegistry, uri: string, name: string, description: string, mime: string) -> bool
-pub fn resource_find(r: ToolRegistry, uri: string) -> int64
-pub fn resource_count(r: ToolRegistry) -> int64
-pub fn mcp_resources_list(r: ToolRegistry, id: json) -> json
+pub fn RegistryNew() -> ToolRegistry
+pub fn ToolRegister(r: ToolRegistry, name: string, title: string, description: string, schema: json) -> bool
+pub fn ToolUnregister(r: ToolRegistry, name: string) -> bool
+pub fn ToolFind(r: ToolRegistry, name: string) -> int64
+pub fn ToolCount(r: ToolRegistry) -> int64
+pub fn ToolNames(r: ToolRegistry) -> List<string>
+pub fn CallTool(r: ToolRegistry, name: string, args: json, exec: ToolExecutor) -> json
+pub fn ReadResource(r: ToolRegistry, uri: string, reader: ResourceReader) -> json
+pub fn PropInt(desc: string) -> json                     // also PropNum / PropStr / PropBool
+pub fn SchemaObject(props: json, required: json) -> json
+pub fn SchemaEmpty() -> json
+pub fn ToolOk() -> json
+pub fn ToolError(message: string) -> json
+pub fn ToolDescriptors(r: ToolRegistry) -> json
+pub fn ResourceDescriptors(r: ToolRegistry) -> json
+pub fn RegistryStats(r: ToolRegistry) -> string
+pub fn ResourceRegister(r: ToolRegistry, uri: string, name: string, description: string, mime: string) -> bool
+pub fn ResourceFind(r: ToolRegistry, uri: string) -> int64
+pub fn ResourceCount(r: ToolRegistry) -> int64
 
-// tools/McpTransport.wang - NDJSON framing (transport-agnostic session)
-pub class McpSession { registry: ToolRegistry; executor: ToolExecutor; reader: ResourceReader; served: int64; notifications: int64; }
-pub fn session_new(registry: ToolRegistry, executor: ToolExecutor) -> McpSession
-pub fn session_new_with_reader(registry: ToolRegistry, executor: ToolExecutor, reader: ResourceReader) -> McpSession
-pub fn session_handle(s: McpSession, line: string) -> string        // one request line -> one response line ("" for notifications)
-pub fn session_serve_all(s: McpSession, input: string) -> string     // whole NDJSON script -> NDJSON responses
-
-// editor/EditorMcp.wang
+// editor/EditorTools.wang
 pub class EditorExecutor implements ToolExecutor { st: EditorState; }
-pub fn editor_mcp_tools() -> ToolRegistry
-pub fn editor_executor(st: EditorState) -> EditorExecutor
+pub fn EditorTools() -> ToolRegistry
+pub fn EditorExecutor(st: EditorState) -> EditorExecutor
+pub fn EditorResourceReader(st: EditorState) -> EditorResourceReader
+
+// AgentCli.wang
+pub fn CliRun(args: [string]) -> string
 ```
 
-Handled methods: `initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `resources/read`. Error codes: -32600 invalid request, -32601 method not found, -32602 invalid params / unknown tool.
+`CallTool` 拒绝未知工具与非对象参数（返回 `{ok:false,error}`，不进入执行器）；`ReadResource` 返回 `{ok:true,uri,mimeType,text}`。CLI 子命令：`tools` / `resources` / `resource <uri>` / `stats` / `call <tool> [json-args]` / `batch <json-array>` / `pack [text]`。
 ### 4.11 `render/Post.wang`
 
 ```wang

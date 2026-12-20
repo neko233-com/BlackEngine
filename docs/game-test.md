@@ -49,7 +49,7 @@ fn main() -> void {
 - `CaseDispatcher` has one method, `dispatch(name, ctx)`. Wang has no function
   pointers, so a case body cannot be stored in the suite. You implement the
   interface and dispatch on the name with an explicit `if` chain - the same
-  pattern as `ToolExecutor` in `src/tools/McpRegistry.wang`.
+  pattern as `ToolExecutor` in `src/tools/ToolRegistry.wang`.
 - `suite_run(suite, dispatcher)` runs every registered case in registration
   order and returns a `SuiteResult`. `suite_run_case(dispatcher, name)` runs a
   single case.

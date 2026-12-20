@@ -3,7 +3,7 @@
 ## 定位
 
 纯 Wang 游戏引擎；对标 Unity 7 URP，但摒弃 Unity 历史包袱：
-0 GC（无 `gc.collect`）、PascalCase 内置 key（无别名）、定点模拟、组件化、热重载、agent CLI/MCP/skills、多平台分发。
+0 GC（无 `gc.collect`）、PascalCase 内置 key（无别名）、定点模拟、组件化、热重载、agent CLI（引擎内置工具面）/skills、多平台分发。
 
 ## 已落地（均有命令/数字证据）
 

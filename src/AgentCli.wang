@@ -1,51 +1,101 @@
-// BlackEngine agent CLI - drive the engine tool surface without a transport.
+// BlackEngine engine CLI - the single automation entrypoint for AI/editor tools.
 //
 //   wang run src/AgentCli.wang -- tools
+//   wang run src/AgentCli.wang -- resources
+//   wang run src/AgentCli.wang -- resource blackengine://scene
 //   wang run src/AgentCli.wang -- stats
 //   wang run src/AgentCli.wang -- call editor.scene.list
 //   wang run src/AgentCli.wang -- call editor.select {"id":1}
-//   wang run src/AgentCli.wang -- json {"jsonrpc":"2.0","id":1,"method":"tools/list"}
+//   wang run src/AgentCli.wang -- batch [{"tool":"editor.entity.add","args":{}}]
 //   wang run src/AgentCli.wang -- pack [text]
 //
+// The engine owns the internal tool registry/executor (src/tools/ToolRegistry.wang
+// + src/editor/EditorTools.wang). This CLI is the only automation channel in the
+// repository: no standalone MCP server or transport process. `batch` keeps one
+// EditorState alive across several tool calls, matching editor CLI automation.
+//
 // Output is one JSON Line (Json.Stringify sorts keys -> deterministic), except
-// `pack text` and the usage line. The MCP stdio/HTTP transport stays host-owned;
-// this CLI is the in-repo adapter used by agents and tests.
+// `stats`, `pack text` and the usage line.
 
 import "editor/Editor.wang" as editor;
-import "editor/EditorMcp.wang" as emcp;
-import "tools/McpRegistry.wang" as mcp;
+import "editor/EditorTools.wang" as etools;
+import "tools/ToolRegistry.wang" as tr;
 import "agent/ContextPack.wang" as pack;
 import os;
 
 @Version("1")
 
-fn CallRequest(name: string, args: json) -> json {
-    let req = Json.Object();
-    Json.Put(req, "jsonrpc", Json.FromString("2.0"));
-    Json.Put(req, "id", Json.FromI64(1));
-    Json.Put(req, "method", Json.FromString("tools/call"));
-    let params = Json.Object();
-    Json.Put(params, "name", Json.FromString(name));
-    Json.Put(params, "arguments", args);
-    Json.Put(req, "params", params);
-    return req;
+fn CliError(message: string) -> string {
+    let o = Json.Object();
+    Json.Put(o, "ok", Json.FromBool(false));
+    Json.Put(o, "error", Json.FromString(message));
+    return Json.Stringify(o);
+}
+
+fn ToolsDocument(reg: tr.ToolRegistry) -> string {
+    let doc = Json.Object();
+    Json.Put(doc, "tools", tr.ToolDescriptors(reg));
+    return Json.Stringify(doc);
+}
+
+fn ResourcesDocument(reg: tr.ToolRegistry) -> string {
+    let doc = Json.Object();
+    Json.Put(doc, "resources", tr.ResourceDescriptors(reg));
+    return Json.Stringify(doc);
+}
+
+fn BatchCall(reg: tr.ToolRegistry, ex: etools.EditorExecutor, arg: string) -> string {
+    let reqs = Json.Parse(arg);
+    if (Json.Type(reqs) != "array") {
+        return CliError("batch expects a JSON array of \{tool,args\} objects");
+    }
+    let out = Json.Array();
+    var i: int64 = 0;
+    while (i < Json.Len(reqs)) {
+        let item = Json.Get(reqs, "[" + ToString(i) + "]");
+        if (Json.Type(item) != "object") {
+            Json.Push(out, tr.ToolError("batch item must be a JSON object"));
+        } else if (!Json.Has(item, "tool")) {
+            Json.Push(out, tr.ToolError("batch item is missing tool"));
+        } else {
+            let name = Json.AsString(Json.Get(item, "tool"));
+            var a = Json.Object();
+            if (Json.Has(item, "args")) {
+                a = Json.Get(item, "args");
+            }
+            Json.Push(out, tr.CallTool(reg, name, a, ex));
+        }
+        i += 1;
+    }
+    return Json.Stringify(out);
 }
 
 // Pure entry: arguments in, output line out. main() only prints it.
 pub fn CliRun(args: [string]) -> string {
     let st = editor.EditorNew(640, 360);
-    let reg = emcp.EditorMcpTools();
-    let ex = emcp.EditorExecutor(st);
+    let reg = etools.EditorTools();
+    let ex = etools.EditorExecutor(st);
+    let reader = etools.EditorResourceReader(st);
 
     if (args.Len() == 0) {
-        return Json.Stringify(mcp.McpToolsList(reg, Json.FromI64(0)));
+        return ToolsDocument(reg);
     }
     let cmd = args.Get(0 as int32);
     if (cmd == "tools") {
-        return Json.Stringify(mcp.McpToolsList(reg, Json.FromI64(0)));
+        return ToolsDocument(reg);
+    }
+    if (cmd == "resources") {
+        return ResourcesDocument(reg);
+    }
+    if (cmd == "resource") {
+        if (args.Len() < 2) {
+            return "usage: resource <uri>";
+        }
+        let uri = args.Get(1 as int32);
+        return Json.Stringify(tr.ReadResource(reg, uri, reader));
     }
     if (cmd == "stats") {
-        return mcp.RegistryStats(reg);
+        return tr.RegistryStats(reg);
     }
     if (cmd == "call") {
         if (args.Len() < 2) {
@@ -56,15 +106,13 @@ pub fn CliRun(args: [string]) -> string {
         if (args.Len() >= 3) {
             a = Json.Parse(args.Get(2 as int32));
         }
-        let resp = mcp.McpHandle(reg, CallRequest(name, a), ex);
-        return Json.Stringify(resp);
+        return Json.Stringify(tr.CallTool(reg, name, a, ex));
     }
-    if (cmd == "json") {
+    if (cmd == "batch") {
         if (args.Len() < 2) {
-            return "usage: json <request-json>";
+            return "usage: batch <json-array>";
         }
-        let req = Json.Parse(args.Get(1 as int32));
-        return Json.Stringify(mcp.McpHandle(reg, req, ex));
+        return BatchCall(reg, ex, args.Get(1 as int32));
     }
     if (cmd == "pack") {
         let p = pack.PackWithEditor(reg, st);
@@ -73,7 +121,7 @@ pub fn CliRun(args: [string]) -> string {
         }
         return Json.Stringify(p);
     }
-    return "usage: tools | stats | call <tool> [json-args] | json <request> | pack [text]";
+    return "usage: tools | resources | resource <uri> | stats | call <tool> [json-args] | batch <json-array> | pack [text]";
 }
 
 fn main() {

@@ -1,0 +1,141 @@
+// Engine tool registry: registration, dispatch, resources, schema helpers.
+
+import "../src/tools/ToolRegistry.wang" as tr;
+
+@Version("1")
+
+class EchoExecutor implements tr.ToolExecutor {
+    n: int64;
+
+    fn Execute(name: string, args: json) -> json {
+        let r = tr.ToolOk();
+        Json.Put(r, "tool", Json.FromString(name));
+        Json.Put(r, "a", Json.Get(args, "a"));
+        return r;
+    }
+}
+
+fn Exec() -> EchoExecutor {
+    return new EchoExecutor { n: 0 };
+}
+
+class MapReader implements tr.ResourceReader {
+    fn Read(uri: string) -> string {
+        return "content:" + uri;
+    }
+}
+
+@Test
+fn RegisterDuplicateAndUnregister() {
+    let r = tr.RegistryNew();
+    AssertEq(tr.ToolRegister(r, "t.one", "One", "first", tr.SchemaEmpty()), true);
+    AssertEq(tr.ToolRegister(r, "t.one", "Dup", "dup", tr.SchemaEmpty()), false);
+    AssertEq(tr.ToolCount(r), 1);
+    AssertEq(tr.ToolFind(r, "t.one"), 0);
+    AssertEq(tr.ToolNames(r).Get(0 as int32), "t.one");
+    AssertEq(tr.ToolUnregister(r, "t.one"), true);
+    AssertEq(tr.ToolUnregister(r, "t.one"), false);
+    AssertEq(tr.ToolCount(r), 0);
+}
+
+@Test
+fn ToolsListFollowsRegistrationOrder() {
+    let r = tr.RegistryNew();
+    tr.ToolRegister(r, "t.one", "One", "first", tr.SchemaEmpty());
+    tr.ToolRegister(r, "t.two", "Two", "second", tr.SchemaEmpty());
+    let tools = tr.ToolDescriptors(r);
+    AssertEq(Json.Len(tools), 2);
+    AssertEq(Json.AsString(Json.Get(tools, "[0].name")), "t.one");
+    AssertEq(Json.AsString(Json.Get(tools, "[1].name")), "t.two");
+}
+
+@Test
+fn CallToolDispatchesToExecutor() {
+    let r = tr.RegistryNew();
+    tr.ToolRegister(r, "t.one", "One", "first", tr.SchemaEmpty());
+    let args = Json.Object();
+    Json.Put(args, "a", Json.FromI64(7));
+    let resp = tr.CallTool(r, "t.one", args, Exec());
+    AssertEq(Json.AsBool(Json.Get(resp, "ok")), true);
+    AssertEq(Json.AsI64(Json.Get(resp, "a")), 7);
+    AssertEq(Json.AsString(Json.Get(resp, "tool")), "t.one");
+    AssertEq(r.calls, 1);
+}
+
+@Test
+fn UnknownToolAndBadArgumentsAreRejected() {
+    let r = tr.RegistryNew();
+    tr.ToolRegister(r, "t.one", "One", "first", tr.SchemaEmpty());
+    let unknown = tr.CallTool(r, "nope", Json.Object(), Exec());
+    AssertEq(Json.AsBool(Json.Get(unknown, "ok")), false);
+    Assert(Json.AsString(Json.Get(unknown, "error")).Contains("unknown tool"));
+    AssertEq(r.rejected, 1);
+    AssertEq(r.calls, 0);
+
+    let bad = tr.CallTool(r, "t.one", Json.Array(), Exec());
+    AssertEq(Json.AsBool(Json.Get(bad, "ok")), false);
+    Assert(Json.AsString(Json.Get(bad, "error")).Contains("invalid arguments"));
+    AssertEq(r.rejected, 2);
+    AssertEq(r.calls, 0);
+}
+
+@Test
+fn ResourcesReadReturnsRegisteredContent() {
+    let r = tr.RegistryNew();
+    AssertEq(tr.ResourceRegister(r, "blackengine://scene", "Scene", "scene", "application/yaml"), true);
+    AssertEq(tr.ResourceRegister(r, "blackengine://scene", "Dup", "dup", "text/plain"), false);
+    AssertEq(tr.ResourceCount(r), 1);
+    let resp = tr.ReadResource(r, "blackengine://scene", new MapReader { });
+    AssertEq(Json.AsBool(Json.Get(resp, "ok")), true);
+    AssertEq(Json.AsString(Json.Get(resp, "uri")), "blackengine://scene");
+    AssertEq(Json.AsString(Json.Get(resp, "mimeType")), "application/yaml");
+    AssertEq(Json.AsString(Json.Get(resp, "text")), "content:blackengine://scene");
+
+    let bad = tr.ReadResource(r, "nope://x", new MapReader { });
+    AssertEq(Json.AsBool(Json.Get(bad, "ok")), false);
+    Assert(Json.AsString(Json.Get(bad, "error")).Contains("unknown resource"));
+}
+
+@Test
+fn ResourceDescriptorsListMetadata() {
+    let r = tr.RegistryNew();
+    tr.ResourceRegister(r, "blackengine://scene", "Scene", "scene yaml", "application/yaml");
+    let res = tr.ResourceDescriptors(r);
+    AssertEq(Json.Len(res), 1);
+    AssertEq(Json.AsString(Json.Get(res, "[0].uri")), "blackengine://scene");
+    AssertEq(Json.AsString(Json.Get(res, "[0].mimeType")), "application/yaml");
+}
+
+@Test
+fn SchemaHelpersBuildDescriptors() {
+    let props = Json.Object();
+    Json.Put(props, "id", tr.PropInt("Entity id."));
+    Json.Put(props, "weight", tr.PropNum("Weight."));
+    Json.Put(props, "name", tr.PropStr("Name."));
+    Json.Put(props, "visible", tr.PropBool("Visible."));
+    let req = Json.Array();
+    Json.Push(req, Json.FromString("id"));
+    let schema = tr.SchemaObject(props, req);
+    AssertEq(Json.AsString(Json.Get(schema, "type")), "object");
+    AssertEq(Json.AsString(Json.Get(schema, "properties.id.type")), "integer");
+    AssertEq(Json.AsString(Json.Get(schema, "properties.weight.type")), "number");
+    AssertEq(Json.AsString(Json.Get(schema, "properties.name.type")), "string");
+    AssertEq(Json.AsString(Json.Get(schema, "properties.visible.type")), "boolean");
+    AssertEq(Json.AsString(Json.Get(schema, "required[0]")), "id");
+
+    let empty = tr.SchemaEmpty();
+    AssertEq(Json.Len(Json.Get(empty, "properties")), 0);
+    AssertEq(Json.AsBool(Json.Get(tr.ToolOk(), "ok")), true);
+    let err = tr.ToolError("boom");
+    AssertEq(Json.AsBool(Json.Get(err, "ok")), false);
+    AssertEq(Json.AsString(Json.Get(err, "error")), "boom");
+}
+
+@Test
+fn RegistryStatsReportsCounters() {
+    let r = tr.RegistryNew();
+    tr.ToolRegister(r, "t.one", "One", "first", tr.SchemaEmpty());
+    tr.CallTool(r, "t.one", Json.Object(), Exec());
+    tr.CallTool(r, "missing", Json.Object(), Exec());
+    AssertEq(tr.RegistryStats(r), "tools=1 calls=1 rejected=1");
+}

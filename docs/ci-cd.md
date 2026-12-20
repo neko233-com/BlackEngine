@@ -10,12 +10,12 @@
 | `ci/blackengine-ci.ps1` | 唯一命令入口：`plan` / `run` / `doctor` / `self-test`。`-DryRun` 只解析步骤并写报告。 |
 | `ci/test-ci.ps1` | 离线测试：dispatcher 计划/参数透传/dry-run/失败路径/报告字段/主机平台自适应 + BuildWorld 配置静态审计、24 项目离线 dry-run plan、`verify-buildworld.ps1 -StaticOnly`（180 项断言）。 |
 | `ci/buildworld/projects.json` | 24 个 BuildWorld 项目注册表：8 平台 × `dev`/`staging`/`prod`，每项声明 SCM 流水线路径与项目级 `DEPLOY_ENV`。 |
-| `ci/buildworld/pipelines/blackengine-common.pipeline.ts` | 公共门禁（gate/check/test/visual/render/pack/shader-*/hot/smoke，Windows/Linux/macOS 通用）。 |
+| `ci/buildworld/pipelines/blackengine-common.pipeline.ts` | 公共门禁（gate/check/test/agent/visual/render/pack/shader-*/hot/smoke，Windows/Linux/macOS 通用）。 |
 | `ci/buildworld/pipelines/blackengine-windows.pipeline.ts` | Windows x64 Player：`windows-release` = MSI + 源包 + 引擎 zip。 |
 | `ci/buildworld/pipelines/blackengine-android.pipeline.ts` | Android：`android-release` = APK（可选 AAB）+ 引擎 zip。 |
 | `ci/buildworld/pipelines/blackengine-ios.pipeline.ts` | iOS：源包；设置 `APPLE_TEAM_ID` 时在 macOS arm64 追加 `tools/ios/archive.ps1` 签名归档。 |
 | `ci/buildworld/pipelines/blackengine-web.pipeline.ts` | Web（WebGPU）；`minigame` 阶段导出微信/抖音小游戏。 |
-| `ci/buildworld/pipelines/blackengine-linux.pipeline.ts` | Linux x64 门禁：`gate` = check + test + shader-lint + visual；不调 pack/player 打包。 |
+| `ci/buildworld/pipelines/blackengine-linux.pipeline.ts` | Linux x64 门禁：`gate` = check + test + agent + shader-lint + visual；不调 pack/player 打包。 |
 | `ci/buildworld/pipelines/blackengine-hot-update.pipeline.ts` | 热更本地全流程验证（`tools/verify-hot-update.ps1`）。 |
 | `ci/buildworld/pipelines/blackengine-release.pipeline.ts` | 多平台多环境发布编排器：单 build 内按 `RUN_*` 参数依次调用 dispatcher，未选中的平台阶段跳过。 |
 | `ci/buildworld/register-projects.ps1` | 通过 BuildWorld HTTP API 创建/更新 24 个 SCM 项目、写入项目级 `DEPLOY_ENV` 并调用项目校验；`-PlanOnly` 只打印动作矩阵。 |
@@ -55,6 +55,7 @@ pwsh -NoProfile -File ci\blackengine-ci.ps1 doctor
 |---|---|---|
 | `check` | `tools/be.ps1 status` | 环境/能力面自检 |
 | `test` | `scripts/test.ps1 -Jobs N [-RequireNativeCoverage]` | 解释器 + native 套件；`-RequireNativeCoverage` 要求 native 覆盖 |
+| `agent` | `scripts/test-agent.ps1` | 引擎 CLI 验收：`tools/be.ps1 agent` 实跑 `tools/resources/resource/stats/call/batch/pack`，写 `build/ci/agent-cli.json` |
 | `visual` | `tools/be.ps1 verify-shots`（`src/tools/VerifyShots.wang`） | 截图视觉验证门禁 |
 | `render` | `tools/be.ps1 render demo` | 跑 native 产物 |
 | `pack` | `scripts/pack.ps1 [-Version V]` | 引擎 zip + SHA256SUMS（仅 Windows x64 host） |
@@ -67,7 +68,7 @@ pwsh -NoProfile -File ci\blackengine-ci.ps1 doctor
 | `shader-lint` | `tools/shader2d.ps1 -Action lint` | 离线 shader2d 契约 lint（无 GPU/窗口）：内置 GLSL 契约与 diagnose CLI 静态检查 |
 | `shader-probe` | `tools/shader2d.ps1 -Action probe [-RequireGpu]` | 实时 GLSL compile/link 探针：valid / broken-vertex / broken-fragment / varying-mismatch / offline-contract 五类用例；无宿主后端时输出 `gpu=unavailable`，`-RequireGpu` 时直接失败 |
 | `shader-verify` | `tools/shader2d.ps1 -Action verify [-RequireGpu]` | 完整 shader2d 套件：10 VM + 10 native 单测、AOT diagnose lint/probe、16 像素图集校验 |
-| `gate` | `check` + `test` + `shader-lint` + `visual` | 跨平台门禁（含 Linux agent），不含 Windows-only `pack` |
+| `gate` | `check` + `test` + `agent` + `shader-lint` + `visual` | 跨平台门禁（含 Linux agent），不含 Windows-only `pack` |
 | `all` | `check` + `test` + `visual` + `pack` | Windows host 打包门禁 |
 | `<平台>-release` | 平台 stage（仅 `windows-release` 追加 `pack`） | 发布用组合阶段 |
 | `smoke` | 内置 PowerShell 打印 JSON | dispatcher 自测用 |

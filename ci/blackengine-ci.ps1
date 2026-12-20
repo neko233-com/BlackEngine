@@ -12,6 +12,7 @@
     Stages:
       check       environment report (tools/be.ps1 status)
       test        scripts/test.ps1 (-Jobs, optional -RequireNativeCoverage)
+      agent       scripts/test-agent.ps1 (engine CLI tool surface: tools/call/batch/pack)
       visual      tools/be.ps1 verify-shots (src/tools/VerifyShots.wang)
       render      tools/be.ps1 render demo
       pack        scripts/pack.ps1 (engine zip + SHA256SUMS; Windows x64 host only)
@@ -24,7 +25,7 @@
       shader-lint  tools/shader2d.ps1 -Action lint (offline contract lint, no GPU)
       shader-probe tools/shader2d.ps1 -Action probe (live GLSL compile/link diagnostics)
       shader-verify tools/shader2d.ps1 -Action verify (full 10 VM + 10 native + pixel suite)
-      gate        check + test + shader-lint + visual (cross-platform, no pack)
+      gate        check + test + agent + shader-lint + visual (cross-platform, no pack)
       all         check + test + visual + pack (Windows host pack gate)
       smoke       dispatcher self check (used by ci/test-ci.ps1)
       windows-release / android-release / ios-release / web-release / pack-release:
@@ -107,6 +108,9 @@ function Get-StageSteps([string]$Name) {
             if ($RequireNativeCoverage) { $a += '-RequireNativeCoverage' }
             return @(New-Step 'tests' 'scripts/test.ps1' $a)
         }
+        'agent' {
+            return @(New-Step 'agent-cli' 'scripts/test-agent.ps1' @())
+        }
         'visual' {
             return @(New-Step 'verify-shots' 'tools/be.ps1' @('verify-shots'))
         }
@@ -163,7 +167,7 @@ function Get-StageSteps([string]$Name) {
             return @(New-Step 'shader2d-verify' 'tools/shader2d.ps1' $a)
         }
         'gate' {
-            return @(Get-StageSteps 'check') + @(Get-StageSteps 'test') + @(Get-StageSteps 'shader-lint') + @(Get-StageSteps 'visual')
+            return @(Get-StageSteps 'check') + @(Get-StageSteps 'test') + @(Get-StageSteps 'agent') + @(Get-StageSteps 'shader-lint') + @(Get-StageSteps 'visual')
         }
         'smoke' {
             $payload = '{"ok":true,"stage":"smoke"}'
@@ -178,7 +182,7 @@ function Get-StageSteps([string]$Name) {
         'web-release' { return @(Get-StageSteps 'web') }
         'pack-release' { return @(Get-StageSteps 'pack') }
         default {
-            $known = 'check,test,visual,render,pack,windows,android,ios,web,minigame,hot,shader-lint,shader-probe,shader-verify,gate,all,windows-release,android-release,ios-release,web-release,pack-release,smoke'
+            $known = 'check,test,agent,visual,render,pack,windows,android,ios,web,minigame,hot,shader-lint,shader-probe,shader-verify,gate,all,windows-release,android-release,ios-release,web-release,pack-release,smoke'
             if ($Name -match '^(dev|staging|prod)\.') { return (Get-StageSteps ($Name -replace '^[^.]+\.', '')) }
             throw "unknown stage '$Name' (known: $known)"
         }
@@ -242,7 +246,7 @@ if ($Command -eq 'plan') {
 
 if ($Command -eq 'self-test') {
     # Structural checks that need no child processes: every stage resolves to >= 1 step.
-    $names = 'check', 'test', 'visual', 'render', 'pack', 'windows', 'android', 'ios', 'web', 'hot',
+    $names = 'check', 'test', 'agent', 'visual', 'render', 'pack', 'windows', 'android', 'ios', 'web', 'hot',
         'shader-lint', 'shader-probe', 'shader-verify', 'gate', 'all',
         'windows-release', 'android-release', 'ios-release', 'web-release', 'pack-release', 'smoke'
     $errors = [System.Collections.Generic.List[string]]::new()

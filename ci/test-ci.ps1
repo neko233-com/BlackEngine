@@ -30,7 +30,7 @@ function Invoke-Json([string[]]$Arguments) {
 $r = Invoke-Json @('self-test')
 Check 'self-test exits 0' ($r.ExitCode -eq 0) $r.Text
 Check 'self-test ok' ($r.Json -and $r.Json.ok -eq $true) $r.Text
-Check 'self-test knew 21 stages' ($r.Json -and $r.Json.stages -eq 21)
+Check 'self-test knew 22 stages' ($r.Json -and $r.Json.stages -eq 22)
 
 $r = Invoke-Json @('plan', '-Stage', 'windows-release', '-Project', 'build/garden', '-Version', '0.3.1', '-UpdateUrl', 'https://feed.invalid/', '-PublicKey', 'abcd', '-Env', 'staging')
 Check 'plan windows-release exits 0' ($r.ExitCode -eq 0) $r.Text
@@ -52,6 +52,9 @@ Check 'all visual stage calls be verify-shots' ($r.Json.steps[2].tool -eq 'tools
 
 $r = Invoke-Json @('plan', '-Stage', 'visual')
 Check 'visual stage is be verify-shots' ($r.ExitCode -eq 0 -and $r.Json.steps.Count -eq 1 -and $r.Json.steps[0].command -eq 'tools/be.ps1 verify-shots') $r.Text
+
+$r = Invoke-Json @('plan', '-Stage', 'agent')
+Check 'agent stage runs test-agent.ps1' ($r.ExitCode -eq 0 -and $r.Json.steps.Count -eq 1 -and $r.Json.steps[0].tool -eq 'scripts/test-agent.ps1') $r.Text
 
 $r = Invoke-Json @('plan', '-Stage', 'windows-release', '-Env', 'staging')
 Check 'relative artifacts base stays inside workspace' ((($r.Json.outDir -replace '\\', '/')) -eq ((Join-Path $root 'build/ci') -replace '\\', '/')) "$($r.Json.outDir)"
@@ -112,7 +115,7 @@ Check 'hot writes under ci/hot' (($r.Json.steps[0].arguments -join ' ') -match '
 
 $r = Invoke-Json @('plan', '-Stage', 'gate', '-Env', 'staging')
 $gateNames = @($r.Json.steps | ForEach-Object name)
-Check 'gate expands to check+test+shader-lint+visual' (($gateNames -join ',') -eq 'environment,tests,shader2d-lint,verify-shots') ($gateNames -join ',')
+Check 'gate expands to check+test+agent+shader-lint+visual' (($gateNames -join ',') -eq 'environment,tests,agent-cli,shader2d-lint,verify-shots') ($gateNames -join ',')
 Check 'plan records env' ($r.Json.env -eq 'staging')
 
 $shaderDry = Join-Path $out 'shader-dry.json'
@@ -151,6 +154,15 @@ Check 'legacy CI directory removed' (-not (Test-Path -LiteralPath (Join-Path $ro
 $legacyFiles = @(Get-ChildItem -LiteralPath (Join-Path $root 'ci') -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like ('Jen' + 'kinsfile.*') })
 Check 'no legacy pipeline files under ci' ($legacyFiles.Count -eq 0) "count=$($legacyFiles.Count)"
 
+# ---- MCP convergence: engine CLI only, no standalone server/transport ----
+foreach ($removed in @('src/McpServer.wang', 'src/tools/McpTransport.wang', 'tests/McpTransport.test.wang', 'tests/McpReadLine.repro.wang', 'docs/mcp-aot.md', 'docs/agent-mcp.md')) {
+    Check "standalone MCP file removed: $removed" (-not (Test-Path -LiteralPath (Join-Path $root $removed)))
+}
+Check 'engine CLI doc exists' (Test-Path -LiteralPath (Join-Path $root 'docs/agent-cli.md'))
+Check 'tool registry module exists' (Test-Path -LiteralPath (Join-Path $root 'src/tools/ToolRegistry.wang'))
+Check 'editor tools module exists' (Test-Path -LiteralPath (Join-Path $root 'src/editor/EditorTools.wang'))
+Check 'agent CLI test script exists' (Test-Path -LiteralPath (Join-Path $root 'scripts/test-agent.ps1'))
+
 $envWhitelist = @('dev', 'staging', 'prod', 'wechat', 'douyin')
 $pipelineFiles = @()
 foreach ($rel in $pipelinePaths) {
@@ -173,7 +185,7 @@ foreach ($rel in $pipelinePaths) {
 }
 $commonText = ($pipelineFiles | Where-Object { $_.Name -eq 'blackengine-common.pipeline.ts' } | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw })
 Check 'common declares BE_HOT_FULL' ($commonText -match "parameter\('BE_HOT_FULL', 'boolean'")
-foreach ($stageName in @('check', 'test', 'gate', 'all', 'pack', 'shader-lint', 'shader-probe', 'shader-verify', 'hot')) {
+foreach ($stageName in @('check', 'test', 'agent', 'gate', 'all', 'pack', 'shader-lint', 'shader-probe', 'shader-verify', 'hot')) {
     Check "common exposes stage $stageName" ($commonText -match "'$stageName'")
 }
 $releaseText = ($pipelineFiles | Where-Object { $_.Name -eq 'blackengine-release.pipeline.ts' } | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw })
@@ -195,7 +207,7 @@ $bwStaticText = (& $pwsh -NoProfile -NonInteractive -File (Join-Path $buildworld
 Check 'buildworld static verification exits 0' ($LASTEXITCODE -eq 0) $bwStaticText
 
 # ---- pure pwsh + Wang rule: no banned interpreter in CI sources ----
-$ciSources = @((Join-Path $root 'ci/blackengine-ci.ps1')) + @($pipelineFiles.FullName) + @((Join-Path $buildworldDir 'buildworld-common.ps1'), (Join-Path $buildworldDir 'register-projects.ps1'), (Join-Path $buildworldDir 'verify-buildworld.ps1'), (Join-Path $buildworldDir 'plan-buildworld.ps1'))
+$ciSources = @((Join-Path $root 'ci/blackengine-ci.ps1'), (Join-Path $root 'scripts/test-agent.ps1')) + @($pipelineFiles.FullName) + @((Join-Path $buildworldDir 'buildworld-common.ps1'), (Join-Path $buildworldDir 'register-projects.ps1'), (Join-Path $buildworldDir 'verify-buildworld.ps1'), (Join-Path $buildworldDir 'plan-buildworld.ps1'))
 foreach ($src in $ciSources) {
     $srcText = Get-Content -LiteralPath $src -Raw
     $name = [IO.Path]::GetFileName($src)

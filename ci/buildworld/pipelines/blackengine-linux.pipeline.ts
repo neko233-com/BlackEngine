@@ -11,10 +11,10 @@ export default definePipeline({
   disableConcurrent: true,
   parameters: [
     parameter('LINUX_STAGE', 'choice', {
-      choices: ['gate', 'check', 'test', 'shader-lint', 'shader-probe', 'shader-verify', 'visual', 'hot', 'smoke'],
+      choices: ['gate', 'check', 'test', 'agent', 'shader-lint', 'shader-probe', 'shader-verify', 'visual', 'hot', 'smoke'],
       default: 'gate',
       required: true,
-      description: 'Linux 门禁阶段；gate = check + test + shader-lint + visual',
+      description: 'Linux 门禁阶段；gate = check + test + agent + shader-lint + visual',
     }),
     parameter('DEPLOY_ENV', 'choice', { choices: ['dev', 'staging', 'prod'], default: 'dev', required: true }),
     parameter('PROJECT_DIR', 'string', { default: '', description: '可选项目目录（相对仓库根）' }),

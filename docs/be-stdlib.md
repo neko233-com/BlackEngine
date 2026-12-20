@@ -41,7 +41,7 @@ fn step(state: State, dt: float64) {
 
 ## 3. YAML 优先、JSON 仅互操作
 
-**格式选择**：场景/配置/存档走 `SerDump` / `SerParse`（YAML 1.2 子集，缩进映射 + `- ` 序列 + 标量为 int/float/bool/null/单引号或双引号字符串 + 行首 `#` 注释）。JSON 只在 `SerToJson` / `SerFromJson`（wire/MCP）出现。理由：
+**格式选择**：场景/配置/存档走 `SerDump` / `SerParse`（YAML 1.2 子集，缩进映射 + `- ` 序列 + 标量为 int/float/bool/null/单引号或双引号字符串 + 行首 `#` 注释）。JSON 只在 `SerToJson` / `SerFromJson`（wire/工具 schema）出现。理由：
 
 1. 内建 `json.*` 值对象键序在不同后端不一致（解释器排序、native 保留插入序），`SerDump` 显式 `CollSortString(keys)` 后两后端逐字节一致。
 2. 内建 `Yaml.Stringify` 在 native AOT 直接 unsupported；内建 `Yaml.Parse` 在 native AOT 对多位整数/浮点产生损坏的 json（`a: 12` 再 `Json.Stringify` 触发 `0xc0000005`；`a: 1.5` 读回 `0`）。所以读写入口全部自实现，可验证两后端一致。
