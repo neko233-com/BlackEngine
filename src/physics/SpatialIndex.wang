@@ -5,9 +5,9 @@
 //                          auto split + merge, strict boundary handling.
 //   * SapIndex           - Sweep-and-Prune over sorted AABB intervals, with
 //                          explicit update => remove + reinsert (dynamic AABB).
+//   * BvhIndex           - deterministic median-split BVH, rebuilt from the
+//                          active set on demand; bounded node pool + depth.
 //   * BroadphaseIndex    - facade with mode + Stats + Reset/scratch reuse.
-// BVH is [planned]: selecting the mode returns an explicit error, never a
-// silent fallback.
 //
 // Hard rules honoured:
 //   - no top-level var, no wall clock, no randomness, no globals;
@@ -51,11 +51,15 @@ pub fn SpErrSnapshotCode() -> int64 { return SpErrSnapshot; }
 let SpModeTree2D: int64 = 0;
 let SpModeTree3D: int64 = 1;
 let SpModeSap: int64 = 2;
-let SpModeBvhPlanned: int64 = 3;
+// SpModeBvh is the canonical BVH mode code. SpModeBvhPlanned is kept as a
+// back-compat alias for older callers; both resolve to the same value 3.
+let SpModeBvh: int64 = 3;
+let SpModeBvhPlanned: int64 = SpModeBvh;
 
 pub fn SpModeTree2DCode() -> int64 { return SpModeTree2D; }
 pub fn SpModeTree3DCode() -> int64 { return SpModeTree3D; }
 pub fn SpModeSapCode() -> int64 { return SpModeSap; }
+pub fn SpModeBvhCode() -> int64 { return SpModeBvh; }
 pub fn SpModeBvhPlannedCode() -> int64 { return SpModeBvhPlanned; }
 
 // ---------------------------------------------------------------------------
@@ -141,6 +145,16 @@ fn AabbFits(outer: Aabb, inner: Aabb, dims: int64) -> bool {
         if (inner.min_z < outer.min_z || inner.max_z > outer.max_z) { return false; }
     }
     return true;
+}
+
+// Grow `out` to contain `other` (inclusive faces).
+fn AabbUnion(out: Aabb, other: Aabb) {
+    if (other.min_x < out.min_x) { out.min_x = other.min_x; }
+    if (other.min_y < out.min_y) { out.min_y = other.min_y; }
+    if (other.min_z < out.min_z) { out.min_z = other.min_z; }
+    if (other.max_x > out.max_x) { out.max_x = other.max_x; }
+    if (other.max_y > out.max_y) { out.max_y = other.max_y; }
+    if (other.max_z > out.max_z) { out.max_z = other.max_z; }
 }
 
 fn AabbMinAxis(b: Aabb, axis: int64) -> int64 {
@@ -1029,6 +1043,481 @@ pub fn SapIsActive(s: SapIndex, id: int64) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// BVH (deterministic median split; rebuilt from the active set on demand)
+//
+// Build rules, all input-order independent:
+//   * active ids are collected in ascending id order;
+//   * each internal node splits on its longest extent axis;
+//   * ids are sorted by (centroid[axis], id) and split at the median, so a
+//     node always goes to the deterministic half;
+//   * leaves hold up to leaf_cap items, or stop at max_depth.
+// The node pool is preallocated in New(); exhaustion is an explicit
+// SpErrCapacity error, never a silent drop of an AABB.
+// ---------------------------------------------------------------------------
+
+pub class BvhNode {
+    bounds: Aabb;
+    left: int64;            // -1 for a leaf
+    right: int64;
+    depth: int64;
+    items: List<int64>;    // leaf ids; empty for internal nodes
+}
+
+pub class BvhIndex {
+    dims: int64;
+    limit: int64;
+    stride: int64;
+    bounds: Aabb;
+    leaf_cap: int64;
+    max_depth: int64;
+    max_nodes: int64;
+    nodes: List<BvhNode>;
+    free_nodes: List<int64>;
+    node_count: int64;
+    root: int64;
+    boxes: List<Aabb>;
+    active: List<int64>;
+    count: int64;
+    built: bool;
+    raw_scratch: List<int64>;
+    hit_scratch: List<int64>;
+    queries: int64;
+    inserts: int64;
+    removals: int64;
+    updates: int64;
+    reinserts: int64;
+    comparisons: int64;
+    pair_count: int64;
+    last_code: int64;
+    last_error: string;
+}
+
+fn BvhError(b: BvhIndex, code: int64, msg: string) {
+    b.last_code = code;
+    b.last_error = msg;
+}
+
+pub fn BvhNew(dims: int64, bounds: Aabb, limit: int64, leaf_cap: int64,
+              max_depth: int64, max_nodes: int64) -> BvhIndex {
+    var d = dims;
+    if (d != 2 && d != 3) { d = 2; }
+    var lim = limit;
+    if (lim < 1) { lim = 1; }
+    var lc = leaf_cap;
+    if (lc < 1) { lc = 1; }
+    var md = max_depth;
+    if (md < 0) { md = 0; }
+    var mn = max_nodes;
+    if (mn < 1) { mn = 1; }
+
+    var nodes: List<BvhNode> = List.New();
+    var free_nodes: List<int64> = List.New();
+    var i: int64 = 0;
+    while (i < mn) {
+        nodes.Push(new BvhNode {
+            bounds: Aabb2Q(0, 0, 0, 0), left: -1, right: -1, depth: 0,
+            items: List.New(),
+        });
+        free_nodes.Push(i);
+        i += 1;
+    }
+
+    var boxes: List<Aabb> = List.New();
+    var active: List<int64> = List.New();
+    i = 0;
+    while (i < lim) {
+        boxes.Push(Aabb2Q(0, 0, 0, 0));
+        active.Push(0);
+        i += 1;
+    }
+
+    return new BvhIndex {
+        dims: d, limit: lim, stride: lim + 1, bounds: AabbClone(bounds),
+        leaf_cap: lc, max_depth: md, max_nodes: mn,
+        nodes: nodes, free_nodes: free_nodes, node_count: 0, root: -1,
+        boxes: boxes, active: active, count: 0, built: false,
+        raw_scratch: List.New(), hit_scratch: List.New(),
+        queries: 0, inserts: 0, removals: 0, updates: 0,
+        reinserts: 0, comparisons: 0, pair_count: 0,
+        last_code: SpOk, last_error: "",
+    };
+}
+
+fn BvhAlloc(b: BvhIndex) -> int64 {
+    if (b.free_nodes.Len() == 0) { return -1; }
+    let top = b.free_nodes.Len() - 1;
+    let idx = b.free_nodes.Remove(top as int32);
+    b.node_count += 1;
+    let n = b.nodes.Get(idx as int32);
+    n.left = -1;
+    n.right = -1;
+    n.depth = 0;
+    n.items.Clear();
+    return idx;
+}
+
+fn BvhReleaseAll(b: BvhIndex) {
+    b.free_nodes.Clear();
+    var i: int64 = 0;
+    while (i < b.max_nodes) {
+        b.free_nodes.Push(i);
+        i += 1;
+    }
+    b.node_count = 0;
+    b.root = -1;
+}
+
+fn BvhCenterAxis(b: BvhIndex, id: int64, axis: int64) -> int64 {
+    let box = b.boxes.Get(id as int32);
+    if (axis == 0) { return box.min_x + box.max_x; }
+    if (axis == 1) { return box.min_y + box.max_y; }
+    return box.min_z + box.max_z;
+}
+
+// Stable order by (centroid[axis], id).
+fn BvhLess(b: BvhIndex, a: int64, c: int64, axis: int64) -> bool {
+    let ca = BvhCenterAxis(b, a, axis);
+    let cc = BvhCenterAxis(b, c, axis);
+    if (ca < cc) { return true; }
+    if (ca > cc) { return false; }
+    return a < c;
+}
+
+fn BvhSortByAxis(b: BvhIndex, ids: List<int64>, axis: int64) {
+    let n = ids.Len();
+    var i: int64 = 1;
+    while (i < n) {
+        let key = ids.Get(i as int32);
+        var j: int64 = i - 1;
+        while (j >= 0) {
+            let cur = ids.Get(j as int32);
+            if (BvhLess(b, cur, key, axis)) { break; }
+            ids.Set((j + 1) as int32, cur);
+            j -= 1;
+        }
+        ids.Set((j + 1) as int32, key);
+        i += 1;
+    }
+}
+
+fn BvhLongestAxis(bounds: Aabb, dims: int64) -> int64 {
+    let ex = bounds.max_x - bounds.min_x;
+    let ey = bounds.max_y - bounds.min_y;
+    if (dims == 2) {
+        if (ey > ex) { return 1; }
+        return 0;
+    }
+    let ez = bounds.max_z - bounds.min_z;
+    if (ex >= ey && ex >= ez) { return 0; }
+    if (ey >= ez) { return 1; }
+    return 2;
+}
+
+fn BvhTakeSlice(src: List<int64>, from: int64, to: int64) -> List<int64> {
+    var out: List<int64> = List.New();
+    var k = from;
+    while (k < to) {
+        out.Push(src.Get(k as int32));
+        k += 1;
+    }
+    return out;
+}
+
+fn BvhBuildNode(b: BvhIndex, ids: List<int64>, depth: int64) -> int64 {
+    let ni = BvhAlloc(b);
+    if (ni < 0) {
+        BvhError(b, SpErrCapacity, "spatial index: BVH node pool exhausted");
+        return -1;
+    }
+    let n = b.nodes.Get(ni as int32);
+    n.depth = depth;
+
+    var first = true;
+    var k: int64 = 0;
+    while (k < ids.Len()) {
+        let box = b.boxes.Get(ids.Get(k as int32) as int32);
+        if (first) { AabbSet(n.bounds, box); first = false; }
+        else { AabbUnion(n.bounds, box); }
+        k += 1;
+    }
+
+    if (ids.Len() <= b.leaf_cap || depth >= b.max_depth) {
+        k = 0;
+        while (k < ids.Len()) {
+            n.items.Push(ids.Get(k as int32));
+            k += 1;
+        }
+        return ni;
+    }
+
+    let axis = BvhLongestAxis(n.bounds, b.dims);
+    BvhSortByAxis(b, ids, axis);
+    let m = ids.Len() / 2;
+    let left = BvhTakeSlice(ids, 0, m);
+    let right = BvhTakeSlice(ids, m, ids.Len());
+    let lc = BvhBuildNode(b, left, depth + 1);
+    if (lc < 0) { return -1; }
+    let rc = BvhBuildNode(b, right, depth + 1);
+    if (rc < 0) { return -1; }
+    n.left = lc;
+    n.right = rc;
+    AabbSet(n.bounds, b.nodes.Get(lc as int32).bounds);
+    AabbUnion(n.bounds, b.nodes.Get(rc as int32).bounds);
+    return ni;
+}
+
+fn BvhEnsureBuild(b: BvhIndex) -> bool {
+    if (b.built) { return true; }
+    BvhReleaseAll(b);
+    BvhError(b, SpOk, "");
+    var ids: List<int64> = List.New();
+    var id: int64 = 0;
+    while (id < b.limit) {
+        if (b.active.Get(id as int32) == 1) { ids.Push(id); }
+        id += 1;
+    }
+    if (ids.Len() == 0) {
+        b.built = true;
+        return true;
+    }
+    b.root = BvhBuildNode(b, ids, 0);
+    if (b.root < 0) {
+        b.built = false;
+        return false;
+    }
+    b.built = true;
+    return true;
+}
+
+pub fn BvhInsert(b: BvhIndex, id: int64, box: Aabb) -> bool {
+    BvhError(b, SpOk, "");
+    if (id < 0 || id >= b.limit) {
+        BvhError(b, SpErrIdRange, "spatial index: id out of range");
+        return false;
+    }
+    if (b.active.Get(id as int32) == 1) {
+        BvhError(b, SpErrDuplicateId, "spatial index: duplicate id");
+        return false;
+    }
+    if (!AabbOk(box, b.dims)) {
+        BvhError(b, SpErrEmptyAabb, "spatial index: empty or inverted AABB");
+        return false;
+    }
+    if (!AabbFits(b.bounds, box, b.dims)) {
+        BvhError(b, SpErrBounds, "spatial index: AABB outside world bounds");
+        return false;
+    }
+    b.active.Set(id as int32, 1);
+    AabbSet(b.boxes.Get(id as int32), box);
+    b.count += 1;
+    b.inserts += 1;
+    b.built = false;
+    return true;
+}
+
+pub fn BvhRemove(b: BvhIndex, id: int64) -> bool {
+    BvhError(b, SpOk, "");
+    if (id < 0 || id >= b.limit) {
+        BvhError(b, SpErrIdRange, "spatial index: id out of range");
+        return false;
+    }
+    if (b.active.Get(id as int32) == 0) {
+        BvhError(b, SpErrNotFound, "spatial index: id not registered");
+        return false;
+    }
+    b.active.Set(id as int32, 0);
+    b.count -= 1;
+    b.removals += 1;
+    b.built = false;
+    return true;
+}
+
+pub fn BvhUpdate(b: BvhIndex, id: int64, box: Aabb) -> bool {
+    BvhError(b, SpOk, "");
+    if (id < 0 || id >= b.limit) {
+        BvhError(b, SpErrIdRange, "spatial index: id out of range");
+        return false;
+    }
+    if (b.active.Get(id as int32) == 0) {
+        BvhError(b, SpErrNotFound, "spatial index: id not registered");
+        return false;
+    }
+    if (!AabbOk(box, b.dims)) {
+        BvhError(b, SpErrEmptyAabb, "spatial index: empty or inverted AABB");
+        return false;
+    }
+    if (!AabbFits(b.bounds, box, b.dims)) {
+        BvhError(b, SpErrBounds, "spatial index: AABB outside world bounds");
+        return false;
+    }
+    let old = b.boxes.Get(id as int32);
+    if (old.min_x == box.min_x && old.min_y == box.min_y && old.min_z == box.min_z
+        && old.max_x == box.max_x && old.max_y == box.max_y && old.max_z == box.max_z) {
+        return true; // no-op: identical box, no rebuild
+    }
+    AabbSet(b.boxes.Get(id as int32), box);
+    b.updates += 1;
+    b.reinserts += 1;
+    b.built = false;
+    return true;
+}
+
+fn BvhPairSub(b: BvhIndex, a: int64, c: int64, raw: List<int64>) {
+    let na = b.nodes.Get(a as int32);
+    let nc = b.nodes.Get(c as int32);
+    if (!AabbOverlap(na.bounds, nc.bounds, b.dims)) { return; }
+    let leaf_a = na.left < 0;
+    let leaf_c = nc.left < 0;
+    if (leaf_a && leaf_c) {
+        var i: int64 = 0;
+        while (i < na.items.Len()) {
+            let x = na.items.Get(i as int32);
+            var j: int64 = 0;
+            while (j < nc.items.Len()) {
+                let y = nc.items.Get(j as int32);
+                b.comparisons += 1;
+                if (AabbOverlap(b.boxes.Get(x as int32), b.boxes.Get(y as int32), b.dims)) {
+                    raw.Push(PairMake(x, y, b.stride));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        return;
+    }
+    if (leaf_a) {
+        BvhPairSub(b, a, nc.left, raw);
+        BvhPairSub(b, a, nc.right, raw);
+        return;
+    }
+    if (leaf_c) {
+        BvhPairSub(b, na.left, c, raw);
+        BvhPairSub(b, na.right, c, raw);
+        return;
+    }
+    BvhPairSub(b, na.left, nc.left, raw);
+    BvhPairSub(b, na.left, nc.right, raw);
+    BvhPairSub(b, na.right, nc.left, raw);
+    BvhPairSub(b, na.right, nc.right, raw);
+}
+
+fn BvhEmitNode(b: BvhIndex, ni: int64, raw: List<int64>) {
+    let n = b.nodes.Get(ni as int32);
+    if (n.left < 0) {
+        var i: int64 = 0;
+        while (i < n.items.Len()) {
+            let x = n.items.Get(i as int32);
+            var j: int64 = i + 1;
+            while (j < n.items.Len()) {
+                let y = n.items.Get(j as int32);
+                b.comparisons += 1;
+                if (AabbOverlap(b.boxes.Get(x as int32), b.boxes.Get(y as int32), b.dims)) {
+                    raw.Push(PairMake(x, y, b.stride));
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        return;
+    }
+    BvhEmitNode(b, n.left, raw);
+    BvhEmitNode(b, n.right, raw);
+    BvhPairSub(b, n.left, n.right, raw);
+}
+
+pub fn BvhFindPairs(b: BvhIndex, out: List<int64>) -> bool {
+    b.queries += 1;
+    if (!BvhEnsureBuild(b)) { return false; }
+    let raw = b.raw_scratch;
+    raw.Clear();
+    if (b.root >= 0) { BvhEmitNode(b, b.root, raw); }
+    PairsNormalize(raw, out);
+    b.pair_count = out.Len();
+    return true;
+}
+
+fn BvhCollect(b: BvhIndex, ni: int64, query: Aabb, hits: List<int64>) {
+    let n = b.nodes.Get(ni as int32);
+    if (!AabbOverlap(n.bounds, query, b.dims)) { return; }
+    if (n.left < 0) {
+        var i: int64 = 0;
+        while (i < n.items.Len()) {
+            let id = n.items.Get(i as int32);
+            if (AabbOverlap(b.boxes.Get(id as int32), query, b.dims)) {
+                if (!hits.Contains(id)) { hits.Push(id); }
+            }
+            i += 1;
+        }
+        return;
+    }
+    BvhCollect(b, n.left, query, hits);
+    BvhCollect(b, n.right, query, hits);
+}
+
+pub fn BvhQuery(b: BvhIndex, query: Aabb, out: List<int64>) -> bool {
+    b.queries += 1;
+    if (!BvhEnsureBuild(b)) { return false; }
+    let hits = b.hit_scratch;
+    hits.Clear();
+    if (b.root >= 0) { BvhCollect(b, b.root, query, hits); }
+    let raw = b.raw_scratch;
+    raw.Clear();
+    var i: int64 = 0;
+    while (i < hits.Len()) {
+        let x = hits.Get(i as int32);
+        var j: int64 = i + 1;
+        while (j < hits.Len()) {
+            let y = hits.Get(j as int32);
+            b.comparisons += 1;
+            if (AabbOverlap(b.boxes.Get(x as int32), b.boxes.Get(y as int32), b.dims)) {
+                raw.Push(PairMake(x, y, b.stride));
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    PairsNormalize(raw, out);
+    b.pair_count = out.Len();
+    return true;
+}
+
+pub fn BvhReset(b: BvhIndex) {
+    BvhReleaseAll(b);
+    var i: int64 = 0;
+    while (i < b.limit) {
+        b.active.Set(i as int32, 0);
+        i += 1;
+    }
+    b.raw_scratch.Clear();
+    b.hit_scratch.Clear();
+    b.count = 0;
+    b.queries = 0;
+    b.inserts = 0;
+    b.removals = 0;
+    b.updates = 0;
+    b.reinserts = 0;
+    b.comparisons = 0;
+    b.pair_count = 0;
+    b.built = false;
+    BvhError(b, SpOk, "");
+}
+
+pub fn BvhDims(b: BvhIndex) -> int64 { return b.dims; }
+pub fn BvhLastCode(b: BvhIndex) -> int64 { return b.last_code; }
+pub fn BvhLastError(b: BvhIndex) -> string { return b.last_error; }
+pub fn BvhCount(b: BvhIndex) -> int64 { return b.count; }
+pub fn BvhNodeCount(b: BvhIndex) -> int64 { return b.node_count; }
+pub fn BvhQueries(b: BvhIndex) -> int64 { return b.queries; }
+pub fn BvhReinserts(b: BvhIndex) -> int64 { return b.reinserts; }
+pub fn BvhUpdates(b: BvhIndex) -> int64 { return b.updates; }
+pub fn BvhComparisons(b: BvhIndex) -> int64 { return b.comparisons; }
+pub fn BvhPairCount(b: BvhIndex) -> int64 { return b.pair_count; }
+pub fn BvhIsActive(b: BvhIndex, id: int64) -> bool {
+    if (id < 0 || id >= b.limit) { return false; }
+    return b.active.Get(id as int32) == 1;
+}
+
+// ---------------------------------------------------------------------------
 // BroadphaseIndex facade: mode + Stats + Reset/scratch reuse
 // ---------------------------------------------------------------------------
 
@@ -1053,6 +1542,7 @@ pub class BroadphaseIndex {
     stride: int64;
     tree: SpatialTree;
     sap: SapIndex;
+    bvh: BvhIndex;
     queries: int64;
     reinserts: int64;
     inserts: int64;
@@ -1079,9 +1569,10 @@ pub fn BroadphaseNew(mode: int64, dims: int64, bounds: Aabb, limit: int64,
     if (mn < 1) { mn = 1; }
     let tree = TreeNew(d, bounds, lim, c, md, mn);
     let sap = SapNew(d, sap_axis, bounds, lim);
+    let bvh = BvhNew(d, bounds, lim, c, md, mn);
     return new BroadphaseIndex {
         mode: mode, dims: d, limit: lim, stride: lim + 1,
-        tree: tree, sap: sap,
+        tree: tree, sap: sap, bvh: bvh,
         queries: 0, reinserts: 0, inserts: 0, removals: 0, updates: 0,
         comparisons: 0, pair_count: 0,
         last_code: SpOk, last_error: "",
@@ -1094,11 +1585,8 @@ fn BpError(bp: BroadphaseIndex, code: int64, msg: string) {
 }
 
 fn BpModeOk(bp: BroadphaseIndex) -> bool {
-    if (bp.mode == SpModeBvhPlanned) {
-        BpError(bp, SpErrMode, "spatial index: BVH mode planned, not implemented");
-        return false;
-    }
-    if (bp.mode != SpModeTree2D && bp.mode != SpModeTree3D && bp.mode != SpModeSap) {
+    if (bp.mode != SpModeTree2D && bp.mode != SpModeTree3D
+        && bp.mode != SpModeSap && bp.mode != SpModeBvh) {
         BpError(bp, SpErrMode, "spatial index: unknown mode");
         return false;
     }
@@ -1114,6 +1602,12 @@ pub fn BroadphaseInsert(bp: BroadphaseIndex, id: int64, box: Aabb) -> bool {
         else { BpError(bp, SapLastCode(bp.sap), SapLastError(bp.sap)); }
         return ok;
     }
+    if (bp.mode == SpModeBvh) {
+        let ok = BvhInsert(bp.bvh, id, box);
+        if (ok) { bp.inserts += 1; BpError(bp, SpOk, ""); }
+        else { BpError(bp, BvhLastCode(bp.bvh), BvhLastError(bp.bvh)); }
+        return ok;
+    }
     let ok = TreeInsert(bp.tree, id, box);
     if (ok) { bp.inserts += 1; BpError(bp, SpOk, ""); }
     else { BpError(bp, TreeLastCode(bp.tree), TreeLastError(bp.tree)); }
@@ -1126,6 +1620,12 @@ pub fn BroadphaseRemove(bp: BroadphaseIndex, id: int64) -> bool {
         let ok = SapRemove(bp.sap, id);
         if (ok) { bp.removals += 1; BpError(bp, SpOk, ""); }
         else { BpError(bp, SapLastCode(bp.sap), SapLastError(bp.sap)); }
+        return ok;
+    }
+    if (bp.mode == SpModeBvh) {
+        let ok = BvhRemove(bp.bvh, id);
+        if (ok) { bp.removals += 1; BpError(bp, SpOk, ""); }
+        else { BpError(bp, BvhLastCode(bp.bvh), BvhLastError(bp.bvh)); }
         return ok;
     }
     let ok = TreeRemove(bp.tree, id);
@@ -1146,6 +1646,16 @@ pub fn BroadphaseUpdate(bp: BroadphaseIndex, id: int64, box: Aabb) -> bool {
         } else { BpError(bp, SapLastCode(bp.sap), SapLastError(bp.sap)); }
         return ok;
     }
+    if (bp.mode == SpModeBvh) {
+        let before = BvhReinserts(bp.bvh);
+        let ok = BvhUpdate(bp.bvh, id, box);
+        if (ok) {
+            bp.updates += 1;
+            bp.reinserts += BvhReinserts(bp.bvh) - before;
+            BpError(bp, SpOk, "");
+        } else { BpError(bp, BvhLastCode(bp.bvh), BvhLastError(bp.bvh)); }
+        return ok;
+    }
     let ok = TreeUpdate(bp.tree, id, box);
     if (ok) {
         bp.updates += 1;
@@ -1162,6 +1672,14 @@ pub fn BroadphaseFindPairs(bp: BroadphaseIndex, out: List<int64>) -> bool {
         SapFindPairs(bp.sap, out);
         bp.pair_count = out.Len();
         bp.comparisons = SapComparisons(bp.sap);
+    } else if (bp.mode == SpModeBvh) {
+        let ok = BvhFindPairs(bp.bvh, out);
+        if (!ok) {
+            BpError(bp, BvhLastCode(bp.bvh), BvhLastError(bp.bvh));
+            return false;
+        }
+        bp.pair_count = out.Len();
+        bp.comparisons = BvhComparisons(bp.bvh);
     } else {
         TreeFindPairs(bp.tree, out);
         bp.pair_count = out.Len();
@@ -1178,6 +1696,14 @@ pub fn BroadphaseQuery(bp: BroadphaseIndex, query: Aabb, out: List<int64>) -> bo
         SapQuery(bp.sap, query, out);
         bp.pair_count = out.Len();
         bp.comparisons = SapComparisons(bp.sap);
+    } else if (bp.mode == SpModeBvh) {
+        let ok = BvhQuery(bp.bvh, query, out);
+        if (!ok) {
+            BpError(bp, BvhLastCode(bp.bvh), BvhLastError(bp.bvh));
+            return false;
+        }
+        bp.pair_count = out.Len();
+        bp.comparisons = BvhComparisons(bp.bvh);
     } else {
         TreeQuery(bp.tree, query, out);
         bp.pair_count = out.Len();
@@ -1192,6 +1718,7 @@ pub fn BroadphaseQuery(bp: BroadphaseIndex, query: Aabb, out: List<int64>) -> bo
 pub fn BroadphaseReset(bp: BroadphaseIndex) {
     TreeReset(bp.tree);
     SapReset(bp.sap);
+    BvhReset(bp.bvh);
     bp.queries = 0;
     bp.reinserts = 0;
     bp.inserts = 0;
@@ -1205,9 +1732,14 @@ pub fn BroadphaseReset(bp: BroadphaseIndex) {
 pub fn BroadphaseStatsGet(bp: BroadphaseIndex, out: BroadphaseStats) {
     out.mode = bp.mode;
     out.dims = bp.dims;
-    out.objects = SapCount(bp.sap);
+    out.objects = TreeCount(bp.tree);
     out.nodes = TreeNodeCount(bp.tree);
-    if (bp.mode != SpModeSap) { out.objects = TreeCount(bp.tree); }
+    if (bp.mode == SpModeSap) {
+        out.objects = SapCount(bp.sap);
+    } else if (bp.mode == SpModeBvh) {
+        out.objects = BvhCount(bp.bvh);
+        out.nodes = BvhNodeCount(bp.bvh);
+    }
     out.pairs = bp.pair_count;
     out.queries = bp.queries;
     out.reinserts = bp.reinserts;
@@ -1237,6 +1769,7 @@ pub fn BroadphaseLastCode(bp: BroadphaseIndex) -> int64 { return bp.last_code; }
 pub fn BroadphaseLastError(bp: BroadphaseIndex) -> string { return bp.last_error; }
 pub fn BroadphaseIsActive(bp: BroadphaseIndex, id: int64) -> bool {
     if (bp.mode == SpModeSap) { return SapIsActive(bp.sap, id); }
+    if (bp.mode == SpModeBvh) { return BvhIsActive(bp.bvh, id); }
     return TreeIsActive(bp.tree, id);
 }
 
@@ -1283,6 +1816,7 @@ pub fn BroadphaseSerialize(bp: BroadphaseIndex, out: List<int64>) {
     out.Push(bp.sap.axis);
     var object_count: int64 = TreeCount(bp.tree);
     if (bp.mode == SpModeSap) { object_count = SapCount(bp.sap); }
+    else if (bp.mode == SpModeBvh) { object_count = BvhCount(bp.bvh); }
     out.Push(object_count);
     out.Push(bp.queries);
     out.Push(bp.reinserts);
@@ -1299,11 +1833,14 @@ pub fn BroadphaseSerialize(bp: BroadphaseIndex, out: List<int64>) {
     out.Push(bp.tree.bounds.max_z);
     var boxes = bp.tree.boxes;
     if (bp.mode == SpModeSap) { boxes = bp.sap.boxes; }
+    else if (bp.mode == SpModeBvh) { boxes = bp.bvh.boxes; }
     var id: int64 = 0;
     while (id < bp.limit) {
         var is_active: int64 = 0;
         if (bp.mode == SpModeSap) {
             if (SapIsActive(bp.sap, id)) { is_active = 1; }
+        } else if (bp.mode == SpModeBvh) {
+            if (BvhIsActive(bp.bvh, id)) { is_active = 1; }
         } else {
             if (TreeIsActive(bp.tree, id)) { is_active = 1; }
         }
@@ -1349,6 +1886,7 @@ pub fn BroadphaseRestore(bp: BroadphaseIndex, data: List<int64>) -> bool {
 
     TreeReset(bp.tree);
     SapReset(bp.sap);
+    BvhReset(bp.bvh);
     var id: int64 = 0;
     while (id < bp.limit) {
         let p = 23 + id * 7;
@@ -1363,6 +1901,7 @@ pub fn BroadphaseRestore(bp: BroadphaseIndex, data: List<int64>) -> bool {
             };
             TreeInsert(bp.tree, id, b);
             SapInsert(bp.sap, id, b);
+            BvhInsert(bp.bvh, id, b);
         }
         id += 1;
     }
@@ -1385,6 +1924,13 @@ pub fn BroadphaseRestore(bp: BroadphaseIndex, data: List<int64>) -> bool {
     bp.sap.reinserts = reinserts;
     bp.sap.comparisons = comparisons;
     bp.sap.pair_count = pair_count;
+    bp.bvh.queries = queries;
+    bp.bvh.inserts = inserts;
+    bp.bvh.removals = removals;
+    bp.bvh.updates = updates;
+    bp.bvh.reinserts = reinserts;
+    bp.bvh.comparisons = comparisons;
+    bp.bvh.pair_count = pair_count;
     BpError(bp, SpOk, "");
     return true;
 }
