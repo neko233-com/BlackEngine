@@ -12,7 +12,7 @@
 | `BlackEngine-demo-MiniGame-WX` | 纯 Wang | 历史微信小游戏打包演示 |
 | `BlackEngine-demo-ios` | BlackEngine 工程 | **单工程多平台**：同一项目导出微信小游戏、抖音小游戏、Android APK/AAB、iOS 源码包 |
 
-`BlackEngine-demo-ios` 使用 `demo2d` gameplay 工程（`src/gameplay.wang` + `assets/main.scene`，竖屏 750x1624）；不再为 iOS 单独复制一份工程。iOS 导出结果是 `BlackEngine-iOS.zip` 源码包（AOT 单元 + Swift UIScene + Metal + XcodeGen 描述），不是 IPA，真机编译/签名/运行需在 Xcode 环境另行验收。
+`BlackEngine-demo-ios` 使用 `demo2d` gameplay 工程（`src/gameplay.wang` + `assets/main.scene`，竖屏 750x1624）；不再为 iOS 单独复制一份工程。iOS 导出结果是 `BlackEngine-iOS.zip` 源码包（`wang-embed` 解释执行 `gameplay.wanglib` + Swift/Metal Player + 完整 HUD/安全区）；可用 `tools/ios/build-sim.ps1` 构建模拟器 `.app`，或用 `tools/ios/build-ipa.ps1` 构建未签名 arm64 IPA（真机安装需 Apple 签名身份与描述文件）。当前本机验证了 iPhone 17 Pro（iOS 26.1）模拟器运行与未签名 IPA 产出，模拟器不能安装 `.ipa`。
 
 ## 命令
 
@@ -56,4 +56,4 @@ pwsh -NoProfile -File tools/demo-repos.ps1 -Action Export -Repos BlackEngine-dem
 - `Check`：纯 Wang 仓库跑 `wang check src/main.wang`；`BlackEngine-demo-ios` 走 `tools/templates.ps1 -Action Check -Project`，校验工程清单、资源图和 `src/main.wang` + `src/gameplay.wang`。
 - `Export`：每个平台输出到 demo 仓库的 `build/export/<platform>-<时间戳>/`，逐项汇报 `SizeMB` 与输出路径，任一平台失败则汇总后以非零退出。
 - 小游戏导出走 `tools/mini-game.ps1`；Android/iOS 走 `tools/player.ps1`，默认 `dist/projects/<applicationId>/<target>/`。平台工具需要 `pwsh 7.5+`、Wang CLI、Node 22+；小游戏还需要 Emscripten，Android 需要 NDK/JDK/SDK。
-- 导出只生成本地包，不登录、不上传、不提交商店；小游戏 IDE、Android 模拟器/真机、iOS Xcode 归档与真机必须分别验收。未配置 AppID 时小游戏导出为 `localOnly`，不要向仓库写入密钥或令牌。
+- 导出只生成本地包，不登录、不上传、不提交商店；小游戏 IDE、Android 模拟器/真机、iOS 模拟器 `.app` 与真机 IPA 必须分别验收。iOS 构建需先为 `wang-embed` 编译 `aarch64-apple-ios-sim` / `aarch64-apple-ios` 静态库，并通过 `tools/ios/build-sim.ps1` 或 `tools/ios/build-ipa.ps1` 承接。未配置 AppID 时小游戏导出为 `localOnly`，不要向仓库写入密钥或令牌。
