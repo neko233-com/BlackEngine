@@ -7,6 +7,7 @@ param(
     [switch]$Run,
     [switch]$NoBuild,
     [string[]]$RunArgs = @(),
+    [string]$WorkingDir = '',
     [switch]$AllowRunFailure,
     [switch]$FastCompile,
     [string]$Image = 'blackengine-kiri-windows:local',
@@ -103,6 +104,16 @@ if (Test-Path -LiteralPath $outFull) {
 $outRel = [IO.Path]::GetRelativePath($root, $outFull).Replace('\', '/')
 $exeRel = "$outRel/blackengine.exe"
 $exeFull = Join-Path $outFull 'blackengine.exe'
+$containerWorkDir = '/work'
+$workingRel = ''
+if ($WorkingDir) {
+    $workingFull = Resolve-RepoPath $WorkingDir $root 'WorkingDir'
+    if (!(Test-Path -LiteralPath $workingFull -PathType Container)) { throw "WorkingDir not found: $workingFull" }
+    $workingItem = Get-Item -LiteralPath $workingFull
+    if ($workingItem.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing linked WorkingDir: $workingFull" }
+    $workingRel = [IO.Path]::GetRelativePath($root, $workingFull).Replace('\', '/')
+    $containerWorkDir = if ($workingRel -eq '.') { '/work' } else { "/work/$workingRel" }
+}
 
 $kiriExe = Resolve-KiriExe
 $wangL = Resolve-WangLinuxExe
@@ -152,7 +163,7 @@ if ($Run) {
     $ran = $true
     $containerArgs = @($RunArgs | ForEach-Object { Convert-RunArg $_ })
     $wineScript = 'W=$(command -v wine64-stable || command -v wine64 || command -v wine || echo /usr/lib/wine/wine64); exec "$W" "$@"'
-    $wineArgs = @('run', '--rm', '--platform', 'linux/amd64', '-w', '/work') + $mounts + @(
+    $wineArgs = @('run', '--rm', '--platform', 'linux/amd64', '-w', $containerWorkDir) + $mounts + @(
         '-e', 'WINEDEBUG=-all', '-e', 'WINEPREFIX=/tmp/wine', '-e', 'WINEARCH=win64',
         $Image, 'sh', '-lc', $wineScript, 'wine-runner', "/work/$exeRel"
     ) + $containerArgs
@@ -172,6 +183,7 @@ $result = [ordered]@{
     entry = $entryRel
     exe = $exeRel
     exeBytes = $exeInfo.Length
+    workingDir = $(if ($workingRel) { $workingRel } else { '.' })
     built = $built
     ran = $ran
     runExitCode = $runExit

@@ -112,3 +112,20 @@ pwsh -NoProfile -File tools/cross-windows.ps1 -Entry src/main.wang -OutDir build
    - 相关文件：`internal/engine/kiri.go`、`internal/engine/kiri_test.go`、`internal/engine/runner.go`；`go test ./internal/engine -count=1` 全量通过（48.55s）。
 
 前提：Kiri 宿主要能启动容器（Linux 需可写 cgroup2；macOS/Windows 用 Kiri 自带 Linux VM）。
+## 跨平台 Linux 工具开发（macOS/Windows 宿主）
+
+`tools/cross-linux.ps1` 把任意 Wang 入口在 Kiri 的 Linux x86_64 镜像中交叉/本地编译为 `x86_64-unknown-linux-gnu` ELF，并可在同一容器直接运行；`ci/kiri/Dockerfile.linux-x86` 已包含 `gcc` 与 `libc6-dev`。
+
+```powershell
+# 任意入口（默认输出 build/cross-linux/<entry>/blackengine）
+pwsh -NoProfile -File tools/cross-linux.ps1 -Entry src/main.wang -Run -RunArgs version
+pwsh -NoProfile -File tools/cross-linux.ps1 -Entry scripts/kiri/windows-smoke.wang -Run
+
+# Linux x86_64 交叉产物全套回归（smoke/main/Aseprite/Atlas/Texture）
+pwsh -NoProfile -File tools/test-cross-linux.ps1
+```
+
+- 固定 `TARGET_CC=cc`、`--target x86_64-unknown-linux-gnu --no-plugins`，容器内赋予执行权限后运行；`-RunArgs` 只允许仓库内相对路径或普通参数。
+- 实测（2026-12-20 Mac mini）：`scripts/kiri/windows-smoke.wang` 22,032 B（0.02 MB）输出 `kiri-wine-ok total = 45`；`src/main.wang` 283,256 B（0.27 MB）输出 `blackengine 0.4.0-preview.1`；`AsepriteImport.wang` 128,544 B（0.13 MB）生成 86 B PNG，SHA-256 与 macOS native / Windows Wine 一致；`AtlasBuild.wang` 210,144 B（0.20 MB）三个输出文件哈希与 macOS/Windows 一致；`TexturePack.wang` 161,016 B（0.15 MB）KTX 152 B、SHA-256 `e2ba2882…872a6c` 与其余平台一致。
+- 一站式套件：`tools/test-cross-windows.ps1`（Windows PE + Wine：smoke/main/Aseprite/Atlas/Texture，Atlas 64×64 PNG 16,516 B，Texture KTX 152 B）与 `tools/test-cross-linux.ps1`（Linux ELF 同上）；`scripts/verify-kiri.ps1 -Scope Windows` 写入 `windows-x86-cross-suite`，`-Scope Linux` 写入 `linux-x86-agent-stage` 与 `linux-x86-cross-suite`。2026-12-20 Mac mini 两 scope 实测均 `status=passed`。
+- `tools/cross-windows.ps1` / `tools/cross-linux.ps1` 均支持 `-WorkingDir`（仓库内相对路径，映射到容器工作目录），用于 `TexturePack` 读取 cwd 下 `input.bgra`。

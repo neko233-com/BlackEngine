@@ -1,0 +1,72 @@
+#requires -Version 7.5
+# One-command Windows x86_64 cross-compilation regression suite (Kiri + MinGW + Wine).
+param(
+    [string]$Kiri = '',
+    [string]$WangLinux = '',
+    [string]$Image = ''
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$root = Split-Path -Parent $PSScriptRoot
+$cross = Join-Path $PSScriptRoot 'cross-windows.ps1'
+$aseTest = Join-Path $PSScriptRoot 'test-aseprite-windows.ps1'
+$exportTest = Join-Path $PSScriptRoot 'test-export-tools-windows.ps1'
+
+function Assert-True([bool]$Condition, [string]$Message) { if (!$Condition) { throw $Message } }
+function Invoke-JsonScript([string]$Script, [hashtable]$Params) {
+    $raw = @(& $Script @Params)
+    if ($raw.Count -ne 1) { throw "Expected one JSON line from $([IO.Path]::GetFileName($Script)), got $($raw.Count): $($raw -join ' | ')" }
+    return ($raw[0] | ConvertFrom-Json -DateKind String)
+}
+function Add-Common([hashtable]$Params) {
+    if ($Kiri) { $Params['Kiri'] = $Kiri }
+    if ($WangLinux) { $Params['WangLinux'] = $WangLinux }
+    if ($Image) { $Params['Image'] = $Image }
+    return $Params
+}
+
+$versionLine = Get-Content -LiteralPath (Join-Path $root 'src/main.wang') -Raw | Select-String -Pattern 'let VERSION: string = "([^"]+)"'
+Assert-True ($null -ne $versionLine -and $versionLine.Matches.Count -eq 1) 'Could not read VERSION from src/main.wang'
+$version = $versionLine.Matches[0].Groups[1].Value
+
+$smoke = Invoke-JsonScript $cross (Add-Common @{
+    Entry = 'scripts/kiri/windows-smoke.wang'
+    OutDir = 'build/cross-windows/windows-smoke'
+    Run = $true
+})
+Assert-True ($smoke.ok -and $smoke.runExitCode -eq 0 -and $smoke.runOutput -match 'kiri-wine-ok total = 45') "Windows smoke failed: $($smoke | ConvertTo-Json -Compress)"
+
+$main = Invoke-JsonScript $cross (Add-Common @{
+    Entry = 'src/main.wang'
+    OutDir = 'build/cross-windows/blackengine'
+    Run = $true
+    RunArgs = @('version')
+})
+Assert-True ($main.ok -and $main.runExitCode -eq 0 -and $main.runOutput -match [regex]::Escape("blackengine $version")) "Windows engine main failed: $($main | ConvertTo-Json -Compress)"
+
+$ase = Invoke-JsonScript $aseTest (Add-Common @{})
+Assert-True ($ase.ok -and $ase.target -ceq 'x86_64-pc-windows-msvc' -and $ase.pngBytes -eq 86 -and
+    $ase.sha256 -ceq '4ff93496d8ef27655f236281bf9c254b707f054505a6a477feb9650c79ecb723' -and $ase.rejections -eq 1) "Windows Aseprite test failed: $($ase | ConvertTo-Json -Compress)"
+
+$export = Invoke-JsonScript $exportTest (Add-Common @{})
+Assert-True ($export.ok -and $export.atlasPngBytes -gt 8 -and $export.textureKtxBytes -eq 152 -and
+    $export.textureSha256 -ceq 'e2ba2882dada8e2d3ac2770935a7e3928f94d36c7ef1c8f9d0d60b949f872a6c') "Windows export tools failed: $($export | ConvertTo-Json -Compress)"
+
+[ordered]@{
+    format = 'blackengine.cross-windows-suite/1'
+    ok = $true
+    target = 'x86_64-pc-windows-msvc'
+    smokeExeBytes = $smoke.exeBytes
+    mainExeBytes = $main.exeBytes
+    mainVersion = $version
+    asepriteExeBytes = $ase.exeBytes
+    asepritePngBytes = $ase.pngBytes
+    asepriteSha256 = $ase.sha256
+    asepriteRejections = $ase.rejections
+    atlasExeBytes = $export.atlasExeBytes
+    atlasPngBytes = $export.atlasPngBytes
+    textureExeBytes = $export.textureExeBytes
+    textureKtxBytes = $export.textureKtxBytes
+    textureSha256 = $export.textureSha256
+} | ConvertTo-Json -Compress

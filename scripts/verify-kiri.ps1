@@ -61,6 +61,17 @@ function Add-Blocked([string]$Name, [string]$Detail) {
 function Add-Planned([string]$Exe, [string[]]$Arguments) {
     $commands.Add([ordered]@{ exe = $Exe; args = @($Arguments) })
 }
+function Find-Executable([string]$Name) {
+    $cmd = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+    foreach ($dir in @('/opt/homebrew/bin', '/usr/local/bin', (Join-Path $HOME '.local/bin'))) {
+        foreach ($file in @($Name, "$Name.exe")) {
+            $candidate = Join-Path $dir $file
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+        }
+    }
+    return ''
+}
 function Invoke-Capture([string]$Exe, [string[]]$Arguments, [int]$TimeoutMs = 0) {
     $global:LASTEXITCODE = 0
     if ($TimeoutMs -le 0) {
@@ -121,9 +132,17 @@ $result = [ordered]@{
 $linuxDockerfile = Join-Path $root 'ci/kiri/Dockerfile.linux-x86'
 $winDockerfile = Join-Path $root 'ci/kiri/Dockerfile.windows-x86'
 $winSource = Join-Path $root 'scripts/kiri/windows-smoke.wang'
+$crossScript = Join-Path $root 'tools/cross-windows.ps1'
+$crossSuite = Join-Path $root 'tools/test-cross-windows.ps1'
+$linuxCrossScript = Join-Path $root 'tools/cross-linux.ps1'
+$linuxCrossSuite = Join-Path $root 'tools/test-cross-linux.ps1'
 Add-Check 'dockerfile-linux' (Test-Path -LiteralPath $linuxDockerfile) $linuxDockerfile
 Add-Check 'dockerfile-windows' (Test-Path -LiteralPath $winDockerfile) $winDockerfile
 Add-Check 'windows-smoke-source' (Test-Path -LiteralPath $winSource) $winSource
+Add-Check 'cross-windows-script' (Test-Path -LiteralPath $crossScript) $crossScript
+Add-Check 'cross-windows-suite' (Test-Path -LiteralPath $crossSuite) $crossSuite
+Add-Check 'cross-linux-script' (Test-Path -LiteralPath $linuxCrossScript) $linuxCrossScript
+Add-Check 'cross-linux-suite' (Test-Path -LiteralPath $linuxCrossSuite) $linuxCrossSuite
 
 if (-not $WangExe) {
     if ($env:WANG_EXE) { $WangExe = $env:WANG_EXE }
@@ -177,6 +196,21 @@ if ($wangResolved) {
     $plan.windows = [ordered]@{ dockerfile = 'ci/kiri/Dockerfile.windows-x86'; context = 'ci/kiri'; image = 'blackengine-kiri-windows:local'; expect = 'PE32+ x86-64 + kiri-wine-ok total = 45' }
 }
 
+if ($Scope -in @('Windows', 'All')) {
+    $crossPlan = @('-NoProfile', '-File', $crossSuite)
+    if ($wangResolved) { $crossPlan += @('-WangLinux', $wangResolved) }
+    $kiriResolved = Find-Executable 'kiri'
+    if ($kiriResolved) { $crossPlan += @('-Kiri', $kiriResolved) }
+    Add-Planned -Exe 'pwsh' -Arguments $crossPlan
+}
+if ($Scope -in @('Linux', 'All')) {
+    $linuxPlan = @('-NoProfile', '-File', $linuxCrossSuite)
+    if ($wangResolved) { $linuxPlan += @('-WangLinux', $wangResolved) }
+    $kiriResolved = Find-Executable 'kiri'
+    if ($kiriResolved) { $linuxPlan += @('-Kiri', $kiriResolved) }
+    Add-Planned -Exe 'pwsh' -Arguments $linuxPlan
+}
+
 if ($DryRun) {
     $result.status = if ($failedReasons.Count -eq 0) { 'passed' } else { 'failed' }
     $result.checks = @($checks)
@@ -191,19 +225,18 @@ if ($DryRun) {
 }
 
 # ---- tooling ----
-$kiriCmd = Get-Command kiri -ErrorAction SilentlyContinue
-if ($kiriCmd) {
-    $r = Invoke-Capture -Exe $kiriCmd.Path -Arguments @('--version')
+$kiriExe = Find-Executable 'kiri'
+if ($kiriExe) {
+    $r = Invoke-Capture -Exe $kiriExe -Arguments @('--version')
     $result.versions.kiri = $r.Text
     Add-Check 'kiri-cli' ($r.ExitCode -eq 0 -and $r.Text -match 'kiri') $r.Text
 } else {
-    Add-Blocked 'kiri-cli' 'kiri binary not found in PATH'
+    Add-Blocked 'kiri-cli' 'kiri binary not found in PATH or common install directories'
 }
 
-$dockerCmd = Get-Command docker -ErrorAction SilentlyContinue
-$dockerExe = if ($dockerCmd) { $dockerCmd.Path } else { '' }
+$dockerExe = Find-Executable 'docker'
 if (-not $dockerExe) {
-    Add-Blocked 'docker-cli' 'docker client not found in PATH'
+    Add-Blocked 'docker-cli' 'docker client not found in PATH or common install directories'
 } else {
     if ($DockerContext) { $script:ctxArgs = @('--context', $DockerContext) }
     $modes = @(switch ($DockerMode) {
@@ -294,6 +327,22 @@ if ($script:dockerPrefix.Count -gt 0 -and -not $cgroupRo) {
                 if ($ok) { Add-Check 'linux-x86-agent-stage' $true ($outText.Substring(0, [Math]::Min(1500, $outText.Length))) }
                 elseif ($rr.Text -match 'Invalid argument \(os error 22\)') { Add-Blocked 'linux-x86-agent-stage' "container start failed: $($rr.Text)" }
                 else { Add-Check 'linux-x86-agent-stage' $false ($outText.Substring(0, [Math]::Min(1500, $outText.Length))) }
+
+                if ($kiriExe -and $wangResolved) {
+                    $pwshExe = [Environment]::ProcessPath
+                    if (-not $pwshExe) { $pwshExe = 'pwsh' }
+                    $linuxSuiteArgs = @('-NoProfile', '-File', $linuxCrossSuite, '-Kiri', $kiriExe, '-WangLinux', $wangResolved,
+                        '-Image', 'blackengine-kiri-linux:local')
+                    Add-Planned -Exe $pwshExe -Arguments $linuxSuiteArgs
+                    $lcs = Invoke-Capture -Exe $pwshExe -Arguments $linuxSuiteArgs -TimeoutMs 900000
+                    $linuxSuiteText = $lcs.Text.Trim()
+                    $linuxSuiteOk = $lcs.ExitCode -eq 0 -and $linuxSuiteText -match '"format":"blackengine\.cross-linux-suite/1"' -and $linuxSuiteText -match '"ok":true'
+                    if ($linuxSuiteOk) { Add-Check 'linux-x86-cross-suite' $true ($linuxSuiteText.Substring(0, [Math]::Min(1500, $linuxSuiteText.Length))) }
+                    elseif ($linuxSuiteText -match 'Invalid argument \(os error 22\)') { Add-Blocked 'linux-x86-cross-suite' "container start failed: $linuxSuiteText" }
+                    else { Add-Check 'linux-x86-cross-suite' $false ($linuxSuiteText.Substring(0, [Math]::Min(1500, $linuxSuiteText.Length))) }
+                } else {
+                    Add-Blocked 'linux-x86-cross-suite' 'kiri CLI or Linux wang binary unavailable for cross suite'
+                }
             }
         } else {
             Add-Check 'linux-x86-agent-stage' $false 'Linux container plan unavailable (missing Wang binary)'
@@ -310,6 +359,22 @@ if ($script:dockerPrefix.Count -gt 0 -and -not $cgroupRo) {
                 if ($ok) { Add-Check 'windows-x86-mingw-wine' $true ($outText.Substring(0, [Math]::Min(1500, $outText.Length))) }
                 elseif ($rr.Text -match 'Invalid argument \(os error 22\)') { Add-Blocked 'windows-x86-mingw-wine' "container start failed: $($rr.Text)" }
                 else { Add-Check 'windows-x86-mingw-wine' $false ($outText.Substring(0, [Math]::Min(1500, $outText.Length))) }
+
+                if ($kiriExe -and $wangResolved) {
+                    $pwshExe = [Environment]::ProcessPath
+                    if (-not $pwshExe) { $pwshExe = 'pwsh' }
+                    $suiteArgs = @('-NoProfile', '-File', $crossSuite, '-Kiri', $kiriExe, '-WangLinux', $wangResolved,
+                        '-Image', 'blackengine-kiri-windows:local')
+                    Add-Planned -Exe $pwshExe -Arguments $suiteArgs
+                    $cs = Invoke-Capture -Exe $pwshExe -Arguments $suiteArgs -TimeoutMs 900000
+                    $suiteText = $cs.Text.Trim()
+                    $suiteOk = $cs.ExitCode -eq 0 -and $suiteText -match '"format":"blackengine\.cross-windows-suite/1"' -and $suiteText -match '"ok":true'
+                    if ($suiteOk) { Add-Check 'windows-x86-cross-suite' $true ($suiteText.Substring(0, [Math]::Min(1500, $suiteText.Length))) }
+                    elseif ($suiteText -match 'Invalid argument \(os error 22\)') { Add-Blocked 'windows-x86-cross-suite' "container start failed: $suiteText" }
+                    else { Add-Check 'windows-x86-cross-suite' $false ($suiteText.Substring(0, [Math]::Min(1500, $suiteText.Length))) }
+                } else {
+                    Add-Blocked 'windows-x86-cross-suite' 'kiri CLI or Linux wang binary unavailable for cross suite'
+                }
             }
         } else {
             Add-Check 'windows-x86-mingw-wine' $false 'Windows container plan unavailable (missing Wang binary)'

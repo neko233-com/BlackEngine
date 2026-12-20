@@ -1,11 +1,25 @@
 #requires -Version 7.5
 # Cross-compile AsepriteImport for Windows x86_64 from macOS/Linux via Kiri and
 # execute it under Wine. Verifies the PE output is byte-identical to the Mac/native fixture.
+param(
+    [string]$Kiri = '',
+    [string]$WangLinux = '',
+    [string]$Image = ''
+)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = Split-Path -Parent $PSScriptRoot
 $cross = Join-Path $PSScriptRoot 'cross-windows.ps1'
 $expectedSha = '4ff93496d8ef27655f236281bf9c254b707f054505a6a477feb9650c79ecb723'
+
+function New-CrossParams([hashtable]$Extra) {
+    $p = @{ Entry = 'src/tools/AsepriteImport.wang'; OutDir = 'build/cross-windows/aseprite-import' }
+    foreach ($k in $Extra.Keys) { $p[$k] = $Extra[$k] }
+    if ($Kiri) { $p['Kiri'] = $Kiri }
+    if ($WangLinux) { $p['WangLinux'] = $WangLinux }
+    if ($Image) { $p['Image'] = $Image }
+    return $p
+}
 
 function Assert-True([bool]$Condition, [string]$Message) { if (!$Condition) { throw $Message } }
 function Write-Utf8([string]$Path, [string]$Text) {
@@ -42,12 +56,11 @@ $pngRel = 'build/cross-windows/aseprite-fixture/assets/art/hero.png'
 $pngFull = Join-Path $root $pngRel
 if (Test-Path -LiteralPath $pngFull) { Remove-Item -LiteralPath $pngFull -Force }
 
-$build = Invoke-Cross @{ Entry = 'src/tools/AsepriteImport.wang'; OutDir = 'build/cross-windows/aseprite-import' }
+$build = Invoke-Cross (New-CrossParams @{ })
 Assert-True ($build.format -ceq 'blackengine.cross-windows/1' -and $build.target -ceq 'x86_64-pc-windows-msvc' -and
     $build.exe -ceq 'build/cross-windows/aseprite-import/blackengine.exe' -and $build.built) "Wrong cross build result: $($build | ConvertTo-Json -Compress)"
 
-$first = Invoke-Cross @{ NoBuild = $true; Run = $true; Entry = 'src/tools/AsepriteImport.wang';
-    OutDir = 'build/cross-windows/aseprite-import'; RunArgs = @($aseRel, $pngRel) }
+$first = Invoke-Cross (New-CrossParams @{ NoBuild = $true; Run = $true; RunArgs = @($aseRel, $pngRel) })
 Assert-True ($first.runExitCode -eq 0 -and $first.runOutput -match 'OK 2x2 frames=1 layers=1') "Wrong Windows importer output: $($first.runOutput)"
 Assert-True (Test-Path -LiteralPath $pngFull -PathType Leaf) 'Windows output PNG missing'
 $bytes = [IO.File]::ReadAllBytes($pngFull)
@@ -57,13 +70,11 @@ Assert-True (([int]$bytes[16] -shl 24) -bor ([int]$bytes[17] -shl 16) -bor ([int
 $sha = (Get-FileHash -LiteralPath $pngFull -Algorithm SHA256).Hash.ToLowerInvariant()
 Assert-True ($sha -ceq $expectedSha) "Windows PNG digest mismatch: $sha"
 
-$second = Invoke-Cross @{ NoBuild = $true; Run = $true; Entry = 'src/tools/AsepriteImport.wang';
-    OutDir = 'build/cross-windows/aseprite-import'; RunArgs = @($aseRel, $pngRel, '0') }
+$second = Invoke-Cross (New-CrossParams @{ NoBuild = $true; Run = $true; RunArgs = @($aseRel, $pngRel, '0') })
 Assert-True ($second.runExitCode -eq 0) "Second Windows import failed: $($second.runOutput)"
 Assert-True ((Get-FileHash -LiteralPath $pngFull -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $expectedSha) 'Second Windows import changed PNG'
 
-$bad = Invoke-Cross @{ NoBuild = $true; Run = $true; AllowRunFailure = $true; Entry = 'src/tools/AsepriteImport.wang';
-    OutDir = 'build/cross-windows/aseprite-import'; RunArgs = @($aseRel, $pngRel, '9') }
+$bad = Invoke-Cross (New-CrossParams @{ NoBuild = $true; Run = $true; AllowRunFailure = $true; RunArgs = @($aseRel, $pngRel, '9') })
 Assert-True ($bad.runExitCode -ne 0 -and $bad.runOutput -match 'Unsupported aseprite frame') "Invalid frame was accepted: exit=$($bad.runExitCode) output=$($bad.runOutput)"
 Assert-True ((Get-FileHash -LiteralPath $pngFull -Algorithm SHA256).Hash.ToLowerInvariant() -ceq $expectedSha) 'Failed Windows import modified PNG'
 
@@ -77,3 +88,4 @@ Assert-True ((Get-FileHash -LiteralPath $pngFull -Algorithm SHA256).Hash.ToLower
     sha256 = $sha
     rejections = 1
 } | ConvertTo-Json -Compress
+

@@ -118,3 +118,10 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - `src/tools/AsepriteImport.wang` 失败诊断补充 `doc.Error`（如 `bad_frame_size`），不再只报泛化错误；Mac `tools/test-aseprite-import.ps1` 回归 4 项拒绝通过。
 - 文档：`docs/aseprite-import.md`、`docs/kiri.md` 增加 macOS/Linux 交叉编译 Windows 工具入口与实测记录。
 - 下一步优先级与收益：P0 把 `tools/cross-windows.ps1` 接入 `scripts/verify-kiri.ps1`/CI 可选 stage 并覆盖 Windows 平台 PowerShell 回归（收益高，防跨平台回退）；P1 交叉编译更多导出类工具（模型/纹理打包）并 Wine 跑测试（收益中）；P1 Windows 真机同步仓库后用新 AOT 编译器重跑 `test-aseprite-import.ps1`（收益中）；P2 编辑器 `.aseprite` 自动发现/热转换（收益中，需 GUI 接入）。
+
+## 2026-12-20 · 三平台交叉工具链收口（Windows/Linux PE+ELF）
+
+- 新增 `tools/cross-linux.ps1`：基于 Kiri `blackengine-kiri-linux:local`（镜像补 `gcc libc6-dev`），支持任意 Wang 入口编译 `x86_64-unknown-linux-gnu` ELF、`-Run`/`-WorkingDir`/`-RunArgs`、`-NoBuild`、`-FastCompile`、`-AllowRunFailure`。
+- 新增 `tools/test-cross-linux.ps1` 和扩充 `tools/test-cross-windows.ps1`：两端全套回归覆盖 smoke、main version、AsepriteImport（86 B PNG、SHA-256 `4ff93496…`、非法帧拒绝且不改写）、AtlasBuild（64×64 三输出哈希与三平台一致）、TexturePack（KTX 152 B、SHA-256 `e2ba2882…`）。Linux 实测：smoke 22,032 B、main 283,256 B、Aseprite 128,544 B、Atlas 210,144 B、Texture 161,016 B；Windows 实测：731,225 / 962,198 / 813,194 / 885,498 / 826,745 B。
+- `scripts/verify-kiri.ps1` 自动发现 `kiri`/`docker` 并接入：`-Scope Windows` 运行 `tools/test-cross-windows.ps1`，`-Scope Linux` 运行 Linux agent stage 与 `tools/test-cross-linux.ps1`；Mac mini 实测两 scope 均 `status=passed`（`build/ci/kiri-windows-verify.json`、`build/ci/kiri-linux-verify.json`）。`AGENTS.md`、`docs/kiri.md` 已更新三宿主构建规则。
+- 下一步优先级与收益：P0 编辑器 `.aseprite` 自动发现/热转换（收益高，资产管线从 CLI 延伸进编辑器日常流）；P1 `wang-gltf` 接入资产导入/导出工具链（收益高，覆盖 3D 模型）；P1 双平台交叉编译 `AudioDeviceProbe`/`MixProbe` 等原生探针或 `BuildPlan` 工具（收益中）；P2 Windows 真机同步新编译器后跑全量 PowerShell 回归（收益中，确认真机与 Kiri/Wine 一致）。

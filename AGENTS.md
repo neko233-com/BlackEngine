@@ -49,14 +49,17 @@
 - **开发宿主**：Windows、macOS、Linux 三端均为正式开发环境；同一份 Wang 源码、pwsh 工具与测试在任一宿主可开发、构建、验证，不把 macOS/Linux 当只读查看机。
 - **目标平台记账**：桌面三平台为 Windows x86_64、Linux x86_64、macOS（Darwin）；移动端、Web 与小游戏继续按各自文档分别记录，不用导出包或模拟宿主冒充真机。某平台未实测时写“未验证”，不得用另一平台结果替代。
 - **macOS/Linux 交叉编译 Windows 目标**：使用 `tools/cross-windows.ps1`（Kiri `blackengine-kiri-windows:local` + MinGW + Wine，`TARGET_CC=x86_64-w64-mingw32-gcc`、`--target x86_64-pc-windows-msvc --no-plugins`），产物在 `build/cross-windows/<entry>/blackengine.exe`；Wine 执行结果按 Kiri 规则等价 Windows x86_64 验证记账，但不冒充真实 Win32 GUI 窗口/安装包验收。
+- **macOS/Windows 交叉编译 Linux 目标**：使用 `tools/cross-linux.ps1`（Kiri `blackengine-kiri-linux:local` + gcc，`TARGET_CC=cc`、`--target x86_64-unknown-linux-gnu --no-plugins`），产物在 `build/cross-linux/<entry>/blackengine`，`-Run` 直接在 Linux 容器执行。
 - **常用命令**：
 ```powershell
 pwsh -NoProfile -File ./tools/cross-windows.ps1 -Entry src/main.wang -Run -RunArgs version
 pwsh -NoProfile -File ./tools/cross-windows.ps1 -Entry scripts/kiri/windows-smoke.wang -Run
-pwsh -NoProfile -File ./tools/test-aseprite-windows.ps1
+pwsh -NoProfile -File ./tools/test-cross-windows.ps1
+pwsh -NoProfile -File ./tools/cross-linux.ps1 -Entry src/main.wang -Run -RunArgs version
+pwsh -NoProfile -File ./tools/test-cross-linux.ps1
 ```
-- `tools/cross-windows.ps1` 支持 `-Kiri`、`-WangLinux`、`-Image`、`-NoBuild`、`-FastCompile`、`-AllowRunFailure`；自动发现 `kiri` 与 Linux x86_64 Wang CLI（`WANG_LINUX_EXE` / `$HOME/Projects/wang-bin/wang-linux-x64` / `build/wang-linux-x64`）。`-RunArgs` 只允许仓库内相对路径或普通参数，禁止把宿主仓库外路径传入容器。
-- **Linux x86_64 验证**：走 `scripts/verify-kiri.ps1 -Scope Linux` 或 Kiri Linux 容器 agent stage，使用 Linux x86_64 Wang CLI；**macOS 目标** 在 Mac 宿主用本地 Wang 编译器 native 构建并实跑（如 `tools/test-aseprite-import.ps1`、`be` 测试）。三平台脚本改动分别跑对应可用端，并在交付里写清命令与结果。
+- `tools/cross-windows.ps1` / `tools/cross-linux.ps1` 支持 `-Kiri`、`-WangLinux`、`-Image`、`-NoBuild`、`-FastCompile`、`-AllowRunFailure`、`-WorkingDir`；自动发现 `kiri` 与 Linux x86_64 Wang CLI（`WANG_LINUX_EXE` / `$HOME/Projects/wang-bin/wang-linux-x64` / `build/wang-linux-x64`）。`-RunArgs` 只允许仓库内相对路径或普通参数，禁止把宿主仓库外路径传入容器。
+- **Linux x86_64 验证**：走 `scripts/verify-kiri.ps1 -Scope Linux`（Linux agent stage 与 `tools/test-cross-linux.ps1` 交叉 suite）或 Kiri Linux 容器；**macOS 目标** 在 Mac 宿主用本地 Wang 编译器 native 构建并实跑（如 `tools/test-aseprite-import.ps1`、`be` 测试）。三平台脚本改动分别跑对应可用端，并在交付里写清命令与结果。
 
 ## OpenSpec
 
