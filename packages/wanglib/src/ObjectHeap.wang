@@ -3,9 +3,10 @@
 // Pure Wang, no host bridge. References are packed (generation * 2^32 + index)
 // with 0 reserved for null; reusing a swept slot bumps the generation so stale
 // references are rejected (same ABA rule as HandleTable). Fields are int64
-// words: scalars keep their value and references keep their packed ref. Field
-// tracing is conservative — a field value that matches a live object ref is
-// marked — because the slice has no per-field type table.
+// words: scalars keep their value and references keep their packed ref. Each
+// field carries an explicit kind (0 untyped/legacy, 1 scalar, 2 reference) so
+// GC traces reference fields exactly; untyped legacy fields fall back to the
+// conservative "matches a live object ref" rule.
 
 @Version("1")
 
@@ -23,6 +24,7 @@ pub fn OpFail(msg: string) -> OpResult { return new OpResult { ok: false, error:
 pub class HeapField {
     field: int64;
     value: int64;
+    kind: int64;   // 0 untyped/conservative, 1 scalar, 2 reference
 }
 
 pub class HeapObject {
@@ -112,7 +114,9 @@ pub fn Get(h: ObjectHeap, ref: int64, field: int64) -> OpResult {
 }
 
 // Write a field; appends the field when it does not exist yet (matching the
-// upstream VM host which grows an object's field list on SetField).
+// upstream VM host which grows an object's field list on SetField). An untyped
+// write preserves an existing field's explicit kind and defaults new fields to
+// 0 (conservative GC tracing).
 pub fn Set(h: ObjectHeap, ref: int64, field: int64, value: int64) -> OpResult {
     if (ref == 0) { return OpFail("null reference"); }
     let index = ResolveIndex(h, ref);
@@ -120,11 +124,46 @@ pub fn Set(h: ObjectHeap, ref: int64, field: int64, value: int64) -> OpResult {
     let obj = h.slots.Get(index as int32);
     let fi = FindField(obj, field);
     if (fi < 0) {
-        obj.fields.Push(new HeapField { field: field, value: value });
+        obj.fields.Push(new HeapField { field: field, value: value, kind: 0 });
     } else {
-        obj.fields.Set(fi as int32, new HeapField { field: field, value: value });
+        let kind = obj.fields.Get(fi as int32).kind;
+        obj.fields.Set(fi as int32, new HeapField { field: field, value: value, kind: kind });
     }
     return OpOk(value);
+}
+
+// Write a field with an explicit kind: 1 scalar (never traced), 2 reference
+// (traced as an object reference), 0 untyped/conservative.
+pub fn SetTyped(h: ObjectHeap, ref: int64, field: int64, value: int64, kind: int64) -> OpResult {
+    if (ref == 0) { return OpFail("null reference"); }
+    if (kind < 0 || kind > 2) { return OpFail("invalid field kind"); }
+    let index = ResolveIndex(h, ref);
+    if (index < 0) { return OpFail("stale or invalid object reference"); }
+    let obj = h.slots.Get(index as int32);
+    let fi = FindField(obj, field);
+    if (fi < 0) {
+        obj.fields.Push(new HeapField { field: field, value: value, kind: kind });
+    } else {
+        obj.fields.Set(fi as int32, new HeapField { field: field, value: value, kind: kind });
+    }
+    return OpOk(value);
+}
+
+pub fn SetRef(h: ObjectHeap, ref: int64, field: int64, target: int64) -> OpResult {
+    return SetTyped(h, ref, field, target, 2);
+}
+
+pub fn SetScalar(h: ObjectHeap, ref: int64, field: int64, value: int64) -> OpResult {
+    return SetTyped(h, ref, field, value, 1);
+}
+
+pub fn FieldKind(h: ObjectHeap, ref: int64, field: int64) -> int64 {
+    let index = ResolveIndex(h, ref);
+    if (index < 0) { return -1; }
+    let obj = h.slots.Get(index as int32);
+    let fi = FindField(obj, field);
+    if (fi < 0) { return -1; }
+    return obj.fields.Get(fi as int32).kind;
 }
 
 pub fn TypeOf(h: ObjectHeap, ref: int64) -> int64 {
@@ -180,11 +219,15 @@ pub fn MarkTransitive(h: ObjectHeap) {
             if (o.occupied && o.marked) {
                 var f: int64 = 0;
                 while (f < o.fields.Len()) {
-                    let v = o.fields.Get(f as int32).value;
-                    let target = ResolveIndex(h, v);
-                    if (target >= 0 && !h.slots.Get(target as int32).marked) {
-                        Mark(h, v);
-                        changed = true;
+                    let fld = o.fields.Get(f as int32);
+                    // Explicit scalar fields are never traced. Reference and
+                    // untyped fields follow only valid packed object refs.
+                    if (fld.kind != 1) {
+                        let target = ResolveIndex(h, fld.value);
+                        if (target >= 0 && !h.slots.Get(target as int32).marked) {
+                            Mark(h, fld.value);
+                            changed = true;
+                        }
                     }
                     f += 1;
                 }

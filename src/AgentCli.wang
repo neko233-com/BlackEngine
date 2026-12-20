@@ -21,6 +21,7 @@ import "editor/Editor.wang" as editor;
 import "editor/EditorTools.wang" as etools;
 import "tools/ToolRegistry.wang" as tr;
 import "agent/ContextPack.wang" as pack;
+import "runtime/WanglibHost.wang" as wlhost;
 import os;
 
 @Version("1")
@@ -70,12 +71,88 @@ fn BatchCall(reg: tr.ToolRegistry, ex: etools.EditorExecutor, arg: string) -> st
     return Json.Stringify(out);
 }
 
+fn WanglibDocument(h: wlhost.HostState) -> string {
+    let o = Json.Object();
+    Json.Put(o, "ok", Json.FromBool(h.error == ""));
+    Json.Put(o, "whm_loaded", Json.FromBool(h.whm_loaded));
+    Json.Put(o, "lib_loaded", Json.FromBool(h.lib_loaded));
+    Json.Put(o, "native_bound", Json.FromI64(h.native_bound));
+    Json.Put(o, "aot_entries", Json.FromI64(h.runtime.aot_entries.Len() as int64));
+    Json.Put(o, "generation", Json.FromI64(wlhost.HostGeneration(h)));
+    Json.Put(o, "native_handle", Json.FromI64(wlhost.FirstNativeHandle(h)));
+    Json.Put(o, "whm_path", Json.FromString(h.whm_path));
+    Json.Put(o, "lib_path", Json.FromString(h.lib_path));
+    Json.Put(o, "error", Json.FromString(h.error));
+    return Json.Stringify(o);
+}
+
+// Engine CLI command for wanglib/2 and WyABI `.whm` metadata. The same host
+// state is auto-loaded at startup (BE_WHM / BE_WANGLIB or fixed sidecar
+// names); subcommands bind host NativeEntry callouts and invoke entries
+// through the real runtime dispatch path.
+fn WanglibCommand(h: wlhost.HostState, args: [string]) -> string {
+    if (args.Len() >= 2 && args.Get(1 as int32) == "whm") {
+        if (args.Len() < 3) { return "usage: wanglib whm <path>"; }
+        wlhost.HostReset(h);
+        let load_whm_ok = wlhost.LoadWhm(h, args.Get(2 as int32));
+        return WanglibDocument(h);
+    }
+    if (args.Len() >= 2 && args.Get(1 as int32) == "lib") {
+        if (args.Len() < 3) { return "usage: wanglib lib <path>"; }
+        wlhost.HostReset(h);
+        let load_lib_ok = wlhost.LoadLib(h, args.Get(2 as int32));
+        return WanglibDocument(h);
+    }
+    if (args.Len() >= 2 && args.Get(1 as int32) == "probe") {
+        if (args.Len() < 3) { return "usage: wanglib probe <whm-path> [native-value]"; }
+        wlhost.HostReset(h);
+        let load_whm_ok = wlhost.LoadWhm(h, args.Get(2 as int32));
+        if (args.Len() >= 4) {
+            let value = Json.AsI64(Json.Parse(args.Get(3 as int32)));
+            let bound_ok = wlhost.HostSetCallout(h, new wlhost.StaticNativeCallout { value: value });
+        }
+        let res = wlhost.HostInvokeFirstNative(h);
+        let o = Json.Object();
+        Json.Put(o, "ok", Json.FromBool(res.ok));
+        Json.Put(o, "whm_loaded", Json.FromBool(h.whm_loaded));
+        Json.Put(o, "native_bound", Json.FromI64(h.native_bound));
+        Json.Put(o, "handle", Json.FromI64(wlhost.FirstNativeHandle(h)));
+        Json.Put(o, "value", Json.FromI64(res.value));
+        Json.Put(o, "error", Json.FromString(res.error));
+        return Json.Stringify(o);
+    }
+    if (args.Len() >= 2 && args.Get(1 as int32) == "callout") {
+        if (args.Len() < 3) { return "usage: wanglib callout <value>"; }
+        let value = Json.AsI64(Json.Parse(args.Get(2 as int32)));
+        let bound_ok = wlhost.HostSetCallout(h, new wlhost.StaticNativeCallout { value: value });
+        return WanglibDocument(h);
+    }
+    if (args.Len() >= 2 && args.Get(1 as int32) == "invoke-native") {
+        let handle = wlhost.FirstNativeHandle(h);
+        if (handle < 0) {
+            let o = Json.Object();
+            Json.Put(o, "ok", Json.FromBool(false));
+            Json.Put(o, "error", Json.FromString("no native WyABI entry loaded"));
+            return Json.Stringify(o);
+        }
+        let res = wlhost.HostInvokeFirstNative(h);
+        let o = Json.Object();
+        Json.Put(o, "ok", Json.FromBool(res.ok));
+        Json.Put(o, "handle", Json.FromI64(handle));
+        Json.Put(o, "value", Json.FromI64(res.value));
+        Json.Put(o, "error", Json.FromString(res.error));
+        return Json.Stringify(o);
+    }
+    return WanglibDocument(h);
+}
+
 // Pure entry: arguments in, output line out. main() only prints it.
 pub fn CliRun(args: [string]) -> string {
     let st = editor.EditorNew(640, 360);
     let reg = etools.EditorTools();
     let ex = etools.EditorExecutor(st);
     let reader = etools.EditorResourceReader(st);
+    let wl = wlhost.AutoLoadFromEnv();
 
     if (args.Len() == 0) {
         return ToolsDocument(reg);
@@ -121,7 +198,10 @@ pub fn CliRun(args: [string]) -> string {
         }
         return Json.Stringify(p);
     }
-    return "usage: tools | resources | resource <uri> | stats | call <tool> [json-args] | batch <json-array> | pack [text]";
+    if (cmd == "wanglib") {
+        return WanglibCommand(wl, args);
+    }
+    return "usage: tools | resources | resource <uri> | stats | call <tool> [json-args] | batch <json-array> | pack [text] | wanglib [whm <path>|lib <path>|probe <whm> <value>|callout <value>|invoke-native]";
 }
 
 fn main() {
