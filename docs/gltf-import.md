@@ -32,7 +32,7 @@ pwsh -NoProfile -File ./tools/test-cross-windows.ps1
 pwsh -NoProfile -File ./tools/test-cross-linux.ps1
 ```
 
-2026-12-20 macOS：`tools/test-gltf-asset.ps1` 对隔离工程中的外部 `.bin` glTF 与嵌 BIN `.glb` 校验成功（均 3 顶点/1 三角形）、`.meta` 补齐、重复检查 GUID/SHA-256 不变、`be asset verify` 3 资产/3 GUID；6 项拒绝（错误扩展名、`..`、目录/文件 `~` 结尾、缺失文件、坏 glTF 且不写 `.meta`）。Wang 单测 `tests/GltfOfficialPackage.test.wang` 覆盖 vendored 包 8/8 VM+native；交叉 suite 在 Windows PE + Wine、Linux ELF 与 macOS Mach-O arm64 三端输出一致（Windows 810,196 B/0.77 MB、Linux 143,200 B/0.14 MB、macOS 272,232 B/0.26 MB）。
+2026-12-20 macOS：`tools/test-gltf-asset.ps1` 对隔离工程中的外部 `.bin` glTF 与嵌 BIN `.glb` 校验成功（均 3 顶点/1 三角形）、`.meta` 补齐、重复检查 GUID/SHA-256 不变、`be asset verify` 3 资产/3 GUID；7 项资产拒绝（错误扩展名、`..`、目录/文件 `~` 结尾、缺失文件、坏 glTF、buffer URI `../` 穿越且不写 `.meta`）。Wang 单测 `tests/GltfOfficialPackage.test.wang` 覆盖 vendored 包 8/8 VM+native；交叉 suite 在 Windows PE + Wine、Linux ELF 与 macOS Mach-O arm64 三端输出一致（Windows 811,639 B/0.77 MB、Linux 143,784 B/0.14 MB、macOS 272,232 B/0.26 MB）。
 ## 场景导入预算校验
 
 `tools/read-scene.ps1` 新增可选 switch `-InspectGltf`：遍历场景引用的全部唯一 `.glb` 模型，调用同一 `GltfInspect` native 工具校验格式/缓冲并汇总几何量，默认总预算 **2,000,000 顶点 / 4,000,000 三角形**（可用 `-GltfMaxVertices` / `-GltfMaxTriangles` 调整）。任一模型解析失败或汇总超预算在场景读取阶段直接拒绝（`GLB geometry inspect failed` / `GLB geometry budget exceeded`），不进入烘焙/渲染。
@@ -42,4 +42,4 @@ pwsh -NoProfile -File ./tools/read-scene.ps1 -Scene assets/models.scene.json -In
 pwsh -NoProfile -File ./tools/cook-scene.ps1 -Scene assets/models.scene.json -OutFile build/player.bemesh -InspectGltf
 ```
 
-`tools/cook-scene.ps1` 已透传 `-InspectGltf`（默认关闭以保持既有烘焙路径与测试不变）。`tools/test-gltf-asset.ps1` 追加场景预算断言（合法场景通过、顶点预算 2 拒绝 3 顶点、双模型三角形 2 拒绝上限 1、坏 `.glb` 拒绝），合计 9 项拒绝通过；`assets/models.scene.json` 实测 8 个模型 7,873 顶点 / 13,584 三角形通过并正常烘焙。
+`tools/cook-scene.ps1` 已透传 `-InspectGltf`（默认关闭以保持既有烘焙路径与测试不变）。`tools/test-gltf-asset.ps1` 追加场景预算断言（合法场景通过、顶点预算 2 拒绝 3 顶点、双模型三角形 2 拒绝上限 1、坏 `.glb` 拒绝），合计 10 项拒绝通过；`assets/models.scene.json` 实测 8 个模型 7,873 顶点 / 13,584 三角形通过并正常烘焙。

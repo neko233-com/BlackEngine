@@ -60,6 +60,9 @@ try {
     Copy-Item -LiteralPath (Join-Path $p "$($fx.Bad)") -Destination "$p/assets/models/bad.gltf"
     Assert-Fails { Invoke-Be @('asset', 'gltf', $p, 'assets/models/bad.gltf') } 'Invalid glTF|failed|exit'
     Assert-True (!(Test-Path -LiteralPath "$p/assets/models/bad.gltf.meta")) 'Rejected glTF created a .meta sidecar'
+    Copy-Item -LiteralPath (Join-Path $p "$($fx.BadUri)") -Destination "$p/assets/models/baduri.gltf"
+    Assert-Fails { Invoke-Be @('asset', 'gltf', $p, 'assets/models/baduri.gltf') } 'Invalid glTF buffer uri|failed|exit'
+    Assert-True (!(Test-Path -LiteralPath "$p/assets/models/baduri.gltf.meta")) 'Bad URI glTF created a .meta sidecar'
 
     Copy-Item -LiteralPath "$p/assets/models/tri.glb" -Destination "$p/assets/models/tri2.glb"
     $sceneHead = '{"format":"be.scene/1","camera":{"eye":[0,0,5],"target":[0,0,0],"fov":60},"sun":{"direction":[0,-1,0],"intensity":1,"ambient":0.2},"nodes":['

@@ -138,3 +138,5 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 - 下一步优先级与收益：P0 编辑器 `.aseprite` 自动发现/热转换（收益高，需 GUI 接入）；P1 把 `GltfInspect` 摘要写入导入报告/资产审计（收益中）；P1 双平台交叉编译更多原生探针/构建工具（收益中）；P2 Windows 真机全量 PowerShell 回归（收益中）。
 - 交叉 suite 追加 `CheckConfig.wang`（cwd `items.json` 单行表、`Crypto.Sha256`、ConfigReload 行数）：Windows PE 758,960 B（0.72 MB）、Linux ELF 94,120 B（0.09 MB）均输出 `schema=blackengine.table/1 rows=1 sha256=985db5c8…`，与宿主 PowerShell 文件 SHA-256 一致；`tools/checkconfig-fixtures.ps1` 共享 fixture。
 - 下一步优先级与收益：P0 编辑器 `.aseprite` 自动发现/热转换（收益高，需 Windows GUI 验收）；P1 把 `GltfInspect`/CheckConfig 摘要写入导入报告/资产审计（收益中）；P1 双平台交叉更多工具（收益中）；P2 Windows 真机全量 PowerShell 回归（收益中）。
+- 安全加固：`GltfInspect` 拒绝外部 buffer URI 绝对路径/盘符/`..`/反斜杠分段/空段（`Invalid glTF buffer uri`），WiX 无关；坏 URI fixture 已入交叉 suite 和 `test-gltf-asset.ps1`（10 项拒绝）；三条平台输出保持一致（Windows 811,639 B / Linux 143,784 B）。
+- 下一步优先级与收益：P0 编辑器 `.aseprite` 自动发现/热转换（收益高，需 Windows GUI 验收）；P1 将 glTF 外部 buffer 链接/大小检查纳入 `be asset gltf`（收益中，封堵链接绕过）；P1 双平台交叉更多工具（收益中）；P2 Windows 真机全量 PowerShell 回归（收益中）。

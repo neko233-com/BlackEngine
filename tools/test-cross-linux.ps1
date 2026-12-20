@@ -121,6 +121,8 @@ Assert-True ($glbRun.ok -and $glbRun.runExitCode -eq 0) "Linux GLB inspect faile
 Assert-GltfInspectSummary $glbRun.runOutput 'glb' 'be-gltf-inspect-glb'
 $badRun = Invoke-Cross @{ Entry = 'src/tools/GltfInspect.wang'; OutDir = 'build/cross-linux/gltf-inspect'; NoBuild = $true; Run = $true; AllowRunFailure = $true; RunArgs = @($fx.Bad) }
 Assert-True ($badRun.runExitCode -ne 0 -and $badRun.runOutput -match 'Invalid glTF') "Linux glTF invalid input accepted: $($badRun | ConvertTo-Json -Compress)"
+$badUriRun = Invoke-Cross @{ Entry = 'src/tools/GltfInspect.wang'; OutDir = 'build/cross-linux/gltf-inspect'; NoBuild = $true; Run = $true; AllowRunFailure = $true; RunArgs = @($fx.BadUri) }
+Assert-True ($badUriRun.runExitCode -ne 0 -and $badUriRun.runOutput -match 'Invalid glTF buffer uri') "Linux glTF traversal URI accepted: $($badUriRun | ConvertTo-Json -Compress)"
 
 . (Join-Path $PSScriptRoot 'checkconfig-fixtures.ps1')
 $ccFx = New-CheckConfigFixture $root

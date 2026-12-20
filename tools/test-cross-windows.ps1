@@ -69,6 +69,10 @@ $badRun = Invoke-JsonScript $cross (Add-Common @{
     Entry = 'src/tools/GltfInspect.wang'; OutDir = 'build/cross-windows/gltf-inspect'; NoBuild = $true; Run = $true; AllowRunFailure = $true; RunArgs = @($fx.Bad)
 })
 Assert-True ($badRun.runExitCode -ne 0 -and $badRun.runOutput -match 'Invalid glTF') "Windows glTF invalid input accepted: $($badRun | ConvertTo-Json -Compress)"
+$badUriRun = Invoke-JsonScript $cross (Add-Common @{
+    Entry = 'src/tools/GltfInspect.wang'; OutDir = 'build/cross-windows/gltf-inspect'; NoBuild = $true; Run = $true; AllowRunFailure = $true; RunArgs = @($fx.BadUri)
+})
+Assert-True ($badUriRun.runExitCode -ne 0 -and $badUriRun.runOutput -match 'Invalid glTF buffer uri') "Windows glTF traversal URI accepted: $($badUriRun | ConvertTo-Json -Compress)"
 
 . (Join-Path $PSScriptRoot 'checkconfig-fixtures.ps1')
 $ccFx = New-CheckConfigFixture $root

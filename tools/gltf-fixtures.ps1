@@ -49,11 +49,14 @@ function New-GltfInspectFixtures([string]$Root) {
     $badDir = Join-Path $base 'bad'
     [void][IO.Directory]::CreateDirectory($badDir)
     Write-Utf8 (Join-Path $badDir 'bad.gltf') '{"asset":{"version":"1.0"}}'
+    $badUri = $jsonGltf.Replace('"uri":"tri.bin"', '"uri":"../tri.bin"')
+    Write-Utf8 (Join-Path $badDir 'baduri.gltf') $badUri
     [ordered]@{
         Base = 'build/cross-gltf-inspect'
         Gltf = 'build/cross-gltf-inspect/gltf/tri.gltf'
         Glb = 'build/cross-gltf-inspect/glb/tri.glb'
         Bad = 'build/cross-gltf-inspect/bad/bad.gltf'
+        BadUri = 'build/cross-gltf-inspect/bad/baduri.gltf'
     }
 }
 function Assert-GltfInspectSummary([string]$Json, [string]$Container, [string]$Generator) {
