@@ -1,0 +1,235 @@
+// 安装落盘测试：缓存工作树 -> Assets/Plugins/<name> 的安全拷贝 / 原子发布 / 幂等 / 冲突 / 清理。
+// 纯 fake 缓存 fixture，不依赖 git 与外网。
+
+import fs;
+import "../src/tools/PackageManager.wang" as pm;
+
+@Version("1")
+
+fn MakeFixtureRoots() -> List<string> {
+    fs.grant("delete");
+    let root = fs.temp_dir("be-pm-install");
+    let plugins = fs.join(root, "Plugins");
+    let cache_root = fs.join(root, "Packages/.cache");
+    fs.mkdir_all(plugins);
+    fs.mkdir_all(cache_root);
+    var out: List<string> = List.New();
+    out.Push(plugins);
+    out.Push(cache_root);
+    return out;
+}
+
+// 标准缓存：嵌套目录、嵌套文件、空文件、被跳过的 .git。
+fn MakeStandardCache(cache_root: string, name: string) -> string {
+    let cache = fs.join(cache_root, name);
+    fs.mkdir_all(cache);
+    fs.write_text(fs.join(cache, "hello.txt"), "hi\n");
+    fs.mkdir_all(fs.join(cache, "sub"));
+    fs.write_text(fs.join(fs.join(cache, "sub"), "nested.txt"), "nested-content");
+    fs.write_text(fs.join(cache, "empty.txt"), "");
+    fs.mkdir_all(fs.join(cache, ".git"));
+    fs.write_text(fs.join(fs.join(cache, ".git"), "HEAD"), "ref: refs/heads/main");
+    return cache;
+}
+
+fn WalkHas(dir: string, rel: string) -> bool {
+    let entries = fs.walk(dir);
+    var i: int64 = 0;
+    while (i < entries.Len()) {
+        if (entries.Get(i as int32) == rel) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn HasLeftoverStage(root: string) -> bool {
+    let entries = fs.walk(root);
+    var i: int64 = 0;
+    while (i < entries.Len()) {
+        let rel = entries.Get(i as int32);
+        if (rel.Contains("install-staging") || rel.Contains("install-backup")) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+@Test
+fn InstallCopiesTreeBytesEqualAndSkipsGit() {
+    let roots = MakeFixtureRoots();
+    let plugins = roots.Get(0 as int32);
+    let cache_root = roots.Get(1 as int32);
+    MakeStandardCache(cache_root, "demo");
+
+    let res = pm.PublishInstall(plugins, cache_root, "demo", false);
+    Assert(Json.AsBool(Json.Get(res, "ok")));
+    AssertEq(Json.AsI64(Json.Get(res, "files")), 3);
+    // "hi\n"(3) + "nested-content"(14) + ""(0)
+    AssertEq(Json.AsI64(Json.Get(res, "bytes")), 17);
+
+    let install = pm.InstallPath(plugins, "demo");
+    Assert(WalkHas(install, "hello.txt"));
+    Assert(WalkHas(install, "sub"));
+    Assert(WalkHas(install, "sub/nested.txt"));
+    Assert(WalkHas(install, "empty.txt"));
+    Assert(!WalkHas(install, ".git"));
+    Assert(!WalkHas(install, ".git/HEAD"));
+
+    AssertEq(fs.read_text(fs.join(install, "hello.txt")), "hi\n");
+    AssertEq(fs.read_text(fs.join(install, "sub/nested.txt")), "nested-content");
+    AssertEq(fs.read_text(fs.join(install, "empty.txt")), "");
+    Assert(!HasLeftoverStage(plugins));
+}
+
+@Test
+fn RepeatedPublishStaysConsistentAndIdempotentGate() {
+    let roots = MakeFixtureRoots();
+    let plugins = roots.Get(0 as int32);
+    let cache_root = roots.Get(1 as int32);
+    MakeStandardCache(cache_root, "demo");
+
+    let first = pm.PublishInstall(plugins, cache_root, "demo", false);
+    Assert(Json.AsBool(Json.Get(first, "ok")));
+
+    // CLI 幂等闸口：已安装即跳过，不重复拷贝。
+    Assert(pm.IsInstalled(plugins, "demo"));
+
+    // 再次发布（更新路径 replace=true）结果一致，旧内容不残留。
+    let second = pm.PublishInstall(plugins, cache_root, "demo", true);
+    Assert(Json.AsBool(Json.Get(second, "ok")));
+    AssertEq(Json.AsI64(Json.Get(second, "files")), 3);
+    let install = pm.InstallPath(plugins, "demo");
+    AssertEq(fs.read_text(fs.join(install, "hello.txt")), "hi\n");
+    Assert(!HasLeftoverStage(plugins));
+}
+
+@Test
+fn ExistingNonEmptyInstallConflictsWithoutOverwrite() {
+    let roots = MakeFixtureRoots();
+    let plugins = roots.Get(0 as int32);
+    let cache_root = roots.Get(1 as int32);
+    MakeStandardCache(cache_root, "demo");
+
+    let install = pm.InstallPath(plugins, "demo");
+    fs.mkdir_all(install);
+    fs.write_text(fs.join(install, "marker.txt"), "keep-me");
+
+    let res = pm.PublishInstall(plugins, cache_root, "demo", false);
+    Assert(!Json.AsBool(Json.Get(res, "ok")));
+    Assert(Json.AsString(Json.Get(res, "error")).Contains("install path already exists"));
+    AssertEq(fs.read_text(fs.join(install, "marker.txt")), "keep-me");
+    Assert(!WalkHas(install, "hello.txt"));
+    Assert(!HasLeftoverStage(plugins));
+}
+
+@Test
+fn SymlinkAndOtherEntriesAreClassifiedRejected() {
+    // 模块层分类：符号链接与非常规文件（设备 / fifo 等）拒绝落盘。
+    // 注：native 宿主在路径解析层就以 ELOOP SandboxViolation 拦截真实符号链接，
+    // 解释器宿主到达本分类；两层都不放行链接条目。
+    let link = Json.Object();
+    Json.Put(link, "is_symlink", Json.FromBool(true));
+    Json.Put(link, "is_dir", Json.FromBool(false));
+    Json.Put(link, "is_file", Json.FromBool(false));
+    AssertEq(pm.InstallEntryKind(link), "symlink");
+
+    let other = Json.Object();
+    Json.Put(other, "is_symlink", Json.FromBool(false));
+    Json.Put(other, "is_dir", Json.FromBool(false));
+    Json.Put(other, "is_file", Json.FromBool(false));
+    AssertEq(pm.InstallEntryKind(other), "other");
+
+    let dir = Json.Object();
+    Json.Put(dir, "is_dir", Json.FromBool(true));
+    AssertEq(pm.InstallEntryKind(dir), "dir");
+}
+
+@Test
+fn InvalidNamesAndMissingCacheAreRejected() {
+    let roots = MakeFixtureRoots();
+    let plugins = roots.Get(0 as int32);
+    let cache_root = roots.Get(1 as int32);
+
+    Assert(!pm.ValidatePackageName(""));
+    Assert(!pm.ValidatePackageName(".."));
+    Assert(!pm.ValidatePackageName("a/b"));
+    Assert(!pm.ValidatePackageName(".hidden"));
+    Assert(!pm.ValidatePackageName("bad name"));
+    Assert(!pm.ValidatePackageName("/abs/path"));
+    Assert(pm.ValidatePackageName("wang-ui"));
+    Assert(pm.ValidatePackageName("ctrl_1.2"));
+
+    let res = pm.PublishInstall(plugins, cache_root, "ghost", false);
+    Assert(!Json.AsBool(Json.Get(res, "ok")));
+    Assert(Json.AsString(Json.Get(res, "error")).Contains("cache missing"));
+
+    let bad = pm.PublishInstall(plugins, cache_root, "a/b", false);
+    Assert(!Json.AsBool(Json.Get(bad, "ok")));
+}
+
+@Test
+fn UpdateReplacesOldInstalledContent() {
+    let roots = MakeFixtureRoots();
+    let plugins = roots.Get(0 as int32);
+    let cache_root = roots.Get(1 as int32);
+    let cache = MakeStandardCache(cache_root, "demo");
+
+    let first = pm.PublishInstall(plugins, cache_root, "demo", false);
+    Assert(Json.AsBool(Json.Get(first, "ok")));
+
+    // 缓存内容升级到 v2。
+    fs.write_text(fs.join(cache, "hello.txt"), "v2-content");
+    fs.remove_all(fs.join(cache, "sub"));
+
+    let upd = pm.PublishInstall(plugins, cache_root, "demo", true);
+    Assert(Json.AsBool(Json.Get(upd, "ok")));
+    let install = pm.InstallPath(plugins, "demo");
+    AssertEq(fs.read_text(fs.join(install, "hello.txt")), "v2-content");
+    Assert(!WalkHas(install, "sub/nested.txt"));
+    Assert(!HasLeftoverStage(plugins));
+}
+
+@Test
+fn UninstallRemovesOnlyItsOwnPackageDir() {
+    let roots = MakeFixtureRoots();
+    let plugins = roots.Get(0 as int32);
+    let cache_root = roots.Get(1 as int32);
+    MakeStandardCache(cache_root, "demo");
+    // 兄弟包目录，必须原样保留。
+    fs.mkdir_all(pm.InstallPath(plugins, "sibling"));
+    fs.write_text(pm.InstallPath(plugins, "sibling/keep.txt"), "keep");
+
+    let inst = pm.PublishInstall(plugins, cache_root, "demo", false);
+    Assert(Json.AsBool(Json.Get(inst, "ok")));
+
+    let rm = pm.UninstallPackage(plugins, "demo");
+    Assert(Json.AsBool(Json.Get(rm, "ok")));
+    Assert(!fs.exists(pm.InstallPath(plugins, "demo")));
+    Assert(fs.exists(pm.InstallPath(plugins, "sibling")));
+    AssertEq(fs.read_text(pm.InstallPath(plugins, "sibling/keep.txt")), "keep");
+}
+
+@Test
+fn OverFileBudgetIsRejectedWithoutHalfInstall() {
+    let roots = MakeFixtureRoots();
+    let plugins = roots.Get(0 as int32);
+    let cache_root = roots.Get(1 as int32);
+    let cache = fs.join(cache_root, "many");
+    fs.mkdir_all(cache);
+
+    // 超出单包文件数上限（上限 1024）。
+    var n: int64 = 0;
+    while (n < 1025) {
+        fs.write_text(fs.join(cache, "f" + ToString(n) + ".txt"), "x");
+        n += 1;
+    }
+
+    let res = pm.PublishInstall(plugins, cache_root, "many", false);
+    Assert(!Json.AsBool(Json.Get(res, "ok")));
+    Assert(Json.AsString(Json.Get(res, "error")).Contains("budget"));
+    Assert(!fs.exists(pm.InstallPath(plugins, "many")));
+    Assert(!HasLeftoverStage(plugins));
+}

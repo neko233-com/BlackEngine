@@ -60,6 +60,22 @@
 - 安装目录：`Assets/Plugins/<name>`，仓库名即目录名。**重名冲突必须报错，不许静默覆盖**。
 - 缓存目录：`Packages/.cache/<name>`，同名 repo 复用缓存；`be package cache --clean` 清空整个缓存根。
 
+### 落盘流程（缓存工作树 -> 安装目录，纯 Wang fs）
+
+`PackageManager.PublishInstall(plugins_root, cache_root, name, replace)` 在 clone/缓存完成后执行：
+
+1. **包名校验**：拒绝空名、绝对路径、`..`、路径分隔符、非法字符、点开头/结尾；长度上限 64。
+2. **缓存根校验**：必须存在且为普通目录；缓存根本身为符号链接即拒绝。
+3. **逐项分类**（lstat 元数据）：`dir` 建到 staging，`file` 按字节拷贝；`symlink` 与非常规文件（设备 / fifo 等）拒绝落盘。native 宿主在路径解析层就以 ELOOP `SandboxViolation` 拦截真实符号链接，解释器宿主到达模块分类；两层都不放行链接条目。
+4. **跳过 `.git`**：顶层 `.git` 目录不拷贝，减少安装体积。
+5. **预算**：单包上限 1024 个 regular 文件、64 MiB；超限即拒绝，不落地半成品。
+6. **原子发布**：先写同根 staging（`.<name>.install-staging`），全部成功后原子 rename 到安装目录；中途失败清 staging，不留残骸。
+7. **更新替换**（`replace=true`）：旧目录先挪到同根 backup（`.<name>.install-backup`），rename 成功后清 backup；staging 失败时旧版本仍在原位。
+8. **幂等**：安装目录已存在时 add 跳过拷贝，重复发布结果一致。
+9. **remove**：`UninstallPackage` 只删 `<plugins_root>/<name>` 这一个目录，不碰父级与其它包。
+
+测试：`tests/PackageInstall.test.wang`（8 用例，本地临时目录 fake 缓存，不走外网）——目录树逐文件字节一致、文件数/字节统计正确、`.git` 跳过、重复发布一致、重名非空目录报错不覆盖、非法名/缺缓存/超预算拒绝且无半成品、更新替换旧内容、卸载只删自己的包目录。VM 与 native AOT 双过。
+
 ## 命令
 
 经 `tools/be.ps1` 转发：
@@ -112,6 +128,6 @@ name `shared-lib` is declared both as a wang.toml language dependency and an eng
 
 - **进程派生宿主**：`Sys.Exec` 目前只在解释器宿主实现；AOT native 与 wasm 宿主调用会显式报未实现（`AOT does not support builtin Sys.Exec yet`）。native 打包随附插件链路尚未接。
 - **native 锁文件删除**：AOT 侧 `Json.Remove` 只删顶层键，尚未递归处理 `"packages.<name>"` 这类点分嵌套路径；解释器下删除语义完整，native 套件对应用例暂记失败。
-- 缓存到 `Assets/Plugins/<name>` 的实际拷贝（安装落盘）未做；当前清单记录安装路径，缓存工作树即来源。
+- ~~缓存到 `Assets/Plugins/<name>` 的实际拷贝（安装落盘）~~ **已完成**：见上「落盘流程」，staging 原子 rename、预算校验、`.git` 跳过、更新替换与卸载清理均落地。
 - 依赖解析（版本范围、依赖的依赖、冲突版本求解）未做。
 - 包签名 / 校验未做。

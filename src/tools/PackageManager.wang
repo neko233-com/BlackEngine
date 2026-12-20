@@ -288,3 +288,210 @@ pub fn CloneSpec(url: string, tag: string) -> json {
     Json.Put(spec, "branch", Json.FromString(branch));
     return spec;
 }
+
+// ---- 安装落盘：缓存工作树 -> Assets/Plugins/<name> ----------------------------
+
+// 单包安装预算：regular 文件数与总字节上限，超出即拒绝，不落地半成品。
+let InstallMaxFiles: int64 = 1024;
+let InstallMaxBytes: int64 = 67108864; // 64 MiB
+
+/// 包名词法校验：拒绝空名 / 绝对路径 / 路径穿越 / 分隔符 / 非法字符。
+pub fn ValidatePackageName(name: string) -> bool {
+    if (name.Len() == 0 || name.Len() > 64) {
+        return false;
+    }
+    if (fs.is_absolute(name)) {
+        return false;
+    }
+    if (name == "." || name == "..") {
+        return false;
+    }
+    if (name.StartsWith(".") || name.EndsWith(".")) {
+        return false;
+    }
+    let vp = fs.virtual_path(name);
+    if (vp.ok == false || vp.value != name) {
+        return false;
+    }
+    let raw = name.AsBytes();
+    if (raw.Len() == 0) {
+        return false;
+    }
+    var i: int64 = 0;
+    while (i < raw.Len()) {
+        let c = raw[i as int32] as int32;
+        let alnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+        if (alnum == false && c != 45 && c != 95 && c != 46) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn StagingDir(plugins_root: string, name: string) -> string {
+    return JoinRel(plugins_root, "." + name + ".install-staging");
+}
+
+fn BackupDir(plugins_root: string, name: string) -> string {
+    return JoinRel(plugins_root, "." + name + ".install-backup");
+}
+
+fn AbortInstall(staging: string, message: string) -> json {
+    if (fs.exists(staging)) {
+        fs.remove_all(staging);
+    }
+    return Result(false, message);
+}
+
+/// 安装目录是否已存在（CLI 幂等跳过用）。
+pub fn IsInstalled(plugins_root: string, name: string) -> bool {
+    if (ValidatePackageName(name) == false) {
+        return false;
+    }
+    return fs.exists(InstallPath(plugins_root, name));
+}
+
+/// 把缓存工作树安全拷贝到 `Assets/Plugins/<name>`。
+///
+/// 策略：
+///   - 词法校验包名；缓存根本身拒绝符号链接 / 非目录。
+///   - 逐项 lstat：拒绝符号链接与非常规文件；目录建到 staging，文件按字节拷贝。
+///   - 跳过顶层 `.git`；文件数 / 总字节超预算即拒绝。
+///   - 先写同根 staging，全部成功后原子 rename 到安装目录；失败清 staging，不留半成品。
+///   - `replace=false`：安装目录已存在即重名冲突报错，不静默覆盖。
+///   - `replace=true`（更新）：旧目录先挪到同根 backup，rename 成功后清 backup；
+///     staging 失败时旧版本仍在原位。
+///
+/// 返回 `{ ok, error, files, bytes }`。
+pub fn PublishInstall(plugins_root: string, cache_root: string, name: string, replace: bool) -> json {
+    if (ValidatePackageName(name) == false) {
+        return Result(false, "invalid package name: `{name}`");
+    }
+    let install = InstallPath(plugins_root, name);
+    if (replace == false && fs.exists(install)) {
+        return Result(false, "install path already exists: `{install}`; remove it first");
+    }
+    let cache = CachePath(cache_root, name);
+    if (fs.exists(cache) == false) {
+        return Result(false, "package cache missing: `{cache}`");
+    }
+    let root_res = Sys.FsStat(cache, false);
+    if (Json.AsBool(Json.Get(root_res, "ok")) == false) {
+        return Result(false, "cannot inspect package cache: `{cache}`");
+    }
+    let cache_meta = Json.Get(root_res, "value");
+    if (MetaBool(cache_meta, "is_symlink")) {
+        return Result(false, "package cache is a symlink, refusing: `{cache}`");
+    }
+    if (MetaBool(cache_meta, "is_dir") == false) {
+        return Result(false, "package cache is not a directory: `{cache}`");
+    }
+
+    let staging = StagingDir(plugins_root, name);
+    if (fs.exists(staging)) {
+        fs.remove_all(staging);
+    }
+    fs.mkdir_all(staging);
+
+    let rels = fs.walk(cache);
+    var files: int64 = 0;
+    var bytes: int64 = 0;
+    var i: int64 = 0;
+    while (i < rels.Len()) {
+        let rel = rels.Get(i as int32);
+        let parts = rel.Split("/");
+        if (parts.Get(0 as int32) == ".git") {
+            i += 1;
+            continue;
+        }
+        let vp = fs.virtual_path(rel);
+        if (vp.ok == false || vp.value != rel) {
+            return AbortInstall(staging, "unsafe cache path: `{rel}`");
+        }
+        let src = fs.join(cache, rel);
+        let dst = fs.join(staging, rel);
+        let meta_res = Sys.FsStat(src, false);
+        if (Json.AsBool(Json.Get(meta_res, "ok")) == false) {
+            return AbortInstall(staging, "cannot inspect cache entry: `{rel}`");
+        }
+        let meta = Json.Get(meta_res, "value");
+        let kind = InstallEntryKind(meta);
+        if (kind == "symlink") {
+            return AbortInstall(staging, "symlink in package cache: `{rel}`");
+        }
+        if (kind == "other") {
+            return AbortInstall(staging, "unsupported file type in package cache: `{rel}`");
+        }
+        if (kind == "dir") {
+            fs.mkdir_all(dst);
+            i += 1;
+            continue;
+        }
+        let size = Json.AsI64(Json.Get(meta, "size"));
+        files += 1;
+        bytes += size;
+        if (files > InstallMaxFiles || bytes > InstallMaxBytes) {
+            return AbortInstall(staging, "package exceeds install budget (files=" + ToString(files) + ", bytes=" + ToString(bytes) + ")");
+        }
+        let data = fs.read_byte_buf(src);
+        fs.write_byte_buf(dst, data);
+        i += 1;
+    }
+
+    if (replace) {
+        let backup = BackupDir(plugins_root, name);
+        if (fs.exists(backup)) {
+            fs.remove_all(backup);
+        }
+        if (fs.exists(install)) {
+            fs.rename(install, backup);
+        }
+        fs.rename(staging, install);
+        if (fs.exists(backup)) {
+            fs.remove_all(backup);
+        }
+    } else {
+        fs.rename(staging, install);
+    }
+
+    let r = Result(true, "");
+    Json.Put(r, "files", Json.FromI64(files));
+    Json.Put(r, "bytes", Json.FromI64(bytes));
+    return r;
+}
+
+fn MetaBool(meta: json, key: string) -> bool {
+    if (Json.Has(meta, key) == false) {
+        return false;
+    }
+    return Json.AsBool(Json.Get(meta, key));
+}
+
+/// 分类缓存条目元数据：`dir` / `file` / `symlink` / `other`。
+/// 符号链接与非常规文件（设备 / fifo 等）一律拒绝落盘。
+pub fn InstallEntryKind(meta: json) -> string {
+    if (MetaBool(meta, "is_symlink")) {
+        return "symlink";
+    }
+    if (MetaBool(meta, "is_dir")) {
+        return "dir";
+    }
+    if (MetaBool(meta, "is_file")) {
+        return "file";
+    }
+    return "other";
+}
+
+/// 移除已落盘的安装目录；只删 `<plugins_root>/<name>` 这一个目录，不碰父级与其它包。
+/// 目录不存在视为已卸载，返回 ok。
+pub fn UninstallPackage(plugins_root: string, name: string) -> json {
+    if (ValidatePackageName(name) == false) {
+        return Result(false, "invalid package name: `{name}`");
+    }
+    let install = InstallPath(plugins_root, name);
+    if (fs.exists(install)) {
+        fs.remove_all(install);
+    }
+    return Result(true, "");
+}
