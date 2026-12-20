@@ -44,9 +44,37 @@
 
 口径：
 - `geom_calls`：几何合批后的 draw call 数（`BatchBuilder.batches.Len()`）。
-- `text_raster`：带文字的控件数；每个文字控件在当前后端被直接栅格一次（见 §5 未解决清单）。
-- `total_calls`：`widgets_draw` 返回值 = `geom_calls + text_raster`。
+- `text_raster`：基准侧统计的带文字控件数（不是引擎 call 数）；引擎侧拆分计数见 `BatchBuilder.geom_calls / text_calls`。
+- `total_calls`：`widgets_draw` 返回值 = 合批后批次计数（`batches.Len()`），单色单图集屏恒为 1；不等于 `geom_calls + text_raster`。
+- `sprites`：当前批次已烘焙的字形 sprite 数（`BatchBuilder.sprite_pool.Len()`），按 字形/字体/尺寸/着色策略 去重。
+- `glyph_hits`：命中字形 sprite 缓存的字形四边形数；未命中次数为 `glyph_misses`（首次烘焙）。
 - 控件构造：背景 1 个 Image + 交替 Button/Image；Button 带标签，故文字控件约占一半。
+
+### 1.2b Linux VM 实测：字形图集缓存改前后对比（native AOT debug，3 帧，ms 时钟）
+
+> 同一台 Linux VM、同一构建配置下，先跑原始代码（`build/bench-before.txt`、`build/bench-before2.txt`），落地 sprite 缓存后复跑两次（`build/bench.txt`）。ms 时钟存在量化噪声，小数值为区间参考。
+
+Section B 网格（draw_ms，毫秒）：
+
+| 分辨率 | 控件数 | 改前 draw_ms | 改后 draw_ms | sprites | glyph_hits |
+|---|---:|---:|---:|---:|---:|
+| 320×180 | 50 | 1 | 1 | 11 | 134 |
+| 320×180 | 200 | 2–4 | 2 | 14 | 631 |
+| 320×180 | 500 | 6 | 4–5 | 14 | 1681 |
+| 320×180 | 1000 | 11 | 9–10 | 14 | 3431 |
+| 640×360 | 50 | 5 | 3–4 | 11 | 134 |
+| 640×360 | 200 | 6 | 4–5 | 14 | 631 |
+| 640×360 | 500 | 9 | 7–8 | 14 | 1681 |
+| 640×360 | 1000 | 13 | 11–12 | 14 | 3431 |
+
+Section C 纵向列表（640×360，draw_ms，毫秒）：
+
+| 列表项 | 改前 draw_ms | 改后 draw_ms | sprites | glyph_hits |
+|---|---:|---:|---:|---:|
+| 1000 | 23–24 | 19–24 | 14 | 6876 |
+| 5000 | 136–141 | 120–126 | 14 | 38876 |
+
+结论：重复字形（数字 0–9、常用字母）只烘焙一次 mask，同帧/跨帧复用；5000 项列表绘制约降 10–15%。软件后端仍需为每次出现写一遍墨点像素（见 §5.1），解码省下的是逐位拆掩码的开销，像素填充成本未消除；1000 项一档受 ms 量化噪声影响，前后区间重叠。
 
 ### 1.3 万元素列表布局 + 绘制（640×360，纵向列表）
 
@@ -100,18 +128,18 @@
 | 合批粒度 | 按图集/材质打断；不同图集或材质各自成批；顶点色可合批 | 同一 `atlas_id` 的四边形合并为一批；控件色差走顶点色，不因此拆批；50–1000 控件 `geom_calls` 恒为 1 | 几何侧已避开 |
 | per-widget draw call | 未合批时每个 Graphic 一个 call | 几何只有 1 个 call；但文字每控件一次栅格，`total_calls = 1 + text_raster` | 部分：几何已合批，文字未合批 |
 | 布局每帧全量重算 | dirty 控件重算，Canvas 分层更新；未 dirty 不重算 | 每个控件 `rt_solve` 为 O(1)；实测布局随控件数线性（INV-2a/2b PASS，5000/1000 ≈5.4×），无 O(n²) 嵌套 | 已避开（当前规模） |
-| 文字栅格化 | 动态字体运行时栅格入图集；静态字体预烘焙；文字 mesh 脏时重建 | 5×7 点阵字体逐控件直接逐像素画，无图集缓存、无字形复用；`text_raster = N` 即 N 次独立栅格 | **未解决** |
+| 文字栅格化 | 动态字体运行时栅格入图集；静态字体预烘焙；文字 mesh 脏时重建 | 5×7 点阵字形 mask 已按 字形/尺寸/着色策略 烘焙为 sprite 缓存，跨控件/跨帧复用解码结果（§1.2b `sprites`/`glyph_hits`）；但软件后端每次出现仍逐墨点写帧缓冲，无文字 mesh 合批 | **部分落地**：解码已缓存，像素填充未合批 |
 
 ## 5. 仍未解决 / 已知缺口（如实标注，未包装成已解决）
 
-1. **文字未做图集合批**：每个带文字的控件在绘制 pass 里直接栅格字形，`total_calls` 随文字控件数线性增长（1000 控件 → 501 个 call）。字形图集缓存/跨控件复用为 `[planned]`（`ui/Batch.wang` 注释：glyph atlas batching）。
+1. **文字像素填充仍未合批**：字形 mask 解码已落地 sprite 缓存（`BatchBuilder.sprite_pool / sprite_index / sprite_hits / sprite_misses`，key = 字形标识/字体/尺寸/着色策略），重复字形不再逐位重拆掩码；但软件后端每次出现仍把墨点逐像素写入帧缓冲，没有文字 mesh/图集层面的跨控件合并。`text_raster` 仍是基准侧的文字控件计数；`total_calls` 为合批后批次计数（单图集屏恒 1），不随文字控件数线性增长。剩余缺口：缩放字形（非 5×7 四边形）走直解回退路径，未进 sprite 缓存；alpha/叠加着色策略尚未参与 sprite 着色分支。
 2. **几何图集是占位**：当前四边形 `atlas_id=-1`，走纯色填充快路径；真实纹理图集、UV 采样、裁切/Mask 打断合批尚未落地。
 3. **无 GPU 后端**：所有光栅在纯 Wang 软件路径；Vulkan/Metal/WebGPU 均 `[blocked]`（不包括后来的 [D3D12 离屏诊断](windows-graphics.md)）（见 `docs/interface-lock.md` §6）。表内 draw call 是软件批次计数，不等同 GPU 硬件 call。
 4. **PNG 无压缩**：stored DEFLATE，640×360 编码 270.0ms、0.66 MB；压缩编码与增量写盘未实现。
 5. **3D 帧时间随像素增长明显**：1280×720 单帧 311.3ms；阴影为逐片元采样，像素填充是主要成本。
 6. **计时分辨率仅 ms**：sub-ms 布局/绘制靠内重复平均，小数值存在量化噪声；高精度（ns/rdtsc）计时为 `[planned]`。
 
-**观测接口缺口与最小改动建议**：`widgets_draw` 只返回合并后的总 call 数；本基准的 `geom_calls`/`text_raster` 是基准侧通过 `BatchBuilder.batches.Len()` 与文字控件计数间接得到的。若要引擎侧直接暴露拆分统计，最小改动是在 `ui/Widgets.wang` 把返回值扩成结构（如 `{ geom_calls, text_calls, total_calls }`），或在 `BatchBuilder` 增加只读文字计数字段；基准无需改判定逻辑即可直接取数。该改动属 UI 车道，本基准未代做。
+**观测接口现状**：`BatchBuilder` 已直接暴露 `geom_calls` / `text_calls`（按批次拆分）与 sprite 缓存计数 `sprite_pool.Len()` / `sprite_hits` / `sprite_misses`；基准 B/C 表直接取这些字段。`widgets_draw` 返回值仍是合并后的批次计数，未扩成结构；`text_raster` 为基准侧文字控件计数，二者口径不同，读数时不要相加。
 
 ## 6. 解释器附注（非 native 数字，不可直接比）
 

@@ -1,0 +1,136 @@
+import "../src/ui/Batch.wang" as batch;
+import "../src/ui/Text.wang" as text;
+import "../src/core/Image.wang" as image;
+
+@Version("1")
+
+// Repeated identical glyphs bake one decoded sprite and reuse it: the second
+// occurrence is a cache hit, and no second sprite entry is allocated.
+@Test
+fn RepeatedGlyphReusesOneSprite() {
+    let img = image.ImageNew(16, 16);
+    image.Clear(img, 16, 17, 22);
+    let b = batch.BatchNew();
+    batch.BatchBegin(b);
+    let idx = text.GlyphIndexOf("A");
+    batch.BatchGlyphQuad(b, 2.0, 4.0, 5.0, 7.0, image.PackRgb(235, 235, 235), idx);
+    batch.BatchGlyphQuad(b, 9.0, 4.0, 5.0, 7.0, image.PackRgb(235, 235, 235), idx);
+    batch.BatchFlush(b, img);
+    AssertEq(b.sprite_pool.Len(), 1);
+    AssertEq(b.sprite_misses, 1);
+    AssertEq(b.sprite_hits, 1);
+}
+
+// Different glyphs bake separate sprites; cache keys are glyph-specific.
+@Test
+fn DistinctGlyphsBakeSeparateSprites() {
+    let img = image.ImageNew(24, 16);
+    image.Clear(img, 16, 17, 22);
+    let b = batch.BatchNew();
+    batch.BatchBegin(b);
+    batch.BatchGlyphQuad(b, 2.0, 4.0, 5.0, 7.0, image.PackRgb(235, 235, 235), text.GlyphIndexOf("A"));
+    batch.BatchGlyphQuad(b, 12.0, 4.0, 5.0, 7.0, image.PackRgb(235, 235, 235), text.GlyphIndexOf("g"));
+    batch.BatchFlush(b, img);
+    AssertEq(b.sprite_pool.Len(), 2);
+    AssertEq(b.sprite_misses, 2);
+    AssertEq(b.sprite_hits, 0);
+}
+
+// The cached sprite writes the same ink pixels as the direct DrawText decode:
+// compare the 5x7 box pixel-by-pixel against the reference text path.
+@Test
+fn SpriteOutputMatchesReferenceDecode() {
+    let box = image.ImageNew(16, 16);
+    image.Clear(box, 16, 17, 22);
+    let b = batch.BatchNew();
+    batch.BatchBegin(b);
+    batch.BatchGlyphQuad(b, 2.0, 4.0, 5.0, 7.0, image.PackRgb(235, 235, 235), text.GlyphIndexOf("A"));
+    batch.BatchFlush(b, box);
+
+    let reference = image.ImageNew(16, 16);
+    image.Clear(reference, 16, 17, 22);
+    text.DrawText(reference, 2, 4, 1, image.PackRgb(235, 235, 235), "A");
+
+    var py: int64 = 0;
+    while (py < 7) {
+        var px: int64 = 0;
+        while (px < 5) {
+            AssertEq(image.GetPixel(box, 2 + px, 4 + py), image.GetPixel(reference, 2 + px, 4 + py));
+            px += 1;
+        }
+        py += 1;
+    }
+}
+
+// Sprites survive BatchBegin: a reused batch keeps its decoded masks across
+// frames instead of re-baking every label each frame.
+@Test
+fn SpritesSurviveBatchBegin() {
+    let img = image.ImageNew(16, 16);
+    let b = batch.BatchNew();
+    batch.BatchBegin(b);
+    batch.BatchGlyphQuad(b, 2.0, 4.0, 5.0, 7.0, image.PackRgb(235, 235, 235), text.GlyphIndexOf("A"));
+    batch.BatchFlush(b, img);
+    AssertEq(b.sprite_pool.Len(), 1);
+
+    batch.BatchBegin(b);
+    batch.BatchGlyphQuad(b, 2.0, 4.0, 5.0, 7.0, image.PackRgb(235, 235, 235), text.GlyphIndexOf("A"));
+    batch.BatchFlush(b, img);
+    AssertEq(b.sprite_pool.Len(), 1);
+    AssertEq(b.sprite_misses, 1);
+    AssertEq(b.sprite_hits, 1);
+}
+
+// Two independent batches drawing the same label produce the same frame hash:
+// the cache must not perturb determinism.
+@Test
+fn DeterministicHashAcrossIndependentBatches() {
+    var hash: int64 = 0;
+    var k: int64 = 0;
+    while (k < 2) {
+        let img = image.ImageNew(32, 16);
+        image.Clear(img, 16, 17, 22);
+        let b = batch.BatchNew();
+        batch.BatchBegin(b);
+        var ci: int64 = 0;
+        while (ci < 4) {
+            let ch = "btn ".Substr(ci as int32, 1);
+            batch.BatchGlyphQuad(b, (ci * 6) as float64, 4.0, 5.0, 7.0, image.PackRgb(200, 202, 210), text.GlyphIndexOf(ch));
+            ci += 1;
+        }
+        batch.BatchFlush(b, img);
+        if (k == 0) {
+            hash = image.FrameHash(img);
+        } else {
+            AssertEq(image.FrameHash(img), hash);
+        }
+        k += 1;
+    }
+}
+
+// A non-5x7 quad bypasses the sprite cache via the direct decode fallback and
+// still paints ink; no sprite entry is created for the reserved scaled path.
+@Test
+fn NonStandardQuadFallsBackWithoutCacheEntry() {
+    let img = image.ImageNew(24, 24);
+    image.Clear(img, 16, 17, 22);
+    let b = batch.BatchNew();
+    batch.BatchBegin(b);
+    batch.BatchGlyphQuad(b, 2.0, 2.0, 10.0, 14.0, image.PackRgb(235, 235, 235), text.GlyphIndexOf("A"));
+    batch.BatchFlush(b, img);
+    AssertEq(b.sprite_pool.Len(), 0);
+    AssertEq(b.sprite_misses, 0);
+    var ink: int64 = 0;
+    var y: int64 = 0;
+    while (y < 14) {
+        var x: int64 = 0;
+        while (x < 10) {
+            if (image.GetPixel(img, 2 + x, 2 + y) != image.PackRgb(16, 17, 22)) {
+                ink += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    Assert(ink > 0);
+}
