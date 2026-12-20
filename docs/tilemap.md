@@ -35,4 +35,4 @@ tilemap 是叶子库：`src/main.wang` 不 import 它，所以 hub 产物里没�
 | 隐藏层零绘制 | done | 同上 |
 | 双跑确定性 | done | 同上 |
 | 解释器 + native AOT | done | 均通过 |
-| Trail / 其他 2D 库 | planned | 下一车道 |
+| Trail | done | `src/game/Trail.wang` + `tests/Trail.test.wang`；其他 2D 扩展按需另开 |
