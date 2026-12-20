@@ -141,3 +141,8 @@ pwsh -NoProfile -File tools/test-asset-library.ps1
 - 39 个拒绝场景：重复/缺失/无主/格式错误 GUID、错误大小写或缺失引用、坏 JSON、路径穿越、目标已存在、相同路径、固定的 manifest 场景/图、图层路径规则冲突、未知 GUID/资产、未知或格式错误的 GUID 图引用、材质层引用、目录清单引用与场景模型引用（`verify`、`read-graph.ps1`、`asset-library.ps1`、`read-scene.ps1` 各自拒绝），manifest 的 scene/graph/preview 写入 `guid:` 时 `verify` 拒绝且 `project-graph.ps1` 拒绝场景/图合同（5 项），以及文档被独占锁定时移动、已写文档和新建目录的回滚。失败后原文件、引用、目录与 GUID 均保持可校验。
 - 迷你工程在末尾用选择器 `pin assets/models/PART.glb` 同步转换场景与目录清单（2 refs / 2 files）；手动改名与工具移动模型后 `read-scene.ps1 -InspectModels` 依次解析到 `models/FINAL.glb`、`art/FINAL.glb`；未知/畸形场景 GUID 在 `verify` 与 `read-scene.ps1` 两端各自拒绝。
 - Node 套件 `node --test tools/texture-import.test.mjs`：7 通过、0 失败；新增材质层 GUID 侧车解析、手动移动后仍烘焙、未知/畸形 GUID、重复/坏侧车拒绝与依赖路径追踪。
+
+## 忽略规则（Unity 风格 `~` 后缀）
+
+- `assets/` 下任意文件或目录名以 `~` 结尾（如 `assets/sprites~/`、`assets/draft.glb~`）会被资产管线忽略：不生成 `.meta`、不进入 GUID 索引、不参与 `read-graph` 解析、`texture-import` 图层扫描和 `asset-audit` 展开，编辑器 `AssetGuid.SafeAssetPath` 也拒绝这类路径。
+- 与 Unity 的 `~` 约定一致，适合放测试资源、备份或草稿，不需要在导出前手动删除；不要依赖这些路径作为运行资产。

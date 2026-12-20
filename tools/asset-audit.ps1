@@ -87,6 +87,7 @@ foreach($kind in 'files','folders'){
             $folder=$queue.Dequeue()
             foreach($file in Get-ChildItem -LiteralPath "$root/$folder" -Force){
                 if($file.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Linked audit folder entry'}
+                if($file.Name.EndsWith('~',[StringComparison]::Ordinal)){continue}
                 $relative="$folder/$($file.Name)"
                 if($file.PSIsContainer){$queue.Enqueue($relative);continue}
                 if($file.Name -match '_audit\.[^.]+\z'){continue}

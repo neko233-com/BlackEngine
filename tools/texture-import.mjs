@@ -170,6 +170,7 @@ function readGuidMap(root) {
   while (stack.length) {
     const dir = stack.pop();
     for (const name of readdirSync(dir)) {
+      if (name.endsWith('~')) continue;
       const full = join(dir, name);
       const stat = lstatSync(full);
       check(!stat.isSymbolicLink(), 'Layer links are forbidden');

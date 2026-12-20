@@ -58,6 +58,7 @@ function Resolve-GuidAsset([string]$Base, [string]$Guid) {
         while ($stack.Count) {
             $dir = $stack.Pop()
             foreach ($entry in Get-ChildItem -LiteralPath $dir -Force) {
+                if ($entry.Name.EndsWith("~",[StringComparison]::Ordinal)) { continue }
                 if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Asset link' }
                 $rel = [IO.Path]::GetRelativePath($Base,$entry.FullName).Replace('\','/')
                 if ($entry.PSIsContainer) {

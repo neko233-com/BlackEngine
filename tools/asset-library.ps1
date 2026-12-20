@@ -77,6 +77,7 @@ function Read-LibraryGuidMap([string]$Assets){
     while($stack.Count){
         $dir=$stack.Pop()
         foreach($entry in Get-ChildItem -LiteralPath $dir -Force){
+            if($entry.Name.EndsWith('~',[StringComparison]::Ordinal)){continue}
             if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Linked asset metadata path'}
             $rel=[IO.Path]::GetRelativePath($Assets,$entry.FullName).Replace('\','/')
             if($rel.Length -gt 240){throw 'Asset metadata path too long'}

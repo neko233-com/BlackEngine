@@ -125,6 +125,7 @@ function Get-ProjectState([string]$Root, [switch]$AllowMissing) {
     while ($stack.Count) {
         $dir = $stack.Pop()
         foreach ($entry in Get-ChildItem -LiteralPath $dir -Force) {
+            if ($entry.Name.EndsWith('~', [StringComparison]::Ordinal)) { continue }
             $rel = [IO.Path]::GetRelativePath($Root, $entry.FullName).Replace('\', '/')
             if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked asset path: $rel" }
             if ($entry.PSIsContainer) {
