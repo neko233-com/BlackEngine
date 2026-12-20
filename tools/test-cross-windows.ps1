@@ -74,6 +74,19 @@ $badUriRun = Invoke-JsonScript $cross (Add-Common @{
 })
 Assert-True ($badUriRun.runExitCode -ne 0 -and $badUriRun.runOutput -match 'Invalid glTF buffer uri') "Windows glTF traversal URI accepted: $($badUriRun | ConvertTo-Json -Compress)"
 
+. (Join-Path $PSScriptRoot 'text-fixtures.ps1')
+$txFx = New-TextInspectFixtures $root
+$objRun = Invoke-JsonScript $cross (Add-Common @{ Entry = 'src/tools/ObjInspect.wang'; OutDir = 'build/cross-windows/obj-inspect'; Run = $true; RunArgs = @($txFx.Obj) })
+Assert-True ($objRun.ok -and $objRun.runExitCode -eq 0) "Windows OBJ inspect failed: $($objRun | ConvertTo-Json -Compress)"
+Assert-ObjInspectSummary $objRun.runOutput
+$badObj = Invoke-JsonScript $cross (Add-Common @{ Entry = 'src/tools/ObjInspect.wang'; OutDir = 'build/cross-windows/obj-inspect'; NoBuild = $true; Run = $true; AllowRunFailure = $true; RunArgs = @($txFx.BadObj) })
+Assert-True ($badObj.runExitCode -ne 0 -and $badObj.runOutput -match 'Invalid OBJ') "Windows bad OBJ accepted: $($badObj | ConvertTo-Json -Compress)"
+$tiledRun = Invoke-JsonScript $cross (Add-Common @{ Entry = 'src/tools/TiledInspect.wang'; OutDir = 'build/cross-windows/tiled-inspect'; Run = $true; RunArgs = @($txFx.Tiled) })
+Assert-True ($tiledRun.ok -and $tiledRun.runExitCode -eq 0) "Windows Tiled inspect failed: $($tiledRun | ConvertTo-Json -Compress)"
+Assert-TiledInspectSummary $tiledRun.runOutput
+$badTiled = Invoke-JsonScript $cross (Add-Common @{ Entry = 'src/tools/TiledInspect.wang'; OutDir = 'build/cross-windows/tiled-inspect'; NoBuild = $true; Run = $true; AllowRunFailure = $true; RunArgs = @($txFx.BadTiled) })
+Assert-True ($badTiled.runExitCode -ne 0 -and $badTiled.runOutput -match 'Invalid Tiled map') "Windows bad Tiled map accepted: $($badTiled | ConvertTo-Json -Compress)"
+
 . (Join-Path $PSScriptRoot 'checkconfig-fixtures.ps1')
 $ccFx = New-CheckConfigFixture $root
 $ccRun = Invoke-JsonScript $cross (Add-Common @{
@@ -131,4 +144,6 @@ Assert-True (!(Test-Path -LiteralPath (Join-Path $root $lzFx.BadOutRel))) 'Windo
     lz4PackedBytes = $lzFx.PackedBytes
     lz4PackedSha256 = $lzFx.PackedSha256
     lz4InputSha256 = $lzFx.InputSha256
+    objExeBytes = $objRun.exeBytes
+    tiledExeBytes = $tiledRun.exeBytes
 } | ConvertTo-Json -Compress

@@ -124,6 +124,19 @@ Assert-True ($badRun.runExitCode -ne 0 -and $badRun.runOutput -match 'Invalid gl
 $badUriRun = Invoke-Cross @{ Entry = 'src/tools/GltfInspect.wang'; OutDir = 'build/cross-linux/gltf-inspect'; NoBuild = $true; Run = $true; AllowRunFailure = $true; RunArgs = @($fx.BadUri) }
 Assert-True ($badUriRun.runExitCode -ne 0 -and $badUriRun.runOutput -match 'Invalid glTF buffer uri') "Linux glTF traversal URI accepted: $($badUriRun | ConvertTo-Json -Compress)"
 
+. (Join-Path $PSScriptRoot 'text-fixtures.ps1')
+$txFx = New-TextInspectFixtures $root
+$objRun = Invoke-Cross @{ Entry = 'src/tools/ObjInspect.wang'; OutDir = 'build/cross-linux/obj-inspect'; Run = $true; RunArgs = @($txFx.Obj) }
+Assert-True ($objRun.ok -and $objRun.runExitCode -eq 0) "Linux OBJ inspect failed: $($objRun | ConvertTo-Json -Compress)"
+Assert-ObjInspectSummary $objRun.runOutput
+$badObj = Invoke-Cross @{ Entry = 'src/tools/ObjInspect.wang'; OutDir = 'build/cross-linux/obj-inspect'; NoBuild = $true; Run = $true; AllowRunFailure = $true; RunArgs = @($txFx.BadObj) }
+Assert-True ($badObj.runExitCode -ne 0 -and $badObj.runOutput -match 'Invalid OBJ') "Linux bad OBJ accepted: $($badObj | ConvertTo-Json -Compress)"
+$tiledRun = Invoke-Cross @{ Entry = 'src/tools/TiledInspect.wang'; OutDir = 'build/cross-linux/tiled-inspect'; Run = $true; RunArgs = @($txFx.Tiled) }
+Assert-True ($tiledRun.ok -and $tiledRun.runExitCode -eq 0) "Linux Tiled inspect failed: $($tiledRun | ConvertTo-Json -Compress)"
+Assert-TiledInspectSummary $tiledRun.runOutput
+$badTiled = Invoke-Cross @{ Entry = 'src/tools/TiledInspect.wang'; OutDir = 'build/cross-linux/tiled-inspect'; NoBuild = $true; Run = $true; AllowRunFailure = $true; RunArgs = @($txFx.BadTiled) }
+Assert-True ($badTiled.runExitCode -ne 0 -and $badTiled.runOutput -match 'Invalid Tiled map') "Linux bad Tiled map accepted: $($badTiled | ConvertTo-Json -Compress)"
+
 . (Join-Path $PSScriptRoot 'checkconfig-fixtures.ps1')
 $ccFx = New-CheckConfigFixture $root
 $ccRun = Invoke-Cross @{ Entry = 'src/tools/CheckConfig.wang'; OutDir = 'build/cross-linux/check-config'; WorkingDir = $ccFx.Dir; Run = $true }
@@ -173,4 +186,6 @@ Assert-True (!(Test-Path -LiteralPath (Join-Path $root $lzFx.BadOutRel))) 'Linux
     lz4PackedBytes = $lzFx.PackedBytes
     lz4PackedSha256 = $lzFx.PackedSha256
     lz4InputSha256 = $lzFx.InputSha256
+    objExeBytes = $objRun.exeBytes
+    tiledExeBytes = $tiledRun.exeBytes
 } | ConvertTo-Json -Compress
