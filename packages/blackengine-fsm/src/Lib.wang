@@ -1,0 +1,366 @@
+// BlackEngine-FSM — deterministic engine-oriented finite state machine.
+// Flat transition table, preallocated event ring, guards/timers, lifecycle listener.
+// No allocation during Update/Send except event log entries.
+@Version("1")
+
+pub interface Listener {
+    fn OnStateEnter(state: string, tag: string);
+    fn OnStateExit(state: string, tag: string);
+    fn OnStateTick(state: string, dt: float64);
+}
+
+pub class Transition {
+    From: string;
+    Event: string;
+    To: string;
+    Guard: string;
+    Action: string;
+    Priority: int32;
+    TimedAfter: float64;
+}
+
+pub class FlagEntry {
+    Name: string;
+    Value: bool;
+}
+
+pub class Machine {
+    States: List<string>;
+    EnterTags: List<string>;
+    ExitTags: List<string>;
+    Transitions: List<Transition>;
+    Flags: List<FlagEntry>;
+    Queue: List<string>;
+    QueueCap: int32;
+    Head: int32;
+    Tail: int32;
+    QueueCount: int32;
+    Listeners: List<Listener>;
+    Current: string;
+    Previous: string;
+    Elapsed: float64;
+    TotalTime: float64;
+    TransitionCount: int64;
+    Events: List<string>;
+    LastError: string;
+    MaxSteps: int32;
+    MaxTime: float64;
+}
+
+pub fn New(queueCapacity: int32) -> Machine {
+    var cap: int32 = queueCapacity;
+    if (cap < 1) { cap = 1; }
+    let m = new Machine {
+        States: List.New(), EnterTags: List.New(), ExitTags: List.New(),
+        Transitions: List.New(), Flags: List.New(),
+        Queue: List.New(), QueueCap: cap, Head: 0, Tail: 0, QueueCount: 0,
+        Listeners: List.New(), Current: "", Previous: "",
+        Elapsed: 0.0, TotalTime: 0.0, TransitionCount: 0,
+        Events: List.New(), LastError: "", MaxSteps: 256, MaxTime: -1.0
+    };
+    var i: int32 = 0;
+    while (i < cap) {
+        m.Queue.Push("");
+        i += 1;
+    }
+    return m;
+}
+
+pub fn AddListener(m: Machine, l: Listener) { m.Listeners.Push(l); }
+
+pub fn HasState(m: Machine, name: string) -> bool {
+    if (name == "*") { return true; }
+    var i: int32 = 0;
+    while (i < m.States.Len()) {
+        if (m.States.Get(i) == name) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn StateIndex(m: Machine, name: string) -> int32 {
+    var i: int32 = 0;
+    while (i < m.States.Len()) {
+        if (m.States.Get(i) == name) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn EnterTagOf(m: Machine, name: string) -> string {
+    let i: int32 = StateIndex(m, name);
+    if (i < 0) { return ""; }
+    return m.EnterTags.Get(i);
+}
+
+fn ExitTagOf(m: Machine, name: string) -> string {
+    let i: int32 = StateIndex(m, name);
+    if (i < 0) { return ""; }
+    return m.ExitTags.Get(i);
+}
+
+pub fn AddState(m: Machine, name: string, enterTag: string, exitTag: string) -> bool {
+    if (name == "" || name == "*" || HasState(m, name)) { return false; }
+    m.States.Push(name);
+    m.EnterTags.Push(enterTag);
+    m.ExitTags.Push(exitTag);
+    return true;
+}
+
+pub fn RemoveState(m: Machine, name: string) -> bool {
+    if (name == "" || name == "*" || name == m.Current) { return false; }
+    let idx: int32 = StateIndex(m, name);
+    if (idx < 0) { return false; }
+    m.States.Remove(idx);
+    m.EnterTags.Remove(idx);
+    m.ExitTags.Remove(idx);
+    let kept: List<Transition> = List.New();
+    var i: int32 = 0;
+    while (i < m.Transitions.Len()) {
+        let t = m.Transitions.Get(i);
+        if (t.From != name && t.To != name) { kept.Push(t); }
+        i += 1;
+    }
+    m.Transitions = kept;
+    return true;
+}
+
+pub fn AddTransition(m: Machine, from: string, event: string, to: string, guard: string, action: string, priority: int32) -> bool {
+    if (event == "" || to == "" || !HasState(m, from) || !HasState(m, to)) { return false; }
+    m.Transitions.Push(new Transition { From: from, Event: event, To: to, Guard: guard, Action: action, Priority: priority, TimedAfter: 0.0 });
+    return true;
+}
+
+pub fn AddTimedTransition(m: Machine, from: string, to: string, after: float64, guard: string, action: string, priority: int32) -> bool {
+    if (after <= 0.0 || to == "" || !HasState(m, from) || !HasState(m, to)) { return false; }
+    m.Transitions.Push(new Transition { From: from, Event: "@time", To: to, Guard: guard, Action: action, Priority: priority, TimedAfter: after });
+    return true;
+}
+
+fn FlagValue(m: Machine, name: string) -> bool {
+    var i: int32 = 0;
+    while (i < m.Flags.Len()) {
+        if (m.Flags.Get(i).Name == name) { return m.Flags.Get(i).Value; }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn SetFlag(m: Machine, name: string, value: bool) {
+    var i: int32 = 0;
+    while (i < m.Flags.Len()) {
+        if (m.Flags.Get(i).Name == name) {
+            m.Flags.Get(i).Value = value;
+            return;
+        }
+        i += 1;
+    }
+    m.Flags.Push(new FlagEntry { Name: name, Value: value });
+}
+
+pub fn GetFlag(m: Machine, name: string) -> bool {
+    return FlagValue(m, name);
+}
+
+pub fn GuardPass(m: Machine, guard: string) -> bool {
+    if (guard == "") { return true; }
+    if (guard.StartsWith("!")) {
+        let name: string = guard.Substr(1, guard.Len() - 1);
+        return !FlagValue(m, name);
+    }
+    return FlagValue(m, guard);
+}
+
+fn Emit(m: Machine, text: string) {
+    m.Events.Push(text);
+}
+
+fn CallEnter(m: Machine, state: string) {
+    let tag: string = EnterTagOf(m, state);
+    Emit(m, "enter:" + state);
+    if (tag != "") { Emit(m, "action:" + tag); }
+    var i: int32 = 0;
+    while (i < m.Listeners.Len()) {
+        m.Listeners.Get(i).OnStateEnter(state, tag);
+        i += 1;
+    }
+}
+
+fn CallExit(m: Machine, state: string) {
+    let tag: string = ExitTagOf(m, state);
+    Emit(m, "exit:" + state);
+    if (tag != "") { Emit(m, "action:" + tag); }
+    var i: int32 = 0;
+    while (i < m.Listeners.Len()) {
+        m.Listeners.Get(i).OnStateExit(state, tag);
+        i += 1;
+    }
+}
+
+fn ApplyTransition(m: Machine, t: Transition, event: string) {
+    let from: string = m.Current;
+    if (from != "") { CallExit(m, from); }
+    m.Previous = from;
+    m.Current = t.To;
+    m.Elapsed = 0.0;
+    m.TransitionCount += 1;
+    Emit(m, "move:" + from + ">" + event + ">" + t.To);
+    if (t.Action != "") { Emit(m, "action:" + t.Action); }
+    CallEnter(m, t.To);
+}
+
+pub fn Start(m: Machine, state: string) -> bool {
+    if (state == "" || state == "*" || !HasState(m, state)) {
+        m.LastError = "unknown_state";
+        return false;
+    }
+    if (m.Current != "") { CallExit(m, m.Current); }
+    m.Previous = m.Current;
+    m.Current = state;
+    m.Elapsed = 0.0;
+    m.LastError = "";
+    CallEnter(m, state);
+    return true;
+}
+
+fn FindBest(m: Machine, event: string, timed: bool) -> int32 {
+    var best: int32 = -1;
+    var bestPrio: int32 = -2147483648;
+    var i: int32 = 0;
+    while (i < m.Transitions.Len()) {
+        let t = m.Transitions.Get(i);
+        if (t.Event == event) {
+            var fromMatch: bool = t.From == m.Current || t.From == "*";
+            if (timed) {
+                fromMatch = (t.From == m.Current || t.From == "*") && m.Elapsed >= t.TimedAfter;
+            }
+            if (fromMatch && GuardPass(m, t.Guard) && t.Priority > bestPrio) {
+                bestPrio = t.Priority;
+                best = i;
+            }
+        }
+        i += 1;
+    }
+    return best;
+}
+
+pub fn CanSend(m: Machine, event: string) -> bool {
+    if (m.Current == "" || event == "") { return false; }
+    return FindBest(m, event, false) >= 0;
+}
+
+pub fn AvailableEvents(m: Machine, events: List<string>) -> List<string> {
+    let out: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < events.Len()) {
+        if (CanSend(m, events.Get(i))) { out.Push(events.Get(i)); }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn Send(m: Machine, event: string) -> bool {
+    if (m.Current == "" || event == "") { return false; }
+    let idx: int32 = FindBest(m, event, false);
+    if (idx < 0) { return false; }
+    ApplyTransition(m, m.Transitions.Get(idx), event);
+    return true;
+}
+
+pub fn Enqueue(m: Machine, event: string) -> bool {
+    if (event == "") { return false; }
+    if (m.QueueCount >= m.QueueCap) {
+        m.LastError = "queue_full";
+        return false;
+    }
+    m.Queue.Set(m.Tail, event);
+    m.Tail = (m.Tail + 1) % m.QueueCap;
+    m.QueueCount += 1;
+    return true;
+}
+
+pub fn PendingEvents(m: Machine) -> int32 { return m.QueueCount; }
+
+fn NextTimed(m: Machine) -> int32 {
+    var best: int32 = -1;
+    var bestPrio: int32 = -2147483648;
+    var i: int32 = 0;
+    while (i < m.Transitions.Len()) {
+        let t = m.Transitions.Get(i);
+        if (t.Event == "@time" && t.TimedAfter > 0.0) {
+            let fromMatch: bool = t.From == m.Current || t.From == "*";
+            if (fromMatch && m.Elapsed >= t.TimedAfter && GuardPass(m, t.Guard) && t.Priority > bestPrio) {
+                bestPrio = t.Priority;
+                best = i;
+            }
+        }
+        i += 1;
+    }
+    return best;
+}
+
+pub fn Update(m: Machine, dt: float64) -> int32 {
+    if (dt < 0.0) { return 0; }
+    if (m.Current == "") { return 0; }
+    let before: int64 = m.TransitionCount;
+    var steps: int32 = 0;
+    m.TotalTime += dt;
+    if (m.MaxTime > 0.0 && m.TotalTime >= m.MaxTime && m.Current != "") {
+        var i: int32 = 0;
+        while (i < m.Listeners.Len()) {
+            m.Listeners.Get(i).OnStateTick(m.Current, dt);
+            i += 1;
+        }
+        return 0;
+    }
+    m.Elapsed += dt;
+    // Tick current state once per Update with full dt.
+    var li: int32 = 0;
+    while (li < m.Listeners.Len()) {
+        m.Listeners.Get(li).OnStateTick(m.Current, dt);
+        li += 1;
+    }
+    // Timed auto transitions take precedence; loop to allow chained timeouts with zero remainder.
+    var guardLoop: int32 = 0;
+    while (guardLoop < m.MaxSteps) {
+        let ti: int32 = NextTimed(m);
+        if (ti < 0) { break; }
+        let t = m.Transitions.Get(ti);
+        ApplyTransition(m, t, "@time");
+        guardLoop += 1;
+        if (guardLoop >= m.MaxSteps) { m.LastError = "transition_limit"; break; }
+    }
+    // Process queued events in FIFO order.
+    var processed: int32 = 0;
+    while (m.QueueCount > 0 && processed < m.MaxSteps) {
+        let ev: string = m.Queue.Get(m.Head);
+        m.Head = (m.Head + 1) % m.QueueCap;
+        m.QueueCount -= 1;
+        if (Send(m, ev)) { steps += 1; }
+        processed += 1;
+        if (processed >= m.MaxSteps) { m.LastError = "transition_limit"; break; }
+    }
+    return (m.TransitionCount - before) as int32;
+}
+
+pub fn DrainEvents(m: Machine) -> List<string> {
+    let out: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < m.Events.Len()) {
+        out.Push(m.Events.Get(i));
+        i += 1;
+    }
+    m.Events.Clear();
+    return out;
+}
+
+pub fn LogText(m: Machine) -> string {
+    var s: string = "";
+    var i: int32 = 0;
+    while (i < m.Events.Len()) {
+        if (i > 0) { s = s + "|"; }
+        s = s + m.Events.Get(i);
+        i += 1;
+    }
+    return s;
+}

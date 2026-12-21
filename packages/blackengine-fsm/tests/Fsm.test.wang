@@ -1,0 +1,130 @@
+import "../src/Lib.wang" as fsm;
+
+class Probe implements fsm.Listener {
+    log: string;
+    ticks: int32;
+    fn OnStateEnter(state: string, tag: string) { self.log = self.log + "+" + state + ":" + tag + ";"; }
+    fn OnStateExit(state: string, tag: string) { self.log = self.log + "-" + state + ":" + tag + ";"; }
+    fn OnStateTick(state: string, dt: float64) { self.ticks += 1; }
+}
+
+fn Build() -> fsm.Machine {
+    let m = fsm.New(8);
+    Assert(fsm.AddState(m, "idle", "fade_in", "fade_out"));
+    Assert(fsm.AddState(m, "walk", "", ""));
+    Assert(fsm.AddState(m, "run", "", ""));
+    Assert(fsm.AddState(m, "jump", "sfx_jump", ""));
+    Assert(!fsm.AddState(m, "idle", "", ""));
+    Assert(!fsm.AddState(m, "", "", ""));
+    Assert(!fsm.AddState(m, "*", "", ""));
+    Assert(fsm.AddTransition(m, "idle", "go", "walk", "", "walk_loop", 1));
+    Assert(fsm.AddTransition(m, "walk", "go", "run", "stamina", "run_loop", 1));
+    Assert(fsm.AddTransition(m, "walk", "go", "jump", "!stamina", "hop", 2));
+    Assert(fsm.AddTransition(m, "*", "reset", "idle", "", "", 0));
+    Assert(!fsm.AddTransition(m, "nope", "x", "idle", "", "", 0));
+    Assert(!fsm.AddTransition(m, "idle", "", "walk", "", "", 0));
+    return m;
+}
+
+@Test
+fn start_send_guards_priority_and_wildcard(){
+    let m = Build();
+    let p = new Probe { log: "", ticks: 0 };
+    fsm.AddListener(m, p);
+    Assert(!fsm.Start(m, "nope"));
+    AssertEq(m.LastError, "unknown_state");
+    Assert(fsm.Start(m, "idle"));
+    AssertEq(m.Current, "idle");
+    Assert(fsm.CanSend(m, "go"));
+    fsm.Enqueue(m, "go");
+    AssertEq(fsm.PendingEvents(m), 1);
+    AssertEq(fsm.Update(m, 0.016), 1);
+    AssertEq(m.Current, "walk");
+    AssertEq(m.Previous, "idle");
+    AssertEq(m.TransitionCount, 1);
+    AssertEq(p.ticks, 1);
+    fsm.SetFlag(m, "stamina", true);
+    fsm.Enqueue(m, "go");
+    fsm.Update(m, 0.016);
+    AssertEq(m.Current, "run");
+    Assert(fsm.Send(m, "reset"));
+    AssertEq(m.Current, "idle");
+    AssertEq(m.Previous, "run");
+    AssertEq(m.TransitionCount, 3);
+    AssertEq(fsm.GetFlag(m, "stamina"), true);
+    fsm.SetFlag(m, "stamina", false);
+    fsm.Enqueue(m, "go");
+    fsm.Update(m, 0.01);
+    fsm.Enqueue(m, "go");
+    fsm.Update(m, 0.01);
+    AssertEq(m.Current, "jump");
+    let ev = fsm.DrainEvents(m);
+    Assert(ev.Len() > 6);
+    AssertEq(ev.Get(0), "enter:idle");
+    AssertEq(ev.Get(1), "action:fade_in");
+    Assert(p.log.Contains("+jump:sfx_jump;"));
+    Assert(p.log.Contains("-idle:fade_out;"));
+    Assert(fsm.LogText(m) == "");
+}
+
+@Test
+fn available_events_and_negated_guard(){
+    let m = Build();
+    fsm.Start(m, "walk");
+    let evs: List<string> = List.New();
+    evs.Push("go"); evs.Push("reset"); evs.Push("dance");
+    fsm.SetFlag(m, "stamina", false);
+    let avail = fsm.AvailableEvents(m, evs);
+    AssertEq(avail.Len(), 2);
+    AssertEq(avail.Get(0), "go");
+    AssertEq(avail.Get(1), "reset");
+    Assert(fsm.Send(m, "go"));
+    AssertEq(m.Current, "jump");
+    fsm.SetFlag(m, "stamina", true);
+    fsm.Start(m, "walk");
+    Assert(fsm.Send(m, "go"));
+    AssertEq(m.Current, "run");
+    Assert(!fsm.Send(m, "nothing"));
+}
+
+@Test
+fn queue_fifo_capacity_and_timed_transitions(){
+    let m = fsm.New(2);
+    Assert(fsm.AddState(m, "a", "", ""));
+    Assert(fsm.AddState(m, "b", "", ""));
+    Assert(fsm.AddState(m, "c", "", ""));
+    Assert(fsm.AddTransition(m, "a", "next", "b", "", "", 0));
+    Assert(fsm.AddTransition(m, "b", "next", "c", "", "", 0));
+    Assert(fsm.AddTimedTransition(m, "c", "a", 0.5, "", "loop_a", 1));
+    Assert(fsm.Start(m, "a"));
+    Assert(fsm.Enqueue(m, "next"));
+    Assert(fsm.Enqueue(m, "next"));
+    Assert(!fsm.Enqueue(m, "next"));
+    AssertEq(m.LastError, "queue_full");
+    AssertEq(fsm.Update(m, 0.1), 2);
+    AssertEq(m.Current, "c");
+    AssertEq(fsm.PendingEvents(m), 0);
+    AssertEq(fsm.Update(m, 0.25), 0);
+    AssertEq(m.Current, "c");
+    AssertEq(fsm.Update(m, 0.30), 1);
+    AssertEq(m.Current, "a");
+    AssertEq(m.Previous, "c");
+    Assert(fsm.LogText(m).Contains("move:c>@time>a"));
+}
+
+@Test
+fn tick_remove_state_and_edge_cases(){
+    let m = Build();
+    Assert(fsm.Start(m, "idle"));
+    Assert(!fsm.RemoveState(m, "idle"));
+    Assert(fsm.RemoveState(m, "jump"));
+    Assert(!fsm.HasState(m, "jump"));
+    Assert(fsm.Send(m, "reset"));
+    AssertEq(m.Current, "idle");
+    Assert(fsm.Start(m, "walk"));
+    AssertEq(fsm.Update(m, -1.0), 0);
+    let empty = fsm.New(1);
+    Assert(!fsm.Start(empty, "x"));
+    Assert(!fsm.Send(empty, "x"));
+    AssertEq(fsm.Update(empty, 1.0), 0);
+}

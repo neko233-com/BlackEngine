@@ -1,0 +1,631 @@
+// BlackEngine-Story — Story233-style story script runtime for BlackEngine.
+// Markdown script -> graph nodes -> deterministic runtime with commands & listeners.
+// Supported node types: dialog, choice, end, delay, background, video.
+@Version("1")
+
+pub let STORY_IDLE: int32 = 0;
+pub let STORY_DIALOG: int32 = 1;
+pub let STORY_CHOICE: int32 = 2;
+pub let STORY_WAIT: int32 = 3;
+pub let STORY_ENDED: int32 = 4;
+
+pub let TYPE_DIALOG: string = "dialog";
+pub let TYPE_CHOICE: string = "choice";
+pub let TYPE_END: string = "end";
+pub let TYPE_DELAY: string = "delay";
+pub let TYPE_BACKGROUND: string = "background";
+pub let TYPE_VIDEO: string = "video";
+
+pub interface Listener {
+    fn OnNodeEnter(node: Node);
+    fn OnStoryCommand(cmd: StoryCommand);
+    fn OnStoryChoice(nodeId: string, opt: StoryOption);
+    fn OnStoryEnd(nextStoryId: string);
+}
+
+pub class KV {
+    Key: string;
+    Value: string;
+}
+
+pub class StoryOption {
+    Text: string;
+    NextId: string;
+    Condition: string;
+    RecordId: string;
+}
+
+pub class StoryCommand {
+    Type: string;
+    Params: string;
+}
+
+pub class Node {
+    Id: string;
+    Title: string;
+    Type: string;
+    Speaker: string;
+    Content: string;
+    NextId: string;
+    NextStoryId: string;
+    Condition: string;
+    Comment: string;
+    Options: List<StoryOption>;
+    Commands: List<StoryCommand>;
+}
+
+pub class Story {
+    StoryId: string;
+    Title: string;
+    Config: List<KV>;
+    Nodes: List<Node>;
+    StartId: string;
+    Errors: List<string>;
+}
+
+pub class Runner {
+    Script: Story;
+    Current: Node;
+    State: int32;
+    WaitLeft: float64;
+    Visible: List<StoryOption>;
+    Vars: List<KV>;
+    Records: List<string>;
+    PendingCommands: List<StoryCommand>;
+    Events: List<string>;
+    Log: List<string>;
+    NextStoryId: string;
+    LastError: string;
+    MaxHops: int32;
+    Listeners: List<Listener>;
+}
+
+pub fn ConfigOf(s: Story, key: string) -> string {
+    var i: int32 = 0;
+    while (i < s.Config.Len()) {
+        if (s.Config.Get(i).Key == key) { return s.Config.Get(i).Value; }
+        i += 1;
+    }
+    return "";
+}
+
+fn BlankNode() -> Node {
+    return new Node {
+        Id: "", Title: "", Type: TYPE_DIALOG, Speaker: "", Content: "", NextId: "",
+        NextStoryId: "", Condition: "", Comment: "", Options: List.New(), Commands: List.New()
+    };
+}
+
+fn HasCommand(n: Node, typ: string) -> bool {
+    var i: int32 = 0;
+    while (i < n.Commands.Len()) {
+        if (n.Commands.Get(i).Type == typ) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn ClassifyNode(n: Node) -> string {
+    if (n.Options.Len() > 0) { return TYPE_CHOICE; }
+    if (n.Content == "" && n.Speaker == "" && HasCommand(n, "delay")) { return TYPE_DELAY; }
+    if (HasCommand(n, "video")) { return TYPE_VIDEO; }
+    if (n.Content == "" && n.Speaker == "" && HasCommand(n, "background")) { return TYPE_BACKGROUND; }
+    if (n.NextId == "") { return TYPE_END; }
+    return TYPE_DIALOG;
+}
+
+fn IsFieldKey(key: string) -> bool {
+    return key == "nextId" || key == "condition" || key == "comment" || key == "nextStoryId" || key == "title" || key == "type";
+}
+
+fn FinalizeNode(s: Story, n: Node) {
+    if (n.Id == "") { return; }
+    let typ: string = ClassifyNode(n);
+    n.Type = typ;
+    if (typ == TYPE_DELAY || typ == TYPE_BACKGROUND) {
+        if (n.NextId == "" && n.NextStoryId != "") { n.Type = TYPE_END; }
+    }
+    if (s.StartId == "") { s.StartId = n.Id; }
+    s.Nodes.Push(n);
+}
+
+pub fn Parse(text: string) -> Story {
+    let s = new Story { StoryId: "", Title: "", Config: List.New(), Nodes: List.New(), StartId: "", Errors: List.New() };
+    let clean: string = text.Replace("\r\n", "\n").Replace("\r", "\n");
+    let lines: [string] = clean.Split("\n");
+    var cur: Node = BlankNode();
+    var hasNode: bool = false;
+    var mode: int32 = 0; // 0 body, 1 options, 2 commands
+    var sawHeader: bool = false;
+    var i: int32 = 0;
+    while (i < lines.Len()) {
+        let raw: string = lines[i];
+        let line: string = raw.Trim();
+        i += 1;
+        if (line == "") { continue; }
+        if (line.StartsWith("# ") && !sawHeader) {
+            s.Title = line.Substr(2, line.Len() - 2).Trim();
+            sawHeader = true;
+            continue;
+        }
+        if (line.StartsWith("## ")) {
+            if (hasNode) { FinalizeNode(s, cur); }
+            cur = BlankNode();
+            hasNode = true;
+            mode = 0;
+            let h: string = line.Substr(3, line.Len() - 3).Trim();
+            let t1: int64 = h.IndexOf("`");
+            if (t1 >= 0) {
+                let rest: string = h.Substr((t1 + 1) as int32, h.Len() - (t1 + 1) as int32);
+                let t2: int64 = rest.IndexOf("`");
+                if (t2 >= 0) {
+                    cur.Title = h.Substr(0, t1 as int32).Trim();
+                    cur.Id = rest.Substr(0, t2 as int32).Trim();
+                } else {
+                    cur.Title = h;
+                    cur.Id = h;
+                }
+            } else {
+                cur.Title = h;
+                cur.Id = h;
+            }
+            if (cur.Id == "") { s.Errors.Push("empty_node_id"); }
+            continue;
+        }
+        if (!hasNode) {
+            if (line == "---") { continue; }
+            if (line.StartsWith("- ")) {
+                let body: string = line.Substr(2, line.Len() - 2);
+                let c: int64 = body.IndexOf(":");
+                if (c >= 0) {
+                    let k: string = body.Substr(0, c as int32).Trim();
+                    let v: string = body.Substr((c + 1) as int32, body.Len() - (c + 1) as int32).Trim();
+                    s.Config.Push(new KV { Key: k, Value: v });
+                    if (k == "storyId") { s.StoryId = v; }
+                    if (k == "title" && s.Title == "") { s.Title = v; }
+                }
+            }
+            continue;
+        }
+        if (line.StartsWith("### ")) {
+            let sec: string = line.Substr(4, line.Len() - 4).Trim();
+            if (sec == "选项") { mode = 1; }
+            else if (sec == "命令") { mode = 2; }
+            else { mode = 0; }
+            continue;
+        }
+        if (mode == 1) {
+            if (line.StartsWith("- ")) {
+                let body: string = line.Substr(2, line.Len() - 2).Trim();
+                let arrow: int64 = body.IndexOf("->");
+                if (arrow >= 0) {
+                    let otext: string = body.Substr(0, arrow as int32).Trim();
+                    let right: string = body.Substr((arrow + 2) as int32, body.Len() - (arrow + 2) as int32).Trim();
+                    var nxt: string = right;
+                    var cond: string = "";
+                    var rec: string = "";
+                    let p1: int64 = right.IndexOf("|");
+                    if (p1 >= 0) {
+                        nxt = right.Substr(0, p1 as int32).Trim();
+                        let rest: string = right.Substr((p1 + 1) as int32, right.Len() - (p1 + 1) as int32).Trim();
+                        let p2: int64 = rest.IndexOf("|");
+                        if (p2 >= 0) {
+                            cond = rest.Substr(0, p2 as int32).Trim();
+                            rec = rest.Substr((p2 + 1) as int32, rest.Len() - (p2 + 1) as int32).Trim();
+                        } else {
+                            cond = rest;
+                        }
+                    }
+                    cur.Options.Push(new StoryOption { Text: otext, NextId: nxt, Condition: cond, RecordId: rec });
+                } else {
+                    s.Errors.Push("bad_option");
+                }
+            }
+            continue;
+        }
+        if (mode == 2) {
+            if (line.StartsWith("- ")) {
+                let body: string = line.Substr(2, line.Len() - 2).Trim();
+                let c: int64 = body.IndexOf(":");
+                if (c >= 0) {
+                    cur.Commands.Push(new StoryCommand {
+                        Type: body.Substr(0, c as int32).Trim(),
+                        Params: body.Substr((c + 1) as int32, body.Len() - (c + 1) as int32).Trim()
+                    });
+                } else if (body != "") {
+                    cur.Commands.Push(new StoryCommand { Type: body, Params: "" });
+                }
+            }
+            continue;
+        }
+        // body mode
+        if (line == "---") { continue; }
+        if (line.StartsWith("- ")) {
+            let body: string = line.Substr(2, line.Len() - 2);
+            let c: int64 = body.IndexOf(":");
+            if (c >= 0) {
+                let k: string = body.Substr(0, c as int32).Trim();
+                let v: string = body.Substr((c + 1) as int32, body.Len() - (c + 1) as int32).Trim();
+                if (IsFieldKey(k)) {
+                    if (k == "nextId") { cur.NextId = v; }
+                    else if (k == "condition") { cur.Condition = v; }
+                    else if (k == "comment") { cur.Comment = v; }
+                    else if (k == "nextStoryId") { cur.NextStoryId = v; }
+                    else if (k == "title") { if (cur.Title == "") { cur.Title = v; } }
+                    else if (k == "type") { cur.Type = v; }
+                    continue;
+                }
+            }
+        }
+        if (line.StartsWith("**") && line.EndsWith("**") && line.Len() >= 4) {
+            cur.Speaker = line.Substr(2, line.Len() - 4).Trim();
+            continue;
+        }
+        if (cur.Content != "") { cur.Content = cur.Content + "\n" + line; }
+        else { cur.Content = line; }
+    }
+    if (hasNode) { FinalizeNode(s, cur); }
+    if (s.Title == "" && s.StoryId != "") { s.Title = s.StoryId; }
+    return s;
+}
+
+pub fn FindNode(s: Story, id: string) -> int32 {
+    var i: int32 = 0;
+    while (i < s.Nodes.Len()) {
+        if (s.Nodes.Get(i).Id == id) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn NodeById(s: Story, id: string) -> Node {
+    let idx: int32 = FindNode(s, id);
+    if (idx < 0) { return BlankNode(); }
+    return s.Nodes.Get(idx);
+}
+
+pub fn FindCommand(n: Node, typ: string) -> int32 {
+    var i: int32 = 0;
+    while (i < n.Commands.Len()) {
+        if (n.Commands.Get(i).Type == typ) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn CommandParam(cmd: StoryCommand, key: string) -> string {
+    let p: string = cmd.Params;
+    var i: int32 = 0;
+    while (i < p.Len()) {
+        var j: int32 = i;
+        while (j < p.Len() && p.Substr(j, 1) != ",") { j += 1; }
+        let tok: string = p.Substr(i, j - i).Trim();
+        let eq: int64 = tok.IndexOf("=");
+        if (eq >= 0) {
+            let k: string = tok.Substr(0, eq as int32).Trim();
+            if (k == key) { return tok.Substr((eq + 1) as int32, tok.Len() - (eq + 1) as int32).Trim(); }
+        }
+        i = j + 1;
+    }
+    return "";
+}
+
+pub fn ParseFloat(s: string) -> float64 {
+    if (s == "") { return 0.0; }
+    var i: int32 = 0;
+    var neg: bool = false;
+    if (s.StartsWith("-")) { neg = true; i = 1; }
+    var iv: int64 = 0;
+    while (i < s.Len() && "0123456789".Contains(s.Substr(i, 1))) {
+        iv = iv * 10 + (s.Substr(i, 1).ToInt() as int64);
+        i += 1;
+    }
+    var frac: float64 = 0.0;
+    var scale: float64 = 0.1;
+    if (i < s.Len() && s.Substr(i, 1) == ".") {
+        i += 1;
+        while (i < s.Len() && "0123456789".Contains(s.Substr(i, 1))) {
+            frac = frac + ((s.Substr(i, 1).ToInt() as int64) as float64) * scale;
+            scale = scale * 0.1;
+            i += 1;
+        }
+    }
+    let v: float64 = (iv as float64) + frac;
+    if (neg) { return -v; }
+    return v;
+}
+
+pub fn NewRunner(s: Story) -> Runner {
+    return new Runner {
+        Script: s, Current: BlankNode(), State: STORY_IDLE, WaitLeft: 0.0, Visible: List.New(),
+        Vars: List.New(), Records: List.New(), PendingCommands: List.New(), Events: List.New(),
+        Log: List.New(), NextStoryId: "", LastError: "", MaxHops: 64, Listeners: List.New()
+    };
+}
+
+pub fn AddListener(r: Runner, l: Listener) { r.Listeners.Push(l); }
+pub fn SetVar(r: Runner, key: string, value: string) {
+    var i: int32 = 0;
+    while (i < r.Vars.Len()) {
+        if (r.Vars.Get(i).Key == key) { r.Vars.Get(i).Value = value; return; }
+        i += 1;
+    }
+    r.Vars.Push(new KV { Key: key, Value: value });
+}
+pub fn GetVar(r: Runner, key: string) -> string {
+    var i: int32 = 0;
+    while (i < r.Vars.Len()) {
+        if (r.Vars.Get(i).Key == key) { return r.Vars.Get(i).Value; }
+        i += 1;
+    }
+    return "";
+}
+
+fn ParseNum(s: string) -> float64 {
+    if (s == "") { return 0.0; }
+    var i: int32 = 0;
+    var neg: bool = false;
+    if (s.StartsWith("-")) { neg = true; i = 1; }
+    var v: int64 = 0;
+    var d: int32 = 0;
+    while (i < s.Len()) {
+        let c: string = s.Substr(i, 1);
+        if (!"0123456789".Contains(c)) { return 0.0; }
+        v = v * 10 + (c.ToInt() as int64);
+        d += 1;
+        i += 1;
+    }
+    if (d == 0) { return 0.0; }
+    if (neg) { v = -v; }
+    return v as float64;
+}
+
+pub fn EvalCondition(r: Runner, cond: string) -> bool {
+    if (cond == "") { return true; }
+    if (cond.StartsWith("hasItem:")) {
+        let item: string = cond.Substr(8, cond.Len() - 8).Trim();
+        let v: string = GetVar(r, "item:" + item);
+        return v != "" && v != "0" && v != "false";
+    }
+    let tests: List<string> = List.New();
+    tests.Push("=="); tests.Push("!="); tests.Push(">="); tests.Push("<="); tests.Push(">"); tests.Push("<");
+    var k: int32 = 0;
+    while (k < tests.Len()) {
+        let op: string = tests.Get(k);
+        let pos: int64 = cond.IndexOf(op);
+        if (pos >= 0) {
+            let left: string = cond.Substr(0, pos as int32).Trim();
+            let right: string = cond.Substr((pos + op.Len()) as int32, cond.Len() - (pos + op.Len()) as int32).Trim();
+            let lv: string = GetVar(r, left);
+            if (op == "==") { return lv == right; }
+            if (op == "!=") { return lv != right; }
+            let ln: float64 = ParseNum(lv);
+            let rn: float64 = ParseNum(right);
+            if (op == ">=") { return ln >= rn; }
+            if (op == "<=") { return ln <= rn; }
+            if (op == ">") { return ln > rn; }
+            return ln < rn;
+        }
+        k += 1;
+    }
+    let v: string = GetVar(r, cond);
+    return v != "" && v != "0" && v != "false";
+}
+
+pub fn VisibleChoices(r: Runner) -> List<StoryOption> {
+    let out: List<StoryOption> = List.New();
+    var i: int32 = 0;
+    while (i < r.Current.Options.Len()) {
+        let o = r.Current.Options.Get(i);
+        if (EvalCondition(r, o.Condition)) { out.Push(o); }
+        i += 1;
+    }
+    return out;
+}
+
+fn Emit(r: Runner, ev: string) { r.Events.Push(ev); r.Log.Push(ev); }
+
+fn ExecuteCommands(r: Runner) {
+    var i: int32 = 0;
+    while (i < r.Current.Commands.Len()) {
+        let c = r.Current.Commands.Get(i);
+        r.PendingCommands.Push(c);
+        Emit(r, "cmd:" + c.Type + ":" + c.Params);
+        var li: int32 = 0;
+        while (li < r.Listeners.Len()) {
+            r.Listeners.Get(li).OnStoryCommand(c);
+            li += 1;
+        }
+        i += 1;
+    }
+}
+
+fn DurationOf(n: Node, typ: string) -> float64 {
+    let idx: int32 = FindCommand(n, typ);
+    if (idx < 0) { return 0.0; }
+    return ParseFloat(CommandParam(n.Commands.Get(idx), "duration"));
+}
+
+fn EndNow(r: Runner, nextStory: string) {
+    r.State = STORY_ENDED;
+    r.NextStoryId = nextStory;
+    r.WaitLeft = 0.0;
+    r.Visible = List.New();
+    Emit(r, "end");
+    if (nextStory != "") { Emit(r, "next_story:" + nextStory); }
+    var i: int32 = 0;
+    while (i < r.Listeners.Len()) {
+        r.Listeners.Get(i).OnStoryEnd(nextStory);
+        i += 1;
+    }
+}
+
+fn EnterResolved(r: Runner, startId: string) -> bool {
+    var id: string = startId;
+    var hops: int32 = 0;
+    while (hops < r.MaxHops) {
+        let idx: int32 = FindNode(r.Script, id);
+        if (idx < 0) {
+            r.LastError = "unknown_node";
+            r.State = STORY_IDLE;
+            return false;
+        }
+        let n = r.Script.Nodes.Get(idx);
+        if (!EvalCondition(r, n.Condition)) {
+            if (n.NextId == "") {
+                EndNow(r, n.NextStoryId);
+                return true;
+            }
+            id = n.NextId;
+            hops += 1;
+            continue;
+        }
+        r.Current = n;
+        r.Visible = List.New();
+        r.WaitLeft = 0.0;
+        r.LastError = "";
+        Emit(r, "node:" + n.Id);
+        var li: int32 = 0;
+        while (li < r.Listeners.Len()) {
+            r.Listeners.Get(li).OnNodeEnter(n);
+            li += 1;
+        }
+        ExecuteCommands(r);
+        if (n.Type == TYPE_END) {
+            if (n.Content != "" || n.Speaker != "") {
+                r.State = STORY_DIALOG;
+                return true;
+            }
+            EndNow(r, n.NextStoryId);
+            return true;
+        }
+        if (n.Type == TYPE_CHOICE) {
+            r.Visible = VisibleChoices(r);
+            if (r.Visible.Len() == 0) {
+                if (n.NextId != "") { id = n.NextId; hops += 1; continue; }
+                r.LastError = "no_choices";
+                EndNow(r, n.NextStoryId);
+                return true;
+            }
+            r.State = STORY_CHOICE;
+            return true;
+        }
+        if (n.Type == TYPE_DELAY) {
+            var dur: float64 = DurationOf(n, "delay");
+            if (dur <= 0.0) { dur = 0.001; }
+            r.WaitLeft = dur;
+            r.State = STORY_WAIT;
+            return true;
+        }
+        if (n.Type == TYPE_VIDEO) {
+            let vidx: int32 = FindCommand(n, "video");
+            let vcmd = n.Commands.Get(vidx);
+            let dur: float64 = ParseFloat(CommandParam(vcmd, "duration"));
+            r.WaitLeft = dur;
+            if (CommandParam(vcmd, "autoSkip") != "true") {
+                r.State = STORY_WAIT;
+                // WaitLeft == 0 means host must call Advance
+                r.WaitLeft = 0.0;
+            } else {
+                r.State = STORY_WAIT;
+            }
+            return true;
+        }
+        if (n.Type == TYPE_BACKGROUND) {
+            let dur: float64 = DurationOf(n, "background");
+            r.WaitLeft = dur;
+            r.State = STORY_WAIT;
+            return true;
+        }
+        r.State = STORY_DIALOG;
+        return true;
+    }
+    r.LastError = "hop_limit";
+    r.State = STORY_ENDED;
+    return false;
+}
+
+pub fn Start(r: Runner, nodeId: string) -> bool {
+    return EnterResolved(r, nodeId);
+}
+
+pub fn StartStory(r: Runner) -> bool {
+    if (r.Script.StartId == "") { r.LastError = "no_start"; return false; }
+    return EnterResolved(r, r.Script.StartId);
+}
+
+pub fn Advance(r: Runner) -> bool {
+    if (r.State == STORY_CHOICE) { return false; }
+    if (r.State == STORY_IDLE || r.State == STORY_ENDED) { return false; }
+    if (r.State == STORY_WAIT && r.WaitLeft > 0.0) { return false; }
+    let n: Node = r.Current;
+    if (n.NextId == "") {
+        EndNow(r, n.NextStoryId);
+        return true;
+    }
+    return EnterResolved(r, n.NextId);
+}
+
+pub fn Choose(r: Runner, visibleIndex: int32) -> bool {
+    if (r.State != STORY_CHOICE) { return false; }
+    let list: List<StoryOption> = VisibleChoices(r);
+    r.Visible = list;
+    if (visibleIndex < 0 || visibleIndex >= list.Len()) { return false; }
+    let opt = list.Get(visibleIndex);
+    let nodeId: string = r.Current.Id;
+    Emit(r, "choice:" + nodeId + ":" + opt.Text + ":" + opt.RecordId);
+    if (opt.RecordId != "") { r.Records.Push(opt.RecordId); }
+    var li: int32 = 0;
+    while (li < r.Listeners.Len()) {
+        r.Listeners.Get(li).OnStoryChoice(nodeId, opt);
+        li += 1;
+    }
+    var next: string = opt.NextId;
+    if (next == "") { next = r.Current.NextId; }
+    if (next == "") {
+        EndNow(r, r.Current.NextStoryId);
+        return true;
+    }
+    return EnterResolved(r, next);
+}
+
+pub fn Update(r: Runner, dt: float64) -> bool {
+    if (dt <= 0.0) { return false; }
+    if (r.State != STORY_WAIT) { return false; }
+    if (r.WaitLeft <= 0.0) { return false; }
+    r.WaitLeft -= dt;
+    if (r.WaitLeft > 0.0) { return false; }
+    r.WaitLeft = 0.0;
+    return Advance(r);
+}
+
+pub fn HasRecord(r: Runner, id: string) -> bool {
+    var i: int32 = 0;
+    while (i < r.Records.Len()) {
+        if (r.Records.Get(i) == id) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn DrainCommands(r: Runner) -> List<StoryCommand> {
+    let out: List<StoryCommand> = List.New();
+    var i: int32 = 0;
+    while (i < r.PendingCommands.Len()) {
+        out.Push(r.PendingCommands.Get(i));
+        i += 1;
+    }
+    r.PendingCommands.Clear();
+    return out;
+}
+
+pub fn DrainEvents(r: Runner) -> List<string> {
+    let out: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < r.Events.Len()) {
+        out.Push(r.Events.Get(i));
+        i += 1;
+    }
+    r.Events.Clear();
+    return out;
+}

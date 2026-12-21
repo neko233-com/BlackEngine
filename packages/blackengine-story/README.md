@@ -1,0 +1,67 @@
+# BlackEngine-Story
+
+**English** | [中文](README-CN.md)
+
+Engine story script runtime for BlackEngine with a Story233-compatible Markdown DSL: H1 title, global config, `##` nodes with `id`, metadata fields, speaker/text, options with conditions and record ids, typed commands, and runtime nodes for dialog, choice, end, delay, background, and video.
+
+Part of the `BlackEngine-*` engine library family. Depends on `wang-json` (`wjson`) for resource validation.
+
+## Features
+
+- `Parse(markdown) -> Story` with error collection (`bad_option` etc.)
+- Node types `dialog`, `choice`, `end`, `delay`, `background`, `video`
+- Markdown fields `nextId`, `nextStoryId`, `condition`, `comment`, and global config lookup via `ConfigOf`
+- Options `- text -> target [| condition] [| recordId]`
+- Commands `- type: key=value, ...` with `FindCommand` and `CommandParam`
+- `Runner` runtime: `Start`, `StartStory`, `Advance`, `Choose`, `Update`, `VisibleChoices`, `EvalCondition`, `DrainCommands`, `DrainEvents`
+- Conditions: `hasItem:<id>`, variable comparisons (`trust>=5`, `==`, `!=`, `<`, `<=`, `>`)
+- `Listener`: `OnNodeEnter`, `OnStoryCommand`, `OnStoryChoice`, `OnStoryEnd`
+
+## Directory Layout
+
+```
+BlackEngine-Story/
+├── wang.toml
+├── src/
+│   ├── Lib.wang          # runtime API (entry)
+│   ├── Resources.wang    # resource validation (wjson)
+│   └── resources/        # default resources shipped with the library
+│       ├── manifest.json
+└── tests/
+    ├── Story.test.wang
+    ├── Resources.test.wang
+    ├── Fixture.test.wang
+    └── resources/        # test-only fixtures (load from here in tests)
+```
+
+## API Overview
+
+- `Parse`, `NodeById`, `ConfigOf`, `FindCommand`, `CommandParam`, `ParseFloat`
+- `NewRunner`, `AddListener`, `SetVar`, `GetVar`, `EvalCondition`, `VisibleChoices`
+- `Start`, `StartStory`, `Advance`, `Choose`, `Update`, `HasRecord`, `DrainCommands`, `DrainEvents`
+
+See `src/Lib.wang` for full signatures and class fields.
+
+## Resources
+
+`src/resources/manifest.json` and `src/resources/default-story.md`. Test fixtures are separate in `tests/resources/sample-story.md`.
+
+## Build and Test
+
+```bash
+# run VM tests
+wang test tests/Story.test.wang
+wang test tests/Resources.test.wang
+wang test tests/Fixture.test.wang
+
+# run native tests
+wang test --native tests/Story.test.wang
+wang test --native tests/Resources.test.wang
+wang test --native tests/Fixture.test.wang
+```
+
+Requires the Wang CLI (`wang`) and dependency fetching for `https://github.com/neko233-com/wang-json` (tag `v0.1.0`).
+
+## License
+
+See `LICENSE`.

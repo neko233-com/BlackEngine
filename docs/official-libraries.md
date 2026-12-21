@@ -13,10 +13,11 @@ BlackEngine 以纯源码 vendoring 方式接入 `github.com/neko233-com` 官方�
 | `packages/wang-gltf` | v0.3.0 `9fb5739` | glTF 2.0 / GLB 解析与 buffer 处理 | `src/tools/GltfInspect.wang`、`be asset gltf` |
 | `packages/wang-aseprite` | v0.3.0 `afe7753` | `.aseprite` 解析（帧/图层/cel/tag/palette/slice/tilemap）与 RGBA 合成 | `AsepriteImport`、编辑器 `.aseprite` 预览 |
 | `packages/touch-framework` | v0.1.0 `d4f8465` | 纯 Wang 确定性多点触控（Tap/Double Tap/Long Press/Swipe/Drag/Pinch/Rotate、固定/浮动摇杆、命中区域优先级） | 8 平台模块技能默认引用；VM/native 8/8 |
-| `packages/wang-fsm` | v0.1.0 `4d1593a` | 确定性有限状态机（守卫、优先级、通配、审计日志） | AI/玩法状态流转；VM/native 4/4 + 资源/夹具 |
-| `packages/wang-loot` | v0.1.0 `a194b89` | 确定性加权掉落表（seeded RNG、数量区间、保底计数） | 掉落/奖励系统；VM/native 7/7 + 资源/夹具 |
-| `packages/wang-tween` | v0.1.0 `e618c96` | 缓动函数、关键帧轨道与确定性 Tween 步进 | UI 动画/过场；VM/native 5/5 + 资源/夹具 |
-| `packages/wang-dialogue` | v0.1.0 `14682f8` | 分支对话图运行器（变量条件、选项过滤、访问计数、审计日志） | NPC 对话/剧情；VM/native 5/5 + 资源/夹具 |
+| `packages/blackengine-tween` | v0.1.0 `9a3e597` | 引擎专属补间运行时（SoA 预分配槽位、世代句柄、8 种缓动、循环/乒乓、owner/tag 批量销毁、完成监听） | UI 动画/过场/相机；VM/native 5/5 + 资源/夹具 |
+| `packages/blackengine-fsm` | v0.1.0 `97305f0` | 引擎专属确定性 FSM（扁平迁移表、优先级、守卫、超时迁移、预分配事件队列、生命周期监听） | AI/角色/玩法状态流转；VM/native 4/4 + 资源/夹具 |
+| `packages/blackengine-dialog` | v0.1.0 `75ca135` | 引擎专属对话框运行时（打字机、自动推进、条件选项、历史回放、变量条件、事件队列） | 对话 UI/剧情交互；VM/native 5/5 + 资源/夹具 |
+| `packages/blackengine-story` | v0.1.0 `716398c` | 引擎专属剧情脚本运行时（Story233 风格 Markdown DSL、节点图、条件选项、命令分发、delay/video/background） | 剧情系统/过场编排；VM/native 4/4 + 资源/夹具 |
+| `packages/blackengine-drawcardbox` | v0.1.0 `c987e17` | 引擎专属抽卡盒子（加权卡池、单抽保底、十连保底、UP 50/50 歪了必中、重复转碎片、确定性 RNG、历史、JSON 配置） | 抽卡/招募/奖励展示；VM/native 4/4 + 资源/夹具 |
 
 
 | `packages/wang-fixed` | v0.1.0 `e3b8e0e` | Q16.16 定点数学、Vec2、三角函数 | 确定性模拟基础库 |
@@ -183,15 +184,16 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 每个库保留上游 `wang.toml`、`src/`、`tests/`、`README.md`、`README-CN.md`；各自测试 VM 全部通过（3–9 用例/库）。`tests/SharedLibraries.test.wang` 增加 `all_official_infrastructure_libraries_work_together` 覆盖全部 26 库的确定性冒烟断言，根测试 VM 8/8、native 8/8。
 
 
-## 2026-12-21 追加：4 个新二方库（FSM / Loot / Tween / Dialogue）
+## 2026-12-21 追加：BlackEngine-* 引擎专属玩法库（5 个）
 
-新增并发布到 `github.com/neko233-com` 的 4 个 v0.1.0 二方库已全部 vendoring 进 `packages/`，每个库含 `README.md` + `README-CN.md` 切换、默认资源 `src/resources/`（manifest + 默认配置）与独立测试夹具 `tests/resources/`，JSON 校验复用 `wang-json`（`wjson`）：
+旧通用 `wang-fsm` / `wang-loot` / `wang-tween` / `wang-dialogue` 已从 BlackEngine vendoring 中移除（上游仓库保留），由面向游戏引擎性能与工作流设计的 `BlackEngine-*` 库替代并全部 vendoring 进 `packages/`。每个库包含双语 `README.md` + `README-CN.md` 切换、默认资源 `src/resources/`（`manifest.json` + 默认配置）、独立测试夹具 `tests/resources/`，资源校验复用 `wang-json`（`wjson`）：
 
-| 库 | 仓库 | 核心测试 |
-| --- | --- | --- |
-| `wang-fsm` | https://github.com/neko233-com/wang-fsm | 4/4 |
-| `wang-loot` | https://github.com/neko233-com/wang-loot | 7/7 |
-| `wang-tween` | https://github.com/neko233-com/wang-tween | 5/5 |
-| `wang-dialogue` | https://github.com/neko233-com/wang-dialogue | 5/5 |
+| 库 | 仓库 | 核心测试 | 资源/夹具 |
+| --- | --- | --- | --- |
+| `BlackEngine-Tween` | https://github.com/neko233-com/BlackEngine-Tween | 5/5 | 1/1 + 1/1 |
+| `BlackEngine-FSM` | https://github.com/neko233-com/BlackEngine-FSM | 4/4 | 1/1 + 1/1 |
+| `BlackEngine-Dialog` | https://github.com/neko233-com/BlackEngine-Dialog | 5/5 | 1/1 + 1/1 |
+| `BlackEngine-Story` | https://github.com/neko233-com/BlackEngine-Story | 4/4 | 1/1 + 1/1 |
+| `BlackEngine-DrawCardBox` | https://github.com/neko233-com/BlackEngine-DrawCardBox | 4/4 | 1/1 + 1/1 |
 
-每个库另有 `Resources.test.wang` 1/1 与 `Fixture.test.wang` 1/1，VM + native 双模式全部通过。根 `tests/SharedLibraries.test.wang` 新增 `new_gameplay_libraries_work_together` 冒烟断言，并在 `vendored_resources_and_fixtures_validate` 中校验 4 库的 manifest、默认资源与夹具，根测试 VM 9/9、native 9/9 通过。
+每个库的 VM + native 双模式测试全部通过（共 15 个测试文件、33 用例）。根 `tests/SharedLibraries.test.wang` 的 `new_gameplay_libraries_work_together` 与 `vendored_resources_and_fixtures_validate` 已切换到上述 5 个引擎库，覆盖运行时冒烟与默认/夹具资源校验；根测试 VM 9/9、native 9/9 通过。

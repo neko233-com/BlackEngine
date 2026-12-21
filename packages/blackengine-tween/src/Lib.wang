@@ -1,0 +1,352 @@
+// BlackEngine-Tween — engine-grade pooled tween runtime for BlackEngine.
+// Structure-of-arrays slot storage, preallocated capacity, generational handles,
+// no allocation in Update, deterministic host-driven time. Pure Wang.
+@Version("1")
+
+pub let EASE_LINEAR: int64 = 0;
+pub let EASE_QUAD_IN: int64 = 1;
+pub let EASE_QUAD_OUT: int64 = 2;
+pub let EASE_QUAD_IN_OUT: int64 = 3;
+pub let EASE_CUBIC_IN: int64 = 4;
+pub let EASE_CUBIC_OUT: int64 = 5;
+pub let EASE_CUBIC_IN_OUT: int64 = 6;
+pub let EASE_BACK_OUT: int64 = 7;
+pub let EASE_BOUNCE_OUT: int64 = 8;
+
+pub let LOOP_ONCE: int64 = 0;
+pub let LOOP_REPEAT: int64 = 1;
+pub let LOOP_PINGPONG: int64 = 2;
+
+pub let LOOP_FOREVER: int64 = -1;
+
+let SLOT_STRIDE: int64 = 1048576;
+
+pub interface Listener {
+    fn OnTweenComplete(handle: int64, owner: int64, tag: string);
+    fn OnTweenLoop(handle: int64, loopsLeft: int64);
+}
+
+pub class World {
+    Capacity: int32;
+    Active: List<bool>;
+    Paused: List<bool>;
+    Gen: List<int64>;
+    From: List<float64>;
+    To: List<float64>;
+    Duration: List<float64>;
+    Elapsed: List<float64>;
+    Delay: List<float64>;
+    Ease: List<int64>;
+    LoopMode: List<int64>;
+    LoopsLeft: List<int64>;
+    Dir: List<int64>;
+    Owner: List<int64>;
+    Tag: List<string>;
+    Value: List<float64>;
+    Free: List<int64>;
+    Completed: List<int64>;
+    Listeners: List<Listener>;
+    ActiveCountValue: int32;
+    PoolCapacity: int32;
+}
+
+pub fn New(capacity: int32) -> World {
+    var cap: int32 = capacity;
+    if (cap < 1) { cap = 1; }
+    let w = new World {
+        Capacity: cap, Active: List.New(), Paused: List.New(), Gen: List.New(),
+        From: List.New(), To: List.New(), Duration: List.New(), Elapsed: List.New(),
+        Delay: List.New(), Ease: List.New(), LoopMode: List.New(), LoopsLeft: List.New(),
+        Dir: List.New(), Owner: List.New(), Tag: List.New(), Value: List.New(),
+        Free: List.New(), Completed: List.New(), Listeners: List.New(),
+        ActiveCountValue: 0, PoolCapacity: cap
+    };
+    var i: int32 = 0;
+    while (i < cap) {
+        w.Active.Push(false);
+        w.Paused.Push(false);
+        w.Gen.Push(0);
+        w.From.Push(0.0);
+        w.To.Push(0.0);
+        w.Duration.Push(0.0);
+        w.Elapsed.Push(0.0);
+        w.Delay.Push(0.0);
+        w.Ease.Push(0);
+        w.LoopMode.Push(0);
+        w.LoopsLeft.Push(1);
+        w.Dir.Push(1);
+        w.Owner.Push(0);
+        w.Tag.Push("");
+        w.Value.Push(0.0);
+        w.Free.Push(cap - 1 - i);
+        i += 1;
+    }
+    return w;
+}
+
+pub fn AddListener(w: World, l: Listener) {
+    w.Listeners.Push(l);
+}
+
+pub fn SlotOf(handle: int64) -> int32 {
+    if (handle <= 0) { return -1; }
+    return (handle / SLOT_STRIDE) as int32;
+}
+
+fn GenOf(handle: int64) -> int64 {
+    if (handle <= 0) { return 0; }
+    return handle % SLOT_STRIDE;
+}
+
+pub fn IsAlive(w: World, handle: int64) -> bool {
+    let slot: int32 = SlotOf(handle);
+    if (slot < 0 || slot >= w.Capacity) { return false; }
+    return w.Active.Get(slot) && w.Gen.Get(slot) == GenOf(handle);
+}
+
+pub fn Add(w: World, from: float64, to: float64, duration: float64, delay: float64, ease: int64, loopMode: int64, loops: int64, owner: int64, tag: string) -> int64 {
+    if (w.Free.Len() == 0) { return 0; }
+    var dur: float64 = duration;
+    var dly: float64 = delay;
+    var ez: int64 = ease;
+    var lm: int64 = loopMode;
+    var lp: int64 = loops;
+    if (dur < 0.0) { dur = 0.0; }
+    if (dly < 0.0) { dly = 0.0; }
+    if (ez < 0 || ez > EASE_BOUNCE_OUT) { ez = EASE_LINEAR; }
+    if (lm < 0 || lm > LOOP_PINGPONG) { lm = LOOP_ONCE; }
+    if (lp == 0) { lp = 1; }
+    let slot: int32 = w.Free.Pop() as int32;
+    var g: int64 = w.Gen.Get(slot) + 1;
+    if (g >= SLOT_STRIDE) { g = 1; }
+    w.Gen.Set(slot, g);
+    w.Active.Set(slot, true);
+    w.Paused.Set(slot, false);
+    w.From.Set(slot, from);
+    w.To.Set(slot, to);
+    w.Duration.Set(slot, dur);
+    w.Elapsed.Set(slot, 0.0);
+    w.Delay.Set(slot, dly);
+    w.Ease.Set(slot, ez);
+    w.LoopMode.Set(slot, lm);
+    w.LoopsLeft.Set(slot, lp);
+    w.Dir.Set(slot, 1);
+    w.Owner.Set(slot, owner);
+    w.Tag.Set(slot, tag);
+    w.Value.Set(slot, from);
+    w.ActiveCountValue += 1;
+    return (slot as int64) * SLOT_STRIDE + g;
+}
+
+fn Release(w: World, slot: int32, notify: bool) {
+    if (!w.Active.Get(slot)) { return; }
+    let handle: int64 = (slot as int64) * SLOT_STRIDE + w.Gen.Get(slot);
+    let owner: int64 = w.Owner.Get(slot);
+    let tag: string = w.Tag.Get(slot);
+    w.Active.Set(slot, false);
+    w.Paused.Set(slot, false);
+    w.Free.Push(slot as int64);
+    w.ActiveCountValue -= 1;
+    if (notify) {
+        w.Completed.Push(handle);
+        var i: int32 = 0;
+        while (i < w.Listeners.Len()) {
+            w.Listeners.Get(i).OnTweenComplete(handle, owner, tag);
+            i += 1;
+        }
+    }
+}
+
+pub fn Kill(w: World, handle: int64) -> bool {
+    if (!IsAlive(w, handle)) { return false; }
+    Release(w, SlotOf(handle), false);
+    return true;
+}
+
+pub fn KillByOwner(w: World, owner: int64) -> int32 {
+    var n: int32 = 0;
+    var slot: int32 = 0;
+    while (slot < w.Capacity) {
+        if (w.Active.Get(slot) && w.Owner.Get(slot) == owner) {
+            Release(w, slot, false);
+            n += 1;
+        }
+        slot += 1;
+    }
+    return n;
+}
+
+pub fn KillByTag(w: World, tag: string) -> int32 {
+    var n: int32 = 0;
+    var slot: int32 = 0;
+    while (slot < w.Capacity) {
+        if (w.Active.Get(slot) && w.Tag.Get(slot) == tag) {
+            Release(w, slot, false);
+            n += 1;
+        }
+        slot += 1;
+    }
+    return n;
+}
+
+pub fn Pause(w: World, handle: int64) -> bool {
+    if (!IsAlive(w, handle)) { return false; }
+    w.Paused.Set(SlotOf(handle), true);
+    return true;
+}
+
+pub fn Resume(w: World, handle: int64) -> bool {
+    if (!IsAlive(w, handle)) { return false; }
+    w.Paused.Set(SlotOf(handle), false);
+    return true;
+}
+
+pub fn Complete(w: World, handle: int64) -> bool {
+    if (!IsAlive(w, handle)) { return false; }
+    let slot: int32 = SlotOf(handle);
+    w.Value.Set(slot, w.To.Get(slot));
+    Release(w, slot, true);
+    return true;
+}
+
+pub fn SampleEase(ease: int64, t: float64) -> float64 {
+    if (t <= 0.0) { return 0.0; }
+    if (t >= 1.0) { return 1.0; }
+    if (ease == EASE_QUAD_IN) { return t * t; }
+    if (ease == EASE_QUAD_OUT) { let u: float64 = 1.0 - t; return 1.0 - u * u; }
+    if (ease == EASE_QUAD_IN_OUT) {
+        if (t < 0.5) { return 2.0 * t * t; }
+        let u: float64 = 1.0 - t;
+        return 1.0 - 2.0 * u * u;
+    }
+    if (ease == EASE_CUBIC_IN) { return t * t * t; }
+    if (ease == EASE_CUBIC_OUT) { let u: float64 = 1.0 - t; return 1.0 - u * u * u; }
+    if (ease == EASE_CUBIC_IN_OUT) {
+        if (t < 0.5) { return 4.0 * t * t * t; }
+        let u: float64 = 1.0 - t;
+        return 1.0 - 4.0 * u * u * u;
+    }
+    if (ease == EASE_BACK_OUT) {
+        let c1: float64 = 1.70158;
+        let c3: float64 = c1 + 1.0;
+        let u: float64 = t - 1.0;
+        return 1.0 + c3 * u * u * u + c1 * u * u;
+    }
+    if (ease == EASE_BOUNCE_OUT) {
+        if (t < 0.3636363636) { return 7.5625 * t * t; }
+        if (t < 0.7272727272) {
+            let u: float64 = t - 0.5454545454;
+            return 7.5625 * u * u + 0.75;
+        }
+        if (t < 0.9090909090) {
+            let u: float64 = t - 0.8181818181;
+            return 7.5625 * u * u + 0.9375;
+        }
+        let u: float64 = t - 0.9545454545;
+        return 7.5625 * u * u + 0.984375;
+    }
+    return t;
+}
+
+pub fn Lerp(a: float64, b: float64, t: float64) -> float64 {
+    return a + (b - a) * t;
+}
+
+fn AdvanceSlot(w: World, slot: int32, dt: float64) {
+    var localDt: float64 = dt;
+    let delay: float64 = w.Delay.Get(slot);
+    if (delay > 0.0) {
+        if (localDt < delay) {
+            w.Delay.Set(slot, delay - localDt);
+            return;
+        }
+        localDt -= delay;
+        w.Delay.Set(slot, 0.0);
+    }
+    let dur: float64 = w.Duration.Get(slot);
+    if (dur <= 0.0) {
+        w.Value.Set(slot, w.To.Get(slot));
+        Release(w, slot, true);
+        return;
+    }
+    var elapsed: float64 = w.Elapsed.Get(slot) + localDt;
+    var dir: int64 = w.Dir.Get(slot);
+    var left: int64 = w.LoopsLeft.Get(slot);
+    let mode: int64 = w.LoopMode.Get(slot);
+    var finished: bool = false;
+    while (elapsed >= dur) {
+        elapsed -= dur;
+        if (left > 0) {
+            left -= 1;
+            if (left == 0) {
+                finished = true;
+                break;
+            }
+            if (left > 0) {
+                let h: int64 = (slot as int64) * SLOT_STRIDE + w.Gen.Get(slot);
+                var li: int32 = 0;
+                while (li < w.Listeners.Len()) {
+                    w.Listeners.Get(li).OnTweenLoop(h, left);
+                    li += 1;
+                }
+            }
+        }
+        if (mode == LOOP_PINGPONG) { dir = -dir; }
+    }
+    if (finished) {
+        w.Value.Set(slot, w.To.Get(slot));
+        Release(w, slot, true);
+        return;
+    }
+    w.Elapsed.Set(slot, elapsed);
+    w.Dir.Set(slot, dir);
+    w.LoopsLeft.Set(slot, left);
+    var progress: float64 = elapsed / dur;
+    if (dir < 0) { progress = 1.0 - progress; }
+    let eased: float64 = SampleEase(w.Ease.Get(slot), progress);
+    w.Value.Set(slot, Lerp(w.From.Get(slot), w.To.Get(slot), eased));
+}
+
+pub fn Update(w: World, dt: float64) -> int32 {
+    if (dt < 0.0) { return 0; }
+    if (dt == 0.0) { return 0; }
+    let before: int32 = w.Completed.Len();
+    var slot: int32 = 0;
+    while (slot < w.Capacity) {
+        if (w.Active.Get(slot) && !w.Paused.Get(slot)) {
+            AdvanceSlot(w, slot, dt);
+        }
+        slot += 1;
+    }
+    return w.Completed.Len() - before;
+}
+
+pub fn UpdateFixed(w: World, step: float64, count: int32) -> int32 {
+    var total: int32 = 0;
+    var i: int32 = 0;
+    while (i < count) {
+        total += Update(w, step);
+        i += 1;
+    }
+    return total;
+}
+
+pub fn Value(w: World, handle: int64) -> float64 {
+    if (!IsAlive(w, handle)) { return 0.0; }
+    return w.Value.Get(SlotOf(handle));
+}
+
+pub fn ActiveCount(w: World) -> int32 { return w.ActiveCountValue; }
+pub fn Capacity(w: World) -> int32 { return w.Capacity; }
+pub fn PendingCompleted(w: World) -> int32 { return w.Completed.Len(); }
+
+pub fn DrainCompleted(w: World) -> List<int64> {
+    let out: List<int64> = List.New();
+    var i: int32 = 0;
+    while (i < w.Completed.Len()) {
+        out.Push(w.Completed.Get(i));
+        i += 1;
+    }
+    w.Completed.Clear();
+    return out;
+}
