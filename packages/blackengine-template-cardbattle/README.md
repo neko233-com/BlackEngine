@@ -15,7 +15,7 @@ Each card chooses its face and back style with `style`:
 | 4 | `pixel` | retro pixel-art portrait/landscape, chunky pixel frame, block nameplate | pixel-art crest / grid back |
 | 5 | `booster` | booster-pack front (stripes, star emblem, label) | booster-pack back (label + barcode stripes) |
 
-The default scene showcases all six styles across 13 cards (board, enemy row, hand and booster pack) in one 160x120 frame, with 12 silk strands binding the central card.
+The default scene is a 9:16 portrait board (three lanes stacked vertically, Marvel Snap style): a 135x240 frame showing all six styles across 13 cards (three rows plus depth-staggered bottom hand), with 12 silk strands binding the central flipped card; no floor penetration or 3D intersections.
 
 ## Border auras
 
@@ -70,7 +70,7 @@ wang run src/main.wang
 
 Outputs deterministic shots:
 
-- `build/shots/cardbattle-flip-a.png` — rest pose (160x120) with 13 cards, 6 styles, auras, lane FX, global FX and mid-flip central card
+- `build/shots/cardbattle-flip-a.png` — portrait rest pose (135x240) with 13 cards, 6 styles, auras, lane FX, global FX and mid-flip central card
 - `build/shots/cardbattle-flip-b.png` — +26° flip sweep showing the thick foil edge
 - `build/shots/cardbattle-draw-1/2/3.png`, `cardbattle-pack-1/2/3.png`, `cardbattle-interact.png` — 3D animation and interaction showcase frames
 
@@ -99,7 +99,7 @@ select idx lift yawDelta
 
 ## Resources
 
-- `src/resources/manifest.json` — template manifest (v0.4.0) and capability list.
+- `src/resources/manifest.json` — template manifest (v0.5.0) and capability list.
 - `src/resources/default-scene.txt` — 3 lanes, 13 cards across all six styles/auras, 12 silk bindings (all 4 kinds), 3 lane FX and 1 global FX.
 - `tests/resources/sample-scene.txt` — independent emerald fixture: 4 cards, 4 styles/auras, 4 silks (one per kind), 2 lane FX, 1 global FX.
 

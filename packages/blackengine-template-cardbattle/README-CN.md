@@ -15,7 +15,7 @@
 | 4 | `pixel` | 复古像素头像/像素风景、粗像素边框、方块铭牌 | 像素纹章 / 像素网格卡背 |
 | 5 | `booster` | 卡包正包装（斜纹、星徽、标签） | 卡包背包装（标签 + 条码纹） |
 
-默认场景单张 160x120 截图同时展示全部 6 种风格、13 张卡（我方场地、敌方场地、手牌与卡包），并用 12 根蛛丝绑定中央卡牌。
+默认场景为 9:16 竖屏（三战线纵向堆叠，类似《漫威终极逆转》）：135x240 截图同时展示全部 6 种风格、13 张卡（上下三排战线 + 底部错层手牌），并用 12 根蛛丝绑定中央翻面卡牌；卡牌底面均高于地板且同类相邻卡错开 Z/角度，无穿地、无 3D 穿插。
 
 ## 边框氛围特效
 
@@ -59,8 +59,8 @@
 
 ## 3D 动画与展示
 
-- `src/Anim.wang` 生成确定性 3D 动画帧：`DrawFrame`（牌从牌堆背面沿 3D 弧线飞向手牌并翻正，带轨迹光点与落点爆闪）、`PackFrame`（卡包前后两半沿 3D 裂开，光柱/爆闪，5 张风格 0..4 卡呈扇形飞出翻面）、`InteractFrame`（选中手牌抬起 + 边框高亮 + 地面光环 + 浮尘光点）。
-- `src/Showcase.wang` 以 112x84 渲染并保存 7 张帧：`cardbattle-draw-1/2/3.png`、`cardbattle-pack-1/2/3.png`、`cardbattle-interact.png`，并报告 `drawDiffer` / `packDiffer` / `sparks`。
+- `src/Anim.wang` 生成确定性 3D 动画帧：`DrawFrame`（竖屏：牌从底部牌堆背面飞至画面中央翻开，再落入底部手牌，带轨迹光点与落点爆闪）、`PackFrame`（竖屏：卡包两半裂开后退到牌后，光柱/爆闪，5 张风格 0..4 卡按 Z 深度错层扇形展开翻面）、`InteractFrame`（选中手牌抬起 + 边框高亮 + 地面光环 + 浮尘光点）。
+- `src/Showcase.wang` 以 270x480 竖屏渲染并保存 7 张帧：`cardbattle-draw-1/2/3.png`、`cardbattle-pack-1/2/3.png`、`cardbattle-interact.png`，并报告 `drawDiffer` / `packDiffer` / `sparks`。
 
 ## 运行
 
@@ -70,7 +70,7 @@ wang run src/main.wang
 
 输出确定性截图：
 
-- `build/shots/cardbattle-flip-a.png` — 160x120 静止姿态（13 卡、6 风格、aura、单路/全局特效、中央翻牌）
+- `build/shots/cardbattle-flip-a.png` — 135x240 竖屏静止姿态（13 卡、6 风格、aura、单路/全局特效、中央翻牌）
 - `build/shots/cardbattle-flip-b.png` — 再翻转 +26°，露出加厚的镭射卡边
 - `build/shots/cardbattle-draw-1/2/3.png`、`cardbattle-pack-1/2/3.png`、`cardbattle-interact.png` — 3D 动画与交互展示帧
 
@@ -99,7 +99,7 @@ select idx lift yawDelta
 
 ## 资源
 
-- `src/resources/manifest.json` — 模板清单（v0.4.0）与能力列表。
+- `src/resources/manifest.json` — 模板清单（v0.5.0）与能力列表。
 - `src/resources/default-scene.txt` — 3 战线 13 张牌覆盖 6 种风格/aura，12 根蛛丝（4 种 kind），3 个单路特效 + 1 个全局特效。
 - `tests/resources/sample-scene.txt` — 独立翡翠主题夹具：4 张牌、4 种风格/aura，4 根蛛丝各覆盖一种 kind，2 个单路特效 + 1 个全局特效。
 
