@@ -40,7 +40,7 @@ PowerShell 包装：`pwsh -NoProfile -File tools/be.ps1 agent tools`（其余参
 - 启动时 `src/runtime/WanglibHost.wang` 的 `AutoLoadFromEnv()` 自动装载可选 `.whm`/`.wanglib` sidecar（`BE_WHM`/`BE_WANGLIB` 优先）并把 DirectNative/ToNative 绑定到宿主 `NativeCallout`；`wanglib` 子命令：默认返回状态 JSON，`whm <path>`/`lib <path>` 重置并装载，`callout <value>` 重绑宿主回调，`probe <whm> <value>` 一次完成装载+回调+经真实运行时分派调用首个 native 入口，`invoke-native` 调当前宿主已加载入口。
 - 输出为单行 `Json.Stringify`（键排序），可逐字节断言；纯入口 `CliRun(args) -> string` 可被测试直接调用，`main` 只负责打印。
 
-## 3. 编辑器工具（共 17 个）
+## 3. 编辑器工具（共 18 个）
 
 | 工具 | 参数 | 作用 |
 |---|---|---|
@@ -61,6 +61,20 @@ PowerShell 包装：`pwsh -NoProfile -File tools/be.ps1 agent tools`（其余参
 | `editor.snap.toggle` | — | 切换网格吸附；返回新的 `snap` 状态与 `step` |
 | `editor.step` | — | Play 模式下一帧步进；Edit 模式下无动作 |
 | `editor.load` | `path:string` | 从文件加载场景文档（清空历史） |
+| `editor.prefab.compose` | `name, gameObjects, offset?, dryRun?` | 预检或一次放置多物件 Prefab，返回 ID 映射 |
+
+### 拼装 Prefab
+
+从仓库根目录运行。下面的同一个 batch 新建两张牌，撤销后重做，再读回第二张牌。
+
+```powershell
+$plan = Get-Content examples/agent/Hand.json -Raw
+pwsh -NoProfile -File ./tools/be.ps1 agent batch $plan
+```
+
+`gameObjects` 有 1 至 128 项，每项必须有唯一的整数 `localId`（1 至 1000000）、`name` 和 `mesh`（cube、plane、pyramid）。Prefab 和物件名称为 1 至 64 个 ASCII 字母、数字、下划线或连字符。可选 Transform 字段 `position`、`rotation`（弧度）、`scale` 都是 [x,y,z]，每轴绝对值至多 100000，缩放至少 0.000001。默认原点、无旋转、单位缩放。可设 `visible` 和整数 `albedo`（0 至 16777215 的 RGB）。整体 `offset` 只平移，不旋转或缩放。
+
+在编辑模式用 `dryRun=true` 预览映射。预检不占用 ID。实际放置时选中首项，整组只需撤销一次。非法输入不改场景，每个 batch 调用独立返回成功或失败。场景保存的是展开后的普通物件，后续没有原模板链接。
 
 资源 2 个：`blackengine://scene`（实时场景 YAML）、`blackengine://editor/stats`（选中/模式/实体数 JSON）。
 
@@ -88,7 +102,7 @@ PowerShell 包装：`pwsh -NoProfile -File tools/be.ps1 agent tools`（其余参
 | 注册表注册/去重/注销/顺序/schema | done | `tests/ToolRegistry.test.wang`（VM + native） |
 | `CallTool` 派发 / 未知工具 / 非法参数拒绝 / 计数 | done | 同上 |
 | 资源注册/列表/读取/未知资源 | done | 同上 + `tests/EditorTools.test.wang` |
-| 编辑器 17 工具 + 真实状态修改 | done | `tests/EditorTools.test.wang`（VM + native） |
+| 编辑器 18 工具 + 真实状态修改 | done | `tests/EditorTools.test.wang`（VM + native） |
 | 编辑器 CLI：tools/resources/resource/stats/call/batch/pack/usage | done | `tests/AgentCli.test.wang`（VM + native）+ `scripts/test-agent.ps1` |
 | 上下文包确定性 | done | `tests/ContextPack.test.wang`（VM + native） |
 | AOT 独立入口 | done | `wang build-bin src/AgentCli.wang --no-plugins`（Linux x64） |

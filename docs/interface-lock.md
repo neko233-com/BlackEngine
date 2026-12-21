@@ -579,6 +579,8 @@ pub fn CliRun(args: [string]) -> string
 ```
 
 `CallTool` 拒绝未知工具与非对象参数（返回 `{ok:false,error}`，不进入执行器）；`ReadResource` 返回 `{ok:true,uri,mimeType,text}`。CLI 子命令：`tools` / `resources` / `resource <uri>` / `stats` / `call <tool> [json-args]` / `batch <json-array>` / `pack [text]`。
+`editor/PrefabComposer.wang` 公开 `Schema() -> json` 和 `Compose(st: EditorState, args: json) -> json`。`editor.prefab.compose` 将 `name`、`gameObjects`、可选 `offset` 和 `dryRun` 转为一组普通实体，返回按输入顺序的 `mapping[{localId,id}]` 与 `selected`。只允许编辑模式，整组写入一条 `prefab` 历史。输入限制与示例见 [Agent CLI](agent-cli.md#拼装-prefab)。
+
 ### 4.11 `render/Post.wang`
 
 ```wang

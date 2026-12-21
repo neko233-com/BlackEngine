@@ -1,0 +1,175 @@
+// Data-only Prefab placement for the editor tool surface.
+import "Editor.wang" as editor;
+import "History.wang" as history;
+import "SceneIo.wang" as sceneio;
+import "../scene/Prefab.wang" as prefab;
+import "../core/Bmath.wang" as math3;
+import "../assets/Manager.wang" as assets;
+import "../tools/ToolRegistry.wang" as tr;
+
+@Version("1")
+
+fn VectorSchema(desc: string) -> json {
+    let v = Json.Object();
+    Json.Put(v, "type", Json.FromString("array"));
+    Json.Put(v, "description", Json.FromString(desc));
+    Json.Put(v, "minItems", Json.FromI64(3));
+    Json.Put(v, "maxItems", Json.FromI64(3));
+    Json.Put(v, "items", tr.PropNum("Axis value in [-100000,100000]."));
+    return v;
+}
+
+fn Fields(props: json, required: json) -> json {
+    let s = tr.SchemaObject(props, required);
+    Json.Put(s, "additionalProperties", Json.FromBool(false));
+    return s;
+}
+
+pub fn Schema() -> json {
+    let part = Json.Object();
+    Json.Put(part, "localId", tr.PropInt("Unique integer 1..1000000."));
+    Json.Put(part, "name", tr.PropStr("Scene token, 1..64 letters, digits, hyphen or underscore."));
+    Json.Put(part, "mesh", tr.PropStr("cube, pyramid or plane."));
+    Json.Put(part, "position", VectorSchema("Local [x,y,z]."));
+    Json.Put(part, "rotation", VectorSchema("Euler [x,y,z] in radians."));
+    Json.Put(part, "scale", VectorSchema("Positive [x,y,z], minimum 0.000001."));
+    Json.Put(part, "albedo", tr.PropInt("Packed RGB, 0..16777215."));
+    Json.Put(part, "visible", tr.PropBool("Defaults to true."));
+    let parts = Json.Object();
+    Json.Put(parts, "type", Json.FromString("array"));
+    Json.Put(parts, "minItems", Json.FromI64(1));
+    Json.Put(parts, "maxItems", Json.FromI64(128));
+    Json.Put(parts, "items", Fields(part, Json.Parse(r#"["localId","name","mesh"]"#)));
+    let props = Json.Object();
+    Json.Put(props, "name", tr.PropStr("Prefab name, same rules as GameObject name."));
+    Json.Put(props, "offset", VectorSchema("World translation applied to all parts."));
+    Json.Put(props, "dryRun", tr.PropBool("Preview without changing the editor."));
+    Json.Put(props, "gameObjects", parts);
+    return Fields(props, Json.Parse(r#"["name","gameObjects"]"#));
+}
+
+fn Only(obj: json, allowed: json) -> bool {
+    if (Json.Type(obj) != "object") { return false; }
+    let keys = Json.Keys(obj);
+    var i: int32 = 0;
+    while (i < keys.Len()) {
+        let k = keys.Get(i);
+        if (k.Contains(".") || k.Contains("[") || !Json.Has(allowed, k)) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn Token(s: string) -> bool {
+    if (s.Len() < 1 || s.Len() > 64) { return false; }
+    var i: int32 = 0;
+    while (i < s.Len()) {
+        if (!"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-".Contains(s.Substr(i, 1))) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn ValidVector(obj: json, key: string) -> bool {
+    if (!Json.Has(obj, key)) { return true; }
+    let v = Json.Get(obj, key);
+    if (Json.Type(v) != "array" || Json.Len(v) != 3) { return false; }
+    var i: int32 = 0;
+    while (i < 3) {
+        let axis = Json.Get(v, "[" + ToString(i) + "]");
+        let kind = Json.Type(axis);
+        if (kind != "int" && kind != "float") { return false; }
+        let x = Json.AsF64(axis);
+        if (!(x >= -100000.0 && x <= 100000.0) || (key == "scale" && x < 0.000001)) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn Vector(obj: json, key: string, d: float64) -> math3.Vec3 {
+    if (!Json.Has(obj, key)) { return math3.V3(d, d, d); }
+    let v = Json.Get(obj, key);
+    return math3.V3(Json.AsF64(Json.Get(v, "[0]")), Json.AsF64(Json.Get(v, "[1]")), Json.AsF64(Json.Get(v, "[2]")));
+}
+
+fn AddPart(p: prefab.Prefab, obj: json, offset: math3.Vec3) -> string {
+    let id = Json.Get(obj, "localId");
+    if (Json.Type(id) != "int" || Json.AsI64(id) < 1 || Json.AsI64(id) > 1000000) { return "invalid localId"; }
+    if (prefab.PrefabFind(p, Json.AsI64(id)) >= 0) { return "duplicate localId"; }
+    let name = Json.Get(obj, "name");
+    if (Json.Type(name) != "string" || !Token(Json.AsString(name))) { return "invalid name"; }
+    let mesh = Json.AsString(Json.Get(obj, "mesh"));
+    if (mesh != "plane" && mesh != "pyramid" && mesh != "cube") { return "invalid mesh"; }
+    if (!ValidVector(obj, "position") || !ValidVector(obj, "rotation") || !ValidVector(obj, "scale")) { return "invalid Transform"; }
+    var color: int64 = 16777215;
+    if (Json.Has(obj, "albedo")) {
+        let c = Json.Get(obj, "albedo");
+        if (Json.Type(c) != "int" || Json.AsI64(c) < 0 || Json.AsI64(c) > 16777215) { return "invalid albedo"; }
+        color = Json.AsI64(c);
+    }
+    let pos = math3.V3Add(offset, Vector(obj, "position", 0.0));
+    let e = prefab.PrefabAdd(p, Json.AsI64(id), Json.AsString(name), sceneio.EntityMesh(mesh), pos, color);
+    e.rotation = Vector(obj, "rotation", 0.0);
+    e.scale = Vector(obj, "scale", 1.0);
+    if (Json.Has(obj, "visible")) {
+        if (Json.Type(Json.Get(obj, "visible")) != "bool") { return "invalid visible"; }
+        e.visible = Json.AsBool(Json.Get(obj, "visible"));
+    }
+    return "";
+}
+
+pub fn Compose(st: editor.EditorState, args: json) -> json {
+    if (st.mode != "edit") { return tr.ToolError("Prefab placement requires edit mode"); }
+    let props = Json.Get(Schema(), "properties");
+    if (!Only(args, props)) { return tr.ToolError("unknown Prefab field"); }
+    let name = Json.Get(args, "name");
+    if (Json.Type(name) != "string" || !Token(Json.AsString(name))) { return tr.ToolError("invalid Prefab name"); }
+    if (!ValidVector(args, "offset")) { return tr.ToolError("invalid offset"); }
+    let offset = Vector(args, "offset", 0.0);
+    var dry = false;
+    if (Json.Has(args, "dryRun")) {
+        if (Json.Type(Json.Get(args, "dryRun")) != "bool") { return tr.ToolError("invalid dryRun"); }
+        dry = Json.AsBool(Json.Get(args, "dryRun"));
+    }
+    let parts = Json.Get(args, "gameObjects");
+    if (Json.Type(parts) != "array" || Json.Len(parts) < 1 || Json.Len(parts) > 128) { return tr.ToolError("expected 1..128 gameObjects"); }
+    let p = prefab.PrefabNew(Json.AsString(name));
+    let allowed = Json.Get(props, "gameObjects.items.properties");
+    var i: int32 = 0;
+    while (i < Json.Len(parts)) {
+        let path = "[" + ToString(i) + "]";
+        let obj = Json.Get(parts, path);
+        if (!Only(obj, allowed)) { return tr.ToolError("invalid gameObjects" + path); }
+        let err = AddPart(p, obj, offset);
+        if (err != "") { return tr.ToolError("gameObjects" + path + ": " + err); }
+        i += 1;
+    }
+    let first = prefab.PrefabNextId(st.doc.sc);
+    let maxId: int64 = 9007199254740991;
+    if (first < 0 || first > maxId - p.entities.Len()) { return tr.ToolError("scene id range exhausted"); }
+    let mapping = Json.Array();
+    i = 0;
+    while (i < p.entities.Len()) {
+        let row = Json.Object();
+        Json.Put(row, "localId", Json.FromI64(p.entities.Get(i).local_id));
+        Json.Put(row, "id", Json.FromI64(first + i));
+        Json.Push(mapping, row);
+        i += 1;
+    }
+    if (!dry) {
+        let entry = history.HistorySelectionEntry(st.selected);
+        entry.structural = "prefab";
+        entry.entity_slot = st.doc.sc.entities.Len();
+        let instance = prefab.PrefabInstantiate(p, st.doc.sc, assets.ManagerNew(), first);
+        history.HistoryPush(st.history, entry);
+        st.selected = instance.entries.Get(0).live_id;
+        st.dirty = true;
+        editor.EditorLog(st, "Prefab " + p.name);
+    }
+    let result = tr.ToolOk();
+    Json.Put(result, "name", name);
+    Json.Put(result, "dryRun", Json.FromBool(dry));
+    Json.Put(result, "mapping", mapping);
+    Json.Put(result, "selected", Json.FromI64(st.selected));
+    return result;
+}
