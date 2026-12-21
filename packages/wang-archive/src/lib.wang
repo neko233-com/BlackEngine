@@ -16,6 +16,7 @@ pub class Entry {
 pub class Zip {
     Entries: List<Entry>;
     Hex: string;
+    Zip64: bool;
     Ok: bool;
     Error: string;
 }
@@ -55,13 +56,19 @@ pub fn Crc32(dataHex: string) -> int64 {
 
 fn U16LE(v: int64) -> string { return bytes.WriteU16LE(v); }
 fn U32LE(v: int64) -> string { return bytes.WriteU32LE(v); }
+fn U64LE(v: int64) -> string { return U32LE(v % 4294967296) + U32LE(v / 4294967296); }
 fn ReadU16(hex: string, bytePos: int64) -> int64 { return bytes.ReadU16LE(hex, bytePos); }
 fn ReadU32(hex: string, bytePos: int64) -> int64 { return bytes.ReadU32LE(hex, bytePos); }
+fn ReadU64(hex: string, bytePos: int64) -> int64 {
+    return ReadU32(hex, bytePos) + ReadU32(hex, bytePos + 4) * 4294967296;
+}
 
 pub fn NewZip() -> Zip {
     let entries: List<Entry> = List.New();
-    return new Zip { Entries: entries, Hex: "", Ok: true, Error: "" };
+    return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: true, Error: "" };
 }
+
+pub fn EnableZip64(z: Zip) { z.Zip64 = true; }
 
 // Entry names are UTF-8; data is lowercase hex.
 pub fn AddStored(z: Zip, name: string, dataHex: string) -> bool {
@@ -99,25 +106,64 @@ pub fn AddDeflated(z: Zip, name: string, dataHex: string) -> bool {
     return true;
 }
 
+fn Zip32Value(force64: bool, value: int64) -> string {
+    if (force64) { return U32LE(4294967295); }
+    return U32LE(value);
+}
+
 pub fn Build(z: Zip) -> string {
+    let zipLimit: int64 = 4294967295;
+    var estimatedLocalBytes: int64 = 0;
+    var i: int32 = 0;
+    while (i < z.Entries.Len()) {
+        let probe: Entry = z.Entries.Get(i);
+        let probeNameLen: int64 = Crypto.HexEncode(probe.Name).Len() / 2;
+        if (probe.Size >= zipLimit || probe.CompressedSize >= zipLimit || estimatedLocalBytes >= zipLimit) {
+            z.Zip64 = true;
+        }
+        estimatedLocalBytes += 30 + probeNameLen + probe.WireHex.Len() / 2;
+        i += 1;
+    }
+    if (z.Entries.Len() > 65535) { z.Zip64 = true; }
+
     var out: string = "";
     var central: string = "";
-    var i: int32 = 0;
+    i = 0;
     while (i < z.Entries.Len()) {
         let e: Entry = z.Entries.Get(i);
         let nameHex: string = Crypto.HexEncode(e.Name);
-        let offsetHexLen: int64 = out.Len() / 2;
-        let local: string = "504b0304" + "1400" + "0000" + U16LE(e.Method as int64) + "0000" + "0000" + U32LE(e.Crc32) + U32LE(e.CompressedSize) + U32LE(e.Size) + U16LE(nameHex.Len() / 2) + "0000" + nameHex;
-        let localHex: string = local + e.WireHex;
-        out += localHex;
-        central += "504b0102" + "1400" + "1400" + "0000" + U16LE(e.Method as int64) + "0000" + "0000" + U32LE(e.Crc32) + U32LE(e.CompressedSize) + U32LE(e.Size) + U16LE(nameHex.Len() / 2) + "0000" + "0000" + "0000" + "0000" + "00000000" + U32LE(offsetHexLen) + nameHex;
+        let offset: int64 = out.Len() / 2;
+        var localExtra: string = "";
+        var centralExtra: string = "";
+        var versionNeeded: string = "1400";
+        var versionMade: string = "1400";
+        if (z.Zip64) {
+            versionNeeded = "2d00";
+            versionMade = "2d03";
+            localExtra = "0100" + "1000" + U64LE(e.Size) + U64LE(e.CompressedSize);
+            centralExtra = "0100" + "1800" + U64LE(e.Size) + U64LE(e.CompressedSize) + U64LE(offset);
+        }
+
+        let local: string = "504b0304" + versionNeeded + "0000" + U16LE(e.Method as int64) + "0000" + "0000" + U32LE(e.Crc32) + Zip32Value(z.Zip64, e.CompressedSize) + Zip32Value(z.Zip64, e.Size) + U16LE(nameHex.Len() / 2) + U16LE(localExtra.Len() / 2) + nameHex + localExtra;
+        out += local + e.WireHex;
+        central += "504b0102" + versionMade + versionNeeded + "0000" + U16LE(e.Method as int64) + "0000" + "0000" + U32LE(e.Crc32) + Zip32Value(z.Zip64, e.CompressedSize) + Zip32Value(z.Zip64, e.Size) + U16LE(nameHex.Len() / 2) + U16LE(centralExtra.Len() / 2) + "0000" + "0000" + "0000" + "00000000" + Zip32Value(z.Zip64, offset) + nameHex + centralExtra;
         i += 1;
     }
     let cdOffset: int64 = out.Len() / 2;
     let cdSize: int64 = central.Len() / 2;
     out += central;
     let count: int64 = z.Entries.Len();
-    out += "504b0506" + "0000" + "0000" + U16LE(count) + U16LE(count) + U32LE(cdSize) + U32LE(cdOffset) + "0000";
+
+    if (z.Zip64) {
+        var classicCount: int64 = count;
+        if (classicCount > 65535) { classicCount = 65535; }
+        let z64EocdOffset: int64 = out.Len() / 2;
+        out += "504b0606" + U64LE(44) + "2d03" + "2d00" + U32LE(0) + U32LE(0) + U64LE(count) + U64LE(count) + U64LE(cdSize) + U64LE(cdOffset);
+        out += "504b0607" + U32LE(0) + U64LE(z64EocdOffset) + U32LE(1);
+        out += "504b0506" + "0000" + "0000" + U16LE(classicCount) + U16LE(classicCount) + U32LE(4294967295) + U32LE(4294967295) + "0000";
+    } else {
+        out += "504b0506" + "0000" + "0000" + U16LE(count) + U16LE(count) + U32LE(cdSize) + U32LE(cdOffset) + "0000";
+    }
     z.Hex = out;
     return out;
 }
@@ -127,7 +173,7 @@ pub fn Parse(hex: string) -> Zip {
     let h: string = hex.ToLower();
     let totalBytes: int64 = h.Len() / 2;
     if (totalBytes < 22) {
-        return new Zip { Entries: entries, Hex: "", Ok: false, Error: "truncated_zip" };
+        return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "truncated_zip" };
     }
 
     // Locate EOCD by scanning backwards so an archive comment is tolerated.
@@ -141,46 +187,71 @@ pub fn Parse(hex: string) -> Zip {
         scan -= 1;
     }
     if (eocd < 0) {
-        return new Zip { Entries: entries, Hex: "", Ok: false, Error: "not_zip" };
+        return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "not_zip" };
     }
 
-    let count: int64 = ReadU16(h, eocd + 10);
-    let cdOffset: int64 = ReadU32(h, eocd + 16);
-    if (count == 65535 || cdOffset == 4294967295) {
-        return new Zip { Entries: entries, Hex: "", Ok: false, Error: "zip64_unsupported" };
+    var count: int64 = ReadU16(h, eocd + 10);
+    var cdSize: int64 = ReadU32(h, eocd + 12);
+    var cdOffset: int64 = ReadU32(h, eocd + 16);
+
+    // ZIP64 locator sits immediately before EOCD; the EOCD may still have a comment after it.
+    if (eocd >= 20 && bytes.SliceBytes(h, eocd - 20, 4) == "504b0607") {
+        let z64Eocd: int64 = ReadU64(h, eocd - 20 + 8);
+        if (bytes.SliceBytes(h, z64Eocd, 4) != "504b0606") {
+            return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "bad_zip64_eocd" };
+        }
+        count = ReadU64(h, z64Eocd + 32);
+        cdSize = ReadU64(h, z64Eocd + 40);
+        cdOffset = ReadU64(h, z64Eocd + 48);
+    } else if (count == 65535 || cdSize == 4294967295 || cdOffset == 4294967295) {
+        return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "zip64_locator_missing" };
     }
 
     var p: int64 = cdOffset;
     var i: int64 = 0;
     while (i < count) {
         if (p + 46 > totalBytes || bytes.SliceBytes(h, p, 4) != "504b0102") {
-            return new Zip { Entries: entries, Hex: "", Ok: false, Error: "bad_central_directory" };
+            return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "bad_central_directory" };
         }
         let flags: int64 = ReadU16(h, p + 8);
         let method: int64 = ReadU16(h, p + 10);
         let crc: int64 = ReadU32(h, p + 16);
-        let compSize: int64 = ReadU32(h, p + 20);
-        let uncompSize: int64 = ReadU32(h, p + 24);
+        var compSize: int64 = ReadU32(h, p + 20);
+        var uncompSize: int64 = ReadU32(h, p + 24);
         let nameLen: int64 = ReadU16(h, p + 28);
         let extraLen: int64 = ReadU16(h, p + 30);
         let commentLen: int64 = ReadU16(h, p + 32);
-        let localOffset: int64 = ReadU32(h, p + 42);
-        if (compSize == 4294967295 || uncompSize == 4294967295 || localOffset == 4294967295) {
-            return new Zip { Entries: entries, Hex: "", Ok: false, Error: "zip64_unsupported" };
+        var localOffset: int64 = ReadU32(h, p + 42);
+
+        // Parse ZIP64 extra field (0x0001). Fields appear only when classic header is 0xffffffff,
+        // in uncompressed-size, compressed-size, local-offset, disk order.
+        let extraStart: int64 = p + 46 + nameLen;
+        var extraPos: int64 = 0;
+        while (extraPos + 4 <= extraLen) {
+            let extraId: int64 = ReadU16(h, extraStart + extraPos);
+            let fieldSize: int64 = ReadU16(h, extraStart + extraPos + 2);
+            let dataPos: int64 = extraStart + extraPos + 4;
+            if (extraId == 1) {
+                var cursor: int64 = dataPos;
+                if (uncompSize == 4294967295) { uncompSize = ReadU64(h, cursor); cursor += 8; }
+                if (compSize == 4294967295) { compSize = ReadU64(h, cursor); cursor += 8; }
+                if (localOffset == 4294967295) { localOffset = ReadU64(h, cursor); cursor += 8; }
+            }
+            extraPos += 4 + fieldSize;
         }
 
         let name: string = Crypto.HexDecode(bytes.SliceBytes(h, p + 46, nameLen));
         if (localOffset + 30 > totalBytes || bytes.SliceBytes(h, localOffset, 4) != "504b0304") {
-            return new Zip { Entries: entries, Hex: "", Ok: false, Error: "bad_local_header" };
+            return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "bad_local_header" };
         }
         let localNameLen: int64 = ReadU16(h, localOffset + 26);
         let localExtraLen: int64 = ReadU16(h, localOffset + 28);
         let dataStart: int64 = localOffset + 30 + localNameLen + localExtraLen;
         if (dataStart + compSize > totalBytes) {
-            return new Zip { Entries: entries, Hex: "", Ok: false, Error: "truncated_data" };
+            return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "truncated_data" };
         }
         if (flags % 2 == 1) {
-            return new Zip { Entries: entries, Hex: "", Ok: false, Error: "encrypted_zip_unsupported" };
+            return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "encrypted_zip_unsupported" };
         }
 
         let compHex: string = bytes.SliceBytes(h, dataStart, compSize);
@@ -188,18 +259,18 @@ pub fn Parse(hex: string) -> Zip {
         if (method == 8) {
             let inflated = deflate.InflateRaw(compHex, -1);
             if (!inflated.Ok) {
-                return new Zip { Entries: entries, Hex: "", Ok: false, Error: "deflate_" + inflated.Error };
+                return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "deflate_" + inflated.Error };
             }
             dataHex = inflated.Hex;
         } else if (method != 0) {
-            return new Zip { Entries: entries, Hex: "", Ok: false, Error: "unsupported_method_" + ToString(method) };
+            return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "unsupported_method_" + ToString(method) };
         }
 
         if (uncompSize != dataHex.Len() / 2) {
-            return new Zip { Entries: entries, Hex: "", Ok: false, Error: "size_mismatch:" + name };
+            return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "size_mismatch:" + name };
         }
         if (Crc32(dataHex) != crc) {
-            return new Zip { Entries: entries, Hex: "", Ok: false, Error: "crc_mismatch:" + name };
+            return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "crc_mismatch:" + name };
         }
 
         entries.Push(new Entry {
@@ -214,7 +285,7 @@ pub fn Parse(hex: string) -> Zip {
         p += 46 + nameLen + extraLen + commentLen;
         i += 1;
     }
-    return new Zip { Entries: entries, Hex: h, Ok: true, Error: "" };
+    return new Zip { Entries: entries, Hex: h, Zip64: false, Ok: true, Error: "" };
 }
 
 pub fn Find(z: Zip, name: string) -> string {
