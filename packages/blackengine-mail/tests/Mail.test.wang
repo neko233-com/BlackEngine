@@ -1,0 +1,126 @@
+import "../src/Lib.wang" as mail;
+
+@Test
+fn send_inbox_read_delete(){
+    let b = mail.New();
+    let a1: List<mail.Attachment> = List.New();
+    a1.Push(new mail.Attachment { ItemId: "gold", Count: 10, Claimed: false });
+    let m1 = mail.Send(b, "alice", "gm", "Hello", "Body", 100, 0, a1);
+    Assert(m1 > 0);
+    let empty: List<mail.Attachment> = List.New();
+    let m2 = mail.Send(b, "alice", "event", "News", "Body2", 200, 1000, empty);
+    Assert(m2 > m1);
+    let m3 = mail.Send(b, "bob", "gm", "For Bob", "x", 100, 0, empty);
+    Assert(m3 > 0);
+    AssertEq(mail.UnreadCount(b, "alice", 200), 2);
+    AssertEq(mail.UnreadCount(b, "bob", 200), 1);
+    AssertEq(mail.UnreadCount(b, "carol", 200), 0);
+    let inbox = mail.Inbox(b, "alice", 200);
+    AssertEq(inbox.Len(), 2);
+    AssertEq(inbox.Get(0).Id, m2); // newest first
+    AssertEq(inbox.Get(1).Id, m1);
+    AssertEq(mail.TotalAttachmentCount(mail.Find(b, m1)), 10);
+    Assert(mail.Find(b, m1).Attachments.Len() == 1);
+    Assert(mail.MarkRead(b, m1, 200));
+    Assert(mail.MarkRead(b, m1, 200)); // idempotent
+    AssertEq(mail.UnreadCount(b, "alice", 200), 1);
+    Assert(mail.Find(b, m1).Read);
+    Assert(mail.Delete(b, m2));
+    Assert(!mail.Has(b, m2));
+    AssertEq(mail.UnreadCount(b, "alice", 200), 0);
+    Assert(!mail.Delete(b, m2));
+    AssertEq(b.LastError, "unknown_mail");
+    Assert(!mail.MarkRead(b, 999, 200));
+    AssertEq(b.LastError, "unknown_mail");
+    let ev = mail.DrainEvents(b);
+    Assert(ev.Len() > 0);
+    AssertEq(mail.DrainEvents(b).Len(), 0);
+    // empty attachment mail is claimable immediately
+    Assert(mail.Find(b, m3).Claimed);
+    let inboxBob = mail.Inbox(b, "bob", 200);
+    AssertEq(inboxBob.Len(), 1);
+}
+
+@Test
+fn claim_expiry_and_purge(){
+    let b = mail.New();
+    let atts: List<mail.Attachment> = List.New();
+    atts.Push(new mail.Attachment { ItemId: "gem", Count: 5, Claimed: false });
+    atts.Push(new mail.Attachment { ItemId: "gold", Count: 100, Claimed: false });
+    let m1 = mail.Send(b, "alice", "gm", "Gift", "body", 100, 500, atts);
+    Assert(m1 > 0);
+    AssertEq(mail.UnreadCount(b, "alice", 400), 1);
+    Assert(!mail.Find(b, m1).Claimed);
+    let grants = mail.Claim(b, m1, 400);
+    AssertEq(grants.Len(), 2);
+    AssertEq(grants.Get(0).ItemId, "gem");
+    AssertEq(grants.Get(0).Count, 5);
+    Assert(grants.Get(0).Claimed);
+    AssertEq(grants.Get(1).ItemId, "gold");
+    AssertEq(grants.Get(1).Count, 100);
+    Assert(mail.Find(b, m1).Claimed);
+    Assert(mail.Find(b, m1).Read);
+    AssertEq(mail.UnreadCount(b, "alice", 400), 0);
+    let again = mail.Claim(b, m1, 400);
+    AssertEq(again.Len(), 0);
+    AssertEq(b.LastError, "already_claimed");
+    // expired mail inaccessible
+    AssertEq(mail.Claim(b, m1, 500).Len(), 0);
+    AssertEq(b.LastError, "expired");
+    Assert(!mail.MarkRead(b, m1, 500));
+    AssertEq(b.LastError, "expired");
+    AssertEq(mail.Inbox(b, "alice", 500).Len(), 0);
+    AssertEq(mail.Claim(b, 999, 400).Len(), 0);
+    AssertEq(b.LastError, "unknown_mail");
+    // second expired mail, then purge
+    let e2 = mail.Send(b, "bob", "gm", "Old", "x", 0, 100, List.New());
+    Assert(e2 > 0);
+    AssertEq(mail.PurgeExpired(b, 500), 2);
+    AssertEq(mail.PurgeExpired(b, 500), 0);
+    Assert(!mail.Has(b, m1));
+    Assert(!mail.Has(b, e2));
+    // never expires
+    let perm = mail.Send(b, "alice", "gm", "Permanent", "x", 0, 0, List.New());
+    AssertEq(mail.PurgeExpired(b, 9999999999), 0);
+    Assert(mail.Has(b, perm));
+}
+
+@Test
+fn validation_and_config(){
+    let b = mail.New();
+    let empty: List<mail.Attachment> = List.New();
+    AssertEq(mail.Send(b, "", "s", "sub", "body", 0, 0, empty), 0);
+    AssertEq(b.LastError, "bad_owner");
+    AssertEq(mail.Send(b, "o", "s", "", "body", 0, 0, empty), 0);
+    AssertEq(b.LastError, "bad_subject");
+    AssertEq(mail.Send(b, "o", "s", "sub", "body", 100, 100, empty), 0);
+    AssertEq(b.LastError, "bad_expires");
+    let bad: List<mail.Attachment> = List.New();
+    bad.Push(new mail.Attachment { ItemId: "", Count: 1, Claimed: false });
+    AssertEq(mail.Send(b, "o", "s", "sub", "body", 0, 0, bad), 0);
+    AssertEq(b.LastError, "bad_attachment");
+    let bad2: List<mail.Attachment> = List.New();
+    bad2.Push(new mail.Attachment { ItemId: "gold", Count: 0, Claimed: false });
+    AssertEq(mail.Send(b, "o", "s", "sub", "body", 0, 0, bad2), 0);
+    AssertEq(b.LastError, "bad_attachment");
+    Assert(!mail.LoadConfig(b, r#"{bad"#));
+    AssertEq(b.LastError, "invalid_json");
+    Assert(!mail.LoadConfig(b, "[]"));
+    AssertEq(b.LastError, "not_object");
+    Assert(!mail.LoadConfig(b, r#"{}"#));
+    AssertEq(b.LastError, "missing_mails");
+    Assert(!mail.LoadConfig(b, r#"{"mails":[]}"#));
+    AssertEq(b.LastError, "missing_mails");
+    Assert(!mail.LoadConfig(b, r#"{"mails":[{"owner":"","sender":"s","subject":"x","body":"b","createdAt":0,"expiresAt":0}]}"#));
+    AssertEq(b.LastError, "bad_owner");
+    Assert(!mail.LoadConfig(b, r#"{"mails":[{"owner":"o","sender":"s","subject":"","body":"b","createdAt":0,"expiresAt":0}]}"#));
+    AssertEq(b.LastError, "bad_subject");
+    Assert(!mail.LoadConfig(b, r#"{"mails":[{"owner":"o","sender":"s","subject":"x","body":"b","createdAt":10,"expiresAt":5}]}"#));
+    AssertEq(b.LastError, "bad_expires");
+    let q = mail.New();
+    Assert(mail.LoadConfig(q, r#"{"mails":[{"owner":"o","sender":"s","subject":"x","body":"b","createdAt":0,"expiresAt":0,"attachments":[{"item":"gold","count":3}]}]}"#));
+    AssertEq(mail.Inbox(q, "o", 0).Len(), 1);
+    let g = mail.Claim(q, 1, 0);
+    AssertEq(g.Len(), 1);
+    AssertEq(g.Get(0).Count, 3);
+}

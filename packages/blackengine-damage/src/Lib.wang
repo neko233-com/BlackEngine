@@ -1,0 +1,111 @@
+// BlackEngine-Damage — deterministic damage pipeline: crit -> type mitigation -> block.
+import wjson;
+
+@Version("1")
+
+pub class Rules {
+    DefenseScale: int64;
+    MaxResistPercent: int64;
+    MaxCritPercent: int64;
+    MaxBlockPercent: int64;
+}
+
+pub class Request {
+    Raw: int64;
+    Kind: string;          // physical | magical | true
+    Critical: bool;
+    CritPercent: int64;    // bonus percent on crit, e.g. 50 = +50%
+    Defense: int64;        // physical only
+    ResistPercent: int64;  // magical only, 0..MaxResistPercent
+    BlockPercent: int64;   // physical/magical only
+    BlockFlat: int64;      // physical/magical only
+}
+
+pub class Result {
+    Kind: string;
+    Raw: int64;
+    Critical: bool;
+    CritBonus: int64;
+    AfterCrit: int64;
+    AfterMitigation: int64;
+    Mitigated: int64;
+    Blocked: int64;
+    Final: int64;
+}
+
+pub class Box {
+    Rules: Rules;
+    LastError: string;
+}
+
+pub fn New() -> Box {
+    return new Box { Rules: new Rules { DefenseScale: 100, MaxResistPercent: 90, MaxCritPercent: 1000, MaxBlockPercent: 100 }, LastError: "" };
+}
+
+fn Zero(kind: string) -> Result {
+    return new Result { Kind: kind, Raw: 0, Critical: false, CritBonus: 0, AfterCrit: 0, AfterMitigation: 0, Mitigated: 0, Blocked: 0, Final: 0 };
+}
+
+pub fn Calculate(b: Box, r: Request) -> Result {
+    b.LastError = "";
+    if (r.Raw < 0) { b.LastError = "bad_raw"; return Zero(r.Kind); }
+    if (r.Kind != "physical" && r.Kind != "magical" && r.Kind != "true") { b.LastError = "bad_kind"; return Zero(r.Kind); }
+    if (r.CritPercent < -100 || r.CritPercent > b.Rules.MaxCritPercent) { b.LastError = "bad_crit"; return Zero(r.Kind); }
+    if (r.Defense < 0) { b.LastError = "bad_defense"; return Zero(r.Kind); }
+    if (r.ResistPercent < 0 || r.ResistPercent > b.Rules.MaxResistPercent) { b.LastError = "bad_resist"; return Zero(r.Kind); }
+    if (r.BlockPercent < 0 || r.BlockPercent > b.Rules.MaxBlockPercent) { b.LastError = "bad_block"; return Zero(r.Kind); }
+    if (r.BlockFlat < 0) { b.LastError = "bad_block"; return Zero(r.Kind); }
+
+    var critBonus: int64 = 0;
+    var afterCrit: int64 = r.Raw;
+    if (r.Critical) {
+        critBonus = r.Raw * r.CritPercent / 100;
+        afterCrit = r.Raw + critBonus;
+    }
+
+    var afterMit: int64 = afterCrit;
+    if (r.Kind == "physical") {
+        afterMit = afterCrit * b.Rules.DefenseScale / (b.Rules.DefenseScale + r.Defense);
+    } else if (r.Kind == "magical") {
+        afterMit = afterCrit * (100 - r.ResistPercent) / 100;
+    }
+
+    var blocked: int64 = 0;
+    if (r.Kind != "true") {
+        blocked = afterMit * r.BlockPercent / 100 + r.BlockFlat;
+        if (blocked > afterMit) { blocked = afterMit; }
+    }
+    let finalValue: int64 = afterMit - blocked;
+    return new Result {
+        Kind: r.Kind, Raw: r.Raw, Critical: r.Critical, CritBonus: critBonus,
+        AfterCrit: afterCrit, AfterMitigation: afterMit, Mitigated: afterCrit - afterMit,
+        Blocked: blocked, Final: finalValue
+    };
+}
+
+pub fn Quick(b: Box, raw: int64, kind: string, defense: int64, resistPercent: int64, critical: bool, critPercent: int64, blockPercent: int64, blockFlat: int64) -> int64 {
+    let r = new Request {
+        Raw: raw, Kind: kind, Critical: critical, CritPercent: critPercent,
+        Defense: defense, ResistPercent: resistPercent, BlockPercent: blockPercent, BlockFlat: blockFlat
+    };
+    return Calculate(b, r).Final;
+}
+
+pub fn LoadConfig(b: Box, json: string) -> bool {
+    b.LastError = "";
+    let d = wjson.Parse(json);
+    if (!d.Ok) { b.LastError = "invalid_json"; return false; }
+    if (wjson.KindOf(d.Root) != "object") { b.LastError = "not_object"; return false; }
+    let rules = wjson.Get(d.Root, "rules");
+    if (wjson.KindOf(rules) != "object") { b.LastError = "missing_rules"; return false; }
+    let ds: int64 = wjson.AsInt(wjson.Get(rules, "defenseScale"));
+    let mr: int64 = wjson.AsInt(wjson.Get(rules, "maxResistPercent"));
+    let mc: int64 = wjson.AsInt(wjson.Get(rules, "maxCritPercent"));
+    let mb: int64 = wjson.AsInt(wjson.Get(rules, "maxBlockPercent"));
+    if (ds <= 0) { b.LastError = "bad_defense_scale"; return false; }
+    if (mr < 0 || mr > 100) { b.LastError = "bad_max_resist"; return false; }
+    if (mc < 0) { b.LastError = "bad_max_crit"; return false; }
+    if (mb < 0 || mb > 100) { b.LastError = "bad_max_block"; return false; }
+    b.Rules = new Rules { DefenseScale: ds, MaxResistPercent: mr, MaxCritPercent: mc, MaxBlockPercent: mb };
+    return true;
+}

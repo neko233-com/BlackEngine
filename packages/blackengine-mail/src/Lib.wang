@@ -1,0 +1,219 @@
+// BlackEngine-Mail — in-game mailbox with attachments, one-shot claim, expiry and purge.
+import wjson;
+
+@Version("1")
+
+pub class Attachment {
+    ItemId: string;
+    Count: int64;
+    Claimed: bool;
+}
+
+pub class Mail {
+    Id: int32;
+    Owner: string;
+    Sender: string;
+    Subject: string;
+    Body: string;
+    CreatedAt: int64;
+    ExpiresAt: int64; // 0 = never expires
+    Read: bool;
+    Claimed: bool;
+    Attachments: List<Attachment>;
+}
+
+pub class Box {
+    Mails: List<Mail>;
+    NextId: int32;
+    Events: List<string>;
+    LastError: string;
+}
+
+pub fn New() -> Box {
+    return new Box { Mails: List.New(), NextId: 1, Events: List.New(), LastError: "" };
+}
+
+fn FindIndex(b: Box, id: int32) -> int32 {
+    var i: int32 = 0;
+    while (i < b.Mails.Len()) {
+        if (b.Mails.Get(i).Id == id) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn CopyAttachments(src: List<Attachment>, markClaimed: bool) -> List<Attachment> {
+    let out: List<Attachment> = List.New();
+    var i: int32 = 0;
+    while (i < src.Len()) {
+        let a = src.Get(i);
+        out.Push(new Attachment { ItemId: a.ItemId, Count: a.Count, Claimed: markClaimed });
+        i += 1;
+    }
+    return out;
+}
+
+fn ValidateAttachments(src: List<Attachment>) -> bool {
+    var i: int32 = 0;
+    while (i < src.Len()) {
+        let a = src.Get(i);
+        if (a.ItemId == "" || a.Count <= 0) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+pub fn Send(b: Box, owner: string, sender: string, subject: string, body: string, createdAt: int64, expiresAt: int64, attachments: List<Attachment>) -> int32 {
+    b.LastError = "";
+    if (owner == "") { b.LastError = "bad_owner"; return 0; }
+    if (subject == "") { b.LastError = "bad_subject"; return 0; }
+    if (expiresAt != 0 && expiresAt <= createdAt) { b.LastError = "bad_expires"; return 0; }
+    if (!ValidateAttachments(attachments)) { b.LastError = "bad_attachment"; return 0; }
+    let id: int32 = b.NextId;
+    b.NextId += 1;
+    let copy = CopyAttachments(attachments, false);
+    b.Mails.Push(new Mail { Id: id, Owner: owner, Sender: sender, Subject: subject, Body: body, CreatedAt: createdAt, ExpiresAt: expiresAt, Read: false, Claimed: copy.Len() == 0, Attachments: copy });
+    b.Events.Push("send:" + ToString(id));
+    return id;
+}
+
+pub fn Find(b: Box, id: int32) -> Mail {
+    let idx: int32 = FindIndex(b, id);
+    if (idx < 0) { return new Mail { Id: 0, Owner: "", Sender: "", Subject: "", Body: "", CreatedAt: 0, ExpiresAt: 0, Read: false, Claimed: false, Attachments: List.New() }; }
+    return b.Mails.Get(idx);
+}
+
+pub fn Has(b: Box, id: int32) -> bool {
+    return FindIndex(b, id) >= 0;
+}
+
+fn IsExpired(m: Mail, now: int64) -> bool {
+    if (m.ExpiresAt == 0) { return false; }
+    return m.ExpiresAt <= now;
+}
+
+pub fn Inbox(b: Box, owner: string, now: int64) -> List<Mail> {
+    let out: List<Mail> = List.New();
+    var i: int32 = b.Mails.Len() - 1;
+    while (i >= 0) {
+        let m = b.Mails.Get(i);
+        if (m.Owner == owner && !IsExpired(m, now)) { out.Push(m); }
+        i -= 1;
+    }
+    return out;
+}
+
+pub fn UnreadCount(b: Box, owner: string, now: int64) -> int32 {
+    var n: int32 = 0;
+    var i: int32 = 0;
+    while (i < b.Mails.Len()) {
+        let m = b.Mails.Get(i);
+        if (m.Owner == owner && !m.Read && !IsExpired(m, now)) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+pub fn MarkRead(b: Box, id: int32, now: int64) -> bool {
+    b.LastError = "";
+    let idx: int32 = FindIndex(b, id);
+    if (idx < 0) { b.LastError = "unknown_mail"; return false; }
+    let m = b.Mails.Get(idx);
+    if (IsExpired(m, now)) { b.LastError = "expired"; return false; }
+    if (!m.Read) {
+        m.Read = true;
+        b.Events.Push("read:" + ToString(id));
+    }
+    return true;
+}
+
+pub fn Claim(b: Box, id: int32, now: int64) -> List<Attachment> {
+    b.LastError = "";
+    let out: List<Attachment> = List.New();
+    let idx: int32 = FindIndex(b, id);
+    if (idx < 0) { b.LastError = "unknown_mail"; return out; }
+    let m = b.Mails.Get(idx);
+    if (IsExpired(m, now)) { b.LastError = "expired"; return out; }
+    if (m.Claimed) { b.LastError = "already_claimed"; return out; }
+    m.Claimed = true;
+    m.Read = true;
+    var i: int32 = 0;
+    while (i < m.Attachments.Len()) {
+        let a = m.Attachments.Get(i);
+        a.Claimed = true;
+        out.Push(new Attachment { ItemId: a.ItemId, Count: a.Count, Claimed: true });
+        i += 1;
+    }
+    b.Events.Push("claim:" + ToString(id));
+    return out;
+}
+
+pub fn TotalAttachmentCount(m: Mail) -> int64 {
+    var n: int64 = 0;
+    var i: int32 = 0;
+    while (i < m.Attachments.Len()) { n += m.Attachments.Get(i).Count; i += 1; }
+    return n;
+}
+
+pub fn Delete(b: Box, id: int32) -> bool {
+    b.LastError = "";
+    let idx: int32 = FindIndex(b, id);
+    if (idx < 0) { b.LastError = "unknown_mail"; return false; }
+    b.Events.Push("delete:" + ToString(id));
+    b.Mails.Remove(idx);
+    return true;
+}
+
+pub fn PurgeExpired(b: Box, now: int64) -> int32 {
+    b.LastError = "";
+    var removed: int32 = 0;
+    var i: int32 = b.Mails.Len() - 1;
+    while (i >= 0) {
+        if (IsExpired(b.Mails.Get(i), now)) {
+            b.Mails.Remove(i);
+            removed += 1;
+        }
+        i -= 1;
+    }
+    if (removed > 0) { b.Events.Push("purge:" + ToString(removed)); }
+    return removed;
+}
+
+pub fn DrainEvents(b: Box) -> List<string> {
+    let out: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < b.Events.Len()) { out.Push(b.Events.Get(i)); i += 1; }
+    b.Events = List.New();
+    return out;
+}
+
+pub fn LoadConfig(b: Box, json: string) -> bool {
+    b.LastError = "";
+    let d = wjson.Parse(json);
+    if (!d.Ok) { b.LastError = "invalid_json"; return false; }
+    if (wjson.KindOf(d.Root) != "object") { b.LastError = "not_object"; return false; }
+    let mails = wjson.Get(d.Root, "mails");
+    if (wjson.KindOf(mails) != "array" || wjson.Len(mails) <= 0) { b.LastError = "missing_mails"; return false; }
+    var i: int32 = 0;
+    while (i < wjson.Len(mails)) {
+        let mj = wjson.At(mails, i);
+        let atts: List<Attachment> = List.New();
+        let aj = wjson.Get(mj, "attachments");
+        if (wjson.KindOf(aj) == "array") {
+            var k: int32 = 0;
+            while (k < wjson.Len(aj)) {
+                let a = wjson.At(aj, k);
+                atts.Push(new Attachment { ItemId: wjson.AsString(wjson.Get(a, "item")), Count: wjson.AsInt(wjson.Get(a, "count")), Claimed: false });
+                k += 1;
+            }
+        } else if (wjson.KindOf(aj) != "null") {
+            b.LastError = "bad_attachment"; return false;
+        }
+        let id = Send(b, wjson.AsString(wjson.Get(mj, "owner")), wjson.AsString(wjson.Get(mj, "sender")),
+            wjson.AsString(wjson.Get(mj, "subject")), wjson.AsString(wjson.Get(mj, "body")),
+            wjson.AsInt(wjson.Get(mj, "createdAt")), wjson.AsInt(wjson.Get(mj, "expiresAt")), atts);
+        if (id == 0) { return false; }
+        i += 1;
+    }
+    return true;
+}

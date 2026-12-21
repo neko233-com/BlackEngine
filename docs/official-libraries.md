@@ -231,3 +231,17 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 | `BlackEngine-AudioMixer` | https://github.com/neko233-com/BlackEngine-AudioMixer | 2/2 | 1/1 + 1/1 |
 
 每个库 VM + native 全部通过（共 15 个测试文件、26 用例）。根 `tests/SharedLibraries.test.wang` 新增 `batch2_engine_systems_work_together` 并扩展 `vendored_resources_and_fixtures_validate`，根测试 VM 11/11、native 11/11 通过。
+
+## 2026-12-21 追加：BlackEngine-* 引擎玩法与运营库（5 个，第 3 批）
+
+补齐计时器、属性、伤害计算、游戏邮件与商店五个引擎玩法/运营系统。每库包含双语 `README.md` / `README-CN.md` 切换、默认资源 `src/resources/`（`manifest.json` + 默认配置）、独立测试夹具 `tests/resources/`，资源校验复用 `wang-json`（`wjson`）。
+
+| 库 | 仓库 | 核心测试 | 资源/夹具 |
+| --- | --- | --- | --- |
+| `BlackEngine-Timer` | https://github.com/neko233-com/BlackEngine-Timer | 3/3 | 1/1 + 1/1 |
+| `BlackEngine-Stat` | https://github.com/neko233-com/BlackEngine-Stat | 3/3 | 1/1 + 1/1 |
+| `BlackEngine-Damage` | https://github.com/neko233-com/BlackEngine-Damage | 3/3 | 1/1 + 1/1 |
+| `BlackEngine-Mail` | https://github.com/neko233-com/BlackEngine-Mail | 3/3 | 1/1 + 1/1 |
+| `BlackEngine-Shop` | https://github.com/neko233-com/BlackEngine-Shop | 3/3 | 1/1 + 1/1 |
+
+每个库 VM + native 全部通过（共 15 个测试文件、25 用例）。根 `tests/SharedLibraries.test.wang` 新增 `batch3_engine_collection_work_together` 并扩展 `vendored_resources_and_fixtures_validate`，根测试 VM 12/12、native 12/12 通过。

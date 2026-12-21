@@ -1,0 +1,253 @@
+// BlackEngine-Shop — offers, wallet balances, discounts, finite stock and per-day purchase limits.
+import wjson;
+
+@Version("1")
+
+pub class Offer {
+    Id: string;
+    ItemId: string;
+    Price: int64;
+    DiscountPercent: int64; // 0..100
+    Stock: int64;           // -1 = unlimited
+    PerDayLimit: int64;     // 0 = unlimited
+    Category: string;
+}
+
+pub class Balance {
+    Currency: string;
+    Amount: int64;
+}
+
+pub class DailyCount {
+    OfferId: string;
+    Day: int64;
+    Count: int64;
+}
+
+pub class PurchaseRecord {
+    OfferId: string;
+    ItemId: string;
+    Quantity: int64;
+    UnitPrice: int64;
+    TotalCost: int64;
+    Currency: string;
+    Day: int64;
+}
+
+pub class PurchaseResult {
+    Ok: bool;
+    Error: string;
+    OfferId: string;
+    ItemId: string;
+    Quantity: int64;
+    UnitPrice: int64;
+    TotalCost: int64;
+    RemainingStock: int64;
+    RemainingBalance: int64;
+}
+
+pub class Box {
+    Offers: List<Offer>;
+    Balances: List<Balance>;
+    Today: List<DailyCount>;
+    Purchases: List<PurchaseRecord>;
+    Day: int64;
+    Events: List<string>;
+    LastError: string;
+}
+
+pub fn New() -> Box {
+    return new Box { Offers: List.New(), Balances: List.New(), Today: List.New(), Purchases: List.New(), Day: 0, Events: List.New(), LastError: "" };
+}
+
+fn FindOfferIndex(b: Box, id: string) -> int32 {
+    var i: int32 = 0;
+    while (i < b.Offers.Len()) {
+        if (b.Offers.Get(i).Id == id) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn FindBalanceIndex(b: Box, currency: string) -> int32 {
+    var i: int32 = 0;
+    while (i < b.Balances.Len()) {
+        if (b.Balances.Get(i).Currency == currency) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn AddOffer(b: Box, id: string, itemId: string, price: int64, discountPercent: int64, stock: int64, perDayLimit: int64, category: string) -> bool {
+    b.LastError = "";
+    if (id == "" || itemId == "" || price < 0 || discountPercent < 0 || discountPercent > 100 || stock < -1 || perDayLimit < 0) { b.LastError = "bad_offer"; return false; }
+    if (FindOfferIndex(b, id) >= 0) { b.LastError = "duplicate_offer"; return false; }
+    b.Offers.Push(new Offer { Id: id, ItemId: itemId, Price: price, DiscountPercent: discountPercent, Stock: stock, PerDayLimit: perDayLimit, Category: category });
+    b.Events.Push("offer:" + id);
+    return true;
+}
+
+pub fn FindOffer(b: Box, id: string) -> Offer {
+    let idx: int32 = FindOfferIndex(b, id);
+    if (idx < 0) { return new Offer { Id: "", ItemId: "", Price: 0, DiscountPercent: 0, Stock: 0, PerDayLimit: 0, Category: "" }; }
+    return b.Offers.Get(idx);
+}
+
+pub fn HasOffer(b: Box, id: string) -> bool {
+    return FindOfferIndex(b, id) >= 0;
+}
+
+pub fn OffersByCategory(b: Box, category: string) -> List<Offer> {
+    let out: List<Offer> = List.New();
+    var i: int32 = 0;
+    while (i < b.Offers.Len()) {
+        let o = b.Offers.Get(i);
+        if (o.Category == category) { out.Push(o); }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn UnitPrice(o: Offer) -> int64 {
+    return o.Price * (100 - o.DiscountPercent) / 100;
+}
+
+pub fn SetDiscount(b: Box, offerId: string, discountPercent: int64) -> bool {
+    b.LastError = "";
+    if (discountPercent < 0 || discountPercent > 100) { b.LastError = "bad_discount"; return false; }
+    let idx: int32 = FindOfferIndex(b, offerId);
+    if (idx < 0) { b.LastError = "unknown_offer"; return false; }
+    b.Offers.Get(idx).DiscountPercent = discountPercent;
+    b.Events.Push("discount:" + offerId + ":" + ToString(discountPercent));
+    return true;
+}
+
+pub fn SetStock(b: Box, offerId: string, stock: int64) -> bool {
+    b.LastError = "";
+    if (stock < -1) { b.LastError = "bad_stock"; return false; }
+    let idx: int32 = FindOfferIndex(b, offerId);
+    if (idx < 0) { b.LastError = "unknown_offer"; return false; }
+    b.Offers.Get(idx).Stock = stock;
+    b.Events.Push("stock:" + offerId + ":" + ToString(stock));
+    return true;
+}
+
+pub fn AddBalance(b: Box, currency: string, amount: int64) -> int64 {
+    b.LastError = "";
+    if (currency == "" || amount <= 0) { b.LastError = "bad_amount"; return 0; }
+    let idx: int32 = FindBalanceIndex(b, currency);
+    if (idx < 0) {
+        b.Balances.Push(new Balance { Currency: currency, Amount: amount });
+        return amount;
+    }
+    let bal = b.Balances.Get(idx);
+    bal.Amount += amount;
+    return bal.Amount;
+}
+
+pub fn BalanceOf(b: Box, currency: string) -> int64 {
+    let idx: int32 = FindBalanceIndex(b, currency);
+    if (idx < 0) { return 0; }
+    return b.Balances.Get(idx).Amount;
+}
+
+pub fn SetDay(b: Box, day: int64) -> bool {
+    b.LastError = "";
+    if (day < 0) { b.LastError = "bad_day"; return false; }
+    b.Day = day;
+    return true;
+}
+
+fn TodayIndex(b: Box, offerId: string) -> int32 {
+    let idx = -1;
+    var i: int32 = 0;
+    while (i < b.Today.Len()) {
+        let d = b.Today.Get(i);
+        if (d.OfferId == offerId && d.Day == b.Day) { return i; }
+        i += 1;
+    }
+    return idx;
+}
+
+pub fn DailyPurchased(b: Box, offerId: string) -> int64 {
+    let idx: int32 = TodayIndex(b, offerId);
+    if (idx < 0) { return 0; }
+    return b.Today.Get(idx).Count;
+}
+
+fn Fail(offerId: string, error: string) -> PurchaseResult {
+    return new PurchaseResult { Ok: false, Error: error, OfferId: offerId, ItemId: "", Quantity: 0, UnitPrice: 0, TotalCost: 0, RemainingStock: 0, RemainingBalance: 0 };
+}
+
+pub fn Buy(b: Box, offerId: string, currency: string, qty: int64) -> PurchaseResult {
+    b.LastError = "";
+    let idx: int32 = FindOfferIndex(b, offerId);
+    if (idx < 0) { b.LastError = "unknown_offer"; return Fail(offerId, "unknown_offer"); }
+    if (qty <= 0) { b.LastError = "bad_quantity"; return Fail(offerId, "bad_quantity"); }
+    let o = b.Offers.Get(idx);
+    if (o.Stock != -1 && qty > o.Stock) { b.LastError = "out_of_stock"; return Fail(offerId, "out_of_stock"); }
+    if (o.PerDayLimit > 0 && DailyPurchased(b, offerId) + qty > o.PerDayLimit) { b.LastError = "daily_limit"; return Fail(offerId, "daily_limit"); }
+    let unit: int64 = UnitPrice(o);
+    let total: int64 = unit * qty;
+    let bidx: int32 = FindBalanceIndex(b, currency);
+    if (bidx < 0 || b.Balances.Get(bidx).Amount < total) { b.LastError = "insufficient_funds"; return Fail(offerId, "insufficient_funds"); }
+    let bal = b.Balances.Get(bidx);
+    bal.Amount -= total;
+    if (o.Stock != -1) { o.Stock -= qty; }
+    let ti: int32 = TodayIndex(b, offerId);
+    if (ti < 0) {
+        b.Today.Push(new DailyCount { OfferId: offerId, Day: b.Day, Count: qty });
+    } else {
+        b.Today.Get(ti).Count += qty;
+    }
+    b.Purchases.Push(new PurchaseRecord { OfferId: offerId, ItemId: o.ItemId, Quantity: qty, UnitPrice: unit, TotalCost: total, Currency: currency, Day: b.Day });
+    b.Events.Push("buy:" + offerId + ":" + ToString(qty) + ":" + ToString(total));
+    return new PurchaseResult { Ok: true, Error: "", OfferId: offerId, ItemId: o.ItemId, Quantity: qty, UnitPrice: unit, TotalCost: total, RemainingStock: o.Stock, RemainingBalance: bal.Amount };
+}
+
+pub fn PurchaseCount(b: Box) -> int32 {
+    return b.Purchases.Len();
+}
+
+pub fn DrainEvents(b: Box) -> List<string> {
+    let out: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < b.Events.Len()) { out.Push(b.Events.Get(i)); i += 1; }
+    b.Events = List.New();
+    return out;
+}
+
+pub fn LoadConfig(b: Box, json: string) -> bool {
+    b.LastError = "";
+    let d = wjson.Parse(json);
+    if (!d.Ok) { b.LastError = "invalid_json"; return false; }
+    if (wjson.KindOf(d.Root) != "object") { b.LastError = "not_object"; return false; }
+    let day = wjson.Get(d.Root, "day");
+    if (wjson.KindOf(day) != "null") {
+        if (!SetDay(b, wjson.AsInt(day))) { return false; }
+    }
+    let offers = wjson.Get(d.Root, "offers");
+    if (wjson.KindOf(offers) != "array" || wjson.Len(offers) <= 0) { b.LastError = "missing_offers"; return false; }
+    let bals = wjson.Get(d.Root, "balances");
+    if (wjson.KindOf(bals) == "array") {
+        var bi: int32 = 0;
+        while (bi < wjson.Len(bals)) {
+            let bj = wjson.At(bals, bi);
+            if (AddBalance(b, wjson.AsString(wjson.Get(bj, "currency")), wjson.AsInt(wjson.Get(bj, "amount"))) == 0) { b.LastError = "bad_balance"; return false; }
+            bi += 1;
+        }
+    } else if (wjson.KindOf(bals) != "null") {
+        b.LastError = "bad_balance"; return false;
+    }
+    var i: int32 = 0;
+    while (i < wjson.Len(offers)) {
+        let oj = wjson.At(offers, i);
+        let ok = AddOffer(b, wjson.AsString(wjson.Get(oj, "id")), wjson.AsString(wjson.Get(oj, "item")),
+            wjson.AsInt(wjson.Get(oj, "price")), wjson.AsInt(wjson.Get(oj, "discountPercent")),
+            wjson.AsInt(wjson.Get(oj, "stock")), wjson.AsInt(wjson.Get(oj, "perDayLimit")),
+            wjson.AsString(wjson.Get(oj, "category")));
+        if (!ok) { return false; }
+        i += 1;
+    }
+    return true;
+}
