@@ -1,7 +1,7 @@
 import Foundation
 
 // Native iOS game host backed by the Wang interpreter (wang-embed).
-// The retired C++ emitter is not required: the project's pure-Wang gameplay
+// The project's pure-Wang gameplay
 // archive (`gameplay.wanglib`, legacy source archive) is loaded at startup.
 
 private final class WangGameState {

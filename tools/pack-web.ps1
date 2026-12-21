@@ -30,6 +30,7 @@ foreach ($path in $Entry,$BaseScene,$MainScene,$BaseTexture,$BaseAudio,$PublicKe
 }
 $root = Split-Path -Parent $PSScriptRoot
 . "$PSScriptRoot/wang.ps1"
+Assert-BeEmbedHostRequired "Web"
 $postVolume=$null
 $postStart=$null
 if ($PSBoundParameters.ContainsKey('Project') -or $PSBoundParameters.ContainsKey('PostDigest')) {
@@ -173,7 +174,7 @@ try {
             $volume = $postVolume | ConvertTo-Json -Compress
             $html = $html.Replace('<canvas ',"<canvas data-post='$volume' ")
         }
-        & "$root/web/compile-game.ps1" -Wang (Get-Wang -CppEmitter) -Entry $Entry -Stage $stage -Sprites:$Sprites @compile
+        & "$root/web/compile-game.ps1" -Wang (Get-Wang) -Entry $Entry -Stage $stage -Sprites:$Sprites @compile
         if ([IO.File]::Exists("$stage/particles.mjs")) { $files += 'particles.mjs' }
         $hostSource = [IO.File]::ReadAllText("$root/web/game.mjs")
         $marker = 'const gamepadMap = standardPad;'

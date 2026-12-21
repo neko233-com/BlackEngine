@@ -41,11 +41,9 @@ node --test tools/texture-import.test.mjs tools/frame-budget.test.mjs
 
 Windows 使用进程私有提交量，2D 增长 11,694,080 字节、3D 不变；更长的独立候选版 18,000 帧 2D 复测中末读数相同。Android PSS 变化 +192,512 / −5,792,768 字节。Web 的 16 MiB Wasm 线性内存容量未增长，不能反推 JS 堆和显存使用。尚非整日运行、真机 ARM64 或 iOS 验收。
 
-## Wang 玩法 CPU 单独对照
+## Wang 玩法 CPU 单独对照（已退役）
 
-```powershell
-pwsh -NoProfile -File tools/test-game-budget.ps1 -Baseline ../wang/build/frame-baseline/wang.exe -Candidate ../wang/target/release/wang.exe -Frames 1800 -Rounds 7 -MinAllocationSaving 30
-```
+`tools/test-game-budget.ps1` 随旧 C++ emitter 后端一并删除；以下仅保留历史口径。
 
 旧 CLI 需在改动前单独保存，不会自动下载或回退；本机旧版 SHA-256 为 2749F948F226249928CE90F3A0DCFA9D54E41758D3A6AC08272536E89048BBFE。两版走相同 MSVC x64 /O2、同一玩法源码和可复现输入。Wang 的 C++17 后端不再为同步定长参数列表分配临时向量。动态接口拼接、业务类、容器和字符串仍可能分配。
 

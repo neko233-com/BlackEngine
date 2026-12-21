@@ -53,12 +53,7 @@ try {
     $arch = & xcrun lipo -archs "$app/$binary"
     if ($LASTEXITCODE -or 'arm64' -cnotin ($arch -split '\s+')) { throw 'Missing arm64 player' }
     $imports = & xcrun otool -L "$app/$binary"
-    $fallback = Test-Path -LiteralPath Player/WebFallback.swift -PathType Leaf
-    if ($LASTEXITCODE -or [bool]($imports -match '/WebKit\.framework/') -ne $fallback) { throw 'WebKit link mismatch' }
-    if ($fallback -ne (Test-Path -LiteralPath WebFallback -PathType Container) -or
-        $fallback -ne (Test-Path -LiteralPath "$app/WebFallback" -PathType Container)) {
-        throw 'Unexpected Web fallback directory'
-    }
+    if ($LASTEXITCODE -or $imports -match '/WebKit\.framework/') { throw 'Unexpected WebKit dependency' }
     if ($expectedScope) {
         if (!($imports -match '/GameController\.framework/')) { throw 'Missing native GameController dependency' }
         $supported = & plutil -extract GCSupportsControllerUserInteraction raw -o - "$app/Info.plist"
@@ -66,30 +61,13 @@ try {
         $profile = & plutil -extract GCSupportedGameControllers.0.ProfileName raw -o - "$app/Info.plist"
         if ($LASTEXITCODE -or $profile -cne 'ExtendedGamepad') { throw 'Missing extended gamepad profile' }
     }
-    $fallbackRoot = [IO.Path]::GetFullPath("$app/WebFallback",$PWD.Path)
     if ((Get-ChildItem -LiteralPath $app -File -Recurse) | Where-Object {
-        $_.Extension -in '.html','.wasm','.js','.mjs' -and (!$fallback -or $_.DirectoryName -cne $fallbackRoot)
+        $_.Extension -in '.html','.wasm','.js','.mjs'
     }) {
         throw 'Unexpected web payload'
     }
     if ((Get-Item -LiteralPath "$app/default.metallib").Length -eq 0) { throw 'Empty Metal library' }
     $hashes = [ordered]@{}
-    if ($fallback) {
-        if ((Test-Path -LiteralPath Player/updates.json) -or
-            (Get-Content -LiteralPath WebFallback/updates.json -Raw).Trim() -cne 'null') {
-            throw 'Signed updates require Metal'
-        }
-        $source = @(Get-ChildItem -LiteralPath WebFallback -File)
-        $files = @(Get-ChildItem -LiteralPath "$app/WebFallback" -Force)
-        if ($source.Count -ne $files.Count) { throw 'Unexpected Web fallback file count' }
-        foreach ($file in $source) {
-            $name = 'WebFallback/' + $file.Name
-            $hashes[$name] = (Get-FileHash -LiteralPath "$app/$name").Hash
-            if ($hashes[$name] -cne (Get-FileHash -LiteralPath $file.FullName).Hash) {
-                throw "Web fallback resource mismatch: $name"
-            }
-        }
-    }
     foreach ($name in $binary, 'default.metallib','default.bemesh','main.bemesh','default.betex','default.beaudio','updates.json') {
         $src = "Player/$name"
         if ($name -in 'default.bemesh','main.bemesh','default.betex','default.beaudio','updates.json' -and !(Test-Path -LiteralPath $src)) {

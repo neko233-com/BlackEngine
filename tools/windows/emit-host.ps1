@@ -1,4 +1,4 @@
-# Append only the selected presentation adapter to the temporary wang2cpp unit.
+# Append only the selected presentation adapter to the temporary host unit.
 param([Parameter(Mandatory)][string]$Unit,[switch]$Sprites,
       [ValidateSet('wgl','d3d12')][string]$GraphicsBackend='wgl')
 $ErrorActionPreference = 'Stop'

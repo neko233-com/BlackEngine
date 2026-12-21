@@ -204,7 +204,7 @@ try {
 
 ## 浏览器和移动端图形选择
 
-浏览器默认优先 WebGPU，适配器、设备或画布初始化失败后尝试 WebGL2。用 `?graphics=webgl2` 跳过 WebGPU，或用 `?graphics=webgpu` 禁止回退。可从 canvas.dataset.graphics、graphicsFallback、state 读取实际结果。内容校验错误、运行中设备丢失会停止并报告。macOS 可走浏览器路径，未在 Mac 验证。iOS 参见 [Metal 回退条件](ios-fallback.md)，微信参见[原生小游戏](mini-games.md)。
+浏览器默认优先 WebGPU，适配器、设备或画布初始化失败后尝试 WebGL2。用 `?graphics=webgl2` 跳过 WebGPU，或用 `?graphics=webgpu` 禁止回退。可从 canvas.dataset.graphics、graphicsFallback、state 读取实际结果。内容校验错误、运行中设备丢失会停止并报告。macOS 可走浏览器路径，未在 Mac 验证。iOS 回退网页方案已随 C++ emitter 退役移除；模拟器验收使用 `BlackEngine-iOS.zip` 经 `tools/ios/build-sim.ps1` 构建的 `.app`（不是 `.ipa`），微信参见[原生小游戏](mini-games.md)。
 
 以下命令在已安装 Playwright Core 和 Chromium 的机器上离线运行。可设置 PLAYWRIGHT_CORE 指向本地模块。传入可信的已导出工程目录和全新的截图目录。每个工程验证默认启动和禁用 WebGPU 后启动两次，检查输入后的 playing 状态。该脚本使用 SwiftShader。
 

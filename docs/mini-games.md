@@ -103,7 +103,7 @@ pwsh -NoProfile -File tools/wechat-ide.ps1 -Export $pkg.output -Sha256 $pkg.sha2
 
 ## 打包内容与限制
 
-编译采用与项目 Player 相同的 `stage-game.ps1` 和 `emit-game.ps1`，先用 Wang 生成项目 C++，再由 [Emscripten 的 WASM=0](https://emscripten.org/docs/tools_reference/settings_reference.html#wasm) 在构建机转成 JS。输出不含 HTML、WebView、独立 Wasm 文件或浏览器加载器。入口 `game.js` 按平台使用 wx 或 tt，在小游戏的首个屏幕 Canvas 上渲染。
+原编译链路依赖 Wang C++ emitter（已退役）；当前小游戏导出在 `tools/mini-game.ps1` 前置拒绝，待迁移到 wang-embed/wanglib 宿主。历史实现使用 `stage-game.ps1` 和 `emit-game.ps1` 生成 C++ 再由 Emscripten WASM=0 转 JS。输出不含 HTML、WebView、独立 Wasm 文件或浏览器加载器。入口 `game.js` 按平台使用 wx 或 tt，在小游戏的首个屏幕 Canvas 上渲染。
 
 微信默认导出 `backend: "auto"`。启动时依次探测 `getGPU()`、`gpu` 和宿主提供的 `navigator.gpu`，申请适配器、设备和 WGSL 管线。WebGPU 初始化失败会记录原因并尝试同一画布的 WebGL2。若宿主在 WebGPU 配置失败后锁定画布，重导时传 `-GraphicsBackend webgl2` 可直接启动 WebGL2。显式传 `webgpu` 或 `webgl2` 时只用指定后端。抖音仅允许 WebGPU。所有模式均不使用 WebGL 1。
 
@@ -132,7 +132,7 @@ pwsh -NoProfile -File tools/wechat-ide.ps1 -Export $pkg.output -Sha256 $pkg.sha2
 ```powershell
 node --test minigame/tests/settings.test.mjs minigame/tests/package.test.mjs minigame/tests/runtime.test.mjs
 pwsh -NoProfile -File tools/test-mini-game.ps1
-# 本机 wang CLI 缺少 --emit-cpp 时，先跑 Node 测试（当前 84/84 PASS）：
+# C++ emitter 已退役，先跑独立 Node 测试（当前 84/84 PASS）：
 node --test tools/hot-server.test.mjs minigame/tests/settings.test.mjs minigame/tests/package.test.mjs minigame/tests/runtime.test.mjs
 # $results 为上一条生成的 build/mini-games/<id>/results.json
 node minigame/tests/verify-post.mjs $results

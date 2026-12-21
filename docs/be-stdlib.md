@@ -82,7 +82,7 @@ fn step(state: State, dt: float64) {
 - `LogFields` 的 native AOT 支持（依赖 `wang_log_record` fields 句柄）。
 - `LogLevel()` 的 native 镜像。
 
-**未验证**：`LogFields` / `LogLevel` 在 native 的行为（已知 unsupported，故未跑）；wasm/wang2cpp 后端（本次未跑，整合者如需请自行验证）；`RngFloat` 在极小/极大 seed 下的分布均匀性（只验证了范围与确定性，未做统计检验）。
+**未验证**：`LogFields` / `LogLevel` 在 native 的行为（已知 unsupported，故未跑）；wasm 后端（本次未跑，整合者如需请自行验证；旧 C++ emitter 已退役）；`RngFloat` 在极小/极大 seed 下的分布均匀性（只验证了范围与确定性，未做统计检验）。
 
 ## 5. 验证证据
 

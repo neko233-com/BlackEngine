@@ -80,7 +80,12 @@ $checked=& $resolve -Project $dir
 if ($checked.applicationId -cne $app.applicationId -or $checked.version -cne $new.version -or $checked.build -ne 9999) { throw 'Upper bound' }
 . "$PSScriptRoot/wang.ps1"
 $iosExport = 'passed'
-if (Test-BeWangCppEmitter (Get-Wang -CppEmitter)) {
+$embedLib = $env:BE_WANG_EMBED_LIB
+if (!$embedLib) {
+    $candidate = Join-Path (Split-Path (Split-Path (Get-Wang))) 'aarch64-apple-ios-sim/release/libwang_embed.a'
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) { $embedLib = $candidate }
+}
+if ($embedLib -and (Test-Path -LiteralPath $embedLib -PathType Leaf)) {
     $null=& "$PSScriptRoot/player.ps1" ios -Project $dir -OutDir "$out/export" -Portrait
     $zip=[IO.Compression.ZipFile]::OpenRead("$out/export/BlackEngine-iOS.zip")
     try {
@@ -93,8 +98,8 @@ if (Test-BeWangCppEmitter (Get-Wang -CppEmitter)) {
         if (![string]::Equals($title,$game.title,[StringComparison]::Ordinal)) { throw 'Title mismatch' }
     } finally { $zip.Dispose() }
 } else {
-    $iosExport = 'skipped:compiler-lacks-cpp-emitter'
-    Write-Host 'SKIP iOS zip export: current Wang compiler lacks --emit-cpp (host capability gate)'
+    $iosExport = 'skipped:wang-embed-simulator-lib-missing'
+    Write-Host 'SKIP iOS zip export: wang-embed simulator library missing'
 }
 $game.title='$(PRODUCT_NAME)'
 $game | ConvertTo-Json | Set-Content -LiteralPath "$dir/game.settings.json"

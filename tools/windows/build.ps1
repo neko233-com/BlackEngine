@@ -81,7 +81,7 @@ if ($PreviewOnly) {
     }
 }
 . "$root/tools/wang.ps1"
-$wang = Get-Wang -CppEmitter
+$wang = Get-Wang
 if (-not $Version) {
     $Version = [regex]::Match((Get-Content "$root/wang.toml" -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
 }
@@ -151,8 +151,7 @@ try {
         $rcLines += '304 RCDATA "main.bemesh"'
     }
     if (!$Entry) { $Entry = "$root/src/WindowsPlayer.wang" }
-    try { Invoke-BeProcess $wang @('build',$Entry,'--mode','app','--no-plugins','--emit-cpp','-o',$temp) 600 }
-    catch { throw "Windows player AOT emission failed: $_" }
+    Assert-BeEmbedHostRequired "Windows player"
     $unit = @(Get-ChildItem -LiteralPath $temp -File -Filter '*.cpp')
     if ($unit.Count -ne 1) { throw 'Expected a single Wang translation unit' }
     $particles=$Game -and (Select-String -LiteralPath $unit[0].FullName -SimpleMatch 'static WValue fn_m0__project_vfx_create(' -Quiet)

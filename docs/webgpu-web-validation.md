@@ -191,7 +191,7 @@ node web/verify-player.mjs "dist/projects/$id3/web"
 node web/verify-browser.mjs "dist/projects/$id3/web" build/web/game build/game3d
 ```
 
-浏览器要求 HTTPS 或 localhost、硬件 WebGPU 和 WebAssembly；服务端应为 `.wasm` 设置 `application/wasm`。项目 Wang 源码经 `build-cpp --emit-cpp`、共享 `emit-game.ps1` 和 em++ 生成独立的 `gameplay.wasm` 与 ES 模块；只在浏览器执行这个 Web 产物，不在原生平台套 WebView。没有在 JavaScript 重写移动、拾取、计分或目标位置。页面验证 WASM 的包内 SHA-256（用于检出缺件、混版，不代替信任 HTTPS 站点），一次创建 Wang 会话并从 ABI 读取 17 个 vec4。仅接受随包代码，不从更新源下载脚本或 WASM。换项目代码要重新构建发布。
+浏览器要求 HTTPS 或 localhost、硬件 WebGPU 和 WebAssembly；服务端应为 `.wasm` 设置 `application/wasm`。原 Web 导出经 Wang C++ emitter 与 em++ 生成 `gameplay.wasm`；该后端已退役，当前 Web 导出待迁移到 wang-embed/wanglib 宿主；只在浏览器执行这个 Web 产物，不在原生平台套 WebView。没有在 JavaScript 重写移动、拾取、计分或目标位置。页面验证 WASM 的包内 SHA-256（用于检出缺件、混版，不代替信任 HTTPS 站点），一次创建 Wang 会话并从 ABI 读取 17 个 vec4。仅接受随包代码，不从更新源下载脚本或 WASM。换项目代码要重新构建发布。
 
 - WASD 或方向键移动，Q/E 环绕，空格拾取，R 重置。触屏用方向面板和拾取、重置键。输入按 60 Hz 固定步采样，短按锁存到下一步，一帧最多补 8 步；失焦清空按键，后台停步。屏幕尺寸取项目设置或构建参数，画布匹配实际 CSS × DPR；竖屏游戏额外等比缩放投影以容纳场地。
 - BE2 槽码为 `actor * 1024 + surface`；0 号沿用基础图元编码，1–16 号仅接受 256–515，三角形三个原始码必须完全一致。无玩法的场景展示使用零变换。WebGPU 每帧只写相机和位姿 uniform，不重传场景顶点。BE4 签名场景替换不会重建游戏对象；页面刷新可离线恢复资源，**不持久化游戏进度**。更新方式同下文。
@@ -351,7 +351,7 @@ node ./web/verify-published-graph.mjs $dir
 | 发布脚本互操作 | 另以 `tools/cook-scene.ps1`、`tools/cook-texture.ps1` 生成场景和纹理，`tools/publish-player.ps1` 签发 BE5 v41、BE3 v9（8×8）、BE2 v13 及 BE1 v42（颜色 27B7FE），本地 HTTP 服务及带公钥的 HTML 包直接验收，见 `build/web/webgpu-published.png` |
 | 错误分支 | 摘要、长度、签名、末尾换行、版本越界、旧版本和更新源断网均保留 v2 像素；注入断网预期出现 ERR_INTERNET_DISCONNECTED；缓存损坏能阻止降级、恢复可信数据。禁用 navigator.gpu 出现可见错误 |
 
-`tests/PlayerGeometry.test.wang` 解释器 2/2。Wang 补齐 Cranelift 数学函数后 `--native` 也通过 2/2。另用 MSVC + Windows SDK NuGet 运行 `wang build-cpp web/Player.wang --mode app --no-plugins`，1077 个浮点数和格式头与解释器 stdout 逐字节相同。
+`tests/PlayerGeometry.test.wang` 解释器 2/2。Wang 补齐 Cranelift 数学函数后 `--native` 也通过 2/2。另在旧 C++ emitter 后端上用 MSVC + Windows SDK NuGet 做过验证，1077 个浮点数和格式头与解释器 stdout 逐字节相同（该后端已退役）。
 
 以下为旧版离线清单探针记录，**不是**上述玩家的验收方式。旧探针仍用于原始 Wang playground 包。
 
@@ -373,7 +373,7 @@ node ./web/verify-published-graph.mjs $dir
 `wang build --help` 原文关键行：
 
 ```
-      --target <TARGET>              `native` (wang2cpp + C++ compiler) or `wasm` [default: native]
+      --target <TARGET>              `native` (Cranelift) or `wasm` [default: native]
   -o, --out <OUT>                    Output directory
 ```
 

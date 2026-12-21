@@ -82,12 +82,12 @@ Linux 实跑通过的工具链/校验脚本（pwsh 7.5，解释器 + native 双�
 
 Linux 未验证 / 被环境卡住（不冒充通过）：
 
-- `tools/test-export-web.ps1`、`tools/test-mini-game.ps1`：本机 wang 缺少 `--emit-cpp`（C++ emitter），web/wasm 导出在 `web/compile-game.ps1` 前置检查被拒；需带 C++ emitter 的 wang 工具链复测。
+- `tools/test-export-web.ps1`、`tools/test-mini-game.ps1`：Wang C++ emitter 已退役；web/minigame 导出当前在 `tools/pack-web.ps1`、`tools/mini-game.ps1`、`web/compile-game.ps1` 前置拒绝，待迁移到 wang-embed/wanglib 宿主后复测。
 - `tools/test-wave-preview.ps1`：`scripts/preview.ps1` 仍写死 `bin/blackengine.exe`（该脚本不在本次审计范围），Linux 产物无 `.exe` 后缀，未跑到浏览器预览段。
 - `tools/test-audio-monitor.ps1`： staged native 构建在上游缺引擎源文件处失败，未到达本次修复的 native 二进制段；待上游补齐暂存源后复测。
 - `tools/test-asset-audit.ps1`：`nested` 路径拒绝用例在上游被接受（路径越界判断差异），发生在 native 构建之前；非本次脚本改名问题。
 - `tools/test-framework-project.ps1`：缺少外部 `Framework233-BlackEngine` checkout，本机无法运行。
-- Windows 专用探针（本机无 Windows 实机，本轮未验证）：`test-apple-bridge.ps1`、`test-game-budget.ps1`、`test-game-snapshot.ps1`、`test-code-watch.ps1`、`test-damage-game.ps1`、`test-hit-flash.ps1`、`test-live-graph.ps1`、`test-font-ui.ps1`、`test-windows-msi.ps1`、`test-windows-msi-install.ps1`、`test-windows-release.ps1`。
+- Windows 专用探针（本机无 Windows 实机，本轮未验证）：`test-apple-bridge.ps1`、`test-game-snapshot.ps1`、`test-code-watch.ps1`、`test-damage-game.ps1`、`test-hit-flash.ps1`、`test-live-graph.ps1`、`test-font-ui.ps1`、`test-windows-msi.ps1`、`test-windows-msi-install.ps1`、`test-windows-release.ps1`。
 - macOS / iOS / Metal：无设备，全部 `未验证`。
 
 ### 3.2 Windows x64（历史记录）

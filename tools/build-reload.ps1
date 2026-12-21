@@ -61,7 +61,7 @@ function Check-Generation {
 }
 Check-Generation
 . "$PSScriptRoot/windows/msvc.ps1"
-$wang=Get-Wang -CppEmitter
+$wang=Get-Wang
 $temp=[IO.Directory]::CreateTempSubdirectory('be-code-')
 $stage=$temp.FullName
 $timer=[Diagnostics.Stopwatch]::StartNew()
@@ -74,8 +74,7 @@ try {
     & "$PSScriptRoot/stage-game.ps1" -Stage $stage -Entry $entry -Speed $session.speed -Project $Project -GameplayOnly
     $copy=& "$PSScriptRoot/reload-schema.ps1" -Source "$stage/src/project" -PackageRoot $stage
     if ($copy.Digest -cne $layout.Digest -or $copy.Schema -cne $layout.Schema) { throw 'Gameplay changed during staging' }
-    try { Invoke-BeProcess $wang @('build',$entry,'--no-plugins','--emit-cpp','--mode','app','-o',$stage) 600 }
-    catch { throw "Gameplay Wang compilation failed: $_" }
+    Assert-BeEmbedHostRequired 'Windows gameplay reload'
     $units=@(Get-ChildItem -LiteralPath $stage -File -Filter '*.cpp')
     if ($units.Count -ne 1) { throw 'Expected one gameplay translation unit' }
     $unit=$units[0].FullName

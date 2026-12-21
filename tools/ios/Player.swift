@@ -21,9 +21,6 @@ final class PlayerScene: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
     private var renderer: Renderer?
     private var updates: Task<Void, Never>?
-#if BE_WEB_FALLBACK
-    private var fallback: WebFallback?
-#endif
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession,
                options connectionOptions: UIScene.ConnectionOptions) {
@@ -48,18 +45,6 @@ final class PlayerScene: UIResponder, UIWindowSceneDelegate {
                 view.addGestureRecognizer(UILongPressGestureRecognizer(target: player, action: #selector(Renderer.secondary(_:))))
             }
         } catch {
-#if BE_WEB_FALLBACK
-            if case PlayerError.metal = error {
-                NSLog("BlackEngine: Metal unavailable, starting the packaged WebGPU / WebGL2 player")
-                do {
-                    fallback = try WebFallback(controller: vc)
-                    return
-                } catch {
-                    showFailure(error, in: vc)
-                    return
-                }
-            }
-#endif
             showFailure(error, in: vc)
         }
     }
@@ -87,10 +72,6 @@ final class PlayerScene: UIResponder, UIWindowSceneDelegate {
     func sceneDidDisconnect(_ scene: UIScene) {
         updates?.cancel()
         renderer?.suspend()
-#if BE_WEB_FALLBACK
-        fallback?.stop()
-        fallback = nil
-#endif
     }
 
     func sceneWillResignActive(_ scene: UIScene) {

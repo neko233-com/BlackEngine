@@ -35,6 +35,7 @@ foreach ($path in $Entry,$ComparisonEntry,$ProbeVariantEntry,$BaseScene,$MainSce
 }
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'wang.ps1')
+Assert-BeEmbedHostRequired 'Android'
 $comparison=$PSBoundParameters.ContainsKey('ComparisonEntry') -or $PSBoundParameters.ContainsKey('ComparisonSources')
 if ($comparison -or $PSBoundParameters.ContainsKey('ProbeVariantEntry')) {
     $bridge = $comparison ? 'preview/comparison.hpp' : 'tests/variant.hpp'
@@ -43,7 +44,7 @@ if ($comparison -or $PSBoundParameters.ContainsKey('ProbeVariantEntry')) {
         throw "[blocked] Android $mode is unavailable in this build. Optional bridge tools/android/$bridge is missing."
     }
 }
-$wang = Get-Wang -CppEmitter
+$wang = Get-Wang
 if (!$Game -and $PSBoundParameters.ContainsKey('GamepadMap')) { throw 'GamepadMap requires Game' }
 if (!$Game -and $PSBoundParameters.ContainsKey('KeyboardMap')) { throw 'KeyboardMap requires Game' }
 $keyboardBindings=& "$PSScriptRoot/keyboard-map.ps1" -Map $KeyboardMap -Sprites:$Sprites
@@ -330,7 +331,7 @@ function New-DevelopmentSignature([string]$dir) {
 $run = New-BeRunCache
 try {
     $work = [IO.Directory]::CreateDirectory((Join-Path $run.FullName 'android')).FullName
-    Invoke-BeProcess $wang @('build', $Entry, '--emit-cpp', '--mode', 'app', '--no-plugins', '-o', $work) 600
+    Assert-BeEmbedHostRequired 'Android'
     $aot = @(Get-ChildItem -LiteralPath $work -Filter '*.cpp')
     if ($aot.Count -ne 1 -or
         !(Select-String -LiteralPath $aot[0].FullName -SimpleMatch 'static WValue fn_m0__player_geometry(' -Quiet) -or
@@ -463,7 +464,7 @@ Java_com_blackengine_player_PlayerActivity_yaw(JNIEnv* env, jclass, jlong elapse
 "@
     if ($variantEntry) {
         $alternateDir = [IO.Directory]::CreateDirectory("$work/variant").FullName
-        Invoke-BeProcess $wang @('build',$variantEntry,'--emit-cpp','--mode','app','--no-plugins','-o',$alternateDir) 600
+        Assert-BeEmbedHostRequired 'Android'
         $alt = @(Get-ChildItem -LiteralPath $alternateDir -Filter '*.cpp')
         if ($alt.Count -ne 1) { throw 'Expected one alternate unit' }
         & "$PSScriptRoot/emit-game.ps1" -Unit $alt[0].FullName @gameAbi

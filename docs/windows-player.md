@@ -45,9 +45,9 @@ New-Item -ItemType Directory -Path ./build -Force | Out-Null
 dotnet restore ./build/sdk.csproj
 ```
 
-- 统一入口从 `assets/player.scene.json` 构建参考项目（可传 `-Scene`），由 wang2cpp 发射 app 模式 AOT 代码（禁用插件）。构建脚本仅在临时目录生成
+- 统一入口从 `assets/player.scene.json` 构建参考项目（可传 `-Scene`），原由旧 C++ emitter 生成 app 模式代码（该后端已退役；Windows 宿主待迁移到 wang-embed，当前构建入口显式报 retired）。构建脚本仅在临时目录生成
   Win32/WGL 或 Win32/DXGI 平台适配，MSVC /MT 编译为 x64 GUI PE。缺少编译器、GPU、SDK 或 WiX 均硬失败。
-  不回退解释器。该宿主使用 wang2cpp 的临时翻译单元，不走 Cranelift。
+  不回退解释器。
 - 构建时选择 `-Graph` 或单独指定 `-Scene`、`-Texture`、`-Audio`，不能混用。
   `-Texture` 接收 PNG、调色板 JSON 或层描述文件，先转为 BTX1 或 BTX2，再用 Windows SDK 内的 rc.exe 将原始字节
   编入 EXE 的 RCDATA（资源 ID 301），随 EXE 一起装入 MSI。不需要额外的贴图文件、网络或编辑器。

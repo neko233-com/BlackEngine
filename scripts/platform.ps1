@@ -76,16 +76,9 @@ function Get-BeBuiltExecutable {
 }
 
 
-function Test-BeWangCppEmitter {
-    param([string]$Wang)
-    if (!$Wang) { $Wang = Get-Wang }
-    if (!(Test-Path variable:script:BeWangCppEmitterCache)) { $script:BeWangCppEmitterCache = @{} }
-    $key = (Get-Item -LiteralPath $Wang).FullName
-    if ($script:BeWangCppEmitterCache.ContainsKey($key)) { return $script:BeWangCppEmitterCache[$key] }
-    $help = (& $Wang build --help 2>&1 | Out-String)
-    $has = [bool]($help -match '(?m)(^|\s)--emit-cpp(\s|,|$)')
-    $script:BeWangCppEmitterCache[$key] = $has
-    return $has
+function Assert-BeEmbedHostRequired {
+    param([string]$Target)
+    throw "[retired] $Target host now requires a wang-embed bridge; the Wang C++ emitter backend has been removed."
 }
 
 function Test-BeWangGuiHostBackend {

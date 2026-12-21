@@ -6,6 +6,7 @@ if (!$IsWindows) { throw 'MSVC x64 required for this probe' }
 . "$PSScriptRoot/wang.ps1"
 . "$PSScriptRoot/windows/msvc.ps1"
 $wang = Get-Wang
+Assert-BeEmbedHostRequired "Windows snapshot probe"
 $root = Split-Path $PSScriptRoot
 $out = [IO.Directory]::CreateDirectory("$root/build/game-snapshot/$([guid]::NewGuid().ToString('N'))").FullName
 $probe = @'
@@ -283,8 +284,7 @@ foreach ($template in 'demo2d','demo3d') {
         Copy-Item -LiteralPath "$root/src" -Destination $stage -Recurse
         $entry = "$stage/src/PlayerGeometry.wang"
         & "$PSScriptRoot/stage-game.ps1" -Project $project -Stage $stage -Entry $entry -Speed 1 -GameplayOnly
-        try { Invoke-BeProcess $wang @('build',$entry,'--mode','app','--no-plugins','--emit-cpp','-o',$stage) 600 }
-        catch { throw "Wang generation failed: $_" }
+        Assert-BeEmbedHostRequired "Windows snapshot probe"
         $unit = (Get-ChildItem -LiteralPath $stage -File -Filter '*.cpp').FullName
         $source = [IO.File]::ReadAllText($unit)
         $start = $source.LastIndexOf('int main(int argc, char** argv)')
