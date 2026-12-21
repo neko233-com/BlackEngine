@@ -243,3 +243,21 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 | `BlackEngine-Damage` | https://github.com/neko233-com/BlackEngine-Damage | 3/3 | 1/1 + 1/1 |
 
 `BlackEngine-Mail` 与 `BlackEngine-Shop` 属于游戏业务逻辑，不属于引擎通用库，已从本地、vendoring 与文档中移除。每个库 VM + native 全部通过（共 9 个测试文件、15 用例）。根 `tests/SharedLibraries.test.wang` 的 `batch3_engine_collection_work_together` 与 `vendored_resources_and_fixtures_validate` 覆盖上述 3 库，根测试 VM 12/12、native 12/12 通过。
+
+## 2026-12-21 追加：PBR 通用库、伤害跳字运行时与 PBR/NPR 渲染模板（第 4 批）
+
+本批新增两个引擎级二方库与两个独立模板项目，全部纯 Wang、无 GPU/FFI、带默认资源 `src/resources/` 与独立测试夹具 `tests/resources/`：
+
+| 项目 | 仓库 | 类型 | 测试 |
+| --- | --- | --- | --- |
+| `BlackEngine-PBR` | https://github.com/neko233-com/BlackEngine-PBR | 引擎库（PBR BRDF/材质/色调映射） | 5 用例（VM+native） |
+| `BlackEngine-BattleNumber` | https://github.com/neko233-com/BlackEngine-BattleNumber | 引擎库（伤害跳字运行时） | 5 用例（VM+native） |
+| `BlackEngine-template-PBR` | https://github.com/neko233-com/BlackEngine-template-PBR | 渲染模板（软光追 PBR） | 5 用例（VM+native） |
+| `BlackEngine-template-NPR` | https://github.com/neko233-com/BlackEngine-template-NPR | 渲染模板（二次元 cel/NPR） | 5 用例（VM+native） |
+
+- `BlackEngine-PBR`：Cook-Torrance（GGX/Smith/Schlick）、金属/电介质 F0、多方向光 + 半球环境光 + 自发光、ACES/Reinhard、sRGB 互转、JSON 材质校验（复用 `wjson`）。
+- `BlackEngine-BattleNumber`：样式表、数值/自定义文本生成、同单位同层窗口合并、暴击升级缩放、显式欧拉运动、弹跳/淡入淡出曲线、过期回收、事件队列、JSON 配置校验（复用 `wjson`）。
+- `BlackEngine-template-PBR`：自包含纯 Wang 解析式 ray-sphere/ray-plane 软光追模板，`wang run src/main.wang` 输出 `build/shots/pbr-yaw-a.png` / `pbr-yaw-b.png`，含确定性帧哈希与 PNG 校验。
+- `BlackEngine-template-NPR`：二次元 cel 渲染模板，3/4 级 toon 色阶、rim/阶梯高光/自发光、天穹+星点、对象 ID 剪影描边；`wang run src/main.wang` 输出 `build/shots/npr-yaw-a.png` / `npr-yaw-b.png`。
+
+Vendoring 到 `packages/blackengine-{pbr,battlenumber,template-pbr,template-npr}`，双语 README（`README.md` + `README-CN.md`）。根 `tests/SharedLibraries.test.wang` 新增 `pbr_battlenumber_templates_work_together` 并扩展 `vendored_resources_and_fixtures_validate`，根测试 VM 13/13、native 13/13 通过。

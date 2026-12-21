@@ -1,0 +1,294 @@
+// NprRender — deterministic anime / cel software renderer (ray traced spheres + checker floor).
+// Toon diffuse bands, rim light, stepped highlight, screen-space outline pass.
+// Pure Wang, no GPU/FFI/globals. Time and style come from the scene + palette index.
+
+import "Frame.wang" as frame;
+import "NprScene.wang" as scene;
+
+@Version("1")
+
+pub class Palette {
+    name: string;
+    levels: int64;
+    skyTop: int64;
+    skyBottom: int64;
+    floorA: int64;
+    floorB: int64;
+    rim: int64;
+    highlight: int64;
+    outline: int64;
+}
+
+pub class RenderStats {
+    pixels: int64;
+    hits: int64;
+    sphereHits: int64;
+    floorHits: int64;
+    outlinePixels: int64;
+    toonBands: int64;
+    rimPixels: int64;
+    specPixels: int64;
+}
+
+pub fn StatsNew() -> RenderStats {
+    return new RenderStats { pixels: 0, hits: 0, sphereHits: 0, floorHits: 0, outlinePixels: 0, toonBands: 0, rimPixels: 0, specPixels: 0 };
+}
+
+pub fn PaletteFor(index: int64) -> Palette {
+    if (index == 1) {
+        return new Palette {
+            name: "fantasy-forest", levels: 3,
+            skyTop: frame.PackRgb(20, 52, 72), skyBottom: frame.PackRgb(156, 206, 170),
+            floorA: frame.PackRgb(56, 104, 68), floorB: frame.PackRgb(74, 126, 82),
+            rim: frame.PackRgb(214, 255, 224), highlight: frame.PackRgb(255, 252, 222),
+            outline: frame.PackRgb(14, 34, 28)
+        };
+    }
+    return new Palette {
+        name: "anime-sky", levels: 4,
+        skyTop: frame.PackRgb(24, 40, 96), skyBottom: frame.PackRgb(250, 190, 168),
+        floorA: frame.PackRgb(74, 82, 122), floorB: frame.PackRgb(96, 108, 152),
+        rim: frame.PackRgb(176, 236, 255), highlight: frame.PackRgb(255, 252, 236),
+        outline: frame.PackRgb(22, 18, 40)
+    };
+}
+
+fn Clampf(v: float64, lo: float64, hi: float64) -> float64 {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+// Quantise diffuse into [0, levels-1].
+pub fn ToonLevel(diffuse: float64, levels: int64) -> int64 {
+    var n = levels;
+    if (n < 2) { n = 2; }
+    let d = Clampf(diffuse, 0.0, 1.0);
+    var lv = (d * (n as float64)) as int64;
+    if (lv < 0) { lv = 0; }
+    if (lv >= n) { lv = n - 1; }
+    return lv;
+}
+
+// Quantised band multiplier: shadow 0.22 .. lit 1.0.
+pub fn BandFactor(level: int64, levels: int64) -> float64 {
+    var n = levels;
+    if (n < 2) { n = 2; }
+    if (level < 0) { return 0.22; }
+    if (level >= n) { return 1.0; }
+    return 0.22 + 0.78 * (((level + 1) as float64) / (n as float64));
+}
+
+fn MixByte(a: int64, b: int64, t: float64) -> int64 {
+    let u = Clampf(t, 0.0, 1.0);
+    return (a as float64 + ((b - a) as float64) * u + 0.5) as int64;
+}
+
+fn BlendRgb(a: int64, b: int64, t: float64) -> int64 {
+    return frame.PackRgb(
+        MixByte(frame.Red(a), frame.Red(b), t),
+        MixByte(frame.Green(a), frame.Green(b), t),
+        MixByte(frame.Blue(a), frame.Blue(b), t)
+    );
+}
+
+// Cel shading: base toon band + rim + stepped specular + emissive. Returns packed RGB.
+pub fn ShadeNpr(mat: scene.Material, nx: float64, ny: float64, nz: float64, vx: float64, vy: float64, vz: float64, sc: scene.Scene, pal: Palette) -> int64 {
+    let nl = Math.Sqrt(nx * nx + ny * ny + nz * nz);
+    var N_x = nx; var N_y = ny; var N_z = nz;
+    if (nl > 0.000001) { N_x = nx / nl; N_y = ny / nl; N_z = nz / nl; }
+    let vl = Math.Sqrt(vx * vx + vy * vy + vz * vz);
+    var V_x = vx; var V_y = vy; var V_z = vz;
+    if (vl > 0.000001) { V_x = vx / vl; V_y = vy / vl; V_z = vz / vl; }
+    let ndotv = Clampf(N_x * V_x + N_y * V_y + N_z * V_z, 0.0, 1.0);
+    // dominant light = first light in the scene
+    var diffuse: float64 = 0.0;
+    var spec: float64 = 0.0;
+    if (sc.lights.Len() > 0) {
+        let L = sc.lights.Get(0);
+        let ll = Math.Sqrt(L.dx * L.dx + L.dy * L.dy + L.dz * L.dz);
+        if (ll > 0.000001) {
+            let Lx = L.dx / ll; let Ly = L.dy / ll; let Lz = L.dz / ll;
+            diffuse = Math.Max(0.0, N_x * Lx + N_y * Ly + N_z * Lz);
+            var Hx = V_x + Lx; var Hy = V_y + Ly; var Hz = V_z + Lz;
+            let hl = Math.Sqrt(Hx * Hx + Hy * Hy + Hz * Hz);
+            if (hl > 0.000001) { Hx = Hx / hl; Hy = Hy / hl; Hz = Hz / hl; }
+            spec = Math.Max(0.0, N_x * Hx + N_y * Hy + N_z * Hz);
+        }
+    }
+    let lv = ToonLevel(diffuse, pal.levels);
+    let f = BandFactor(lv, pal.levels);
+    // Base colours are authored in display space for NPR art direction.
+    var col = frame.PackRgb((mat.r * 255.0 * f + 0.5) as int64, (mat.g * 255.0 * f + 0.5) as int64, (mat.b * 255.0 * f + 0.5) as int64);
+    // Cool shadow tint on shadowed bands.
+    if (lv < pal.levels - 1) {
+        col = BlendRgb(col, frame.PackRgb(36, 44, 86), 0.12);
+    }
+    // Fresnel rim light (cel threshold).
+    let rimAmount = 1.0 - ndotv;
+    if (rimAmount > 0.55) {
+        col = BlendRgb(col, pal.rim, 0.62);
+    }
+    // Stepped specular highlight from the dominant light.
+    if (spec > 0.86 && mat.metallic + 0.25 > 0.0) {
+        col = BlendRgb(col, pal.highlight, 0.85);
+    }
+    // Emissive glow (brightens toward warm white).
+    if (mat.emissive > 0.0) {
+        let e = Clampf(mat.emissive / 3.0, 0.0, 1.0);
+        col = BlendRgb(col, frame.PackRgb(255, 210, 130), e * 0.8);
+    }
+    return col;
+}
+
+fn SkyGradient(pal: Palette, ny: float64) -> int64 {
+    let t = Clampf(ny * 0.5 + 0.5, 0.0, 1.0);
+    return BlendRgb(pal.skyBottom, pal.skyTop, t);
+}
+
+// Screen-space outline pass: object-id silhouette edges (spheres against sky/floor/other spheres).
+// ids: 0 = sky, 1 = floor, 2+ = sphere index + 2.
+fn OutlinePass(img: frame.Image, pal: Palette, stats: RenderStats, ids: List<int32>) {
+    let src = frame.CopyRgb(img);
+    let w = img.w;
+    let h = img.h;
+    var outlineCnt: int64 = 0;
+    var y: int64 = 1;
+    while (y < h - 1) {
+        var x: int64 = 1;
+        while (x < w - 1) {
+            let idx = (y * w + x) as int32;
+            let id = ids.Get(idx);
+            let idl = ids.Get((y * w + x - 1) as int32);
+            let idr = ids.Get((y * w + x + 1) as int32);
+            let idu = ids.Get(((y - 1) * w + x) as int32);
+            let idd = ids.Get(((y + 1) * w + x) as int32);
+            var edge = false;
+            if (id != idl && (id >= 2 || idl >= 2)) { edge = true; }
+            if (id != idr && (id >= 2 || idr >= 2)) { edge = true; }
+            if (id != idu && (id >= 2 || idu >= 2)) { edge = true; }
+            if (id != idd && (id >= 2 || idd >= 2)) { edge = true; }
+            if (edge) {
+                frame.Plot(img, x, y, frame.Red(pal.outline), frame.Green(pal.outline), frame.Blue(pal.outline));
+                outlineCnt += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    stats.outlinePixels = outlineCnt;
+}
+
+pub fn Render(img: frame.Image, sc: scene.Scene, stats: RenderStats) {
+    let w = img.w;
+    let h = img.h;
+    let aspect = (w as float64) / (h as float64);
+    let tanHalf = Math.Tan(0.62 * 0.5);
+    let pal = PaletteFor(sc.palette);
+    stats.toonBands = pal.levels;
+    let eyeX = Math.Sin(sc.yaw) * 4.2;
+    let eyeY = 1.55;
+    let eyeZ = Math.Cos(sc.yaw) * 4.2;
+    let tx = 0.0; let ty = 0.62; let tz = 0.0;
+    var fx = tx - eyeX; var fy = ty - eyeY; var fz = tz - eyeZ;
+    let fl = Math.Sqrt(fx * fx + fy * fy + fz * fz);
+    fx = fx / fl; fy = fy / fl; fz = fz / fl;
+    var rx = -fz; var rz = fx;
+    let rl = Math.Sqrt(rx * rx + rz * rz);
+    if (rl > 0.000001) { rx = rx / rl; rz = rz / rl; }
+    let ux = 0.0 * fz - rz * fy;
+    let uy = rz * fx - rx * fz;
+    let uz = rx * fy - 0.0 * fx;
+    let floorMat = new scene.Material { name: "floor", r: 0.46, g: 0.5, b: 0.68, metallic: 0.0, roughness: 0.9, emissive: 0.0 };
+    let floorDark = new scene.Material { name: "floor_dark", r: 0.32, g: 0.35, b: 0.52, metallic: 0.0, roughness: 0.9, emissive: 0.0 };
+    var ids: List<int32> = List.New();
+    var idInit: int32 = 0;
+    while (idInit < w * h) { ids.Push(0); idInit += 1; }
+    var y: int64 = 0;
+    while (y < h) {
+        let ndcY = 1.0 - 2.0 * ((y as float64) + 0.5) / (h as float64);
+        var x: int64 = 0;
+        while (x < w) {
+            stats.pixels += 1;
+            let ndcX = 2.0 * ((x as float64) + 0.5) / (w as float64) - 1.0;
+            let sx = ndcX * aspect * tanHalf;
+            let sy = ndcY * tanHalf;
+            var dx = fx + rx * sx + ux * sy;
+            var dy = fy + 0.0 * sx + uy * sy;
+            var dz = fz + rz * sx + uz * sy;
+            let dl = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+            dx = dx / dl; dy = dy / dl; dz = dz / dl;
+            var tMin: float64 = 100000.0;
+            var hitKind: int32 = 0;
+            var hitIdx: int32 = -1;
+            var hx: float64 = 0.0; var hy: float64 = 0.0; var hz: float64 = 0.0;
+            if (dy < -0.0001) {
+                let t = (0.0 - eyeY) / dy;
+                if (t > 0.01 && t < tMin) {
+                    tMin = t;
+                    hitKind = 2;
+                    hx = eyeX + dx * t;
+                    hy = 0.0;
+                    hz = eyeZ + dz * t;
+                }
+            }
+            var si: int32 = 0;
+            while (si < sc.spheres.Len()) {
+                let s = sc.spheres.Get(si);
+                let ocx = eyeX - s.x; let ocy = eyeY - s.y; let ocz = eyeZ - s.z;
+                let b = ocx * dx + ocy * dy + ocz * dz;
+                let c = ocx * ocx + ocy * ocy + ocz * ocz - s.radius * s.radius;
+                let disc = b * b - c;
+                if (disc > 0.0) {
+                    let t = -b - Math.Sqrt(disc);
+                    if (t > 0.01 && t < tMin) {
+                        tMin = t;
+                        hitKind = 1;
+                        hitIdx = si;
+                        hx = eyeX + dx * t;
+                        hy = eyeY + dy * t;
+                        hz = eyeZ + dz * t;
+                    }
+                }
+                si += 1;
+            }
+            let pixIdx = (y * w + x) as int32;
+            if (hitKind == 0) {
+                let sky = SkyGradient(pal, dy);
+                // deterministic sparse stars in the upper sky
+                var col = sky;
+                let seed = ((x * 73856093 + y * 19349663) % 101);
+                if (seed == 0 && dy > 0.15) { col = pal.highlight; }
+                frame.Plot(img, x, y, frame.Red(col), frame.Green(col), frame.Blue(col));
+                ids.Set(pixIdx, 0);
+            } else {
+                stats.hits += 1;
+                if (hitKind == 1) { ids.Set(pixIdx, hitIdx + 2); } else { ids.Set(pixIdx, 1); }
+                var nx = 0.0; var ny = 1.0; var nz = 0.0;
+                var mat = floorMat;
+                if (hitKind == 1) {
+                    stats.sphereHits += 1;
+                    let s = sc.spheres.Get(hitIdx);
+                    nx = (hx - s.x) / s.radius;
+                    ny = (hy - s.y) / s.radius;
+                    nz = (hz - s.z) / s.radius;
+                    mat = s.mat;
+                } else {
+                    stats.floorHits += 1;
+                    if (Math.Sin(hx * 3.2) * Math.Sin(hz * 3.2) > 0.0) { mat = floorDark; }
+                }
+                let vx = 0.0 - dx; let vy = 0.0 - dy; let vz = 0.0 - dz;
+                let col = ShadeNpr(mat, nx, ny, nz, vx, vy, vz, sc, pal);
+                var zNorm = tMin * 0.05;
+                if (zNorm > 0.999) { zNorm = 0.999; }
+                // Depth is already nearest-hit selected analytically; write directly (PlotDepth rejects far floors at horizon).
+                let idx = (y * w + x) as int32;
+                img.depth.Set(idx, zNorm);
+                frame.Plot(img, x, y, frame.Red(col), frame.Green(col), frame.Blue(col));
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    OutlinePass(img, pal, stats, ids);
+}

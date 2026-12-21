@@ -1,0 +1,301 @@
+// BlackEngine-BattleNumber — floating combat text runtime (styles, spawn, merge, animation).
+// Pure deterministic simulation: integer milliseconds, no wall clock, no random source.
+import wjson;
+
+@Version("1")
+
+pub class Style {
+    Id: string;
+    Name: string;
+    Color: int64;          // 0xRRGGBB
+    OutlineColor: int64;   // 0xRRGGBB
+    FontSize: int64;       // 8..256
+    Scale: float64;        // 0.1..5
+    CritScale: float64;    // 0.1..5
+    RiseSpeed: float64;    // px/s initial upward speed
+    Gravity: float64;      // px/s^2 (positive pulls down)
+    DurationMs: int64;     // 1..600000
+    MergeWindowMs: int64;  // 0 disables merging
+    ShowPlus: bool;
+}
+
+pub class Popup {
+    Id: int32;
+    StyleId: string;
+    UnitUid: int64;
+    Layer: int32;
+    Value: int64;
+    Display: string;
+    X: float64;
+    Y: float64;
+    Vx: float64;
+    Vy: float64;
+    Gravity: float64;
+    AgeMs: int64;
+    DurationMs: int64;
+    BaseScale: float64;
+    Scale: float64;
+    Critical: bool;
+    Combo: int32;
+    Custom: bool;
+    Alive: bool;
+}
+
+pub class Box {
+    Styles: List<Style>;
+    Popups: List<Popup>;
+    NextId: int32;
+    NowMs: int64;
+    SpawnedTotal: int64;
+    MergedTotal: int64;
+    ExpiredTotal: int64;
+    Events: List<string>;
+    LastError: string;
+}
+
+pub fn New() -> Box {
+    return new Box { Styles: List.New(), Popups: List.New(), NextId: 1, NowMs: 0, SpawnedTotal: 0, MergedTotal: 0, ExpiredTotal: 0, Events: List.New(), LastError: "" };
+}
+
+pub fn MakeStyle(id: string, name: string, color: int64, outlineColor: int64, fontSize: int64) -> Style {
+    return new Style { Id: id, Name: name, Color: color, OutlineColor: outlineColor, FontSize: fontSize, Scale: 1.0, CritScale: 1.5, RiseSpeed: 90.0, Gravity: 140.0, DurationMs: 900, MergeWindowMs: 0, ShowPlus: false };
+}
+
+fn ValidColor(c: int64) -> bool { return c >= 0 && c <= 16777215; }
+
+fn FindStyleIndex(b: Box, id: string) -> int32 {
+    var i: int32 = 0;
+    while (i < b.Styles.Len()) {
+        if (b.Styles.Get(i).Id == id) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn ValidStyle(s: Style) -> bool {
+    if (s.Id == "" || s.Name == "") { return false; }
+    if (!ValidColor(s.Color) || !ValidColor(s.OutlineColor)) { return false; }
+    if (s.FontSize < 8 || s.FontSize > 256) { return false; }
+    if (s.Scale < 0.1 || s.Scale > 5.0) { return false; }
+    if (s.CritScale < 0.1 || s.CritScale > 5.0) { return false; }
+    if (s.RiseSpeed < 0.0 || s.RiseSpeed > 2000.0) { return false; }
+    if (s.Gravity < -2000.0 || s.Gravity > 2000.0) { return false; }
+    if (s.DurationMs < 1 || s.DurationMs > 600000) { return false; }
+    if (s.MergeWindowMs < 0 || s.MergeWindowMs > 60000) { return false; }
+    return true;
+}
+
+pub fn AddStyle(b: Box, s: Style) -> bool {
+    b.LastError = "";
+    if (!ValidStyle(s)) { b.LastError = "bad_style"; return false; }
+    if (FindStyleIndex(b, s.Id) >= 0) { b.LastError = "duplicate_style"; return false; }
+    b.Styles.Push(s);
+    return true;
+}
+
+pub fn FindStyle(b: Box, id: string) -> Style {
+    let idx: int32 = FindStyleIndex(b, id);
+    if (idx < 0) { return MakeStyle("", "", 0, 0, 8); }
+    return b.Styles.Get(idx);
+}
+
+pub fn HasStyle(b: Box, id: string) -> bool { return FindStyleIndex(b, id) >= 0; }
+
+pub fn FormatValue(v: int64, showPlus: bool) -> string {
+    if (v > 0 && showPlus) { return "+" + ToString(v); }
+    return ToString(v);
+}
+
+fn PopupIndex(b: Box, id: int32) -> int32 {
+    var i: int32 = 0;
+    while (i < b.Popups.Len()) {
+        if (b.Popups.Get(i).Id == id) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn FindMergeIndex(b: Box, styleId: string, unitUid: int64, layer: int32, windowMs: int64) -> int32 {
+    if (windowMs <= 0 || unitUid == 0) { return -1; }
+    var i: int32 = 0;
+    while (i < b.Popups.Len()) {
+        let p = b.Popups.Get(i);
+        if (p.Alive && !p.Custom && p.StyleId == styleId && p.UnitUid == unitUid && p.Layer == layer && p.AgeMs <= windowMs) {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn Spawn(b: Box, styleId: string, value: int64, x: float64, y: float64, critical: bool, unitUid: int64, layer: int32) -> int32 {
+    b.LastError = "";
+    let si: int32 = FindStyleIndex(b, styleId);
+    if (si < 0) { b.LastError = "unknown_style"; return 0; }
+    let st = b.Styles.Get(si);
+    let mi: int32 = FindMergeIndex(b, styleId, unitUid, layer, st.MergeWindowMs);
+    if (mi >= 0) {
+        let p = b.Popups.Get(mi);
+        p.Value += value;
+        p.Display = FormatValue(p.Value, st.ShowPlus);
+        if (critical && !p.Critical) {
+            p.Critical = true;
+            p.Scale = p.BaseScale * st.CritScale;
+        }
+        p.Combo += 1;
+        p.AgeMs = 0;
+        p.Alive = true;
+        b.MergedTotal += 1;
+        b.Events.Push("merge:" + ToString(p.Id) + ":" + ToString(p.Value) + ":" + ToString(p.Combo));
+        return p.Id;
+    }
+    let id: int32 = b.NextId;
+    b.NextId += 1;
+    let base: float64 = st.Scale;
+    var scale: float64 = base;
+    if (critical) { scale = base * st.CritScale; }
+    b.Popups.Push(new Popup {
+        Id: id, StyleId: styleId, UnitUid: unitUid, Layer: layer, Value: value,
+        Display: FormatValue(value, st.ShowPlus), X: x, Y: y, Vx: 0.0, Vy: 0.0 - st.RiseSpeed,
+        Gravity: st.Gravity, AgeMs: 0, DurationMs: st.DurationMs, BaseScale: base, Scale: scale,
+        Critical: critical, Combo: 1, Custom: false, Alive: true
+    });
+    b.SpawnedTotal += 1;
+    b.Events.Push("spawn:" + ToString(id) + ":" + styleId + ":" + ToString(value));
+    return id;
+}
+
+pub fn SpawnText(b: Box, styleId: string, text: string, x: float64, y: float64, critical: bool, unitUid: int64, layer: int32) -> int32 {
+    b.LastError = "";
+    if (text == "" || text.Len() > 32) { b.LastError = "bad_text"; return 0; }
+    let si: int32 = FindStyleIndex(b, styleId);
+    if (si < 0) { b.LastError = "unknown_style"; return 0; }
+    let st = b.Styles.Get(si);
+    let id: int32 = b.NextId;
+    b.NextId += 1;
+    let base: float64 = st.Scale;
+    var scale: float64 = base;
+    if (critical) { scale = base * st.CritScale; }
+    b.Popups.Push(new Popup {
+        Id: id, StyleId: styleId, UnitUid: unitUid, Layer: layer, Value: 0,
+        Display: text, X: x, Y: y, Vx: 0.0, Vy: 0.0 - st.RiseSpeed,
+        Gravity: st.Gravity, AgeMs: 0, DurationMs: st.DurationMs, BaseScale: base, Scale: scale,
+        Critical: critical, Combo: 1, Custom: true, Alive: true
+    });
+    b.SpawnedTotal += 1;
+    b.Events.Push("spawn:" + ToString(id) + ":" + styleId + ":text");
+    return id;
+}
+
+pub fn Find(b: Box, id: int32) -> Popup {
+    let idx: int32 = PopupIndex(b, id);
+    if (idx < 0) {
+        return new Popup { Id: 0, StyleId: "", UnitUid: 0, Layer: 0, Value: 0, Display: "", X: 0.0, Y: 0.0, Vx: 0.0, Vy: 0.0, Gravity: 0.0, AgeMs: 0, DurationMs: 1, BaseScale: 1.0, Scale: 1.0, Critical: false, Combo: 0, Custom: false, Alive: false };
+    }
+    return b.Popups.Get(idx);
+}
+
+pub fn ActiveCount(b: Box) -> int32 { return b.Popups.Len(); }
+
+pub fn Progress(p: Popup) -> float64 {
+    if (p.DurationMs <= 0) { return 1.0; }
+    let t = (p.AgeMs as float64) / (p.DurationMs as float64);
+    if (t < 0.0) { return 0.0; }
+    if (t > 1.0) { return 1.0; }
+    return t;
+}
+
+// Scale pop: 0.7 -> 1.2 overshoot in first 120ms, settle to 1.0 by 260ms.
+pub fn ScaleAt(p: Popup) -> float64 {
+    var f: float64 = 1.0;
+    if (p.AgeMs < 120) {
+        f = 0.7 + 0.5 * ((p.AgeMs as float64) / 120.0);
+    } else if (p.AgeMs < 260) {
+        f = 1.2 - 0.2 * (((p.AgeMs - 120) as float64) / 140.0);
+    }
+    return p.Scale * f;
+}
+
+// Fade in during first 80ms, hold, then fade out over the last 30%.
+pub fn AlphaAt(p: Popup) -> float64 {
+    var a: float64 = 1.0;
+    if (p.AgeMs < 80) {
+        a = 0.6 + 0.4 * ((p.AgeMs as float64) / 80.0);
+    } else {
+        let t = Progress(p);
+        if (t > 0.7) {
+            a = 1.0 - (t - 0.7) / 0.3;
+        }
+    }
+    if (a < 0.0) { return 0.0; }
+    if (a > 1.0) { return 1.0; }
+    return a;
+}
+
+pub fn Update(b: Box, dtMs: int64) -> int32 {
+    b.LastError = "";
+    var dt = dtMs;
+    if (dt < 0) { dt = 0; }
+    b.NowMs += dt;
+    let sec = (dt as float64) / 1000.0;
+    var expired: int32 = 0;
+    var i: int32 = b.Popups.Len() - 1;
+    while (i >= 0) {
+        let p = b.Popups.Get(i);
+        p.AgeMs += dt;
+        p.X += p.Vx * sec;
+        p.Y += p.Vy * sec;
+        p.Vy += p.Gravity * sec;
+        if (p.AgeMs >= p.DurationMs) {
+            p.Alive = false;
+            b.Popups.Remove(i);
+            b.ExpiredTotal += 1;
+            expired += 1;
+            b.Events.Push("expire:" + ToString(p.Id));
+        }
+        i -= 1;
+    }
+    return expired;
+}
+
+pub fn Clear(b: Box) -> int32 {
+    b.LastError = "";
+    let n: int32 = b.Popups.Len();
+    b.Popups = List.New();
+    if (n > 0) { b.Events.Push("clear:" + ToString(n)); }
+    return n;
+}
+
+pub fn DrainEvents(b: Box) -> List<string> {
+    let out: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < b.Events.Len()) { out.Push(b.Events.Get(i)); i += 1; }
+    b.Events = List.New();
+    return out;
+}
+
+pub fn LoadConfig(b: Box, json: string) -> bool {
+    b.LastError = "";
+    let d = wjson.Parse(json);
+    if (!d.Ok) { b.LastError = "invalid_json"; return false; }
+    if (wjson.KindOf(d.Root) != "object") { b.LastError = "not_object"; return false; }
+    let arr = wjson.Get(d.Root, "styles");
+    if (wjson.KindOf(arr) != "array" || wjson.Len(arr) <= 0) { b.LastError = "missing_styles"; return false; }
+    var i: int32 = 0;
+    while (i < wjson.Len(arr)) {
+        let sj = wjson.At(arr, i);
+        let id: string = wjson.AsString(wjson.Get(sj, "id"));
+        let name: string = wjson.AsString(wjson.Get(sj, "name"));
+        let st = MakeStyle(id, name, wjson.AsInt(wjson.Get(sj, "color")), wjson.AsInt(wjson.Get(sj, "outline")), wjson.AsInt(wjson.Get(sj, "fontSize")));
+        if (wjson.HasKey(sj, "scalePermille")) { st.Scale = (wjson.AsInt(wjson.Get(sj, "scalePermille")) as float64) / 1000.0; }
+        if (wjson.HasKey(sj, "critScalePermille")) { st.CritScale = (wjson.AsInt(wjson.Get(sj, "critScalePermille")) as float64) / 1000.0; }
+        if (wjson.HasKey(sj, "riseSpeed")) { st.RiseSpeed = wjson.AsInt(wjson.Get(sj, "riseSpeed")) as float64; }
+        if (wjson.HasKey(sj, "gravity")) { st.Gravity = wjson.AsInt(wjson.Get(sj, "gravity")) as float64; }
+        if (wjson.HasKey(sj, "durationMs")) { st.DurationMs = wjson.AsInt(wjson.Get(sj, "durationMs")); }
+        if (wjson.HasKey(sj, "mergeWindowMs")) { st.MergeWindowMs = wjson.AsInt(wjson.Get(sj, "mergeWindowMs")); }
+        if (wjson.HasKey(sj, "showPlus")) { st.ShowPlus = wjson.AsBool(wjson.Get(sj, "showPlus")); }
+        if (!AddStyle(b, st)) { return false; }
+        i += 1;
+    }
+    return true;
+}

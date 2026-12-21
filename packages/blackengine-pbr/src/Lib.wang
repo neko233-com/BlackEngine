@@ -1,0 +1,317 @@
+// BlackEngine-PBR — deterministic metallic-roughness Cook-Torrance shading math.
+// Pure computation: no filesystem, no wall clock, no globals. Linear RGB in, linear RGB out.
+import wjson;
+
+@Version("1")
+
+let PI: float64 = 3.141592653589793;
+
+pub class Vec3 { X: float64; Y: float64; Z: float64; }
+pub class Rgb { R: float64; G: float64; B: float64; }
+
+pub class Material {
+    Id: string;
+    Name: string;
+    BaseColor: Rgb;        // linear RGB, 0..1
+    Metallic: float64;     // 0..1
+    Roughness: float64;    // 0.04..1
+    Reflectance: float64;  // 0..1, dielectric F0 = 0.16 * reflectance^2 (stored explicitly here)
+    Emissive: Rgb;         // linear RGB
+    EmissiveStrength: float64;
+    Alpha: float64;        // 0..1
+    NormalStrength: float64;
+}
+
+pub class Light {
+    Direction: Vec3;       // surface-to-light direction (normalized inside shading)
+    Color: Rgb;
+    Intensity: float64;
+}
+
+pub class Box {
+    Materials: List<Material>;
+    LastError: string;
+}
+
+pub fn V3(x: float64, y: float64, z: float64) -> Vec3 { return new Vec3 { X: x, Y: y, Z: z }; }
+pub fn RgbOf(r: float64, g: float64, b: float64) -> Rgb { return new Rgb { R: r, G: g, B: b }; }
+
+pub fn V3Add(a: Vec3, b: Vec3) -> Vec3 { return V3(a.X + b.X, a.Y + b.Y, a.Z + b.Z); }
+pub fn V3Sub(a: Vec3, b: Vec3) -> Vec3 { return V3(a.X - b.X, a.Y - b.Y, a.Z - b.Z); }
+pub fn V3Scale(a: Vec3, k: float64) -> Vec3 { return V3(a.X * k, a.Y * k, a.Z * k); }
+pub fn V3Dot(a: Vec3, b: Vec3) -> float64 { return a.X * b.X + a.Y * b.Y + a.Z * b.Z; }
+pub fn V3Cross(a: Vec3, b: Vec3) -> Vec3 {
+    return V3(a.Y * b.Z - a.Z * b.Y, a.Z * b.X - a.X * b.Z, a.X * b.Y - a.Y * b.X);
+}
+pub fn V3Len(a: Vec3) -> float64 { return Math.Sqrt(V3Dot(a, a)); }
+pub fn V3Norm(a: Vec3) -> Vec3 {
+    let l = V3Len(a);
+    if (l < 0.0000001) { return V3(0.0, 0.0, 0.0); }
+    return V3Scale(a, 1.0 / l);
+}
+
+pub fn RgbAdd(a: Rgb, b: Rgb) -> Rgb { return RgbOf(a.R + b.R, a.G + b.G, a.B + b.B); }
+pub fn RgbScale(a: Rgb, k: float64) -> Rgb { return RgbOf(a.R * k, a.G * k, a.B * k); }
+pub fn RgbMul(a: Rgb, b: Rgb) -> Rgb { return RgbOf(a.R * b.R, a.G * b.G, a.B * b.B); }
+pub fn RgbLerp(a: Rgb, b: Rgb, t: float64) -> Rgb {
+    return RgbOf(a.R + (b.R - a.R) * t, a.G + (b.G - a.G) * t, a.B + (b.B - a.B) * t);
+}
+pub fn Luminance(c: Rgb) -> float64 { return 0.2126 * c.R + 0.7152 * c.G + 0.0722 * c.B; }
+
+pub fn Clampf(v: float64, lo: float64, hi: float64) -> float64 {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+fn Clamp01(v: float64) -> float64 { return Clampf(v, 0.0, 1.0); }
+
+pub fn New() -> Box {
+    return new Box { Materials: List.New(), LastError: "" };
+}
+
+fn BlankMaterial() -> Material {
+    return new Material { Id: "", Name: "", BaseColor: RgbOf(1.0, 1.0, 1.0), Metallic: 0.0, Roughness: 0.5, Reflectance: 0.5, Emissive: RgbOf(0.0, 0.0, 0.0), EmissiveStrength: 0.0, Alpha: 1.0, NormalStrength: 1.0 };
+}
+
+pub fn MakeMaterial(id: string, name: string, base: Rgb, metallic: float64, roughness: float64) -> Material {
+    return new Material { Id: id, Name: name, BaseColor: base, Metallic: metallic, Roughness: roughness, Reflectance: 0.5, Emissive: RgbOf(0.0, 0.0, 0.0), EmissiveStrength: 0.0, Alpha: 1.0, NormalStrength: 1.0 };
+}
+
+fn ValidMaterial(m: Material) -> bool {
+    if (m.Id == "" || m.Name == "") { return false; }
+    if (m.BaseColor.R < 0.0 || m.BaseColor.R > 1.0 || m.BaseColor.G < 0.0 || m.BaseColor.G > 1.0 || m.BaseColor.B < 0.0 || m.BaseColor.B > 1.0) { return false; }
+    if (m.Metallic < 0.0 || m.Metallic > 1.0) { return false; }
+    if (m.Roughness < 0.04 || m.Roughness > 1.0) { return false; }
+    if (m.Reflectance < 0.0 || m.Reflectance > 1.0) { return false; }
+    if (m.Emissive.R < 0.0 || m.Emissive.G < 0.0 || m.Emissive.B < 0.0) { return false; }
+    if (m.EmissiveStrength < 0.0 || m.EmissiveStrength > 16.0) { return false; }
+    if (m.Alpha < 0.0 || m.Alpha > 1.0) { return false; }
+    if (m.NormalStrength < 0.0 || m.NormalStrength > 2.0) { return false; }
+    return true;
+}
+
+fn FindIndex(b: Box, id: string) -> int32 {
+    var i: int32 = 0;
+    while (i < b.Materials.Len()) {
+        if (b.Materials.Get(i).Id == id) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn AddMaterial(b: Box, m: Material) -> bool {
+    b.LastError = "";
+    if (!ValidMaterial(m)) { b.LastError = "bad_material"; return false; }
+    if (FindIndex(b, m.Id) >= 0) { b.LastError = "duplicate_material"; return false; }
+    b.Materials.Push(m);
+    return true;
+}
+
+pub fn FindMaterial(b: Box, id: string) -> Material {
+    let idx: int32 = FindIndex(b, id);
+    if (idx < 0) { return BlankMaterial(); }
+    return b.Materials.Get(idx);
+}
+
+pub fn HasMaterial(b: Box, id: string) -> bool { return FindIndex(b, id) >= 0; }
+
+// ---- BRDF terms ----
+
+pub fn FresnelSchlick(cosTheta: float64, f0: Rgb) -> Rgb {
+    let c = Clamp01(cosTheta);
+    let t = Math.Pow(1.0 - c, 5.0);
+    return RgbOf(f0.R + (1.0 - f0.R) * t, f0.G + (1.0 - f0.G) * t, f0.B + (1.0 - f0.B) * t);
+}
+
+// Trowbridge-Reitz GGX NDF.
+pub fn DistributionGGX(nDotH: float64, roughness: float64) -> float64 {
+    let n = Clamp01(nDotH);
+    let r = Clampf(roughness, 0.04, 1.0);
+    let a = r * r;
+    let a2 = a * a;
+    var d = n * n * (a2 - 1.0) + 1.0;
+    if (d < 0.000001) { d = 0.000001; }
+    return a2 / (PI * d * d);
+}
+
+pub fn GeometrySchlickGGX(nDotX: float64, roughness: float64) -> float64 {
+    let n = Clamp01(nDotX);
+    let r = Clampf(roughness, 0.04, 1.0);
+    let k = (r + 1.0) * (r + 1.0) / 8.0;
+    let den = n * (1.0 - k) + k;
+    if (den < 0.000001) { return 0.0; }
+    return n / den;
+}
+
+pub fn GeometrySmith(nDotV: float64, nDotL: float64, roughness: float64) -> float64 {
+    return GeometrySchlickGGX(nDotV, roughness) * GeometrySchlickGGX(nDotL, roughness);
+}
+
+// Dielectric F0 from reflectance (0..1); metallic materials use base colour as F0.
+pub fn DielectricF0(reflectance: float64) -> Rgb {
+    let f = 0.16 * reflectance * reflectance;
+    return RgbOf(f, f, f);
+}
+
+pub fn MaterialF0(m: Material) -> Rgb {
+    return RgbLerp(DielectricF0(m.Reflectance), m.BaseColor, m.Metallic);
+}
+
+// Cook-Torrance direct lighting for one light (Direction = surface-to-light).
+pub fn CookTorrance(m: Material, n: Vec3, v: Vec3, l: Vec3, lightColor: Rgb, intensity: float64) -> Rgb {
+    let N = V3Norm(n);
+    let V = V3Norm(v);
+    let L = V3Norm(l);
+    let nDotL = V3Dot(N, L);
+    let nDotV = V3Dot(N, V);
+    if (nDotL <= 0.0 || nDotV <= 0.0 || intensity <= 0.0) { return RgbOf(0.0, 0.0, 0.0); }
+    let H = V3Norm(V3Add(V, L));
+    let nDotH = Clamp01(V3Dot(N, H));
+    let vDotH = Clamp01(V3Dot(V, H));
+    let f0 = MaterialF0(m);
+    let F = FresnelSchlick(vDotH, f0);
+    let D = DistributionGGX(nDotH, m.Roughness);
+    let G = GeometrySmith(nDotV, nDotL, m.Roughness);
+    var den = 4.0 * nDotV * nDotL;
+    if (den < 0.000001) { den = 0.000001; }
+    let spec = RgbOf(D * G * F.R / den, D * G * F.G / den, D * G * F.B / den);
+    let kd = 1.0 - m.Metallic;
+    let diff = RgbOf(kd * (1.0 - F.R) * m.BaseColor.R / PI, kd * (1.0 - F.G) * m.BaseColor.G / PI, kd * (1.0 - F.B) * m.BaseColor.B / PI);
+    let radiance = RgbScale(lightColor, intensity * nDotL);
+    return RgbMul(RgbAdd(diff, spec), radiance);
+}
+
+pub fn DirectLight(m: Material, n: Vec3, v: Vec3, light: Light) -> Rgb {
+    return CookTorrance(m, n, v, light.Direction, light.Color, light.Intensity);
+}
+
+// Sum direct lights + simple ambient term + emissive. Output is linear HDR.
+pub fn Shade(m: Material, n: Vec3, v: Vec3, lights: List<Light>, ambient: Rgb, ambientIntensity: float64) -> Rgb {
+    var sum = RgbOf(0.0, 0.0, 0.0);
+    var i: int32 = 0;
+    while (i < lights.Len()) {
+        let l = lights.Get(i);
+        sum = RgbAdd(sum, CookTorrance(m, n, v, l.Direction, l.Color, l.Intensity));
+        i += 1;
+    }
+    let ambBase = RgbScale(RgbMul(m.BaseColor, ambient), ambientIntensity * (1.0 - m.Metallic * 0.7));
+    let f0 = MaterialF0(m);
+    let ambSpec = RgbScale(RgbMul(f0, ambient), ambientIntensity * m.Metallic * (1.0 - m.Roughness * 0.5));
+    sum = RgbAdd(sum, ambBase);
+    sum = RgbAdd(sum, ambSpec);
+    if (m.EmissiveStrength > 0.0) {
+        sum = RgbAdd(sum, RgbScale(m.Emissive, m.EmissiveStrength));
+    }
+    return sum;
+}
+
+// ---- Tone mapping & colour space ----
+
+pub fn ApplyExposure(c: Rgb, exposure: float64) -> Rgb {
+    let e = Clampf(exposure, 0.0, 64.0);
+    return RgbScale(c, e);
+}
+
+fn AcesChannel(xIn: float64) -> float64 {
+    let x = Clampf(xIn, 0.0, 64.0);
+    let num = x * (2.51 * x + 0.03);
+    var den = x * (2.43 * x + 0.59) + 0.14;
+    if (den < 0.000001) { den = 0.000001; }
+    return Clamp01(num / den);
+}
+
+pub fn TonemapAces(c: Rgb, exposure: float64) -> Rgb {
+    let e = ApplyExposure(c, exposure);
+    return RgbOf(AcesChannel(e.R), AcesChannel(e.G), AcesChannel(e.B));
+}
+
+pub fn TonemapReinhard(c: Rgb, exposure: float64) -> Rgb {
+    let e = ApplyExposure(c, exposure);
+    return RgbOf(Clamp01(e.R / (1.0 + e.R)), Clamp01(e.G / (1.0 + e.G)), Clamp01(e.B / (1.0 + e.B)));
+}
+
+pub fn LinearToSrgbChannel(c: float64) -> float64 {
+    let x = Clamp01(c);
+    if (x <= 0.0031308) { return 12.92 * x; }
+    return 1.055 * Math.Pow(x, 1.0 / 2.4) - 0.055;
+}
+
+pub fn SrgbToLinearChannel(c: float64) -> float64 {
+    let x = Clamp01(c);
+    if (x <= 0.04045) { return x / 12.92; }
+    return Math.Pow((x + 0.055) / 1.055, 2.4);
+}
+
+fn ByteOf(c: float64) -> int64 {
+    let v = (Clamp01(c) * 255.0 + 0.5) as int64;
+    if (v < 0) { return 0; }
+    if (v > 255) { return 255; }
+    return v;
+}
+
+fn PackRgb(r: int64, g: int64, b: int64) -> int64 { return r * 65536 + g * 256 + b; }
+
+pub fn ToSrgb8(c: Rgb) -> int64 {
+    return PackRgb(ByteOf(LinearToSrgbChannel(c.R)), ByteOf(LinearToSrgbChannel(c.G)), ByteOf(LinearToSrgbChannel(c.B)));
+}
+
+pub fn TonemapToRgb8(c: Rgb, exposure: float64) -> int64 {
+    return ToSrgb8(TonemapAces(c, exposure));
+}
+
+pub fn UnpackR(rgb8: int64) -> float64 { return ((rgb8 / 65536) % 256) as float64 / 255.0; }
+pub fn UnpackG(rgb8: int64) -> float64 { return ((rgb8 / 256) % 256) as float64 / 255.0; }
+pub fn UnpackB(rgb8: int64) -> float64 { return (rgb8 % 256) as float64 / 255.0; }
+
+// ---- JSON presets ----
+// Colours are 0..255 sRGB bytes converted to linear; factors are per-mille integers.
+pub fn LoadConfig(b: Box, json: string) -> bool {
+    b.LastError = "";
+    let d = wjson.Parse(json);
+    if (!d.Ok) { b.LastError = "invalid_json"; return false; }
+    if (wjson.KindOf(d.Root) != "object") { b.LastError = "not_object"; return false; }
+    let arr = wjson.Get(d.Root, "materials");
+    if (wjson.KindOf(arr) != "array" || wjson.Len(arr) <= 0) { b.LastError = "missing_materials"; return false; }
+    var i: int32 = 0;
+    while (i < wjson.Len(arr)) {
+        let mj = wjson.At(arr, i);
+        let id: string = wjson.AsString(wjson.Get(mj, "id"));
+        let name: string = wjson.AsString(wjson.Get(mj, "name"));
+        let bc = wjson.Get(mj, "baseColor");
+        if (id == "" || name == "" || wjson.KindOf(bc) != "array" || wjson.Len(bc) != 3) { b.LastError = "bad_material"; return false; }
+        let r8 = wjson.AsInt(wjson.At(bc, 0));
+        let g8 = wjson.AsInt(wjson.At(bc, 1));
+        let b8 = wjson.AsInt(wjson.At(bc, 2));
+        if (r8 < 0 || r8 > 255 || g8 < 0 || g8 > 255 || b8 < 0 || b8 > 255) { b.LastError = "bad_material"; return false; }
+        var metallic: int64 = wjson.AsInt(wjson.Get(mj, "metallicPermille"));
+        var roughness: int64 = wjson.AsInt(wjson.Get(mj, "roughnessPermille"));
+        var reflectance: int64 = 500;
+        if (wjson.HasKey(mj, "reflectancePermille")) { reflectance = wjson.AsInt(wjson.Get(mj, "reflectancePermille")); }
+        var alpha: int64 = 1000;
+        if (wjson.HasKey(mj, "alphaPermille")) { alpha = wjson.AsInt(wjson.Get(mj, "alphaPermille")); }
+        var normal: int64 = 1000;
+        if (wjson.HasKey(mj, "normalStrengthPermille")) { normal = wjson.AsInt(wjson.Get(mj, "normalStrengthPermille")); }
+        var emissiveStrength: int64 = 0;
+        if (wjson.HasKey(mj, "emissiveStrengthPermille")) { emissiveStrength = wjson.AsInt(wjson.Get(mj, "emissiveStrengthPermille")); }
+        var er: int64 = 0; var eg: int64 = 0; var eb: int64 = 0;
+        let em = wjson.Get(mj, "emissive");
+        if (wjson.KindOf(em) == "array" && wjson.Len(em) == 3) {
+            er = wjson.AsInt(wjson.At(em, 0)); eg = wjson.AsInt(wjson.At(em, 1)); eb = wjson.AsInt(wjson.At(em, 2));
+            if (er < 0 || er > 255 || eg < 0 || eg > 255 || eb < 0 || eb > 255) { b.LastError = "bad_material"; return false; }
+        }
+        let m = new Material {
+            Id: id, Name: name,
+            BaseColor: RgbOf(SrgbToLinearChannel(r8 as float64 / 255.0), SrgbToLinearChannel(g8 as float64 / 255.0), SrgbToLinearChannel(b8 as float64 / 255.0)),
+            Metallic: metallic as float64 / 1000.0,
+            Roughness: roughness as float64 / 1000.0,
+            Reflectance: reflectance as float64 / 1000.0,
+            Emissive: RgbOf(SrgbToLinearChannel(er as float64 / 255.0), SrgbToLinearChannel(eg as float64 / 255.0), SrgbToLinearChannel(eb as float64 / 255.0)),
+            EmissiveStrength: emissiveStrength as float64 / 1000.0,
+            Alpha: alpha as float64 / 1000.0,
+            NormalStrength: normal as float64 / 1000.0
+        };
+        if (!AddMaterial(b, m)) { return false; }
+        i += 1;
+    }
+    return true;
+}
