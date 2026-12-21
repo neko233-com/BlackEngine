@@ -99,7 +99,7 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 | `packages/hrouter-wang` | 第三方 | v0.2.0 `3d8942d` | Gin 风格路由：`:param`、`*wildcard`、`Group`、中间件链、`Lookup`/`NoRoute` |
 | `packages/wang-grpc` | 二方 | v0.2.0 `86161d2` | gRPC 帧编解码、MethodPath、17 个状态码与重试/HTTP 映射（依赖 wang-bytes） |
 | `packages/wwise-wang` | 第三方 | v0.2.0 `eb82b20` | WEM RIFF/RIFX 头解析、BNK 块枚举、FNV-1 32 位 short ID（依赖 wang-bytes） |
-| `packages/wang-office` | 二方 | v0.5.0 `d6141b8` | DOCX/XLSX/PPTX 文本提取、XLSX 公式源码定位、OOXML 媒体提取与 DEFLATE/ZIP64 包生成 |
+| `packages/wang-office` | 二方 | v0.5.1 `5a82583` | DOCX/XLSX/PPTX 文本提取、XLSX 公式源码定位、OOXML 媒体提取与 DEFLATE/ZIP64 包生成 |
 | `packages/wang-ocr` | 二方 | v0.2.0 `967b8e3` | 灰度、Otsu/Threshold、4 连通域外接框、阅读序排序（依赖 wang-bytes） |
 | `packages/wang-av` | 二方 | v0.2.0 `95ce5a9` | PCM16 WAV 编解码头、单声道重采样、MP4 box 枚举与 mvhd 时长（依赖 wang-bytes） |
 
@@ -114,7 +114,7 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 
 ## 压缩与标准 OOXML（2026-12-21）
 
-当前版本：`wang-deflate` v0.2.0 `b67ec77`、`wang-archive` v0.5.0 `bccfe61`、`wang-office` v0.5.0 `d6141b8`。
+当前版本：`wang-deflate` v0.2.0 `b67ec77`、`wang-archive` v0.5.0 `bccfe61`、`wang-office` v0.5.1 `5a82583`。
 
 - `wang-deflate`：解压支持 stored/fixed-Huffman/dynamic-Huffman block、LZ77 重叠复制、zlib Adler-32、gzip CRC32/ISIZE 与可选 header 字段跳过；压缩使用确定性 greedy LZ77 + fixed-Huffman，并提供 zlib/gzip 打包。
 - `wang-archive`：EOCD/ZIP64 locator/ZIP64 EOCD + central directory extra 解析，支持 method 0/8 读取、CRC32 与长度校验；`AddStored`/`AddDeflated`/`Build` 支持 ZIP/ZIP64 写入与经典阈值自动升级；`ParseWithPassword` 支持传统 ZipCrypto 解密和口令校验，AES 加密、加密写出和未知压缩方法仍显式拒绝。
