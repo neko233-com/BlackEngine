@@ -10,6 +10,10 @@ BlackEngine 所有平台统一使用 **hybrid AOT + wanglib 解释**：宿主/�
 | `douyin-minigame` | `douyin`、`douyinMiniGame`、`toutiao` | `platforms/douyin-minigame/SKILL.md` | `hybrid-aot+wanglib` |
 | `ios` | `ios`、`iphone` | `platforms/ios/SKILL.md` | `hybrid-aot+wanglib` |
 | `android` | `android`、`apk` | `platforms/android/SKILL.md` | `hybrid-aot+wanglib` |
+| `windows` | `windows`、`win32`、`d3d12`、`dx12` | `platforms/windows/SKILL.md` | `hybrid-aot+wanglib` |
+| `web` | `web`、`webgpu`、`webgl2`、`browser` | `platforms/web/SKILL.md` | `hybrid-aot+wanglib` |
+| `linux` | `linux`、`x11`、`wayland`、`vulkan` | `platforms/linux/SKILL.md` | `hybrid-aot+wanglib` |
+| `macos` | `macos`、`mac`、`darwin`、`metal` | `platforms/macos/SKILL.md` | `hybrid-aot+wanglib` |
 
 模块元数据在 `platforms/<id>/module.json`，包含 `runtime`、`callbacks`、`aliases` 与 `skill`。导出对应平台时自动激活对应模块及其技能；iOS 模拟器验收使用 `.app`，不是 `.ipa`。
 

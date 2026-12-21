@@ -373,6 +373,7 @@ try {
     if ($Bundle -and $pinnedGroup) { $feed.AssetGroup = $pinnedGroup }
     switch ($Target) {
         'windows' {
+            & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform windows -Materialize | Out-Null
             & $graphics.Entry -Entry $entry -OutDir $dest -VerifyInstall:$VerifyInstall -Scene $Scene -GraphRgb $graphRgb -GraphicsBackend $graphics.Id @asset
             if ($WatchCode) {
                 $sessionInfo=[ordered]@{schema=$snapshot.Schema;digest=$snapshot.Digest;applicationId=$identity.applicationId
@@ -402,7 +403,7 @@ try {
                 & "$PSScriptRoot/android/verify-mumu.ps1" -Apk "$dest/blackengine-game.apk" -AllowStatic:$mayBeStill -Game:([bool]$Project) -Sprites:$sprites @androidIdentity
             }
         }
-        'web' { & "$PSScriptRoot/pack-web.ps1" -Entry $entry -OutDir $dest @feed @asset }
+        'web' { & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform web -Materialize | Out-Null; & "$PSScriptRoot/pack-web.ps1" -Entry $entry -OutDir $dest @feed @asset }
         'ios' { & "$PSScriptRoot/pack-ios.ps1" -Entry $entry -OutFile "$dest/BlackEngine-iOS.zip" @feed @asset }
     }
 } finally {
