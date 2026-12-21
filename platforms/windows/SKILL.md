@@ -9,3 +9,4 @@ description: BlackEngine Windows 平台模块内置技能；平台模块激活�
 - 渲染后端：D3D12（默认）、WGL/GL 兼容路径；输入、音频、热更新资源按模块能力声明。
 - 生命周期：`register -> load -> resolveSkill -> activate -> ready`，停用触发 `deactivate`。
 - 项目覆盖：`platform-skills/windows/SKILL.md` 或 `platformSkillOverrides.windows`；模块开关：`platformModules.windows`。
+- 触摸/指针输入：Win32 `WM_POINTER` / `WM_TOUCH` 或鼠标指针消息统一喂入 `packages/touch-framework`；手势与摇杆状态机不在宿主侧重复实现。

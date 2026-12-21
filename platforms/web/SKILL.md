@@ -9,3 +9,4 @@ description: BlackEngine Web 平台模块内置技能；平台模块激活时自
 - 导出：`tools/player.ps1 web -Project <dir>` / `tools/pack-web.ps1`；当前旧 Wasm 链路待迁移 `wang-embed` wasm 宿主，迁移前入口显式报 retired。
 - 生命周期：`register -> load -> resolveSkill -> activate -> ready`，停用触发 `deactivate`。
 - 项目覆盖：`platform-skills/web/SKILL.md` 或 `platformSkillOverrides.web`；模块开关：`platformModules.web`。
+- 触摸/指针输入：浏览器 Pointer Events 统一喂入 `packages/touch-framework`；手势与摇杆状态机不在 JS 宿主侧重复实现。

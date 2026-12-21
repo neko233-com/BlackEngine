@@ -9,3 +9,4 @@ description: BlackEngine Android 平台模块内置技能；平台模块激活�
 - 触摸、生命周期日志、AAB/APK 打包沿用平台模块能力声明。
 - 生命周期：`register -> load -> resolveSkill -> activate -> ready`，停用触发 `deactivate`。
 - 项目覆盖：`platform-skills/android/SKILL.md` 或 `platformSkillOverrides.android`；模块开关：`platformModules.android`。
+- 触摸输入：`MotionEvent` 触点坐标与 `eventTime` 统一喂入 `packages/touch-framework`；手势与摇杆状态机不在 Kotlin/JNI 侧重复实现。

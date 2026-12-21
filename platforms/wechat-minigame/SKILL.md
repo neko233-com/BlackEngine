@@ -10,3 +10,4 @@ description: BlackEngine 微信小游戏平台模块内置技能；平台模块�
 - 覆盖内置技能：在项目创建 `platform-skills/wechat-minigame/SKILL.md`，或在 `blackengine.project.json` 的 `platformSkillOverrides.wechat-minigame` 指定项目内路径。
 - 模块开关：`platformModules: { "wechat": true }`（也支持数组或 `wechatMiniGame` 别名）；显式 `false` 时不激活。
 - 导出验收以 `platform-modules.json` 与包内 `platform-skills/wechat-minigame/SKILL.md` 为准；宿主与 IDE 真机验证需另跑。
+- 触摸输入：`wx.onTouchStart/Move/End/Cancel` 统一喂入 `packages/touch-framework`（左上原点 + 毫秒时间戳）；不在小游戏宿主侧重复实现手势状态机。

@@ -12,6 +12,7 @@ BlackEngine 以纯源码 vendoring 方式接入 `github.com/neko233-com` 官方�
 | `packages/wang-obj` | v0.1.0 `063d15a` | Wavefront OBJ 解析（v/vt/vn/f、负索引、三角化、包围盒） | 待模型导入兜底 |
 | `packages/wang-gltf` | v0.3.0 `9fb5739` | glTF 2.0 / GLB 解析与 buffer 处理 | `src/tools/GltfInspect.wang`、`be asset gltf` |
 | `packages/wang-aseprite` | v0.3.0 `afe7753` | `.aseprite` 解析（帧/图层/cel/tag/palette/slice/tilemap）与 RGBA 合成 | `AsepriteImport`、编辑器 `.aseprite` 预览 |
+| `packages/touch-framework` | v0.1.0 `d4f8465` | 纯 Wang 确定性多点触控（Tap/Double Tap/Long Press/Swipe/Drag/Pinch/Rotate、固定/浮动摇杆、命中区域优先级） | 8 平台模块技能默认引用；VM/native 8/8 |
 
 ## LZ4 离线 CLI
 
@@ -39,7 +40,7 @@ pwsh -NoProfile -File tools/test-cross-linux.ps1
 pwsh -NoProfile -File tools/test-cross-windows.ps1
 ```
 
-实测（2026-12-20）：`wang-lz4` 5/5、`wang-protobuf` 5/5、`wang-crypto` 6/6、`wang-mongo` 2/2、`wang-tiled` 4/4、`wang-obj` 6/6，VM+native 全通过；根 `OfficialLibraries.test.wang` 8/8 VM+native。
+实测（2026-12-20）：`wang-lz4` 5/5、`wang-protobuf` 5/5、`wang-crypto` 6/6、`wang-mongo` 2/2、`wang-tiled` 4/4、`wang-obj` 6/6，VM+native 全通过；根 `OfficialLibraries.test.wang` 8/8 VM+native。触摸框架 `packages/touch-framework` 8/8 VM+native，根 `tests/TouchFrameworkPackage.test.wang` 1/1 VM+native。
 
 边界：`wang-mongo` 仅明文 OP_MSG，无 TLS/SCRAM；`wang-crypto` 无 AES-GCM/ChaCha20；`wang-protobuf` 不含 schema/descriptor 生成与浮点位转换；`wang-tiled` 支持 Tiled JSON（数组/CSV data）与 TMX XML 子集（csv/内联 tile/objectgroup 基础对象），不含 tileset/terrain/base64 deflate-zlib/chunked infinite/polygon；`wang-obj` 支持 OBJ/MTL 常用子集，不含贴图/bump/反射。LZ4 目前是离线工具与官方库能力，尚未接入 `.assetbundle` 流压缩（该路径当前由 JS 端 gzip/自定义容器负责）。
 

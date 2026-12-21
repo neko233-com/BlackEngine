@@ -9,3 +9,4 @@ description: BlackEngine iOS 平台模块内置技能；平台模块激活时自
 - Metal 渲染、CoreText HUD、GameController、安全区通过 `gameplay.layout` / `gameplay.texts()` 接入。
 - 生命周期：`register -> load -> resolveSkill -> activate -> ready`，停用触发 `deactivate`。
 - 项目覆盖：`platform-skills/ios/SKILL.md` 或 `platformSkillOverrides.ios`；模块开关：`platformModules.ios`。
+- 触摸输入：UIKit `touchesBegan/Moved/Ended/Cancelled` 统一喂入 `packages/touch-framework`（`UITouch.location(in:)` 已是左上原点，时间戳转毫秒）；手势与摇杆状态机不在 Swift 侧重复实现。

@@ -15,7 +15,18 @@ BlackEngine 所有平台统一使用 **hybrid AOT + wanglib 解释**：宿主/�
 | `linux` | `linux`、`x11`、`wayland`、`vulkan` | `platforms/linux/SKILL.md` | `hybrid-aot+wanglib` |
 | `macos` | `macos`、`mac`、`darwin`、`metal` | `platforms/macos/SKILL.md` | `hybrid-aot+wanglib` |
 
-模块元数据在 `platforms/<id>/module.json`，包含 `runtime`、`callbacks`、`aliases` 与 `skill`。导出对应平台时自动激活对应模块及其技能；iOS 模拟器验收使用 `.app`，不是 `.ipa`。
+模块元数据在 `platforms/<id>/module.json`，包含 `runtime`、`callbacks`、`aliases`、`capabilities` 与 `skill`。导出对应平台时自动激活对应模块及其技能；iOS 模拟器验收使用 `.app`，不是 `.ipa`。
+
+## 跨平台触摸/手势模块
+
+所有平台共用引擎包 `packages/touch-framework`（独立仓 `neko233-com/BlackEngine-TouchFramework`，纯 Wang），平台模块技能默认引用，不再在各平台宿主重复实现手势状态机。
+
+- **输入契约**：宿主只把原始触点转成 `Begin/Move/End/Cancel(id, x, y, pressure, timeMs)`；坐标左上原点、+x 向右、+y 向下，时间由调用方传入毫秒，保证 VM / native / 回放结果一致。
+- **能力**：Tap、Double Tap、Long Press、8 向 Swipe、Drag、Pinch、Rotate、固定/浮动虚拟摇杆。
+- **命中区域**：`HitArea` 按优先级命中，`exclusive` 独占区域抑制全局手势；虚拟摇杆按 `area` 过滤，支持多摇杆隔离。
+- **平台映射**：iOS `UITouch`、Android `MotionEvent`、微信/抖音 `onTouch*`、Windows `WM_POINTER`/`WM_TOUCH`、Web Pointer Events、Linux/macOS 宿主指针/触摸事件。
+- **模块声明**：8 个平台模块的 `capabilities` 均包含 `touch-framework`；iOS 另声明 `touch`。
+- **测试**：`wang test packages/touch-framework/tests/TouchFramework.test.wang` 与 `wang test --native ...` 为 8/8 通过；`tests/TouchFrameworkPackage.test.wang` 验证引擎内集成与平台模块激活兼容。
 
 ## 项目开关与技能覆盖
 

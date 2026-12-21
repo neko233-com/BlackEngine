@@ -9,3 +9,4 @@ description: BlackEngine macOS 平台模块内置技能；平台模块激活时�
 - 模拟器/构建主机验收与 iOS `.app` 区分；iOS 测试使用 `.app`，不使用 `.ipa`。
 - 生命周期：`register -> load -> resolveSkill -> activate -> ready`，停用触发 `deactivate`。
 - 项目覆盖：`platform-skills/macos/SKILL.md` 或 `platformSkillOverrides.macos`；模块开关：`platformModules.macos`。
+- 触摸/指针输入：宿主接入时把 AppKit 指针/触摸事件统一喂入 `packages/touch-framework`；手势与摇杆状态机不在宿主侧重复实现。

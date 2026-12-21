@@ -1,0 +1,745 @@
+// BlackEngine Touch Framework — deterministic multi-touch gesture engine.
+// Pure Wang: no host window, no wall clock, no threads, no hidden allocation.
+// Inspired by EasyTouch / Lean Touch / Unity EnhancedTouch, designed for the
+// same input model on iOS, Android, Windows, Web and mini-games.
+//
+// Coordinate space: caller-defined logical pixels, origin top-left, +x right,
+// +y down. Angles are degrees: 0 = right, 90 = down, -90 = up. Time is supplied
+// by the host in milliseconds; identical input streams always yield identical
+// gesture events.
+@Version("1")
+
+pub let PHASE_BEGAN: int32 = 0;
+pub let PHASE_MOVED: int32 = 1;
+pub let PHASE_STATIONARY: int32 = 2;
+pub let PHASE_ENDED: int32 = 3;
+pub let PHASE_CANCELED: int32 = 4;
+
+pub let DIR_NONE: string = "none";
+pub let DIR_UP: string = "up";
+pub let DIR_UP_RIGHT: string = "up-right";
+pub let DIR_RIGHT: string = "right";
+pub let DIR_DOWN_RIGHT: string = "down-right";
+pub let DIR_DOWN: string = "down";
+pub let DIR_DOWN_LEFT: string = "down-left";
+pub let DIR_LEFT: string = "left";
+pub let DIR_UP_LEFT: string = "up-left";
+
+let PI: float64 = 3.141592653589793;
+let RAD2DEG: float64 = 57.29577951308232;
+
+pub class Configuration {
+    tapMaxMove: float64;
+    tapMaxDuration: int64;
+    doubleTapMs: int64;
+    doubleTapMaxDistance: float64;
+    longPressMs: int64;
+    longPressMaxMove: float64;
+    swipeMinDistance: float64;
+    swipeMaxDuration: int64;
+    swipeMinVelocity: float64;
+    dragThreshold: float64;
+    rotateThresholdDeg: float64;
+    pinchThreshold: float64;
+    exclusiveBlocksMultiTouch: bool;
+    enabled: bool;
+}
+
+pub fn DefaultConfig() -> Configuration {
+    return new Configuration {
+        tapMaxMove: 12.0,
+        tapMaxDuration: 250,
+        doubleTapMs: 300,
+        doubleTapMaxDistance: 32.0,
+        longPressMs: 500,
+        longPressMaxMove: 16.0,
+        swipeMinDistance: 60.0,
+        swipeMaxDuration: 500,
+        swipeMinVelocity: 300.0,
+        dragThreshold: 8.0,
+        rotateThresholdDeg: 2.0,
+        pinchThreshold: 0.02,
+        exclusiveBlocksMultiTouch: true,
+        enabled: true
+    };
+}
+
+pub fn SetConfig(s: TouchSystem, c: Configuration) {
+    s.config = c;
+}
+
+pub class Finger {
+    id: int32;
+    x: float64;
+    y: float64;
+    prevX: float64;
+    prevY: float64;
+    dx: float64;
+    dy: float64;
+    vx: float64;
+    vy: float64;
+    startX: float64;
+    startY: float64;
+    pressure: float64;
+    phase: int32;
+    startMs: int64;
+    lastMs: int64;
+    ageMs: int64;
+    area: string;
+    exclusive: bool;
+    moved: bool;
+    dragStarted: bool;
+    longSent: bool;
+    pinchStarted: bool;
+}
+
+pub class GestureEvent {
+    kind: string;        // tap, doubleTap, longPress, swipe, dragBegin, drag, dragEnd,
+                         // pinchBegin, pinch, pinchEnd, rotate, touchDown, touchUp, touchCancel
+    id: int32;
+    x: float64;
+    y: float64;
+    startX: float64;
+    startY: float64;
+    dx: float64;
+    dy: float64;
+    distance: float64;
+    speed: float64;
+    angle: float64;
+    direction: string;
+    scale: float64;
+    scaleDelta: float64;
+    rotation: float64;
+    rotationDelta: float64;
+    tapCount: int32;
+    area: string;
+    timeMs: int64;
+}
+
+pub class HitArea {
+    id: string;
+    x: float64;
+    y: float64;
+    width: float64;
+    height: float64;
+    priority: int32;
+    enabled: bool;
+    exclusive: bool;
+    consumed: bool;
+}
+
+pub fn Area(id: string, x: float64, y: float64, width: float64, height: float64, priority: int32) -> HitArea {
+    return new HitArea { id:id, x:x, y:y, width:width, height:height, priority:priority,
+        enabled:true, exclusive:false, consumed:false };
+}
+
+pub fn AreaContains(a: HitArea, x: float64, y: float64) -> bool {
+    return a.enabled && !a.consumed && x >= a.x && y >= a.y && x <= a.x + a.width && y <= a.y + a.height;
+}
+
+pub interface Listener {
+    fn OnGesture(e: GestureEvent);
+    fn OnTouch(f: Finger);
+}
+
+pub class TouchSystem {
+    config: Configuration;
+    timeMs: int64;
+    fingers: List<Finger>;
+    events: List<GestureEvent>;
+    listeners: List<Listener>;
+    areas: List<HitArea>;
+    lastTapMs: int64;
+    lastTapX: float64;
+    lastTapY: float64;
+    lastTapCount: int32;
+    pairActive: bool;
+    pairA: int32;
+    pairB: int32;
+    pairStartDist: float64;
+    pairPrevDist: float64;
+    pairStartAngle: float64;
+    pairPrevAngle: float64;
+    pairScale: float64;
+    pairRotation: float64;
+    beganCount: int64;
+    endedCount: int64;
+}
+
+pub fn New(cfg: Configuration) -> TouchSystem {
+    return new TouchSystem {
+        config:cfg, timeMs:0, fingers:List.New(), events:List.New(), listeners:List.New(), areas:List.New(),
+        lastTapMs:-100000, lastTapX:0.0, lastTapY:0.0, lastTapCount:0,
+        pairActive:false, pairA:-1, pairB:-1,
+        pairStartDist:0.0, pairPrevDist:0.0, pairStartAngle:0.0, pairPrevAngle:0.0,
+        pairScale:1.0, pairRotation:0.0,
+        beganCount:0, endedCount:0
+    };
+}
+
+pub fn AddListener(s: TouchSystem, l: Listener) { s.listeners.Push(l); }
+pub fn AddArea(s: TouchSystem, a: HitArea) { s.areas.Push(a); }
+pub fn AreaById(s: TouchSystem, id: string) -> HitArea {
+    var i:int32 = 0;
+    while (i < s.areas.Len()) {
+        let a = s.areas.Get(i);
+        if (a.id == id) { return a; }
+        i += 1;
+    }
+    return new HitArea { id:"", x:0.0, y:0.0, width:0.0, height:0.0, priority:-2147483647, enabled:false, exclusive:false, consumed:false };
+}
+pub fn SetAreaEnabled(s: TouchSystem, id: string, on: bool) {
+    let a = AreaById(s, id);
+    if (a.id == id) { a.enabled = on; }
+}
+pub fn SetAreaConsumed(s: TouchSystem, id: string, on: bool) {
+    let a = AreaById(s, id);
+    if (a.id == id) { a.consumed = on; }
+}
+
+fn Dispatch(s: TouchSystem, e: GestureEvent) {
+    s.events.Push(e);
+    var i:int32 = 0;
+    while (i < s.listeners.Len()) {
+        s.listeners.Get(i).OnGesture(e);
+        i += 1;
+    }
+}
+
+fn DispatchTouch(s: TouchSystem, f: Finger) {
+    var i:int32 = 0;
+    while (i < s.listeners.Len()) {
+        s.listeners.Get(i).OnTouch(f);
+        i += 1;
+    }
+}
+
+fn EmptyEvent(kind: string, timeMs: int64) -> GestureEvent {
+    return new GestureEvent { kind:kind, id:-1, x:0.0, y:0.0, startX:0.0, startY:0.0,
+        dx:0.0, dy:0.0, distance:0.0, speed:0.0, angle:0.0, direction:DIR_NONE,
+        scale:1.0, scaleDelta:1.0, rotation:0.0, rotationDelta:0.0,
+        tapCount:0, area:"", timeMs:timeMs };
+}
+
+fn Copy(e: GestureEvent) -> GestureEvent {
+    return new GestureEvent { kind:e.kind, id:e.id, x:e.x, y:e.y, startX:e.startX, startY:e.startY,
+        dx:e.dx, dy:e.dy, distance:e.distance, speed:e.speed, angle:e.angle, direction:e.direction,
+        scale:e.scale, scaleDelta:e.scaleDelta, rotation:e.rotation, rotationDelta:e.rotationDelta,
+        tapCount:e.tapCount, area:e.area, timeMs:e.timeMs };
+}
+
+fn EventFromFinger(kind: string, f: Finger, timeMs: int64) -> GestureEvent {
+    let dx = f.x - f.startX;
+    let dy = f.y - f.startY;
+    let d = Math.Sqrt(dx * dx + dy * dy);
+    let age = timeMs - f.startMs;
+    var speed:float64 = 0.0;
+    if (age > 0) { speed = d * 1000.0 / (age as float64); }
+    var angle:float64 = 0.0;
+    var dir:string = DIR_NONE;
+    if (d > 0.000001) {
+        angle = Math.Atan2(dy, dx) * RAD2DEG;
+        dir = DirectionOf(dx, dy);
+    }
+    return new GestureEvent { kind:kind, id:f.id, x:f.x, y:f.y, startX:f.startX, startY:f.startY,
+        dx:dx, dy:dy, distance:d, speed:speed, angle:angle, direction:dir,
+        scale:1.0, scaleDelta:1.0, rotation:0.0, rotationDelta:0.0,
+        tapCount:1, area:f.area, timeMs:timeMs };
+}
+
+pub fn DirectionOf(dx: float64, dy: float64) -> string {
+    if (dx == 0.0 && dy == 0.0) { return DIR_NONE; }
+    // Screen space: +y is down. 22.5 degree sectors give 8 directions.
+    let a = Math.Atan2(dy, dx) * RAD2DEG;
+    if (a >= -22.5 && a < 22.5) { return DIR_RIGHT; }
+    if (a >= 22.5 && a < 67.5) { return DIR_DOWN_RIGHT; }
+    if (a >= 67.5 && a < 112.5) { return DIR_DOWN; }
+    if (a >= 112.5 && a < 157.5) { return DIR_DOWN_LEFT; }
+    if (a >= 157.5 || a < -157.5) { return DIR_LEFT; }
+    if (a >= -157.5 && a < -112.5) { return DIR_UP_LEFT; }
+    if (a >= -112.5 && a < -67.5) { return DIR_UP; }
+    return DIR_UP_RIGHT;
+}
+
+pub fn HitTest(s: TouchSystem, x: float64, y: float64) -> HitArea {
+    var bestIndex:int32 = -1;
+    var bestPriority:int32 = -2147483647;
+    var i:int32 = 0;
+    while (i < s.areas.Len()) {
+        let a = s.areas.Get(i);
+        if (AreaContains(a, x, y)) {
+            if (bestIndex < 0 || a.priority > bestPriority) {
+                bestIndex = i;
+                bestPriority = a.priority;
+            }
+        }
+        i += 1;
+    }
+    if (bestIndex < 0) {
+        return new HitArea { id:"", x:0.0, y:0.0, width:0.0, height:0.0, priority:-2147483647, enabled:false, exclusive:false, consumed:false };
+    }
+    return s.areas.Get(bestIndex);
+}
+
+pub fn FingerById(s: TouchSystem, id: int32) -> int32 {
+    var i:int32 = 0;
+    while (i < s.fingers.Len()) {
+        if (s.fingers.Get(i).id == id) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn ActiveFingerCount(s: TouchSystem) -> int32 {
+    var n:int32 = 0;
+    var i:int32 = 0;
+    while (i < s.fingers.Len()) {
+        let p = s.fingers.Get(i).phase;
+        if (p != PHASE_ENDED && p != PHASE_CANCELED) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+fn ActivePair(s: TouchSystem) -> bool {
+    var found:int32 = 0;
+    var a:int32 = -1;
+    var b:int32 = -1;
+    var i:int32 = 0;
+    while (i < s.fingers.Len() && found < 2) {
+        let f = s.fingers.Get(i);
+        if (f.phase != PHASE_ENDED && f.phase != PHASE_CANCELED) {
+            if (s.config.exclusiveBlocksMultiTouch && f.exclusive) {
+                // Exclusive area touch still counts as a blocker: no global pinch/rotate.
+                return false;
+            }
+            if (found == 0) { a = i; } else { b = i; }
+            found += 1;
+        }
+        i += 1;
+    }
+    if (found < 2) { return false; }
+    if (!s.pairActive || s.pairA != a || s.pairB != b) {
+        let fa = s.fingers.Get(a);
+        let fb = s.fingers.Get(b);
+        let dx = fb.x - fa.x;
+        let dy = fb.y - fa.y;
+        s.pairActive = true;
+        s.pairA = a;
+        s.pairB = b;
+        s.pairStartDist = Math.Sqrt(dx * dx + dy * dy);
+        s.pairPrevDist = s.pairStartDist;
+        s.pairStartAngle = Math.Atan2(dy, dx) * RAD2DEG;
+        s.pairPrevAngle = s.pairStartAngle;
+        s.pairScale = 1.0;
+        s.pairRotation = 0.0;
+        let e = EmptyEvent("pinchBegin", s.timeMs);
+        e.id = fa.id;
+        e.x = (fa.x + fb.x) * 0.5;
+        e.y = (fa.y + fb.y) * 0.5;
+        e.distance = s.pairStartDist;
+        e.area = fa.area;
+        Dispatch(s, e);
+    }
+    return true;
+}
+
+fn UpdatePair(s: TouchSystem, forceEmit: bool) {
+    if (!ActivePair(s)) { return; }
+    let fa = s.fingers.Get(s.pairA);
+    let fb = s.fingers.Get(s.pairB);
+    let dx = fb.x - fa.x;
+    let dy = fb.y - fa.y;
+    let dist = Math.Sqrt(dx * dx + dy * dy);
+    let ang = Math.Atan2(dy, dx) * RAD2DEG;
+    var rotDelta = ang - s.pairPrevAngle;
+    while (rotDelta > 180.0) { rotDelta -= 360.0; }
+    while (rotDelta < -180.0) { rotDelta += 360.0; }
+    var scaleDelta:float64 = 1.0;
+    if (s.pairPrevDist > 0.000001) { scaleDelta = dist / s.pairPrevDist; }
+    var scale:float64 = 1.0;
+    if (s.pairStartDist > 0.000001) { scale = dist / s.pairStartDist; }
+    let emitPinch = forceEmit || (Math.Abs(scale - s.pairScale) >= s.config.pinchThreshold);
+    let emitRotate = forceEmit || (Math.Abs(rotDelta) >= s.config.rotateThresholdDeg);
+    let cx = (fa.x + fb.x) * 0.5;
+    let cy = (fa.y + fb.y) * 0.5;
+    if (emitPinch) {
+        let e = EmptyEvent("pinch", s.timeMs);
+        e.id = fa.id;
+        e.x = cx; e.y = cy;
+        e.distance = dist;
+        e.scale = scale;
+        e.scaleDelta = scaleDelta;
+        e.area = fa.area;
+        s.pairScale = scale;
+        Dispatch(s, e);
+    }
+    if (emitRotate) {
+        let e = EmptyEvent("rotate", s.timeMs);
+        e.id = fa.id;
+        e.x = cx; e.y = cy;
+        e.rotation = s.pairRotation + rotDelta;
+        e.rotationDelta = rotDelta;
+        e.area = fa.area;
+        s.pairRotation = e.rotation;
+        Dispatch(s, e);
+    }
+    s.pairPrevDist = dist;
+    s.pairPrevAngle = ang;
+}
+
+fn EndPairIfNeeded(s: TouchSystem) {
+    if (!s.pairActive) { return; }
+    if (ActiveFingerCount(s) < 2) {
+        let e = EmptyEvent("pinchEnd", s.timeMs);
+        e.scale = s.pairScale;
+        e.rotation = s.pairRotation;
+        Dispatch(s, e);
+        s.pairActive = false;
+        s.pairA = -1;
+        s.pairB = -1;
+    }
+}
+
+pub fn Begin(s: TouchSystem, id: int32, x: float64, y: float64, pressure: float64, timeMs: int64) -> bool {
+    if (!s.config.enabled) { return false; }
+    if (FingerById(s, id) >= 0) { return false; }
+    s.timeMs = timeMs;
+    let area = HitTest(s, x, y);
+    let f = new Finger {
+        id:id, x:x, y:y, prevX:x, prevY:y, dx:0.0, dy:0.0, vx:0.0, vy:0.0,
+        startX:x, startY:y, pressure:pressure, phase:PHASE_BEGAN, startMs:timeMs, lastMs:timeMs, ageMs:0,
+        area:area.id, exclusive:area.exclusive, moved:false, dragStarted:false, longSent:false, pinchStarted:false
+    };
+    s.fingers.Push(f);
+    s.beganCount += 1;
+    DispatchTouch(s, f);
+    let e = EventFromFinger("touchDown", f, timeMs);
+    Dispatch(s, e);
+    if (ActiveFingerCount(s) >= 2) { UpdatePair(s, false); }
+    return true;
+}
+
+pub fn Move(s: TouchSystem, id: int32, x: float64, y: float64, pressure: float64, timeMs: int64) -> bool {
+    let idx = FingerById(s, id);
+    if (idx < 0) { return false; }
+    let f = s.fingers.Get(idx);
+    if (f.phase == PHASE_ENDED || f.phase == PHASE_CANCELED) { return false; }
+    s.timeMs = timeMs;
+    let dt = timeMs - f.lastMs;
+    f.prevX = f.x; f.prevY = f.y;
+    f.x = x; f.y = y;
+    f.dx = f.x - f.prevX; f.dy = f.y - f.prevY;
+    if (dt > 0) {
+        f.vx = f.dx * 1000.0 / (dt as float64);
+        f.vy = f.dy * 1000.0 / (dt as float64);
+    }
+    f.pressure = pressure;
+    f.lastMs = timeMs;
+    f.ageMs = timeMs - f.startMs;
+    f.phase = PHASE_MOVED;
+    let totalDx = f.x - f.startX;
+    let totalDy = f.y - f.startY;
+    let totalDist = Math.Sqrt(totalDx * totalDx + totalDy * totalDy);
+    if (totalDist > s.config.tapMaxMove) { f.moved = true; }
+    if (!f.exclusive) {
+        if (!f.dragStarted && totalDist >= s.config.dragThreshold) {
+            f.dragStarted = true;
+            let b = EventFromFinger("dragBegin", f, timeMs);
+            Dispatch(s, b);
+        }
+        if (f.dragStarted) {
+            let d = EventFromFinger("drag", f, timeMs);
+            Dispatch(s, d);
+        }
+        if (!f.longSent && !f.moved && f.ageMs >= s.config.longPressMs &&
+            totalDist <= s.config.longPressMaxMove) {
+            f.longSent = true;
+            let l = EventFromFinger("longPress", f, timeMs);
+            Dispatch(s, l);
+        }
+    }
+    DispatchTouch(s, f);
+    if (ActiveFingerCount(s) >= 2) { UpdatePair(s, false); }
+    return true;
+}
+
+// Call once per frame after Begin/Move/End so long-press fires without movement.
+pub fn Update(s: TouchSystem, timeMs: int64) {
+    if (!s.config.enabled) { return; }
+    s.timeMs = timeMs;
+    var i:int32 = 0;
+    while (i < s.fingers.Len()) {
+        let f = s.fingers.Get(i);
+        if (f.phase != PHASE_ENDED && f.phase != PHASE_CANCELED) {
+            f.ageMs = timeMs - f.startMs;
+            if (!f.exclusive && !f.longSent && !f.moved && f.ageMs >= s.config.longPressMs) {
+                let totalDx = f.x - f.startX;
+                let totalDy = f.y - f.startY;
+                let totalDist = Math.Sqrt(totalDx * totalDx + totalDy * totalDy);
+                if (totalDist <= s.config.longPressMaxMove) {
+                    f.longSent = true;
+                    let l = EventFromFinger("longPress", f, timeMs);
+                    Dispatch(s, l);
+                }
+            }
+        }
+        i += 1;
+    }
+    if (ActiveFingerCount(s) >= 2) { UpdatePair(s, false); }
+}
+
+pub fn End(s: TouchSystem, id: int32, x: float64, y: float64, pressure: float64, timeMs: int64) -> bool {
+    let idx = FingerById(s, id);
+    if (idx < 0) { return false; }
+    let f = s.fingers.Get(idx);
+    if (f.phase == PHASE_ENDED || f.phase == PHASE_CANCELED) { return false; }
+    s.timeMs = timeMs;
+    let dt = timeMs - f.lastMs;
+    f.prevX = f.x; f.prevY = f.y;
+    f.x = x; f.y = y;
+    f.dx = f.x - f.prevX; f.dy = f.y - f.prevY;
+    if (dt > 0) {
+        f.vx = f.dx * 1000.0 / (dt as float64);
+        f.vy = f.dy * 1000.0 / (dt as float64);
+    }
+    f.pressure = pressure;
+    f.lastMs = timeMs;
+    f.ageMs = timeMs - f.startMs;
+    f.phase = PHASE_ENDED;
+    s.endedCount += 1;
+    let totalDx = f.x - f.startX;
+    let totalDy = f.y - f.startY;
+    let totalDist = Math.Sqrt(totalDx * totalDx + totalDy * totalDy);
+    if (!f.exclusive) {
+        if (f.dragStarted) {
+            let de = EventFromFinger("dragEnd", f, timeMs);
+            Dispatch(s, de);
+        }
+        let dur = timeMs - f.startMs;
+        var speed = 0.0;
+        if (dur > 0) { speed = totalDist * 1000.0 / (dur as float64); }
+        let canTap = !f.moved && !f.longSent && dur <= s.config.tapMaxDuration;
+        let canSwipe = totalDist >= s.config.swipeMinDistance &&
+            dur <= s.config.swipeMaxDuration && speed >= s.config.swipeMinVelocity;
+        if (canTap) {
+            let tapGap = timeMs - s.lastTapMs;
+            let tapDx = f.x - s.lastTapX;
+            let tapDy = f.y - s.lastTapY;
+            let tapDist = Math.Sqrt(tapDx * tapDx + tapDy * tapDy);
+            let isDouble = s.lastTapCount > 0 && tapGap >= 0 && tapGap <= s.config.doubleTapMs &&
+                tapDist <= s.config.doubleTapMaxDistance;
+            if (isDouble) {
+                let dtap = EventFromFinger("doubleTap", f, timeMs);
+                dtap.tapCount = s.lastTapCount + 1;
+                Dispatch(s, dtap);
+                s.lastTapMs = -100000;
+                s.lastTapCount = 0;
+            } else {
+                let tap = EventFromFinger("tap", f, timeMs);
+                tap.tapCount = 1;
+                Dispatch(s, tap);
+                s.lastTapMs = timeMs;
+                s.lastTapX = f.x;
+                s.lastTapY = f.y;
+                s.lastTapCount = 1;
+            }
+        } else {
+            s.lastTapMs = -100000;
+            s.lastTapCount = 0;
+        }
+        if (canSwipe) {
+            let sEv = EventFromFinger("swipe", f, timeMs);
+            sEv.direction = DirectionOf(totalDx, totalDy);
+            Dispatch(s, sEv);
+        }
+    }
+    DispatchTouch(s, f);
+    EndPairIfNeeded(s);
+    let e = EventFromFinger("touchUp", f, timeMs);
+    Dispatch(s, e);
+    return true;
+}
+
+pub fn Cancel(s: TouchSystem, id: int32, timeMs: int64) -> bool {
+    let idx = FingerById(s, id);
+    if (idx < 0) { return false; }
+    let f = s.fingers.Get(idx);
+    if (f.phase == PHASE_ENDED || f.phase == PHASE_CANCELED) { return false; }
+    s.timeMs = timeMs;
+    f.lastMs = timeMs;
+    f.ageMs = timeMs - f.startMs;
+    f.phase = PHASE_CANCELED;
+    s.endedCount += 1;
+    if (f.dragStarted) {
+        let de = EventFromFinger("dragEnd", f, timeMs);
+        Dispatch(s, de);
+    }
+    DispatchTouch(s, f);
+    let e = EventFromFinger("touchCancel", f, timeMs);
+    Dispatch(s, e);
+    EndPairIfNeeded(s);
+    return true;
+}
+
+// Remove Ended/Canceled fingers. Call at the end of each frame.
+pub fn EndFrame(s: TouchSystem) {
+    let kept:List<Finger> = List.New();
+    var i:int32 = 0;
+    while (i < s.fingers.Len()) {
+        let f = s.fingers.Get(i);
+        if (f.phase != PHASE_ENDED && f.phase != PHASE_CANCELED) { kept.Push(f); }
+        i += 1;
+    }
+    s.fingers = kept;
+    // Re-index active pair if the list shifted.
+    if (s.pairActive) {
+        s.pairA = -1; s.pairB = -1;
+        var n:int32 = 0;
+        var j:int32 = 0;
+        while (j < s.fingers.Len() && n < 2) {
+            if (n == 0) { s.pairA = j; } else { s.pairB = j; }
+            n += 1; j += 1;
+        }
+        if (n < 2) { s.pairActive = false; s.pairA = -1; s.pairB = -1; }
+    }
+}
+
+pub fn EventCount(s: TouchSystem) -> int32 { return s.events.Len(); }
+pub fn EventAt(s: TouchSystem, i: int32) -> GestureEvent {
+    if (i < 0 || i >= s.events.Len()) { return EmptyEvent("", s.timeMs); }
+    return s.events.Get(i);
+}
+pub fn Drain(s: TouchSystem) -> List<GestureEvent> {
+    let out:List<GestureEvent> = List.New();
+    var i:int32 = 0;
+    while (i < s.events.Len()) {
+        out.Push(Copy(s.events.Get(i)));
+        i += 1;
+    }
+    s.events.Clear();
+    return out;
+}
+pub fn ClearEvents(s: TouchSystem) { s.events.Clear(); }
+pub fn Reset(s: TouchSystem) {
+    s.fingers.Clear();
+    s.events.Clear();
+    s.lastTapMs = -100000; s.lastTapCount = 0;
+    s.pairActive = false; s.pairA = -1; s.pairB = -1;
+}
+
+// ------------------------- Virtual joystick -------------------------
+
+pub class Joystick {
+    id: string;
+    area: string;       // optional HitArea filter; empty = any non-exclusive touch
+    centerX: float64;
+    centerY: float64;
+    radius: float64;
+    deadZone: float64;
+    floating: bool;
+    active: bool;
+    fingerId: int32;
+    originX: float64;
+    originY: float64;
+    x: float64;
+    y: float64;
+    magnitude: float64;
+    angle: float64;
+}
+
+pub fn FixedJoystick(id: string, centerX: float64, centerY: float64, radius: float64) -> Joystick {
+    return new Joystick { id:id, area:"", centerX:centerX, centerY:centerY, radius:radius, deadZone:0.15,
+        floating:false, active:false, fingerId:-1, originX:centerX, originY:centerY,
+        x:0.0, y:0.0, magnitude:0.0, angle:0.0 };
+}
+
+pub fn FloatingJoystick(id: string, radius: float64) -> Joystick {
+    return new Joystick { id:id, area:"", centerX:0.0, centerY:0.0, radius:radius, deadZone:0.15,
+        floating:true, active:false, fingerId:-1, originX:0.0, originY:0.0,
+        x:0.0, y:0.0, magnitude:0.0, angle:0.0 };
+}
+
+pub fn JoystickSetArea(j: Joystick, area: string) { j.area = area; }
+pub fn JoystickSetDeadZone(j: Joystick, zone: float64) {
+    var deadZone = zone;
+    if (deadZone < 0.0) { deadZone = 0.0; }
+    if (deadZone > 0.95) { deadZone = 0.95; }
+    j.deadZone = deadZone;
+}
+
+fn JoystickApply(j: Joystick, f: Finger) {
+    let dx = f.x - j.originX;
+    let dy = f.y - j.originY;
+    let len = Math.Sqrt(dx * dx + dy * dy);
+    var nx:float64 = 0.0;
+    var ny:float64 = 0.0;
+    var mag:float64 = 0.0;
+    var angle:float64 = 0.0;
+    if (len > 0.000001) {
+        angle = Math.Atan2(dy, dx) * RAD2DEG;
+        mag = len / j.radius;
+        if (mag > 1.0) { mag = 1.0; }
+        nx = dx / len;
+        ny = dy / len;
+        if (mag < j.deadZone) {
+            mag = 0.0;
+        } else if (j.deadZone < 0.999999) {
+            // Rescale deadzone so the usable range reaches full magnitude smoothly.
+            mag = (mag - j.deadZone) / (1.0 - j.deadZone);
+        } else {
+            mag = 0.0;
+        }
+    }
+    j.x = nx * mag;
+    j.y = ny * mag;
+    j.magnitude = mag;
+    j.angle = angle;
+}
+
+pub fn JoystickUpdate(j: Joystick, s: TouchSystem) -> bool {
+    var i:int32 = 0;
+    var found:int32 = -1;
+    while (i < s.fingers.Len()) {
+        let f = s.fingers.Get(i);
+        let areaOk = f.area == j.area;
+        let globalOk = j.area == "" && !f.exclusive;
+        if (areaOk || globalOk) {
+            if (j.active && f.id == j.fingerId) { found = i; break; }
+            if (!j.active && (f.phase == PHASE_BEGAN || f.phase == PHASE_MOVED)) { found = i; break; }
+        }
+        i += 1;
+    }
+    if (!j.active) {
+        if (found < 0) { return false; }
+        let f = s.fingers.Get(found);
+        j.active = true;
+        j.fingerId = f.id;
+        if (j.floating) {
+            j.originX = f.startX;
+            j.originY = f.startY;
+        } else {
+            j.originX = j.centerX;
+            j.originY = j.centerY;
+        }
+        JoystickApply(j, f);
+        return true;
+    }
+    if (found < 0) {
+        j.active = false; j.fingerId = -1; j.x = 0.0; j.y = 0.0; j.magnitude = 0.0;
+        return false;
+    }
+    let f = s.fingers.Get(found);
+    if (f.phase == PHASE_ENDED || f.phase == PHASE_CANCELED) {
+        j.active = false; j.fingerId = -1; j.x = 0.0; j.y = 0.0; j.magnitude = 0.0;
+        return false;
+    }
+    JoystickApply(j, f);
+    return true;
+}
+
+pub fn JoystickVector(j: Joystick) -> List<float64> {
+    let out:List<float64> = List.New();
+    out.Push(j.x); out.Push(j.y);
+    return out;
+}

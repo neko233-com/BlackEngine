@@ -9,3 +9,4 @@ description: BlackEngine 抖音小游戏平台模块内置技能；平台模块�
 - 生命周期：`register -> load -> resolveSkill -> activate -> ready`，停用触发 `deactivate`。
 - 项目覆盖：`platform-skills/douyin-minigame/SKILL.md` 或 `platformSkillOverrides.douyin-minigame`。
 - 开关：`platformModules` 中 `douyin` / `douyinMiniGame` 为 `true`；缺省导出该平台时默认启用。
+- 触摸输入：`tt.onTouchStart/Move/End/Cancel` 统一喂入 `packages/touch-framework`（左上原点 + 毫秒时间戳）；不在小游戏宿主侧重复实现手势状态机。

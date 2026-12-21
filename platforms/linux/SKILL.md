@@ -9,3 +9,4 @@ description: BlackEngine Linux 平台模块内置技能；平台模块激活时�
 - 内核/容器验证使用 Kiri 容器，作为 Linux 真机验证口径。
 - 生命周期：`register -> load -> resolveSkill -> activate -> ready`，停用触发 `deactivate`。
 - 项目覆盖：`platform-skills/linux/SKILL.md` 或 `platformSkillOverrides.linux`；模块开关：`platformModules.linux`。
+- 触摸/指针输入：宿主接入时把 X11/Wayland/evdev 触点统一喂入 `packages/touch-framework`；手势与摇杆状态机不在宿主侧重复实现。
