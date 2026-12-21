@@ -1,0 +1,195 @@
+// wang-cache — small TTL cache for game backends and command-line tools.
+//
+// This is in-process and process-local. It does not pretend to be Redis:
+// optional bounded size with LRU eviction, no persistence, no cross-process
+// locking. It is useful for hot paths, config snapshots, and tests.
+
+pub class Cache {
+    data: Map<string, string>;
+    expires: Map<string, int64>;
+    hits: int64;
+    misses: int64;
+    limit: int64;
+    tick: int64;
+    used: Map<string, int64>;
+    evictions: int64;
+    manual_now: int64;
+
+    fn Now() -> int64 {
+        if (self.manual_now > 0) { return self.manual_now; }
+        return Time.NowMs();
+    }
+
+    // Deterministic clock for tests and replay; 0 switches back to wall time.
+    pub fn SetManualNow(ms: int64) -> void {
+        self.manual_now = ms;
+    }
+
+    pub fn Set(key: string, value: string, ttl_ms: int64) -> void {
+        if (self.limit > 0 && !self.data.Has(key)) {
+            while (self.data.Len() >= self.limit) {
+                if (!self.EvictOne()) { break; }
+            }
+        }
+        self.data.Set(key, value);
+        self.tick += 1;
+        self.used.Set(key, self.tick);
+        if (ttl_ms > 0) {
+            self.expires.Set(key, self.Now() + ttl_ms);
+        } else {
+            if (self.expires.Has(key)) {
+                let removed_deadline: int64 = self.expires.Remove(key);
+            }
+        }
+    }
+
+    fn EvictOne() -> bool {
+        let keys: [string] = self.used.Keys();
+        if (keys.Len() == 0) { return false; }
+        let now: int64 = self.Now();
+        var victim: string = "";
+        var best: int64 = 0;
+        var have: bool = false;
+        var reclaimed: bool = false;
+        var i: int64 = 0;
+        while (i < keys.Len()) {
+            let k: string = keys[i];
+            // Expired entries are reclaimed first and never counted as evictions.
+            if (self.expires.Has(k) && now >= self.expires.Get(k)) {
+                if (self.data.Has(k)) { let dv: string = self.data.Remove(k); }
+                let dd: int64 = self.expires.Remove(k);
+                let du: int64 = self.used.Remove(k);
+                reclaimed = true;
+            } else {
+                let stamp: int64 = self.used.Get(k);
+                if (!have || stamp < best) { best = stamp; victim = k; have = true; }
+            }
+            i += 1;
+        }
+        if (reclaimed) { return true; }
+        if (!have) { return false; }
+        let removed_value: string = self.data.Remove(victim);
+        if (self.expires.Has(victim)) {
+            let removed_deadline: int64 = self.expires.Remove(victim);
+        }
+        let removed_used: int64 = self.used.Remove(victim);
+        self.evictions += 1;
+        return true;
+    }
+
+    pub fn SetForever(key: string, value: string) -> void {
+        self.Set(key, value, 0);
+    }
+
+    pub fn Get(key: string) -> string {
+        if (!self.data.Has(key)) {
+            self.misses += 1;
+            return "";
+        }
+        if (self.expires.Has(key)) {
+            let deadline: int64 = self.expires.Get(key);
+            if (self.Now() >= deadline) {
+                let removed_value: string = self.data.Remove(key);
+                let removed_deadline: int64 = self.expires.Remove(key);
+                if (self.used.Has(key)) {
+                    let removed_used: int64 = self.used.Remove(key);
+                }
+                self.misses += 1;
+                return "";
+            }
+        }
+        self.hits += 1;
+        self.tick += 1;
+        self.used.Set(key, self.tick);
+        return self.data.Get(key);
+    }
+
+    pub fn Has(key: string) -> bool {
+        return self.Get(key) != "";
+    }
+
+    pub fn Delete(key: string) -> bool {
+        var removed: bool = false;
+        if (self.data.Has(key)) {
+            let removed_value: string = self.data.Remove(key);
+            removed = true;
+        }
+        if (self.expires.Has(key)) {
+            let removed_deadline: int64 = self.expires.Remove(key);
+        }
+        if (self.used.Has(key)) {
+            let removed_used: int64 = self.used.Remove(key);
+        }
+        return removed;
+    }
+
+    pub fn PurgeExpired() -> int64 {
+        let keys: [string] = self.expires.Keys();
+        var removed: int64 = 0;
+        var i: int64 = 0;
+        while (i < keys.Len()) {
+            let key: string = keys[i];
+            if (self.Now() >= self.expires.Get(key)) {
+                if (self.data.Has(key)) {
+                    let removed_value: string = self.data.Remove(key);
+                }
+                let removed_deadline: int64 = self.expires.Remove(key);
+                if (self.used.Has(key)) {
+                    let removed_used: int64 = self.used.Remove(key);
+                }
+                removed += 1;
+            }
+            i += 1;
+        }
+        return removed;
+    }
+
+    pub fn Size() -> int64 {
+        return self.data.Len();
+    }
+
+    pub fn Hits() -> int64 {
+        return self.hits;
+    }
+
+    pub fn Misses() -> int64 {
+        return self.misses;
+    }
+
+    // Refreshes a live entry's TTL; returns false when absent or expired.
+    pub fn Touch(key: string, ttl_ms: int64) -> bool {
+        if (!self.data.Has(key)) { return false; }
+        if (self.expires.Has(key) && self.Now() >= self.expires.Get(key)) {
+            let removed_value: string = self.data.Remove(key);
+            let removed_deadline: int64 = self.expires.Remove(key);
+            if (self.used.Has(key)) { let removed_used: int64 = self.used.Remove(key); }
+            self.misses += 1;
+            return false;
+        }
+        self.tick += 1;
+        self.used.Set(key, self.tick);
+        if (ttl_ms > 0) { self.expires.Set(key, self.Now() + ttl_ms); }
+        else if (self.expires.Has(key)) { let removed_deadline: int64 = self.expires.Remove(key); }
+        return true;
+    }
+
+    pub fn Limit() -> int64 { return self.limit; }
+    pub fn Evictions() -> int64 { return self.evictions; }
+
+    pub fn Clear() -> void {
+        self.data.Clear();
+        self.expires.Clear();
+        self.used.Clear();
+        self.hits = 0;
+        self.misses = 0;
+        self.evictions = 0;
+    }
+}
+
+pub fn NewCache() -> Cache {
+    return NewBounded(0);
+}
+
+pub fn NewBounded(limit: int64) -> Cache {
+    return new Cache { data: Map.New(), expires: Map.New(), hits: 0, misses: 0, limit: limit, tick: 0, used: Map.New(), evictions: 0, manual_now: 0 };
+}

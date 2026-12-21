@@ -1,0 +1,593 @@
+// wang-mysql — SQL construction and MySQL protocol groundwork.
+//
+// Status: SQL escaping/builders are usable today. The wire client is not
+// claimed until Wang has a binary-safe `bytes` value: net.tcp_recv currently
+// returns UTF-8 lossy strings, which cannot represent MySQL packet payloads.
+// See README.md for the exact boundary and the planned protocol steps.
+
+pub fn EscapeString(text: string) -> string {
+    var out: string = text;
+    out = out.Replace("\\", "\\\\");
+    out = out.Replace("'", "''");
+    out = out.Replace("\r", "\\r");
+    out = out.Replace("\n", "\\n");
+    out = out.Replace("\t", "\\t");
+    return out;
+}
+
+pub fn QuoteString(text: string) -> string {
+    return "'" + EscapeString(text) + "'";
+}
+
+pub fn QuoteIdentifier(name: string) -> string {
+    let text: string = name.Trim();
+    if (text == "*") {
+        return "*";
+    }
+    let parts: [string] = text.Split(".");
+    var out: string = "";
+    var i: int64 = 0;
+    while (i < parts.Len()) {
+        if (i > 0) {
+            out += ".";
+        }
+        let part: string = parts[i].Trim();
+        if (part == "*") {
+            out += "*";
+        } else {
+            out += "`" + part.Replace("`", "``") + "`";
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub class SelectQuery {
+    table_name: string;
+    columns: List<string>;
+    conditions: List<string>;
+    orders: List<string>;
+    limit_value: int64;
+    offset_value: int64;
+    has_limit: bool;
+
+    pub fn Where(condition: string) -> SelectQuery {
+        self.conditions.Push(condition);
+        return self;
+    }
+
+    pub fn OrderBy(column: string, direction: string) -> SelectQuery {
+        var dir: string = direction.Trim().ToUpper();
+        if (dir != "ASC" && dir != "DESC") {
+            dir = "ASC";
+        }
+        self.orders.Push(QuoteIdentifier(column) + " " + dir);
+        return self;
+    }
+
+    pub fn Limit(count: int64) -> SelectQuery {
+        self.limit_value = count;
+        self.has_limit = true;
+        return self;
+    }
+
+    pub fn Offset(count: int64) -> SelectQuery {
+        self.offset_value = count;
+        return self;
+    }
+
+    pub fn Build() -> string {
+        var out: string = "SELECT ";
+        if (self.columns.Len() == 0) {
+            out += "*";
+        } else {
+            var i: int64 = 0;
+            while (i < self.columns.Len()) {
+                if (i > 0) {
+                    out += ", ";
+                }
+                out += QuoteIdentifier(self.columns.Get(i as int32));
+                i += 1;
+            }
+        }
+        out += " FROM " + QuoteIdentifier(self.table_name);
+        if (self.conditions.Len() > 0) {
+            out += " WHERE ";
+            var j: int64 = 0;
+            while (j < self.conditions.Len()) {
+                if (j > 0) {
+                    out += " AND ";
+                }
+                out += "(" + self.conditions.Get(j as int32) + ")";
+                j += 1;
+            }
+        }
+        if (self.orders.Len() > 0) {
+            out += " ORDER BY ";
+            var k: int64 = 0;
+            while (k < self.orders.Len()) {
+                if (k > 0) {
+                    out += ", ";
+                }
+                out += self.orders.Get(k as int32);
+                k += 1;
+            }
+        }
+        if (self.has_limit) {
+            out += " LIMIT " + ToString(self.limit_value);
+            if (self.offset_value > 0) {
+                out += " OFFSET " + ToString(self.offset_value);
+            }
+        }
+        return out;
+    }
+}
+
+pub fn Select(table_name: string, columns: [string]) -> SelectQuery {
+    let selected: List<string> = List.New();
+    var i: int64 = 0;
+    while (i < columns.Len()) {
+        selected.Push(columns[i]);
+        i += 1;
+    }
+    return new SelectQuery {
+        table_name: table_name,
+        columns: selected,
+        conditions: List.New(),
+        orders: List.New(),
+        limit_value: 0,
+        offset_value: 0,
+        has_limit: false
+    };
+}
+
+pub fn InsertInto(table_name: string, columns: [string], values: [string]) -> string {
+    if (columns.Len() != values.Len()) {
+        Panic("mysql: columns and values must have the same length");
+    }
+    var out: string = "INSERT INTO " + QuoteIdentifier(table_name) + " (";
+    var i: int64 = 0;
+    while (i < columns.Len()) {
+        if (i > 0) {
+            out += ", ";
+        }
+        out += QuoteIdentifier(columns[i]);
+        i += 1;
+    }
+    out += ") VALUES (";
+    i = 0;
+    while (i < values.Len()) {
+        if (i > 0) {
+            out += ", ";
+        }
+        out += QuoteString(values[i]);
+        i += 1;
+    }
+    return out + ")";
+}
+
+pub class UpdateQuery {
+    table_name: string;
+    assignments: List<string>;
+    conditions: List<string>;
+
+    pub fn Set(column: string, value: string) -> UpdateQuery {
+        self.assignments.Push(QuoteIdentifier(column) + " = " + QuoteString(value));
+        return self;
+    }
+
+    pub fn Where(condition: string) -> UpdateQuery {
+        self.conditions.Push(condition);
+        return self;
+    }
+
+    pub fn Build() -> string {
+        if (self.assignments.Len() == 0) {
+            Panic("mysql: UPDATE needs at least one SET");
+        }
+        var out: string = "UPDATE " + QuoteIdentifier(self.table_name) + " SET ";
+        var i: int64 = 0;
+        while (i < self.assignments.Len()) {
+            if (i > 0) {
+                out += ", ";
+            }
+            out += self.assignments.Get(i as int32);
+            i += 1;
+        }
+        if (self.conditions.Len() > 0) {
+            out += " WHERE ";
+            var j: int64 = 0;
+            while (j < self.conditions.Len()) {
+                if (j > 0) {
+                    out += " AND ";
+                }
+                out += "(" + self.conditions.Get(j as int32) + ")";
+                j += 1;
+            }
+        }
+        return out;
+    }
+}
+
+pub fn Update(table_name: string) -> UpdateQuery {
+    let assignments: List<string> = List.New();
+    return new UpdateQuery { table_name: table_name, assignments: assignments, conditions: List.New() };
+}
+
+pub class DeleteQuery {
+    table_name: string;
+    conditions: List<string>;
+
+    pub fn Where(condition: string) -> DeleteQuery {
+        self.conditions.Push(condition);
+        return self;
+    }
+
+    pub fn Build() -> string {
+        if (self.conditions.Len() == 0) {
+            Panic("mysql: DELETE without WHERE is refused");
+        }
+        var out: string = "DELETE FROM " + QuoteIdentifier(self.table_name) + " WHERE ";
+        var i: int64 = 0;
+        while (i < self.conditions.Len()) {
+            if (i > 0) {
+                out += " AND ";
+            }
+            out += "(" + self.conditions.Get(i as int32) + ")";
+            i += 1;
+        }
+        return out;
+    }
+}
+
+pub fn DeleteFrom(table_name: string) -> DeleteQuery {
+    return new DeleteQuery { table_name: table_name, conditions: List.New() };
+}
+
+pub class MySqlConfig {
+    host: string;
+    port: int32;
+    user: string;
+    password: string;
+    database: string;
+
+    pub fn Dsn() -> string {
+        return self.user + "@" + self.host + ":" + ToString(self.port) + "/" + self.database;
+    }
+
+    pub fn IsPasswordSet() -> bool {
+        return self.password != "";
+    }
+}
+
+pub fn Config(host: string, port: int32, user: string, password: string, database: string) -> MySqlConfig {
+    return new MySqlConfig {
+        host: host,
+        port: port,
+        user: user,
+        password: password,
+        database: database
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Minimal MySQL/MariaDB wire client (COM_QUERY, empty-password auth).
+// Uses Wang's binary-safe Net.TcpSendHex/TcpRecvHex. TLS and prepared
+// statements are intentionally out of scope.
+// ---------------------------------------------------------------------------
+
+fn HexByte(v: int64) -> string {
+    let digits: string = "0123456789abcdef";
+    return digits.Substr(((v % 256) / 16) as int32, 1) + digits.Substr(((v % 256) % 16) as int32, 1);
+}
+
+fn HexVal(c: string) -> int64 {
+    if (c >= "0" && c <= "9") { return c.ToI64(); }
+    if (c == "a") { return 10; }
+    if (c == "b") { return 11; }
+    if (c == "c") { return 12; }
+    if (c == "d") { return 13; }
+    if (c == "e") { return 14; }
+    if (c == "f") { return 15; }
+    return 0;
+}
+
+fn ReadLE(hex: string, char_pos: int64, width: int64) -> int64 {
+    var v: int64 = 0;
+    var i: int64 = width - 1;
+    while (i >= 0) {
+        let hi: int64 = HexVal(hex.Substr((char_pos + i * 2) as int32, 1));
+        let lo: int64 = HexVal(hex.Substr((char_pos + i * 2 + 1) as int32, 1));
+        v = v * 256 + hi * 16 + lo;
+        i -= 1;
+    }
+    return v;
+}
+
+fn LeHex(v: int64, width: int64) -> string {
+    var out: string = "";
+    var x: int64 = v;
+    var i: int64 = 0;
+    while (i < width) {
+        out += HexByte(x % 256);
+        x = x / 256;
+        i += 1;
+    }
+    return out;
+}
+
+fn XorTable() -> List<string> {
+    let t: List<string> = List.New();
+    t.Push("0123456789abcdef"); t.Push("1032547698badcfe");
+    t.Push("23016745ab89efcd"); t.Push("32107654ba98fedc");
+    t.Push("45670123cdef89ab"); t.Push("54761032dcfe98ba");
+    t.Push("67452301efcdab89"); t.Push("76543210fedcba98");
+    t.Push("89abcdef01234567"); t.Push("98badcfe10325476");
+    t.Push("ab89efcd23016745"); t.Push("ba98fedc32107654");
+    t.Push("cdef89ab45670123"); t.Push("dcfe98ba54761032");
+    t.Push("efcdab8967452301"); t.Push("fedcba9876543210");
+    return t;
+}
+
+// mysql_native_password: SHA1(password) XOR SHA1(nonce + SHA1(SHA1(password))).
+// password is UTF-8 text; nonce_hex is the 40-char (20-byte) handshake scramble.
+pub fn NativePasswordResponse(password: string, nonce_hex: string) -> string {
+    if (password == "") { return ""; }
+    let h1: string = Crypto.Sha1Hex(Crypto.HexEncode(password));
+    let h2: string = Crypto.Sha1Hex(h1);
+    let h3: string = Crypto.Sha1Hex(nonce_hex.ToLower() + h2);
+    let table: List<string> = XorTable();
+    var out: string = "";
+    var i: int64 = 0;
+    while (i < 40) {
+        let a: int64 = HexVal(h1.Substr(i as int32, 1));
+        let b: int64 = HexVal(h3.Substr(i as int32, 1));
+        out += table.Get(a as int32).Substr(b as int32, 1);
+        i += 1;
+    }
+    return out;
+}
+
+// Extracts auth-plugin-data (20 bytes as hex) from a protocol-10 handshake.
+fn HandshakeScramble(hs: string) -> string {
+    var pos: int64 = 2;
+    while (pos + 1 < hs.Len()) {
+        if (hs.Substr(pos as int32, 2) == "00") { pos += 2; break; }
+        pos += 2;
+    }
+    // connection id (4) + auth part 1 (8) + filler (1) + cap low (2) +
+    // charset (1) + status (2) + cap high (2) + auth len (1) + reserved (10)
+    let auth1_start: int64 = pos + 8;
+    if (auth1_start + 38 > hs.Len()) { return ""; }
+    let auth1: string = hs.Substr(auth1_start as int32, 16);
+    let auth2_start: int64 = auth1_start + 16 + 38;
+    if (auth2_start + 24 > hs.Len()) { return ""; }
+    return (auth1 + hs.Substr(auth2_start as int32, 24)).ToLower();
+}
+
+fn SwitchPluginAndScramble(payload: string) -> List<string> {
+    let out: List<string> = List.New();
+    var pos: int64 = 2;
+    var plugin_hex: string = "";
+    while (pos + 1 < payload.Len()) {
+        let b: string = payload.Substr(pos as int32, 2);
+        if (b == "00") { pos += 2; break; }
+        plugin_hex += b;
+        pos += 2;
+    }
+    out.Push(Crypto.HexDecode(plugin_hex));
+    var nonce: string = payload.Substr(pos as int32, payload.Len() - pos as int32);
+    if (nonce.Len() > 40) { nonce = nonce.Substr(0, 40); }
+    out.Push(nonce.ToLower());
+    return out;
+}
+
+fn Packet(seq: int64, payload_hex: string) -> string {
+    return LeHex(payload_hex.Len() / 2, 3) + HexByte(seq) + payload_hex;
+}
+
+fn RecvExactHex(h: int64, n: int64) -> string {
+    var out: string = "";
+    while (out.Len() < n * 2) {
+        let part: string = Net.TcpRecvHex(h, (n - out.Len() / 2) as int32);
+        if (part == "") { break; }
+        out += part;
+    }
+    return out;
+}
+
+fn ReadPacket(h: int64) -> string {
+    let header: string = RecvExactHex(h, 4);
+    if (header.Len() < 8) { Panic("mysql: connection closed"); }
+    let length: int64 = ReadLE(header, 0, 3);
+    if (length == 0) { return ""; }
+    let body_payload: string = RecvExactHex(h, length);
+    if (body_payload.Len() != length * 2) { Panic("mysql: truncated packet"); }
+    return body_payload;
+}
+
+fn ErrorText(payload: string) -> string {
+    if (payload.Len() >= 18 && payload.Substr(6, 2) == "23") {
+        return Crypto.HexDecode(payload.Substr(18, payload.Len() - 18));
+    }
+    if (payload.Len() > 6) { return Crypto.HexDecode(payload.Substr(6, payload.Len() - 6)); }
+    return "mysql error";
+}
+
+fn LenInt(hex: string, pos: int64) -> List<int64> {
+    let first: int64 = ReadLE(hex, pos, 1);
+    let out: List<int64> = List.New();
+    if (first < 251) {
+        out.Push(first);
+        out.Push(pos + 2);
+        return out;
+    }
+    if (first == 252) {
+        out.Push(ReadLE(hex, pos + 2, 2));
+        out.Push(pos + 6);
+        return out;
+    }
+    if (first == 253) {
+        out.Push(ReadLE(hex, pos + 2, 3));
+        out.Push(pos + 8);
+        return out;
+    }
+    if (first == 254) {
+        out.Push(ReadLE(hex, pos + 2, 8));
+        out.Push(pos + 18);
+        return out;
+    }
+    out.Push(-1);
+    out.Push(pos + 2);
+    return out;
+}
+
+fn SkipLenStr(hex: string, pos: int64) -> int64 {
+    let meta: List<int64> = LenInt(hex, pos);
+    let n: int64 = meta.Get(0);
+    let start: int64 = meta.Get(1);
+    if (n < 0) { return start; }
+    return start + n * 2;
+}
+
+fn ReadLenStr(hex: string, pos: int64) -> List<string> {
+    let meta: List<int64> = LenInt(hex, pos);
+    let n: int64 = meta.Get(0);
+    let start: int64 = meta.Get(1);
+    let out: List<string> = List.New();
+    if (n < 0) {
+        out.Push("");
+        out.Push(ToString(start));
+        return out;
+    }
+    out.Push(Crypto.HexDecode(hex.Substr(start as int32, (n * 2) as int32)));
+    out.Push(ToString(start + n * 2));
+    return out;
+}
+
+pub class MySqlRows {
+    Ok: bool;
+    Columns: List<string>;
+    Rows: List<List<string>>;
+    Affected: int64;
+    Error: string;
+}
+
+pub class MySqlClient {
+    handle: int64;
+    connected: bool;
+    host: string;
+    port: int64;
+    user: string;
+    database: string;
+
+    pub fn Connect(host: string, port: int64, user: string, password: string, database: string) -> MySqlClient {
+        let h: int64 = Net.TcpConnect(host + ":" + ToString(port));
+        Net.SetTimeout(h, 5000);
+        let hs: string = ReadPacket(h);
+        if (hs.Len() < 2 || hs.Substr(0, 2) != "0a") {
+            Net.Close(h);
+            Panic("mysql: expected handshake v10");
+        }
+        let scramble: string = HandshakeScramble(hs);
+        let auth_hex: string = NativePasswordResponse(password, scramble);
+        var reserved: string = "";
+        var z: int64 = 0;
+        while (z < 23) { reserved += "00"; z += 1; }
+        // capabilities: LONG_PASSWORD|LONG_FLAG|PROTOCOL_41|TRANSACTIONS|SECURE_CONNECTION|MULTI_RESULTS|PLUGIN_AUTH
+        var response: string = "0da20a00" + "00000001" + "2d" + reserved;
+        response += Crypto.HexEncode(user) + "00";
+        if (auth_hex == "") { response += "00"; }
+        else { response += HexByte(auth_hex.Len() / 2) + auth_hex; }
+        response += Crypto.HexEncode(database) + "00";
+        response += Crypto.HexEncode("mysql_native_password") + "00";
+        Net.TcpSendHex(h, Packet(1, response));
+        var reply: string = ReadPacket(h);
+        if (reply != "" && reply.Substr(0, 2) == "fe") {
+            let sw: List<string> = SwitchPluginAndScramble(reply);
+            let plugin: string = sw.Get(0);
+            let nonce: string = sw.Get(1);
+            if (plugin != "mysql_native_password" && plugin != "") {
+                Net.Close(h);
+                Panic("mysql: unsupported auth plugin: " + plugin);
+            }
+            Net.TcpSendHex(h, Packet(3, NativePasswordResponse(password, nonce)));
+            reply = ReadPacket(h);
+        }
+        if (reply == "" || reply.Substr(0, 2) == "ff") {
+            Net.Close(h);
+            Panic("mysql auth failed: " + ErrorText(reply));
+        }
+        if (reply.Substr(0, 2) != "00") {
+            Net.Close(h);
+            Panic("mysql: unexpected auth reply");
+        }
+        return new MySqlClient { handle: h, connected: true, host: host, port: port, user: user, database: database };
+    }
+
+    pub fn Exec(sql: string) -> MySqlRows {
+        Net.TcpSendHex(self.handle, Packet(0, "03" + Crypto.HexEncode(sql)));
+        let first: string = ReadPacket(self.handle);
+        if (first == "" || first.Substr(0, 2) == "ff") {
+            return new MySqlRows { Ok: false, Columns: List.New(), Rows: List.New(), Affected: 0, Error: ErrorText(first) };
+        }
+        if (first.Substr(0, 2) == "00") {
+            let affected: int64 = ReadLE(first, 2, 1);
+            return new MySqlRows { Ok: true, Columns: List.New(), Rows: List.New(), Affected: affected, Error: "" };
+        }
+        var table: MySqlRows = new MySqlRows { Ok: true, Columns: List.New(), Rows: List.New(), Affected: 0, Error: "" };
+        let count_meta: List<int64> = LenInt(first, 0);
+        let cols: int64 = count_meta.Get(0);
+        var c: int64 = 0;
+        while (c < cols) {
+            let def: string = ReadPacket(self.handle);
+            var p: int64 = 0;
+            var skip: int64 = 0;
+            while (skip < 4) { p = SkipLenStr(def, p); skip += 1; }
+            let name_meta: List<string> = ReadLenStr(def, p);
+            table.Columns.Push(name_meta.Get(0));
+            c += 1;
+        }
+        // EOF packet after column definitions (CLIENT_DEPRECATE_EOF not negotiated).
+        let col_eof: string = ReadPacket(self.handle);
+        var done: bool = false;
+        while (!done) {
+            let row: string = ReadPacket(self.handle);
+            if (row == "") { break; }
+            if (row.Substr(0, 2) == "ff") {
+                table.Ok = false;
+                table.Error = ErrorText(row);
+                break;
+            }
+            if (row.Substr(0, 2) == "fe" && row.Len() < 18) { done = true; break; }
+            var values: List<string> = List.New();
+            var p: int64 = 0;
+            var k: int64 = 0;
+            while (k < cols) {
+                let cell: List<string> = ReadLenStr(row, p);
+                values.Push(cell.Get(0));
+                p = ParseI64(cell.Get(1));
+                k += 1;
+            }
+            table.Rows.Push(values);
+        }
+        return table;
+    }
+
+    pub fn Query(sql: string) -> MySqlRows {
+        return self.Exec(sql);
+    }
+
+    pub fn Close() -> void {
+        if (self.connected) {
+            Net.TcpSendHex(self.handle, Packet(0, "01"));
+            Net.Close(self.handle);
+            self.connected = false;
+        }
+    }
+}
+
+pub fn Connect(host: string, port: int64, user: string, password: string, database: string) -> MySqlClient {
+    let c: MySqlClient = new MySqlClient { handle: 0, connected: false, host: host, port: port, user: user, database: database };
+    return c.Connect(host, port, user, password, database);
+}

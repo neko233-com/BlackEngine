@@ -1,0 +1,277 @@
+// wang-redis — a small RESP2 Redis client built on Wang's native TCP API.
+//
+// Scope: connect, AUTH, SELECT, PING, GET/SET/DEL/EXISTS/INCR, hashes,
+// lists, and PUBLISH. This is a protocol client, not a Redis server.
+// Native interpreter and AOT both use net.tcp_*; Wasm must not import it.
+
+pub class RedisClient {
+    handle: int64;
+    buffer: string;
+
+    pub fn Command(args: [string]) -> json {
+        let payload: string = RespEncode(args);
+        Net.TcpSend(self.handle, payload);
+        return self.ReadReply();
+    }
+
+    pub fn Ping() -> string {
+        return Json.AsString(self.Command(["PING"]));
+    }
+
+    pub fn Auth(password: string) -> string {
+        return Json.AsString(self.Command(["AUTH", password]));
+    }
+
+    pub fn Select(database: int64) -> string {
+        return Json.AsString(self.Command(["SELECT", ToString(database)]));
+    }
+
+    pub fn Get(key: string) -> string {
+        let value: json = self.Command(["GET", key]);
+        if (Json.Type(value) == "null") {
+            return "";
+        }
+        return Json.AsString(value);
+    }
+
+    pub fn Set(key: string, value: string) -> bool {
+        return Json.AsString(self.Command(["SET", key, value])) == "OK";
+    }
+
+    pub fn SetEx(key: string, value: string, seconds: int64) -> bool {
+        return Json.AsString(self.Command(["SET", key, value, "EX", ToString(seconds)])) == "OK";
+    }
+
+    pub fn Del(key: string) -> int64 {
+        return Json.AsI64(self.Command(["DEL", key]));
+    }
+
+    pub fn Exists(key: string) -> int64 {
+        return Json.AsI64(self.Command(["EXISTS", key]));
+    }
+
+    pub fn Incr(key: string) -> int64 {
+        return Json.AsI64(self.Command(["INCR", key]));
+    }
+
+    pub fn Hset(key: string, field: string, value: string) -> int64 {
+        return Json.AsI64(self.Command(["HSET", key, field, value]));
+    }
+
+    pub fn Hget(key: string, field: string) -> string {
+        let value: json = self.Command(["HGET", key, field]);
+        if (Json.Type(value) == "null") {
+            return "";
+        }
+        return Json.AsString(value);
+    }
+
+    pub fn Lpush(key: string, value: string) -> int64 {
+        return Json.AsI64(self.Command(["LPUSH", key, value]));
+    }
+
+    pub fn Lrange(key: string, start: int64, stop: int64) -> List<string> {
+        let value: json = self.Command(["LRANGE", key, ToString(start), ToString(stop)]);
+        let out: List<string> = List.New();
+        if (Json.Type(value) == "array") {
+            let n: int64 = Json.Len(value);
+            var i: int64 = 0;
+            while (i < n) {
+                out.Push(Json.AsString(Json.Get(value, "[" + ToString(i) + "]")));
+                i += 1;
+            }
+        }
+        return out;
+    }
+
+    pub fn Publish(channel: string, message: string) -> int64 {
+        return Json.AsI64(self.Command(["PUBLISH", channel, message]));
+    }
+
+    pub fn Close() -> void {
+        Net.Close(self.handle);
+    }
+
+    fn ReadReply() -> json {
+        let line: string = self.ReadLine();
+        if (line == "") {
+            Panic("redis: empty reply");
+        }
+        let kind: string = line.Substr(0, 1);
+        let body: string = line.Substr(1, line.Len() - 1);
+        if (kind == "+") {
+            return Json.FromString(body);
+        }
+        if (kind == "-") {
+            Panic("redis error: " + body);
+        }
+        if (kind == ":") {
+            return Json.FromI64(ParseI64(body));
+        }
+        if (kind == "$") {
+            let length: int64 = ParseI64(body);
+            if (length < 0) {
+                return Json.Null();
+            }
+            let data: string = self.ReadExact(length);
+            let _: string = self.ReadExact(2);
+            return Json.FromString(data);
+        }
+        if (kind == "*") {
+            let count: int64 = ParseI64(body);
+            let out: json = Json.Array();
+            var i: int64 = 0;
+            while (i < count) {
+                Json.Push(out, self.ReadReply());
+                i += 1;
+            }
+            return out;
+        }
+        Panic("redis: unknown reply `" + line + "`");
+        return Json.Null();
+    }
+
+    fn ReadLine() -> string {
+        while (true) {
+            let at: int64 = self.buffer.IndexOf("\r\n");
+            if (at >= 0) {
+                let line: string = self.buffer.Substr(0, at as int32);
+                self.buffer = self.buffer.Substr((at + 2) as int32, (self.buffer.Len() - at - 2) as int32);
+                return line;
+            }
+            let chunk: string = Net.TcpRecv(self.handle, 4096);
+            if (chunk == "") {
+                Panic("redis: connection closed");
+            }
+            self.buffer += chunk;
+        }
+        return "";
+    }
+
+    fn ReadExact(count: int64) -> string {
+        while ((self.buffer.AsBytes().Len() as int64) < count) {
+            let chunk: string = Net.TcpRecv(self.handle, 4096);
+            if (chunk == "") {
+                Panic("redis: connection closed");
+            }
+            self.buffer += chunk;
+        }
+        var chars: int32 = 0;
+        var bytes: int64 = 0;
+        while (chars < self.buffer.Len() && bytes < count) {
+            let unit: string = self.buffer.Substr(chars, 1);
+            bytes += unit.AsBytes().Len() as int64;
+            chars += 1;
+        }
+        if (bytes != count) {
+            Panic("redis: bulk reply split a UTF-8 sequence");
+        }
+        let out: string = self.buffer.Substr(0, chars);
+        self.buffer = self.buffer.Substr(chars, self.buffer.Len() - chars);
+        return out;
+    }
+}
+
+pub fn Connect(host: string, port: int32) -> RedisClient {
+    let handle: int64 = Net.TcpConnect(host + ":" + ToString(port));
+    Net.SetTimeout(handle, 5000);
+    return new RedisClient { handle: handle, buffer: "" };
+}
+
+pub fn ConnectUrl(url: string) -> RedisClient {
+    let text: string = url.Trim();
+    var rest: string = text;
+    if (text.StartsWith("redis://")) {
+        rest = text.Substr(8, text.Len() - 8);
+    }
+    var host: string = "127.0.0.1";
+    var port: int32 = 6379;
+    if (rest.Contains(":")) {
+        let parts: [string] = rest.Split(":");
+        host = parts[0];
+        port = ParseI32(parts[1]);
+    } else {
+        host = rest;
+    }
+    return Connect(host, port);
+}
+
+pub fn RespEncode(args: [string]) -> string {
+    var out: string = "*" + ToString(args.Len()) + "\r\n";
+    var i: int64 = 0;
+    while (i < args.Len()) {
+        let arg: string = args[i];
+        let bytes: int64 = Crypto.HexEncode(arg).Len() / 2;
+        out += "$" + ToString(bytes) + "\r\n" + arg + "\r\n";
+        i += 1;
+    }
+    return out;
+}
+
+// Offline decoder, useful for tests and for proxies that already have a
+// complete reply buffer. The streaming client above does not use it.
+pub class RespCursor {
+    text: string;
+    index: int64;
+}
+
+pub fn RespDecode(text: string) -> json {
+    let cursor = new RespCursor { text: text, index: 0 };
+    return RespDecodeAt(cursor);
+}
+
+fn RespDecodeAt(cursor: RespCursor) -> json {
+    let line: string = RespLine(cursor);
+    let kind: string = line.Substr(0, 1);
+    let body: string = line.Substr(1, line.Len() - 1);
+    if (kind == "+") {
+        return Json.FromString(body);
+    }
+    if (kind == "-") {
+        return Json.FromString("ERR:" + body);
+    }
+    if (kind == ":") {
+        return Json.FromI64(ParseI64(body));
+    }
+    if (kind == "$") {
+        let length: int64 = ParseI64(body);
+        if (length < 0) {
+            return Json.Null();
+        }
+        let data: string = RespTake(cursor, length);
+        let _: string = RespTake(cursor, 2);
+        return Json.FromString(data);
+    }
+    if (kind == "*") {
+        let count: int64 = ParseI64(body);
+        let out: json = Json.Array();
+        var i: int64 = 0;
+        while (i < count) {
+            Json.Push(out, RespDecodeAt(cursor));
+            i += 1;
+        }
+        return out;
+    }
+    Panic("redis: unknown RESP line `" + line + "`");
+    return Json.Null();
+}
+
+fn RespLine(cursor: RespCursor) -> string {
+    let tail: string = cursor.text.Substr(cursor.index as int32, (cursor.text.Len() - cursor.index) as int32);
+    let at: int64 = tail.IndexOf("\r\n");
+    if (at < 0) {
+        Panic("redis: incomplete RESP line");
+    }
+    let line: string = tail.Substr(0, at as int32);
+    cursor.index = cursor.index + at + 2;
+    return line;
+}
+
+fn RespTake(cursor: RespCursor, count: int64) -> string {
+    if (cursor.index + count > cursor.text.Len()) {
+        Panic("redis: incomplete RESP payload");
+    }
+    let out: string = cursor.text.Substr(cursor.index as int32, count as int32);
+    cursor.index += count;
+    return out;
+}

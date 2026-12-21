@@ -1,0 +1,241 @@
+// wang-mail — MIME message builder and SMTP command rendering.
+
+fn CRLF() -> string { return Crypto.HexDecode("0d0a"); }
+fn LF() -> string { return Crypto.HexDecode("0a"); }
+
+pub fn EncodeSubject(subject: string) -> string {
+    return "=?UTF-8?B?" + Crypto.Base64Encode(subject) + "?=";
+}
+
+pub fn Wrap76(text: string) -> string {
+    var out: string = "";
+    var i: int64 = 0;
+    while (i < text.Len()) {
+        var take: int64 = 76;
+        if (i + take > text.Len()) { take = text.Len() - i; }
+        if (i > 0) { out += CRLF(); }
+        out += text.Substr(i as int32, take as int32);
+        i += take;
+    }
+    return out;
+}
+
+pub fn JoinAddresses(to: List<string>) -> string {
+    var out: string = "";
+    var i: int64 = 0;
+    while (i < to.Len()) {
+        if (i > 0) { out += ", "; }
+        out += to.Get(i as int32);
+        i += 1;
+    }
+    return out;
+}
+
+pub fn BuildMessage(from: string, to: List<string>, subject: string, body: string) -> string {
+    var out: string = "";
+    out += "From: " + from + CRLF();
+    out += "To: " + JoinAddresses(to) + CRLF();
+    out += "Subject: " + EncodeSubject(subject) + CRLF();
+    out += "MIME-Version: 1.0" + CRLF();
+    out += "Content-Type: text/plain; charset=UTF-8" + CRLF();
+    out += "Content-Transfer-Encoding: base64" + CRLF();
+    out += CRLF();
+    out += Wrap76(Crypto.Base64Encode(body));
+    return out;
+}
+
+// Prefix lines beginning with '.' by an extra '.' (RFC 5321 transparency).
+pub fn DotStuff(text: string) -> string {
+    var out: string = "";
+    var at_line_start: bool = true;
+    var i: int64 = 0;
+    while (i < text.Len()) {
+        let c: string = text.Substr(i as int32, 1);
+        if (at_line_start && c == ".") { out += "."; }
+        out += c;
+        if (c == LF()) { at_line_start = true; }
+        else { at_line_start = false; }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn Helo(domain: string) -> string { return "HELO " + domain + CRLF(); }
+pub fn Ehlo(domain: string) -> string { return "EHLO " + domain + CRLF(); }
+pub fn AuthPlainPayload(user: string, pass: string) -> string {
+    return Crypto.Base64Encode(HasNul() + user + HasNul() + pass);
+}
+pub fn AuthPlainLine(user: string, pass: string) -> string { return "AUTH PLAIN " + AuthPlainPayload(user, pass) + CRLF(); }
+pub fn MailFrom(address: string) -> string { return "MAIL FROM:<" + address + ">" + CRLF(); }
+pub fn RcptTo(address: string) -> string { return "RCPT TO:<" + address + ">" + CRLF(); }
+pub fn DataCommand() -> string { return "DATA" + CRLF(); }
+pub fn QuitCommand() -> string { return "QUIT" + CRLF(); }
+
+pub class Reply {
+    Code: int64;
+    Text: string;
+}
+
+fn HasNul() -> string { return Crypto.HexDecode("00"); }
+
+pub fn ParseReply(line: string) -> Reply {
+    var sp: int64 = line.IndexOf(" ");
+    if (sp < 0) { sp = line.Len(); }
+    let code_text: string = line.Substr(0, sp as int32);
+    var code: int64 = 0;
+    if (code_text.Len() == 3) { code = code_text.ToI64(); }
+    var text: string = "";
+    if (sp < line.Len()) { text = line.Substr((sp + 1) as int32, line.Len() - (sp + 1) as int32); }
+    return new Reply { Code: code, Text: text };
+}
+
+// ---- Plaintext SMTP submission client (no TLS/AUTH; explicit local/test relay scope) ----
+
+pub class SmtpResult {
+    Ok: bool;
+    Code: int64;
+    Message: string;
+    Error: string;
+}
+
+fn ReadLine(h: int64, limit: int64) -> string {
+    var out: string = "";
+    var i: int64 = 0;
+    while (i < limit) {
+        let c: string = Net.TcpRecv(h, 1);
+        if (c == "") { break; }
+        out += c;
+        i += 1;
+        if (c == LF()) { break; }
+    }
+    return out;
+}
+
+fn ReadReply(h: int64) -> Reply {
+    var line: string = ReadLine(h, 4096);
+    var last: string = line.Trim();
+    var guard: int64 = 0;
+    while (guard < 128 && last.Len() >= 4 && last.Substr(3, 1) == "-") {
+        line = ReadLine(h, 4096);
+        if (line == "") { break; }
+        last = line.Trim();
+        guard += 1;
+    }
+    return ParseReply(last);
+}
+
+pub fn SmtpSend(hostport: string, domain: string, from: string, to: List<string>, subject: string, body: string) -> SmtpResult {
+    if (hostport == "") {
+        return new SmtpResult { Ok: false, Code: 0, Message: "", Error: "empty host" };
+    }
+    if (to.Len() == 0) {
+        return new SmtpResult { Ok: false, Code: 0, Message: "", Error: "no recipients" };
+    }
+    let h: int64 = Net.TcpConnect(hostport);
+    if (h <= 0) {
+        return new SmtpResult { Ok: false, Code: 0, Message: "", Error: "connect failed: " + hostport };
+    }
+    Net.SetTimeout(h, 10000);
+    let greeting: Reply = ReadReply(h);
+    if (greeting.Code != 220) {
+        Net.Close(h);
+        return new SmtpResult { Ok: false, Code: greeting.Code, Message: greeting.Text, Error: "unexpected greeting" };
+    }
+    let helo: string = Helo(domain);
+    Net.TcpSend(h, helo);
+    var r: Reply = ReadReply(h);
+    if (r.Code != 250) {
+        Net.Close(h);
+        return new SmtpResult { Ok: false, Code: r.Code, Message: r.Text, Error: "HELO rejected" };
+    }
+    return SubmitEnvelope(h, from, to, subject, body);
+}
+
+fn SubmitEnvelope(h: int64, from: string, to: List<string>, subject: string, body: string) -> SmtpResult {
+    Net.TcpSend(h, MailFrom(from));
+    var r: Reply = ReadReply(h);
+    if (r.Code != 250) {
+        Net.Close(h);
+        return new SmtpResult { Ok: false, Code: r.Code, Message: r.Text, Error: "MAIL FROM rejected" };
+    }
+    var i: int64 = 0;
+    while (i < to.Len()) {
+        Net.TcpSend(h, RcptTo(to.Get(i as int32)));
+        r = ReadReply(h);
+        if (r.Code != 250 && r.Code != 251) {
+            Net.Close(h);
+            return new SmtpResult { Ok: false, Code: r.Code, Message: r.Text, Error: "RCPT TO rejected" };
+        }
+        i += 1;
+    }
+    Net.TcpSend(h, DataCommand());
+    r = ReadReply(h);
+    if (r.Code != 354) {
+        Net.Close(h);
+        return new SmtpResult { Ok: false, Code: r.Code, Message: r.Text, Error: "DATA rejected" };
+    }
+    let message: string = BuildMessage(from, to, subject, body);
+    let payload: string = DotStuff(message) + CRLF() + "." + CRLF();
+    Net.TcpSend(h, payload);
+    r = ReadReply(h);
+    if (r.Code != 250) {
+        Net.Close(h);
+        return new SmtpResult { Ok: false, Code: r.Code, Message: r.Text, Error: "message rejected" };
+    }
+    Net.TcpSend(h, QuitCommand());
+    let bye: Reply = ReadReply(h);
+    Net.Close(h);
+    return new SmtpResult { Ok: true, Code: r.Code, Message: r.Text, Error: "" };
+}
+
+// Plaintext SMTP submission with EHLO and AUTH PLAIN (fallback AUTH LOGIN).
+pub fn SmtpSendAuth(hostport: string, domain: string, from: string, to: List<string>, subject: string, body: string, user: string, pass: string) -> SmtpResult {
+    if (hostport == "") {
+        return new SmtpResult { Ok: false, Code: 0, Message: "", Error: "empty host" };
+    }
+    if (to.Len() == 0) {
+        return new SmtpResult { Ok: false, Code: 0, Message: "", Error: "no recipients" };
+    }
+    let h: int64 = Net.TcpConnect(hostport);
+    if (h <= 0) {
+        return new SmtpResult { Ok: false, Code: 0, Message: "", Error: "connect failed: " + hostport };
+    }
+    Net.SetTimeout(h, 10000);
+    let greeting: Reply = ReadReply(h);
+    if (greeting.Code != 220) {
+        Net.Close(h);
+        return new SmtpResult { Ok: false, Code: greeting.Code, Message: greeting.Text, Error: "unexpected greeting" };
+    }
+    Net.TcpSend(h, Ehlo(domain));
+    var r: Reply = ReadReply(h);
+    if (r.Code != 250) {
+        Net.Close(h);
+        return new SmtpResult { Ok: false, Code: r.Code, Message: r.Text, Error: "EHLO rejected" };
+    }
+    Net.TcpSend(h, AuthPlainLine(user, pass));
+    r = ReadReply(h);
+    if (r.Code == 334) {
+        Net.TcpSend(h, AuthPlainPayload(user, pass) + CRLF());
+        r = ReadReply(h);
+    } else if (r.Code == 500 || r.Code == 502 || r.Code == 504) {
+        Net.TcpSend(h, "AUTH LOGIN" + CRLF());
+        r = ReadReply(h);
+        if (r.Code != 334) {
+            Net.Close(h);
+            return new SmtpResult { Ok: false, Code: r.Code, Message: r.Text, Error: "AUTH LOGIN rejected" };
+        }
+        Net.TcpSend(h, Crypto.Base64Encode(user) + CRLF());
+        r = ReadReply(h);
+        if (r.Code != 334) {
+            Net.Close(h);
+            return new SmtpResult { Ok: false, Code: r.Code, Message: r.Text, Error: "AUTH user rejected" };
+        }
+        Net.TcpSend(h, Crypto.Base64Encode(pass) + CRLF());
+        r = ReadReply(h);
+    }
+    if (r.Code != 235) {
+        Net.Close(h);
+        return new SmtpResult { Ok: false, Code: r.Code, Message: r.Text, Error: "AUTH failed" };
+    }
+    return SubmitEnvelope(h, from, to, subject, body);
+}

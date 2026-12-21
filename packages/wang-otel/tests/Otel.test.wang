@@ -1,0 +1,121 @@
+import "../src/lib.wang" as otel;
+
+@Test
+fn attributes_are_sorted_and_escaped() {
+    let a: Map<string, string> = Map.New();
+    a.Set("z", "last");
+    a.Set("a", "line1\n\"q\"");
+    let text: string = otel.AttributesJson(a);
+    Assert(text.StartsWith(r#"{"a":{"stringValue":"line1\n\"q\""},"z":"#));
+    Assert(text.Contains(r#""z":{"stringValue":"last"}"#));
+}
+
+@Test
+fn counter_json_parses() {
+    let a: Map<string, string> = Map.New();
+    a.Set("host", "mac");
+    let j = Json.Parse(otel.CounterJson("requests", "1", 7, a));
+    Assert(Json.Has(j, "sum"));
+}
+
+@Test
+fn gauge_and_histogram_json_parse() {
+    let a: Map<string, string> = Map.New();
+    let g = Json.Parse(otel.GaugeJson("temp", "Cel", 36.5, a));
+    Assert(Json.Has(g, "gauge"));
+    let h = Json.Parse(otel.HistogramJson("lat", "ms", 3, 4.5, a));
+    Assert(Json.Has(h, "histogram"));
+}
+
+@Test
+fn span_json_marks_error_status() {
+    let a: Map<string, string> = Map.New();
+    let ok = Json.Parse(otel.SpanJson("t1", "s1", "load", 10, 20, 0, a));
+    Assert(Json.AsString(Json.Get(Json.Get(ok, "status"), "code")) == "STATUS_CODE_OK");
+    let err = Json.Parse(otel.SpanJson("t1", "s2", "save", 10, 20, 1, a));
+    Assert(Json.AsString(Json.Get(Json.Get(err, "status"), "code")) == "STATUS_CODE_ERROR");
+}
+
+@Test
+fn export_bundles_metrics_and_spans() {
+    let a: Map<string, string> = Map.New();
+    let metrics: List<string> = List.New();
+    metrics.Push(otel.CounterJson("c", "1", 1, a));
+    let spans: List<string> = List.New();
+    spans.Push(otel.SpanJson("t", "s", "op", 1, 2, 0, a));
+    let j = Json.Parse(otel.ExportJson("game-server", metrics, spans));
+    Assert(Json.Has(j, "resourceMetrics"));
+    Assert(Json.Has(j, "resourceSpans"));
+    Assert(otel.ExportJson("game-server", metrics, spans).Contains("\"service.name\""));
+}
+
+fn otel_http_server(addr: Channel<string>, body: Channel<string>, ready: Channel<int>) {
+    let listener = Net.TcpListen("127.0.0.1:0");
+    addr.Send(Net.LocalAddr(listener));
+    let sock: int64 = Net.TcpAccept(listener);
+    Net.SetTimeout(sock, 5000);
+    var got: string = "";
+    while (got.IndexOf("\r\n\r\n") < 0) {
+        let chunk: string = Net.TcpRecv(sock, 4096);
+        if (chunk == "") { break; }
+        got += chunk;
+    }
+    body.Send(got);
+    Net.TcpSend(sock, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    Net.Close(sock);
+    ready.Send(1);
+    Net.Close(listener);
+}
+
+@Test
+fn otlp_http_export_uses_real_socket_and_endpoints() {
+    let a: Map<string, string> = Map.New();
+    let metrics: List<string> = List.New();
+    metrics.Push(otel.CounterJson("requests", "1", 7, a));
+    let mp: string = otel.MetricsPayload("game-server", metrics);
+    Assert(mp.StartsWith(r#"{"resourceMetrics":"#));
+    Assert(!mp.Contains("resourceSpans"));
+    let req: string = otel.BuildHttpPost("http://127.0.0.1:4318", otel.MetricsPath(), mp);
+    Assert(req.StartsWith("POST /v1/metrics HTTP/1.1\r\nHost: 127.0.0.1:4318\r\n"));
+    Assert(req.Contains("Content-Type: application/json"));
+    Assert(req.EndsWith(mp));
+    let rejected = otel.PostHttp("https://127.0.0.1:4318", otel.MetricsPath(), mp);
+    Assert(!rejected.Ok && rejected.Error.Contains("https rejected"));
+    let addr: Channel<string> = Channel.Create(1);
+    let ready: Channel<int> = Channel.Create(1);
+    let body: Channel<string> = Channel.Create(1);
+    wang func otel_http_server(addr, body, ready);
+    let endpoint = "http://" + addr.Receive();
+    let result = otel.ExportMetrics(endpoint, "game-server", metrics);
+    Assert(result.Ok && result.Status == 200 && result.Body == "ok");
+    let received: string = body.Receive();
+    Assert(received.StartsWith("POST /v1/metrics HTTP/1.1"));
+    Assert(received.Contains("\"resourceMetrics\""));
+    AssertEq(ready.Receive(), 1);
+    let spans: List<string> = List.New();
+    spans.Push(otel.SpanJson("t", "s", "op", 1, 2, 0, a));
+    let tp: string = otel.TracesPayload("game-server", spans);
+    Assert(tp.StartsWith(r#"{"resourceSpans":"#));
+    Assert(!tp.Contains("resourceMetrics"));
+}
+
+@Test
+fn traceparent_format_parse_and_child() {
+    let trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let span = "00f067aa0ba902b7";
+    let header = otel.FormatTraceparent(trace, span, true);
+    AssertEq(header, "00-" + trace + "-" + span + "-01");
+    let ctx = otel.ParseTraceparent(header);
+    Assert(ctx.Ok && ctx.Sampled && ctx.Flags == 1);
+    AssertEq(ctx.TraceId, trace);
+    AssertEq(ctx.SpanId, span);
+    let child = otel.ChildTraceparent(ctx, "b7ad6b7169203331");
+    AssertEq(child, "00-" + trace + "-b7ad6b7169203331-01");
+    AssertEq(otel.FormatTraceparent("00000000000000000000000000000000", span, true), "");
+    AssertEq(otel.FormatTraceparent(trace, "0000000000000000", true), "");
+    Assert(otel.ParseTraceparent("00-00000000000000000000000000000000-" + span + "-01").Error == "zero_id");
+    Assert(otel.ParseTraceparent("01-" + trace + "-" + span + "-01").Error == "unsupported_version");
+    Assert(otel.ParseTraceparent("00-GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG-" + span + "-01").Error == "invalid_hex");
+    Assert(otel.ParseTraceparent("bad").Error == "malformed");
+    Assert(!otel.ParseTraceparent("00-" + trace + "-" + span + "-00").Sampled);
+}

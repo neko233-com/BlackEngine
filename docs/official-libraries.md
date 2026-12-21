@@ -141,3 +141,39 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 ## 追加：wang-http 内置二方库
 
 `packages/wang-http`（上游 `github.com/neko233-com/wang-http`，`9aebd15`）已 vendoring 进 BlackEngine：HTTP 请求/响应构建、路由、明文 HTTP 客户端、chunked、重定向、urlencoded 表单与 multipart。自有测试 VM 12/12；SharedLibraries 新增请求渲染与响应解析断言，VM/native 7/7。
+
+## 全量官方基础库补全（2026-12-21）
+
+将剩余 26 个官方二方库全部 vendoring 到 `packages/`，BlackEngine 现已覆盖 `wang/libraries/` 全部官方库（0 缺失）：
+
+| 库 | 能力 |
+| --- | --- |
+| `packages/wang-base64` | Base64 编码/URL-safe/解码校验 |
+| `packages/wang-bloom` | Bloom Filter |
+| `packages/wang-bytemsg233` | varint/zigzag 二进制读写 |
+| `packages/wang-cache` | TTL 内存缓存 |
+| `packages/wang-codec` | ULEB128/SLEB128/ZigZag/Base58/Base62 |
+| `packages/wang-csv` | CSV 解析/序列化/对象表 |
+| `packages/wang-guava` | 字符串/集合工具集 |
+| `packages/wang-id` | Snowflake ID 与 Base62 |
+| `packages/wang-jwt` | HS256 JWT 签发/校验/Claim |
+| `packages/wang-kafka` | Kafka 协议原语与帧 |
+| `packages/wang-log` | 结构化日志与级别过滤 |
+| `packages/wang-mail` | SMTP 消息构建与命令 |
+| `packages/wang-mysql` | MySQL 转义/查询构建/协议 |
+| `packages/wang-orm` | 实体 DDL/DML SQL 生成 |
+| `packages/wang-otel` | OTel 指标/Span JSON 导出 |
+| `packages/wang-pg` | PostgreSQL 协议消息与 SCRAM |
+| `packages/wang-pool` | 对象/连接池 |
+| `packages/wang-prometheus` | 指标注册表与文本暴露 |
+| `packages/wang-qcp` | QCP 包编解码与帧收发 |
+| `packages/wang-redis` | RESP 编解码与命令构建 |
+| `packages/wang-retry` | 指数/线性退避与抖动 |
+| `packages/wang-ringbuffer` | 环形缓冲区 |
+| `packages/wang-semver` | SemVer 解析/比较/约束 |
+| `packages/wang-timeutil` | 日期/时长工具 |
+| `packages/wang-url` | URL 解析与 Percent/Query 编解码 |
+| `packages/wang-uuid` | UUID v4/v7 与校验 |
+| `packages/wang-validation` | 邮箱/URL/手机号/范围校验 |
+
+每个库保留上游 `wang.toml`、`src/`、`tests/`、`README.md`、`README-CN.md`；各自测试 VM 全部通过（3–9 用例/库）。`tests/SharedLibraries.test.wang` 增加 `all_official_infrastructure_libraries_work_together` 覆盖全部 26 库的确定性冒烟断言，根测试 VM 8/8、native 8/8。

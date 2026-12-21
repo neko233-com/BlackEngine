@@ -1,0 +1,278 @@
+// wang-pg — PostgreSQL wire codec: startup/query frames, SCRAM-SHA-256 client, simple query text results.
+// No TLS and no extended query protocol.
+
+import baseenc;
+
+fn HexByte(v: int64) -> string {
+    let digits: string = "0123456789abcdef";
+    return digits.Substr(((v % 256) / 16) as int32, 1) + digits.Substr(((v % 256) % 16) as int32, 1);
+}
+
+fn IntHexBE(v: int64, width: int64) -> string {
+    var out: string = "";
+    var x: int64 = v;
+    var i: int64 = 0;
+    while (i < width) {
+        out = HexByte(x % 256) + out;
+        x = x / 256;
+        i += 1;
+    }
+    return out;
+}
+
+fn HexVal(c: string) -> int64 {
+    if (c >= "0" && c <= "9") { return c.ToI64(); }
+    if (c == "a") { return 10; }
+    if (c == "b") { return 11; }
+    if (c == "c") { return 12; }
+    if (c == "d") { return 13; }
+    if (c == "e") { return 14; }
+    if (c == "f") { return 15; }
+    return 0;
+}
+
+fn ReadBE(hex: string, char_pos: int64, width: int64) -> int64 {
+    var v: int64 = 0;
+    var i: int64 = 0;
+    while (i < width) {
+        let hi: int64 = HexVal(hex.Substr((char_pos + i * 2) as int32, 1));
+        let lo: int64 = HexVal(hex.Substr((char_pos + i * 2 + 1) as int32, 1));
+        v = v * 256 + hi * 16 + lo;
+        i += 1;
+    }
+    return v;
+}
+
+fn CString(s: string) -> string {
+    return Crypto.HexEncode(s) + "00";
+}
+
+pub fn StartupMessage(user: string, database: string) -> string {
+    let body: string = "00030000" + CString("user") + CString(user) + CString("database") + CString(database) + "00";
+    return IntHexBE(body.Len() / 2 + 4, 4) + body;
+}
+
+pub fn QueryMessage(sql: string) -> string {
+    let body: string = CString(sql);
+    return "51" + IntHexBE(body.Len() / 2 + 4, 4) + body;
+}
+
+pub fn PasswordMessage(password: string) -> string {
+    let body: string = CString(password);
+    return "70" + IntHexBE(body.Len() / 2 + 4, 4) + body;
+}
+
+pub fn TerminateMessage() -> string {
+    return "5800000004";
+}
+
+fn ScramEscape(name: string) -> string {
+    var out: string = name.Replace("=", "=3D");
+    out = out.Replace(",", "=2C");
+    return out;
+}
+
+pub fn ScramClientFirstBare(username: string, nonce: string) -> string {
+    return "n=" + ScramEscape(username) + ",r=" + nonce;
+}
+
+pub fn ScramClientFirst(username: string, nonce: string) -> string {
+    return "n,," + ScramClientFirstBare(username, nonce);
+}
+
+fn XorTable() -> List<string> {
+    let t: List<string> = List.New();
+    t.Push("0123456789abcdef"); t.Push("1032547698badcfe");
+    t.Push("23016745ab89efcd"); t.Push("32107654ba98fedc");
+    t.Push("45670123cdef89ab"); t.Push("54761032dcfe98ba");
+    t.Push("67452301efcdab89"); t.Push("76543210fedcba98");
+    t.Push("89abcdef01234567"); t.Push("98badcfe10325476");
+    t.Push("ab89efcd23016745"); t.Push("ba98fedc32107654");
+    t.Push("cdef89ab45670123"); t.Push("dcfe98ba54761032");
+    t.Push("efcdab8967452301"); t.Push("fedcba9876543210");
+    return t;
+}
+
+fn XorHex(a: string, b: string) -> string {
+    let table = XorTable();
+    var out: string = "";
+    var i: int64 = 0;
+    while (i < a.Len()) {
+        let ra: int64 = HexVal(a.Substr(i as int32, 1));
+        let rb: int64 = HexVal(b.Substr(i as int32, 1));
+        out += table.Get(ra as int32).Substr(rb as int32, 1);
+        i += 1;
+    }
+    return out;
+}
+
+pub class ScramFinal {
+    Ok: bool;
+    ClientFinal: string;
+    ClientProofB64: string;
+    ExpectedServerSignatureB64: string;
+    ServerFirst: string;
+    Error: string;
+}
+
+fn FieldValue(text: string, key: string) -> string {
+    let parts = text.Split(",");
+    var i: int64 = 0;
+    while (i < parts.Len()) {
+        let p: string = parts.Get(i as int32);
+        if (p.StartsWith(key + "=")) { return p.Substr(key.Len() + 1, p.Len() - key.Len() - 1); }
+        i += 1;
+    }
+    return "";
+}
+
+pub fn ScramClientFinal(client_first_bare: string, server_first: string, password: string) -> ScramFinal {
+    let server_nonce: string = FieldValue(server_first, "r");
+    let salt_b64: string = FieldValue(server_first, "s");
+    let iter_text: string = FieldValue(server_first, "i");
+    if (server_nonce == "" || salt_b64 == "" || iter_text == "") {
+        return new ScramFinal { Ok: false, ClientFinal: "", ClientProofB64: "", ExpectedServerSignatureB64: "", ServerFirst: server_first, Error: "malformed_server_first" };
+    }
+    let salt_decoded = baseenc.base64(true).decode(salt_b64);
+    if (!salt_decoded.ok) {
+        return new ScramFinal { Ok: false, ClientFinal: "", ClientProofB64: "", ExpectedServerSignatureB64: "", ServerFirst: server_first, Error: "invalid_salt" };
+    }
+    let salt_hex: string = Crypto.HexEncode(salt_decoded.data);
+    let iterations: int64 = ParseI64(iter_text);
+    let salted_hex: string = Crypto.Pbkdf2Sha256Hex(Crypto.HexEncode(password), salt_hex, iterations);
+    let client_key: string = Crypto.HmacSha256Hex(salted_hex, Crypto.HexEncode("Client Key"));
+    let stored_key: string = Crypto.Sha256Hex(client_key);
+    let final_no_proof: string = "c=biws,r=" + server_nonce;
+    let auth_message: string = client_first_bare + "," + server_first + "," + final_no_proof;
+    let client_sig: string = Crypto.HmacSha256Hex(stored_key, Crypto.HexEncode(auth_message));
+    let proof_hex: string = XorHex(client_key, client_sig);
+    let proof_b64: string = baseenc.base64(true).encode(Crypto.HexDecodeBytes(proof_hex));
+    let server_key: string = Crypto.HmacSha256Hex(salted_hex, Crypto.HexEncode("Server Key"));
+    let server_sig_hex: string = Crypto.HmacSha256Hex(server_key, Crypto.HexEncode(auth_message));
+    let server_sig_b64: string = baseenc.base64(true).encode(Crypto.HexDecodeBytes(server_sig_hex));
+    return new ScramFinal {
+        Ok: true,
+        ClientFinal: final_no_proof + ",p=" + proof_b64,
+        ClientProofB64: proof_b64,
+        ExpectedServerSignatureB64: server_sig_b64,
+        ServerFirst: server_first,
+        Error: ""
+    };
+}
+
+pub fn ScramVerifyServerFinal(server_final: string, expected_b64: string) -> bool {
+    if (!server_final.StartsWith("v=")) { return false; }
+    return server_final.Substr(2, server_final.Len() - 2) == expected_b64;
+}
+
+pub class Table {
+    Ok: bool;
+    Columns: List<string>;
+    Rows: List<List<string>>;
+    CommandTag: string;
+    Ready: bool;
+    Error: string;
+}
+
+fn ReadCString(hex: string, pos: int64) -> string {
+    var end: int64 = pos;
+    while (end + 2 <= hex.Len()) {
+        if (hex.Substr(end as int32, 2) == "00") { break; }
+        end += 2;
+    }
+    return Crypto.HexDecode(hex.Substr(pos as int32, (end - pos) as int32));
+}
+
+// Decode the concatenated backend messages of a simple query response (hex dump).
+pub fn ParseSimpleQuery(hex: string) -> Table {
+    let columns: List<string> = List.New();
+    let rows: List<List<string>> = List.New();
+    var tag: string = "";
+    var ready: bool = false;
+    var err: string = "";
+    var pos: int64 = 0;
+    while (pos + 10 <= hex.Len()) {
+        let mtype: string = hex.Substr(pos as int32, 2);
+        let mlen: int64 = ReadBE(hex, pos + 2, 4);
+        if (mlen < 4) { err = "bad_message_length"; break; }
+        let body_start: int64 = pos + 10;
+        let body_end: int64 = body_start + (mlen - 4) * 2;
+        if (body_end > hex.Len()) { err = "truncated_message"; break; }
+        if (mtype == "54") {
+            let n: int64 = ReadBE(hex, body_start, 2);
+            var p: int64 = body_start + 4;
+            var i: int64 = 0;
+            while (i < n && p < body_end) {
+                columns.Push(ReadCString(hex, p));
+                var name_end: int64 = p;
+                while (name_end < body_end && hex.Substr(name_end as int32, 2) != "00") { name_end += 2; }
+                p = name_end + 2 + 36;
+                i += 1;
+            }
+        } else if (mtype == "44") {
+            let n: int64 = ReadBE(hex, body_start, 2);
+            var p: int64 = body_start + 4;
+            let row: List<string> = List.New();
+            var i: int64 = 0;
+            while (i < n && p + 8 <= body_end) {
+                let flen: int64 = ReadBE(hex, p, 4);
+                p += 8;
+                if (flen < 0) { row.Push(""); }
+                else {
+                    row.Push(Crypto.HexDecode(hex.Substr(p as int32, (flen * 2) as int32)));
+                    p += flen * 2;
+                }
+                i += 1;
+            }
+            rows.Push(row);
+        } else if (mtype == "43") {
+            tag = ReadCString(hex, body_start);
+        } else if (mtype == "45") {
+            var p: int64 = body_start;
+            while (p < body_end) {
+                let code: string = hex.Substr(p as int32, 2);
+                p += 2;
+                let msg: string = ReadCString(hex, p);
+                while (p < body_end && hex.Substr(p as int32, 2) != "00") { p += 2; }
+                p += 2;
+                if (code == "4d") { err = msg; }
+            }
+        } else if (mtype == "5a") {
+            ready = true;
+        }
+        pos = body_end;
+    }
+    if (err != "") {
+        return new Table { Ok: false, Columns: columns, Rows: rows, CommandTag: tag, Ready: ready, Error: err };
+    }
+    return new Table { Ok: true, Columns: columns, Rows: rows, CommandTag: tag, Ready: ready, Error: "" };
+}
+
+fn Message(hex_type: string, body: string) -> string {
+    return hex_type + IntHexBE(body.Len() / 2 + 4, 4) + body;
+}
+
+// Helpers for offline tests: build RowDescription/DataRow/CommandComplete/ReadyForQuery hex.
+pub fn RowDescription(cols: List<string>) -> string {
+    var body: string = IntHexBE(cols.Len(), 2);
+    var i: int64 = 0;
+    while (i < cols.Len()) {
+        body += CString(cols.Get(i as int32)) + IntHexBE(0, 4) + IntHexBE(0, 2) + IntHexBE(0, 4) + IntHexBE(25, 2) + IntHexBE(0, 4) + IntHexBE(0, 2);
+        i += 1;
+    }
+    return Message("54", body);
+}
+
+pub fn DataRow(values: List<string>) -> string {
+    var body: string = IntHexBE(values.Len(), 2);
+    var i: int64 = 0;
+    while (i < values.Len()) {
+        let vh: string = Crypto.HexEncode(values.Get(i as int32));
+        body += IntHexBE(vh.Len() / 2, 4) + vh;
+        i += 1;
+    }
+    return Message("44", body);
+}
+
+pub fn CommandComplete(tag: string) -> string { return Message("43", CString(tag)); }
+pub fn ReadyForQuery() -> string { return Message("5a", "49"); }

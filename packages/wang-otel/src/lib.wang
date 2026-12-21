@@ -1,0 +1,253 @@
+// wang-otel — Minimal OpenTelemetry-style metrics/spans and OTLP-ish JSON serializer (no network export).
+
+fn Q(s: string) -> string { return Json.Stringify(Json.FromString(s)); }
+
+fn SortedKeys(m: Map<string, string>) -> List<string> {
+    let keys: List<string> = List.New();
+    let raw = m.Keys();
+    var i: int64 = 0;
+    while (i < raw.Len()) {
+        let k: string = raw.Get(i as int32);
+        var j: int64 = 0;
+        var placed: bool = false;
+        while (j < keys.Len()) {
+            if (k < keys.Get(j as int32)) { keys.Insert(j as int32, k); placed = true; break; }
+            j += 1;
+        }
+        if (!placed) { keys.Push(k); }
+        i += 1;
+    }
+    return keys;
+}
+
+pub fn AttributesJson(attrs: Map<string, string>) -> string {
+    let keys = SortedKeys(attrs);
+    var out: string = "\{";
+    var i: int64 = 0;
+    while (i < keys.Len()) {
+        if (i > 0) { out += ","; }
+        let k: string = keys.Get(i as int32);
+        out += Q(k) + ":\{\"stringValue\":" + Q(attrs.Get(k)) + "\}";
+        i += 1;
+    }
+    out += "\}";
+    return out;
+}
+
+pub fn CounterJson(name: string, unit: string, value: int64, attrs: Map<string, string>) -> string {
+    return "\{\"name\":" + Q(name) + ",\"unit\":" + Q(unit) + ",\"sum\":\{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[\{\"asInt\":" + "{value}" + ",\"attributes\":" + AttributesJson(attrs) + "\}]\}\}";
+}
+
+pub fn GaugeJson(name: string, unit: string, value: float64, attrs: Map<string, string>) -> string {
+    return "\{\"name\":" + Q(name) + ",\"unit\":" + Q(unit) + ",\"gauge\":\{\"dataPoints\":[\{\"asDouble\":" + "{value}" + ",\"attributes\":" + AttributesJson(attrs) + "\}]\}\}";
+}
+
+pub fn HistogramJson(name: string, unit: string, count: int64, sum: float64, attrs: Map<string, string>) -> string {
+    return "\{\"name\":" + Q(name) + ",\"unit\":" + Q(unit) + ",\"histogram\":\{\"aggregationTemporality\":2,\"dataPoints\":[\{\"count\":" + "{count}" + ",\"sum\":" + "{sum}" + ",\"attributes\":" + AttributesJson(attrs) + "\}]\}\}";
+}
+
+pub fn SpanJson(trace_id: string, span_id: string, name: string, start_ns: int64, end_ns: int64, status_code: int64, attrs: Map<string, string>) -> string {
+    var status: string = "STATUS_CODE_OK";
+    if (status_code != 0) { status = "STATUS_CODE_ERROR"; }
+    return "\{\"traceId\":" + Q(trace_id) + ",\"spanId\":" + Q(span_id) + ",\"name\":" + Q(name) + ",\"kind\":1,\"startTimeUnixNano\":" + "{start_ns}" + ",\"endTimeUnixNano\":" + "{end_ns}" + ",\"attributes\":" + AttributesJson(attrs) + ",\"status\":\{\"code\":" + Q(status) + "\}\}";
+}
+
+pub fn ExportJson(service: string, metrics: List<string>, spans: List<string>) -> string {
+    var m: string = "[";
+    var i: int64 = 0;
+    while (i < metrics.Len()) {
+        if (i > 0) { m += ","; }
+        m += metrics.Get(i as int32);
+        i += 1;
+    }
+    m += "]";
+    var s: string = "[";
+    i = 0;
+    while (i < spans.Len()) {
+        if (i > 0) { s += ","; }
+        s += spans.Get(i as int32);
+        i += 1;
+    }
+    s += "]";
+    let res: string = "\{\"attributes\":[\{\"key\":\"service.name\",\"value\":\{\"stringValue\":" + Q(service) + "\}\}]\}";
+    return "\{\"resourceMetrics\":[\{\"resource\":" + res + ",\"scopeMetrics\":[\{\"scope\":\{\"name\":\"wang-otel\"\},\"metrics\":" + m + "\}]\}],\"resourceSpans\":[\{\"resource\":" + res + ",\"scopeSpans\":[\{\"scope\":\{\"name\":\"wang-otel\"\},\"spans\":" + s + "\}]\}]\}";
+}
+
+// ---- OTLP/HTTP JSON export (plaintext only; https is explicitly rejected) ----
+
+pub class HttpResult {
+    Ok: bool;
+    Status: int64;
+    Body: string;
+    Error: string;
+}
+
+pub fn MetricsPath() -> string { return "/v1/metrics"; }
+pub fn TracesPath() -> string { return "/v1/traces"; }
+
+fn ResourceJson(service: string) -> string {
+    return "\{\"attributes\":[\{\"key\":\"service.name\",\"value\":\{\"stringValue\":" + Q(service) + "\}\}]\}";
+}
+
+fn JoinStrings(items: List<string>) -> string {
+    var out: string = "[";
+    var i: int64 = 0;
+    while (i < items.Len()) {
+        if (i > 0) { out += ","; }
+        out += items.Get(i as int32);
+        i += 1;
+    }
+    out += "]";
+    return out;
+}
+
+pub fn MetricsPayload(service: string, metrics: List<string>) -> string {
+    return "\{\"resourceMetrics\":[\{\"resource\":" + ResourceJson(service) + ",\"scopeMetrics\":[\{\"scope\":\{\"name\":\"wang-otel\"\},\"metrics\":" + JoinStrings(metrics) + "\}]\}]\}";
+}
+
+pub fn TracesPayload(service: string, spans: List<string>) -> string {
+    return "\{\"resourceSpans\":[\{\"resource\":" + ResourceJson(service) + ",\"scopeSpans\":[\{\"scope\":\{\"name\":\"wang-otel\"\},\"spans\":" + JoinStrings(spans) + "\}]\}]\}";
+}
+
+pub fn BuildHttpPost(endpoint: string, path: string, body: string) -> string {
+    var hostport: string = endpoint;
+    if (hostport.StartsWith("http://")) {
+        hostport = hostport.Substr(7, hostport.Len() - 7);
+    }
+    let slash: int64 = hostport.IndexOf("/");
+    if (slash >= 0) {
+        hostport = hostport.Substr(0, slash as int32);
+    }
+    return "POST " + path + " HTTP/1.1\r\nHost: " + hostport + "\r\nContent-Type: application/json\r\nContent-Length: " + "{body.AsBytes().Len()}" + "\r\nConnection: close\r\n\r\n" + body;
+}
+
+pub fn PostHttp(endpoint: string, path: string, body: string) -> HttpResult {
+    if (!endpoint.StartsWith("http://")) {
+        return new HttpResult { Ok: false, Status: 0, Body: "", Error: "only http:// endpoints are supported (https rejected)" };
+    }
+    var hostport: string = endpoint.Substr(7, endpoint.Len() - 7);
+    let slash: int64 = hostport.IndexOf("/");
+    if (slash >= 0) {
+        hostport = hostport.Substr(0, slash as int32);
+    }
+    if (hostport == "") {
+        return new HttpResult { Ok: false, Status: 0, Body: "", Error: "empty endpoint host" };
+    }
+    let h: int64 = Net.TcpConnect(hostport);
+    if (h <= 0) {
+        return new HttpResult { Ok: false, Status: 0, Body: "", Error: "connect failed: " + hostport };
+    }
+    Net.SetTimeout(h, 5000);
+    let request: string = BuildHttpPost(endpoint, path, body);
+    if (Net.TcpSend(h, request) != request.AsBytes().Len()) {
+        Net.Close(h);
+        return new HttpResult { Ok: false, Status: 0, Body: "", Error: "short write" };
+    }
+    var response: string = "";
+    while (response.AsBytes().Len() < 1048576) {
+        let chunk: string = Net.TcpRecv(h, 4096);
+        if (chunk == "") { break; }
+        response += chunk;
+    }
+    Net.Close(h);
+    let sp: int64 = response.IndexOf(" ");
+    if (sp < 0 || response.Len() < sp + 4) {
+        return new HttpResult { Ok: false, Status: 0, Body: response, Error: "malformed HTTP response" };
+    }
+    let status: int64 = Json.AsI64(Json.Parse(response.Substr((sp + 1) as int32, 3)));
+    var replyBody: string = "";
+    let cut: int64 = response.IndexOf("\r\n\r\n");
+    if (cut >= 0) {
+        replyBody = response.Substr((cut + 4) as int32, response.Len() - (cut + 4) as int32);
+    }
+    return new HttpResult { Ok: status >= 200 && status < 300, Status: status, Body: replyBody, Error: "" };
+}
+
+pub fn ExportMetrics(endpoint: string, service: string, metrics: List<string>) -> HttpResult {
+    return PostHttp(endpoint, MetricsPath(), MetricsPayload(service, metrics));
+}
+
+pub fn ExportTraces(endpoint: string, service: string, spans: List<string>) -> HttpResult {
+    return PostHttp(endpoint, TracesPath(), TracesPayload(service, spans));
+}
+
+// ---- W3C Trace Context (traceparent) ----
+
+pub class TraceContext {
+    Ok: bool;
+    TraceId: string;
+    SpanId: string;
+    Flags: int64;
+    Sampled: bool;
+    Error: string;
+}
+
+fn IsLowerHexBytes(text: string) -> bool {
+    if (text == "") { return false; }
+    var i: int64 = 0;
+    while (i < text.Len()) {
+        let c: string = text.Substr(i as int32, 1);
+        let ok: bool = (c >= "0" && c <= "9") || (c >= "a" && c <= "f");
+        if (!ok) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn AllZero(text: string) -> bool {
+    var i: int64 = 0;
+    while (i < text.Len()) {
+        if (text.Substr(i as int32, 1) != "0") { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+pub fn ValidTraceId(trace_id: string) -> bool {
+    return trace_id.Len() == 32 && IsLowerHexBytes(trace_id) && !AllZero(trace_id);
+}
+
+pub fn ValidSpanId(span_id: string) -> bool {
+    return span_id.Len() == 16 && IsLowerHexBytes(span_id) && !AllZero(span_id);
+}
+
+pub fn FormatTraceparent(trace_id: string, span_id: string, sampled: bool) -> string {
+    if (!ValidTraceId(trace_id) || !ValidSpanId(span_id)) { return ""; }
+    if (sampled) { return "00-" + trace_id + "-" + span_id + "-01"; }
+    return "00-" + trace_id + "-" + span_id + "-00";
+}
+
+pub fn ParseTraceparent(header: string) -> TraceContext {
+    let parts = header.Trim().Split("-");
+    if (parts.Len() != 4) {
+        return new TraceContext { Ok: false, TraceId: "", SpanId: "", Flags: 0, Sampled: false, Error: "malformed" };
+    }
+    if (parts.Get(0) != "00") {
+        return new TraceContext { Ok: false, TraceId: "", SpanId: "", Flags: 0, Sampled: false, Error: "unsupported_version" };
+    }
+    let trace_id: string = parts.Get(1);
+    let span_id: string = parts.Get(2);
+    let flag_text: string = parts.Get(3);
+    if (trace_id.Len() != 32 || span_id.Len() != 16 || flag_text.Len() != 2) {
+        return new TraceContext { Ok: false, TraceId: "", SpanId: "", Flags: 0, Sampled: false, Error: "malformed" };
+    }
+    if (!IsLowerHexBytes(trace_id) || !IsLowerHexBytes(span_id) || !IsLowerHexBytes(flag_text)) {
+        return new TraceContext { Ok: false, TraceId: "", SpanId: "", Flags: 0, Sampled: false, Error: "invalid_hex" };
+    }
+    if (AllZero(trace_id) || AllZero(span_id)) {
+        return new TraceContext { Ok: false, TraceId: "", SpanId: "", Flags: 0, Sampled: false, Error: "zero_id" };
+    }
+    var flags: int64 = 0;
+    if (flag_text.Substr(0, 1) == "1") { flags += 16; }
+    if (flag_text.Substr(1, 1) == "1") { flags += 1; }
+    return new TraceContext {
+        Ok: true, TraceId: trace_id, SpanId: span_id, Flags: flags,
+        Sampled: (flags % 2) == 1, Error: ""
+    };
+}
+
+// Builds a child traceparent with a new span id under the same trace id.
+pub fn ChildTraceparent(parent: TraceContext, child_span_id: string) -> string {
+    if (!parent.Ok) { return ""; }
+    return FormatTraceparent(parent.TraceId, child_span_id, parent.Sampled);
+}

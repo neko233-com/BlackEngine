@@ -1,0 +1,286 @@
+// wang-orm — Metadata-driven SQL builder, add-only migration planner and offline session log.
+// Works over any SQL dialect string; does not open sockets (use wang-pg / wang-mysql for wire).
+
+pub class Column {
+    Name: string;
+    SqlType: string;
+    PrimaryKey: bool;
+    NotNull: bool;
+    Default: string;
+}
+
+pub class Entity {
+    Table: string;
+    Columns: List<Column>;
+}
+
+pub fn NewEntity(table: string) -> Entity {
+    return new Entity { Table: table, Columns: List.New() };
+}
+
+pub fn AddColumn(e: Entity, name: string, sql_type: string, primary_key: bool, not_null: bool, default_sql: string) -> Entity {
+    let c = new Column { Name: name, SqlType: sql_type, PrimaryKey: primary_key, NotNull: not_null, Default: default_sql };
+    e.Columns.Push(c);
+    return e;
+}
+
+pub fn ColumnSql(c: Column) -> string {
+    var out: string = c.Name + " " + c.SqlType;
+    if (c.PrimaryKey) { out += " PRIMARY KEY"; }
+    else if (c.NotNull) { out += " NOT NULL"; }
+    if (c.Default != "") { out += " DEFAULT " + c.Default; }
+    return out;
+}
+
+pub fn CreateTableSql(e: Entity) -> string {
+    var out: string = "CREATE TABLE IF NOT EXISTS " + e.Table + " (";
+    var i: int64 = 0;
+    while (i < e.Columns.Len()) {
+        if (i > 0) { out += ", "; }
+        out += ColumnSql(e.Columns.Get(i as int32));
+        i += 1;
+    }
+    out += ");";
+    return out;
+}
+
+pub fn QuoteSql(value: string) -> string {
+    return "'" + value.Replace("'", "''") + "'";
+}
+
+fn Literal(value: string) -> string {
+    // Integers and decimals are inlined as-is; everything else is single-quoted.
+    if (value == "") { return QuoteSql(""); }
+    let first: string = value.Substr(0, 1);
+    var is_num: bool = (first >= "0" && first <= "9") || first == "-";
+    var dots: int64 = 0;
+    var i: int64 = 0;
+    while (i < value.Len()) {
+        let c: string = value.Substr(i as int32, 1);
+        if (c == ".") { dots += 1; }
+        else if (!(c >= "0" && c <= "9") && !(i == 0 && c == "-")) { is_num = false; }
+        i += 1;
+    }
+    if (is_num && dots <= 1) { return value; }
+    return QuoteSql(value);
+}
+
+fn ColumnNames(e: Entity) -> string {
+    var out: string = "";
+    var i: int64 = 0;
+    while (i < e.Columns.Len()) {
+        if (i > 0) { out += ", "; }
+        out += e.Columns.Get(i as int32).Name;
+        i += 1;
+    }
+    return out;
+}
+
+pub fn InsertSql(e: Entity, values: Map<string, string>) -> string {
+    var cols: string = "";
+    var vals: string = "";
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while (i < e.Columns.Len()) {
+        let name: string = e.Columns.Get(i as int32).Name;
+        if (values.Has(name)) {
+            if (n > 0) { cols += ", "; vals += ", "; }
+            cols += name;
+            vals += Literal(values.Get(name));
+            n += 1;
+        }
+        i += 1;
+    }
+    return "INSERT INTO " + e.Table + " (" + cols + ") VALUES (" + vals + ");";
+}
+
+pub fn SelectSql(e: Entity, where: string) -> string {
+    var out: string = "SELECT " + ColumnNames(e) + " FROM " + e.Table;
+    if (where != "") { out += " WHERE " + where; }
+    out += ";";
+    return out;
+}
+
+pub fn FindByPkSql(e: Entity, id: string) -> string {
+    var pk: string = "id";
+    var i: int64 = 0;
+    while (i < e.Columns.Len()) {
+        if (e.Columns.Get(i as int32).PrimaryKey) { pk = e.Columns.Get(i as int32).Name; }
+        i += 1;
+    }
+    return SelectSql(e, pk + " = " + Literal(id));
+}
+
+pub fn UpdateSql(e: Entity, id: string, values: Map<string, string>) -> string {
+    var pk: string = "id";
+    var sets: string = "";
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while (i < e.Columns.Len()) {
+        let col: Column = e.Columns.Get(i as int32);
+        if (col.PrimaryKey) { pk = col.Name; }
+        else if (values.Has(col.Name)) {
+            if (n > 0) { sets += ", "; }
+            sets += col.Name + " = " + Literal(values.Get(col.Name));
+            n += 1;
+        }
+        i += 1;
+    }
+    return "UPDATE " + e.Table + " SET " + sets + " WHERE " + pk + " = " + Literal(id) + ";";
+}
+
+pub fn DeleteSql(e: Entity, id: string) -> string {
+    var pk: string = "id";
+    var i: int64 = 0;
+    while (i < e.Columns.Len()) {
+        if (e.Columns.Get(i as int32).PrimaryKey) { pk = e.Columns.Get(i as int32).Name; }
+        i += 1;
+    }
+    return "DELETE FROM " + e.Table + " WHERE " + pk + " = " + Literal(id) + ";";
+}
+
+pub class Migration {
+    Sql: List<string>;
+    Warnings: List<string>;
+}
+
+fn FindEntity(tables: List<Entity>, name: string) -> Entity {
+    var i: int64 = 0;
+    while (i < tables.Len()) {
+        let e: Entity = tables.Get(i as int32);
+        if (e.Table == name) { return e; }
+        i += 1;
+    }
+    return new Entity { Table: "", Columns: List.New() };
+}
+
+fn HasColumn(e: Entity, name: string) -> bool {
+    var i: int64 = 0;
+    while (i < e.Columns.Len()) {
+        if (e.Columns.Get(i as int32).Name == name) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+// Add-only migration: creates missing tables and appends missing columns. Never drops or alters.
+pub fn PlanAddOnly(existing: List<Entity>, desired: List<Entity>) -> Migration {
+    let sql: List<string> = List.New();
+    let warnings: List<string> = List.New();
+    var i: int64 = 0;
+    while (i < desired.Len()) {
+        let want: Entity = desired.Get(i as int32);
+        let have: Entity = FindEntity(existing, want.Table);
+        if (have.Table == "") {
+            sql.Push(CreateTableSql(want));
+        } else {
+            var c: int64 = 0;
+            while (c < want.Columns.Len()) {
+                let col: Column = want.Columns.Get(c as int32);
+                if (!HasColumn(have, col.Name)) {
+                    sql.Push("ALTER TABLE " + want.Table + " ADD COLUMN " + ColumnSql(col) + ";");
+                } else {
+                    var found: Column = new Column { Name: "", SqlType: "", PrimaryKey: false, NotNull: false, Default: "" };
+                    var k: int64 = 0;
+                    while (k < have.Columns.Len()) {
+                        let hc: Column = have.Columns.Get(k as int32);
+                        if (hc.Name == col.Name) { found = hc; }
+                        k += 1;
+                    }
+                    if (found.SqlType != col.SqlType || found.NotNull != col.NotNull) {
+                        warnings.Push(want.Table + "." + col.Name + " differs; add-only migration keeps existing definition");
+                    }
+                }
+                c += 1;
+            }
+            var e: int64 = 0;
+            while (e < have.Columns.Len()) {
+                let hc: Column = have.Columns.Get(e as int32);
+                if (!HasColumn(want, hc.Name)) {
+                    warnings.Push(want.Table + "." + hc.Name + " is extra; add-only migration does not drop it");
+                }
+                e += 1;
+            }
+        }
+        i += 1;
+    }
+    return new Migration { Sql: sql, Warnings: warnings };
+}
+
+pub class Session {
+    Dialect: string;
+    Log: List<string>;
+}
+
+pub fn OpenSession(dialect: string) -> Session {
+    return new Session { Dialect: dialect.ToLower(), Log: List.New() };
+}
+
+pub fn Raw(s: Session, sql: string) -> string {
+    s.Log.Push(sql);
+    return sql;
+}
+
+// Render CRUD SQL through the session (CRUD helpers are dialect-neutral SQL here).
+pub fn ExecCreate(s: Session, e: Entity) -> string { return Raw(s, CreateTableSql(e)); }
+pub fn ExecInsert(s: Session, e: Entity, values: Map<string, string>) -> string { return Raw(s, InsertSql(e, values)); }
+pub fn ExecSelect(s: Session, e: Entity, where: string) -> string { return Raw(s, SelectSql(e, where)); }
+pub fn ExecUpdate(s: Session, e: Entity, id: string, values: Map<string, string>) -> string { return Raw(s, UpdateSql(e, id, values)); }
+pub fn ExecDelete(s: Session, e: Entity, id: string) -> string { return Raw(s, DeleteSql(e, id)); }
+
+// ---- Additional DDL/query helpers and session migration execution ----
+
+pub fn AddColumnSql(table: string, col: Column) -> string {
+    return "ALTER TABLE " + table + " ADD COLUMN " + ColumnSql(col) + ";";
+}
+
+pub fn DropColumnSql(table: string, name: string) -> string {
+    return "ALTER TABLE " + table + " DROP COLUMN " + name + ";";
+}
+
+pub fn DropTableSql(e: Entity) -> string {
+    return "DROP TABLE IF EXISTS " + e.Table + ";";
+}
+
+pub fn CreateIndexSql(e: Entity, index_name: string, columns: List<string>, unique: bool) -> string {
+    var cols: string = "";
+    var i: int64 = 0;
+    while (i < columns.Len()) {
+        if (i > 0) { cols += ", "; }
+        cols += columns.Get(i as int32);
+        i += 1;
+    }
+    var kind: string = "INDEX";
+    if (unique) { kind = "UNIQUE INDEX"; }
+    return "CREATE " + kind + " IF NOT EXISTS " + index_name + " ON " + e.Table + " (" + cols + ");";
+}
+
+pub fn CountSql(e: Entity, where: string) -> string {
+    var out: string = "SELECT COUNT(*) FROM " + e.Table;
+    if (where != "") { out += " WHERE " + where; }
+    out += ";";
+    return out;
+}
+
+pub fn SelectPageSql(e: Entity, where: string, order_by: string, limit: int64, offset: int64) -> string {
+    var out: string = SelectSql(e, where);
+    out = out.Substr(0, out.Len() - 1);
+    if (order_by != "") { out += " ORDER BY " + order_by; }
+    if (limit > 0) {
+        out += " LIMIT " + "{limit}";
+        if (offset > 0) { out += " OFFSET " + "{offset}"; }
+    }
+    out += ";";
+    return out;
+}
+
+pub fn ExecMigration(s: Session, m: Migration) -> List<string> {
+    let executed: List<string> = List.New();
+    var i: int64 = 0;
+    while (i < m.Sql.Len()) {
+        let sql: string = m.Sql.Get(i as int32);
+        executed.Push(Raw(s, sql));
+        i += 1;
+    }
+    return executed;
+}

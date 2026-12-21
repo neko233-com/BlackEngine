@@ -1,0 +1,147 @@
+import "../src/lib.wang" as kafka;
+
+fn Port() -> int64 {
+    let result = Sys.OsEnv("WANG_KAFKA_PORT");
+    if (Json.AsBool(Json.Get(result, "ok"))) {
+        let value = Json.Get(result, "value");
+        if (Json.Type(value) == "string" && Json.AsString(value) != "") {
+            return ParseI64(Json.AsString(value));
+        }
+    }
+    return 19092;
+}
+
+fn HexVal(c: string) -> int64 {
+    if (c >= "0" && c <= "9") { return c.ToI64(); }
+    if (c == "a") { return 10; }
+    if (c == "b") { return 11; }
+    if (c == "c") { return 12; }
+    if (c == "d") { return 13; }
+    if (c == "e") { return 14; }
+    if (c == "f") { return 15; }
+    return 0;
+}
+
+fn BE(hex: string, pos: int64, width: int64) -> int64 {
+    var v: int64 = 0;
+    var i: int64 = 0;
+    while (i < width) {
+        let hi: int64 = HexVal(hex.Substr((pos + i * 2) as int32, 1));
+        let lo: int64 = HexVal(hex.Substr((pos + i * 2 + 1) as int32, 1));
+        v = v * 256 + hi * 16 + lo;
+        i += 1;
+    }
+    return v;
+}
+
+fn RecvExactHex(h: int64, n: int64) -> string {
+    var out: string = "";
+    while (out.Len() < n * 2) {
+        let part: string = Net.TcpRecvHex(h, (n - out.Len() / 2) as int32);
+        if (part == "") { break; }
+        out += part;
+    }
+    return out;
+}
+
+fn Call(h: int64, req: string) -> string {
+    Net.TcpSendHex(h, req);
+    let size_hex: string = RecvExactHex(h, 4);
+    if (size_hex.Len() < 8) { Panic("kafka: connection closed"); }
+    let size: int64 = BE(size_hex, 0, 4);
+    if (size < 4) { Panic("kafka: bad frame size"); }
+    let body: string = RecvExactHex(h, size);
+    if (body.Len() != size * 2) { Panic("kafka: truncated frame"); }
+    return size_hex + body;
+}
+
+@Test
+fn kafka_real_server_produce_fetch() {
+    let port = Port();
+    let h: int64 = Net.TcpConnect("127.0.0.1:" + ToString(port));
+    Net.SetTimeout(h, 5000);
+    let versions = Call(h, kafka.ApiVersionsRequest(1, "wang"));
+    let vh = kafka.DecodeResponseHeader(versions);
+    if(!(vh.Ok)){ Panic("kafka check: 53"); }
+    if(!((vh.CorrelationId) == (1))){ Panic("kafka check: 54"); }
+    if(!((vh.FirstErrorCode) == (0))){ Panic("kafka check: 55"); }
+    let topic = "wang-it-topic";
+    let meta = Call(h, kafka.MetadataRequest(2, "wang", [topic]));
+    let mh = kafka.DecodeResponseHeader(meta);
+    if(!(mh.Ok)){ Panic("kafka check: 59"); }
+    if(!((mh.CorrelationId) == (2))){ Panic("kafka check: 60"); }
+    // Metadata v0 body starts with the brokers array; at least one broker is live.
+    if(!(BE(mh.BodyHex, 0, 4) >= 1)){ Panic("kafka check: 62"); }
+    let value = "hello-kafka-王";
+    var produced: bool = false;
+    var base_offset: int64 = -1;
+    var last_err: int64 = -99;
+    var last_topics: int64 = -1;
+    var last_parts: int64 = -1;
+    var attempt: int64 = 0;
+    while (attempt < 30 && !produced) {
+        let _ = Call(h, kafka.MetadataRequest(10 + attempt, "wang", [topic]));
+        let prod = Call(h, kafka.ProduceRequest(100 + attempt, "wang", topic, 0, 1700000000000, value));
+        let ph = kafka.DecodeResponseHeader(prod);
+        if(!(ph.Ok)){ Panic("kafka check: 74"); }
+        // ProduceResponse v3: topic_count(4), topic string, partition_count(4),
+        // partition(4), error_code(2), base_offset(8).
+        var pos: int64 = 0;
+        let topics = BE(ph.BodyHex, pos, 4);
+        last_topics = topics;
+        pos += 8;
+        if (topics >= 1) {
+            let name_len = BE(ph.BodyHex, pos, 2);
+            pos += 4 + name_len * 2;
+            let parts = BE(ph.BodyHex, pos, 4);
+            last_parts = parts;
+            pos += 8;
+            if (parts >= 1) {
+                let err = BE(ph.BodyHex, pos + 8, 2);
+                last_err = err;
+                if (err == 0) {
+                    produced = true;
+                    base_offset = BE(ph.BodyHex, pos + 12, 8);
+                }
+            }
+        }
+        attempt += 1;
+    }
+    if(!produced){ Panic("kafka produce: topics=" + ToString(last_topics) + " parts=" + ToString(last_parts) + " err=" + ToString(last_err)); }
+    if(!(base_offset >= 0)){ Panic("kafka check: 99"); }
+    var found: bool = false;
+    var fetch_try: int64 = 0;
+    while (fetch_try < 20 && !found) {
+        let fetch = Call(h, kafka.FetchRequest(500 + fetch_try, "wang", topic, 0, base_offset));
+        let fh = kafka.DecodeResponseHeader(fetch);
+        if(!(fh.Ok)){ Panic("kafka check: 105"); }
+        if (fh.BodyHex.Contains(Crypto.HexEncode(value))) { found = true; }
+        fetch_try += 1;
+    }
+    if(!(found)){ Panic("kafka check: 109"); }
+    Net.Close(h);
+}
+
+@Test
+fn kafka_client_round_trip() {
+    let topic = "wang-it-topic";
+    let client = kafka.Connect("127.0.0.1", Port(), "wang-client");
+    let v = client.ApiVersions();
+    Assert(v.Ok);
+    var produced = new kafka.ProduceResult { Ok: false, ErrorCode: -99, BaseOffset: -1, Error: "" };
+    var attempt: int64 = 0;
+    while (attempt < 20 && !produced.Ok) {
+        let _ = client.Metadata([topic]);
+        produced = client.Produce(topic, 0, 1700000000000, "wang-client-value-王");
+        attempt += 1;
+    }
+    if (!produced.Ok) { Panic("client produce: err=" + ToString(produced.ErrorCode) + " " + produced.Error); }
+    var found: bool = false;
+    var fetch_try: int64 = 0;
+    while (fetch_try < 20 && !found) {
+        found = client.Fetch(topic, 0, produced.BaseOffset, "wang-client-value-王").HasValue;
+        fetch_try += 1;
+    }
+    Assert(found);
+    client.Close();
+}

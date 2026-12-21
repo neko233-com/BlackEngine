@@ -1,0 +1,229 @@
+// wang-prometheus — Prometheus text exposition registry.
+
+pub class Series {
+    Name: string;
+    Help: string;
+    Kind: string;
+    Labels: Map<string, string>;
+    Value: float64;
+    Buckets: List<float64>;
+    BucketCounts: List<int64>;
+    Sum: float64;
+    Count: int64;
+}
+
+pub class Registry {
+    Items: List<Series>;
+}
+
+pub fn NewRegistry() -> Registry {
+    return new Registry { Items: List.New() };
+}
+
+fn LabelKey(labels: Map<string, string>) -> string {
+    let keys: List<string> = List.New();
+    let raw = labels.Keys();
+    var i: int64 = 0;
+    while (i < raw.Len()) {
+        let k: string = raw.Get(i as int32);
+        var j: int64 = 0;
+        var placed: bool = false;
+        while (j < keys.Len()) {
+            if (k < keys.Get(j as int32)) { keys.Insert(j as int32, k); placed = true; break; }
+            j += 1;
+        }
+        if (!placed) { keys.Push(k); }
+        i += 1;
+    }
+    var out: string = "";
+    i = 0;
+    while (i < keys.Len()) {
+        if (i > 0) { out += ","; }
+        out += keys.Get(i as int32) + "=" + labels.Get(keys.Get(i as int32));
+        i += 1;
+    }
+    return out;
+}
+
+fn Find(r: Registry, name: string, labels: Map<string, string>) -> int64 {
+    let key: string = LabelKey(labels);
+    var i: int64 = 0;
+    while (i < r.Items.Len()) {
+        let s: Series = r.Items.Get(i as int32);
+        if (s.Name == name && LabelKey(s.Labels) == key) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn CounterAdd(r: Registry, name: string, help: string, labels: Map<string, string>, delta: float64) -> void {
+    let idx: int64 = Find(r, name, labels);
+    if (idx >= 0) {
+        let s: Series = r.Items.Get(idx as int32);
+        if (delta > 0.0) { s.Value += delta; }
+        return;
+    }
+    let s = new Series { Name: name, Help: help, Kind: "counter", Labels: labels, Value: delta, Buckets: List.New(), BucketCounts: List.New(), Sum: 0.0, Count: 0 };
+    if (s.Value < 0.0) { s.Value = 0.0; }
+    r.Items.Push(s);
+}
+
+pub fn GaugeSet(r: Registry, name: string, help: string, labels: Map<string, string>, value: float64) -> void {
+    let idx: int64 = Find(r, name, labels);
+    if (idx >= 0) {
+        r.Items.Get(idx as int32).Value = value;
+        return;
+    }
+    let s = new Series { Name: name, Help: help, Kind: "gauge", Labels: labels, Value: value, Buckets: List.New(), BucketCounts: List.New(), Sum: 0.0, Count: 0 };
+    r.Items.Push(s);
+}
+
+pub fn HistogramObserve(r: Registry, name: string, help: string, labels: Map<string, string>, buckets: List<float64>, value: float64) -> void {
+    let idx: int64 = Find(r, name, labels);
+    var s: Series = new Series { Name: name, Help: help, Kind: "histogram", Labels: labels, Value: 0.0, Buckets: List.New(), BucketCounts: List.New(), Sum: 0.0, Count: 0 };
+    if (idx >= 0) { s = r.Items.Get(idx as int32); }
+    else {
+        var b: int64 = 0;
+        while (b < buckets.Len()) { s.Buckets.Push(buckets.Get(b as int32)); s.BucketCounts.Push(0); b += 1; }
+        r.Items.Push(s);
+    }
+    var i: int64 = 0;
+    while (i < s.Buckets.Len()) {
+        if (value <= s.Buckets.Get(i as int32)) { s.BucketCounts.Set(i as int32, s.BucketCounts.Get(i as int32) + 1); }
+        i += 1;
+    }
+    s.Sum += value;
+    s.Count += 1;
+}
+
+fn EscapeLabel(v: string) -> string {
+    var out: string = v.Replace("\\", "\\\\");
+    out = out.Replace("\"", "\\\"");
+    out = out.Replace(Crypto.HexDecode("0a"), "\\n");
+    return out;
+}
+
+fn LabelsText(labels: Map<string, string>) -> string {
+    if (labels.Len() == 0) { return ""; }
+    let keys: List<string> = List.New();
+    let raw = labels.Keys();
+    var i: int64 = 0;
+    while (i < raw.Len()) {
+        let k: string = raw.Get(i as int32);
+        var j: int64 = 0;
+        var placed: bool = false;
+        while (j < keys.Len()) {
+            if (k < keys.Get(j as int32)) { keys.Insert(j as int32, k); placed = true; break; }
+            j += 1;
+        }
+        if (!placed) { keys.Push(k); }
+        i += 1;
+    }
+    var out: string = "\{";
+    i = 0;
+    while (i < keys.Len()) {
+        if (i > 0) { out += ","; }
+        let k: string = keys.Get(i as int32);
+        out += k + "=\"" + EscapeLabel(labels.Get(k)) + "\"";
+        i += 1;
+    }
+    out += "\}";
+    return out;
+}
+
+fn LabelSetWith(labels: Map<string, string>, extra_key: string, extra_value: string) -> Map<string, string> {
+    let m: Map<string, string> = Map.New();
+    let raw = labels.Keys();
+    var i: int64 = 0;
+    while (i < raw.Len()) { m.Set(raw.Get(i as int32), labels.Get(raw.Get(i as int32))); i += 1; }
+    m.Set(extra_key, extra_value);
+    return m;
+}
+
+fn NameLower(a: Series, b: Series) -> bool {
+    if (a.Name != b.Name) { return a.Name < b.Name; }
+    return LabelKey(a.Labels) < LabelKey(b.Labels);
+}
+
+pub fn Render(r: Registry) -> string {
+    let sorted: List<Series> = List.New();
+    var i: int64 = 0;
+    while (i < r.Items.Len()) {
+        let s: Series = r.Items.Get(i as int32);
+        var j: int64 = 0;
+        var placed: bool = false;
+        while (j < sorted.Len()) {
+            if (NameLower(s, sorted.Get(j as int32))) { sorted.Insert(j as int32, s); placed = true; break; }
+            j += 1;
+        }
+        if (!placed) { sorted.Push(s); }
+        i += 1;
+    }
+    var out: string = "";
+    var last_name: string = "";
+    i = 0;
+    while (i < sorted.Len()) {
+        let s: Series = sorted.Get(i as int32);
+        if (s.Name != last_name) {
+            out += "# HELP " + s.Name + " " + s.Help + Crypto.HexDecode("0a");
+            out += "# TYPE " + s.Name + " " + s.Kind + Crypto.HexDecode("0a");
+            last_name = s.Name;
+        }
+        if (s.Kind == "histogram") {
+            var b: int64 = 0;
+            while (b < s.Buckets.Len()) {
+                let bm: Map<string, string> = LabelSetWith(s.Labels, "le", "{s.Buckets.Get(b as int32)}");
+                out += s.Name + "_bucket" + LabelsText(bm) + " " + "{s.BucketCounts.Get(b as int32)}" + Crypto.HexDecode("0a");
+                b += 1;
+            }
+            let im: Map<string, string> = LabelSetWith(s.Labels, "le", "+Inf");
+            out += s.Name + "_bucket" + LabelsText(im) + " " + "{s.Count}" + Crypto.HexDecode("0a");
+            out += s.Name + "_sum" + LabelsText(s.Labels) + " " + "{s.Sum}" + Crypto.HexDecode("0a");
+            out += s.Name + "_count" + LabelsText(s.Labels) + " " + "{s.Count}" + Crypto.HexDecode("0a");
+        } else {
+            out += s.Name + LabelsText(s.Labels) + " " + "{s.Value}" + Crypto.HexDecode("0a");
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn CounterInc(r: Registry, name: string, help: string, labels: Map<string, string>) -> void {
+    CounterAdd(r, name, help, labels, 1.0);
+}
+
+fn StatusResponse(code: int64, reason: string, body: string, head_only: bool, extra: string) -> string {
+    let crlf: string = Crypto.HexDecode("0d0a");
+    var out: string = "HTTP/1.1 " + "{code}" + " " + reason + crlf;
+    out += "Content-Type: text/plain; version=0.0.4; charset=utf-8" + crlf;
+    out += extra;
+    out += "Content-Length: " + "{body.AsBytes().Len()}" + crlf;
+    out += "Connection: close" + crlf + crlf;
+    if (!head_only) { out += body; }
+    return out;
+}
+
+// Minimal HTTP/1.1 scrape endpoint: GET/HEAD /metrics -> 200 exposition,
+// other paths -> 404, other methods -> 405 with Allow: GET, HEAD.
+pub fn HandleScrape(raw_request: string, r: Registry) -> string {
+    let crlf: string = Crypto.HexDecode("0d0a");
+    let cut: int64 = raw_request.IndexOf(crlf);
+    var line: string = raw_request;
+    if (cut >= 0) { line = raw_request.Substr(0, cut as int32); }
+    let parts = line.Split(" ");
+    if (parts.Len() < 2) {
+        return StatusResponse(400, "Bad Request", "bad request\n", false, "");
+    }
+    let method: string = parts.Get(0);
+    var target: string = parts.Get(1);
+    let q: int64 = target.IndexOf("?");
+    if (q >= 0) { target = target.Substr(0, q as int32); }
+    let head_only: bool = method == "HEAD";
+    if (method != "GET" && method != "HEAD") {
+        return StatusResponse(405, "Method Not Allowed", "method not allowed\n", false, "Allow: GET, HEAD" + crlf);
+    }
+    if (target != "/metrics") {
+        return StatusResponse(404, "Not Found", "not found\n", head_only, "");
+    }
+    return StatusResponse(200, "OK", Render(r), head_only, "");
+}

@@ -1,0 +1,208 @@
+// wang-codec — varint/zigzag and Base58/Base62 codecs in pure Wang.
+// Binary payloads use lowercase hex strings or bytes; no host bindings.
+
+pub class Decoded {
+    Ok: bool;
+    Bytes: bytes;
+    ErrorAt: int64;
+}
+
+fn Fail(at: int64) -> Decoded {
+    return new Decoded { Ok: false, Bytes: Bytes.New(0), ErrorAt: at };
+}
+
+fn OkBytes(b: bytes) -> Decoded {
+    return new Decoded { Ok: true, Bytes: b, ErrorAt: -1 };
+}
+
+fn HexDigit(v: int32) -> string {
+    let digits = "0123456789abcdef";
+    return digits.Substr(v, 1);
+}
+
+fn AppendByte(acc: string, b: int32) -> string {
+    return acc + HexDigit((b / 16) % 16) + HexDigit(b % 16);
+}
+
+// Unsigned LEB128 for non-negative int64 values.
+pub fn Uleb128Hex(value: int64) -> string {
+    if (value < 0) { return ""; }
+    var v = value;
+    var out = "";
+    while (true) {
+        var b = (v % 128) as int32;
+        v = v / 128;
+        if (v > 0) { b += 128; }
+        out = AppendByte(out, b);
+        if (v == 0) { break; }
+    }
+    return out;
+}
+
+// Signed LEB128 for arbitrary int64 values.
+pub fn Sleb128Hex(value: int64) -> string {
+    var v = value;
+    var out = "";
+    while (true) {
+        var b = (v % 128) as int32;
+        if (b < 0) { b += 128; }
+        // Arithmetic right shift by 7: floor division.
+        var next = v / 128;
+        if (v % 128 != 0 && v < 0) { next -= 1; }
+        let bit6 = b / 64;
+        let done = (next == 0 && bit6 == 0) || (next == -1 && bit6 == 1);
+        v = next;
+        if (!done) { b += 128; }
+        out = AppendByte(out, b);
+        if (done) { break; }
+    }
+    return out;
+}
+
+pub class VarintResult {
+    Ok: bool;
+    Value: int64;
+    Next: int64;
+}
+
+fn DecodeUlebAt(hex: string, start: int64, maxBits: int64) -> VarintResult {
+    var value: int64 = 0;
+    var factor: int64 = 1;
+    var pos = start;
+    var count: int64 = 0;
+    while (pos + 1 < hex.Len()) {
+        let byte = Crypto.HexDecodeBytes(hex.Substr(pos as int32, 2))[0] as int64;
+        let low = byte % 128;
+        value += low * factor;
+        count += 1;
+        if (byte < 128) {
+            return new VarintResult { Ok: true, Value: value, Next: pos + 2 };
+        }
+        factor *= 128;
+        pos += 2;
+        if (count * 7 > maxBits + 7) { return new VarintResult { Ok: false, Value: 0, Next: -1 }; }
+    }
+    return new VarintResult { Ok: false, Value: 0, Next: -1 };
+}
+
+pub fn DecodeUleb128Hex(hex: string) -> VarintResult {
+    return DecodeUlebAt(hex, 0, 64);
+}
+
+pub fn DecodeSleb128Hex(hex: string) -> VarintResult {
+    let decoded = DecodeUlebAt(hex, 0, 64);
+    if (!decoded.Ok) { return decoded; }
+    let bytes = Crypto.HexDecodeBytes(hex.Substr(0, decoded.Next as int32));
+    let count = bytes.Len();
+    let last = (bytes[count - 1] as int64) % 128;
+    var factor: int64 = 1;
+    var k: int32 = 0;
+    while (k < count - 1) { factor *= 128; k += 1; }
+    var v = decoded.Value;
+    if (last >= 64) { v -= 128 * factor; }
+    return new VarintResult { Ok: true, Value: v, Next: decoded.Next };
+}
+
+pub fn ZigZagEncode64(v: int64) -> int64 {
+    if (v >= 0) { return v * 2; }
+    return (-v) * 2 - 1;
+}
+
+pub fn ZigZagDecode64(z: int64) -> int64 {
+    if (z % 2 == 0) { return z / 2; }
+    return -((z + 1) / 2);
+}
+
+fn DigitValue(alphabet: string, ch: string) -> int32 {
+    var i: int32 = 0;
+    while (i < alphabet.Len()) {
+        if (alphabet.Substr(i, 1) == ch) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn BaseXEncode(data: bytes, alphabet: string) -> string {
+    if (data.Len() == 0) { return ""; }
+    let base = alphabet.Len() as int32;
+    let work = Bytes.New(data.Len());
+    var i: int32 = 0;
+    while (i < data.Len()) { work[i] = data[i]; i += 1; }
+    var zeros: int32 = 0;
+    while (zeros < work.Len() && (work[zeros] as int32) == 0) { zeros += 1; }
+    let digits: List<int32> = List.New();
+    var start = zeros;
+    while (start < work.Len()) {
+        var rem = 0;
+        i = start;
+        while (i < work.Len()) {
+            let cur = rem * 256 + (work[i] as int32);
+            work[i] = cur / base;
+            rem = cur % base;
+            i += 1;
+        }
+        digits.Push(rem);
+        while (start < work.Len() && (work[start] as int32) == 0) { start += 1; }
+    }
+    var out = "";
+    i = 0;
+    while (i < zeros) { out = out + alphabet.Substr(0, 1); i += 1; }
+    i = digits.Len() - 1;
+    while (i >= 0) {
+        out = out + alphabet.Substr(digits.Get(i), 1);
+        i -= 1;
+    }
+    return out;
+}
+
+fn BaseXDecode(text: string, alphabet: string) -> Decoded {
+    let base = alphabet.Len() as int64;
+    var zeros: int64 = 0;
+    while (zeros < text.Len() && text.Substr(zeros as int32, 1) == alphabet.Substr(0, 1)) { zeros += 1; }
+    let rev: List<int32> = List.New();
+    var pos = zeros;
+    while (pos < text.Len()) {
+        let ch = text.Substr(pos as int32, 1);
+        let digit = DigitValue(alphabet, ch);
+        if (digit < 0) { return Fail(pos); }
+        var carry: int64 = digit as int64;
+        var i: int64 = 0;
+        while (i < rev.Len() || carry > 0) {
+            var cur = carry;
+            if (i < rev.Len()) {
+                cur += (rev.Get(i as int32) as int64) * base;
+                rev.Set(i as int32, (cur % 256) as int32);
+            } else {
+                rev.Push((cur % 256) as int32);
+            }
+            carry = cur / 256;
+            i += 1;
+        }
+        pos += 1;
+    }
+    var digitsCount = rev.Len() as int64;
+    while (digitsCount > 0 && rev.Get((digitsCount - 1) as int32) == 0) { digitsCount -= 1; }
+    let out = Bytes.New((zeros + digitsCount) as int32);
+    var idx: int64 = 0;
+    while (idx < digitsCount) {
+        out[(zeros + idx) as int32] = rev.Get((digitsCount - 1 - idx) as int32);
+        idx += 1;
+    }
+    return OkBytes(out);
+}
+
+pub fn Base58EncodeHex(hex: string) -> string {
+    return BaseXEncode(Crypto.HexDecodeBytes(hex), "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz");
+}
+
+pub fn Base58Decode(text: string) -> Decoded {
+    return BaseXDecode(text, "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz");
+}
+
+pub fn Base62EncodeHex(hex: string) -> string {
+    return BaseXEncode(Crypto.HexDecodeBytes(hex), "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
+}
+
+pub fn Base62Decode(text: string) -> Decoded {
+    return BaseXDecode(text, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
+}

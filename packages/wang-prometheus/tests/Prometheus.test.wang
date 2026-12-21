@@ -1,0 +1,83 @@
+import "../src/lib.wang" as prom;
+
+@Test
+fn counter_adds_and_ignores_negative() {
+    let r = prom.NewRegistry();
+    let l: Map<string, string> = Map.New();
+    l.Set("route", "/home");
+    prom.CounterAdd(r, "http_requests_total", "Total requests", l, 2.0);
+    prom.CounterAdd(r, "http_requests_total", "Total requests", l, 3.0);
+    prom.CounterAdd(r, "http_requests_total", "Total requests", l, -5.0);
+    let text: string = prom.Render(r);
+    Assert(text.Contains("# TYPE http_requests_total counter"));
+    Assert(text.Contains(r#"http_requests_total{route="/home"} 5"#));
+}
+
+@Test
+fn gauge_keeps_last_value() {
+    let r = prom.NewRegistry();
+    let l: Map<string, string> = Map.New();
+    prom.GaugeSet(r, "queue_depth", "Depth", l, 10.0);
+    prom.GaugeSet(r, "queue_depth", "Depth", l, 4.0);
+    Assert(prom.Render(r).Contains("queue_depth 4"));
+}
+
+@Test
+fn labels_are_sorted_and_escaped() {
+    let r = prom.NewRegistry();
+    let l: Map<string, string> = Map.New();
+    l.Set("z", "last");
+    l.Set("a", "say \"hi\"");
+    prom.CounterAdd(r, "events_total", "Events", l, 1.0);
+    Assert(prom.Render(r).Contains(r#"events_total{a="say \"hi\"",z="last"} 1"#));
+}
+
+@Test
+fn histogram_is_cumulative_with_inf_sum_count() {
+    let r = prom.NewRegistry();
+    let l: Map<string, string> = Map.New();
+    let buckets: List<float64> = List.New();
+    buckets.Push(0.1);
+    buckets.Push(1.0);
+    prom.HistogramObserve(r, "lat_seconds", "Latency", l, buckets, 0.05);
+    prom.HistogramObserve(r, "lat_seconds", "Latency", l, buckets, 0.5);
+    prom.HistogramObserve(r, "lat_seconds", "Latency", l, buckets, 2.0);
+    let text: string = prom.Render(r);
+    Assert(text.Contains(r#"lat_seconds_bucket{le="0.1"} 1"#));
+    Assert(text.Contains(r#"lat_seconds_bucket{le="1.0"} 2"#));
+    Assert(text.Contains(r#"lat_seconds_bucket{le="+Inf"} 3"#));
+    Assert(text.Contains("lat_seconds_count 3"));
+}
+
+@Test
+fn render_is_deterministic_sorted_by_name() {
+    let r = prom.NewRegistry();
+    let l: Map<string, string> = Map.New();
+    prom.GaugeSet(r, "b_metric", "B", l, 2.0);
+    prom.GaugeSet(r, "a_metric", "A", l, 1.0);
+    let text: string = prom.Render(r);
+    Assert(text.IndexOf("a_metric") < text.IndexOf("b_metric"));
+    Assert(text.Contains(r#"# HELP a_metric A
+# TYPE a_metric gauge
+a_metric 1.0
+"#));
+}
+
+@Test
+fn scrape_handler_serves_metrics_and_rejects_other_requests() {
+    let r = prom.NewRegistry();
+    let l: Map<string, string> = Map.New();
+    prom.CounterInc(r, "jobs_total", "Jobs", l);
+    prom.CounterInc(r, "jobs_total", "Jobs", l);
+    let ok = prom.HandleScrape("GET /metrics?x=1 HTTP/1.1\r\nHost: localhost\r\n\r\n", r);
+    Assert(ok.StartsWith("HTTP/1.1 200 OK\r\n"));
+    Assert(ok.Contains("Content-Type: text/plain; version=0.0.4; charset=utf-8"));
+    Assert(ok.Contains("\r\n\r\n# HELP jobs_total Jobs\n# TYPE jobs_total counter\njobs_total 2.0\n"));
+    let head = prom.HandleScrape("HEAD /metrics HTTP/1.1\r\n\r\n", r);
+    Assert(head.StartsWith("HTTP/1.1 200 OK\r\n") && head.EndsWith("\r\n\r\n"));
+    Assert(prom.HandleScrape("GET /health HTTP/1.1\r\n\r\n", r).StartsWith("HTTP/1.1 404 Not Found\r\n"));
+    let post = prom.HandleScrape("POST /metrics HTTP/1.1\r\n\r\n", r);
+    Assert(post.StartsWith("HTTP/1.1 405 Method Not Allowed\r\n"));
+    Assert(post.Contains("Allow: GET, HEAD\r\n"));
+    Assert(prom.HandleScrape("garbage", r).StartsWith("HTTP/1.1 400 Bad Request\r\n"));
+}
