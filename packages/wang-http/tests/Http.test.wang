@@ -1,0 +1,261 @@
+import "../src/lib.wang" as http;
+
+@Test
+fn renders_request_with_sorted_headers_and_length() {
+    var r = http.NewRequest("POST", "/api/login?x=1");
+    r = http.SetHeader(r, "X-Trace", "abc");
+    r = http.SetHeader(r, "Accept", "application/json");
+    r.Body = "hello";
+    let wire: string = http.RenderRequest(r);
+    Assert(wire.StartsWith("POST /api/login?x=1 HTTP/1.1\r\n"));
+    Assert(wire.Contains("Accept: application/json\r\nX-Trace: abc\r\n"));
+    Assert(wire.Contains("Content-Length: 5\r\n\r\nhello"));
+}
+
+@Test
+fn content_length_counts_utf8_bytes() {
+    let r = http.NewRequest("POST", "/x");
+    r.Body = "中文";
+    Assert(http.RenderRequest(r).Contains("Content-Length: 6\r\n"));
+    let res = http.NewResponse(200, "OK");
+    res.Body = "é";
+    Assert(http.RenderResponse(res).Contains("Content-Length: 2\r\n"));
+}
+
+@Test
+fn renders_response() {
+    var r = http.NewResponse(201, "Created");
+    r = http.SetResponseHeader(r, "Content-Type", "text/plain");
+    r.Body = "ok";
+    AssertEq(http.RenderResponse(r), "HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok");
+}
+
+@Test
+fn parses_query_target() {
+    let q = http.ParseTarget("/p?a=1&b=two&flag");
+    AssertEq(q.Get("a"), "1");
+    AssertEq(q.Get("b"), "two");
+    AssertEq(q.Get("flag"), "");
+    AssertEq(http.ParseTarget("/plain").Len(), 0);
+}
+
+@Test
+fn routes_static_and_params() {
+    let r = new http.Router { Routes: List.New() };
+    r.Add("GET", "/users/:id/posts/:post", 11);
+    r.Add("POST", "/users", 12);
+    let m = r.Match("get", "/users/42/posts/7");
+    Assert(m.Ok);
+    AssertEq(m.Handler, 11);
+    AssertEq(m.Params.Get("id"), "42");
+    AssertEq(m.Params.Get("post"), "7");
+    let s = r.Match("POST", "/users?dry=1");
+    Assert(s.Ok);
+    AssertEq(s.Handler, 12);
+}
+
+@Test
+fn distinguishes_404_and_405() {
+    let r = new http.Router { Routes: List.New() };
+    r.Add("GET", "/items/:id", 1);
+    let wrong_method = r.Match("DELETE", "/items/3");
+    Assert(!wrong_method.Ok);
+    AssertEq(wrong_method.Status, 405);
+    let missing = r.Match("GET", "/nope/3");
+    Assert(!missing.Ok);
+    AssertEq(missing.Status, 404);
+    let empty_seg = r.Match("GET", "/items/");
+    AssertEq(empty_seg.Status, 404);
+}
+
+fn http_test_server(addr: Channel<string>, response: Channel<string>, done: Channel<int>) {
+    let listener = Net.TcpListen("127.0.0.1:0");
+    addr.Send(Net.LocalAddr(listener));
+    let sock: int64 = Net.TcpAccept(listener);
+    Net.SetTimeout(sock, 5000);
+    var got: string = "";
+    while (got.IndexOf("\r\n\r\n") < 0) {
+        let chunk: string = Net.TcpRecv(sock, 4096);
+        if (chunk == "") { break; }
+        got += chunk;
+    }
+    response.Send(got);
+    Net.TcpSend(sock, "HTTP/1.1 200 OK\r\nX-Test: yes\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+    Net.Close(sock);
+    done.Send(1);
+    Net.Close(listener);
+}
+
+@Test
+fn parses_chunked_and_bad_responses() {
+    let ok = http.ParseResponse("HTTP/1.1 200 OK\r\nX-A: 1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+    Assert(ok.Ok && ok.Status == 200 && ok.Body == "hello world");
+    AssertEq(ok.Headers.Get("x-a"), "1");
+    let bad_chunk = http.ParseResponse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\nx\r\n");
+    Assert(!bad_chunk.Ok && bad_chunk.Error == "bad chunked body");
+    let bad = http.ParseResponse("garbage");
+    Assert(!bad.Ok && bad.Status == 0);
+}
+
+@Test
+fn fetch_uses_real_socket_and_sends_headers() {
+    let rejected = http.Fetch("GET", "https://example.com/", Map.New(), "");
+    Assert(!rejected.Ok && rejected.Error.Contains("https rejected"));
+    let addr: Channel<string> = Channel.Create(1);
+    let response: Channel<string> = Channel.Create(1);
+    let done: Channel<int> = Channel.Create(1);
+    wang func http_test_server(addr, response, done);
+    let url: string = "http://" + addr.Receive() + "/hello?x=1";
+    let res = http.PostJson(url, r#"{"a":1}"#);
+    Assert(res.Ok && res.Status == 200 && res.Body == "hello world");
+    AssertEq(res.Headers.Get("x-test"), "yes");
+    let request: string = response.Receive();
+    Assert(request.StartsWith("POST /hello?x=1 HTTP/1.1\r\n"));
+    Assert(request.Contains("Content-Type: application/json"));
+    Assert(request.Contains("Content-Length: 7"));
+    Assert(request.EndsWith(r#"{"a":1}"#));
+    AssertEq(done.Receive(), 1);
+}
+
+fn redirect_server(addr: Channel<string>, paths: Channel<string>, done: Channel<int>) {
+    let listener = Net.TcpListen("127.0.0.1:0");
+    addr.Send(Net.LocalAddr(listener));
+    var i: int64 = 0;
+    while (i < 2) {
+        let sock: int64 = Net.TcpAccept(listener);
+        Net.SetTimeout(sock, 5000);
+        var got: string = "";
+        while (got.IndexOf("\r\n\r\n") < 0) {
+            let chunk: string = Net.TcpRecv(sock, 4096);
+            if (chunk == "") { break; }
+            got += chunk;
+        }
+        let first: string = got.Split("\r\n").Get(0);
+        paths.Send(first);
+        if (i == 0) {
+            Net.TcpSend(sock, "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        } else {
+            Net.TcpSend(sock, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone");
+        }
+        Net.Close(sock);
+        i += 1;
+    }
+    Net.Close(listener);
+    done.Send(1);
+}
+
+@Test
+fn follows_relative_redirect_over_real_socket() {
+    let addr: Channel<string> = Channel.Create(1);
+    let paths: Channel<string> = Channel.Create(2);
+    let done: Channel<int> = Channel.Create(1);
+    wang func redirect_server(addr, paths, done);
+    let url: string = "http://" + addr.Receive() + "/start?x=1";
+    let res = http.FetchFollow("POST", url, Map.New(), "payload", 3);
+    Assert(res.Ok && res.Status == 200 && res.Body == "done");
+    let first: string = paths.Receive();
+    let second: string = paths.Receive();
+    Assert(first.StartsWith("POST /start?x=1 HTTP/1.1"));
+    Assert(second.StartsWith("GET /final HTTP/1.1"));
+    AssertEq(done.Receive(), 1);
+    let nofollow = http.FetchFollow("GET", "https://example.com/", Map.New(), "", 3);
+    Assert(!nofollow.Ok && nofollow.Error.Contains("https rejected"));
+}
+
+fn form_echo_server(addr: Channel<string>, body: Channel<string>, done: Channel<int>) {
+    let listener = Net.TcpListen("127.0.0.1:0");
+    addr.Send(Net.LocalAddr(listener));
+    let sock: int64 = Net.TcpAccept(listener);
+    Net.SetTimeout(sock, 5000);
+    var got: string = "";
+    while (got.IndexOf("\r\n\r\n") < 0) {
+        let chunk: string = Net.TcpRecv(sock, 4096);
+        if (chunk == "") { break; }
+        got += chunk;
+    }
+    let cut = got.IndexOf("\r\n\r\n");
+    let head = got.Substr(0, cut as int32);
+    var payload: string = got.Substr((cut + 4) as int32, got.Len() - cut - 4);
+    var cls: int64 = -1;
+    let lines = head.Split("\r\n");
+    var i = 1;
+    while (i < lines.Len()) {
+        let line = lines.Get(i as int32);
+        if (line.ToLower().StartsWith("content-length:")) {
+            cls = line.Substr(15, line.Len() - 15).Trim().ToI64();
+        }
+        i += 1;
+    }
+    while (cls > 0 && payload.Len() < cls) {
+        let chunk: string = Net.TcpRecv(sock, 4096);
+        if (chunk == "") { break; }
+        payload += chunk;
+    }
+    body.Send(head + "|" + payload);
+    Net.TcpSend(sock, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    Net.Close(sock);
+    Net.Close(listener);
+    done.Send(1);
+}
+
+@Test
+fn post_form_encodes_and_sends_urlencoded_body() {
+    let params: Map<string, string> = Map.New();
+    params.Set("name", "王 小明");
+    params.Set("q", "a&b=c");
+    let encoded = http.EncodeForm(params);
+    AssertEq(encoded, "name=%E7%8E%8B+%E5%B0%8F%E6%98%8E&q=a%26b%3Dc");
+    let addr: Channel<string> = Channel.Create(1);
+    let body: Channel<string> = Channel.Create(1);
+    let done: Channel<int> = Channel.Create(1);
+    wang func form_echo_server(addr, body, done);
+    let url: string = "http://" + addr.Receive() + "/submit";
+    let res = http.PostForm(url, params);
+    Assert(res.Ok && res.Status == 200 && res.Body == "ok");
+    let wire: string = body.Receive();
+    Assert(wire.StartsWith("POST /submit HTTP/1.1"));
+    Assert(wire.Contains("Content-Type: application/x-www-form-urlencoded"));
+    Assert(wire.EndsWith("|" + encoded));
+    AssertEq(done.Receive(), 1);
+}
+
+@Test
+fn multipart_encoding_is_deterministic_and_sanitizes_header_tokens() {
+    let fields: Map<string, string> = Map.New();
+    fields.Set("title", "王 测试");
+    fields.Set("note", "line1\r\nline2");
+    let files: List<http.FormFile> = List.New();
+    files.Push(new http.FormFile { field: "avatar", filename: "a\"b.png", content_type: "image/png", content: "PNGDATA" });
+    let mp = http.EncodeMultipart("BOUND", fields, files);
+    AssertEq(mp.Boundary, "BOUND");
+    AssertEq(mp.ContentType, "multipart/form-data; boundary=BOUND");
+    let expected = "--BOUND\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nline1\r\nline2\r\n" +
+    "--BOUND\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\n王 测试\r\n" +
+    "--BOUND\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"a_b.png\"\r\nContent-Type: image/png\r\n\r\nPNGDATA\r\n" +
+    "--BOUND--\r\n";
+    AssertEq(mp.Body, expected);
+    let emptyFiles: List<http.FormFile> = List.New();
+    let def = http.EncodeMultipart("", fields, emptyFiles);
+    AssertEq(def.Boundary, "----WangFormBoundary7MA4YWxkTrZu0gW");
+}
+
+@Test
+fn post_multipart_sends_real_loopback_request() {
+    let fields: Map<string, string> = Map.New();
+    fields.Set("name", "wang");
+    let files: List<http.FormFile> = List.New();
+    files.Push(new http.FormFile { field: "file", filename: "x.txt", content_type: "text/plain", content: "hello" });
+    let mp = http.EncodeMultipart("BOUND2", fields, files);
+    let addr: Channel<string> = Channel.Create(1);
+    let body: Channel<string> = Channel.Create(1);
+    let done: Channel<int> = Channel.Create(1);
+    wang func form_echo_server(addr, body, done);
+    let url: string = "http://" + addr.Receive() + "/upload";
+    let res = http.PostMultipartWithBoundary(url, fields, files, "BOUND2");
+    Assert(res.Ok && res.Status == 200);
+    let wire: string = body.Receive();
+    Assert(wire.StartsWith("POST /upload HTTP/1.1"));
+    Assert(wire.Contains("Content-Type: " + mp.ContentType));
+    Assert(wire.EndsWith("|" + mp.Body));
+    AssertEq(done.Receive(), 1);
+}

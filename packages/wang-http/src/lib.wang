@@ -1,0 +1,523 @@
+// wang-http — HTTP/1.1 request/response builders, segment router, and plaintext Fetch client (HTTPS rejected).
+
+fn CRLF() -> string { return Crypto.HexDecode("0d0a"); }
+
+pub class Request {
+    Method: string;
+    Target: string;
+    Headers: Map<string, string>;
+    Body: string;
+}
+
+pub class Response {
+    Status: int64;
+    Reason: string;
+    Headers: Map<string, string>;
+    Body: string;
+}
+
+pub fn NewRequest(method: string, target: string) -> Request {
+    return new Request { Method: method, Target: target, Headers: Map.New(), Body: "" };
+}
+
+pub fn SetHeader(req: Request, name: string, value: string) -> Request {
+    req.Headers.Set(name, value);
+    return req;
+}
+
+fn SortedKeys(m: Map<string, string>) -> List<string> {
+    let keys: List<string> = List.New();
+    let raw = m.Keys();
+    var i: int64 = 0;
+    while (i < raw.Len()) {
+        let k: string = raw.Get(i as int32);
+        var j: int64 = 0;
+        var placed: bool = false;
+        while (j < keys.Len()) {
+            if (k < keys.Get(j as int32)) { keys.Insert(j as int32, k); placed = true; break; }
+            j += 1;
+        }
+        if (!placed) { keys.Push(k); }
+        i += 1;
+    }
+    return keys;
+}
+
+pub fn RenderRequest(req: Request) -> string {
+    var out: string = req.Method + " " + req.Target + " HTTP/1.1" + CRLF();
+    let keys = SortedKeys(req.Headers);
+    var i: int64 = 0;
+    while (i < keys.Len()) {
+        if (keys.Get(i as int32).ToLower() != "content-length") {
+            let k: string = keys.Get(i as int32);
+            out += k + ": " + req.Headers.Get(k) + CRLF();
+        }
+        i += 1;
+    }
+    if (req.Body != "") { out += "Content-Length: " + "{req.Body.AsBytes().Len()}" + CRLF(); }
+    out += CRLF();
+    out += req.Body;
+    return out;
+}
+
+pub fn NewResponse(status: int64, reason: string) -> Response {
+    return new Response { Status: status, Reason: reason, Headers: Map.New(), Body: "" };
+}
+
+pub fn SetResponseHeader(res: Response, name: string, value: string) -> Response {
+    res.Headers.Set(name, value);
+    return res;
+}
+
+pub fn RenderResponse(res: Response) -> string {
+    var out: string = "HTTP/1.1 " + "{res.Status}" + " " + res.Reason + CRLF();
+    let keys = SortedKeys(res.Headers);
+    var i: int64 = 0;
+    while (i < keys.Len()) {
+        let k: string = keys.Get(i as int32);
+        if (k.ToLower() != "content-length") {
+            out += k + ": " + res.Headers.Get(k) + CRLF();
+        }
+        i += 1;
+    }
+    out += "Content-Length: " + "{res.Body.AsBytes().Len()}" + CRLF();
+    out += CRLF();
+    out += res.Body;
+    return out;
+}
+
+pub fn ParseTarget(target: string) -> Map<string, string> {
+    let out: Map<string, string> = Map.New();
+    let qpos: int64 = target.IndexOf("?");
+    if (qpos < 0) { return out; }
+    let query: string = target.Substr((qpos + 1) as int32, target.Len() - (qpos + 1) as int32);
+    let parts = query.Split("&");
+    var i: int64 = 0;
+    while (i < parts.Len()) {
+        let pair: string = parts.Get(i as int32);
+        if (pair != "") {
+            let eq: int64 = pair.IndexOf("=");
+            if (eq >= 0) {
+                out.Set(pair.Substr(0, eq as int32), pair.Substr((eq + 1) as int32, pair.Len() - (eq + 1) as int32));
+            } else {
+                out.Set(pair, "");
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn PathOf(target: string) -> string {
+    let q: int64 = target.IndexOf("?");
+    if (q >= 0) { return target.Substr(0, q as int32); }
+    return target;
+}
+
+pub class Route {
+    Method: string;
+    Pattern: string;
+    Handler: int64;
+}
+
+pub class Match {
+    Ok: bool;
+    Status: int64;
+    Handler: int64;
+    Params: Map<string, string>;
+}
+
+pub class Router {
+    Routes: List<Route>;
+
+    pub fn Add(method: string, pattern: string, handler: int64) -> void {
+        let m: string = method.ToUpper();
+        let r = new Route { Method: m, Pattern: pattern, Handler: handler };
+        self.Routes.Push(r);
+    }
+
+    pub fn Match(method: string, target: string) -> Match {
+        let m: string = method.ToUpper();
+        let path: string = PathOf(target);
+        let req_segs = path.Split("/");
+        var method_miss: bool = false;
+        var i: int64 = 0;
+        while (i < self.Routes.Len()) {
+            let route: Route = self.Routes.Get(i as int32);
+            let pat_segs = route.Pattern.Split("/");
+            if (pat_segs.Len() == req_segs.Len()) {
+                let params: Map<string, string> = Map.New();
+                var matched: bool = true;
+                var j: int64 = 0;
+                while (j < pat_segs.Len()) {
+                    let ps: string = pat_segs.Get(j as int32);
+                    let rs: string = req_segs.Get(j as int32);
+                    if (ps.StartsWith(":")) {
+                        if (rs == "") { matched = false; break; }
+                        params.Set(ps.Substr(1, ps.Len() - 1), rs);
+                    } else if (ps == "*") {
+                        params.Set("splat", rs);
+                    } else if (ps != rs) {
+                        matched = false;
+                        break;
+                    }
+                    j += 1;
+                }
+                if (matched) {
+                    if (route.Method == m) {
+                        return new Match { Ok: true, Status: 200, Handler: route.Handler, Params: params };
+                    }
+                    method_miss = true;
+                }
+            }
+            i += 1;
+        }
+        if (method_miss) { return new Match { Ok: false, Status: 405, Handler: -1, Params: Map.New() }; }
+        return new Match { Ok: false, Status: 404, Handler: -1, Params: Map.New() };
+    }
+}
+
+// ---- Plain HTTP/1.1 client (http:// only; https is explicitly rejected) ----
+
+pub class FetchResult {
+    Ok: bool;
+    Status: int64;
+    Headers: Map<string, string>;
+    Body: string;
+    Error: string;
+}
+
+fn FindFrom(text: string, needle: string, start: int64) -> int64 {
+    if (start >= text.Len()) { return -1; }
+    let pos: int64 = text.Substr(start as int32, text.Len() - start as int32).IndexOf(needle);
+    if (pos < 0) { return -1; }
+    return pos + start;
+}
+
+fn HexVal(ch: string) -> int64 {
+    if (ch >= "0" && ch <= "9") { return Json.AsI64(Json.Parse(ch)); }
+    if (ch >= "a" && ch <= "f") { return 10 + Json.AsI64(Json.Parse("1" + ch)) - 1; }
+    return -1;
+}
+
+fn HexDigit(ch: string) -> int64 {
+    if (ch == "0") { return 0; }
+    if (ch == "1") { return 1; }
+    if (ch == "2") { return 2; }
+    if (ch == "3") { return 3; }
+    if (ch == "4") { return 4; }
+    if (ch == "5") { return 5; }
+    if (ch == "6") { return 6; }
+    if (ch == "7") { return 7; }
+    if (ch == "8") { return 8; }
+    if (ch == "9") { return 9; }
+    if (ch == "a" || ch == "A") { return 10; }
+    if (ch == "b" || ch == "B") { return 11; }
+    if (ch == "c" || ch == "C") { return 12; }
+    if (ch == "d" || ch == "D") { return 13; }
+    if (ch == "e" || ch == "E") { return 14; }
+    if (ch == "f" || ch == "F") { return 15; }
+    return -1;
+}
+
+fn ParseHexSize(text: string) -> int64 {
+    var value: int64 = 0;
+    var i: int64 = 0;
+    while (i < text.Len()) {
+        let d: int64 = HexDigit(text.Substr(i as int32, 1));
+        if (d < 0) { return -1; }
+        value = value * 16 + d;
+        i += 1;
+    }
+    return value;
+}
+
+fn DecodeChunked(body: string, out: Channel<string>) -> bool {
+    var pos: int64 = 0;
+    var decoded: string = "";
+    while (pos < body.Len()) {
+        let line_end: int64 = FindFrom(body, "\r\n", pos);
+        if (line_end < 0) { out.Send(""); return false; }
+        var size_line: string = body.Substr(pos as int32, (line_end - pos) as int32);
+        let semi: int64 = size_line.IndexOf(";");
+        if (semi >= 0) { size_line = size_line.Substr(0, semi as int32); }
+        let size: int64 = ParseHexSize(size_line);
+        if (size < 0) { out.Send(""); return false; }
+        if (size == 0) { out.Send(decoded); return true; }
+        let data_start: int64 = line_end + 2;
+        if (data_start + size > body.Len()) { out.Send(""); return false; }
+        decoded += body.Substr(data_start as int32, size as int32);
+        pos = data_start + size + 2;
+    }
+    out.Send(decoded);
+    return true;
+}
+
+pub fn ParseResponse(raw: string) -> FetchResult {
+    let cut: int64 = raw.IndexOf("\r\n\r\n");
+    if (cut < 0) {
+        return new FetchResult { Ok: false, Status: 0, Headers: Map.New(), Body: raw, Error: "malformed response" };
+    }
+    let head: string = raw.Substr(0, cut as int32);
+    var body: string = raw.Substr((cut + 4) as int32, (raw.Len() - cut - 4) as int32);
+    let lines = head.Split("\r\n");
+    if (lines.Len() == 0) {
+        return new FetchResult { Ok: false, Status: 0, Headers: Map.New(), Body: "", Error: "empty status line" };
+    }
+    let status_line: string = lines.Get(0);
+    let sp1: int64 = status_line.IndexOf(" ");
+    if (sp1 < 0 || status_line.Len() < sp1 + 4) {
+        return new FetchResult { Ok: false, Status: 0, Headers: Map.New(), Body: "", Error: "bad status line" };
+    }
+    let code: int64 = Json.AsI64(Json.Parse(status_line.Substr((sp1 + 1) as int32, 3)));
+    let headers: Map<string, string> = Map.New();
+    var i: int64 = 1;
+    while (i < lines.Len()) {
+        let line: string = lines.Get(i as int32);
+        let colon: int64 = line.IndexOf(":");
+        if (colon > 0) {
+            let name: string = line.Substr(0, colon as int32).ToLower();
+            var value: string = line.Substr((colon + 1) as int32, line.Len() - (colon + 1) as int32);
+            if (value.StartsWith(" ")) { value = value.Substr(1, value.Len() - 1); }
+            headers.Set(name, value);
+        }
+        i += 1;
+    }
+    if (headers.Has("transfer-encoding") && headers.Get("transfer-encoding").ToLower().Contains("chunked")) {
+        let box: Channel<string> = Channel.Create(1);
+        if (!DecodeChunked(body, box)) {
+            return new FetchResult { Ok: false, Status: code, Headers: headers, Body: "", Error: "bad chunked body" };
+        }
+        body = box.Receive();
+    }
+    return new FetchResult { Ok: code >= 200 && code < 300, Status: code, Headers: headers, Body: body, Error: "" };
+}
+
+pub fn Fetch(method: string, url: string, headers: Map<string, string>, body: string) -> FetchResult {
+    if (!url.StartsWith("http://")) {
+        return new FetchResult { Ok: false, Status: 0, Headers: Map.New(), Body: "", Error: "only http:// URLs are supported (https rejected)" };
+    }
+    var rest: string = url.Substr(7, url.Len() - 7);
+    let slash: int64 = rest.IndexOf("/");
+    var hostport: string = rest;
+    var target: string = "/";
+    if (slash >= 0) {
+        hostport = rest.Substr(0, slash as int32);
+        target = rest.Substr(slash as int32, rest.Len() - slash as int32);
+    }
+    if (hostport == "") {
+        return new FetchResult { Ok: false, Status: 0, Headers: Map.New(), Body: "", Error: "empty host" };
+    }
+    let h: int64 = Net.TcpConnect(hostport);
+    if (h <= 0) {
+        return new FetchResult { Ok: false, Status: 0, Headers: Map.New(), Body: "", Error: "connect failed: " + hostport };
+    }
+    Net.SetTimeout(h, 5000);
+    var req = NewRequest(method, target);
+    req.Body = body;
+    let keys = SortedKeys(headers);
+    var i: int64 = 0;
+    while (i < keys.Len()) {
+        let k: string = keys.Get(i as int32);
+        req = SetHeader(req, k, headers.Get(k));
+        i += 1;
+    }
+    if (!req.Headers.Has("Host")) { req = SetHeader(req, "Host", hostport); }
+    if (!req.Headers.Has("Connection")) { req = SetHeader(req, "Connection", "close"); }
+    let wire: string = RenderRequest(req);
+    if (Net.TcpSend(h, wire) != wire.AsBytes().Len()) {
+        Net.Close(h);
+        return new FetchResult { Ok: false, Status: 0, Headers: Map.New(), Body: "", Error: "short write" };
+    }
+    var raw: string = "";
+    while (raw.AsBytes().Len() < 4194304) {
+        let chunk: string = Net.TcpRecv(h, 4096);
+        if (chunk == "") { break; }
+        raw += chunk;
+    }
+    Net.Close(h);
+    return ParseResponse(raw);
+}
+
+pub fn Get(url: string) -> FetchResult {
+    let headers: Map<string, string> = Map.New();
+    return Fetch("GET", url, headers, "");
+}
+
+pub fn PostJson(url: string, body: string) -> FetchResult {
+    let headers: Map<string, string> = Map.New();
+    headers.Set("Content-Type", "application/json");
+    return Fetch("POST", url, headers, body);
+}
+
+fn ResolveLocation(base_url: string, location: string) -> string {
+    if (location.StartsWith("http://") || location.StartsWith("https://")) { return location; }
+    var origin: string = base_url;
+    var qpos: int64 = origin.IndexOf("?");
+    if (qpos >= 0) { origin = origin.Substr(0, qpos as int32); }
+    var slash: int64 = -1;
+    var i: int64 = 7;
+    while (i < origin.Len()) {
+        if (origin.Substr(i as int32, 1) == "/") { slash = i; break; }
+        i += 1;
+    }
+    if (location.StartsWith("/")) {
+        if (slash < 0) { return origin + location; }
+        return origin.Substr(0, slash as int32) + location;
+    }
+    if (slash < 0) { return origin + "/" + location; }
+    var last: int64 = -1;
+    i = slash;
+    while (i < origin.Len()) {
+        if (origin.Substr(i as int32, 1) == "/") { last = i; }
+        i += 1;
+    }
+    if (last < 0) { return origin + "/" + location; }
+    return origin.Substr(0, (last + 1) as int32) + location;
+}
+
+// Follows up to max_redirects 3xx responses with a Location header.
+// 301/302/303 switch the method to GET and drop the body; 307/308 preserve both.
+pub fn FetchFollow(method: string, url: string, headers: Map<string, string>, body: string, max_redirects: int64) -> FetchResult {
+    var current_method: string = method;
+    var current_url: string = url;
+    var current_body: string = body;
+    var current_headers: Map<string, string> = headers;
+    var hops: int64 = 0;
+    while (true) {
+        let res: FetchResult = Fetch(current_method, current_url, current_headers, current_body);
+        let redirect: bool = res.Status == 301 || res.Status == 302 || res.Status == 303 || res.Status == 307 || res.Status == 308;
+        if (!redirect) { return res; }
+        if (!res.Headers.Has("location")) {
+            return new FetchResult { Ok: false, Status: res.Status, Headers: res.Headers, Body: res.Body, Error: "redirect without location" };
+        }
+        if (hops >= max_redirects) {
+            return new FetchResult { Ok: false, Status: res.Status, Headers: res.Headers, Body: res.Body, Error: "too many redirects" };
+        }
+        let location: string = res.Headers.Get("location");
+        if (location == "") {
+            return new FetchResult { Ok: false, Status: res.Status, Headers: res.Headers, Body: res.Body, Error: "empty redirect location" };
+        }
+        current_url = ResolveLocation(current_url, location);
+        if (res.Status == 301 || res.Status == 302 || res.Status == 303) {
+            current_method = "GET";
+            current_body = "";
+        }
+        hops += 1;
+    }
+    return new FetchResult { Ok: false, Status: 0, Headers: Map.New(), Body: "", Error: "unreachable" };
+}
+
+fn FormEscape(text: string) -> string {
+    var out: string = "";
+    var i: int64 = 0;
+    while (i < text.Len()) {
+        let c: string = text.Substr(i as int32, 1);
+        let keep: bool = (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") || c == "-" || c == "_" || c == "." || c == "~";
+        if (keep) {
+            out += c;
+        } else if (c == " ") {
+            out += "+";
+        } else {
+            let hex: string = Crypto.HexEncode(c).ToUpper();
+            var j: int64 = 0;
+            while (j + 1 < hex.Len()) {
+                out += "%" + hex.Substr(j as int32, 2);
+                j += 2;
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn EncodeForm(params: Map<string, string>) -> string {
+    let keys = params.Keys();
+    let sorted: List<string> = List.New();
+    var i: int64 = 0;
+    while (i < keys.Len()) { sorted.Push(keys.Get(i as int32)); i += 1; }
+    var a: int64 = 1;
+    while (a < sorted.Len()) {
+        let cur: string = sorted.Get(a as int32);
+        var b: int64 = a - 1;
+        while (b >= 0 && sorted.Get(b as int32) > cur) {
+            sorted.Set((b + 1) as int32, sorted.Get(b as int32));
+            b -= 1;
+        }
+        sorted.Set((b + 1) as int32, cur);
+        a += 1;
+    }
+    var out: string = "";
+    i = 0;
+    while (i < sorted.Len()) {
+        let k: string = sorted.Get(i as int32);
+        if (i > 0) { out += "&"; }
+        out += FormEscape(k) + "=" + FormEscape(params.Get(k));
+        i += 1;
+    }
+    return out;
+}
+
+pub fn PostForm(url: string, params: Map<string, string>) -> FetchResult {
+    let headers: Map<string, string> = Map.New();
+    headers.Set("Content-Type", "application/x-www-form-urlencoded");
+    return Fetch("POST", url, headers, EncodeForm(params));
+}
+
+pub class FormFile {
+    field: string;
+    filename: string;
+    content_type: string;
+    content: string;
+}
+
+pub class Multipart {
+    Boundary: string;
+    ContentType: string;
+    Body: string;
+}
+
+fn HeaderToken(text: string) -> string {
+    return text.Replace("\"", "_").Replace("\r", "").Replace("\n", "");
+}
+
+// Deterministic multipart/form-data body. Fields are emitted in sorted key
+// order, then files in input order.
+pub fn EncodeMultipart(boundary: string, fields: Map<string, string>, files: List<FormFile>) -> Multipart {
+    var b: string = boundary;
+    if (b == "") { b = "----WangFormBoundary7MA4YWxkTrZu0gW"; }
+    var out: string = "";
+    let sorted: List<string> = SortedKeys(fields);
+    var i: int64 = 0;
+    while (i < sorted.Len()) {
+        let k: string = sorted.Get(i as int32);
+        out += "--" + b + "\r\n";
+        out += "Content-Disposition: form-data; name=\"" + HeaderToken(k) + "\"\r\n\r\n";
+        out += fields.Get(k) + "\r\n";
+        i += 1;
+    }
+    var f: int64 = 0;
+    while (f < files.Len()) {
+        let file: FormFile = files.Get(f as int32);
+        var ctype: string = file.content_type;
+        if (ctype == "") { ctype = "application/octet-stream"; }
+        out += "--" + b + "\r\n";
+        out += "Content-Disposition: form-data; name=\"" + HeaderToken(file.field) + "\"; filename=\"" + HeaderToken(file.filename) + "\"\r\n";
+        out += "Content-Type: " + ctype + "\r\n\r\n";
+        out += file.content + "\r\n";
+        f += 1;
+    }
+    out += "--" + b + "--\r\n";
+    return new Multipart { Boundary: b, ContentType: "multipart/form-data; boundary=" + b, Body: out };
+}
+
+pub fn PostMultipartWithBoundary(url: string, fields: Map<string, string>, files: List<FormFile>, boundary: string) -> FetchResult {
+    let mp: Multipart = EncodeMultipart(boundary, fields, files);
+    let headers: Map<string, string> = Map.New();
+    headers.Set("Content-Type", mp.ContentType);
+    return Fetch("POST", url, headers, mp.Body);
+}
+
+pub fn PostMultipart(url: string, fields: Map<string, string>, files: List<FormFile>) -> FetchResult {
+    return PostMultipartWithBoundary(url, fields, files, "");
+}

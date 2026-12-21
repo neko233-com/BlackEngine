@@ -20,6 +20,7 @@ BlackEngine 以纯源码 vendoring 方式接入 `github.com/neko233-com` 官方�
 | `packages/wang-pathfinding` | v0.1.0 `2f7f214` | 网格 A* + 曼哈顿启发 | AI 寻路 |
 | `packages/wang-noise` | v0.1.0 `c8c60f8` | 确定性 Value/FBM/Worley 噪声 | 程序化地形/纹理 |
 | `packages/wang-websocket` | v0.1.0 `790f39c` | RFC 6455 握手与帧编解码 | 网络层 |
+| `packages/wang-http` | v0.1.0 `9aebd15` | HTTP 请求/响应构建与渲染、分段路由、chunked/重定向/表单/multipart 客户端 | `tests/SharedLibraries.test.wang`、网络层 |
 | `packages/wang-msgpack` | v0.1.0 `4c8fee1` | MessagePack 编解码（依赖 wang-bytes） | 线协议/存档 |
 | `packages/wang-yaml` | v0.1.0 `95d2bd5` | 安全 YAML 子集解析 | 配置/工具 |
 | `packages/wang-xml` | v0.1.0 `3651423` | XML DOM 解析与序列化 | 资源导入 |
@@ -136,3 +137,7 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 ### 追加：h2c 真实传输（2026-12-21）
 
 `wang-grpc` v0.5.0 `71d0ca3` 新增 `src/Transport.wang`：`NewH2cClient(addr)` 建立 TCP 连接并完成 HTTP/2 prior-knowledge preface + SETTINGS 握手；`H2cUnaryCall` 发送 HPACK HEADERS 与 gRPC DATA 帧，处理 SETTINGS ACK、PING ACK、WINDOW_UPDATE、RST_STREAM、GOAWAY，并聚合响应 DATA 与 trailers（grpc-status/grpc-message）；`H2cClose` 关闭连接。已通过本机 TCP 回环 HTTP/2 服务端夹具实测：返回 headers `:status 200`、DATA gRPC 帧 `00000000026869`、trailers `grpc-status: 0`，单测 live_h2c_unary 通过；Grpc 自有测试 VM/native 6/6。
+
+## 追加：wang-http 内置二方库
+
+`packages/wang-http`（上游 `github.com/neko233-com/wang-http`，`9aebd15`）已 vendoring 进 BlackEngine：HTTP 请求/响应构建、路由、明文 HTTP 客户端、chunked、重定向、urlencoded 表单与 multipart。自有测试 VM 12/12；SharedLibraries 新增请求渲染与响应解析断言，VM/native 7/7。
