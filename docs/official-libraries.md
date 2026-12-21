@@ -217,3 +217,17 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 | `BlackEngine-Inventory` | https://github.com/neko233-com/BlackEngine-Inventory | 2/2 | 1/1 + 1/1 |
 
 每个库 VM + native 全部通过（共 15 个测试文件、26 用例）。根 `tests/SharedLibraries.test.wang` 新增 `engine_runtime_libraries_work_together` 并扩展 `vendored_resources_and_fixtures_validate`，根测试 VM 10/10、native 10/10 通过。
+
+## 2026-12-21 追加：BlackEngine-* 引擎系统与玩法运行时库（5 个，第 2 批）
+
+补齐 Buff、i18n、Quest、SceneFlow 与 AudioMixer 五个引擎系统库；按用户要求 `Localization` 命名为 `BlackEngine-i18n`。每库包含双语 `README.md` / `README-CN.md` 切换、默认资源 `src/resources/`、独立测试夹具 `tests/resources/`，资源校验复用 `wang-json`（`wjson`）。
+
+| 库 | 仓库 | 核心测试 | 资源/夹具 |
+| --- | --- | --- | --- |
+| `BlackEngine-Buff` | https://github.com/neko233-com/BlackEngine-Buff | 2/2 | 1/1 + 1/1 |
+| `BlackEngine-i18n` | https://github.com/neko233-com/BlackEngine-i18n | 2/2 | 1/1 + 1/1 |
+| `BlackEngine-Quest` | https://github.com/neko233-com/BlackEngine-Quest | 2/2 | 1/1 + 1/1 |
+| `BlackEngine-SceneFlow` | https://github.com/neko233-com/BlackEngine-SceneFlow | 2/2 | 1/1 + 1/1 |
+| `BlackEngine-AudioMixer` | https://github.com/neko233-com/BlackEngine-AudioMixer | 2/2 | 1/1 + 1/1 |
+
+每个库 VM + native 全部通过（共 15 个测试文件、26 用例）。根 `tests/SharedLibraries.test.wang` 新增 `batch2_engine_systems_work_together` 并扩展 `vendored_resources_and_fixtures_validate`，根测试 VM 11/11、native 11/11 通过。

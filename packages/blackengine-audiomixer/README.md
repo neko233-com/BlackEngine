@@ -1,0 +1,59 @@
+# BlackEngine-AudioMixer
+
+**English** | [中文](README-CN.md)
+
+Engine audio bus mixer for BlackEngine: parent hierarchy, integer 0..100 volume, mute and solo, cycle-safe reparenting, effective volume calculation, events, JSON config.
+
+Part of the `BlackEngine-*` engine library family. Depends on `wang-json` (`wjson`) for JSON parsing and resource validation.
+
+## Features
+
+- Bus definitions with parent, volume, muted and solo state (`AddBus`, `BusAt`, `BusCount`)
+- `SetParent` validates parent existence and rejects cycles; `RemoveBus` rejects buses with children
+- `SetVolume` validates 0..100; `SetMuted` / `SetSolo` / `AnySolo`
+- `EffectiveVolume`: multiplies root-to-target bus volumes, returns 0 when any path bus is muted, and applies solo semantics (only buses ancestor-related to a solo bus are audible)
+- Event log via `DrainEvents` and JSON loader `LoadConfig`
+- Default resources under `src/resources/`, test fixtures under `tests/resources/`
+
+## Directory Layout
+
+```
+BlackEngine-AudioMixer/
+├── wang.toml
+├── LICENSE
+├── README.md
+├── README-CN.md
+├── src/
+│   ├── Lib.wang          # runtime API (entry)
+│   ├── Resources.wang    # manifest/config validators (wjson)
+│   └── resources/        # default resources shipped with the library
+│       ├── manifest.json
+│       └── default-mixer.json
+└── tests/
+    ├── AudioMixer.test.wang
+    ├── Resources.test.wang
+    ├── Fixture.test.wang
+    └── resources/        # test-only fixtures (never shipped as defaults)
+        └── sample-mixer.json
+```
+
+## API Overview
+
+- `New`, `AddBus`, `FindBus`, `BusCount`, `BusAt`, `SetParent`, `RemoveBus`
+- `SetVolume`, `SetMuted`, `SetSolo`, `AnySolo`, `EffectiveVolume`
+- `DrainEvents`, `LoadConfig(mixer, json)`
+
+## Resources and Testing
+
+- Default resources: `src/resources/manifest.json`, `src/resources/default-mixer.json`; test fixture `tests/resources/sample-mixer.json`
+- Tests: `AudioMixer.test.wang` (2), `Resources.test.wang` (1), `Fixture.test.wang` (1)
+- Run from the library root:
+
+```bash
+wang test tests/AudioMixer.test.wang
+wang test --native tests/AudioMixer.test.wang
+```
+
+## License
+
+See `LICENSE`.

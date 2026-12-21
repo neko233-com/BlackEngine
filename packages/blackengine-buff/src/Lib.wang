@@ -1,0 +1,257 @@
+// BlackEngine-Buff — deterministic buff/debuff runtime for BlackEngine.
+import wjson;
+
+@Version("1")
+
+pub class Modifier {
+    Stat: string;
+    Kind: string;
+    Value: int64;
+}
+
+pub class BuffDef {
+    Id: string;
+    Name: string;
+    Category: string;
+    StackMode: string;
+    MaxStacks: int32;
+    DurationMs: int64;
+    TickMs: int64;
+    Dispelable: bool;
+    Modifiers: List<Modifier>;
+}
+
+pub class BuffInstance {
+    DefId: string;
+    Stacks: int32;
+    RemainingMs: int64;
+    TickAccumMs: int64;
+    Source: string;
+}
+
+pub class ModifierSummary {
+    Flat: int64;
+    Percent: int64;
+}
+
+pub class Box {
+    Defs: List<BuffDef>;
+    Instances: List<BuffInstance>;
+    Events: List<string>;
+    LastError: string;
+}
+
+pub fn New() -> Box {
+    return new Box { Defs: List.New(), Instances: List.New(), Events: List.New(), LastError: "" };
+}
+
+pub fn AddModifier(list: List<Modifier>, stat: string, kind: string, value: int64) -> bool {
+    if (stat == "" || (kind != "flat" && kind != "percent") || value == 0) { return false; }
+    list.Push(new Modifier { Stat: stat, Kind: kind, Value: value });
+    return true;
+}
+
+pub fn FindDef(b: Box, id: string) -> BuffDef {
+    var i: int32 = 0;
+    while (i < b.Defs.Len()) {
+        let d = b.Defs.Get(i);
+        if (d.Id == id) { return d; }
+        i += 1;
+    }
+    return new BuffDef { Id: "", Name: "", Category: "", StackMode: "", MaxStacks: 0, DurationMs: 0, TickMs: 0, Dispelable: false, Modifiers: List.New() };
+}
+
+pub fn FindInstance(b: Box, defId: string) -> BuffInstance {
+    var i: int32 = 0;
+    while (i < b.Instances.Len()) {
+        let inst = b.Instances.Get(i);
+        if (inst.DefId == defId) { return inst; }
+        i += 1;
+    }
+    return new BuffInstance { DefId: "", Stacks: 0, RemainingMs: 0, TickAccumMs: 0, Source: "" };
+}
+
+pub fn AddBuffDef(b: Box, id: string, name: string, category: string, stackMode: string, maxStacks: int32, durationMs: int64, tickMs: int64, dispelable: bool, modifiers: List<Modifier>) -> bool {
+    b.LastError = "";
+    if (id == "" || maxStacks <= 0 || durationMs < 0 || tickMs < 0) { b.LastError = "bad_buff_def"; return false; }
+    if (stackMode != "refresh" && stackMode != "stack" && stackMode != "extend" && stackMode != "ignore") { b.LastError = "bad_stack_mode"; return false; }
+    if (FindDef(b, id).Id != "") { b.LastError = "duplicate_buff"; return false; }
+    let copy: List<Modifier> = List.New();
+    var i: int32 = 0;
+    while (i < modifiers.Len()) {
+        let m = modifiers.Get(i);
+        if (m.Stat == "" || (m.Kind != "flat" && m.Kind != "percent")) { b.LastError = "bad_modifier"; return false; }
+        copy.Push(new Modifier { Stat: m.Stat, Kind: m.Kind, Value: m.Value });
+        i += 1;
+    }
+    b.Defs.Push(new BuffDef { Id: id, Name: name, Category: category, StackMode: stackMode, MaxStacks: maxStacks, DurationMs: durationMs, TickMs: tickMs, Dispelable: dispelable, Modifiers: copy });
+    return true;
+}
+
+pub fn HasBuff(b: Box, defId: string) -> bool { return FindInstance(b, defId).DefId != ""; }
+pub fn InstanceCount(b: Box) -> int32 { return b.Instances.Len(); }
+
+pub fn GetStacks(b: Box, defId: string) -> int32 {
+    let inst = FindInstance(b, defId);
+    if (inst.DefId == "") { return 0; }
+    return inst.Stacks;
+}
+
+pub fn Apply(b: Box, defId: string, source: string) -> bool {
+    b.LastError = "";
+    let d = FindDef(b, defId);
+    if (d.Id == "") { b.LastError = "unknown_buff"; return false; }
+    let inst = FindInstance(b, defId);
+    if (inst.DefId == "") {
+        b.Instances.Push(new BuffInstance { DefId: defId, Stacks: 1, RemainingMs: d.DurationMs, TickAccumMs: 0, Source: source });
+        b.Events.Push("apply:" + defId + ":" + source);
+        return true;
+    }
+    if (d.StackMode == "ignore") { b.LastError = "ignored"; return false; }
+    if (d.StackMode == "refresh") {
+        inst.RemainingMs = d.DurationMs;
+    } else if (d.StackMode == "stack") {
+        if (inst.Stacks < d.MaxStacks) { inst.Stacks += 1; }
+        inst.RemainingMs = d.DurationMs;
+    } else if (d.StackMode == "extend") {
+        if (d.DurationMs > 0) { inst.RemainingMs += d.DurationMs; }
+    }
+    inst.Source = source;
+    b.Events.Push("refresh:" + defId + ":" + source);
+    return true;
+}
+
+pub fn Remove(b: Box, defId: string, force: bool) -> bool {
+    b.LastError = "";
+    let d = FindDef(b, defId);
+    if (d.Id == "") { b.LastError = "unknown_buff"; return false; }
+    var i: int32 = 0;
+    while (i < b.Instances.Len()) {
+        let inst = b.Instances.Get(i);
+        if (inst.DefId == defId) {
+            if (!d.Dispelable && !force) { b.LastError = "undispellable"; return false; }
+            b.Instances.Remove(i);
+            b.Events.Push("remove:" + defId);
+            return true;
+        }
+        i += 1;
+    }
+    b.LastError = "missing_instance";
+    return false;
+}
+
+pub fn DispelCategory(b: Box, category: string) -> int32 {
+    b.LastError = "";
+    if (category == "") { b.LastError = "bad_category"; return 0; }
+    var removed: int32 = 0;
+    var i: int32 = b.Instances.Len() - 1;
+    while (i >= 0) {
+        let inst = b.Instances.Get(i);
+        let d = FindDef(b, inst.DefId);
+        if (d.Category == category && d.Dispelable) {
+            b.Instances.Remove(i);
+            b.Events.Push("dispel:" + inst.DefId);
+            removed += 1;
+        }
+        i -= 1;
+    }
+    return removed;
+}
+
+pub fn Clear(b: Box) {
+    b.Instances = List.New();
+    b.Events.Push("clear");
+}
+
+pub fn Update(b: Box, dtMs: int64) -> int32 {
+    b.LastError = "";
+    var dt: int64 = dtMs;
+    if (dt < 0) { dt = 0; }
+    var expired: int32 = 0;
+    var i: int32 = b.Instances.Len() - 1;
+    while (i >= 0) {
+        let inst = b.Instances.Get(i);
+        let d = FindDef(b, inst.DefId);
+        if (d.Id == "") { b.Instances.Remove(i); i -= 1; continue; }
+        if (d.TickMs > 0) {
+            inst.TickAccumMs += dt;
+            var guard: int32 = 0;
+            while (inst.TickAccumMs >= d.TickMs && guard < 10000) {
+                inst.TickAccumMs -= d.TickMs;
+                b.Events.Push("tick:" + inst.DefId + ":" + ToString(inst.Stacks));
+                guard += 1;
+            }
+        }
+        if (inst.RemainingMs > 0) {
+            inst.RemainingMs -= dt;
+            if (inst.RemainingMs <= 0) {
+                b.Events.Push("expire:" + inst.DefId);
+                b.Instances.Remove(i);
+                expired += 1;
+            }
+        }
+        i -= 1;
+    }
+    return expired;
+}
+
+pub fn SumModifier(b: Box, stat: string) -> ModifierSummary {
+    var flat: int64 = 0;
+    var percent: int64 = 0;
+    var i: int32 = 0;
+    while (i < b.Instances.Len()) {
+        let inst = b.Instances.Get(i);
+        let d = FindDef(b, inst.DefId);
+        var j: int32 = 0;
+        while (j < d.Modifiers.Len()) {
+            let m = d.Modifiers.Get(j);
+            if (m.Stat == stat) {
+                let scaled: int64 = m.Value * (inst.Stacks as int64);
+                if (m.Kind == "flat") { flat += scaled; }
+                else if (m.Kind == "percent") { percent += scaled; }
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    return new ModifierSummary { Flat: flat, Percent: percent };
+}
+
+pub fn DrainEvents(b: Box) -> List<string> {
+    let out: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < b.Events.Len()) { out.Push(b.Events.Get(i)); i += 1; }
+    b.Events = List.New();
+    return out;
+}
+
+pub fn LoadConfig(b: Box, json: string) -> bool {
+    b.LastError = "";
+    let d = wjson.Parse(json);
+    if (!d.Ok) { b.LastError = "invalid_json"; return false; }
+    if (wjson.KindOf(d.Root) != "object") { b.LastError = "not_object"; return false; }
+    let buffs = wjson.Get(d.Root, "buffs");
+    if (wjson.KindOf(buffs) != "array" || wjson.Len(buffs) <= 0) { b.LastError = "missing_buffs"; return false; }
+    var i: int32 = 0;
+    while (i < wjson.Len(buffs)) {
+        let bj = wjson.At(buffs, i);
+        let mods: List<Modifier> = List.New();
+        let mj = wjson.Get(bj, "modifiers");
+        if (wjson.KindOf(mj) == "array") {
+            var k: int32 = 0;
+            while (k < wjson.Len(mj)) {
+                let m = wjson.At(mj, k);
+                mods.Push(new Modifier { Stat: wjson.AsString(wjson.Get(m, "stat")), Kind: wjson.AsString(wjson.Get(m, "kind")), Value: wjson.AsInt(wjson.Get(m, "value")) });
+                k += 1;
+            }
+        }
+        var dispelable: bool = false;
+        if (wjson.AsString(wjson.Get(bj, "dispelable")) == "true" || wjson.AsInt(wjson.Get(bj, "dispelable")) > 0) { dispelable = true; }
+        let ok = AddBuffDef(b, wjson.AsString(wjson.Get(bj, "id")), wjson.AsString(wjson.Get(bj, "name")), wjson.AsString(wjson.Get(bj, "category")),
+            wjson.AsString(wjson.Get(bj, "stackMode")), wjson.AsInt(wjson.Get(bj, "maxStacks")) as int32,
+            wjson.AsInt(wjson.Get(bj, "durationMs")), wjson.AsInt(wjson.Get(bj, "tickMs")), dispelable, mods);
+        if (!ok) { if (b.LastError == "") { b.LastError = "bad_buff"; } return false; }
+        i += 1;
+    }
+    return true;
+}

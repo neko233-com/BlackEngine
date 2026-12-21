@@ -1,0 +1,225 @@
+// BlackEngine-SceneFlow — scene stack with timed out/load/in phases and deferred transitions.
+import wjson;
+
+@Version("1")
+
+pub class SceneDef {
+    Id: string;
+    Name: string;
+    LoadMs: int64;
+    OutMs: int64;
+    InMs: int64;
+}
+
+pub class SceneEntry {
+    SceneId: string;
+    Params: string;
+}
+
+pub class Flow {
+    Defs: List<SceneDef>;
+    Stack: List<SceneEntry>;
+    PendingOp: string;
+    PendingSceneId: string;
+    PendingParams: string;
+    Phase: string;
+    PhaseMs: int64;
+    PhaseDurMs: int64;
+    Events: List<string>;
+    LastError: string;
+}
+
+pub fn New() -> Flow {
+    return new Flow { Defs: List.New(), Stack: List.New(), PendingOp: "", PendingSceneId: "", PendingParams: "", Phase: "idle", PhaseMs: 0, PhaseDurMs: 0, Events: List.New(), LastError: "" };
+}
+
+pub fn FindDef(flow: Flow, id: string) -> SceneDef {
+    var i: int32 = 0;
+    while (i < flow.Defs.Len()) {
+        let d = flow.Defs.Get(i);
+        if (d.Id == id) { return d; }
+        i += 1;
+    }
+    return new SceneDef { Id: "", Name: "", LoadMs: 0, OutMs: 0, InMs: 0 };
+}
+
+pub fn AddScene(flow: Flow, id: string, name: string, loadMs: int64, outMs: int64, inMs: int64) -> bool {
+    flow.LastError = "";
+    if (id == "" || loadMs < 0 || outMs < 0 || inMs < 0) { flow.LastError = "bad_scene_def"; return false; }
+    if (FindDef(flow, id).Id != "") { flow.LastError = "duplicate_scene"; return false; }
+    flow.Defs.Push(new SceneDef { Id: id, Name: name, LoadMs: loadMs, OutMs: outMs, InMs: inMs });
+    return true;
+}
+
+pub fn IsBusy(flow: Flow) -> bool { return flow.Phase != "idle" && flow.Phase != "ready"; }
+pub fn PhaseOf(flow: Flow) -> string { return flow.Phase; }
+pub fn Depth(flow: Flow) -> int32 { return flow.Stack.Len(); }
+
+pub fn Current(flow: Flow) -> string {
+    if (flow.Stack.Len() <= 0) { return ""; }
+    return flow.Stack.Get(flow.Stack.Len() - 1).SceneId;
+}
+
+pub fn Params(flow: Flow) -> string {
+    if (flow.Stack.Len() <= 0) { return ""; }
+    return flow.Stack.Get(flow.Stack.Len() - 1).Params;
+}
+
+pub fn SceneAt(flow: Flow, index: int32) -> string {
+    if (index < 0 || index >= flow.Stack.Len()) { return ""; }
+    return flow.Stack.Get(index).SceneId;
+}
+
+fn EnterPhase(flow: Flow, phase: string, durMs: int64) {
+    flow.Phase = phase;
+    flow.PhaseMs = 0;
+    flow.PhaseDurMs = durMs;
+}
+
+pub fn Goto(flow: Flow, sceneId: string, params: string) -> bool {
+    flow.LastError = "";
+    if (IsBusy(flow)) { flow.LastError = "busy"; return false; }
+    let d = FindDef(flow, sceneId);
+    if (d.Id == "") { flow.LastError = "unknown_scene"; return false; }
+    flow.PendingOp = "goto";
+    flow.PendingSceneId = sceneId;
+    flow.PendingParams = params;
+    if (flow.Stack.Len() > 0) {
+        let cur = FindDef(flow, Current(flow));
+        var outMs: int64 = 0;
+        if (cur.Id != "") { outMs = cur.OutMs; }
+        EnterPhase(flow, "out", outMs);
+        if (outMs == 0) { EnterPhase(flow, "load", d.LoadMs); }
+    } else {
+        EnterPhase(flow, "load", d.LoadMs);
+        if (d.LoadMs == 0) { EnterPhase(flow, "in", d.InMs); }
+    }
+    flow.Events.Push("goto_pending:" + sceneId);
+    return true;
+}
+
+pub fn Push(flow: Flow, sceneId: string, params: string) -> bool {
+    flow.LastError = "";
+    if (IsBusy(flow)) { flow.LastError = "busy"; return false; }
+    if (flow.Stack.Len() <= 0) { flow.LastError = "no_scene"; return false; }
+    let d = FindDef(flow, sceneId);
+    if (d.Id == "") { flow.LastError = "unknown_scene"; return false; }
+    flow.PendingOp = "push";
+    flow.PendingSceneId = sceneId;
+    flow.PendingParams = params;
+    EnterPhase(flow, "load", d.LoadMs);
+    if (d.LoadMs == 0) { EnterPhase(flow, "in", d.InMs); }
+    flow.Events.Push("push_pending:" + sceneId);
+    return true;
+}
+
+pub fn Pop(flow: Flow) -> bool {
+    flow.LastError = "";
+    if (IsBusy(flow)) { flow.LastError = "busy"; return false; }
+    if (flow.Stack.Len() <= 1) { flow.LastError = "root_scene"; return false; }
+    flow.PendingOp = "pop";
+    flow.PendingSceneId = "";
+    flow.PendingParams = "";
+    let cur = FindDef(flow, Current(flow));
+    var outMs: int64 = 0;
+    if (cur.Id != "") { outMs = cur.OutMs; }
+    EnterPhase(flow, "out", outMs);
+    flow.Events.Push("pop_pending:" + Current(flow));
+    return true;
+}
+
+fn CommitPending(flow: Flow) {
+    let op: string = flow.PendingOp;
+    if (op == "goto") {
+        let old: string = Current(flow);
+        flow.Stack = List.New();
+        flow.Stack.Push(new SceneEntry { SceneId: flow.PendingSceneId, Params: flow.PendingParams });
+        if (old != "") { flow.Events.Push("exit:" + old); }
+        flow.Events.Push("enter:" + flow.PendingSceneId);
+    } else if (op == "push") {
+        flow.Stack.Push(new SceneEntry { SceneId: flow.PendingSceneId, Params: flow.PendingParams });
+        flow.Events.Push("enter:" + flow.PendingSceneId);
+    } else if (op == "pop") {
+        let removed: string = Current(flow);
+        flow.Stack.Remove(flow.Stack.Len() - 1);
+        flow.Events.Push("exit:" + removed);
+        let now: string = Current(flow);
+        if (now != "") { flow.Events.Push("resume:" + now); }
+    }
+    flow.PendingOp = "";
+    flow.PendingSceneId = "";
+    flow.PendingParams = "";
+    flow.Phase = "ready";
+    flow.PhaseMs = 0;
+    flow.PhaseDurMs = 0;
+}
+
+pub fn Update(flow: Flow, dtMs: int64) -> bool {
+    flow.LastError = "";
+    var remaining: int64 = dtMs;
+    if (remaining < 0) { remaining = 0; }
+    var changed: bool = false;
+    var guard: int32 = 0;
+    while (guard < 16) {
+        if (!IsBusy(flow)) { return changed; }
+        let need: int64 = flow.PhaseDurMs - flow.PhaseMs;
+        if (need > 0 && remaining < need) {
+            flow.PhaseMs += remaining;
+            return changed;
+        }
+        if (need > 0) { remaining -= need; }
+        flow.PhaseMs = flow.PhaseDurMs;
+        if (flow.Phase == "out") {
+            if (flow.PendingOp == "goto") {
+                let d = FindDef(flow, flow.PendingSceneId);
+                EnterPhase(flow, "load", d.LoadMs);
+                if (d.LoadMs == 0) { EnterPhase(flow, "in", d.InMs); }
+            } else {
+                CommitPending(flow);
+                changed = true;
+            }
+        } else if (flow.Phase == "load") {
+            let d = FindDef(flow, flow.PendingSceneId);
+            EnterPhase(flow, "in", d.InMs);
+        } else if (flow.Phase == "in") {
+            CommitPending(flow);
+            changed = true;
+        } else {
+            flow.Phase = "ready";
+            flow.PhaseMs = 0;
+            flow.PhaseDurMs = 0;
+        }
+        guard += 1;
+    }
+    return changed;
+}
+
+pub fn DrainEvents(flow: Flow) -> List<string> {
+    let out: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < flow.Events.Len()) { out.Push(flow.Events.Get(i)); i += 1; }
+    flow.Events = List.New();
+    return out;
+}
+
+pub fn LoadConfig(flow: Flow, json: string) -> bool {
+    flow.LastError = "";
+    let d = wjson.Parse(json);
+    if (!d.Ok) { flow.LastError = "invalid_json"; return false; }
+    if (wjson.KindOf(d.Root) != "object") { flow.LastError = "not_object"; return false; }
+    let scenes = wjson.Get(d.Root, "scenes");
+    if (wjson.KindOf(scenes) != "array" || wjson.Len(scenes) <= 0) { flow.LastError = "missing_scenes"; return false; }
+    var i: int32 = 0;
+    while (i < wjson.Len(scenes)) {
+        let sj = wjson.At(scenes, i);
+        let ok = AddScene(flow, wjson.AsString(wjson.Get(sj, "id")), wjson.AsString(wjson.Get(sj, "name")),
+            wjson.AsInt(wjson.Get(sj, "loadMs")), wjson.AsInt(wjson.Get(sj, "outMs")), wjson.AsInt(wjson.Get(sj, "inMs")));
+        if (!ok) { if (flow.LastError == "") { flow.LastError = "bad_scene"; } return false; }
+        i += 1;
+    }
+    let initial: string = wjson.AsString(wjson.Get(d.Root, "initial"));
+    if (initial != "" && flow.Stack.Len() == 0) {
+        if (!Goto(flow, initial, "")) { return false; }
+    }
+    return true;
+}
