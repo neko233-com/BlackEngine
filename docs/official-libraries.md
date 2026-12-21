@@ -273,3 +273,8 @@ Vendoring 到 `packages/blackengine-{pbr,battlenumber,template-pbr,template-npr}
 - 资源：`src/resources/{manifest.json,default-scene.txt}`（3 战线 9 张牌，含翻牌主卡与卡背手牌）；`tests/resources/sample-scene.txt`（翡翠主题 4 张牌夹具）。
 - `wang run src/main.wang` 输出 `build/shots/cardbattle-flip-a.png` / `cardbattle-flip-b.png`（160x120，确定性哈希）。
 - Vendoring 到 `packages/blackengine-template-cardbattle`，根 `tests/SharedLibraries.test.wang` 新增 `cardbattle_template_flip_and_back_work` 与资源断言；根测试 VM 14/14、native 14/14 通过。
+
+#### `BlackEngine-template-CardBattle` v0.2.0：多风格卡面/卡背
+
+- 每张牌新增 `style` 字段（scene 行：`card name cost power x y z yaw owner rarity style art_r art_g art_b`），4 种正反面风格：`0 cosmic`（能量射线/菱形徽记/全息）、`1 anime`（粉彩赛璐璐头像/大眼腮红/爱心卡背）、`2 pixel`（8-bit 爱心像素网格/扫描线/块状边框）、`3 gilded`（象牙金雕花/拱窗/手绘日月徽章/卷轴铭牌/罗盘卡背）。
+- 默认场景一帧同时展示 cosmic 翻牌主卡、anime 手牌、pixel 场牌/卡背、gilded 场牌；资源与夹具已更新，VM/native 5 用例全过；根测试 VM 14/14、native 14/14 通过。
