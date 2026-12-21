@@ -250,7 +250,7 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 
 | 项目 | 仓库 | 类型 | 测试 |
 | --- | --- | --- | --- |
-| `BlackEngine-PBR` | https://github.com/neko233-com/BlackEngine-PBR | 引擎库（PBR BRDF/材质/色调映射） | 5 用例（VM+native） |
+| `BlackEngine-PBR` | https://github.com/neko233-com/BlackEngine-PBR | 引擎库（PBR BRDF/材质/色调映射） | 6 用例（VM+native） |
 | `BlackEngine-BattleNumber` | https://github.com/neko233-com/BlackEngine-BattleNumber | 引擎库（伤害跳字运行时） | 5 用例（VM+native） |
 | `BlackEngine-template-PBR` | https://github.com/neko233-com/BlackEngine-template-PBR | 渲染模板（软光追 PBR） | 5 用例（VM+native） |
 | `BlackEngine-template-NPR` | https://github.com/neko233-com/BlackEngine-template-NPR | 渲染模板（二次元 cel/NPR） | 5 用例（VM+native） |
@@ -278,3 +278,10 @@ Vendoring 到 `packages/blackengine-{pbr,battlenumber,template-pbr,template-npr}
 
 - 每张牌新增 `style` 字段（scene 行：`card name cost power x y z yaw owner rarity style art_r art_g art_b`），4 种正反面风格：`0 cosmic`（能量射线/菱形徽记/全息）、`1 anime`（粉彩赛璐璐头像/大眼腮红/爱心卡背）、`2 pixel`（8-bit 爱心像素网格/扫描线/块状边框）、`3 gilded`（象牙金雕花/拱窗/手绘日月徽章/卷轴铭牌/罗盘卡背）。
 - 默认场景一帧同时展示 cosmic 翻牌主卡、anime 手牌、pixel 场牌/卡背、gilded 场牌；资源与夹具已更新，VM/native 5 用例全过；根测试 VM 14/14、native 14/14 通过。
+
+#### `BlackEngine-template-CardBattle` v0.3.0：蜘蛛侠风格卡牌 + 蛛丝绑定效果
+
+- `style 2` 由 pixel 改为 `spider`：正面红蓝蛛丝战衣、黑色放射蛛网面罩、白色斜切大眼、漫画网点半调背景与黑底红蓝铭牌；背面红底放射蛛网 + 白色蜘蛛徽记 + 蓝钻纹带 + 白色角星。
+- 场景新增 `silk ax ay az bx by bz sag thickness kind`，在卡牌与地面之上绘制 3D 蛛丝（垂坠曲线 + 发光核心 + 锚点结），支持 4 种效果：`0 thread`（单丝）、`1 twin cinch`（双股束带）、`2 twist lash`（绞纹抽绳）、`3 beaded barb`（串珠倒刺）。
+- 默认场景 12 根蛛丝绑定中央翻牌与相邻卡/战场；夹具 4 根蛛丝各覆盖一种 kind。`Stats`/`DemoReport` 新增 `silkPixels`、`silkCurves`、`silkKnots`。
+- 测试验证：4 种 kind 画面两两不同、线宽与 sag 响应、锚点/曲线中点投影像素亮度、蜘蛛正反面红白特征像素、无蛛丝时 silkPixels=0 且哈希变化；VM/native 6 用例与根测试 VM/native 14/14 全过；标签 `v0.3.0` 与 GitHub Release 已发布。
