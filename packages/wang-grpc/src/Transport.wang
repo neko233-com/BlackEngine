@@ -1,0 +1,204 @@
+// HTTP/2 cleartext (h2c) TCP transport with prior knowledge for unary gRPC calls.
+// Uses Wang Net TCP builtins plus the local HPACK and connection state-machine modules.
+
+import bytes;
+import "Hpack.wang" as hpack;
+import "Connection.wang" as h2conn;
+
+pub class Transport {
+    Sock: int64;
+    Conn: h2conn.Connection;
+    Buffer: string;
+    Connected: bool;
+}
+
+pub class CallResult {
+    Ok: bool;
+    Error: string;
+    GrpcStatus: int32;
+    GrpcMessage: string;
+    MessageHex: string;
+    ResponseHeaders: string;
+    Trailers: string;
+}
+
+fn Le24(v: int32) -> string {
+    return bytes.HexByte(v / 65536) + bytes.HexByte((v / 256) % 256) + bytes.HexByte(v % 256);
+}
+
+fn EncodeH2Frame(frameType: int32, flags: int32, streamId: int32, payloadHex: string) -> string {
+    let n: int32 = (payloadHex.Len() / 2) as int32;
+    let sid: int32 = streamId;
+    return Le24(n) + bytes.HexByte(frameType) + bytes.HexByte(flags) + bytes.WriteU32BE(sid) + payloadHex;
+}
+
+fn Preface() -> string { return "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a"; }
+
+fn ReadFrame(t: Transport) -> Frame {
+    while (t.Buffer.Len() / 2 < 9) {
+        let chunk: string = Net.TcpRecvHex(t.Sock, 16384);
+        if (chunk == "") { return new Frame { Ok: false, Error: "eof", Type: 0, Flags: 0, StreamId: 0, Payload: "" }; }
+        t.Buffer += chunk;
+    }
+    let p0: int32 = bytes.ByteAt(t.Buffer, 0) as int32;
+    let p1: int32 = bytes.ByteAt(t.Buffer, 1) as int32;
+    let p2: int32 = bytes.ByteAt(t.Buffer, 2) as int32;
+    let len: int32 = p0 * 65536 + p1 * 256 + p2;
+    while (t.Buffer.Len() / 2 < 9 + len) {
+        let chunk: string = Net.TcpRecvHex(t.Sock, 16384);
+        if (chunk == "") { return new Frame { Ok: false, Error: "truncated_frame", Type: 0, Flags: 0, StreamId: 0, Payload: "" }; }
+        t.Buffer += chunk;
+    }
+    let ftype: int32 = bytes.ByteAt(t.Buffer, 3) as int32;
+    let flags: int32 = bytes.ByteAt(t.Buffer, 4) as int32;
+    let sid: int32 = bytes.ReadU32BE(t.Buffer, 5) as int32;
+    let payload: string = bytes.SliceBytes(t.Buffer, 9, len as int64);
+    t.Buffer = bytes.SliceBytes(t.Buffer, (9 + len) as int64, (t.Buffer.Len() / 2 - 9 - len) as int64);
+    return new Frame { Ok: true, Error: "", Type: ftype, Flags: flags, StreamId: sid, Payload: payload };
+}
+
+fn ApplySettings(t: Transport, payloadHex: string) -> void {
+    var pos: int32 = 0;
+    while (pos + 6 <= payloadHex.Len() / 2) {
+        let id: int32 = bytes.ReadU16BE(payloadHex, pos) as int32;
+        let value: int32 = bytes.ReadU32BE(payloadHex, pos + 2) as int32;
+        if (id == 4) { h2conn.ApplyPeerInitialWindow(t.Conn, value); }
+        if (id == 5) { h2conn.SetPeerMaxFrameSize(t.Conn, value); }
+        pos += 6;
+    }
+}
+
+// Complete the HTTP/2 handshake over a freshly connected TCP socket.
+pub fn NewClient(addr: string) -> Transport {
+    let sock: int64 = Net.TcpConnect(addr);
+    let c: h2conn.Connection = h2conn.NewConnection();
+    let t: Transport = new Transport { Sock: sock, Conn: c, Buffer: "", Connected: true };
+    // Prior-knowledge preface + empty client SETTINGS.
+    Net.TcpSendHex(sock, Preface() + EncodeH2Frame(4, 0, 0, ""));
+    var gotSettings: bool = false;
+    var guard: int32 = 0;
+    while (!gotSettings && guard < 64) {
+        guard += 1;
+        let f = ReadFrame(t);
+        if (!f.Ok) { t.Connected = false; return t; }
+        if (f.Type == 4) {
+            if (f.Flags % 2 == 0) {
+                ApplySettings(t, f.Payload);
+                Net.TcpSendHex(sock, EncodeH2Frame(4, 1, 0, ""));
+                gotSettings = true;
+            }
+        } else if (f.Type == 6) {
+            if (f.Flags % 2 == 0) { Net.TcpSendHex(sock, EncodeH2Frame(6, 1, 0, f.Payload)); }
+        }
+    }
+    if (!gotSettings) { t.Connected = false; }
+    return t;
+}
+
+pub fn Close(t: Transport) -> void {
+    if (t.Connected) {
+        Net.Close(t.Sock);
+        t.Connected = false;
+    }
+}
+
+fn EncodeGrpcFrame(payloadHex: string) -> string {
+    return "00" + bytes.WriteU32BE(payloadHex.Len() / 2) + payloadHex;
+}
+
+pub fn UnaryCall(t: Transport, path: string, authority: string, payloadHex: string) -> CallResult {
+    if (!t.Connected) { return Fail("not_connected", 0, "", "", ""); }
+    let sid: int32 = h2conn.OpenStream(t.Conn);
+    if (sid < 0) { return Fail("stream_unavailable", 0, "", "", ""); }
+    let hs: List<hpack.HpackHeader> = List.New();
+    hs.Push(new hpack.HpackHeader { Name: ":method", Value: "POST" });
+    hs.Push(new hpack.HpackHeader { Name: ":scheme", Value: "http" });
+    hs.Push(new hpack.HpackHeader { Name: ":path", Value: path });
+    hs.Push(new hpack.HpackHeader { Name: ":authority", Value: authority });
+    hs.Push(new hpack.HpackHeader { Name: "content-type", Value: "application/grpc" });
+    hs.Push(new hpack.HpackHeader { Name: "te", Value: "trailers" });
+    let hb: string = hpack.EncodeHeaders(hs, false);
+    let body: string = EncodeGrpcFrame(payloadHex);
+    Net.TcpSendHex(t.Sock, EncodeH2Frame(1, 4, sid, hb));
+    Net.TcpSendHex(t.Sock, EncodeH2Frame(0, 1, sid, body));
+    var msgHex: string = "";
+    var respHeaders: string = "";
+    var trailers: string = "";
+    var status: int32 = 0;
+    var guard: int32 = 0;
+    while (guard < 4096) {
+        guard += 1;
+        let f = ReadFrame(t);
+        if (!f.Ok) { return Fail(f.Error, status, "", msgHex, trailers); }
+        if (f.Type == 4) {
+            if (f.Flags % 2 == 0) {
+                ApplySettings(t, f.Payload);
+                Net.TcpSendHex(t.Sock, EncodeH2Frame(4, 1, 0, ""));
+            }
+        } else if (f.Type == 6) {
+            if (f.Flags % 2 == 0) { Net.TcpSendHex(t.Sock, EncodeH2Frame(6, 1, 0, f.Payload)); }
+        } else if (f.Type == 8) {
+            if ((f.StreamId as int64) > 0) {
+                h2conn.ApplyWindowUpdate(t.Conn, f.StreamId, bytes.ReadU32BE(f.Payload, 0) as int32);
+            }
+        } else if (f.Type == 3) {
+            if (f.StreamId == sid) { return Fail("rst_stream", 0, "", msgHex, trailers); }
+        } else if (f.Type == 7) {
+            return Fail("goaway", 0, "", msgHex, trailers);
+        } else if (f.Type == 1 || f.Type == 9) {
+            let hr = hpack.DecodeHeaders(f.Payload);
+            if (hr.Ok) {
+                var i: int32 = 0;
+                while (i < hr.Headers.Len()) {
+                    let h = hr.Headers.Get(i);
+                    if (h.Name == "grpc-status") { status = ParseInt(h.Value); }
+                    if (h.Name == "grpc-message") { trailers = h.Value; }
+                    if (h.Name == ":status") { if (respHeaders == "") { respHeaders = h.Value; } }
+                    i += 1;
+                }
+            }
+            if (f.StreamId == sid && f.Flags % 2 == 1) { break; }
+        } else if (f.Type == 0) {
+            if (f.StreamId == sid) {
+                msgHex += f.Payload;
+                if (f.Flags % 2 == 1) { break; }
+            }
+        }
+    }
+    h2conn.ConsumeRecv(t.Conn, 0, msgHex.Len() / 2);
+    h2conn.CloseStream(t.Conn, sid);
+    return new CallResult { Ok: true, Error: "", GrpcStatus: status, GrpcMessage: trailers, MessageHex: msgHex, ResponseHeaders: respHeaders, Trailers: trailers };
+}
+
+fn ParseInt(s: string) -> int32 {
+    if (s == "0") { return 0; }
+    if (s == "1") { return 1; }
+    if (s == "2") { return 2; }
+    if (s == "3") { return 3; }
+    if (s == "4") { return 4; }
+    if (s == "5") { return 5; }
+    if (s == "6") { return 6; }
+    if (s == "7") { return 7; }
+    if (s == "8") { return 8; }
+    if (s == "9") { return 9; }
+    if (s == "10") { return 10; }
+    if (s == "12") { return 12; }
+    if (s == "13") { return 13; }
+    if (s == "14") { return 14; }
+    if (s == "15") { return 15; }
+    if (s == "16") { return 16; }
+    return 2;
+}
+
+fn Fail(error: string, status: int32, trailers: string, msgHex: string, extra: string) -> CallResult {
+    return new CallResult { Ok: false, Error: error, GrpcStatus: status, GrpcMessage: "", MessageHex: msgHex, ResponseHeaders: "", Trailers: trailers };
+}
+
+pub class Frame {
+    Ok: bool;
+    Error: string;
+    Type: int32;
+    Flags: int32;
+    StreamId: int32;
+    Payload: string;
+}

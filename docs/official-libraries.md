@@ -97,7 +97,7 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 | 库 | 分类 | 版本 / commit | 能力 |
 | --- | --- | --- | --- |
 | `packages/hrouter-wang` | 第三方 | v0.2.0 `3d8942d` | Gin 风格路由：`:param`、`*wildcard`、`Group`、中间件链、`Lookup`/`NoRoute` |
-| `packages/wang-grpc` | 二方 | v0.4.0 `1c45492` | gRPC 帧编解码、MethodPath、17 个状态码与重试/HTTP 映射（依赖 wang-bytes） |
+| `packages/wang-grpc` | 二方 | v0.5.0 `71d0ca3` | gRPC 帧编解码、MethodPath、17 个状态码与重试/HTTP 映射、HTTP/2 连接与流控状态机、HPACK/Huffman、h2c TCP unary 真实传输（依赖 wang-bytes） |
 | `packages/wwise-wang` | 第三方 | v0.3.0 `b3272aa` | WEM RIFF/RIFX 头解析、BNK 块枚举、FNV-1 32 位 short ID（依赖 wang-bytes） |
 | `packages/wang-office` | 二方 | v0.7.0 `6cff092` | DOCX/XLSX/PPTX 读写、DOCX 富文本/表格、XLSX 公式/样式/富文本/图表/透视表、OOXML 媒体提取、DEFLATE/ZIP64 包生成 |
 | `packages/wang-ocr` | 二方 | v0.3.0 `4e9f73f` | 灰度、Otsu/Threshold、4 连通域外接框、阅读序排序（依赖 wang-bytes） |
@@ -130,5 +130,9 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 ## 2026-12-21 追加：Brotli 与 HTTP/2 状态机
 
 - `wang-archive` v0.9.0 `a466d92`：新增 `src/Brotli.wang` 与 `BrotliIsBrotli`/`BrotliCompress`/`BrotliDecompress`/`BrotliDecompressResult`，RFC 7932 uncompressed meta-block 流读写，writer 已由系统 `brotli` CLI 解码验证，新增 `tests/resources/brotli_sample.br.hex` 夹具；Archive 测试 VM/native 12/12。
-- `wang-grpc` v0.4.0 `1c45492`：新增 `src/Connection.wang` 与 `NewHttp2Connection`/`Http2OpenStream`/`Http2AcceptPeerStream`/`Http2GrantSend`/`Http2ApplyWindowUpdate`/`Http2ApplyPeerInitialWindow`/`Http2SetPeerMaxFrameSize`/`Http2ConsumeRecv`/`Http2ReplenishRecv`/`Http2ResetStream`/`Http2CloseStream`/`Http2StartGoAway`，覆盖连接与流级流控窗口、SETTINGS 增量、帧大小上限、流生命周期与 GOAWAY；Grpc 测试 VM/native 6/6。
+- `wang-grpc` v0.5.0 `71d0ca3`：新增 `src/Connection.wang` 与 `NewHttp2Connection`/`Http2OpenStream`/`Http2AcceptPeerStream`/`Http2GrantSend`/`Http2ApplyWindowUpdate`/`Http2ApplyPeerInitialWindow`/`Http2SetPeerMaxFrameSize`/`Http2ConsumeRecv`/`Http2ReplenishRecv`/`Http2ResetStream`/`Http2CloseStream`/`Http2StartGoAway`，覆盖连接与流级流控窗口、SETTINGS 增量、帧大小上限、流生命周期与 GOAWAY；Grpc 测试 VM/native 6/6。
 - BlackEngine `tests/SharedLibraries.test.wang` 追加 Brotli 与 HTTP/2 连接状态机冒烟断言，根 `wang.toml` 已含 `crypto` 本地依赖，VM/native 7/7。
+
+### 追加：h2c 真实传输（2026-12-21）
+
+`wang-grpc` v0.5.0 `71d0ca3` 新增 `src/Transport.wang`：`NewH2cClient(addr)` 建立 TCP 连接并完成 HTTP/2 prior-knowledge preface + SETTINGS 握手；`H2cUnaryCall` 发送 HPACK HEADERS 与 gRPC DATA 帧，处理 SETTINGS ACK、PING ACK、WINDOW_UPDATE、RST_STREAM、GOAWAY，并聚合响应 DATA 与 trailers（grpc-status/grpc-message）；`H2cClose` 关闭连接。已通过本机 TCP 回环 HTTP/2 服务端夹具实测：返回 headers `:status 200`、DATA gRPC 帧 `00000000026869`、trailers `grpc-status: 0`，单测 live_h2c_unary 通过；Grpc 自有测试 VM/native 6/6。
