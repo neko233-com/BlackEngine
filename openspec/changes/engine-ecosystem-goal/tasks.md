@@ -1,9 +1,13 @@
 ## 1. 手牌优先
+- [x] 验证[八张动态手牌](../animated-hd-hand/tasks.md)与 [HD、4K 原生画布](../card-gpu-capture/tasks.md)，默认 HD，保留低分辨率回归入口
+- [ ] 分层制作角色动作与前后景，验证大幅特写中主体动画、清晰度与遮挡
 - [x] CardBattle 以稳定 ID 支持选牌、拖放、取消、出牌和重放，验证重叠与空手牌
 - [x] 验证 macOS 原生窗口、指针捕获、合成输入和 GPU 回读，见 [窗口记录](../card-hand-window/tasks.md)
 - [ ] 复验真实鼠标、触摸和键盘焦点，验收横竖屏与安全区
 - [x] 通过 Agent CLI 生成可撤销的多物件 Prefab，验证保存后重新加载
 ## 2. 渲染与 UI
+- [x] 主程序 demo 默认 HD，[分段渲染](../hd-display-profile/tasks.md)实测 HD 和 4K，像素尺寸通过显式参数选择
+- [ ] 将独立 2D、3D 示例的画面设计与高分辨率输出分开验收，保留 HD、4K 原生截图与镜头配置
 - [x] Demo2D 和 Demo3D 以当前 Wang 分别生成可复验的非黑 PNG
 - [ ] 复用 Canvas、RectTransform、EventSystem 适配手牌、背包和商店的交互
 - [ ] 验证桌面三宿主、手机和 Web 的实际输入与渲染，分开记录
