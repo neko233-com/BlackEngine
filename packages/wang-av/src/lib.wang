@@ -194,3 +194,494 @@ pub fn ResampleList16(samples: List<int32>, fromRate: int32, toRate: int32) -> L
     }
     return out;
 }
+
+// ---------------------------------------------------------------------------
+// AAC (ADTS / AudioSpecificConfig) and H.264 (Annex B / SPS / AVCC) bitstream layer
+// ---------------------------------------------------------------------------
+
+pub class AdtsInfo {
+    Ok: bool;
+    Error: string;
+    Profile: int32;
+    SampleRate: int32;
+    Channels: int32;
+    FrameLength: int32;
+    HeaderLength: int32;
+    RawBlocks: int32;
+    Samples: int32;
+    Pos: int32;
+    Next: int32;
+}
+
+pub class AudioConfig {
+    Ok: bool;
+    Error: string;
+    ObjectType: int32;
+    SampleRate: int32;
+    Channels: int32;
+    BitRateHint: int32;
+}
+
+pub fn AacSampleRate(index: int32) -> int32 {
+    if (index == 0) { return 96000; }
+    if (index == 1) { return 88200; }
+    if (index == 2) { return 64000; }
+    if (index == 3) { return 48000; }
+    if (index == 4) { return 44100; }
+    if (index == 5) { return 32000; }
+    if (index == 6) { return 24000; }
+    if (index == 7) { return 22050; }
+    if (index == 8) { return 16000; }
+    if (index == 9) { return 12000; }
+    if (index == 10) { return 11025; }
+    if (index == 11) { return 8000; }
+    if (index == 12) { return 7350; }
+    return 0;
+}
+
+// Parse one ADTS frame at bytePos. Sync is 12 bits (0xFFF); header is 7 or 9 bytes.
+pub fn ParseAdts(hex: string, bytePos: int32) -> AdtsInfo {
+    let total: int32 = hex.Len() / 2;
+    if (bytePos < 0 || bytePos + 7 > total) {
+        return new AdtsInfo { Ok: false, Error: "truncated_header", Profile: 0, SampleRate: 0, Channels: 0, FrameLength: 0, HeaderLength: 0, RawBlocks: 0, Samples: 0, Pos: bytePos, Next: bytePos };
+    }
+    let b0: int64 = bytes.ByteAt(hex, bytePos as int64);
+    let b1: int64 = bytes.ByteAt(hex, (bytePos + 1) as int64);
+    if (b0 != 255 || b1 / 16 != 15) {
+        return new AdtsInfo { Ok: false, Error: "bad_sync", Profile: 0, SampleRate: 0, Channels: 0, FrameLength: 0, HeaderLength: 0, RawBlocks: 0, Samples: 0, Pos: bytePos, Next: bytePos };
+    }
+    let layer: int64 = (b1 / 2) % 4;
+    if (layer != 0) {
+        return new AdtsInfo { Ok: false, Error: "bad_layer", Profile: 0, SampleRate: 0, Channels: 0, FrameLength: 0, HeaderLength: 0, RawBlocks: 0, Samples: 0, Pos: bytePos, Next: bytePos };
+    }
+    let b2: int64 = bytes.ByteAt(hex, (bytePos + 2) as int64);
+    let b3: int64 = bytes.ByteAt(hex, (bytePos + 3) as int64);
+    let b4: int64 = bytes.ByteAt(hex, (bytePos + 4) as int64);
+    let b5: int64 = bytes.ByteAt(hex, (bytePos + 5) as int64);
+    let b6: int64 = bytes.ByteAt(hex, (bytePos + 6) as int64);
+    let protectionAbsent: int64 = b1 % 2;
+    let profile: int32 = ((b2 / 64) % 4) as int32;
+    let srIndex: int32 = ((b2 / 4) % 16) as int32;
+    let channels: int32 = ((b2 % 4) * 2 + b3 / 64) as int32;
+    let frameLength: int32 = (((b3 % 4) * 256 + b4) * 8 + b5 / 32) as int32;
+    let rawBlocks: int32 = (b6 % 4) as int32;
+    var headerLength: int32 = 7;
+    if (protectionAbsent == 0) { headerLength = 9; }
+    let sampleRate: int32 = AacSampleRate(srIndex);
+    if (sampleRate == 0 || frameLength < headerLength || bytePos + frameLength > total) {
+        return new AdtsInfo { Ok: false, Error: "invalid_frame", Profile: profile + 1, SampleRate: sampleRate, Channels: channels, FrameLength: frameLength, HeaderLength: headerLength, RawBlocks: rawBlocks, Samples: 0, Pos: bytePos, Next: bytePos };
+    }
+    return new AdtsInfo { Ok: true, Error: "", Profile: profile + 1, SampleRate: sampleRate, Channels: channels, FrameLength: frameLength, HeaderLength: headerLength, RawBlocks: rawBlocks, Samples: (rawBlocks + 1) * 1024, Pos: bytePos, Next: bytePos + frameLength };
+}
+
+pub fn AdtsFrames(hex: string) -> List<AdtsInfo> {
+    let out: List<AdtsInfo> = List.New();
+    var pos: int32 = 0;
+    let total: int32 = hex.Len() / 2;
+    while (pos < total) {
+        let f: AdtsInfo = ParseAdts(hex, pos);
+        out.Push(f);
+        if (!f.Ok) { break; }
+        pos = f.Next;
+    }
+    return out;
+}
+
+fn MsbBits(hex: string, bitPos: List<int32>, count: int32) -> int32 {
+    var v: int32 = 0;
+    var i: int32 = 0;
+    while (i < count) {
+        let bp: int32 = bitPos.Get(0);
+        let byteIndex: int32 = bp / 8;
+        let bitIndex: int32 = 7 - (bp % 8);
+        let b: int64 = bytes.ByteAt(hex, byteIndex as int64);
+        let bit: int32 = ((b / PopPow(bitIndex)) % 2) as int32;
+        v = v * 2 + bit;
+        bitPos.Set(0, bp + 1);
+        i += 1;
+    }
+    return v;
+}
+
+fn PopPow(exp: int32) -> int64 {
+    var v: int64 = 1;
+    var i: int32 = 0;
+    while (i < exp) { v *= 2; i += 1; }
+    return v;
+}
+
+fn MsbUe(hex: string, bitPos: List<int32>) -> int32 {
+    var zeros: int32 = 0;
+    while (MsbBits(hex, bitPos, 1) == 0) {
+        zeros += 1;
+        if (zeros > 31) { return 0; }
+    }
+    if (zeros == 0) { return 0; }
+    let suffix: int32 = MsbBits(hex, bitPos, zeros);
+    return (PopPow(zeros) as int32) - 1 + suffix;
+}
+
+pub fn ParseAudioSpecificConfig(hex: string) -> AudioConfig {
+    let h: string = hex.ToLower();
+    if (h.Len() < 4) { return new AudioConfig { Ok: false, Error: "truncated", ObjectType: 0, SampleRate: 0, Channels: 0, BitRateHint: 0 }; }
+    let bp: List<int32> = List.New();
+    bp.Push(0);
+    var aot: int32 = MsbBits(h, bp, 5);
+    if (aot == 31) { aot = 32 + MsbBits(h, bp, 6); }
+    var srIndex: int32 = MsbBits(h, bp, 4);
+    var rate: int32 = AacSampleRate(srIndex);
+    if (srIndex == 15) { rate = MsbBits(h, bp, 24); }
+    let channels: int32 = MsbBits(h, bp, 4);
+    return new AudioConfig { Ok: aot > 0 && rate > 0, Error: "", ObjectType: aot, SampleRate: rate, Channels: channels, BitRateHint: channels };
+}
+
+pub class NalUnit {
+    Type: int32;
+    TypeName: string;
+    RefIdc: int32;
+    Offset: int32;
+    StartCodeLength: int32;
+    Size: int32;
+    Payload: string;
+}
+
+pub class SpsInfo {
+    Ok: bool;
+    Error: string;
+    ProfileIdc: int32;
+    LevelIdc: int32;
+    Width: int32;
+    Height: int32;
+    Fps: float64;
+    ChromaFormatIdc: int32;
+    FrameMbsOnly: bool;
+    Log2MaxFrameNum: int32;
+    PicOrderCntType: int32;
+}
+
+pub class AvcConfig {
+    Ok: bool;
+    Error: string;
+    Profile: int32;
+    Compatibility: int32;
+    Level: int32;
+    NalLengthSize: int32;
+    Sps: List<string>;
+    Pps: List<string>;
+}
+
+pub class Mp4Track {
+    Handler: string;
+    Codec: string;
+    Width: int32;
+    Height: int32;
+    SampleRate: int32;
+    Channels: int32;
+}
+
+pub fn H264NalTypeName(nalType: int32) -> string {
+    if (nalType == 1) { return "non-IDR-slice"; }
+    if (nalType == 2) { return "slice-data-partition-A"; }
+    if (nalType == 3) { return "slice-data-partition-B"; }
+    if (nalType == 4) { return "slice-data-partition-C"; }
+    if (nalType == 5) { return "IDR-slice"; }
+    if (nalType == 6) { return "SEI"; }
+    if (nalType == 7) { return "SPS"; }
+    if (nalType == 8) { return "PPS"; }
+    if (nalType == 9) { return "AUD"; }
+    if (nalType == 10) { return "end-of-sequence"; }
+    if (nalType == 11) { return "end-of-stream"; }
+    if (nalType == 12) { return "filler-data"; }
+    if (nalType == 13) { return "SPS-extension"; }
+    if (nalType == 15) { return "subset-SPS"; }
+    if (nalType == 16) { return "depth-parameter-set"; }
+    if (nalType == 19) { return "coded-slice-auxiliary"; }
+    if (nalType == 20) { return "coded-slice-extension"; }
+    return "reserved";
+}
+
+// Split an H.264 Annex B byte stream into NAL units. Handles 3-byte and 4-byte start codes.
+pub fn ParseAnnexB(hex: string) -> List<NalUnit> {
+    let h: string = hex.ToLower();
+    let total: int32 = h.Len() / 2;
+    let out: List<NalUnit> = List.New();
+    var starts: List<int32> = List.New();
+    var scLens: List<int32> = List.New();
+    var i: int32 = 0;
+    while (i + 2 < total) {
+        if (bytes.ByteAt(h, i as int64) == 0 && bytes.ByteAt(h, (i + 1) as int64) == 0) {
+            if (bytes.ByteAt(h, (i + 2) as int64) == 1) {
+                starts.Push(i);
+                scLens.Push(3);
+                i += 3;
+            } else if (i + 3 < total && bytes.ByteAt(h, (i + 2) as int64) == 0 && bytes.ByteAt(h, (i + 3) as int64) == 1) {
+                starts.Push(i);
+                scLens.Push(4);
+                i += 4;
+            } else { i += 1; }
+        } else { i += 1; }
+    }
+    var k: int32 = 0;
+    while (k < starts.Len()) {
+        let scStart: int32 = starts.Get(k);
+        let scLen: int32 = scLens.Get(k);
+        let payloadStart: int32 = scStart + scLen;
+        var payloadEnd: int32 = total;
+        if (k + 1 < starts.Len()) { payloadEnd = starts.Get(k + 1); }
+        var trimmed: int32 = payloadEnd;
+        while (trimmed > payloadStart && bytes.ByteAt(h, (trimmed - 1) as int64) == 0) { trimmed -= 1; }
+        if (trimmed > payloadStart) {
+            let first: int64 = bytes.ByteAt(h, payloadStart as int64);
+            let nt: int32 = (first % 32) as int32;
+            let refIdc: int32 = ((first / 32) % 4) as int32;
+            out.Push(new NalUnit {
+                Type: nt,
+                TypeName: H264NalTypeName(nt),
+                RefIdc: refIdc,
+                Offset: payloadStart,
+                StartCodeLength: scLen,
+                Size: trimmed - payloadStart,
+                Payload: bytes.SliceBytes(h, payloadStart as int64, (trimmed - payloadStart) as int64)
+            });
+        }
+        k += 1;
+    }
+    return out;
+}
+
+fn RemoveEmulationPrevention(payloadHex: string) -> string {
+    let n: int32 = payloadHex.Len() / 2;
+    var out: string = "";
+    var zeros: int32 = 0;
+    var i: int32 = 0;
+    while (i < n) {
+        let b: int64 = bytes.ByteAt(payloadHex, i as int64);
+        if (zeros >= 2 && b == 3) {
+            zeros = 0;
+        } else {
+            out += bytes.HexByte(b);
+            if (b == 0) { zeros += 1; } else { zeros = 0; }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn SkipScalingList(hex: string, bp: List<int32>, size: int32) {
+    var lastScale: int32 = 8;
+    var nextScale: int32 = 8;
+    var j: int32 = 0;
+    while (j < size) {
+        if (nextScale != 0) {
+            let delta: int32 = MsbUe(hex, bp); // signed exp-golomb mapped below is not exact for negatives; skip bytes only
+            var signedDelta: int32 = 0;
+            if (delta % 2 == 1) { signedDelta = (delta + 1) / 2; } else { signedDelta = -(delta / 2); }
+            nextScale = (lastScale + signedDelta + 256) % 256;
+        }
+        if (nextScale != 0) { lastScale = nextScale; }
+        j += 1;
+    }
+}
+
+pub fn ParseSps(payloadHex: string) -> SpsInfo {
+    let h: string = payloadHex.ToLower();
+    if (h.Len() < 8) { return new SpsInfo { Ok: false, Error: "truncated", ProfileIdc: 0, LevelIdc: 0, Width: 0, Height: 0, Fps: 0.0, ChromaFormatIdc: 0, FrameMbsOnly: false, Log2MaxFrameNum: 0, PicOrderCntType: 0 }; }
+    let first: int64 = bytes.ByteAt(h, 0);
+    if (first % 32 != 7) { return new SpsInfo { Ok: false, Error: "not_sps", ProfileIdc: 0, LevelIdc: 0, Width: 0, Height: 0, Fps: 0.0, ChromaFormatIdc: 0, FrameMbsOnly: false, Log2MaxFrameNum: 0, PicOrderCntType: 0 }; }
+    let clean: string = RemoveEmulationPrevention(bytes.SliceBytes(h, 1, h.Len() / 2 - 1));
+    let bp: List<int32> = List.New();
+    bp.Push(0);
+    let profile: int32 = MsbBits(clean, bp, 8);
+    MsbBits(clean, bp, 8); // constraint flags
+    let level: int32 = MsbBits(clean, bp, 8);
+    MsbUe(clean, bp); // sps id
+    var chroma: int32 = 1;
+    var log2MaxFrameNum: int32 = 4;
+    var pocType: int32 = 0;
+    if (profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 || profile == 83 || profile == 86 || profile == 118 || profile == 128 || profile == 138 || profile == 139 || profile == 134 || profile == 135) {
+        chroma = MsbUe(clean, bp);
+        if (chroma == 3) { MsbBits(clean, bp, 1); }
+        MsbUe(clean, bp); // bit_depth_luma_minus8
+        MsbUe(clean, bp); // bit_depth_chroma_minus8
+        MsbBits(clean, bp, 1);
+        let scaling: int32 = MsbBits(clean, bp, 1);
+        if (scaling == 1) {
+            var i: int32 = 0;
+            let count: int32 = 8;
+            while (i < count) {
+                if (MsbBits(clean, bp, 1) == 1) {
+                    var size: int32 = 16;
+                    if (i >= 6) { size = 64; }
+                    SkipScalingList(clean, bp, size);
+                }
+                i += 1;
+            }
+            if (chroma == 3) {
+                var j: int32 = 0;
+                while (j < 2) {
+                    if (MsbBits(clean, bp, 1) == 1) { SkipScalingList(clean, bp, 64); }
+                    j += 1;
+                }
+            }
+        }
+    }
+    log2MaxFrameNum = MsbUe(clean, bp) + 4;
+    pocType = MsbUe(clean, bp);
+    if (pocType == 0) {
+        MsbUe(clean, bp);
+    } else if (pocType == 1) {
+        MsbBits(clean, bp, 1);
+        MsbUe(clean, bp);
+        MsbUe(clean, bp);
+        let cnt: int32 = MsbUe(clean, bp);
+        var pi: int32 = 0;
+        while (pi < cnt) { MsbUe(clean, bp); pi += 1; }
+    }
+    MsbUe(clean, bp); // max_num_ref_frames
+    MsbBits(clean, bp, 1); // gaps_in_frame_num_value_allowed_flag
+    let widthMbs: int32 = MsbUe(clean, bp) + 1;
+    let heightMapUnits: int32 = MsbUe(clean, bp) + 1;
+    let frameMbsOnly: int32 = MsbBits(clean, bp, 1);
+    if (frameMbsOnly == 0) { MsbBits(clean, bp, 1); }
+    MsbBits(clean, bp, 1); // direct_8x8_inference_flag
+    let cropFlag: int32 = MsbBits(clean, bp, 1);
+    var cropLeft: int32 = 0;
+    var cropRight: int32 = 0;
+    var cropTop: int32 = 0;
+    var cropBottom: int32 = 0;
+    if (cropFlag == 1) {
+        cropLeft = MsbUe(clean, bp);
+        cropRight = MsbUe(clean, bp);
+        cropTop = MsbUe(clean, bp);
+        cropBottom = MsbUe(clean, bp);
+    }
+    let cropX: int32 = 2;
+    var cropYUnit: int32 = 1;
+    if (chroma == 1) { cropYUnit = 2; }
+    if (frameMbsOnly == 0) { cropYUnit = cropYUnit * 2; }
+    else { cropYUnit = cropYUnit; }
+    var width: int32 = widthMbs * 16 - (cropLeft + cropRight) * cropX;
+    var height: int32 = (2 - frameMbsOnly) * heightMapUnits * 16 - (cropTop + cropBottom) * cropYUnit;
+    var fps: float64 = 0.0;
+    let vui: int32 = MsbBits(clean, bp, 1);
+    if (vui == 1) {
+        if (MsbBits(clean, bp, 1) == 1) {
+            let aspect: int32 = MsbBits(clean, bp, 8);
+            if (aspect == 255) { MsbBits(clean, bp, 16); MsbBits(clean, bp, 16); }
+        }
+        if (MsbBits(clean, bp, 1) == 1) { MsbBits(clean, bp, 1); }
+        if (MsbBits(clean, bp, 1) == 1) {
+            MsbBits(clean, bp, 3);
+            MsbBits(clean, bp, 1);
+            if (MsbBits(clean, bp, 1) == 1) { MsbBits(clean, bp, 8); MsbBits(clean, bp, 8); MsbBits(clean, bp, 8); }
+        }
+        if (MsbBits(clean, bp, 1) == 1) { MsbUe(clean, bp); MsbUe(clean, bp); }
+        let timing: int32 = MsbBits(clean, bp, 1);
+        if (timing == 1) {
+            let numUnits: int64 = MsbBits(clean, bp, 32) as int64;
+            let timeScale: int64 = MsbBits(clean, bp, 32) as int64;
+            MsbBits(clean, bp, 1); // fixed_frame_rate_flag
+            if (numUnits > 0) { fps = (timeScale as float64) / (2.0 * (numUnits as float64)); }
+        }
+    }
+    return new SpsInfo { Ok: width > 0 && height > 0, Error: "", ProfileIdc: profile, LevelIdc: level, Width: width, Height: height, Fps: fps, ChromaFormatIdc: chroma, FrameMbsOnly: frameMbsOnly == 1, Log2MaxFrameNum: log2MaxFrameNum, PicOrderCntType: pocType };
+}
+
+pub fn ParsePpsId(payloadHex: string) -> int32 {
+    let h: string = payloadHex.ToLower();
+    if (h.Len() < 2) { return -1; }
+    if (bytes.ByteAt(h, 0) % 32 != 8) { return -1; }
+    let clean: string = RemoveEmulationPrevention(bytes.SliceBytes(h, 1, h.Len() / 2 - 1));
+    let bp: List<int32> = List.New();
+    bp.Push(0);
+    return MsbUe(clean, bp);
+}
+
+pub fn ParseAvcConfig(hex: string) -> AvcConfig {
+    let h: string = hex.ToLower();
+    let total: int32 = h.Len() / 2;
+    if (total < 7) { return new AvcConfig { Ok: false, Error: "truncated", Profile: 0, Compatibility: 0, Level: 0, NalLengthSize: 0, Sps: List.New(), Pps: List.New() }; }
+    if (bytes.ByteAt(h, 0) != 1) { return new AvcConfig { Ok: false, Error: "bad_version", Profile: 0, Compatibility: 0, Level: 0, NalLengthSize: 0, Sps: List.New(), Pps: List.New() }; }
+    let profile: int32 = bytes.ByteAt(h, 1) as int32;
+    let compat: int32 = bytes.ByteAt(h, 2) as int32;
+    let level: int32 = bytes.ByteAt(h, 3) as int32;
+    let nalLen: int32 = ((bytes.ByteAt(h, 4) % 4) + 1) as int32;
+    let spsList: List<string> = List.New();
+    let ppsList: List<string> = List.New();
+    let numSps: int32 = (bytes.ByteAt(h, 5) % 32) as int32;
+    var pos: int32 = 6;
+    var i: int32 = 0;
+    while (i < numSps) {
+        if (pos + 2 > total) { return new AvcConfig { Ok: false, Error: "truncated_sps", Profile: profile, Compatibility: compat, Level: level, NalLengthSize: nalLen, Sps: spsList, Pps: ppsList }; }
+        let ln: int32 = bytes.ReadU16BE(h, pos as int64) as int32;
+        pos += 2;
+        if (pos + ln > total) { return new AvcConfig { Ok: false, Error: "truncated_sps", Profile: profile, Compatibility: compat, Level: level, NalLengthSize: nalLen, Sps: spsList, Pps: ppsList }; }
+        spsList.Push(bytes.SliceBytes(h, pos as int64, ln as int64));
+        pos += ln;
+        i += 1;
+    }
+    if (pos >= total) { return new AvcConfig { Ok: false, Error: "missing_pps_count", Profile: profile, Compatibility: compat, Level: level, NalLengthSize: nalLen, Sps: spsList, Pps: ppsList }; }
+    let numPps: int32 = bytes.ByteAt(h, pos) as int32;
+    pos += 1;
+    i = 0;
+    while (i < numPps) {
+        if (pos + 2 > total) { return new AvcConfig { Ok: false, Error: "truncated_pps", Profile: profile, Compatibility: compat, Level: level, NalLengthSize: nalLen, Sps: spsList, Pps: ppsList }; }
+        let ln: int32 = bytes.ReadU16BE(h, pos as int64) as int32;
+        pos += 2;
+        if (pos + ln > total) { return new AvcConfig { Ok: false, Error: "truncated_pps", Profile: profile, Compatibility: compat, Level: level, NalLengthSize: nalLen, Sps: spsList, Pps: ppsList }; }
+        ppsList.Push(bytes.SliceBytes(h, pos as int64, ln as int64));
+        pos += ln;
+        i += 1;
+    }
+    return new AvcConfig { Ok: true, Error: "", Profile: profile, Compatibility: compat, Level: level, NalLengthSize: nalLen, Sps: spsList, Pps: ppsList };
+}
+
+// Convert length-prefixed AVCC/MP4 sample data to Annex B.
+pub fn AvccToAnnexB(hex: string, nalLengthSize: int32) -> string {
+    let h: string = hex.ToLower();
+    let total: int32 = h.Len() / 2;
+    var out: string = "";
+    var pos: int32 = 0;
+    while (pos + nalLengthSize <= total) {
+        var ln: int64 = 0;
+        var i: int32 = 0;
+        while (i < nalLengthSize) {
+            ln = ln * 256 + bytes.ByteAt(h, (pos + i) as int64);
+            i += 1;
+        }
+        pos += nalLengthSize;
+        let nlen: int32 = ln as int32;
+        if (nlen <= 0 || pos + nlen > total) { break; }
+        out += "00000001" + bytes.SliceBytes(h, pos as int64, nlen as int64);
+        pos += nlen;
+    }
+    return out;
+}
+
+// Convert Annex B NAL units to length-prefixed AVCC sample data.
+pub fn AnnexBToAvcc(hex: string, nalLengthSize: int32) -> string {
+    let nals: List<NalUnit> = ParseAnnexB(hex);
+    var out: string = "";
+    var i: int32 = 0;
+    while (i < nals.Len()) {
+        let nu: NalUnit = nals.Get(i);
+        var lenHex: string = "";
+        var v: int64 = nu.Size as int64;
+        var j: int32 = 0;
+        while (j < nalLengthSize) {
+            lenHex = bytes.HexByte(v % 256) + lenHex;
+            v = v / 256;
+            j += 1;
+        }
+        out += lenHex + nu.Payload;
+        i += 1;
+    }
+    return out;
+}
+
+pub fn HasIdrFrame(hex: string) -> bool {
+    let nals: List<NalUnit> = ParseAnnexB(hex);
+    var i: int32 = 0;
+    while (i < nals.Len()) { if (nals.Get(i).Type == 5) { return true; } i += 1; }
+    return false;
+}

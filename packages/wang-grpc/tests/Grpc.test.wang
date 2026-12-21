@@ -1,4 +1,5 @@
 import "../src/lib.wang" as grpc;
+import "../src/Hpack.wang" as hpack;
 
 @Version("1")
 
@@ -36,4 +37,95 @@ fn paths_status_and_retry_helpers(){
     AssertEq(grpc.HttpStatusForGrpc(0), 200);
     AssertEq(grpc.HttpStatusForGrpc(16), 401);
     AssertEq(grpc.HttpStatusForGrpc(14), 503);
+}
+
+
+@Test
+fn hpack_huffman_rfc7541_vector_and_roundtrip(){
+    AssertEq(hpack.HuffmanEncode("www.example.com"), "f1e3c2e5f23a6ba0ab90f4ff");
+    AssertEq(hpack.HuffmanDecode("f1e3c2e5f23a6ba0ab90f4ff"), "www.example.com");
+    AssertEq(hpack.HuffmanDecode(hpack.HuffmanEncode("application/grpc; charset=UTF-8")), "application/grpc; charset=UTF-8");
+    AssertEq(hpack.StaticName(1), ":authority");
+    AssertEq(hpack.StaticValue(2), "GET");
+    AssertEq(hpack.StaticFindExact(":status", "200"), 8);
+    AssertEq(hpack.StaticFindName("content-type"), 31);
+    let r = hpack.DecodeHeaders("828684410f7777772e6578616d706c652e636f6d");
+    Assert(r.Ok);
+    AssertEq(r.Headers.Len(), 4);
+    AssertEq(r.Headers.Get(0).Name, ":method");
+    AssertEq(r.Headers.Get(0).Value, "GET");
+    AssertEq(r.Headers.Get(3).Value, "www.example.com");
+}
+
+@Test
+fn hpack_decodes_reference_dynamic_and_huffman_block(){
+    let block: string = "8387448c62beb32fbbb918d054ce793f41882f91d35d055c87a75f8b1d75d0620d263d4c4d65644082497f864d833505b11f40899acac8b24d494f6a7f826f774086f2b12d424f4f84ee3a2d2f";
+    let r = hpack.DecodeHeaders(block);
+    Assert(r.Ok);
+    AssertEq(r.Headers.Len(), 8);
+    AssertEq(r.Headers.Get(0).Name, ":method");
+    AssertEq(r.Headers.Get(0).Value, "POST");
+    AssertEq(r.Headers.Get(2).Value, "/pkg.Svc/Method");
+    AssertEq(r.Headers.Get(4).Value, "application/grpc");
+    AssertEq(r.Headers.Get(6).Name, "grpc-timeout");
+    AssertEq(r.Headers.Get(7).Name, "x-custom");
+    AssertEq(r.Headers.Get(7).Value, "value");
+    Assert(!hpack.DecodeHeaders("ff").Ok);
+}
+
+@Test
+fn hpack_encoder_and_grpc_http2_frames_roundtrip(){
+    let hs: List<grpc.HpackHeader> = grpc.GrpcRequestHeaders("/demo.Echo/Say", "localhost:50051", 5000);
+    AssertEq(hs.Len(), 7);
+    let enc: string = grpc.HpackEncode(hs, true);
+    let dec = grpc.HpackDecode(enc);
+    Assert(dec.Ok);
+    AssertEq(dec.Headers.Len(), 7);
+    AssertEq(dec.Headers.Get(0).Name, ":method");
+    AssertEq(dec.Headers.Get(2).Value, "/demo.Echo/Say");
+    AssertEq(dec.Headers.Get(5).Value, "trailers");
+    AssertEq(dec.Headers.Get(6).Value, "5S");
+
+    let hfHex: string = grpc.Http2GrpcRequestHeadersFrame(1, "/demo.Echo/Say", "localhost:50051", 5000);
+    let hf = grpc.Http2DecodeFrame(hfHex, 0);
+    Assert(hf.Ok);
+    AssertEq(grpc.Http2FrameTypeName(hf.FrameType), "HEADERS");
+    AssertEq(hf.Flags, 4);
+    AssertEq(hf.StreamId, 1);
+    let hd = grpc.HpackDecode(hf.Payload);
+    Assert(hd.Ok);
+    AssertEq(hd.Headers.Len(), 7);
+
+    let dfHex: string = grpc.Http2GrpcMessageFrame(1, "deadbeef", true);
+    let df = grpc.Http2DecodeFrame(dfHex, 0);
+    Assert(df.Ok);
+    AssertEq(grpc.Http2FrameTypeName(df.FrameType), "DATA");
+    AssertEq(df.Flags, 1);
+    AssertEq(df.StreamId, 1);
+    let gf = grpc.DecodeFrame(df.Payload, 0);
+    Assert(gf.Ok);
+    AssertEq(gf.Payload, "deadbeef");
+
+    let settings: List<grpc.Http2Setting> = List.New();
+    settings.Push(new grpc.Http2Setting { Id: 3, Value: 100 });
+    settings.Push(new grpc.Http2Setting { Id: 4, Value: 65535 });
+    let sf: string = grpc.Http2SettingsFrame(settings, false);
+    let sdec = grpc.Http2DecodeFrame(sf, 0);
+    AssertEq(sdec.FrameType, 4);
+    let parsed = grpc.Http2ParseSettings(sdec.Payload);
+    AssertEq(parsed.Len(), 2);
+    AssertEq(parsed.Get(1).Id, 4);
+    AssertEq(parsed.Get(1).Value, 65535);
+
+    let multi: string = grpc.Http2PingFrame("0011223344556677", false) + grpc.Http2WindowUpdateFrame(1, 1024) + grpc.Http2RstStreamFrame(1, 8) + grpc.Http2GoAwayFrame(1, 0, "aa");
+    let frames = grpc.Http2DecodeStream(multi);
+    AssertEq(frames.Len(), 4);
+    AssertEq(frames.Get(0).FrameType, 6);
+    AssertEq(frames.Get(1).FrameType, 8);
+    AssertEq(frames.Get(2).FrameType, 3);
+    AssertEq(frames.Get(3).FrameType, 7);
+    AssertEq(grpc.Http2ClientPreface(), "505249202a20485454502f322e300d0a0d0a534d0d0a0d0a");
+    let tr = grpc.GrpcTrailerHeaders(0, "ok");
+    AssertEq(tr.Get(0).Name, "grpc-status");
+    AssertEq(tr.Get(0).Value, "0");
 }

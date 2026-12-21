@@ -9,8 +9,10 @@ Audio/video basics for Wang, built on `wang-bytes`.
 - `ResampleMono16(samples, fromRate, toRate)`
 - `ListBoxes(hex)` / `HasBoxType(hex, typeHex)` (ISO BMFF top-level boxes)
 - `MvhdDurationMs(hex)` (`moov/mvhd` v0/v1)
+- AAC: `ParseAdts(hex, bytePos)` / `AdtsFrames(hex)` (profile, sample rate, channels, frame length, raw blocks, sample count), `ParseAudioSpecificConfig(hex)` (audio object type, sample rate, channel config), `AacSampleRate(index)`
+- H.264: `ParseAnnexB(hex)` (3/4-byte start codes, NAL types/ref-idc), `ParseSps(payload)` (profile/level, dimensions, chroma, frame_mbs_only, VUI timing FPS), `ParsePpsId`, `ParseAvcConfig` (avcC SPS/PPS/NAL length size), `AvccToAnnexB` / `AnnexBToAvcc`, `HasIdrFrame`
 
-Scope: container/PCM header level; no codec decoding.
+Scope: container/PCM and AAC/H.264 bitstream-parameter level (headers, parameter sets, frame/NAL framing, AVCC/Annex B conversion). AAC MDCT/Huffman spectral decoding and H.264 macroblock/pixel decoding are not implemented; use `wang-codec`/platform decoders for sample reconstruction.
 
 ## Test
 ```bash

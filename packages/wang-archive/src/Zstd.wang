@@ -1,0 +1,160 @@
+// Zstandard frame container: writes valid frames with raw/RLE blocks (no entropy compression),
+// reads frames made of raw/RLE blocks (compressed blocks are rejected explicitly).
+
+import bytes;
+
+pub class ZstdResult {
+    Ok: bool;
+    Error: string;
+    DataHex: string;
+}
+
+fn Le32(v: int64) -> string {
+    return bytes.WriteU32LE(v);
+}
+
+fn Le64(v: int64) -> string {
+    return bytes.WriteU32LE(v % 4294967296) + bytes.WriteU32LE(v / 4294967296);
+}
+
+fn ReadU24LE(h: string, pos: int64) -> int64 {
+    let b0: int64 = bytes.ByteAt(h, pos);
+    let b1: int64 = bytes.ByteAt(h, pos + 1);
+    let b2: int64 = bytes.ByteAt(h, pos + 2);
+    return b0 + b1 * 256 + b2 * 65536;
+}
+
+pub fn IsZstd(hex: string) -> bool {
+    let h: string = hex.Trim();
+    return h.StartsWith("28b52ffd");
+}
+
+pub fn Compress(dataHex: string) -> string {
+    let h: string = dataHex.Trim();
+    let n: int64 = h.Len() / 2;
+    var out: string = "28b52ffd";
+    if (n < 256) {
+        out += "20" + bytes.HexByte(n);
+    } else if (n < 65792) {
+        out += "60" + bytes.HexByte((n - 256) % 256) + bytes.HexByte((n - 256) / 256);
+    } else if (n <= 4294967295) {
+        out += "a0" + Le32(n);
+    } else {
+        out += "e0" + Le64(n);
+    }
+    // Single empty frame for empty input.
+    if (n == 0) {
+        out += "010000"; // last=1, type=raw(0), size=0
+        return out;
+    }
+    var pos: int64 = 0;
+    while (pos < n) {
+        var chunk: int64 = n - pos;
+        if (chunk > 131072) { chunk = 131072; }
+        var isRle: bool = false;
+        if (chunk > 1) {
+            let first: int64 = bytes.ByteAt(h, pos);
+            var allSame: bool = true;
+            var k: int64 = 1;
+            while (k < chunk) {
+                if (bytes.ByteAt(h, pos + k) != first) { allSame = false; break; }
+                k += 1;
+            }
+            if (allSame) { isRle = true; }
+        }
+        var lastBit: int64 = 0;
+        if (pos + chunk == n) { lastBit = 1; }
+        var blockType: int64 = 0;
+        if (isRle) { blockType = 1; }
+        let headerVal: int64 = lastBit + blockType * 2 + chunk * 8;
+        out += bytes.HexByte(headerVal % 256) + bytes.HexByte((headerVal / 256) % 256) + bytes.HexByte((headerVal / 65536) % 256);
+        if (isRle) {
+            out += bytes.HexByte(bytes.ByteAt(h, pos));
+        } else {
+            out += bytes.SliceBytes(h, pos, chunk);
+        }
+        pos += chunk;
+    }
+    return out;
+}
+
+pub fn Decompress(hex: string) -> ZstdResult {
+    let h: string = hex.Trim();
+    if (!h.StartsWith("28b52ffd")) { return Fail("bad_zstd_magic"); }
+    let total: int64 = h.Len() / 2;
+    var pos: int64 = 4;
+    if (pos >= total) { return Fail("truncated_header"); }
+    let fhd: int64 = bytes.ByteAt(h, pos);
+    pos += 1;
+    let fcsFlag: int64 = fhd / 64;
+    let singleSegment: bool = (fhd / 32) % 2 == 1;
+    let checksumFlag: bool = (fhd / 4) % 2 == 1;
+    let dictFlag: int64 = fhd % 4;
+    if ((fhd / 8) % 2 != 0) { return Fail("reserved_frame_header_bit"); }
+    if (!singleSegment) {
+        if (pos >= total) { return Fail("truncated_window_descriptor"); }
+        pos += 1;
+    }
+    if (dictFlag == 1) { pos += 1; }
+    if (dictFlag == 2) { pos += 2; }
+    if (dictFlag == 3) { pos += 4; }
+    if (dictFlag != 0) { return Fail("dictionary_unsupported"); }
+    var fcs: int64 = -1;
+    if (fcsFlag == 0) {
+        if (singleSegment) {
+            if (pos >= total) { return Fail("truncated_content_size"); }
+            fcs = bytes.ByteAt(h, pos);
+            pos += 1;
+        }
+    } else if (fcsFlag == 1) {
+        if (pos + 2 > total) { return Fail("truncated_content_size"); }
+        fcs = bytes.ByteAt(h, pos) + bytes.ByteAt(h, pos + 1) * 256 + 256;
+        pos += 2;
+    } else if (fcsFlag == 2) {
+        if (pos + 4 > total) { return Fail("truncated_content_size"); }
+        fcs = bytes.ByteAt(h, pos) + bytes.ByteAt(h, pos + 1) * 256 + bytes.ByteAt(h, pos + 2) * 65536 + bytes.ByteAt(h, pos + 3) * 16777216;
+        pos += 4;
+    } else {
+        if (pos + 8 > total) { return Fail("truncated_content_size"); }
+        fcs = bytes.ByteAt(h, pos) + bytes.ByteAt(h, pos + 1) * 256 + bytes.ByteAt(h, pos + 2) * 65536 + bytes.ByteAt(h, pos + 3) * 16777216;
+        fcs = fcs + (bytes.ByteAt(h, pos + 4) + bytes.ByteAt(h, pos + 5) * 256 + bytes.ByteAt(h, pos + 6) * 65536 + bytes.ByteAt(h, pos + 7) * 16777216) * 4294967296;
+        pos += 8;
+    }
+    var out: string = "";
+    var last: bool = false;
+    while (!last) {
+        if (pos + 3 > total) { return Fail("truncated_block_header"); }
+        let bh: int64 = ReadU24LE(h, pos);
+        pos += 3;
+        last = bh % 2 == 1;
+        let btype: int64 = (bh / 2) % 4;
+        let bsize: int64 = bh / 8;
+        if (btype == 3) { return Fail("reserved_block_type"); }
+        if (btype == 1) {
+            if (bsize > 131072) { return Fail("block_too_large"); }
+            if (pos >= total) { return Fail("truncated_rle_block"); }
+            let b: string = bytes.SliceBytes(h, pos, 1);
+            pos += 1;
+            var k: int64 = 0;
+            while (k < bsize) { out += b; k += 1; }
+        } else if (btype == 0) {
+            if (bsize > 131072) { return Fail("block_too_large"); }
+            if (pos + bsize > total) { return Fail("truncated_raw_block"); }
+            out += bytes.SliceBytes(h, pos, bsize);
+            pos += bsize;
+        } else {
+            return Fail("compressed_zstd_block_unsupported");
+        }
+    }
+    if (checksumFlag) {
+        if (pos + 4 > total) { return Fail("truncated_checksum"); }
+        pos += 4;
+    }
+    if (pos != total) { return Fail("trailing_bytes"); }
+    if (fcs >= 0 && out.Len() / 2 != fcs) { return Fail("content_size_mismatch"); }
+    return new ZstdResult { Ok: true, Error: "", DataHex: out };
+}
+
+fn Fail(error: string) -> ZstdResult {
+    return new ZstdResult { Ok: false, Error: error, DataHex: "" };
+}

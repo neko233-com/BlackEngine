@@ -2,6 +2,7 @@
 // Grayscale RGB24 -> 8-bit gray -> Otsu/threshold binarize -> connected components.
 
 import bytes;
+import "Glyphs.wang" as Glyphs;
 
 pub class Box {
     X: int32;
@@ -167,4 +168,203 @@ pub fn SortReadingOrder(boxes: List<Box>) -> List<Box> {
         a += 1;
     }
     return out;
+}
+
+// ---------------------------------------------------------------------------
+// Bitmap glyph recognition (5x7 built-in font templates)
+// ---------------------------------------------------------------------------
+
+fn GlyphBit(tpl: string, x: int32, y: int32) -> int32 {
+    return bytes.ByteAt(tpl, (y * 5 + x) as int64) as int32 - 48;
+}
+
+// Normalize the box region of a binary buffer to a 35-char "0/1" 5x7 template.
+pub fn NormalizeGlyph(binHex: string, w: int32, box: Box) -> string {
+    var out: string = "";
+    var ty: int32 = 0;
+    while (ty < 7) {
+        let y0: int32 = box.Y + (ty * box.H) / 7;
+        let y1: int32 = box.Y + ((ty + 1) * box.H) / 7;
+        var tx: int32 = 0;
+        while (tx < 5) {
+            let x0: int32 = box.X + (tx * box.W) / 5;
+            let x1: int32 = box.X + ((tx + 1) * box.W) / 5;
+            var total: int32 = 0;
+            var ones: int32 = 0;
+            var yy: int32 = y0;
+            while (yy < y1) {
+                var xx: int32 = x0;
+                while (xx < x1) {
+                    total += 1;
+                    if (bytes.ByteAt(binHex, (yy * w + xx) as int64) == 1) { ones += 1; }
+                    xx += 1;
+                }
+                yy += 1;
+            }
+            // coverage >= 40% (integer arithmetic, no float)
+            if (total > 0 && ones * 5 >= total * 2) { out += "1"; } else { out += "0"; }
+            tx += 1;
+        }
+        ty += 1;
+    }
+    return out;
+}
+
+fn CharCodeOf(ch: string) -> int32 {
+    let chars: string = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    return chars.IndexOf(ch) as int32;
+}
+
+// Hamming distance classifier against the built-in 5x7 glyph templates.
+pub fn ClassifyGlyph(norm: string) -> string {
+    let chars: string = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    var bestIdx: int32 = -1;
+    var bestDist: int32 = 1000;
+    var i: int32 = 0;
+    while (i < chars.Len()) {
+        let tpl: string = Glyphs.GlyphAt(i);
+        var dist: int32 = 0;
+        var k: int32 = 0;
+        while (k < 35) {
+            if (norm.Substr(k, 1) != tpl.Substr(k, 1)) { dist += 1; }
+            k += 1;
+        }
+        if (dist < bestDist) { bestDist = dist; bestIdx = i; }
+        i += 1;
+    }
+    if (bestIdx < 0) { return ""; }
+    return chars.Substr(bestIdx, 1);
+}
+
+// Recognize glyphs from already-detected component boxes, grouping into lines
+// top-to-bottom / left-to-right and inserting spaces on wide gaps.
+pub fn RecognizeBoxes(binHex: string, w: int32, boxes: List<Box>) -> string {
+    let n: int32 = boxes.Len();
+    if (n == 0) { return ""; }
+    // copy and sort by Y then X (insertion sort)
+    var ordered: List<Box> = List.New();
+    var i: int32 = 0;
+    while (i < n) {
+        let cur: Box = boxes.Get(i);
+        var pos: int32 = ordered.Len();
+        var j: int32 = ordered.Len() - 1;
+        while (j >= 0) {
+            let pv: Box = ordered.Get(j);
+            let curBefore: bool = cur.Y + cur.H / 2 < pv.Y + pv.H / 2;
+            let sameLine: bool = cur.Y < pv.Y + pv.H && pv.Y < cur.Y + cur.H;
+            if (curBefore || (sameLine && cur.X < pv.X)) {
+                pos = j;
+                j -= 1;
+            } else {
+                break;
+            }
+        }
+        let next: List<Box> = List.New();
+        var k: int32 = 0;
+        while (k < ordered.Len() + 1) {
+            if (k == pos) { next.Push(cur); }
+            if (k < ordered.Len()) { next.Push(ordered.Get(k)); }
+            k += 1;
+        }
+        ordered = next;
+        i += 1;
+    }
+    var out: string = "";
+    var prev: Box = ordered.Get(0);
+    i = 0;
+    while (i < ordered.Len()) {
+        let b: Box = ordered.Get(i);
+        if (i > 0) {
+            let sameLine: bool = b.Y < prev.Y + prev.H && prev.Y < b.Y + b.H;
+            if (!sameLine) {
+                out += "\n";
+            } else {
+                let gap: int32 = b.X - (prev.X + prev.W);
+                if (gap > prev.H / 2 + prev.W / 5) { out += " "; }
+            }
+        }
+        out += ClassifyGlyph(NormalizeGlyph(binHex, w, b));
+        prev = b;
+        i += 1;
+    }
+    return out;
+}
+
+pub fn Recognize(rgbHex: string, w: int32, h: int32, threshold: int32) -> string {
+    let gray: string = Grayscale(rgbHex, w, h);
+    let raw: string = Threshold(gray, threshold);
+    let n: int32 = w * h;
+    var ones: int32 = 0;
+    var i: int32 = 0;
+    while (i < n) {
+        if (bytes.ByteAt(raw, i as int64) == 1) { ones += 1; }
+        i += 1;
+    }
+    var bin: string = raw;
+    // Auto-detect polarity: if bright pixels are the majority, treat dark pixels as ink.
+    if (ones * 2 > n) { bin = Threshold(Invert(gray), threshold); }
+    let boxes: List<Box> = Components8(bin, w, h, 1);
+    return RecognizeBoxes(bin, w, boxes);
+}
+
+pub fn GlyphTemplate(ch: string) -> string {
+    return Glyphs.GlyphBitmap(ch);
+}
+
+// 8-connected components (diagonal neighbors included) for glyph extraction.
+pub fn Components8(binHex: string, w: int32, h: int32, minArea: int32) -> List<Box> {
+    let boxes: List<Box> = List.New();
+    let n: int32 = w * h;
+    let seen: List<int32> = List.New();
+    var k: int32 = 0;
+    while (k < n) { seen.Push(0); k += 1; }
+    var start: int32 = 0;
+    while (start < n) {
+        if (seen.Get(start) == 0 && bytes.ByteAt(binHex, start as int64) == 1) {
+            let q: List<int32> = List.New();
+            q.Push(start);
+            seen.Set(start, 1);
+            var head: int32 = 0;
+            var minX: int32 = w;
+            var minY: int32 = h;
+            var maxX: int32 = -1;
+            var maxY: int32 = -1;
+            var area: int32 = 0;
+            while (head < q.Len()) {
+                let cur: int32 = q.Get(head);
+                head += 1;
+                let cx: int32 = cur % w;
+                let cy: int32 = cur / w;
+                if (cx < minX) { minX = cx; }
+                if (cx > maxX) { maxX = cx; }
+                if (cy < minY) { minY = cy; }
+                if (cy > maxY) { maxY = cy; }
+                area += 1;
+                var dy: int32 = -1;
+                while (dy <= 1) {
+                    var dx: int32 = -1;
+                    while (dx <= 1) {
+                        if (dx != 0 || dy != 0) {
+                            let nx: int32 = cx + dx;
+                            let ny: int32 = cy + dy;
+                            if (nx >= 0 && nx < w && ny >= 0 && ny < h) {
+                                let nb: int32 = ny * w + nx;
+                                if (seen.Get(nb) == 0 && bytes.ByteAt(binHex, nb as int64) == 1) {
+                                    seen.Set(nb, 1);
+                                    q.Push(nb);
+                                }
+                            }
+                        }
+                        dx += 1;
+                    }
+                    dy += 1;
+                }
+            }
+            if (area >= minArea) {
+                boxes.Push(new Box { X: minX, Y: minY, W: maxX - minX + 1, H: maxY - minY + 1, Area: area });
+            }
+        }
+        start += 1;
+    }
+    return boxes;
 }

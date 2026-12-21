@@ -8,18 +8,21 @@
 
 ## 当前能力
 
-v0.2.0 已实现解压与确定性快速压缩：
+v0.3.0 已实现完整解压与动态 Huffman 压缩：
 
 - stored、固定 Huffman、动态 Huffman DEFLATE block
 - LZ77 length/distance 复制，包括重叠回溯复制
 - zlib header 与 Adler-32 校验
 - gzip header 解析，可跳过 FEXTRA、FNAME、FCOMMENT、FHCRC 字段
 - gzip CRC32 与原始长度校验
-- greedy LZ77 + fixed-Huffman raw DEFLATE 压缩
+- hash-chain LZ77 匹配（64 候选、32 KiB 窗口）与 literal/match token 化
+- 长度受限动态 Huffman 编码（15 位 literal/distance 树、7 位 code-length 树、code-length RLE）
+- stored、fixed-Huffman、dynamic-Huffman raw DEFLATE 编码，自动选择最小块
+- 确定性输出；zlib/gzip 打包
 - zlib/gzip 打包并生成 Adler-32、CRC32、ISIZE 尾部
 - 内置资源清单与测试夹具
 
-压缩器优先保证确定性、正确性和互操作，不构造动态 Huffman 树，也不追求极限压缩率；不支持预置字典。ZIP method 8 文件写入由 `wang-archive` 提供。
+压缩器保证确定性、正确性与互操作性（已用 zlib/Python 交叉验证），在 stored、fixed-Huffman、dynamic-Huffman 中自动选择最小块；不是穷举最优解析器，不支持预置字典。ZIP method 8 文件写入由 `wang-archive` 提供。
 
 ## 用法
 

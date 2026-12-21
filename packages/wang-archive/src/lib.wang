@@ -1,7 +1,8 @@
-// wang-archive — ZIP stored/DEFLATE reader and writer with CRC32, built on wang-bytes/wang-deflate.
+// wang-archive — ZIP/ZIP64 reader and writer with stored/DEFLATE, ZipCrypto and WinZip AES (AE-2), built on wang-bytes/wang-deflate/wang-crypto.
 
 import bytes;
 import deflate;
+import crypto;
 
 pub class Entry {
     Name: string;
@@ -11,6 +12,11 @@ pub class Entry {
     Method: int32;
     CompressedSize: int64;
     WireHex: string;
+    Encrypted: bool;
+    AesEncrypted: bool;
+    AesStrength: int32;
+    AesVersion: int32;
+    AesMethod: int32;
 }
 
 pub class Zip {
@@ -131,7 +137,12 @@ pub fn AddStored(z: Zip, name: string, dataHex: string) -> bool {
         Size: normalized.Len() / 2,
         Method: 0,
         CompressedSize: normalized.Len() / 2,
-        WireHex: normalized
+        WireHex: normalized,
+        Encrypted: false,
+        AesEncrypted: false,
+        AesStrength: 0,
+        AesVersion: 0,
+        AesMethod: 0
     });
     return true;
 }
@@ -150,7 +161,76 @@ pub fn AddDeflated(z: Zip, name: string, dataHex: string) -> bool {
         Size: normalized.Len() / 2,
         Method: 8,
         CompressedSize: packed.OutputBytes as int64,
-        WireHex: packed.Hex
+        WireHex: packed.Hex,
+        Encrypted: false,
+        AesEncrypted: false,
+        AesStrength: 0,
+        AesVersion: 0,
+        AesMethod: 0
+    });
+    return true;
+}
+
+fn AesKeyBytes(strength: int32) -> int64 {
+    if (strength == 1) { return 16; }
+    if (strength == 2) { return 24; }
+    if (strength == 3) { return 32; }
+    return 0;
+}
+
+fn AesExtra(strength: int32, actualMethod: int32) -> string {
+    return "0199" + "0700" + "0200" + "4145" + ByteHex(strength as int64) + U16LE(actualMethod as int64);
+}
+
+// AddAesStored/AddAesDeflated write WinZip AES AE-2 entries. Strength: 1=AES-128, 2=AES-192, 3=AES-256.
+// Pass an empty saltHex to use RandomHex; explicit saltHex makes archives reproducible for tests.
+pub fn AddAesStored(z: Zip, name: string, dataHex: string, password: string, strength: int32, saltHex: string) -> bool {
+    return AddAesEntry(z, name, dataHex, password, strength, 0, saltHex);
+}
+
+pub fn AddAesDeflated(z: Zip, name: string, dataHex: string, password: string, strength: int32, saltHex: string) -> bool {
+    return AddAesEntry(z, name, dataHex, password, strength, 8, saltHex);
+}
+
+fn AddAesEntry(z: Zip, name: string, dataHex: string, password: string, strength: int32, actualMethod: int32, saltHex: string) -> bool {
+    if (name == "" || password == "") { return false; }
+    let keyBytes: int64 = AesKeyBytes(strength);
+    if (keyBytes == 0) { return false; }
+    let saltBytes: int64 = keyBytes / 2;
+    var salt: string = saltHex.ToLower();
+    if (salt == "") { salt = crypto.RandomHex(saltBytes); }
+    if (salt.Len() != saltBytes * 2) { return false; }
+    let normalized: string = dataHex.ToLower();
+    var compressed: string = normalized;
+    if (actualMethod == 8) {
+        let packed = deflate.CompressRaw(normalized);
+        if (!packed.Ok) { return false; }
+        compressed = packed.Hex;
+    } else if (actualMethod != 0) {
+        return false;
+    }
+    let dk: string = crypto.Pbkdf2Sha1Hex(Crypto.HexEncode(password), salt, 1000, keyBytes * 2 + 2);
+    if (dk.Len() != (keyBytes * 2 + 2) * 2) { return false; }
+    let encKey: string = dk.Substr(0, (keyBytes * 2) as int32);
+    let authKey: string = dk.Substr((keyBytes * 2) as int32, (keyBytes * 2) as int32);
+    let verifier: string = dk.Substr((keyBytes * 4) as int32, 4);
+    let cipherHex: string = crypto.AesCtrLeHex(encKey, 1, compressed);
+    if (compressed != "" && cipherHex == "") { return false; }
+    let auth: string = crypto.HmacSha1Hex(authKey, cipherHex).Substr(0, 20);
+    let wire: string = salt + verifier + cipherHex + auth;
+    z.Entries.Push(new Entry {
+        Name: name,
+        DataHex: normalized,
+        Crc32: Crc32(normalized),
+        Size: normalized.Len() / 2,
+        Method: actualMethod,
+        CompressedSize: wire.Len() / 2,
+        WireHex: wire,
+        Encrypted: true,
+        AesEncrypted: true,
+        AesStrength: strength,
+        AesVersion: 2,
+        AesMethod: actualMethod
     });
     return true;
 }
@@ -186,16 +266,28 @@ pub fn Build(z: Zip) -> string {
         var centralExtra: string = "";
         var versionNeeded: string = "1400";
         var versionMade: string = "1400";
+        var flagsHex: string = "0000";
+        var wireMethod: int64 = e.Method as int64;
+        var crcField: int64 = e.Crc32;
+        if (e.AesEncrypted) {
+            versionNeeded = "3300";
+            versionMade = "3303";
+            flagsHex = "0100";
+            wireMethod = 99;
+            if (e.AesVersion >= 2) { crcField = 0; }
+            let aesExtra: string = AesExtra(e.AesStrength, e.AesMethod);
+            localExtra += aesExtra;
+            centralExtra += aesExtra;
+        }
         if (z.Zip64) {
-            versionNeeded = "2d00";
-            versionMade = "2d03";
-            localExtra = "0100" + "1000" + U64LE(e.Size) + U64LE(e.CompressedSize);
-            centralExtra = "0100" + "1800" + U64LE(e.Size) + U64LE(e.CompressedSize) + U64LE(offset);
+            if (!e.AesEncrypted) { versionNeeded = "2d00"; versionMade = "2d03"; }
+            localExtra += "0100" + "1000" + U64LE(e.Size) + U64LE(e.CompressedSize);
+            centralExtra += "0100" + "1800" + U64LE(e.Size) + U64LE(e.CompressedSize) + U64LE(offset);
         }
 
-        let local: string = "504b0304" + versionNeeded + "0000" + U16LE(e.Method as int64) + "0000" + "0000" + U32LE(e.Crc32) + Zip32Value(z.Zip64, e.CompressedSize) + Zip32Value(z.Zip64, e.Size) + U16LE(nameHex.Len() / 2) + U16LE(localExtra.Len() / 2) + nameHex + localExtra;
+        let local: string = "504b0304" + versionNeeded + flagsHex + U16LE(wireMethod) + "0000" + "0000" + U32LE(crcField) + Zip32Value(z.Zip64, e.CompressedSize) + Zip32Value(z.Zip64, e.Size) + U16LE(nameHex.Len() / 2) + U16LE(localExtra.Len() / 2) + nameHex + localExtra;
         out += local + e.WireHex;
-        central += "504b0102" + versionMade + versionNeeded + "0000" + U16LE(e.Method as int64) + "0000" + "0000" + U32LE(e.Crc32) + Zip32Value(z.Zip64, e.CompressedSize) + Zip32Value(z.Zip64, e.Size) + U16LE(nameHex.Len() / 2) + U16LE(centralExtra.Len() / 2) + "0000" + "0000" + "0000" + "00000000" + Zip32Value(z.Zip64, offset) + nameHex + centralExtra;
+        central += "504b0102" + versionMade + versionNeeded + flagsHex + U16LE(wireMethod) + "0000" + "0000" + U32LE(crcField) + Zip32Value(z.Zip64, e.CompressedSize) + Zip32Value(z.Zip64, e.Size) + U16LE(nameHex.Len() / 2) + U16LE(centralExtra.Len() / 2) + "0000" + "0000" + "0000" + "00000000" + Zip32Value(z.Zip64, offset) + nameHex + centralExtra;
         i += 1;
     }
     let cdOffset: int64 = out.Len() / 2;
@@ -221,7 +313,7 @@ pub fn Parse(hex: string) -> Zip {
     return ParseWithPassword(hex, "");
 }
 
-// ParseWithPassword decrypts legacy ZipCrypto entries. AES-encrypted ZIPs remain unsupported.
+// ParseWithPassword decrypts legacy ZipCrypto and WinZip AES (AE-1/AE-2) entries.
 pub fn ParseWithPassword(hex: string, password: string) -> Zip {
     let entries: List<Entry> = List.New();
     let h: string = hex.ToLower();
@@ -282,12 +374,26 @@ pub fn ParseWithPassword(hex: string, password: string) -> Zip {
         // in uncompressed-size, compressed-size, local-offset, disk order.
         let extraStart: int64 = p + 46 + nameLen;
         var extraPos: int64 = 0;
-        var aesEncrypted: bool = method == 99;
+        var aesExtraFound: bool = false;
+        var aesVersion: int64 = 0;
+        var aesStrength: int64 = 0;
+        var aesActualMethod: int64 = 0;
         while (extraPos + 4 <= extraLen) {
             let extraId: int64 = ReadU16(h, extraStart + extraPos);
             let fieldSize: int64 = ReadU16(h, extraStart + extraPos + 2);
             let dataPos: int64 = extraStart + extraPos + 4;
-            if (extraId == 39169) { aesEncrypted = true; }
+            if (extraId == 39169) {
+                if (fieldSize < 7) {
+                    return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "bad_aes_extra" };
+                }
+                if (bytes.SliceBytes(h, dataPos + 2, 2) != "4145") {
+                    return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "bad_aes_vendor" };
+                }
+                aesExtraFound = true;
+                aesVersion = ReadU16(h, dataPos);
+                aesStrength = bytes.ByteAt(h, dataPos + 4);
+                aesActualMethod = ReadU16(h, dataPos + 5);
+            }
             if (extraId == 1) {
                 var cursor: int64 = dataPos;
                 if (uncompSize == 4294967295) { uncompSize = ReadU64(h, cursor); cursor += 8; }
@@ -308,12 +414,41 @@ pub fn ParseWithPassword(hex: string, password: string) -> Zip {
             return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "truncated_data" };
         }
         let encrypted: bool = flags % 2 == 1;
+        let isAes: bool = method == 99;
         let wireHex: string = bytes.SliceBytes(h, dataStart, compSize);
         var payloadHex: string = wireHex;
-        if (encrypted) {
-            if (aesEncrypted) {
-                return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "aes_encrypted_zip_unsupported:" + name };
+        var dataMethod: int64 = method;
+        if (isAes) {
+            if (!aesExtraFound || aesStrength < 1 || aesStrength > 3) {
+                return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "bad_aes_extra:" + name };
             }
+            if (password == "") {
+                return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "encrypted_zip_password_required:" + name };
+            }
+            dataMethod = aesActualMethod;
+            let keyBytes: int64 = AesKeyBytes(aesStrength as int32);
+            let saltBytes: int64 = keyBytes / 2;
+            if (compSize < saltBytes + 12) {
+                return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "bad_aes_payload:" + name };
+            }
+            let saltHex: string = bytes.SliceBytes(h, dataStart, saltBytes);
+            let verifierHex: string = bytes.SliceBytes(h, dataStart + saltBytes, 2);
+            let cipherLen: int64 = compSize - saltBytes - 12;
+            let cipherHex: string = bytes.SliceBytes(h, dataStart + saltBytes + 2, cipherLen);
+            let authHex: string = bytes.SliceBytes(h, dataStart + saltBytes + 2 + cipherLen, 10);
+            let dk: string = crypto.Pbkdf2Sha1Hex(Crypto.HexEncode(password), saltHex, 1000, keyBytes * 2 + 2);
+            let encKey: string = dk.Substr(0, (keyBytes * 2) as int32);
+            let authKey: string = dk.Substr((keyBytes * 2) as int32, (keyBytes * 2) as int32);
+            let derivedVerifier: string = dk.Substr((keyBytes * 4) as int32, 4);
+            if (!crypto.EqualHex(derivedVerifier, verifierHex)) {
+                return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "bad_password:" + name };
+            }
+            let expectedAuth: string = crypto.HmacSha1Hex(authKey, cipherHex).Substr(0, 20);
+            if (!crypto.EqualHex(expectedAuth, authHex)) {
+                return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "aes_auth_failed:" + name };
+            }
+            payloadHex = crypto.AesCtrLeHex(encKey, 1, cipherHex);
+        } else if (encrypted) {
             if (password == "") {
                 return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "encrypted_zip_password_required:" + name };
             }
@@ -332,20 +467,20 @@ pub fn ParseWithPassword(hex: string, password: string) -> Zip {
         }
 
         var dataHex: string = payloadHex;
-        if (method == 8) {
+        if (dataMethod == 8) {
             let inflated = deflate.InflateRaw(payloadHex, -1);
             if (!inflated.Ok) {
                 return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "deflate_" + inflated.Error };
             }
             dataHex = inflated.Hex;
-        } else if (method != 0) {
-            return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "unsupported_method_" + ToString(method) };
+        } else if (dataMethod != 0) {
+            return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "unsupported_method_" + ToString(dataMethod) };
         }
 
         if (uncompSize != dataHex.Len() / 2) {
             return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "size_mismatch:" + name };
         }
-        if (Crc32(dataHex) != crc) {
+        if ((!isAes || crc != 0) && Crc32(dataHex) != crc) {
             return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "crc_mismatch:" + name };
         }
 
@@ -354,9 +489,14 @@ pub fn ParseWithPassword(hex: string, password: string) -> Zip {
             DataHex: dataHex,
             Crc32: crc,
             Size: uncompSize,
-            Method: method as int32,
+            Method: dataMethod as int32,
             CompressedSize: compSize,
-            WireHex: wireHex
+            WireHex: wireHex,
+            Encrypted: encrypted,
+            AesEncrypted: isAes,
+            AesStrength: aesStrength as int32,
+            AesVersion: aesVersion as int32,
+            AesMethod: aesActualMethod as int32
         });
         p += 46 + nameLen + extraLen + commentLen;
         i += 1;
@@ -372,3 +512,23 @@ pub fn Find(z: Zip, name: string) -> string {
     }
     return "";
 }
+
+// ---------------------------------------------------------------------------
+// XZ stream container (LZMA2 uncompressed chunks)
+// ---------------------------------------------------------------------------
+import "Xz.wang" as Xz;
+
+pub fn XzIsXz(hex: string) -> bool { return Xz.IsXz(hex); }
+pub fn XzCompress(dataHex: string) -> string { return Xz.Compress(dataHex); }
+pub fn XzDecompress(hex: string) -> string { return Xz.Decompress(hex).DataHex; }
+pub fn XzDecompressResult(hex: string) -> Xz.XzResult { return Xz.Decompress(hex); }
+
+// ---------------------------------------------------------------------------
+// Zstandard frame container (raw/RLE blocks)
+// ---------------------------------------------------------------------------
+import "Zstd.wang" as Zstd;
+
+pub fn ZstdIsZstd(hex: string) -> bool { return Zstd.IsZstd(hex); }
+pub fn ZstdCompress(dataHex: string) -> string { return Zstd.Compress(dataHex); }
+pub fn ZstdDecompress(hex: string) -> string { return Zstd.Decompress(hex).DataHex; }
+pub fn ZstdDecompressResult(hex: string) -> Zstd.ZstdResult { return Zstd.Decompress(hex); }

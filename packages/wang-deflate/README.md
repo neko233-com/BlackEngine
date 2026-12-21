@@ -8,18 +8,21 @@ Pure-Wang decompression for **raw DEFLATE (RFC 1951)**, **zlib (RFC 1950)**, and
 
 ## Status
 
-v0.2.0 implements decompression and deterministic fast compression:
+v0.3.0 implements full decompression and dynamic-Huffman compression:
 
 - Stored, fixed-Huffman, and dynamic-Huffman DEFLATE blocks
 - LZ77 length/distance copies, including overlapping back-references
 - zlib header and Adler-32 verification
 - gzip header parsing for FEXTRA, FNAME, FCOMMENT, and FHCRC layout skipping
 - gzip CRC32 and original-size verification
-- Greedy LZ77 + fixed-Huffman raw DEFLATE compression
+- Hash-chain LZ77 matching (64 candidates, 32 KiB window) with literal/match tokenization
+- Length-limited dynamic Huffman encoding (15-bit literal/distance trees, 7-bit code-length tree, RLE code-length encoding)
+- Stored, fixed-Huffman and dynamic-Huffman raw DEFLATE encoding with smallest-block selection
+- Deterministic output; zlib/gzip packing
 - zlib and gzip packing with correct Adler-32/CRC32/ISIZE trailers
 - Embedded resource manifest and test fixtures
 
-The compressor is deterministic and interoperable, but does not build dynamic Huffman trees or optimize for maximum ratio. Dictionary presets are not supported. ZIP method 8 file writing is exposed by `wang-archive`.
+The compressor is deterministic and interoperable (cross-checked with zlib/Python); it selects the smallest of stored, fixed and dynamic Huffman blocks. It is not an exhaustive optimal parser and does not support preset dictionaries. ZIP method 8 file writing is exposed by `wang-archive`.
 
 ## Usage
 

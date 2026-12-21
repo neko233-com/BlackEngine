@@ -508,75 +508,419 @@ fn DistanceCode(distance: int32) -> int32 {
     return 29;
 }
 
+class Token {
+    IsMatch: bool;
+    Lit: int32;
+    Len: int32;
+    Dist: int32;
+}
+
+class Match {
+    Len: int32;
+    Dist: int32;
+}
+
+fn InsertAndFind(h: string, pos: int32, n: int32, heads: List<int32>, prev: List<int32>) -> Match {
+    let hash: int32 = Hash3(h, pos, n);
+    if (hash < 0) { return new Match { Len: 0, Dist: 0 }; }
+    var bestLen: int32 = 0;
+    var bestDist: int32 = 0;
+    var candidate: int32 = heads.Get(hash);
+    var depth: int32 = 0;
+    while (candidate >= 0 && depth < 64) {
+        let distance: int32 = pos - candidate;
+        if (distance >= 1 && distance <= 32768) {
+            var limit: int32 = 258;
+            if (n - pos < limit) { limit = n - pos; }
+            var matched: int32 = 0;
+            while (matched < limit) {
+                let a: int64 = bytes.ByteAt(h, (candidate + matched) as int64);
+                let b: int64 = bytes.ByteAt(h, (pos + matched) as int64);
+                if (a != b) { break; }
+                matched += 1;
+            }
+            if (matched > bestLen) {
+                bestLen = matched;
+                bestDist = distance;
+                if (bestLen >= 258) { break; }
+            }
+        }
+        candidate = prev.Get(candidate);
+        depth += 1;
+    }
+    prev.Set(pos, heads.Get(hash));
+    heads.Set(hash, pos);
+    if (bestLen >= 3) { return new Match { Len: bestLen, Dist: bestDist }; }
+    return new Match { Len: 0, Dist: 0 };
+}
+
+fn Tokenize(h: string, n: int32) -> List<Token> {
+    let tokens: List<Token> = List.New();
+    let heads: List<int32> = List.New();
+    var hi: int32 = 0;
+    while (hi < 32768) { heads.Push(-1); hi += 1; }
+    let prev: List<int32> = List.New();
+    var pi: int32 = 0;
+    while (pi < n) { prev.Push(-1); pi += 1; }
+    var pos: int32 = 0;
+    while (pos < n) {
+        let m: Match = InsertAndFind(h, pos, n, heads, prev);
+        if (m.Len >= 3) {
+            tokens.Push(new Token { IsMatch: true, Lit: 0, Len: m.Len, Dist: m.Dist });
+            // Insert skipped positions into the hash chain (except last two, which have no full hash).
+            var skip: int32 = 1;
+            while (skip < m.Len && pos + skip + 2 < n) {
+                let hh: int32 = Hash3(h, pos + skip, n);
+                if (hh >= 0) {
+                    prev.Set(pos + skip, heads.Get(hh));
+                    heads.Set(hh, pos + skip);
+                }
+                skip += 1;
+            }
+            pos += m.Len;
+        } else {
+            tokens.Push(new Token { IsMatch: false, Lit: bytes.ByteAt(h, pos as int64) as int32, Len: 0, Dist: 0 });
+            pos += 1;
+        }
+    }
+    return tokens;
+}
+
+fn ReverseCode(code: int64, len: int32) -> int64 {
+    var out: int64 = 0;
+    var c: int64 = code;
+    var i: int32 = 0;
+    while (i < len) {
+        out = out * 2 + (c % 2);
+        c = c / 2;
+        i += 1;
+    }
+    return out;
+}
+
+fn BuildLengthLimited(freqs: List<int32>, maxBits: int32) -> List<int32> {
+    let n: int32 = freqs.Len();
+    let lengths: List<int32> = List.New();
+    var i: int32 = 0;
+    while (i < n) { lengths.Push(0); i += 1; }
+    let syms: List<int32> = List.New();
+    i = 0;
+    while (i < n) { if (freqs.Get(i) > 0) { syms.Push(i); } i += 1; }
+    if (syms.Len() == 0) { return lengths; }
+    if (syms.Len() == 1) { lengths.Set(syms.Get(0), 1); return lengths; }
+
+    let m: int32 = syms.Len();
+    let cap: int32 = m * 2;
+    let weights: List<int64> = List.New();
+    let parent: List<int32> = List.New();
+    let active: List<int32> = List.New();
+    i = 0;
+    while (i < cap) { weights.Push(0); parent.Push(-1); active.Push(0); i += 1; }
+    i = 0;
+    while (i < m) {
+        weights.Set(i, freqs.Get(syms.Get(i)) as int64);
+        active.Set(i, 1);
+        i += 1;
+    }
+    var nextNode: int32 = m;
+    while (nextNode < cap - 1) {
+        var a: int32 = -1;
+        var b: int32 = -1;
+        i = 0;
+        while (i < nextNode) {
+            if (active.Get(i) == 1) {
+                if (a < 0 || weights.Get(i) < weights.Get(a)) { b = a; a = i; }
+                else if (b < 0 || weights.Get(i) < weights.Get(b)) { b = i; }
+            }
+            i += 1;
+        }
+        if (a < 0 || b < 0) { break; }
+        weights.Set(nextNode, weights.Get(a) + weights.Get(b));
+        parent.Set(a, nextNode);
+        parent.Set(b, nextNode);
+        active.Set(a, 0);
+        active.Set(b, 0);
+        active.Set(nextNode, 1);
+        nextNode += 1;
+    }
+
+    let blCount: List<int32> = List.New();
+    var bi: int32 = 0;
+    while (bi <= maxBits + 1) { blCount.Push(0); bi += 1; }
+    var overflow: int32 = 0;
+    i = 0;
+    while (i < m) {
+        var depth: int32 = 0;
+        var node: int32 = i;
+        while (parent.Get(node) >= 0) { depth += 1; node = parent.Get(node); }
+        if (depth == 0) { depth = 1; }
+        if (depth > maxBits) { overflow += 1; depth = maxBits; }
+        blCount.Set(depth, blCount.Get(depth) + 1);
+        i += 1;
+    }
+    // zlib-style length-limit repair: move one code from maxBits-1 down to make room
+    // for two maxBits codes.
+    while (overflow > 0) {
+        var bits: int32 = maxBits - 1;
+        while (bits >= 1 && blCount.Get(bits) == 0) { bits -= 1; }
+        if (bits < 1) { break; }
+        blCount.Set(bits, blCount.Get(bits) - 1);
+        blCount.Set(bits + 1, blCount.Get(bits + 1) + 2);
+        blCount.Set(maxBits, blCount.Get(maxBits) - 1);
+        overflow -= 2;
+    }
+    // Assign longest lengths to lowest-frequency symbols.
+    let order: List<int32> = List.New();
+    i = 0;
+    while (i < m) { order.Push(i); i += 1; }
+    var a: int32 = 1;
+    while (a < m) {
+        let cur: int32 = order.Get(a);
+        let cf: int32 = freqs.Get(syms.Get(cur));
+        var b: int32 = a - 1;
+        while (b >= 0 && freqs.Get(syms.Get(order.Get(b))) > cf) {
+            order.Set(b + 1, order.Get(b));
+            b -= 1;
+        }
+        order.Set(b + 1, cur);
+        a += 1;
+    }
+    var idx: int32 = 0;
+    var len: int32 = maxBits;
+    while (len >= 1) {
+        var cnt: int32 = blCount.Get(len);
+        while (cnt > 0 && idx < m) {
+            lengths.Set(syms.Get(order.Get(idx)), len);
+            idx += 1;
+            cnt -= 1;
+        }
+        len -= 1;
+    }
+    return lengths;
+}
+
+fn BuildCodesFromLengths(lengths: List<int32>) -> List<int32> {
+    let maxBits: int32 = 15;
+    let counts: List<int32> = List.New();
+    let nextCode: List<int64> = List.New();
+    var i: int32 = 0;
+    while (i <= maxBits) { counts.Push(0); nextCode.Push(0); i += 1; }
+    i = 0;
+    while (i < lengths.Len()) {
+        let l: int32 = lengths.Get(i);
+        if (l > 0) { counts.Set(l, counts.Get(l) + 1); }
+        i += 1;
+    }
+    var code: int64 = 0;
+    var bits: int32 = 1;
+    while (bits <= maxBits) {
+        code = (code + counts.Get(bits - 1) as int64) * 2;
+        nextCode.Set(bits, code);
+        bits += 1;
+    }
+    let rev: List<int32> = List.New();
+    i = 0;
+    while (i < lengths.Len()) {
+        let l: int32 = lengths.Get(i);
+        if (l == 0) { rev.Push(0); }
+        else {
+            let c: int64 = nextCode.Get(l);
+            nextCode.Set(l, c + 1);
+            rev.Push(ReverseCode(c, l) as int32);
+        }
+        i += 1;
+    }
+    return rev;
+}
+
+class CLToken {
+    Sym: int32;
+    Extra: int32;
+    ExtraBits: int32;
+}
+
+fn RleLengths(lengths: List<int32>) -> List<CLToken> {
+    let out: List<CLToken> = List.New();
+    var i: int32 = 0;
+    while (i < lengths.Len()) {
+        let cur: int32 = lengths.Get(i);
+        var run: int32 = 1;
+        while (i + run < lengths.Len() && lengths.Get(i + run) == cur) { run += 1; }
+        if (cur == 0) {
+            var left: int32 = run;
+            while (left > 0) {
+                if (left >= 11) {
+                    var take: int32 = 138;
+                    if (left < take) { take = left; }
+                    out.Push(new CLToken { Sym: 18, Extra: take - 11, ExtraBits: 7 });
+                    left -= take;
+                } else if (left >= 3) {
+                    out.Push(new CLToken { Sym: 17, Extra: left - 3, ExtraBits: 3 });
+                    left = 0;
+                } else {
+                    out.Push(new CLToken { Sym: 0, Extra: 0, ExtraBits: 0 });
+                    left -= 1;
+                }
+            }
+        } else {
+            out.Push(new CLToken { Sym: cur, Extra: 0, ExtraBits: 0 });
+            var left: int32 = run - 1;
+            while (left > 0) {
+                if (left >= 3) {
+                    var take: int32 = 6;
+                    if (left < take) { take = left; }
+                    out.Push(new CLToken { Sym: 16, Extra: take - 3, ExtraBits: 2 });
+                    left -= take;
+                } else {
+                    out.Push(new CLToken { Sym: cur, Extra: 0, ExtraBits: 0 });
+                    left -= 1;
+                }
+            }
+        }
+        i += run;
+    }
+    return out;
+}
+
+fn EncodeTokens(sink: BitSink, tokens: List<Token>, litLens: List<int32>, distLens: List<int32>) {
+    let litRev: List<int32> = BuildCodesFromLengths(litLens);
+    let distRev: List<int32> = BuildCodesFromLengths(distLens);
+    var i: int32 = 0;
+    while (i < tokens.Len()) {
+        let t: Token = tokens.Get(i);
+        if (t.IsMatch) {
+            let lsym: int32 = LengthCode(t.Len);
+            WriteBits(sink, litRev.Get(lsym) as int64, litLens.Get(lsym));
+            let le: int32 = LengthExtra(lsym);
+            if (le > 0) { WriteBits(sink, (t.Len - LengthBase(lsym)) as int64, le); }
+            let dsym: int32 = DistanceCode(t.Dist);
+            WriteBits(sink, distRev.Get(dsym) as int64, distLens.Get(dsym));
+            let de: int32 = DistanceExtra(dsym);
+            if (de > 0) { WriteBits(sink, (t.Dist - DistanceBase(dsym)) as int64, de); }
+        } else {
+            WriteBits(sink, litRev.Get(t.Lit) as int64, litLens.Get(t.Lit));
+        }
+        i += 1;
+    }
+    WriteBits(sink, litRev.Get(256) as int64, litLens.Get(256));
+}
+
+fn EncodeStored(h: string, n: int32) -> string {
+    var out: string = "01"; // BFINAL=1, BTYPE=00 stored; first byte bits LSB-first -> 0x01
+    out += bytes.WriteU16LE(n as int64);
+    out += bytes.WriteU16LE((65535 - n) as int64 % 65536);
+    out += h;
+    return out;
+}
+
+fn EncodeFixed(h: string, n: int32, tokens: List<Token>) -> string {
+    let sink: BitSink = NewBitSink();
+    WriteBits(sink, 1, 1);
+    WriteBits(sink, 1, 2);
+    let litLens: List<int32> = FixedLiteralLengths();
+    let distLens: List<int32> = FixedDistanceLengths();
+    EncodeTokens(sink, tokens, litLens, distLens);
+    return FlushSink(sink);
+}
+
+fn EncodeDynamic(h: string, n: int32, tokens: List<Token>) -> string {
+    let litFreq: List<int32> = List.New();
+    let distFreq: List<int32> = List.New();
+    var i: int32 = 0;
+    while (i < 286) { litFreq.Push(0); i += 1; }
+    i = 0;
+    while (i < 30) { distFreq.Push(0); i += 1; }
+    litFreq.Set(256, 1);
+    i = 0;
+    while (i < tokens.Len()) {
+        let t: Token = tokens.Get(i);
+        if (t.IsMatch) {
+            litFreq.Set(LengthCode(t.Len), litFreq.Get(LengthCode(t.Len)) + 1);
+            distFreq.Set(DistanceCode(t.Dist), distFreq.Get(DistanceCode(t.Dist)) + 1);
+        } else {
+            litFreq.Set(t.Lit, litFreq.Get(t.Lit) + 1);
+        }
+        i += 1;
+    }
+    let litLens: List<int32> = BuildLengthLimited(litFreq, 15);
+    let distLens: List<int32> = BuildLengthLimited(distFreq, 15);
+    // If there are no matches, encode one distance code of length 1 (valid incomplete tree).
+    var hasDist: bool = false;
+    i = 0;
+    while (i < 30) { if (distLens.Get(i) > 0) { hasDist = true; } i += 1; }
+    if (!hasDist) { distLens.Set(0, 1); }
+
+    var hlit: int32 = 286;
+    while (hlit > 257 && litLens.Get(hlit - 1) == 0) { hlit -= 1; }
+    var hdist: int32 = 30;
+    while (hdist > 1 && distLens.Get(hdist - 1) == 0) { hdist -= 1; }
+
+    let combined: List<int32> = List.New();
+    i = 0;
+    while (i < hlit) { combined.Push(litLens.Get(i)); i += 1; }
+    i = 0;
+    while (i < hdist) { combined.Push(distLens.Get(i)); i += 1; }
+    let rle: List<CLToken> = RleLengths(combined);
+    let clFreq: List<int32> = List.New();
+    i = 0;
+    while (i < 19) { clFreq.Push(0); i += 1; }
+    i = 0;
+    while (i < rle.Len()) {
+        let s: int32 = rle.Get(i).Sym;
+        clFreq.Set(s, clFreq.Get(s) + 1);
+        i += 1;
+    }
+    let clLens: List<int32> = BuildLengthLimited(clFreq, 7);
+    let clRev: List<int32> = BuildCodesFromLengths(clLens);
+    let order: List<int32> = ClOrder();
+    var hclen: int32 = 19;
+    while (hclen > 4 && clLens.Get(order.Get(hclen - 1)) == 0) { hclen -= 1; }
+
+    let sink: BitSink = NewBitSink();
+    WriteBits(sink, 1, 1);       // BFINAL
+    WriteBits(sink, 2, 2);       // BTYPE=10 dynamic Huffman
+    WriteBits(sink, (hlit - 257) as int64, 5);
+    WriteBits(sink, (hdist - 1) as int64, 5);
+    WriteBits(sink, (hclen - 4) as int64, 4);
+    i = 0;
+    while (i < hclen) {
+        WriteBits(sink, clLens.Get(order.Get(i)) as int64, 3);
+        i += 1;
+    }
+    i = 0;
+    while (i < rle.Len()) {
+        let r: CLToken = rle.Get(i);
+        WriteBits(sink, clRev.Get(r.Sym) as int64, clLens.Get(r.Sym));
+        if (r.ExtraBits > 0) { WriteBits(sink, r.Extra as int64, r.ExtraBits); }
+        i += 1;
+    }
+    EncodeTokens(sink, tokens, litLens, distLens);
+    return FlushSink(sink);
+}
+
 pub fn CompressRaw(inputHex: string) -> PackResult {
     let h: string = inputHex.ToLower();
     let n: int32 = (h.Len() / 2) as int32;
     if (h.Len() % 2 != 0) {
         return new PackResult { Ok: false, Error: "odd_hex_length", Hex: "", InputBytes: n, OutputBytes: 0 };
     }
-
-    let litTable: HuffTable = BuildHuffman(FixedLiteralLengths());
-    let distTable: HuffTable = BuildHuffman(FixedDistanceLengths());
-    let sink: BitSink = NewBitSink();
-    WriteBits(sink, 1, 1); // BFINAL
-    WriteBits(sink, 1, 2); // BTYPE=01 fixed Huffman
-
-    let heads: List<int32> = List.New();
-    var hi: int32 = 0;
-    while (hi < 32768) { heads.Push(-1); hi += 1; }
-
-    var pos: int32 = 0;
-    while (pos < n) {
-        var matchLength: int32 = 0;
-        var matchDistance: int32 = 0;
-        let hash: int32 = Hash3(h, pos, n);
-        if (hash >= 0) {
-            let candidate: int32 = heads.Get(hash);
-            if (candidate >= 0) {
-                let distance: int32 = pos - candidate;
-                if (distance >= 1 && distance <= 32768) {
-                    let maxLength: int32 = n - pos;
-                    var limit: int32 = 258;
-                    if (maxLength < limit) { limit = maxLength; }
-                    var matched: int32 = 0;
-                    while (matched < limit) {
-                        let a: int64 = bytes.ByteAt(h, (candidate + matched) as int64);
-                        let b: int64 = bytes.ByteAt(h, (pos + matched) as int64);
-                        if (a != b) { break; }
-                        matched += 1;
-                    }
-                    if (matched >= 3) {
-                        matchLength = matched;
-                        matchDistance = distance;
-                    }
-                }
-            }
-            heads.Set(hash, pos);
-        }
-
-        if (matchLength >= 3) {
-            let lsym: int32 = LengthCode(matchLength);
-            WriteHuffmanSymbol(sink, litTable, lsym);
-            let lextraBits: int32 = LengthExtra(lsym);
-            if (lextraBits > 0) {
-                WriteBits(sink, (matchLength - LengthBase(lsym)) as int64, lextraBits);
-            }
-            let dsym: int32 = DistanceCode(matchDistance);
-            WriteHuffmanSymbol(sink, distTable, dsym);
-            let dextraBits: int32 = DistanceExtra(dsym);
-            if (dextraBits > 0) {
-                WriteBits(sink, (matchDistance - DistanceBase(dsym)) as int64, dextraBits);
-            }
-            pos += matchLength;
-        } else {
-            WriteHuffmanSymbol(sink, litTable, bytes.ByteAt(h, pos as int64) as int32);
-            pos += 1;
-        }
+    if (n == 0) {
+        let sink: BitSink = NewBitSink();
+        WriteBits(sink, 1, 1);
+        WriteBits(sink, 1, 2);
+        WriteBits(sink, 0, 7);
+        let emptyHex: string = FlushSink(sink);
+        return new PackResult { Ok: true, Error: "", Hex: emptyHex, InputBytes: 0, OutputBytes: emptyHex.Len() / 2 };
     }
-
-    WriteHuffmanSymbol(sink, litTable, 256);
-    let out: string = FlushSink(sink);
-    return new PackResult { Ok: true, Error: "", Hex: out, InputBytes: n, OutputBytes: out.Len() / 2 };
+    let tokens: List<Token> = Tokenize(h, n);
+    var best: string = EncodeFixed(h, n, tokens);
+    if (n <= 65535) {
+        let storedHex: string = EncodeStored(h, n);
+        if (storedHex.Len() < best.Len()) { best = storedHex; }
+    }
+    let dynamicHex: string = EncodeDynamic(h, n, tokens);
+    if (dynamicHex.Len() < best.Len()) { best = dynamicHex; }
+    return new PackResult { Ok: true, Error: "", Hex: best, InputBytes: n, OutputBytes: best.Len() / 2 };
 }
 
 pub fn PackZlib(inputHex: string) -> PackResult {

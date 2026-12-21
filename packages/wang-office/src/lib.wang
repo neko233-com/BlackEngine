@@ -96,7 +96,7 @@ fn FindElementStart(xml: string, tag: string, start: int32) -> int32 {
         let after: int32 = a + needle.Len();
         if (after >= xml.Len()) { return -1; }
         let boundary: string = xml.Substr(after, 1);
-        if (boundary == " " || boundary == ">" || boundary == "\t" || boundary == "\n" || boundary == "\r") {
+        if (boundary == " " || boundary == ">" || boundary == "/" || boundary == "\t" || boundary == "\n" || boundary == "\r") {
             return a;
         }
         search = a + 1;
@@ -337,4 +337,1141 @@ pub fn HexToStr(hex: string) -> string {
 
 pub fn IntStr(n0: int32) -> string {
     return ToString(n0);
+}
+
+// ---------------------------------------------------------------------------
+// Workbook object model and formula evaluation
+// ---------------------------------------------------------------------------
+
+pub class Cell {
+    Ok: bool;
+    Ref: string;
+    Row: int32;
+    Col: int32;
+    Kind: string;
+    Value: string;
+    Formula: string;
+    Style: int32;
+}
+
+pub class Sheet {
+    Name: string;
+    PartName: string;
+    Cells: List<Cell>;
+}
+
+pub class Workbook {
+    Ok: bool;
+    Error: string;
+    Sheets: List<Sheet>;
+    SharedStrings: List<string>;
+}
+
+fn IsDigitChar(ch: string) -> bool {
+    return ch >= "0" && ch <= "9";
+}
+
+fn IsAlphaChar(ch: string) -> bool {
+    let u: string = ch.ToUpper();
+    return u >= "A" && u <= "Z";
+}
+
+fn ParseIntLoose(text: string) -> int32 {
+    let t: string = text.Trim();
+    var i: int32 = 0;
+    var sign: int32 = 1;
+    if (t.StartsWith("-")) { sign = -1; i = 1; }
+    var v: int32 = 0;
+    while (i < t.Len()) {
+        let ch: string = t.Substr(i, 1);
+        if (!IsDigitChar(ch)) { break; }
+        v = v * 10 + ("0123456789".IndexOf(ch) as int32);
+        i += 1;
+    }
+    return v * sign;
+}
+
+fn ColLettersToIndex(letters: string) -> int32 {
+    var v: int32 = 0;
+    var i: int32 = 0;
+    while (i < letters.Len()) {
+        let ch: string = letters.Substr(i, 1).ToUpper();
+        if (!IsAlphaChar(ch)) { break; }
+        let code: int32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".IndexOf(ch) as int32 + 1;
+        v = v * 26 + code;
+        i += 1;
+    }
+    return v;
+}
+
+fn ParseRefRow(ref: string) -> int32 {
+    var i: int32 = 0;
+    while (i < ref.Len()) {
+        let ch: string = ref.Substr(i, 1);
+        if (IsDigitChar(ch)) { break; }
+        i += 1;
+    }
+    return ParseIntLoose(ref.Substr(i, ref.Len() - i));
+}
+
+fn ParseRefCol(ref: string) -> int32 {
+    var letters: string = "";
+    var i: int32 = 0;
+    while (i < ref.Len()) {
+        let ch: string = ref.Substr(i, 1).ToUpper();
+        if (!IsAlphaChar(ch)) { break; }
+        letters += ch;
+        i += 1;
+    }
+    return ColLettersToIndex(letters);
+}
+
+fn NormalizeRef(ref: string) -> string {
+    var out: string = "";
+    var i: int32 = 0;
+    while (i < ref.Len()) {
+        let ch: string = ref.Substr(i, 1);
+        if (ch != "$" && ch != " ") { out += ch.ToUpper(); }
+        i += 1;
+    }
+    return out;
+}
+
+fn SheetByName(wb: Workbook, name: string) -> Sheet {
+    var i: int32 = 0;
+    while (i < wb.Sheets.Len()) {
+        let s: Sheet = wb.Sheets.Get(i);
+        if (s.Name.ToLower() == name.ToLower()) { return s; }
+        i += 1;
+    }
+    return new Sheet { Name: "", PartName: "", Cells: List.New() };
+}
+
+fn BlankCell(ref: string) -> Cell {
+    return new Cell { Ok: false, Ref: NormalizeRef(ref), Row: ParseRefRow(ref), Col: ParseRefCol(ref), Kind: "blank", Value: "", Formula: "", Style: 0 };
+}
+
+fn ParseCellBlock(block: string, shared: List<string>) -> Cell {
+    let ref: string = NormalizeRef(XmlAttr(block, "r"));
+    let typ: string = XmlAttr(block, "t");
+    let style: int32 = ParseIntLoose(XmlAttr(block, "s"));
+    var formula: string = "";
+    let fStart: int32 = FindElementStart(block, "f", 0);
+    if (fStart >= 0) {
+        let gt: int32 = FindFrom(block, ">", fStart);
+        let close: int32 = FindFrom(block, "</f>", gt);
+        if (gt >= 0 && close > gt) { formula = UnescapeXml(block.Substr(gt + 1, close - gt - 1)); }
+    }
+    var raw: string = "";
+    let vStart: int32 = FindElementStart(block, "v", 0);
+    if (vStart >= 0) {
+        let gt: int32 = FindFrom(block, ">", vStart);
+        let close: int32 = FindFrom(block, "</v>", gt);
+        if (gt >= 0 && close > gt) { raw = UnescapeXml(block.Substr(gt + 1, close - gt - 1)); }
+    }
+    var kind: string = "n";
+    var value: string = raw;
+    if (typ == "s") {
+        let idx: int32 = ParseIntLoose(raw);
+        kind = "s";
+        if (idx >= 0 && idx < shared.Len()) { value = shared.Get(idx); } else { value = ""; }
+    } else if (typ == "inlineStr") {
+        kind = "s";
+        let parts: List<string> = ExtractTags(block, "<t", "</t>");
+        value = Join(parts, "");
+    } else if (typ == "str") {
+        kind = "s";
+        value = raw;
+    } else if (typ == "b") {
+        kind = "b";
+        if (raw == "1") { value = "TRUE"; } else { value = "FALSE"; }
+    } else if (typ == "e") {
+        kind = "e";
+    } else if (raw == "") {
+        kind = "blank";
+    }
+    return new Cell { Ok: true, Ref: ref, Row: ParseRefRow(ref), Col: ParseRefCol(ref), Kind: kind, Value: value, Formula: formula, Style: style };
+}
+
+fn ResolveWorkbookPart(target: string) -> string {
+    var t: string = target;
+    if (t.StartsWith("/")) { t = t.Substr(1, t.Len() - 1); }
+    else if (!t.StartsWith("xl/")) { t = "xl/" + t; }
+    return t;
+}
+
+pub fn ParseWorkbook(hex: string) -> Workbook {
+    let z: archive.Zip = archive.Parse(hex);
+    if (!z.Ok) { return new Workbook { Ok: false, Error: z.Error, Sheets: List.New(), SharedStrings: List.New() }; }
+    let shared: List<string> = List.New();
+    let ssHex: string = archive.Find(z, "xl/sharedStrings.xml");
+    if (ssHex != "") {
+        let ssXml: string = HexToStr(ssHex);
+        let items: List<string> = ExtractTags(ssXml, "<t", "</t>");
+        var siCur: int32 = 0;
+        while (siCur < items.Len()) { shared.Push(items.Get(siCur)); siCur += 1; }
+    }
+    let wbHex: string = archive.Find(z, "xl/workbook.xml");
+    if (wbHex == "") { return new Workbook { Ok: false, Error: "missing_workbook", Sheets: List.New(), SharedStrings: shared }; }
+    let wbXml: string = HexToStr(wbHex);
+    let relsHex: string = archive.Find(z, "xl/_rels/workbook.xml.rels");
+    let relsXml: string = HexToStr(relsHex);
+    let sheets: List<Sheet> = List.New();
+    var cursor: int32 = 0;
+    while (cursor < wbXml.Len()) {
+        let sStart: int32 = FindElementStart(wbXml, "sheet", cursor);
+        if (sStart < 0) { break; }
+        let gt: int32 = FindFrom(wbXml, ">", sStart);
+        if (gt < 0) { break; }
+        let selfClose: bool = wbXml.Substr(gt - 1, 1) == "/";
+        let tag: string = wbXml.Substr(sStart, gt - sStart + 1);
+        let name: string = XmlAttr(tag, "name");
+        let rid: string = "";
+        var ridVal: string = "";
+        let ridPos: int32 = FindFrom(tag, "r:id=\"", 0);
+        if (ridPos >= 0) {
+            let vs: int32 = ridPos + 6;
+            let ve: int32 = FindFrom(tag, "\"", vs);
+            if (ve > vs) { ridVal = tag.Substr(vs, ve - vs); }
+        }
+        var part: string = "";
+        let relStart: int32 = FindFrom(relsXml, "Id=\"" + ridVal + "\"", 0);
+        if (relStart >= 0) {
+            let rOpen: int32 = FindFrom(relsXml, "<", 0);
+            var rp: int32 = relStart;
+            while (rp > 0 && relsXml.Substr(rp, 1) != "<") { rp -= 1; }
+            var rEnd: int32 = FindFrom(relsXml, ">", relStart);
+            if (rEnd > rp) {
+                let relTag: string = relsXml.Substr(rp, rEnd - rp + 1);
+                part = ResolveWorkbookPart(XmlAttr(relTag, "Target"));
+            }
+        }
+        if (part == "") { part = "xl/worksheets/sheet" + IntStr(sheets.Len() + 1) + ".xml"; }
+        let cells: List<Cell> = List.New();
+        let sheetHex: string = archive.Find(z, part);
+        if (sheetHex != "") {
+            let xml: string = HexToStr(sheetHex);
+            var cCur: int32 = 0;
+            while (cCur < xml.Len()) {
+                let cStart: int32 = FindElementStart(xml, "c", cCur);
+                if (cStart < 0) { break; }
+                let cGt: int32 = FindFrom(xml, ">", cStart);
+                if (cGt < 0) { break; }
+                if (xml.Substr(cGt - 1, 1) == "/") {
+                    let block: string = xml.Substr(cStart, cGt - cStart + 1);
+                    cells.Push(ParseCellBlock(block, shared));
+                    cCur = cGt + 1;
+                } else {
+                    let cClose: int32 = FindFrom(xml, "</c>", cGt);
+                    if (cClose < 0) { break; }
+                    let block: string = xml.Substr(cStart, cClose + 4 - cStart);
+                    cells.Push(ParseCellBlock(block, shared));
+                    cCur = cClose + 4;
+                }
+            }
+        }
+        sheets.Push(new Sheet { Name: name, PartName: part, Cells: cells });
+        if (selfClose) { cursor = gt + 1; } else { cursor = gt + 1; }
+    }
+    return new Workbook { Ok: true, Error: "", Sheets: sheets, SharedStrings: shared };
+}
+
+pub fn CellAt(wb: Workbook, sheetName: string, ref: string) -> Cell {
+    let s: Sheet = SheetByName(wb, sheetName);
+    let nr: string = NormalizeRef(ref);
+    var i: int32 = 0;
+    while (i < s.Cells.Len()) {
+        let c: Cell = s.Cells.Get(i);
+        if (c.Ref == nr) { return c; }
+        i += 1;
+    }
+    return BlankCell(nr);
+}
+
+class CalcVal {
+    Kind: string;
+    Num: float64;
+    Str: string;
+    Bool: bool;
+    Err: string;
+    RangeSheet: string;
+    StartRef: string;
+    EndRef: string;
+}
+
+fn CalcOk() -> CalcVal { return new CalcVal { Kind: "num", Num: 0.0, Str: "", Bool: false, Err: "", RangeSheet: "", StartRef: "", EndRef: "" }; }
+fn CalcNum(n: float64) -> CalcVal { return new CalcVal { Kind: "num", Num: n, Str: "", Bool: false, Err: "", RangeSheet: "", StartRef: "", EndRef: "" }; }
+fn CalcStr(s: string) -> CalcVal { return new CalcVal { Kind: "str", Num: 0.0, Str: s, Bool: false, Err: "", RangeSheet: "", StartRef: "", EndRef: "" }; }
+fn CalcBool(b: bool) -> CalcVal { return new CalcVal { Kind: "bool", Num: 0.0, Str: "", Bool: b, Err: "", RangeSheet: "", StartRef: "", EndRef: "" }; }
+fn CalcErr(e: string) -> CalcVal { return new CalcVal { Kind: "err", Num: 0.0, Str: "", Bool: false, Err: e, RangeSheet: "", StartRef: "", EndRef: "" }; }
+
+class Calc {
+    Text: string;
+    Pos: int32;
+    Wb: Workbook;
+    SheetName: string;
+    Depth: int32;
+}
+
+fn SkipSpaces(c: Calc) {
+    while (c.Pos < c.Text.Len() && c.Text.Substr(c.Pos, 1) == " ") { c.Pos += 1; }
+}
+
+fn Peek(c: Calc) -> string {
+    SkipSpaces(c);
+    if (c.Pos >= c.Text.Len()) { return ""; }
+    return c.Text.Substr(c.Pos, 1);
+}
+
+fn ValNumber(v: CalcVal) -> float64 {
+    if (v.Kind == "num") { return v.Num; }
+    if (v.Kind == "bool") { if (v.Bool) { return 1.0; } return 0.0; }
+    if (v.Kind == "str") {
+        let t: string = v.Str.Trim();
+        if (t == "") { return 0.0; }
+        return t.ToF64();
+    }
+    return 0.0;
+}
+
+fn ValText(v: CalcVal) -> string {
+    if (v.Kind == "num") {
+        let n: float64 = v.Num;
+        if (Math.Floor(n) == n && Math.Abs(n) < 1000000000000000.0) { return ToString(n as int64); }
+        return ToString(n);
+    }
+    if (v.Kind == "str") { return v.Str; }
+    if (v.Kind == "bool") { if (v.Bool) { return "TRUE"; } return "FALSE"; }
+    if (v.Kind == "err") { return v.Err; }
+    return "";
+}
+
+fn CellValue(wb: Workbook, sheetName: string, ref: string, depth: int32) -> CalcVal {
+    if (depth > 40) { return CalcErr("#CIRC!"); }
+    let cell: Cell = CellAt(wb, sheetName, ref);
+    if (!cell.Ok || cell.Kind == "blank") { return CalcNum(0.0); }
+    if (cell.Formula != "") {
+        let c: Calc = new Calc { Text: cell.Formula, Pos: 0, Wb: wb, SheetName: sheetName, Depth: depth + 1 };
+        if (c.Text.StartsWith("=")) { c.Pos = 1; }
+        let v: CalcVal = ParseCompare(c);
+        return v;
+    }
+    if (cell.Kind == "s") { return CalcStr(cell.Value); }
+    if (cell.Kind == "b") {
+        if (cell.Value == "TRUE") { return CalcBool(true); }
+        return CalcBool(false);
+    }
+    if (cell.Kind == "e") { return CalcErr(cell.Value); }
+    var v: string = cell.Value.Trim();
+    if (v == "") { return CalcNum(0.0); }
+    return CalcNum(v.ToF64());
+}
+
+fn ParseStringLiteral(c: Calc) -> CalcVal {
+    c.Pos += 1;
+    var out: string = "";
+    while (c.Pos < c.Text.Len()) {
+        let ch: string = c.Text.Substr(c.Pos, 1);
+        if (ch == "\"") {
+            if (c.Pos + 1 < c.Text.Len() && c.Text.Substr(c.Pos + 1, 1) == "\"") {
+                out += "\"";
+                c.Pos += 2;
+            } else {
+                c.Pos += 1;
+                return CalcStr(out);
+            }
+        } else {
+            out += ch;
+            c.Pos += 1;
+        }
+    }
+    return CalcErr("#VALUE!");
+}
+
+fn ReadIdentifier(c: Calc) -> string {
+    SkipSpaces(c);
+    var out: string = "";
+    while (c.Pos < c.Text.Len()) {
+        let ch: string = c.Text.Substr(c.Pos, 1);
+        let ok: bool = IsAlphaChar(ch) || IsDigitChar(ch) || ch == "_" || ch == "." || ch == "$" || ch == "!";
+        if (!ok) { break; }
+        out += ch;
+        c.Pos += 1;
+    }
+    return out;
+}
+
+fn ExpandRange(c: Calc, v: CalcVal) -> List<CalcVal> {
+    let out: List<CalcVal> = List.New();
+    if (v.Kind != "range") {
+        out.Push(v);
+        return out;
+    }
+    var sn: string = v.RangeSheet;
+    if (sn == "") { sn = c.SheetName; }
+    var c1: int32 = ParseRefCol(v.StartRef);
+    var r1: int32 = ParseRefRow(v.StartRef);
+    var c2: int32 = ParseRefCol(v.EndRef);
+    var r2: int32 = ParseRefRow(v.EndRef);
+    if (c1 > c2) { let t: int32 = c1; c1 = c2; c2 = t; }
+    if (r1 > r2) { let t: int32 = r1; r1 = r2; r2 = t; }
+    var r: int32 = r1;
+    while (r <= r2) {
+        var col: int32 = c1;
+        while (col <= c2) {
+            let ref: string = ColName(col - 1) + IntStr(r);
+            out.Push(CellValue(c.Wb, sn, ref, c.Depth));
+            col += 1;
+        }
+        r += 1;
+    }
+    return out;
+}
+
+fn ParseCall(c: Calc, name: string) -> CalcVal {
+    c.Pos += 1; // '('
+    let args: List<CalcVal> = List.New();
+    SkipSpaces(c);
+    if (Peek(c) == ")") { c.Pos += 1; }
+    else {
+        while (true) {
+            let arg: CalcVal = ParseCompare(c);
+            args.Push(arg);
+            let ch: string = Peek(c);
+            if (ch == ",") { c.Pos += 1; }
+            else if (ch == ")") { c.Pos += 1; break; }
+            else if (ch == "") { return CalcErr("#VALUE!"); }
+            else { break; }
+        }
+    }
+    let fnName: string = name.ToUpper();
+    if (fnName == "SUM" || fnName == "AVERAGE" || fnName == "MIN" || fnName == "MAX" || fnName == "COUNT") {
+        var total: float64 = 0.0;
+        var count: int32 = 0;
+        var minV: float64 = 0.0;
+        var maxV: float64 = 0.0;
+        var first: bool = true;
+        var ai: int32 = 0;
+        while (ai < args.Len()) {
+            let vals: List<CalcVal> = ExpandRange(c, args.Get(ai));
+            var vi: int32 = 0;
+            while (vi < vals.Len()) {
+                let v: CalcVal = vals.Get(vi);
+                if (v.Kind == "num") {
+                    total += v.Num;
+                    count += 1;
+                    if (first) { minV = v.Num; maxV = v.Num; first = false; }
+                    else { if (v.Num < minV) { minV = v.Num; } if (v.Num > maxV) { maxV = v.Num; } }
+                } else if (v.Kind == "err") {
+                    return v;
+                } else if (v.Kind == "str" && v.Str != "") {
+                    // String literal numbers in direct args are coerced; range text is ignored.
+                    if (args.Get(ai).Kind != "range") {
+                        let n: float64 = v.Str.ToF64();
+                        total += n; count += 1;
+                        if (first) { minV = n; maxV = n; first = false; }
+                        else { if (n < minV) { minV = n; } if (n > maxV) { maxV = n; } }
+                    }
+                }
+                vi += 1;
+            }
+            ai += 1;
+        }
+        if (fnName == "SUM") { return CalcNum(total); }
+        if (fnName == "COUNT") { return CalcNum(count as float64); }
+        if (count == 0) { return CalcErr("#DIV/0!"); }
+        if (fnName == "AVERAGE") { return CalcNum(total / (count as float64)); }
+        if (fnName == "MIN") { return CalcNum(minV); }
+        return CalcNum(maxV);
+    }
+    if (fnName == "COUNTA") {
+        var count: int32 = 0;
+        var ai: int32 = 0;
+        while (ai < args.Len()) {
+            let vals: List<CalcVal> = ExpandRange(c, args.Get(ai));
+            var vi: int32 = 0;
+            while (vi < vals.Len()) {
+                let v: CalcVal = vals.Get(vi);
+                if (v.Kind != "blank") { count += 1; }
+                vi += 1;
+            }
+            ai += 1;
+        }
+        return CalcNum(count as float64);
+    }
+    if (fnName == "IF") {
+        if (args.Len() < 2) { return CalcErr("#VALUE!"); }
+        let cond: CalcVal = args.Get(0);
+        var truth: bool = false;
+        if (cond.Kind == "bool") { truth = cond.Bool; }
+        else if (cond.Kind == "num") { truth = cond.Num != 0.0; }
+        else if (cond.Kind == "str") { truth = cond.Str != ""; }
+        if (cond.Kind == "err") { return cond; }
+        if (truth) { return args.Get(1); }
+        if (args.Len() >= 3) { return args.Get(2); }
+        return CalcBool(false);
+    }
+    if (fnName == "ABS") { if (args.Len() < 1) { return CalcErr("#VALUE!"); } return CalcNum(Math.Abs(ValNumber(args.Get(0)))); }
+    if (fnName == "ROUND") {
+        if (args.Len() < 1) { return CalcErr("#VALUE!"); }
+        var digits: int32 = 0;
+        if (args.Len() >= 2) { digits = ValNumber(args.Get(1)) as int32; }
+        let f: float64 = Math.Pow(10.0, digits as float64);
+        return CalcNum(Math.Round(ValNumber(args.Get(0)) * f) / f);
+    }
+    if (fnName == "LEN") { if (args.Len() < 1) { return CalcErr("#VALUE!"); } return CalcNum(ValText(args.Get(0)).Len() as float64); }
+    if (fnName == "UPPER") { if (args.Len() < 1) { return CalcErr("#VALUE!"); } return CalcStr(ValText(args.Get(0)).ToUpper()); }
+    if (fnName == "LOWER") { if (args.Len() < 1) { return CalcErr("#VALUE!"); } return CalcStr(ValText(args.Get(0)).ToLower()); }
+    if (fnName == "CONCAT" || fnName == "CONCATENATE") {
+        var out: string = "";
+        var ai: int32 = 0;
+        while (ai < args.Len()) {
+            let vals: List<CalcVal> = ExpandRange(c, args.Get(ai));
+            var vi: int32 = 0;
+            while (vi < vals.Len()) { out += ValText(vals.Get(vi)); vi += 1; }
+            ai += 1;
+        }
+        return CalcStr(out);
+    }
+    if (fnName == "AND" || fnName == "OR") {
+        var acc: bool = fnName == "AND";
+        var ai: int32 = 0;
+        while (ai < args.Len()) {
+            let vals: List<CalcVal> = ExpandRange(c, args.Get(ai));
+            var vi: int32 = 0;
+            while (vi < vals.Len()) {
+                let v: CalcVal = vals.Get(vi);
+                var b: bool = false;
+                if (v.Kind == "bool") { b = v.Bool; }
+                else if (v.Kind == "num") { b = v.Num != 0.0; }
+                if (fnName == "AND") { acc = acc && b; } else { acc = acc || b; }
+                vi += 1;
+            }
+            ai += 1;
+        }
+        return CalcBool(acc);
+    }
+    if (fnName == "NOT") {
+        if (args.Len() < 1) { return CalcErr("#VALUE!"); }
+        let v: CalcVal = args.Get(0);
+        var b: bool = false;
+        if (v.Kind == "bool") { b = v.Bool; }
+        else if (v.Kind == "num") { b = v.Num != 0.0; }
+        return CalcBool(!b);
+    }
+    return CalcErr("#NAME?");
+}
+
+fn ParseRefOrIdent(c: Calc) -> CalcVal {
+    SkipSpaces(c);
+    var sheetPart: string = "";
+    var token: string = "";
+    // Quoted sheet name: 'My Sheet'!A1
+    if (c.Pos < c.Text.Len() && c.Text.Substr(c.Pos, 1) == "'") {
+        c.Pos += 1;
+        var sn: string = "";
+        while (c.Pos < c.Text.Len() && c.Text.Substr(c.Pos, 1) != "'") {
+            sn += c.Text.Substr(c.Pos, 1);
+            c.Pos += 1;
+        }
+        if (c.Pos < c.Text.Len()) { c.Pos += 1; }
+        if (c.Pos < c.Text.Len() && c.Text.Substr(c.Pos, 1) == "!") { c.Pos += 1; }
+        sheetPart = sn;
+        token = ReadIdentifier(c);
+    } else {
+        let first: string = ReadIdentifier(c);
+        if (first.Contains("!")) {
+            let p: int32 = first.IndexOf("!");
+            sheetPart = first.Substr(0, p);
+            token = first.Substr(p + 1, first.Len() - p - 1);
+        } else {
+            token = first;
+        }
+    }
+    SkipSpaces(c);
+    if (Peek(c) == "(") { return ParseCall(c, token); }
+    // range?
+    if (Peek(c) == ":") {
+        c.Pos += 1;
+        let endTok: string = ReadIdentifier(c);
+        var endRef: string = endTok;
+        let ep: int32 = endRef.IndexOf("!");
+        if (ep >= 0) { endRef = endRef.Substr(ep + 1, endRef.Len() - ep - 1); }
+        return new CalcVal { Kind: "range", Num: 0.0, Str: "", Bool: false, Err: "", RangeSheet: sheetPart, StartRef: NormalizeRef(token), EndRef: NormalizeRef(endRef) };
+    }
+    if (token.ToUpper() == "TRUE") { return CalcBool(true); }
+    if (token.ToUpper() == "FALSE") { return CalcBool(false); }
+    if (token == "") { return CalcErr("#VALUE!"); }
+    var sn: string = sheetPart;
+    if (sn == "") { sn = c.SheetName; }
+    // If it isn't a cell-like reference, treat as #NAME?
+    if (ParseRefCol(token) <= 0 || ParseRefRow(token) <= 0) { return CalcErr("#NAME?"); }
+    return CellValue(c.Wb, sn, NormalizeRef(token), c.Depth);
+}
+
+fn ParsePrimary(c: Calc) -> CalcVal {
+    SkipSpaces(c);
+    if (c.Pos >= c.Text.Len()) { return CalcErr("#VALUE!"); }
+    let ch: string = c.Text.Substr(c.Pos, 1);
+    if (ch == "(") {
+        c.Pos += 1;
+        let v: CalcVal = ParseCompare(c);
+        if (Peek(c) == ")") { c.Pos += 1; }
+        return v;
+    }
+    if (ch == "\"") { return ParseStringLiteral(c); }
+    if (ch == "-") { c.Pos += 1; let v: CalcVal = ParseUnary(c); return CalcNum(-ValNumber(v)); }
+    if (ch == "+") { c.Pos += 1; return ParseUnary(c); }
+    if (IsDigitChar(ch) || ch == ".") {
+        var lit: string = "";
+        while (c.Pos < c.Text.Len()) {
+            let d: string = c.Text.Substr(c.Pos, 1);
+            if (!IsDigitChar(d) && d != ".") { break; }
+            lit += d;
+            c.Pos += 1;
+        }
+        return CalcNum(lit.ToF64());
+    }
+    return ParseRefOrIdent(c);
+}
+
+fn ParseUnary(c: Calc) -> CalcVal {
+    let ch: string = Peek(c);
+    if (ch == "-") { c.Pos += 1; return CalcNum(-ValNumber(ParseUnary(c))); }
+    if (ch == "+") { c.Pos += 1; return ParseUnary(c); }
+    return ParsePrimary(c);
+}
+
+fn ParseMul(c: Calc) -> CalcVal {
+    var left: CalcVal = ParseUnary(c);
+    while (true) {
+        let ch: string = Peek(c);
+        if (ch != "*" && ch != "/") { break; }
+        c.Pos += 1;
+        let right: CalcVal = ParseUnary(c);
+        if (left.Kind == "err") { return left; }
+        if (right.Kind == "err") { return right; }
+        if (ch == "*") { left = CalcNum(ValNumber(left) * ValNumber(right)); }
+        else {
+            let d: float64 = ValNumber(right);
+            if (d == 0.0) { return CalcErr("#DIV/0!"); }
+            left = CalcNum(ValNumber(left) / d);
+        }
+    }
+    return left;
+}
+
+fn ParseAdd(c: Calc) -> CalcVal {
+    var left: CalcVal = ParseMul(c);
+    while (true) {
+        let ch: string = Peek(c);
+        if (ch != "+" && ch != "-") { break; }
+        c.Pos += 1;
+        let right: CalcVal = ParseMul(c);
+        if (left.Kind == "err") { return left; }
+        if (right.Kind == "err") { return right; }
+        if (ch == "+") { left = CalcNum(ValNumber(left) + ValNumber(right)); }
+        else { left = CalcNum(ValNumber(left) - ValNumber(right)); }
+    }
+    return left;
+}
+
+fn ParseConcat(c: Calc) -> CalcVal {
+    var left: CalcVal = ParseAdd(c);
+    while (Peek(c) == "&") {
+        c.Pos += 1;
+        let right: CalcVal = ParseAdd(c);
+        if (left.Kind == "err") { return left; }
+        if (right.Kind == "err") { return right; }
+        left = CalcStr(ValText(left) + ValText(right));
+    }
+    return left;
+}
+
+fn CompareValues(a: CalcVal, b: CalcVal) -> int32 {
+    if (a.Kind == "num" || b.Kind == "num" || a.Kind == "bool" || b.Kind == "bool") {
+        let x: float64 = ValNumber(a);
+        let y: float64 = ValNumber(b);
+        if (x < y) { return -1; }
+        if (x > y) { return 1; }
+        return 0;
+    }
+    let x: string = ValText(a);
+    let y: string = ValText(b);
+    if (x < y) { return -1; }
+    if (x > y) { return 1; }
+    return 0;
+}
+
+fn ParseCompare(c: Calc) -> CalcVal {
+    var left: CalcVal = ParseConcat(c);
+    while (true) {
+        let ch: string = Peek(c);
+        var op: string = "";
+        if (ch == "=" || ch == "<" || ch == ">") {
+            op = ch;
+            c.Pos += 1;
+            if (c.Pos < c.Text.Len()) {
+                let nxt: string = c.Text.Substr(c.Pos, 1);
+                if ((ch == "<" && (nxt == ">" || nxt == "=")) || (ch == ">" && nxt == "=")) {
+                    op += nxt;
+                    c.Pos += 1;
+                }
+            }
+        } else { break; }
+        let right: CalcVal = ParseConcat(c);
+        if (left.Kind == "err") { return left; }
+        if (right.Kind == "err") { return right; }
+        let cmp: int32 = CompareValues(left, right);
+        if (op == "=") { left = CalcBool(cmp == 0); }
+        else if (op == "<>") { left = CalcBool(cmp != 0); }
+        else if (op == "<") { left = CalcBool(cmp < 0); }
+        else if (op == ">") { left = CalcBool(cmp > 0); }
+        else if (op == "<=") { left = CalcBool(cmp <= 0); }
+        else { left = CalcBool(cmp >= 0); }
+    }
+    return left;
+}
+
+pub fn EvaluateCell(wb: Workbook, sheetName: string, ref: string) -> string {
+    if (!wb.Ok) { return "#REF!"; }
+    let v: CalcVal = CellValue(wb, sheetName, NormalizeRef(ref), 0);
+    return ValText(v);
+}
+
+pub fn EvaluateFormula(wb: Workbook, sheetName: string, formula: string) -> string {
+    if (!wb.Ok) { return "#REF!"; }
+    var text: string = formula;
+    if (text.StartsWith("=")) { text = text.Substr(1, text.Len() - 1); }
+    let c: Calc = new Calc { Text: text, Pos: 0, Wb: wb, SheetName: sheetName, Depth: 0 };
+    let v: CalcVal = ParseCompare(c);
+    return ValText(v);
+}
+
+// XlsxEvaluated returns one `sheet!cell<TAB>computed` line per formula cell, evaluating
+// cell references, ranges, arithmetic/comparison/concat operators and common functions.
+pub fn XlsxEvaluated(hex: string) -> string {
+    let wb: Workbook = ParseWorkbook(hex);
+    if (!wb.Ok) { return ""; }
+    let rows: List<string> = List.New();
+    var si: int32 = 0;
+    while (si < wb.Sheets.Len()) {
+        let s: Sheet = wb.Sheets.Get(si);
+        var ci: int32 = 0;
+        while (ci < s.Cells.Len()) {
+            let cell: Cell = s.Cells.Get(ci);
+            if (cell.Formula != "") {
+                let value: string = EvaluateFormula(wb, s.Name, cell.Formula);
+                rows.Push(s.Name + "!" + cell.Ref + "\t" + value);
+            }
+            ci += 1;
+        }
+        si += 1;
+    }
+    return Join(rows, "\n");
+}
+
+// ---------------------------------------------------------------------------
+// SpreadsheetML styles: fonts, fills, cellXfs, number formats and rich writer
+// ---------------------------------------------------------------------------
+
+pub class FontInfo {
+    Name: string;
+    Size: float64;
+    Bold: bool;
+    Italic: bool;
+    Color: string;
+}
+
+pub class FillInfo {
+    Pattern: string;
+    FgColor: string;
+    BgColor: string;
+}
+
+pub class XfStyle {
+    Index: int32;
+    NumFmtId: int32;
+    NumFmt: string;
+    FontId: int32;
+    FillId: int32;
+    BorderId: int32;
+    Horizontal: string;
+    Vertical: string;
+    WrapText: bool;
+    Bold: bool;
+    FontSize: float64;
+    FontName: string;
+    FontColor: string;
+    FillPattern: string;
+    FillColor: string;
+}
+
+pub class Styles {
+    Ok: bool;
+    Error: string;
+    Fonts: List<FontInfo>;
+    Fills: List<FillInfo>;
+    Xfs: List<XfStyle>;
+}
+
+pub fn BuiltinNumFmt(id: int32) -> string {
+    if (id == 0) { return "General"; }
+    if (id == 1) { return "0"; }
+    if (id == 2) { return "0.00"; }
+    if (id == 3) { return "#,##0"; }
+    if (id == 4) { return "#,##0.00"; }
+    if (id == 9) { return "0%"; }
+    if (id == 10) { return "0.00%"; }
+    if (id == 11) { return "0.00E+00"; }
+    if (id == 14) { return "mm-dd-yy"; }
+    if (id == 22) { return "m/d/yy h:mm"; }
+    if (id == 49) { return "@"; }
+    return "";
+}
+
+fn XmlBoolAttr(block: string, attr: string) -> bool {
+    let v: string = XmlAttr(block, attr);
+    return v == "1" || v == "true";
+}
+
+fn ParseFontBlock(block: string) -> FontInfo {
+    var nameTag: string = "";
+    let nStart: int32 = FindElementStart(block, "name", 0);
+    if (nStart >= 0) { let gt: int32 = FindFrom(block, ">", nStart); if (gt > nStart) { nameTag = block.Substr(nStart, gt - nStart + 1); } }
+    var sz: float64 = 11.0;
+    let szVal: string = XmlAttr(block, "sz");
+    // sz can be nested <sz val="11"/>; parse from tag
+    let szStart: int32 = FindElementStart(block, "sz", 0);
+    var sizeText: string = "";
+    if (szStart >= 0) {
+        let gt: int32 = FindFrom(block, ">", szStart);
+        if (gt > szStart) { sizeText = XmlAttr(block.Substr(szStart, gt - szStart + 1), "val"); }
+    }
+    if (sizeText != "") { sz = sizeText.ToF64(); }
+    var color: string = "";
+    let cStart: int32 = FindElementStart(block, "color", 0);
+    if (cStart >= 0) {
+        let gt: int32 = FindFrom(block, ">", cStart);
+        if (gt > cStart) { color = XmlAttr(block.Substr(cStart, gt - cStart + 1), "rgb"); }
+    }
+    var fnName: string = "";
+    if (nameTag != "") {
+        let vs: int32 = FindFrom(nameTag, "val=\"", 0);
+        if (vs >= 0) {
+            let start: int32 = vs + 5;
+            let ve: int32 = FindFrom(nameTag, "\"", start);
+            if (ve > start) { fnName = nameTag.Substr(start, ve - start); }
+        }
+    }
+    let bStart: int32 = FindElementStart(block, "b", 0);
+    var bold: bool = false;
+    if (bStart >= 0) {
+        let gt: int32 = FindFrom(block, ">", bStart);
+        if (gt > bStart) { bold = XmlBoolAttr(block.Substr(bStart, gt - bStart + 1), "val"); if (XmlAttr(block.Substr(bStart, gt - bStart + 1), "val") == "") { bold = true; } }
+    }
+    let iStart: int32 = FindElementStart(block, "i", 0);
+    var italic: bool = false;
+    if (iStart >= 0) {
+        let gt: int32 = FindFrom(block, ">", iStart);
+        if (gt > iStart) { italic = XmlBoolAttr(block.Substr(iStart, gt - iStart + 1), "val"); if (XmlAttr(block.Substr(iStart, gt - iStart + 1), "val") == "") { italic = true; } }
+    }
+    return new FontInfo { Name: fnName, Size: sz, Bold: bold, Italic: italic, Color: color };
+}
+
+fn ParseFillBlock(block: string) -> FillInfo {
+    var pattern: string = "none";
+    var fg: string = "";
+    var bg: string = "";
+    let pStart: int32 = FindElementStart(block, "patternFill", 0);
+    if (pStart >= 0) {
+        let gt: int32 = FindFrom(block, ">", pStart);
+        if (gt > pStart) {
+            let tag: string = block.Substr(pStart, gt - pStart + 1);
+            pattern = XmlAttr(tag, "patternType");
+            if (pattern == "") { pattern = "none"; }
+        }
+        let fgStart: int32 = FindElementStart(block, "fgColor", pStart);
+        if (fgStart >= 0) { let g: int32 = FindFrom(block, ">", fgStart); if (g > fgStart) { fg = XmlAttr(block.Substr(fgStart, g - fgStart + 1), "rgb"); } }
+        let bgStart: int32 = FindElementStart(block, "bgColor", pStart);
+        if (bgStart >= 0) { let g: int32 = FindFrom(block, ">", bgStart); if (g > bgStart) { bg = XmlAttr(block.Substr(bgStart, g - bgStart + 1), "rgb"); } }
+    }
+    return new FillInfo { Pattern: pattern, FgColor: fg, BgColor: bg };
+}
+
+pub fn ParseStyles(hex: string) -> Styles {
+    let z: archive.Zip = archive.Parse(hex);
+    let fonts: List<FontInfo> = List.New();
+    let fills: List<FillInfo> = List.New();
+    let xfs: List<XfStyle> = List.New();
+    if (!z.Ok) { return new Styles { Ok: false, Error: z.Error, Fonts: fonts, Fills: fills, Xfs: xfs }; }
+    let stylesHex: string = archive.Find(z, "xl/styles.xml");
+    if (stylesHex == "") { return new Styles { Ok: true, Error: "", Fonts: fonts, Fills: fills, Xfs: xfs }; }
+    let xml: string = HexToStr(stylesHex);
+    // custom number formats
+    let customIds: List<int32> = List.New();
+    let customCodes: List<string> = List.New();
+    var cur: int32 = 0;
+    while (cur < xml.Len()) {
+        let ns: int32 = FindElementStart(xml, "numFmt", cur);
+        if (ns < 0) { break; }
+        let gt: int32 = FindFrom(xml, ">", ns);
+        if (gt < 0) { break; }
+        let tag: string = xml.Substr(ns, gt - ns + 1);
+        customIds.Push(ParseIntLoose(XmlAttr(tag, "numFmtId")));
+        customCodes.Push(UnescapeXml(XmlAttr(tag, "formatCode")));
+        cur = gt + 1;
+    }
+    // fonts
+    cur = 0;
+    let fontsStart: int32 = FindElementStart(xml, "fonts", 0);
+    let fillsStart: int32 = FindElementStart(xml, "fills", 0);
+    let xfsStart: int32 = FindElementStart(xml, "cellXfs", 0);
+    if (fontsStart >= 0) {
+        let fGt: int32 = FindFrom(xml, ">", fontsStart);
+        let fEnd: int32 = FindFrom(xml, "</fonts>", fGt);
+        cur = fGt + 1;
+        while (cur >= 0 && cur < fEnd) {
+            let fs: int32 = FindElementStart(xml, "font", cur);
+            if (fs < 0 || fs >= fEnd) { break; }
+            let g: int32 = FindFrom(xml, ">", fs);
+            if (g < 0) { break; }
+            if (xml.Substr(g - 1, 1) == "/") { fonts.Push(ParseFontBlock(xml.Substr(fs, g - fs + 1))); cur = g + 1; }
+            else {
+                let fe: int32 = FindFrom(xml, "</font>", g);
+                if (fe < 0 || fe > fEnd) { break; }
+                fonts.Push(ParseFontBlock(xml.Substr(fs, fe + 7 - fs)));
+                cur = fe + 7;
+            }
+        }
+    }
+    if (fillsStart >= 0) {
+        let fGt: int32 = FindFrom(xml, ">", fillsStart);
+        let fEnd: int32 = FindFrom(xml, "</fills>", fGt);
+        cur = fGt + 1;
+        while (cur >= 0 && cur < fEnd) {
+            let fs: int32 = FindElementStart(xml, "fill", cur);
+            if (fs < 0 || fs >= fEnd) { break; }
+            let g: int32 = FindFrom(xml, ">", fs);
+            if (g < 0) { break; }
+            if (xml.Substr(g - 1, 1) == "/") { fills.Push(ParseFillBlock(xml.Substr(fs, g - fs + 1))); cur = g + 1; }
+            else {
+                let fe: int32 = FindFrom(xml, "</fill>", g);
+                if (fe < 0 || fe > fEnd) { break; }
+                fills.Push(ParseFillBlock(xml.Substr(fs, fe + 7 - fs)));
+                cur = fe + 7;
+            }
+        }
+    }
+    if (xfsStart >= 0) {
+        let xGt: int32 = FindFrom(xml, ">", xfsStart);
+        let xEnd: int32 = FindFrom(xml, "</cellXfs>", xGt);
+        cur = xGt + 1;
+        while (cur >= 0 && cur < xEnd) {
+            let xs: int32 = FindElementStart(xml, "xf", cur);
+            if (xs < 0 || xs >= xEnd) { break; }
+            let g: int32 = FindFrom(xml, ">", xs);
+            if (g < 0) { break; }
+            var block: string = "";
+            var nextCur: int32 = g + 1;
+            if (xml.Substr(g - 1, 1) == "/") { block = xml.Substr(xs, g - xs + 1); }
+            else {
+                let xe: int32 = FindFrom(xml, "</xf>", g);
+                if (xe < 0 || xe > xEnd) { break; }
+                block = xml.Substr(xs, xe + 5 - xs);
+                nextCur = xe + 5;
+            }
+            let tagEnd: int32 = FindFrom(block, ">", 0);
+            let openTag: string = block.Substr(0, tagEnd + 1);
+            let numId: int32 = ParseIntLoose(XmlAttr(openTag, "numFmtId"));
+            let fontId: int32 = ParseIntLoose(XmlAttr(openTag, "fontId"));
+            let fillId: int32 = ParseIntLoose(XmlAttr(openTag, "fillId"));
+            let borderId: int32 = ParseIntLoose(XmlAttr(openTag, "borderId"));
+            var fmt: string = BuiltinNumFmt(numId);
+            var ni: int32 = 0;
+            while (ni < customIds.Len()) {
+                if (customIds.Get(ni) == numId) { fmt = customCodes.Get(ni); }
+                ni += 1;
+            }
+            var horizontal: string = "";
+            var vertical: string = "";
+            var wrap: bool = false;
+            let aStart: int32 = FindElementStart(block, "alignment", 0);
+            if (aStart >= 0) {
+                let ag: int32 = FindFrom(block, ">", aStart);
+                if (ag > aStart) {
+                    let at: string = block.Substr(aStart, ag - aStart + 1);
+                    horizontal = XmlAttr(at, "horizontal");
+                    vertical = XmlAttr(at, "vertical");
+                    wrap = XmlBoolAttr(at, "wrapText");
+                }
+            }
+            var bold: bool = false;
+            var fSize: float64 = 11.0;
+            var fName: string = "";
+            var fColor: string = "";
+            if (fontId >= 0 && fontId < fonts.Len()) {
+                let fi: FontInfo = fonts.Get(fontId);
+                bold = fi.Bold; fSize = fi.Size; fName = fi.Name; fColor = fi.Color;
+            }
+            var fPattern: string = "none";
+            var fFillColor: string = "";
+            if (fillId >= 0 && fillId < fills.Len()) {
+                let fl: FillInfo = fills.Get(fillId);
+                fPattern = fl.Pattern;
+                if (fl.FgColor != "") { fFillColor = fl.FgColor; } else { fFillColor = fl.BgColor; }
+            }
+            xfs.Push(new XfStyle { Index: xfs.Len(), NumFmtId: numId, NumFmt: fmt, FontId: fontId, FillId: fillId, BorderId: borderId, Horizontal: horizontal, Vertical: vertical, WrapText: wrap, Bold: bold, FontSize: fSize, FontName: fName, FontColor: fColor, FillPattern: fPattern, FillColor: fFillColor });
+            cur = nextCur;
+        }
+    }
+    return new Styles { Ok: true, Error: "", Fonts: fonts, Fills: fills, Xfs: xfs };
+}
+
+fn ZeroPad(n: int64, width: int32) -> string {
+    var s: string = IntStr(n as int32);
+    while (s.Len() < width) { s = "0" + s; }
+    return s;
+}
+
+fn FormatFixed(v: float64, decimals: int32, group: bool) -> string {
+    var factor: float64 = 1.0;
+    var d: int32 = 0;
+    while (d < decimals) { factor = factor * 10.0; d += 1; }
+    let scaled: int64 = Math.Round(v * factor) as int64;
+    var sign: string = "";
+    var absN: int64 = scaled;
+    if (scaled < 0) { sign = "-"; absN = -scaled; }
+    let factorInt: int64 = factor as int64;
+    let intPart: int64 = absN / factorInt;
+    let fracPart: int64 = absN % factorInt;
+    var intText: string = IntStr(intPart as int32);
+    if (group) {
+        var grouped: string = "";
+        var cnt: int32 = 0;
+        var i: int32 = intText.Len() - 1;
+        while (i >= 0) {
+            grouped = intText.Substr(i, 1) + grouped;
+            cnt += 1;
+            if (cnt % 3 == 0 && i > 0) { grouped = "," + grouped; }
+            i -= 1;
+        }
+        intText = grouped;
+    }
+    if (decimals <= 0) { return sign + intText; }
+    return sign + intText + "." + ZeroPad(fracPart, decimals);
+}
+
+// Format a cell using its style's number format (percent / fixed decimals / grouping).
+pub fn FormattedCell(wb: Workbook, styles: Styles, sheetName: string, ref: string) -> string {
+    let cell: Cell = CellAt(wb, sheetName, ref);
+    if (!cell.Ok) { return ""; }
+    var text: string = cell.Value;
+    if (cell.Formula != "") { text = EvaluateCell(wb, sheetName, ref); }
+    if (cell.Kind == "s" || cell.Kind == "str" || cell.Kind == "bool" || cell.Kind == "e") { return text; }
+    var fmt: string = "General";
+    if (styles.Ok && cell.Style >= 0 && cell.Style < styles.Xfs.Len()) { fmt = styles.Xfs.Get(cell.Style).NumFmt; }
+    if (fmt == "" || fmt == "General" || fmt == "@") { return text; }
+    let trimmed: string = text.Trim();
+    if (trimmed == "") { return text; }
+    let v: float64 = trimmed.ToF64();
+    let isPct: bool = fmt.Contains("%") || fmt.EndsWith("%");
+    var work: float64 = v;
+    if (isPct) { work = v * 100.0; }
+    let dot: int32 = fmt.IndexOf(".");
+    var decimals: int32 = 0;
+    if (dot >= 0) {
+        var k: int32 = dot + 1;
+        while (k < fmt.Len() && (fmt.Substr(k, 1) == "0" || fmt.Substr(k, 1) == "#")) { decimals += 1; k += 1; }
+    }
+    let group: bool = fmt.Contains("#,##0");
+    var out: string = FormatFixed(work, decimals, group);
+    if (isPct) { out += "%"; }
+    return out;
+}
+
+fn IsNumericCell(s: string) -> bool {
+    let t: string = s.Trim();
+    if (t == "") { return false; }
+    var i: int32 = 0;
+    var dots: int32 = 0;
+    if (t.Substr(0, 1) == "-") { i = 1; }
+    if (t.Substr(i, 1) == ".") { return false; }
+    if (i >= t.Len()) { return false; }
+    while (i < t.Len()) {
+        let ch: string = t.Substr(i, 1);
+        if (ch == ".") { dots += 1; if (dots > 1) { return false; } }
+        else if (ch < "0" || ch > "9") { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// XlsxRich writes a multi-sheet workbook from TSV matrices with a bold header row
+// style, frozen header pane, auto-filter, numeric cell typing and 2-decimal body style.
+pub fn XlsxRich(sheetNames: [string], tsvs: [string], headerRows: int32) -> string {
+    let z: archive.Zip = archive.NewZip();
+    let n: int32 = sheetNames.Len();
+    var sheetTags: string = "";
+    var wbRels: string = "";
+    var ctOverrides: string = "";
+    var i: int32 = 0;
+    while (i < n) {
+        let sid: string = IntStr(i + 1);
+        let lines: List<string> = SplitLines(tsvs.Get(i));
+        var rowsXml: string = "";
+        var maxCols: int32 = 0;
+        var r: int32 = 0;
+        while (r < lines.Len()) {
+            let cells: List<string> = SplitTabs(lines.Get(r));
+            if (cells.Len() > maxCols) { maxCols = cells.Len(); }
+            let isHeader: bool = r < headerRows;
+            var rowXml: string = "<row r=\"" + IntStr(r + 1) + "\">";
+            var c: int32 = 0;
+            while (c < cells.Len()) {
+                let ref: string = ColName(c) + IntStr(r + 1);
+                let cellText: string = cells.Get(c);
+                if (!isHeader && IsNumericCell(cellText)) {
+                    rowXml += "<c r=\"" + ref + "\" s=\"2\"><v>" + cellText.Trim() + "</v></c>";
+                } else if (isHeader) {
+                    rowXml += "<c r=\"" + ref + "\" s=\"1\" t=\"inlineStr\"><is><t>" + EscapeXml(cellText) + "</t></is></c>";
+                } else {
+                    rowXml += "<c r=\"" + ref + "\" t=\"inlineStr\"><is><t>" + EscapeXml(cellText) + "</t></is></c>";
+                }
+                c += 1;
+            }
+            rowXml += "</row>";
+            rowsXml += rowXml;
+            r += 1;
+        }
+        var views: string = "<sheetViews><sheetView workbookViewId=\"0\"/>";
+        if (headerRows > 0) {
+            views = "<sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"" + IntStr(headerRows) + "\" topLeftCell=\"A" + IntStr(headerRows + 1) + "\" activePane=\"bottomLeft\" state=\"frozen\"/></sheetView></sheetViews>";
+        } else {
+            views = "<sheetViews><sheetView workbookViewId=\"0\"/></sheetViews>";
+        }
+        var filterXml: string = "";
+        if (lines.Len() > 0 && maxCols > 0) {
+            let lastRef: string = ColName(maxCols - 1) + IntStr(lines.Len());
+            filterXml = "<autoFilter ref=\"A1:" + lastRef + "\"/>";
+        }
+        let sheet: string = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">" + views + "<sheetData>" + rowsXml + "</sheetData>" + filterXml + "</worksheet>";
+        archive.AddDeflated(z, "xl/worksheets/sheet" + sid + ".xml", StrToHex(sheet));
+        sheetTags += "<sheet name=\"" + EscapeXml(sheetNames.Get(i)) + "\" sheetId=\"" + sid + "\" r:id=\"rId" + sid + "\"/>";
+        wbRels += "<Relationship Id=\"rId" + sid + "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet" + sid + ".xml\"/>";
+        ctOverrides += "<Override PartName=\"/xl/worksheets/sheet" + sid + ".xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>";
+        i += 1;
+    }
+    wbRels += "<Relationship Id=\"rId" + IntStr(n + 1) + "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>";
+    let wb: string = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>" + sheetTags + "</sheets></workbook>";
+    let wbRelsXml: string = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" + wbRels + "</Relationships>";
+    let rootRels: string = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>";
+    let stylesXml: string = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><numFmts count=\"0\"/><fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"11\"/><color rgb=\"FFFFFFFF\"/><name val=\"Calibri\"/></font></fonts><fills count=\"3\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF1F4E78\"/><bgColor indexed=\"64\"/></patternFill></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"3\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf><xf numFmtId=\"4\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/></cellXfs></styleSheet>";
+    let ct: string = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>" + ctOverrides + "</Types>";
+    archive.AddDeflated(z, "[Content_Types].xml", StrToHex(ct));
+    archive.AddDeflated(z, "_rels/.rels", StrToHex(rootRels));
+    archive.AddDeflated(z, "xl/workbook.xml", StrToHex(wb));
+    archive.AddDeflated(z, "xl/_rels/workbook.xml.rels", StrToHex(wbRelsXml));
+    archive.AddDeflated(z, "xl/styles.xml", StrToHex(stylesXml));
+    return archive.Build(z);
 }

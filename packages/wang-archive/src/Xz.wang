@@ -1,0 +1,154 @@
+// Minimal conforming .xz stream container over LZMA2 uncompressed chunks.
+// Produces valid xz streams readable by liblzma/xz; decodes uncompressed LZMA2 chunks.
+
+import bytes;
+import crc;
+
+pub class XzResult {
+    Ok: bool;
+    Error: string;
+    DataHex: string;
+}
+
+fn CrcLe(hex: string) -> string {
+    return bytes.WriteU32LE(crc.Crc32(hex));
+}
+
+fn U16Be(v: int64) -> string {
+    return bytes.HexByte(v / 256) + bytes.HexByte(v % 256);
+}
+
+fn AppendZeroPad(hex: string, mod: int32) -> string {
+    let n: int32 = hex.Len() / 2;
+    let rem: int32 = n % mod;
+    if (rem == 0) { return hex; }
+    var out: string = hex;
+    var i: int32 = 0;
+    while (i < mod - rem) { out += "00"; i += 1; }
+    return out;
+}
+
+fn VliEncode(v: int64) -> string {
+    var out: string = "";
+    var x: int64 = v;
+    if (x < 0) { x = 0; }
+    while (x >= 128) {
+        out += bytes.HexByte(x % 128 + 128);
+        x = x / 128;
+    }
+    out += bytes.HexByte(x);
+    return out;
+}
+
+fn VliDecode(hex: string, pos: int32) -> int64 {
+    var result: int64 = 0;
+    var shift: int64 = 1;
+    var p: int32 = pos;
+    while (p < hex.Len() / 2) {
+        let b: int64 = bytes.ByteAt(hex, p as int64);
+        result += (b % 128) * shift;
+        if (b < 128) { return result; }
+        shift = shift * 128;
+        p += 1;
+    }
+    return result;
+}
+
+pub fn IsXz(hex: string) -> bool {
+    let h: string = hex.ToLower();
+    return h.Len() >= 24 && h.Substr(0, 12) == "fd377a585a00";
+}
+
+pub fn Compress(dataHex: string) -> string {
+    let data: string = dataHex.ToLower();
+    let totalBytes: int32 = data.Len() / 2;
+    if (totalBytes == 0) {
+        // stream header + empty index + footer
+        let sh: string = "fd377a585a00" + "0000" + CrcLe("0000");
+        let index: string = "00000000";
+        let icrc: string = CrcLe(index);
+        // backward size covers the full index field including CRC
+        let emptyBackward: int64 = index.Len() / 2 / 4 + 1 - 1;
+        let footerBody: string = bytes.WriteU32LE(emptyBackward) + "0000";
+        return sh + index + icrc + CrcLe(footerBody) + footerBody + "595a";
+    }
+    // stream header
+    var out: string = "fd377a585a00" + "0000" + CrcLe("0000");
+    // LZMA2 chunks (uncompressed) grouped by 65536 bytes
+    var compressed: string = "";
+    var offset: int32 = 0;
+    var first: bool = true;
+    while (offset < totalBytes) {
+        var chunkLen: int32 = totalBytes - offset;
+        if (chunkLen > 65536) { chunkLen = 65536; }
+        if (first) { compressed += "01"; first = false; } else { compressed += "02"; }
+        compressed += U16Be(chunkLen as int64 - 1);
+        compressed += bytes.SliceBytes(data, offset as int64, chunkLen as int64);
+        offset += chunkLen;
+    }
+    compressed += "00"; // LZMA2 end marker
+    let myBlockHeader: string = "0200210100000000";
+    let blockHeader: string = myBlockHeader + CrcLe(myBlockHeader);
+    let unpaddedBytes: int32 = 12 + compressed.Len() / 2;
+    var blockBody: string = blockHeader + compressed;
+    blockBody = AppendZeroPad(blockBody, 4);
+    out += blockBody;
+    // index
+    var indexRaw: string = "00" + VliEncode(1) + VliEncode(unpaddedBytes as int64) + VliEncode(totalBytes as int64);
+    indexRaw = AppendZeroPad(indexRaw, 4);
+    let indexCrc: string = CrcLe(indexRaw);
+    let backwardSize: int64 = (indexRaw.Len() / 2 + 4) / 4 - 1;
+    let footerBody: string = bytes.WriteU32LE(backwardSize) + "0000";
+    let footer: string = CrcLe(footerBody) + footerBody + "595a";
+    return out + indexRaw + indexCrc + footer;
+}
+
+pub fn Decompress(hex: string) -> XzResult {
+    let h: string = hex.ToLower();
+    if (!IsXz(h)) { return new XzResult { Ok: false, Error: "bad_magic", DataHex: "" }; }
+    let totalBytes: int32 = h.Len() / 2;
+    if (totalBytes < 24) { return new XzResult { Ok: false, Error: "truncated", DataHex: "" }; }
+    if (h.Substr(totalBytes * 2 - 4, 4) != "595a") { return new XzResult { Ok: false, Error: "bad_footer_magic", DataHex: "" }; }
+    var out: string = "";
+    var pos: int32 = 12;
+    let footerStart: int32 = totalBytes - 12;
+    while (pos < footerStart) {
+        let ind: int32 = bytes.ByteAt(h, pos as int64) as int32;
+        if (ind == 0) { break; } // index starts
+        let headerSize: int32 = (ind + 1) * 4;
+        if (pos + headerSize > footerStart) { return new XzResult { Ok: false, Error: "truncated_header", DataHex: "" }; }
+        let headerHex: string = bytes.SliceBytes(h, pos as int64, headerSize as int64);
+        let expectedCrc: string = CrcLe(headerHex.Substr(0, headerHex.Len() - 8));
+        if (headerHex.Substr(headerHex.Len() - 8, 8) != expectedCrc) { return new XzResult { Ok: false, Error: "header_crc_mismatch", DataHex: "" }; }
+        // single filter LZMA2: size byte, flags, 0x21, propsSize 1, props, padding
+        let flags: string = headerHex.Substr(2, 2);
+        if (flags != "00") { return new XzResult { Ok: false, Error: "unsupported_header_flags", DataHex: "" }; }
+        let filterId: string = headerHex.Substr(4, 2);
+        if (filterId != "21") { return new XzResult { Ok: false, Error: "unsupported_filter", DataHex: "" }; }
+        let propsSize: int32 = bytes.ByteAt(headerHex, 3) as int32;
+        if (propsSize != 1) { return new XzResult { Ok: false, Error: "unsupported_props", DataHex: "" }; }
+        let blockStart: int32 = pos;
+        pos = pos + headerSize;
+        // LZMA2 chunks
+        while (pos < footerStart) {
+            let ctrl: int32 = bytes.ByteAt(h, pos as int64) as int32;
+            if (ctrl == 0) { pos += 1; break; }
+            if (ctrl == 1 || ctrl == 2) {
+                if (pos + 3 > footerStart) { return new XzResult { Ok: false, Error: "truncated_chunk", DataHex: "" }; }
+                let chunkSize: int32 = bytes.ReadU16BE(h, (pos + 1) as int64) as int32 + 1;
+                if (pos + 3 + chunkSize > footerStart) { return new XzResult { Ok: false, Error: "truncated_chunk_data", DataHex: "" }; }
+                out += bytes.SliceBytes(h, (pos + 3) as int64, chunkSize as int64);
+                pos = pos + 3 + chunkSize;
+            } else if (ctrl >= 0x80) {
+                return new XzResult { Ok: false, Error: "compressed_lzma2_chunk_unsupported", DataHex: "" };
+            } else {
+                return new XzResult { Ok: false, Error: "bad_lzma2_control", DataHex: "" };
+            }
+        }
+        // block padding to 4-byte boundary (header already multiple of 4)
+        let used: int32 = pos - blockStart;
+        let rem: int32 = used % 4;
+        if (rem != 0) { pos = pos + (4 - rem); }
+    }
+    return new XzResult { Ok: true, Error: "", DataHex: out };
+}

@@ -9,8 +9,10 @@ Wang 的音视频基础库，依赖 `wang-bytes`。
 - `ResampleMono16(samples, fromRate, toRate)`
 - `ListBoxes(hex)` / `HasBoxType(hex, typeHex)`（ISO BMFF 顶层 box）
 - `MvhdDurationMs(hex)`（`moov/mvhd` v0/v1）
+- AAC：`ParseAdts(hex, bytePos)` / `AdtsFrames(hex)`（profile、采样率、声道、帧长、raw blocks、采样数）、`ParseAudioSpecificConfig(hex)`（对象类型、采样率、声道配置）、`AacSampleRate(index)`
+- H.264：`ParseAnnexB(hex)`（3/4 字节起始码、NAL 类型/ref-idc）、`ParseSps(payload)`（profile/level、宽高、色度、frame_mbs_only、VUI timing FPS）、`ParsePpsId`、`ParseAvcConfig`（avcC SPS/PPS/NAL 长度字段）、`AvccToAnnexB` / `AnnexBToAvcc`、`HasIdrFrame`
 
-边界：容器与 PCM 头层级，不解码码流。
+边界：容器/PCM 与 AAC/H.264 码流参数层（头部、参数集、帧/NAL 分帧、AVCC/Annex B 转换）。不包含 AAC MDCT/Huffman 频谱解码与 H.264 宏块/像素解码；样本重建使用 `wang-codec`/平台解码器。
 
 ## 测试
 ```bash
