@@ -18,6 +18,11 @@ BlackEngine 以纯源码 vendoring 方式接入 `github.com/neko233-com` 官方�
 | `packages/blackengine-dialog` | v0.1.0 `75ca135` | 引擎专属对话框运行时（打字机、自动推进、条件选项、历史回放、变量条件、事件队列） | 对话 UI/剧情交互；VM/native 5/5 + 资源/夹具 |
 | `packages/blackengine-story` | v0.1.0 `716398c` | 引擎专属剧情脚本运行时（Story233 风格 Markdown DSL、节点图、条件选项、命令分发、delay/video/background） | 剧情系统/过场编排；VM/native 4/4 + 资源/夹具 |
 | `packages/blackengine-drawcardbox` | v0.1.0 `c987e17` | 引擎专属抽卡盒子（加权卡池、单抽保底、十连保底、UP 50/50 歪了必中、重复转碎片、确定性 RNG、历史、JSON 配置） | 抽卡/招募/奖励展示；VM/native 4/4 + 资源/夹具 |
+| `packages/blackengine-loottable` | v0.1.0 `c349282` | 引擎专属掉落表（加权、确定性 RNG、数量区间、逐条目保底、保底次数、最少抽取次数、JSON 配置） | 怪物/宝箱掉落；VM/native 4/4 + 资源/夹具 |
+| `packages/blackengine-savesystem` | v0.1.0 `4f85dba` | 引擎专属存档槽系统（JSON 槽位、校验和、版本迁移链、自动存档轮换、槽位上限、JSON 配置） | 存档/云存档；VM/native 5/5 + 资源/夹具 |
+| `packages/blackengine-input` | v0.1.0 `4e3bf01` | 引擎专属输入动作系统（上下文栈、多键绑定、改键、输入缓冲、消费、轴辅助、事件日志、JSON 配置） | 玩家输入/改键/按键缓冲；VM/native 4/4 + 资源/夹具 |
+| `packages/blackengine-camera2d` | v0.1.0 `b63a326` | 引擎专属 2D 相机（整数像素、死区跟随、平滑、边界钳制、缩放、确定性震屏、坐标转换、JSON 配置） | 2D 跟随相机/震屏/缩放；VM/native 4/4 + 资源/夹具 |
+| `packages/blackengine-inventory` | v0.1.0 `5a4514c` | 引擎专属背包（物品定义、堆叠槽位、负重、锁定槽、容器转移、带回滚合成、事件日志、JSON 配置） | 背包/仓库/合成；VM/native 4/4 + 资源/夹具 |
 
 
 | `packages/wang-fixed` | v0.1.0 `e3b8e0e` | Q16.16 定点数学、Vec2、三角函数 | 确定性模拟基础库 |
@@ -186,7 +191,7 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 
 ## 2026-12-21 追加：BlackEngine-* 引擎专属玩法库（5 个）
 
-旧通用 `wang-fsm` / `wang-loot` / `wang-tween` / `wang-dialogue` 已从 BlackEngine vendoring 中移除（上游仓库保留），由面向游戏引擎性能与工作流设计的 `BlackEngine-*` 库替代并全部 vendoring 进 `packages/`。每个库包含双语 `README.md` + `README-CN.md` 切换、默认资源 `src/resources/`（`manifest.json` + 默认配置）、独立测试夹具 `tests/resources/`，资源校验复用 `wang-json`（`wjson`）：
+旧通用 `wang-fsm` / `wang-loot` / `wang-tween` / `wang-dialogue` 已从 BlackEngine vendoring 中移除（旧远端待组织管理员清理），由面向游戏引擎性能与工作流设计的 `BlackEngine-*` 库替代并全部 vendoring 进 `packages/`。每个库包含双语 `README.md` + `README-CN.md` 切换、默认资源 `src/resources/`（`manifest.json` + 默认配置）、独立测试夹具 `tests/resources/`，资源校验复用 `wang-json`（`wjson`）：
 
 | 库 | 仓库 | 核心测试 | 资源/夹具 |
 | --- | --- | --- | --- |
@@ -197,3 +202,18 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 | `BlackEngine-DrawCardBox` | https://github.com/neko233-com/BlackEngine-DrawCardBox | 4/4 | 1/1 + 1/1 |
 
 每个库的 VM + native 双模式测试全部通过（共 15 个测试文件、33 用例）。根 `tests/SharedLibraries.test.wang` 的 `new_gameplay_libraries_work_together` 与 `vendored_resources_and_fixtures_validate` 已切换到上述 5 个引擎库，覆盖运行时冒烟与默认/夹具资源校验；根测试 VM 9/9、native 9/9 通过。
+
+
+## 2026-12-21 追加：BlackEngine-* 引擎运行时库（5 个，第 2 批）
+
+面向游戏引擎运行时补齐掉落表、存档槽、输入、2D 相机与背包系统。每库均包含双语 `README.md` / `README-CN.md` 切换、默认资源 `src/resources/`、独立测试夹具 `tests/resources/`，资源校验复用 `wang-json`（`wjson`）；旧 `BlackEngine-Save`（文本存档格式）保留不动，新库命名为 `BlackEngine-SaveSystem` 以避免冲突。
+
+| 库 | 仓库 | 核心测试 | 资源/夹具 |
+| --- | --- | --- | --- |
+| `BlackEngine-LootTable` | https://github.com/neko233-com/BlackEngine-LootTable | 2/2 | 1/1 + 1/1 |
+| `BlackEngine-SaveSystem` | https://github.com/neko233-com/BlackEngine-SaveSystem | 3/3 | 1/1 + 1/1 |
+| `BlackEngine-Input` | https://github.com/neko233-com/BlackEngine-Input | 2/2 | 1/1 + 1/1 |
+| `BlackEngine-Camera2D` | https://github.com/neko233-com/BlackEngine-Camera2D | 2/2 | 1/1 + 1/1 |
+| `BlackEngine-Inventory` | https://github.com/neko233-com/BlackEngine-Inventory | 2/2 | 1/1 + 1/1 |
+
+每个库 VM + native 全部通过（共 15 个测试文件、26 用例）。根 `tests/SharedLibraries.test.wang` 新增 `engine_runtime_libraries_work_together` 并扩展 `vendored_resources_and_fixtures_validate`，根测试 VM 10/10、native 10/10 通过。

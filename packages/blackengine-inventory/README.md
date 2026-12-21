@@ -1,0 +1,63 @@
+# BlackEngine-Inventory
+
+**English** | [中文](README-CN.md)
+
+Engine inventory runtime for BlackEngine: item definitions, stacked slots, weight limits, locked slots, container transfers, crafting recipes with transactional rollback, JSON config.
+
+Part of the `BlackEngine-*` engine library family. Depends on `wang-json` (`wjson`) for JSON parsing and resource validation.
+
+## Features
+
+- Item definitions with `MaxStack`, `Weight`, `Tag` (`AddItemDef`)
+- Fixed-capacity containers with optional `MaxWeight` (0 = unlimited)
+- Stack merging and empty-slot fill on `AddItem`; partial add reports `no_space`
+- `RemoveItem`, `Count`, `AvailableCount`, `CanAdd`
+- Slots can be locked (`SetSlotLocked`): locked stacks are skipped by auto-add, auto-remove and moves
+- `MoveItem` across containers with capacity/weight checks
+- Recipes with `CanCraft` and transactional `Craft` (rolls back inputs if output cannot fit)
+- Event log (`DrainEvents`) and JSON config loader
+- Default resources under `src/resources/` and test fixtures under `tests/resources/`
+
+## Directory Layout
+
+```
+BlackEngine-Inventory/
+├── wang.toml
+├── LICENSE
+├── README.md
+├── README-CN.md
+├── src/
+│   ├── Lib.wang          # runtime API (entry)
+│   ├── Resources.wang    # manifest/config validators (wjson)
+│   └── resources/        # default resources shipped with the library
+│       ├── manifest.json
+│       └── default-*.json / default-*.md
+└── tests/
+    ├── <Suite>.test.wang
+    ├── Resources.test.wang
+    ├── Fixture.test.wang
+    └── resources/        # test-only fixtures (never shipped as defaults)
+```
+
+## API Overview
+
+- `New`, `AddItemDef`, `AddContainer`, `AddRecipe`, `FindItem`, `FindContainer`, `FindRecipe`
+- `AddItem`, `RemoveItem`, `Count`, `AvailableCount`, `CanAdd`, `TotalWeight`
+- `SetSlotLocked`, `MoveItem(fromId, slotIndex, toId, count)`
+- `CanCraft`, `Craft`
+- `DrainEvents`, `LoadConfig(store, json)`
+
+## Resources and Testing
+
+- Default resources: `src/resources/manifest.json`, `src/resources/default-inventory.json`; test fixture `tests/resources/sample-inventory.json`
+- Tests: Inventory.test.wang (2), Resources.test.wang (1), Fixture.test.wang (1)
+- Run from the library root:
+
+```bash
+wang test tests/<Suite>.test.wang
+wang test --native tests/<Suite>.test.wang
+```
+
+## License
+
+See `LICENSE`.

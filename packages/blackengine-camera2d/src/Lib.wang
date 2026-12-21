@@ -1,0 +1,214 @@
+// BlackEngine-Camera2D — deterministic integer-pixel 2D camera for BlackEngine.
+// Deadzone follow, exponential-like smoothing, bounds clamp, zoom, shake, world/screen conversion.
+import wjson;
+
+@Version("1")
+
+pub class Camera2D {
+    X: int64;
+    Y: int64;
+    TargetX: int64;
+    TargetY: int64;
+    DeadzoneW: int64;
+    DeadzoneH: int64;
+    ViewportW: int64;
+    ViewportH: int64;
+    Zoom: int32;
+    ZoomTarget: int32;
+    SmoothMs: int64;
+    HasBounds: bool;
+    BoundsMinX: int64;
+    BoundsMinY: int64;
+    BoundsMaxX: int64;
+    BoundsMaxY: int64;
+    ShakeAmp: int64;
+    ShakeDurationMs: int64;
+    ShakeRemainingMs: int64;
+    ShakePhase: int32;
+    ShakeOffsetX: int64;
+    ShakeOffsetY: int64;
+    LastError: string;
+}
+
+pub fn New(viewportW: int64, viewportH: int64) -> Camera2D {
+    return new Camera2D {
+        X: 0, Y: 0, TargetX: 0, TargetY: 0, DeadzoneW: 0, DeadzoneH: 0,
+        ViewportW: viewportW, ViewportH: viewportH, Zoom: 100, ZoomTarget: 100,
+        SmoothMs: 100, HasBounds: false, BoundsMinX: 0, BoundsMinY: 0, BoundsMaxX: 0, BoundsMaxY: 0,
+        ShakeAmp: 0, ShakeDurationMs: 0, ShakeRemainingMs: 0, ShakePhase: 0,
+        ShakeOffsetX: 0, ShakeOffsetY: 0, LastError: ""
+    };
+}
+
+pub fn SetPosition(c: Camera2D, x: int64, y: int64) {
+    c.X = x; c.Y = y; c.TargetX = x; c.TargetY = y; c.LastError = "";
+}
+
+pub fn SetTarget(c: Camera2D, x: int64, y: int64) {
+    c.TargetX = x; c.TargetY = y; c.LastError = "";
+}
+
+pub fn SetDeadzone(c: Camera2D, width: int64, height: int64) -> bool {
+    if (width < 0 || height < 0) { c.LastError = "bad_deadzone"; return false; }
+    c.DeadzoneW = width; c.DeadzoneH = height; c.LastError = "";
+    return true;
+}
+
+pub fn SetSmoothMs(c: Camera2D, ms: int64) -> bool {
+    if (ms < 0) { c.LastError = "bad_smooth"; return false; }
+    c.SmoothMs = ms; c.LastError = "";
+    return true;
+}
+
+pub fn SetViewport(c: Camera2D, width: int64, height: int64) -> bool {
+    if (width <= 0 || height <= 0) { c.LastError = "bad_viewport"; return false; }
+    c.ViewportW = width; c.ViewportH = height; c.LastError = "";
+    return true;
+}
+
+pub fn SetBounds(c: Camera2D, minX: int64, minY: int64, maxX: int64, maxY: int64) -> bool {
+    if (maxX < minX || maxY < minY) { c.LastError = "bad_bounds"; return false; }
+    c.HasBounds = true; c.BoundsMinX = minX; c.BoundsMinY = minY; c.BoundsMaxX = maxX; c.BoundsMaxY = maxY; c.LastError = "";
+    return true;
+}
+
+pub fn ClearBounds(c: Camera2D) { c.HasBounds = false; c.LastError = ""; }
+
+pub fn SetZoom(c: Camera2D, percent: int32) -> bool {
+    if (percent < 25 || percent > 800) { c.LastError = "bad_zoom"; return false; }
+    c.Zoom = percent; c.ZoomTarget = percent; c.LastError = "";
+    return true;
+}
+
+pub fn ZoomTo(c: Camera2D, percent: int32) -> bool {
+    if (percent < 25 || percent > 800) { c.LastError = "bad_zoom"; return false; }
+    c.ZoomTarget = percent; c.LastError = "";
+    return true;
+}
+
+pub fn Shake(c: Camera2D, amplitude: int64, durationMs: int64, phase: int32) -> bool {
+    if (amplitude < 0 || durationMs <= 0) { c.LastError = "bad_shake"; return false; }
+    c.ShakeAmp = amplitude; c.ShakeDurationMs = durationMs; c.ShakeRemainingMs = durationMs; c.ShakePhase = phase; c.LastError = "";
+    return true;
+}
+
+pub fn StopShake(c: Camera2D) {
+    c.ShakeAmp = 0; c.ShakeDurationMs = 0; c.ShakeRemainingMs = 0; c.ShakeOffsetX = 0; c.ShakeOffsetY = 0;
+}
+
+pub fn WorldWidth(c: Camera2D) -> int64 { return (c.ViewportW * 100) / (c.Zoom as int64); }
+pub fn WorldHeight(c: Camera2D) -> int64 { return (c.ViewportH * 100) / (c.Zoom as int64); }
+
+fn Clamp(v: int64, lo: int64, hi: int64) -> int64 {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+fn DesiredAxis(cur: int64, target: int64, dead: int64) -> int64 {
+    let half: int64 = dead / 2;
+    if (target > cur + half) { return target - half; }
+    if (target < cur - half) { return target + half; }
+    return cur;
+}
+
+fn ApplyBounds(cur: int64, viewSize: int64, minV: int64, maxV: int64) -> int64 {
+    let half: int64 = viewSize / 2;
+    let lo: int64 = minV + half;
+    let hi: int64 = maxV - half;
+    if (lo > hi) { return (minV + maxV) / 2; }
+    return Clamp(cur, lo, hi);
+}
+
+pub fn Update(c: Camera2D, dtMs: int64) {
+    c.LastError = "";
+    var dt: int64 = dtMs;
+    if (dt < 0) { dt = 0; }
+    var desiredX: int64 = DesiredAxis(c.X, c.TargetX, c.DeadzoneW);
+    var desiredY: int64 = DesiredAxis(c.Y, c.TargetY, c.DeadzoneH);
+    var alpha: int64 = 100;
+    if (c.SmoothMs > 0 && dt > 0) { alpha = (dt * 100) / (c.SmoothMs + dt); }
+    if (c.SmoothMs > 0 && dt == 0) { alpha = 0; }
+    c.X = c.X + ((desiredX - c.X) * alpha) / 100;
+    c.Y = c.Y + ((desiredY - c.Y) * alpha) / 100;
+    if (c.Zoom < c.ZoomTarget) {
+        c.Zoom = c.Zoom + (((c.ZoomTarget - c.Zoom) * (alpha as int32)) / 100);
+        if (c.Zoom < c.ZoomTarget && c.SmoothMs == 0) { c.Zoom = c.ZoomTarget; }
+    } else if (c.Zoom > c.ZoomTarget) {
+        c.Zoom = c.Zoom - (((c.Zoom - c.ZoomTarget) * (alpha as int32)) / 100);
+        if (c.Zoom > c.ZoomTarget && c.SmoothMs == 0) { c.Zoom = c.ZoomTarget; }
+    }
+    if (c.HasBounds) {
+        c.X = ApplyBounds(c.X, WorldWidth(c), c.BoundsMinX, c.BoundsMaxX);
+        c.Y = ApplyBounds(c.Y, WorldHeight(c), c.BoundsMinY, c.BoundsMaxY);
+    }
+    if (c.ShakeRemainingMs > 0) {
+        let elapsed: int64 = c.ShakeDurationMs - c.ShakeRemainingMs;
+        let amp: int64 = (c.ShakeAmp * c.ShakeRemainingMs) / c.ShakeDurationMs;
+        let tick: int64 = elapsed / 50;
+        let px: int64 = ((tick + (c.ShakePhase as int64)) % 3) - 1;
+        let py: int64 = ((tick * 2 + (c.ShakePhase as int64)) % 3) - 1;
+        c.ShakeOffsetX = amp * px / 2;
+        c.ShakeOffsetY = amp * py / 2;
+        c.ShakeRemainingMs -= dt;
+        if (c.ShakeRemainingMs <= 0) {
+            c.ShakeRemainingMs = 0;
+            c.ShakeOffsetX = 0;
+            c.ShakeOffsetY = 0;
+        }
+    }
+}
+
+pub fn ViewX(c: Camera2D) -> int64 { return c.X + c.ShakeOffsetX; }
+pub fn ViewY(c: Camera2D) -> int64 { return c.Y + c.ShakeOffsetY; }
+
+pub fn WorldToScreenX(c: Camera2D, worldX: int64) -> int64 {
+    return ((worldX - ViewX(c)) * (c.Zoom as int64)) / 100 + c.ViewportW / 2;
+}
+
+pub fn WorldToScreenY(c: Camera2D, worldY: int64) -> int64 {
+    return ((worldY - ViewY(c)) * (c.Zoom as int64)) / 100 + c.ViewportH / 2;
+}
+
+pub fn ScreenToWorldX(c: Camera2D, screenX: int64) -> int64 {
+    return ViewX(c) + ((screenX - c.ViewportW / 2) * 100) / (c.Zoom as int64);
+}
+
+pub fn ScreenToWorldY(c: Camera2D, screenY: int64) -> int64 {
+    return ViewY(c) + ((screenY - c.ViewportH / 2) * 100) / (c.Zoom as int64);
+}
+
+pub fn LoadConfig(c: Camera2D, json: string) -> bool {
+    c.LastError = "";
+    let d = wjson.Parse(json);
+    if (!d.Ok) { c.LastError = "invalid_json"; return false; }
+    if (wjson.KindOf(d.Root) != "object") { c.LastError = "not_object"; return false; }
+    if (wjson.HasKey(d.Root, "viewportW") || wjson.HasKey(d.Root, "viewportH")) {
+        let w: int64 = wjson.AsInt(wjson.Get(d.Root, "viewportW"));
+        let h: int64 = wjson.AsInt(wjson.Get(d.Root, "viewportH"));
+        if (!SetViewport(c, w, h)) { return false; }
+    }
+    if (wjson.HasKey(d.Root, "zoom")) {
+        let z: int32 = wjson.AsInt(wjson.Get(d.Root, "zoom")) as int32;
+        if (!SetZoom(c, z)) { return false; }
+    }
+    if (wjson.HasKey(d.Root, "deadzoneW") || wjson.HasKey(d.Root, "deadzoneH")) {
+        let dw: int64 = wjson.AsInt(wjson.Get(d.Root, "deadzoneW"));
+        let dh: int64 = wjson.AsInt(wjson.Get(d.Root, "deadzoneH"));
+        if (!SetDeadzone(c, dw, dh)) { return false; }
+    }
+    if (wjson.HasKey(d.Root, "smoothMs")) {
+        let sm: int64 = wjson.AsInt(wjson.Get(d.Root, "smoothMs"));
+        if (!SetSmoothMs(c, sm)) { return false; }
+    }
+    if (wjson.HasKey(d.Root, "x") || wjson.HasKey(d.Root, "y")) {
+        let x: int64 = wjson.AsInt(wjson.Get(d.Root, "x"));
+        let y: int64 = wjson.AsInt(wjson.Get(d.Root, "y"));
+        SetPosition(c, x, y);
+    }
+    let bounds = wjson.Get(d.Root, "bounds");
+    if (wjson.KindOf(bounds) == "object") {
+        if (!SetBounds(c, wjson.AsInt(wjson.Get(bounds, "minX")), wjson.AsInt(wjson.Get(bounds, "minY")), wjson.AsInt(wjson.Get(bounds, "maxX")), wjson.AsInt(wjson.Get(bounds, "maxY")))) { return false; }
+    }
+    return true;
+}

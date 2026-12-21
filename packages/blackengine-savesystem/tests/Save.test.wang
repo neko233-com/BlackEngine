@@ -1,0 +1,98 @@
+import "../src/Lib.wang" as sv;
+
+class AddFlag implements sv.Migrator {
+    Field: string;
+    fn Apply(fromVersion: int64, toVersion: int64, payload: string) -> string {
+        if (self.Field == "v2") { return r#"{"name":"old","v2":true}"#; }
+        return r#"{"name":"old","v2":true,"v3":1}"#;
+    }
+}
+
+@Test
+fn write_read_checksum_and_slots_full(){
+    let s = sv.New(1, 2, 0);
+    Assert(sv.WriteSlot(s, "slot1", r#"{"hp":10}"#)); Assert(sv.WriteSlot(s, "slot2", r#"{"hp":20}"#)); Assert(!sv.WriteSlot(s, "slot3", r#"{"hp":30}"#)); AssertEq(s.LastError, "slots_full"); AssertEq(sv.SlotCount(s), 2); Assert(sv.HasSlot(s, "slot1")); Assert(!sv.HasSlot(s, "x")); AssertEq(sv.ReadSlot(s, "slot1"), r#"{"hp":10}"#); Assert(sv.ReadSlot(s, "missing") == ""); AssertEq(s.LastError, "missing_slot"); Assert(!sv.WriteSlot(s, "", r#"{}"#)); Assert(!sv.WriteSlot(s, "bad", "not json")); AssertEq(s.LastError, "invalid_payload"); Assert(!sv.WriteSlot(s, "arr", "[]")); AssertEq(s.LastError, "invalid_payload"); let oldSeq = sv.FindSlot(s, "slot1").Sequence; Assert(sv.WriteSlot(s, "slot1", r#"{"hp":11}"#)); Assert(sv.FindSlot(s, "slot1").Sequence > oldSeq); Assert(sv.FindSlot(s, "slot1").Sequence == 3); Assert(sv.FindSlot(s, "slot1").Version == 1); AssertEq(sv.ReadSlot(s, "slot1"), r#"{"hp":11}"#); AssertEq(sv.SlotInfoAt(s, 0).Id, "slot1"); AssertEq(sv.SlotInfoAt(s, 9).Id, ""); sv.FindSlot(s, "slot1").Payload = r#"{"hp":99}"#; Assert(sv.ReadSlot(s, "slot1") == ""); AssertEq(s.LastError, "corrupt"); Assert(sv.DeleteSlot(s, "slot1")); Assert(!sv.DeleteSlot(s, "slot1")); AssertEq(s.LastError, "missing_slot"); AssertEq(sv.Checksum(r#"{}"#).Len(), 8); Assert(sv.Checksum("a") != sv.Checksum("b"));
+}
+
+@Test
+fn migrations_chain_and_errors(){
+    let s = sv.New(3, 4, 0);
+    Assert(sv.AddMigration(s, 1, 2, new AddFlag { Field: "v2" }));
+    Assert(sv.AddMigration(s, 2, 3, new AddFlag { Field: "v3" }));
+    Assert(!sv.AddMigration(s, 1, 2, new AddFlag { Field: "dup" }));
+    Assert(!sv.AddMigration(s, 3, 2, new AddFlag { Field: "bad" }));
+    let sl = sv.FindSlot(s, "x");
+    Assert(sv.WriteSlot(s, "old", r#"{"name":"old"}"#));
+    let s1 = sv.FindSlot(s, "old");
+    s1.Version = 1;
+    Assert(sv.MigrateSlot(s, "old"));
+    AssertEq(s1.Version, 3);
+    Assert(sv.ReadSlot(s, "old").Contains("\"v3\":1"));
+    Assert(!sv.MigrateSlot(s, "missing"));
+    AssertEq(s.LastError, "missing_slot");
+    let s2 = sv.New(3, 4, 0);
+    Assert(sv.WriteSlot(s2, "old", r#"{"name":"old"}"#));
+    sv.FindSlot(s2, "old").Version = 2;
+    Assert(!sv.MigrateSlot(s2, "old"));
+    AssertEq(s2.LastError, "no_migration");
+    let s3 = sv.New(1, 4, 0);
+    Assert(sv.WriteSlot(s3, "future", r#"{"name":"old"}"#));
+    sv.FindSlot(s3, "future").Version = 9;
+    Assert(!sv.MigrateSlot(s3, "future"));
+    AssertEq(s3.LastError, "future_version");
+    let s4 = sv.New(2, 4, 0);
+    Assert(sv.AddMigration(s4, 1, 2, new AddFlag { Field: "bad" }));
+    Assert(sv.WriteSlot(s4, "x", r#"{"a":1}"#));
+    sv.FindSlot(s4, "x").Version = 1;
+    sv.FindSlot(s4, "x").Payload = r#"{"a":1}"#;
+    sv.FindSlot(s4, "x").Checksum = sv.Checksum(r#"{"a":1}"#);
+    Assert(sv.MigrateSlot(s4, "x"));
+    sv.FindSlot(s4, "x").Payload = r#"{"tampered":1}"#;
+    Assert(!sv.MigrateSlot(s4, "x"));
+    AssertEq(s4.LastError, "corrupt");
+    let s5 = sv.New(2, 4, 0);
+    Assert(sv.AddMigration(s5, 1, 2, new BadMigrator {}));
+    Assert(sv.WriteSlot(s5, "x", r#"{"a":1}"#));
+    sv.FindSlot(s5, "x").Version = 1;
+    sv.FindSlot(s5, "x").Checksum = sv.Checksum(r#"{"a":1}"#);
+    Assert(!sv.MigrateSlot(s5, "x"));
+    AssertEq(s5.LastError, "migration_failed");
+}
+
+class BadMigrator implements sv.Migrator {
+    fn Apply(fromVersion: int64, toVersion: int64, payload: string) -> string { return "not-json"; }
+}
+
+@Test
+fn autosave_rotation_and_config(){
+    let s = sv.New(1, 0, 2);
+    let id1 = sv.SaveAuto(s, r#"{"n":1}"#);
+    let id2 = sv.SaveAuto(s, r#"{"n":2}"#);
+    let id3 = sv.SaveAuto(s, r#"{"n":3}"#);
+    AssertEq(id1, "auto:0");
+    AssertEq(id2, "auto:1");
+    AssertEq(id3, "auto:0");
+    AssertEq(sv.SlotCount(s), 2);
+    AssertEq(sv.ReadSlot(s, "auto:0"), r#"{"n":3}"#);
+    AssertEq(sv.ReadSlot(s, "auto:1"), r#"{"n":2}"#);
+    let noAuto = sv.New(1, 4, 0);
+    AssertEq(sv.SaveAuto(noAuto, r#"{"a":1}"#), "");
+    AssertEq(noAuto.LastError, "no_auto_slots");
+    let c = sv.New(0, 0, 0);
+    Assert(sv.LoadConfig(c, r#"{"currentVersion":2,"maxSlots":5,"autoSlots":2}"#));
+    AssertEq(c.CurrentVersion, 2);
+    AssertEq(c.MaxSlots, 5);
+    AssertEq(c.AutoSlots, 2);
+    Assert(!sv.LoadConfig(c, r#"{bad"#));
+    AssertEq(c.LastError, "invalid_json");
+    Assert(!sv.LoadConfig(c, "[]"));
+    AssertEq(c.LastError, "not_object");
+    Assert(!sv.LoadConfig(c, r#"{}"#));
+    AssertEq(c.LastError, "missing_current_version");
+    Assert(!sv.LoadConfig(c, r#"{"currentVersion":-1}"#));
+    AssertEq(c.LastError, "bad_current_version");
+    Assert(!sv.LoadConfig(c, r#"{"currentVersion":1,"maxSlots":-1,"autoSlots":0}"#));
+    AssertEq(c.LastError, "bad_max_slots");
+    Assert(!sv.LoadConfig(c, r#"{"currentVersion":1,"maxSlots":1,"autoSlots":-2}"#));
+    AssertEq(c.LastError, "bad_auto_slots");
+}
