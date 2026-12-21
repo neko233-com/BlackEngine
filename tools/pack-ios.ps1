@@ -142,6 +142,8 @@ try {
     Copy-Item -LiteralPath "$PSScriptRoot/ios/WangEmbed.h" -Destination $player
     Copy-Item -LiteralPath $embedLib -Destination "$player/libwang_embed.a"
     & $wang build-lib "$Project/src/gameplay.wang" --format 1 --target ios -o "$player/gameplay.wanglib" | Out-Null
+    $modules = & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform ios -OutDir $player | ConvertFrom-Json
+    if (!$modules.activated -and $modules.reason -ceq "disabled") { throw "iOS platform module is disabled in blackengine.project.json" }
     if (Test-Path -LiteralPath "$Project/assets/hd/mini/manifest.json" -PathType Leaf) {
         Copy-Item -LiteralPath "$Project/assets/hd/mini" -Destination "$player/hd" -Recurse
     }

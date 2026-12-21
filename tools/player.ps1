@@ -383,6 +383,7 @@ try {
             }
         }
         'android' {
+            & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform android -Materialize | Out-Null
             & "$PSScriptRoot/pack-apk.wang.ps1" -Entry $entry -OutDir $dest -Keystore $Keystore -KeyAlias $KeyAlias -AppBundle:$AppBundle -Bundletool $Bundletool @feed @asset @androidIdentity
             if ($VerifyInstall) {
                 # A scene with no spin targets (or a stationary initial row)
