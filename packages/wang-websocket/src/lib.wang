@@ -1,0 +1,131 @@
+// wang-websocket — RFC 6455 handshake accept key + frame encode/decode (hex payloads).
+
+import baseenc;
+
+pub class Frame {
+    Ok: bool;
+    Fin: bool;
+    Opcode: int64;
+    Masked: bool;
+    PayloadHex: string;
+    Consumed: int64;
+    Error: string;
+}
+
+fn HexVal(c: string) -> int64 {
+    if (c >= "0" && c <= "9") { return c.ToI64(); }
+    if (c == "a") { return 10; } if (c == "b") { return 11; }
+    if (c == "c") { return 12; } if (c == "d") { return 13; }
+    if (c == "e") { return 14; } if (c == "f") { return 15; }
+    if (c == "A") { return 10; } if (c == "B") { return 11; }
+    if (c == "C") { return 12; } if (c == "D") { return 13; }
+    if (c == "E") { return 14; } if (c == "F") { return 15; }
+    return 0;
+}
+
+fn ByteHex(v: int64) -> string {
+    let digits: string = "0123456789abcdef";
+    return digits.Substr(((v / 16) % 16) as int32, 1) + digits.Substr((v % 16) as int32, 1);
+}
+
+fn XorByte(a: int64, b: int64) -> int64 {
+    var aa: int64 = a;
+    var bb: int64 = b;
+    var x: int64 = 0;
+    var bit: int64 = 1;
+    var i: int64 = 0;
+    while (i < 8) {
+        if (aa % 2 != bb % 2) { x += bit; }
+        aa = aa / 2; bb = bb / 2; bit *= 2; i += 1;
+    }
+    return x;
+}
+
+fn XorHex(payloadHex: string, maskHex: string) -> string {
+    var out: string = "";
+    var i: int64 = 0;
+    let n: int64 = payloadHex.Len() / 2;
+    while (i < n) {
+        let p: int64 = HexVal(payloadHex.Substr((i * 2) as int32, 1)) * 16 + HexVal(payloadHex.Substr((i * 2 + 1) as int32, 1));
+        let k: int64 = i % 4;
+        let m: int64 = HexVal(maskHex.Substr((k * 2) as int32, 1)) * 16 + HexVal(maskHex.Substr((k * 2 + 1) as int32, 1));
+        out += ByteHex(XorByte(p, m));
+        i += 1;
+    }
+    return out;
+}
+
+// RFC 6455 §1.3 example key -> accept token.
+pub fn AcceptKey(clientKey: string) -> string {
+    let combined: string = clientKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let rawHex: string = Crypto.Sha1(combined);
+    return baseenc.base64(true).encode(Crypto.HexDecodeBytes(rawHex));
+}
+
+pub fn EncodeFrame(opcode: int64, payloadHex: string, masked: bool, maskHex: string) -> string {
+    var out: string = ByteHex(128 + opcode);
+    let len: int64 = payloadHex.Len() / 2;
+    var maskBit: int64 = 0;
+    if (masked) { maskBit = 128; }
+    if (len < 126) { out += ByteHex(maskBit + len); }
+    else if (len <= 65535) {
+        out += ByteHex(maskBit + 126); out += ByteHex((len / 256) % 256) + ByteHex(len % 256);
+    } else {
+        out += ByteHex(maskBit + 127);
+        var shift: int64 = 4294967296;
+        var i: int64 = 0;
+        while (i < 8) {
+            out += ByteHex((len / shift) % 256);
+            shift = shift / 256;
+            i += 1;
+        }
+    }
+    if (masked) {
+        out += maskHex;
+        return out + XorHex(payloadHex, maskHex);
+    }
+    return out + payloadHex;
+}
+
+fn ReadByte(hex: string, pos: int64) -> int64 {
+    if (pos + 2 > hex.Len()) { return -1; }
+    return HexVal(hex.Substr(pos as int32, 1)) * 16 + HexVal(hex.Substr((pos + 1) as int32, 1));
+}
+
+pub fn DecodeFrame(hex: string) -> Frame {
+    if (hex.Len() < 4) { return new Frame { Ok: false, Fin: false, Opcode: 0, Masked: false, PayloadHex: "", Consumed: 0, Error: "short_header" }; }
+    let b0: int64 = ReadByte(hex, 0);
+    let b1: int64 = ReadByte(hex, 2);
+    var pos: int64 = 4;
+    var len: int64 = b1 % 128;
+    if (len == 126) {
+        if (pos + 4 > hex.Len()) { return new Frame { Ok: false, Fin: false, Opcode: 0, Masked: false, PayloadHex: "", Consumed: 0, Error: "short_length" }; }
+        len = ReadByte(hex, pos) * 256 + ReadByte(hex, pos + 2);
+        pos += 4;
+    } else if (len == 127) {
+        if (pos + 16 > hex.Len()) { return new Frame { Ok: false, Fin: false, Opcode: 0, Masked: false, PayloadHex: "", Consumed: 0, Error: "short_length" }; }
+        var big: int64 = 0;
+        var i: int64 = 0;
+        while (i < 8) { big = big * 256 + ReadByte(hex, pos + i * 2); i += 1; }
+        len = big;
+        pos += 16;
+    }
+    let masked: bool = (b1 / 128) == 1;
+    var maskHex: string = "";
+    if (masked) {
+        if (pos + 8 > hex.Len()) { return new Frame { Ok: false, Fin: false, Opcode: 0, Masked: true, PayloadHex: "", Consumed: 0, Error: "short_mask" }; }
+        maskHex = hex.Substr(pos as int32, 8);
+        pos += 8;
+    }
+    if (pos + len * 2 > hex.Len()) { return new Frame { Ok: false, Fin: false, Opcode: 0, Masked: masked, PayloadHex: "", Consumed: 0, Error: "short_payload" }; }
+    var payload: string = hex.Substr(pos as int32, (len * 2) as int32);
+    if (masked) { payload = XorHex(payload, maskHex); }
+    return new Frame {
+        Ok: true, Fin: (b0 / 128) == 1, Opcode: b0 % 16, Masked: masked,
+        PayloadHex: payload, Consumed: pos + len * 2, Error: ""
+    };
+}
+
+pub fn PingFrame(payloadHex: string) -> string { return EncodeFrame(9, payloadHex, false, ""); }
+pub fn PongFrame(payloadHex: string) -> string { return EncodeFrame(10, payloadHex, false, ""); }
+pub fn CloseFrame() -> string { return EncodeFrame(8, "", false, ""); }

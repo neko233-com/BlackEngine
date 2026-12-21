@@ -28,6 +28,19 @@ BlackEngine 所有平台统一使用 **hybrid AOT + wanglib 解释**：宿主/�
 - **模块声明**：8 个平台模块的 `capabilities` 均包含 `touch-framework`；iOS 另声明 `touch`。
 - **测试**：`wang test packages/touch-framework/tests/TouchFramework.test.wang` 与 `wang test --native ...` 为 8/8 通过；`tests/TouchFrameworkPackage.test.wang` 验证引擎内集成与平台模块激活兼容。
 
+## 共享基础库（SharedCore）
+
+8 个平台模块统一通过 `packages/shared-core`（独立仓 `neko233-com/BlackEngine-SharedCore`，纯 Wang）共享确定性基础能力：
+
+- `Math`：`Clamp`、`LerpInt`、`Approach`、`WrapInt`
+- `Rng`：Park-Miller 确定性随机，支持 `StateOf`/`RestoreRng` 回放恢复
+- `Clock`：固定步长累加、`MaxSteps` 死亡螺旋保护、`DroppedMs`、`AlphaPermille`
+- `InputMap`：跨触摸/键盘/手柄后端的 `Pressed`/`Held`/`Released` 边沿状态
+- `EventBus`：按主题订阅的确定性 FIFO 队列
+- `SaveEnvelope`：`BESC1|version|len|sha256|payload` 版本化校验信封
+
+所有 `platforms/*/module.json` 的 `capabilities` 均包含 `shared-core`，技能默认引用；官方 19 个纯 Wang 基础库也统一 vendoring 在 `packages/`，平台宿主不重复实现。集成测试：`tests/SharedLibraries.test.wang`（VM/native 3/3）。
+
 ## 项目开关与技能覆盖
 
 `blackengine.project.json`：

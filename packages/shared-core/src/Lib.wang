@@ -1,0 +1,299 @@
+// BlackEngine SharedCore — deterministic, dependency-free foundation shared by
+// the engine, every platform module and all gameplay demos.
+// Pure integer math: no wall clock, no threads, no hidden state.
+@Version("1")
+
+pub let ENVELOPE_MAGIC: string = "BESC1";
+
+// ---------------- Math ----------------
+
+pub fn Clamp(v: int64, lo: int64, hi: int64) -> int64 {
+    if (lo > hi) { return v; }
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+pub fn LerpInt(a: int64, b: int64, t: int64, denom: int64) -> int64 {
+    if (denom <= 0) { return a; }
+    let tt: int64 = Clamp(t, 0, denom);
+    return a + ((b - a) * tt) / denom;
+}
+
+pub fn Approach(cur: int64, target: int64, maxStep: int64) -> int64 {
+    var step: int64 = maxStep;
+    if (step < 0) { step = -step; }
+    if (cur < target) {
+        let next: int64 = cur + step;
+        if (next > target) { return target; }
+        return next;
+    }
+    if (cur > target) {
+        let next: int64 = cur - step;
+        if (next < target) { return target; }
+        return next;
+    }
+    return cur;
+}
+
+pub fn WrapInt(v: int64, lo: int64, hi: int64) -> int64 {
+    if (hi < lo) { return v; }
+    let span: int64 = hi - lo + 1;
+    var x: int64 = v - lo;
+    while (x < 0) { x += span; }
+    while (x >= span) { x -= span; }
+    return lo + x;
+}
+
+// ---------------- Deterministic RNG (Park-Miller, no overflow) ----------------
+
+pub class Rng {
+    State: int64;
+    Seed: int64;
+}
+
+pub fn NewRng(seed: int64) -> Rng {
+    var s: int64 = seed % 2147483647;
+    if (s <= 0) { s += 2147483646; }
+    return new Rng { State: s, Seed: seed };
+}
+
+pub fn NextInt(r: Rng, maxExclusive: int64) -> int64 {
+    if (maxExclusive <= 0) { return 0; }
+    r.State = (r.State * 48271) % 2147483647;
+    return (r.State - 1) % maxExclusive;
+}
+
+pub fn NextRange(r: Rng, minInclusive: int64, maxExclusive: int64) -> int64 {
+    if (maxExclusive <= minInclusive) { return minInclusive; }
+    return minInclusive + NextInt(r, maxExclusive - minInclusive);
+}
+
+pub fn NextPermille(r: Rng) -> int64 {
+    r.State = (r.State * 48271) % 2147483647;
+    return r.State % 1000;
+}
+
+pub fn StateOf(r: Rng) -> int64 { return r.State; }
+
+pub fn RestoreRng(seed: int64, state: int64) -> Rng {
+    var s: int64 = state % 2147483647;
+    if (s <= 0) { s = 1; }
+    return new Rng { State: s, Seed: seed };
+}
+
+// ---------------- Fixed-step clock ----------------
+
+pub class Clock {
+    TickMs: int64;
+    AccumulatorMs: int64;
+    Tick: int64;
+    MaxSteps: int32;
+    StepsLastAdvance: int32;
+    DroppedMs: int64;
+}
+
+pub fn NewClock(tickMs: int64, maxSteps: int32) -> Clock {
+    var ms: int64 = tickMs;
+    if (ms < 1) { ms = 1; }
+    var maxS: int32 = maxSteps;
+    if (maxS < 1) { maxS = 1; }
+    return new Clock { TickMs: ms, AccumulatorMs: 0, Tick: 0, MaxSteps: maxS, StepsLastAdvance: 0, DroppedMs: 0 };
+}
+
+pub fn AdvanceMs(c: Clock, deltaMs: int64) -> int32 {
+    var d: int64 = deltaMs;
+    if (d < 0) { d = 0; }
+    c.AccumulatorMs += d;
+    var steps: int32 = 0;
+    while (c.AccumulatorMs >= c.TickMs && steps < c.MaxSteps) {
+        c.AccumulatorMs -= c.TickMs;
+        c.Tick += 1;
+        steps += 1;
+    }
+    if (c.AccumulatorMs >= c.TickMs) {
+        // Spiral-of-death guard: drop whole ticks beyond the per-call budget.
+        let drop: int64 = (c.AccumulatorMs / c.TickMs) * c.TickMs;
+        c.DroppedMs += drop;
+        c.AccumulatorMs -= drop;
+    }
+    c.StepsLastAdvance = steps;
+    return steps;
+}
+
+pub fn AlphaPermille(c: Clock) -> int64 {
+    if (c.TickMs <= 0) { return 0; }
+    return (c.AccumulatorMs * 1000) / c.TickMs;
+}
+
+// ---------------- Input edge state ----------------
+
+pub class ActionState {
+    Pressed: bool;
+    Held: bool;
+    Released: bool;
+}
+
+pub class InputMap {
+    Actions: Map<string, ActionState>;
+}
+
+pub fn NewInputMap() -> InputMap {
+    return new InputMap { Actions: Map.New() };
+}
+
+fn EnsureAction(inp: InputMap, action: string) -> ActionState {
+    if (inp.Actions.Has(action)) {
+        let existing: ActionState = inp.Actions.Get(action);
+        return existing;
+    }
+    let st = new ActionState { Pressed: false, Held: false, Released: false };
+    inp.Actions.Set(action, st);
+    return st;
+}
+
+pub fn SetAction(inp: InputMap, action: string, down: bool) -> bool {
+    if (action == "") { return false; }
+    let st: ActionState = EnsureAction(inp, action);
+    if (down) {
+        if (!st.Held) { st.Pressed = true; st.Held = true; return true; }
+        return false;
+    }
+    if (st.Held) { st.Held = false; st.Released = true; return true; }
+    return false;
+}
+
+pub fn Pressed(inp: InputMap, action: string) -> bool {
+    if (!inp.Actions.Has(action)) { return false; }
+    let st: ActionState = inp.Actions.Get(action);
+    return st.Pressed;
+}
+
+pub fn Held(inp: InputMap, action: string) -> bool {
+    if (!inp.Actions.Has(action)) { return false; }
+    let st: ActionState = inp.Actions.Get(action);
+    return st.Held;
+}
+
+pub fn Released(inp: InputMap, action: string) -> bool {
+    if (!inp.Actions.Has(action)) { return false; }
+    let st: ActionState = inp.Actions.Get(action);
+    return st.Released;
+}
+
+pub fn EndInputFrame(inp: InputMap) {
+    let keys: [string] = inp.Actions.Keys();
+    var i: int32 = 0;
+    while (i < keys.Len()) {
+        let st: ActionState = inp.Actions.Get(keys[i]);
+        st.Pressed = false;
+        st.Released = false;
+        i += 1;
+    }
+}
+
+// ---------------- Event bus ----------------
+
+pub class Subscription {
+    Id: int64;
+    Topic: string;
+}
+
+pub class Event {
+    Topic: string;
+    Payload: string;
+}
+
+pub class EventBus {
+    Subs: List<Subscription>;
+    Queue: List<Event>;
+    NextId: int64;
+}
+
+pub fn NewEventBus() -> EventBus {
+    let subs: List<Subscription> = List.New();
+    let q: List<Event> = List.New();
+    return new EventBus { Subs: subs, Queue: q, NextId: 1 };
+}
+
+pub fn On(bus: EventBus, topic: string) -> int64 {
+    let id: int64 = bus.NextId;
+    bus.NextId += 1;
+    bus.Subs.Push(new Subscription { Id: id, Topic: topic });
+    return id;
+}
+
+pub fn Off(bus: EventBus, id: int64) -> bool {
+    var i: int32 = 0;
+    while (i < bus.Subs.Len()) {
+        if (bus.Subs.Get(i).Id == id) { bus.Subs.RemoveAt(i); return true; }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn SubscriberCount(bus: EventBus, topic: string) -> int32 {
+    var n: int32 = 0;
+    var i: int32 = 0;
+    while (i < bus.Subs.Len()) {
+        if (bus.Subs.Get(i).Topic == topic) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+pub fn Emit(bus: EventBus, topic: string, payload: string) -> bool {
+    if (topic == "") { return false; }
+    if (SubscriberCount(bus, topic) == 0) { return false; }
+    bus.Queue.Push(new Event { Topic: topic, Payload: payload });
+    return true;
+}
+
+pub fn PendingEvents(bus: EventBus) -> int32 { return bus.Queue.Len(); }
+
+pub fn Drain(bus: EventBus) -> List<Event> {
+    let out: List<Event> = List.New();
+    var i: int32 = 0;
+    while (i < bus.Queue.Len()) { out.Push(bus.Queue.Get(i)); i += 1; }
+    bus.Queue.Clear();
+    return out;
+}
+
+// ---------------- Versioned save envelope (text) ----------------
+
+// Format: BESC1|<version>|<payloadLen>|<sha256(payload)>|<payload>
+pub fn SealEnvelope(version: int32, payload: string) -> string {
+    let hash: string = Crypto.Sha256(payload);
+    return ENVELOPE_MAGIC + "|" + ToString(version) + "|" + ToString(payload.Len()) + "|" + hash + "|" + payload;
+}
+
+pub fn EnvelopeVersion(text: string) -> int32 {
+    let parts: [string] = text.Split("|");
+    if (parts.Len() < 5 || parts[0] != ENVELOPE_MAGIC) { return -1; }
+    return parts[1].ToI64() as int32;
+}
+
+pub fn VerifyEnvelope(text: string) -> bool {
+    let parts: [string] = text.Split("|");
+    if (parts.Len() < 5 || parts[0] != ENVELOPE_MAGIC) { return false; }
+    let declaredLen: int64 = parts[2].ToI64();
+    let declaredHash: string = parts[3];
+    var payload: string = parts[4];
+    if (parts.Len() > 5) {
+        var i: int32 = 5;
+        while (i < parts.Len()) { payload += "|" + parts[i]; i += 1; }
+    }
+    if (payload.Len() != declaredLen) { return false; }
+    return Crypto.Sha256(payload) == declaredHash;
+}
+
+pub fn EnvelopePayload(text: string) -> string {
+    let parts: [string] = text.Split("|");
+    if (parts.Len() < 5 || parts[0] != ENVELOPE_MAGIC) { return ""; }
+    var payload: string = parts[4];
+    if (parts.Len() > 5) {
+        var i: int32 = 5;
+        while (i < parts.Len()) { payload += "|" + parts[i]; i += 1; }
+    }
+    return payload;
+}
