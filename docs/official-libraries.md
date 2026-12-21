@@ -95,11 +95,18 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 
 | 库 | 分类 | 版本 / commit | 能力 |
 | --- | --- | --- | --- |
-| `packages/hrouter-wang` | 第三方 | v0.1.0 `d9cca87` | Gin 风格路由：`:param`、`*wildcard`、`Group`、中间件链、`Lookup`/`NoRoute` |
-| `packages/wang-grpc` | 二方 | v0.1.0 `79f6455` | gRPC 帧编解码、MethodPath、17 个状态码与重试/HTTP 映射（依赖 wang-bytes） |
-| `packages/wwise-wang` | 第三方 | v0.1.0 `9b94432` | WEM RIFF/RIFX 头解析、BNK 块枚举、FNV-1 32 位 short ID（依赖 wang-bytes） |
-| `packages/wang-office` | 二方 | v0.1.0 `a1093f7` | DOCX/XLSX/PPTX stored ZIP 生成与文本提取（依赖 wang-archive + wang-bytes；文本级，ASCII） |
-| `packages/wang-ocr` | 二方 | v0.1.0 `00c4d54` | 灰度、Otsu/Threshold、4 连通域外接框、阅读序排序（依赖 wang-bytes） |
-| `packages/wang-av` | 二方 | v0.1.0 `3f69ca3` | PCM16 WAV 编解码头、单声道重采样、MP4 box 枚举与 mvhd 时长（依赖 wang-bytes） |
+| `packages/hrouter-wang` | 第三方 | v0.2.0 `3d8942d` | Gin 风格路由：`:param`、`*wildcard`、`Group`、中间件链、`Lookup`/`NoRoute` |
+| `packages/wang-grpc` | 二方 | v0.2.0 `86161d2` | gRPC 帧编解码、MethodPath、17 个状态码与重试/HTTP 映射（依赖 wang-bytes） |
+| `packages/wwise-wang` | 第三方 | v0.2.0 `eb82b20` | WEM RIFF/RIFX 头解析、BNK 块枚举、FNV-1 32 位 short ID（依赖 wang-bytes） |
+| `packages/wang-office` | 二方 | v0.2.0 `aae28ea` | DOCX/XLSX/PPTX stored ZIP 生成与文本提取（依赖 wang-archive + wang-bytes；支持 UTF-8 文本） |
+| `packages/wang-ocr` | 二方 | v0.2.0 `967b8e3` | 灰度、Otsu/Threshold、4 连通域外接框、阅读序排序（依赖 wang-bytes） |
+| `packages/wang-av` | 二方 | v0.2.0 `95ce5a9` | PCM16 WAV 编解码头、单声道重采样、MP4 box 枚举与 mvhd 时长（依赖 wang-bytes） |
 
 命名约定：二方库统一 `wang-` 前缀；第三方库使用 `*-wang` 后缀（如 `hrouter-wang`、`wwise-wang`）。全部为纯 Wang、零 C 依赖，VM 与 native（Cranelift AOT）双模式通过。
+
+### 资源目录与验证约定（2026-12-21）
+
+- 每个库默认资源放 `src/resources/`：必带 `manifest.json`（`name`、`version`、`kind`、`entry`、`capabilities`），按需带默认配置/模板（如 `default-routes.txt`、`presets.json`、`template.txt`）。
+- 测试资源单独放 `tests/resources/`，与默认资源目录隔离；测试通过沙箱 `io.read_all` 读取并做真实解析/往返验证，不把测试夹具混进默认资源。
+- 每个库提供 `src/Resources.wang`：`ManifestJson`、`ValidateManifest` 及库专属校验（路由表、gRPC 帧、WEM/BNK、Office 文本往返、OCR 预设/图像尺寸、音视频格式识别）。
+- 上游 `tests/Resources.test.wang` 与 BlackEngine `tests/SharedLibraries.test.wang` 均覆盖资源清单与夹具验证（VM + native 7/7）。

@@ -14,3 +14,10 @@
 wang test tests/HRouter.test.wang
 wang test --native tests/HRouter.test.wang
 ```
+
+## 资源
+
+- `src/resources/`：`manifest.json`（库清单）与 `default-routes.txt`（默认 `METHOD PATTERN HANDLER` 路由表）
+- `tests/resources/`：测试资源，通过沙箱 `io.read_all` 加载
+- `src/Resources.wang`：`ManifestJson`、`ValidateManifest`、`RegisterRoutes(r, text)`、`ValidateRoutes(text)`
+- 资源验证用例：`tests/Resources.test.wang`

@@ -16,3 +16,8 @@ Scope: header/chunk parsing only; no Vorbis/ADPCM decoding or HIRC objects.
 wang test tests/Wwise.test.wang
 wang test --native tests/Wwise.test.wang
 ```
+
+## Resources
+
+- `src/resources/manifest.json`; `src/Resources.wang`: `ManifestJson`, `ValidateManifest`, `ValidateAsset(hex)`
+- `tests/resources/sample.wem.hex`, `sample.bnk.hex` loaded via `io.read_all`; covered by `tests/Resources.test.wang`

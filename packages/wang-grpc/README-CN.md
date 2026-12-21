@@ -14,3 +14,9 @@ Wang 的 gRPC 线协议辅助库，依赖 `wang-bytes`。
 wang test tests/Grpc.test.wang
 wang test --native tests/Grpc.test.wang
 ```
+
+## 资源
+
+- `src/resources/manifest.json`；`src/Resources.wang`：`ManifestJson`、`ValidateManifest`、`ValidateFrames(text)`
+- `tests/resources/frames.hex`：帧测试资源，通过 `io.read_all` 加载；`tests/Resources.test.wang` 校验清单与帧
+- 辅助：`ContentType()`、`TimeoutHeader(ms)`

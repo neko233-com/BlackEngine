@@ -16,3 +16,8 @@ Wang 的 Wwise 资源辅助库，依赖 `wang-bytes`，第三方库（`-wang` �
 wang test tests/Wwise.test.wang
 wang test --native tests/Wwise.test.wang
 ```
+
+## 资源
+
+- `src/resources/manifest.json`；`src/Resources.wang`：`ManifestJson`、`ValidateManifest`、`ValidateAsset(hex)`
+- `tests/resources/sample.wem.hex`、`sample.bnk.hex` 通过 `io.read_all` 加载，由 `tests/Resources.test.wang` 校验

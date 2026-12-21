@@ -10,10 +10,15 @@ Minimal OOXML writer/reader for DOCX, XLSX, PPTX, built on `wang-archive`.
 - `Pptx(slides)` / `PptxText(hex, slideCount)`
 - `EscapeXml` / `UnescapeXml`, `StrToHex` / `HexToStr`, `IntStr`
 
-Scope: stored-ZIP text-only packages; no styles/images/formulas; ASCII text only (no UTF-8 yet).
+Scope: stored-ZIP text-only packages with UTF-8 text; no styles/images/formulas or compressed ZIP reading.
 
 ## Test
 ```bash
 wang test tests/Office.test.wang
 wang test --native tests/Office.test.wang
 ```
+
+## Resources
+
+- `src/resources/manifest.json`, `template.txt`; `src/Resources.wang`: `ManifestJson`, `ValidateManifest`, `ValidateTextResource(text)`
+- `tests/resources/sample.txt` (UTF-8 Chinese), `sample.tsv`, `sample-slides.txt` loaded via `io.read_all`; covered by `tests/Resources.test.wang`

@@ -17,3 +17,8 @@ Scope: preprocessing/layout only; recognition is pluggable (no built-in model).
 wang test tests/Ocr.test.wang
 wang test --native tests/Ocr.test.wang
 ```
+
+## Resources
+
+- `src/resources/manifest.json`, `presets.json`; `src/Resources.wang`: `ManifestJson`, `ValidateManifest`, `ParsePresets(text)`, `ValidateImage(rgbHex, w, h)`
+- `tests/resources/glyph.rgb.hex` loaded via `io.read_all`; covered by `tests/Resources.test.wang`

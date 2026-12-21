@@ -17,3 +17,9 @@ Scope: container/PCM header level; no codec decoding.
 wang test tests/Av.test.wang
 wang test --native tests/Av.test.wang
 ```
+
+## Resources
+
+- `src/resources/manifest.json`; `src/Resources.wang`: `ManifestJson`, `ValidateManifest`, `DetectFormat(hex)`, `ValidateMedia(hex)`
+- `tests/resources/tone.wav.hex`, `clip.mp4.hex` loaded via `io.read_all`; covered by `tests/Resources.test.wang`
+- Additional API: `WavSamples16(hex)`, `ResampleList16(samples, fromRate, toRate)`
