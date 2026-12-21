@@ -6,11 +6,12 @@
 
 ## 能力
 - `Docx(text)` / `DocxText(hex)`
-- `Xlsx(tsv)` / `XlsxTsv(hex)`
+- `Xlsx(tsv)` / `XlsxTsv(hex)` / `XlsxFormulas(hex)`
 - `Pptx(slides)` / `PptxText(hex, slideCount)`
+- `MediaNames(hex)` / `ExtractMedia(hex, partName)`：枚举并提取 `word/media`、`xl/media`、`ppt/media` 内嵌二进制部件。
 - `EscapeXml` / `UnescapeXml`、`StrToHex` / `HexToStr`、`IntStr`
 
-边界：文本级 OOXML，支持 UTF-8 中文；生成侧使用 DEFLATE 压缩 ZIP parts，读取侧通过 `wang-archive`/`wang-deflate` 同时支持 stored 与 DEFLATE。暂无样式、图片、公式和完整 Office 对象模型。
+边界：文本、公式源码与媒体部件级 OOXML，支持 UTF-8 中文。`XlsxFormulas` 输出 `sheet!cell` 定位和公式文本，但不做公式计算；`ExtractMedia` 只返回媒体原始字节，不负责图片/音视频解码。生成侧使用 DEFLATE 压缩 ZIP parts，读取侧通过 `wang-archive`/`wang-deflate` 支持 stored、DEFLATE 与 ZIP64。样式、图表、数据透视表、公式求值、媒体编码和完整 Office 对象模型仍未实现。
 
 ## 测试
 ```bash

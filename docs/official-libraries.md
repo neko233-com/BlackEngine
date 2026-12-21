@@ -99,7 +99,7 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 | `packages/hrouter-wang` | 第三方 | v0.2.0 `3d8942d` | Gin 风格路由：`:param`、`*wildcard`、`Group`、中间件链、`Lookup`/`NoRoute` |
 | `packages/wang-grpc` | 二方 | v0.2.0 `86161d2` | gRPC 帧编解码、MethodPath、17 个状态码与重试/HTTP 映射（依赖 wang-bytes） |
 | `packages/wwise-wang` | 第三方 | v0.2.0 `eb82b20` | WEM RIFF/RIFX 头解析、BNK 块枚举、FNV-1 32 位 short ID（依赖 wang-bytes） |
-| `packages/wang-office` | 二方 | v0.4.1 `ecc0abd` | DOCX/XLSX/PPTX 文本提取与 DEFLATE 压缩 OOXML 生成（依赖 wang-archive ZIP64 + wang-bytes；支持 UTF-8 文本） |
+| `packages/wang-office` | 二方 | v0.5.0 `d6141b8` | DOCX/XLSX/PPTX 文本提取、XLSX 公式源码定位、OOXML 媒体提取与 DEFLATE/ZIP64 包生成 |
 | `packages/wang-ocr` | 二方 | v0.2.0 `967b8e3` | 灰度、Otsu/Threshold、4 连通域外接框、阅读序排序（依赖 wang-bytes） |
 | `packages/wang-av` | 二方 | v0.2.0 `95ce5a9` | PCM16 WAV 编解码头、单声道重采样、MP4 box 枚举与 mvhd 时长（依赖 wang-bytes） |
 
@@ -114,9 +114,9 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 
 ## 压缩与标准 OOXML（2026-12-21）
 
-当前版本：`wang-deflate` v0.2.0 `b67ec77`、`wang-archive` v0.4.0 `dc9882d`、`wang-office` v0.4.1 `ecc0abd`。
+当前版本：`wang-deflate` v0.2.0 `b67ec77`、`wang-archive` v0.4.0 `dc9882d`、`wang-office` v0.5.0 `d6141b8`。
 
 - `wang-deflate`：解压支持 stored/fixed-Huffman/dynamic-Huffman block、LZ77 重叠复制、zlib Adler-32、gzip CRC32/ISIZE 与可选 header 字段跳过；压缩使用确定性 greedy LZ77 + fixed-Huffman，并提供 zlib/gzip 打包。
 - `wang-archive`：EOCD/ZIP64 locator/ZIP64 EOCD + central directory extra 解析，支持 method 0/8 读取、CRC32 与长度校验；`AddStored`/`AddDeflated`/`Build` 支持 ZIP/ZIP64 写入与经典阈值自动升级；加密 ZIP 和未知压缩方法仍显式拒绝。
-- `wang-office`：可读取真实 DEFLATE 压缩 DOCX/XLSX/PPTX，生成器也改为写 DEFLATE parts；支持 UTF-8 文本往返。样式、图片、公式和完整 OOXML 对象模型仍未实现。
+- `wang-office`：可读取真实 DEFLATE 压缩 DOCX/XLSX/PPTX，生成器写 DEFLATE parts；支持 UTF-8 文本往返、XLSX `sheet!cell` 公式源码提取，以及 `word/xl/ppt/media` 二进制枚举/提取。公式求值、样式、图表、媒体编解码和完整 OOXML 对象模型仍未实现。
 - 压缩写出已用系统 `gzip -t`、`Compress::Zlib`、`unzip -t` 交叉验证；ZIP64 强制写出夹具也通过系统 `unzip -t` 与内容比对。三个库均带资源清单、`Resources.wang` 和独立测试夹具。

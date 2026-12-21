@@ -1,5 +1,5 @@
-// wang-office — minimal OOXML writer/reader for DOCX, XLSX, PPTX.
-// Outputs stored (uncompressed) ZIP packages in hex, built on wang-archive.
+// wang-office — text/formula/media-level OOXML writer/reader for DOCX, XLSX, PPTX.
+// Outputs DEFLATE-compressed ZIP packages in hex, built on wang-archive.
 
 import archive;
 
@@ -87,6 +87,44 @@ fn Join(items: List<string>, sep: string) -> string {
     return out;
 }
 
+fn FindElementStart(xml: string, tag: string, start: int32) -> int32 {
+    let needle: string = "<" + tag;
+    var search: int32 = start;
+    while (search <= xml.Len()) {
+        let a: int32 = FindFrom(xml, needle, search);
+        if (a < 0) { return -1; }
+        let after: int32 = a + needle.Len();
+        if (after >= xml.Len()) { return -1; }
+        let boundary: string = xml.Substr(after, 1);
+        if (boundary == " " || boundary == ">" || boundary == "\t" || boundary == "\n" || boundary == "\r") {
+            return a;
+        }
+        search = a + 1;
+    }
+    return -1;
+}
+
+fn XmlAttr(block: string, attr: string) -> string {
+    let needle: string = attr + "=\"";
+    let a: int32 = FindFrom(block, needle, 0);
+    if (a < 0) { return ""; }
+    let start: int32 = a + needle.Len();
+    let end: int32 = FindFrom(block, "\"", start);
+    if (end < 0) { return ""; }
+    return block.Substr(start, end - start);
+}
+
+fn IsMediaPartName(name: string) -> bool {
+    return name.StartsWith("word/media/") || name.StartsWith("xl/media/") || name.StartsWith("ppt/media/");
+}
+
+fn SheetLabel(name: string) -> string {
+    let prefix: string = "xl/worksheets/";
+    let suffix: string = ".xml";
+    if (!name.StartsWith(prefix) || !name.EndsWith(suffix)) { return name; }
+    return name.Substr(prefix.Len(), name.Len() - prefix.Len() - suffix.Len());
+}
+
 fn BaseContentTypes() -> string {
     return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>";
 }
@@ -166,6 +204,44 @@ pub fn XlsxTsv(hex: string) -> string {
     return Join(cells, "\t");
 }
 
+// XlsxFormulas returns one `sheet!cell<TAB>formula` line per <f> formula in every worksheet.
+// Shared formula master cells are included; cached values are intentionally not evaluated.
+pub fn XlsxFormulas(hex: string) -> string {
+    let z: archive.Zip = archive.Parse(hex);
+    let rows: List<string> = List.New();
+    var entryIndex: int32 = 0;
+    while (entryIndex < z.Entries.Len()) {
+        let entry = z.Entries.Get(entryIndex);
+        let name: string = entry.Name;
+        if (name.StartsWith("xl/worksheets/") && name.EndsWith(".xml")) {
+            let xml: string = HexToStr(entry.DataHex);
+            let sheet: string = SheetLabel(name);
+            var cursor: int32 = 0;
+            while (cursor < xml.Len()) {
+                let cellStart: int32 = FindElementStart(xml, "c", cursor);
+                if (cellStart < 0) { break; }
+                let cellClose: int32 = FindFrom(xml, "</c>", cellStart);
+                if (cellClose < 0) { break; }
+                let cellEnd: int32 = cellClose + 4;
+                let block: string = xml.Substr(cellStart, cellEnd - cellStart);
+                let formulaStart: int32 = FindElementStart(block, "f", 0);
+                if (formulaStart >= 0) {
+                    let formulaGt: int32 = FindFrom(block, ">", formulaStart);
+                    let formulaClose: int32 = FindFrom(block, "</f>", formulaGt);
+                    if (formulaGt >= 0 && formulaClose > formulaGt) {
+                        let reference: string = XmlAttr(block, "r");
+                        let formula: string = UnescapeXml(block.Substr(formulaGt + 1, formulaClose - formulaGt - 1));
+                        rows.Push(sheet + "!" + reference + "\t" + formula);
+                    }
+                }
+                cursor = cellEnd;
+            }
+        }
+        entryIndex += 1;
+    }
+    return Join(rows, "\n");
+}
+
 pub fn Pptx(slides: [string]) -> string {
     let z: archive.Zip = archive.NewZip();
     var sheetList: string = "";
@@ -206,6 +282,26 @@ pub fn PptxText(hex: string, slideCount: int32) -> string {
         i += 1;
     }
     return Join(out, "\n");
+}
+
+// MediaNames lists embedded binary media parts for DOCX/XLSX/PPTX, one ZIP path per line.
+pub fn MediaNames(hex: string) -> string {
+    let z: archive.Zip = archive.Parse(hex);
+    let names: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < z.Entries.Len()) {
+        let name: string = z.Entries.Get(i).Name;
+        if (IsMediaPartName(name) && z.Entries.Get(i).Size > 0) { names.Push(name); }
+        i += 1;
+    }
+    return Join(names, "\n");
+}
+
+// ExtractMedia returns raw bytes hex for an OOXML media part. Path traversal/non-media parts are rejected.
+pub fn ExtractMedia(hex: string, partName: string) -> string {
+    if (!IsMediaPartName(partName) || partName.Contains("..")) { return ""; }
+    let z: archive.Zip = archive.Parse(hex);
+    return archive.Find(z, partName);
 }
 
 pub fn StrToHex(s: string) -> string {
