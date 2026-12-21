@@ -6,6 +6,12 @@ Status labels are mandatory on every capability claim:
 `[implemented]` (runs on this machine, command in the report) · `[partial]` (runs with a named limit) ·
 `[planned]` (designed, absent) · `[blocked]` (implemented up to a missing Wang/OS capability — always name it).
 
+## [partial] HD 与分段离屏渲染
+
+- `src/render/DisplayProfile.wang` 的 `Resolve(name:string,width:int64,height:int64,scalePercent:int64,portrait:bool,postOn:bool)->Profile` 返回 ok、error、name、width、height、scalePercent、postOn、pixels、bandRows、rgbaBytes、pngBytes、bufferBytes。`PositiveNumber(text:string)->int64` 解析 1 至 4 位正整数，失败返回 -1。
+- `Pipeline.RenderBand(sc:scene.Scene,cam:scene.Camera,img:image.Image,stats:RenderStats,fullHeight:int64,offsetY:int64)->bool` 使用全幅透视，写入半开区间 `[offsetY,offsetY+img.h)`，无效区间或缓冲不足返回 false。原有整帧接口保持不变。
+- `DisplayCapture.Save(sc:scene.Scene,cam:scene.Camera,profile:display.Profile,path:string)->string` 写 RGBA8 PNG 并返回统计。主程序 demo 默认 hd，自定义宽高仅用于 pixel。macOS 已验 HD 和 4K，整帧后处理上限 2,073,600 像素。见[命令和预算](display-profile.md)。
+
 ## 编辑器分隔条按比例吸附
 
 - `editor/src/SplitSteps.wang` 的 `snap(first,total)`、`shifted(first,total,delta,enabled)` 和 `share(first,second)` 使用 int64 客户区像素，enabled 为 bool，返回 int64。share 对非正尺寸返回 -1。

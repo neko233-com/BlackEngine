@@ -1,0 +1,158 @@
+import "../src/render/DisplayProfile.wang" as display;
+import "../src/render/Pipeline.wang" as pipeline;
+import "../src/core/Bmath.wang" as bm;
+import "../src/core/Image.wang" as image;
+import "../src/core/Scene.wang" as scene;
+import png;
+import fs;
+
+@Version("1")
+
+@Test
+fn HdAndUhdCaptureBudgets() {
+    let hd = display.Resolve("HD", 0, 0, 100, false, false);
+    Assert(hd.ok);
+    AssertEq(hd.width, 1280);
+    AssertEq(hd.height, 720);
+    AssertEq(hd.bandRows, 128);
+    AssertEq(hd.pngBytes, 3691688);
+    AssertEq(hd.bufferBytes, hd.rgbaBytes + hd.pngBytes + 1280 * 128 * 32);
+    let uhd = display.Resolve("4K", 0, 0, 100, false, false);
+    Assert(uhd.ok);
+    AssertEq(uhd.name, "uhd");
+    AssertEq(uhd.width, 3840);
+    AssertEq(uhd.height, 2160);
+    AssertEq(uhd.pngBytes, 33220328);
+    AssertEq(uhd.pixels, 8294400);
+    Assert(uhd.bufferBytes < 83886080);
+    AssertEq(uhd.pngBytes, png.encoded_len_rgba8(3840,2160) as int64);
+}
+
+@Test
+fn PortraitAndScaledCanvas() {
+    let p = display.Resolve("hd", 0, 0, 300, true, false);
+    Assert(p.ok);
+    AssertEq(p.width, 2160);
+    AssertEq(p.height, 3840);
+    let art = display.Resolve("pixel", 320, 180, 400, false, false);
+    AssertEq(art.width, 1280);
+    AssertEq(art.height, 720);
+    let hd = display.Resolve("hd", 0, 0, 100, false, true);
+    Assert(hd.ok);
+    AssertEq(hd.bandRows, hd.height);
+    AssertEq(hd.bufferBytes, hd.rgbaBytes + hd.pngBytes + hd.pixels * 32 * 3);
+}
+
+@Test
+fn RejectBeforeAllocation() {
+    Assert(!display.Resolve("bogus", 0, 0, 100, false, false).ok);
+    Assert(!display.Resolve("pixel", 1280, 0, 100, false, false).ok);
+    Assert(!display.Resolve("pixel", 0, 0, 150, false, false).ok);
+    Assert(!display.Resolve("pixel", 9223372036854775807, 720, 100, false, false).ok);
+    Assert(!display.Resolve("hd", 1280, 720, 100, false, false).ok);
+    Assert(!display.Resolve("hd", 0, 0, 0, false, false).ok);
+    Assert(!display.Resolve("hd", 0, 0, 9223372036854775807, false, false).ok);
+    Assert(!display.Resolve("uhd", 0, 0, 100, false, true).ok);
+    AssertEq(display.PositiveNumber("3840"), 3840);
+    AssertEq(display.PositiveNumber("0"), -1);
+    AssertEq(display.PositiveNumber("-1"), -1);
+    AssertEq(display.PositiveNumber("720p"), -1);
+    AssertEq(display.PositiveNumber("9999999999999"), -1);
+}
+
+@Test
+fn RejectOutOfRangeBands() {
+    let sc = scene.SceneNew();
+    let cam = scene.CameraDefault();
+    let st = pipeline.RenderStatsNew();
+    let band = image.ImageNew(1280, 1);
+    Assert(!pipeline.RenderBand(sc, cam, band, st, 720, -1));
+    Assert(!pipeline.RenderBand(sc, cam, band, st, 720, 720));
+    Assert(!pipeline.RenderBand(sc, cam, band, st, 720, 9223372036854775807));
+    band.h = 128;
+    Assert(!pipeline.RenderBand(sc, cam, band, st, 720, 0));
+    AssertEq(st.triangles, 0);
+}
+
+// Explicit AOT-only proof entry. Kept out of @Test so the fast VM suite
+// never builds a full-size image or reads existing captures from disk.
+fn CompareHd(near: float64) {
+    let sc = scene.SceneNew();
+    sc.light.dir = bm.V3Norm(bm.V3(-0.4,-1.0,-0.3));
+    sc.light.casts_shadow = true;
+    let floor = scene.EntityNew(1, "floor", scene.MeshPlane(2), scene.MatSolid(image.PackRgb(148,157,169)));
+    floor.transform.scale = bm.V3(8.0, 8.0, 8.0);
+    scene.SceneAdd(sc, floor);
+    let cube = scene.EntityNew(2, "box", scene.MeshCube(), scene.MatSolid(image.PackRgb(219,100,44)));
+    cube.transform.position = bm.V3(0.0, 0.5, 0.0);
+    cube.transform.rotation = bm.V3(0.0, 0.4, 0.0);
+    scene.SceneAdd(sc, cube);
+    let cam = scene.CameraDefault();
+    cam.position = bm.V3(0.0, 2.1, 4.6);
+    cam.target = bm.V3(0.0, 0.5, 0.0);
+    cam.near = near;
+    let full = image.ImageNew(1280,720);
+    image.Clear(full, 96,130,168);
+    let baseline = pipeline.RenderStatsNew();
+    pipeline.RenderScene(sc,cam,full,baseline);
+    Assert(baseline.shadow_texels > 0 && baseline.pixels > 0);
+    let band = image.ImageNew(1280,128);
+    let stats = pipeline.RenderStatsNew();
+    var y: int64 = 0;
+    var hits: int64 = 0;
+    var colorDiff: int64 = 0;
+    var depthDiff: int64 = 0;
+    while (y < 720) {
+        if (720-y < 128) { band.h = 720-y; }
+        image.Clear(band,96,130,168);
+        Assert(pipeline.RenderBand(sc,cam,band,stats,720,y));
+        AssertEq(stats.shadow_texels,baseline.shadow_texels);
+        hits += stats.pixels;
+        var i: int32 = 0;
+        while (i < band.h*1280) {
+            let j = (y*1280) as int32 + i;
+            if (full.rgb.Get(j*3) != band.rgb.Get(i*3) ||
+                full.rgb.Get(j*3+1) != band.rgb.Get(i*3+1) ||
+                full.rgb.Get(j*3+2) != band.rgb.Get(i*3+2)) { colorDiff += 1; }
+            let delta = full.depth.Get(j) - band.depth.Get(i);
+            if (delta < -0.000000000001 || delta > 0.000000000001) { depthDiff += 1; }
+            i += 1;
+        }
+        y += band.h;
+    }
+    Io.Println("hd near={near} pixels=921600 rgb_mismatches={colorDiff} depth_over_1e-12={depthDiff} hits={hits}");
+    AssertEq(colorDiff, 0);
+    AssertEq(depthDiff, 0);
+    AssertEq(hits,baseline.pixels);
+}
+
+fn CheckPng(path: string, key: string) {
+    let p = display.Resolve(key,0,0,100,false,false);
+    let data = fs.read_byte_buf(path);
+    let info = png.inspect_rgba8_container(data,0,data.Len(),p.pngBytes as int32,p.pixels);
+    Assert(info.ok);
+    AssertEq(info.width as int64,p.width);
+    AssertEq(info.height as int64,p.height);
+    AssertEq(data.Len() as int64,p.pngBytes);
+    let decoded = png.decode_rgba8(data, 0, data.Len(), p.pngBytes as int32, p.rgbaBytes as int32);
+    Assert(decoded.ok);
+    AssertEq(decoded.data.Len() as int64, p.rgbaBytes);
+    var foreground: int64 = 0;
+    var i: int32 = 0;
+    while (i < decoded.data.Len()) {
+        if (decoded.data[i] != 96 || decoded.data[i+1] != 130 || decoded.data[i+2] != 168) {
+            foreground += 1;
+        }
+        AssertEq(decoded.data[i+3],255);
+        i += 4;
+    }
+    Assert(foreground > p.pixels / 4 && foreground < p.pixels);
+    Io.Println("png={key} size={info.width}x{info.height} bytes={data.Len()} crc=ok foreground={foreground}");
+}
+
+fn main() {
+    CompareHd(0.1);
+    CompareHd(4.6);
+    CheckPng("build/hd-display-check/hd/main.png", "hd");
+    CheckPng("build/hd-display-check/4k/main.png", "4k");
+}
