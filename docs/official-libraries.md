@@ -88,3 +88,18 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 - 顺带修复官方 `wang-crypto` 的 `RandomHex` 会带入 UUID 连字符的问题（上游 `c252e2b`，vendored 同步，测试改为逐字符校验仅含 hex）。
 
 
+
+## 网络、办公、OCR 与音视频扩展（2026-12-21）
+
+新增二方库 `wang-grpc`、`wang-office`、`wang-ocr`、`wang-av` 与第三方库 `hrouter-wang`、`wwise-wang`，均已 vendoring 到 `packages/`，并在 `tests/SharedLibraries.test.wang` 覆盖 VM + native 6/6。
+
+| 库 | 分类 | 版本 / commit | 能力 |
+| --- | --- | --- | --- |
+| `packages/hrouter-wang` | 第三方 | v0.1.0 `d9cca87` | Gin 风格路由：`:param`、`*wildcard`、`Group`、中间件链、`Lookup`/`NoRoute` |
+| `packages/wang-grpc` | 二方 | v0.1.0 `79f6455` | gRPC 帧编解码、MethodPath、17 个状态码与重试/HTTP 映射（依赖 wang-bytes） |
+| `packages/wwise-wang` | 第三方 | v0.1.0 `9b94432` | WEM RIFF/RIFX 头解析、BNK 块枚举、FNV-1 32 位 short ID（依赖 wang-bytes） |
+| `packages/wang-office` | 二方 | v0.1.0 `a1093f7` | DOCX/XLSX/PPTX stored ZIP 生成与文本提取（依赖 wang-archive + wang-bytes；文本级，ASCII） |
+| `packages/wang-ocr` | 二方 | v0.1.0 `00c4d54` | 灰度、Otsu/Threshold、4 连通域外接框、阅读序排序（依赖 wang-bytes） |
+| `packages/wang-av` | 二方 | v0.1.0 `3f69ca3` | PCM16 WAV 编解码头、单声道重采样、MP4 box 枚举与 mvhd 时长（依赖 wang-bytes） |
+
+命名约定：二方库统一 `wang-` 前缀；第三方库使用 `*-wang` 后缀（如 `hrouter-wang`、`wwise-wang`）。全部为纯 Wang、零 C 依赖，VM 与 native（Cranelift AOT）双模式通过。

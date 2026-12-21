@@ -1,0 +1,165 @@
+// wang-av — audio/video container primitives over hex byte windows, built on wang-bytes.
+// WAV: 16-bit PCM RIFF writer + header parser. MP4: ISO BMFF box listing + mvhd duration.
+
+import bytes;
+
+pub class WavInfo {
+    Ok: bool;
+    Channels: int32;
+    SampleRate: int32;
+    BitsPerSample: int32;
+    ByteRate: int32;
+    DataOffset: int32;
+    DataSize: int32;
+    Frames: int32;
+    DurationMs: int64;
+}
+
+pub class Box {
+    Type: string;
+    Offset: int32;
+    Size: int32;
+}
+
+// samples are interleaved signed 16-bit values.
+pub fn WavPcm16(samples: [int32], sampleRate: int32, channels: int32) -> string {
+    let dataBytes: int64 = samples.Len() as int64 * 2;
+    let align: int64 = channels as int64 * 2;
+    let byteRate: int64 = sampleRate as int64 * align;
+    let fmt: string = "666d7420" + bytes.WriteU32LE(16) + bytes.WriteU16LE(1) + bytes.WriteU16LE(channels as int64) + bytes.WriteU32LE(sampleRate as int64) + bytes.WriteU32LE(byteRate) + bytes.WriteU16LE(align) + bytes.WriteU16LE(16);
+    let data: string = "64617461" + bytes.WriteU32LE(dataBytes);
+    var pcm: string = "";
+    var i: int32 = 0;
+    while (i < samples.Len()) {
+        var v: int64 = samples.Get(i) as int64;
+        if (v < 0) { v = v + 65536; }
+        pcm += bytes.WriteU16LE(v);
+        i += 1;
+    }
+    let riffSize: int64 = 4 + fmt.Len() / 2 + data.Len() / 2 + dataBytes;
+    return "52494646" + bytes.WriteU32LE(riffSize) + "57415645" + fmt + data + pcm;
+}
+
+pub fn ParseWav(hex: string) -> WavInfo {
+    let total: int32 = hex.Len() / 2;
+    if (total < 12 || bytes.SliceBytes(hex, 0, 4) != "52494646" || bytes.SliceBytes(hex, 8, 4) != "57415645") {
+        return new WavInfo { Ok: false, Channels: 0, SampleRate: 0, BitsPerSample: 0, ByteRate: 0, DataOffset: 0, DataSize: 0, Frames: 0, DurationMs: 0 };
+    }
+    var ch: int32 = 0;
+    var rate: int32 = 0;
+    var bits: int32 = 0;
+    var byteRate: int32 = 0;
+    var dataOff: int32 = 0;
+    var dataSize: int32 = 0;
+    var pos: int32 = 12;
+    while (pos + 8 <= total) {
+        let cid: string = bytes.SliceBytes(hex, pos as int64, 4);
+        let csize: int32 = bytes.ReadU32LE(hex, (pos + 4) as int64) as int32;
+        let body: int32 = pos + 8;
+        if (body + csize > total) { break; }
+        if (cid == "666d7420" && csize >= 16) {
+            ch = bytes.ReadU16LE(hex, (body + 2) as int64) as int32;
+            rate = bytes.ReadU32LE(hex, (body + 4) as int64) as int32;
+            byteRate = bytes.ReadU32LE(hex, (body + 8) as int64) as int32;
+            bits = bytes.ReadU16LE(hex, (body + 14) as int64) as int32;
+        } else if (cid == "64617461") {
+            dataOff = body;
+            dataSize = csize;
+            break;
+        }
+        var step: int32 = csize;
+        if (step % 2 == 1) { step += 1; }
+        pos = body + step;
+    }
+    if (dataOff == 0 || rate <= 0 || ch <= 0) {
+        return new WavInfo { Ok: false, Channels: ch, SampleRate: rate, BitsPerSample: bits, ByteRate: byteRate, DataOffset: dataOff, DataSize: dataSize, Frames: 0, DurationMs: 0 };
+    }
+    let align: int32 = ch * (bits / 8);
+    var frames: int32 = 0;
+    if (align > 0) { frames = dataSize / align; }
+    var dur: int64 = 0;
+    if (byteRate > 0) { dur = dataSize as int64 * 1000 / byteRate as int64; }
+    return new WavInfo { Ok: true, Channels: ch, SampleRate: rate, BitsPerSample: bits, ByteRate: byteRate, DataOffset: dataOff, DataSize: dataSize, Frames: frames, DurationMs: dur };
+}
+
+// Simple linear resampling (mono, 16-bit signed samples) — adequate for previews.
+pub fn ResampleMono16(samples: [int32], fromRate: int32, toRate: int32) -> List<int32> {
+    let out: List<int32> = List.New();
+    if (fromRate <= 0 || toRate <= 0 || samples.Len() == 0) { return out; }
+    let n: int32 = samples.Len() as int32 * toRate / fromRate;
+    var i: int32 = 0;
+    while (i < n) {
+        let srcPos: int32 = i * fromRate / toRate;
+        if (srcPos >= samples.Len()) { break; }
+        out.Push(samples.Get(srcPos));
+        i += 1;
+    }
+    return out;
+}
+
+// List top-level ISO BMFF boxes: [size:4][type:4][payload...]; size==1 uses 64-bit largesize.
+pub fn ListBoxes(hex: string) -> List<Box> {
+    let out: List<Box> = List.New();
+    let total: int32 = hex.Len() / 2;
+    var pos: int32 = 0;
+    while (pos + 8 <= total) {
+        var size: int32 = bytes.ReadU32BE(hex, pos as int64) as int32;
+        let typ: string = bytes.SliceBytes(hex, (pos + 4) as int64, 4);
+        if (size == 1) {
+            if (pos + 16 > total) { break; }
+            size = bytes.ReadU32BE(hex, (pos + 12) as int64) as int32;
+        } else if (size == 0) {
+            size = total - pos;
+        }
+        if (size < 8 || pos + size > total) { break; }
+        out.Push(new Box { Type: typ, Offset: pos, Size: size });
+        pos += size;
+    }
+    return out;
+}
+
+pub fn HasBoxType(hex: string, typeHex: string) -> bool {
+    let bs: List<Box> = ListBoxes(hex);
+    var i: int32 = 0;
+    while (i < bs.Len()) {
+        if (bs.Get(i).Type == typeHex) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+// mvhd payload: version(1) flags(3) [v0: creation4 mod4 timescale4 duration4 | v1: ... timescale4 at +20 duration8 at +24]
+pub fn MvhdDurationMs(hex: string) -> int64 {
+    let bs: List<Box> = ListBoxes(hex);
+    var i: int32 = 0;
+    while (i < bs.Len()) {
+        if (bs.Get(i).Type == "6d6f6f76") { // "moov"
+            let moov: Box = bs.Get(i);
+            let sub: List<Box> = ListBoxes("00000000" + bytes.SliceBytes(hex, (moov.Offset + 8) as int64, (moov.Size - 8) as int64));
+            // ListBoxes offsets are relative to a fabricated prefix; scan raw instead.
+            var p: int32 = moov.Offset + 8;
+            let end: int32 = moov.Offset + moov.Size;
+            while (p + 8 <= end) {
+                let sz: int32 = bytes.ReadU32BE(hex, p as int64) as int32;
+                let tp: string = bytes.SliceBytes(hex, (p + 4) as int64, 4);
+                if (sz < 8 || p + sz > end) { break; }
+                if (tp == "6d766864") { // "mvhd"
+                    let body: int32 = p + 8;
+                    let version: int64 = bytes.ByteAt(hex, body as int64);
+                    if (version == 1) {
+                        let ts: int64 = bytes.ReadU32BE(hex, (body + 20) as int64);
+                        let dur: int64 = bytes.ReadU32BE(hex, (body + 24) as int64);
+                        if (ts > 0) { return dur * 1000 / ts; }
+                    } else {
+                        let ts: int64 = bytes.ReadU32BE(hex, (body + 12) as int64);
+                        let dur: int64 = bytes.ReadU32BE(hex, (body + 16) as int64);
+                        if (ts > 0) { return dur * 1000 / ts; }
+                    }
+                }
+                p += sz;
+            }
+        }
+        i += 1;
+    }
+    return 0;
+}

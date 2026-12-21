@@ -1,0 +1,168 @@
+// wwise-wang — Wwise asset helpers over hex byte windows, built on wang-bytes.
+// Parses WEM (RIFF/RIFX) wave headers, BNK chunk tables, and computes Wwise short IDs.
+
+import bytes;
+
+pub class WemInfo {
+    Ok: bool;
+    Error: string;
+    IsRifx: bool;
+    Format: int32;      // 0x0001 PCM, 0x0002 ADPCM, 0xFFFF Vorbis
+    Codec: string;      // "pcm" | "adpcm" | "vorbis" | "unknown"
+    Channels: int32;
+    SampleRate: int32;
+    ByteRate: int32;
+    BitsPerSample: int32;
+    BlockAlign: int32;
+    DataOffset: int32;
+    DataSize: int32;
+    DurationMs: int64;
+}
+
+pub class BnkChunk {
+    Id: string;
+    Offset: int32;
+    Size: int32;
+}
+
+fn U32(hex: string, pos: int32, le: bool) -> int64 {
+    if (le) { return bytes.ReadU32LE(hex, pos); }
+    return bytes.ReadU32BE(hex, pos);
+}
+
+fn U16(hex: string, pos: int32, le: bool) -> int64 {
+    if (le) { return bytes.ReadU16LE(hex, pos); }
+    return bytes.ReadU16BE(hex, pos);
+}
+
+pub fn CodecName(format: int32) -> string {
+    if (format == 1) { return "pcm"; }
+    if (format == 2) { return "adpcm"; }
+    if (format == 0xFFFF) { return "vorbis"; }
+    return "unknown";
+}
+
+pub fn ParseWemHeader(hex: string) -> WemInfo {
+    let total: int32 = (hex.Len() / 2) as int32;
+    if (total < 12) {
+        return new WemInfo { Ok: false, Error: "truncated", IsRifx: false, Format: 0, Codec: "unknown", Channels: 0, SampleRate: 0, ByteRate: 0, BitsPerSample: 0, BlockAlign: 0, DataOffset: 0, DataSize: 0, DurationMs: 0 };
+    }
+    let magic: string = bytes.SliceBytes(hex, 0, 4);
+    let isRifx: bool = magic == "52494658"; // "RIFX"
+    let isRiff: bool = magic == "52494646"; // "RIFF"
+    if (!isRiff && !isRifx) {
+        return new WemInfo { Ok: false, Error: "not_riff", IsRifx: false, Format: 0, Codec: "unknown", Channels: 0, SampleRate: 0, ByteRate: 0, BitsPerSample: 0, BlockAlign: 0, DataOffset: 0, DataSize: 0, DurationMs: 0 };
+    }
+    let le: bool = isRiff;
+    var format: int32 = 0;
+    var channels: int32 = 0;
+    var rate: int32 = 0;
+    var byteRate: int32 = 0;
+    var bits: int32 = 0;
+    var align: int32 = 0;
+    var dataOff: int32 = 0;
+    var dataSize: int32 = 0;
+    var pos: int32 = 12;
+    while (pos + 8 <= total) {
+        let cid: string = bytes.SliceBytes(hex, pos as int64, 4);
+        let csize: int32 = U32(hex, pos + 4, le) as int32;
+        let body: int32 = pos + 8;
+        if (body + csize > total) { break; }
+        if (cid == "666d7420") { // "fmt "
+            if (csize >= 16) {
+                format = U16(hex, body, le) as int32;
+                channels = U16(hex, body + 2, le) as int32;
+                rate = U32(hex, body + 4, le) as int32;
+                byteRate = U32(hex, body + 8, le) as int32;
+                align = U16(hex, body + 12, le) as int32;
+                bits = U16(hex, body + 14, le) as int32;
+            }
+        } else if (cid == "64617461") { // "data"
+            dataOff = body;
+            dataSize = csize;
+            break;
+        }
+        var step: int32 = csize;
+        if (step % 2 == 1) { step += 1; }
+        pos = body + step;
+    }
+    if (dataOff == 0 || rate <= 0) {
+        return new WemInfo { Ok: false, Error: "missing_data_or_fmt", IsRifx: isRifx, Format: format, Codec: CodecName(format), Channels: channels, SampleRate: rate, ByteRate: byteRate, BitsPerSample: bits, BlockAlign: align, DataOffset: dataOff, DataSize: dataSize, DurationMs: 0 };
+    }
+    var dur: int64 = 0;
+    if (byteRate > 0) { dur = dataSize as int64 * 1000 / byteRate as int64; }
+    return new WemInfo { Ok: true, Error: "", IsRifx: isRifx, Format: format, Codec: CodecName(format), Channels: channels, SampleRate: rate, ByteRate: byteRate, BitsPerSample: bits, BlockAlign: align, DataOffset: dataOff, DataSize: dataSize, DurationMs: dur };
+}
+
+pub fn IsBnk(hex: string) -> bool {
+    if (hex.Len() < 8) { return false; }
+    return bytes.SliceBytes(hex, 0, 4) == "424b4844"; // "BKHD"
+}
+
+pub fn ListBnkChunks(hex: string) -> List<BnkChunk> {
+    let out: List<BnkChunk> = List.New();
+    let total: int32 = (hex.Len() / 2) as int32;
+    var pos: int32 = 0;
+    while (pos + 8 <= total) {
+        let id: string = bytes.SliceBytes(hex, pos as int64, 4);
+        let size: int32 = bytes.ReadU32LE(hex, pos + 4) as int32;
+        if (size < 0 || pos + 8 + size > total) { break; }
+        out.Push(new BnkChunk { Id: id, Offset: pos + 8, Size: size });
+        pos = pos + 8 + size;
+    }
+    return out;
+}
+
+pub fn HasBnkChunk(hex: string, idHex: string) -> bool {
+    let chunks: List<BnkChunk> = ListBnkChunks(hex);
+    var i: int32 = 0;
+    while (i < chunks.Len()) {
+        if (chunks.Get(i).Id == idHex) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn BnkVersion(hex: string) -> int32 {
+    if (!IsBnk(hex) || hex.Len() < 16) { return 0; }
+    return bytes.ReadU32LE(hex, 8) as int32;
+}
+
+pub fn BnkSoundBankId(hex: string) -> int64 {
+    if (!IsBnk(hex) || hex.Len() < 20) { return 0; }
+    return bytes.ReadU32LE(hex, 12);
+}
+
+fn BitAnd(a: int64, b: int64) -> int64 {
+    var res: int64 = 0;
+    var p: int64 = 1;
+    var x: int64 = a;
+    var y: int64 = b;
+    while (x > 0 && y > 0) {
+        if (x % 2 == 1 && y % 2 == 1) { res += p; }
+        x = x / 2; y = y / 2; p = p * 2;
+    }
+    return res;
+}
+
+fn Xor(a: int64, b: int64) -> int64 {
+    return a + b - 2 * BitAnd(a, b);
+}
+
+// Wwise short IDs use lowercase FNV-1 (32-bit): offset basis 2166136261, prime 16777619.
+pub fn Fnv1_32(name: string) -> int64 {
+    let alpha: string = "0123456789abcdefghijklmnopqrstuvwxyz";
+    let low: string = name.ToLower();
+    var h: int64 = 2166136261;
+    var i: int32 = 0;
+    while (i < low.Len()) {
+        let idx: int64 = alpha.IndexOf(low.Substr(i, 1)) as int64;
+        var ch: int64 = 95;
+        if (idx >= 0 && idx <= 9) { ch = 48 + idx; }
+        if (idx >= 10 && idx <= 35) { ch = 97 + idx - 10; }
+        h = (h * 16777619) % 4294967296;
+        h = Xor(h, ch) % 4294967296;
+        i += 1;
+    }
+    return h;
+}
