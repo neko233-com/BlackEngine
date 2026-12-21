@@ -1,5 +1,7 @@
 # wang-protobuf
 
+English | [简体中文](README-CN.md)
+
 Protocol Buffers proto3 wire-format codec in pure Wang (hex byte windows).
 
 - Writer/Reader: varint, zigzag (`sint32`/`sint64`), fixed32/fixed64, length-delimited string/bytes/message, packed repeated varints, unknown-field skipping.

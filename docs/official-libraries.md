@@ -5,7 +5,7 @@ BlackEngine 以纯源码 vendoring 方式接入 `github.com/neko233-com` 官方�
 | 库 | 版本 / commit | 用途 | 接入点 |
 | --- | --- | --- | --- |
 | `packages/wang-lz4` | v0.1.0 `7467c07` | 纯 Wang LZ4 raw block 压缩/解压（严格边界、输出上限） | `src/tools/Lz4Codec.wang`、`be` 离线工具链 |
-| `packages/wang-protobuf` | v0.1.0 `49bb117` | Protocol Buffers proto3 wire 编解码（varint/zigzag/fixed/packed/未知字段跳过） | 待网络协议层使用 |
+| `packages/wang-protobuf` | v0.1.0 `161287b` | Protocol Buffers proto3 wire 编解码（依赖 wang-bytes） | 待网络协议层使用 |
 | `packages/wang-crypto` | v0.1.0 `621229c` | AES-128/192/256 ECB/CBC/CTR + PKCS#7、HKDF-SHA256、常量时间 hex 比较 | 待存档/网络加密层使用 |
 | `packages/wang-mongo` | v0.1.0 `b7e35f6` | BSON 编解码 + MongoDB OP_MSG 明文 TCP 客户端（Ping/Hello/Insert/Find/Count/DeleteOne） | 待服务端工具/运营工具使用 |
 | `packages/wang-tiled` | v0.1.0 `2979950` | Tiled JSON 地图加载（tilelayer/objectgroup/GID/对象） | 待 2D 关卡导入 |
@@ -13,6 +13,7 @@ BlackEngine 以纯源码 vendoring 方式接入 `github.com/neko233-com` 官方�
 | `packages/wang-gltf` | v0.3.0 `9fb5739` | glTF 2.0 / GLB 解析与 buffer 处理 | `src/tools/GltfInspect.wang`、`be asset gltf` |
 | `packages/wang-aseprite` | v0.3.0 `afe7753` | `.aseprite` 解析（帧/图层/cel/tag/palette/slice/tilemap）与 RGBA 合成 | `AsepriteImport`、编辑器 `.aseprite` 预览 |
 | `packages/touch-framework` | v0.1.0 `d4f8465` | 纯 Wang 确定性多点触控（Tap/Double Tap/Long Press/Swipe/Drag/Pinch/Rotate、固定/浮动摇杆、命中区域优先级） | 8 平台模块技能默认引用；VM/native 8/8 |
+
 
 | `packages/wang-fixed` | v0.1.0 `e3b8e0e` | Q16.16 定点数学、Vec2、三角函数 | 确定性模拟基础库 |
 | `packages/wang-spatial` | v0.1.0 `0327483` | AABB、圆、Ray-AABB 相交 | 2D 碰撞/拾取 |
@@ -23,13 +24,13 @@ BlackEngine 以纯源码 vendoring 方式接入 `github.com/neko233-com` 官方�
 | `packages/wang-yaml` | v0.1.0 `95d2bd5` | 安全 YAML 子集解析 | 配置/工具 |
 | `packages/wang-xml` | v0.1.0 `3651423` | XML DOM 解析与序列化 | 资源导入 |
 | `packages/wang-json-schema` | v0.1.0 `5b79515` | JSON Schema 子集校验 + JSON Pointer（依赖 wang-json） | 配置校验 |
-| `packages/wang-archive` | v0.1.0 `20408b9` | Stored ZIP 读写 + CRC32 | 资源打包 |
+| `packages/wang-archive` | v0.1.0 `4be4767` | Stored ZIP 读写 + CRC32（依赖 wang-bytes） | 资源打包 |
 | `packages/wang-kdf` | v0.1.0 `0a1d1e6` | PBKDF2-HMAC-SHA256 | 存档/凭据派生 |
 | `packages/wang-cron` | v0.1.0 `1beb3e6` | 5 字段 cron 解析/匹配（已迁移当前 Wang 语法） | 定时任务 |
 | `packages/wang-timerwheel` | v0.1.0 `ae52ef7` | 确定性时间轮 | 游戏定时器 |
-| `packages/wang-font` | v0.1.0 `1111a99` | TTF/OTF sfnt 表解析 | 字体管线 |
-| `packages/wang-image` | v0.1.0 `26fce5a` | PNG/JPEG/GIF/BMP 头探测 | 资产管线 |
-| `packages/wang-audio` | v0.1.0 `2e41181` | WAV 头解析与音频魔数检测 | 音频管线 |
+| `packages/wang-font` | v0.1.0 `101e42f` | TTF/OTF sfnt 表解析（依赖 wang-bytes） | 字体管线 |
+| `packages/wang-image` | v0.1.0 `0771958` | PNG/JPEG/GIF/BMP 头探测（依赖 wang-bytes） | 资产管线 |
+| `packages/wang-audio` | v0.1.0 `3a3efc8` | WAV 头解析与音频魔数检测（依赖 wang-bytes） | 音频管线 |
 | `packages/wang-behaviortree` | v0.1.0 `2143959` | 行为树运行时 + 黑板 | AI |
 | `packages/wang-ecs` | v0.1.0 `85d8721` | 轻量 ECS | 玩法框架 |
 | `packages/wang-replay` | v0.1.0 `66b31f1` | 确定性输入帧回放 + SHA-256 校验 | 回放/锁步 |
