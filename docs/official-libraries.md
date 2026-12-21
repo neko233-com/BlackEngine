@@ -25,7 +25,7 @@ BlackEngine 以纯源码 vendoring 方式接入 `github.com/neko233-com` 官方�
 | `packages/wang-xml` | v0.1.0 `3651423` | XML DOM 解析与序列化 | 资源导入 |
 | `packages/wang-json-schema` | v0.1.0 `5b79515` | JSON Schema 子集校验 + JSON Pointer（依赖 wang-json） | 配置校验 |
 | `packages/wang-deflate` | v0.3.0 `6288798` | DEFLATE/LZ77/fixed-Huffman/zlib/gzip、Adler-32/CRC32/ISIZE 校验（依赖 wang-bytes、wang-crc） | ZIP/OOXML/压缩基础库 |
-| `packages/wang-archive` | v0.8.0 `c060ec2` | ZIP/ZIP64、stored/DEFLATE、ZipCrypto + WinZip AES-2 读写、CRC32、XZ 与 Zstd 容器（依赖 wang-deflate/wang-crypto） | 资源打包、Office 包读写、旧加密包恢复、压缩归档 |
+| `packages/wang-archive` | v0.9.0 `a466d92` | ZIP/ZIP64、stored/DEFLATE、ZipCrypto + WinZip AES-2 读写、CRC32、XZ/Zstd/Brotli 容器（依赖 wang-deflate/wang-crypto） | 资源打包、Office 包读写、旧加密包恢复、压缩归档 |
 | `packages/wang-kdf` | v0.1.0 `0a1d1e6` | PBKDF2-HMAC-SHA256 | 存档/凭据派生 |
 | `packages/wang-cron` | v0.1.0 `1beb3e6` | 5 字段 cron 解析/匹配（已迁移当前 Wang 语法） | 定时任务 |
 | `packages/wang-timerwheel` | v0.1.0 `ae52ef7` | 确定性时间轮 | 游戏定时器 |
@@ -97,7 +97,7 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 | 库 | 分类 | 版本 / commit | 能力 |
 | --- | --- | --- | --- |
 | `packages/hrouter-wang` | 第三方 | v0.2.0 `3d8942d` | Gin 风格路由：`:param`、`*wildcard`、`Group`、中间件链、`Lookup`/`NoRoute` |
-| `packages/wang-grpc` | 二方 | v0.3.0 `bceba72` | gRPC 帧编解码、MethodPath、17 个状态码与重试/HTTP 映射（依赖 wang-bytes） |
+| `packages/wang-grpc` | 二方 | v0.4.0 `1c45492` | gRPC 帧编解码、MethodPath、17 个状态码与重试/HTTP 映射（依赖 wang-bytes） |
 | `packages/wwise-wang` | 第三方 | v0.3.0 `b3272aa` | WEM RIFF/RIFX 头解析、BNK 块枚举、FNV-1 32 位 short ID（依赖 wang-bytes） |
 | `packages/wang-office` | 二方 | v0.7.0 `6cff092` | DOCX/XLSX/PPTX 读写、DOCX 富文本/表格、XLSX 公式/样式/富文本/图表/透视表、OOXML 媒体提取、DEFLATE/ZIP64 包生成 |
 | `packages/wang-ocr` | 二方 | v0.3.0 `4e9f73f` | 灰度、Otsu/Threshold、4 连通域外接框、阅读序排序（依赖 wang-bytes） |
@@ -114,7 +114,7 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 
 ## 压缩与标准 OOXML（2026-12-21）
 
-当前版本：`wang-deflate` v0.3.0 `6288798`、`wang-archive` v0.8.0 `c060ec2`、`wang-crypto` v0.2.0、`wang-office` v0.7.0 `6cff092`。
+当前版本：`wang-deflate` v0.3.0 `6288798`、`wang-archive` v0.9.0 `a466d92`、`wang-crypto` v0.2.0、`wang-office` v0.7.0 `6cff092`。
 
 - `wang-deflate`：解压支持 stored/fixed-Huffman/dynamic-Huffman block、LZ77 重叠复制、zlib Adler-32、gzip CRC32/ISIZE 与可选 header 字段跳过；压缩使用确定性 greedy LZ77 + fixed-Huffman，并提供 zlib/gzip 打包。
 - `wang-archive`：EOCD/ZIP64 locator/ZIP64 EOCD + central directory extra 解析，支持 method 0/8 读取、CRC32 与长度校验；`AddStored`/`AddDeflated`/`Build` 支持 ZIP/ZIP64 写入与经典阈值自动升级；`ParseWithPassword` 支持传统 ZipCrypto 解密和口令校验，AES 加密、加密写出和未知压缩方法仍显式拒绝。
@@ -126,3 +126,9 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 已将 `wang-archive` v0.8.0、`wang-crypto` v0.2.0、`wang-deflate` v0.3.0、`wang-office` v0.7.0、`wang-grpc` v0.3.0、`wang-av` v0.3.0、`wang-ocr` v0.3.0、`wwise-wang` v0.3.0 全部源码与 `README.md`/`README-CN.md`、`src/resources/`、`tests/resources/` 同步进 `packages/`。根 `wang.toml` 增加 `crypto = { path = "packages/wang-crypto" }` 以解析 `wang-archive` 的本地依赖。`tests/SharedLibraries.test.wang` 新增 XZ/Zstd 容器往返断言，VM 7/7、native 7/7。
 
 边界：XZ 为容器层（无 LZMA2 熵编码），Zstd 支持 raw/RLE block 与可选 checksum 跳过（压缩块熵解码返回不支持）；AAC/H.264/Wwise 为头与帧结构级解析，不含频谱/像素级解码；OCR 为灰度/阈值/连通域/模板管线，不含中文模型；Office 公式为源码级读写而非求值引擎。
+
+## 2026-12-21 追加：Brotli 与 HTTP/2 状态机
+
+- `wang-archive` v0.9.0 `a466d92`：新增 `src/Brotli.wang` 与 `BrotliIsBrotli`/`BrotliCompress`/`BrotliDecompress`/`BrotliDecompressResult`，RFC 7932 uncompressed meta-block 流读写，writer 已由系统 `brotli` CLI 解码验证，新增 `tests/resources/brotli_sample.br.hex` 夹具；Archive 测试 VM/native 12/12。
+- `wang-grpc` v0.4.0 `1c45492`：新增 `src/Connection.wang` 与 `NewHttp2Connection`/`Http2OpenStream`/`Http2AcceptPeerStream`/`Http2GrantSend`/`Http2ApplyWindowUpdate`/`Http2ApplyPeerInitialWindow`/`Http2SetPeerMaxFrameSize`/`Http2ConsumeRecv`/`Http2ReplenishRecv`/`Http2ResetStream`/`Http2CloseStream`/`Http2StartGoAway`，覆盖连接与流级流控窗口、SETTINGS 增量、帧大小上限、流生命周期与 GOAWAY；Grpc 测试 VM/native 6/6。
+- BlackEngine `tests/SharedLibraries.test.wang` 追加 Brotli 与 HTTP/2 连接状态机冒烟断言，根 `wang.toml` 已含 `crypto` 本地依赖，VM/native 7/7。

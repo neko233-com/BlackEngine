@@ -22,6 +22,10 @@
 
 `ZstdIsZstd(hex)`、`ZstdCompress(dataHex)`、`ZstdDecompress(hex)`、`ZstdDecompressResult(hex)` 支持 Zstandard 帧。编码端使用 **raw 与 RLE block** 生成合法帧（已用 `zstd` CLI 验证）；解码端支持 raw/RLE block 并跳过可选 content checksum，遇到熵编码压缩 block 返回 `compressed_zstd_block_unsupported`。`tests/resources/zstd_sample.zst.hex` 为 `zstd` CLI 生成夹具。
 
+### Brotli 流容器
+
+`BrotliIsBrotli(hex)`、`BrotliCompress(dataHex)`、`BrotliDecompress(hex)`、`BrotliDecompressResult(hex)` 支持 RFC 7932 流的 **uncompressed meta-block** 读写（已用 `brotli` CLI 验证）；压缩 meta-block 返回 `compressed_meta_block_unsupported`。`tests/resources/brotli_sample.br.hex` 为 `brotli` CLI 夹具。
+
 ## 边界
 
 XZ 目前仅为容器层，不含 LZMA2 区间编码器/字典压缩；Zstd 仅为 raw/RLE 帧容器，不含 FSE/Huffman 压缩块。

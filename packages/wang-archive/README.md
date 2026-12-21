@@ -22,6 +22,10 @@ ZIP/ZIP64 archive reader/writer for **stored (method 0)** and **DEFLATE (method 
 
 `ZstdIsZstd(hex)`, `ZstdCompress(dataHex)`, `ZstdDecompress(hex)` and `ZstdDecompressResult(hex)` read/write Zstandard frames. The encoder emits valid frames using **raw and RLE blocks** (verified against the `zstd` CLI). The decoder handles raw/RLE blocks and skips the optional content checksum; entropy-compressed blocks return `compressed_zstd_block_unsupported`. `tests/resources/zstd_sample.zst.hex` is a `zstd` CLI-produced fixture.
 
+### Brotli stream container
+
+`BrotliIsBrotli(hex)`, `BrotliCompress(dataHex)`, `BrotliDecompress(hex)` and `BrotliDecompressResult(hex)` read/write RFC 7932 streams built from **uncompressed meta-blocks** (verified with the `brotli` CLI). Compressed meta-blocks return `compressed_meta_block_unsupported`. `tests/resources/brotli_sample.br.hex` is a `brotli` CLI fixture.
+
 ## Scope
 
 XZ compression is container-only (no LZMA2 range coder/dictionary compression); Zstd is a raw/RLE frame container without FSE/Huffman-compressed blocks.
