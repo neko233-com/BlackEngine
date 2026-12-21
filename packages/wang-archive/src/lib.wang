@@ -36,22 +36,71 @@ fn Xor32(a: int64, b: int64) -> int64 {
     return out;
 }
 
+fn CrcUpdate(crc0: int64, b: int64) -> int64 {
+    var crc: int64 = Xor32(crc0, b);
+    var k: int64 = 0;
+    while (k < 8) {
+        if (crc % 2 == 1) { crc = Xor32(crc / 2, 3988292384); }
+        else { crc = crc / 2; }
+        k += 1;
+    }
+    return crc;
+}
+
 pub fn Crc32(dataHex: string) -> int64 {
     var crc: int64 = 4294967295;
     var i: int64 = 0;
     let n: int64 = dataHex.Len() / 2;
     while (i < n) {
-        let b: int64 = bytes.ByteAt(dataHex, i);
-        crc = Xor32(crc, b);
-        var k: int64 = 0;
-        while (k < 8) {
-            if (crc % 2 == 1) { crc = Xor32(crc / 2, 3988292384); }
-            else { crc = crc / 2; }
-            k += 1;
-        }
+        crc = CrcUpdate(crc, bytes.ByteAt(dataHex, i));
         i += 1;
     }
     return Xor32(crc, 4294967295);
+}
+
+class ZipCrypto {
+    K0: int64;
+    K1: int64;
+    K2: int64;
+}
+
+fn NewZipCrypto(password: string) -> ZipCrypto {
+    let cipher = new ZipCrypto { K0: 305419896, K1: 591751049, K2: 878082192 };
+    let passwordHex: string = Crypto.HexEncode(password);
+    var i: int64 = 0;
+    while (i < passwordHex.Len() / 2) {
+        UpdateZipCrypto(cipher, bytes.ByteAt(passwordHex, i));
+        i += 1;
+    }
+    return cipher;
+}
+
+fn UpdateZipCrypto(c: ZipCrypto, plainByte: int64) {
+    c.K0 = CrcUpdate(c.K0, plainByte);
+    c.K1 = ((c.K1 + (c.K0 % 256)) * 134775813 + 1) % 4294967296;
+    c.K2 = CrcUpdate(c.K2, c.K1 / 16777216);
+}
+
+fn ZipCryptoStreamByte(c: ZipCrypto) -> int64 {
+    var temp: int64 = c.K2 % 65536;
+    if ((temp / 2) % 2 == 0) { temp += 2; }
+    var toggled: int64 = temp + 1;
+    if (temp % 2 == 1) { toggled = temp - 1; }
+    let product: int64 = temp * toggled;
+    return (product / 256) % 256;
+}
+
+fn DecryptZipCrypto(c: ZipCrypto, encryptedHex: string, startByte: int64, byteCount: int64) -> string {
+    var out: string = "";
+    var i: int64 = 0;
+    while (i < byteCount) {
+        let encryptedByte: int64 = bytes.ByteAt(encryptedHex, startByte + i);
+        let plainByte: int64 = Xor32(encryptedByte, ZipCryptoStreamByte(c));
+        UpdateZipCrypto(c, plainByte);
+        out += bytes.HexByte(plainByte);
+        i += 1;
+    }
+    return out;
 }
 
 fn U16LE(v: int64) -> string { return bytes.WriteU16LE(v); }
@@ -169,6 +218,11 @@ pub fn Build(z: Zip) -> string {
 }
 
 pub fn Parse(hex: string) -> Zip {
+    return ParseWithPassword(hex, "");
+}
+
+// ParseWithPassword decrypts legacy ZipCrypto entries. AES-encrypted ZIPs remain unsupported.
+pub fn ParseWithPassword(hex: string, password: string) -> Zip {
     let entries: List<Entry> = List.New();
     let h: string = hex.ToLower();
     let totalBytes: int64 = h.Len() / 2;
@@ -215,6 +269,7 @@ pub fn Parse(hex: string) -> Zip {
         }
         let flags: int64 = ReadU16(h, p + 8);
         let method: int64 = ReadU16(h, p + 10);
+        let modTime: int64 = ReadU16(h, p + 12);
         let crc: int64 = ReadU32(h, p + 16);
         var compSize: int64 = ReadU32(h, p + 20);
         var uncompSize: int64 = ReadU32(h, p + 24);
@@ -227,10 +282,12 @@ pub fn Parse(hex: string) -> Zip {
         // in uncompressed-size, compressed-size, local-offset, disk order.
         let extraStart: int64 = p + 46 + nameLen;
         var extraPos: int64 = 0;
+        var aesEncrypted: bool = method == 99;
         while (extraPos + 4 <= extraLen) {
             let extraId: int64 = ReadU16(h, extraStart + extraPos);
             let fieldSize: int64 = ReadU16(h, extraStart + extraPos + 2);
             let dataPos: int64 = extraStart + extraPos + 4;
+            if (extraId == 39169) { aesEncrypted = true; }
             if (extraId == 1) {
                 var cursor: int64 = dataPos;
                 if (uncompSize == 4294967295) { uncompSize = ReadU64(h, cursor); cursor += 8; }
@@ -250,14 +307,33 @@ pub fn Parse(hex: string) -> Zip {
         if (dataStart + compSize > totalBytes) {
             return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "truncated_data" };
         }
-        if (flags % 2 == 1) {
-            return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "encrypted_zip_unsupported" };
+        let encrypted: bool = flags % 2 == 1;
+        let wireHex: string = bytes.SliceBytes(h, dataStart, compSize);
+        var payloadHex: string = wireHex;
+        if (encrypted) {
+            if (aesEncrypted) {
+                return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "aes_encrypted_zip_unsupported:" + name };
+            }
+            if (password == "") {
+                return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "encrypted_zip_password_required:" + name };
+            }
+            if (compSize < 12) {
+                return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "bad_encryption_header:" + name };
+            }
+
+            let cipher = NewZipCrypto(password);
+            let headerHex: string = DecryptZipCrypto(cipher, wireHex, 0, 12);
+            var expectedCheck: int64 = (crc / 16777216) % 256;
+            if ((flags / 8) % 2 == 1) { expectedCheck = (modTime / 256) % 256; }
+            if (bytes.ByteAt(headerHex, 11) != expectedCheck) {
+                return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "bad_password:" + name };
+            }
+            payloadHex = DecryptZipCrypto(cipher, wireHex, 12, compSize - 12);
         }
 
-        let compHex: string = bytes.SliceBytes(h, dataStart, compSize);
-        var dataHex: string = compHex;
+        var dataHex: string = payloadHex;
         if (method == 8) {
-            let inflated = deflate.InflateRaw(compHex, -1);
+            let inflated = deflate.InflateRaw(payloadHex, -1);
             if (!inflated.Ok) {
                 return new Zip { Entries: entries, Hex: "", Zip64: false, Ok: false, Error: "deflate_" + inflated.Error };
             }
@@ -280,7 +356,7 @@ pub fn Parse(hex: string) -> Zip {
             Size: uncompSize,
             Method: method as int32,
             CompressedSize: compSize,
-            WireHex: compHex
+            WireHex: wireHex
         });
         p += 46 + nameLen + extraLen + commentLen;
         i += 1;
