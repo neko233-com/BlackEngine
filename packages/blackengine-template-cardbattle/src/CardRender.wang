@@ -1,0 +1,835 @@
+// CardBattle software renderer: perspective board, oriented 3D card boxes,
+// thickness edges, procedural card faces/backs, foil holo sheen, digits, shadows.
+// Pure Wang, deterministic, no fs / no globals.
+
+import "Wmath.wang" as wm;
+import "Frame.wang" as frame;
+import "CardScene.wang" as scene;
+
+@Version("1")
+
+pub class Stats {
+    pixels: int64;
+    boardHits: int64;
+    laneHits: int64;
+    cardHits: int64;
+    faceHits: int64;
+    backHits: int64;
+    edgeHits: int64;
+    holoPixels: int64;
+    shadowPixels: int64;
+}
+
+pub fn StatsNew() -> Stats {
+    return new Stats { pixels: 0, boardHits: 0, laneHits: 0, cardHits: 0, faceHits: 0, backHits: 0, edgeHits: 0, holoPixels: 0, shadowPixels: 0 };
+}
+
+pub class Camera {
+    eye: wm.Vec3;
+    fwd: wm.Vec3;
+    right: wm.Vec3;
+    up: wm.Vec3;
+    tanHalf: float64;
+    aspect: float64;
+}
+
+pub class Proj { sx: float64; sy: float64; behind: bool; }
+
+pub class CardHit {
+    hit: bool;
+    t: float64;
+    axis: int64;       // 0 left/right edge, 1 top/bottom edge, 2 face or back
+    side: float64;     // +1 / -1 for edge faces
+    faceFront: bool;   // true when entering the front (+normal) side
+    u: float64;        // normalized face x in [-1,1]
+    v: float64;        // normalized face y in [-1,1]
+}
+
+pub class ScreenCard {
+    card: scene.Card;
+    minx: int64; maxx: int64; miny: int64; maxy: int64;
+    all: bool;
+}
+
+pub class FloorOut { rgb: int64; inLane: bool; inBoard: bool; shadow: bool; }
+
+fn FAbs(v: float64) -> float64 { if (v < 0.0) { return 0.0 - v; } return v; }
+fn FMin(a: float64, b: float64) -> float64 { if (a < b) { return a; } return b; }
+fn FMax(a: float64, b: float64) -> float64 { if (a > b) { return a; } return b; }
+fn FClamp(v: float64, lo: float64, hi: float64) -> float64 {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+fn Clamp01(v: float64) -> float64 { return FClamp(v, 0.0, 1.0); }
+
+fn FloorI(v: float64) -> int64 {
+    var i = v as int64;
+    if ((i as float64) > v) { i = i - 1; }
+    return i;
+}
+
+fn Fract(v: float64) -> float64 {
+    return v - (FloorI(v) as float64);
+}
+
+fn Rgb(r: float64, g: float64, b: float64) -> int64 {
+    return frame.PackRgb((Clamp01(r / 255.0) * 255.0) as int64, (Clamp01(g / 255.0) * 255.0) as int64, (Clamp01(b / 255.0) * 255.0) as int64);
+}
+
+fn RgbScale(p: int64, k: float64) -> int64 {
+    return frame.PackRgb(
+        (FClamp((frame.Red(p) as float64) * k, 0.0, 255.0)) as int64,
+        (FClamp((frame.Green(p) as float64) * k, 0.0, 255.0)) as int64,
+        (FClamp((frame.Blue(p) as float64) * k, 0.0, 255.0)) as int64
+    );
+}
+
+fn MixRgb(a: int64, b: int64, t: float64) -> int64 {
+    let u = Clamp01(t);
+    let ar = frame.Red(a) as float64;
+    let ag = frame.Green(a) as float64;
+    let ab = frame.Blue(a) as float64;
+    let br = frame.Red(b) as float64;
+    let bg = frame.Green(b) as float64;
+    let bb = frame.Blue(b) as float64;
+    return frame.PackRgb((ar + (br - ar) * u) as int64, (ag + (bg - ag) * u) as int64, (ab + (bb - ab) * u) as int64);
+}
+
+fn AddLight(p: int64, r: float64, g: float64, b: float64) -> int64 {
+    return frame.PackRgb(
+        (FClamp((frame.Red(p) as float64) + r, 0.0, 255.0)) as int64,
+        (FClamp((frame.Green(p) as float64) + g, 0.0, 255.0)) as int64,
+        (FClamp((frame.Blue(p) as float64) + b, 0.0, 255.0)) as int64
+    );
+}
+
+pub fn RarityColor(rarity: int64) -> int64 {
+    if (rarity == 0) { return Rgb(176, 160, 142); }
+    if (rarity == 1) { return Rgb(96, 170, 255); }
+    if (rarity == 2) { return Rgb(178, 96, 255); }
+    return Rgb(255, 204, 88);
+}
+
+pub fn OwnerAccent(owner: int64) -> int64 {
+    if (owner == 0) { return Rgb(86, 180, 255); }
+    if (owner == 1) { return Rgb(255, 92, 120); }
+    if (owner == 2) { return Rgb(255, 196, 96); }
+    return Rgb(200, 120, 255);
+}
+
+fn KeyDiffuse(nx: float64, ny: float64, nz: float64) -> float64 {
+    let d = nx * (0.0 - 0.35) + ny * 0.72 + nz * 0.60;
+    if (d < 0.0) { return 0.0; }
+    return d;
+}
+
+fn KeySpec(nx: float64, ny: float64, nz: float64, rdx: float64, rdy: float64, rdz: float64) -> float64 {
+    let vx = 0.0 - rdx;
+    let vy = 0.0 - rdy;
+    let vz = 0.0 - rdz;
+    let hx = vx - 0.35;
+    let hy = vy + 0.72;
+    let hz = vz + 0.60;
+    let len = Math.Sqrt(hx * hx + hy * hy + hz * hz);
+    if (len < 0.0001) { return 0.0; }
+    let ndh = (nx * hx + ny * hy + nz * hz) / len;
+    if (ndh <= 0.0) { return 0.0; }
+    return Math.Pow(ndh, 26.0);
+}
+
+pub fn MakeCamera(sc: scene.Scene, w: int64, h: int64) -> Camera {
+    let fwd = wm.V3Norm(wm.V3Sub(sc.target, sc.eye));
+    let right = wm.V3Norm(wm.V3Cross(fwd, wm.V3(0.0, 1.0, 0.0)));
+    let up = wm.V3Cross(right, fwd);
+    return new Camera {
+        eye: sc.eye, fwd: fwd, right: right, up: up,
+        tanHalf: Math.Tan(wm.Rad(sc.fov * 0.5)), aspect: (w as float64) / (h as float64)
+    };
+}
+
+pub fn ProjectPoint(cam: Camera, w: int64, h: int64, p: wm.Vec3) -> Proj {
+    let rx = p.x - cam.eye.x;
+    let ry = p.y - cam.eye.y;
+    let rz = p.z - cam.eye.z;
+    let cz = rx * cam.fwd.x + ry * cam.fwd.y + rz * cam.fwd.z;
+    if (cz <= 0.05) { return new Proj { sx: 0.0, sy: 0.0, behind: true }; }
+    let cx = rx * cam.right.x + ry * cam.right.y + rz * cam.right.z;
+    let cy = rx * cam.up.x + ry * cam.up.y + rz * cam.up.z;
+    let ndcx = cx / (cz * cam.tanHalf * cam.aspect);
+    let ndcy = cy / (cz * cam.tanHalf);
+    return new Proj {
+        sx: (ndcx * 0.5 + 0.5) * (w as float64),
+        sy: (0.5 - ndcy * 0.5) * (h as float64),
+        behind: false
+    };
+}
+
+fn BuildScreenCard(cam: Camera, w: int64, h: int64, c: scene.Card) -> ScreenCard {
+    let yaw = wm.Rad(c.yaw);
+    let cy = Math.Cos(yaw);
+    let sy = Math.Sin(yaw);
+    let hw = scene.CardWidth() * 0.5;
+    let hh = scene.CardHeight() * 0.5;
+    let ht = scene.CardThickness() * 0.5;
+    var minx: float64 = w as float64;
+    var miny: float64 = h as float64;
+    var maxx: float64 = 0.0;
+    var maxy: float64 = 0.0;
+    var all: bool = false;
+    var a: int64 = 0;
+    while (a < 8) {
+        let sx = (a % 2) * 2 - 1;
+        let syi = ((a / 2) % 2) * 2 - 1;
+        let sz = (a / 4) * 2 - 1;
+        let px = c.x + cy * ((sx as float64) * hw) + sy * ((sz as float64) * ht);
+        let py = c.y + (syi as float64) * hh;
+        let pz = c.z - sy * ((sx as float64) * hw) + cy * ((sz as float64) * ht);
+        let pr = ProjectPoint(cam, w, h, wm.V3(px, py, pz));
+        if (pr.behind) { all = true; }
+        else {
+            minx = FMin(minx, pr.sx);
+            maxx = FMax(maxx, pr.sx);
+            miny = FMin(miny, pr.sy);
+            maxy = FMax(maxy, pr.sy);
+        }
+        a += 1;
+    }
+    if (all) {
+        return new ScreenCard { card: c, minx: 0, maxx: w - 1, miny: 0, maxy: h - 1, all: true };
+    }
+    var x0 = FloorI(minx) - 2;
+    var y0 = FloorI(miny) - 2;
+    var x1 = FloorI(maxx) + 2;
+    var y1 = FloorI(maxy) + 2;
+    if (x0 < 0) { x0 = 0; }
+    if (y0 < 0) { y0 = 0; }
+    if (x1 >= w) { x1 = w - 1; }
+    if (y1 >= h) { y1 = h - 1; }
+    return new ScreenCard { card: c, minx: x0, maxx: x1, miny: y0, maxy: y1, all: false };
+}
+
+fn MissHit() -> CardHit {
+    return new CardHit { hit: false, t: 0.0, axis: 0, side: 0.0, faceFront: false, u: 0.0, v: 0.0 };
+}
+
+// Ray vs oriented thin box (card slab). Front faces +normal = (sin yaw, 0, cos yaw).
+pub fn TraceCard(c: scene.Card, ox: float64, oy: float64, oz: float64, dx: float64, dy: float64, dz: float64) -> CardHit {
+    let yaw = wm.Rad(c.yaw);
+    let cy = Math.Cos(yaw);
+    let sy = Math.Sin(yaw);
+    let hw = scene.CardWidth() * 0.5;
+    let hh = scene.CardHeight() * 0.5;
+    let ht = scene.CardThickness() * 0.5;
+    let px = ox - c.x;
+    let py = oy - c.y;
+    let pz = oz - c.z;
+    let lox = px * cy - pz * sy;
+    let loy = py;
+    let loz = px * sy + pz * cy;
+    let ldx = dx * cy - dz * sy;
+    let ldy = dy;
+    let ldz = dx * sy + dz * cy;
+    var tmin: float64 = 0.0;
+    var tmax: float64 = 1000000000.0;
+    var hitAxis: int64 = 0 - 1;
+    // X slab
+    if (FAbs(ldx) < 0.00000001) {
+        if (lox < 0.0 - hw || lox > hw) { return MissHit(); }
+    } else {
+        var t1 = (0.0 - hw - lox) / ldx;
+        var t2 = (hw - lox) / ldx;
+        if (t1 > t2) { let tmp = t1; t1 = t2; t2 = tmp; }
+        if (t1 > tmin) { tmin = t1; hitAxis = 0; }
+        if (t2 < tmax) { tmax = t2; }
+        if (tmin > tmax) { return MissHit(); }
+    }
+    // Y slab
+    if (FAbs(ldy) < 0.00000001) {
+        if (loy < 0.0 - hh || loy > hh) { return MissHit(); }
+    } else {
+        var t1 = (0.0 - hh - loy) / ldy;
+        var t2 = (hh - loy) / ldy;
+        if (t1 > t2) { let tmp = t1; t1 = t2; t2 = tmp; }
+        if (t1 > tmin) { tmin = t1; hitAxis = 1; }
+        if (t2 < tmax) { tmax = t2; }
+        if (tmin > tmax) { return MissHit(); }
+    }
+    // Z (thickness) slab
+    if (FAbs(ldz) < 0.00000001) {
+        if (loz < 0.0 - ht || loz > ht) { return MissHit(); }
+    } else {
+        var t1 = (0.0 - ht - loz) / ldz;
+        var t2 = (ht - loz) / ldz;
+        if (t1 > t2) { let tmp = t1; t1 = t2; t2 = tmp; }
+        if (t1 > tmin) { tmin = t1; hitAxis = 2; }
+        if (t2 < tmax) { tmax = t2; }
+        if (tmin > tmax) { return MissHit(); }
+    }
+    if (hitAxis < 0 || tmax <= 0.0 || tmin <= 0.0) { return MissHit(); }
+    let hlx = lox + ldx * tmin;
+    let hly = loy + ldy * tmin;
+    let hlz = loz + ldz * tmin;
+    let u = hlx / hw;
+    let v = hly / hh;
+    if (hitAxis == 2) {
+        // Rounded card corners: rays through the corner cut-out see the background.
+        let r = 0.11;
+        let qx = FAbs(u) - (1.0 - r);
+        let qy = FAbs(v) - (1.0 - r);
+        if (qx > 0.0 && qy > 0.0 && qx * qx + qy * qy > r * r) { return MissHit(); }
+        let front = hlz > 0.0;
+        return new CardHit { hit: true, t: tmin, axis: 2, side: 1.0, faceFront: front, u: u, v: v };
+    }
+    var side: float64 = 1.0;
+    if (hitAxis == 0) { if (hlx < 0.0) { side = 0.0 - 1.0; } }
+    else { if (hly < 0.0) { side = 0.0 - 1.0; } }
+    return new CardHit { hit: true, t: tmin, axis: hitAxis, side: side, faceFront: false, u: u, v: v };
+}
+
+// Digit glyphs 3x5, rows top to bottom, bit hundreds=left column.
+fn GlyphRow(d: int64, row: int64) -> int64 {
+    if (d == 0) {
+        if (row == 0 || row == 4) { return 111; }
+        if (row == 1 || row == 2 || row == 3) { return 101; }
+    } else if (d == 1) {
+        if (row == 0) { return 10; }
+        if (row == 1) { return 110; }
+        if (row == 2 || row == 3) { return 10; }
+        if (row == 4) { return 111; }
+    } else if (d == 2) {
+        if (row == 0 || row == 2 || row == 4) { return 111; }
+        if (row == 1) { return 1; }
+        if (row == 3) { return 100; }
+    } else if (d == 3) {
+        if (row == 0 || row == 2 || row == 4) { return 111; }
+        if (row == 1 || row == 3) { return 1; }
+    } else if (d == 4) {
+        if (row == 0 || row == 1) { return 101; }
+        if (row == 2) { return 111; }
+        if (row == 3 || row == 4) { return 1; }
+    } else if (d == 5) {
+        if (row == 0 || row == 2 || row == 4) { return 111; }
+        if (row == 1) { return 100; }
+        if (row == 3) { return 1; }
+    } else if (d == 6) {
+        if (row == 0 || row == 2 || row == 4) { return 111; }
+        if (row == 1) { return 100; }
+        if (row == 3) { return 101; }
+    } else if (d == 7) {
+        if (row == 0) { return 111; }
+        if (row == 1) { return 1; }
+        if (row == 2 || row == 3) { return 10; }
+        if (row == 4) { return 10; }
+    } else if (d == 8) {
+        if (row == 0 || row == 2 || row == 4) { return 111; }
+        if (row == 1 || row == 3) { return 101; }
+    } else if (d == 9) {
+        if (row == 0 || row == 2 || row == 4) { return 111; }
+        if (row == 1) { return 101; }
+        if (row == 3) { return 1; }
+    }
+    return 0;
+}
+
+fn DigitBit(d: int64, row: int64, col: int64) -> bool {
+    let mask = GlyphRow(d, row);
+    var bit: int64 = 0;
+    if (col == 0) { bit = (mask / 100) % 10; }
+    else if (col == 1) { bit = (mask / 10) % 10; }
+    else { bit = mask % 10; }
+    return bit == 1;
+}
+
+pub fn NumberPixel(value: int64, u: float64, v: float64, cx: float64, cy: float64, du: float64, dv: float64) -> bool {
+    if (value < 0 || value > 99) { return false; }
+    var digits: int64 = 1;
+    if (value >= 10) { digits = 2; }
+    let totalCols = digits * 3 + (digits - 1);
+    let left = cx - (totalCols as float64) * du * 0.5;
+    let top = cy + 5.0 * dv * 0.5;
+    let gx = (u - left) / du;
+    let gy = (top - v) / dv;
+    if (gy < 0.0 || gy >= 5.0) { return false; }
+    let colI = FloorI(gx);
+    if (colI < 0 || colI >= totalCols) { return false; }
+    let rowI = FloorI(gy);
+    if (digits == 1) { return DigitBit(value, rowI, colI); }
+    if (colI < 3) { return DigitBit(value / 10, rowI, colI); }
+    if (colI == 3) { return false; }
+    return DigitBit(value % 10, rowI, colI - 4);
+}
+
+fn OrbColor(u: float64, v: float64, cx: float64, cy: float64, rad: float64, base: int64, dark: int64, value: int64, ndl: float64, spec: float64) -> int64 {
+    let du = u - cx;
+    let dv = v - cy;
+    let d = Math.Sqrt(du * du + dv * dv);
+    if (d > rad) { return 0 - 1; }
+    let nr = d / rad;
+    let highlight = FMax(0.0, 1.0 - Math.Sqrt((du + rad * 0.34) * (du + rad * 0.34) + (dv - rad * 0.36) * (dv - rad * 0.36)) / (rad * 1.45));
+    let lightAmt = Clamp01(0.35 + 0.45 * ndl + 0.30 * highlight + 0.25 * spec);
+    var col = MixRgb(dark, base, lightAmt);
+    if (nr > 0.80) { col = MixRgb(col, Rgb(26, 18, 24), 0.55); }
+    else if (nr > 0.66) { col = AddLight(col, 26.0, 20.0, 8.0); }
+    if (NumberPixel(value, u, v, cx, cy, 0.043, 0.0306)) {
+        col = MixRgb(Rgb(255, 248, 226), col, 0.12);
+    }
+    col = AddLight(col, highlight * 70.0, highlight * 64.0, highlight * 46.0);
+    return col;
+}
+
+pub fn HoloStrength(rarity: int64, u: float64, v: float64, yawDeg: float64) -> float64 {
+    if (rarity < 2) { return 0.0; }
+    let phase = u * 4.2 + v * 3.1 + yawDeg * 0.045;
+    let wave = 0.5 + 0.5 * Math.Sin(phase * 2.4);
+    let band = Math.Pow(wave, 3.0);
+    if (rarity >= 3) { return Clamp01(0.22 + band * 0.95); }
+    return Clamp01(band * 0.80);
+}
+
+fn ApplyHolo(col: int64, holo: float64, u: float64, v: float64, yawDeg: float64) -> int64 {
+    if (holo <= 0.0) { return col; }
+    let phase = u * 4.2 + v * 3.1 + yawDeg * 0.045;
+    let rr = 0.5 + 0.5 * Math.Sin(phase * 2.4);
+    let gg = 0.5 + 0.5 * Math.Sin(phase * 2.4 + 2.094);
+    let bb = 0.5 + 0.5 * Math.Sin(phase * 2.4 + 4.188);
+    return AddLight(col, (rr * 185.0 - 45.0) * holo, (gg * 185.0 - 45.0) * holo, (bb * 185.0 - 45.0) * holo);
+}
+
+fn FrameBorder(c: scene.Card, u: float64, v: float64, edge: float64) -> int64 {
+    let rarity = RarityColor(c.rarity);
+    let bev = Clamp01(0.62 + 0.38 * ((0.0 - u) * 0.45 + v * 0.45));
+    var col = MixRgb(MixRgb(rarity, Rgb(18, 16, 32), 0.42), rarity, bev);
+    if (edge < 0.015) { col = MixRgb(col, Rgb(12, 10, 24), 0.55); }
+    else if (edge > 0.052 && edge < 0.064) { col = AddLight(col, 46.0, 42.0, 34.0); }
+    return col;
+}
+
+fn ShadeFront(c: scene.Card, u: float64, v: float64, yawDeg: float64, ndl: float64, spec: float64) -> int64 {
+    let au = FAbs(u);
+    let av = FAbs(v);
+    let edge = FMin(1.0 - au, 1.0 - av);
+    let accent = OwnerAccent(c.owner);
+    var col = Rgb(12, 12, 28);
+    if (edge < 0.070) {
+        col = FrameBorder(c, u, v, edge);
+    } else if (edge < 0.088) {
+        col = MixRgb(accent, Rgb(255, 255, 255), 0.25);
+    } else {
+        // Inner panel split: art window, name plate, footer.
+        let artTop = 0.70;
+        let artBottom = 0.0 - 0.26;
+        if (au <= 0.86 && v >= artBottom && v <= artTop) {
+            let cx = 0.0;
+            let cy = 0.22;
+            let dd = Math.Sqrt((u * 1.15) * (u * 1.15) + ((v - cy) * 1.55) * ((v - cy) * 1.55));
+            let glow = Clamp01(1.0 - dd * 0.92);
+            let ar = c.artR;
+            let ag = c.artG;
+            let ab = c.artB;
+            // Energy rays + diagonal sweep.
+            let sweep = 0.5 + 0.5 * Math.Sin((u * 1.6 - v * 1.1) * 7.0 + wm.Rad(yawDeg) * 2.0);
+            let rays = 0.5 + 0.5 * Math.Sin((u * 3.4) * 3.0 + (v * 2.0) * 1.0 + wm.Rad(yawDeg) * 3.0);
+            let lum = 0.34 + 0.62 * glow + 0.12 * sweep;
+            var rr = (ar * lum + (1.0 - ar) * glow * 0.32) * 255.0;
+            var gg = (ag * lum + (1.0 - ag) * glow * 0.28) * 255.0;
+            var bb = (ab * lum + (1.0 - ab) * glow * 0.24) * 255.0;
+            rr = rr + rays * glow * 34.0;
+            gg = gg + rays * glow * 26.0;
+            bb = bb + rays * glow * 20.0;
+            // Diamond emblem ring.
+            let dia = FAbs(u) * 1.15 + FAbs(v - cy) * 1.35;
+            if (dia > 0.29 && dia < 0.335) { rr = rr + 95.0; gg = gg + 88.0; bb = bb + 78.0; }
+            else if (dia > 0.345 && dia < 0.375) { rr = rr + 48.0; gg = gg + 40.0; bb = bb + 52.0; }
+            else if (dia < 0.14) { rr = rr + 46.0; gg = gg + 40.0; bb = bb + 34.0; }
+            // Deterministic art sparkles.
+            let su = FloorI((u + 2.0) * 44.0);
+            let sv = FloorI((v + 2.0) * 44.0);
+            let hs = (su * 73856093 + sv * 19349663 + c.rarity * 83492791) % 97;
+            if (hs < 0) { rr = rr; }
+            if (hs >= 0 && hs < 2) { rr = rr + 65.0; gg = gg + 60.0; bb = bb + 55.0; }
+            // Inner art bevel.
+            let artEdge = FMin(FMin(0.86 - au, v - artBottom), artTop - v);
+            if (artEdge < 0.035) { rr = rr * 0.40; gg = gg * 0.40; bb = bb * 0.40; }
+            col = Rgb(rr, gg, bb);
+        } else if (v < artBottom && v >= 0.0 - 0.62) {
+            // Name plate: dark panel + accent runes derived from the name length.
+            let plate = MixRgb(Rgb(15, 15, 34), accent, 0.16 + 0.10 * (u * 0.5 + 0.5));
+            col = plate;
+            if (v > artBottom - 0.035 && v < artBottom) { col = MixRgb(accent, Rgb(255, 255, 255), 0.20); }
+            let barY = 0.0 - 0.46;
+            let nameLen = c.name.Len() as int64;
+            let span = 0.38 + ((nameLen % 5) as float64) * 0.07;
+            if (v > barY - 0.035 && v < barY + 0.035 && u > 0.0 - span && u < span) {
+                col = MixRgb(accent, Rgb(255, 255, 255), 0.42);
+            }
+            let bar2Y = 0.0 - 0.535;
+            let span2 = 0.24 + ((c.cost % 4) as float64) * 0.06;
+            if (v > bar2Y - 0.022 && v < bar2Y + 0.022 && u > 0.0 - span2 && u < span2) {
+                col = MixRgb(accent, Rgb(20, 18, 40), 0.25);
+            }
+        } else {
+            col = Rgb(13, 13, 30);
+        }
+    }
+    // Lighting + gloss + foil.
+    col = RgbScale(col, 0.62 + 0.55 * ndl);
+    col = AddLight(col, spec * 170.0, spec * 165.0, spec * 150.0);
+    let holo = HoloStrength(c.rarity, u, v, yawDeg);
+    col = ApplyHolo(col, holo * 0.42, u, v, yawDeg);
+    // Cost orb top-left, power orb bottom-right.
+    let costCol = OrbColor(u, v, 0.0 - 0.78, 0.80, 0.19, Rgb(255, 184, 64), Rgb(96, 44, 10), c.cost, ndl, spec);
+    if (costCol != 0 - 1) { return costCol; }
+    let powCol = OrbColor(u, v, 0.78, 0.0 - 0.80, 0.19, Rgb(255, 92, 102), Rgb(92, 14, 28), c.power, ndl, spec);
+    if (powCol != 0 - 1) { return powCol; }
+    return col;
+}
+
+fn ShadeBack(c: scene.Card, u: float64, v: float64, yawDeg: float64, ndl: float64, spec: float64) -> int64 {
+    let au = FAbs(u);
+    let av = FAbs(v);
+    let edge = FMin(1.0 - au, 1.0 - av);
+    let accent = OwnerAccent(c.owner);
+    let rarity = RarityColor(c.rarity);
+    var col = Rgb(18, 22, 66);
+    if (c.owner == 3) { col = Rgb(42, 16, 56); }
+    if (edge < 0.070) {
+        col = FrameBorder(c, u, v, edge);
+    } else if (edge < 0.088) {
+        col = MixRgb(accent, Rgb(255, 255, 255), 0.22);
+    } else {
+        let grad = 0.55 + 0.45 * (v * 0.5 + 0.5);
+        col = MixRgb(Rgb(10, 10, 30), col, grad);
+        let rr = Math.Sqrt(u * u + v * v);
+        if (FAbs(rr - 0.46) < 0.028 || FAbs(rr - 0.68) < 0.022 || FAbs(rr - 0.82) < 0.016) {
+            col = MixRgb(accent, Rgb(255, 255, 255), 0.28);
+        }
+        let dia = FAbs(u) * 0.82 + av;
+        if ((dia > 0.30 && dia < 0.335) || (dia > 0.54 && dia < 0.565)) {
+            col = MixRgb(rarity, Rgb(255, 255, 255), 0.18);
+        }
+        // Four-point star emblem.
+        if ((au < 0.04 && av < 0.36) || (av < 0.035 && au < 0.28)) {
+            col = MixRgb(rarity, Rgb(255, 255, 255), 0.55);
+        }
+        if (rr < 0.15) {
+            col = MixRgb(col, rarity, 0.55);
+            if (rr < 0.06) { col = Rgb(255, 246, 220); }
+        }
+        // Dot grid inside the mid ring.
+        let gu = Fract((u + 0.76) / 0.152) - 0.5;
+        let gv = Fract((v + 0.84) / 0.168) - 0.5;
+        let gd = Math.Sqrt(gu * gu + gv * gv);
+        if (rr > 0.24 && rr < 0.42 && gd < 0.16) {
+            col = MixRgb(accent, Rgb(255, 255, 255), 0.35);
+        }
+        // Sheen band.
+        let sheen = 0.5 + 0.5 * Math.Sin((u + v) * 5.0 + wm.Rad(yawDeg) * 2.5);
+        if (sheen > 0.86) { col = AddLight(col, 36.0, 34.0, 46.0); }
+    }
+    col = RgbScale(col, 0.60 + 0.55 * ndl);
+    col = AddLight(col, spec * 160.0, spec * 155.0, spec * 145.0);
+    let holo = HoloStrength(c.rarity, u, v, yawDeg);
+    col = ApplyHolo(col, holo * 0.50, u, v, yawDeg);
+    return col;
+}
+
+fn ShadeEdge(c: scene.Card, axis: int64, side: float64, yawDeg: float64, rdx: float64, rdy: float64, rdz: float64) -> int64 {
+    let yaw = wm.Rad(yawDeg);
+    let cy = Math.Cos(yaw);
+    let sy = Math.Sin(yaw);
+    var nx = 0.0;
+    var ny = 0.0;
+    var nz = 0.0;
+    if (axis == 0) { nx = cy * side; ny = 0.0; nz = 0.0 - sy * side; }
+    else { nx = 0.0; ny = side; nz = 0.0; }
+    let ndl = KeyDiffuse(nx, ny, nz);
+    let spec = KeySpec(nx, ny, nz, rdx, rdy, rdz);
+    let base = RarityColor(c.rarity);
+    var col = MixRgb(MixRgb(base, Rgb(16, 14, 30), 0.55), base, Clamp01(0.18 + 0.82 * ndl));
+    col = AddLight(col, spec * 120.0, spec * 112.0, spec * 96.0);
+    if (c.rarity >= 2) {
+        let ph = yawDeg * 0.05 + side;
+        let rr = 0.5 + 0.5 * Math.Sin(ph * 2.4);
+        let gg = 0.5 + 0.5 * Math.Sin(ph * 2.4 + 2.094);
+        let bb = 0.5 + 0.5 * Math.Sin(ph * 2.4 + 4.188);
+        col = AddLight(col, rr * 48.0 - 12.0, gg * 48.0 - 12.0, bb * 48.0 - 12.0);
+    }
+    return col;
+}
+
+// ---- backdrop & arena ----
+
+fn Backdrop(theme: int64, px: int64, py: int64, w: int64, h: int64) -> int64 {
+    let sx = ((px as float64) + 0.5) / (w as float64);
+    let sy = ((py as float64) + 0.5) / (h as float64);
+    var rr = 0.0;
+    var gg = 0.0;
+    var bb = 0.0;
+    if (theme == 0) {
+        if (sy < 0.55) {
+            let t = sy / 0.55;
+            rr = 8.0 + (46.0 - 8.0) * t;
+            gg = 6.0 + (22.0 - 6.0) * t;
+            bb = 28.0 + (86.0 - 28.0) * t;
+        } else {
+            let t = (sy - 0.55) / 0.45;
+            rr = 46.0 + (14.0 - 46.0) * t;
+            gg = 22.0 + (10.0 - 22.0) * t;
+            bb = 86.0 + (34.0 - 86.0) * t;
+        }
+        let dx = (sx - 0.5) * 1.25;
+        let dy = sy - 0.60;
+        let d = Math.Sqrt(dx * dx + dy * dy);
+        if (d < 0.62) {
+            let g = Math.Pow(1.0 - d / 0.62, 2.0);
+            rr = rr + 74.0 * g;
+            gg = gg + 22.0 * g;
+            bb = bb + 92.0 * g;
+        }
+        let neb = 0.5 + 0.5 * Math.Sin(sx * 9.0 + sy * 4.0);
+        rr = rr + neb * 16.0;
+        gg = gg + neb * 6.0;
+        bb = bb + neb * 24.0;
+        let hs = (px * 73856093 + py * 19349663 + 977) % 997;
+        if (hs < 0) { rr = rr; }
+        if (hs >= 0 && hs < 5) {
+            let bright = 120.0 + ((hs * 37) % 110) as float64;
+            rr = rr + bright * 0.85;
+            gg = gg + bright * 0.85;
+            bb = bb + bright;
+        }
+        let hs2 = (px * 19349663 + py * 83492791 + 311) % 1499;
+        if (hs2 >= 0 && hs2 < 4) {
+            rr = rr + 70.0; gg = gg + 90.0; bb = bb + 130.0;
+        }
+    } else {
+        if (sy < 0.55) {
+            let t = sy / 0.55;
+            rr = 6.0 + (16.0 - 6.0) * t;
+            gg = 24.0 + (64.0 - 24.0) * t;
+            bb = 26.0 + (58.0 - 26.0) * t;
+        } else {
+            let t = (sy - 0.55) / 0.45;
+            rr = 16.0 + (6.0 - 16.0) * t;
+            gg = 64.0 + (22.0 - 64.0) * t;
+            bb = 58.0 + (24.0 - 58.0) * t;
+        }
+        let dx = (sx - 0.5) * 1.25;
+        let dy = sy - 0.60;
+        let d = Math.Sqrt(dx * dx + dy * dy);
+        if (d < 0.60) {
+            let g = Math.Pow(1.0 - d / 0.60, 2.0);
+            rr = rr + 92.0 * g;
+            gg = gg + 78.0 * g;
+            bb = bb + 26.0 * g;
+        }
+        let neb = 0.5 + 0.5 * Math.Sin(sx * 7.0 + sy * 5.0);
+        rr = rr + neb * 12.0;
+        gg = gg + neb * 20.0;
+        bb = bb + neb * 8.0;
+        let hs = (px * 73856093 + py * 19349663 + 521) % 991;
+        if (hs >= 0 && hs < 4) {
+            let bright = 130.0 + ((hs * 41) % 100) as float64;
+            rr = rr + bright * 0.9;
+            gg = gg + bright;
+            bb = bb + bright * 0.75;
+        }
+    }
+    return Rgb(rr, gg, bb);
+}
+
+fn BoardXMin() -> float64 { return 0.0 - 2.85; }
+fn BoardXMax() -> float64 { return 2.85; }
+fn BoardZMin() -> float64 { return 0.0 - 1.80; }
+fn BoardZMax() -> float64 { return 2.30; }
+
+pub fn ShadeFloor(sc: scene.Scene, x: float64, z: float64) -> FloorOut {
+    if (x < BoardXMin() || x > BoardXMax() || z < BoardZMin() || z > BoardZMax()) {
+        return new FloorOut { rgb: 0, inLane: false, inBoard: false, shadow: false };
+    }
+    let theme = sc.theme;
+    var baseA = Rgb(22, 20, 54);
+    var baseB = Rgb(28, 24, 68);
+    var accent = Rgb(130, 110, 255);
+    var gridCol = Rgb(86, 74, 168);
+    if (theme == 1) {
+        baseA = Rgb(12, 36, 38);
+        baseB = Rgb(16, 46, 46);
+        accent = Rgb(240, 200, 110);
+        gridCol = Rgb(58, 130, 116);
+    }
+    // Checker tiles.
+    let ix = FloorI(x * 1.25);
+    let iz = FloorI(z * 1.25);
+    var chk = (ix + iz) % 2;
+    if (chk < 0) { chk = chk + 2; }
+    var col = baseA;
+    if (chk == 1) { col = baseB; }
+    // Perspective grid lines every 0.5 units.
+    let gx = FAbs(Fract(x * 2.0 + 0.5) - 0.5) * 0.5;
+    let gz = FAbs(Fract(z * 2.0 + 0.5) - 0.5) * 0.5;
+    if (gx < 0.020 || gz < 0.020) { col = MixRgb(col, gridCol, 0.45); }
+    // Board rim glow.
+    let edgeD = FMin(FMin(x - BoardXMin(), BoardXMax() - x), FMin(z - BoardZMin(), BoardZMax() - z));
+    if (edgeD < 0.055) { col = MixRgb(col, accent, 0.85); }
+    else if (edgeD < 0.12) { col = MixRgb(col, accent, 0.32); }
+    // Lanes.
+    var inLane: bool = false;
+    var k: int32 = 0;
+    while (k < sc.lanes.Len()) {
+        let ln = sc.lanes.Get(k);
+        let hw = ln.w * 0.5;
+        let hd = ln.d * 0.5;
+        if (!inLane && x >= ln.x - hw && x <= ln.x + hw && z >= ln.z - hd && z <= ln.z + hd) {
+            inLane = true;
+            let u = (x - ln.x) / hw;
+            let v = (z - ln.z) / hd;
+            let au = FAbs(u);
+            let av = FAbs(v);
+            let led = FMin(1.0 - au, 1.0 - av);
+            var inner = MixRgb(Rgb(28, 28, 74), Rgb(40, 36, 96), 0.5 + 0.5 * (v * 0.5 + 0.5));
+            if (theme == 1) { inner = MixRgb(Rgb(14, 48, 46), Rgb(24, 66, 58), 0.5 + 0.5 * (v * 0.5 + 0.5)); }
+            col = inner;
+            let sweep = 0.5 + 0.5 * Math.Sin((u * 2.0 + v * 2.6) * 3.0);
+            col = AddLight(col, sweep * 10.0, sweep * 8.0, sweep * 16.0);
+            // Centre diamond emblem.
+            let dia = au * 0.72 + av * 0.72;
+            if (dia > 0.30 && dia < 0.345) { col = MixRgb(col, accent, 0.72); }
+            else if (dia < 0.16) { col = AddLight(col, 28.0, 22.0, 44.0); }
+            // Lane border LED.
+            if (led < 0.050) { col = MixRgb(accent, Rgb(255, 255, 255), 0.18); }
+            else if (led < 0.105) { col = MixRgb(col, accent, 0.48 * (1.0 - (led - 0.050) / 0.055)); }
+        }
+        k += 1;
+    }
+    // Soft card shadows on the floor.
+    var shadow: bool = false;
+    var ci: int32 = 0;
+    while (ci < sc.cards.Len()) {
+        let c = sc.cards.Get(ci);
+        let yaw = wm.Rad(c.yaw);
+        let cy = Math.Cos(yaw);
+        let sy = Math.Sin(yaw);
+        let dx = x - c.x - (c.y - 0.6) * 0.16;
+        let dz = z - c.z - 0.04;
+        let lx = dx * cy - dz * sy;
+        let lz = dx * sy + dz * cy;
+        let rx = 0.68;
+        let rz = 0.34;
+        let e = (lx / rx) * (lx / rx) + (lz / rz) * (lz / rz);
+        if (e < 1.0) {
+            var hk = 1.0 - (c.y - 0.7) * 0.26;
+            hk = FClamp(hk, 0.35, 1.0);
+            let strength = (1.0 - e) * 0.58 * hk;
+            col = RgbScale(col, 1.0 - strength);
+            shadow = true;
+        }
+        ci += 1;
+    }
+    return new FloorOut { rgb: col, inLane: inLane, inBoard: true, shadow: shadow };
+}
+
+pub fn Render(img: frame.Image, sc: scene.Scene, st: Stats) {
+    let w = img.w;
+    let h = img.h;
+    st.pixels = w * h;
+    st.boardHits = 0;
+    st.laneHits = 0;
+    st.cardHits = 0;
+    st.faceHits = 0;
+    st.backHits = 0;
+    st.edgeHits = 0;
+    st.holoPixels = 0;
+    st.shadowPixels = 0;
+    let cam = MakeCamera(sc, w, h);
+    var screens: List<ScreenCard> = List.New();
+    var si: int32 = 0;
+    while (si < sc.cards.Len()) {
+        screens.Push(BuildScreenCard(cam, w, h, sc.cards.Get(si)));
+        si += 1;
+    }
+    let aspect = (w as float64) / (h as float64);
+    var y: int64 = 0;
+    while (y < h) {
+        var x: int64 = 0;
+        while (x < w) {
+            let ndcx = (2.0 * (((x as float64) + 0.5) / (w as float64)) - 1.0) * aspect * cam.tanHalf;
+            let ndcy = (1.0 - 2.0 * (((y as float64) + 0.5) / (h as float64))) * cam.tanHalf;
+            let dxr = cam.fwd.x + cam.right.x * ndcx + cam.up.x * ndcy;
+            let dyr = cam.fwd.y + cam.right.y * ndcx + cam.up.y * ndcy;
+            let dzr = cam.fwd.z + cam.right.z * ndcx + cam.up.z * ndcy;
+            let dlen = Math.Sqrt(dxr * dxr + dyr * dyr + dzr * dzr);
+            let rdx = dxr / dlen;
+            let rdy = dyr / dlen;
+            let rdz = dzr / dlen;
+            var col = Backdrop(sc.theme, x, y, w, h);
+            // Floor plane y = 0.
+            if (rdy < 0.0000001) {
+                let tf = (0.0 - cam.eye.y) / rdy;
+                if (tf > 0.0) {
+                    let fx = cam.eye.x + rdx * tf;
+                    let fz = cam.eye.z + rdz * tf;
+                    let fo = ShadeFloor(sc, fx, fz);
+                    if (fo.inBoard) {
+                        col = fo.rgb;
+                        st.boardHits += 1;
+                        if (fo.inLane) { st.laneHits += 1; }
+                        if (fo.shadow) { st.shadowPixels += 1; }
+                    }
+                }
+            }
+            // Cards.
+            var bestT: float64 = 1000000000.0;
+            var found: bool = false;
+            var bestHit = MissHit();
+            var bestCard: scene.Card = new scene.Card { name: "", cost: 0, power: 0, x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, owner: 0, rarity: 0, artR: 0.0, artG: 0.0, artB: 0.0 };
+            var ci: int32 = 0;
+            while (ci < screens.Len()) {
+                let scn = screens.Get(ci);
+                if (x >= scn.minx && x <= scn.maxx && y >= scn.miny && y <= scn.maxy) {
+                    let hit = TraceCard(scn.card, cam.eye.x, cam.eye.y, cam.eye.z, rdx, rdy, rdz);
+                    if (hit.hit && hit.t > 0.01 && hit.t < bestT) {
+                        bestT = hit.t;
+                        bestHit = hit;
+                        bestCard = scn.card;
+                        found = true;
+                    }
+                }
+                ci += 1;
+            }
+            if (found) {
+                let yaw = wm.Rad(bestCard.yaw);
+                let cy = Math.Cos(yaw);
+                let sy = Math.Sin(yaw);
+                var px = 0.0;
+                var pz = 0.0;
+                if (bestHit.axis < 2) {
+                    col = ShadeEdge(bestCard, bestHit.axis, bestHit.side, bestCard.yaw, rdx, rdy, rdz);
+                    st.edgeHits += 1;
+                } else {
+                    var sign = 0.0 - 1.0;
+                    if (bestHit.faceFront) { sign = 1.0; }
+                    let nx = sy * sign;
+                    let ny = 0.0;
+                    let nz = cy * sign;
+                    let ndl = KeyDiffuse(nx, ny, nz);
+                    let spec = KeySpec(nx, ny, nz, rdx, rdy, rdz);
+                    if (bestHit.faceFront) {
+                        col = ShadeFront(bestCard, bestHit.u, bestHit.v, bestCard.yaw, ndl, spec);
+                        st.faceHits += 1;
+                        if (HoloStrength(bestCard.rarity, bestHit.u, bestHit.v, bestCard.yaw) > 0.2) { st.holoPixels += 1; }
+                    } else {
+                        col = ShadeBack(bestCard, bestHit.u, bestHit.v, bestCard.yaw, ndl, spec);
+                        st.backHits += 1;
+                        if (HoloStrength(bestCard.rarity, bestHit.u, bestHit.v, bestCard.yaw) > 0.2) { st.holoPixels += 1; }
+                    }
+                }
+                st.cardHits += 1;
+            }
+            frame.Plot(img, x, y, frame.Red(col), frame.Green(col), frame.Blue(col));
+            x += 1;
+        }
+        y += 1;
+    }
+}

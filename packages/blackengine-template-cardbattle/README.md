@@ -1,0 +1,56 @@
+# BlackEngine-template-CardBattle
+
+Self-contained pure-Wang 3D card battle template: a three-lane arena, perspective camera, oriented thin-box cards with real thickness edges, mid-flip card sweep, procedural front/back art, rarity frames, foil holo sheen, stat orbs with bitmap digits, rounded corners, glow lanes and soft floor shadows. No GPU, no FFI, no filesystem inside the renderer; it only reads a text scene and writes PNG screenshots with stored DEFLATE.
+
+## Run
+
+```bash
+wang run src/main.wang
+```
+
+Outputs deterministic 160x120 shots:
+
+- `build/shots/cardbattle-flip-a.png` — rest pose with the legendary card mid-flip over the centre lane
+- `build/shots/cardbattle-flip-b.png` — +26° flip sweep showing the thick foil edge
+
+## Scene format
+
+```
+theme 0                  # 0 cosmic arena, 1 emerald arena
+camera ex ey ez tx ty tz fov
+lane x z w d             # exactly 3 combat lanes
+card name cost power x y z yaw owner rarity art_r art_g art_b
+```
+
+- `yaw` in degrees: `0` faces the camera, `180` shows the back, in-between angles show the thickness edge and foil sheen.
+- `owner`: `0` player board, `1` enemy board, `2` player hand, `3` enemy hand (accent palette).
+- `rarity`: `0` common, `1` rare, `2` epic (holo bands), `3` legendary (full foil).
+- `cost` 0..12, `power` 0..99, rendered into the gold and red stat orbs.
+
+## Resources
+
+- `src/resources/manifest.json` — template manifest and capability list.
+- `src/resources/default-scene.txt` — 3 lanes, 9 cards (board, mid-flip hero, face-up hand and card back).
+- `tests/resources/sample-scene.txt` — independent emerald fixture, 4 cards.
+
+## Public API
+
+- `src/CardScene.wang` — `ParseScene`, `DefaultScene`, `FindFlipIndex`, card/lane/scene model.
+- `src/CardRender.wang` — `TraceCard` (ray vs oriented card box), `ShadeFront`, `ShadeBack`, `ShadeFloor`, `HoloStrength`, `NumberPixel`, `Render`, `StatsNew`.
+- `src/CardDemo.wang` — `RunDemo`, `DemoReport`.
+- `src/Resources.wang` — `ManifestJson`, `ValidateManifest`, `ValidateScene`.
+
+## Tests
+
+3 test files / 5 cases, VM and native:
+
+```bash
+wang test tests/CardTemplate.test.wang
+wang test tests/Resources.test.wang
+wang test tests/Fixture.test.wang
+wang test --native tests/CardTemplate.test.wang
+wang test --native tests/Resources.test.wang
+wang test --native tests/Fixture.test.wang
+```
+
+See [README-CN.md](README-CN.md) for Chinese documentation.

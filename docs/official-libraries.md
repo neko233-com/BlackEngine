@@ -261,3 +261,15 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 - `BlackEngine-template-NPR`：二次元 cel 渲染模板，3/4 级 toon 色阶、rim/阶梯高光/自发光、天穹+星点、对象 ID 剪影描边；`wang run src/main.wang` 输出 `build/shots/npr-yaw-a.png` / `npr-yaw-b.png`。
 
 Vendoring 到 `packages/blackengine-{pbr,battlenumber,template-pbr,template-npr}`，双语 README（`README.md` + `README-CN.md`）。根 `tests/SharedLibraries.test.wang` 新增 `pbr_battlenumber_templates_work_together` 并扩展 `vendored_resources_and_fixtures_validate`，根测试 VM 13/13、native 13/13 通过。
+
+### 追加：`BlackEngine-template-CardBattle`（3D 翻牌卡牌战斗模板）
+
+| 项目 | 仓库 | 类型 | 测试 |
+| --- | --- | --- | --- |
+| `BlackEngine-template-CardBattle` | https://github.com/neko233-com/BlackEngine-template-CardBattle | 渲染模板（3D 三路卡牌战场 / 翻牌） | 5 用例（VM+native） |
+
+- 纯 Wang 软件 3D 渲染：透视相机、三路战线、定向卡牌薄盒射线求交、真实厚度卡边（翻牌中段可见）、圆角裁切、地面软阴影、发光战线与单格棋盘。
+- 程序化卡面/卡背：稀有度边框（普通/稀有/史诗/传说）、全息镭射条带与视角光泽、费用/战力圆珠与 3x5 数字点阵、名称铭牌、四芒星卡背徽记。
+- 资源：`src/resources/{manifest.json,default-scene.txt}`（3 战线 9 张牌，含翻牌主卡与卡背手牌）；`tests/resources/sample-scene.txt`（翡翠主题 4 张牌夹具）。
+- `wang run src/main.wang` 输出 `build/shots/cardbattle-flip-a.png` / `cardbattle-flip-b.png`（160x120，确定性哈希）。
+- Vendoring 到 `packages/blackengine-template-cardbattle`，根 `tests/SharedLibraries.test.wang` 新增 `cardbattle_template_flip_and_back_work` 与资源断言；根测试 VM 14/14、native 14/14 通过。
