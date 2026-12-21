@@ -48,7 +48,9 @@ pwsh -NoProfile -File tools/demo-repos.ps1 -Action Export -Repos BlackEngine-dem
 | `-Test` | `Check` 时额外运行各纯 Wang 仓库测试 |
 | `-Native` | 配合 `-Test` 使用 `--native` |
 
-> 说明：历史纯 Wang 仓库（Demo2D/Demo3D/NetSync/MiniGame-WX）保留旧版 Wang 语法快照，使用当前编译器执行 `Action Check` 会报语法错误，直到各自迁移；四端平台验证以 `BlackEngine-demo-ios` 为准。
+> [Demo2D](https://github.com/neko233-com/BlackEngine-Demo2D/tree/a40f763) 与 [Demo3D](https://github.com/neko233-com/BlackEngine-Demo3D/tree/f649377) 已在 macOS 验证当前 Wang 的 VM、native 测试与 AOT 出图。分别按独立仓 README 复现。NetSync 和 MiniGame-WX 未在本轮复验。四端平台验证仍以 `BlackEngine-demo-ios` 为准。
+
+[CardBattle 手牌](https://github.com/neko233-com/BlackEngine-template-CardBattle/blob/76c30cd/Hand.md) 在独立仓运行。上述三个演示自带软件绘制。若要区分镜头、采样与插图的影响，另跑[引擎 CPU 对照样例](../examples/card-lighting/README.md)。
 
 ### 行为与产物
 

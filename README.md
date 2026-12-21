@@ -1,6 +1,9 @@
 # BlackEngine
 
-BlackEngine 是用 Wang 开发的 2D / 3D 引擎和 Windows 编辑器。引擎、原生编辑器、独立制作管理工具、离线模板和共享包在同一私有仓库维护。
+BlackEngine 是用 Wang 开发的 2D / 3D 引擎和原生编辑器。引擎、编辑器、制作管理工具、离线模板和共享包在同一仓库维护。
+
+- [手牌交互与图集](https://github.com/neko233-com/BlackEngine-template-CardBattle/blob/76c30cd/Hand.md) · [镜头与采样对照](examples/card-lighting/README.md) · [Agent 拼装 Prefab](docs/agent-cli.md#拼装-prefab)
+- [战后领牌与四个可选库](examples/optional-gameplay/README.md) · [Steam 桌面客户端](docs/steam-sdk.md) · [跨仓开发目标](openspec/changes/engine-ecosystem-goal/tasks.md)
 
 - [编辑器实测与生产差距](docs/editor-production.md) · [全部未勾选事项](docs/production-backlog.md) · [本机草稿恢复](editor/docs/document-history.md)
 - 官方可选库包括 [Text Animation Component](packages/text-animation/README.md)、[视频播放](packages/video/README.md)、[相机小地图与自定义图片遮罩](packages/image-view/README.md) 和[区域审核资源](docs/asset-audit.md)。

@@ -1,0 +1,152 @@
+// Offline import for the 1254-square Starfall source. Preserve pixel values,
+// expand RGB to opaque RGBA, and discard ancillary metadata after CRC checks.
+import binary;
+import checksum;
+import png;
+import zlib;
+
+@Version("1")
+
+fn IsUpper(value: int32) -> bool { return value >= 65 && value <= 90; }
+
+pub fn Validate(source: bytes) -> string {
+    let size = source.Len();
+    if (size < 65 || size > 8388608) { return "size"; }
+    if (binary.read_be(source, 0, 4) != 0x89504e47 || binary.read_be(source, 4, 4) != 0x0d0a1a0a) {
+        return "signature";
+    }
+    let crc = checksum.new_crc32();
+    var p: int32 = 8;
+    var hasData = false;
+    var closed = false;
+    var palette = false;
+    while (p < size) {
+        if (size-p < 12) { return "truncated_chunk"; }
+        let length = binary.read_be(source, p, 4);
+        if (length > (size-p-12) as int64) { return "invalid_length"; }
+        let n = length as int32;
+        let tag = binary.read_be(source, p+4, 4);
+        var i: int32 = 0;
+        while (i < 4) {
+            let c = source[p+4+i] as int32;
+            if (!IsUpper(c) && (i == 2 || c < 97 || c > 122)) { return "chunk_name"; }
+            i += 1;
+        }
+        crc.reset();
+        if (!crc.write_window(source, p+4, n+4) || crc.sum() != binary.read_be(source, p+8+n, 4)) {
+            return "crc";
+        }
+        if (p == 8) {
+            if (tag != 0x49484452 || n != 13) { return "ihdr"; }
+            if (binary.read_be(source, 16, 4) != 1254 || binary.read_be(source, 20, 4) != 1254) {
+                return "dimensions";
+            }
+            if (source[24] != 8 || (source[25] != 2 && source[25] != 6) ||
+                source[26] != 0 || source[27] != 0 || source[28] != 0) { return "format"; }
+        } else if (tag == 0x49444154) {
+            if (closed) { return "split_idat"; }
+            hasData = true;
+        } else if (tag == 0x49454e44) {
+            if (n != 0 || p+12 != size || !hasData) { return "iend"; }
+            return "";
+        } else if (tag == 0x504c5445) {
+            if (hasData || palette || n < 3 || n > 768 || n % 3 != 0) { return "palette"; }
+            palette = true;
+        } else {
+            if (IsUpper(source[p+4] as int32)) { return "unknown_critical_chunk"; }
+            // Never lose transparency or drop animation frames silently.
+            if (tag == 0x74524e53 || tag == 0x6163544c) { return "unsupported_transparency_or_animation"; }
+            if (hasData) { closed = true; }
+        }
+        p += n + 12;
+    }
+    return "missing_iend";
+}
+
+fn Abs(value: int32) -> int32 {
+    if (value < 0) { return -value; }
+    return value;
+}
+
+fn Predictor(filter: int32, a: int32, b: int32, c: int32) -> int32 {
+    if (filter == 0) { return 0; }
+    if (filter == 1) { return a; }
+    if (filter == 2) { return b; }
+    if (filter == 3) { return (a+b)/2; }
+    let da = Abs(b-c);
+    let db = Abs(a-c);
+    let dc = Abs(a+b-2*c);
+    if (da <= db && da <= dc) { return a; }
+    if (db <= dc) { return b; }
+    return c;
+}
+
+fn Convert(source: bytes) -> bytes {
+    let error = Validate(source);
+    if (error != "") { Panic("original.png: " + error); }
+    let blob = Bytes.New(source.Len());
+    var p: int32 = 33;
+    var count: int32 = 0;
+    while (p < source.Len()) {
+        let size = binary.read_be(source, p, 4);
+        let n = size as int32;
+        if (binary.read_be(source, p+4, 4) == 0x49444154) {
+            binary.copy(blob, count, source, p+8, n);
+            count += n;
+        }
+        p += n+12;
+    }
+    var channels: int32 = 3;
+    if (source[25] == 6) { channels = 4; }
+    let stride = 1254 * channels + 1;
+    let maxOutput = stride * 1254;
+    // Leave room for power-of-two buffer growth, then enforce the exact row count.
+    let decoded = zlib.decode_window(blob, 0, count, count, 8388608, 2000000000);
+    if (!decoded.ok) { Panic("IDAT: " + decoded.code); }
+    if (decoded.data.Len() != maxOutput) { Panic("IDAT: scanline count"); }
+    let rgba = Bytes.New(6290064);
+    var y: int32 = 0;
+    while (y < 1254) {
+        let row = y*stride;
+        let filter = decoded.data[row] as int32;
+        if (filter > 4) { Panic("IDAT: filter"); }
+        var x: int32 = 0;
+        while (x < 1254) {
+            let dst = y*5016+x*4;
+            rgba[dst+3] = 255;
+            var i: int32 = 0;
+            while (i < channels) {
+                var a: int32 = 0;
+                var b: int32 = 0;
+                var c: int32 = 0;
+                if (x > 0) { a = rgba[dst+i-4] as int32; }
+                if (y > 0) { b = rgba[dst+i-5016] as int32; }
+                if (x > 0 && y > 0) { c = rgba[dst+i-5020] as int32; }
+                let d = decoded.data[row+1+x*channels+i] as int32;
+                rgba[dst+i] = (d + Predictor(filter,a,b,c))%256;
+                i += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    return rgba;
+}
+
+fn main() {
+    let source = Sys.FsReadByteBuf("build/card-lighting/original.png");
+    let rgba = Convert(source);
+    let encoded = png.encode_rgba8(rgba, 0, 1254, 1254, 5016, 8388608);
+    if (!encoded.ok) { Panic(encoded.code); }
+    let output = encoded.data;
+    let verified = png.decode_rgba8(output, 0, output.Len(), 8388608, 6290064);
+    Assert(verified.ok && verified.data.Len() == rgba.Len());
+    var i: int32 = 0;
+    while (i < rgba.Len()) {
+        Assert(verified.data[i] == rgba[i]);
+        i += 1;
+    }
+    let result = Sys.FsWriteByteBuf("examples/card-lighting/starfall.png", output);
+    Assert(Json.AsBool(Json.Get(result, "ok")));
+    Io.Println("starfall.png RGBA8 verified bytes=" + ToString(rgba.Len()));
+}
