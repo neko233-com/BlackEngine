@@ -266,7 +266,7 @@ Vendoring 到 `packages/blackengine-{pbr,battlenumber,template-pbr,template-npr}
 
 | 项目 | 仓库 | 类型 | 测试 |
 | --- | --- | --- | --- |
-| `BlackEngine-template-CardBattle` | https://github.com/neko233-com/BlackEngine-template-CardBattle | 渲染模板（3D 三路卡牌战场 / 翻牌） | 5 用例（VM+native） |
+| `BlackEngine-template-CardBattle` | https://github.com/neko233-com/BlackEngine-template-CardBattle | 渲染模板（3D 三路卡牌战场 / 翻牌） | 8 用例（VM+native） |
 
 - 纯 Wang 软件 3D 渲染：透视相机、三路战线、定向卡牌薄盒射线求交、真实厚度卡边（翻牌中段可见）、圆角裁切、地面软阴影、发光战线与单格棋盘。
 - 程序化卡面/卡背：稀有度边框（普通/稀有/史诗/传说）、全息镭射条带与视角光泽、费用/战力圆珠与 3x5 数字点阵、名称铭牌、四芒星卡背徽记。
@@ -285,3 +285,12 @@ Vendoring 到 `packages/blackengine-{pbr,battlenumber,template-pbr,template-npr}
 - 场景新增 `silk ax ay az bx by bz sag thickness kind`，在卡牌与地面之上绘制 3D 蛛丝（垂坠曲线 + 发光核心 + 锚点结），支持 4 种效果：`0 thread`（单丝）、`1 twin cinch`（双股束带）、`2 twist lash`（绞纹抽绳）、`3 beaded barb`（串珠倒刺）。
 - 默认场景 12 根蛛丝绑定中央翻牌与相邻卡/战场；夹具 4 根蛛丝各覆盖一种 kind。`Stats`/`DemoReport` 新增 `silkPixels`、`silkCurves`、`silkKnots`。
 - 测试验证：4 种 kind 画面两两不同、线宽与 sag 响应、锚点/曲线中点投影像素亮度、蜘蛛正反面红白特征像素、无蛛丝时 silkPixels=0 且哈希变化；VM/native 6 用例与根测试 VM/native 14/14 全过；标签 `v0.3.0` 与 GitHub Release 已发布。
+
+#### `BlackEngine-template-CardBattle` v0.4.0：像素/卡包风格、边框氛围、单路/全局特效、3D 抽卡与开卡动画
+
+- 恢复 `style 4 = pixel`（像素卡面/卡背）并新增 `style 5 = booster`（卡包正背包装）；默认场景扩至 13 张牌覆盖全部 6 种风格。
+- 每张卡新增 `aura` 字段（`0 none / 1 ember / 2 frost / 3 toxic / 4 radiant`）实现 4 种边框氛围特效，`Stats.auraPixels` 统计。
+- 场景新增 `lane_fx <lane> <kind> <phase>`（5 种单路打出特效：nova / lightning / flame / vortex / heal）与 `global_fx <kind> <phase>`（5 种全局特效：aurora / storm / shockwave / golden rays / void nebula），新增 `bad_lane_fx` / `bad_global_fx` 解析错误码。
+- 新增 `select <idx> <lift> <yawDelta>` 3D 交互姿态：选中卡抬起偏转 + 脉动边框 + 地面光环/浮尘，`Stats.selectPixels` 统计；越界 `bad_select`。
+- 新增 `src/Anim.wang`（`DrawFrame` 抽卡飞行翻面、`PackFrame` 卡包两半裂开 + 5 卡扇形飞出翻面 + 光柱爆闪、`InteractFrame` 选中交互）与 `src/Showcase.wang`（保存 7 张展示帧到 `build/shots/`）。
+- 测试：模板 3 个文件 8 用例 VM/native 全过；根测试 `cardbattle_template_flip_and_back_work` 与资源断言同步升级，VM/native 全量通过；标签 `v0.4.0` 与 GitHub Release 已发布。
