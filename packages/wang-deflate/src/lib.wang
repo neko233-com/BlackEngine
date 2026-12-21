@@ -1,0 +1,421 @@
+// wang-deflate — clean-room DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952)
+// decompression over lowercase hex byte windows. Depends on wang-bytes and wang-crc.
+//
+// Scope: decompression only. Compression/writing is intentionally not claimed yet.
+
+import bytes;
+import crc;
+
+pub class InflateResult {
+    Ok: bool;
+    Error: string;
+    Hex: string;
+    ConsumedBytes: int32;
+    OutputBytes: int32;
+}
+
+class BitReader {
+    Hex: string;
+    BytePos: int32;
+    BitPos: int32;
+    Error: string;
+}
+
+class HuffTable {
+    Lengths: List<int32>;
+    RevCodes: List<int32>;
+    MaxBits: int32;
+}
+
+fn Pow2(n: int32) -> int64 {
+    var p: int64 = 1;
+    var i: int32 = 0;
+    while (i < n) { p = p * 2; i += 1; }
+    return p;
+}
+
+fn ReadBit(r: BitReader) -> int64 {
+    if (r.Error != "") { return 0; }
+    if (r.BytePos as int64 * 2 >= r.Hex.Len()) {
+        r.Error = "unexpected_eof";
+        return 0;
+    }
+    let b: int64 = bytes.ByteAt(r.Hex, r.BytePos as int64);
+    let bit: int64 = (b / Pow2(r.BitPos)) % 2;
+    r.BitPos += 1;
+    if (r.BitPos == 8) {
+        r.BitPos = 0;
+        r.BytePos += 1;
+    }
+    return bit;
+}
+
+fn ReadBits(r: BitReader, n: int32) -> int64 {
+    var v: int64 = 0;
+    var p: int64 = 1;
+    var i: int32 = 0;
+    while (i < n) {
+        v += ReadBit(r) * p;
+        p *= 2;
+        i += 1;
+    }
+    return v;
+}
+
+fn AlignToByte(r: BitReader) -> void {
+    if (r.BitPos != 0) {
+        r.BitPos = 0;
+        r.BytePos += 1;
+    }
+}
+
+fn ReverseBits(code: int64, len: int32) -> int32 {
+    var out: int64 = 0;
+    var c: int64 = code;
+    var i: int32 = 0;
+    while (i < len) {
+        out = out * 2 + (c % 2);
+        c = c / 2;
+        i += 1;
+    }
+    return out as int32;
+}
+
+fn BuildHuffman(lengths: List<int32>) -> HuffTable {
+    let counts: List<int32> = List.New();
+    let nextCode: List<int64> = List.New();
+    var i: int32 = 0;
+    while (i < 16) { counts.Push(0); nextCode.Push(0); i += 1; }
+    var maxBits: int32 = 0;
+    i = 0;
+    while (i < lengths.Len()) {
+        let n: int32 = lengths.Get(i);
+        if (n > 0) {
+            counts.Set(n, counts.Get(n) + 1);
+            if (n > maxBits) { maxBits = n; }
+        }
+        i += 1;
+    }
+    var code: int64 = 0;
+    var bits: int32 = 1;
+    while (bits <= maxBits) {
+        code = (code + counts.Get(bits - 1) as int64) * 2;
+        nextCode.Set(bits, code);
+        bits += 1;
+    }
+    let rev: List<int32> = List.New();
+    i = 0;
+    while (i < lengths.Len()) {
+        let n: int32 = lengths.Get(i);
+        if (n == 0) {
+            rev.Push(0);
+        } else {
+            let canonical: int64 = nextCode.Get(n);
+            nextCode.Set(n, canonical + 1);
+            rev.Push(ReverseBits(canonical, n));
+        }
+        i += 1;
+    }
+    return new HuffTable { Lengths: lengths, RevCodes: rev, MaxBits: maxBits };
+}
+
+fn DecodeSymbol(r: BitReader, t: HuffTable) -> int32 {
+    if (t.MaxBits == 0) {
+        r.Error = "empty_huffman_table";
+        return -1;
+    }
+    var reversed: int32 = 0;
+    var p: int64 = 1;
+    var len: int32 = 1;
+    while (len <= t.MaxBits) {
+        reversed += (ReadBit(r) * p) as int32;
+        if (r.Error != "") { return -1; }
+        var sym: int32 = 0;
+        while (sym < t.Lengths.Len()) {
+            if (t.Lengths.Get(sym) == len && t.RevCodes.Get(sym) == reversed) {
+                return sym;
+            }
+            sym += 1;
+        }
+        p *= 2;
+        len += 1;
+    }
+    r.Error = "invalid_huffman_code";
+    return -1;
+}
+
+fn FixedLiteralLengths() -> List<int32> {
+    let lengths: List<int32> = List.New();
+    var i: int32 = 0;
+    while (i < 288) {
+        if (i <= 143) { lengths.Push(8); }
+        else if (i <= 255) { lengths.Push(9); }
+        else if (i <= 279) { lengths.Push(7); }
+        else { lengths.Push(8); }
+        i += 1;
+    }
+    return lengths;
+}
+
+fn FixedDistanceLengths() -> List<int32> {
+    let lengths: List<int32> = List.New();
+    var i: int32 = 0;
+    while (i < 32) { lengths.Push(5); i += 1; }
+    return lengths;
+}
+
+fn ClOrder() -> List<int32> {
+    let order: List<int32> = List.New();
+    let values: [int32] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    var i: int32 = 0;
+    while (i < values.Len()) { order.Push(values.Get(i)); i += 1; }
+    return order;
+}
+
+fn LengthBase(sym: int32) -> int32 {
+    let base: [int32] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+    return base.Get(sym - 257);
+}
+
+fn LengthExtra(sym: int32) -> int32 {
+    let extra: [int32] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+    return extra.Get(sym - 257);
+}
+
+fn DistanceBase(sym: int32) -> int32 {
+    let base: [int32] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+    return base.Get(sym);
+}
+
+fn DistanceExtra(sym: int32) -> int32 {
+    let extra: [int32] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+    return extra.Get(sym);
+}
+
+fn DecodeDynamicTables(r: BitReader) -> List<HuffTable> {
+    let empty: List<HuffTable> = List.New();
+    let hlit: int32 = (ReadBits(r, 5) + 257) as int32;
+    let hdist: int32 = (ReadBits(r, 5) + 1) as int32;
+    let hclen: int32 = (ReadBits(r, 4) + 4) as int32;
+    if (r.Error != "") { return empty; }
+    let order: List<int32> = ClOrder();
+    let clLengths: List<int32> = List.New();
+    var i: int32 = 0;
+    while (i < 19) { clLengths.Push(0); i += 1; }
+    i = 0;
+    while (i < hclen) {
+        let pos: int32 = order.Get(i);
+        clLengths.Set(pos, ReadBits(r, 3) as int32);
+        i += 1;
+    }
+    if (r.Error != "") { return empty; }
+    let clTable: HuffTable = BuildHuffman(clLengths);
+    let total: int32 = hlit + hdist;
+    let lengths: List<int32> = List.New();
+    var idx: int32 = 0;
+    while (idx < total) {
+        let sym: int32 = DecodeSymbol(r, clTable);
+        if (sym < 0) { return empty; }
+        if (sym <= 15) {
+            lengths.Push(sym);
+            idx += 1;
+        } else if (sym == 16) {
+            if (lengths.Len() == 0) { r.Error = "repeat_without_previous"; return empty; }
+            let repeat: int32 = (ReadBits(r, 2) + 3) as int32;
+            if (idx + repeat > total) { r.Error = "repeat_overflow"; return empty; }
+            let prev: int32 = lengths.Get(lengths.Len() - 1);
+            var k: int32 = 0;
+            while (k < repeat) { lengths.Push(prev); k += 1; }
+            idx += repeat;
+        } else if (sym == 17) {
+            let repeat: int32 = (ReadBits(r, 3) + 3) as int32;
+            if (idx + repeat > total) { r.Error = "repeat_overflow"; return empty; }
+            var k: int32 = 0;
+            while (k < repeat) { lengths.Push(0); k += 1; }
+            idx += repeat;
+        } else {
+            let repeat: int32 = (ReadBits(r, 7) + 11) as int32;
+            if (idx + repeat > total) { r.Error = "repeat_overflow"; return empty; }
+            var k: int32 = 0;
+            while (k < repeat) { lengths.Push(0); k += 1; }
+            idx += repeat;
+        }
+    }
+    if (r.Error != "") { return empty; }
+    let litLengths: List<int32> = List.New();
+    i = 0;
+    while (i < hlit) { litLengths.Push(lengths.Get(i)); i += 1; }
+    let distLengths: List<int32> = List.New();
+    i = 0;
+    while (i < hdist) { distLengths.Push(lengths.Get(hlit + i)); i += 1; }
+    let tables: List<HuffTable> = List.New();
+    tables.Push(BuildHuffman(litLengths));
+    tables.Push(BuildHuffman(distLengths));
+    return tables;
+}
+
+pub fn InflateRaw(compressedHex: string, expectedSize: int32) -> InflateResult {
+    let r: BitReader = new BitReader { Hex: compressedHex.ToLower(), BytePos: 0, BitPos: 0, Error: "" };
+    let output: List<int64> = List.New();
+    let fixedLit: HuffTable = BuildHuffman(FixedLiteralLengths());
+    let fixedDist: HuffTable = BuildHuffman(FixedDistanceLengths());
+    var blockCount: int32 = 0;
+    var finalBlock: bool = false;
+    while (!finalBlock && r.Error == "") {
+        blockCount += 1;
+        if (blockCount > 100000) { r.Error = "too_many_blocks"; break; }
+        let bfinal: int64 = ReadBits(r, 1);
+        let btype: int64 = ReadBits(r, 2);
+        if (r.Error != "") { break; }
+        finalBlock = bfinal == 1;
+        if (btype == 0) {
+            AlignToByte(r);
+            let len: int32 = bytes.ReadU16LE(r.Hex, r.BytePos as int64) as int32;
+            let nlen: int32 = bytes.ReadU16LE(r.Hex, (r.BytePos + 2) as int64) as int32;
+            if ((len + nlen) != 65535) { r.Error = "bad_stored_nlen"; break; }
+            r.BytePos += 4;
+            var k: int32 = 0;
+            while (k < len) {
+                output.Push(bytes.ByteAt(r.Hex, r.BytePos as int64));
+                r.BytePos += 1;
+                k += 1;
+            }
+        } else {
+            var lit: HuffTable = fixedLit;
+            var dist: HuffTable = fixedDist;
+            var dynamic: List<HuffTable> = List.New();
+            if (btype == 2) {
+                dynamic = DecodeDynamicTables(r);
+                if (r.Error != "" || dynamic.Len() != 2) {
+                    if (r.Error == "") { r.Error = "bad_dynamic_tables"; }
+                    break;
+                }
+                lit = dynamic.Get(0);
+                dist = dynamic.Get(1);
+            } else if (btype == 3) {
+                r.Error = "reserved_block_type";
+                break;
+            }
+            while (r.Error == "") {
+                let sym: int32 = DecodeSymbol(r, lit);
+                if (sym < 0) { break; }
+                if (sym < 256) {
+                    output.Push(sym as int64);
+                } else if (sym == 256) {
+                    break;
+                } else {
+                    if (sym > 285) { r.Error = "bad_length_symbol"; break; }
+                    let length: int32 = LengthBase(sym) + (ReadBits(r, LengthExtra(sym)) as int32);
+                    let dsym: int32 = DecodeSymbol(r, dist);
+                    if (dsym < 0) { break; }
+                    if (dsym > 29) { r.Error = "bad_distance_symbol"; break; }
+                    let distance: int32 = DistanceBase(dsym) + (ReadBits(r, DistanceExtra(dsym)) as int32);
+                    if (distance <= 0 || distance > output.Len()) {
+                        r.Error = "distance_before_output";
+                        break;
+                    }
+                    var k: int32 = 0;
+                    while (k < length) {
+                        let src: int32 = output.Len() - distance;
+                        output.Push(output.Get(src));
+                        k += 1;
+                    }
+                }
+            }
+        }
+        if (finalBlock && r.Error == "") { AlignToByte(r); }
+    }
+    if (r.Error != "") {
+        return new InflateResult { Ok: false, Error: r.Error, Hex: "", ConsumedBytes: r.BytePos, OutputBytes: output.Len() };
+    }
+    if (expectedSize >= 0 && output.Len() != expectedSize) {
+        return new InflateResult { Ok: false, Error: "output_size_mismatch", Hex: "", ConsumedBytes: r.BytePos, OutputBytes: output.Len() };
+    }
+    var hex: string = "";
+    var i: int32 = 0;
+    while (i < output.Len()) {
+        hex += bytes.HexByte(output.Get(i));
+        i += 1;
+    }
+    return new InflateResult { Ok: true, Error: "", Hex: hex, ConsumedBytes: r.BytePos, OutputBytes: output.Len() };
+}
+
+pub fn InflateZlib(zlibHex: string) -> InflateResult {
+    let h: string = zlibHex.ToLower();
+    if (h.Len() < 12) {
+        return new InflateResult { Ok: false, Error: "truncated_zlib_header", Hex: "", ConsumedBytes: 0, OutputBytes: 0 };
+    }
+    let cmf: int64 = bytes.ByteAt(h, 0);
+    let flg: int64 = bytes.ByteAt(h, 1);
+    if (cmf % 16 != 8) {
+        return new InflateResult { Ok: false, Error: "unsupported_zlib_method", Hex: "", ConsumedBytes: 0, OutputBytes: 0 };
+    }
+    if ((cmf * 256 + flg) % 31 != 0) {
+        return new InflateResult { Ok: false, Error: "bad_zlib_checksum", Hex: "", ConsumedBytes: 0, OutputBytes: 0 };
+    }
+    var start: int32 = 2;
+    if ((flg / 32) % 2 == 1) { start = 6; } // FDICT bit 5
+    let body: string = bytes.SliceBytes(h, start as int64, h.Len() / 2 - start);
+    let raw: InflateResult = InflateRaw(body, -1);
+    if (!raw.Ok) { return raw; }
+    let trailerPos: int64 = (start + raw.ConsumedBytes) as int64;
+    let expectedAdler: int64 = bytes.ReadU32BE(h, trailerPos);
+    let actualAdler: int64 = crc.Adler32(raw.Hex);
+    if (expectedAdler != actualAdler) {
+        return new InflateResult { Ok: false, Error: "adler32_mismatch", Hex: "", ConsumedBytes: start + raw.ConsumedBytes, OutputBytes: raw.OutputBytes };
+    }
+    return new InflateResult { Ok: true, Error: "", Hex: raw.Hex, ConsumedBytes: start + raw.ConsumedBytes, OutputBytes: raw.OutputBytes };
+}
+
+fn SkipUntilZero(h: string, pos: int32) -> int32 {
+    var p: int32 = pos;
+    let total: int32 = h.Len() / 2;
+    while (p < total && bytes.ByteAt(h, p as int64) != 0) { p += 1; }
+    if (p >= total) { return -1; }
+    return p + 1;
+}
+
+pub fn InflateGzip(gzipHex: string) -> InflateResult {
+    let h: string = gzipHex.ToLower();
+    if (h.Len() < 20 || bytes.SliceBytes(h, 0, 2) != "1f8b") {
+        return new InflateResult { Ok: false, Error: "not_gzip", Hex: "", ConsumedBytes: 0, OutputBytes: 0 };
+    }
+    let method: int64 = bytes.ByteAt(h, 2);
+    if (method != 8) {
+        return new InflateResult { Ok: false, Error: "unsupported_gzip_method", Hex: "", ConsumedBytes: 0, OutputBytes: 0 };
+    }
+    let flags: int64 = bytes.ByteAt(h, 3);
+    var pos: int32 = 10;
+    if ((flags / 4) % 2 == 1) { // FEXTRA bit 2
+        if (pos + 2 > h.Len() / 2) { return new InflateResult { Ok: false, Error: "truncated_extra", Hex: "", ConsumedBytes: 0, OutputBytes: 0 }; }
+        let xlen: int32 = bytes.ReadU16LE(h, pos as int64) as int32;
+        pos += 2 + xlen;
+    }
+    if ((flags / 8) % 2 == 1) { // FNAME bit 3
+        pos = SkipUntilZero(h, pos);
+        if (pos < 0) { return new InflateResult { Ok: false, Error: "truncated_name", Hex: "", ConsumedBytes: 0, OutputBytes: 0 }; }
+    }
+    if ((flags / 16) % 2 == 1) { // FCOMMENT bit 4
+        pos = SkipUntilZero(h, pos);
+        if (pos < 0) { return new InflateResult { Ok: false, Error: "truncated_comment", Hex: "", ConsumedBytes: 0, OutputBytes: 0 }; }
+    }
+    if ((flags / 2) % 2 == 1) { pos += 2; } // FHCRC bit 1
+    let total: int32 = h.Len() / 2;
+    if (pos + 8 > total) {
+        return new InflateResult { Ok: false, Error: "truncated_gzip_trailer", Hex: "", ConsumedBytes: 0, OutputBytes: 0 };
+    }
+    let body: string = bytes.SliceBytes(h, pos as int64, total - 8 - pos);
+    let raw: InflateResult = InflateRaw(body, -1);
+    if (!raw.Ok) { return raw; }
+    let trailerPos: int64 = (pos + raw.ConsumedBytes) as int64;
+    let expectedCrc: int64 = bytes.ReadU32LE(h, trailerPos);
+    let expectedSize: int64 = bytes.ReadU32LE(h, trailerPos + 4);
+    let actualCrc: int64 = crc.Crc32(raw.Hex);
+    if (expectedCrc != actualCrc) {
+        return new InflateResult { Ok: false, Error: "crc32_mismatch", Hex: "", ConsumedBytes: pos + raw.ConsumedBytes, OutputBytes: raw.OutputBytes };
+    }
+    if (expectedSize != raw.OutputBytes as int64) {
+        return new InflateResult { Ok: false, Error: "isize_mismatch", Hex: "", ConsumedBytes: pos + raw.ConsumedBytes, OutputBytes: raw.OutputBytes };
+    }
+    return new InflateResult { Ok: true, Error: "", Hex: raw.Hex, ConsumedBytes: pos + raw.ConsumedBytes, OutputBytes: raw.OutputBytes };
+}

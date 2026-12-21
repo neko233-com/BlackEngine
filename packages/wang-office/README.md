@@ -10,7 +10,7 @@ Minimal OOXML writer/reader for DOCX, XLSX, PPTX, built on `wang-archive`.
 - `Pptx(slides)` / `PptxText(hex, slideCount)`
 - `EscapeXml` / `UnescapeXml`, `StrToHex` / `HexToStr`, `IntStr`
 
-Scope: stored-ZIP text-only packages with UTF-8 text; no styles/images/formulas or compressed ZIP reading.
+Scope: text-level OOXML packages with UTF-8 text. The reader supports both stored and DEFLATE-compressed ZIP entries through `wang-archive`/`wang-deflate`; the writer still emits stored ZIP. Styles, images, formulas and full Office object models are not implemented.
 
 ## Test
 ```bash
