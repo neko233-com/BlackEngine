@@ -10,7 +10,7 @@
 - `Pptx(slides)` / `PptxText(hex, slideCount)`
 - `EscapeXml` / `UnescapeXml`、`StrToHex` / `HexToStr`、`IntStr`
 
-边界：文本级 OOXML，支持 UTF-8 中文；读取侧通过 `wang-archive`/`wang-deflate` 同时支持 stored 与 DEFLATE 压缩 ZIP，写入侧仍生成 stored ZIP。暂无样式、图片、公式和完整 Office 对象模型。
+边界：文本级 OOXML，支持 UTF-8 中文；生成侧使用 DEFLATE 压缩 ZIP parts，读取侧通过 `wang-archive`/`wang-deflate` 同时支持 stored 与 DEFLATE。暂无样式、图片、公式和完整 Office 对象模型。
 
 ## 测试
 ```bash

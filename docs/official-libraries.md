@@ -24,8 +24,8 @@ BlackEngine 以纯源码 vendoring 方式接入 `github.com/neko233-com` 官方�
 | `packages/wang-yaml` | v0.1.0 `95d2bd5` | 安全 YAML 子集解析 | 配置/工具 |
 | `packages/wang-xml` | v0.1.0 `3651423` | XML DOM 解析与序列化 | 资源导入 |
 | `packages/wang-json-schema` | v0.1.0 `5b79515` | JSON Schema 子集校验 + JSON Pointer（依赖 wang-json） | 配置校验 |
-| `packages/wang-deflate` | v0.1.0 `0f7b1d0` | Raw DEFLATE/zlib/gzip 解压、Adler-32/CRC32/ISIZE 校验（依赖 wang-bytes、wang-crc） | ZIP/OOXML 解压基础库 |
-| `packages/wang-archive` | v0.2.0 `878dd55` | ZIP central directory 解析、stored/DEFLATE 读取、stored ZIP 写入 + CRC32（依赖 wang-deflate） | 资源打包、Office 包读取 |
+| `packages/wang-deflate` | v0.2.0 `b67ec77` | DEFLATE/LZ77/fixed-Huffman 压缩解压、zlib/gzip 打包、Adler-32/CRC32/ISIZE 校验（依赖 wang-bytes、wang-crc） | ZIP/OOXML 压缩基础库 |
+| `packages/wang-archive` | v0.3.0 `04a8801` | ZIP central directory 解析、stored/DEFLATE 读写、CRC32（依赖 wang-deflate） | 资源打包、Office 包读写 |
 | `packages/wang-kdf` | v0.1.0 `0a1d1e6` | PBKDF2-HMAC-SHA256 | 存档/凭据派生 |
 | `packages/wang-cron` | v0.1.0 `1beb3e6` | 5 字段 cron 解析/匹配（已迁移当前 Wang 语法） | 定时任务 |
 | `packages/wang-timerwheel` | v0.1.0 `ae52ef7` | 确定性时间轮 | 游戏定时器 |
@@ -99,7 +99,7 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 | `packages/hrouter-wang` | 第三方 | v0.2.0 `3d8942d` | Gin 风格路由：`:param`、`*wildcard`、`Group`、中间件链、`Lookup`/`NoRoute` |
 | `packages/wang-grpc` | 二方 | v0.2.0 `86161d2` | gRPC 帧编解码、MethodPath、17 个状态码与重试/HTTP 映射（依赖 wang-bytes） |
 | `packages/wwise-wang` | 第三方 | v0.2.0 `eb82b20` | WEM RIFF/RIFX 头解析、BNK 块枚举、FNV-1 32 位 short ID（依赖 wang-bytes） |
-| `packages/wang-office` | 二方 | v0.3.0 `5cf18aa` | DOCX/XLSX/PPTX 文本提取，支持 stored 与 DEFLATE 压缩 OOXML；写入侧仍为 stored ZIP（依赖 wang-archive + wang-bytes；支持 UTF-8 文本） |
+| `packages/wang-office` | 二方 | v0.4.0 `b2376b9` | DOCX/XLSX/PPTX 文本提取与 DEFLATE 压缩 OOXML 生成（依赖 wang-archive + wang-bytes；支持 UTF-8 文本） |
 | `packages/wang-ocr` | 二方 | v0.2.0 `967b8e3` | 灰度、Otsu/Threshold、4 连通域外接框、阅读序排序（依赖 wang-bytes） |
 | `packages/wang-av` | 二方 | v0.2.0 `95ce5a9` | PCM16 WAV 编解码头、单声道重采样、MP4 box 枚举与 mvhd 时长（依赖 wang-bytes） |
 
@@ -114,9 +114,9 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 
 ## 压缩与标准 OOXML（2026-12-21）
 
-新增 `wang-deflate` v0.1.0 `0f7b1d0`，并升级 `wang-archive` v0.2.0 `878dd55`、`wang-office` v0.3.0 `5cf18aa`：
+当前版本：`wang-deflate` v0.2.0 `b67ec77`、`wang-archive` v0.3.0 `04a8801`、`wang-office` v0.4.0 `b2376b9`。
 
-- `wang-deflate`：支持 stored/fixed-Huffman/dynamic-Huffman DEFLATE block、LZ77 重叠复制、zlib Adler-32、gzip CRC32/ISIZE 与可选 header 字段跳过；仅解压，不提供压缩写入。
-- `wang-archive`：改为从 EOCD + central directory 定位条目，支持 method 0 与 method 8，校验解压长度和 CRC32；明确拒绝 ZIP64、加密 ZIP 和不支持的压缩方法。
-- `wang-office`：可读取真实 DEFLATE 压缩的 DOCX/XLSX/PPTX 夹具并提取 UTF-8 文本；DOCX/XLSX/PPTX 生成器当前仍写 stored ZIP。
-- 三个库均带 `src/resources/manifest.json`、`src/Resources.wang` 和独立 `tests/resources/` 夹具；BlackEngine `SharedLibraries.test.wang` VM/native 7/7 通过。
+- `wang-deflate`：解压支持 stored/fixed-Huffman/dynamic-Huffman block、LZ77 重叠复制、zlib Adler-32、gzip CRC32/ISIZE 与可选 header 字段跳过；压缩使用确定性 greedy LZ77 + fixed-Huffman，并提供 zlib/gzip 打包。
+- `wang-archive`：EOCD + central directory 解析，支持 method 0/8 读取、CRC32 与长度校验；`AddStored`/`AddDeflated`/`Build` 支持两种 ZIP 写入；拒绝 ZIP64、加密 ZIP 和未知压缩方法。
+- `wang-office`：可读取真实 DEFLATE 压缩 DOCX/XLSX/PPTX，生成器也改为写 DEFLATE parts；支持 UTF-8 文本往返。样式、图片、公式和完整 OOXML 对象模型仍未实现。
+- 压缩写出已用系统 `gzip -t`、`Compress::Zlib` 和 `unzip -t` 交叉验证；三个库均带资源清单、`Resources.wang` 和独立测试夹具。BlackEngine `SharedLibraries.test.wang` VM/native 7/7 通过。

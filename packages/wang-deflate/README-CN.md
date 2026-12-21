@@ -8,16 +8,18 @@
 
 ## 当前能力
 
-v0.1.0 只实现解压方向：
+v0.2.0 已实现解压与确定性快速压缩：
 
 - stored、固定 Huffman、动态 Huffman DEFLATE block
 - LZ77 length/distance 复制，包括重叠回溯复制
 - zlib header 与 Adler-32 校验
 - gzip header 解析，可跳过 FEXTRA、FNAME、FCOMMENT、FHCRC 字段
 - gzip CRC32 与原始长度校验
+- greedy LZ77 + fixed-Huffman raw DEFLATE 压缩
+- zlib/gzip 打包并生成 Adler-32、CRC32、ISIZE 尾部
 - 内置资源清单与测试夹具
 
-尚未实现压缩器、gzip/zlib 写入、预置字典；ZIP method 8 由 `wang-archive` 接入。
+压缩器优先保证确定性、正确性和互操作，不构造动态 Huffman 树，也不追求极限压缩率；不支持预置字典。ZIP method 8 文件写入由 `wang-archive` 提供。
 
 ## 用法
 
@@ -31,6 +33,10 @@ if (!raw.Ok) {
 
 let z = deflate.InflateZlib(zlibHex);
 let g = deflate.InflateGzip(gzipHex);
+
+let rawPacked = deflate.CompressRaw(plainHex);
+let zlibPacked = deflate.PackZlib(plainHex);
+let gzipPacked = deflate.PackGzip(plainHex);
 ```
 
 `InflateRaw` 的第二个参数是期望解压字节数；未知长度传 `-1`。返回的 `Hex` 是解压后的小写 hex，`ConsumedBytes` 是压缩流消耗字节数。

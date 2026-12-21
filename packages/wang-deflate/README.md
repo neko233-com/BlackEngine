@@ -8,16 +8,18 @@ Pure-Wang decompression for **raw DEFLATE (RFC 1951)**, **zlib (RFC 1950)**, and
 
 ## Status
 
-v0.1.0 implements decompression only:
+v0.2.0 implements decompression and deterministic fast compression:
 
 - Stored, fixed-Huffman, and dynamic-Huffman DEFLATE blocks
 - LZ77 length/distance copies, including overlapping back-references
 - zlib header and Adler-32 verification
 - gzip header parsing for FEXTRA, FNAME, FCOMMENT, and FHCRC layout skipping
 - gzip CRC32 and original-size verification
+- Greedy LZ77 + fixed-Huffman raw DEFLATE compression
+- zlib and gzip packing with correct Adler-32/CRC32/ISIZE trailers
 - Embedded resource manifest and test fixtures
 
-Compression, gzip/zlib writing, dictionary presets, and ZIP archive integration are not part of this package's writer API yet. ZIP method 8 is handled by `wang-archive`.
+The compressor is deterministic and interoperable, but does not build dynamic Huffman trees or optimize for maximum ratio. Dictionary presets are not supported. ZIP method 8 file writing is exposed by `wang-archive`.
 
 ## Usage
 
@@ -31,6 +33,10 @@ if (!raw.Ok) {
 
 let z = deflate.InflateZlib(zlibHex);
 let g = deflate.InflateGzip(gzipHex);
+
+let rawPacked = deflate.CompressRaw(plainHex);
+let zlibPacked = deflate.PackZlib(plainHex);
+let gzipPacked = deflate.PackGzip(plainHex);
 ```
 
 `InflateRaw` accepts an expected uncompressed byte count. Pass `-1` when the size is unknown. The returned `Hex` is lowercase uncompressed data; `ConsumedBytes` is the number of compressed-stream bytes consumed.

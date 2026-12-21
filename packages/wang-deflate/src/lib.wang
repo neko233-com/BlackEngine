@@ -419,3 +419,181 @@ pub fn InflateGzip(gzipHex: string) -> InflateResult {
     }
     return new InflateResult { Ok: true, Error: "", Hex: raw.Hex, ConsumedBytes: pos + raw.ConsumedBytes, OutputBytes: raw.OutputBytes };
 }
+
+// ---------------------------------------------------------------------------
+// Compression: deterministic greedy LZ77 + fixed Huffman blocks (RFC 1951).
+// This favors simplicity and interoperability over maximum compression ratio.
+// ---------------------------------------------------------------------------
+
+pub class PackResult {
+    Ok: bool;
+    Error: string;
+    Hex: string;
+    InputBytes: int32;
+    OutputBytes: int32;
+}
+
+class BitSink {
+    Bytes: List<int64>;
+    Current: int64;
+    BitPos: int32;
+}
+
+fn NewBitSink() -> BitSink {
+    return new BitSink { Bytes: List.New(), Current: 0, BitPos: 0 };
+}
+
+fn WriteBits(sink: BitSink, value: int64, n: int32) -> void {
+    var v: int64 = value;
+    var i: int32 = 0;
+    while (i < n) {
+        if (v % 2 == 1) { sink.Current += Pow2(sink.BitPos); }
+        v = v / 2;
+        sink.BitPos += 1;
+        if (sink.BitPos == 8) {
+            sink.Bytes.Push(sink.Current);
+            sink.Current = 0;
+            sink.BitPos = 0;
+        }
+        i += 1;
+    }
+}
+
+fn FlushSink(sink: BitSink) -> string {
+    if (sink.BitPos > 0) { sink.Bytes.Push(sink.Current); }
+    var out: string = "";
+    var i: int32 = 0;
+    while (i < sink.Bytes.Len()) {
+        out += bytes.HexByte(sink.Bytes.Get(i));
+        i += 1;
+    }
+    return out;
+}
+
+fn WriteHuffmanSymbol(sink: BitSink, table: HuffTable, sym: int32) -> void {
+    // RevCodes is the canonical code with bit order reversed for LSB-first reads.
+    WriteBits(sink, table.RevCodes.Get(sym) as int64, table.Lengths.Get(sym));
+}
+
+fn Hash3(h: string, pos: int32, n: int32) -> int32 {
+    if (pos + 2 >= n) { return -1; }
+    let b0: int64 = bytes.ByteAt(h, pos as int64);
+    let b1: int64 = bytes.ByteAt(h, (pos + 1) as int64);
+    let b2: int64 = bytes.ByteAt(h, (pos + 2) as int64);
+    return (((b0 * 257 + b1) * 257 + b2) % 32768) as int32;
+}
+
+fn LengthCode(length: int32) -> int32 {
+    var i: int32 = 0;
+    while (i < 29) {
+        let sym: int32 = 257 + i;
+        let base: int32 = LengthBase(sym);
+        let extraBits: int32 = LengthExtra(sym);
+        let maximum: int32 = base + Pow2(extraBits) as int32 - 1;
+        if (length <= maximum) { return sym; }
+        i += 1;
+    }
+    return 285;
+}
+
+fn DistanceCode(distance: int32) -> int32 {
+    var i: int32 = 0;
+    while (i < 30) {
+        let base: int32 = DistanceBase(i);
+        let extraBits: int32 = DistanceExtra(i);
+        let maximum: int32 = base + Pow2(extraBits) as int32 - 1;
+        if (distance <= maximum) { return i; }
+        i += 1;
+    }
+    return 29;
+}
+
+pub fn CompressRaw(inputHex: string) -> PackResult {
+    let h: string = inputHex.ToLower();
+    let n: int32 = (h.Len() / 2) as int32;
+    if (h.Len() % 2 != 0) {
+        return new PackResult { Ok: false, Error: "odd_hex_length", Hex: "", InputBytes: n, OutputBytes: 0 };
+    }
+
+    let litTable: HuffTable = BuildHuffman(FixedLiteralLengths());
+    let distTable: HuffTable = BuildHuffman(FixedDistanceLengths());
+    let sink: BitSink = NewBitSink();
+    WriteBits(sink, 1, 1); // BFINAL
+    WriteBits(sink, 1, 2); // BTYPE=01 fixed Huffman
+
+    let heads: List<int32> = List.New();
+    var hi: int32 = 0;
+    while (hi < 32768) { heads.Push(-1); hi += 1; }
+
+    var pos: int32 = 0;
+    while (pos < n) {
+        var matchLength: int32 = 0;
+        var matchDistance: int32 = 0;
+        let hash: int32 = Hash3(h, pos, n);
+        if (hash >= 0) {
+            let candidate: int32 = heads.Get(hash);
+            if (candidate >= 0) {
+                let distance: int32 = pos - candidate;
+                if (distance >= 1 && distance <= 32768) {
+                    let maxLength: int32 = n - pos;
+                    var limit: int32 = 258;
+                    if (maxLength < limit) { limit = maxLength; }
+                    var matched: int32 = 0;
+                    while (matched < limit) {
+                        let a: int64 = bytes.ByteAt(h, (candidate + matched) as int64);
+                        let b: int64 = bytes.ByteAt(h, (pos + matched) as int64);
+                        if (a != b) { break; }
+                        matched += 1;
+                    }
+                    if (matched >= 3) {
+                        matchLength = matched;
+                        matchDistance = distance;
+                    }
+                }
+            }
+            heads.Set(hash, pos);
+        }
+
+        if (matchLength >= 3) {
+            let lsym: int32 = LengthCode(matchLength);
+            WriteHuffmanSymbol(sink, litTable, lsym);
+            let lextraBits: int32 = LengthExtra(lsym);
+            if (lextraBits > 0) {
+                WriteBits(sink, (matchLength - LengthBase(lsym)) as int64, lextraBits);
+            }
+            let dsym: int32 = DistanceCode(matchDistance);
+            WriteHuffmanSymbol(sink, distTable, dsym);
+            let dextraBits: int32 = DistanceExtra(dsym);
+            if (dextraBits > 0) {
+                WriteBits(sink, (matchDistance - DistanceBase(dsym)) as int64, dextraBits);
+            }
+            pos += matchLength;
+        } else {
+            WriteHuffmanSymbol(sink, litTable, bytes.ByteAt(h, pos as int64) as int32);
+            pos += 1;
+        }
+    }
+
+    WriteHuffmanSymbol(sink, litTable, 256);
+    let out: string = FlushSink(sink);
+    return new PackResult { Ok: true, Error: "", Hex: out, InputBytes: n, OutputBytes: out.Len() / 2 };
+}
+
+pub fn PackZlib(inputHex: string) -> PackResult {
+    let raw: PackResult = CompressRaw(inputHex);
+    if (!raw.Ok) { return raw; }
+    let adler: string = bytes.WriteU32BE(crc.Adler32(inputHex.ToLower()));
+    let out: string = "789c" + raw.Hex + adler;
+    return new PackResult { Ok: true, Error: "", Hex: out, InputBytes: raw.InputBytes, OutputBytes: out.Len() / 2 };
+}
+
+pub fn PackGzip(inputHex: string) -> PackResult {
+    let data: string = inputHex.ToLower();
+    let raw: PackResult = CompressRaw(data);
+    if (!raw.Ok) { return raw; }
+    let header: string = "1f8b0800000000000003";
+    let checksum: string = bytes.WriteU32LE(crc.Crc32(data));
+    let isize: string = bytes.WriteU32LE(raw.InputBytes as int64);
+    let out: string = header + raw.Hex + checksum + isize;
+    return new PackResult { Ok: true, Error: "", Hex: out, InputBytes: raw.InputBytes, OutputBytes: out.Len() / 2 };
+}

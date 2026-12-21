@@ -2,11 +2,11 @@
 
 [English](README.md) | 简体中文
 
-支持 **stored（method 0）** 与 **DEFLATE（method 8）** 条目的 ZIP 读取库，同时提供 stored ZIP 写入和 CRC32。
+支持 **stored（method 0）** 与 **DEFLATE（method 8）** 条目的 ZIP 读写库，并提供 CRC32。
 
 ## API
 
-- `NewZip` / `AddStored` / `Build`：生成 ZIP local header、central directory 和 EOCD。
+- `NewZip` / `AddStored` / `AddDeflated` / `Build`：生成 ZIP local header、central directory 和 EOCD；`AddDeflated` 使用确定性 fixed-Huffman DEFLATE。
 - `Parse`：读取 central directory，通过 local header 定位数据，校验长度与 CRC32，并使用 [`wang-deflate`](https://github.com/neko233-com/wang-deflate) 解压 method 8。
 - `Find`：按名称返回条目解压后的 hex 数据。
 - `Crc32`：按 hex 字节计算 ZIP CRC32。
@@ -14,7 +14,7 @@
 
 ## 边界
 
-写入侧仍只生成不压缩的 stored ZIP；尚未实现 DEFLATE 压缩、ZIP64、加密 ZIP、分卷和归档修改。长度为 0 的目录条目允许存在。
+DEFLATE 写入采用确定性 greedy LZ77 + fixed-Huffman，不是最优压缩率实现；尚未实现 ZIP64、加密 ZIP、分卷和归档修改。长度为 0 的目录条目允许存在。
 
 默认资源位于 `src/resources/`；仅测试使用的 ZIP 夹具位于 `tests/resources/`。
 
