@@ -4,6 +4,7 @@
 param()
 
 function Get-BeSyncGit {
+    if (!$IsWindows) { return (Get-Command git -CommandType Application | Select-Object -First 1).Source }
     $git = Get-Command git.exe -All | Where-Object {
         $_.FileVersionInfo.ProductName -eq 'Git' -or $_.FileVersionInfo.FileDescription -eq 'Git for Windows'
     } | Select-Object -First 1
@@ -21,7 +22,7 @@ function Invoke-BeSyncTool([string]$Exe,[string[]]$Arguments) {
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.RedirectStandardOutput = $start.RedirectStandardError = $true
-    $start.KillOnParentExit = $true
+    if ($null -ne $start.PSObject.Properties['KillOnParentExit']) { $start.KillOnParentExit = $true }
     $start.Environment['GIT_TERMINAL_PROMPT'] = '0'
     $start.Environment['GCM_INTERACTIVE'] = 'never'
     $start.Environment['GH_PROMPT_DISABLED'] = '1'
@@ -43,7 +44,7 @@ function Invoke-BeSyncTool([string]$Exe,[string[]]$Arguments) {
 }
 
 function Get-BeSyncRemote {
-    Invoke-BeSyncTool (Get-Command gh.exe).Source @('repo','view','neko233-com/BlackEngine',
+    Invoke-BeSyncTool (Get-Command gh -CommandType Application | Select-Object -First 1).Source @('repo','view','neko233-com/BlackEngine',
         '--json','nameWithOwner,visibility,defaultBranchRef') | ConvertFrom-Json -AsHashtable
 }
 

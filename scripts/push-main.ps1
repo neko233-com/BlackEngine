@@ -18,7 +18,7 @@ try {
     $meta=Get-BeSyncRemote
     if ($meta.nameWithOwner -cne 'neko233-com/BlackEngine' -or $meta.visibility -cne 'PRIVATE' -or
         $meta.defaultBranchRef.name -cne 'main') { throw 'Private main readback failed' }
-    $sha=Invoke-BeSyncTool (Get-Command gh.exe).Source @('api','repos/neko233-com/BlackEngine/commits/main','--jq','.sha')
+    $sha=Invoke-BeSyncTool (Get-Command gh -CommandType Application | Select-Object -First 1).Source @('api','repos/neko233-com/BlackEngine/commits/main','--jq','.sha')
     if ($sha -cne $sync.head -or (Invoke-BeSyncTool $git @('rev-parse','HEAD')) -cne $sha) {
         throw 'Local and remote heads differ after push. Inspect both before retrying.'
     }
