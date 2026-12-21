@@ -50,9 +50,13 @@ $args = @(
 & xcrun @args
 if ($LASTEXITCODE -ne 0) { throw 'Swift device compilation failed' }
 
-foreach ($name in 'default.bemesh','default.betex','default.beaudio','gameplay.wanglib','Player.metal','game.json') {
+foreach ($name in 'default.bemesh','default.betex','default.beaudio','gameplay.wanglib','Player.metal','game.json','platform-modules.json') {
     $src = Join-Path $player $name
     if (Test-Path -LiteralPath $src -PathType Leaf) { Copy-Item -LiteralPath $src -Destination $app -Force }
+}
+$platformSkills = Join-Path $player 'platform-skills'
+if (Test-Path -LiteralPath $platformSkills -PathType Container) {
+    Copy-Item -LiteralPath $platformSkills -Destination (Join-Path $app 'platform-skills') -Recurse -Force
 }
 $hd = Join-Path $player 'hd'
 if (Test-Path -LiteralPath (Join-Path $hd 'manifest.json') -PathType Leaf) {

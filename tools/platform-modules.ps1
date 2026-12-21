@@ -95,7 +95,7 @@ function Invoke-Hook([string]$event,[string]$skill,[string]$moduleId) {
     $item=Get-Item -LiteralPath $hook
     if ($item.LinkType) { throw "Linked platform hook: $hook" }
     & $item.FullName -Event $event -Module $moduleId -Platform $Platform -Skill $skill
-    if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Platform hook failed at $event ($moduleId)" }
+    if ((Test-Path variable:LASTEXITCODE) -and $LASTEXITCODE -ne 0) { throw "Platform hook failed at $event ($moduleId)" }
 }
 $module=Resolve-Module $Platform
 if (!$module) {
