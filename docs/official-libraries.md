@@ -13,16 +13,16 @@ BlackEngine 以纯源码 vendoring 方式接入 `github.com/neko233-com` 官方�
 | `packages/wang-gltf` | v0.3.0 `9fb5739` | glTF 2.0 / GLB 解析与 buffer 处理 | `src/tools/GltfInspect.wang`、`be asset gltf` |
 | `packages/wang-aseprite` | v0.3.0 `afe7753` | `.aseprite` 解析（帧/图层/cel/tag/palette/slice/tilemap）与 RGBA 合成 | `AsepriteImport`、编辑器 `.aseprite` 预览 |
 | `packages/touch-framework` | v0.1.0 `d4f8465` | 纯 Wang 确定性多点触控（Tap/Double Tap/Long Press/Swipe/Drag/Pinch/Rotate、固定/浮动摇杆、命中区域优先级） | 8 平台模块技能默认引用；VM/native 8/8 |
-| `packages/shared-core` | v0.1.0 `2735511` | 引擎/平台/Demo 共用确定性基础：数学、RNG、固定步长时钟、输入边沿、事件总线、BESC1 存档信封 | 8 平台模块技能与 `shared-core` 能力；`tests/SharedLibraries.test.wang` |
+
 | `packages/wang-fixed` | v0.1.0 `e3b8e0e` | Q16.16 定点数学、Vec2、三角函数 | 确定性模拟基础库 |
 | `packages/wang-spatial` | v0.1.0 `0327483` | AABB、圆、Ray-AABB 相交 | 2D 碰撞/拾取 |
 | `packages/wang-pathfinding` | v0.1.0 `2f7f214` | 网格 A* + 曼哈顿启发 | AI 寻路 |
 | `packages/wang-noise` | v0.1.0 `c8c60f8` | 确定性 Value/FBM/Worley 噪声 | 程序化地形/纹理 |
 | `packages/wang-websocket` | v0.1.0 `790f39c` | RFC 6455 握手与帧编解码 | 网络层 |
-| `packages/wang-msgpack` | v0.1.0 `a83eab0` | MessagePack 编解码 | 线协议/存档 |
+| `packages/wang-msgpack` | v0.1.0 `4c8fee1` | MessagePack 编解码（依赖 wang-bytes） | 线协议/存档 |
 | `packages/wang-yaml` | v0.1.0 `95d2bd5` | 安全 YAML 子集解析 | 配置/工具 |
 | `packages/wang-xml` | v0.1.0 `3651423` | XML DOM 解析与序列化 | 资源导入 |
-| `packages/wang-json-schema` | v0.1.0 `8c9ea32` | JSON Schema 子集校验 + JSON Pointer | 配置校验 |
+| `packages/wang-json-schema` | v0.1.0 `5b79515` | JSON Schema 子集校验 + JSON Pointer（依赖 wang-json） | 配置校验 |
 | `packages/wang-archive` | v0.1.0 `20408b9` | Stored ZIP 读写 + CRC32 | 资源打包 |
 | `packages/wang-kdf` | v0.1.0 `0a1d1e6` | PBKDF2-HMAC-SHA256 | 存档/凭据派生 |
 | `packages/wang-cron` | v0.1.0 `1beb3e6` | 5 字段 cron 解析/匹配（已迁移当前 Wang 语法） | 定时任务 |
@@ -86,9 +86,4 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 - 实测：640 B JSON → 149 B 密文，往返 SHA-256 一致；错误密钥、篡改密文、非法密钥 hex 3 项拒绝且不写输出；native 宿主工具 0.24 MB。
 - 顺带修复官方 `wang-crypto` 的 `RandomHex` 会带入 UUID 连字符的问题（上游 `c252e2b`，vendored 同步，测试改为逐字符校验仅含 hex）。
 
-## 共享基础库（SharedCore + 19 官方库）
 
-- `packages/shared-core`（独立仓 `neko233-com/BlackEngine-SharedCore`，commit `2735511`）为引擎、8 个平台模块与玩法 Demo 共用基础：确定性 Park-Miller RNG（可保存/恢复状态）、固定步长时钟（累加器 + 死亡螺旋保护 + `AlphaPermille`）、输入边沿状态（`Pressed/Held/Released`）、事件总线、`BESC1` 版本化 SHA-256 存档信封、整数数学工具。
-- 19 个纯 Wang 官方库已全部 vendoring 到 `packages/`：`wang-fixed`、`wang-spatial`、`wang-pathfinding`、`wang-noise`、`wang-websocket`、`wang-msgpack`、`wang-yaml`、`wang-xml`、`wang-json-schema`、`wang-archive`、`wang-kdf`、`wang-cron`、`wang-timerwheel`、`wang-font`、`wang-image`、`wang-audio`、`wang-behaviortree`、`wang-ecs`、`wang-replay`，均带源码、包内测试、`wang.toml`、`LICENSE` 与中英文 README。
-- 8 个平台模块（wechat-minigame / douyin-minigame / ios / android / windows / web / linux / macos）的 `module.json` 均新增 `shared-core` 能力，`SKILL.md` 统一引用共享基础库，不在宿主重复实现。
-- 集成验收：`wang test tests/SharedLibraries.test.wang` 与 `wang test --native tests/SharedLibraries.test.wang` 均为 3/3 通过；覆盖 SharedCore、8 平台激活、19 库关键路径联动。
