@@ -10,6 +10,7 @@ import "../core/Image.wang" as image;
 import "Raster.wang" as raster;
 import "Shade.wang" as shade;
 import "Shadow.wang" as shadow;
+import "AutoGi.wang" as autogi;
 import stopwatch;
 
 @Version("1")
@@ -143,7 +144,16 @@ fn ClipEdge(poly: List<raster.Vertex>, start: int32, img: image.Image, cam: scen
 }
 
 pub fn RenderScene(sc: scene.Scene, cam: scene.Camera, img: image.Image, stats: RenderStats) -> void {
-    Render(sc, cam, img, stats, 0.0, img.h, 0);
+    Render(sc, cam, img, stats, 0.0, img.h, 0, false, autogi.AutoGiNone(), 0.0);
+}
+
+// Opt-in AutoGi path: consumes baked probe/lightmap/shadow/reflection data
+// per vertex. Refuses before drawing when the volume is disabled or invalid.
+pub fn RenderSceneGi(sc: scene.Scene, cam: scene.Camera, img: image.Image, stats: RenderStats,
+                     volume: autogi.AutoGiVolume, t: float64) -> bool {
+    if (!volume.ok || !volume.enabled || !(t >= 0.0 && t <= 1.0)) { return false; }
+    Render(sc, cam, img, stats, 0.0, img.h, 0, true, volume, t);
+    return true;
 }
 
 // Perspective scanlines [offsetY, offsetY+img.h). Project at full resolution
@@ -155,7 +165,20 @@ pub fn RenderBand(sc: scene.Scene, cam: scene.Camera, img: image.Image, stats: R
         img.w * img.h > img.depth.Len() || img.w * img.h * 3 > img.rgb.Len()) {
         return false;
     }
-    Render(sc, cam, img, stats, 0.0, fullHeight, offsetY);
+    Render(sc, cam, img, stats, 0.0, fullHeight, offsetY, false, autogi.AutoGiNone(), 0.0);
+    return true;
+}
+
+pub fn RenderBandGi(sc: scene.Scene, cam: scene.Camera, img: image.Image, stats: RenderStats,
+                    fullHeight: int64, offsetY: int64,
+                    volume: autogi.AutoGiVolume, t: float64) -> bool {
+    if (img.w < 1 || img.h < 1 || fullHeight < img.h || fullHeight > 7680 ||
+        img.w > 7680 || offsetY < 0 || offsetY > fullHeight - img.h ||
+        img.w * img.h > img.depth.Len() || img.w * img.h * 3 > img.rgb.Len()) {
+        return false;
+    }
+    if (!volume.ok || !volume.enabled || !(t >= 0.0 && t <= 1.0)) { return false; }
+    Render(sc, cam, img, stats, 0.0, fullHeight, offsetY, true, volume, t);
     return true;
 }
 
@@ -219,7 +242,7 @@ pub fn RenderOrtho(sc: scene.Scene, cam: scene.Camera, img: image.Image,
         i += 1;
     }
     stats.shadow_texels = 0;
-    Render(sc, cam, img, stats, scale, img.h, 0);
+    Render(sc, cam, img, stats, scale, img.h, 0, false, autogi.AutoGiNone(), 0.0);
     return true;
 }
 
@@ -232,7 +255,9 @@ fn OrthoPoint(q: bmath.Vec4, img: image.Image, scale: float64) {
     q.w = q.z;
 }
 
-fn Render(sc: scene.Scene, cam: scene.Camera, img: image.Image, stats: RenderStats, scale: float64, fullHeight: int64, offsetY: int64) {
+fn Render(sc: scene.Scene, cam: scene.Camera, img: image.Image, stats: RenderStats,
+          scale: float64, fullHeight: int64, offsetY: int64,
+          giOn: bool, giVolume: autogi.AutoGiVolume, giT: float64) {
     let watch_setup = stopwatch.start_new();
 
     let ortho = scale > 0.0;
@@ -246,7 +271,8 @@ fn Render(sc: scene.Scene, cam: scene.Camera, img: image.Image, stats: RenderSta
 
     var depth: List<float64> = List.New();
     var light_vp = bmath.Mat4Identity();
-    if (sc.light.casts_shadow) {
+    let needShadow = sc.light.casts_shadow && !giOn;
+    if (needShadow) {
         light_vp = shadow.BuildLightVp(sc.light);
         depth = shadow.ShadowDepthPass(sc, sc.light, SHADOW_SIZE);
         stats.shadow_texels = SHADOW_SIZE * SHADOW_SIZE;
@@ -258,6 +284,7 @@ fn Render(sc: scene.Scene, cam: scene.Camera, img: image.Image, stats: RenderSta
     let poly: List<raster.Vertex> = List.New();
     var total: int64 = 0;
     var culled: int64 = 0;
+    var giTri: int64 = 0;
 
     var ei: int64 = 0;
     let en = sc.entities.Len();
@@ -271,6 +298,8 @@ fn Render(sc: scene.Scene, cam: scene.Camera, img: image.Image, stats: RenderSta
             let tn = idx.Len();
             while (ti < tn) {
                 total += 1;
+                let giIndex = giTri;
+                giTri += 1;
                 let i0 = idx.Get(ti as int32);
                 let i1 = idx.Get((ti + 1) as int32);
                 let i2 = idx.Get((ti + 2) as int32);
@@ -354,6 +383,16 @@ fn Render(sc: scene.Scene, cam: scene.Camera, img: image.Image, stats: RenderSta
                 var k0 = shade.Diffuse(n0, sc.light.dir, sc.light.intensity);
                 var k1 = shade.Diffuse(n1, sc.light.dir, sc.light.intensity);
                 var k2 = shade.Diffuse(n2, sc.light.dir, sc.light.intensity);
+                if (giOn) {
+                    k0 = autogi.AutoGiVertexShade(giVolume, p0.x, p0.y, p0.z, n0.x, n0.y, n0.z,
+                        giIndex, giT, cam.position.x, cam.position.y, cam.position.z);
+                    k1 = autogi.AutoGiVertexShade(giVolume, p1.x, p1.y, p1.z, n1.x, n1.y, n1.z,
+                        giIndex, giT, cam.position.x, cam.position.y, cam.position.z);
+                    k2 = autogi.AutoGiVertexShade(giVolume, p2.x, p2.y, p2.z, n2.x, n2.y, n2.z,
+                        giIndex, giT, cam.position.x, cam.position.y, cam.position.z);
+                }
+                var ambient = sc.ambient;
+                if (giOn) { ambient = 0.0; }
 
                 let v0 = new raster.Vertex {
                     x: pr0.x,
@@ -412,7 +451,7 @@ fn Render(sc: scene.Scene, cam: scene.Camera, img: image.Image, stats: RenderSta
 
                 if (!crossing) {
                     let drawn = rs.drawn;
-                    raster.DrawProjected(img, v0, v1, v2, e.material.albedo, rs, depth, SHADOW_SIZE, light_vp, sc.light.casts_shadow, sc.ambient, e.material.texture, ortho);
+                    raster.DrawProjected(img, v0, v1, v2, e.material.albedo, rs, depth, SHADOW_SIZE, light_vp, needShadow, ambient, e.material.texture, ortho);
                     if (ortho && rs.drawn == drawn) { culled += 1; }
                 } else {
                     while (poly.Len() < 5) { poly.Push(ClipScratch()); }
@@ -423,8 +462,8 @@ fn Render(sc: scene.Scene, cam: scene.Camera, img: image.Image, stats: RenderSta
                     var j: int32 = 2;
                     while (j < count) {
                         raster.DrawProjected(img, poly.Get(0), poly.Get(j-1), poly.Get(j),
-                            e.material.albedo, rs, depth, SHADOW_SIZE, light_vp, sc.light.casts_shadow,
-                            sc.ambient, e.material.texture, ortho);
+                            e.material.albedo, rs, depth, SHADOW_SIZE, light_vp, needShadow,
+                            ambient, e.material.texture, ortho);
                         j += 1;
                     }
                     // Public statistics count source triangles, not fan pieces.

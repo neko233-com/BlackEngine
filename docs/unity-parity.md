@@ -29,7 +29,7 @@ Windows Studio 预览的功能状态见下表。运行时和其他平台以各�
 | 拖拽赋引用 | `planned` | — |
 | 右键菜单 / 框选 / 多选 | `done` | 多选数据结构 + Scene 框选（replace/add/toggle/subtract）与 Workspace 接线；`Selection.test.wang` 7/7、`Marquee.test.wang` 5/5；右键菜单命令组在 Workspace 已接线 |
 | Prefab / 变体 | `partial` | `scene/Prefab.wang` 嵌套 Prefab（`NestedPrefab`/`PrefabFlatten`）、逐实例 override（position/rotation/scale/albedo/visible）、模板/实例/嵌套/热重载测试均落地；`runtime/HotReload.wang` 版本快照回滚；独立 `.prefab` 变体资产与编辑器 Prefab 面板 `planned` |
-| 场景视图烘焙光照 | `not-planned` | 无 GPU compute 通道前无意义 |
+| 场景视图烘焙光照 | `partial` | 内置可选 `render/AutoGi`（默认关闭，`PlayerEnableGi`/`EditorEnableGi`/`RenderSceneGi` 显式开启）：自动场景包围盒/探针、太阳+天空、阴影遮罩、漫反射反弹、昼夜、可选方向反射/cubemap、lightmap 图集打包/膨胀；Player/编辑器视口实际消费并产生可验证画面差异；纯 Wang CPU，无 GPU compute、UV2/LUV 编辑器展平、PRT、cubemap 纹理或云烘焙 |
 | 编辑器扩展 API | `partial` | Wang 菜单、快捷键、Inspector 操作和可注册的窗口。Lighting 与 Material 共用输入和绘制通道。未兼容 Unity C# 插件 |
 
 ## B. 运行时
